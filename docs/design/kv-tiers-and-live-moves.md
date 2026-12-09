@@ -68,25 +68,39 @@ own refusal is told (GitHub #766). The disk is read for each victim beside
 the files of the victims before it, so a pair of files the volume takes
 singly and not together makes no room (GitHub #920).
 
-Once `room_can_be_made` holds, the disk room it counted for the files of
-the victims the need takes, those up to the first that covers it with the
-ones before it, is the **counted room** (`hold_counted_room`), held to the
-end of the advance in the ledger and on the volume (GitHub #920). Every
-read of the disk's room in that advance reads it as taken
-(`counted_room_beside`) but the entry's own moves': `make_room`'s recount
-after step 2, and a live write. So a write for other retained state that step 2 would start into it
-(`demote_retained` for `RoomFor::Retained`) does not start, and the KV-RAM
-blob it would send down is given up instead, as one the disk ranks below its
-lowest file is; a write ahead it turns away keeps its blob, and room standing
-plans again once the room is let go. That turn-away is no refusal of the
-volume's: it is not told. A demotion for a live move's KV-RAM room
-(`RoomFor::Live`) is that move's, and reads none of it. The cost: under
-pressure more retained state is given up instead of moving down a tier, and
-a move that passes these tests and still does not start, a copy or a file
-that fails, has cost the retained state given up in that advance. The hold
-lasts one advance: of two disk-bound victims the second moves in a later
-advance, one move at a time, and a write for retained state started in
-between can still take its volume.
+Once `room_can_be_made` holds, the room it counted for the victims the need
+takes, those up to the first that covers it with the ones before it, is the
+**counted room** (`hold_counted_room`, `CountedRoom`), held to the end of the
+advance: their files in the disk's ledger and on its volume (GitHub #920), and
+the next victim's bytes in KV-RAM where the count found its room there as
+KV-RAM stands (`kv_ram_has_room`, GitHub #921), until that move takes them
+(`let_go_counted_kv_ram`). Every read of the disk's room in that advance reads
+its files as taken (`counted_room_beside`) but the entry's own moves':
+`make_room`'s recount after step 2, and a live write. So a write for other
+retained state that step 2 would start into it (`demote_retained` for
+`RoomFor::Retained`) does not start, and the KV-RAM blob it would send down is
+given up instead, as one the disk ranks below its lowest file is; a write ahead
+it turns away keeps its blob, and room standing plans again once the room is
+let go. That turn-away is no refusal of the volume's: it is not told. A
+demotion for a live move's KV-RAM room (`RoomFor::Live`) is that move's, and
+reads none of it. Every push of retained state into KV-RAM reads the KV-RAM
+bytes as taken: a checkpoint or prefix step 2 gives up takes KV-RAM room only
+beside them (`make_kv_ram_room_for_retained`), made out of the entries ranking
+below it as any push makes it, and where they leave it no room it is given up
+with nothing given up or sent down for it (ADR 0045). The move's own reads,
+the count's and `make_host_room_for_bytes`, read none of them. The cost: under
+pressure more retained state is given up instead of moving down a tier, among
+it a checkpoint that would have moved into KV-RAM while the move waited for
+its file, and a move that passes these tests and still does not start, a copy
+or a file that fails, has cost the retained state given up in that advance.
+The hold lasts one advance: of two disk-bound victims the second moves in a
+later advance, one move at a time, and a write for retained state started in
+between can still take its volume. Only the next victim's KV-RAM room is
+counted, the one the count reads, and only where KV-RAM has it now: room the
+move waits for, or makes by giving retained state up, holds no bytes. And the
+KV-RAM bytes are bytes, not a span: a blob that fits beside them can still
+take the arena span the move needed (`host_blob_fits`), and the move can then
+still wait.
 
 A claim
 that makes the room alone goes before anything moves. A shortage of lanes is a
@@ -319,8 +333,9 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   not leave, the room never waits for its span. The admission counts
   neither a move the disk would not take nor one that waits, as KV-RAM and
   the disk stand when it counts: step 2 runs after the count, and starts no
-  write for retained state into the disk room the count held (the
-  [counted room](#a-need-for-pages), GitHub #920).
+  write for retained state into the disk room the count held, nor takes the
+  KV-RAM bytes it held (the [counted room](#a-need-for-pages), GitHub #920,
+  #921).
 - **A restore goes straight to the device**, never through KV-RAM. A live
   blob's file is deleted once it is restored; a retained blob's file stays,
   because a claim never consumes (ADR 0029). The restored request rejoins, a

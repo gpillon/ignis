@@ -1030,12 +1030,17 @@ _Avoid_: write-ahead, reservation (no copy of state still resident is made, and
 nothing is set aside).
 
 **Counted room**:
-The room on **KV-disk** an admission's count counted for the files of the
-**live moves** it needs, each file's room in the disk's budget and on its
-volume, summed. It is held from the count to the end of that advance: every
-other read of the disk's room in it reads the room as taken, so a write for
-retained state the admission's giving up would start does not take it, and
-the KV-RAM blob that write would send down is given up instead (ADR 0045).
+The room an admission's count counted for the **live moves** it needs: on
+**KV-disk**, each file's room in the disk's budget and on its volume, summed;
+in **KV-RAM**, the bytes of the move the count found room for there as KV-RAM
+stands. It is held from the count to the end of that advance, the KV-RAM
+bytes until that move takes them: every other read of the disk's room in it
+reads the room as taken, so a write for retained state the admission's
+giving up would start does not take it, and the KV-RAM blob that write would
+send down is given up instead; and retained state that giving up pushes into
+KV-RAM takes room there only beside the counted bytes, or is given up with
+nothing given up for it (ADR 0045). The KV-RAM bytes are bytes, not a span
+in its arena.
 _Avoid_: reservation (the **KV reservation**'s word), room standing (KV-RAM's
 room for the next checkpoint).
 

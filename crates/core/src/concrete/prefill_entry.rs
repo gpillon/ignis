@@ -277,7 +277,10 @@ impl ConcreteScheduler {
                 // told it (spec vram-budget/03 AC 14). GitHub #920: where
                 // the room can be made, the disk room counted for its moves
                 // is held to the end of the advance, so the retained state
-                // given up below starts no write into it.
+                // given up below starts no write into it. GitHub #921: and
+                // so are the KV-RAM bytes of a move into KV-RAM, until the
+                // move takes them, so that retained state takes KV-RAM room
+                // only beside them.
                 match self.room_can_be_made(i, &needed) {
                     (CanMove::Yes, counted) => self.hold_counted_room(i, counted),
                     (CanMove::VolumeRefuses(bytes), _) => {

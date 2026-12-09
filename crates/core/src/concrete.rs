@@ -662,6 +662,21 @@ struct RoomPlan {
     disk: (u64, usize, usize),
 }
 
+/// The room an admission's count counted for its live moves (GitHub #920,
+/// #921, ADR 0045): file bytes on the disk, each file's room in its ledger
+/// and on its volume, and bytes in KV-RAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CountedRoom {
+    disk: u64,
+    kv_ram: u64,
+}
+
+impl CountedRoom {
+    fn add(self, other: Self) -> Self {
+        Self { disk: self.disk + other.disk, kv_ram: self.kv_ram + other.kv_ram }
+    }
+}
+
 /// Whether a victim moved, and how (spec vram-budget/03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moved {
@@ -935,9 +950,12 @@ pub struct ConcreteScheduler {
     /// The counted room (GitHub #920, ADR 0045): the disk room an admission
     /// whose count passed in this advance counted for its live moves, by
     /// that entry, in file bytes, each file's room in the ledger and on the
-    /// volume. Every read of the disk's room but that entry's own moves'
-    /// reads it as taken; it is let go at the top of the next advance.
-    counted_room: Vec<(RequestId, u64)>,
+    /// volume, and (GitHub #921) the KV-RAM bytes of a move it found room
+    /// for in KV-RAM as it stands. Every read of the disk's room but that
+    /// entry's own moves' reads it as taken, and so does every push of
+    /// retained state into KV-RAM; it is let go at the top of the next
+    /// advance, its KV-RAM bytes once the move takes them.
+    counted_room: Vec<(RequestId, CountedRoom)>,
     /// The model thread's wall time in the last advance's transfer passes
     /// (GitHub #309): what pumping the moves cost it, apart from the link.
     transfer_pass_micros: u64,
@@ -1784,6 +1802,12 @@ impl ConcreteScheduler {
     /// Asked before any copy, so a refusal costs no device work. Whatever it
     /// gave up on the way stays given up, exactly as a refused spill's
     /// planned victims always did.
+    ///
+    /// GitHub #921 (ADR 0045): the room is made only beside the KV-RAM bytes
+    /// of the counted room ([`Self::hold_counted_room`]), so a blob the
+    /// first-victim pass gives up takes none of the room a live move's count
+    /// found in KV-RAM, and a push those bytes leave no room for gives
+    /// nothing up and does not happen.
     fn make_kv_ram_room_for_retained(
         &mut self,
         bytes: u64,
@@ -1792,11 +1816,12 @@ impl ConcreteScheduler {
         events: &mut Vec<SchedEvent>,
     ) -> bool {
         let now = self.now();
-        let Some(order) = self.host.retained_room_order(bytes, owner, used_at, now) else {
+        let counted = self.counted_room_beside(None).kv_ram;
+        let Some(order) = self.host.retained_room_order(bytes.saturating_add(counted), owner, used_at, now) else {
             return false;
         };
         for victim in order {
-            if self.kv_ram_room_stands(bytes) {
+            if self.kv_ram_room_stands(bytes, counted) {
                 return true;
             }
             // Spec vram-budget/03: with KV-disk the victim leaves for the
@@ -1816,13 +1841,16 @@ impl ConcreteScheduler {
             };
             self.forget_kv_ram_blob(entry, events);
         }
-        self.kv_ram_room_stands(bytes)
+        self.kv_ram_room_stands(bytes, counted)
     }
 
     /// Whether KV-RAM can take a retained blob of `bytes` now: the bytes free
-    /// in its budget, and a span long enough in its arena.
-    fn kv_ram_room_stands(&self, bytes: u64) -> bool {
-        self.host.free_bytes() >= bytes && self.compute.host_blob_fits(bytes)
+    /// in its budget beside `counted` bytes of the counted room (GitHub
+    /// #921), and a span long enough in its arena. The counted room holds
+    /// bytes, not a span: the blob may still be placed in the span the move
+    /// counted on.
+    fn kv_ram_room_stands(&self, bytes: u64, counted: u64) -> bool {
+        self.host.free_bytes() >= bytes.saturating_add(counted) && self.compute.host_blob_fits(bytes)
     }
 
     /// The entry the push of a retained blob of `bytes`, captured by `owner`
@@ -1897,7 +1925,7 @@ impl ConcreteScheduler {
     /// What room standing plans from for the device's next push `next`.
     fn room_plan(&self, next: crate::checkpoint::CheckpointId) -> RoomPlan {
         let disk = self.disk.as_ref().map_or((0, 0, 0), |disk| {
-            let used = disk.used_bytes() + self.counted_room_beside(None);
+            let used = disk.used_bytes() + self.counted_room_beside(None).disk;
             (used, disk.held().retained_count(), disk.held().entry_count())
         });
         RoomPlan {
@@ -3924,7 +3952,13 @@ impl ConcreteScheduler {
             let Some(victim) = first else {
                 return false;
             };
-            if self.move_down(victim, events) != Moved::Now {
+            let moved = self.move_down(victim, events);
+            // GitHub #921: a move into KV-RAM took the bytes the count held
+            // there, which are KV-RAM's own from now on.
+            if self.host.contains(victim) || self.kv_ram_out.as_ref().is_some_and(|out| out.request == victim) {
+                self.let_go_counted_kv_ram(requester);
+            }
+            if moved != Moved::Now {
                 return false;
             }
             // GitHub #444: what held the victim's chain beside it is retained
@@ -3971,24 +4005,27 @@ impl ConcreteScheduler {
     /// bytes: the files of the victims up to the first whose move, with those
     /// before it, covers the need, none where the bets alone do. The
     /// admission holds it as the counted room ([`Self::hold_counted_room`]).
-    fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> (CanMove, u64) {
-        let (victims, files, refused) = self.victims_moving(requester);
+    /// GitHub #921: with the KV-RAM bytes of the first of those victims,
+    /// where KV-RAM takes it as it stands.
+    fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> (CanMove, CountedRoom) {
+        let (victims, rooms, refused) = self.victims_moving(requester);
         let can_start = refused.map_or(victims.len(), |(at, _)| at);
         if self.moves_cover(requester, needed, &victims[..can_start]) {
-            let counted = match files[..can_start].iter().any(|&file| file > 0) {
-                false => 0,
+            let counted = match rooms[..can_start].iter().any(|&room| room != CountedRoom::default()) {
+                false => CountedRoom::default(),
                 true => {
                     let needs = (0..can_start)
                         .find(|&n| self.moves_cover(requester, needed, &victims[..n]))
                         .unwrap_or(can_start);
-                    files[..needs].iter().sum()
+                    rooms[..needs].iter().fold(CountedRoom::default(), |sum, &room| sum.add(room))
                 }
             };
             return (CanMove::Yes, counted);
         }
+        let none = CountedRoom::default();
         match refused {
-            Some((_, bytes)) if self.moves_cover(requester, needed, &victims) => (CanMove::VolumeRefuses(bytes), 0),
-            _ => (CanMove::No, 0),
+            Some((_, bytes)) if self.moves_cover(requester, needed, &victims) => (CanMove::VolumeRefuses(bytes), none),
+            _ => (CanMove::No, none),
         }
     }
 
@@ -4048,15 +4085,17 @@ impl ConcreteScheduler {
     /// victim the file bytes its move counts on the disk, 0 for none. The
     /// count holds each file in turn, so the disk is read beside the files of
     /// the victims before, and beside the counted room of every other entry,
-    /// an entry's own being its moves' room.
-    fn victims_moving(&self, requester: usize) -> (Vec<&Request>, Vec<u64>, Option<(usize, u64)>) {
+    /// an entry's own being its moves' room. GitHub #921: and the KV-RAM
+    /// bytes of the next victim's move where KV-RAM takes it as it stands,
+    /// the one move whose KV-RAM room the count reads.
+    fn victims_moving(&self, requester: usize) -> (Vec<&Request>, Vec<CountedRoom>, Option<(usize, u64)>) {
         if self.moving_out() || self.moves_out_paused() {
             return (Vec::new(), Vec::new(), None);
         }
         let rank = Self::rank_of(&self.requests[requester]);
-        let mut beside = self.counted_room_beside(Some(self.requests[requester].id));
+        let mut beside = self.counted_room_beside(Some(self.requests[requester].id)).disk;
         let mut victims: Vec<&Request> = Vec::new();
-        let mut files = Vec::new();
+        let mut rooms = Vec::new();
         let mut refused = None;
         for id in page_shortage_victims(rank, &self.page_shortage_candidates(requester)) {
             let Some(victim) = self.requests.iter().find(|r| r.id == id) else {
@@ -4065,7 +4104,8 @@ impl ConcreteScheduler {
             let Ok(bytes) = self.compute.snapshot_size(id) else {
                 break;
             };
-            let (can, on_disk) = self.move_could_start(bytes, victims.is_empty(), beside);
+            let next = victims.is_empty();
+            let (can, on_disk) = self.move_could_start(bytes, next, beside);
             let on_disk = match can {
                 CanMove::Yes => on_disk,
                 CanMove::VolumeRefuses(file) => {
@@ -4074,12 +4114,13 @@ impl ConcreteScheduler {
                 }
                 CanMove::No => break,
             };
-            let file = on_disk.map_or(0, disk_file_bytes);
-            beside += file;
-            files.push(file);
+            let kv_ram = if next && self.kv_ram_has_room(bytes) { bytes } else { 0 };
+            let room = CountedRoom { disk: on_disk.map_or(0, disk_file_bytes), kv_ram };
+            beside += room.disk;
+            rooms.push(room);
             victims.push(victim);
         }
-        (victims, files, refused)
+        (victims, rooms, refused)
     }
 
     /// Whether moves off the device are paused after a copy off it failed
@@ -4211,32 +4252,45 @@ impl ConcreteScheduler {
         }
     }
 
-    /// Hold the disk room `entry`'s count counted for its live moves, `file_bytes`
-    /// of files, as the counted room (GitHub #920, ADR 0045), in place of any
-    /// it counted before in this advance. From the count to the end of the
-    /// advance every read of the disk's room reads it as taken
+    /// Hold the room `entry`'s count counted for its live moves, `room`, as
+    /// the counted room (GitHub #920, ADR 0045), in place of any it counted
+    /// before in this advance. From the count to the end of the advance every
+    /// read of the disk's room reads its files as taken
     /// ([`Self::counted_room_beside`]) but those of `entry`'s own moves:
     /// `make_room`'s recount after its first-victim pass, and a live write,
     /// which is that entry's move or one whose count read the room as taken.
     /// So a write for retained state that pass would start into it does not
-    /// start, and the move counted goes.
-    fn hold_counted_room(&mut self, entry: usize, file_bytes: u64) {
+    /// start, and the move counted goes. GitHub #921: every push of retained
+    /// state into KV-RAM reads its KV-RAM bytes as taken
+    /// ([`Self::make_kv_ram_room_for_retained`]) until the move takes them
+    /// ([`Self::let_go_counted_kv_ram`]); the move's own reads, the count's
+    /// and its room's in KV-RAM, read none of them.
+    fn hold_counted_room(&mut self, entry: usize, room: CountedRoom) {
         let owner = self.requests[entry].id;
         self.counted_room.retain(|&(counted_by, _)| counted_by != owner);
-        if file_bytes > 0 {
-            self.counted_room.push((owner, file_bytes));
+        if room != CountedRoom::default() {
+            self.counted_room.push((owner, room));
         }
     }
 
-    /// The counted room in this advance that is not `entry`'s own, in file
-    /// bytes (GitHub #920); `None` for all of it, as a write for retained
-    /// state reads it.
-    fn counted_room_beside(&self, entry: Option<RequestId>) -> u64 {
+    /// The move `entry`'s count counted into KV-RAM took the bytes the
+    /// counted room held for it there (GitHub #921): they are KV-RAM's own
+    /// now, so the counted room lets them go, and holds its files on.
+    fn let_go_counted_kv_ram(&mut self, entry: usize) {
+        let owner = self.requests[entry].id;
+        if let Some(&(_, room)) = self.counted_room.iter().find(|&&(counted_by, _)| counted_by == owner) {
+            self.hold_counted_room(entry, CountedRoom { kv_ram: 0, ..room });
+        }
+    }
+
+    /// The counted room in this advance that is not `entry`'s own (GitHub
+    /// #920, #921); `None` for all of it, as a write for retained state and a
+    /// push into KV-RAM read it.
+    fn counted_room_beside(&self, entry: Option<RequestId>) -> CountedRoom {
         self.counted_room
             .iter()
             .filter(|&&(counted_by, _)| Some(counted_by) != entry)
-            .map(|&(_, file_bytes)| file_bytes)
-            .sum()
+            .fold(CountedRoom::default(), |sum, &(_, room)| sum.add(room))
     }
 
     /// What is charged now, against [`Self::capacity`]: the lanes dealt, the
@@ -4822,7 +4876,7 @@ impl ConcreteScheduler {
             return Demotion::Refused;
         };
         let counted = match room_for {
-            RoomFor::Retained => self.counted_room_beside(None),
+            RoomFor::Retained => self.counted_room_beside(None).disk,
             RoomFor::Live => 0,
         };
         let now = self.now();
@@ -7129,7 +7183,7 @@ mod tests {
         }
         assert_eq!(sched.host.retained_count(), 2, "KV-RAM is full");
         sched.room_standing = RoomStanding::Displacing;
-        sched.counted_room.push((9, disk_file_bytes(1)));
+        sched.counted_room.push((9, CountedRoom { disk: disk_file_bytes(1), kv_ram: 0 }));
         let mut events = Vec::new();
         sched.keep_room_standing(&mut events);
         assert!(compute.disk_spills().is_empty(), "the write ahead does not start into the counted room");

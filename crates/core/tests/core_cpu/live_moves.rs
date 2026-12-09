@@ -2180,3 +2180,51 @@ fn a_push_the_bytes_a_move_counted_on_leave_no_room_for_gives_up_no_retained_sta
     }
     run.assert_no_work_lost();
 }
+
+#[test]
+fn the_retained_state_a_move_leaves_behind_takes_kv_ram_room_beside_the_moved_snapshot_in_that_advance() {
+    // As where I moves an Agent that published its prefix in the same
+    // advance (#444), with KV-RAM for three nominal blobs and no disk. A's
+    // checkpoint, given up first for I, moves into KV-RAM beside the byte A's
+    // move counted on there. A's snapshot takes that byte when it moves, and
+    // the counted room lets it go: the system block A's move left to its
+    // retention, given up for I in the same advance, takes the last byte.
+    // Were the byte still held beside A's snapshot, the block's push would
+    // find no room.
+    let compute = Arc::new(MockCompute::new());
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 3, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let mut turn = agent_turn();
+    turn.system_block_tokens = Some(2 * PAGE);
+    let a = run.submit(turn, RequestClass::Agent);
+    run.steps(4);
+    assert_eq!(run.sched.retained_tail_pages(), 1, "A left its checkpoint on the device");
+    assert_eq!(run.sched.prefix_pinned_pages(), 4, "and published its system block and the pages up to its floor");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    let arrived = run.advances;
+    run.step();
+    assert!(run.evicted(a), "A moved into KV-RAM for I");
+    assert_eq!(run.state(i), Some(RequestState::Running), "and I took its pages in the same advance");
+    assert!(checkpoint_in_kv_ram(&run, a), "A's checkpoint moved into KV-RAM beside the byte A's move counted on");
+    let block_spilled = run.events.iter().any(|(at, e)| {
+        *at == arrived
+            && matches!(
+                e,
+                SchedEvent::RetainedState {
+                    operation: RetainedStateOperation::Spill,
+                    source: ReuseSource::KvRam,
+                    kind: RetainedKind::Prefix,
+                }
+            )
+    });
+    assert!(block_spilled, "the system block moved into KV-RAM after A's snapshot");
+    assert_eq!(run.sched.host().retained_count(), 2, "beside A's checkpoint");
+    run.to_idle();
+    for (r, max) in [(a, 300), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
