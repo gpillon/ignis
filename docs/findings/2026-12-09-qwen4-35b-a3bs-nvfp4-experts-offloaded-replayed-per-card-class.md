@@ -45,7 +45,9 @@ IGNIS_QWEN4_TRACES=<trellis model dir>/routing-traces IGNIS_REPLAY_STUDY=1 IGNIS
 **Budgets.** The cache each budget's plan leaves beside the 16 GB load's logged lines (4 lanes, a 2,048-token chunk)
 with the NVFP4 catalog: 12 GB at 256K tokens, 4.44 GB (trellis: 4.74); 16 GB at 512K, 8.73 GB (9.03); 24 GB at 1M,
 15.48 GB of the 18.12 (trellis: every expert, device-only); 1 GiB short of every expert, 17.05 GB; and the rtx5090
-profile's plan at 1M, every expert (device-only). The 4.44 GB cache is above the family's 4 GiB floor; the CPU test
+profile's lines as #854 logged them (8 lanes, undrafted) at 1M, every expert (device-only). The served rtx5090 load,
+with its MTP head and vision, lowers its context to 983,040 tokens to hold every expert at priority 0
+([served](2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)). The 4.44 GB cache is above the family's 4 GiB floor; the CPU test
 `qwen4_nvfp4_load` plans the same three classes and is refused only below that floor.
 
 **The matrix.** Demand MB a decoded token, 1 lane / 4 lanes / turns, in brackets against the all-LRU cache of the
@@ -109,8 +111,9 @@ the served table.
 
 - A replay ranks splits and gives bytes, not tokens a second; its misses run about half the served load's (the
   trellis study's anchor).
-- Every budget uses the 16 GB load's lines (4 lanes, no drafting). `rtx-24gb` serves 8 lanes with the MTP head at 2
-  drafts, a widest step of 24 rows, whose LRU minimum is larger and whose lines leave a different cache.
+- Every budget but the rtx5090 one uses the 16 GB load's lines (4 lanes, no drafting). `rtx-24gb` serves 8 lanes
+  with the MTP head at 2 drafts, a widest step of 24 rows, whose LRU minimum is larger and whose lines leave a
+  different cache; the rtx5090 row's lines are undrafted, which is why they hold every expert at 1M.
 - The recording is the trellis file's decode routing. The NVFP4 experts' outputs differ slightly, so their routing
   would too; the replay assumes the same selections.
 - Prompts replay decode routing, as in the trellis study.
