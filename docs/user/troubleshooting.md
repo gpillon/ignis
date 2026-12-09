@@ -538,9 +538,9 @@ qwen3.8-flash-next` fetches both
 ([Flash-Next speculation](configuration/flash-next-mtp.md)).
 
 Qwen4-35B-A3B needs its own, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, which
-nothing downloads yet, or the `mtp` part of a `.ignis` file that holds it. The
-`rtx5090` and `rtx-16gb` profiles draft with it unasked, so a start under them
-needs it too, or `--qwen435ba3b-spec-backend off`. A refusal that names `pair.main` or a `model_id` means the
+nothing downloads yet, or the `mtp` part of a `.ignis` file that holds it.
+Every built-in profile but `rtx-12gb` drafts with it unasked, so a start under
+them needs it too, or `--qwen435ba3b-spec-backend off`. A refusal that names `pair.main` or a `model_id` means the
 companion beside the artifact is another model's, or was made for another copy of
 the artifact: use the one converted with yours
 ([speculative decoding](concepts/speculative-decoding.md#mtp-for-qwen4-35b-a3b)).
