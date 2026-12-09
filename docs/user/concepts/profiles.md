@@ -571,8 +571,9 @@ Why each:
   1,048,576 tokens holds every expert and one full sequence from about 23.05
   GB, so a 24 GiB budget leaves a KV pool of about 1,750,000 tokens, some
   702,000 (about 2.7 GB) past the context, for the desktop and the headroom
-  of a real card before the load lowers its context
-  ([when a profile does not fit](#when-a-profile-does-not-fit)). Its time to
+  of a real card before its experts start streaming from host RAM (priority
+  100 keeps the context;
+  [when a profile does not fit](#when-a-profile-does-not-fit)). Its time to
   first token and writing speed under that budget are still to be measured,
   and no 24 GB card has run it.
 

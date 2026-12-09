@@ -719,9 +719,9 @@ catalog states, are wrong ([an operator catalog](guides/operator-catalog.md#an-e
 
 The request, the switch or the download names a catalog entry that needs a
 newer GPU generation than this card's: an entry that states `generation:
-blackwell` (the NVFP4 builds, Flash-Next, the image model; Qwen4-35B-A3B
-until 0.12.0, whose trellis file states none) on an RTX 30
-or RTX 40 card. The message names the generation the entry needs and the card,
+blackwell` (the NVFP4 builds, Qwen4-35B-A3B's NVFP4 file among them,
+Flash-Next, the image model; from 0.12.0 Qwen4-35B-A3B's trellis file states
+none) on an RTX 30 or RTX 40 card. The message names the generation the entry needs and the card,
 its name, compute capability and generation, and the entry's class as well
 when that is above the card's too; the loaded model keeps serving, and a start
 that would load it is refused. On such a card name `qwen3.8-27b`,

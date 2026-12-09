@@ -25,11 +25,11 @@ expert parameters take 37.7 GB, pinned in host RAM
 
 On a 32 GB card a **VRAM expert cache** holds the experts in use, an LRU of
 them replaced least-recently-used, and a token whose experts are not there
-waits for them to cross PCIe. So decode on this card is bound by the link, and the engine works
-on that. A router lookahead copies the next layer's experts ahead of need,
-under a per-step budget. The cache's fixed part, the pinned hot set, keeps the
-calibration-hottest experts out of the LRU for the life of the load, with no
-copy in RAM
+waits for them to cross PCIe. So decode on this card is bound by the link,
+and the engine works on that. A router lookahead copies the next layer's
+experts ahead of need, under a per-step budget. The cache's fixed part, the
+pinned hot set, keeps the calibration-hottest experts out of the LRU for the
+life of the load, with no copy in RAM
 ([ADR 0055](../../adr/0055-an-offloaded-expert-cache-keeps-a-fixed-part-and-an-lru.md)). The
 cache's per-K pools follow the decode traffic instead of keeping the split
 made at load from calibration, so text whose routing leans on one class stops
