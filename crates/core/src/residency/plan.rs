@@ -45,8 +45,10 @@ pub const EXPERT_CACHE_FLOOR_BYTES: u64 = 12 * GIB;
 /// 3.72 GB (3.47 GiB), rounded up to half a GiB
 /// (`docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`).
 /// Below the expert cache its 12 and 16 GB profiles leave (about 6 and 9
-/// GB), so neither is refused.
-pub const QWEN4_EXPERT_CACHE_FLOOR_BYTES: u64 = 7 * GIB / 2;
+/// GB), so neither is refused. It is the family's, so both of its files
+/// have it (GitHub #864): about 31% of the trellis file's 12.1 GB of experts
+/// and about 21% of the NVFP4 file's 18.1 GB.
+const QWEN4_EXPERT_CACHE_FLOOR_BYTES: u64 = 7 * GIB / 2;
 
 /// The expert cache floor of a load of `family` unless the operator names
 /// one (`vram.expert_cache_floor_bytes`): each family's own, 0 for one with
@@ -1173,16 +1175,38 @@ impl ExpertSplit {
     pub fn fixes_any(self) -> bool {
         self != Self::Fixed(0)
     }
+
+    /// The `vram.` field that decided the split, as the load's events and
+    /// refusals name it.
+    pub fn field_name(self) -> &'static str {
+        match self {
+            Self::Fixed(_) => "pinned_expert_bytes",
+            Self::Lru(_) => "expert_lru_bytes",
+        }
+    }
+
+    /// The bytes that field asked for.
+    pub fn bytes(self) -> u64 {
+        match self {
+            Self::Fixed(bytes) | Self::Lru(bytes) => bytes,
+        }
+    }
+
+    /// The pinned hot set's bytes asked for: a `Fixed` split's, 0 where the
+    /// LRU's bytes decided the split.
+    pub fn pinned_budget(self) -> u64 {
+        match self {
+            Self::Fixed(bytes) => bytes,
+            Self::Lru(_) => 0,
+        }
+    }
 }
 
 /// The field that decided the split and its bytes, as the load's events name
 /// it: `pinned_expert_bytes 2147483648`, `expert_lru_bytes 8589934592`.
 impl std::fmt::Display for ExpertSplit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Fixed(bytes) => write!(f, "pinned_expert_bytes {bytes}"),
-            Self::Lru(bytes) => write!(f, "expert_lru_bytes {bytes}"),
-        }
+        write!(f, "{} {}", self.field_name(), self.bytes())
     }
 }
 

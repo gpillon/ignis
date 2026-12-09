@@ -110,6 +110,11 @@ fn a_split_is_named_by_the_field_that_decided_it() {
     assert_eq!(ExpertSplit::Lru(8 * GIB).to_string(), "expert_lru_bytes 8589934592");
     assert!(!ExpertSplit::Fixed(0).fixes_any());
     assert!(ExpertSplit::Fixed(1).fixes_any() && ExpertSplit::Lru(u64::MAX).fixes_any());
+    // The field, its bytes and the pinned hot set's budget, one place each.
+    assert_eq!((ExpertSplit::Fixed(3).field_name(), ExpertSplit::Fixed(3).bytes()), ("pinned_expert_bytes", 3));
+    assert_eq!((ExpertSplit::Lru(5).field_name(), ExpertSplit::Lru(5).bytes()), ("expert_lru_bytes", 5));
+    assert_eq!(ExpertSplit::Fixed(3).pinned_budget(), 3);
+    assert_eq!(ExpertSplit::Lru(5).pinned_budget(), 0, "the LRU's bytes decide that split, not a pinned budget");
 }
 
 /// Each family has its floor: Flash-Next keeps its 12 GiB; Qwen4-35B-A3B's,

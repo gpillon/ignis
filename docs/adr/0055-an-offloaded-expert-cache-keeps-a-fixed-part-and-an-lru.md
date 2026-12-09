@@ -30,10 +30,10 @@ unchanged). Qwen4-35B-A3B's profiles name the LRU's bytes, as its replayed routi
   step for step.
 - **Rebalancing and lending (ADR 0107) act on the LRU only**: a class's lent slots stop at its projections less its
   fixed ones, and a lend waits until the fixed part is admitted.
-- **Each model has its floor** (ADR 0045), or `vram.expert_cache_floor_bytes`: 12 GiB on Flash-Next; 3.5 GiB on
-  Qwen4-35B-A3B, measured: about where its writing alone falls to half the speed of every expert on the card
-  (GitHub #863), below the cache its 12 and 16 GB plans leave. A cache below it is refused, naming the bytes missing and the settings that would free
-  them; `--vram-allow-expert-cache-below-floor` starts it with a warning.
+- **Each model has its floor** (ADR 0045), `expert_cache_floor_bytes` in `residency/plan.rs` unless
+  `vram.expert_cache_floor_bytes` names one; Qwen4-35B-A3B's where its writing alone falls to half the speed of
+  every expert on the card (GitHub #863). A cache below it is refused, naming the bytes missing and the settings
+  that would free them; `--vram-allow-expert-cache-below-floor` starts it with a warning.
 - **Device-only loads (ADR 0054) ignore the split**: every expert has its slot, none is in RAM.
 - **The cache's `capacity` series counts the LRU's slots only**, lent ones included.
 

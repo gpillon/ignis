@@ -113,7 +113,7 @@ pub use plan::{
     ExpertCacheRequest, ExpertSplit, ExpertTraffic, DEFAULT_HOST_MARGIN_BYTES, FixedPartShort, HOST_PLAN_LINES,
     human_bytes, HostPlan, HostPlanError,
     HostPlanRequest, MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES, MEASURED_THREE_ROW_PREFETCH_BUDGET_BYTES,
-    PinRefused, PinnedExperts, QWEN4_EXPERT_CACHE_FLOOR_BYTES, TrafficMismatch, default_prefetch_budget,
+    PinRefused, PinnedExperts, TrafficMismatch, default_prefetch_budget,
     expert_cache_floor_bytes, fixed_part, holds_every_expert, min_slots_per_class,
     ngram_hot_rows_room, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
     residency_table_bytes, settle_staging_ring, settle_staging_ring_keeping_items, staging_ring_bytes_for,

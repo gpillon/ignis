@@ -1581,10 +1581,7 @@ pub fn flash_next_load_fields(
         ("expert_cache_bytes", options.expert_cache_bytes.to_string()),
         // GitHub #857: the field that split the expert cache, so a load
         // splitting it by its pinned hot set names it as it did.
-        match options.expert_split {
-            crate::residency::ExpertSplit::Fixed(bytes) => ("pinned_expert_bytes", bytes.to_string()),
-            crate::residency::ExpertSplit::Lru(bytes) => ("expert_lru_bytes", bytes.to_string()),
-        },
+        (options.expert_split.field_name(), options.expert_split.bytes().to_string()),
         ("rebalance", format!("{:?}", options.rebalance).replace(' ', "")),
         ("lend", format!("{:?}", options.lend).replace(' ', "")),
         ("kv_pool_pages", options.kv_pool_pages.unwrap_or(0).to_string()),
