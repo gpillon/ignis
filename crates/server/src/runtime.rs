@@ -2263,7 +2263,8 @@ pub(crate) fn flash_next_load(
     let vram = ignis_core::residency::settle_staging_ring_keeping_items(
         &vram,
         |expert_cache_bytes| {
-            let options = ignis_core::flash_next::EngineOptions { expert_cache_bytes, ..options.clone() };
+            let options =
+                ignis_core::flash_next::EngineOptions { expert_cache_bytes, planned_staging_ring_bytes: 0, ..options.clone() };
             residency_pools(&options, &cat, &traffic).ok().map(|pools| pools.cache.staging_ring_bytes)
         },
         |ring| {
@@ -2341,6 +2342,10 @@ pub(crate) fn flash_next_load(
     let speculation_text = flash_next_speculation_text(speculation, lanes);
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
+    // GitHub #858: the ring the plan names, which the load reserves where it
+    // is wider than the load's own -- the placed one the settle kept for an
+    // image item -- so the leaf's item bound reads the plan's ring.
+    options.planned_staging_ring_bytes = vram.staging_ring_bytes;
     // GitHub #329 item 12, #857: the load's pools and its fixed part, the
     // pinned hot set, from the call `build_residency` makes with these same
     // options, so the plan names the split and the host plan charges the

@@ -30,7 +30,7 @@ use crate::residency::load::{
 use crate::residency::{
     default_prefetch_budget, fixed_part, holds_every_expert, lend_slots, min_slots_per_class,
     plan_expert_cache,
-    residency_table_bytes, staging_ring_bytes_for, warm_start_order, ExpertCachePlan, ExpertCachePlanError,
+    residency_table_bytes, staging_ring_bytes_reserved, warm_start_order, ExpertCachePlan, ExpertCachePlanError,
     ExpertCacheRequest, ExpertCatalog, ExpertLend, ExpertRebalance, ExpertSplit, ExpertTraffic, KClass, Lend,
     PinRefused, PinnedExperts, Rebalance,
 };
@@ -63,6 +63,13 @@ pub struct EngineOptions {
     pub experts_per_token: u32,
     /// The VRAM expert cache, split into the eight K-class pools.
     pub expert_cache_bytes: u64,
+    /// The prefill staging ring the server's VRAM plan names (GitHub #858):
+    /// the load reserves it where it is wider than its own, two layers of
+    /// the projections outside the fixed part
+    /// ([`crate::residency::staging_ring_bytes_reserved`]) -- the plan keeps
+    /// the placed ring of two whole layers where that one holds no image
+    /// item. 0, the load's own ring.
+    pub planned_staging_ring_bytes: u64,
     /// How the expert cache splits into its fixed part, the pinned hot set
     /// (GitHub #329 item 12): the calibration-hottest experts held in the
     /// cache's pools outside the LRU, with no copy in the host pool; and its
@@ -250,6 +257,7 @@ impl Default for EngineOptions {
             decode_lanes: DEFAULT_DECODE_LANES,
             experts_per_token: crate::moe::MoeGeometry::FLASH_NEXT.top_k,
             expert_cache_bytes: 12 << 30,
+            planned_staging_ring_bytes: 0,
             expert_split: ExpertSplit::default(),
             rebalance: None,
             lend: None,
@@ -482,9 +490,10 @@ impl std::fmt::Display for PoolsRefused {
 /// plan charges the host pool and names the pinned set from the same call
 /// with the same options (GitHub #329 item 12), so the plan and the load pin
 /// the same experts. The staging ring is two layers of the projections
-/// outside that pinned set ([`staging_ring_bytes_for`], GitHub #858): the
-/// cache's `staging_ring_bytes`, which the descriptor's halves and the lent
-/// slots take.
+/// outside that pinned set, or the plan's where that is wider
+/// ([`staging_ring_bytes_reserved`], GitHub #858): the cache's
+/// `staging_ring_bytes`, which the descriptor's halves and the lent slots
+/// take.
 pub fn residency_pools(
     options: &EngineOptions,
     catalog: &ExpertCatalog,
@@ -511,7 +520,8 @@ pub fn residency_pools(
     };
     let mut cache = plan_expert_cache(&request).map_err(PoolsRefused::Split)?;
     let pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
-    let staging_ring = staging_ring_bytes_for(catalog, options.expert_cache_bytes, &pinned);
+    let staging_ring =
+        staging_ring_bytes_reserved(catalog, options.expert_cache_bytes, &pinned, options.planned_staging_ring_bytes);
     cache.staging_ring_bytes = staging_ring;
     // The ring lent as the slots the split would add for its bytes: the
     // pins come out of both splits alike, so they cancel.
@@ -2282,6 +2292,21 @@ mod tests {
                 "{cache_bytes}: the ring outside the pinned set"
             );
         }
+        // A plan that kept the placed ring of two whole layers, for an image
+        // item the smaller ring would not hold: the load reserves that ring,
+        // lends it and hands it to the leaf, its split unmoved. An LRU at its
+        // minimum fixes experts in every layer here, so the load's own ring
+        // is the smaller one.
+        let vram = offloaded_vram(&catalog, tables, 15_000);
+        let own = EngineOptions { expert_cache_bytes: vram.expert_cache_bytes, expert_split: ExpertSplit::Lru(0), ..options.clone() };
+        let kept = EngineOptions { planned_staging_ring_bytes: vram.staging_ring_bytes, ..own.clone() };
+        let own_pools = residency_pools(&own, &catalog, &traffic).expect("load's split");
+        let kept_pools = residency_pools(&kept, &catalog, &traffic).expect("load's split at the kept ring");
+        assert!(own_pools.cache.staging_ring_bytes < vram.staging_ring_bytes, "{} {}", own_pools.cache.staging_ring_bytes, vram.staging_ring_bytes);
+        assert_eq!(kept_pools.cache.staging_ring_bytes, vram.staging_ring_bytes, "the plan's ring");
+        assert_eq!((kept_pools.cache.capacity(), &kept_pools.pinned), (own_pools.cache.capacity(), &own_pools.pinned));
+        let desc = residency_desc(&kept, &catalog, &kept_pools.cache, &kept_pools.pinned, 0, kept_pools.lend);
+        assert_eq!(2 * desc.staging_half_bytes, vram.staging_ring_bytes, "the leaf's ring");
     }
 
     /// Flash-Next's expert geometry: 48 layers of 512 experts at its eight

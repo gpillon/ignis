@@ -410,7 +410,8 @@ The VRAM plan's `prefill_staging` line on a load whose experts offload: two
 layers of the expert projections outside the **fixed part**, the heaviest such
 layer's twice, that a prefill step's misses and its next layer's lookahead are
 staged through, and that a **media encode** takes as its room between forwards
-(ADR 0087). A fixed projection is always a hit and never stages; an LRU one
+(ADR 0087); where that ring would hold no media item the two whole layers held,
+the plan and the load keep two whole layers. A fixed projection is always a hit and never stages; an LRU one
 counts, since a chunk can evict it (ADR 0107). It holds nothing once a
 forward's last layer ran. Between prefills it is lent to the **expert cache**
 (**lending**); a prefill step or a ring take while it is lent is refused. A

@@ -963,6 +963,20 @@ pub fn staging_ring_bytes_for(catalog: &ExpertCatalog, cache_bytes: u64, fixed: 
     if holds_every_expert(catalog, cache_bytes) { 0 } else { staging_ring_bytes_outside(catalog, fixed) }
 }
 
+/// The prefill staging ring a load reserves, and lends, beside the VRAM
+/// plan's ring `planned` (GitHub #858): its own ([`staging_ring_bytes_for`]),
+/// or the plan's where that is wider. [`settle_staging_ring_keeping_items`]
+/// keeps the placed ring of two whole layers where the load's own holds no
+/// image item, and the load then reserves that one, so the plan, the load
+/// and the device's item bound name one ring. A device-only load reserves
+/// none whatever the plan's; a `planned` of 0 is the load's own.
+pub fn staging_ring_bytes_reserved(catalog: &ExpertCatalog, cache_bytes: u64, fixed: &PinnedExperts, planned: u64) -> u64 {
+    match staging_ring_bytes_for(catalog, cache_bytes, fixed) {
+        0 => 0,
+        own => own.max(planned),
+    }
+}
+
 /// The most passes [`settle_staging_ring`] makes: each moves the cache by
 /// what the ring gave back, and the fixed part's share of those bytes in the
 /// heaviest layer -- a layer's worth of an even spread -- is all the next
@@ -1023,8 +1037,10 @@ pub fn settle_staging_ring(vram: &crate::VramPlan, mut ring_at: impl FnMut(u64) 
 /// (GitHub #858, ADR 0087): `item_bound` is the largest image item a ring of
 /// the bytes it is given holds, 0 where it holds none. A ring whose bound is
 /// 0 where the placed ring's is not ends the walk as a refused load does, so
-/// the plan keeps the last ring with an item above 0, or the placed one: a
-/// load the placed ring allowed vision on still allows it. Where the placed
+/// the plan keeps the last ring with an item above 0, or the placed one,
+/// which the load then reserves although its own at that cache holds no
+/// item ([`staging_ring_bytes_reserved`]): a load the placed ring allowed
+/// vision on still allows it. Where the placed
 /// ring allows none, or the load has no vision (a bound of 0 at every ring),
 /// it settles as [`settle_staging_ring`] does.
 pub fn settle_staging_ring_keeping_items(
