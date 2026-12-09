@@ -352,10 +352,8 @@ as its `dflash2` part, so DFlash2 drafts with no other file.
 | Id | `qwen4-35b-a3b-trellis-3bpw` | `qwen4-35b-a3b-nvfp4` |
 | Download | 27 GB (25.5 GiB) | 34 GB (31.3 GiB) |
 | Experts | 3 bits per weight on average | 4-bit floating point, 18.1 GB |
-| Where its experts run | In VRAM on a 32 GB card, and from 0.12.0 on a 24 GB card of every generation; from 0.12.0 on a 16 or 12 GB card of every generation, the rest stream from host RAM | On a Blackwell card: in VRAM where the card holds them, as on a 32 GB card at the context it adapts to; where it does not (a context you name, a desktop that takes more, a smaller card loaded by its path), the rest stream from host RAM |
+| Where its experts run | In VRAM on a 32 GB card, and from 0.12.0 on a 24 GB card of every generation; from 0.12.0 on a 16 or 12 GB card of every generation, the rest stream from host RAM | On a Blackwell card: in VRAM where the card holds them, as on a 32 GB card at the context its profile adapts to; at a `--vram-context-priority` above 0, a context you name, past the context's last step or on a smaller card loaded by its path, the rest stream from host RAM |
 | DFlash2 drafter | Beside it, a file of its own | Inside it |
-| `qwen4-35b-a3b` on a 32 GB Blackwell card | Its own id in 0.11.3 | Answered with it from 0.12.0 |
-| `qwen4-35b-a3b` on a 12, 16 or 24 GB card, or an RTX 30 or RTX 40 card of 12 GB or more | Answered with it from 0.12.0 | Refused |
 
 A written token multiplies the NVFP4 experts with its activations in 16 bits;
 a prompt's tokens, with them in 4 bits too, scaled by each layer's scale from
@@ -377,7 +375,7 @@ Qwen4-35B-A3B loads on:
 
 | Card | `qwen4-35b-a3b` loads | Host RAM | The other file |
 |---|---|---|---|
-| Blackwell, 32 GB or more: the RTX 5090, the RTX PRO 6000 | The NVFP4 file, 34 GB | None of its experts: its n-gram table, up to 11.5 GB, and 0.6 GB more with images | The trellis file, by its id: `--model-id qwen4-35b-a3b-trellis-3bpw`, or `model download qwen4-35b-a3b-trellis-3bpw`; 0.11.3's file under `--download-path` is kept, not fetched again |
+| Blackwell, 32 GB or more: the RTX 5090, the RTX PRO 6000 | The NVFP4 file, 34 GB | None of its experts where the card holds them, as at the context the profile adapts to (at a `--vram-context-priority` above 0, a context you name or past the last step, the rest stream from it): its n-gram table, up to 11.5 GB, and 0.6 GB more with images | The trellis file, by its id: `--model-id qwen4-35b-a3b-trellis-3bpw`, or `model download qwen4-35b-a3b-trellis-3bpw`; 0.11.3's file under `--download-path` is kept, not fetched again |
 | Blackwell, below 32 GB | The trellis file, 27 GB | [Host RAM for Qwen4-35B-A3B](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b) | The NVFP4 file, by its path (`--model-artifact`): its id is refused below the 32 GB class, `409 model_above_card_class`, and `model download` refuses it there too; the file is in [its repository](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) |
 | RTX 30 or RTX 40 | The trellis file, 27 GB | [Host RAM for Qwen4-35B-A3B](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b) | None: NVFP4 experts run on a Blackwell card only, so the NVFP4 file is refused by its id with `409 model_above_gpu_generation`, and by its path at the load |
 

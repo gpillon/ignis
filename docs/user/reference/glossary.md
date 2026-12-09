@@ -173,8 +173,8 @@ family. See [models and artifacts](../concepts/models-and-artifacts.md).
 
 **Family name.** From 0.12.0, a model's own id that no catalog entry has, which
 each of its files answers to: `qwen4-35b-a3b` loads the card's *class
-default*, the NVFP4 file on a 32 GB Blackwell card and the trellis file on any
-other card of 24 GB or more, and a request naming it is served by whichever of
+default*, the NVFP4 file on a Blackwell card of 32 GB or more and the trellis
+file on any other card of 12 GB or more, and a request naming it is served by whichever of
 its files is loaded. See
 [Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b).
 

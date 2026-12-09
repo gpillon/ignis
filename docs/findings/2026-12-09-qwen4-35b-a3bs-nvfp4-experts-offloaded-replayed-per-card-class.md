@@ -10,6 +10,7 @@
 - Topic: flash-next
 - Related: https://github.com/gpillon/ignis/issues/864, https://github.com/gpillon/ignis/issues/853,
   https://github.com/gpillon/ignis/issues/865,
+  [ADR 0108](../adr/0108-qwen4-35b-a3bs-experts-are-trellis-at-3-bits-on-every-card-and-nvfp4-in-a-second-file-on-blackwell-cards-of-32-gb-and-more.md), which records each card's file,
   [the trellis file's split replayed](2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md),
   [the NVFP4 file served on the RTX 5090](2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)
 - Superseded by: none
@@ -47,8 +48,9 @@ with the NVFP4 catalog: 12 GB at 256K tokens, 4.44 GB (trellis: 4.74); 16 GB at 
 15.48 GB of the 18.12 (trellis: every expert, device-only); 1 GiB short of every expert, 17.05 GB; and the rtx5090
 profile's lines as #854 logged them (8 lanes, undrafted) at 1M, every expert (device-only). The served rtx5090 load,
 with its MTP head and vision, lowers its context to 983,040 tokens to hold every expert at priority 0
-([served](2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)). The 4.44 GB cache is above the family's 4 GiB floor; the CPU test
-`qwen4_nvfp4_load` plans the same three classes and is refused only below that floor.
+([served](2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)).
+The 4.44 GB cache is above the family's floor, 4 GiB then (3.5 GiB since #863); the CPU test `qwen4_nvfp4_load`
+plans the same three classes and is refused only below that floor.
 
 **The matrix.** Demand MB a decoded token, 1 lane / 4 lanes / turns, in brackets against the all-LRU cache of the
 same budget; hit %; the host pool, every NVFP4 record outside the fixed part.
@@ -96,8 +98,9 @@ The `vram.expert_lru_bytes` field is per model family, not per expert format, so
 class. On `rtx-12gb` and `rtx-16gb` the profiles' `12G` already gives the NVFP4 file its whole cache. On `rtx-24gb`
 the trellis file is device-only at 1M and the value matters to it only when something else holds the card, while
 the NVFP4 file always offloads there: `4G` keeps 11.2 GB less of the NVFP4 experts in pinned host RAM at 0.6-1.2 MB a
-token more of demand (2.4-8.1 MB more of copies). Which file each class's family name answers with is the owner's choice (#865), with
-the served table.
+token more of demand (2.4-8.1 MB more of copies). The family name answers with the NVFP4 file on a Blackwell card of
+32 GB or more (ADR 0108); which file it answers with on a Blackwell card below 32 GB is the owner's choice (#865),
+with the served table.
 
 ## Implications
 
@@ -122,4 +125,5 @@ the served table.
 
 - The served table per class, trellis against NVFP4 (#864): first token at 8,192 and 65,536 tokens, writing at 1
   and 4 requests, host RAM pinned.
-- #865: the default file per class, the owner's choice.
+- #865: the default file on a Blackwell card below 32 GB, the owner's choice once the served table has both files
+  there.

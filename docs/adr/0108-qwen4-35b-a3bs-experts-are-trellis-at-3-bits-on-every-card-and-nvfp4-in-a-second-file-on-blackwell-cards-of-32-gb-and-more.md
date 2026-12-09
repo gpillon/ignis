@@ -19,18 +19,16 @@ the two files is the same bytes, the DFlash2 drafter apart.
     scale, at eight times the 16-bit rate: the experts were the largest item of a long prompt's first token.
   - A written row, decode or verify, multiplies them on 16-bit activations at every width, so its result does not
     depend on how many rows share its round (ADR 0056); writing is bound by the bytes it reads anyway.
-  - They offload as trellis experts do (ADR 0054, #864), through the residency's slot table, the shortfall paid as
-    the context priority says (ADR 0063), at the trellis file's floor; below it the refusal also names the trellis id.
+  - They offload as trellis experts do (ADR 0054, #864,
+    [replayed](../findings/2026-12-09-qwen4-35b-a3bs-nvfp4-experts-offloaded-replayed-per-card-class.md)), the
+    shortfall paid as the context priority says (ADR 0063); the cache's floor is the family's.
   - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
-- **Each card's file, the owner's choice.** `qwen4-35b-a3b` answers with the trellis file on every card older than
-  Blackwell and with the NVFP4 file on a Blackwell card of 32 GB or more, for the numbers below. A Blackwell card
-  below 32 GB keeps the trellis file until both files are measured on its class.
-- **The default on Blackwell cards of 32 GB and more.** The family name `qwen4-35b-a3b` answers there with the NVFP4
-  file, measured on the RTX 5090: a prompt's first token 15-18% sooner from 8,192 tokens up in every drafting arm,
-  writing within -3 to +4%, the written tokens nearer BF16 and the prompt's further, and half the KV room or less,
-  about a million tokens at a context of 983,040. The other file stays loadable by its id. Below that class the
-  family name answers with the trellis file and the NVFP4 file loads by its path, offloaded (#864); on another
-  generation the trellis file is the only one.
+- **Each card's file, the owner's choice.** The family name `qwen4-35b-a3b` answers with the NVFP4 file on a
+  Blackwell card of 32 GB or more, measured on the RTX 5090: a prompt's first token 15-18% sooner from 8,192 tokens
+  up in every drafting arm, writing within -3 to +4%, the written tokens nearer BF16 and the prompt's further, and
+  half the KV room or less, about a million tokens at a context of 983,040. It answers with the trellis file on every
+  card older than Blackwell and on a Blackwell card below 32 GB, where the NVFP4 file loads by its path, offloaded
+  (#864). Each file stays loadable by its id where it loads.
 
 ## Considered Options
 
@@ -40,5 +38,5 @@ the two files is the same bytes, the DFlash2 drafter apart.
   only if 16-bit writing measures slower than trellis.
 - **An NVFP4 MTP head**: NVFP4 writing measured 1-4% faster than trellis, too little for a second head; not made, on
   the owner's word.
-- **NVFP4 experts on the device only**: taken first (#847), while no route read them from the host.
+- **NVFP4 experts on the device only**: refuses every card that cannot hold all of them.
 - **NVFP4 for the dense matrices**: they stay the trellis file's FP8.
