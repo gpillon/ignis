@@ -10,7 +10,7 @@
 - Related: https://github.com/gpillon/ignis/issues/860, https://github.com/gpillon/ignis/issues/853,
   https://github.com/gpillon/ignis/issues/854, https://github.com/gpillon/ignis/issues/857
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B at a simulated 16 GB, undrafted: the expert residency's step falls from 0.92 to 0.60 ms a token at 1 request and from 1.10 to 0.95 at 4, writing 8.8% and 6.9% faster, the same tokens and the same policy decisions
+- Summary: RTX 5090, Qwen4-35B-A3B at a simulated 16 GB, undrafted: the expert residency's step falls from 0.92 to 0.60 ms a token at 1 request and from 1.10 to 0.95 at 4, writing 8.8% and 6.9% faster, the same tokens
 
 ## Question
 
@@ -19,7 +19,9 @@ lookahead's ranking and the prefetch's placement ahead of that copy on its branc
 what can a step that ranks and places faster, and whose next resolve does not wait for the copy, save at most, and
 what does it save?
 
-## The change
+## Evidence
+
+**The change** (`3f70b34`):
 
 - **The next layer's join, split.** The next layer's resolve waits for the previous layer's prefetch placement only
   (the tables it reads), and runs while that layer's prefetch copy still runs; its relocation and demand copies, and
@@ -27,15 +29,16 @@ what does it save?
   by the next resolve, which may now run before the copy has read it.
 - **The ranking, one block a row.** Each expert's thread counts the experts ahead of it and writes itself at that
   place, in place of a warp a row selecting the best once per place: the same ranking by BF16 value with ties to the
-  lower id, but a NaN logit now ranks after every number (the selection left its place to the order it met it in).
+  lower id. In this build a NaN logit ranked after every number (the selection left its place to the order it met it
+  in); spec #853's fix pass ranks it as -inf, as the router does, so the lookahead ranks as the router again
+  (`rank_key`, `kernel/src/residency.cu`; not yet run on the card).
 - **The placement, fewer serial loads.** The free-or-oldest slot's scan loads its slots' owners and stamps four at a
   time and keeps the slot of the block's minimum (no `slot_of` read); a placement loads before it stores; the lookahead
   rows are read eight ids at a time, each candidate's class kept beside it; a dropped candidate takes no barrier.
 
-The policy's decisions are the same: the same slots, hits, misses, evictions and prefetches (the GPU replay against
-the policy model, `crates/core/tests/expert_residency_gpu.rs`), the router lookahead and the prefetch budget unchanged.
-
-## Evidence
+The prefetch budget is unchanged. The GPU replay that holds the step's slots, hits, misses, evictions and prefetches
+to the policy model (`crates/core/tests/expert_residency_gpu.rs`) has not run on this change: it is owed to the
+spec's end. What was observed of the policy is the counters below.
 
 **Builds.** BEFORE: the CI build of `bb4dd6c` (#857's residency on the spec's integration branch); AFTER: the CI build
 of `3f70b34`, that commit and nothing else on it. Their release `ignis-server`, alone on the card under the GPU lock,
@@ -76,10 +79,17 @@ A layer's ranking takes 4.0 us against 9.4 at one request (5.2 against 8.8 at fo
 token (none BEFORE), the resolve itself 0.012 shorter / 0.004 longer.
 
 **What it could save at most** (written before the change, from the BEFORE traces; #854's what-if: each layer's wait
-shortened by the time removed ahead of its copy, the rest unmoved): the traced wait 0.627 / 0.864 would be 0.193 /
-0.541 with the ranking at 1.5 us, the placement at 4 us and the resolve beside the copy, and 0.174 / 0.533 with nothing
-ahead of the copy at all: at most about 0.43 / 0.32 ms a token, of the 0.92 / 1.10 the step costs. The floor is the
-prefetch copy itself, over the link, which this change does not touch.
+shortened by the time removed ahead of its copy, the rest unmoved), two scenarios: with the ranking at 1.5 us, the
+placement at 4 us and the resolve beside the copy, the traced wait 0.627 / 0.864 would be 0.193 / 0.541, at most
+about 0.43 / 0.32 ms a token saved; with nothing ahead of the copy at all, 0.174 / 0.533, about 0.45 / 0.33; of the
+0.92 / 1.10 the step costs. The floor is the prefetch copy itself, over the link, which this change does not touch.
+
+**Commands.** #854's legs and requests on each build, arms A and C
+(`tools/expert-residency-step/leg.sh` with `ARMS="A C" C_TRACED=first`, its README giving the command); the wait by
+`ignis-bench step-parts`, whose rule reads it under either join (`docs/agents/testing/bench.md`, "The expert
+residency's step in its parts"); the counters a pass by `py/passes.py`, the per-layer times and the what-ifs by
+`py/layers.py`, the resolve beside the copy by `py/hidden.py`, and A's text against C's by `py/same_text.py`, in the
+same directory.
 
 ## Finding
 
@@ -87,29 +97,50 @@ Observed, one request / four at once:
 
 - **The step costs 0.60 ms a token instead of 0.92 at one request, 0.95 instead of 1.10 at four: 0.32 and 0.15 ms
   less, 35% and 14% of it. The writing speed is 254.7 tokens a second instead of 234.2 (+8.8%), and 444.3 instead
-  of 415.7 at four (+6.9%).** That is 74% and 47% of the most the change could save (0.43 and 0.32, traced).
+  of 415.7 at four (+6.9%).** That is 74% and 47% of the most the change could save in the scenario written for it
+  (the ranking at 1.5 us, the placement at 4 us, the resolve beside the copy: 0.43 and 0.32, traced), and 71% and 45%
+  of the most with nothing ahead of the copy (0.45 and 0.33).
 - The saving is the round's wait on the previous layer's prefetch copy, 0.63 to 0.27 ms a token traced at one
-  request and 0.87 to 0.76 at four; the parts on the round's path keep their time (the resolve within 0.012, the
-  demand copy within 0.004).
-- Each part pays by itself: the ranking takes 58% / 40% less device time, the placement 46% / 24% less, and the
-  split join lets the resolve run beside the copy for 0.06 / 0.05 ms a token at a cost of at most 0.004. No part was
-  slower on the whole round: nothing was reverted.
+  request (0.36 less, for a step 0.32 shorter) and 0.87 to 0.76 at four (0.10 less, for a step 0.15 shorter); the
+  parts on the round's path keep their time (the resolve within 0.012, the demand copy within 0.004). At four the other
+  0.05 ms a token is not in the traced wait: noise (A's passes at four spread over 0.09 ms a token BEFORE) or a part
+  the trace does not show, not established.
 - At four the copy is what is left: 1.34 ms a token of copy, of which 0.76 still holds the round, near the 0.53 floor
   with nothing ahead of it.
-- The policy's decisions and the tokens are unchanged: at one request the same misses, prefetches and bytes pass for
-  pass, and the offloaded load writes the whole card's text.
+- The tokens are unchanged, and at one request so are the policy's counters: the same misses, prefetches and bytes
+  pass for pass, and the offloaded load writes the whole card's text. That every decision of the policy is the same
+  is the GPU replay's to show, owed.
+
+Inferred, from each part's device time (the parts were not run on and off one at a time; only the whole change was
+measured on the round):
+
+- Each part pays by itself: the ranking takes 58% / 40% less device time, the placement 46% / 24% less, and the
+  split join lets the resolve run beside the copy for 0.06 / 0.05 ms a token at a cost of at most 0.004. Nothing was
+  reverted.
+
+## Implications
+
+Inferred:
+
+- At four requests the round waits mostly on the prefetch copy itself: of its 0.76 ms a token traced, about 0.53
+  would stay with nothing ahead of the copy (BEFORE's what-if). Below that, only fewer or smaller copy bytes, or a
+  copy started earlier, shorten it; a faster ranking or placement gives at most the difference.
+- At one request the 0.60 ms a token the step still costs is about the traced wait (0.27) and the demand copy (0.32)
+  together: copies, not the step's own kernels.
 
 ## Limits and unknowns
 
 - A profiler's node trace lengthens a token (#854); the parts are read from the kernels' device time and the one wait,
   and the what-if waits assume the main path unmoved: they bound a change's gain, they do not predict it.
+- The parts were not switched on and off one at a time: each part's share of the round's saving is inferred from its
+  device time.
 - Drafting off, as in #854: a verify round's step was not measured.
+- What a NaN router logit does to the lookahead was not measured on a served load: this build ranked it after every
+  number; the spec's fix pass ranks it as -inf, as the router does, and has not run on the card.
+
+## Follow-ups
+
+- The GPU replay against the policy model and the kernel's residency tests, owed to spec #853's end:
+  `make gpu-run CMD='cargo test -p ignis-core --features cuda --test expert_residency_gpu -- --ignored'` and
+  `make gpu-run CMD='ctest --test-dir kernel/build -R ignis_kernel_residency_ --output-on-failure'`.
 - Flash-Next on the `rtx5090` profile at 1 and 4 requests: not done, by owner decision.
-- What a NaN router logit does to the lookahead: ranked after every number now, where the selection gave it a place of
-  the order it met it in; not measured on a served load.
-
-## Reproduce
-
-#854's commands (`docs/findings/2026-12-08-qwen4-35b-a3bs-expert-residency-step-in-its-parts-on-the-rtx-5090.md`,
-"Reproduce"), arms A and C, on each build; the wait by `ignis-bench step-parts`, whose rule reads it under either join
-(`docs/agents/testing/bench.md`, "The expert residency's step in its parts").
