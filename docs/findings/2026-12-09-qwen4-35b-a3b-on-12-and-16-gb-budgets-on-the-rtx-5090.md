@@ -41,7 +41,7 @@ holds the floor is the class's memory less what its cache has past the floor (`r
 | KV pool | 262,656 tokens, 0.92 GB (named) | 524,800 tokens, 2.03 GB (the offloaded default) |
 | weights / the program's scratch | 2.85 / 1.20 GB | 3.21 (the MTP head's 0.36 among them) / 1.44 GB |
 | expert cache, of 12,130,058,240 bytes | 6,510,424,592 (53.7%) | 9,092,060,944 (75.0%) |
-| smallest budget that holds the 3.5 GiB floor | 10,132,573,680 (9.44 GiB) | 11,846,166,768 (11.03 GiB) |
+| smallest budget that holds the 3.5 GiB floor | 10,132,573,680 (9.44 GiB) | 11,845,904,624 (11.03 GiB) |
 | host RAM planned, n-gram table whole | 26,975,311,872 | 26,984,230,912 |
 
 The host plan of each: the expert pool 12,130,058,240 (every expert, pinned: the LRU fixes nothing), the n-gram table
@@ -58,7 +58,7 @@ the GPU lock; L2 and L4 run the same server as both builds, mirrored, so their d
 | | MTP, 2 drafts | 224.6 / 303.5 / 252.0 / 257.2 | 503 | 0.879 / 6.178 / 5.769 / 0.128 | 6.59 GB |
 | L2, 12 GiB, 4 lanes, pool of one sequence, no drafter | chunk 2,048 | 216.2 / 260.8 / 257.9 / 265.0 | 228.2 | 0.910 / 6.200 / 5.501 / 2.241 | 6.81 GB |
 | | chunk 4,096 | 206.5 / 253.4 / 248.9 / 257.6 | 216.9 | 0.719 / 5.302 / 3.394 / 1.417 | 6.51 GB |
-| L3, 12 GiB, 4 lanes, 4,096, no drafter, one build | the default pool, 524,288 tokens | 174.5 / 224.2 / 212.0 / 231.2 | not run alike | 0.786 / 5.615 / 3.909 / 1.613 | 5.59 GB |
+| L3, 12 GiB, 4 lanes, 4,096, no drafter, one build | the default pool, 524,288 tokens | 174.5 / 224.2 / 212.0 / 231.2 | 175.0 | 0.786 / 5.615 / 3.909 / 1.613 | 5.59 GB |
 | L4, 16 GiB, 4 lanes, MTP at 5 rows | chunk 2,048 | 376.7 / 432.4 / 367.3 / 335.9 | 366.1 | 0.729 / 5.403 / 3.375 / 0.146 | 9.09 GB |
 | | chunk 4,096 | 351.3 / 423.6 / 361.1 / 328.3 | 320.5 | 0.673 / 4.986 / 2.484 / 0.127 | 8.79 GB |
 
