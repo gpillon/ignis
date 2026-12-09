@@ -3,12 +3,13 @@
 - Kind: experiment
 - Status: current
 - Observed: 2026-11-02
-- Last verified: 2026-11-04
+- Last verified: 2026-12-06
 - Scope: kernel / every CUDA translation unit of `ignis_kernel` and `ignis_vendor` and its op tests, the build's
   architecture target, the instructions each route needs; serving / `--profile auto` and the card class; models / which
   catalog entry depends on which route
 - Topic: host-and-gpu
 - Related: [GitHub #456](https://github.com/gpillon/ignis/issues/456), [GitHub #457](https://github.com/gpillon/ignis/issues/457),
+  [GitHub #871](https://github.com/gpillon/ignis/issues/871),
   [ADR 0005](../adr/0005-performance-first-principle.md),
   [ADR 0010](../adr/0010-vendored-reference-kernels.md),
   [ADR 0031](../adr/0031-vendored-kernel-bottleneck-exemption.md),
@@ -172,3 +173,11 @@ Inferred (not run on any of these cards):
 - [GitHub #457](https://github.com/gpillon/ignis/issues/457): a start on a card the kernels were not built for refuses
   by name, before the load.
 - Raw evidence: `.scratch/arch-probe/sm89-ninja-k0.log`, `.scratch/arch-probe/arch-probe.ps1`.
+
+> 2026-12-06, [GitHub #871](https://github.com/gpillon/ignis/issues/871): the sm_86 code of the ten kernels #810 added
+> to the list compiled into every card's code, read as SASS with no card: none has FP64 or an MMA instruction. The FP8
+> to f16 conversion of the paired GEMVs is emulated in software (`cuda_fp8.h`'s path, `e4m3x2_to_float2`) on sm_86, which
+> an RTX 30 card runs and an RTX 40 card runs too, the release building 86 and 120a and no sm_89: `proj_paired` is 363k
+> SASS instructions on sm_86 against 88k on sm_120a, and `out_paired` 259k against 52k. There are stack frames of 8 to
+> 16 bytes in 17 sm_86 instantiations, and out-of-line shuffles number 1,510 against 60. Not fixed, and its speed on
+> those cards unmeasured: an sm_89 target, or a conversion with no branch, is 0.12's, with #884.
