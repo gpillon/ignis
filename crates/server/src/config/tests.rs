@@ -1187,11 +1187,11 @@ fn a_malformed_pool_budget_is_a_usage_error() {
     }
 }
 
-/// ADR 0045 (AC 6): `--vram-allow-expert-cache-below-floor` is Flash-Next's;
-/// off by default, on from the flag or the environment, and refused on the
-/// 27B, which has no expert cache.
+/// ADR 0045 (AC 6): `--vram-allow-expert-cache-below-floor` is the expert
+/// models'; off by default, on from the flag or the environment, and ignored
+/// by the 27B, which has no expert cache (GitHub #729's rule).
 #[test]
-fn the_expert_cache_floor_opt_in_parses_and_refuses_the_27b() {
+fn the_expert_cache_floor_opt_in_parses_and_the_27b_ignores_it() {
     let default = config(&[]);
     assert!(!default.allow_expert_cache_below_floor);
     let flag = config(&["--vram-allow-expert-cache-below-floor"]);
@@ -1204,41 +1204,41 @@ fn the_expert_cache_floor_opt_in_parses_and_refuses_the_27b() {
     assert!(err.0.contains("IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR"), "{}", err.0);
     assert!(served_model_for(&flag, ModelFamily::FlashNext).is_ok());
     assert!(served_model_for(&default, ModelFamily::Qwen38_27b).is_ok());
-    let err = served_model_for(&flag, ModelFamily::Qwen38_27b).expect_err("no expert cache");
-    assert!(err.0.contains("--vram-allow-expert-cache-below-floor") && err.0.contains("27B"), "{}", err.0);
+    assert!(served_model_for(&flag, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
 }
 
-/// GitHub #329 item 12: `--vram-pinned-expert-bytes` is Flash-Next's: 0 (no
-/// pin) as the field's own default, 2 GiB under the default `rtx5090`
+/// GitHub #329 item 12: `--vram-pinned-expert-bytes` is the expert models':
+/// 0 (no pin) as the field's own default, 2 GiB under the default `rtx5090`
 /// profile (ADR 0055), a byte count from the flag, the environment or a
-/// file, changed only through a reload, refused on the 27B when named and
-/// dropped by a switch to it; the profile's value the 27B passes over. Each
-/// source is spelled as a refused pin names it (second review 2026-10-18).
+/// file, changed only through a reload, and ignored by the 27B, named or a
+/// profile's, neither refused nor dropped by a switch to it (GitHub #729's
+/// rule). Each source is spelled as a refused pin names it (second review
+/// 2026-10-18).
 #[test]
 fn the_pinned_expert_budget_is_0_by_default_2_gib_under_the_rtx5090_profile_and_flash_next_s() {
     let spelled = |config: &Config| config.basis.resolution().spelled("vram", "pinned_expert_bytes");
+    let pinned = |config: &Config| config.settings().vram.pinned_expert_bytes;
     let unprofiled = config(&["--profile", "none"]);
-    assert_eq!((unprofiled.pinned_expert_bytes, spelled(&unprofiled)), (0, "--vram-pinned-expert-bytes".to_owned()));
+    assert_eq!((pinned(&unprofiled), spelled(&unprofiled)), (0, "--vram-pinned-expert-bytes".to_owned()));
     let profiled = config(&[]);
-    assert_eq!(profiled.pinned_expert_bytes, 2 * GIB, "the rtx5090 profile");
+    assert_eq!(pinned(&profiled), 2 * GIB, "the rtx5090 profile");
     assert_eq!(spelled(&profiled), "vram.pinned_expert_bytes (profile rtx5090 in the built-in profiles)");
     assert!(served_model_for(&profiled, ModelFamily::Qwen38_27b).is_ok(), "a profile's value is passed over");
     let flag = config(&["--vram-pinned-expert-bytes", "1G"]);
-    assert_eq!((flag.pinned_expert_bytes, spelled(&flag)), (GIB, "--vram-pinned-expert-bytes".to_owned()));
+    assert_eq!((pinned(&flag), spelled(&flag)), (GIB, "--vram-pinned-expert-bytes".to_owned()));
     let env = env_map(&[("IGNIS_VRAM_PINNED_EXPERT_BYTES", "2G")]);
     let from_env = expect_config(resolve(&[], env).expect("env"));
-    assert_eq!((from_env.pinned_expert_bytes, spelled(&from_env)), (2 * GIB, "IGNIS_VRAM_PINNED_EXPERT_BYTES".to_owned()));
+    assert_eq!((pinned(&from_env), spelled(&from_env)), (2 * GIB, "IGNIS_VRAM_PINNED_EXPERT_BYTES".to_owned()));
     let files = MemFiles::with(&[("c.yaml", "vram:\n  pinned_expert_bytes: 1536M\n")]);
     let from_file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
-    assert_eq!(from_file.pinned_expert_bytes, 1536 << 20);
+    assert_eq!(pinned(&from_file), 1536 << 20);
     assert!(spelled(&from_file).starts_with("vram.pinned_expert_bytes (") && spelled(&from_file).contains("c.yaml"), "{}", spelled(&from_file));
     let meta = schema::field("vram", "pinned_expert_bytes").expect("declared");
     assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped);
     assert!(served_model_for(&flag, ModelFamily::FlashNext).is_ok());
-    let err = served_model_for(&flag, ModelFamily::Qwen38_27b).expect_err("no expert cache");
-    assert!(err.0.contains("--vram-pinned-expert-bytes") && err.0.contains("27B"), "{}", err.0);
+    assert!(served_model_for(&flag, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
     let (fitted, dropped) = fit_to_family(&flag, ModelFamily::Qwen38_27b).unwrap();
-    assert_eq!((fitted.pinned_expert_bytes, dropped), (0, vec!["--vram-pinned-expert-bytes".to_owned()]));
+    assert_eq!((pinned(&fitted), dropped), (0, Vec::<String>::new()), "ignored, not dropped");
 }
 
 /// GitHub #857 (ADR 0055): one field splits an offloaded expert cache into
@@ -1288,13 +1288,12 @@ fn one_field_splits_the_expert_cache_and_both_named_are_refused() {
     assert!(err.contains("mutually exclusive"), "{err}");
     let meta = schema::field("vram", "expert_lru_bytes").expect("declared");
     assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped);
-    // The 27B has no expert cache: the field named is refused there.
-    let err = served_model_for(&lru, ModelFamily::Qwen38_27b).expect_err("no expert cache");
-    assert!(err.0.contains("--vram-expert-lru-bytes") && err.0.contains("27B"), "{}", err.0);
+    // The 27B has no expert cache: the field named is ignored there.
+    assert!(served_model_for(&lru, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
 }
 
 /// GitHub #857: an offloaded load's floor is its family's unless named; the
-/// operator's floor reaches the load, and the 27B refuses it.
+/// operator's floor reaches the load, and the 27B ignores it.
 #[test]
 fn the_expert_cache_floor_is_the_family_s_unless_named() {
     let default = config(&[]);
@@ -1305,8 +1304,83 @@ fn the_expert_cache_floor_is_the_family_s_unless_named() {
     assert_eq!(shape.expert_cache_floor_for(ModelFamily::Qwen4_35bA3b), 6 * GIB);
     let meta = schema::field("vram", "expert_cache_floor_bytes").expect("declared");
     assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped);
-    let err = served_model_for(&named, ModelFamily::Qwen38_27b).expect_err("no expert cache");
-    assert!(err.0.contains("--vram-expert-cache-floor-bytes") && err.0.contains("27B"), "{}", err.0);
+    assert!(served_model_for(&named, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
+}
+
+/// GitHub #729's rule, as for the expert cache's levers (GitHub #783), for
+/// its floor and split (GitHub #329 item 12, #857) and the context priority
+/// (#861): the 27B, which has no expert cache, ignores each of the five
+/// where it is named, from a flag, the environment, a file or the effective
+/// document of an expert model's start, on a switch and in a live patch,
+/// neither refusing nor dropping one, and starts as it does without them.
+/// The pinned hot set's bytes and the LRU's both written are still refused:
+/// one value against another, which no model takes.
+#[test]
+fn the_27b_ignores_the_expert_cache_s_floor_and_split_and_the_context_priority() {
+    let plain = config(&[]).for_family(ModelFamily::Qwen38_27b).expect("a 27B start");
+    let as_plain = |the_27b: &Config, how: &str| {
+        assert_eq!(
+            (
+                the_27b.allow_expert_cache_below_floor,
+                the_27b.expert_cache_floor_bytes,
+                the_27b.expert_split,
+                the_27b.settings().vram.context_priority
+            ),
+            (
+                plain.allow_expert_cache_below_floor,
+                plain.expert_cache_floor_bytes,
+                plain.expert_split,
+                plain.settings().vram.context_priority
+            ),
+            "{how}"
+        );
+    };
+    let pinned = [
+        "--vram-allow-expert-cache-below-floor",
+        "--vram-expert-cache-floor-bytes",
+        "6G",
+        "--vram-pinned-expert-bytes",
+        "1G",
+        "--vram-context-priority",
+        "50",
+    ];
+    let lru = ["--vram-expert-lru-bytes", "8G", "--vram-context-priority", "0"];
+    for flags in [&pinned[..], &lru[..]] {
+        let named = config(flags);
+        assert!(served_model_for(&named, ModelFamily::Qwen38_27b).is_ok(), "{flags:?}");
+        let the_27b = named.for_family(ModelFamily::Qwen38_27b).unwrap_or_else(|e| panic!("a 27B start refused {flags:?}: {e}"));
+        as_plain(&the_27b, "a 27B start passes them over");
+        let qwen4 = named.for_family(ModelFamily::Qwen4_35bA3b).expect("Qwen4-35B-A3B's");
+        assert_ne!(qwen4.settings().vram.context_priority, plain.settings().vram.context_priority, "Qwen4-35B-A3B takes them");
+        let (switched, dropped) = fit_to_family(&qwen4, ModelFamily::Qwen38_27b).expect("a switch to the 27B");
+        assert!(dropped.is_empty(), "a switch drops none of them: {dropped:?}");
+        as_plain(&switched, "switched");
+        let document = Format::Yaml.write(&file::effective_document(&qwen4));
+        let files = MemFiles::with(&[("e.yaml", &document)]);
+        let read = with_files(&["--config", "e.yaml"], no_env, &files).and_then(|read| read.for_family(ModelFamily::Qwen38_27b));
+        as_plain(&read.unwrap_or_else(|e| panic!("a 27B start from {flags:?}'s effective document: {e}\n{document}")), "effective document");
+    }
+    let env = env_map(&[("IGNIS_VRAM_CONTEXT_PRIORITY", "50"), ("IGNIS_VRAM_EXPERT_LRU_BYTES", "8G")]);
+    let from_env = expect_config(resolve(&[], env).expect("env")).for_family(ModelFamily::Qwen38_27b);
+    as_plain(&from_env.expect("from the environment"), "from the environment");
+    let files = MemFiles::with(&[("c.yaml", "vram:\n  expert_cache_floor_bytes: 6G\n  pinned_expert_bytes: 1G\n  context_priority: 0\n")]);
+    let from_file = with_files(&["--config", "c.yaml"], no_env, &files).and_then(|read| read.for_family(ModelFamily::Qwen38_27b));
+    as_plain(&from_file.expect("from a file"), "from a file");
+    for (name, raw) in [
+        ("allow_expert_cache_below_floor", "true"),
+        ("expert_cache_floor_bytes", "6G"),
+        ("pinned_expert_bytes", "1G"),
+        ("expert_lru_bytes", "8G"),
+        ("context_priority", "0"),
+    ] {
+        let mut patch = source::Layer::default();
+        let spelling = format!("vram.{name} (patch)");
+        patch.set(schema::field("vram", name).unwrap(), None, source::Candidate { raw: raw.into(), spelling }).unwrap();
+        let patched = plain.with_patch(&patch).unwrap_or_else(|e| panic!("a patch of {name} on a running 27B: {e}"));
+        as_plain(&patched, name);
+    }
+    let both = refused(&["--vram-pinned-expert-bytes", "1G", "--vram-expert-lru-bytes", "8G"]);
+    assert!(both.contains("mutually exclusive"), "{both}");
 }
 
 /// Flash-Next's expert cache rebalancing (its class pools following the
@@ -5771,8 +5845,8 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
             "the 5090's: {card:?}"
         );
         assert_eq!(
-            (fitted.vision, fitted.pinned_expert_bytes, fitted.ngram_hot_bytes, fitted.vram),
-            (rtx5090.vision, rtx5090.pinned_expert_bytes, rtx5090.ngram_hot_bytes, rtx5090.vram),
+            (fitted.vision, fitted.settings().vram.pinned_expert_bytes, fitted.ngram_hot_bytes, fitted.vram),
+            (rtx5090.vision, rtx5090.settings().vram.pinned_expert_bytes, rtx5090.ngram_hot_bytes, rtx5090.vram),
             "the 5090's: {card:?}"
         );
     }
@@ -5913,8 +5987,8 @@ fn the_context_step_is_every_adapting_models_and_the_spare_reservation_the_27bs(
 
 /// #861: `vram.context_priority` is a whole percent, 0 to 100, by flag, env
 /// or file, the expert models' alone: the 27B, whose ladder adapts by its
-/// own criterion, refuses an explicit value by name, and anything past 100
-/// is refused.
+/// own criterion, ignores it (GitHub #729's rule), and anything past 100 is
+/// refused.
 #[test]
 fn the_context_priority_is_a_percent_the_expert_models_take() {
     assert_eq!(DEFAULT_CONTEXT_PRIORITY, 100);
@@ -5923,8 +5997,7 @@ fn the_context_priority_is_a_percent_the_expert_models_take() {
         let fitted = half.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}"));
         assert_eq!(fitted.settings().vram.context_priority, 50, "{family:?}");
     }
-    let err = served_model_for(&half, ModelFamily::Qwen38_27b).expect_err("the expert models'").0;
-    assert!(err.contains("--vram-context-priority"), "{err}");
+    assert!(served_model_for(&half, ModelFamily::Qwen38_27b).is_ok(), "the expert models': ignored");
     let from_env = expect_config(resolve(&[], env_map(&[("IGNIS_VRAM_CONTEXT_PRIORITY", "0")])).expect("resolve"));
     assert_eq!(from_env.for_family(ModelFamily::FlashNext).unwrap().settings().vram.context_priority, 0);
     let files = MemFiles::with(&[("c.yaml", "vram:\n  qwen435ba3b:\n    context_priority: 25\n")]);
@@ -6282,7 +6355,7 @@ fn qwen4_35b_a3bs_whole_trained_context_needs_no_yarn() {
 #[test]
 fn the_expert_settings_are_each_models_own() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    let pinned = |config: &Config, family: ModelFamily| config.for_family(family).unwrap().pinned_expert_bytes;
+    let pinned = |config: &Config, family: ModelFamily| config.for_family(family).unwrap().settings().vram.pinned_expert_bytes;
     let profile = config(&["--profile", "rtx5090"]);
     assert_eq!((pinned(&profile, ModelFamily::FlashNext), pinned(&profile, qwen4)), (2 * GIB, 0));
     for (flags, env, files) in [
@@ -6300,7 +6373,7 @@ vram:
     let patch = patch_of(&[("vram", "pinned_expert_bytes", "3G")]);
     for (running, other) in [(qwen4, ModelFamily::FlashNext), (ModelFamily::FlashNext, qwen4)] {
         let patched = config(&["--profile", "none"]).for_family(running).unwrap().with_patch(&patch).unwrap();
-        assert_eq!((patched.pinned_expert_bytes, pinned(&patched, other)), (3 * GIB, 0), "patched on {running:?}");
+        assert_eq!((patched.settings().vram.pinned_expert_bytes, pinned(&patched, other)), (3 * GIB, 0), "patched on {running:?}");
         let document = file::effective_document(&patched);
         assert!(document["vram"].get("pinned_expert_bytes").is_none(), "a start of the 27B reads the group: {document}");
         assert_eq!(document["vram"][field::scope(running)]["pinned_expert_bytes"], "3G", "{document}");

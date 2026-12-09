@@ -249,7 +249,6 @@ async fn main() {
         allow_expert_cache_below_floor: _,
         // Read through `EngineShape`, like the other load-shape knobs.
         expert_cache_floor_bytes: _,
-        pinned_expert_bytes: _,
         expert_split: _,
         expert_rebalance: _,
         expert_lend: _,

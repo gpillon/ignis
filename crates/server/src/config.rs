@@ -532,10 +532,6 @@ pub struct Config {
     /// (`--vram-expert-cache-floor-bytes`, GitHub #857). `None`: the model
     /// family's (12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B).
     pub expert_cache_floor_bytes: Option<u64>,
-    /// The pinned hot set's bytes as resolved (`--vram-pinned-expert-bytes`,
-    /// GitHub #329 item 12); what a load splits by is [`Config::expert_split`].
-    /// The 27B, which has no expert cache, refuses it.
-    pub pinned_expert_bytes: u64,
     /// How an offloaded expert model's expert cache splits into its fixed
     /// part and its LRU (GitHub #857, ADR 0055): `--vram-expert-lru-bytes`
     /// when it is set and the pinned hot set's bytes were not written
@@ -1670,7 +1666,6 @@ fn derive(
         vram,
         allow_expert_cache_below_floor: s.vram.allow_expert_cache_below_floor,
         expert_cache_floor_bytes: s.vram.expert_cache_floor_bytes,
-        pinned_expert_bytes: s.vram.pinned_expert_bytes,
         expert_split,
         expert_rebalance: s.vram.expert_rebalance.then_some(ignis_core::residency::ExpertRebalance {
             period_rounds: s.vram.expert_rebalance_rounds,
@@ -2017,11 +2012,12 @@ pub(crate) const DRAFT_FIELDS: [&str; 10] = [
     "shape_period_ratios",
 ];
 
-/// The `vram.` fields of the expert cache's levers (GitHub #783, #784):
-/// what only a load whose experts stream runs, and what the 27B
+/// The `vram.` fields of the expert cache's levers (GitHub #783, #784), its
+/// floor and split (GitHub #329 item 12, #857) and the context priority
+/// (#861): what only a load whose experts stream runs, and what the 27B
 /// and a load whose cache holds every expert ignore, neither refused nor
 /// dropped ([`field::FieldMeta::is_expert_cache_lever`]).
-pub(crate) const EXPERT_CACHE_LEVERS: [&str; 7] = [
+pub(crate) const EXPERT_CACHE_LEVERS: [&str; 12] = [
     "expert_rebalance",
     "expert_rebalance_rounds",
     "expert_extent_bytes",
@@ -2029,6 +2025,11 @@ pub(crate) const EXPERT_CACHE_LEVERS: [&str; 7] = [
     "expert_rebalance_min_gain",
     "expert_lend",
     "expert_lend_after_rounds",
+    "allow_expert_cache_below_floor",
+    "expert_cache_floor_bytes",
+    "pinned_expert_bytes",
+    "expert_lru_bytes",
+    "context_priority",
 ];
 
 /// GitHub #733: the window an unscoped backend takes where `resolution`,
