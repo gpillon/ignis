@@ -11,8 +11,9 @@
 //     on the stream right after the step, reads every one's own bytes; once the stream is done,
 //     every prefetched projection holds its own bytes (none was left uncopied);
 //   - the lookahead's ranking from logits (rank_lookahead, one block a row since #860), seen in the
-//     order a whole step prefetches: by BF16 value, -0 and +0 tied, ties to the lower id, a NaN
-//     after every number.
+//     order a whole step prefetches: by BF16 value, -0 and +0 tied, a NaN as -inf (the router's
+//     rule), ties to the lower id; and at two rows and a width below the experts, each row's ranking
+//     cut at the width, taken place by place across the rows, a repeat kept where it first appears.
 // Same no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
 
 #include "ignis_residency.h"
@@ -270,7 +271,8 @@ int main() {
     RES_OK(ignis_residency_create(&wide, k2.data(), offsets.data(), &w));
     const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
     const float logits[kExperts] = {nan, 1.0F, -0.0F, 0.0F, 2.0F, 1.0F, -inf, -1.0F};
-    const int32_t want[kExperts] = {4, 1, 5, 2, 3, 7, 6, 0};
+    // 2; 1 and 1 (by id); -0 and +0 (by id); -1; then NaN and -inf, both -inf (by id).
+    const int32_t want[kExperts] = {4, 1, 5, 2, 3, 7, 0, 6};
     float *d_logits = nullptr;
     CUDA_OK(cudaMalloc(&d_logits, sizeof(logits)));
     CUDA_OK(cudaMemcpy(d_logits, logits, sizeof(logits), cudaMemcpyHostToDevice));
@@ -288,9 +290,49 @@ int main() {
       ordered = ordered && key == want_key;
       if ((i & 1) == 0) got += std::to_string((key - 2 * kExperts) / 2) + " ";
     }
-    check(ordered, "the lookahead ranks 4 1 5 2 3 7 6 0 (the NaN last, -0 and +0 tied by id); got " + got);
+    check(ordered, "the lookahead ranks 4 1 5 2 3 7 0 6 (the NaN as -inf, -0 and +0 tied by id); got " + got);
     ignis_residency_free(w);
     CUDA_OK(cudaFree(d_logits));
+  }
+
+  // Two rows at a width of 3 of the 8 experts: each row's own top 3 at its own offset, the rest
+  // cut, prefetched place by place across the rows (row 0's first, row 1's first, row 0's second,
+  // ...), a repeat kept where it first appears.
+  {
+    ignis_residency_desc two = desc;
+    two.max_tokens = 2;
+    two.lookahead_width = 3;
+    ignis_residency *w = nullptr;
+    RES_OK(ignis_residency_create(&two, k2.data(), offsets.data(), &w));
+    const float logits[2 * kExperts] = {
+        0.0F, 5.0F, 1.0F, 4.0F, 2.0F, 3.0F, 0.0F, 0.0F,   // row 0: 1 3 5, then 4 2 ...
+        6.0F, 0.0F, 0.0F, 5.0F, 0.0F, 0.0F, 0.0F, 4.0F};  // row 1: 0 3 7, then 1 2 ...
+    const int32_t ids2[2 * kTopK] = {0, 1, 0, 1};
+    // Place 0: 1, 0; place 1: 3, 3 (kept at row 0's); place 2: 5, 7.
+    const int32_t want[5] = {1, 0, 3, 5, 7};
+    float *d_logits = nullptr;
+    int32_t *d_ids2 = nullptr;
+    CUDA_OK(cudaMalloc(&d_logits, sizeof(logits)));
+    CUDA_OK(cudaMalloc(&d_ids2, sizeof(ids2)));
+    CUDA_OK(cudaMemcpy(d_logits, logits, sizeof(logits), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_ids2, ids2, sizeof(ids2), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaDeviceSynchronize());
+    RES_OK(ignis_residency_step(w, 0, IGNIS_RESIDENCY_DECODE, d_ids2, 2, d_logits, stream));
+    CUDA_OK(cudaStreamSynchronize(stream));
+    ignis_residency_report head{};
+    std::vector<uint32_t> entries(static_cast<std::size_t>(IGNIS_RESIDENCY_LISTS) * 4 * kExperts);
+    RES_OK(ignis_residency_last_report(w, 0, &head, entries.data(), 4 * kExperts));
+    std::string got;
+    bool ordered = head.count[4] == 2 * 5;
+    for (uint32_t i = 0; i < head.count[4] && i < 4 * kExperts; ++i) {
+      const uint32_t key = entries[4 * 4 * kExperts + i];
+      ordered = ordered && i < 2 * 5 && key == 2 * kExperts + 2 * static_cast<uint32_t>(want[i / 2]) + (i & 1);
+      if ((i & 1) == 0) got += std::to_string((key - 2 * kExperts) / 2) + " ";
+    }
+    check(ordered, "two rows at a width of 3 prefetch 1 0 3 5 7; got " + got);
+    ignis_residency_free(w);
+    CUDA_OK(cudaFree(d_logits));
+    CUDA_OK(cudaFree(d_ids2));
   }
 
   ignis_residency_free(r);

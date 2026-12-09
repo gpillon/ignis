@@ -1301,9 +1301,10 @@ __global__ void copy_jobs_timed(const Job *jobs, const uint32_t *n_jobs, State *
 }
 
 // A BF16-rounded logit's place in the ranking's order, as an unsigned key: a larger number a
-// larger key, -0 and +0 one key (they compare equal), a NaN 0, below every number.
+// larger key, -0 and +0 one key (they compare equal), a NaN -inf's, as the router's pick_key reads
+// it (moe_router_select.cuh). Every key is above 0, the one a thread past the experts writes.
 __device__ __forceinline__ uint32_t rank_key(float v) {
-  if (v != v) return 0;
+  if (v != v) v = -INFINITY;
   const uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -1314,11 +1315,10 @@ __device__ __forceinline__ uint32_t ranks_ahead(uint32_t kj, uint32_t j, uint32_
 }
 
 // Each row's top `width` experts by BF16-rounded logit, ties to the lower id, best first: the
-// router's own ranking (ignis_moe.h); places from `experts` up are holes (-1). GitHub #860: one
-// block a row (launched with `rank_threads`), one thread an expert, which counts the experts ahead
-// of it and writes itself at that place when it is below `width` -- in place of a warp a row
-// selecting the best `width` times over. The same ranking but for a NaN logit, which now ranks
-// after every number (NaNs by id); the selection left a NaN's place to the order it met it in.
+// router's own ranking (ignis_moe.h), a NaN read as -inf as it reads one; places from `experts` up
+// are holes (-1). GitHub #860: one block a row (launched with `rank_threads`), one thread an expert,
+// which counts the experts ahead of it and writes itself at that place when it is below `width` --
+// in place of a warp a row selecting the best `width` times over.
 __global__ void __launch_bounds__(IGNIS_MOE_MAX_EXPERTS)
     rank_lookahead(const float *logits, uint32_t rows, uint32_t experts, uint32_t width, int32_t *out) {
   __shared__ __align__(16) uint32_t s_key[IGNIS_MOE_MAX_EXPERTS];

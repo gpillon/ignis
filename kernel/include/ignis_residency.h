@@ -268,8 +268,8 @@ int32_t ignis_residency_admit_finish(struct ignis_residency *r);
  * next layer's router applied to this layer's MoE input, device fp32 `[tokens][experts]` (the
  * `logits` scratch of ignis_moe_router), or NULL for none (the last layer, or no prefetch):
  * residency ranks each row's top `lookahead_width` experts itself (`prefill_lookahead_width` in
- * a prefill step; its width throughout below), as the router ranks (logits rounded to BF16,
- * ties to the lower id; a NaN logit after every number). A step whose width is 0 has no lookahead. `phase` is
+ * a prefill step; its width throughout below), as the router ranks (logits rounded to BF16, a NaN
+ * as -inf, ties to the lower id). A step whose width is 0 has no lookahead. `phase` is
  * IGNIS_RESIDENCY_DECODE or _PREFILL. A prefill step while the ring is lent (after ignis_residency_lend,
  * before its ignis_residency_hand_back) would stage over lent slots: it is refused and changes nothing,
  * as the policy model refuses it. The check runs when the step is called, so it does not hold for a
@@ -322,9 +322,11 @@ int32_t ignis_residency_step_demand_routed(struct ignis_residency *r, uint32_t l
                                            uint32_t tokens, void *stream, void **lookahead_stream);
 
 /* Joins the prefetch copies of the last step into `stream` (see the capture rules above).
- * Steps do it themselves, after their resolve (GitHub #860). After a capture that failed with a fork open, the
- * wait on its dead event fails once; the fork is forgotten either way (its copies never ran),
- * so the next step runs normally. */
+ * Steps do it themselves, after their resolve (GitHub #860). After a capture that failed with a fork
+ * open, the caller calls it before the next step: the wait on the dead capture's event fails once
+ * and the fork is forgotten either way (its copies never ran), so the steps after it run normally.
+ * A step called first may fail on that event after enqueuing its resolve, which has already
+ * written the tables: it returns -1 with slots naming bytes no copy wrote. */
 int32_t ignis_residency_join(struct ignis_residency *r, void *stream);
 
 /* What residency counted since creation, 1:1 with crates/core's ResidencyCounters; `[class]
