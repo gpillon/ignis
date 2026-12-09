@@ -61,6 +61,8 @@ int32_t prepare(int device) {
 
 int32_t cluster_size(int device) { return g_cluster_size[device].load(); }
 
+int32_t staged_grid(int device) { return g_staged_grid[device].load(); }
+
 uint64_t workspace_bytes(uint32_t decode_tokens, uint32_t prefill_tokens) {
   return workspace_layout(decode_tokens, prefill_tokens).total;
 }
@@ -87,7 +89,7 @@ int32_t require_prepared(const char *op, DecodeLaunch *decode) {
 }
 
 extern const MoeSet kSet;
-const MoeSet kSet = {kGeometry,       IGNIS_MOE_SET_NAME, prepare,        cluster_size,   workspace_bytes,
-                     router_logits,   router,             experts_decode, experts_prefill};
+const MoeSet kSet = {kGeometry,       IGNIS_MOE_SET_NAME, prepare,        cluster_size,   staged_grid,
+                     workspace_bytes, router_logits,      router,         experts_decode, experts_prefill};
 
 }  // namespace ignis_moe::IGNIS_MOE_SET

@@ -1015,21 +1015,26 @@ void set_environment(const char *name, const char *value) {
 
 // GitHub #862: the load's prepares (ignis_moe_prepare, then fn_hc_prepare, as program.cu runs them)
 // under IGNIS_SM120A_ROUTES=0 take none of the sm_120a set's routes this test can see -- the mix's
-// prefill products and the MoE decode clusters -- and, the variable removed, the card's own again.
+// prefill products, the MoE decode clusters and the staged decode kernel's grid -- and, the
+// variable removed, the card's own again. On a card without the sm_120a image the staged grid is 0
+// either way.
 void routes_switch() {
   const bool products = ignis::flash_next::hc_prefill::here();
   const int32_t clusters = ignis_moe_decode_cluster_size(&kGeometry);
+  const int32_t staged = ignis_moe_decode_staged_grid(&kGeometry);
   set_environment("IGNIS_SM120A_ROUTES", "0");
   check(ignis_moe_prepare(&kGeometry) == 0, std::string("IGNIS_SM120A_ROUTES=0: the MoE prepare runs: ") +
                                                 ignis_moe_last_error());
   ignis::flash_next::fn_hc_prepare();
   check(!ignis::flash_next::hc_prefill::here(), "IGNIS_SM120A_ROUTES=0: the mix's prefill products are not taken");
   check(ignis_moe_decode_cluster_size(&kGeometry) == 0, "IGNIS_SM120A_ROUTES=0: no MoE decode cluster");
+  check(ignis_moe_decode_staged_grid(&kGeometry) == 0, "IGNIS_SM120A_ROUTES=0: no staged MoE decode grid");
   set_environment("IGNIS_SM120A_ROUTES", nullptr);
   check(ignis_moe_prepare(&kGeometry) == 0, std::string("unset: the MoE prepare runs: ") + ignis_moe_last_error());
   ignis::flash_next::fn_hc_prepare();
   check(ignis::flash_next::hc_prefill::here() == products, "unset: the mix's prefill products are the card's own");
   check(ignis_moe_decode_cluster_size(&kGeometry) == clusters, "unset: the MoE decode clusters are the card's own");
+  check(ignis_moe_decode_staged_grid(&kGeometry) == staged, "unset: the staged MoE decode grid is the card's own");
 }
 
 }  // namespace

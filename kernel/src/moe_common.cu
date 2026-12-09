@@ -220,6 +220,13 @@ extern "C" int32_t ignis_moe_decode_cluster_size(const struct ignis_moe_geometry
   return set->cluster_size(device);
 }
 
+extern "C" int32_t ignis_moe_decode_staged_grid(const struct ignis_moe_geometry *geometry) {
+  const MoeSet *set = moe_set("ignis_moe_decode_staged_grid", geometry);
+  int device = 0;
+  if (set == nullptr || cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMoeMaxDevices) return 0;
+  return set->staged_grid(device);
+}
+
 extern "C" uint64_t ignis_moe_workspace_bytes(const struct ignis_moe_geometry *geometry, uint32_t decode_tokens,
                                               uint32_t prefill_tokens) {
   const MoeSet *set = moe_set("ignis_moe_workspace_bytes", geometry);
