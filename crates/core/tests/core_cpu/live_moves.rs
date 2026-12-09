@@ -1796,6 +1796,60 @@ fn a_write_for_retained_state_gives_way_to_the_demotion_that_makes_a_move_into_k
 }
 
 #[test]
+fn with_no_room_standing_the_write_for_retained_state_an_admission_starts_gives_way_to_the_demotion_that_makes_its_room() {
+    // As above, on a load with four retained slots: P's prefix and its
+    // checkpoint leave two free, so KV-RAM keeps no room standing and writes
+    // nothing before I arrives. I's need gives P's checkpoint up, and KV-RAM
+    // starts sending X's blob to the disk to take it. A's move into KV-RAM
+    // then finds that write under way: its commit would not make A's room
+    // and M's demotion with X staying would, so the write gives way, and I
+    // waits for M's file alone. X's blob stays in KV-RAM. The hold on writes
+    // for retained state tried on #766 sent X's blob down first, which alone
+    // does not make the room, then M's: I waited for two files, and X left
+    // KV-RAM.
+    let compute = Arc::new(mock_writing_beside_a_live_snapshot().with_withdrawal_drain(3 * WRITE));
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 230, kv_disk_capacity_bytes: 1 << 20, retained_slots: 4, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let x = agent_checkpoint_in_kv_ram(&mut run);
+    let a = run.submit(live(2000, 348), RequestClass::Agent); // 22 pages
+    let m = run.submit(live(200, 476), RequestClass::Agent); // 30 pages
+    run.until(|run| run.tokens(m).len() >= 120);
+    let h = run.submit(live(500, 572), RequestClass::Interactive); // 36 pages
+    run.until(|run| run.evicted(m));
+    let p = run.submit(turn_from(3000, 4), RequestClass::Interactive); // 5 pages and a tail page
+    run.until(|run| run.done(p));
+    assert_eq!(run.sched.retained_tail_pages(), 1, "P left its checkpoint");
+    assert!(compute.disk_spills().is_empty(), "and KV-RAM writes nothing for it");
+
+    let i = run.submit(live(600, 300), RequestClass::Interactive); // 19 pages
+    let arrived = run.advances;
+    run.until(|run| run.state(i) == Some(RequestState::Running));
+    assert_eq!(
+        compute.disk_spills(),
+        vec![(DiskBlob::Checkpoint(x), DiskSource::KvRam), (DiskBlob::Live(m), DiskSource::KvRam)],
+        "X's write started for P's checkpoint, and M's for A's move"
+    );
+    assert_eq!(compute.disk_withdrawals(), vec![DiskBlob::Checkpoint(x)], "X's write gave way to M's");
+    assert!(run.evicted(a), "A moved into KV-RAM for I");
+    assert!(run.advances - arrived < 2 * WRITE as usize, "I waited for one write, not two");
+    assert_eq!(run.sched.host().retained_count(), 1, "one blob of retained state is in KV-RAM");
+    let x_in_kv_ram = run
+        .sched
+        .checkpoint_pool()
+        .entries()
+        .iter()
+        .any(|e| e.publisher == x && e.tier == ReuseSource::KvRam);
+    assert!(x_in_kv_ram, "and it is X's");
+    run.to_idle();
+    for (r, max) in [(a, 348), (m, 476), (h, 572), (p, 4), (i, 300)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+#[test]
 fn a_move_into_kv_ram_whose_room_needs_the_write_for_retained_state_and_a_demotion_waits_for_the_write() {
     // As above, with A decoding alone for 64 advances before M comes, so its
     // snapshot is about 196 bytes when I arrives: X's commit would not make
