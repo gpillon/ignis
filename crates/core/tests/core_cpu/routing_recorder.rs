@@ -35,7 +35,9 @@ fn row(round: u32, sequence: u32, position: u32, ids: [[i16; 2]; 3], ranks: [[i1
 
 /// The fixture's rows as its scenario gives them: two lanes on slots 5 and
 /// 9, slot 9 prefilled again before round 2 (a new sequence), slot 5's
-/// position skipping before round 3 (another), a NaN logit ranked last.
+/// position skipping before round 3 (another), a NaN logit ranked last; in
+/// round 3, two logits of one BF16 value ranked by id (expert 2 before 7,
+/// above it in fp32) and a NaN ranked as -inf, by id (expert 1 before 2).
 fn expected_rows() -> Vec<Row> {
     vec![
         row(0, 0, 10, [[0, 5], [3, 0], [6, 3]], [[3, 1, 6, 4], [1, 6, 4, 2]]),
@@ -44,7 +46,7 @@ fn expected_rows() -> Vec<Row> {
         row(1, 1, 4, [[3, 0], [6, 3], [1, 6]], [[4, 2, 7, 0], [2, 7, 0, 5]]),
         row(2, 2, 20, [[2, 7], [5, 2], [0, 5]], [[4, 2, 7, 0], [2, 7, 0, 5]]),
         row(2, 0, 12, [[4, 1], [7, 4], [2, 7]], [[2, 7, 0, 5], [0, 5, 3, 1]]),
-        row(3, 3, 14, [[3, 0], [6, 3], [1, 6]], [[2, 7, 0, 5], [0, 5, 3, 1]]),
+        row(3, 3, 14, [[3, 0], [6, 3], [1, 6]], [[2, 7, 0, 5], [0, 7, 1, 2]]),
     ]
 }
 
@@ -56,6 +58,22 @@ fn the_kernels_fixture_reads_as_the_format_gives_it() {
     assert_eq!(recording.dropped_bytes, 0);
     assert_eq!(recording.rounds(), 4);
     assert_eq!(recording.sequences().unwrap(), vec![vec![0, 2, 5], vec![1, 3], vec![4], vec![6]]);
+}
+
+/// The recorder stores the prefetch's width: routing_trace.h's `kWidth`, the
+/// load's `LOOKAHEAD_WIDTH` (`src/flash_next.rs`, behind `cuda`) and the
+/// policy's `DEFAULT_PREFETCH_WIDTH`, read off their sources, are one number.
+#[test]
+fn the_recorders_width_is_the_prefetchs() {
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let constant = |file: &str, prefix: &str| -> usize {
+        let path = crate_root.join(file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let value = text.lines().find_map(|line| line.trim().strip_prefix(prefix)).unwrap_or_else(|| panic!("{file} declares no `{prefix}`"));
+        value.trim().trim_end_matches(';').parse().unwrap_or_else(|e| panic!("{file}: `{prefix}{value}`: {e}"))
+    };
+    assert_eq!(constant("../../kernel/src/flash_next/routing_trace.h", "inline constexpr uint32_t kWidth = "), DEFAULT_PREFETCH_WIDTH);
+    assert_eq!(constant("src/flash_next.rs", "pub const LOOKAHEAD_WIDTH: u32 = "), DEFAULT_PREFETCH_WIDTH);
 }
 
 #[test]
@@ -119,6 +137,7 @@ fn a_cut_recording_loads_and_replays_as_the_converters_traces() {
     let split = Split::new(&study.catalog, &study.traffic, StepShape { rows: 1, step_tokens: 2_048, top_k: 2 }, catalog.total_bytes(), 0);
     let tally = replay(&study, &mut model(&study, &split, Levers::NONE), 1, Protocol::Life, None);
     assert_eq!((tally.decoded, tally.rounds, tally.uses), (7, 7, 84));
+    let _ = std::fs::remove_dir_all(&root);
 
     // Sequences shorter than the minimum are left out, the ids still in order.
     let root = scratch("short");

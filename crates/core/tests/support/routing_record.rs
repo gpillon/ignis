@@ -38,7 +38,9 @@ pub struct Row {
     pub position: u32,
     /// `[layers][top_k]`, as the router wrote it.
     pub ids: Vec<i16>,
-    /// `[layers][width]`, the highest logit first, `-1` past the ranking.
+    /// `[layers][width]`, the highest logit first as the prefetch ranks it
+    /// (its BF16 value, a NaN as -inf, a tie to the lower id), `-1` past the
+    /// ranking.
     pub ranking: Vec<i16>,
 }
 

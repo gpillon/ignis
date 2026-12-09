@@ -2,12 +2,14 @@
 // (kernel/src/flash_next/routing_trace.h) -- OURS.
 //
 // A fixed scenario on plain memory -- two lanes on slots 5 and 9, a prompt prefilled on slot 9 between
-// rounds, a lane whose position skips, a NaN among the lookahead logits, ties among them -- writes
-// fixtures/routing_trace/v1.rtr byte for byte. That file was written from the format's text alone
-// (not from this writer), and crates/core's reader (tests/support/routing_record.rs) is held to the
-// same file, so the writer and the reader agree through it. Then: a missing directory refused by
-// name, two recorders in one directory writing two files, a round wider than the shape refused, a
-// ranking past the experts padded with -1.
+// rounds, a lane whose position skips, a NaN among the lookahead logits, ties among them, two values
+// of one BF16 bucket and a NaN beside -inf -- writes fixtures/routing_trace/v1.rtr byte for byte. That
+// file was written from the format's text alone (not from this writer) by
+// fixtures/routing_trace/routing_fixture.py, and crates/core's reader (tests/support/routing_record.rs)
+// is held to the same file, so the writer and the reader agree through it. Then: a missing directory
+// refused by name, two recorders in one directory writing two files, a round wider than the shape
+// refused, a ranking past the experts padded with -1, a failed write refusing every later round.
+// Each directory's name carries the process id, so two runs at once never share one.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE -- but nothing here needs a GPU.
 
@@ -27,6 +29,12 @@
 #error "IGNIS_ROUTING_TRACE_FIXTURE must name fixtures/routing_trace/v1.rtr"
 #endif
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
 namespace rt = ignis::flash_next::routing_trace;
@@ -43,7 +51,8 @@ std::vector<unsigned char> read_all(const std::string &path) {
   return std::vector<unsigned char>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-// The fixture's shape and inputs (routing_fixture.py wrote the file from the same rule).
+// The fixture's shape and inputs (fixtures/routing_trace/routing_fixture.py wrote the file from the
+// same rule).
 constexpr uint32_t kLayers = 3, kExperts = 8, kTopK = 2, kWidth = 4, kRows = 2;
 
 int32_t id_of(uint32_t round, uint32_t row, uint32_t layer, uint32_t k) {
@@ -51,7 +60,12 @@ int32_t id_of(uint32_t round, uint32_t row, uint32_t layer, uint32_t k) {
 }
 
 float logit_of(uint32_t round, uint32_t row, uint32_t layer, uint32_t expert) {
-  if (round == 1 && row == 0 && layer == 0 && expert == 6) return std::numeric_limits<float>::quiet_NaN();
+  const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+  if (round == 1 && row == 0 && layer == 0 && expert == 6) return nan;
+  // Round 3's lane: at layer 0 expert 7 a hair above expert 2's 4, one BF16 value with it, so the
+  // prefetch ranks expert 2 first; at layer 1 a NaN (expert 1) beside -inf, which ranks as -inf, by id.
+  if (round == 3 && row == 0 && layer == 0 && expert == 7) return 4.0f + 1.0f / 1024.0f;
+  if (round == 3 && row == 0 && layer == 1) return expert == 0 ? 4.0f : expert == 7 ? 2.0f : expert == 1 ? nan : -inf;
   return static_cast<float>((3 * expert + round + row + layer) % 5);
 }
 
@@ -65,8 +79,21 @@ void fill(rt::Recorder &recorder, uint32_t round) {
   }
 }
 
+int process_id() {
+#ifdef _WIN32
+  return _getpid();
+#else
+  return static_cast<int>(getpid());
+#endif
+}
+
+// `name` under the temp directory, with this process's id.
+std::filesystem::path temp_path(const char *name) {
+  return std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(process_id()));
+}
+
 std::filesystem::path fresh_dir(const char *name) {
-  const auto dir = std::filesystem::temp_directory_path() / name;
+  const auto dir = temp_path(name);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
@@ -128,7 +155,7 @@ void check_files_and_refusals() {
   const rt::Shape shape{kLayers, kExperts, kTopK, kWidth, kRows};
   std::vector<unsigned char> block(rt::block_bytes(shape));
   std::string error;
-  const auto missing = std::filesystem::temp_directory_path() / "ignis_routing_trace_missing" / "below";
+  const auto missing = temp_path("ignis_routing_trace_missing") / "below";
   std::filesystem::remove_all(missing.parent_path());
   const bool opened = rt::Recorder::open(missing.string(), shape, block.data(), &error) != nullptr;
   check(!opened && error.find("ignis_routing_trace_missing") != std::string::npos,
@@ -153,6 +180,46 @@ void check_files_and_refusals() {
   rt::rank(logits, 3, 5, ranked);
   check(ranked[0] == 1 && ranked[1] == 0 && ranked[2] == 2 && ranked[3] == -1 && ranked[4] == -1,
         "a ranking past the experts is padded with -1, a tie to the lower id");
+  // The router's and the prefetch's key: one BF16 value ties (the lower id first), whatever the fp32
+  // order; a NaN is -inf; -0 is +0.
+  const float bucket[4] = {1.0f, 1.0f + 1.0f / 512.0f, -0.0f, 0.0f};
+  int16_t by_bucket[4] = {};
+  rt::rank(bucket, 4, 4, by_bucket);
+  check(by_bucket[0] == 0 && by_bucket[1] == 1 && by_bucket[2] == 2 && by_bucket[3] == 3,
+        "two values of one BF16 bucket tie, -0 and +0 tie");
+  const float nan_inf[3] = {std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity(), -1.0f};
+  int16_t by_nan[3] = {};
+  rt::rank(nan_inf, 3, 3, by_nan);
+  check(by_nan[0] == 2 && by_nan[1] == 0 && by_nan[2] == 1, "a NaN ranks as -inf, a tie to the lower id");
+}
+
+// A write that fails latches: every round after it is refused, since its row would follow a partial
+// one. The failed write is a recorder's header on a stream opened for reading, which refuses it.
+void check_failed_write_latches() {
+  const auto dir = fresh_dir("ignis_routing_trace_failed");
+  const rt::Shape shape{kLayers, kExperts, kTopK, kWidth, kRows};
+  std::vector<unsigned char> block(rt::block_bytes(shape));
+  std::string error;
+  {
+    auto recorder = rt::Recorder::open(dir.string(), shape, block.data(), &error);
+    check(recorder != nullptr, "the recorder opens: " + error);
+    if (recorder == nullptr) return;
+    std::FILE *reader = std::fopen(recorder->path().c_str(), "rb");
+    check(reader != nullptr, "the file opens for reading");
+    if (reader == nullptr) return;
+    std::string header_error;
+    rt::Recorder broken(reader, recorder->path(), shape, block.data(), &header_error);
+    check(header_error.find("failed") != std::string::npos, "the header's write fails: " + header_error);
+    const int32_t slots[] = {5}, positions[] = {0};
+    fill(broken, 0);
+    for (int i = 0; i < 2; ++i) {
+      error.clear();
+      const bool appended = broken.round(1, slots, positions, &error);
+      check(!appended && error.find("failed before") != std::string::npos,
+            "a round after a failed write is refused: " + error);
+    }
+  }
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace
@@ -160,6 +227,7 @@ void check_files_and_refusals() {
 int main() {
   check_scenario();
   check_files_and_refusals();
+  check_failed_write_latches();
   std::printf("%s (%d failed)\n", g_failed == 0 ? "PASS" : "FAIL", g_failed);
   return g_failed == 0 ? 0 : 1;
 }

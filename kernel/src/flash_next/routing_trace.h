@@ -4,8 +4,8 @@
 // every plain decode round's routing to a file of its own in <dir>, for the expert residency's
 // replay (crates/core/tests/support/routing_record.rs reads it and cuts it into the converter's
 // trace layout). Per lane of a round and per layer: the router's top-k, and the lookahead's ranking
-// -- the next layer's router on this layer's MoE input, ranked as the prefetch ranks it, its first
-// `width` experts. The round's forward copies each layer's selection and lookahead logits into a
+// -- the next layer's router on this layer's MoE input, ranked as the prefetch ranks it (rank_lookahead,
+// kernel/src/residency.cu), its first `width` experts. The round's forward copies each layer's selection and lookahead logits into a
 // page-locked block (`ids`, `logits`); after the round's synchronize, round() ranks them and appends
 // the rows. Nothing here touches the card: a host test runs it on plain memory
 // (kernel/tests/test_flash_next_routing_trace.cpp, against fixtures/routing_trace/v1.rtr).
@@ -15,8 +15,9 @@
 //     u32 0;
 //   then one row per lane of each round, in the round's lane order: u32 round (from 0), u32 sequence,
 //     u32 position (the position of the token the round fed the lane), i16 ids[layers][top_k] (the
-//     selection as the router wrote it), i16 ranking[layers][width] (the highest logit first, a tie
-//     to the lower id; -1 past the experts, and the whole last layer's, which has no next layer).
+//     selection as the router wrote it), i16 ranking[layers][width] (the highest logit first by its
+//     BF16 value, a tie to the lower id; -1 past the experts, and the whole last layer's, which has no
+//     next layer).
 // A sequence is the recorder's own number, from 0: a lane's rounds belong to one while its positions
 // follow one another and no prompt span was prefilled on its slot in between. Rows are flushed at
 // each round, so a process stopped hard leaves every whole round on disk; a stop inside a write
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -41,9 +43,14 @@
 
 namespace ignis::flash_next::routing_trace {
 
+// The file is little-endian, and the rows are the host's words copied as they are.
+static_assert(std::endian::native == std::endian::little, "the routing trace writes little-endian words");
+
 inline constexpr uint32_t kVersion = 1;
 inline constexpr std::size_t kHeaderBytes = 32;
-// The lookahead's width as served: the prefetch ranks the top 16 a lane (DEFAULT_PREFETCH_WIDTH).
+// The lookahead's width as served: the prefetch ranks the top 16 a lane (crates/core's
+// DEFAULT_PREFETCH_WIDTH, the load's LOOKAHEAD_WIDTH; crates/core/tests/core_cpu/routing_recorder.rs
+// holds the three equal).
 inline constexpr uint32_t kWidth = 16;
 
 // What a load records: its layers, its experts a layer, the router's top-k, the stored ranking's
@@ -56,18 +63,30 @@ struct Shape {
   uint32_t rows = 0;
 };
 
-// The first `width` experts of `logits` (`experts` of them) by logit, the highest first, a tie to
-// the lower id, a NaN below every number; -1 past `experts`.
+// The ordering key of a logit, as the router's (moe_router_select.cuh's pick_key) and the prefetch's
+// (residency.cu's rank_key): its value rounded to BF16 (to nearest, ties to even, as
+// __float2bfloat16_rn), a NaN read as -inf and -0 as +0, mapped monotonically onto an unsigned
+// number, so a larger key is a larger value and two values of one BF16 bucket tie.
+inline uint32_t rank_key(float logit) {
+  float v = std::isnan(logit) ? -std::numeric_limits<float>::infinity() : logit;
+  if (v == 0.0f) v = 0.0f;
+  uint32_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  const uint32_t b = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+  return (b & 0x8000u) ? (~b & 0xFFFFu) : (b | 0x8000u);
+}
+
+// The first `width` experts of `logits` (`experts` of them) ranked as the prefetch ranks them: by
+// rank_key, the highest first, a tie (one BF16 value, or NaN and -inf) to the lower id; -1 past
+// `experts`.
 inline void rank(const float *logits, uint32_t experts, uint32_t width, int16_t *out) {
-  const auto value = [logits](uint32_t e) {
-    return std::isnan(logits[e]) ? -std::numeric_limits<float>::infinity() : logits[e];
-  };
+  std::vector<uint32_t> key(experts);
+  for (uint32_t e = 0; e < experts; ++e) key[e] = rank_key(logits[e]);
   std::vector<uint32_t> order(experts);
   for (uint32_t e = 0; e < experts; ++e) order[e] = e;
   const uint32_t n = std::min(width, experts);
   std::partial_sort(order.begin(), order.begin() + n, order.end(), [&](uint32_t a, uint32_t b) {
-    const float va = value(a), vb = value(b);
-    return va > vb || (va == vb && a < b);
+    return key[a] > key[b] || (key[a] == key[b] && a < b);
   });
   for (uint32_t i = 0; i < width; ++i) out[i] = i < n ? static_cast<int16_t>(order[i]) : int16_t{-1};
 }
@@ -94,7 +113,7 @@ class Recorder {
     unsigned char header[kHeaderBytes] = {'I', 'G', 'R', 'T'};
     const uint32_t words[7] = {kVersion, shape.layers, shape.experts, shape.top_k, shape.width, 0, 0};
     std::memcpy(header + 4, words, sizeof(words));
-    if (!write(header, sizeof(header), error)) failed_ = true;
+    (void)write(header, sizeof(header), error);
   }
   ~Recorder() {
     if (file_ != nullptr) std::fclose(file_);
@@ -148,8 +167,13 @@ class Recorder {
   void prefill(int32_t slot) { lanes_.erase(slot); }
 
   // A round of `rows` lanes, lane i on `slots[i]` fed the token at `positions[i]`, its copies done:
-  // its rows appended and flushed. False and *error when the file takes them not.
+  // its rows appended and flushed. False and *error when the file takes them not, and for every
+  // round after a write that failed, which may have left a partial row the next would follow.
   bool round(uint32_t rows, const int32_t *slots, const int32_t *positions, std::string *error) {
+    if (failed_) {
+      *error = "writing " + path_ + " failed before: no round is appended after it";
+      return false;
+    }
     if (rows > shape_.rows) {
       *error = "a round of " + std::to_string(rows) + " lanes past the " + std::to_string(shape_.rows) + " recorded";
       return false;
@@ -202,8 +226,10 @@ class Recorder {
     return found->second;
   }
 
+  // Latches failed_ on a short write or a failed flush.
   bool write(const void *bytes, std::size_t size, std::string *error) {
     if (std::fwrite(bytes, 1, size, file_) != size || std::fflush(file_) != 0) {
+      failed_ = true;
       *error = "writing " + path_ + " failed";
       return false;
     }
