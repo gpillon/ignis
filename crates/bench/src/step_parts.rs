@@ -70,8 +70,11 @@ pub struct StepParts {
     /// in it (the parts, the experts, the rest), as `chain_budget` splits a
     /// round's time between its groups.
     pub attributed_us: BTreeMap<Part, f64>,
-    /// The time a layer's resolve waited, past its router's end, on the
-    /// previous layer's prefetch copy.
+    /// The round's wait on the previous layer's prefetch copy: what of the
+    /// copy outlasts the layer's own router, ahead of the resolve where it
+    /// joins the lookahead's branch first (before #860), ahead of the demand
+    /// copy where the resolve waits only for the placement and the demand
+    /// copy for the copy (since #860).
     pub join_wait_us: f64,
     /// The routed experts' own kernels (`experts_decode`).
     pub experts_us: f64,
@@ -139,29 +142,6 @@ const REST: usize = EXPERTS + 1;
 
 fn group_of(part: Part) -> usize {
     index(if part == Part::RebalanceCheck { Part::Resolve } else { part })
-}
-
-/// Each group's time in `kernels` (start, end, group), every instant split
-/// between the groups at work in it, in ns.
-fn split_instants(kernels: &[(u64, u64, usize)]) -> [f64; REST + 1] {
-    let mut edges: Vec<(u64, bool, usize)> = kernels.iter().flat_map(|&(start, end, group)| [(start, true, group), (end, false, group)]).collect();
-    edges.sort_unstable();
-    let (mut at_work, mut took, mut now) = ([0usize; REST + 1], [0.0f64; REST + 1], 0u64);
-    for (at, starts, group) in edges {
-        let working = at_work.iter().filter(|&&n| n > 0).count();
-        if working > 0 {
-            let each = (at - now) as f64 / working as f64;
-            took.iter_mut().zip(&at_work).filter(|(_, n)| **n > 0).for_each(|(t, _)| *t += each);
-        }
-        now = at;
-        // At one instant the ends sort before the starts.
-        if starts {
-            at_work[group] += 1
-        } else {
-            at_work[group] -= 1
-        }
-    }
-    took
 }
 
 fn median(mut values: Vec<u64>) -> u64 {
@@ -233,7 +213,7 @@ fn add_round(mut kernels: Vec<Kernel>, sums: &mut Sums) {
     }
     sums.device[index(Part::Resolve)] -= check;
     sums.device[index(Part::RebalanceCheck)] += check;
-    let shared = split_instants(&groups);
+    let shared = crate::chain_budget::split_instants(&groups, REST + 1);
     // The check's share of the resolves' split time is its share of their device time.
     let resolves_ns: u64 = resolves.iter().map(|&r| kernels[r].took()).sum();
     let check_split = if resolves_ns > 0 { shared[index(Part::Resolve)] * check as f64 / resolves_ns as f64 } else { 0.0 };
