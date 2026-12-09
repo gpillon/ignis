@@ -28,7 +28,10 @@ the two files is the same bytes, the DFlash2 drafter apart.
   up in every drafting arm, writing within -3 to +4%, the written tokens nearer BF16 and the prompt's further, and
   half the KV room or less, about a million tokens at a context of 983,040. It answers with the trellis file on every
   card older than Blackwell and on a Blackwell card below 32 GB, where the NVFP4 file loads by its path, offloaded
-  (#864). Each file stays loadable by its id where it loads.
+  (#864): on an RTX 5080, the 16 GB class's strong end, it wrote 23% slower alone and 31% slower four at once for a
+  first token 7-9% sooner
+  ([measured](../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
+  Each file stays loadable by its id where it loads.
 
 ## Considered Options
 

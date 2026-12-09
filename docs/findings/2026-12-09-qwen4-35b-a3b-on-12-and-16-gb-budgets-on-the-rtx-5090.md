@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B tuned on the RTX 5090 held to a 12 and a 16 GB card's memory: each class keeps its context with part of its experts in host RAM, the values of `rtx-12gb` and `rtx-16gb` chosen, and the expert cache's floor measured at 3.5 GiB
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-09
 - Last verified: 2026-12-09
 - Scope: Qwen4-35B-A3B's trellis file served on the RTX 5090 (PCIe Gen 3 host) under explicit VRAM budgets of 12 GiB
@@ -15,7 +15,8 @@
   [the expert cache's split replayed](2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md),
   [the NVFP4 file served](2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)
 - Superseded by: none
-- Summary: RTX 5090 at 12/16 GiB, Qwen4 trellis: 262,144/524,288 tokens kept, 6.5/9.1 of 12.1 GB experts in VRAM, 27.0 GB host RAM; 12 GB no drafter, 4,096 chunk; 16 GB MTP, 2,048; floor 3.5 GiB, half device-only writing
+- Corrected by: [the RTX 5070's MTP head](2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md#finding)
+- Summary: RTX 5090 at 12/16 GiB, Qwen4 trellis: 262,144/524,288 tokens kept, 6.5/9.1 of 12.1 GB experts in VRAM, 27.0 GB host RAM; MTP on both (12 GB's from an RTX 5070), chunk 4,096/2,048; floor 3.5 GiB, half device-only writing
 
 ## Question
 
