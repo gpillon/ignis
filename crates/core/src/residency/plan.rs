@@ -33,12 +33,20 @@ pub const DEFAULT_HOST_MARGIN_BYTES: u64 = 4 * GIB;
 /// rate, and with it decode speed, collapses.
 pub const EXPERT_CACHE_FLOOR_BYTES: u64 = 12 * GIB;
 
-/// Qwen4-35B-A3B's floor (GitHub #857), provisional until its offloaded
-/// loads are measured: Flash-Next's floor scaled by the two models' trellis
-/// experts (12 GiB x 12,130,058,240 / 37,795,446,784 bytes, 3.85 GiB),
-/// rounded up to a whole GiB. A third of its experts, below the expert cache
-/// its 12 and 16 GB plans leave (about 6 and 9 GB), so neither is refused.
-pub const QWEN4_EXPERT_CACHE_FLOOR_BYTES: u64 = 4 * GIB;
+/// Qwen4-35B-A3B's floor (GitHub #857), measured in GitHub #863: the expert
+/// cache at which an offloaded load writes alone at about half the speed of
+/// one with every expert on the card, where moving experts costs a token as
+/// much as the model's own work. The speed falls steadily with the cache,
+/// about 27 tokens a second a GB, with no cliff, so the floor is that rule's.
+/// On the RTX 5090, at the 12 GB class's shape (262,144 tokens, 4 lanes, a
+/// 4,096-token chunk, no drafter, the offloaded KV pool's default, the floor
+/// lifted and the budget moving the cache byte for byte), one request wrote 304.6 tokens a second device-only,
+/// 159.1 with a cache of 3.98 GB and 132.4 with 2.98 GB: half at about
+/// 3.72 GB (3.47 GiB), rounded up to half a GiB
+/// (`docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`).
+/// Below the expert cache its 12 and 16 GB profiles leave (about 6 and 9
+/// GB), so neither is refused.
+pub const QWEN4_EXPERT_CACHE_FLOOR_BYTES: u64 = 7 * GIB / 2;
 
 /// The expert cache floor of a load of `family` unless the operator names
 /// one (`vram.expert_cache_floor_bytes`): each family's own, 0 for one with

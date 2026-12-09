@@ -312,6 +312,8 @@ needs host-ram 33.2G crates/server/tests/model_switch_gpu.rs crates/server/tests
 needs host-ram 11.3G crates/server/tests/qwen4_offloaded_tokens_gpu.rs
 # The same load with vision on under `host` (#858) adds the tower and the embedding pool, 614 MB.
 needs host-ram 11.9G crates/server/tests/qwen4_staging_ring_image_gpu.rs
+# The 16 and 12 GB profiles' loads (#863) are offloaded with vision on under `host` too.
+needs host-ram 11.9G crates/server/tests/expert_context_adaptation_gpu.rs
 # The KV-disk tier leaves its margin free on its volume and refuses a write
 # that would cross it (ignis_runtime::kv_disk::VOLUME_MARGIN_BYTES): a file
 # that writes there (it reads IGNIS_KV_DISK_TEST_DIR, which the guard holds

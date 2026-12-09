@@ -433,6 +433,30 @@ pub const NONE_PROFILE: &str = "none";
 /// is owed, by GitHub #811's command, and no card of the class has run the
 /// model.
 ///
+/// Qwen4-35B-A3B runs on `rtx-16gb` and `rtx-12gb` too (GitHub #863, its
+/// catalog entry stating the 12 GB class and no generation), with part of
+/// its experts in pinned host RAM: the context is the profile's whatever
+/// the experts cost (`vram.context_priority` 100), 524,288 and 262,144
+/// tokens, the expert cache's LRU past every expert (GitHub #855), vision on
+/// in host RAM at the class's 4,096-token envelope, which takes no VRAM, and
+/// 4 decode lanes: at one, three of four requests sent at once found every
+/// lane in use, and a lane costs the cache about 80 MB. Each value was
+/// tuned by GitHub #811's command on the RTX 5090 under the class's whole
+/// memory ([`RTX_16GB_SIMULATED_BUDGET_BYTES`],
+/// [`RTX_12GB_SIMULATED_BUDGET_BYTES`]; the CI build of 5acd2dd5,
+/// 2026-12-08), recorded in
+/// `docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`.
+/// On 16 GB: the MTP head at 2 drafts and a row budget of 5 (GitHub #817),
+/// the offloaded KV pool's default, and a 2,048-token chunk, since 4,096
+/// wrote 2-7% slower alone and 12% slower four at once for a first token
+/// 7-8% sooner. On 12 GB: no drafter, which at one lane wrote the agent
+/// requests within 3% of the MTP head, got their first token 9% sooner and
+/// left the cache 0.47 GB; a KV pool of one full sequence and a page a host
+/// slot (262,656 tokens), since the default's second sequence took 0.92 GB
+/// of cache and wrote 15% slower; a 4,096-token chunk alone or beside
+/// others, which got the first token 14-38% sooner for 3-5% of writing; and
+/// the 27B's 512 MiB of headroom.
+///
 /// Every built-in profile turns vision on for the 27B, in its `qwen38`
 /// section (GitHub #557, ADR 0087), and `rtx5090` for Qwen4-35B-A3B too, in
 /// its own (GitHub #827): with every expert in VRAM its encode fits the prefill
@@ -484,32 +508,35 @@ const BUILT_IN: &str = r#"{
     "rtx-16gb": {
         "vram": {
             "qwen38": { "headroom_bytes": "1200M" },
-            "qwen435ba3b": { "expert_lru_bytes": "12G" }
+            "qwen435ba3b": { "expert_lru_bytes": "12G", "context_priority": 100 }
         },
         "model": {
             "qwen38": { "max_context": 262144, "prefill_chunk_solo": 1024 },
-            "qwen38flashnext": { "prefill_chunk": 2048 }
+            "qwen38flashnext": { "prefill_chunk": 2048 },
+            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048 }
         },
-        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true } },
+        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7, "decode_lanes": 2, "draft_head": "auto" },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5, "decode_lanes": 4 }
         }
     },
     "rtx-12gb": {
         "vram": {
             "qwen38": { "headroom_bytes": "512M" },
-            "qwen435ba3b": { "expert_lru_bytes": "12G" }
+            "qwen435ba3b": { "headroom_bytes": "512M", "kv_pool_bytes": "262656tok", "expert_lru_bytes": "12G", "context_priority": 100 }
         },
         "model": {
             "adapt_context_step": 16384,
-            "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 }
+            "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 },
+            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo": 4096 }
         },
-        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true } },
+        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
-            "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 }
+            "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 },
+            "qwen435ba3b": { "decode_lanes": 4 }
         }
     },
     "rtx-24gb": {
@@ -668,6 +695,18 @@ pub const RTX_24GB_RETAINED_DEVICE_SLOTS: u32 = 2;
 /// `rtx-24gb` context was measured under it (2026-11-04), and Qwen4-35B-A3B's
 /// section is planned under it.
 pub const RTX_24GB_SIMULATED_BUDGET_BYTES: u64 = 24 << 30;
+
+/// The 16 GB class simulated on the RTX 5090 for Qwen4-35B-A3B (GitHub
+/// #863): an explicit VRAM budget of the class's whole memory, 16 GiB,
+/// `--vram-budget-bytes 17179869184`, as the 24 GB class's
+/// ([`RTX_24GB_SIMULATED_BUDGET_BYTES`]). A real card's budget is less: its
+/// free memory at start, less the headroom.
+pub const RTX_16GB_SIMULATED_BUDGET_BYTES: u64 = 16 << 30;
+
+/// The 12 GB class simulated on the RTX 5090 for Qwen4-35B-A3B (GitHub
+/// #863): 12 GiB, `--vram-budget-bytes 12884901888`, as the 16 GB class's
+/// ([`RTX_16GB_SIMULATED_BUDGET_BYTES`]).
+pub const RTX_12GB_SIMULATED_BUDGET_BYTES: u64 = 12 << 30;
 
 /// Every built-in profile, by name: [`BUILT_IN`], its constants' names
 /// replaced by their values.

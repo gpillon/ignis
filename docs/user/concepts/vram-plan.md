@@ -137,8 +137,7 @@ Qwen4-35B-A3B has the same lines. From 0.12.0 the start's
 `expert_format` (`trellis` or `nvfp4`, as the file stores them), and the bytes
 they all take in it, `expert_bytes`, beside `expert_cache_bytes`, what of them
 the card holds. A set of experts that fits whole
-is kept whole in VRAM however small it is: its floor, 4 GiB (provisional),
-holds only for a cache that leaves some of them in host RAM. Its
+is kept whole in VRAM however small it is: its floor, 3.5 GiB, holds only for a cache that leaves some of them in host RAM. Its
 [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), when you
 choose it, adds its weights (about 0.22 GB) to the weights line, its round to
 the `drafter_round` line, a verify round and its taps' scratch to theirs, and

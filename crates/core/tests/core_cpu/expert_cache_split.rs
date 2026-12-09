@@ -113,12 +113,13 @@ fn a_split_is_named_by_the_field_that_decided_it() {
 }
 
 /// Each family has its floor: Flash-Next keeps its 12 GiB; Qwen4-35B-A3B's,
-/// provisional, is a third of its 12,130,058,240 bytes of trellis experts,
-/// below the expert cache a 12 GB card's plan leaves it (about 6 GB).
+/// measured (GitHub #863), is 3.5 GiB, where an offloaded load writes alone at
+/// about half the device-only speed, below the expert cache a 12 GB card's
+/// plan leaves it (about 6 GB).
 #[test]
 fn each_family_has_its_own_expert_cache_floor() {
     assert_eq!(expert_cache_floor_bytes(ModelFamily::FlashNext), 12 * GIB);
-    assert_eq!(expert_cache_floor_bytes(ModelFamily::Qwen4_35bA3b), 4 * GIB);
+    assert_eq!(expert_cache_floor_bytes(ModelFamily::Qwen4_35bA3b), 7 * GIB / 2);
     assert_eq!(expert_cache_floor_bytes(ModelFamily::Qwen38_27b), 0, "no experts, no floor");
     let qwen4 = expert_cache_floor_bytes(ModelFamily::Qwen4_35bA3b);
     assert!(qwen4 < 12_130_058_240 / 2 && qwen4 < 6_000_000_000, "{qwen4}");

@@ -1335,7 +1335,7 @@ mod tests {
             "gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis",
             "d3144f025312f89092fb8e43b1a87eb8016a0223",
             "qwen4_35b_a3b.ignis",
-            24,
+            12,
             None,
             ModelFamily::Qwen4_35bA3b,
             &["qwen4-35b-a3b"],
@@ -2259,19 +2259,17 @@ mod tests {
         }
     }
 
-    /// GitHub #808, #862: Qwen4-35B-A3B's trellis entry is its one `.ignis`
-    /// file, of its own family, for the 24 GB class and every generation the
-    /// release builds for (ADR 0079: opened before a run on an older card
-    /// verified it), its class's default: an RTX 3090, an RTX 4090, a 24 GB
-    /// Blackwell card, an RTX 5090 and a 96 GB Blackwell card load it by its
-    /// id, and the family's name answers with it on each card the NVFP4 file
-    /// (spec #842) does not load on, below 32 GB or below Blackwell. On a 16
-    /// or 12 GB card of any generation it is unavailable, its class the
-    /// reason, and no entry answers to its id or the family's name there, so a
-    /// switch, a start or a download naming either is refused before anything
-    /// is fetched.
+    /// GitHub #808, #862, #863: Qwen4-35B-A3B's trellis entry is its one
+    /// `.ignis` file, of its own family, for the 12 GB class and every
+    /// generation the release builds for (ADR 0079: opened before a run on an
+    /// older card verified it), its class's default: a 12 and a 16 GB card of
+    /// each generation, an RTX 3090, an RTX 4090, a 24 GB Blackwell card, an
+    /// RTX 5090 and a 96 GB Blackwell card load it by its id, and the family's
+    /// name answers with it on each card the NVFP4 file (spec #842) does not
+    /// load on, below 32 GB or below Blackwell. No card of a class the
+    /// release serves is refused it.
     #[test]
-    fn qwen4_35b_a3b_is_one_ignis_file_a_24gb_card_of_every_generation_loads() {
+    fn qwen4_35b_a3b_is_one_ignis_file_a_12gb_card_of_every_generation_loads() {
         let catalog = Catalog::built_in();
         let entry = catalog.entry("qwen4-35b-a3b-trellis-3bpw").expect("built in");
         assert_eq!((entry.artifact.as_str(), entry.files.len(), entry.sidecar()), ("qwen4_35b_a3b.ignis", 1, None));
@@ -2281,30 +2279,26 @@ mod tests {
         let url = "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE";
         assert_eq!(license, Some(("apache-2.0", url)), "the LICENSE in its repo at the pinned revision");
         assert_eq!(format!("{:.1}", entry.gib()), "25.5", "27.4 GB, the guide's size");
-        assert_eq!((entry.card_class, entry.generation), (Some(CardClass::Gb24), None), "the 24 GB class, no generation");
-        for card in [rtx_3090(), rtx_4090(), on(CardClass::Gb24), rtx_5090(), on(CardClass::Gb96)] {
+        assert_eq!((entry.card_class, entry.generation), (Some(CardClass::Gb12), None), "the 12 GB class, no generation");
+        let below_32 = qwen4_small_cards();
+        let every = below_32.iter().cloned().chain([rtx_5090(), on(CardClass::Gb96)]);
+        for card in every {
             assert_eq!(catalog.unavailable("qwen4-35b-a3b-trellis-3bpw", Some(&card)), None, "{}", card.name);
             assert_eq!(catalog.answering("qwen4-35b-a3b-trellis-3bpw", Some(&card)), Ok(None), "{}: by its id, where it loaded before", card.name);
         }
-        for card in [rtx_3090(), rtx_4090(), on(CardClass::Gb24)] {
-            let by_name = catalog.answering("qwen4-35b-a3b", Some(&card)).expect("fits").map(|entry| entry.id.as_str());
+        for card in &below_32 {
+            let by_name = catalog.answering("qwen4-35b-a3b", Some(card)).expect("fits").map(|entry| entry.id.as_str());
             assert_eq!(by_name, Some("qwen4-35b-a3b-trellis-3bpw"), "the family's name answers with the trellis file on {}", card.name);
         }
-        let class = "needs a 24 GB card or larger (its catalog entry's card_class)";
-        let mut cards: Vec<(CardReading, &str, &str)> =
-            vec![(on(CardClass::Gb16), "model_above_card_class", class), (reading(16 << 30, "NVIDIA GeForce RTX 4080", 8, 9), "model_above_card_class", class)];
-        cards.extend(twelve_gb_cards().into_iter().map(|card| (card, "model_above_card_class", class)));
-        for (card, code, says) in cards {
-            let unavailable = catalog.unavailable("qwen4-35b-a3b-trellis-3bpw", Some(&card)).unwrap_or_else(|| panic!("unavailable on {}", card.name));
-            assert_eq!((unavailable.code(), unavailable.served_by.as_deref()), (code, None), "{}", card.name);
-            let said = unavailable.to_string();
-            assert!(said.starts_with("qwen4-35b-a3b-trellis-3bpw ") && said.contains(says), "{}: {said}", card.name);
-            assert_eq!(catalog.answering("qwen4-35b-a3b-trellis-3bpw", Some(&card)).map_err(|refusal| refusal.code()), Err(code), "{}", card.name);
-            // The family's name is refused as the entry that asks least of the card is, under the name asked.
-            let refusal = catalog.answering("qwen4-35b-a3b", Some(&card)).expect_err("no entry answering to the name loads here");
-            assert_eq!(refusal.code(), code, "{}", card.name);
-            assert!(refusal.to_string().starts_with("qwen4-35b-a3b ") && refusal.to_string().contains(says), "{}: {refusal}", card.name);
-        }
+    }
+
+    /// GitHub #863: a card of each class below 32 GB and of each generation the
+    /// release builds for: the 12 GB cards (an RTX 50, an RTX 3060, an RTX
+    /// 4070), a 16 GB card of each generation, an RTX 3090, an RTX 4090 and a
+    /// 24 GB Blackwell card.
+    fn qwen4_small_cards() -> Vec<CardReading> {
+        let sixteen = [on(CardClass::Gb16), reading(16 << 30, "NVIDIA RTX (Ampere)", 8, 6), reading(16 << 30, "NVIDIA GeForce RTX 4080", 8, 9)];
+        twelve_gb_cards().into_iter().chain(sixteen).chain([rtx_3090(), rtx_4090(), on(CardClass::Gb24)]).collect()
     }
 
     /// Every card Qwen4-35B-A3B's NVFP4 file is refused on, each with the code
@@ -2333,8 +2327,8 @@ mod tests {
     /// an RTX PRO 6000, and with no card read, `qwen4-35b-a3b` answers with it
     /// while the trellis file stays loadable by its id. Below Blackwell, and on
     /// a smaller class, the NVFP4 file is refused by its id, and the name
-    /// answers with the trellis file where that loads (GitHub #862: 24 GB and
-    /// up, any generation), refused as it is elsewhere.
+    /// answers with the trellis file, which loads on each of those cards
+    /// (GitHub #863: 12 GB and up, any generation).
     #[test]
     fn qwen4_35b_a3bs_name_answers_with_the_nvfp4_file_on_32gb_blackwell_cards() {
         let catalog = Catalog::built_in();
@@ -2357,15 +2351,8 @@ mod tests {
             let unavailable = catalog.unavailable("qwen4-35b-a3b-nvfp4", Some(&card)).unwrap_or_else(|| panic!("unavailable on {}", card.name));
             assert_eq!((unavailable.code(), unavailable.served_by.as_deref()), (code, None), "{}", card.name);
             assert!(unavailable.to_string().starts_with("qwen4-35b-a3b-nvfp4 ") && unavailable.to_string().contains(says), "{}: {unavailable}", card.name);
-            // The family's name falls to the trellis file where it loads, and is refused as it is elsewhere.
-            match catalog.unavailable("qwen4-35b-a3b-trellis-3bpw", Some(&card)) {
-                None => assert_eq!(named(Some(&card)), Ok(Some("qwen4-35b-a3b-trellis-3bpw")), "{}", card.name),
-                Some(trellis) => {
-                    let refusal = catalog.answering("qwen4-35b-a3b", Some(&card)).expect_err("no entry answering to the name loads here");
-                    assert_eq!(refusal.code(), trellis.code(), "{}", card.name);
-                    assert!(refusal.to_string().starts_with("qwen4-35b-a3b ") && refusal.to_string().contains("needs a 24 GB card"), "{}: {refusal}", card.name);
-                }
-            }
+            // The family's name falls to the trellis file, which loads there.
+            assert_eq!(named(Some(&card)), Ok(Some("qwen4-35b-a3b-trellis-3bpw")), "{}", card.name);
         }
     }
 
@@ -2423,12 +2410,12 @@ mod tests {
             let err = with(trellis_default, nvfp4(fixture_default, 32, Some("blackwell"))).unwrap_err();
             assert!(err.contains("`qwen4-35b-a3b-nvfp4`") && err.contains("alias `qwen4-35b-a3b`") && err.contains("default: true"), "{err}");
         }
-        // GitHub #862: the trellis entry as built in, each class's default: on a 24 GB card of every generation
-        // the trellis file answers, where the Blackwell-only NVFP4 entry of the 32 GB class is refused by its
-        // generation on the RTX 3090 and RTX 4090 and by its class on a 24 GB Blackwell card; from 32 GB the
-        // largest class that fits answers.
+        // GitHub #862, #863: the trellis entry as built in, each class's default: on a 12, 16 or 24 GB card of
+        // every generation the trellis file answers, where the Blackwell-only NVFP4 entry of the 32 GB class is
+        // refused by its generation on the RTX 3090 and RTX 4090 and by its class on a 24 GB Blackwell card; from
+        // 32 GB the largest class that fits answers.
         let opened = built_in(true, nvfp4(true, 32, Some("blackwell")), false).expect("one default each class");
-        for card in [rtx_3090(), rtx_4090(), on(CardClass::Gb24)] {
+        for card in qwen4_small_cards() {
             assert_eq!(named(&opened, &card), Ok(trellis.clone()), "{}", card.name);
         }
         for (card, code) in [(rtx_3090(), "model_above_gpu_generation"), (rtx_4090(), "model_above_gpu_generation"), (on(CardClass::Gb24), "model_above_card_class")] {

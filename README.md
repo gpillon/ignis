@@ -111,8 +111,8 @@ Lovelace card (sm_89)
 are built for compute capabilities 8.6 and 12.0, so RTX 30 and RTX 40 cards run
 them. The NVFP4 builds, Flash-Next and the image model load on Blackwell
 alone, on a card of 32 GB or more; Qwen4-35B-A3B loads from 0.12.0 on a card
-of 24 GB or more of either generation, not yet verified on a 24 GB card or an
-older one
+of 12 GB or more of either generation, part of its experts in host RAM below
+24 GB, not yet verified on a card below 32 GB or an older one
 ([every model on every card](docs/user/reference/models.md#where-each-model-loads)). The
 figures here are measured on an RTX 5090
 ([the guide's list](https://gpillon.github.io/ignis/start/#what-it-runs-on)).

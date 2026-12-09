@@ -120,7 +120,7 @@ needs no GPU; the catalog's `qwen4-35b-a3b-nvfp4` is the file it builds
 |---|---|---|---|
 | Qwen3.8-27B | Dense, 64 layers: 16 full-attention layers and 48 linear-attention (GDN) layers | 18.1 GiB | Entirely in VRAM |
 | Qwen3.8-Flash-Next | 125B mixture of experts, 6B active per token, 48 layers, 512 routed experts per layer, 10 chosen per token | 68.2 GiB with its two companions | Trunk in VRAM; experts in a VRAM cache backed by host RAM |
-| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB with trellis experts, 31.3 GiB with NVFP4 ones (from 0.12.0), one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card; from 0.12.0 the trellis file on a 24 GB card too, not yet verified |
+| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB with trellis experts, 31.3 GiB with NVFP4 ones (from 0.12.0), one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card; from 0.12.0 the trellis file on a 24 GB card too, and on a 16 or 12 GB card with part of its experts in host RAM, not yet verified below 32 GB |
 | Qwen-Image-2.1-Turbo | Image model: a Qwen3-VL text encoder, a 7B diffusion transformer and a VAE | 15.6 GiB | Reached by a switch; never loaded beside a text model |
 
 The family is not the same thing as the model name. Several artifacts can
@@ -233,18 +233,20 @@ no switch; from another model it switches to the card's default.
 Each entry is
 one `.ignis` file, its MTP head, vision tower and n-gram table inside it, for a
 card of the 32 GB class or larger and of the Blackwell generation, such as the
-RTX 5090; from 0.12.0 the trellis file is for a card of the 24 GB class or
-larger of every generation, the RTX 3090 and the RTX 4090 among them, and the
-family's name answers with it on every card that loads it and not the NVFP4
-file. On a 24 GB card, and on any RTX 30 or RTX 40 card, it is not yet
-verified: the owner opened them before a run on one checked it, and its plan
-there is the RTX 5090's under a 24 GiB budget. On a card a file does not load
+RTX 5090; from 0.12.0 the trellis file is for a card of the 12 GB class or
+larger of every generation, the RTX 3060 12 GB, the RTX 4080 and the RTX 3090
+among them, and the family's name answers with it on every card that loads it
+and not the NVFP4 file. On a card below 32 GB, and on any RTX 30 or RTX 40
+card, it is not yet verified: the owner opened them before a run on one
+checked it, and what it does there was measured on the RTX 5090 held to each
+class's memory ([on each card class](#qwen4-35b-a3b-on-each-card-class)). On a card a file does not load
 on, it is listed as unavailable, with the reason, and its download is refused
 before a byte is fetched
 ([Where each model loads](../reference/models.md#where-each-model-loads)). Its
 architecture is Flash-Next's at smaller sizes, so its experts fit whole in a
 24 GB card's budget: they are then read straight into VRAM, and none has a copy
-in host RAM. The start's plan says how the card's memory is divided
+in host RAM. On a 16 or 12 GB card the ones the card cannot hold stay in host
+RAM. The start's plan says how the card's memory is divided
 ([the VRAM plan](vram-plan.md)).
 
 What it needs beside the card:
@@ -253,7 +255,8 @@ What it needs beside the card:
   NVFP4 file, under `--download-path`.
 - **Host RAM**: its n-gram table, 11.5 GB, held whole in RAM where the host has
   room for it, and in part where it has less, the rest read from the file on
-  disk; images take 0.6 GB more
+  disk; images take 0.6 GB more, and on a 16 or 12 GB card its experts 12.1 GB
+  more, pinned
   ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 
 It answers text and images on `/v1/chat/completions` and `/v1/responses`,
@@ -283,19 +286,55 @@ Its settings are its own: a flag, an env var or a config section named
 was trained for, 8 decode lanes and [MTP](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
 From 0.12.0 `rtx-24gb` gives a 24 GB card the same values, provisional until
 one is measured ([profiles](profiles.md#rtx-24gb)).
+From 0.12.0 `rtx-16gb` gives a 16 GB card a context of 524,288 tokens, 4
+decode lanes and its MTP head at 2 drafts and a row budget of 5, so its
+companion is needed there as under `rtx5090`, and `rtx-12gb` gives a 12 GB card
+262,144 tokens on 4 lanes with no drafter: each keeps its context whatever the
+experts cost ([profiles](profiles.md#rtx-16gb),
+[on each card class](#qwen4-35b-a3b-on-each-card-class)).
 On any other card a start takes the built-in defaults: a context of 40,960 tokens
-(`--model-max-context` raises it) and 3 decode lanes; on a 16 GB card the
-`rtx-16gb` profile turns its MTP head on too, at 2 drafts and a row budget of 5,
-so its companion is needed there as under `rtx5090`
-([profiles](profiles.md#rtx-16gb)).
+(`--model-max-context` raises it) and 3 decode lanes.
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
 as Flash-Next's do: the profile's LRU bytes split its expert cache into an
 LRU and a fixed part with no copy in RAM, none on a 12 or 16 GB card, whose
-whole cache is the LRU, and a cache below its own floor, 4 GiB (provisional),
-is refused
+whole cache is the LRU, and a cache below its own floor, 3.5 GiB, is refused
 ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 On a 24 or 32 GB card, which holds them all, no layer looks its experts up
 while it serves, as on Flash-Next's 96 GB card.
+
+#### Qwen4-35B-A3B on each card class
+
+From 0.12.0 the trellis file loads on every card class from 12 GB. On a 16 or
+12 GB card the profile keeps the context and the expert cache takes what the
+VRAM plan leaves; the experts it does not hold stay in pinned host RAM and
+cross to the card when a token needs them. Tuned on the RTX 5090 held to each
+class's whole memory (`--vram-budget-bytes`), on the class's profile, until
+cards of the two classes measure it
+([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)):
+
+| Class, profile | Context | Lanes, drafter | Experts in VRAM | Experts in host RAM |
+|---|---|---|---|---|
+| 32 GB, `rtx5090` | 1,048,576 | 8, MTP | all, 12.1 GB | none |
+| 24 GB, `rtx-24gb` | 1,048,576 | 8, MTP | all | none |
+| 16 GB, `rtx-16gb` | 524,288 | 4, MTP | 9.1 GB, 75% of them | all 12.1 GB, pinned |
+| 12 GB, `rtx-12gb` | 262,144 | 4, none | 6.5 GB, 54% of them | all 12.1 GB, pinned |
+
+What each class gives, on the RTX 5090 held to its memory: on 12 GB one
+request writes code at about 207 tokens a second, two thirds of the speed with
+every expert on the card, four at once 217 in all, and a 65,536-token prompt
+gets its first token in 5.3 s; on 16 GB, drafting with the MTP head, one
+request writes code at about 377 tokens a second, four at once 366 in all, and
+the same prompt waits 5.4 s. On 12 GB, writing alone falls by about 27 tokens a
+second for each GB of expert cache a desktop on the card takes.
+
+On a 16 or 12 GB card the host RAM is the price: the expert pool pins all
+12.1 GB of experts, each the LRU's copy source, on top of what a 24 GB card's
+load holds. With its n-gram table whole (11.5 GB), the KV-RAM arena (2 GiB),
+the host slots and the vision tower, each class's load planned 27.0 GB of host
+RAM and kept the plan's 4 GiB margin, so a host with 31.3 GB available holds
+it all; with less, the n-gram table holds part of itself, and below about
+19.8 GB, the rest of the plan with no table row, the start is refused, naming
+the bytes short ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 
 #### Its two files
 
@@ -312,10 +351,10 @@ as its `dflash2` part, so DFlash2 drafts with no other file.
 | Id | `qwen4-35b-a3b-trellis-3bpw` | `qwen4-35b-a3b-nvfp4` |
 | Download | 27 GB (25.5 GiB) | 34 GB (31.3 GiB) |
 | Experts | 3 bits per weight on average | 4-bit floating point, 18.1 GB |
-| Where its experts run | In VRAM on a 32 GB card, and from 0.12.0 on a 24 GB card of every generation; on a smaller one, loaded by its path, the rest stream from host RAM | Every one in VRAM, on a Blackwell card of the 32 GB class or larger: a start that cannot hold them all is refused, naming the trellis file's id |
+| Where its experts run | In VRAM on a 32 GB card, and from 0.12.0 on a 24 GB card of every generation; from 0.12.0 on a 16 or 12 GB card of every generation, the rest stream from host RAM | Every one in VRAM, on a Blackwell card of the 32 GB class or larger: a start that cannot hold them all is refused, naming the trellis file's id |
 | DFlash2 drafter | Beside it, a file of its own | Inside it |
 | `qwen4-35b-a3b` on a 32 GB Blackwell card | Its own id in 0.11.3 | Answered with it from 0.12.0 |
-| `qwen4-35b-a3b` on a 24 GB card, or an RTX 30 or RTX 40 card of 24 GB or more | Answered with it from 0.12.0 | Refused |
+| `qwen4-35b-a3b` on a 12, 16 or 24 GB card, or an RTX 30 or RTX 40 card of 12 GB or more | Answered with it from 0.12.0 | Refused |
 
 A written token multiplies the NVFP4 experts with its activations in 16 bits;
 a prompt's tokens, with them in 4 bits too, scaled by each layer's scale from
@@ -362,7 +401,7 @@ three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
 `qwen3.8-27b-abliterated` and to `swift-1.5-27b` on a 16 or 24 GB card, the
 two `-12g` entries, which load on 12 GB and answer to `qwen3.8-27b` and to
 `qwen3.8-27b-abliterated` on a 12 GB card, and, from 0.12.0,
-`qwen4-35b-a3b-trellis-3bpw`, which loads on 24 GB
+`qwen4-35b-a3b-trellis-3bpw`, which loads on 12 GB
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md),
 [ADR 0098](../../adr/0098-the-12-gb-card-class-serves-the-27b-from-a-recipe-of-our-own-under-a-byte-ceiling-on-one-lane-drafting-with-mtp.md))
 ([the catalog](../guides/models.md#the-catalog)). All but the trellis

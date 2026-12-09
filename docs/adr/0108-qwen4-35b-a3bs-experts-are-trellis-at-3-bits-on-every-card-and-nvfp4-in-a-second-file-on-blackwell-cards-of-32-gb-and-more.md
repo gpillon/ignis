@@ -10,8 +10,8 @@ else in the two files is the same bytes, the DFlash2 drafter a file beside the t
 one.
 
 - **Trellis at 3 bits on every class the model loads on** (`qwen4-35b-a3b-trellis-3bpw`): ADR 0044's code at a mean
-  of 3 bits per weight, one artifact for every card. A 32 GB card holds every expert; a smaller one keeps the least
-  used in host RAM, as Flash-Next does.
+  of 3 bits per weight, one artifact for every card. A 32 or 24 GB card holds every expert; a 16 or 12 GB card of any
+  generation keeps the least used in host RAM, as Flash-Next does, pinning 12.1 GB more.
 - **NVFP4 on Blackwell cards of 32 GB and more** (`qwen4-35b-a3b-nvfp4`): the experts of a published, calibrated
   checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`, made with NVIDIA's Model Optimizer), at the revision
   `docs/formats/flash-next-layout.md` §15.1 pins, never our own calibration. Only Blackwell has the FP4 tensor

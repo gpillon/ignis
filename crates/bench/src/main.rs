@@ -250,7 +250,8 @@
 //!       `--baseline-artifact` or `--candidate-artifact` where one is named,
 //!       else `--artifact` (GitHub #850: two files of one model, one server),
 //!       and the tables then name each build's; they also say the room each
-//!       load planned for conversations, its KV pool, off its plan line. A
+//!       load planned for conversations, its KV pool, off its plan line, and
+//!       the host RAM it pinned off its host plan line (GitHub #863). A
 //!       short request sent while a lane reads a prompt of `--longest-tokens`
 //!       is timed too, its first token and its longest wait (GitHub #832).
 //!   `qwen4-compare --from <qwen4-compare.json>`

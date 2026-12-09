@@ -70,16 +70,18 @@ another, and `ignis-server model download <id>` fetches it like any entry.
 
 Each entry states the smallest **card class** it loads on
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md)): 32 GB,
-the RTX 5090's class, 16 GB, 24 GB for `qwen4-35b-a3b-trellis-3bpw` from
-0.12.0 (not yet verified on a 24 GB card or an RTX 30 or RTX 40 card), or, for
-`qwen3.8-27b-12g` and `qwen3.8-27b-abliterated-12g`, 12 GB
+the RTX 5090's class, 16 GB, or, for
+`qwen3.8-27b-12g`, `qwen3.8-27b-abliterated-12g` and from 0.12.0
+`qwen4-35b-a3b-trellis-3bpw` (not yet verified on a card below 32 GB or an
+RTX 30 or RTX 40 card), 12 GB
 for a built-in text or image model, none for the speech models and the
 diarizer;
 [Where each model loads](../reference/models.md#where-each-model-loads) gives
 each entry on every card, by its class and generation.
 On a card of a smaller class (16 or 24 GB, and the 12 GB class,
 below 14 GiB, where every built-in entry but the two `-12g` entries is above
-it; a 24 GB card loads the Qwen4-35B-A3B file from 0.12.0),
+it; from 0.12.0 every card of these classes loads the Qwen4-35B-A3B trellis
+file),
 the server refuses an entry above it before unloading or fetching
 anything: a switch to it and a request naming it are answered
 `409 model_above_card_class`, naming both classes (`422` on `/v1/decide`, as

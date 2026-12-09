@@ -644,14 +644,14 @@ config_group! {
         /// Start above free memory, with a warning. Needs `budget_bytes`.
         allow_oversubscription: Bool = false, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Start with an expert cache below its floor (`expert_cache_floor_bytes`:
-        /// 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B), with a warning —
-        /// decode slows sharply below it. One that holds every expert has no
+        /// 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning —
+        /// decode is slower below it. One that holds every expert has no
         /// floor.
         allow_expert_cache_below_floor: Bool = false, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The smallest expert cache an offloaded load starts with: below
         /// it the start is refused, naming the bytes missing. Unset, the
-        /// model's own: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B
-        /// (provisional, until its offloaded loads are measured).
+        /// model's own: 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B
+        /// (measured: about half its device-only writing speed there).
         expert_cache_floor_bytes: Opt<Bytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The expert cache's fixed part, the pinned hot set: the
         /// calibration-hottest experts held in the cache for the whole load,

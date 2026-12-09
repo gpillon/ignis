@@ -48,7 +48,9 @@ You can add models of your own with an
   - *Blackwell (compute capability 12.0).* One RTX 5090 (32 GB) or one RTX
     PRO 6000 Blackwell (96 GB) loads every model. The 16 GB class (RTX 5060 Ti
     16 GB, 5070 Ti, 5080) loads the 16 GB entries (the 27B, its uncensored
-    variant, Swift 1.5), on a profile derived rather than measured.
+    variant, Swift 1.5), on a profile derived rather than measured, and from
+    0.12.0 Qwen4-35B-A3B's trellis file, part of its experts in host RAM
+    ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
   - *Ampere.* The RTX 3090 and the RTX 3090 Ti (8.6, 24 GB) are
     supported, on the 16 GB entries (the 27B, its uncensored variant, Swift
     1.5). From 0.12.0 they load Qwen4-35B-A3B's trellis file too, not yet
@@ -59,8 +61,8 @@ You can add models of your own with an
     model's quality, the kernel tests and a smoke test of the server) passed on
     an Ada Lovelace card (sm_89)
     ([the finding](../../findings/2026-11-08-sm86-gate-on-the-release-range.md)).
-    From 0.12.0 the RTX 4090 loads Qwen4-35B-A3B's trellis file too, not yet
-    verified.
+    From 0.12.0 the RTX 4090 and the 16 GB RTX 40 cards load Qwen4-35B-A3B's
+    trellis file too, not yet verified.
   - *Reports from RTX 30 and RTX 40 cards.* The project has no such card, and
     has measured no speed on one. Reports from people who have one are collected
     on [issue #643](https://github.com/gpillon/ignis/issues/643), one comment
@@ -88,6 +90,10 @@ You can add models of your own with an
     the class too, `qwen3.8-27b-abliterated-12g`, which answers to
     `qwen3.8-27b-abliterated` there
     ([the uncensored variant](../guides/uncensored.md#the-12-gb-artifact)).
+    From 0.12.0 the class loads Qwen4-35B-A3B's trellis file too, at a
+    context of 262,144 on four lanes, about half its experts in host RAM, not
+    yet verified on a 12 GB card
+    ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
     Swift 1.5 has no build of the class: on a 12 GB card the server refuses
     it and every 16 GB entry, by name, before it unloads or fetches anything. A card of 10 or
     11 GB is read as the class and refused by its VRAM plan, which names the

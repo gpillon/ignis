@@ -220,12 +220,13 @@ models:
   # (ADR 0109), its MTP head, vision tower, n-gram table and conversion record
   # parts of it, so it lists no sidecar. Its experts are trellis-coded at 3
   # bits per weight on average, every one in VRAM on a 24 GB card at a
-  # context of 1,048,576 by the plan (GitHub #862). It states no generation: every kernel
+  # context of 1,048,576 by the plan (GitHub #862), part of them in host RAM
+  # on a 16 or 12 GB card (GitHub #863). It states no generation: every kernel
   # on its path has a route the release builds for the older cards, and the
   # owner opened it there before a run on one verified it (ADR 0079). A
   # model's files are listed by their expert format (spec #842): the id names
   # the format, and the family's name, `qwen4-35b-a3b`, answers with the
-  # default of the largest card class that fits: this entry for the 24 GB
+  # default of the largest card class that fits: this entry for the 12 GB
   # class, so on every card the NVFP4 file below does not load on, below
   # 32 GB or below Blackwell. Its file is the one the family name has always
   # fetched, and it loads by its id wherever it did. Apache 2.0, the
@@ -234,7 +235,7 @@ models:
     repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis
     revision: "d3144f025312f89092fb8e43b1a87eb8016a0223"
     artifact: qwen4_35b_a3b.ignis
-    card_class: 24
+    card_class: 12
     aliases: [qwen4-35b-a3b]
     default: true
     license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE" }

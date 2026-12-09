@@ -146,7 +146,7 @@ and [Qwen4-35B-A3B's](../concepts/speculative-decoding.md#qwen4-35b-a3bs-two-dra
 VRAM, one per K class, that hold the experts in use. When the card cannot hold
 every expert it is a fixed part, the pinned hot set, and an LRU. It takes what
 the KV pool leaves and is refused below its model's floor (12 GiB on Flash-Next,
-4 GiB on Qwen4-35B-A3B, `--vram-expert-cache-floor-bytes`). Its bytes are fixed
+3.5 GiB on Qwen4-35B-A3B, `--vram-expert-cache-floor-bytes`). Its bytes are fixed
 for the load; their split among the pools follows the decode traffic
 (rebalancing). See [models and artifacts](../concepts/models-and-artifacts.md),
 [the VRAM plan](../concepts/vram-plan.md) and [host RAM](../configuration/host-ram.md).

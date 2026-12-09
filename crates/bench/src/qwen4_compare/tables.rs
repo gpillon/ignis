@@ -144,6 +144,22 @@ fn room_section(record: &Record) -> String {
         })
         .collect();
     out.push_str(&format!("\nThe expert cache in VRAM: {}.\n", caches.join("; ")));
+    // GitHub #863: what each load pinned in host RAM, and of it the expert pool's.
+    let gb = |bytes: &u64| format!("{:.2} GB", *bytes as f64 / 1e9);
+    let pinned: Vec<String> = record
+        .builds
+        .iter()
+        .enumerate()
+        .filter_map(|(b, build)| {
+            let rooms: Vec<&Room> = record.starts.iter().filter(|s| s.build == b).filter_map(|s| s.room.as_ref()).filter(|r| r.host_pinned_bytes.is_some()).collect();
+            let host: Vec<u64> = rooms.iter().filter_map(|r| r.host_pinned_bytes).collect();
+            let pool: Vec<u64> = rooms.iter().map(|r| r.expert_pool_bytes.unwrap_or(0)).collect();
+            (!host.is_empty()).then(|| format!("{} {} ({})", build.name, each_or_one(&host, gb), each_or_one(&pool, gb)))
+        })
+        .collect();
+    if !pinned.is_empty() {
+        out.push_str(&format!("\nThe host RAM each load pinned, its expert pool's in brackets: {}.\n", pinned.join("; ")));
+    }
     for (b, build) in record.builds.iter().enumerate() {
         let mut turns: BTreeMap<Arm, usize> = BTreeMap::new();
         for start in record.starts.iter().filter(|s| s.build == b) {
