@@ -5866,6 +5866,90 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
     assert_eq!((fitted.speculation, fitted.vision, fitted.draft_round_costs), (head, None, DraftRoundCosts::Linear));
 }
 
+/// GitHub #863: on a 16 or 12 GB card of every generation the release builds
+/// for (an Ampere, an Ada and a Blackwell card of each), `--profile auto`
+/// starts Qwen4-35B-A3B on its class's profile at the class's context,
+/// 524,288 or 262,144 tokens, kept whatever its experts cost
+/// (`vram.context_priority` 100), on 4 lanes, vision on in host RAM at the
+/// class's 4,096-token envelope and the LRU past every expert: on 16 GB its
+/// MTP head at 2 drafts and a row budget of 5, a 2,048-token prompt chunk, the
+/// pool the plan sizes; on 12 GB no drafter, a 4,096-token chunk alone or
+/// beside others, a KV pool of one full sequence and a page a host slot, and
+/// 512 MiB of headroom. And the start
+/// #811's command makes of each simulation (its own flags, then the words
+/// that name the class) is that load under the class's whole memory.
+#[test]
+fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
+    use ignis_core::residency::ExpertSplit;
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 2).unwrap());
+    let one_sequence = Some(ignis_core::KvPoolSize::Tokens(262_144 + 8 * 64));
+    // The chunk, then the solo width the profile names (none: the chunk's).
+    let classes = [
+        ("rtx-16gb", 16.0, 524_288, (2048, SoloWidth::Auto), head, Some(5), None, DEFAULT_VRAM_HEADROOM_BYTES, profile::RTX_16GB_SIMULATED_BUDGET_BYTES),
+        ("rtx-12gb", 12.0, 262_144, (4096, SoloWidth::Tokens(4096)), None, None, one_sequence, 512 << 20, profile::RTX_12GB_SIMULATED_BUDGET_BYTES),
+    ];
+    for (name, gib, context, (chunk, solo), drafter, rows, kv_pool, headroom_bytes, budget) in classes {
+        for card in [
+            card_of(gib, "NVIDIA RTX (Ampere)", (8, 6), "86;120a"),
+            card_of(gib, "NVIDIA GeForce RTX (Ada)", (8, 9), "86;120a"),
+            profile::Card::blackwell((gib * GIB_F) as u64),
+        ] {
+            let started = on_card(&[], card.clone()).unwrap();
+            assert_eq!(started.basis.sources().profile_name, name, "{card:?}");
+            let fitted = started.for_family(qwen4).unwrap_or_else(|e| panic!("{card:?}: {e}"));
+            assert_eq!(
+                (fitted.max_context, (fitted.prefill_chunk, fitted.prefill_chunk_solo), fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
+                (context, (chunk, solo), Some(4), rows, drafter),
+                "{card:?}"
+            );
+            assert_eq!(fitted.kv_pool, kv_pool, "{card:?}");
+            assert_eq!(fitted.settings().vram.context_priority, 100, "{card:?}: the context kept, the experts pay");
+            assert_eq!(fitted.expert_split, ExpertSplit::Lru(12 << 30), "{card:?}: #855's LRU, past every expert");
+            assert_eq!(fitted.vision.map(|v| (v.residency(), v.max_tokens())), Some((VisionResidency::Host, 4096)), "{card:?}");
+            assert_eq!(fitted.vram, VramMode::Derived { headroom_bytes }, "{card:?}");
+        }
+
+        // #811's start of the class's arm (`ignis_bench::qwen4_compare::launch_args`:
+        // `mtp:rows=5` on 16 GB, `off` on 12 GB), then the words the run adds to
+        // each build of the simulation.
+        let (budget_word, context_word) = (budget.to_string(), context.to_string());
+        let backend = if drafter.is_some() { "mtp" } else { "off" };
+        let mut flags = vec![
+            "--profile", "rtx5090", "--model-max-context", "262144", "--model-kv-format", "hq-e8-2b", "--model-prefill-chunk", "2048",
+            "--model-prefill-chunk-solo", "2048", "--spec-decode-lanes", "8", "--spec-backend", backend, "--vision-enabled", "false",
+            "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0",
+        ];
+        if drafter.is_some() {
+            flags.extend(["--spec-draft-tokens", "2", "--spec-draft-rows", "5"]);
+        }
+        flags.extend([
+            "--profile", name, "--vram-budget-bytes", &budget_word, "--model-max-context", &context_word, "--spec-decode-lanes", "4",
+            "--vision-enabled", "true",
+        ]);
+        if kv_pool.is_some() {
+            flags.extend(["--vram-kv-pool-bytes", "262656tok"]);
+        }
+        let chunk_word = chunk.to_string();
+        if chunk != 2048 {
+            flags.extend(["--model-prefill-chunk", &chunk_word, "--model-prefill-chunk-solo", &chunk_word]);
+        }
+        let simulated = config(&flags);
+        assert_eq!(simulated.basis.sources().profile_name, name, "the last profile named");
+        let fitted = simulated.for_family(qwen4).unwrap();
+        assert_eq!(fitted.vram, VramMode::Explicit { budget_bytes: budget, allow_oversubscription: false }, "{name}");
+        assert_eq!(
+            (fitted.max_context, (fitted.prefill_chunk, fitted.prefill_chunk_solo), fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
+            (context, (chunk, SoloWidth::Tokens(chunk)), Some(4), rows, drafter),
+            "{name}"
+        );
+        assert_eq!(fitted.kv_pool, kv_pool, "{name}");
+        assert_eq!(fitted.settings().vram.context_priority, 100, "{name}");
+        assert_eq!(fitted.expert_split, ExpertSplit::Lru(12 << 30), "{name}");
+        assert_eq!(fitted.vision.map(|v| (v.residency(), v.max_tokens())), Some((VisionResidency::Host, 4096)), "{name}");
+    }
+}
+
 /// GitHub #508 (spec #503): `rtx-24gb` keeps the 27B's prompt checkpoint and
 /// prefix images on the device, in its own retained slots beside the host
 /// ones, on an RTX 3090 and an RTX 4090 as `--profile auto` finds them; its

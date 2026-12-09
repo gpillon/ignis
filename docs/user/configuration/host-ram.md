@@ -135,7 +135,7 @@ NVMe was not measured.
 
 ## Host RAM for Qwen4-35B-A3B
 
-On a 32 GB card every expert of Qwen4-35B-A3B is in VRAM, so none
+On a 32 or 24 GB card every expert of Qwen4-35B-A3B is in VRAM, so none
 is in host RAM.
 
 **On a card that cannot hold every expert** (a 16 or 12 GB one, or a
@@ -158,8 +158,17 @@ first ([measured](../../findings/2026-12-08-qwen4-35b-a3bs-expert-cache-split-re
 on 12 and 16 GB cards every fixed part cost decode more expert traffic)
 ([the expert cache's fixed part and its LRU](#host-ram-for-flash-next)).
 `--qwen435ba3b-vram-pinned-expert-bytes` names the fixed part's bytes instead.
-Its cache's floor is 4 GiB, provisional too: below it the start is refused,
-naming the bytes missing ([the KV pool](vram-and-kv-pool.md#the-kv-pool)). What it keeps there is its n-gram table, **11.5 GB**, held whole
+Its cache's floor is 3.5 GiB, where it writes alone at about half the speed of
+a load with every expert on the card
+([measured](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)):
+below it the start is refused, naming the bytes missing ([the KV pool](vram-and-kv-pool.md#the-kv-pool)).
+Under `rtx-16gb` and `rtx-12gb`, held to each class's memory on the RTX 5090,
+the host plan pinned 27.0 GB with the n-gram table whole: the experts
+12.1 GB, the table 11.5 GB, the KV-RAM arena 2 GiB, eight host slots 0.6 GB
+and the vision tower 0.5 GB. With the 4 GiB margin, 31.3 GB available holds it
+all; below about 19.8 GB, the plan with no table row, the start is refused
+([each card class](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
+Besides its experts, what it keeps there is its n-gram table, **11.5 GB**, held whole
 where the host has room for it: every built-in profile sets its
 `ngram.hot_bytes` to `auto` (the flag `--qwen435ba3b-ngram-hot-bytes`), which
 gives the table what the plan leaves after its other lines and the margin, so a

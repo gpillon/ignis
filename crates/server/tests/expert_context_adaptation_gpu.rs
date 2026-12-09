@@ -16,7 +16,10 @@
 //!
 //! GitHub #862: under `--profile rtx-24gb` and the 24 GB class's budget of 24
 //! GiB the same file loads at the profile's 1,048,576 tokens, nothing
-//! adapted, every expert resident.
+//! adapted, every expert resident. GitHub #863: under `--profile rtx-16gb`
+//! and `--profile rtx-12gb`, at their classes' whole memory, it loads at the
+//! profiles' 524,288 and 262,144 tokens, nothing adapted, part of its experts
+//! off the card.
 //!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names, with the trellis
 //! artifact and the companions the profile's load opens. Explicit GPU
@@ -185,4 +188,51 @@ fn qwen4_trellis_loads_device_only_at_1048576_tokens_under_the_rtx_24gb_profile_
     assert_eq!(bytes(&plan, "expert_cache_bytes"), 12_130_058_240, "every expert on the device: {plan}");
     assert_eq!(bytes(&plan, "prefill_staging_bytes"), 0, "nothing streams: {plan}");
     assert!(bytes(&plan, "kv_pool_tokens") >= 1_048_576, "one full sequence: {plan}");
+}
+
+/// GitHub #863: under `--profile rtx-16gb` and `--profile rtx-12gb`, each at
+/// its class's whole memory
+/// (`ignis_server::config::profile::RTX_16GB_SIMULATED_BUDGET_BYTES` and
+/// `RTX_12GB_SIMULATED_BUDGET_BYTES`), Qwen4-35B-A3B's trellis file loads at
+/// the profile's context, 524,288 and 262,144 tokens, with nothing adapted
+/// and part of its experts off the card: an offloaded plan whose expert cache
+/// is below every expert and above the family's 4 GiB floor, a ring staging
+/// the rest, and a KV pool of at least one full sequence. The server's plan
+/// test of the profiles (`runtime`'s) puts the caches at 9,091,798,800 and
+/// 6,813,342,224 bytes; this load's own figures are printed for the record.
+#[test]
+#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
+fn qwen4_trellis_loads_offloaded_at_the_profile_context_under_the_16_and_12gb_profiles() {
+    let path = ignis_core::flash_next::qwen4_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
+        return;
+    }
+    let reader = Reader::open(&path).expect("open the Qwen4-35B-A3B artifact");
+    let eos = FrontendSet::from_reader(&reader).expect("frontend").eos_token_id().expect("an eos token");
+    drop(reader);
+
+    for (profile, budget, context) in [("rtx-16gb", 17_179_869_184u64, 524_288u32), ("rtx-12gb", 12_884_901_888, 262_144)] {
+        let args: Vec<String> = vec!["--profile".into(), profile.into(), "--vram-budget-bytes".into(), budget.to_string()];
+        let ignis_server::config::ConfigOutcome::Config(config) = ignis_server::config::resolve(&args, |_| None).expect("resolve") else {
+            panic!("expected a runnable config");
+        };
+        let shape = EngineShape::from(&config.for_family(ModelFamily::Qwen4_35bA3b).expect("Qwen4-35B-A3B"));
+        let explicit = VramMode::Explicit { budget_bytes: budget, allow_oversubscription: false };
+        assert_eq!((shape.max_context, shape.vram), (context, explicit), "{profile}");
+        let (loaded, plan) = planned(|| flash_next_scheduler(&path, MODEL.into(), eos, shape, None));
+        if let Err(e) = &loaded {
+            gpu_profile::skip_or_fail(&format!("load Qwen4-35B-A3B under {profile} and {budget} bytes: {e}"));
+            return;
+        }
+        drop(loaded);
+        eprintln!("{profile} at {budget} bytes: {plan}");
+        assert_eq!(bytes(&plan, "budget_bytes"), budget, "{profile}: {plan}");
+        assert_eq!(field(&plan, "adapted"), "", "{profile}: nothing adapted: {plan}");
+        assert_eq!(bytes(&plan, "max_context"), u64::from(context), "{profile}: the profile's context: {plan}");
+        assert_eq!(field(&plan, "kv_pool_policy"), "offloaded", "{profile}: {plan}");
+        let cache = bytes(&plan, "expert_cache_bytes");
+        assert!((7u64 << 29..12_130_058_240).contains(&cache), "{profile}: part of the experts, above the floor: {plan}");
+        assert!(bytes(&plan, "prefill_staging_bytes") > 0, "{profile}: the rest stream: {plan}");
+        assert!(bytes(&plan, "kv_pool_tokens") >= u64::from(context), "{profile}: one full sequence: {plan}");
+    }
 }

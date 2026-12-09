@@ -129,14 +129,14 @@ fn an_nvfp4_load_under_12_16_and_24_gb_plans_a_fixed_part_an_lru_and_a_ring_of_n
     }
 }
 
-/// GitHub #864: below the family's floor (Qwen4-35B-A3B's 4 GiB, #857),
+/// GitHub #864: below the family's floor (Qwen4-35B-A3B's 3.5 GiB, #863),
 /// and only there, the start is refused by the bytes the cache misses; the
 /// floor's flag lets it start. On the offloaded branch with nothing fixed
 /// the cache follows the budget byte for byte.
 #[test]
 fn an_nvfp4_load_is_refused_only_below_the_family_floor() {
     let floor = expert_cache_floor_bytes(ModelFamily::Qwen4_35bA3b);
-    assert_eq!(floor, 4 << 30);
+    assert_eq!(floor, 7 << 29);
     let budget = card_budget_bytes(12);
     let (vram, _, _) = planned(budget, 262_144, 12 << 30, false);
     let at_floor = budget - (vram.expert_cache_bytes - floor);

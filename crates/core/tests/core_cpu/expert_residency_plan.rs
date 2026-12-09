@@ -479,7 +479,7 @@ fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
     let (_, flash_next_floor) = plan(15 * GIB, expert_cache_floor_bytes(ModelFamily::FlashNext));
     assert!(matches!(flash_next_floor, Err(ExpertCachePlanError::BelowFloor { .. })), "{flash_next_floor:?}");
     // Below its own floor it is refused, naming the bytes missing.
-    let (vram, cache) = plan(11 * GIB, qwen4_floor);
+    let (vram, cache) = plan(10 * GIB, qwen4_floor);
     let Err(ExpertCachePlanError::BelowFloor { cache_bytes, floor_bytes, .. }) = cache else { panic!("{cache:?}") };
     assert_eq!((cache_bytes, floor_bytes), (vram.expert_cache_bytes, qwen4_floor));
     let missing = format!("{} bytes below its {qwen4_floor}-byte floor", qwen4_floor - cache_bytes);

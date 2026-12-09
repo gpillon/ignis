@@ -76,6 +76,9 @@ struct Fake {
     /// GitHub #850: the plan line a start's load writes, by build and start
     /// number: (KV pool tokens, expert cache bytes, adapted); none for `None`.
     plan: fn(usize, usize) -> Option<(u64, u64, &'static str)>,
+    /// GitHub #863: the host plan line a start's load writes, by build and
+    /// start number: (the bytes it pins, the expert pool's); none for `None`.
+    host: fn(usize, usize) -> Option<(u64, u64)>,
     started: Vec<(usize, Vec<String>)>,
     /// The starts under the profiler.
     traced: Vec<(usize, Vec<String>)>,
@@ -109,6 +112,11 @@ impl Servers for Fake {
             });
             let plan = json!({ "event_name": "ignis.runtime.flash_next_plan", "attributes": attributes });
             log = format!("{}\n{plan}\n", log.trim_end());
+        }
+        if let Some((planned, experts)) = (self.host)(build, n) {
+            let attributes = json!({ "model": "qwen4-35b-a3b", "planned_bytes": planned, "margin_bytes": 4_294_967_296u64, "expert_pool_bytes": experts });
+            let host = json!({ "event_name": "ignis.runtime.flash_next_host_plan", "attributes": attributes });
+            log = format!("{}\n{host}\n", log.trim_end());
         }
         std::fs::write(dir.join("server.log"), log).unwrap();
         if self.clock {
@@ -192,6 +200,7 @@ fn run_paced(opts: &Options, drafts: bool, pace: impl FnOnce(&MockState), change
         clock: true,
         rows: vec![(11_500_000_000, true)],
         plan: |_, _| None,
+        host: |_, _| None,
         started: Vec::new(),
         traced: Vec::new(),
         stop: Arc::default(),
@@ -535,6 +544,29 @@ fn the_tables_say_the_room_each_load_planned_for_conversations() {
     assert!(!ran.text.contains("VOID"), "{}", ran.text);
     assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
     assert!(!run(&Options { kernels: false, ..options("room-none") }, |_| {}).text.contains("Room for conversations"), "no plan line, no room");
+}
+
+/// GitHub #863: the host RAM each load pinned, off its host plan line, and
+/// of it the expert pool's: what an offloaded load costs the host beside the
+/// room it leaves on the card, each start's in order where they differ. A
+/// load whose log has no host plan line says nothing of it.
+#[test]
+fn the_tables_say_the_host_ram_each_load_pinned_and_its_expert_pool() {
+    let opts = Options { drafting: vec![Drafting::Off.into(), Drafting::Mtp.into()], kernels: false, ..options("host") };
+    let ran = run(&opts, |f| {
+        f.plan = |build, _| Some(if build == 0 { (2_516_992, 12_130_058_240, "") } else { (524_288, 6_420_000_000, "") });
+        f.host = |build, n| match (build, n) {
+            (0, _) => Some((1_160_000_000, 0)),
+            (_, 2) => Some((24_870_000_000, 12_130_058_240)),
+            _ => Some((24_880_000_000, 12_130_058_240)),
+        }
+    });
+    let host = ran.record.starts.iter().map(|s| s.room.as_ref().map(|r| (r.host_pinned_bytes, r.expert_pool_bytes))).collect::<Vec<_>>();
+    assert_eq!(host[1], Some((Some(24_880_000_000), Some(12_130_058_240))), "{host:?}");
+    let said = "\nThe host RAM each load pinned, its expert pool's in brackets: before 1.16 GB (0.00 GB); after 24.88 GB / 24.87 GB / 24.88 GB / 24.88 GB (12.13 GB).\n";
+    assert!(ran.text.contains(said), "{}", ran.text);
+    let none = run(&Options { kernels: false, ..options("host-none") }, |f| f.plan = |_, _| Some((2_516_992, 12_130_058_240, "")));
+    assert!(none.text.contains("Room for conversations") && !none.text.contains("host RAM"), "no host plan line, no host RAM: {}", none.text);
 }
 
 /// GitHub #850: a record saved before #850, its builds without their

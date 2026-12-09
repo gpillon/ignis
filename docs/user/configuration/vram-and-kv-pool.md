@@ -62,9 +62,11 @@ arrival: an `agent` request never moves an `interactive` one, nor an older
 `agent` one, and a sequence that moved comes back before anything that ranks
 below it.
 
-Below its model's floor the expert cache refuses the start: decode slows
-sharply there. The floor is 12 GiB on Flash-Next and 4 GiB on Qwen4-35B-A3B,
-a provisional value until its offloaded loads are measured;
+Below its model's floor the expert cache refuses the start: decode is too slow
+there. The floor is 12 GiB on Flash-Next and 3.5 GiB on Qwen4-35B-A3B,
+where its writing alone falls to about half the speed of a load with every
+expert on the card, falling steadily with the cache, with no cliff
+([measured](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md));
 `--vram-expert-cache-floor-bytes` names another. The message names the bytes
 missing and the knobs that lift the cache: a smaller `--vram-kv-pool-bytes`,
 `--model-prefill-chunk` or `--vram-headroom-bytes`, or fewer `--reuse-retained-device`.

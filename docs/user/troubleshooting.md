@@ -179,7 +179,8 @@ never tries a width past the context
 ### An expert model refuses the start because the expert cache is below its floor
 
 Below its model's floor the expert cache refuses the start, because decode
-slows sharply there: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B (provisional).
+is too slow there: 12 GiB on Flash-Next; 3.5 GiB on Qwen4-35B-A3B, about half
+its speed with every expert on the card.
 The message names the bytes missing and the knobs that free them: a smaller
 `--vram-kv-pool-bytes`, `--model-prefill-chunk` or `--vram-headroom-bytes`, or
 fewer `--reuse-retained-device`. `--vram-allow-expert-cache-below-floor`, or a
@@ -199,7 +200,7 @@ From 0.12.0 a Qwen4-35B-A3B file whose routed experts are NVFP4,
 RTX PRO) alone. On an RTX 30 or RTX 40 card the start is refused before
 anything loads, naming the card and its generation. The catalog lists the
 entry as unavailable there, and its download is refused. Its trellis file,
-`qwen4-35b-a3b-trellis-3bpw`, loads on such a card of 24 GB or more, and
+`qwen4-35b-a3b-trellis-3bpw`, loads on such a card of 12 GB or more, and
 `qwen4-35b-a3b` answers with it there
 ([Qwen4-35B-A3B](concepts/models-and-artifacts.md#its-two-files)).
 

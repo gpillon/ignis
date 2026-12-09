@@ -771,9 +771,9 @@ mod tests {
         let catalog = super::super::catalog::testing::built_in();
         let sixteen_gb = on(CardClass::Gb16);
         let sixteen = Some(&sixteen_gb);
-        let err = fetched(&catalog, &["qwen3.8-27b-16g", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"], false, sixteen).unwrap_err();
+        let err = fetched(&catalog, &["qwen3.8-27b-16g", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b-nvfp4"], false, sixteen).unwrap_err();
         assert!(err.starts_with("nothing fetched"), "{err}");
-        for said in ["qwen3.8-flash-next needs a 32 GB card", "ignis-image-2.1-turbo needs a 32 GB card", "qwen4-35b-a3b needs a 24 GB card", "16 GB class"] {
+        for said in ["qwen3.8-flash-next needs a 32 GB card", "ignis-image-2.1-turbo needs a 32 GB card", "qwen4-35b-a3b-nvfp4 needs a 32 GB card", "16 GB class"] {
             assert!(err.contains(said), "{said}: {err}");
         }
         // `--all` names every entry, each through the same resolve step: the
@@ -782,6 +782,7 @@ mod tests {
         let err = fetched(&catalog, &[], true, sixteen).unwrap_err();
         assert!(err.contains("qwen3.8-flash-next needs") && !err.contains("qwen3.8-27b needs") && !err.contains("qwen3.8-27b-abliterated needs"), "{err}");
         assert!(!err.contains("swift-1.5-27b needs"), "{err}");
+        assert!(!err.contains("qwen4-35b-a3b-trellis-3bpw needs"), "GitHub #863: the trellis file loads on 16 GB: {err}");
         let err = fetched(&super::super::catalog::testing::thirty_two(), &[], false, sixteen).unwrap_err();
         assert!(err.contains("qwen3.8-27b needs a 32 GB card"), "{err}");
         assert!(fetched(&catalog, &["acme-nothing"], false, sixteen).unwrap_err().contains("not in the catalog"));
@@ -790,10 +791,9 @@ mod tests {
     /// Spec #842: `model download qwen4-35b-a3b`, the family's name, fetches
     /// the card's default entry, the same file as naming its id does: the
     /// NVFP4 file on a Blackwell card of 32 GB or more and with no card read,
-    /// the trellis file on a card of the 24 GB class or larger of every
-    /// generation below that (GitHub #862); the trellis file by its id beside
-    /// the NVFP4 one; and is refused on a card that loads none of the family's
-    /// entries, a 16 GB card, as before.
+    /// the trellis file on every other card of the 12 GB class or larger
+    /// (GitHub #862, #863); and the trellis file by its id beside the NVFP4
+    /// one.
     #[test]
     fn a_download_naming_the_family_fetches_the_default_entry() {
         let catalog = super::super::catalog::testing::built_in();
@@ -805,12 +805,11 @@ mod tests {
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &trellis], false, card), Ok(vec![id.clone(), trellis.clone()]), "both files: {card:?}");
         }
         let (ampere, ada, blackwell_24) = (rtx_3090(), crate::config::profile::testing::rtx_4090(), on(CardClass::Gb24));
-        for card in [Some(&ampere), Some(&ada), Some(&blackwell_24)] {
+        let (blackwell_16, blackwell_12) = (on(CardClass::Gb16), on(CardClass::Gb12));
+        for card in [Some(&ampere), Some(&ada), Some(&blackwell_24), Some(&blackwell_16), Some(&blackwell_12)] {
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b"], false, card), Ok(vec![trellis.clone()]), "{card:?}");
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &trellis], false, card), Ok(vec![trellis.clone()]), "once: {card:?}");
         }
-        let err = fetched(&catalog, &["qwen4-35b-a3b"], false, Some(&on(CardClass::Gb16))).unwrap_err();
-        assert!(err.starts_with("nothing fetched") && err.contains("qwen4-35b-a3b needs"), "{err}");
     }
 
     /// Spec #474 on an RTX 3090 (24 GiB, 8.6): `model download qwen3.8-27b`

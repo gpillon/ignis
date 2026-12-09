@@ -62,7 +62,7 @@ settings. The figures hold for those, not for any card.
 | The driver | `nvidia-smi` | its header reads `CUDA Version: 13.x` or later. |
 | The system | | Windows or Linux on x86-64. The Linux archive needs glibc 2.39 or newer (`ldd --version`) and the CUDA 13 runtime; the container needs podman or docker with the NVIDIA container toolkit. |
 | Disk | | the model fits where the user wants to keep it: sizes in [What it serves](../start/index.md#what-it-serves). |
-| Host RAM | | for Flash-Next, about 46-47 GB available on a 32 GB card; for Qwen4-35B-A3B, 11.5 GB holds its n-gram table whole, and less holds part of it ([Host RAM](../configuration/host-ram.md)). |
+| Host RAM | | for Flash-Next, about 46-47 GB available on a 32 GB card; for Qwen4-35B-A3B, 11.5 GB holds its n-gram table whole, and less holds part of it, and on a 12 or 16 GB card its experts take 12.1 GB more, pinned ([Host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)). |
 | The card is free | `nvidia-smi` | no other inference server or GPU job holds the card: ignis plans the memory it finds free at start. |
 
 A card or a driver that fails means ignis will not run on this machine. Tell
@@ -81,8 +81,10 @@ Ask before the install does anything large or visible:
    12 GB entry, `qwen3.8-27b-12g`; it and the uncensored variant's 12 GB
    entry are the only built-in text or image models such a card loads.
    `qwen3.8-flash-next` needs the host RAM above. `qwen4-35b-a3b` loads on a Blackwell card of 32 GB or more, such as the RTX 5090,
-   and from 0.12.0 on a 24 GB card of every generation (the RTX 3090, the RTX
-   4090), checked on an sm_86 card for correctness only; a smaller card refuses it. From 0.12.0 it
+   and from 0.12.0 on a 12, 16 or 24 GB card of every generation (the RTX 3060
+   12 GB, the RTX 4080, the RTX 4090 among them), part of its experts in host
+   RAM below 24 GB, checked on an sm_86 card for correctness only and not yet
+   verified below 24 GB. From 0.12.0 it
    fetches its NVFP4 file, 34 GB, on a Blackwell card of 32 GB or more, and its
    27 GB trellis file, which `qwen4-35b-a3b-trellis-3bpw` names, on the others
    ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).

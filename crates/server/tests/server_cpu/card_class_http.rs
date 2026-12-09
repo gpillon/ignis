@@ -74,8 +74,8 @@ const TWELVE_ARTIFACT: &str = "qwen3_8_27b_trellis_ig28-v2.ninfer";
 /// The uncensored variant's 12 GB build (spec #701, GitHub #706), which
 /// answers to its served id on a 12 GB card.
 const ABLITERATED_12G: &str = "qwen3.8-27b-abliterated-12g";
-/// Qwen4-35B-A3B's served id (GitHub #808): a 32 GB Blackwell entry, as
-/// Flash-Next's, that no entry answers for on a smaller or an older card.
+/// Qwen4-35B-A3B's trellis file's served id (GitHub #808): an entry of the
+/// 12 GB class and no generation since GitHub #863, so every card loads it.
 const QWEN4: &str = "qwen4-35b-a3b-trellis-3bpw";
 /// Its NVFP4 file, the family name's default on a 32 GB Blackwell card (spec #842).
 const QWEN4_NVFP4: &str = "qwen4-35b-a3b-nvfp4";
@@ -506,7 +506,7 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
         models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
     assert_eq!(
         listed,
-        [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, false), (QWEN4_NVFP4, false)],
+        [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false)],
         "the entries it lists today, each marked: {models}"
     );
     let reason = |id: &str| -> String {
@@ -517,11 +517,11 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
         let reason = reason(id);
         assert!(reason.contains(id) && reason.contains("32 GB") && reason.contains("16 GB"), "{id}: {reason}");
     }
-    assert!(reason(QWEN4).contains("a 24 GB card or larger") && reason(QWEN4).contains("16 GB"), "GitHub #862: {}", reason(QWEN4));
+    assert_eq!(reason(QWEN4), "", "GitHub #863: the trellis file loads on the 12 GB class and up");
     assert!(reason(DEFAULT_27B).contains(&format!("served by {SIXTEEN}")), "{}", reason(DEFAULT_27B));
     assert!(reason(ABLITERATED).contains(&format!("served by {ABLITERATED_16G}")), "{}", reason(ABLITERATED));
     assert!(!reason(FLASH_NEXT).contains("served by"), "{}", reason(FLASH_NEXT));
-    assert!(!reason(QWEN4).contains("served by") && !reason(QWEN4_NVFP4).contains("served by"), "{} / {}", reason(QWEN4), reason(QWEN4_NVFP4));
+    assert!(!reason(QWEN4_NVFP4).contains("served by"), "{}", reason(QWEN4_NVFP4));
     assert!(models["data"][0].get("reason").is_none(), "{models}");
 
     let (status, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
@@ -529,7 +529,8 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
     for row in catalog["data"].as_array().unwrap() {
         let id = row["id"].as_str().unwrap();
         // A speech model and the diarizer run on the CPU: no class, so no card refuses them.
-        let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || CPU_MODELS.contains(&id);
+        // GitHub #863: Qwen4-35B-A3B's trellis file loads on the 12 GB class and up.
+        let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || CPU_MODELS.contains(&id);
         assert_eq!(row["available"], fits, "{row}");
         assert_eq!(row.get("reason").is_some(), !fits, "{row}");
         if !fits {
@@ -1150,7 +1151,8 @@ async fn on_a_12gb_card_the_default_id_is_served_by_the_12gb_entry_and_a_16gb_en
 /// answers to the 27B's id there: its own entry is unavailable, the reason
 /// naming the 12 GB entry that serves it; each 16 GB entry is unavailable,
 /// its reason naming its class and the card's and no entry serving it; the
-/// two 12 GB entries (GitHub #706) and the CPU models alone are available.
+/// two 12 GB entries (GitHub #706), Qwen4-35B-A3B's trellis file (GitHub
+/// #863) and the CPU models alone are available.
 #[tokio::test]
 async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
     for (card, tag) in twelve_gb_cards() {
@@ -1162,7 +1164,7 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
             models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
         assert_eq!(
             listed,
-            [(TWELVE, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (SIXTEEN, false), (ABLITERATED_16G, false), (SWIFT, false), (SWIFT_16G, false), (ABLITERATED_12G, true), (QWEN4, false), (QWEN4_NVFP4, false)],
+            [(TWELVE, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (SIXTEEN, false), (ABLITERATED_16G, false), (SWIFT, false), (SWIFT_16G, false), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false)],
             "{tag}: {models}"
         );
         let reason = |id: &str| -> String {
@@ -1173,7 +1175,7 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
         for id in [SIXTEEN, ABLITERATED_16G, SWIFT_16G] {
             assert_eq!(reason(id), format!("{id} needs a 16 GB card or larger (its catalog entry's card_class), and this card is of the 12 GB class"), "{tag}");
         }
-        assert!(reason(QWEN4).starts_with(QWEN4) && reason(QWEN4).contains("a 24 GB card or larger") && !reason(QWEN4).contains("served by"), "{tag}: {}", reason(QWEN4));
+        assert_eq!(reason(QWEN4), "", "{tag}: GitHub #863, the trellis file loads on the 12 GB class");
         assert!(
             reason(QWEN4_NVFP4).starts_with(QWEN4_NVFP4) && reason(QWEN4_NVFP4).contains("a 32 GB card or larger") && !reason(QWEN4_NVFP4).contains("served by"),
             "{tag}: {}",
@@ -1183,7 +1185,7 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
         let (_, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
         for row in catalog["data"].as_array().unwrap() {
             let id = row["id"].as_str().unwrap();
-            let fits = id == TWELVE || id == ABLITERATED_12G || CPU_MODELS.contains(&id);
+            let fits = id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || CPU_MODELS.contains(&id);
             assert_eq!((row["available"].as_bool(), row.get("reason").is_some()), (Some(fits), !fits), "{tag}: {row}");
             if !fits {
                 assert_eq!(row["switchable"], false, "{row}");

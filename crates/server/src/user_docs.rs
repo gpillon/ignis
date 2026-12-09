@@ -725,8 +725,8 @@ mod tests {
         }
         assert_eq!(
             row("qwen4-35b-a3b-trellis-3bpw"),
-            format!("| `qwen4-35b-a3b-trellis-3bpw` | loads | loads | {class} | {class} | loads | {class} | loads | {class} | {class} |"),
-            "GitHub #862"
+            "| `qwen4-35b-a3b-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |",
+            "GitHub #862, #863"
         );
         assert!(!page.contains("| *Status* |"), "how far a card is verified stays on What it runs on: {page}");
         assert!(

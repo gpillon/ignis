@@ -358,7 +358,7 @@ embedding**, where a pinned expert is never released.
 **Expert cache floor**:
 The smallest **expert cache** an offloaded load starts with (ADR 0045), each
 model's own unless `--vram-expert-cache-floor-bytes` names one: 12 GiB on
-Flash-Next, 4 GiB on Qwen4-35B-A3B (provisional). Below it the start is
+Flash-Next, 3.5 GiB on Qwen4-35B-A3B. Below it the start is
 refused, naming the bytes missing, unless
 `--vram-allow-expert-cache-below-floor`.
 

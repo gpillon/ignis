@@ -4564,6 +4564,148 @@ mod tests {
         assert_eq!((24u64 << 30) - FLOOR, 2_716_887_432, "what a real card's desktop and headroom may take");
     }
 
+    /// GitHub #863: under `rtx-16gb` and `rtx-12gb`, on each class's
+    /// simulated budget, its whole memory, a Qwen4-35B-A3B load keeps the
+    /// profile's context, 524,288 or 262,144 tokens, and offloads part of its
+    /// experts: a KV pool of one full sequence and a page a host slot (on
+    /// 16 GB the offloaded default, 524,288 tokens; on 12 GB the profile's,
+    /// where the default would hold two), the staging ring two whole layers
+    /// (the LRU fixes nothing), and the expert cache the rest, above the
+    /// family's floor. The lines are those the RTX 5090 planned for each
+    /// profile's values on 4 lanes (2026-12-08, the CI build of 5acd2dd5,
+    /// vision on in host RAM; MTP at 2 drafts on 16 GB, no drafter on
+    /// 12 GB), the arena at those loads' bytes, and the cache is the one they
+    /// logged, byte for byte. On this branch the
+    /// cache moves byte for byte with the budget, so the smallest budget that
+    /// holds the floor is the class's memory less what its cache has past the
+    /// floor: what a real card's desktop, its headroom and a CUDA context
+    /// larger than the RTX 5090's may take before the start is refused.
+    #[test]
+    fn qwen4_35b_a3b_on_the_16_and_12gb_profiles_offloads_part_of_its_experts_at_their_contexts() {
+        use crate::config::profile::{RTX_12GB_SIMULATED_BUDGET_BYTES, RTX_16GB_SIMULATED_BUDGET_BYTES};
+        use ignis_core::compute::ModelFamily::Qwen4_35bA3b as Qwen4;
+        const EXPERTS: u64 = 12_130_058_240;
+        const RING: u64 = 606_601_216;
+        struct Class {
+            profile: &'static str,
+            budget: u64,
+            context: u32,
+            chunk: u32,
+            drafter: bool,
+            kv_pool: Option<ignis_core::KvPoolSize>,
+            weights: u64,
+            program: u64,
+            verify_round: u64,
+            drafter_round: u64,
+            draft_length_graphs: u64,
+            lane_state: u64,
+            tables: u64,
+            pages: u32,
+            kv: u64,
+            cache: u64,
+            past_floor: u64,
+        }
+        let classes = [
+            Class {
+                profile: "rtx-16gb",
+                budget: RTX_16GB_SIMULATED_BUDGET_BYTES,
+                context: 524_288,
+                chunk: 2048,
+                drafter: true,
+                kv_pool: None,
+                weights: 3_211_771_392,
+                program: 1_437_531_888,
+                verify_round: 5_512_192,
+                drafter_round: 641_792,
+                draft_length_graphs: 4_194_304,
+                lane_state: 311_140_608,
+                tables: 1_159_168,
+                pages: 8_200,
+                kv: 2_032_190_464,
+                cache: 9_091_798_800,
+                past_floor: 5_333_702_416,
+            },
+            Class {
+                profile: "rtx-12gb",
+                budget: RTX_12GB_SIMULATED_BUDGET_BYTES,
+                context: 262_144,
+                chunk: 4096,
+                drafter: false,
+                kv_pool: Some(ignis_core::KvPoolSize::Tokens(262_656)),
+                weights: 2_854_497_792,
+                program: 1_203_431_152,
+                verify_round: 0,
+                drafter_round: 0,
+                draft_length_graphs: 0,
+                lane_state: 306_684_160,
+                tables: 1_290_240,
+                pages: 4_104,
+                kv: 924_645_376,
+                cache: 6_510_424_592,
+                past_floor: 2_752_328_208,
+            },
+        ];
+        for class in classes {
+            let name = class.profile;
+            let args: Vec<String> = vec!["--profile".into(), name.into(), "--vram-budget-bytes".into(), class.budget.to_string()];
+            let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("resolve") else {
+                panic!("expected a runnable config");
+            };
+            let shape = EngineShape::from(&config.for_family(Qwen4).expect("Qwen4-35B-A3B")).for_family(Qwen4);
+            assert_eq!((shape.max_context, shape.prefill_chunk, shape.decode_lanes_for(Qwen4)), (class.context, class.chunk, 4), "{name}");
+            let mtp = Some((ignis_core::SpeculativeBackend::Mtp, 2));
+            assert_eq!(shape.speculation.map(|s| (s.backend(), s.draft_tokens())), mtp.filter(|_| class.drafter), "{name}");
+            assert_eq!(shape.vision.map(|v| v.residency()), Some(ignis_core::VisionResidency::Host), "{name}");
+            assert_eq!(shape.vram, ignis_core::VramMode::Explicit { budget_bytes: class.budget, allow_oversubscription: false }, "{name}");
+            assert_eq!((shape.kv_pool, shape.retained_slots()), (class.kv_pool, 8), "{name}: 8 host slots");
+            let floor = shape.expert_cache_floor_for(Qwen4);
+            assert_eq!(floor, 7 << 29, "{name}: the family's floor, 3.5 GiB");
+            let lines = ignis_core::VramLines {
+                weights: class.weights,
+                cuda_context: 452_161_536,
+                workspace: class.program,
+                verify_round: class.verify_round,
+                drafter_round: class.drafter_round,
+                draft_length_graphs: class.draft_length_graphs,
+                prefill_graphs: 25_165_824,
+                lane_state: class.lane_state,
+                ..Default::default()
+            };
+            let arena = |pages: u32| u64::from(pages) * class.kv / u64::from(class.pages);
+            let plan_at = |budget_bytes: u64| {
+                ignis_core::plan_vram(&ignis_core::VramRequest {
+                    mode: ignis_core::VramMode::Explicit { budget_bytes, allow_oversubscription: false },
+                    free_at_start_bytes: budget_bytes,
+                    lines,
+                    kv_page_bytes: class.kv / u64::from(class.pages),
+                    max_context_tokens: shape.max_context,
+                    retained_slots: shape.retained_slots(),
+                    holder_pages: 0,
+                    kv_pool: shape.kv_pool,
+                    residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
+                        expert_pool_bytes: EXPERTS,
+                        staging_ring_bytes: RING,
+                        table_bytes: class.tables,
+                        decode_lanes: 4,
+                    }),
+                    embedding_pool_named: false,
+                    kv_arena_bytes: &arena,
+                    can_page: true,
+                })
+                .expect("fits")
+            };
+            let plan = plan_at(class.budget);
+            assert_eq!(plan.kv_pool_policy.as_str(), "offloaded", "{name}: part of the experts off the card");
+            assert_eq!((plan.kv_page_count, plan.kv_pool_bytes), (class.pages, class.kv), "{name}: one sequence and a page a slot");
+            assert_eq!((plan.expert_cache_bytes, plan.staging_ring_bytes), (class.cache, RING), "{name}: the cache the load logged");
+            assert!(plan.expert_cache_bytes < EXPERTS, "{name}");
+            assert_eq!(plan.expert_cache_bytes - floor, class.past_floor, "{name}");
+            let smallest = class.budget - class.past_floor;
+            assert_eq!(plan_at(smallest).expert_cache_bytes, floor, "{name}: the smallest budget that holds the floor");
+            assert!(plan_at(smallest - 1).expert_cache_bytes < floor, "{name}: a byte below");
+        }
+    }
+
     /// GitHub #557 (ADR 0087): what a Flash-Next vision load pins in host
     /// memory under the host residency -- the companion tower's spans and the
     /// embedding pool, one envelope-wide item of Flash-Next's 2,560 BF16 rows
@@ -4929,7 +5071,7 @@ mod tests {
         use ignis_core::compute::ModelFamily;
         let shape = EngineShape::default();
         assert_eq!(shape.expert_cache_floor_for(ModelFamily::FlashNext), 12 << 30);
-        assert_eq!(shape.expert_cache_floor_for(ModelFamily::Qwen4_35bA3b), 4 << 30);
+        assert_eq!(shape.expert_cache_floor_for(ModelFamily::Qwen4_35bA3b), 7 << 29, "3.5 GiB, measured (GitHub #863)");
         let named = EngineShape { expert_cache_floor_bytes: Some(6 << 30), ..shape };
         assert_eq!(named.expert_cache_floor_for(ModelFamily::Qwen4_35bA3b), 6 << 30);
         assert_eq!(named.expert_cache_floor_for(ModelFamily::FlashNext), 6 << 30);

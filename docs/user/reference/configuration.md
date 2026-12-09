@@ -965,7 +965,7 @@ Start above free memory, with a warning. Needs `budget_bytes`.
 | Per model | `--qwen38flashnext-vram-allow-expert-cache-below-floor`, `--qwen435ba3b-vram-allow-expert-cache-below-floor` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Start with an expert cache below its floor (`expert_cache_floor_bytes`: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B), with a warning — decode slows sharply below it. One that holds every expert has no floor.
+Start with an expert cache below its floor (`expert_cache_floor_bytes`: 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning — decode is slower below it. One that holds every expert has no floor.
 
 ### `vram.expert_cache_floor_bytes`
 
@@ -979,7 +979,7 @@ Start with an expert cache below its floor (`expert_cache_floor_bytes`: 12 GiB o
 | Per model | `--qwen38flashnext-vram-expert-cache-floor-bytes`, `--qwen435ba3b-vram-expert-cache-floor-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The smallest expert cache an offloaded load starts with: below it the start is refused, naming the bytes missing. Unset, the model's own: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B (provisional, until its offloaded loads are measured).
+The smallest expert cache an offloaded load starts with: below it the start is refused, naming the bytes missing. Unset, the model's own: 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B (measured: about half its device-only writing speed there).
 
 ### `vram.pinned_expert_bytes`
 
