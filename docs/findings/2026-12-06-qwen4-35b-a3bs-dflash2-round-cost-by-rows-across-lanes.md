@@ -127,6 +127,10 @@ against the head's 528, 620 and 710, and the agent requests at 362 against the h
   from three): no draft length makes a one-draft round of three or four lanes cheaper. What would: rounds that give
   each lane its own rows, or a route past 8 rows that costs a row what it costs within them (each expert read once a
   round), both kernel work beyond the draft length.
+- The measured price (ADR 0112, #882, #890): `qwen4_dflash2_round_costs --shaped` times a round at each window at one
+  to four lanes under row budgets of 8 and 16, and `RoundCosts` holds the medians. At that time a round of one to
+  four lanes goes past 8 rows only where its drafts pay for the step, and replayed on #829's recorded rounds it is
+  faster at two to four lanes, so the row cap holds the column cost alone.
 
 ## Limits and unknowns
 
