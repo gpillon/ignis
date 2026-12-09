@@ -1,10 +1,10 @@
 {
   "all_lru": {
     "decoded": 288,
-    "demand_bytes": 194666496,
+    "demand_bytes": 165617664,
     "fixed_hits": 0,
-    "hits": 8901,
-    "prefetch_bytes": 80830464,
+    "hits": 8943,
+    "prefetch_bytes": 73138176,
     "prefill_bytes": 0,
     "swaps": 0,
     "uses": 9216,
@@ -12,21 +12,10 @@
   },
   "fixed": {
     "decoded": 288,
-    "demand_bytes": 194666496,
-    "fixed_hits": 150,
-    "hits": 8901,
-    "prefetch_bytes": 80830464,
-    "prefill_bytes": 0,
-    "swaps": 0,
-    "uses": 9216,
-    "write_back_bytes": 0
-  },
-  "fixed_swaps": {
-    "decoded": 288,
-    "demand_bytes": 194666496,
-    "fixed_hits": 150,
-    "hits": 8901,
-    "prefetch_bytes": 80830464,
+    "demand_bytes": 166821888,
+    "fixed_hits": 1362,
+    "hits": 8940,
+    "prefetch_bytes": 72269824,
     "prefill_bytes": 0,
     "swaps": 0,
     "uses": 9216,
@@ -34,13 +23,13 @@
   },
   "turns_swaps": {
     "decoded": 160,
-    "demand_bytes": 281460736,
-    "fixed_hits": 120,
-    "hits": 4682,
-    "prefetch_bytes": 128679936,
-    "prefill_bytes": 312172544,
-    "swaps": 12,
+    "demand_bytes": 210173952,
+    "fixed_hits": 622,
+    "hits": 4785,
+    "prefetch_bytes": 120299520,
+    "prefill_bytes": 248627200,
+    "swaps": 9,
     "uses": 5120,
-    "write_back_bytes": 10059776
+    "write_back_bytes": 6889472
   }
 }
