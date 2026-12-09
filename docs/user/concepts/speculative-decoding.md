@@ -510,11 +510,14 @@ file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`,
 the `dflash2` part of a `.ignis` file that holds it, or, beside a `.ignis` file
 that does not, `qwen4_35b_a3b.dflash2.ignis`, which adds the part to it
 ([a part that comes later](models-and-artifacts.md#a-ignis-model)). From
-0.12.0 the catalog's NVFP4 file, `qwen4-35b-a3b-nvfp4`, holds it as its
-`dflash2` part, so its download brings the drafter and DFlash2 drafts with
-nothing beside it ([its two files](models-and-artifacts.md#its-two-files)).
-**The drafter's own file is not published**: for the trellis file, nothing
-downloads it, and DFlash2 drafts there only where you already have the file. A
+0.12.0 both of the catalog's files, `qwen4-35b-a3b-nvfp4` and
+`qwen4-35b-a3b-trellis-3bpw`, hold it as their `dflash2` part, so a download
+brings the drafter and DFlash2 drafts with nothing beside it
+([its two files](models-and-artifacts.md#its-two-files)). 0.11.3's trellis file
+does not hold it: under `--download-path` it is kept and loaded as it is, and
+DFlash2 is refused there, naming the drafter. To draft with DFlash2, move that
+`qwen4_35b_a3b.ignis` aside and download the file that holds it, about 27.6 GB:
+`ignis-server model download qwen4-35b-a3b-trellis-3bpw`. A
 load that does not draft with it never opens the file and spends no memory on
 it; one that does refuses, by name, a drafter that is missing, incomplete or
 another model's, before the model's checksum is read and anything loads
@@ -523,7 +526,7 @@ another model's, before the model's checksum is read and anything loads
 | | MTP head | DFlash2 |
 |---|---|---|
 | What it is | the checkpoint's own draft layer | a second small model, five layers over a window of the last 2,048 positions |
-| Weights | 0.36 GB, in its companion | about 0.22 GB, NVFP4, in its own file |
+| Weights | 0.36 GB, in its companion | about 0.22 GB, NVFP4, a part of the model's file |
 | State per lane and retained slot | one more attention section in the pool | a drafter window of 10 MiB |
 | Draft tokens | 1 to 7, 2 when you name none | 1 to 7, always named for it |
 | Draft rule | the fixed draft | the fixed draft |

@@ -1333,17 +1333,18 @@ mod tests {
             ],
         ),
         // Qwen4-35B-A3B (spec #796, GitHub #808): its one `.ignis` file and no
-        // sidecar, the upload's hub commit.
+        // sidecar, the upload's hub commit; from GitHub #912 the file that
+        // holds the DFlash2 drafter.
         (
             "qwen4-35b-a3b-trellis-3bpw",
             "gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis",
-            "d3144f025312f89092fb8e43b1a87eb8016a0223",
+            "59fecd8826976b7a88173226a415eccaf77d738f",
             "qwen4_35b_a3b.ignis",
             12,
             None,
             ModelFamily::Qwen4_35bA3b,
             &["qwen4-35b-a3b"],
-            &[("qwen4_35b_a3b.ignis", 27_423_106_707, "4122a420f7eef61df9daee120b0be4f0a567f88e1547af2ca880bf57b748b741")],
+            &[("qwen4_35b_a3b.ignis", 27_645_565_444, "5f9baa0e20bfc2099c9556cfd2969b6655720fb9af45fa0c9529462f481be527")],
         ),
         // Its NVFP4 file (spec #842, GitHub #851): one `.ignis` file, the
         // DFlash2 drafter a part of it, the upload's hub commit.
@@ -1809,7 +1810,7 @@ mod tests {
             ("swift-1.5-27b-16g", "swift-open-license-1.0", "https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis/blob/3fe94555a30b3df89a283bf61338281243642166/LICENSE"),
             ("qwen3.8-27b-12g", "apache-2.0", "https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis/blob/15333a0829f055e7ee25d6d5ef84fd8d521518c6/LICENSE"),
             ("qwen3.8-27b-abliterated-12g", "apache-2.0", "https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis/blob/e8c856577476cedd7a0b762e8a13512bb4a2c089/LICENSE"),
-            ("qwen4-35b-a3b-trellis-3bpw", "apache-2.0", "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE"),
+            ("qwen4-35b-a3b-trellis-3bpw", "apache-2.0", "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE"),
             ("qwen4-35b-a3b-nvfp4", "apache-2.0", concat!("https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/", qwen4_nvfp4_revision!(), "/LICENSE")),
             ("qwen3-asr-1.7b", "apache-2.0", "https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE"),
             ("qwen3-asr-1.7b-q8", "apache-2.0", "https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE"),
@@ -2280,9 +2281,9 @@ mod tests {
         assert_eq!((entry.family(), entry.kind, entry.aliases.as_slice(), entry.default), (Some(ModelFamily::Qwen4_35bA3b), None, &["qwen4-35b-a3b".to_owned()][..], true));
         assert!(catalog.entry("qwen4-35b-a3b").is_none() && catalog.is_family_name("qwen4-35b-a3b"), "the family's name is no entry's id");
         let license = entry.license.as_ref().map(|license| (license.id.as_str(), license.url.as_str()));
-        let url = "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE";
+        let url = "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE";
         assert_eq!(license, Some(("apache-2.0", url)), "the LICENSE in its repo at the pinned revision");
-        assert_eq!(format!("{:.1}", entry.gib()), "25.5", "27.4 GB, the guide's size");
+        assert_eq!(format!("{:.1}", entry.gib()), "25.7", "27.6 GB, the guide's size");
         assert_eq!((entry.card_class, entry.generation), (Some(CardClass::Gb12), None), "the 12 GB class, no generation");
         let below_32 = qwen4_small_cards();
         let every = below_32.iter().cloned().chain([rtx_5090(), on(CardClass::Gb96)]);

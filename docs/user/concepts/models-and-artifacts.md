@@ -76,8 +76,9 @@ ignis tells the two apart by what is in the file, not by its name.
   does not hold, such as Qwen4-35B-A3B's DFlash2 drafter, can come in a file of
   its own beside it, named after the model's file: `qwen4_35b_a3b.dflash2.ignis`
   beside `qwen4_35b_a3b.ignis`. Whoever has the model adds that file alone,
-  and the model's file stays as it is; Qwen4-35B-A3B's drafter file is not
-  published yet ([its drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
+  and the model's file stays as it is. The catalog publishes no such file:
+  from 0.12.0 both of Qwen4-35B-A3B's files hold the drafter
+  ([its drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
   ignis looks for it when the part is
   turned on, and refuses by its name one that is another model's; given to
   `--model-artifact` in place of the model, it is refused too.
@@ -121,7 +122,7 @@ needs no GPU; the catalog's `qwen4-35b-a3b-nvfp4` is the file it builds
 |---|---|---|---|
 | Qwen3.8-27B | Dense, 64 layers: 16 full-attention layers and 48 linear-attention (GDN) layers | 18.1 GiB | Entirely in VRAM |
 | Qwen3.8-Flash-Next | 125B mixture of experts, 6B active per token, 48 layers, 512 routed experts per layer, 10 chosen per token | 68.2 GiB with its two companions | Trunk in VRAM; experts in a VRAM cache backed by host RAM |
-| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB with trellis experts, 31.3 GiB with NVFP4 ones (from 0.12.0), one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card; from 0.12.0 the trellis file on a 24 GB card too, and on a 16 or 12 GB card with part of its experts in host RAM; measured on an RTX 3090, and below 24 GB on RTX 50 cards of 16 and 12 GB |
+| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.7 GiB with trellis experts, 31.3 GiB with NVFP4 ones (from 0.12.0), one `.ignis` file with its MTP head, vision tower and DFlash2 drafter | Trunk and every expert in VRAM on a 32 GB card; from 0.12.0 the trellis file on a 24 GB card too, and on a 16 or 12 GB card with part of its experts in host RAM; measured on an RTX 3090, and below 24 GB on RTX 50 cards of 16 and 12 GB |
 | Qwen-Image-2.1-Turbo | Image model: a Qwen3-VL text encoder, a 7B diffusion transformer and a VAE | 15.6 GiB | Reached by a switch; never loaded beside a text model |
 
 The family is not the same thing as the model name. Several artifacts can
@@ -251,7 +252,7 @@ RAM. The start's plan says how the card's memory is divided
 
 What it needs beside the card:
 
-- **Disk**: 27 GB (25.5 GiB) for the trellis file, 34 GB (31.3 GiB) for the
+- **Disk**: 28 GB (25.7 GiB) for the trellis file, 34 GB (31.3 GiB) for the
   NVFP4 file, under `--download-path`.
 - **Host RAM**: its n-gram table, 11.5 GB, held whole in RAM where the host has
   room for it, and in part where it has less, the rest read from the file on
@@ -373,17 +374,17 @@ From 0.12.0 Qwen4-35B-A3B has two files in the catalog, which differ only in
 their routed experts. The NVFP4 file, `qwen4_35b_a3b_nvfp4.ignis`, holds them in
 NVFP4, as the published NVFP4 checkpoint stores them, and runs them on a
 Blackwell card's tensor cores; everything else in it is the trellis file's, byte for
-byte: its MTP head, whose experts stay trellis, its vision tower and its n-gram
-table. It also holds the [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)
-as its `dflash2` part, so DFlash2 drafts with no other file.
+byte: its MTP head, whose experts stay trellis, its vision tower, its n-gram
+table and the [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters),
+the `dflash2` part of both, so DFlash2 drafts with no other file.
 
 | | Trellis file | NVFP4 file |
 |---|---|---|
 | Id | `qwen4-35b-a3b-trellis-3bpw` | `qwen4-35b-a3b-nvfp4` |
-| Download | 27 GB (25.5 GiB) | 34 GB (31.3 GiB) |
+| Download | 28 GB (25.7 GiB) | 34 GB (31.3 GiB) |
 | Experts | 3 bits per weight on average | 4-bit floating point, 18.1 GB |
 | Where its experts run | In VRAM on a 32 GB card, and from 0.12.0 on a 24 GB card of every generation; from 0.12.0 on a 16 or 12 GB card of every generation, the rest stream from host RAM | On a Blackwell card: in VRAM where the card holds them, as on a 32 GB card at the context its profile adapts to; at a `--vram-context-priority` above 0, a context you name, past the context's last step or on a smaller card loaded by its path, the rest stream from host RAM |
-| DFlash2 drafter | Beside it, a file of its own | Inside it |
+| DFlash2 drafter | Inside it; 0.11.3's file holds none ([to get it](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)) | Inside it |
 
 A written token multiplies the NVFP4 experts with its activations in 16 bits;
 a prompt's tokens, with them in 4 bits too, scaled by each layer's scale from
@@ -405,9 +406,9 @@ Qwen4-35B-A3B loads on:
 
 | Card | `qwen4-35b-a3b` loads | Host RAM | The other file |
 |---|---|---|---|
-| Blackwell, 32 GB or more: the RTX 5090, the RTX PRO 6000 | The NVFP4 file, 34 GB | None of its experts where the card holds them, as at the context the profile adapts to (at a `--vram-context-priority` above 0, a context you name or past the last step, the rest stream from it): its n-gram table, up to 11.5 GB, and 0.6 GB more with images | The trellis file, by its id: `--model-id qwen4-35b-a3b-trellis-3bpw`, or `model download qwen4-35b-a3b-trellis-3bpw`; 0.11.3's file under `--download-path` is kept, not fetched again |
-| Blackwell, below 32 GB | The trellis file, 27 GB | 26.98 GB pinned on a 12 or 16 GB card, measured on an RTX 5070, an RTX 5060 Ti and an RTX 5080: all 12.1 GB of its experts, its n-gram table whole and the rest ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | The NVFP4 file, by its path (`--model-artifact`): its id is refused below the 32 GB class, `409 model_above_card_class`, and `model download` refuses it there too; the file is in [its repository](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) |
-| RTX 30 or RTX 40 | The trellis file, 27 GB | The same 27.0 GB on a 12 or 16 GB card, as planned on the RTX 5090; on a 24 GB card none of its experts, about 14.4 GB ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | None: NVFP4 experts run on a Blackwell card only, so the NVFP4 file is refused by its id with `409 model_above_gpu_generation`, and by its path at the load |
+| Blackwell, 32 GB or more: the RTX 5090, the RTX PRO 6000 | The NVFP4 file, 34 GB | None of its experts where the card holds them, as at the context the profile adapts to (at a `--vram-context-priority` above 0, a context you name or past the last step, the rest stream from it): its n-gram table, up to 11.5 GB, and 0.6 GB more with images | The trellis file, by its id: `--model-id qwen4-35b-a3b-trellis-3bpw`, or `model download qwen4-35b-a3b-trellis-3bpw`; 0.11.3's file under `--download-path` is kept, not fetched again, and holds no DFlash2 drafter |
+| Blackwell, below 32 GB | The trellis file, 28 GB | 26.98 GB pinned on a 12 or 16 GB card, measured on an RTX 5070, an RTX 5060 Ti and an RTX 5080: all 12.1 GB of its experts, its n-gram table whole and the rest ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | The NVFP4 file, by its path (`--model-artifact`): its id is refused below the 32 GB class, `409 model_above_card_class`, and `model download` refuses it there too; the file is in [its repository](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) |
+| RTX 30 or RTX 40 | The trellis file, 28 GB | The same 27.0 GB on a 12 or 16 GB card, as planned on the RTX 5090; on a 24 GB card none of its experts, about 14.4 GB ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | None: NVFP4 experts run on a Blackwell card only, so the NVFP4 file is refused by its id with `409 model_above_gpu_generation`, and by its path at the load |
 
 Below 32 GB the name answers with the trellis file because it writes faster
 there: on an RTX 5080 and an RTX 5060 Ti, the 16 GB class's two ends, both at
