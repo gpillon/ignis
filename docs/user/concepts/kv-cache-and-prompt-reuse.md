@@ -126,7 +126,10 @@ takes one from a lower-ranked request reading its state back from KV-disk
 where that and retained state make all its room, and otherwise moves a
 lower-ranked sequence first, giving up retained state only for the pages it
 still lacks after that move (0.11.3 gave the retained state up before the
-move). A move that starts and then fails can still cost it. On
+move). A move that starts and then fails can still cost it. From 0.12.0
+retained state the device gives up for a request moves into KV-RAM only
+beside the room of a sequence that request moves there, and is dropped where
+that leaves it none ([KV-disk](../configuration/kv-disk.md) has the cost). On
 the device, prompt checkpoints go before retained prefixes, the
 least recently used first within each: a checkpoint serves one conversation's
 next turn, a retained prefix every later request that opens with the same
