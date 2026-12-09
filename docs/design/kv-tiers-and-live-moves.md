@@ -321,7 +321,12 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   above its lowest file in the ledger with the write's charge lifted and on
   the volume, and it is given up where not, as any retained victim is. That
   file belongs to the move, and the count counts it in the
-  [counted room](#a-need-for-pages). The blob stays as above, and since it
+  [counted room](#a-need-for-pages) where it reads the disk taking it. It
+  reads the disk beside other entries' counted room, which the demotion does
+  not, and the volume beside the write's file still under way, which the
+  backend may have let go by the time the demotion asks: a file the count
+  counted none for can still be written.
+  The blob stays as above, and since it
   does not leave, the room never waits for its span. The admission counts
   neither a move the disk would not take nor one that waits, as KV-RAM and
   the disk stand when it counts: step 2 runs after the count, and starts no
