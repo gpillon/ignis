@@ -995,7 +995,7 @@ pub fn log_flash_next_host_plan(
         expert_pool_bytes = request.expert_pool_bytes,
         expert_split = %details.expert_split.split,
         expert_fixed_bytes = details.expert_split.fixed_bytes,
-        expert_lru_bytes = details.expert_split.lru_bytes,
+        expert_lru_planned_bytes = details.expert_split.lru_bytes,
         load_staging_bytes = request.load_staging_bytes,
         staging_bytes = request.staging_bytes,
         kv_disk_staging_bytes = request.staging_bytes,
@@ -1327,7 +1327,7 @@ pub fn log_flash_next_plan(
         expert_cache_bytes = plan.expert_cache_bytes,
         expert_split = %expert_split.split,
         expert_fixed_bytes = expert_split.fixed_bytes,
-        expert_lru_bytes = expert_split.lru_bytes,
+        expert_lru_planned_bytes = expert_split.lru_bytes,
         expert_pool_bytes = expert_split.expert_pool_bytes,
         expected_hit_rate,
         oversubscribed = plan.oversubscribed,
@@ -1409,10 +1409,7 @@ pub fn log_flash_next_pinned_experts(
     split: ignis_core::residency::ExpertSplit, pinned: &ignis_core::residency::PinnedExperts,
     cache: &ignis_core::residency::ExpertCachePlan, device_only: bool,
 ) {
-    let budget_bytes = match split {
-        ignis_core::residency::ExpertSplit::Fixed(bytes) => bytes,
-        ignis_core::residency::ExpertSplit::Lru(_) => 0,
-    };
+    let budget_bytes = split.pinned_budget();
     use ignis_core::residency::KClass;
     let lru = pinned.lru_capacity(cache.capacity());
     let per_class = |slots: &[u32; KClass::COUNT]| {
@@ -2326,8 +2323,8 @@ pub(crate) fn flash_next_load(
     // rows under MTP -- never. The plan's total holds the cache, so that
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
-    // GitHub #857: the family's floor, unless the operator named one; #864:
-    // below it an NVFP4 load names the trellis file too.
+    // GitHub #857: the family's floor, unless the operator named one, the
+    // same for both of Qwen4-35B-A3B's files (#864).
     let floor_bytes = shape.expert_cache_floor_for(family);
     let plan_split = plan_expert_cache(&plan_cache_request(
         &vram,
@@ -2338,7 +2335,7 @@ pub(crate) fn flash_next_load(
         &cat,
         &traffic,
     ))
-    .map_err(|refused| crate::adaptation::expert_cache_refusal(&refused, cat.class_set()))?;
+    .map_err(|refused| refused.to_string())?;
     log_vram_warnings(&vram);
     warn_expert_cache_below_floor(&plan_split, floor_bytes);
     let speculation_text = flash_next_speculation_text(speculation, lanes);
@@ -4291,7 +4288,7 @@ mod tests {
         let field = event_of_context(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &context);
         assert_eq!(field("expert_split"), "expert_lru_bytes 8589934592");
         assert_eq!(field("expert_fixed_bytes"), 1_000_000_000u64);
-        assert_eq!(field("expert_lru_bytes"), 8_600_000_000u64);
+        assert_eq!(field("expert_lru_planned_bytes"), 8_600_000_000u64);
         assert_eq!(field("expert_pool_bytes"), 11_130_058_240u64);
         let field = event_of(ModelFamily::FlashNext, &plan_at(31 << 30));
         assert_eq!((field("expert_split"), field("expert_fixed_bytes")), ("pinned_expert_bytes 0".into(), 0.into()));
@@ -4780,7 +4777,7 @@ mod tests {
         assert_eq!(attributes["planned_bytes"].as_u64(), Some(host.total_bytes));
         // GitHub #857: the expert pool's line beside the split it follows.
         assert_eq!(attributes["expert_split"], "pinned_expert_bytes 2147483648");
-        assert_eq!((attributes["expert_fixed_bytes"].as_u64(), attributes["expert_lru_bytes"].as_u64()), (Some(2_200_000_000), Some(14_000_000_000)));
+        assert_eq!((attributes["expert_fixed_bytes"].as_u64(), attributes["expert_lru_planned_bytes"].as_u64()), (Some(2_200_000_000), Some(14_000_000_000)));
         assert_eq!(host.total_bytes, TOWER + POOL + (38 << 30) + (1 << 30) + (1 << 30) + (2 << 30));
 
         // The tower alone does not fit beside the margin.

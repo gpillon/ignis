@@ -152,13 +152,13 @@ fn offloaded_against_device_only(path: PathBuf, every_expert: u64) {
         return;
     }
     assert_eq!(bytes(&plan, "expert_cache_bytes"), every_expert, "device-only: {plan}");
-    assert_eq!((bytes(&plan, "expert_pool_bytes"), bytes(&plan, "expert_lru_bytes")), (0, 0), "device-only: {plan}");
+    assert_eq!((bytes(&plan, "expert_pool_bytes"), bytes(&plan, "expert_lru_planned_bytes")), (0, 0), "device-only: {plan}");
 
     let offloaded = EngineShape { vram: VramMode::Explicit { budget_bytes: BUDGET, allow_oversubscription: false }, ..shape };
     let Some((streamed, plan)) = generate(&path, offloaded, eos, &prompts) else { return };
     eprintln!("offloaded plan: {plan}");
     assert_eq!(field(&plan, "kv_pool_policy"), "offloaded", "{plan}");
-    let (fixed, lru, pool) = (bytes(&plan, "expert_fixed_bytes"), bytes(&plan, "expert_lru_bytes"), bytes(&plan, "expert_pool_bytes"));
+    let (fixed, lru, pool) = (bytes(&plan, "expert_fixed_bytes"), bytes(&plan, "expert_lru_planned_bytes"), bytes(&plan, "expert_pool_bytes"));
     assert_eq!(field(&plan, "expert_split"), "expert_lru_bytes 4294967296", "the profile's LRU: {plan}");
     assert!(fixed > 0 && lru >= 4 << 30, "a fixed part and the LRU asked: {plan}");
     assert!(fixed + lru <= bytes(&plan, "expert_cache_bytes"), "{plan}");

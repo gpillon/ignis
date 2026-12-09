@@ -99,7 +99,8 @@ and the one named beats the profile's other; a pinned hot set of `0` is the
 default and names nothing. The load's
 `ignis.runtime.flash_next_plan` and `ignis.runtime.flash_next_host_plan`
 events name the split: `expert_split` (the setting that decided it),
-`expert_fixed_bytes`, `expert_lru_bytes` and `expert_pool_bytes`, and
+`expert_fixed_bytes`, `expert_lru_planned_bytes` (the LRU the plan left,
+where `vram.expert_lru_bytes` is what was asked) and `expert_pool_bytes`, and
 `GET /v1/config` in its `plan` ([the API](../api/index.md)). The trade
 is the LRU's slots the fixed part takes. On the RTX 5090 (2026-10-18,
 [finding](../../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md)) `1G`
@@ -135,8 +136,8 @@ NVMe was not measured.
 
 ## Host RAM for Qwen4-35B-A3B
 
-On a 32 or 24 GB card every expert of Qwen4-35B-A3B is in VRAM, so none
-is in host RAM.
+On a 32 or 24 GB card every expert of Qwen4-35B-A3B's trellis file is in
+VRAM, so none is in host RAM.
 
 **On a card that cannot hold every expert** (a 16 or 12 GB one, or a
 `--vram-budget-bytes` below them all) its experts offload as Flash-Next's do:
@@ -146,14 +147,15 @@ every expert outside the fixed part: its 12.1 GB of experts (12,130,058,240
 bytes) less the fixed part's bytes, the plan's `expert_pool` line. From 0.12.0
 the NVFP4 file offloads the same way on a Blackwell card, its pool its 18.1 GB
 of experts (18,124,636,160 bytes) less the fixed part's, under the same LRU
-values: on `rtx-24gb`, where it offloads at 1M tokens, `4G` keeps 11.2 GB of
-it out of host RAM for more expert traffic than the whole cache would read
+values: on `rtx-24gb`, where it offloads at 1M tokens, `4G` keeps about 11 GB
+of it out of host RAM, replayed at 4 lanes, for more expert traffic than the
+whole cache would read
 ([replayed](../../findings/2026-12-09-qwen4-35b-a3bs-nvfp4-experts-offloaded-replayed-per-card-class.md)). The built-in
 profiles split the cache by the LRU's bytes,
 `--qwen435ba3b-vram-expert-lru-bytes`: 12 GiB on `rtx-16gb` and `rtx-12gb`,
-past every expert, so nothing is fixed there and the pool holds them all, and
-4 GiB on `rtx5090` and `rtx-24gb`, which offload only when something else
-holds the card, the fixed part taking the rest of the cache, hottest experts
+past every expert of the trellis file, so nothing of it is fixed there and the
+pool holds them all, and 4 GiB on `rtx5090` and `rtx-24gb`, which offload the
+trellis file only when something else holds the card, the fixed part taking the rest of the cache, hottest experts
 first ([measured](../../findings/2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md):
 on 12 and 16 GB cards every fixed part cost decode more expert traffic)
 ([the expert cache's fixed part and its LRU](#host-ram-for-flash-next)).

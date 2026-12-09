@@ -486,7 +486,10 @@ mod tests {
     /// own (GitHub #863), so every card of these loads the family. The other
     /// file goes by its id: the trellis file beside the NVFP4 one, while the
     /// NVFP4 file's id is refused by class on a Blackwell card below 32 GB
-    /// and by generation on an older card.
+    /// and by generation on an older card. Beside the download's own test of
+    /// the family name (`command.rs`) and the catalog's
+    /// (`catalog.rs`), it adds the start's half and the older cards of 32, 48
+    /// and 96 GiB.
     #[test]
     fn qwen4_35b_a3bs_name_starts_and_fetches_nvfp4_on_blackwell_from_32gb_and_trellis_on_every_other_card() {
         use crate::config::profile::testing::{reading, rtx_5090};

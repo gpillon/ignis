@@ -161,9 +161,8 @@ From 0.12.0 a file whose routed experts are NVFP4 plans them as a trellis
 file plans its own: those the card cannot hold stay in host memory, a fixed
 part and an LRU in the cache, the ring two layers of the NVFP4 records outside
 the fixed part, and they pay their share of the shortfall as the priority
-says. Their cache has the trellis file's floor; below it the start is refused
-as any expert model's is, and also names the trellis file,
-`qwen4-35b-a3b-trellis-3bpw`, whose experts take two thirds of the bytes.
+says. Their cache has the family's floor, the trellis file's; below it the
+start is refused as any expert model's is.
 NVFP4 experts need a Blackwell card: on any other the start is refused, naming
 the card and its generation.
 

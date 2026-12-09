@@ -188,10 +188,9 @@ lower `--vram-expert-cache-floor-bytes`, starts anyway; the first with an
 `ignis.runtime.expert_cache_below_floor` warning. A cache too small for
 one decode step's experts is refused whatever the flag says
 ([VRAM budget](configuration/vram-and-kv-pool.md#the-kv-pool)).
-From 0.12.0 Qwen4-35B-A3B's NVFP4 file has the trellis file's floor, and its
-refusal also names the trellis file, `--model-id qwen4-35b-a3b-trellis-3bpw`,
-whose experts take two thirds of the bytes, so the same cache holds more of
-them ([the VRAM plan](concepts/vram-plan.md)).
+From 0.12.0 Qwen4-35B-A3B's NVFP4 file has the family's floor, the trellis
+file's, in the same bytes of cache
+([the VRAM plan](concepts/vram-plan.md)).
 
 ### `the routed experts are in the expert format nvfp4, whose kernels run on a card of the Blackwell generation (…) only: … is of the … generation`
 

@@ -466,8 +466,8 @@ pub enum ExpertLadder<T> {
     /// The plan at the configured context, as before #843 -- the offloaded
     /// branch, or its refusal: at priority 100, where the context may not
     /// adapt or is one step or less, where no context below it could be
-    /// planned; and the contexts planned below it.
-    NotLowered { plan: Result<T, VramPlanError>, tried: Vec<u32> },
+    /// planned.
+    NotLowered { plan: Result<T, VramPlanError> },
 }
 
 impl<T> ExpertLadder<T> {
@@ -519,13 +519,11 @@ pub fn adapt_experts<T: std::borrow::Borrow<ignis_core::VramPlan>, E>(
         return Ok(ExpertLadder::AsConfigured(plan));
     }
     let shortfall = configured.shortfall;
-    let mut tried = Vec::new();
     if adapts && priority < 100 && shortfall > 0 {
         let mut last = None;
         for context in contexts(max_context, context_step).into_iter().skip(1) {
-            tried.push(context);
             let Ok(planned) = plan(context) else {
-                return Ok(ExpertLadder::NotLowered { plan: configured.plan, tried });
+                return Ok(ExpertLadder::NotLowered { plan: configured.plan });
             };
             let room = if planned.holds_every_expert() { Room::EveryExpert } else { Room::ContextPriority(priority) };
             let Ok(kept) = planned.plan else { continue };
@@ -540,7 +538,7 @@ pub fn adapt_experts<T: std::borrow::Borrow<ignis_core::VramPlan>, E>(
             return Ok(ExpertLadder::Lowered { max_context: context, plan: kept, step });
         }
     }
-    Ok(ExpertLadder::NotLowered { plan: configured.plan, tried })
+    Ok(ExpertLadder::NotLowered { plan: configured.plan })
 }
 
 /// What an expert model's load made of its context (#861, ADR 0063), as its
@@ -594,33 +592,9 @@ impl ExpertContext {
             "experts_offloaded_bytes": self.experts_offloaded_bytes,
             "expert_split": self.expert_split.split.to_string(),
             "expert_fixed_bytes": self.expert_split.fixed_bytes,
-            "expert_lru_bytes": self.expert_split.lru_bytes,
+            "expert_lru_planned_bytes": self.expert_split.lru_bytes,
             "expert_pool_bytes": self.expert_split.expert_pool_bytes,
         })
-    }
-}
-
-/// The catalog's trellis artifact of Qwen4-35B-A3B (`download/catalog.yaml`),
-/// whose experts take two thirds of the NVFP4 file's bytes: the one an NVFP4
-/// load refused below its floor names.
-pub const QWEN4_TRELLIS_ID: &str = "qwen4-35b-a3b-trellis-3bpw";
-
-/// GitHub #864: an expert model's load refused by its expert cache's split
-/// at start, in the words the start gives: the cache's own -- below its
-/// family's floor (#857), the bytes it misses and the settings that free
-/// them, or below its classes' minimum -- and, below the floor on a file
-/// whose routed experts are NVFP4 (`format`), the trellis file of the same
-/// model too, whose experts the same cache holds half as many again of.
-/// NVFP4 experts offload as trellis ones do, so this is the refusal #847
-/// gave a load no context held whole.
-pub fn expert_cache_refusal(refused: &ignis_core::residency::ExpertCachePlanError, format: ignis_core::residency::ClassSet) -> String {
-    use ignis_core::residency::{ClassSet, ExpertCachePlanError};
-    match (refused, format) {
-        (ExpertCachePlanError::BelowFloor { .. }, ClassSet::Nvfp4) => format!(
-            "{refused}; or name --model-id {QWEN4_TRELLIS_ID}, the trellis file, whose experts take two thirds of \
-             the NVFP4 ones' bytes"
-        ),
-        _ => refused.to_string(),
     }
 }
 
@@ -1717,22 +1691,21 @@ mod tests {
 
         let (ladder, planned) = card.ladder(1_048_576, true, 100);
         assert_eq!(planned, [1_048_576], "100: one plan, the configured context's");
-        let ExpertLadder::NotLowered { plan, tried } = ladder else { panic!("lowered") };
-        assert!(tried.is_empty());
+        let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
         assert_eq!(plan, card.plan(1_048_576), "today's plan, unchanged");
         assert_eq!(plan.unwrap().kv_pool_policy, Offloaded);
 
         let short = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(40_960) - 1);
         let (ladder, planned) = short.ladder(40_960, true, 0);
         assert_eq!(planned, [40_960]);
-        assert!(matches!(ladder, ExpertLadder::NotLowered { ref tried, .. } if tried.is_empty()));
+        assert!(matches!(ladder, ExpertLadder::NotLowered { .. }));
 
         // Refused at every context: the configured context's refusal, as it
         // was, every step tried.
         let tight = card.with_budget(card.lines + 1);
         let (ladder, planned) = tight.ladder(1_048_576, true, 0);
-        let ExpertLadder::NotLowered { plan, tried } = ladder else { panic!("lowered") };
-        assert_eq!((plan, tried), (tight.plan(1_048_576), planned[1..].to_vec()));
+        let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
+        assert_eq!((plan, planned.len()), (tight.plan(1_048_576), 16));
         assert!(matches!(tight.plan(1_048_576), Err(VramPlanError::BelowMinimum { .. })));
 
         // Refused at the configured context, whose offloaded pool is one
@@ -1808,8 +1781,7 @@ mod tests {
         for priority in [0, 50, 100] {
             let (ladder, planned) = card.ladder(1_048_576, false, priority);
             assert_eq!(planned, [1_048_576]);
-            let ExpertLadder::NotLowered { plan, tried } = ladder else { panic!("lowered") };
-            assert!(tried.is_empty());
+            let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
             assert_eq!(plan, card.plan(1_048_576));
         }
     }
@@ -1849,44 +1821,9 @@ mod tests {
             })
             .expect("the configured plan");
             assert_eq!(planned, [1_048_576, 983_040], "the walk ends at the failure");
-            let ExpertLadder::NotLowered { plan, tried } = ladder else { panic!("lowered") };
-            assert_eq!((plan, tried), (card.plan(1_048_576), vec![983_040]));
+            let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
+            assert_eq!(plan, card.plan(1_048_576));
         }
-    }
-
-    /// GitHub #864: an NVFP4 load offloads as a trellis one does, so the
-    /// refusal #847 gave a load that no context held whole is the family
-    /// floor's (#857): the cache the plan leaves, the bytes it misses of the
-    /// floor and the settings that free them, and, its experts being NVFP4,
-    /// the trellis file of the same model, whose experts take two thirds of
-    /// the bytes. A trellis load's refusal, and one below the classes'
-    /// minimum, are the cache's own words.
-    #[test]
-    fn an_nvfp4_load_below_the_family_floor_is_refused_naming_the_trellis_file_too() {
-        use ignis_core::residency::{ClassSet, ExpertCachePlanError};
-        let floor = ExpertCachePlanError::BelowFloor {
-            cache_bytes: (4 << 30) - 1,
-            floor_bytes: 4 << 30,
-            budget_bytes: 12 << 30,
-            planned_bytes: 7 << 30,
-            staging_ring_bytes: 906_231_808,
-            table_bytes: 1_159_168,
-        };
-        let nvfp4 = expert_cache_refusal(&floor, ClassSet::Nvfp4);
-        assert!(nvfp4.starts_with(&floor.to_string()), "the floor's own words first: {nvfp4}");
-        assert!(nvfp4.contains("1 bytes below its 4294967296-byte floor"), "{nvfp4}");
-        assert!(nvfp4.contains(&format!("--model-id {QWEN4_TRELLIS_ID}")), "{nvfp4}");
-        assert_eq!(expert_cache_refusal(&floor, ClassSet::Trellis), floor.to_string());
-        let minimum = ExpertCachePlanError::BelowClassMinimum { cache_bytes: 1, needed_bytes: 2, min_slots: 48 };
-        assert_eq!(expert_cache_refusal(&minimum, ClassSet::Nvfp4), minimum.to_string());
-    }
-
-    /// The trellis artifact the refusal names is the catalog's
-    /// Qwen4-35B-A3B entry.
-    #[test]
-    fn the_trellis_artifact_an_nvfp4_refusal_names_is_the_catalogs() {
-        let entry = crate::download::catalog::Catalog::built_in().entry(QWEN4_TRELLIS_ID).expect("a built-in entry");
-        assert_eq!(entry.family(), Some(ignis_core::compute::ModelFamily::Qwen4_35bA3b));
     }
 
     /// The closure's own failure ends the ladder where it happened.

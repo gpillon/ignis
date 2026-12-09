@@ -162,7 +162,7 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
             "experts_offloaded_bytes": 2_147_483_648u64,
             "expert_split": "expert_lru_bytes 8589934592",
             "expert_fixed_bytes": 1_000_000_000u64,
-            "expert_lru_bytes": 8_600_000_000u64,
+            "expert_lru_planned_bytes": 8_600_000_000u64,
             "expert_pool_bytes": 11_130_058_240u64,
         }),
         "{document}"
