@@ -7237,53 +7237,59 @@ mod tests {
         assert_eq!(sched.host.used_bytes(), compute.host_arena_used());
     }
 
+    /// A 27B request of `prompt` tokens from `start`, its opener at `opener`,
+    /// decoding at most `max` tokens (GitHub #920, #921, #922's tests).
+    fn turn_input(start: u32, prompt: u32, opener: Option<u32>, max: u32) -> RequestInput {
+        RequestInput {
+            decision: None,
+            model: "qwen3.8-27b".into(),
+            tokens: (start..start + prompt).collect(),
+            params: DecodeParams { max_tokens: Some(max), ..DecodeParams::default() },
+            multimodal: None,
+            opener_tokens: opener,
+            user_turn_tokens: None,
+            system_block_tokens: None,
+            reuse_boundaries: Vec::new(),
+            constrained: None,
+            forced_literal: None,
+            grammar: None,
+            warm_up: false,
+        }
+    }
+
+    /// The 27B's scheduler config with KV-RAM of `kv_ram` bytes, a KV-disk
+    /// budget of `disk` bytes, prompt reuse and two device retained slots
+    /// (GitHub #920, #921, #922's tests).
+    fn kv_tiers_config(kv_ram: u64, disk: u64) -> SchedulerConfig {
+        SchedulerConfig {
+            model: "qwen3.8-27b".into(),
+            max_in_flight: 8,
+            max_sequence_tokens: 1024,
+            kv_capacity_pages: 256,
+            kv_page_tokens: 16,
+            host_capacity_bytes: kv_ram,
+            kv_disk_capacity_bytes: disk,
+            kv_disk_restore_floor_tokens: 1,
+            prompt_reuse: true,
+            retained_slots: 2,
+            ..SchedulerConfig::default()
+        }
+    }
+
     /// GitHub #920: the counted room lasts the advance it was counted in. A
     /// volume with room for one file holds the file an admission counted, so
     /// KV-RAM's write ahead does not start into it, and is no refusal; at the
     /// end of the next advance, the room let go, it starts.
     #[test]
     fn a_write_for_retained_state_the_counted_room_turned_away_starts_in_the_next_advance() {
-        let turn = |k: u32| {
-            let start = 1000 * (k + 1);
-            RequestInput {
-                decision: None,
-                model: "qwen3.8-27b".into(),
-                tokens: (start..start + 70).collect(),
-                params: DecodeParams { max_tokens: Some(8), ..DecodeParams::default() },
-                multimodal: None,
-                opener_tokens: Some(66),
-                user_turn_tokens: None,
-                system_block_tokens: None,
-                reuse_boundaries: Vec::new(),
-                constrained: None,
-                forced_literal: None,
-                grammar: None,
-                warm_up: false,
-            }
-        };
         let compute = Arc::new(MockCompute::new().with_disk(crate::mock::FakeDisk::with_room(disk_file_bytes(1))));
-        let mut sched = ConcreteScheduler::with_config(
-            SchedulerConfig {
-                model: "qwen3.8-27b".into(),
-                max_in_flight: 8,
-                max_sequence_tokens: 1024,
-                kv_capacity_pages: 256,
-                kv_page_tokens: 16,
-                host_capacity_bytes: 2,
-                kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
-                kv_disk_restore_floor_tokens: 1,
-                prompt_reuse: true,
-                retained_slots: 2,
-                ..SchedulerConfig::default()
-            },
-            compute.clone(),
-        )
-        .with_room_standing(RoomStanding::Off);
+        let mut sched = ConcreteScheduler::with_config(kv_tiers_config(2, 8 * disk_file_bytes(1)), compute.clone())
+            .with_room_standing(RoomStanding::Off);
         // Turns 0 and 1 fill the device's retained slots, and turn 2's capture
         // pushes turn 1's checkpoint into KV-RAM beside turn 0's: the device's
         // next push needs turn 0's blob written to the disk.
         for k in 0..3 {
-            sched.submit(turn(k), RequestClass::Agent).unwrap();
+            sched.submit(turn_input(1000 * (k + 1), 70, Some(66), 8), RequestClass::Agent).unwrap();
             while !sched.is_idle() {
                 sched.advance();
             }
@@ -7317,42 +7323,12 @@ mod tests {
         kv_ram: u64,
         volume: u64,
     ) -> (ConcreteScheduler, Arc<MockCompute>) {
-        let turn = |start: u32, prompt: u32| RequestInput {
-            decision: None,
-            model: "qwen3.8-27b".into(),
-            tokens: (start..start + prompt).collect(),
-            params: DecodeParams { max_tokens: Some(8), ..DecodeParams::default() },
-            multimodal: None,
-            opener_tokens: Some(prompt - 4),
-            user_turn_tokens: None,
-            system_block_tokens: None,
-            reuse_boundaries: Vec::new(),
-            constrained: None,
-            forced_literal: None,
-            grammar: None,
-            warm_up: false,
-        };
         let disk = crate::mock::FakeDisk { room_bytes: volume, window_bytes: u64::MAX, advances_per_window: 1000 };
         let compute = Arc::new(MockCompute::with_sections(sections).with_disk(disk).with_arena(kv_ram));
-        let mut sched = ConcreteScheduler::with_config(
-            SchedulerConfig {
-                model: "qwen3.8-27b".into(),
-                max_in_flight: 8,
-                max_sequence_tokens: 1024,
-                kv_capacity_pages: 256,
-                kv_page_tokens: 16,
-                host_capacity_bytes: kv_ram,
-                kv_disk_capacity_bytes: 1 << 20,
-                kv_disk_restore_floor_tokens: 1,
-                prompt_reuse: true,
-                retained_slots: 2,
-                ..SchedulerConfig::default()
-            },
-            compute.clone(),
-        )
-        .with_room_standing(RoomStanding::Off);
+        let mut sched = ConcreteScheduler::with_config(kv_tiers_config(kv_ram, 1 << 20), compute.clone())
+            .with_room_standing(RoomStanding::Off);
         for (start, prompt) in [(1000, 70), (2000, 134), (3000, 70)] {
-            sched.submit(turn(start, prompt), RequestClass::Agent).unwrap();
+            sched.submit(turn_input(start, prompt, Some(prompt - 4), 8), RequestClass::Agent).unwrap();
             while !sched.is_idle() {
                 sched.advance();
             }
@@ -7445,28 +7421,13 @@ mod tests {
     fn a_moving_for_i() -> (ConcreteScheduler, Arc<MockCompute>, usize, u64, AdmissionResources) {
         let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 1 };
         let (mut sched, compute) = kv_ram_writing_turn_0(sections, 230, 1 << 30);
-        let live = |start: u32, max: u32| RequestInput {
-            decision: None,
-            model: "qwen3.8-27b".into(),
-            tokens: (start..start + 4).collect(),
-            params: DecodeParams { max_tokens: Some(max), ..DecodeParams::default() },
-            multimodal: None,
-            opener_tokens: None,
-            user_turn_tokens: None,
-            system_block_tokens: None,
-            reuse_boundaries: Vec::new(),
-            constrained: None,
-            forced_literal: None,
-            grammar: None,
-            warm_up: false,
-        };
-        let a = sched.submit(live(5000, 200), RequestClass::Agent).unwrap();
+        let a = sched.submit(turn_input(5000, 4, None, 200), RequestClass::Agent).unwrap();
         while compute.snapshot_size(a).unwrap() < 110 {
             sched.advance();
         }
         let bytes = compute.snapshot_size(a).unwrap();
         assert!(131 + bytes > 230 && 67 + bytes <= 230, "turn 0's commit would not make A's room, turn 1's departure would: {bytes} B");
-        let i = sched.submit(live(6000, 8), RequestClass::Interactive).unwrap();
+        let i = sched.submit(turn_input(6000, 4, None, 8), RequestClass::Interactive).unwrap();
         let at = |id: RequestId| sched.requests.iter().position(|r| r.id == id).unwrap();
         // The pages free and A's: only A's move makes the room.
         let needed = AdmissionResources {
