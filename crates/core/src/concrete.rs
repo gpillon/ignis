@@ -7376,7 +7376,9 @@ mod tests {
     /// holds those of one KV-RAM has room for as it stands, beside the file
     /// of the retained state whose departure makes that room. KV-RAM, 230
     /// bytes, holds turns 0's and 1's checkpoints, 67 and 131, and is writing
-    /// turn 0's blob; A's snapshot fits once turn 1 has gone.
+    /// turn 0's blob; A's snapshot fits once turn 1 has gone. Those bytes are
+    /// more than KV-RAM has free, and a push of retained state they leave no
+    /// room for is given up, giving nothing up for them (ADR 0045).
     #[test]
     fn the_count_holds_the_kv_ram_bytes_of_a_move_the_write_for_retained_state_gives_way_to() {
         let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 1 };
@@ -7415,5 +7417,18 @@ mod tests {
             (CanMove::Yes, CountedRoom { disk: disk_file_bytes(131), kv_ram: bytes }),
             "A's move is counted with turn 1's file and A's bytes in KV-RAM"
         );
+        sched.hold_counted_room(at(i), CountedRoom { disk: disk_file_bytes(131), kv_ram: bytes });
+        let mut events = Vec::new();
+        let now = sched.now();
+        assert!(
+            !sched.make_kv_ram_room_for_retained(5, RequestClass::Interactive, now, &mut events),
+            "a push of 5 bytes, ranking above turns 0 and 1, is given up beside A's"
+        );
+        let in_kv_ram = |sched: &ConcreteScheduler, publisher: RequestId| {
+            sched.checkpoints.entries().iter().any(|e| e.publisher == publisher && e.tier == ReuseSource::KvRam)
+        };
+        assert!(in_kv_ram(&sched, 0) && in_kv_ram(&sched, 1), "with turns 0 and 1 still in KV-RAM");
+        assert!(compute.disk_withdrawals().is_empty(), "turn 0's write carrying on");
+        assert_eq!(compute.disk_spills().len(), 1, "and nothing else written");
     }
 }
