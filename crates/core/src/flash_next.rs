@@ -2275,6 +2275,12 @@ mod tests {
             assert_eq!(pools.pinned, pinned_experts(&options, &catalog, &traffic, &planned).expect("pin"), "{cache_bytes}");
             assert_eq!(pools.lru_capacity(), pools.pinned.lru_capacity(planned.capacity()));
             assert!(!pools.pinned.is_empty(), "{cache_bytes}: something pinned to compare");
+            // GitHub #858: the load's ring is two layers outside the set it pins.
+            assert_eq!(
+                pools.cache.staging_ring_bytes,
+                crate::residency::staging_ring_bytes_outside(&catalog, &pools.pinned),
+                "{cache_bytes}: the ring outside the pinned set"
+            );
         }
     }
 
