@@ -10,12 +10,14 @@
 //! - `lru_split_anchor`: the replay at the partial-exclusive study's cache
 //!   and protocol gives that finding's numbers back
 //!   (`docs/findings/2026-10-18-partial-exclusive-expert-pool.md`);
-//! - `lru_split_levers`: what the matrix's fixed-part cost owes to the
-//!   levers, the cache and the protocol, the levers against their served
-//!   effect, and the swaps' cap;
-//! - `lru_split_study`: the matrix, printed (budgets: the rtx5090 profile's
-//!   and 12, 16 and 24 GB cards; `IGNIS_REPLAY_THREADS` threads, 2 by
-//!   default, 3 at most).
+//! - `lru_split_levers`, only under `IGNIS_REPLAY_STUDY=1`, which no profile
+//!   sets (it measures, twenty minutes of CPU, and checks nothing): what the
+//!   matrix's fixed-part cost owes to the levers, the cache and the
+//!   protocol, the levers against their served effect, and the swaps' cap;
+//! - `lru_split_study`, under `IGNIS_REPLAY_STUDY=1` too (an hour of CPU,
+//!   and checks nothing): the matrix, printed (budgets: the rtx5090
+//!   profile's and 12, 16 and 24 GB cards; `IGNIS_REPLAY_THREADS` threads, 2
+//!   by default, 3 at most).
 //!
 //! The reduced trace the CI test replays (`fixtures/residency_replay/`) is a
 //! slice of Qwen4-35B-A3B's recorded routing (`qwen4_routing_replay.rs`'s
@@ -29,6 +31,7 @@ mod residency_replay;
 
 use std::path::PathBuf;
 
+use ignis_artifact::machine_path;
 use residency_replay::{
     CARD_16GB_PLAN, Levers, PlanLines, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, RTX5090_ROWS, Split, StepShape,
     SwapRule, Tally, card_budget_bytes, model, replay,
@@ -36,8 +39,20 @@ use residency_replay::{
 use routing_traces::{Study, load};
 
 fn root() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("IGNIS_FLASH_NEXT_TRACES")?);
+    let path = machine_path("IGNIS_FLASH_NEXT_TRACES");
     (path.join("work/converter.json").is_file() && path.join("traces").is_dir()).then_some(path)
+}
+
+/// Whether a study that only measures runs: under `IGNIS_REPLAY_STUDY=1`
+/// alone, as `qwen4_routing_replay.rs`'s, so that the GPU profile, which sets
+/// `IGNIS_FLASH_NEXT_TRACES`, does not spend its lock on CPU that checks
+/// nothing.
+fn study_asked() -> bool {
+    let asked = std::env::var("IGNIS_REPLAY_STUDY").is_ok_and(|v| v == "1");
+    if !asked {
+        println!("IGNIS_REPLAY_STUDY=1 runs the study");
+    }
+    asked
 }
 
 fn study() -> Option<Study> {
@@ -105,8 +120,11 @@ fn lru_split_anchor() {
 /// - today's 2 GiB in those turns at the rtx5090 profile's cache;
 /// - swaps at 1 and 16 a check (the matrix's 4) at 2 GiB.
 #[test]
-#[ignore = "machine-local: IGNIS_FLASH_NEXT_TRACES, twenty minutes of CPU"]
+#[ignore = "machine-local: IGNIS_FLASH_NEXT_TRACES, twenty minutes of CPU under IGNIS_REPLAY_STUDY=1"]
 fn lru_split_levers() {
+    if !study_asked() {
+        return;
+    }
     let Some(study) = study() else { return };
     let top_k = study.top_k as u32;
     let rtx5090 = RTX5090_PLAN.expert_cache_bytes(RTX5090_BUDGET_BYTES, RTX5090_PLAN.residency(&study.catalog)).expect("the plan");
@@ -169,8 +187,7 @@ fn lru_split_levers() {
     });
     let mut rows = rows.into_inner().unwrap();
     rows.sort();
-    println!("
-== in order");
+    println!("\n== in order");
     for (_, row) in rows {
         println!("{row}");
     }
@@ -227,8 +244,11 @@ fn threads() -> usize {
 }
 
 #[test]
-#[ignore = "machine-local: IGNIS_FLASH_NEXT_TRACES, an hour of CPU"]
+#[ignore = "machine-local: IGNIS_FLASH_NEXT_TRACES, an hour of CPU under IGNIS_REPLAY_STUDY=1"]
 fn lru_split_study() {
+    if !study_asked() {
+        return;
+    }
     let Some(study) = study() else { return };
     let mut jobs = Vec::new();
     for budget in budgets() {

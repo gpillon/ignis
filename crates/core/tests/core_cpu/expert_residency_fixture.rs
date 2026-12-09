@@ -601,7 +601,11 @@ fn a_layer_never_stages_more_than_its_projections_outside_the_fixed_part() {
             s.lookahead.iter().map(|row| row.iter().filter(|&&e| e >= 0).map(|&e| e as u16).collect()).collect();
         let lanes: Vec<&[u16]> = rows.iter().map(Vec::as_slice).collect();
         let step = if s.prefill { LayerStep::prefill(s.layer, &selected) } else { LayerStep::decode(s.layer, &selected) };
-        let Ok(o) = model.step(&step.lookahead(&lanes)) else { continue };
+        let o = match model.step(&step.lookahead(&lanes)) {
+            Ok(o) => o,
+            Err(StepError::NoEvictableSlot { .. }) => continue,
+            Err(e) => panic!("{e}"),
+        };
         assert!(o.misses.iter().chain(&o.prefetches).all(|(id, _)| !fixed.projections.contains(id)), "a fixed projection copied");
         let held = carried.filter(|&(layer, _)| layer == s.layer).map_or(0, |(_, bytes)| bytes) + staged_bytes(&o.misses);
         let ahead = staged_bytes(&o.prefetches);

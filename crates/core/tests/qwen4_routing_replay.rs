@@ -39,7 +39,8 @@
 //! - `qwen4_fixture`: the reduced trace the CI test replays
 //!   (`fixtures/residency_replay/`) is a slice of these traces;
 //!   `IGNIS_RECORD_REPLAY_FIXTURE=1` writes it again (the CI test writes its
-//!   expected tallies, `expected.json`, under the same variable).
+//!   expected tallies, `expected.json`, under `IGNIS_RECORD_REPLAY_EXPECTED=1`,
+//!   a run of its own once the slice is written).
 
 #[path = "support/routing_traces.rs"]
 mod routing_traces;

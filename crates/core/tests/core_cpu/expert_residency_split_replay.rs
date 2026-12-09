@@ -1,14 +1,18 @@
 //! The replay of the expert cache's fixed part and LRU (GitHub #855, spec
 //! #853; `support/residency_replay.rs`) on the committed reduced trace, no
-//! GPU and no machine-local data: `fixtures/residency_replay/`, two layers
+//! GPU: `fixtures/residency_replay/`, two layers
 //! (20 and 21) of Qwen4-35B-A3B's decode routing recorded on the RTX 5090
 //! over the first 96 tokens of three recorded sequences (0, 24 and 48), the
 //! lookahead stored 16 wide, in the converter's layout, 33,070 bytes;
 //! `qwen4_routing_replay.rs`'s `qwen4_fixture` holds it to the traces and
-//! writes it again, and `IGNIS_RECORD_REPLAY_FIXTURE=1` has this test write
-//! the tallies it expects (`expected.json`) again. And the budgets
+//! writes it again under `IGNIS_RECORD_REPLAY_FIXTURE=1`, and
+//! `IGNIS_RECORD_REPLAY_EXPECTED=1`, a variable of its own so that the
+//! tallies are recorded on the slice as it is, has this test write the
+//! tallies it expects (`expected.json`) again, and check nothing. And the budgets
 //! Flash-Next's study replays: the expert cache each served load's plan
-//! lines leave, byte for byte.
+//! lines leave, byte for byte. One test reads machine-local data, the served
+//! models' own catalogs (`each_offloaded_load_s_staging_ring_follows_the_fixed_part_its_cache_holds`,
+//! which says why CI cannot have them); it skips where they are absent.
 
 use std::path::{Path, PathBuf};
 
@@ -90,9 +94,11 @@ fn tally_json(t: &Tally) -> serde_json::Value {
 fn the_replay_on_the_reduced_trace_counts_what_it_counted_when_it_was_recorded() {
     let study = fixture();
     let path = fixture_dir().join("expected.json");
-    if std::env::var("IGNIS_RECORD_REPLAY_FIXTURE").is_ok_and(|v| v == "1") {
+    if std::env::var("IGNIS_RECORD_REPLAY_EXPECTED").is_ok_and(|v| v == "1") {
         let runs = fixture_runs(&study).iter().map(|(name, t)| (name.to_string(), tally_json(t))).collect();
         std::fs::write(&path, format!("{:#}\n", serde_json::Value::Object(runs))).expect("expected.json");
+        println!("recorded {}: compared with nothing", path.display());
+        return;
     }
     let expected: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("expected.json")).expect("json");
@@ -104,17 +110,24 @@ fn the_replay_on_the_reduced_trace_counts_what_it_counted_when_it_was_recorded()
 #[test]
 fn every_decoded_token_uses_both_projections_of_each_expert_it_selects() {
     let study = fixture();
-    let per_token = 2 * 8 * 2;
-    for (name, t) in fixture_runs(&study) {
+    let runs: std::collections::BTreeMap<_, _> = fixture_runs(&study).into_iter().collect();
+    // One serving life decodes every token of the slice once: a use for each
+    // projection of each expert the trace selected, counted off the trace.
+    let selected: u64 = study.chunks.iter().map(|c| c.experts.iter().filter(|&&e| e >= 0).count() as u64).sum();
+    assert_eq!(runs["all_lru"].uses, 2 * selected);
+    // Every run, whatever its cache and protocol, uses a decoded token's
+    // experts alike.
+    let per_token = runs["all_lru"].uses / runs["all_lru"].decoded;
+    for (name, t) in &runs {
         assert_eq!(t.uses, t.decoded * per_token, "{name}: one use per lane, projection and selected expert");
         assert!(t.hits <= t.uses && t.fixed_hits <= t.hits, "{name}");
     }
-    let runs: std::collections::BTreeMap<_, _> = fixture_runs(&study).into_iter().collect();
-    // One serving life decodes every token once; the all-LRU cache has no
-    // fixed part to hit.
+    // The all-LRU cache has no fixed part to hit; the fixed part's room comes
+    // out of the LRU, so the two caches miss differently.
     assert_eq!(runs["all_lru"].decoded, 3 * 96);
     assert_eq!(runs["all_lru"].fixed_hits, 0);
     assert!(runs["fixed"].fixed_hits > 0);
+    assert_ne!((runs["fixed"].hits, runs["fixed"].demand_bytes), (runs["all_lru"].hits, runs["all_lru"].demand_bytes));
     assert!(runs["turns_swaps"].prefill_bytes > 0, "a turn's prompt is prefilled");
 }
 
@@ -148,7 +161,9 @@ fn a_fixed_part_is_whole_calibration_hottest_experts_and_leaves_the_lru_the_rest
     assert!(lru.iter().all(|&slots| slots >= split.min_slots), "every class keeps its minimum: {lru:?}");
     // The hottest expert by calibration is fixed, both projections.
     let hottest = &split.fixed.projections[..2];
-    assert_eq!(hottest[0].expert, hottest[1].expert);
+    let by_calibration = ignis_core::residency::warm_start_order(&study.traffic);
+    assert_eq!((hottest[0].layer, hottest[0].expert), (by_calibration[0].layer, by_calibration[0].expert));
+    assert_eq!((hottest[1].layer, hottest[1].expert), (hottest[0].layer, hottest[0].expert));
 }
 
 #[test]
@@ -295,7 +310,13 @@ fn settled_plan(
 
 /// GitHub #858 on the served models' own catalogs and calibration traffic
 /// (machine-local, `IGNIS_FLASH_NEXT_TRACES` and `IGNIS_QWEN4_TRACES`;
-/// skipped where absent), no load and no GPU: the ring each offloaded load's
+/// skipped where absent), no load and no GPU. CI cannot have them: the test
+/// reads each model's whole `work/converter.json`, written from its artifact,
+/// since a served load's ring is two of its heaviest layers among all of
+/// them and its fixed part follows every expert's calibration count, so a
+/// committed slice of layers, as the reduced trace is, would not plan the
+/// served load; and a whole model's calibration counts are its conversion
+/// record, which the repository does not carry. The ring each offloaded load's
 /// plan reserves, two whole layers before, two layers of the projections
 /// outside its fixed part now. Flash-Next's rtx5090 load fixes 2 GiB
 /// (`pinned_expert_bytes`): its ring shrinks by that part's share of its

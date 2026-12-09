@@ -152,7 +152,9 @@
 //! victim. No class's LRU slots or pinned count change, nothing is copied
 //! host-to-device and no counter moves; the demoted projection's bytes are
 //! what the caller writes back to host RAM, whose copy the promoted one no
-//! longer needs. When to swap, and what, is the caller's.
+//! longer needs. When to swap, and what, is the caller's. No device
+//! implements swaps: only the replay studies call it (swaps left the spec
+//! for idea #915), so the GPU test above has nothing of it to hold.
 
 use std::collections::BTreeSet;
 

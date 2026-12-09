@@ -12,7 +12,8 @@
 //! ([`PlanLines`]), its split, the fixed part and the lent slots are
 //! `flash_next::residency_pools`' (which a CPU test cannot call: it is
 //! `cuda`-gated) in the same calls, and the policy model runs them. The swap
-//! rule ([`SwapRule`]) is the replay's, a candidate for #859's.
+//! rule ([`SwapRule`]) is the replay's alone: no device implements swaps,
+//! which left the spec for idea #915.
 //!
 //! Shared by the CI test on the committed reduced trace
 //! (`core_cpu/expert_residency_split_replay.rs`) and the studies over the
@@ -797,10 +798,11 @@ fn turns(
 /// The runs the CI test replays on the committed reduced trace
 /// (`fixtures/residency_replay/`) and expects the tallies of
 /// (`expected.json`): a cache of a quarter of the slice's experts split for
-/// one lane at a 2,048-token chunk, served levers; all LRU, half the most
-/// the pools can fix fixed, the same with swaps, one serving life at one
-/// lane; and the same with swaps in turns at two lanes, a 16-token prompt
-/// before 32 decoded tokens.
+/// one lane at a 2,048-token chunk, served levers; all LRU, and the most the
+/// pools can fix fixed, the LRU left its minimum, one serving life at one
+/// lane, where the fixed part's room comes out of the LRU's hits; and half
+/// that fixed with swaps in turns at two lanes, a 16-token prompt before 32
+/// decoded tokens, where swaps happen.
 pub fn fixture_runs(study: &Study) -> Vec<(&'static str, Tally)> {
     let (cache, fixed) = fixture_split_bytes(study);
     let shape = StepShape { rows: 1, step_tokens: 2048, top_k: study.top_k as u32 };
@@ -810,11 +812,11 @@ pub fn fixture_runs(study: &Study) -> Vec<(&'static str, Tally)> {
         let mut m = model(study, &split, Levers::SERVED);
         (name, replay(study, &mut m, lanes, protocol, swaps))
     };
+    let most = split(u64::MAX).fixed_bytes();
     let turns = Protocol::Turns { prompt: 16, decodes: 32 };
     vec![
         run("all_lru", 0, 1, Protocol::Life, None),
-        run("fixed", fixed, 1, Protocol::Life, None),
-        run("fixed_swaps", fixed, 1, Protocol::Life, Some(SwapRule::STUDY)),
+        run("fixed", most, 1, Protocol::Life, None),
         run("turns_swaps", fixed, 2, turns, Some(SwapRule::STUDY)),
     ]
 }
