@@ -13,7 +13,7 @@
 use crate::common;
 
 use common::{MockEngine, IMAGE_TOKENS};
-use ignis_bench::client::{Endpoint, HttpEndpoint, Request};
+use ignis_bench::client::{Endpoint, HttpEndpoint, Outcome, Request};
 use ignis_bench::g2;
 use ignis_bench::trace::RequestClass;
 use ignis_bench::ttft::{self, CellSpec, ImageCellSpec, PromptTemplate, Record, TtftConfig};
@@ -80,6 +80,32 @@ fn measure(engine: &MockEngine, cfg: &TtftConfig) -> Record {
         engine.url().to_string(),
         cfg,
     )
+}
+
+/// [`measure`] through [`AtTtft`]: the requests and the mock's answers go
+/// over the real HTTP transport, every first token reported at `ttft_ms`.
+fn measure_at(engine: &MockEngine, ttft_ms: f64, cfg: &TtftConfig) -> Record {
+    let ep = AtTtft { http: HttpEndpoint::new(engine.url()), ttft_ms };
+    ttft::measure(&ep, &WordTemplate, engine.state.model().to_string(), engine.url().to_string(), cfg)
+}
+
+/// An endpoint that sends through `HttpEndpoint` and reports every first
+/// token at `ttft_ms`: what the mock answers, the usage chunk the coldness
+/// rule reads among it, comes back as it was, and the time is the one given.
+/// Two mocks' wall clocks are no ratio to judge: on a loaded CI box their
+/// first tokens came back in 21 and 41 ms, past G2's threshold (GitHub #916).
+struct AtTtft {
+    http: HttpEndpoint,
+    ttft_ms: f64,
+}
+
+impl Endpoint for AtTtft {
+    fn complete(&self, req: &Request) -> Result<Outcome, String> {
+        self.http.complete(req).map(|mut outcome| {
+            outcome.ttft_ms = self.ttft_ms;
+            outcome
+        })
+    }
 }
 
 #[test]
@@ -190,19 +216,28 @@ fn an_engine_that_reports_no_usage_cannot_prove_a_cold_prefix() {
 fn two_live_records_produce_a_g2_verdict() {
     let ours_engine = MockEngine::start();
     let reference_engine = MockEngine::start();
+    // Ours answers five times later on the wall clock, as one mock answered
+    // twice later than the other on CI; the verdict reads the first tokens
+    // the endpoints report (GitHub #916).
+    ours_engine.state.set_prefill(std::time::Duration::from_millis(100));
     let session = "S-live";
-    let ours = measure(&ours_engine, &config(session, "ignis", &[40, 64], 3));
-    let reference = measure(&reference_engine, &config(session, "reference", &[40, 64], 3));
+    let cells = |label: &str| config(session, label, &[40, 64], 3);
+    let ours = measure_at(&ours_engine, 30.0, &cells("ignis"));
+    let reference = measure_at(&reference_engine, 24.0, &cells("reference"));
 
     let verdict = g2::check(&ours, &reference).expect("a verdict");
     assert_eq!(verdict.session, session);
     assert_eq!(verdict.cells.len(), 2);
     for cell in &verdict.cells {
-        assert!(cell.ratio > 0.0, "a real ratio: {}", cell.ratio);
+        assert_eq!((cell.ours_median_ms, cell.reference_median_ms, cell.ratio), (30.0, 24.0, 1.25), "ours over the reference");
     }
-    // Both sides are the same mock engine, so the ratio is around 1 and the
-    // gate passes — the point here is the pipeline, not the number.
+    // 1.25 is within the threshold, so the gate passes, and 40 ms over the
+    // same 24 is past it and fails it — the point here is the pipeline, not
+    // the number.
     assert!(verdict.passed, "verdict:\n{}", verdict.render());
+    let slower = measure_at(&ours_engine, 40.0, &cells("ignis"));
+    let verdict = g2::check(&slower, &reference).expect("a verdict");
+    assert!(!verdict.passed, "verdict:\n{}", verdict.render());
 }
 
 #[test]
