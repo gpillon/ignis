@@ -973,12 +973,11 @@ pub struct ConcreteScheduler {
     /// that entry, in file bytes, each file's room in the ledger and on the
     /// volume, and (GitHub #921) the KV-RAM bytes of a move it found room
     /// for in KV-RAM as it stands, or as the write for retained state giving
-    /// way to it makes it (GitHub #922). Every read of the disk's room but that
-    /// entry's own moves' reads it as taken, and so does every push of
-    /// retained state into KV-RAM, but for the bytes a departure makes
-    /// (GitHub #918, [`Self::counted_kv_ram_beside_departure`]); it is let go
-    /// at the top of the next advance, its KV-RAM bytes once the move takes
-    /// them.
+    /// way to it makes it (GitHub #922). Writes and pushes of retained state
+    /// and other entries' counts read it as taken ([`Self::hold_counted_room`]),
+    /// a push but for the bytes a departure makes (GitHub #918,
+    /// [`Self::counted_kv_ram_beside_departure`]); it is let go at the top of
+    /// the next advance, its KV-RAM bytes once the move takes them.
     counted_room: Vec<(RequestId, CountedRoom)>,
     /// The model thread's wall time in the last advance's transfer passes
     /// (GitHub #309): what pumping the moves cost it, apart from the link.
@@ -4330,12 +4329,14 @@ impl ConcreteScheduler {
     /// Hold the room `entry`'s count counted for its live moves, `room`, as
     /// the counted room (GitHub #920, ADR 0045), in place of any it counted
     /// before in this advance. From the count to the end of the advance every
-    /// read of the disk's room reads its files as taken
-    /// ([`Self::counted_room_beside`]) but those of `entry`'s own moves:
-    /// `make_room`'s recount after its first-victim pass, and a live write,
-    /// which is that entry's move or one whose count read the room as taken.
-    /// So a write for retained state that pass would start into it does not
-    /// start, and the move counted goes. GitHub #921: every push of retained
+    /// write for retained state, and every other entry's count, reads its
+    /// files as taken ([`Self::counted_room_beside`]). `entry`'s own count and
+    /// `make_room`'s recount after its first-victim pass read none of them,
+    /// nor does a live write or a demotion for a live move's KV-RAM room,
+    /// whichever move it serves: the disk writes one spill at a time, so a
+    /// counted file is never counted twice. So a write for retained state
+    /// that pass would start into it does not start, and the move counted
+    /// goes. GitHub #921: every push of retained
     /// state into KV-RAM reads its KV-RAM bytes as taken
     /// ([`Self::make_kv_ram_room_for_retained`]) until the move takes them
     /// ([`Self::let_go_counted_kv_ram`]), but for the bytes a departure makes
