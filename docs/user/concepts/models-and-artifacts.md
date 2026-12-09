@@ -37,7 +37,8 @@ A few facts about an artifact are read from the file, never configured:
 - **The expert format.** From 0.12.0 a mixture-of-experts file stores all its
   routed experts in one expert format, trellis or NVFP4. A file with an expert in
   any other format, or with experts in both, is refused at the start, naming
-  the expert. NVFP4 experts load on a Blackwell card only, all of them in VRAM
+  the expert. NVFP4 experts load on a Blackwell card only, those the card
+  cannot hold in host RAM as trellis ones are
   ([the VRAM plan](vram-plan.md)).
 - **The identity of a retained state.** Retained prompt state carries the
   artifact's structural hash, so state captured under one artifact is never
@@ -312,7 +313,7 @@ as its `dflash2` part, so DFlash2 drafts with no other file.
 | Id | `qwen4-35b-a3b-trellis-3bpw` | `qwen4-35b-a3b-nvfp4` |
 | Download | 27 GB (25.5 GiB) | 34 GB (31.3 GiB) |
 | Experts | 3 bits per weight on average | 4-bit floating point, 18.1 GB |
-| Where its experts run | In VRAM on a 32 GB card, and from 0.12.0 on a 24 GB card of every generation; on a smaller one, loaded by its path, the rest stream from host RAM | Every one in VRAM, on a Blackwell card of the 32 GB class or larger: a start that cannot hold them all is refused, naming the trellis file's id |
+| Where its experts run | In VRAM on a 32 GB card, and from 0.12.0 on a 24 GB card of every generation; on a smaller one, loaded by its path, the rest stream from host RAM | On a Blackwell card: in VRAM where the card holds them, as on a 32 GB card at the context it adapts to; where it does not (a context you name, a desktop that takes more, a smaller card loaded by its path), the rest stream from host RAM |
 | DFlash2 drafter | Beside it, a file of its own | Inside it |
 | `qwen4-35b-a3b` on a 32 GB Blackwell card | Its own id in 0.11.3 | Answered with it from 0.12.0 |
 | `qwen4-35b-a3b` on a 24 GB card, or an RTX 30 or RTX 40 card of 24 GB or more | Answered with it from 0.12.0 | Refused |

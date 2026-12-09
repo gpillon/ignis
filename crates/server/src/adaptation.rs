@@ -500,9 +500,9 @@ fn pays_its_share(shortfall: u64, left: u64, priority: u32) -> bool {
 /// falls as the context does, so the first is the fewest steps. Where none
 /// does, the last step planned, one step, the experts paying what is still
 /// missing. At 100, or where the context may not adapt, the plan at
-/// `max_context` is the load's, as before #843: offloaded, or its refusal --
-/// the outcome a format whose experts cannot leave the device refuses by
-/// name. A lowered context whose plan is refused is no step. An error of
+/// `max_context` is the load's, as before #843: offloaded, or its refusal,
+/// whatever the experts' format (#864: NVFP4 experts offload as trellis ones
+/// do). A lowered context whose plan is refused is no step. An error of
 /// `plan` at `max_context` is the load's: no adaptation lowers what it
 /// names. One at a lowered context ends the walk there, with the configured
 /// plan, so the ladder never refuses a start that loaded before it.
@@ -601,45 +601,27 @@ impl ExpertContext {
 }
 
 /// The catalog's trellis artifact of Qwen4-35B-A3B (`download/catalog.yaml`),
-/// whose experts the plan can keep on the host: the one an NVFP4 load that
-/// cannot hold its experts names.
+/// whose experts take two thirds of the NVFP4 file's bytes: the one an NVFP4
+/// load refused below its floor names.
 pub const QWEN4_TRELLIS_ID: &str = "qwen4-35b-a3b-trellis-3bpw";
 
-/// GitHub #847, #861: the ladder of a file whose experts run on the device
-/// only (NVFP4: no route reads them from the host), so they pay no share of
-/// the shortfall whatever `vram.context_priority` says. Where the plan the
-/// ladder kept does not hold every expert -- a context lowered to pay its
-/// share with the rest offloaded, the configured plan offloaded, or refused
-/// for want of room -- the load is refused, by what the budget lacks at the
-/// smallest context it planned, the one kept where it lowered one
-/// (`shortfall`, by context: [`ignis_core::expert_shortfall`]; a context it
-/// has no reading for, a walk's failed step, is passed over) and by the
-/// trellis artifact that runs the model in that budget. Any other outcome
-/// is the ladder's own: one that holds every expert, or a refusal of
-/// another kind.
-pub fn device_only_experts<T: std::borrow::Borrow<ignis_core::VramPlan>>(
-    ladder: ExpertLadder<T>,
-    max_context: u32,
-    shortfall: impl Fn(u32) -> Option<u64>,
-) -> Result<ExpertLadder<T>, String> {
-    let resident = |plan: &T| plan.borrow().kv_pool_policy == ignis_core::KvPoolPolicy::Resident;
-    let planned: Vec<u32> = match &ladder {
-        ExpertLadder::AsConfigured(_) => return Ok(ladder),
-        ExpertLadder::Lowered { plan, .. } | ExpertLadder::NotLowered { plan: Ok(plan), .. } if resident(plan) => return Ok(ladder),
-        ExpertLadder::NotLowered { plan: Err(refusal), .. } if !matches!(refusal, VramPlanError::BelowMinimum { .. }) => {
-            return Ok(ladder);
-        }
-        ExpertLadder::Lowered { max_context: kept, .. } => vec![*kept],
-        ExpertLadder::NotLowered { tried, .. } => tried.iter().rev().copied().chain([max_context]).collect(),
-    };
-    let smallest = planned.into_iter().find_map(|context| shortfall(context).map(|bytes| (context, bytes)));
-    let Some((context, missing)) = smallest else { return Ok(ladder) };
-    Err(format!(
-        "the routed experts are in the expert format nvfp4, which runs with every expert in VRAM, and the VRAM \
-         budget holds them at no context the plan tried: at {context} tokens it lacks {missing} bytes for every \
-         expert beside one full sequence; name --model-id {QWEN4_TRELLIS_ID}, whose trellis experts the plan \
-         can keep on the host"
-    ))
+/// GitHub #864: an expert model's load refused by its expert cache's split
+/// at start, in the words the start gives: the cache's own -- below its
+/// family's floor (#857), the bytes it misses and the settings that free
+/// them, or below its classes' minimum -- and, below the floor on a file
+/// whose routed experts are NVFP4 (`format`), the trellis file of the same
+/// model too, whose experts the same cache holds half as many again of.
+/// NVFP4 experts offload as trellis ones do, so this is the refusal #847
+/// gave a load no context held whole.
+pub fn expert_cache_refusal(refused: &ignis_core::residency::ExpertCachePlanError, format: ignis_core::residency::ClassSet) -> String {
+    use ignis_core::residency::{ClassSet, ExpertCachePlanError};
+    match (refused, format) {
+        (ExpertCachePlanError::BelowFloor { .. }, ClassSet::Nvfp4) => format!(
+            "{refused}; or name --model-id {QWEN4_TRELLIS_ID}, the trellis file, whose experts take two thirds of \
+             the NVFP4 ones' bytes"
+        ),
+        _ => refused.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -1872,80 +1854,31 @@ mod tests {
         }
     }
 
-    /// The bytes `card`'s budget lacks for every expert at a context, as the
-    /// plan reads them.
-    fn shortfall(card: &ExpertCard) -> impl Fn(u32) -> Option<u64> + '_ {
-        move |context| Some(card.planned(context).shortfall)
-    }
-
-    /// GitHub #847: NVFP4 experts run on the device only, so where no
-    /// context of the ladder holds them -- at priority 0 (#861), the
-    /// Qwen4-35B-A3B profiles', the ladder goes to its last step, the experts
-    /// offloaded there -- the load is refused, naming what the budget lacks
-    /// at the smallest context it tried and the trellis artifact; a byte more
-    /// and the ladder keeps the step that holds them.
+    /// GitHub #864: an NVFP4 load offloads as a trellis one does, so the
+    /// refusal #847 gave a load that no context held whole is the family
+    /// floor's (#857): the cache the plan leaves, the bytes it misses of the
+    /// floor and the settings that free them, and, its experts being NVFP4,
+    /// the trellis file of the same model, whose experts take two thirds of
+    /// the bytes. A trellis load's refusal, and one below the classes'
+    /// minimum, are the cache's own words.
     #[test]
-    fn an_nvfp4_load_no_context_holds_is_refused_with_the_missing_bytes_and_the_trellis_id() {
-        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(65_536) - 1);
-        let (ladder, planned) = card.ladder(1_048_576, true, 0);
-        assert_eq!(planned.last(), Some(&65_536));
-        assert!(matches!(ladder, ExpertLadder::Lowered { max_context: 65_536, .. }), "the last step, offloaded");
-        let refused = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect_err("no context holds every expert");
-        assert!(
-            refused.contains("nvfp4") && refused.contains("at 65536 tokens it lacks 1 bytes") && refused.contains(QWEN4_TRELLIS_ID),
-            "{refused}"
-        );
-
-        let held = card.with_budget(card.budget + 1);
-        let (ladder, _) = held.ladder(1_048_576, true, 0);
-        let kept = device_only_experts(ladder, 1_048_576, shortfall(&held)).expect("65,536 tokens hold every expert");
-        assert!(matches!(kept, ExpertLadder::Lowered { max_context: 65_536, .. }));
-    }
-
-    /// A context that may not adapt is refused at itself, by what it lacks
-    /// there; a configured plan refused for want of room is refused the same
-    /// way, and one refused for another reason keeps its own words.
-    #[test]
-    fn an_nvfp4_load_at_a_named_context_is_refused_at_it() {
-        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
-        let (ladder, _) = card.ladder(1_048_576, false, 0);
-        let refused = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect_err("a named context");
-        let missing = card.holding_every_expert_at(1_048_576) - card.budget;
-        assert!(refused.contains(&format!("at 1048576 tokens it lacks {missing} bytes")), "{refused}");
-
-        let tight = card.with_budget(card.lines + 1);
-        let (ladder, _) = tight.ladder(1_048_576, false, 0);
-        assert!(matches!(ladder, ExpertLadder::NotLowered { plan: Err(VramPlanError::BelowMinimum { .. }), .. }));
-        let refused = device_only_experts(ladder, 1_048_576, shortfall(&tight)).expect_err("refused for want of room");
-        assert!(refused.contains(QWEN4_TRELLIS_ID), "{refused}");
-
-        let other = ExpertLadder::<VramPlan>::NotLowered {
-            plan: Err(VramPlanError::BudgetAboveFree { budget_bytes: 2, free_bytes: 1 }),
-            tried: Vec::new(),
+    fn an_nvfp4_load_below_the_family_floor_is_refused_naming_the_trellis_file_too() {
+        use ignis_core::residency::{ClassSet, ExpertCachePlanError};
+        let floor = ExpertCachePlanError::BelowFloor {
+            cache_bytes: (4 << 30) - 1,
+            floor_bytes: 4 << 30,
+            budget_bytes: 12 << 30,
+            planned_bytes: 7 << 30,
+            staging_ring_bytes: 906_231_808,
+            table_bytes: 1_159_168,
         };
-        let kept = device_only_experts(other, 1_048_576, |_| Some(1));
-        assert!(matches!(kept, Ok(ExpertLadder::NotLowered { plan: Err(VramPlanError::BudgetAboveFree { .. }), .. })));
-    }
-
-    /// #861 meets #847: a priority above 0 leaves the experts a share of the
-    /// shortfall, which NVFP4 experts cannot pay. Where the context stopped
-    /// at its share (50) or was never lowered (100), the plan offloads them,
-    /// and the load is refused at the context kept, by what it lacks there;
-    /// where the share the context pays holds every expert, it loads.
-    #[test]
-    fn an_nvfp4_load_whose_priority_leaves_the_experts_a_share_is_refused_at_the_context_kept() {
-        let step = QWEN4_NVFP4.step();
-        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(1_048_576) - 4 * step);
-        for (priority, kept) in [(50, 917_504), (100, 1_048_576)] {
-            let (ladder, _) = card.ladder(1_048_576, true, priority);
-            let missing = card.planned(kept).shortfall;
-            assert!(missing > 0, "{priority}: offloaded at {kept}");
-            let refused = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect_err("experts offloaded");
-            assert!(refused.contains(&format!("at {kept} tokens it lacks {missing} bytes")) && refused.contains(QWEN4_TRELLIS_ID), "{priority}: {refused}");
-        }
-        let (ladder, _) = card.ladder(1_048_576, true, 0);
-        let kept = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect("four steps hold every expert");
-        assert!(matches!(kept, ExpertLadder::Lowered { max_context: 786_432, .. }));
+        let nvfp4 = expert_cache_refusal(&floor, ClassSet::Nvfp4);
+        assert!(nvfp4.starts_with(&floor.to_string()), "the floor's own words first: {nvfp4}");
+        assert!(nvfp4.contains("1 bytes below its 4294967296-byte floor"), "{nvfp4}");
+        assert!(nvfp4.contains(&format!("--model-id {QWEN4_TRELLIS_ID}")), "{nvfp4}");
+        assert_eq!(expert_cache_refusal(&floor, ClassSet::Trellis), floor.to_string());
+        let minimum = ExpertCachePlanError::BelowClassMinimum { cache_bytes: 1, needed_bytes: 2, min_slots: 48 };
+        assert_eq!(expert_cache_refusal(&minimum, ClassSet::Nvfp4), minimum.to_string());
     }
 
     /// The trellis artifact the refusal names is the catalog's

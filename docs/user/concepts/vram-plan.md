@@ -158,14 +158,15 @@ every expert and the context the profile or the default gave do not fit
 together, `vram.context_priority` decides which gives way
 ([context or experts](#context-or-experts)); a context you name is planned as
 given.
-From 0.12.0 a file whose routed experts are NVFP4 runs with every expert on the
-card: no route reads them from host memory, so they pay none of the shortfall.
-Where the plan the load keeps does not hold them all (at priority 0, where no
-step does; at a priority above 0, wherever the experts are left a share), the
-start is refused, naming the bytes the budget lacks at the smallest context it
-tried and the trellis file, `qwen4-35b-a3b-trellis-3bpw`, whose experts the
-plan can keep in host memory. NVFP4 experts also need a Blackwell card: on any
-other the start is refused, naming the card and its generation.
+From 0.12.0 a file whose routed experts are NVFP4 plans them as a trellis
+file plans its own: those the card cannot hold stay in host memory, a fixed
+part and an LRU in the cache, the ring two layers of the NVFP4 records outside
+the fixed part, and they pay their share of the shortfall as the priority
+says. Their cache has the trellis file's floor; below it the start is refused
+as any expert model's is, and also names the trellis file,
+`qwen4-35b-a3b-trellis-3bpw`, whose experts take two thirds of the bytes.
+NVFP4 experts need a Blackwell card: on any other the start is refused, naming
+the card and its generation.
 
 Because the KV pool is the remainder, it is the line that moves when something
 else changes. Raising `--model-max-context`, turning vision on, adding lanes or

@@ -405,23 +405,88 @@ fn threads() -> usize {
 #[test]
 #[ignore = "machine-local: IGNIS_QWEN4_TRACES, an hour of CPU under IGNIS_REPLAY_STUDY=1"]
 fn qwen4_replay_study() {
+    let Some(study) = study_traces() else { return };
+    let budgets = budgets(&study.catalog);
+    replay_matrix(&study, budgets, true);
+}
+
+/// GitHub #864: the study on the NVFP4 file's records, the routing the
+/// trellis file's loads recorded (the two files differ in their routed
+/// experts alone, so the router and the calibration traffic are one),
+/// swaps off (#859 parked them): per budget, the LRU at the bytes
+/// `vram.expert_lru_bytes` would give it, at the class budgets an NVFP4
+/// load offloads at, a cache 1 GiB short (a 32 GB card whose desktop takes
+/// a little), 24 GB at 1M, 16 GB at 512K and 12 GB at 256K, the 16 GB
+/// load's lines, and the rtx5090 profile's load at 1M.
+#[test]
+#[ignore = "machine-local: IGNIS_QWEN4_TRACES, CPU under IGNIS_REPLAY_STUDY=1"]
+fn qwen4_nvfp4_replay_study() {
+    let Some(mut study) = study_traces() else { return };
+    study.catalog = nvfp4_catalog(&study.catalog);
+    let budgets = nvfp4_budgets(&study.catalog);
+    replay_matrix(&study, budgets, false);
+}
+
+/// Qwen4-35B-A3B's NVFP4 catalog at `trellis`'s layers and experts: every
+/// projection an NVFP4 record of its kind's bytes (1,179,904 gate/up,
+/// 590,080 down), the classes no projection uses sized as a load sizes them
+/// (`ignis_core::residency::load::catalog`).
+fn nvfp4_catalog(trellis: &ExpertCatalog) -> ExpertCatalog {
+    use flash_next::{ExpertFormat, Projection as ArtifactProjection, nvfp4};
+    let geometry = FlashNextGeometry::qwen4_35b_a3b();
+    let mut slot_bytes: [u64; KClass::COUNT] = std::array::from_fn(|i| 16 * (i as u64 + 1));
+    for (projection, of) in [(Projection::GateUp, ArtifactProjection::GateUp), (Projection::Down, ArtifactProjection::Down)] {
+        slot_bytes[KClass::of(projection, ExpertFormat::Nvfp4).index()] = nvfp4::record_bytes(&geometry, of).expect("a record's bytes");
+    }
+    let projections = usize::from(trellis.layers()) * usize::from(trellis.experts());
+    let map = vec![(ExpertFormat::Nvfp4, ExpertFormat::Nvfp4); projections];
+    let catalog = ExpertCatalog::with_formats(trellis.layers(), trellis.experts(), map, slot_bytes).expect("the NVFP4 catalog");
+    assert_eq!(catalog.total_bytes(), 18_124_636_160, "the NVFP4 file's experts");
+    catalog
+}
+
+/// The budgets an NVFP4 load offloads at ([`qwen4_nvfp4_replay_study`]'s).
+fn nvfp4_budgets(catalog: &ExpertCatalog) -> Vec<Budget> {
+    let card = |name, budget_bytes, max_context| Budget { name, budget_bytes, lines: QWEN4_16GB_PLAN, max_context, rows: 4 };
+    vec![
+        Budget { name: "rtx5090-1m", budget_bytes: QWEN4_RTX5090_BUDGET_BYTES, lines: QWEN4_RTX5090_PLAN, max_context: 1 << 20, rows: 8 },
+        card("short-1g", budget_short_of(catalog, SHORT_BYTES, 1 << 20), 1 << 20),
+        card("24gb-1m", card_budget_bytes(24), 1 << 20),
+        card("16gb-512k", CARD_16GB_BUDGET_BYTES, 524_288),
+        card("12gb-256k", card_budget_bytes(12), 262_144),
+    ]
+}
+
+/// The cut traces under `IGNIS_REPLAY_STUDY=1`, or none: without it, or
+/// without a cut recording (skipped, or failed under the GPU profile).
+fn study_traces() -> Option<Study> {
     if !std::env::var("IGNIS_REPLAY_STUDY").is_ok_and(|v| v == "1") {
         println!("IGNIS_REPLAY_STUDY=1 runs the study");
-        return;
+        return None;
     }
     let root = traces_root();
     if !(root.join("work/converter.json").is_file() && root.join("traces").is_dir()) {
         ignis_core::gpu_profile::skip_or_fail(&format!("{} holds no cut recording (work/converter.json and traces/)", root.display()));
-        return;
+        return None;
     }
     let study = load(&root);
-    let recorded: usize = study.chunks.iter().map(|c| c.tokens).sum();
     println!(
-        "traces: {} ({} sequences, {recorded} tokens, top {} and a lookahead of {}), catalog {} B over {} layers x {} experts",
+        "traces: {} ({} sequences, {} tokens, top {} and a lookahead of {})",
         root.display(),
         study.chunks.len(),
+        study.chunks.iter().map(|c| c.tokens).sum::<usize>(),
         study.top_k,
         study.lookahead,
+    );
+    Some(study)
+}
+
+/// The study's matrix over `budgets`: per budget every LRU size replayed
+/// under each protocol, swaps off and, where `swaps`, on.
+fn replay_matrix(study: &Study, budgets: Vec<Budget>, swaps: bool) {
+    let recorded: usize = study.chunks.iter().map(|c| c.tokens).sum();
+    println!(
+        "catalog {} B over {} layers x {} experts",
         study.catalog.total_bytes(),
         study.catalog.layers(),
         study.catalog.experts()
@@ -432,7 +497,7 @@ fn qwen4_replay_study() {
     let mut jobs = Vec::new();
     let mut seen: Vec<(u64, u32, &str)> = Vec::new();
     let mut names = Vec::new();
-    for budget in budgets(&study.catalog) {
+    for budget in budgets {
         let plan = plan(&budget, &study.catalog);
         if let Some((_, _, same)) = seen.iter().find(|(c, r, _)| (*c, *r) == (plan.expert_cache_bytes, budget.rows)) {
             println!("{}: the cache and the shape of {same}, not replayed again", budget.name);
@@ -460,7 +525,7 @@ fn qwen4_replay_study() {
             }
         }
     }
-    println!("{} runs, each swaps off and on", jobs.len());
+    println!("{} runs, each swaps off{}", jobs.len(), if swaps { " and on" } else { " (on: the same run)" });
     let next = std::sync::atomic::AtomicUsize::new(0);
     let runs = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -468,8 +533,12 @@ fn qwen4_replay_study() {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((budget, protocol_name, protocol, lanes, cache_bytes, lru_asked, split)) = jobs.get(i) else { break };
-                let off = replay(&study, &mut model(&study, split, Levers::SERVED), *lanes, *protocol, None);
-                let on = replay(&study, &mut model(&study, split, Levers::SERVED), *lanes, *protocol, Some(SwapRule::STUDY));
+                let off = replay(study, &mut model(study, split, Levers::SERVED), *lanes, *protocol, None);
+                let on = if swaps {
+                    replay(study, &mut model(study, split, Levers::SERVED), *lanes, *protocol, Some(SwapRule::STUDY))
+                } else {
+                    off
+                };
                 let r = Run {
                     budget: *budget,
                     protocol: *protocol_name,
@@ -525,6 +594,9 @@ fn qwen4_replay_study() {
                 );
             }
         }
+    }
+    if !swaps {
+        return;
     }
     println!("\n== swaps against the calibration-fixed part (on / off: demand, copies; write-back per token, swaps of the rule's cap)");
     for r in runs.iter().filter(|r| r.split.fixed_bytes() > 0) {
