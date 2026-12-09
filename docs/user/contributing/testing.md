@@ -388,8 +388,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   below compute capability 9.0 does not take. Unset, or `1`, the card takes
   its own routes. A 27B load's FP8 products follow it too; its other routes
   of the set keep switches of their own (`IGNIS_HQ_DECODE_ATTENTION`,
-  `IGNIS_PREFILL_SWIGLU`). Read at each load (`ignis_kernel_fp8_linear_test`);
-  any other value refuses the load, naming the variable.
+  `IGNIS_PREFILL_SWIGLU`). Read at each load (`ignis_kernel_fp8_linear_test`,
+  and `ignis_kernel_flash_next_hc_test` for the mix's products and the MoE
+  decode clusters); any other value refuses the load, naming the variable.
 - `IGNIS_ROUTING_TRACE=<dir>` records the routing of every plain decode round
   of a Qwen4-35B-A3B or Flash-Next load, the input the expert cache's replay
   studies are made of: each lane's selected experts at every MoE layer and

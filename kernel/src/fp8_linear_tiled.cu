@@ -168,7 +168,8 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
   }
 }
 
-// Per device: 0 not prepared, 1 the image is here, 2 it is not.
+// Per device: 0 not prepared, 1 the image is here, 2 it is not, or the last prepare ran under
+// IGNIS_SM120A_ROUTES=0, which keeps the portable route.
 std::atomic<int> g_state[kMaxDevices];
 std::atomic<uint64_t> g_launches{0};
 

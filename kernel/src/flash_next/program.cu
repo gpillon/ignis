@@ -1273,6 +1273,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = std::string("ignis_moe_prepare: ") + ignis_moe_last_error();
     return -1;
   }
+  // After ignis_moe_prepare, which refused an IGNIS_SM120A_ROUTES other than `0` or `1`: the mix's
+  // prepare reads the switch again and takes any other value as `0`, refusing nothing (hc_prefill.cu).
   fn_hc_prepare();
   // GitHub #880: so does the W8A8 GEMM a chunk's FP8 activations run on, whose image only a card of
   // compute capability 12.0 holds.

@@ -32,7 +32,8 @@ std::atomic<int> g_nvfp4_grid[kMoeMaxDevices];    // 0: the device runs no NVFP4
 int32_t prepare(int device) {
   int grid = 0, staged_grid = 0;
   if (prepare_router() != 0 || prepare_prefill() != 0 || prepare_decode(&grid) != 0) return -1;
-  // GitHub #862: IGNIS_SM120A_ROUTES=0 prepares neither kernel below, as a card without their image.
+  // GitHub #862: IGNIS_SM120A_ROUTES=0 prepares neither the staged kernel nor the decode clusters
+  // below, as a card without their image; the NVFP4 decode kernel after them stays prepared.
   bool routes = true;
   try {
     routes = ignis::sm120a_routes();
