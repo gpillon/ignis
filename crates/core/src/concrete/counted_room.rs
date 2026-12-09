@@ -112,7 +112,7 @@ impl ConcreteScheduler {
             .sum()
     }
 
-    /// [`Compute::disk_fits`] for a file holding a blob of `bytes` beside
+    /// [`crate::scheduler::Compute::disk_fits`] for a file holding a blob of `bytes` beside
     /// `beside` file bytes counted for other files (GitHub #920). A file is
     /// whole alignment units, its header page one of them, so those bytes
     /// added to the blob add exactly as much to its file.
