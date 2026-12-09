@@ -1785,7 +1785,7 @@ fn a_write_for_retained_state_gives_way_to_the_demotion_that_makes_a_move_into_k
     assert!(run.evicted(a), "A moved into KV-RAM for I");
     assert!(compute.disk_files().contains_key(&DiskBlob::Live(m)), "once M's file committed");
     assert_eq!(compute.disk_spills().len(), 2, "and nothing else was written");
-    assert!(run.advances - arrived < 2 * WRITE as usize, "I entered a write after it arrived");
+    assert!(run.advances - arrived < 2 * WRITE as usize, "I waited for one write, not two");
     assert!(run.sched.host().is_moving(), "while X's withdrawal still drains");
     assert_eq!(run.sched.host().used_bytes(), compute.host_arena_used(), "X and A are in KV-RAM");
     run.to_idle();
