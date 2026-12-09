@@ -42,6 +42,11 @@ pub const DISK_HEADER_BYTES: u64 = 4096;
 /// multiple `ignis_artifact::DIRECT_IO_ALIGNMENT` names.
 pub const DISK_IO_ALIGNMENT: u64 = 4096;
 
+// A file is whole alignment units, its header page one of them, so bytes
+// counted beside a blob in whole files add exactly as much to its file
+// (GitHub #920).
+const _: () = assert!(DISK_HEADER_BYTES % DISK_IO_ALIGNMENT == 0);
+
 /// The volume bytes a file holding a blob of `blob_bytes` takes: the header
 /// page, then the blob, its last window padded to the alignment.
 pub fn disk_file_bytes(blob_bytes: u64) -> u64 {
@@ -118,6 +123,23 @@ impl DiskTier {
     ) -> Option<Vec<RetainedBlob>> {
         self.held
             .plan_retained_room(bytes.checked_add(self.landing_bytes())?, owner, used_at, now)
+    }
+
+    /// [`Self::plan_retained_room`] as it would read once the spill of
+    /// `leaving` were abandoned and its charge lifted (GitHub #922): a write
+    /// for retained state that gives way to the demotion of other retained
+    /// state for a live move's room in KV-RAM.
+    pub fn plan_retained_room_without(
+        &self,
+        bytes: u64,
+        leaving: DiskBlob,
+        owner: RequestClass,
+        used_at: Instant,
+        now: Instant,
+    ) -> Option<Vec<RetainedBlob>> {
+        let lifted: u64 = self.landing.iter().filter(|&&(b, _)| b == leaving).map(|&(_, bytes)| bytes).sum();
+        self.held
+            .plan_retained_room(bytes.checked_add(self.landing_bytes() - lifted)?, owner, used_at, now)
     }
 
     /// A spill of `blob` started: its file's `bytes` are charged now.

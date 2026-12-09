@@ -64,18 +64,33 @@ and on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   take, is written first; that checkpoint stays in KV-RAM.
   One moving into KV-RAM waits for the space the
   checkpoint's file frees when that space is what it needs. From 0.12.0,
-  when the checkpoint's file would not free enough and sending the next
-  live sequence's state from KV-RAM to the disk would make the room with the
-  checkpoint staying, that write goes first, once the disk is known to take
-  that state, and the checkpoint stays in KV-RAM, so the move waits for one
-  file, not two.
+  when the checkpoint's file would not free enough and the next state KV-RAM
+  gives up, a live sequence's or retained state, would make the room by
+  leaving with the checkpoint staying, that state goes first and the
+  checkpoint stays in KV-RAM, so the move waits for one file at most, not
+  two: a live sequence's state once the disk is known to take it, retained
+  state to the disk where the disk takes it, and dropped where the disk ranks
+  it below its lowest file, as it always is. When the room needs both the
+  checkpoint's file and that state's departure, the move waits for both.
 - From 0.12.0 a live sequence the volume would turn away at its margin, as
   the volume stands when a request needs its room, gives nothing up: the
   request waits with the retained state where it was, and the refusal is
-  counted and logged once, as a refused write is. The volume is read before
-  the request gives retained state up: when giving it up starts a file for
-  other retained state that leaves the volume too full for the live
-  sequence, what was given up for the request is lost, and the refusal is
-  told a moment later.
+  counted and logged once, as a refused write is. Two live sequences that
+  have to go to the disk for the same request are read together, so a pair
+  whose files the volume takes one at a time and not both gives nothing up
+  either. Once the request's room can be made, the room counted for those
+  moves, on the disk and in KV-RAM, is held for that step (the counted room),
+  so the retained state given up for the request cannot take it: a prompt
+  checkpoint KV-RAM would write to the disk into it is dropped instead, or,
+  written ahead, waits for a later step, and neither is logged as a refused
+  write; retained state the device gives up moves into KV-RAM only beside
+  the room of a sequence moving there, on a load without KV-disk too, and is
+  dropped where that leaves it none. So under pressure more retained state is dropped
+  instead of moving down a tier, and when the counted move then fails to
+  start (a copy or a file that fails), what was given up for it is lost.
+  The room is held for one step, and in KV-RAM as a number of bytes rather
+  than a place, so the second of two live sequences bound for the disk, or
+  one moving into a fragmented KV-RAM, can still wait
+  ([how the room is counted](../../design/kv-tiers-and-live-moves.md#a-need-for-pages)).
 - With metrics on (the default) the tier is `tier="disk"` on the retained-state series and
   `ignis_kv_disk_*` (bytes, spills, failures); the Monitor shows a Disk row.

@@ -814,7 +814,11 @@ fn a_move_into_kv_ram_waits_for_a_restore_out_of_it_and_counts_for_no_admission_
     // the checkpoint fall short, and A's move would only wait for the room
     // M's blob gives back, so the checkpoint stays while M lands. Then it
     // goes first, and M, the youngest Agent again, moves for I. Before #765
-    // the checkpoint went in I's first advance, for a move that waited.
+    // the checkpoint went in I's first advance, for a move that waited. M's
+    // move counts the byte its blob gave back, so the checkpoint is given up
+    // rather than moved into it, and M's move starts in the advance M landed
+    // in. Before #921 the checkpoint took that byte, and M's move waited for
+    // its file.
     let compute = Arc::new(MockCompute::with_host_arena(1).with_windowed_kv_ram(MOVE).with_disk(FakeDisk::with_room(1 << 30)));
     let config = SchedulerConfig { host_capacity_bytes: 1, kv_disk_capacity_bytes: 1 << 20, ..reuse_pool() };
     let mut run = Run::new(config, compute.clone());
@@ -834,7 +838,7 @@ fn a_move_into_kv_ram_waits_for_a_restore_out_of_it_and_counts_for_no_admission_
     let i = run.submit(live(500, 636), RequestClass::Interactive); // 40 pages
     let arrived = run.advances;
     run.step();
-    while run.sched.in_transfer(m) {
+    while !run.restored(m) {
         assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits while M lands");
         assert_eq!(run.sched.retained_tail_pages(), 1, "and the checkpoint stays on the device");
         run.step();
@@ -843,6 +847,7 @@ fn a_move_into_kv_ram_waits_for_a_restore_out_of_it_and_counts_for_no_admission_
     assert!(landed > Some(arrived), "M landed after I arrived");
     let given_up = run.events.iter().find(|(at, e)| *at >= arrived && retained_state_given_up(e)).map(|(at, _)| *at);
     assert_eq!(given_up, landed, "the checkpoint went in the advance M landed in, not before");
+    assert!(run.sched.in_transfer(m), "and M's move for I started in it");
     run.until(|run| run.state(i) == Some(RequestState::Running));
     let moved_again = run.events.iter().any(|(at, e)| {
         Some(*at) > landed && matches!(e, SchedEvent::Evicted { request, .. } if *request == m)

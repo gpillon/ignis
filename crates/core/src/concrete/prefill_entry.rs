@@ -274,14 +274,20 @@ impl ConcreteScheduler {
                 // GitHub #766: a move the volume turns away at its margin,
                 // where it alone stops the room, is told here, once per
                 // entry into the refusing state, as its write would have
-                // told it (spec vram-budget/03 AC 14).
+                // told it (spec vram-budget/03 AC 14). GitHub #920: where
+                // the room can be made, the disk room counted for its moves
+                // is held to the end of the advance, so the retained state
+                // given up below starts no write into it. GitHub #921: and
+                // so are the KV-RAM bytes of a move into KV-RAM, until the
+                // move takes them, so that retained state takes KV-RAM room
+                // only beside them.
                 match self.room_can_be_made(i, &needed) {
-                    CanMove::Yes => {}
-                    CanMove::VolumeRefuses(bytes) => {
+                    (CanMove::Yes, counted) => self.hold_counted_room(i, counted),
+                    (CanMove::VolumeRefuses(bytes), _) => {
                         self.refuse_disk_write(bytes, events);
                         break;
                     }
-                    CanMove::No => break,
+                    (CanMove::No, _) => break,
                 }
                 // GitHub #789: where the bets alone make the room,
                 // `make_room` gives them up in ADR 0045's order, a KV-disk
