@@ -341,8 +341,19 @@ never fewer slots per K class than the widest decode step's. **Rebalancing**
 and **lending** act on it alone. _Avoid_: "dynamic part".
 
 **Fixed part (expert cache)**:
-The **pinned hot set**, as the **expert cache**'s split names it beside the
-**LRU** (ADR 0055).
+The part of an offloaded load's **expert cache** beside its **LRU**: the
+calibration-hottest whole experts held in their slots for the load's whole
+life, with no copy in host RAM (ADR 0055). One field sizes it: its own bytes
+(`--vram-pinned-expert-bytes`; 2 GiB of Flash-Next's under the `rtx5090`
+profile), or the **LRU**'s, the fixed part taking the rest
+(`--vram-expert-lru-bytes`, Qwen4-35B-A3B's profiles). Each projection is a
+**pinned expert**: a slot past its K class's LRU slots, a hit whenever
+selected, never evicted or copied, and no copy in the **expert pool**, which
+is smaller by their bytes. _Avoid_: "static part", and "pinned" alone, for it
+or for the slots a step selects: the expert pool is pinned (page-locked) host
+memory, and a step **holds** its slots only until it ends (the kernel's
+`s_held`, the policy model's `held`), as a request holds a **media
+embedding**, where a pinned expert is never released.
 
 **Expert cache floor**:
 The smallest **expert cache** an offloaded load starts with (ADR 0045), each
@@ -425,20 +436,8 @@ hold; with nothing lent it does nothing. A failed hand-back leaves the ring
 lent, and the next prefill hands back again. _Avoid_: "reclaim".
 
 **Pinned hot set**:
-The **fixed part** of an offloaded load's **expert cache**: the
-calibration-hottest whole experts held in their slots for the load's whole
-life, with no copy in host RAM (ADR 0055). One field sizes it: its own bytes
-(`--vram-pinned-expert-bytes`; 2 GiB of Flash-Next's under the `rtx5090`
-profile), or the **LRU**'s, the fixed part taking the rest
-(`--vram-expert-lru-bytes`, Qwen4-35B-A3B's profiles). Each projection is a
-**pinned expert**: a slot past its K class's LRU slots, a hit whenever
-selected, never evicted or copied, and no copy in the **expert pool**, which
-is smaller by their bytes. _Avoid_: "static part".
-Also _avoid_ "pinned" alone for it: the expert pool is pinned (page-locked) host
-memory. Nor "pinned" for the slots a step selects: a step **holds** them only
-until it ends (the kernel's `s_held`, the policy model's `held`), held in the
-sense a request holds a **media embedding** — in use until released — where a
-pinned expert is never released.
+The **fixed part** of an offloaded load's **expert cache**, under the name its
+field, `--vram-pinned-expert-bytes`, gives it.
 
 **Router lookahead**:
 The next layer's router applied to this layer's MoE input to prefetch its

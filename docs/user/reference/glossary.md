@@ -151,6 +151,12 @@ for the load; their split among the pools follows the decode traffic
 (rebalancing). See [models and artifacts](../concepts/models-and-artifacts.md),
 [the VRAM plan](../concepts/vram-plan.md) and [host RAM](../configuration/host-ram.md).
 
+**Expert cache floor.** The smallest expert cache an expert model's load starts
+with when its experts stream, each model's own unless
+`--vram-expert-cache-floor-bytes` names another: below it the start is refused,
+naming the bytes missing, unless `--vram-allow-expert-cache-below-floor`. See
+[the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool).
+
 **Expert pool.** The host RAM an expert model holds its experts in when the card
 cannot hold them all: every expert outside the expert cache's fixed part, the
 copies the LRU reads its misses from. See [host RAM](../configuration/host-ram.md).
@@ -186,6 +192,10 @@ samples, and Flash-Next's and Qwen4-35B-A3B's drafters always do: the drafter pr
 best draft and the round takes it with the model's probability of it. On the 27B
 `--spec-draft-rule fixed` selects it. See
 [speculative decoding](../concepts/speculative-decoding.md#acceptance-under-sampling).
+
+**Fixed part.** The part of an expert cache whose experts never move, kept for
+the life of the load with no copy in RAM: the *pinned hot set*. See
+[host RAM](../configuration/host-ram.md).
 
 **Flash-Next.** Qwen3.8-Flash-Next, the 125B mixture-of-experts model with 6B
 active parameters. See [models and artifacts](../concepts/models-and-artifacts.md).
@@ -406,6 +416,11 @@ shape* otherwise. The *shape policy* turns a round's asks into each request's
 shape. See
 [speculative decoding](../concepts/speculative-decoding.md#past-seven-drafts-two-round-shapes).
 
+**Shortfall.** On an expert model, the bytes by which every expert and one full
+sequence at the context given pass the VRAM budget: what the *context priority*
+splits between the context and the experts. See
+[the VRAM plan](../concepts/vram-plan.md#context-or-experts).
+
 **Scope.** A model family's own section of a field: `qwen38` for the 27B,
 `qwen38flashnext` for Flash-Next. A value in a scope wins over the general one
 for that family. See [configuration](../configuration/index.md).
@@ -430,8 +445,8 @@ can yield several tokens. See
 
 **Staging ring.** The VRAM plan's `prefill_staging` line on Flash-Next when the
 experts stream from RAM: two layers of the experts outside the cache's fixed
-part, which a prefill's misses pass through and an image encode also uses. It is lent to the expert
-cache between prefills (lending). See
+part, which a prefill's misses pass through and an image encode also uses.
+It is lent to the expert cache between prefills (lending). See
 [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
 
 **Switch.** Replacing the loaded model with another, as a full reload, without
