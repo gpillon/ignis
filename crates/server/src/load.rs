@@ -829,6 +829,8 @@ fn cuda_scheduler_for(
         max_context_configured = config.max_context,
         context_priority = expert_context.as_ref().map(|context| context.priority),
         experts_offloaded_bytes = expert_context.as_ref().map(|context| context.experts_offloaded_bytes),
+        // GitHub #858: the prefill staging ring the load reserved.
+        prefill_staging_bytes = expert_context.as_ref().map(|context| context.staging_ring_bytes),
         // GitHub #336: the 27B's are a load setting too.
         decode_lanes = shape.decode_lanes_for(family),
         kv_format = shape.kv_format.as_str(),

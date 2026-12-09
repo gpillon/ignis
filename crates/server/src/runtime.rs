@@ -577,16 +577,18 @@ impl EngineShape {
 
     /// Whether an expert model's load may lower this shape's context to pay
     /// its share of the shortfall (#843, #861): only a context the profile or the
-    /// hardcoded default gave, beside a KV pool nobody named (no profile
-    /// names one), so a context the operator set, or a pool they sized, is
-    /// planned as it always was.
+    /// hardcoded default gave, beside a KV pool nobody named, so a context the
+    /// operator set, or a pool they or the profile sized, is planned as it
+    /// always was. `rtx-12gb` sizes Qwen4-35B-A3B's pool in tokens, where a
+    /// shorter context would free nothing.
     pub fn experts_adapt_context(&self) -> bool {
         self.adaptable.max_context && self.kv_pool.is_none()
     }
 
     /// The settings beside which this shape's `vram.context_priority` is
-    /// ignored (#861): a context the operator named, a KV pool they sized,
-    /// or both ([`crate::adaptation::ExpertContext::priority_ignored`]).
+    /// ignored (#861): a context the operator named, a KV pool they or the
+    /// profile sized (`rtx-12gb`'s on Qwen4-35B-A3B), or both
+    /// ([`crate::adaptation::ExpertContext::priority_ignored`]).
     pub fn context_priority_ignored(&self) -> Option<&'static str> {
         crate::adaptation::ExpertContext::priority_ignored(self.context_priority, !self.adaptable.max_context, self.kv_pool.is_some())
     }
@@ -2282,6 +2284,7 @@ pub(crate) fn flash_next_load(
         experts_offloaded_bytes: cat.total_bytes().saturating_sub(vram.expert_cache_bytes),
         adapted,
         expert_split: ExpertSplitLine::default(),
+        staging_ring_bytes: vram.staging_ring_bytes,
     };
     let lines = vram.lines;
     // GitHub #815: what the drafter takes, for the start to say: its weights,
@@ -4268,6 +4271,7 @@ mod tests {
             experts_offloaded_bytes: 3 << 30,
             adapted: Vec::new(),
             expert_split: ExpertSplitLine::default(),
+            staging_ring_bytes: 0,
         };
         let field = event_of_context(ModelFamily::Qwen4_35bA3b, &plan, &context);
         assert_eq!((field("context_priority_ignored"), field("adapted")), ("model.max_context".into(), "".into()));

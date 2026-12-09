@@ -120,7 +120,8 @@ async fn get_shows_the_visible_fields_and_never_the_key() {
 /// #861: an expert model's load names, beside the groups, what it made of
 /// its context: configured and kept, the priority and what it was ignored
 /// beside, the step it took, the experts left off the card; #857: and the
-/// expert cache's split, its fixed part, its LRU and the expert pool. No other load
+/// expert cache's split, its fixed part, its LRU and the expert pool; #858:
+/// and the staging ring the load reserved. No other load
 /// carries the key, the YAML answer (a config file) never does, and a
 /// `PATCH` naming it is refused as no group.
 #[tokio::test]
@@ -147,6 +148,7 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
             lru_bytes: 8_600_000_000,
             expert_pool_bytes: 11_130_058_240,
         },
+        staging_ring_bytes: 25_427_968,
     };
     server.update_active(|model| model.expert_context = Some(context));
     let (status, document) = send(&app, Method::GET, "/v1/config", None).await;
@@ -164,6 +166,7 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
             "expert_fixed_bytes": 1_000_000_000u64,
             "expert_lru_planned_bytes": 8_600_000_000u64,
             "expert_pool_bytes": 11_130_058_240u64,
+            "prefill_staging_bytes": 25_427_968u64,
         }),
         "{document}"
     );

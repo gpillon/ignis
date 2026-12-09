@@ -422,7 +422,7 @@ measured it.
 | Decode lanes | 1 | 4 |
 | Prefill chunk | 512, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 4,096, the solo width pinned to it |
 | VRAM headroom | 512 MiB | 512 MiB |
-| KV pool | the plan's | 262,656 tokens: one full sequence and a page a host slot |
+| KV pool | the plan's | 262,656 tokens: one full sequence and a page a host slot; a pool the profile sizes, so `--vram-context-priority` does nothing here |
 | Expert cache | | all of it the LRU, its experts in pinned host RAM |
 
 Why each:

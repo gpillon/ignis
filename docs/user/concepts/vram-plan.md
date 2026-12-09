@@ -211,15 +211,17 @@ profiles give Qwen4-35B-A3B 0, so its experts stay on the card, and
 Flash-Next 100, so its context stays as the profile names it
 ([profiles](profiles.md)).
 
-A context you set (`--model-max-context`) or a KV pool you size
-(`--vram-kv-pool-bytes`) is never lowered: beside either the priority is
-ignored, and the start says which in `context_priority_ignored`. The start's
-`ignis.runtime.flash_next_plan` line names the context configured
+A context you set (`--model-max-context`) or a KV pool you or the profile
+size (`--vram-kv-pool-bytes`) is never lowered: beside either the priority is
+ignored, and the start says which in `context_priority_ignored`. `rtx-12gb`
+sizes Qwen4-35B-A3B's pool in tokens, so there the priority does nothing. The
+start's `ignis.runtime.flash_next_plan` line names the context configured
 (`max_context_configured`) and the one kept (`max_context`), the priority
 (`context_priority`), the step taken (`adapted`) and the experts' bytes left
 in host memory (`experts_offloaded_bytes`); `ignis.model.loaded` names the
-context configured, the priority and those bytes beside the context the load
-runs, and `GET /v1/config` the same as the plan line in its `plan`
+context configured, the priority, those bytes and the prefill staging ring the
+load reserved (`prefill_staging_bytes`) beside the context the load runs, and
+`GET /v1/config` the same as the plan line in its `plan`
 ([the API](../api/index.md)).
 
 State kept from a load at another context is resumed or refused by name,
