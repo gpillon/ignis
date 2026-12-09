@@ -2109,3 +2109,74 @@ fn mock_beside_a_device_checkpoint(kv_ram: u64) -> MockCompute {
     let disk = FakeDisk { room_bytes: 1 << 30, window_bytes: u64::MAX, advances_per_window: WRITE };
     MockCompute::with_sections(SECTIONS).with_disk(disk).with_arena(kv_ram)
 }
+
+#[test]
+fn a_checkpoint_the_first_victim_pass_gives_up_takes_no_kv_ram_room_a_move_counted_on() {
+    // KV-RAM holds 150 bytes and nothing yet. A, an Agent, decodes on 30
+    // pages, and P, an Interactive turn, left its checkpoint on the device, 5
+    // pages and 67 bytes. I, Interactive, needs 63: P's checkpoint and A's
+    // move cover it, and A's snapshot, about 110 bytes, fits KV-RAM now,
+    // though not beside P's checkpoint. The admission counts A's move into
+    // KV-RAM and gives P's checkpoint up first, which moves into KV-RAM only
+    // beside the bytes A's move counted on: they leave it no room, so it is
+    // given up, A moves, and I enters in the advance it arrives, nothing
+    // written. Before #921 the checkpoint spilled into that room, A's move
+    // found KV-RAM short and sent it on to the disk, and I waited for its
+    // file.
+    let compute = Arc::new(mock_beside_a_device_checkpoint(150));
+    let (mut run, _, a, p) = kv_ram_beside_a_device_checkpoint(&compute, 150, false, turn_from(3000, 4));
+    let (p_bytes, a_bytes) = (checkpoint_bytes(&run, p), live_snapshot_bytes(&run, a));
+    // A may decode a token more before its move is read.
+    assert!(a_bytes + 1 <= 150, "A's move fits KV-RAM now: A {a_bytes} B");
+    assert!(p_bytes + a_bytes > 150, "and not beside P's checkpoint: P {p_bytes} B");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    run.step();
+    let written = compute.disk_spills();
+    assert_eq!(run.state(i), Some(RequestState::Running), "I entered in the advance it arrived; written: {written:?}");
+    assert!(run.evicted(a), "A moved into KV-RAM for it");
+    assert!(written.is_empty(), "nothing was written");
+    assert_eq!(run.sched.host().retained_count(), 0, "P's checkpoint was given up: no room beside A");
+    run.to_idle();
+    for (r, max) in [(a, 476), (p, 4), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+#[test]
+fn a_push_the_bytes_a_move_counted_on_leave_no_room_for_gives_up_no_retained_state_in_kv_ram() {
+    // KV-RAM holds 200 bytes: Z's checkpoint, an Agent's, takes 67 of them. A,
+    // an Agent, decodes on 30 pages, and P, an Interactive turn of 150 prompt
+    // tokens, left its checkpoint on the device, 10 pages and 147 bytes. I,
+    // Interactive, needs 63: P's checkpoint and A's move cover it, and A's
+    // snapshot, about 110 bytes, fits KV-RAM beside Z now. P's checkpoint goes
+    // first. Its push would make its room by sending Z down, and the bytes
+    // A's move counted on leave it none, Z gone or not: it gives nothing up
+    // and is given up itself. A moves, I enters in the advance it arrives,
+    // and Z stays in KV-RAM, nothing written. Before #921 Z's write started
+    // for that push (ADR 0045: no cascade).
+    let compute = Arc::new(mock_beside_a_device_checkpoint(200));
+    let mut p_turn = input(tokens(3000, 150), Some(4)); // 10 pages
+    p_turn.opener_tokens = Some(146);
+    let (mut run, z, a, p) = kv_ram_beside_a_device_checkpoint(&compute, 200, true, p_turn);
+    let z = z.expect("Z's checkpoint is in KV-RAM");
+    let (z_bytes, p_bytes, a_bytes) = (checkpoint_bytes(&run, z), checkpoint_bytes(&run, p), live_snapshot_bytes(&run, a));
+    assert!(z_bytes + a_bytes + 1 <= 200, "A's move fits KV-RAM beside Z now: Z {z_bytes} B, A {a_bytes} B");
+    assert!(z_bytes + p_bytes > 200 && p_bytes <= 200, "P's push makes its room only with Z gone: P {p_bytes} B");
+    assert!(a_bytes + p_bytes > 200, "and not beside the bytes A's move counts on, Z gone or not");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    run.step();
+    assert_eq!(run.state(i), Some(RequestState::Running), "I entered in the advance it arrived");
+    assert!(run.evicted(a), "A moved into KV-RAM for it");
+    let written = compute.disk_spills();
+    assert!(written.is_empty(), "nothing was sent down for P's push: {written:?}");
+    assert!(checkpoint_in_kv_ram(&run, z), "Z stays in KV-RAM");
+    assert!(!checkpoint_in_kv_ram(&run, p), "and P's checkpoint was given up");
+    run.to_idle();
+    for (r, max) in [(z, 300), (a, 476), (p, 4), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
