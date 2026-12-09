@@ -8,13 +8,13 @@ An offloaded expert model's load (Flash-Next, or Qwen4-35B-A3B under a budget sh
 expert cache in two. The **fixed part**, the **pinned hot set**, is the calibration-hottest whole experts, held in
 their slots for the load's life with no copy in host RAM. The **LRU** is the rest: its experts move,
 each with its copy in the **expert pool**, the pinned host allocation, which holds every projection outside the fixed
-part. A projection that never leaves VRAM needs no host copy, so every byte fixed is a byte of RAM back.
+part. Every byte fixed is a byte of RAM back.
 
 One field decides the split, per model and card class: `vram.pinned_expert_bytes`, the fixed part's bytes (whole
 experts until they reach it), or `vram.expert_lru_bytes`, the LRU's (it keeps at least those, and the fixed part takes
-the rest, hottest whole experts first). Both written by the operator are refused; the one the operator writes beats
-the profile's other. Unset, the profile's value; with none, the whole cache is the LRU. The `rtx5090` profile fixes
-2 GiB of Flash-Next's ([measured](../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md), after the
+the rest, hottest whole experts first). Both written by the operator are refused; the operator's beats the profile's
+other. Unset, the profile's value; with none, the whole cache is the LRU. The `rtx5090` profile fixes 2 GiB of
+Flash-Next's ([measured](../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md), after the
 [study](../findings/2026-10-18-partial-exclusive-expert-pool.md): at most 1.1% of three-lane decode, greedy text
 unchanged). Qwen4-35B-A3B's profiles name the LRU's bytes, as its replayed routing chose them
 ([finding](../findings/2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md)).
@@ -43,6 +43,9 @@ unchanged). Qwen4-35B-A3B's profiles name the LRU's bytes, as its replayed routi
 - **Both fields honoured at once**: the cache's rest unused.
 - **Fix what the LRU never evicts.** Small (0.4-0.5 GB) and not known at load.
 - **A fully exclusive pool**, victims written back: about 18 GB back for 20-70% of a round on a PCIe Gen 3 link.
+- **Swaps** between the two parts:
+  [replayed](../findings/2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md), not
+  built (idea #915).
 
 ## Consequences
 
