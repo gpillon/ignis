@@ -104,8 +104,15 @@ of an expert's reads hit at 5.63 GB, 88.4% at 2.89 GB.
 - **The floor is 3.5 GiB** by the half-speed rule. It still refuses #855's 12 GB budget at 1,048,576 tokens (2.89 GB
   of cache, about 130 tokens a second by this curve); `--vram-allow-expert-cache-below-floor` starts it.
 
-## Not measured
+## For the owner, and not measured
 
+- **Re-sent agent prompts at 12 GB on 4 lanes** got their first token in 1.4-2.2 s, against 0.13 s at one lane and
+  0.15 s at 16 GB on 4 lanes, the largest difference in the 12 GB legs: three of the six resumed only a 16,384-19,520-
+  token prefix on the device, where one lane resumed their checkpoints of 101,238 tokens (from KV-disk), 24,797 and
+  46,919 (from KV-RAM); at 16 GB on 4 lanes the first of them also fell back to 19,520 and the other two resumed from
+  KV-disk. Four lanes stay the 12 GB default, since one answers a second request at once with 503. Not chased here;
+  the repro is L2's words: `--profile rtx-12gb --vram-budget-bytes 12884901888 --spec-decode-lanes 4
+  --vram-kv-pool-bytes 262656tok --vision-enabled true` under #811's command, drafting off.
 - **The classes' table** moves to rented Blackwell cards of 12 and 16 GB (the owner, 2026-12-09), trellis and NVFP4
   files at `vram.context_priority` 0, 50 and 100, in one finding with #864.
 - **The same tokens as a device-only load**, owed: #811's command on a build of this branch, each class against the
@@ -117,6 +124,3 @@ of an expert's reads hit at 5.63 GB, 88.4% at 2.89 GB.
   and `--drafting mtp:rows=5` with `--profile rtx-16gb --spec-decode-lanes 4 --model-max-context 524288
   --vision-enabled true`, the candidate `--vram-budget-bytes 17179869184`. About 10 minutes each.
 - **A real 12 or 16 GB card**, and any RTX 30 or RTX 40 card, has not loaded the model.
-- **Re-sent agent prompts at 12 GB on 4 lanes** got their first token in 1.4-2.2 s, against 0.13 s at one lane and
-  0.15 s at 16 GB on 4 lanes: three of the six resumed only a 16,384-19,520-token prefix on the device, where one lane
-  resumed their 24,797-46,919-token checkpoints from KV-RAM and 16 GB from KV-disk. Not chased here.

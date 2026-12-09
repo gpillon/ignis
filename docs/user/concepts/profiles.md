@@ -499,7 +499,11 @@ Why each:
     took 0.47 GB of the expert cache. `--qwen435ba3b-spec-backend mtp` turns it on.
   - **Four lanes.** At one, three of four requests sent at once were answered
     that every lane was in use; the three more lanes cost the expert cache
-    about 0.25 GB.
+    about 0.25 GB. They cost a recorded agent request sent again more: its
+    first token came in 1.4 s against 0.13 s at one lane, half of those
+    prompts resuming a shorter prefix than their own. One agent alone, never
+    sending two requests at once, gets that back with
+    `--qwen435ba3b-spec-decode-lanes 1`.
   - **One sequence of KV pool.** The offloaded default at four lanes is two
     sequences, 0.92 GB more, which the expert cache pays: it wrote code 15%
     slower and got an agent request's first token 15% later. The four lanes

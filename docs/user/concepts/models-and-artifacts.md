@@ -321,8 +321,8 @@ cards of the two classes measure it
 | 12 GB, `rtx-12gb` | 262,144 | 4, none | 6.5 GB, 54% of them | all 12.1 GB, pinned |
 
 What each class gives, on the RTX 5090 held to its memory: on 12 GB one
-request writes code at about 207 tokens a second, two thirds of the speed with
-every expert on the card, four at once 217 in all, and a 65,536-token prompt
+request writes code at about 207 tokens a second, four at once 217 in all, and
+a 65,536-token prompt
 gets its first token in 5.3 s; on 16 GB, drafting with the MTP head, one
 request writes code at about 377 tokens a second, four at once 366 in all, and
 the same prompt waits 5.4 s. On 12 GB, writing alone falls by about 27 tokens a
