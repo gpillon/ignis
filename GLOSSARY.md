@@ -1033,7 +1033,8 @@ nothing is set aside).
 The room an admission's count counted for the **live moves** it needs: on
 **KV-disk**, each file's room in the disk's budget and on its volume, summed;
 in **KV-RAM**, the bytes of the move the count found room for there as KV-RAM
-stands. It is held from the count to the end of that advance, the KV-RAM
+stands, or as a write for retained state giving way to the move makes it. It
+is held from the count to the end of that advance, the KV-RAM
 bytes until that move takes them: every other read of the disk's room in it
 reads the room as taken, so a write for retained state the admission's
 giving up would start does not take it, and the KV-RAM blob that write would

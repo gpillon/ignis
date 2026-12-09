@@ -82,7 +82,8 @@ and on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   live sequences it needs moved is held to the end of that step (the
   counted room): on the disk, the room for their files in the tier's budget
   and on the volume; in KV-RAM, the bytes of the one moving there when
-  KV-RAM has room for it as it stands, until it moves. A prompt
+  KV-RAM has room for it as it stands, or when the disk's write of a prompt
+  checkpoint gives way to make it, until it moves. A prompt
   checkpoint KV-RAM would write to the disk to make room for other retained
   state does not take the disk's. Where the write would make that room now
   the checkpoint is dropped instead, as one the disk ranks below its lowest

@@ -73,7 +73,9 @@ takes, those up to the first that covers it with the ones before it, is the
 **counted room** (`hold_counted_room`, `CountedRoom`), held to the end of the
 advance: their files in the disk's ledger and on its volume (GitHub #920), and
 the next victim's bytes in KV-RAM where the count found its room there as
-KV-RAM stands (`kv_ram_has_room`, GitHub #921), until that move takes them
+KV-RAM stands (`kv_ram_has_room`, GitHub #921) or as the write for retained
+state giving way to it makes it (`retained_write_gives_way`, GitHub #922),
+until that move takes them
 (`let_go_counted_kv_ram`). Every read of the disk's room in that advance reads
 its files as taken (`counted_room_beside`) but the entry's own moves':
 `make_room`'s recount after step 2, and a live write. So a write for other
@@ -96,8 +98,9 @@ or a file that fails, has cost the retained state given up in that advance.
 The hold lasts one advance: of two disk-bound victims the second moves in a
 later advance, one move at a time, and a write for retained state started in
 between can still take its volume. Only the next victim's KV-RAM room is
-counted, the one the count reads, and only where KV-RAM has it now: room the
-move waits for, or makes by giving retained state up, holds no bytes. And the
+counted, the one the count reads, and only where KV-RAM has it now or a write
+for retained state gives way to make it: other room the move waits for, or
+makes by giving retained state up, holds no bytes. And the
 KV-RAM bytes are bytes, not a span: a blob that fits beside them can still
 take the arena span the move needed (`host_blob_fits`), and the move can then
 still wait.

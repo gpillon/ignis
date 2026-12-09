@@ -951,7 +951,8 @@ pub struct ConcreteScheduler {
     /// whose count passed in this advance counted for its live moves, by
     /// that entry, in file bytes, each file's room in the ledger and on the
     /// volume, and (GitHub #921) the KV-RAM bytes of a move it found room
-    /// for in KV-RAM as it stands. Every read of the disk's room but that
+    /// for in KV-RAM as it stands, or as the write for retained state giving
+    /// way to it makes it (GitHub #922). Every read of the disk's room but that
     /// entry's own moves' reads it as taken, and so does every push of
     /// retained state into KV-RAM; it is let go at the top of the next
     /// advance, its KV-RAM bytes once the move takes them.
@@ -4006,7 +4007,8 @@ impl ConcreteScheduler {
     /// before it, covers the need, none where the bets alone do. The
     /// admission holds it as the counted room ([`Self::hold_counted_room`]).
     /// GitHub #921: with the KV-RAM bytes of the first of those victims,
-    /// where KV-RAM takes it as it stands.
+    /// where KV-RAM takes it as it stands or as the write for retained state
+    /// giving way to it makes its room.
     fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> (CanMove, CountedRoom) {
         let (victims, rooms, refused) = self.victims_moving(requester);
         let can_start = refused.map_or(victims.len(), |(at, _)| at);
@@ -4086,8 +4088,11 @@ impl ConcreteScheduler {
     /// count holds each file in turn, so the disk is read beside the files of
     /// the victims before, and beside the counted room of every other entry,
     /// an entry's own being its moves' room. GitHub #921: and the KV-RAM
-    /// bytes of the next victim's move where KV-RAM takes it as it stands,
-    /// the one move whose KV-RAM room the count reads.
+    /// bytes of the next victim's move, the one move whose KV-RAM room the
+    /// count reads, where KV-RAM takes it as it stands, or as the write for
+    /// retained state giving way to it makes its room (GitHub #922): a blob
+    /// the first-victim pass gives up would otherwise take the free bytes the
+    /// give-way's answer counted on.
     fn victims_moving(&self, requester: usize) -> (Vec<&Request>, Vec<CountedRoom>, Option<(usize, u64)>) {
         if self.moving_out() || self.moves_out_paused() {
             return (Vec::new(), Vec::new(), None);
@@ -4114,7 +4119,9 @@ impl ConcreteScheduler {
                 }
                 CanMove::No => break,
             };
-            let kv_ram = if next && self.kv_ram_has_room(bytes) { bytes } else { 0 };
+            let into_kv_ram =
+                next && (self.kv_ram_has_room(bytes) || self.retained_write_gives_way(bytes, beside).is_some());
+            let kv_ram = if into_kv_ram { bytes } else { 0 };
             let room = CountedRoom { disk: on_disk.map_or(0, disk_file_bytes), kv_ram };
             beside += room.disk;
             rooms.push(room);
@@ -7362,5 +7369,51 @@ mod tests {
         let tier = |publisher: RequestId| sched.checkpoints.entries().iter().find(|e| e.publisher == publisher).map(|e| e.tier);
         assert_eq!(tier(1), None, "turn 1's checkpoint was given up");
         assert_eq!(tier(0), Some(ReuseSource::KvRam), "and turn 0's blob stays in KV-RAM");
+    }
+
+    /// GitHub #921: the count holds the KV-RAM bytes of a move into KV-RAM
+    /// that the write for retained state gives way to (GitHub #922), as it
+    /// holds those of one KV-RAM has room for as it stands, beside the file
+    /// of the retained state whose departure makes that room. KV-RAM, 230
+    /// bytes, holds turns 0's and 1's checkpoints, 67 and 131, and is writing
+    /// turn 0's blob; A's snapshot fits once turn 1 has gone.
+    #[test]
+    fn the_count_holds_the_kv_ram_bytes_of_a_move_the_write_for_retained_state_gives_way_to() {
+        let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 1 };
+        let (mut sched, compute) = kv_ram_writing_turn_0(sections, 230, 1 << 30);
+        let live = |start: u32, max: u32| RequestInput {
+            decision: None,
+            model: "qwen3.8-27b".into(),
+            tokens: (start..start + 4).collect(),
+            params: DecodeParams { max_tokens: Some(max), ..DecodeParams::default() },
+            multimodal: None,
+            opener_tokens: None,
+            user_turn_tokens: None,
+            system_block_tokens: None,
+            reuse_boundaries: Vec::new(),
+            constrained: None,
+            forced_literal: None,
+            grammar: None,
+            warm_up: false,
+        };
+        let a = sched.submit(live(5000, 200), RequestClass::Agent).unwrap();
+        while compute.snapshot_size(a).unwrap() < 110 {
+            sched.advance();
+        }
+        let bytes = compute.snapshot_size(a).unwrap();
+        assert!(131 + bytes > 230 && 67 + bytes <= 230, "turn 0's commit would not make A's room, turn 1's departure would: {bytes} B");
+        let i = sched.submit(live(6000, 8), RequestClass::Interactive).unwrap();
+        let at = |id: RequestId| sched.requests.iter().position(|r| r.id == id).unwrap();
+        // The pages free and A's: only A's move makes the room.
+        let needed = AdmissionResources {
+            kv_pages: sched.capacity.kv_pages - sched.charged().kv_pages + sched.requests[at(a)].resources.kv_pages,
+            resident_slots: 1,
+            ..AdmissionResources::default()
+        };
+        assert_eq!(
+            sched.room_can_be_made(at(i), &needed),
+            (CanMove::Yes, CountedRoom { disk: disk_file_bytes(131), kv_ram: bytes }),
+            "A's move is counted with turn 1's file and A's bytes in KV-RAM"
+        );
     }
 }
