@@ -89,8 +89,13 @@ reads none of it. Every push of retained state into KV-RAM reads the KV-RAM
 bytes as taken: a checkpoint or prefix step 2 gives up takes KV-RAM room only
 beside them (`make_kv_ram_room_for_retained`), made out of the entries ranking
 below it as any push makes it, and where they leave it no room it is given up
-with nothing given up or sent down for it (ADR 0045). The move's own reads,
-the count's and `make_host_room_for_bytes`, read none of them. The cost: under
+with nothing given up or sent down for it (ADR 0045). Of a move the write for
+retained state gives way to, a push placed in the free bytes, giving nothing
+up, reads as taken only the bytes the retained state departing does not make,
+where that state is still KV-RAM's next victim and ranks below the push, so
+stays next (`counted_kv_ram_beside_departure`, GitHub #918); a push ranking
+below it would be the next victim itself, and reads them all. The move's own
+reads, the count's and `make_host_room_for_bytes`, read none of them. The cost: under
 pressure more retained state is given up instead of moving down a tier, among
 it a checkpoint that would have moved into KV-RAM while the move waited for
 its file, and a move that passes these tests and still does not start, a copy

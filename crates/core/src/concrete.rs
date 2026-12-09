@@ -669,11 +669,20 @@ struct RoomPlan {
 struct CountedRoom {
     disk: u64,
     kv_ram: u64,
+    /// The retained state whose departure makes the room of the move into
+    /// KV-RAM counted in `kv_ram`, where the write for retained state gives
+    /// way to it (GitHub #922): its bytes make part of that room, not the
+    /// free bytes alone (GitHub #918).
+    departing: Option<RetainedBlob>,
 }
 
 impl CountedRoom {
     fn add(self, other: Self) -> Self {
-        Self { disk: self.disk + other.disk, kv_ram: self.kv_ram + other.kv_ram }
+        Self {
+            disk: self.disk + other.disk,
+            kv_ram: self.kv_ram + other.kv_ram,
+            departing: self.departing.or(other.departing),
+        }
     }
 }
 
@@ -954,8 +963,10 @@ pub struct ConcreteScheduler {
     /// for in KV-RAM as it stands, or as the write for retained state giving
     /// way to it makes it (GitHub #922). Every read of the disk's room but that
     /// entry's own moves' reads it as taken, and so does every push of
-    /// retained state into KV-RAM; it is let go at the top of the next
-    /// advance, its KV-RAM bytes once the move takes them.
+    /// retained state into KV-RAM, but for the bytes a departure makes
+    /// (GitHub #918, [`Self::counted_kv_ram_beside_departure`]); it is let go
+    /// at the top of the next advance, its KV-RAM bytes once the move takes
+    /// them.
     counted_room: Vec<(RequestId, CountedRoom)>,
     /// The model thread's wall time in the last advance's transfer passes
     /// (GitHub #309): what pumping the moves cost it, apart from the link.
@@ -1808,7 +1819,11 @@ impl ConcreteScheduler {
     /// of the counted room ([`Self::hold_counted_room`]), so a blob the
     /// first-victim pass gives up takes none of the room a live move's count
     /// found in KV-RAM, and a push those bytes leave no room for gives
-    /// nothing up and does not happen.
+    /// nothing up and does not happen. GitHub #918: a push the free bytes
+    /// take, giving nothing up, needs beside it only the bytes of a move the
+    /// write for retained state gives way to that the departure making its
+    /// room does not make, where it ranks above the retained state departing
+    /// ([`Self::counted_kv_ram_beside_departure`]).
     fn make_kv_ram_room_for_retained(
         &mut self,
         bytes: u64,
@@ -1816,6 +1831,9 @@ impl ConcreteScheduler {
         used_at: Instant,
         events: &mut Vec<SchedEvent>,
     ) -> bool {
+        if self.kv_ram_room_stands(bytes, self.counted_kv_ram_beside_departure(owner, used_at)) {
+            return true;
+        }
         let now = self.now();
         let counted = self.counted_room_beside(None).kv_ram;
         let Some(order) = self.host.retained_room_order(bytes.saturating_add(counted), owner, used_at, now) else {
@@ -4122,7 +4140,13 @@ impl ConcreteScheduler {
             let into_kv_ram =
                 next && (self.kv_ram_has_room(bytes) || self.retained_write_gives_way(bytes, beside).is_some());
             let kv_ram = if into_kv_ram { bytes } else { 0 };
-            let room = CountedRoom { disk: on_disk.map_or(0, disk_file_bytes), kv_ram };
+            // GitHub #918: where the write gives way, the retained state whose
+            // departure makes the room.
+            let departing = match self.host.peek_for_live(self.now()) {
+                Some(KvRamVictim::Retained(entry)) if into_kv_ram && !self.kv_ram_has_room(bytes) => Some(entry.blob),
+                _ => None,
+            };
+            let room = CountedRoom { disk: on_disk.map_or(0, disk_file_bytes), kv_ram, departing };
             beside += room.disk;
             rooms.push(room);
             victims.push(victim);
@@ -4305,8 +4329,9 @@ impl ConcreteScheduler {
     /// start, and the move counted goes. GitHub #921: every push of retained
     /// state into KV-RAM reads its KV-RAM bytes as taken
     /// ([`Self::make_kv_ram_room_for_retained`]) until the move takes them
-    /// ([`Self::let_go_counted_kv_ram`]); the move's own reads, the count's
-    /// and its room's in KV-RAM, read none of them.
+    /// ([`Self::let_go_counted_kv_ram`]), but for the bytes a departure makes
+    /// (GitHub #918); the move's own reads, the count's and its room's in
+    /// KV-RAM, read none of them.
     fn hold_counted_room(&mut self, entry: usize, room: CountedRoom) {
         let owner = self.requests[entry].id;
         self.counted_room.retain(|&(counted_by, _)| counted_by != owner);
@@ -4321,7 +4346,7 @@ impl ConcreteScheduler {
     fn let_go_counted_kv_ram(&mut self, entry: usize) {
         let owner = self.requests[entry].id;
         if let Some(&(_, room)) = self.counted_room.iter().find(|&&(counted_by, _)| counted_by == owner) {
-            self.hold_counted_room(entry, CountedRoom { kv_ram: 0, ..room });
+            self.hold_counted_room(entry, CountedRoom { kv_ram: 0, departing: None, ..room });
         }
     }
 
@@ -4333,6 +4358,31 @@ impl ConcreteScheduler {
             .iter()
             .filter(|&&(counted_by, _)| Some(counted_by) != entry)
             .fold(CountedRoom::default(), |sum, &(_, room)| sum.add(room))
+    }
+
+    /// The KV-RAM bytes of the counted room a push of retained state,
+    /// captured by `owner` and last used at `used_at`, reads as taken where
+    /// the free bytes take it, giving nothing up (GitHub #918): of a move the
+    /// write for retained state gives way to, only those the departure making
+    /// its room does not make, where the retained state departing is still
+    /// KV-RAM's next victim and ranks below the push, so stays next once the
+    /// push is in; of any other move, all its bytes. A push ranking below it
+    /// would be the next victim, whose departure does not make the room.
+    fn counted_kv_ram_beside_departure(&self, owner: RequestClass, used_at: Instant) -> u64 {
+        let now = self.now();
+        let next = match self.host.peek_for_live(now) {
+            Some(KvRamVictim::Retained(entry)) if self.host.retained_ranks_below(entry.blob, owner, used_at, now) => {
+                Some(entry)
+            }
+            _ => None,
+        };
+        self.counted_room
+            .iter()
+            .map(|(_, room)| match &next {
+                Some(entry) if room.departing == Some(entry.blob) => room.kv_ram.saturating_sub(entry.bytes),
+                _ => room.kv_ram,
+            })
+            .sum()
     }
 
     /// What is charged now, against [`Self::capacity`]: the lanes dealt, the
@@ -7225,7 +7275,7 @@ mod tests {
         }
         assert_eq!(sched.host.retained_count(), 2, "KV-RAM is full");
         sched.room_standing = RoomStanding::Displacing;
-        sched.counted_room.push((9, CountedRoom { disk: disk_file_bytes(1), kv_ram: 0 }));
+        sched.counted_room.push((9, CountedRoom { disk: disk_file_bytes(1), kv_ram: 0, departing: None }));
         let mut events = Vec::new();
         sched.keep_room_standing(&mut events);
         assert!(compute.disk_spills().is_empty(), "the write ahead does not start into the counted room");
@@ -7371,16 +7421,13 @@ mod tests {
         assert_eq!(tier(0), Some(ReuseSource::KvRam), "and turn 0's blob stays in KV-RAM");
     }
 
-    /// GitHub #921: the count holds the KV-RAM bytes of a move into KV-RAM
-    /// that the write for retained state gives way to (GitHub #922), as it
-    /// holds those of one KV-RAM has room for as it stands, beside the file
-    /// of the retained state whose departure makes that room. KV-RAM, 230
-    /// bytes, holds turns 0's and 1's checkpoints, 67 and 131, and is writing
-    /// turn 0's blob; A's snapshot fits once turn 1 has gone. Those bytes are
-    /// more than KV-RAM has free, and a push of retained state they leave no
-    /// room for is given up, giving nothing up for them (ADR 0045).
-    #[test]
-    fn the_count_holds_the_kv_ram_bytes_of_a_move_the_write_for_retained_state_gives_way_to() {
+    /// GitHub #921's count on GitHub #922's load, KV-RAM of 230 bytes writing
+    /// turn 0's blob beside turn 1's: A, an Agent request decoding until its
+    /// snapshot is at least 110 bytes, whose room in KV-RAM turn 0's commit
+    /// would not make and turn 1's departure would, and I, an Interactive
+    /// request whose room only A's move makes. Returns I's place, A's
+    /// snapshot bytes and the need I's count reads.
+    fn a_moving_for_i() -> (ConcreteScheduler, Arc<MockCompute>, usize, u64, AdmissionResources) {
         let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 1 };
         let (mut sched, compute) = kv_ram_writing_turn_0(sections, 230, 1 << 30);
         let live = |start: u32, max: u32| RequestInput {
@@ -7412,17 +7459,36 @@ mod tests {
             resident_slots: 1,
             ..AdmissionResources::default()
         };
+        let i = at(i);
+        (sched, compute, i, bytes, needed)
+    }
+
+    /// GitHub #921: the count holds the KV-RAM bytes of a move into KV-RAM
+    /// that the write for retained state gives way to (GitHub #922), as it
+    /// holds those of one KV-RAM has room for as it stands, beside the file
+    /// of the retained state whose departure makes that room. KV-RAM, 230
+    /// bytes, holds turns 0's and 1's checkpoints, 67 and 131, and is writing
+    /// turn 0's blob; A's snapshot fits once turn 1 has gone. Those bytes are
+    /// more than KV-RAM has free, and a push of retained state ranking below
+    /// turn 1, so KV-RAM's next victim once in, whose departure would not
+    /// make A's room (GitHub #918), is given up, giving nothing up for them
+    /// (ADR 0045).
+    #[test]
+    fn the_count_holds_the_kv_ram_bytes_of_a_move_the_write_for_retained_state_gives_way_to() {
+        let (mut sched, compute, i, bytes, needed) = a_moving_for_i();
+        let turn_1 = sched.checkpoints.entries().iter().find(|e| e.publisher == 1).map(|e| RetainedBlob::Checkpoint(e.id));
+        let counted = CountedRoom { disk: disk_file_bytes(131), kv_ram: bytes, departing: turn_1 };
         assert_eq!(
-            sched.room_can_be_made(at(i), &needed),
-            (CanMove::Yes, CountedRoom { disk: disk_file_bytes(131), kv_ram: bytes }),
-            "A's move is counted with turn 1's file and A's bytes in KV-RAM"
+            sched.room_can_be_made(i, &needed),
+            (CanMove::Yes, counted),
+            "A's move is counted with turn 1's file, and A's bytes in KV-RAM that turn 1's departure makes"
         );
-        sched.hold_counted_room(at(i), CountedRoom { disk: disk_file_bytes(131), kv_ram: bytes });
+        sched.hold_counted_room(i, counted);
         let mut events = Vec::new();
-        let now = sched.now();
+        let older = sched.host.retained(turn_1.unwrap()).unwrap().used_at - Duration::from_millis(1);
         assert!(
-            !sched.make_kv_ram_room_for_retained(5, RequestClass::Interactive, now, &mut events),
-            "a push of 5 bytes, ranking above turns 0 and 1, is given up beside A's"
+            !sched.make_kv_ram_room_for_retained(5, RequestClass::Agent, older, &mut events),
+            "a push of 5 bytes, ranking below turn 1, is given up beside A's"
         );
         let in_kv_ram = |sched: &ConcreteScheduler, publisher: RequestId| {
             sched.checkpoints.entries().iter().any(|e| e.publisher == publisher && e.tier == ReuseSource::KvRam)
@@ -7430,5 +7496,39 @@ mod tests {
         assert!(in_kv_ram(&sched, 0) && in_kv_ram(&sched, 1), "with turns 0 and 1 still in KV-RAM");
         assert!(compute.disk_withdrawals().is_empty(), "turn 0's write carrying on");
         assert_eq!(compute.disk_spills().len(), 1, "and nothing else written");
+    }
+
+    /// GitHub #918: a move the write for retained state gives way to needs of
+    /// KV-RAM's free bytes only what the departure of the retained state
+    /// KV-RAM gives up next does not make. On the count test's load, a push
+    /// of 5 bytes ranking above turn 1 takes 5 of the 32 bytes free, giving
+    /// nothing up, and leaves turn 1 KV-RAM's next victim, whose departure
+    /// still makes A's room beside it.
+    #[test]
+    fn a_push_ranking_above_the_retained_state_whose_departure_makes_a_move_s_room_is_placed_in_the_free_bytes_beside_it() {
+        let (mut sched, compute, i, bytes, needed) = a_moving_for_i();
+        let (can, counted) = sched.room_can_be_made(i, &needed);
+        assert_eq!(can, CanMove::Yes, "A's move is counted");
+        sched.hold_counted_room(i, counted);
+        assert!(198 + 5 - 131 + bytes <= 230, "turn 1's departure makes A's room beside 5 more bytes: {bytes} B");
+        let mut events = Vec::new();
+        let now = sched.now();
+        assert!(
+            sched.make_kv_ram_room_for_retained(5, RequestClass::Interactive, now, &mut events),
+            "a push of 5 bytes ranking above turn 1 has its room in the bytes free"
+        );
+        let in_kv_ram = |sched: &ConcreteScheduler, publisher: RequestId| {
+            sched.checkpoints.entries().iter().any(|e| e.publisher == publisher && e.tier == ReuseSource::KvRam)
+        };
+        assert!(in_kv_ram(&sched, 0) && in_kv_ram(&sched, 1), "with turns 0 and 1 still in KV-RAM");
+        assert!(compute.disk_withdrawals().is_empty(), "turn 0's write carrying on");
+        assert_eq!(compute.disk_spills().len(), 1, "and nothing else written");
+        let pushed = RetainedKvRamEntry::new(RetainedBlob::Prefix(99), 99, RequestClass::Interactive, 5, now);
+        sched.host.capture_retained(pushed).unwrap();
+        assert_eq!(
+            sched.move_could_start(bytes, true, 0),
+            (CanMove::Yes, Some(131)),
+            "once the push is in, turn 1's departure still makes A's room, its file counted"
+        );
     }
 }

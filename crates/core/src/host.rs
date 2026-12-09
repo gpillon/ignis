@@ -726,6 +726,20 @@ impl HostTier {
         (free >= bytes).then_some(order)
     }
 
+    /// Whether retained entry `blob` ranks below a newcomer captured by
+    /// `owner` and last used at `used_at`, whatever the newcomer's own name,
+    /// so stays below it once it is in (GitHub #918): by class, probation and
+    /// use alone, the newcomer's order ([`Self::retained_room_order`]).
+    /// `false` for an entry not ranked here.
+    pub fn retained_ranks_below(&self, blob: RetainedBlob, owner: RequestClass, used_at: Instant, now: Instant) -> bool {
+        let Some(entry) = self.retained(blob) else {
+            return false;
+        };
+        let rank = self.retained_rank(entry, now);
+        let (class, tier) = self.rank_of(owner, Tier::Probation, used_at, now);
+        (rank.class, rank.tier, rank.used_at) < (class, tier, used_at)
+    }
+
     /// The bytes of KV-RAM's budget no entry holds.
     pub fn free_bytes(&self) -> u64 {
         self.capacity_bytes.saturating_sub(self.used_bytes)

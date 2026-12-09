@@ -90,7 +90,9 @@ and on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   file is; one written ahead stays in KV-RAM for a later step. Neither is
   logged as a refused write. Retained state the request gives up on the
   device moves into KV-RAM only beside the counted bytes, making its room
-  there as before; where they leave it none, it is dropped, and nothing
+  there as before, or, when other retained state's departure makes the
+  moving sequence's room, into the free bytes that departure leaves it, if
+  it ranks above that state; where they leave it none, it is dropped, and nothing
   already in KV-RAM is dropped or written to the disk for it. So under
   pressure more retained state is dropped instead of moving down a tier,
   among it a prompt checkpoint that would have moved into KV-RAM while the
