@@ -686,6 +686,18 @@ impl CountedRoom {
     }
 }
 
+/// The departure of KV-RAM's next victim that a write for retained state
+/// gives way to, making a move into KV-RAM its room (GitHub #766, #922).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GivesWay {
+    /// The bytes of the blob whose file the departure writes, a file that
+    /// belongs to the move, or `None` for retained state given up.
+    file: Option<u64>,
+    /// The retained state departing (GitHub #918), `None` for a live
+    /// snapshot's demotion.
+    departing: Option<RetainedBlob>,
+}
+
 /// Whether a victim moved, and how (spec vram-budget/03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moved {
@@ -4137,14 +4149,12 @@ impl ConcreteScheduler {
                 }
                 CanMove::No => break,
             };
-            let into_kv_ram =
-                next && (self.kv_ram_has_room(bytes) || self.retained_write_gives_way(bytes, beside).is_some());
-            let kv_ram = if into_kv_ram { bytes } else { 0 };
             // GitHub #918: where the write gives way, the retained state whose
             // departure makes the room.
-            let departing = match self.host.peek_for_live(self.now()) {
-                Some(KvRamVictim::Retained(entry)) if into_kv_ram && !self.kv_ram_has_room(bytes) => Some(entry.blob),
-                _ => None,
+            let (kv_ram, departing) = match next {
+                false => (0, None),
+                true if self.kv_ram_has_room(bytes) => (bytes, None),
+                true => self.retained_write_gives_way(bytes, beside).map_or((0, None), |gives| (bytes, gives.departing)),
             };
             let room = CountedRoom { disk: on_disk.map_or(0, disk_file_bytes), kv_ram, departing };
             beside += room.disk;
@@ -4193,7 +4203,7 @@ impl ConcreteScheduler {
         }
         if self.write_for_retained_state().is_some() {
             return match self.retained_write_gives_way(bytes, beside) {
-                Some(file) => (CanMove::Yes, file),
+                Some(gives) => (CanMove::Yes, gives.file),
                 None => (CanMove::No, None),
             };
         }
@@ -4226,11 +4236,10 @@ impl ConcreteScheduler {
     /// span to come back. A move whose room the commit makes waits for it,
     /// and so does one whose room needs the commit and the departure both:
     /// giving way there buys a departure that does not make the room, and the
-    /// blob would have to go after it. Where it gives way, returns the bytes
-    /// of the blob whose file the departure writes, a file that belongs to
-    /// the move, or `None` for retained state given up. GitHub #920: the disk
-    /// is read beside `beside` file bytes counted for other files.
-    fn retained_write_gives_way(&self, bytes: u64, beside: u64) -> Option<Option<u64>> {
+    /// blob would have to go after it. Where it gives way, returns the
+    /// departure it gives way to. GitHub #920: the disk is read beside
+    /// `beside` file bytes counted for other files.
+    fn retained_write_gives_way(&self, bytes: u64, beside: u64) -> Option<GivesWay> {
         let Some((_, Spill::Retained { room_for: RoomFor::Retained, bytes: leaving, .. })) = self.spilling else {
             return None;
         };
@@ -4242,11 +4251,12 @@ impl ConcreteScheduler {
         match self.host.peek_for_live(self.now()) {
             Some(KvRamVictim::Live(entry)) => {
                 (room_without(entry.bytes) && self.disk_takes_live(entry.bytes, beside) == CanMove::Yes)
-                    .then_some(Some(entry.bytes))
+                    .then_some(GivesWay { file: Some(entry.bytes), departing: None })
             }
-            Some(KvRamVictim::Retained(entry)) => {
-                room_without(entry.bytes).then(|| self.disk_takes_retained(&entry, beside).then_some(entry.bytes))
-            }
+            Some(KvRamVictim::Retained(entry)) => room_without(entry.bytes).then(|| GivesWay {
+                file: self.disk_takes_retained(&entry, beside).then_some(entry.bytes),
+                departing: Some(entry.blob),
+            }),
             None => None,
         }
     }
