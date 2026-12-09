@@ -26,6 +26,7 @@ Windows, as the runs were made (`cygpath`, `tasklist`, `netstat`, `taskkill`), w
 | `py/summarize.py`, `py/passes.py` | A leg's ms a token per arm and count, the spread between starts, and the expert counters of `/metrics` a token (stall, misses, prefetches issued and used, bytes moved, decode series), per start and per pass. |
 | `py/bykernel.py` | Device time a token by kernel name over traced starts, the warm-up's rounds left out. |
 | `py/budget.py` | #854: a traced arm's parts on the round's path against C's of the same count and start. |
+| `py/common.py` | What `bykernel.py` and `budget.py` share: a traced leg's device time a token by kernel name. |
 | `py/whatif.py` | #854: per layer the round's wait on the previous layer's prefetch copy, and what is left of it with no time in the lookahead's router, ranking and placement, or with the copy's bytes halved. |
 | `py/layers.py` | #860: per layer the branch's parts and gaps, and the what-ifs written before the change (the ranking at 1.5 us, the placement at 4 us, the resolve beside the copy, nothing ahead of the copy). |
 | `py/hidden.py` | #860: the time a resolve runs beside the previous layer's still-running prefetch copy. |

@@ -577,16 +577,18 @@ impl EngineShape {
 
     /// Whether an expert model's load may lower this shape's context to pay
     /// its share of the shortfall (#843, #861): only a context the profile or the
-    /// hardcoded default gave, beside a KV pool nobody named (no profile
-    /// names one), so a context the operator set, or a pool they sized, is
-    /// planned as it always was.
+    /// hardcoded default gave, beside a KV pool nobody named, so a context the
+    /// operator set, or a pool they or the profile sized, is planned as it
+    /// always was. `rtx-12gb` sizes Qwen4-35B-A3B's pool in tokens, where a
+    /// shorter context would free nothing.
     pub fn experts_adapt_context(&self) -> bool {
         self.adaptable.max_context && self.kv_pool.is_none()
     }
 
     /// The settings beside which this shape's `vram.context_priority` is
-    /// ignored (#861): a context the operator named, a KV pool they sized,
-    /// or both ([`crate::adaptation::ExpertContext::priority_ignored`]).
+    /// ignored (#861): a context the operator named, a KV pool they or the
+    /// profile sized (`rtx-12gb`'s on Qwen4-35B-A3B), or both
+    /// ([`crate::adaptation::ExpertContext::priority_ignored`]).
     pub fn context_priority_ignored(&self) -> Option<&'static str> {
         crate::adaptation::ExpertContext::priority_ignored(self.context_priority, !self.adaptable.max_context, self.kv_pool.is_some())
     }
@@ -600,7 +602,7 @@ impl EngineShape {
 
     /// The expert cache floor of an offloaded load of `family` (ADR 0045,
     /// GitHub #857): the operator's, or the family's -- 12 GiB on Flash-Next,
-    /// 4 GiB on Qwen4-35B-A3B.
+    /// 3.5 GiB on Qwen4-35B-A3B.
     pub fn expert_cache_floor_for(&self, family: ignis_core::compute::ModelFamily) -> u64 {
         self.expert_cache_floor_bytes.unwrap_or_else(|| ignis_core::residency::expert_cache_floor_bytes(family))
     }
@@ -2263,7 +2265,8 @@ pub(crate) fn flash_next_load(
     let vram = ignis_core::residency::settle_staging_ring_keeping_items(
         &vram,
         |expert_cache_bytes| {
-            let options = ignis_core::flash_next::EngineOptions { expert_cache_bytes, ..options.clone() };
+            let options =
+                ignis_core::flash_next::EngineOptions { expert_cache_bytes, planned_staging_ring_bytes: 0, ..options.clone() };
             residency_pools(&options, &cat, &traffic).ok().map(|pools| pools.cache.staging_ring_bytes)
         },
         |ring| {
@@ -2281,6 +2284,7 @@ pub(crate) fn flash_next_load(
         experts_offloaded_bytes: cat.total_bytes().saturating_sub(vram.expert_cache_bytes),
         adapted,
         expert_split: ExpertSplitLine::default(),
+        staging_ring_bytes: vram.staging_ring_bytes,
     };
     let lines = vram.lines;
     // GitHub #815: what the drafter takes, for the start to say: its weights,
@@ -2341,6 +2345,10 @@ pub(crate) fn flash_next_load(
     let speculation_text = flash_next_speculation_text(speculation, lanes);
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
+    // GitHub #858: the ring the plan names, which the load reserves where it
+    // is wider than the load's own -- the placed one the settle kept for an
+    // image item -- so the leaf's item bound reads the plan's ring.
+    options.planned_staging_ring_bytes = vram.staging_ring_bytes;
     // GitHub #329 item 12, #857: the load's pools and its fixed part, the
     // pinned hot set, from the call `build_residency` makes with these same
     // options, so the plan names the split and the host plan charges the
@@ -4263,6 +4271,7 @@ mod tests {
             experts_offloaded_bytes: 3 << 30,
             adapted: Vec::new(),
             expert_split: ExpertSplitLine::default(),
+            staging_ring_bytes: 0,
         };
         let field = event_of_context(ModelFamily::Qwen4_35bA3b, &plan, &context);
         assert_eq!((field("context_priority_ignored"), field("adapted")), ("model.max_context".into(), "".into()));

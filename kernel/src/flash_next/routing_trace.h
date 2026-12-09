@@ -5,10 +5,11 @@
 // replay (crates/core/tests/support/routing_record.rs reads it and cuts it into the converter's
 // trace layout). Per lane of a round and per layer: the router's top-k, and the lookahead's ranking
 // -- the next layer's router on this layer's MoE input, ranked as the prefetch ranks it (rank_lookahead,
-// kernel/src/residency.cu), its first `width` experts. The round's forward copies each layer's selection and lookahead logits into a
-// page-locked block (`ids`, `logits`); after the round's synchronize, round() ranks them and appends
-// the rows. Nothing here touches the card: a host test runs it on plain memory
-// (kernel/tests/test_flash_next_routing_trace.cpp, against fixtures/routing_trace/v1.rtr).
+// kernel/src/residency.cu), its first `width` experts. The round's forward copies each layer's
+// selection and lookahead logits into a page-locked block (`ids`, `logits`); after the round's
+// synchronize, round() ranks them and appends the rows. Nothing here touches the card: a host test
+// runs it on plain memory (kernel/tests/test_flash_next_routing_trace.cpp, against
+// fixtures/routing_trace/v1.rtr).
 //
 // The file, little-endian:
 //   header, 32 bytes: "IGRT", u32 version (1), u32 layers, u32 experts, u32 top_k, u32 width, u32 0,

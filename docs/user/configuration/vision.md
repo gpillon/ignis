@@ -92,9 +92,10 @@ What it costs:
   one's encode. On a card that holds every expert there is no ring, and the
   scratch alone bounds it. A larger fixed part makes the ring smaller, which
   lowers the bound only where the scratch alone does not hold the image, as
-  at a narrow chunk or a short context. A larger image is shrunk to the
-  bound, aspect kept, as `--vision-max-tokens` shrinks one, and refused
-  only when its aspect ratio cannot fit. The `ignis.runtime.flash_next_plan`
+  at a narrow chunk or a short context, and never to none where a ring of two
+  whole layers holds one: there the load keeps that ring. A larger image is
+  shrunk to the bound, aspect kept, as `--vision-max-tokens` shrinks one, and
+  refused only when its aspect ratio cannot fit. The `ignis.runtime.flash_next_plan`
   event names the bound as `vision_item_max_tokens`, beside `vision_residency`.
   Under `device` the tower (481 MB) and the embedding pool are VRAM lines:
   on a card that holds every expert they come out of the KV pool, on a 32 GB

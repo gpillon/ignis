@@ -383,7 +383,9 @@ and nothing fixed needs no swap.
   them: likely small for the bytes a token (inferred: only ties inside a BF16 bucket move), not measured. Recording
   again is the owner's call.
 - The 12 GB, 24 GB and short budgets use the 16 GB load's lines (4 lanes, a 2,048-token chunk) and today's staging
-  ring; a ring sized on the non-resident projections (spec #853) gives each a larger cache. The 12 GB rows bracket the
+  ring; a ring sized on the non-resident projections (spec #853) gives each a larger cache. The replay sizes the
+  ring the split's fixed part leaves but does not give the cache what it gives back, as a served load's plan does: on
+  a split that fixes experts the replayed cache is short by that much. The 12 GB rows bracket the
   desktop's share between the 16 GB card's reserve and none.
 - The device-only classes' default rests on one synthetic budget, 1 GiB short, replayed at 4 lanes undrafted.
   `rtx-24gb` (#862) and `rtx5090` give Qwen4-35B-A3B 8 lanes with the MTP head at 2 drafts: a widest step of 24 rows,

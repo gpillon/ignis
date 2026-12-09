@@ -1,6 +1,5 @@
 """GitHub #854: per pass ms a token and counters a token, untraced and traced."""
 import glob, json, os, re, sys, collections
-sys.path.insert(0, os.path.dirname(__file__))
 root = sys.argv[1]
 def metrics(path):
     out = collections.Counter()

@@ -241,6 +241,12 @@ int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, const int32_t 
  * route then refuses to run). */
 int32_t ignis_moe_decode_cluster_size(const struct ignis_moe_geometry *geometry);
 
+/* The CTAs of the staged decode kernel's grid on the current device, set by ignis_moe_prepare; 0 if
+ * it was not prepared or runs the register kernel at every width instead: a device the staged kernel
+ * does not fit, a build with no image of it (the sm_120a set alone holds one) or, GitHub #862, a
+ * prepare under IGNIS_SM120A_ROUTES=0. */
+int32_t ignis_moe_decode_staged_grid(const struct ignis_moe_geometry *geometry);
+
 /* ---- routed experts in NVFP4: decode and verify rows (GitHub #849, spec #842) ------------------
  * The served decode and verify kernel of the reference ignis_moe_nvfp4_experts_decode (GitHub #847,
  * at the end of this header, which defines its arithmetic) and held to it by test_moe_nvfp4_decode.

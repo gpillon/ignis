@@ -562,12 +562,16 @@ pub struct ExpertContext {
     /// The expert cache's split (GitHub #857): the field that decided it,
     /// the fixed part's bytes, the LRU's and the expert pool's.
     pub expert_split: crate::runtime::ExpertSplitLine,
+    /// The prefill staging ring the plan names and the load reserves (GitHub
+    /// #858): two layers of the projections outside the fixed part, or the
+    /// two whole layers kept for an image item; none on the resident branch.
+    pub staging_ring_bytes: u64,
 }
 
 impl ExpertContext {
     /// The settings `vram.context_priority` is ignored beside, which the
     /// load names: a context the operator named (`model.max_context`), a KV
-    /// pool they sized (`vram.kv_pool_bytes`), or both. None beside neither,
+    /// pool they or the profile sized (`vram.kv_pool_bytes`), or both. None beside neither,
     /// and at 100, which lowers nothing anyway.
     pub fn priority_ignored(priority: u32, context_named: bool, kv_pool_named: bool) -> Option<&'static str> {
         if priority >= 100 {
@@ -594,6 +598,7 @@ impl ExpertContext {
             "expert_fixed_bytes": self.expert_split.fixed_bytes,
             "expert_lru_planned_bytes": self.expert_split.lru_bytes,
             "expert_pool_bytes": self.expert_split.expert_pool_bytes,
+            "prefill_staging_bytes": self.staging_ring_bytes,
         })
     }
 }

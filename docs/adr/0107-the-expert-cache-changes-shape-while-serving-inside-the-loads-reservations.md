@@ -26,8 +26,9 @@ It changes shape only inside what the load reserved:
   hand-back the ring counts as lent, so the next prefill hands back again.
 - **ADR 0055's rules hold.** Every class keeps the slots of the widest decode step, and both levers move LRU slots
   only: a pinned projection never moves, is never evicted and never takes a lent slot.
-- **Where they run.** A Flash-Next load whose experts stream, alone. A load whose cache holds every expert (ADR 0054)
-  and the 27B ignore the levers' fields with no warning, as a setting of a feature that does not run is ignored.
+- **Where they run.** An expert model's load whose experts stream, alone. A load whose cache holds every expert
+  (ADR 0054) and the 27B ignore the levers' fields with no warning, as a setting of a feature that does not run is
+  ignored.
 
 **Zero work for telemetry** (ADR 0017's invariant): the device writes the levers' state into the residency's mapped
 host mirror in a transfer, a lend and a hand-back alone, and telemetry reads it with no CUDA call.

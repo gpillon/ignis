@@ -424,7 +424,7 @@ measured it.
 | Decode lanes | 1 | 4 |
 | Prefill chunk | 512, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 4,096, the solo width pinned to it |
 | VRAM headroom | 512 MiB | 512 MiB |
-| KV pool | the plan's | 262,656 tokens: one full sequence and a page a host slot |
+| KV pool | the plan's | 262,656 tokens: one full sequence and a page a host slot; a pool the profile sizes, so `--vram-context-priority` does nothing here |
 | Expert cache | | all of it the LRU, its experts in pinned host RAM |
 
 Why each:
@@ -547,8 +547,9 @@ it and the 16 GB entries fit it, so it serves the 27B from `qwen3.8-27b-16g`,
 as `rtx-16gb` does. The profile names no model, and a start with no artifact
 resolves the default id `qwen3.8-27b` to that entry
 ([Get a model](../guides/models.md)). From 0.12.0 Qwen4-35B-A3B's trellis file
-states it, and loads here on a card of every generation, checked on an sm_86
-card for correctness only ([Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b)).
+loads here, its entry stating the 12 GB class, on a card of every generation,
+checked on an sm_86 card for correctness only
+([Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b)).
 
 | Field | 27B | Qwen4-35B-A3B (from 0.12.0, provisional) |
 |---|---|---|

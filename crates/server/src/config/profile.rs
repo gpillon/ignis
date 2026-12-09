@@ -416,13 +416,14 @@ pub const NONE_PROFILE: &str = "none";
 /// card ships a profile; a config file's `profiles:` defines one for any other
 /// card.
 ///
-/// Qwen4-35B-A3B runs on `rtx-24gb` (GitHub #862, whose catalog entry states
-/// the 24 GB class and no generation) at the context it was trained to,
-/// 1,048,576 tokens, with every expert in VRAM, and with the RTX 5090
-/// profile's other Qwen4 values: 8 decode lanes, a 2,048-token prompt chunk,
-/// its MTP head at 2 drafts at the default row budget (the 5090's measured
-/// round costs are that card's alone), and vision on in host RAM, which takes
-/// no VRAM. They are provisional, from the plan's arithmetic under
+/// Qwen4-35B-A3B runs on `rtx-24gb` (GitHub #862: its trellis file loads
+/// here, its catalog entry stating the 12 GB class and no generation) at the
+/// context it was trained to, 1,048,576 tokens, with every expert in VRAM,
+/// and with the RTX 5090 profile's other Qwen4 values: 8 decode lanes, a
+/// 2,048-token prompt chunk, its MTP head at 2 drafts at the default row
+/// budget (the 5090's measured round costs are that card's alone), and vision
+/// on in host RAM, which takes no VRAM. They are provisional, from the
+/// plan's arithmetic under
 /// [`RTX_24GB_SIMULATED_BUDGET_BYTES`] (`runtime`'s test of it): the lines a
 /// load of those values planned on the RTX 5090 at that context (2026-12-07)
 /// hold every expert and one full sequence from 23,052,916,344 bytes, and

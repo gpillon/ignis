@@ -101,7 +101,9 @@ default and names nothing. The load's
 events name the split: `expert_split` (the setting that decided it),
 `expert_fixed_bytes`, `expert_lru_planned_bytes` (the LRU the plan left,
 where `vram.expert_lru_bytes` is what was asked) and `expert_pool_bytes`, and
-`GET /v1/config` in its `plan` ([the API](../api/index.md)). The trade
+`GET /v1/config` in its `plan` ([the API](../api/index.md)), beside the
+prefill staging ring the load reserved (`prefill_staging_bytes`), which
+`ignis.model.loaded` names too. The trade
 is the LRU's slots the fixed part takes. On the RTX 5090 (2026-10-18,
 [finding](../../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md)) `1G`
 gave back 1.075 GB for no measurable decode cost, `2G` 2.149 GB for 0.1-0.2%

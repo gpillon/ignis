@@ -196,10 +196,11 @@ fn qwen4_trellis_loads_device_only_at_1048576_tokens_under_the_rtx_24gb_profile_
 /// `RTX_12GB_SIMULATED_BUDGET_BYTES`), Qwen4-35B-A3B's trellis file loads at
 /// the profile's context, 524,288 and 262,144 tokens, with nothing adapted
 /// and part of its experts off the card: an offloaded plan whose expert cache
-/// is below every expert and above the family's 4 GiB floor, a ring staging
-/// the rest, and a KV pool of at least one full sequence. The server's plan
-/// test of the profiles (`runtime`'s) puts the caches at 9,091,798,800 and
-/// 6,813,342,224 bytes; this load's own figures are printed for the record.
+/// is below every expert and above the family's 3.5 GiB floor, a ring
+/// staging the rest, and a KV pool of at least one full sequence. The
+/// server's plan test of the profiles (`runtime`'s) puts the caches at
+/// 9,091,798,800 and 6,510,424,592 bytes; this load's own figures are
+/// printed for the record.
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn qwen4_trellis_loads_offloaded_at_the_profile_context_under_the_16_and_12gb_profiles() {

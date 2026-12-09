@@ -475,10 +475,7 @@ pub fn effective_document(config: &Config) -> Value {
         // document writes the other field's default, which names nothing.
         let split = super::derive_expert_split(&resolution, &|group: &str, name: &str| resolution.spelled(group, name));
         if let Ok(split) = split {
-            let other = match split {
-                ignis_core::residency::ExpertSplit::Lru(_) => "pinned_expert_bytes",
-                ignis_core::residency::ExpertSplit::Fixed(_) => "expert_lru_bytes",
-            };
+            let other = split.other_field_name();
             if let Some(vram) = scoped.get_mut("vram").and_then(Value::as_object_mut) {
                 if vram.contains_key(other) {
                     let default = schema::field("vram", other).expect("a declared field").default;

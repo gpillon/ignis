@@ -92,8 +92,8 @@ You can add models of your own with an
     `qwen3.8-27b-abliterated` there
     ([the uncensored variant](../guides/uncensored.md#the-12-gb-artifact)).
     From 0.12.0 the class loads Qwen4-35B-A3B's trellis file too, at a
-    context of 262,144 on four lanes, about half its experts in host RAM, not
-    yet verified on a 12 GB card
+    context of 262,144 on four lanes, about half its experts off the card,
+    all of them in pinned host RAM, not yet verified on a 12 GB card
     ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
     Swift 1.5 has no build of the class: on a 12 GB card the server refuses
     it and every 16 GB entry, by name, before it unloads or fetches anything. A card of 10 or
