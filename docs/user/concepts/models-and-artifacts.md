@@ -121,7 +121,7 @@ needs no GPU; the catalog's `qwen4-35b-a3b-nvfp4` is the file it builds
 |---|---|---|---|
 | Qwen3.8-27B | Dense, 64 layers: 16 full-attention layers and 48 linear-attention (GDN) layers | 18.1 GiB | Entirely in VRAM |
 | Qwen3.8-Flash-Next | 125B mixture of experts, 6B active per token, 48 layers, 512 routed experts per layer, 10 chosen per token | 68.2 GiB with its two companions | Trunk in VRAM; experts in a VRAM cache backed by host RAM |
-| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB with trellis experts, 31.3 GiB with NVFP4 ones (from 0.12.0), one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card; from 0.12.0 the trellis file on a 24 GB card too, and on a 16 or 12 GB card with part of its experts in host RAM; checked on an sm_86 card (correctness only), not yet verified on a card below 24 GB |
+| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB with trellis experts, 31.3 GiB with NVFP4 ones (from 0.12.0), one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card; from 0.12.0 the trellis file on a 24 GB card too, and on a 16 or 12 GB card with part of its experts in host RAM; measured on an RTX 3090, and below 24 GB on RTX 50 cards of 16 and 12 GB |
 | Qwen-Image-2.1-Turbo | Image model: a Qwen3-VL text encoder, a 7B diffusion transformer and a VAE | 15.6 GiB | Reached by a switch; never loaded beside a text model |
 
 The family is not the same thing as the model name. Several artifacts can

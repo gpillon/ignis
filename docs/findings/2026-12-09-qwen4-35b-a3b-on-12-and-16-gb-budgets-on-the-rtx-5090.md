@@ -99,7 +99,8 @@ of an expert's reads hit at 5.63 GB, 88.4% at 2.89 GB.
 - **Both classes load with nothing adapted** at their context, on the RTX 5090 held to their memory, their caches
   2.56 GiB (12 GB) and 4.97 GiB (16 GB) past the floor.
 - **12 GB, the drafter.** At one lane the MTP head wrote the agent requests within 3% of none, either way, got their
-  first token 9% later and took 0.47 GB of cache, which every lane pays.
+  first token 9% later and took 0.47 GB of cache, which every lane pays. (2026-12-09, corrected: on a real RTX 5070
+  at 4 lanes the head wrote code 41% faster alone and 6% slower four at once, and `rtx-12gb` drafts with it: [the rented cards](2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md#finding).)
 - **12 GB, the lanes.** One lane answers a second request at once with 503; three lanes more cost the cache 0.25 GB.
 - **12 GB, the KV pool.** The default's second sequence took 0.92 GB of cache: 10-15% slower writing, an agent
   request's first token 15% later, than a pool of one sequence.
@@ -125,7 +126,8 @@ of an expert's reads hit at 5.63 GB, 88.4% at 2.89 GB.
 
 ## Implications
 
-- **`rtx-12gb`** gives Qwen4-35B-A3B 262,144 tokens at `vram.context_priority` 100, 4 lanes, no drafter, a 4,096-token
+- **`rtx-12gb`** gives Qwen4-35B-A3B 262,144 tokens at `vram.context_priority` 100, 4 lanes, no drafter (2026-12-09,
+  corrected: the MTP head at 2 drafts and 5 rows, [the rented cards](2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md#finding)), a 4,096-token
   chunk with the solo width pinned to it, a KV pool of 262,656 tokens (one sequence and a page a host slot), 512 MiB
   of headroom, vision on in host RAM and `vram.expert_lru_bytes` 12G, past every expert.
 - **`rtx-16gb`** gives it 524,288 tokens at priority 100, 4 lanes, the MTP head at 2 drafts and 5 rows (#817's choice
@@ -149,7 +151,8 @@ of an expert's reads hit at 5.63 GB, 88.4% at 2.89 GB.
   default, since one lane answers a second request at once with 503. The repro is leg 2's words:
   `--profile rtx-12gb --vram-budget-bytes 12884901888 --spec-decode-lanes 4 --vram-kv-pool-bytes 262656tok
   --vision-enabled true` under #811's command, drafting off.
-- **The 16 GB drafter** was not set against no drafting at 4 lanes.
+- **The 16 GB drafter** was not set against no drafting at 4 lanes. (2026-12-09: an RTX 5080 and an RTX 5060 Ti set it
+  there, 53% and 44% faster alone, 8% and 10% slower four at once: [the rented cards](2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md#finding).)
 
 ## Follow-ups
 
