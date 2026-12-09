@@ -297,7 +297,10 @@ measured crates/server/tests/vision_residency_gpu.rs             18s
 # it logged (`ignis.runtime` "not enough RAM", or the plan's line), else the
 # experts' line alone, 33.2 GiB (35,646,078,976 bytes), the floor every load
 # of the production artifact holds. A test that opens the leaf itself (core's,
-# runtime's, vision_tower_dump_gpu) plans nothing and is not listed.
+# runtime's, vision_tower_dump_gpu) plans nothing and is not listed. An
+# offloaded Qwen4-35B-A3B load (#857) asks its experts' line alone, 11.3 GiB
+# (12,130,058,240 bytes), the most its expert pool holds; the NVFP4 file's
+# (#864) 16.9 GiB (18,124,636,160 bytes).
 margin host-ram 4G
 needs host-ram 36.8G crates/server/tests/flash_next_vision_canary_gpu.rs
 needs host-ram 34.4G crates/server/tests/flash_next_parallel_tool_calls_gpu.rs
@@ -307,6 +310,11 @@ needs host-ram 33.2G crates/server/tests/flash_next_vision_mtp_gpu.rs crates/ser
 needs host-ram 33.2G crates/server/tests/kv_disk_contention_gpu.rs crates/server/tests/kv_disk_gpu.rs
 needs host-ram 33.2G crates/server/tests/live_move_contention_gpu.rs crates/server/tests/live_moves_gpu.rs
 needs host-ram 33.2G crates/server/tests/model_switch_gpu.rs crates/server/tests/model_switch_vision_gpu.rs
+needs host-ram 16.9G crates/server/tests/qwen4_offloaded_tokens_gpu.rs
+# The same load with vision on under `host` (#858) adds the tower and the embedding pool, 614 MB.
+needs host-ram 11.9G crates/server/tests/qwen4_staging_ring_image_gpu.rs
+# The 16 and 12 GB profiles' loads (#863) are offloaded with vision on under `host` too.
+needs host-ram 11.9G crates/server/tests/expert_context_adaptation_gpu.rs
 # The KV-disk tier leaves its margin free on its volume and refuses a write
 # that would cross it (ignis_runtime::kv_disk::VOLUME_MARGIN_BYTES): a file
 # that writes there (it reads IGNIS_KV_DISK_TEST_DIR, which the guard holds
@@ -346,6 +354,8 @@ quick crates/core/tests/expert_residency_gpu.rs residency moe
 full crates/core/tests/expert_residency_lend.rs residency
 full crates/core/tests/expert_residency_partial_exclusive.rs residency
 full crates/core/tests/expert_residency_rebalance.rs residency
+full crates/core/tests/expert_residency_lru_split.rs residency
+full crates/core/tests/qwen4_routing_replay.rs residency
 full crates/core/tests/extended_round_class_gpu.rs rounds dflash2 hq
 quick crates/core/tests/flash_next_forward_gpu.rs fn moe bench
 exempt crates/core/tests/flash_next_kv_fixture_capture_gpu.rs: built under the kv-capture feature, which the profile does not turn on
@@ -398,6 +408,7 @@ quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
 quick crates/core/tests/qwen4_dflash2_drafts_gpu.rs fn qwen4 dflash2
 quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency
+quick crates/core/tests/qwen4_routing_trace_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_launch_wait_gpu.rs fn qwen4 rounds
 quick crates/core/tests/qwen4_prompt_cuts_gpu.rs fn qwen4 prefill reuse
 quick crates/core/tests/repair_gpu.rs seq rounds
@@ -495,6 +506,8 @@ quick crates/server/tests/openai_http_gpu.rs serving
 quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
 full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
 quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
+quick crates/server/tests/qwen4_offloaded_tokens_gpu.rs qwen4 residency load
+quick crates/server/tests/qwen4_staging_ring_image_gpu.rs qwen4 residency vision load
 full crates/server/tests/route_policy_comparison_gpu.rs prefill layers bench
 quick crates/server/tests/solo_width_gpu.rs load prefill
 exempt crates/server/tests/speech_catalog_hf.rs: its leg downloads the speech catalog's smallest entry, a not-GPU leg the profile skips by name ($NotGpuLegs)

@@ -109,8 +109,11 @@ Lovelace card (sm_89)
 **12 GB card** (the RTX 5070, the 12 GB RTX 4070 family, the RTX 3060
 12 GB, the RTX 3080 Ti) runs the 27B from its 12 GB entry, on one lane. The releases
 are built for compute capabilities 8.6 and 12.0, so RTX 30 and RTX 40 cards run
-them. The NVFP4 builds, Flash-Next, Qwen4-35B-A3B
-and the image model load on Blackwell alone, on a card of 32 GB or more
+them. The NVFP4 builds, Flash-Next and the image model load on Blackwell
+alone, on a card of 32 GB or more; Qwen4-35B-A3B loads from 0.12.0 on a card
+of 12 GB or more of every generation the release builds for, part of its
+experts in host RAM below 24 GB, checked on an sm_86 card (correctness only)
+and not yet verified on a card below 24 GB
 ([every model on every card](docs/user/reference/models.md#where-each-model-loads)). The
 figures here are measured on an RTX 5090
 ([the guide's list](https://gpillon.github.io/ignis/start/#what-it-runs-on)).

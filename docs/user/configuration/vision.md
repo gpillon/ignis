@@ -78,7 +78,8 @@ What it costs:
   Flash-Next already reserves and leaves idle while an image encodes: the
   prefill scratch it reserves for its text and, on a card that cannot hold
   every expert, the staging ring that prefill's expert misses pass through
-  (1.57 GB on an RTX 5090), which holds nothing between two prefill chunks.
+  (two layers of the experts outside the cache's fixed part, 1.57 GB on an
+  RTX 5090), which holds nothing between two prefill chunks.
   The ring is lent to the expert cache during decode and handed
   back before every encode, as before every prefill
   ([the staging ring lent](vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
@@ -89,10 +90,13 @@ What it costs:
   is what the scratch and the ring hold together, at most the processor's
   16,384 tokens (4096 x 4096 pixels): the RTX 5090's ring alone holds that
   one's encode. On a card that holds every expert there is no ring, and the
-  scratch alone bounds it. A larger image is shrunk to the bound, aspect
-  kept, as `--vision-max-tokens` shrinks one, and refused only when its
-  aspect ratio cannot fit. The `ignis.runtime.flash_next_plan` event names
-  the bound as `vision_item_max_tokens`, beside `vision_residency`.
+  scratch alone bounds it. A larger fixed part makes the ring smaller, which
+  lowers the bound only where the scratch alone does not hold the image, as
+  at a narrow chunk or a short context, and never to none where a ring of two
+  whole layers holds one: there the load keeps that ring. A larger image is
+  shrunk to the bound, aspect kept, as `--vision-max-tokens` shrinks one, and
+  refused only when its aspect ratio cannot fit. The `ignis.runtime.flash_next_plan`
+  event names the bound as `vision_item_max_tokens`, beside `vision_residency`.
   Under `device` the tower (481 MB) and the embedding pool are VRAM lines:
   on a card that holds every expert they come out of the KV pool, on a 32 GB
   card out of the expert cache.

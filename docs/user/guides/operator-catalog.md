@@ -145,9 +145,10 @@ so are `swift-1.5-27b` and `swift-1.5-27b-16g` ([fine-tunes](fine-tunes.md)).
   as it is for a `default` on an entry that lists no alias. In 0.11.3 one
   entry of each class at most listed an alias, and no entry stated `default`.
   The built-in catalog does so for Qwen4-35B-A3B: its files are listed by
-  expert format (`qwen4-35b-a3b-trellis-3bpw`, `qwen4-35b-a3b-nvfp4`, the
-  default), and the family's name, `qwen4-35b-a3b`, no entry's id, answers
-  with the largest class that fits the card and in it the default. A request
+  expert format (`qwen4-35b-a3b-trellis-3bpw`, the 12 GB class's default,
+  and `qwen4-35b-a3b-nvfp4`, the 32 GB class's), and the family's name,
+  `qwen4-35b-a3b`, no entry's id, answers with the largest class that fits
+  the card and in it the default. A request
   naming it is served by the loaded model when that model is one of the
   entries that list it.
 - `family` is required only where an alias involves the entry and neither its

@@ -30,6 +30,7 @@ crates/artifact/tests/artifact_cpu/trellis_27b.rs
 crates/artifact/tests/artifact_cpu/vision_processor.rs
 crates/bench/tests/bench_cpu/flash_next_references_real.rs
 crates/bench/tests/bench_cpu/ttft_image_real_frontend.rs
+crates/core/tests/core_cpu/expert_residency_split_replay.rs
 crates/core/tests/core_cpu/expert_residency_study_replay.rs
 crates/core/tests/core_cpu/flash_next_vision_companion.rs
 crates/core/tests/core_cpu/grid_label_rectangle.rs

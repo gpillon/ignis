@@ -5,6 +5,9 @@
 // IGNIS_RESIDENCY_NO_HOST_COPY. Checked here, on a random catalog of synthetic records:
 //   - creation refuses pinned counts that do not match the marked keys, and pins on a device-only
 //     desc; the plan's and the layout's pools hold the pinned slots past the LRU's;
+//   - the staging ring's half is the heaviest layer's projections outside the pinned hot set
+//     (GitHub #858): that half is accepted, 16 bytes less refused, and the prefill steps below
+//     stage through it;
 //   - a step and the warm start are refused until the pinned keys are admitted; an unpinned key's
 //     admission and a second one of a pinned key are refused, and so is a finish with one missing;
 //   - every pinned key then sits on a slot of its class past the LRU's capacity, holding its
@@ -133,8 +136,10 @@ int main() {
   std::vector<uint64_t> offsets(kKeys);
   uint64_t pool_bytes = 0;
   uint64_t heaviest = 0;
+  uint64_t outside = 0;  // the heaviest layer's projections outside the pinned hot set
   for (uint32_t l = 0; l < kLayers; ++l) {
     uint64_t layer_bytes = 0;
+    uint64_t layer_outside = 0;
     for (uint32_t i = 0; i < 2 * kExperts; ++i) {
       const uint32_t key = l * 2 * kExperts + i;
       const uint64_t bytes = kRecord[class_of(key, k2[key])];
@@ -144,10 +149,13 @@ int main() {
       } else {
         offsets[key] = pool_bytes;
         pool_bytes += bytes;
+        layer_outside += bytes;
       }
     }
     heaviest = std::max(heaviest, layer_bytes);
+    outside = std::max(outside, layer_outside);
   }
+  check(outside < heaviest, "the pinned hot set takes part of the heaviest layer");
   ignis_residency_desc desc{};
   desc.layers = kLayers;
   desc.experts = kExperts;
@@ -162,7 +170,7 @@ int main() {
   desc.top_k = kTopK;
   desc.prefetch_budget_one_row_bytes = 3 * 8192;
   desc.prefetch_budget_per_row_bytes = 8192;
-  desc.staging_half_bytes = heaviest;
+  desc.staging_half_bytes = outside;
   desc.host_pool_bytes = pool_bytes;
   desc.copy_blocks = 4;
   desc.report = 1;
@@ -183,6 +191,17 @@ int main() {
     }
     refused(ignis_residency_create(&desc, k2.data(), unmarked.data(), &r), "pinned slots with no key marked",
             "pinned");
+  }
+  // GitHub #858: a pinned key never stages, so a half 16 bytes short of the heaviest layer's
+  // projections outside the pinned hot set is refused, naming them; `desc`'s own, that layer's,
+  // is the one every step below runs on.
+  {
+    ignis_residency_desc short_half = desc;
+    short_half.staging_half_bytes = outside - 16;
+    ignis_residency *r = nullptr;
+    refused(ignis_residency_create(&short_half, k2.data(), offsets.data(), &r), "a half short of the unpinned layer",
+            ("below the heaviest layer's " + std::to_string(outside) + " bytes outside the pinned hot set").c_str());
+    check(r == nullptr, "a refused create hands out nothing");
   }
   // A device-only residency already holds every projection: it pins nothing.
   {

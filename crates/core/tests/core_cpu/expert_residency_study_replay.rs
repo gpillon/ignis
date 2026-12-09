@@ -32,8 +32,8 @@ use ignis_core::residency::{
     prefill_staging_ring_bytes, residency_table_bytes, warm_start_order,
 };
 
-use crate::flash_next_traces;
-use flash_next_traces::{load, Chunk, Study, LOOKAHEAD, TOP_K};
+use crate::routing_traces;
+use routing_traces::{load, Chunk, Study, LOOKAHEAD, TOP_K};
 
 /// The simulation's assumptions (`PLACEMENT.md`): 12 GB/s, 20 us per fetch.
 const BANDWIDTH: f64 = 12e9;
@@ -566,9 +566,33 @@ fn plain_lru_admission_of_a_prefill_would_cost_decode_what_scan_resistance_saves
 /// the test one that the replay leaves out.
 #[test]
 fn the_replay_reads_the_converter_s_trace_layout() {
-    use serde_json::json;
     let root = std::env::temp_dir().join(format!("ignis-residency-traces-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    write_trace_tree(&root, TOP_K, LOOKAHEAD);
+    let study = load(&root);
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!((study.top_k, study.lookahead), (TOP_K, LOOKAHEAD));
+    assert_eq!((study.catalog.layers(), study.catalog.experts()), (2, 4));
+    assert_eq!(
+        study.catalog.class_of(ignis_core::residency::ProjectionId::new(1, 2, Projection::Down)),
+        KClass::new(Projection::Down, KBits::K4)
+    );
+    // The test set's two chunks, in index order; the long set left out.
+    let ids: Vec<_> = study.chunks.iter().map(|c| (c.id, c.tokens, c.domain.as_str())).collect();
+    assert_eq!(ids, [(3, 2, "code"), (9, 3, "code")]);
+    // Chunk 3 is the file's second: its first token is the file's fourth.
+    let chunk = &study.chunks[0];
+    assert_eq!(chunk.selected(0, 1), [0, 1, 2, 3, 0, 1, 2, 3, 0, 1]);
+    assert_eq!(chunk.lookahead(0, 0, 3), [3, 0, 1]);
+    assert!(chunk.lookahead(0, 1, 16).is_empty());
+    assert_eq!(warm_start_order(&study.traffic)[0], ignis_core::residency::ProjectionId::new(0, 3, Projection::GateUp));
+}
+
+/// A two-layer, four-expert trace tree in the converter's layout at `root`,
+/// the router's selection `top_k` wide and the lookahead `width`: a `code`
+/// test set of chunks 9 and 3 (3 and 2 tokens) and a one-token `long` set.
+fn write_trace_tree(root: &std::path::Path, top_k: usize, width: usize) {
+    use serde_json::json;
+    let _ = std::fs::remove_dir_all(root);
     std::fs::create_dir_all(root.join("work")).unwrap();
     let classes: Vec<_> = [
         ("gu-2", 827_392),
@@ -606,34 +630,36 @@ fn the_replay_reads_the_converter_s_trace_layout() {
         let mut lookahead = Vec::new();
         for t in 0..n as i16 {
             for layer in 0..2i16 {
-                experts.extend((0..TOP_K as i16).map(|r| (t + layer + r) % 4));
-                lookahead.extend((0..LOOKAHEAD as i16).map(|r| if layer == 1 { -1 } else { (t + r) % 4 }));
+                experts.extend((0..top_k as i16).map(|r| (t + layer + r) % 4));
+                lookahead.extend((0..width as i16).map(|r| if layer == 1 { -1 } else { (t + r) % 4 }));
             }
         }
-        let bytes = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        std::fs::write(dir.join("experts.i16"), bytes(&experts)).unwrap();
-        std::fs::write(dir.join("lookahead.i16"), bytes(&lookahead)).unwrap();
         let manifest = json!({"tokens": n, "layers": 2, "set": set, "chunks": chunks, "valid": valid,
                               "stream": "quantized", "order": "token-major (N, layers, k)"});
-        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        for (name, bytes) in crate::routing_traces::trace_files(manifest.to_string().into_bytes(), &experts, &lookahead) {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
     };
     write_set("code", "test", &[9, 3], &[3, 2]);
     write_set("long8192", "long", &[0], &[1]);
+}
 
+/// A Qwen4-35B-A3B recording in the same layout (spec #853, #855's phase 2)
+/// stores its top 8 and the lookahead's 16: the loader reads the widths off
+/// the files, and a ranking asked wider than the stored one is the stored one.
+#[test]
+fn the_replay_reads_a_trace_tree_of_another_top_k_and_lookahead_width() {
+    let root = std::env::temp_dir().join(format!("ignis-residency-traces-top8-{}", std::process::id()));
+    write_trace_tree(&root, 8, 16);
     let study = load(&root);
     std::fs::remove_dir_all(&root).ok();
-    assert_eq!((study.catalog.layers(), study.catalog.experts()), (2, 4));
-    assert_eq!(
-        study.catalog.class_of(ignis_core::residency::ProjectionId::new(1, 2, Projection::Down)),
-        KClass::new(Projection::Down, KBits::K4)
-    );
-    // The test set's two chunks, in index order; the long set left out.
-    let ids: Vec<_> = study.chunks.iter().map(|c| (c.id, c.tokens, c.domain.as_str())).collect();
-    assert_eq!(ids, [(3, 2, "code"), (9, 3, "code")]);
-    // Chunk 3 is the file's second: its first token is the file's fourth.
+    assert_eq!((study.top_k, study.lookahead), (8, 16));
+    let ids: Vec<_> = study.chunks.iter().map(|c| (c.id, c.tokens)).collect();
+    assert_eq!(ids, [(3, 2), (9, 3)]);
+    // Chunk 3's first token is the file's fourth, as at Flash-Next's widths.
     let chunk = &study.chunks[0];
-    assert_eq!(chunk.selected(0, 1), [0, 1, 2, 3, 0, 1, 2, 3, 0, 1]);
-    assert_eq!(chunk.lookahead(0, 0, 3), [3, 0, 1]);
-    assert!(chunk.lookahead(0, 1, 16).is_empty());
-    assert_eq!(warm_start_order(&study.traffic)[0], ignis_core::residency::ProjectionId::new(0, 3, Projection::GateUp));
+    assert_eq!(chunk.selected(0, 1), [0, 1, 2, 3, 0, 1, 2, 3]);
+    assert_eq!(chunk.selected(1, 0), [0, 1, 2, 3, 0, 1, 2, 3]);
+    assert_eq!(chunk.lookahead(1, 0, 3), [0, 1, 2]);
+    assert_eq!(chunk.lookahead(0, 0, 20).len(), 16);
 }

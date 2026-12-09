@@ -228,7 +228,8 @@
 //!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
 //!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
-//!             [--exact-only] [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]`
+//!             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
+//!             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]`
 //!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
 //!       `make bench-qwen4-compare`): each build started `--starts` times for
 //!       each way of drafting, in mirrored order, one table of which writes
@@ -239,18 +240,29 @@
 //!       that build's command line after the run's own flags, and its tables
 //!       name the build with them: one build against itself with a setting
 //!       on and off (`--candidate-arg --model-prefill-dense-activations
-//!       --candidate-arg fp8`). The last build runs a second way too (GitHub
+//!       --candidate-arg fp8`). A `--baseline-env` or `--candidate-env`
+//!       variable (GitHub #854), `IGNIS_` only, is given to that build's
+//!       server, its start under the profiler too, and names the build the
+//!       same way (`--baseline-env IGNIS_FN_FIXED_SLOTS=0`). The last build runs a second way too (GitHub
 //!       #886), with `--speed-options on` after its own words, as
 //!       `<name>-speed-options`: its own column, held against the build it is
 //!       of; `--exact-only` runs each build exact alone. A build loads its own
 //!       `--baseline-artifact` or `--candidate-artifact` where one is named,
 //!       else `--artifact` (GitHub #850: two files of one model, one server),
 //!       and the tables then name each build's; they also say the room each
-//!       load planned for conversations, its KV pool, off its plan line. A
+//!       load planned for conversations, its KV pool, off its plan line, and
+//!       the host RAM it pinned off its host plan line (GitHub #863). A
 //!       short request sent while a lane reads a prompt of `--longest-tokens`
 //!       is timed too, its first token and its longest wait (GitHub #832).
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
+//!   `step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]`
+//!       The expert residency's step in its parts (GitHub #854), off a
+//!       profiler's trace of a server writing (`nsys profile --trace=cuda
+//!       --cuda-graph-trace=node`, then `nsys stats -r cuda_gpu_trace -f
+//!       csv`): each part's device time a token of the `--tokens` its decode
+//!       rounds wrote, the first `--skip` rounds (a warm-up's) left out. See
+//!       `ignis_bench::step_parts`.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
 //! (the `ignis-server`'s OpenAI-compatible API); `report`/`gate` are fully
@@ -301,6 +313,7 @@ fn main() -> ExitCode {
         Some("expert-cache") => cmd_expert_cache(&args[1..]),
         Some("qwen4") => cmd_qwen4(&args[1..]),
         Some("qwen4-compare") => cmd_qwen4_compare(&args[1..]),
+        Some("step-parts") => cmd_step_parts(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -361,8 +374,10 @@ fn usage() -> String {
                             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
                             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
-                            [--exact-only] [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]
+                            [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
+                            [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
+  ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
@@ -1460,6 +1475,20 @@ fn compare_build_words(args: &[String], name: &str) -> Vec<String> {
     repeated_opt(args, &format!("{name}-arg"))
 }
 
+/// GitHub #854: the `IGNIS_` variables `qwen4-compare` gives build `name`'s
+/// server (`--baseline-env` / `--candidate-env`, each one `KEY=VALUE`, in
+/// argv order), beside the server's clock; any other variable is refused,
+/// since a start under the profiler records its environment.
+fn compare_build_env(args: &[String], name: &str) -> Result<Vec<(String, String)>, String> {
+    repeated_opt(args, &format!("{name}-env"))
+        .into_iter()
+        .map(|word| match word.split_once('=') {
+            Some((key, value)) if key.len() > "IGNIS_".len() && key.starts_with("IGNIS_") => Ok((key.to_string(), value.to_string())),
+            _ => Err(format!("--{name}-env {word}: one IGNIS_ variable and its value, KEY=VALUE")),
+        })
+        .collect()
+}
+
 /// GitHub #886: one way `qwen4-compare` starts a build.
 #[derive(Debug, Clone, PartialEq)]
 struct Way {
@@ -1468,6 +1497,8 @@ struct Way {
     /// The build whose server it starts, by its place in `--baseline`,
     /// `--candidate` order.
     build: usize,
+    /// GitHub #854: the `IGNIS_` variables its server is given.
+    env: Vec<(String, String)>,
     /// The words its command line adds.
     words: Vec<String>,
 }
@@ -1476,14 +1507,17 @@ struct Way {
 /// `--baseline`, `--candidate` order): each build exact, with its own words,
 /// then, unless `--exact-only`, the last of them again with the speed
 /// options on, as `<name>-speed-options`.
-fn compare_ways(names: &[&str], args: &[String]) -> Vec<Way> {
-    let mut ways: Vec<Way> =
-        names.iter().enumerate().map(|(build, name)| Way { name: name.to_string(), build, words: compare_build_words(args, name) }).collect();
+fn compare_ways(names: &[&str], args: &[String]) -> Result<Vec<Way>, String> {
+    let mut ways = names
+        .iter()
+        .enumerate()
+        .map(|(build, name)| Ok(Way { name: name.to_string(), build, env: compare_build_env(args, name)?, words: compare_build_words(args, name) }))
+        .collect::<Result<Vec<Way>, String>>()?;
     if let Some(last) = ways.last().cloned().filter(|_| !args.iter().any(|a| a == "--exact-only")) {
         let words = last.words.into_iter().chain(ignis_bench::qwen4_compare::SPEED_OPTIONS_WORDS.map(String::from)).collect();
-        ways.push(Way { name: format!("{}-speed-options", last.name), build: last.build, words });
+        ways.push(Way { name: format!("{}-speed-options", last.name), build: last.build, env: last.env, words });
     }
-    ways
+    Ok(ways)
 }
 
 /// GitHub #850: the artifact each build loads (`names`, in `--baseline`,
@@ -1503,12 +1537,14 @@ fn compare_artifacts(args: &[String], names: &[&str]) -> Result<Vec<PathBuf>, St
 }
 
 /// GitHub #880: a build's identity as the tables name it: its server's, and
-/// the words its command line adds, so two starts of one server stay apart.
-fn compare_build_identity(identity: &str, words: &[String]) -> String {
-    if words.is_empty() {
+/// the variables (GitHub #854) and words its start adds, so two starts of one
+/// server stay apart.
+fn compare_build_identity(identity: &str, env: &[(String, String)], words: &[String]) -> String {
+    let added: Vec<String> = env.iter().map(|(key, value)| format!("{key}={value}")).chain(words.iter().cloned()).collect();
+    if added.is_empty() {
         identity.to_string()
     } else {
-        format!("{identity} with {}", words.join(" "))
+        format!("{identity} with {}", added.join(" "))
     }
 }
 
@@ -1562,8 +1598,9 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
         .map(|(name, exe)| expert_cache::server_identity(exe).map_err(|e| format!("--{name}: {e}")))
         .collect::<Result<Vec<_>, String>>()?;
     // GitHub #886: every build exact, then the last one with the speed options on.
-    let ways = compare_ways(&names, args);
-    let builds = ways.iter().map(|way| (way.name.clone(), compare_build_identity(&identities[way.build], &way.words))).collect();
+    let ways = compare_ways(&names, args)?;
+    let builds = ways.iter().map(|way| (way.name.clone(), compare_build_identity(&identities[way.build], &way.env, &way.words))).collect();
+    let env: Vec<Vec<(String, String)>> = ways.iter().map(|way| way.env.clone()).collect();
     let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
     let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
     opts.build_artifacts = ways.iter().map(|way| artifacts[way.build].display().to_string()).collect();
@@ -1613,7 +1650,7 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
         })
         .collect::<Vec<_>>();
     let nsys = opt(args, "nsys").map(PathBuf::from).or_else(compare::find_nsys);
-    let mut servers = IgnisServers::new(launchers, nsys);
+    let mut servers = IgnisServers::new(launchers, nsys).with_env(env);
     let record = compare::run(&opts, &mut servers);
     drop(servers);
     let text = compare::render(&record);
@@ -1622,6 +1659,32 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
     eprintln!("wrote {} and {}", out.join("qwen4-compare.json").display(), path.display());
     Ok(compare::exit_code(&record))
+}
+
+/// `step-parts` (GitHub #854): the expert residency's step in its parts, off
+/// a profiler's trace, a table on stdout.
+fn cmd_step_parts(args: &[String]) -> ExitCode {
+    let run = || -> Result<String, String> {
+        let path = require(args, "trace")?;
+        let whole = |key: &str| -> Result<Option<u64>, String> {
+            opt(args, key).map(|v| v.parse::<u64>().map_err(|_| format!("--{key} {v}: not a whole number"))).transpose()
+        };
+        let tokens = whole("tokens")?.filter(|&n| n > 0).ok_or("--tokens: the tokens the traced rounds wrote, at least 1")?;
+        let skip = whole("skip")?.unwrap_or(0) as usize;
+        let file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+        let parts = ignis_bench::step_parts::split(std::io::BufReader::new(file), skip).map_err(|e| format!("{path}: {e}"))?;
+        Ok(ignis_bench::step_parts::render(&parts, tokens))
+    };
+    match run() {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `expert-cache compare`: #781's baseline, the off arm of a build without
@@ -2704,11 +2767,55 @@ mod tests {
         assert_eq!(compare_build_words(&args, "candidate"), vec!["--model-prefill-dense-activations", "fp8"]);
         assert!(compare_build_words(&args, "baseline").is_empty());
         assert_eq!(opt(&args, "candidate").as_deref(), Some("a.exe"), "the build's own flag reads past its words");
-        assert_eq!(compare_build_identity("ignis-server 0.11.3 (abc)", &[]), "ignis-server 0.11.3 (abc)");
+        assert_eq!(compare_build_identity("ignis-server 0.11.3 (abc)", &[], &[]), "ignis-server 0.11.3 (abc)");
         assert_eq!(
-            compare_build_identity("ignis-server 0.11.3 (abc)", &compare_build_words(&args, "candidate")),
+            compare_build_identity("ignis-server 0.11.3 (abc)", &[], &compare_build_words(&args, "candidate")),
             "ignis-server 0.11.3 (abc) with --model-prefill-dense-activations fp8"
         );
+    }
+
+    /// GitHub #854: `qwen4-compare` hands a build the `IGNIS_` variables
+    /// named for it, and names the build by them before its words; any other
+    /// variable, or a word without a value, is refused by its flag.
+    #[test]
+    fn qwen4_compare_hands_each_build_its_own_variables() {
+        let args = argv(&[
+            "--baseline", "a.exe", "--candidate", "a.exe", "--baseline-env", "IGNIS_FN_FIXED_SLOTS=0", "--artifact", "q.ninfer",
+            "--baseline-arg", "--model-max-context", "--baseline-arg", "4096",
+        ]);
+        let env = compare_build_env(&args, "baseline").unwrap();
+        assert_eq!(env, vec![("IGNIS_FN_FIXED_SLOTS".to_string(), "0".to_string())]);
+        assert!(compare_build_env(&args, "candidate").unwrap().is_empty());
+        assert_eq!(compare_build_identity("ignis-server 0.11.3 (abc)", &env, &[]), "ignis-server 0.11.3 (abc) with IGNIS_FN_FIXED_SLOTS=0");
+        assert_eq!(
+            compare_build_identity("ignis-server 0.11.3 (abc)", &env, &compare_build_words(&args, "baseline")),
+            "ignis-server 0.11.3 (abc) with IGNIS_FN_FIXED_SLOTS=0 --model-max-context 4096"
+        );
+        for refused in ["PATH=x", "IGNIS_FN_FIXED_SLOTS", "=0", "IGNIS_=1"] {
+            let err = compare_build_env(&argv(&["--baseline-env", refused]), "baseline").unwrap_err();
+            assert!(err.starts_with(&format!("--baseline-env {refused}: ")), "{err}");
+        }
+        // The speed options' way of the last build keeps its variables.
+        let ways = compare_ways(&["baseline"], &argv(&["--baseline", "a.exe", "--baseline-env", "IGNIS_FN_FIXED_SLOTS=0"])).unwrap();
+        assert!(ways.iter().all(|w| w.env == env), "{ways:?}");
+    }
+
+    /// GitHub #855: a recording of the routing reaches the server through
+    /// `--baseline-env` alone (the launcher drops the shell's `IGNIS_`
+    /// variables): the trace's directory whole, its spaces and a `=` of its
+    /// own kept, beside the fixed slots' switch, on the one way
+    /// `--exact-only` leaves.
+    #[test]
+    fn qwen4_compare_hands_the_routing_trace_its_directory_whole() {
+        let args = argv(&[
+            "--baseline", "a.exe", "--exact-only", "--baseline-env", "IGNIS_FN_FIXED_SLOTS=0", "--baseline-env",
+            "IGNIS_ROUTING_TRACE=.scratch/855 trace/records=1",
+        ]);
+        let env = compare_build_env(&args, "baseline").unwrap();
+        let named = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(env, vec![named("IGNIS_FN_FIXED_SLOTS", "0"), named("IGNIS_ROUTING_TRACE", ".scratch/855 trace/records=1")]);
+        let ways = compare_ways(&["baseline"], &args).unwrap();
+        assert_eq!(ways.iter().map(|w| &w.env).collect::<Vec<_>>(), vec![&env]);
     }
 
     /// GitHub #886: `qwen4-compare` runs its last build a second way, with
@@ -2717,8 +2824,8 @@ mod tests {
     #[test]
     fn qwen4_compare_runs_its_last_build_again_with_the_speed_options_on() {
         let args = argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--candidate-arg", "--model-max-context", "--candidate-arg", "4096"]);
-        let ways = compare_ways(&["baseline", "candidate"], &args);
-        let way = |name: &str, build: usize, w: &[&str]| Way { name: name.to_string(), build, words: w.iter().map(|w| w.to_string()).collect() };
+        let ways = compare_ways(&["baseline", "candidate"], &args).unwrap();
+        let way = |name: &str, build: usize, w: &[&str]| Way { name: name.to_string(), build, env: Vec::new(), words: w.iter().map(|w| w.to_string()).collect() };
         assert_eq!(
             ways,
             vec![
@@ -2727,8 +2834,8 @@ mod tests {
                 way("candidate-speed-options", 1, &["--model-max-context", "4096", "--speed-options", "on"]),
             ]
         );
-        assert_eq!(compare_ways(&["baseline"], &argv(&["--baseline", "a.exe"]))[1], way("baseline-speed-options", 0, &["--speed-options", "on"]));
-        let exact = compare_ways(&["baseline", "candidate"], &argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--exact-only"]));
+        assert_eq!(compare_ways(&["baseline"], &argv(&["--baseline", "a.exe"])).unwrap()[1], way("baseline-speed-options", 0, &["--speed-options", "on"]));
+        let exact = compare_ways(&["baseline", "candidate"], &argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--exact-only"])).unwrap();
         assert_eq!(exact.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["baseline", "candidate"]);
     }
 

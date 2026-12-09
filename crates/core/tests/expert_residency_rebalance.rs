@@ -24,9 +24,9 @@ use ignis_core::residency::{
     residency_table_bytes, warm_start_order,
 };
 
-#[path = "support/flash_next_traces.rs"]
-mod flash_next_traces;
-use flash_next_traces::{load, Study, TOP_K};
+#[path = "support/routing_traces.rs"]
+mod routing_traces;
+use routing_traces::{load, Study, TOP_K};
 
 // ---------------------------------------------------------------------------
 // Synthetic: the policy's rules, without traces.

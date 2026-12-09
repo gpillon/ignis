@@ -38,4 +38,6 @@ RouteSwitch route_switch(const char *name) {
   return named_switch(name, RouteSwitch::Unset, {{"ours", RouteSwitch::Ours}, {"vendored", RouteSwitch::Vendored}});
 }
 
+bool sm120a_routes() { return named_switch("IGNIS_SM120A_ROUTES", true, {{"1", true}, {"0", false}}); }
+
 } // namespace ignis

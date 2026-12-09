@@ -898,7 +898,9 @@ mod tests {
             let staged = load_refusal(Some(&ampere), family, || false, true).unwrap();
             assert!(staged.contains("IGNIS_FN_MOE_STAGED"), "{staged}");
         }
-        assert_eq!(load_refusal(Some(&ampere), ModelFamily::FlashNext, || false, false), None, "its register kernel is portable");
+        for family in [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+            assert_eq!(load_refusal(Some(&ampere), family, || false, false), None, "{family:?}: its register kernel is portable (GitHub #862)");
+        }
         for family in [ModelFamily::QwenImage21, ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
             assert_eq!(load_refusal(Some(&blackwell()), family, never, true), None, "{family:?}");
             assert_eq!(load_refusal(None, family, never, true), None, "{family:?}");

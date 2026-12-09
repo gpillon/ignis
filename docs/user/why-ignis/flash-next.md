@@ -23,13 +23,14 @@ calibration error, 2.5 bits per weight on average. At that rate the 120.8B
 expert parameters take 37.7 GB, pinned in host RAM
 ([ADR 0044](../../adr/0044-experts-in-trellis-with-a-k-per-expert.md)).
 
-On a 32 GB card a **VRAM expert cache** holds the experts in use, replaced
-least-recently-used, and a token whose experts are not there waits for them to
-cross PCIe. So decode on this card is bound by the link, and the engine works
-on that. A router lookahead copies the next layer's experts ahead of need,
-under a per-step budget. An opt-in pinned hot set keeps the calibration-hottest
-experts out of the LRU for the life of the load
-([ADR 0055](../../adr/0055-a-pinned-hot-set-is-opt-in.md)). The
+On a 32 GB card a **VRAM expert cache** holds the experts in use, an LRU of
+them replaced least-recently-used, and a token whose experts are not there
+waits for them to cross PCIe. So decode on this card is bound by the link,
+and the engine works on that. A router lookahead copies the next layer's
+experts ahead of need, under a per-step budget. The cache's fixed part, the
+pinned hot set, keeps the calibration-hottest experts out of the LRU for the
+life of the load, with no copy in RAM
+([ADR 0055](../../adr/0055-an-offloaded-expert-cache-keeps-a-fixed-part-and-an-lru.md)). The
 cache's per-K pools follow the decode traffic instead of keeping the split
 made at load from calibration, so text whose routing leans on one class stops
 missing there ([the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)),
@@ -43,7 +44,7 @@ trade against each other, and the pool follows residency
 On a card that holds every expert, around 96 GB, the experts are read from the
 artifact straight into their VRAM slots and never copied again; no host pool
 exists
-([ADR 0054](../../adr/0054-a-resident-load-keeps-its-experts-only-in-vram.md)).
+([ADR 0054](../../adr/0054-a-device-only-load-keeps-its-experts-only-in-vram.md)).
 There the decode is limited by weight streaming as the 27B's is, so Flash-Next's
 MTP head pays; on the 5090 it is off by default, because a verify round selects
 experts for every column and so copies more of them.
@@ -78,7 +79,9 @@ stream.
   which can go past 8 verify rows, numerically equivalent
   ([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
 - **The cache**: [`vram.pinned_expert_bytes`](../reference/configuration.md#vrampinned_expert_bytes)
-  for the hot set,
+  or [`vram.expert_lru_bytes`](../reference/configuration.md#vramexpert_lru_bytes)
+  for the split between the hot set and the LRU,
+  [`vram.expert_cache_floor_bytes`](../reference/configuration.md#vramexpert_cache_floor_bytes) and
   [`vram.allow_expert_cache_below_floor`](../reference/configuration.md#vramallow_expert_cache_below_floor)
   for the 12 GiB floor below which a start is refused, and [`vram.expert_rebalance`](../reference/configuration.md#vramexpert_rebalance) and its
   settings for the pools' split, and

@@ -113,7 +113,7 @@ struct Launch {
 }
 
 /// The fields of a CSV line; a quoted one may hold commas.
-fn fields(line: &str) -> Vec<&str> {
+pub(crate) fn fields(line: &str) -> Vec<&str> {
     let (mut out, mut from, mut quoted) = (Vec::new(), 0, false);
     for (i, c) in line.char_indices() {
         match c {
@@ -218,9 +218,19 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
 /// The time covered by `kernels` (start, end, group), each instant split
 /// between the groups at work in it, as shares of the whole.
 fn shares_of(kernels: &[(u64, u64, usize)], groups: &[&str]) -> Shares {
+    let took = split_instants(kernels, groups.len());
+    let whole: f64 = took.iter().sum();
+    let mut shares: Shares = groups.iter().zip(&took).filter(|(_, t)| **t > 0.0).map(|(g, t)| (g.to_string(), t / whole)).collect();
+    shares.sort_by(|a, b| b.1.total_cmp(&a.1));
+    shares
+}
+
+/// The time covered by `kernels` (start, end, group of `groups`), each
+/// instant split between the groups at work in it: each group's time.
+pub(crate) fn split_instants(kernels: &[(u64, u64, usize)], groups: usize) -> Vec<f64> {
     let mut edges: Vec<(u64, bool, usize)> = kernels.iter().flat_map(|&(start, end, group)| [(start, true, group), (end, false, group)]).collect();
     edges.sort_unstable();
-    let (mut at_work, mut took, mut now) = (vec![0usize; groups.len()], vec![0.0f64; groups.len()], 0u64);
+    let (mut at_work, mut took, mut now) = (vec![0usize; groups], vec![0.0f64; groups], 0u64);
     for (at, starts, group) in edges {
         let working = at_work.iter().filter(|&&n| n > 0).count();
         if working > 0 {
@@ -231,10 +241,7 @@ fn shares_of(kernels: &[(u64, u64, usize)], groups: &[&str]) -> Shares {
         // At one instant the ends sort before the starts.
         if starts { at_work[group] += 1 } else { at_work[group] -= 1 }
     }
-    let whole: f64 = took.iter().sum();
-    let mut shares: Shares = groups.iter().zip(&took).filter(|(_, t)| **t > 0.0).map(|(g, t)| (g.to_string(), t / whole)).collect();
-    shares.sort_by(|a, b| b.1.total_cmp(&a.1));
-    shares
+    took
 }
 
 // ── the server's own clock ────────────────────────────────────────────────

@@ -582,9 +582,9 @@ config_group! {
         /// lowers it this many tokens at a time, never below this many -- a
         /// start whose plan does not hold one step is refused; when an expert
         /// model's every expert and one full sequence do not fit together,
-        /// its load lowers such a context the same way to the largest step
-        /// that holds every expert, and where none does, plans the context it
-        /// was given. A whole number of KV pages (64 tokens).
+        /// its load lowers such a context the same way, by as many steps as
+        /// `vram.context_priority` gives it. A whole number of KV pages (64
+        /// tokens).
         adapt_context_step: Tokens = super::DEFAULT_ADAPT_CONTEXT_STEP, Validator::MultipleOf(ignis_core::KV_PAGE_TOKENS as u64),
             ADAPTING_MODELS, [Visible, Patchable, ReloadRequired];
         /// Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the
@@ -643,18 +643,36 @@ config_group! {
         budget_bytes: Opt<Bytes> = None, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Start above free memory, with a warning. Needs `budget_bytes`.
         allow_oversubscription: Bool = false, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
-        /// Start with an expert cache below its 12 GiB floor, with a warning —
-        /// decode slows sharply below it. One that holds every expert has no
+        /// Start with an expert cache below its floor (`expert_cache_floor_bytes`:
+        /// 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning —
+        /// decode is slower below it. One that holds every expert has no
         /// floor.
         allow_expert_cache_below_floor: Bool = false, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
-        /// The calibration-hottest experts held in the expert cache
-        /// for the whole load, outside its LRU, with no copy in the pinned
-        /// host pool: whole experts, hottest first, until they reach this many
-        /// bytes. The pool takes that much less RAM; the LRU has those slots
-        /// fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane
-        /// decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB of
-        /// Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
+        /// The smallest expert cache an offloaded load starts with: below
+        /// it the start is refused, naming the bytes missing. Unset, the
+        /// model's own: 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B
+        /// (measured: about half its device-only writing speed there).
+        expert_cache_floor_bytes: Opt<Bytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The expert cache's fixed part, the pinned hot set: the
+        /// calibration-hottest experts held in the cache for the whole load,
+        /// outside its LRU, with no copy in the expert pool in host RAM:
+        /// whole experts, hottest first, until they reach this many bytes.
+        /// The pool takes that much less RAM; the LRU has those slots fewer
+        /// (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of
+        /// three-lane decode at 2 GiB). 0, the default, names nothing:
+        /// `expert_lru_bytes` splits the cache if set, else the whole cache is
+        /// the LRU. Not with `expert_lru_bytes`; the `rtx5090` profile fixes 2 GiB
+        /// of Flash-Next's. A card that holds every expert keeps none in RAM
+        /// anyway and ignores it.
         pinned_expert_bytes: Bytes = 0, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The expert cache's LRU: the bytes of the cache whose experts move,
+        /// each with its copy in the expert pool in host RAM. The LRU keeps at
+        /// least this much, and the fixed part takes the rest, hottest whole
+        /// experts first; never less than the widest decode step's slots.
+        /// Not with `pinned_expert_bytes`. Unset, the profile's for the model
+        /// and the card, else the whole cache is the LRU. A card that holds
+        /// every expert ignores it.
+        expert_lru_bytes: Opt<Bytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The expert cache follows the decode traffic across its
         /// eight K-class pools: an extent of slots moves from the donor, the
         /// class whose demand misses it would save the fewest bytes of, to the
@@ -687,9 +705,9 @@ config_group! {
         /// holds nothing back, and `0` lets one miss move an extent.
         expert_rebalance_min_gain: Fraction = super::DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE, NO_RULE, EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
-        /// The prefill staging ring (two layers' worth of experts, read only
-        /// by a prefill and an image encode; 1.57 GB for Flash-Next on the
-        /// RTX 5090) is lent to the expert cache while no prefill runs, and goes
+        /// The prefill staging ring (two layers of the experts outside the
+        /// cache's fixed part, read only by a prefill and an image encode;
+        /// 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes
         /// back before the next prefill or encode: decode then has that
         /// many bytes more of cache. A hand-back evicts each K-class pool's
         /// coldest experts, which a cache that never lent would not hold
@@ -708,6 +726,18 @@ config_group! {
         /// a spare reservation of this many tokens, room for a second request;
         /// 0, one sequence is enough. At one lane the plan's own floor decides.
         adapt_spare_tokens: Tokens = super::DEFAULT_ADAPT_SPARE_TOKENS, NO_RULE, QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Who pays when an expert model's every expert and one full
+        /// sequence do not fit the VRAM budget together (ADR 0063): of the
+        /// shortfall, the bytes by which they pass it at the context the
+        /// profile or the default gave, the context pays 100 less this
+        /// percent, lowered `model.adapt_context_step` at a time by the
+        /// fewest steps that save that share, and the experts the rest,
+        /// offloaded to host memory. 0: the context pays, down to one step,
+        /// then the experts; 100: the experts pay, the context is never
+        /// lowered. A context or a KV pool you set is never lowered: beside
+        /// either the priority is ignored, and the load's plan line says so.
+        context_priority: Percent = super::DEFAULT_CONTEXT_PRIORITY, between(0, 100), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
 
@@ -770,8 +800,8 @@ config_group! {
         /// container beside the artifact or its `.ignis` file's part; Flash-Next
         /// has none and refuses it), `mtp` (a model's own MTP head: the 27B's,
         /// `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or
-        /// Qwen4-35B-A3B's, the `rtx5090` and `rtx-16gb` profiles' for it, with
-        /// its companion container beside the artifact), or `off`. Unset, no
+        /// Qwen4-35B-A3B's, every built-in profile's for it, with its
+        /// companion container beside the artifact), or `off`. Unset, no
         /// speculation.
         backend: Opt<SpecBackend> = None, Validator::OneOf(&["dflash2", "mtp", "off"]), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The draft window, the most drafts a lane verifies: 1..=15 with

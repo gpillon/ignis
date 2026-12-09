@@ -35,7 +35,7 @@ without a restart.
 | Swift 1.5 | `swift-1.5-27b` | UkisAI's post-training of the 27B, a [fine-tune](../guides/fine-tunes.md). Its license does not cover commercial use by an organization whose gross revenue was US$1,000,000 or more in its last fiscal year: [read its page](../guides/fine-tunes.md#its-license). | 18.1 GiB |
 | Swift 1.5 for 16 GB cards | `swift-1.5-27b-16g` | Swift 1.5 with a 3-bit trellis body; it answers to `swift-1.5-27b` on a 16 GB card. | 12.5 GiB |
 | Qwen3.8-Flash-Next | `qwen3.8-flash-next` | A 125B mixture-of-experts model with 6B active parameters, its experts re-quantized to 2.5 bits per weight on average. A VRAM cache holds the hot experts and the rest stream from host RAM. Optional image input. | 68.2 GiB with its MTP and vision companions |
-| Qwen4-35B-A3B (an experiment) | `qwen4-35b-a3b` (from 0.12.0 the family's name: its files are `qwen4-35b-a3b-nvfp4`, the default on a 32 GB Blackwell card, and `qwen4-35b-a3b-trellis-3bpw`) | The first experiment of 0.11.3, which may change in later releases; the 27B and Flash-Next are the stable models. A mixture-of-experts model with 3B active parameters, every expert in VRAM on a 32 GB Blackwell card: from 0.12.0 in NVFP4, as its published checkpoint stores them, with the DFlash2 drafter in the file, or at 3 bits per weight on average in the trellis file, 0.11.3's. Images, its own reasoning efforts and a context of 1,048,576 tokens on the RTX 5090; [its two files and what it does not do yet](../concepts/models-and-artifacts.md#qwen4-35b-a3b). | 31.3 GiB for the NVFP4 file, 25.5 GiB for the trellis file, each one `.ignis` file with its MTP head and vision tower |
+| Qwen4-35B-A3B (an experiment) | `qwen4-35b-a3b` (from 0.12.0 the family's name: its files are `qwen4-35b-a3b-nvfp4`, the default on a Blackwell card of 32 GB or more, and `qwen4-35b-a3b-trellis-3bpw`, the default on every other card that loads it) | The first experiment of 0.11.3, which may change in later releases; the 27B and Flash-Next are the stable models. A mixture-of-experts model with 3B active parameters, every expert in VRAM on a 32 GB Blackwell card: from 0.12.0 in NVFP4, as its published checkpoint stores them, with the DFlash2 drafter in the file, or at 3 bits per weight on average in the trellis file, 0.11.3's, which from 0.12.0 also loads on a card of 12 GB or more of every generation, part of its experts in host RAM below 24 GB (measured on an RTX 3090 and on RTX 50 cards of 16 and 12 GB). Images, its own reasoning efforts and a context of 1,048,576 tokens on the RTX 5090; [its two files and what it does not do yet](../concepts/models-and-artifacts.md#qwen4-35b-a3b). | 31.3 GiB for the NVFP4 file, 25.5 GiB for the trellis file, each one `.ignis` file with its MTP head and vision tower |
 | Qwen-Image-2.1-Turbo | `ignis-image-2.1-turbo` | The [image model](../api/images.md): generation and edits from up to ten input images. Its weights are for non-commercial use only. | 15.6 GiB |
 
 You can add models of your own with an
@@ -48,18 +48,25 @@ You can add models of your own with an
   - *Blackwell (compute capability 12.0).* One RTX 5090 (32 GB) or one RTX
     PRO 6000 Blackwell (96 GB) loads every model. The 16 GB class (RTX 5060 Ti
     16 GB, 5070 Ti, 5080) loads the 16 GB entries (the 27B, its uncensored
-    variant, Swift 1.5), on a profile derived rather than measured.
+    variant, Swift 1.5), on a profile derived rather than measured, and from
+    0.12.0 Qwen4-35B-A3B's trellis file, part of its experts in host RAM
+    ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
   - *Ampere.* The RTX 3090 and the RTX 3090 Ti (8.6, 24 GB) are
     supported, on the 16 GB entries (the 27B, its uncensored variant, Swift
-    1.5).
+    1.5). From 0.12.0 they load Qwen4-35B-A3B's trellis file too, checked on
+    an sm_86 card for correctness only.
   - *Ada.* The RTX 4090 (24 GB) and the 16 GB RTX 40 cards (RTX
     4060 Ti 16 GB, RTX 4080) are verified for correctness, on the same entries:
     the release's [sm_86 gate](../contributing/releases.md#the-sm_86-gate) (the
     model's quality, the kernel tests and a smoke test of the server) passed on
     an Ada Lovelace card (sm_89)
     ([the finding](../../findings/2026-11-08-sm86-gate-on-the-release-range.md)).
-  - *Reports from RTX 30 and RTX 40 cards.* The project has no such card, and
-    has measured no speed on one. Reports from people who have one are collected
+    From 0.12.0 the RTX 4090 and the 16 GB RTX 40 cards load Qwen4-35B-A3B's
+    trellis file too, measured on an RTX 3090 (not yet on an RTX 30 or RTX 40
+    card below 24 GB).
+  - *Reports from RTX 30 and RTX 40 cards.* The project has no such card; a
+    rented RTX 3090 measured Qwen4-35B-A3B's trellis file
+    ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)). Reports from people who have one are collected
     on [issue #643](https://github.com/gpillon/ignis/issues/643), one comment
     per card: the speeds the guide quotes for these cards will come from them.
   - *The 12 GB class.* A card below 14 GiB of total memory
@@ -85,14 +92,19 @@ You can add models of your own with an
     the class too, `qwen3.8-27b-abliterated-12g`, which answers to
     `qwen3.8-27b-abliterated` there
     ([the uncensored variant](../guides/uncensored.md#the-12-gb-artifact)).
+    From 0.12.0 the class loads Qwen4-35B-A3B's trellis file too, at a
+    context of 262,144 on four lanes, about half its experts off the card,
+    all of them in pinned host RAM, measured on an RTX 5070
+    ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
     Swift 1.5 has no build of the class: on a 12 GB card the server refuses
     it and every 16 GB entry, by name, before it unloads or fetches anything. A card of 10 or
     11 GB is read as the class and refused by its VRAM plan, which names the
     bytes it misses.
   - *Blackwell only.* The NVFP4 builds (the 27B, its uncensored variant,
-    Swift 1.5), Flash-Next, Qwen4-35B-A3B and the image model,
-    which also need a card of 32 GB or more, by their card class. On an RTX 30 or RTX 40 card the server
-    refuses them, and the NVFP4 builds' ids are served by their 16 GB entries
+    Swift 1.5, and from 0.12.0 Qwen4-35B-A3B's NVFP4 file), Flash-Next and the
+    image model, which also need a card of 32 GB or more, by their card class.
+    On an RTX 30 or RTX 40 card the server refuses them, and the ids of the
+    27B's and Swift 1.5's NVFP4 builds are served by their 16 GB entries
     (on a 12 GB card, the 27B's and its uncensored variant's by
     their 12 GB entries).
   - *The prefill on an RTX 30 or RTX 40 card.* Unset, the 27B reads a prompt

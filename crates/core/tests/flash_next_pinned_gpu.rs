@@ -35,7 +35,8 @@ fn prompt(len: usize, salt: u32) -> Vec<u32> {
 /// One load at `pinned_expert_bytes`: what it generated at one lane and at
 /// three, and its residency's descriptor; `None` on a skip.
 fn load_and_generate(pinned_expert_bytes: u64, prompts: &[Vec<u32>]) -> Option<(Vec<Vec<u32>>, Vec<Vec<u32>>, ResidencyDesc)> {
-    let options = EngineOptions { max_context_tokens: 8192, pinned_expert_bytes, ..EngineOptions::default() };
+    let expert_split = ignis_core::residency::ExpertSplit::Fixed(pinned_expert_bytes);
+    let options = EngineOptions { max_context_tokens: 8192, expert_split, ..EngineOptions::default() };
     let mut engine = match FlashNextEngine::load(&model_dir(), options) {
         Ok(engine) => engine,
         Err(e) => {

@@ -236,3 +236,42 @@ fn the_pinned_records_stream_once_each_with_their_bytes() {
         assert_eq!(staging, (layers.len() as u64 + 2) * heaviest);
     }
 }
+
+// ---- the host plan's expert lines (GitHub #857) -----------------------------
+
+/// The expert pool holds every projection outside the fixed part, whatever
+/// field split the cache: the fixture's records but the fixed ones, the
+/// fixed ones streaming through the layer buffers while the experts load. A
+/// device-only load holds no pool and streams every record; a load that fixes
+/// nothing holds the index's own pool.
+#[test]
+fn the_expert_pool_holds_every_projection_outside_the_fixed_part() {
+    use ignis_core::residency::load::host_expert_lines;
+    use ignis_core::residency::{fixed_part, ExpertSplit, ExpertTraffic};
+    let artifact = fixture::build("residency-fixed-part").expect("fixture artifact");
+    let reader = Reader::open(&artifact.path).expect("open");
+    let plan = flash_next::bind(&reader, &FlashNextGeometry::fixture()).expect("bind");
+    let index = &plan.experts;
+    let cat = catalog(index).expect("catalog");
+    let experts = index.experts_per_layer();
+    let keys = index.layers() * experts * 2;
+    let traffic = ExpertTraffic::new(&cat, (1..=(keys / 2) as u64).collect()).expect("traffic");
+    // Every projection a slot of its class, so the split can fix them all.
+    let capacity: [u32; KClass::COUNT] = std::array::from_fn(|i| cat.class_counts()[i] as u32);
+    let record = |key: usize| index.get(key / (2 * experts), (key / 2) % experts, ArtifactProjection::ALL[key % 2]).expect("indexed").bytes;
+    let whole = pool_layout(index).bytes;
+    let none = fixed_part(&cat, &traffic, capacity, 0, ExpertSplit::Fixed(0)).expect("nothing");
+    assert_eq!(host_expert_lines(index, &cat, &none, false).expect("lines"), (whole, 0));
+    assert_eq!(host_expert_lines(index, &cat, &none, true).expect("lines"), (0, stream_staging_bytes(index).expect("staging")));
+    let pooled: u64 = (0..KClass::COUNT).map(|i| u64::from(capacity[i]) * cat.slot_bytes_at(i)).sum();
+    for split in [ExpertSplit::Fixed(1), ExpertSplit::Lru(pooled / 2), ExpertSplit::Lru(0)] {
+        let fixed = fixed_part(&cat, &traffic, capacity, 0, split).expect("fits");
+        assert!(!fixed.is_empty(), "{split}");
+        let by_key = fixed.by_key(&cat);
+        let outside: u64 = (0..keys).filter(|&key| !by_key[key]).map(record).sum();
+        let (pool, staging) = host_expert_lines(index, &cat, &fixed, false).expect("lines");
+        assert_eq!(pool, outside, "{split}: every projection outside the fixed part");
+        assert_eq!(pool + fixed.bytes, whole, "{split}");
+        assert_eq!(staging, pinned_staging_bytes(index, &by_key).expect("staging"), "{split}");
+    }
+}

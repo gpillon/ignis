@@ -143,6 +143,7 @@ pub mod report;
 pub mod round_arms;
 pub mod sampling;
 pub mod small_card;
+pub mod step_parts;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod time;

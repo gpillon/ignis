@@ -82,14 +82,29 @@ with what each costs:
 
 Check `make config MODEL=flash-next` for the lines a start will use.
 
-**The pinned hot set** (`--vram-pinned-expert-bytes`, `IGNIS_VRAM_PINNED_EXPERT_BYTES`,
-`vram.pinned_expert_bytes`; 0 by default, `2G` under the `rtx5090` profile, ADR 0055). On a card whose expert cache
-holds only part of the experts, as on a 32 GB one, the load can keep its
-calibration-hottest experts in the cache for its whole life: whole experts,
-hottest first, until they reach the bytes named. They sit outside the cache's
-LRU, are never evicted or copied, and have no copy in RAM: the `expert_pool`
-line, and the process's RAM, shrink by their bytes. The trade is the LRU's
-slots they take. On the RTX 5090 (2026-10-18,
+**The expert cache's fixed part and its LRU** (ADR 0055). On a card whose
+expert cache holds only part of the experts, as on a 32 GB one, the cache is
+split in two: the **fixed part**, the **pinned hot set**, the
+calibration-hottest whole experts kept in the cache for the load's whole life,
+and the **LRU**, whose experts move, each with its copy in the **expert pool**
+in RAM. The fixed part sits outside the LRU, is never evicted or copied, and
+has no copy in RAM: the `expert_pool` line, which holds every expert outside
+it, and the process's RAM shrink by its bytes. One setting sizes it:
+`--vram-pinned-expert-bytes` (`IGNIS_VRAM_PINNED_EXPERT_BYTES`,
+`vram.pinned_expert_bytes`; 0 by default, `2G` of Flash-Next's under the
+`rtx5090` profile), whole experts, hottest first, until they reach the bytes
+named; or `--vram-expert-lru-bytes` (`vram.expert_lru_bytes`), the bytes the
+LRU keeps at least, the fixed part taking the rest. Naming both is refused,
+and the one named beats the profile's other; a pinned hot set of `0` is the
+default and names nothing. The load's
+`ignis.runtime.flash_next_plan` and `ignis.runtime.flash_next_host_plan`
+events name the split: `expert_split` (the setting that decided it),
+`expert_fixed_bytes`, `expert_lru_planned_bytes` (the LRU the plan left,
+where `vram.expert_lru_bytes` is what was asked) and `expert_pool_bytes`, and
+`GET /v1/config` in its `plan` ([the API](../api/index.md)), beside the
+prefill staging ring the load reserved (`prefill_staging_bytes`), which
+`ignis.model.loaded` names too. The trade
+is the LRU's slots the fixed part takes. On the RTX 5090 (2026-10-18,
 [finding](../../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md)) `1G`
 gave back 1.075 GB for no measurable decode cost, `2G` 2.149 GB for 0.1-0.2%
 of one-lane and 0.2-1.1% of three-lane decode, and `4G` 4.296 GB for 4.3% and
@@ -107,8 +122,9 @@ count the LRU's slots only, which rebalancing moves between the classes
 and which also grow by the staging ring's slots while it is lent ([the staging ring lent to the expert cache](vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)). A pin the cache cannot hold while every K class
 keeps the slots of the widest decode step (a verify round's rows under MTP)
 is refused at start, naming the most it can pin and where the value was set:
-the flag, the environment, a config file or the profile. A card that holds every expert keeps none in RAM already
-and ignores the field; the 27B refuses it.
+the flag, the environment, a config file or the profile; an LRU asked for less
+than those slots gets them. A card that holds every expert keeps none in RAM already
+and ignores both settings; the 27B refuses them.
 
 A host with RAM to spare can go the other way: `--ngram-hot-bytes auto`
 (`make MODEL=flash-next NGRAM_HOT_BYTES=auto`) gives the hot rows what the
@@ -122,8 +138,41 @@ NVMe was not measured.
 
 ## Host RAM for Qwen4-35B-A3B
 
-On a 32 GB card every expert of Qwen4-35B-A3B is in VRAM, so none
-is in host RAM. What it keeps there is its n-gram table, **11.5 GB**, held whole
+On a 32 or 24 GB card every expert of Qwen4-35B-A3B's trellis file is in
+VRAM, so none is in host RAM.
+
+**On a card that cannot hold every expert** (a 16 or 12 GB one, or a
+`--vram-budget-bytes` below them all) its experts offload as Flash-Next's do:
+the expert cache is a fixed part, the pinned hot set, with no copy in RAM, and
+an LRU whose experts the expert pool holds in pinned host RAM. The pool is
+every expert outside the fixed part: its 12.1 GB of experts (12,130,058,240
+bytes) less the fixed part's bytes, the plan's `expert_pool` line. From 0.12.0
+the NVFP4 file offloads the same way on a Blackwell card, its pool its 18.1 GB
+of experts (18,124,636,160 bytes) less the fixed part's, under the same LRU
+values: on `rtx-24gb`, where it offloads at 1M tokens, `4G` keeps about 11 GB
+of it out of host RAM, replayed at 4 lanes, for more expert traffic than the
+whole cache would read
+([replayed](../../findings/2026-12-09-qwen4-35b-a3bs-nvfp4-experts-offloaded-replayed-per-card-class.md)). The built-in
+profiles split the cache by the LRU's bytes,
+`--qwen435ba3b-vram-expert-lru-bytes`: 12 GiB on `rtx-16gb` and `rtx-12gb`,
+past every expert of the trellis file, so nothing of it is fixed there and the
+pool holds them all, and 4 GiB on `rtx5090` and `rtx-24gb`, which offload the
+trellis file only when something else holds the card, the fixed part taking the rest of the cache, hottest experts
+first ([measured](../../findings/2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md):
+on 12 and 16 GB cards every fixed part cost decode more expert traffic)
+([the expert cache's fixed part and its LRU](#host-ram-for-flash-next)).
+`--qwen435ba3b-vram-pinned-expert-bytes` names the fixed part's bytes instead.
+Its cache's floor is 3.5 GiB, where it writes alone at about half the speed of
+a load with every expert on the card
+([measured](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)):
+below it the start is refused, naming the bytes missing ([the KV pool](vram-and-kv-pool.md#the-kv-pool)).
+Under `rtx-16gb` and `rtx-12gb`, held to each class's memory on the RTX 5090,
+the host plan pinned 27.0 GB with the n-gram table whole: the experts
+12.1 GB, the table 11.5 GB, the KV-RAM arena 2 GiB, eight host slots 0.6 GB
+and the vision tower 0.5 GB. With the 4 GiB margin, 31.3 GB available holds it
+all; below about 19.8 GB, the plan with no table row, the start is refused
+([each card class](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
+Besides its experts, what it keeps there is its n-gram table, **11.5 GB**, held whole
 where the host has room for it: every built-in profile sets its
 `ngram.hot_bytes` to `auto` (the flag `--qwen435ba3b-ngram-hot-bytes`), which
 gives the table what the plan leaves after its other lines and the margin, so a

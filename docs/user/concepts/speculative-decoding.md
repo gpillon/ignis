@@ -482,11 +482,12 @@ alone writes 1.23 (prose) to 1.69 (code) times as fast as with speculation off,
 about 370 to 505 tokens a second against 300. Recorded agent requests write 1.45
 to 1.56 times as fast, and four requests at once 1.08 to 1.12 times
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)).
-With all eight lanes busy it drafts nothing. The
-`rtx-16gb` profile turns it on at 2 draft tokens and a row budget of 5, so that
-it drafts for one or two requests and steps aside from three
-([profiles](profiles.md#rtx-16gb)). On any other card it is **off until you turn
-it on** with `--spec-backend mtp`, and `--spec-backend off` turns it off. A load without speculation never opens the
+With all eight lanes busy it drafts nothing. `rtxpro6000` and `rtx-24gb` turn
+it on as `rtx5090` does, and the `rtx-16gb` and `rtx-12gb` profiles at 2 draft
+tokens and a row budget of 5, so that it drafts for one or two requests and
+steps aside from three ([profiles](profiles.md#rtx-16gb)). With no profile it is
+**off until you turn it on** with `--spec-backend mtp`, and `--spec-backend off`
+turns it off. A load without speculation never opens the
 companion. A load with it refuses, by name, a companion that is
 missing, is another model's, or was made for another copy of the artifact.
 
@@ -529,7 +530,7 @@ another model's, before the model's checksum is read and anything loads
 | Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | those of 2 that pay, each round, up to 2, 2, 1, 1; 0 (at 2) | those of 7 that pay, each round, up to 7, 3, 1, 1; 0 (at 7) |
 
 **Name its window.** A window a profile gives the head is the head's: under
-`rtx5090` and `rtx-16gb`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
+every built-in profile, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
 for `--qwen435ba3b-spec-draft-tokens N`; `--spec-backend dflash2
 --spec-draft-tokens N` for every model works too, N up to 7. A switch to
 Qwen4-35B-A3B drops a DFlash2 with no window of its own or with the 27B's past

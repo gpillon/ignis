@@ -46,4 +46,12 @@ enum class RouteSwitch { Unset, Ours, Vendored };
 // the variable, on any other value.
 RouteSwitch route_switch(const char *name);
 
+// GitHub #862: whether a load takes the routes only the sm_120a set's image holds, by the switch
+// IGNIS_SM120A_ROUTES: unset (or empty) or `1`, the card's own; `0`, none of those an older card
+// replaces, as on a card without that image (an RTX 30 or RTX 40), so the RTX 5090 runs the routes
+// those cards run. The NVFP4 decode kernel stays prepared: an NVFP4 file loads on Blackwell alone
+// and its decode has no other route. Throws std::invalid_argument, naming the variable, on any
+// other value.
+bool sm120a_routes();
+
 } // namespace ignis

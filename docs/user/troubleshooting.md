@@ -176,15 +176,24 @@ refused. Name one at most `--model-max-context`, or leave it `auto`, which
 never tries a width past the context
 ([the solo width](configuration/context-and-speculation.md#the-solo-width)).
 
-### Flash-Next refuses the start because the expert cache is below 12 GiB
+### An expert model refuses the start because the expert cache is below its floor
 
-Below 12 GiB the expert cache refuses the start, because decode slows sharply
-there. The message names the knobs that lift it: a smaller `--vram-kv-pool-bytes`,
-`--model-prefill-chunk` or `--vram-headroom-bytes`, or fewer
-`--reuse-retained-device`. `--vram-allow-expert-cache-below-floor` starts anyway
-with an `ignis.runtime.expert_cache_below_floor` warning. A cache too small for
+Below its model's floor the expert cache refuses the start, because decode
+is too slow there: 12 GiB on Flash-Next; 3.5 GiB on Qwen4-35B-A3B, about half
+its speed with every expert on the card.
+The message names the bytes missing and the knobs that free them: a smaller
+`--vram-kv-pool-bytes`, `--model-prefill-chunk` or `--vram-headroom-bytes`,
+fewer `--reuse-retained-device`, the drafter off (`--spec-backend off`), or a
+lower `--vram-context-priority`, which lets a context you did not set pay part
+of the shortfall ([context or experts](concepts/vram-plan.md#context-or-experts)).
+`--vram-allow-expert-cache-below-floor`, or a
+lower `--vram-expert-cache-floor-bytes`, starts anyway; the first with an
+`ignis.runtime.expert_cache_below_floor` warning. A cache too small for
 one decode step's experts is refused whatever the flag says
 ([VRAM budget](configuration/vram-and-kv-pool.md#the-kv-pool)).
+From 0.12.0 Qwen4-35B-A3B's NVFP4 file has the family's floor, the trellis
+file's, in the same bytes of cache
+([the VRAM plan](concepts/vram-plan.md)).
 
 ### `the routed experts are in the expert format nvfp4, whose kernels run on a card of the Blackwell generation (…) only: … is of the … generation`
 
@@ -192,8 +201,10 @@ From 0.12.0 a Qwen4-35B-A3B file whose routed experts are NVFP4,
 `qwen4-35b-a3b-nvfp4`, runs them on kernels built for Blackwell cards (RTX 50,
 RTX PRO) alone. On an RTX 30 or RTX 40 card the start is refused before
 anything loads, naming the card and its generation. The catalog lists the
-entry as unavailable there, and its download is refused. Neither of Qwen4-35B-A3B's files loads
-on such a card ([Qwen4-35B-A3B](concepts/models-and-artifacts.md#its-two-files)).
+entry as unavailable there, and its download is refused. Its trellis file,
+`qwen4-35b-a3b-trellis-3bpw`, loads on such a card of 12 GB or more, and
+`qwen4-35b-a3b` answers with it there
+([Qwen4-35B-A3B](concepts/models-and-artifacts.md#its-two-files)).
 
 ### `required artifact object is missing: layers.0.mlp.experts.….input_scale…` on an NVFP4 file
 
@@ -204,26 +215,6 @@ converter writes them: build the file again with `ignis-artifact-experts`,
 `convert` then `pack`
 ([a `.ignis` model](concepts/models-and-artifacts.md#a-ignis-model)), or
 download the catalog's file, `ignis-server model download qwen4-35b-a3b-nvfp4`.
-
-### `the routed experts are in the expert format nvfp4, which runs with every expert in VRAM, and the VRAM budget holds them at no context the plan tried`
-
-From 0.12.0 the NVFP4 file keeps every expert in VRAM (18.1 GB): no route
-reads one from host memory. The load lowers a context the profile or the
-default gave until every expert fits beside one full sequence. Where no context it
-tried leaves room, the start is refused, naming the bytes the budget lacks at
-the smallest context. Free the card, from another process or a
-`--vram-headroom-bytes` you raised, or load the trellis file, as the message
-says: `--model-id qwen4-35b-a3b-trellis-3bpw`, whose experts the plan can keep
-in host RAM ([the VRAM plan](concepts/vram-plan.md)).
-
-### `the routed experts are NVFP4, which load with every expert in VRAM: an expert cache of … bytes is … bytes short of their …`
-
-From 0.12.0 the NVFP4 file's expert cache must hold every expert, and a
-cache sized below them is refused at the load. A value you named and that never adapts
-leaves less: `--model-max-context`, `--vram-kv-pool-bytes`, more decode lanes
-or a smaller `--vram-budget-bytes`. Lower it by the bytes the message names,
-leave the context to the profile, which adapts, or load the trellis file,
-`--model-id qwen4-35b-a3b-trellis-3bpw`.
 
 ### `the metrics listener's default address could not be bound`
 
@@ -547,9 +538,9 @@ qwen3.8-flash-next` fetches both
 ([Flash-Next speculation](configuration/flash-next-mtp.md)).
 
 Qwen4-35B-A3B needs its own, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, which
-nothing downloads yet, or the `mtp` part of a `.ignis` file that holds it. The
-`rtx5090` and `rtx-16gb` profiles draft with it unasked, so a start under them
-needs it too, or `--qwen435ba3b-spec-backend off`. A refusal that names `pair.main` or a `model_id` means the
+nothing downloads yet, or the `mtp` part of a `.ignis` file that holds it.
+Every built-in profile drafts with it unasked, so a start under one needs it
+too, or `--qwen435ba3b-spec-backend off`. A refusal that names `pair.main` or a `model_id` means the
 companion beside the artifact is another model's, or was made for another copy of
 the artifact: use the one converted with yours
 ([speculative decoding](concepts/speculative-decoding.md#mtp-for-qwen4-35b-a3b)).
@@ -731,9 +722,9 @@ catalog states, are wrong ([an operator catalog](guides/operator-catalog.md#an-e
 
 The request, the switch or the download names a catalog entry that needs a
 newer GPU generation than this card's: an entry that states `generation:
-blackwell` (the NVFP4 builds, Flash-Next, Qwen4-35B-A3B, the
-image model) on an RTX 30
-or RTX 40 card. The message names the generation the entry needs and the card,
+blackwell` (the NVFP4 builds, Qwen4-35B-A3B's NVFP4 file among them,
+Flash-Next, the image model; from 0.12.0 Qwen4-35B-A3B's trellis file states
+none) on an RTX 30 or RTX 40 card. The message names the generation the entry needs and the card,
 its name, compute capability and generation, and the entry's class as well
 when that is above the card's too; the loaded model keeps serving, and a start
 that would load it is refused. On such a card name `qwen3.8-27b`,

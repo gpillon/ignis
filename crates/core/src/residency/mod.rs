@@ -33,8 +33,9 @@
 //!   [`ExpertCatalog::total_bytes`], filled at load layer by layer from the
 //!   artifact's expert index (offset per (layer, expert, projection)).
 //! - **Device, reserved at load as [`ExpertCachePlan`]'s lines:** the
-//!   class pools, one per class slot; the prefill staging ring (none on a device-only load, which
-//!   never stages: [`staging_ring_bytes_for`]); the tables — per projection its
+//!   class pools, one per class slot; the prefill staging ring, two layers of the projections
+//!   outside the fixed part (none on a device-only load, which never stages:
+//!   [`staging_ring_bytes_for`]); the tables — per projection its
 //!   slot-table entry (`crate::moe::MoeSlot`, 16 bytes: device address and
 //!   its format's tag, `k2`, a layer's table indexed `expert · 2 + projection`, what spec 02's
 //!   expert kernels read) and its slot (or none), per slot its owner key and
@@ -109,14 +110,17 @@ pub use host_memory::available_physical_bytes;
 pub use counters::{LendingCounters, ResidencyCounters, ResidencyMirror};
 pub use plan::{
     ClassPool, EXPERT_CACHE_FLOOR_BYTES, ExpertCachePlan, ExpertCachePlanError,
-    ExpertCacheRequest, ExpertTraffic, DEFAULT_HOST_MARGIN_BYTES, HOST_PLAN_LINES, human_bytes, HostPlan, HostPlanError,
+    ExpertCacheRequest, ExpertSplit, ExpertTraffic, DEFAULT_HOST_MARGIN_BYTES, FixedPartShort, HOST_PLAN_LINES,
+    human_bytes, HostPlan, HostPlanError,
     HostPlanRequest, MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES, MEASURED_THREE_ROW_PREFETCH_BUDGET_BYTES,
-    PinRefused, PinnedExperts, TrafficMismatch, default_prefetch_budget, holds_every_expert, min_slots_per_class,
-    ngram_hot_rows_room, offloaded_nvfp4_refusal, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
-    residency_table_bytes, staging_ring_bytes_for, warm_start_order, VISION_WAYS_OUT,
+    PinRefused, PinnedExperts, TrafficMismatch, default_prefetch_budget,
+    expert_cache_floor_bytes, fixed_part, holds_every_expert, min_slots_per_class,
+    ngram_hot_rows_room, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
+    residency_table_bytes, settle_staging_ring, settle_staging_ring_keeping_items, staging_ring_bytes_for,
+    staging_ring_bytes_outside, staging_ring_bytes_reserved, warm_start_order, VISION_WAYS_OUT,
 };
 pub use lend::{lend_slots, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};
 pub use policy::{
     Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, HandBack, LayerStep, Lend, LendCounts, Phase, PolicyConfig,
-    PrefetchBudget, Rebalance, ResidencyModel, StepError, StepOutcome, Transfer,
+    PrefetchBudget, Rebalance, ResidencyModel, StepError, StepOutcome, SwapError, Transfer,
 };

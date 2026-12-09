@@ -397,10 +397,11 @@ impl FieldMeta {
     }
 
     /// GitHub #783: whether the field is one of the expert cache's levers
-    /// ([`super::EXPERT_CACHE_LEVERS`]), which only a load whose experts
-    /// stream runs. The 27B, which has no expert cache, ignores a value named
-    /// for it, neither refused nor dropped, as a load whose cache holds every
-    /// expert does (GitHub #729's rule).
+    /// ([`super::EXPERT_CACHE_LEVERS`]: its rebalancing and lending, its
+    /// floor and split, and the context priority), which only a load whose
+    /// experts stream runs. The 27B, which has no expert cache, ignores a
+    /// value named for it, neither refused nor dropped, as a load whose cache
+    /// holds every expert does (GitHub #729's rule).
     pub fn is_expert_cache_lever(&self) -> bool {
         self.group == "vram" && super::EXPERT_CACHE_LEVERS.contains(&self.name)
     }

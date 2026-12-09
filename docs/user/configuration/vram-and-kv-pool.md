@@ -20,11 +20,11 @@ start):
 
 - **Resident** — the 27B always, and Flash-Next on a card that holds every
   expert (around 96 GB): the pool takes the rest of the VRAM budget. On
-  Flash-Next that rest includes the 1.57 GB a prefill staging ring would
-  take: every expert has its slot, so nothing stages and the plan reserves
-  no ring (`prefill_staging_bytes` 0). That is ~5,825 pages, ~373K tokens,
-  more than a plan with the ring (arithmetic from the plan, not measured on
-  the card).
+  Flash-Next that rest includes the 1.57 GB a prefill staging ring of two
+  whole layers would take: every expert has its slot, so nothing stages and
+  the plan reserves no ring (`prefill_staging_bytes` 0). That is ~5,825
+  pages, ~373K tokens, more than a plan with the ring (arithmetic from the
+  plan, not measured on the card).
 - **Offloaded** — Flash-Next on a card whose experts stream over PCIe, as on
   a 32 GB 5090: the pool is reserved first, **524,288 tokens** shared by the
   lanes, and the expert cache takes the rest. The pool never holds more than
@@ -62,8 +62,13 @@ arrival: an `agent` request never moves an `interactive` one, nor an older
 `agent` one, and a sequence that moved comes back before anything that ranks
 below it.
 
-Below 12 GiB the expert cache refuses the start: decode slows sharply there.
-The message names the knobs that lift it: a smaller `--vram-kv-pool-bytes`,
+Below its model's floor the expert cache refuses the start: decode is too slow
+there. The floor is 12 GiB on Flash-Next and 3.5 GiB on Qwen4-35B-A3B,
+where its writing alone falls to about half the speed of a load with every
+expert on the card, falling steadily with the cache, with no cliff
+([measured](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md));
+`--vram-expert-cache-floor-bytes` names another. The message names the bytes
+missing and the knobs that lift the cache: a smaller `--vram-kv-pool-bytes`,
 `--model-prefill-chunk` or `--vram-headroom-bytes`, or fewer `--reuse-retained-device`.
 `--vram-allow-expert-cache-below-floor` starts anyway, with an
 `ignis.runtime.expert_cache_below_floor` warning carrying the cache, the floor
@@ -123,9 +128,12 @@ settings, with no warning.
 ## The staging ring lent to the expert cache
 
 Flash-Next's VRAM plan holds a prefill staging ring (`prefill_staging`, two
-layers' worth of experts, 1.57 GB on the RTX 5090) that only a prefill chunk
-and an image encode use: a decode miss takes a slot of the cache, never the
-ring. The ring is lent to the expert cache while no prefill runs,
+layers of the experts outside the cache's fixed part, 1.57 GB on the RTX 5090)
+that only a prefill chunk and an image encode use: a decode miss takes a slot
+of the cache, never the ring. A fixed expert is always in VRAM and never
+passes through the ring, so a larger fixed part makes the ring smaller and
+the cache larger by as much; a cache with no fixed part keeps two whole
+layers. The ring is lent to the expert cache while no prefill runs,
 as more slots of the K-class pools: the slots the load's split would add for
 that many more bytes. Decode then misses as a cache 1.57 GB larger does. Before
 the next prefill chunk or image encode the cache hands the ring back: each
@@ -169,8 +177,9 @@ both ignore the two settings, with no warning.
 
 Qwen4-35B-A3B takes the expert cache's settings too, which the
 table marks Flash-Next only. On a 32 GB card its experts fit whole: it streams
-none and ignores them, but for the one that lifts the floor, which it has no
-need of.
+none and ignores them. On a smaller card, or under a smaller
+`--vram-budget-bytes`, they stream as Flash-Next's do, its cache split by the
+profile's LRU bytes ([Host RAM for Qwen4-35B-A3B](host-ram.md#host-ram-for-qwen4-35b-a3b)).
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
@@ -178,8 +187,10 @@ need of.
 | `--vram-budget-bytes <b>` | `IGNIS_VRAM_BUDGET_BYTES` | derived | The device memory the whole process may hold, weights included. More than is free refuses the start. |
 | `--vram-allow-oversubscription` | `IGNIS_VRAM_ALLOW_OVERSUBSCRIPTION` | off | With `--vram-budget-bytes` only: start above free memory (or below the plan's minimum) with a warning instead of a refusal. On Windows that pages. Both models. |
 | `--vram-adapt-spare-tokens <tokens>` | `IGNIS_VRAM_ADAPT_SPARE_TOKENS` | `65536` | The 27B only: at more than one decode lane, a context its load adapts is kept only when the KV pool holds it and a spare reservation of this many tokens, room for a second request ([Adaptation](index.md)); `0`, one sequence is enough. At one lane the plan's own floor decides. A Flash-Next start refuses it. |
-| `--vram-allow-expert-cache-below-floor` | `IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR` | off | Flash-Next only: start with an expert cache below its 12 GiB floor, with a warning ([above](#the-kv-pool)). The 27B, which has no expert cache, refuses it. (`make` knob `ALLOW_EXPERT_CACHE_BELOW_FLOOR=1`.) |
-| `--vram-pinned-expert-bytes <b>` | `IGNIS_VRAM_PINNED_EXPERT_BYTES` | `0`; `2G` under the `rtx5090` profile | Flash-Next only: the calibration-hottest experts held in the expert cache for the whole load, outside its LRU, with no copy in RAM, up to these bytes: the RAM the experts take shrinks by as much ([Host RAM for Flash-Next](host-ram.md#host-ram-for-flash-next)). `0` pins none. A pin that cannot leave every class the slots of the widest decode step (under MTP a verify round's lanes x (drafts + 1)) is refused, naming the most it can pin. The 27B refuses it when named, and passes the profile's value over. (`make` knob `PINNED_EXPERT_BYTES`.) |
+| `--vram-allow-expert-cache-below-floor` | `IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR` | off | An expert model's: start with an expert cache below its floor (12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning ([above](#the-kv-pool)). The 27B, which has no expert cache, ignores it. (`make` knob `ALLOW_EXPERT_CACHE_BELOW_FLOOR=1`.) |
+| `--vram-expert-cache-floor-bytes <b>` | `IGNIS_VRAM_EXPERT_CACHE_FLOOR_BYTES` | the model's: `12G` on Flash-Next, `3584M` (3.5 GiB) on Qwen4-35B-A3B | An expert model's: the smallest expert cache an offloaded load starts with; below it the start is refused, naming the bytes missing ([above](#the-kv-pool)). The 27B ignores it. |
+| `--vram-pinned-expert-bytes <b>` | `IGNIS_VRAM_PINNED_EXPERT_BYTES` | `0`; `2G` of Flash-Next's under the `rtx5090` profile | The expert cache's fixed part, the pinned hot set: the calibration-hottest experts held in the cache for the whole load, outside its LRU, with no copy in RAM, up to these bytes: the RAM the experts take shrinks by as much ([Host RAM for Flash-Next](host-ram.md#host-ram-for-flash-next)). `0`, the default, names nothing: `--vram-expert-lru-bytes`, or a profile's, splits the cache if set, else nothing is fixed. Not with `--vram-expert-lru-bytes`. A pin that cannot leave every class the slots of the widest decode step (under MTP a verify round's lanes x (drafts + 1)) is refused, naming the most it can pin. The 27B ignores it. (`make` knob `PINNED_EXPERT_BYTES`.) |
+| `--vram-expert-lru-bytes <b>` | `IGNIS_VRAM_EXPERT_LRU_BYTES` | unset: the profile's (Qwen4-35B-A3B: `4G` under `rtx5090` and `rtx-24gb`, `12G` under `rtx-16gb` and `rtx-12gb`), else the whole cache | The expert cache's LRU: the bytes whose experts move, each with its copy in RAM. The LRU keeps at least these, and the fixed part takes the rest, hottest experts first; never fewer than the widest decode step's slots. Not with `--vram-pinned-expert-bytes`; named, it beats the profile's pinned hot set. The 27B ignores it. |
 | `--vram-expert-rebalance <on\|off>` | `IGNIS_VRAM_EXPERT_REBALANCE` | `on` | Flash-Next only: the expert cache's K-class pools follow the decode traffic ([above](#the-expert-caches-split)). `off` keeps the split made at load for the whole load. A reload applies a change. The 27B ignores it, as it does the four below. |
 | `--vram-expert-rebalance-rounds <n>` | `IGNIS_VRAM_EXPERT_REBALANCE_ROUNDS` | `16` | Flash-Next only: the decode rounds from one rebalancing check to the next, 1 to 1,000,000; a check moves at most one extent. |
 | `--vram-expert-extent-bytes <b>` | `IGNIS_VRAM_EXPERT_EXTENT_BYTES` | `64M` | Flash-Next only: the expert cache's unit of movement, the most an extent holds, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save. It also cuts the staging ring's lent slots into extents (`--vram-expert-lend`), with rebalancing off as well. `32M` to `256M`. |
