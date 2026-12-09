@@ -323,9 +323,27 @@ the checkpoint. Against the BF16 model, measured on the RTX 5090 with the
 reference expert kernels, the written tokens' divergence is 0.85 times the
 trellis file's, and the prompt's 1.13 times
 ([the finding](../../findings/2026-12-08-qwen4-35b-a3bs-nvfp4-experts-against-bf16-on-the-reference-kernels.md)):
-better where the model writes, a little worse where it reads. The served
-kernels' figures and its speed's measured values follow. Which file is the 32 GB class's default may change
-with them: `--model-id` with either id loads that file whatever the default.
+better where the model writes, a little worse where it reads. Served on the
+RTX 5090 against the trellis file, it gives a prompt's first token 15-18%
+sooner and writes within -3% and +4% of it
+([the served finding](../../findings/2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)).
+
+#### Which file `qwen4-35b-a3b` loads
+
+From 0.12.0 the family's name answers with one file on each card: a start
+naming `qwen4-35b-a3b` loads it, fetching it first when it is not under
+`--download-path`, and `model download qwen4-35b-a3b` fetches it. On a card
+Qwen4-35B-A3B loads on:
+
+| Card | `qwen4-35b-a3b` loads | Host RAM | The other file |
+|---|---|---|---|
+| Blackwell, 32 GB or more: the RTX 5090, the RTX PRO 6000 | The NVFP4 file, 34 GB | None of its experts: its n-gram table, up to 11.5 GB, and 0.6 GB more with images | The trellis file, by its id: `--model-id qwen4-35b-a3b-trellis-3bpw`, or `model download qwen4-35b-a3b-trellis-3bpw`; 0.11.3's file under `--download-path` is kept, not fetched again |
+| Blackwell, below 32 GB | The trellis file, 27 GB | [Host RAM for Qwen4-35B-A3B](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b) | The NVFP4 file, by its path (`--model-artifact`): its id is refused below the 32 GB class, `409 model_above_card_class`, and `model download` refuses it there too; the file is in [its repository](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) |
+| RTX 30 or RTX 40 | The trellis file, 27 GB | [Host RAM for Qwen4-35B-A3B](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b) | None: NVFP4 experts run on a Blackwell card only, so the NVFP4 file is refused by its id with `409 model_above_gpu_generation`, and by its path at the load |
+
+With no card read, `model download qwen4-35b-a3b` fetches the NVFP4 file, the
+largest class's. `--model-id` with either id loads that file wherever its
+entry loads, whatever the name answers with.
 
 ### The image model
 

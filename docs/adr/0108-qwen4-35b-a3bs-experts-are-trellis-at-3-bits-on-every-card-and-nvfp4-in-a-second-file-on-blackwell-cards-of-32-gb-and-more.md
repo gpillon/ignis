@@ -25,6 +25,9 @@ one.
     VRAM it lacks and the trellis id. The kernels read their records through the residency's slot table, so a later
     residency can offload them unchanged.
   - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
+- **Each card's file, the owner's choice.** `qwen4-35b-a3b` answers with the trellis file on every card older than
+  Blackwell and with the NVFP4 file on a Blackwell card of 32 GB or more, for the numbers below. A Blackwell card
+  below 32 GB keeps the trellis file until both files are measured on its class.
 - **The default on Blackwell cards of 32 GB and more.** The family name `qwen4-35b-a3b` answers there with the NVFP4
   file, measured on the RTX 5090: a prompt's first token 15-18% sooner from 8,192 tokens up in every drafting arm,
   writing within -3 to +4%, the written tokens nearer BF16 and the prompt's further, and half the KV room or less,
