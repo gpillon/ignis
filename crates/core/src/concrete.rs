@@ -4891,10 +4891,9 @@ impl ConcreteScheduler {
 
     /// A retained blob KV-RAM is writing to the disk to make room for other
     /// retained state gives way to a live move that needs the disk (GitHub
-    /// #765, ADR 0045), or to the next victim's departure that makes a move
-    /// into KV-RAM its room (GitHub #766, #922): the write is withdrawn, its
-    /// windows not yet written dropped, and the disk's ledger takes its
-    /// charge back now. The blob
+    /// #765, ADR 0045), or to the departure that makes a move into KV-RAM its
+    /// room (GitHub #766, #922): the write is withdrawn, its windows not yet
+    /// written dropped, and the disk's ledger takes its charge back now. The blob
     /// stays in KV-RAM (GitHub #828): nothing needed its room yet. It ranks
     /// again once the backend reports its span back ([`Self::disk_event`]).
     /// Returns whether a write gave way.
@@ -7183,16 +7182,15 @@ mod tests {
         assert!(!next.iter().any(|e| matches!(e, SchedEvent::DiskFailure { .. })));
     }
 
-    /// GitHub #922: the admission's count reads a write for retained state as
-    /// the move into KV-RAM does. KV-RAM, 230 bytes, holds turn 0's
-    /// checkpoint and turn 1's, the larger, and is writing turn 0's blob to
-    /// the disk to keep room standing for turn 2's. A move whose room needs
-    /// that commit and turn 1's departure both is not counted, and the write
-    /// carries on for it. One whose room turn 1's departure alone makes is
-    /// counted with turn 1's file, which belongs to the move, and the write
-    /// gives way to that file, turn 0's blob staying in KV-RAM.
-    #[test]
-    fn the_count_passes_a_move_into_kv_ram_exactly_where_the_write_for_retained_state_gives_way_and_counts_the_file_it_gives_way_to() {
+    /// GitHub #922's load: KV-RAM of `kv_ram` bytes, its arena as large, holds
+    /// turn 0's checkpoint, 66 tokens, and turn 1's, 130, priced by
+    /// `sections`, and is writing turn 0's blob to a volume of `volume` bytes
+    /// to keep room standing for turn 2's, a write of 1,000 advances.
+    fn kv_ram_writing_turn_0(
+        sections: crate::mock::MockSections,
+        kv_ram: u64,
+        volume: u64,
+    ) -> (ConcreteScheduler, Arc<MockCompute>) {
         let turn = |start: u32, prompt: u32| RequestInput {
             decision: None,
             model: "qwen3.8-27b".into(),
@@ -7208,9 +7206,8 @@ mod tests {
             grammar: None,
             warm_up: false,
         };
-        let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 1 };
-        let disk = crate::mock::FakeDisk { room_bytes: 1 << 30, window_bytes: u64::MAX, advances_per_window: 1000 };
-        let compute = Arc::new(MockCompute::with_sections(sections).with_disk(disk).with_arena(230));
+        let disk = crate::mock::FakeDisk { room_bytes: volume, window_bytes: u64::MAX, advances_per_window: 1000 };
+        let compute = Arc::new(MockCompute::with_sections(sections).with_disk(disk).with_arena(kv_ram));
         let mut sched = ConcreteScheduler::with_config(
             SchedulerConfig {
                 model: "qwen3.8-27b".into(),
@@ -7218,7 +7215,7 @@ mod tests {
                 max_sequence_tokens: 1024,
                 kv_capacity_pages: 256,
                 kv_page_tokens: 16,
-                host_capacity_bytes: 230,
+                host_capacity_bytes: kv_ram,
                 kv_disk_capacity_bytes: 1 << 20,
                 kv_disk_restore_floor_tokens: 1,
                 prompt_reuse: true,
@@ -7241,6 +7238,21 @@ mod tests {
             vec![(DiskBlob::Checkpoint(0), DiskSource::KvRam)],
             "KV-RAM is writing turn 0's blob"
         );
+        (sched, compute)
+    }
+
+    /// GitHub #922: the admission's count reads a write for retained state as
+    /// the move into KV-RAM does. KV-RAM, 230 bytes, holds turn 0's
+    /// checkpoint and turn 1's, the larger, and is writing turn 0's blob to
+    /// the disk to keep room standing for turn 2's. A move whose room needs
+    /// that commit and turn 1's departure both is not counted, and the write
+    /// carries on for it. One whose room turn 1's departure alone makes is
+    /// counted with turn 1's file, which belongs to the move, and the write
+    /// gives way to that file, turn 0's blob staying in KV-RAM.
+    #[test]
+    fn the_count_passes_a_move_into_kv_ram_exactly_where_the_write_for_retained_state_gives_way_and_counts_the_file_it_gives_way_to() {
+        let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 1 };
+        let (mut sched, compute) = kv_ram_writing_turn_0(sections, 230, 1 << 30);
         let in_kv_ram = |sched: &ConcreteScheduler, publisher: RequestId| {
             let entry = sched.checkpoints.entries().iter().find(|e| e.publisher == publisher && e.tier == ReuseSource::KvRam);
             entry.map(|e| sections.blob_bytes(e.tokens))
@@ -7270,5 +7282,31 @@ mod tests {
             "to turn 1's file"
         );
         assert_eq!(in_kv_ram(&sched, 0), Some(67), "and turn 0's blob stays in KV-RAM");
+    }
+
+    /// GitHub #922: where the disk does not take the retained state a write
+    /// for retained state gives way to, that state is given up, as a
+    /// retained victim the disk turns away always is, and the count passes
+    /// the move counting no file. At 64 bytes a token the volume holds turn
+    /// 0's file and never turn 1's larger one: the move's room is made at
+    /// once, turn 0's blob staying in KV-RAM.
+    #[test]
+    fn the_count_passes_a_move_whose_write_for_retained_state_gives_way_to_retained_state_the_disk_turns_away_counting_no_file() {
+        let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 64 };
+        let (x, y) = (sections.blob_bytes(66), sections.blob_bytes(130));
+        assert!(disk_file_bytes(y) > disk_file_bytes(x), "turn 1's file is larger than turn 0's");
+        let (mut sched, compute) = kv_ram_writing_turn_0(sections, 230 * 64, disk_file_bytes(x));
+        assert_eq!(sched.host.used_bytes(), x + y, "turns 0 and 1's checkpoints are what KV-RAM holds");
+        // 110 tokens' bytes: turn 0's commit leaves 130 + 110 tokens' over
+        // 230 tokens' KV-RAM, and turn 1's departure 66 + 110, under it.
+        let bytes = 110 * 64;
+        assert_eq!(sched.move_could_start(bytes, true, 0), (CanMove::Yes, None), "the count passes the move, counting no file");
+        let mut events = Vec::new();
+        assert_eq!(sched.make_host_room_for_bytes(bytes, &mut events), KvRamRoom::Made, "and its room is made now");
+        assert_eq!(compute.disk_withdrawals(), vec![DiskBlob::Checkpoint(0)], "the write gave way");
+        assert_eq!(compute.disk_spills().len(), 1, "and nothing else was written");
+        let tier = |publisher: RequestId| sched.checkpoints.entries().iter().find(|e| e.publisher == publisher).map(|e| e.tier);
+        assert_eq!(tier(1), None, "turn 1's checkpoint was given up");
+        assert_eq!(tier(0), Some(ReuseSource::KvRam), "and turn 0's blob stays in KV-RAM");
     }
 }
