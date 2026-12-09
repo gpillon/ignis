@@ -477,15 +477,16 @@ struct Transcription {
     /// A window was pushed and its refresh, when streaming, is the next step.
     refresh_due: bool,
     reply: Option<oneshot::Sender<Result<Done, Failure>>>,
+    /// What the last step found, sent as the reply once the job's room in
+    /// the queue is given back ([`Job::answer`]).
+    result: Option<Result<Done, Failure>>,
     began: Option<Instant>,
 }
 
 impl Transcription {
     fn finish(&mut self, result: Result<Done, Failure>) -> Step {
         self.session = None;
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(result);
-        }
+        self.result = Some(result);
         Step::Done
     }
 
@@ -545,6 +546,12 @@ impl Job for Transcription {
                 self.finish(Ok(Done { transcript, computed: began.elapsed() }))
             }
             Err(fault) => self.finish(Err(Failure::Fault(fault))),
+        }
+    }
+
+    fn answer(&mut self) {
+        if let (Some(reply), Some(result)) = (self.reply.take(), self.result.take()) {
+            let _ = reply.send(result);
         }
     }
 }
@@ -652,6 +659,7 @@ pub(crate) async fn create_transcription(State(server): State<Arc<Server>>, mult
         emitted: String::new(),
         refresh_due: false,
         reply: Some(reply),
+        result: None,
         began: None,
     };
     // The deadline runs from admission (ADR 0058), the queue's wait included.

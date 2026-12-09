@@ -36,6 +36,11 @@ pub trait Job: Send {
     /// One unit of work (a window, a refresh, a step of the commit), on the
     /// worker thread.
     fn step(&mut self) -> Step;
+    /// Answer the request, on the worker thread, after the step that
+    /// returned [`Step::Done`] and once the job's room in the queue is given
+    /// back: a client that hears the answer and sends its next request at
+    /// once finds the room the job left (GitHub #916).
+    fn answer(&mut self) {}
 }
 
 /// What a step left to do.
@@ -334,13 +339,27 @@ impl Shared {
                 self.touch();
                 let mut state = self.lock();
                 state.stepping = None;
-                match step {
+                let ended = match step {
                     // Back to the front: first in, first out, with the
                     // interactive tasks in the gap.
-                    Step::More => state.batch.push_front(entry),
-                    Step::Done => self.learn(entry.job.audio_seconds(), entry.computed),
-                }
+                    Step::More => {
+                        state.batch.push_front(entry);
+                        None
+                    }
+                    Step::Done => {
+                        self.learn(entry.job.audio_seconds(), entry.computed);
+                        Some(entry)
+                    }
+                };
                 self.queue_changed(&state);
+                drop(state);
+                // The answer goes once the room is given back: a client that
+                // hears it and sends its next request at once finds the room,
+                // not this job still counted (GitHub #916). An answer that
+                // panics is over, as a step that does.
+                if let Some(mut entry) = ended {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entry.job.answer()));
+                }
                 continue;
             }
             // Nothing to do: wait, for work or for the idle clock.
@@ -712,6 +731,46 @@ mod tests {
         assert_eq!(full.retry_after_secs, 1, "a 2 s clip is a second away");
         open(&held);
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)).unwrap(), "a");
+    }
+
+    /// GitHub #916: a job answers its request once its room is given back,
+    /// so a requester that hears the answer and sends the next at once is
+    /// taken, not refused for the job it just heard from. The answer holds
+    /// the worker until the next is submitted: whatever the worker does
+    /// after it, the next comes first.
+    #[test]
+    fn a_job_answers_once_its_room_is_given_back() {
+        struct Answers {
+            answered: mpsc::Sender<()>,
+            hold: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Job for Answers {
+            fn audio_seconds(&self) -> f64 {
+                1.0
+            }
+            fn step(&mut self) -> Step {
+                Step::Done
+            }
+            fn answer(&mut self) {
+                let _ = self.answered.send(());
+                let (gate, opened) = &*self.hold;
+                let mut open = gate.lock().unwrap();
+                while !*open {
+                    open = opened.wait(open).unwrap();
+                }
+            }
+        }
+        let (worker, _) = worker();
+        let (answered, heard) = mpsc::channel();
+        let held = gate();
+        worker.submit(Box::new(Answers { answered, hold: Arc::clone(&held) }), 0).unwrap();
+        heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, _) = mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let next = worker.submit(job("next", 1, 1.0, &log, &done), 0);
+        // The answer ends before any assertion, so the worker can stop.
+        open(&held);
+        next.expect("the room of the job that answered is given back before its answer");
     }
 
     /// A job whose executor panics ends there, and the worker serves the next.
