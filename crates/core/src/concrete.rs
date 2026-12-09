@@ -7146,4 +7146,93 @@ mod tests {
         );
         assert!(!next.iter().any(|e| matches!(e, SchedEvent::DiskFailure { .. })));
     }
+
+    /// GitHub #922: the admission's count reads a write for retained state as
+    /// the move into KV-RAM does. KV-RAM, 230 bytes, holds turn 0's
+    /// checkpoint and turn 1's, the larger, and is writing turn 0's blob to
+    /// the disk to keep room standing for turn 2's. A move whose room needs
+    /// that commit and turn 1's departure both is not counted, and the write
+    /// carries on for it. One whose room turn 1's departure alone makes is
+    /// counted with turn 1's file, which belongs to the move, and the write
+    /// gives way to that file, turn 0's blob staying in KV-RAM.
+    #[test]
+    fn the_count_passes_a_move_into_kv_ram_exactly_where_the_write_for_retained_state_gives_way_and_counts_the_file_it_gives_way_to() {
+        let turn = |start: u32, prompt: u32| RequestInput {
+            decision: None,
+            model: "qwen3.8-27b".into(),
+            tokens: (start..start + prompt).collect(),
+            params: DecodeParams { max_tokens: Some(8), ..DecodeParams::default() },
+            multimodal: None,
+            opener_tokens: Some(prompt - 4),
+            user_turn_tokens: None,
+            system_block_tokens: None,
+            reuse_boundaries: Vec::new(),
+            constrained: None,
+            forced_literal: None,
+            grammar: None,
+            warm_up: false,
+        };
+        let sections = crate::mock::MockSections { image_bytes: 1, bytes_per_token: 1 };
+        let disk = crate::mock::FakeDisk { room_bytes: 1 << 30, window_bytes: u64::MAX, advances_per_window: 1000 };
+        let compute = Arc::new(MockCompute::with_sections(sections).with_disk(disk).with_arena(230));
+        let mut sched = ConcreteScheduler::with_config(
+            SchedulerConfig {
+                model: "qwen3.8-27b".into(),
+                max_in_flight: 8,
+                max_sequence_tokens: 1024,
+                kv_capacity_pages: 256,
+                kv_page_tokens: 16,
+                host_capacity_bytes: 230,
+                kv_disk_capacity_bytes: 1 << 20,
+                kv_disk_restore_floor_tokens: 1,
+                prompt_reuse: true,
+                retained_slots: 2,
+                ..SchedulerConfig::default()
+            },
+            compute.clone(),
+        )
+        .with_room_standing(RoomStanding::Off);
+        for (start, prompt) in [(1000, 70), (2000, 134), (3000, 70)] {
+            sched.submit(turn(start, prompt), RequestClass::Agent).unwrap();
+            while !sched.is_idle() {
+                sched.advance();
+            }
+        }
+        sched.room_standing = RoomStanding::Displacing;
+        sched.keep_room_standing(&mut Vec::new());
+        assert_eq!(
+            compute.disk_spills(),
+            vec![(DiskBlob::Checkpoint(0), DiskSource::KvRam)],
+            "KV-RAM is writing turn 0's blob"
+        );
+        let in_kv_ram = |sched: &ConcreteScheduler, publisher: RequestId| {
+            let entry = sched.checkpoints.entries().iter().find(|e| e.publisher == publisher && e.tier == ReuseSource::KvRam);
+            entry.map(|e| sections.blob_bytes(e.tokens))
+        };
+        let held = (in_kv_ram(&sched, 0), in_kv_ram(&sched, 1), sched.host.used_bytes());
+        assert_eq!(held, (Some(67), Some(131), 198), "turns 0 and 1's checkpoints are what KV-RAM holds");
+        let mut events = Vec::new();
+
+        // 171 bytes: turn 0's commit leaves 131 + 171 and turn 1's departure
+        // 67 + 171, both over 230.
+        assert_eq!(sched.move_could_start(171, true, 0), (CanMove::No, None), "the count passes no move needing both");
+        assert_eq!(sched.make_host_room_for_bytes(171, &mut events), KvRamRoom::Coming, "the move waits");
+        assert!(compute.disk_withdrawals().is_empty(), "for the write, which carries on");
+
+        // 110 bytes: turn 0's commit leaves 131 + 110, over 230, and turn 1's
+        // departure 67 + 110, under it.
+        assert_eq!(
+            sched.move_could_start(110, true, 0),
+            (CanMove::Yes, Some(131)),
+            "the count passes the move that turn 1's departure alone makes room for, and counts turn 1's file"
+        );
+        assert_eq!(sched.make_host_room_for_bytes(110, &mut events), KvRamRoom::Coming, "the move waits");
+        assert_eq!(compute.disk_withdrawals(), vec![DiskBlob::Checkpoint(0)], "for turn 1's file alone: the write gave way");
+        assert_eq!(
+            compute.disk_spills()[1..],
+            [(DiskBlob::Checkpoint(1), DiskSource::KvRam)],
+            "to turn 1's file"
+        );
+        assert_eq!(in_kv_ram(&sched, 0), Some(67), "and turn 0's blob stays in KV-RAM");
+    }
 }
