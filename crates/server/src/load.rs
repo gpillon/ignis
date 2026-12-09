@@ -539,11 +539,10 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
     #[cfg(feature = "cuda")]
     let (scheduler, reservations, max_context, adapted, vision, expert_context) = {
         let eos = eos.ok_or(LoadError::EosMissing)?;
+        // GitHub #886: with the speed options the load said, which its reservations carry to the metrics.
         let (scheduler, reserved, shape, adapted, expert_context) =
-            cuda_scheduler_for(&artifact, &model, family, eos, &config, item_bound, thinking_close)?;
-        // GitHub #886: and the speed options the load said, for the metrics.
-        let reservations = Some(crate::metrics::LoadReservations { speed_options, ..reserved });
-        (scheduler, reservations, shape.max_context, adapted, shape.vision, expert_context)
+            cuda_scheduler_for(&artifact, &model, family, eos, &config, item_bound, thinking_close, speed_options)?;
+        (scheduler, Some(reserved), shape.max_context, adapted, shape.vision, expert_context)
     };
     #[cfg(not(feature = "cuda"))]
     let (scheduler, reservations, max_context, adapted, vision, expert_context) = {
@@ -725,8 +724,10 @@ fn cuda_image_runner(
 /// /v1/config` names (#861). GitHub #649: the measurement switch
 /// `IGNIS_SECOND_TAIL_CUT` is read here, once per load, a value it does not
 /// know refusing the load by name, and the shape decides with it where the
-/// opener's page is published.
+/// opener's page is published. What it reserved carries `speed_options`,
+/// the speed options [`prepare_model`] said (GitHub #886).
 #[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
 fn cuda_scheduler_for(
     artifact: &std::path::Path,
     model: &str,
@@ -735,6 +736,7 @@ fn cuda_scheduler_for(
     config: &crate::config::Config,
     vision_item_bound: Option<u64>,
     thinking_close: Option<Arc<ignis_core::thinking_budget::ThinkingClose>>,
+    speed_options: crate::config::speed_options::SpeedOptions,
 ) -> Result<
     (Box<dyn ignis_core::Scheduler>, crate::metrics::LoadReservations, EngineShape, String, Option<crate::adaptation::ExpertContext>),
     LoadError,
@@ -756,6 +758,7 @@ fn cuda_scheduler_for(
             thinking_close,
             config.ngram_cache.clone(),
             &config.kv_disk_location,
+            speed_options,
         )
         .map(|(scheduler, reserved, shape, context)| (scheduler, reserved, shape, context.adapted.clone(), Some(context)))
         .map_err(|error| LoadError::from_flash_next(error, config)),
@@ -767,13 +770,14 @@ fn cuda_scheduler_for(
             }
             // GitHub #711 (ADR 0106): the shape policy a profile gives is the NVFP4 body's.
             let speculation = body.map_or(shape.speculation, |body| speculation_on(shape.speculation, given, body));
-            crate::runtime::qwen27b_load(
+            crate::runtime::qwen27b_load_with_speed_options(
                 artifact,
                 model.into(),
                 eos,
                 EngineShape { speculation, ..shape.with_family_decode_share(ModelFamily::Qwen38_27b) },
                 thinking_close,
                 &config.kv_disk_location,
+                speed_options,
             )
             .map(|(scheduler, reserved, shape, adapted)| (scheduler, reserved, shape, adapted, None))
             .map_err(LoadError::from)

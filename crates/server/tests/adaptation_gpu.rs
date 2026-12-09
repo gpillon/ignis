@@ -6,7 +6,9 @@
 //! leg part A left: the 27B at two and at one decode lane, named, inside an
 //! explicit budget, loads and decodes. And under `rtx50-16gb`, through the
 //! server's own load path, the 27B runs two lanes with its drafter's head
-//! left to `auto` and says `draft_head auto -> full`.
+//! left to `auto` and says `draft_head auto -> full`. And (GitHub #900) a 27B
+//! load through that path with `--speed-options on` returns reservations
+//! carrying the speed options it said, which `/metrics` reads, not a default.
 //!
 //! Every budget comes from the load's own plan. Refused at a 1 GiB budget,
 //! the plan's refusal carries what it needs at the values it was given
@@ -358,4 +360,31 @@ async fn the_16gb_profile_runs_two_lanes_and_says_its_draft_head_auto_is_full() 
     decodes(&app).await;
     drop(app);
     tokio::task::spawn_blocking(move || model.shut_down()).await.expect("the model shuts down");
+}
+
+/// GitHub #900 (#886): the 27B loaded through the server's own load path
+/// (`load::prepare_model`, `load::load_model`) with the speed options' switch
+/// on returns reservations carrying the speed options the load said -- the
+/// 27B's, the switch on, no option of its own -- which `/metrics` reads, not
+/// the default the load's reservations were once built with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
+async fn the_27b_load_reserves_with_the_speed_options_it_said() {
+    use ignis_server::config::speed_options::SpeedOptions;
+    let flags = ["--speed-options", "on", "--spec-backend", "off", "--qwen38-vision-enabled", "false", "--model-max-context", "16384", "--model-idle-unload", "0"];
+    let options = ignis_server::config::Config { model: MODEL.to_owned(), model_named: true, ..the_27b(&flags) };
+    let loaded = match ignis_server::load::prepare_model(&options, &artifact_path()).and_then(ignis_server::load::load_model) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load the 27B with --speed-options on: {e}"));
+            return;
+        }
+    };
+    let said = loaded.reservations.as_ref().expect("a text load reserves its pool").speed_options.clone();
+    let model = loaded.model;
+    tokio::task::spawn_blocking(move || model.shut_down()).await.expect("the model shuts down");
+    println!("speed options: {said:?}");
+    assert_ne!(said, SpeedOptions::default(), "the load's reservations carry a default, not what it said");
+    assert_eq!((said.family, said.switch), (Some(ModelFamily::Qwen38_27b), true), "{said:?}");
+    assert!(said.options.is_empty(), "the 27B takes no speed option: {said:?}");
 }
