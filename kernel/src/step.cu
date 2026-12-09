@@ -3140,7 +3140,8 @@ struct RowHostCut {
     rows = row_lanes;
     cut = options.host_cut;
     context = options.host_cut_context;
-    for (uint64_t r = 0; r < std::min<uint64_t>(batch_size, lanes.size()); ++r) {
+    const uint64_t held = std::min<uint64_t>(batch_size, lanes.size());
+    for (uint64_t r = 0; r < held; ++r) {
       lanes[r] = options.host_cut_lanes[rows[r]];
     }
     row_options.host_cut_lanes = lanes.data();

@@ -3,12 +3,13 @@
 - Kind: experiment
 - Status: current
 - Observed: 2026-11-02
-- Last verified: 2026-11-04
+- Last verified: 2026-12-06
 - Scope: kernel / every CUDA translation unit of `ignis_kernel` and `ignis_vendor` and its op tests, the build's
   architecture target, the instructions each route needs; serving / `--profile auto` and the card class; models / which
   catalog entry depends on which route
 - Topic: host-and-gpu
 - Related: [GitHub #456](https://github.com/gpillon/ignis/issues/456), [GitHub #457](https://github.com/gpillon/ignis/issues/457),
+  [GitHub #871](https://github.com/gpillon/ignis/issues/871),
   [ADR 0005](../adr/0005-performance-first-principle.md),
   [ADR 0010](../adr/0010-vendored-reference-kernels.md),
   [ADR 0031](../adr/0031-vendored-kernel-bottleneck-exemption.md),
