@@ -8,26 +8,21 @@
 //! of the NVFP4 records outside the fixed part, the expert pool every record
 //! outside it; and the start is refused only below the family's floor.
 
-use ignis_artifact::flash_next::{nvfp4, ExpertFormat, FlashNextGeometry, Projection as ArtifactProjection};
+use ignis_artifact::flash_next::{nvfp4, FlashNextGeometry, Projection as ArtifactProjection};
 use ignis_core::compute::ModelFamily;
 use ignis_core::residency::{
-    expert_cache_floor_bytes, plan_expert_cache, residency_table_bytes, settle_staging_ring, ExpertCachePlanError,
-    ExpertCacheRequest, ExpertCatalog, ExpertSplit, ExpertTraffic, KClass, Projection, DEFAULT_PREFETCH_WIDTH,
+    expert_cache_floor_bytes, plan_expert_cache, residency_table_bytes, settle_staging_ring, staging_ring_bytes_outside,
+    ExpertCachePlanError, ExpertCacheRequest, ExpertCatalog, ExpertSplit, ExpertTraffic, KClass, LayerStep, PolicyConfig,
+    Rebalance, ResidencyModel, DEFAULT_PREFETCH_WIDTH,
 };
 use ignis_core::{KvPoolPolicy, VramPlan};
 
-use crate::residency_replay::{card_budget_bytes, Split, StepShape, CARD_16GB_BUDGET_BYTES, QWEN4_16GB_PLAN};
+use crate::residency_replay::{card_budget_bytes, qwen4_nvfp4_catalog, Split, StepShape, CARD_16GB_BUDGET_BYTES, QWEN4_16GB_PLAN};
 
 /// Qwen4-35B-A3B's experts in NVFP4: 40 layers of 256, each a gate/up
 /// record and a down one, every one of a kind the same bytes.
 fn nvfp4_catalog() -> ExpertCatalog {
-    let geometry = FlashNextGeometry::qwen4_35b_a3b();
-    let mut slot_bytes = [16; KClass::COUNT];
-    for (projection, of) in [(Projection::GateUp, ArtifactProjection::GateUp), (Projection::Down, ArtifactProjection::Down)] {
-        slot_bytes[KClass::of(projection, ExpertFormat::Nvfp4).index()] = nvfp4::record_bytes(&geometry, of).unwrap();
-    }
-    ExpertCatalog::with_formats(40, 256, vec![(ExpertFormat::Nvfp4, ExpertFormat::Nvfp4); 40 * 256], slot_bytes)
-        .expect("one format's catalog")
+    qwen4_nvfp4_catalog(40, 256)
 }
 
 /// Calibration traffic a fixed part can be ranked by: uneven, each expert's
@@ -93,8 +88,7 @@ fn planned(budget_bytes: u64, context: u32, lru: u64, allow_below_floor: bool) -
 /// whole cache; and an expert pool of every record outside the fixed part.
 #[test]
 fn an_nvfp4_load_under_12_16_and_24_gb_plans_a_fixed_part_an_lru_and_a_ring_of_nvfp4_records() {
-    let gate_up = KClass::of(Projection::GateUp, ExpertFormat::Nvfp4).index();
-    let down = KClass::of(Projection::Down, ExpertFormat::Nvfp4).index();
+    let [gate_up, down] = KClass::NVFP4.map(KClass::index);
     for (class, budget, context, profile_lru) in [
         ("12 GB", card_budget_bytes(12), 262_144, 12u64 << 30),
         ("16 GB", CARD_16GB_BUDGET_BYTES, 524_288, 12 << 30),
@@ -108,6 +102,9 @@ fn an_nvfp4_load_under_12_16_and_24_gb_plans_a_fixed_part_an_lru_and_a_ring_of_n
             assert_eq!(checked, Ok(()), "{at}: above the floor");
             assert!(vram.expert_cache_bytes >= 4 << 30 && vram.expert_cache_bytes < 18_124_636_160, "{at}: {}", vram.expert_cache_bytes);
             assert!(vram.staging_ring_bytes > 0 && vram.staging_ring_bytes <= 2 * LAYER, "{at}: ring {}", vram.staging_ring_bytes);
+            // GitHub #858: the plan's ring is the one the load reserves, two
+            // layers outside the fixed part it splits off at that cache.
+            assert_eq!(vram.staging_ring_bytes, staging_ring_bytes_outside(&nvfp4_catalog(), &split.fixed), "{at}: the load's ring");
             for (c, pool) in split.cache.pools.iter().enumerate() {
                 let record = [(gate_up, GATE_UP), (down, DOWN)].into_iter().find(|&(of, _)| of == c).map(|(_, bytes)| bytes);
                 match record {
@@ -149,4 +146,70 @@ fn an_nvfp4_load_is_refused_only_below_the_family_floor() {
         "a byte below: {checked:?}"
     );
     assert_eq!(planned(at_floor - 1, 262_144, 12 << 30, true).1, Ok(()), "--vram-allow-expert-cache-below-floor");
+}
+
+/// GitHub #864, the review of #853's part 1b: an offloaded NVFP4 load
+/// rebalances as a trellis one does, its two classes of different shapes
+/// trading extents. A decode whose 13 experts a layer pass the gate/up pool
+/// (24 slots for 26 projections) and fit the down pool (48) moves an extent
+/// from down to gate/up first; extents move only between the two, the six
+/// classes no NVFP4 projection uses never gain a slot, and each of the two
+/// keeps its minimum.
+#[test]
+fn an_nvfp4_load_rebalances_between_its_two_classes_alone() {
+    let [gate_up, down] = KClass::NVFP4.map(KClass::index);
+    let mut capacity = [0u32; KClass::COUNT];
+    (capacity[gate_up], capacity[down]) = (24, 48);
+    let min_slots = 8;
+    let config = PolicyConfig { capacity, prefetch_width: 0, prefill_prefetch_width: 0, prefetch_budget: None };
+    let mut model = ResidencyModel::new(qwen4_nvfp4_catalog(2, 64), config);
+    let rebalance = Rebalance { period_rounds: 1, extent_bytes: 16 * GATE_UP, ratio_permille: 1000, min_gain_permille: 0, min_slots };
+    model.set_rebalance(rebalance).expect("the settings");
+    let mut moved = Vec::new();
+    for round in 0..200u16 {
+        let selected: Vec<u16> = (0..8).map(|i| (round * 8 + i) % 13).collect();
+        for layer in 0..2 {
+            let out = model.step(&LayerStep::decode(layer, &selected)).expect("a decode step");
+            moved.extend(out.transfer);
+            for (c, slots) in model.capacity().into_iter().enumerate() {
+                if c == gate_up || c == down {
+                    assert!(slots >= min_slots, "round {round}: class {c} keeps its minimum: {slots}");
+                } else {
+                    assert_eq!(slots, 0, "round {round}: class {c} is no NVFP4 class");
+                }
+            }
+        }
+    }
+    assert!(!moved.is_empty(), "the pools traded extents");
+    assert_eq!((moved[0].from, moved[0].to), (KClass::NVFP4[1], KClass::NVFP4[0]), "down gives gate/up its first extent");
+    for t in &moved {
+        assert!(KClass::NVFP4.contains(&t.from) && KClass::NVFP4.contains(&t.to) && t.from != t.to, "{t:?}");
+    }
+}
+
+/// GitHub #864: lending, on by default (`vram.expert_lend`), lends the 16 GB
+/// load's ring to NVFP4's two classes alone, in no more bytes than the ring,
+/// and the hand-back gives the pools back the slots they had.
+#[test]
+fn an_nvfp4_load_lends_its_ring_to_its_two_classes_alone() {
+    let (vram, _, split) = planned(CARD_16GB_BUDGET_BYTES, 524_288, 12 << 30, false);
+    let catalog = nvfp4_catalog();
+    let lend = split.lend.expect("the 16 GB load lends its ring");
+    assert!(lend.bytes(&catalog) <= vram.staging_ring_bytes, "{} of a {}-byte ring", lend.bytes(&catalog), vram.staging_ring_bytes);
+    let [gate_up, down] = KClass::NVFP4.map(KClass::index);
+    for (c, slots) in lend.slots.into_iter().enumerate() {
+        if c == gate_up || c == down {
+            assert!(slots > 0, "class {c} is lent slots");
+        } else {
+            assert_eq!(slots, 0, "class {c} is no NVFP4 class");
+        }
+    }
+    let config = PolicyConfig { capacity: split.lru_capacity(), prefetch_width: 0, prefill_prefetch_width: 0, prefetch_budget: None };
+    let mut model = ResidencyModel::new(catalog, config);
+    model.pin(&split.fixed.projections);
+    model.set_lend(lend).expect("lend");
+    let before = model.capacity();
+    assert_eq!(model.lend(), lend.slots, "every lent slot has a projection to hold");
+    assert_eq!(model.hand_back().slots, lend.slots);
+    assert_eq!(model.capacity(), before);
 }
