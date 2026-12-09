@@ -535,7 +535,8 @@ pub fn residency_pools(
 /// The expert cache's split the server's plan checks at start (ADR 0045):
 /// the cache the VRAM plan `vram` left beside its other lines, against the
 /// family's `floor_bytes` (GitHub #857, [`crate::residency::expert_cache_floor_bytes`];
-/// `--vram-allow-expert-cache-below-floor` lets it below) and the
+/// `--vram-allow-expert-cache-below-floor`, on by default, lets it below with
+/// a warning, GitHub #923) and the
 /// class minimum of a load of `options` ([`EngineOptions::class_minimum_slots`]).
 /// The same bytes and minimum as the load's split ([`residency_pools`]),
 /// since the plan's residency line is the ring and `table_bytes`.

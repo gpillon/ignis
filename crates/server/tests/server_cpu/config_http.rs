@@ -151,6 +151,7 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
             expert_pool_bytes: 11_130_058_240,
         },
         staging_ring_bytes: 25_427_968,
+        expert_cache_below_floor: false,
     };
     server.update_active(|model| model.expert_context = Some(context));
     let (status, document) = send(&app, Method::GET, "/v1/config", None).await;
@@ -198,6 +199,12 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
     let plan = &document["plan"];
     assert_eq!((&plan["context_priority_ignored"], &plan["adapted"]), (&json!("model.max_context"), &json!("")), "{document}");
     assert_eq!(plan["expert_cache_below_floor"], json!(false), "{document}");
+
+    // A cache below its floor, which the load started with a warning: said so.
+    let below = ExpertContext { expert_cache_below_floor: true, ..Default::default() };
+    server.update_active(|model| model.expert_context = Some(below));
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!(document["plan"]["expert_cache_below_floor"], json!(true), "{document}");
 }
 
 /// #843: the configuration keeps the values configured, and the

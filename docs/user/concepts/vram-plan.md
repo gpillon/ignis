@@ -122,7 +122,7 @@ include:
   on a Flash-Next that streams its experts.
 
 On Flash-Next a few more lines appear: the **expert cache** (what the KV pool
-leaves, refused below its 12 GiB floor, a fixed part and an LRU
+leaves, with a warning below its 12 GiB floor, a fixed part and an LRU
 ([host RAM](../configuration/host-ram.md#host-ram-for-flash-next)); its split among the K classes
 follows the decode traffic inside the line,
 [the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)),
@@ -162,7 +162,7 @@ file plans its own: those the card cannot hold stay in host memory, a fixed
 part and an LRU in the cache, the ring two layers of the NVFP4 records outside
 the fixed part, and they pay their share of the shortfall as the priority
 says. Their cache has the family's floor, the trellis file's; below it the
-start is refused as any expert model's is.
+start warns as any expert model's does.
 NVFP4 experts need a Blackwell card: on any other the start is refused, naming
 the card and its generation.
 
@@ -206,7 +206,9 @@ the experts or by both, as
 
 At 0 the context goes down until every expert fits, or to its last step, the
 experts paying whatever is still missing; at 100, the setting's default, the
-context never moves and the experts pay it all. The `rtx5090` and `rtxpro6000`
+context never moves and the experts pay it all, below the expert cache's floor
+too, with a warning
+([the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool)). The `rtx5090` and `rtxpro6000`
 profiles give Qwen4-35B-A3B 0, so its experts stay on the card, and
 Flash-Next 100, so its context stays as the profile names it
 ([profiles](profiles.md)).

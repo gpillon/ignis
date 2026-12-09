@@ -1353,8 +1353,10 @@ fn the_27b_ignores_the_expert_cache_s_floor_and_split_and_the_context_priority()
             "{how}"
         );
     };
+    // GitHub #923: the floor's setting named off, since on is its default.
     let pinned = [
         "--vram-allow-expert-cache-below-floor",
+        "false",
         "--vram-expert-cache-floor-bytes",
         "6G",
         "--vram-pinned-expert-bytes",
@@ -1391,7 +1393,7 @@ fn the_27b_ignores_the_expert_cache_s_floor_and_split_and_the_context_priority()
     let from_file = with_files(&["--config", "c.yaml"], no_env, &files).and_then(|read| read.for_family(ModelFamily::Qwen38_27b));
     as_plain(&from_file.expect("from a file"), "from a file");
     for (name, raw) in [
-        ("allow_expert_cache_below_floor", "true"),
+        ("allow_expert_cache_below_floor", "false"),
         ("expert_cache_floor_bytes", "6G"),
         ("pinned_expert_bytes", "1G"),
         ("expert_lru_bytes", "8G"),
@@ -3884,11 +3886,13 @@ fn a_switch_drops_the_values_only_the_other_model_takes_and_names_them() {
     assert_eq!(fitted.vision.map(|v| v.max_tokens()), Some(8192), "a switch keeps vision");
     assert_eq!(fitted.model, "qwen3.8-flash-next");
 
-    let flash = config(&["--spec-decode-lanes", "1", "--ngram-hot-bytes", "4G", "--vram-allow-expert-cache-below-floor", "--spec-draft-rows", "6"]);
+    let flash =
+        config(&["--spec-decode-lanes", "1", "--ngram-hot-bytes", "4G", "--vram-allow-expert-cache-below-floor", "false", "--spec-draft-rows", "6"]);
     let (fitted, dropped) = fit_to_family(&flash, ModelFamily::Qwen38_27b).unwrap();
-    // GitHub #729: the expert cache's floor is ignored on the 27B, not dropped.
+    // GitHub #729: the expert cache's floor is ignored on the 27B, not dropped:
+    // its setting named off is the default's, on (GitHub #923), there.
     assert_eq!(dropped, ["--ngram-hot-bytes"]);
-    assert!(fitted.ngram_hot_bytes.is_none() && !fitted.allow_expert_cache_below_floor);
+    assert!(fitted.ngram_hot_bytes.is_none() && fitted.allow_expert_cache_below_floor);
     // GitHub #336: the lanes are both models'; a general value is the 27B's too.
     assert_eq!(fitted.decode_lanes, Some(1));
 

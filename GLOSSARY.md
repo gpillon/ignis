@@ -330,8 +330,8 @@ The VRAM slot pools, one per **K class**, that hold the projections in use; a
 plan line at load, which sizes the cache and splits it among the pools. On an
 offloaded load it is a **fixed part** and an **LRU** (ADR 0055). Its bytes are
 fixed for the load; **rebalancing** moves the split. It takes what the **KV
-pool policy** leaves, and an offloaded load refuses to start below its model's
-**expert cache floor**.
+pool policy** leaves, and an offloaded load starts with a warning below its
+model's **expert cache floor**.
 
 **LRU (expert cache)**:
 The part of an offloaded load's **expert cache** whose projections move,
@@ -356,11 +356,14 @@ memory, and a step **holds** its slots only until it ends (the kernel's
 embedding**, where a pinned expert is never released.
 
 **Expert cache floor**:
-The smallest **expert cache** an offloaded load starts with (ADR 0045), each
-model's own unless `--vram-expert-cache-floor-bytes` names one: 12 GiB on
-Flash-Next, 3.5 GiB on Qwen4-35B-A3B. Below it the start is
-refused, naming the bytes missing, unless
-`--vram-allow-expert-cache-below-floor`.
+The **expert cache** below which an offloaded load starts with a warning (ADR
+0045), each model's own unless `--vram-expert-cache-floor-bytes` names one:
+12 GiB on Flash-Next, not measured; 3.5 GiB on Qwen4-35B-A3B, where it writes
+alone at about half the speed of every expert on the card. A rule of speed,
+not a limit: writing slows roughly in proportion to the bytes the cache lacks.
+With `--vram-allow-expert-cache-below-floor false` the start is refused,
+naming the bytes missing; below one decode step's slots in every **K class**
+it is refused either way.
 
 **Rebalancing**:
 The expert cache's split among its **K class** pools following the decode

@@ -71,8 +71,9 @@ pub struct EngineShape {
     pub kv_pool: Option<ignis_core::KvPoolSize>,
     /// How the load's VRAM budget is chosen (GitHub #210, ADR 0030).
     pub vram: ignis_core::VramMode,
-    /// `--vram-allow-expert-cache-below-floor` (ADR 0045): a Flash-Next load whose
-    /// expert cache falls below its floor starts with a warning.
+    /// `--vram-allow-expert-cache-below-floor` (ADR 0045): an expert model's load
+    /// whose expert cache falls below its floor starts with a warning; on by
+    /// default (GitHub #923), off it refuses that start.
     pub allow_expert_cache_below_floor: bool,
     /// `--vram-expert-cache-floor-bytes` (GitHub #857): the floor the operator
     /// named; `None` takes the family's ([`EngineShape::expert_cache_floor_for`]).
@@ -241,7 +242,7 @@ impl Default for EngineShape {
             vram: ignis_core::VramMode::Derived {
                 headroom_bytes: crate::config::DEFAULT_VRAM_HEADROOM_BYTES,
             },
-            allow_expert_cache_below_floor: false,
+            allow_expert_cache_below_floor: true,
             expert_cache_floor_bytes: None,
             expert_split: ignis_core::residency::ExpertSplit::Fixed(0),
             expert_rebalance: crate::config::default_expert_rebalance(),
@@ -1297,7 +1298,8 @@ pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::
 /// #842 (story 23): the routed experts' format and their bytes in it
 /// ([`PlannedExperts`]), `expert_format` and `expert_bytes`.
 /// GitHub #857: the expert cache's fixed part and LRU and the expert pool
-/// beside them, the context's `expert_split` ([`ExpertSplitLine`]).
+/// beside them, the context's `expert_split` ([`ExpertSplitLine`]). GitHub
+/// #923: whether the cache is below its floor, `expert_cache_below_floor`.
 #[allow(clippy::too_many_arguments)]
 pub fn log_flash_next_plan(
     family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str,
@@ -1331,6 +1333,7 @@ pub fn log_flash_next_plan(
         expert_fixed_bytes = expert_split.fixed_bytes,
         expert_lru_planned_bytes = expert_split.lru_bytes,
         expert_pool_bytes = expert_split.expert_pool_bytes,
+        expert_cache_below_floor = context.expert_cache_below_floor,
         expected_hit_rate,
         oversubscribed = plan.oversubscribed,
         lanes,
@@ -1491,14 +1494,24 @@ pub fn log_flash_next_expert_lend(
 }
 
 /// `ignis.runtime.expert_cache_below_floor` (ADR 0045): the WARN an offloaded
-/// expert model's load emits when `--vram-allow-expert-cache-below-floor`
-/// started it with an expert cache below `floor_bytes`, its family's (GitHub
-/// #857) -- the cache, the floor, and the knobs that would lift it. Nothing
-/// for a cache at or above the floor.
-pub fn warn_expert_cache_below_floor(cache: &ignis_core::residency::ExpertCachePlan, floor_bytes: u64) {
+/// expert model's load emits when `--vram-allow-expert-cache-below-floor`,
+/// on by default (GitHub #923), started it with an expert cache below
+/// `floor_bytes`, its family's (GitHub #857) -- the cache, the floor, what
+/// was measured below it, and the knobs that would lift it. Qwen4-35B-A3B
+/// wrote slower in proportion to the bytes its cache lacked, with no cliff
+/// (GitHub #863); Flash-Next's floor was never measured, which the warning
+/// says. Nothing for a cache at or above the floor.
+pub fn warn_expert_cache_below_floor(
+    cache: &ignis_core::residency::ExpertCachePlan, floor_bytes: u64, family: ignis_core::compute::ModelFamily,
+) {
     if !cache.below_floor {
         return;
     }
+    let not_measured = if matches!(family, ignis_core::compute::ModelFamily::FlashNext) {
+        "; Flash-Next's floor is not measured"
+    } else {
+        ""
+    };
     // hotpath-lint-allow: one line per model load.
     tracing::warn!(
         name: "ignis.runtime.expert_cache_below_floor",
@@ -1507,7 +1520,10 @@ pub fn warn_expert_cache_below_floor(cache: &ignis_core::residency::ExpertCacheP
         expected_hit_rate = cache.expected_hit_rate,
         knobs = "a smaller --vram-kv-pool-bytes, --model-prefill-chunk or --vram-headroom-bytes, fewer --reuse-retained-device, \
                  or --spec-backend off; --vram-expert-cache-floor-bytes names the floor",
-        "the expert cache is below its floor (--vram-allow-expert-cache-below-floor): decode slows sharply below it"
+        "the expert cache gets {} bytes, below its {}-byte floor: writing slows roughly in proportion to the bytes the cache lacks{}",
+        cache.cache_bytes,
+        floor_bytes,
+        not_measured
     );
 }
 
@@ -1967,7 +1983,7 @@ pub(crate) fn qwen27b_load_with_speed_options(
 /// [`ignis_runtime::FlashNextLeaf`]. The VRAM budget (`shape.vram`, as the
 /// 27B's) holds the weights, the CUDA context, the program's reservations,
 /// the sequence pool, residency's staging ring and tables; the expert cache
-/// takes the rest and is refused below its floor (spec flash-next/03).
+/// takes the rest and warns below its floor (spec flash-next/03; GitHub #923).
 ///
 /// Prompt reuse and the KV-RAM tier are the 27B's (spec flash-next/05, ADR
 /// 0029): the shape's `--reuse-prompt`, retained slots (host 8 and device 0
@@ -2308,6 +2324,7 @@ pub(crate) fn flash_next_load(
         adapted,
         expert_split: ExpertSplitLine::default(),
         staging_ring_bytes: vram.staging_ring_bytes,
+        expert_cache_below_floor: false,
     };
     let lines = vram.lines;
     // GitHub #815: what the drafter takes, for the start to say: its weights,
@@ -2345,8 +2362,9 @@ pub(crate) fn flash_next_load(
     options.vision = shape.vision;
     // The expert cache's floor and class minimum, at plan time: what the
     // plan left it, split by the calibration traffic as the leaf will split
-    // it. Below the floor only with --vram-allow-expert-cache-below-floor; below
-    // a class's minimum -- the widest decode step's slots, a verify round's
+    // it. Below the floor with a warning while --vram-allow-expert-cache-below-floor
+    // is on, its default (GitHub #923), and refused with it off; below a
+    // class's minimum -- the widest decode step's slots, a verify round's
     // rows under MTP -- never. The plan's total holds the cache, so that
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
@@ -2364,7 +2382,8 @@ pub(crate) fn flash_next_load(
     ))
     .map_err(|refused| refused.to_string())?;
     log_vram_warnings(&vram);
-    warn_expert_cache_below_floor(&plan_split, floor_bytes);
+    warn_expert_cache_below_floor(&plan_split, floor_bytes, family);
+    expert_context.expert_cache_below_floor = plan_split.below_floor;
     let speculation_text = flash_next_speculation_text(speculation, lanes);
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
@@ -4287,7 +4306,8 @@ mod tests {
         assert_eq!(field("experts_offloaded_bytes"), 0);
 
         // A priority ignored beside a context the operator named: said so,
-        // and the experts offloaded, named.
+        // and the experts offloaded, named; GitHub #923: and a cache below
+        // its floor, which started with a warning.
         let context = crate::adaptation::ExpertContext {
             configured: 524_288,
             kept: 524_288,
@@ -4297,10 +4317,12 @@ mod tests {
             adapted: Vec::new(),
             expert_split: ExpertSplitLine::default(),
             staging_ring_bytes: 0,
+            expert_cache_below_floor: true,
         };
         let field = event_of_context(ModelFamily::Qwen4_35bA3b, &plan, &context);
         assert_eq!((field("context_priority_ignored"), field("adapted")), ("model.max_context".into(), "".into()));
         assert_eq!(field("experts_offloaded_bytes"), 3u64 << 30);
+        assert_eq!(field("expert_cache_below_floor"), true);
 
         // #842 (story 23): NVFP4 experts by their name, every one of them in
         // the cache.
@@ -5098,11 +5120,11 @@ mod tests {
                 min_slots: 1,
             })
         };
-        let capture = |cache: &ExpertCachePlan, floor_bytes: u64| {
+        let capture = |cache: &ExpertCachePlan, floor_bytes: u64, family: ModelFamily| {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
-            tracing::subscriber::with_default(subscriber, || warn_expert_cache_below_floor(cache, floor_bytes));
+            tracing::subscriber::with_default(subscriber, || warn_expert_cache_below_floor(cache, floor_bytes, family));
             sink.lines().iter().map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json")).collect::<Vec<_>>()
         };
         for family in [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
@@ -5111,7 +5133,7 @@ mod tests {
             let cache = plan(&default, family, 3 * GIB)
                 .unwrap_or_else(|e| panic!("{family:?}: a cache between the class minimum and the floor starts: {e}"));
             assert!(cache.below_floor, "{family:?}");
-            let records = capture(&cache, floor);
+            let records = capture(&cache, floor, family);
             assert_eq!(records.len(), 1, "{family:?}: {records:?}");
             let event = &records[0];
             assert_eq!(event["event_name"], "ignis.runtime.expert_cache_below_floor", "{event}");
@@ -5121,6 +5143,9 @@ mod tests {
             let body = field("body").expect("body").as_str().unwrap().to_owned();
             assert!(body.contains("roughly in proportion to the bytes the cache lacks"), "{family:?}: {body}");
             assert!(!body.contains("sharply"), "{family:?}: {body}");
+            // Flash-Next's 12 GiB was never measured; Qwen4-35B-A3B's 3.5 GiB was.
+            let flash_next = matches!(family, ModelFamily::FlashNext);
+            assert_eq!(body.contains("Flash-Next's floor is not measured"), flash_next, "{family:?}: {body}");
             let knobs = field("knobs").expect("knobs").as_str().unwrap().to_owned();
             for knob in [
                 "--vram-kv-pool-bytes",
@@ -5132,7 +5157,7 @@ mod tests {
                 assert!(knobs.contains(knob), "{knob}: {knobs}");
             }
             let above = plan(&default, family, floor + GIB).expect("above the floor");
-            assert!(capture(&above, floor).is_empty(), "{family:?}: a cache above its floor warns nothing");
+            assert!(capture(&above, floor, family).is_empty(), "{family:?}: a cache above its floor warns nothing");
 
             // Off, the refusal of before, naming the way past it.
             let off = shape_of(&["--vram-allow-expert-cache-below-floor", "false"], family);
