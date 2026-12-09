@@ -30,8 +30,10 @@ lowers those values until the plan fits, the **adaptation**, in place of a refus
 - An expert model's load moves only the context, by the same step, and by another criterion: who pays the
   **shortfall**, the bytes by which every routed expert and one full sequence pass the budget. The **context
   priority**, `vram.context_priority` from 0 to 100, splits it: the context pays 100 less it percent, a step at a
-  time, and the experts the rest, streamed from host memory. A context the operator named, or one beside a KV pool
-  they sized, is planned as given, its priority ignored, which the load says.
+  time, and the experts the rest, streamed from host memory. Their offloaded plan also holds the staging ring and,
+  for a context below the offloaded pool's default (ADR 0045) at more than one lane, a larger pool than the one
+  sequence the shortfall counts, so there the experts pay more than the rest. A context the operator named, or one
+  beside a KV pool they sized, is planned as given, its priority ignored, which the load says.
 - A load logs each step it took, and a refusal names those it tried. The values kept are the load's after the plan
   (ADR 0057); `GET /v1/config` keeps those configured.
 
@@ -43,8 +45,7 @@ lowers those values until the plan fits, the **adaptation**, in place of a refus
 
 ## Consequences
 
-- A load may run a smaller context than its profile names, and says so in the log; an expert model trades that
-  context for experts on the device, as far as its context priority says.
+- A load may run a smaller context than its profile names, and says so in the log.
 - The drafter's head `auto` is the full head on every class, so the head's step never fires on a built-in profile.
   The classes below 32 GB pin the 27B's solo width to their prefill chunk, and the 16 GB profile turns vision on,
   which under the `host` residency (ADR 0075) costs no context while no image is in flight.
