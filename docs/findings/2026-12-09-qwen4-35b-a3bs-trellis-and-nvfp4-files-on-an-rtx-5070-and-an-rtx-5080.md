@@ -46,8 +46,8 @@ instrument, never compared across.
 - **host RAM pinned**: the host plan's `planned_bytes`, with the n-gram table whole in RAM on both boxes.
 
 A cell whose load planned what an earlier cell's planned (context, experts, KV pool, lanes, drafting) was not
-measured again. A cell's two starts stayed within 0.5% of each other on every measure, but four at once on the 16 GB
-cards: trellis at priority 50 (1.0% and 0.9%), NVFP4 at 100 (3.1% on both) and at 50 (0.7%).
+measured again. A cell's two starts stayed within 0.5% of each other on every measure where recorded (the RTX 5080's
+NVFP4 at 50 and no-drafter cells' spreads were not kept), but four at once on the 16 GB cards: trellis at priority 50 (1.0% and 0.9%), NVFP4 at 100 (3.1% on both) and at 50 (0.7%).
 
 The boxes:
 
@@ -88,7 +88,8 @@ load's plan logged: RTX 5070 0.573 (no drafter); RTX 5080 trellis 0.676, 0.741 a
 **The RTX 3090** (24 GB, 2026-12-08), another build and box: the CI build of `b5b76425` (Linux tarball, built for
 `86;120a` as a release), `--profile auto` starting `rtx-24gb`; an
 Intel Core i7-10700K, 80 GB of RAM, PCIe Gen 3 x16. It loaded 1,048,576 tokens with nothing
-adapted, 8 lanes, the MTP head at 2 drafts, every expert in VRAM, a KV pool of 1,246,336 tokens. One start of
+adapted, 8 lanes, the MTP head at 2 drafts, a KV pool of 1,246,336 tokens, past one sequence, so every expert in
+VRAM (inferred: the run kept no expert-cache line). One start of
 `ignis-bench small-card`: writing alone (`decode.long`) 158.4 tok/s, the first token of 8,192 tokens 2.336 s and of
 65,536 tokens 20.005 s, all samples cold; the head's drafts were taken at 0.80, 1.56 a round. Not measured there:
 four at once and the host RAM pinned.

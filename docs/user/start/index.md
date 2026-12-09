@@ -64,8 +64,9 @@ You can add models of your own with an
     From 0.12.0 the RTX 4090 and the 16 GB RTX 40 cards load Qwen4-35B-A3B's
     trellis file too, measured on an RTX 3090 (not yet on an RTX 30 or RTX 40
     card below 24 GB).
-  - *Reports from RTX 30 and RTX 40 cards.* The project has no such card, and
-    has measured no speed on one. Reports from people who have one are collected
+  - *Reports from RTX 30 and RTX 40 cards.* The project has no such card; a
+    rented RTX 3090 measured Qwen4-35B-A3B's trellis file
+    ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)). Reports from people who have one are collected
     on [issue #643](https://github.com/gpillon/ignis/issues/643), one comment
     per card: the speeds the guide quotes for these cards will come from them.
   - *The 12 GB class.* A card below 14 GiB of total memory

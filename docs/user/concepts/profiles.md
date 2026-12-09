@@ -631,9 +631,11 @@ Why each:
   702,000 (about 2.7 GB) past the context, for the desktop and the headroom
   of a real card before its experts start streaming from host RAM (priority
   100 keeps the context;
-  [when a profile does not fit](#when-a-profile-does-not-fit)). Its time to
-  first token and writing speed under that budget are still to be measured,
-  and no 24 GB card has run it.
+  [when a profile does not fit](#when-a-profile-does-not-fit)). An RTX 3090
+  loaded them with nothing adapted, a KV pool of 1,246,336 tokens, and wrote
+  code at 158 tokens a second alone, the first token of a 65,536-token prompt
+  in 20.0 s ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)); four requests at once and an RTX 4090 are
+  still to be measured.
 
 ## When a profile does not fit
 
