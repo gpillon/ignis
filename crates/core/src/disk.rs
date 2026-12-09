@@ -42,6 +42,11 @@ pub const DISK_HEADER_BYTES: u64 = 4096;
 /// multiple `ignis_artifact::DIRECT_IO_ALIGNMENT` names.
 pub const DISK_IO_ALIGNMENT: u64 = 4096;
 
+// A file is whole alignment units, its header page one of them, so bytes
+// counted beside a blob in whole files add exactly as much to its file
+// (GitHub #920).
+const _: () = assert!(DISK_HEADER_BYTES % DISK_IO_ALIGNMENT == 0);
+
 /// The volume bytes a file holding a blob of `blob_bytes` takes: the header
 /// page, then the blob, its last window padded to the alignment.
 pub fn disk_file_bytes(blob_bytes: u64) -> u64 {

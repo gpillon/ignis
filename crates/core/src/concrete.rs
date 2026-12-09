@@ -177,7 +177,7 @@ use crate::admission::{
     choose_resident_candidate_victim, choose_retained_lane_victim, make_admission_protection,
     persistent_backfill_is_safe, protected_head_safe_without_temporal, protection_frontier_distance,
 };
-use crate::disk::{DISK_HEADER_BYTES, DISK_IO_ALIGNMENT, DiskTier, disk_file_bytes};
+use crate::disk::{DISK_IO_ALIGNMENT, DiskTier, disk_file_bytes};
 use crate::host::{
     DEFAULT_RETAINED_INTERACTIVE_TTL, HostEntry, HostTier, KvRamVictim, ResumePhase, RetainedBlob,
     RetainedKvRamEntry, Tier,
@@ -4810,7 +4810,6 @@ impl ConcreteScheduler {
     /// whole alignment units, its header page one of them, so those bytes
     /// added to the blob add exactly as much to its file.
     fn disk_fits_beside(&self, bytes: u64, beside: u64, freed_file_bytes: u64) -> bool {
-        const _: () = assert!(DISK_HEADER_BYTES % DISK_IO_ALIGNMENT == 0);
         debug_assert_eq!(beside % DISK_IO_ALIGNMENT, 0, "counted bytes are whole files");
         self.compute.disk_fits(bytes.saturating_add(beside), freed_file_bytes)
     }
