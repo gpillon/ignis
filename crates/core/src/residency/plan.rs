@@ -1201,6 +1201,14 @@ impl ExpertSplit {
         }
     }
 
+    /// The other `vram.` field, the one that did not decide the split.
+    pub fn other_field_name(self) -> &'static str {
+        match self {
+            Self::Fixed(_) => Self::Lru(0).field_name(),
+            Self::Lru(_) => Self::Fixed(0).field_name(),
+        }
+    }
+
     /// The bytes that field asked for.
     pub fn bytes(self) -> u64 {
         match self {

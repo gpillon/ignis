@@ -1344,14 +1344,16 @@ fn the_27b_ignores_the_expert_cache_s_floor_and_split_and_the_context_priority()
         "--vram-context-priority",
         "50",
     ];
-    let lru = ["--vram-expert-lru-bytes", "8G", "--vram-context-priority", "0"];
+    let lru = ["--vram-expert-lru-bytes", "8G", "--vram-context-priority", "30"];
+    // Qwen4-35B-A3B's priority with none named, which both flags move.
+    let profiles = config(&[]).for_family(ModelFamily::Qwen4_35bA3b).expect("Qwen4-35B-A3B's").settings().vram.context_priority;
     for flags in [&pinned[..], &lru[..]] {
         let named = config(flags);
         assert!(served_model_for(&named, ModelFamily::Qwen38_27b).is_ok(), "{flags:?}");
         let the_27b = named.for_family(ModelFamily::Qwen38_27b).unwrap_or_else(|e| panic!("a 27B start refused {flags:?}: {e}"));
         as_plain(&the_27b, "a 27B start passes them over");
         let qwen4 = named.for_family(ModelFamily::Qwen4_35bA3b).expect("Qwen4-35B-A3B's");
-        assert_ne!(qwen4.settings().vram.context_priority, plain.settings().vram.context_priority, "Qwen4-35B-A3B takes them");
+        assert_ne!(qwen4.settings().vram.context_priority, profiles, "Qwen4-35B-A3B takes them: {flags:?}");
         let (switched, dropped) = fit_to_family(&qwen4, ModelFamily::Qwen38_27b).expect("a switch to the 27B");
         assert!(dropped.is_empty(), "a switch drops none of them: {dropped:?}");
         as_plain(&switched, "switched");

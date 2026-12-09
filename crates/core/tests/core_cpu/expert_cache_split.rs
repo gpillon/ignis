@@ -113,6 +113,8 @@ fn a_split_is_named_by_the_field_that_decided_it() {
     // The field, its bytes and the pinned hot set's budget, one place each.
     assert_eq!((ExpertSplit::Fixed(3).field_name(), ExpertSplit::Fixed(3).bytes()), ("pinned_expert_bytes", 3));
     assert_eq!((ExpertSplit::Lru(5).field_name(), ExpertSplit::Lru(5).bytes()), ("expert_lru_bytes", 5));
+    // The field that did not decide it, which the effective document resets.
+    assert_eq!((ExpertSplit::Fixed(3).other_field_name(), ExpertSplit::Lru(5).other_field_name()), ("expert_lru_bytes", "pinned_expert_bytes"));
     assert_eq!(ExpertSplit::Fixed(3).pinned_budget(), 3);
     assert_eq!(ExpertSplit::Lru(5).pinned_budget(), 0, "the LRU's bytes decide that split, not a pinned budget");
 }
