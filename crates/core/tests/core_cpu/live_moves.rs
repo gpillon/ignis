@@ -2008,3 +2008,51 @@ fn two_files_the_volume_takes_singly_and_not_together_make_no_room_and_nothing_i
     }
     run.assert_no_work_lost();
 }
+
+#[test]
+fn two_files_the_disk_budget_takes_singly_and_not_together_make_no_room_and_nothing_is_given_up_for_them() {
+    // As above, on a volume with room for anything and a disk budget with
+    // room for one file of B's or C's length, not for both: the count holds
+    // C's file in the budget too, so nothing moves and nothing is given up,
+    // I waits, and no write is refused. Before, P's checkpoint went, C moved,
+    // and the budget then had no room for B's file beside C's.
+    let sections = MockSections { image_bytes: 1, bytes_per_token: 64 };
+    let budget = disk_file_bytes(sections.blob_bytes(200));
+    let compute = Arc::new(MockCompute::with_sections(sections).with_disk(FakeDisk::with_room(1 << 30)));
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 100, kv_disk_capacity_bytes: budget, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let b = run.submit(live(2000, 200), RequestClass::Agent); // 13 pages
+    let c = run.submit(live(100, 200), RequestClass::Agent); // 13 pages
+    let p = run.submit(turn_from(3000, 4), RequestClass::Interactive); // 5 pages and a tail page
+    run.until(|run| run.done(p));
+    run.until(|run| run.tokens(c).len() >= 100);
+    let file = |run: &Run, r: RequestId| disk_file_bytes(sections.blob_bytes(4 + run.tokens(r).len() as u32));
+    assert!(disk_file_bytes(sections.blob_bytes(204)) <= budget, "the budget takes either file alone, to its end");
+    assert!(file(&run, b) + file(&run, c) > budget, "and not both");
+    assert_eq!(run.sched.retained_tail_pages(), 1, "P left its checkpoint");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    let arrived = run.advances;
+    while !run.done(b) && !run.done(c) {
+        run.step();
+        assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits for B or C");
+        assert_eq!(run.sched.retained_tail_pages(), 1, "P's checkpoint stays on the device");
+    }
+    assert!(!run.moved_any(), "nothing moved");
+    assert!(compute.disk_spills().is_empty(), "and nothing was written");
+    assert!(
+        !run.events.iter().any(|(at, e)| *at >= arrived && retained_state_given_up(e)),
+        "nor given up while I waited"
+    );
+    assert!(
+        !run.events.iter().any(|(at, e)| *at >= arrived && matches!(e, SchedEvent::DiskFailure { .. })),
+        "and no write was refused"
+    );
+    run.to_idle();
+    for (r, max) in [(b, 200), (c, 200), (p, 4), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
