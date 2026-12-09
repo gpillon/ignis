@@ -1,12 +1,10 @@
 """GitHub #854: the step's budget a token, traced arm X against the traced C of the same count and start.
 On-path kernels = every kernel but the branch's (prefetch copy, placement, ranking, lookahead router) and the
 n-gram gate's spin (gate_slice). usage: python -I budget.py <leg dir> <count> <start>"""
-import os, re, sys, importlib.util
-spec = importlib.util.spec_from_file_location("bk", os.path.join(os.path.dirname(__file__), "bykernel.py"))
+import os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I puts no script directory on the path
+from common import load
 root, n, s = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.argv = [sys.argv[0], root]  # bykernel's module body reads argv
-src = open(os.path.join(os.path.dirname(__file__), "bykernel.py")).read().split("runs = {")[0]
-ns = {}; exec(src, ns); load = ns["load"]
 def parts(d):
     out = {}
     for line in open(os.path.join(d, "step-parts.md"), encoding="utf-8"):
