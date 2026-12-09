@@ -2056,3 +2056,56 @@ fn two_files_the_disk_budget_takes_singly_and_not_together_make_no_room_and_noth
     }
     run.assert_no_work_lost();
 }
+
+// ── GitHub #918: an admission's count and its moves part ───────────────────
+
+/// The bytes of `publisher`'s retained checkpoint, wherever it is held.
+fn checkpoint_bytes(run: &Run, publisher: RequestId) -> u64 {
+    let tokens = run.sched.checkpoint_pool().entries().iter().find(|e| e.publisher == publisher).map(|e| e.tokens);
+    SECTIONS.blob_bytes(tokens.expect("the checkpoint is held"))
+}
+
+/// Whether `publisher`'s retained checkpoint is held in KV-RAM.
+fn checkpoint_in_kv_ram(run: &Run, publisher: RequestId) -> bool {
+    run.sched.checkpoint_pool().entries().iter().any(|e| e.publisher == publisher && e.tier == ReuseSource::KvRam)
+}
+
+/// A's snapshot as it stands: its four-token prompt and what it generated.
+fn live_snapshot_bytes(run: &Run, a: RequestId) -> u64 {
+    SECTIONS.blob_bytes(4 + run.tokens(a).len() as u32)
+}
+
+/// A load with KV-RAM of `kv_ram` bytes, its arena as large, and the disk of
+/// [`mock_writing_beside_a_live_snapshot`], with A, an Agent, decoding on 30
+/// pages for 100 tokens before P, an Interactive turn of `p_turn`, comes and
+/// leaves its checkpoint on the device; `in_kv_ram` first puts an Agent turn's
+/// checkpoint, Z, in KV-RAM. Returns the run once P is done, and Z, if any,
+/// A and P.
+fn kv_ram_beside_a_device_checkpoint(
+    compute: &Arc<MockCompute>,
+    kv_ram: u64,
+    in_kv_ram: bool,
+    p_turn: RequestInput,
+) -> (Run, Option<RequestId>, RequestId, RequestId) {
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: kv_ram, kv_disk_capacity_bytes: 1 << 20, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let z = in_kv_ram.then(|| agent_checkpoint_in_kv_ram(&mut run));
+    let a = run.submit(live(2000, 476), RequestClass::Agent); // 30 pages
+    run.until(|run| run.tokens(a).len() >= 100);
+    let p = run.submit(p_turn, RequestClass::Interactive);
+    run.until(|run| run.done(p));
+    assert_eq!(run.sched.retained_tail_pages(), 1, "P left its checkpoint");
+    assert!(compute.disk_spills().is_empty(), "nothing is written");
+    assert_eq!(run.sched.host().retained_count(), usize::from(in_kv_ram), "KV-RAM holds Z's checkpoint, if any");
+    assert_eq!(run.sched.host().used_bytes(), compute.host_arena_used(), "and nothing else");
+    (run, z, a, p)
+}
+
+/// The mock of [`kv_ram_beside_a_device_checkpoint`]: a byte a token, an
+/// arena of `kv_ram` bytes, and a disk that takes [`WRITE`] advances a file.
+fn mock_beside_a_device_checkpoint(kv_ram: u64) -> MockCompute {
+    let disk = FakeDisk { room_bytes: 1 << 30, window_bytes: u64::MAX, advances_per_window: WRITE };
+    MockCompute::with_sections(SECTIONS).with_disk(disk).with_arena(kv_ram)
+}
