@@ -482,9 +482,8 @@ mod tests {
     /// Blackwell card of 32 GB or more (the 32 GB class, a total of no class
     /// above it, the 96 GB class) and with no card read; the trellis file on
     /// every card older than Blackwell, whatever its memory, and on a
-    /// Blackwell card below 32 GB. On a card below the trellis file's own
-    /// class no file of the family loads, and the name is refused as the
-    /// trellis file's id is, never by what the NVFP4 file needs. The other
+    /// Blackwell card below 32 GB, down to the 12 GB class, the trellis file's
+    /// own (GitHub #863), so every card of these loads the family. The other
     /// file goes by its id: the trellis file beside the NVFP4 one, while the
     /// NVFP4 file's id is refused by class on a Blackwell card below 32 GB
     /// and by generation on an older card.
@@ -512,19 +511,9 @@ mod tests {
         ] {
             for (gib, chosen) in [12u64, 16, 24, 32, 48, 96].into_iter().zip(chosen) {
                 let card = reading(gib << 30, &format!("NVIDIA RTX ({generation}, {gib} GiB)"), major, minor);
-                match catalog.refusal_on(chosen, Some(&card)) {
-                    None => {
-                        assert_eq!(start_model(&catalog, name, Some(&card)), Ok(chosen.to_owned()), "{}", card.name);
-                        assert_eq!(fetched(name, Some(&card)), Ok(vec![chosen.to_owned()]), "{}", card.name);
-                    }
-                    Some(own) => {
-                        assert_eq!((chosen, own.code()), (trellis, "model_above_card_class"), "only the trellis file's class leaves a card without the family: {}", card.name);
-                        let refused = CardRefusal { model: name.to_owned(), ..own };
-                        assert_eq!(start_model(&catalog, name, Some(&card)), Err(refused.clone()), "{}", card.name);
-                        let err = fetched(name, Some(&card)).unwrap_err();
-                        assert!(err.contains(&refused.to_string()), "{}: {err}", card.name);
-                    }
-                }
+                assert!(catalog.refusal_on(chosen, Some(&card)).is_none(), "{}: the file chosen loads there", card.name);
+                assert_eq!(start_model(&catalog, name, Some(&card)), Ok(chosen.to_owned()), "{}", card.name);
+                assert_eq!(fetched(name, Some(&card)), Ok(vec![chosen.to_owned()]), "{}", card.name);
                 if chosen == nvfp4 {
                     assert_eq!(start_model(&catalog, trellis, Some(&card)), Ok(trellis.to_owned()), "{}", card.name);
                     assert_eq!(fetched(trellis, Some(&card)), Ok(vec![trellis.to_owned()]), "{}", card.name);
