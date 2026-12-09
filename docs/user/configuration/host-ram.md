@@ -145,7 +145,10 @@ an LRU whose experts the expert pool holds in pinned host RAM. The pool is
 every expert outside the fixed part: its 12.1 GB of experts (12,130,058,240
 bytes) less the fixed part's bytes, the plan's `expert_pool` line. From 0.12.0
 the NVFP4 file offloads the same way on a Blackwell card, its pool its 18.1 GB
-of experts (18,124,636,160 bytes) less the fixed part's. The built-in
+of experts (18,124,636,160 bytes) less the fixed part's, under the same LRU
+values: on `rtx-24gb`, where it offloads at 1M tokens, `4G` keeps 11.2 GB of
+it out of host RAM for more expert traffic than the whole cache would read
+([replayed](../../findings/2026-12-09-qwen4-35b-a3bs-nvfp4-experts-offloaded-replayed-per-card-class.md)). The built-in
 profiles split the cache by the LRU's bytes,
 `--qwen435ba3b-vram-expert-lru-bytes`: 12 GiB on `rtx-16gb` and `rtx-12gb`,
 past every expert, so nothing is fixed there and the pool holds them all, and
