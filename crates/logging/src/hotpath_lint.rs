@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 pub const HOT_PATH_FILES: &[&str] = &[
     "crates/core/src/scheduler.rs",
     "crates/core/src/concrete.rs",
+    "crates/core/src/concrete/counted_room.rs",
     "crates/core/src/step.rs",
     "crates/core/src/seq.rs",
     "crates/core/src/kv.rs",
