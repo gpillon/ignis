@@ -490,8 +490,8 @@ it and the 16 GB entries fit it, so it serves the 27B from `qwen3.8-27b-16g`,
 as `rtx-16gb` does. The profile names no model, and a start with no artifact
 resolves the default id `qwen3.8-27b` to that entry
 ([Get a model](../guides/models.md)). From 0.12.0 Qwen4-35B-A3B's trellis file
-states it, and loads here on a card of every generation, not yet verified
-([Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b)).
+states it, and loads here on a card of every generation, checked on an sm_86
+card for correctness only ([Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b)).
 
 | Field | 27B | Qwen4-35B-A3B (from 0.12.0, provisional) |
 |---|---|---|

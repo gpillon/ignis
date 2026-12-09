@@ -71,7 +71,7 @@ another, and `ignis-server model download <id>` fetches it like any entry.
 Each entry states the smallest **card class** it loads on
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md)): 32 GB,
 the RTX 5090's class, 16 GB, 24 GB for `qwen4-35b-a3b-trellis-3bpw` from
-0.12.0 (not yet verified on a 24 GB card or an RTX 30 or RTX 40 card), or, for
+0.12.0 (checked on an sm_86 card, correctness only), or, for
 `qwen3.8-27b-12g` and `qwen3.8-27b-abliterated-12g`, 12 GB
 for a built-in text or image model, none for the speech models and the
 diarizer;
@@ -123,7 +123,7 @@ RTX 3090 or RTX 4090, `qwen3.8-27b`, `qwen3.8-27b-abliterated` and
 12 GB RTX 30 or 40 card, `qwen3.8-27b` and
 `qwen3.8-27b-abliterated` by their 12 GB entries, which state no generation
 either), from 0.12.0 `qwen4-35b-a3b` loads its trellis file, which states
-none (not yet verified on those cards), and an entry no alias serves is
+none (checked on an sm_86 card, correctness only), and an entry no alias serves is
 refused as for the class, with
 `409 model_above_gpu_generation`: a switch to it, a request naming it, a start
 with no artifact that would load it and its `model download`. The message

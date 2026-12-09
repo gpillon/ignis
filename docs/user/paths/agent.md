@@ -82,7 +82,7 @@ Ask before the install does anything large or visible:
    entry are the only built-in text or image models such a card loads.
    `qwen3.8-flash-next` needs the host RAM above. `qwen4-35b-a3b` loads on a Blackwell card of 32 GB or more, such as the RTX 5090,
    and from 0.12.0 on a 24 GB card of every generation (the RTX 3090, the RTX
-   4090), not yet verified there; a smaller card refuses it. From 0.12.0 it
+   4090), checked on an sm_86 card for correctness only; a smaller card refuses it. From 0.12.0 it
    fetches its NVFP4 file, 34 GB, on a Blackwell card of 32 GB or more, and its
    27 GB trellis file, which `qwen4-35b-a3b-trellis-3bpw` names, on the others
    ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).

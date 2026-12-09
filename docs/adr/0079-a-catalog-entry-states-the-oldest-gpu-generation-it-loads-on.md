@@ -29,9 +29,9 @@ read and checked the same way, before anything stops.
   weights id, and the two conversion sidecars match field for field but hashes, quantization errors and provenance.
   And its quality on the 8.x routes, read on the RTX 5090, is within ADR 0082's limit: a KLD ratio against V0 of
   1.0148 [0.9892, 1.0340] in #513, 1.0143 [1.0022, 1.0264] with ignis's own GDN prefill, against 1.05. The 12 GB
-  27B states none on the same two (ADR 0098). Qwen4-35B-A3B's trellis file states none on neither: every kernel on
-  its path has a route the release builds for 8.6, and the owner opened those cards to it before a run on one, the
-  guide saying not yet verified (#862).
+  27B states none on the same two (ADR 0098). Qwen4-35B-A3B's trellis file states none too: every kernel on its
+  path has a route the release builds for 8.6, and a check on an sm_86 card passed, for correctness only, as the
+  release notes and the guide say (#862).
 - **The route checks stay** as the backstop, as the VRAM plan's refusal stays beside the class.
 
 ## Considered Options

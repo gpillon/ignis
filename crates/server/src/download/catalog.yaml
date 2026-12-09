@@ -19,7 +19,7 @@
 # the build runs on. An NVFP4 artifact, Flash-Next and the image model state
 # `blackwell`, and so does a trellis build of another layout than the 16 GB
 # 27B's until it is verified below it, Qwen4-35B-A3B's trellis file apart,
-# which the owner opened before its check (ADR 0079). `aliases`
+# checked on an sm_86 card for correctness (ADR 0079). `aliases`
 # (optional) lists the ids an entry also answers to: its family's default id,
 # or another entry's served id of its family, served by it on a card that
 # cannot load that id's own entry — how the 16 GB 27B answers to
@@ -221,8 +221,8 @@ models:
   # parts of it, so it lists no sidecar. Its experts are trellis-coded at 3
   # bits per weight on average, every one in VRAM on a 24 GB card at a
   # context of 1,048,576 by the plan (GitHub #862). It states no generation: every kernel
-  # on its path has a route the release builds for the older cards, and the
-  # owner opened it there before a run on one verified it (ADR 0079). A
+  # on its path has a route the release builds for the older cards, and a
+  # check on an sm_86 card passed, for correctness only (ADR 0079). A
   # model's files are listed by their expert format (spec #842): the id names
   # the format, and the family's name, `qwen4-35b-a3b`, answers with the
   # default of the largest card class that fits: this entry for the 24 GB
