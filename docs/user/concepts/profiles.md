@@ -339,6 +339,8 @@ Why each:
   `--qwen435ba3b-spec-backend off` gives. DFlash2 was slower there, alone and
   at once
   ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).
+  On an RTX 5080 the head wrote code 53% faster alone than no drafting and four
+  requests at once 8% slower, on an RTX 5060 Ti 44% faster and 10% slower ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
 - **Qwen4-35B-A3B at 524,288 tokens on four lanes**, from 0.12.0
   (`vram.context_priority` 100): the context is never lowered for its experts,
   and the expert cache takes what the plan leaves, 9.1 GB of its 12.1 GB of
@@ -418,7 +420,7 @@ measured it.
 |---|---|---|
 | Context | 131,072, adapting 16,384 tokens at a time (`model.adapt_context_step`) | 262,144, never lowered for its experts |
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same |
-| Speculation | MTP, the 27B's own head, 7 draft tokens | none |
+| Speculation | MTP, the 27B's own head, 7 draft tokens | its MTP head, 2 draft tokens, a row budget of 5 |
 | Decode lanes | 1 | 4 |
 | Prefill chunk | 512, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 4,096, the solo width pinned to it |
 | VRAM headroom | 512 MiB | 512 MiB |
@@ -488,15 +490,21 @@ Why each:
   the card cannot hold, each value tuned on the RTX 5090 held to 12 GiB
   ([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)):
   - **262,144 tokens, kept** (`vram.context_priority` 100): the expert cache
-    takes what the plan leaves, 6.5 GB of its 12.1 GB of experts at 12 GiB,
-    and below its floor, 3.5 GiB, the start is refused. The smallest budget
-    that keeps the floor is 9.4 GiB, which leaves about 2.6 GiB for a real
+    takes what the plan leaves, 6.5 GB of its 12.1 GB of experts at 12 GiB
+    with no drafter (the MTP head takes about 0.47 GB of it; an RTX 5070 kept
+    5.2 GB with it), and below its floor, 3.5 GiB, the start is refused. The
+    smallest budget that keeps the floor with no drafter is 9.4 GiB, which
+    leaves about 2.6 GiB, about 2.1 GiB with the head, for a real
     card's desktop, the headroom and a CUDA context larger than the RTX
     5090's. A larger `--model-max-context` needs a `--vram-kv-pool-bytes` that
     holds it.
-  - **No drafter.** At one lane its MTP head wrote the recorded agent requests
-    within 3% of no drafting, either way, got their first token 9% later and
-    took 0.47 GB of the expert cache. `--qwen435ba3b-spec-backend mtp` turns it on.
+  - **Its MTP head, at 2 drafts and a row budget of 5**, as on `rtx-16gb`. On
+    an RTX 5070 it wrote code 41% faster alone than no drafting and four
+    requests at once 6% slower, the first token within 1%, for 0.47 GB of the
+    expert cache ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
+    On the RTX 5090 held to 12 GiB, at one lane, it had written the recorded
+    agent requests within 3% of no drafting. `--qwen435ba3b-spec-backend off`
+    turns it off.
   - **Four lanes.** At one, three of four requests sent at once were answered
     that every lane was in use; the three more lanes cost the expert cache
     about 0.25 GB. They cost a recorded agent request sent again more: its

@@ -32,9 +32,12 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`model.prefill_chunk_solo`](configuration.md#modelprefill_chunk_solo) | Qwen4-35B-A3B | `4096` |
 | [`ngram.hot_bytes`](configuration.md#ngramhot_bytes) | Qwen4-35B-A3B | `auto` |
 | [`spec.backend`](configuration.md#specbackend) | Qwen3.8-27B | `mtp` |
+| [`spec.backend`](configuration.md#specbackend) | Qwen4-35B-A3B | `mtp` |
 | [`spec.decode_lanes`](configuration.md#specdecode_lanes) | Qwen3.8-27B | `1` |
 | [`spec.decode_lanes`](configuration.md#specdecode_lanes) | Qwen4-35B-A3B | `4` |
+| [`spec.draft_rows`](configuration.md#specdraft_rows) | Qwen4-35B-A3B | `5` |
 | [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen3.8-27B | `7` |
+| [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen4-35B-A3B | `2` |
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen3.8-27B | `true` |
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen4-35B-A3B | `true` |
 | [`vision.max_tokens`](configuration.md#visionmax_tokens) | every model | `4096` |

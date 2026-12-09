@@ -800,8 +800,8 @@ config_group! {
         /// container beside the artifact or its `.ignis` file's part; Flash-Next
         /// has none and refuses it), `mtp` (a model's own MTP head: the 27B's,
         /// `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or
-        /// Qwen4-35B-A3B's, the `rtx5090` and `rtx-16gb` profiles' for it, with
-        /// its companion container beside the artifact), or `off`. Unset, no
+        /// Qwen4-35B-A3B's, every built-in profile's for it, with its
+        /// companion container beside the artifact), or `off`. Unset, no
         /// speculation.
         backend: Opt<SpecBackend> = None, Validator::OneOf(&["dflash2", "mtp", "off"]), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The draft window, the most drafts a lane verifies: 1..=15 with

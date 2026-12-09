@@ -237,9 +237,8 @@ card of the 32 GB class or larger and of the Blackwell generation, such as the
 RTX 5090; from 0.12.0 the trellis file is for a card of the 12 GB class or
 larger of every generation, the RTX 3060 12 GB, the RTX 4080 and the RTX 3090
 among them, and the family's name answers with it on every card that loads it
-and not the NVFP4 file. On an RTX 30 or RTX 40 card it was checked on an sm_86
-card, for correctness only; on a card below 24 GB it is not yet verified, and
-what it does there was measured on the RTX 5090 held to each class's memory
+and not the NVFP4 file. It was measured on an RTX 3090, an RTX 5080, an RTX
+5060 Ti and an RTX 5070; no RTX 30 or RTX 40 card of 12 or 16 GB has loaded it yet
 ([on each card class](#qwen4-35b-a3b-on-each-card-class)). On a card a file does not load
 on, it is listed as unavailable, with the reason, and its download is refused
 before a byte is fetched
@@ -285,12 +284,12 @@ Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone
 ([per model](../configuration/index.md)). The `rtx5090` profile sizes it: a context of 1,048,576 tokens, the most the model
 was trained for, 8 decode lanes and [MTP](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
-From 0.12.0 `rtx-24gb` gives a 24 GB card the same values, provisional until
-one is measured ([profiles](profiles.md#rtx-24gb)).
+From 0.12.0 `rtx-24gb` gives a 24 GB card the same values, which an RTX 3090
+loaded with nothing adapted ([profiles](profiles.md#rtx-24gb)).
 From 0.12.0 `rtx-16gb` gives a 16 GB card a context of 524,288 tokens, 4
 decode lanes and its MTP head at 2 drafts and a row budget of 5, so its
 companion is needed there as under `rtx5090`, and `rtx-12gb` gives a 12 GB card
-262,144 tokens on 4 lanes with no drafter: each keeps its context whatever the
+262,144 tokens on 4 lanes and the same head: each keeps its context whatever the
 experts cost ([profiles](profiles.md#rtx-16gb),
 [on each card class](#qwen4-35b-a3b-on-each-card-class)).
 On any other card a start takes the built-in defaults: a context of 40,960 tokens
@@ -308,34 +307,65 @@ while it serves, as on Flash-Next's 96 GB card.
 From 0.12.0 the trellis file loads on every card class from 12 GB. On a 16 or
 12 GB card the profile keeps the context and the expert cache takes what the
 VRAM plan leaves; the experts it does not hold stay in pinned host RAM and
-cross to the card when a token needs them. Tuned on the RTX 5090 held to each
-class's whole memory (`--vram-budget-bytes`), on the class's profile, until
-cards of the two classes measure it
-([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)):
+cross to the card when a token needs them. Each class's values were tuned on
+the RTX 5090 held to its whole memory (`--vram-budget-bytes`,
+[finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)), then measured on a card of the class under
+`--profile auto`: an RTX 5070, an RTX 5060 Ti, an RTX 5080 and an RTX 3090
+([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)):
 
 | Class, profile | Context | Lanes, drafter | Experts in VRAM | Experts in host RAM |
 |---|---|---|---|---|
 | 32 GB, `rtx5090` | 1,048,576 | 8, MTP | all, 12.1 GB | none |
 | 24 GB, `rtx-24gb` | 1,048,576 | 8, MTP | all | none |
-| 16 GB, `rtx-16gb` | 524,288 | 4, MTP | 9.1 GB, 75% of them | all 12.1 GB, pinned |
-| 12 GB, `rtx-12gb` | 262,144 | 4, none | 6.5 GB, 54% of them | all 12.1 GB, pinned |
+| 16 GB, `rtx-16gb` | 524,288 | 4, MTP | 6.9 GB on an RTX 5080, 7.3 GB on an RTX 5060 Ti, 57-60% of them | all 12.1 GB, pinned |
+| 12 GB, `rtx-12gb` | 262,144 | 4, MTP | 5.2 GB on an RTX 5070, 43% of them | all 12.1 GB, pinned |
 
-What each class gives, on the RTX 5090 held to its memory: on 12 GB one
-request writes code at about 207 tokens a second, four at once 217 in all, and
-a 65,536-token prompt
-gets its first token in 5.3 s; on 16 GB, drafting with the MTP head, one
-request writes code at about 377 tokens a second, four at once 366 in all, and
-the same prompt waits 5.4 s. On 12 GB, writing alone falls by about 27 tokens a
-second for each GB of expert cache a desktop on the card takes.
+What each class gives on a card of its own, under its profile: one request
+writing code (up to 1,024 tokens, thinking off), four short answers at once
+(up to 512 tokens each), and the first token of a prompt, every sample cold:
+
+| Card | Writing alone, tokens a second | Four at once, in all | First token, 8,192 / 65,536 tokens |
+|---|--:|--:|--:|
+| RTX 3090, 24 GB, PCIe 3.0 x16 | 158 | not measured | 2.3 s / 20.0 s |
+| RTX 5080, 16 GB, PCIe 5.0 x16 | 311 | 405 | 1.0 s / 8.1 s |
+| RTX 5060 Ti, 16 GB, PCIe 4.0 x8 | 161 | 188 | 2.2 s / 18.1 s |
+| RTX 5070, 12 GB, PCIe 5.0 x8 | 205 | 246 | 1.5 s / 12.6 s |
+
+The MTP head pays alone on both small classes: against no drafting, the RTX
+5070 wrote 41% faster alone and 6% slower four at once, the RTX 5080 53%
+faster and 8% slower, the RTX 5060 Ti 44% faster and 10% slower, the first
+token within 2%. A load that mostly serves
+several requests at once can turn it off with
+`--qwen435ba3b-spec-backend off`. On the RTX 5090 held to 12 GiB, writing
+alone fell by about 27 tokens a second for each GB of expert cache a desktop
+on the card takes.
+
+On a 16 GB card `--vram-context-priority` trades the context for experts in
+VRAM; `rtx-16gb` gives 100, the context kept. Priority 100 keeps 524,288
+tokens on either file, 50 keeps 131,072 on the trellis file and 65,536 on the
+NVFP4 file, and 0 keeps 65,536 on either, on both cards measured:
+
+| Priority | Trellis file: context kept | Writing alone, four at once: RTX 5080 | RTX 5060 Ti | NVFP4 file by its path: context kept |
+|---|--:|--:|--:|--:|
+| 100 | 524,288 | 311, 405 | 161, 188 | 524,288 |
+| 50 | 131,072 | 326, 435 | 174, 210 | 65,536 |
+| 0 | 65,536 | 342, 478 | 190, 244 | 65,536 |
+
+On a 12 GB card the priority does nothing: `rtx-12gb` sizes the KV pool,
+beside which it is ignored, and every priority keeps 262,144 tokens.
 
 On a 16 or 12 GB card the host RAM is the price: the expert pool pins all
 12.1 GB of experts, each the LRU's copy source, on top of what a 24 GB card's
 load holds. With its n-gram table whole (11.5 GB), the KV-RAM arena (2 GiB),
-the host slots and the vision tower, each class's load planned 27.0 GB of host
-RAM and kept the plan's 4 GiB margin, so a host with 31.3 GB available holds
-it all; with less, the n-gram table holds part of itself, and below about
-19.8 GB, the rest of the plan with no table row, the start is refused, naming
-the bytes short ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
+the host slots and the vision tower, the trellis file pinned 26.98 GB on the
+RTX 5070, the RTX 5060 Ti and the RTX 5080 alike, as its plan said, beside the plan's 4 GiB
+margin, so a host with 31.3 GB available holds it all; with less, the n-gram
+table holds part of itself, and below about 19.8 GB, the rest of the plan with
+no table row, the start is refused, naming the bytes short
+([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)). The
+NVFP4 file, loaded by its path on the two 16 GB cards, pinned 32.98 GB, its
+experts 18.1 GB of it. A 24 GB card pins none of the experts: about 14.4 GB, the
+n-gram table whole among it (planned on the RTX 5090 held to 24 GiB).
 
 #### Its two files
 
@@ -376,8 +406,14 @@ Qwen4-35B-A3B loads on:
 | Card | `qwen4-35b-a3b` loads | Host RAM | The other file |
 |---|---|---|---|
 | Blackwell, 32 GB or more: the RTX 5090, the RTX PRO 6000 | The NVFP4 file, 34 GB | None of its experts where the card holds them, as at the context the profile adapts to (at a `--vram-context-priority` above 0, a context you name or past the last step, the rest stream from it): its n-gram table, up to 11.5 GB, and 0.6 GB more with images | The trellis file, by its id: `--model-id qwen4-35b-a3b-trellis-3bpw`, or `model download qwen4-35b-a3b-trellis-3bpw`; 0.11.3's file under `--download-path` is kept, not fetched again |
-| Blackwell, below 32 GB | The trellis file, 27 GB | [Host RAM for Qwen4-35B-A3B](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b) | The NVFP4 file, by its path (`--model-artifact`): its id is refused below the 32 GB class, `409 model_above_card_class`, and `model download` refuses it there too; the file is in [its repository](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) |
-| RTX 30 or RTX 40 | The trellis file, 27 GB | [Host RAM for Qwen4-35B-A3B](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b) | None: NVFP4 experts run on a Blackwell card only, so the NVFP4 file is refused by its id with `409 model_above_gpu_generation`, and by its path at the load |
+| Blackwell, below 32 GB | The trellis file, 27 GB | 26.98 GB pinned on a 12 or 16 GB card, measured on an RTX 5070, an RTX 5060 Ti and an RTX 5080: all 12.1 GB of its experts, its n-gram table whole and the rest ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | The NVFP4 file, by its path (`--model-artifact`): its id is refused below the 32 GB class, `409 model_above_card_class`, and `model download` refuses it there too; the file is in [its repository](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) |
+| RTX 30 or RTX 40 | The trellis file, 27 GB | The same 27.0 GB on a 12 or 16 GB card, as planned on the RTX 5090; on a 24 GB card none of its experts, about 14.4 GB ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | None: NVFP4 experts run on a Blackwell card only, so the NVFP4 file is refused by its id with `409 model_above_gpu_generation`, and by its path at the load |
+
+Below 32 GB the name answers with the trellis file because it writes faster
+there: on an RTX 5080 and an RTX 5060 Ti, the 16 GB class's two ends, both at
+524,288 tokens, the NVFP4 file wrote 23-27% slower alone and 31-32% slower four
+at once, for a first token between 9% sooner and 3% later
+([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
 
 With no card read, `model download qwen4-35b-a3b` fetches the NVFP4 file, the
 largest class's. `--model-id` with either id loads that file wherever its

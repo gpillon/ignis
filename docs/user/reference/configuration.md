@@ -1268,7 +1268,7 @@ The models a request may switch to by naming them, each with the artifact it loa
 | Per model | `--qwen38-spec-backend`, `--qwen38flashnext-spec-backend`, `--qwen435ba3b-spec-backend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The speculative backend: `dflash2` (a DFlash2 drafter: the 27B's, every profile's but `rtx-12gb`'s, or Qwen4-35B-A3B's, opt-in, its container beside the artifact or its `.ignis` file's part; Flash-Next has none and refuses it), `mtp` (a model's own MTP head: the 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or Qwen4-35B-A3B's, the `rtx5090` and `rtx-16gb` profiles' for it, with its companion container beside the artifact), or `off`. Unset, no speculation.
+The speculative backend: `dflash2` (a DFlash2 drafter: the 27B's, every profile's but `rtx-12gb`'s, or Qwen4-35B-A3B's, opt-in, its container beside the artifact or its `.ignis` file's part; Flash-Next has none and refuses it), `mtp` (a model's own MTP head: the 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or Qwen4-35B-A3B's, every built-in profile's for it, with its companion container beside the artifact), or `off`. Unset, no speculation.
 
 ### `spec.draft_tokens`
 

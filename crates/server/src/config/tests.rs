@@ -5875,14 +5875,14 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
 /// for (an Ampere, an Ada and a Blackwell card of each), `--profile auto`
 /// starts Qwen4-35B-A3B on its class's profile at the class's context,
 /// 524,288 or 262,144 tokens, kept whatever its experts cost
-/// (`vram.context_priority` 100), on 4 lanes, vision on in host RAM at the
-/// class's 4,096-token envelope and the LRU past every expert: on 16 GB its
-/// MTP head at 2 drafts and a row budget of 5, a 2,048-token prompt chunk, the
-/// pool the plan sizes; on 12 GB no drafter, a 4,096-token chunk alone or
-/// beside others, a KV pool of one full sequence and a page a host slot, and
-/// 512 MiB of headroom. And the start
-/// #811's command makes of each simulation (its own flags, then the words
-/// that name the class) is that load under the class's whole memory.
+/// (`vram.context_priority` 100), on 4 lanes, its MTP head at 2 drafts and a
+/// row budget of 5 (on 12 GB since a real RTX 5070 wrote 41% faster alone with
+/// it, #865), vision on in host RAM at the class's 4,096-token envelope and
+/// the LRU past every expert: on 16 GB a 2,048-token prompt chunk and the pool
+/// the plan sizes; on 12 GB a 4,096-token chunk alone or beside others, a KV
+/// pool of one full sequence and a page a host slot, and 512 MiB of headroom.
+/// And the start #811's command makes of each simulation (its own flags, then
+/// the words that name the class) is that load under the class's whole memory.
 #[test]
 fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     use ignis_core::residency::ExpertSplit;
@@ -5891,10 +5891,10 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     let one_sequence = Some(ignis_core::KvPoolSize::Tokens(262_144 + 8 * 64));
     // The chunk, then the solo width the profile names (none: the chunk's).
     let classes = [
-        ("rtx-16gb", 16.0, 524_288, (2048, SoloWidth::Auto), head, Some(5), None, DEFAULT_VRAM_HEADROOM_BYTES, profile::RTX_16GB_SIMULATED_BUDGET_BYTES),
-        ("rtx-12gb", 12.0, 262_144, (4096, SoloWidth::Tokens(4096)), None, None, one_sequence, 512 << 20, profile::RTX_12GB_SIMULATED_BUDGET_BYTES),
+        ("rtx-16gb", 16.0, 524_288, (2048, SoloWidth::Auto), None, DEFAULT_VRAM_HEADROOM_BYTES, profile::RTX_16GB_SIMULATED_BUDGET_BYTES),
+        ("rtx-12gb", 12.0, 262_144, (4096, SoloWidth::Tokens(4096)), one_sequence, 512 << 20, profile::RTX_12GB_SIMULATED_BUDGET_BYTES),
     ];
-    for (name, gib, context, (chunk, solo), drafter, rows, kv_pool, headroom_bytes, budget) in classes {
+    for (name, gib, context, (chunk, solo), kv_pool, headroom_bytes, budget) in classes {
         for card in [
             card_of(gib, "NVIDIA RTX (Ampere)", (8, 6), "86;120a"),
             card_of(gib, "NVIDIA GeForce RTX (Ada)", (8, 9), "86;120a"),
@@ -5905,7 +5905,7 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
             let fitted = started.for_family(qwen4).unwrap_or_else(|e| panic!("{card:?}: {e}"));
             assert_eq!(
                 (fitted.max_context, (fitted.prefill_chunk, fitted.prefill_chunk_solo), fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
-                (context, (chunk, solo), Some(4), rows, drafter),
+                (context, (chunk, solo), Some(4), Some(5), head),
                 "{card:?}"
             );
             assert_eq!(fitted.kv_pool, kv_pool, "{card:?}");
@@ -5916,18 +5916,15 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
         }
 
         // #811's start of the class's arm (`ignis_bench::qwen4_compare::launch_args`:
-        // `mtp:rows=5` on 16 GB, `off` on 12 GB), then the words the run adds to
+        // `mtp:rows=5`, each class's drafter), then the words the run adds to
         // each build of the simulation.
         let (budget_word, context_word) = (budget.to_string(), context.to_string());
-        let backend = if drafter.is_some() { "mtp" } else { "off" };
         let mut flags = vec![
             "--profile", "rtx5090", "--model-max-context", "262144", "--model-kv-format", "hq-e8-2b", "--model-prefill-chunk", "2048",
-            "--model-prefill-chunk-solo", "2048", "--spec-decode-lanes", "8", "--spec-backend", backend, "--vision-enabled", "false",
-            "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0",
+            "--model-prefill-chunk-solo", "2048", "--spec-decode-lanes", "8", "--spec-backend", "mtp", "--vision-enabled", "false",
+            "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0", "--spec-draft-tokens", "2",
+            "--spec-draft-rows", "5",
         ];
-        if drafter.is_some() {
-            flags.extend(["--spec-draft-tokens", "2", "--spec-draft-rows", "5"]);
-        }
         flags.extend([
             "--profile", name, "--vram-budget-bytes", &budget_word, "--model-max-context", &context_word, "--spec-decode-lanes", "4",
             "--vision-enabled", "true",
@@ -5945,7 +5942,7 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
         assert_eq!(fitted.vram, VramMode::Explicit { budget_bytes: budget, allow_oversubscription: false }, "{name}");
         assert_eq!(
             (fitted.max_context, (fitted.prefill_chunk, fitted.prefill_chunk_solo), fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
-            (context, (chunk, SoloWidth::Tokens(chunk)), Some(4), rows, drafter),
+            (context, (chunk, SoloWidth::Tokens(chunk)), Some(4), Some(5), head),
             "{name}"
         );
         assert_eq!(fitted.kv_pool, kv_pool, "{name}");
@@ -6286,8 +6283,10 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 /// for it or for every model, at the window and the row budget given for it.
 /// The `rtx5090` profile turns it on at 2 drafts and 8 lanes, as measured
 /// (GitHub #807), `rtxpro6000` and `rtx-24gb` (GitHub #862, provisional) as
-/// it does (spec #842), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
-/// it aside from three lanes (GitHub #817); no other built-in profile does.
+/// it does (spec #842), and `rtx-16gb` and `rtx-12gb` at 2 drafts and a row
+/// budget of 5, which steps it aside from three lanes (GitHub #817; on
+/// `rtx-12gb` since a real RTX 5070 wrote 41% faster alone with it, #865):
+/// every built-in profile, and none with no profile.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
@@ -6298,13 +6297,13 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
             all.extend_from_slice(flags);
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
-        let measured = name == "rtx5090" || name == "rtxpro6000" || name == "rtx-24gb" || name == "rtx-16gb";
-        assert_eq!(started(&[]).speculation, if measured { head(2) } else { None }, "{name}");
-        assert_eq!(started(&[]).draft_rows, (name == "rtx-16gb").then_some(5), "{name}");
+        assert_eq!(started(&[]).speculation, head(2), "{name}");
+        assert_eq!(started(&[]).draft_rows, matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(5), "{name}");
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");
         let own = started(&["--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-tokens", "3", "--qwen435ba3b-spec-draft-rows", "6"]);
         assert_eq!((own.speculation, own.draft_rows), (head(3), Some(6)), "{name}");
     }
+    assert_eq!(config(&["--profile", "none"]).for_family(qwen4).unwrap().speculation, None, "no profile, no drafter");
     let measured = config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap();
     assert_eq!((measured.max_context, measured.prefill_chunk), (1_048_576, 2048));
     assert!(config(&["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "off"]).for_family(qwen4).unwrap().speculation_off);
@@ -6335,7 +6334,7 @@ fn qwen4_35b_a3b_drafts_with_dflash2_when_named_and_flash_next_refuses_it() {
             let mut all = vec!["--profile", name.as_str()];
             all.extend_from_slice(&flags);
             // A profile's row budget is the model's, whichever drafter runs.
-            let rows = (name == "rtx-16gb").then_some(5);
+            let rows = matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(5);
             assert_eq!(on(&all, qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}")), (dflash2(5), rows), "{all:?}");
         }
         let rows = ["--profile", name.as_str(), "--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7", "--qwen435ba3b-spec-draft-rows", "16"];

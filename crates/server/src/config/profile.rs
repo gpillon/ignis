@@ -446,12 +446,17 @@ pub const NONE_PROFILE: &str = "none";
 /// [`RTX_12GB_SIMULATED_BUDGET_BYTES`]; the CI build of 5acd2dd5,
 /// 2026-12-08), recorded in
 /// `docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`.
-/// On 16 GB: the MTP head at 2 drafts and a row budget of 5 (GitHub #817),
-/// the offloaded KV pool's default, and a 2,048-token chunk, since 4,096
-/// wrote 2-7% slower alone and 12% slower four at once for a first token
-/// 7-8% sooner. On 12 GB: no drafter, which at one lane wrote the agent
-/// requests within 3% of the MTP head, got their first token 9% sooner and
-/// left the cache 0.47 GB; a KV pool of one full sequence and a page a host
+/// On both, the MTP head at 2 drafts and a row budget of 5 (GitHub #817),
+/// which on rented cards (GitHub #865,
+/// `docs/findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md`)
+/// wrote code 41% faster alone than no drafting on an RTX 5070, and 44% and
+/// 53% on an RTX 5060 Ti and an RTX 5080, the 16 GB class's two ends, and
+/// four requests at once 6%, 10% and 8% slower; on 12 GB it takes 0.47 GB of
+/// the cache, where the RTX 5090 under 12 GiB at one lane had found it within
+/// 3% of no drafting. On 16 GB: the offloaded KV pool's
+/// default, and a 2,048-token chunk, since 4,096 wrote 2-7% slower alone and
+/// 12% slower four at once for a first token 7-8% sooner. On 12 GB: a KV
+/// pool of one full sequence and a page a host
 /// slot (262,656 tokens), since the default's second sequence took 0.92 GB
 /// of cache and wrote 15% slower; a 4,096-token chunk alone or beside
 /// others, which got the first token 14-38% sooner for 3-5% of writing; and
@@ -536,7 +541,7 @@ const BUILT_IN: &str = r#"{
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 },
-            "qwen435ba3b": { "decode_lanes": 4 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5, "decode_lanes": 4 }
         }
     },
     "rtx-24gb": {

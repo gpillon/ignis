@@ -4572,7 +4572,11 @@ mod tests {
     /// profile's values on 4 lanes (2026-12-08, the CI build of 5acd2dd5,
     /// vision on in host RAM; MTP at 2 drafts on 16 GB, no drafter on
     /// 12 GB), the arena at those loads' bytes, and the cache is the one they
-    /// logged, byte for byte. On this branch the
+    /// logged, byte for byte. The 12 GB class's profile drafts with the MTP
+    /// head since #865, whose lines no load on that budget has logged yet, so
+    /// its load here names the drafter off, the load those lines are of: the
+    /// head takes about 0.47 GB more of the cache (an RTX 5070 kept 5.24 GB
+    /// with it, against 5.71 GB without). On this branch the
     /// cache moves byte for byte with the budget, so the smallest budget that
     /// holds the floor is the class's memory less what its cache has past the
     /// floor: what a real card's desktop, its headroom and a CUDA context
@@ -4585,6 +4589,7 @@ mod tests {
         const RING: u64 = 606_601_216;
         struct Class {
             profile: &'static str,
+            named: &'static [&'static str],
             budget: u64,
             context: u32,
             chunk: u32,
@@ -4605,6 +4610,7 @@ mod tests {
         let classes = [
             Class {
                 profile: "rtx-16gb",
+                named: &[],
                 budget: RTX_16GB_SIMULATED_BUDGET_BYTES,
                 context: 524_288,
                 chunk: 2048,
@@ -4624,6 +4630,7 @@ mod tests {
             },
             Class {
                 profile: "rtx-12gb",
+                named: &["--qwen435ba3b-spec-backend", "off"],
                 budget: RTX_12GB_SIMULATED_BUDGET_BYTES,
                 context: 262_144,
                 chunk: 4096,
@@ -4644,7 +4651,8 @@ mod tests {
         ];
         for class in classes {
             let name = class.profile;
-            let args: Vec<String> = vec!["--profile".into(), name.into(), "--vram-budget-bytes".into(), class.budget.to_string()];
+            let mut args: Vec<String> = vec!["--profile".into(), name.into(), "--vram-budget-bytes".into(), class.budget.to_string()];
+            args.extend(class.named.iter().map(|word| word.to_string()));
             let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("resolve") else {
                 panic!("expected a runnable config");
             };
