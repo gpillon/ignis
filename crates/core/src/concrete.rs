@@ -4040,16 +4040,17 @@ impl ConcreteScheduler {
     /// where KV-RAM takes it as it stands or as the write for retained state
     /// giving way to it makes its room.
     fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> (CanMove, CountedRoom) {
-        let (victims, rooms, refused) = self.victims_moving(requester);
+        let (moving, refused) = self.victims_moving(requester);
+        let victims: Vec<&Request> = moving.iter().map(|&(victim, _)| victim).collect();
         let can_start = refused.map_or(victims.len(), |(at, _)| at);
         if self.moves_cover(requester, needed, &victims[..can_start]) {
-            let counted = match rooms[..can_start].iter().any(|&room| room != CountedRoom::default()) {
+            let counted = match moving[..can_start].iter().any(|&(_, room)| room != CountedRoom::default()) {
                 false => CountedRoom::default(),
                 true => {
                     let needs = (0..can_start)
                         .find(|&n| self.moves_cover(requester, needed, &victims[..n]))
                         .unwrap_or(can_start);
-                    rooms[..needs].iter().fold(CountedRoom::default(), |sum, &room| sum.add(room))
+                    moving[..needs].iter().fold(CountedRoom::default(), |sum, &(_, room)| sum.add(room))
                 }
             };
             return (CanMove::Yes, counted);
@@ -4102,19 +4103,19 @@ impl ConcreteScheduler {
     /// leaves out only a move that could not start in this advance: one it
     /// lets through may still fail to.
     fn victims_that_can_move(&self, requester: usize) -> Vec<&Request> {
-        let (mut victims, _, refused) = self.victims_moving(requester);
+        let (mut victims, refused) = self.victims_moving(requester);
         if let Some((at, _)) = refused {
             victims.truncate(at);
         }
-        victims
+        victims.into_iter().map(|(victim, _)| victim).collect()
     }
 
     /// [`Self::victims_that_can_move`], and where a volume at its margin
     /// first turned a victim's move away (GitHub #766): its place in the
     /// list and the bytes of the file it refused. The list goes on past it
     /// as the disk's ledger alone would read the moves, so the victims before
-    /// that place are the ones that can move. GitHub #920: and for each
-    /// victim the file bytes its move counts on the disk, 0 for none. The
+    /// that place are the ones that can move. GitHub #920: each victim with
+    /// the room its move counts, the file bytes on the disk, 0 for none. The
     /// count holds each file in turn, so the disk is read beside the files of
     /// the victims before, and beside the counted room of every other entry,
     /// an entry's own being its moves' room. GitHub #921: and the KV-RAM
@@ -4123,14 +4124,13 @@ impl ConcreteScheduler {
     /// retained state giving way to it makes its room (GitHub #922): a blob
     /// the first-victim pass gives up would otherwise take the free bytes the
     /// give-way's answer counted on.
-    fn victims_moving(&self, requester: usize) -> (Vec<&Request>, Vec<CountedRoom>, Option<(usize, u64)>) {
+    fn victims_moving(&self, requester: usize) -> (Vec<(&Request, CountedRoom)>, Option<(usize, u64)>) {
         if self.moving_out() || self.moves_out_paused() {
-            return (Vec::new(), Vec::new(), None);
+            return (Vec::new(), None);
         }
         let rank = Self::rank_of(&self.requests[requester]);
         let mut beside = self.counted_room_beside(Some(self.requests[requester].id)).disk;
-        let mut victims: Vec<&Request> = Vec::new();
-        let mut rooms = Vec::new();
+        let mut victims: Vec<(&Request, CountedRoom)> = Vec::new();
         let mut refused = None;
         for id in page_shortage_victims(rank, &self.page_shortage_candidates(requester)) {
             let Some(victim) = self.requests.iter().find(|r| r.id == id) else {
@@ -4158,10 +4158,9 @@ impl ConcreteScheduler {
             };
             let room = CountedRoom { disk: on_disk.map_or(0, disk_file_bytes), kv_ram, departing };
             beside += room.disk;
-            rooms.push(room);
-            victims.push(victim);
+            victims.push((victim, room));
         }
-        (victims, rooms, refused)
+        (victims, refused)
     }
 
     /// Whether moves off the device are paused after a copy off it failed
