@@ -2249,13 +2249,8 @@ pub(crate) fn flash_next_load(
     // or its refusal, NVFP4 experts as trellis ones (GitHub #864).
     let configured_context = shape.max_context;
     let priority_ignored = shape.context_priority_ignored();
-    let ladder = adapt_experts(
-        shape.max_context,
-        shape.experts_adapt_context(),
-        shape.adapt_ladder.context_step,
-        shape.context_priority,
-        plan_at,
-    )?;
+    let ladder =
+        adapt_experts(shape.max_context, shape.experts_adapt_context(), shape.adapt_ladder.context_step, shape.context_priority, plan_at)?;
     let (kept, adapted) = ladder.into_plan();
     let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
     // GitHub #858: the ring the plan placed is two whole layers, the most it
@@ -2264,11 +2259,23 @@ pub(crate) fn flash_next_load(
     // that ring gives back, and names the ring the load reserves, before the
     // context, the item bound and the cache's split read it. A resident plan
     // places no ring, and a split that fixes nothing keeps the whole one.
+    // With vision on, an image encodes in the ring too: the ring stays one
+    // that holds an item wherever the placed one did.
     let traffic = expert_traffic(artifact_path, &cat)?;
-    let vram = ignis_core::residency::settle_staging_ring(&vram, |expert_cache_bytes| {
-        let options = ignis_core::flash_next::EngineOptions { expert_cache_bytes, ..options.clone() };
-        residency_pools(&options, &cat, &traffic).ok().map(|pools| pools.cache.staging_ring_bytes)
-    });
+    let tower_plan = tower.as_ref().map(|(tower, _)| tower);
+    let vram = ignis_core::residency::settle_staging_ring_keeping_items(
+        &vram,
+        |expert_cache_bytes| {
+            let options = ignis_core::flash_next::EngineOptions { expert_cache_bytes, ..options.clone() };
+            residency_pools(&options, &cat, &traffic).ok().map(|pools| pools.cache.staging_ring_bytes)
+        },
+        |ring| {
+            ignis_core::model_load::plan_flash_next_item_bound(
+                &plan, &geometry, options.load_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
+            )
+            .unwrap_or(0)
+        },
+    );
     let mut expert_context = crate::adaptation::ExpertContext {
         configured: configured_context,
         kept: shape.max_context,
@@ -2306,7 +2313,7 @@ pub(crate) fn flash_next_load(
         &geometry,
         options.load_shape(),
         mtp_plan.as_ref(),
-        tower.as_ref().map(|(tower, _)| tower),
+        tower_plan,
         dflash2_load,
         vram.staging_ring_bytes,
     )?;
@@ -2361,16 +2368,8 @@ pub(crate) fn flash_next_load(
     expert_context.expert_split =
         ExpertSplitLine::of(shape.expert_split, &load_pools.cache, &load_pools.pinned, expert_pool_bytes, every_expert_resident);
     log_flash_next_plan(
-        family,
-        &vram,
-        plan_split.expected_hit_rate,
-        lanes,
-        &speculation_text,
-        drafter_bytes,
-        PlannedExperts::of(&cat),
-        start,
-        shape.vision,
-        &expert_context,
+        family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, drafter_bytes, PlannedExperts::of(&cat), start,
+        shape.vision, &expert_context,
     );
     if logs_pinned_experts(shape.expert_split, &load_pools.pinned) {
         log_flash_next_pinned_experts(shape.expert_split, &load_pools.pinned, &load_pools.cache, every_expert_resident);

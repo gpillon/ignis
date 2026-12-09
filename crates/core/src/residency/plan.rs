@@ -958,7 +958,7 @@ pub fn staging_ring_bytes_for(catalog: &ExpertCatalog, cache_bytes: u64, fixed: 
 /// heaviest layer -- a layer's worth of an even spread -- is all the next
 /// ring gives back, so the bytes still moving shrink by about the layers'
 /// count a pass.
-pub const STAGING_RING_SETTLE_PASSES: usize = 8;
+const STAGING_RING_SETTLE_PASSES: usize = 8;
 
 /// The VRAM plan `vram` with its staging ring sized on the projections
 /// outside the fixed part (GitHub #858). The offloaded plan places today's
@@ -969,7 +969,7 @@ pub const STAGING_RING_SETTLE_PASSES: usize = 8;
 /// `None` where that load is refused.
 ///
 /// The cache takes what each ring gives back, and the ring follows the larger
-/// fixed part it then holds, for at most [`STAGING_RING_SETTLE_PASSES`]
+/// fixed part it then holds, for at most `STAGING_RING_SETTLE_PASSES`
 /// passes. Each pass's cache is larger and its ring no larger, so cache and
 /// ring never pass the room; the plan keeps the last pair, whose ring is the
 /// one the load reserves at that cache, so the plan, the load and the
@@ -1007,6 +1007,25 @@ pub fn settle_staging_ring(vram: &crate::VramPlan, mut ring_at: impl FnMut(u64) 
     settled.total_bytes = vram.total_bytes - placed - vram.expert_cache_bytes + ring + cache;
     settled.oversubscribed = settled.total_bytes > settled.free_at_start_bytes;
     settled
+}
+
+/// [`settle_staging_ring`] for a load whose image encode runs in the ring
+/// (GitHub #858, ADR 0087): `item_bound` is the largest image item a ring of
+/// the bytes it is given holds, 0 where it holds none. A ring whose bound is
+/// 0 where the placed ring's is not ends the walk as a refused load does, so
+/// the plan keeps the last ring with an item above 0, or the placed one: a
+/// load the placed ring allowed vision on still allows it. Where the placed
+/// ring allows none, or the load has no vision (a bound of 0 at every ring),
+/// it settles as [`settle_staging_ring`] does.
+pub fn settle_staging_ring_keeping_items(
+    vram: &crate::VramPlan,
+    mut ring_at: impl FnMut(u64) -> Option<u64>,
+    mut item_bound: impl FnMut(u64) -> u32,
+) -> crate::VramPlan {
+    if vram.staging_ring_bytes == 0 || item_bound(vram.staging_ring_bytes) == 0 {
+        return settle_staging_ring(vram, ring_at);
+    }
+    settle_staging_ring(vram, |cache| ring_at(cache).filter(|&ring| item_bound(ring) > 0))
 }
 
 /// Per projection, what the leaf's residency keeps (`kernel/src/residency.cu`):

@@ -9,8 +9,8 @@ use ignis_core::residency::{
     DEFAULT_HOST_MARGIN_BYTES, HostPlanError, HostPlanRequest, KBits, MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES,
     MEASURED_THREE_ROW_PREFETCH_BUDGET_BYTES, PinnedExperts, Projection, ProjectionId, default_prefetch_budget, fixed_part,
     human_bytes, holds_every_expert, min_slots_per_class, pin_hot_experts, plan_expert_cache, plan_host,
-    prefill_staging_ring_bytes, residency_table_bytes, settle_staging_ring, staging_ring_bytes_for,
-    staging_ring_bytes_outside, warm_start_order,
+    prefill_staging_ring_bytes, residency_table_bytes, settle_staging_ring, settle_staging_ring_keeping_items,
+    staging_ring_bytes_for, staging_ring_bytes_outside, warm_start_order,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -732,6 +732,45 @@ fn a_split_that_fixes_nothing_keeps_the_plan_and_its_two_whole_layers() {
     resident.staging_ring_bytes = 0;
     resident.residency_bytes = FORTY_LAYERS_TABLES;
     assert_eq!(settle_staging_ring(&resident, |_| Some(0)), resident, "no ring to settle");
+}
+
+/// GitHub #858: an image encode runs in the staging ring, so a load with
+/// vision keeps a ring whose largest item is above 0 wherever the placed
+/// ring's is: the walk stops at the last ring that holds an item, or keeps
+/// the placed plan when the first smaller ring holds none. A placed ring
+/// that holds no item, or a load without vision, settles as before.
+#[test]
+fn a_load_with_vision_keeps_a_staging_ring_that_holds_an_image_item() {
+    let (catalog, traffic) = forty_layers();
+    let vram = offloaded_plan(&catalog, 1_820_000);
+    let split = ExpertSplit::Lru(0);
+    let ring_at = |cache| ring_at(&catalog, &traffic, split, cache);
+    let plain = settle_staging_ring(&vram, ring_at);
+    let first = ring_at(vram.expert_cache_bytes).expect("a ring at the plan's cache");
+    assert!(plain.staging_ring_bytes <= first && first < vram.staging_ring_bytes, "{} {first} {}", plain.staging_ring_bytes, vram.staging_ring_bytes);
+    // An item a ring of `smallest` bytes or more holds, none below.
+    let items_from = |smallest: u64| move |ring: u64| u32::from(ring >= smallest);
+    assert_eq!(settle_staging_ring_keeping_items(&vram, ring_at, items_from(0)), plain, "every ring holds one");
+    assert_eq!(settle_staging_ring_keeping_items(&vram, ring_at, |_| 0), plain, "no vision");
+    assert_eq!(
+        settle_staging_ring_keeping_items(&vram, ring_at, items_from(vram.staging_ring_bytes + 1)),
+        plain,
+        "the placed ring holds none: nothing to keep"
+    );
+    assert_eq!(
+        settle_staging_ring_keeping_items(&vram, ring_at, items_from(vram.staging_ring_bytes)),
+        vram,
+        "only the placed ring holds one: the plan as it came"
+    );
+    // The first ring holds one, a smaller one none: the walk stops at it.
+    if plain.staging_ring_bytes < first {
+        let kept = settle_staging_ring_keeping_items(&vram, ring_at, items_from(first));
+        assert_eq!(kept.staging_ring_bytes, first);
+        assert!(kept.expert_cache_bytes >= vram.expert_cache_bytes && kept.expert_cache_bytes < plain.expert_cache_bytes);
+        assert_eq!(Some(kept.staging_ring_bytes), ring_at(kept.expert_cache_bytes), "the ring the load reserves at its cache");
+    }
+    let unplaced = vram.staging_ring_bytes - plain.staging_ring_bytes;
+    println!("placed {}, first {first}, settled {} ({unplaced} given back)", vram.staging_ring_bytes, plain.staging_ring_bytes);
 }
 
 #[test]

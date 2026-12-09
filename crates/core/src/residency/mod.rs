@@ -116,8 +116,8 @@ pub use plan::{
     PinRefused, PinnedExperts, QWEN4_EXPERT_CACHE_FLOOR_BYTES, TrafficMismatch, default_prefetch_budget,
     expert_cache_floor_bytes, fixed_part, holds_every_expert, min_slots_per_class,
     ngram_hot_rows_room, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
-    residency_table_bytes, settle_staging_ring, staging_ring_bytes_for, staging_ring_bytes_outside, warm_start_order,
-    STAGING_RING_SETTLE_PASSES, VISION_WAYS_OUT,
+    residency_table_bytes, settle_staging_ring, settle_staging_ring_keeping_items, staging_ring_bytes_for,
+    staging_ring_bytes_outside, warm_start_order, VISION_WAYS_OUT,
 };
 pub use lend::{lend_slots, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};
 pub use policy::{
