@@ -183,7 +183,7 @@ token of a prompt alone and decoded 4-10% faster on the RTX 5090
 ([finding](../../findings/2026-12-05-qwen4-35b-a3b-measured-on-the-rtx-5090.md)).
 With images on, the `rtx5090` profile's default, the vision tower and its
 embedding pool take **0.6 GB** more
-([Qwen4-35B-A3B's vision](vision.md#qwen4-35b-a3b)). Its file takes 27 GB of
+([Qwen4-35B-A3B's vision](vision.md#qwen4-35b-a3b)). Its trellis file takes 28 GB of
 disk ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
 
 ## Host RAM for the 27B
