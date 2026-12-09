@@ -3140,7 +3140,7 @@ struct RowHostCut {
     rows = row_lanes;
     cut = options.host_cut;
     context = options.host_cut_context;
-    for (uint64_t r = 0; r < batch_size; ++r) {
+    for (uint64_t r = 0; r < std::min<uint64_t>(batch_size, lanes.size()); ++r) {
       lanes[r] = options.host_cut_lanes[rows[r]];
     }
     row_options.host_cut_lanes = lanes.data();
@@ -3226,6 +3226,13 @@ int32_t run_mixed_round(ignis_model *model, ignis_seq_pool *pool, ignis_seq *con
                         int32_t *out_token_ids, const std::uint8_t *extended,
                         const ignis::round_layout::Layout &layout) {
   IgnisVerifyRound &base = *model->base_shape;
+  // The round's rows are arrays of IGNIS_DECODE_MAX_BATCH: a batch past it is refused here, though
+  // ignis_program_decode already refuses one past the load's lanes, which the load holds to it.
+  if (batch_size > IGNIS_DECODE_MAX_BATCH) {
+    set_error("ignis_program_decode: a mixed round of " + std::to_string(batch_size) + " lanes, past the " +
+              std::to_string(IGNIS_DECODE_MAX_BATCH) + " its rows hold");
+    return -1;
+  }
   const auto lanes = static_cast<std::uint32_t>(batch_size);
   // The round's rows: row r is the caller's lane rows[r].
   std::array<std::uint32_t, IGNIS_DECODE_MAX_BATCH> rows{};
