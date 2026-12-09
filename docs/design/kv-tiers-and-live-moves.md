@@ -311,12 +311,18 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   is out of every ranking (`withdrawn`). A move into KV-RAM
   short of room waits for that write when its commit makes the room, since
   any demotion the move could start would wait behind it, and when the room
-  needs that commit and a demotion both. Where the commit would not make the
-  room and the demotion of the live snapshot KV-RAM sends down next would,
-  with the blob staying, the write gives way to that demotion, once the disk
-  is known to take the snapshot then, its ledger and its volume (GitHub #766,
-  `retained_write_gives_way`): the blob stays as above, and since it does
-  not leave, the room never waits for its span. The admission counts
+  needs that commit and the next victim's departure both. Where the commit
+  would not make the room and the departure of KV-RAM's next victim would,
+  with the blob staying, the write gives way to it
+  (`retained_write_gives_way`): to a live snapshot's demotion once the disk
+  is known to take the snapshot then, its ledger and its volume (GitHub
+  #766); and to retained state's departure either way it leaves (GitHub
+  #922): its file goes to the disk where the disk takes it then, ranked
+  above its lowest file in the ledger with the write's charge lifted and on
+  the volume, and it is given up where not, as any retained victim is. That
+  file belongs to the move, and the count counts it in the
+  [counted room](#a-need-for-pages). The blob stays as above, and since it
+  does not leave, the room never waits for its span. The admission counts
   neither a move the disk would not take nor one that waits, as KV-RAM and
   the disk stand when it counts: step 2 runs after the count, and starts no
   write for retained state into the disk room the count held (the

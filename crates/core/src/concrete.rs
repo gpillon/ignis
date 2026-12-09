@@ -3547,8 +3547,8 @@ impl ConcreteScheduler {
     /// GitHub #765 (ADR 0045): a blob on its way to the disk to make room for
     /// retained state holds this room back like any write where its commit
     /// makes the room: its commit gives the bytes back, so the victim waits
-    /// for it ([`KvRamRoom::Coming`]). GitHub #766: where it does not, it
-    /// gives way to the demotion that does
+    /// for it ([`KvRamRoom::Coming`]). GitHub #766, #922: where it does not,
+    /// it gives way to the next victim's departure that does
     /// ([`Self::retained_write_gives_way`]).
     fn make_host_room_moving(&mut self, bytes: u64, events: &mut Vec<SchedEvent>) -> KvRamRoom {
         loop {
@@ -4099,7 +4099,7 @@ impl ConcreteScheduler {
     /// ([`KvRamRoom::Coming`]); and while a write for retained state is under
     /// way a move into KV-RAM short of room waits for it, since a demotion for
     /// it would wait behind that write, unless the write gives way to it
-    /// (GitHub #766, [`Self::retained_write_gives_way`]). On a load with
+    /// (GitHub #766, #922, [`Self::retained_write_gives_way`]). On a load with
     /// KV-disk a live snapshot KV-RAM would give up for it goes to the disk,
     /// or, when the disk refuses it, the blob does. A victim after it is
     /// read against a KV-RAM the moves before it change, so only a blob
@@ -4121,7 +4121,7 @@ impl ConcreteScheduler {
         }
         if self.write_for_retained_state().is_some() {
             return match self.retained_write_gives_way(bytes, beside) {
-                Some(snapshot) => (CanMove::Yes, Some(snapshot)),
+                Some(file) => (CanMove::Yes, file),
                 None => (CanMove::No, None),
             };
         }
@@ -4143,18 +4143,22 @@ impl ConcreteScheduler {
     /// blob of `bytes` moving into KV-RAM, read without side effects (GitHub
     /// #766, ADR 0045): a write holds back a live move only when it makes
     /// that move's room. It gives way when its commit would not make the room
-    /// and the demotion of the live snapshot KV-RAM sends down next would,
-    /// with the write's blob staying, and the disk takes that snapshot then:
-    /// its ledger with the write's charge lifted, and its volume
-    /// ([`Self::disk_takes_live`]). The blob stays in KV-RAM
+    /// and the departure of KV-RAM's next victim would, with the write's blob
+    /// staying: a live snapshot's demotion, where the disk takes that
+    /// snapshot then, its ledger with the write's charge lifted, and its
+    /// volume ([`Self::disk_takes_live`]); or, GitHub #922, retained state's,
+    /// whose file goes to the disk where the disk takes it then
+    /// ([`Self::disk_takes_retained`]) and which is given up where not, as
+    /// any retained victim is. The blob stays in KV-RAM
     /// ([`Self::give_way_to_live_move`]), so the room never waits for its
     /// span to come back. A move whose room the commit makes waits for it,
-    /// and so does one whose room needs the commit and the demotion both:
-    /// giving way there buys a demotion that does not make the room, and the
-    /// blob would have to go after it. Returns the snapshot's bytes where it
-    /// gives way. GitHub #920: the disk is read beside `beside` file bytes
-    /// counted for other files.
-    fn retained_write_gives_way(&self, bytes: u64, beside: u64) -> Option<u64> {
+    /// and so does one whose room needs the commit and the departure both:
+    /// giving way there buys a departure that does not make the room, and the
+    /// blob would have to go after it. Where it gives way, returns the bytes
+    /// of the blob whose file the departure writes, a file that belongs to
+    /// the move, or `None` for retained state given up. GitHub #920: the disk
+    /// is read beside `beside` file bytes counted for other files.
+    fn retained_write_gives_way(&self, bytes: u64, beside: u64) -> Option<Option<u64>> {
         let Some((_, Spill::Retained { room_for: RoomFor::Retained, bytes: leaving, .. })) = self.spilling else {
             return None;
         };
@@ -4166,10 +4170,41 @@ impl ConcreteScheduler {
         match self.host.peek_for_live(self.now()) {
             Some(KvRamVictim::Live(entry)) => {
                 (room_without(entry.bytes) && self.disk_takes_live(entry.bytes, beside) == CanMove::Yes)
-                    .then_some(entry.bytes)
+                    .then_some(Some(entry.bytes))
             }
-            _ => None,
+            Some(KvRamVictim::Retained(entry)) => {
+                room_without(entry.bytes).then(|| self.disk_takes_retained(&entry, beside).then_some(entry.bytes))
+            }
+            None => None,
         }
+    }
+
+    /// Whether the disk takes KV-RAM's retained `entry` for a live move's
+    /// room once the write for retained state under way has given way to
+    /// that move, read without side effects as [`Self::demote_retained`]
+    /// would read it then (GitHub #922): a checkpoint, on a tier taking
+    /// writes, ranking above files enough to make its room in the ledger with
+    /// that write's charge lifted, and on the volume, both beside `beside`
+    /// file bytes counted for other files.
+    fn disk_takes_retained(&self, entry: &RetainedKvRamEntry, beside: u64) -> bool {
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        let RetainedBlob::Checkpoint(id) = entry.blob else {
+            return false;
+        };
+        if self.checkpoints.tiers().rank(ReuseSource::Disk).is_none()
+            || self.disk_writes_paused()
+            || !self.checkpoints.entries().iter().any(|e| e.id == id)
+        {
+            return false;
+        }
+        let (file, now) = (disk_file_bytes(entry.bytes).saturating_add(beside), self.now());
+        let planned = match self.write_for_retained_state() {
+            Some(leaving) => disk.plan_retained_room_without(file, leaving, entry.owner, entry.used_at, now),
+            None => disk.plan_retained_room(file, entry.owner, entry.used_at, now),
+        };
+        planned.is_some_and(|victims| self.disk_fits_beside(entry.bytes, beside, self.disk_freed_by(&victims)))
     }
 
     /// The blob KV-RAM is writing to the disk to make room there for other
@@ -4856,9 +4891,10 @@ impl ConcreteScheduler {
 
     /// A retained blob KV-RAM is writing to the disk to make room for other
     /// retained state gives way to a live move that needs the disk (GitHub
-    /// #765, ADR 0045), or to the demotion that makes a move into KV-RAM its
-    /// room (GitHub #766): the write is withdrawn, its windows not yet written
-    /// dropped, and the disk's ledger takes its charge back now. The blob
+    /// #765, ADR 0045), or to the next victim's departure that makes a move
+    /// into KV-RAM its room (GitHub #766, #922): the write is withdrawn, its
+    /// windows not yet written dropped, and the disk's ledger takes its
+    /// charge back now. The blob
     /// stays in KV-RAM (GitHub #828): nothing needed its room yet. It ranks
     /// again once the backend reports its span back ([`Self::disk_event`]).
     /// Returns whether a write gave way.
