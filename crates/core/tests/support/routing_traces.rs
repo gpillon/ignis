@@ -34,6 +34,7 @@ use ignis_core::residency::{ExpertCatalog, ExpertTraffic, KBits, KClass, Project
 pub const TOP_K: usize = 10;
 pub const LOOKAHEAD: usize = 20;
 
+#[derive(Clone)]
 pub struct Chunk {
     /// The chunk's index within its set (unique there, not across sets).
     pub id: u64,
@@ -77,8 +78,22 @@ pub struct Study {
 }
 
 pub fn read_i16(path: &Path) -> Vec<i16> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    i16s(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+/// Little-endian i16 words, the layout's and a recording's, from their
+/// bytes (an odd last byte dropped).
+pub fn i16s(bytes: &[u8]) -> Vec<i16> {
     bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+}
+
+/// One set's directory in the converter's trace layout (`traces/<domain>/`,
+/// what [`load_sets`] reads), each file's name and bytes: the `manifest`'s
+/// bytes as given, and the selection and the lookahead, token-major
+/// `[token][layer][rank]`, as little-endian i16 (`-1` a hole).
+pub fn trace_files(manifest: Vec<u8>, experts: &[i16], lookahead: &[i16]) -> [(&'static str, Vec<u8>); 3] {
+    let bytes = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    [("manifest.json", manifest), ("experts.i16", bytes(experts)), ("lookahead.i16", bytes(lookahead))]
 }
 
 fn k_of(k2: &serde_json::Value) -> KBits {

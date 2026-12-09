@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use ignis_artifact::machine_path;
 use residency_replay::{
     CARD_16GB_PLAN, Levers, PlanLines, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, RTX5090_ROWS, Split, StepShape,
-    SwapRule, Tally, card_budget_bytes, model, replay,
+    SwapRule, Tally, card_budget_bytes, mb, model, replay, run_jobs,
 };
 use routing_traces::{Study, load};
 
@@ -77,10 +77,6 @@ fn study() -> Option<Study> {
 }
 
 const GIB: u64 = 1 << 30;
-
-fn mb(bytes: f64) -> f64 {
-    bytes / 1e6
-}
 
 /// The partial-exclusive study's cache, protocol and pins: 18,443,439,440
 /// bytes split for 3 lanes at an 8,192-token chunk, no rebalancing or
@@ -158,37 +154,27 @@ fn lru_split_levers() {
     for per_check in [1, 16] {
         jobs.push((format!("rtx5090 life both, swaps {per_check} a check"), rtx5090, served, 2 * GIB, Levers::SERVED, Protocol::Life, cap(per_check)));
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let rows = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..threads() {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((name, cache, shape, fixed, levers, protocol, swaps)) = jobs.get(i) else { break };
-                let split = Split::new(&study.catalog, &study.traffic, *shape, *cache, *fixed);
-                let mut m = model(&study, &split, *levers);
-                let t = replay(&study, &mut m, 1, *protocol, *swaps);
-                let row = format!(
-                    "{name:36} cache {:5.2} GB fixed {:.2} GiB: hit {:.3}%, demand {:.3} + prefetch {:.3} = {:.3} MB/token, prefill {:.1} MB/token, swaps {} ({:.4} MB/token written back)",
-                    *cache as f64 / 1e9,
-                    split.fixed_bytes() as f64 / GIB as f64,
-                    t.hit_rate() * 100.0,
-                    mb(t.demand_per_token()),
-                    mb(t.prefetch_per_token()),
-                    mb(t.demand_per_token() + t.prefetch_per_token()),
-                    mb(t.prefill_bytes as f64 / t.decoded as f64),
-                    t.swaps,
-                    mb(t.write_back_per_token()),
-                );
-                println!("{row}");
-                rows.lock().unwrap().push((i, row));
-            });
-        }
+    let rows = run_jobs(&jobs, |(name, cache, shape, fixed, levers, protocol, swaps)| {
+        let split = Split::new(&study.catalog, &study.traffic, *shape, *cache, *fixed);
+        let mut m = model(&study, &split, *levers);
+        let t = replay(&study, &mut m, 1, *protocol, *swaps);
+        let row = format!(
+            "{name:36} cache {:5.2} GB fixed {:.2} GiB: hit {:.3}%, demand {:.3} + prefetch {:.3} = {:.3} MB/token, prefill {:.1} MB/token, swaps {} ({:.4} MB/token written back)",
+            *cache as f64 / 1e9,
+            split.fixed_bytes() as f64 / GIB as f64,
+            t.hit_rate() * 100.0,
+            mb(t.demand_per_token()),
+            mb(t.prefetch_per_token()),
+            mb(t.demand_per_token() + t.prefetch_per_token()),
+            mb(t.prefill_bytes as f64 / t.decoded as f64),
+            t.swaps,
+            mb(t.write_back_per_token()),
+        );
+        println!("{row}");
+        row
     });
-    let mut rows = rows.into_inner().unwrap();
-    rows.sort();
     println!("\n== in order");
-    for (_, row) in rows {
+    for row in rows {
         println!("{row}");
     }
 }
@@ -239,10 +225,6 @@ fn run(study: &Study, budget: &Budget, cache_bytes: u64, fixed_bytes: u64, lanes
     Run { budget: budget.name, lanes, cache_bytes, split, off, on }
 }
 
-fn threads() -> usize {
-    std::env::var("IGNIS_REPLAY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 3)
-}
-
 #[test]
 #[ignore = "machine-local: IGNIS_FLASH_NEXT_TRACES, an hour of CPU under IGNIS_REPLAY_STUDY=1"]
 fn lru_split_study() {
@@ -267,20 +249,11 @@ fn lru_split_study() {
             }
         }
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let runs = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..threads() {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((budget, cache, fixed, lanes)) = jobs.get(i) else { break };
-                let r = run(&study, budget, *cache, *fixed, *lanes);
-                println!("{}", row(&r));
-                runs.lock().unwrap().push(r);
-            });
-        }
+    let mut runs = run_jobs(&jobs, |(budget, cache, fixed, lanes)| {
+        let r = run(&study, budget, *cache, *fixed, *lanes);
+        println!("{}", row(&r));
+        r
     });
-    let mut runs = runs.into_inner().unwrap();
     runs.sort_by_key(|r| (r.budget, r.lanes, r.split.fixed_bytes()));
     println!("\n== the matrix (served levers: rebalancing, lending; one serving life; swaps at 16 rounds, {:?})", SwapRule::STUDY);
     println!("{}", header());

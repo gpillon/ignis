@@ -518,7 +518,9 @@ fn the_recorded_trace_replays_its_fixed_part_and_lru_as_in_the_policy_model() {
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_recorded_trace_replays_nvfp4_records_split_as_in_the_policy_model() {
-    if let Some((steps, pinned_hits, staged)) = replay_recorded_trace_pinned(as_nvfp4(read_recorded_trace()), nvfp4_lru_split) {
+    let trellis = read_recorded_trace();
+    let keep = smallest_class_slots(&trellis);
+    if let Some((steps, pinned_hits, staged)) = replay_recorded_trace_pinned(as_nvfp4(trellis), |trace| lru_split_keeping(trace, keep)) {
         println!(
             "{steps} recorded steps of NVFP4 records with a fixed part and an LRU equal on the device and in the policy model ({pinned_hits} fixed hits, {staged} staged)"
         );
@@ -531,15 +533,14 @@ fn the_recorded_trace_replays_nvfp4_records_split_as_in_the_policy_model() {
 /// the slots the trace's four trellis classes of its projection held.
 fn as_nvfp4(trace: RecordedTrace) -> RecordedTrace {
     use ignis_artifact::flash_next::ExpertFormat;
-    let (gate_up, down) = (KClass::of(Projection::GateUp, ExpertFormat::Nvfp4), KClass::of(Projection::Down, ExpertFormat::Nvfp4));
+    let [gate_up, down] = KClass::NVFP4;
     let mut record_bytes = [4096u64; KClass::COUNT];
     let mut capacity = [0u32; KClass::COUNT];
     for (class, bytes) in [(gate_up, 8_192), (down, 4_096)] {
         record_bytes[class.index()] = bytes;
     }
-    for c in 0..KClass::COUNT {
-        let projection = if c < KClass::COUNT / 2 { gate_up } else { down };
-        capacity[projection.index()] += trace.capacity[c];
+    for (c, trellis) in KClass::ALL.iter().enumerate() {
+        capacity[KClass::of(trellis.projection, ExpertFormat::Nvfp4).index()] += trace.capacity[c];
     }
     let (layers, experts) = (trace.catalog.layers(), trace.catalog.experts());
     let formats = vec![(ExpertFormat::Nvfp4, ExpertFormat::Nvfp4); usize::from(layers) * usize::from(experts)];
@@ -579,15 +580,14 @@ fn hand_pinned(trace: &RecordedTrace) -> Vec<ProjectionId> {
 /// policy model refuses the same 3 steps of 163 as with nothing pinned (half
 /// those slots left the smallest class 4 and 35 steps refused).
 fn lru_split(trace: &RecordedTrace) -> Vec<ProjectionId> {
-    let keep = trace.capacity.iter().copied().filter(|&n| n > 0).min().expect("a class with slots");
-    lru_split_keeping(trace, keep)
+    lru_split_keeping(trace, smallest_class_slots(trace))
 }
 
-/// [`lru_split`] of [`as_nvfp4`]'s trace, each of its two classes keeping
-/// the trellis trace's smallest class's 8 slots: its own smallest, down's
-/// 120, would leave down no slot to fix.
-fn nvfp4_lru_split(trace: &RecordedTrace) -> Vec<ProjectionId> {
-    lru_split_keeping(trace, 8)
+/// The slots of `trace`'s smallest class that has any. [`as_nvfp4`]'s trace
+/// splits keeping the trellis trace's (8): its own smallest, down's 120,
+/// would leave down no slot to fix.
+fn smallest_class_slots(trace: &RecordedTrace) -> u32 {
+    trace.capacity.iter().copied().filter(|&n| n > 0).min().expect("a class with slots")
 }
 
 /// The fixed part of [`lru_split`], each class keeping `keep` slots.
@@ -682,7 +682,7 @@ fn read_recorded_trace() -> RecordedTrace {
 /// hot set, staging through the ring a load reserves beside it (GitHub #858):
 /// the steps run, the pinned keys they hit and the projections they staged,
 /// or `None` on a skip.
-fn replay_recorded_trace_pinned(trace: RecordedTrace, fix: fn(&RecordedTrace) -> Vec<ProjectionId>) -> Option<(usize, usize, usize)> {
+fn replay_recorded_trace_pinned(trace: RecordedTrace, fix: impl FnOnce(&RecordedTrace) -> Vec<ProjectionId>) -> Option<(usize, usize, usize)> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {

@@ -60,10 +60,6 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
-fn halves(bytes: &[u8]) -> Vec<i16> {
-    bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
-}
-
 /// A recorder's file from its bytes, every row held to the format: the
 /// selection `top_k` distinct experts of the layer, the ranking distinct
 /// experts then `-1`s, the last layer's all `-1`. Refused, naming the row
@@ -85,8 +81,8 @@ pub fn parse(bytes: &[u8]) -> Result<Recording, String> {
     let whole = body.len() / row_bytes;
     let mut rows = Vec::with_capacity(whole);
     for (r, raw) in body.chunks_exact(row_bytes).enumerate() {
-        let ids = halves(&raw[12..12 + 2 * layers * top_k]);
-        let ranking = halves(&raw[12 + 2 * layers * top_k..]);
+        let ids = crate::routing_traces::i16s(&raw[12..12 + 2 * layers * top_k]);
+        let ranking = crate::routing_traces::i16s(&raw[12 + 2 * layers * top_k..]);
         let row = Row { round: word(raw, 0), sequence: word(raw, 4), position: word(raw, 8), ids, ranking };
         check_row(&row, r, layers, experts, top_k, width)?;
         rows.push(row);
@@ -217,13 +213,11 @@ pub fn cut(recordings: &[(String, Recording)], root: &Path, set: &str, min_token
             "chunks": chunks,
             "valid": valid,
         });
-        let write = |name: &str, bytes: Vec<u8>| {
+        let manifest = serde_json::to_vec_pretty(&manifest).expect("json");
+        for (name, bytes) in crate::routing_traces::trace_files(manifest, &experts, &lookahead) {
             let path = dir.join(name);
-            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
-        };
-        write("manifest.json", serde_json::to_vec_pretty(&manifest).expect("json"))?;
-        write("experts.i16", experts.iter().flat_map(|v| v.to_le_bytes()).collect())?;
-        write("lookahead.i16", lookahead.iter().flat_map(|v| v.to_le_bytes()).collect())?;
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
         out.chunks += chunks.len();
         out.tokens += tokens;
     }

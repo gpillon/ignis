@@ -634,12 +634,11 @@ fn write_trace_tree(root: &std::path::Path, top_k: usize, width: usize) {
                 lookahead.extend((0..width as i16).map(|r| if layer == 1 { -1 } else { (t + r) % 4 }));
             }
         }
-        let bytes = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        std::fs::write(dir.join("experts.i16"), bytes(&experts)).unwrap();
-        std::fs::write(dir.join("lookahead.i16"), bytes(&lookahead)).unwrap();
         let manifest = json!({"tokens": n, "layers": 2, "set": set, "chunks": chunks, "valid": valid,
                               "stream": "quantized", "order": "token-major (N, layers, k)"});
-        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        for (name, bytes) in crate::routing_traces::trace_files(manifest.to_string().into_bytes(), &experts, &lookahead) {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
     };
     write_set("code", "test", &[9, 3], &[3, 2]);
     write_set("long8192", "long", &[0], &[1]);

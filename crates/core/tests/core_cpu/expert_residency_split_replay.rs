@@ -24,7 +24,7 @@ use ignis_core::residency::{Admission, Projection, ProjectionId, StepOutcome};
 use crate::residency_replay::{
     CARD_16GB_BUDGET_BYTES, CARD_16GB_PLAN, Levers, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, Reloads, Split,
     StepShape, SwapRule, Swapper, Tally, card_budget_bytes, fixture_runs, fixture_split_bytes, model, replay,
-    replay_with, reversed_within,
+    replay_with, reversed_within, run_jobs,
 };
 use crate::routing_traces::{Study, load};
 
@@ -105,6 +105,23 @@ fn the_replay_on_the_reduced_trace_counts_what_it_counted_when_it_was_recorded()
     for (name, tally) in fixture_runs(&study) {
         assert_eq!(tally_json(&tally), expected[name], "{name}");
     }
+}
+
+/// The studies' job queue gives back its results in the jobs' order, the
+/// first job finishing last; two replays' tallies sum count by count (a
+/// study's halves).
+#[test]
+fn the_studies_jobs_come_back_in_their_order_and_tallies_sum() {
+    let jobs: Vec<u64> = (0..12).collect();
+    let out = run_jobs(&jobs, |&j| {
+        std::thread::sleep(std::time::Duration::from_millis(12 - j));
+        j * 3
+    });
+    assert_eq!(out, (0..12).map(|j| j * 3).collect::<Vec<_>>());
+    let a = Tally { uses: 1, hits: 2, fixed_hits: 3, decoded: 4, rounds: 5, demand_bytes: 6, prefetch_bytes: 7, prefill_bytes: 8, swaps: 9, write_back_bytes: 10 };
+    let b = Tally { uses: 10, hits: 20, fixed_hits: 30, decoded: 40, rounds: 50, demand_bytes: 60, prefetch_bytes: 70, prefill_bytes: 80, swaps: 90, write_back_bytes: 100 };
+    let sum = Tally { uses: 11, hits: 22, fixed_hits: 33, decoded: 44, rounds: 55, demand_bytes: 66, prefetch_bytes: 77, prefill_bytes: 88, swaps: 99, write_back_bytes: 110 };
+    assert_eq!(a + b, sum);
 }
 
 #[test]

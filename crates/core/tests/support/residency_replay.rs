@@ -154,6 +154,25 @@ pub const QWEN4_RTX5090_PLAN: PlanLines = PlanLines {
 };
 pub const QWEN4_RTX5090_BUDGET_BYTES: u64 = 29_148_897_280;
 
+/// Qwen4-35B-A3B's NVFP4 catalog at `layers` and `experts`: every
+/// projection an NVFP4 record of its kind's bytes (1,179,904 gate/up,
+/// 590,080 down, [`KClass::NVFP4`]'s two classes), the classes no projection
+/// uses sized as a load sizes them (`ignis_core::residency::load::catalog`).
+pub fn qwen4_nvfp4_catalog(layers: u16, experts: u16) -> ExpertCatalog {
+    use ignis_artifact::flash_next::{ExpertFormat, FlashNextGeometry, Projection as ArtifactProjection, nvfp4};
+    let geometry = FlashNextGeometry::qwen4_35b_a3b();
+    let mut slot_bytes: [u64; KClass::COUNT] = std::array::from_fn(|i| 16 * (i as u64 + 1));
+    for class in KClass::NVFP4 {
+        let of = match class.projection {
+            Projection::GateUp => ArtifactProjection::GateUp,
+            Projection::Down => ArtifactProjection::Down,
+        };
+        slot_bytes[class.index()] = nvfp4::record_bytes(&geometry, of).expect("a record's bytes");
+    }
+    let map = vec![(ExpertFormat::Nvfp4, ExpertFormat::Nvfp4); usize::from(layers) * usize::from(experts)];
+    ExpertCatalog::with_formats(layers, experts, map, slot_bytes).expect("the NVFP4 catalog")
+}
+
 impl PlanLines {
     /// Residency's lines for `catalog` at these lines' chunk and lanes, as
     /// a load plans them: the whole expert pool, the prefill staging ring,
@@ -630,6 +649,57 @@ impl Tally {
     }
 }
 
+/// Two replays' counts as one: every count summed (a study's halves).
+impl std::ops::Add for Tally {
+    type Output = Tally;
+
+    fn add(self, b: Tally) -> Tally {
+        Tally {
+            uses: self.uses + b.uses,
+            hits: self.hits + b.hits,
+            fixed_hits: self.fixed_hits + b.fixed_hits,
+            decoded: self.decoded + b.decoded,
+            rounds: self.rounds + b.rounds,
+            demand_bytes: self.demand_bytes + b.demand_bytes,
+            prefetch_bytes: self.prefetch_bytes + b.prefetch_bytes,
+            prefill_bytes: self.prefill_bytes + b.prefill_bytes,
+            swaps: self.swaps + b.swaps,
+            write_back_bytes: self.write_back_bytes + b.write_back_bytes,
+        }
+    }
+}
+
+/// The threads a study replays on: `IGNIS_REPLAY_THREADS`, 2 by default, 3
+/// at most (a study shares the host).
+pub fn threads() -> usize {
+    std::env::var("IGNIS_REPLAY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 3)
+}
+
+/// `run` over every job on [`threads`] threads, each taking the next job
+/// left; the results in the jobs' order, whatever order they finished in.
+pub fn run_jobs<J: Sync, R: Send>(jobs: &[J], run: impl Fn(&J) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+    std::thread::scope(|s| {
+        for _ in 0..threads() {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                let r = run(job);
+                done.lock().unwrap().push((i, r));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Bytes in MB, as the studies print them.
+pub fn mb(bytes: f64) -> f64 {
+    bytes / 1e6
+}
+
 /// A token of the traces: its chunk (an index into the study's chunks) and
 /// its position.
 #[derive(Debug, Clone, Copy)]
@@ -797,10 +867,11 @@ fn turns(
 
 /// The runs the CI test replays on the committed reduced trace
 /// (`fixtures/residency_replay/`) and expects the tallies of
-/// (`expected.json`): a cache of a quarter of the slice's experts split for
+/// (`expected.json`): a cache of a third of the slice's experts split for
 /// one lane at a 2,048-token chunk, served levers; all LRU, and the most the
 /// pools can fix fixed, the LRU left its minimum, one serving life at one
-/// lane, where the fixed part's room comes out of the LRU's hits; and half
+/// lane, where the fixed part's room costs the LRU hits (at a quarter, or
+/// half the most fixed, the two counted the same hits and demand); and half
 /// that fixed with swaps in turns at two lanes, a 16-token prompt before 32
 /// decoded tokens, where swaps happen.
 pub fn fixture_runs(study: &Study) -> Vec<(&'static str, Tally)> {
@@ -821,12 +892,12 @@ pub fn fixture_runs(study: &Study) -> Vec<(&'static str, Tally)> {
     ]
 }
 
-/// The fixture runs' cache and fixed part: a quarter of the slice's
+/// The fixture runs' cache and fixed part: a third of the slice's
 /// experts, and half the most whole experts the class pools then fix beside
 /// each class's LRU minimum (which leaves a small cache of Qwen4-35B-A3B's
 /// 256 experts little room to fix).
 pub fn fixture_split_bytes(study: &Study) -> (u64, u64) {
-    let cache = study.catalog.total_bytes() / 4;
+    let cache = study.catalog.total_bytes() / 3;
     let shape = StepShape { rows: 1, step_tokens: 2048, top_k: study.top_k as u32 };
     let most = Split::new(&study.catalog, &study.traffic, shape, cache, u64::MAX).fixed_bytes();
     (cache, most / 2)

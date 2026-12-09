@@ -31,6 +31,10 @@
 //!   serving life at 1 and 4 lanes and turns of a prompt and a reply at 1
 //!   lane, swaps off and on (`IGNIS_REPLAY_THREADS` threads, 2 by default, 3
 //!   at most);
+//! - `qwen4_nvfp4_replay_study`, under `IGNIS_REPLAY_STUDY=1` as the study:
+//!   the same matrix on the NVFP4 file's records (#864), the routing the
+//!   trellis file's loads recorded, swaps off, at the budgets an NVFP4 load
+//!   offloads at;
 //! - `qwen4_swap_variants`, under `IGNIS_REPLAY_STUDY=1` as the study: the
 //!   swap rule's variants and the fixed part ranked by the recording's own
 //!   decode traffic, against the all-LRU cache at the 16 GB, 12 GB at 256K
@@ -61,11 +65,11 @@ use ignis_core::residency::{ExpertCatalog, ExpertTraffic, KBits, KClass, Project
 use ignis_core::{KvPoolPolicy, VramPlan};
 use residency_replay::{
     CARD_16GB_BUDGET_BYTES, CARD_RESERVE_BYTES, Levers, PlanLines, Protocol, QWEN4_16GB_PLAN, QWEN4_RTX5090_BUDGET_BYTES,
-    QWEN4_RTX5090_PLAN, Reloads, Split, StepShape, SwapRule, Swapper, Tally, card_budget_bytes, model, replay, replay_with,
-    reversed_within,
+    QWEN4_RTX5090_PLAN, Reloads, Split, StepShape, SwapRule, Swapper, Tally, card_budget_bytes, mb, model, qwen4_nvfp4_catalog,
+    replay, replay_with, reversed_within, run_jobs, threads,
 };
 use routing_record::{converter_json, cut, read};
-use routing_traces::{Chunk, Study, load, read_i16};
+use routing_traces::{Study, load, read_i16, trace_files};
 
 /// A sequence shorter than this is left out of the cut: a warm-up's or a
 /// one-word reply's, which would cut a lane group's life short
@@ -366,10 +370,6 @@ impl Run {
     }
 }
 
-fn mb(bytes: f64) -> f64 {
-    bytes / 1e6
-}
-
 fn gb(bytes: u64) -> f64 {
     bytes as f64 / 1e9
 }
@@ -399,10 +399,6 @@ fn row(r: &Run, catalog: &ExpertCatalog) -> String {
     )
 }
 
-fn threads() -> usize {
-    std::env::var("IGNIS_REPLAY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 3)
-}
-
 #[test]
 #[ignore = "machine-local: IGNIS_QWEN4_TRACES, an hour of CPU under IGNIS_REPLAY_STUDY=1"]
 fn qwen4_replay_study() {
@@ -414,7 +410,7 @@ fn qwen4_replay_study() {
 /// GitHub #864: the study on the NVFP4 file's records, the routing the
 /// trellis file's loads recorded (the two files differ in their routed
 /// experts alone, so the router and the calibration traffic are one),
-/// swaps off (#859 parked them): per budget, the LRU at the bytes
+/// swaps off (idea #915 keeps them): per budget, the LRU at the bytes
 /// `vram.expert_lru_bytes` would give it, at the class budgets an NVFP4
 /// load offloads at, a cache 1 GiB short (a 32 GB card whose desktop takes
 /// a little), 24 GB at 1M, 16 GB at 512K and 12 GB at 256K, the 16 GB
@@ -428,34 +424,22 @@ fn qwen4_nvfp4_replay_study() {
     replay_matrix(&study, budgets, false);
 }
 
-/// Qwen4-35B-A3B's NVFP4 catalog at `trellis`'s layers and experts: every
-/// projection an NVFP4 record of its kind's bytes (1,179,904 gate/up,
-/// 590,080 down), the classes no projection uses sized as a load sizes them
-/// (`ignis_core::residency::load::catalog`).
+/// Qwen4-35B-A3B's NVFP4 catalog at `trellis`'s layers and experts
+/// ([`qwen4_nvfp4_catalog`]).
 fn nvfp4_catalog(trellis: &ExpertCatalog) -> ExpertCatalog {
-    use flash_next::{ExpertFormat, Projection as ArtifactProjection, nvfp4};
-    let geometry = FlashNextGeometry::qwen4_35b_a3b();
-    let mut slot_bytes: [u64; KClass::COUNT] = std::array::from_fn(|i| 16 * (i as u64 + 1));
-    for (projection, of) in [(Projection::GateUp, ArtifactProjection::GateUp), (Projection::Down, ArtifactProjection::Down)] {
-        slot_bytes[KClass::of(projection, ExpertFormat::Nvfp4).index()] = nvfp4::record_bytes(&geometry, of).expect("a record's bytes");
-    }
-    let projections = usize::from(trellis.layers()) * usize::from(trellis.experts());
-    let map = vec![(ExpertFormat::Nvfp4, ExpertFormat::Nvfp4); projections];
-    let catalog = ExpertCatalog::with_formats(trellis.layers(), trellis.experts(), map, slot_bytes).expect("the NVFP4 catalog");
+    let catalog = qwen4_nvfp4_catalog(trellis.layers(), trellis.experts());
     assert_eq!(catalog.total_bytes(), 18_124_636_160, "the NVFP4 file's experts");
     catalog
 }
 
-/// The budgets an NVFP4 load offloads at ([`qwen4_nvfp4_replay_study`]'s).
+/// The budgets an NVFP4 load offloads at ([`qwen4_nvfp4_replay_study`]'s):
+/// the rtx5090 profile's load at 1M, then [`budgets`]' rows at each class's
+/// profile context and the short cache.
 fn nvfp4_budgets(catalog: &ExpertCatalog) -> Vec<Budget> {
-    let card = |name, budget_bytes, max_context| Budget { name, budget_bytes, lines: QWEN4_16GB_PLAN, max_context, rows: 4 };
-    vec![
-        Budget { name: "rtx5090-1m", budget_bytes: QWEN4_RTX5090_BUDGET_BYTES, lines: QWEN4_RTX5090_PLAN, max_context: 1 << 20, rows: 8 },
-        card("short-1g", budget_short_of(catalog, SHORT_BYTES, 1 << 20), 1 << 20),
-        card("24gb-1m", card_budget_bytes(24), 1 << 20),
-        card("16gb-512k", CARD_16GB_BUDGET_BYTES, 524_288),
-        card("12gb-256k", card_budget_bytes(12), 262_144),
-    ]
+    let rtx5090_1m =
+        Budget { name: "rtx5090-1m", budget_bytes: QWEN4_RTX5090_BUDGET_BYTES, lines: QWEN4_RTX5090_PLAN, max_context: 1 << 20, rows: 8 };
+    let kept = ["24gb-1m", "short-1g", "16gb-512k", "12gb-256k"];
+    std::iter::once(rtx5090_1m).chain(budgets(catalog).into_iter().filter(|b| kept.contains(&b.name))).collect()
 }
 
 /// The cut traces under `IGNIS_REPLAY_STUDY=1`, or none: without it, or
@@ -527,35 +511,26 @@ fn replay_matrix(study: &Study, budgets: Vec<Budget>, swaps: bool) {
         }
     }
     println!("{} runs, each swaps off{}", jobs.len(), if swaps { " and on" } else { " (on: the same run)" });
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let runs = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..threads() {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((budget, protocol_name, protocol, lanes, cache_bytes, lru_asked, split)) = jobs.get(i) else { break };
-                let off = replay(study, &mut model(study, split, Levers::SERVED), *lanes, *protocol, None);
-                let on = if swaps {
-                    replay(study, &mut model(study, split, Levers::SERVED), *lanes, *protocol, Some(SwapRule::STUDY))
-                } else {
-                    off
-                };
-                let r = Run {
-                    budget: *budget,
-                    protocol: *protocol_name,
-                    lanes: *lanes,
-                    cache_bytes: *cache_bytes,
-                    lru_asked: *lru_asked,
-                    split: split.clone(),
-                    off,
-                    on,
-                };
-                println!("{}", row(&r, &study.catalog));
-                runs.lock().unwrap().push(r);
-            });
-        }
+    let mut runs = run_jobs(&jobs, |(budget, protocol_name, protocol, lanes, cache_bytes, lru_asked, split)| {
+        let off = replay(study, &mut model(study, split, Levers::SERVED), *lanes, *protocol, None);
+        let on = if swaps {
+            replay(study, &mut model(study, split, Levers::SERVED), *lanes, *protocol, Some(SwapRule::STUDY))
+        } else {
+            off
+        };
+        let r = Run {
+            budget: *budget,
+            protocol: *protocol_name,
+            lanes: *lanes,
+            cache_bytes: *cache_bytes,
+            lru_asked: *lru_asked,
+            split: split.clone(),
+            off,
+            on,
+        };
+        println!("{}", row(&r, &study.catalog));
+        r
     });
-    let mut runs = runs.into_inner().unwrap();
     let protocol_order = |r: &Run| PROTOCOLS.iter().position(|(n, _, l)| (*n, *l) == (r.protocol, r.lanes));
     runs.sort_by_key(|r| (names.iter().position(|n| *n == r.budget), protocol_order(r), std::cmp::Reverse(r.split.lru_bytes())));
     println!("\n== the matrix (served levers: rebalancing, lending; swaps at 16 rounds, {:?})", SwapRule::STUDY);
@@ -734,19 +709,7 @@ fn decode_traffic(study: &Study) -> ExpertTraffic {
 fn half(study: &Study, which: usize) -> Study {
     let n = study.chunks.len();
     let range = if which == 0 { 0..n / 2 } else { n / 2..n };
-    let chunks = study.chunks[range]
-        .iter()
-        .map(|c| Chunk {
-            id: c.id,
-            domain: c.domain.clone(),
-            layers: c.layers,
-            top_k: c.top_k,
-            width: c.width,
-            experts: c.experts.clone(),
-            lookahead: c.lookahead.clone(),
-            tokens: c.tokens,
-        })
-        .collect();
+    let chunks = study.chunks[range].to_vec();
     Study { catalog: study.catalog.clone(), traffic: study.traffic.clone(), top_k: study.top_k, lookahead: study.lookahead, chunks }
 }
 
@@ -755,21 +718,6 @@ fn half(study: &Study, which: usize) -> Study {
 fn ranked_split(base: &Split, catalog: &ExpertCatalog, traffic: &ExpertTraffic, fixed_bytes: u64) -> Split {
     let fixed = pin_hot_experts(catalog, traffic, base.cache.capacity(), base.min_slots, fixed_bytes);
     Split { fixed, fixed_asked: fixed_bytes, ..base.clone() }
-}
-
-fn sum(a: Tally, b: Tally) -> Tally {
-    Tally {
-        uses: a.uses + b.uses,
-        hits: a.hits + b.hits,
-        fixed_hits: a.fixed_hits + b.fixed_hits,
-        decoded: a.decoded + b.decoded,
-        rounds: a.rounds + b.rounds,
-        demand_bytes: a.demand_bytes + b.demand_bytes,
-        prefetch_bytes: a.prefetch_bytes + b.prefetch_bytes,
-        prefill_bytes: a.prefill_bytes + b.prefill_bytes,
-        swaps: a.swaps + b.swaps,
-        write_back_bytes: a.write_back_bytes + b.write_back_bytes,
-    }
 }
 
 /// What a run's swaps did beside its tally.
@@ -960,39 +908,30 @@ fn qwen4_swap_variants() {
         }
     }
     println!("{} runs on {} threads", jobs.len(), threads());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let runs = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..threads() {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(job) = jobs.get(i) else { break };
-                let on = job.half.map_or(&study, |h| &halves[h]);
-                let mut m = model(on, &job.split, Levers::SERVED);
-                let mut swapper = job.rule.as_ref().map(|(_, rule)| Swapper::new(*rule, &m));
-                let tally = replay_with(on, &mut m, job.lanes, job.protocol_of, swapper.as_mut());
-                let stats = match (&swapper, &job.rule) {
-                    (Some(s), Some((_, rule))) => SwapStats::of(s, rule, tally.rounds),
-                    _ => SwapStats::default(),
-                };
-                println!(
-                    "[{:5.0}s] {} {:11} {:?} {} {} {:.2} GB {}: demand {:.3} MB/token, {} swaps",
-                    started.elapsed().as_secs_f64(),
-                    job.budget,
-                    job.rank.name(),
-                    job.half,
-                    job.protocol,
-                    job.lanes,
-                    gb(job.split.fixed_bytes()),
-                    job.rule.as_ref().map_or("off", |(n, _)| n.as_str()),
-                    mb(tally.demand_per_token()),
-                    tally.swaps
-                );
-                runs.lock().unwrap().push(VariantRun { job: job.clone(), tally, stats });
-            });
-        }
+    let runs = run_jobs(&jobs, |job| {
+        let on = job.half.map_or(&study, |h| &halves[h]);
+        let mut m = model(on, &job.split, Levers::SERVED);
+        let mut swapper = job.rule.as_ref().map(|(_, rule)| Swapper::new(*rule, &m));
+        let tally = replay_with(on, &mut m, job.lanes, job.protocol_of, swapper.as_mut());
+        let stats = match (&swapper, &job.rule) {
+            (Some(s), Some((_, rule))) => SwapStats::of(s, rule, tally.rounds),
+            _ => SwapStats::default(),
+        };
+        println!(
+            "[{:5.0}s] {} {:11} {:?} {} {} {:.2} GB {}: demand {:.3} MB/token, {} swaps",
+            started.elapsed().as_secs_f64(),
+            job.budget,
+            job.rank.name(),
+            job.half,
+            job.protocol,
+            job.lanes,
+            gb(job.split.fixed_bytes()),
+            job.rule.as_ref().map_or("off", |(n, _)| n.as_str()),
+            mb(tally.demand_per_token()),
+            tally.swaps
+        );
+        VariantRun { job: job.clone(), tally, stats }
     });
-    let runs = runs.into_inner().unwrap();
     // The halves' runs summed: one row each.
     let mut rows: Vec<VariantRow> = Vec::new();
     for r in &runs {
@@ -1003,7 +942,7 @@ fn qwen4_swap_variants() {
                 == (j.budget, j.rank, j.half.is_some(), j.protocol, j.lanes, j.fixed_asked, &rule)
         };
         if let Some(row) = rows.iter_mut().find(|row| same(&**row)) {
-            row.tally = sum(row.tally, r.tally);
+            row.tally = row.tally + r.tally;
             row.stats = row.stats.add(r.stats);
             row.fixed_bytes = (row.fixed_bytes + j.split.fixed_bytes()) / 2;
         } else {
@@ -1168,7 +1107,6 @@ fn fixture_files(root: &Path, study: &Study) -> Vec<(PathBuf, Vec<u8>)> {
             }
         }
     }
-    let bytes = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let dir = PathBuf::from("traces").join(FIXTURE_DOMAIN);
     let valid = [FIXTURE_TOKENS; FIXTURE_CHUNKS.len()];
     let manifest = serde_json::json!({
@@ -1178,9 +1116,9 @@ fn fixture_files(root: &Path, study: &Study) -> Vec<(PathBuf, Vec<u8>)> {
         "chunks": FIXTURE_CHUNKS,
         "valid": valid,
     });
-    files.push((dir.join("manifest.json"), format!("{manifest}\n").into_bytes()));
-    files.push((dir.join("experts.i16"), bytes(&experts)));
-    files.push((dir.join("lookahead.i16"), bytes(&lookahead)));
+    for (name, bytes) in trace_files(format!("{manifest}\n").into_bytes(), &experts, &lookahead) {
+        files.push((dir.join(name), bytes));
+    }
     files
 }
 
