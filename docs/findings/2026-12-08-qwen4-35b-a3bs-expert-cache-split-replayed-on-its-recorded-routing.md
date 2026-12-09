@@ -10,6 +10,7 @@
 - Topic: flash-next
 - Related: https://github.com/gpillon/ignis/issues/855, https://github.com/gpillon/ignis/issues/853,
   https://github.com/gpillon/ignis/issues/857, https://github.com/gpillon/ignis/issues/859,
+  https://github.com/gpillon/ignis/issues/915,
   [the pinned hot set measured on the 5090](2026-10-18-pinned-hot-set-measured-on-the-5090.md),
   [Qwen4-35B-A3B's expert residency step in its parts](2026-12-08-qwen4-35b-a3bs-expert-residency-step-in-its-parts-on-the-rtx-5090.md)
 - Superseded by: none
@@ -37,7 +38,10 @@ not done, by owner decision.
 the router lookahead's ranking (top 16) while `ignis-bench qwen4-compare` served the model on the RTX 5090
 (2026-12-08, one start, drafting off, a device-only load with `IGNIS_FN_FIXED_SLOTS=0`): 40 recorded agent requests,
 the bench's 8,192-token prompts and its short prompts, replies of up to 512 tokens, up to 4 requests at once. The
-bench's timings of that run are void (builds ran beside it); only the routing is used. One file, 37,189 rows over
+bench's timings of that run are void, and not only because builds ran beside it: under the recorder every decode
+round runs eagerly, outside the decode graphs (`kernel/src/flash_next/program.cu`), and `IGNIS_FN_FIXED_SLOTS=0`
+runs the residency's step on a load that holds every expert, so neither the round nor the step is the served one.
+Only the routing is used. One file, 37,189 rows over
 34,121 rounds; the cut (`qwen4_cut_records`) keeps the 97 sequences of 32 tokens or more, 37,067 tokens, and leaves
 15 shorter ones out. The recording is aligned: layer l's lookahead top 16 holds 74.1% of layer l+1's selection
 (chance 6.2%), as Flash-Next's converter traces hold 76%.
@@ -138,25 +142,28 @@ The other 12 GB budgets, all-LRU and the smallest fixed part replayed:
 | all | 10.96 | 0.00 | 12.13 | 0.252 / 0.186 / 0.347 | 99.90 / 99.94 / 99.87 | 1.968 / 1.481 / 2.438 |
 | 10240 MiB | 10.74 | 0.22 | 11.91 | 0.252 (+0%) / 0.187 (+1%) / 0.347 (+0%) | 99.90 / 99.94 / 99.87 | 1.968 (+0%) / 1.486 (+0%) / 2.438 (+0%) |
 | 8192 MiB | 8.59 | 2.37 | 9.76 | 0.251 (-0%) / 0.207 (+11%) / 0.346 (-0%) | 99.90 / 99.92 / 99.87 | 1.967 (-0%) / 1.629 (+10%) / 2.436 (-0%) |
+| 7168 MiB | 7.52 | 3.44 | 8.69 | 0.252 (+0%) / 0.209 (+12%) / 0.347 (+0%) | 99.90 / 99.92 / 99.87 | 1.969 (+0%) / 1.649 (+11%) / 2.441 (+0%) |
 | 6144 MiB | 6.44 | 4.51 | 7.62 | 0.251 (-0%) / 0.214 (+15%) / 0.348 (+0%) | 99.90 / 99.93 / 99.87 | 1.971 (+0%) / 1.719 (+16%) / 2.446 (+0%) |
 | 5120 MiB | 5.37 | 5.59 | 6.54 | 0.251 (-0%) / 0.192 (+3%) / 0.347 (+0%) | 99.90 / 99.93 / 99.87 | 1.970 (+0%) / 1.531 (+3%) / 2.445 (+0%) |
 | 4096 MiB | 4.29 | 6.66 | 5.47 | 0.251 (-0%) / 0.209 (+12%) / 0.348 (+0%) | 99.90 / 99.93 / 99.87 | 1.971 (+0%) / 1.657 (+12%) / 2.458 (+1%) |
 | 3072 MiB | 3.22 | 7.74 | 4.39 | 0.250 (-1%) / 0.228 (+23%) / 0.352 (+1%) | 99.90 / 99.91 / 99.87 | 1.973 (+0%) / 1.783 (+20%) / 2.484 (+2%) |
+| 2560 MiB | 2.68 | 8.27 | 3.86 | 0.248 (-2%) / 0.279 (+50%) / 0.355 (+2%) | 99.90 / 99.90 / 99.87 | 1.974 (+0%) / 2.195 (+48%) / 2.510 (+3%) |
 | 2048 MiB | 2.15 | 8.81 | 3.32 | 0.247 (-2%) / 0.278 (+49%) / 0.359 (+3%) | 99.90 / 99.89 / 99.87 | 1.969 (+0%) / 2.238 (+51%) / 2.544 (+4%) |
+| 1536 MiB | 1.61 | 9.35 | 2.78 | 0.248 (-2%) / 0.359 (+93%) / 0.363 (+5%) | 99.90 / 99.86 / 99.87 | 2.006 (+2%) / 2.931 (+98%) / 2.581 (+6%) |
 | 1024 MiB | 1.07 | 9.88 | 2.25 | 0.262 (+4%) / 0.397 (+113%) / 0.379 (+9%) | 99.90 / 99.84 / 99.86 | 2.170 (+10%) / 3.500 (+136%) / 2.737 (+12%) |
 | 512 MiB | 0.54 | 10.42 | 1.71 | 0.368 (+46%) / 0.493 (+165%) / 0.475 (+37%) | 99.86 / 99.81 / 99.83 | 3.360 (+71%) / 5.212 (+252%) / 3.922 (+61%) |
 
-**Swaps**, against the calibration-fixed part of the same split (demand on against off, the write-back per token,
-the swaps against the rule's cap of 4 a check):
+**Swaps**, against the calibration-fixed part of the same split (demand on against off, and per token without and
+with them, the write-back per token, the swaps against the rule's cap of 4 a check):
 
-| budget, LRU asked | demand, 1 lane / 4 lanes / turns | write-back MB/token, 1 / 4 / turns | of the cap |
-|---|--:|--:|--:|
-| 16 GB, 8192 MiB | +2.1% / -1.7% / -2.5% | 0.185 / 0.063 / 0.122 | 73% / 97% / 75% |
-| 16 GB, 4096 MiB | -4.4% / -3.1% / -1.5% | 0.147 / 0.038 / 0.093 | 100% / 100% / 99% |
-| 16 GB, 2048 MiB | -10.8% / -4.4% / -7.1% | 0.147 / 0.037 / 0.167 | 100% / 100% / 99% |
-| 12 GB at 256K, 4096 MiB | -4.4% / -2.9% / -2.9% | 0.218 / 0.047 / 0.213 | 100% / 100% / 98% |
-| 12 GB at 256K, 512 MiB | -27.6% / -17.7% / -14.8% | 0.172 / 0.049 / 0.181 | 100% / 100% / 100% |
-| 1 GiB short, 4096 MiB | -0.3% / +5.3% / -0.4% | 0.066 / 0.032 / 0.060 | 98% / 98% / 89% |
+| budget, LRU asked | demand, 1 lane / 4 lanes / turns | demand MB/token off -> on, 1 lane / 4 lanes / turns | write-back MB/token, 1 / 4 / turns | of the cap |
+|---|--:|--:|--:|--:|
+| 16 GB, 8192 MiB | +2.1% / -1.7% / -2.5% | 1.803 -> 1.841 / 2.471 -> 2.429 / 2.341 -> 2.284 | 0.185 / 0.063 / 0.122 | 73% / 97% / 75% |
+| 16 GB, 4096 MiB | -4.4% / -3.1% / -1.5% | 2.436 -> 2.329 / 3.578 -> 3.466 / 2.903 -> 2.860 | 0.147 / 0.038 / 0.093 | 100% / 100% / 99% |
+| 16 GB, 2048 MiB | -10.8% / -4.4% / -7.1% | 3.232 -> 2.882 / 4.483 -> 4.287 / 3.484 -> 3.236 | 0.147 / 0.037 / 0.167 | 100% / 100% / 99% |
+| 12 GB at 256K, 4096 MiB | -4.4% / -2.9% / -2.9% | 20.928 -> 20.012 / 32.737 -> 31.806 / 21.573 -> 20.943 | 0.218 / 0.047 / 0.213 | 100% / 100% / 98% |
+| 12 GB at 256K, 512 MiB | -27.6% / -17.7% / -14.8% | 55.183 -> 39.956 / 81.764 -> 67.322 / 55.858 -> 47.577 | 0.172 / 0.049 / 0.181 | 100% / 100% / 100% |
+| 1 GiB short, 4096 MiB | -0.3% / +5.3% / -0.4% | 0.251 -> 0.250 / 0.209 -> 0.220 / 0.348 -> 0.346 | 0.066 / 0.032 / 0.060 | 98% / 98% / 89% |
 
 With nothing fixed a swap has nothing to demote: the study asserts that the runs with and without swaps count the
 same there, and they do. The raw log is `.scratch/855c/study.log` of the worktree that ran it.
@@ -209,6 +216,13 @@ calibration-fixed part with each rule, and with no swap in the decode's own orde
 | 1 GiB short | 0.50 | +0.0 / +0.6 / +0.0 | +0.0 / -0.7 / +0.0 | +0.0 / +0.5 / +0.0 | +0.0 / +0.2 / +0.0 | +0.0 / -0.2 / +0.0 | +0.0 / -0.0 / +0.0 | +0.0 / +0.2 / +0.0 | +0.9 / +13.5 / +0.2 |
 | 1 GiB short | 2.00 | -0.1 / +10.2 / -0.1 | -0.1 / +1.2 / -0.1 | -0.1 / +1.4 / -0.1 | -0.1 / +10.3 / -0.1 | -0.1 / +1.4 / -0.1 | -0.1 / +1.9 / -0.1 | -0.1 / +2.5 / -0.1 | +0.9 / -4.9 / -1.8 |
 | 1 GiB short | 6.66 | -0.3 / +12.1 / +0.3 | -0.6 / +18.0 / -0.2 | -0.5 / +16.0 / -0.0 | -1.1 / +6.1 / -0.1 | -0.7 / +17.2 / -0.0 | -0.5 / +6.8 / +0.1 | -0.6 / +10.0 / +0.2 | +2.0 / +3.3 / -5.8 |
+
+The variants' smallest part costs more than the matrix's: at 16 GB, one lane, swaps off, 0.50 GB fixed adds 6.2%
+(1.874 MB a token against the all-LRU cache's 1.765) where the matrix's 0.45 GB adds 2.2% (1.803), on the same
+all-LRU cache and the same split code, which takes the part asked by its bytes here and by the LRU's bytes in the
+matrix. The 0.05 GB between them, a few dozen whole experts, costs 4 points where the next half gigabyte costs 2
+(+8.1% at 1 GB). Why is not established: the experts that step adds, and the classes they come from, were not
+examined. Either way every fixed part at 16 GB costs more than the defaults' 2%, so the defaults do not move.
 
 The geometric mean of demand against the all-LRU cache's, over every fixed part and protocol (1 GiB short's 1 and
 4 GB rows are in the log): at 16 GB swaps off x1.146, today's x1.107, used x1.062, misses x1.066, k = 4 x1.103,
@@ -266,11 +280,11 @@ Observed:
   recording's own hottest serve five to three times as much (21.5%, 48.1%). Fixing them takes their slots from the
   LRU, which was holding what the decode actually reuses.
 - **When little is missing the fixed part is nearly free.** With the cache 1 GiB short, one lane stays within 2% of the
-  all-LRU demand down to a 1.5 GiB LRU and turns down to 3 GiB; at four lanes the replay scatters (+3% at 5 GiB, +11-16% at 6-8
+  all-LRU demand down to a 1.5 GiB LRU and turns down to 3 GiB; at four lanes the replay scatters (+3% at 5 GiB, +11-15% at 6-8
   GiB, +12% at 4 GiB, +23% at 3 GiB, +49% at 2 GiB) around a base ten times smaller than 16 GB's (0.186 against
   2.358 MB/token: +12% is 0.023 MB a token).
 - **Swaps cut demand against the calibration-fixed part in most rows, never to the all-LRU cache's,** and the rule
-  sits at 89-100% of its cap of 4 a check wherever 1.5 GB or more is fixed (73-97% at 0.45 GB): what they can recover is the cap's, not the swap's. (2026-12-08, the variants below: the cap binds today's rule
+  sits at 89-100% of its cap of 4 a check wherever 1.5 GB or more is fixed (73-97% at 16 GB's 0.45 GB, 98-100% at 12 GB's): what they can recover is the cap's, not the swap's. (2026-12-08, the variants below: the cap binds today's rule
   because it churns; counted on demand misses the rule stays under half its cap at 16 GB.)
   They do not cut it everywhere (16 GB at 8192 MiB, one lane: +2.1%; 1 GiB short at 4096 MiB, four lanes: +5.3%), and
   they write back 0.03-0.22 MB a token.
@@ -288,18 +302,18 @@ pinned hot set, which its rtx5090 profile ships, was replayed to cost):
 
 On the device-only classes the value matters only when a load offloads (a desktop holding several GB, a KV pool or a
 context the user set). The 2% rule read literally at 1 GiB short returns 10,240 MiB, from the four-lane column alone,
-whose scatter (5 GiB at +3%, 6-8 GiB at +11-16%) is several times the tolerance, so it cannot resolve the row. 4 GiB
+whose scatter (5 GiB at +3%, 6-8 GiB at +11-15%) is several times the tolerance, so it cannot resolve the row. 4 GiB
 is chosen: one lane and turns are within 2% from 3 GiB up, four lanes stay in their scatter from 4 GiB up and leave it
 below (+23% at 3 GiB, +49% at 2 GiB), and host RAM holds 5.47 GB of experts instead of 12.13. It keeps the spec's
 "a small LRU when little is missing" true. A byte value cannot follow the shortfall: the same 4 GiB at the 16 GB
 cache costs +38/+52/+27% demand, so the safe alternative is the whole cache there too, at the whole pool's RAM.
 
-Swaps: **not shipped on** for Qwen4-35B-A3B. At the defaults above they have nothing to do on 12 and 16 GB (nothing is
+Swaps: **not worth shipping on** for Qwen4-35B-A3B. At the defaults above they have nothing to do on 12 and 16 GB (nothing is
 fixed) and at 1 GiB short with 4 GiB of LRU they change demand by -0.3/+5.3/-0.4% for 0.03-0.07 MB a token of
 write-back, more than the demand they save. Where much is fixed they help but never reach the all-LRU cache, which
 the defaults choose instead. Flash-Next's half of the swap verdict, and its rtx5090 split against today's 2 GiB pin,
-are not done, by owner decision; the spec ships swaps on only if both families win, so the field ships off either
-way.
+are not done, by owner decision. Swaps have since left the spec and are not built: idea #915 keeps them, with these
+numbers.
 
 ### Calibration or swapping
 
@@ -340,10 +354,10 @@ and nothing fixed needs no swap.
 - **#857's `auto`:** `rtx-16gb` and `rtx-12gb` Qwen4-35B-A3B `12G` (nothing fixed), `rtx-24gb` and `rtx5090` `4G`,
   in place of the provisional 8G/5G. On 12 and 16 GB host RAM stays the whole pool, as the spec expected for the small
   cards.
-- **#859:** swaps ship off. Built, the rule counts a projection's demand misses as its reloads, not every copy: today's
-  rule churns (87-97% of its swaps undone within 4 checks) and loses to misses alone on every order replayed (x1.146
-  against x1.093 calibration-fixed, x1.065 against x1.016 decode-ordered); a margin, a longer period or one swap a
-  check is not needed. Its cap is not what binds it: counted on misses it stays under half the cap at 16 GB.
+- **Swaps (not built, idea #915):** if they are built, the rule counts a projection's demand misses as its reloads,
+  not every copy: today's rule churns (87-97% of its swaps undone within 4 checks) and loses to misses alone on every
+  order replayed (x1.146 against x1.093 calibration-fixed, x1.065 against x1.016 decode-ordered); a margin, a longer
+  period or one swap a check is not needed. Its cap is not what binds it: counted on misses it stays under half the cap at 16 GB.
 - **A better fixed part is a ranking question too (#857).** The calibration's order serves its bytes' uniform share
   of the decode; the decode's own order, learned on half of the recording, serves 2-5 times as much on the other half
   and with swaps on misses makes a fixed part of up to 4 GB cost no demand at 16 GB (saving up to 4 GB of host RAM)
@@ -360,16 +374,26 @@ and nothing fixed needs no swap.
   does not predict tokens a second. No split was served.
 - Turns' prompts replay decode routing (the recording holds no prompt routing); the four-lane life replays 23,232
   tokens of sequences cut to their group's shortest.
+- The recorded lookahead was ranked by the recorder on the fp32 logits, where the served prefetch ranks their BF16
+  values, a tie to the lower id: the two differ wherever two logits fall in one BF16 bucket, up to which expert holds
+  the 16th place, so the replay's prefetch is not the served one at those ties. Spec #853's fix pass ranks the
+  recorder as the prefetch does (BF16 values, a tie to the lower id, a NaN as -inf;
+  `kernel/src/flash_next/routing_trace.h`, not yet run on the card). The traces here were not recorded again, and the
+  LRU values above rest on them. They hold the ranked ids, not the logits, so the difference cannot be counted from
+  them: likely small for the bytes a token (inferred: only ties inside a BF16 bucket move), not measured. Recording
+  again is the owner's call.
 - The 12 GB, 24 GB and short budgets use the 16 GB load's lines (4 lanes, a 2,048-token chunk) and today's staging
   ring; a ring sized on the non-resident projections (spec #853) gives each a larger cache. The 12 GB rows bracket the
   desktop's share between the 16 GB card's reserve and none.
 - The device-only classes' default rests on one synthetic budget, 1 GiB short, replayed at 4 lanes undrafted.
-  `rtx-24gb` now gives Qwen4-35B-A3B 8 lanes with the MTP head at 2 drafts (#862): a widest step of 24 rows, whose
-  LRU minimum (24 x (8 + 16) slots of each of the 8 classes, 2,642,411,520 bytes) is 2.6 GB of the 4 GiB.
+  `rtx-24gb` (#862) and `rtx5090` give Qwen4-35B-A3B 8 lanes with the MTP head at 2 drafts: a widest step of 24 rows,
+  whose LRU minimum (24 x (8 + 16) slots of each of the 8 classes, 2,642,411,520 bytes) is 2.6 GB of the 4 GiB both
+  profiles give it, where four lanes undrafted already pay +12% at 4 GiB (the 1 GiB short table). The 4 GiB on both
+  is a judgement, not the 2% rule's value (above): the owner's to keep or to raise.
 - Why the calibration's hottest experts are not the decode's is not established (the calibration's prompts, prompt
   routing against decode routing, or this workload's own skew).
-- Flash-Next: not replayed, by owner decision (`IGNIS_FLASH_NEXT_TRACES=<dir> cargo test -p ignis-core --test
-  expert_residency_lru_split -- --ignored lru_split_study` would run it).
+- Flash-Next: not replayed, by owner decision (`IGNIS_FLASH_NEXT_TRACES=<dir> IGNIS_REPLAY_STUDY=1 cargo test -p
+  ignis-core --test expert_residency_lru_split -- --ignored lru_split_study` would run it).
 - The decode order out of sample is learned on the other half of the same bench run: other tokens, the same kinds of
   request. Its halves differ (2 GB in sample serves 58.8% of one and 43.9% of the other); another workload, or
   decode counts from another run, may rank worse. On halves every life and every turn sequence is about half as long.
@@ -383,7 +407,7 @@ and nothing fixed needs no swap.
 
 ## Follow-ups
 
-- #857 places the defaults; #859 builds swaps behind a field that ships off, counting demand misses as reloads.
+- #857 places the defaults. Swaps are not built: idea #915 keeps them, counting demand misses as reloads if they are.
 - A fixed part in the decode's order, swapped on misses, served at 16 GB: whether its saved demand outweighs its added
   copies in time (not in the spec).
 - Flash-Next's split and swap verdict: not done, by owner decision.
