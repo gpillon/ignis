@@ -1029,6 +1029,16 @@ room at once instead of being given up while a file commits (ADR 0045).
 _Avoid_: write-ahead, reservation (no copy of state still resident is made, and
 nothing is set aside).
 
+**Counted room**:
+The room on **KV-disk** an admission's count counted for the files of the
+**live moves** it needs, each file's room in the disk's budget and on its
+volume, summed. It is held from the count to the end of that advance: every
+other read of the disk's room in it reads the room as taken, so a write for
+retained state the admission's giving up would start does not take it, and
+the KV-RAM blob that write would send down is given up instead (ADR 0045).
+_Avoid_: reservation (the **KV reservation**'s word), room standing (KV-RAM's
+room for the next checkpoint).
+
 **Live move**:
 A sequence still being served, moved down a **residency tier** for the room an
 admission ranked above it needs, and brought back later to resume bit-exact

@@ -72,10 +72,22 @@ and on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
 - From 0.12.0 a live sequence the volume would turn away at its margin, as
   the volume stands when a request needs its room, gives nothing up: the
   request waits with the retained state where it was, and the refusal is
-  counted and logged once, as a refused write is. The volume is read before
-  the request gives retained state up: when giving it up starts a file for
-  other retained state that leaves the volume too full for the live
-  sequence, what was given up for the request is lost, and the refusal is
-  told a moment later.
+  counted and logged once, as a refused write is. Two live sequences that
+  have to go to the disk for the same request are read together, so a pair
+  whose files the volume takes one at a time and not both gives nothing up
+  either. Once the request's room can be made, the room on the disk counted
+  for the files of the live sequences it needs moved, in the tier's budget
+  and on the volume, is held to the end of that step (the counted room): a
+  prompt checkpoint KV-RAM would write to the disk to make room for other
+  retained state does not take it. Where the write would make that room now
+  the checkpoint is dropped instead, as one the disk ranks below its lowest
+  file is; one written ahead stays in KV-RAM for a later step. Neither is
+  logged as a refused write. So under pressure more retained state is
+  dropped instead of moving down a tier, and when the counted move then
+  fails to start (a copy or a file that fails), what was given up for it is
+  lost. The room is held for one step only: of two live sequences bound for
+  the disk the second moves in a later step, one move at a time, and a file
+  for retained state started in between can still take its room on the
+  volume.
 - With metrics on (the default) the tier is `tier="disk"` on the retained-state series and
   `ignis_kv_disk_*` (bytes, spills, failures); the Monitor shows a Disk row.
