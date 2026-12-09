@@ -3986,7 +3986,7 @@ impl ConcreteScheduler {
             let moved = self.move_down(victim, events);
             // GitHub #921: a move into KV-RAM took the bytes the count held
             // there, which are KV-RAM's own from now on.
-            if self.host.contains(victim) || self.kv_ram_out.as_ref().is_some_and(|out| out.request == victim) {
+            if self.moved_into_kv_ram(victim) {
                 self.let_go_counted_kv_ram(requester);
             }
             if moved != Moved::Now {
@@ -4347,6 +4347,13 @@ impl ConcreteScheduler {
         if room != CountedRoom::default() {
             self.counted_room.push((owner, room));
         }
+    }
+
+    /// Whether `victim`'s move went into KV-RAM, so took the bytes the
+    /// counted room held there for it (GitHub #921): its snapshot is in
+    /// KV-RAM, or on its way in.
+    fn moved_into_kv_ram(&self, victim: RequestId) -> bool {
+        self.host.contains(victim) || self.kv_ram_out.as_ref().is_some_and(|out| out.request == victim)
     }
 
     /// The move `entry`'s count counted into KV-RAM took the bytes the
