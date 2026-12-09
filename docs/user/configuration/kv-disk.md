@@ -63,6 +63,14 @@ and on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   state, a live sequence that has to go to the disk, and that the disk can
   take, is written first; that checkpoint stays in KV-RAM.
   One moving into KV-RAM waits for the space the
-  checkpoint's file frees.
+  checkpoint's file frees when that space is what it needs. From 0.12.0,
+  when its room needs another live sequence's state sent from KV-RAM to the
+  disk instead, and the checkpoint's file would not free enough, that write
+  goes first and the checkpoint stays in KV-RAM, so the move waits for one
+  file, not two.
+- From 0.12.0 a live sequence the volume would turn away at its margin gives
+  nothing up: the request that needs its room waits with the retained state
+  where it was, and the refusal is counted and logged once, as a refused
+  write is.
 - With metrics on (the default) the tier is `tier="disk"` on the retained-state series and
   `ignis_kv_disk_*` (bytes, spills, failures); the Monitor shows a Disk row.

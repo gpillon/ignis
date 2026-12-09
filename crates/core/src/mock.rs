@@ -331,9 +331,12 @@ struct FakeDiskState {
     restores: Vec<DiskBlob>,
     discards: Vec<DiskBlob>,
     /// Spills withdrawn, in order (GitHub #828); each reported as failed at
-    /// the next advance, its source kept.
+    /// the next advance, or once drained, its source kept.
     withdrawals: Vec<DiskBlob>,
-    withdrawn: Vec<DiskBlob>,
+    /// Withdrawn spills not yet reported, with the advances each still
+    /// drains for ([`MockCompute::with_withdrawal_drain`], GitHub #766).
+    withdrawn: Vec<(DiskBlob, u32)>,
+    withdrawal_drain: u32,
     /// How many times the volume was asked whether a file fits
     /// ([`Compute::disk_fits`]): a free-space query on a real one.
     fits_asked: usize,
@@ -663,6 +666,7 @@ impl MockCompute {
             discards: Vec::new(),
             withdrawals: Vec::new(),
             withdrawn: Vec::new(),
+            withdrawal_drain: 0,
             fits_asked: 0,
             windows: Vec::new(),
         });
@@ -720,6 +724,18 @@ impl MockCompute {
     pub fn with_disk_speed(self, bytes_per_second: u64) -> Self {
         assert!(self.time.is_some(), "a disk's speed needs MockCompute::with_virtual_time");
         self.with_fake_disk(|disk| disk.kv_ram_bytes_per_second = Some(bytes_per_second.max(1)));
+        self
+    }
+
+    /// A fake disk that reports a withdrawn spill `advances` advances after
+    /// the next one (GitHub #766), as the real tier reports one only once
+    /// its window in flight has drained: until then the scheduler holds the
+    /// blob out of every ranking. Its KV-RAM span is the blob's throughout,
+    /// as the real one is, the transfer's while it drains and back after.
+    ///
+    /// Panics on a mock without a fake disk.
+    pub fn with_withdrawal_drain(self, advances: u32) -> Self {
+        self.with_fake_disk(|disk| disk.withdrawal_drain = advances);
         self
     }
 
@@ -1809,8 +1825,13 @@ impl Compute for MockCompute {
         }
         disk.transfers = keep;
         disk.windows.push(moved);
-        // A withdrawn spill's source has its bytes back, as a failed one's.
-        for blob in std::mem::take(&mut disk.withdrawn) {
+        // A withdrawn spill's source has its bytes back, as a failed one's,
+        // once its window in flight has drained.
+        for (blob, left) in std::mem::take(&mut disk.withdrawn) {
+            if left > 0 {
+                disk.withdrawn.push((blob, left - 1));
+                continue;
+            }
             ended.push(DiskEvent {
                 blob,
                 outcome: DiskOutcome::Failed { op: DiskOp::Write },
@@ -1850,7 +1871,7 @@ impl Compute for MockCompute {
         if let Some(disk) = g.disk.as_mut() {
             disk.transfers.retain(|t| t.blob != blob);
             disk.withdrawals.push(blob);
-            disk.withdrawn.push(blob);
+            disk.withdrawn.push((blob, disk.withdrawal_drain));
         }
     }
 
