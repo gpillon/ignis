@@ -1359,6 +1359,10 @@ fn the_27b_ignores_the_expert_cache_s_floor_and_split_and_the_context_priority()
         let files = MemFiles::with(&[("e.yaml", &document)]);
         let read = with_files(&["--config", "e.yaml"], no_env, &files).and_then(|read| read.for_family(ModelFamily::Qwen38_27b));
         as_plain(&read.unwrap_or_else(|e| panic!("a 27B start from {flags:?}'s effective document: {e}\n{document}")), "effective document");
+        // GitHub #857: the document reads back Qwen4-35B-A3B's split too,
+        // the operator's pinned hot set beating the profile's LRU.
+        let back = with_files(&["--config", "e.yaml"], no_env, &files).and_then(|read| read.for_family(ModelFamily::Qwen4_35bA3b));
+        assert_eq!(back.map(|back| back.expert_split).map_err(|e| e.to_string()), Ok(qwen4.expert_split), "{flags:?}\n{document}");
     }
     let env = env_map(&[("IGNIS_VRAM_CONTEXT_PRIORITY", "50"), ("IGNIS_VRAM_EXPERT_LRU_BYTES", "8G")]);
     let from_env = expect_config(resolve(&[], env).expect("env")).for_family(ModelFamily::Qwen38_27b);
@@ -3862,7 +3866,8 @@ fn a_switch_drops_the_values_only_the_other_model_takes_and_names_them() {
 
     let flash = config(&["--spec-decode-lanes", "1", "--ngram-hot-bytes", "4G", "--vram-allow-expert-cache-below-floor", "--spec-draft-rows", "6"]);
     let (fitted, dropped) = fit_to_family(&flash, ModelFamily::Qwen38_27b).unwrap();
-    assert_eq!(dropped, ["--vram-allow-expert-cache-below-floor", "--ngram-hot-bytes"]);
+    // GitHub #729: the expert cache's floor is ignored on the 27B, not dropped.
+    assert_eq!(dropped, ["--ngram-hot-bytes"]);
     assert!(fitted.ngram_hot_bytes.is_none() && !fitted.allow_expert_cache_below_floor);
     // GitHub #336: the lanes are both models'; a general value is the 27B's too.
     assert_eq!(fitted.decode_lanes, Some(1));

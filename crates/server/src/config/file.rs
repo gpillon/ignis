@@ -467,17 +467,22 @@ pub fn effective_document(config: &Config) -> Value {
                 };
             }
         }
-        // GitHub #857: one field splits the expert cache. Where the LRU's
-        // bytes split it, a pinned hot set's bytes a profile gave are not in
-        // force, and written as they resolved they would read back as the
-        // operator's beside the LRU's, a refusal: the document writes the
-        // field's default, 0, which names nothing.
+        // GitHub #857: one field splits the expert cache. The other field's
+        // bytes a profile gave are not in force -- a pinned hot set's where
+        // the LRU's split it, the LRU's where the operator's pinned hot set
+        // beat them -- and written as they resolved they would read back as
+        // the operator's beside the field that decided, a refusal: the
+        // document writes the other field's default, which names nothing.
         let split = super::derive_expert_split(&resolution, &|group: &str, name: &str| resolution.spelled(group, name));
-        if let Ok(ignis_core::residency::ExpertSplit::Lru(_)) = split {
+        if let Ok(split) = split {
+            let other = match split {
+                ignis_core::residency::ExpertSplit::Lru(_) => "pinned_expert_bytes",
+                ignis_core::residency::ExpertSplit::Fixed(_) => "expert_lru_bytes",
+            };
             if let Some(vram) = scoped.get_mut("vram").and_then(Value::as_object_mut) {
-                if vram.contains_key("pinned_expert_bytes") {
-                    let default = schema::field("vram", "pinned_expert_bytes").expect("a declared field").default;
-                    vram.insert("pinned_expert_bytes".to_owned(), default());
+                if vram.contains_key(other) {
+                    let default = schema::field("vram", other).expect("a declared field").default;
+                    vram.insert(other.to_owned(), default());
                 }
             }
         }
