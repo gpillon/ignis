@@ -476,6 +476,65 @@ mod tests {
         assert_eq!(artifact_source(&settings, |_| true, never_asked), ArtifactSource::Use(dir.join("qwen3_8_27b_trellis_sc30-v2.ninfer")));
     }
 
+    /// ADR 0108, GitHub #865: the file Qwen4-35B-A3B's family name answers
+    /// with on each card, as a start naming `qwen4-35b-a3b` loads it and
+    /// `model download qwen4-35b-a3b` fetches it: the NVFP4 file on a
+    /// Blackwell card of 32 GB or more (the 32 GB class, a total of no class
+    /// above it, the 96 GB class) and with no card read; the trellis file on
+    /// every card older than Blackwell, whatever its memory, and on a
+    /// Blackwell card below 32 GB. On a card below the trellis file's own
+    /// class no file of the family loads, and the name is refused as the
+    /// trellis file's id is, never by what the NVFP4 file needs. The other
+    /// file goes by its id: the trellis file beside the NVFP4 one, while the
+    /// NVFP4 file's id is refused by class on a Blackwell card below 32 GB
+    /// and by generation on an older card.
+    #[test]
+    fn qwen4_35b_a3bs_name_starts_and_fetches_nvfp4_on_blackwell_from_32gb_and_trellis_on_every_other_card() {
+        use crate::config::profile::testing::{reading, rtx_5090};
+        use crate::config::profile::CardReading;
+        let catalog = catalog::testing::built_in();
+        let (name, nvfp4, trellis) = ("qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4", "qwen4-35b-a3b-trellis-3bpw");
+        let fetched = |id: &str, card: Option<&CardReading>| {
+            command::entries_to_fetch(&catalog, &[id.to_owned()], false, crate::config::DEFAULT_MODEL, card).map(|entries| entries.into_iter().map(|entry| entry.id).collect::<Vec<_>>())
+        };
+        for card in [None, Some(rtx_5090())] {
+            let card = card.as_ref();
+            assert_eq!(start_model(&catalog, name, card), Ok(nvfp4.to_owned()), "{card:?}");
+            assert_eq!(fetched(name, card), Ok(vec![nvfp4.to_owned()]), "{card:?}");
+        }
+        let (n, t) = (nvfp4, trellis);
+        // The file chosen at 12, 16, 24, 32, 48 (a total of no class) and 96 GiB, and how the NVFP4 file's id is refused
+        // where the trellis file is chosen.
+        for (generation, (major, minor), chosen, nvfp4_refused) in [
+            ("Ampere", (8, 6), [t, t, t, t, t, t], "model_above_gpu_generation"),
+            ("Ada", (8, 9), [t, t, t, t, t, t], "model_above_gpu_generation"),
+            ("Blackwell", (12, 0), [t, t, t, n, n, n], "model_above_card_class"),
+        ] {
+            for (gib, chosen) in [12u64, 16, 24, 32, 48, 96].into_iter().zip(chosen) {
+                let card = reading(gib << 30, &format!("NVIDIA RTX ({generation}, {gib} GiB)"), major, minor);
+                match catalog.refusal_on(chosen, Some(&card)) {
+                    None => {
+                        assert_eq!(start_model(&catalog, name, Some(&card)), Ok(chosen.to_owned()), "{}", card.name);
+                        assert_eq!(fetched(name, Some(&card)), Ok(vec![chosen.to_owned()]), "{}", card.name);
+                    }
+                    Some(own) => {
+                        assert_eq!((chosen, own.code()), (trellis, "model_above_card_class"), "only the trellis file's class leaves a card without the family: {}", card.name);
+                        let refused = CardRefusal { model: name.to_owned(), ..own };
+                        assert_eq!(start_model(&catalog, name, Some(&card)), Err(refused.clone()), "{}", card.name);
+                        let err = fetched(name, Some(&card)).unwrap_err();
+                        assert!(err.contains(&refused.to_string()), "{}: {err}", card.name);
+                    }
+                }
+                if chosen == nvfp4 {
+                    assert_eq!(start_model(&catalog, trellis, Some(&card)), Ok(trellis.to_owned()), "{}", card.name);
+                    assert_eq!(fetched(trellis, Some(&card)), Ok(vec![trellis.to_owned()]), "{}", card.name);
+                } else {
+                    assert_eq!(start_model(&catalog, nvfp4, Some(&card)).map_err(|refusal| refusal.code()), Err(nvfp4_refused), "{}", card.name);
+                }
+            }
+        }
+    }
+
     /// The start options a configuration resolves to on a card of `total`
     /// bytes, as `main` reads them (`config::resolve_on`, the probe injected).
     fn start_config_on(total: u64) -> crate::config::Config {
