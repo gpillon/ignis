@@ -603,7 +603,8 @@ pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
     let (policy, staging_ring_bytes, table_bytes, experts_bytes, offloaded_pages) = match request.residency {
         Residency::Resident => (KvPoolPolicy::Resident, 0, 0, 0, None),
         Residency::Experts(experts) => {
-            if every_expert_bytes(request, &experts, named_pages.unwrap_or(min_pages)) <= budget {
+            let resident = every_expert_bytes(request, &experts, named_pages.unwrap_or(min_pages)) <= budget;
+            if resident {
                 (KvPoolPolicy::Resident, 0, experts.table_bytes, experts.expert_pool_bytes, None)
             } else {
                 let pages = offloaded_default_pages(request.max_context_tokens, experts.decode_lanes, min_pages);
