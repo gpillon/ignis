@@ -345,7 +345,7 @@ VRAM; `rtx-16gb` gives 100, the context kept. Priority 100 keeps 524,288
 tokens on either file, 50 keeps 131,072 on the trellis file and 65,536 on the
 NVFP4 file, and 0 keeps 65,536 on either, on both cards measured:
 
-| Priority | Trellis file: context kept | Writing alone, four at once: RTX 5080 | RTX 5060 Ti | NVFP4 file by its path: context kept |
+| Priority | Trellis file: context kept | Trellis file on the RTX 5080: writing alone, four at once | On the RTX 5060 Ti | NVFP4 file by its path: context kept |
 |---|--:|--:|--:|--:|
 | 100 | 524,288 | 311, 405 | 161, 188 | 524,288 |
 | 50 | 131,072 | 326, 435 | 174, 210 | 65,536 |
