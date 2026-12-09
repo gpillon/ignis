@@ -4223,6 +4223,8 @@ mod tests {
         let plan = plan_at(31 << 30);
         let field = event_of(ModelFamily::FlashNext, &plan);
         assert_eq!(field("adapted"), "", "a load that adapted nothing says so");
+        // GitHub #923: and a cache at or above its floor says it is not below.
+        assert_eq!(field("expert_cache_below_floor"), false);
         // #842 (story 23): the experts' format, and their bytes beside the
         // cache that streams them.
         assert_eq!((field("expert_format"), field("expert_bytes")), ("trellis".into(), (37u64 << 30).into()));
@@ -5055,51 +5057,101 @@ mod tests {
         }
     }
 
+    /// GitHub #923 (ADR 0045): with nothing named, an expert model's plan
+    /// whose cache lands between the class minimum and the family's floor
+    /// starts, with a WARN that names the cache, the floor and what was
+    /// measured below it, never a silent start; `vram.allow_expert_cache_below_floor`
+    /// off refuses it as before; and below the class minimum, one decode
+    /// step's slots in every class, the plan refuses it either way. On both
+    /// expert models, at their own floors.
     #[test]
-    fn a_cache_started_below_its_floor_warns_with_the_cache_the_floor_and_the_knobs() {
-        // ADR 0045 (AC 6): what `--vram-allow-expert-cache-below-floor` buys is a
-        // start with this WARN, never a silent one.
+    fn a_cache_below_its_floor_starts_with_a_warning_by_default_and_the_class_minimum_still_refuses() {
+        use ignis_core::compute::ModelFamily;
         use ignis_core::residency::{
-            plan_expert_cache, ExpertCacheRequest, ExpertCatalog, ExpertTraffic, KBits, EXPERT_CACHE_FLOOR_BYTES,
+            plan_expert_cache, ExpertCachePlan, ExpertCachePlanError, ExpertCacheRequest, ExpertCatalog, ExpertTraffic, KBits,
+            EXPERT_CACHE_FLOOR_BYTES,
         };
-        let catalog = ExpertCatalog::new(1, 4, vec![(KBits::K4, KBits::K4); 4], [100; 8]).expect("catalog");
+        const GIB: u64 = 1 << 30;
+        // Four experts of two 1 GiB projections, 8 GiB, which a cache below
+        // either floor never holds whole; one slot a class, 2 GiB, is the
+        // class minimum.
+        let catalog = ExpertCatalog::new(1, 4, vec![(KBits::K4, KBits::K4); 4], [GIB; 8]).expect("catalog");
         let traffic = ExpertTraffic::new(&catalog, vec![1; 4]).expect("traffic");
-        let plan = |allow_below_floor, budget_bytes| {
+        let shape_of = |flags: &[&str], family: ModelFamily| {
+            let args: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
+            let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("resolve") else {
+                panic!("expected a runnable config");
+            };
+            EngineShape::from(&config.for_family(family).expect("an expert model's start"))
+        };
+        // The plan the start checks: the shape's floor and its setting.
+        let plan = |shape: &EngineShape, family: ModelFamily, cache_bytes: u64| {
             plan_expert_cache(&ExpertCacheRequest {
-                budget_bytes,
+                budget_bytes: cache_bytes,
                 planned_bytes: 0,
                 staging_ring_bytes: 0,
                 table_bytes: 0,
-                floor_bytes: 1_000,
-                allow_below_floor,
+                floor_bytes: shape.expert_cache_floor_for(family),
+                allow_below_floor: shape.allow_expert_cache_below_floor,
                 catalog: &catalog,
                 traffic: &traffic,
-                min_slots: 0,
+                min_slots: 1,
             })
-            .expect("planned")
         };
-        let capture = |cache: &ignis_core::residency::ExpertCachePlan| {
+        let capture = |cache: &ExpertCachePlan, floor_bytes: u64| {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
-            tracing::subscriber::with_default(subscriber, || warn_expert_cache_below_floor(cache, 1_000));
+            tracing::subscriber::with_default(subscriber, || warn_expert_cache_below_floor(cache, floor_bytes));
             sink.lines().iter().map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json")).collect::<Vec<_>>()
         };
-        let records = capture(&plan(true, 600));
-        assert_eq!(records.len(), 1, "{records:?}");
-        let event = &records[0];
-        assert_eq!(event["event_name"], "ignis.runtime.expert_cache_below_floor", "{event}");
-        assert_eq!(event["severity_text"], "WARN");
-        let field = |name: &str| event.get(name).or_else(|| event["attributes"].get(name)).cloned();
-        assert_eq!(field("expert_cache_bytes"), Some(600.into()));
-        assert_eq!(field("floor_bytes"), Some(1_000.into()));
-        let knobs = field("knobs").expect("knobs").as_str().unwrap().to_owned();
-        for knob in ["--vram-kv-pool-bytes", "--model-prefill-chunk", "--vram-headroom-bytes", "--reuse-retained-device"] {
-            assert!(knobs.contains(knob), "{knob}: {knobs}");
+        for family in [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+            let default = shape_of(&[], family);
+            let floor = default.expert_cache_floor_for(family);
+            let cache = plan(&default, family, 3 * GIB)
+                .unwrap_or_else(|e| panic!("{family:?}: a cache between the class minimum and the floor starts: {e}"));
+            assert!(cache.below_floor, "{family:?}");
+            let records = capture(&cache, floor);
+            assert_eq!(records.len(), 1, "{family:?}: {records:?}");
+            let event = &records[0];
+            assert_eq!(event["event_name"], "ignis.runtime.expert_cache_below_floor", "{event}");
+            assert_eq!(event["severity_text"], "WARN");
+            let field = |name: &str| event.get(name).or_else(|| event["attributes"].get(name)).cloned();
+            assert_eq!((field("expert_cache_bytes"), field("floor_bytes")), (Some((3 * GIB).into()), Some(floor.into())));
+            let body = field("body").expect("body").as_str().unwrap().to_owned();
+            assert!(body.contains("roughly in proportion to the bytes the cache lacks"), "{family:?}: {body}");
+            assert!(!body.contains("sharply"), "{family:?}: {body}");
+            let knobs = field("knobs").expect("knobs").as_str().unwrap().to_owned();
+            for knob in [
+                "--vram-kv-pool-bytes",
+                "--model-prefill-chunk",
+                "--vram-headroom-bytes",
+                "--reuse-retained-device",
+                "--vram-expert-cache-floor-bytes",
+            ] {
+                assert!(knobs.contains(knob), "{knob}: {knobs}");
+            }
+            let above = plan(&default, family, floor + GIB).expect("above the floor");
+            assert!(capture(&above, floor).is_empty(), "{family:?}: a cache above its floor warns nothing");
+
+            // Off, the refusal of before, naming the way past it.
+            let off = shape_of(&["--vram-allow-expert-cache-below-floor", "false"], family);
+            let refused = plan(&off, family, 3 * GIB).expect_err("off: refused below the floor");
+            assert!(
+                matches!(refused, ExpertCachePlanError::BelowFloor { cache_bytes, floor_bytes, .. } if (cache_bytes, floor_bytes) == (3 * GIB, floor)),
+                "{family:?}: {refused:?}"
+            );
+            assert!(refused.to_string().contains("--vram-allow-expert-cache-below-floor"), "{refused}");
+
+            // Below one decode step's slots in every class: refused either way.
+            assert_eq!(
+                plan(&default, family, GIB),
+                Err(ExpertCachePlanError::BelowClassMinimum { cache_bytes: GIB, needed_bytes: 2 * GIB, min_slots: 1 }),
+                "{family:?}"
+            );
+            assert!(plan(&off, family, GIB).is_err(), "{family:?}: off refuses it too");
         }
-        assert!(capture(&plan(true, 2_000)).is_empty(), "a cache above its floor warns nothing");
-        assert_eq!(EXPERT_CACHE_FLOOR_BYTES, 12 << 30);
-        assert!(knobs.contains("--vram-expert-cache-floor-bytes"), "{knobs}");
+        assert_eq!(EXPERT_CACHE_FLOOR_BYTES, 12 << 30, "the floors stay where they were");
     }
 
     /// GitHub #857: each family's floor unless the operator names one.

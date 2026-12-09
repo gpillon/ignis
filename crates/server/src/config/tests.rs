@@ -394,7 +394,7 @@ fn no_args_no_env_falls_back_to_defaults() {
     assert_eq!(config.max_context, DEFAULT_MAX_CONTEXT);
     assert_eq!(config.kv_format, KvFormat::HqE8_2b);
     assert_eq!(config.kv_pool, None, "the KV pool policy's size");
-    assert!(!config.allow_expert_cache_below_floor);
+    assert!(config.allow_expert_cache_below_floor, "GitHub #923: below the floor, a warning");
     assert_eq!(config.vram, VramMode::Derived { headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES });
     assert_eq!(config.host_pool_bytes, DEFAULT_HOST_POOL_BYTES);
     assert_eq!(config.speculation, None);
@@ -1187,13 +1187,31 @@ fn a_malformed_pool_budget_is_a_usage_error() {
     }
 }
 
-/// ADR 0045 (AC 6): `--vram-allow-expert-cache-below-floor` is the expert
-/// models'; off by default, on from the flag or the environment, and ignored
-/// by the 27B, which has no expert cache (GitHub #729's rule).
+/// ADR 0045, GitHub #923: `--vram-allow-expert-cache-below-floor` is the
+/// expert models'; on by default for both, so a cache below its floor starts
+/// with a warning; off from the flag, the environment or a model's own flag,
+/// which turns it off for that model alone; and ignored by the 27B, which has
+/// no expert cache (GitHub #729's rule).
 #[test]
-fn the_expert_cache_floor_opt_in_parses_and_the_27b_ignores_it() {
+fn the_expert_cache_floor_warning_is_on_by_default_parses_and_the_27b_ignores_it() {
+    let experts = [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b];
+    let allowed = |config: &Config, family: ModelFamily| {
+        config.for_family(family).unwrap_or_else(|e| panic!("a {family:?} start: {e}")).allow_expert_cache_below_floor
+    };
     let default = config(&[]);
-    assert!(!default.allow_expert_cache_below_floor);
+    assert!(default.allow_expert_cache_below_floor);
+    for family in experts {
+        assert!(allowed(&default, family), "{family:?}: on by default");
+    }
+    let off = config(&["--vram-allow-expert-cache-below-floor", "false"]);
+    assert!(!off.allow_expert_cache_below_floor);
+    for family in experts {
+        assert!(!allowed(&off, family), "{family:?}: off restores the refusal");
+    }
+    let qwen4_off = config(&["--qwen435ba3b-vram-allow-expert-cache-below-floor", "false"]);
+    assert_eq!((allowed(&qwen4_off, ModelFamily::Qwen4_35bA3b), allowed(&qwen4_off, ModelFamily::FlashNext)), (false, true));
+    let flash_next_off = config(&["--qwen38flashnext-vram-allow-expert-cache-below-floor", "false"]);
+    assert_eq!((allowed(&flash_next_off, ModelFamily::FlashNext), allowed(&flash_next_off, ModelFamily::Qwen4_35bA3b)), (false, true));
     let flag = config(&["--vram-allow-expert-cache-below-floor"]);
     assert!(flag.allow_expert_cache_below_floor);
     for (raw, on) in [("true", true), ("1", true), ("off", false)] {
@@ -1202,9 +1220,9 @@ fn the_expert_cache_floor_opt_in_parses_and_the_27b_ignores_it() {
     }
     let err = resolve(&[], env_map(&[("IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR", "maybe")])).expect_err("bad");
     assert!(err.0.contains("IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR"), "{}", err.0);
-    assert!(served_model_for(&flag, ModelFamily::FlashNext).is_ok());
+    assert!(served_model_for(&off, ModelFamily::FlashNext).is_ok());
     assert!(served_model_for(&default, ModelFamily::Qwen38_27b).is_ok());
-    assert!(served_model_for(&flag, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
+    assert!(served_model_for(&off, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
 }
 
 /// GitHub #329 item 12: `--vram-pinned-expert-bytes` is the expert models':
