@@ -23,7 +23,12 @@
 //! model has no work, and the last use is at least the knob ago. While the
 //! knob is zero, or the model is in use, or anything but serving, the last
 //! use is now: the clock starts when the model is serving and unused, never
-//! from a timestamp gone stale meanwhile. The unload itself and the load that
+//! from a timestamp gone stale meanwhile. The first tick that finds the
+//! model's work ended, after one that found it running, is a use too: the
+//! work ended between the two, at a moment the clock did not see, and work
+//! need not end with a request (a job driven with none), so the idle time
+//! counts from no earlier than its end, however late a tick fires (GitHub
+//! #917), at the cost of one tick. The unload itself and the load that
 //! ends it are the model switch's (`crate::model_switch`), on its slot.
 //!
 //! **On request** (GitHub #723, ADR 0105). `POST /v1/ignis/models/unload`
@@ -51,7 +56,8 @@ struct UsageState {
     /// Requests admitted on a model route whose response has not ended.
     in_flight: usize,
     /// When the model was last used: the latest admission, end of a
-    /// response, or tick that found it in use.
+    /// response, tick that found it in use, or first tick that found its
+    /// work ended.
     last_use: Instant,
 }
 
@@ -168,26 +174,30 @@ impl Server {
         Some(Clock(tokio::spawn(async move {
             let mut ticks = tokio::time::interval(tick);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut was_busy = false;
             loop {
                 ticks.tick().await;
-                tick_once(&server).await;
+                was_busy = tick_once(&server, was_busy).await;
             }
         })))
     }
 }
 
 /// One look of the clock: unload the model when it is due, else move its
-/// last use to now when it is in use or the clock is off.
-async fn tick_once(server: &Server) {
+/// last use to now when it is in use, when its work was running at the last
+/// look (`was_busy`: it ended since, at a moment unseen), or the clock is off.
+/// True when the model's work is running.
+async fn tick_once(server: &Server, was_busy: bool) -> bool {
     let after = server.live().idle_unload;
     let model = server.active();
     let serving = matches!(*server.status(), ModelStatus::Serving);
     let busy = serving && !model.in_flight().is_idle();
-    if after.is_zero() || !serving || busy || model.source.is_none() {
+    if after.is_zero() || !serving || busy || was_busy || model.source.is_none() {
         server.usage.touch();
-        return;
+        return busy;
     }
     unload_unused(server, after, |_| true, crate::model_switch::UnloadCause::Idle).await;
+    false
 }
 
 /// Unload the active model when `meant` says it is the one to unload,

@@ -404,9 +404,15 @@ async fn the_image_models_vram_plan_and_the_prefixes_its_jobs_hold_show_on_metri
 
 /// AC 8: a queued image job, then a running one, is use — the idle clock
 /// leaves the image model loaded past `model.idle_unload` — and once it ends
-/// the model unloads after the idle time, its runner dropped.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// the model unloads after the idle time, its runner dropped. The idle time
+/// counts from the job's end even when the clock's look due as it ends comes
+/// late (GitHub #917): the clock runs on the test's one runtime thread, so
+/// holding that thread holds the look back until the job has ended.
+#[tokio::test]
 async fn a_queued_or_running_image_job_keeps_the_image_model_loaded() {
+    // Longer than a look and the unload's own lateness: a clock that counted
+    // from its last look at the running job would unload this much early.
+    const LATE: Duration = Duration::from_millis(300);
     let loader = MockLoader::new();
     let server = implicit_on(&loader, IMAGE, &[IMAGE]).with_idle_unload(IDLE);
     let _clock = server.spawn_idle_clock(TICK).expect("a switcher, so a clock");
@@ -420,13 +426,15 @@ async fn a_queued_or_running_image_job_keeps_the_image_model_loaded() {
     assert_eq!(server.status().as_str(), "serving", "a running job is use");
     assert_eq!(loader.resident(), 1);
 
+    // The look due while the job ends comes after its end, as a Windows
+    // timer's ~15 ms steps made it on CI: no await until the job is dropped.
+    std::thread::sleep(LATE);
     let ended = Instant::now();
     drop(running);
     unloaded(&server).await;
     // A job driven here holds no request's `InUse`, so its last use is the
-    // clock's last tick that saw it running: up to one TICK before its end
-    // (985 ms on a Windows runner, whose timer moves in ~15 ms steps).
-    assert!(ended.elapsed() >= IDLE - TICK, "the idle time counts from the job's end: {:?}", ended.elapsed());
+    // clock's first look that found it ended, never one before its end.
+    assert!(ended.elapsed() >= IDLE, "the idle time counts from the job's end: {:?}", ended.elapsed());
     assert_eq!(loader.resident(), 0, "the unloaded image model's runner was dropped");
     assert!(jobs.is_closed(), "the unloaded model's queue admits nothing more");
     assert!(loader.loads().is_empty());
