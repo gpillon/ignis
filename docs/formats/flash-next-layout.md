@@ -957,3 +957,6 @@ to the NVFP4 model's hash, which it does not enter (it loads on its own), so the
 without the drafter. Only the trellis model's added file is carried: one that is missing or another model's is
 refused by its name, and beside the NVFP4 file the trellis file's drafter is another model's, refused at a load.
 `check` holds each part after the trellis file's, and its record, to the added file beside the trellis file.
+From GitHub #912 the catalog's trellis file holds the drafter as a part of its own, which `pack` carries as it carries
+every part of the trellis file, with no `--added-part`; named for a part the trellis file holds, `--added-part` is
+refused.

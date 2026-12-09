@@ -219,8 +219,9 @@ models:
   # Qwen4-35B-A3B's trellis file (spec #796, GitHub #808): one `.ignis` file
   # (ADR 0109), its MTP head, vision tower, n-gram table and conversion record
   # parts of it, so it lists no sidecar, and from GitHub #912 its DFlash2
-  # drafter too; but for the record, its parts are 0.11.3's file's
-  # (`d3144f02`, which 0.11.3's catalog keeps fetching), byte for byte.
+  # drafter too; its model, MTP head, vision tower and n-gram table are
+  # 0.11.3's file's (`d3144f02`, which 0.11.3's catalog keeps fetching),
+  # byte for byte.
   # Its experts are trellis-coded at 3
   # bits per weight on average, every one in VRAM on a 24 GB card at a
   # context of 1,048,576 by the plan (GitHub #862), part of them in host RAM
