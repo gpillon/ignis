@@ -120,6 +120,7 @@ exempt   bf16_gdn_gating_proj_gemm_mma_kernel       # #488: the GDN gating proje
 exempt   output_kernel                              # #488: the GDN chunked delta rule, output
 exempt   prepare_wy_wu_kernel                       # #488: the GDN chunked delta rule, WY/WU preparation
 exempt   state_passing_kernel                       # #488: the GDN chunked delta rule, state passing
+exempt   fp8_mma_kernel                             # #488: the FP8 linear's portable MMA route (Qwen4-35B-A3B's dense matrices in a prompt chunk), BF16 MMA
 
 # The vendored small-T attention over hq-e8-2b, which the target's GQA layers
 # run in their decode and verify rounds on 8.x and the 27B's MTP head runs too
@@ -129,12 +130,13 @@ exempt   gqa_attention_small_t_tc_partial_bf16_kernel   # #642: the target's hq 
 # Qwen4-35B-A3B's trellis expert GEMMs (Flash-Next's too, one name for both sets), which
 # run on every card since its trellis file loads there (#862): HMMA with an f32
 # accumulator, left as they are and reported, as the owner opened the model to
-# these cards before a run on one measured it.
-exempt   experts_decode_kernel                      # #862: a decode round's experts, HMMA f16 x f16 + f32
-exempt   prepared_gate_up_kernel                    # #862: a prompt's gate and up projections on the prepared route (#837), HMMA f16 x f16 + f32
-exempt   prepared_down_kernel                       # #862: a prompt's down projection on the prepared route (#837), HMMA f16 x f16 + f32
-exempt   prefill_gate_up_kernel                     # #862: a prompt's gate and up projections on the column route, HMMA f16 x f16 + f32
-exempt   prefill_down_kernel                        # #862: a prompt's down projection on the column route, HMMA f16 x f16 + f32
+# these cards before a run on one measured it (#884, parked): each leaves the list
+# when #884 converts it.
+exempt   experts_decode_kernel                      # #884: a decode round's experts, HMMA f16 x f16 + f32
+exempt   prepared_gate_up_kernel                    # #884: a prompt's gate and up projections on the prepared route (#837), HMMA f16 x f16 + f32
+exempt   prepared_down_kernel                       # #884: a prompt's down projection on the prepared route (#837), HMMA f16 x f16 + f32
+exempt   prefill_gate_up_kernel                     # #884: a prompt's gate and up projections on the column route, HMMA f16 x f16 + f32
+exempt   prefill_down_kernel                        # #884: a prompt's down projection on the column route, HMMA f16 x f16 + f32
 
 # The negative control: the prompt attention's existing window kernel, whose
 # BF16 form accumulates in f32 (#488 leaves it as it is).

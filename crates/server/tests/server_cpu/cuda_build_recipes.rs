@@ -500,10 +500,11 @@ fn the_full_rate_list_holds_every_kernel_of_the_files_it_names() {
 /// GitHub #862: Qwen4-35B-A3B's trellis file loads on cards older than
 /// Blackwell, so the release's check reports its expert kernels' sm_86 code:
 /// each expert GEMM, the decode round's and the prompt's on both its routes
-/// (HMMA with an f32 accumulator), is an exception #862 decided, and each is
-/// a kernel the expert sources declare, so a renamed one leaves the list.
+/// (HMMA with an f32 accumulator), is an exception parked on #884, which
+/// converts them, and each is a kernel the expert sources declare, so a
+/// renamed one leaves the list.
 #[test]
-fn qwen4_35b_a3bs_expert_kernels_are_exceptions_862_decided() {
+fn qwen4_35b_a3bs_expert_kernels_are_exceptions_parked_on_884() {
     let repo = repo();
     let listed = full_rate_list(&repo);
     let declared: Vec<String> =
@@ -511,7 +512,7 @@ fn qwen4_35b_a3bs_expert_kernels_are_exceptions_862_decided() {
     for name in ["experts_decode_kernel", "prefill_gate_up_kernel", "prefill_down_kernel", "prepared_gate_up_kernel", "prepared_down_kernel"] {
         let line = listed.iter().find(|line| line.name == name).unwrap_or_else(|| panic!("mk/full-rate-kernels.txt does not list {name}"));
         assert_eq!(line.role, "exempt", "{name}");
-        assert!(line.comment.trim_start().starts_with("#862:"), "{name}: {}", line.comment);
+        assert!(line.comment.trim_start().starts_with("#884:"), "{name}: {}", line.comment);
         assert!(declared.iter().any(|kernel| kernel == name), "{name} is no kernel of the expert sources");
     }
 }
