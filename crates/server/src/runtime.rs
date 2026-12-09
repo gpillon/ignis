@@ -1677,6 +1677,24 @@ pub fn qwen27b_load(
     thinking_close: Option<Arc<ignis_core::thinking_budget::ThinkingClose>>,
     kv_disk_location: &ignis_core::ngram_cache::CacheLocation,
 ) -> Result<(ConcreteScheduler, crate::metrics::LoadReservations, EngineShape, Vec<crate::adaptation::AdaptStep>), Qwen27bLoadError> {
+    // A load with no configuration says no speed options (`LoadReservations::speed_options`).
+    let said = crate::config::speed_options::SpeedOptions::default();
+    qwen27b_load_with_speed_options(artifact_path, model_id, eos, shape, thinking_close, kv_disk_location, said)
+}
+
+/// [`qwen27b_load`], its reservations carrying `speed_options`, the speed
+/// options the load said (GitHub #886): the server's load passes the ones
+/// its configuration gives (`load::prepare_model`).
+#[cfg(feature = "cuda")]
+pub(crate) fn qwen27b_load_with_speed_options(
+    artifact_path: &std::path::Path,
+    model_id: String,
+    eos: TokenId,
+    shape: EngineShape,
+    thinking_close: Option<Arc<ignis_core::thinking_budget::ThinkingClose>>,
+    kv_disk_location: &ignis_core::ngram_cache::CacheLocation,
+    speed_options: crate::config::speed_options::SpeedOptions,
+) -> Result<(ConcreteScheduler, crate::metrics::LoadReservations, EngineShape, Vec<crate::adaptation::AdaptStep>), Qwen27bLoadError> {
     use crate::adaptation::{AdaptError, Planned};
     use ignis_artifact::{CudaDevice, Reader, materialize};
     use ignis_runtime::{CudaLeaf, KV_PAGE_TOKENS};
@@ -1939,8 +1957,8 @@ pub fn qwen27b_load(
         // GitHub #815: and the drafter it runs, for `/metrics` to name.
         drafter,
         drafter_file: None,
-        // GitHub #886: said by the load, which has the configuration (`load::load_model`).
-        speed_options: Default::default(),
+        // GitHub #886: the speed options the load said, from its configuration.
+        speed_options,
     };
     Ok((sched, reserved, shape, adapted.steps))
 }
@@ -1983,7 +2001,9 @@ pub fn flash_next_scheduler_with_ngram_cache(
     ngram_cache: ignis_core::ngram_cache::PersistenceOptions,
     kv_disk_location: &ignis_core::ngram_cache::CacheLocation,
 ) -> Result<(ConcreteScheduler, crate::metrics::LoadReservations), String> {
-    flash_next_load(artifact_path, model_id, eos, shape, thinking_close, ngram_cache, kv_disk_location)
+    // A load with no configuration says no speed options (`LoadReservations::speed_options`).
+    let said = crate::config::speed_options::SpeedOptions::default();
+    flash_next_load(artifact_path, model_id, eos, shape, thinking_close, ngram_cache, kv_disk_location, said)
         .map(|(scheduler, reserved, _, _)| (scheduler, reserved))
         .map_err(|e| e.to_string())
 }
@@ -2051,13 +2071,16 @@ impl std::borrow::Borrow<ignis_core::VramPlan> for FlashNextAtContext {
 /// vision (GitHub #557), at the item bound its encoder holds, and at the
 /// context it kept, and what it made of its context (#843, #861, ADR 0063:
 /// a context the profile or the default gave, lowered to pay its share of
-/// the shortfall `vram.context_priority` gives it).
+/// the shortfall `vram.context_priority` gives it). Its reservations carry
+/// `speed_options`, the speed options the load said (GitHub #886).
 #[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn flash_next_load(
     artifact_path: &std::path::Path, model_id: String, eos: TokenId, shape: EngineShape,
     thinking_close: Option<Arc<ignis_core::thinking_budget::ThinkingClose>>,
     ngram_cache: ignis_core::ngram_cache::PersistenceOptions,
     kv_disk_location: &ignis_core::ngram_cache::CacheLocation,
+    speed_options: crate::config::speed_options::SpeedOptions,
 ) -> Result<(ConcreteScheduler, crate::metrics::LoadReservations, EngineShape, crate::adaptation::ExpertContext), FlashNextLoadError> {
     use crate::adaptation::{adapt_experts, ExpertPlanned};
     use ignis_artifact::flash_next::{self, FlashNextGeometry};
@@ -2536,8 +2559,8 @@ pub(crate) fn flash_next_load(
         drafter: backend,
         // GitHub #870: and the file of the drafter it bound, from the identity its pool holds.
         drafter_file: sched.checkpoint_pool().identity().drafter_file,
-        // GitHub #886: said by the load, which has the configuration (`load::load_model`).
-        speed_options: Default::default(),
+        // GitHub #886: the speed options the load said, from its configuration.
+        speed_options,
     };
     Ok((sched, reserved, shape, expert_context))
 }
