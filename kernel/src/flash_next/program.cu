@@ -652,13 +652,13 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
       return fail_joined(where + " expert residency", ignis_residency_last_error());
     }
     // GitHub #855: a recorded round's selection, this layer's, once the step (or the router) wrote it.
-    if (batch.routing_trace &&
+    if (batch.record_routing &&
         cudaMemcpyAsync(fn.routing_trace->ids(layer_index), ids,
                         static_cast<std::size_t>(rows) * moe.top_k * sizeof(int32_t), cudaMemcpyDeviceToHost,
                         stream) != cudaSuccess) {
       return fail_joined(where + " routing trace", cudaGetErrorString(cudaGetLastError()));
     }
-    if (batch.routing_trace && branch == nullptr && l + 1 < g.layers) {
+    if (batch.record_routing && branch == nullptr && l + 1 < g.layers) {
       return fail_joined(where + " routing trace", "the residency step forked no lookahead to record");
     }
     if (branch != nullptr) {
@@ -710,7 +710,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     }
     // GitHub #855: and its lookahead's logits, which the join above orders before this copy; the next
     // layer's lookahead, which rewrites them, forks from this stream after it.
-    if (batch.routing_trace && branch != nullptr &&
+    if (batch.record_routing && branch != nullptr &&
         cudaMemcpyAsync(fn.routing_trace->logits(layer_index), fn.lookahead_logits->p,
                         static_cast<std::size_t>(rows) * moe.experts * sizeof(float), cudaMemcpyDeviceToHost,
                         stream) != cudaSuccess) {
@@ -1858,7 +1858,7 @@ int32_t run_round(ignis_model *model, FlashNextModel &fn, const Context &ctx, ui
   // GitHub #557: a vision load's lanes rotate at their positions plus their rope deltas (0 for a
   // lane that never saw an image), staged with the positions.
   batch.rope_deltas = fn.rope_deltas;
-  batch.routing_trace = record && fn.routing_trace != nullptr;
+  batch.record_routing = record && fn.routing_trace != nullptr;
   // GitHub #814: on a DFlash2 load each lane's position joins its window, as a verify round's committed
   // columns do (dflash2.h): a one-token round leaves no hole in it.
   FeatureTaps taps;

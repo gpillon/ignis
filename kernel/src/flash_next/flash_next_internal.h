@@ -418,7 +418,7 @@ struct Batch {
   // HOST: GitHub #855, whether the call copies each layer's selection and lookahead logits to the
   // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under
   // IGNIS_ROUTING_TRACE; false on every other call.
-  bool routing_trace = false;
+  bool record_routing = false;
   int32_t rows() const { return lanes * tokens; }
 };
 
