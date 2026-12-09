@@ -92,13 +92,57 @@ knock-out at about 120, 60 and 135 us a round at 1, 3 and 8 rows. These are the 
 whole card. The same A/B on the `rtx5090` profile (`make bench-qwen4-compare`, below) ran once and was void (a build
 beside it, 12.7% between a build's starts at one request): its figures are not used here.
 
+**Commands.** The legs ran from `tools/expert-residency-step/` (`leg.sh` with `ARMS="A B C"`; its README gives
+the command and the analysis scripts, `py/summarize.py`, `py/budget.py`, `py/whatif.py`). Each run under the GPU lock
+(`make gpu-run`), the card quiet. One load, arm A (B: without the last line's two flags, `IGNIS_FN_FIXED_SLOTS=0` in
+its environment; C: without them), its config file empty:
+
+```sh
+ignis-server --config empty.yaml --server-bind 127.0.0.1:18854 --server-metrics-bind 127.0.0.1:19854 \
+  --server-ui false --model-idle-unload 0 --model-loop-guard off \
+  --model-id qwen4-35b-a3b --model-artifact <qwen4_35b_a3b_trellis_3p0-v2.ninfer> --profile none \
+  --model-max-context 131072 --model-kv-format hq-e8-2b --model-prefill-chunk 2048 --model-prefill-chunk-solo 2048 \
+  --spec-decode-lanes 4 --spec-backend off --vision-enabled false --ngram-hot-bytes 1G \
+  --server-request-timeout 0 --server-stream-timeout 0 \
+  --vram-budget-bytes 15753940042 --vram-allow-expert-cache-below-floor true
+```
+
+Once `/v1/models` says `serving`: the warm-up, `{"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content":
+"Say hello."}], "max_tokens": 16, "temperature": 0, "stream": false}`; then each pass, `/metrics` read before and
+after, sends its requests at once to `/v1/chat/completions`, request `k` (from 0) with the content of
+`long_reply_<k mod 4 + 1>.txt`, `"max_tokens": 512, "temperature": 0, "stream": true, "stream_options":
+{"include_usage": true}`. The counters: `ignis_expert_residency_stall_seconds_total`,
+`ignis_expert_cache_misses_total`, `ignis_expert_prefetches_issued_total`, `ignis_expert_prefetches_used_total`,
+`ignis_expert_bytes_moved_total`, their decode series, the pass's difference over its tokens.
+
+A traced load: the same server command after `nsys profile --trace=cuda --cuda-graph-trace=node --sample=none
+--cpuctxsw=none --cuda-flush-interval=500 -o capture`, with an environment of the system's variables alone (a capture
+records it), one pass; then:
+
+```sh
+nsys stats -q -r cuda_gpu_trace -f csv --force-export=true -o capture capture.nsys-rep
+ignis-bench step-parts --trace capture_cuda_gpu_trace.csv --tokens <the pass's tokens> --skip 16
+```
+
+`--skip` leaves out the warm-up's rounds. The parts against C, the top-k kernel and the what-if waits come from the
+same CSV, by kernel name and by the rule `step-parts` uses for the wait (`docs/agents/testing/bench.md`, "The expert
+residency's step in its parts").
+
+The device-only A/B on the `rtx5090` profile, one build against itself:
+
+```sh
+make bench-qwen4-compare MODEL=qwen4-35b-a3b ARTIFACT=<qwen4_35b_a3b_trellis_3p0-v2.ninfer> \
+  QWEN4_BASELINE=<ignis-server> QWEN4_CANDIDATE=<ignis-server> \
+  QWEN4_COMPARE_ARGS='--exact-only --drafting off --at-once 3,8 --longest-tokens 0 --baseline-env IGNIS_FN_FIXED_SLOTS=0'
+```
+
 ## Finding
 
 Observed, one request / four at once:
 
 - Offloaded, the step costs 0.98 ms of a 4.34 ms token and 1.07 of 2.38 (first passes; 0.87 and 1.05 over all three
   passes, as the cache settles). Its parts on the round's path add up to 1.01 and 1.15 ms traced, and the nodes with
-  no kernel to about 0.06 and 0.01 more: 3-9% above the measured step, inside the first passes' spread between starts
+  no kernel to about 0.06 and 0.01 more: 3-10% above the measured step, inside the first passes' spread between starts
   (0.12 ms for C at one request) and the traced loads' colder cache at four.
 - **The largest part is the round waiting on the previous layer's prefetch copy: 0.64 and 0.84 ms a token traced,
   0.55 and 0.75 untraced, more than half and about seven tenths of the step.** The demand copy follows, 0.33 and
@@ -157,48 +201,4 @@ Inferred, for the redesign (#860):
 
 ## Follow-ups
 
-- #860 redesigns the step on these numbers and re-runs the commands below after it.
-
-## Reproduce
-
-Each run under the GPU lock (`make gpu-run`), the card quiet. One load, arm A (B: without the last line's two flags,
-`IGNIS_FN_FIXED_SLOTS=0` in its environment; C: without them), its config file empty:
-
-```sh
-ignis-server --config empty.yaml --server-bind 127.0.0.1:18854 --server-metrics-bind 127.0.0.1:19854 \
-  --server-ui false --model-idle-unload 0 --model-loop-guard off \
-  --model-id qwen4-35b-a3b --model-artifact <qwen4_35b_a3b_trellis_3p0-v2.ninfer> --profile none \
-  --model-max-context 131072 --model-kv-format hq-e8-2b --model-prefill-chunk 2048 --model-prefill-chunk-solo 2048 \
-  --spec-decode-lanes 4 --spec-backend off --vision-enabled false --ngram-hot-bytes 1G \
-  --server-request-timeout 0 --server-stream-timeout 0 \
-  --vram-budget-bytes 15753940042 --vram-allow-expert-cache-below-floor true
-```
-
-Once `/v1/models` says `serving`: the warm-up, `{"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content":
-"Say hello."}], "max_tokens": 16, "temperature": 0, "stream": false}`; then each pass, `/metrics` read before and
-after, sends its requests at once to `/v1/chat/completions`, request `k` (from 0) with the content of
-`long_reply_<k mod 4 + 1>.txt`, `"max_tokens": 512, "temperature": 0, "stream": true, "stream_options":
-{"include_usage": true}`. The counters: `ignis_expert_residency_stall_seconds_total`,
-`ignis_expert_cache_misses_total`, `ignis_expert_prefetches_issued_total`, `ignis_expert_prefetches_used_total`,
-`ignis_expert_bytes_moved_total`, their decode series, the pass's difference over its tokens.
-
-A traced load: the same server command after `nsys profile --trace=cuda --cuda-graph-trace=node --sample=none
---cpuctxsw=none --cuda-flush-interval=500 -o capture`, with an environment of the system's variables alone (a capture
-records it), one pass; then:
-
-```sh
-nsys stats -q -r cuda_gpu_trace -f csv --force-export=true -o capture capture.nsys-rep
-ignis-bench step-parts --trace capture_cuda_gpu_trace.csv --tokens <the pass's tokens> --skip 16
-```
-
-`--skip` leaves out the warm-up's rounds. The parts against C, the top-k kernel and the what-if waits come from the
-same CSV, by kernel name and by the rule `step-parts` uses for the wait (`docs/agents/testing/bench.md`, "The expert
-residency's step in its parts").
-
-The device-only A/B on the `rtx5090` profile, one build against itself:
-
-```sh
-make bench-qwen4-compare MODEL=qwen4-35b-a3b ARTIFACT=<qwen4_35b_a3b_trellis_3p0-v2.ninfer> \
-  QWEN4_BASELINE=<ignis-server> QWEN4_CANDIDATE=<ignis-server> \
-  QWEN4_COMPARE_ARGS='--exact-only --drafting off --at-once 3,8 --longest-tokens 0 --baseline-env IGNIS_FN_FIXED_SLOTS=0'
-```
+- #860 redesigns the step on these numbers and re-runs the commands above after it.
