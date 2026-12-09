@@ -194,7 +194,11 @@ impl PlanLines {
     /// The expert cache [`plan_vram`] leaves at `budget_bytes` beside these
     /// lines, the KV pool named at their size, and `experts`' residency (the
     /// prefill staging ring and the tables on the offloaded branch, every
-    /// projection on the resident one).
+    /// projection on the resident one). The cache is the plan's before the
+    /// ring settles: a served load gives it what a ring outside the fixed
+    /// part gives back (`settle_staging_ring`, GitHub #858), so where the
+    /// split fixes experts the replayed cache is short by that much (the
+    /// #855 finding's Limits).
     pub fn expert_cache_bytes(&self, budget_bytes: u64, experts: ExpertResidency) -> Result<u64, VramPlanError> {
         Ok(self.logged_plan(budget_bytes, experts)?.expert_cache_bytes)
     }
