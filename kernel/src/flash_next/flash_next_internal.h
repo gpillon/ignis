@@ -415,6 +415,10 @@ struct Batch {
   // (fn_linear's `fp8_activations`): a Qwen4-35B-A3B prompt chunk's of the trunk under the load's
   // prefill_dense_activations; false on every other call (a round, a verify pass, the MTP head's).
   bool fp8_activations = false;
+  // HOST: GitHub #855, whether the call copies each layer's selection and lookahead logits to the
+  // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under
+  // IGNIS_ROUTING_TRACE; false on every other call.
+  bool record_routing = false;
   int32_t rows() const { return lanes * tokens; }
 };
 

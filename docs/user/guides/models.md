@@ -70,15 +70,18 @@ another, and `ignis-server model download <id>` fetches it like any entry.
 
 Each entry states the smallest **card class** it loads on
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md)): 32 GB,
-the RTX 5090's class, 16 GB or, for `qwen3.8-27b-12g` and
-`qwen3.8-27b-abliterated-12g`, 12 GB
+the RTX 5090's class, 16 GB, or, for
+`qwen3.8-27b-12g`, `qwen3.8-27b-abliterated-12g` and from 0.12.0
+`qwen4-35b-a3b-trellis-3bpw` (checked on an sm_86 card, correctness only,
+not yet verified on a card below 24 GB), 12 GB
 for a built-in text or image model, none for the speech models and the
 diarizer;
 [Where each model loads](../reference/models.md#where-each-model-loads) gives
 each entry on every card, by its class and generation.
 On a card of a smaller class (16 or 24 GB, and the 12 GB class,
 below 14 GiB, where every built-in entry but the two `-12g` entries is above
-it),
+it; from 0.12.0 every card of these classes loads the Qwen4-35B-A3B trellis
+file),
 the server refuses an entry above it before unloading or fetching
 anything: a switch to it and a request naming it are answered
 `409 model_above_card_class`, naming both classes (`422` on `/v1/decide`, as
@@ -121,7 +124,9 @@ RTX 3090 or RTX 4090, `qwen3.8-27b`, `qwen3.8-27b-abliterated` and
 `swift-1.5-27b` are served by their 16 GB entries through their aliases (on a
 12 GB RTX 30 or 40 card, `qwen3.8-27b` and
 `qwen3.8-27b-abliterated` by their 12 GB entries, which state no generation
-either), and an entry no alias serves is refused as for the class, with
+either), from 0.12.0 `qwen4-35b-a3b` loads its trellis file, which states
+none (checked on an sm_86 card, correctness only), and an entry no alias serves is
+refused as for the class, with
 `409 model_above_gpu_generation`: a switch to it, a request naming it, a start
 with no artifact that would load it and its `model download`. The message
 names what the entry needs and the card: its name, compute capability and
@@ -153,7 +158,7 @@ no card read, every entry is available.
 ```
 ignis-server model download                          # the configured --model-id (qwen3.8-27b by default)
 ignis-server model download qwen3.8-flash-next       # one or more ids
-ignis-server model download qwen4-35b-a3b            # one .ignis file, no sidecar: the NVFP4 file, 34 GB, on a 32 GB Blackwell card or with no card read
+ignis-server model download qwen4-35b-a3b            # one .ignis file, no sidecar: the NVFP4 file, 34 GB, on a Blackwell card of 32 GB or more or with no card read, the trellis file, 27 GB, on the others
 ignis-server model download --all                    # every entry (refused when the card cannot load one)
 ignis-server model download qwen3.8-27b --out /mnt/usb   # somewhere other than --download-path
 ```
@@ -400,7 +405,7 @@ whole entry when it is not there
 ```
 ignis-server                                      # asks first: the size, the source, the destination
 ignis-server --model-id qwen3.8-flash-next        # the same, for another catalog entry
-ignis-server --model-id qwen4-35b-a3b             # finds or fetches the card's default file: qwen4_35b_a3b_nvfp4.ignis
+ignis-server --model-id qwen4-35b-a3b             # finds or fetches the card's default file: qwen4_35b_a3b_nvfp4.ignis on a Blackwell card of 32 GB or more, qwen4_35b_a3b.ignis on the others
 ignis-server --model-id qwen4-35b-a3b-trellis-3bpw   # finds or fetches qwen4_35b_a3b.ignis, the trellis file
 ignis-server --download-enabled false             # never fetches: the placeholder template and the CPU mock
 ignis-server --download-path /weights

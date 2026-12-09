@@ -1146,6 +1146,15 @@ target_include_directories(ignis_kernel_flash_next_bind_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_bind_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_bind_test COMMAND ignis_kernel_flash_next_bind_test)
+# GitHub #855: the decode rounds' routing recorder of IGNIS_ROUTING_TRACE
+# (kernel/src/flash_next/routing_trace.h) writes the committed file the format's
+# text gives, which crates/core's reader is held to as well. Host-only.
+add_executable(ignis_kernel_flash_next_routing_trace_test test_flash_next_routing_trace.cpp)
+target_include_directories(ignis_kernel_flash_next_routing_trace_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_compile_definitions(ignis_kernel_flash_next_routing_trace_test PRIVATE
+  IGNIS_ROUTING_TRACE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/routing_trace/v1.rtr")
+add_test(NAME ignis_kernel_flash_next_routing_trace_test COMMAND ignis_kernel_flash_next_routing_trace_test)
 # fn_linear (kernel/src/flash_next/linear.cu): the BF16 route against fp64 at the
 # program's shapes, both routes, and the FP8 routing. GPU.
 add_executable(ignis_kernel_flash_next_linear_test test_flash_next_linear.cu)
@@ -1346,6 +1355,13 @@ foreach(name IN ITEMS device_only pinned routed)
   target_link_libraries(ignis_kernel_residency_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
   add_test(NAME ignis_kernel_residency_${name}_qwen4_test COMMAND ignis_kernel_residency_${name}_qwen4_test)
 endforeach()
+# GitHub #860: OURS -- a split step's lookahead joined in two (the next step's resolve waits for the
+# prefetch placement and runs beside the prefetch copy; its demand copy and the expert op after it
+# wait for that copy: a captured graph's edges, and eager bytes under slow copies), and the
+# lookahead's ranking from logits (NaN last, -0 and +0 tied). GPU (ADR 0006: no SKIP_RETURN_CODE).
+add_executable(ignis_kernel_residency_join_test test_residency_join.cu)
+target_link_libraries(ignis_kernel_residency_join_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_residency_join_test COMMAND ignis_kernel_residency_join_test)
 # GitHub #856: OURS -- a device-only residency's fixed slot table (ignis_residency_slots_fixed), read
 # with no step: the router's own selection and the expert op on the admission's table against the
 # step they replace, on the same routing, bit for bit (ids, weights, the slots read, the

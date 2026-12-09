@@ -208,6 +208,13 @@ pub struct Room {
     pub budget_bytes: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub adapted: String,
+    /// GitHub #863: what the load pins in host RAM, from its
+    /// `ignis.runtime.flash_next_host_plan` event (`planned_bytes`), and of
+    /// it the expert pool's; `None` where it wrote none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pinned_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_pool_bytes: Option<u64>,
 }
 
 impl Start {
@@ -718,10 +725,14 @@ fn ngram_rows(dir: &Path) -> Option<NgramRows> {
 }
 
 /// GitHub #850: the room the load planned, from its last
-/// `ignis.runtime.flash_next_plan` event; `None` where it wrote none.
+/// `ignis.runtime.flash_next_plan` event; `None` where it wrote none. GitHub
+/// #863: with what its last `ignis.runtime.flash_next_host_plan` event pins.
 fn room(dir: &Path) -> Option<Room> {
     let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
-    let plan = crate::qwen4::events(&log).into_iter().rev().find(|e| e.0 == "ignis.runtime.flash_next_plan")?.1;
+    let events = crate::qwen4::events(&log);
+    let last = |name: &str| events.iter().rev().find(|e| e.0 == name).map(|e| &e.1);
+    let plan = last("ignis.runtime.flash_next_plan")?;
+    let host = last("ignis.runtime.flash_next_host_plan");
     let bytes = |key: &str| plan[key].as_u64();
     Some(Room {
         kv_pool_tokens: bytes("kv_pool_tokens")?,
@@ -729,6 +740,8 @@ fn room(dir: &Path) -> Option<Room> {
         expert_cache_bytes: bytes("expert_cache_bytes")?,
         budget_bytes: bytes("budget_bytes")?,
         adapted: plan["adapted"].as_str().unwrap_or("").to_string(),
+        host_pinned_bytes: host.and_then(|host| host["planned_bytes"].as_u64()),
+        expert_pool_bytes: host.and_then(|host| host["expert_pool_bytes"].as_u64()),
     })
 }
 
@@ -1103,6 +1116,34 @@ mod tests {
         for refused in ["dflash2:rows=x", "off:rows=4", "mtp:window=3", "eagle", "off:drafts=2", "mtp:drafts=0", "mtp:drafts=3:drafts=4", "mtp:drafts=3:", "mtp:drafts=3,rows=8"] {
             assert!(Arm::parse(refused).is_err(), "{refused}");
         }
+    }
+
+    /// GitHub #854: a build's own `IGNIS_` variables reach its timed starts,
+    /// beside the server's clock, and its start under the profiler, alone;
+    /// another build's do not.
+    #[test]
+    fn a_builds_own_variables_reach_both_its_starts() {
+        let launcher = || {
+            crate::expert_cache::ServerLauncher::of_model(
+                "qwen4-35b-a3b",
+                PathBuf::from("ignis-server.exe"),
+                PathBuf::from("q.ninfer"),
+                PathBuf::from("config.yaml"),
+                18811,
+                19811,
+                Vec::new(),
+                std::time::Duration::from_secs(1),
+            )
+        };
+        let fixed = vec![("IGNIS_FN_FIXED_SLOTS".to_string(), "0".to_string())];
+        let servers = IgnisServers::new(vec![launcher(), launcher()], None).with_env(vec![fixed.clone(), Vec::new()]);
+        let clock = ("IGNIS_ROUND_TIMING".to_string(), "1".to_string());
+        assert_eq!(servers.timed_env(0), vec![clock.clone(), fixed[0].clone()]);
+        assert_eq!(servers.profiled_env(0), fixed);
+        assert_eq!(servers.timed_env(1), vec![clock]);
+        assert!(servers.profiled_env(1).is_empty());
+        // A run that names no variable gives every build none of its own.
+        assert!(IgnisServers::new(vec![launcher()], None).profiled_env(0).is_empty());
     }
 
     #[test]

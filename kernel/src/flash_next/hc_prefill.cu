@@ -29,6 +29,7 @@
 
 #include "../fp8_linear_internal.cuh"
 #include "../moe_common.cuh"
+#include "../process_environment.h"
 
 #include <atomic>
 
@@ -257,6 +258,8 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
 constexpr int kMaxDevices = 64;
 // Per device: 0 not prepared, 1 the image is here, 2 it is not.
 std::atomic<int> g_state[kMaxDevices];
+// GitHub #862: whether the last load took the sm_120a set's routes (IGNIS_SM120A_ROUTES).
+std::atomic<bool> g_routes{true};
 
 template <class K> cudaError_t set_attributes(K kernel, int smem) {
   cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -269,6 +272,15 @@ template <class K> cudaError_t set_attributes(K kernel, int smem) {
 }  // namespace
 
 bool prepare() {
+  // GitHub #862: read at each load, where ignis_moe_prepare refused any value but `0` or `1` first.
+  bool routes = true;
+  try {
+    routes = ignis::sm120a_routes();
+  } catch (const std::invalid_argument &) {
+    routes = false;
+  }
+  g_routes.store(routes);
+  if (!routes) return false;
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
     (void)cudaGetLastError();
@@ -289,7 +301,8 @@ bool prepare() {
 
 bool here() {
   int device = 0;
-  return cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < kMaxDevices && g_state[device].load() == 1;
+  return g_routes.load() && cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < kMaxDevices &&
+         g_state[device].load() == 1;
 }
 
 void launch_down(const __nv_bfloat16 *normed, int32_t rows, int32_t rank, int32_t width, const uint8_t *codes,

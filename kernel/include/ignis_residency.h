@@ -70,9 +70,10 @@
  * model (no process-wide state; phase 2's model switch is a reload). A step allocates nothing,
  * never synchronizes the host and is capturable in a CUDA graph: the resolve kernels and the
  * demand copy run on the caller's stream; prefetch copies run on a stream residency owns,
- * forked from the caller's stream after the demand copy and joined back at the start of the
- * next step (a split step forks after its demand resolve and runs its prefetch resolve there
- * too; its prefetch copy still waits for the demand copy). A step with a lookahead therefore
+ * forked from the caller's stream after the demand copy and joined back by the next step, after
+ * its resolve and before its own copies (a split step forks after its demand resolve and runs its
+ * prefetch resolve there too, which the next step's resolve waits for; its prefetch copy still
+ * waits for the demand copy). A step with a lookahead therefore
  * leaves a fork open until the next step, so call `ignis_residency_join` on the stream (a)
  * before beginning a capture, (b) before ending a capture that stops after such a step, and (c)
  * before launching a captured graph after eager steps. A full forward needs none of it: its last layer has no lookahead and joins the one
@@ -161,8 +162,9 @@ struct ignis_residency_desc {
   uint64_t prefetch_budget_per_row_bytes; /* added per further row of a decode step's lookahead
                                            * (a lane, or a verify round's column); the sum
                                            * saturates to no budget (GitHub #306) */
-  uint64_t staging_half_bytes;  /* one half of the prefill staging ring (>= the heaviest layer;
-                                 * a multiple of 16); a device-only desc may name 0 */
+  uint64_t staging_half_bytes;  /* one half of the prefill staging ring (>= the heaviest layer's
+                                 * projections outside the pinned hot set, GitHub #858; a
+                                 * multiple of 16); a device-only desc may name 0 */
   uint64_t host_pool_bytes;     /* the pinned expert pool; 0: device-only (above) */
   uint32_t copy_blocks;         /* the copy kernel's grid; 0 = 16 */
   uint32_t report;              /* 1: keep each step's outcome for ignis_residency_last_report */
@@ -266,8 +268,8 @@ int32_t ignis_residency_admit_finish(struct ignis_residency *r);
  * next layer's router applied to this layer's MoE input, device fp32 `[tokens][experts]` (the
  * `logits` scratch of ignis_moe_router), or NULL for none (the last layer, or no prefetch):
  * residency ranks each row's top `lookahead_width` experts itself (`prefill_lookahead_width` in
- * a prefill step; its width throughout below), as the router ranks (logits rounded to BF16,
- * ties to the lower id). A step whose width is 0 has no lookahead. `phase` is
+ * a prefill step; its width throughout below), as the router ranks (logits rounded to BF16, a NaN
+ * as -inf, ties to the lower id). A step whose width is 0 has no lookahead. `phase` is
  * IGNIS_RESIDENCY_DECODE or _PREFILL. A prefill step while the ring is lent (after ignis_residency_lend,
  * before its ignis_residency_hand_back) would stage over lent slots: it is refused and changes nothing,
  * as the policy model refuses it. The check runs when the step is called, so it does not hold for a
@@ -320,9 +322,11 @@ int32_t ignis_residency_step_demand_routed(struct ignis_residency *r, uint32_t l
                                            uint32_t tokens, void *stream, void **lookahead_stream);
 
 /* Joins the prefetch copies of the last step into `stream` (see the capture rules above).
- * Steps do it themselves at their start. After a capture that failed with a fork open, the
- * wait on its dead event fails once; the fork is forgotten either way (its copies never ran),
- * so the next step runs normally. */
+ * Steps do it themselves, after their resolve (GitHub #860). After a capture that failed with a fork
+ * open, the caller calls it before the next step: the wait on the dead capture's event fails once
+ * and the fork is forgotten either way (its copies never ran), so the steps after it run normally.
+ * A step called first may fail on that event after enqueuing its resolve, which has already
+ * written the tables: it returns -1 with slots naming bytes no copy wrote. */
 int32_t ignis_residency_join(struct ignis_residency *r, void *stream);
 
 /* What residency counted since creation, 1:1 with crates/core's ResidencyCounters; `[class]

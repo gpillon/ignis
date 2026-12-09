@@ -51,7 +51,7 @@ Each built-in model on each card ignis runs on, as the server decides it from th
 | `swift-1.5-27b-16g` | loads | loads | loads | refused (class) | loads | refused (class) | loads | loads | refused (class) |
 | `qwen3.8-27b-12g` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 | `qwen3.8-27b-abliterated-12g` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
-| `qwen4-35b-a3b-trellis-3bpw` | loads | loads | refused (class) | refused (class) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) |
+| `qwen4-35b-a3b-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 | `qwen4-35b-a3b-nvfp4` | loads | loads | refused (class) | refused (class) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) |
 
 The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen3-asr-0.6b`, `nemotron-3-diarization`) run on the CPU, beside whichever model the card holds, on every card.

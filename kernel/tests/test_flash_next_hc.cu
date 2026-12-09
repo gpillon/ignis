@@ -45,11 +45,16 @@
 // at 9 to 2,048 rows, every kind of call, bit for bit, eager and from its
 // captured graph, with its launch counts (prefill_case); mix_case's 1027 and
 // 1100 rows hold the route against the reference.
+// GitHub #862: under IGNIS_SM120A_ROUTES=0 the load's prepares take neither the
+// prefill route's products (hc_prefill::here() false) nor the MoE decode
+// clusters (a cluster size of 0), as a card without the sm_120a image; unset
+// again, both are the card's own (routes_switch, run last).
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
+#include "flash_next/hc_prefill.h"
 
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
@@ -66,6 +71,16 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -984,6 +999,44 @@ void prefill_case(const ignis::flash_next::HcWeights &dw, const char *format, in
   cudaFree(d_inj);
 }
 
+// Sets (or, with null, removes) a variable in the operating system's environment, where the leaf's
+// measurement switches are read (process_environment.h).
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+// GitHub #862: the load's prepares (ignis_moe_prepare, then fn_hc_prepare, as program.cu runs them)
+// under IGNIS_SM120A_ROUTES=0 take none of the sm_120a set's routes this test can see -- the mix's
+// prefill products, the MoE decode clusters and the staged decode kernel's grid -- and, the
+// variable removed, the card's own again. On a card without the sm_120a image the staged grid is 0
+// either way.
+void routes_switch() {
+  const bool products = ignis::flash_next::hc_prefill::here();
+  const int32_t clusters = ignis_moe_decode_cluster_size(&kGeometry);
+  const int32_t staged = ignis_moe_decode_staged_grid(&kGeometry);
+  set_environment("IGNIS_SM120A_ROUTES", "0");
+  check(ignis_moe_prepare(&kGeometry) == 0, std::string("IGNIS_SM120A_ROUTES=0: the MoE prepare runs: ") +
+                                                ignis_moe_last_error());
+  ignis::flash_next::fn_hc_prepare();
+  check(!ignis::flash_next::hc_prefill::here(), "IGNIS_SM120A_ROUTES=0: the mix's prefill products are not taken");
+  check(ignis_moe_decode_cluster_size(&kGeometry) == 0, "IGNIS_SM120A_ROUTES=0: no MoE decode cluster");
+  check(ignis_moe_decode_staged_grid(&kGeometry) == 0, "IGNIS_SM120A_ROUTES=0: no staged MoE decode grid");
+  set_environment("IGNIS_SM120A_ROUTES", nullptr);
+  check(ignis_moe_prepare(&kGeometry) == 0, std::string("unset: the MoE prepare runs: ") + ignis_moe_last_error());
+  ignis::flash_next::fn_hc_prepare();
+  check(ignis::flash_next::hc_prefill::here() == products, "unset: the mix's prefill products are the card's own");
+  check(ignis_moe_decode_cluster_size(&kGeometry) == clusters, "unset: the MoE decode clusters are the card's own");
+  check(ignis_moe_decode_staged_grid(&kGeometry) == staged, "unset: the staged MoE decode grid is the card's own");
+}
+
 }  // namespace
 
 int main() {
@@ -1166,6 +1219,8 @@ int main() {
     cudaFree(d_out);
     cudaFree(d_inj);
   }
+
+  routes_switch();
 
   if (g_failed != 0) {
     std::fprintf(stderr, "flash-next hyper-connection test: %d check(s) failed\n", g_failed);

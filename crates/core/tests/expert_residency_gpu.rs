@@ -19,7 +19,12 @@
 //!   keys against `ResidencyModel::pin`.
 //! - The committed recorded trace (`kernel/tests/fixtures/residency/trace_v1.txt`)
 //!   replayed with its favourite experts pinned, step for step against
-//!   `ResidencyModel::pin` (acceptance 4 on a recorded trace, with pins).
+//!   `ResidencyModel::pin` (acceptance 4 on a recorded trace, with pins);
+//!   and again with the cache split into a fixed part and an LRU by the
+//!   LRU's bytes, as a load splits it (GitHub #857). Both stage through a
+//!   ring of two layers of the projections outside the fixed part, as a
+//!   load sizes it (GitHub #858). And split so again with its records NVFP4
+//!   ones, their slot tag and two classes (GitHub #864).
 //! - Rebalancing at production sizes: Flash-Next's geometry at its record
 //!   sizes over 256, classes of thousands of slots and more than 1024
 //!   extents, at the shipped period, ratio and floor, step for step against
@@ -42,9 +47,10 @@ use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
 use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
-    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule, LendingCounters, Phase, PolicyConfig,
-    PrefetchBudget, ProjectionId, Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome,
-    default_prefetch_budget, min_slots_per_class, residency_table_bytes,
+    Admission, ExpertCatalog, ExpertSplit, ExpertTraffic, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule,
+    LendingCounters, Phase, PinnedExperts, PolicyConfig, PrefetchBudget, ProjectionId, Projection, Rebalance, ResidencyMirror,
+    ResidencyModel, StepError, StepOutcome, default_prefetch_budget, fixed_part, min_slots_per_class,
+    residency_table_bytes, staging_ring_bytes_outside,
 };
 
 const TOP_K: usize = 10;
@@ -478,9 +484,127 @@ fn assert_counters_equal(gpu: &DeviceResidency, model: &ResidencyModel, at: &str
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_recorded_trace_replays_pinned_as_in_the_policy_model() {
-    if let Some((steps, pinned_hits)) = replay_recorded_trace_pinned() {
-        println!("{steps} recorded steps with pinned keys equal on the device and in the policy model ({pinned_hits} pinned hits)");
+    if let Some((steps, pinned_hits, staged)) = replay_recorded_trace_pinned(read_recorded_trace(), hand_pinned) {
+        println!(
+            "{steps} recorded steps with pinned keys equal on the device and in the policy model ({pinned_hits} pinned hits, {staged} staged)"
+        );
     }
+}
+
+/// GitHub #857 (spec #853): the same recorded trace with the expert cache
+/// split into a fixed part and an LRU as a load splits it by the LRU's bytes
+/// ([`fixed_part`]): half the pools for the LRU, the trace's own selections
+/// its calibration order, each class keeping half its slots. The device and
+/// the policy model count the same hits, misses and evictions, and admit
+/// the same projections to the staging ring, prompt chunks and lookahead
+/// alike, the ring two layers of the projections outside the fixed part
+/// (GitHub #858).
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn the_recorded_trace_replays_its_fixed_part_and_lru_as_in_the_policy_model() {
+    if let Some((steps, pinned_hits, staged)) = replay_recorded_trace_pinned(read_recorded_trace(), lru_split) {
+        println!(
+            "{steps} recorded steps with a fixed part and an LRU equal on the device and in the policy model ({pinned_hits} fixed hits, {staged} staged)"
+        );
+    }
+}
+
+/// GitHub #864 (spec #853): the same split with the trace's records NVFP4
+/// ones ([`as_nvfp4`]): every gate/up record in class slot 0 and every down
+/// one in slot 4, at half its bytes as Qwen4-35B-A3B's are, each with the
+/// NVFP4 slot tag. The device and the policy model count the same hits,
+/// misses and evictions and stage the same projections: an NVFP4 load
+/// offloads through the trellis one's residency.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn the_recorded_trace_replays_nvfp4_records_split_as_in_the_policy_model() {
+    let trellis = read_recorded_trace();
+    let keep = smallest_class_slots(&trellis);
+    if let Some((steps, pinned_hits, staged)) = replay_recorded_trace_pinned(as_nvfp4(trellis), |trace| lru_split_keeping(trace, keep)) {
+        println!(
+            "{steps} recorded steps of NVFP4 records with a fixed part and an LRU equal on the device and in the policy model ({pinned_hits} fixed hits, {staged} staged)"
+        );
+    }
+}
+
+/// `trace` with its records NVFP4 ones: gate/up's 8,192 bytes and down's
+/// 4,096 (Qwen4-35B-A3B's two to one, the trace's own scale, so its
+/// prefetch budget still admits some), in NVFP4's two classes, each holding
+/// the slots the trace's four trellis classes of its projection held.
+fn as_nvfp4(trace: RecordedTrace) -> RecordedTrace {
+    use ignis_artifact::flash_next::ExpertFormat;
+    let [gate_up, down] = KClass::NVFP4;
+    let mut record_bytes = [4096u64; KClass::COUNT];
+    let mut capacity = [0u32; KClass::COUNT];
+    for (class, bytes) in [(gate_up, 8_192), (down, 4_096)] {
+        record_bytes[class.index()] = bytes;
+    }
+    for (c, trellis) in KClass::ALL.iter().enumerate() {
+        capacity[KClass::of(trellis.projection, ExpertFormat::Nvfp4).index()] += trace.capacity[c];
+    }
+    let (layers, experts) = (trace.catalog.layers(), trace.catalog.experts());
+    let formats = vec![(ExpertFormat::Nvfp4, ExpertFormat::Nvfp4); usize::from(layers) * usize::from(experts)];
+    let catalog = ExpertCatalog::with_formats(layers, experts, formats, record_bytes).expect("the NVFP4 catalog");
+    assert_eq!(catalog.class_set(), ignis_core::residency::ClassSet::Nvfp4);
+    assert!(capacity[gate_up.index()] < u32::from(layers) * u32::from(experts), "the trace offloads");
+    RecordedTrace { catalog, record_bytes, capacity, ..trace }
+}
+
+/// The trace's favourite experts pinned by hand: experts 0-2 of every layer
+/// whole (the trace routes the low experts most, a quarter of the ids two
+/// times in three), as long as each class keeps at least half its slots for
+/// the LRU.
+fn hand_pinned(trace: &RecordedTrace) -> Vec<ProjectionId> {
+    let catalog = &trace.catalog;
+    let mut pinned: Vec<ProjectionId> = Vec::new();
+    let mut taken = [0u32; 8];
+    for expert in 0..3u16 {
+        for layer in 0..catalog.layers() {
+            let both = Projection::ALL.map(|p| ProjectionId::new(layer, expert, p));
+            let mut after = taken;
+            for id in both {
+                after[catalog.class_of(id).index()] += 1;
+            }
+            if (0..8).all(|c| after[c] <= trace.capacity[c] / 2) {
+                taken = after;
+                pinned.extend(both);
+            }
+        }
+    }
+    pinned
+}
+
+/// The fixed part a load keeps with half the pools' bytes asked for its LRU
+/// ([`fixed_part`], `ExpertSplit::Lru`), the trace's selections as the
+/// calibration traffic, each class keeping the smallest class's slots: the
+/// policy model refuses the same 3 steps of 163 as with nothing pinned (half
+/// those slots left the smallest class 4 and 35 steps refused).
+fn lru_split(trace: &RecordedTrace) -> Vec<ProjectionId> {
+    lru_split_keeping(trace, smallest_class_slots(trace))
+}
+
+/// The slots of `trace`'s smallest class that has any. [`as_nvfp4`]'s trace
+/// splits keeping the trellis trace's (8): its own smallest, down's 120,
+/// would leave down no slot to fix.
+fn smallest_class_slots(trace: &RecordedTrace) -> u32 {
+    trace.capacity.iter().copied().filter(|&n| n > 0).min().expect("a class with slots")
+}
+
+/// The fixed part of [`lru_split`], each class keeping `keep` slots.
+fn lru_split_keeping(trace: &RecordedTrace, keep: u32) -> Vec<ProjectionId> {
+    let catalog = &trace.catalog;
+    let mut counts = vec![0u64; usize::from(catalog.layers()) * usize::from(catalog.experts())];
+    for s in &trace.steps {
+        for &e in s.ids.iter().filter(|&&e| e >= 0) {
+            counts[usize::from(s.layer) * usize::from(catalog.experts()) + e as usize] += 1;
+        }
+    }
+    let traffic = ExpertTraffic::new(catalog, counts).expect("the trace's traffic");
+    let pooled: u64 = (0..KClass::COUNT).map(|c| u64::from(trace.capacity[c]) * catalog.slot_bytes_at(c)).sum();
+    let fixed = fixed_part(catalog, &traffic, trace.capacity, keep, ExpertSplit::Lru(pooled / 2)).expect("never refused");
+    let lru: u64 = (0..KClass::COUNT).map(|c| u64::from(fixed.lru_capacity(trace.capacity)[c]) * catalog.slot_bytes_at(c)).sum();
+    assert!(lru >= pooled / 2, "the LRU keeps at least its bytes: {lru} of {pooled}");
+    fixed.projections
 }
 
 /// One `step` record of the fixture: its selection and its lookahead rows
@@ -555,8 +679,10 @@ fn read_recorded_trace() -> RecordedTrace {
 }
 
 /// The recorded trace through the device and the policy model with a pinned
-/// hot set: the steps run and the pinned keys they hit, or `None` on a skip.
-fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
+/// hot set, staging through the ring a load reserves beside it (GitHub #858):
+/// the steps run, the pinned keys they hit and the projections they staged,
+/// or `None` on a skip.
+fn replay_recorded_trace_pinned(trace: RecordedTrace, fix: impl FnOnce(&RecordedTrace) -> Vec<ProjectionId>) -> Option<(usize, usize, usize)> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {
@@ -564,28 +690,14 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
             return None;
         }
     };
-    let trace = read_recorded_trace();
     let catalog = &trace.catalog;
     let experts = catalog.experts();
-    // The trace routes the low experts most (a quarter of the ids two times
-    // in three): pin experts 0-2 of every layer whole, as long as each class
-    // keeps at least half its slots for the LRU.
-    let mut pinned: Vec<ProjectionId> = Vec::new();
-    let mut taken = [0u32; 8];
-    for expert in 0..3u16 {
-        for layer in 0..catalog.layers() {
-            let both = Projection::ALL.map(|p| ProjectionId::new(layer, expert, p));
-            let mut after = taken;
-            for id in both {
-                after[catalog.class_of(id).index()] += 1;
-            }
-            if (0..8).all(|c| after[c] <= trace.capacity[c] / 2) {
-                taken = after;
-                pinned.extend(both);
-            }
-        }
-    }
+    let pinned = fix(&trace);
     assert!(pinned.len() >= 8, "a pinned set to test: {pinned:?}");
+    let mut taken = [0u32; 8];
+    for &id in &pinned {
+        taken[catalog.class_of(id).index()] += 1;
+    }
     // A load pins out of the pools' slots: the LRU keeps the rest.
     let lru: [u32; 8] = std::array::from_fn(|c| trace.capacity[c] - taken[c]);
     let mut model = ResidencyModel::new(
@@ -600,7 +712,13 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
     assert_eq!(model.pin(&pinned), pinned.len());
     assert_eq!(model.pinned_counts(), taken);
     let (k2, offsets, pool_bytes) = device::packed_layout_without(catalog, |id| pinned.contains(&id));
+    // GitHub #858: half the ring two layers of the projections outside the
+    // pinned set make, as a load sizes it; the device refuses less, and traps
+    // on a stage past it.
+    let fixed = PinnedExperts { projections: pinned.clone(), per_class: taken, bytes: pinned.iter().map(|&id| catalog.bytes(id)).sum() };
+    let half = staging_ring_bytes_outside(catalog, &fixed) / 2;
     let heaviest = (0..catalog.layers()).map(|l| catalog.layer_bytes(l)).max().unwrap();
+    assert!(half < heaviest, "the pinned set takes part of the heaviest layer: {half} of {heaviest}");
     let max_rows = trace.steps.iter().map(|s| s.tokens.max(s.rows)).max().unwrap();
     let (one_row, per_row) = device::budget_words(trace.budget);
     let desc = ResidencyDesc {
@@ -614,7 +732,7 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
         top_k: TOP_K as u32,
         prefetch_budget_one_row_bytes: one_row,
         prefetch_budget_per_row_bytes: per_row,
-        staging_half_bytes: heaviest,
+        staging_half_bytes: half,
         host_pool_bytes: pool_bytes,
         copy_blocks: 4,
         report: 1,
@@ -647,7 +765,7 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
     let widest_ranking = trace.steps.iter().map(|s| s.rows * s.stride).max().unwrap();
     let ids_buf = dev.allocate((max_rows * TOP_K * 4) as u64).expect("ids");
     let look_buf = dev.allocate((widest_ranking.max(1) * 4) as u64).expect("lookahead");
-    let mut pinned_hits = 0;
+    let (mut pinned_hits, mut staged) = (0, 0);
     for (i, s) in trace.steps.iter().enumerate() {
         dev.copy_h2d(&ids_buf, 0, as_bytes(&s.ids)).expect("ids upload");
         if s.rows > 0 {
@@ -686,12 +804,17 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
         let lane_refs: Vec<&[u16]> = lanes.iter().map(Vec::as_slice).collect();
         let step = if s.prefill { LayerStep::prefill(s.layer, &selected) } else { LayerStep::decode(s.layer, &selected) };
         let at = format!("recorded step {i} (layer {})", s.layer);
-        pinned_hits += assert_step_equal(&report, model.step(&step.lookahead(&lane_refs)), &pinned, &at);
+        let outcome = model.step(&step.lookahead(&lane_refs));
+        if let Ok(o) = &outcome {
+            staged += o.misses.iter().chain(&o.prefetches).filter(|&&(_, a)| a == Admission::Staging).count();
+        }
+        pinned_hits += assert_step_equal(&report, outcome, &pinned, &at);
         assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
     }
     assert_counters_equal(&gpu, &model, "recorded trace");
     assert!(pinned_hits > 0, "the trace selected no pinned key: the replay proves nothing about pins");
-    Some((trace.steps.len(), pinned_hits))
+    assert!(staged > 0, "the trace staged nothing: the replay proves nothing about the ring");
+    Some((trace.steps.len(), pinned_hits, staged))
 }
 
 const LAYERS: u16 = 3;

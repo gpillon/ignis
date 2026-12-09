@@ -89,7 +89,9 @@ pub struct ExpertResidency {
     /// all ([`crate::residency::ExpertCatalog::total_bytes`]).
     pub expert_pool_bytes: u64,
     /// Residency's own VRAM lines: the prefill staging ring
-    /// ([`crate::residency::prefill_staging_ring_bytes`]), placed on the
+    /// ([`crate::residency::prefill_staging_ring_bytes`], two whole layers,
+    /// the most it is: the load then settles it on its fixed part,
+    /// [`crate::residency::settle_staging_ring`], GitHub #858), placed on the
     /// offloaded branch only -- a resident load's residency is device-only
     /// and never stages (ADR 0054, GitHub #329) -- and the tables
     /// ([`crate::residency::residency_table_bytes`]), placed on either.
@@ -551,16 +553,6 @@ fn every_expert_bytes(request: &VramRequest<'_>, experts: &ExpertResidency, pool
         .saturating_add((request.kv_arena_bytes)(pool_pages))
 }
 
-/// GitHub #847: the bytes `request`'s budget lacks for the plan's resident
-/// branch -- every expert projection on the device beside the KV pool a
-/// named size or the floor asks for -- and 0 where [`plan_vram`] takes it;
-/// `None` for a load without expert residency.
-pub fn every_expert_shortfall(request: &VramRequest<'_>) -> Option<u64> {
-    let Residency::Experts(experts) = request.residency else { return None };
-    let pages = request.kv_pool.map_or_else(|| floor_pages(request), |pool| pool.pages(request.kv_page_bytes));
-    Some(every_expert_bytes(request, &experts, pages).saturating_sub(budget_of(request)))
-}
-
 /// Lay the plan out, or refuse the start.
 pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
     let free = request.free_at_start_bytes;
@@ -684,6 +676,21 @@ pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
         oversubscribed: total_bytes > free,
         warnings,
     })
+}
+
+/// The **shortfall** (#861, ADR 0063): the bytes by which every expert and
+/// one full sequence -- the resident branch's bytes, beside the KV pool a
+/// named size or the floor asks for -- pass the budget, which
+/// `vram.context_priority` splits between the context and the experts. 0
+/// where they fit, and on a load whose every
+/// weight is a line. Read against the budget as named or derived, whether
+/// or not the plan then refuses it.
+pub fn expert_shortfall(request: &VramRequest<'_>) -> u64 {
+    let Residency::Experts(experts) = request.residency else {
+        return 0;
+    };
+    let pages = request.kv_pool.map_or_else(|| floor_pages(request), |pool| pool.pages(request.kv_page_bytes));
+    every_expert_bytes(request, &experts, pages).saturating_sub(budget_of(request))
 }
 
 /// The offloaded pool's default pages (ADR 0045): 524,288 tokens, capped at
@@ -1121,6 +1128,7 @@ mod tests {
         let below = plan_vram(&flash_next_at(threshold - 1, 3)).expect("fits");
         assert_eq!(below.kv_pool_policy, KvPoolPolicy::Offloaded);
         assert_eq!(below.kv_page_count, 8_192);
+        assert_eq!((expert_shortfall(&flash_next_at(threshold, 3)), expert_shortfall(&flash_next_at(threshold - 1, 3))), (0, 1));
 
         // A 96 GB card: the pool takes the rest, to the page.
         let card = 96_000_000_000;
@@ -1131,6 +1139,40 @@ mod tests {
         assert_eq!(plan.total_bytes, held + plan.kv_pool_bytes);
         assert!(plan.total_bytes <= card);
         assert!(held + fn_arena(plan.kv_page_count + 1) > card);
+    }
+
+    /// #861: the **shortfall** a context priority splits is what every
+    /// expert and one full sequence pass the budget by -- the resident
+    /// branch's bytes, every line, residency's tables, every expert and the
+    /// floor's pool, or a named pool's -- and none where they fit or on a
+    /// load whose every weight is a line. It is read against the budget
+    /// whatever its source: free memory less the headroom, or an explicit
+    /// figure above what is free, which the plan alone refuses.
+    #[test]
+    fn the_expert_shortfall_is_what_every_expert_and_one_sequence_pass_the_budget_by() {
+        // The 5090 finding's load: ~15.06 GB short of holding every expert.
+        assert_eq!(expert_shortfall(&flash_next(3)), 15_057_495_539);
+        assert_eq!(expert_shortfall(&flash_next_at(96_000_000_000, 3)), 0, "a 96 GB card holds them");
+
+        let threshold = fn_lines().total() + FN_TABLES + FN_EXPERTS + fn_arena(FN_FLOOR);
+        let derived = |free: u64| VramRequest {
+            mode: VramMode::Derived { headroom_bytes: GIB },
+            free_at_start_bytes: free,
+            ..flash_next(3)
+        };
+        assert_eq!(expert_shortfall(&derived(threshold + GIB)), 0);
+        assert_eq!(expert_shortfall(&derived(threshold + GIB - 5)), 5, "the headroom is no room");
+        let above_free = VramRequest { free_at_start_bytes: 0, ..flash_next_at(threshold - 7, 3) };
+        assert_eq!(expert_shortfall(&above_free), 7, "the budget named, not what is free");
+        assert!(matches!(plan_vram(&above_free), Err(VramPlanError::BudgetAboveFree { .. })));
+
+        // A named pool replaces the floor's: 1,000 pages more, that much
+        // more short.
+        let named = VramRequest { kv_pool: Some(KvPoolSize::Tokens(u64::from(FN_FLOOR + 1_000) * 64)), ..flash_next_at(threshold, 3) };
+        assert_eq!(expert_shortfall(&named), 1_000 * FN_PAGE_BYTES);
+
+        let whole = VramRequest { residency: Residency::Resident, ..flash_next_at(1, 3) };
+        assert_eq!(expert_shortfall(&whole), 0, "no expert to fall short of");
     }
 
     /// GitHub #878: the prompt chunk graphs' line is a line like any other.

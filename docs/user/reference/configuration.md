@@ -864,7 +864,7 @@ The longest run of whitespace structured output lets the model write between two
 | Models | Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The adaptation's context step (ADR 0063): when the 27B's VRAM plan refuses a `max_context` the profile or the default gave, the load lowers it this many tokens at a time, never below this many -- a start whose plan does not hold one step is refused; when an expert model's every expert and one full sequence do not fit together, its load lowers such a context the same way to the largest step that holds every expert, and where none does, plans the context it was given. A whole number of KV pages (64 tokens).
+The adaptation's context step (ADR 0063): when the 27B's VRAM plan refuses a `max_context` the profile or the default gave, the load lowers it this many tokens at a time, never below this many -- a start whose plan does not hold one step is refused; when an expert model's every expert and one full sequence do not fit together, its load lowers such a context the same way, by as many steps as `vram.context_priority` gives it. A whole number of KV pages (64 tokens).
 
 ### `model.dense_six_bit`
 
@@ -965,7 +965,21 @@ Start above free memory, with a warning. Needs `budget_bytes`.
 | Per model | `--qwen38flashnext-vram-allow-expert-cache-below-floor`, `--qwen435ba3b-vram-allow-expert-cache-below-floor` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Start with an expert cache below its 12 GiB floor, with a warning — decode slows sharply below it. One that holds every expert has no floor.
+Start with an expert cache below its floor (`expert_cache_floor_bytes`: 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning — decode is slower below it. One that holds every expert has no floor.
+
+### `vram.expert_cache_floor_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-cache-floor-bytes` |
+| Env var | `IGNIS_VRAM_EXPERT_CACHE_FLOOR_BYTES` |
+| Kind | `bytes` |
+| Default | `unset` |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-cache-floor-bytes`, `--qwen435ba3b-vram-expert-cache-floor-bytes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The smallest expert cache an offloaded load starts with: below it the start is refused, naming the bytes missing. Unset, the model's own: 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B (measured: about half its device-only writing speed there).
 
 ### `vram.pinned_expert_bytes`
 
@@ -979,7 +993,21 @@ Start with an expert cache below its 12 GiB floor, with a warning — decode slo
 | Per model | `--qwen38flashnext-vram-pinned-expert-bytes`, `--qwen435ba3b-vram-pinned-expert-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The calibration-hottest experts held in the expert cache for the whole load, outside its LRU, with no copy in the pinned host pool: whole experts, hottest first, until they reach this many bytes. The pool takes that much less RAM; the LRU has those slots fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB of Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
+The expert cache's fixed part, the pinned hot set: the calibration-hottest experts held in the cache for the whole load, outside its LRU, with no copy in the expert pool in host RAM: whole experts, hottest first, until they reach this many bytes. The pool takes that much less RAM; the LRU has those slots fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane decode at 2 GiB). 0, the default, names nothing: `expert_lru_bytes` splits the cache if set, else the whole cache is the LRU. Not with `expert_lru_bytes`; the `rtx5090` profile fixes 2 GiB of Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
+
+### `vram.expert_lru_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-lru-bytes` |
+| Env var | `IGNIS_VRAM_EXPERT_LRU_BYTES` |
+| Kind | `bytes` |
+| Default | `unset` |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-lru-bytes`, `--qwen435ba3b-vram-expert-lru-bytes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The expert cache's LRU: the bytes of the cache whose experts move, each with its copy in the expert pool in host RAM. The LRU keeps at least this much, and the fixed part takes the rest, hottest whole experts first; never less than the widest decode step's slots. Not with `pinned_expert_bytes`. Unset, the profile's for the model and the card, else the whole cache is the LRU. A card that holds every expert ignores it.
 
 ### `vram.expert_rebalance`
 
@@ -1066,7 +1094,7 @@ The floor of a move, 0 to 1: the share of the extent's bytes the recipient class
 | Per model | `--qwen38flashnext-vram-expert-lend`, `--qwen435ba3b-vram-expert-lend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prefill staging ring (two layers' worth of experts, read only by a prefill and an image encode; 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. No output changes, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone. A card that holds every expert has no ring and ignores it, as the 27B does.
+The prefill staging ring (two layers of the experts outside the cache's fixed part, read only by a prefill and an image encode; 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. No output changes, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone. A card that holds every expert has no ring and ignores it, as the 27B does.
 
 ### `vram.expert_lend_after_rounds`
 
@@ -1095,6 +1123,21 @@ The decode rounds with no prefill before the ring is lent; 0 lends it at the fir
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The 27B's adaptation (ADR 0063): at more than one decode lane, a context the load lowers is kept only when the KV pool holds it and a spare reservation of this many tokens, room for a second request; 0, one sequence is enough. At one lane the plan's own floor decides.
+
+### `vram.context_priority`
+
+| | |
+|---|---|
+| Flag | `--vram-context-priority` |
+| Env var | `IGNIS_VRAM_CONTEXT_PRIORITY` |
+| Kind | `percent` |
+| Default | `100` |
+| Rule | 0..=100 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-context-priority`, `--qwen435ba3b-vram-context-priority` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Who pays when an expert model's every expert and one full sequence do not fit the VRAM budget together (ADR 0063): of the shortfall, the bytes by which they pass it at the context the profile or the default gave, the context pays 100 less this percent, lowered `model.adapt_context_step` at a time by the fewest steps that save that share, and the experts the rest, offloaded to host memory. 0: the context pays, down to one step, then the experts; 100: the experts pay, the context is never lowered. A context or a KV pool you set is never lowered: beside either the priority is ignored, and the load's plan line says so.
 
 ## reuse
 
@@ -1225,7 +1268,7 @@ The models a request may switch to by naming them, each with the artifact it loa
 | Per model | `--qwen38-spec-backend`, `--qwen38flashnext-spec-backend`, `--qwen435ba3b-spec-backend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The speculative backend: `dflash2` (a DFlash2 drafter: the 27B's, every profile's but `rtx-12gb`'s, or Qwen4-35B-A3B's, opt-in, its container beside the artifact or its `.ignis` file's part; Flash-Next has none and refuses it), `mtp` (a model's own MTP head: the 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or Qwen4-35B-A3B's, the `rtx5090` and `rtx-16gb` profiles' for it, with its companion container beside the artifact), or `off`. Unset, no speculation.
+The speculative backend: `dflash2` (a DFlash2 drafter: the 27B's, every profile's but `rtx-12gb`'s, or Qwen4-35B-A3B's, opt-in, its container beside the artifact or its `.ignis` file's part; Flash-Next has none and refuses it), `mtp` (a model's own MTP head: the 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or Qwen4-35B-A3B's, every built-in profile's for it, with its companion container beside the artifact), or `off`. Unset, no speculation.
 
 ### `spec.draft_tokens`
 

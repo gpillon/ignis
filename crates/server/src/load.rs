@@ -537,21 +537,22 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
         return load_image_model(artifact, model, &config);
     };
     #[cfg(feature = "cuda")]
-    let (scheduler, reservations, max_context, adapted, vision) = {
+    let (scheduler, reservations, max_context, adapted, vision, expert_context) = {
         let eos = eos.ok_or(LoadError::EosMissing)?;
-        let (scheduler, reserved, shape, adapted) =
+        let (scheduler, reserved, shape, adapted, expert_context) =
             cuda_scheduler_for(&artifact, &model, family, eos, &config, item_bound, thinking_close)?;
         // GitHub #886: and the speed options the load said, for the metrics.
-        (scheduler, Some(crate::metrics::LoadReservations { speed_options, ..reserved }), shape.max_context, adapted, shape.vision)
+        let reservations = Some(crate::metrics::LoadReservations { speed_options, ..reserved });
+        (scheduler, reservations, shape.max_context, adapted, shape.vision, expert_context)
     };
     #[cfg(not(feature = "cuda"))]
-    let (scheduler, reservations, max_context, adapted, vision) = {
+    let (scheduler, reservations, max_context, adapted, vision, expert_context) = {
         let _ = (item_bound, thinking_close, eos, speed_options);
         tracing::warn!(
             name: "ignis.model.mock_compute",
             "built without --features cuda — MockCompute despite --model-artifact/IGNIS_MODEL_ARTIFACT (the templated text is real, the completions are not)"
         );
-        (mock_scheduler(&model, config.default_max_tokens), None, config.max_context, String::new(), config.vision)
+        (mock_scheduler(&model, config.default_max_tokens), None, config.max_context, String::new(), config.vision, None)
     };
     let (provider, acquirer) = serve_vision(provider, processor, vision, &config, max_context);
     let (engine, driver) = start_engine(scheduler);
@@ -559,7 +560,8 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
         .with_driver(driver)
         .with_family(family)
         .with_source(crate::ModelSource { artifact, model })
-        .with_adapted(adapted);
+        .with_adapted(adapted)
+        .with_expert_context(expert_context);
     if let Some(acquirer) = acquirer {
         active = active.with_media(acquirer);
     }
@@ -716,10 +718,11 @@ fn cuda_image_runner(
 /// The GPU-backed scheduler for `artifact` (GitHub #61 / P1-25), logged as
 /// `ignis.model.loaded` with the shape it runs: the 27B's at the values its
 /// adaptation kept (ADR 0063), Flash-Next's at the item bound its encoder
-/// holds (GitHub #557) and the context it kept to hold every expert (#843).
-/// Beside it, what the load reserved, that shape and the adaptations it
-/// took, as `ignis.runtime.vram_plan` spells them (empty where it adapted
-/// nothing). GitHub #649: the measurement switch
+/// holds (GitHub #557) and the context it kept (#843, #861). Beside it, what
+/// the load reserved, that shape, the adaptations it took, as
+/// `ignis.runtime.vram_plan` spells them (empty where it adapted nothing),
+/// and on an expert model what it made of its context, which `GET
+/// /v1/config` names (#861). GitHub #649: the measurement switch
 /// `IGNIS_SECOND_TAIL_CUT` is read here, once per load, a value it does not
 /// know refusing the load by name, and the shape decides with it where the
 /// opener's page is published.
@@ -732,7 +735,10 @@ fn cuda_scheduler_for(
     config: &crate::config::Config,
     vision_item_bound: Option<u64>,
     thinking_close: Option<Arc<ignis_core::thinking_budget::ThinkingClose>>,
-) -> Result<(Box<dyn ignis_core::Scheduler>, crate::metrics::LoadReservations, EngineShape, String), LoadError> {
+) -> Result<
+    (Box<dyn ignis_core::Scheduler>, crate::metrics::LoadReservations, EngineShape, String, Option<crate::adaptation::ExpertContext>),
+    LoadError,
+> {
     let second_tail_cut = crate::config::arch::second_tail_cut_for_load().map_err(LoadError::LoadFailed)?;
     let shape = load_shape(config, vision_item_bound).with_second_tail_cut(config.basis.family(), second_tail_cut);
     // GitHub #720: the 27B's body, whose cost table its load runs.
@@ -751,6 +757,7 @@ fn cuda_scheduler_for(
             config.ngram_cache.clone(),
             &config.kv_disk_location,
         )
+        .map(|(scheduler, reserved, shape, context)| (scheduler, reserved, shape, context.adapted.clone(), Some(context)))
         .map_err(|error| LoadError::from_flash_next(error, config)),
         ModelFamily::Qwen38_27b => {
             // An artifact whose body cannot be read fails its load below.
@@ -768,6 +775,7 @@ fn cuda_scheduler_for(
                 thinking_close,
                 &config.kv_disk_location,
             )
+            .map(|(scheduler, reserved, shape, adapted)| (scheduler, reserved, shape, adapted, None))
             .map_err(LoadError::from)
         }
         // The image model has no token scheduler: `load_image_model` loads
@@ -777,7 +785,7 @@ fn cuda_scheduler_for(
     // The 27B's context, lanes and head are the ones its plan kept, and an
     // expert model's context (#843), and so their rope table: what the
     // scheduler admits and `GET /v1/models` says.
-    let (scheduler, reserved, shape, adapted) = loaded?;
+    let (scheduler, reserved, shape, adapted, expert_context) = loaded?;
     // GitHub #711: a load the operator gave `mixed` whose pool holds no mix runs `aggregate`, which it says, and why.
     if let Some((lanes, gdn_slots)) =
         pool_without_a_mix(shape.speculation.filter(|_| family == ModelFamily::Qwen38_27b), given, shape.decode_lanes_for(family), shape.retained_device_slots)
@@ -815,6 +823,14 @@ fn cuda_scheduler_for(
         prefill_chunk = shape.prefill_chunk,
         prefill_chunk_solo = shape.solo_width(),
         max_context = shape.max_context,
+        // #861: the context configured beside the one kept, an expert
+        // model's priority, which decided between them, and the experts'
+        // bytes its plan left in host memory.
+        max_context_configured = config.max_context,
+        context_priority = expert_context.as_ref().map(|context| context.priority),
+        experts_offloaded_bytes = expert_context.as_ref().map(|context| context.experts_offloaded_bytes),
+        // GitHub #858: the prefill staging ring the load reserved.
+        prefill_staging_bytes = expert_context.as_ref().map(|context| context.staging_ring_bytes),
         // GitHub #336: the 27B's are a load setting too.
         decode_lanes = shape.decode_lanes_for(family),
         kv_format = shape.kv_format.as_str(),
@@ -833,7 +849,7 @@ fn cuda_scheduler_for(
         second_tail_cut = !shape.opener_page_rides_capture,
         "model loaded on the GPU"
     );
-    Ok((Box::new(scheduler), reserved, shape, crate::adaptation::steps_text(&adapted)))
+    Ok((Box::new(scheduler), reserved, shape, crate::adaptation::steps_text(&adapted), expert_context))
 }
 
 /// What a load's `ignis.model.loaded` line says of its speculation (GitHub

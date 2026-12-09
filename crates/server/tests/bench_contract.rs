@@ -118,6 +118,7 @@ mod qwen4 {
             ngram_whole_table: false,
             retained_host_slots: 0,
             vision: None,
+            expert_split: Default::default(),
         };
         let start = ignis_runtime::PlanStart {
             free_at_start_bytes: 14 << 30,
@@ -130,7 +131,7 @@ mod qwen4 {
         tracing::subscriber::with_default(subscriber, || {
             log_flash_next_host_plan(ModelFamily::Qwen4_35bA3b, &request, &host, details);
             let experts = PlannedExperts { format: ClassSet::Trellis, bytes: 12 << 30 };
-            log_flash_next_plan(ModelFamily::Qwen4_35bA3b, &plan, 0.9, 1, "off", Default::default(), experts, start, None, &[]);
+            log_flash_next_plan(ModelFamily::Qwen4_35bA3b, &plan, 0.9, 1, "off", Default::default(), experts, start, None, &Default::default());
         });
         let read = plan_in(&sink.lines().join("\n")).expect("both events are read");
         assert_eq!(read, Plan { expert_cache_bytes: plan.expert_cache_bytes, expert_pool_bytes: 12 << 30, host_needed_bytes: 19 << 30 });

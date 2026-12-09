@@ -39,6 +39,7 @@ struct MoeSet {
   const char *name;
   int32_t (*prepare)(int device);       // configures the current device's kernels of this set
   int32_t (*cluster_size)(int device);  // 0: not prepared, or no cluster runs
+  int32_t (*staged_grid)(int device);   // 0: not prepared, or the staged kernel does not run
   uint64_t (*workspace_bytes)(uint32_t decode_tokens, uint32_t prefill_tokens);
   int32_t (*router_logits)(const char *op, const void *x, uint32_t tokens, const void *w_router, float *logits,
                            void *stream);

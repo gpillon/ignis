@@ -3,7 +3,8 @@
 use super::*;
 
 /// The builds' `ignis-server`s on one load, the real [`Servers`]: each start
-/// with the server's clock on and no other `IGNIS_` variable, the compilers
+/// with the server's clock on and no other `IGNIS_` variable but the build's
+/// own (GitHub #854), the compilers
 /// at work watched while it runs, and a start under Nsight Systems for the
 /// kernels.
 pub struct IgnisServers {
@@ -11,6 +12,8 @@ pub struct IgnisServers {
     pub launchers: Vec<crate::expert_cache::ServerLauncher>,
     /// Nsight Systems' `nsys`; `None` where none was found.
     pub nsys: Option<PathBuf>,
+    /// GitHub #854: each build's own `IGNIS_` variables ([`Self::with_env`]).
+    env: Vec<Vec<(String, String)>>,
     running: Option<usize>,
     watch: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<Vec<String>>)>,
 }
@@ -20,7 +23,24 @@ const CLOCK: (&str, &str) = ("IGNIS_ROUND_TIMING", "1");
 
 impl IgnisServers {
     pub fn new(launchers: Vec<crate::expert_cache::ServerLauncher>, nsys: Option<PathBuf>) -> Self {
-        Self { launchers, nsys, running: None, watch: None }
+        Self { launchers, nsys, env: Vec::new(), running: None, watch: None }
+    }
+
+    /// GitHub #854: each build's own `IGNIS_` variables, in [`Self::launchers`]' order.
+    pub fn with_env(mut self, env: Vec<Vec<(String, String)>>) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// What `build`'s timed start runs under: the server's clock, then its own.
+    pub fn timed_env(&self, build: usize) -> Vec<(String, String)> {
+        std::iter::once((CLOCK.0.to_string(), CLOCK.1.to_string())).chain(self.profiled_env(build)).collect()
+    }
+
+    /// What `build`'s start under the profiler runs under: its own alone, the
+    /// profiler splitting the kernels, not the clock's parts.
+    pub fn profiled_env(&self, build: usize) -> Vec<(String, String)> {
+        self.env.get(build).cloned().unwrap_or_default()
     }
 }
 
@@ -46,9 +66,10 @@ impl Servers for IgnisServers {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.watch = Some((std::sync::Arc::clone(&stop), watch_builds(stop)));
         self.running = Some(build);
+        let env = self.timed_env(build);
         let launcher = &mut self.launchers[build];
         launcher.load_args = args.to_vec();
-        launcher.env = vec![(CLOCK.0.to_string(), CLOCK.1.to_string())];
+        launcher.env = env;
         launcher.start(0, dir)
     }
 
@@ -68,8 +89,10 @@ impl Servers for IgnisServers {
 
     fn kernels(&mut self, build: usize, args: &[String], dir: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
         let nsys = self.nsys.clone().ok_or("Nsight Systems was not found (--nsys names it)")?;
+        let env = self.profiled_env(build);
         let launcher = &mut self.launchers[build];
         launcher.load_args = args.to_vec();
+        launcher.env = env;
         traced(&nsys, launcher, dir, drive)
     }
 }
@@ -161,7 +184,9 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
         .args(launcher.args())
         .current_dir(dir)
         .env_clear()
-        .envs(PROFILED_ENV.iter().filter_map(|key| Some((key, std::env::var_os(key)?))));
+        .envs(PROFILED_ENV.iter().filter_map(|key| Some((key, std::env::var_os(key)?))))
+        // GitHub #854: the build's own `IGNIS_` variables, nothing else.
+        .envs(launcher.env.iter().map(|(key, value)| (key, value)));
     command.stdout(std::fs::File::create(dir.join("server.log")).map_err(|e| e.to_string())?);
     command.stderr(std::fs::File::create(dir.join("server.log.err")).map_err(|e| e.to_string())?);
     let mut profiler = command.stdin(Stdio::null()).spawn().map_err(|e| format!("{}: {e}", nsys.display()))?;

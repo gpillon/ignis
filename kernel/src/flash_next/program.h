@@ -52,6 +52,9 @@ struct State;
 namespace dflash2 {
 struct Drafter;
 }
+namespace routing_trace {
+class Recorder;
+}
 
 // The decode lanes a load serves when its options name none (spec 04: three
 // agents), and the most it may name: the MoE decode route's and the GDN
@@ -102,6 +105,12 @@ struct FlashNextModel {
   // (ignis_residency_slots_fixed) and IGNIS_FN_FIXED_SLOTS does not turn it off: every call's
   // MoE then reads them with the router's own selection and runs no residency step.
   bool fixed_slots = false;
+  // GitHub #855: under the measurement switch IGNIS_ROUTING_TRACE=<dir> (routing_trace.h), the
+  // recorder of every plain decode round's routing and the page-locked block its forward copies each
+  // layer's selection and lookahead logits into; both null when the variable is unset. Such a load
+  // runs its rounds eagerly, never from a captured graph.
+  std::unique_ptr<routing_trace::Recorder> routing_trace;
+  std::unique_ptr<ninfer::PinnedHostBuffer> routing_block;
   // Speculation (spec flash-next/07): the load's backend (enum ignis_speculative_backend), its
   // draft tokens and row budget, and the verify round's buffers (verify.h; null without).
   int32_t speculative_backend = 0;

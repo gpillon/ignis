@@ -75,10 +75,12 @@ chosen and the total it was chosen by; `GET /v1/config` and the Playground show
 the profile it resolved to. A build without CUDA has no card, so `auto` there is
 `none`.
 - `rtx5090` holds numbers measured on that card. Under it
-  Flash-Next pins its calibration-hottest 2 GiB of experts in VRAM
+  Flash-Next keeps its calibration-hottest 2 GiB of experts in VRAM, its
+  expert cache's fixed part
   (`--vram-pinned-expert-bytes 2G`, [the pinned hot set](host-ram.md#host-ram-for-flash-next)):
   2.1 GB less RAM for at most ~1% of three-lane decode. `--vram-pinned-expert-bytes 0`
-  turns it off. The 27B prefills 2,048 tokens a chunk (`--model-prefill-chunk`):
+  turns it off. Where Qwen4-35B-A3B's experts stream, the profiles split its
+  cache by the LRU's bytes instead (`--vram-expert-lru-bytes`). The 27B prefills 2,048 tokens a chunk (`--model-prefill-chunk`):
   with vision on that costs no VRAM, and long prompts prefill ~2% faster
   ([finding](../../findings/2026-10-21-the-27b-prefill-chunk-at-2048.md)).
   It drafts up to 15 tokens a round with DFlash2:
@@ -178,16 +180,25 @@ From 0.12.0 an expert model (Qwen4-35B-A3B, Flash-Next) adapts its context alone
 another reason: not because its plan is refused, since its expert cache takes
 what the plan leaves, but because every routed expert on the card is faster
 than experts streamed from host memory. When the context the profile or the
-default gave leaves no room for every expert beside one whole sequence, the
-load lowers it down `--model-adapt-context-step` tokens at a time to the
-largest context at which every expert fits on the card, and the log event
-`ignis.runtime.flash_next_plan` names it in `adapted` -- for example
+default gave leaves no room for every expert beside one whole sequence,
+`--vram-context-priority` (0 to 100) says who pays the bytes missing: the
+context 100 less it percent, lowered `--model-adapt-context-step` tokens at a
+time by the fewest steps that save that share, never below one step, and the
+experts the rest, streamed from host memory
+([context or experts](../concepts/vram-plan.md#context-or-experts)). At 0 the
+context goes down until every expert fits, or to its last step; at 100, the
+default, it never moves; the `rtx5090` and `rtxpro6000` profiles give
+Qwen4-35B-A3B 0 and Flash-Next 100. The log event
+`ignis.runtime.flash_next_plan` names the step in `adapted` -- for example
 `max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in
-VRAM)` -- as `GET /v1/models` does. When no step holds every expert, the load
-plans the context it was given, as before: its experts streamed, or its start
-refused. A context you name, or a `--vram-kv-pool-bytes` you size, is never
-lowered. `make` leaves Qwen4-35B-A3B's context to the profile; Flash-Next's
-make default names 262,144 tokens, which does not adapt.
+VRAM)`, or `(adapt_context_step 65536, context_priority 50, experts
+offloaded)` where the experts pay a share -- as `GET /v1/models` does, beside
+`max_context_configured`, `context_priority` and `experts_offloaded_bytes`,
+which `GET /v1/config` names in its `plan`. A context you name, or a
+`--vram-kv-pool-bytes` you size, is never lowered: the priority is ignored,
+and `context_priority_ignored` says beside which. `make` leaves
+Qwen4-35B-A3B's context to the profile; Flash-Next's make default names
+262,144 tokens, which does not adapt.
 
 A file's `profiles: { <name>: { <group>: { … } } }` defines one for any other
 card. `auto` picks the class's profile by name, the lookup a named profile

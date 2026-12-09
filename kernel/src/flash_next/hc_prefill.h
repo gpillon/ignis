@@ -28,10 +28,12 @@ namespace ignis::flash_next::hc_prefill {
 
 // Configures the current device for the route, once per process, outside any capture: true when the
 // device holds its image (kernel attributes set), false when it holds none or the attributes cannot
-// be set (the route is not taken). Thread-safe; later calls return the first answer.
+// be set (the route is not taken). Thread-safe; later calls return the first answer, but for
+// IGNIS_SM120A_ROUTES=0 (GitHub #862), read at each call, which turns the route off until a call
+// without it.
 bool prepare();
 
-// Whether prepare() found the image (false before it ran).
+// Whether prepare() found the image and the last call took the route (false before it ran).
 bool here();
 
 // act[t][k] = silu(bf16(bf16(sum_c W[k][c] * normed[t][c] * scale[k]) / streams)) rounded to BF16, for

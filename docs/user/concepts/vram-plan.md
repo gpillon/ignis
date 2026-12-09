@@ -122,10 +122,13 @@ include:
   on a Flash-Next that streams its experts.
 
 On Flash-Next a few more lines appear: the **expert cache** (what the KV pool
-leaves, refused below 12 GiB; its split among the K classes
+leaves, refused below its 12 GiB floor, a fixed part and an LRU
+([host RAM](../configuration/host-ram.md#host-ram-for-flash-next)); its split among the K classes
 follows the decode traffic inside the line,
 [the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)),
-the **prefill staging** ring and the residency tables. The ring's
+the **prefill staging** ring and the residency tables. The ring holds two
+layers of the experts outside the fixed part, which never pass through it, so
+a larger fixed part leaves the cache the ring's difference. The ring's
 bytes serve the expert cache too while no prefill runs, and go back before the
 next prefill or image encode: one line, used twice
 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
@@ -134,8 +137,7 @@ Qwen4-35B-A3B has the same lines. From 0.12.0 the start's
 `expert_format` (`trellis` or `nvfp4`, as the file stores them), and the bytes
 they all take in it, `expert_bytes`, beside `expert_cache_bytes`, what of them
 the card holds. A set of experts that fits whole
-is kept whole in VRAM however small it is: the 12 GiB floor holds only for a
-cache that leaves some of them in host RAM. Its
+is kept whole in VRAM however small it is: its floor, 3.5 GiB, holds only for a cache that leaves some of them in host RAM. Its
 [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), when you
 choose it, adds its weights (about 0.22 GB) to the weights line, its round to
 the `drafter_round` line, a verify round and its taps' scratch to theirs, and
@@ -150,19 +152,19 @@ The KV pool, the remainder there, shrinks by those bytes and no more: about
 budget.
 The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
-[VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)). From
-0.12.0, where every expert fits only beside a shorter sequence than the context the profile
-or the default gave, the load lowers that context, a step at a time, to the
-largest at which every expert stays on the card, and the plan event's
-`adapted` names it ([Adaptation](../configuration/index.md)); a context you
-name is planned as given.
-From 0.12.0 a file whose routed experts are NVFP4 runs with every expert on the
-card: no route reads them from host memory. Where no context the load tries
-holds them all, the start is refused, naming the bytes the budget lacks at the
-smallest context it tried and the trellis file,
-`qwen4-35b-a3b-trellis-3bpw`, whose experts the plan can keep in host memory.
-NVFP4 experts also need a Blackwell card: on any other the start is refused,
-naming the card and its generation.
+[VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)). Where
+every expert and the context the profile or the default gave do not fit
+together, `vram.context_priority` decides which gives way
+([context or experts](#context-or-experts)); a context you name is planned as
+given.
+From 0.12.0 a file whose routed experts are NVFP4 plans them as a trellis
+file plans its own: those the card cannot hold stay in host memory, a fixed
+part and an LRU in the cache, the ring two layers of the NVFP4 records outside
+the fixed part, and they pay their share of the shortfall as the priority
+says. Their cache has the family's floor, the trellis file's; below it the
+start is refused as any expert model's is.
+NVFP4 experts need a Blackwell card: on any other the start is refused, naming
+the card and its generation.
 
 Because the KV pool is the remainder, it is the line that moves when something
 else changes. Raising `--model-max-context`, turning vision on, adding lanes or
@@ -185,6 +187,49 @@ needs 534.3 MB less than with BF16. On
 kept them and a BF16 one adapted to 786,432 ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 That is the plan working as intended: the context is sized to the card, not
 guessed.
+
+### Context or experts
+
+On Qwen4-35B-A3B and Flash-Next the fastest plan holds every routed expert on
+the card beside one full sequence: no expert is ever read from host memory.
+Where the budget holds both only at a shorter context than the profile or the
+default gave, the bytes missing, the shortfall, are paid by the context, by
+the experts or by both, as
+[`vram.context_priority`](../reference/configuration.md#vramcontext_priority),
+0 to 100, says (from 0.12.0):
+
+- the context pays 100 less the priority, in percent of the shortfall: the
+  load lowers it by `model.adapt_context_step` (65,536 tokens), by the fewest
+  steps that save that share, never below one step;
+- the experts pay the rest: the plan leaves that many of their bytes in host
+  memory, and the expert cache streams them from there.
+
+At 0 the context goes down until every expert fits, or to its last step, the
+experts paying whatever is still missing; at 100, the setting's default, the
+context never moves and the experts pay it all. The `rtx5090` and `rtxpro6000`
+profiles give Qwen4-35B-A3B 0, so its experts stay on the card, and
+Flash-Next 100, so its context stays as the profile names it
+([profiles](profiles.md)).
+
+A context you set (`--model-max-context`) or a KV pool you or the profile
+size (`--vram-kv-pool-bytes`) is never lowered: beside either the priority is
+ignored, and the start says which in `context_priority_ignored`. `rtx-12gb`
+sizes Qwen4-35B-A3B's pool in tokens, so there the priority does nothing. The
+start's `ignis.runtime.flash_next_plan` line names the context configured
+(`max_context_configured`) and the one kept (`max_context`), the priority
+(`context_priority`), the step taken (`adapted`) and the experts' bytes left
+in host memory (`experts_offloaded_bytes`); `ignis.model.loaded` names the
+context configured, the priority, those bytes and the prefill staging ring the
+load reserved (`prefill_staging_bytes`) beside the context the load runs, and
+`GET /v1/config` the same as the plan line in its `plan`
+([the API](../api/index.md)).
+
+State kept from a load at another context is resumed or refused by name,
+never misread: a KV-disk file is read where the rotary table is the same,
+which Qwen4-35B-A3B's is at every step, and refused where it moved, as
+Flash-Next's does with its context, its prompt then computed again; and a
+conversation longer than the context kept is refused as any other over the
+limit.
 
 ### What the 27B's drafter holds
 

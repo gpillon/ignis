@@ -34,6 +34,9 @@
 //            and hyper-connection products) and the 27B's, widths 9..4100, every output form, at
 //            the route the call picks and at each tile; the tiled launches counted; on a card with
 //            no image of the tiled form, the portable form taken and the tiled entry refused.
+//   routes   (GitHub #862) IGNIS_SM120A_ROUTES at a prepare: `0` keeps every call on the portable
+//            form, as on a card with no image of the tiled form; `1` gives the card its own; any
+//            other value refuses the prepare, naming the variable.
 //
 // Tolerance: E4M3 x BF16 products are exact in fp32, so the error is fp32 accumulation, bounded
 // by (cols / 8 + 64) u sum|terms| (fp8_test_common.h), plus the output's own rounding: one fp32
@@ -428,6 +431,37 @@ void tiled_shapes() {
   tiled_arm(5120, 6144, 200, IGNIS_FP8_Y_ADD, "27B output");
   tiled_arm(5120, 6144, 2048, IGNIS_FP8_Y_ADD, "27B output");
   tiled_arm(6144, 5120, 128, IGNIS_FP8_Y_BF16, "27B q");
+}
+
+// GitHub #862: the prepare under IGNIS_SM120A_ROUTES, a 200-token call (the tiled form's, where the
+// card holds it) counted under each value, the variable removed at the end.
+void routes_switch() {
+  const int rows = kGeometry.intermediate, cols = kGeometry.hidden, tokens = 200;
+  const bool image = ignis_fp8_linear_tiled_here() != 0;
+  const Fp8Matrix m = make_fp8(8620, rows, cols, 0.004f);
+  DeviceBytes dw(m.payload.size()), dx(static_cast<std::size_t>(tokens) * cols * 2), dy(static_cast<std::size_t>(tokens) * rows * 2);
+  upload(dw, m.payload);
+  MOE_CUDA(cudaMemset(dx.p, 0, dx.bytes));
+  auto tiled_launches = [&]() {
+    const uint64_t before = ignis_fp8_linear_tiled_launches();
+    MOE_RC(ignis_fp8_linear(dw.p, rows, cols, dx.p, tokens, dy.p, 0, nullptr));
+    MOE_CUDA(cudaDeviceSynchronize());
+    return ignis_fp8_linear_tiled_launches() - before;
+  };
+  set_environment("IGNIS_SM120A_ROUTES", "0");
+  MOE_RC(ignis_fp8_linear_prepare());
+  check(ignis_fp8_linear_tiled_here() == 0, "IGNIS_SM120A_ROUTES=0: the tiled form is not here");
+  check(tiled_launches() == 0, "IGNIS_SM120A_ROUTES=0: a 200-token call keeps the portable form");
+  set_environment("IGNIS_SM120A_ROUTES", "2");
+  const int32_t refused = ignis_fp8_linear_prepare();
+  check(refused != 0 && std::string(ignis_fp8_linear_last_error()).find("IGNIS_SM120A_ROUTES") != std::string::npos,
+        "IGNIS_SM120A_ROUTES=2: the prepare is refused, naming the variable");
+  set_environment("IGNIS_SM120A_ROUTES", "1");
+  MOE_RC(ignis_fp8_linear_prepare());
+  check((ignis_fp8_linear_tiled_here() != 0) == image, "IGNIS_SM120A_ROUTES=1: the card's own form");
+  check(tiled_launches() == (image ? 1U : 0U), "IGNIS_SM120A_ROUTES=1: a 200-token call takes the card's own form");
+  set_environment("IGNIS_SM120A_ROUTES", nullptr);
+  MOE_RC(ignis_fp8_linear_prepare());
 }
 
 // GitHub #341: the residual add against the fp32 linear plus the add on the host, bit for bit, on
@@ -870,6 +904,7 @@ int main() {
   quantize_arm(16, 6144);
   quantize_arm(3, 2560);
   tiled_shapes();
+  routes_switch();
   if (g_failed != 0) {
     std::fprintf(stderr, "test_fp8_linear: %d failure(s)\n", g_failed);
     return 1;

@@ -316,8 +316,9 @@ class with its own slot pool in the expert cache: a trellis file's eight, by
 shape and **K**, and an NVFP4 file's two, gate/up's and down's.
 
 **Expert pool**:
-Every expert projection, in pinned host RAM for the life of the load. Only an
-offloaded load has one; a **device-only** load has none.
+Every expert projection outside the **fixed part**, in pinned host RAM for the
+life of the load: the copies the **LRU** reads its misses from (ADR 0055). Only
+an offloaded load has one; a **device-only** load has none.
 
 **Device-only residency**:
 A resident load's expert residency (ADR 0054): the expert cache holds every
@@ -325,10 +326,41 @@ projection, so there is no expert pool. At load each record is **admitted**
 from the artifact straight to its slot, a layer at a time, and no step misses.
 
 **Expert cache**:
-The VRAM slot pools, one per **K class**, that hold the projections in use,
-replaced least-recently-used; a plan line at load, which sizes the cache and
-splits it among the pools. Its bytes are fixed for the load; **rebalancing**
-moves the split. It takes what the **KV pool policy** leaves.
+The VRAM slot pools, one per **K class**, that hold the projections in use; a
+plan line at load, which sizes the cache and splits it among the pools. On an
+offloaded load it is a **fixed part** and an **LRU** (ADR 0055). Its bytes are
+fixed for the load; **rebalancing** moves the split. It takes what the **KV
+pool policy** leaves, and an offloaded load refuses to start below its model's
+**expert cache floor**.
+
+**LRU (expert cache)**:
+The part of an offloaded load's **expert cache** whose projections move,
+replaced least-recently-used, each with its copy in the **expert pool**
+(`--vram-expert-lru-bytes`, ADR 0055): the cache less its **fixed part**, and
+never fewer slots per K class than the widest decode step's. **Rebalancing**
+and **lending** act on it alone. _Avoid_: "dynamic part".
+
+**Fixed part (expert cache)**:
+The part of an offloaded load's **expert cache** beside its **LRU**: the
+calibration-hottest whole experts held in their slots for the load's whole
+life, with no copy in host RAM (ADR 0055). One field sizes it: its own bytes
+(`--vram-pinned-expert-bytes`; 2 GiB of Flash-Next's under the `rtx5090`
+profile), or the **LRU**'s, the fixed part taking the rest
+(`--vram-expert-lru-bytes`, Qwen4-35B-A3B's profiles). Each projection is a
+**pinned expert**: a slot past its K class's LRU slots, a hit whenever
+selected, never evicted or copied, and no copy in the **expert pool**, which
+is smaller by their bytes. _Avoid_: "static part", and "pinned" alone, for it
+or for the slots a step selects: the expert pool is pinned (page-locked) host
+memory, and a step **holds** its slots only until it ends (the kernel's
+`s_held`, the policy model's `held`), as a request holds a **media
+embedding**, where a pinned expert is never released.
+
+**Expert cache floor**:
+The smallest **expert cache** an offloaded load starts with (ADR 0045), each
+model's own unless `--vram-expert-cache-floor-bytes` names one: 12 GiB on
+Flash-Next, 3.5 GiB on Qwen4-35B-A3B. Below it the start is
+refused, naming the bytes missing, unless
+`--vram-allow-expert-cache-below-floor`.
 
 **Rebalancing**:
 The expert cache's split among its **K class** pools following the decode
@@ -374,13 +406,16 @@ are cut into the recipient's slots. A **pinned expert** never moves.
 `ignis_expert_cache_transfers_total` counts them.
 
 **Expert staging ring**:
-The VRAM plan's `prefill_staging` line on an offloaded Flash-Next load: two
-layers' worth of expert projections that a prefill step's misses and its next
-layer's lookahead are staged through, and that a **media encode** takes as its
-room between forwards (ADR 0087). It holds nothing once a forward's last layer
-ran. Between prefills it is lent to the **expert cache** (**lending**); a
-prefill step or a ring take while it is lent is refused. A **device-only** load
-has none. _Avoid_: "staging buffer", "prefill cache".
+The VRAM plan's `prefill_staging` line on a load whose experts offload: two
+layers of the expert projections outside the **fixed part**, the heaviest such
+layer's twice, that a prefill step's misses and its next layer's lookahead are
+staged through, and that a **media encode** takes as its room between forwards
+(ADR 0087); where that ring would hold no media item the two whole layers held,
+the plan and the load keep two whole layers. A fixed projection is always a hit and never stages; an LRU one
+counts, since a chunk can evict it (ADR 0107). It holds nothing once a
+forward's last layer ran. Between prefills it is lent to the **expert cache**
+(**lending**); a prefill step or a ring take while it is lent is refused. A
+**device-only** load has none. _Avoid_: "staging buffer", "prefill cache".
 
 **Lending**:
 The **expert staging ring** held by the **expert cache** as more LRU slots of
@@ -402,16 +437,8 @@ hold; with nothing lent it does nothing. A failed hand-back leaves the ring
 lent, and the next prefill hands back again. _Avoid_: "reclaim".
 
 **Pinned hot set**:
-The calibration-hottest experts an offloaded load keeps in its **expert cache**
-for its whole life (`--vram-pinned-expert-bytes`: 0 by default, 2 GiB under
-the `rtx5090` profile; ADR 0055). Each projection is a **pinned expert**: a
-slot past its K class's LRU slots, a hit whenever selected, never evicted or
-copied, and no copy in the **expert pool**, which is smaller by their bytes.
-_Avoid_: "pinned" alone for it: the expert pool is pinned (page-locked) host
-memory. Nor "pinned" for the slots a step selects: a step **holds** them only
-until it ends (the kernel's `s_held`, the policy model's `held`), held in the
-sense a request holds a **media embedding** — in use until released — where a
-pinned expert is never released.
+The **fixed part** of an offloaded load's **expert cache**, under the name its
+field, `--vram-pinned-expert-bytes`, gives it.
 
 **Router lookahead**:
 The next layer's router applied to this layer's MoE input to prefetch its
@@ -2170,14 +2197,12 @@ head to `full`, then the context down its **ladder**, then one decode lane (a
 load at one lane already, as under `rtx-12gb`, has no lane step). Only a plan
 refused below its minimum adapts; one that fits as configured changes nothing.
 An expert model's load (Flash-Next's program, Qwen4-35B-A3B in either
-**expert format**) adapts that context alone, by another criterion: down the
-same ladder to the largest context at which every routed expert fits on the
-device beside one full sequence, where the configured one does not; where
-none does, a trellis load plans the configured context as before, its experts
-offloaded or its start refused (#843), and an NVFP4 load, whose experts never
-leave the device, is refused with the VRAM it lacks and the trellis id that
-loads in that budget (#847). A context the user set, or one beside a KV pool
-the user sized, is never lowered.
+**expert format**) adapts that context alone, by another criterion: where every
+routed expert and one full sequence do not fit the budget together, down the
+same ladder by the share of the shortfall its **context priority** gives the
+context, the experts paying the rest from host memory (#843, #861), NVFP4
+experts as trellis ones (#864). A context the user set, or one beside a KV
+pool the user sized, is never lowered.
 
 **Ladder**:
 The contexts an adaptation plans, from the configured one down every multiple
@@ -2187,6 +2212,16 @@ the largest whose KV pool holds one full sequence and a spare reservation
 (`vram.adapt_spare_tokens`, 65,536) at more than one lane.
 _Avoid_: step (bare) for one of its rungs: an adaptation taken is an
 adaptation step.
+
+**Context priority**:
+`vram.context_priority`, 0 to 100: who pays an expert model's **shortfall**,
+the bytes by which every routed expert and one full sequence pass the VRAM
+budget at the context the profile or the default gave (ADR 0063). The context
+pays 100 less it percent, by the fewest **ladder** steps that save that share,
+never below one step; the experts pay the rest, offloaded to host memory. 0:
+the context goes down until every expert fits, or to its last step; 100: it is
+never lowered. Ignored beside a context or a KV pool the operator set.
+_Avoid_: context preference, expert priority.
 
 **Live change**:
 A `PATCH /v1/config` that touches only server-level values (timeouts, message

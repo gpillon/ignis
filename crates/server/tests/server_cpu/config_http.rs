@@ -117,6 +117,85 @@ async fn get_shows_the_visible_fields_and_never_the_key() {
     assert_eq!(document["server"]["request_timeout"], 2400);
 }
 
+/// #861: an expert model's load names, beside the groups, what it made of
+/// its context: configured and kept, the priority and what it was ignored
+/// beside, the step it took, the experts left off the card; #857: and the
+/// expert cache's split, its fixed part, its LRU and the expert pool; #858:
+/// and the staging ring the load reserved. No other load
+/// carries the key, the YAML answer (a config file) never does, and a
+/// `PATCH` naming it is refused as no group.
+#[tokio::test]
+async fn get_names_what_an_expert_models_load_made_of_its_context() {
+    use ignis_server::adaptation::{AdaptStep, ExpertContext, Room};
+    use ignis_server::runtime::ExpertSplitLine;
+    let loader = MockLoader::new();
+    let server = server_on(&loader, started(&[]));
+    let app = server.app();
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert!(document.get("plan").is_none(), "{document}");
+
+    let lowered = AdaptStep::MaxContext { from: 1_048_576, to: 917_504, context_step: 65_536, room: Room::ContextPriority(50) };
+    let context = ExpertContext {
+        configured: 1_048_576,
+        kept: 917_504,
+        priority: 50,
+        priority_ignored: None,
+        experts_offloaded_bytes: 2_147_483_648,
+        adapted: vec![lowered],
+        expert_split: ExpertSplitLine {
+            split: ignis_core::residency::ExpertSplit::Lru(8 << 30),
+            fixed_bytes: 1_000_000_000,
+            lru_bytes: 8_600_000_000,
+            expert_pool_bytes: 11_130_058_240,
+        },
+        staging_ring_bytes: 25_427_968,
+    };
+    server.update_active(|model| model.expert_context = Some(context));
+    let (status, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!(status, StatusCode::OK, "{document}");
+    assert_eq!(
+        document["plan"],
+        json!({
+            "max_context_configured": 1_048_576,
+            "max_context": 917_504,
+            "context_priority": 50,
+            "context_priority_ignored": null,
+            "adapted": "max_context 1048576 -> 917504 (adapt_context_step 65536, context_priority 50, experts offloaded)",
+            "experts_offloaded_bytes": 2_147_483_648u64,
+            "expert_split": "expert_lru_bytes 8589934592",
+            "expert_fixed_bytes": 1_000_000_000u64,
+            "expert_lru_planned_bytes": 8_600_000_000u64,
+            "expert_pool_bytes": 11_130_058_240u64,
+            "prefill_staging_bytes": 25_427_968u64,
+        }),
+        "{document}"
+    );
+
+    let (status, text) = send(&app, Method::GET, "/v1/config?format=yaml", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = text.as_str().expect("YAML text");
+    assert!(!text.contains("plan:") && !text.contains("experts_offloaded_bytes"), "{text}");
+
+    let (status, refused) = send(&app, Method::PATCH, "/v1/config", Some(json!({ "plan": { "context_priority": 0 } }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("plan"), "{refused}");
+
+    // Ignored beside a context named by hand: said so by name.
+    let named = ExpertContext {
+        configured: 524_288,
+        kept: 524_288,
+        priority: 0,
+        priority_ignored: Some("model.max_context"),
+        experts_offloaded_bytes: 0,
+        adapted: Vec::new(),
+        ..Default::default()
+    };
+    server.update_active(|model| model.expert_context = Some(named));
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    let plan = &document["plan"];
+    assert_eq!((&plan["context_priority_ignored"], &plan["adapted"]), (&json!("model.max_context"), &json!("")), "{document}");
+}
+
 /// #843: the configuration keeps the values configured, and the
 /// adaptations the load took to fit, the context an expert model lowered to
 /// hold every expert among them, are named beside it: the

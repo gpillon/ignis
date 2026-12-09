@@ -59,16 +59,22 @@
 //! each such start was refused already.
 //!
 //! An expert model's load (Flash-Next's program: Flash-Next and
-//! Qwen4-35B-A3B, #843) has a ladder of its own, [`adapt_experts`], with
-//! another criterion: not whether the plan fits, but whether it holds every
-//! routed expert on the device beside one full sequence (the plan's
-//! resident branch, ADR 0045). Where the configured context does not, a
-//! context the profile or the default gave is lowered down the same
-//! multiples of `model.adapt_context_step` to the largest that does; where
-//! none does, the load plans the configured context as it did before the
-//! ladder existed, its experts offloaded or its start refused. It moves
+//! Qwen4-35B-A3B) has a ladder of its own, [`adapt_experts`], with another
+//! criterion (#861): who pays the **shortfall**, the bytes by which every
+//! routed expert and one full sequence pass the budget at the configured
+//! context ([`ignis_core::expert_shortfall`]; none where the plan's resident
+//! branch holds them, ADR 0045). `vram.context_priority` (0 to 100) gives the
+//! context `100 - priority` percent of it: a context the profile or the
+//! default gave is lowered down the same multiples of
+//! `model.adapt_context_step` to the largest whose plan saves at least that
+//! share, and where no step does, to the last step, one step; the experts
+//! pay the rest, offloaded by that context's plan. At 0 the context pays the
+//! whole shortfall where a step holds every expert, and goes to its last
+//! step where none does; at 100 it is never lowered and the load plans the
+//! configured context, its experts offloaded or its start refused. It moves
 //! nothing else: not the lanes, the head or the solo width, and never a
-//! context the operator named or one beside a KV pool they sized.
+//! context the operator named or one beside a KV pool they sized, beside
+//! which the priority is ignored ([`ExpertContext::priority_ignored`]).
 
 use ignis_core::{ProposalHead, VramPlanError};
 
@@ -146,9 +152,13 @@ pub enum Room {
     /// Not the spare reservation of this many tokens: the lanes could not
     /// drop, so the largest context the plan itself holds.
     Short(u32),
-    /// An expert model's (#843): the largest context at which every expert
-    /// is on the device beside one full sequence.
+    /// An expert model's (#843): a context at which every expert is on the
+    /// device beside one full sequence, the shortfall the context's whole.
     EveryExpert,
+    /// An expert model's at this `vram.context_priority` (#861): the context
+    /// paid its share of the shortfall, or went to its last step, and the
+    /// experts the rest, offloaded.
+    ContextPriority(u32),
 }
 
 /// One adaptation a load took, in the words of `ignis.runtime.vram_plan`'s
@@ -178,6 +188,7 @@ impl std::fmt::Display for AdaptStep {
                         "one sequence only: no room for adapt_spare_tokens {tokens}, and decode_lanes is explicit)"
                     ),
                     Room::EveryExpert => write!(f, "every expert in VRAM)"),
+                    Room::ContextPriority(priority) => write!(f, "context_priority {priority}, experts offloaded)"),
                 }
             }
             Self::DecodeLanes { from, to } => write!(f, "decode_lanes {from} -> {to}"),
@@ -420,23 +431,25 @@ pub fn adapt<T, E>(
     }
 }
 
-/// What a plan of an expert model at one context came to (#843).
+/// What a plan of an expert model at one context came to (#843, #861): the
+/// plan, or its refusal, and the **shortfall** there, the bytes by which
+/// every expert and one full sequence pass the budget
+/// ([`ignis_core::expert_shortfall`] of the same request).
 #[derive(Debug)]
-pub enum ExpertPlanned<T> {
-    /// The plan's resident branch (ADR 0045): every expert on the device,
-    /// beside one full sequence.
-    EveryExpert(T),
-    /// Any other: the offloaded branch, or the plan's refusal.
-    Otherwise(Result<T, VramPlanError>),
+pub struct ExpertPlanned<T> {
+    pub plan: Result<T, VramPlanError>,
+    pub shortfall: u64,
 }
 
 impl<T: std::borrow::Borrow<ignis_core::VramPlan>> ExpertPlanned<T> {
-    /// `planned` by the branch its plan took.
-    pub fn of(planned: Result<T, VramPlanError>) -> Self {
-        match planned {
-            Ok(plan) if plan.borrow().kv_pool_policy == ignis_core::KvPoolPolicy::Resident => Self::EveryExpert(plan),
-            otherwise => Self::Otherwise(otherwise),
-        }
+    pub fn of(plan: Result<T, VramPlanError>, shortfall: u64) -> Self {
+        Self { plan, shortfall }
+    }
+
+    /// Whether the plan took its resident branch (ADR 0045): every expert
+    /// on the device, beside one full sequence.
+    fn holds_every_expert(&self) -> bool {
+        matches!(&self.plan, Ok(plan) if plan.borrow().kv_pool_policy == ignis_core::KvPoolPolicy::Resident)
     }
 }
 
@@ -445,14 +458,16 @@ impl<T: std::borrow::Borrow<ignis_core::VramPlan>> ExpertPlanned<T> {
 pub enum ExpertLadder<T> {
     /// Every expert fits at the configured context: nothing adapted.
     AsConfigured(T),
-    /// Every expert fits at a context the ladder lowered the configured one
-    /// to: the plan there, and the step it names.
+    /// The context lowered to pay its share of the shortfall, or to its last
+    /// step: the plan there, every expert on the device where it holds them
+    /// (the step's room [`Room::EveryExpert`]), else the rest offloaded
+    /// ([`Room::ContextPriority`]), and the step it names.
     Lowered { max_context: u32, plan: T, step: AdaptStep },
-    /// No context the ladder may plan holds every expert: the plan at the
-    /// configured context, as before the ladder existed -- the offloaded
-    /// branch, or its refusal -- and the contexts planned below it, none
-    /// where the context may not adapt or is one step or less.
-    NoneHoldsEveryExpert { plan: Result<T, VramPlanError>, tried: Vec<u32> },
+    /// The plan at the configured context, as before #843 -- the offloaded
+    /// branch, or its refusal: at priority 100, where the context may not
+    /// adapt or is one step or less, where no context below it could be
+    /// planned.
+    NotLowered { plan: Result<T, VramPlanError> },
 }
 
 impl<T> ExpertLadder<T> {
@@ -461,83 +476,131 @@ impl<T> ExpertLadder<T> {
         match self {
             Self::AsConfigured(plan) => (Ok(plan), Vec::new()),
             Self::Lowered { plan, step, .. } => (Ok(plan), vec![step]),
-            Self::NoneHoldsEveryExpert { plan, .. } => (plan, Vec::new()),
+            Self::NotLowered { plan, .. } => (plan, Vec::new()),
         }
     }
 }
 
-/// The experts' ladder (#843, ADR 0063): `plan` at `max_context` first;
-/// kept where it holds every expert. Otherwise, when the context `adapts`
-/// (the profile or the default gave it, beside a KV pool nobody sized),
-/// every multiple of `context_step` below it ([`contexts`]), largest first,
-/// until a plan holds every expert, which is kept with the step that names
-/// the lowered context. The criterion is monotone in the context -- a
-/// smaller one charges no more -- so the first is the largest. Where none
-/// holds every expert, or the context may not adapt, the plan at
-/// `max_context` is the load's, as before the ladder: offloaded, or its
-/// refusal -- the outcome a format whose experts cannot leave the device
-/// refuses by name. An error of `plan` at `max_context` is the load's: no
-/// adaptation lowers what it names. One at a lowered context ends the walk
-/// there, with the configured plan, so the ladder never refuses a start
-/// that loaded before it.
-pub fn adapt_experts<T, E>(
+/// Whether a context whose plan is `left` short, below one `shortfall`
+/// short, saved the context's share at `priority`: `100 - priority` percent
+/// of the shortfall, compared without rounding. A plan that holds every
+/// expert saved the whole shortfall, whatever the priority.
+fn pays_its_share(shortfall: u64, left: u64, priority: u32) -> bool {
+    let saved = u128::from(shortfall.saturating_sub(left));
+    saved * 100 >= u128::from(100 - priority.min(100)) * u128::from(shortfall)
+}
+
+/// The experts' ladder (#843, #861, ADR 0063): `plan` at `max_context`
+/// first, kept where it holds every expert. Otherwise, where the context
+/// `adapts` (the profile or the default gave it, beside a KV pool nobody
+/// sized) and `priority` (`vram.context_priority`) is below 100, every
+/// multiple of `context_step` below it ([`contexts`]), largest first, until a
+/// plan saves the context's share of the configured context's shortfall
+/// ([`pays_its_share`]), kept with the step that names it; the shortfall
+/// falls as the context does, so the first is the fewest steps. Where none
+/// does, the last step planned, one step, the experts paying what is still
+/// missing. At 100, or where the context may not adapt, the plan at
+/// `max_context` is the load's, as before #843: offloaded, or its refusal,
+/// whatever the experts' format (#864: NVFP4 experts offload as trellis ones
+/// do). A lowered context whose plan is refused is no step. An error of
+/// `plan` at `max_context` is the load's: no adaptation lowers what it
+/// names. One at a lowered context ends the walk there, with the configured
+/// plan, so the ladder never refuses a start that loaded before it.
+pub fn adapt_experts<T: std::borrow::Borrow<ignis_core::VramPlan>, E>(
     max_context: u32,
     adapts: bool,
     context_step: u32,
+    priority: u32,
     mut plan: impl FnMut(u32) -> Result<ExpertPlanned<T>, E>,
 ) -> Result<ExpertLadder<T>, E> {
-    let configured = match plan(max_context)? {
-        ExpertPlanned::EveryExpert(plan) => return Ok(ExpertLadder::AsConfigured(plan)),
-        ExpertPlanned::Otherwise(plan) => plan,
-    };
-    let mut tried = Vec::new();
-    if adapts {
+    let configured = plan(max_context)?;
+    if configured.holds_every_expert() {
+        let Ok(plan) = configured.plan else { unreachable!("a plan that holds every expert is a plan") };
+        return Ok(ExpertLadder::AsConfigured(plan));
+    }
+    let shortfall = configured.shortfall;
+    if adapts && priority < 100 && shortfall > 0 {
+        let mut last = None;
         for context in contexts(max_context, context_step).into_iter().skip(1) {
-            tried.push(context);
-            match plan(context) {
-                Ok(ExpertPlanned::EveryExpert(kept)) => {
-                    let step = AdaptStep::MaxContext { from: max_context, to: context, context_step, room: Room::EveryExpert };
-                    return Ok(ExpertLadder::Lowered { max_context: context, plan: kept, step });
-                }
-                Ok(ExpertPlanned::Otherwise(_)) => {}
-                Err(_) => break,
+            let Ok(planned) = plan(context) else {
+                return Ok(ExpertLadder::NotLowered { plan: configured.plan });
+            };
+            let room = if planned.holds_every_expert() { Room::EveryExpert } else { Room::ContextPriority(priority) };
+            let Ok(kept) = planned.plan else { continue };
+            if pays_its_share(shortfall, planned.shortfall, priority) {
+                let step = AdaptStep::MaxContext { from: max_context, to: context, context_step, room };
+                return Ok(ExpertLadder::Lowered { max_context: context, plan: kept, step });
             }
+            last = Some((context, kept));
+        }
+        if let Some((context, kept)) = last {
+            let step = AdaptStep::MaxContext { from: max_context, to: context, context_step, room: Room::ContextPriority(priority) };
+            return Ok(ExpertLadder::Lowered { max_context: context, plan: kept, step });
         }
     }
-    Ok(ExpertLadder::NoneHoldsEveryExpert { plan: configured, tried })
+    Ok(ExpertLadder::NotLowered { plan: configured.plan })
 }
 
-/// The catalog's trellis artifact of Qwen4-35B-A3B (`download/catalog.yaml`),
-/// whose experts the plan can keep on the host: the one an NVFP4 load that
-/// cannot hold its experts names.
-pub const QWEN4_TRELLIS_ID: &str = "qwen4-35b-a3b-trellis-3bpw";
+/// What an expert model's load made of its context (#861, ADR 0063), as its
+/// VRAM plan line and `GET /v1/config`'s `plan` name it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExpertContext {
+    /// The context the profile, the default or the operator gave.
+    pub configured: u32,
+    /// The context the load runs.
+    pub kept: u32,
+    /// `vram.context_priority`, as the load read it.
+    pub priority: u32,
+    /// The settings beside which the priority is ignored
+    /// ([`Self::priority_ignored`]).
+    pub priority_ignored: Option<&'static str>,
+    /// The routed experts' bytes the VRAM plan leaves off the card: every
+    /// expert less the VRAM expert cache, none on the resident branch.
+    pub experts_offloaded_bytes: u64,
+    /// The steps the ladder took.
+    pub adapted: Vec<AdaptStep>,
+    /// The expert cache's split (GitHub #857): the field that decided it,
+    /// the fixed part's bytes, the LRU's and the expert pool's.
+    pub expert_split: crate::runtime::ExpertSplitLine,
+    /// The prefill staging ring the plan names and the load reserves (GitHub
+    /// #858): two layers of the projections outside the fixed part, or the
+    /// two whole layers kept for an image item; none on the resident branch.
+    pub staging_ring_bytes: u64,
+}
 
-/// GitHub #847: the ladder of a file whose experts run on the device only
-/// (NVFP4: no route reads them from the host). Where no context it planned
-/// holds every expert -- the configured plan offloaded, or refused for want
-/// of room -- the load is refused, by what the budget lacks at the smallest
-/// of those contexts (`shortfall`, by context: [`ignis_core::every_expert_shortfall`];
-/// a context it has no reading for, a walk's failed step, is passed over)
-/// and by the trellis artifact that runs the model in that budget. Any
-/// other outcome is the ladder's own: one that holds every expert, or a
-/// refusal of another kind.
-pub fn device_only_experts<T>(
-    ladder: ExpertLadder<T>,
-    max_context: u32,
-    shortfall: impl Fn(u32) -> Option<u64>,
-) -> Result<ExpertLadder<T>, String> {
-    let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = &ladder else { return Ok(ladder) };
-    if matches!(plan, Err(refusal) if !matches!(refusal, VramPlanError::BelowMinimum { .. })) {
-        return Ok(ladder);
+impl ExpertContext {
+    /// The settings `vram.context_priority` is ignored beside, which the
+    /// load names: a context the operator named (`model.max_context`), a KV
+    /// pool they or the profile sized (`vram.kv_pool_bytes`), or both. None beside neither,
+    /// and at 100, which lowers nothing anyway.
+    pub fn priority_ignored(priority: u32, context_named: bool, kv_pool_named: bool) -> Option<&'static str> {
+        if priority >= 100 {
+            return None;
+        }
+        match (context_named, kv_pool_named) {
+            (true, true) => Some("model.max_context, vram.kv_pool_bytes"),
+            (true, false) => Some("model.max_context"),
+            (false, true) => Some("vram.kv_pool_bytes"),
+            (false, false) => None,
+        }
     }
-    let smallest = tried.iter().rev().chain([&max_context]).find_map(|&context| shortfall(context).map(|bytes| (context, bytes)));
-    let Some((context, missing)) = smallest else { return Ok(ladder) };
-    Err(format!(
-        "the routed experts are in the expert format nvfp4, which runs with every expert in VRAM, and the VRAM \
-         budget holds them at no context the plan tried: at {context} tokens it lacks {missing} bytes for every \
-         expert beside one full sequence; name --model-id {QWEN4_TRELLIS_ID}, whose trellis experts the plan \
-         can keep on the host"
-    ))
+
+    /// As `GET /v1/config`'s `plan` writes it, its names the plan line's.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "max_context_configured": self.configured,
+            "max_context": self.kept,
+            "context_priority": self.priority,
+            "context_priority_ignored": self.priority_ignored,
+            "adapted": steps_text(&self.adapted),
+            "experts_offloaded_bytes": self.experts_offloaded_bytes,
+            "expert_split": self.expert_split.split.to_string(),
+            "expert_fixed_bytes": self.expert_split.fixed_bytes,
+            "expert_lru_planned_bytes": self.expert_split.lru_bytes,
+            "expert_pool_bytes": self.expert_split.expert_pool_bytes,
+            "prefill_staging_bytes": self.staging_ring_bytes,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1498,28 +1561,16 @@ mod tests {
             self.lines + self.per_token * u64::from(context) + TABLES + self.experts + self.floor_pages(context) * self.page
         }
 
-        fn plan(&self, context: u32, kv_pool: Option<ignis_core::KvPoolSize>) -> Result<VramPlan, VramPlanError> {
-            self.with_request(context, kv_pool, ignis_core::plan_vram)
-        }
-
-        /// `f` of the request the plan at `context` reads.
-        fn with_request<R>(
-            &self,
-            context: u32,
-            kv_pool: Option<ignis_core::KvPoolSize>,
-            f: impl FnOnce(&ignis_core::VramRequest<'_>) -> R,
-        ) -> R {
-            let page = self.page;
-            let arena = move |pages: u32| u64::from(pages) * page;
-            f(&ignis_core::VramRequest {
+        fn request<'a>(&self, context: u32, arena: &'a dyn Fn(u32) -> u64) -> ignis_core::VramRequest<'a> {
+            ignis_core::VramRequest {
                 mode: VramMode::Explicit { budget_bytes: self.budget, allow_oversubscription: false },
                 free_at_start_bytes: u64::MAX,
                 lines: VramLines { weights: self.lines + self.per_token * u64::from(context), ..VramLines::default() },
-                kv_page_bytes: page,
+                kv_page_bytes: self.page,
                 max_context_tokens: context,
                 retained_slots: 2 * self.lanes,
                 holder_pages: 0,
-                kv_pool,
+                kv_pool: None,
                 residency: Residency::Experts(ignis_core::ExpertResidency {
                     expert_pool_bytes: self.experts,
                     staging_ring_bytes: RING,
@@ -1527,35 +1578,70 @@ mod tests {
                     decode_lanes: self.lanes,
                 }),
                 embedding_pool_named: false,
-                kv_arena_bytes: &arena,
+                kv_arena_bytes: arena,
                 can_page: true,
-            })
+            }
         }
 
-        /// The experts' ladder from `context` on this card, the context left
-        /// to the profile (`adapts`) or not, with every context it planned.
-        fn ladder(&self, context: u32, adapts: bool) -> (ExpertLadder<VramPlan>, Vec<u32>) {
+        fn plan(&self, context: u32) -> Result<VramPlan, VramPlanError> {
+            let page = self.page;
+            ignis_core::plan_vram(&self.request(context, &move |pages: u32| u64::from(pages) * page))
+        }
+
+        /// The plan at `context` and its shortfall, from one request, as the
+        /// load's closure gives them.
+        fn planned(&self, context: u32) -> ExpertPlanned<VramPlan> {
+            let page = self.page;
+            let arena = move |pages: u32| u64::from(pages) * page;
+            let request = self.request(context, &arena);
+            ExpertPlanned::of(ignis_core::plan_vram(&request), ignis_core::expert_shortfall(&request))
+        }
+
+        /// The bytes one 65,536-token step saves on this card: the lines
+        /// that follow the context and the floor's 1,024 pages.
+        fn step(&self) -> u64 {
+            self.per_token * 65_536 + 1_024 * self.page
+        }
+
+        /// The experts' ladder from `context` on this card at `priority`,
+        /// the context left to the profile (`adapts`) or not, with every
+        /// context it planned.
+        fn ladder(&self, context: u32, adapts: bool, priority: u32) -> (ExpertLadder<VramPlan>, Vec<u32>) {
             let mut planned = Vec::new();
-            let ladder = adapt_experts(context, adapts, 65_536, |context| {
+            let ladder = adapt_experts(context, adapts, 65_536, priority, |context| {
                 planned.push(context);
-                Ok::<_, Infallible>(ExpertPlanned::of(self.plan(context, None)))
+                Ok::<_, Infallible>(self.planned(context))
             });
             match ladder {
                 Ok(ladder) => (ladder, planned),
                 Err(never) => match never {},
             }
         }
+
+        /// What the ladder from `context` at `priority` kept: the context,
+        /// the plan's branch and the step it names (empty where it lowered
+        /// nothing).
+        fn kept(&self, context: u32, priority: u32) -> (u32, ignis_core::KvPoolPolicy, String) {
+            match self.ladder(context, true, priority).0 {
+                ExpertLadder::AsConfigured(plan) => (context, plan.kv_pool_policy, String::new()),
+                ExpertLadder::Lowered { max_context, plan, step } => (max_context, plan.kv_pool_policy, step.to_string()),
+                ExpertLadder::NotLowered { plan, .. } => (context, plan.expect("a plan").kv_pool_policy, String::new()),
+            }
+        }
     }
 
-    /// #843: a profile's context at which every expert and one full sequence
-    /// do not fit falls one step at a time to the largest that holds every
-    /// expert, on the device: the plan's resident branch, its expert cache
-    /// every expert and no staging ring. A byte less, one step lower.
+    use ignis_core::KvPoolPolicy::{Offloaded, Resident};
+
+    /// #843 at priority 0, #861's for Qwen4-35B-A3B under `rtx5090`: a
+    /// profile's context at which every expert and one full sequence do not
+    /// fit falls one step at a time to the largest that holds every expert,
+    /// on the device: the plan's resident branch, its expert cache every
+    /// expert and no staging ring. A byte less, one step lower.
     #[test]
     fn an_expert_models_context_falls_to_the_largest_step_that_holds_every_expert() {
         let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
-        assert_eq!(card.plan(1_048_576, None).unwrap().kv_pool_policy, ignis_core::KvPoolPolicy::Offloaded, "not at the profile's");
-        let (ladder, planned) = card.ladder(1_048_576, true);
+        assert_eq!(card.plan(1_048_576).unwrap().kv_pool_policy, Offloaded, "not at the profile's");
+        let (ladder, planned) = card.ladder(1_048_576, true, 0);
         assert_eq!(planned, [1_048_576, 983_040, 917_504]);
         let ExpertLadder::Lowered { max_context, plan, step } = ladder else { panic!("not lowered") };
         assert_eq!(max_context, 917_504);
@@ -1564,80 +1650,159 @@ mod tests {
             AdaptStep::MaxContext { from: 1_048_576, to: 917_504, context_step: 65_536, room: Room::EveryExpert }
         );
         assert_eq!(step.to_string(), "max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in VRAM)");
-        assert_eq!(plan.kv_pool_policy, ignis_core::KvPoolPolicy::Resident);
+        assert_eq!(plan.kv_pool_policy, Resident);
         assert_eq!((plan.expert_cache_bytes, plan.staging_ring_bytes), (card.experts, 0), "every expert, nothing staged");
         assert_eq!(plan.kv_page_count, 917_504 / 64 + 16, "one sequence and the retained slots' pages: the budget's every byte");
 
         let card = card.with_budget(card.budget - 1);
-        let (ladder, planned) = card.ladder(1_048_576, true);
+        let (ladder, planned) = card.ladder(1_048_576, true, 0);
         assert!(matches!(ladder, ExpertLadder::Lowered { max_context: 851_968, .. }), "{planned:?}");
     }
 
-    /// A context at which every expert fits plans once and adapts nothing:
-    /// Qwen4-35B-A3B's trellis experts, about 12.1 GB, in the same budget.
+    /// A context at which every expert fits plans once and adapts nothing,
+    /// at any priority: Qwen4-35B-A3B's trellis experts, about 12.1 GB, in
+    /// the same budget.
     #[test]
     fn a_context_that_holds_every_expert_adapts_nothing() {
         let nvfp4 = QWEN4_NVFP4.holding_every_expert_at(917_504);
         let card = ExpertCard { experts: 12_130_058_240, ..QWEN4_NVFP4 }.with_budget(nvfp4);
-        let (ladder, planned) = card.ladder(1_048_576, true);
-        assert_eq!(planned, [1_048_576]);
-        let ExpertLadder::AsConfigured(plan) = ladder else { panic!("adapted") };
-        assert_eq!(plan, card.plan(1_048_576, None).unwrap());
-        assert_eq!(plan.kv_pool_policy, ignis_core::KvPoolPolicy::Resident);
+        for priority in [0, 50, 100] {
+            let (ladder, planned) = card.ladder(1_048_576, true, priority);
+            assert_eq!(planned, [1_048_576]);
+            let ExpertLadder::AsConfigured(plan) = ladder else { panic!("adapted") };
+            assert_eq!(plan, card.plan(1_048_576).unwrap());
+            assert_eq!(plan.kv_pool_policy, Resident);
+        }
     }
 
-    /// When no step holds every expert the plan is the configured context's,
-    /// today's, the offloaded one or its refusal, every lower context tried
-    /// and said so; a context of one step or less has nothing below it.
+    /// #861 against #843, the one place they differ: where no step holds
+    /// every expert, priority 0 no longer plans the configured context. The
+    /// context pays all it can, down to its last step, one step, and the
+    /// experts the rest, offloaded there; #843 planned the configured
+    /// context, which priority 100 still does, as before #843. A context of
+    /// one step or less has nothing below it.
     #[test]
-    fn when_no_step_holds_every_expert_the_plan_is_the_configured_ones() {
+    fn at_priority_0_where_no_step_holds_every_expert_the_context_goes_to_its_last_step() {
         let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(65_536) - 1);
-        let (ladder, planned) = card.ladder(1_048_576, true);
+        let (ladder, planned) = card.ladder(1_048_576, true, 0);
         assert_eq!(planned.len(), 16, "the profile's context and every step below it");
-        let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = ladder else { panic!("held") };
-        assert_eq!(tried, planned[1..]);
-        assert_eq!(plan, card.plan(1_048_576, None), "today's plan, unchanged");
-        assert_eq!(plan.unwrap().kv_pool_policy, ignis_core::KvPoolPolicy::Offloaded);
+        let ExpertLadder::Lowered { max_context, plan, step } = ladder else { panic!("not lowered") };
+        assert_eq!(max_context, 65_536);
+        assert_eq!(plan, card.plan(65_536).unwrap());
+        assert_eq!(plan.kv_pool_policy, Offloaded);
+        assert_eq!(step.to_string(), "max_context 1048576 -> 65536 (adapt_context_step 65536, context_priority 0, experts offloaded)");
+        // One byte short of every expert at the last step, and the ring.
+        assert_eq!(card.experts - plan.expert_cache_bytes, 1 + RING + (8_192 - (1_024 + 16)) * card.page, "and 524,288 tokens of pool");
+
+        let (ladder, planned) = card.ladder(1_048_576, true, 100);
+        assert_eq!(planned, [1_048_576], "100: one plan, the configured context's");
+        let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
+        assert_eq!(plan, card.plan(1_048_576), "today's plan, unchanged");
+        assert_eq!(plan.unwrap().kv_pool_policy, Offloaded);
 
         let short = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(40_960) - 1);
-        let (ladder, planned) = short.ladder(40_960, true);
+        let (ladder, planned) = short.ladder(40_960, true, 0);
         assert_eq!(planned, [40_960]);
-        assert!(matches!(ladder, ExpertLadder::NoneHoldsEveryExpert { ref tried, .. } if tried.is_empty()));
+        assert!(matches!(ladder, ExpertLadder::NotLowered { .. }));
 
-        // Refused at the configured context: the refusal, as it was.
+        // Refused at every context: the configured context's refusal, as it
+        // was, every step tried.
         let tight = card.with_budget(card.lines + 1);
-        let (ladder, _) = tight.ladder(1_048_576, true);
-        let ExpertLadder::NoneHoldsEveryExpert { plan, .. } = ladder else { panic!("held") };
-        assert_eq!(plan, tight.plan(1_048_576, None));
-        assert!(matches!(plan, Err(VramPlanError::BelowMinimum { .. })));
+        let (ladder, planned) = tight.ladder(1_048_576, true, 0);
+        let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
+        assert_eq!((plan, planned.len()), (tight.plan(1_048_576), 16));
+        assert!(matches!(tight.plan(1_048_576), Err(VramPlanError::BelowMinimum { .. })));
+
+        // Refused at the configured context, whose offloaded pool is one
+        // sequence of 1,048,576 tokens, and not below it: priority 100
+        // refuses as before, 0 loads at the last step.
+        let refused_here = card.with_budget(
+            card.lines + card.per_token * 1_048_576 + RING + TABLES + card.floor_pages(1_048_576) * card.page - 1,
+        );
+        assert!(matches!(refused_here.plan(1_048_576), Err(VramPlanError::BelowMinimum { .. })));
+        let (ladder, _) = refused_here.ladder(1_048_576, true, 100);
+        assert!(matches!(ladder, ExpertLadder::NotLowered { plan: Err(VramPlanError::BelowMinimum { .. }), .. }));
+        assert_eq!(refused_here.kept(1_048_576, 0).0, 65_536);
+    }
+
+    /// #861: between the two, the context pays `100 - priority` percent of
+    /// the shortfall, lowered by the fewest steps that save at least that
+    /// share, and the experts pay the rest. Four steps short at the
+    /// profile's 1,048,576 tokens: 0 takes four, every expert on the card;
+    /// 25 three, 50 two, 75 one, the experts offloaded by what is still
+    /// missing and the staging ring; 100 none.
+    #[test]
+    fn between_0_and_100_the_context_pays_its_share_and_the_experts_the_rest() {
+        let step = QWEN4_NVFP4.step();
+        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(1_048_576) - 4 * step);
+        let text = |to: u32, priority: u32| {
+            format!("max_context 1048576 -> {to} (adapt_context_step 65536, context_priority {priority}, experts offloaded)")
+        };
+        assert_eq!(card.kept(1_048_576, 0), (786_432, Resident, "max_context 1048576 -> 786432 (adapt_context_step 65536, every expert in VRAM)".into()));
+        assert_eq!(card.kept(1_048_576, 25), (851_968, Offloaded, text(851_968, 25)));
+        assert_eq!(card.kept(1_048_576, 50), (917_504, Offloaded, text(917_504, 50)));
+        assert_eq!(card.kept(1_048_576, 75), (983_040, Offloaded, text(983_040, 75)));
+        assert_eq!(card.kept(1_048_576, 100), (1_048_576, Offloaded, String::new()));
+
+        // At 50 the experts pay the other two steps, and the ring their
+        // staging takes: the offloaded pool is one sequence at this context.
+        let ExpertLadder::Lowered { plan, .. } = card.ladder(1_048_576, true, 50).0 else { panic!("not lowered") };
+        assert_eq!(card.experts - plan.expert_cache_bytes, 2 * step + RING);
+
+        // One byte more short: two steps no longer save half, three do; at
+        // 0, four steps leave a byte, five hold every expert.
+        let card = card.with_budget(card.budget - 1);
+        assert_eq!(card.kept(1_048_576, 50).0, 851_968);
+        assert_eq!(card.kept(1_048_576, 0), (720_896, Resident, "max_context 1048576 -> 720896 (adapt_context_step 65536, every expert in VRAM)".into()));
+    }
+
+    /// #861 on Flash-Next: the same split. Three steps short at its
+    /// `rtx5090` context, 589,824 tokens: 0 takes three, every expert on the
+    /// card; 50 the fewest that save half, two; 100 none. On the 5090's own
+    /// budget its experts are past the card at every context: 0 and 50 both
+    /// go to the last step, no step saving their share.
+    #[test]
+    fn flash_next_splits_its_shortfall_the_same_way() {
+        let step = FLASH_NEXT_5090.step();
+        let card = FLASH_NEXT_5090.with_budget(FLASH_NEXT_5090.holding_every_expert_at(589_824) - 3 * step);
+        assert_eq!(card.kept(589_824, 0).0, 393_216);
+        assert_eq!(card.kept(589_824, 0).1, Resident);
+        assert_eq!(card.kept(589_824, 50).0, 458_752);
+        assert_eq!(card.kept(589_824, 50).1, Offloaded);
+        assert_eq!(card.kept(589_824, 100), (589_824, Offloaded, String::new()));
+        for priority in [0, 50] {
+            let (context, policy, step) = FLASH_NEXT_5090.kept(589_824, priority);
+            assert_eq!((context, policy), (65_536, Offloaded), "{priority}");
+            assert_eq!(step, format!("max_context 589824 -> 65536 (adapt_context_step 65536, context_priority {priority}, experts offloaded)"));
+        }
     }
 
     /// A context the operator named, or one beside a KV pool they sized
-    /// (`EngineShape::experts_adapt_context` says which), is never lowered:
-    /// one plan, today's.
+    /// (`EngineShape::experts_adapt_context` says which), is never lowered,
+    /// whatever the priority: one plan, today's.
     #[test]
     fn a_context_that_may_not_adapt_is_planned_once_as_configured() {
         let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
-        let (ladder, planned) = card.ladder(1_048_576, false);
-        assert_eq!(planned, [1_048_576]);
-        let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = ladder else { panic!("lowered") };
-        assert!(tried.is_empty());
-        assert_eq!(plan, card.plan(1_048_576, None));
+        for priority in [0, 50, 100] {
+            let (ladder, planned) = card.ladder(1_048_576, false, priority);
+            assert_eq!(planned, [1_048_576]);
+            let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
+            assert_eq!(plan, card.plan(1_048_576));
+        }
     }
 
-    /// Flash-Next under `rtx5090`: its experts fit at no context, so its
-    /// plan is the one it was, offloaded at the profile's 589,824 tokens,
-    /// and the load names no step.
+    /// Flash-Next under `rtx5090`, its priority 100: planned once, at the
+    /// profile's 589,824 tokens, offloaded, the plan it was before #843, and
+    /// the load names no step. (#843 planned its eight steps below too, and
+    /// came back to the same plan.)
     #[test]
     fn flash_next_on_the_rtx5090_plans_as_before() {
-        let (ladder, planned) = FLASH_NEXT_5090.ladder(589_824, true);
-        assert_eq!(planned.len(), 9, "589,824 and its eight steps");
-        let ExpertLadder::NoneHoldsEveryExpert { plan, .. } = ladder else { panic!("held") };
-        let today = FLASH_NEXT_5090.plan(589_824, None);
-        assert_eq!(plan, today);
-        assert_eq!(today.unwrap().kv_pool_policy, ignis_core::KvPoolPolicy::Offloaded);
-        let (plan, steps) = FLASH_NEXT_5090.ladder(589_824, true).0.into_plan();
-        assert_eq!((plan, steps_text(&steps)), (FLASH_NEXT_5090.plan(589_824, None), String::new()));
+        let (ladder, planned) = FLASH_NEXT_5090.ladder(589_824, true, 100);
+        assert_eq!(planned, [589_824]);
+        let today = FLASH_NEXT_5090.plan(589_824);
+        assert_eq!(today.as_ref().unwrap().kv_pool_policy, Offloaded);
+        let (plan, steps) = ladder.into_plan();
+        assert_eq!((plan, steps_text(&steps)), (today, String::new()));
     }
 
     /// A load that cannot be planned as configured is refused as it was,
@@ -1646,82 +1811,24 @@ mod tests {
     /// loaded before it.
     #[test]
     fn only_the_configured_contexts_planning_failure_refuses_the_start() {
-        let refused = adapt_experts(1_048_576, true, 65_536, |_| Err::<ExpertPlanned<VramPlan>, _>("the leaf cannot plan that"));
+        let refused = adapt_experts(1_048_576, true, 65_536, 0, |_| Err::<ExpertPlanned<VramPlan>, _>("the leaf cannot plan that"));
         assert_eq!(refused.err(), Some("the leaf cannot plan that"));
 
         let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
-        let mut planned = Vec::new();
-        let ladder = adapt_experts(1_048_576, true, 65_536, |context| {
-            planned.push(context);
-            if context < 1_048_576 {
-                return Err("the leaf cannot plan that");
-            }
-            Ok(ExpertPlanned::of(card.plan(context, None)))
-        })
-        .expect("the configured plan");
-        assert_eq!(planned, [1_048_576, 983_040], "the walk ends at the failure");
-        let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = ladder else { panic!("lowered") };
-        assert_eq!((plan, tried), (card.plan(1_048_576, None), vec![983_040]));
-    }
-
-    /// The bytes `card`'s budget lacks for every expert at a context, as the
-    /// plan reads them.
-    fn shortfall(card: &ExpertCard) -> impl Fn(u32) -> Option<u64> + '_ {
-        move |context| card.with_request(context, None, ignis_core::every_expert_shortfall)
-    }
-
-    /// GitHub #847: NVFP4 experts run on the device only, so where no
-    /// context of the ladder holds them the load is refused, naming what the
-    /// budget lacks at the smallest context it tried and the trellis
-    /// artifact; a byte more and the ladder keeps the step that holds them.
-    #[test]
-    fn an_nvfp4_load_no_context_holds_is_refused_with_the_missing_bytes_and_the_trellis_id() {
-        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(65_536) - 1);
-        let (ladder, planned) = card.ladder(1_048_576, true);
-        assert_eq!(planned.last(), Some(&65_536));
-        let refused = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect_err("no context holds every expert");
-        assert!(
-            refused.contains("nvfp4") && refused.contains("at 65536 tokens it lacks 1 bytes") && refused.contains(QWEN4_TRELLIS_ID),
-            "{refused}"
-        );
-
-        let held = card.with_budget(card.budget + 1);
-        let (ladder, _) = held.ladder(1_048_576, true);
-        let kept = device_only_experts(ladder, 1_048_576, shortfall(&held)).expect("65,536 tokens hold every expert");
-        assert!(matches!(kept, ExpertLadder::Lowered { max_context: 65_536, .. }));
-    }
-
-    /// A context that may not adapt is refused at itself, by what it lacks
-    /// there; a configured plan refused for want of room is refused the same
-    /// way, and one refused for another reason keeps its own words.
-    #[test]
-    fn an_nvfp4_load_at_a_named_context_is_refused_at_it() {
-        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
-        let (ladder, _) = card.ladder(1_048_576, false);
-        let refused = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect_err("a named context");
-        let missing = card.holding_every_expert_at(1_048_576) - card.budget;
-        assert!(refused.contains(&format!("at 1048576 tokens it lacks {missing} bytes")), "{refused}");
-
-        let tight = card.with_budget(card.lines + 1);
-        let (ladder, _) = tight.ladder(1_048_576, false);
-        assert!(matches!(ladder, ExpertLadder::NoneHoldsEveryExpert { plan: Err(VramPlanError::BelowMinimum { .. }), .. }));
-        let refused = device_only_experts(ladder, 1_048_576, shortfall(&tight)).expect_err("refused for want of room");
-        assert!(refused.contains(QWEN4_TRELLIS_ID), "{refused}");
-
-        let other = ExpertLadder::<VramPlan>::NoneHoldsEveryExpert {
-            plan: Err(VramPlanError::BudgetAboveFree { budget_bytes: 2, free_bytes: 1 }),
-            tried: Vec::new(),
-        };
-        let kept = device_only_experts(other, 1_048_576, |_| Some(1));
-        assert!(matches!(kept, Ok(ExpertLadder::NoneHoldsEveryExpert { plan: Err(VramPlanError::BudgetAboveFree { .. }), .. })));
-    }
-
-    /// The trellis artifact the refusal names is the catalog's
-    /// Qwen4-35B-A3B entry.
-    #[test]
-    fn the_trellis_artifact_an_nvfp4_refusal_names_is_the_catalogs() {
-        let entry = crate::download::catalog::Catalog::built_in().entry(QWEN4_TRELLIS_ID).expect("a built-in entry");
-        assert_eq!(entry.family(), Some(ignis_core::compute::ModelFamily::Qwen4_35bA3b));
+        for priority in [0, 50] {
+            let mut planned = Vec::new();
+            let ladder = adapt_experts(1_048_576, true, 65_536, priority, |context| {
+                planned.push(context);
+                if context < 1_048_576 {
+                    return Err("the leaf cannot plan that");
+                }
+                Ok(card.planned(context))
+            })
+            .expect("the configured plan");
+            assert_eq!(planned, [1_048_576, 983_040], "the walk ends at the failure");
+            let ExpertLadder::NotLowered { plan } = ladder else { panic!("lowered") };
+            assert_eq!(plan, card.plan(1_048_576));
+        }
     }
 
     /// The closure's own failure ends the ladder where it happened.

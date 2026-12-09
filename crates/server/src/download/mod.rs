@@ -476,6 +476,57 @@ mod tests {
         assert_eq!(artifact_source(&settings, |_| true, never_asked), ArtifactSource::Use(dir.join("qwen3_8_27b_trellis_sc30-v2.ninfer")));
     }
 
+    /// ADR 0108, GitHub #865: the file Qwen4-35B-A3B's family name answers
+    /// with on each card, as a start naming `qwen4-35b-a3b` loads it and
+    /// `model download qwen4-35b-a3b` fetches it: the NVFP4 file on a
+    /// Blackwell card of 32 GB or more (the 32 GB class, a total of no class
+    /// above it, the 96 GB class) and with no card read; the trellis file on
+    /// every card older than Blackwell, whatever its memory, and on a
+    /// Blackwell card below 32 GB, down to the 12 GB class, the trellis file's
+    /// own (GitHub #863), so every card of these loads the family. The other
+    /// file goes by its id: the trellis file beside the NVFP4 one, while the
+    /// NVFP4 file's id is refused by class on a Blackwell card below 32 GB
+    /// and by generation on an older card. Beside the download's own test of
+    /// the family name (`command.rs`) and the catalog's
+    /// (`catalog.rs`), it adds the start's half and the older cards of 32, 48
+    /// and 96 GiB.
+    #[test]
+    fn qwen4_35b_a3bs_name_starts_and_fetches_nvfp4_on_blackwell_from_32gb_and_trellis_on_every_other_card() {
+        use crate::config::profile::testing::{reading, rtx_5090};
+        use crate::config::profile::CardReading;
+        let catalog = catalog::testing::built_in();
+        let (name, nvfp4, trellis) = ("qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4", "qwen4-35b-a3b-trellis-3bpw");
+        let fetched = |id: &str, card: Option<&CardReading>| {
+            command::entries_to_fetch(&catalog, &[id.to_owned()], false, crate::config::DEFAULT_MODEL, card).map(|entries| entries.into_iter().map(|entry| entry.id).collect::<Vec<_>>())
+        };
+        for card in [None, Some(rtx_5090())] {
+            let card = card.as_ref();
+            assert_eq!(start_model(&catalog, name, card), Ok(nvfp4.to_owned()), "{card:?}");
+            assert_eq!(fetched(name, card), Ok(vec![nvfp4.to_owned()]), "{card:?}");
+        }
+        let (n, t) = (nvfp4, trellis);
+        // The file chosen at 12, 16, 24, 32, 48 (a total of no class) and 96 GiB, and how the NVFP4 file's id is refused
+        // where the trellis file is chosen.
+        for (generation, (major, minor), chosen, nvfp4_refused) in [
+            ("Ampere", (8, 6), [t, t, t, t, t, t], "model_above_gpu_generation"),
+            ("Ada", (8, 9), [t, t, t, t, t, t], "model_above_gpu_generation"),
+            ("Blackwell", (12, 0), [t, t, t, n, n, n], "model_above_card_class"),
+        ] {
+            for (gib, chosen) in [12u64, 16, 24, 32, 48, 96].into_iter().zip(chosen) {
+                let card = reading(gib << 30, &format!("NVIDIA RTX ({generation}, {gib} GiB)"), major, minor);
+                assert!(catalog.refusal_on(chosen, Some(&card)).is_none(), "{}: the file chosen loads there", card.name);
+                assert_eq!(start_model(&catalog, name, Some(&card)), Ok(chosen.to_owned()), "{}", card.name);
+                assert_eq!(fetched(name, Some(&card)), Ok(vec![chosen.to_owned()]), "{}", card.name);
+                if chosen == nvfp4 {
+                    assert_eq!(start_model(&catalog, trellis, Some(&card)), Ok(trellis.to_owned()), "{}", card.name);
+                    assert_eq!(fetched(trellis, Some(&card)), Ok(vec![trellis.to_owned()]), "{}", card.name);
+                } else {
+                    assert_eq!(start_model(&catalog, nvfp4, Some(&card)).map_err(|refusal| refusal.code()), Err(nvfp4_refused), "{}", card.name);
+                }
+            }
+        }
+    }
+
     /// The start options a configuration resolves to on a card of `total`
     /// bytes, as `main` reads them (`config::resolve_on`, the probe injected).
     fn start_config_on(total: u64) -> crate::config::Config {
@@ -742,10 +793,10 @@ mod tests {
     /// Spec #474, `main`'s start path on an RTX 3090 (24 GiB, 8.6): a start
     /// with no artifact named, under `rtx-24gb`, serves the 27B's default id
     /// from the 16 GB entry, which states no generation, under its own id, and
-    /// one naming Swift 1.5 from Swift's 16 GB build (GitHub #529); one naming
-    /// Flash-Next, the image model or Qwen4-35B-A3B (GitHub #808) is refused
-    /// before anything is fetched, by
-    /// generation, naming the card and its capability.
+    /// one naming Swift 1.5 from Swift's 16 GB build (GitHub #529), and one
+    /// naming Qwen4-35B-A3B from its trellis file (GitHub #862); one naming
+    /// Flash-Next or the image model is refused before anything is fetched,
+    /// by generation, naming the card and its capability.
     #[test]
     fn a_start_on_an_rtx_3090_serves_the_16gb_entry_and_refuses_the_blackwell_only_ones() {
         use crate::config::profile::Card;
@@ -759,7 +810,9 @@ mod tests {
         assert_eq!(serving.model, "qwen3.8-27b-16g");
         let options = start_config_reading(&["--model-id", "swift-1.5-27b"], Card::Read(rtx_3090()));
         assert_eq!(start_model(&catalog, &options.model, options.card()).unwrap(), "swift-1.5-27b-16g");
-        for model in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"] {
+        let options = start_config_reading(&["--model-id", "qwen4-35b-a3b"], Card::Read(rtx_3090()));
+        assert_eq!(start_model(&catalog, &options.model, options.card()).unwrap(), "qwen4-35b-a3b-trellis-3bpw");
+        for model in ["qwen3.8-flash-next", "ignis-image-2.1-turbo"] {
             let options = start_config_reading(&["--model-id", model], Card::Read(rtx_3090()));
             let refusal = start_model(&catalog, &options.model, options.card()).unwrap_err();
             assert_eq!(refusal.code(), "model_above_gpu_generation", "{model}");

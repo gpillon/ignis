@@ -70,14 +70,16 @@
 # IGNIS_ARTIFACT_27B_12G ?= /path/to/models/qwen3_8_27b_trellis_ig28-v2.ninfer
 # Test fixtures: the out-of-domain chunks Flash-Next's reference tests take
 # their questions from, its expert-residency traces, a converter dry run's
-# record, Qwen4-35B-A3B's prompt token dumps (#813's taps) and the DFlash2
-# reference drafts read on them, the speech study's disk (models, clips,
-# dictations).
+# record, Qwen4-35B-A3B's prompt token dumps (#813's taps), the DFlash2
+# reference drafts read on them and its recorded decode routing (#855:
+# records/ in, work/ and traces/ out), the speech study's disk (models,
+# clips, dictations).
 # IGNIS_FLASH_NEXT_CHUNKS ?= /path/to/fixtures/flash-next/chunks.json
 # IGNIS_FLASH_NEXT_TRACES ?= /path/to/fixtures/flash-next-residency-study-proxy
 # IGNIS_FLASH_NEXT_DRY_RUN ?= /path/to/fixtures/fn-dryrun-report
 # IGNIS_QWEN4_TEXTS ?= /path/to/fixtures/qwen4-taps
 # IGNIS_QWEN4_DFLASH2_REFERENCE ?= /path/to/fixtures/qwen4-dflash2/fp64-oracle.json
+# IGNIS_QWEN4_TRACES ?= /path/to/fixtures/qwen4-routing-traces
 # IGNIS_SPEECH_STUDY ?= /path/to/fixtures/speech-study
 # The reference engine's checkout (ninfer, at the commit kernel/vendor pins):
 # the vendoring tool's source check, the converters' comparisons and the

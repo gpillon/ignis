@@ -3,12 +3,14 @@
 //! into eight K-class pools, the prefill staging ring. Pure arithmetic over
 //! numbers the loader has measured or read from the artifact.
 
+use ignis_core::compute::ModelFamily;
 use ignis_core::residency::{
-    ExpertCachePlanError, ExpertCacheRequest, ExpertCatalog, ExpertTraffic, DEFAULT_HOST_MARGIN_BYTES,
-    HostPlanError, HostPlanRequest, KBits, MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES,
-    MEASURED_THREE_ROW_PREFETCH_BUDGET_BYTES, Projection, ProjectionId, default_prefetch_budget, human_bytes,
-    holds_every_expert, min_slots_per_class, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
-    residency_table_bytes, staging_ring_bytes_for, warm_start_order,
+    expert_cache_floor_bytes, ExpertCachePlanError, ExpertCacheRequest, ExpertCatalog, ExpertSplit, ExpertTraffic,
+    DEFAULT_HOST_MARGIN_BYTES, HostPlanError, HostPlanRequest, KBits, MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES,
+    MEASURED_THREE_ROW_PREFETCH_BUDGET_BYTES, PinnedExperts, Projection, ProjectionId, default_prefetch_budget, fixed_part,
+    human_bytes, holds_every_expert, min_slots_per_class, pin_hot_experts, plan_expert_cache, plan_host,
+    prefill_staging_ring_bytes, residency_table_bytes, settle_staging_ring, settle_staging_ring_keeping_items,
+    staging_ring_bytes_for, staging_ring_bytes_outside, staging_ring_bytes_reserved, warm_start_order,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -414,7 +416,9 @@ fn a_set_of_experts_that_fits_whole_is_resident_however_small() {
 /// The two plans a load makes, on a 32 GB card with Qwen4-35B-A3B's experts:
 /// 40 layers of 256, each 2048 x 512 in gate, up and down at 3 bits, 11.25 GiB
 /// in all. Every expert is in VRAM with no ring to stage through, the KV pool
-/// takes the rest, and the 12 GiB floor has nothing to say.
+/// takes the rest, and the floor has nothing to say. On a 16 GB card's budget
+/// the experts offload, and the model's own floor (GitHub #857), not
+/// Flash-Next's 12 GiB, decides whether the cache is enough.
 #[test]
 fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
     use ignis_core::{ExpertResidency, KvPoolPolicy, Residency, VramLines, VramMode, VramRequest, plan_vram};
@@ -426,7 +430,7 @@ fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
     let traffic = ExpertTraffic::new(&catalog, vec![1; 40 * 256]).expect("traffic");
     let tables = residency_table_bytes(40, 256, 8192, 16);
     let page_bytes = 200_000;
-    let plan = |budget_bytes| {
+    let plan = |budget_bytes, floor_bytes| {
         let vram = plan_vram(&VramRequest {
             mode: VramMode::Explicit { budget_bytes, allow_oversubscription: false },
             free_at_start_bytes: budget_bytes,
@@ -452,7 +456,7 @@ fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
             planned_bytes: vram.total_bytes - vram.residency_bytes - vram.expert_cache_bytes,
             staging_ring_bytes: vram.staging_ring_bytes,
             table_bytes: tables,
-            floor_bytes: ignis_core::residency::EXPERT_CACHE_FLOOR_BYTES,
+            floor_bytes,
             allow_below_floor: false,
             catalog: &catalog,
             traffic: &traffic,
@@ -460,15 +464,26 @@ fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
         });
         (vram, cache)
     };
-    let (vram, cache) = plan(30 * GIB);
+    let qwen4_floor = expert_cache_floor_bytes(ModelFamily::Qwen4_35bA3b);
+    let (vram, cache) = plan(30 * GIB, qwen4_floor);
     assert_eq!((vram.kv_pool_policy, vram.staging_ring_bytes, vram.expert_cache_bytes), (KvPoolPolicy::Resident, 0, total));
     let cache = cache.expect("resident, whatever the floor");
     assert_eq!((cache.pooled_bytes(), cache.below_floor), (total, false));
     assert!(holds_every_expert(&catalog, cache.cache_bytes), "no expert has a copy in host RAM (ADR 0054)");
-    // A 16 GB card's budget holds no whole set, and the floor is asked again.
-    let (vram, cache) = plan(15 * GIB);
+    // A 16 GB card's budget holds no whole set, and the floor is asked again:
+    // the model's own lets the offloaded cache through, Flash-Next's would not.
+    let (vram, cache) = plan(15 * GIB, qwen4_floor);
     assert_eq!(vram.kv_pool_policy, KvPoolPolicy::Offloaded);
-    assert!(matches!(cache, Err(ExpertCachePlanError::BelowFloor { .. })), "{cache:?}");
+    let cache = cache.expect("above Qwen4-35B-A3B's floor");
+    assert!(cache.cache_bytes > qwen4_floor && cache.cache_bytes < 12 * GIB, "{}", cache.cache_bytes);
+    let (_, flash_next_floor) = plan(15 * GIB, expert_cache_floor_bytes(ModelFamily::FlashNext));
+    assert!(matches!(flash_next_floor, Err(ExpertCachePlanError::BelowFloor { .. })), "{flash_next_floor:?}");
+    // Below its own floor it is refused, naming the bytes missing.
+    let (vram, cache) = plan(10 * GIB, qwen4_floor);
+    let Err(ExpertCachePlanError::BelowFloor { cache_bytes, floor_bytes, .. }) = cache else { panic!("{cache:?}") };
+    assert_eq!((cache_bytes, floor_bytes), (vram.expert_cache_bytes, qwen4_floor));
+    let missing = format!("{} bytes below its {qwen4_floor}-byte floor", qwen4_floor - cache_bytes);
+    assert!(cache.unwrap_err().to_string().contains(&missing), "{missing}");
 }
 
 #[test]
@@ -566,11 +581,230 @@ fn the_staging_ring_holds_two_of_the_heaviest_layer() {
 fn a_cache_that_holds_every_expert_reserves_no_staging_ring() {
     let catalog = catalog();
     assert_eq!(catalog.total_bytes(), 900 + 1_225);
-    let at = |cache_bytes| (holds_every_expert(&catalog, cache_bytes), staging_ring_bytes_for(&catalog, cache_bytes));
+    let none = PinnedExperts::default();
+    let at = |cache_bytes| (holds_every_expert(&catalog, cache_bytes), staging_ring_bytes_for(&catalog, cache_bytes, &none));
     assert_eq!(at(2_125), (true, 0));
     assert_eq!(at(12 << 30), (true, 0));
     assert_eq!(at(2_124), (false, 2 * 1_225));
     assert_eq!(at(0), (false, 2 * 1_225));
+}
+
+/// GitHub #858: the ring holds two layers of the projections outside the
+/// fixed part, the heaviest such layer's twice. Nothing fixed, it is today's
+/// two whole layers, byte for byte; fixing an expert of the heaviest layer
+/// takes the ring down to what the next heaviest leaves outside. A projection
+/// the LRU holds counts as non-resident: only the fixed part is taken off.
+#[test]
+fn the_staging_ring_holds_two_layers_of_the_projections_outside_the_fixed_part() {
+    let catalog = catalog();
+    // (1, 0) the hottest, then (0, 0): the fixed part's walk order.
+    let traffic = ExpertTraffic::new(&catalog, vec![5, 0, 1, 9, 2, 1]).expect("traffic");
+    let fixed = |bytes| pin_hot_experts(&catalog, &traffic, [8; 8], 0, bytes);
+    assert_eq!(staging_ring_bytes_outside(&catalog, &PinnedExperts::default()), prefill_staging_ring_bytes(&catalog));
+    assert_eq!(staging_ring_bytes_outside(&catalog, &fixed(0)), 2 * 1_225);
+    // (1, 0) fixed, 400 + 100: layer 1 keeps 725 outside, so layer 0's 900 is the heaviest.
+    assert_eq!(fixed(500).bytes, 500);
+    assert_eq!(staging_ring_bytes_outside(&catalog, &fixed(500)), 2 * 900);
+    // And (0, 0), 200 + 100: layer 0 keeps 600, layer 1's 725 the heaviest.
+    assert_eq!(fixed(501).bytes, 800);
+    assert_eq!(staging_ring_bytes_outside(&catalog, &fixed(501)), 2 * 725);
+    // Beside a cache one byte short of every expert, the fixed part's ring.
+    assert_eq!(staging_ring_bytes_for(&catalog, 2_124, &fixed(501)), 2 * 725);
+    assert_eq!(staging_ring_bytes_for(&catalog, 2_125, &fixed(501)), 0, "device-only: no ring");
+    // The load reserves the plan's ring where it is wider, its own else; a
+    // device-only load none, whatever the plan's.
+    let reserved = |cache, planned| staging_ring_bytes_reserved(&catalog, cache, &fixed(501), planned);
+    assert_eq!((reserved(2_124, 0), reserved(2_124, 1_000), reserved(2_124, 2_450)), (1_450, 1_450, 2_450));
+    assert_eq!(reserved(2_125, 2_450), 0, "device-only: no ring");
+}
+
+/// Forty layers of 32 experts, every projection K = 2 (1,000 + 500 bytes an
+/// expert, 48,000 a layer, 1,920,000 in all), the calibration traffic falling
+/// with the expert's id in every layer alike, so the fixed part's walk takes
+/// one expert id across every layer before the next.
+fn forty_layers() -> (ExpertCatalog, ExpertTraffic) {
+    let map = vec![(KBits::K2, KBits::K2); 40 * 32];
+    let catalog = ExpertCatalog::new(40, 32, map, [1_000, 0, 0, 0, 500, 0, 0, 0]).expect("catalog");
+    let traffic = ExpertTraffic::new(&catalog, (0..40 * 32).map(|i| 100 - i % 32).collect()).expect("traffic");
+    (catalog, traffic)
+}
+
+const FORTY_LAYERS_TABLES: u64 = 3_000;
+/// Every class keeps four LRU slots.
+const FORTY_LAYERS_KEEP: u32 = 4;
+
+/// An offloaded plan over `catalog` at one lane: its KV pool one page of one
+/// byte, today's ring of two whole layers, the tables, and `cache_bytes` left
+/// to the expert cache.
+fn offloaded_plan(catalog: &ExpertCatalog, cache_bytes: u64) -> ignis_core::VramPlan {
+    use ignis_core::{ExpertResidency, KvPoolPolicy, Residency, VramLines, VramMode, VramRequest, plan_vram};
+    let ring = prefill_staging_ring_bytes(catalog);
+    let budget = 1 + ring + FORTY_LAYERS_TABLES + cache_bytes;
+    let vram = plan_vram(&VramRequest {
+        mode: VramMode::Explicit { budget_bytes: budget, allow_oversubscription: false },
+        free_at_start_bytes: budget,
+        lines: VramLines::default(),
+        kv_page_bytes: 1,
+        max_context_tokens: 64,
+        retained_slots: 0,
+        holder_pages: 0,
+        kv_pool: None,
+        residency: Residency::Experts(ExpertResidency {
+            expert_pool_bytes: catalog.total_bytes(),
+            staging_ring_bytes: ring,
+            table_bytes: FORTY_LAYERS_TABLES,
+            decode_lanes: 1,
+        }),
+        embedding_pool_named: false,
+        kv_arena_bytes: &|pages: u32| u64::from(pages),
+        can_page: true,
+    })
+    .expect("plan");
+    assert_eq!((vram.kv_pool_policy, vram.expert_cache_bytes, vram.staging_ring_bytes), (KvPoolPolicy::Offloaded, cache_bytes, ring));
+    vram
+}
+
+/// The ring a load whose cache holds `cache_bytes` reserves, split by `split`:
+/// the class pools, the fixed part out of them, and the ring beside it.
+fn ring_at(catalog: &ExpertCatalog, traffic: &ExpertTraffic, split: ExpertSplit, cache_bytes: u64) -> Option<u64> {
+    let fixed = fixed_at(catalog, traffic, split, cache_bytes)?;
+    Some(staging_ring_bytes_for(catalog, cache_bytes, &fixed))
+}
+
+/// The fixed part a load whose cache holds `cache_bytes` splits off by
+/// `split`, out of the class pools.
+fn fixed_at(catalog: &ExpertCatalog, traffic: &ExpertTraffic, split: ExpertSplit, cache_bytes: u64) -> Option<PinnedExperts> {
+    let pools = plan_expert_cache(&ExpertCacheRequest {
+        budget_bytes: cache_bytes + FORTY_LAYERS_TABLES,
+        planned_bytes: 0,
+        staging_ring_bytes: 0,
+        table_bytes: FORTY_LAYERS_TABLES,
+        floor_bytes: 0,
+        allow_below_floor: false,
+        catalog,
+        traffic,
+        min_slots: FORTY_LAYERS_KEEP,
+    })
+    .ok()?;
+    fixed_part(catalog, traffic, pools.capacity(), FORTY_LAYERS_KEEP, split).ok()
+}
+
+/// GitHub #858: the offloaded plan settles its ring on the fixed part its
+/// cache holds. The bytes the ring gives back go to the cache, whose larger
+/// fixed part the ring then follows; the plan keeps a cache and the ring a
+/// load reserves at that cache, inside the room today's two whole layers and
+/// the cache shared. The budget, the KV pool and the tables do not move.
+#[test]
+fn an_offloaded_plan_settles_its_staging_ring_on_the_fixed_part_of_the_cache_it_leaves() {
+    let (catalog, traffic) = forty_layers();
+    let whole = prefill_staging_ring_bytes(&catalog);
+    assert_eq!((whole, catalog.total_bytes()), (96_000, 1_920_000));
+    // 100,000 bytes of experts missing, a twentieth of them; the LRU at the
+    // class minimum, the rest of the cache fixed.
+    let vram = offloaded_plan(&catalog, 1_820_000);
+    let room = vram.expert_cache_bytes + vram.staging_ring_bytes;
+    let split = ExpertSplit::Lru(0);
+    let settled = settle_staging_ring(&vram, |cache| ring_at(&catalog, &traffic, split, cache));
+    let (cache, ring) = (settled.expert_cache_bytes, settled.staging_ring_bytes);
+    println!("ring {ring} of {whole}, cache {cache} of {room} with it");
+    assert_eq!(Some(ring), ring_at(&catalog, &traffic, split, cache), "the ring the load reserves at the plan's cache");
+    assert!(cache + ring <= room, "{cache} + {ring} past the room {room}");
+    // A few missing experts and the LRU's minimum leave an expert or two a
+    // layer outside the fixed part: a ring of a few percent of two layers.
+    assert!(ring > 0 && ring <= whole / 10, "{ring} of {whole}");
+    assert!(cache > vram.expert_cache_bytes, "the cache took what the ring gave back");
+    assert_eq!(settled.residency_bytes, ring + FORTY_LAYERS_TABLES);
+    assert_eq!(settled.total_bytes, 1 + settled.residency_bytes + cache, "the KV pool's page, the residency, the cache");
+    assert_eq!(
+        (settled.budget_bytes, settled.kv_page_count, settled.kv_pool_bytes, settled.lines),
+        (vram.budget_bytes, vram.kv_page_count, vram.kv_pool_bytes, vram.lines)
+    );
+    // Most experts missing: two thirds of the cache fixed, the ring close to
+    // today's, a layer's fixed experts all it gives back.
+    let most = offloaded_plan(&catalog, 600_000);
+    let settled = settle_staging_ring(&most, |cache| ring_at(&catalog, &traffic, ExpertSplit::Lru(200_000), cache));
+    println!("most missing: ring {} of {whole}", settled.staging_ring_bytes);
+    assert!(settled.staging_ring_bytes >= whole * 3 / 4 && settled.staging_ring_bytes < whole, "{}", settled.staging_ring_bytes);
+}
+
+/// GitHub #858: a split that fixes nothing -- no pinned hot set, or an LRU
+/// that takes the whole cache -- keeps today's two whole layers, and the plan
+/// is the one it was, byte for byte; so is a resident plan, which places no
+/// ring, and a plan whose load the split refuses at its own cache.
+#[test]
+fn a_split_that_fixes_nothing_keeps_the_plan_and_its_two_whole_layers() {
+    let (catalog, traffic) = forty_layers();
+    let vram = offloaded_plan(&catalog, 1_820_000);
+    for split in [ExpertSplit::Fixed(0), ExpertSplit::Lru(2_000_000)] {
+        assert_eq!(settle_staging_ring(&vram, |cache| ring_at(&catalog, &traffic, split, cache)), vram, "{split}");
+    }
+    assert_eq!(settle_staging_ring(&vram, |_| None), vram, "refused at the plan's own cache");
+    let mut resident = vram.clone();
+    resident.staging_ring_bytes = 0;
+    resident.residency_bytes = FORTY_LAYERS_TABLES;
+    assert_eq!(settle_staging_ring(&resident, |_| Some(0)), resident, "no ring to settle");
+}
+
+/// The ring a load of `split` reserves at the VRAM plan `vram` (GitHub
+/// #858), which the device's item bound reads: the one at the plan's cache,
+/// or the plan's where that is wider.
+fn load_ring(catalog: &ExpertCatalog, traffic: &ExpertTraffic, split: ExpertSplit, vram: &ignis_core::VramPlan) -> Option<u64> {
+    let cache_bytes = vram.expert_cache_bytes;
+    let fixed = fixed_at(catalog, traffic, split, cache_bytes)?;
+    Some(staging_ring_bytes_reserved(catalog, cache_bytes, &fixed, vram.staging_ring_bytes))
+}
+
+/// GitHub #858: an image encode runs in the staging ring, so a load with
+/// vision keeps a ring whose largest item is above 0 wherever the placed
+/// ring's is: the walk stops at the last ring that holds an item, or keeps
+/// the placed plan when the first smaller ring holds none. A placed ring
+/// that holds no item, or a load without vision, settles as before. In
+/// every case the ring the plan names is the one its load reserves, so a
+/// load the placed ring allowed vision on still allows it.
+#[test]
+fn a_load_with_vision_keeps_a_staging_ring_that_holds_an_image_item() {
+    let (catalog, traffic) = forty_layers();
+    let vram = offloaded_plan(&catalog, 1_820_000);
+    let placed = vram.staging_ring_bytes;
+    let split = ExpertSplit::Lru(0);
+    let ring_at = |cache| ring_at(&catalog, &traffic, split, cache);
+    let load_ring = |plan: &ignis_core::VramPlan| load_ring(&catalog, &traffic, split, plan);
+    let plain = settle_staging_ring(&vram, ring_at);
+    let first = ring_at(vram.expert_cache_bytes).expect("a ring at the plan's cache");
+    assert!(plain.staging_ring_bytes < first && first < placed, "{} {first} {placed}", plain.staging_ring_bytes);
+    // An item a ring of `smallest` bytes or more holds, none below.
+    let items_from = |smallest: u64| move |ring: u64| u32::from(ring >= smallest);
+    // The plan names the ring its load reserves, which holds an item wherever
+    // the placed ring did.
+    let one_ring = |kept: &ignis_core::VramPlan, items: &dyn Fn(u64) -> u32, how: &str| {
+        let reserved = load_ring(kept).unwrap_or_else(|| panic!("{how}: a load at the plan"));
+        assert_eq!(reserved, kept.staging_ring_bytes, "{how}: the ring the load reserves at the plan");
+        assert!(items(placed) == 0 || items(reserved) > 0, "{how}: the load's ring of {reserved} holds no item");
+    };
+    for (smallest, how) in [(0, "every ring holds one"), (placed + 1, "the placed ring holds none: nothing to keep")] {
+        let kept = settle_staging_ring_keeping_items(&vram, ring_at, items_from(smallest));
+        assert_eq!(kept, plain, "{how}");
+        one_ring(&kept, &items_from(smallest), how);
+    }
+    let kept = settle_staging_ring_keeping_items(&vram, ring_at, |_| 0);
+    assert_eq!(kept, plain, "no vision");
+    one_ring(&kept, &|_| 0, "no vision");
+    // Outside the kept plan below, the plan's ring is the load's own at its
+    // cache: the ring the plan carries to the load changes nothing.
+    assert_eq!(load_ring(&plain), ring_at(plain.expert_cache_bytes), "the load's own ring");
+    // The first ring holds one, a smaller one none: the walk stops at it.
+    let kept = settle_staging_ring_keeping_items(&vram, ring_at, items_from(first));
+    assert_eq!(kept.staging_ring_bytes, first);
+    assert!(kept.expert_cache_bytes >= vram.expert_cache_bytes && kept.expert_cache_bytes < plain.expert_cache_bytes);
+    one_ring(&kept, &items_from(first), "the walk stops at the first ring");
+    assert_eq!(load_ring(&kept), ring_at(kept.expert_cache_bytes), "the load's own ring");
+    // Only the placed ring holds one: the plan as it came, two whole layers,
+    // which its load reserves although its own at that cache holds none.
+    let kept = settle_staging_ring_keeping_items(&vram, ring_at, items_from(placed));
+    assert_eq!(kept, vram, "only the placed ring holds one: the plan as it came");
+    one_ring(&kept, &items_from(placed), "only the placed ring holds one");
+    let unplaced = placed - plain.staging_ring_bytes;
+    println!("placed {placed}, first {first}, settled {} ({unplaced} given back)", plain.staging_ring_bytes);
 }
 
 #[test]

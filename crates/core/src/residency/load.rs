@@ -114,6 +114,29 @@ pub fn pool_layout_without(index: &ExpertIndex, pinned: &[bool]) -> PoolLayout {
     PoolLayout { k2, offsets, bytes }
 }
 
+/// The host plan's two expert lines (GitHub #857): the **expert pool**,
+/// pinned for the load's life, and the layer buffers held while the experts
+/// load. An offloaded load's pool holds every projection outside its fixed
+/// part `fixed` ([`pool_layout_without`]), and the fixed part's records go
+/// from the file to their slots through the buffers
+/// ([`pinned_staging_bytes`]). A device-only load (`device_only`, ADR 0054)
+/// has no pool: every record streams ([`stream_staging_bytes`]).
+pub fn host_expert_lines(
+    index: &ExpertIndex,
+    catalog: &ExpertCatalog,
+    fixed: &super::PinnedExperts,
+    device_only: bool,
+) -> std::io::Result<(u64, u64)> {
+    if device_only {
+        return Ok((0, stream_staging_bytes(index)?));
+    }
+    if fixed.is_empty() {
+        return Ok((pool_layout(index).bytes, 0));
+    }
+    let by_key = fixed.by_key(catalog);
+    Ok((pool_layout_without(index, &by_key).bytes, pinned_staging_bytes(index, &by_key)?))
+}
+
 /// The residency catalog of a bound artifact: each projection's expert
 /// format and each class's record bytes, read off the index (every record of
 /// a class has one size). An index of two expert formats is refused by name.

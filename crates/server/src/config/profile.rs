@@ -230,13 +230,23 @@ pub const NONE_PROFILE: &str = "none";
 /// card (finding 2026-10-18-pinned-hot-set-measured-on-the-5090), that gives
 /// back 2.149 GB of the host pool's RAM for 0.1-0.2% of one-lane and
 /// 0.2-1.1% of three-lane decode (two sessions), greedy text unchanged; `4G`
-/// would give back 4.296 GB for 4.3% and 5.9%. The field is
-/// Flash-Next-only: the 27B passes it over. Flash-Next prefills 8,192 tokens a
+/// would give back 4.296 GB for 4.3% and 5.9%. Qwen4-35B-A3B's section sets it
+/// to 0 and splits by the LRU's bytes instead (below), and the 27B passes it
+/// over. Flash-Next prefills 8,192 tokens a
 /// chunk (GitHub #489), as `make` always started it: each chunk streams its
 /// experts once (finding 2026-10-07-flash-next-prefill-chunk-and-decode-share),
 /// and the wider scratch costs the expert cache 1.03 GiB against 1,024
 /// (1,100,985,088 bytes, planned on the card on 2026-11-06), so from the ~16.6
 /// GiB measured at 1,024 it keeps ~15.6, above the 15 GiB asked for.
+/// Where a budget offloads Qwen4-35B-A3B's experts, its expert cache splits by
+/// the LRU's bytes (`vram.expert_lru_bytes`, GitHub #857), the values #855
+/// replayed on its decode routing recorded on the RTX 5090 (finding
+/// 2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing):
+/// on `rtx-16gb` and `rtx-12gb` no fixed part kept demand within 2% of an
+/// all-LRU cache's, so 12 GiB, past every expert's 12.13 GB, fixes nothing;
+/// on `rtx5090` and `rtx-24gb`, which offload only when something else holds
+/// the card, 4 GiB, the finding's judgement. A card that holds every expert
+/// ignores the split.
 /// Every built-in profile holds Qwen4-35B-A3B's whole n-gram table in RAM where
 /// the host has room for it (`ngram.hot_bytes: auto`, the owner's call): 11.5 GB
 /// that a long prompt would otherwise wait for.
@@ -248,6 +258,12 @@ pub const NONE_PROFILE: &str = "none";
 /// so it stays the drafter, at the default row budget of 8. DFlash2, where named,
 /// prices its rounds at those this build measured on the card (GitHub #890,
 /// `draft_round_costs: rtx5090`); the head keeps its column cost.
+/// Where every expert and one full sequence do not fit together, the context
+/// pays (`vram.context_priority` 0, #861, ADR 0063): Qwen4-35B-A3B's
+/// context goes down until its experts fit, so it runs at the speed of
+/// experts that never leave the card, the owner's call; Flash-Next's experts
+/// pay (100, the field's default, written out), since its context is the
+/// floor the owner asked for and no context holds its experts here.
 ///
 /// `rtxpro6000` is the RTX PRO 6000 Blackwell series (Workstation, Max-Q,
 /// Server Edition: 96 GB each, sm_120, the 5090's architecture). Derived
@@ -278,8 +294,10 @@ pub const NONE_PROFILE: &str = "none";
 /// Qwen4-35B-A3B runs on `rtxpro6000` (spec #842) at the context it was
 /// trained to, 1,048,576 tokens, 8 decode lanes, its MTP head at 2 drafts, a
 /// 2,048-token prompt chunk as on the 5090, and its vision tower on the device
-/// as every model's is there. Derived from the 5090's values; no card of the
-/// class has measured them.
+/// as every model's is there, and the context pays where its experts do not
+/// fit beside it (`vram.context_priority` 0), Flash-Next's experts (100), as
+/// on the 5090. Derived from the 5090's values; no card of the class has
+/// measured them.
 ///
 /// `rtx-16gb` is the 16 GB class (ADR 0063, ADR 0064; named `rtx50-16gb` until
 /// GitHub #476, a name [`canonical`] still accepts): the RTX 5060 Ti 16 GB,
@@ -362,9 +380,9 @@ pub const NONE_PROFILE: &str = "none";
 /// at 7 tokens where the 5090 drafts 15 (GitHub #696: no 24 GB card has
 /// measured a window past 7), vision on with residency `host` at the default
 /// envelope, and the decode lanes (8) and the drafter's head at their
-/// defaults. Like `rtx-16gb` it names no model: no
-/// built-in entry states the 24 GB class, the 32 GB ones stay above it and the
-/// 16 GB ones fit it, so a start with no artifact resolves the default id
+/// defaults. Like `rtx-16gb` it names no model: of the built-in 27B entries
+/// none states the 24 GB class, the 32 GB ones stay above it and the 16 GB
+/// ones fit it, so a start with no artifact resolves the default id
 /// `qwen3.8-27b` through the catalog's class-aware alias to the 16 GB entry.
 /// Its context is measured (2026-11-04) by the simulation `rtx-16gb`'s numbers
 /// came from: the 16 GB entry on the RTX 5090 under a 24 GiB budget
@@ -398,6 +416,53 @@ pub const NONE_PROFILE: &str = "none";
 /// card ships a profile; a config file's `profiles:` defines one for any other
 /// card.
 ///
+/// Qwen4-35B-A3B runs on `rtx-24gb` (GitHub #862: its trellis file loads
+/// here, its catalog entry stating the 12 GB class and no generation) at the
+/// context it was trained to, 1,048,576 tokens, with every expert in VRAM,
+/// and with the RTX 5090 profile's other Qwen4 values: 8 decode lanes, a
+/// 2,048-token prompt chunk, its MTP head at 2 drafts at the default row
+/// budget (the 5090's measured round costs are that card's alone), and vision
+/// on in host RAM, which takes no VRAM. They are provisional, from the
+/// plan's arithmetic under
+/// [`RTX_24GB_SIMULATED_BUDGET_BYTES`] (`runtime`'s test of it): the lines a
+/// load of those values planned on the RTX 5090 at that context (2026-12-07)
+/// hold every expert and one full sequence from 23,052,916,344 bytes, and
+/// under 24 GiB leave a KV pool of 27,354 pages (1,750,656 tokens), 702,080
+/// tokens past the context (~2.72 GB): what a desktop and the default 1,536
+/// MiB of headroom may take on a real card before its experts start
+/// streaming from host RAM (priority 100 keeps the context, ADR 0063). Their measurement under that budget on the RTX 5090
+/// is owed, by GitHub #811's command, and no card of the class has run the
+/// model.
+///
+/// Qwen4-35B-A3B runs on `rtx-16gb` and `rtx-12gb` too (GitHub #863, its
+/// catalog entry stating the 12 GB class and no generation), with part of
+/// its experts in pinned host RAM: the context is the profile's whatever
+/// the experts cost (`vram.context_priority` 100), 524,288 and 262,144
+/// tokens, the expert cache's LRU past every expert (GitHub #855), vision on
+/// in host RAM at the class's 4,096-token envelope, which takes no VRAM, and
+/// 4 decode lanes: at one, three of four requests sent at once found every
+/// lane in use, and a lane costs the cache about 80 MB. Each value was
+/// tuned by GitHub #811's command on the RTX 5090 under the class's whole
+/// memory ([`RTX_16GB_SIMULATED_BUDGET_BYTES`],
+/// [`RTX_12GB_SIMULATED_BUDGET_BYTES`]; the CI build of 5acd2dd5,
+/// 2026-12-08), recorded in
+/// `docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`.
+/// On both, the MTP head at 2 drafts and a row budget of 5 (GitHub #817),
+/// which on rented cards (GitHub #865,
+/// `docs/findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md`)
+/// wrote code 41% faster alone than no drafting on an RTX 5070, and 44% and
+/// 53% on an RTX 5060 Ti and an RTX 5080, the 16 GB class's two ends, and
+/// four requests at once 6%, 10% and 8% slower; on 12 GB it takes 0.47 GB of
+/// the cache, where the RTX 5090 under 12 GiB at one lane had found it within
+/// 3% of no drafting. On 16 GB: the offloaded KV pool's
+/// default, and a 2,048-token chunk, since 4,096 wrote 2-7% slower alone and
+/// 12% slower four at once for a first token 7-8% sooner. On 12 GB: a KV
+/// pool of one full sequence and a page a host
+/// slot (262,656 tokens), since the default's second sequence took 0.92 GB
+/// of cache and wrote 15% slower; a 4,096-token chunk alone or beside
+/// others, which got the first token 14-38% sooner for 3-5% of writing; and
+/// the 27B's 512 MiB of headroom.
+///
 /// Every built-in profile turns vision on for the 27B, in its `qwen38`
 /// section (GitHub #557, ADR 0087), and `rtx5090` for Qwen4-35B-A3B too, in
 /// its own (GitHub #827): with every expert in VRAM its encode fits the prefill
@@ -412,7 +477,8 @@ const BUILT_IN: &str = r#"{
             "headroom_bytes": "1536M",
             "pinned_expert_bytes": "2G",
             "qwen38": { "headroom_bytes": "1200M" },
-            "qwen435ba3b": { "pinned_expert_bytes": 0 }
+            "qwen38flashnext": { "context_priority": 100 },
+            "qwen435ba3b": { "pinned_expert_bytes": 0, "expert_lru_bytes": "4G", "context_priority": 0 }
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
@@ -428,6 +494,10 @@ const BUILT_IN: &str = r#"{
         }
     },
     "rtxpro6000": {
+        "vram": {
+            "qwen38flashnext": { "context_priority": 100 },
+            "qwen435ba3b": { "context_priority": 0 }
+        },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
             "qwen38flashnext": { "max_context": 1048576, "prefill_chunk": 8192 },
@@ -443,48 +513,56 @@ const BUILT_IN: &str = r#"{
     },
     "rtx-16gb": {
         "vram": {
-            "qwen38": { "headroom_bytes": "1200M" }
+            "qwen38": { "headroom_bytes": "1200M" },
+            "qwen435ba3b": { "expert_lru_bytes": "12G", "context_priority": 100 }
         },
         "model": {
             "qwen38": { "max_context": 262144, "prefill_chunk_solo": 1024 },
-            "qwen38flashnext": { "prefill_chunk": 2048 }
+            "qwen38flashnext": { "prefill_chunk": 2048 },
+            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048 }
         },
-        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true } },
+        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7, "decode_lanes": 2, "draft_head": "auto" },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5, "decode_lanes": 4 }
         }
     },
     "rtx-12gb": {
         "vram": {
-            "qwen38": { "headroom_bytes": "512M" }
+            "qwen38": { "headroom_bytes": "512M" },
+            "qwen435ba3b": { "headroom_bytes": "512M", "kv_pool_bytes": "262656tok", "expert_lru_bytes": "12G", "context_priority": 100 }
         },
         "model": {
             "adapt_context_step": 16384,
-            "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 }
+            "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 },
+            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo": 4096 }
         },
-        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true } },
+        "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
-            "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 }
+            "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 },
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5, "decode_lanes": 4 }
         }
     },
     "rtx-24gb": {
         "vram": {
-            "qwen38": { "headroom_bytes": "1200M" }
+            "qwen38": { "headroom_bytes": "1200M" },
+            "qwen435ba3b": { "expert_lru_bytes": "4G" }
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048, "prefill_chunk_solo": 2048 },
-            "qwen38flashnext": { "prefill_chunk": 4096 }
+            "qwen38flashnext": { "prefill_chunk": 4096 },
+            "qwen435ba3b": { "max_context": 1048576, "prefill_chunk": 2048 }
         },
         "reuse": {
             "qwen38": { "retained_device": RTX_24GB_RETAINED_DEVICE_SLOTS }
         },
-        "vision": { "residency": "host", "qwen38": { "enabled": true } },
+        "vision": { "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
-            "qwen38": { "backend": "dflash2", "draft_tokens": 7 }
+            "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
         }
     }
 }"#;
@@ -616,6 +694,25 @@ pub fn canonical(name: &str) -> &str {
 /// 99,968 past the context. Were the context to drop, the value is 1. The
 /// 16 GB profiles keep none: their context is set by memory.
 pub const RTX_24GB_RETAINED_DEVICE_SLOTS: u32 = 2;
+
+/// The 24 GB class simulated on the RTX 5090 (spec #474, GitHub #862): an
+/// explicit VRAM budget of 24 GiB, `--vram-budget-bytes 25769803776`, an RTX
+/// 3090's or RTX 4090's whole memory, the CUDA context included. The 27B's
+/// `rtx-24gb` context was measured under it (2026-11-04), and Qwen4-35B-A3B's
+/// section is planned under it.
+pub const RTX_24GB_SIMULATED_BUDGET_BYTES: u64 = 24 << 30;
+
+/// The 16 GB class simulated on the RTX 5090 for Qwen4-35B-A3B (GitHub
+/// #863): an explicit VRAM budget of the class's whole memory, 16 GiB,
+/// `--vram-budget-bytes 17179869184`, as the 24 GB class's
+/// ([`RTX_24GB_SIMULATED_BUDGET_BYTES`]). A real card's budget is less: its
+/// free memory at start, less the headroom.
+pub const RTX_16GB_SIMULATED_BUDGET_BYTES: u64 = 16 << 30;
+
+/// The 12 GB class simulated on the RTX 5090 for Qwen4-35B-A3B (GitHub
+/// #863): 12 GiB, `--vram-budget-bytes 12884901888`, as the 16 GB class's
+/// ([`RTX_16GB_SIMULATED_BUDGET_BYTES`]).
+pub const RTX_12GB_SIMULATED_BUDGET_BYTES: u64 = 12 << 30;
 
 /// Every built-in profile, by name: [`BUILT_IN`], its constants' names
 /// replaced by their values.
@@ -781,6 +878,75 @@ mod tests {
         assert!(qwen.dropped.is_empty(), "passed over, not dropped: {:?}", qwen.dropped);
         let flash = resolve_settings(&sources, Some(ModelFamily::FlashNext), Fit::Start).unwrap();
         assert_eq!(flash.settings.vram.pinned_expert_bytes, 2 << 30);
+    }
+
+    /// #861: under `rtx5090` and `rtxpro6000` Qwen4-35B-A3B's context pays
+    /// where its experts do not fit beside it (`vram.context_priority` 0),
+    /// Flash-Next's experts do (100); the field's own default is 100, so a
+    /// start with no profile, or under one that names no priority, lowers
+    /// nothing. The 27B, which takes no priority, passes it over.
+    #[test]
+    fn the_32_and_96_gb_profiles_let_qwen4s_context_pay_and_flash_nexts_experts() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use ignis_core::compute::ModelFamily;
+
+        let priority = field("vram", "context_priority").unwrap();
+        assert_eq!((priority.default)(), serde_json::Value::from(100));
+        let resolved = |profile: &str, family| {
+            let sources = Sources { profile: built_in().get(profile).cloned().unwrap_or_default(), ..Sources::default() };
+            let resolution = resolve_settings(&sources, Some(family), Fit::Start).unwrap();
+            assert!(resolution.dropped.is_empty(), "{profile} {family:?}: {:?}", resolution.dropped);
+            resolution.settings.vram.context_priority
+        };
+        for profile in ["rtx5090", "rtxpro6000"] {
+            assert_eq!(resolved(profile, ModelFamily::Qwen4_35bA3b), 0, "{profile}");
+            assert_eq!(resolved(profile, ModelFamily::FlashNext), 100, "{profile}");
+            assert_eq!(resolved(profile, ModelFamily::Qwen38_27b), 100, "{profile}");
+        }
+        for profile in ["rtx-12gb", "rtx-16gb", "rtx-24gb", "no profile"] {
+            assert_eq!(resolved(profile, ModelFamily::Qwen4_35bA3b), 100, "{profile}");
+            assert_eq!(resolved(profile, ModelFamily::FlashNext), 100, "{profile}");
+        }
+    }
+
+    /// GitHub #858: the expert staging ring shrinks with the fixed part, and
+    /// an image's encode takes the prefill scratch and the ring; the item
+    /// bound grows with either (`ignis_vision_encode_placement`), so a
+    /// smaller ring lowers it only where the scratch alone does not hold the
+    /// image, and makes it 0 only where the scratch alone holds none. Every
+    /// built-in profile, and no profile, starts each expert model, vision on
+    /// as the profile gives it or as an operator turns it on, where the
+    /// scratch alone was measured to hold an image: Flash-Next at a chunk of
+    /// 1,024 tokens or more (5,320 under `host`, 6,543 under `device`; 16,384
+    /// at 8,192:
+    /// `docs/findings/2026-11-10-flash-next-images-checked-without-the-bf16-checkpoint.md`),
+    /// Qwen4-35B-A3B at a chunk of 1,024 or more and a context of 40,960 or
+    /// more (1,690 under `host`; 10,652 at 262,144 and 2,048:
+    /// `docs/findings/2026-12-05-qwen4-35b-a3b-reads-images.md`). A context
+    /// that pays (`vram.context_priority` below 100) is lowered a step at a
+    /// time, never below one step (`model.adapt_context_step`), so that step
+    /// is the context such a load can run at the least, with a ring where
+    /// even it leaves experts off the card. The 27B has no expert cache.
+    #[test]
+    fn every_built_in_profile_starts_an_expert_model_where_its_prefill_scratch_alone_holds_an_image() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use ignis_core::compute::ModelFamily;
+
+        for profile in ["rtx5090", "rtxpro6000", "rtx-24gb", "rtx-16gb", "rtx-12gb", "no profile"] {
+            let sources = Sources { profile: built_in().get(profile).cloned().unwrap_or_default(), ..Sources::default() };
+            for (family, measured_context) in [(ModelFamily::FlashNext, None), (ModelFamily::Qwen4_35bA3b, Some(40_960))] {
+                let settings = resolve_settings(&sources, Some(family), Fit::Start).unwrap().settings;
+                let (chunk, context) = (settings.model.prefill_chunk, settings.model.max_context);
+                assert!(chunk >= 1_024, "{profile} {family:?}: a {chunk}-token chunk, below the measured 1,024");
+                let least = match settings.vram.context_priority {
+                    100 => context,
+                    _ => context.min(settings.model.adapt_context_step),
+                };
+                if let Some(measured) = measured_context {
+                    assert!(least >= measured, "{profile} {family:?}: a {least}-token context at the least, below the measured {measured}");
+                }
+            }
+        }
     }
 
     /// GitHub #336: the decode lanes are both models' field, so a profile

@@ -11,8 +11,12 @@
 // reads it as `crate::<name>`.
 #[path = "../support/draft_oracle.rs"]
 mod draft_oracle;
-#[path = "../support/flash_next_traces.rs"]
-mod flash_next_traces;
+#[path = "../support/routing_traces.rs"]
+mod routing_traces;
+#[path = "../support/residency_replay.rs"]
+mod residency_replay;
+#[path = "../support/routing_record.rs"]
+mod routing_record;
 #[path = "../support/logit_drift.rs"]
 mod logit_drift;
 
@@ -39,11 +43,13 @@ mod decision_request;
 mod decode_runs;
 mod default_max_tokens;
 mod drafter_floor;
+mod expert_cache_split;
 mod expert_format;
 mod expert_residency;
 mod expert_residency_fixture;
 mod expert_residency_load;
 mod expert_residency_plan;
+mod expert_residency_split_replay;
 mod expert_residency_study_replay;
 mod first_token;
 mod flash_next_reuse;
@@ -88,6 +94,7 @@ mod retained_prefix;
 mod retained_slots;
 mod reuse_boundaries;
 mod round_identity_narrowing;
+mod routing_recorder;
 mod sampled_draft_forced_oracle;
 mod sampled_draft_oracle;
 mod sampled_draft_price;
