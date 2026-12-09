@@ -18,7 +18,7 @@ use crate::prefix::{PrefixCache, SpilledPrefixId};
 use crate::request::PrefixReuse;
 use crate::types::{RequestId, SchedEvent};
 
-use super::{ConcreteScheduler, chunk_take};
+use super::{CanMove, ConcreteScheduler, chunk_take};
 
 /// What a set of waiting requests may do to enter (GitHub #768).
 #[derive(Debug, Clone, Copy)]
@@ -271,8 +271,17 @@ impl ConcreteScheduler {
                     backend_pages: 0,
                     resident_slots: 1,
                 };
-                if !self.room_can_be_made(i, &needed) {
-                    break;
+                // GitHub #766: a move the volume turns away at its margin,
+                // where it alone stops the room, is told here, once per
+                // entry into the refusing state, as its write would have
+                // told it (spec vram-budget/03 AC 14).
+                match self.room_can_be_made(i, &needed) {
+                    CanMove::Yes => {}
+                    CanMove::VolumeRefuses(bytes) => {
+                        self.refuse_disk_write(bytes, events);
+                        break;
+                    }
+                    CanMove::No => break,
                 }
                 // GitHub #789: where the bets alone make the room,
                 // `make_room` gives them up in ADR 0045's order, a KV-disk

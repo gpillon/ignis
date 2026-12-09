@@ -55,15 +55,18 @@ and step 4 counts only the moves that can start in that advance
 (`victims_that_can_move`, `move_could_start`, read without side effects):
 none while a move is under way or moves are paused after a failed copy, and
 none from the first victim whose blob no tier below takes (`disk_takes_live`
-for one KV-RAM cannot hold: a disk taking writes, with room in its ledger).
-Nor the next victim when KV-RAM has no room for it now and its move would
-wait: for a blob on its way out of KV-RAM, or behind a write for retained
-state; nor when the room would need a live snapshot sent down from KV-RAM
-and the disk's ledger takes neither that snapshot nor the victim's own blob.
-A move that passes these tests and still does not start has cost the
-retained state given up in that advance: a copy or a file that fails, or a
-volume at its margin, which only the write itself reads, so that its refusal
-is told once per entry into the refusing state. A claim
+for one KV-RAM cannot hold: a disk taking writes, with room in its ledger
+and on its volume above the margin). Nor the next victim when KV-RAM has no
+room for it now and its move would wait: for a blob on its way out of
+KV-RAM, or behind a write for retained state that does not give way to it;
+nor when the room would need a live snapshot sent down from KV-RAM and the
+disk takes neither that snapshot nor the victim's own blob. Where a volume
+at its margin is what stops a move that the disk's ledger alone would have
+let make the room, the admission tells the refusal (`CanMove::VolumeRefuses`,
+`refuse_disk_write`), once per entry into the refusing state as a write's
+own refusal is told (GitHub #766). A move that passes these tests and still
+does not start has cost the retained state given up in that advance: a copy
+or a file that fails. A claim
 that makes the room alone goes before anything moves. A shortage of lanes is a
 different path with its own order (`evict_one_victim`): there a lane holder
 goes before a lane-less request, since moving a lane-less request frees no
@@ -284,9 +287,15 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   and the blob stays in KV-RAM: the backend puts its span back once that
   window drains and then reports the spill failed, and until then the blob
   is out of every ranking (`withdrawn`). A move into KV-RAM
-  short of room waits for that write instead, whose commit gives the room
-  back: any demotion it could start would wait behind it. The admission
-  counts neither a move the disk's ledger would not take nor one that waits.
+  short of room waits for that write when its commit makes the room, since
+  any demotion the move could start would wait behind it, and when the room
+  needs that commit and a demotion both. Where the commit would not make the
+  room and the demotion of the live snapshot KV-RAM sends down next would,
+  with the blob staying, the write gives way to that demotion, once the disk
+  is known to take the snapshot then, its ledger and its volume (GitHub #766,
+  `retained_write_gives_way`): the blob stays as above, and since it does
+  not leave, the room never waits for its span. The admission counts
+  neither a move the disk would not take nor one that waits.
 - **A restore goes straight to the device**, never through KV-RAM. A live
   blob's file is deleted once it is restored; a retained blob's file stays,
   because a claim never consumes (ADR 0029). The restored request rejoins, a

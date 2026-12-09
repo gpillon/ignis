@@ -709,8 +709,9 @@ enum Spill {
     },
     /// A live snapshot leaving KV-RAM, which keeps it until the file commits.
     KvRam { request: RequestId },
-    /// A retained blob leaving KV-RAM, to make room there for `room_for`.
-    Retained { blob: RetainedBlob, room_for: RoomFor },
+    /// A retained blob leaving KV-RAM, to make room there for `room_for`;
+    /// its `bytes` there are what its commit gives back (GitHub #766).
+    Retained { blob: RetainedBlob, room_for: RoomFor, bytes: u64 },
 }
 
 /// What a retained blob KV-RAM sends to the disk makes room for there
@@ -730,6 +731,33 @@ impl Spill {
     /// the disk.
     fn makes_live_room(&self) -> bool {
         !matches!(self, Spill::Retained { room_for: RoomFor::Retained, .. })
+    }
+}
+
+/// Whether a live move, or the room an admission needs, can be made in this
+/// advance, read without side effects (GitHub #765, #766, ADR 0045).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanMove {
+    Yes,
+    No,
+    /// Only a volume at its margin stops it: the disk's ledger takes the live
+    /// file of these bytes, and the volume does not. Read without side
+    /// effects, the refusal is the caller's to tell
+    /// ([`ConcreteScheduler::refuse_disk_write`]), once per entry into the
+    /// refusing state (spec vram-budget/03 AC 14).
+    VolumeRefuses(u64),
+}
+
+impl CanMove {
+    /// `self` or `other`, for a move that can start by either of two files:
+    /// it can when either can, and the volume stops it when it stops one
+    /// and the ledger the other.
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (CanMove::Yes, _) | (_, CanMove::Yes) => CanMove::Yes,
+            (CanMove::VolumeRefuses(bytes), _) | (_, CanMove::VolumeRefuses(bytes)) => CanMove::VolumeRefuses(bytes),
+            (CanMove::No, CanMove::No) => CanMove::No,
+        }
     }
 }
 
@@ -3505,12 +3533,18 @@ impl ConcreteScheduler {
     /// [`Self::make_host_room_for_bytes`] on a load with KV-disk.
     ///
     /// GitHub #765 (ADR 0045): a blob on its way to the disk to make room for
-    /// retained state holds this room back like any write: its commit gives
-    /// the bytes back, so the victim waits for it ([`KvRamRoom::Coming`]).
+    /// retained state holds this room back like any write where its commit
+    /// makes the room: its commit gives the bytes back, so the victim waits
+    /// for it ([`KvRamRoom::Coming`]). GitHub #766: where it does not, it
+    /// gives way to the demotion that does
+    /// ([`Self::retained_write_gives_way`]).
     fn make_host_room_moving(&mut self, bytes: u64, events: &mut Vec<SchedEvent>) -> KvRamRoom {
         loop {
             if self.kv_ram_has_room(bytes) {
                 return KvRamRoom::Made;
+            }
+            if self.retained_write_gives_way(bytes) {
+                self.give_way_to_live_move();
             }
             let now = self.now();
             match self.host.peek_for_live(now) {
@@ -3916,9 +3950,21 @@ impl ConcreteScheduler {
     /// starts after all (a copy or a file that fails to start), retained
     /// state given up for pages has gone for nothing, in that advance; an
     /// entry short of a resident slot gives none up before its move (GitHub
-    /// #790).
-    fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> bool {
-        self.moves_cover(requester, needed, &self.victims_that_can_move(requester))
+    /// #790). GitHub #766: the count reads the disk's volume too, so a move
+    /// the volume turns away at its margin gives nothing up. Where that
+    /// refusal is what stops a move the disk's ledger alone would have let
+    /// make the room, the answer is [`CanMove::VolumeRefuses`], for the
+    /// admission to tell as the write would have.
+    fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> CanMove {
+        let (victims, refused) = self.victims_moving(requester);
+        let can_start = refused.map_or(victims.len(), |(at, _)| at);
+        if self.moves_cover(requester, needed, &victims[..can_start]) {
+            return CanMove::Yes;
+        }
+        match refused {
+            Some((_, bytes)) if self.moves_cover(requester, needed, &victims) => CanMove::VolumeRefuses(bytes),
+            _ => CanMove::No,
+        }
     }
 
     /// Whether the room for `needed`, `requester`'s admission, is there once
@@ -3962,11 +4008,25 @@ impl ConcreteScheduler {
     /// leaves out only a move that could not start in this advance: one it
     /// lets through may still fail to.
     fn victims_that_can_move(&self, requester: usize) -> Vec<&Request> {
+        let (mut victims, refused) = self.victims_moving(requester);
+        if let Some((at, _)) = refused {
+            victims.truncate(at);
+        }
+        victims
+    }
+
+    /// [`Self::victims_that_can_move`], and where a volume at its margin
+    /// first turned a victim's move away (GitHub #766): its place in the
+    /// list and the bytes of the file it refused. The list goes on past it
+    /// as the disk's ledger alone would read the moves, so the victims before
+    /// that place are the ones that can move.
+    fn victims_moving(&self, requester: usize) -> (Vec<&Request>, Option<(usize, u64)>) {
         if self.moving_out() || self.moves_out_paused() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let rank = Self::rank_of(&self.requests[requester]);
         let mut victims: Vec<&Request> = Vec::new();
+        let mut refused = None;
         for id in page_shortage_victims(rank, &self.page_shortage_candidates(requester)) {
             let Some(victim) = self.requests.iter().find(|r| r.id == id) else {
                 continue;
@@ -3974,12 +4034,15 @@ impl ConcreteScheduler {
             let Ok(bytes) = self.compute.snapshot_size(id) else {
                 break;
             };
-            if !self.move_could_start(bytes, victims.is_empty()) {
-                break;
+            match self.move_could_start(bytes, victims.is_empty()) {
+                CanMove::Yes => {}
+                CanMove::VolumeRefuses(file) if refused.is_none() => refused = Some((victims.len(), file)),
+                CanMove::VolumeRefuses(_) => {}
+                CanMove::No => break,
             }
             victims.push(victim);
         }
-        victims
+        (victims, refused)
     }
 
     /// Whether moves off the device are paused after a copy off it failed
@@ -3990,35 +4053,70 @@ impl ConcreteScheduler {
 
     /// Whether moving a live blob of `bytes` off the device could start in
     /// this advance, read without side effects as [`Self::snapshot_and_evict`]
-    /// would find it (GitHub #765): KV-RAM takes it, or the disk's ledger does
+    /// would find it (GitHub #765): KV-RAM takes it, or the disk does
     /// ([`Self::disk_takes_live`]); a blob larger than all of KV-RAM goes to
     /// the disk or nowhere (GitHub #310). For the `next` victim to move KV-RAM
     /// is read as it stands. With no room in it and nothing to give up for
     /// one the blob goes to the disk, unless something on its way out of
     /// KV-RAM is making the room, which the move then waits for
     /// ([`KvRamRoom::Coming`]); and while a write for retained state is under
-    /// way every move into KV-RAM short of room waits for it, since a
-    /// demotion for it would wait behind that write. On a load with KV-disk a
-    /// live snapshot KV-RAM would give up for it goes to the disk, or, when
-    /// the disk refuses it, the blob does. A victim after it is
+    /// way a move into KV-RAM short of room waits for it, since a demotion for
+    /// it would wait behind that write, unless the write gives way to it
+    /// (GitHub #766, [`Self::retained_write_gives_way`]). On a load with
+    /// KV-disk a live snapshot KV-RAM would give up for it goes to the disk,
+    /// or, when the disk refuses it, the blob does. A victim after it is
     /// read against a KV-RAM the moves before it change, so only a blob
-    /// larger than KV-RAM counts against it.
-    fn move_could_start(&self, bytes: u64, next: bool) -> bool {
+    /// larger than KV-RAM counts against it. GitHub #766: the disk is read as
+    /// the write would read it, its ledger and its volume
+    /// ([`Self::disk_takes_live`]).
+    fn move_could_start(&self, bytes: u64, next: bool) -> CanMove {
         if bytes > self.host.capacity_bytes() {
             return self.disk_takes_live(bytes);
         }
         if !next || self.kv_ram_has_room(bytes) {
-            return true;
+            return CanMove::Yes;
         }
         if self.write_for_retained_state().is_some() {
+            return if self.retained_write_gives_way(bytes) { CanMove::Yes } else { CanMove::No };
+        }
+        match self.host.peek_for_live(self.now()) {
+            Some(KvRamVictim::Live(entry)) if self.disk.is_some() => match self.disk_takes_live(entry.bytes) {
+                CanMove::Yes => CanMove::Yes,
+                snapshot => snapshot.or(self.disk_takes_live(bytes)),
+            },
+            Some(_) => CanMove::Yes,
+            None if self.host.is_moving() => CanMove::No,
+            None => self.disk_takes_live(bytes),
+        }
+    }
+
+    /// Whether the write for retained state under way gives way to a live
+    /// blob of `bytes` moving into KV-RAM, read without side effects (GitHub
+    /// #766, ADR 0045): a write holds back a live move only when it makes
+    /// that move's room. It gives way when its commit would not make the room
+    /// and the demotion of the live snapshot KV-RAM sends down next would,
+    /// with the write's blob staying, and the disk takes that snapshot then:
+    /// its ledger with the write's charge lifted, and its volume
+    /// ([`Self::disk_takes_live`]). The blob stays in KV-RAM
+    /// ([`Self::give_way_to_live_move`]), so the room never waits for its
+    /// span to come back. A move whose room the commit makes waits for it,
+    /// and so does one whose room needs the commit and the demotion both:
+    /// giving way there buys a demotion that does not make the room, and the
+    /// blob would have to go after it.
+    fn retained_write_gives_way(&self, bytes: u64) -> bool {
+        let Some((_, Spill::Retained { room_for: RoomFor::Retained, bytes: leaving, .. })) = self.spilling else {
+            return false;
+        };
+        let (used, capacity) = (self.host.used_bytes(), self.host.capacity_bytes());
+        let room_without = |gone: u64| used.saturating_sub(gone) + bytes <= capacity;
+        if room_without(leaving) {
             return false;
         }
         match self.host.peek_for_live(self.now()) {
-            Some(KvRamVictim::Live(entry)) if self.disk.is_some() => {
-                self.disk_takes_live(entry.bytes) || self.disk_takes_live(bytes)
+            Some(KvRamVictim::Live(entry)) => {
+                room_without(entry.bytes) && self.disk_takes_live(entry.bytes) == CanMove::Yes
             }
-            Some(_) => true,
-            None => !self.host.is_moving() && self.disk_takes_live(bytes),
+            _ => false,
         }
     }
 
@@ -4029,26 +4127,33 @@ impl ConcreteScheduler {
         self.spilling.filter(|(_, spill)| !spill.makes_live_room()).map(|(blob, _)| blob)
     }
 
-    /// Whether the disk's ledger takes a live blob of `bytes` in this
-    /// advance, read without side effects (GitHub #765): a tier taking
-    /// writes, with room once the retained files a live blob may displace
-    /// have gone and a write for retained state has given way to it. What the
-    /// admission's count reads of a move only the disk can take, and what
-    /// [`Self::spill_to_disk`] reads before a write for retained state gives
-    /// way. The volume's margin is read only by the write itself, which tells
-    /// a refusal once per entry into the refusing state
-    /// ([`Self::refuse_disk_write`]): a move the volume turns away costs the
-    /// retained state given up in its advance.
-    fn disk_takes_live(&self, bytes: u64) -> bool {
+    /// Whether the disk takes a live blob of `bytes` in this advance, read
+    /// without side effects (GitHub #765, #766): a tier taking writes, with
+    /// room in its ledger once the retained files a live blob may displace
+    /// have gone and a write for retained state has given way to it, and on
+    /// its volume above the margin, beside every file being written now and
+    /// with the displaced files' bytes back ([`Compute::disk_fits`]). What
+    /// the admission's count reads of a move that has to go to the disk, and
+    /// what [`Self::spill_to_disk`] and [`Self::retained_write_gives_way`]
+    /// read before a write for retained state gives way. A volume's refusal
+    /// is [`CanMove::VolumeRefuses`], for the caller to tell.
+    fn disk_takes_live(&self, bytes: u64) -> CanMove {
         let Some(disk) = self.disk.as_ref() else {
-            return false;
+            return CanMove::No;
         };
+        if self.disk_writes_paused() {
+            return CanMove::No;
+        }
         let (file, now) = (disk_file_bytes(bytes), self.now());
         let planned = match self.write_for_retained_state() {
             Some(leaving) => disk.plan_live_room_without(file, leaving, now),
             None => disk.plan_live_room(file, now),
         };
-        !self.disk_writes_paused() && planned.is_some()
+        match planned {
+            None => CanMove::No,
+            Some(victims) if self.compute.disk_fits(bytes, self.disk_freed_by(&victims)) => CanMove::Yes,
+            Some(_) => CanMove::VolumeRefuses(bytes),
+        }
     }
 
     /// What is charged now, against [`Self::capacity`]: the lanes dealt, the
@@ -4511,20 +4616,16 @@ impl ConcreteScheduler {
         // beside every file being written now; otherwise nothing moves, the
         // write carries on, and a volume that turns this one away says so.
         if self.write_for_retained_state().is_some() {
-            if !self.disk_takes_live(bytes) {
-                return Moved::Nothing;
+            match self.disk_takes_live(bytes) {
+                CanMove::Yes => {
+                    self.give_way_to_live_move();
+                }
+                CanMove::VolumeRefuses(_) => {
+                    self.refuse_disk_write(bytes, events);
+                    return Moved::Nothing;
+                }
+                CanMove::No => return Moved::Nothing,
             }
-            let freed = match (self.disk.as_ref(), self.write_for_retained_state()) {
-                (Some(disk), Some(leaving)) => disk
-                    .plan_live_room_without(disk_file_bytes(bytes), leaving, self.now())
-                    .map_or(0, |victims| self.disk_freed_by(&victims)),
-                _ => 0,
-            };
-            if !self.compute.disk_fits(bytes, freed) {
-                self.refuse_disk_write(bytes, events);
-                return Moved::Nothing;
-            }
-            self.give_way_to_live_move();
         }
         if !self.make_disk_room_for_live(bytes, events) {
             return Moved::Nothing;
@@ -4634,7 +4735,7 @@ impl ConcreteScheduler {
             self.forget_disk_blob(victim, events);
         }
         let meta = DiskBlobMeta { key, tokens };
-        let spill = Spill::Retained { blob, room_for };
+        let spill = Spill::Retained { blob, room_for, bytes: entry.bytes };
         if !self.start_spill(DiskBlob::Checkpoint(entry.publisher), DiskSource::KvRam, meta, spill) {
             return Demotion::Refused;
         }
@@ -4644,13 +4745,14 @@ impl ConcreteScheduler {
 
     /// A retained blob KV-RAM is writing to the disk to make room for other
     /// retained state gives way to a live move that needs the disk (GitHub
-    /// #765, ADR 0045): the write is withdrawn, its windows not yet written
+    /// #765, ADR 0045), or to the demotion that makes a move into KV-RAM its
+    /// room (GitHub #766): the write is withdrawn, its windows not yet written
     /// dropped, and the disk's ledger takes its charge back now. The blob
     /// stays in KV-RAM (GitHub #828): nothing needed its room yet. It ranks
     /// again once the backend reports its span back ([`Self::disk_event`]).
     /// Returns whether a write gave way.
     fn give_way_to_live_move(&mut self) -> bool {
-        let Some((disk_blob, Spill::Retained { blob, room_for: RoomFor::Retained })) = self.spilling else {
+        let Some((disk_blob, Spill::Retained { blob, room_for: RoomFor::Retained, .. })) = self.spilling else {
             return false;
         };
         self.spilling = None;
