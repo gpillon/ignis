@@ -2152,9 +2152,8 @@ pub(crate) fn flash_next_load(
         SeqPool::plan_with_drafter(&config, &options.pool_budget_of(pages), options.pool_backend(), drafter_geometry.as_ref())
     };
     let cat = catalog(&plan.experts)?;
-    // GitHub #847: NVFP4 experts run on Blackwell's kernels alone, and on the device alone (below).
-    let nvfp4 = cat.class_set() == ignis_core::residency::ClassSet::Nvfp4;
-    if nvfp4 {
+    // GitHub #847: NVFP4 experts run on Blackwell's kernels alone; #864: they offload as trellis ones do.
+    if cat.class_set() == ignis_core::residency::ClassSet::Nvfp4 {
         let (card, (major, minor)) = ignis_artifact::CudaDevice::identity(0).map_err(|e| e.to_string())?;
         let capability = crate::config::arch::ComputeCapability::new(major, minor);
         if let Some(refused) = crate::config::arch::nvfp4_experts_refusal(&card, capability) {
@@ -2169,9 +2168,6 @@ pub(crate) fn flash_next_load(
         u64::from(max_tokens),
         u64::from(LOOKAHEAD_WIDTH),
     );
-    // What each context's budget lacks for every expert (GitHub #847), for the refusal of a load
-    // whose experts cannot leave the device.
-    let shortfalls = std::cell::RefCell::new(std::collections::BTreeMap::new());
     // The plan at a context (#843): what the leaf loads with but for the KV
     // pool's pages and the expert cache, which the plan decides -- one budget
     // for the pool the plan charges and the pool the leaf builds -- and every
@@ -2240,10 +2236,8 @@ pub(crate) fn flash_next_load(
             kv_arena_bytes: &kv_arena_bytes,
             can_page: cfg!(windows),
         };
-        // #861: the shortfall the context priority splits, of the same request; GitHub #847: kept by
-        // context, for the refusal of a load whose experts cannot leave the device.
+        // #861: the shortfall the context priority splits, of the same request.
         let shortfall = ignis_core::expert_shortfall(&request);
-        shortfalls.borrow_mut().insert(max_context, shortfall);
         let vram = ignis_core::plan_vram(&request);
         Ok(ExpertPlanned::of(vram.map(|vram| FlashNextAtContext { shape, options, pool_plan, vram }), shortfall))
     };
@@ -2252,8 +2246,7 @@ pub(crate) fn flash_next_load(
     // shortfall `vram.context_priority` gives it, a step at a time, and the
     // experts the rest, offloaded; at 100, or a context or KV pool the
     // operator named, the configured context's plan is the load's, offloaded,
-    // or its refusal -- and, for NVFP4 experts, which no route reads from the
-    // host, a plan that does not hold them all refuses the load (GitHub #847).
+    // or its refusal, NVFP4 experts as trellis ones (GitHub #864).
     let configured_context = shape.max_context;
     let priority_ignored = shape.context_priority_ignored();
     let ladder = adapt_experts(
@@ -2263,11 +2256,6 @@ pub(crate) fn flash_next_load(
         shape.context_priority,
         plan_at,
     )?;
-    let ladder = if nvfp4 {
-        crate::adaptation::device_only_experts(ladder, shape.max_context, |context| shortfalls.borrow().get(&context).copied())?
-    } else {
-        ladder
-    };
     let (kept, adapted) = ladder.into_plan();
     let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
     // GitHub #858: the ring the plan placed is two whole layers, the most it
@@ -2331,7 +2319,8 @@ pub(crate) fn flash_next_load(
     // rows under MTP -- never. The plan's total holds the cache, so that
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
-    // GitHub #857: the family's floor, unless the operator named one.
+    // GitHub #857: the family's floor, unless the operator named one; #864:
+    // below it an NVFP4 load names the trellis file too.
     let floor_bytes = shape.expert_cache_floor_for(family);
     let plan_split = plan_expert_cache(&plan_cache_request(
         &vram,
@@ -2342,7 +2331,7 @@ pub(crate) fn flash_next_load(
         &cat,
         &traffic,
     ))
-    .map_err(|e| e.to_string())?;
+    .map_err(|refused| crate::adaptation::expert_cache_refusal(&refused, cat.class_set()))?;
     log_vram_warnings(&vram);
     warn_expert_cache_below_floor(&plan_split, floor_bytes);
     let speculation_text = flash_next_speculation_text(speculation, lanes);

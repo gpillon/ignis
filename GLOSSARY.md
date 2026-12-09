@@ -2200,10 +2200,8 @@ An expert model's load (Flash-Next's program, Qwen4-35B-A3B in either
 **expert format**) adapts that context alone, by another criterion: where every
 routed expert and one full sequence do not fit the budget together, down the
 same ladder by the share of the shortfall its **context priority** gives the
-context, the experts paying the rest from host memory (#843, #861); an NVFP4
-load, whose experts never leave the device, pays nothing from them and is
-refused where they do not all fit, with the VRAM it lacks and the trellis id
-that loads in that budget (#847). A context the user set, or one beside a KV
+context, the experts paying the rest from host memory (#843, #861), NVFP4
+experts as trellis ones (#864). A context the user set, or one beside a KV
 pool the user sized, is never lowered.
 
 **Ladder**:

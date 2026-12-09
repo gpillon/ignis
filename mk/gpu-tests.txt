@@ -299,7 +299,8 @@ measured crates/server/tests/vision_residency_gpu.rs             18s
 # of the production artifact holds. A test that opens the leaf itself (core's,
 # runtime's, vision_tower_dump_gpu) plans nothing and is not listed. An
 # offloaded Qwen4-35B-A3B load (#857) asks its experts' line alone, 11.3 GiB
-# (12,130,058,240 bytes), the most its expert pool holds.
+# (12,130,058,240 bytes), the most its expert pool holds; the NVFP4 file's
+# (#864) 16.9 GiB (18,124,636,160 bytes).
 margin host-ram 4G
 needs host-ram 36.8G crates/server/tests/flash_next_vision_canary_gpu.rs
 needs host-ram 34.4G crates/server/tests/flash_next_parallel_tool_calls_gpu.rs
@@ -309,7 +310,7 @@ needs host-ram 33.2G crates/server/tests/flash_next_vision_mtp_gpu.rs crates/ser
 needs host-ram 33.2G crates/server/tests/kv_disk_contention_gpu.rs crates/server/tests/kv_disk_gpu.rs
 needs host-ram 33.2G crates/server/tests/live_move_contention_gpu.rs crates/server/tests/live_moves_gpu.rs
 needs host-ram 33.2G crates/server/tests/model_switch_gpu.rs crates/server/tests/model_switch_vision_gpu.rs
-needs host-ram 11.3G crates/server/tests/qwen4_offloaded_tokens_gpu.rs
+needs host-ram 16.9G crates/server/tests/qwen4_offloaded_tokens_gpu.rs
 # The same load with vision on under `host` (#858) adds the tower and the embedding pool, 614 MB.
 needs host-ram 11.9G crates/server/tests/qwen4_staging_ring_image_gpu.rs
 # The 16 and 12 GB profiles' loads (#863) are offloaded with vision on under `host` too.

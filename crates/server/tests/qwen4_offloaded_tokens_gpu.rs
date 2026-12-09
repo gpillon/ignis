@@ -13,15 +13,22 @@
 //!
 //! Two prompts, one at a time, greedy, generate the same tokens on both.
 //!
-//! Machine-local: the directory `IGNIS_QWEN4_DIR` names, with the trellis
-//! artifact. Explicit GPU profile (ADR 0006): a missing artifact or GPU is a
-//! skip outside it, a failure under it. Run via `scripts/gpu-profile.ps1`.
+//! GitHub #864: the same of the file whose routed experts are NVFP4, whose
+//! load #847 kept on the device alone: offloaded under the same 15 GiB, its
+//! cache, fixed part and pool in NVFP4 records.
+//!
+//! Machine-local: the directories `IGNIS_QWEN4_DIR` and
+//! `IGNIS_QWEN4_NVFP4_DIR` name, with the trellis and the NVFP4 artifact.
+//! Explicit GPU profile (ADR 0006): a missing artifact or GPU is a skip
+//! outside it, a failure under it. Run via `scripts/gpu-profile.ps1`.
 
 #![cfg(feature = "cuda")]
 
 use std::sync::Arc;
 
-use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
+use std::path::{Path, PathBuf};
+
+use ignis_artifact::packer::{QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME};
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::compute::ModelFamily;
 use ignis_core::types::{DecodeParams, RequestClass, RequestInput, SchedEvent};
@@ -97,10 +104,9 @@ fn prompt(len: u32, salt: u32) -> Vec<u32> {
 }
 
 /// The tokens each prompt generates, one request at a time, on a load of
-/// `shape`; its plan event; `None` on a skip.
-fn generate(shape: EngineShape, eos: u32, prompts: &[Vec<u32>]) -> Option<(Vec<Vec<u32>>, serde_json::Value)> {
-    let path = ignis_core::flash_next::qwen4_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
-    let (loaded, plan) = planned(|| flash_next_scheduler(&path, MODEL.into(), eos, shape, None));
+/// the artifact at `path` of `shape`; its plan event; `None` on a skip.
+fn generate(path: &Path, shape: EngineShape, eos: u32, prompts: &[Vec<u32>]) -> Option<(Vec<Vec<u32>>, serde_json::Value)> {
+    let (loaded, plan) = planned(|| flash_next_scheduler(path, MODEL.into(), eos, shape, None));
     let (mut sched, _reserved) = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -127,10 +133,10 @@ fn generate(shape: EngineShape, eos: u32, prompts: &[Vec<u32>]) -> Option<(Vec<V
     Some((generated, plan))
 }
 
-#[test]
-#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
-fn an_offloaded_qwen4_load_generates_the_tokens_of_a_device_only_one() {
-    let path = ignis_core::flash_next::qwen4_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+/// The device-only load of the artifact at `path` against the offloaded one
+/// under [`BUDGET`], as the module says, whose experts are `every_expert`
+/// bytes.
+fn offloaded_against_device_only(path: PathBuf, every_expert: u64) {
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
         return;
     }
@@ -140,16 +146,16 @@ fn an_offloaded_qwen4_load_generates_the_tokens_of_a_device_only_one() {
     let prompts = [prompt(300, 1), prompt(700, 2)];
 
     let shape = rtx5090();
-    let Some((resident, plan)) = generate(shape, eos, &prompts) else { return };
+    let Some((resident, plan)) = generate(&path, shape, eos, &prompts) else { return };
     if field(&plan, "kv_pool_policy") != "resident" {
         gpu_profile::skip_or_fail(&format!("the card does not hold every expert: {plan}"));
         return;
     }
-    let every_expert = bytes(&plan, "expert_cache_bytes");
+    assert_eq!(bytes(&plan, "expert_cache_bytes"), every_expert, "device-only: {plan}");
     assert_eq!((bytes(&plan, "expert_pool_bytes"), bytes(&plan, "expert_lru_bytes")), (0, 0), "device-only: {plan}");
 
     let offloaded = EngineShape { vram: VramMode::Explicit { budget_bytes: BUDGET, allow_oversubscription: false }, ..shape };
-    let Some((streamed, plan)) = generate(offloaded, eos, &prompts) else { return };
+    let Some((streamed, plan)) = generate(&path, offloaded, eos, &prompts) else { return };
     eprintln!("offloaded plan: {plan}");
     assert_eq!(field(&plan, "kv_pool_policy"), "offloaded", "{plan}");
     let (fixed, lru, pool) = (bytes(&plan, "expert_fixed_bytes"), bytes(&plan, "expert_lru_bytes"), bytes(&plan, "expert_pool_bytes"));
@@ -161,4 +167,23 @@ fn an_offloaded_qwen4_load_generates_the_tokens_of_a_device_only_one() {
     for (i, (a, b)) in resident.iter().zip(&streamed).enumerate() {
         assert_eq!(a, b, "prompt {i}: the offloaded load's tokens differ from the device-only one's");
     }
+}
+
+#[test]
+#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
+fn an_offloaded_qwen4_load_generates_the_tokens_of_a_device_only_one() {
+    offloaded_against_device_only(ignis_core::flash_next::qwen4_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME), 12_130_058_240);
+}
+
+/// GitHub #864: the NVFP4 file's experts, 10,240 gate/up records of
+/// 1,179,904 bytes and as many down ones of 590,080, offload too. The
+/// kernels read a record from the slot the residency gives, wherever it
+/// came from, so the tokens are the device-only load's, drafting or not.
+#[test]
+#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
+fn an_offloaded_nvfp4_qwen4_load_generates_the_tokens_of_a_device_only_one() {
+    offloaded_against_device_only(
+        ignis_core::flash_next::qwen4_nvfp4_dir().join(QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME),
+        40 * 256 * (1_179_904 + 590_080),
+    );
 }

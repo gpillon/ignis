@@ -188,6 +188,10 @@ lower `--vram-expert-cache-floor-bytes`, starts anyway; the first with an
 `ignis.runtime.expert_cache_below_floor` warning. A cache too small for
 one decode step's experts is refused whatever the flag says
 ([VRAM budget](configuration/vram-and-kv-pool.md#the-kv-pool)).
+From 0.12.0 Qwen4-35B-A3B's NVFP4 file has the trellis file's floor, and its
+refusal also names the trellis file, `--model-id qwen4-35b-a3b-trellis-3bpw`,
+whose experts take two thirds of the bytes, so the same cache holds more of
+them ([the VRAM plan](concepts/vram-plan.md)).
 
 ### `the routed experts are in the expert format nvfp4, whose kernels run on a card of the Blackwell generation (…) only: … is of the … generation`
 
@@ -209,26 +213,6 @@ converter writes them: build the file again with `ignis-artifact-experts`,
 `convert` then `pack`
 ([a `.ignis` model](concepts/models-and-artifacts.md#a-ignis-model)), or
 download the catalog's file, `ignis-server model download qwen4-35b-a3b-nvfp4`.
-
-### `the routed experts are in the expert format nvfp4, which runs with every expert in VRAM, and the VRAM budget holds them at no context the plan tried`
-
-From 0.12.0 the NVFP4 file keeps every expert in VRAM (18.1 GB): no route
-reads one from host memory. The load lowers a context the profile or the
-default gave until every expert fits beside one full sequence. Where no context it
-tried leaves room, the start is refused, naming the bytes the budget lacks at
-the smallest context. Free the card, from another process or a
-`--vram-headroom-bytes` you raised, or load the trellis file, as the message
-says: `--model-id qwen4-35b-a3b-trellis-3bpw`, whose experts the plan can keep
-in host RAM ([the VRAM plan](concepts/vram-plan.md)).
-
-### `the routed experts are NVFP4, which load with every expert in VRAM: an expert cache of … bytes is … bytes short of their …`
-
-From 0.12.0 the NVFP4 file's expert cache must hold every expert, and a
-cache sized below them is refused at the load. A value you named and that never adapts
-leaves less: `--model-max-context`, `--vram-kv-pool-bytes`, more decode lanes
-or a smaller `--vram-budget-bytes`. Lower it by the bytes the message names,
-leave the context to the profile, which adapts, or load the trellis file,
-`--model-id qwen4-35b-a3b-trellis-3bpw`.
 
 ### `the metrics listener's default address could not be bound`
 
