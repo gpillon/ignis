@@ -40,9 +40,10 @@ pub const EXPERT_CACHE_FLOOR_BYTES: u64 = 12 * GIB;
 /// about 27 tokens a second a GB, with no cliff, so the floor is that rule's.
 /// On the RTX 5090, at the 12 GB class's shape (262,144 tokens, 4 lanes, a
 /// 4,096-token chunk, no drafter, the offloaded KV pool's default, the floor
-/// lifted and the budget moving the cache byte for byte), one request wrote 304.6 tokens a second device-only,
-/// 159.1 with a cache of 3.98 GB and 132.4 with 2.98 GB: half at about
-/// 3.72 GB (3.47 GiB), rounded up to half a GiB
+/// lifted and the budget moving the cache byte for byte), one request wrote
+/// 304.6 tokens a second device-only, 159.1 with a cache of 3.98 GB and
+/// 132.4 with 2.98 GB: half at about 3.72 GB (3.47 GiB), rounded up to half
+/// a GiB
 /// (`docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`).
 /// Below the expert cache its 12 and 16 GB profiles leave (about 6 and 9
 /// GB), so neither is refused. It is the family's, so both of its files
@@ -666,7 +667,9 @@ impl std::fmt::Display for ExpertCachePlanError {
              workspaces, graphs and KV pool, {staging_ring_bytes} for the prefill staging ring \
              and {table_bytes} for residency's tables; shrink the KV pool (a smaller \
              --vram-kv-pool-bytes, or a shorter --model-max-context at one lane), the prefill chunk, \
-             --vram-headroom-bytes or --reuse-retained-device, or close what holds VRAM on the desktop; \
+             --vram-headroom-bytes or --reuse-retained-device, turn the drafter off (--spec-backend off), \
+             let a context you did not set pay part of the shortfall (a lower --vram-context-priority), \
+             or close what holds VRAM on the desktop; \
              --vram-allow-expert-cache-below-floor (or a lower --vram-expert-cache-floor-bytes) starts anyway, \
              with decode slower than the floor's"
         )

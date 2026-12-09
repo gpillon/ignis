@@ -600,7 +600,7 @@ impl EngineShape {
 
     /// The expert cache floor of an offloaded load of `family` (ADR 0045,
     /// GitHub #857): the operator's, or the family's -- 12 GiB on Flash-Next,
-    /// 4 GiB on Qwen4-35B-A3B.
+    /// 3.5 GiB on Qwen4-35B-A3B.
     pub fn expert_cache_floor_for(&self, family: ignis_core::compute::ModelFamily) -> u64 {
         self.expert_cache_floor_bytes.unwrap_or_else(|| ignis_core::residency::expert_cache_floor_bytes(family))
     }

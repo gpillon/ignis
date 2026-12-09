@@ -182,8 +182,11 @@ Below its model's floor the expert cache refuses the start, because decode
 is too slow there: 12 GiB on Flash-Next; 3.5 GiB on Qwen4-35B-A3B, about half
 its speed with every expert on the card.
 The message names the bytes missing and the knobs that free them: a smaller
-`--vram-kv-pool-bytes`, `--model-prefill-chunk` or `--vram-headroom-bytes`, or
-fewer `--reuse-retained-device`. `--vram-allow-expert-cache-below-floor`, or a
+`--vram-kv-pool-bytes`, `--model-prefill-chunk` or `--vram-headroom-bytes`,
+fewer `--reuse-retained-device`, the drafter off (`--spec-backend off`), or a
+lower `--vram-context-priority`, which lets a context you did not set pay part
+of the shortfall ([context or experts](concepts/vram-plan.md#context-or-experts)).
+`--vram-allow-expert-cache-below-floor`, or a
 lower `--vram-expert-cache-floor-bytes`, starts anyway; the first with an
 `ignis.runtime.expert_cache_below_floor` warning. A cache too small for
 one decode step's experts is refused whatever the flag says

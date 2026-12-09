@@ -526,11 +526,11 @@ pub struct Config {
     pub vram: VramMode,
     /// Start an offloaded expert model with an expert cache below its floor,
     /// with a warning (`--vram-allow-expert-cache-below-floor`, ADR 0045).
-    /// The 27B, which has no expert cache, refuses it.
+    /// The 27B, which has no expert cache, ignores it.
     pub allow_expert_cache_below_floor: bool,
     /// The expert cache floor the operator or the profile named
     /// (`--vram-expert-cache-floor-bytes`, GitHub #857). `None`: the model
-    /// family's (12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B).
+    /// family's (12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B).
     pub expert_cache_floor_bytes: Option<u64>,
     /// How an offloaded expert model's expert cache splits into its fixed
     /// part and its LRU (GitHub #857, ADR 0055): `--vram-expert-lru-bytes`
