@@ -120,6 +120,23 @@ impl DiskTier {
             .plan_retained_room(bytes.checked_add(self.landing_bytes())?, owner, used_at, now)
     }
 
+    /// [`Self::plan_retained_room`] as it would read once the spill of
+    /// `leaving` were abandoned and its charge lifted (GitHub #922): a write
+    /// for retained state that gives way to the demotion of other retained
+    /// state for a live move's room in KV-RAM.
+    pub fn plan_retained_room_without(
+        &self,
+        bytes: u64,
+        leaving: DiskBlob,
+        owner: RequestClass,
+        used_at: Instant,
+        now: Instant,
+    ) -> Option<Vec<RetainedBlob>> {
+        let lifted: u64 = self.landing.iter().filter(|&&(b, _)| b == leaving).map(|&(_, bytes)| bytes).sum();
+        self.held
+            .plan_retained_room(bytes.checked_add(self.landing_bytes() - lifted)?, owner, used_at, now)
+    }
+
     /// A spill of `blob` started: its file's `bytes` are charged now.
     pub fn begin_landing(&mut self, blob: DiskBlob, bytes: u64) {
         debug_assert!(!self.is_landing(blob), "one spill of a blob at a time");

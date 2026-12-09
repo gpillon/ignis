@@ -2075,6 +2075,120 @@ fn live_snapshot_bytes(run: &Run, a: RequestId) -> u64 {
     SECTIONS.blob_bytes(4 + run.tokens(a).len() as u32)
 }
 
+/// KV-RAM, 230 bytes, holds two retained checkpoints, both an Agent's: X's,
+/// 67 bytes and the older, and Y's, 131. A, an Agent, decodes on 30 pages
+/// for `lead` tokens before P, an Interactive turn, comes and leaves its
+/// checkpoint on the device, 5 pages and 67 bytes: its prefix and its
+/// checkpoint fill the load's two retained slots, so KV-RAM keeps room
+/// standing for the checkpoint, and it is writing X's blob, the lower ranked,
+/// to a disk that takes [`WRITE`] advances a file. Returns the run once P is
+/// done, X's write still under way, and X, Y, A and P.
+fn kv_ram_writing_beside_retained_state(compute: &Arc<MockCompute>, lead: usize) -> (Run, [RequestId; 4]) {
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 230, kv_disk_capacity_bytes: 1 << 20, retained_slots: 2, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let x = agent_checkpoint_in_kv_ram(&mut run);
+    let mut y_turn = input(tokens(7000, 134), Some(300)); // 28 pages
+    y_turn.opener_tokens = Some(130);
+    let y = run.submit(y_turn, RequestClass::Agent);
+    run.until(|run| run.done(y));
+    let w = run.submit(live(9100, 1000), RequestClass::Interactive); // 63 pages
+    run.until(|run| run.done(w));
+    assert_eq!(run.sched.host().retained_count(), 2, "X's and Y's checkpoints are in KV-RAM");
+    assert_eq!(run.sched.host().used_bytes(), compute.host_arena_used(), "and nothing else");
+    let a = run.submit(live(2000, 476), RequestClass::Agent); // 30 pages
+    run.until(|run| run.tokens(a).len() >= lead);
+    let p = run.submit(turn_from(3000, 4), RequestClass::Interactive); // 5 pages and a tail page
+    run.until(|run| run.done(p));
+    assert_eq!(run.sched.retained_tail_pages(), 1, "P left its checkpoint");
+    assert_eq!(compute.disk_spills(), vec![(DiskBlob::Checkpoint(x), DiskSource::KvRam)], "KV-RAM is writing X's blob");
+    assert!(!compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)), "and has not committed it");
+    (run, [x, y, a, p])
+}
+
+/// The bytes of X's and Y's blobs in KV-RAM, and of A's snapshot, as they
+/// stand in [`kv_ram_writing_beside_retained_state`]'s run.
+fn x_y_and_a_bytes(run: &Run, [x, y, a, _]: [RequestId; 4]) -> (u64, u64, u64) {
+    let (x_bytes, y_bytes, a_bytes) = (checkpoint_bytes(run, x), checkpoint_bytes(run, y), live_snapshot_bytes(run, a));
+    assert_eq!(x_bytes + y_bytes, run.sched.host().used_bytes(), "X and Y are what KV-RAM holds");
+    (x_bytes, y_bytes, a_bytes)
+}
+
+#[test]
+fn a_write_for_retained_state_gives_way_to_a_retained_next_victim_whose_departure_makes_a_move_into_kv_ram_room() {
+    // I, Interactive, needs 63 pages: P's checkpoint and A's move cover it.
+    // A's snapshot, about 110 bytes, does not fit KV-RAM beside X and Y. X's
+    // commit would not make its room (Y and A are more than 230), and Y's
+    // departure with X staying would, with what A decodes while Y's file is
+    // written: X's write gives way, Y's file starts, X's blob stays in KV-RAM,
+    // and I enters once Y's file commits, one file. Before #922 the write gave
+    // way only to a live next victim: A waited for X's file, then for Y's.
+    let compute = Arc::new(mock_writing_beside_a_live_snapshot());
+    let (mut run, ids @ [x, y, a, p]) = kv_ram_writing_beside_retained_state(&compute, 100);
+    let (x_bytes, y_bytes, a_bytes) = x_y_and_a_bytes(&run, ids);
+    assert!(y_bytes + a_bytes > 230, "X's commit would not make A's room: Y {y_bytes} B, A {a_bytes} B");
+    assert!(x_bytes + a_bytes + u64::from(WRITE) + 2 <= 230, "Y's departure with X staying would, all the while: X {x_bytes} B");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    let arrived = run.advances;
+    run.until(|run| run.state(i) == Some(RequestState::Running));
+    let files: Vec<DiskBlob> = compute.disk_files().into_keys().collect();
+    assert!(
+        files.len() <= 1,
+        "I waited for one file at most, not two: {files:?} committed in the {} advances before it entered",
+        run.advances - arrived
+    );
+    assert_eq!(compute.disk_withdrawals(), vec![DiskBlob::Checkpoint(x)], "X's write gave way");
+    assert!(compute.disk_spills().contains(&(DiskBlob::Checkpoint(y), DiskSource::KvRam)), "to Y's");
+    assert!(checkpoint_in_kv_ram(&run, x), "X's blob stays in KV-RAM");
+    assert!(run.evicted(a), "A moved into KV-RAM for I");
+    run.to_idle();
+    for (r, max) in [(x, 300), (y, 300), (a, 476), (p, 4), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+#[test]
+fn a_move_into_kv_ram_whose_room_needs_the_write_for_retained_state_and_a_retained_departure_waits_for_both() {
+    // As above, with A decoding 160 tokens before P comes, so its snapshot is
+    // about 170 bytes when I arrives: X's commit would not make its room, and
+    // nor would Y's departure with X staying (X and A are more than 230), so
+    // the room needs both. X's write carries on: giving way would buy a
+    // departure that does not make the room, and X would have to go after it.
+    // I waits, P's checkpoint stays on the device while X's file is written,
+    // and A moves once Y has gone as well.
+    let compute = Arc::new(mock_writing_beside_a_live_snapshot());
+    let (mut run, ids @ [x, y, a, p]) = kv_ram_writing_beside_retained_state(&compute, 160);
+    let (x_bytes, y_bytes, a_bytes) = x_y_and_a_bytes(&run, ids);
+    assert!(y_bytes + a_bytes > 230, "X's commit would not make A's room: Y {y_bytes} B, A {a_bytes} B");
+    assert!(x_bytes + a_bytes > 230, "nor Y's departure with X staying: X {x_bytes} B");
+    assert!(a_bytes + 3 * u64::from(WRITE) + 4 <= 230, "both would, with what A decodes while files are written");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    run.step();
+    // Up to the advance X's file commits in, where the admission may act.
+    while !compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)) {
+        assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits");
+        assert_eq!(run.sched.retained_tail_pages(), 1, "P's checkpoint stays on the device");
+        assert_eq!(compute.disk_spills().len(), 1, "and X's is the one write");
+        run.step();
+    }
+    assert!(compute.disk_withdrawals().is_empty(), "X's write carried on to its commit");
+    run.until(|run| run.state(i) == Some(RequestState::Running));
+    assert!(
+        compute.disk_spills().contains(&(DiskBlob::Checkpoint(y), DiskSource::KvRam)),
+        "A's move waited for Y's departure too"
+    );
+    assert!(run.evicted(a), "A moved into KV-RAM for I");
+    run.to_idle();
+    for (r, max) in [(x, 300), (y, 300), (a, 476), (p, 4), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
 /// A load with KV-RAM of `kv_ram` bytes, its arena as large, and the disk of
 /// [`mock_writing_beside_a_live_snapshot`], with A, an Agent, decoding on 30
 /// pages for 100 tokens before P, an Interactive turn of `p_turn`, comes and
