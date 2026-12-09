@@ -430,9 +430,12 @@ pub const NONE_PROFILE: &str = "none";
 /// under 24 GiB leave a KV pool of 27,354 pages (1,750,656 tokens), 702,080
 /// tokens past the context (~2.72 GB): what a desktop and the default 1,536
 /// MiB of headroom may take on a real card before its experts start
-/// streaming from host RAM (priority 100 keeps the context, ADR 0063). Their measurement under that budget on the RTX 5090
-/// is owed, by GitHub #811's command, and no card of the class has run the
-/// model.
+/// streaming from host RAM (priority 100 keeps the context, ADR 0063). An RTX
+/// 3090 (24 GB) has run the trellis file with these values (2026-12-08): the
+/// 1,048,576-token context with nothing adapted and every expert in VRAM
+/// (docs/findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md).
+/// Owed: their measurement under that budget on the RTX 5090, by GitHub
+/// #811's command, and a run on any other 24 GB card.
 ///
 /// Qwen4-35B-A3B runs on `rtx-16gb` and `rtx-12gb` too (GitHub #863, its
 /// catalog entry stating the 12 GB class and no generation), with part of

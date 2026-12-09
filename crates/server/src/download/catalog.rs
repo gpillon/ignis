@@ -384,7 +384,11 @@ impl Catalog {
             // declared default (spec #842), else the refusal of the one that
             // asks least.
             let fits = |entry: &&CatalogEntry| card.and_then(|card| entry.refusal_on(card)).is_none();
-            let chosen = self.answering_family_name(requested).filter(fits).max_by_key(|entry| (entry.card_class, entry.default));
+            // On a card whose generation is unknown no entry is refused by generation (ADR 0079), yet an
+            // entry that states one needs it: the entries that state none come first, and the others
+            // answer only where none of those fits (#919).
+            let unknown = card.is_some_and(|card| card.generation().is_none());
+            let chosen = self.answering_family_name(requested).filter(fits).max_by_key(|entry| (unknown && entry.generation.is_none(), entry.card_class, entry.default));
             return match chosen {
                 Some(entry) => Ok(Some(entry)),
                 None => Err(card.and_then(|card| self.family_refusal(requested, card)).expect("a card refused every entry answering to the name")),
