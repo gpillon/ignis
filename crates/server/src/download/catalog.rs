@@ -2356,6 +2356,30 @@ mod tests {
         }
     }
 
+    /// GitHub #919 (ADR 0079, ADR 0108): a card of 32 GB whose compute
+    /// capability maps to no generation refuses no entry by generation, yet
+    /// the family's name answers there with the trellis file, which states no
+    /// generation, and not the NVFP4 file, which needs Blackwell's FP4 tensor
+    /// cores. The NVFP4 file named by its own id is still served there; a
+    /// family whose every entry states a generation still answers.
+    #[test]
+    fn qwen4_35b_a3bs_name_answers_with_the_trellis_file_on_a_card_of_unknown_generation() {
+        let catalog = Catalog::built_in();
+        let card = reading(32 << 30, "NVIDIA unknown generation", 10, 0);
+        assert_eq!((card.class(), card.generation()), (Some(CardClass::Gb32), None));
+        let named = catalog.answering("qwen4-35b-a3b", Some(&card)).map(|found| found.map(|entry| entry.id.as_str()));
+        assert_eq!(named, Ok(Some("qwen4-35b-a3b-trellis-3bpw")), "the family's name");
+        assert_eq!(catalog.answering("qwen4-35b-a3b-nvfp4", Some(&card)), Ok(None), "by its own id");
+        assert_eq!(catalog.unavailable("qwen4-35b-a3b-nvfp4", Some(&card)), None);
+        let mut entries: Vec<CatalogEntry> = catalog.entries().to_vec();
+        for entry in entries.iter_mut().filter(|entry| entry.id == "qwen4-35b-a3b-trellis-3bpw") {
+            entry.generation = Some(GpuGeneration::Blackwell);
+        }
+        let stated = Catalog { entries };
+        let named = stated.answering("qwen4-35b-a3b", Some(&card)).map(|found| found.map(|entry| entry.id.as_str()));
+        assert_eq!(named, Ok(Some("qwen4-35b-a3b-nvfp4")), "every entry states a generation: today's choice");
+    }
+
     /// Spec #842: a family's name answers with the card class's declared
     /// default among any number of entries of one class, by class and by GPU
     /// generation; the largest class that fits comes first. The NVFP4 entry,
