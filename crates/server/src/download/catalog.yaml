@@ -244,12 +244,12 @@ models:
   # Qwen4-35B-A3B's NVFP4 file (spec #842, GitHub #851): the trellis file's
   # parts byte for byte, its DFlash2 drafter a part of it, but for the routed
   # experts, which are the published NVFP4 checkpoint's. Their kernels run on
-  # Blackwell's tensor cores with every expert in VRAM, so it states the 32 GB
-  # class and `blackwell`. It is that class's default for the family's name,
-  # the owner's choice from the measured numbers (ADR 0108): the name answers
-  # with it on a Blackwell card of 32 GB or more, and with the trellis file
-  # above on every other card. Apache 2.0, the original's. Pinned to the
-  # upload's hub commit.
+  # Blackwell's tensor cores, so it states `blackwell`, and it states the
+  # 32 GB class, whose default it is for the family's name, the owner's
+  # choice from the measured numbers (ADR 0108): the name answers with it on
+  # a Blackwell card of 32 GB or more, and with the trellis file above on
+  # every other card. Apache 2.0, the original's. Pinned to the upload's hub
+  # commit.
   - id: qwen4-35b-a3b-nvfp4
     repo: gpillon/Qwen4-35B-A3B-NVFP4-ignis
     revision: "ec6749e56b78af1eaa837d87a7e05d4fb2566c8f"
