@@ -39,7 +39,7 @@ card.
 |---|---|---|---|---|
 | The routed experts' prompt products, weights and inputs in 8 bits on the integer tensor cores (W8A8) | none: `IGNIS_MOE_PREFILL=f16` [for a measurement](../contributing/testing.md) | on | on | their own NVFP4 kernels |
 | The hyper-connection mixes' two products | [`--model-prefill-hc-activations`](context-and-speculation.md) `auto` | FP8 | BF16 | FP8 |
-| The dense FP8 matrices and the shared expert | [`--model-prefill-dense-activations`](context-and-speculation.md) `auto` | BF16: a speed option | BF16: a speed option | FP8 |
+| The dense FP8 matrices and the shared expert | [`--model-prefill-dense-activations`](context-and-speculation.md) `auto` | BF16: a speed option | BF16: INT8 by INT8 only where its own field names `fp8`, which the switch does not | FP8 |
 
 Their quality price, measured on the RTX 5090 on 0.12.0's code against the
 same build with every piece off, with the prompt's KLD against the original
