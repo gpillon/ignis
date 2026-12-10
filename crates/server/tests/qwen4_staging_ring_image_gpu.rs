@@ -21,10 +21,10 @@
 //!   scratch's, it never takes any.
 //!
 //! - **On the solo read's loan** (GitHub #934): the same budget with the solo
-//!   width `auto` gives it, 4,096 on the loan, whose item bound is the one at
-//!   that width, above the pinned load's: the large canary, too large for
-//!   the scratch at the chunk and the ring, takes the loan to encode and is
-//!   answered.
+//!   width named at 8,192, on the loan, whose item bound is the one at that
+//!   width's scratch, above the pinned load's: the large canary, too large
+//!   for the scratch at the chunk and the ring, takes the loan to encode and
+//!   is answered.
 //!
 //! On both, greedy, thinking off, the loop guard off: a text prompt and a
 //! 448 x 448 canary (196 merged tokens, below either bound) give the same
@@ -84,12 +84,17 @@ fn events() -> &'static Arc<ignis_logging::MemorySink> {
 
 /// The last `ignis.runtime.flash_next_plan` event, its fields flattened.
 fn last_plan() -> Value {
+    last_event("ignis.runtime.flash_next_plan")
+}
+
+/// The last `name` event, its fields flattened.
+fn last_event(name: &str) -> Value {
     let line = events()
         .lines()
         .into_iter()
         .rev()
-        .find(|line| line.contains("ignis.runtime.flash_next_plan"))
-        .expect("the start logged its VRAM plan");
+        .find(|line| line.contains(name))
+        .unwrap_or_else(|| panic!("the start logged no {name}"));
     let event: Value = serde_json::from_str(&line).expect("json");
     let mut fields = event.get("attributes").cloned().unwrap_or_else(|| json!({}));
     for (key, value) in event.as_object().expect("an object") {
@@ -267,9 +272,11 @@ fn where_the_ring_shrank_a_prompt_and_an_image_are_served_as_on_a_device_only_lo
     }
 
     // GitHub #934: on the loan the bound is the solo width's, above the chunk's, and the large
-    // canary shrunk to it takes the loan to encode.
-    let Some(lent) = serve(&["--vram-budget-bytes", BUDGET], &artifact) else { return };
+    // canary shrunk to it takes the loan to encode. 8,192, whose scratch passes the ring's room.
+    let Some(lent) = serve(&["--vram-budget-bytes", BUDGET, solo.as_str(), "8192"], &artifact) else { return };
     assert_eq!(lent.plan["kv_pool_policy"], "offloaded", "{}", lent.plan);
+    let loan = last_event("ignis.runtime.solo_loan");
+    assert_eq!(loan["solo_loan"], "on", "the load runs the solo read's loan: {loan}");
     let bound = field(&lent.plan, "vision_item_max_tokens");
     assert!(bound > bounds[1], "the loan's item bound {bound}, the chunk's {}: the solo width's scratch", bounds[1]);
     let side = (1..=128u64).take_while(|s| s * s <= bound).last().expect("a bound of one cell or more");
