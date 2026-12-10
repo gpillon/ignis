@@ -48,6 +48,7 @@
 #include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
+#include "../full_rate.h"
 #include "../gdn_prefill.h"
 #include "../moe_common.cuh"
 #include "../permitted_tokens.h"
@@ -976,6 +977,8 @@ bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", t
 
 bool indexer_mma_switch() { return ignis::named_switch("IGNIS_FN_INDEXER_MMA", true, {{"0", false}, {"1", true}}); }
 
+bool prompt_pairs_switch() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1312,11 +1315,20 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = std::string("the expert residency does not fit the model: ") + ignis_residency_last_error();
     return -1;
   }
+  // GitHub #926, the full-rate rule (full_rate.h): the prompt routes whose tensor-core products
+  // accumulate in fp32 -- the indexer's scores, the Pairs form, the GDN prefill's prepare -- run on a
+  // card that runs that accumulator at full rate, compute capability 12.0 and up; an RTX 30 or RTX 40
+  // card keeps the routes of before, whatever their switches say (each switch is still read, so a
+  // value it does not know refuses the load there too).
+  const bool full_rate = ignis::full_rate::f32_accumulate_here();
+  fn.prompt_gdn_tensor_cores = full_rate;
   // GitHub #856: the residency is admitted before the model loads (flash_next.rs build_residency).
   try {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
     // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
-    fn.prompt_indexer_mma = indexer_mma_switch();
+    fn.prompt_indexer_mma = indexer_mma_switch() && full_rate;
+    // GitHub #932: so is IGNIS_FN_PROMPT_PAIRS, on a load whose prompt chunks run the Pairs form.
+    fn.prompt_pairs = reads_prompt_pairs(g) && prompt_pairs_switch() && full_rate;
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
@@ -1708,8 +1720,12 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
       // `0`; the MTP head's entries (below) append their keys and score nothing.
       batch.indexer_mma = fn.prompt_indexer_mma;
-      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place.
+      // GitHub #932: a listed attention call attends its rows in pairs under the load's switch.
+      batch.prompt_pairs = fn.prompt_pairs;
+      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place, its
+      // prepare's products on the tensor cores where the card runs them at full rate.
       batch.gdn_prefill_ours = model->gdn_prefill_ours;
+      batch.gdn_prefill_tensor_cores = fn.prompt_gdn_tensor_cores;
       batch.prompt_slot = seq->slot;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's

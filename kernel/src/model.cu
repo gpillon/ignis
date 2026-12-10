@@ -1888,13 +1888,16 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   // capability 12 alone (kernel/src/card_lever.h); IGNIS_FN_FIXED_SLOTS (GitHub #856: unset or `1`,
   // `0`; a Flash-Next program's load alone reads it, here and again when it finishes,
   // flash_next/program.h: the 27B never runs it, so it never refuses a 27B load); IGNIS_FN_INDEXER_MMA
-  // (GitHub #931: unset or `1`, `0`; read as IGNIS_FN_FIXED_SLOTS is, flash_next/program.h).
+  // (GitHub #931: unset or `1`, `0`; read as IGNIS_FN_FIXED_SLOTS is, flash_next/program.h);
+  // IGNIS_FN_PROMPT_PAIRS (GitHub #932: unset or `0`, `1`; read as those are by a load whose prompt
+  // chunks run the Pairs form, Qwen4-35B-A3B's, flash_next/heads.h reads_prompt_pairs).
   bool fp8_gemv_paired = true;
   bool fp8_w8a8_tile16 = true;
   bool dflash2_append_kv_only = true;
   bool dflash2_small_t_fill = true;
   bool fn_fixed_slots = true;
   bool fn_indexer_mma = true;
+  bool fn_prompt_pairs = false;
   if (!gdn_prefill_route(out.gdn_prefill_ours,
                          !flash_next || ignis::flash_next::gdn_prefill_ours_by_default(
                                             ignis::flash_next::Geometry::from(*topology))) ||
@@ -1909,6 +1912,8 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
       !load_switch(ignis::dflash2_small_t::small_t_fill, dflash2_small_t_fill) ||
       (flash_next && !load_switch(ignis::flash_next::fixed_slots_switch, fn_fixed_slots)) ||
       (flash_next && !load_switch(ignis::flash_next::indexer_mma_switch, fn_indexer_mma)) ||
+      (flash_next && ignis::flash_next::reads_prompt_pairs(ignis::flash_next::Geometry::from(*topology)) &&
+       !load_switch(ignis::flash_next::prompt_pairs_switch, fn_prompt_pairs)) ||
       // GitHub #715: unset, the shape policy asks, where it is `mixed`.
       !load_switch(
           [&out] { return ignis::mixed_graphs::asked(out.shape_policy.policy == ignis::round_shape::Policy::kMixed); },

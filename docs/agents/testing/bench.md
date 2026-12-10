@@ -782,8 +782,11 @@ records a baseline.
   router (the lookahead's too), expert management (the step that finds which
   experts are on the card: the lookahead's ranking, the prefetch's and the
   demand's resolution, lending and hand-back), the expert copies, the experts,
-  the dense matrices in FP8, the hyper-connections, the GDN layers (the
-  prompt's GDN prefill among them), the QSA indexer, the QSA sparse attend, the
+  the dense matrices in FP8, the hyper-connections, the GDN prefill (the
+  vendored route's chunked kernels, its q and k norms and its tail's
+  recurrence, ignis's own route, and the slot copies around the vendored one),
+  the GDN layers (their convolution, gating and norm, and the rounds'
+  recurrence), the QSA indexer, the QSA sparse attend, the
   KV cache's encoding and reading, the n-gram embedding, drafting,
   verification, sampling and other kernels; a new kernel is named there, with
   its test, or it is "other kernels".
@@ -804,7 +807,9 @@ records a baseline.
   PCIe 4.0 x8 at 15.75 GB/s), each group by its class: a compute kernel by
   its grid's waves over each card's SMs (the blocks an SM holds from its
   block's threads, registers and shared memory) at each card's clock, a
-  memory one by the two memories' bandwidth, a fixed one and the idle time
+  memory one by the two memories' bandwidth (the router's FP32 logits and
+  its selection are memory, its logits on the tensor cores compute, at the
+  measured card's tile), a fixed one and the idle time
   with nothing in flight as they are; the copies at the card's link, beside
   the work, so the read is the larger of the two. The projection is from the
   RTX 5090 alone: on another card the column is empty. A read the server

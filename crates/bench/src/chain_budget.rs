@@ -56,7 +56,7 @@ impl Class {
 /// classes has an entry for each, side by side. A new kernel is named here
 /// with its test (`each_familys_kernels_fall_in_its_group`), or it lands in
 /// "other kernels".
-const GROUPS: [(&str, Class, &[&str]); 17] = [
+const GROUPS: [(&str, Class, &[&str]); 19] = [
     (DRAFTING, Class::Fixed, &["flash_next::mtp::", "first_drafts", "append_drafts", "dflash2", "draft_vocab"]),
     ("verification: keeping and undoing a draft's state", Class::Fixed, &[VERIFY_KERNELS]),
     ("sampling", Class::Fixed, &["sampling", "argmax"]),
@@ -70,15 +70,23 @@ const GROUPS: [(&str, Class, &[&str]); 17] = [
     // convolution and the gating riding the first one's epilogue.
     ("dense matrices in FP8", Class::Compute, &["fp8_", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
     // GitHub #929: the router, the lookahead's too (the next layer's router run ahead on this layer's
-    // input), apart from the experts.
+    // input), apart from the experts. Its logits on the tensor cores (GitHub #930, a card of compute
+    // capability 12.0) are a tile product, carried by their grid's waves (the measured card's tile: a
+    // smaller card picks its own from its SM count, so their waves there are an estimate); the FP32
+    // route's logits and the selection read rows, carried by the memory's bandwidth.
+    ("router", Class::Compute, &["::router_logits_mma"]),
     ("router", Class::Memory, &["::router_"]),
     // GitHub #929: the step that finds which experts are on the card, the lookahead's ranking, the
     // prefetch's and the demand's resolution, lending and hand-back, apart from the copies.
     ("expert management: which are on the card", Class::Fixed, &["rank_lookahead", "resolve_", "hand_back", "lend_kernel"]),
     (EXPERT_COPIES, Class::Copies, &["copy_jobs"]),
     ("experts", Class::Compute, &["ignis_moe::"]),
-    // The prompt's GDN prefill too: the vendored chunked kernels, and the 27B's own route.
-    ("GDN layers", Class::Compute, &["flash_next::gdn::", "gated_delta_net", "l2norm", "gdn_prefill", "gdn_split_conv"]),
+    // The review of spec #926: the prompt's GDN prefill apart from the layers' convolution, gating and
+    // norm -- the vendored route's chunked kernels, its q and k norms and the recurrence of its tail
+    // under 64 tokens, and ignis's own route (GitHub #933), with the slot copies around the vendored
+    // one -- ahead of the layers' group, whose `flash_next::gdn::` would take the copies.
+    ("GDN prefill", Class::Compute, &["gated_delta_net::chunked::", "gated_delta_net::recurrent_bf16_direct", "l2norm", "gdn_prefill", "::slot_copy"]),
+    ("GDN layers", Class::Compute, &["flash_next::gdn::", "gated_delta_net", "gdn_split_conv"]),
     // GitHub #929: the QSA indexer apart from the sparse attend.
     ("attention: QSA indexer", Class::Compute, &["flash_next::indexer::"]),
     ("attention: QSA sparse attend", Class::Compute, &["flash_next::qsa::", "flash_next::sparse::"]),
@@ -1065,10 +1073,12 @@ mod tests {
 
     /// GitHub #929: each family of the kernels a Qwen4-35B-A3B prompt read
     /// runs, by the names a trace gives them, in its group; a name no family
-    /// holds is "other kernels".
+    /// holds is "other kernels". The review of spec #926: the GDN prefill is
+    /// a group apart, and the router's tensor-core product is of the compute
+    /// class beside the FP32 route's memory one.
     #[test]
     fn each_familys_kernels_fall_in_its_group() {
-        let families: [(&str, &[&str]); 12] = [
+        let families: [(&str, &[&str]); 13] = [
             (
                 "router",
                 &[
@@ -1126,18 +1136,11 @@ mod tests {
             (
                 "GDN layers",
                 &[
-                    "void ninfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu::prepare_wy_wu_kernel<(int)32, (int)16, (int)4>(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *)",
-                    "void ninfer::ops::detail::gated_delta_net::chunked::state_passing::state_passing_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *)",
-                    "void ninfer::ops::detail::gated_delta_net::chunked::output::output_kernel<(bool)1>(const __nv_bfloat16 *, const __nv_bfloat16 *)",
                     "void ignis::flash_next::gdn::<unnamed>::conv_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, const int *, int, int, int, bool)",
                     "ignis::flash_next::gdn::<unnamed>::gated_norm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, float, __nv_bfloat16 *, int)",
-                    "void ninfer::ops::l2norm_warp_bf16x2_kernel<(int)512>(const __nv_bfloat162 *, __nv_bfloat162 *, int, long long, float)",
-                    // The 27B's own route, which #933 brings to Qwen4-35B-A3B.
-                    "ignis::gdn_prefill::<unnamed>::gdn_prefill_prepare_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *, int, int, int)",
-                    "void ignis::gdn_prefill::<unnamed>::gdn_prefill_recurrence_kernel<(int)4>(const __half *, const __half *, const __half *, const __half *)",
                     "gdn_split_conv_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *)",
-                    // GitHub #933: a lane's GDN state in and out of scratch for the vendored route.
-                    "ignis::flash_next::gdn::<unnamed>::slot_copy_kernel(uint4 *, uint4 *, long long, const int *, int, bool)",
+                    // A one-token call's recurrence, the vendored snapshot form: no prompt's prefill.
+                    "void ninfer::ops::detail::gated_delta_net::recurrent_snapshot_kernel<(bool)1, (bool)0>(ninfer::ops::detail::gated_delta_net::SnapshotAccess<(bool)1, (bool)0>)",
                 ],
             ),
             (
@@ -1187,6 +1190,23 @@ mod tests {
                     "ignis::flash_next::draft_vocab::<unnamed>::chance_kernel(const ignis::flash_next::draft_vocab::<unnamed>::Mass *, int, float *)",
                 ],
             ),
+            (
+                // The spec's GDN prefill, apart from the layers' convolution, gating and norm: the
+                // vendored route's chunked kernels, its q/k norms and its tail's recurrence, and ours
+                // (#933), in both forms of its prepare, with the slot copies around the vendored one.
+                "GDN prefill",
+                &[
+                    "void ninfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu::prepare_wy_wu_kernel<(int)32, (int)16, (int)4>(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *)",
+                    "void ninfer::ops::detail::gated_delta_net::chunked::state_passing::state_passing_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *)",
+                    "void ninfer::ops::detail::gated_delta_net::chunked::output::output_kernel<(bool)1>(const __nv_bfloat16 *, const __nv_bfloat16 *)",
+                    "void ninfer::ops::l2norm_warp_bf16x2_kernel<(int)512>(const __nv_bfloat162 *, __nv_bfloat162 *, int, long long, float)",
+                    "void ninfer::ops::detail::gated_delta_net::recurrent_bf16_direct_kernel<(bool)0>(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *)",
+                    "void ignis::gdn_prefill::<unnamed>::gdn_prefill_prepare_kernel<(bool)1>(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *, int, int, int)",
+                    "void ignis::gdn_prefill::<unnamed>::gdn_prefill_prepare_kernel<(bool)0>(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *, int, int, int)",
+                    "void ignis::gdn_prefill::<unnamed>::gdn_prefill_recurrence_kernel<(int)4>(const __half *, const __half *, const __half *, const __half *)",
+                    "ignis::flash_next::gdn::<unnamed>::slot_copy_kernel(uint4 *, uint4 *, long long, const int *, int, bool)",
+                ],
+            ),
         ];
         for (group, kernels) in families {
             for kernel in kernels {
@@ -1196,6 +1216,15 @@ mod tests {
         // The norms of the hyper-connections are carried by the memory's bandwidth, their products by waves.
         assert_eq!(entry_of("ignis::flash_next::<unnamed>::hc_reduce(const __nv_bfloat16 *, int)").1, Class::Memory);
         assert_eq!(entry_of(families[8].1[0]).1, Class::Compute);
+        // GitHub #930: the router's tensor-core product is carried by its waves, the FP32 route's by the
+        // memory's bandwidth; one "router" in the tables either way.
+        assert_eq!(entry_of(families[0].1[3]).1, Class::Compute);
+        assert_eq!(entry_of(families[0].1[0]).1, Class::Memory);
+        assert_eq!(group_names().iter().filter(|g| **g == "router").count(), 1);
+        // The GDN prefill's group comes before the layers' own kernels it is apart from.
+        let names = group_names();
+        let at = |name: &str| names.iter().position(|g| *g == name).unwrap();
+        assert_eq!(at("GDN prefill") + 1, at("GDN layers"));
         assert_eq!(group_of("ignis::flash_next::<unnamed>::brand_new_kernel"), OTHER);
     }
 

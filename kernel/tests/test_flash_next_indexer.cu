@@ -48,12 +48,15 @@
 //   synthetic keys (prompt_route_at_length): two lanes past 20,000 tokens on a page table whose
 //   unused entries fault, the scores the same bits under other cuts and grids, and a decode-shaped
 //   call kept on the CUDA cores' route under the flag. The sections above run the CUDA cores'
-//   route, the oracle.
+//   route, the oracle. GitHub #926, the full-rate rule (kernel/src/full_rate.h): the prompt route
+//   runs from compute capability 12.0, so on an older card these arms check that the route is
+//   refused by name and the CUDA cores' route runs alone.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
 #include "../src/flash_next/fusion.h"
 #include "../src/flash_next/indexer.h"
+#include "../src/full_rate.h"
 
 #include "ignis_moe.h"
 #include "ignis_seq_internal.h"
@@ -74,6 +77,9 @@ namespace fn = ignis::flash_next;
 namespace ix = ignis::flash_next::indexer;
 
 namespace {
+
+// GitHub #926: whether this card runs the prompt route (full_rate.h: compute capability 12.0 and up).
+bool g_tensor_cores = false;
 
 constexpr int kHidden = test_geometry::kHidden;
 constexpr int kHeads = 4;
@@ -739,6 +745,9 @@ int main() {
   const auto fx = read_fixture(IGNIS_FLASH_NEXT_INDEXER_FIXTURE);
   const fn::Geometry g = geometry();
   std::printf("Flash-Next QSA indexer: 4 x 128 queries, one key, compress 4, top 512 blocks, rotary 64\n");
+  g_tensor_cores = ignis::full_rate::f32_accumulate_here();
+  std::printf("  the prompt route on the tensor cores %s\n",
+              g_tensor_cores ? "runs here" : "runs from compute capability 12.0: refused here, the CUDA cores' alone");
 
   // Rope: the checkpoint's fp32 table from the load's double table.
   const ix::Rope rope = ix::rope_from(ninfer::ops::rope_linear_frequencies(1e7F, 64));
@@ -827,7 +836,9 @@ int main() {
     const CallResult res = run_call(d, g, rope, arena, {0}, {c[0]}, n, c[1], what);
     check(res.dense == (c[1] <= 2051), what + ": Selection::dense is wrong");
     if (!res.dense) check_rows(d, recorded, {0}, {0}, {c[0]}, n, module_keys, what, &st);
-    if (!res.dense) route_arm(d, g, rope, arena, recorded, 0, 0, c[0], n, module_keys, what, &st_mma, &fixture_routes);
+    if (!res.dense && g_tensor_cores) {
+      route_arm(d, g, rope, arena, recorded, 0, 0, c[0], n, module_keys, what, &st_mma, &fixture_routes);
+    }
   }
   // Lane 1, slot 1: one prefill call.
   {
@@ -835,7 +846,9 @@ int main() {
     const CallResult res = run_call(d, g, rope, arena, {1}, {0}, 4096, 4096, "lane 1 prefill");
     check(!res.dense, "lane 1 prefill: a 4096-token call is not dense");
     check_rows(d, recorded, {1}, {1}, {0}, 4096, module_keys, "lane 1 prefill", &st);
-    route_arm(d, g, rope, arena, recorded, 1, 1, 0, 4096, module_keys, "lane 1 prefill", &st_mma, &fixture_routes);
+    if (g_tensor_cores) {
+      route_arm(d, g, rope, arena, recorded, 1, 1, 0, 4096, module_keys, "lane 1 prefill", &st_mma, &fixture_routes);
+    }
   }
   // Decode 4096..4099, both lanes in one call; the graph bound 8192 stands for max_visible.
   std::vector<int32_t> decode_lists[3];
@@ -1127,24 +1140,39 @@ int main() {
 
   // GitHub #931: the prompt route on the tensor cores -- against the module on the prefill calls'
   // recorded rows, against the CUDA cores' route on every row of those calls and at length -- and
-  // the near-tie report: the blocks the two routes select differently.
-  RouteStats length_routes;
-  prompt_route_at_length(g, d.stream, &length_routes);
-  int prompt_rows = 0;
-  for (const Row &rec : recorded) prompt_rows += rec.position < 4096 && (rec.lane == 1 || rec.position >= 2051);
-  std::printf("  prompt route: %d recorded rows checked; scores within %.2f of their derived bounds; %d block(s) differ "
-              "from the module, all at documented ties\n",
-              st_mma.rows_checked, st_mma.worst_score, st_mma.documented_ties);
-  for (const auto &[name, rs] : {std::make_pair("fixture prefill calls", &fixture_routes),
-                                 std::make_pair("at length (two lanes past 20,000 tokens)", &length_routes)}) {
-    std::printf("  prompt route against the CUDA cores', %s: %d rows, scores within %.3f of their bounds; %d block(s) "
-                "in %d row(s) selected differently, all at near-ties\n",
-                name, rs->rows, rs->worst, rs->blocks_changed, rs->rows_changed);
+  // the near-tie report: the blocks the two routes select differently. GitHub #926: below compute
+  // capability 12.0 a prompt call under the flag is refused by name instead.
+  if (g_tensor_cores) {
+    RouteStats length_routes;
+    prompt_route_at_length(g, d.stream, &length_routes);
+    int prompt_rows = 0;
+    for (const Row &rec : recorded) prompt_rows += rec.position < 4096 && (rec.lane == 1 || rec.position >= 2051);
+    std::printf("  prompt route: %d recorded rows checked; scores within %.2f of their derived bounds; %d block(s) differ "
+                "from the module, all at documented ties\n",
+                st_mma.rows_checked, st_mma.worst_score, st_mma.documented_ties);
+    for (const auto &[name, rs] : {std::make_pair("fixture prefill calls", &fixture_routes),
+                                   std::make_pair("at length (two lanes past 20,000 tokens)", &length_routes)}) {
+      std::printf("  prompt route against the CUDA cores', %s: %d rows, scores within %.3f of their bounds; %d block(s) "
+                  "in %d row(s) selected differently, all at near-ties\n",
+                  name, rs->rows, rs->worst, rs->blocks_changed, rs->rows_changed);
+    }
+    check(st_mma.rows_checked == prompt_rows && prompt_rows > 0,
+          "prompt route: not every recorded row of the prefill calls was checked: " + std::to_string(st_mma.rows_checked));
+    check(fixture_routes.rows == 2045 + 4096 && length_routes.rows == 2222,
+          "prompt route: not every row was compared with the CUDA cores' route");
+  } else {
+    fn::Batch b;
+    b.lanes = 1;
+    b.tokens = 2;
+    b.slots = d.slots.as<int32_t>();
+    b.positions = d.positions.as<int32_t>();
+    b.max_visible = 4096;
+    b.indexer_mma = true;
+    const char *refused = ix::score(g, paged_of(d), b, 0, 2, d.q.as<__nv_bfloat16>(), 1, d.scores.as<float>(),
+                                    d.score_stride, d.stream);
+    check(refused != nullptr && std::string(refused).find("compute capability 12.0") != std::string::npos,
+          "below compute capability 12.0 a prompt call under the flag is refused by name");
   }
-  check(st_mma.rows_checked == prompt_rows && prompt_rows > 0,
-        "prompt route: not every recorded row of the prefill calls was checked: " + std::to_string(st_mma.rows_checked));
-  check(fixture_routes.rows == 2045 + 4096 && length_routes.rows == 2222,
-        "prompt route: not every row was compared with the CUDA cores' route");
 
   std::printf("  %d recorded rows checked; scores within %.2f of their derived bounds; queries %zu / %zu bit-exact, "
               "%zu past the element bound; %d block(s) differ from the module, all at documented ties\n",
