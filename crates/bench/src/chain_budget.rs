@@ -60,7 +60,7 @@ const GROUPS: [(&str, Class, &[&str]); 17] = [
     (DRAFTING, Class::Fixed, &["flash_next::mtp::", "first_drafts", "append_drafts", "dflash2", "draft_vocab"]),
     ("verification: keeping and undoing a draft's state", Class::Fixed, &[VERIFY_KERNELS]),
     ("sampling", Class::Fixed, &["sampling", "argmax"]),
-    ("KV cache: encoding", Class::Compute, &["append_hq", "append_blocks", "append_tail", "slot_copy"]),
+    ("KV cache: encoding", Class::Compute, &["append_hq", "append_blocks", "append_tail"]),
     ("KV cache: reading", Class::Compute, &["hq_rows"]),
     // GitHub #929: the hyper-connections' norms, reductions and injections read and write rows; their
     // products are tiles.
@@ -1119,6 +1119,8 @@ mod tests {
                     "void ignis::flash_next::qsa::<unnamed>::prepare_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::PrepareArgs)",
                     "ignis::flash_next::qsa::<unnamed>::gate_kernel(const __nv_bfloat16 *, __nv_bfloat16 *, long long)",
                     "void ignis::flash_next::qsa::<unnamed>::dense_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::DenseArgs)",
+                    // GitHub #932: the prompt's two query rows to a pair.
+                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows)",
                 ],
             ),
             (
@@ -1134,6 +1136,8 @@ mod tests {
                     "ignis::gdn_prefill::<unnamed>::gdn_prefill_prepare_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *, int, int, int)",
                     "void ignis::gdn_prefill::<unnamed>::gdn_prefill_recurrence_kernel<(int)4>(const __half *, const __half *, const __half *, const __half *)",
                     "gdn_split_conv_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *)",
+                    // GitHub #933: a lane's GDN state in and out of scratch for the vendored route.
+                    "ignis::flash_next::gdn::<unnamed>::slot_copy_kernel(uint4 *, uint4 *, long long, const int *, int, bool)",
                 ],
             ),
             (
@@ -1166,7 +1170,6 @@ mod tests {
                 &[
                     "ignis::flash_next::qsa::<unnamed>::append_hq_kernel(ignis::flash_next::qsa::<unnamed>::AppendArgs)",
                     "ignis::flash_next::indexer::<unnamed>::append_blocks_kernel(ignis::flash_next::indexer::<unnamed>::KeysArgs)",
-                    "ignis::flash_next::gdn::<unnamed>::slot_copy_kernel(uint4 *, uint4 *, long long, const int *, int, bool)",
                 ],
             ),
             (
