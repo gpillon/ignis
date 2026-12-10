@@ -77,7 +77,7 @@ SharedRegions shared_regions(int32_t rows, int32_t hidden, int32_t intermediate)
 }
 
 // h[i] = BF16(silu(gate[i]) * up[i]), silu(v) = v / (1 + e^-v): the FP8 route's SwiGLU of the fp32
-// products (shared_fp8.cu), on the CUDA cores.
+// products (fp8_gemm_kernel.cuh's swiglu_value, in its gate and up product's epilogue), on the CUDA cores.
 __global__ void swiglu_int8_kernel(const float *__restrict__ gate, const float *__restrict__ up,
                                    __nv_bfloat16 *__restrict__ h, std::size_t count) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
