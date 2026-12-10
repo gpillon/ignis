@@ -438,7 +438,8 @@ __device__ void q_down_tile(unsigned char *smem, const Params &p, int e, int r0,
   }
 }
 
-// Grid (output block, item): an item's output blocks are neighbours.
+// Grid (output block, item): an item's output blocks are neighbours, its prepared input read while
+// it is in L2.
 __global__ void __launch_bounds__(kQThreads, 2) prefill_w8a8_gate_up_kernel(Params p) {
   if (blockIdx.y >= *p.item_count) return;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -448,12 +449,15 @@ __global__ void __launch_bounds__(kQThreads, 2) prefill_w8a8_gate_up_kernel(Para
   dispatch_k2(slot.k2, [&](auto k2) { q_gate_up_tile<decltype(k2)::value>(smem, p, item.x, item.y, blockIdx.x, slot, down); });
 }
 
+// Grid (item, output block): the CTAs in flight share an output block, so the accumulator's atomics
+// stay on its 256-column slice of every token row, which L2 holds where the whole accumulator
+// passes it (8,192 tokens: 134 MB, a slice 17 MB).
 __global__ void __launch_bounds__(kQThreads, 2) prefill_w8a8_down_kernel(Params p) {
-  if (blockIdx.y >= *p.item_count) return;
+  if (blockIdx.x >= *p.item_count) return;
   extern __shared__ __align__(16) unsigned char smem[];
-  const int2 item = p.items[blockIdx.y];
+  const int2 item = p.items[blockIdx.x];
   const ignis_moe_slot slot = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_DOWN);
-  dispatch_k2(slot.k2, [&](auto k2) { q_down_tile<decltype(k2)::value>(smem, p, item.x, item.y, blockIdx.x, slot); });
+  dispatch_k2(slot.k2, [&](auto k2) { q_down_tile<decltype(k2)::value>(smem, p, item.x, item.y, blockIdx.y, slot); });
 }
 #else
 // ---- Flash-Next's set: the input rotated and quantized in the CTA, one CTA an SM ----------------
@@ -816,7 +820,7 @@ int32_t prefill_w8a8(const PrefillGrouping &g, uint32_t items, cudaStream_t stre
   if (check_launch("ignis_moe_experts_prefill (W8A8 gate/up input)") != 0) return -1;
   prefill_w8a8_gate_up_kernel<<<dim3(kGateUpBlocks, items), kQThreads, kQSmemBytes, stream>>>(p);
   if (check_launch("ignis_moe_experts_prefill (W8A8 gate/up)") != 0) return -1;
-  prefill_w8a8_down_kernel<<<dim3(kHidden / 256, items), kQThreads, kQSmemBytes, stream>>>(p);
+  prefill_w8a8_down_kernel<<<dim3(items, kHidden / 256), kQThreads, kQSmemBytes, stream>>>(p);
 #else
   prefill_w8a8_gate_up_kernel<<<dim3(items, kGateUpBlocks), kThreads, kSmemBytes, stream>>>(p);
   if (check_launch("ignis_moe_experts_prefill (W8A8 gate/up)") != 0) return -1;
