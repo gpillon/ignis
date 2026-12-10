@@ -8,10 +8,12 @@
 //          m16n8k32 fragments, the same for E4M3 and int8). grid (rank / 64, row tiles, split): CTA
 //          z runs sub-segments [z * kSegments / split, ..) of K, flushing each sub-segment's
 //          accumulator scaled by its stream's activation scale -- into a running sum when it runs
-//          them all, into the partials otherwise, where the tile's last CTA (a counter per tile,
-//          reset by it) copies them into shared memory a round of sub-segments at a time, every
-//          load of a round in flight at once, and sums them in sub-segment order. Then the
-//          w_scale, BF16, the activation. It lets its programmatic dependent (the up launch in
+//          them all; else, for a narrow call's split of kSegments on compute capability 9.0 and
+//          later, into its shared memory, the tile's CTAs one cluster, each summing a slice of the
+//          tile's rows across the cluster's shared memory in sub-segment order; else into the
+//          partials, where the tile's last CTA (a counter per tile, reset by it) copies them into
+//          shared memory a round of sub-segments at a time and sums them in sub-segment order. Then
+//          the w_scale, BF16, the activation. It lets its programmatic dependent (the up launch in
 //          hc.cu) start at once, so the up CTAs load their first weights during its last CTAs.
 //   up     64 rows x 128 weight rows a tile (the four streams of 32 hidden columns, #879's
 //          permutation, so a thread's four n8 fragments are the four streams of its two columns
@@ -19,14 +21,16 @@
 //          two CTAs share an SM and one's products run beside the other's epilogue. A CTA loads
 //          its first weight tile, waits for the down launch (pdl_launch.cuh), quantizes its rows
 //          of act per token into shared memory (a warp a row: eight BF16 a lane, the amax by
-//          shuffles), then runs a contiguous run of the row tile's weight tiles over them, the
+//          shuffles; each row's scale divided out once, by one lane), then runs a contiguous run of
+//          the row tile's weight tiles over them, the
 //          next one loading during each epilogue; the runs split hidden / 32 tiles over `groups`
 //          CTAs, sized from the SM count so every CTA of a 1,024-row wave is resident at once.
-//          rank 256: K in one pass.
+//          rank 256: K in one pass. The reduce's gates by hc_prompt8_gate.cuh (no branch a gate).
 // hc_prompt8_reference.cuh holds the kernels as #943 first shipped them, the byte-for-byte oracle.
 #pragma once
 
 #include "hc_prompt8.h"
+#include "hc_prompt8_gate.cuh"
 #include "hc_prompt8_quant.cuh"
 #include "hc_prompt8_reference.cuh"
 
@@ -36,9 +40,18 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ignis::flash_next::hc_prompt8 {
+
+// A down launch's form: its split, and whether its split tiles' CTAs sum their partials across a
+// cluster (a split of kSegments).
+struct DownPlan {
+  int32_t split = 1;
+  bool cluster = false;
+};
+
 namespace {
 
 template <bool kInt8> struct Fmt;
@@ -64,14 +77,16 @@ template <> struct Fmt<true> {
 constexpr int kBK = 128;  // K bytes a down stage
 
 // Eight warps a CTA, two CTAs an SM (Nsight Compute, #943: with four warps a CTA, 1.5 warps a
-// scheduler waited on their MMA chains and loads, the L2 at half its rate and issue at a tenth).
+// scheduler waited on their MMA chains and loads, the L2 at half its rate and issue at a tenth). A
+// 64 x 128 tile on 64-byte stages timed slower at every width (#943: its last CTA sums twice
+// the partials, 21.9 against 18.1 us a 1,024-row wave).
 struct DownTile {
-  static constexpr int BM = 64, BN = 64, WM = 2, WN = 4, STAGES = 3;
+  static constexpr int BM = 64, BN = 64, WM = 2, WN = 4, STAGES = 3, BK = kBK;
   static constexpr int THREADS = WM * WN * 32;
   static constexpr int WARP_M = BM / WM, WARP_N = BN / WN;
   static constexpr int MI = WARP_M / 16, NI = WARP_N / 8;
-  static constexpr int CHUNKS = kBK / 16, KSTEPS = kBK / 32;
-  static constexpr int STAGE_BYTES = (BM + BN) * kBK;
+  static constexpr int CHUNKS = BK / 16, KSTEPS = BK / 32;
+  static constexpr int STAGE_BYTES = (BM + BN) * BK;
   static constexpr int SMEM = STAGES * STAGE_BYTES;
 };
 
@@ -163,10 +178,46 @@ __device__ __forceinline__ void down_out(const Down &p, int t, int col, float to
   *out = __halves2bfloat162(__float2bfloat16(d0 / (1.0F + __expf(-d0))), __float2bfloat16(d1 / (1.0F + __expf(-d1))));
 }
 
-template <bool kInt8>
+// The cluster barrier, from compute capability 9.0 (the down kernel calls these there alone): arrive
+// releasing this CTA's shared-memory writes to the cluster (on sm_120 a MEMBAR.ALL.GPU, the ISA's one
+// fence for it), or relaxed where nothing is to be released (#943's Nsight Compute capture:
+// cooperative_groups' sync fenced at both), then wait.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void cluster_barrier_release() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+  asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ void cluster_barrier_relaxed() {
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
+  asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ uint32_t cluster_rank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
+  return r;
+}
+// Two floats at shared-memory address `local` of the cluster's CTA `rank`.
+__device__ __forceinline__ float2 cluster_load2(const void *local, uint32_t rank) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(local));
+  uint32_t remote;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(remote) : "r"(s), "r"(rank));
+  float2 v;
+  asm volatile("ld.shared::cluster.v2.f32 {%0, %1}, [%2];\n" : "=f"(v.x), "=f"(v.y) : "r"(remote) : "memory");
+  return v;
+}
+#endif
+
+template <bool kInt8, bool kCluster>
 __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Down p, int split) {
   using T = DownTile;
   using Acc = typename Fmt<kInt8>::Acc;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  // No clusters below compute capability 9.0: there the cluster instantiation is the global one, and
+  // down_cluster_tiles (0) never launches it.
+  constexpr bool kSum = false;
+#else
+  constexpr bool kSum = kCluster;  // this CTA's split partial meets the others' across its cluster
+#endif
   extern __shared__ __align__(128) unsigned char smem_raw[];
   // The up launch after it (a programmatic dependent in hc.cu) may start: it reads nothing of this
   // launch's before its wait.
@@ -183,17 +234,17 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
   const int seg_len = p.width / kSegments;
   const int segs = kSegments / split;          // sub-segments this CTA runs
   const int seg0 = blockIdx.z * segs;
-  const int seg_tiles = seg_len / kBK;         // K stages a sub-segment
+  const int seg_tiles = seg_len / T::BK;       // K stages a sub-segment
   const int k_tiles = segs * seg_tiles;
   const uint8_t *a_base = p.codes + static_cast<size_t>(seg0) * seg_len;
   const uint8_t *b_base = p.w_codes + static_cast<size_t>(seg0) * seg_len;
 
   auto stage_a = [&](int s) { return smem_raw + s * T::STAGE_BYTES; };
-  auto stage_b = [&](int s) { return smem_raw + s * T::STAGE_BYTES + T::BM * kBK; };
+  auto stage_b = [&](int s) { return smem_raw + s * T::STAGE_BYTES + T::BM * T::BK; };
   auto load_stage = [&](int s, int kt) {
     uint8_t *sa = stage_a(s);
     uint8_t *sb = stage_b(s);
-    const int k0 = kt * kBK;
+    const int k0 = kt * T::BK;
 #pragma unroll
     for (int i = 0; i < T::BM * T::CHUNKS / T::THREADS; ++i) {
       const int chunk = tid + i * T::THREADS;
@@ -201,7 +252,7 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
       const int part = chunk % T::CHUNKS;
       const bool ok = m0 + row < p.rows;
       const uint8_t *src = a_base + static_cast<size_t>(ok ? m0 + row : 0) * p.width + k0 + part * 16;
-      cp_async16_zfill(sa + swz(row, part, kBK), src, ok);
+      cp_async16_zfill(sa + swz(row, part, T::BK), src, ok);
     }
 #pragma unroll
     for (int i = 0; i < T::BN * T::CHUNKS / T::THREADS; ++i) {
@@ -209,7 +260,7 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
       const int row = chunk / T::CHUNKS;
       const int part = chunk % T::CHUNKS;
       const uint8_t *src = b_base + static_cast<size_t>(n0 + row) * p.width + k0 + part * 16;
-      cp_async16_zfill(sb + swz(row, part, kBK), src, true);
+      cp_async16_zfill(sb + swz(row, part, T::BK), src, true);
     }
   };
   const int a_row = warp_m * T::WARP_M + (lane & 15);
@@ -241,6 +292,7 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
   }
 
   Acc acc[T::MI][T::NI][4] = {};
+  // The running sum (a CTA that runs every sub-segment), or this CTA's one sub-segment (a cluster's).
   float tot[T::MI][T::NI][4] = {};
 #pragma unroll
   for (int s = 0; s < T::STAGES - 1; ++s) {
@@ -257,7 +309,7 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
     const uint8_t *sb = stage_b(kt % T::STAGES);
 #pragma unroll
     for (int ks = 0; ks < T::KSTEPS; ++ks) {
-      k32_step<kInt8, T::MI, T::NI>(sa, sb, a_row, b_row, 2 * ks + a_half, 2 * ks + b_half, kBK, acc);
+      k32_step<kInt8, T::MI, T::NI>(sa, sb, a_row, b_row, 2 * ks + a_half, 2 * ks + b_half, T::BK, acc);
     }
     if ((kt + 1) % seg_tiles == 0) {
       // Sub-segment j's chain is complete: scale it by its stream's activation scale.
@@ -277,7 +329,10 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
             const float v1 = __fmul_rn(Fmt<kInt8>::value(acc[mi][ni][2 * hh + 1]), s);
             acc[mi][ni][2 * hh] = 0;
             acc[mi][ni][2 * hh + 1] = 0;
-            if (split == 1) {
+            if (kSum) {
+              tot[mi][ni][2 * hh] = v0;
+              tot[mi][ni][2 * hh + 1] = v1;
+            } else if (split == 1) {
               tot[mi][ni][2 * hh] = __fadd_rn(tot[mi][ni][2 * hh], v0);
               tot[mi][ni][2 * hh + 1] = __fadd_rn(tot[mi][ni][2 * hh + 1], v1);
             } else if (t < p.rows) {
@@ -292,6 +347,48 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
   }
   cp_async_wait<0>();
   const float streams = static_cast<float>(p.streams);
+  constexpr int kRow = T::BN + 8;  // floats a shared row of partials: a warp's float2 stores hit 32 distinct banks
+  if constexpr (kSum) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // A split of kSegments, the tile's CTAs one cluster, CTA z (cluster rank z) holding sub-segment z's
+    // partial: each puts its partial in its drained stages, then sums rows [rank * BM / kSegments, ..)
+    // of the tile from every CTA's shared memory in rank order, from zero, as the last CTA sums the
+    // global partials, with no partials through L2 and no last CTA alone: a narrow call's tail (#943,
+    // FP8 at 64, 128 and 256 rows: 7.0, 7.1 and 8.3 against 9.0, 9.0 and 9.5 us; from 384
+    // rows, where the grid holds two CTAs on some SMs, the global sum is the faster).
+    static_assert(T::BM * kRow * 4 <= T::SMEM, "a partial fits the stages");
+    static_assert(T::BM / kSegments == T::THREADS / 32 && T::BN == 64, "a warp a row of the CTA's slice, two outputs a lane");
+    auto *sp = reinterpret_cast<float *>(smem_raw);
+    __syncthreads();  // every warp has read its last stage
+#pragma unroll
+    for (int mi = 0; mi < T::MI; ++mi) {
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        const int r = warp_m * T::WARP_M + mi * 16 + g + hh * 8;
+#pragma unroll
+        for (int ni = 0; ni < T::NI; ++ni) {
+          *reinterpret_cast<float2 *>(sp + r * kRow + warp_n * T::WARP_N + ni * 8 + 2 * c) =
+              make_float2(tot[mi][ni][2 * hh], tot[mi][ni][2 * hh + 1]);
+        }
+      }
+    }
+    cluster_barrier_release();  // every CTA's partial is in its shared memory
+    const int r = static_cast<int>(cluster_rank()) * (T::BM / kSegments) + warp;
+    float2 part[kSegments];
+#pragma unroll
+    for (int j = 0; j < kSegments; ++j) part[j] = cluster_load2(sp + r * kRow + lane * 2, static_cast<uint32_t>(j));
+    float sum0 = 0.0F, sum1 = 0.0F;
+#pragma unroll
+    for (int j = 0; j < kSegments; ++j) {
+      sum0 = __fadd_rn(sum0, part[j].x);
+      sum1 = __fadd_rn(sum1, part[j].y);
+    }
+    const int t = m0 + r;
+    if (t < p.rows) down_out<kInt8>(p, t, n0 + lane * 2, sum0, sum1, streams);
+    cluster_barrier_relaxed();  // no CTA leaves while the cluster reads its shared memory
+#endif
+    return;
+  }
   if (split > 1) {
     // The tile's last CTA sums every sub-segment's partials in order.
     __shared__ int s_last;
@@ -306,8 +403,8 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
     // through L2, as __ldcg read them: every load of a round in flight at once), then added into
     // `tot` from zero in sub-segment order. Nsight Compute (#943) put a sixth of the stall samples on
     // the sum from global memory one output pair at a time, but this form timed no faster (1-3% slower
-    // at 4 warps a CTA; not timed apart at 8): a candidate to revert at the next timed session.
-    constexpr int kRow = T::BN + 8;  // floats a shared row: a warp's float2 reads hit 32 distinct banks
+    // at 4 warps a CTA; not timed apart at 8); a narrow call sums across a cluster instead from compute
+    // capability 9.0.
     constexpr int kRound = 2;
     constexpr int kChunks = T::BN / 4;  // 16-byte chunks a partial row
     static_assert(kSegments % kRound == 0 && kRound * T::BM * kRow * 4 <= T::SMEM, "a round fits the stages");
@@ -415,20 +512,24 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
     raws[i] = t < p.rows ? *reinterpret_cast<const uint4 *>(p.act + static_cast<size_t>(t) * kUpRank + lane * 8)
                          : make_uint4(0, 0, 0, 0);
   }
+  const auto values = [&](int wr, float (&v)[8]) {
+    const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&raws[wr]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __bfloat1622float2(h[i]);
+      v[2 * i] = f.x;
+      v[2 * i + 1] = f.y;
+    }
+  };
+  // Each row's amax and finiteness (the warp's rows' chains interleave: no division in them), lane wr
+  // keeping row wr's; then each row's scale divided out once, by its lane (Nsight Compute, #943: the
+  // 32 lanes divided every row in turn, a branch each, the prologue a quarter of the instructions).
+  float row_amax = 0.0F;
+  bool row_finite = true;
 #pragma unroll
   for (int wr = 0; wr < kWarpRows; ++wr) {
-    const int r = warp + wr * (T::THREADS / 32);
-    const int t = m0 + r;
-    float v[8] = {};
-    {
-      const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&raws[wr]);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float2 f = __bfloat1622float2(h[i]);
-        v[2 * i] = f.x;
-        v[2 * i + 1] = f.y;
-      }
-    }
+    float v[8];
+    values(wr, v);
     float amax = 0.0F;
     bool finite = true;
 #pragma unroll
@@ -439,14 +540,36 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, m));
     finite = __all_sync(0xFFFFFFFFU, finite);
-    const RowScale rs = row_scale<kInt8>(amax, finite);
+    if (lane == wr) {
+      row_amax = amax;
+      row_finite = finite;
+    }
+  }
+  static_assert(kWarpRows <= 32, "a lane a row");
+  const RowScale mine = row_scale<kInt8>(row_amax, row_finite);
+#pragma unroll
+  for (int wr = 0; wr < kWarpRows; ++wr) {
+    const int r = warp + wr * (T::THREADS / 32);
+    const int t = m0 + r;
+    const float inverse = __shfl_sync(0xFFFFFFFFU, mine.inverse, wr);
+    const float scale = __shfl_sync(0xFFFFFFFFU, mine.scale, wr);
+    float v[8];
+    values(wr, v);
     uint32_t packed[2] = {0, 0};
     if (t < p.rows) {
+      if constexpr (kInt8) {
 #pragma unroll
-      for (int i = 0; i < 8; ++i) packed[i / 4] |= static_cast<uint32_t>(code_of<kInt8>(v[i], rs.inverse)) << (8 * (i % 4));
+        for (int i = 0; i < 8; ++i) packed[i / 4] |= static_cast<uint32_t>(code_of<kInt8>(v[i], inverse)) << (8 * (i % 4));
+      } else {
+        // Two codes a conversion, the first in the low byte: code_of's conversion, paired.
+#pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+          packed[i / 4] |= static_cast<uint32_t>(ignis_image::e4m3x2_quantize(v[i], v[i + 1], inverse)) << (8 * (i % 4));
+        }
+      }
     }
     *reinterpret_cast<uint2 *>(sa + swz(r, lane >> 1, T::ROW) + (lane & 1) * 8) = make_uint2(packed[0], packed[1]);
-    if (lane == 0) s_scale[r] = t < p.rows ? rs.scale : 0.0F;
+    if (lane == 0) s_scale[r] = t < p.rows ? scale : 0.0F;
   }
 
   const int a_row = warp_m * T::WARP_M + (lane & 15);
@@ -497,30 +620,42 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
     for (int mi = 0; mi < T::MI; ++mi) {
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
+        // Every lane runs its rows, those past p.rows too (zero codes and scales), so the warp takes
+        // its gates together; only the stores watch p.rows.
         const int r = warp_m * T::WARP_M + mi * 16 + g + hh * 8;
         const int t = m0 + r;
-        if (t >= p.rows) continue;
         const float a = s_scale[r];
+        __nv_bfloat162 up[kStreams];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          up[s] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(Fmt<kInt8>::value(acc[mi][s][2 * hh]), a), w0[s]),
+                                        __fmul_rn(__fmul_rn(Fmt<kInt8>::value(acc[mi][s][2 * hh + 1]), a), w1[s]));
+        }
+        if (p.raw != nullptr) {
+          if (t < p.rows) {
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+              *reinterpret_cast<__nv_bfloat162 *>(p.raw + (static_cast<size_t>(t) * kStreams + s) * p.hidden + h) = up[s];
+            }
+          }
+          continue;
+        }
+        // hc.cu's hc_reduce terms, the streams in order, as hc_prefill.cu's up_kernel: the gates by
+        // hc_prompt8_gate.cuh, bit for bit hc.cu's with no branch a gate (Nsight Compute, #943: the
+        // IEEE division's branch fenced each gate's dependent chain), each BF16 round of the two
+        // columns' terms in one paired conversion (the same round to nearest).
+        __nv_bfloat162 gate[kStreams];
+        gate_pairs(up, gate);
         float sum0 = 0.0F, sum1 = 0.0F;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-          const __nv_bfloat162 up =
-              __floats2bfloat162_rn(__fmul_rn(__fmul_rn(Fmt<kInt8>::value(acc[mi][s][2 * hh]), a), w0[s]),
-                                    __fmul_rn(__fmul_rn(Fmt<kInt8>::value(acc[mi][s][2 * hh + 1]), a), w1[s]));
-          if (p.raw != nullptr) {
-            *reinterpret_cast<__nv_bfloat162 *>(p.raw + (static_cast<size_t>(t) * kStreams + s) * p.hidden + h) = up;
-            continue;
-          }
-          // hc.cu's hc_reduce terms, the streams in order, as hc_prefill.cu's up_kernel: each BF16
-          // round of the two columns' terms in one paired conversion (the same round to nearest).
           const float2 n = __bfloat1622float2(nv[mi][hh][s]);
-          const float2 gate = __bfloat1622float2(
-              __floats2bfloat162_rn(sigmoid(__bfloat162float(up.x)), sigmoid(__bfloat162float(up.y))));
-          const float2 term = __bfloat1622float2(__floats2bfloat162_rn(gate.x * n.x, gate.y * n.y));
+          const float2 gt = __bfloat1622float2(gate[s]);
+          const float2 term = __bfloat1622float2(__floats2bfloat162_rn(gt.x * n.x, gt.y * n.y));
           sum0 += term.x;
           sum1 += term.y;
         }
-        if (p.raw == nullptr) {
+        if (t < p.rows) {
           *reinterpret_cast<__nv_bfloat162 *>(p.x + static_cast<size_t>(t) * p.hidden + h) =
               __halves2bfloat162(__float2bfloat16(sum0 / static_cast<float>(kStreams)),
                                  __float2bfloat16(sum1 / static_cast<float>(kStreams)));
@@ -543,43 +678,88 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
   }
 }
 
-template <bool kInt8> cudaError_t set_attributes() {
-  cudaError_t err = cudaFuncSetAttribute(hc8_down_kernel<kInt8>, cudaFuncAttributeMaxDynamicSharedMemorySize, DownTile::SMEM);
+template <typename Kernel> cudaError_t set_attributes(Kernel kernel, int smem) {
+  cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   // Two CTAs an SM need the whole carveout (Nsight Compute, #943: the default left room for fewer).
   if (err == cudaSuccess) {
-    err = cudaFuncSetAttribute(hc8_down_kernel<kInt8>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-  }
-  if (err == cudaSuccess) {
-    err = cudaFuncSetAttribute(hc8_up_kernel<kInt8>, cudaFuncAttributeMaxDynamicSharedMemorySize, UpTile::SMEM);
-  }
-  if (err == cudaSuccess) {
-    err = cudaFuncSetAttribute(hc8_up_kernel<kInt8>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
+    err = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
   }
   return err;
 }
 
-// Whether the device holds both kernels' image, and the frozen ones', and takes their attributes.
-template <bool kInt8> bool prepare_kernels() {
+template <bool kInt8, bool kCluster> bool prepare_down() {
   cudaFuncAttributes attributes{};
-  bool ok = cudaFuncGetAttributes(&attributes, hc8_down_kernel<kInt8>) == cudaSuccess &&
-            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8>) == cudaSuccess && set_attributes<kInt8>() == cudaSuccess &&
-            reference::prepare_kernels<kInt8>();
+  return cudaFuncGetAttributes(&attributes, hc8_down_kernel<kInt8, kCluster>) == cudaSuccess &&
+         set_attributes(hc8_down_kernel<kInt8, kCluster>, DownTile::SMEM) == cudaSuccess;
+}
+
+// A launch of the tile's kSegments CTAs as one cluster.
+struct ClusterLaunch {
+  cudaLaunchAttribute attr{};
+  cudaLaunchConfig_t cfg{};
+  ClusterLaunch(dim3 grid, int threads, int smem, cudaStream_t stream) {
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = 1;
+    attr.val.clusterDim.y = 1;
+    attr.val.clusterDim.z = kSegments;
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(static_cast<uint32_t>(threads));
+    cfg.dynamicSmemBytes = static_cast<std::size_t>(smem);
+    cfg.stream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+  }
+  ClusterLaunch(const ClusterLaunch &) = delete;
+  ClusterLaunch &operator=(const ClusterLaunch &) = delete;
+};
+
+// How many clusters of the down kernel the current device runs at once (0: none).
+template <bool kInt8> int32_t cluster_tiles() {
+  const ClusterLaunch launch(dim3(1, 1, kSegments), DownTile::THREADS, DownTile::SMEM, nullptr);
+  int count = 0;
+  if (cudaOccupancyMaxActiveClusters(&count, hc8_down_kernel<kInt8, true>, &launch.cfg) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  return count;
+}
+
+// Whether the device holds the kernels' image, and the frozen ones', and takes their attributes; then,
+// from compute capability 9.0, the down kernel's clusters it runs at once (0 below).
+template <bool kInt8> bool prepare_kernels(int32_t &clusters) {
+  clusters = 0;
+  cudaFuncAttributes attributes{};
+  bool ok = prepare_down<kInt8, false>() && prepare_down<kInt8, true>() &&
+            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8>) == cudaSuccess &&
+            set_attributes(hc8_up_kernel<kInt8>, UpTile::SMEM) == cudaSuccess && reference::prepare_kernels<kInt8>();
   // No image for this device, or no attribute: consumed here, so no later launch check reads it as its own.
   if (!ok) (void)cudaGetLastError();
+  int device = 0;
+  int major = 0;
+  if (ok && cudaGetDevice(&device) == cudaSuccess &&
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 9) {
+    clusters = cluster_tiles<kInt8>();
+  }
+  (void)cudaGetLastError();
   return ok;
 }
 
-// `reference`: the frozen kernels (hc_prompt8_reference.cuh), `count` then the frozen up's tiles a CTA.
-template <bool kInt8> void launch_down_kernel(const Down &p, int32_t split, bool reference, cudaStream_t stream) {
+// `reference`: the frozen kernels (hc_prompt8_reference.cuh) at the plan's split, `count` then the
+// frozen up's tiles a CTA.
+template <bool kInt8> void launch_down_kernel(const Down &p, const DownPlan &plan, bool reference, cudaStream_t stream) {
   if (reference) {
-    reference::launch_down_kernel<kInt8>(p, split, stream);
+    reference::launch_down_kernel<kInt8>(p, plan.split, stream);
     return;
   }
-  const dim3 grid(static_cast<uint32_t>(p.rank / DownTile::BN),
-                  static_cast<uint32_t>((p.rows + DownTile::BM - 1) / DownTile::BM), static_cast<uint32_t>(split));
-  hc8_down_kernel<kInt8><<<grid, DownTile::THREADS, DownTile::SMEM, stream>>>(p, split);
+  using T = DownTile;
+  const dim3 grid(static_cast<uint32_t>(p.rank / T::BN), static_cast<uint32_t>((p.rows + T::BM - 1) / T::BM),
+                  static_cast<uint32_t>(plan.split));
+  if (plan.cluster) {
+    const ClusterLaunch launch(grid, T::THREADS, T::SMEM, stream);
+    (void)cudaLaunchKernelEx(&launch.cfg, hc8_down_kernel<kInt8, true>, p, static_cast<int>(plan.split));
+    return;
+  }
+  hc8_down_kernel<kInt8, false><<<grid, T::THREADS, T::SMEM, stream>>>(p, plan.split);
 }
 
 template <bool kInt8> void launch_up_kernel(const Up &p, int32_t count, bool reference, cudaStream_t stream) {
@@ -596,8 +776,8 @@ template <bool kInt8> void launch_up_kernel(const Up &p, int32_t count, bool ref
 
 // The FP8 translation unit's entries (hc_prompt8_fp8.cu), which the INT8 one's dispatch calls.
 namespace fp8_unit {
-bool prepare();
-void launch_down(const Down &p, int32_t split, bool reference, cudaStream_t stream);
+bool prepare(int32_t &clusters);
+void launch_down(const Down &p, const DownPlan &plan, bool reference, cudaStream_t stream);
 void launch_up(const Up &p, int32_t count, bool reference, cudaStream_t stream);
 }  // namespace fp8_unit
 

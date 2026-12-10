@@ -25,9 +25,11 @@
 // decides the route per call, as the dense products' FP8 activations are decided: a call past 8 rows
 // takes it on every wave, so a prompt's cuts move no bits where each cut leaves a call past 8 rows; a
 // call of 8 rows or fewer keeps BF16 activations, and its rows' bits are those of the route before.
-// Deterministic: a split down call's partials are summed by its tile's last CTA in sub-segment
-// order; one call at a time on a device (the last-CTA counters are the device's). The kernels as #943
-// first shipped them stay (hc_prompt8_reference.cuh) as the oracle of these bytes: set_reference.
+// Deterministic: a split down call's partials are summed in sub-segment order, across the shared
+// memory of a cluster of the tile's kSegments CTAs (a narrow call, compute capability 9.0 and later)
+// or by its tile's last CTA from global memory; one call at a time on a device (the last-CTA counters are the
+// device's). The kernels as #943 first shipped them stay (hc_prompt8_reference.cuh) as the oracle of
+// these bytes: set_reference.
 #pragma once
 
 #include "flash_next_internal.h"
@@ -56,6 +58,12 @@ bool here(PromptEightBit format);
 inline constexpr int32_t kMaxRows = 1024;
 bool takes(int32_t streams, int32_t hidden, int32_t rank, int32_t rows);
 
+// Where a split down tile's partials meet. Auto: by the device (Cluster where the grid gives no SM two
+// CTAs and the device runs all its clusters at once, else Global). Global: the partials scratch, summed by the tile's last CTA. Cluster:
+// each CTA's partial in its shared memory, each CTA summing a slice of the tile's rows across the
+// cluster (a split of kSegments only, compute capability 9.0 and later; refused elsewhere).
+enum class PartialSum : int32_t { Auto, Global, Cluster };
+
 // mix_down and the activation: act[t][n] = silu(bf16(bf16(y[t][n]) / streams)), hc_down_activation's
 // expressions, for `rows` rows; or, with `raw` (the tests), y[t][n] rounded to BF16 into `act`.
 struct Down {
@@ -71,6 +79,7 @@ struct Down {
   __nv_bfloat16 *act = nullptr;      // [rows][rank]
   bool raw = false;
   int32_t split = 0;                 // CTAs a tile's K is split over (1, 2, 4, 8); 0 by the device
+  PartialSum partial_sum = PartialSum::Auto;  // tests and the timing tool; Auto by the device
 };
 
 // The scratch a down call of `rows` rows takes for its partials: the most a split can write.
@@ -79,6 +88,11 @@ std::size_t partial_bytes(int32_t rows, int32_t rank);
 // The split a down call of `rows` rows takes on a device of `sms` SMs: the fewest CTAs per tile, a
 // power of two up to kSegments, whose grid gives every SM a CTA.
 int32_t down_split(int32_t rows, int32_t rank, int32_t sms);
+
+// How many down tiles the current device sums across clusters at once (each tile's kSegments CTAs one
+// cluster), as prepare() found for `format`: 0 where it runs none (below compute capability 9.0, or
+// no image).
+int32_t down_cluster_tiles(PromptEightBit format);
 
 // mix_up and the stream reduce: x[t][h] = bf16(mean_s(bf(bf(sigmoid(u_s)) * normed[t][s][h]))),
 // u_s the product's BF16 output for weight row s * hidden + h, and, with `inject_part`, inj[t][s]
