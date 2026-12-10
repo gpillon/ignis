@@ -1458,7 +1458,10 @@ int main() {
   // kernel's CTAs), listed ones (selection_at) past it, each store's chunks ending elsewhere -- wider
   // and narrower than the ring, ending inside an earlier chunk's window, of 9 to 127 rows (which split
   // their rows' lists until #891). Every chunk is wider than the GEMV's 8 rows (a narrower one takes
-  // other projections). Every output row and every plane of the stores against the first store's.
+  // other projections), and every listed chunk starts at an even position but the first, at the dense
+  // threshold in every cut: GitHub #932's Pairs form attends a call's rows (2k, 2k + 1) together, so a cut
+  // between them moves both rows' bits, as a cut off the 64-token GDN grid moves a prompt's anyway. Every
+  // output row and every plane of the stores against the first store's.
   // Then the reads: on two hq-e8-2b stores at the prompt's end, one prompt call of 560 rows (its last
   // rows reading its first as far keys) against 560 one-row calls in turn, each sampled row's listed
   // rows bit for bit.
@@ -1470,8 +1473,8 @@ int main() {
     constexpr int kCutPages = (kPrompt + kReadRows + 63) / 64;
     const std::vector<std::vector<int32_t>> cuts = {
         {1152, 2051, 2700},
-        {320, 704, 1088, 1664, 2051, 2060, 2072, 2095, 2400, 2700},
-        {64, 576, 1152, 1728, 1984, 2051, 2090, 2131, 2700},
+        {320, 704, 1088, 1664, 2051, 2060, 2072, 2096, 2400, 2700},
+        {64, 576, 1152, 1728, 1984, 2051, 2090, 2132, 2700},
     };
     std::vector<int32_t> cut_table(kCutPages);
     for (int i = 0; i < kCutPages; ++i) cut_table[i] = (i * 37 + 11) % kPages;
