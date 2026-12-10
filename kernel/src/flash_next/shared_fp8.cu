@@ -14,13 +14,17 @@
 // call (ignis_image_gemm_pick_tile), the SwiGLU in the gate and up product's epilogue writes no
 // fp32 product, and h is quantized four rows a CTA (quantize_rows): the bits of
 // the route as first built (five launches, the default tile, gate and up in fp32 then a SwiGLU
-// kernel), the prompt FP8 test's oracle.
+// kernel), the prompt FP8 test's oracle. Round 2 (the same bits): the launches after x's
+// quantization are programmatic dependents of the one before (pdl_launch.cuh), each product loading
+// its weight's first stages before it waits, and the products' epilogues load their scales before
+// their first store.
 
 #include "flash_next_internal.h"
 
 #include "ignis_image_gemm.h"
 
 #include "../image/fp8_quant.cuh"
+#include "../pdl_launch.cuh"
 
 #include <cuda_bf16.h>
 
@@ -50,11 +54,14 @@ bool rows_fit(const void *x, int32_t cols) {
 // steps) with each thread holding 8 of a row's values, read once, and kQuantThreads / (cols / 8) rows a
 // CTA: at the shared intermediate's 512 columns ignis_image_quantize_tokens' one 256-thread CTA a row
 // kept 64 of its threads busy. The amax is a max, which any order gives, and each code the same
-// instruction on the same value: the same bytes.
+// instruction on the same value: the same bytes. Launched as a programmatic dependent, it reads x
+// only after the producer's wait (an ordinary launch's returns at once).
 __global__ void __launch_bounds__(kQuantThreads) quantize_rows(const __nv_bfloat16 *__restrict__ x, int tokens,
                                                                int cols, uint8_t *__restrict__ codes,
                                                                float *__restrict__ scales) {
   __shared__ float partial[kQuantThreads / 32];
+  ignis::pdl::launch_dependents();
+  ignis::pdl::wait();
   const int per = cols / 8;
   const int local = threadIdx.x / per;
   const int i = threadIdx.x % per;
@@ -90,18 +97,21 @@ __global__ void __launch_bounds__(kQuantThreads) quantize_rows(const __nv_bfloat
 
 // x [tokens][cols] BF16 quantized per token: quantize_rows where `rows` asks for it and its rows fit,
 // else ignis_image_quantize_tokens. 0, or -1 with the reason in `error`.
+// With `dependent`, quantize_rows' launch is a programmatic dependent of the kernel before it.
 int32_t quantize(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales, bool rows,
-                 cudaStream_t stream, std::string &error) {
+                 cudaStream_t stream, std::string &error, bool dependent = false) {
   if (!rows || !rows_fit(x, static_cast<int32_t>(cols))) {
     if (ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) == 0) return 0;
     error = ignis_image_gemm_last_error();
     return -1;
   }
   const uint32_t rows_a_cta = kQuantThreads / (cols / 8);
-  quantize_rows<<<(tokens + rows_a_cta - 1) / rows_a_cta, kQuantThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols),
-      static_cast<uint8_t *>(codes), scales);
-  if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+  cudaError_t err = ignis::pdl::launch(quantize_rows, dim3((tokens + rows_a_cta - 1) / rows_a_cta), dim3(kQuantThreads),
+                                       0, stream, dependent, static_cast<const __nv_bfloat16 *>(x),
+                                       static_cast<int>(tokens), static_cast<int>(cols), static_cast<uint8_t *>(codes),
+                                       scales);
+  if (err == cudaSuccess) err = cudaGetLastError();
+  if (err != cudaSuccess) {
     error = std::string("the quantization's launch failed: ") + cudaGetErrorString(err);
     return -1;
   }
@@ -132,13 +142,13 @@ std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate)
 }
 
 int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, bool dependent) {
   if (!rows_fit(x, static_cast<int32_t>(cols))) {
     fn_set_error("fn_quantize_rows: " + std::to_string(cols) + " columns at that address do not fit its rows");
     return -1;
   }
   std::string error;
-  if (quantize(x, tokens, cols, codes, scales, true, stream, error) != 0) {
+  if (quantize(x, tokens, cols, codes, scales, true, stream, error, dependent) != 0) {
     fn_set_error("fn_quantize_rows: " + error);
     return -1;
   }
@@ -169,12 +179,16 @@ int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down,
              inter = static_cast<uint32_t>(intermediate);
 
   std::string error;
+  // x's quantization follows whatever the stream ordered before the call (the fork of the side
+  // branch): an ordinary launch. Each launch after it depends on the one before alone.
   if (quantize(x, t, hid, x_codes, x_scales, kRowsX, stream, error) != 0) return fail("x: " + error);
-  if (ignis_image_gemm_w8a8_swiglu(gate, up, inter, hid, x_codes, x_scales, t, h, IGNIS_IMAGE_TILE_PICK, stream) != 0) {
+  if (ignis_image_gemm_w8a8_swiglu(gate, up, inter, hid, x_codes, x_scales, t, h, IGNIS_IMAGE_TILE_PICK, 1, stream) !=
+      0) {
     return fail(std::string("gate and up: ") + ignis_image_gemm_last_error());
   }
-  if (quantize(h, t, inter, h_codes, h_scales, kRowsH, stream, error) != 0) return fail("h: " + error);
-  if (ignis_image_gemm_w8a8_tiled(down, hid, inter, h_codes, h_scales, t, shared, IGNIS_IMAGE_TILE_PICK, stream) != 0) {
+  if (quantize(h, t, inter, h_codes, h_scales, kRowsH, stream, error, true) != 0) return fail("h: " + error);
+  if (ignis_image_gemm_w8a8_tiled(down, hid, inter, h_codes, h_scales, t, shared, IGNIS_IMAGE_TILE_PICK, 1, stream) !=
+      0) {
     return fail(std::string("down: ") + ignis_image_gemm_last_error());
   }
   return 0;

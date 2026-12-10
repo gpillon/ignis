@@ -308,6 +308,7 @@ std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate)
 // `h` BF16 [tokens][intermediate], quantized per token in its turn, and the down product written to
 // `shared` fp32 [tokens][hidden], both products on the tile the device's SM count gives the call.
 // Each row's bytes are its own whatever call holds it, and the route's as first built (GitHub #941).
+// Its launches after the first are programmatic dependents of the one before (pdl_launch.cuh).
 // 0, or -1 with fn_set_error. [shared_fp8.cu]
 int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
                              const void *x, int32_t tokens, void *workspace, void *h, float *shared,
@@ -315,10 +316,11 @@ int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down,
 
 // GitHub #941: ignis_image_quantize_tokens' per-token E4M3 codes and scales of x BF16 [tokens][cols],
 // bit for bit, with each thread holding 8 of a row's values and 256 / (cols / 8) rows a CTA (the
-// shared expert's quantizer): `cols` a multiple of 256 up to 2,048, `x` 16-byte aligned. 0, or -1 with
-// fn_set_error. [shared_fp8.cu]
+// shared expert's quantizer): `cols` a multiple of 256 up to 2,048, `x` 16-byte aligned. With
+// `dependent`, a programmatic dependent launch of the kernel before it on `stream` (pdl_launch.cuh),
+// which waits for that kernel's writes before it reads x. 0, or -1 with fn_set_error. [shared_fp8.cu]
 int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales,
-                         cudaStream_t stream);
+                         cudaStream_t stream, bool dependent = false);
 
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
