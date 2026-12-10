@@ -3376,6 +3376,9 @@ mod tests {
         assert_eq!(bounded(2048, 200).solo_widths(qwen4), SoloCandidates::Auto(vec![4096]));
         assert_eq!(bounded(2048, 399).solo_widths(qwen4), SoloCandidates::Auto(vec![4096]));
         assert_eq!(bounded(2048, 400).solo_widths(qwen4), SoloCandidates::Auto(vec![8192, 4096]));
+        assert_eq!(bounded(2048, 799).solo_widths(qwen4), SoloCandidates::Auto(vec![8192, 4096]));
+        // GitHub #946: `rtx-16gb`'s bound, 800, reaches the widest, 16,384.
+        assert_eq!(bounded(2048, 800).solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 8192, 4096]));
         assert_eq!(bounded(1024, 200).solo_widths(qwen4), SoloCandidates::Auto(vec![2048]));
         assert_eq!(bounded(4096, 200).solo_widths(qwen4), SoloCandidates::Auto(vec![8192]));
         assert_eq!(bounded(4096, 100).solo_widths(qwen4), SoloCandidates::Auto(vec![]), "100: the prefill chunk");

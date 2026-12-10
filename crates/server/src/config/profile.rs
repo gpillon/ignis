@@ -459,7 +459,13 @@ pub const NONE_PROFILE: &str = "none";
 /// the cache, where the RTX 5090 under 12 GiB at one lane had found it within
 /// 3% of no drafting. On 16 GB: the offloaded KV pool's
 /// default, and a 2,048-token chunk, since 4,096 wrote 2-7% slower alone and
-/// 12% slower four at once for a first token 7-8% sooner. On 12 GB: a KV
+/// 12% slower four at once for a first token 7-8% sooner; a prompt read alone
+/// at 16,384 tokens, a bound on a short request's wait of 800 percent of the
+/// chunk's (GitHub #946, until the width adapts), since against 4,096 a
+/// 65,536-token prompt's first token came in 3.86 s against 5.51 s on the
+/// trellis file and 5.21 s against 12.64 s on the NVFP4 one, for a short
+/// request that arrives during the read waiting about 0.94 s and 1.15 s for
+/// the span to end. On 12 GB: a KV
 /// pool of one full sequence and a page a host
 /// slot (262,656 tokens), since the default's second sequence took 0.92 GB
 /// of cache and wrote 15% slower; a 4,096-token chunk alone or beside
@@ -522,7 +528,7 @@ const BUILT_IN: &str = r#"{
         "model": {
             "qwen38": { "max_context": 262144, "prefill_chunk_solo": 1024 },
             "qwen38flashnext": { "prefill_chunk": 2048 },
-            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048 }
+            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048, "prefill_chunk_solo_wait": 800 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },

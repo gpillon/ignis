@@ -436,9 +436,10 @@ config_group! {
         /// plan holds with nothing else adapted and, at more than one lane,
         /// `vram.adapt_spare_tokens` left beside the context, for the 27B on
         /// an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the
-        /// widest of those within `prefill_chunk_solo_wait` whose plan leaves
-        /// part of the experts in host memory and lends the expert cache the
-        /// scratch the width adds; otherwise `prefill_chunk`. A width below
+        /// widest of 16384, 8192, 4096 and 2048 above `prefill_chunk` within
+        /// `prefill_chunk_solo_wait` whose plan leaves part of the experts in
+        /// host memory and lends the expert cache the scratch the width adds;
+        /// otherwise `prefill_chunk`. A width below
         /// `prefill_chunk` is `prefill_chunk`, and refused when both are named.
         prefill_chunk_solo: SoloTokens = super::SoloWidth::Auto, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
@@ -446,7 +447,8 @@ config_group! {
         /// at its solo width waits for that chunk to end, in percent of a
         /// prefill chunk's wait, a chunk's wait counted as its tokens': `auto`
         /// keeps no solo width wider than this percent of `prefill_chunk`.
-        /// 200 keeps 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
+        /// 200 keeps 4096 on a 2048-token chunk, 800 (`rtx-16gb`'s) 16384;
+        /// 100 keeps `prefill_chunk`.
         prefill_chunk_solo_wait: Percent = super::DEFAULT_SOLO_WAIT_PERCENT, at_least(100), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt
@@ -769,7 +771,7 @@ config_group! {
         /// cut into extents of `expert_extent_bytes`. `off` keeps the ring for
         /// prefills alone, and with no lending no solo read's loan runs: on
         /// Qwen4-35B-A3B whose experts stream, `auto`'s solo width then stays
-        /// at the prefill chunk (lending on, `auto` takes 4,096 over a 16 GB
+        /// at the prefill chunk (lending on, `auto` takes 16,384 over a 16 GB
         /// card's 2,048-token chunk), and its long prompts read at that width,
         /// which may move their bits. A card that holds every expert has no ring and ignores
         /// it, as the 27B does.

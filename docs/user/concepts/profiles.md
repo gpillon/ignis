@@ -314,7 +314,7 @@ that entry ([Get a model](../guides/models.md)).
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same, from 0.12.0 |
 | Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, 2 draft tokens, a row budget of 5 |
 | Decode lanes | 2 | from 0.12.0, 4 |
-| Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; from 0.12.0, 4,096 with no lane decoding ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
+| Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; from 0.12.0, 16,384 with no lane decoding: the solo width `auto` held to it by a wait bound of 800 ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 1,200 MiB | the default, 1,536 MiB |
 | KV pool | the plan's | the plan's: 524,800 tokens, one full sequence and a page a host slot |
 | Expert cache | | all of it the LRU, its experts in pinned host RAM |
@@ -353,12 +353,19 @@ Why each:
   65,536 were read was 0.20 s against 0.34 s; 4,096 got a long prompt's first
   token 7-8% sooner
   ([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)).
-  From 0.12.0 a prompt read with no lane decoding takes 4,096: the solo
-  width's `auto` within the default bound on a short request's wait, its
-  scratch borrowed from the expert cache for the read alone, so writing keeps
-  the 2,048-token chunk's cache
+  From 0.12.0 a prompt read with no lane decoding takes 16,384: the solo
+  width's `auto` within the class's bound on a short request's wait, 800
+  percent of the chunk's, a fixed width for now, until
+  [#946](https://github.com/gpillon/ignis/issues/946) makes it adapt. Its
+  scratch is borrowed from the expert cache for the read alone, so writing
+  keeps the 2,048-token chunk's cache
   ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
   On the RTX 5090 held to this plan, a cold 65,536-token prompt's first token
+  came in 3.86 s against 5.51 s at 4,096 on the trellis file and in 5.21 s
+  against 12.64 s on the NVFP4 file, for a request that arrives during the
+  read waiting about 0.94 s and 1.15 s for the span to end
+  ([the measurement](https://github.com/gpillon/ignis/issues/946)).
+  At 4,096, a cold 65,536-token prompt's first token
   came in 4.45 s against 5.70 s before 0.12.0's prefill changes, and the
   recorded agent requests' in 2.86 s against 4.58 s
   ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md));

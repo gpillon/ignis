@@ -364,7 +364,7 @@ The prefill chunk width, in tokens, while a lane is decoding.
 | Per model | `--qwen38-model-prefill-chunk-solo`, `--qwen38flashnext-model-prefill-chunk-solo`, `--qwen435ba3b-model-prefill-chunk-solo` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the widest of those within `prefill_chunk_solo_wait` whose plan leaves part of the experts in host memory and lends the expert cache the scratch the width adds; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named.
+The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the widest of 16384, 8192, 4096 and 2048 above `prefill_chunk` within `prefill_chunk_solo_wait` whose plan leaves part of the experts in host memory and lends the expert cache the scratch the width adds; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named.
 
 ### `model.prefill_chunk_solo_wait`
 
@@ -378,7 +378,7 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The most a request that arrives while Qwen4-35B-A3B reads a prompt at its solo width waits for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait counted as its tokens': `auto` keeps no solo width wider than this percent of `prefill_chunk`. 200 keeps 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
+The most a request that arrives while Qwen4-35B-A3B reads a prompt at its solo width waits for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait counted as its tokens': `auto` keeps no solo width wider than this percent of `prefill_chunk`. 200 keeps 4096 on a 2048-token chunk, 800 (`rtx-16gb`'s) 16384; 100 keeps `prefill_chunk`.
 
 ### `model.decode_share`
 
@@ -1136,7 +1136,7 @@ The floor of a move, 0 to 1: the share of the extent's bytes the recipient class
 | Per model | `--qwen38flashnext-vram-expert-lend`, `--qwen435ba3b-vram-expert-lend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prefill staging ring (two layers of the experts outside the cache's fixed part, read only by a prefill and an image encode; 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. Lending changes no output, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone, and with no lending no solo read's loan runs: on Qwen4-35B-A3B whose experts stream, `auto`'s solo width then stays at the prefill chunk (lending on, `auto` takes 4,096 over a 16 GB card's 2,048-token chunk), and its long prompts read at that width, which may move their bits. A card that holds every expert has no ring and ignores it, as the 27B does.
+The prefill staging ring (two layers of the experts outside the cache's fixed part, read only by a prefill and an image encode; 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. Lending changes no output, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone, and with no lending no solo read's loan runs: on Qwen4-35B-A3B whose experts stream, `auto`'s solo width then stays at the prefill chunk (lending on, `auto` takes 16,384 over a 16 GB card's 2,048-token chunk), and its long prompts read at that width, which may move their bits. A card that holds every expert has no ring and ignores it, as the 27B does.
 
 ### `vram.expert_lend_after_rounds`
 

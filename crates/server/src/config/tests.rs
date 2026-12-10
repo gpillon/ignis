@@ -6033,9 +6033,10 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
 /// the plan sizes; on 12 GB a 4,096-token chunk alone or beside others, a KV
 /// pool of one full sequence and a page a host slot, and 512 MiB of headroom.
 /// GitHub #935: on both the solo width is `auto`, held to a short request's
-/// wait: on 16 GB the default bound, 200 percent of a chunk's, so its widths
-/// are 4,096; on 12 GB a bound of 100, so its 4,096-token chunk alone, until
-/// 8,192's wait there is measured.
+/// wait: on 16 GB a bound of 800 percent of a chunk's (GitHub #946, until the
+/// width adapts), so its widths are 16,384, 8,192 and 4,096; on 12 GB a bound
+/// of 100, so its 4,096-token chunk alone, until 8,192's wait there is
+/// measured.
 /// And the start #811's command makes of each simulation (its own flags, then
 /// the words that name the class) is that load under the class's whole memory.
 #[test]
@@ -6047,7 +6048,7 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     let one_sequence = Some(ignis_core::KvPoolSize::Tokens(262_144 + 8 * 64));
     // The chunk, the solo width, its wait bound and the widths `auto` plans.
     let classes = [
-        ("rtx-16gb", 16.0, 524_288, (2048, SoloWidth::Auto, 200, vec![4096]), None, DEFAULT_VRAM_HEADROOM_BYTES, profile::RTX_16GB_SIMULATED_BUDGET_BYTES),
+        ("rtx-16gb", 16.0, 524_288, (2048, SoloWidth::Auto, 800, vec![16_384, 8192, 4096]), None, DEFAULT_VRAM_HEADROOM_BYTES, profile::RTX_16GB_SIMULATED_BUDGET_BYTES),
         ("rtx-12gb", 12.0, 262_144, (4096, SoloWidth::Auto, 100, vec![]), one_sequence, 512 << 20, profile::RTX_12GB_SIMULATED_BUDGET_BYTES),
     ];
     for (name, gib, context, (chunk, solo, wait, widths), kv_pool, headroom_bytes, budget) in classes {
@@ -6113,6 +6114,34 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
         assert_eq!(fitted.settings().vram.context_priority, 100, "{name}");
         assert_eq!(fitted.expert_split, ExpertSplit::Lru(12 << 30), "{name}");
         assert_eq!(fitted.vision.map(|v| (v.residency(), v.max_tokens())), Some((VisionResidency::Host, 4096)), "{name}");
+    }
+}
+
+/// GitHub #946: until the solo width adapts, Qwen4-35B-A3B's `auto` reads a
+/// prompt alone at 16,384 tokens on the 16 GB class, its plan lending the
+/// scratch (its experts offloaded), and at its 2,048-token chunk where the
+/// plan lends none. The 12 GB class keeps its 4,096-token chunk, and the
+/// whole card, whose plan holds every expert and lends nothing, its
+/// 2,048-token chunk, as `auto` gave them before.
+#[test]
+fn qwen4_s_auto_solo_width_is_16384_on_the_16gb_class_alone() {
+    use crate::adaptation::{widest_lent_solo, SoloCandidates};
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    // The class's bound, its widths, and the width `auto` keeps where its plan lends and where it does not.
+    for (gib, wait, widths, lent, unlent) in [
+        (16.0, 800, vec![16_384, 8192, 4096], 16_384, 2048),
+        (12.0, 100, vec![], 4096, 4096),
+        (32.0, 200, vec![4096], 4096, 2048),
+    ] {
+        let fitted = on_total(&[], gib).unwrap().for_family(qwen4).unwrap_or_else(|e| panic!("{gib} GiB: {e}"));
+        assert_eq!(fitted.prefill_chunk_solo, SoloWidth::Auto, "{gib} GiB");
+        assert_eq!(fitted.prefill_chunk_solo_wait, wait, "{gib} GiB");
+        let shape = crate::runtime::EngineShape::from(&fitted).for_family(qwen4);
+        assert_eq!(shape.solo_widths(qwen4), SoloCandidates::Auto(widths.clone()), "{gib} GiB: `auto`'s widths");
+        let kept = |lends: bool| {
+            widest_lent_solo(&widths, |width| Ok::<_, ()>(width.unwrap_or(fitted.prefill_chunk)), |_| lends).unwrap()
+        };
+        assert_eq!((kept(true), kept(false)), (lent, unlent), "{gib} GiB");
     }
 }
 

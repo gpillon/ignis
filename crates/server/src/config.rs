@@ -394,7 +394,8 @@ pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
 /// prefill chunk itself at each width, finding 2026-12-09), and refuses
 /// 8,192, measured at 231-344% (the same mean chunk; the whole card's wait,
 /// finding 2026-12-08). Provisional until the served measurement of spec
-/// #926's end: the solo read's mean chunk at 4,096 against 2,048's.
+/// #926's end: the solo read's mean chunk at 4,096 against 2,048's. The
+/// profiles set the others: `rtx-16gb` 800 (GitHub #946), `rtx-12gb` 100.
 pub const DEFAULT_SOLO_WAIT_PERCENT: u32 = 200;
 
 /// `--reuse-prompt`'s default (GitHub #186, ADR 0029): on. Cross-request
