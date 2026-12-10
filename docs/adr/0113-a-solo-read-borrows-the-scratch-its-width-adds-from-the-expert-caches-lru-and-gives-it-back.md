@@ -42,3 +42,8 @@ the scratch is a **loan**, for the **solo read** alone, beside ADR 0107's lendin
 - Every prefill and encode hands back the loan with the ring: a prompt read at the chunk while lanes write runs on
   the cache less the loan, and each of its hand-backs evicts the coldest of the loan's slots too, which the decode
   after it climbs back from. A long prompt arriving while lanes write is the measurement that decides it.
+- Qwen4-35B-A3B's `auto` solo width widens only on a plan that keeps the loan (#935): the widest of 8,192, 4,096
+  and 2,048 within `model.prefill_chunk_solo_wait`, the most a request arriving during the solo read waits for its
+  chunk, in percent of a prefill chunk's wait. Nothing at load gives a card's seconds a token, so the wait is counted
+  as the chunk's tokens', the compute-bound case and the widest it grows; where copies bind, a wider chunk waits less.
+  200 keeps 4,096 on a 2,048-token chunk; a served measurement of the bound decides its value.

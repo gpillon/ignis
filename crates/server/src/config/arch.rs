@@ -666,11 +666,35 @@ pub fn solo_loan_for_load() -> Result<bool, String> {
 /// widest chunk with lanes decoding as well (finding
 /// 2026-10-07-flash-next-prefill-chunk-and-decode-share). None with no card
 /// read.
+///
+/// GitHub #935: 8,192, 4,096, then 2,048 for Qwen4-35B-A3B on any card:
+/// where its experts stream, a chunk copies those it misses once for its
+/// tokens, so a wider solo chunk copies fewer a token, on whatever card and
+/// link. Its load keeps those within the bound on a short request's wait
+/// ([`solo_wait_holds`]) and the first whose plan keeps the solo read's loan
+/// (ADR 0113): its experts offloaded and lent beside the staging ring, so the
+/// width costs writing no cache; with every expert on the card, the prefill
+/// chunk.
 pub fn solo_ladder(family: ModelFamily, generation: Option<GpuGeneration>) -> &'static [u32] {
     match (family, generation) {
         (ModelFamily::Qwen38_27b, Some(GpuGeneration::Ampere | GpuGeneration::Ada)) => &[8192, 4096, 2048],
+        (ModelFamily::Qwen4_35bA3b, _) => &[8192, 4096, 2048],
         _ => &[],
     }
+}
+
+/// Whether a solo width of `width` tokens holds a short request's wait within
+/// `bound` percent of a prefill chunk's (`chunk` tokens) on a load of
+/// `family` (GitHub #935, `model.prefill_chunk_solo_wait`). A request that
+/// arrives while a prompt is read at the solo width waits for the chunk in
+/// flight to end; the wait is taken as the chunk's tokens', the compute-bound
+/// case: where copying the experts a chunk misses binds instead, a wider
+/// chunk copies about as many as a narrower one and waits less than its
+/// tokens say, so this is the most the wait grows on any card, read off no
+/// card's rate. Qwen4-35B-A3B's alone: the 27B's ladder is bounded by its
+/// plan's room (GitHub #489), and Flash-Next has none.
+pub fn solo_wait_holds(family: ModelFamily, width: u32, chunk: u32, bound: u32) -> bool {
+    family != ModelFamily::Qwen4_35bA3b || u64::from(width) * 100 <= u64::from(chunk) * u64::from(bound)
 }
 
 /// The 27B's BF16 exception tensors on `card` (`--model-exception-weights`,

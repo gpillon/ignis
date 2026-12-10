@@ -539,7 +539,7 @@ const BUILT_IN: &str = r#"{
         "model": {
             "adapt_context_step": 16384,
             "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 },
-            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo": 4096 }
+            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo_wait": 100 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
