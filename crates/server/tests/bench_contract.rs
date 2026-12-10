@@ -178,17 +178,20 @@ mod qwen4_compare {
     }
 
     /// Both builds start on the flags the bench names, whatever their
-    /// profiles say, a drafter's own row budget among them (GitHub #817).
+    /// profiles say, a drafter's own row budget among them (GitHub #817);
+    /// GitHub #929: a 16 GB card's plan on its profile, its whole context
+    /// and its 4 lanes, in its budget for this host's CUDA context.
     #[test]
     fn every_start_is_the_load_the_bench_names() {
         let rows5 = Arm::parse("mtp:rows=5").unwrap();
         for (sim, arm, window, lanes, context, rows) in [
             (false, Arm::from(Drafting::Off), None, 8, 262_144, None),
             (false, Drafting::Mtp.into(), Some(2), 8, 262_144, None),
-            (true, Drafting::Mtp.into(), Some(2), 4, 131_072, None),
-            (true, rows5, Some(2), 4, 131_072, Some(5)),
+            // The card's profile's own row budget of 5.
+            (true, Drafting::Mtp.into(), Some(2), 4, 262_144, Some(5)),
+            (true, rows5, Some(2), 4, 262_144, Some(5)),
         ] {
-            let args = launch_args(&options(sim), arm);
+            let args = launch_args(&options(sim), arm, 452_161_536);
             let ConfigOutcome::Config(config) = resolve(&args, |_| None).unwrap_or_else(|e| panic!("{args:?}: {e}")) else {
                 panic!("{args:?}: no config");
             };
@@ -197,6 +200,10 @@ mod qwen4_compare {
             assert_eq!((s.model.max_context, s.model.prefill_chunk, s.spec.decode_lanes), (context, 2048, Some(lanes)), "{args:?}");
             assert_eq!(config.speculation.map(|s| s.draft_tokens()), window, "{args:?}");
             assert_eq!(config.draft_rows, rows, "{args:?}");
+            if sim {
+                let budget = args.iter().position(|a| a == "--vram-budget-bytes").map(|i| args[i + 1].as_str());
+                assert_eq!(budget, Some("15317495808"), "the card's 15,004,925,952 less its 139,591,680, plus 452,161,536");
+            }
         }
     }
 
@@ -204,7 +211,7 @@ mod qwen4_compare {
     /// bench skips the drafter on those words.
     #[test]
     fn a_build_without_dflash2_refuses_it_by_name() {
-        let args = launch_args(&options(false), Drafting::Dflash2.into());
+        let args = launch_args(&options(false), Drafting::Dflash2.into(), 0);
         match resolve(&args, |_| None).map(|outcome| match outcome {
             ConfigOutcome::Config(config) => config.for_family(ModelFamily::Qwen4_35bA3b).map(|_| ()).map_err(|e| e.to_string()),
             _ => Ok(()),
