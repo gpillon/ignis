@@ -117,10 +117,10 @@ the other. They are no configuration fields: `GET /v1/config` and
   value refuses the load, naming the variable. The load logs what it runs
   under `ignis.model.loaded` (`second_tail_cut`: `true` only where it cuts a
   second time).
-- `IGNIS_SOLO_LOAN=0` plans an expert model's solo-width scratch for the
-  whole load at each model load, as before
-  [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan):
-  the plan's expert cache is that much smaller and the wider width's buffers
+- `IGNIS_SOLO_LOAN=0`, from 0.12.0, plans an expert model's solo-width
+  scratch for the whole load at each model load, as before
+  [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan)
+  and as the 0.11 releases do whatever it says: the plan's expert cache is that much smaller and the wider width's buffers
   are the program's own, the comparison a measurement of the loan needs. The
   solo reads run the same kernels at the same width either way, so the output
   is the same. Unset, or `1`, the loan runs where it can; any other value
@@ -392,9 +392,10 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
-- `IGNIS_ROUTER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
-  chunks the router of earlier releases back, the comparison a speed or KLD
-  measurement of the router needs (GitHub #930). Unset, or `1`, a prompt
+- `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
+  load's prompt chunks the router of earlier releases back, the comparison a
+  speed or KLD measurement of the router needs (GitHub #930); the 0.11
+  releases run that router and do not read the variable. Unset, or `1`, a prompt
   chunk's router and its lookahead compute their logits on the tensor cores,
   on an RTX 50 or RTX PRO card (compute capability 12.0): the same BF16
   inputs and fp32 sums, in another order, so a logit's last bits move and a
@@ -407,9 +408,10 @@ the other. They are no configuration fields: `GET /v1/config` and
   `mk/full-rate-kernels.txt`): there it has nothing to switch. A
   Qwen4-35B-A3B or Flash-Next load reads it at each load; any other value
   refuses that load, naming the variable. A 27B load never reads it.
-- `IGNIS_FN_INDEXER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
-  chunks the QSA indexer's block scores on the CUDA cores back, the
-  comparison a speed measurement of the tensor cores' route needs. Unset, or
+- `IGNIS_FN_INDEXER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or
+  Flash-Next load's prompt chunks the QSA indexer's block scores on the CUDA
+  cores back, the comparison a speed measurement of the tensor cores' route
+  needs; the 0.11 releases score there and do not read the variable. Unset, or
   `1`, a prompt chunk scores its rows against the lane's block keys on BF16
   tensor cores with fp32 accumulation, on an RTX 50 or RTX PRO card; the
   sums run in another order, so a score may differ in its last bits and a
@@ -420,7 +422,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   whatever the variable says (the full-rate rule): there it has nothing to
   switch. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any other
   value refuses that load, naming the variable. A 27B load never reads it.
-- `IGNIS_FN_PROMPT_PAIRS=1` gives Qwen4-35B-A3B's prompt chunks on
+- `IGNIS_FN_PROMPT_PAIRS=1`, from 0.12.0 (the 0.11 releases do not read
+  it), gives Qwen4-35B-A3B's prompt chunks on
   hq-e8-2b KV past the first 2,051 tokens a sparse attention that attends
   two neighbouring rows together, the keys both rows list read once for both
   (GitHub #932), the comparison a speed or quality measurement of the pairs
