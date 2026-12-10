@@ -150,6 +150,26 @@ impl SpeedOptions {
         Self { family: Some(family), switch: true, options }
     }
 
+    /// GitHub #944: the group as a load of a file reports it, once the file's
+    /// dense route is resolved (`resolved`, the one value the load runs):
+    /// the dense option, left `auto` by every source, says that route, with
+    /// the file's default as its source and 8-bit as on. A value any source
+    /// wrote stays as it is.
+    pub fn resolved_dense(mut self, resolved: ignis_core::PrefillDenseActivations) -> Self {
+        use ignis_core::PrefillDenseActivations as Route;
+        for option in self.options.iter_mut().filter(|option| option.key == "model.prefill_dense_activations" && option.value == "auto") {
+            option.value = match resolved {
+                Route::Bf16 => "bf16",
+                Route::Fp8 | Route::Auto => "fp8",
+                Route::Int8 => "int8",
+            }
+            .to_owned();
+            option.on = resolved != Route::Bf16;
+            option.spelling = Some("the file's default".to_owned());
+        }
+        self
+    }
+
     /// The load's `ignis.config.speed_options` line: the switch, how many of
     /// the options the model takes are on, each by name with its value and
     /// where it came from, and, while some are off, the switch that turns
@@ -215,5 +235,32 @@ mod tests {
             assert!((meta.canonical)(member.on).is_ok(), "{}: `{}` does not parse", meta.file_key(), member.on);
         }
         assert_eq!(all_fields().filter(|meta| meta.group == "speed").count(), 1, "the switch is the group's one field");
+    }
+
+    /// GitHub #944: a dense route `auto` left to the file is said as the one
+    /// the load runs, from the one value it resolved, with the file's default
+    /// as its source; an operator's own value is left as it is.
+    #[test]
+    fn an_auto_dense_route_is_said_as_the_route_the_load_resolved() {
+        use ignis_core::PrefillDenseActivations::{Bf16, Fp8};
+        let auto = |source: &'static str| SpeedOptions {
+            family: Some(ModelFamily::Qwen4_35bA3b),
+            switch: false,
+            options: vec![OptionState {
+                key: "model.prefill_dense_activations".into(),
+                value: "auto".into(),
+                on: false,
+                source,
+                spelling: None,
+            }],
+        };
+        let nvfp4 = auto("default").resolved_dense(Fp8);
+        let option = &nvfp4.options[0];
+        assert_eq!((option.value.as_str(), option.on, option.source), ("fp8", true, "default"));
+        assert!(nvfp4.line().contains("on: model.prefill_dense_activations fp8 (the file's default)"), "{}", nvfp4.line());
+        let trellis = auto("default").resolved_dense(Bf16);
+        assert!(!trellis.options[0].on && trellis.options[0].value == "bf16");
+        let named = SpeedOptions { options: vec![OptionState { value: "bf16".into(), ..auto("flag").options[0].clone() }], ..auto("flag") };
+        assert_eq!(named.clone().resolved_dense(Fp8), named, "a value the operator wrote stays");
     }
 }

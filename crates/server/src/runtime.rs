@@ -2287,6 +2287,9 @@ pub(crate) fn flash_next_load(
     // GitHub #944: the prompt routes the plan and the load both cross, made once from the file's
     // experts (`auto` turns the dense products' 8-bit activations on for an NVFP4 file alone).
     let prompt_activations = shape.prompt_activations(family, cat.class_set());
+    // The start line, the metric and the Monitor say that same route, not the field's `auto`.
+    let speed_options = speed_options.resolved_dense(prompt_activations.0);
+    speed_options.log();
     // GitHub #847: NVFP4 experts run on Blackwell's kernels alone; #864: they offload as trellis ones do.
     if cat.class_set() == ignis_core::residency::ClassSet::Nvfp4 {
         let (card, (major, minor)) = ignis_artifact::CudaDevice::identity(0).map_err(|e| e.to_string())?;
