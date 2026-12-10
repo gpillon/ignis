@@ -987,17 +987,39 @@ FlashNextModel::~FlashNextModel() {
   gpu_clock.destroy();
   // GitHub #934: buffers carved in the residency's solo block are views; the residency frees it.
   if (solo_base != nullptr) {
-    for (std::unique_ptr<ninfer::DeviceBuffer> *buffer : solo_buffers(*this)) {
-      if (*buffer != nullptr) (*buffer)->p = nullptr;
+    for (const SoloBuffer &buffer : solo_buffers(*this)) {
+      if (*buffer.buffer != nullptr) (*buffer.buffer)->p = nullptr;
     }
   }
 }
 
-std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel &fn) {
-  return {&fn.slots,        &fn.positions,     &fn.mtp_slots,      &fn.residual,         &fn.x,
-          &fn.y,            &fn.injections,    &fn.token_ids,      &fn.ngram_rows,       &fn.moe_workspace,
-          &fn.moe_acc,      &fn.router_ids,    &fn.router_weights, &fn.router_logits,    &fn.lookahead_ids,
-          &fn.lookahead_weights, &fn.lookahead_logits, &fn.shared_h, &fn.shared_out, &fn.mtp_tokens};
+std::vector<SoloBuffer> solo_buffers(FlashNextModel &fn) {
+  const Geometry &g = fn.g;
+  const ignis_moe_geometry moe = g.moe();
+  const auto rows = static_cast<std::size_t>(fn.rows());
+  const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
+  // The same bytes at every width first: the lanes' slots and positions (a vision load's rope
+  // deltas after them) and the MTP head's slot table, which the load uploads once.
+  std::vector<SoloBuffer> out = {{&fn.slots, lanes * sizeof(int32_t)}, {&fn.positions, positions_bytes(fn)}};
+  if (fn.mtp != nullptr) out.push_back({&fn.mtp_slots, static_cast<std::size_t>(g.experts) * 2 * sizeof(ignis_moe_slot)});
+  out.insert(out.end(), {{&fn.residual, rows * g.residual_width() * 2},
+                         {&fn.x, rows * g.hidden * 2},
+                         {&fn.y, rows * g.hidden * 2},
+                         {&fn.injections, 2 * rows * g.streams * sizeof(float)},
+                         {&fn.token_ids, rows * sizeof(int32_t)},
+                         {&fn.ngram_rows, rows * g.ngram_heads * g.ngram_row_bytes()},
+                         {&fn.moe_workspace, ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens)},
+                         {&fn.moe_acc, rows * g.hidden * sizeof(int64_t)},
+                         {&fn.router_ids, rows * g.experts_per_token * sizeof(int32_t)},
+                         {&fn.router_weights, rows * g.experts_per_token * sizeof(float)},
+                         {&fn.router_logits, rows * g.experts * sizeof(float)},
+                         {&fn.lookahead_ids, rows * g.experts_per_token * sizeof(int32_t)},
+                         {&fn.lookahead_weights, rows * g.experts_per_token * sizeof(float)},
+                         {&fn.lookahead_logits, rows * g.experts * sizeof(float)},
+                         {&fn.shared_h, rows * g.shared_intermediate * sizeof(__nv_bfloat16)},
+                         {&fn.shared_out, rows * g.hidden * sizeof(float)}});
+  if (fn.mtp != nullptr) out.push_back({&fn.mtp_tokens, rows * sizeof(int32_t)});
+  return out;
 }
 
 std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, uint64_t count,
@@ -1240,42 +1262,18 @@ ignis_model_reservations reserved(const ignis_model &model) {
 }
 
 int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error) {
-  const Geometry &g = fn.g;
   fn.prefill_chunk_tokens = width;
   const Sizes s = plan_sizes(fn);
-  const auto rows = static_cast<std::size_t>(fn.rows());
   const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
-  const ignis_moe_geometry moe = g.moe();
   auto *base = static_cast<unsigned char *>(fn.solo_base);
   std::size_t used = 0;
-  const auto take = [&](std::unique_ptr<ninfer::DeviceBuffer> &buffer, std::size_t bytes) {
+  for (const SoloBuffer &each : solo_buffers(fn)) {
+    std::unique_ptr<ninfer::DeviceBuffer> &buffer = *each.buffer;
     if (buffer == nullptr) buffer = std::make_unique<ninfer::DeviceBuffer>();
     buffer->p = base + used;
-    buffer->bytes = aligned(bytes);
+    buffer->bytes = aligned(each.bytes);
     used += buffer->bytes;
-  };
-  // The same bytes at every width first: the lanes' slots and positions (a vision load's rope
-  // deltas after them) and the MTP head's slot table, which the load uploads once.
-  take(fn.slots, lanes * sizeof(int32_t));
-  take(fn.positions, positions_bytes(fn));
-  if (fn.mtp != nullptr) take(fn.mtp_slots, static_cast<std::size_t>(g.experts) * 2 * sizeof(ignis_moe_slot));
-  take(fn.residual, rows * g.residual_width() * 2);
-  take(fn.x, rows * g.hidden * 2);
-  take(fn.y, rows * g.hidden * 2);
-  take(fn.injections, 2 * rows * g.streams * sizeof(float));
-  take(fn.token_ids, rows * sizeof(int32_t));
-  take(fn.ngram_rows, rows * g.ngram_heads * g.ngram_row_bytes());
-  take(fn.moe_workspace, ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens));
-  take(fn.moe_acc, rows * g.hidden * sizeof(int64_t));
-  take(fn.router_ids, rows * g.experts_per_token * sizeof(int32_t));
-  take(fn.router_weights, rows * g.experts_per_token * sizeof(float));
-  take(fn.router_logits, rows * g.experts * sizeof(float));
-  take(fn.lookahead_ids, rows * g.experts_per_token * sizeof(int32_t));
-  take(fn.lookahead_weights, rows * g.experts_per_token * sizeof(float));
-  take(fn.lookahead_logits, rows * g.experts * sizeof(float));
-  take(fn.shared_h, rows * g.shared_intermediate * sizeof(__nv_bfloat16));
-  take(fn.shared_out, rows * g.hidden * sizeof(float));
-  if (fn.mtp != nullptr) take(fn.mtp_tokens, rows * sizeof(int32_t));
+  }
   const std::size_t scratch_at = used;
   used += s.prefill_scratch;
   const uint64_t room = width == fn.narrow_tokens ? fn.solo_narrow_bytes : fn.solo_wide_bytes;

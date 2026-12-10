@@ -268,9 +268,17 @@ ignis_model_reservations reservations(const FlashNextModel &fn);
 // What a loaded model holds, read off its buffers (ignis_model_stats).
 ignis_model_reservations reserved(const ignis_model &model);
 
-// GitHub #934 (ADR 0113): the buffers that follow the chunk's width, as carve_solo carves them in
-// the residency's solo read's block, in its order.
-std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel &fn);
+// GitHub #934 (ADR 0113): a buffer carve_solo carves in the residency's solo read's block, and its
+// bytes at the width the program is carved at now (prefill_chunk_tokens).
+struct SoloBuffer {
+  std::unique_ptr<ninfer::DeviceBuffer> *buffer;
+  std::size_t bytes;
+};
+
+// The buffers that follow the chunk's width, in carve_solo's order, the one list it carves and the
+// model's destructor lets go of (views into the block, which the residency frees): those the same at
+// every width first; an MTP load's head's two among them.
+std::vector<SoloBuffer> solo_buffers(FlashNextModel &fn);
 
 // GitHub #934 (ADR 0113): the activations, the MoE block and the call scratch carved over the
 // residency's solo read's block at `width` -- the load's prefill chunk (`narrow_tokens`), or its
