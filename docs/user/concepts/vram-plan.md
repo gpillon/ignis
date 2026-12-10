@@ -50,7 +50,10 @@ include:
   inputs, an FP16 row for each of a chunk's tokens' 8 experts: 64 MiB at its
   2,048-token chunk, and under
   [`--model-prefill-dense-activations fp8`](../configuration/context-and-speculation.md)
-  a chunk's activations in FP8 at its widest input: 8.4 MB at 2,048 tokens); with vision on, the image encoder's workspace shares it and the line is the larger
+  a chunk's activations in FP8 at its widest input: 8.4 MB at 2,048 tokens, and when
+  they run INT8 by INT8 the integer GEMM's split workspace beside them, 128 KiB an SM:
+  22.3 MB on the RTX 5090, 4.7 MB on a 36-SM card, which the shared expert's own
+  workspace holds once more); with vision on, the image encoder's workspace shares it and the line is the larger
   of the two (under `--vision-residency host` the encoder's share includes the
   slots its weights are copied through,
   [Vision](../configuration/vision.md#where-the-vision-tower-and-the-embedding-pool-live));

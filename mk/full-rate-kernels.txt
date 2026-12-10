@@ -38,6 +38,7 @@ mma      dense_prefill_gemm_kernel        kernel/src/dense_prefill.cu
 cuda     dense_rowscale_convert_kernel    kernel/src/dense_prefill.cu   # #942: an FP8 row-scale matrix's INT8 copy, at load
 cuda     dense_rowscale_a8_kernel         kernel/src/dense_prefill.cu   # #942: a token's INT8 codes, no rotation
 mma      dense_rowscale_gemm_kernel       kernel/src/dense_prefill.cu   # #942: the row-scale epilogue on the dense prefill's main loop
+mma      dense_rowscale_split_kernel      kernel/src/dense_prefill.cu   # #942's lever: the row-scale GEMM, its last wave split over every SM
 cuda     swiglu_int8_kernel               kernel/src/flash_next/int8_prompt.cu # #942: the shared expert's SwiGLU between its INT8 products
 
 # The routed experts' prefill on the integer MMA (#825): the trellis decoded in the inner loop

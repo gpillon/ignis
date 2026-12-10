@@ -18,6 +18,7 @@
 #include "flash_next/bind.h"
 #include "flash_next/verify.h"
 
+#include "ignis_dense_prefill.h"
 #include "ignis_dflash2.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_model.h"
@@ -864,10 +865,15 @@ int main() {
       check(int8.trellis_dense_bytes == 1724989440ULL,
             "INT8 prompt activations plan the INT8 copies on the dense prefill's line: " +
                 std::to_string(int8.trellis_dense_bytes) + " bytes");
-      check(int8.workspace_bytes == fp8.workspace_bytes && int8.activation_bytes - bf16.activation_bytes == 54591488ULL &&
+      // GitHub #942's lever: each beside the split's workspace on this card (the prefill scratch's for
+      // the dense products, the shared expert's for its two).
+      const uint64_t split = ignis_dense_rowscale_split_bytes();
+      check(split > 0 && int8.workspace_bytes == fp8.workspace_bytes + split &&
+                int8.activation_bytes == fp8.activation_bytes + split &&
                 int8.decode_graph_bytes == bf16.decode_graph_bytes && int8.sampling_bytes == bf16.sampling_bytes,
-            "INT8 prompt activations plan the FP8 route's scratch, their own shared workspace, and no other line: " +
-                std::to_string(int8.activation_bytes - bf16.activation_bytes) + " shared bytes");
+            "INT8 prompt activations plan the FP8 route's scratch and shared workspace bytes, each with the split's " +
+                std::to_string(split) + " bytes, and no other line: " + std::to_string(int8.workspace_bytes - fp8.workspace_bytes) +
+                " and " + std::to_string(int8.activation_bytes - fp8.activation_bytes));
       int device = 0, major = 0;
       if (cudaGetDevice(&device) == cudaSuccess) {
         (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);

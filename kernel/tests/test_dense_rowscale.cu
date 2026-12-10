@@ -17,6 +17,12 @@
 //            Y = a_scale w_scale acc within |y - Y| <= (2^-8 + 2^-21) |Y| (BF16) or 2^-21 |Y|
 //            (fp32); the shared expert's gate | up through the split into two fp32 buffers.
 //   cuts     a call of 700 rows from row 100 writes the bytes the full call wrote for those rows.
+//   split    GitHub #942's lever, ignis_dense_rowscale_linear with its last wave split: every byte
+//            the whole GEMM writes (quantize, then ignis_dense_rowscale_gemm), at widths 16, 100,
+//            512, 1,000, 2,048, 4,096 and 8,192 (a load's chunks and a last chunk of any size), at
+//            the plans the card's, 84 and 36 SMs pick and at splits no plan picks (1, 3, 37 and the
+//            card's SMs of CTAs, after no, half or all but a wave of the tiles run whole, both tile
+//            heights, both rasters).
 //   fn_linear  the Flash-Next program's linear (kernel/src/flash_next/linear.cu) on a weight with an
 //            INT8 copy: a call that takes 8-bit activations (the flag, past the GEMV's 8 rows, a
 //            matrix of 1,024 outputs or more) writes the ops' bytes, at 2,048 and at 9 rows, the 9
@@ -55,6 +61,7 @@ using namespace moe_test;
 namespace {
 
 constexpr uint32_t kWidths[] = {16, 512, 2048, 8192};
+constexpr uint32_t kSplitWidths[] = {16, 100, 512, 1000, 2048, 4096, 8192};
 constexpr uint32_t kMaxTokens = 8192;
 
 struct Shape {
@@ -247,6 +254,7 @@ __global__ void check_outputs(const int32_t *acc, const float *a_scale, const fl
   }
 }
 
+// The int32 words of a and b that differ, as `diffs`.
 __global__ void count_diffs(const int32_t *a, const int32_t *b, size_t n, unsigned long long *diffs) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n && a[i] != b[i]) atomicAdd(diffs, 1ULL);
@@ -488,6 +496,72 @@ void shape_arm(const Shape &s, int sms) {
     std::printf("  %5u tokens: A8, int32 at 8 plans (%d off), outputs at%s\n", tokens, plans_off, picks.c_str());
   }
 
+  // GitHub #942's lever: the split last wave writes the whole GEMM's bytes.
+  {
+    DeviceBytes split(ignis_dense_rowscale_split_bytes());
+    DeviceBytes ref(ybytes), ref2(s.split ? ybytes : 0);
+    ignis_dense::State st;
+    rc(ignis_dense::state("test", &st), "state");
+    int runs = 0, splits = 0;
+    std::string picks;
+    for (const uint32_t tokens : kSplitWidths) {
+      const size_t words = static_cast<size_t>(tokens) * width_y * (s.y_f32 ? 4 : 2) / 4;
+      MOE_CUDA(cudaMemset(ref.p, 0xEE, ybytes));
+      if (s.split) MOE_CUDA(cudaMemset(ref2.p, 0xEE, ybytes));
+      const ignis_dense_rowscale_output whole{ref.p, static_cast<uint32_t>(width_y), s.y_f32, s.split, 0, s.split ? ref2.p : nullptr};
+      rc(ignis_dense_rowscale_quantize(x_dev.p, tokens, s.in, act.p, nullptr), "quantize");
+      rc(ignis_dense_rowscale_gemm(dense.p, s.in, s.out, act.p, tokens, &whole, nullptr), "gemm");
+      std::vector<ignis_dense::SplitPlan> plans;
+      for (const int at : {st.sms, 84, 36}) {
+        ignis_dense::State capped = st;
+        capped.sms = std::min(at, st.sms);
+        plans.push_back(ignis_dense::rowscale_plan(capped, tokens, s.in, s.out));
+        if (at == st.sms) {
+          const ignis_dense::SplitPlan &p = plans.back();
+          picks += " " + std::to_string(tokens) + ": BM " + std::to_string(p.plan.bm) +
+                   (p.split.ctas ? " split " + std::to_string(p.split.dp_tiles) + "+" + std::to_string(p.split.ctas) : " whole");
+        }
+      }
+      const int iters = static_cast<int>(s.in / 64);
+      for (const int bm : ignis_dense::kTileHeights) {
+        const int tiles = static_cast<int>((tokens + bm - 1) / bm * (s.out / 128));
+        for (const int ctas : {1, 3, 37, st.sms})
+          for (const int dp : {0, tiles / 2, std::max(0, tiles - st.sms - 7)}) {
+            const int sk = tiles - dp;
+            if (sk <= 0 || sk > 2 * st.sms || sk * iters < ctas || ctas > st.sms) continue;
+            ignis_dense::SplitPlan f;
+            f.plan.bm = bm;
+            f.plan.stages = bm == 128 ? 4 : 3;
+            f.plan.raster = (ctas + dp) % 2 == 0 ? ignis_dense::kTokensFastest : ignis_dense::kOutputsFastest;
+            f.split.dp_tiles = dp;
+            f.split.ctas = ctas;
+            plans.push_back(f);
+          }
+      }
+      for (const ignis_dense::SplitPlan &pl : plans) {
+        MOE_CUDA(cudaMemset(y.p, 0xFF, ybytes));
+        if (s.split) MOE_CUDA(cudaMemset(y2.p, 0xFF, ybytes));
+        const ignis_dense_rowscale_output o{y.p, static_cast<uint32_t>(width_y), s.y_f32, s.split, 0, s.split ? y2.p : nullptr};
+        rc(ignis_dense::rowscale_linear_at("test", pl, x_dev.p, tokens, dense.p, s.in, s.out, act.p, split.p, &o, nullptr), "linear");
+        MOE_CUDA(cudaMemset(diffs.p, 0, sizeof(unsigned long long)));
+        count_diffs<<<static_cast<unsigned>((words + 255) / 256), 256>>>(y.as<int32_t>(), ref.as<int32_t>(), words, diffs.as<unsigned long long>());
+        if (s.split) {
+          count_diffs<<<static_cast<unsigned>((words + 255) / 256), 256>>>(y2.as<int32_t>(), ref2.as<int32_t>(), words,
+                                                                           diffs.as<unsigned long long>());
+        }
+        MOE_CUDA(cudaDeviceSynchronize());
+        const unsigned long long d = download<unsigned long long>(diffs.p, 1)[0];
+        check(d == 0, std::string(s.name) + " at " + std::to_string(tokens) + ", BM " + std::to_string(pl.plan.bm) + "/" +
+                          std::to_string(pl.plan.stages) + ", raster " + std::to_string(pl.plan.raster) + ", split " +
+                          std::to_string(pl.split.dp_tiles) + " whole + " + std::to_string(pl.split.ctas) + " CTAs: " +
+                          std::to_string(d) + " words differ from the whole GEMM's");
+        ++runs;
+        splits += pl.split.ctas != 0;
+      }
+    }
+    std::printf("  split: %d calls (%d split), every byte the whole GEMM's; the card picks%s\n", runs, splits, picks.c_str());
+  }
+
   // The figure: the INT8 product's relative RMS against the fp64 product of the FP8 weights and
   // the BF16 activations (the BF16-activation route's operands), 64 rows of the 2,048-row call.
   {
@@ -531,7 +605,7 @@ void fn_linear_arm() {
     std::fprintf(stderr, "FATAL: ignis_fp8_linear_prepare: %s\n", ignis_fp8_linear_last_error());
     std::exit(EXIT_FAILURE);
   }
-  ninfer::DeviceArena scratch(ignis_dense_rowscale_activation_bytes(2048, 2048) + 4096);
+  ninfer::DeviceArena scratch(ignis_dense_rowscale_activation_bytes(2048, 2048) + ignis_dense_rowscale_split_bytes() + 4096);
   // The GDN's z [4096 x 2048], taken; the attention's k [512 x 2048], not taken.
   DeviceBytes payload, narrow_payload;
   realistic_payload(0xF1u, 4096, 2048, payload);
@@ -659,6 +733,23 @@ void rejects_arm() {
   check(ignis_dense_rowscale_gemm(dense.p, 256, 256, act.p, 16, &split_odd, nullptr) != 0, "gemm: a split off the 128 grid");
   const ignis_dense_rowscale_output narrow{y.p, 128, 0, 0, 0, nullptr};
   check(ignis_dense_rowscale_gemm(dense.p, 256, 256, act.p, 16, &narrow, nullptr) != 0, "gemm: ldy narrower than out");
+  // GitHub #942's lever: the split's workspace off 256 bytes, and splits the device's state does not admit.
+  DeviceBytes split(ignis_dense_rowscale_split_bytes() + 256);
+  check(ignis_dense_rowscale_split_bytes() > 0, "the split's workspace has a size on this device");
+  check(ignis_dense_rowscale_linear(x.p, 16, dense.p, 256, 256, act.p, static_cast<char *>(split.p) + 16, &o, nullptr) != 0,
+        "linear: a split workspace off 256 bytes");
+  ignis_dense::State st;
+  rc(ignis_dense::state("test", &st), "state");
+  ignis_dense::SplitPlan many;
+  many.plan.bm = 128;
+  many.plan.stages = 4;
+  many.split.ctas = st.sms + 1;
+  check(ignis_dense::rowscale_linear_at("test", many, x.p, 16, dense.p, 256, 256, act.p, split.p, &o, nullptr) != 0,
+        "linear: more CTAs than the workspace's SMs");
+  ignis_dense::SplitPlan thin = many;
+  thin.split.ctas = 9;  // 2 tiles of 4 stages: 8 stages for 9 CTAs
+  check(ignis_dense::rowscale_linear_at("test", thin, x.p, 16, dense.p, 256, 256, act.p, split.p, &o, nullptr) != 0,
+        "linear: fewer stages than CTAs");
 }
 
 }  // namespace
