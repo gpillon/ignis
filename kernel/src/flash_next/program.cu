@@ -1347,8 +1347,16 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->shared_fp8 = fn->prompt_fp8 && shared_on;
     fn->shared_int8 = fn->prompt_int8 && shared_on;
   }
-  // GitHub #943: the hyper-connection mixes' prompt products, Qwen4-35B-A3B's alone: unset, the dense
-  // option's activations; IGNIS_PREFILL_HC_ACTIVATIONS names them otherwise.
+  // GitHub #943, #944: the hyper-connection mixes' prompt products, Qwen4-35B-A3B's alone: the load
+  // option prefill_hc_activations, which wins over the dense option (its zeroed FOLLOW takes the dense
+  // route's format), and IGNIS_PREFILL_HC_ACTIVATIONS, which wins over both where it is set
+  // (flash_next_internal.h's hc_prompt_format). A code past AUTO is refused on any program's load.
+  const uint32_t hc_option = options != nullptr ? options->prefill_hc_activations : IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW;
+  if (hc_option > IGNIS_PREFILL_HC_ACTIVATIONS_AUTO) {
+    *error = "prefill_hc_activations " + std::to_string(hc_option) +
+             " is none of follow (0), BF16 (1), FP8 (2), INT8 (3) or auto (4)";
+    return nullptr;
+  }
   if (fn->g.hidden == kQwen4Heads.hidden && fn->g.q_heads == kQwen4Heads.q_heads) {
     HcActivations hc = HcActivations::Follow;
     try {
@@ -1357,12 +1365,23 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       *error = e.what();
       return nullptr;
     }
-    fn->prompt_hc_named = hc != HcActivations::Follow;
-    // GitHub #942: INT8 named, or the dense products' INT8 route followed, on the load's INT8 copies of
-    // the mixes (int8_prompt.h).
-    fn->prompt_hc = hc == HcActivations::Fp8 || (hc == HcActivations::Follow && fn->prompt_fp8)    ? PromptEightBit::Fp8
-                    : hc == HcActivations::Int8 || (hc == HcActivations::Follow && fn->prompt_int8) ? PromptEightBit::Int8
-                                                                                                    : PromptEightBit::Off;
+    uint32_t code = hc_option;
+    if (hc == HcActivations::Bf16) {
+      code = IGNIS_PREFILL_HC_ACTIVATIONS_BF16;
+    } else if (hc == HcActivations::Fp8) {
+      code = IGNIS_PREFILL_HC_ACTIVATIONS_FP8;
+    } else if (hc == HcActivations::Int8) {
+      code = IGNIS_PREFILL_HC_ACTIVATIONS_INT8;
+    }
+    int device = 0, compute_major = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      (void)cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, device);
+    }
+    // GitHub #942: INT8, named or the dense products' INT8 route followed, runs on the load's INT8
+    // copies of the mixes (int8_prompt.h).
+    fn->prompt_hc = hc_prompt_format(code, fn->prompt_fp8, fn->prompt_int8, compute_major);
+    fn->prompt_hc_named = hc_prompt_format_named(code);
+    fn->prompt_hc_by_switch = hc != HcActivations::Follow;
   }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
@@ -1571,18 +1590,19 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = std::string("ignis_dense_prefill_prepare: ") + ignis_trellis_last_error();
     return -1;
   }
-  // GitHub #943: so do the mixes' 8-bit prompt products. A format IGNIS_PREFILL_HC_ACTIVATIONS named on
-  // a card without its image refuses the load; one the dense option brought keeps BF16 there (the
-  // RTX 5090 under IGNIS_SM120A_ROUTES=0, as the mix's #879 route does).
+  // GitHub #943, #944: so do the mixes' 8-bit prompt products. A format a code named (the load option
+  // prefill_hc_activations or IGNIS_PREFILL_HC_ACTIVATIONS) on a card without its image refuses the
+  // load, naming which; one FOLLOW or AUTO brought keeps BF16 there (the RTX 5090 under
+  // IGNIS_SM120A_ROUTES=0, as the mix's #879 route does).
   if (fn.prompt_hc != PromptEightBit::Off && !fn_hc_prepare_eight_bit(fn.prompt_hc)) {
     if (fn.prompt_hc_named) {
+      const bool int8 = fn.prompt_hc == PromptEightBit::Int8;
+      const std::string named = fn.prompt_hc_by_switch ? std::string("IGNIS_PREFILL_HC_ACTIVATIONS=") + (int8 ? "int8" : "fp8")
+                                                       : std::string("prefill_hc_activations ") + (int8 ? "int8" : "fp8");
       // GitHub #942: INT8's integer kernels are in every architecture the build holds.
-      *error = fn.prompt_hc == PromptEightBit::Int8
-                   ? std::string("IGNIS_PREFILL_HC_ACTIVATIONS=int8: this card has no image of the mixes' integer "
-                                 "kernels; `bf16` keeps BF16")
-                   : std::string("IGNIS_PREFILL_HC_ACTIVATIONS=fp8 runs on the block-scaled FP8 MMA, which this card "
-                                 "has no image of (compute capability 12.0 alone, and not under "
-                                 "IGNIS_SM120A_ROUTES=0); `bf16` keeps BF16");
+      *error = int8 ? named + ": this card has no image of the mixes' integer kernels; `bf16` keeps BF16"
+                    : named + " runs on the block-scaled FP8 MMA, which this card has no image of (compute "
+                              "capability 12.0 alone, and not under IGNIS_SM120A_ROUTES=0); `bf16` or `auto` keeps BF16";
       return -1;
     }
     fn.prompt_hc = PromptEightBit::Off;

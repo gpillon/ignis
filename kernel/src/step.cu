@@ -3990,6 +3990,21 @@ extern "C" int32_t ignis_flash_next_moe_prefill_route(const struct ignis_model *
   return 0;
 }
 
+// GitHub #944: the activations the load's prompt chunks feed their 8-bit pieces (program.h's
+// prompt_fp8, prompt_int8, shared_fp8, shared_int8 and prompt_hc): 0 BF16, 1 FP8, 2 INT8.
+extern "C" int32_t ignis_flash_next_prompt_routes(const struct ignis_model *model, uint32_t *out_dense,
+                                                  uint32_t *out_shared, uint32_t *out_hc) {
+  if (model == nullptr || !model->flash_next || out_dense == nullptr || out_shared == nullptr || out_hc == nullptr) {
+    set_error("ignis_flash_next_prompt_routes: a Flash-Next load and three out pointers");
+    return -1;
+  }
+  const ignis::flash_next::FlashNextModel &fn = *model->flash_next;
+  *out_dense = fn.prompt_fp8 ? 1u : fn.prompt_int8 ? 2u : 0u;
+  *out_shared = fn.shared_fp8 ? 1u : fn.shared_int8 ? 2u : 0u;
+  *out_hc = static_cast<uint32_t>(fn.prompt_hc);
+  return 0;
+}
+
 // GitHub #878: a Flash-Next program load's prompt chunk graphs: what they did, then the switch.
 extern "C" int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on,
                                                    struct ignis_prefill_graph_stats *out) {

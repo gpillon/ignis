@@ -195,6 +195,14 @@ pub(crate) mod ffi {
         /// GitHub #940: the routed experts' prefill route a Flash-Next
         /// program load chose (`ignis_step.h`).
         pub fn ignis_flash_next_moe_prefill_route(model: *const IgnisModel, out_route: *mut u32) -> i32;
+        /// GitHub #944: the activations a Flash-Next program load's prompt
+        /// chunks feed their 8-bit pieces (`ignis_step.h`).
+        pub fn ignis_flash_next_prompt_routes(
+            model: *const IgnisModel,
+            out_dense: *mut u32,
+            out_shared: *mut u32,
+            out_hc: *mut u32,
+        ) -> i32;
         /// GitHub #878: a Flash-Next program load's prompt chunk graphs
         /// (`ignis_step.h`).
         pub fn ignis_flash_next_prefill_graphs(model: *mut IgnisModel, on: i32, out: *mut IgnisPrefillGraphStats) -> i32;
@@ -781,6 +789,25 @@ pub fn flash_next_moe_prefill_route(model: &Model) -> Result<u32, String> {
         return Err(last_error());
     }
     Ok(route)
+}
+
+/// GitHub #944: the activations a Flash-Next program load's prompt chunks
+/// feed their dense FP8 matrices, the shared expert and the hyper-connection
+/// mixes, as the leaf decided them from the load's options, the measurement
+/// switches and the card: `bf16`, `fp8` or `int8` each, in that order.
+pub fn flash_next_prompt_routes(model: &Model) -> Result<[&'static str; 3], String> {
+    let (mut dense, mut shared, mut hc) = (0u32, 0u32, 0u32);
+    let rc = unsafe { ffi::ignis_flash_next_prompt_routes(model.handle(), &mut dense, &mut shared, &mut hc) };
+    if rc != 0 {
+        return Err(last_error());
+    }
+    let name = |code: u32| match code {
+        1 => Ok("fp8"),
+        2 => Ok("int8"),
+        0 => Ok("bf16"),
+        other => Err(format!("ignis_flash_next_prompt_routes: unknown route {other}")),
+    };
+    Ok([name(dense)?, name(shared)?, name(hc)?])
 }
 
 /// What a Flash-Next program load's prompt chunk graphs did since the load

@@ -136,6 +136,12 @@ pub struct EngineOptions {
     /// (`model.prefill_dense_activations`); FP8 is Qwen4-35B-A3B's alone,
     /// the leaf refusing it on Flash-Next by name.
     pub prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations,
+    /// GitHub #944: the activations its hyper-connection mixes' prompt
+    /// products take (`model.prefill_hc_activations`); `Follow`, the
+    /// default here, takes the dense products' route, the load before the
+    /// field. Qwen4-35B-A3B's alone: another model's load reads none
+    /// ([`EngineOptions::for_model`]).
+    pub prefill_hc_activations: crate::prefill_attention::PrefillHcActivations,
 }
 
 /// GitHub #934 (ADR 0113): the solo read's loan. A load whose solo width is
@@ -190,6 +196,7 @@ impl EngineOptions {
             self.experts_per_token = moe.experts_per_token as u32;
         }
         self.dense_six_bit &= crate::dense_six_bit::applies(config.family);
+        self.prefill_hc_activations = self.prefill_hc_activations.for_family(config.family);
         self
     }
 
@@ -206,6 +213,7 @@ impl EngineOptions {
             vision: self.vision,
             dense_six_bit: self.dense_six_bit,
             prefill_dense_activations: self.prefill_dense_activations,
+            prefill_hc_activations: self.prefill_hc_activations,
             solo_narrow_tokens: self.solo_loan.map_or(0, |loan| loan.narrow_tokens),
         }
     }
@@ -320,6 +328,7 @@ impl Default for EngineOptions {
             vision: None,
             dense_six_bit: false,
             prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations::Bf16,
+            prefill_hc_activations: crate::prefill_attention::PrefillHcActivations::Follow,
         }
     }
 }
