@@ -20,6 +20,7 @@
 
 #include "heads.h"
 
+#include "../process_environment.h"
 #include "ops/kernel/hq_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -504,7 +505,14 @@ __global__ void __launch_bounds__(kThreads) staged_attend_kernel(AttendArgs a) {
   write_out<kGroup>(sm, a, o, row, kvh, split, warp, lane);
 }
 
-// stage_rows on PromptRows: an offset of -2 or less names own row -2 - r, from `own`.
+// cp_async16 through L1 (.ca) as well as L2. GitHub #932: a prompt call's gathers took 1.5x the rows' bytes from
+// L2 to L1 through L2 alone (.cg: Nsight Compute, 12.94 GB for 8.60 GB of rows, in both prompt forms) and ran 25%
+// slower (a 2,048-row call ending at 65,536 tokens: 1,935 against 1,444 us on the RTX 5090); the same bytes land.
+__device__ __forceinline__ void cp_async16_l1(void *dst, const void *src, bool valid) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(valid ? 16 : 0));
+}
+
+// stage_rows on PromptRows: an offset of -2 or less names own row -2 - r, from `own`; through L1.
 __device__ __forceinline__ void stage_prompt_rows(__nv_bfloat16 *dst, const __nv_bfloat16 *src,
                                                   const __nv_bfloat16 *own, const int64_t *rows, int tid) {
 #pragma unroll
@@ -515,7 +523,7 @@ __device__ __forceinline__ void stage_prompt_rows(__nv_bfloat16 *dst, const __nv
     const __nv_bfloat16 *from = r >= 0    ? src + r * kHeadDim + part * 8
                                 : r <= -2 ? own + (-2 - r) * kHeadDim + part * 8
                                           : src;
-    cp_async16(&dst[t * kPitch + part * 8], from, r != -1);
+    cp_async16_l1(&dst[t * kPitch + part * 8], from, r != -1);
   }
 }
 
@@ -887,22 +895,23 @@ __global__ void __launch_bounds__(kPairThreads, 1) dense_prompt_attend_kernel(Pr
         const uint32_t at = static_cast<uint32_t>(lane >> 4) * 16;  // the lane's chunk of a column pair
         const uint32_t ra = lay.key_row(vbuf, 1, xa, key, t0) + at;
         if (both && ((own >> 4) == kk || (rim >> 4) == kk)) {
+          // Each row's half on its own copies, in place (GitHub #914: no copy of the accumulators, so no
+          // spill): the first row's P (the A fragment's registers 0 and 2, MMA rows 0-7) on the first
+          // row's V, then the second row's (registers 1 and 3, rows 8-15) on the second's. An output
+          // element depends on its A row, B column and accumulator only, and the other row's zero A rows
+          // add exact zeros to it: each half gets the one MMA the PerRow form runs for its row.
           const uint32_t rb = lay.key_row(vbuf, 1, xb, key, t0) + at;
+          const uint32_t first_row[4] = {pa[kk][0], 0u, pa[kk][2], 0u};
+          const uint32_t second_row[4] = {0u, pa[kk][1], 0u, pa[kk][3]};
 #pragma unroll
           for (int cb = 0; cb < kHeadDim / 8; cb += 2) {
-            uint32_t b[4], c[4];
+            uint32_t b[4];
             ldsm_x4_trans_at(b, ra + cb * 16);
-            ldsm_x4_trans_at(c, rb + cb * 16);
-            float lo_[4] = {o[cb][0], o[cb][1], o[cb][2], o[cb][3]};
-            float hi_[4] = {o[cb + 1][0], o[cb + 1][1], o[cb + 1][2], o[cb + 1][3]};
-            mma_bf16(o[cb], pa[kk], b[0], b[1]);
-            mma_bf16(o[cb + 1], pa[kk], b[2], b[3]);
-            mma_bf16(lo_, pa[kk], c[0], c[1]);
-            mma_bf16(hi_, pa[kk], c[2], c[3]);
-            o[cb][2] = lo_[2];
-            o[cb][3] = lo_[3];
-            o[cb + 1][2] = hi_[2];
-            o[cb + 1][3] = hi_[3];
+            mma_bf16(o[cb], first_row, b[0], b[1]);
+            mma_bf16(o[cb + 1], first_row, b[2], b[3]);
+            ldsm_x4_trans_at(b, rb + cb * 16);
+            mma_bf16(o[cb], second_row, b[0], b[1]);
+            mma_bf16(o[cb + 1], second_row, b[2], b[3]);
           }
         } else {
 #pragma unroll
@@ -931,6 +940,197 @@ __global__ void __launch_bounds__(kPairThreads, 1) dense_prompt_attend_kernel(Pr
     for (int cb = 0; cb < kHeadDim / 8; ++cb) {
       *reinterpret_cast<__nv_bfloat162 *>(dst + cb * 8) =
           __floats2bfloat162_rn(o[cb][2 * h] * inv, o[cb][2 * h + 1] * inv);
+    }
+  }
+}
+
+// ---- GitHub #932: attend_prompt's Pairs form on a listed selection (qsa_sparse.h, PromptForm) -------
+//
+// A CTA of the Staged walk a KV head's pair of positions (qa, qa + 1), qa even: MMA rows 0-7 the first
+// row's 8 query heads, rows 8-15 the second's, where the PerRow form leaves rows 8-15 empty. It walks
+// the union of the two rows' lists in 32-key tiles, merged a tile ahead by a fifth warp while the four
+// compute (merged by warp 0 after its scores, it held the other three at the barrier): a key both rows read
+// from the same copy is one entry, gathered once and scored for both; a key one row lists only, and a
+// key the rows read from different copies (qa, the first row's own and the second's window row, and
+// qa - kGqaHqRecentKeys, the first row's window row and the second's far row), is an entry of its own,
+// its score -inf for the other row, so its weight there is exactly 0. A row outside the call lists
+// nothing: the other row then walks its own list's tiles, with the PerRow form's operands in its order.
+// Merged, a row's softmax steps over the union's tiles, not its list's: other bits than the PerRow form's.
+constexpr int kMergeWarp = kThreads / 32;      // the warp after the four that compute
+constexpr int kPairWalkThreads = kThreads + 32;
+struct PairSmem {
+  StagedSmem st;  // st.rows: a tile's K/V row offsets (stage_prompt_rows), two slots as the Staged walk's
+  int32_t bits[2][kTileTokens];  // a tile's entries: bit 0 the first row reads it, bit 1 the second
+  int32_t count[2];              // a tile's entries; 0 past the union
+  int32_t ea[kTileTokens], eb[kTileTokens];  // the merge's two windows of keys
+};
+
+// tile_scores on a pair's tile: an entry's score -inf for a row that does not read it.
+__device__ __forceinline__ void pair_tile_scores(StagedSmem &sm, const uint32_t (&qf)[kHeadDim / 16][4],
+                                                 const int32_t *bits, float scale, int warp, int lane) {
+  const int g = lane >> 2, tig = lane & 3;
+  float s[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+  for (int ks = 0; ks < kHeadDim / 16; ks += 2) {
+    uint32_t b[4];
+    ldsm_x4(b, &sm.k[(8 * warp + (lane & 7)) * kPitch + ks * 16 + (lane >> 3) * 8]);
+    mma_bf16(s, qf[ks], b[0], b[1]);
+    mma_bf16(s, qf[ks + 1], b[2], b[3]);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int r = g + (j >> 1) * 8, t = 8 * warp + 2 * tig + (j & 1);
+    sm.s[r][t] = (bits[t] >> (j >> 1)) & 1 ? s[j] * scale : neg_inf();
+  }
+}
+
+template <int32_t kGroup>
+__global__ void __launch_bounds__(kPairWalkThreads) pair_prompt_attend_kernel(AttendArgs a, PromptRows p) {
+  static_assert(kGroup == 8, "a pair's two rows of 8 query heads fill the MMA's 16 rows");
+  constexpr int32_t kRecent = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
+  constexpr int32_t kPast = 0x7FFFFFFF;  // a window's key past its list
+  __shared__ __align__(16) PairSmem sm;
+  const int kvh = static_cast<int>(blockIdx.x);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int32_t kv_heads = a.kv.kv_heads;
+  const int32_t first = p.positions[0];
+  const int32_t end = first + a.tokens;
+  const int32_t qa = (first & ~1) + 2 * static_cast<int32_t>(blockIdx.y), qb = qa + 1;
+  const bool a_on = qa >= first && qa < end, b_on = qb < end;
+  if (!a_on && !b_on) return;  // the grid's spare CTA
+  const int32_t window_first = max(0, first - kRecent);
+  const int32_t ca = a_on ? a.counts[qa - first] : 0, cb = b_on ? a.counts[qb - first] : 0;
+  const int32_t *la = a.list + static_cast<size_t>(max(qa - first, 0)) * a.width;
+  const int32_t *lb = a.list + static_cast<size_t>(qb - first) * a.width;
+
+  // Q: rows 0-7 the first row's query heads, 8-15 the second's, zero for a row outside the call.
+  for (int c = tid; warp < kMergeWarp && c < kRowsM * (kHeadDim / 8); c += kThreads) {
+    const int r = c / (kHeadDim / 8), part = c % (kHeadDim / 8);
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (r < kGroup ? a_on : b_on) {
+      v = *reinterpret_cast<const uint4 *>(
+          a.q + (static_cast<size_t>((r < kGroup ? qa : qb) - first) * a.q_heads + kvh * kGroup + (r & 7)) * kHeadDim +
+          part * 8);
+    }
+    *reinterpret_cast<uint4 *>(&sm.st.k[r * kPitch + part * 8]) = v;
+  }
+  if (tid < kRowsM) {
+    sm.st.m[tid] = neg_inf();
+    sm.st.l[tid] = 0.0F;
+  }
+
+  // The row of key `pos` for the reading row at x: staged_prompt_attend_kernel's row_of.
+  const auto row_of = [&](int32_t pos, int32_t x) -> int64_t {
+    if (pos == x) return -2 - (static_cast<int64_t>(pos - first) * kv_heads + kvh);
+    const int64_t r = pos >= x - kRecent ? static_cast<int64_t>(p.window_row) + (pos - window_first) : pos;
+    return r * kv_heads + kvh;
+  };
+  // A listed key as the merge orders it: 2 pos, plus the reading row (0 or 1) where the rows read
+  // different copies, so those two stay apart and the first row's comes first.
+  const auto key_of = [&](int32_t pos, int32_t row) -> int32_t {
+    return pos < 0 ? kPast : 2 * pos + (pos == qa || pos == qa - kRecent ? row : 0);
+  };
+  // The merge warp: the union's next tile from cursors (ia, ib) into slot `s`, its list entries `pa` / `pb`
+  // (lane t: entry cursor + t, -1 past the list) read before; the cursors move past it.
+  const auto merge = [&](int32_t &ia, int32_t &ib, int32_t pa, int32_t pb, int s) {
+    const int32_t ka = key_of(pa, 0), kb = key_of(pb, 1);
+    sm.ea[lane] = ka;
+    sm.eb[lane] = kb;
+    __syncwarp();
+    // Each key's rank among the union's: the keys below it in its own window (its lane), plus those
+    // below it in the other window, less those already counted as both rows'.
+    int na = 0, nb = 0;
+#pragma unroll
+    for (int step = 16; step > 0; step >>= 1) {
+      if (sm.eb[na + step - 1] < ka) na += step;
+      if (sm.ea[nb + step - 1] < kb) nb += step;
+    }
+    na += sm.eb[na] < ka;  // the steps reach 31: the 32nd
+    nb += sm.ea[nb] < kb;
+    const bool both_a = ka != kPast && na < kTileTokens && sm.eb[na] == ka;
+    const bool both_b = kb != kPast && nb < kTileTokens && sm.ea[nb] == kb;
+    const unsigned below = (1u << lane) - 1u;
+    const int rank_a = lane + na - __popc(__ballot_sync(0xFFFFFFFFu, both_a) & below);
+    const int rank_b = lane + nb - __popc(__ballot_sync(0xFFFFFFFFu, both_b) & below);
+    const bool out_a = ka != kPast && rank_a < kTileTokens, out_b = kb != kPast && !both_b && rank_b < kTileTokens;
+    const int count = __popc(__ballot_sync(0xFFFFFFFFu, out_a)) + __popc(__ballot_sync(0xFFFFFFFFu, out_b));
+    const int32_t last = static_cast<int32_t>(
+        __reduce_max_sync(0xFFFFFFFFu, static_cast<uint32_t>(max(out_a ? ka : 0, out_b ? kb : 0))));
+    if (lane >= count) {
+      sm.st.rows[s][lane] = -1;
+      sm.bits[s][lane] = 0;
+    }
+    if (out_a) {
+      sm.st.rows[s][rank_a] = row_of(pa, qa);
+      sm.bits[s][rank_a] = both_a ? 3 : 1;
+    }
+    if (out_b) {
+      sm.st.rows[s][rank_b] = row_of(pb, qb);
+      sm.bits[s][rank_b] = 2;
+    }
+    if (lane == 0) sm.count[s] = count;
+    ia += count == 0 ? 0 : __popc(__ballot_sync(0xFFFFFFFFu, ka != kPast && ka <= last));
+    ib += count == 0 ? 0 : __popc(__ballot_sync(0xFFFFFFFFu, kb != kPast && kb <= last));
+  };
+  const auto entry = [&](const int32_t *list, int32_t count, int32_t i) { return i < count ? list[i] : -1; };
+
+  const bool computes = warp < kMergeWarp;
+  int32_t ia = 0, ib = 0;  // the merge warp: the cursors past the tiles merged so far
+  if (!computes) merge(ia, ib, entry(la, ca, lane), entry(lb, cb, lane), 0);
+  __syncthreads();
+  uint32_t qf[kHeadDim / 16][4];
+  if (computes) q_fragments(qf, sm.st.k, lane);
+  __syncthreads();  // Q is in registers: the K buffer takes the tiles
+  if (computes && sm.count[0] > 0) stage_prompt_rows(sm.st.k, p.k, p.own_k, sm.st.rows[0], tid);
+  cp_async_commit();
+  if (computes && sm.count[0] > 0) stage_prompt_rows(sm.st.v, p.v, p.own_v, sm.st.rows[0], tid);
+  cp_async_commit();
+
+  float o[8][4];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0F;
+  const float scale = kLog2e / sqrtf(static_cast<float>(kHeadDim));
+  for (int32_t j = 0; sm.count[j & 1] > 0; ++j) {
+    int32_t pa = -1, pb = -1;  // the merge warp: the next tile's list entries, read before they are merged
+    if (!computes) {
+      pa = entry(la, ca, ia + lane);
+      pb = entry(lb, cb, ib + lane);
+    }
+    cp_async_wait<1>();  // tile j's K is in (its V may still be coming)
+    __syncthreads();
+    if (computes) {
+      pair_tile_scores(sm.st, qf, sm.bits[j & 1], scale, warp, lane);
+    } else {
+      merge(ia, ib, pa, pb, (j + 1) & 1);
+    }
+    __syncthreads();  // every warp is past tile j's K; S and tile j + 1's entries are visible
+    const bool next = sm.count[(j + 1) & 1] > 0;
+    if (computes && next) stage_prompt_rows(sm.st.k, p.k, p.own_k, sm.st.rows[(j + 1) & 1], tid);
+    cp_async_commit();
+    if (computes) tile_softmax(sm.st, tid);
+    cp_async_wait<1>();  // tile j's V is in (tile j + 1's K may still be coming)
+    __syncthreads();
+    if (computes) tile_pv(sm.st, o, warp, lane);
+    __syncthreads();  // every warp is past tile j's V and P
+    if (computes && next) stage_prompt_rows(sm.st.v, p.v, p.own_v, sm.st.rows[(j + 1) & 1], tid);
+    cp_async_commit();
+  }
+  cp_async_wait<0>();
+
+  // write_out's one split for each row the call holds.
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    if (!computes || !(half == 0 ? a_on : b_on)) continue;
+    const int r = g + half * 8;
+    const float inv = sm.st.l[r] > 0.0F ? 1.0F / sm.st.l[r] : 0.0F;
+    __nv_bfloat16 *dst =
+        a.out + (static_cast<size_t>((half == 0 ? qa : qb) - first) * a.q_heads + kvh * kGroup + g) * kHeadDim;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int col = 64 * warp + nt * 8 + 2 * tig;
+      *reinterpret_cast<__nv_bfloat162 *>(dst + col) =
+          __floats2bfloat162_rn(o[nt][2 * half] * inv, o[nt][2 * half + 1] * inv);
     }
   }
 }
@@ -1431,9 +1631,12 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream) {
   const PromptForm form =
       selection.dense ? static_cast<PromptForm>(g_dense_prompt_form.load(std::memory_order_relaxed))
-                      : PromptForm::PerRow;
+      : prompt_pairs() ? PromptForm::Pairs
+                       : PromptForm::PerRow;
   return attend_prompt_form(form, g, rows, batch, q, selection, out, stream);
 }
+
+bool prompt_pairs() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
 
 void set_dense_prompt_form(PromptForm form) {
   g_dense_prompt_form.store(static_cast<int32_t>(form), std::memory_order_relaxed);
@@ -1447,6 +1650,9 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   if (batch.lanes != 1) return "sparse attention: the prompt rows serve one prefill lane";
   if (form == PromptForm::Dense && !selection.dense) {
     return "sparse attention: the Dense prompt form reads a dense selection";
+  }
+  if (form == PromptForm::Pairs && selection.dense) {
+    return "sparse attention: the Pairs prompt form reads a listed selection";
   }
   const int32_t n = batch.rows();
   if (n <= 0) return nullptr;
@@ -1480,6 +1686,12 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   a.splits = 1;
   a.chunk = (width + kTileTokens - 1) / kTileTokens * kTileTokens;
   a.out = out;
+  if (form == PromptForm::Pairs) {
+    // Pairs from the call's first position rounded down to even: one more than the rows need when it is
+    // odd or the rows are even, so the grid depends on the row count only.
+    pair_prompt_attend_kernel<kQwen4Group><<<dim3(g.kv_heads, n / 2 + 1), kPairWalkThreads, 0, stream>>>(a, rows);
+    return launched("sparse attention: Pairs prompt attend launch failed");
+  }
   staged_prompt_attend_kernel<kQwen4Group><<<dim3(1, g.kv_heads, n), kThreads, 0, stream>>>(a, rows, selection.dense);
   return launched("sparse attention: prompt attend launch failed");
 }

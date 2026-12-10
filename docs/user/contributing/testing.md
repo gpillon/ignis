@@ -113,6 +113,15 @@ the other. They are no configuration fields: `GET /v1/config` and
   value refuses the load, naming the variable. The load logs what it runs
   under `ignis.model.loaded` (`second_tail_cut`: `true` only where it cuts a
   second time).
+- `IGNIS_SOLO_LOAN=0` plans an expert model's solo-width scratch for the
+  whole load at each model load, as before
+  [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan):
+  the plan's expert cache is that much smaller and the wider width's buffers
+  are the program's own, the comparison a measurement of the loan needs. The
+  solo reads run the same kernels at the same width either way, so the output
+  is the same. Unset, or `1`, the loan runs where it can; any other value
+  refuses the load, naming the variable. The load logs what it runs under
+  `ignis.runtime.solo_loan` (`solo_loan`: `on` or `off`).
 - `IGNIS_HQ_DECODE_ATTENTION=ours|vendored` picks the attention
   route of the 27B's decode and verify rounds over `hq-e8-2b` at each model
   load: ignis's warp-specialized route, or the vendored kernel's route it
@@ -402,6 +411,20 @@ the other. They are no configuration fields: `GET /v1/config` and
   verify rounds score on the CUDA cores either way. A Qwen4-35B-A3B or
   Flash-Next load reads it at each load; any other value refuses that load,
   naming the variable. A 27B load never reads it.
+- `IGNIS_FN_PROMPT_PAIRS=1` gives Qwen4-35B-A3B's prompt chunks on
+  hq-e8-2b KV past the first 2,051 tokens a sparse attention that attends
+  two neighbouring rows together, the keys both rows list read once for both
+  (GitHub #932), the comparison a speed or quality measurement of the pairs
+  needs. Unset, or `0`, a chunk attends one query row at a time, as before.
+  The two compute the same attention, but under `1` each row's softmax steps
+  over other groups of keys, so the logits move in their last bits. A row
+  whose neighbour is outside the chunk keeps the one-row form's bits
+  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`), so under `1` a
+  chunk cut between two neighbours moves both rows' bits, as a cut off the
+  gated delta net's 64-token steps moves a prompt's anyway. Read at each
+  attention call, so a graph keeps the form its capture read; any other
+  value fails the call, naming the variable. Flash-Next and the 27B never
+  read it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection

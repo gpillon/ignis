@@ -747,6 +747,13 @@ struct ignis_model_load_options {
    * Appended at the end: the struct grew by a pointer, a uint32 and its tail padding. */
   const float *nvfp4_activation_scales;
   uint32_t nvfp4_activation_scale_layers;
+  /* GitHub #934 (ADR 0113): on a Flash-Next program's load whose residency names the solo read's
+   * block (ignis_residency.h's solo_narrow_bytes), the prefill chunk, below `prefill_chunk_tokens`
+   * (then the solo width): the program's buffers sit in the block, carved at this width, and a span
+   * wider than it carves them at `prefill_chunk_tokens` over the block's loan, once the hand-back
+   * has run. 0: the buffers are the program's own, at `prefill_chunk_tokens`, as before. In the
+   * tail padding: the struct's size is unchanged. */
+  uint32_t solo_narrow_tokens;
 };
 
 #ifdef __cplusplus
@@ -796,7 +803,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, expert_format) == 240 &&
                   offsetof(struct ignis_model_load_options, mtp_expert_format) == 244 &&
                   offsetof(struct ignis_model_load_options, nvfp4_activation_scales) == 248 &&
-                  offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256,
+                  offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256 &&
+                  offsetof(struct ignis_model_load_options, solo_narrow_tokens) == 260,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

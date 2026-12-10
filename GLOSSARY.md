@@ -1210,7 +1210,8 @@ itself.
 The number of tokens one traversal of the model processes during chunked
 prefill while a lane is decode-ready: a model-load option, default 1024, a
 multiple of 128. The **prefill scratch** is sized for the wider of it and the
-**solo width**.
+**solo width**, but under the **solo read's loan**, where it is sized for the
+chunk.
 
 **Solo width**:
 The prefill chunk a prompt takes while no lane is decode-ready, a model-load
@@ -1219,11 +1220,21 @@ wider one is planned. "Solo" names the absence of decoding lanes, not of
 users: two prompts prefilling at once with no lane decoding both take it.
 _Avoid_: idle chunk, burst chunk.
 
+**Solo read's loan**:
+On an expert model whose experts stream and which **lends**, the scratch a
+**solo width** wider than the **prefill chunk** adds over the chunk's: planned
+in the **expert cache**, lent to its LRU with the **expert staging ring**, and
+handed back with it, so a prompt read at the solo width carves its buffers
+there while writing keeps the chunk's cache (`ignis.runtime.solo_loan`, ADR
+0113). Never the **fixed part**, and no KV page. _Avoid_: "solo scratch
+reservation" (nothing is reserved for it beside the cache).
+
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
 the larger of what a **solo width** chunk needs and what a **media encode** of
 one **item bound** needs (the VRAM plan's `workspace` line); on Flash-Next for
-the chunk alone, the **item bound** being what it holds with the **expert
+the chunk alone (for the **prefill chunk**'s under the **solo read's loan**,
+a solo-width chunk carving it over the loan), the **item bound** being what it holds with the **expert
 staging ring** (ADR 0087), which an encode may take because a lent ring is
 **handed back** first and a ring take while it is lent is refused. The two
 never run at once, and nothing in it survives from one step to the next.
