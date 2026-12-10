@@ -137,6 +137,23 @@ int32_t ignis_moe_router(const struct ignis_moe_geometry *geometry, const void *
 int32_t ignis_moe_router_logits(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
                                 const void *w_router, float *logits, void *stream);
 
+/* GitHub #930: the router of a prompt chunk (the program's prefill call and its lookahead), with
+ * ignis_moe_router's outputs and contract except the logits' last bits: they are the product on the
+ * tensor cores, BF16 x BF16 in mma.m16n8k16 accumulated in fp32, each logit one accumulator over its
+ * k16 slices in ascending order, so a token's results still do not depend on how many tokens share
+ * the call, at any width, but they are not ignis_moe_router's (whose fp32 chain is their oracle).
+ * The selection from them is ignis_moe_router's, bit for bit. The decode and verify rounds keep
+ * ignis_moe_router. The measurement switch IGNIS_ROUTER_MMA, read at ignis_moe_prepare: unset or
+ * `1`, this route on a device of compute capability 8.0 or more; `0`, ignis_moe_router's, bit for
+ * bit; any other value fails the prepare, naming the variable. */
+int32_t ignis_moe_router_prefill(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
+                                 const void *w_router, int32_t *ids, float *weights, float *logits, void *stream);
+
+/* ignis_moe_router_prefill's first launch alone: its `logits`, as ignis_moe_router_logits is
+ * ignis_moe_router's (the prompt's lookahead, which the prefetch ranks). */
+int32_t ignis_moe_router_logits_prefill(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
+                                        const void *w_router, float *logits, void *stream);
+
 /* ---- preparation -----------------------------------------------------------------------------
  * Prepares the current device for every op in this header (and the FP8 linear's): kernel
  * attributes and launch geometry. Call once per device at load, outside any stream capture.

@@ -632,11 +632,16 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // was never read: the prefetch ranks the logits). GitHub #856: on a load whose slot tables are
     // fixed (fn.fixed_slots) no step runs, in any call: the router selects, as a prompt chunk's
     // always did (the same ids and weights a routed step writes), and the experts read the table.
+    // GitHub #930: a prompt chunk's router and its lookahead run their logits on the tensor cores
+    // (ignis_moe_router_prefill); a decode or verify round keeps the FP32 one.
     const bool routed = fused(Fusion::Route);
     const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE && !fn.fixed_slots;
+    const bool prompt = phase == IGNIS_RESIDENCY_PREFILL;
+    const auto route = prompt ? ignis_moe_router_prefill : ignis_moe_router;
+    const auto route_logits = prompt ? ignis_moe_router_logits_prefill : ignis_moe_router_logits;
     if (select_in_step ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, logits, stream) != 0
-                       : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
-                                          stream) != 0) {
+                       : route(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
+                               stream) != 0) {
       return fail_joined(where + " router", ignis_moe_last_error());
     }
     // The step's demand half on the layer's stream; its lookahead -- the next layer's router on
@@ -664,10 +669,10 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     if (branch != nullptr) {
       const void *next_router = w.layers[static_cast<std::size_t>(l + 1)].moe.router;
       auto *lookahead_logits = static_cast<float *>(fn.lookahead_logits->p);
-      if ((routed ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
-                  : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), next_router,
-                                     static_cast<int32_t *>(fn.lookahead_ids->p),
-                                     static_cast<float *>(fn.lookahead_weights->p), lookahead_logits, branch)) != 0) {
+      if ((routed ? route_logits(&moe, x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
+                  : route(&moe, x, static_cast<uint32_t>(rows), next_router,
+                          static_cast<int32_t *>(fn.lookahead_ids->p),
+                          static_cast<float *>(fn.lookahead_weights->p), lookahead_logits, branch)) != 0) {
         return fail_joined(where + " lookahead router", ignis_moe_last_error());
       }
       if (cudaEventRecord(fn.lookahead_read, static_cast<cudaStream_t>(branch)) != cudaSuccess) {
