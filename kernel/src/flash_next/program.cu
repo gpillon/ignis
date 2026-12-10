@@ -1292,9 +1292,12 @@ int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaS
   }
   model.prefill_scratch_bytes = s.prefill_scratch;
   if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
-  const ignis_moe_workspace workspace = moe_workspace(fn);
-  if (ignis_moe_workspace_init(&workspace, static_cast<int64_t *>(fn.moe_acc->p), stream) != 0) {
-    *error = std::string("ignis_moe_workspace_init at ") + std::to_string(width) + " tokens: " + ignis_moe_last_error();
+  // The MoE workspace and its accumulator zeroed, as ignis_moe_workspace_init leaves them, with no
+  // second ignis_moe_prepare: the load prepared the device once and read its switches then.
+  const std::string at = " at " + std::to_string(width) + " tokens";
+  if (!check_cuda(cudaMemsetAsync(fn.moe_workspace->p, 0, fn.moe_workspace->bytes, stream), "zeroing the MoE workspace" + at,
+                  error) ||
+      !check_cuda(cudaMemsetAsync(fn.moe_acc->p, 0, fn.moe_acc->bytes, stream), "zeroing the MoE accumulator" + at, error)) {
     return -1;
   }
   return 0;

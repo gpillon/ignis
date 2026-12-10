@@ -278,8 +278,8 @@ std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel
 // `prefill_chunk_tokens` set to it. The lanes' slots and positions and the MTP head's slot table
 // come first, the same bytes at every width, so their addresses and contents stay; the narrow
 // carve's other addresses are the load's too, which captured rounds read. The MoE workspace and its
-// accumulator are made ready on `stream`: a carve at the other width wrote over them. 0, or -1 and
-// *error when the buffers pass the block's bytes for that width.
+// accumulator are zeroed on `stream` (a carve at the other width wrote over them), the device not
+// prepared again. 0, or -1 and *error when the buffers pass the block's bytes for that width.
 int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error);
 
 // GitHub #934 (ADR 0113): the solo read's loan taken for a call that needs the program's buffers at
