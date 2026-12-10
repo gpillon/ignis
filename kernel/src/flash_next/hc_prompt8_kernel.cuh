@@ -304,8 +304,9 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
     __threadfence();
     // The tile's partials, kRound sub-segments a round, copied into the drained stages (cp.async
     // through L2, as __ldcg read them: every load of a round in flight at once), then added into
-    // `tot` from zero in sub-segment order (Nsight Compute, #943: summed from global memory one
-    // output pair at a time, this CTA's dependent loads held a sixth of the kernel's stall samples).
+    // `tot` from zero in sub-segment order. Nsight Compute (#943) put a sixth of the stall samples on
+    // the sum from global memory one output pair at a time, but this form timed no faster (1-3% slower
+    // at 4 warps a CTA; not timed apart at 8): a candidate to revert at the next timed session.
     constexpr int kRow = T::BN + 8;  // floats a shared row: a warp's float2 reads hit 32 distinct banks
     constexpr int kRound = 2;
     constexpr int kChunks = T::BN / 4;  // 16-byte chunks a partial row
