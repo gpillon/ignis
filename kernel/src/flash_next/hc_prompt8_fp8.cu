@@ -9,8 +9,12 @@ namespace ignis::flash_next::hc_prompt8::fp8_unit {
 
 bool prepare() { return prepare_kernels<false>(); }
 
-void launch_down(const Down &p, int32_t split, cudaStream_t stream) { launch_down_kernel<false>(p, split, stream); }
+void launch_down(const Down &p, int32_t split, bool reference, cudaStream_t stream) {
+  launch_down_kernel<false>(p, split, reference, stream);
+}
 
-void launch_up(const Up &p, int32_t tiles, cudaStream_t stream) { launch_up_kernel<false>(p, tiles, stream); }
+void launch_up(const Up &p, int32_t count, bool reference, cudaStream_t stream) {
+  launch_up_kernel<false>(p, count, reference, stream);
+}
 
 }  // namespace ignis::flash_next::hc_prompt8::fp8_unit

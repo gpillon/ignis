@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
 #include <atomic>
 #include <stdexcept>
 
@@ -59,6 +60,8 @@ constexpr int kMaxDevices = 64;
 std::atomic<int> g_state[2][kMaxDevices];
 // Per device: its SM count, read at prepare.
 std::atomic<int> g_sms[kMaxDevices];
+// set_reference's switch: the frozen kernels for every launch.
+std::atomic<bool> g_reference{false};
 
 int unit(PromptEightBit format) { return format == PromptEightBit::Int8 ? 1 : 0; }
 
@@ -134,13 +137,13 @@ int32_t down_split(int32_t rows, int32_t rank, int32_t sms) {
   return split;
 }
 
-int32_t up_tiles(int32_t rows, int32_t hidden, int32_t sms) {
+int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
   const int32_t columns = hidden / (UpTile::BN / 4);
   const int32_t row_tiles = (rows + UpTile::BM - 1) / UpTile::BM;
-  int32_t tiles = 8;
-  while (tiles > 1 && (columns % tiles != 0 || (columns / tiles) * row_tiles < sms)) tiles /= 2;
-  return tiles;
+  return std::max(1, std::min(columns, UpTile::CTAS_PER_SM * std::max(sms, 1) / row_tiles));
 }
+
+void set_reference(bool on) { g_reference.store(on); }
 
 bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   if (!here(format) || p.streams != 4 || p.rank <= 0 || p.rank % DownTile::BN != 0 ||
@@ -153,10 +156,11 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
       (p.rank / DownTile::BN) * ((p.rows + DownTile::BM - 1) / DownTile::BM) > kMaxTiles) {
     return false;
   }
+  const bool reference = g_reference.load();
   if (format == PromptEightBit::Int8) {
-    launch_down_kernel<true>(p, split, stream);
+    launch_down_kernel<true>(p, split, reference, stream);
   } else {
-    fp8_unit::launch_down(p, split, stream);
+    fp8_unit::launch_down(p, split, reference, stream);
   }
   return true;
 }
@@ -168,13 +172,17 @@ bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
     return false;
   }
   const int device = current_device();
-  const int32_t tiles = p.tiles > 0 ? p.tiles : up_tiles(p.rows, p.hidden, g_sms[device].load());
+  const int sms = g_sms[device].load();
+  const bool reference = g_reference.load();
   const int32_t columns = p.hidden / (UpTile::BN / 4);
-  if (tiles < 1 || columns % tiles != 0) return false;
+  const int32_t count = reference ? reference::up_tiles(p.rows, p.hidden, sms)
+                        : p.groups > 0 ? p.groups
+                                       : up_groups(p.rows, p.hidden, sms);
+  if (count < 1 || count > columns) return false;
   if (format == PromptEightBit::Int8) {
-    launch_up_kernel<true>(p, tiles, stream);
+    launch_up_kernel<true>(p, count, reference, stream);
   } else {
-    fp8_unit::launch_up(p, tiles, stream);
+    fp8_unit::launch_up(p, count, reference, stream);
   }
   return true;
 }
