@@ -411,6 +411,20 @@ the other. They are no configuration fields: `GET /v1/config` and
   verify rounds score on the CUDA cores either way. A Qwen4-35B-A3B or
   Flash-Next load reads it at each load; any other value refuses that load,
   naming the variable. A 27B load never reads it.
+- `IGNIS_FN_PROMPT_PAIRS=1` gives Qwen4-35B-A3B's prompt chunks on
+  hq-e8-2b KV past the first 2,051 tokens a sparse attention that attends
+  two neighbouring rows together, the keys both rows list read once for both
+  (GitHub #932), the comparison a speed or quality measurement of the pairs
+  needs. Unset, or `0`, a chunk attends one query row at a time, as before.
+  The two compute the same attention, but under `1` each row's softmax steps
+  over other groups of keys, so the logits move in their last bits. A row
+  whose neighbour is outside the chunk keeps the one-row form's bits
+  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`), so under `1` a
+  chunk cut between two neighbours moves both rows' bits, as a cut off the
+  gated delta net's 64-token steps moves a prompt's anyway. Read at each
+  attention call, so a graph keeps the form its capture read; any other
+  value fails the call, naming the variable. Flash-Next and the 27B never
+  read it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection
