@@ -358,6 +358,10 @@ Why each:
   scratch borrowed from the expert cache for the read alone, so writing keeps
   the 2,048-token chunk's cache
   ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
+  On the RTX 5090 held to this plan, a cold 65,536-token prompt's first token
+  came in 4.45 s against 5.70 s before 0.12.0's prefill changes, and the
+  recorded agent requests' in 2.86 s against 4.58 s
+  ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)).
 - **DFlash2 at 7 drafts.** Up to 15 is yours to name
   (`--spec-draft-tokens`): the load then holds the
   [extended round shape](speculative-decoding.md#past-seven-drafts-two-round-shapes)

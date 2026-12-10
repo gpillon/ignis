@@ -161,12 +161,26 @@ of a request that arrives during the read.
   The short request's first token holds the rest of one chunk and its own
   prompt: with the chunk itself at 4,096 it went from 0.20 to 0.43 s, one
   sample whose place in the chunk spreads it by 15-25%. The bound caps the
-  width against the chunk, not a measured time; the default is provisional
-  until a served measurement of the solo read at 4,096.
+  width against the chunk, not a measured time. Served at 4,096 on that
+  plan, a short request sent a second into a 65,536-token read got its first
+  token in 0.40 s against 0.31 s before, and its longest wait between
+  tokens fell from 0.21 to 0.19 s
+  ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)).
 - **The profiles.** `rtx-16gb` takes the default: 4096 on its 2,048-token
   chunk. `rtx-12gb` holds the bound at 100, so its solo width stays its
   4,096-token chunk until 8,192's wait is measured on that class; 200 there
   would take 8192.
+- **What it measured.** On the RTX 5090 held to a 16 GB card's plan
+  (`--vram-budget-bytes`, not that card), a cold prompt's first token came
+  22% sooner than before at 8,192 tokens (0.82 to 0.63 s) and at 65,536
+  (5.70 to 4.45 s), and the recorded agent requests' 37% (4.58 to 2.86 s);
+  held to a 12 GB card's plan 7% and 9% (0.78 to 0.72 s, 5.51 to 5.00 s) with
+  the agent requests unchanged; on the whole card 8% and 11% (0.57 to 0.53 s,
+  4.65 to 4.14 s). These include the router, indexer, sparse attention and
+  gated delta net prefill changes of 0.12.0 as well as the solo width; the
+  width's own share was not run apart
+  ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)). An RTX 5060 Ti 16 GB is projected at 18.7 s to 16.0 s
+  for a 65,536-token read, not measured.
 - **The width it ran** is on the load's `ignis.runtime.prefill_chunk_solo`
   line (`prefill_chunk_solo auto -> 4096`) and its `ignis.runtime.solo_loan`
   line. A width you name is planned as named; `--model-prefill-chunk-solo`
