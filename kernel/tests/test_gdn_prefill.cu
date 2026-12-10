@@ -16,12 +16,13 @@
 // at most 2^-9 relative and about 2^-9 / sqrt(3) RMS. The vendored path stores five bf16
 // intermediates between the inputs and a row (q and k normalized, W or U, the new values, the
 // chunk's state) and the output itself, and its rows land at 2.6 x 2^-9 RMS (measured, printed),
-// their worst over 20,480 rows at about 4.6 times that, the tail of the same spread; at
-// Qwen4-35B-A3B's shape one call's worst over 10,240 rows reached 6.9 times it (17.8 x 2^-9 on
-// the RTX 5090, GitHub #933), the same RMS. So:
+// their worst over 20,480 rows at about 4.6 times that, the tail of the same spread (12.3 x 2^-9
+// at most on the RTX 5090); at Qwen4-35B-A3B's shape one call's worst over 10,240 rows reached 6.9
+// times it (17.8 x 2^-9, GitHub #933), the same RMS. So:
 //   - kRmsBound = 4 x 2^-9 on each path's RMS row error against fp64, kWorstBound = 16 x 2^-9 on
-//     our worst row and kVendoredWorstBound = 24 x 2^-9 on the vendored path's, whose tail is
-//     the wider; kRmsBound on each carried state;
+//     our worst row, and kVendoredWorstBound on the vendored path's: kWorstBound at the 27B's and
+//     Flash-Next's shape, and 24 x 2^-9 at Qwen4-35B-A3B's alone, the one shape whose vendored
+//     tail passes 16 (our own rows stay below 2 x 2^-9 at both); kRmsBound on each carried state;
 //   - ours no farther from fp64 than the vendored path, worst row and RMS each, wherever the
 //     vendored op runs its chunked kernels (64 tokens and more; below, it runs its fp32
 //     recurrent kernel, and so does the layer body). Ours rounds to f16, 2^-11 per operand, q and
@@ -115,10 +116,15 @@ constexpr int32_t kRefHeads[] = {0, 1, 2, 25, 47};
 #endif
 constexpr int32_t kRefCount = sizeof(kRefHeads) / sizeof(kRefHeads[0]);
 
-// The bounds the header argues.
+// The bounds the header argues: the vendored path's worst row is held to our own bound at the 27B's
+// and Flash-Next's shape, and to 24 x 2^-9 at Qwen4-35B-A3B's, whose vendored tail reached 17.8.
 constexpr double kRmsBound = 4.0 * 0x1p-9;
 constexpr double kWorstBound = 16.0 * 0x1p-9;
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
 constexpr double kVendoredWorstBound = 24.0 * 0x1p-9;
+#else
+constexpr double kVendoredWorstBound = kWorstBound;
+#endif
 
 // GitHub #926: whether this card runs the prepare's tensor-core form (full_rate.h: compute capability
 // 12.0 and up); below it `chunked` refuses that form, and the test runs the CUDA cores' form alone.

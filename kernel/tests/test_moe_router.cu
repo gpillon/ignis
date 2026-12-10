@@ -27,8 +27,8 @@
 //
 // GitHub #930: the prompt chunk's route (ignis_moe_router_prefill, logits on the tensor cores) runs
 // the fp64, selection, checkpoint, ties, determinism and NaN arms too, its logits held to the
-// tensor-core bound below (the checkpoint's agreement ratios printed, not gated: they are the
-// FP32 chain's measured ones), and:
+// tensor-core bound below and the checkpoint's agreement to a gate of its own (kMmaCheckpointGate,
+// derived there from its measured counts), and:
 //   widths      a token's outputs are the same, bit for bit, alone, at another row of a tile, and in
 //               calls of 17 to 8,192 tokens (every tile the device picks), and the logits-only
 //               launch writes the router's.
@@ -83,6 +83,16 @@ constexpr double kLogitRel = 6e-6;
 // cut to fp32's 24 bits, losing at most 2^-23 of that largest each, and its result is cut once: at
 // most 4 x (5 + 1) such terms a slice, on a card that truncates as on one that rounds.
 constexpr double kMmaSlice = 24.0 * 0x1p-23;
+// The checkpoint's BF16 logits a route may differ from, per 1,000. The chain: 1 (it measures 18 of
+// 98,304 at Flash-Next's geometry and 16 of 49,152 at Qwen4-35B-A3B's, 0.18 and 0.33 per 1,000). The
+// tensor cores (GitHub #930): their logits sit up to ~25 times farther from fp64 than the chain's
+// (3e-7 against 1.2e-8 of sum|x w|), and differ from the checkpoint's in 111 of 98,304 and 50 of
+// 49,152 on the RTX 5090, 1.13 and 1.02 per 1,000; a logit's bits depend on its token and expert
+// alone, not the tile or the SM count, so every card that runs the route counts the same. Gated at
+// 2, twice the chain's gate and 1.8 times the larger count: room for another order of the k slices
+// within the route's bound, not for a route that drifts toward twice the checkpoint's disagreement.
+constexpr int kChainCheckpointGate = 1;
+constexpr int kMmaCheckpointGate = 2;
 
 // Which entry point a call takes: the decode rounds' (ignis_moe_router, the FP32 chain) or a prompt
 // chunk's (ignis_moe_router_prefill, the tensor cores).
@@ -261,11 +271,13 @@ void fp64_and_selection_arms(const std::vector<uint16_t> &x, const std::vector<u
                 weights_equal_torch, weights_compared);
     check(torch_logit_far == 0, "the checkpoint router's bf16 logits are roundings within the fp32 bound of fp64");
     check(torch_set_unexplained == 0, "every set difference with the checkpoint router involves a differing logit");
-    // The two ratios are the FP32 chain's, measured: the tensor-core route prints its own.
-    if (route == Route::Decode) {
-      check(torch_logit_diff * 1000 <= T * E, "bf16 logits equal the checkpoint router's for >= 99.9%");
-      check(weights_equal_torch * 100 >= weights_compared * 99, "bf16 weights equal the checkpoint router's for >= 99%");
-    }
+    // The logits' ratio is each route's own (kChainCheckpointGate, kMmaCheckpointGate); the weights
+    // equal the checkpoint's on both (1,920 of 1,920 and 1,536 of 1,536 measured).
+    const int gate = route == Route::Decode ? kChainCheckpointGate : kMmaCheckpointGate;
+    check(torch_logit_diff * 1000 <= gate * T * E,
+          std::string(route_name(route)) + ": bf16 logits equal the checkpoint router's for >= " +
+              (gate == 1 ? "99.9%" : "99.8%"));
+    check(weights_equal_torch * 100 >= weights_compared * 99, "bf16 weights equal the checkpoint router's for >= 99%");
   }
 }
 
