@@ -99,31 +99,25 @@ uint32_t moe_decode_route() {
 // the integer route (W8A8), which moves their prompt's bits within the quality rule; Flash-Next
 // the F16 route, its bits until it has passed its own quality checks again; an NVFP4 file's
 // experts have their own prompt entry, which reads no route (F16 stands there).
-// IGNIS_MOE_PREFILL=f16|w8a8 names one for either model, for a measurement, read once per process;
-// any other value refuses the load (moe_prefill_switch_error).
-int moe_prefill_named() {
-  static const int named = [] {
-    const char *env = std::getenv("IGNIS_MOE_PREFILL");
-    const std::string v = env != nullptr ? env : "";
-    return v.empty() ? -1 : v == "f16" ? IGNIS_MOE_PREFILL_F16 : v == "w8a8" ? IGNIS_MOE_PREFILL_W8A8 : -2;
-  }();
-  return named;
-}
-
-// The reason a load refuses IGNIS_MOE_PREFILL, or empty.
-std::string moe_prefill_switch_error() {
-  if (moe_prefill_named() != -2) return {};
-  return std::string("IGNIS_MOE_PREFILL=") + std::getenv("IGNIS_MOE_PREFILL") + " is neither f16 nor w8a8";
-}
+// The measurement switch IGNIS_MOE_PREFILL, read at each load (process_environment.h), names one:
+// `f16` on either model; `w8a8` on Qwen4-35B-A3B's trellis experts alone, the integer route being
+// theirs, so Flash-Next's load refuses it by name (an NVFP4 file's experts run their own entry
+// whatever it names). Throws std::invalid_argument, naming the variable, on that and on any other value.
+enum class MoePrefill { Unset, F16, W8a8 };
 
 uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format) {
+  const MoePrefill named =
+      ignis::named_switch("IGNIS_MOE_PREFILL", MoePrefill::Unset, {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}});
   if (expert_format != IGNIS_MOE_FORMAT_TRELLIS) return IGNIS_MOE_PREFILL_F16;
-  const int named = moe_prefill_named();
-  if (named >= 0) return static_cast<uint32_t>(named);
   const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
   const bool is_qwen4 = moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
                         moe.intermediate == qwen4.intermediate;
-  return is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
+  if (named == MoePrefill::W8a8 && !is_qwen4) {
+    throw std::invalid_argument("IGNIS_MOE_PREFILL=w8a8 names the integer prefill route, which Qwen4-35B-A3B's trellis "
+                                "experts alone take; this load's are Qwen3.8-Flash-Next's: unset it, or name f16");
+  }
+  if (named == MoePrefill::F16) return IGNIS_MOE_PREFILL_F16;
+  return named == MoePrefill::W8a8 || is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
 }
 
 // The rows of a span-logits block (the measurement readout): the head over this many rows at a
@@ -1168,11 +1162,12 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       return nullptr;
     }
   }
-  if (std::string refused = moe_prefill_switch_error(); !refused.empty()) {
-    *error = std::move(refused);
+  try {
+    fn->moe_prefill_route = moe_prefill_route(fn->g.moe(), fn->expert_format);
+  } catch (const std::invalid_argument &e) {
+    *error = e.what();
     return nullptr;
   }
-  fn->moe_prefill_route = moe_prefill_route(fn->g.moe(), fn->expert_format);
   // GitHub #939: an NVFP4 load reads its prompt rows' switches; a load whose routed experts are
   // trellis runs neither, so it never reads them.
   if (fn->expert_format == IGNIS_MOE_FORMAT_NVFP4) {
@@ -1313,9 +1308,15 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->prompt_fp8 = prompt_route_is_fp8(options->prefill_dense_activations, compute_major);
     // GitHub #942: INT8 named, or auto below compute capability 12 (prompt_route_is_int8).
     fn->prompt_int8 = prompt_route_is_int8(options->prefill_dense_activations, compute_major);
-    // The shared expert joins the matrices unless the measurement switch holds it at BF16.
-    const char *shared_env = std::getenv("IGNIS_PREFILL_SHARED_FP8");
-    const bool shared_on = !(shared_env != nullptr && shared_env[0] == '0');
+    // The shared expert joins the matrices unless the measurement switch IGNIS_PREFILL_SHARED_FP8, read
+    // at each such load (process_environment.h), holds it at BF16: `0`; unset or `1`, it joins them.
+    bool shared_on = true;
+    try {
+      shared_on = ignis::named_switch("IGNIS_PREFILL_SHARED_FP8", true, {{"0", false}, {"1", true}});
+    } catch (const std::invalid_argument &e) {
+      *error = e.what();
+      return nullptr;
+    }
     fn->shared_fp8 = fn->prompt_fp8 && shared_on;
     fn->shared_int8 = fn->prompt_int8 && shared_on;
   }

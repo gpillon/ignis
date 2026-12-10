@@ -393,10 +393,11 @@ the other. They are no configuration fields: `GET /v1/config` and
   each trellis weight and each rotated input rounded to 8 bits (`w8a8`, the
   value when unset on Qwen4-35B-A3B's trellis file, from 0.12.0), or the f16
   kernels of earlier releases (`f16`, the value when unset on Flash-Next): the
-  comparison a speed or quality measurement of the two needs. The MTP head's
-  own expert layer takes `f16`, and the NVFP4 file's experts their own prompt
-  kernels, whatever the variable says. Any other value refuses the load,
-  naming the variable. The integer route is held to its own fp64 bound, and to
+  comparison a speed or quality measurement of the two needs. `w8a8` is
+  Qwen4-35B-A3B's alone: a Flash-Next load refuses it, naming the variable.
+  The MTP head's own expert layer takes `f16`, and the NVFP4 file's experts
+  their own prompt kernels, whatever the variable says. Any other value
+  refuses the load, naming the variable. The integer route is held to its own fp64 bound, and to
   the same bits wherever a prompt is cut into chunks, by
   `ignis_kernel_moe_experts_test` at both models' sizes.
 - `IGNIS_ROUTER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
@@ -468,8 +469,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   elsewhere the load is refused, naming the variable); `int8` takes INT8
   without it, on every card, on the INT8 copies of the mixes' weights the
   load makes (0.34 GB on the VRAM plan's `trellis_dense` line). Every wave of a chunk past
-  8 rows takes the format and a row's bytes are the same in any wave, so a
-  prompt's cuts move its bits no more than under BF16
+  8 rows takes the format, its last one of 1 to 8 rows too, and a row's bytes
+  are the same in any wave, so a prompt's cuts move its bits no more than
+  under BF16
   (`ignis_kernel_flash_next_hc_prompt8_test`); the mix before the output
   head keeps BF16. A Qwen4-35B-A3B or Flash-Next load reads it at each load,
   and any other value refuses that load, naming the variable; Flash-Next

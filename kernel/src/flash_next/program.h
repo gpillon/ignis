@@ -78,11 +78,10 @@ bool indexer_mma_switch();
 
 // GitHub #943: the measurement switch IGNIS_PREFILL_HC_ACTIVATIONS, read at each load of
 // Qwen4-35B-A3B (process_environment.h): unset, the hyper-connection mixes' prompt products take the
-// 8-bit dense route's activations (FP8 where prefill_dense_activations and its format run FP8, BF16
-// otherwise, the INT8 route among them until the load makes the mixes' INT8 copies);
-// `bf16`, BF16 whatever the option; `fp8`, FP8 whatever it (hc_prompt8.h), so each piece is measured
-// alone; `int8`, refused until the load holds the mixes' INT8 copies. Throws std::invalid_argument,
-// naming the variable, on any other value.
+// 8-bit dense route's activations (FP8 where prefill_dense_activations and its format run FP8, INT8
+// where they run INT8, on the INT8 copies of the mixes the load makes, BF16 otherwise);
+// `bf16`, BF16 whatever the option; `fp8` or `int8`, that format whatever it (hc_prompt8.h), so each
+// piece is measured alone. Throws std::invalid_argument, naming the variable, on any other value.
 enum class HcActivations { Follow, Bf16, Fp8, Int8 };
 HcActivations hc_activations_switch();
 

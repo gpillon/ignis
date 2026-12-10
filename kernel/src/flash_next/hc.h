@@ -22,10 +22,12 @@ namespace ignis::flash_next {
 // `inj` (fp32 [rows][streams], the BF16-rounded injection weights) unless
 // w.block_inject is null (the final mixer) or `inj` is null. With `launch_rows` (GitHub #838, heads.h's
 // verify_launch_rows) in waves of at most that many rows, each the decode route's where it takes them.
-// With `eight_bit` (GitHub #943, a prompt chunk's Batch::hc_eight_bit), every wave past the decode
-// route's rows takes its two products on 8-bit activations in that format where hc_prompt8.h's
-// kernels take it (Qwen4-35B-A3B's geometry, FP8 projections, for INT8 the weights' INT8 copies, a
-// device fn_hc_prepare_eight_bit found ready); moves bits. Off: the routes before it, bit for bit.
+// With `eight_bit` (GitHub #943, a prompt chunk's Batch::hc_eight_bit), a call past the decode route's
+// rows (and no `launch_rows`) takes its two products on 8-bit activations in that format on every
+// wave, its last one of 1..8 rows too, where hc_prompt8.h's kernels take it (Qwen4-35B-A3B's
+// geometry, FP8 projections, for INT8 the weights' INT8 copies, a device fn_hc_prepare_eight_bit
+// found ready); moves bits, a row's the same in any such call. A call of 8 rows or fewer keeps the
+// routes before it, as the dense products' FP8 activations do. Off: the routes before it, bit for bit.
 int32_t fn_hc_mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
                   float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
                   PromptEightBit eight_bit = PromptEightBit::Off);

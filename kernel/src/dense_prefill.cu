@@ -41,6 +41,7 @@
 //                                       load: its amax, then its W8 codes into the blocked copy;
 //   dense_rowscale_a8_kernel            one CTA per token, two passes over the row (the second
 //                                       from L1): its amax, then its INT8 codes, no rotation;
+//                                       both by int8_quant.cuh's rules (W8, A8);
 //   dense_rowscale_gemm_kernel<BM, NST> dense_prefill_gemm_kernel's tile and main loop, with an
 //                                       epilogue of per-token and per-row scales, BF16 or fp32.
 // None of them has a tensor-core form but the s8 x s8 -> s32 MMA (the full-rate rule of spec
@@ -48,6 +49,7 @@
 
 #include "dense_prefill_internal.cuh"
 
+#include "int8_quant.cuh"
 #include "moe_common.cuh"
 #include "trellis_decode.cuh"
 #include "trellis_linear_internal.cuh"
@@ -181,7 +183,7 @@ __device__ __forceinline__ uint32_t quantize4(const float (&v)[4], float to_q, i
   int q[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    q[i] = max(-127, min(127, __float2int_rn(v[i] * to_q)));
+    q[i] = ignis_int8::code(v[i], to_q);
     sum += q[i];
   }
   return (q[0] & 0xFF) | ((q[1] & 0xFF) << 8) | ((q[2] & 0xFF) << 16) | (static_cast<uint32_t>(q[3] & 0xFF) << 24);
@@ -707,11 +709,9 @@ __global__ void __launch_bounds__(kConvertThreads) dense_rowscale_convert_kernel
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < kConvertThreads / 32; ++i) amax = fmaxf(amax, s_max[i]);
-  const bool live = !nan && amax > 0.0f;
-  const float to_q = live ? __fdiv_rn(127.0f, amax) : 0.0f;
-  if (threadIdx.x == 0) {
-    w_scale[n] = live ? __fmul_rn(__fdiv_rn(amax, 127.0f), __bfloat162float(scales[r])) : nan ? __int_as_float(0x7FC00000) : 0.0f;
-  }
+  const ignis_int8::WeightRow wr = ignis_int8::weight_row(amax, nan, __bfloat162float(scales[r]));
+  const float to_q = wr.inverse;
+  if (threadIdx.x == 0) w_scale[n] = wr.w_scale;
   int8_t *col = w + static_cast<size_t>(n >> 7) * (in / kBlockK) * kBlockBytes + (n & 127) * kBlockK;
   for (int k = 4 * static_cast<int>(threadIdx.x); k < in; k += 4 * kConvertThreads) {
     const uint32_t q = *reinterpret_cast<const uint32_t *>(row + k);
@@ -740,7 +740,7 @@ __global__ void __launch_bounds__(kThreads) dense_rowscale_a8_kernel(const __nv_
     float v[4];
     ignis_tl::load_bf16x4(row + blk * 128 + 4 * lane, v);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) bad = bad || !(fabsf(v[i]) <= 3.402823466e38f);
+    for (int i = 0; i < 4; ++i) bad = bad || !ignis_int8::finite(v[i]);
     mx = fmaxf(mx, max4(v));
   }
   mx = ignis_moe::warp_max(mx);
@@ -749,9 +749,9 @@ __global__ void __launch_bounds__(kThreads) dense_rowscale_a8_kernel(const __nv_
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < kWarps; ++i) amax = fmaxf(amax, s_max[i]);
-  const bool live = !bad && amax > 0.0f;
-  const float to_q = live ? __fdiv_rn(127.0f, amax) : 0.0f;
-  if (threadIdx.x == 0) scale[t] = live ? __fdiv_rn(amax, 127.0f) : bad ? __int_as_float(0x7FC00000) : 0.0f;
+  const ignis_int8::Scale rs = ignis_int8::row_scale(amax, !bad);
+  const float to_q = rs.inverse;
+  if (threadIdx.x == 0) scale[t] = rs.scale;
   for (int blk = warp; blk < nb; blk += kWarps) {
     float v[4];
     ignis_tl::load_bf16x4(row + blk * 128 + 4 * lane, v);

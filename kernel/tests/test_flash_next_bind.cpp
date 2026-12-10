@@ -514,6 +514,23 @@ int main() {
     const std::string wide = plan(&lanes);
     check(wide.find("decode_lanes 9") != std::string::npos,
           "nine decode lanes are refused by name: got \"" + wide + "\"");
+    // GitHub #940, the review of #937: the measurement switch IGNIS_MOE_PREFILL, read at each load
+    // (process_environment.h): `w8a8` names the integer route, which Qwen4-35B-A3B's trellis experts
+    // alone take, so Flash-Next's load refuses it by name; `f16`, its own route, plans; a value the
+    // switch does not know is refused by name.
+    set_environment("IGNIS_MOE_PREFILL", "w8a8");
+    const std::string fn_w8a8 = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", "f16");
+    const std::string fn_f16 = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", "int8");
+    const std::string fn_unknown = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", nullptr);
+    check(fn_w8a8.find("IGNIS_MOE_PREFILL=w8a8") != std::string::npos &&
+              fn_w8a8.find("Qwen4-35B-A3B") != std::string::npos,
+          "IGNIS_MOE_PREFILL=w8a8 refuses Flash-Next's plan by name: got \"" + fn_w8a8 + "\"");
+    check(fn_f16 == "(planned)", "Flash-Next plans under IGNIS_MOE_PREFILL=f16: got \"" + fn_f16 + "\"");
+    check(fn_unknown.find("IGNIS_MOE_PREFILL") != std::string::npos && fn_unknown.find("int8") != std::string::npos,
+          "an IGNIS_MOE_PREFILL the switch does not know refuses Flash-Next's plan by name: got \"" + fn_unknown + "\"");
     // GitHub #846: a slot table in an expert format whose kernel entries this build does not have
     // is refused at load by name, before any launch: the routed experts' and the MTP head's. NVFP4's
     // (GitHub #847) are Qwen4-35B-A3B's routed experts' only.
@@ -778,6 +795,23 @@ int main() {
           const std::string trellis = with(bad_scales, bad_kernel, IGNIS_MOE_FORMAT_TRELLIS);
           check(trellis == "(planned)", std::string("a trellis load plans whatever ") + name + " says: got \"" + trellis + "\"");
         }
+        // GitHub #940: an NVFP4 file's experts have their own prompt entry, which reads no route, so its
+        // load plans under IGNIS_MOE_PREFILL=w8a8 as under f16; a trellis load plans both, w8a8 its default.
+        for (const char *route : {"w8a8", "f16"}) {
+          set_environment("IGNIS_MOE_PREFILL", route);
+          const std::string nvfp4 = with("static", nullptr, IGNIS_MOE_FORMAT_NVFP4);
+          const std::string trellis = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+          set_environment("IGNIS_MOE_PREFILL", nullptr);
+          check(nvfp4 == "(planned)" && trellis == "(planned)",
+                std::string("Qwen4-35B-A3B's NVFP4 and trellis loads plan under IGNIS_MOE_PREFILL=") + route + ": got \"" +
+                    nvfp4 + "\", \"" + trellis + "\"");
+        }
+        set_environment("IGNIS_MOE_PREFILL", "W8A8");
+        const std::string unknown_route = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        set_environment("IGNIS_MOE_PREFILL", nullptr);
+        check(unknown_route.find("IGNIS_MOE_PREFILL") != std::string::npos,
+              "an IGNIS_MOE_PREFILL the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" + unknown_route +
+                  "\"");
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
@@ -899,6 +933,32 @@ int main() {
       check(hc_fp8.workspace_bytes == bf16.workspace_bytes && hc_fp8.activation_bytes == bf16.activation_bytes &&
                 hc_bf16.workspace_bytes == fp8.workspace_bytes && hc_bf16.activation_bytes == fp8.activation_bytes,
             "the hyper-connections' 8-bit products move no line of the plan");
+      // GitHub #941, the review of #937: so is IGNIS_PREFILL_SHARED_FP8, read where the dense prompt
+      // products take 8-bit activations: `0` holds the shared expert at BF16 (its workspace leaves the
+      // plan), `1` is what the switch unset does; a value it does not know refuses the plan by name; a
+      // load on BF16 activations, which runs no such route, plans whatever it says.
+      set_environment("IGNIS_PREFILL_SHARED_FP8", "0");
+      ignis_model_reservations shared_off{}, shared_on{};
+      const std::string shared_0 = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &shared_off);
+      set_environment("IGNIS_PREFILL_SHARED_FP8", "1");
+      const std::string shared_1 = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &shared_on);
+      set_environment("IGNIS_PREFILL_SHARED_FP8", "off");
+      const std::string unknown_shared = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &odd);
+      const std::string bf16_shared = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      set_environment("IGNIS_PREFILL_SHARED_FP8", nullptr);
+      check(shared_0 == "(planned)" && shared_off.activation_bytes == bf16.activation_bytes &&
+                shared_off.workspace_bytes == fp8.workspace_bytes,
+            "IGNIS_PREFILL_SHARED_FP8=0 plans FP8 prompt activations without the shared expert's workspace: \"" +
+                shared_0 + "\"");
+      check(shared_1 == "(planned)" && shared_on.activation_bytes == fp8.activation_bytes &&
+                shared_on.workspace_bytes == fp8.workspace_bytes,
+            "IGNIS_PREFILL_SHARED_FP8=1 plans what the switch unset does: \"" + shared_1 + "\"");
+      check(unknown_shared.find("IGNIS_PREFILL_SHARED_FP8") != std::string::npos &&
+                unknown_shared.find("off") != std::string::npos,
+            "an IGNIS_PREFILL_SHARED_FP8 the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_shared + "\"");
+      check(bf16_shared == "(planned)",
+            "BF16 prompt activations plan whatever IGNIS_PREFILL_SHARED_FP8 says: got \"" + bf16_shared + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

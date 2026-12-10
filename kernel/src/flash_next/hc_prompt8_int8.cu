@@ -25,7 +25,7 @@ __device__ __forceinline__ float e4m3_value(uint8_t code) {
 }
 
 // One output row of an FP8 row-scale payload: its E4M3 values' amax, then its int8 codes and its
-// fp32 scale (hc_prompt8.h's int8_weights; #942's W8 rule).
+// fp32 scale (hc_prompt8.h's int8_weights; #942's W8 rule, int8_quant.cuh).
 __global__ void __launch_bounds__(kConvertThreads) hc8_int8_weights_kernel(const uint8_t *__restrict__ codes,
                                                                             const __nv_bfloat16 *__restrict__ scales,
                                                                             int cols, int8_t *__restrict__ q,
@@ -47,15 +47,10 @@ __global__ void __launch_bounds__(kConvertThreads) hc8_int8_weights_kernel(const
   float amax = 0.0F;
 #pragma unroll
   for (int i = 0; i < kConvertThreads / 32; ++i) amax = fmaxf(amax, s_max[i]);
-  const bool live = !nan && amax > 0.0F;
-  const float to_q = live ? __fdiv_rn(127.0F, amax) : 0.0F;
-  if (threadIdx.x == 0) {
-    w_scale[r] = live ? __fmul_rn(__fdiv_rn(amax, 127.0F), __bfloat162float(scales[r]))
-                      : nan ? __int_as_float(0x7FC00000) : 0.0F;
-  }
+  const ignis_int8::WeightRow wr = ignis_int8::weight_row(amax, nan, __bfloat162float(scales[r]));
+  if (threadIdx.x == 0) w_scale[r] = wr.w_scale;
   for (int k = threadIdx.x; k < cols; k += kConvertThreads) {
-    q[static_cast<size_t>(r) * cols + k] =
-        static_cast<int8_t>(max(-127, min(127, __float2int_rn(e4m3_value(row[k]) * to_q))));
+    q[static_cast<size_t>(r) * cols + k] = static_cast<int8_t>(ignis_int8::code(e4m3_value(row[k]), wr.inverse));
   }
 }
 

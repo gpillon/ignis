@@ -9,8 +9,9 @@
 //               scale) against an fp64 product of the dequantized operands, within the bound of its
 //               chain (hc_prompt8.h: eight sub-segments, each a k32 walk of the mechanics bound of
 //               kernel/tests/test_image_gemm.cu for FP8, exact for INT8, then fp32 scaling and sums),
-//               FP8 and INT8, at 9, 16, 512, 700 and 1,024 rows (a 16-token chunk, a 512-token one, a
-//               wave of the 2,048- and 8,192-token chunks); outputs poisoned first.
+//               FP8 and INT8, at 1 to 8, 9, 16, 512, 700 and 1,024 rows (a call's tail wave, a 16-token
+//               chunk, a 512-token one, a wave of the 2,048- and 8,192-token chunks); outputs poisoned
+//               first.
 //   up          the up product (raw) of BF16 act, quantized per token inside the kernel, against an fp64
 //               product of the activations quantized on the host by the rule (FP8: amax / 448, E4M3 RNE
 //               saturated; INT8: amax / 127, clamp(rn)), within its chain's bound, the same rows.
@@ -18,14 +19,17 @@
 //               the raw products put through hc.cu's expressions on the device (hc_down_activation,
 //               hc_reduce, inject_weight restated here), bit for bit.
 //   geometry    a down call split over 1, 2, 4 and 8 CTAs a tile and an up call of 1, 2, 4 and 8 weight
-//               tiles a CTA write the same bytes; a row's bytes are the same in calls of 9, 127, 129,
-//               511 and 1,024 rows (a prompt's cuts move no bits).
+//               tiles a CTA write the same bytes; a row's bytes are the same in calls of 1 to 9, 127,
+//               129, 511 and 1,024 rows (a prompt's cuts move no bits).
 //   mix         fn_hc_mix with each format at 16, 512, 2,048 and 8,192 rows against the BF16 module in
 //               fp64 with the activations quantized by the rule, within 2^-5 of the stream terms (the
 //               BF16 route's own check is 2^-6: a norm output one BF16 ulp off the fp64 one may move a
-//               code); a 2,048-row call and the same rows cut into 9, 503 and 1,536 rows give the same
-//               bytes; fn_hc_mix_after with a pending inject gives fn_hc_flush then fn_hc_mix's bytes; a
-//               captured call replays its eager bytes; Off is the route before it, bit for bit.
+//               code); a 2,048-row call and the same rows cut into 9, 503 and 1,536 rows, or into 1,029
+//               and 1,019, give the same bytes, and a call of 1,024 + 1..8 rows its first rows' bytes,
+//               the tail wave's among them (the route is decided per call, as the dense products' is);
+//               fn_hc_mix_after with a pending inject gives fn_hc_flush then fn_hc_mix's bytes, at 2,048
+//               and 1,029 rows; a captured call replays its eager bytes; Off is the route before it, bit
+//               for bit, and so is an 8-bit call of 1 to 8 rows (the decode route).
 //   price       the 8-bit products' error against the BF16 activations' (reported only).
 //
 // sm_120a for FP8 (its image is the sm_120a set's). GPU test (ADR 0006): no SKIP_RETURN_CODE, a
@@ -614,8 +618,9 @@ void geometry_case(const Weights &w, PromptEightBit f) {
           label + "up of " + std::to_string(tiles) + " weight tiles a CTA writes the same bytes");
   }
 
-  // Cuts: the first rows of a narrower call are the wide call's.
-  for (int cut : {9, 127, 129, 511}) {
+  // Cuts: the first rows of a narrower call are the wide call's, a call's tail wave of 1..8 rows among
+  // them.
+  for (int cut : {1, 2, 3, 4, 5, 6, 7, 8, 9, 127, 129, 511}) {
     DownInput part = din;
     part.codes.resize(static_cast<std::size_t>(cut) * kWidth);
     part.scales.resize(static_cast<std::size_t>(cut) * kStreams);
@@ -790,7 +795,31 @@ void mix_route_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scr
   check(cut_x == whole.x && std::memcmp(cut_inj.data(), whole.inj.data(), cut_inj.size() * 4) == 0,
         label + "2,048 rows cut into 9, 503 and 1,536 give the uncut call's bytes");
 
-  // A pending inject: folded into each wave's norm against applied on its own first.
+  // The review of #937: the route is decided per call, as the dense products' is. A call of 1,024 + r
+  // rows runs a full wave and a tail wave of r rows, which takes the 8-bit products too, so its rows
+  // are the bytes the same rows have inside the full waves of the 2,048-row call: a prompt read after
+  // a reused prefix against the cold read of it.
+  for (int tail = 1; tail <= 8; ++tail) {
+    const MixOut o = run_mix(dw, f, d_hidden, 1024 + tail, scratch);
+    check(std::equal(o.x.begin(), o.x.end(), whole.x.begin()) &&
+              std::memcmp(o.inj.data(), whole.inj.data(), o.inj.size() * 4) == 0,
+          label + "a call of 1,024 + " + std::to_string(tail) +
+              " rows gives the 2,048-row call's bytes, its tail wave's rows among them");
+  }
+  {
+    const MixOut a = run_mix(dw, f, d_hidden, 1029, scratch);
+    const MixOut b = run_mix(dw, f, static_cast<const uint16_t *>(d_hidden) + static_cast<std::size_t>(1029) * kWidth,
+                             rows - 1029, scratch);
+    std::vector<uint16_t> x = a.x;
+    x.insert(x.end(), b.x.begin(), b.x.end());
+    std::vector<float> inj = a.inj;
+    inj.insert(inj.end(), b.inj.begin(), b.inj.end());
+    check(x == whole.x && std::memcmp(inj.data(), whole.inj.data(), inj.size() * 4) == 0,
+          label + "2,048 rows cut into 1,029 (1,024 + 5) and 1,019 give the uncut call's bytes");
+  }
+
+  // A pending inject: folded into each wave's norm against applied on its own first; at 1,029 rows the
+  // tail wave's 5 rows take it inside their own norm too.
   const auto y = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0, 0x1E7U);
   std::vector<float> pinj(static_cast<std::size_t>(rows) * kStreams);
   uint32_t seed = 0x99U;
@@ -799,8 +828,6 @@ void mix_route_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scr
   auto *d_pinj = upload(pinj);
   void *d_h1 = device_bytes(hidden.size() * 2);
   void *d_h2 = device_bytes(hidden.size() * 2);
-  cuda_ok(cudaMemcpy(d_h1, d_hidden, hidden.size() * 2, cudaMemcpyDeviceToDevice), "copy");
-  cuda_ok(cudaMemcpy(d_h2, d_hidden, hidden.size() * 2, cudaMemcpyDeviceToDevice), "copy");
   void *d_x1 = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
   void *d_x2 = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
   float *d_i1 = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
@@ -808,16 +835,23 @@ void mix_route_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scr
   fn::PendingInject pending;
   pending.y = d_y;
   pending.inj = d_pinj;
-  check(fn::fn_hc_mix_after(geometry(), dw, pending, d_h1, rows, d_x1, d_i1, scratch, nullptr, 0, f) == 0,
-        label + "fn_hc_mix_after runs: " + fn::fn_last_error());
-  check(fn::fn_hc_flush(geometry(), pending, d_h2, rows, nullptr) == 0 &&
-            fn::fn_hc_mix(geometry(), dw, d_h2, rows, d_x2, d_i2, scratch, nullptr, 0, f) == 0,
-        label + "fn_hc_flush and fn_hc_mix run: " + fn::fn_last_error());
-  cuda_ok(cudaDeviceSynchronize(), "after sync");
-  check(download<uint16_t>(d_x1, static_cast<std::size_t>(rows) * kHidden) ==
-                download<uint16_t>(d_x2, static_cast<std::size_t>(rows) * kHidden) &&
-            download<uint16_t>(d_h1, hidden.size()) == download<uint16_t>(d_h2, hidden.size()),
-        label + "a pending inject folded into the norm gives the flush-then-mix bytes");
+  for (int n : {rows, 1029}) {
+    cuda_ok(cudaMemcpy(d_h1, d_hidden, hidden.size() * 2, cudaMemcpyDeviceToDevice), "copy");
+    cuda_ok(cudaMemcpy(d_h2, d_hidden, hidden.size() * 2, cudaMemcpyDeviceToDevice), "copy");
+    check(fn::fn_hc_mix_after(geometry(), dw, pending, d_h1, n, d_x1, d_i1, scratch, nullptr, 0, f) == 0,
+          label + "fn_hc_mix_after runs: " + fn::fn_last_error());
+    check(fn::fn_hc_flush(geometry(), pending, d_h2, n, nullptr) == 0 &&
+              fn::fn_hc_mix(geometry(), dw, d_h2, n, d_x2, d_i2, scratch, nullptr, 0, f) == 0,
+          label + "fn_hc_flush and fn_hc_mix run: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "after sync");
+    check(download<uint16_t>(d_x1, static_cast<std::size_t>(n) * kHidden) ==
+                  download<uint16_t>(d_x2, static_cast<std::size_t>(n) * kHidden) &&
+              download<float>(d_i1, static_cast<std::size_t>(n) * kStreams) ==
+                  download<float>(d_i2, static_cast<std::size_t>(n) * kStreams) &&
+              download<uint16_t>(d_h1, hidden.size()) == download<uint16_t>(d_h2, hidden.size()),
+          label + "a pending inject folded into the norm gives the flush-then-mix bytes at " + std::to_string(n) +
+              " rows");
+  }
 
   // Captured into a graph and replayed: its eager bytes.
   cudaStream_t stream = nullptr;
@@ -839,10 +873,14 @@ void mix_route_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scr
   cudaGraphDestroy(graph);
   cudaStreamDestroy(stream);
 
-  // Off is the route before it; an 8-bit call of 8 rows or fewer is too (the decode route).
-  const MixOut off = run_mix(dw, PromptEightBit::Off, d_hidden, 8, scratch);
-  const MixOut narrow = run_mix(dw, f, d_hidden, 8, scratch);
-  check(off.x == narrow.x, label + "8 rows take the decode route, its bytes the BF16 route's");
+  // Off is the route before it; an 8-bit call of 8 rows or fewer is too (the decode route): the rule
+  // is the call's, whatever wave a call past 8 rows ends on.
+  for (int n = 1; n <= 8; ++n) {
+    const MixOut off = run_mix(dw, PromptEightBit::Off, d_hidden, n, scratch);
+    const MixOut narrow = run_mix(dw, f, d_hidden, n, scratch);
+    check(off.x == narrow.x && std::memcmp(off.inj.data(), narrow.inj.data(), off.inj.size() * 4) == 0,
+          label + "a call of " + std::to_string(n) + " rows takes the decode route, its bytes the BF16 route's");
+  }
   for (void *p : {static_cast<void *>(d_hidden), static_cast<void *>(d_y), static_cast<void *>(d_pinj), d_h1, d_h2, d_x1,
                   d_x2, static_cast<void *>(d_i1), static_cast<void *>(d_i2), d_x, static_cast<void *>(d_inj)}) {
     cudaFree(p);
@@ -895,7 +933,7 @@ int main() {
   weights_case(w);
   std::printf("the products against fp64 bounds\n");
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
-    for (int rows : {9, 16, 512, 700, 1024}) {
+    for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 512, 700, 1024}) {
       down_oracle(w, f, rows);
       up_oracle(w, f, rows);
     }
