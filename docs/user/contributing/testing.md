@@ -376,6 +376,17 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
+- `IGNIS_FN_INDEXER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
+  chunks the QSA indexer's block scores on the CUDA cores back, the
+  comparison a speed measurement of the tensor cores' route needs. Unset, or
+  `1`, a prompt chunk scores its rows against the lane's block keys on BF16
+  tensor cores with fp32 accumulation, on every card; the sums run in another
+  order, so a score may differ in its last bits and a block at a near-tie of
+  the selection may change (`ignis_kernel_flash_next_indexer_test` bounds
+  both against the CUDA cores' route and counts those blocks). Decode and
+  verify rounds score on the CUDA cores either way. A Qwen4-35B-A3B or
+  Flash-Next load reads it at each load; any other value refuses that load,
+  naming the variable. A 27B load never reads it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection

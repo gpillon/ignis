@@ -1203,6 +1203,12 @@ add_executable(ignis_kernel_flash_next_score_bench bench_flash_next_score.cu)
 target_include_directories(ignis_kernel_flash_next_score_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_score_bench PRIVATE ignis_kernel ignis_vendor)
+# The indexer's prompt stage on both score routes over cold reads of 16K, 64K and ~254K tokens
+# (GitHub #931): a tool, NOT a CTest.
+add_executable(ignis_kernel_flash_next_indexer_prompt_bench bench_flash_next_indexer_prompt.cu)
+target_include_directories(ignis_kernel_flash_next_indexer_prompt_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_indexer_prompt_bench PRIVATE ignis_kernel ignis_vendor)
 # The GDN and the QSA attention layer at one model's geometry, timed, with a digest of their bits
 # (GitHub #799): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_layers_bench bench_flash_next_layers.cu)
