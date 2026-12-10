@@ -1021,7 +1021,7 @@ The expert cache's fixed part, the pinned hot set: the calibration-hottest exper
 | Per model | `--qwen38flashnext-vram-expert-lru-bytes`, `--qwen435ba3b-vram-expert-lru-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The expert cache's LRU: the bytes of the cache whose experts move, each with its copy in the expert pool in host RAM. The LRU keeps at least this much, and the fixed part takes the rest, hottest whole experts first; never less than the widest decode step's slots. Not with `pinned_expert_bytes`. Unset, the profile's for the model and the card, else the whole cache is the LRU. A card that holds every expert ignores it.
+The expert cache's LRU: the bytes of the cache whose experts move, each with its copy in the expert pool in host RAM. The LRU keeps at least this much, and the fixed part takes the rest, hottest whole experts first; never less than the widest decode step's slots. With the solo read's loan (a solo width wider than the prefill chunk, on a load that lends its ring) a prompt read at that width while no lane decodes borrows the scratch the width adds from the LRU, for its span alone, and gives it back before any lane decodes: while anything writes the LRU holds these bytes, less what slot sizes round away, and the plan's LRU is them less the loan. Not with `pinned_expert_bytes`. Unset, the profile's for the model and the card, else the whole cache is the LRU. A card that holds every expert ignores it.
 
 ### `vram.expert_rebalance`
 
@@ -1108,7 +1108,7 @@ The floor of a move, 0 to 1: the share of the extent's bytes the recipient class
 | Per model | `--qwen38flashnext-vram-expert-lend`, `--qwen435ba3b-vram-expert-lend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prefill staging ring (two layers of the experts outside the cache's fixed part, read only by a prefill and an image encode; 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. No output changes, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone. A card that holds every expert has no ring and ignores it, as the 27B does.
+The prefill staging ring (two layers of the experts outside the cache's fixed part, read only by a prefill and an image encode; 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. Lending changes no output, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone, and with no lending no solo read's loan runs: on Qwen4-35B-A3B whose experts stream, `auto`'s solo width then stays at the prefill chunk (lending on, `auto` takes 4,096 over a 16 GB card's 2,048-token chunk), and its long prompts read at that width, which may move their bits. A card that holds every expert has no ring and ignores it, as the 27B does.
 
 ### `vram.expert_lend_after_rounds`
 

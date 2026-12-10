@@ -2414,7 +2414,7 @@ pub(crate) fn flash_next_load(
         },
         |ring| {
             ignis_core::model_load::plan_flash_next_item_bound(
-                &plan, &geometry, options.encode_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
+                &plan, &geometry, options.load_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
             )
             .unwrap_or(0)
         },
@@ -2452,11 +2452,12 @@ pub(crate) fn flash_next_load(
     // since the expert cache hands it back first when lent (ADR 0107), so
     // the item bound is the largest item those hold, at most the
     // processor's: the load runs at it, and serves it. It moves no line of
-    // the plan.
+    // the plan. GitHub #934: the scratch is the solo width's, under the solo
+    // read's loan too: an item past the chunk's takes the loan to encode.
     let item_max_tokens = ignis_core::model_load::plan_flash_next_item_bound(
         &plan,
         &geometry,
-        options.encode_shape(),
+        options.load_shape(),
         mtp_plan.as_ref(),
         tower_plan,
         dflash2_load,
@@ -2473,7 +2474,10 @@ pub(crate) fn flash_next_load(
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
     // GitHub #857: the family's floor, unless the operator named one, the
-    // same for both of Qwen4-35B-A3B's files (#864).
+    // same for both of Qwen4-35B-A3B's files (#864). GitHub #934: with the
+    // solo read's loan the cache is its own pools and the loan, which writing
+    // has at every round -- lent at load and when each solo span ends, the
+    // ring's hand-back leaving it -- so the check reads what writing has.
     let floor_bytes = shape.expert_cache_floor_for(family);
     let plan_split = plan_expert_cache(&plan_cache_request(
         &vram,
@@ -2507,9 +2511,6 @@ pub(crate) fn flash_next_load(
         PoolsRefused::Pin(refusal) => FlashNextLoadError::PinnedExperts(refusal),
         split => FlashNextLoadError::Other(split.to_string()),
     })?;
-    // GitHub #934: the solo read's loan rides the lent ring; with no lent
-    // slots the buffers stay at the solo width's own (never in practice).
-    options.solo_loan = ignis_core::flash_next::solo_loan(&options, &cat, load_pools.lend);
     let every_expert_resident = device_only(&options, &cat);
     // A load whose cache holds every expert pins no expert pool: its records
     // go from the file to their slots through a few layer buffers, the

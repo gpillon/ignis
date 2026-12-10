@@ -59,9 +59,12 @@ use ignis_core::kv_format::KvFormat;
 use ignis_core::prefill_attention::PrefillDenseActivations;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
-/// The longest window a set holds (`long8192`), and the room past it a verify
-/// round's columns write.
-const CONTEXT_TOKENS: u32 = 8192 + 64;
+/// The longest window a set holds (`long8192`): the prompt route's context.
+const PROMPT_CONTEXT_TOKENS: u32 = 8192;
+
+/// That, and the room past it a verify round's columns write: the writing
+/// routes' context.
+const CONTEXT_TOKENS: u32 = PROMPT_CONTEXT_TOKENS + 64;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Route {
@@ -127,7 +130,11 @@ fn parse() -> Result<Args, String> {
                 args.expert_cache_gib = value()?.parse().map_err(|e| format!("--expert-cache-gib: {e}"))?
             }
             "--prefill-chunk" => {
-                args.prefill_chunk = value()?.parse().ok().filter(|&tokens: &u32| tokens > 0 && tokens % 128 == 0).ok_or("--prefill-chunk: a nonzero multiple of 128")?
+                let aligned = |&tokens: &u32| tokens > 0 && tokens % ignis_runtime::PREFILL_CHUNK_ALIGNMENT == 0;
+                args.prefill_chunk = value()?.parse().ok().filter(aligned).ok_or(format!(
+                    "--prefill-chunk: a nonzero multiple of {}",
+                    ignis_runtime::PREFILL_CHUNK_ALIGNMENT
+                ))?
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -136,7 +143,18 @@ fn parse() -> Result<Args, String> {
     if args.lanes == 0 {
         return Err("--lanes 0".into());
     }
+    // A chunk wider than the route's context reads no window at its width: the load would refuse it.
+    let context = context_tokens(args.route);
+    if args.prefill_chunk > context {
+        return Err(format!("--prefill-chunk {}: wider than the {:?} route's {context}-token context", args.prefill_chunk, args.route));
+    }
     Ok(args)
+}
+
+/// The context a load of `route` runs at: the longest window, and on a
+/// writing route the room a verify round's columns write past it.
+fn context_tokens(route: Route) -> u32 {
+    if route == Route::Prompt { PROMPT_CONTEXT_TOKENS } else { CONTEXT_TOKENS }
 }
 
 /// The prompt route's view of the engine.
@@ -235,7 +253,7 @@ fn main() {
         _ => None,
     };
     let options = EngineOptions {
-        max_context_tokens: if args.route == Route::Prompt { 8192 } else { CONTEXT_TOKENS },
+        max_context_tokens: context_tokens(args.route),
         prefill_chunk_tokens: args.prefill_chunk,
         kv_format: args.kv,
         decode_lanes: args.lanes,

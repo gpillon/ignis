@@ -172,15 +172,23 @@ struct ignis_residency_desc {
                                              * slots (above); 0 with no host pool */
   struct ignis_residency_rebalance rebalance; /* all 0: the fixed split */
   struct ignis_residency_lend_desc lend;      /* all 0: nothing lent */
-  /* GitHub #934 (ADR 0113): the solo read's loan. Before the staging ring, in one block with it,
-   * the program's buffers at its prefill chunk (`solo_narrow_bytes`, never lent) and the bytes its
-   * buffers at the solo width add (`solo_lent_bytes`), lent to the class pools with the ring: the
-   * lent slots are cut from the block's `solo_narrow_bytes` on, over the loan and then the ring. A
-   * span wider than the chunk carves its buffers over the narrow part and the loan once the
-   * hand-back has run (ignis_residency_take_solo). Both multiples of 256; both 0: no block, the
-   * ring alone. Needs lending; not on a device-only residency. */
+  /* GitHub #934 (ADR 0113): the solo read's loan, the scratch a solo width wider than the prefill
+   * chunk adds. One allocation holds [the program's buffers at its chunk | the loan | the ring]:
+   * `solo_narrow_bytes`, never lent, which the program carves its call scratch, activations and MoE
+   * block in between solo reads (kernel/src/flash_next/program.cu carve_solo); `solo_lent_bytes`,
+   * the loan, which a span wider than the chunk carves them over beside the narrow part; then the
+   * ring. The loan is lent to the class pools as a group of its own, `solo_lent_slots[c]` LRU slots of
+   * class c cut from its start, class after class, as `lend.slots` are cut from the ring's (each
+   * group's bytes fit its own memory): ignis_residency_lend_solo gives them, ignis_residency_take_solo
+   * hands them back as the ring's hand-back does, and the ring's hand-back before every prefill and
+   * encode leaves them lent. So a prompt read at the chunk while lanes write keeps them, and a solo
+   * read takes them for its span alone: the program lends them at load and again when each span wider
+   * than the chunk ends, before any lane is decode-ready. A loan lent first takes a class's room to
+   * fill first. Both byte counts multiples of 256; all 0: no block, the ring alone. Needs lending;
+   * not on a device-only residency. */
   uint64_t solo_narrow_bytes;
   uint64_t solo_lent_bytes;
+  uint32_t solo_lent_slots[IGNIS_RESIDENCY_CLASSES];
 };
 
 #ifdef __cplusplus
@@ -190,8 +198,9 @@ static_assert(sizeof(struct ignis_residency_rebalance) == 56 &&
               "ignis_residency_rebalance drifted from crates/core/src/residency/device.rs RebalanceDesc");
 static_assert(sizeof(struct ignis_residency_lend_desc) == 40 && offsetof(struct ignis_residency_lend_desc, extent_bytes) == 32,
               "ignis_residency_lend_desc drifted from crates/core/src/residency/device.rs LendDesc");
-static_assert(sizeof(struct ignis_residency_desc) == 304 && offsetof(struct ignis_residency_desc, lend) == 248 &&
+static_assert(sizeof(struct ignis_residency_desc) == 336 && offsetof(struct ignis_residency_desc, lend) == 248 &&
                   offsetof(struct ignis_residency_desc, solo_narrow_bytes) == 288 &&
+                  offsetof(struct ignis_residency_desc, solo_lent_slots) == 304 &&
                   offsetof(struct ignis_residency_desc, prefill_lookahead_width) == 112 &&
                   offsetof(struct ignis_residency_desc, top_k) == 116 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_one_row_bytes) == 120 &&
@@ -378,16 +387,17 @@ struct ignis_residency_lending {
 };
 int32_t ignis_residency_read_lending(struct ignis_residency *r, struct ignis_residency_lending *out);
 
-/* Lending (struct ignis_residency_lend_desc): gives each class its lent slots, as above, on `stream`, and
- * returns once it has run. `stream` is the one the steps run on, so the lend follows the last forward
+/* Lending (struct ignis_residency_lend_desc): gives each class the ring's lent slots, as above, on
+ * `stream`, and returns once it has run. `stream` is the one the steps run on, so the lend follows the last forward
  * by construction. Between forwards only (after a forward's last layer, or before the first step),
  * never inside a capture; nothing while lent already. Refused without lending. A lend whose kernel was
  * launched counts as lent even when the wait for it fails: the ring may hold lent slots, so a prefill
  * step stays refused until a hand-back has run. */
 int32_t ignis_residency_lend(struct ignis_residency *r, void *stream);
 
-/* The hand-back: takes every lent slot back, as above, on `stream` (the steps' stream, as for the lend),
- * and returns once it has run, so the ring is free to stage into or for an encode to write. Between
+/* The hand-back: takes the ring's lent slots back, as above, on `stream` (the steps' stream, as for the
+ * lend), and returns once it has run, so the ring is free to stage into or for an encode to write; the
+ * solo read's loan stays lent (GitHub #934). Between
  * forwards only, never inside a capture; before a prefill step and before an encode writes the ring
  * whenever memory is lent: until it has run, both are refused (a prefill step above,
  * ignis_residency_take_ring below). Nothing while nothing is lent, and without lending. A hand-back that
@@ -409,10 +419,18 @@ int32_t ignis_residency_solo_block(const struct ignis_residency *r, void **base,
                                    uint64_t *wide_bytes);
 
 /* GitHub #934: before a program carves its buffers at the solo width over the block's loan (a span
- * wider than its chunk), as ignis_residency_take_ring: joins the last step's prefetch copies into
- * `stream`, and is refused while the loan is lent with the ring (hand it back first,
- * ignis_residency_hand_back): it then joins nothing and the caller must not write the loan. */
+ * wider than its chunk): the loan's lent slots handed back as ignis_residency_hand_back hands back the
+ * ring's (its evictions, its copies, its report), when lent, then the last step's prefetch copies
+ * joined into `stream`, as ignis_residency_take_ring. Between forwards only, never inside a capture.
+ * Refused on a residency with no block; a hand-back that fails leaves the loan lent, and the caller
+ * must not write it. */
 int32_t ignis_residency_take_solo(struct ignis_residency *r, void *stream);
+
+/* GitHub #934: the loan's slots lent to the class pools again, free, as ignis_residency_lend lends the
+ * ring's: at load, and when a span the loan was taken for ends, before any lane is decode-ready.
+ * Nothing while lent already. Refused on a residency with no block. A lend whose kernel was launched
+ * counts as lent even when the wait for it fails. */
+int32_t ignis_residency_lend_solo(struct ignis_residency *r, void *stream);
 
 /* The counters, the slots in use, the LRU slots per class, the extents moved and lending's totals,
  * mirrored in host memory a host reader reads with no CUDA call and no wait. */

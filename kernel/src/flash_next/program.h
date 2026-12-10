@@ -288,9 +288,17 @@ ignis_model_reservations reservations(const FlashNextModel &fn);
 // What a loaded model holds, read off its buffers (ignis_model_stats).
 ignis_model_reservations reserved(const ignis_model &model);
 
-// GitHub #934 (ADR 0113): the buffers that follow the chunk's width, as carve_solo carves them in
-// the residency's solo read's block, in its order.
-std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel &fn);
+// GitHub #934 (ADR 0113): a buffer carve_solo carves in the residency's solo read's block, and its
+// bytes at the width the program is carved at now (prefill_chunk_tokens).
+struct SoloBuffer {
+  std::unique_ptr<ninfer::DeviceBuffer> *buffer;
+  std::size_t bytes;
+};
+
+// The buffers that follow the chunk's width, in carve_solo's order, the one list it carves and the
+// model's destructor lets go of (views into the block, which the residency frees): those the same at
+// every width first; an MTP load's head's two among them.
+std::vector<SoloBuffer> solo_buffers(FlashNextModel &fn);
 
 // GitHub #934 (ADR 0113): the activations, the MoE block and the call scratch carved over the
 // residency's solo read's block at `width` -- the load's prefill chunk (`narrow_tokens`), or its
@@ -298,9 +306,20 @@ std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel
 // `prefill_chunk_tokens` set to it. The lanes' slots and positions and the MTP head's slot table
 // come first, the same bytes at every width, so their addresses and contents stay; the narrow
 // carve's other addresses are the load's too, which captured rounds read. The MoE workspace and its
-// accumulator are made ready on `stream`: a carve at the other width wrote over them. 0, or -1 and
-// *error when the buffers pass the block's bytes for that width.
+// accumulator are zeroed on `stream` (a carve at the other width wrote over them), the device not
+// prepared again. 0, or -1 and *error when the buffers pass the block's bytes for that width.
 int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error);
+
+// GitHub #934 (ADR 0113): the solo read's loan taken for a call that needs the program's buffers at
+// the solo width -- a span wider than the chunk, a media encode past the chunk's scratch: its lent
+// slots handed back from the expert cache (ignis_residency_take_solo) and the buffers carved over it
+// (carve_solo). 0 on a load with no loan, which takes nothing; or -1 and *error.
+int32_t take_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error);
+
+// GitHub #934: the loan given back when that call ends, however it ended, before any lane is
+// decode-ready: the buffers carved at the chunk again, at the addresses the captured rounds read, and
+// the loan lent to the expert cache again (ignis_residency_lend_solo). 0, or -1 and *error.
+int32_t return_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error);
 
 // Allocates every reservation and prepares the device (the MoE ops, the FP8
 // linear). `model` carries the bound FlashNextModel. 0, or -1 and *error.

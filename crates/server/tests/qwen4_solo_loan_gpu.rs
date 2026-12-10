@@ -19,6 +19,9 @@
 //! - **`auto` widens on the loan** (GitHub #935): the solo width unnamed is
 //!   4,096, the widest within the default bound on a short request's wait
 //!   whose plan keeps the loan, the cache the chunk's.
+//! - **The device is prepared at load alone** (GitHub #934's review): with
+//!   `IGNIS_ROUTER_MMA` set to a value the MoE ops' prepare refuses once
+//!   each load is up, the spans carved at the solo width still run.
 //!
 //! Vision is on, as the profile has it: the loads keep its rounds' rope
 //! deltas and an encode's room, which the loan carves beside its buffers.
@@ -136,6 +139,10 @@ fn run(path: &Path, eos: u32, shape: EngineShape, switch: &str, prompts: &[Vec<u
             return None;
         }
     };
+    // A value the MoE ops' prepare refuses, once loaded: the device is prepared at load alone, so a
+    // span carved at another width (the loan's) reads no switch again.
+    // SAFETY: as above; removed before the next load reads it.
+    unsafe { std::env::set_var("IGNIS_ROUTER_MMA", "refused-after-load") };
     let (mut generated, mut widest_solo) = (Vec::new(), Vec::new());
     for prompt in prompts {
         let request = sched.submit(input(prompt.clone()), RequestClass::Interactive).expect("submit");
@@ -155,6 +162,8 @@ fn run(path: &Path, eos: u32, shape: EngineShape, switch: &str, prompts: &[Vec<u
         generated.push(tokens);
         widest_solo.push(widest);
     }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("IGNIS_ROUTER_MMA") };
     Some(Ran { tokens: generated, widest_solo, plan, loan })
 }
 

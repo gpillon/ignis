@@ -198,15 +198,22 @@ while no lane decodes pays for the wider width.
   MTP lanes and vision on), so the expert cache and the staging ring
   together are those a load at the chunk plans, less the residency tables'
   64 bytes a token of the wider width, with the same fixed part. Those bytes
-  sit before the staging ring and are lent to the cache with it, as more LRU
-  slots, from the first decode round on; under `--vram-expert-lru-bytes`
-  the plan's `expert_lru_planned_bytes` is the LRU asked less them, which
-  the lent slots give back while writing.
-- **The solo read.** The hand-back before a prefill gives them back with the
-  ring (the same eviction of each class's least recently used experts), and a
-  prompt read at the solo width carves its buffers there; a read at the chunk
-  leaves them unused. The read itself runs on the cache a load with the
-  scratch planned at load would have, at the same width, with the same bits.
+  sit before the staging ring and are lent to the cache on their own, as more
+  LRU slots, from the load on; under `--vram-expert-lru-bytes` the plan's
+  `expert_lru_planned_bytes` is the LRU asked less them, which the lent slots
+  give back from the load on: while anything writes the LRU holds the bytes
+  asked, less what slot sizes round away (a few slots of a class), and only
+  a solo read takes the loan out of it.
+- **The solo read.** A prompt read at the solo width takes them back for its
+  span alone (the same eviction of each class's least recently used experts
+  as the ring's hand-back) and carves its buffers there; when the span ends
+  they are lent to the cache again, before any lane decodes, whatever
+  `--vram-expert-lend-after-rounds` says. The hand-back before every prefill
+  gives back the ring alone, so a prompt read at the chunk while lanes write
+  keeps them. Each span wider than the chunk takes them once; between the
+  spans of one long read no step fills them, so taking them again evicts and
+  copies nothing. The read itself runs on the cache a load with the scratch
+  planned at load would have, at the same width, with the same bits.
 - **Where it comes from.** All of it from the expert cache's LRU slots, never
   its fixed part, and none from the KV pool's free pages: a page's bytes are
   spread over the pool's planes, in pieces too small for the scratch's
@@ -214,9 +221,12 @@ while no lane decodes pays for the wider width.
   rebalances nothing.
 - **Where it runs.** A load whose solo width is wider than its chunk, whose
   experts stream, and with `--vram-expert-lend on`. Otherwise the scratch is
-  planned at the solo width for the whole load, as before. An image encodes
-  in the scratch at the chunk and the ring, so a vision load's item bound is
-  the one at the chunk. Qwen4-35B-A3B's `auto` solo width widens only on a
+  planned at the solo width for the whole load, as before. An image too
+  large for the scratch at the chunk and the ring takes the loan to encode,
+  as a solo read does, and gives it back when the encode ends, so a vision
+  load's item bound is the one at the solo width, as without the loan; a
+  smaller image encodes at the chunk and leaves it lent. Qwen4-35B-A3B's
+  `auto` solo width widens only on a
   plan that keeps the loan, within the bound on a short request's wait
   ([Qwen4-35B-A3B's `auto`](context-and-speculation.md#qwen4-35b-a3bs-auto)):
   4,096 on a 16 GB card's 2,048-token chunk.
@@ -225,7 +235,8 @@ The load logs `ignis.runtime.solo_loan`: `solo_loan` (`on` or `off`), the
 `prefill_chunk` and the `solo_width`, the program's buffers at the chunk
 (`narrow_bytes`) and the loan (`lent_bytes`), with what of it came from LRU
 slots (`from_lru_bytes`) and from free KV pages (`from_kv_pages_bytes`, 0).
-While lent, `ignis_expert_cache_lent_bytes` counts the loan with the ring.
+While lent, `ignis_expert_cache_lent_bytes` counts the loan with the ring,
+and the lends and hand-backs counters count its lends and takes too.
 Why it is built this way:
 [ADR 0113](../../adr/0113-a-solo-read-borrows-the-scratch-its-width-adds-from-the-expert-caches-lru-and-gives-it-back.md).
 
@@ -244,13 +255,13 @@ profile's LRU bytes ([Host RAM for Qwen4-35B-A3B](host-ram.md#host-ram-for-qwen4
 | `--vram-allow-expert-cache-below-floor` | `IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR` | on (from 0.12.0; off in 0.11) | An expert model's: start with an expert cache below its floor (12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning ([above](#the-kv-pool)); `false` refuses that start. The 27B, which has no expert cache, ignores it. (`make` knob `ALLOW_EXPERT_CACHE_BELOW_FLOOR=0` turns it off.) |
 | `--vram-expert-cache-floor-bytes <b>` | `IGNIS_VRAM_EXPERT_CACHE_FLOOR_BYTES` | the model's: `12G` on Flash-Next, `3584M` (3.5 GiB) on Qwen4-35B-A3B | An expert model's: the expert cache below which an offloaded load starts with a warning, or with `--vram-allow-expert-cache-below-floor false` is refused, naming the bytes missing ([above](#the-kv-pool)). The 27B ignores it. |
 | `--vram-pinned-expert-bytes <b>` | `IGNIS_VRAM_PINNED_EXPERT_BYTES` | `0`; `2G` of Flash-Next's under the `rtx5090` profile | The expert cache's fixed part, the pinned hot set: the calibration-hottest experts held in the cache for the whole load, outside its LRU, with no copy in RAM, up to these bytes: the RAM the experts take shrinks by as much ([Host RAM for Flash-Next](host-ram.md#host-ram-for-flash-next)). `0`, the default, names nothing: `--vram-expert-lru-bytes`, or a profile's, splits the cache if set, else nothing is fixed. Not with `--vram-expert-lru-bytes`. A pin that cannot leave every class the slots of the widest decode step (under MTP a verify round's lanes x (drafts + 1)) is refused, naming the most it can pin. The 27B ignores it. (`make` knob `PINNED_EXPERT_BYTES`.) |
-| `--vram-expert-lru-bytes <b>` | `IGNIS_VRAM_EXPERT_LRU_BYTES` | unset: the profile's (Qwen4-35B-A3B: `4G` under `rtx5090` and `rtx-24gb`, `12G` under `rtx-16gb` and `rtx-12gb`), else the whole cache | The expert cache's LRU: the bytes whose experts move, each with its copy in RAM. The LRU keeps at least these, and the fixed part takes the rest, hottest experts first; never fewer than the widest decode step's slots. Not with `--vram-pinned-expert-bytes`; named, it beats the profile's pinned hot set. The 27B ignores it. |
+| `--vram-expert-lru-bytes <b>` | `IGNIS_VRAM_EXPERT_LRU_BYTES` | unset: the profile's (Qwen4-35B-A3B: `4G` under `rtx5090` and `rtx-24gb`, `12G` under `rtx-16gb` and `rtx-12gb`), else the whole cache | The expert cache's LRU: the bytes whose experts move, each with its copy in RAM. The LRU keeps at least these, and the fixed part takes the rest, hottest experts first; never fewer than the widest decode step's slots. Under [the solo read's loan](#the-solo-reads-loan) a prompt read at a solo width wider than the chunk while no lane decodes borrows the scratch that width adds from the LRU for its span alone: while anything writes the LRU holds these bytes, less what slot sizes round away. Not with `--vram-pinned-expert-bytes`; named, it beats the profile's pinned hot set. The 27B ignores it. |
 | `--vram-expert-rebalance <on\|off>` | `IGNIS_VRAM_EXPERT_REBALANCE` | `on` | Flash-Next only: the expert cache's K-class pools follow the decode traffic ([above](#the-expert-caches-split)). `off` keeps the split made at load for the whole load. A reload applies a change. The 27B ignores it, as it does the four below. |
 | `--vram-expert-rebalance-rounds <n>` | `IGNIS_VRAM_EXPERT_REBALANCE_ROUNDS` | `16` | Flash-Next only: the decode rounds from one rebalancing check to the next, 1 to 1,000,000; a check moves at most one extent. |
 | `--vram-expert-extent-bytes <b>` | `IGNIS_VRAM_EXPERT_EXTENT_BYTES` | `64M` | Flash-Next only: the expert cache's unit of movement, the most an extent holds, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save. It also cuts the staging ring's lent slots into extents (`--vram-expert-lend`), with rebalancing off as well. `32M` to `256M`. |
 | `--vram-expert-rebalance-ratio <x>` | `IGNIS_VRAM_EXPERT_REBALANCE_RATIO` | `3` | Flash-Next only: how many times the donor class's missed bytes the recipient class's must reach for an extent to move, 1 to 1,000. |
 | `--vram-expert-rebalance-min-gain <x>` | `IGNIS_VRAM_EXPERT_REBALANCE_MIN_GAIN` | `0.1` | Flash-Next only: the floor of a move, 0 to 1: the share of the extent's bytes the recipient class's missed experts since the last check must reach for it to move. `0`: one miss against a donor that missed nothing moves an extent. |
-| `--vram-expert-lend <on\|off>` | `IGNIS_VRAM_EXPERT_LEND` | `on` | Flash-Next only: the prefill staging ring is lent to the expert cache while no prefill runs, and handed back before the next prefill or image encode ([above](#the-staging-ring-lent-to-the-expert-cache)); its lent slots are cut into extents of `--vram-expert-extent-bytes`. `off` keeps the ring for prefills. A reload applies a change. The 27B ignores it, as it does the setting below. |
+| `--vram-expert-lend <on\|off>` | `IGNIS_VRAM_EXPERT_LEND` | `on` | Flash-Next only: the prefill staging ring is lent to the expert cache while no prefill runs, and handed back before the next prefill or image encode ([above](#the-staging-ring-lent-to-the-expert-cache)); its lent slots are cut into extents of `--vram-expert-extent-bytes`. `off` keeps the ring for prefills, and with no lending no [solo read's loan](#the-solo-reads-loan) runs: on Qwen4-35B-A3B, whose experts stream on a smaller card, `auto`'s solo width then stays at the prefill chunk (lending on, `auto` takes 4,096 over a 16 GB card's 2,048-token chunk), and its long prompts read at that width, which may move their bits. A reload applies a change. The 27B ignores it, as it does the setting below. |
 | `--vram-expert-lend-after-rounds <n>` | `IGNIS_VRAM_EXPERT_LEND_AFTER_ROUNDS` | `0` | Flash-Next only: the decode rounds with no prefill before the ring is lent, 0 to 1,000,000; `0` lends it at the first round after every prefill. |
 | `--reuse-prompt <on\|off>` | `IGNIS_REUSE_PROMPT` | `on` | `off`: no prompt checkpoint is captured or reused, and no prefix is shared unless `--reuse-retained-device` or `--reuse-retained-host` gives slots for it. |
 | `--reuse-retained-device <n>` | `IGNIS_REUSE_RETAINED_DEVICE` | `0`; `2` for the 27B under the `rtx-24gb` profile, `0` there with `--reuse-prompt off` | Retained slots in VRAM: reserved in the VRAM plan, copied device to device (~0.3 ms), and handed out before any host slot. A card with VRAM to spare can take `--reuse-retained-device 16 --reuse-retained-host 0`. |
