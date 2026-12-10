@@ -47,11 +47,14 @@ impl FlashNextEngine {
     }
 
     /// Opens a walk of `openings.len()` lanes: lane `i`'s text so far,
-    /// `openings[i].0`, prefilled from position 0 on a fresh sequence in one
-    /// chunk, as [`FlashNextEngine::span_logits`] reads a span of one, its
+    /// `openings[i].0`, prefilled from position 0 on a fresh sequence as
+    /// [`FlashNextEngine::span_logits`] reads a span, a chunk of the load at
+    /// a time (GitHub #938: a prompt longer than a chunk), the last chunk's
     /// draw pinned to the text's next token `openings[i].1` by a permitted
     /// set of that one id, and the logits row of its last position -- the
-    /// prefill's, which no round reads -- into `rows`, `[lanes][vocab]`.
+    /// prefill's, which no round reads -- into `rows`, `[lanes][vocab]`. Only
+    /// the last chunk hands out logits; an opening of one chunk is that one
+    /// call.
     #[doc(hidden)]
     pub fn forced_walk(&self, openings: &[(&[u32], u32)], rows: &mut [u16]) -> Result<ForcedWalk<'_>, String> {
         let vocab = self.vocab();
@@ -61,36 +64,46 @@ impl FlashNextEngine {
         if rows.len() != openings.len() * vocab {
             return Err(format!("{} logits for {} rows of {vocab}", rows.len(), openings.len()));
         }
+        let chunk = self.options.prefill_chunk_tokens as usize;
         let mut sequences = Vec::with_capacity(openings.len());
         let mut contexts = Vec::with_capacity(openings.len());
         for (lane, (&(text, next), row)) in openings.iter().zip(rows.chunks_exact_mut(vocab)).enumerate() {
-            if text.is_empty() || text.len() > self.options.prefill_chunk_tokens as usize {
-                return Err(format!("lane {lane}: an opening of {} tokens, one prefill chunk at most", text.len()));
+            if text.is_empty() || text.len() > self.options.max_context_tokens as usize {
+                return Err(format!("lane {lane}: an opening of {} tokens past the load's {} context", text.len(), self.options.max_context_tokens));
             }
             let mut seq = self.pool.alloc(self.options.max_context_tokens)?;
             let mut context = self.table.new_context();
-            let mut ngram = vec![0u8; text.len() * self.table.token_bytes()];
-            self.table.stage(&mut context, text, &mut ngram)?;
-            let ids: Vec<i32> = text.iter().map(|&t| t as i32).collect();
-            let pinned = [next as i32];
-            let mut span = vec![0u16; text.len() * vocab];
-            prefill_flash_next(
-                &self.model,
-                &self.pool,
-                &mut seq,
-                &ids,
-                0,
-                None,
-                false,
-                SamplingParams::greedy(),
-                &pinned,
-                Redirect::NONE,
-                &ngram,
-                None,
-                Some(&mut span),
-                None,
-            )?;
-            row.copy_from_slice(&span[(text.len() - 1) * vocab..]);
+            // Where the last chunk starts, as `span_logits` cuts the text.
+            let last = (text.len() - 1) / chunk * chunk;
+            for (index, piece) in text.chunks(chunk).enumerate() {
+                let start = index * chunk;
+                let mut ngram = vec![0u8; piece.len() * self.table.token_bytes()];
+                self.table.stage(&mut context, piece, &mut ngram)?;
+                let ids: Vec<i32> = piece.iter().map(|&t| t as i32).collect();
+                if start < last {
+                    prefill_flash_next(&self.model, &self.pool, &mut seq, &ids, start as u64, None, false, SamplingParams::greedy(), &[], Redirect::NONE, &ngram, None, None, None)?;
+                    continue;
+                }
+                let pinned = [next as i32];
+                let mut span = vec![0u16; piece.len() * vocab];
+                prefill_flash_next(
+                    &self.model,
+                    &self.pool,
+                    &mut seq,
+                    &ids,
+                    start as u64,
+                    None,
+                    false,
+                    SamplingParams::greedy(),
+                    &pinned,
+                    Redirect::NONE,
+                    &ngram,
+                    None,
+                    Some(&mut span),
+                    None,
+                )?;
+                row.copy_from_slice(&span[(piece.len() - 1) * vocab..]);
+            }
             if seq.pending_token() != Some(next as i32) {
                 return Err(format!("lane {lane}: the opening drew {:?}, not the pinned {next}", seq.pending_token()));
             }

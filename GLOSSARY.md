@@ -2335,6 +2335,13 @@ a change to those rounds is held by the KLD too (GitHub #872,
 `docs/agents/testing/gate.md`). Beside it the prompt route reads every position
 by prefill: there, not the hq-e8-2b prompt route of prefill attention.
 
+**After-prompt route**:
+The way of the gate's KLD against BF16 that reads each window's first half as
+one prompt by prefill and writes its second half through teacher-forced
+decode rounds, scoring the second half's tokens alone: the quality a user
+receives after a long prompt, whose KV the prompt route wrote (GitHub #938,
+`docs/agents/testing/gate.md`).
+
 **GPU profile**:
 The explicit test profile for GPU work: it requires the 5090 free and
 **fails**, never skips, when the GPU is busy or a kernel errors.
