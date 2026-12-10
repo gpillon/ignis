@@ -60,6 +60,10 @@ struct WorkspaceLayout {
   std::size_t prefill_a = 0;        // fp16 [10 T][max(hidden, inter)], kPreparedPrefill only: each
                                     // sorted row's prepared operand, gate/up's then down's
   std::size_t prefill_scale = 0;    // f32 [10 T], kPreparedPrefill only: each sorted row's scale
+  // The W8A8 route keeps gate/up's prepared input (GitHub #940) inside prefill_a: int8
+  // [10 T][hidden] in MMA order first, then per (row, 128-block) its scale, f32 [10 T][hidden / 128];
+  // each row's d-term sum in prefill_scale.
+  std::size_t w8a8_a_scale = 0;
   std::size_t total = 0;
 };
 
@@ -89,6 +93,9 @@ inline WorkspaceLayout workspace_layout(uint32_t decode_tokens, uint32_t max_tok
                 "the W8A8 route's down input, scales and terms fit in prefill_h");
   const std::size_t rows = kPreparedPrefill ? static_cast<std::size_t>(max_tokens) * kTopK : 0;
   l.prefill_a = take(sizeof(uint16_t) * rows * (kHidden > kInter ? kHidden : kInter));
+  l.w8a8_a_scale = l.prefill_a + align256(rows * kHidden);
+  static_assert(kHidden + sizeof(float) * (kHidden / 128) + 256 <= sizeof(uint16_t) * kHidden,
+                "the W8A8 route's gate/up input and its scales fit in a row of prefill_a");
   l.prefill_scale = take(sizeof(float) * rows);
   l.total = off;
   return l;

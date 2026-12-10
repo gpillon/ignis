@@ -841,7 +841,10 @@ int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const in
   // route's reference whatever the workspace names.
   if (!columns && workspace->prefill_route == IGNIS_MOE_PREFILL_W8A8) {
     const PrefillGrouping g{p.x, p.weights, p.slots, p.offset, p.item_count, p.items, p.sorted, ws + l.prefill_h,
-                            reinterpret_cast<float *>(ws + l.w8a8_scale), reinterpret_cast<float *>(ws + l.w8a8_term), p.acc};
+                            reinterpret_cast<float *>(ws + l.w8a8_scale), reinterpret_cast<float *>(ws + l.w8a8_term), p.acc,
+                            ids, tokens * kTopK, kPreparedPrefill ? reinterpret_cast<int8_t *>(ws + l.prefill_a) : nullptr,
+                            kPreparedPrefill ? reinterpret_cast<float *>(ws + l.w8a8_a_scale) : nullptr,
+                            kPreparedPrefill ? reinterpret_cast<float *>(ws + l.prefill_scale) : nullptr};
     return prefill_w8a8(g, items, s);
   }
 #if IGNIS_MOE_SET_PREPARED_PREFILL
