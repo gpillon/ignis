@@ -22,10 +22,11 @@
 //   projections on a device that holds them (hc_prefill.h), the two products
 //   in launches of their own with the activation and the reduce in their
 //   epilogues, the same bits, and, after a sublayer, its pending inject inside
-//   each wave's norm (hc_norm_inject); since GitHub #943, on a prompt chunk's call that names an
-//   8-bit format (Batch::hc_eight_bit), every wave past the decode route's rows at Qwen4-35B-A3B's
-//   geometry takes the products on 8-bit activations (hc_prompt8.h), its norm writing each
-//   stream-row's codes and scale beside its BF16 values: moves bits, the same in any wave.
+//   each wave's norm (hc_norm_inject); since GitHub #943, on a prompt chunk's call past the decode
+//   route's rows that names an 8-bit format (Batch::hc_eight_bit), every wave of the call, its last
+//   one of 1..8 rows too, at Qwen4-35B-A3B's geometry takes the products on 8-bit activations
+//   (hc_prompt8.h), its norm writing each stream-row's codes and scale beside its BF16 values: moves
+//   bits, the same in any wave; a call of 8 rows or fewer keeps the routes above.
 // Both routes round to BF16 at the module's points (hc.h); they differ only in
 // fp32 summation order. Partials are combined in a fixed order: no atomics,
 // every replay agrees.
@@ -1338,17 +1339,16 @@ bool prefill_products(const Geometry &g, const HcWeights &w, int32_t rows) {
          hc_prefill::here();
 }
 
-// GitHub #943: a wave of `rows` rows runs its products on 8-bit activations (hc_prompt8.h) where its
-// call names a format (a prompt chunk's, Batch::hc_eight_bit) past the decode route's rows: at a
-// geometry the kernels take (four streams, rank 256: Qwen4-35B-A3B's), the codes and the down
-// product's partials fitting where the BF16 route's `up` rows sit, FP8 row-scale projections (and
-// for INT8 their INT8 copies), on a device whose image of the format fn_hc_prepare_eight_bit found.
-// Every such wave of the call, whatever its rows: a row's bytes are its own in any wave past the
-// decode route's, so a prompt's cuts move no bits there.
+// GitHub #943: a wave of `rows` rows of a call that takes the 8-bit products (eight_bit_call) runs them
+// on 8-bit activations in `format` (hc_prompt8.h): at a geometry the kernels take (four streams, rank
+// 256: Qwen4-35B-A3B's), the codes and the down product's partials fitting where the BF16 route's
+// `up` rows sit, FP8 row-scale projections (and for INT8 their INT8 copies), on a device whose image
+// of the format fn_hc_prepare_eight_bit found. Every wave of the call, whatever its rows, its last
+// one of 1..8 rows among them: a row's bytes are its own in any wave.
 bool prompt8_products(const Geometry &g, const HcWeights &w, int32_t rows, PromptEightBit format) {
   const auto width = static_cast<std::size_t>(g.residual_width());
   const auto wave = static_cast<std::size_t>(std::max(rows, 1));
-  return format != PromptEightBit::Off && rows > kDecodeRows && hc_prompt8::takes(g.streams, g.hidden, g.hc_rank, rows) &&
+  return format != PromptEightBit::Off && hc_prompt8::takes(g.streams, g.hidden, g.hc_rank, rows) &&
          wave * width + hc_prompt8::partial_bytes(rows, g.hc_rank) <= wave * width * 2 &&
          w.mix_down.format == WeightFormat::Fp8RowScale && w.mix_up.format == WeightFormat::Fp8RowScale &&
          aligned16(w.mix_down.data) && aligned16(w.mix_up.data) &&
@@ -1709,15 +1709,23 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
   auto *down_part = static_cast<float *>(
       scratch.alloc_bytes(static_cast<std::size_t>(g.streams) * std::min(rows, kDecodeRows) * g.hc_rank * 4).data);
   const auto *block_inject = with_inject ? static_cast<const __nv_bfloat16 *>(w.block_inject) : nullptr;
+  // GitHub #943, the review of #937: the 8-bit products are the call's, as the dense products' FP8
+  // activations are (takes_fp8_activations): a call past the decode route's rows that names a format
+  // takes them on every wave, its last one of 1..8 rows too, so a row's bits do not depend on where
+  // its prompt was cut; a call of 8 rows or fewer, and a verify call's waves of launch_rows, keep the
+  // routes before them.
+  const bool eight_bit_call = eight_bit != PromptEightBit::Off && rows > kDecodeRows && launch_rows == 0;
 
   for (int32_t first = 0; first < rows; first += wave) {
     const int32_t n = std::min(wave, rows - first);
     const auto *in = static_cast<const __nv_bfloat16 *>(hidden) + static_cast<std::int64_t>(first) * width;
     auto *out = static_cast<__nv_bfloat16 *>(x) + static_cast<std::int64_t>(first) * g.hidden;
     float *out_inj = with_inject ? inj + static_cast<std::int64_t>(first) * g.streams : nullptr;
-    const bool decode = decode_route(g, w, n);
+    const bool eight = eight_bit_call && prompt8_products(g, w, n, eight_bit);
+    const bool decode = !eight && decode_route(g, w, n);
     const bool fused = decode && n <= kMaxFusedRows && decode_fused();
-    if (pending.inj != nullptr && (!(fused || (overlap && overlap_route(g, w, n))) || n != rows)) {
+    const bool overlapped = !eight && overlap && overlap_route(g, w, n);
+    if (pending.inj != nullptr && (!(fused || overlapped) || n != rows)) {
       fn_set_error("fn_hc_mix: a folded inject outside the fused decode route");
       return -1;
     }
@@ -1729,7 +1737,7 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
                      wave_inject->residual + static_cast<std::int64_t>(first) * width, stream) != 0) {
       return -1;
     }
-    if (overlap && overlap_route(g, w, n)) {
+    if (overlapped) {
       const PendingKind kind = pending.inj == nullptr ? kNothing : pending.acc == nullptr ? kInject : kCombine;
       const auto run = g.hidden == FlashNextOverlap::kHidden ? overlap_mix<FlashNextOverlap> : overlap_mix<Qwen4Overlap>;
       if (!run(n, w, in, block_inject, normed, inject_part, down_part, out, out_inj, g.rms_norm_eps, kind, pending,
@@ -1741,7 +1749,6 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
     // GitHub #943: an 8-bit wave's norm writes the down product's codes too, into `up`'s rows (the
     // BF16 route's, which this route does not use), their scales into `down`'s, the partials after the
     // codes.
-    const bool eight = !decode && prompt8_products(g, w, n, eight_bit);
     const int32_t codes_kind = !eight ? 0 : eight_bit == PromptEightBit::Int8 ? 2 : 1;
     auto *codes = reinterpret_cast<uint8_t *>(up);
     auto *code_scales = reinterpret_cast<float *>(down);

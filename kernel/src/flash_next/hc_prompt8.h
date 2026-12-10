@@ -1,8 +1,8 @@
 // ignis kernel leaf -- the hyper-connection mix's two products on 8-bit activations, on kernels
 // shaped for their narrow matrices (OURS, ADR 0043; GitHub #943, spec #937). hc.cu's private seam:
-// hc.cu decides the route (a prompt chunk's wave past the decode route's rows, the load's 8-bit
-// format, Qwen4-35B-A3B's or Flash-Next's geometry with FP8 row-scale projections, on a device that
-// holds the format's image) and launches it here.
+// hc.cu decides the route (every wave of a prompt chunk's call past the decode route's rows, its last
+// one of 1..8 rows too, the load's 8-bit format, Qwen4-35B-A3B's or Flash-Next's geometry with FP8
+// row-scale projections, on a device that holds the format's image) and launches it here.
 //
 // mix_down [rank][4 x hidden] reads the norm's 8-bit codes: hc.cu's norm writes each stream-row's
 // codes and its scale (quant.cuh) beside its BF16 values. mix_up [4 x hidden][rank] reads mix_down's
@@ -21,7 +21,10 @@
 //          w_scale[n], each step one fp32 operation; then BF16 and hc.cu's activation, as #879's.
 //   up     one chain over the rank's k32 steps from zero; y = (fl(acc) * a_scale[t]) * w_scale[n];
 //          then BF16 and hc.cu's stream reduce (and the inject weights), as #879's.
-// So a row's bytes are its own in any call that holds it, and a prompt's cuts move no bits.
+// So a row's bytes are its own in any call of these kernels that holds it, at any rows from 1. hc.cu
+// decides the route per call, as the dense products' FP8 activations are decided: a call past 8 rows
+// takes it on every wave, so a prompt's cuts move no bits where each cut leaves a call past 8 rows; a
+// call of 8 rows or fewer keeps BF16 activations, and its rows' bits are those of the route before.
 // Deterministic: a split down call's partials are summed by its tile's last CTA in sub-segment
 // order; one call at a time on a device (the last-CTA counters are the device's).
 #pragma once
