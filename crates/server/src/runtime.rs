@@ -45,9 +45,13 @@ pub struct EngineShape {
     pub prefill_chunk: u32,
     /// The solo width (`--model-prefill-chunk-solo`, GitHub #489): the
     /// prefill chunk while no lane is decode-ready, as configured until a
-    /// 27B load resolves it ([`EngineShape::at`]); [`EngineShape::solo_width`]
-    /// is the width it stands for.
+    /// 27B load resolves it ([`EngineShape::at`]), or a Qwen4-35B-A3B one
+    /// (GitHub #935); [`EngineShape::solo_width`] is the width it stands for.
     pub prefill_chunk_solo: crate::config::SoloWidth,
+    /// The bound on a short request's wait Qwen4-35B-A3B's `auto` solo width
+    /// is held to (`--model-prefill-chunk-solo-wait`, GitHub #935), in
+    /// percent of a prefill chunk's wait ([`EngineShape::solo_widths`]).
+    pub prefill_chunk_solo_wait: u32,
     /// The decode share, in percent (`--model-decode-share`, GitHub #306); `None`
     /// takes the family's ([`EngineShape::for_family`]), and the 27B's is 0.
     pub decode_share_percent: Option<u32>,
@@ -234,6 +238,7 @@ impl Default for EngineShape {
             // `auto` resolves only where a 27B load on an RTX 30 or RTX 40
             // card finds room for a wider one.
             prefill_chunk_solo: crate::config::SoloWidth::Auto,
+            prefill_chunk_solo_wait: crate::config::DEFAULT_SOLO_WAIT_PERCENT,
             decode_share_percent: None,
             overtake_share_percent: ignis_core::concrete::DEFAULT_OVERTAKE_SHARE_PERCENT,
             overtake_max_passes: ignis_core::concrete::DEFAULT_OVERTAKE_MAX_PASSES,
@@ -298,6 +303,7 @@ impl From<&crate::config::Config> for EngineShape {
         Self {
             prefill_chunk: config.prefill_chunk,
             prefill_chunk_solo: config.prefill_chunk_solo,
+            prefill_chunk_solo_wait: config.prefill_chunk_solo_wait,
             decode_share_percent: config.decode_share_percent,
             overtake_share_percent: config.overtake_share_percent,
             overtake_max_passes: config.overtake_max_passes,
@@ -497,7 +503,9 @@ impl EngineShape {
 
     /// The solo widths a load of `family` tries before adapting (GitHub
     /// #489, ADR 0063): `auto`'s, the card's ladder above the
-    /// prefill chunk and within the context; or the width named.
+    /// prefill chunk and within the context -- and on Qwen4-35B-A3B within
+    /// the bound on a short request's wait (GitHub #935,
+    /// [`crate::config::arch::solo_wait_holds`]); or the width named.
     pub fn solo_widths(&self, family: ignis_core::compute::ModelFamily) -> crate::adaptation::SoloCandidates {
         match self.prefill_chunk_solo {
             crate::config::SoloWidth::Tokens(tokens) => crate::adaptation::SoloCandidates::Named(tokens),
@@ -506,6 +514,9 @@ impl EngineShape {
                     .iter()
                     .copied()
                     .filter(|&width| width > self.prefill_chunk && width <= self.max_context)
+                    .filter(|&width| {
+                        crate::config::arch::solo_wait_holds(family, width, self.prefill_chunk, self.prefill_chunk_solo_wait)
+                    })
                     .collect(),
             ),
         }
@@ -1499,6 +1510,23 @@ pub fn log_flash_next_expert_lend(
     );
 }
 
+/// Whether an expert model's plan keeps the solo read's loan (GitHub #934,
+/// ADR 0113), whose program buffers at the chunk take `narrow_bytes`: where
+/// `request`, its workspace those buffers, offloads the experts (it places
+/// the staging ring the loan is lent beside), and the request's workspace is
+/// then those buffers; elsewhere it keeps the solo width's buffers, planned
+/// for the whole load as before. What Qwen4-35B-A3B's `auto` solo width
+/// widens on (GitHub #935): a plan that keeps it.
+pub fn plan_keeps_solo_loan(request: &mut ignis_core::VramRequest<'_>, narrow_bytes: u64) -> bool {
+    let wide = request.lines.workspace;
+    request.lines.workspace = narrow_bytes;
+    let offloaded = ignis_core::plan_vram(request).is_ok_and(|vram| vram.staging_ring_bytes > 0);
+    if !offloaded {
+        request.lines.workspace = wide;
+    }
+    offloaded
+}
+
 /// `ignis.runtime.solo_loan` (GitHub #934, ADR 0113): where an offloaded
 /// expert model's solo read takes the scratch its solo width adds -- on (`on`)
 /// the bytes lent to the expert cache with the staging ring between solo
@@ -2229,21 +2257,25 @@ pub(crate) fn flash_next_load(
             return Err(refused.into());
         }
     }
-    let max_tokens = shape.solo_width().max(lanes);
     // GitHub #934: `IGNIS_SOLO_LOAN=0` plans the solo width's scratch for the whole load, as before.
     let solo_loan_switch = crate::config::arch::solo_loan_for_load()?;
     let staging_ring = prefill_staging_ring_bytes(&cat);
-    let tables = residency_table_bytes(
-        u64::from(cat.layers()),
-        u64::from(cat.experts()),
-        u64::from(max_tokens),
-        u64::from(LOOKAHEAD_WIDTH),
-    );
-    // The plan at a context (#843): what the leaf loads with but for the KV
+    // The residency's tables, for the wider of a shape's two widths (GitHub
+    // #935: the solo width `auto` keeps, planned with them).
+    let tables_at = |shape: &EngineShape| {
+        residency_table_bytes(
+            u64::from(cat.layers()),
+            u64::from(cat.experts()),
+            u64::from(shape.solo_width().max(lanes)),
+            u64::from(LOOKAHEAD_WIDTH),
+        )
+    };
+    // The plan of `shape` at a context (#843): what the leaf loads with but for the KV
     // pool's pages and the expert cache, which the plan decides -- one budget
     // for the pool the plan charges and the pool the leaf builds -- and every
     // line that follows the context, all made again at it.
-    let plan_at = |max_context: u32| -> Result<ExpertPlanned<FlashNextAtContext>, FlashNextLoadError> {
+    let plan_at = |shape: EngineShape, max_context: u32| -> Result<ExpertPlanned<FlashNextAtContext>, FlashNextLoadError> {
+        let tables = tables_at(&shape);
         let shape = shape.at_context(family, max_context);
         let options = flash_next_engine_options(&shape, lanes, speculation, ngram_cache.clone()).for_model(&config);
         let reserved = ignis_core::model_load::plan_flash_next_reservations(
@@ -2335,15 +2367,7 @@ pub(crate) fn flash_next_load(
         // buffers at the chunk, and the expert cache the plan leaves holds the
         // loan: kept where the plan offloads the experts (it places the ring),
         // else the plan with the buffers at the solo width, as before.
-        let solo_loan = loan.filter(|loan| {
-            let wide = request.lines.workspace;
-            request.lines.workspace = loan.narrow_bytes;
-            let offloaded = ignis_core::plan_vram(&request).is_ok_and(|vram| vram.staging_ring_bytes > 0);
-            if !offloaded {
-                request.lines.workspace = wide;
-            }
-            offloaded
-        });
+        let solo_loan = loan.filter(|loan| plan_keeps_solo_loan(&mut request, loan.narrow_bytes));
         // #861: the shortfall the context priority splits, of the same request.
         let shortfall = ignis_core::expert_shortfall(&request);
         let vram = ignis_core::plan_vram(&request);
@@ -2358,10 +2382,28 @@ pub(crate) fn flash_next_load(
     // or its refusal, NVFP4 experts as trellis ones (GitHub #864).
     let configured_context = shape.max_context;
     let priority_ignored = shape.context_priority_ignored();
-    let ladder =
-        adapt_experts(shape.max_context, shape.experts_adapt_context(), shape.adapt_ladder.context_step, shape.context_priority, plan_at)?;
+    let ladder_of = |shape: EngineShape| {
+        adapt_experts(shape.max_context, shape.experts_adapt_context(), shape.adapt_ladder.context_step, shape.context_priority, |max_context| {
+            plan_at(shape, max_context)
+        })
+    };
+    // GitHub #935: `auto`'s solo width on Qwen4-35B-A3B, the widest of its
+    // widths within the bound on a short request's wait whose plan keeps the
+    // solo read's loan -- the experts offloaded and lent, `IGNIS_SOLO_LOAN` not
+    // 0 -- so it costs writing no cache; else the prefill chunk, its tables
+    // with it. A named width, and every other model, plan as configured.
+    let auto_widths = match shape.solo_widths(family) {
+        crate::adaptation::SoloCandidates::Auto(widths) => widths,
+        crate::adaptation::SoloCandidates::Named(_) => Vec::new(),
+    };
+    let ladder = crate::adaptation::widest_lent_solo(
+        &auto_widths,
+        |width| ladder_of(width.map_or(shape, |width| EngineShape { prefill_chunk_solo: crate::config::SoloWidth::Tokens(width), ..shape })),
+        |ladder| ladder.plan().is_some_and(|at| at.options.solo_loan.is_some()),
+    )?;
     let (kept, adapted) = ladder.into_plan();
     let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
+    let tables = tables_at(&shape);
     // GitHub #858: the ring the plan placed is two whole layers, the most it
     // is; the load's is two layers of the projections outside the fixed part
     // its cache holds (`residency_pools`), so the plan gives the cache what
@@ -2381,7 +2423,7 @@ pub(crate) fn flash_next_load(
         },
         |ring| {
             ignis_core::model_load::plan_flash_next_item_bound(
-                &plan, &geometry, options.encode_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
+                &plan, &geometry, options.load_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
             )
             .unwrap_or(0)
         },
@@ -2419,11 +2461,12 @@ pub(crate) fn flash_next_load(
     // since the expert cache hands it back first when lent (ADR 0107), so
     // the item bound is the largest item those hold, at most the
     // processor's: the load runs at it, and serves it. It moves no line of
-    // the plan.
+    // the plan. GitHub #934: the scratch is the solo width's, under the solo
+    // read's loan too: an item past the chunk's takes the loan to encode.
     let item_max_tokens = ignis_core::model_load::plan_flash_next_item_bound(
         &plan,
         &geometry,
-        options.encode_shape(),
+        options.load_shape(),
         mtp_plan.as_ref(),
         tower_plan,
         dflash2_load,
@@ -2440,7 +2483,10 @@ pub(crate) fn flash_next_load(
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
     // GitHub #857: the family's floor, unless the operator named one, the
-    // same for both of Qwen4-35B-A3B's files (#864).
+    // same for both of Qwen4-35B-A3B's files (#864). GitHub #934: with the
+    // solo read's loan the cache is its own pools and the loan, which writing
+    // has at every round -- lent at load and when each solo span ends, the
+    // ring's hand-back leaving it -- so the check reads what writing has.
     let floor_bytes = shape.expert_cache_floor_for(family);
     let plan_split = plan_expert_cache(&plan_cache_request(
         &vram,
@@ -2474,9 +2520,6 @@ pub(crate) fn flash_next_load(
         PoolsRefused::Pin(refusal) => FlashNextLoadError::PinnedExperts(refusal),
         split => FlashNextLoadError::Other(split.to_string()),
     })?;
-    // GitHub #934: the solo read's loan rides the lent ring; with no lent
-    // slots the buffers stay at the solo width's own (never in practice).
-    options.solo_loan = ignis_core::flash_next::solo_loan(&options, &cat, load_pools.lend);
     let every_expert_resident = device_only(&options, &cat);
     // A load whose cache holds every expert pins no expert pool: its records
     // go from the file to their slots through a few layer buffers, the
@@ -3280,6 +3323,78 @@ mod tests {
         assert_eq!(named.solo_widths(ModelFamily::FlashNext), SoloCandidates::Named(8192));
         assert_eq!(EngineShape { prefill_chunk_solo: Auto, ..named }.solo_width(), 2048);
         assert_eq!(named.solo_width(), 8192);
+
+        // GitHub #935: Qwen4-35B-A3B's, on every card, within the bound on a
+        // short request's wait, a solo chunk's wait counted as its tokens': at
+        // most `prefill_chunk_solo_wait` percent of the prefill chunk's.
+        let qwen4 = ModelFamily::Qwen4_35bA3b;
+        let bounded = |chunk, wait| EngineShape { prefill_chunk_solo_wait: wait, ..shape(Some(Blackwell), chunk, 1_048_576) };
+        assert_eq!(EngineShape::default().prefill_chunk_solo_wait, 200, "the default bound");
+        assert_eq!(bounded(2048, 200).solo_widths(qwen4), SoloCandidates::Auto(vec![4096]));
+        assert_eq!(bounded(2048, 399).solo_widths(qwen4), SoloCandidates::Auto(vec![4096]));
+        assert_eq!(bounded(2048, 400).solo_widths(qwen4), SoloCandidates::Auto(vec![8192, 4096]));
+        assert_eq!(bounded(1024, 200).solo_widths(qwen4), SoloCandidates::Auto(vec![2048]));
+        assert_eq!(bounded(4096, 200).solo_widths(qwen4), SoloCandidates::Auto(vec![8192]));
+        assert_eq!(bounded(4096, 100).solo_widths(qwen4), SoloCandidates::Auto(vec![]), "100: the prefill chunk");
+        assert_eq!(EngineShape { max_context: 3072, ..bounded(1024, 800) }.solo_widths(qwen4), SoloCandidates::Auto(vec![2048]), "within the context");
+        for generation in [Some(Ampere), Some(Ada), None] {
+            let on = EngineShape { gpu_generation: generation, ..bounded(2048, 200) };
+            assert_eq!(on.solo_widths(qwen4), SoloCandidates::Auto(vec![4096]), "{generation:?}");
+        }
+        assert_eq!(EngineShape { prefill_chunk_solo: Tokens(8192), ..bounded(2048, 100) }.solo_widths(qwen4), SoloCandidates::Named(8192));
+        // The 27B's ladder is bounded by its plan's room, not the wait (GitHub
+        // #489); Flash-Next has none (#526).
+        let narrow_27b = EngineShape { prefill_chunk_solo_wait: 100, ..shape(Some(Ampere), 2048, 1_048_576) };
+        assert_eq!(narrow_27b.solo_widths(qwen), SoloCandidates::Auto(vec![8192, 4096]));
+        assert_eq!(bounded(2048, 400).solo_widths(ModelFamily::FlashNext), SoloCandidates::Auto(vec![]));
+    }
+
+    /// GitHub #934, #935: the solo read's loan is kept where the plan at the
+    /// program's buffers at the chunk leaves part of the experts off the card
+    /// (it places the staging ring), with the workspace those buffers; where
+    /// every expert fits it is none, and the workspace stays the solo
+    /// width's. What Qwen4-35B-A3B's `auto` widens on: a 16 GB card's plan
+    /// keeps it, a card that holds every expert does not.
+    #[test]
+    fn the_solo_loan_is_kept_where_the_plan_offloads_the_experts_and_nowhere_else() {
+        const EXPERTS: u64 = 12_130_058_240;
+        const NARROW: u64 = 1_437_531_888;
+        let lines = ignis_core::VramLines {
+            weights: 3_211_771_392,
+            cuda_context: 452_161_536,
+            workspace: NARROW + 670_000_000,
+            lane_state: 311_140_608,
+            ..Default::default()
+        };
+        let arena = |pages: u32| u64::from(pages) * 247_808;
+        let request = |budget_bytes: u64| ignis_core::VramRequest {
+            mode: ignis_core::VramMode::Explicit { budget_bytes, allow_oversubscription: false },
+            free_at_start_bytes: budget_bytes,
+            lines,
+            kv_page_bytes: 247_808,
+            max_context_tokens: 524_288,
+            retained_slots: 8,
+            holder_pages: 0,
+            kv_pool: None,
+            residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
+                expert_pool_bytes: EXPERTS,
+                staging_ring_bytes: 606_601_216,
+                table_bytes: 1_290_240,
+                decode_lanes: 4,
+            }),
+            embedding_pool_named: false,
+            kv_arena_bytes: &arena,
+            can_page: true,
+        };
+        let mut sixteen = request(crate::config::profile::RTX_16GB_SIMULATED_BUDGET_BYTES);
+        assert!(plan_keeps_solo_loan(&mut sixteen, NARROW), "16 GB: part of the experts off the card");
+        assert_eq!(sixteen.lines.workspace, NARROW, "the plan's workspace is the chunk's");
+        let offloaded = ignis_core::plan_vram(&sixteen).expect("fits");
+        assert!(offloaded.staging_ring_bytes > 0 && offloaded.expert_cache_bytes < EXPERTS, "{offloaded:?}");
+        let mut whole = request(40 << 30);
+        assert!(!plan_keeps_solo_loan(&mut whole, NARROW), "every expert on the card");
+        assert_eq!(whole.lines.workspace, NARROW + 670_000_000, "the solo width's, planned for the whole load");
+        assert_eq!(ignis_core::plan_vram(&whole).expect("fits").staging_ring_bytes, 0, "resident: no ring");
     }
 
     #[test]
@@ -3287,6 +3402,7 @@ mod tests {
         let shape = EngineShape {
             prefill_chunk: 512,
             prefill_chunk_solo: crate::config::SoloWidth::Tokens(2048),
+            prefill_chunk_solo_wait: 200,
             decode_share_percent: Some(25),
             overtake_share_percent: 20,
             overtake_max_passes: 3,

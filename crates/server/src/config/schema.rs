@@ -416,10 +416,20 @@ config_group! {
         /// widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM
         /// plan holds with nothing else adapted and, at more than one lane,
         /// `vram.adapt_spare_tokens` left beside the context, for the 27B on
-        /// an RTX 30 or RTX 40 card; otherwise `prefill_chunk`. A width below
+        /// an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the
+        /// widest of those within `prefill_chunk_solo_wait` whose plan leaves
+        /// part of the experts in host memory and lends the expert cache the
+        /// scratch the width adds; otherwise `prefill_chunk`. A width below
         /// `prefill_chunk` is `prefill_chunk`, and refused when both are named.
         prefill_chunk_solo: SoloTokens = super::SoloWidth::Auto, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
+        /// The most a request that arrives while Qwen4-35B-A3B reads a prompt
+        /// at its solo width waits for that chunk to end, in percent of a
+        /// prefill chunk's wait, a chunk's wait counted as its tokens': `auto`
+        /// keeps no solo width wider than this percent of `prefill_chunk`.
+        /// 200 keeps 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
+        prefill_chunk_solo_wait: Percent = super::DEFAULT_SOLO_WAIT_PERCENT, at_least(100), QWEN4_ONLY,
+            [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt
         /// prefills. Unset, the model's own: 25 on both. 0 is one decode
         /// round per chunk, 50 splits time evenly.
@@ -687,6 +697,12 @@ config_group! {
         /// each with its copy in the expert pool in host RAM. The LRU keeps at
         /// least this much, and the fixed part takes the rest, hottest whole
         /// experts first; never less than the widest decode step's slots.
+        /// With the solo read's loan (a solo width wider than the prefill
+        /// chunk, on a load that lends its ring) a prompt read at that width
+        /// while no lane decodes borrows the scratch the width adds from the
+        /// LRU, for its span alone, and gives it back before any lane decodes:
+        /// while anything writes the LRU holds these bytes, less what slot
+        /// sizes round away, and the plan's LRU is them less the loan.
         /// Not with `pinned_expert_bytes`. Unset, the profile's for the model
         /// and the card, else the whole cache is the LRU. A card that holds
         /// every expert ignores it.
@@ -729,11 +745,15 @@ config_group! {
         /// back before the next prefill or encode: decode then has that
         /// many bytes more of cache. A hand-back evicts each K-class pool's
         /// coldest experts, which a cache that never lent would not hold
-        /// either, and copies the rest out of the ring on the card. No output
-        /// changes, nor any VRAM line or the KV pool. Lent slots are cut into
-        /// extents of `expert_extent_bytes`. `off` keeps the ring for
-        /// prefills alone. A card that holds every expert has no ring and
-        /// ignores it, as the 27B does.
+        /// either, and copies the rest out of the ring on the card. Lending
+        /// changes no output, nor any VRAM line or the KV pool. Lent slots are
+        /// cut into extents of `expert_extent_bytes`. `off` keeps the ring for
+        /// prefills alone, and with no lending no solo read's loan runs: on
+        /// Qwen4-35B-A3B whose experts stream, `auto`'s solo width then stays
+        /// at the prefill chunk (lending on, `auto` takes 4,096 over a 16 GB
+        /// card's 2,048-token chunk), and its long prompts read at that width,
+        /// which may move their bits. A card that holds every expert has no ring and ignores
+        /// it, as the 27B does.
         expert_lend: Bool = super::DEFAULT_EXPERT_LEND, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode rounds with no prefill before the ring is lent; 0 lends
         /// it at the first round after every prefill.
@@ -1728,6 +1748,21 @@ mod tests {
         assert_eq!(solo.env(), "IGNIS_MODEL_PREFILL_CHUNK_SOLO");
         assert_eq!(solo.scoped_flag(ModelFamily::Qwen38_27b), "--qwen38-model-prefill-chunk-solo");
         assert_eq!(solo.scoped_flag(ModelFamily::FlashNext), "--qwen38flashnext-model-prefill-chunk-solo");
+    }
+
+    /// GitHub #935: the bound on a short request's wait is a percent of at
+    /// least 100, Qwen4-35B-A3B's alone, which lives in its section, as its
+    /// other fields of its own do.
+    #[test]
+    fn the_solo_wait_bound_is_qwen4s_percent_of_a_prefill_chunks_wait() {
+        let chunk = field("model", "prefill_chunk").unwrap();
+        let wait = field("model", "prefill_chunk_solo_wait").unwrap();
+        assert_eq!(wait.validator, at_least(100));
+        assert_eq!(wait.applies, QWEN4_ONLY);
+        assert_eq!((wait.visible, wait.patchable, wait.reload_required), (chunk.visible, chunk.patchable, chunk.reload_required));
+        assert_eq!(wait.homes(), [ModelFamily::Qwen4_35bA3b]);
+        assert_eq!(wait.flag(), "--model-prefill-chunk-solo-wait");
+        assert_eq!(wait.env(), "IGNIS_MODEL_PREFILL_CHUNK_SOLO_WAIT");
     }
 
     /// The `OneOf` lists are literal (a `const` cannot call `as_str`); each

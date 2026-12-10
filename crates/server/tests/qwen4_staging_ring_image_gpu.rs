@@ -11,12 +11,20 @@
 //!
 //! - **Device-only** on the card's own budget: every expert in VRAM, no ring,
 //!   the item bound what the prefill scratch alone holds.
-//! - **Offloaded** under a VRAM budget of 15 GiB, a 16 GB card's: the cache
-//!   split by the profile's 4 GiB LRU into a fixed part and the LRU, the ring
+//! - **Offloaded** under a VRAM budget of 15 GiB, a 16 GB card's, its solo
+//!   width pinned at the device-only load's 2,048-token chunk (`auto` would
+//!   widen it to 4,096 there, GitHub #935), so both loads read at one width:
+//!   the cache split by the profile's 4 GiB LRU into a fixed part and the LRU, the ring
 //!   (`prefill_staging_bytes`) two layers of the projections outside the
 //!   fixed part, above 0 and below two whole layers (606,601,216 bytes), and
 //!   the item bound at least the device-only one's: the ring adds room to the
 //!   scratch's, it never takes any.
+//!
+//! - **On the solo read's loan** (GitHub #934): the same budget with the solo
+//!   width named at 8,192, on the loan, whose item bound is the one at that
+//!   width's scratch, above the pinned load's: the large canary, too large
+//!   for the scratch at the chunk and the ring, takes the loan to encode and
+//!   is answered.
 //!
 //! On both, greedy, thinking off, the loop guard off: a text prompt and a
 //! 448 x 448 canary (196 merged tokens, below either bound) give the same
@@ -57,6 +65,8 @@ const WHOLE_RING: u64 = 606_601_216;
 const CANARY_SIDE: u32 = 448;
 const CANARY_TOKENS: u64 = 196;
 const LARGE_SIDE: u32 = 4096;
+/// Both loads' prefill chunk under `rtx5090`, the offloaded one's solo width pinned to it.
+const CHUNK: &str = "2048";
 const QUESTION: &str = "What number is shown in the image? Answer with the number only.";
 
 fn events() -> &'static Arc<ignis_logging::MemorySink> {
@@ -74,12 +84,17 @@ fn events() -> &'static Arc<ignis_logging::MemorySink> {
 
 /// The last `ignis.runtime.flash_next_plan` event, its fields flattened.
 fn last_plan() -> Value {
+    last_event("ignis.runtime.flash_next_plan")
+}
+
+/// The last `name` event, its fields flattened.
+fn last_event(name: &str) -> Value {
     let line = events()
         .lines()
         .into_iter()
         .rev()
-        .find(|line| line.contains("ignis.runtime.flash_next_plan"))
-        .expect("the start logged its VRAM plan");
+        .find(|line| line.contains(name))
+        .unwrap_or_else(|| panic!("the start logged no {name}"));
     let event: Value = serde_json::from_str(&line).expect("json");
     let mut fields = event.get("attributes").cloned().unwrap_or_else(|| json!({}));
     for (key, value) in event.as_object().expect("an object") {
@@ -222,7 +237,8 @@ fn where_the_ring_shrank_a_prompt_and_an_image_are_served_as_on_a_device_only_lo
         gpu_profile::skip_or_fail(&format!("the card does not hold every expert: {}", device.plan));
         return;
     }
-    let Some(offloaded) = serve(&["--vram-budget-bytes", BUDGET], &artifact) else { return };
+    let solo = support::scoped_flag(FAMILY, "model-prefill-chunk-solo");
+    let Some(offloaded) = serve(&["--vram-budget-bytes", BUDGET, solo.as_str(), CHUNK], &artifact) else { return };
     assert_eq!(offloaded.plan["kv_pool_policy"], "offloaded", "{}", offloaded.plan);
 
     // The ring: none with every expert on the card; two layers of the
@@ -254,4 +270,19 @@ fn where_the_ring_shrank_a_prompt_and_an_image_are_served_as_on_a_device_only_lo
     if bounds[0] == bounds[1] {
         assert_eq!(offloaded.large, device.large, "one bound: one image, one answer");
     }
+
+    // GitHub #934: on the loan the bound is the solo width's, above the chunk's, and the large
+    // canary shrunk to it takes the loan to encode. 8,192, whose scratch passes the ring's room.
+    let Some(lent) = serve(&["--vram-budget-bytes", BUDGET, solo.as_str(), "8192"], &artifact) else { return };
+    assert_eq!(lent.plan["kv_pool_policy"], "offloaded", "{}", lent.plan);
+    let loan = last_event("ignis.runtime.solo_loan");
+    assert_eq!(loan["solo_loan"], "on", "the load runs the solo read's loan: {loan}");
+    let bound = field(&lent.plan, "vision_item_max_tokens");
+    assert!(bound > bounds[1], "the loan's item bound {bound}, the chunk's {}: the solo width's scratch", bounds[1]);
+    let side = (1..=128u64).take_while(|s| s * s <= bound).last().expect("a bound of one cell or more");
+    let tokens = lent.large.1 - (lent.canary.1 - CANARY_TOKENS);
+    assert!(tokens == side * side || tokens == (side - 1) * (side - 1), "a {bound}-token bound, {tokens} image tokens: {:?}", lent.large);
+    assert!(tokens > bounds[1], "the large canary needs more than the chunk's bound: {tokens}");
+    assert!(lent.large.0.contains("47"), "the large canary on the loan: {:?}", lent.large);
+    assert_eq!(lent.canary, offloaded.canary, "the small canary, at the chunk on both");
 }

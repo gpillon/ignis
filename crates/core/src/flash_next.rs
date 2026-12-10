@@ -85,11 +85,15 @@ pub struct EngineOptions {
     /// plan, the tables and every step are what they were without lending.
     pub lend: Option<ExpertLend>,
     /// GitHub #934 (ADR 0113): the solo read's loan, on a load whose solo
-    /// width (`prefill_chunk_tokens`) is wider than its prefill chunk and
-    /// which lends: the program's buffers at the chunk, and the loan its
-    /// buffers at the solo width add, taken from `expert_cache_bytes` and
-    /// lent to the LRU with the staging ring. `None`: the buffers are the
-    /// program's own at `prefill_chunk_tokens`, as before.
+    /// width (`prefill_chunk_tokens`) is wider than its prefill chunk, which
+    /// lends and whose experts stream: the program's buffers at the chunk,
+    /// and the loan its buffers at the solo width add, taken from
+    /// `expert_cache_bytes` and lent to the LRU on its own beside the
+    /// staging ring. The server's plan decides it once, where it sizes the
+    /// workspace line at the chunk (`runtime::flash_next_load`), and every
+    /// other site reads it: a load that lends no ring refuses it by name
+    /// ([`residency_pools`]) rather than run without it on that plan. `None`:
+    /// the buffers are the program's own at `prefill_chunk_tokens`, as before.
     pub solo_loan: Option<SoloLoan>,
     /// The KV pool's pages, shared by the lanes (ADR 0045): what the server's
     /// VRAM plan gave the pool (`ignis_core::plan_vram`, 524,288 tokens when
@@ -141,9 +145,9 @@ pub struct EngineOptions {
 /// them at the solo width over the narrow part and the loan after it. The
 /// plan reserves the buffers at the chunk (`narrow_bytes`) and gives the
 /// expert cache what the solo width adds (`lent_bytes`): the cache's own
-/// pools leave it out, and it is lent to the LRU with the ring, so writing
-/// keeps the cache of a load at the chunk and a solo read gives it back to
-/// the program at its hand-back.
+/// pools leave it out, and it is lent to the LRU on its own
+/// ([`ResidencyPools::solo_lend`]), so writing keeps the cache of a load at
+/// the chunk and a solo read takes it back for its span alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SoloLoan {
     /// The prefill chunk, the width the buffers are carved at between solo
@@ -203,18 +207,6 @@ impl EngineOptions {
             dense_six_bit: self.dense_six_bit,
             prefill_dense_activations: self.prefill_dense_activations,
             solo_narrow_tokens: self.solo_loan.map_or(0, |loan| loan.narrow_tokens),
-        }
-    }
-
-    /// GitHub #934: the shape whose prefill scratch an image encodes in --
-    /// [`Self::load_shape`], at the chunk under the solo read's loan, whose
-    /// scratch between solo reads is the chunk's -- for the item bound
-    /// ([`crate::model_load::plan_flash_next_item_bound`]).
-    pub fn encode_shape(&self) -> FlashNextLoadShape {
-        let shape = self.load_shape();
-        match self.solo_loan {
-            Some(loan) => FlashNextLoadShape { prefill_chunk_tokens: loan.narrow_tokens, solo_narrow_tokens: 0, ..shape },
-            None => shape,
         }
     }
 
@@ -418,9 +410,17 @@ pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOption
     // A device-only residency never misses, so it never stages: no ring, as
     // the VRAM plan's resident branch placed none (GitHub #329 item 2).
     let no_host_pool = device_only(options, &cat);
-    let ResidencyPools { cache, pinned, lend } = residency_pools(options, &cat, &traffic).map_err(|e| e.to_string())?;
-    let desc =
-        residency_desc(options, &cat, &cache, &PinnedExperts::default(), if no_host_pool { 0 } else { layout.bytes }, lend);
+    let ResidencyPools { cache, pinned, lend, solo_lend } =
+        residency_pools(options, &cat, &traffic).map_err(|e| e.to_string())?;
+    let desc = residency_desc(
+        options,
+        &cat,
+        &cache,
+        &PinnedExperts::default(),
+        if no_host_pool { 0 } else { layout.bytes },
+        lend,
+        solo_lend,
+    );
     if no_host_pool {
         let mut residency = DeviceResidency::new(&desc, &layout.k2, &[])?;
         stream_expert_layers(path, index, |layer| residency.admit(&layer.keys, &layer.bytes, &layer.offsets))
@@ -431,7 +431,7 @@ pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOption
     if !pinned.is_empty() {
         let by_key = pinned.by_key(&cat);
         let layout = pool_layout_without(index, &by_key);
-        let desc = residency_desc(options, &cat, &cache, &pinned, layout.bytes, lend);
+        let desc = residency_desc(options, &cat, &cache, &pinned, layout.bytes, lend, solo_lend);
         let mut residency = DeviceResidency::new(&desc, &layout.k2, &layout.offsets)?;
         stream_pinned_records(path, index, &by_key, |layer| residency.admit(&layer.keys, &layer.bytes, &layer.offsets))
             .map_err(|e| format!("admit the pinned experts: {e}"))?;
@@ -451,10 +451,11 @@ pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOption
 /// The residency descriptor [`build_residency`] creates for a load of
 /// `options` over `catalog`: `cache`'s pools less the pinned hot set
 /// `pinned` for the LRU, each class's pinned slots past it, the rebalancing
-/// the options ask for ([`rebalance_settings`]) and the lent slots `lend`
-/// ([`ResidencyPools::lend`]); a host pool of `host_pool_bytes`, 0 on a
-/// device-only load. Host arithmetic alone, so a test holds every load's
-/// descriptor to the leaf's own checks with no GPU.
+/// the options ask for ([`rebalance_settings`]), the ring's lent slots `lend`
+/// ([`ResidencyPools::lend`]) and the solo read's block with its loan's lent
+/// slots `solo_lend` ([`ResidencyPools::solo_lend`]); a host pool of
+/// `host_pool_bytes`, 0 on a device-only load. Host arithmetic alone, so a
+/// test holds every load's descriptor to the leaf's own checks with no GPU.
 pub fn residency_desc(
     options: &EngineOptions,
     catalog: &ExpertCatalog,
@@ -462,6 +463,7 @@ pub fn residency_desc(
     pinned: &PinnedExperts,
     host_pool_bytes: u64,
     lend: Option<Lend>,
+    solo_lend: Option<Lend>,
 ) -> ResidencyDesc {
     let (one_row, per_row) = budget_words(Some(default_prefetch_budget()));
     ResidencyDesc {
@@ -485,18 +487,11 @@ pub fn residency_desc(
         pinned: pinned.per_class,
         rebalance: RebalanceDesc::new(rebalance_settings(options, catalog), catalog, pinned.per_class),
         lend: LendDesc::new(lend, lend_settings(options, catalog).map_or(0, |l| l.extent_bytes)),
-        // GitHub #934: the solo read's block before the ring, on a load that lends.
-        solo_narrow_bytes: solo_loan(options, catalog, lend).map_or(0, |loan| loan.narrow_bytes),
-        solo_lent_bytes: solo_loan(options, catalog, lend).map_or(0, |loan| loan.lent_bytes),
+        // GitHub #934: the solo read's block before the ring, and the loan's own lent slots.
+        solo_narrow_bytes: options.solo_loan.map_or(0, |loan| loan.narrow_bytes),
+        solo_lent_bytes: options.solo_loan.map_or(0, |loan| loan.lent_bytes),
+        solo_lent_slots: solo_lend.unwrap_or_default().slots,
     }
-}
-
-/// GitHub #934 (ADR 0113): the solo read's loan a load of `options` runs:
-/// [`EngineOptions::solo_loan`] on a load that lends (`lend`, its lent
-/// slots, [`ResidencyPools::lend`]), whose loan is lent with its ring; none
-/// on any other.
-pub fn solo_loan(options: &EngineOptions, catalog: &ExpertCatalog, lend: Option<Lend>) -> Option<SoloLoan> {
-    options.solo_loan.filter(|_| lend_settings(options, catalog).is_some() && lend.is_some_and(|l| !l.is_empty()))
 }
 
 /// Whether a load of `options` keeps every expert of `catalog` in VRAM and
@@ -513,14 +508,16 @@ fn residency_max_tokens(options: &EngineOptions) -> u32 {
 }
 
 /// The expert cache a load of `options` builds ([`residency_pools`]): its
-/// eight K-class pools, the pinned hot set it keeps in them, and the LRU
-/// slots per class its staging ring is lent as ([`lend_settings`]; `None`
-/// when it lends nothing).
+/// eight K-class pools, the pinned hot set it keeps in them, the LRU slots
+/// per class its staging ring is lent as ([`lend_settings`]; `None` when it
+/// lends nothing), and those its solo read's loan is lent as (GitHub #934,
+/// [`EngineOptions::solo_loan`]; `None` with no loan).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidencyPools {
     pub cache: ExpertCachePlan,
     pub pinned: PinnedExperts,
     pub lend: Option<Lend>,
+    pub solo_lend: Option<Lend>,
 }
 
 impl ResidencyPools {
@@ -530,13 +527,16 @@ impl ResidencyPools {
     }
 }
 
-/// Why [`residency_pools`] refused a load: the cache's split, or a pinned
+/// Why [`residency_pools`] refused a load: the cache's split, a pinned
 /// hot set it cannot hold, which the server names by where its budget was
-/// set ([`PinRefused::naming`]).
+/// set ([`PinRefused::naming`]), or (GitHub #934) a solo read's loan on a
+/// load that lends no staging ring, whose plan sized the workspace at the
+/// chunk on the loan it cannot run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolsRefused {
     Split(ExpertCachePlanError),
     Pin(PinRefused),
+    SoloLoanUnlent,
 }
 
 impl std::fmt::Display for PoolsRefused {
@@ -544,6 +544,10 @@ impl std::fmt::Display for PoolsRefused {
         match self {
             Self::Split(refused) => refused.fmt(f),
             Self::Pin(refused) => refused.fmt(f),
+            Self::SoloLoanUnlent => f.write_str(
+                "the solo read's loan is lent to the expert cache beside its staging ring, and this load lends \
+                 none (vram.expert_lend off, or every expert in VRAM): a plan sized on the loan cannot run without it",
+            ),
         }
     }
 }
@@ -587,12 +591,16 @@ pub fn residency_pools(
     let mut cache = plan_expert_cache(&whole).map_err(PoolsRefused::Split)?;
     let mut pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
     // GitHub #934: the solo read's loan comes out of the LRU of the cache's
-    // own pools, split as a cache that much smaller, and is lent to it with
-    // the ring: the fixed part is the whole cache's, so writing has the fixed
-    // part and the LRU of a load whose cache never lent a loan. Where a class
-    // of the smaller pools cannot hold its pins beside its widest decode
-    // step, the hottest experts that fit are fixed up to the same bytes.
-    let loan = options.solo_loan.filter(|_| lend_settings(options, catalog).is_some()).map_or(0, |loan| loan.lent_bytes);
+    // own pools, split as a cache that much smaller, and is lent to it on its
+    // own: the fixed part is the whole cache's, so writing, which always has
+    // the loan, has the fixed part and the LRU of a load whose cache never
+    // lent one. Where a class of the smaller pools cannot hold its pins
+    // beside its widest decode step, the hottest experts that fit are fixed
+    // up to the same bytes. It rides lending, as on the device.
+    if options.solo_loan.is_some() && lend_settings(options, catalog).is_none() {
+        return Err(PoolsRefused::SoloLoanUnlent);
+    }
+    let loan = options.solo_loan.map_or(0, |loan| loan.lent_bytes);
     let request = ExpertCacheRequest { budget_bytes: options.expert_cache_bytes.saturating_sub(loan) + tables, ..whole };
     if loan > 0 {
         cache = plan_expert_cache(&request).map_err(PoolsRefused::Split)?;
@@ -606,12 +614,21 @@ pub fn residency_pools(
         staging_ring_bytes_reserved(catalog, options.expert_cache_bytes, &pinned, options.planned_staging_ring_bytes);
     cache.staging_ring_bytes = staging_ring;
     // The ring lent as the slots the split would add for its bytes: the
-    // pins come out of both splits alike, so they cancel.
-    let lend = match lend_settings(options, catalog) {
-        Some(_) => Some(lend_slots(&request, staging_ring + loan).map_err(PoolsRefused::Split)?).filter(|l| !l.is_empty()),
-        None => None,
+    // pins come out of both splits alike, so they cancel. GitHub #934: the
+    // loan as those the smaller cache's split adds for its bytes, and the
+    // ring as those the cache with the loan adds for its own.
+    let with_loan = ExpertCacheRequest { budget_bytes: request.budget_bytes + loan, ..request };
+    let (lend, solo_lend) = match lend_settings(options, catalog) {
+        Some(_) => (
+            Some(lend_slots(&with_loan, staging_ring).map_err(PoolsRefused::Split)?).filter(|l| !l.is_empty()),
+            match loan {
+                0 => None,
+                _ => Some(lend_slots(&request, loan).map_err(PoolsRefused::Split)?),
+            },
+        ),
+        None => (None, None),
     };
-    Ok(ResidencyPools { cache, pinned, lend })
+    Ok(ResidencyPools { cache, pinned, lend, solo_lend })
 }
 
 /// The expert cache's split the server's plan checks at start (ADR 0045):
@@ -2404,7 +2421,7 @@ mod tests {
         assert!(own_pools.cache.staging_ring_bytes < vram.staging_ring_bytes, "{} {}", own_pools.cache.staging_ring_bytes, vram.staging_ring_bytes);
         assert_eq!(kept_pools.cache.staging_ring_bytes, vram.staging_ring_bytes, "the plan's ring");
         assert_eq!((kept_pools.cache.capacity(), &kept_pools.pinned), (own_pools.cache.capacity(), &own_pools.pinned));
-        let desc = residency_desc(&kept, &catalog, &kept_pools.cache, &kept_pools.pinned, 0, kept_pools.lend);
+        let desc = residency_desc(&kept, &catalog, &kept_pools.cache, &kept_pools.pinned, 0, kept_pools.lend, None);
         assert_eq!(2 * desc.staging_half_bytes, vram.staging_ring_bytes, "the leaf's ring");
     }
 
@@ -2505,7 +2522,7 @@ mod tests {
                             let at = format!(
                                 "{name} at {prefill_chunk_tokens}, {expert_split}, a {expert_cache_bytes}-byte cache, {r:?}, lend {lend:?}"
                             );
-                            let desc = residency_desc(&options, &catalog, &pools.cache, &pools.pinned, host_pool, lend);
+                            let desc = residency_desc(&options, &catalog, &pools.cache, &pools.pinned, host_pool, lend, None);
                             let plan =
                                 crate::residency::device::plan_bytes(&desc).unwrap_or_else(|e| panic!("{at}: the leaf refuses it: {e}"));
                             // The tables the plan subtracted hold the lent extents too: no new VRAM,
@@ -2564,14 +2581,15 @@ mod tests {
 
     /// GitHub #934 (ADR 0113): on a load that lends, the solo read's loan
     /// comes out of the LRU of the expert cache's own pools -- split as a
-    /// load's whose cache is that much smaller -- and is lent to it with the
-    /// staging ring, as the slots a cache that much larger would add, so
-    /// writing has the fixed part, the ring and the slots of a load that
-    /// lends no loan; the descriptor names the block, which the leaf takes.
-    /// Without lending there is no loan: the pools are the whole cache's and
-    /// the block none.
+    /// load's whose cache is that much smaller -- and is lent to it on its
+    /// own, as the slots the cache with the loan would add, the ring as those
+    /// a cache that much larger again would: so writing, which always has the
+    /// loan, has the fixed part and the LRU of a load that lends no loan, and
+    /// the ring's slots on top once lent. The descriptor names the block and
+    /// the loan's slots, which the leaf takes. A loan on a load that lends no
+    /// ring is refused by name: its plan sized the workspace on the loan.
     #[test]
-    fn the_solo_read_s_loan_comes_out_of_the_own_pools_and_is_lent_with_the_ring() {
+    fn the_solo_read_s_loan_comes_out_of_the_own_pools_and_is_lent_on_its_own() {
         let (catalog, traffic) = flash_next_like_catalog();
         let lent_bytes = 909_999_872;
         let loan = SoloLoan { narrow_tokens: 2048, narrow_bytes: 300_000_256, lent_bytes };
@@ -2608,35 +2626,73 @@ mod tests {
             );
             let ring = pools.cache.staging_ring_bytes;
             assert!(ring.abs_diff(without.cache.staging_ring_bytes) <= 2 * expert, "{at}: the ring of the cache without the loan");
-            let lent = pools.lend.expect("lent slots").bytes(&catalog);
-            assert!(lent <= ring + lent_bytes, "{at}: {lent} lent past the ring and the loan");
-            assert!(lent + 64 * catalog.slot_bytes(KClass::ALL[3]) > ring + lent_bytes, "{at}: the loan and the ring lent near whole");
-            // Lent, each class holds the slots of the cache that lends no loan, but for the
-            // trimming that fits the lent slots to their bytes.
-            let writing = |p: &ResidencyPools| -> [u64; KClass::COUNT] {
-                std::array::from_fn(|c| u64::from(p.lru_capacity()[c] + p.lend.map_or(0, |l| l.slots[c])))
-            };
-            let (now, then) = (writing(&pools), writing(&without));
-            for c in 0..KClass::COUNT {
-                assert!(now[c].abs_diff(then[c]) <= 64, "{at}: class {c} writes with {} LRU slots, not {}", now[c], then[c]);
+            let (ring_lend, solo_lend) = (pools.lend.expect("the ring's lent slots"), pools.solo_lend.expect("the loan's lent slots"));
+            let near_whole = 64 * catalog.slot_bytes(KClass::ALL[3]);
+            for (what, lent, bytes) in [("ring", ring_lend.bytes(&catalog), ring), ("loan", solo_lend.bytes(&catalog), lent_bytes)] {
+                assert!(lent <= bytes && lent + near_whole > bytes, "{at}: the {what}'s {bytes} bytes lent as {lent}");
             }
-            assert_eq!(solo_loan(&with, &catalog, pools.lend), Some(loan), "{at}");
+            // Writing has the loan lent at every round, and the ring once lent: each class holds the
+            // LRU slots of the cache that lends no loan, and its ring's, but for the trimming that
+            // fits the lent slots to their bytes.
+            let writing = |p: &ResidencyPools, ring: bool| -> [u64; KClass::COUNT] {
+                let lent = |l: Option<Lend>, c: usize| l.map_or(0, |l| l.slots[c]);
+                std::array::from_fn(|c| u64::from(p.lru_capacity()[c] + lent(p.solo_lend, c) + if ring { lent(p.lend, c) } else { 0 }))
+            };
+            for ring in [false, true] {
+                let (now, then) = (writing(&pools, ring), writing(&without, ring));
+                for c in 0..KClass::COUNT {
+                    assert!(now[c].abs_diff(then[c]) <= 64, "{at}, ring lent {ring}: class {c} writes with {} LRU slots, not {}", now[c], then[c]);
+                }
+            }
+            assert_eq!(without.solo_lend, None, "{at}: no loan, no loan's slots");
             assert_eq!(with.load_shape().solo_narrow_tokens, 2048, "{at}");
-            assert_eq!(with.encode_shape().prefill_chunk_tokens, 2048, "{at}: an image encodes in the chunk's scratch");
             let host_pool = catalog.total_bytes() - pools.pinned.bytes;
-            let desc = residency_desc(&with, &catalog, &pools.cache, &pools.pinned, host_pool, pools.lend);
+            let desc = residency_desc(&with, &catalog, &pools.cache, &pools.pinned, host_pool, pools.lend, pools.solo_lend);
             assert_eq!((desc.solo_narrow_bytes, desc.solo_lent_bytes), (loan.narrow_bytes, lent_bytes), "{at}");
+            assert_eq!((desc.lend.slots, desc.solo_lent_slots), (ring_lend.slots, solo_lend.slots), "{at}: two groups");
             let plan = crate::residency::device::plan_bytes(&desc).unwrap_or_else(|e| panic!("{at}: the leaf refuses it: {e}"));
             assert_eq!(plan.staging, (loan.narrow_bytes + lent_bytes + ring).div_ceil(256) * 256, "{at}: the block before the ring");
-            // Without lending, no loan: the whole cache's pools and no block.
+            // A loan on a load that lends no ring: refused by name, not dropped.
             let unlent = EngineOptions { lend: None, ..with.clone() };
-            let pools = residency_pools(&unlent, &catalog, &traffic).expect("pools without lending");
-            let whole = residency_pools(&EngineOptions { lend: None, ..base.clone() }, &catalog, &traffic).expect("pools");
-            assert_eq!(pools.cache.capacity(), whole.cache.capacity(), "{at}: no loan without lending");
-            assert_eq!(solo_loan(&unlent, &catalog, pools.lend), None, "{at}");
-            let desc = residency_desc(&unlent, &catalog, &pools.cache, &pools.pinned, host_pool, pools.lend);
-            assert_eq!((desc.solo_narrow_bytes, desc.solo_lent_bytes), (0, 0), "{at}");
+            assert_eq!(residency_pools(&unlent, &catalog, &traffic), Err(PoolsRefused::SoloLoanUnlent), "{at}");
         }
+    }
+
+    /// GitHub #934 (ADR 0113, #923): the floor check reads the cache writing
+    /// has. The plan checks the floor on the whole expert cache it left
+    /// ([`plan_cache_request`]); on a load with the solo read's loan writing
+    /// has the class pools' own slots and the loan's lent slots, lent at load
+    /// and at every round after (the ring's hand-back leaves them), which hold
+    /// that cache per class and in bytes but for the trimming that fits the
+    /// loan's slots to its bytes.
+    #[test]
+    fn the_floor_check_reads_the_cache_writing_has_on_the_solo_read_s_loan() {
+        let (catalog, traffic) = flash_next_like_catalog();
+        let tables = residency_table_bytes(48, 512, 8192, u64::from(LOOKAHEAD_WIDTH));
+        let vram = offloaded_vram(&catalog, tables, 7_770_000_000);
+        let loan = SoloLoan { narrow_tokens: 2048, narrow_bytes: 300_000_256, lent_bytes: 909_999_872 };
+        let options = EngineOptions {
+            prefill_chunk_tokens: 8192,
+            max_context_tokens: 262_144,
+            decode_lanes: 3,
+            expert_cache_bytes: vram.expert_cache_bytes,
+            expert_split: ExpertSplit::Lru(4 << 30),
+            lend: Some(ExpertLend { after_rounds: 4, extent_bytes: 64 << 20 }),
+            solo_loan: Some(loan),
+            ..EngineOptions::default()
+        };
+        let floor = vram.expert_cache_bytes + 1;
+        let checked = plan_expert_cache(&plan_cache_request(&vram, tables, floor, true, &options, &catalog, &traffic)).expect("the plan's split");
+        assert!(checked.below_floor, "the check reads the whole cache, {} bytes", vram.expert_cache_bytes);
+        let pools = residency_pools(&options, &catalog, &traffic).expect("the load's pools");
+        let loan_slots = pools.solo_lend.expect("the loan's lent slots").slots;
+        let writing: [u32; KClass::COUNT] = std::array::from_fn(|c| pools.cache.capacity()[c] + loan_slots[c]);
+        let bytes = |slots: &[u32; KClass::COUNT]| -> u64 { (0..KClass::COUNT).map(|c| u64::from(slots[c]) * catalog.slot_bytes_at(c)).sum() };
+        for c in 0..KClass::COUNT {
+            assert!(writing[c].abs_diff(checked.capacity()[c]) <= 64, "class {c}: writing has {} slots, the check {}", writing[c], checked.capacity()[c]);
+        }
+        let (has, read) = (bytes(&writing), bytes(&checked.capacity()));
+        assert!(has.abs_diff(read) < 64 * catalog.slot_bytes(KClass::ALL[3]), "writing has {has} bytes, the check read {read}");
     }
 
     /// The sidecar's `expert_traffic`, layer after layer, as the residency's

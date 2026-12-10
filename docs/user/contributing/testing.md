@@ -96,8 +96,12 @@ the other. They are no configuration fields: `GET /v1/config` and
   Unset, the 27B runs ignis's own on every card, and from 0.12.0 so does
   Qwen4-35B-A3B, while Flash-Next runs the vendored kernels: from 0.12.0 the
   variable names Flash-Next's and Qwen4-35B-A3B's route too, where the 0.11
-  releases ignore it. Any other value refuses the load, naming the variable.
-  The 27B's load logs the route it runs, under
+  releases ignore it. On ignis's own kernels, Qwen4-35B-A3B's and
+  Flash-Next's chunk preparation multiplies on the tensor cores with an fp32
+  accumulator on an RTX 50 or RTX PRO card, and on the CUDA cores, as the
+  27B's does, on an RTX 30 or RTX 40 card (the full-rate rule). Any other value
+  refuses the load, naming the variable. The 27B's load logs the route it
+  runs, under
   `ignis.runtime.prefill_routes`, with the trellis prefill and the prompt
   attention band beside it, and its VRAM plan is sized for that route. The
   sm_86 gate's quality leg ([Releases](releases.md)) names `ours` beside the
@@ -113,13 +117,16 @@ the other. They are no configuration fields: `GET /v1/config` and
   value refuses the load, naming the variable. The load logs what it runs
   under `ignis.model.loaded` (`second_tail_cut`: `true` only where it cuts a
   second time).
-- `IGNIS_SOLO_LOAN=0` plans an expert model's solo-width scratch for the
-  whole load at each model load, as before
-  [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan):
-  the plan's expert cache is that much smaller and the wider width's buffers
+- `IGNIS_SOLO_LOAN=0`, from 0.12.0, plans an expert model's solo-width
+  scratch for the whole load at each model load, as before
+  [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan)
+  and as the 0.11 releases do whatever it says: the plan's expert cache is that much smaller and the wider width's buffers
   are the program's own, the comparison a measurement of the loan needs. The
   solo reads run the same kernels at the same width either way, so the output
-  is the same. Unset, or `1`, the loan runs where it can; any other value
+  is the same, at a solo width you name: under `auto`, from 0.12.0, it also
+  keeps Qwen4-35B-A3B's solo width at the prefill chunk
+  ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)),
+  whose reads differ from a wider width's. Unset, or `1`, the loan runs where it can; any other value
   refuses the load, naming the variable. The load logs what it runs under
   `ignis.runtime.solo_loan` (`solo_loan`: `on` or `off`).
 - `IGNIS_HQ_DECODE_ATTENTION=ours|vendored` picks the attention
@@ -402,30 +409,38 @@ the other. They are no configuration fields: `GET /v1/config` and
   `ignis_kernel_moe_experts_test` at both models' sizes, which also holds its
   accumulator at each width to the digest the route's first kernels wrote: a
   faster schedule of the route keeps every bit (GitHub #940).
-- `IGNIS_ROUTER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
-  chunks the router of earlier releases back, the comparison a speed or KLD
-  measurement of the router needs (GitHub #930). Unset, or `1`, a prompt
+- `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
+  load's prompt chunks the router of earlier releases back, the comparison a
+  speed or KLD measurement of the router needs (GitHub #930); the 0.11
+  releases run that router and do not read the variable. Unset, or `1`, a prompt
   chunk's router and its lookahead compute their logits on the tensor cores,
-  on any card of compute capability 8.0 or more: the same BF16 inputs and
-  fp32 sums, in another order, so a logit's last bits move and a near-tie may
-  pick another expert (`ignis_kernel_moe_router_test` counts them); a
-  token's logits do not depend on the chunk's width or where it is cut. A
-  decode or verify round keeps the fp32 router either way. `0` makes a prompt
-  chunk's router the decode rounds' one, bit for bit. A Qwen4-35B-A3B or
-  Flash-Next load reads it at each load; any other value refuses that load,
-  naming the variable. A 27B load never reads it.
-- `IGNIS_FN_INDEXER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
-  chunks the QSA indexer's block scores on the CUDA cores back, the
-  comparison a speed measurement of the tensor cores' route needs. Unset, or
+  on an RTX 50 or RTX PRO card (compute capability 12.0): the same BF16
+  inputs and fp32 sums, in another order, so a logit's last bits move and a
+  near-tie may pick another expert (`ignis_kernel_moe_router_test` counts
+  them); a token's logits do not depend on the chunk's width or where it is
+  cut. A decode or verify round keeps the fp32 router either way. `0` makes a
+  prompt chunk's router the decode rounds' one, bit for bit. An RTX 30 or RTX
+  40 card runs the fp32 router whatever the variable says, as it runs the
+  tensor cores' fp32 sums at half rate (the full-rate rule,
+  `mk/full-rate-kernels.txt`): there it has nothing to switch. A
+  Qwen4-35B-A3B or Flash-Next load reads it at each load; any other value
+  refuses that load, naming the variable. A 27B load never reads it.
+- `IGNIS_FN_INDEXER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or
+  Flash-Next load's prompt chunks the QSA indexer's block scores on the CUDA
+  cores back, the comparison a speed measurement of the tensor cores' route
+  needs; the 0.11 releases score there and do not read the variable. Unset, or
   `1`, a prompt chunk scores its rows against the lane's block keys on BF16
-  tensor cores with fp32 accumulation, on every card; the sums run in another
-  order, so a score may differ in its last bits and a block at a near-tie of
-  the selection may change (`ignis_kernel_flash_next_indexer_test` bounds
-  both against the CUDA cores' route and counts those blocks). Decode and
-  verify rounds score on the CUDA cores either way. A Qwen4-35B-A3B or
-  Flash-Next load reads it at each load; any other value refuses that load,
-  naming the variable. A 27B load never reads it.
-- `IGNIS_FN_PROMPT_PAIRS=1` gives Qwen4-35B-A3B's prompt chunks on
+  tensor cores with fp32 accumulation, on an RTX 50 or RTX PRO card; the
+  sums run in another order, so a score may differ in its last bits and a
+  block at a near-tie of the selection may change
+  (`ignis_kernel_flash_next_indexer_test` bounds both against the CUDA cores'
+  route and counts those blocks). Decode and verify rounds score on the CUDA
+  cores either way. An RTX 30 or RTX 40 card scores on the CUDA cores
+  whatever the variable says (the full-rate rule): there it has nothing to
+  switch. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any other
+  value refuses that load, naming the variable. A 27B load never reads it.
+- `IGNIS_FN_PROMPT_PAIRS=1`, from 0.12.0 (the 0.11 releases do not read
+  it), gives Qwen4-35B-A3B's prompt chunks on
   hq-e8-2b KV past the first 2,051 tokens a sparse attention that attends
   two neighbouring rows together, the keys both rows list read once for both
   (GitHub #932), the comparison a speed or quality measurement of the pairs
@@ -435,9 +450,11 @@ the other. They are no configuration fields: `GET /v1/config` and
   whose neighbour is outside the chunk keeps the one-row form's bits
   (`ignis_kernel_flash_next_sparse_attention_qwen4_test`), so under `1` a
   chunk cut between two neighbours moves both rows' bits, as a cut off the
-  gated delta net's 64-token steps moves a prompt's anyway. Read at each
-  attention call, so a graph keeps the form its capture read; any other
-  value fails the call, naming the variable. Flash-Next and the 27B never
+  gated delta net's 64-token steps moves a prompt's anyway. The pairs run on
+  an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40 card attends one row
+  at a time whatever the variable says (the full-rate rule), so there it has
+  nothing to switch. A Qwen4-35B-A3B load reads it at each load; any other
+  value refuses that load, naming the variable. Flash-Next and the 27B never
   read it.
 - `IGNIS_NVFP4_PROMPT_SCALES=token|static` picks, at each load of
   Qwen4-35B-A3B's NVFP4 file, the scale its routed experts quantize a prompt

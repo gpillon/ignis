@@ -50,6 +50,7 @@
 #include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
+#include "../full_rate.h"
 #include "../gdn_prefill.h"
 #include "../moe_common.cuh"
 #include "../permitted_tokens.h"
@@ -1075,6 +1076,8 @@ Nvfp4Prompt nvfp4_prompt_switches() {
   return p;
 }
 
+bool prompt_pairs_switch() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1086,17 +1089,39 @@ FlashNextModel::~FlashNextModel() {
   gpu_clock.destroy();
   // GitHub #934: buffers carved in the residency's solo block are views; the residency frees it.
   if (solo_base != nullptr) {
-    for (std::unique_ptr<ninfer::DeviceBuffer> *buffer : solo_buffers(*this)) {
-      if (*buffer != nullptr) (*buffer)->p = nullptr;
+    for (const SoloBuffer &buffer : solo_buffers(*this)) {
+      if (*buffer.buffer != nullptr) (*buffer.buffer)->p = nullptr;
     }
   }
 }
 
-std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel &fn) {
-  return {&fn.slots,        &fn.positions,     &fn.mtp_slots,      &fn.residual,         &fn.x,
-          &fn.y,            &fn.injections,    &fn.token_ids,      &fn.ngram_rows,       &fn.moe_workspace,
-          &fn.moe_acc,      &fn.router_ids,    &fn.router_weights, &fn.router_logits,    &fn.lookahead_ids,
-          &fn.lookahead_weights, &fn.lookahead_logits, &fn.shared_h, &fn.shared_out, &fn.mtp_tokens};
+std::vector<SoloBuffer> solo_buffers(FlashNextModel &fn) {
+  const Geometry &g = fn.g;
+  const ignis_moe_geometry moe = g.moe();
+  const auto rows = static_cast<std::size_t>(fn.rows());
+  const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
+  // The same bytes at every width first: the lanes' slots and positions (a vision load's rope
+  // deltas after them) and the MTP head's slot table, which the load uploads once.
+  std::vector<SoloBuffer> out = {{&fn.slots, lanes * sizeof(int32_t)}, {&fn.positions, positions_bytes(fn)}};
+  if (fn.mtp != nullptr) out.push_back({&fn.mtp_slots, static_cast<std::size_t>(g.experts) * 2 * sizeof(ignis_moe_slot)});
+  out.insert(out.end(), {{&fn.residual, rows * g.residual_width() * 2},
+                         {&fn.x, rows * g.hidden * 2},
+                         {&fn.y, rows * g.hidden * 2},
+                         {&fn.injections, 2 * rows * g.streams * sizeof(float)},
+                         {&fn.token_ids, rows * sizeof(int32_t)},
+                         {&fn.ngram_rows, rows * g.ngram_heads * g.ngram_row_bytes()},
+                         {&fn.moe_workspace, ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens)},
+                         {&fn.moe_acc, rows * g.hidden * sizeof(int64_t)},
+                         {&fn.router_ids, rows * g.experts_per_token * sizeof(int32_t)},
+                         {&fn.router_weights, rows * g.experts_per_token * sizeof(float)},
+                         {&fn.router_logits, rows * g.experts * sizeof(float)},
+                         {&fn.lookahead_ids, rows * g.experts_per_token * sizeof(int32_t)},
+                         {&fn.lookahead_weights, rows * g.experts_per_token * sizeof(float)},
+                         {&fn.lookahead_logits, rows * g.experts * sizeof(float)},
+                         {&fn.shared_h, rows * g.shared_intermediate * sizeof(__nv_bfloat16)},
+                         {&fn.shared_out, rows * g.hidden * sizeof(float)}});
+  if (fn.mtp != nullptr) out.push_back({&fn.mtp_tokens, rows * sizeof(int32_t)});
+  return out;
 }
 
 std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, uint64_t count,
@@ -1400,42 +1425,18 @@ ignis_model_reservations reserved(const ignis_model &model) {
 }
 
 int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error) {
-  const Geometry &g = fn.g;
   fn.prefill_chunk_tokens = width;
   const Sizes s = plan_sizes(fn);
-  const auto rows = static_cast<std::size_t>(fn.rows());
   const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
-  const ignis_moe_geometry moe = g.moe();
   auto *base = static_cast<unsigned char *>(fn.solo_base);
   std::size_t used = 0;
-  const auto take = [&](std::unique_ptr<ninfer::DeviceBuffer> &buffer, std::size_t bytes) {
+  for (const SoloBuffer &each : solo_buffers(fn)) {
+    std::unique_ptr<ninfer::DeviceBuffer> &buffer = *each.buffer;
     if (buffer == nullptr) buffer = std::make_unique<ninfer::DeviceBuffer>();
     buffer->p = base + used;
-    buffer->bytes = aligned(bytes);
+    buffer->bytes = aligned(each.bytes);
     used += buffer->bytes;
-  };
-  // The same bytes at every width first: the lanes' slots and positions (a vision load's rope
-  // deltas after them) and the MTP head's slot table, which the load uploads once.
-  take(fn.slots, lanes * sizeof(int32_t));
-  take(fn.positions, positions_bytes(fn));
-  if (fn.mtp != nullptr) take(fn.mtp_slots, static_cast<std::size_t>(g.experts) * 2 * sizeof(ignis_moe_slot));
-  take(fn.residual, rows * g.residual_width() * 2);
-  take(fn.x, rows * g.hidden * 2);
-  take(fn.y, rows * g.hidden * 2);
-  take(fn.injections, 2 * rows * g.streams * sizeof(float));
-  take(fn.token_ids, rows * sizeof(int32_t));
-  take(fn.ngram_rows, rows * g.ngram_heads * g.ngram_row_bytes());
-  take(fn.moe_workspace, ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens));
-  take(fn.moe_acc, rows * g.hidden * sizeof(int64_t));
-  take(fn.router_ids, rows * g.experts_per_token * sizeof(int32_t));
-  take(fn.router_weights, rows * g.experts_per_token * sizeof(float));
-  take(fn.router_logits, rows * g.experts * sizeof(float));
-  take(fn.lookahead_ids, rows * g.experts_per_token * sizeof(int32_t));
-  take(fn.lookahead_weights, rows * g.experts_per_token * sizeof(float));
-  take(fn.lookahead_logits, rows * g.experts * sizeof(float));
-  take(fn.shared_h, rows * g.shared_intermediate * sizeof(__nv_bfloat16));
-  take(fn.shared_out, rows * g.hidden * sizeof(float));
-  if (fn.mtp != nullptr) take(fn.mtp_tokens, rows * sizeof(int32_t));
+  }
   const std::size_t scratch_at = used;
   used += s.prefill_scratch;
   const uint64_t room = width == fn.narrow_tokens ? fn.solo_narrow_bytes : fn.solo_wide_bytes;
@@ -1452,9 +1453,12 @@ int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaS
   }
   model.prefill_scratch_bytes = s.prefill_scratch;
   if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
-  const ignis_moe_workspace workspace = moe_workspace(fn);
-  if (ignis_moe_workspace_init(&workspace, static_cast<int64_t *>(fn.moe_acc->p), stream) != 0) {
-    *error = std::string("ignis_moe_workspace_init at ") + std::to_string(width) + " tokens: " + ignis_moe_last_error();
+  // The MoE workspace and its accumulator zeroed, as ignis_moe_workspace_init leaves them, with no
+  // second ignis_moe_prepare: the load prepared the device once and read its switches then.
+  const std::string at = " at " + std::to_string(width) + " tokens";
+  if (!check_cuda(cudaMemsetAsync(fn.moe_workspace->p, 0, fn.moe_workspace->bytes, stream), "zeroing the MoE workspace" + at,
+                  error) ||
+      !check_cuda(cudaMemsetAsync(fn.moe_acc->p, 0, fn.moe_acc->bytes, stream), "zeroing the MoE accumulator" + at, error)) {
     return -1;
   }
   return 0;
@@ -1472,11 +1476,20 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = std::string("the expert residency does not fit the model: ") + ignis_residency_last_error();
     return -1;
   }
+  // GitHub #926, the full-rate rule (full_rate.h): the prompt routes whose tensor-core products
+  // accumulate in fp32 -- the indexer's scores, the Pairs form, the GDN prefill's prepare -- run on a
+  // card that runs that accumulator at full rate, compute capability 12.0 and up; an RTX 30 or RTX 40
+  // card keeps the routes of before, whatever their switches say (each switch is still read, so a
+  // value it does not know refuses the load there too).
+  const bool full_rate = ignis::full_rate::f32_accumulate_here();
+  fn.prompt_gdn_tensor_cores = full_rate;
   // GitHub #856: the residency is admitted before the model loads (flash_next.rs build_residency).
   try {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
     // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
-    fn.prompt_indexer_mma = indexer_mma_switch();
+    fn.prompt_indexer_mma = indexer_mma_switch() && full_rate;
+    // GitHub #932: so is IGNIS_FN_PROMPT_PAIRS, on a load whose prompt chunks run the Pairs form.
+    fn.prompt_pairs = reads_prompt_pairs(g) && prompt_pairs_switch() && full_rate;
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
@@ -1663,10 +1676,10 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     return -1;
   }
   // GitHub #934 (ADR 0113): the solo read's loan -- the buffers carved at the prefill chunk at the
-  // base of the residency's solo block; a span wider than the chunk carves them at the solo width
-  // over the block's loan (program_prefill).
-  // An image encodes in the scratch at the chunk and the ring (the plan's item bound is the one at
-  // the chunk): the hand-back before an encode leaves the loan free, and nothing encodes there.
+  // base of the residency's solo block, and the loan lent to the expert cache; a span wider than the
+  // chunk takes it back and carves them at the solo width over it (program_prefill).
+  // An item past the chunk's scratch and the ring takes the loan to encode, as a wide span does
+  // (vision_encode.cu): the plan's item bound is the one at the solo width, as without the loan.
   if (fn.narrow_tokens != 0) {
     if (ignis_residency_solo_block(fn.residency, &fn.solo_base, &fn.solo_narrow_bytes, &fn.solo_wide_bytes) != 0) {
       *error = std::string("a load at a narrower chunk than its solo width (solo_narrow_tokens) needs its residency's "
@@ -1676,6 +1689,11 @@ int32_t finish_load(ignis_model &model, std::string *error) {
       return -1;
     }
     if (carve_solo(model, fn, fn.narrow_tokens, model.stream, error) != 0) return -1;
+    // Lent to the expert cache from the start, so writing has it at every round.
+    if (ignis_residency_lend_solo(fn.residency, model.stream) != 0) {
+      *error = std::string("lending the solo read's loan to the expert cache: ") + ignis_residency_last_error();
+      return -1;
+    }
   }
   // GitHub #557: the embedding pool, the 27B's pages at this model's width: in VRAM, or under the
   // host residency in mapped pinned host memory, which the host plan counted -- a host that will
@@ -1769,10 +1787,12 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   return check_cuda(cudaStreamSynchronize(model.stream), "the load's synchronize", error) ? 0 : -1;
 }
 
-int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
-                        uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
-                        const ignis_prefill_options *options, float *out_logits,
-                        const ignis_ngram_rows_source *source) {
+namespace {
+
+// program_prefill's span, at the width its buffers are carved at now.
+int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
+                     uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
+                     const ignis_prefill_options *options, float *out_logits, const ignis_ngram_rows_source *source) {
   const auto refuse = [](const std::string &why) {
     step::set_error("ignis_program_prefill: " + why);
     return -1;
@@ -1850,29 +1870,6 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   if (fn.draft_vocab != nullptr && draft_vocab::note_prompt(*fn.draft_vocab, token_ids, num_tokens, stream) != 0) {
     return refuse(std::string("the draft vocabulary's context rows: ") + fn_last_error());
   }
-  // GitHub #934 (ADR 0113): a span wider than the prefill chunk on a load with the solo read's loan
-  // runs at the solo width, its buffers carved over the solo block's loan, which the hand-back
-  // before the span gave back (refused while lent); they are carved back at the chunk when it ends,
-  // however it ends, at the addresses the captured rounds read.
-  struct NarrowAgain {
-    ignis_model *model;
-    FlashNextModel *fn;
-    cudaStream_t stream;
-    ~NarrowAgain() {
-      if (fn == nullptr) return;
-      std::string why;
-      // Fits by construction (the load carved it); a failure is the stream's and fails the next call.
-      (void)carve_solo(*model, *fn, fn->narrow_tokens, stream, &why);
-    }
-  } narrow_again{model, nullptr, stream};
-  if (fn.solo_tokens != 0 && num_tokens > fn.narrow_tokens) {
-    if (ignis_residency_take_solo(fn.residency, stream) != 0) {
-      return refuse(std::string("the solo read's loan: ") + ignis_residency_last_error());
-    }
-    narrow_again.fn = &fn;
-    if (std::string why; carve_solo(*model, fn, fn.solo_tokens, stream, &why) != 0) return refuse(why);
-  }
-
   uint64_t offset = 0;
   while (offset < num_tokens) {
     const auto chunk = static_cast<int32_t>(std::min<uint64_t>(fn.prefill_chunk_tokens, num_tokens - offset));
@@ -1912,8 +1909,12 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
       // `0`; the MTP head's entries (below) append their keys and score nothing.
       batch.indexer_mma = fn.prompt_indexer_mma;
-      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place.
+      // GitHub #932: a listed attention call attends its rows in pairs under the load's switch.
+      batch.prompt_pairs = fn.prompt_pairs;
+      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place, its
+      // prepare's products on the tensor cores where the card runs them at full rate.
       batch.gdn_prefill_ours = model->gdn_prefill_ours;
+      batch.gdn_prefill_tensor_cores = fn.prompt_gdn_tensor_cores;
       batch.prompt_slot = seq->slot;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
@@ -2018,7 +2019,10 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // prefill_graphs_line; the review of #866). Its late rows are taken before the capture, as
       // the forward would take them: the card runs nothing while a capture is taken, so the host's
       // gather overlaps nothing there, and the fill runs outside it.
-      const bool graphed = fn.prefill_graphs.on() && chunk == static_cast<int32_t>(fn.prefill_chunk_tokens) &&
+      // GitHub #934: the full width is the load's widest, its solo width under the solo read's loan,
+      // as on a load without it: a chunk at the loan's narrower width runs eagerly, as it did there.
+      const bool graphed = fn.prefill_graphs.on() &&
+                           chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens)) &&
                            options->media == nullptr && !multimodal && !shifted && fn.dflash2 == nullptr;
       if (late) {
         fn.late_rows = FlashNextModel::LateRows{source, late_host.data(), num_tokens * row_bytes, chunk * row_bytes};
@@ -2196,6 +2200,62 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   model->last_step_kernel_count = static_cast<uint64_t>(g.layers);
   model->last_step_graph_launches = 0;
   return 0;
+}
+
+}  // namespace
+
+int32_t take_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error) {
+  FlashNextModel &fn = *model.flash_next;
+  if (fn.solo_tokens == 0) return 0;
+  if (ignis_residency_take_solo(fn.residency, stream) != 0) {
+    *error = std::string("the solo read's loan: ") + ignis_residency_last_error();
+    return -1;
+  }
+  return carve_solo(model, fn, fn.solo_tokens, stream, error);
+}
+
+int32_t return_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error) {
+  FlashNextModel &fn = *model.flash_next;
+  if (fn.solo_tokens == 0) return 0;
+  if (carve_solo(model, fn, fn.narrow_tokens, stream, error) != 0) return -1;
+  if (ignis_residency_lend_solo(fn.residency, stream) != 0) {
+    *error = std::string("lending the solo read's loan to the expert cache again: ") + ignis_residency_last_error();
+    return -1;
+  }
+  return 0;
+}
+
+int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
+                        uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
+                        const ignis_prefill_options *options, float *out_logits,
+                        const ignis_ngram_rows_source *source) {
+  if (model == nullptr || model->flash_next == nullptr) {
+    step::set_error("ignis_program_prefill: no Flash-Next program");
+    return -1;
+  }
+  // GitHub #934 (ADR 0113): a span wider than the prefill chunk on a load with the solo read's loan
+  // runs at the solo width, its buffers carved over the loan, which it takes from the expert cache's
+  // LRU for the span alone; when the span ends, however it ends, they are carved back at the chunk
+  // and the loan is lent to the cache again, before any lane is decode-ready. A failure to give it
+  // back reaches the caller, after the span's own.
+  const FlashNextModel &fn = *model->flash_next;
+  const bool wide = fn.solo_tokens != 0 && num_tokens > fn.narrow_tokens;
+  if (std::string why; wide && take_solo_loan(*model, model->stream, &why) != 0) {
+    step::set_error("ignis_program_prefill: " + why);
+    // A take that carved part of the way leaves the buffers at the chunk again.
+    if (std::string back; return_solo_loan(*model, model->stream, &back) != 0) {
+      step::set_error("ignis_program_prefill: " + why + "; giving the loan back: " + back);
+    }
+    return -1;
+  }
+  const int32_t ran =
+      prefill_span(model, pool, seq, token_ids, num_tokens, start_position, sampling, options, out_logits, source);
+  if (std::string why; wide && return_solo_loan(*model, model->stream, &why) != 0) {
+    step::set_error(ran == 0 ? "ignis_program_prefill: " + why
+                             : std::string(ignis_step_last_error()) + "; and giving the solo read's loan back: " + why);
+    return -1;
+  }
+  return ran;
 }
 
 namespace {

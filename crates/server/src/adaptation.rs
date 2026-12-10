@@ -479,6 +479,35 @@ impl<T> ExpertLadder<T> {
             Self::NotLowered { plan, .. } => (plan, Vec::new()),
         }
     }
+
+    /// The plan the load would run, `None` where the ladder came to a
+    /// refusal.
+    pub fn plan(&self) -> Option<&T> {
+        match self {
+            Self::AsConfigured(plan) | Self::Lowered { plan, .. } | Self::NotLowered { plan: Ok(plan) } => Some(plan),
+            Self::NotLowered { plan: Err(_) } => None,
+        }
+    }
+}
+
+/// An expert model's `auto` solo width (GitHub #935): `plan` of each of
+/// `widths`, widest first, the first whose plan `lends` (keeps the solo
+/// read's loan, ADR 0113) kept, a width `plan` refuses passed over; where
+/// none is, `plan` of the prefill chunk (`None`), whose refusal is the
+/// load's.
+pub fn widest_lent_solo<P, E>(
+    widths: &[u32],
+    mut plan: impl FnMut(Option<u32>) -> Result<P, E>,
+    lends: impl Fn(&P) -> bool,
+) -> Result<P, E> {
+    for &width in widths {
+        if let Ok(planned) = plan(Some(width)) {
+            if lends(&planned) {
+                return Ok(planned);
+            }
+        }
+    }
+    plan(None)
 }
 
 /// Whether a context whose plan is `left` short, below one `shortfall`
@@ -991,6 +1020,51 @@ mod tests {
             assert_eq!(kept(result).attempt, start, "{solo:?}");
             assert_eq!(attempts, [start], "{solo:?}");
         }
+    }
+
+    /// GitHub #935: an expert model's `auto` solo width is the widest whose
+    /// plan keeps the solo read's loan, planned widest first and no further;
+    /// a width whose plan errs is passed over; where none keeps it (every
+    /// expert on the card, the loan off) the prefill chunk's plan, whose
+    /// refusal is the load's.
+    #[test]
+    fn auto_keeps_the_widest_solo_width_whose_plan_keeps_the_loan() {
+        // A plan: the width planned (`None` the chunk) and whether it keeps the loan.
+        fn run(widths: &[u32], lent: &[u32], erring: &[u32]) -> (Result<(Option<u32>, bool), &'static str>, Vec<Option<u32>>) {
+            let mut planned = Vec::new();
+            let result = widest_lent_solo(
+                widths,
+                |width| {
+                    planned.push(width);
+                    match width {
+                        Some(width) if erring.contains(&width) => Err("refused"),
+                        Some(width) => Ok((Some(width), lent.contains(&width))),
+                        None => Ok((None, false)),
+                    }
+                },
+                |&(_, lends)| lends,
+            );
+            (result, planned)
+        }
+        assert_eq!(run(&[8192, 4096], &[8192, 4096], &[]), (Ok((Some(8192), true)), vec![Some(8192)]), "the widest, alone planned");
+        assert_eq!(run(&[8192, 4096], &[4096], &[]), (Ok((Some(4096), true)), vec![Some(8192), Some(4096)]));
+        assert_eq!(run(&[8192, 4096], &[], &[]), (Ok((None, false)), vec![Some(8192), Some(4096), None]), "no loan: the chunk");
+        assert_eq!(run(&[8192, 4096], &[8192, 4096], &[8192]), (Ok((Some(4096), true)), vec![Some(8192), Some(4096)]), "an erring width passed over");
+        assert_eq!(run(&[], &[4096], &[]), (Ok((None, false)), vec![None]), "no width within the bound: the chunk");
+        let refused = widest_lent_solo(&[4096], |width| width.map_or(Err("the chunk's refusal"), |_| Ok(false)), |&lends| lends);
+        assert_eq!(refused, Err("the chunk's refusal"));
+    }
+
+    /// The plan an experts' ladder came to, whichever way, and none where it
+    /// came to a refusal.
+    #[test]
+    fn an_experts_ladder_names_the_plan_it_came_to() {
+        let step = AdaptStep::MaxContext { from: 262_144, to: 131_072, context_step: 16_384, room: Room::ContextPriority(50) };
+        assert_eq!(ExpertLadder::AsConfigured(1).plan(), Some(&1));
+        assert_eq!(ExpertLadder::Lowered { max_context: 131_072, plan: 2, step }.plan(), Some(&2));
+        assert_eq!(ExpertLadder::NotLowered { plan: Ok(3) }.plan(), Some(&3));
+        let refused = VramPlanError::BudgetAboveFree { budget_bytes: 2, free_bytes: 1 };
+        assert_eq!(ExpertLadder::<u32>::NotLowered { plan: Err(refused) }.plan(), None);
     }
 
     /// A named width the plan holds is kept; one it refuses below its

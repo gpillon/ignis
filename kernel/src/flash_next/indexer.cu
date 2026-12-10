@@ -16,8 +16,9 @@
 //                  one page lookup, the grid capped and strided (GitHub #306, step 3). A prompt
 //                  chunk (Batch::indexer_mma) takes score_mma (GitHub #931): the same sum on BF16
 //                  m16n8k16 tensor cores with fp32 accumulation, 64 rows a CTA over a span of
-//                  32-block key stages sized from the card's SM count.
-//   select         one CTA per row: an MSB-first radix select of the k-th largest score, then
+//                  32-block key stages sized from the card's SM count; on a card of compute
+//                  capability 12.0 or more alone (full_rate.h), its body a trap in older cards' code.
+//   select        one CTA per row: an MSB-first radix select of the k-th largest score, then
 //                  the selected blocks in ascending order -- every score above the k-th, and
 //                  the lowest-index blocks among those equal to it -- and the row's tail tokens.
 
@@ -25,6 +26,8 @@
 
 #include "fusion.h"
 #include "rope.cuh"
+
+#include "../full_rate.h"
 
 #include <algorithm>
 #include <cmath>
@@ -404,6 +407,9 @@ __device__ __forceinline__ void load_stage(const Paged &paged, int32_t slot, int
 __global__ void __launch_bounds__(kMmaThreads)
     score_mma_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride,
                      int32_t span) {
+#if !IGNIS_F32_ACCUMULATE_MMA
+  __trap();  // below compute capability 12.0 the prompt route refuses (mma_plan, full_rate.h)
+#else
   extern __shared__ __align__(128) uint8_t mma_smem[];
   const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(mma_smem));
   const uint32_t q_smem = base;
@@ -506,10 +512,12 @@ __global__ void __launch_bounds__(kMmaThreads)
     if (stage + 2 < end) load_stage(paged, slot, stage + 2, tile_blocks, keys);
     cp_async_commit();
   }
+#endif
 }
 
 // The prompt score's launch on the current device: its SM count and the CTAs one SM holds, read
-// (and the kernel's shared-memory attribute set) once per device.
+// (and the kernel's shared-memory attribute set) once per device that runs the route (full_rate.h:
+// its fp32 accumulator at full rate, compute capability 12.0 and up).
 struct MmaPlan {
   int32_t sms = 0;
   int32_t ctas_per_sm = 0;
@@ -527,7 +535,16 @@ Status mma_plan(MmaPlan *out) {
   std::lock_guard<std::mutex> lock(g_mma_plan_mutex);
   MmaPlan &p = g_mma_plans[device];
   if (p.ctas_per_sm == 0) {
-    int sms = 0, ctas = 0;
+    int sms = 0, ctas = 0, major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+      return "indexer: the card does not say its compute capability";
+    }
+    // GitHub #926, the full-rate rule: an RTX 30 or RTX 40 card runs the fp32 accumulator at half rate,
+    // and the load leaves its prompt chunks on the CUDA cores' route (program.cu finish_load).
+    if (!ignis::full_rate::f32_accumulate(major)) {
+      return "indexer: the prompt score on the tensor cores runs from compute capability 12.0 (the full-rate "
+             "rule); this card scores on the CUDA cores";
+    }
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0 ||
         cudaFuncSetAttribute(score_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmemBytes) !=
             cudaSuccess ||

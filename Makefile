@@ -859,7 +859,7 @@ bench-qwen4: ## Qwen4-35B-A3B on the card: one table and the profile's defaults 
 # recorded agent requests are QWEN4_AGENT_TRACE's (never committed: without
 # the file the run says so and measures the rest).
 # QWEN4_COMPARE_ARGS passes the rest (--drafting, --at-once, --starts, --16gb,
-# --smoke).
+# --solo-widths, --read-tokens, --smoke).
 QWEN4_BASELINE ?=
 QWEN4_CANDIDATE ?= $(SERVER_BIN)
 QWEN4_COMPARE_OUT ?= .scratch/qwen4-compare
