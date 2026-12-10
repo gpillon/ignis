@@ -43,4 +43,6 @@ taken for the **solo read** alone:
   and its lend after it; between the spans of one read nothing fills its slots.
 - Qwen4-35B-A3B's `auto` solo width widens only on a plan that keeps the loan (#935), within the bound
   `model.prefill_chunk_solo_wait` sets on a request's wait during a solo read; a served measurement decides that
-  bound's default.
+  bound's default, and the served measurement of #926 holds the default the field carries: a short request's wait 
+  during a solo read stays inside it, at no loss in KLD past #866's rule 
+  ([finding](../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)).

@@ -3,8 +3,8 @@
 // (moe_set.cuh), in a translation unit of its own so the router's FP32 kernels (moe_router.cu), the
 // decode rounds' and this route's oracle, keep their code as it was.
 //
-// logits[T][E] = x[T][H] . W[E][H]^T: mma.m16n8k16 on BF16 operands with fp32 accumulation, which a
-// card runs at full rate from compute capability 12.0 alone (full_rate.h): the route runs there, and
+// logits[T][E] = x[T][H] . W[E][H]^T: mma.m16n8k16 on BF16 operands with fp32 accumulation, which
+// the full-rate rule leaves to compute capability 12.0 and up (full_rate.h): the route runs there, and
 // on an RTX 30 or RTX 40 card the FP32 route runs, its body compiled out of their code (a trap, never
 // launched). A CTA of four warps (2 x 2) takes a BM x BN tile of the logits; the k
 // loop stages 64 columns of its x rows and W rows a step (cp.async, three stages, each 16-byte unit
@@ -176,8 +176,8 @@ int32_t prepare_router_mma(int device) {
   cudaError_t err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
   if (err == cudaSuccess) err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
   if (err == cudaSuccess) err = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-  // The BF16 MMA's fp32 accumulator at full rate (full_rate.h: compute capability 12.0 and up; an RTX
-  // 30 or RTX 40 card runs it at half rate, and the full-rate rule keeps this route off it), and the
+  // The BF16 MMA's fp32 accumulator outside the full-rate rule (full_rate.h: compute capability 12.0
+  // and up; an RTX 30 or RTX 40 card runs it at half rate, and the rule keeps this route off it), and the
   // widest tile's stages its shared memory; a device without either keeps the FP32 route.
   if (err == cudaSuccess && on &&
       (!ignis::full_rate::f32_accumulate(major) || optin < static_cast<int>(smem_bytes<64, 128>()))) {

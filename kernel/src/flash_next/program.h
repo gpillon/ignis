@@ -208,7 +208,7 @@ struct FlashNextModel {
   bool prompt_pairs = false;
   // GitHub #933, #926: a load's prompt chunks run the GDN prefill's prepare on the tensor cores
   // (gdn_prefill.h Products::TensorCores) where they take ignis's own GDN prefill: set by finish_load
-  // on a card that runs their fp32 accumulator at full rate (full_rate.h), the CUDA cores' form, the
+  // on a card the full-rate rule leaves their fp32 accumulator to (full_rate.h), the CUDA cores' form, the
   // 27B's, elsewhere (Batch::gdn_prefill_tensor_cores). The full-rate rule also leaves
   // prompt_indexer_mma and prompt_pairs off on such a card.
   bool prompt_gdn_tensor_cores = false;

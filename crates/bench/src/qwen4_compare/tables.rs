@@ -20,7 +20,11 @@ pub fn render(record: &Record) -> String {
         let on = if own { format!(", on {}", build.artifact(record)) } else { String::new() };
         out.push_str(&format!("{}: {}{on}\n", build.name, build.server));
     }
-    out.push_str(if record.simulated_16gb { SIXTEEN_GB } else { "The whole card.\n" });
+    out.push_str(match record.small_card() {
+        Some(SmallCard::Gb16) => SIXTEEN_GB,
+        Some(SmallCard::Gb12) => TWELVE_GB,
+        None => "The whole card.\n",
+    });
     match &record.agent_requests {
         Ok(sent) => out.push_str(&format!("{sent} recorded agent requests.\n")),
         Err(e) => out.push_str(&format!("{e}: they were not measured.\n")),
@@ -87,6 +91,11 @@ pub fn render(record: &Record) -> String {
 /// GitHub #929: what a run at `--16gb` loads.
 const SIXTEEN_GB: &str = "A 16 GB card's plan, simulated by a VRAM budget: the RTX 5060 Ti 16 GB's under Linux, less its CUDA context, \
 plus this host's, on the rtx-16gb profile at 262,144 tokens and 4 lanes.\n";
+
+/// GitHub #936: what a run at `--12gb` loads.
+const TWELVE_GB: &str = "A 12 GB card's plan, simulated by a VRAM budget: the RTX 5070's under Linux (11.81 GB), less its CUDA \
+context (the RTX 5060 Ti 16 GB's, the RTX 5070's not recorded), plus this host's, on the rtx-12gb profile at 262,144 tokens, \
+4 lanes and a 4,096-token chunk.\n";
 
 /// GitHub #929: the prompt read stage by stage, one table for each cold
 /// prompt the starts under the profiler read alone: each build's stages in ms
@@ -266,7 +275,7 @@ fn room_section(record: &Record) -> String {
         .iter()
         .filter_map(|build| {
             let plan = build.traced_plan?;
-            let missed = if record.simulated_16gb && !plan.is_16gb() { ": not a 16 GB card's budget" } else { "" };
+            let missed = record.small_card().filter(|&card| !plan.is_of(card)).map_or(String::new(), |card| format!(": not a {} card's budget", card.name()));
             Some(format!(
                 "- {}, under the profiler: a budget of {} B (its CUDA context {} B), an expert cache of {} B{missed}\n",
                 build.name,

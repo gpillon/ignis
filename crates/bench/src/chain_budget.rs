@@ -401,6 +401,20 @@ pub struct Stage {
     /// On the card the read is projected onto: `ms` times its kernels'
     /// projected durations over their measured ones.
     pub projected_ms: Option<f64>,
+    /// GitHub #936: its kernels as the trace names them, the longest at work
+    /// first, so the record says which route ran; a record saved before has
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernels: Vec<KernelTime>,
+}
+
+/// GitHub #936: a kernel of a stage, its launches in the read and their time
+/// at work, ms, beside other kernels or not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KernelTime {
+    pub name: String,
+    pub launches: u64,
+    pub ms: f64,
 }
 
 /// One prompt read alone, off a profiler's trace (GitHub #929): from its
@@ -470,6 +484,8 @@ impl Read {
 struct TracedKernel {
     start: u64,
     end: u64,
+    /// Its name's place in the trace's names.
+    name: usize,
     group: usize,
     class: Class,
     grid: u64,
@@ -519,7 +535,7 @@ pub fn reads(trace: impl BufRead) -> Result<Vec<Read>, String> {
     let (registers, shared) = (column("Reg/Trd")?, [column("StcSMem (MB)")?, column("DymSMem (MB)")?]);
 
     let groups = group_names();
-    let mut known: HashMap<String, (usize, Class)> = HashMap::new();
+    let (mut known, mut names): (HashMap<String, (usize, Class, usize)>, Vec<String>) = (HashMap::new(), Vec::new());
     let (mut kernels, mut host_copies, mut card) = (Vec::new(), Vec::new(), String::new());
     for line in lines {
         let line = line.map_err(|e| e.to_string())?;
@@ -539,15 +555,16 @@ pub fn reads(trace: impl BufRead) -> Result<Vec<Read>, String> {
         if card.is_empty() {
             card = row.get(device).map_or("", |d| d.trim_matches('"')).to_string();
         }
-        let (group, class) = *known.entry(kernel.to_string()).or_insert_with(|| {
+        let (group, class, id) = *known.entry(kernel.to_string()).or_insert_with(|| {
             let (group, class) = entry_of(kernel);
-            (groups.iter().position(|g| *g == group).expect("every group is numbered"), class)
+            names.push(kernel.to_string());
+            (groups.iter().position(|g| *g == group).expect("every group is numbered"), class, names.len() - 1)
         });
         let product = |of: &[usize; 3]| of.iter().map(|&i| whole(i).unwrap_or(1)).product::<u64>();
         // The profiler gives shared memory in MB of 10^6 bytes, to the kilobyte.
         let megabytes = |i: usize| row.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
         let shared = (shared.iter().map(|&i| megabytes(i)).sum::<f64>() * 1e6).round() as u64;
-        kernels.push(TracedKernel { start: at, end: at + took, group, class, grid: product(&grid), threads: product(&block), registers: whole(registers).unwrap_or(0), shared });
+        kernels.push(TracedKernel { start: at, end: at + took, name: id, group, class, grid: product(&grid), threads: product(&block), registers: whole(registers).unwrap_or(0), shared });
     }
     kernels.sort_by_key(|k| k.start);
     let from = [RTX_5090].into_iter().find(|c| card.contains(c.name));
@@ -565,11 +582,11 @@ pub fn reads(trace: impl BufRead) -> Result<Vec<Read>, String> {
         bursts.push(&kernels[first..]);
     }
     host_copies.sort_unstable();
-    Ok(bursts.into_iter().filter_map(|burst| read_of(burst, &host_copies, &groups, &card, from.as_ref())).collect())
+    Ok(bursts.into_iter().filter_map(|burst| read_of(burst, &host_copies, &groups, &names, &card, from.as_ref())).collect())
 }
 
 /// One burst as a [`Read`]; `None` for one of copies alone.
-fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], card: &str, from: Option<&Card>) -> Option<Read> {
+fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], names: &[String], card: &str, from: Option<&Card>) -> Option<Read> {
     let work: Vec<&TracedKernel> = burst.iter().filter(|k| k.class != Class::Copies).collect();
     let (t0, t1) = (burst.first()?.start, work.iter().map(|k| k.end).max()?);
     // Each instant split evenly among the kernels at work, so overlapping
@@ -615,7 +632,15 @@ fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], 
                     of.iter().map(|k| (k.end - k.start) as f64 * projected(k.class, k.grid, k.threads, k.registers, k.shared, from, &RTX_5060_TI)).sum();
                 ms(took[g]) * carried / measured
             });
-            Stage { name: name.to_string(), classes, ms: ms(took[g]), projected_ms }
+            let mut by_name: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+            for k in &of {
+                let kernel = by_name.entry(k.name).or_default();
+                (kernel.0, kernel.1) = (kernel.0 + 1, kernel.1 + (k.end - k.start));
+            }
+            let mut kernels: Vec<KernelTime> =
+                by_name.into_iter().map(|(id, (launches, ns))| KernelTime { name: names[id].clone(), launches, ms: ms(ns as f64) }).collect();
+            kernels.sort_by(|a, b| b.ms.total_cmp(&a.ms).then_with(|| a.name.cmp(&b.name)));
+            Stage { name: name.to_string(), classes, ms: ms(took[g]), projected_ms, kernels }
         })
         .collect();
     Some(Read {
@@ -1293,6 +1318,24 @@ mod tests {
         // A card the bench has no figures of is not projected.
         let other = reads((HEADER.to_string() + &read_trace("NVIDIA GeForce RTX 4090 (0)")).as_bytes()).unwrap();
         assert!(other[1].onto.is_none() && other[1].stages.iter().all(|s| s.projected_ms.is_none()) && other[1].projected_ms().is_none(), "{other:?}");
+    }
+
+    /// GitHub #936: each stage of a read names its kernels as the trace does,
+    /// with their launches and their time at work, the longest first, so the
+    /// record says which route the read ran.
+    #[test]
+    fn each_stage_of_a_read_names_its_kernels_with_their_launches_and_time() {
+        const MMA: &str = "ignis_moe::qwen4_35b_a3b::<unnamed>::router_logits_mma_kernel<(int)64>";
+        let at = |ms: u64, took: u64, name: &str| shaped(ms, took, 1, 256, 32, 0.0, "NVIDIA GeForce RTX 5090 (0)", name);
+        let trace = [HEADER, &at(0, 10, MMA), &at(10, 30, ROUTER), &at(40, 10, MMA), &at(50, 5, DENSE)].concat();
+        let read = reads(trace.as_bytes()).unwrap().pop().unwrap();
+        let kernels = |stage: &str| read.stages.iter().find(|s| s.name == stage).unwrap_or_else(|| panic!("{stage}: {read:?}")).kernels.clone();
+        let router = [
+            KernelTime { name: format!("{ROUTER}(int)"), launches: 1, ms: 30.0 },
+            KernelTime { name: format!("{MMA}(int)"), launches: 2, ms: 20.0 },
+        ];
+        assert_eq!(kernels("router"), router);
+        assert_eq!(kernels("dense matrices in FP8"), [KernelTime { name: format!("{DENSE}(int)"), launches: 1, ms: 5.0 }]);
     }
 
     /// GitHub #929: the load's own rounds, a gap, the warm-up's round and a

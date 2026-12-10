@@ -2,15 +2,18 @@
 // accumulator runs -- OURS (the full-rate rule of spec #503, spec #926), leaf-internal.
 //
 // A GeForce RTX 30 or RTX 40 card (compute capability 8.6, 8.9) runs HMMA with an fp32
-// accumulator, BF16's among it, at half the rate of its f16-accumulate and integer forms; from
-// compute capability 12.0 (Blackwell) the fp32 accumulator runs at full rate. The full-rate rule
-// (mk/full-rate-kernels.txt, docs/agents/testing.md) holds new code on those cards to the full-rate
-// forms, so the prompt routes that need the fp32 accumulator -- the router's logits (GitHub #930),
-// the QSA indexer's scores (#931), the sparse attend's Pairs form (#932) and the GDN prefill's
-// tensor-core prepare (#933) -- run where the card's capability says it is full rate, never by the
-// card's name, and below it the route of before runs. Their kernels' bodies are compiled for 12.0
-// and up alone (IGNIS_F32_ACCUMULATE_MMA): an older card's code holds a trap in their place, which
-// the host never launches, so the `86` cubin holds none of their forms.
+// accumulator, BF16's among it, at half the rate of its f16-accumulate and integer forms. The
+// full-rate rule (mk/full-rate-kernels.txt, docs/agents/testing.md) is about those cards: it holds
+// new code on them to the full-rate forms. From compute capability 12.0 (Blackwell) the rule does
+// not apply, though the fp32 accumulator is no faster there: on the RTX 5090 it measured half the
+// f16 accumulator's rate too, about 500 dense FLOP a clock per SM against about 1,010 (spec #926's
+// distance review), so a route's tensor time there is bound by that rate. The prompt routes that
+// need the fp32 accumulator -- the router's logits (GitHub #930), the QSA indexer's scores (#931),
+// the sparse attend's Pairs form (#932) and the GDN prefill's tensor-core prepare (#933) -- run
+// where the card's capability puts it outside the rule, never by the card's name, and below it the
+// route of before runs. Their kernels' bodies are compiled for 12.0 and up alone
+// (IGNIS_F32_ACCUMULATE_MMA): an older card's code holds a trap in their place, which the host never
+// launches, so the `86` cubin holds none of their forms.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -25,8 +28,9 @@
 
 namespace ignis::full_rate {
 
-// Whether a card of compute capability major `compute_capability_major` runs the tensor cores'
-// fp32 accumulator at full rate: the one rule, the device's IGNIS_F32_ACCUMULATE_MMA's.
+// Whether a card of compute capability major `compute_capability_major` may run the tensor cores'
+// fp32-accumulate forms, the full-rate rule leaving it out (12.0 and up, where that accumulator is
+// half rate too, but no rule holds it): the one rule, the device's IGNIS_F32_ACCUMULATE_MMA's.
 constexpr bool f32_accumulate(int compute_capability_major) { return compute_capability_major >= 12; }
 
 // `f32_accumulate` of the current device, read at each call; false when the device cannot say.
