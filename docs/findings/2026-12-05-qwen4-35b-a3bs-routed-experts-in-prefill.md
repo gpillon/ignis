@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's routed experts in prefill were latency-bound at a quarter of the card's issue rate; on the integer MMA, weights and inputs in 8 bits, a 2,048-token call takes less than half the time within #810's quality rule, but two of ADR 0056's tests fail on it
 
 - Kind: experiment
-- Status: current
+- Status: superseded
 - Observed: 2026-12-05
 - Last verified: 2026-12-05
 - Scope: kernel / the routed experts' prefill (`kernel/src/moe_prefill.cu`, and the W8A8 route of #825, whose kernels were not
@@ -12,7 +12,7 @@
   [the routed experts in decode](2026-12-05-qwen4-35b-a3bs-routed-experts-in-decode.md),
   [the baseline of #810](2026-12-05-qwen4-35b-a3b-baseline-and-what-the-round-kernels-of-819-give.md),
   [the experts' prompt operand prepared once](2026-12-06-qwen4-35b-a3bs-routed-experts-prompt-operand-prepared-once.md)
-- Superseded by: none
+- Superseded by: [the prompt products at 8 bits after #937](2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md)
 - Summary: RTX 5090, Qwen4-35B-A3B: experts took 259 of 976 GPU ms of an 8K prompt; on s8 x u8 MMA a 2,048-token call 1,757 -> 759 us, served 258 -> 126 ms, KLD 1.0028x; two ADR 0056 tests fail on it, so it was not merged
 
 ## Question

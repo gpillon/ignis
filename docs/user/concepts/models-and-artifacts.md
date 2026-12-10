@@ -403,9 +403,12 @@ reference expert kernels, the written tokens' divergence is 0.85 times the
 trellis file's, and the prompt's 1.13 times
 ([the finding](../../findings/2026-12-08-qwen4-35b-a3bs-nvfp4-experts-against-bf16-on-the-reference-kernels.md)):
 better where the model writes, a little worse where it reads. Served on the
-RTX 5090 against the trellis file, it gives a prompt's first token 15-18%
-sooner and writes within -3% and +4% of it
-([the served finding](../../findings/2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)).
+RTX 5090 against the trellis file, each on its
+[default prompt products](../configuration/speed-options.md#the-default-set),
+it gives a prompt's first token 22-24% sooner and writes within -4% and +3%
+of it ([the served finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md);
+15-18% sooner before those products,
+[measured earlier](../../findings/2026-12-08-qwen4-35b-a3bs-nvfp4-file-served-on-the-rtx-5090-against-the-trellis-file.md)).
 
 #### Which file `qwen4-35b-a3b` loads
 

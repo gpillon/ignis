@@ -16,6 +16,7 @@ by hand.
 
 ## Flash-Next: MoE experts, residency, MTP, verify rows (`flash-next`)
 
+- 2026-12-05 [Qwen4-35B-A3B's routed experts in prefill were latency-bound at a quarter of the card's issue rate; on the integer MMA, weights and inputs in 8 bits, a 2,048-token call takes less than half the time within #810's quality rule, but two of ADR 0056's tests fail on it](2026-12-05-qwen4-35b-a3bs-routed-experts-in-prefill.md), superseded by [the prompt products at 8 bits after #937](2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md): RTX 5090, Qwen4-35B-A3B: experts took 259 of 976 GPU ms of an 8K prompt; on s8 x u8 MMA a 2,048-token call 1,757 -> 759 us, served 258 -> 126 ms, KLD 1.0028x; two ADR 0056 tests fail on it, so it was not merged
 - 2026-10-08 [Flash-Next routed experts at decode: staging each SM's work items through shared memory takes a layer from 25.4 to 20.9 µs at one token alone, but served it is within noise and moves every text, so it ships off (NO-GO)](2026-10-08-flash-next-routed-experts-staged.md), archived: Closed as a NO-GO: staging routed-expert work through shared memory takes a layer from 25.4 to 20.9 us alone, but served it is within noise and not bit-exact, so it moves every text and ships off behind IGNIS_FN_MOE_STAGED=1.
 
 ## KV cache, formats and state tiers (`kv-and-state`)
