@@ -184,7 +184,9 @@ fn a_lend_the_leaf_cannot_run_is_refused_by_name() {
     assert!(refused(ResidencyDesc { lend: LendDesc { slots: [9; 8], ..desc.lend }, ..solo }).contains("staging ring they are cut from"));
     assert!(refused(ResidencyDesc { lend: LendDesc::OFF, ..solo }).contains("needs lending"));
     assert!(refused(ResidencyDesc { solo_lent_bytes: 4096 * 64 + 16, ..solo }).contains("multiples of 256"));
-    assert!(refused(ResidencyDesc { solo_lent_slots: [1; 8], ..desc }).contains("no block"));
+    // Loan slots with no block: no loan's bytes to cut them from, and without lending no block at all.
+    assert!(refused(ResidencyDesc { solo_lent_slots: [1; 8], ..desc }).contains("0-byte loan they are cut from"));
+    assert!(refused(ResidencyDesc { solo_lent_slots: [1; 8], lend: LendDesc::OFF, ..desc }).contains("no block"));
 }
 
 #[test]
