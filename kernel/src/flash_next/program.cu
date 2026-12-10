@@ -973,6 +973,8 @@ uint32_t max_decode_lanes() {
 
 bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", true, {{"0", false}, {"1", true}}); }
 
+bool indexer_mma_switch() { return ignis::named_switch("IGNIS_FN_INDEXER_MMA", true, {{"0", false}, {"1", true}}); }
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1228,6 +1230,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   // GitHub #856: the residency is admitted before the model loads (flash_next.rs build_residency).
   try {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
+    // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
+    fn.prompt_indexer_mma = indexer_mma_switch();
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
@@ -1558,6 +1562,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
       // head's entries (below) keep BF16.
       batch.fp8_activations = fn.prompt_fp8;
+      // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
+      // `0`; the MTP head's entries (below) append their keys and score nothing.
+      batch.indexer_mma = fn.prompt_indexer_mma;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are
