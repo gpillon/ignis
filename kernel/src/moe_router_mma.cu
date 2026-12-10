@@ -12,9 +12,14 @@
 // takes in the tile or the call's width: its bits depend on its token and expert alone. Rows past
 // the call's last token read that token and are not stored.
 //
-// The tile is the device's: the largest of 64 x 128, 64 x 64, 32 x 64 and 32 x 32 whose grid fills
-// every SM at the call's width, else the smallest (a short call: the most CTAs). Recorded at
-// prepare from the device's SM count, with the switch IGNIS_ROUTER_MMA that keeps the FP32 route.
+// The tile is the device's, from its SM count (recorded at prepare, with the switch IGNIS_ROUTER_MMA
+// that keeps the FP32 route): of 64 x 128 and 64 x 64, the one whose busiest SM carries the least work
+// at the call's width (its CTAs over the SMs, rounded up, times the tile), the larger on a tie, since
+// a 64-row tile runs its SM at the tensor rate alone or two to an SM; 32 x 32 for a call too short to
+// give half the SMs a 64 x 64 tile, where the weight's read binds and the most CTAs read it soonest.
+// GitHub #930's Nsight Compute capture: a 32 x 64 tile, which gave every SM a CTA at 2,048 tokens on
+// 170 SMs at the same busiest-SM work as 64 x 64, ran its SMs' tensor pipes at 68% two to an SM and
+// 49% alone (its warps' 16 x 32 blocks too few products a fragment read).
 
 #include "moe_set.cuh"
 #include "pdl_launch.cuh"
@@ -139,11 +144,6 @@ __global__ void __launch_bounds__(kThreads) router_logits_mma_kernel(const __nv_
   }
 }
 
-struct Tile {
-  int bm, bn;
-};
-// Largest first: the first whose grid fills the device's SMs is taken.
-constexpr Tile kTiles[] = {{64, 128}, {64, 64}, {32, 64}, {32, 32}};
 
 template <int BM, int BN> void launch(const __nv_bfloat16 *x, int tokens, const __nv_bfloat16 *w, float *logits,
                                       cudaStream_t stream) {
@@ -174,7 +174,6 @@ int32_t prepare_router_mma(int device) {
   if (err == cudaSuccess && on && (major < 8 || optin < static_cast<int>(smem_bytes<64, 128>()))) on = false;
   if (err == cudaSuccess && on) err = allow_smem<64, 128>();
   if (err == cudaSuccess && on) err = allow_smem<64, 64>();
-  if (err == cudaSuccess && on) err = allow_smem<32, 64>();
   if (err == cudaSuccess && on) err = allow_smem<32, 32>();
   if (err != cudaSuccess) return fail(std::string("ignis_moe_prepare (router, tensor cores): ") + cudaGetErrorString(err));
   g_sms[device].store(on ? sms : 0);
@@ -185,19 +184,16 @@ bool router_mma_runs(int device) { return device >= 0 && device < kMoeMaxDevices
 
 int32_t router_logits_mma(int device, const char *op, const __nv_bfloat16 *x, int tokens, const __nv_bfloat16 *w,
                           float *logits, cudaStream_t stream) {
-  const int sms = g_sms[device].load();
-  int pick = static_cast<int>(sizeof(kTiles) / sizeof(kTiles[0])) - 1;
-  for (int i = 0; i < pick; ++i) {
-    if (static_cast<long long>((tokens + kTiles[i].bm - 1) / kTiles[i].bm) * (kExperts / kTiles[i].bn) >= sms) {
-      pick = i;
-      break;
-    }
-  }
-  switch (pick) {
-  case 0: launch<64, 128>(x, tokens, w, logits, stream); break;
-  case 1: launch<64, 64>(x, tokens, w, logits, stream); break;
-  case 2: launch<32, 64>(x, tokens, w, logits, stream); break;
-  default: launch<32, 32>(x, tokens, w, logits, stream); break;
+  const long long sms = g_sms[device].load();
+  const long long rows = (tokens + 63) / 64;
+  // The busiest SM's work, in 64 x 64 tiles, for a 64-row tile `bn` experts wide.
+  const auto busiest = [&](int bn) { return (rows * (kExperts / bn) + sms - 1) / sms * (bn / 64); };
+  if (2 * rows * (kExperts / 64) < sms) {
+    launch<32, 32>(x, tokens, w, logits, stream);
+  } else if (busiest(128) <= busiest(64)) {
+    launch<64, 128>(x, tokens, w, logits, stream);
+  } else {
+    launch<64, 64>(x, tokens, w, logits, stream);
   }
   return check_launch((std::string(op) + " (logits, tensor cores)").c_str());
 }
