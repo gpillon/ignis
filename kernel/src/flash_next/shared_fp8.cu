@@ -12,7 +12,7 @@
 //
 // GitHub #941's levers (spec #937): both products run on a tile the device's SM count sizes to the
 // call (ignis_image_gemm_pick_tile), the SwiGLU in the gate and up product's epilogue writes no
-// fp32 product, and x and h are quantized a row per 8-value thread group (quantize_rows): the bits of
+// fp32 product, and h is quantized four rows a CTA (quantize_rows): the bits of
 // the route as first built (five launches, the default tile, gate and up in fp32 then a SwiGLU
 // kernel), the prompt FP8 test's oracle.
 
@@ -88,11 +88,11 @@ __global__ void __launch_bounds__(kQuantThreads) quantize_rows(const __nv_bfloat
   reinterpret_cast<uint2 *>(codes + static_cast<std::size_t>(row) * cols)[i] = make_uint2(packed[0], packed[1]);
 }
 
-// x [tokens][cols] BF16 quantized per token: quantize_rows where its rows fit, else
-// ignis_image_quantize_tokens. 0, or -1 with the reason in `error`.
-int32_t quantize(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales, cudaStream_t stream,
-                 std::string &error) {
-  if (!rows_fit(x, static_cast<int32_t>(cols))) {
+// x [tokens][cols] BF16 quantized per token: quantize_rows where `rows` asks for it and its rows fit,
+// else ignis_image_quantize_tokens. 0, or -1 with the reason in `error`.
+int32_t quantize(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales, bool rows,
+                 cudaStream_t stream, std::string &error) {
+  if (!rows || !rows_fit(x, static_cast<int32_t>(cols))) {
     if (ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) == 0) return 0;
     error = ignis_image_gemm_last_error();
     return -1;
@@ -107,6 +107,12 @@ int32_t quantize(const void *x, uint32_t tokens, uint32_t cols, void *codes, flo
   }
   return 0;
 }
+
+// The route's quantizer of x and of h: quantize_rows (true) or ignis_image_quantize_tokens. The timing
+// of 2026-12-10 (16 to 8,192 rows, the RTX 5090): on h's 512 columns quantize_rows took 2.8 us at
+// 2,048 rows against 6.2 (4.3 against 6.4 at 8,192), within 0.5 us of it below 2,048; on x's 2,048,
+// where ignis_image_quantize_tokens' CTA is a row whole, within 0.6 us either way, so x keeps it.
+constexpr bool kRowsX = false, kRowsH = true;
 
 Regions regions(int32_t rows, int32_t hidden, int32_t intermediate) {
   const auto r = static_cast<std::size_t>(rows);
@@ -123,6 +129,20 @@ Regions regions(int32_t rows, int32_t hidden, int32_t intermediate) {
 
 std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate) {
   return regions(rows, hidden, intermediate).total;
+}
+
+int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales,
+                         cudaStream_t stream) {
+  if (!rows_fit(x, static_cast<int32_t>(cols))) {
+    fn_set_error("fn_quantize_rows: " + std::to_string(cols) + " columns at that address do not fit its rows");
+    return -1;
+  }
+  std::string error;
+  if (quantize(x, tokens, cols, codes, scales, true, stream, error) != 0) {
+    fn_set_error("fn_quantize_rows: " + error);
+    return -1;
+  }
+  return 0;
 }
 
 int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
@@ -149,11 +169,11 @@ int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down,
              inter = static_cast<uint32_t>(intermediate);
 
   std::string error;
-  if (quantize(x, t, hid, x_codes, x_scales, stream, error) != 0) return fail("x: " + error);
+  if (quantize(x, t, hid, x_codes, x_scales, kRowsX, stream, error) != 0) return fail("x: " + error);
   if (ignis_image_gemm_w8a8_swiglu(gate, up, inter, hid, x_codes, x_scales, t, h, IGNIS_IMAGE_TILE_PICK, stream) != 0) {
     return fail(std::string("gate and up: ") + ignis_image_gemm_last_error());
   }
-  if (quantize(h, t, inter, h_codes, h_scales, stream, error) != 0) return fail("h: " + error);
+  if (quantize(h, t, inter, h_codes, h_scales, kRowsH, stream, error) != 0) return fail("h: " + error);
   if (ignis_image_gemm_w8a8_tiled(down, hid, inter, h_codes, h_scales, t, shared, IGNIS_IMAGE_TILE_PICK, stream) != 0) {
     return fail(std::string("down: ") + ignis_image_gemm_last_error());
   }

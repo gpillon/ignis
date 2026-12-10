@@ -313,6 +313,13 @@ int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down,
                              const void *x, int32_t tokens, void *workspace, void *h, float *shared,
                              cudaStream_t stream);
 
+// GitHub #941: ignis_image_quantize_tokens' per-token E4M3 codes and scales of x BF16 [tokens][cols],
+// bit for bit, with each thread holding 8 of a row's values and 256 / (cols / 8) rows a CTA (the
+// shared expert's quantizer): `cols` a multiple of 256 up to 2,048, `x` 16-byte aligned. 0, or -1 with
+// fn_set_error. [shared_fp8.cu]
+int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales,
+                         cudaStream_t stream);
+
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
 // (ignis_fp8_linear_grouped_paired) up to its IGNIS_FP8_PAIRED_MAX_COLS columns, the one-row form

@@ -88,7 +88,8 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 #define IGNIS_IMAGE_TILE_128X128 0u /* 8 warps, 48 KiB, two CTAs an SM */
 #define IGNIS_IMAGE_TILE_64X64 1u   /* 4 warps, 32 KiB, three */
 #define IGNIS_IMAGE_TILE_32X64 2u   /* 4 warps, 24 KiB, four */
-#define IGNIS_IMAGE_TILE_COUNT 3u
+#define IGNIS_IMAGE_TILE_128X256 3u /* the default tile, 8 warps, 96 KiB, one: run when named, never picked */
+#define IGNIS_IMAGE_TILE_COUNT 4u
 #define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
 
 /* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest

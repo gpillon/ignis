@@ -36,15 +36,17 @@
 //               selection (the load option's codes by compute capability; the shared expert past the
 //               GEMV's rows only, off under its switch).
 //   bits        GitHub #941's levers: the route (the SwiGLU in the gate and up product's epilogue, both
-//               products on the tile the device's SM count picks), and each product on every tile, write
-//               the bytes of the route as first built (oracle_shared: five launches on the default tile)
+//               products on the tile the device's SM count picks), each product on every tile, and the
+//               row quantizer (fn_quantize_rows) on x and on h, write the bytes of the route as first
+//               built (oracle_shared: five launches on the default tile)
 //               at 9 to 8,192 rows (the chunks of 2,048 and 4,096, the solo 8,192, and cuts between),
 //               an all-zero row and one below the quantization's smallest amax among them; the tile rule
 //               (ignis_image_gemm_pick_tile) on 170 and 36 SMs.
-//   timing      IGNIS_SHARED_FP8_TIMING=1, alone: the BF16 shared expert, the oracle and the route, the
-//               oracle's stages, and each product on every tile, at 16 to 8,192 rows (CUDA graphs).
-//               IGNIS_SHARED_FP8_PROFILE=1, alone: the oracle and the route once each at 2,048 and
-//               8,192 rows, for a profiler.
+//   timing      IGNIS_SHARED_FP8_TIMING=1, alone: the BF16 shared expert, the oracle and the route, each
+//               quantizer and each product on every tile, and the four steps composed with either
+//               quantizer and the picked or the default tiles, at 16 to 8,192 rows (CUDA graphs).
+//               IGNIS_SHARED_FP8_PROFILE=1, alone: each of those kernels once at 2,048 and 8,192 rows,
+//               for a profiler.
 //
 // sm_120a only (the W8A8 GEMM's image). GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing
 // device fails.
@@ -679,7 +681,7 @@ std::vector<uint16_t> shared_bits_x(int32_t tokens, uint32_t seed) {
 }
 
 const char *tile_name(uint32_t tile) {
-  static const char *const names[IGNIS_IMAGE_TILE_COUNT] = {"128x128", "64x64", "32x64"};
+  static const char *const names[IGNIS_IMAGE_TILE_COUNT] = {"128x128", "64x64", "32x64", "128x256"};
   return tile < IGNIS_IMAGE_TILE_COUNT ? names[tile] : "?";
 }
 
@@ -708,6 +710,24 @@ void shared_bits_case(const SharedFixture &f, int32_t tokens) {
         label + ": the oracle runs: " + ignis_image_gemm_last_error());
   cuda_ok(cudaDeviceSynchronize(), "sync");
   const auto want_h = bytes_of(oh, h_bytes), want_s = bytes_of(os, s_bytes);
+  // The row quantizer against the oracle's codes and scales of x and of h.
+  const std::size_t x_codes = static_cast<std::size_t>(tokens) * kSharedHidden,
+                    h_codes = static_cast<std::size_t>(tokens) * kSharedInter, scale_bytes = static_cast<std::size_t>(tokens) * 4;
+  Device qc(x_codes), qs(scale_bytes);
+  cuda_ok(cudaMemset(qc.p, 0xFF, x_codes), "poison");
+  cuda_ok(cudaMemset(qs.p, 0xFF, scale_bytes), "poison");
+  check(fn::fn_quantize_rows(dx.p, t, kSharedHidden, qc.p, static_cast<float *>(qs.p), nullptr) == 0,
+        label + ": the row quantizer runs on x: " + fn::fn_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const bool same_xq = bytes_of(qc, x_codes) == bytes_of(ow.x_codes, x_codes) && bytes_of(qs, scale_bytes) == bytes_of(ow.x_scales, scale_bytes);
+  check(same_xq, label + ": the row quantizer's x codes and scales are the oracle's bytes");
+  cuda_ok(cudaMemset(qc.p, 0xFF, h_codes), "poison");
+  cuda_ok(cudaMemset(qs.p, 0xFF, scale_bytes), "poison");
+  check(fn::fn_quantize_rows(oh.p, t, kSharedInter, qc.p, static_cast<float *>(qs.p), nullptr) == 0,
+        label + ": the row quantizer runs on h: " + fn::fn_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const bool same_hq = bytes_of(qc, h_codes) == bytes_of(ow.h_codes, h_codes) && bytes_of(qs, scale_bytes) == bytes_of(ow.h_scales, scale_bytes);
+  check(same_hq, label + ": the row quantizer's h codes and scales are the oracle's bytes");
   const auto poison = [&] {
     cuda_ok(cudaMemset(dh.p, 0xFF, h_bytes), "poison");
     cuda_ok(cudaMemset(ds.p, 0xFF, s_bytes), "poison");
@@ -719,7 +739,7 @@ void shared_bits_case(const SharedFixture &f, int32_t tokens) {
   cuda_ok(cudaDeviceSynchronize(), "sync");
   check(bytes_of(dh, h_bytes) == want_h, label + ": the route's h is the oracle's bytes");
   check(bytes_of(ds, s_bytes) == want_s, label + ": the route's output is the oracle's bytes");
-  int differing = 0;
+  int differing = (same_xq ? 0 : 1) + (same_hq ? 0 : 1);
   for (uint32_t tile = 0; tile < IGNIS_IMAGE_TILE_COUNT; ++tile) {
     poison();
     const bool ran =
@@ -736,7 +756,7 @@ void shared_bits_case(const SharedFixture &f, int32_t tokens) {
     differing += (same_h ? 0 : 1) + (same_s ? 0 : 1);
   }
   const uint32_t sms = device_sms();
-  std::printf("  %s: the route (tiles %s, %s on %u SMs) and every tile's products the oracle's bytes: %s\n",
+  std::printf("  %s: the route (tiles %s, %s on %u SMs), both quantizers and every tile's products the oracle's bytes: %s\n",
               label.c_str(), tile_name(ignis_image_gemm_pick_tile(sms, t, 2 * kSharedInter)),
               tile_name(ignis_image_gemm_pick_tile(sms, t, kSharedHidden)), sms, differing == 0 ? "yes" : "NO");
 }
@@ -817,8 +837,27 @@ template <class F> double graph_ms(cudaStream_t stream, cudaEvent_t t0, cudaEven
   return elapsed / (kCalls * kLaunches);
 }
 
+// One composition of the route's four steps from the public calls: x quantized by fn_quantize_rows
+// (`rows_x`) or ignis_image_quantize_tokens, gate and up with the SwiGLU on `tile_gu`, h quantized as
+// `rows_h` says, down on `tile_down`; the oracle's workspace holds the codes.
+int32_t route_steps(const SharedFixture &f, const void *x, int32_t tokens, OracleWorkspace &w, void *h, float *shared,
+                    bool rows_x, bool rows_h, uint32_t tile_gu, uint32_t tile_down, cudaStream_t stream) {
+  const auto t = static_cast<uint32_t>(tokens);
+  auto *xs = static_cast<float *>(w.x_scales.p);
+  auto *hs = static_cast<float *>(w.h_scales.p);
+  int32_t rc = rows_x ? fn::fn_quantize_rows(x, t, kSharedHidden, w.x_codes.p, xs, stream)
+                      : ignis_image_quantize_tokens(x, t, kSharedHidden, w.x_codes.p, xs, stream);
+  rc |= ignis_image_gemm_w8a8_swiglu(f.gate.p, f.up.p, kSharedInter, kSharedHidden, w.x_codes.p, xs, t, h, tile_gu,
+                                     stream);
+  rc |= rows_h ? fn::fn_quantize_rows(h, t, kSharedInter, w.h_codes.p, hs, stream)
+               : ignis_image_quantize_tokens(h, t, kSharedInter, w.h_codes.p, hs, stream);
+  rc |= ignis_image_gemm_w8a8_tiled(f.down.p, kSharedHidden, kSharedInter, w.h_codes.p, hs, t, shared, tile_down, stream);
+  return rc;
+}
+
 // IGNIS_SHARED_FP8_TIMING=1: per call (one layer's), in ms: the BF16 shared expert, the oracle and
-// the route; the oracle's stages; each of the route's products on every tile.
+// the route; each quantizer and each product on every tile alone; and the four steps composed with
+// either quantizer and the picked or the default tiles.
 void shared_timing(const SharedFixture &f) {
   const ignis_moe_geometry moe = IGNIS_MOE_QWEN4_35B_A3B;
   cudaEvent_t t0, t1;
@@ -836,8 +875,8 @@ void shared_timing(const SharedFixture &f) {
     cudaStream_t stream = nullptr;
     cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
     auto *shared = static_cast<float *>(ds.p);
-    const auto *xs = static_cast<const float *>(ow.x_scales.p);
-    const auto *hs = static_cast<const float *>(ow.h_scales.p);
+    auto *xs = static_cast<float *>(ow.x_scales.p);
+    auto *hs = static_cast<float *>(ow.h_scales.p);
     check(oracle_shared(f, dx.p, tokens, ow, dh.p, shared, stream) == 0, "timing: the oracle runs");
     cuda_ok(cudaStreamSynchronize(stream), "sync");
     const double bf16 = graph_ms(stream, t0, t1, [&] {
@@ -848,28 +887,19 @@ void shared_timing(const SharedFixture &f) {
       return fn::fn_shared_expert_fp8(f.gate.p, f.up.p, f.down.p, kSharedHidden, kSharedInter, dx.p, tokens, ws.p, dh.p,
                                       shared, stream);
     });
-    const double xq = graph_ms(stream, t0, t1, [&] {
-      return ignis_image_quantize_tokens(dx.p, t, kSharedHidden, ow.x_codes.p, static_cast<float *>(ow.x_scales.p), stream);
-    });
-    const double gu32 = graph_ms(stream, t0, t1, [&] {
-      int32_t rc = 0;
-      oracle_gate_up(f, tokens, ow, stream, rc);
-      return rc;
-    });
-    const double sw = graph_ms(stream, t0, t1, [&] {
-      int32_t rc = 0;
-      oracle_swiglu_launch(tokens, ow, dh.p, stream, rc);
-      return rc;
-    });
-    const double hq = graph_ms(stream, t0, t1, [&] {
-      return ignis_image_quantize_tokens(dh.p, t, kSharedInter, ow.h_codes.p, static_cast<float *>(ow.h_scales.p), stream);
-    });
     const uint32_t pick_gu = ignis_image_gemm_pick_tile(sms, t, 2 * kSharedInter);
     const uint32_t pick_down = ignis_image_gemm_pick_tile(sms, t, kSharedHidden);
     std::printf("  TIMING %5d  bf16 %.4f  oracle %.4f  route %.4f  (x40 layers: %.3f %.3f %.3f)  tiles %s %s\n", tokens,
                 bf16, oracle, route, bf16 * 40, oracle * 40, route * 40, tile_name(pick_gu), tile_name(pick_down));
-    std::printf("  STAGES %5d  x quantize %.4f  gate+up fp32 %.4f  swiglu %.4f  h quantize %.4f\n", tokens, xq, gu32, sw,
-                hq);
+    const double xq = graph_ms(stream, t0, t1, [&] {
+      return ignis_image_quantize_tokens(dx.p, t, kSharedHidden, ow.x_codes.p, xs, stream);
+    });
+    const double xr = graph_ms(stream, t0, t1, [&] { return fn::fn_quantize_rows(dx.p, t, kSharedHidden, ow.x_codes.p, xs, stream); });
+    const double hq = graph_ms(stream, t0, t1, [&] {
+      return ignis_image_quantize_tokens(dh.p, t, kSharedInter, ow.h_codes.p, hs, stream);
+    });
+    const double hr = graph_ms(stream, t0, t1, [&] { return fn::fn_quantize_rows(dh.p, t, kSharedInter, ow.h_codes.p, hs, stream); });
+    std::printf("  QUANT %5d  x: tokens %.4f rows %.4f  h: tokens %.4f rows %.4f\n", tokens, xq, xr, hq, hr);
     std::printf("  TILES %5d  gate+up swiglu / down:", tokens);
     for (uint32_t tile = 0; tile < IGNIS_IMAGE_TILE_COUNT; ++tile) {
       const double gu = graph_ms(stream, t0, t1, [&] {
@@ -882,24 +912,55 @@ void shared_timing(const SharedFixture &f) {
       std::printf("  %s %.4f / %.4f", tile_name(tile), gu, down);
     }
     std::printf("\n");
+    const struct {
+      const char *name;
+      bool rows_x, rows_h;
+      uint32_t gu, down;
+    } arms[] = {{"tokens,tokens picked", false, false, IGNIS_IMAGE_TILE_PICK, IGNIS_IMAGE_TILE_PICK},
+                {"tokens,rows picked", false, true, IGNIS_IMAGE_TILE_PICK, IGNIS_IMAGE_TILE_PICK},
+                {"rows,rows picked", true, true, IGNIS_IMAGE_TILE_PICK, IGNIS_IMAGE_TILE_PICK},
+                {"tokens,tokens 128x256", false, false, IGNIS_IMAGE_TILE_128X256, IGNIS_IMAGE_TILE_128X256},
+                {"tokens,rows 128x256", false, true, IGNIS_IMAGE_TILE_128X256, IGNIS_IMAGE_TILE_128X256}};
+    std::printf("  STEPS %5d", tokens);
+    for (const auto &a : arms) {
+      const double ms = graph_ms(stream, t0, t1, [&] {
+        return route_steps(f, dx.p, tokens, ow, dh.p, shared, a.rows_x, a.rows_h, a.gu, a.down, stream);
+      });
+      std::printf("  [%s] %.4f", a.name, ms);
+    }
+    std::printf("\n");
     cudaStreamDestroy(stream);
   }
   cudaEventDestroy(t0);
   cudaEventDestroy(t1);
 }
 
-// IGNIS_SHARED_FP8_PROFILE=1: the oracle, then the route, once each at 2,048 and 8,192 rows.
+// IGNIS_SHARED_FP8_PROFILE=1: at 2,048 and 8,192 rows, each candidate kernel once: x and h by either
+// quantizer, each product on the picked tile and on the default one.
 void shared_profile(const SharedFixture &f) {
+  const uint32_t sms = device_sms();
   for (int32_t tokens : {2048, 8192}) {
+    const auto t = static_cast<uint32_t>(tokens);
     const auto x = activations(tokens, kSharedHidden, 0x9412U);
     Device dx(x.size() * 2), dh(static_cast<std::size_t>(tokens) * kSharedInter * 2),
-        ds(static_cast<std::size_t>(tokens) * kSharedHidden * 4), ws(fn::shared_fp8_bytes(tokens, kSharedHidden, kSharedInter));
+        ds(static_cast<std::size_t>(tokens) * kSharedHidden * 4);
     OracleWorkspace ow(tokens);
     upload(dx, x);
-    check(oracle_shared(f, dx.p, tokens, ow, dh.p, static_cast<float *>(ds.p), nullptr) == 0, "profile: the oracle runs");
-    check(fn::fn_shared_expert_fp8(f.gate.p, f.up.p, f.down.p, kSharedHidden, kSharedInter, dx.p, tokens, ws.p, dh.p,
-                                   static_cast<float *>(ds.p), nullptr) == 0,
-          "profile: the route runs");
+    auto *xs = static_cast<float *>(ow.x_scales.p);
+    auto *hs = static_cast<float *>(ow.h_scales.p);
+    auto *shared = static_cast<float *>(ds.p);
+    int32_t rc = ignis_image_quantize_tokens(dx.p, t, kSharedHidden, ow.x_codes.p, xs, nullptr);
+    rc |= fn::fn_quantize_rows(dx.p, t, kSharedHidden, ow.x_codes.p, xs, nullptr);
+    for (uint32_t tile : {ignis_image_gemm_pick_tile(sms, t, 2 * kSharedInter), IGNIS_IMAGE_TILE_128X256}) {
+      rc |= ignis_image_gemm_w8a8_swiglu(f.gate.p, f.up.p, kSharedInter, kSharedHidden, ow.x_codes.p, xs, t, dh.p, tile,
+                                         nullptr);
+    }
+    rc |= ignis_image_quantize_tokens(dh.p, t, kSharedInter, ow.h_codes.p, hs, nullptr);
+    rc |= fn::fn_quantize_rows(dh.p, t, kSharedInter, ow.h_codes.p, hs, nullptr);
+    for (uint32_t tile : {ignis_image_gemm_pick_tile(sms, t, kSharedHidden), IGNIS_IMAGE_TILE_128X256}) {
+      rc |= ignis_image_gemm_w8a8_tiled(f.down.p, kSharedHidden, kSharedInter, ow.h_codes.p, hs, t, shared, tile, nullptr);
+    }
+    check(rc == 0, "profile: every kernel runs");
     cuda_ok(cudaDeviceSynchronize(), "sync");
   }
 }
