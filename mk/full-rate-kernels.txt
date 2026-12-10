@@ -135,6 +135,8 @@ cuda     proj_paired_f6_kernel            kernel/src/flash_next/gdn_decode.cu   
 # sm_120a set's): integer MMA, the INT8 copies of their weights made on the CUDA cores.
 mma      hc8_down_kernel                  kernel/src/flash_next/hc_prompt8_kernel.cuh # #943: mix_down and the activation
 mma      hc8_up_kernel                    kernel/src/flash_next/hc_prompt8_kernel.cuh # #943: mix_up and the stream reduce
+mma      hc8_down_reference_kernel        kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_down_kernel
+mma      hc8_up_reference_kernel          kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_up_kernel
 cuda     hc8_int8_weights_kernel          kernel/src/flash_next/hc_prompt8_int8.cu    # #943: the INT8 copy of an FP8 row-scale matrix
 cuda     out_paired_f6_kernel             kernel/src/flash_next/gdn_decode.cu   # #881: the GDN output projection on the form
 cuda     score_f6_kernel                  kernel/src/flash_next/draft_vocab.cu  # #881: the draft vocabulary's head rows on the form
