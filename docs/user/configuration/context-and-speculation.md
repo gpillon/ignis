@@ -62,7 +62,10 @@ the 27B's dense prefill decodes every matrix once per chunk. The **solo width**
 - **Both widths are planned at load.** The prefill scratch is reserved once,
   for the wider, and shows in the VRAM plan's `workspace` line
   ([The VRAM plan](../concepts/vram-plan.md)). Serving never allocates for it
-  and never borrows from the KV pool.
+  and never borrows from the KV pool. From 0.12.0, an expert model whose
+  experts stream reserves the scratch at its chunk and borrows what the
+  wider width adds from its expert cache, for the solo read alone
+  ([the solo read's loan](vram-and-kv-pool.md#the-solo-reads-loan)).
 - **`auto`, the default,** is resolved at load. On the 27B on an RTX 30 or RTX
   40 card the load plans 8192, 4096 and 2048 in turn, those above the prefill
   chunk, and keeps the first its VRAM plan holds with nothing else adapted (the

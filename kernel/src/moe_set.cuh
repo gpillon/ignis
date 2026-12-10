@@ -2,7 +2,8 @@
 // share -- OURS (see kernel/include/ignis_moe.h).
 //
 // The sources that include this header (moe_set.cu, moe_decode.cu, moe_decode_staged.cu,
-// moe_decode_cluster.cu, moe_prefill.cu, moe_router.cu) are compiled once per geometry
+// moe_decode_cluster.cu, moe_prefill.cu, moe_prefill_w8a8.cu, moe_router.cu, moe_router_mma.cu) are
+// compiled once per geometry
 // (kernel/CMakeLists.txt, GitHub #798): the sizes are compile-time constants because the kernels'
 // grids, unroll counts and shared memory are written from them. IGNIS_MOE_SET_QWEN4_35B_A3B, the
 // compile definition of the second set, picks it; each set's code lives in its own namespace.
@@ -53,6 +54,14 @@ struct DecodeLaunch {
 int32_t require_prepared(const char *op, DecodeLaunch *decode);
 // Each translation unit's share of ignis_moe_prepare: its kernels' attributes.
 int32_t prepare_router();
+// GitHub #930: the prompt router's logits on the tensor cores (moe_router_mma.cu). Its prepare reads
+// the switch IGNIS_ROUTER_MMA (unset or `1` the route, `0` the FP32 one; any other value fails it,
+// by name) and records the device's SM count, which picks the tile; a device without the BF16 MMA
+// (sm_80) or the shared memory of the widest tile keeps the FP32 route.
+int32_t prepare_router_mma(int device);
+bool router_mma_runs(int device);
+int32_t router_logits_mma(int device, const char *op, const __nv_bfloat16 *x, int tokens, const __nv_bfloat16 *w,
+                          float *logits, cudaStream_t stream);
 int32_t prepare_prefill();
 int32_t prepare_decode(int *grid);
 // The staged kernel (moe_decode_staged.cu): its grid, 0 on a device it does not fit (its shared
@@ -85,6 +94,26 @@ struct DecodeCounters;
 int32_t decode_staged(int grid, const __nv_bfloat16 *x, int tokens, const int32_t *ids, const float *weights,
                       const ignis_moe_slot *slots, DecodeCounters *counters, int cap, long long *gate_up,
                       long long *acc, unsigned long long *trace, cudaStream_t stream);
+
+// ---- the prefill routes ---------------------------------------------------------------------
+
+// What a prefill call's grouping leaves for the route that multiplies (moe_prefill.cu groups; the
+// W8A8 route lives in moe_prefill_w8a8.cu, GitHub #825).
+struct PrefillGrouping {
+  const __nv_bfloat16 *x;
+  const float *weights;
+  const ignis_moe_slot *slots;
+  const uint32_t *offset;
+  const uint32_t *item_count;
+  const int2 *items;
+  const int32_t *sorted;
+  void *h;        // the workspace's prefill_h region
+  float *scale;   // inside it, the W8A8 route's down input scales
+  float *term;    // and their terms
+  long long *acc;
+};
+int32_t prepare_prefill_w8a8();
+int32_t prefill_w8a8(const PrefillGrouping &g, uint32_t items, cudaStream_t stream);
 
 // ---- slots -----------------------------------------------------------------------------------
 

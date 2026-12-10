@@ -51,6 +51,12 @@ pub const DECODE_CLUSTERS: u32 = 1;
 pub const DECODE_REGISTERS: u32 = 2;
 pub const DECODE_SELECTED: u32 = 3;
 
+/// The prefill route of a workspace (`MoeWorkspace::prefill_route`, `IGNIS_MOE_PREFILL_*`): fp16
+/// operands on the f16 MMA with an fp32 accumulator, or the integer MMA with each trellis weight
+/// and each rotated input in 8 bits (GitHub #825), which has its own bits.
+pub const PREFILL_F16: u32 = 0;
+pub const PREFILL_W8A8: u32 = 1;
+
 /// One slot-table entry, 1:1 with `struct ignis_moe_slot`: the device address of an expert
 /// projection's record (flash-next-layout.md §3) and its bit width as `k2 = 2 K`. A layer's table is
 /// `experts * 2` entries indexed `expert * 2 + projection`; a selected entry with a NULL
@@ -79,6 +85,7 @@ pub struct MoeWorkspace {
     pub prefill_tokens: u32,
     pub decode_route: u32,
     pub geometry: MoeGeometry,
+    pub prefill_route: u32,
 }
 
 /// The device buffers one MoE block needs, 1:1 with `struct ignis_moe_plan`: the plan lines a
@@ -374,8 +381,9 @@ pub fn nvfp4_record_bytes(geometry: &MoeGeometry, projection: u32) -> Result<u64
     Ok(bytes)
 }
 
-/// The NVFP4 activation quantizer alone (ignis_moe.h): `rows` BF16 rows of `width` by `scale`
-/// into E2M1 codes `[rows][width / 2]` and E4M3 block scales `[rows][width / 16]`.
+/// The NVFP4 activation quantizer alone (ignis_moe.h): `rows` BF16 rows of `width` by `scale`,
+/// or with a `scale` of 0 each row by its own (GitHub #939), into E2M1 codes `[rows][width / 2]`
+/// and E4M3 block scales `[rows][width / 16]`.
 ///
 /// # Safety
 /// Every pointer is a device pointer of the size the shapes imply; `codes` 4-byte aligned.
@@ -410,7 +418,7 @@ pub unsafe fn nvfp4_experts_decode(
 }
 
 /// Qwen4-35B-A3B's routed experts in NVFP4 on prompt rows (W4A4, by the layer's activation
-/// `scales`), into the fixed-point `acc`.
+/// `scales`, or with `None` each row by its own scale, GitHub #939), into the fixed-point `acc`.
 ///
 /// # Safety
 /// Every pointer is a device pointer of the size `tokens` and the workspace plan imply.
@@ -420,11 +428,12 @@ pub unsafe fn nvfp4_experts_prefill(
     ids: *const i32,
     weights: *const f32,
     slots: *const MoeSlot,
-    scales: &Nvfp4Scales,
+    scales: Option<&Nvfp4Scales>,
     workspace: &MoeWorkspace,
     acc: *mut i64,
     stream: *mut c_void,
 ) -> Result<(), String> {
+    let scales = scales.map_or(std::ptr::null(), |s| s as *const Nvfp4Scales);
     check(unsafe {
         ffi::ignis_moe_nvfp4_experts_prefill(x, tokens, ids, weights, slots, scales, workspace, acc, stream)
     })
@@ -492,7 +501,7 @@ mod tests {
     #[test]
     fn workspace_matches_the_c_struct() {
         // struct ignis_moe_workspace { void *base; uint32_t decode_tokens, prefill_tokens, decode_route;
-        // struct ignis_moe_geometry geometry; }, the geometry four uint32_t
+        // struct ignis_moe_geometry geometry; uint32_t prefill_route; }, the geometry four uint32_t
         assert_eq!(std::mem::size_of::<MoeGeometry>(), 16);
         assert_eq!(std::mem::size_of::<MoeWorkspace>(), 40);
         let ws = MoeWorkspace {
@@ -501,12 +510,14 @@ mod tests {
             prefill_tokens: 8192,
             decode_route: DECODE_CLUSTERS,
             geometry: FN,
+            prefill_route: PREFILL_W8A8,
         };
         let base = &ws as *const MoeWorkspace as usize;
         assert_eq!(&ws.decode_tokens as *const u32 as usize - base, 8);
         assert_eq!(&ws.prefill_tokens as *const u32 as usize - base, 12);
         assert_eq!(&ws.decode_route as *const u32 as usize - base, 16);
         assert_eq!(&ws.geometry as *const MoeGeometry as usize - base, 20);
+        assert_eq!(&ws.prefill_route as *const u32 as usize - base, 36);
     }
 
     #[test]

@@ -455,6 +455,19 @@ struct Batch {
   // (fn_linear's `fp8_activations`): a Qwen4-35B-A3B prompt chunk's of the trunk under the load's
   // prefill_dense_activations; false on every other call (a round, a verify pass, the MTP head's).
   bool fp8_activations = false;
+  // HOST: GitHub #931, whether the indexer scores the call's blocks on the tensor cores (indexer.h's
+  // score): a prompt chunk's of the trunk under the load's IGNIS_FN_INDEXER_MMA
+  // (FlashNextModel::prompt_indexer_mma); false on every other call (a round, a verify pass, the MTP
+  // head's), whose scores keep the CUDA cores' route.
+  bool indexer_mma = false;
+  // HOST: GitHub #933, whether the call's GDN layers run ignis's own GDN prefill
+  // (kernel/src/gdn_prefill.h) where it takes the call, one lane of gdn_prefill::kMinTokens tokens
+  // or more: a prompt chunk's under the load's route (ignis_model::gdn_prefill_ours); false on
+  // every other call. And the lane's slot, the one `slots` holds, so that route reads and writes
+  // the lane's recurrent state in place; -1 when the caller does not name it (the state then goes
+  // through a scratch image, as the vendored route's does).
+  bool gdn_prefill_ours = false;
+  int32_t prompt_slot = -1;
   // HOST: GitHub #855, whether the call copies each layer's selection and lookahead logits to the
   // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under
   // IGNIS_ROUTING_TRACE; false on every other call.
@@ -621,12 +634,14 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 // NVFP4's tensor-core entries the same way, ignis_moe_nvfp4_experts_decode_mma (GitHub #849) in
 // launches of workspace.decode_tokens rows too and ignis_moe_nvfp4_experts_prefill_mma (GitHub
 // #848) with its prompt rows quantized by the layer's activation `scales` (NULL for a trellis
-// table).
+// table; for an NVFP4 one, GitHub #939, each row by its own scale), or with `nvfp4_reference`
+// #847's reference kernel ignis_moe_nvfp4_experts_prefill in its place.
 // A format this build has no entries for never reaches it, its load refused by
 // fn_expert_format_refusal. 0, or -1 with ignis_moe_last_error().
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
                        const float *weights, const ignis_moe_slot *slots, const ignis_moe_nvfp4_scales *scales,
-                       const ignis_moe_workspace &workspace, int64_t *acc, cudaStream_t stream);
+                       bool nvfp4_reference, const ignis_moe_workspace &workspace, int64_t *acc,
+                       cudaStream_t stream);
 
 // "" when this build runs `table` (its slot table's name; `routed` for the routed experts', else
 // the MTP head's) in `format` on a model of `geometry`, else why not, by the format's name: NVFP4

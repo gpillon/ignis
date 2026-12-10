@@ -525,8 +525,9 @@ pub struct Config {
     /// with `--vram-allow-oversubscription` only beside the latter.
     pub vram: VramMode,
     /// Start an offloaded expert model with an expert cache below its floor,
-    /// with a warning (`--vram-allow-expert-cache-below-floor`, ADR 0045).
-    /// The 27B, which has no expert cache, ignores it.
+    /// with a warning (`--vram-allow-expert-cache-below-floor`, ADR 0045): on
+    /// unless turned off (GitHub #923), when such a start is refused. The
+    /// 27B, which has no expert cache, ignores it.
     pub allow_expert_cache_below_floor: bool,
     /// The expert cache floor the operator or the profile named
     /// (`--vram-expert-cache-floor-bytes`, GitHub #857). `None`: the model

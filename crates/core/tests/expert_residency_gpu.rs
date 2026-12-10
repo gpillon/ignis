@@ -78,6 +78,8 @@ fn the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound() {
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     let plan = device::plan_bytes(&desc).expect("plan");
     let bound = residency_table_bytes(48, 512, 8192, 16);
@@ -154,6 +156,8 @@ fn a_lend_the_leaf_cannot_run_is_refused_by_name() {
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
         lend: LendDesc { slots: [8; 8], extent_bytes: 8192 },
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     // 64 lent slots of 4 KiB: the whole 256 KiB ring.
     device::plan_bytes(&desc).expect("a lend that runs");
@@ -165,6 +169,16 @@ fn a_lend_the_leaf_cannot_run_is_refused_by_name() {
     let off = device::plan_bytes(&ResidencyDesc { lend: LendDesc::OFF, ..desc }).expect("plan");
     let none = device::plan_bytes(&ResidencyDesc { lend: LendDesc { slots: [0; 8], extent_bytes: 8192 }, ..desc }).expect("plan");
     assert_eq!(off, none);
+    // GitHub #934: the solo read's block before the ring: its loan takes lent
+    // slots past the ring's, its narrow part none; the staging line holds the
+    // three. Without lending, or off 256 bytes, it is refused by name.
+    let solo = ResidencyDesc { solo_narrow_bytes: 4096 * 64, solo_lent_bytes: 4096 * 64, ..desc };
+    let block = device::plan_bytes(&ResidencyDesc { lend: LendDesc { slots: [16; 8], ..desc.lend }, ..solo }).expect("a loan that runs");
+    let ring = device::plan_bytes(&desc).expect("plan");
+    assert_eq!(block.staging, ring.staging + 2 * 4096 * 64, "the block before the ring");
+    assert!(refused(ResidencyDesc { lend: LendDesc { slots: [17; 8], ..desc.lend }, ..solo }).contains("solo loan and the staging ring"));
+    assert!(refused(ResidencyDesc { lend: LendDesc::OFF, ..solo }).contains("needs lending"));
+    assert!(refused(ResidencyDesc { solo_lent_bytes: 4096 * 64 + 16, ..solo }).contains("multiples of 256"));
 }
 
 #[test]
@@ -188,6 +202,8 @@ fn a_prefill_width_past_the_decode_width_is_refused_by_name() {
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     let refused = device::plan_bytes(&desc).expect_err("a prefill width past the decode width");
     assert!(refused.contains("prefill_lookahead_width exceeds lookahead_width"), "{refused}");
@@ -220,6 +236,8 @@ fn a_residency_holds_one_expert_format_and_refuses_two_by_name() {
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     let mut tags = vec![NVFP4_SLOT_TAG; 2 * 16 * 2];
     match DeviceResidency::new(&desc, &tags, &[]) {
@@ -246,7 +264,10 @@ fn the_residency_descriptor_is_the_leaf_s_layout() {
     assert_eq!(offset_of!(ResidencyDesc, pinned), 160);
     assert_eq!(offset_of!(ResidencyDesc, rebalance), 192);
     assert_eq!(offset_of!(ResidencyDesc, lend), 248);
-    assert_eq!(size_of::<ResidencyDesc>(), 288);
+    // GitHub #934: the solo read's block after it.
+    assert_eq!(offset_of!(ResidencyDesc, solo_narrow_bytes), 288);
+    assert_eq!(offset_of!(ResidencyDesc, solo_lent_bytes), 296);
+    assert_eq!(size_of::<ResidencyDesc>(), 304);
     assert_eq!(offset_of!(RebalanceDesc, extent_bytes), 8);
     assert_eq!(offset_of!(RebalanceDesc, max_slots), 20);
     assert_eq!(size_of::<RebalanceDesc>(), 56);
@@ -286,6 +307,8 @@ fn a_rebalance_the_leaf_cannot_run_is_refused_by_name() {
             min_gain_permille: 0,
         },
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     device::plan_bytes(&desc).expect("a rebalance that runs");
     let refused = |d: ResidencyDesc| device::plan_bytes(&d).expect_err("refused");
@@ -324,6 +347,8 @@ fn the_leaf_s_pools_line_holds_the_pinned_slots() {
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     let unpinned = device::plan_bytes(&desc).expect("plan").pools;
     let pinned = device::plan_bytes(&ResidencyDesc { pinned: [3, 0, 0, 0, 1, 0, 0, 0], ..desc }).expect("plan").pools;
@@ -385,7 +410,7 @@ fn ptr(buf: &DeviceBuffer) -> *mut c_void {
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_on_random_traces() {
-    if let Some(steps) = replay_random_traces(false, false, false) {
+    if let Some(steps) = replay_random_traces(false, false, false, false) {
         println!("{steps} steps equal on the device and in the policy model");
     }
 }
@@ -395,7 +420,7 @@ fn the_device_steps_equal_the_policy_model_on_random_traces() {
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_with_pinned_keys() {
-    if let Some(steps) = replay_random_traces(true, false, false) {
+    if let Some(steps) = replay_random_traces(true, false, false, false) {
         println!("{steps} steps with pinned keys equal on the device and in the policy model");
     }
 }
@@ -411,7 +436,7 @@ fn the_device_steps_equal_the_policy_model_with_pinned_keys() {
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_while_rebalancing() {
     for pin in [false, true] {
-        if let Some(steps) = replay_random_traces(pin, true, false) {
+        if let Some(steps) = replay_random_traces(pin, true, false, false) {
             println!("{steps} rebalancing steps (pinned: {pin}) equal on the device and in the policy model");
         }
     }
@@ -429,8 +454,23 @@ fn the_device_steps_equal_the_policy_model_while_rebalancing() {
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_while_lending() {
     for (pin, rebalance) in [(false, false), (true, false), (false, true), (true, true)] {
-        if let Some(steps) = replay_random_traces(pin, rebalance, true) {
+        if let Some(steps) = replay_random_traces(pin, rebalance, true, false) {
             println!("{steps} lending steps (pinned: {pin}, rebalancing: {rebalance}) equal on the device and in the policy model");
+        }
+    }
+}
+
+/// GitHub #934 (ADR 0113): the same, the lent slots cut from the solo read's
+/// loan in the block before the ring: step for step against the model, which
+/// knows nothing of where a lent slot lies, and the loan the program's to
+/// take only after a hand-back. No lent slot is a pinned one: the model's
+/// rule, which the steps' equality holds the device to.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn the_device_steps_equal_the_policy_model_lending_the_solo_read_s_loan() {
+    for (pin, rebalance) in [(false, false), (true, true)] {
+        if let Some(steps) = replay_random_traces(pin, rebalance, true, true) {
+            println!("{steps} steps lending the solo loan (pinned: {pin}, rebalancing: {rebalance}) equal on the device and in the policy model");
         }
     }
 }
@@ -739,6 +779,8 @@ fn replay_recorded_trace_pinned(trace: RecordedTrace, fix: impl FnOnce(&Recorded
         pinned: model.pinned_counts(),
         rebalance: RebalanceDesc::OFF,
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
         Ok(g) => g,
@@ -844,7 +886,7 @@ struct RandomLoad {
 /// `rebalance`, the staging ring lent as one to six slots a class when
 /// `lend` (drawn last, so the other loads draw as before). Host arithmetic
 /// alone.
-fn random_load(seed: u64, pin: bool, rebalance: bool, lend: bool, rng: &mut Rng) -> RandomLoad {
+fn random_load(seed: u64, pin: bool, rebalance: bool, lend: bool, solo: bool, rng: &mut Rng) -> RandomLoad {
     let record_bytes = [4096, 8192, 8192, 12288, 4096, 4096, 8192, 8192];
     let map = (0..usize::from(LAYERS) * usize::from(EXPERTS))
         .map(|_| (KBits::ALL[rng.below(4) as usize], KBits::ALL[rng.below(4) as usize]))
@@ -926,6 +968,14 @@ fn random_load(seed: u64, pin: bool, rebalance: bool, lend: bool, rng: &mut Rng)
         pinned: model.pinned_counts(),
         rebalance: RebalanceDesc::new(settings, &catalog, model.pinned_counts()),
         lend: LendDesc::new(lent, 8192),
+        // GitHub #934: the solo read's block before the ring, its loan the
+        // lent slots' bytes, so they are cut in the loan alone; a narrow part
+        // the lent slots never reach before it.
+        solo_narrow_bytes: if solo { 4096 } else { 0 },
+        solo_lent_bytes: match (solo, lent) {
+            (true, Some(l)) => l.bytes(&catalog).div_ceil(256) * 256,
+            _ => 0,
+        },
     };
     let warm: Vec<ProjectionId> = (0..6u16)
         .flat_map(|e| (0..LAYERS).map(move |l| (l, e)))
@@ -1038,13 +1088,15 @@ fn model_step(model: &mut ResidencyModel, s: &RandomStep) -> Result<StepOutcome,
 fn the_random_traces_load_and_replay_on_the_host() {
     let combos = [(false, false, false), (true, false, false), (false, true, false), (true, true, false)];
     let lending = [(false, false, true), (true, false, true), (false, true, true), (true, true, true)];
-    for (pin, rebalance, lend) in combos.into_iter().chain(lending) {
+    // GitHub #934: and lending with the solo read's block before the ring.
+    let lending = lending.map(|(pin, rebalance, lend)| [(pin, rebalance, lend, false), (pin, rebalance, lend, true)]).concat();
+    for (pin, rebalance, lend, solo) in combos.map(|(pin, rebalance, lend)| (pin, rebalance, lend, false)).into_iter().chain(lending) {
         let (mut pinned_hits, mut transfers, mut spare, mut spare_given) = (0, 0, 0, 0);
         let (mut lends, mut hand_back_evictions, mut capped) = (0, 0, 0);
         for seed in 0..SEEDS {
             let at = format!("seed {seed} (pinned: {pin}, rebalancing: {rebalance}, lending: {lend})");
             let mut rng = Rng(1000 + seed);
-            let RandomLoad { mut model, pinned, desc, k2, offsets, warm, .. } = random_load(seed, pin, rebalance, lend, &mut rng);
+            let RandomLoad { mut model, pinned, desc, k2, offsets, warm, .. } = random_load(seed, pin, rebalance, lend, solo, &mut rng);
             device::plan_bytes(&desc).unwrap_or_else(|e| panic!("{at}: {e}"));
             // create's checks against the K map, counted as create counts
             // them before it allocates: a key with no host copy per pinned
@@ -1130,8 +1182,12 @@ fn lend_or_hand_back(model: &mut ResidencyModel, schedule: &mut LendSchedule, pr
 /// staging ring lent and handed back between rounds when `lend`; the host
 /// mirror's LRU slots per class and extents moved after every step, which
 /// the device writes at a transfer, a lend and a hand-back and at no other
-/// step (ADR 0107). The steps run, or `None` on a skip.
-fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize> {
+/// step (ADR 0107). With `solo` (GitHub #934), the lent slots are cut from
+/// the solo read's loan before the ring: the device steps the same, its block
+/// is where the descriptor says, and the loan is the program's to take
+/// (`take_solo`) only once a hand-back has run. The steps run, or `None` on a
+/// skip.
+fn replay_random_traces(pin: bool, rebalance: bool, lend: bool, solo: bool) -> Option<usize> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {
@@ -1146,7 +1202,7 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
     for seed in 0..SEEDS {
         let mut rng = Rng(1000 + seed);
         let RandomLoad { catalog, mut model, pinned, desc, k2, offsets, warm } =
-            random_load(seed, pin, rebalance, lend, &mut rng);
+            random_load(seed, pin, rebalance, lend, solo, &mut rng);
         let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
             Ok(g) => g,
             Err(e) => {
@@ -1156,6 +1212,16 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
         };
         for (i, b) in gpu.host_pool_mut().expect("host pool").iter_mut().enumerate() {
             *b = (i * 7 + 3) as u8;
+        }
+        if solo {
+            // The block: its narrow part, then the loan, then the ring the layout names.
+            let (base, narrow, wide) = gpu.solo_block().expect("the solo read's block");
+            assert_eq!((narrow, wide), (desc.solo_narrow_bytes, desc.solo_narrow_bytes + desc.solo_lent_bytes), "seed {seed}");
+            let ring = gpu.layout().expect("layout").ring;
+            assert_eq!(ring as usize, base as usize + wide as usize, "seed {seed}: the ring follows the loan");
+            gpu.take_solo(std::ptr::null_mut()).expect("the loan is free before anything is lent");
+        } else {
+            assert!(gpu.solo_block().is_err_and(|e| e.contains("no solo")), "seed {seed}: no block");
         }
         if !pinned.is_empty() {
             // The pinned records, from a buffer of their own: the pool has no copy.
@@ -1206,6 +1272,14 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
                 if let Err(e) = done {
                     gpu_profile::skip_or_fail(&format!("{at}: lend or hand back: {e}"));
                     return None;
+                }
+                if solo && op.is_some() {
+                    // Lent, the loan is the class pools'; handed back, the program's.
+                    let taken = gpu.take_solo(std::ptr::null_mut());
+                    match &op {
+                        Some(LendOp::Lend(_)) => assert!(taken.is_err_and(|e| e.contains("lent")), "{at}: taken while lent"),
+                        _ => taken.unwrap_or_else(|e| panic!("{at}: the loan after a hand-back: {e}")),
+                    }
                 }
                 if let Some(LendOp::HandBack(evicted)) = &op {
                     let report = gpu.last_report(0).expect("the hand-back's report");
@@ -1337,6 +1411,8 @@ fn overflow_load() -> RandomLoad {
         pinned: [0; 8],
         rebalance: RebalanceDesc::new(Some(settings), &catalog, [0; 8]),
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     let warm = (0..OVERFLOW_LAYERS).flat_map(|l| [2, 3].map(|e| (l, e))).flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p))).collect();
     RandomLoad { catalog, model, pinned: Vec::new(), desc, k2, offsets, warm }
@@ -1508,6 +1584,8 @@ fn production_load(min_gain_permille: u32) -> RandomLoad {
         pinned: [0; 8],
         rebalance: RebalanceDesc::new(Some(settings), &catalog, [0; 8]),
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
     let warm: Vec<ProjectionId> = (0..64u16)
         .flat_map(|e| (0..PROD_LAYERS).map(move |l| (l, e)))

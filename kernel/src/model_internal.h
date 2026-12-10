@@ -708,7 +708,8 @@ struct ignis_model {
   // `gdn_prefill_route`): our full-rate kernels (kernel/src/gdn_prefill.h)
   // when true, the vendored chunked ones otherwise; read by every GDN
   // prefill call of at least ignis::gdn_prefill::kMinTokens tokens
-  // (kernel/src/gdn_layer.cu `run_gdn_layer`).
+  // (kernel/src/gdn_layer.cu `run_gdn_layer`; GitHub #933: a Flash-Next
+  // program's prompt chunks too, kernel/src/flash_next/gdn.h).
   bool gdn_prefill_ours = false;
   // GitHub #572 (spec #570): the attention route of the decode and verify
   // rounds, decided once at load (model.cu `hq_decode_attention_route`):

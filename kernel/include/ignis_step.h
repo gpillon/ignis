@@ -1153,6 +1153,14 @@ int32_t ignis_flash_next_ngram_rows_in_ram(struct ignis_model *model, int32_t in
 #define IGNIS_ROUND_GRAPHS_VERIFY_HAND_BACK 8u /* and its pass and commit hand back */
 int32_t ignis_flash_next_round_graphs(const struct ignis_model *model, uint32_t *out_flags);
 
+/* GitHub #940: the prefill route a Flash-Next program load's routed experts
+ * read a prompt chunk with, ignis_moe.h's IGNIS_MOE_PREFILL_*, into
+ * `out_route`: W8A8 on Qwen4-35B-A3B's trellis experts, F16 on Flash-Next's
+ * and on an NVFP4 file (whose experts have a prompt entry of their own), or
+ * the one IGNIS_MOE_PREFILL named. The MTP head's own expert layer runs F16
+ * whatever this says. The 27B is refused. */
+int32_t ignis_flash_next_moe_prefill_route(const struct ignis_model *model, uint32_t *out_route);
+
 /* GitHub #878: a Flash-Next program load's prompt chunk graphs
  * (kernel/src/flash_next/prefill_graph.h). A chunk of the load's full prefill
  * width with no media, no rope delta and no drafter taps runs its forward as

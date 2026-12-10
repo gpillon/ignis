@@ -179,20 +179,24 @@ refused. Name one at most `--model-max-context`, or leave it `auto`, which
 never tries a width past the context
 ([the solo width](configuration/context-and-speculation.md#the-solo-width)).
 
-### An expert model refuses the start because the expert cache is below its floor
+### An expert model warns, or refuses the start, because the expert cache is below its floor
 
-Below its model's floor the expert cache refuses the start, because decode
-is too slow there: 12 GiB on Flash-Next; 3.5 GiB on Qwen4-35B-A3B, about half
-its speed with every expert on the card.
-The message names the bytes missing and the knobs that free them: a smaller
+From 0.12.0 an expert cache below its model's floor starts the model with an
+`ignis.runtime.expert_cache_below_floor` warning: writing slows roughly in
+proportion to the bytes the cache lacks. The floor is 3.5 GiB on
+Qwen4-35B-A3B, about half its speed with every expert on the card, and
+12 GiB on Flash-Next, which is not measured. On a 12 GB card a desktop's
+VRAM can put Qwen4-35B-A3B there. With
+`--vram-allow-expert-cache-below-floor false`, as in the 0.11 releases
+without the flag, the start is refused instead.
+The refusal names the bytes missing and the knobs that lift the cache, which
+the warning names too, all but the context priority: a smaller
 `--vram-kv-pool-bytes`, `--model-prefill-chunk` or `--vram-headroom-bytes`,
 fewer `--reuse-retained-device`, the drafter off (`--spec-backend off`), or a
 lower `--vram-context-priority`, which lets a context you did not set pay part
 of the shortfall ([context or experts](concepts/vram-plan.md#context-or-experts)).
-`--vram-allow-expert-cache-below-floor`, or a
-lower `--vram-expert-cache-floor-bytes`, starts anyway; the first with an
-`ignis.runtime.expert_cache_below_floor` warning. A cache too small for
-one decode step's experts is refused whatever the flag says
+A lower `--vram-expert-cache-floor-bytes` moves the floor. A cache too small
+for one decode step's experts is refused whatever the setting says
 ([VRAM budget](configuration/vram-and-kv-pool.md#the-kv-pool)).
 From 0.12.0 Qwen4-35B-A3B's NVFP4 file has the family's floor, the trellis
 file's, in the same bytes of cache

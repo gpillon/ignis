@@ -175,8 +175,8 @@ the machine it needs.
   the **expert pool** in pinned host RAM, about 38 GB of them. A token whose
   experts are not in the cache waits for them to be copied over PCIe, so
   decode on this card is bound by the link. The cache is what the KV pool
-  leaves; below its 12 GiB floor the start is refused, because decode slows
-  sharply there. The KV pool is reserved first
+  leaves; below its 12 GiB floor, which is not measured, the start warns
+  ([the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool)). The KV pool is reserved first
   (524,288 tokens shared by the lanes by default) and the cache takes the rest
   ([the VRAM plan](vram-plan.md)). Serving needs about 46-47 GB of available
   RAM; the `rtx5090` profile's 2 GiB fixed part (`--vram-pinned-expert-bytes`)
@@ -281,6 +281,15 @@ A conversation's next turn reads only what is new
 drafter's own file beside the artifact, its `.ignis` file's `dflash2` part, or
 `qwen4_35b_a3b.dflash2.ignis` beside a `.ignis` file without one.
 
+From 0.12.0 its trellis file reads a prompt with its experts' products on
+8-bit integers, the form RTX 30, 40 and 50 cards run at full rate: each
+trellis weight is taken to 8 bits as it is read, and each input to 8 bits per
+128 values, so nothing more sits in VRAM; the tokens it writes use 16 bits. A
+token is computed the same way wherever a prompt is cut into chunks, and a
+greedy answer can differ from an earlier release's at a near-tie, where two
+tokens are almost equally likely
+([ADR 0007](../../adr/0007-correctness-is-self-checked-not-matched-against-a-reference-engine.md)).
+
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone
 ([per model](../configuration/index.md)). The `rtx5090` profile sizes it: a context of 1,048,576 tokens, the most the model
@@ -298,7 +307,8 @@ On any other card a start takes the built-in defaults: a context of 40,960 token
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
 as Flash-Next's do: the profile's LRU bytes split its expert cache into an
 LRU and a fixed part with no copy in RAM, none on a 12 or 16 GB card, whose
-whole cache is the LRU, and a cache below its own floor, 3.5 GiB, is refused
+whole cache is the LRU, and a cache below its own floor, 3.5 GiB, starts with
+a warning
 ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 On a 24 or 32 GB card, which holds them all, no layer looks its experts up
 while it serves, as on Flash-Next's 96 GB card.

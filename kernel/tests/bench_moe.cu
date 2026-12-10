@@ -8,7 +8,7 @@
 //
 //   kernel/build/tests/ignis_kernel_moe_bench.exe [--check-floor] [--decode-only] [--trace]
 //       [--route registers|selected|tickets|clusters] [--pool <file>] [--tokens 1,2,3] [--shared <fraction>]
-//       [--router-prefill]
+//       [--router-prefill] [--prefill-only] [--chunks 2048] [--skew <sigma>] [--prefill-route f16|w8a8]
 //
 // ignis_kernel_moe_bench_qwen4 is the same tool at Qwen4-35B-A3B's sizes (moe_geometry.h).
 //
@@ -20,7 +20,19 @@
 // --shared f lets the rows of a call share experts as a verify round's do: a call of t rows routes
 // to max(top_k, round((1 - f) * t * top_k)) distinct experts, each row top_k consecutive ones of
 // them (0, the default: every row its own). --router-prefill (GitHub #837) times only the router at a
-// prompt chunk's widths, each call on another layer's weight as a prompt's layers run it, and exits.
+// prompt chunk's widths, each call on another layer's weight as a prompt's layers run it, and exits;
+// GitHub #930: both routes, the prompt route's tensor cores (ignis_moe_router_prefill) and the FP32
+// chain the decode rounds keep (ignis_moe_router, the prompt's route before #930), at widths up to a
+// solo read of 8,192 tokens, against each unit's floor.
+//
+// --prefill-only times the routed experts' prefill alone, at each width of --chunks (tokens a call,
+// default 2048), over the pool. Its routing: with --skew 0 (the default) the uniform pattern below;
+// with --skew s every token picks top_k distinct experts with probability proportional to a
+// popularity exp(s z_e), z_e standard normal per expert, so an expert's rows in a call vary as a
+// real layer's do (s = 0.8 gives a coefficient of variation near 0.7). Each line gives the call's
+// time, its TFLOP/s against the FP16 tensor peak with an fp32 accumulator, the weight bytes it reads
+// (every expert with rows, once) at DRAM speed, and the experts' rows, for each prefill route
+// (--prefill-route keeps one).
 //
 // The roofline is the device's theoretical DRAM bandwidth (memory clock x bus width x 2, from
 // the device attributes); a sustained read measured by a plain streaming kernel is printed beside
@@ -39,6 +51,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -435,7 +448,10 @@ void print_trace(const char *what, int tokens, std::vector<CallTrace> calls) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  bool check_floor = false, decode_only = false, traced = false, router_prefill = false;
+  bool check_floor = false, decode_only = false, traced = false, router_prefill = false, prefill_only = false;
+  std::vector<int> chunks = {2048};  // --chunks: the prefill leg's tokens a call
+  double skew = 0.0;                 // --skew: the prefill routing's popularity spread
+  std::string only_prefill_route;    // --prefill-route f16|w8a8: that prefill route alone
   std::string only_route;  // --route registers|selected|tickets|clusters: that decode route alone
   std::string pool_path;   // --pool <file>: real expert records (dump_expert_pool) for the routes
   std::vector<int> widths = {1, 2, 3};
@@ -444,6 +460,22 @@ int main(int argc, char **argv) {
     const std::string a = argv[i];
     check_floor = check_floor || a == "--check-floor";
     decode_only = decode_only || a == "--decode-only";
+    prefill_only = prefill_only || a == "--prefill-only";
+    if (a == "--skew" && i + 1 < argc) skew = std::atof(argv[++i]);
+    if (a == "--prefill-route" && i + 1 < argc) only_prefill_route = argv[++i];
+    if (a == "--chunks" && i + 1 < argc) {
+      chunks.clear();
+      for (const char *p = argv[++i]; *p != '\0';) {
+        char *end = nullptr;
+        const long t = std::strtol(p, &end, 10);
+        if (end == p || t < 1 || t > 16384) {
+          std::fprintf(stderr, "FATAL: --chunks takes widths 1..16384 separated by commas\n");
+          return 2;
+        }
+        chunks.push_back(static_cast<int>(t));
+        p = *end == ',' ? end + 1 : end;
+      }
+    }
     traced = traced || a == "--trace";
     router_prefill = router_prefill || a == "--router-prefill";
     if (a == "--route" && i + 1 < argc) only_route = argv[++i];
@@ -529,10 +561,11 @@ int main(int argc, char **argv) {
   };
 
   // GitHub #837: the router at a prompt chunk's widths, the selection with it and the logits alone,
-  // each call on the next of 40 router weights (a prompt's layers), against the FP32 FMA floor.
+  // each call on the next of 40 router weights (a prompt's layers), against the FP32 FMA floor;
+  // GitHub #930: on both routes, the tensor cores' against the BF16 MMA floor.
   if (router_prefill) {
     MOE_RC(ignis_moe_prepare(&kGeometry));
-    const int copies = 40, widest = 2048;
+    const int copies = 40, widest = 8192;
     const std::size_t wbytes = static_cast<std::size_t>(kE) * kH * 2;
     DeviceBytes rw(wbytes * copies), ids(static_cast<std::size_t>(widest) * kTop * 4),
         w(static_cast<std::size_t>(widest) * kTop * 4), logits(static_cast<std::size_t>(widest) * kE * 4);
@@ -542,19 +575,29 @@ int main(int argc, char **argv) {
     std::vector<uint16_t> weights(wbytes / 2 * copies);
     for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = f32_to_bf16(hash_uniform(34, i, 0.05f));
     upload(rw, weights);
-    for (int tokens : {17, 512, 2048}) {
+    for (int tokens : {17, 512, 2048, 4096, 8192}) {
+      const auto weight = [&](int c) { return static_cast<char *>(rw.p) + (c % copies) * wbytes; };
       const double us = time_us(copies, [&](int c, cudaStream_t st) {
-        MOE_RC(ignis_moe_router(&kGeometry, drx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes,
-                                ids.as<int32_t>(), w.as<float>(), logits.as<float>(), st));
+        MOE_RC(ignis_moe_router(&kGeometry, drx.p, tokens, weight(c), ids.as<int32_t>(), w.as<float>(), logits.as<float>(), st));
       });
       const double only = time_us(copies, [&](int c, cudaStream_t st) {
-        MOE_RC(ignis_moe_router_logits(&kGeometry, drx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes,
-                                       logits.as<float>(), st));
+        MOE_RC(ignis_moe_router_logits(&kGeometry, drx.p, tokens, weight(c), logits.as<float>(), st));
       });
-      // An FMA is 2 FLOP; 104.8 TFLOPS of FP32 is the RTX 5090's nominal rate.
+      const double mma = time_us(copies, [&](int c, cudaStream_t st) {
+        MOE_RC(ignis_moe_router_prefill(&kGeometry, drx.p, tokens, weight(c), ids.as<int32_t>(), w.as<float>(),
+                                        logits.as<float>(), st));
+      });
+      const double mma_only = time_us(copies, [&](int c, cudaStream_t st) {
+        MOE_RC(ignis_moe_router_logits_prefill(&kGeometry, drx.p, tokens, weight(c), logits.as<float>(), st));
+      });
+      // An FMA is 2 FLOP; 104.8 TFLOPS of FP32 and 209.5 of BF16 MMA with FP32 accumulate are the RTX
+      // 5090's nominal rates.
       const double floor_us = 2.0 * tokens * kE * kH / 104.8e12 * 1e6;
-      std::printf("  router, %d tokens: %.1f us (logits alone %.1f us); FP32 floor %.1f us = %.1f%% of it\n", tokens, us,
-                  only, floor_us, 100.0 * floor_us / only);
+      const double mma_floor_us = 2.0 * tokens * kE * kH / 209.5e12 * 1e6;
+      std::printf("  router, %d tokens: FP32 chain %.1f us (logits alone %.1f us; FP32 floor %.1f us = %.1f%% of it); "
+                  "tensor cores %.1f us (logits alone %.1f us; MMA floor %.1f us = %.1f%% of it); %.2fx\n",
+                  tokens, us, only, floor_us, 100.0 * floor_us / only, mma, mma_only, mma_floor_us,
+                  100.0 * mma_floor_us / mma_only, us / mma);
     }
     return 0;
   }
@@ -570,7 +613,7 @@ int main(int argc, char **argv) {
   }
   for (const uint32_t route : routes) {
     const char *names[] = {"tickets", "clusters", "registers", "selected"};
-    if (!only_route.empty() && only_route != names[route]) continue;
+    if (prefill_only || (!only_route.empty() && only_route != names[route])) continue;
     ignis_moe_workspace wsr = ws;
     wsr.decode_route = route;
     std::printf("  decode route: %s\n", decode_route_name(route).c_str());
@@ -699,7 +742,7 @@ int main(int argc, char **argv) {
   }
 
   // The other ops, each over copies that together exceed the L2 so the weights come from DRAM.
-  if (!decode_only) {
+  if (!decode_only && !prefill_only) {
     // Router at decode: 32 router weights (2.6 MB each).
     const int copies = 32;
     const std::size_t wbytes = static_cast<std::size_t>(kE) * kH * 2;
@@ -715,7 +758,7 @@ int main(int argc, char **argv) {
                   100.0 * gbs / roof);
     }
   }
-  if (!decode_only) {
+  if (!decode_only && !prefill_only) {
     // Shared expert at decode: 32 copies of its three FP8 matrices (4.9 MB a set).
     const int copies = 32;
     const std::size_t gu_bytes = static_cast<std::size_t>(kI) * kH + 256 + kI * 2;  // codes, pad, scales
@@ -743,42 +786,101 @@ int main(int argc, char **argv) {
     std::printf("  combine, 1 token: %.1f us\n", us);
   }
   if (!decode_only) {
-    // Prefill, 2048 tokens: routed experts over the pool (uniform routing, ~64 rows per expert),
-    // and the shared expert's FP8 linears; TFLOP/s against the BF16/FP16 dense tensor peak.
-    const int tokens = 2048;
-    const double peak_tflops = 209.5;  // RTX 5090, dense FP16/BF16 tensor (NVIDIA's figure)
-    DeviceBytes pws(ignis_moe_workspace_bytes(&kGeometry, 1, tokens)), pacc(static_cast<std::size_t>(tokens) * kH * 8);
-    const ignis_moe_workspace pdesc{pws.p, 1, static_cast<uint32_t>(tokens), IGNIS_MOE_DECODE_TICKETS, kGeometry};
+    // Prefill: routed experts over the pool at each width of --chunks, and (not with
+    // --prefill-only) the shared expert's FP8 linears at 2048; TFLOP/s against the FP16 tensor peak
+    // with an fp32 accumulator.
+    const double peak_tflops = 209.5;  // RTX 5090, dense FP16/BF16 tensor, fp32 accumulate (NVIDIA's figure)
+    const int widest = *std::max_element(chunks.begin(), chunks.end());
+    DeviceBytes pws(ignis_moe_workspace_bytes(&kGeometry, 1, widest)), pacc(static_cast<std::size_t>(widest) * kH * 8);
+    const ignis_moe_workspace pdesc{pws.p, 1, static_cast<uint32_t>(widest), IGNIS_MOE_DECODE_TICKETS, kGeometry};
     MOE_RC(ignis_moe_workspace_init(&pdesc, pacc.as<int64_t>(), nullptr));
-    const std::vector<uint16_t> px = make_tokens(tokens, 32, 2.0f);
-    std::vector<int32_t> ids(static_cast<std::size_t>(tokens) * kTop);
-    for (int t = 0; t < tokens; ++t) {
-      for (int r = 0; r < kTop; ++r) ids[static_cast<std::size_t>(t) * kTop + r] = (t * 37 + r * 32) % pool_size;
+    // The popularity of each pool expert, exp(skew z), z a standard normal from the hash.
+    std::vector<double> log_pop(pool_size);
+    for (int e = 0; e < pool_size; ++e) {
+      const double u1 = (hash_u32(7001, e) + 0.5) / 4294967296.0, u2 = (hash_u32(7002, e) + 0.5) / 4294967296.0;
+      log_pop[e] = skew * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
     }
-    std::vector<float> w(ids.size(), 0.1f);
-    DeviceBytes dpx(px.size() * 2), dids(ids.size() * 4), dw(w.size() * 4);
-    upload(dpx, px);
-    upload(dids, ids);
-    upload(dw, w);
-    const double us = time_us(8, [&](int, cudaStream_t st) {
-      MOE_RC(ignis_moe_experts_prefill(dpx.p, tokens, dids.as<int32_t>(), dw.as<float>(), d_slots.as<ignis_moe_slot>(), &pdesc,
-                                       pacc.as<int64_t>(), st));
-    });
-    const double flops = 2.0 * tokens * kTop * (static_cast<double>(kH) * 2 * kI + static_cast<double>(kI) * kH);
-    std::printf("  routed prefill, %d tokens: %.0f us per layer, %.1f TFLOP/s = %.1f%% of the %.1f dense tensor peak\n", tokens, us,
-                flops / (us * 1e-6) / 1e12, 100.0 * flops / (us * 1e-6) / 1e12 / peak_tflops, peak_tflops);
-    const std::size_t gu_bytes = static_cast<std::size_t>(kI) * kH + 256 + kI * 2;
-    DeviceBytes gw(gu_bytes), uw(gu_bytes), dn(static_cast<std::size_t>(kH) * kI + 256 + kH * 2), h(static_cast<std::size_t>(tokens) * kI * 2),
-        shared(static_cast<std::size_t>(tokens) * kH * 4);
-    MOE_CUDA(cudaMemset(gw.p, 0x22, gu_bytes));
-    MOE_CUDA(cudaMemset(uw.p, 0x22, gu_bytes));
-    MOE_CUDA(cudaMemset(dn.p, 0x22, dn.bytes));
-    const double sus = time_us(8, [&](int, cudaStream_t st) {
-      MOE_RC(ignis_moe_shared_expert(&kGeometry, gw.p, uw.p, dn.p, dpx.p, tokens, h.p, shared.as<float>(), st));
-    });
-    const double sflops = 2.0 * tokens * 3.0 * kH * kI;
-    std::printf("  shared expert prefill, %d tokens: %.0f us, %.1f TFLOP/s = %.1f%% of peak\n", tokens, sus,
-                sflops / (sus * 1e-6) / 1e12, 100.0 * sflops / (sus * 1e-6) / 1e12 / peak_tflops);
+    std::printf("  routed prefill over %d experts, routing %s\n", pool_size,
+                skew > 0.0 ? ("skewed (popularity exp(" + std::to_string(skew) + " z))").c_str() : "uniform (t * 37 + r * 32)");
+    for (const int tokens : chunks) {
+      const std::vector<uint16_t> px = make_tokens(tokens, 32, 2.0f);
+      std::vector<int32_t> ids(static_cast<std::size_t>(tokens) * kTop);
+      std::vector<double> key(pool_size);
+      std::vector<int> order(pool_size);
+      for (int t = 0; t < tokens; ++t) {
+        int32_t *row = &ids[static_cast<std::size_t>(t) * kTop];
+        if (skew <= 0.0) {
+          for (int r = 0; r < kTop; ++r) row[r] = (t * 37 + r * 32) % pool_size;
+          continue;
+        }
+        // Top k of log popularity + Gumbel noise: k distinct draws in proportion to the popularity.
+        for (int e = 0; e < pool_size; ++e) {
+          const double u = (hash_u32(7003 + t, e) + 0.5) / 4294967296.0;
+          key[e] = log_pop[e] - std::log(-std::log(u));
+        }
+        std::iota(order.begin(), order.end(), 0);
+        std::partial_sort(order.begin(), order.begin() + kTop, order.end(), [&](int a, int b) { return key[a] > key[b]; });
+        for (int r = 0; r < kTop; ++r) row[r] = order[r];
+      }
+      std::vector<int> rows(pool_size, 0);
+      for (int32_t e : ids) ++rows[e];
+      double weight_bytes = 0.0, mean = 0.0, sq = 0.0;
+      int used = 0, most = 0;
+      for (int e = 0; e < pool_size; ++e) {
+        if (rows[e] == 0) continue;
+        ++used;
+        weight_bytes += static_cast<double>(pool->data_bytes[e]);
+        most = std::max(most, rows[e]);
+      }
+      for (int e = 0; e < pool_size; ++e) {
+        mean += rows[e];
+        sq += static_cast<double>(rows[e]) * rows[e];
+      }
+      mean /= pool_size;
+      const double cv = mean > 0.0 ? std::sqrt(std::max(0.0, sq / pool_size - mean * mean)) / mean : 0.0;
+      std::vector<float> w(ids.size(), 0.1f);
+      DeviceBytes dpx(px.size() * 2), dids(ids.size() * 4), dw(w.size() * 4);
+      upload(dpx, px);
+      upload(dids, ids);
+      upload(dw, w);
+      const struct {
+        const char *name;
+        uint32_t route;
+      } prefill_routes[] = {{"f16", IGNIS_MOE_PREFILL_F16}, {"w8a8", IGNIS_MOE_PREFILL_W8A8}};
+      for (const auto &pr : prefill_routes) {
+        if (!only_prefill_route.empty() && only_prefill_route != pr.name) continue;
+        ignis_moe_workspace prd = pdesc;
+        prd.prefill_route = pr.route;
+        const double us = time_us(8, [&](int, cudaStream_t st) {
+          MOE_RC(ignis_moe_experts_prefill(dpx.p, tokens, dids.as<int32_t>(), dw.as<float>(), d_slots.as<ignis_moe_slot>(), &prd,
+                                           pacc.as<int64_t>(), st));
+        });
+        const double flops = 2.0 * tokens * kTop * (static_cast<double>(kH) * 2 * kI + static_cast<double>(kI) * kH);
+        std::printf("  routed prefill (%s), %d tokens: %.0f us per layer, %.1f TFLOP/s = %.1f%% of the %.1f FP16 tensor peak; "
+                    "weights %.0f MB = %.0f GB/s (%.0f%% of roofline); %d experts with rows, %.1f rows mean (cv %.2f), %d most\n",
+                    pr.name, tokens, us, flops / (us * 1e-6) / 1e12, 100.0 * flops / (us * 1e-6) / 1e12 / peak_tflops, peak_tflops,
+                    weight_bytes / 1e6, weight_bytes / (us * 1e-6) / 1e9, 100.0 * weight_bytes / (us * 1e-6) / 1e9 / roof, used,
+                    mean, cv, most);
+      }
+    }
+    if (!prefill_only) {
+      const int tokens = 2048;
+      const std::vector<uint16_t> px = make_tokens(tokens, 32, 2.0f);
+      DeviceBytes dpx(px.size() * 2);
+      upload(dpx, px);
+      const std::size_t gu_bytes = static_cast<std::size_t>(kI) * kH + 256 + kI * 2;
+      DeviceBytes gw(gu_bytes), uw(gu_bytes), dn(static_cast<std::size_t>(kH) * kI + 256 + kH * 2), h(static_cast<std::size_t>(tokens) * kI * 2),
+          shared(static_cast<std::size_t>(tokens) * kH * 4);
+      MOE_CUDA(cudaMemset(gw.p, 0x22, gu_bytes));
+      MOE_CUDA(cudaMemset(uw.p, 0x22, gu_bytes));
+      MOE_CUDA(cudaMemset(dn.p, 0x22, dn.bytes));
+      const double sus = time_us(8, [&](int, cudaStream_t st) {
+        MOE_RC(ignis_moe_shared_expert(&kGeometry, gw.p, uw.p, dn.p, dpx.p, tokens, h.p, shared.as<float>(), st));
+      });
+      const double sflops = 2.0 * tokens * 3.0 * kH * kI;
+      std::printf("  shared expert prefill, %d tokens: %.0f us, %.1f TFLOP/s = %.1f%% of peak\n", tokens, sus,
+                  sflops / (sus * 1e-6) / 1e12, 100.0 * sflops / (sus * 1e-6) / 1e12 / peak_tflops);
+    }
   }
 
   std::printf("bench_moe: decode floor (>= %.0f%% of roofline at 1 token, either route) %s\n", 100.0 * kDecodeFloor,
