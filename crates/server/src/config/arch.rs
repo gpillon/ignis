@@ -623,7 +623,9 @@ pub fn second_tail_cut_for_load() -> Result<bool, String> {
 
 /// The contributor's measurement switch that plans an offloaded expert
 /// model's solo-width scratch for the whole load, as before the solo read's
-/// loan (GitHub #934, ADR 0113): the A/B a measurement of the loan needs.
+/// loan (GitHub #934, ADR 0113): the A/B a measurement of the loan needs. A
+/// solo width it compares is named: under `auto`, off, Qwen4-35B-A3B keeps
+/// its prefill chunk (GitHub #935), whose reads differ from a wider width's.
 pub const SOLO_LOAN_SWITCH: &str = "IGNIS_SOLO_LOAN";
 
 /// [`SOLO_LOAN_SWITCH`] as a load reads it, `value` its value in the

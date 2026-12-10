@@ -21,7 +21,8 @@ the scratch is a **loan**, for the **solo read** alone, beside ADR 0107's lendin
   device swaps a fixed expert. Nothing writes while the loan is out (a lane decode-ready ends the solo read), so the
   cache is never below its floor (ADR 0045) while anything writes.
 - **Every output bit stays.** The solo read runs the kernels at the width the scratch planned at load ran, on the
-  cache that plan gave. `IGNIS_SOLO_LOAN=0` is that plan, for a comparison.
+  cache that plan gave. `IGNIS_SOLO_LOAN=0` is that plan, for a comparison at a named width: under Qwen4-35B-A3B's
+  `auto` it also keeps the prefill chunk (#935), so its reads differ.
 - **Where it runs.** A load whose experts stream, which lends, and whose solo width is wider than its chunk. A
   vision load's item bound is the chunk's: an image encodes in the scratch at the chunk and the ring.
 

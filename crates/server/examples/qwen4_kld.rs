@@ -5,8 +5,13 @@
 //! ```text
 //! qwen4_kld --route prompt|decode|verify [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
 //!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH]
-//!           [--prefill-dense-activations bf16|fp8] [--dense-six-bit]
+//!           [--prefill-dense-activations bf16|fp8] [--dense-six-bit] [--prefill-chunk 2048]
 //! ```
+//!
+//! - `--prefill-chunk` (GitHub #935): the tokens a prompt is read in a chunk
+//!   of, the solo width a served load reads it at with no lane decoding
+//!   (4,096 is Qwen4-35B-A3B's `auto` on a 16 GB card's plan); `long8192`'s
+//!   windows read in two chunks of 4,096 against four of 2,048.
 //!
 //! - `prompt`: every window prefilled, every row a prefill's
 //!   (`FlashNextEngine::span_logits`, the route the quality rule read until
@@ -77,6 +82,8 @@ struct Args {
     /// GitHub #881: the dense matrices in six bits.
     dense_six_bit: bool,
     prefill_dense_activations: PrefillDenseActivations,
+    /// GitHub #935: the prompt's chunk, the load's.
+    prefill_chunk: u32,
 }
 
 fn parse() -> Result<Args, String> {
@@ -91,6 +98,7 @@ fn parse() -> Result<Args, String> {
         artifact: None,
         dense_six_bit: false,
         prefill_dense_activations: PrefillDenseActivations::Bf16,
+        prefill_chunk: EngineOptions::default().prefill_chunk_tokens,
     };
     let mut route = None;
     let mut it = std::env::args().skip(1);
@@ -117,6 +125,9 @@ fn parse() -> Result<Args, String> {
             }
             "--expert-cache-gib" => {
                 args.expert_cache_gib = value()?.parse().map_err(|e| format!("--expert-cache-gib: {e}"))?
+            }
+            "--prefill-chunk" => {
+                args.prefill_chunk = value()?.parse().ok().filter(|&tokens: &u32| tokens > 0 && tokens % 128 == 0).ok_or("--prefill-chunk: a nonzero multiple of 128")?
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -225,6 +236,7 @@ fn main() {
     };
     let options = EngineOptions {
         max_context_tokens: if args.route == Route::Prompt { 8192 } else { CONTEXT_TOKENS },
+        prefill_chunk_tokens: args.prefill_chunk,
         kv_format: args.kv,
         decode_lanes: args.lanes,
         expert_cache_bytes: args.expert_cache_gib << 30,
@@ -238,10 +250,11 @@ fn main() {
     let began = Instant::now();
     let mut engine = FlashNextEngine::load_artifact(&artifact, options).unwrap_or_else(|e| panic!("load {}: {e}", artifact.display()));
     println!(
-        "=== route {:?} kv {} prefill dense activations {} lanes {} drafts {} rows {} six-bit {} artifact {} loaded in {:.1} s",
+        "=== route {:?} kv {} prefill dense activations {} prefill chunk {} lanes {} drafts {} rows {} six-bit {} artifact {} loaded in {:.1} s",
         args.route,
         args.kv.as_str(),
         args.prefill_dense_activations,
+        args.prefill_chunk,
         args.lanes,
         if args.route == Route::Verify { args.drafts } else { 0 },
         args.rows,

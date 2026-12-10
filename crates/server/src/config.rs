@@ -383,12 +383,15 @@ pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
 /// `--model-prefill-chunk-solo-wait`'s default (GitHub #935): the most a
 /// request arriving while Qwen4-35B-A3B reads a prompt at its solo width waits
 /// for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait
-/// taken as its tokens' (the compute-bound case, the widest it gets). 200
-/// keeps 4,096 on a 2,048-token chunk, whose wait measured 170% of the
-/// chunk's on the RTX 5090 at a 16 GB budget (0.34 against 0.20 s, finding
-/// 2026-12-09), and refuses 8,192, measured at 231-344% (the 16 GB plan's
-/// mean chunk, the whole card's wait, finding 2026-12-08). Provisional until
-/// the served measurement of spec #926's end.
+/// taken as its tokens' (the compute-bound case, the widest it gets): a cap
+/// on the width against the chunk, not a measured time. 200 keeps 4,096 on a
+/// 2,048-token chunk, whose chunk took 134-170% of the 2,048-token one's on
+/// the RTX 5090 at a 16 GB card's plan (the mean chunk of a 65,536-token
+/// read, spec #926; a short request's longest wait between tokens with the
+/// prefill chunk itself at each width, finding 2026-12-09), and refuses
+/// 8,192, measured at 231-344% (the same mean chunk; the whole card's wait,
+/// finding 2026-12-08). Provisional until the served measurement of spec
+/// #926's end: the solo read's mean chunk at 4,096 against 2,048's.
 pub const DEFAULT_SOLO_WAIT_PERCENT: u32 = 200;
 
 /// `--reuse-prompt`'s default (GitHub #186, ADR 0029): on. Cross-request

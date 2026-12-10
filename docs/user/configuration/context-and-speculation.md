@@ -113,7 +113,8 @@ the 27B's dense prefill decodes every matrix once per chunk. The **solo width**
   it, `prefill_chunks_solo`, beside `prefill_chunks_consumed`.
 - **What it costs.** One request prefills at a time, so a request that
   arrives during a solo chunk waits for the whole prompt in progress at either
-  width. The one that waits longer is a request restored from KV-RAM or
+  width, unless it [overtakes](#overtakes) it at the chunk's end, as a short
+  prompt does by default. The one that waits longer is a request restored from KV-RAM or
   KV-disk while a prompt prefills: at most one solo chunk, then the chunks
   narrow. The same prompt can end in logits that differ in the last bits
   depending on whether lanes were decoding; the quality gates measure KLD.
@@ -148,15 +149,20 @@ of a request that arrives during the read.
   6000), on a load that does not lend (`--vram-expert-lend false`), or under
   `IGNIS_SOLO_LOAN=0`, it is the prefill chunk.
 - **The default, 200**, keeps 4096 on a 2,048-token chunk and refuses 8192.
-  On the RTX 5090 held to a 16 GB card's memory, a short request's longest
-  wait while 65,536 tokens were read was 0.20 s at a 2,048-token chunk and
-  0.34 s at 4,096, 170%
-  ([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md));
-  8,192's wait measured 344% of 2,048's on the whole card
-  ([finding](../../findings/2026-12-08-qwen4-35b-a3bs-prompt-chunk-of-2-048-against-4-096-and-8-192-on-the-nvfp4-file.md)),
-  and its mean chunk 231% on the 16 GB plan
-  ([the measurement](https://github.com/gpillon/ignis/issues/926)).
-  The default is provisional until a served measurement of the bound itself.
+  On the RTX 5090 held to a 16 GB card's plan a chunk of 4,096 tokens took
+  134% of a chunk of 2,048 on a 65,536-token read (380 against 283 ms on
+  average, 231% at 8,192;
+  [the measurement](https://github.com/gpillon/ignis/issues/926)). With the
+  prefill chunk itself at each width, a short request's longest wait between
+  tokens while 65,536 were read went from 0.20 to 0.34 s, 170%
+  ([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)),
+  and on the whole card from 0.15 to 0.51 s at 8,192, 344%
+  ([finding](../../findings/2026-12-08-qwen4-35b-a3bs-prompt-chunk-of-2-048-against-4-096-and-8-192-on-the-nvfp4-file.md)).
+  The short request's first token holds the rest of one chunk and its own
+  prompt: with the chunk itself at 4,096 it went from 0.20 to 0.43 s, one
+  sample whose place in the chunk spreads it by 15-25%. The bound caps the
+  width against the chunk, not a measured time; the default is provisional
+  until a served measurement of the solo read at 4,096.
 - **The profiles.** `rtx-16gb` takes the default: 4096 on its 2,048-token
   chunk. `rtx-12gb` holds the bound at 100, so its solo width stays its
   4,096-token chunk until 8,192's wait is measured on that class; 200 there
