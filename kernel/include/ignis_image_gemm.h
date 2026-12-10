@@ -82,6 +82,32 @@ int32_t ignis_image_gemm_w8a8_add_tile16(const void *weight, uint32_t rows, uint
                                          const float *scales, uint32_t tokens, void *residual, void *stream);
 uint64_t ignis_image_gemm_tile16_launches(void);
 
+/* GitHub #941 (spec #937): the shared expert's two products on a tile sized to the call, tokens x
+ * output rows a CTA. Each output takes the same k32 steps in the same order, at the same place in its
+ * fragments, and the same epilogue as on the default tile, so the same bits on every tile. */
+#define IGNIS_IMAGE_TILE_128X128 0u /* 8 warps, 48 KiB, two CTAs an SM */
+#define IGNIS_IMAGE_TILE_64X64 1u   /* 4 warps, 32 KiB, three */
+#define IGNIS_IMAGE_TILE_32X64 2u   /* 4 warps, 24 KiB, four */
+#define IGNIS_IMAGE_TILE_COUNT 3u
+#define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
+
+/* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest
+ * tile no taller than twice the tokens whose grid gives the SMs at least 0.6 CTA each, else the
+ * smallest (the FP8 linear's tiled route's rule, GitHub #822). */
+uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows);
+
+/* y fp32 [tokens][rows] = ignis_image_gemm_w8a8's product of one row-scale weight, on tile `tile`
+ * (an IGNIS_IMAGE_TILE_* or IGNIS_IMAGE_TILE_PICK), its shape and alignment rules. */
+int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
+                                    const float *scales, uint32_t tokens, float *y, uint32_t tile, void *stream);
+
+/* h BF16 [tokens][rows] = BF16(silu(g) * u), silu(g) = g / (1 + e^-g), g and u the fp32 products
+ * ignis_image_gemm_w8a8 computes of the row-scale `gate` and `up` [rows][cols] (the SwiGLU in the
+ * epilogue: no fp32 product is written), on tile `tile` (its output rows count gate's and up's). */
+int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,
+                                     const void *codes, const float *scales, uint32_t tokens, void *h, uint32_t tile,
+                                     void *stream);
+
 /* Thread-local message from the most recent failed call. Never NULL. */
 const char *ignis_image_gemm_last_error(void);
 
