@@ -656,14 +656,34 @@ records a baseline.
   row budget its lanes share (`dflash2:rows=7`, `--spec-draft-rows`): an arm of
   its own, with its own table, so that one build tries how many lanes draft
   (GitHub #817); or its window (`mtp:drafts=3`, `--spec-draft-tokens`, GitHub
-  #882), or both (`mtp:drafts=3:rows=8`). `--16gb` simulates a 16 GB card: a budget of 15,753,940,042
-  bytes with the expert cache's floor lifted, a context of 131,072, as many lanes
-  as the most requests at once (4 by default) and 1 GiB of n-gram table.
+  #882), or both (`mtp:drafts=3:rows=8`). `--16gb` runs a 16 GB card's plan
+  (GitHub #929): the `rtx-16gb` profile at the context of 262,144 tokens, 4
+  lanes, the MTP head at 2 drafts, vision as the profile has it, 1 GiB of
+  n-gram table and KV-disk's files under the run's directory, in the VRAM
+  budget the RTX 5060 Ti 16 GB planned in under Linux, 15,004,925,952 bytes,
+  less the CUDA context it measured there, 139,591,680, plus this host's: the
+  context counts in the budget and is about 452 MB on the RTX 5090 under
+  Windows, so the bytes for everything else, the expert cache among them, are
+  the card's. The bench cannot know this host's context before a load: the
+  first load is given the server's own figure, and one that measured another
+  (its plan line's `cuda_context_bytes`) is started again on it, once; the
+  build's later starts, and its start under the profiler, are given it. A load
+  that still misses the card's budget voids the run. The tables print the plan
+  each load ran: its budget and CUDA context, its context, lanes, solo width
+  and expert cache.
   `--baseline-arg <word>` and `--candidate-arg <word>` (GitHub #880), each
   repeated once per word, add words to that build's command line after these
   flags, and the tables name the build with them: one server against itself
   with a setting on and off, e.g. `--baseline <exe> --candidate <exe>
-  --candidate-arg --model-prefill-dense-activations --candidate-arg fp8`.
+  --candidate-arg --model-prefill-dense-activations --candidate-arg fp8`. The
+  server keeps the last of a flag given twice, so a build's words override the
+  run's: every start pins the solo width (`--model-prefill-chunk-solo`, the
+  prefill chunk while no lane is decoding) to 2,048, and `--candidate-arg
+  --model-prefill-chunk-solo --candidate-arg 8192` gives the candidate its
+  own. `--solo-widths 2048,4096,8192` (GitHub #929) starts each build at each
+  width, `auto` among them if named, as a build of its own,
+  `<name>-solo<width>`, its width after its own words: one run reads the
+  widths side by side, and the speed options' way is the last of them.
   `--baseline-env IGNIS_<KEY>=<value>` and `--candidate-env` (GitHub #854),
   each repeated once per variable, give that build's server an `IGNIS_`
   measurement switch, on its start under the profiler too, where every other
@@ -752,7 +772,40 @@ records a baseline.
   so with the rows on disk the idle line falls whether or not the token got
   faster; read the speed. A
   build whose server writes no clock is still compared, is not started under the
-  profiler, and the table says it does not say where its time goes.
+  profiler, and the table says it does not say where its time goes. The groups
+  (`crates/bench/src/chain_budget.rs`, `GROUPS`, from GitHub #929): the
+  router (the lookahead's too), expert management (the step that finds which
+  experts are on the card: the lookahead's ranking, the prefetch's and the
+  demand's resolution, lending and hand-back), the expert copies, the experts,
+  the dense matrices in FP8, the hyper-connections, the GDN layers (the
+  prompt's GDN prefill among them), the QSA indexer, the QSA sparse attend, the
+  KV cache's encoding and reading, the n-gram embedding, drafting,
+  verification, sampling and other kernels; a new kernel is named there, with
+  its test, or it is "other kernels".
+- **The prompt read, stage by stage** (GitHub #929). The budget's start under
+  the profiler, after its warm-up and its long prompt, reads each of
+  `--read-tokens` (16,384 and 65,536 by default, `0` for none) alone, cold:
+  a prompt no other request sent, its first token alone asked for, each three
+  seconds after the last, so that a gap of 1.5 s with no kernel splits the
+  trace's kernels into bursts and the last are these reads; the server's
+  counters give the expert bytes each copied. One table for each length, each
+  build's read beside the others': each group's ms of the trace (each instant
+  split evenly among the kernels at work in it, the copies left out) and its
+  share, from the read's first kernel to the end of its last that is no copy;
+  the card idle while only the expert copies are in flight (the copy kernels
+  and host-to-device copies), apart from idle with nothing in flight; the
+  copies' bytes, their time in flight and their count. Beside each, the read
+  projected onto the RTX 5060 Ti 16 GB (36 SMs at about 2,800 MHz, 448 GB/s,
+  PCIe 4.0 x8 at 15.75 GB/s), each group by its class: a compute kernel by
+  its grid's waves over each card's SMs (the blocks an SM holds from its
+  block's threads, registers and shared memory) at each card's clock, a
+  memory one by the two memories' bandwidth, a fixed one and the idle time
+  with nothing in flight as they are; the copies at the card's link, beside
+  the work, so the read is the larger of the two. The projection is from the
+  RTX 5090 alone: on another card the column is empty. A read the server
+  found part of already read says so; a trace with fewer bursts than reads
+  names none and says why. A traced read takes longer than one served
+  untraced: the table splits a read, its served time is the first table's.
 - **A drafted round's extra cost** (GitHub #867), under a drafter's first table:
   a verify round against a plain one, each request written alone, in ms a round
   of the GPU's clock. The server's clock gives by kind of graph (a plain round,

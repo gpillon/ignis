@@ -302,12 +302,49 @@ fn note(into: &mut Vec<Spent>, spent: Result<Spent, String>, no_budget: &mut Opt
     }
 }
 
+/// GitHub #929: a cold prompt the start under the profiler read alone, as the
+/// bench asked it and the server answered.
+pub(super) struct Asked {
+    pub tokens: u32,
+    pub prompt_tokens: Option<u32>,
+    pub cached_tokens: Option<u32>,
+    pub first_token_ms: f64,
+    /// The expert bytes the server's counters say it copied host to device.
+    pub expert_bytes: Option<u64>,
+}
+
 /// What the profiler watches: a warm-up whose rounds end the load's own work,
-/// then one long prompt and its answer.
-pub(super) fn warm_and_ask_once(opts: &Options, launched: &Launched) {
+/// then one long prompt and its answer; then (GitHub #929) each of `reads`'
+/// cold prompts alone, its first token alone asked for, each after
+/// [`Options::read_gap`], so that the trace's last bursts are theirs.
+pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32]) -> Result<Vec<Asked>, String> {
     let api = HttpEndpoint::with_timeout(&launched.base, Some(Duration::from_secs(600))).as_recorded(true);
     let _ = api.complete(&chat("warm-up".to_string(), one_message("Say hello."), 16));
     let notes = crate::round_arms::soup_text(811, opts.long_tokens as usize / 2, 0);
     let ask = format!("{notes}\n\n{}", LONG_REPLIES[0].1.trim());
     let _ = api.complete(&chat("traced".to_string(), one_message(&ask), opts.reply_tokens.min(256)));
+    if reads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let specs: Vec<PromptSetSpec<'_>> = reads.iter().map(|&tokens| PromptSetSpec { label: "read alone", count: 1, target_tokens: tokens as usize, suffix: "" }).collect();
+    let sets = generate_run_prompt_sets(&ServerTemplate::new(&launched.base), None, &specs).map_err(|_| "the prompts read alone could not be made to length".to_string())?;
+    let api = HttpEndpoint::with_timeout(&launched.base, Some(Duration::from_secs(1800))).as_recorded(true);
+    let metrics = HttpEndpoint::with_timeout(&launched.metrics, Some(Duration::from_secs(30)));
+    let counters = || metrics.get_text("/metrics").ok().map(|text| Metrics::parse(&text));
+    let mut asked = Vec::new();
+    for (&tokens, set) in reads.iter().zip(sets) {
+        let set = set.map_err(|_| format!("no prompt of {tokens} tokens could be made to length"))?;
+        std::thread::sleep(opts.read_gap);
+        let before = counters();
+        let outcome = api.complete(&chat(format!("read-alone-{tokens}"), one_message(&set.prompts[0]), 1)).map_err(|e| format!("the {tokens}-token prompt read alone: {}", status_of(&e)))?;
+        let moved = crate::small_card::expert_between(before.as_ref(), counters().as_ref(), crate::small_card::ExpertPhase::Prefill);
+        asked.push(Asked {
+            tokens,
+            prompt_tokens: outcome.prompt_tokens,
+            cached_tokens: outcome.cached_prompt_tokens,
+            first_token_ms: outcome.ttft_ms,
+            expert_bytes: moved.map(|moved| moved.bytes_moved),
+        });
+    }
+    Ok(asked)
 }

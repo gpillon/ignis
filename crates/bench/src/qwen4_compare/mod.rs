@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::chain_budget::{self, Budget, KernelShares, Shares, Spent, Timed};
+use crate::chain_budget::{self, Budget, KernelShares, Read, Shares, Spent, Timed};
 use crate::client::{Endpoint, HttpEndpoint, Outcome, Request};
-use crate::expert_cache::{Launched, BUDGET_16GB_BYTES};
+use crate::expert_cache::Launched;
 use crate::round_arms::{compare, short_messages, ArmStat, Text};
 use crate::sampling::Sampling;
 use crate::small_card::{Metrics, ServerTemplate, LONG_REPLIES};
@@ -30,7 +30,7 @@ mod tables;
 pub use servers::{find_nsys, listener_of, IgnisServers};
 pub use tables::{exit_code, render};
 use tables::budget_drafting;
-use client::{warm_and_ask_once, Client};
+use client::{profiled, Asked, Client};
 #[cfg(test)]
 use tables::{drafts_table, figures};
 
@@ -215,6 +215,21 @@ pub struct Room {
     pub host_pinned_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_pool_bytes: Option<u64>,
+    /// GitHub #929: the CUDA context the load measured and charged its
+    /// budget, the context it kept, its lanes, and from its
+    /// `ignis.model.loaded` event the solo width it resolved: with the
+    /// budget and the expert cache, the plan it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_context_bytes: Option<u64>,
+    /// `measured`, or `fallback` where the load could not measure it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_context_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_chunk_solo: Option<u64>,
 }
 
 impl Start {
@@ -346,6 +361,10 @@ pub struct Build {
     /// a build could load its own, whose builds all load [`Record::artifact`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// GitHub #929: why its start under the profiler gives no prompt read
+    /// stage by stage ([`KernelShares::reads`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_reads: Option<String>,
 }
 
 impl Build {
@@ -368,7 +387,8 @@ pub struct Record {
     /// The run's artifact, which a build without one of its own loads
     /// ([`Build::artifact`]).
     pub artifact: String,
-    /// A 16 GB card simulated by a VRAM budget.
+    /// A 16 GB card's plan, simulated by a VRAM budget (GitHub #929:
+    /// [`launch_args`]).
     pub simulated_16gb: bool,
     /// A run to see that the command works: never a measurement.
     pub smoke: bool,
@@ -423,6 +443,11 @@ pub struct Options {
     /// GitHub #832: how long after a lane began reading a prompt of
     /// [`Options::longest_tokens`] a short request is sent beside it.
     pub reading_head_start: Duration,
+    /// GitHub #929: the cold prompts the start under the profiler reads
+    /// alone, each after [`Options::read_gap`], for the prompt read stage by
+    /// stage; none for no such table.
+    pub read_tokens: Vec<u32>,
+    pub read_gap: Duration,
 }
 
 impl Options {
@@ -446,6 +471,8 @@ impl Options {
             kernels: true,
             speed_options: false,
             reading_head_start: Duration::from_secs(1),
+            read_tokens: vec![16_384, 65_536],
+            read_gap: Duration::from_nanos(2 * chain_budget::READ_GAP_NS),
         }
     }
 
@@ -460,6 +487,7 @@ impl Options {
         self.longest_tokens = 0;
         self.samples = 1;
         self.agent_requests = 1;
+        self.read_tokens = vec![2048];
         self
     }
 }
@@ -479,8 +507,28 @@ pub trait Servers {
 
 /// The context of every load: a recorded agent request is long.
 const CONTEXT: u32 = 262_144;
-/// And of the simulated 16 GB card, as #807 measured it.
-const CONTEXT_16GB: u32 = 131_072;
+
+/// GitHub #929: a 16 GB card's plan, the RTX 5060 Ti 16 GB's load of
+/// Qwen4-35B-A3B's trellis file under Linux on the `rtx-16gb` profile at
+/// 262,144 tokens, 4 lanes and the MTP head at 2 drafts: the VRAM budget it
+/// planned in, and of it the CUDA context it measured. The budget counts the
+/// context, which is larger on another host (about 452 MB on the RTX 5090
+/// under Windows), so a load here plans in this budget less that context plus
+/// its own: the bytes for everything else, the expert cache among them, are
+/// the card's.
+pub const CARD_16GB_BUDGET_BYTES: u64 = 15_004_925_952;
+pub const CARD_16GB_CUDA_CONTEXT_BYTES: u64 = 139_591_680;
+/// The lanes of a 16 GB card's plan.
+pub const CARD_16GB_LANES: usize = 4;
+/// The CUDA context a load is first given before one of the run's loads has
+/// measured it: the server's own figure for the RTX 5090 under Windows.
+pub const CUDA_CONTEXT_GUESS_BYTES: u64 = 452_595_712;
+
+/// The budget a load of a 16 GB card's plan is given where its CUDA context
+/// is `context` bytes.
+pub fn budget_16gb(context: u64) -> u64 {
+    CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES + context
+}
 
 impl Options {
     /// The most requests the run sends at once.
@@ -490,21 +538,22 @@ impl Options {
 }
 
 /// The flags of a load. Both builds run on the same ones, whatever their
-/// profiles say.
-pub fn launch_args(opts: &Options, arm: Arm) -> Vec<String> {
+/// profiles say; a build's own words come after them, and the server keeps the
+/// last of a flag given twice, so a build may set its own solo width (GitHub
+/// #929). A 16 GB card's plan (GitHub #929) is the `rtx-16gb` profile's, at
+/// [`CARD_16GB_LANES`] lanes and the whole context, in [`budget_16gb`] of
+/// `context`, the CUDA context this host's load charges, with vision as the
+/// profile has it and KV-disk's files under the run's directory.
+pub fn launch_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
     let (sim, drafting) = (opts.simulated_16gb, arm.drafting);
     let mut args: Vec<String> = [
-        ("--profile", if sim { "none" } else { "rtx5090" }.to_string()),
-        ("--model-max-context", if sim { CONTEXT_16GB } else { CONTEXT }.to_string()),
+        ("--profile", if sim { "rtx-16gb" } else { "rtx5090" }.to_string()),
+        ("--model-max-context", CONTEXT.to_string()),
         ("--model-kv-format", "hq-e8-2b".to_string()),
         ("--model-prefill-chunk", "2048".to_string()),
         ("--model-prefill-chunk-solo", "2048".to_string()),
-        ("--spec-decode-lanes", if sim { opts.most_at_once() } else { opts.most_at_once().max(8) }.to_string()),
+        ("--spec-decode-lanes", if sim { CARD_16GB_LANES } else { opts.most_at_once().max(8) }.to_string()),
         ("--spec-backend", drafting.flag().to_string()),
-        // The rtx5090 profile turns Qwen4-35B-A3B's vision on when its companion is beside the artifact; the
-        // baseline has no vision there. The flag for every model is one both builds know, where the model's
-        // own (`--qwen435ba3b-vision-enabled`) is unrecognized by a build older than the vision companion.
-        ("--vision-enabled", "false".to_string()),
         // A 16 GB card's host is not asked to hold the whole table.
         ("--ngram-hot-bytes", if sim { "1G" } else { "auto" }.to_string()),
         ("--server-request-timeout", "0".to_string()),
@@ -513,6 +562,12 @@ pub fn launch_args(opts: &Options, arm: Arm) -> Vec<String> {
     .into_iter()
     .flat_map(|(flag, value)| [flag.to_string(), value])
     .collect();
+    if !sim {
+        // The rtx5090 profile turns Qwen4-35B-A3B's vision on when its companion is beside the artifact; the
+        // baseline has no vision there. The flag for every model is one both builds know, where the model's
+        // own (`--qwen435ba3b-vision-enabled`) is unrecognized by a build older than the vision companion.
+        args.extend(["--vision-enabled".to_string(), "false".to_string()]);
+    }
     let window = match drafting {
         Drafting::Off => None,
         Drafting::Mtp => Some(arm.drafts.unwrap_or(2)),
@@ -525,10 +580,42 @@ pub fn launch_args(opts: &Options, arm: Arm) -> Vec<String> {
         args.extend(["--spec-draft-rows".to_string(), rows.to_string()]);
     }
     if sim {
-        args.extend(["--vram-budget-bytes".to_string(), BUDGET_16GB_BYTES.to_string()]);
-        args.extend(["--vram-allow-expert-cache-below-floor".to_string(), "true".to_string()]);
+        args.extend(["--vram-budget-bytes".to_string(), budget_16gb(context).to_string()]);
+        args.extend(["--kv-disk-path".to_string(), opts.out.join("kv-disk").display().to_string()]);
     }
     args
+}
+
+/// GitHub #929: the CUDA context each build's loads measured, which its next
+/// load's budget is set for; a build none of whose loads measured one yet
+/// takes the last measured, else [`CUDA_CONTEXT_GUESS_BYTES`].
+#[derive(Debug, Default)]
+struct Contexts {
+    of: BTreeMap<usize, u64>,
+    last: Option<u64>,
+}
+
+impl Contexts {
+    fn of(&self, build: usize) -> u64 {
+        self.of.get(&build).copied().or(self.last).unwrap_or(CUDA_CONTEXT_GUESS_BYTES)
+    }
+
+    fn measured(&mut self, build: usize, context: u64) {
+        self.of.insert(build, context);
+        self.last = Some(context);
+    }
+}
+
+/// GitHub #929: whether a load planned a 16 GB card's plan: its budget less
+/// the CUDA context it measured is the card's, or what it measured instead.
+fn context_of_plan(dir: &Path) -> Result<u64, Option<u64>> {
+    let room = room(dir).ok_or(None)?;
+    let context = room.cuda_context_bytes.ok_or(None)?;
+    if room.budget_bytes.checked_sub(context) == Some(CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES) {
+        Ok(context)
+    } else {
+        Err(Some(context))
+    }
 }
 
 fn say(msg: &str) {
@@ -559,7 +646,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             .map(|(i, (name, server))| {
                 let speed_options_of = (opts.speed_options && i + 1 == opts.builds.len()).then(|| i.checked_sub(1)).flatten();
                 let artifact = Some(opts.build_artifacts.get(i).unwrap_or(&opts.artifact).clone());
-                Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of, artifact }
+                Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of, artifact, no_reads: None }
             })
             .collect(),
         starts: Vec::new(),
@@ -572,6 +659,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         }
     };
     let agent = agent.unwrap_or_default();
+    let mut contexts = Contexts::default();
     for &arm in &opts.drafting {
         for (turn, build) in mirrored(opts.builds.len(), opts.starts).into_iter().enumerate() {
             if record.starts.iter().any(|s| s.build == build && s.drafting == arm.drafting && s.skipped.is_some()) {
@@ -583,7 +671,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             }
             let dir = opts.out.join(format!("{}-{}-{}", arm.dir(), turn + 1, opts.builds[build].0));
             say(&format!("{}, {}, start {}", opts.builds[build].0, arm.name(), turn + 1));
-            let start = measure(opts, servers, build, arm, &dir, &agent);
+            let start = measure(opts, servers, build, arm, &dir, &agent, &mut contexts);
             record.starts.push(start);
             save(&mut record);
         }
@@ -610,9 +698,19 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         for arm in arms {
             say(&format!("{}, {}, under the profiler", opts.builds[build].0, arm.name()));
             let dir = opts.out.join(format!("kernels-{}-{}", arm.dir(), opts.builds[build].0));
-            let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
-                servers.kernels(build, &traced_args(opts, arm), &dir, &mut |launched| warm_and_ask_once(opts, launched))
-            });
+            // GitHub #929: the budget's start reads the cold prompts alone, for the read stage by stage.
+            let reads: &[u32] = if arm == budget { &opts.read_tokens } else { &[] };
+            let mut asked = Ok(Vec::new());
+            let args = traced_args(opts, arm, contexts.of(build));
+            let mut shares = std::fs::create_dir_all(&dir)
+                .map_err(|e| e.to_string())
+                .and_then(|()| servers.kernels(build, &args, &dir, &mut |launched| asked = profiled(opts, launched, reads)));
+            if let Ok(shares) = &mut shares {
+                match named_reads(std::mem::take(&mut shares.reads), asked) {
+                    Ok(named) => shares.reads = named,
+                    Err(e) => record.builds[build].no_reads = Some(e),
+                }
+            }
             if arm == budget {
                 match &shares {
                     Ok(shares) => record.builds[build].kernels = Some(shares.clone()),
@@ -626,12 +724,31 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
     record
 }
 
+/// GitHub #929: the trace's last bursts are the cold prompts the start under
+/// the profiler read alone, in order, each named with what the bench asked
+/// and the server counted; none where it read none.
+fn named_reads(bursts: Vec<Read>, asked: Result<Vec<Asked>, String>) -> Result<Vec<Read>, String> {
+    let asked = asked?;
+    let Some(skip) = bursts.len().checked_sub(asked.len()) else {
+        return Err(format!("the trace holds {} bursts of kernels, fewer than the {} prompts read alone", bursts.len(), asked.len()));
+    };
+    let named = bursts.into_iter().skip(skip).zip(asked).map(|(read, asked)| Read {
+        tokens: asked.tokens,
+        prompt_tokens: asked.prompt_tokens,
+        cached_tokens: asked.cached_tokens,
+        first_token_ms: Some(asked.first_token_ms),
+        expert_bytes: asked.expert_bytes,
+        ..read
+    });
+    Ok(named.collect())
+}
+
 /// The flags of a load under the profiler: the MTP head's drafts its whole
 /// window every round (`--spec-draft-column-cost 0`), because a node trace
 /// stalls on the conditional nodes of the chain that decides how far it
 /// drafts.
-pub fn traced_args(opts: &Options, arm: Arm) -> Vec<String> {
-    let mut args = launch_args(opts, arm);
+pub fn traced_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
+    let mut args = launch_args(opts, arm, context);
     if arm.drafting == Drafting::Mtp {
         args.extend(["--spec-draft-column-cost".to_string(), "0".to_string()]);
     }
@@ -650,7 +767,7 @@ fn agent_requests(opts: &Options) -> Result<Vec<Request>, String> {
     Ok((0..wanted).map(|i| Request { max_tokens: opts.reply_tokens, stream: true, ..lines[i * lines.len() / wanted].request() }).collect())
 }
 
-fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, dir: &Path, agent: &[Request]) -> Start {
+fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, dir: &Path, agent: &[Request], contexts: &mut Contexts) -> Start {
     let drafting = arm.drafting;
     let mut start = Start {
         build,
@@ -676,8 +793,27 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
         start.errors.push(format!("{}: {e}", dir.display()));
         return start;
     }
-    match servers.start(build, &launch_args(opts, arm), dir) {
+    let mut started = servers.start(build, &launch_args(opts, arm, contexts.of(build)), dir);
+    // GitHub #929: a load of a 16 GB card's plan that measured another CUDA context than its budget was set
+    // for starts again on the one it measured, once.
+    if let (true, Ok(_), Err(Some(measured))) = (opts.simulated_16gb, &started, context_of_plan(dir)) {
+        start.void.extend(servers.stop().into_iter().map(|build| format!("a build ran beside it: {build}")));
+        contexts.measured(build, measured);
+        say(&format!("{}: the load measured a CUDA context of {measured} bytes: started again on it", opts.builds[build].0));
+        started = servers.start(build, &launch_args(opts, arm, measured), dir);
+    }
+    match started {
         Ok(launched) => {
+            if opts.simulated_16gb {
+                match context_of_plan(dir) {
+                    Ok(context) => contexts.measured(build, context),
+                    Err(measured) => start.void.push(format!(
+                        "the load did not plan a 16 GB card's budget: its budget less its CUDA context{} is not {} bytes",
+                        measured.map_or(String::new(), |m| format!(" of {m} bytes")),
+                        CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES
+                    )),
+                }
+            }
             if let Err(e) = own_config(dir) {
                 start.void.push(e);
             }
@@ -733,8 +869,14 @@ fn room(dir: &Path) -> Option<Room> {
     let last = |name: &str| events.iter().rev().find(|e| e.0 == name).map(|e| &e.1);
     let plan = last("ignis.runtime.flash_next_plan")?;
     let host = last("ignis.runtime.flash_next_host_plan");
+    let loaded = last("ignis.model.loaded");
     let bytes = |key: &str| plan[key].as_u64();
     Some(Room {
+        cuda_context_bytes: bytes("cuda_context_bytes"),
+        cuda_context_source: plan["cuda_context_source"].as_str().map(str::to_string),
+        max_context: bytes("max_context"),
+        lanes: bytes("lanes"),
+        prefill_chunk_solo: loaded.and_then(|loaded| loaded["prefill_chunk_solo"].as_u64()),
         kv_pool_tokens: bytes("kv_pool_tokens")?,
         kv_pool_bytes: bytes("kv_pool_bytes")?,
         expert_cache_bytes: bytes("expert_cache_bytes")?,
@@ -995,7 +1137,7 @@ mod tests {
             long_tokens: 8192,
             agent_requests: Ok(6),
             builds: ["A", "B"]
-                .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None, artifact: None })
+                .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None, artifact: None, no_reads: None })
                 .to_vec(),
             starts,
         }

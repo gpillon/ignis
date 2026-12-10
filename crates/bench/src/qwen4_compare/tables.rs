@@ -20,7 +20,7 @@ pub fn render(record: &Record) -> String {
         let on = if own { format!(", on {}", build.artifact(record)) } else { String::new() };
         out.push_str(&format!("{}: {}{on}\n", build.name, build.server));
     }
-    out.push_str(if record.simulated_16gb { "A 16 GB card, simulated by a VRAM budget.\n" } else { "The whole card.\n" });
+    out.push_str(if record.simulated_16gb { SIXTEEN_GB } else { "The whole card.\n" });
     match &record.agent_requests {
         Ok(sent) => out.push_str(&format!("{sent} recorded agent requests.\n")),
         Err(e) => out.push_str(&format!("{e}: they were not measured.\n")),
@@ -64,6 +64,7 @@ pub fn render(record: &Record) -> String {
             out.push_str("No build says.\n");
         }
     }
+    out.push_str(&stages_section(record));
     for (i, build) in record.builds.iter().enumerate() {
         if let Some(e) = record.starts.iter().filter(|s| s.build == i).find_map(|s| s.no_budget.as_ref()) {
             out.push_str(&format!("\n{} does not say where its time goes: {e}\n", build.name));
@@ -79,6 +80,85 @@ pub fn render(record: &Record) -> String {
         .collect();
     if !errors.is_empty() {
         out.push_str(&format!("\nNot measured:\n{}", errors.into_iter().collect::<String>()));
+    }
+    out
+}
+
+/// GitHub #929: what a run at `--16gb` loads.
+const SIXTEEN_GB: &str = "A 16 GB card's plan, simulated by a VRAM budget: the RTX 5060 Ti 16 GB's under Linux, less its CUDA context, \
+plus this host's, on the rtx-16gb profile at 262,144 tokens and 4 lanes.\n";
+
+/// GitHub #929: the prompt read stage by stage, one table for each cold
+/// prompt the starts under the profiler read alone: each build's stages in ms
+/// of the trace with their share of the read, and each projected onto the
+/// RTX 5060 Ti 16 GB by its class. Empty where no build read one.
+fn stages_section(record: &Record) -> String {
+    fn read_of(build: &Build) -> &[Read] {
+        build.kernels.as_ref().map_or(&[][..], |k| &k.reads[..])
+    }
+    let lengths: BTreeSet<u32> = record.builds.iter().flat_map(|b| read_of(b).iter().map(|r| r.tokens)).collect();
+    let mut out = String::new();
+    let order = chain_budget::group_names();
+    for tokens in lengths {
+        let reads: Vec<(&str, &Read)> =
+            record.builds.iter().filter_map(|b| read_of(b).iter().find(|r| r.tokens == tokens).map(|r| (b.name.as_str(), r))).collect();
+        let onto = reads.iter().find_map(|r| r.1.onto.clone()).unwrap_or_else(|| "a smaller card".to_string());
+        out.push_str(&format!(
+            "\n## The prompt read, stage by stage: {} tokens, cold\n\nEach build's start under the profiler, the prompt read alone: each stage's ms of the trace (each instant \
+split evenly among the kernels at work in it), its share of the read, and the stage projected onto the {onto} by its class (compute: its \
+grid's waves over the card's SMs at its clock; memory: at its memory's bandwidth; fixed: as it is), the expert copies at its link, beside \
+the work.\n\n| stage | class |",
+            grouped(u64::from(tokens))
+        ));
+        for (name, _) in &reads {
+            out.push_str(&format!(" {name}, ms | {name} on the {onto}, ms |"));
+        }
+        out.push_str(&format!("\n|---|---|{}\n", "--:|--:|".repeat(reads.len())));
+        let mut stages: Vec<&str> = reads.iter().flat_map(|r| r.1.stages.iter().map(|s| s.name.as_str())).collect();
+        stages.sort_by_key(|name| order.iter().position(|o| o == name));
+        stages.dedup();
+        let ms = |ms: f64| grouped(ms.round().max(0.0) as u64);
+        let share = |of: f64, read: &Read| format!("{} ({:.0}%)", ms(of), 100.0 * of / read.span_ms);
+        let projected = |of: Option<f64>| of.map_or("-".to_string(), ms);
+        for stage in stages {
+            fn of<'r>(read: &'r Read, stage: &str) -> Option<&'r chain_budget::Stage> {
+                read.stages.iter().find(|s| s.name == stage)
+            }
+            let classes = reads.iter().find_map(|r| of(r.1, stage)).map_or(String::new(), |s| s.classes.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(" and "));
+            out.push_str(&format!("| {stage} | {classes} |"));
+            for (_, read) in &reads {
+                out.push_str(&match of(read, stage) {
+                    Some(s) => format!(" {} | {} |", share(s.ms, read), projected(s.projected_ms)),
+                    None => " - | - |".to_string(),
+                });
+            }
+            out.push('\n');
+        }
+        let row = |label: &str, class: &str, cell: &dyn Fn(&Read) -> String| {
+            let cells: String = reads.iter().map(|(_, read)| cell(read)).collect();
+            format!("| {label} | {class} |{cells}\n")
+        };
+        out.push_str(&row("idle, waiting on the expert copies", "copies", &|r| format!(" {} | - |", share(r.idle_copies_ms, r))));
+        out.push_str(&row("idle, nothing in flight", "fixed", &|r| format!(" {} | {} |", share(r.idle_ms, r), r.onto.as_ref().map_or("-".to_string(), |_| ms(r.idle_ms)))));
+        let work = |r: &Read| r.stages.iter().map(|s| s.ms).sum::<f64>() + r.idle_ms;
+        out.push_str(&row("the work: the stages and the idle time with nothing in flight", "", &|r| format!(" {} | {} |", ms(work(r)), projected(r.projected_work_ms()))));
+        let gb = |bytes: Option<u64>| bytes.map_or("bytes not counted".to_string(), |b| format!("{:.1} GB", b as f64 / 1e9));
+        out.push_str(&row("the expert copies host to device, beside the work", "copies", &|r| {
+            format!(" {}, {} ms in flight, {} copies | {} |", gb(r.expert_bytes), ms(r.copies_ms), grouped(r.copies), projected(r.projected_copies_ms()))
+        }));
+        out.push_str(&row("**the read**", "", &|r| format!(" **{}** | **{}** |", ms(r.span_ms), projected(r.projected_ms()))));
+        out.push_str(&row("its first token at the client, under the profiler", "", &|r| format!(" {} | - |", r.first_token_ms.map_or("-".to_string(), ms))));
+        out.push_str(&row("its prompt tokens as the server counted them", "", &|r| format!(" {} | - |", r.prompt_tokens.map_or("-".to_string(), |t| grouped(u64::from(t))))));
+        for (name, read) in &reads {
+            if let Some(cached) = read.cached_tokens.filter(|&c| c > 0) {
+                out.push_str(&format!("{name}: {} of its tokens were read before, so the read is not cold.\n", grouped(u64::from(cached))));
+            }
+        }
+    }
+    for build in &record.builds {
+        if let Some(e) = &build.no_reads {
+            out.push_str(&format!("\n{}: no prompt read stage by stage: {e}\n", build.name));
+        }
     }
     out
 }
@@ -170,7 +250,38 @@ fn room_section(record: &Record) -> String {
             }
         }
     }
+    // GitHub #929: the plan each load ran.
+    let plans: String = record
+        .builds
+        .iter()
+        .enumerate()
+        .filter_map(|(b, build)| {
+            let plans: Vec<String> = record.starts.iter().filter(|s| s.build == b).filter_map(|s| s.room.as_ref()).map(plan_of).collect();
+            (!plans.is_empty()).then(|| format!("- {}: {}\n", build.name, each_or_one(&plans, String::clone)))
+        })
+        .collect();
+    out.push_str(&format!("\nThe plan each load ran, a build's starts in order where they differ:\n{plans}"));
     out
+}
+
+/// GitHub #929: a load's plan, in what its plan line and its load line say.
+fn plan_of(room: &Room) -> String {
+    let mut plan = format!("a budget of {} B", grouped(room.budget_bytes));
+    if let Some(context) = room.cuda_context_bytes {
+        let unmeasured = room.cuda_context_source.as_deref().filter(|s| *s != "measured").map_or(String::new(), |s| format!(", {s}"));
+        plan.push_str(&format!(" (its CUDA context {} B{unmeasured})", grouped(context)));
+    }
+    if let Some(tokens) = room.max_context {
+        plan.push_str(&format!(", {} tokens of context", grouped(tokens)));
+    }
+    if let Some(lanes) = room.lanes {
+        plan.push_str(&format!(", {lanes} lanes"));
+    }
+    if let Some(solo) = room.prefill_chunk_solo {
+        plan.push_str(&format!(", a solo width of {}", grouped(solo)));
+    }
+    plan.push_str(&format!(", an expert cache of {} B", grouped(room.expert_cache_bytes)));
+    plan
 }
 
 /// `values` shown one by one, `/` between, or once where they are all one.

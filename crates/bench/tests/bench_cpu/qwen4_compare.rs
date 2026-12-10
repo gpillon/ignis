@@ -19,7 +19,7 @@ use std::time::Duration;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use common::{MockEngine, MockState, MAX_MODEL_LEN};
-use ignis_bench::chain_budget::{KernelShares, PARTS};
+use ignis_bench::chain_budget::{Class, KernelShares, Read, Stage, PARTS};
 use ignis_bench::expert_cache::Launched;
 use ignis_bench::qwen4_compare::{self, exit_code, render, Arm, Drafting, Options, Record, Servers};
 use serde_json::{json, Value};
@@ -79,6 +79,12 @@ struct Fake {
     /// GitHub #863: the host plan line a start's load writes, by build and
     /// start number: (the bytes it pins, the expert pool's); none for `None`.
     host: fn(usize, usize) -> Option<(u64, u64)>,
+    /// GitHub #929: the CUDA context a load measures, by start number, which
+    /// its plan line gives beside the budget it was started with; none for
+    /// `None`, a plan line as #850's.
+    context: fn(usize) -> Option<u64>,
+    /// GitHub #929: the bursts of kernels its trace holds.
+    bursts: Vec<Read>,
     started: Vec<(usize, Vec<String>)>,
     /// The starts under the profiler.
     traced: Vec<(usize, Vec<String>)>,
@@ -87,6 +93,11 @@ struct Fake {
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).map(|i| args[i + 1].as_str())
+}
+
+/// A flag's value as the server reads it: the last one given.
+fn last_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().rposition(|a| a == name).map(|i| args[i + 1].as_str())
 }
 
 impl Servers for Fake {
@@ -106,10 +117,19 @@ impl Servers for Fake {
             None => source.to_string(),
         };
         if let Some((tokens, experts, adapted)) = (self.plan)(build, n) {
-            let attributes = json!({
+            let mut attributes = json!({
                 "model": "qwen4-35b-a3b", "budget_bytes": 29_843_910_656u64, "kv_pool_policy": "resident", "kv_pool_pages": tokens / 64,
                 "kv_pool_tokens": tokens, "kv_pool_bytes": tokens * 3520, "expert_cache_bytes": experts, "adapted": adapted,
             });
+            if let Some(context) = (self.context)(n) {
+                let whole = |name: &str| last_flag(args, name).and_then(|v| v.parse::<u64>().ok());
+                attributes["cuda_context_bytes"] = context.into();
+                attributes["budget_bytes"] = whole("--vram-budget-bytes").unwrap_or(29_843_910_656).into();
+                attributes["max_context"] = whole("--model-max-context").into();
+                attributes["lanes"] = whole("--spec-decode-lanes").into();
+                let loaded = json!({ "event_name": "ignis.model.loaded", "attributes": { "prefill_chunk_solo": whole("--model-prefill-chunk-solo") } });
+                log = format!("{}\n{loaded}\n", log.trim_end());
+            }
             let plan = json!({ "event_name": "ignis.runtime.flash_next_plan", "attributes": attributes });
             log = format!("{}\n{plan}\n", log.trim_end());
         }
@@ -134,7 +154,7 @@ impl Servers for Fake {
     fn kernels(&mut self, build: usize, args: &[String], _: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
         self.traced.push((build, args.to_vec()));
         drive(&Launched { base: self.url.clone(), metrics: self.url.clone() });
-        Ok(KernelShares { reading: vec![("attention".to_string(), 1.0)], writing: vec![("experts".to_string(), 1.0)], ..KernelShares::default() })
+        Ok(KernelShares { reading: vec![("attention".to_string(), 1.0)], writing: vec![("experts".to_string(), 1.0)], reads: self.bursts.clone(), ..KernelShares::default() })
     }
 }
 
@@ -167,6 +187,7 @@ fn options(name: &str) -> Options {
         longest_tokens: 0,
         samples: 1,
         agent_requests: 2,
+        read_tokens: Vec::new(),
         ..Options::new(out, "qwen4.ninfer".to_string(), builds.to_vec(), trace)
     }
 }
@@ -201,6 +222,8 @@ fn run_paced(opts: &Options, drafts: bool, pace: impl FnOnce(&MockState), change
         rows: vec![(11_500_000_000, true)],
         plan: |_, _| None,
         host: |_, _| None,
+        context: |_| None,
+        bursts: Vec::new(),
         started: Vec::new(),
         traced: Vec::new(),
         stop: Arc::default(),
@@ -397,8 +420,9 @@ fn each_count_at_once_writes_every_kind_of_text_alike_at_temperature_0_and_1_on_
     assert_eq!(warm.iter().filter(|b| b.to_string().contains("usage example")).count(), 4 * (1 + 3));
     assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
 
+    // GitHub #929: a 16 GB card's plan has its own 4 lanes, whatever the counts at once.
     let small = Options { at_once: vec![2, 3], simulated_16gb: true, ..options("at-once-16gb") };
-    assert_eq!(flag(&qwen4_compare::launch_args(&small, Drafting::Mtp.into()), "--spec-decode-lanes"), Some("3"));
+    assert_eq!(flag(&qwen4_compare::launch_args(&small, Drafting::Mtp.into(), 452_595_712), "--spec-decode-lanes"), Some("4"));
 }
 
 #[test]
@@ -588,4 +612,114 @@ fn a_record_saved_before_each_build_had_its_artifact_prints_as_it_did() {
     now.starts.iter_mut().for_each(|s| s.room = None);
     assert_eq!(render(&older), render(&now), "the artifact named once, as the run's");
     assert!(render(&older).contains("\nqwen4.ninfer\nbefore: before.exe sha256 0123\n"), "{}", render(&older));
+}
+
+/// GitHub #929: at `--16gb` each start runs a 16 GB card's plan: the
+/// `rtx-16gb` profile, the whole context, 4 lanes, KV-disk under the run's
+/// directory, vision as the profile has it, and the card's budget less its
+/// CUDA context plus this host's. The first load, given the server's own
+/// figure, measured another: it starts again on the one it measured, once,
+/// and every later start, the profiler's too, has it; the tables print the
+/// plan each load ran.
+#[test]
+fn at_16gb_each_start_plans_the_cards_budget_for_the_cuda_context_its_load_measured() {
+    let opts = Options { simulated_16gb: true, ..options("sixteen") };
+    let ran = run(&opts, |fake| {
+        fake.plan = |_, _| Some((524_288, 7_768_344_336, ""));
+        fake.context = |_| Some(450_000_000);
+    });
+    let budget = |args: &[String]| flag(args, "--vram-budget-bytes").unwrap().to_string();
+    let (guessed, measured) = ("15317929984".to_string(), "15315334272".to_string());
+    let started: Vec<(usize, String)> = ran.started.iter().map(|(b, a)| (*b, budget(a))).collect();
+    assert_eq!(started, [(0, guessed), (0, measured.clone()), (1, measured.clone()), (1, measured.clone()), (0, measured.clone())]);
+    assert_eq!(ran.traced.len(), 2);
+    for (build, args) in ran.started.iter().chain(&ran.traced) {
+        let pairs = [("--profile", "rtx-16gb"), ("--model-max-context", "262144"), ("--spec-decode-lanes", "4"), ("--spec-draft-tokens", "2")];
+        for (name, value) in pairs {
+            assert_eq!(flag(args, name), Some(value), "build {build}: {args:?}");
+        }
+        assert!(flag(args, "--kv-disk-path").is_some_and(|p| Path::new(p).starts_with(&opts.out)), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--vram-allow-expert-cache-below-floor" || a == "--vision-enabled"), "{args:?}");
+    }
+    for start in &ran.record.starts {
+        assert!(start.void.is_empty() && start.errors.is_empty(), "{start:?}");
+    }
+    let plan = "- before: a budget of 15,315,334,272 B (its CUDA context 450,000,000 B), 262,144 tokens of context, 4 lanes, a solo width of 2,048, an expert cache of 7,768,344,336 B\n";
+    assert!(ran.text.contains(plan), "{}", ran.text);
+    assert!(ran.text.contains("A 16 GB card's plan, simulated by a VRAM budget"), "{}", ran.text);
+
+    // A load whose context moves from one start to the next misses the plan again, and voids the run.
+    let opts = Options { simulated_16gb: true, kernels: false, ..options("sixteen-moving") };
+    let ran = run(&opts, |fake| {
+        fake.plan = |_, _| Some((524_288, 7_768_344_336, ""));
+        fake.context = |n| Some(450_000_000 + n as u64);
+    });
+    let missed = "the load did not plan a 16 GB card's budget: its budget less its CUDA context of 450000001 bytes is not 14865334272 bytes";
+    assert_eq!(ran.record.starts[0].void, [missed], "{:?}", ran.record.starts[0]);
+    assert_eq!(exit_code(&ran.record), 1, "{}", ran.text);
+}
+
+/// A burst of a read the fake's trace holds, `span_ms` long: 40 ms of the
+/// router and of a dense matrix product each, projected onto the RTX 5060 Ti
+/// at four and five times, 10 ms idle with a copy in flight and 10 with
+/// nothing.
+fn burst(span_ms: f64) -> Read {
+    let stage = |name: &str, class: Class, projected: f64| Stage { name: name.to_string(), classes: vec![class], ms: 40.0, projected_ms: Some(projected) };
+    Read {
+        tokens: 0,
+        prompt_tokens: None,
+        cached_tokens: None,
+        first_token_ms: None,
+        expert_bytes: None,
+        card: "NVIDIA GeForce RTX 5090 (0)".to_string(),
+        onto: Some("RTX 5060 Ti 16 GB".to_string()),
+        span_ms,
+        stages: vec![stage("dense matrices in FP8", Class::Compute, 200.0), stage("router", Class::Memory, 160.0)],
+        idle_copies_ms: 10.0,
+        idle_ms: 10.0,
+        copies_ms: 20.0,
+        copies: 3,
+    }
+}
+
+/// GitHub #929: the start under the profiler reads each cold prompt of
+/// `read_tokens` alone after its warm-up, asking for its first token alone;
+/// the trace's last bursts are those reads, named with what was asked, and
+/// the tables give each read stage by stage beside its projection. A trace
+/// with fewer bursts than prompts read names none, and says so.
+#[test]
+fn the_start_under_the_profiler_reads_each_cold_prompt_alone_and_the_tables_give_it_stage_by_stage() {
+    let opts = Options { read_tokens: vec![300], read_gap: Duration::from_millis(5), ..options("stages") };
+    let ran = run(&opts, |fake| fake.bursts = vec![burst(1.0), burst(100.0)]);
+    let read: Vec<&Value> = ran
+        .bodies
+        .iter()
+        .filter(|b| b["max_tokens"] == 1 && (280..=320).contains(&b["messages"][0]["content"].as_str().unwrap_or("").split_whitespace().count()))
+        .collect();
+    assert_eq!(read.len(), 2, "one read alone on each build's start under the profiler");
+    for build in &ran.record.builds {
+        let reads = &build.kernels.as_ref().expect("its trace").reads;
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!((reads[0].tokens, reads[0].span_ms), (300, 100.0), "the last burst is the read: {reads:?}");
+        assert!(reads[0].first_token_ms.is_some(), "{reads:?}");
+    }
+    let rows = [
+        "\n## The prompt read, stage by stage: 300 tokens, cold\n",
+        "| stage | class | before, ms | before on the RTX 5060 Ti 16 GB, ms | after, ms | after on the RTX 5060 Ti 16 GB, ms |\n",
+        "| dense matrices in FP8 | compute | 40 (40%) | 200 | 40 (40%) | 200 |\n",
+        "| router | memory | 40 (40%) | 160 | 40 (40%) | 160 |\n",
+        "| idle, waiting on the expert copies | copies | 10 (10%) | - | 10 (10%) | - |\n",
+        "| idle, nothing in flight | fixed | 10 (10%) | 10 | 10 (10%) | 10 |\n",
+        "| the work: the stages and the idle time with nothing in flight |  | 90 | 370 | 90 | 370 |\n",
+        "| **the read** |  | **100** | **370** | **100** | **370** |\n",
+    ];
+    for row in rows {
+        assert!(ran.text.contains(row), "{row}: {}", ran.text);
+    }
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+
+    let opts = Options { read_tokens: vec![300, 400], read_gap: Duration::from_millis(5), ..options("stages-short") };
+    let ran = run(&opts, |fake| fake.bursts = vec![burst(100.0)]);
+    assert!(ran.record.builds.iter().all(|b| b.kernels.as_ref().is_some_and(|k| k.reads.is_empty())), "{:?}", ran.record.builds);
+    assert!(ran.text.contains("before: no prompt read stage by stage: the trace holds 1 bursts of kernels, fewer than the 2 prompts read alone"), "{}", ran.text);
 }

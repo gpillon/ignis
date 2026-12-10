@@ -233,7 +233,10 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
     stats.stdout(Stdio::null()).stderr(Stdio::null());
     run_within(stats, Duration::from_secs(900), "nsys stats")?;
     let csv = format!("{}_cuda_gpu_trace.csv", capture.0.display());
-    let file = std::fs::File::open(&csv).map_err(|e| format!("{csv}: {e}"))?;
-    chain_budget::shares(std::io::BufReader::new(file))
+    let open = || std::fs::File::open(&csv).map(std::io::BufReader::new).map_err(|e| format!("{csv}: {e}"));
+    let mut shares = chain_budget::shares(open()?)?;
+    // GitHub #929: every burst of kernels, the prompts read alone among them, which the run names.
+    shares.reads = chain_budget::reads(open()?)?;
+    Ok(shares)
 }
 
