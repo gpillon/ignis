@@ -23,6 +23,8 @@
 //            the 2,048-row call's first 9; one of 8 rows, one without the flag and a matrix the
 //            rule does not take write ignis_fp8_linear's bytes; a flagged call captured into a
 //            graph and replayed writes its eager bytes.
+//   route    which loads run INT8 (prompt_route_is_int8): INT8 named on any card, auto below compute
+//            capability 12, never with FP8.
 //   rejects  the arguments the ops refuse.
 //
 // The realistic payloads come from BF16 weights through ignis_fp8_quantize_rows, as a checkpoint's
@@ -614,6 +616,28 @@ void fn_linear_arm() {
   cudaStreamDestroy(stream);
 }
 
+// Which loads run INT8 (flash_next_internal.h's prompt_route_is_int8): INT8 named on any card, auto
+// below compute capability 12; never a load that runs FP8.
+void route_arm() {
+  namespace fn = ignis::flash_next;
+  std::printf("the INT8 route's selection\n");
+  const struct {
+    uint32_t code;
+    int major;
+    bool int8;
+  } routes[] = {{IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, 8, false}, {IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, 12, false},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, 8, false},  {IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, 12, false},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 8, true},  {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 9, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 12, false}, {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, 8, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, 12, true}};
+  for (const auto &r : routes) {
+    const std::string label = "route code " + std::to_string(r.code) + " on compute capability " + std::to_string(r.major);
+    check(fn::prompt_route_is_int8(r.code, r.major) == r.int8, label + (r.int8 ? " runs INT8" : " does not run INT8"));
+    check(!(fn::prompt_route_is_int8(r.code, r.major) && fn::prompt_route_is_fp8(r.code, r.major)),
+          label + ": INT8 and FP8 are never both on");
+  }
+}
+
 void rejects_arm() {
   std::printf("rejects\n");
   DeviceBytes dense(ignis_dense_rowscale_weight_bytes(256, 256)), act(ignis_dense_rowscale_activation_bytes(256, 16));
@@ -649,6 +673,7 @@ int main() {
   w8_codes_arm();
   for (const Shape &s : kShapes) shape_arm(s, sms);
   fn_linear_arm();
+  route_arm();
   rejects_arm();
   std::printf("worst share of the fp64 bound: %.3f\n", g_worst);
   if (g_failed != 0) {

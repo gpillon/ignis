@@ -194,7 +194,9 @@ pub struct VramLines {
     /// The dense prefill's one buffer (GitHub #509, `--model-prefill-linear
     /// int8`): the INT8 copy of the body's largest trellis matrix, which every
     /// matrix of a prefill chunk is decoded into in turn. 0 on a load that
-    /// runs the fused prefill.
+    /// runs the fused prefill. GitHub #942: on Qwen4-35B-A3B, whose prompt
+    /// runs INT8 by INT8, the INT8 copies of its dense prompt matrices and
+    /// shared experts, converted once at load; 0 on its other loads.
     pub trellis_dense: u64,
     /// The NVFP4 body's W4A4 TMA descriptor slots (GitHub #650): on Windows,
     /// 512 bytes for each W4A4 product of a prefill traversal at every width

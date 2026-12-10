@@ -261,14 +261,29 @@ inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
 // GitHub #941 (spec #937): whether a prompt load's FP8 activations run, from the load option's code
 // (ignis_model.h's enum ignis_prefill_dense_activations) and the card's compute capability major.
 // FP8 (1) is named: it runs, and the load refuses a card that has no image of the GEMM. AUTO (2)
-// runs FP8 on compute capability 12 and keeps BF16 below it, where the INT8 route will take it
-// (#942, which extends this switch); INT8 (3) has no route yet and keeps BF16.
+// runs FP8 on compute capability 12; below it, and INT8 (3) named, the INT8 route runs instead
+// (prompt_route_is_int8).
 inline bool prompt_route_is_fp8(uint32_t code, int compute_major) {
   switch (code) {
     case IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8:
       return true;
     case IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO:
       return compute_major == 12;
+    default:
+      return false;
+  }
+}
+
+// GitHub #942: whether a prompt load's 8-bit activations run INT8 by INT8 (int8_prompt.h, the dense
+// prefill's integer GEMM, which every card from compute capability 8.6 runs at full rate): INT8 (3)
+// named, on any card, the RTX 5090 included, and AUTO (2) below compute capability 12 (the RTX 30
+// and RTX 40 cards, where FP8 has no full-rate form).
+inline bool prompt_route_is_int8(uint32_t code, int compute_major) {
+  switch (code) {
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8:
+      return true;
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO:
+      return compute_major != 12;
     default:
       return false;
   }

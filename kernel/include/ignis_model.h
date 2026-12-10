@@ -354,9 +354,12 @@ enum ignis_prefill_dense_activations {
  * measurement switch IGNIS_PREFILL_SHARED_FP8=0 holds them at BF16, the route of #880). */
   IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8 = 1,
   /* GitHub #941 (spec #937): the 8-bit route by the card's capability: FP8 on compute capability
-   * 12, and below it BF16 until the INT8 route exists (#942). Never refused for the card. */
+   * 12, and below it INT8 (#942). Never refused for the card. */
   IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO = 2,
-  /* GitHub #941: the INT8 route (#942): BF16 until it exists. */
+  /* GitHub #942: INT8 by INT8, on every card: each call's activations quantized per token to INT8
+   * (scale amax / 127), then the dense prefill's integer GEMM (ignis_dense_prefill.h's row-scale
+   * matrices) on INT8 copies of the same matrices and the shared expert's, made once at load from
+   * their FP8 codes and held on the reservations' trellis_dense_bytes; moves bits. */
   IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8 = 3,
 };
 
@@ -881,7 +884,10 @@ struct ignis_model_reservations {
   uint64_t trellis_workspace_bytes;
   /* GitHub #509: the dense prefill's one buffer, the INT8 copy of the body's
    * largest trellis matrix (in x out bytes), which every matrix is decoded
-   * into in turn. 0 unless IGNIS_PREFILL_LINEAR_DENSE. */
+   * into in turn. 0 unless IGNIS_PREFILL_LINEAR_DENSE. GitHub #942: on
+   * Qwen4-35B-A3B's program, whose prompt runs INT8 by INT8, the INT8 copies
+   * of its dense prompt matrices and shared experts (kernel/src/flash_next/
+   * int8_prompt.h), converted once at load; 0 on its other loads. */
   uint64_t trellis_dense_bytes;
   /* GitHub #650: on Windows, where the NVFP4 body's W4A4 TMA products take
    * their tensor maps through a pointer, the device slots that keep them: 512

@@ -25,6 +25,8 @@
 #include "ignis_seq.h"
 #include "model_internal.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -779,8 +781,13 @@ int main() {
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
-      // beside the prefill scratch's peak, and nothing else; anything but BF16 (0) and FP8 (1) is
-      // refused by name.
+      // beside the prefill scratch's peak; GitHub #941: and the shared expert's workspace on the
+      // activations' line (x's codes and scales, gate and up in fp32, h's codes and scales at the
+      // 8,192-row chunk: 54,591,488 bytes), and nothing else. GitHub #942: INT8 activations (3) plan
+      // the same two, and the INT8 copies of the five dense matrices and the shared experts on the
+      // dense prefill's line: the five's codes 1,258,291,200 and fp32 row scales 2,129,920, the
+      // shared experts' 125,829,120 and 491,520; `auto` (2) plans the FP8 route on compute
+      // capability 12 and the INT8 one below it. Past INT8 a value is refused by name.
       const auto activations = [&](uint32_t value, ignis_model_reservations *r) {
         const std::vector<ignis_bound_tensor> set = descriptors(trunk);
         ignis_model_load_options o{};
@@ -802,12 +809,34 @@ int main() {
       check(fp8.workspace_bytes - bf16.workspace_bytes == 8192ULL * 4096 + 8192 * 4,
             "FP8 prompt activations widen the prefill scratch by an 8,192-row chunk's codes and scales: " +
                 std::to_string(fp8.workspace_bytes - bf16.workspace_bytes) + " bytes");
-      check(fp8.activation_bytes == bf16.activation_bytes && fp8.decode_graph_bytes == bf16.decode_graph_bytes &&
-                fp8.sampling_bytes == bf16.sampling_bytes,
-            "FP8 prompt activations move no other line");
-      const std::string two = activations(2, &odd);
-      check(two.find("prefill_dense_activations 2") != std::string::npos,
-            "a prompt activation value past FP8 is refused by name: got \"" + two + "\"");
+      check(fp8.activation_bytes - bf16.activation_bytes == 54591488ULL,
+            "FP8 prompt activations plan the shared expert's workspace: " +
+                std::to_string(fp8.activation_bytes - bf16.activation_bytes) + " bytes");
+      check(fp8.decode_graph_bytes == bf16.decode_graph_bytes && fp8.sampling_bytes == bf16.sampling_bytes &&
+                fp8.trellis_dense_bytes == 0 && bf16.trellis_dense_bytes == 0,
+            "FP8 prompt activations move no other line, and neither plans an INT8 copy");
+      ignis_model_reservations int8{}, automatic{};
+      const std::string int8_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, &int8);
+      check(int8_plan == "(planned)", "Qwen4-35B-A3B plans INT8 prompt activations: \"" + int8_plan + "\"");
+      check(int8.trellis_dense_bytes == 1386741760ULL,
+            "INT8 prompt activations plan the INT8 copies on the dense prefill's line: " +
+                std::to_string(int8.trellis_dense_bytes) + " bytes");
+      check(int8.workspace_bytes == fp8.workspace_bytes && int8.activation_bytes == fp8.activation_bytes &&
+                int8.decode_graph_bytes == bf16.decode_graph_bytes && int8.sampling_bytes == bf16.sampling_bytes,
+            "INT8 prompt activations plan the FP8 route's scratch and shared workspace bytes, and no other line");
+      int device = 0, major = 0;
+      if (cudaGetDevice(&device) == cudaSuccess) {
+        (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+      }
+      const std::string auto_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, &automatic);
+      const ignis_model_reservations &by_card = major == 12 ? fp8 : int8;
+      check(auto_plan == "(planned)" && automatic.trellis_dense_bytes == by_card.trellis_dense_bytes &&
+                automatic.workspace_bytes == by_card.workspace_bytes,
+            "auto prompt activations plan " + std::string(major == 12 ? "FP8's" : "INT8's") + " lines on compute capability " +
+                std::to_string(major) + ": \"" + auto_plan + "\"");
+      const std::string four = activations(4, &odd);
+      check(four.find("prefill_dense_activations 4") != std::string::npos,
+            "a prompt activation value past INT8 is refused by name: got \"" + four + "\"");
       // GitHub #856: the measurement switch IGNIS_FN_FIXED_SLOTS is a Flash-Next program's: a value
       // it does not know refuses Qwen4-35B-A3B's plan by name, and the 27B, which never reads it,
       // plans as if it were unset.

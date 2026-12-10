@@ -320,7 +320,7 @@ The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices (Git
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The format of Qwen4-35B-A3B's 8-bit dense prompt products (GitHub #941), read when `prefill_dense_activations` is `fp8` (8-bit prompt activations on): `auto`, the default, picks by the card's capability, FP8 on compute capability 12.0 (the RTX 50 and RTX PRO cards) and INT8 below it; `fp8` and `int8` force one. The INT8 route is not built yet: `int8`, and `auto` on a card below compute capability 12.0, keep BF16 activations, and `fp8` is refused by the load on such a card, by name. With `prefill_dense_activations` `bf16` the field changes nothing. The 27B and Flash-Next refuse a named value.
+The format of Qwen4-35B-A3B's 8-bit dense prompt products (GitHub #941), read when `prefill_dense_activations` is `fp8` (8-bit prompt activations on): `auto`, the default, picks by the card's capability, FP8 on compute capability 12.0 (the RTX 50 and RTX PRO cards) and INT8 below it; `fp8` and `int8` force one. INT8 runs on every card, its copies of the matrices made once at load (the VRAM plan's `trellis_dense` line); `fp8` is refused by the load on a card below compute capability 12.0, by name. With `prefill_dense_activations` `bf16` the field changes nothing. The 27B and Flash-Next refuse a named value.
 
 ### `model.prefill_chunk`
 

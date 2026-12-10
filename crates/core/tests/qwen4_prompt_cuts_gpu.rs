@@ -3,7 +3,8 @@
 //! -- a prefix reused from the cache, a chunk cut narrower while a lane
 //! decodes -- ends on the same last logits and the same sequence state, bit
 //! for bit, with its prompt chunks on FP8 activations
-//! (`--model-prefill-dense-activations fp8`) as without, and on the served
+//! (`--model-prefill-dense-activations fp8`) as without, on INT8 activations
+//! (GitHub #942, `--model-prefill-dense-format int8`), and on the served
 //! `hq-e8-2b` KV as on BF16 KV.
 //!
 //! The control is the BF16 load on BF16 KV: each cut is held to the served
@@ -155,6 +156,9 @@ fn a_prompts_bits_do_not_depend_on_its_cuts() {
         (PrefillDenseActivations::Fp8, KvFormat::Bf16),
         (PrefillDenseActivations::Bf16, KvFormat::HqE8_2b),
         (PrefillDenseActivations::Fp8, KvFormat::HqE8_2b),
+        // GitHub #942: the INT8 route, every card's below compute capability 12.
+        (PrefillDenseActivations::Int8, KvFormat::Bf16),
+        (PrefillDenseActivations::Int8, KvFormat::HqE8_2b),
     ] {
         let Some(load) = held(activations, kv_format, &tokens) else { return };
         loads.push((format!("{activations:?} activations, {kv_format:?} KV"), load));

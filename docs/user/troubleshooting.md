@@ -71,7 +71,7 @@ card other than an RTX 50 or RTX PRO card (compute capability 12.0), whose FP8
 tensor cores the option's GEMM runs on. The load is refused before it serves.
 Unset the option, or name `bf16`: the prompt then runs as it does by default.
 With the format left at `auto` the load starts on such a card, and the prompt
-keeps BF16 activations.
+runs INT8 by INT8 instead, the card's full-rate form.
 On the 27B and Flash-Next a named value is refused before the load instead,
 naming the option and the model, whatever the card: the option is
 Qwen4-35B-A3B's alone.

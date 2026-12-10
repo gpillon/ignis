@@ -82,7 +82,10 @@
 //! engine of the suite with Qwen4-35B-A3B's prompt chunks on FP8 activations
 //! (`model.prefill_dense_activations`), spec-off's and spec-on's alike: the
 //! suite's rules held on a load with the option on. Unset, or `bf16`, the
-//! served default.
+//! served default. GitHub #942: `IGNIS_TEST_PREFILL_DENSE_FORMAT=int8` beside
+//! it runs those chunks INT8 by INT8 instead (`model.prefill_dense_format`,
+//! `auto` by the card, unset FP8 as before); it changes nothing while the
+//! activations are BF16.
 //!
 //! GitHub #886: `IGNIS_TEST_SPEED_OPTIONS=on` loads every engine of the suite
 //! as `--speed-options on` loads the model the directory holds: on
@@ -139,7 +142,7 @@ use ignis_core::flash_next::{
 use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
-use ignis_core::prefill_attention::PrefillDenseActivations;
+use ignis_core::prefill_attention::{PrefillDenseActivations, PrefillDenseFormat};
 use ignis_core::speculation::{
     DraftLength, FlashNextSpeculation, RoundCosts, SpeculativeBackend, FLASH_NEXT_DEFAULT_DRAFT_TOKENS,
     FLASH_NEXT_DEFAULT_VERIFY_ROWS, MTP_CHAIN_STEP_COST_MILLI,
@@ -169,6 +172,12 @@ fn base_options() -> EngineOptions {
         |_| if switched { PrefillDenseActivations::Fp8 } else { PrefillDenseActivations::default() },
         |raw| PrefillDenseActivations::parse(&raw).unwrap_or_else(|e| panic!("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS: {e}")),
     );
+    // GitHub #942: the format picks the route the activations turn on, as the config's pair does.
+    let prefill_dense_activations = match std::env::var("IGNIS_TEST_PREFILL_DENSE_FORMAT") {
+        Ok(raw) => prefill_dense_activations
+            .in_format(PrefillDenseFormat::parse(&raw).unwrap_or_else(|e| panic!("IGNIS_TEST_PREFILL_DENSE_FORMAT: {e}"))),
+        Err(_) => prefill_dense_activations,
+    };
     qwen4_test_options(EngineOptions { prefill_dense_activations, dense_six_bit: switched, ..EngineOptions::default() })
 }
 

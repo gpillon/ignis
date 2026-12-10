@@ -233,6 +233,7 @@ measured crates/core/tests/prompt_checkpoint_gpu.rs              14s
 measured crates/core/tests/prompt_checkpoint_one_cut_gpu.rs      12s
 measured crates/core/tests/qwen4_dflash2_drafts_gpu.rs           46s
 measured crates/core/tests/qwen4_fixed_slots_gpu.rs              46s
+measured crates/core/tests/qwen4_int8_prompt_gpu.rs              32s
 measured crates/core/tests/qwen4_launch_wait_gpu.rs              53s
 measured crates/core/tests/qwen4_prompt_cuts_gpu.rs              86s
 measured crates/core/tests/repair_gpu.rs                         11s
@@ -408,6 +409,7 @@ quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
 quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
 quick crates/core/tests/qwen4_dflash2_drafts_gpu.rs fn qwen4 dflash2
+quick crates/core/tests/qwen4_int8_prompt_gpu.rs fn qwen4 prefill
 quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_routing_trace_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_launch_wait_gpu.rs fn qwen4 rounds
