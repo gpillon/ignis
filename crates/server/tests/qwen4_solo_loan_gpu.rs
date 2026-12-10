@@ -16,12 +16,20 @@
 //!   the cache by the hand-back before the span -- then written, the loan
 //!   lent to the cache again from the first round. The spans run the same
 //!   kernels at the same width either way, so the tokens are equal.
+//! - **`auto` widens on the loan** (GitHub #935): the solo width unnamed is
+//!   4,096, the widest within the default bound on a short request's wait
+//!   whose plan keeps the loan, the cache the chunk's.
+//! - **The device is prepared at load alone** (GitHub #934's review): with
+//!   `IGNIS_ROUTER_MMA` set to a value the MoE ops' prepare refuses once
+//!   each load is up, the spans carved at the solo width still run.
 //!
 //! Vision is on, as the profile has it: the loads keep its rounds' rope
 //! deltas and an encode's room, which the loan carves beside its buffers.
 //!
-//! Machine-local: the directory `IGNIS_QWEN4_DIR` names, with the trellis
-//! artifact. Explicit GPU profile (ADR 0006): a missing artifact or GPU is a
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's),
+//! with the trellis artifact. The real artifact is on the owner's machine
+//! only, so CI cannot have it, nor the card the loads need. Explicit GPU
+//! profile (ADR 0006): a missing artifact or GPU is a
 //! skip outside it, a failure under it. Run via `scripts/gpu-profile.ps1`.
 //! One test: it sets the process's `IGNIS_SOLO_LOAN`, which each load reads.
 
@@ -131,6 +139,10 @@ fn run(path: &Path, eos: u32, shape: EngineShape, switch: &str, prompts: &[Vec<u
             return None;
         }
     };
+    // A value the MoE ops' prepare refuses, once loaded: the device is prepared at load alone, so a
+    // span carved at another width (the loan's) reads no switch again.
+    // SAFETY: as above; removed before the next load reads it.
+    unsafe { std::env::set_var("IGNIS_ROUTER_MMA", "refused-after-load") };
     let (mut generated, mut widest_solo) = (Vec::new(), Vec::new());
     for prompt in prompts {
         let request = sched.submit(input(prompt.clone()), RequestClass::Interactive).expect("submit");
@@ -150,6 +162,8 @@ fn run(path: &Path, eos: u32, shape: EngineShape, switch: &str, prompts: &[Vec<u
         generated.push(tokens);
         widest_solo.push(widest);
     }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("IGNIS_ROUTER_MMA") };
     Some(Ran { tokens: generated, widest_solo, plan, loan })
 }
 
@@ -202,7 +216,7 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_of_the_
     // residency tables of the wider width (64 bytes a token) and the 256
     // bytes the narrow buffers round to, and the same fixed part, within the
     // few experts those bytes move.
-    let Some(Ran { plan: narrow, loan: none, .. }) = run(&path, eos, shape(SoloWidth::Auto), "", &[]) else { return };
+    let Some(Ran { plan: narrow, loan: none, .. }) = run(&path, eos, shape(SoloWidth::Tokens(CHUNK)), "", &[]) else { return };
     assert_eq!(field(&none, "solo_loan"), "off", "no wider width, no loan: {none}");
     let tables = 64 * u64::from(SOLO - CHUNK);
     let (at_chunk, at_solo) = (cache_and_ring(&narrow), cache_and_ring(&plan));
@@ -214,4 +228,17 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_of_the_
         let (chunk, solo) = (bytes(&narrow, name), bytes(&plan, name));
         assert!(chunk.abs_diff(solo) < 16 << 20, "{name}: {solo} at {SOLO} on the loan, {chunk} at {CHUNK}");
     }
+
+    // GitHub #935: `auto` here is the widest width within the default bound
+    // on a short request's wait, 200 percent of the chunk's, whose plan keeps
+    // the loan: 4,096, on the loan, the cache and the ring the chunk's but
+    // for 4,096's tables.
+    let Some(Ran { plan: auto, loan: widened, .. }) = run(&path, eos, shape(SoloWidth::Auto), "", &[]) else { return };
+    assert_eq!(field(&widened, "solo_loan"), "on", "`auto` widens on the loan: {widened}");
+    assert_eq!((bytes(&widened, "prefill_chunk"), bytes(&widened, "solo_width")), (u64::from(CHUNK), 4096), "{widened}");
+    let (tables, at_auto) = (64 * u64::from(4096 - CHUNK), cache_and_ring(&auto));
+    assert!(
+        at_chunk >= at_auto + tables && at_chunk - at_auto - tables < 256,
+        "the cache and the ring of `auto` ({at_auto}) are those at {CHUNK} ({at_chunk}) less {tables} bytes of tables"
+    );
 }

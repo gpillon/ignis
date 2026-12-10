@@ -123,7 +123,9 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
 //          past the row's block count are not written); max_blocks bounds the grid (host). With
 //          batch.indexer_mma (GitHub #931), a call whose rows stay in one lane (more than one
 //          token a lane, or one lane) scores on the tensor cores, its grid sized from the current
-//          device's SM count; every other call keeps the CUDA cores' route, decode's bits;
+//          device's SM count, on a device of compute capability 12.0 or more (kernel/src/
+//          full_rate.h; elsewhere the call is refused by name, and a load leaves indexer_mma off);
+//          every other call keeps the CUDA cores' route, decode's bits;
 //   select_blocks: the row's token list into tokens[row][selection_width] / counts[row]: every
 //          visible token when it has at most budget / compress blocks, else the selected blocks'
 //          tokens then its incomplete block's, ascending; -1 past counts[row].

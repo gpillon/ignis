@@ -17,7 +17,8 @@
 //     decays, and per value head the triangular solve T = (I + A)^-1 on the CUDA cores in fp32
 //     (A = strictly lower beta_r (k_r . k_c) exp(G_r - G_c), G the chunk's inclusive cumulative
 //     g). It publishes T diag(beta) and the masked decayed Q K^T (P) per chunk and value head.
-//     K K^T and Q K^T go on the tensor cores in the `Products::TensorCores` form (GitHub #933).
+//     K K^T and Q K^T go on the tensor cores in the `Products::TensorCores` form (GitHub #933),
+//     from compute capability 12.0 alone (its fp32 accumulator, the full-rate rule).
 //   - One recurrence, sequential over the chunks: a warp per 16 value rows of a head holds its
 //     slice of S in registers for the whole prompt and per chunk computes
 //       R = V - diag(exp(G)) K S^T,  U = T diag(beta) R,
@@ -72,7 +73,9 @@ bool route_for_load(int compute_capability_major, bool model_takes_ours = true);
 // The prepare's products K K^T and Q K^T, over the same f16 normalized keys and queries: in fp32 on
 // the CUDA cores, the 27B's form, which its route keeps bit for bit; or on the tensor cores, f16 x
 // f16 with an fp32 accumulator (GitHub #933: Qwen4-35B-A3B's and Flash-Next's, whose prepare the
-// CUDA cores' form held to shared-memory bandwidth), which moves the last bits of A and P.
+// CUDA cores' form held to shared-memory bandwidth), which moves the last bits of A and P. The
+// tensor-core form runs from compute capability 12.0, where that accumulator is full rate
+// (kernel/src/full_rate.h): below it `chunked` refuses it, and those models take the CUDA cores' form.
 enum class Products { CudaCores, TensorCores };
 
 // The workspace bytes `chunked` takes at `tokens` (any width; 0 for none).

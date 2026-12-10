@@ -139,7 +139,12 @@
 //!   an image encode) finds the ring as it would with no lending;
 //! - with rebalancing, a lent slot never moves between classes: a donor gives
 //!   its own extents only and keeps `min_slots` of its own slots, so a
-//!   hand-back never takes a class below its minimum.
+//!   hand-back never takes a class below its minimum;
+//! - GitHub #934 (ADR 0113): the solo read's loan, the scratch a solo width
+//!   wider than the chunk adds ([`ResidencyModel::set_solo_lend`]), is lent
+//!   and handed back the same way on its own ([`ResidencyModel::lend_solo`],
+//!   [`ResidencyModel::hand_back_solo`]): the ring's hand-back leaves it lent,
+//!   and the two share a class's room to fill, the one lent first first.
 //!
 //! When to lend and when to hand back is the caller's
 //! ([`LendSchedule`](super::lend::LendSchedule)). Off, nothing is lent and
@@ -356,18 +361,26 @@ pub struct HandBack {
     pub evictions: Vec<ProjectionId>,
 }
 
-/// The state lending keeps beside the pools.
+/// The state lending keeps beside the pools: the staging ring's slots and
+/// the solo read's loan's (GitHub #934), each lent and handed back on its own.
 #[derive(Debug, Clone)]
 struct Lending {
-    settings: Lend,
+    ring: LentGroup,
+    solo: LentGroup,
     /// The most LRU slots a class can use: its projections less its pinned
     /// ones, as rebalancing's.
     max_slots: [u32; KClass::COUNT],
-    /// Per class, the slots lent now: all 0 unless lent.
-    lent: [u32; KClass::COUNT],
-    is_lent: bool,
     lends: u64,
     hand_backs: u64,
+}
+
+/// Memory lent as one: its slots per class, those lent now (all 0 unless
+/// lent) and whether it is lent.
+#[derive(Debug, Clone, Default)]
+struct LentGroup {
+    settings: Lend,
+    lent: [u32; KClass::COUNT],
+    is_lent: bool,
 }
 
 /// An extent of a class's LRU slots: its bytes and the slots its class cut
@@ -672,74 +685,126 @@ impl ResidencyModel {
     /// before its first step, after [`ResidencyModel::pin`]; nothing is lent
     /// until [`ResidencyModel::lend`].
     pub fn set_lend(&mut self, settings: Lend) -> Result<(), String> {
-        if self.is_lent() {
+        if self.is_lent() || self.is_solo_lent() {
             return Err("lending is set while memory is lent".to_owned());
         }
         self.lending = Some(Lending {
-            settings,
+            ring: LentGroup { settings, ..LentGroup::default() },
+            solo: LentGroup::default(),
             max_slots: max_lru_slots(&self.catalog, self.pinned_counts),
-            lent: [0; KClass::COUNT],
-            is_lent: false,
             lends: 0,
             hand_backs: 0,
         });
         Ok(())
     }
 
-    /// The lending settings, if any.
-    pub fn lend_settings(&self) -> Option<Lend> {
-        self.lending.as_ref().map(|l| l.settings)
+    /// GitHub #934 (ADR 0113): the solo read's loan, `settings` the LRU slots
+    /// per class it is cut into, lent and handed back on its own beside the
+    /// ring ([`ResidencyModel::lend_solo`], [`ResidencyModel::hand_back_solo`]).
+    /// After [`ResidencyModel::set_lend`]: the loan rides lending, as on the
+    /// device; refused without it and while anything is lent.
+    pub fn set_solo_lend(&mut self, settings: Lend) -> Result<(), String> {
+        if self.is_lent() || self.is_solo_lent() {
+            return Err("the solo read's loan is set while memory is lent".to_owned());
+        }
+        let l = self.lending.as_mut().ok_or("the solo read's loan is lent with the ring: set lending first")?;
+        l.solo = LentGroup { settings, ..LentGroup::default() };
+        Ok(())
     }
 
-    /// Whether the pools hold lent memory now: between a
+    /// The lending settings, if any: the ring's slots.
+    pub fn lend_settings(&self) -> Option<Lend> {
+        self.lending.as_ref().map(|l| l.ring.settings)
+    }
+
+    /// GitHub #934: the solo read's loan's slots, if lending is set (all 0
+    /// with no loan).
+    pub fn solo_lend_settings(&self) -> Option<Lend> {
+        self.lending.as_ref().map(|l| l.solo.settings)
+    }
+
+    /// Whether the pools hold the lent ring now: between a
     /// [`ResidencyModel::lend`] and the next [`ResidencyModel::hand_back`].
     pub fn is_lent(&self) -> bool {
-        self.lending.as_ref().is_some_and(|l| l.is_lent)
+        self.lending.as_ref().is_some_and(|l| l.ring.is_lent)
     }
 
-    /// The lent LRU slots per class now: within [`ResidencyModel::capacity`],
-    /// all 0 unless lent.
+    /// GitHub #934: whether the pools hold the solo read's lent loan now:
+    /// between a [`ResidencyModel::lend_solo`] and the next
+    /// [`ResidencyModel::hand_back_solo`].
+    pub fn is_solo_lent(&self) -> bool {
+        self.lending.as_ref().is_some_and(|l| l.solo.is_lent)
+    }
+
+    /// The lent LRU slots per class now, the ring's and the loan's: within
+    /// [`ResidencyModel::capacity`], all 0 unless lent.
     pub fn lent_slots(&self) -> [u32; KClass::COUNT] {
-        self.lending.as_ref().map_or([0; KClass::COUNT], |l| l.lent)
+        self.lending.as_ref().map_or([0; KClass::COUNT], |l| std::array::from_fn(|c| l.ring.lent[c] + l.solo.lent[c]))
     }
 
-    /// The lends and the hand-backs so far.
+    /// The lends and the hand-backs so far, the ring's and the loan's.
     pub fn lend_counts(&self) -> LendCounts {
         self.lending.as_ref().map_or(LendCounts::default(), |l| LendCounts { lends: l.lends, hand_backs: l.hand_backs })
     }
 
-    /// Lend: each class gains its lent slots, free, no more than it has
-    /// projections outside the pinned hot set beyond its capacity now.
+    /// Lend the ring: each class gains its lent slots, free, no more than it
+    /// has projections outside the pinned hot set beyond its capacity now.
     /// Returns the slots each class gained; nothing without lending or while
     /// lent already.
     pub fn lend(&mut self) -> [u32; KClass::COUNT] {
+        self.lend_group(|l| &mut l.ring)
+    }
+
+    /// GitHub #934: [`ResidencyModel::lend`] of the solo read's loan.
+    pub fn lend_solo(&mut self) -> [u32; KClass::COUNT] {
+        self.lend_group(|l| &mut l.solo)
+    }
+
+    fn lend_group(&mut self, group: impl Fn(&mut Lending) -> &mut LentGroup) -> [u32; KClass::COUNT] {
         let Some(l) = self.lending.as_mut() else { return [0; KClass::COUNT] };
-        if l.is_lent {
+        let max_slots = l.max_slots;
+        let g = group(l);
+        if g.is_lent {
             return [0; KClass::COUNT];
         }
         for c in 0..KClass::COUNT {
-            let room = l.max_slots[c].saturating_sub(self.capacity[c]);
-            l.lent[c] = l.settings.slots[c].min(room);
-            self.capacity[c] += l.lent[c];
+            let room = max_slots[c].saturating_sub(self.capacity[c]);
+            g.lent[c] = g.settings.slots[c].min(room);
+            self.capacity[c] += g.lent[c];
         }
-        l.is_lent = true;
+        g.is_lent = true;
+        let gained = g.lent;
         l.lends += 1;
-        l.lent
+        gained
     }
 
-    /// The hand-back (see the module documentation): each class's capacity
-    /// drops by the slots it was lent, and its oldest projections by
-    /// `(stamp, key)` are evicted until the rest fit. Nothing unless lent.
+    /// The ring's hand-back (see the module documentation): each class's
+    /// capacity drops by the ring's slots it was lent, and its oldest
+    /// projections by `(stamp, key)` are evicted until the rest fit. The
+    /// solo read's loan stays lent (GitHub #934). Nothing unless lent.
     pub fn hand_back(&mut self) -> HandBack {
-        let Some(lent) = self.lending.as_ref().filter(|l| l.is_lent).map(|l| l.lent) else { return HandBack::default() };
+        self.hand_back_group(|l| &mut l.ring)
+    }
+
+    /// GitHub #934: [`ResidencyModel::hand_back`] of the solo read's loan,
+    /// which a solo read wider than the chunk takes; the ring stays as it is.
+    pub fn hand_back_solo(&mut self) -> HandBack {
+        self.hand_back_group(|l| &mut l.solo)
+    }
+
+    fn hand_back_group(&mut self, group: impl Fn(&mut Lending) -> &mut LentGroup) -> HandBack {
+        let Some(lent) = self.lending.as_mut().map(&group).filter(|g| g.is_lent).map(|g| g.lent) else {
+            return HandBack::default();
+        };
         let mut out = HandBack { slots: lent, evictions: Vec::new() };
         for c in 0..KClass::COUNT {
             self.capacity[c] -= lent[c];
             out.evictions.extend(self.evict_until_fit(c));
         }
         if let Some(l) = self.lending.as_mut() {
-            l.lent = [0; KClass::COUNT];
-            l.is_lent = false;
+            let g = group(l);
+            g.lent = [0; KClass::COUNT];
+            g.is_lent = false;
             l.hand_backs += 1;
         }
         out.evictions.sort();

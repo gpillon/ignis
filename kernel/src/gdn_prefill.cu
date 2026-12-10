@@ -24,12 +24,16 @@
 // into [1/2, 1); q and k are unit vectors and |P| <= 1. So no span of 32 products exceeds 2^14 in
 // magnitude (32 x 2^9 x 1), far from f16's 65504, every rounding is f16's 2^-11 of what it
 // rounds, and the scales come back off exactly in fp32. The prepare's tensor-core form (GitHub
-// #933) accumulates its few products in fp32, at half rate on a GeForce card.
+// #933) accumulates its few products in fp32, which a GeForce RTX 30 or RTX 40 card runs at half
+// rate: it runs from compute capability 12.0 alone (full_rate.h, `chunked` refuses it below), and
+// below that its body is compiled out of the card's code (a trap), so the `86` cubin holds the CUDA
+// cores' form alone.
 //
 // Layouts are the vendored op's (kernel/vendor/.../gated_delta_net.cpp): q, k [T][qk][128], v and
 // out [T][value][128], g and beta [T][value], the state [value head][value][key].
 
 #include "gdn_prefill.h"
+#include "full_rate.h"
 #include "process_environment.h"
 
 #include <cuda_bf16.h>
@@ -118,7 +122,7 @@ __device__ __forceinline__ void mma_h(std::uint32_t (&d)[2], const std::uint32_t
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 // D += A B, f16 operands, fp32 accumulator (GitHub #933: the prepare's products in their tensor-core
-// form; half rate on a GeForce card, still far above its fp32 CUDA cores).
+// form, compiled for compute capability 12.0 and up alone, IGNIS_F32_ACCUMULATE_MMA).
 __device__ __forceinline__ void mma_f32(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
                                         std::uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
@@ -220,6 +224,9 @@ __global__ void __launch_bounds__(kPrepThreads)
   //    16 ((w / 2) % 2) .. + 15 and columns 16 (w % 2) .. + 15, two m16n8 tiles over the 128 dims in
   //    eight k16 steps, its fragments read from the f16 values the fp32 blocks hold (exact).
   if constexpr (kTensorCores) {
+#if !IGNIS_F32_ACCUMULATE_MMA
+    __trap();  // below compute capability 12.0 `chunked` refuses this form (full_rate.h)
+#else
     const int g8 = lane >> 2, tq = lane & 3;
     const float(*a_rows)[kD + 4] = warp < 4 ? sm.kf : sm.qf;
     float(*dst)[kC + 1] = warp < 4 ? sm.kk : sm.qk;
@@ -248,6 +255,7 @@ __global__ void __launch_bounds__(kPrepThreads)
       dst[m0 + g8 + 8][col] = acc[nt][2];
       dst[m0 + g8 + 8][col + 1] = acc[nt][3];
     }
+#endif
   } else {
     // In fp32: thread (r, cb) takes columns cb, cb + 8, cb + 16, cb + 24 of row r.
     const int r = tid >> 3, cb = tid & 7;
@@ -633,6 +641,7 @@ __global__ void __launch_bounds__(32 * NW, 1)
 struct DevicePlan {
   bool ready = false;
   int sms = 0;
+  int major = 0;          // compute capability: whether the prepare's tensor-core form runs (full_rate.h)
   int occupancy[3] = {};  // CTAs per SM for NW = 8, 4, 2 (0: cannot launch)
 };
 constexpr int kMaxDevices = 16;
@@ -667,6 +676,9 @@ DevicePlan plan_for_current_device() {
   if (!p.ready) {
     if (cudaDeviceGetAttribute(&p.sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || p.sms <= 0) {
       throw std::runtime_error("gdn_prefill: no multiprocessor count");
+    }
+    if (cudaDeviceGetAttribute(&p.major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+      throw std::runtime_error("gdn_prefill: no compute capability");
     }
     // Set for this device's context, once: the attribute and the occupancy each launch relies on.
     p.occupancy[0] = occupancy_of<8>();
@@ -752,6 +764,8 @@ void chunked(const ninfer::Tensor &q, const ninfer::Tensor &k, const ninfer::Ten
   const DevicePlan plan = plan_for_current_device();
   const int nw = warps != 0 ? warps : choose_warps(plan, value_heads);
   require(plan.occupancy[nw == 8 ? 0 : nw == 4 ? 1 : 2] > 0, "the recurrence's warps fit no SM of this device");
+  require(products == Products::CudaCores || ignis::full_rate::f32_accumulate(plan.major),
+          "the prepare's tensor-core form runs from compute capability 12.0 (the full-rate rule)");
   auto *ws = static_cast<unsigned char *>(workspace);
   auto *khat = reinterpret_cast<__half *>(ws + l.khat);
   auto *qhat = reinterpret_cast<__half *>(ws + l.qhat);

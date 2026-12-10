@@ -1223,11 +1223,20 @@ _Avoid_: idle chunk, burst chunk.
 **Solo read's loan**:
 On an expert model whose experts stream and which **lends**, the scratch a
 **solo width** wider than the **prefill chunk** adds over the chunk's: planned
-in the **expert cache**, lent to its LRU with the **expert staging ring**, and
-handed back with it, so a prompt read at the solo width carves its buffers
-there while writing keeps the chunk's cache (`ignis.runtime.solo_loan`, ADR
-0113). Never the **fixed part**, and no KV page. _Avoid_: "solo scratch
+in the **expert cache** and lent to its LRU beside the **expert staging ring**,
+apart from it; a span wider than the chunk takes it back and carves its
+buffers there, and gives it back when it ends, so writing keeps the chunk's
+cache (`ignis.runtime.solo_loan`, ADR 0113). Never the **fixed part**, and no
+KV page. _Avoid_: "solo scratch
 reservation" (nothing is reserved for it beside the cache).
+
+**Solo wait bound**:
+The most a request that arrives while a prompt is read at the **solo width**
+waits for the chunk in flight to end, in percent of a **prefill chunk**'s
+wait, a chunk's wait counted as its tokens' (`model.prefill_chunk_solo_wait`,
+200 by default): Qwen4-35B-A3B's `auto` solo width is the widest within it
+whose plan keeps the **solo read's loan**. _Avoid_: "solo latency budget" (it
+bounds a ratio, not seconds).
 
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
@@ -1236,7 +1245,9 @@ one **item bound** needs (the VRAM plan's `workspace` line); on Flash-Next for
 the chunk alone (for the **prefill chunk**'s under the **solo read's loan**,
 a solo-width chunk carving it over the loan), the **item bound** being what it holds with the **expert
 staging ring** (ADR 0087), which an encode may take because a lent ring is
-**handed back** first and a ring take while it is lent is refused. The two
+**handed back** first and a ring take while it is lent is refused; under the
+**solo read's loan** an item past the chunk's scratch takes the loan as a
+solo-width chunk does, so the item bound is the solo width's. The two
 never run at once, and nothing in it survives from one step to the next.
 _Avoid_: workspace (a user's files), arena (KV-RAM's).
 

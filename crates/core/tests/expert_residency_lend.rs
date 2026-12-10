@@ -192,6 +192,91 @@ fn a_prefill_step_while_lent_is_refused_and_changes_nothing() {
     model.step(&LayerStep::prefill(0, &[1, 2, 3])).expect("a prefill once handed back");
 }
 
+/// GitHub #934 (ADR 0113): 4 more slots for each populated class, the solo
+/// read's loan, beside the ring's 8.
+fn loan() -> Lend {
+    let mut slots = [0; KClass::COUNT];
+    for c in [GU_K2, GU_K4, DN_K2, DN_K4] {
+        slots[c] = 4;
+    }
+    Lend { slots }
+}
+
+/// `capacity()` plus the slots of each of `lends`, per class.
+fn plus(lends: &[Lend]) -> [u32; KClass::COUNT] {
+    std::array::from_fn(|c| capacity()[c] + lends.iter().map(|l| l.slots[c]).sum::<u32>())
+}
+
+/// GitHub #934 (ADR 0113): the solo read's loan is lent on its own, beside
+/// the ring: the ring's hand-back before a prefill at the chunk leaves the
+/// loan's slots lent, evicting only what no longer fits the ring's slots
+/// gone, and the prefill runs; only the loan's own hand-back, which a solo
+/// read wider than the chunk takes, gives its slots back, and its lend adds
+/// them again, free.
+#[test]
+fn the_ring_s_hand_back_leaves_the_solo_read_s_loan_lent_and_only_its_own_takes_it() {
+    let mut model = ResidencyModel::new(two_class_catalog(), no_prefetch(capacity()));
+    assert!(model.set_solo_lend(loan()).is_err(), "the loan rides lending");
+    model.set_lend(lend()).expect("lend");
+    model.set_solo_lend(loan()).expect("the loan");
+    assert_eq!(model.lend_solo(), loan().slots);
+    assert!(model.is_solo_lent() && !model.is_lent(), "the loan lent, the ring not");
+    assert_eq!(model.lend_solo(), [0; KClass::COUNT], "a second lend of the loan gives nothing");
+    assert_eq!(model.lend(), lend().slots);
+    assert_eq!(model.capacity(), plus(&[lend(), loan()]));
+    let mut routing = Routing(5);
+    for _ in 0..400 {
+        round(&mut model, &routing.pick(0, 64, 4));
+    }
+    assert_eq!(model.occupancy(), plus(&[lend(), loan()]), "warm: every pool full");
+    let before = model.clone();
+    let ring = model.hand_back();
+    assert_eq!(ring.slots, lend().slots);
+    assert_eq!((model.capacity(), model.lent_slots()), (plus(&[loan()]), loan().slots), "the loan stays lent");
+    assert!(!model.is_lent() && model.is_solo_lent());
+    let catalog = model.catalog().clone();
+    for c in [GU_K2, GU_K4, DN_K2, DN_K4] {
+        let gone = ring.evictions.iter().filter(|&&id| catalog.class_of(id).index() == c).count() as u32;
+        assert_eq!(gone, lend().slots[c], "class {c}: the ring's slots' worth of its oldest");
+        assert_eq!(model.occupancy()[c], plus(&[loan()])[c]);
+    }
+    assert!(ring.evictions.iter().all(|&id| before.is_resident(id) && !model.is_resident(id)));
+    model.step(&LayerStep::prefill(0, &[1, 2, 3])).expect("a prefill at the chunk, the loan lent");
+    assert_eq!(model.set_lend(lend()), Err("lending is set while memory is lent".to_owned()));
+
+    let solo = model.hand_back_solo();
+    assert_eq!(solo.slots, loan().slots);
+    assert_eq!((model.capacity(), model.lent_slots()), (capacity(), [0; KClass::COUNT]));
+    assert!(!model.is_solo_lent());
+    assert_eq!(model.hand_back_solo(), Default::default(), "nothing lent, nothing handed back");
+    assert_eq!(model.occupancy(), capacity(), "each class its own slots, full");
+    assert_eq!(model.lend_solo(), loan().slots);
+    let out = round(&mut model, &[60, 61, 62, 63]);
+    assert!(out.evictions.is_empty(), "the loan's slots come back free: {out:?}");
+    assert_eq!(model.lend_counts(), LendCounts { lends: 3, hand_backs: 2 });
+}
+
+/// GitHub #934: the loan and the ring share a class's room to fill, the one
+/// lent first taking it first; a class near its projections is lent fewer.
+#[test]
+fn the_loan_and_the_ring_share_a_class_s_room_to_fill() {
+    let mut cap = capacity();
+    cap[GU_K2] = 25;
+    let mut model = ResidencyModel::new(two_class_catalog(), no_prefetch(cap));
+    let pinned: Vec<ProjectionId> = (0..2u16).flat_map(|e| Projection::ALL.map(|p| ProjectionId::new(0, e, p))).collect();
+    assert_eq!(model.pin(&pinned), 4);
+    model.set_lend(lend()).expect("lend");
+    model.set_solo_lend(loan()).expect("the loan");
+    // 32 K = 2 gate/up projections, 2 pinned: 30 usable, 25 held, 5 more.
+    assert_eq!(model.lend_solo()[GU_K2], 4);
+    assert_eq!(model.lend()[GU_K2], 1);
+    assert_eq!(model.capacity()[GU_K2], 30);
+    model.hand_back();
+    assert_eq!(model.capacity()[GU_K2], 29, "the ring's one slot back");
+    model.hand_back_solo();
+    assert_eq!(model.capacity(), cap);
+}
+
 /// A class never gets more lent slots than it has projections outside the
 /// pinned hot set beyond its capacity.
 #[test]

@@ -3,8 +3,10 @@
 // (moe_set.cuh), in a translation unit of its own so the router's FP32 kernels (moe_router.cu), the
 // decode rounds' and this route's oracle, keep their code as it was.
 //
-// logits[T][E] = x[T][H] . W[E][H]^T: mma.m16n8k16 on BF16 operands with fp32 accumulation, the form
-// every card from sm_80 has. A CTA of four warps (2 x 2) takes a BM x BN tile of the logits; the k
+// logits[T][E] = x[T][H] . W[E][H]^T: mma.m16n8k16 on BF16 operands with fp32 accumulation, which a
+// card runs at full rate from compute capability 12.0 alone (full_rate.h): the route runs there, and
+// on an RTX 30 or RTX 40 card the FP32 route runs, its body compiled out of their code (a trap, never
+// launched). A CTA of four warps (2 x 2) takes a BM x BN tile of the logits; the k
 // loop stages 64 columns of its x rows and W rows a step (cp.async, three stages, each 16-byte unit
 // XOR-swizzled by row % 8 so ldmatrix reads it without bank conflicts), and each warp runs its
 // (BM / 2) x (BN / 2) block of m16n8 accumulators over the step's four k16 slices. A logit is one
@@ -21,6 +23,7 @@
 // 170 SMs at the same busiest-SM work as 64 x 64, ran its SMs' tensor pipes at 68% two to an SM and
 // 49% alone (its warps' 16 x 32 blocks too few products a fragment read).
 
+#include "full_rate.h"
 #include "moe_set.cuh"
 #include "pdl_launch.cuh"
 #include "process_environment.h"
@@ -43,8 +46,8 @@ constexpr int kSteps = kHidden / kBk;
 static_assert(kHidden % kBk == 0 && kSteps >= kStages - 1, "the k loop's stages tile the hidden size");
 static_assert(kExperts % 128 == 0, "every tile's experts are whole");
 
-// 0: the device runs the FP32 route for a prompt chunk too (IGNIS_ROUTER_MMA=0, or not prepared);
-// else its SM count, which picks the tile.
+// 0: the device runs the FP32 route for a prompt chunk too (IGNIS_ROUTER_MMA=0, a card below compute
+// capability 12.0, or not prepared); else its SM count, which picks the tile.
 std::atomic<int> g_sms[kMoeMaxDevices];
 
 template <int BM, int BN> constexpr std::size_t smem_bytes() {
@@ -60,6 +63,9 @@ __global__ void __launch_bounds__(kThreads) router_logits_mma_kernel(const __nv_
   constexpr int kRows = BM + BN;    // a stage's rows: x then W
   static_assert(kMi >= 1 && kNi % 2 == 0, "a warp's block is whole m16 and pairs of n8 slices");
   static_assert(kRows * kUnits % kThreads == 0, "a stage's units split evenly over the threads");
+#if !IGNIS_F32_ACCUMULATE_MMA
+  __trap();  // below compute capability 12.0 the FP32 route runs (prepare_router_mma, full_rate.h)
+#else
   extern __shared__ uint4 stages[];  // [kStages][kRows][kUnits], swizzled
   // The select launch may be scheduled now; it waits for this grid on the device.
   ignis::pdl::launch_dependents();
@@ -142,6 +148,7 @@ __global__ void __launch_bounds__(kThreads) router_logits_mma_kernel(const __nv_
       }
     }
   }
+#endif
 }
 
 
@@ -169,9 +176,13 @@ int32_t prepare_router_mma(int device) {
   cudaError_t err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
   if (err == cudaSuccess) err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
   if (err == cudaSuccess) err = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-  // The BF16 MMA needs sm_80, and the widest tile's stages its shared memory; a device without either
-  // keeps the FP32 route.
-  if (err == cudaSuccess && on && (major < 8 || optin < static_cast<int>(smem_bytes<64, 128>()))) on = false;
+  // The BF16 MMA's fp32 accumulator at full rate (full_rate.h: compute capability 12.0 and up; an RTX
+  // 30 or RTX 40 card runs it at half rate, and the full-rate rule keeps this route off it), and the
+  // widest tile's stages its shared memory; a device without either keeps the FP32 route.
+  if (err == cudaSuccess && on &&
+      (!ignis::full_rate::f32_accumulate(major) || optin < static_cast<int>(smem_bytes<64, 128>()))) {
+    on = false;
+  }
   if (err == cudaSuccess && on) err = allow_smem<64, 128>();
   if (err == cudaSuccess && on) err = allow_smem<64, 64>();
   if (err == cudaSuccess && on) err = allow_smem<32, 32>();
