@@ -252,6 +252,46 @@ inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
          up(static_cast<std::size_t>(rows) * sizeof(float));
 }
 
+// GitHub #941 (spec #937): whether a prompt load's FP8 activations run, from the load option's code
+// (ignis_model.h's enum ignis_prefill_dense_activations) and the card's compute capability major.
+// FP8 (1) is named: it runs, and the load refuses a card that has no image of the GEMM. AUTO (2)
+// runs FP8 on compute capability 12 and keeps BF16 below it, where the INT8 route will take it
+// (#942, which extends this switch); INT8 (3) has no route yet and keeps BF16.
+inline bool prompt_route_is_fp8(uint32_t code, int compute_major) {
+  switch (code) {
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8:
+      return true;
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO:
+      return compute_major == 12;
+    default:
+      return false;
+  }
+}
+
+// GitHub #941: whether a call of `rows` rows of the shared expert takes FP8 activations: on a load
+// whose prompt chunks do (`prompt_fp8`), unless the measurement switch IGNIS_PREFILL_SHARED_FP8=0
+// holds it at BF16 (`shared_enabled`), past the GEMV's rows, as every matrix of takes_fp8_activations
+// does, so a row's product is the same bits in any call past it.
+inline bool shared_expert_takes_fp8(bool prompt_fp8, bool shared_enabled, int32_t rows) {
+  return prompt_fp8 && shared_enabled && rows > IGNIS_FP8_GEMV_MAX_TOKENS;
+}
+
+// GitHub #941: the workspace a shared expert call of up to `rows` rows takes on FP8 activations
+// (fn_shared_expert_fp8): x's E4M3 codes and scales, the gate and up products in fp32, h's codes
+// and scales, each in a 256-byte allocation.
+std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate);
+
+// GitHub #941: ignis_moe_shared_expert on FP8 activations, for FP8 row-scale gate and up
+// [intermediate][hidden] and down [hidden][intermediate] (`tokens` above the GEMV's rows, at most
+// the rows `workspace` was sized for by shared_fp8_bytes). x BF16 [tokens][hidden] is quantized per
+// token to E4M3; gate and up are one grouped W8A8 launch into fp32; h = BF16(silu(gate) * up) is
+// written to `h` BF16 [tokens][intermediate], quantized per token in its turn, and the down product
+// written to `shared` fp32 [tokens][hidden]. Each row's bytes are its own whatever call holds it.
+// 0, or -1 with fn_set_error. [shared_fp8.cu]
+int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
+                             const void *x, int32_t tokens, void *workspace, void *h, float *shared,
+                             cudaStream_t stream);
+
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
 // (ignis_fp8_linear_grouped_paired) up to its IGNIS_FP8_PAIRED_MAX_COLS columns, the one-row form

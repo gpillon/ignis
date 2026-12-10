@@ -227,7 +227,7 @@ pub const DEFAULT_IMAGE_SIZES: [ImageSize; 8] = [
 // to be kept in sync by hand across the crate boundary.
 pub use ignis_runtime::{DEFAULT_MAX_CONTEXT, DEFAULT_PREFILL_CHUNK, PREFILL_CHUNK_ALIGNMENT};
 
-pub use ignis_core::{ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillLinear, VramMode};
+pub use ignis_core::{ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillLinear, VramMode};
 use ignis_core::compute::ModelFamily;
 
 /// `--vram-headroom-bytes`' default: what a derived VRAM budget leaves to the
@@ -663,6 +663,10 @@ pub struct Config {
     /// default, or FP8. Fixed for the life of the load; Qwen4-35B-A3B's
     /// alone, so another model's start refuses an explicit value.
     pub prefill_dense_activations: PrefillDenseActivations,
+    /// The format of the 8-bit dense prompt products (`--model-prefill-dense-format`,
+    /// GitHub #941): `auto` by default, read where `prefill_dense_activations` is
+    /// `fp8`. Fixed for the life of the load; Qwen4-35B-A3B's alone.
+    pub prefill_dense_format: PrefillDenseFormat,
     /// Media acquisition (`--media-allow-private-network`,
     /// `--media-cache-mib`, GitHub #179). Only nameable with vision on.
     pub media: MediaOptions,
@@ -1178,6 +1182,13 @@ impl Config {
             derive(&sources, Some(family), Fit::Switch, false)?;
         }
         derive(&sources, None, Fit::Start, false).map(|(config, _)| config)
+    }
+
+    /// The route Qwen4-35B-A3B's prompt chunks take their dense products by
+    /// (GitHub #941): `prefill_dense_activations`, the on/off switch, in the
+    /// format `prefill_dense_format` names. The load reads this one value.
+    pub fn prefill_dense_route(&self) -> PrefillDenseActivations {
+        self.prefill_dense_activations.in_format(self.prefill_dense_format)
     }
 
     /// The settings every field resolved to (`GET /v1/config`'s source).
@@ -1726,6 +1737,7 @@ fn derive(
         prefill_linear,
         exception_weights,
         prefill_dense_activations: s.model.prefill_dense_activations,
+        prefill_dense_format: s.model.prefill_dense_format,
         media,
         request_timeout_secs: s.server.request_timeout,
         stream_timeout_secs: s.server.stream_timeout,

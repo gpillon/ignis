@@ -308,6 +308,20 @@ How the 27B holds its nine BF16 exception tensors on the device (GitHub #341, #6
 
 The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices (GitHub #880): `bf16`, the default, or `fp8`, each call's activations quantized per token to FP8 and multiplied on the FP8 tensor cores, on the matrices where that runs faster (the GDN's qkv, z and out projections and the attention's q and o, on any chunk of more than 8 tokens). `fp8` moves the prompt's bits, and with them the answer's; the decode and verify rounds, the MTP head and the shared expert keep BF16 either way. It runs on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), and the load refuses it on any other by name. The 27B and Flash-Next refuse a named value.
 
+### `model.prefill_dense_format`
+
+| | |
+|---|---|
+| Flag | `--model-prefill-dense-format` |
+| Env var | `IGNIS_MODEL_PREFILL_DENSE_FORMAT` |
+| Kind | `prefill dense format` |
+| Default | `auto` |
+| Rule | one of auto, fp8, int8 |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The format of Qwen4-35B-A3B's 8-bit dense prompt products (GitHub #941), read when `prefill_dense_activations` is `fp8` (8-bit prompt activations on): `auto`, the default, picks by the card's capability, FP8 on compute capability 12.0 (the RTX 50 and RTX PRO cards) and INT8 below it; `fp8` and `int8` force one. The INT8 route is not built yet: `int8`, and `auto` on a card below compute capability 12.0, keep BF16 activations, and `fp8` is refused by the load on such a card, by name. With `prefill_dense_activations` `bf16` the field changes nothing. The 27B and Flash-Next refuse a named value.
+
 ### `model.prefill_chunk`
 
 | | |

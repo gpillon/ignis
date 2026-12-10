@@ -195,8 +195,10 @@ pub struct EngineShape {
     /// GitHub #341): the binder places them converted to FP8 or as stored.
     pub exception_weights: ignis_core::ExceptionWeights,
     /// The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8
-    /// matrices (`--model-prefill-dense-activations`, GitHub #880); every
-    /// other model keeps BF16, its configuration refusing a named value.
+    /// matrices (`--model-prefill-dense-activations`, GitHub #880), as the
+    /// route the switch and `--model-prefill-dense-format` make
+    /// (GitHub #941); every other model keeps BF16, its configuration
+    /// refusing a named value.
     pub prefill_dense_activations: ignis_core::PrefillDenseActivations,
     /// Flash-Next's n-gram hot-row budget (`--ngram-hot-bytes`, GitHub
     /// #306): 1 GiB unless named; `auto` is resolved against the host plan
@@ -345,7 +347,7 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_attention: config.prefill_attention,
             prefill_linear: config.prefill_linear,
             exception_weights: config.exception_weights,
-            prefill_dense_activations: config.prefill_dense_activations,
+            prefill_dense_activations: config.prefill_dense_route(),
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(config.ngram_read_timeout_secs)),
             kv_disk_bytes: config.kv_disk_bytes,

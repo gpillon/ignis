@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use ignis_core::image::ImageSize;
 use ignis_core::ngram_cache::CacheLocation;
 use ignis_core::ngram_table::HotBudget;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillLinear, ProposalHeadSetting, RopeSetting, ShapePolicy, SpeculativeBackend, VisionResidency};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillLinear, ProposalHeadSetting, RopeSetting, ShapePolicy, SpeculativeBackend, VisionResidency};
 use serde_json::Value;
 
 use super::{ApiKey, ApiKeySetting, Expose, SoloWidth, SpecChoice};
@@ -671,6 +671,23 @@ impl FieldKind for PrefillDenseActivationsKind {
     }
 
     fn render(value: &PrefillDenseActivations) -> Value {
+        Value::String(value.as_str().to_owned())
+    }
+}
+
+/// The format of Qwen4-35B-A3B's 8-bit dense prompt products (GitHub #941):
+/// `auto`, `fp8` or `int8`.
+pub struct PrefillDenseFormatKind;
+
+impl FieldKind for PrefillDenseFormatKind {
+    type Value = PrefillDenseFormat;
+    const TAG: &'static str = "prefill dense format";
+
+    fn parse(raw: &str) -> Result<PrefillDenseFormat, String> {
+        PrefillDenseFormat::parse(raw)
+    }
+
+    fn render(value: &PrefillDenseFormat) -> Value {
         Value::String(value.as_str().to_owned())
     }
 }
@@ -1431,6 +1448,7 @@ mod tests {
         round_trips::<PrefillAttentionKind>(PrefillAttention::Int8);
         round_trips::<PrefillLinearKind>(PrefillLinear::Int8);
         round_trips::<PrefillDenseActivationsKind>(PrefillDenseActivations::Fp8);
+        round_trips::<PrefillDenseFormatKind>(PrefillDenseFormat::Int8);
         round_trips::<ExceptionWeightsKind>(ExceptionWeightsSetting::Fixed(ignis_core::ExceptionWeights::Fp8));
         round_trips::<ExceptionWeightsKind>(ExceptionWeightsSetting::Auto);
         round_trips::<SpecBackend>(SpecChoice::Off);
