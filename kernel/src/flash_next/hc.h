@@ -22,8 +22,13 @@ namespace ignis::flash_next {
 // `inj` (fp32 [rows][streams], the BF16-rounded injection weights) unless
 // w.block_inject is null (the final mixer) or `inj` is null. With `launch_rows` (GitHub #838, heads.h's
 // verify_launch_rows) in waves of at most that many rows, each the decode route's where it takes them.
+// With `eight_bit` (GitHub #943, a prompt chunk's Batch::hc_eight_bit), every wave past the decode
+// route's rows takes its two products on 8-bit activations in that format where hc_prompt8.h's
+// kernels take it (Qwen4-35B-A3B's geometry, FP8 projections, for INT8 the weights' INT8 copies, a
+// device fn_hc_prepare_eight_bit found ready); moves bits. Off: the routes before it, bit for bit.
 int32_t fn_hc_mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
-                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0);
+                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
+                  PromptEightBit eight_bit = PromptEightBit::Off);
 std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows);
 
 // The decode route's norm folded into its mix_down launch (GitHub #306, the fusion study): two
@@ -46,6 +51,12 @@ void fn_hc_set_overlap_dependent(bool on);
 // reduce in their epilogues, two launches where there were four; elsewhere, or unprepared, through
 // fn_linear as before. The same bits either way.
 void fn_hc_prepare();
+
+// GitHub #943: configures the device for the 8-bit prompt products in `format` (hc_prompt8.h), once
+// per device and format, at load and outside any capture: true when the device holds the format's
+// image (FP8: the sm_120a set, and not under IGNIS_SM120A_ROUTES=0; INT8: every card), false when it
+// does not (fn_hc_mix then keeps BF16 activations for that format).
+bool fn_hc_prepare_eight_bit(PromptEightBit format);
 
 // For the tests and benches (GitHub #879): off, a mix of 65 rows or more runs the prefill
 // route of before -- a pending inject (fn_hc_mix_after) applied on its own first, then each wave's
@@ -81,11 +92,11 @@ struct PendingInject {
 // verify round's (a prompt chunk's waves, GitHub #879), the combine runs on its own and the inject
 // inside each wave's norm. All of it the same bits
 // as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
-// else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x. `launch_rows`:
-// fn_hc_mix's.
+// else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x. `launch_rows`
+// and `eight_bit`: fn_hc_mix's.
 int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
                         int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream,
-                        int32_t launch_rows = 0);
+                        int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off);
 
 // `pending` applied on its own (its combine, then fn_hc_inject): before anything else reads the
 // residual. Nothing pending: nothing launched.

@@ -1,0 +1,16 @@
+// ignis kernel leaf -- the hyper-connection mix's prompt products on FP8 activations (OURS; GitHub
+// #943, hc_prompt8.h): hc_prompt8_kernel.cuh's kernels on the block-scaled FP8 MMA. Compiled for the
+// sm_120a set alone (kernel/CMakeLists.txt): kind::mxf8f6f4 is sm_120a's; on another card prepare()
+// finds no image and the mix keeps its BF16 route.
+
+#include "hc_prompt8_kernel.cuh"
+
+namespace ignis::flash_next::hc_prompt8::fp8_unit {
+
+bool prepare() { return prepare_kernels<false>(); }
+
+void launch_down(const Down &p, int32_t split, cudaStream_t stream) { launch_down_kernel<false>(p, split, stream); }
+
+void launch_up(const Up &p, int32_t tiles, cudaStream_t stream) { launch_up_kernel<false>(p, tiles, stream); }
+
+}  // namespace ignis::flash_next::hc_prompt8::fp8_unit

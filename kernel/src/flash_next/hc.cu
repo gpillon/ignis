@@ -22,7 +22,10 @@
 //   projections on a device that holds them (hc_prefill.h), the two products
 //   in launches of their own with the activation and the reduce in their
 //   epilogues, the same bits, and, after a sublayer, its pending inject inside
-//   each wave's norm (hc_norm_inject).
+//   each wave's norm (hc_norm_inject); since GitHub #943, on a prompt chunk's call that names an
+//   8-bit format (Batch::hc_eight_bit), every wave past the decode route's rows at Qwen4-35B-A3B's
+//   geometry takes the products on 8-bit activations (hc_prompt8.h), its norm writing each
+//   stream-row's codes and scale beside its BF16 values: moves bits, the same in any wave.
 // Both routes round to BF16 at the module's points (hc.h); they differ only in
 // fp32 summation order. Partials are combined in a fixed order: no atomics,
 // every replay agrees.
@@ -40,6 +43,8 @@
 
 #include "fusion.h"
 #include "hc_prefill.h"
+#include "hc_prompt8.h"
+#include "hc_prompt8_quant.cuh"
 
 #include "../moe_combine.cuh"
 #include "../pdl_launch.cuh"
@@ -221,13 +226,54 @@ __device__ __forceinline__ void inject_partials(const __nv_bfloat16 *row_normed,
   }
 }
 
+// GitHub #943: the 8-bit codes of the normed (row, stream) the CTA holds in `row_normed` (each
+// thread its own elements, as norm_stream_of wrote them) and its scale, by hc_prompt8_quant.cuh's
+// rule for the format (kCodes: 1 FP8, 2 INT8): mix_down's activations on the 8-bit prompt route, a
+// scale per token and stream. `partial` is the norm's reduce scratch, free again here.
+template <int32_t kCodes>
+__device__ __forceinline__ void quantize_stream(const __nv_bfloat16 *row_normed, int32_t width,
+                                                uint8_t *__restrict__ codes, float *__restrict__ scale, float *partial) {
+  constexpr bool kInt8 = kCodes == 2;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  float amax = 0.0F;
+  bool finite = true;
+  for (int32_t i = tid; i < width; i += kThreads) {
+    const float v = __bfloat162float(row_normed[i]);
+    amax = fmaxf(amax, fabsf(v));
+    finite = finite && hc_prompt8::finite_value(v);
+  }
+  for (int32_t offset = 16; offset > 0; offset /= 2) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, offset));
+  }
+  if (tid % 32 == 0) {
+    partial[tid / 32] = amax;
+  }
+  finite = __syncthreads_or(finite ? 0 : 1) == 0;
+  float row_max = 0.0F;
+  for (int32_t w = 0; w < kWarps; ++w) {
+    row_max = fmaxf(row_max, partial[w]);
+  }
+  const hc_prompt8::RowScale rs = hc_prompt8::row_scale<kInt8>(row_max, finite);
+  for (int32_t i = tid; i < width; i += kThreads) {
+    codes[i] = hc_prompt8::code_of<kInt8>(__bfloat162float(row_normed[i]), rs.inverse);
+  }
+  if (tid == 0) {
+    *scale = rs.scale;
+  }
+  __syncthreads();
+}
+
 // normed[r] = grouped RMSNorm of hidden[r], (1 + w), one CTA per (stream,
 // row); with block-inject weights, part[r][s][j] = the inject matvec's output
 // j over stream s's columns only (inject_weight sums the streams). Two memory
-// round trips per CTA, not one per element.
+// round trips per CTA, not one per element. GitHub #943: kCodes (1 FP8, 2 INT8)
+// also writes each (row, stream)'s 8-bit codes [r][s][hidden] and its scale
+// [r][s] (quantize_stream); 0, the route before it, writes neither.
+template <int32_t kCodes>
 __global__ void hc_norm(const __nv_bfloat16 *__restrict__ hidden, const __nv_bfloat16 *__restrict__ w,
                         const __nv_bfloat16 *__restrict__ inject, __nv_bfloat16 *__restrict__ normed,
-                        float *__restrict__ part, int32_t streams, int32_t width, float eps) {
+                        float *__restrict__ part, int32_t streams, int32_t width, float eps,
+                        uint8_t *__restrict__ codes, float *__restrict__ code_scales) {
   __shared__ float partial[kWarps];
   __shared__ float partials[kMaxStreams][kWarps];
   __shared__ __align__(16) __nv_bfloat16 row_normed[kNormSpan * kThreads];
@@ -235,6 +281,9 @@ __global__ void hc_norm(const __nv_bfloat16 *__restrict__ hidden, const __nv_bfl
   const std::int64_t row = blockIdx.y;
   const std::int64_t base = (row * streams + s) * width;
   norm_stream(hidden + base, w + s * width, row_normed, normed + base, width, eps, partial);
+  if constexpr (kCodes != 0) {
+    quantize_stream<kCodes>(row_normed, width, codes + base, code_scales + row * streams + s, partial);
+  }
   if (inject != nullptr) {
     inject_partials(row_normed, inject, s, streams, width, part + (row * streams + s) * streams, partials);
   }
@@ -243,11 +292,13 @@ __global__ void hc_norm(const __nv_bfloat16 *__restrict__ hidden, const __nv_bfl
 // hc_norm of the residual as the previous sublayer's inject leaves it (GitHub #879, a prefill wave):
 // each element hc_inject_kernel's bf16(hidden + bf16(y[r][h] * inj[r][s])), stored back in place, then
 // normalized and its inject partials taken as hc_norm does. The inject and the norm one after the
-// other, in one pass over the residual where they took two.
+// other, in one pass over the residual where they took two. kCodes: hc_norm's (GitHub #943).
+template <int32_t kCodes>
 __global__ void hc_norm_inject(__nv_bfloat16 *__restrict__ hidden, const __nv_bfloat16 *__restrict__ w,
                                const __nv_bfloat16 *__restrict__ inject, __nv_bfloat16 *__restrict__ normed,
                                float *__restrict__ part, const __nv_bfloat16 *__restrict__ y,
-                               const float *__restrict__ inj, int32_t streams, int32_t width, float eps) {
+                               const float *__restrict__ inj, int32_t streams, int32_t width, float eps,
+                               uint8_t *__restrict__ codes, float *__restrict__ code_scales) {
   __shared__ float partial[kWarps];
   __shared__ float partials[kMaxStreams][kWarps];
   __shared__ __align__(16) __nv_bfloat16 row_normed[kNormSpan * kThreads];
@@ -265,6 +316,9 @@ __global__ void hc_norm_inject(__nv_bfloat16 *__restrict__ hidden, const __nv_bf
         return __bfloat162float(r);
       },
       w + s * width, row_normed, normed + base, width, eps, partial);
+  if constexpr (kCodes != 0) {
+    quantize_stream<kCodes>(row_normed, width, codes + base, code_scales + row * streams + s, partial);
+  }
   if (inject != nullptr) {
     inject_partials(row_normed, inject, s, streams, width, part + (row * streams + s) * streams, partials);
   }
@@ -1284,6 +1338,25 @@ bool prefill_products(const Geometry &g, const HcWeights &w, int32_t rows) {
          hc_prefill::here();
 }
 
+// GitHub #943: a wave of `rows` rows runs its products on 8-bit activations (hc_prompt8.h) where its
+// call names a format (a prompt chunk's, Batch::hc_eight_bit) past the decode route's rows: at a
+// geometry the kernels take (four streams, rank 256: Qwen4-35B-A3B's), the codes and the down
+// product's partials fitting where the BF16 route's `up` rows sit, FP8 row-scale projections (and
+// for INT8 their INT8 copies), on a device whose image of the format fn_hc_prepare_eight_bit found.
+// Every such wave of the call, whatever its rows: a row's bytes are its own in any wave past the
+// decode route's, so a prompt's cuts move no bits there.
+bool prompt8_products(const Geometry &g, const HcWeights &w, int32_t rows, PromptEightBit format) {
+  const auto width = static_cast<std::size_t>(g.residual_width());
+  const auto wave = static_cast<std::size_t>(std::max(rows, 1));
+  return format != PromptEightBit::Off && rows > kDecodeRows && hc_prompt8::takes(g.streams, g.hidden, g.hc_rank, rows) &&
+         wave * width + hc_prompt8::partial_bytes(rows, g.hc_rank) <= wave * width * 2 &&
+         w.mix_down.format == WeightFormat::Fp8RowScale && w.mix_up.format == WeightFormat::Fp8RowScale &&
+         aligned16(w.mix_down.data) && aligned16(w.mix_up.data) &&
+         (format != PromptEightBit::Int8 || (aligned16(w.mix_down_int8) && aligned16(w.mix_up_int8) &&
+                                              w.mix_down_int8 != nullptr && w.mix_up_int8 != nullptr)) &&
+         hc_prompt8::here(format);
+}
+
 // A pending inject with no combine (the combine, if any, already run) folded into the norm of each wave
 // past the decode route's rows (hc_norm_inject, GitHub #879); a narrower wave's rows take it on their
 // own first (fn_hc_inject), as fn_hc_flush would have. `residual` is the mix's own input.
@@ -1381,6 +1454,8 @@ void fn_hc_set_overlap_dependent(bool on) { g_overlap_dependent.store(on, std::m
 
 void fn_hc_prepare() { (void)hc_prefill::prepare(); }
 
+bool fn_hc_prepare_eight_bit(PromptEightBit format) { return hc_prompt8::prepare(format); }
+
 void fn_hc_set_prefill_fused(bool on) { g_prefill_fused.store(on, std::memory_order_relaxed); }
 
 std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows) {
@@ -1420,13 +1495,15 @@ bool folds(const Geometry &g, const HcWeights &w, int32_t rows) {
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
             __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows = 0,
-            const WaveInject *wave_inject = nullptr);
+            const WaveInject *wave_inject = nullptr, PromptEightBit eight_bit = PromptEightBit::Off);
 
 }  // namespace
 
 int32_t fn_hc_mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
-                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows) {
-  return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, true, launch_rows);
+                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows,
+                  PromptEightBit eight_bit) {
+  return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, true, launch_rows, nullptr,
+             eight_bit);
 }
 
 int32_t fn_hc_mix_without_overlap(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
@@ -1524,7 +1601,7 @@ bool folds_inject_in_prefill(const PendingInject &pending, int32_t rows, int32_t
 // fn_hc_mix_after; `overlap` and `launch_rows` as mix() takes them.
 int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden, int32_t rows,
                   void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, bool overlap,
-                  int32_t launch_rows = 0) {
+                  int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off) {
   if (folds_inject_in_prefill(pending, rows, launch_rows)) {
     if (pending.y == nullptr || pending.inj == inj || pending.y == x || pending.y == hidden ||
         (pending.acc != nullptr && (pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr))) {
@@ -1540,7 +1617,7 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
     wave_inject.inj = pending.inj;
     wave_inject.residual = static_cast<__nv_bfloat16 *>(hidden);
     return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap, launch_rows,
-               &wave_inject);
+               &wave_inject, eight_bit);
   }
   if (combines_in_one(g, pending, rows, overlap)) {
     if (combine_inject(g, pending, hidden, rows, stream) != 0) {
@@ -1552,7 +1629,8 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
     if (fn_hc_flush(g, pending, hidden, rows, stream) != 0) {
       return -1;
     }
-    return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap, launch_rows);
+    return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap, launch_rows,
+               nullptr, eight_bit);
   }
   if (pending.y == nullptr || pending.inj == inj || pending.y == x || pending.y == hidden ||
       (pending.acc != nullptr && (pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr ||
@@ -1576,8 +1654,8 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
 
 int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
                         int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream,
-                        int32_t launch_rows) {
-  return mix_after(g, w, pending, hidden, rows, x, inj, scratch, stream, true, launch_rows);
+                        int32_t launch_rows, PromptEightBit eight_bit) {
+  return mix_after(g, w, pending, hidden, rows, x, inj, scratch, stream, true, launch_rows, eight_bit);
 }
 
 int32_t fn_hc_mix_after_without_overlap(const Geometry &g, const HcWeights &w, const PendingInject &pending,
@@ -1591,7 +1669,7 @@ namespace {
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
             __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows,
-            const WaveInject *wave_inject) {
+            const WaveInject *wave_inject, PromptEightBit eight_bit) {
   if (hidden == nullptr || x == nullptr || w.hc_norm == nullptr || rows <= 0) {
     fn_set_error("fn_hc_mix: null operand or no rows");
     return -1;
@@ -1660,18 +1738,30 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       }
       continue;
     }
+    // GitHub #943: an 8-bit wave's norm writes the down product's codes too, into `up`'s rows (the
+    // BF16 route's, which this route does not use), their scales into `down`'s, the partials after the
+    // codes.
+    const bool eight = !decode && prompt8_products(g, w, n, eight_bit);
+    const int32_t codes_kind = !eight ? 0 : eight_bit == PromptEightBit::Int8 ? 2 : 1;
+    auto *codes = reinterpret_cast<uint8_t *>(up);
+    auto *code_scales = reinterpret_cast<float *>(down);
+    auto *partials = reinterpret_cast<float *>(codes + static_cast<std::size_t>(n) * width);
+    const dim3 norm_grid(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(n));
     if (!fused && wave_inject != nullptr && !decode) {
-      hc_norm_inject<<<dim3(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(n)), kThreads, 0, stream>>>(
+      const auto kernel = codes_kind == 2 ? hc_norm_inject<2> : codes_kind == 1 ? hc_norm_inject<1> : hc_norm_inject<0>;
+      kernel<<<norm_grid, kThreads, 0, stream>>>(
           wave_inject->residual + static_cast<std::int64_t>(first) * width, static_cast<const __nv_bfloat16 *>(w.hc_norm),
           block_inject, normed, inject_part, wave_inject->y + static_cast<std::int64_t>(first) * g.hidden,
-          wave_inject->inj + static_cast<std::int64_t>(first) * g.streams, g.streams, g.hidden, g.rms_norm_eps);
+          wave_inject->inj + static_cast<std::int64_t>(first) * g.streams, g.streams, g.hidden, g.rms_norm_eps, codes,
+          code_scales);
       if (!launched("fn_hc_mix: norm and the pending inject")) {
         return -1;
       }
     } else if (!fused) {
-      hc_norm<<<dim3(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(n)), kThreads, 0, stream>>>(
-          in, static_cast<const __nv_bfloat16 *>(w.hc_norm), block_inject, normed, inject_part, g.streams, g.hidden,
-          g.rms_norm_eps);
+      const auto kernel = codes_kind == 2 ? hc_norm<2> : codes_kind == 1 ? hc_norm<1> : hc_norm<0>;
+      kernel<<<norm_grid, kThreads, 0, stream>>>(in, static_cast<const __nv_bfloat16 *>(w.hc_norm), block_inject,
+                                                 normed, inject_part, g.streams, g.hidden, g.rms_norm_eps, codes,
+                                                 code_scales);
       if (!launched("fn_hc_mix: norm")) {
         return -1;
       }
@@ -1714,6 +1804,52 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
                                                             residual, acc_zero);
       }
       if (!launched("fn_hc_mix: up and reduce")) {
+        return -1;
+      }
+      continue;
+    }
+    if (eight) {
+      // GitHub #943: the two products on 8-bit activations, the activation and the reduce in their
+      // epilogues as #879's.
+      const bool int8 = eight_bit == PromptEightBit::Int8;
+      hc_prompt8::Down d;
+      d.codes = codes;
+      d.scales = code_scales;
+      d.rows = n;
+      d.rank = g.hc_rank;
+      d.width = width;
+      d.streams = g.streams;
+      d.w_codes = static_cast<const uint8_t *>(int8 ? w.mix_down_int8 : w.mix_down.data);
+      d.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(w.mix_down_int8) +
+                                                    hc_prompt8::int8_scales_offset(g.hc_rank, width))
+                        : static_cast<const void *>(fp8_scales(w.mix_down));
+      d.partials = partials;
+      d.act = act;
+      if (!hc_prompt8::launch_down(eight_bit, d, stream)) {
+        fn_set_error("fn_hc_mix: the 8-bit down product refused its call");
+        return -1;
+      }
+      if (!launched("fn_hc_mix: down and activation (8-bit)")) {
+        return -1;
+      }
+      hc_prompt8::Up u;
+      u.act = act;
+      u.rows = n;
+      u.hidden = g.hidden;
+      u.rank = g.hc_rank;
+      u.w_codes = static_cast<const uint8_t *>(int8 ? w.mix_up_int8 : w.mix_up.data);
+      u.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(w.mix_up_int8) +
+                                                    hc_prompt8::int8_scales_offset(width, g.hc_rank))
+                        : static_cast<const void *>(fp8_scales(w.mix_up));
+      u.normed = normed;
+      u.inject_part = with_inject ? inject_part : nullptr;
+      u.x = out;
+      u.inj = out_inj;
+      if (!hc_prompt8::launch_up(eight_bit, u, stream)) {
+        fn_set_error("fn_hc_mix: the 8-bit up product refused its call");
+        return -1;
+      }
+      if (!launched("fn_hc_mix: up and reduce (8-bit)")) {
         return -1;
       }
       continue;
