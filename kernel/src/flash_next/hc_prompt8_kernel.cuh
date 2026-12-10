@@ -3,25 +3,35 @@
 // set) instantiates FP8, hc_prompt8_int8.cu (every architecture) INT8. Everything here has internal
 // linkage, so each translation unit owns its kernels and its last-CTA counters.
 //
-//   down   64 rows x 64 outputs a CTA, 2 x 2 warps of 32 x 32, 128-byte K stages (3, cp.async),
+//   down   64 rows x 64 outputs a CTA, 2 x 4 warps of 32 x 16, 128-byte K stages (3, cp.async),
 //          both operands 8-bit in XOR-swizzled shared rows read by ldmatrix (image_mma.cuh's
 //          m16n8k32 fragments, the same for E4M3 and int8). grid (rank / 64, row tiles, split): CTA
 //          z runs sub-segments [z * kSegments / split, ..) of K, flushing each sub-segment's
 //          accumulator scaled by its stream's activation scale -- into a running sum when it runs
 //          them all, into the partials otherwise, where the tile's last CTA (a counter per tile,
-//          reset by it) sums them in sub-segment order. Then the w_scale, BF16, the activation.
+//          reset by it) copies them into shared memory a round of sub-segments at a time, every
+//          load of a round in flight at once, and sums them in sub-segment order. Then the
+//          w_scale, BF16, the activation. It lets its programmatic dependent (the up launch in
+//          hc.cu) start at once, so the up CTAs load their first weights during its last CTAs.
 //   up     64 rows x 128 weight rows a tile (the four streams of 32 hidden columns, #879's
 //          permutation, so a thread's four n8 fragments are the four streams of its two columns
-//          and the reduce runs in its registers), 2 x 4 warps of 32 x 32. A CTA quantizes its rows
+//          and the reduce runs in its registers), 2 x 4 warps of 32 x 32, one weight buffer, so
+//          two CTAs share an SM and one's products run beside the other's epilogue. A CTA loads
+//          its first weight tile, waits for the down launch (pdl_launch.cuh), quantizes its rows
 //          of act per token into shared memory (a warp a row: eight BF16 a lane, the amax by
-//          shuffles), then runs `tiles` weight tiles over them, each loaded (cp.async, two buffers)
-//          while the one before is multiplied. rank 256: K in one pass.
+//          shuffles), then runs a contiguous run of the row tile's weight tiles over them, the
+//          next one loading during each epilogue; the runs split hidden / 32 tiles over `groups`
+//          CTAs, sized from the SM count so every CTA of a 1,024-row wave is resident at once.
+//          rank 256: K in one pass.
+// hc_prompt8_reference.cuh holds the kernels as #943 first shipped them, the byte-for-byte oracle.
 #pragma once
 
 #include "hc_prompt8.h"
 #include "hc_prompt8_quant.cuh"
+#include "hc_prompt8_reference.cuh"
 
 #include "../image/image_mma.cuh"
+#include "../pdl_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -53,8 +63,10 @@ template <> struct Fmt<true> {
 
 constexpr int kBK = 128;  // K bytes a down stage
 
+// Eight warps a CTA, two CTAs an SM (Nsight Compute, #943: with four warps a CTA, 1.5 warps a
+// scheduler waited on their MMA chains and loads, the L2 at half its rate and issue at a tenth).
 struct DownTile {
-  static constexpr int BM = 64, BN = 64, WM = 2, WN = 2, STAGES = 3;
+  static constexpr int BM = 64, BN = 64, WM = 2, WN = 4, STAGES = 3;
   static constexpr int THREADS = WM * WN * 32;
   static constexpr int WARP_M = BM / WM, WARP_N = BN / WN;
   static constexpr int MI = WARP_M / 16, NI = WARP_N / 8;
@@ -73,9 +85,13 @@ struct UpTile {
   static constexpr int ROW = kUpRank;  // bytes a shared row, A's and B's
   static constexpr int KSTEPS = kUpRank / 32;
   static constexpr int A_BYTES = BM * ROW, B_BYTES = BN * ROW;
-  static constexpr int SMEM = A_BYTES + 2 * B_BYTES + BM * 4;
+  // One weight buffer: two CTAs an SM in the 100 KB an SM of RTX 30, RTX 40 and RTX 50 cards shares
+  // (Nsight Compute, #943: two buffers held one CTA of 8 warps an SM, its products and epilogue in turn).
+  static constexpr int SMEM = A_BYTES + B_BYTES + BM * 4;
+  static constexpr int CTAS_PER_SM = 2;
 };
 static_assert(UpTile::WARP_N == 32 && UpTile::NI == 4, "a thread's four n8 fragments are the four streams");
+static_assert(UpTile::CTAS_PER_SM * (UpTile::SMEM + 1024) <= 100 * 1024, "two up CTAs fit an SM's shared memory");
 
 // The most tiles one down launch counts on (rank / 64 x row tiles).
 constexpr int kMaxTiles = 1024;
@@ -152,6 +168,9 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
   using T = DownTile;
   using Acc = typename Fmt<kInt8>::Acc;
   extern __shared__ __align__(128) unsigned char smem_raw[];
+  // The up launch after it (a programmatic dependent in hc.cu) may start: it reads nothing of this
+  // launch's before its wait.
+  ignis::pdl::launch_dependents();
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -283,27 +302,50 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
     __syncthreads();
     if (!s_last) return;
     __threadfence();
+    // The tile's partials, kRound sub-segments a round, copied into the drained stages (cp.async
+    // through L2, as __ldcg read them: every load of a round in flight at once), then added into
+    // `tot` from zero in sub-segment order (Nsight Compute, #943: summed from global memory one
+    // output pair at a time, this CTA's dependent loads held a sixth of the kernel's stall samples).
+    constexpr int kRow = T::BN + 8;  // floats a shared row: a warp's float2 reads hit 32 distinct banks
+    constexpr int kRound = 2;
+    constexpr int kChunks = T::BN / 4;  // 16-byte chunks a partial row
+    static_assert(kSegments % kRound == 0 && kRound * T::BM * kRow * 4 <= T::SMEM, "a round fits the stages");
+    auto *sp = reinterpret_cast<float *>(smem_raw);
+    for (int j0 = 0; j0 < kSegments; j0 += kRound) {
 #pragma unroll
-    for (int mi = 0; mi < T::MI; ++mi) {
+      for (int i = 0; i < kRound * T::BM * kChunks / T::THREADS; ++i) {
+        const int chunk = tid + i * T::THREADS;
+        const int jj = chunk / (T::BM * kChunks);
+        const int row = chunk / kChunks % T::BM;
+        const int part = chunk % kChunks;
+        const bool ok = m0 + row < p.rows;
+        const float *src =
+            p.partials + (static_cast<size_t>(j0 + jj) * p.rows + (ok ? m0 + row : 0)) * p.rank + n0 + part * 4;
+        cp_async16_zfill(sp + (jj * T::BM + row) * kRow + part * 4, src, ok);
+      }
+      cp_async_commit();
+      cp_async_wait<0>();
+      __syncthreads();
 #pragma unroll
-      for (int hh = 0; hh < 2; ++hh) {
-        const int t = rows_of[mi][hh];
-        if (t >= p.rows) continue;
+      for (int jj = 0; jj < kRound; ++jj) {
 #pragma unroll
-        for (int ni = 0; ni < T::NI; ++ni) {
-          const int col = n0 + warp_n * T::WARP_N + ni * 8 + 2 * c;
-          float t0 = 0.0F, t1 = 0.0F;
-          for (int j = 0; j < kSegments; ++j) {
-            const float2 v = __ldcg(reinterpret_cast<const float2 *>(p.partials + (static_cast<size_t>(j) * p.rows + t) * p.rank + col));
-            t0 = __fadd_rn(t0, v.x);
-            t1 = __fadd_rn(t1, v.y);
+        for (int mi = 0; mi < T::MI; ++mi) {
+#pragma unroll
+          for (int hh = 0; hh < 2; ++hh) {
+            const int r = warp_m * T::WARP_M + mi * 16 + g + hh * 8;
+#pragma unroll
+            for (int ni = 0; ni < T::NI; ++ni) {
+              const float2 v =
+                  *reinterpret_cast<const float2 *>(sp + (jj * T::BM + r) * kRow + warp_n * T::WARP_N + ni * 8 + 2 * c);
+              tot[mi][ni][2 * hh] = __fadd_rn(tot[mi][ni][2 * hh], v.x);
+              tot[mi][ni][2 * hh + 1] = __fadd_rn(tot[mi][ni][2 * hh + 1], v.y);
+            }
           }
-          down_out<kInt8>(p, t, col, t0, t1, streams);
         }
       }
+      __syncthreads();
     }
     if (tid == 0) g_tile_done[tile] = 0;
-    return;
   }
 #pragma unroll
   for (int mi = 0; mi < T::MI; ++mi) {
@@ -321,14 +363,14 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
 }
 
 template <bool kInt8>
-__global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_kernel(const Up p, int tiles) {
+__global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_kernel(const Up p, int groups) {
   using T = UpTile;
   using Acc = typename Fmt<kInt8>::Acc;
   constexpr int kStreams = 4;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   uint8_t *sa = smem_raw;
-  auto sb = [&](int buf) { return smem_raw + T::A_BYTES + buf * T::B_BYTES; };
-  float *s_scale = reinterpret_cast<float *>(smem_raw + T::A_BYTES + 2 * T::B_BYTES);
+  uint8_t *sb = smem_raw + T::A_BYTES;
+  float *s_scale = reinterpret_cast<float *>(smem_raw + T::A_BYTES + T::B_BYTES);
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -337,9 +379,13 @@ __global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_kernel(const Up p, 
   const int g = lane >> 2;
   const int c = lane & 3;
   const int m0 = blockIdx.y * T::BM;
-  const int tile0 = blockIdx.x * tiles;
+  // This CTA's run of the row tile's weight tiles: [first, end) of hidden / 32, one of `groups`
+  // contiguous runs whose lengths differ by at most one.
+  const int columns = p.hidden / (T::BN / kStreams);
+  const int first = static_cast<int>(static_cast<long long>(blockIdx.x) * columns / groups);
+  const int end = static_cast<int>(static_cast<long long>(blockIdx.x + 1) * columns / groups);
 
-  auto load_b = [&](int buf, int nt) {
+  auto load_b = [&](int nt) {
     const int h0 = nt * (T::BN / kStreams);
     constexpr int kChunks = T::ROW / 16;
 #pragma unroll
@@ -348,11 +394,14 @@ __global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_kernel(const Up p, 
       const int l = chunk / kChunks;
       const int part = chunk % kChunks;
       const int row = ((l & 31) >> 3) * p.hidden + h0 + (l >> 5) * 8 + (l & 7);
-      cp_async16_zfill(sb(buf) + swz(l, part, T::ROW), p.w_codes + static_cast<size_t>(row) * kUpRank + part * 16, true);
+      cp_async16_zfill(sb + swz(l, part, T::ROW), p.w_codes + static_cast<size_t>(row) * kUpRank + part * 16, true);
     }
   };
-  load_b(0, tile0);
+  // The weights are the load's: read before the wait. Everything after it reads the down launch's
+  // output or the norm's (hc.cu launches this as the down launch's programmatic dependent).
+  load_b(first);
   cp_async_commit();
+  ignis::pdl::wait();
 
   // The rows' activations, quantized per token: a warp a row, eight values a lane, the warp's rows'
   // loads all issued first (Nsight Compute, #943: one row at a time, their latency was a tenth of the
@@ -403,12 +452,7 @@ __global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_kernel(const Up p, 
   const int a_half = lane >> 4;
   const int b_row = warp_n * T::WARP_N + (lane & 7) + ((lane >> 4) << 3);
   const int b_half = (lane >> 3) & 1;
-  for (int it = 0; it < tiles; ++it) {
-    const int nt = tile0 + it;
-    if (it + 1 < tiles) {
-      load_b((it + 1) & 1, nt + 1);
-      cp_async_commit();
-    }
+  for (int nt = first; nt < end; ++nt) {
     // The tile's local weight row l is stream (l % 32) / 8's row of hidden column h0 + (l / 32) * 8 + l % 8,
     // so warp_n's fragment ni holds stream ni of the columns h, h + 1. Its epilogue's operands -- the
     // weight scales, the normed values -- are loaded before the products, so their latency hides behind
@@ -435,16 +479,18 @@ __global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_kernel(const Up p, 
         }
       }
     }
-    if (it + 1 < tiles) {
-      cp_async_wait<1>();
-    } else {
-      cp_async_wait<0>();
-    }
+    cp_async_wait<0>();
     __syncthreads();
     Acc acc[T::MI][T::NI][4] = {};
 #pragma unroll
     for (int ks = 0; ks < T::KSTEPS; ++ks) {
-      k32_step<kInt8, T::MI, T::NI>(sa, sb(it & 1), a_row, b_row, 2 * ks + a_half, 2 * ks + b_half, T::ROW, acc);
+      k32_step<kInt8, T::MI, T::NI>(sa, sb, a_row, b_row, 2 * ks + a_half, 2 * ks + b_half, T::ROW, acc);
+    }
+    // Every warp has read the tile's weights: the next tile loads during this one's epilogue.
+    __syncthreads();
+    if (nt + 1 < end) {
+      load_b(nt + 1);
+      cp_async_commit();
     }
 #pragma unroll
     for (int mi = 0; mi < T::MI; ++mi) {
@@ -464,10 +510,14 @@ __global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_kernel(const Up p, 
             *reinterpret_cast<__nv_bfloat162 *>(p.raw + (static_cast<size_t>(t) * kStreams + s) * p.hidden + h) = up;
             continue;
           }
-          // hc.cu's hc_reduce terms, the streams in order, as hc_prefill.cu's up_kernel.
-          const __nv_bfloat162 n = nv[mi][hh][s];
-          sum0 += bf(bf(sigmoid(__bfloat162float(up.x))) * __bfloat162float(n.x));
-          sum1 += bf(bf(sigmoid(__bfloat162float(up.y))) * __bfloat162float(n.y));
+          // hc.cu's hc_reduce terms, the streams in order, as hc_prefill.cu's up_kernel: each BF16
+          // round of the two columns' terms in one paired conversion (the same round to nearest).
+          const float2 n = __bfloat1622float2(nv[mi][hh][s]);
+          const float2 gate = __bfloat1622float2(
+              __floats2bfloat162_rn(sigmoid(__bfloat162float(up.x)), sigmoid(__bfloat162float(up.y))));
+          const float2 term = __bfloat1622float2(__floats2bfloat162_rn(gate.x * n.x, gate.y * n.y));
+          sum0 += term.x;
+          sum1 += term.y;
         }
         if (p.raw == nullptr) {
           *reinterpret_cast<__nv_bfloat162 *>(p.x + static_cast<size_t>(t) * p.hidden + h) =
@@ -476,7 +526,6 @@ __global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_kernel(const Up p, 
         }
       }
     }
-    __syncthreads();
   }
   // hc.cu's inject_weight for the tile's rows, by the CTAs of the first columns.
   if (blockIdx.x == 0 && p.inject_part != nullptr && p.raw == nullptr) {
@@ -510,26 +559,36 @@ template <bool kInt8> cudaError_t set_attributes() {
   return err;
 }
 
-// Whether the device holds both kernels' image and takes their attributes.
+// Whether the device holds both kernels' image, and the frozen ones', and takes their attributes.
 template <bool kInt8> bool prepare_kernels() {
   cudaFuncAttributes attributes{};
   bool ok = cudaFuncGetAttributes(&attributes, hc8_down_kernel<kInt8>) == cudaSuccess &&
-            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8>) == cudaSuccess && set_attributes<kInt8>() == cudaSuccess;
+            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8>) == cudaSuccess && set_attributes<kInt8>() == cudaSuccess &&
+            reference::prepare_kernels<kInt8>();
   // No image for this device, or no attribute: consumed here, so no later launch check reads it as its own.
   if (!ok) (void)cudaGetLastError();
   return ok;
 }
 
-template <bool kInt8> void launch_down_kernel(const Down &p, int32_t split, cudaStream_t stream) {
+// `reference`: the frozen kernels (hc_prompt8_reference.cuh), `count` then the frozen up's tiles a CTA.
+template <bool kInt8> void launch_down_kernel(const Down &p, int32_t split, bool reference, cudaStream_t stream) {
+  if (reference) {
+    reference::launch_down_kernel<kInt8>(p, split, stream);
+    return;
+  }
   const dim3 grid(static_cast<uint32_t>(p.rank / DownTile::BN),
                   static_cast<uint32_t>((p.rows + DownTile::BM - 1) / DownTile::BM), static_cast<uint32_t>(split));
   hc8_down_kernel<kInt8><<<grid, DownTile::THREADS, DownTile::SMEM, stream>>>(p, split);
 }
 
-template <bool kInt8> void launch_up_kernel(const Up &p, int32_t tiles, cudaStream_t stream) {
-  const dim3 grid(static_cast<uint32_t>(p.hidden / (UpTile::BN / 4) / tiles),
-                  static_cast<uint32_t>((p.rows + UpTile::BM - 1) / UpTile::BM));
-  hc8_up_kernel<kInt8><<<grid, UpTile::THREADS, UpTile::SMEM, stream>>>(p, tiles);
+template <bool kInt8> void launch_up_kernel(const Up &p, int32_t count, bool reference, cudaStream_t stream) {
+  if (reference) {
+    reference::launch_up_kernel<kInt8>(p, count, stream);
+    return;
+  }
+  const dim3 grid(static_cast<uint32_t>(count), static_cast<uint32_t>((p.rows + UpTile::BM - 1) / UpTile::BM));
+  (void)ignis::pdl::launch(hc8_up_kernel<kInt8>, grid, dim3(UpTile::THREADS), UpTile::SMEM, stream, p.dependent, p,
+                           static_cast<int>(count));
 }
 
 }  // namespace
@@ -537,8 +596,8 @@ template <bool kInt8> void launch_up_kernel(const Up &p, int32_t tiles, cudaStre
 // The FP8 translation unit's entries (hc_prompt8_fp8.cu), which the INT8 one's dispatch calls.
 namespace fp8_unit {
 bool prepare();
-void launch_down(const Down &p, int32_t split, cudaStream_t stream);
-void launch_up(const Up &p, int32_t tiles, cudaStream_t stream);
+void launch_down(const Down &p, int32_t split, bool reference, cudaStream_t stream);
+void launch_up(const Up &p, int32_t count, bool reference, cudaStream_t stream);
 }  // namespace fp8_unit
 
 }  // namespace ignis::flash_next::hc_prompt8

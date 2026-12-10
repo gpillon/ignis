@@ -26,7 +26,8 @@
 // takes it on every wave, so a prompt's cuts move no bits where each cut leaves a call past 8 rows; a
 // call of 8 rows or fewer keeps BF16 activations, and its rows' bits are those of the route before.
 // Deterministic: a split down call's partials are summed by its tile's last CTA in sub-segment
-// order; one call at a time on a device (the last-CTA counters are the device's).
+// order; one call at a time on a device (the last-CTA counters are the device's). The kernels as #943
+// first shipped them stay (hc_prompt8_reference.cuh) as the oracle of these bytes: set_reference.
 #pragma once
 
 #include "flash_next_internal.h"
@@ -95,12 +96,20 @@ struct Up {
   __nv_bfloat16 *x = nullptr;          // [rows][hidden]
   float *inj = nullptr;                // [rows][4]
   __nv_bfloat16 *raw = nullptr;        // tests: [rows][4 * hidden]
-  int32_t tiles = 0;                   // 128-row weight tiles a CTA runs (1, 2, 4, 8); 0 by the device
+  int32_t groups = 0;                  // CTAs a 64-row tile's hidden / 32 weight tiles are split over,
+                                       // a contiguous run each (1 to hidden / 32); 0 by the device
+  bool dependent = false;              // launched as the programmatic dependent of the down launch
+                                       // just before it on `stream` (pdl_launch.cuh): hc.cu's call
 };
 
-// The weight tiles an up call of `rows` rows runs per CTA on a device of `sms` SMs: the most, a power
-// of two up to 8 dividing hidden / 32, whose grid still gives every SM a CTA.
-int32_t up_tiles(int32_t rows, int32_t hidden, int32_t sms);
+// The CTAs an up call of `rows` rows splits each 64-row tile's weight tiles over on a device of `sms`
+// SMs: as many as fill the device's resident slots (two CTAs an SM), at most hidden / 32.
+int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms);
+
+// Tests and the timing tool: every later launch of this process takes the kernels as #943 first
+// shipped them (hc_prompt8_reference.cuh: the up launch with the frozen tiles a CTA, no programmatic
+// dependence, `groups` and `dependent` ignored), or, with false, the kernels above again.
+void set_reference(bool on);
 
 // Launch on `stream`; a launch error is left for the caller's cudaGetLastError. Each refuses (false,
 // nothing launched) a format whose image prepare() did not find or a shape takes() refuses.
