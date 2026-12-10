@@ -416,10 +416,14 @@ struct Batch {
   // prefill_dense_activations; false on every other call (a round, a verify pass, the MTP head's).
   bool fp8_activations = false;
   // HOST: GitHub #931, whether the indexer scores the call's blocks on the tensor cores (indexer.h's
-  // score): a prompt chunk's of the trunk under the load's IGNIS_FN_INDEXER_MMA
-  // (FlashNextModel::prompt_indexer_mma); false on every other call (a round, a verify pass, the MTP
-  // head's), whose scores keep the CUDA cores' route.
+  // score): a prompt chunk's of the trunk under the load's IGNIS_FN_INDEXER_MMA on a card of compute
+  // capability 12.0 or more (FlashNextModel::prompt_indexer_mma, kernel/src/full_rate.h); false on
+  // every other call (a round, a verify pass, the MTP head's), whose scores keep the CUDA cores' route.
   bool indexer_mma = false;
+  // HOST: GitHub #932, whether a listed prompt call's sparse attention attends its rows in pairs
+  // (qsa_sparse.h attend_prompt, PromptForm::Pairs): a Qwen4-35B-A3B prompt chunk's of the trunk
+  // under the load's IGNIS_FN_PROMPT_PAIRS (FlashNextModel::prompt_pairs); false on every other call.
+  bool prompt_pairs = false;
   // HOST: GitHub #933, whether the call's GDN layers run ignis's own GDN prefill
   // (kernel/src/gdn_prefill.h) where it takes the call, one lane of gdn_prefill::kMinTokens tokens
   // or more: a prompt chunk's under the load's route (ignis_model::gdn_prefill_ours); false on
@@ -428,6 +432,10 @@ struct Batch {
   // through a scratch image, as the vendored route's does).
   bool gdn_prefill_ours = false;
   int32_t prompt_slot = -1;
+  // HOST: GitHub #933, #926, whether that route's prepare runs its products on the tensor cores
+  // (gdn_prefill.h Products::TensorCores): on a card that runs their fp32 accumulator at full rate
+  // (FlashNextModel::prompt_gdn_tensor_cores, kernel/src/full_rate.h); else the CUDA cores' form.
+  bool gdn_prefill_tensor_cores = false;
   // HOST: GitHub #855, whether the call copies each layer's selection and lookahead logits to the
   // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under
   // IGNIS_ROUTING_TRACE; false on every other call.

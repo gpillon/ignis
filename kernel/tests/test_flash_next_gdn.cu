@@ -37,6 +37,7 @@
 #include "flash_next/gdn.h"
 #include "flash_next/gdn_decode.h"
 #include "flash_next/heads.h"
+#include "full_rate.h"
 
 #include "flash_next_s2_test_common.h"
 #include "flash_next_test_geometry.h"
@@ -440,8 +441,12 @@ int main() {
   // image). Each call's output against the fp64 restatement within the bound above, and the lane's
   // final state; the 40-token call, which ours does not take, bit for bit the vendored route's; ours'
   // two ways bit for bit; every other slot untouched; each call's scratch peak within
-  // fn_gdn_layer_scratch_bytes.
+  // fn_gdn_layer_scratch_bytes. Ours takes its prepare in the form a load picks for the card
+  // (Batch::gdn_prefill_tensor_cores, GitHub #926): the tensor cores' from compute capability 12.0
+  // (kernel/src/full_rate.h), the CUDA cores' below.
   {
+    const bool tensor_cores = ignis::full_rate::f32_accumulate_here();
+    std::printf("  #933: ours' prepare on the %s\n", tensor_cores ? "tensor cores" : "CUDA cores");
     check(fn::gdn_prefill_ours_by_default(g) == (VH == fn::kQwen4Heads.gdn_value_heads),
           std::string(test_geometry::kModel) + (VH == fn::kQwen4Heads.gdn_value_heads ? " takes" : " does not take") +
               " ignis's own GDN prefill by default");
@@ -484,6 +489,7 @@ int main() {
         batch.tokens = kCalls[c];
         batch.slots = d_slots.as<int32_t>();
         batch.gdn_prefill_ours = ways[wi].ours;
+        batch.gdn_prefill_tensor_cores = ways[wi].ours && tensor_cores;
         batch.prompt_slot = ways[wi].in_place ? kSlot : -1;
         wide.reset_peak();
         FN_RC(fn::gdn::run(g, dev.state(), wv, batch, x_wide.p, y_wide.p, wide, stream));

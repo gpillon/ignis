@@ -50,6 +50,11 @@ inline bool gdn_prefill_ours_by_default(const Geometry &g) {
   return g.gdn_value_heads == kQwen4Heads.gdn_value_heads;
 }
 
+// GitHub #932: whether a load of `g` reads IGNIS_FN_PROMPT_PAIRS (program.h prompt_pairs_switch):
+// Qwen4-35B-A3B's, the one model whose prompt chunks attend over PromptRows (qsa_sparse.h); a
+// Flash-Next load never runs the Pairs form, so it never reads the switch or refuses its value.
+inline bool reads_prompt_pairs(const Geometry &g) { return g.q_heads == kQwen4Heads.q_heads; }
+
 // Why a load of `g` has no kernels of its heads, or empty.
 inline std::string heads_refusal(const Geometry &g) {
   const auto named = [](int32_t hidden, int32_t q_heads, int32_t value_heads) {

@@ -502,6 +502,12 @@ int main() {
     };
     const std::string bound = plan(nullptr);
     check(bound == "(planned)", "the load ABI plans a complete Flash-Next set: got \"" + bound + "\"");
+    // GitHub #932: Flash-Next runs no Pairs form, so it plans whatever IGNIS_FN_PROMPT_PAIRS says.
+    set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
+    const std::string pairs_switch = plan(nullptr);
+    set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
+    check(pairs_switch == "(planned)",
+          "Flash-Next plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + pairs_switch + "\"");
     check(out.workspace_bytes > 0 && out.decode_graph_bytes > 0 && out.sampling_bytes > 0 &&
               out.activation_bytes > 0 && out.verify_round_bytes == 0 && out.drafter_round_bytes == 0 &&
               out.media_embedding_bytes == 0,
@@ -794,6 +800,20 @@ int main() {
       check(fma_route == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_INDEXER_MMA=0: got \"" + fma_route + "\"");
       check(the_27b_route_plan == "(planned)",
             "the 27B plans whatever IGNIS_FN_INDEXER_MMA says: got \"" + the_27b_route_plan + "\"");
+      // GitHub #932: and IGNIS_FN_PROMPT_PAIRS, read at the load and not at each attention call: a value it
+      // does not know refuses Qwen4-35B-A3B's plan by name, `1` plans, and the 27B plans whatever it says.
+      set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
+      const std::string unknown_pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_pairs_plan = plan_27b();
+      set_environment("IGNIS_FN_PROMPT_PAIRS", "1");
+      const std::string pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
+      check(unknown_pairs.find("IGNIS_FN_PROMPT_PAIRS") != std::string::npos,
+            "an IGNIS_FN_PROMPT_PAIRS the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_pairs + "\"");
+      check(pairs == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_PAIRS=1: got \"" + pairs + "\"");
+      check(the_27b_pairs_plan == "(planned)",
+            "the 27B plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + the_27b_pairs_plan + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

@@ -19,16 +19,17 @@
 //! - **`auto` widens on the loan** (GitHub #935): the solo width unnamed is
 //!   4,096, the widest within the default bound on a short request's wait
 //!   whose plan keeps the loan, the cache the chunk's.
-//!
-//! Vision is on, as the profile has it: the loads keep its rounds' rope
-//! deltas and an encode's room, which the loan carves beside its buffers.
-//!
 //! - **The device is prepared at load alone** (GitHub #934's review): with
 //!   `IGNIS_ROUTER_MMA` set to a value the MoE ops' prepare refuses once
 //!   each load is up, the spans carved at the solo width still run.
 //!
-//! Machine-local: the directory `IGNIS_QWEN4_DIR` names, with the trellis
-//! artifact. Explicit GPU profile (ADR 0006): a missing artifact or GPU is a
+//! Vision is on, as the profile has it: the loads keep its rounds' rope
+//! deltas and an encode's room, which the loan carves beside its buffers.
+//!
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's),
+//! with the trellis artifact. The real artifact is on the owner's machine
+//! only, so CI cannot have it, nor the card the loads need. Explicit GPU
+//! profile (ADR 0006): a missing artifact or GPU is a
 //! skip outside it, a failure under it. Run via `scripts/gpu-profile.ps1`.
 //! One test: it sets the process's `IGNIS_SOLO_LOAN`, which each load reads.
 
