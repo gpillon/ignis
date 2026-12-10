@@ -194,10 +194,14 @@ while no lane decodes pays for the wider width.
 
 - **The plan.** The `workspace` line holds the program's buffers at the
   prefill chunk; the expert cache holds what the solo width adds over them
-  (about 0.91 GB from 2,048 to 8,192 on Qwen4-35B-A3B), so its line is the
-  one a load at the chunk plans, less the residency tables' 64 bytes a token
-  of the wider width. Those bytes sit before the staging ring and are lent
-  to the cache with it, as more LRU slots, from the first decode round on.
+  (1.12 GB from 2,048 to 8,192 on Qwen4-35B-A3B under `rtx5090`, its eight
+  MTP lanes and vision on), so the expert cache and the staging ring
+  together are those a load at the chunk plans, less the residency tables'
+  64 bytes a token of the wider width, with the same fixed part. Those bytes
+  sit before the staging ring and are lent to the cache with it, as more LRU
+  slots, from the first decode round on; under `--vram-expert-lru-bytes`
+  the plan's `expert_lru_planned_bytes` is the LRU asked less them, which
+  the lent slots give back while writing.
 - **The solo read.** The hand-back before a prefill gives them back with the
   ring (the same eviction of each class's least recently used experts), and a
   prompt read at the solo width carves its buffers there; a read at the chunk
