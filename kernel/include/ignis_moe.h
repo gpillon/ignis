@@ -144,8 +144,10 @@ int32_t ignis_moe_router_logits(const struct ignis_moe_geometry *geometry, const
  * the call, at any width, but they are not ignis_moe_router's (whose fp32 chain is their oracle).
  * The selection from them is ignis_moe_router's, bit for bit. The decode and verify rounds keep
  * ignis_moe_router. The measurement switch IGNIS_ROUTER_MMA, read at ignis_moe_prepare: unset or
- * `1`, this route on a device of compute capability 8.0 or more; `0`, ignis_moe_router's, bit for
- * bit; any other value fails the prepare, naming the variable. */
+ * `1`, this route on a device of compute capability 12.0 or more, where the fp32 accumulator runs at
+ * full rate (an RTX 30 or RTX 40 card runs ignis_moe_router's whatever it says: the full-rate rule,
+ * mk/full-rate-kernels.txt); `0`, ignis_moe_router's, bit for bit; any other value fails the
+ * prepare, naming the variable. */
 int32_t ignis_moe_router_prefill(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
                                  const void *w_router, int32_t *ids, float *weights, float *logits, void *stream);
 

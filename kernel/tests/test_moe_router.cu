@@ -33,7 +33,10 @@
 //               calls of 17 to 8,192 tokens (every tile the device picks), and the logits-only
 //               launch writes the router's.
 //   switch      IGNIS_ROUTER_MMA=0 makes it ignis_moe_router bit for bit; another value fails the
-//               prepare, naming the variable.
+//               prepare, naming the variable. GitHub #926, the full-rate rule (kernel/src/
+//               full_rate.h): the route runs from compute capability 12.0; on an older card the
+//               prompt route is ignis_moe_router bit for bit with the switch unset too, and the
+//               arms above hold the FP32 chain under both entry points.
 //   near-ties   on logits of a real router's spread (sd ~1.5) over 8,192 tokens, the tokens whose
 //               top-k set differs between the two routes, each explained by an expert whose fp64
 //               logit lies within the routes' bounds of a BF16 rounding midpoint; counted, with the
@@ -441,8 +444,18 @@ void switch_arm(const DeviceBytes &dx, const DeviceBytes &dw, int T) {
   check(rc != 0 && why.find("IGNIS_ROUTER_MMA") != std::string::npos, "IGNIS_ROUTER_MMA=2 fails the prepare, by name");
   set_switch("");
   MOE_RC(ignis_moe_prepare(&kGeometry));
-  check(run(dx.p, T, dw.p, Route::Prefill).logits != run(dx.p, T, dw.p, Route::Decode).logits,
-        "IGNIS_ROUTER_MMA unset again: the prompt route's logits are the tensor cores', not the chain's");
+  // GitHub #926: the tensor cores' fp32 accumulator is full rate from compute capability 12.0
+  // (kernel/src/full_rate.h); below it the prepare leaves the prompt route on the chain.
+  int device = 0, major = 0;
+  MOE_CUDA(cudaGetDevice(&device));
+  MOE_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  if (major >= 12) {
+    check(run(dx.p, T, dw.p, Route::Prefill).logits != run(dx.p, T, dw.p, Route::Decode).logits,
+          "IGNIS_ROUTER_MMA unset again: the prompt route's logits are the tensor cores', not the chain's");
+  } else {
+    check(run(dx.p, T, dw.p, Route::Prefill).logits == run(dx.p, T, dw.p, Route::Decode).logits,
+          "below compute capability 12.0 the prompt route is the chain, bit for bit, with the switch unset");
+  }
 }
 
 // GitHub #930: the expert choices the tensor cores change, on logits of a real router's spread: 8,192

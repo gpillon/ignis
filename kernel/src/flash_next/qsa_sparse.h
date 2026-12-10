@@ -189,6 +189,8 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           attention, other bits than the PerRow form's, but a row whose pair's other row is outside
 //           the call walks its own list's tiles and has the PerRow form's bits. A pair's bits depend on
 //           its other row's list, so a call cut at an odd position moves the bits of the pair it cuts.
+//           On a card of compute capability 12.0 or more alone (kernel/src/full_rate.h): elsewhere
+//           attend_prompt_form refuses it by name, and a load never names it.
 // The PerRow form serves any selection, the Dense form a dense one, the Pairs form a listed one.
 enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2 };
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,

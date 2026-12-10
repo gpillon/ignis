@@ -20,6 +20,7 @@
 
 #include "heads.h"
 
+#include "../full_rate.h"
 #include "ops/kernel/hq_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -988,6 +989,9 @@ __global__ void __launch_bounds__(kPairWalkThreads) pair_prompt_attend_kernel(At
   static_assert(kGroup == 8, "a pair's two rows of 8 query heads fill the MMA's 16 rows");
   constexpr int32_t kRecent = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
   constexpr int32_t kPast = 0x7FFFFFFF;  // a window's key past its list
+#if !IGNIS_F32_ACCUMULATE_MMA
+  __trap();  // below compute capability 12.0 the Pairs form refuses (attend_prompt_form, full_rate.h)
+#else
   __shared__ __align__(16) PairSmem sm;
   const int kvh = static_cast<int>(blockIdx.x);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1132,6 +1136,7 @@ __global__ void __launch_bounds__(kPairWalkThreads) pair_prompt_attend_kernel(At
           __floats2bfloat162_rn(o[nt][2 * half] * inv, o[nt][2 * half + 1] * inv);
     }
   }
+#endif
 }
 
 // With `gate`, the output gate of qsa.cu's gate_kernel on the combined value: the same two
@@ -1650,6 +1655,11 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   }
   if (form == PromptForm::Pairs && selection.dense) {
     return "sparse attention: the Pairs prompt form reads a listed selection";
+  }
+  // GitHub #926, the full-rate rule: the Pairs form's products accumulate in fp32, which an RTX 30 or
+  // RTX 40 card runs at half rate; a load there leaves its prompt chunks on the PerRow form.
+  if (form == PromptForm::Pairs && !ignis::full_rate::f32_accumulate_here()) {
+    return "sparse attention: the Pairs prompt form runs from compute capability 12.0 (the full-rate rule)";
   }
   const int32_t n = batch.rows();
   if (n <= 0) return nullptr;

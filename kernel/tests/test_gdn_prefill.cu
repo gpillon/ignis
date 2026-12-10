@@ -46,16 +46,19 @@
 // prompt chunk and solo widths, 2048, 4096 and 8192, the state carried over 8192, 2048 and 777,
 // and the same short ragged calls. Ours runs in both forms of the prepare's products
 // (gdn_prefill.h Products: the 27B's on the CUDA cores, Qwen4-35B-A3B's and Flash-Next's on the
-// tensor cores), each held to the same bounds.
+// tensor cores), each held to the same bounds: the tensor-core form on a card of compute capability
+// 12.0 or more, where it runs (GitHub #926, the full-rate rule, kernel/src/full_rate.h); below it the
+// CUDA cores' form alone, and the tensor-core form refused by name.
 //
 // The route per GPU generation and its measurement switch, IGNIS_GDN_PREFILL, are checked on the
 // host: the generation's default, both names, and another value refused by name; and (GitHub #933)
 // a model that does not take ours by default, Flash-Next's, on the vendored kernels unless the
-// switch names ours.
+// switch names ours; and (GitHub #926) the generations the tensor-core form runs on.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE, so a missing or busy GPU fails this
 // test rather than skipping it.
 
+#include "full_rate.h"
 #include "gdn_prefill.h"
 #include "moe_fixture.h"
 
@@ -116,6 +119,10 @@ constexpr int32_t kRefCount = sizeof(kRefHeads) / sizeof(kRefHeads[0]);
 constexpr double kRmsBound = 4.0 * 0x1p-9;
 constexpr double kWorstBound = 16.0 * 0x1p-9;
 constexpr double kVendoredWorstBound = 24.0 * 0x1p-9;
+
+// GitHub #926: whether this card runs the prepare's tensor-core form (full_rate.h: compute capability
+// 12.0 and up); below it `chunked` refuses that form, and the test runs the CUDA cores' form alone.
+bool g_tensor_cores = false;
 
 struct Inputs {
   std::vector<uint16_t> q, k, v;  // BF16 [T][heads][128]
@@ -250,6 +257,10 @@ void check_route() {
   }
   check(refused, "another value of IGNIS_GDN_PREFILL is refused by name");
   set_environment(kSwitch, nullptr);
+  // GitHub #926, the full-rate rule (full_rate.h): the prepare's tensor-core form, an fp32 accumulator,
+  // runs on Blackwell and on no RTX 30 or RTX 40 card, which run that accumulator at half rate.
+  check(!ignis::full_rate::f32_accumulate(8), "the prepare's tensor-core form does not run on 8.x");
+  check(ignis::full_rate::f32_accumulate(12), "the prepare's tensor-core form runs on Blackwell");
 }
 
 // --- the two device paths ---------------------------------------------------------------------
@@ -432,9 +443,11 @@ void run_case(const char *name, const std::vector<int32_t> &calls, uint32_t stre
               const DeviceBytes &workspace, cudaStream_t cuda) {
   std::printf("  %s\n", name);
   using ignis::gdn_prefill::Products;
-  // Ours in each form of the prepare's products (gdn_prefill.h Products), each carrying its own state.
+  // Ours in each form of the prepare's products (gdn_prefill.h Products) the card runs, each carrying
+  // its own state: the tensor-core form from compute capability 12.0 alone (g_tensor_cores).
   constexpr Products kForms[2] = {Products::CudaCores, Products::TensorCores};
   const char *const kFormName[2] = {"ours", "ours (tensor-core prepare)"};
+  const int forms = g_tensor_cores ? 2 : 1;
   std::vector<float> s_vendored = initial_state();
   std::vector<float> s_ours[2] = {s_vendored, s_vendored};
   std::vector<std::vector<double>> s_ref(kRefCount);
@@ -452,14 +465,14 @@ void run_case(const char *name, const std::vector<int32_t> &calls, uint32_t stre
     }
     const Result vendored = run_vendored(in, T, s_vendored, arena, cuda);
     Result ours[2];
-    for (int f = 0; f < 2; ++f) ours[f] = run_ours(in, T, s_ours[f], workspace, cuda, 0, kForms[f]);
+    for (int f = 0; f < forms; ++f) ours[f] = run_ours(in, T, s_ours[f], workspace, cuda, 0, kForms[f]);
     for (auto &w : workers) w.join();
     const std::string at = "call " + std::to_string(c + 1) + " (T=" + std::to_string(T) + ")";
     const Distance v_rows = rows_vs_reference(vendored.out, T, o_ref);
     const Distance v_state = states_vs_reference(vendored.state, s_ref);
     check_distance(at + " vendored rows vs fp64", v_rows, kVendoredWorstBound, kRmsBound);
     check_distance(at + " vendored state vs fp64", v_state, kRmsBound, kRmsBound);
-    for (int f = 0; f < 2; ++f) {
+    for (int f = 0; f < forms; ++f) {
       const std::string who = at + " " + kFormName[f];
       const Distance o_rows = rows_vs_reference(ours[f].out, T, o_ref);
       const Distance o_state = states_vs_reference(ours[f].state, s_ref);
@@ -492,6 +505,9 @@ int main() {
   MOE_CUDA(cudaGetDeviceProperties(&prop, device));
   std::printf("gdn_prefill: sm_%d%d, %s's shape (%d q/k heads, %d value heads)\n", prop.major, prop.minor, kShape,
               kQkHeads, kValueHeads);
+  g_tensor_cores = ignis::full_rate::f32_accumulate(prop.major);
+  std::printf("gdn_prefill: the prepare's tensor-core form %s\n",
+              g_tensor_cores ? "runs here" : "runs from compute capability 12.0: the CUDA cores' form alone");
   cudaStream_t stream = nullptr;
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 #ifdef IGNIS_TEST_QWEN4_35B_A3B
@@ -538,12 +554,14 @@ int main() {
 
   // GitHub #933: the recurrence's warps per CTA move no bit (chunked's `warps`, which the bench
   // measures each of): 2, 4 and 8 against the device's own choice, output and state, in both forms
-  // of the prepare's products; and the two forms do differ (the comparisons above have power).
+  // of the prepare's products; and the two forms do differ (the comparisons above have power). On a
+  // card below compute capability 12.0, the CUDA cores' form alone, and the tensor-core form refused.
   {
     const int32_t T = 2048;
     const Inputs in = make_inputs(7000, T);
     const std::vector<float> s0 = initial_state();
     for (const auto products : {ignis::gdn_prefill::Products::CudaCores, ignis::gdn_prefill::Products::TensorCores}) {
+      if (products == ignis::gdn_prefill::Products::TensorCores && !g_tensor_cores) continue;
       const Result own = run_ours(in, T, s0, workspace, stream, 0, products);
       for (const int32_t warps : {2, 4, 8}) {
         const Result r = run_ours(in, T, s0, workspace, stream, warps, products);
@@ -551,9 +569,19 @@ int main() {
               std::to_string(warps) + " warps per CTA: the device's choice's output and state, bit for bit");
       }
     }
-    check(run_ours(in, T, s0, workspace, stream).out !=
-              run_ours(in, T, s0, workspace, stream, 0, ignis::gdn_prefill::Products::TensorCores).out,
-          "the two forms of the prepare's products are not the same bits");
+    if (g_tensor_cores) {
+      check(run_ours(in, T, s0, workspace, stream).out !=
+                run_ours(in, T, s0, workspace, stream, 0, ignis::gdn_prefill::Products::TensorCores).out,
+            "the two forms of the prepare's products are not the same bits");
+    } else {
+      bool refused = false;
+      try {
+        (void)run_ours(in, T, s0, workspace, stream, 0, ignis::gdn_prefill::Products::TensorCores);
+      } catch (const std::invalid_argument &e) {
+        refused = std::string(e.what()).find("compute capability 12.0") != std::string::npos;
+      }
+      check(refused, "below compute capability 12.0 the prepare's tensor-core form is refused by name");
+    }
   }
 
   check_route();

@@ -30,6 +30,8 @@
 //   pairs    GitHub #932, Qwen4-35B-A3B: a listed prompt call's Pairs form, exactly on coded rows and
 //            within the fp64 bound on random ones, both forms, and a row whose pair's other row is
 //            outside the call bit for bit its PerRow form's; the Pairs form refuses a dense selection;
+//            GitHub #926, the full-rate rule (kernel/src/full_rate.h): the Pairs form runs from
+//            compute capability 12.0, so on an older card the arm checks it is refused by name;
 //   refusals a dense selection, a GQA group other than 12 or 8.
 //
 // K, V and q are counter-hash BF16 values in [-1, 1) (q in [-3, 3) for peaked softmaxes) outside
@@ -40,6 +42,7 @@
 
 #include "flash_next_sparse_test_common.h"
 #include "../src/flash_next/heads.h"
+#include "../src/full_rate.h"
 
 #include "ninfer/ops/gqa_attention.h"
 
@@ -499,6 +502,13 @@ int main() {
     check(sp::attend_prompt_form(sp::PromptForm::Pairs, g, pr, one, d_pq.as<__nv_bfloat16>(), dense_selection,
                                  dense_out.as<__nv_bfloat16>(), stream) != nullptr,
           "the Pairs prompt form must refuse a dense selection");
+    // GitHub #926: below compute capability 12.0 the Pairs form is refused by name, its arm below not run.
+    if (!ignis::full_rate::f32_accumulate_here()) {
+      const char *why = sp::attend_prompt_form(sp::PromptForm::Pairs, g, pr, one, d_pq.as<__nv_bfloat16>(), listed,
+                                               dense_out.as<__nv_bfloat16>(), stream);
+      check(why != nullptr && std::string(why).find("compute capability 12.0") != std::string::npos,
+            "below compute capability 12.0 the Pairs prompt form is refused by name");
+    }
   }
 
   // GitHub #932: a listed prompt call's Pairs form (qsa_sparse.h, PromptForm), past the dense threshold
@@ -514,7 +524,7 @@ int main() {
   //   values  counter-hash K/V/q, rows of both forms (every third of the 300-row call) against fp64
   //           attention over their own keys, within reference()'s bound; a row whose pair's other row is
   //           outside the call has the PerRow form's bits.
-  {
+  if (ignis::full_rate::f32_accumulate_here()) {
     constexpr int kRecent = static_cast<int>(ninfer::ops::kGqaHqRecentKeys);
     constexpr int kShares[] = {512, 460, 256, 0};
     constexpr int kCuts[] = {0, 1, 31, 33, 100};

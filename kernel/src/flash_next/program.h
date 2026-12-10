@@ -160,6 +160,12 @@ struct FlashNextModel {
   // GitHub #932: a load's listed prompt calls attend their rows in pairs, set by finish_load from
   // IGNIS_FN_PROMPT_PAIRS on a load that reads it (Batch::prompt_pairs).
   bool prompt_pairs = false;
+  // GitHub #933, #926: a load's prompt chunks run the GDN prefill's prepare on the tensor cores
+  // (gdn_prefill.h Products::TensorCores) where they take ignis's own GDN prefill: set by finish_load
+  // on a card that runs their fp32 accumulator at full rate (full_rate.h), the CUDA cores' form, the
+  // 27B's, elsewhere (Batch::gdn_prefill_tensor_cores). The full-rate rule also leaves
+  // prompt_indexer_mma and prompt_pairs off on such a card.
+  bool prompt_gdn_tensor_cores = false;
   Sizes sizes;
   // GitHub #934 (ADR 0113): the solo read's loan. On a load whose residency names the solo read's
   // block, the widths its buffers are carved at -- the prefill chunk (`narrow_tokens`), and the
