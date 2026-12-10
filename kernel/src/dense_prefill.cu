@@ -1402,9 +1402,9 @@ int32_t rowscale_gemm_at(const char *op, const Plan &pl, const void *dense, uint
 // GitHub #942's lever: what a split costs beyond its stages: kSplitFixupStages stages of its own
 // tile (a CTA's second segment's pipeline fill, an arrival's partial sums written and the
 // finisher's reads of them, 128 KiB a slot at BM 256, 64 at 128) and kSplitFixupFixed 256-row
-// stages whatever the tile (the slowest SM's lag behind the mean once every SM runs, ~10% on the
-// RTX 5090 under Nsight Compute, and the L2's operand feed shared by every SM instead of a partial
-// wave's). Fitted to ignis_kernel_fp8_prefill_bench's int8-whole against int8 and int8-split at 16,
+// stages whatever the tile (the split's own extra work on its slowest CTAs: under Nsight Compute
+// on the RTX 5090 the fastest CTA of a split runs its stages plus one prologue and epilogue, the
+// slowest ~25K cycles more, while an unsplit wave's SMs finish within 1% of each other). Fitted to ignis_kernel_fp8_prefill_bench's int8-whole against int8 and int8-split at 16,
 // 512, 2,048, 4,096 and 8,192 tokens on the RTX 5090 (2026-12-10): the pairs from 2 to 4 and from
 // 9 to 12 tie, each picking within 0.05% of the faster timed candidate of every kind at every width
 // (pairs that pick a candidate never timed left out); 3 and 10 their middle.
