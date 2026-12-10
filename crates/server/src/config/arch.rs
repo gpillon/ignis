@@ -621,6 +621,30 @@ pub fn second_tail_cut_for_load() -> Result<bool, String> {
     second_tail_cut(named.as_deref().map(std::ffi::OsStr::to_string_lossy).as_deref())
 }
 
+/// The contributor's measurement switch that plans an offloaded expert
+/// model's solo-width scratch for the whole load, as before the solo read's
+/// loan (GitHub #934, ADR 0113): the A/B a measurement of the loan needs.
+pub const SOLO_LOAN_SWITCH: &str = "IGNIS_SOLO_LOAN";
+
+/// [`SOLO_LOAN_SWITCH`] as a load reads it, `value` its value in the
+/// environment: unset, empty or `1`, true, the loan where it runs; `0`,
+/// false, the scratch at the solo width planned for the whole load; any
+/// other value, the load's refusal naming the variable.
+pub fn solo_loan(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("") | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => Err(format!("{SOLO_LOAN_SWITCH} is `0`, `1` or unset, not `{other}`")),
+    }
+}
+
+/// [`solo_loan`] of the process environment, which an expert model's load
+/// reads once (`runtime::flash_next_load`) and no shape or config does.
+pub fn solo_loan_for_load() -> Result<bool, String> {
+    let named = std::env::var_os(SOLO_LOAN_SWITCH);
+    solo_loan(named.as_deref().map(std::ffi::OsStr::to_string_lossy).as_deref())
+}
+
 /// The solo widths an `auto` load of `family` on a card of `generation`
 /// tries, widest first (GitHub #489, ADR 0018 and ADR 0063):
 /// the one decision, which [`crate::runtime::EngineShape::solo_widths`] asks.
@@ -1038,6 +1062,20 @@ mod tests {
         for value in ["true", "10", "0", "on", " 1"] {
             let refusal = second_tail_cut(Some(value)).expect_err(value);
             assert!(refusal.contains("IGNIS_SECOND_TAIL_CUT") && refusal.contains(&format!("`{value}`")), "{refusal}");
+        }
+    }
+
+    /// GitHub #934: `IGNIS_SOLO_LOAN` is on unset, empty or `1`, off at `0`,
+    /// and any other value is refused naming the variable.
+    #[test]
+    fn the_solo_loan_switch_takes_0_or_1_and_refuses_the_rest_by_name() {
+        assert_eq!(solo_loan(None), Ok(true));
+        assert_eq!(solo_loan(Some("")), Ok(true));
+        assert_eq!(solo_loan(Some("1")), Ok(true));
+        assert_eq!(solo_loan(Some("0")), Ok(false));
+        for value in ["true", "off", "00", " 0"] {
+            let refusal = solo_loan(Some(value)).expect_err(value);
+            assert!(refusal.contains("IGNIS_SOLO_LOAN") && refusal.contains(&format!("`{value}`")), "{refusal}");
         }
     }
 

@@ -790,9 +790,16 @@ add_executable(ignis_kernel_gdn_prefill_test test_gdn_prefill.cu)
 target_include_directories(ignis_kernel_gdn_prefill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_gdn_prefill_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_gdn_prefill_test COMMAND ignis_kernel_gdn_prefill_test)
-# Its bench: one layer's GDN recurrence per chunk width (--tokens) and a prompt's 48 layers
-# (--prompts), the vendored chunked kernels against ours. A tool and NOT a CTest; timing wants the
-# card to itself.
+# GitHub #933: the same test at Qwen4-35B-A3B's shape (32 value heads over 16 q/k heads), at its
+# chunk and solo widths 2048, 4096 and 8192 (the 27B's shape is Flash-Next's). GPU.
+add_executable(ignis_kernel_gdn_prefill_qwen4_test test_gdn_prefill.cu)
+target_include_directories(ignis_kernel_gdn_prefill_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_compile_definitions(ignis_kernel_gdn_prefill_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_gdn_prefill_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_gdn_prefill_qwen4_test COMMAND ignis_kernel_gdn_prefill_qwen4_test)
+# Its bench: one layer's GDN recurrence per chunk width (--tokens) and a prompt's GDN layers
+# (--prompts) at each model's shape (--models), the vendored chunked kernels against ours. A tool
+# and NOT a CTest; timing wants the card to itself.
 add_executable(ignis_kernel_gdn_prefill_bench bench_gdn_prefill.cu)
 target_include_directories(ignis_kernel_gdn_prefill_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_gdn_prefill_bench PRIVATE ignis_kernel ignis_vendor)
@@ -1203,6 +1210,12 @@ add_executable(ignis_kernel_flash_next_score_bench bench_flash_next_score.cu)
 target_include_directories(ignis_kernel_flash_next_score_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_score_bench PRIVATE ignis_kernel ignis_vendor)
+# The indexer's prompt stage on both score routes over cold reads of 16K, 64K and ~254K tokens
+# (GitHub #931): a tool, NOT a CTest.
+add_executable(ignis_kernel_flash_next_indexer_prompt_bench bench_flash_next_indexer_prompt.cu)
+target_include_directories(ignis_kernel_flash_next_indexer_prompt_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_indexer_prompt_bench PRIVATE ignis_kernel ignis_vendor)
 # The GDN and the QSA attention layer at one model's geometry, timed, with a digest of their bits
 # (GitHub #799): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_layers_bench bench_flash_next_layers.cu)

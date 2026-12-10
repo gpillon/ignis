@@ -21,7 +21,9 @@
 // the lanes' state late, and a reader launched as the chain's programmatic dependent; and its
 // refusal of an `x` off 16 bytes. At Qwen4-35B-A3B's dimensions (GitHub #881), the five projections in
 // the six-bit form against FP8 projections holding its rounded codes, bit for bit, through the
-// chain's six-bit twins, the form's GEMV and its codes staged for the FP8 route.
+// chain's six-bit twins, the form's GEMV and its codes staged for the FP8 route. And (GitHub #933)
+// a prompt chunk on ignis's own GDN prefill, in place and through the state image, against the
+// fp64 restatement and the vendored route, its oracle.
 //
 // Tolerance: the layer's output inherits the vendored recurrence's own criterion (relative L2
 // 4.1e-3, gross 5.5e-3 of the largest reference; vendor/tests/ops/test_gated_delta_net.cpp),
@@ -34,6 +36,7 @@
 #include "flash_next/fusion.h"
 #include "flash_next/gdn.h"
 #include "flash_next/gdn_decode.h"
+#include "flash_next/heads.h"
 
 #include "flash_next_s2_test_common.h"
 #include "flash_next_test_geometry.h"
@@ -426,6 +429,97 @@ int main() {
     const auto *rb = reinterpret_cast<const uint8_t *>(&rec[static_cast<std::size_t>(s) * VH * D * D]);
     for (std::size_t i = 0; i < static_cast<std::size_t>(VH) * D * D * 4; ++i) same = same && rb[i] == 0x3C;
     check(same, "slot " + std::to_string(s) + " (no lane's) is untouched");
+  }
+
+  // GitHub #933: a prompt chunk on ignis's own GDN prefill (kernel/src/gdn_prefill.h, Batch::
+  // gdn_prefill_ours), Qwen4-35B-A3B's route by default and Flash-Next's under IGNIS_GDN_PREFILL=ours,
+  // held to the vendored route, its oracle. A lane in a fresh slot prefills 40, 130 and 70 tokens
+  // (under gdn_prefill::kMinTokens, then four and two of the recurrence's 32-token chunks with
+  // ragged tails, the state carried) three ways: the vendored route; ours with the lane's slot named
+  // (Batch::prompt_slot: its state read and written in place); ours without (through the state
+  // image). Each call's output against the fp64 restatement within the bound above, and the lane's
+  // final state; the 40-token call, which ours does not take, bit for bit the vendored route's; ours'
+  // two ways bit for bit; every other slot untouched; each call's scratch peak within
+  // fn_gdn_layer_scratch_bytes.
+  {
+    check(fn::gdn_prefill_ours_by_default(g) == (VH == fn::kQwen4Heads.gdn_value_heads),
+          std::string(test_geometry::kModel) + (VH == fn::kQwen4Heads.gdn_value_heads ? " takes" : " does not take") +
+              " ignis's own GDN prefill by default");
+    constexpr int kSlot = 6;
+    constexpr int kCalls[3] = {40, 130, 70};
+    constexpr int kWidest = 130;
+    ninfer::DeviceArena wide(fn::fn_gdn_layer_scratch_bytes(g, kWidest));
+    DeviceBytes x_wide(static_cast<std::size_t>(kWidest) * H * 2), y_wide(static_cast<std::size_t>(kWidest) * H * 2);
+    Lane ref_lane;
+    std::vector<uint16_t> xs[3];
+    std::vector<std::vector<double>> refs[3];
+    for (int c = 0, at = 0; c < 3; at += kCalls[c], ++c) {
+      for (int t = 0; t < kCalls[c]; ++t) {
+        const std::vector<uint16_t> xt = token_input(9, at + t);
+        xs[c].insert(xs[c].end(), xt.begin(), xt.end());
+        refs[c].push_back(reference_token(w, ref_lane, as_double(xt.data(), xt.size())));
+      }
+    }
+    const std::size_t conv_slot = static_cast<std::size_t>(3) * C, rec_slot = static_cast<std::size_t>(VH) * D * D;
+    const std::vector<uint16_t> conv_before = download<uint16_t>(dev.conv.p, kSlots * conv_slot);
+    const std::vector<float> rec_before = download<float>(dev.recurrent.p, kSlots * rec_slot);
+    struct Way {
+      const char *name;
+      bool ours;
+      bool in_place;
+    };
+    const Way ways[3] = {{"vendored", false, false}, {"ours, the slot in place", true, true},
+                         {"ours, through the state image", true, false}};
+    std::vector<uint16_t> y_of[3][3], conv_of[3];
+    std::vector<float> rec_of[3];
+    upload(d_slots, std::vector<int32_t>{kSlot});
+    for (int wi = 0; wi < 3; ++wi) {
+      MOE_CUDA(cudaMemset(static_cast<char *>(dev.conv.p) + kSlot * conv_slot * 2, 0, conv_slot * 2));
+      MOE_CUDA(cudaMemset(static_cast<char *>(dev.recurrent.p) + kSlot * rec_slot * 4, 0, rec_slot * 4));
+      for (int c = 0; c < 3; ++c) {
+        upload(x_wide, xs[c]);
+        MOE_CUDA(cudaDeviceSynchronize());
+        fn::Batch batch;
+        batch.lanes = 1;
+        batch.tokens = kCalls[c];
+        batch.slots = d_slots.as<int32_t>();
+        batch.gdn_prefill_ours = ways[wi].ours;
+        batch.prompt_slot = ways[wi].in_place ? kSlot : -1;
+        wide.reset_peak();
+        FN_RC(fn::gdn::run(g, dev.state(), wv, batch, x_wide.p, y_wide.p, wide, stream));
+        MOE_CUDA(cudaStreamSynchronize(stream));
+        const std::string name = std::string("#933 ") + ways[wi].name + ", " + std::to_string(kCalls[c]) + " tokens";
+        check(wide.peak_used() <= fn::fn_gdn_layer_scratch_bytes(g, kCalls[c]),
+              name + ": scratch peak " + std::to_string(wide.peak_used()) + " within fn_gdn_layer_scratch_bytes");
+        y_of[wi][c] = download<uint16_t>(y_wide.p, static_cast<std::size_t>(kCalls[c]) * H);
+        check_output(name, y_of[wi][c], refs[c]);
+      }
+      conv_of[wi] = download<uint16_t>(dev.conv.p, kSlots * conv_slot);
+      rec_of[wi] = download<float>(dev.recurrent.p, kSlots * rec_slot);
+      double num = 0.0, den = 0.0;
+      for (std::size_t i = 0; i < rec_slot; ++i) {
+        const double e = rec_of[wi][kSlot * rec_slot + i] - ref_lane.state[i];
+        num += e * e;
+        den += ref_lane.state[i] * ref_lane.state[i];
+      }
+      std::printf("  #933 %s: the lane's state relative L2 %.3e\n", ways[wi].name, std::sqrt(num / den));
+      check(std::sqrt(num / den) <= std::ldexp(1.0, -7),
+            std::string("#933 ") + ways[wi].name + ": the lane's state within relative L2 2^-7");
+      bool others = true;
+      for (int sl = 0; sl < kSlots; ++sl) {
+        if (sl == kSlot) continue;
+        others = others && std::equal(conv_of[wi].begin() + sl * conv_slot, conv_of[wi].begin() + (sl + 1) * conv_slot,
+                                      conv_before.begin() + sl * conv_slot) &&
+                 std::memcmp(rec_of[wi].data() + sl * rec_slot, rec_before.data() + sl * rec_slot, rec_slot * 4) == 0;
+      }
+      check(others, std::string("#933 ") + ways[wi].name + ": every other slot untouched");
+    }
+    check(y_of[1][0] == y_of[0][0] && y_of[2][0] == y_of[0][0],
+          "#933: a call under gdn_prefill::kMinTokens keeps the vendored route, bit for bit");
+    check(y_of[1][1] == y_of[2][1] && y_of[1][2] == y_of[2][2] && conv_of[1] == conv_of[2] &&
+              std::memcmp(rec_of[1].data(), rec_of[2].data(), rec_of[1].size() * 4) == 0,
+          "#933: ours with the slot in place is ours through the state image, bit for bit");
+    check(y_of[1][1] != y_of[0][1], "#933: ours is not the vendored route (the comparison has power)");
   }
 
   // fn_gdn_layer on a seq pool of three GDN layers, one sequence: bit-identical to gdn::run on

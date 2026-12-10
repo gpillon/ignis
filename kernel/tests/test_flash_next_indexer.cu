@@ -38,7 +38,17 @@
 //   one-shot run selected, and the pool's layer-1 section holds the stages' block keys;
 // - GitHub #306: the decode score's own kernel (16-byte key staging, a capped grid striding over
 //   the visible blocks) gives the unfused kernel's scores bit for bit (synthetic keys, up to
-//   75,001 blocks a row).
+//   75,001 blocks a row);
+// - GitHub #931: the prompt route (Batch::indexer_mma, the scores on BF16 tensor cores) on both
+//   sparse prefill calls: the recorded rows hold the module's scores within the bound of the
+//   route's accumulation (kMmaAcc) and its selection but at documented ties, the wave driver
+//   selects what the staged stages do, and every row holds the CUDA cores' route -- scores within
+//   both routes' bound, no column past a row's blocks written, the selections equal but at
+//   near-ties, whose count is printed (the routes' near-tie report). The same at length on
+//   synthetic keys (prompt_route_at_length): two lanes past 20,000 tokens on a page table whose
+//   unused entries fault, the scores the same bits under other cuts and grids, and a decode-shaped
+//   call kept on the CUDA cores' route under the flag. The sections above run the CUDA cores'
+//   route, the oracle.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
@@ -196,9 +206,17 @@ struct ElementCheck {
 // differences of the queries (dq) and the key (dk), |dq| |k| + |q| |dk| + |dq| |dk| over the four
 // heads (relu moves no score further than its argument), plus both sides' fp32 accumulation --
 // 128 exact BF16 products summed in any order, at most 127 u sum|q k| each, u = 2^-24 -- and the
-// relu sum and scale (5 u of the score), all divided by sqrt(128) like the score.
+// relu sum and scale (5 u of the score), all divided by sqrt(128) like the score. `ours_acc` is our
+// side's accumulation coefficient: 127 u summed in order, kMmaAcc on the tensor cores (GitHub #931).
+constexpr double kOrderAcc = 127.0 * 0x1p-24;
+// GitHub #931: one m16n8k16 instruction adds its 16 exact BF16 products and its accumulator input
+// in the tensor core's own order, each addend losing at most 2^-23 of the step's largest (truncation
+// to fp32's 24 bits; bench_mma_peak's accumulation probes measure what a card keeps), and rounds its
+// result once: a step adds at most 17 * 2^-23 + 2^-24 = 35 u of the absolute sums it holds, and the
+// 128 dimensions are 8 steps, so at most 8 * 35 u = 280 u sum|q k|.
+constexpr double kMmaAcc = 280.0 * 0x1p-24;
 double score_bound(const uint16_t *q_ours, const uint16_t *q_mod, const uint16_t *k_ours, const uint16_t *k_mod,
-                   double score) {
+                   double score, double ours_acc = kOrderAcc) {
   double first = 0.0, terms = 0.0;
   for (int h = 0; h < kHeads; ++h) {
     for (int dd = 0; dd < kHd; ++dd) {
@@ -209,7 +227,7 @@ double score_bound(const uint16_t *q_ours, const uint16_t *q_mod, const uint16_t
       terms += std::fabs(qm * km);
     }
   }
-  return (first + 2.0 * 127.0 * 0x1p-24 * terms) / std::sqrt(static_cast<double>(kHd)) + 5.0 * 0x1p-24 * std::fabs(score);
+  return (first + (kOrderAcc + ours_acc) * terms) / std::sqrt(static_cast<double>(kHd)) + 5.0 * 0x1p-24 * std::fabs(score);
 }
 
 // The documented rule on a score row: the k largest, ties by lowest block index; ascending.
@@ -337,7 +355,8 @@ std::vector<uint16_t> slot_block_keys(const Device &d, int slot, int blocks) {
 // module's block keys of fixture lane `lane`.
 void check_rows(const Device &d, const std::vector<Row> &recorded, const std::vector<int> &fixture_lanes,
                 const std::vector<int32_t> &slots, const std::vector<int32_t> &positions, int tokens,
-                const std::vector<uint16_t> (&module_keys)[2], const std::string &what, Stats *st) {
+                const std::vector<uint16_t> (&module_keys)[2], const std::string &what, Stats *st,
+                double ours_acc = kOrderAcc) {
   for (std::size_t l = 0; l < positions.size(); ++l) {
     std::vector<uint16_t> keys;  // this lane's block keys, read once
     for (const Row &rec : recorded) {
@@ -366,7 +385,7 @@ void check_rows(const Device &d, const std::vector<Row> &recorded, const std::ve
       bool scores_ok = true;
       for (int b = 0; b < blocks; ++b) {
         bound[b] = score_bound(q.data(), rec.q.data(), &keys[static_cast<std::size_t>(b) * kHd],
-                               &mk[static_cast<std::size_t>(b) * kHd], rec.scores[b]);
+                               &mk[static_cast<std::size_t>(b) * kHd], rec.scores[b], ours_acc);
         const double dev = std::fabs(static_cast<double>(s[b]) - rec.scores[b]);
         st->worst_score = std::max(st->worst_score, dev / bound[b]);
         scores_ok = scores_ok && dev <= bound[b];
@@ -405,6 +424,306 @@ void check_rows(const Device &d, const std::vector<Row> &recorded, const std::ve
       }
       check(at_ties, tag + ": a selected block differs from the module's away from a score tie");
     }
+  }
+}
+
+
+// GitHub #931: what one (row, block) score may differ by between the two routes: both sides'
+// accumulation (kOrderAcc + kMmaAcc) of sum_h sum|q_h k|, at most sum_h |q_h| |k| (Cauchy-Schwarz),
+// divided by sqrt(128) like the score, plus both sides' relu sum and scale (8 u of the score).
+double route_bound(const double (&qn)[kHeads], double kn, double score) {
+  double terms = 0.0;
+  for (int h = 0; h < kHeads; ++h) terms += qn[h] * kn;
+  return (kOrderAcc + kMmaAcc) * terms / std::sqrt(static_cast<double>(kHd)) + 8.0 * 0x1p-24 * std::fabs(score);
+}
+
+double norm128(const uint16_t *v) {
+  double ss = 0.0;
+  for (int i = 0; i < kHd; ++i) {
+    const double x = bf16_to_f32(v[i]);
+    ss += x * x;
+  }
+  return std::sqrt(ss);
+}
+
+float as_float(uint32_t bits) {
+  float f = 0.0F;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+// The k-th block of a score row under the tie rule: the k largest, the lowest index first among equal ones.
+int32_t kth_block(const std::vector<float> &s, int k) {
+  std::vector<int32_t> order(s.size());
+  for (std::size_t i = 0; i < s.size(); ++i) order[i] = static_cast<int32_t>(i);
+  const auto key = [&](int32_t b) { return s[b] > 0.0F ? s[b] : 0.0F; };
+  std::nth_element(order.begin(), order.begin() + (k - 1), order.end(),
+                   [&](int32_t a, int32_t b) { return key(a) > key(b) || (key(a) == key(b) && a < b); });
+  return order[k - 1];
+}
+
+// What the two routes' comparisons add up to.
+struct RouteStats {
+  int rows = 0, rows_changed = 0, blocks_changed = 0;
+  double worst = 0.0;  // the largest |difference| / its route_bound
+};
+
+// One call's rows under both routes (GitHub #931): scores [rows][stride] as bits, 0xFFFFFFFF where
+// unwritten; token lists [rows][kWidth]; the rows' queries [rows][4][128], positions and lanes;
+// kn[lane][block] the lane's block keys' norms. Every score within route_bound of the other
+// route's; every column of [blocks, cols) left alone by both; and every block one route selects and
+// the other does not within its bound of the CUDA cores' k-th score -- plus the widest bound among
+// the row's changed blocks and the k-th, standing for the block it displaced.
+void compare_routes(const std::vector<uint32_t> &fma, const std::vector<uint32_t> &mma, int32_t stride, int32_t cols,
+                    const std::vector<int32_t> &tok_fma, const std::vector<int32_t> &tok_mma,
+                    const std::vector<uint16_t> &q, const std::vector<int32_t> &position, const std::vector<int> &lane,
+                    const std::vector<std::vector<double>> &kn, const std::string &what, RouteStats *st) {
+  bool within = true, untouched = true, at_ties = true;
+  std::vector<double> bound;
+  std::vector<float> sf;
+  for (std::size_t row = 0; row < position.size(); ++row) {
+    ++st->rows;
+    const int blocks = (position[row] + 1) / 4;
+    const uint32_t *f = &fma[row * stride];
+    const uint32_t *m = &mma[row * stride];
+    double qn[kHeads];
+    for (int h = 0; h < kHeads; ++h) qn[h] = norm128(&q[(row * kHeads + h) * kHd]);
+    bound.assign(blocks, 0.0);
+    sf.assign(blocks, 0.0F);
+    for (int b = 0; b < blocks; ++b) {
+      sf[b] = as_float(f[b]);
+      const double sm = as_float(m[b]);
+      bound[b] = route_bound(qn, kn[lane[row]][b], std::max(std::fabs(static_cast<double>(sf[b])), std::fabs(sm)));
+      const double dev = std::fabs(sf[b] - sm);
+      st->worst = std::max(st->worst, dev / bound[b]);
+      within = within && dev <= bound[b];
+    }
+    for (int c = blocks; c < cols; ++c) untouched = untouched && f[c] == 0xFFFFFFFFU && m[c] == 0xFFFFFFFFU;
+    if (blocks <= kBlockTopk) continue;
+    std::set<int32_t> ours_fma, ours_mma;
+    for (int i = 0; i < kBlockTopk; ++i) {
+      ours_fma.insert(tok_fma[row * kWidth + 4 * i] / 4);
+      ours_mma.insert(tok_mma[row * kWidth + 4 * i] / 4);
+    }
+    if (ours_fma == ours_mma) continue;
+    std::vector<int32_t> changed;
+    for (int32_t b : ours_fma) {
+      if (ours_mma.count(b) == 0) changed.push_back(b);
+    }
+    for (int32_t b : ours_mma) {
+      if (ours_fma.count(b) == 0) changed.push_back(b);
+    }
+    const int32_t kth = kth_block(sf, kBlockTopk);
+    double widest = bound[kth];
+    for (int32_t b : changed) widest = std::max(widest, bound[b]);
+    for (int32_t b : changed) at_ties = at_ties && std::fabs(static_cast<double>(sf[b]) - sf[kth]) <= bound[b] + widest;
+    ++st->rows_changed;
+    st->blocks_changed += static_cast<int>(changed.size());
+  }
+  check(within, what + ": a prompt-route score differs from the CUDA cores' past its derived bound");
+  check(untouched, what + ": a column past a row's blocks was written");
+  check(at_ties, what + ": a block the two routes select differently is not at a near-tie");
+}
+
+// GitHub #931: the sparse prompt call run_call just ran, scored again by both routes on its state
+// (its slots, positions and projection still on the device): the wave driver selects what the
+// staged stages do on the prompt route too; the recorded rows hold the module's scores within the
+// prompt route's bound and its selection but at documented ties (`st`, kMmaAcc); every row holds
+// the CUDA cores' route (compare_routes, `routes`).
+void route_arm(Device &d, const fn::Geometry &g, const ix::Rope &rope, ninfer::DeviceArena &arena,
+               const std::vector<Row> &recorded, int fixture_lane, int32_t slot, int32_t position, int tokens,
+               const std::vector<uint16_t> (&module_keys)[2], const std::string &what, Stats *st, RouteStats *routes) {
+  fn::Batch b;
+  b.lanes = 1;
+  b.tokens = tokens;
+  b.slots = d.slots.as<int32_t>();
+  b.positions = d.positions.as<int32_t>();
+  b.max_visible = position + tokens;
+  const int rows = b.rows();
+  const int max_blocks = b.max_visible / 4;
+  const ix::Paged paged = paged_of(d);
+  std::vector<uint32_t> scores[2];
+  std::vector<int32_t> lists[2];
+  for (int route = 0; route < 2; ++route) {
+    b.indexer_mma = route == 1;
+    if (b.indexer_mma) {
+      fn::Selection sel_b{d.tok_b.as<int32_t>(), d.cnt_b.as<int32_t>()};
+      IX_OK(ix::select(g, paged, rope, d.q_norm.p, b, d.qk.p, sel_b, arena, d.stream));
+    }
+    MOE_CUDA(cudaMemsetAsync(d.scores.p, 0xFF, d.scores.bytes, d.stream));
+    IX_OK(ix::prepare_queries(g, rope, d.q_norm.p, b, 0, rows, d.qk.p, d.q.as<__nv_bfloat16>(), d.stream));
+    IX_OK(ix::score(g, paged, b, 0, rows, d.q.as<__nv_bfloat16>(), max_blocks, d.scores.as<float>(), d.score_stride,
+                    d.stream));
+    IX_OK(ix::select_blocks(g, b, 0, rows, d.scores.as<float>(), d.score_stride, d.tok_a.as<int32_t>(),
+                            d.cnt_a.as<int32_t>(), d.stream));
+    MOE_CUDA(cudaStreamSynchronize(d.stream));
+    scores[route] = download<uint32_t>(d.scores.p, static_cast<std::size_t>(rows) * d.score_stride);
+    lists[route] = download<int32_t>(d.tok_a.p, static_cast<std::size_t>(rows) * kWidth);
+  }
+  check(download<int32_t>(d.tok_b.p, static_cast<std::size_t>(rows) * kWidth) == lists[1] &&
+            download<int32_t>(d.cnt_b.p, rows) == download<int32_t>(d.cnt_a.p, rows),
+        what + ": on the prompt route the wave driver's selection differs from the staged one");
+  check_rows(d, recorded, {fixture_lane}, {slot}, {position}, tokens, module_keys, what + " (prompt route)", st, kMmaAcc);
+  const auto keys = slot_block_keys(d, slot, max_blocks);
+  std::vector<std::vector<double>> kn(1, std::vector<double>(max_blocks));
+  for (int bk = 0; bk < max_blocks; ++bk) kn[0][bk] = norm128(&keys[static_cast<std::size_t>(bk) * kHd]);
+  std::vector<int32_t> positions(rows);
+  for (int t = 0; t < rows; ++t) positions[t] = position + t;
+  compare_routes(scores[0], scores[1], d.score_stride, d.score_stride, lists[0], lists[1],
+                 download<uint16_t>(d.q.p, static_cast<std::size_t>(rows) * kHeads * kHd), positions,
+                 std::vector<int>(rows, 0), kn, what + " (prompt route against the CUDA cores')", routes);
+}
+
+// GitHub #931: the prompt route at length, on synthetic keys and queries (hash_uniform, as #306's
+// section): two lanes of 1,111 rows, lane 0 at positions 38,001.. (9,778 blocks at its last row) and
+// lane 1 at 20,503.., scored a lane per call as select does, on a permuted page table whose entries
+// past each lane's pages name no page (a read there faults):
+// - every score within route_bound of the CUDA cores' route, columns past a row's blocks (to an odd
+//   stride) left alone by both; selections equal but at near-ties (compare_routes, `routes`);
+// - the scores do not depend on the cut: lane 0's rows scored in calls of 77 and 1,034 rows on a
+//   grid bounded by twice the blocks, its last 500 rows as a chunk of their own, and its last row
+//   as a one-token chunk, give the same bits;
+// - a decode-shaped call (two lanes of one token) keeps the CUDA cores' route under the flag.
+void prompt_route_at_length(const fn::Geometry &g, cudaStream_t stream, RouteStats *routes) {
+  constexpr int kLanes = 2;
+  constexpr int kTokens = 1111;
+  constexpr int kRows = kLanes * kTokens;
+  const std::vector<int32_t> first = {38001, 20503};
+  constexpr int32_t kVisible = 38001 + kTokens;
+  constexpr int32_t kMaxBlocks = kVisible / 4;
+  constexpr int32_t kStride = kMaxBlocks + 5;
+  constexpr int32_t kWide = 2 * kMaxBlocks + 13;
+  constexpr int kLogical = 640;
+  constexpr int32_t kNoPage = 0x3FFFFFFF;
+  constexpr int kQ = kHeads * kHd;
+  int need[kLanes] = {}, physical = 0;
+  for (int l = 0; l < kLanes; ++l) {
+    need[l] = ((first[l] + kTokens) / 4 + ix::kBlocksPerPage - 1) / ix::kBlocksPerPage;
+    physical += need[l];
+  }
+  std::vector<int32_t> table(static_cast<std::size_t>(kLanes) * kLogical, kNoPage);
+  for (int l = 0, next = 0; l < kLanes; ++l) {
+    for (int p = 0; p < need[l]; ++p, ++next) table[l * kLogical + p] = static_cast<int32_t>((static_cast<int64_t>(next) * 7919) % physical);
+  }
+  std::vector<uint16_t> keys(static_cast<std::size_t>(physical) * ix::kBlocksPerPage * kHd);
+  for (std::size_t i = 0; i < keys.size(); ++i) keys[i] = f32_to_bf16(hash_uniform(0x931A, i, 1.0F));
+  std::vector<uint16_t> q(static_cast<std::size_t>(kRows) * kQ);
+  for (std::size_t i = 0; i < q.size(); ++i) q[i] = f32_to_bf16(hash_uniform(0x931B, i, 1.0F));
+  DeviceBytes d_table(table.size() * 4), d_keys(keys.size() * 2), d_q(q.size() * 2);
+  DeviceBytes d_slots(kLanes * 4), d_pos(kLanes * 4), d_one(kLanes * 4);
+  DeviceBytes d_scores(static_cast<std::size_t>(kRows) * kStride * 4), d_wide(static_cast<std::size_t>(kTokens) * kWide * 4);
+  DeviceBytes d_tok(static_cast<std::size_t>(kRows) * kWidth * 4), d_cnt(kRows * 4);
+  upload(d_table, table);
+  upload(d_keys, keys);
+  upload(d_q, q);
+  upload(d_slots, std::vector<int32_t>{0, 1});
+  upload(d_pos, first);
+  ix::Paged paged;
+  paged.block_tables = d_table.as<int32_t>();
+  paged.logical_pages = kLogical;
+  paged.block_keys = d_keys.as<__nv_bfloat16>();
+  const auto *dq = d_q.as<__nv_bfloat16>();
+  fn::Batch b;
+  b.lanes = kLanes;
+  b.tokens = kTokens;
+  b.slots = d_slots.as<int32_t>();
+  b.positions = d_pos.as<int32_t>();
+  b.max_visible = kVisible;
+
+  std::vector<uint32_t> scores[2];
+  std::vector<int32_t> lists[2];
+  for (int route = 0; route < 2; ++route) {
+    b.indexer_mma = route == 1;
+    MOE_CUDA(cudaMemsetAsync(d_scores.p, 0xFF, d_scores.bytes, stream));
+    for (int l = 0; l < kLanes; ++l) {
+      float *out = d_scores.as<float>() + static_cast<std::size_t>(l) * kTokens * kStride;
+      IX_OK(ix::score(g, paged, b, l * kTokens, kTokens, dq + static_cast<std::size_t>(l) * kTokens * kQ, kMaxBlocks,
+                      out, kStride, stream));
+      IX_OK(ix::select_blocks(g, b, l * kTokens, kTokens, out, kStride, d_tok.as<int32_t>(), d_cnt.as<int32_t>(),
+                              stream));
+    }
+    MOE_CUDA(cudaStreamSynchronize(stream));
+    scores[route] = download<uint32_t>(d_scores.p, static_cast<std::size_t>(kRows) * kStride);
+    lists[route] = download<int32_t>(d_tok.p, static_cast<std::size_t>(kRows) * kWidth);
+  }
+  std::vector<std::vector<double>> kn(kLanes);
+  std::vector<int32_t> positions(kRows);
+  std::vector<int> lane(kRows);
+  for (int l = 0; l < kLanes; ++l) {
+    const int blocks = (first[l] + kTokens) / 4;
+    kn[l].resize(blocks);
+    for (int bk = 0; bk < blocks; ++bk) {
+      const int page = table[l * kLogical + bk / ix::kBlocksPerPage];
+      kn[l][bk] = norm128(&keys[(static_cast<std::size_t>(page) * ix::kBlocksPerPage + bk % ix::kBlocksPerPage) * kHd]);
+    }
+    for (int t = 0; t < kTokens; ++t) {
+      positions[l * kTokens + t] = first[l] + t;
+      lane[l * kTokens + t] = l;
+    }
+  }
+  compare_routes(scores[0], scores[1], kStride, kStride, lists[0], lists[1], q, positions, lane, kn,
+                 "at length", routes);
+
+  // The cut: lane 0's rows on the prompt route, scored other ways, against scores[1] bit for bit.
+  const auto same_rows = [&](const std::vector<uint32_t> &got, int32_t stride, int first_row, int rows) {
+    bool same = true;
+    for (int r = 0; r < rows && same; ++r) {
+      const int blocks = (first[0] + first_row + r + 1) / 4;
+      same = std::equal(got.begin() + static_cast<std::size_t>(r) * stride,
+                        got.begin() + static_cast<std::size_t>(r) * stride + blocks,
+                        scores[1].begin() + static_cast<std::size_t>(first_row + r) * kStride);
+    }
+    return same;
+  };
+  fn::Batch wide = b;  // a bound of twice the visible tokens: another grid
+  wide.max_visible = 2 * kVisible;
+  wide.indexer_mma = true;
+  IX_OK(ix::score(g, paged, wide, 0, 77, dq, kWide, d_wide.as<float>(), kWide, stream));
+  IX_OK(ix::score(g, paged, wide, 77, kTokens - 77, dq + 77 * kQ, kWide, d_wide.as<float>() + 77 * kWide, kWide,
+                  stream));
+  MOE_CUDA(cudaStreamSynchronize(stream));
+  check(same_rows(download<uint32_t>(d_wide.p, static_cast<std::size_t>(kTokens) * kWide), kWide, 0, kTokens),
+        "at length: lane 0's scores in calls of 77 and 1,034 rows on a wider grid differ from one call's");
+  for (const int tail : {500, 1}) {
+    fn::Batch c;
+    c.lanes = 1;
+    c.tokens = tail;
+    c.slots = d_slots.as<int32_t>();
+    c.positions = d_one.as<int32_t>();
+    c.max_visible = kVisible;
+    c.indexer_mma = true;
+    upload(d_one, std::vector<int32_t>{kVisible - tail});
+    IX_OK(ix::score(g, paged, c, 0, tail, dq + static_cast<std::size_t>(kTokens - tail) * kQ, kMaxBlocks,
+                    d_wide.as<float>(), kStride, stream));
+    MOE_CUDA(cudaStreamSynchronize(stream));
+    check(same_rows(download<uint32_t>(d_wide.p, static_cast<std::size_t>(tail) * kStride), kStride, kTokens - tail, tail),
+          "at length: lane 0's last " + std::to_string(tail) + " row(s) as a chunk of their own score differently");
+  }
+  // A decode-shaped call keeps the CUDA cores' route under the flag.
+  {
+    std::vector<uint16_t> last(2 * kQ);
+    std::copy(q.begin() + static_cast<std::size_t>(kTokens - 1) * kQ, q.begin() + static_cast<std::size_t>(kTokens) * kQ,
+              last.begin());
+    std::copy(q.begin() + static_cast<std::size_t>(kRows - 1) * kQ, q.end(), last.begin() + kQ);
+    DeviceBytes d_last(last.size() * 2);
+    upload(d_last, last);
+    upload(d_one, std::vector<int32_t>{first[0] + kTokens - 1, first[1] + kTokens - 1});
+    fn::Batch decode;
+    decode.lanes = kLanes;
+    decode.tokens = 1;
+    decode.slots = d_slots.as<int32_t>();
+    decode.positions = d_one.as<int32_t>();
+    decode.max_visible = kVisible;
+    std::vector<uint32_t> got[2];
+    for (int flag = 0; flag < 2; ++flag) {
+      decode.indexer_mma = flag == 1;
+      MOE_CUDA(cudaMemsetAsync(d_wide.p, 0xFF, static_cast<std::size_t>(kLanes) * kStride * 4, stream));
+      IX_OK(ix::score(g, paged, decode, 0, kLanes, d_last.as<__nv_bfloat16>(), kMaxBlocks, d_wide.as<float>(), kStride,
+                      stream));
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      got[flag] = download<uint32_t>(d_wide.p, static_cast<std::size_t>(kLanes) * kStride);
+    }
+    check(got[1] == got[0], "at length: a decode-shaped call under the flag leaves the CUDA cores' route");
   }
 }
 
@@ -492,6 +811,8 @@ int main() {
   }
 
   Stats st;
+  Stats st_mma;            // GitHub #931: the recorded rows on the prompt route
+  RouteStats fixture_routes;  // and every row of those calls against the CUDA cores' route
   auto load_rows = [&](const std::vector<uint16_t> &x, int first, int n) {
     MOE_CUDA(cudaMemcpyAsync(d.xin.p, &x[static_cast<std::size_t>(first) * kHidden],
                              static_cast<std::size_t>(n) * kHidden * 2, cudaMemcpyHostToDevice, d.stream));
@@ -506,6 +827,7 @@ int main() {
     const CallResult res = run_call(d, g, rope, arena, {0}, {c[0]}, n, c[1], what);
     check(res.dense == (c[1] <= 2051), what + ": Selection::dense is wrong");
     if (!res.dense) check_rows(d, recorded, {0}, {0}, {c[0]}, n, module_keys, what, &st);
+    if (!res.dense) route_arm(d, g, rope, arena, recorded, 0, 0, c[0], n, module_keys, what, &st_mma, &fixture_routes);
   }
   // Lane 1, slot 1: one prefill call.
   {
@@ -513,6 +835,7 @@ int main() {
     const CallResult res = run_call(d, g, rope, arena, {1}, {0}, 4096, 4096, "lane 1 prefill");
     check(!res.dense, "lane 1 prefill: a 4096-token call is not dense");
     check_rows(d, recorded, {1}, {1}, {0}, 4096, module_keys, "lane 1 prefill", &st);
+    route_arm(d, g, rope, arena, recorded, 1, 1, 0, 4096, module_keys, "lane 1 prefill", &st_mma, &fixture_routes);
   }
   // Decode 4096..4099, both lanes in one call; the graph bound 8192 stands for max_visible.
   std::vector<int32_t> decode_lists[3];
@@ -801,6 +1124,27 @@ int main() {
           "score over the visible blocks: grids of 2,048 and 1,024 CTAs a row, two kernels (got " +
               std::to_string(grid[0]) + ", " + std::to_string(grid[1]) + ")");
   }
+
+  // GitHub #931: the prompt route on the tensor cores -- against the module on the prefill calls'
+  // recorded rows, against the CUDA cores' route on every row of those calls and at length -- and
+  // the near-tie report: the blocks the two routes select differently.
+  RouteStats length_routes;
+  prompt_route_at_length(g, d.stream, &length_routes);
+  int prompt_rows = 0;
+  for (const Row &rec : recorded) prompt_rows += rec.position < 4096 && (rec.lane == 1 || rec.position >= 2051);
+  std::printf("  prompt route: %d recorded rows checked; scores within %.2f of their derived bounds; %d block(s) differ "
+              "from the module, all at documented ties\n",
+              st_mma.rows_checked, st_mma.worst_score, st_mma.documented_ties);
+  for (const auto &[name, rs] : {std::make_pair("fixture prefill calls", &fixture_routes),
+                                 std::make_pair("at length (two lanes past 20,000 tokens)", &length_routes)}) {
+    std::printf("  prompt route against the CUDA cores', %s: %d rows, scores within %.3f of their bounds; %d block(s) "
+                "in %d row(s) selected differently, all at near-ties\n",
+                name, rs->rows, rs->worst, rs->blocks_changed, rs->rows_changed);
+  }
+  check(st_mma.rows_checked == prompt_rows && prompt_rows > 0,
+        "prompt route: not every recorded row of the prefill calls was checked: " + std::to_string(st_mma.rows_checked));
+  check(fixture_routes.rows == 2045 + 4096 && length_routes.rows == 2222,
+        "prompt route: not every row was compared with the CUDA cores' route");
 
   std::printf("  %d recorded rows checked; scores within %.2f of their derived bounds; queries %zu / %zu bit-exact, "
               "%zu past the element bound; %d block(s) differ from the module, all at documented ties\n",

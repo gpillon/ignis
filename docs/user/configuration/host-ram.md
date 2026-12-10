@@ -165,7 +165,7 @@ on 12 and 16 GB cards every fixed part cost decode more expert traffic)
 Its cache's floor is 3.5 GiB, where it writes alone at about half the speed of
 a load with every expert on the card
 ([measured](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)):
-below it the start is refused, naming the bytes missing ([the KV pool](vram-and-kv-pool.md#the-kv-pool)).
+below it the start warns, and with `--vram-allow-expert-cache-below-floor false` is refused, naming the bytes missing ([the KV pool](vram-and-kv-pool.md#the-kv-pool)).
 Under `rtx-16gb` and `rtx-12gb`, held to each class's memory on the RTX 5090,
 the host plan pinned 27.0 GB with the n-gram table whole: the experts
 12.1 GB, the table 11.5 GB, the KV-RAM arena 2 GiB, eight host slots 0.6 GB

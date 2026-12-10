@@ -8,9 +8,12 @@
 // reads them, timed together so that the card's event clock (it steps about 2 us on the RTX 5090) is a small
 // part of the time and the host's launches none of it. Prints the call's
 // splits, the median and the mean of the middle 80% of a call's time, and the 10th and 90th percentiles.
-//   ignis_kernel_flash_next_sparse_bench [flash-next|qwen4-35b-a3b] [samples]
+// GitHub #932: `prompt` times a Qwen4-35B-A3B prompt call's attention instead (prompt_main, below).
+//   ignis_kernel_flash_next_sparse_bench [flash-next|qwen4-35b-a3b|prompt] [samples] [rows end share]
 
 #include "flash_next_sparse_test_common.h"
+
+#include "ninfer/ops/gqa_attention.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -18,6 +21,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -76,15 +81,179 @@ double middle_mean(std::vector<double> v) {
   return sum / static_cast<double>(hi - lo);
 }
 
+// GitHub #932: a Qwen4-35B-A3B prompt call's attention on hq-e8-2b (sparse::attend_prompt on PromptRows, the
+// rows its decode leaves, random), each form on the same call: a listed chunk of 2,048 rows ending at 8,192
+// and 65,536 tokens and of 4,096 and 8,192 rows (the solo widths) ending at 65,536, on the PerRow and the
+// Pairs form, each row's 512 blocks sharing `share` of them with its pair's other row (0: the repo's
+// selection shape, a hash a row; 256; 460; 512); and the first, dense chunk of 2,048 rows on the Dense and
+// the PerRow form. A sample is one call, after the call before it (no flush: the decode before a call
+// leaves what it wrote in L2). Prints each form's median and percentiles, and the K/V bytes it gathers.
+// `only` (rows, end, share), when given, runs that listed cell alone (a profiler's capture).
+int prompt_main(int samples, const std::vector<int> &only) {
+  constexpr int kRecent = static_cast<int>(ninfer::ops::kGqaHqRecentKeys);
+  fn::Geometry g = geometry();
+  g.q_heads = 16;
+  SP_OK(sp::check_geometry(g));
+  const int width = g.selection_width();
+  struct Case {
+    int rows, end;
+  };
+  constexpr Case kCases[] = {{2048, 8192}, {2048, 65536}, {4096, 65536}, {8192, 65536}};
+  constexpr int kShares[] = {0, 256, 460, 512};
+  int max_rows = 0;
+  std::size_t max_scratch = 0;
+  for (const Case &c : kCases) {
+    max_rows = std::max(max_rows, c.rows);
+    max_scratch = std::max(max_scratch, sp::prompt_hq_bytes(g, c.rows, c.end));
+  }
+  DeviceBytes k(max_scratch), v(max_scratch), own_k(static_cast<std::size_t>(max_rows) * kKvHeads * kHd * 2),
+      own_v(own_k.bytes);
+  fill(k, 0x932A, 1.0F);
+  fill(v, 0x932B, 1.0F);
+  fill(own_k, 0x932C, 1.0F);
+  fill(own_v, 0x932D, 1.0F);
+  DeviceBytes q(static_cast<std::size_t>(max_rows) * g.q_heads * kHd * 2), out(q.bytes);
+  fill(q, 0x932E, 3.0F);
+  DeviceBytes tokens(static_cast<std::size_t>(max_rows) * width * 4), counts(static_cast<std::size_t>(max_rows) * 4),
+      first(4), slot(4);
+  upload(slot, std::vector<int32_t>{0});
+  cudaStream_t stream = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  cudaEvent_t start = nullptr, stop = nullptr;
+  MOE_CUDA(cudaEventCreate(&start));
+  MOE_CUDA(cudaEventCreate(&stop));
+  int sms = 0;
+  MOE_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  std::printf("qwen4-35b-a3b prompt attention on PromptRows: %d SMs, %d samples a cell\n", sms, samples);
+
+  // Times `samples` calls of `form` (after 3 untimed ones): median, p10, p90 in us.
+  const auto time_form = [&](sp::PromptForm form, const fn::Batch &b, const sp::PromptRows &pr,
+                             const fn::Selection &sel) {
+    std::vector<double> us;
+    for (int i = 0; i < samples + 3; ++i) {
+      MOE_CUDA(cudaEventRecord(start, stream));
+      SP_OK(sp::attend_prompt_form(form, g, pr, b, q.as<__nv_bfloat16>(), sel, out.as<__nv_bfloat16>(), stream));
+      MOE_CUDA(cudaEventRecord(stop, stream));
+      MOE_CUDA(cudaEventSynchronize(stop));
+      float ms = 0.0F;
+      MOE_CUDA(cudaEventElapsedTime(&ms, start, stop));
+      if (i >= 3) us.push_back(1000.0 * ms);
+    }
+    return std::vector<double>{percentile(us, 0.5), percentile(us, 0.1), percentile(us, 0.9)};
+  };
+  const auto batch_of = [&](int rows, int end) {
+    upload(first, std::vector<int32_t>{end - rows});
+    fn::Batch b;
+    b.lanes = 1;
+    b.tokens = rows;
+    b.slots = slot.as<int32_t>();
+    b.positions = first.as<int32_t>();
+    b.max_visible = end;
+    return b;
+  };
+  const auto rows_of = [&](int rows, int end) {
+    sp::PromptRows pr;
+    pr.k = k.as<__nv_bfloat16>();
+    pr.v = v.as<__nv_bfloat16>();
+    pr.own_k = own_k.as<__nv_bfloat16>();
+    pr.own_v = own_v.as<__nv_bfloat16>();
+    pr.positions = first.as<int32_t>();
+    pr.window_row = std::max(end - kRecent, 0);
+    return pr;
+  };
+  // A K/V row of one KV head and role: 512 bytes; both heads, both roles.
+  const double row_bytes = 2.0 * kKvHeads * kHd * 2;
+
+  // The first chunk, dense: the Dense form against the PerRow form.
+  if (only.empty()) {
+    const fn::Batch b = batch_of(2048, 2048);
+    const sp::PromptRows pr = rows_of(2048, 2048);
+    fn::Selection dense;
+    dense.dense = true;
+    for (const sp::PromptForm form : {sp::PromptForm::Dense, sp::PromptForm::PerRow}) {
+      const std::vector<double> t = time_form(form, b, pr, dense);
+      std::printf("  dense   rows %5d end %6d  %-7s median %8.1f us  p10 %8.1f  p90 %8.1f\n", 2048, 2048,
+                  form == sp::PromptForm::Dense ? "Dense" : "PerRow", t[0], t[1], t[2]);
+    }
+  }
+  for (const Case &c : kCases) {
+    if (!only.empty() && (only[0] != c.rows || only[1] != c.end)) continue;
+    const fn::Batch b = batch_of(c.rows, c.end);
+    const sp::PromptRows pr = rows_of(c.rows, c.end);
+    const int first_pos = c.end - c.rows;
+    for (const int share : kShares) {
+      if (!only.empty() && only[2] != share) continue;
+      std::vector<int32_t> tok(static_cast<std::size_t>(c.rows) * width, -1), cnt(c.rows);
+      double listed = 0.0, merged = 0.0;
+      std::vector<int32_t> previous;
+      for (int r = 0; r < c.rows; ++r) {
+        const int x = first_pos + r, qa = x & ~1, blocks = (x + 1) / 4;
+        std::vector<int32_t> list;
+        if (share == 0) {
+          list = make_list(x, 1);
+        } else {
+          std::set<int> picked;
+          for (uint32_t i = 0; static_cast<int>(picked.size()) < share; ++i) {
+            picked.insert(static_cast<int>(hash_u32(kPick + 0x932, static_cast<uint64_t>(qa) * 65536 + i) % blocks));
+          }
+          for (uint32_t i = 0; picked.size() < 512; ++i) {
+            picked.insert(static_cast<int>(hash_u32(kPick + 0x933, static_cast<uint64_t>(x) * 65536 + i) % blocks));
+          }
+          for (const int bl : picked)
+            for (int t = 0; t < 4; ++t) list.push_back(4 * bl + t);
+          for (int t = blocks * 4; t <= x; ++t) list.push_back(t);
+        }
+        cnt[r] = static_cast<int32_t>(list.size());
+        std::copy(list.begin(), list.end(), tok.begin() + static_cast<std::size_t>(r) * width);
+        listed += static_cast<double>(list.size());
+        // The Pairs form's entries: a pair's union, plus the keys its rows read from different copies.
+        if ((x & 1) == 0 && r + 1 < c.rows) {
+          previous = list;
+        } else if ((x & 1) == 1 && r > 0) {
+          std::vector<int32_t> both;
+          std::set_union(previous.begin(), previous.end(), list.begin(), list.end(), std::back_inserter(both));
+          merged += static_cast<double>(both.size()) + 2.0;
+        } else {
+          merged += static_cast<double>(list.size());
+        }
+      }
+      upload(tokens, tok);
+      upload(counts, cnt);
+      const fn::Selection sel{tokens.as<int32_t>(), counts.as<int32_t>()};
+      for (const sp::PromptForm form : {sp::PromptForm::PerRow, sp::PromptForm::Pairs}) {
+        const std::vector<double> t = time_form(form, b, pr, sel);
+        const double bytes = (form == sp::PromptForm::PerRow ? listed : merged) * row_bytes;
+        std::printf("  listed  rows %5d end %6d  share %3d  %-7s median %8.1f us  p10 %8.1f  p90 %8.1f  "
+                    "gathers %6.2f GB  %5.2f TB/s\n",
+                    c.rows, c.end, share, form == sp::PromptForm::PerRow ? "PerRow" : "Pairs", t[0], t[1], t[2],
+                    bytes / 1e9, bytes / (t[0] * 1e-6) / 1e12);
+      }
+    }
+  }
+  MOE_CUDA(cudaEventDestroy(start));
+  MOE_CUDA(cudaEventDestroy(stop));
+  MOE_CUDA(cudaStreamDestroy(stream));
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   const std::string name = argc > 1 ? argv[1] : "qwen4-35b-a3b";
   const int samples = argc > 2 ? std::atoi(argv[2]) : 200;
+  if (name == "prompt") {
+    std::vector<int> only;
+    for (int i = 3; i < argc && i < 6; ++i) only.push_back(std::atoi(argv[i]));
+    if (!only.empty() && only.size() != 3) {
+      std::fprintf(stderr, "usage: %s prompt [samples] [rows end share]\n", argv[0]);
+      return 1;
+    }
+    return prompt_main(samples, only);
+  }
   const Model *model = nullptr;
   for (const Model &m : kModels) model = name == m.name ? &m : model;
   if (model == nullptr || samples <= 0) {
-    std::fprintf(stderr, "usage: %s [flash-next|qwen4-35b-a3b] [samples]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [flash-next|qwen4-35b-a3b|prompt] [samples]\n", argv[0]);
     return 1;
   }
   MOE_CUDA(cudaSetDevice(0));

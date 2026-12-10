@@ -274,13 +274,28 @@ extern "C" int32_t ignis_moe_workspace_init(const struct ignis_moe_workspace *wo
 extern "C" int32_t ignis_moe_router_logits(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
                                            const void *w_router, float *logits, void *stream) {
   const MoeSet *set = moe_set("ignis_moe_router_logits", geometry);
-  return set != nullptr ? set->router_logits("ignis_moe_router_logits", x, tokens, w_router, logits, stream) : -1;
+  return set != nullptr ? set->router_logits("ignis_moe_router_logits", x, tokens, w_router, logits, false, stream) : -1;
 }
 
 extern "C" int32_t ignis_moe_router(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
                                     const void *w_router, int32_t *ids, float *weights, float *logits, void *stream) {
   const MoeSet *set = moe_set("ignis_moe_router", geometry);
-  return set != nullptr ? set->router(x, tokens, w_router, ids, weights, logits, stream) : -1;
+  return set != nullptr ? set->router("ignis_moe_router", x, tokens, w_router, ids, weights, logits, false, stream) : -1;
+}
+
+extern "C" int32_t ignis_moe_router_logits_prefill(const struct ignis_moe_geometry *geometry, const void *x,
+                                                   uint32_t tokens, const void *w_router, float *logits, void *stream) {
+  const char *op = "ignis_moe_router_logits_prefill";
+  const MoeSet *set = moe_set(op, geometry);
+  return set != nullptr ? set->router_logits(op, x, tokens, w_router, logits, true, stream) : -1;
+}
+
+extern "C" int32_t ignis_moe_router_prefill(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
+                                            const void *w_router, int32_t *ids, float *weights, float *logits,
+                                            void *stream) {
+  const char *op = "ignis_moe_router_prefill";
+  const MoeSet *set = moe_set(op, geometry);
+  return set != nullptr ? set->router(op, x, tokens, w_router, ids, weights, logits, true, stream) : -1;
 }
 
 extern "C" int32_t ignis_moe_experts_decode(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,

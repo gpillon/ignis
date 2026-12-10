@@ -208,9 +208,10 @@ DRAFT_HEAD ?=
 # when every weight is on the device (the 27B), 524,288 tokens when experts
 # stream (Flash-Next on a 32 GB card).
 KV_POOL_BYTES ?=
-# 1 = start Flash-Next even when its expert cache gets less than the 12 GiB
-# floor (--vram-allow-expert-cache-below-floor), with a warning: below it decode
-# slows sharply. The 27B refuses it.
+# Flash-Next starts even when its expert cache gets less than the 12 GiB floor
+# (--vram-allow-expert-cache-below-floor, on by default from 0.12.0), with a
+# warning: below it writing slows roughly in proportion to the bytes the cache
+# lacks. 0 = refuse such a start; 1 names the default. The 27B ignores it.
 ALLOW_EXPERT_CACHE_BELOW_FLOOR ?=
 # Flash-Next's pinned hot set (--vram-pinned-expert-bytes, GitHub #329 item 12):
 # the calibration-hottest experts held in the expert cache outside its LRU, with
