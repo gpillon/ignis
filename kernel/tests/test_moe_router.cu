@@ -456,8 +456,8 @@ void switch_arm(const DeviceBytes &dx, const DeviceBytes &dw, int T) {
   check(rc != 0 && why.find("IGNIS_ROUTER_MMA") != std::string::npos, "IGNIS_ROUTER_MMA=2 fails the prepare, by name");
   set_switch("");
   MOE_RC(ignis_moe_prepare(&kGeometry));
-  // GitHub #926: the tensor cores' fp32 accumulator is full rate from compute capability 12.0
-  // (kernel/src/full_rate.h); below it the prepare leaves the prompt route on the chain.
+  // GitHub #926: the tensor cores' fp32 accumulator runs from compute capability 12.0, outside the
+  // full-rate rule (kernel/src/full_rate.h); below it the prepare leaves the prompt route on the chain.
   int device = 0, major = 0;
   MOE_CUDA(cudaGetDevice(&device));
   MOE_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));

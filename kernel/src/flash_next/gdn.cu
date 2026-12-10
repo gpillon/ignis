@@ -452,8 +452,8 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
       if (ours) {
         const ninfer::DeviceSpan ws =
             scratch.alloc_bytes(ignis::gdn_prefill::workspace_bytes(kQkHeads, kValueHeads, rows));
-        // The prepare's products on the tensor cores, this program's form, where the card runs their
-        // fp32 accumulator at full rate; on an RTX 30 or RTX 40 card the CUDA cores' form, the 27B's
+        // The prepare's products on the tensor cores, this program's form, where the full-rate rule
+        // leaves the card their fp32 accumulator; on an RTX 30 or RTX 40 card the CUDA cores' form, the 27B's
         // there (gdn_prefill.h Products; the full-rate rule, kernel/src/full_rate.h).
         ignis::gdn_prefill::chunked(q_t, k_t, v_t, g_t, beta_t, scale, state_image, state_image, out, ws.data,
                                     ws.bytes, stream, 0,

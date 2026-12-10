@@ -1053,8 +1053,8 @@ is not in its file. A kernel that predates the rule and stays as it is takes an
 its own: #488's, #642's, and #884's, Qwen4-35B-A3B's expert GEMMs, which #862
 left as they are when it opened the model to these cards. A form the rule refuses is fixed in the
 kernel, not excused in the list. A route that needs a refused form, such as the tensor cores' fp32
-accumulator, runs where the card's capability makes it full rate (`kernel/src/full_rate.h`, compute
-capability 12.0 and up; spec #926's prompt routes), keeps the route of before on 8.x, and compiles its
+accumulator, runs where the card's capability puts it outside the rule (`kernel/src/full_rate.h`, compute
+capability 12.0 and up, where that accumulator measured half rate too; spec #926's prompt routes), keeps the route of before on 8.x, and compiles its
 kernel's body for 12.0 and up alone, a trap in the 8.x code; where the list can name its file, the
 kernel takes a `cuda` line, so the check holds that guard. The selftest (`make cuda-build-check-selftest`)
 runs the whole rule on SASS text and needs no GPU or CUDA toolkit, and its passing dump follows the list, so a new line needs no selftest edit; to run the
