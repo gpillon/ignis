@@ -74,6 +74,12 @@ pub struct ResidencyDesc {
     /// The staging ring lent to the LRU between forwards; [`LendDesc::OFF`]
     /// lends nothing.
     pub lend: LendDesc,
+    /// GitHub #934 (ADR 0113): the solo read's block before the ring -- the
+    /// program's buffers at its prefill chunk, never lent, and the loan its
+    /// buffers at the solo width add, lent to the LRU with the ring (the lent
+    /// slots are cut from the loan's start). Both 0: the ring alone.
+    pub solo_narrow_bytes: u64,
+    pub solo_lent_bytes: u64,
 }
 
 /// 1:1 with `struct ignis_residency_lend_desc`: the policy model's [`Lend`] and
@@ -247,6 +253,13 @@ mod ffi {
         pub fn ignis_residency_lend(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_hand_back(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_take_ring(r: *mut RawResidency, stream: *mut c_void) -> i32;
+        pub fn ignis_residency_solo_block(
+            r: *const RawResidency,
+            base: *mut *mut c_void,
+            narrow_bytes: *mut u64,
+            wide_bytes: *mut u64,
+        ) -> i32;
+        pub fn ignis_residency_take_solo(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_read_lending(r: *mut RawResidency, out: *mut DeviceLending) -> i32;
         pub fn ignis_residency_set_mirror(r: *mut RawResidency, host: *mut c_void) -> i32;
         pub fn ignis_residency_last_report(
@@ -359,7 +372,8 @@ const _: () = {
     assert!(size_of::<RebalanceDesc>() == 56 && offset_of!(RebalanceDesc, extent_bytes) == 8);
     assert!(offset_of!(RebalanceDesc, max_slots) == 20);
     assert!(size_of::<LendDesc>() == 40 && offset_of!(LendDesc, extent_bytes) == 32);
-    assert!(size_of::<ResidencyDesc>() == 288 && offset_of!(ResidencyDesc, lend) == 248);
+    assert!(size_of::<ResidencyDesc>() == 304 && offset_of!(ResidencyDesc, lend) == 248);
+    assert!(offset_of!(ResidencyDesc, solo_narrow_bytes) == 288);
     assert!(offset_of!(ResidencyDesc, prefill_lookahead_width) == 112 && offset_of!(ResidencyDesc, top_k) == 116);
     assert!(offset_of!(ResidencyDesc, prefetch_budget_one_row_bytes) == 120);
     assert!(offset_of!(ResidencyDesc, prefetch_budget_per_row_bytes) == 128);
@@ -609,6 +623,22 @@ impl DeviceResidency {
     /// class pools' until a [`Self::hand_back`].
     pub fn take_ring(&self, stream: *mut c_void) -> Result<(), String> {
         check(unsafe { ffi::ignis_residency_take_ring(self.raw.as_ptr(), stream) })
+    }
+
+    /// GitHub #934: the solo read's block (the descriptor's
+    /// `solo_narrow_bytes`): its base, the bytes of the program's buffers at
+    /// its prefill chunk, and those with the loan. Refused with no block.
+    pub fn solo_block(&self) -> Result<(*mut c_void, u64, u64), String> {
+        let (mut base, mut narrow, mut wide) = (std::ptr::null_mut(), 0, 0);
+        check(unsafe { ffi::ignis_residency_solo_block(self.raw.as_ptr(), &mut base, &mut narrow, &mut wide) })?;
+        Ok((base, narrow, wide))
+    }
+
+    /// GitHub #934: take the solo read's loan as a span wider than the
+    /// chunk takes it before carving its buffers over it, as
+    /// [`Self::take_ring`]: refused while lent with the ring.
+    pub fn take_solo(&self, stream: *mut c_void) -> Result<(), String> {
+        check(unsafe { ffi::ignis_residency_take_solo(self.raw.as_ptr(), stream) })
     }
 
     /// What lending holds and did; waits for the device.

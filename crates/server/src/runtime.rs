@@ -1493,6 +1493,31 @@ pub fn log_flash_next_expert_lend(
     );
 }
 
+/// `ignis.runtime.solo_loan` (GitHub #934, ADR 0113): where an offloaded
+/// expert model's solo read takes the scratch its solo width adds -- on (`on`)
+/// the bytes lent to the expert cache with the staging ring between solo
+/// reads, all of them from the cache's LRU slots and none from the KV pool's
+/// free pages, and the program's buffers at the chunk; off, the scratch at
+/// the solo width the plan reserves for the whole load, as before (a solo
+/// width no wider than the chunk, a load that does not lend or holds every
+/// expert, or `IGNIS_SOLO_LOAN=0`).
+/// `loan` is the program's buffers at the chunk and the loan, in bytes.
+pub fn log_flash_next_solo_loan(prefill_chunk: u32, solo_width: u32, loan: Option<(u64, u64)>) {
+    let (narrow_bytes, lent_bytes) = loan.unwrap_or((0, 0));
+    // hotpath-lint-allow: one line per model load.
+    tracing::info!(
+        name: "ignis.runtime.solo_loan",
+        solo_loan = if loan.is_some() { "on" } else { "off" },
+        prefill_chunk,
+        solo_width,
+        narrow_bytes,
+        lent_bytes,
+        from_lru_bytes = lent_bytes,
+        from_kv_pages_bytes = 0u64,
+        "the solo read's scratch, lent to the expert cache between solo reads"
+    );
+}
+
 /// `ignis.runtime.expert_cache_below_floor` (ADR 0045): the WARN an offloaded
 /// expert model's load emits when `--vram-allow-expert-cache-below-floor`,
 /// on by default (GitHub #923), started it with an expert cache below
@@ -2199,6 +2224,8 @@ pub(crate) fn flash_next_load(
         }
     }
     let max_tokens = shape.solo_width().max(lanes);
+    // GitHub #934: `IGNIS_SOLO_LOAN=0` plans the solo width's scratch for the whole load, as before.
+    let solo_loan_switch = crate::config::arch::solo_loan_for_load()?;
     let staging_ring = prefill_staging_ring_bytes(&cat);
     let tables = residency_table_bytes(
         u64::from(cat.layers()),
@@ -2221,6 +2248,27 @@ pub(crate) fn flash_next_load(
             tower.as_ref().map(|(tower, _)| tower),
             dflash2_load,
         )?;
+        // GitHub #934 (ADR 0113): the solo read's loan, asked where the solo
+        // width is wider than the chunk on a load that lends: the program's
+        // buffers at the chunk, and what the solo width adds.
+        let loan = match solo_loan_switch {
+            true if shape.solo_width() > shape.prefill_chunk && options.lend.is_some() => {
+                let narrow = ignis_core::model_load::plan_flash_next_reservations(
+                    &plan,
+                    &geometry,
+                    ignis_core::model_load::FlashNextLoadShape { prefill_chunk_tokens: shape.prefill_chunk, ..options.load_shape() },
+                    mtp_plan.as_ref(),
+                    tower.as_ref().map(|(tower, _)| tower),
+                    dflash2_load,
+                )?;
+                ignis_core::flash_next::SoloLoan::of(
+                    shape.prefill_chunk,
+                    narrow.workspace_bytes + narrow.activation_bytes,
+                    reserved.workspace_bytes + reserved.activation_bytes,
+                )
+            }
+            _ => None,
+        };
         let pool_plan = pool_plan_at(&options, 1)?;
         let kv_arena_bytes = |pages: u32| pool_plan_at(&options, pages).map_or(u64::MAX, |plan| plan.kv_bytes + plan.indexer_bytes);
         let lines = with_flash_next_vision(
@@ -2255,7 +2303,7 @@ pub(crate) fn flash_next_load(
         // stages, ADR 0054: the plan places the ring on the offloaded branch only).
         // The arena reads a pool the leaf refuses to plan as one that never fits;
         // `pool_plan` above already surfaced that refusal by name.
-        let request = ignis_core::VramRequest {
+        let mut request = ignis_core::VramRequest {
             mode: shape.vram,
             free_at_start_bytes,
             lines,
@@ -2274,9 +2322,23 @@ pub(crate) fn flash_next_load(
             kv_arena_bytes: &kv_arena_bytes,
             can_page: cfg!(windows),
         };
+        // GitHub #934: with the loan, the workspace line is the program's
+        // buffers at the chunk, and the expert cache the plan leaves holds the
+        // loan: kept where the plan offloads the experts (it places the ring),
+        // else the plan with the buffers at the solo width, as before.
+        let solo_loan = loan.filter(|loan| {
+            let wide = request.lines.workspace;
+            request.lines.workspace = loan.narrow_bytes;
+            let offloaded = ignis_core::plan_vram(&request).is_ok_and(|vram| vram.staging_ring_bytes > 0);
+            if !offloaded {
+                request.lines.workspace = wide;
+            }
+            offloaded
+        });
         // #861: the shortfall the context priority splits, of the same request.
         let shortfall = ignis_core::expert_shortfall(&request);
         let vram = ignis_core::plan_vram(&request);
+        let options = ignis_core::flash_next::EngineOptions { solo_loan, ..options };
         Ok(ExpertPlanned::of(vram.map(|vram| FlashNextAtContext { shape, options, pool_plan, vram }), shortfall))
     };
     // #843, #861 (ADR 0063): where every expert and one full sequence do not
@@ -2310,7 +2372,7 @@ pub(crate) fn flash_next_load(
         },
         |ring| {
             ignis_core::model_load::plan_flash_next_item_bound(
-                &plan, &geometry, options.load_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
+                &plan, &geometry, options.encode_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
             )
             .unwrap_or(0)
         },
@@ -2352,7 +2414,7 @@ pub(crate) fn flash_next_load(
     let item_max_tokens = ignis_core::model_load::plan_flash_next_item_bound(
         &plan,
         &geometry,
-        options.load_shape(),
+        options.encode_shape(),
         mtp_plan.as_ref(),
         tower_plan,
         dflash2_load,
@@ -2403,6 +2465,9 @@ pub(crate) fn flash_next_load(
         PoolsRefused::Pin(refusal) => FlashNextLoadError::PinnedExperts(refusal),
         split => FlashNextLoadError::Other(split.to_string()),
     })?;
+    // GitHub #934: the solo read's loan rides the lent ring; with no lent
+    // slots the buffers stay at the solo width's own (never in practice).
+    options.solo_loan = ignis_core::flash_next::solo_loan(&options, &cat, load_pools.lend);
     let every_expert_resident = device_only(&options, &cat);
     // A load whose cache holds every expert pins no expert pool: its records
     // go from the file to their slots through a few layer buffers, the
@@ -2427,6 +2492,11 @@ pub(crate) fn flash_next_load(
         load_pools.lend,
         &cat,
         load_pools.cache.staging_ring_bytes,
+    );
+    log_flash_next_solo_loan(
+        shape.prefill_chunk,
+        shape.solo_width(),
+        options.solo_loan.map(|loan| (loan.narrow_bytes, loan.lent_bytes)),
     );
     // Spec flash-next/05: what one sequence's reusable state costs, derived
     // from the topology -- the image a retained slot or a blob holds, and
