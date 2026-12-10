@@ -31,7 +31,7 @@ use crate::compute::{ModelConfig, ModelFamily};
 use crate::exception_weights::ExceptionWeights;
 use crate::expert_format::ExpertKernels;
 use crate::kv_format::KvFormat;
-use crate::prefill_attention::{PrefillAttention, PrefillDenseActivations, PrefillLinear};
+use crate::prefill_attention::{PrefillAttention, PrefillDenseActivations, PrefillHcActivations, PrefillLinear};
 use crate::rope_scaling::RopeScaling;
 use crate::speculation::{FlashNextSpeculation, ProposalHead, SpeculativeBackend, Speculation};
 use crate::vision::Vision;
@@ -197,6 +197,13 @@ pub(crate) mod ffi {
         /// program's buffers are carved at there, below the load's solo
         /// width; 0 on every other load. In the tail padding.
         pub solo_narrow_tokens: u32,
+        /// GitHub #944: the activations Qwen4-35B-A3B's prompt chunks feed
+        /// the hyper-connection mixes
+        /// ([`crate::prefill_attention::PrefillHcActivations::abi_code`]);
+        /// 0 (the dense products' route) on every other load, which reads
+        /// none. Appended at the end: the struct grew by one uint32 and its
+        /// tail padding.
+        pub prefill_hc_activations: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -686,6 +693,8 @@ fn load_options(
             mtp_chain_threshold: 0.0,
             // GitHub #880: FP8 prompt activations are Qwen4-35B-A3B's.
             prefill_dense_activations: 0,
+            // GitHub #944: and so are the hyper-connection mixes'.
+            prefill_hc_activations: 0,
             // GitHub #846: no expert of its own.
             expert_format: 0,
             mtp_expert_format: 0,
@@ -1482,6 +1491,9 @@ pub struct FlashNextLoadShape {
     /// GitHub #880: the activations a prompt chunk's dense FP8 matrices take
     /// (Qwen4-35B-A3B's program alone; FP8 widens the prefill scratch).
     pub prefill_dense_activations: PrefillDenseActivations,
+    /// GitHub #944: the activations its hyper-connection mixes take
+    /// (Qwen4-35B-A3B's program alone; INT8 plans their copies).
+    pub prefill_hc_activations: PrefillHcActivations,
     /// GitHub #934 (ADR 0113): the solo read's loan -- the prefill chunk,
     /// below `prefill_chunk_tokens` (then the solo width), that the
     /// program's buffers are carved at in the residency's solo block; 0, the
@@ -1548,7 +1560,7 @@ fn flash_next_options(
         mtp_chain_column_cost: speculation.map_or(0.0, |s| s.mtp_chain().column_cost),
         mtp_chain_step_cost: speculation.map_or(0.0, |s| s.mtp_chain().step_cost),
         mtp_chain_threshold: speculation.map_or(0.0, |s| s.mtp_chain().threshold),
-        // GitHub #880: BF16 unless the shape names FP8 (`with_prefill_dense_activations`).
+        // GitHub #880, #944: set from the shape (`with_prompt_activations`).
         prefill_dense_activations: 0,
         // GitHub #846: set from the records (`with_expert_formats`).
         expert_format: 0,
@@ -1558,6 +1570,7 @@ fn flash_next_options(
         nvfp4_activation_scale_layers: 0,
         // GitHub #934: set from the shape (`with_solo_narrow_tokens`).
         solo_narrow_tokens: 0,
+        prefill_hc_activations: 0,
     }
 }
 
@@ -1591,6 +1604,7 @@ pub fn flash_next_load_fields(
         ("dflash2", dflash2.to_string()),
         ("six_bit", shape.dense_six_bit.to_string()),
         ("prefill_dense", shape.prefill_dense_activations.as_str().to_owned()),
+        ("prefill_hc", shape.prefill_hc_activations.as_str().to_owned()),
         ("experts_per_token", options.experts_per_token.to_string()),
         ("expert_cache_bytes", options.expert_cache_bytes.to_string()),
         // GitHub #857: the field that split the expert cache, so a load
@@ -1642,13 +1656,19 @@ fn with_activation_scales(options: ffi::IgnisModelLoadOptions, scales: &[[f32; 2
     }
 }
 
-/// GitHub #880: [`flash_next_options`] under the shape's prompt activations,
-/// the one value the plan and the load both cross.
-fn with_prefill_dense_activations(
+/// GitHub #880, #944: [`flash_next_options`] under the shape's prompt
+/// activations, the dense products' and the hyper-connection mixes', the
+/// values the plan and the load both cross.
+fn with_prompt_activations(
     options: ffi::IgnisModelLoadOptions,
-    activations: PrefillDenseActivations,
+    dense: PrefillDenseActivations,
+    hc: PrefillHcActivations,
 ) -> ffi::IgnisModelLoadOptions {
-    ffi::IgnisModelLoadOptions { prefill_dense_activations: activations.abi_code(), ..options }
+    ffi::IgnisModelLoadOptions {
+        prefill_dense_activations: dense.abi_code(),
+        prefill_hc_activations: hc.abi_code(),
+        ..options
+    }
 }
 
 /// Load a Flash-Next artifact whose non-expert tensors `artifact` holds on
@@ -1680,6 +1700,7 @@ pub fn load_flash_next(
         vision,
         dense_six_bit,
         prefill_dense_activations,
+        prefill_hc_activations,
         solo_narrow_tokens,
     } = shape;
     validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
@@ -1693,9 +1714,10 @@ pub fn load_flash_next(
     let config = ModelConfig::flash_next_to_load(family, geometry)?;
     let topology = config.topology_abi();
     let mut options = with_expert_formats(
-        with_prefill_dense_activations(
+        with_prompt_activations(
             flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision, dflash2),
             prefill_dense_activations,
+            prefill_hc_activations,
         ),
         fn_plan,
         mtp.map(|head| head.plan()),
@@ -1828,6 +1850,7 @@ impl FlashNextPlanCall {
             vision,
             dense_six_bit,
             prefill_dense_activations,
+            prefill_hc_activations,
             solo_narrow_tokens: _,
         } = shape;
         validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
@@ -1867,9 +1890,10 @@ impl FlashNextPlanCall {
         }
         let activation_scales = fn_plan.activation_scales.clone();
         let options = with_expert_formats(
-            with_prefill_dense_activations(
+            with_prompt_activations(
                 flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
                 prefill_dense_activations,
+                prefill_hc_activations,
             ),
             fn_plan,
             mtp,
@@ -2003,6 +2027,7 @@ mod tests {
                 vision: None,
                 dense_six_bit: false,
                 prefill_dense_activations: PrefillDenseActivations::Bf16,
+                prefill_hc_activations: PrefillHcActivations::Follow,
                 solo_narrow_tokens: 0,
             };
             let err = plan_flash_next_reservations(&fn_plan, &tree.geometry, shape, None, None, None)
@@ -2033,6 +2058,7 @@ mod tests {
             vision: None,
             dense_six_bit: false,
             prefill_dense_activations: PrefillDenseActivations::Bf16,
+            prefill_hc_activations: PrefillHcActivations::Follow,
             solo_narrow_tokens: 0,
         };
         let call = FlashNextPlanCall::new(&fn_plan, &tree.geometry, shape, None, None, None).expect("a plan call");
@@ -2043,6 +2069,40 @@ mod tests {
         assert_eq!(call.options.nvfp4_activation_scale_layers, 2);
         let read = unsafe { std::slice::from_raw_parts(named, 4) };
         assert_eq!(read, [0.25, 3.0, 1e-3, 7.5], "read once the plan is gone");
+    }
+
+    /// GitHub #880, #944: a plan call crosses the shape's prompt routes as the codes the leaf
+    /// reads: BF16 and the zeroed follow by default, the dense products' INT8 and the mixes'
+    /// `auto` as named.
+    #[test]
+    fn a_plan_call_crosses_the_shapes_prompt_routes() {
+        let tree = flash_next::fixture::WorkTree::new("model-load-routes").expect("work tree");
+        tree.write_all().expect("write the work tree");
+        ignis_artifact::packer::pack(&tree.pack_options(), &mut |_| {}).expect("pack");
+        let reader = Reader::open(&tree.artifact_path()).expect("open the fixture artifact");
+        let fn_plan = flash_next::bind(&reader, &tree.geometry).expect("bind the fixture artifact");
+        let shape = FlashNextLoadShape {
+            prefill_chunk_tokens: 128,
+            max_context_tokens: 1024,
+            kv_format: KvFormat::HqE8_2b,
+            decode_lanes: 3,
+            speculation: None,
+            rope_scaling: RopeScaling::NONE,
+            vision: None,
+            dense_six_bit: false,
+            prefill_dense_activations: PrefillDenseActivations::Bf16,
+            prefill_hc_activations: PrefillHcActivations::Follow,
+            solo_narrow_tokens: 0,
+        };
+        let call = FlashNextPlanCall::new(&fn_plan, &tree.geometry, shape, None, None, None).expect("a plan call");
+        assert_eq!((call.options.prefill_dense_activations, call.options.prefill_hc_activations), (0, 0));
+        let routed = FlashNextLoadShape {
+            prefill_dense_activations: PrefillDenseActivations::Int8,
+            prefill_hc_activations: PrefillHcActivations::Auto,
+            ..shape
+        };
+        let call = FlashNextPlanCall::new(&fn_plan, &tree.geometry, routed, None, None, None).expect("a plan call");
+        assert_eq!((call.options.prefill_dense_activations, call.options.prefill_hc_activations), (3, 4));
     }
 
     /// `ffi::IgnisMoeSlot` mirrors `struct ignis_moe_slot` by hand
@@ -2502,7 +2562,10 @@ mod tests {
         // GitHub #833: then the MTP chain's three floats, and the padding.
         // GitHub #847: then the NVFP4 activation scales, a pointer and a
         // uint32, appended at the end and padded to the pointer's alignment.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 264);
+        // GitHub #944: then the hyper-connection mixes' prompt activations, a
+        // uint32 appended at the end, padded to the pointer's alignment.
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 272);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_hc_activations), 264);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scales), 248);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scale_layers), 256);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, solo_narrow_tokens), 260);

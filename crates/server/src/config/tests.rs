@@ -7,6 +7,7 @@ use super::*;
 use crate::instruction::{DeveloperMessagePolicy, SystemMessagePolicy};
 use crate::thinking::ReasoningEffort;
 use ignis_core::compute::ModelFamily;
+use ignis_core::residency::ClassSet;
 use ignis_core::speculation::{
     FLASH_NEXT_DEFAULT_DRAFT_TOKENS, FLASH_NEXT_DEFAULT_VERIFY_ROWS, FLASH_NEXT_MAX_VERIFY_ROWS, QWEN38_MTP_DEFAULT_DRAFT_TOKENS,
 };
@@ -906,18 +907,88 @@ fn an_unknown_prefill_attention_is_a_usage_error() {
 
 // ── a Qwen4-35B-A3B prompt chunk's dense activations (GitHub #880) ────────
 
-/// BF16 unless named; `fp8` by flag or env var reaches Qwen4-35B-A3B's
-/// load; any other spelling is a usage error naming the flag.
+/// `auto` unless named (GitHub #944); `fp8` and `bf16` by flag or env var
+/// reach Qwen4-35B-A3B's load; any other spelling is a usage error naming
+/// the flag.
 #[test]
-fn the_prefill_dense_activations_are_bf16_unless_named() {
-    assert_eq!(config(&[]).prefill_dense_activations, PrefillDenseActivations::Bf16);
+fn the_prefill_dense_activations_are_auto_unless_named() {
+    assert_eq!(config(&[]).prefill_dense_activations, PrefillDenseSwitch::Auto);
     let fp8 = config(&["--model-prefill-dense-activations", "FP8"]);
-    assert_eq!(fp8.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_activations, PrefillDenseActivations::Fp8);
-    let env = env_map(&[("IGNIS_MODEL_PREFILL_DENSE_ACTIVATIONS", "fp8")]);
+    assert_eq!(fp8.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_activations, PrefillDenseSwitch::Fp8);
+    let env = env_map(&[("IGNIS_MODEL_PREFILL_DENSE_ACTIVATIONS", "bf16")]);
     let from_env = expect_config(resolve(&[], env).expect("resolve"));
-    assert_eq!(from_env.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_activations, PrefillDenseActivations::Fp8);
+    assert_eq!(from_env.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_activations, PrefillDenseSwitch::Bf16);
     let err = refused(&["--model-prefill-dense-activations", "int8"]);
-    assert!(err.contains("--model-prefill-dense-activations") && err.contains("int8") && err.contains("bf16"), "{err}");
+    assert!(err.contains("--model-prefill-dense-activations") && err.contains("int8") && err.contains("auto"), "{err}");
+}
+
+/// The routes a Qwen4-35B-A3B load of `config` from a file whose routed
+/// experts are `experts` crosses the leaf (GitHub #944).
+fn qwen4_routes(config: &Config, experts: ClassSet) -> (PrefillDenseActivations, PrefillHcActivations) {
+    let fitted = config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B");
+    crate::runtime::EngineShape::from(&fitted).prompt_activations(ModelFamily::Qwen4_35bA3b, experts)
+}
+
+/// GitHub #944 (spec #937's default set): with nothing named, a trellis
+/// file's prompt reads its dense products on BF16 activations and an NVFP4
+/// file's on 8-bit ones (the card's format), and both hand the
+/// hyper-connection mixes `auto`, which the leaf runs FP8 on compute
+/// capability 12 and BF16 below it; the codes are the ones the leaf reads.
+#[test]
+fn the_default_set_is_hc_auto_on_both_files_and_dense_8_bit_on_nvfp4_alone() {
+    let defaults = config(&[]);
+    let trellis = qwen4_routes(&defaults, ClassSet::Trellis);
+    let nvfp4 = qwen4_routes(&defaults, ClassSet::Nvfp4);
+    assert_eq!(trellis, (PrefillDenseActivations::Bf16, PrefillHcActivations::Auto));
+    assert_eq!(nvfp4, (PrefillDenseActivations::Auto, PrefillHcActivations::Auto));
+    assert_eq!((trellis.0.abi_code(), trellis.1.abi_code()), (0, 4), "the trellis file's codes");
+    assert_eq!((nvfp4.0.abi_code(), nvfp4.1.abi_code()), (2, 4), "the NVFP4 file's codes");
+    let named = config(&["--model-prefill-dense-activations", "bf16", "--model-prefill-hc-activations", "bf16"]);
+    assert_eq!(qwen4_routes(&named, ClassSet::Nvfp4), (PrefillDenseActivations::Bf16, PrefillHcActivations::Bf16), "named off");
+    for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+        let shape = crate::runtime::EngineShape::from(&defaults.for_family(family).unwrap());
+        for experts in [ClassSet::Trellis, ClassSet::Nvfp4] {
+            let routes = shape.prompt_activations(family, experts);
+            assert_eq!((routes.0.abi_code(), routes.1.abi_code()), (0, 0), "{family:?}: the leaf reads neither");
+        }
+    }
+}
+
+/// GitHub #944: the mixes' own field, `auto` unless named by flag, env var
+/// or file, wins over the dense switch either way; `follow`, the leaf's
+/// zeroed value, is no spelling of it.
+#[test]
+fn the_prefill_hc_activations_are_auto_unless_named_and_win_over_the_dense_switch() {
+    assert_eq!(config(&[]).prefill_hc_activations, PrefillHcActivations::Auto);
+    let int8 = config(&["--model-prefill-hc-activations", "INT8"]);
+    assert_eq!(int8.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_hc_activations, PrefillHcActivations::Int8);
+    let env = env_map(&[("IGNIS_MODEL_PREFILL_HC_ACTIVATIONS", "bf16")]);
+    assert_eq!(expect_config(resolve(&[], env).expect("resolve")).prefill_hc_activations, PrefillHcActivations::Bf16);
+    let files = MemFiles::with(&[("hc.yaml", "model:\n  qwen435ba3b:\n    prefill_hc_activations: fp8\n")]);
+    let from_file = with_files(&["--config", "hc.yaml"], no_env, &files).unwrap();
+    assert_eq!(qwen4_routes(&from_file, ClassSet::Trellis).1, PrefillHcActivations::Fp8, "the file");
+    let dense_on = config(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "int8"]);
+    assert_eq!(qwen4_routes(&dense_on, ClassSet::Trellis), (PrefillDenseActivations::Int8, PrefillHcActivations::Auto));
+    let held = config(&["--model-prefill-dense-activations", "fp8", "--model-prefill-hc-activations", "bf16"]);
+    assert_eq!(qwen4_routes(&held, ClassSet::Trellis), (PrefillDenseActivations::Auto, PrefillHcActivations::Bf16));
+    let err = refused(&["--model-prefill-hc-activations", "follow"]);
+    assert!(err.contains("--model-prefill-hc-activations") && err.contains("follow") && err.contains("int8"), "{err}");
+}
+
+/// GitHub #944: the mixes' field is Qwen4-35B-A3B's alone, as the dense
+/// switch is, and the speed options leave it as it is.
+#[test]
+fn the_prefill_hc_activations_are_qwen4s_and_no_speed_option() {
+    let named = config(&["--model-prefill-hc-activations", "int8"]);
+    assert!(served_model_for(&named, ModelFamily::Qwen4_35bA3b).is_ok());
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-hc-activations") && err.contains(name), "{family:?}: {err}");
+        assert!(served_model_for(&config(&[]), family).is_ok(), "{family:?}: unnamed");
+    }
+    let on = config(&["--speed-options", "on"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+    assert_eq!(on.prefill_hc_activations, PrefillHcActivations::Auto);
+    assert_eq!(on.basis.resolution().origin("model", "prefill_hc_activations"), None, "the switch gives it nothing");
 }
 
 /// The field is Qwen4-35B-A3B's alone: a named value refuses a 27B and a
@@ -941,8 +1012,8 @@ fn the_prefill_dense_activations_are_qwen4s_and_refuse_the_other_models() {
 fn the_prefill_dense_format_picks_the_route_the_switch_turns_on() {
     use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};
     assert_eq!(config(&[]).prefill_dense_format, PrefillDenseFormat::Auto);
-    assert_eq!(config(&[]).prefill_dense_route(), Bf16, "nothing named: today's BF16 prompt");
-    let route = |args: &[&str]| config(args).for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_route();
+    assert_eq!(qwen4_routes(&config(&[]), ClassSet::Trellis).0, Bf16, "nothing named: a trellis file's BF16 prompt");
+    let route = |args: &[&str]| qwen4_routes(&config(args), ClassSet::Trellis).0;
     assert_eq!(route(&["--model-prefill-dense-activations", "fp8"]), Auto, "on, the format unnamed");
     assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "fp8"]), Fp8);
     assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "INT8"]), Int8);
@@ -968,8 +1039,8 @@ fn the_prefill_dense_format_is_qwen4s_and_refuses_the_other_models() {
 
 // ── the speed options: one switch for the options that move bits (GitHub #886) ──
 
-/// The prompt activations a Qwen4-35B-A3B load of `config` runs.
-fn qwen4_activations(config: &Config) -> PrefillDenseActivations {
+/// The dense prompt switch a Qwen4-35B-A3B load of `config` runs.
+fn qwen4_activations(config: &Config) -> PrefillDenseSwitch {
     config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_dense_activations
 }
 
@@ -979,10 +1050,10 @@ fn qwen4_activations(config: &Config) -> PrefillDenseActivations {
 /// writes.
 #[test]
 fn the_speed_options_turn_on_every_member_its_own_field_leaves_unset() {
-    use PrefillDenseActivations::{Bf16, Fp8};
+    use PrefillDenseSwitch::{Auto, Bf16, Fp8};
     for (flags, runs) in [
-        (&[][..], Bf16),
-        (&["--speed-options", "off"][..], Bf16),
+        (&[][..], Auto),
+        (&["--speed-options", "off"][..], Auto),
         (&["--speed-options", "on"][..], Fp8),
         (&["--speed-options"][..], Fp8),
         (&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"][..], Bf16),
@@ -1002,7 +1073,7 @@ fn the_speed_options_turn_on_every_member_its_own_field_leaves_unset() {
     assert_eq!(qwen4_activations(&with_files(&["--config", "on.yaml"], no_env, &files).unwrap()), Fp8, "the file");
     assert_eq!(qwen4_activations(&with_files(&["--config", "held.yaml"], no_env, &files).unwrap()), Bf16, "the member's file key");
     let flag_over_file = with_files(&["--config", "on.yaml", "--speed-options", "off"], no_env, &files).unwrap();
-    assert_eq!(qwen4_activations(&flag_over_file), Bf16, "a flag over the file");
+    assert_eq!(qwen4_activations(&flag_over_file), Auto, "a flag over the file");
 }
 
 /// A member the switch turned on says so where its value came from, by the
@@ -1031,14 +1102,14 @@ fn the_other_models_take_none_of_qwen4s_speed_options() {
     let on = config(&["--speed-options", "on"]);
     for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
         let fitted = on.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}"));
-        assert_eq!(fitted.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}");
+        assert_eq!(fitted.prefill_dense_activations, PrefillDenseSwitch::Auto, "{family:?}");
         assert_eq!(fitted.basis.resolution().origin("model", "prefill_dense_activations"), None, "{family:?}");
         assert!(!fitted.dense_six_bit, "{family:?}: GitHub #881's six-bit form");
         let (switched, dropped) = fit_to_family(&on, family).unwrap();
-        assert_eq!(switched.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}: a switch to it");
+        assert_eq!(switched.prefill_dense_activations, PrefillDenseSwitch::Auto, "{family:?}: a switch to it");
         assert!(dropped.is_empty(), "{family:?}: {dropped:?}");
     }
-    assert_eq!(on.prefill_dense_activations, PrefillDenseActivations::Bf16, "before an artifact names a family");
+    assert_eq!(on.prefill_dense_activations, PrefillDenseSwitch::Auto, "before an artifact names a family");
 }
 
 /// The load's `ignis.config.speed_options` line, of `config` fitted to
@@ -1056,7 +1127,7 @@ fn the_load_line_names_the_switch_and_each_options_state() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
     assert_eq!(
         speed_line(&config(&[]), qwen4),
-        "speed options off: 0 of 2 on for Qwen4-35B-A3B; off: model.prefill_dense_activations bf16 (default), model.dense_six_bit false (default); --speed-options on turns them on"
+        "speed options off: 0 of 2 on for Qwen4-35B-A3B; off: model.prefill_dense_activations auto (default), model.dense_six_bit false (default); --speed-options on turns them on"
     );
     assert_eq!(
         speed_line(&config(&["--speed-options", "on"]), qwen4),
@@ -1082,9 +1153,9 @@ fn the_load_line_names_the_switch_and_each_options_state() {
 /// keeps every option's value, the one in force.
 #[test]
 fn a_generated_file_leaves_each_option_no_one_named_to_the_switch() {
-    use PrefillDenseActivations::{Bf16, Fp8};
+    use PrefillDenseSwitch::{Auto, Bf16, Fp8};
     let shown = Format::Yaml.write(&file::effective_document(&config(&[])));
-    assert!(shown.contains("prefill_dense_activations: bf16"), "{shown}");
+    assert!(shown.contains("prefill_dense_activations: auto"), "{shown}");
     let generated = |flags: &[&str]| Format::Yaml.write(&file::generated_document(&config(flags)));
     let (off, on, named) = (generated(&[]), generated(&["--speed-options", "on"]), generated(&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"]));
     assert!(!off.contains("prefill_dense_activations") && !on.contains("prefill_dense_activations"), "{off}\n{on}");
@@ -1092,10 +1163,10 @@ fn a_generated_file_leaves_each_option_no_one_named_to_the_switch() {
     let files = MemFiles::with(&[("off.yaml", &off), ("on.yaml", &on), ("named.yaml", &named)]);
     let read = |flags: &[&str]| qwen4_activations(&with_files(flags, no_env, &files).unwrap());
     for (flags, runs) in [
-        (&["--config", "off.yaml"][..], Bf16),
+        (&["--config", "off.yaml"][..], Auto),
         (&["--config", "off.yaml", "--speed-options", "on"][..], Fp8),
         (&["--config", "on.yaml"][..], Fp8),
-        (&["--config", "on.yaml", "--speed-options", "off"][..], Bf16),
+        (&["--config", "on.yaml", "--speed-options", "off"][..], Auto),
         (&["--config", "named.yaml"][..], Bf16),
     ] {
         assert_eq!(read(flags), runs, "{flags:?}");
@@ -1108,16 +1179,16 @@ fn a_generated_file_leaves_each_option_no_one_named_to_the_switch() {
 /// it is the operator's, whatever the card: the load refuses it by name.
 #[test]
 fn the_switch_turns_on_no_option_the_card_cannot_run() {
-    use PrefillDenseActivations::{Bf16, Fp8};
+    use PrefillDenseSwitch::{Auto, Fp8};
     for (label, card, runs) in [
-        ("8.6", card_of(24.0, "NVIDIA GeForce RTX 3090", (8, 6), "86;120a"), Bf16),
+        ("8.6", card_of(24.0, "NVIDIA GeForce RTX 3090", (8, 6), "86;120a"), Auto),
         ("12.0", card_of(31.8, "NVIDIA GeForce RTX 5090", (12, 0), "86;120a"), Fp8),
     ] {
         let on = |flags: &[&str]| resolve_on(&args(flags), no_env, &file::NoFiles, &|| card.clone()).map(expect_config).unwrap();
         let switched = on(&["--speed-options", "on"]);
         assert_eq!(qwen4_activations(&switched), runs, "{label}");
         let line = speed_line(&switched, ModelFamily::Qwen4_35bA3b);
-        let said = if runs == Fp8 { "model.prefill_dense_activations fp8 (--speed-options)" } else { "model.prefill_dense_activations bf16 (default)" };
+        let said = if runs == Fp8 { "model.prefill_dense_activations fp8 (--speed-options)" } else { "model.prefill_dense_activations auto (default)" };
         assert!(line.starts_with("speed options on: ") && line.contains(said), "{label}: {line}");
         assert_eq!(qwen4_activations(&on(&["--speed-options", "on", "--model-prefill-dense-activations", "fp8"])), Fp8, "{label}: the operator's");
     }
@@ -1130,17 +1201,17 @@ fn the_switch_turns_on_no_option_the_card_cannot_run() {
 /// the option is the operator's and goes to the load as before.
 #[test]
 fn the_switch_turns_on_no_option_some_cards_cannot_run_on_a_card_it_did_not_read() {
-    use PrefillDenseActivations::{Bf16, Fp8};
+    use PrefillDenseSwitch::{Auto, Fp8};
     for (label, card) in [("absent", profile::Card::Absent), ("unreadable", profile::Card::Unreadable("NVML is not installed".to_owned()))] {
         let on = |flags: &[&str]| resolve_on(&args(flags), no_env, &file::NoFiles, &|| card.clone()).map(expect_config).unwrap();
         let switched = on(&["--profile", "none", "--speed-options", "on"]);
-        assert_eq!(qwen4_activations(&switched), Bf16, "{label}");
+        assert_eq!(qwen4_activations(&switched), Auto, "{label}");
         let line = speed_line(&switched, ModelFamily::Qwen4_35bA3b);
         let fitted = switched.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B");
         assert!(fitted.dense_six_bit, "{label}: GitHub #881's form runs on every card");
         assert!(
             line.starts_with("speed options on: 1 of 2")
-                && line.contains("model.prefill_dense_activations bf16 (default)")
+                && line.contains("model.prefill_dense_activations auto (default)")
                 && line.contains("model.dense_six_bit true (--speed-options)"),
             "{label}: {line}"
         );
@@ -1157,7 +1228,7 @@ fn the_switch_off_loads_every_model_as_before() {
         let before = crate::runtime::EngineShape::from(&config(&[]).for_family(family).unwrap());
         let off = crate::runtime::EngineShape::from(&config(&["--speed-options", "off"]).for_family(family).unwrap());
         assert_eq!(off, before, "{family:?}");
-        assert_eq!(before.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}");
+        assert_eq!(before.prompt_activations(family, ClassSet::Trellis).0, PrefillDenseActivations::Bf16, "{family:?}");
     }
 }
 

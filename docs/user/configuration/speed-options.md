@@ -1,16 +1,23 @@
 ---
 title: "Speed options"
-description: "One switch, --speed-options on, for every option that makes a model faster and moves the bits of its answers: what each one changes, what it gains and what it costs."
+description: "The options that make a model faster and move the bits of its answers: which are on by default, by file and card, and one switch, --speed-options on, for the rest; what each one changes, what it gains and what it costs."
 sidebar:
   order: 13
 ---
 
 Some options make a model faster by computing in a lower
 precision, and so move the bits of its answers: greedy text with one on is not
-the text the model writes with it off. Each such option is off by default and
-has its own field. `--speed-options on` (`IGNIS_SPEED_OPTIONS=on`, in the file
+the text the model writes with it off. Each such option has its own field.
+From 0.12.0, those whose quality price stays within the quality rule on a
+file and a card are on by default there, [the default set](#the-default-set);
+0.11.3 has none. The rest are off by default:
+`--speed-options on` (`IGNIS_SPEED_OPTIONS=on`, in the file
 `speed: { options: on }`) turns all of them on at once, for the models they
 apply to.
+
+The quality rule: the prompt's KLD against the original model at most 1.05x
+the same build's with the option off, and the top-1 agreement within 0.5
+points, both for the prompt and for what is written after it.
 
 ```sh
 ignis-server --speed-options on                     # every speed option on
@@ -19,16 +26,62 @@ ignis-server --model-prefill-dense-activations fp8  # one, without the switch
 ignis-server --model-dense-six-bit true             # another, without the switch
 ```
 
+## The default set
+
+From 0.12.0, what a Qwen4-35B-A3B prompt reads at 8 bits with nothing named,
+by its file and the card. Writing (the decode and verify rounds, the MTP head)
+keeps its precision either way. The load's `ignis.runtime.prompt_routes` line
+names what a load runs: `prompt activations: dense matrices bf16, shared
+expert bf16, hyper-connection mixes fp8` on the trellis file on an RTX 50
+card.
+
+| Piece | Its field | Trellis file, RTX 50 or RTX PRO | Trellis file, RTX 30 or RTX 40 | NVFP4 file (RTX 50 or RTX PRO) |
+|---|---|---|---|---|
+| The routed experts' prompt products, weights and inputs in 8 bits on the integer tensor cores (W8A8) | none: `IGNIS_MOE_PREFILL=f16` [for a measurement](../contributing/testing.md) | on | on | their own NVFP4 kernels |
+| The hyper-connection mixes' two products | [`--model-prefill-hc-activations`](context-and-speculation.md) `auto` | FP8 | BF16 | FP8 |
+| The dense FP8 matrices and the shared expert | [`--model-prefill-dense-activations`](context-and-speculation.md) `auto` | BF16: a speed option | BF16: INT8 by INT8 only where its own field names `fp8`, which the switch does not | FP8 |
+
+Their quality price, measured on the RTX 5090 on 0.12.0's code against the
+same build with every piece off, with the prompt's KLD against the original
+model and the top-1 points, then the same for what is written after the
+prompt:
+
+| Pieces on | File | Prompt | After the prompt | Within the rule |
+|---|---|--:|--:|---|
+| W8A8 experts | trellis | 1.005x, +0.01 | 0.999x, -0.05 | yes |
+| the mixes on FP8 | trellis | 1.010x, +0.03 | 1.001x, +0.04 | yes |
+| W8A8 experts and the mixes on FP8: **the default** | trellis | 1.013x, -0.12 | 1.005x, -0.09 | yes |
+| the dense matrices and the shared expert on FP8 (experts on f16) | trellis | 1.050x, -0.23 | 1.005x, -0.02 | yes, 8,192-token prompts 1.063x |
+| W8A8 experts and the dense matrices on FP8 | trellis | 1.052x, -0.22 | 1.003x, -0.05 | no |
+| W8A8 experts, the dense matrices and the mixes on FP8 | trellis | 1.053x, -0.23 | 1.002x, -0.07 | no |
+| every piece INT8 by INT8 | trellis | 1.130x, -0.59 | 1.010x, -0.15 | no |
+| the dense matrices, the shared expert and the mixes on FP8: **the default** | NVFP4 | 1.041x, -0.15 | 0.997x, -0.08 | yes |
+
+So on the trellis file the dense matrices stay a speed option: alone they
+are within the rule, but not beside the experts that are on by default. On an
+RTX 30 or RTX 40 card the mixes keep BF16 and the dense matrices are off:
+their INT8 form's quality, measured only with every piece on INT8, is past the
+rule.
+
+What they gain, by the kernels alone on the RTX 5090 at a 65,536-token
+prompt: the W8A8 experts 611 ms of expert products instead of 1,233 ms; the
+mixes about 162 ms less (a 2,048-token chunk's 80 mixes 12.1 ms instead of
+17.2 ms); the dense matrices 458 ms of products instead of 1,100 ms (326 ms
+INT8 by INT8), and the shared expert a 2,048-token chunk's 40 in 1.6 ms
+instead of 4.0 ms.
+
 ## The options
 
 | Option | Models | What it changes | Gain | Quality price | Owner's decision | Release |
 |---|---|---|---|---|---|---|
-| `--model-prefill-dense-activations fp8` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | A prompt chunk's dense FP8 matrices take FP8 activations instead of BF16, on any chunk of more than 8 tokens: the gated delta net's qkv, z and output projections and the attention's query and output projections, and from 0.12.0 the shared expert's gate, up and down and the hyper-connection mixes' two products. Writing is unchanged. The format of the 8-bit products is its own field, [`--model-prefill-dense-format`](context-and-speculation.md) (`auto`: FP8 on compute capability 12.0, INT8 below it). | Kernels: 20.8 ms less on a 2,048-token chunk on the RTX 5090; the hyper-connection mixes 5.1 ms less (from 0.12.0). Served on the RTX 5090, against the same build with it off and no drafting: the first token of an 8,192-token prompt 11.3% sooner (12.7% with four requests at once), of a 65,536-token prompt 12.3% sooner (4.60 s to 4.04 s), of the agent requests 12.2% sooner; writing unchanged. | Measured before the shared expert and the hyper-connection mixes joined the option (spec #937); measured again for the release that ships it. The prompt's KLD against the original model: 1.047x on `hq-e8-2b` KV (top-1 -0.22 points), within the 1.05x limit; 1.053x on `bf16` KV, past it. Two domains go past 1.10x, both on `bf16` KV: 2,048-token prose (1.105x) and 8,192-token code (1.117x). | Off by default, the owner's call with both measured; on through the switch or its own field. The switch turns it on only on a card of compute capability 12.0 (RTX 50, RTX PRO), where it runs FP8. Named with its own field, it runs on an RTX 30 or RTX 40 card too, INT8 by INT8 under `--model-prefill-dense-format` `auto` or `int8`, whose copies of the matrices take 1.72 GB of VRAM; its quality there is not measured yet. | 0.11.3 |
+| `--model-prefill-dense-activations fp8` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | A prompt chunk's dense FP8 matrices take FP8 activations instead of BF16, on any chunk of more than 8 tokens: the gated delta net's qkv, z and output projections and the attention's query and output projections, and the shared expert's gate, up and down. From 0.12.0 the hyper-connection mixes take their own field, [in the default set](#the-default-set). Writing is unchanged. The format of the 8-bit products is its own field, [`--model-prefill-dense-format`](context-and-speculation.md) (`auto`: FP8 on compute capability 12.0, INT8 below it). | Kernels: 20.8 ms less on a 2,048-token chunk on the RTX 5090; from 0.12.0, with the shared expert, a 65,536-token prompt's dense products 458 ms instead of 1,100 ms, and a 2,048-token chunk's 40 shared experts 1.6 ms instead of 4.0 ms. Served on the RTX 5090, against the same build with it off and no drafting: the first token of an 8,192-token prompt 11.3% sooner (12.7% with four requests at once), of a 65,536-token prompt 12.3% sooner (4.60 s to 4.04 s), of the agent requests 12.2% sooner; writing unchanged. | At 0.11.3, without the shared expert: the prompt's KLD against the original model 1.047x on `hq-e8-2b` KV (top-1 -0.22 points), within the 1.05x limit; 1.053x on `bf16` KV, past it. From 0.12.0, with the shared expert, on `hq-e8-2b` KV: 1.050x alone (-0.23 points; 8,192-token prompts 1.063x), and beside the trellis file's default W8A8 experts 1.052x (-0.22), past the limit; after the prompt 1.003x. [The default set](#the-default-set) has the rest. | From 0.12.0 `auto` by default: on for the NVFP4 file, where with the shared expert and the mixes it costs 1.041x, within the rule, and off for the trellis file; 0.11.3's default is off. On through the switch or its own field. The switch turns it on only on a card of compute capability 12.0 (RTX 50, RTX PRO), where it runs FP8. Named with its own field, it runs on an RTX 30 or RTX 40 card too, INT8 by INT8 under `--model-prefill-dense-format` `auto` or `int8`, whose copies of the matrices take 1.39 GB of VRAM; its quality there is not measured yet. | 0.11.3 |
 | `--model-dense-six-bit true` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | The dense FP8 matrices are held in six bits: the load rewrites the gated delta net's, the attention's and the indexer's projections, the shared expert's, the n-gram embedding's and the output head from 8 bits to 6 in place, each 16 values sharing one shift, the small values of a group rounded to its step. Decode and verify rounds and the drafters' head scoring read a quarter fewer bytes of them; a prompt chunk reads the same rounded values. The VRAM the load holds is unchanged. | Kernels: the dense matrices' decode chains take 7.2-13.5% less at 1 to 7 rows on the RTX 5090, about the same at 8; the output head 10-21% less. Served: with the switch, [below](#both-on-served). | The KLD against the original model, relative to the 8-bit load's: 1.020x on `hq-e8-2b` KV both for a prompt and for writing on 4 lanes (top-1 -0.13 and -0.11 points), 1.024x and 1.022x on `bf16` KV (-0.18 and -0.12 points), within the 1.05x limit. No domain goes past 1.10x (the most, 1.056x: 2,048-token math writing on `bf16` KV); three lose more than 0.5 top-1 points: 2,048-token English (-0.71) and Chinese (-0.62) prompts, and 2,048-token prose writing on `bf16` KV (-0.66). | Off by default, the owner's call with both measured; on through the switch or its own field. Runs on every card. | 0.11.3 |
 
-Each option stays off by default until the owner has seen its served gain
-next to its quality price; bringing one to the default is a change of that
-option's own default, and the switch then has nothing left to turn on for it.
+An option comes on by default only where its quality price, measured,
+stays within the rule and the owner has seen its served gain next to it:
+that is a change of the option's own default (from 0.12.0, `auto` on the
+NVFP4 file for the dense activations), and the switch then has nothing left
+to turn on for it there.
 
 ## Both on, served
 
@@ -55,12 +108,20 @@ prompt's KLD against the original model is 1.064x the default build's (top-1
 8,192-token code (1.107x) past 1.10x and 2,048-token Chinese and English
 losing 1.00 and 0.81 top-1 points; writing on 4 lanes is 1.020x (top-1 -0.11
 points). Together they cost a prompt more than each one alone does, so neither
-is on by default.
+is on by default. From 0.12.0, beside the trellis file's default set (the W8A8
+experts and the mixes on FP8), with the shared expert among the dense
+matrices: the prompt's KLD 1.072x (top-1 -0.32 points), and what is written
+after the prompt 1.020x (-0.19 points).
 
 ## How the switch decides
 
 - **Off** (the default): every option runs at its own field's value, and with
   none named the model runs exactly as a build without the switch.
+- **`auto`**, an option's own default from 0.12.0
+  (`--model-prefill-dense-activations`), counts as off in the start line, the
+  metrics and the Monitor, as the switch did not set it: on the NVFP4 file it
+  runs the option all the same. The load's `ignis.runtime.prompt_routes` line
+  says what it runs.
 - **On**: every option whose own field is not set takes its faster value, on
   a card that runs it. On a card that does not, the option keeps its own
   value and the start line says it is off: the switch never makes a load
@@ -94,7 +155,7 @@ the switch: delete its line to let the switch decide.
   `ignis.config.speed_options` event:
   `speed options on: 2 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options)`.
   With the switch off: `speed options off: 0 of 2 on for Qwen4-35B-A3B; off:
-  model.prefill_dense_activations bf16 (default), model.dense_six_bit false
+  model.prefill_dense_activations auto (default), model.dense_six_bit false
   (default); --speed-options on turns them on`. A model that takes none: `speed options on: none for
   Qwen3.8-27B`.
 - **`GET /v1/config`** shows the switch under `speed.options` and each

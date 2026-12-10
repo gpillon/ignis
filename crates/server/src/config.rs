@@ -227,7 +227,10 @@ pub const DEFAULT_IMAGE_SIZES: [ImageSize; 8] = [
 // to be kept in sync by hand across the crate boundary.
 pub use ignis_runtime::{DEFAULT_MAX_CONTEXT, DEFAULT_PREFILL_CHUNK, PREFILL_CHUNK_ALIGNMENT};
 
-pub use ignis_core::{ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillLinear, VramMode};
+pub use ignis_core::{
+    ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillDenseSwitch,
+    PrefillHcActivations, PrefillLinear, VramMode,
+};
 use ignis_core::compute::ModelFamily;
 
 /// `--vram-headroom-bytes`' default: what a derived VRAM budget leaves to the
@@ -678,15 +681,23 @@ pub struct Config {
     /// GitHub #341): as stored by default, or converted to FP8 at load. Fixed
     /// for the life of the load; the 27B's alone.
     pub exception_weights: ExceptionWeights,
-    /// The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8
-    /// matrices (`--model-prefill-dense-activations`, GitHub #880): BF16 by
-    /// default, or FP8. Fixed for the life of the load; Qwen4-35B-A3B's
-    /// alone, so another model's start refuses an explicit value.
-    pub prefill_dense_activations: PrefillDenseActivations,
+    /// The switch of 8-bit activations on Qwen4-35B-A3B's dense prompt
+    /// products (`--model-prefill-dense-activations`, GitHub #880): `auto` by
+    /// default (GitHub #944: on for an NVFP4 file, off for a trellis one,
+    /// which the load decides from the file it binds), `bf16` or `fp8`.
+    /// Fixed for the life of the load; Qwen4-35B-A3B's alone, so another
+    /// model's start refuses an explicit value.
+    pub prefill_dense_activations: PrefillDenseSwitch,
     /// The format of the 8-bit dense prompt products (`--model-prefill-dense-format`,
-    /// GitHub #941): `auto` by default, read where `prefill_dense_activations` is
-    /// `fp8`. Fixed for the life of the load; Qwen4-35B-A3B's alone.
+    /// GitHub #941): `auto` by default, read where `prefill_dense_activations`
+    /// turns them on. Fixed for the life of the load; Qwen4-35B-A3B's alone.
     pub prefill_dense_format: PrefillDenseFormat,
+    /// The activations Qwen4-35B-A3B's prompt chunks feed the
+    /// hyper-connection mixes (`--model-prefill-hc-activations`, GitHub
+    /// #944): `auto` by default (the leaf runs it FP8 on compute capability
+    /// 12 and BF16 below it), whatever `prefill_dense_activations` says.
+    /// Fixed for the life of the load; Qwen4-35B-A3B's alone.
+    pub prefill_hc_activations: PrefillHcActivations,
     /// Media acquisition (`--media-allow-private-network`,
     /// `--media-cache-mib`, GitHub #179). Only nameable with vision on.
     pub media: MediaOptions,
@@ -1202,13 +1213,6 @@ impl Config {
             derive(&sources, Some(family), Fit::Switch, false)?;
         }
         derive(&sources, None, Fit::Start, false).map(|(config, _)| config)
-    }
-
-    /// The route Qwen4-35B-A3B's prompt chunks take their dense products by
-    /// (GitHub #941): `prefill_dense_activations`, the on/off switch, in the
-    /// format `prefill_dense_format` names. The load reads this one value.
-    pub fn prefill_dense_route(&self) -> PrefillDenseActivations {
-        self.prefill_dense_activations.in_format(self.prefill_dense_format)
     }
 
     /// The settings every field resolved to (`GET /v1/config`'s source).
@@ -1759,6 +1763,7 @@ fn derive(
         exception_weights,
         prefill_dense_activations: s.model.prefill_dense_activations,
         prefill_dense_format: s.model.prefill_dense_format,
+        prefill_hc_activations: s.model.prefill_hc_activations,
         media,
         request_timeout_secs: s.server.request_timeout,
         stream_timeout_secs: s.server.stream_timeout,

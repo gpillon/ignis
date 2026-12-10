@@ -199,12 +199,18 @@ pub struct EngineShape {
     /// How the 27B holds its BF16 exception tensors (`--model-exception-weights`,
     /// GitHub #341): the binder places them converted to FP8 or as stored.
     pub exception_weights: ignis_core::ExceptionWeights,
-    /// The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8
-    /// matrices (`--model-prefill-dense-activations`, GitHub #880), as the
-    /// route the switch and `--model-prefill-dense-format` make
-    /// (GitHub #941); every other model keeps BF16, its configuration
-    /// refusing a named value.
-    pub prefill_dense_activations: ignis_core::PrefillDenseActivations,
+    /// The switch of 8-bit activations on Qwen4-35B-A3B's dense prompt
+    /// products (`--model-prefill-dense-activations`, GitHub #880, #944) and
+    /// their format (`--model-prefill-dense-format`, GitHub #941): the load
+    /// makes the route from them and the file it binds
+    /// ([`Self::prompt_activations`]); every other model keeps BF16, its
+    /// configuration refusing a named value.
+    pub prefill_dense_activations: ignis_core::PrefillDenseSwitch,
+    pub prefill_dense_format: ignis_core::PrefillDenseFormat,
+    /// The activations Qwen4-35B-A3B's prompt chunks feed the
+    /// hyper-connection mixes (`--model-prefill-hc-activations`, GitHub
+    /// #944).
+    pub prefill_hc_activations: ignis_core::PrefillHcActivations,
     /// Flash-Next's n-gram hot-row budget (`--ngram-hot-bytes`, GitHub
     /// #306): 1 GiB unless named; `auto` is resolved against the host plan
     /// at load.
@@ -285,7 +291,9 @@ impl Default for EngineShape {
             prefill_attention: ignis_core::PrefillAttention::default(),
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
-            prefill_dense_activations: ignis_core::PrefillDenseActivations::default(),
+            prefill_dense_activations: ignis_core::PrefillDenseSwitch::default(),
+            prefill_dense_format: ignis_core::PrefillDenseFormat::default(),
+            prefill_hc_activations: ignis_core::PrefillHcActivations::Auto,
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(
                 ignis_core::ngram_table::DEFAULT_READ_TIMEOUT_SECS,
@@ -354,7 +362,9 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_attention: config.prefill_attention,
             prefill_linear: config.prefill_linear,
             exception_weights: config.exception_weights,
-            prefill_dense_activations: config.prefill_dense_route(),
+            prefill_dense_activations: config.prefill_dense_activations,
+            prefill_dense_format: config.prefill_dense_format,
+            prefill_hc_activations: config.prefill_hc_activations,
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(config.ngram_read_timeout_secs)),
             kv_disk_bytes: config.kv_disk_bytes,
@@ -430,6 +440,25 @@ pub fn flash_next_draft_vocab(
 }
 
 impl EngineShape {
+    /// The prompt routes a Flash-Next program's load of `family` crosses the
+    /// leaf, from a file whose routed experts are `experts` (GitHub #944,
+    /// spec #937's default set): its dense products' route
+    /// ([`ignis_core::PrefillDenseSwitch::route`]: `auto` turns 8-bit on for
+    /// an NVFP4 file alone) and the hyper-connection mixes' field, which the
+    /// leaf resolves by the card. A model without them crosses BF16 and
+    /// [`ignis_core::PrefillHcActivations::Follow`], the codes it reads as
+    /// none.
+    pub fn prompt_activations(
+        &self,
+        family: ignis_core::compute::ModelFamily,
+        experts: ignis_core::residency::ClassSet,
+    ) -> (ignis_core::PrefillDenseActivations, ignis_core::PrefillHcActivations) {
+        (
+            self.prefill_dense_activations.route(self.prefill_dense_format, family, experts),
+            self.prefill_hc_activations.for_family(family),
+        )
+    }
+
     /// Every retained slot the load reserves, device and host together: the
     /// one pool the scheduler hands out (GitHub #281).
     pub fn retained_slots(&self) -> u32 {
@@ -2096,6 +2125,10 @@ fn flash_next_engine_options(
     lanes: u32,
     speculation: Option<ignis_core::speculation::FlashNextSpeculation>,
     ngram_cache: ignis_core::ngram_cache::PersistenceOptions,
+    (prefill_dense_activations, prefill_hc_activations): (
+        ignis_core::PrefillDenseActivations,
+        ignis_core::PrefillHcActivations,
+    ),
 ) -> ignis_core::flash_next::EngineOptions {
     ignis_core::flash_next::EngineOptions {
         ngram_cache,
@@ -2116,8 +2149,10 @@ fn flash_next_engine_options(
         // GitHub #557: its embedding pool, and the companion's tower.
         vision: shape.vision,
         dense_six_bit: shape.dense_six_bit,
-        // GitHub #880: Qwen4-35B-A3B's prompt activations (BF16 on every other model).
-        prefill_dense_activations: shape.prefill_dense_activations,
+        // GitHub #880, #944: Qwen4-35B-A3B's prompt routes, made from the file
+        // (`EngineShape::prompt_activations`; BF16 and none on every other model).
+        prefill_dense_activations,
+        prefill_hc_activations,
         ..ignis_core::flash_next::EngineOptions::default()
     }
 }
@@ -2249,6 +2284,9 @@ pub(crate) fn flash_next_load(
         SeqPool::plan_with_drafter(&config, &options.pool_budget_of(pages), options.pool_backend(), drafter_geometry.as_ref())
     };
     let cat = catalog(&plan.experts)?;
+    // GitHub #944: the prompt routes the plan and the load both cross, made once from the file's
+    // experts (`auto` turns the dense products' 8-bit activations on for an NVFP4 file alone).
+    let prompt_activations = shape.prompt_activations(family, cat.class_set());
     // GitHub #847: NVFP4 experts run on Blackwell's kernels alone; #864: they offload as trellis ones do.
     if cat.class_set() == ignis_core::residency::ClassSet::Nvfp4 {
         let (card, (major, minor)) = ignis_artifact::CudaDevice::identity(0).map_err(|e| e.to_string())?;
@@ -2277,7 +2315,8 @@ pub(crate) fn flash_next_load(
     let plan_at = |shape: EngineShape, max_context: u32| -> Result<ExpertPlanned<FlashNextAtContext>, FlashNextLoadError> {
         let tables = tables_at(&shape);
         let shape = shape.at_context(family, max_context);
-        let options = flash_next_engine_options(&shape, lanes, speculation, ngram_cache.clone()).for_model(&config);
+        let options =
+            flash_next_engine_options(&shape, lanes, speculation, ngram_cache.clone(), prompt_activations).for_model(&config);
         let reserved = ignis_core::model_load::plan_flash_next_reservations(
             &plan,
             &geometry,
@@ -2811,7 +2850,8 @@ mod tests {
             (RopeScaling::yarn(2.25).unwrap(), [2.25, 0.1, 32.0, 1.0]),
         ] {
             let shape = EngineShape { rope_scaling: scaling, ..EngineShape::default() };
-            let options = flash_next_engine_options(&shape, 3, None, Default::default());
+            let routes = shape.prompt_activations(ignis_core::compute::ModelFamily::FlashNext, ignis_core::residency::ClassSet::Trellis);
+            let options = flash_next_engine_options(&shape, 3, None, Default::default(), routes);
             assert_eq!(options.rope_scaling, scaling, "{scaling}");
             let load = options.load_shape();
             assert_eq!(
@@ -3445,7 +3485,9 @@ mod tests {
             prefill_attention: ignis_core::PrefillAttention::default(),
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
-            prefill_dense_activations: ignis_core::PrefillDenseActivations::default(),
+            prefill_dense_activations: ignis_core::PrefillDenseSwitch::default(),
+            prefill_dense_format: ignis_core::PrefillDenseFormat::default(),
+            prefill_hc_activations: ignis_core::PrefillHcActivations::Auto,
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::Auto,
             ngram_read_timeout: std::time::Duration::from_secs(1),
             kv_disk_bytes: None,

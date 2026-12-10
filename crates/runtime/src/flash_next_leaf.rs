@@ -784,6 +784,18 @@ impl StepLeaf for FlashNextLeaf {
             self.dflash2.as_ref().map(|drafter| drafter.leaf()),
         )
         .map_err(|e| leaf_error("model load", e))?;
+        // GitHub #944: the activations its prompt chunks feed their 8-bit pieces, as the leaf decided
+        // them from the options (`auto` among them), the measurement switches and the card.
+        let [dense, shared_expert, hc_mixes] =
+            step::flash_next_prompt_routes(&model).map_err(|e| leaf_error("prompt routes", e))?;
+        // hotpath-lint-allow: model-load-time only, once per load (GitHub #80).
+        tracing::info!(
+            name: "ignis.runtime.prompt_routes",
+            dense,
+            shared_expert,
+            hc_mixes,
+            "prompt activations: dense matrices {dense}, shared expert {shared_expert}, hyper-connection mixes {hc_mixes}"
+        );
         // GitHub #815: a DFlash2 load's lanes keep its drafter's window, at the sizes its file states.
         let drafter = self.dflash2.as_ref().map(|drafter| drafter.leaf().geometry());
         let pool = SeqPool::create_with_drafter(&self.config, &o.pool_budget(), o.pool_backend(), drafter)
