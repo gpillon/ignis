@@ -345,7 +345,7 @@ Why each:
   (`vram.context_priority` 100): the context is never lowered for its experts,
   and the expert cache takes what the plan leaves, 9.1 GB of its 12.1 GB of
   experts on the RTX 5090 held to 16 GiB; below its floor, 3.5 GiB, the start
-  is refused. The smallest budget that keeps the floor is 11.0 GiB, about
+  warns ([the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool)). The smallest budget that keeps the floor is 11.0 GiB, about
   5 GiB for a real card's desktop, the headroom and a larger CUDA context.
   Four lanes take four requests at once, at about 0.08 GB of expert cache a
   lane. Against 4,096, the 2,048-token chunk wrote 2-7% faster alone and 12%
@@ -492,7 +492,7 @@ Why each:
   - **262,144 tokens, kept** (`vram.context_priority` 100): the expert cache
     takes what the plan leaves, 6.5 GB of its 12.1 GB of experts at 12 GiB
     with no drafter (the MTP head takes about 0.47 GB of it; an RTX 5070 kept
-    5.2 GB with it), and below its floor, 3.5 GiB, the start is refused. The
+    5.2 GB with it), and below its floor, 3.5 GiB, the start warns. The
     smallest budget that keeps the floor with no drafter is 9.4 GiB, which
     leaves about 2.6 GiB, about 2.1 GiB with the head, for a real
     card's desktop, the headroom and a CUDA context larger than the RTX

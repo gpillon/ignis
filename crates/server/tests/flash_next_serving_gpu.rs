@@ -121,12 +121,14 @@ fn attributes(records: &[serde_json::Value], name: &str) -> serde_json::Value {
 /// since 2026-10-09; the test keeps 4 GiB, its plan is relative) -- the pool is
 /// offloaded at 524,288 tokens, the leaf builds those pages, and the plan
 /// event says so; an explicit budget that leaves the expert cache below its
-/// floor is refused naming the opt-in, and with it starts and warns. The
+/// floor starts by default with a warning, and the plan event says the cache
+/// is below it (GitHub #923), where with `allow_expert_cache_below_floor` off
+/// it is refused naming the setting. The
 /// KV-RAM arena and the host retained slots are off, so the load fits a host
 /// with ~44 GB available; neither moves VRAM.
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
-fn the_default_plan_is_offloaded_at_524288_tokens_and_the_floor_opt_in_warns() {
+fn the_default_plan_is_offloaded_at_524288_tokens_and_a_cache_below_the_floor_starts_with_a_warning() {
     use ignis_core::residency::{available_physical_bytes, EXPERT_CACHE_FLOOR_BYTES};
     let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
@@ -160,20 +162,20 @@ fn the_default_plan_is_offloaded_at_524288_tokens_and_the_floor_opt_in_warns() {
     assert_eq!(reserved.kv_pool_pages, 8_192, "the leaf built the plan's pages");
     assert_eq!(reserved.expert_cache_bytes, plan["expert_cache_bytes"].as_u64().unwrap());
     assert!(records.iter().all(|r| r["event_name"] != "ignis.runtime.expert_cache_below_floor"));
+    assert_eq!(plan["expert_cache_below_floor"], false, "{plan}");
     let budget = plan["budget_bytes"].as_u64().unwrap();
     let cache = plan["expert_cache_bytes"].as_u64().unwrap();
     assert!(cache > EXPERT_CACHE_FLOOR_BYTES + (2 << 30), "the default plan's cache clears the floor: {plan}");
     drop(sched);
 
-    // A budget 2 GiB short of what the floor needs: refused by name, before
-    // anything is pinned, unless the operator opts in.
+    // A budget 2 GiB short of what the floor needs: with the setting off,
+    // refused by name, before anything is pinned.
     let below = ignis_core::VramMode::Explicit {
         budget_bytes: budget - (cache - EXPERT_CACHE_FLOOR_BYTES) - (2 << 30),
         allow_oversubscription: false,
     };
-    let refused = flash_next_scheduler(&path, MODEL.into(), EOS, EngineShape { vram: below, ..shape }, None)
-        .err()
-        .expect("below the floor without the opt-in");
+    let off = EngineShape { vram: below, allow_expert_cache_below_floor: false, ..shape };
+    let refused = flash_next_scheduler(&path, MODEL.into(), EOS, off, None).err().expect("below the floor with the setting off");
     assert!(refused.contains("--vram-allow-expert-cache-below-floor"), "{refused}");
     // The first load's pinned pool frees asynchronously.
     for _ in 0..60 {
@@ -182,9 +184,11 @@ fn the_default_plan_is_offloaded_at_524288_tokens_and_the_floor_opt_in_warns() {
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    let opted = EngineShape { vram: below, allow_expert_cache_below_floor: true, ..shape };
-    let (records, loaded) = captured(|| flash_next_scheduler(&path, MODEL.into(), EOS, opted, None));
-    let (_sched, reserved) = loaded.expect("the opt-in starts below the floor");
+    // The default starts it, with the warning.
+    let by_default = EngineShape { vram: below, ..shape };
+    assert!(by_default.allow_expert_cache_below_floor, "on by default");
+    let (records, loaded) = captured(|| flash_next_scheduler(&path, MODEL.into(), EOS, by_default, None));
+    let (_sched, reserved) = loaded.expect("the default starts below the floor");
     let warning = attributes(&records, "ignis.runtime.expert_cache_below_floor");
     println!("warning: {warning}");
     let below_floor = warning["expert_cache_bytes"].as_u64().unwrap();
@@ -192,6 +196,15 @@ fn the_default_plan_is_offloaded_at_524288_tokens_and_the_floor_opt_in_warns() {
     assert_eq!(below_floor, reserved.expert_cache_bytes);
     assert_eq!(warning["floor_bytes"], EXPERT_CACHE_FLOOR_BYTES);
     assert!(warning["knobs"].as_str().unwrap().contains("--vram-kv-pool-bytes"), "{warning}");
+    let body = records
+        .iter()
+        .find(|r| r["event_name"] == "ignis.runtime.expert_cache_below_floor")
+        .and_then(|r| r["body"].as_str())
+        .unwrap_or_default();
+    assert!(body.contains("roughly in proportion to the bytes the cache lacks"), "{body}");
+    assert!(body.contains("Flash-Next's floor is not measured"), "{body}");
+    let plan = attributes(&records, "ignis.runtime.flash_next_plan");
+    assert_eq!(plan["expert_cache_below_floor"], true, "{plan}");
 }
 
 /// What the profile's ~16.6 GiB of expert cache at Flash-Next's old 1,024-token

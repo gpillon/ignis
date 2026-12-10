@@ -25,6 +25,20 @@
 //               chain -- each lane's fmaf over its own 16-byte chunks in order, then the xor
 //               butterfly over the 32 lanes -- and the logits-only launch writes the same.
 //
+// GitHub #930: the prompt chunk's route (ignis_moe_router_prefill, logits on the tensor cores) runs
+// the fp64, selection, checkpoint, ties, determinism and NaN arms too, its logits held to the
+// tensor-core bound below (the checkpoint's agreement ratios printed, not gated: they are the
+// FP32 chain's measured ones), and:
+//   widths      a token's outputs are the same, bit for bit, alone, at another row of a tile, and in
+//               calls of 17 to 8,192 tokens (every tile the device picks), and the logits-only
+//               launch writes the router's.
+//   switch      IGNIS_ROUTER_MMA=0 makes it ignis_moe_router bit for bit; another value fails the
+//               prepare, naming the variable.
+//   near-ties   on logits of a real router's spread (sd ~1.5) over 8,192 tokens, the tokens whose
+//               top-k set differs between the two routes, each explained by an expert whose fp64
+//               logit lies within the routes' bounds of a BF16 rounding midpoint; counted, with the
+//               score gap at the set's edge, and which route agrees with fp64.
+//
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU or fixture fails.
 
 #include "ignis_moe.h"
@@ -34,7 +48,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <numeric>
 #include <set>
@@ -57,6 +73,19 @@ const char *const kReference = "/router_ref.bin";
 // Recursive fp32 summation over the kernel's chain (80 products per lane, then 5 butterfly
 // levels) errs by at most ~85 u sum|x w|, u = 2^-24: 5.1e-6. Stated with margin.
 constexpr double kLogitRel = 6e-6;
+// GitHub #930: the tensor-core route's bound, walked over a logit's k16 slices in the kernel's order
+// with S the exact prefix sum: E_i = E_{i-1} + 24 * 2^-23 * (|S_{i-1}| + E_{i-1} + sum_{slice i} |x w|).
+// One mma.m16n8k16 adds its 16 exact BF16 products to the accumulator in blocks of at least 4 (the
+// finest grouping published for a tensor core); each block's 5 addends are aligned to its largest and
+// cut to fp32's 24 bits, losing at most 2^-23 of that largest each, and its result is cut once: at
+// most 4 x (5 + 1) such terms a slice, on a card that truncates as on one that rounds.
+constexpr double kMmaSlice = 24.0 * 0x1p-23;
+
+// Which entry point a call takes: the decode rounds' (ignis_moe_router, the FP32 chain) or a prompt
+// chunk's (ignis_moe_router_prefill, the tensor cores).
+enum class Route { Decode, Prefill };
+
+const char *route_name(Route route) { return route == Route::Prefill ? "prompt route" : "decode route"; }
 
 struct Out {
   std::vector<int32_t> ids;
@@ -64,10 +93,15 @@ struct Out {
   std::vector<float> logits;
 };
 
-Out run(const void *d_x, int tokens, const void *d_w) {
+Out run(const void *d_x, int tokens, const void *d_w, Route route = Route::Decode) {
   DeviceBytes ids(static_cast<std::size_t>(tokens) * K * 4), w(static_cast<std::size_t>(tokens) * K * 4),
       lg(static_cast<std::size_t>(tokens) * E * 4);
-  MOE_RC(ignis_moe_router(&kGeometry, d_x, tokens, d_w, ids.as<int32_t>(), w.as<float>(), lg.as<float>(), nullptr));
+  if (route == Route::Prefill) {
+    MOE_RC(ignis_moe_router_prefill(&kGeometry, d_x, tokens, d_w, ids.as<int32_t>(), w.as<float>(), lg.as<float>(),
+                                    nullptr));
+  } else {
+    MOE_RC(ignis_moe_router(&kGeometry, d_x, tokens, d_w, ids.as<int32_t>(), w.as<float>(), lg.as<float>(), nullptr));
+  }
   MOE_CUDA(cudaDeviceSynchronize());
   return Out{download<int32_t>(ids.p, static_cast<std::size_t>(tokens) * K),
              download<float>(w.p, static_cast<std::size_t>(tokens) * K),
@@ -93,27 +127,49 @@ bool ambiguous_bf16(double v, double tol) {
   return lo != hi;
 }
 
+// A logit in fp64: its value, sum |x w| (the chain's bound is kLogitRel times it) and the
+// tensor-core route's walked bound (kMmaSlice).
+struct Exact {
+  double value, abs, mma;
+};
+
+Exact exact_logit(const uint16_t *x, const uint16_t *w) {
+  double s = 0.0, a = 0.0, bound = 0.0;
+  for (int k0 = 0; k0 < H; k0 += 16) {
+    double slice = 0.0, slice_abs = 0.0;
+    for (int k = k0; k < k0 + 16; ++k) {
+      const double p = static_cast<double>(bf16_to_f32(x[k])) * bf16_to_f32(w[k]);
+      slice += p;
+      slice_abs += std::fabs(p);
+    }
+    bound += kMmaSlice * (std::fabs(s) + bound + slice_abs);
+    s += slice;
+    a += slice_abs;
+  }
+  return Exact{s, a, bound};
+}
+
+// The bound of `route`'s logit on `ex`.
+double bound_of(Route route, const Exact &ex) { return route == Route::Prefill ? ex.mma : kLogitRel * ex.abs; }
+
 void fp64_and_selection_arms(const std::vector<uint16_t> &x, const std::vector<uint16_t> &w, int T,
                              const Out &o, const std::vector<uint16_t> &torch_logits,
-                             const std::vector<int32_t> &torch_ids, const std::vector<uint16_t> &torch_w) {
+                             const std::vector<int32_t> &torch_ids, const std::vector<uint16_t> &torch_w,
+                             Route route) {
   int logit_bad = 0, near_ties = 0, set_bad = 0, order_bad = 0, weight_bad = 0;
   int torch_logit_diff = 0, torch_logit_far = 0, torch_set_diff = 0, torch_set_unexplained = 0;
   int weights_equal_torch = 0, weights_compared = 0;
-  double worst_logit = 0.0;
+  double worst_logit = 0.0, worst_of_bound = 0.0;
   for (int t = 0; t < T; ++t) {
     std::vector<double> l64(E), tol(E);
     for (int e = 0; e < E; ++e) {
-      double s = 0.0, a = 0.0;
-      for (int k = 0; k < H; ++k) {
-        const double p = static_cast<double>(bf16_to_f32(x[static_cast<std::size_t>(t) * H + k])) *
-                         bf16_to_f32(w[static_cast<std::size_t>(e) * H + k]);
-        s += p;
-        a += std::fabs(p);
-      }
+      const Exact ex = exact_logit(&x[static_cast<std::size_t>(t) * H], &w[static_cast<std::size_t>(e) * H]);
+      const double s = ex.value, a = ex.abs;
       l64[e] = s;
-      tol[e] = kLogitRel * a;
+      tol[e] = bound_of(route, ex);
       const double err = std::fabs(o.logits[static_cast<std::size_t>(t) * E + e] - s);
       worst_logit = std::max(worst_logit, a > 0 ? err / a : 0.0);
+      worst_of_bound = std::max(worst_of_bound, tol[e] > 0 ? err / tol[e] : 0.0);
       if (err > tol[e]) ++logit_bad;
     }
     // fp64 reference set.
@@ -186,7 +242,9 @@ void fp64_and_selection_arms(const std::vector<uint16_t> &x, const std::vector<u
       }
     }
   }
-  std::printf("  fp64: worst |l32 - l64| / sum|xw| = %.3e (bound %.1e), %d logits over it\n", worst_logit, kLogitRel, logit_bad);
+  std::printf("  %s: fp64: worst |l32 - l64| / sum|xw| = %.3e (the chain's bound %.1e), worst / its own bound %.3f, "
+              "%d logits over it\n",
+              route_name(route), worst_logit, kLogitRel, worst_of_bound, logit_bad);
   std::printf("  fp64: top-10 sets: %d near-ties (counted), %d unexplained differences\n", near_ties, set_bad);
   std::printf("  selection: %d tokens out of order, %d weights outside fp64 + bf16 bound\n", order_bad, weight_bad);
   check(logit_bad == 0, "fp32 logits within the stated bound of fp64");
@@ -199,13 +257,16 @@ void fp64_and_selection_arms(const std::vector<uint16_t> &x, const std::vector<u
                 torch_logit_diff, T * E, torch_logit_far, torch_set_diff, torch_set_unexplained,
                 weights_equal_torch, weights_compared);
     check(torch_logit_far == 0, "the checkpoint router's bf16 logits are roundings within the fp32 bound of fp64");
-    check(torch_logit_diff * 1000 <= T * E, "bf16 logits equal the checkpoint router's for >= 99.9%");
     check(torch_set_unexplained == 0, "every set difference with the checkpoint router involves a differing logit");
-    check(weights_equal_torch * 100 >= weights_compared * 99, "bf16 weights equal the checkpoint router's for >= 99%");
+    // The two ratios are the FP32 chain's, measured: the tensor-core route prints its own.
+    if (route == Route::Decode) {
+      check(torch_logit_diff * 1000 <= T * E, "bf16 logits equal the checkpoint router's for >= 99.9%");
+      check(weights_equal_torch * 100 >= weights_compared * 99, "bf16 weights equal the checkpoint router's for >= 99%");
+    }
   }
 }
 
-void ties_arm() {
+void ties_arm(Route route) {
   const int T = 2;
   std::vector<uint16_t> x(static_cast<std::size_t>(T) * H), w(static_cast<std::size_t>(E) * H);
   for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(11, i, 1.0f));
@@ -216,7 +277,7 @@ void ties_arm() {
     for (int k = 0; k < H; ++k) w[static_cast<std::size_t>(e) * H + k] = f32_to_bf16(hash_uniform(12, k, 0.03f));
   }
   upload(dw, w);
-  Out o = run(dx.p, T, dw.p);
+  Out o = run(dx.p, T, dw.p, route);
   for (int t = 0; t < T; ++t) {
     for (int r = 0; r < K; ++r) {
       check(o.ids[t * K + r] == r, "all-equal logits: the lowest ids, ascending");
@@ -232,9 +293,9 @@ void ties_arm() {
     }
   }
   upload(dw, w);
-  o = run(dx.p, 1, dw.p);
+  o = run(dx.p, 1, dw.p, route);
   for (int r = 0; r < K; ++r) check(o.ids[r] == first + r, "twelve tied at the top: the lowest of them, ascending");
-  std::printf("  ties: all-equal -> %d..%d, twelve tied -> %d..%d\n", o.ids[0] - first, o.ids[K - 1] - first, o.ids[0], o.ids[K - 1]);
+  std::printf("  %s: ties: all-equal -> %d..%d, twelve tied -> %d..%d\n", route_name(route), o.ids[0] - first, o.ids[K - 1] - first, o.ids[0], o.ids[K - 1]);
 }
 
 // A logit as the kernel's chain computes it: lane l accumulates, from 0 and in order, the products of
@@ -307,6 +368,148 @@ void chain_arm(const DeviceBytes &dw, const std::vector<uint16_t> &w) {
   check(alone, "a token's selection in the 2,048-token call is its selection alone, bit for bit");
 }
 
+// Every output of tokens first .. first + count - 1 in `part` equals the same tokens' in `whole`.
+bool same_tokens(const Out &part, const Out &whole, int first, int count) {
+  for (int t = 0; t < count; ++t) {
+    const std::size_t at = static_cast<std::size_t>(first + t);
+    for (int r = 0; r < K; ++r) {
+      if (part.ids[static_cast<std::size_t>(t) * K + r] != whole.ids[at * K + r] ||
+          part.weights[static_cast<std::size_t>(t) * K + r] != whole.weights[at * K + r]) {
+        return false;
+      }
+    }
+    if (std::memcmp(&part.logits[static_cast<std::size_t>(t) * E], &whole.logits[at * E], E * 4) != 0) return false;
+  }
+  return true;
+}
+
+// GitHub #930: the prompt route at the widths a prompt's chunks take, up to a solo read of 8,192
+// tokens (Flash-Next's served chunk): every token of calls that start anywhere and take every tile
+// the device picks, against the same token in the 8,192-token call; the logits-only launch against
+// the router's.
+void widths_arm(const DeviceBytes &dw) {
+  const int T = 8192;
+  std::vector<uint16_t> x(static_cast<std::size_t>(T) * H);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(29, i, 2.0f));
+  DeviceBytes dx(x.size() * 2);
+  upload(dx, x);
+  const Out whole = run(dx.p, T, dw.p, Route::Prefill);
+  DeviceBytes lg(static_cast<std::size_t>(T) * E * 4);
+  MOE_RC(ignis_moe_router_logits_prefill(&kGeometry, dx.p, T, dw.p, lg.as<float>(), nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  check(download<float>(lg.p, static_cast<std::size_t>(T) * E) == whole.logits,
+        "the prompt route's logits-only launch writes its router's logits bit for bit");
+  int calls = 0, differ = 0;
+  for (const auto &[first, count] : std::vector<std::pair<int, int>>{
+           {0, 2048}, {4096, 4096}, {7, 1}, {T - 1, 1}, {100, 16}, {200, 17}, {300, 33}, {501, 200}, {1000, 64}, {3001, 1031}}) {
+    const Out part = run(static_cast<const uint16_t *>(dx.p) + static_cast<std::size_t>(first) * H, count, dw.p, Route::Prefill);
+    ++calls;
+    if (!same_tokens(part, whole, first, count)) ++differ;
+  }
+  std::printf("  widths: %d of %d calls (1 to 4,096 tokens, any start) differ from the 8,192-token call\n", differ, calls);
+  check(differ == 0, "the prompt route: a token's outputs do not depend on the call's width or its row in a tile");
+}
+
+void set_switch(const char *value) {
+#ifdef _WIN32
+  _putenv_s("IGNIS_ROUTER_MMA", value);
+#else
+  setenv("IGNIS_ROUTER_MMA", value, 1);
+#endif
+}
+
+// GitHub #930: IGNIS_ROUTER_MMA, read at the prepare: `0` makes the prompt route the decode route bit
+// for bit, another value fails the prepare by name, and unset again restores the tensor cores.
+void switch_arm(const DeviceBytes &dx, const DeviceBytes &dw, int T) {
+  set_switch("0");
+  MOE_RC(ignis_moe_prepare(&kGeometry));
+  bool same = true;
+  for (int count : {1, 17, T}) {
+    const Out a = run(dx.p, count, dw.p, Route::Prefill), b = run(dx.p, count, dw.p, Route::Decode);
+    same = same && a.ids == b.ids && a.weights == b.weights && a.logits == b.logits;
+  }
+  DeviceBytes la(static_cast<std::size_t>(T) * E * 4), lb(static_cast<std::size_t>(T) * E * 4);
+  MOE_RC(ignis_moe_router_logits_prefill(&kGeometry, dx.p, T, dw.p, la.as<float>(), nullptr));
+  MOE_RC(ignis_moe_router_logits(&kGeometry, dx.p, T, dw.p, lb.as<float>(), nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  same = same && download<float>(la.p, static_cast<std::size_t>(T) * E) == download<float>(lb.p, static_cast<std::size_t>(T) * E);
+  check(same, "IGNIS_ROUTER_MMA=0: the prompt route is the decode route, bit for bit");
+  set_switch("2");
+  const int32_t rc = ignis_moe_prepare(&kGeometry);
+  const std::string why = rc != 0 ? ignis_moe_last_error() : "";
+  std::printf("  switch: IGNIS_ROUTER_MMA=2 -> rc %d (%s)\n", rc, why.c_str());
+  check(rc != 0 && why.find("IGNIS_ROUTER_MMA") != std::string::npos, "IGNIS_ROUTER_MMA=2 fails the prepare, by name");
+  set_switch("");
+  MOE_RC(ignis_moe_prepare(&kGeometry));
+  check(run(dx.p, T, dw.p, Route::Prefill).logits != run(dx.p, T, dw.p, Route::Decode).logits,
+        "IGNIS_ROUTER_MMA unset again: the prompt route's logits are the tensor cores', not the chain's");
+}
+
+// GitHub #930: the expert choices the tensor cores change, on logits of a real router's spread: 8,192
+// tokens through both routes; each token whose top-k set differs is explained by a differing expert
+// whose fp64 logit lies within the routes' bounds of a BF16 rounding midpoint, and printed with the
+// fp64 gap at its set's edge (the k-th logit less the next) and which route's set fp64's is.
+void near_tie_arm() {
+  const int T = 8192;
+  std::vector<uint16_t> x(static_cast<std::size_t>(T) * H), w(static_cast<std::size_t>(E) * H);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(41, i, 2.0f));
+  for (std::size_t i = 0; i < w.size(); ++i) w[i] = f32_to_bf16(hash_uniform(42, i, 0.05f));
+  DeviceBytes dx(x.size() * 2), dw(w.size() * 2);
+  upload(dx, x);
+  upload(dw, w);
+  const Out chain = run(dx.p, T, dw.p, Route::Decode), mma = run(dx.p, T, dw.p, Route::Prefill);
+  double sum = 0.0, sum2 = 0.0;
+  long long rounding_differs = 0;
+  for (std::size_t i = 0; i < mma.logits.size(); ++i) {
+    sum += mma.logits[i];
+    sum2 += static_cast<double>(mma.logits[i]) * mma.logits[i];
+    rounding_differs += f32_to_bf16(mma.logits[i]) != f32_to_bf16(chain.logits[i]) ? 1 : 0;
+  }
+  const double n = static_cast<double>(mma.logits.size());
+  int differ = 0, unexplained = 0, fp64_chain = 0, fp64_mma = 0, fp64_neither = 0;
+  double widest_gap_ulps = 0.0;
+  for (int t = 0; t < T; ++t) {
+    const std::size_t at = static_cast<std::size_t>(t) * K;
+    const std::set<int> a(&chain.ids[at], &chain.ids[at] + K), b(&mma.ids[at], &mma.ids[at] + K);
+    if (a == b) continue;
+    ++differ;
+    std::vector<double> l64(E), tol(E);
+    std::vector<float> l64f(E);
+    for (int e = 0; e < E; ++e) {
+      const Exact ex = exact_logit(&x[static_cast<std::size_t>(t) * H], &w[static_cast<std::size_t>(e) * H]);
+      l64[e] = ex.value;
+      tol[e] = std::max(bound_of(Route::Decode, ex), bound_of(Route::Prefill, ex));
+      l64f[e] = static_cast<float>(ex.value);
+    }
+    std::set<int> diff;
+    std::set_symmetric_difference(a.begin(), a.end(), b.begin(), b.end(), std::inserter(diff, diff.begin()));
+    bool explained = false;
+    for (int e : diff) explained = explained || ambiguous_bf16(l64[e], tol[e]);
+    if (!explained) ++unexplained;
+    const std::vector<int> ref = select_top(l64f.data());
+    const std::set<int> c(ref.begin(), ref.end());
+    fp64_chain += c == a ? 1 : 0;
+    fp64_mma += c == b ? 1 : 0;
+    fp64_neither += c != a && c != b ? 1 : 0;
+    std::vector<double> sorted = l64;
+    std::sort(sorted.begin(), sorted.end(), std::greater<double>());
+    const double edge = sorted[K - 1], gap = sorted[K - 1] - sorted[K];
+    const double ulp = edge != 0.0 ? std::ldexp(1.0, std::ilogb(std::fabs(edge)) - 7) : 0x1p-133;
+    widest_gap_ulps = std::max(widest_gap_ulps, gap / ulp);
+    if (differ <= 24) {
+      std::printf("    token %5d: sets differ in", t);
+      for (int e : diff) std::printf(" %d (fp64 %.6f)", e, l64[e]);
+      std::printf("; edge %.4f, gap %.3e = %.3f BF16 ulp; fp64's set is the %s\n", edge, gap, gap / ulp,
+                  c == a ? "chain's" : c == b ? "tensor cores'" : "neither's");
+    }
+  }
+  std::printf("  near-ties: logits sd %.3f; %lld of %.0f BF16 logits round apart; %d of %d top-%d sets differ (%d unexplained), "
+              "widest edge gap %.3f BF16 ulp; fp64's set is the chain's %d, the tensor cores' %d, neither %d\n",
+              std::sqrt(sum2 / n - (sum / n) * (sum / n)), rounding_differs, n, differ, T, K, unexplained, widest_gap_ulps,
+              fp64_chain, fp64_mma, fp64_neither);
+  check(unexplained == 0, "every top-k set the two routes choose apart is a near-tie at a BF16 rounding midpoint");
+}
+
 }  // namespace
 
 int main() {
@@ -326,50 +529,52 @@ int main() {
   upload(dw, w);
 
   std::printf("router at %d x %d, top-%d, %d tokens\n", E, H, K, T);
-  const Out o = run(dx.p, T, dw.p);
-  fp64_and_selection_arms(x, w, T, o, need(fx, "logits").as<uint16_t>(), need(fx, "ids").as<int32_t>(),
-                          need(fx, "weights").as<uint16_t>());
+  for (const Route route : {Route::Decode, Route::Prefill}) {
+    const Out o = run(dx.p, T, dw.p, route);
+    fp64_and_selection_arms(x, w, T, o, need(fx, "logits").as<uint16_t>(), need(fx, "ids").as<int32_t>(),
+                            need(fx, "weights").as<uint16_t>(), route);
 
-  // Determinism: a second run, and tokens routed alone and in three.
-  const Out again = run(dx.p, T, dw.p);
-  check(again.ids == o.ids && again.weights == o.weights && again.logits == o.logits, "two runs agree bit for bit");
-  for (int count : {1, 3}) {
-    const int first = 5;
-    const Out part = run(static_cast<const uint16_t *>(dx.p) + static_cast<std::size_t>(first) * H, count, dw.p);
-    bool same = true;
-    for (int t = 0; t < count; ++t) {
-      for (int r = 0; r < K; ++r) {
-        same = same && part.ids[t * K + r] == o.ids[(first + t) * K + r] && part.weights[t * K + r] == o.weights[(first + t) * K + r];
-      }
-      for (int e = 0; e < E; ++e) same = same && part.logits[t * E + e] == o.logits[(first + t) * E + e];
+    // Determinism: a second run, and tokens routed alone and in three (on the prompt route, also
+    // in 17 and 40: other tiles, the token at another row of one).
+    const Out again = run(dx.p, T, dw.p, route);
+    check(again.ids == o.ids && again.weights == o.weights && again.logits == o.logits, "two runs agree bit for bit");
+    for (int count : route == Route::Prefill ? std::vector<int>{1, 3, 17, 40} : std::vector<int>{1, 3}) {
+      const int first = 5;
+      const Out part = run(static_cast<const uint16_t *>(dx.p) + static_cast<std::size_t>(first) * H, count, dw.p, route);
+      check(same_tokens(part, o, first, count),
+            std::string(route_name(route)) + ": tokens routed " + std::to_string(count) +
+                " at a time match the 192-token call bit for bit");
     }
-    check(same, "tokens routed " + std::to_string(count) + " at a time match the 192-token call bit for bit");
+    ties_arm(route);
+
+    // A token whose activations are NaN: ten distinct ids in range (0..9, since every logit ranks
+    // as -inf), NaN weights for the expert ops to trap on, and its neighbours untouched.
+    {
+      const int count = 8;
+      std::vector<uint16_t> xn(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(count) * H);
+      for (int k = 0; k < H; ++k) xn[static_cast<std::size_t>(3) * H + k] = 0x7FC0;
+      DeviceBytes dxn(xn.size() * 2);
+      upload(dxn, xn);
+      const Out n = run(dxn.p, count, dw.p, route);
+      bool ok = true;
+      for (int r = 0; r < K; ++r) ok = ok && n.ids[3 * K + r] == r && std::isnan(n.weights[3 * K + r]);
+      check(ok, "a NaN token gets the lowest ids and NaN weights");
+      bool others = true;
+      for (int t = 0; t < count; ++t) {
+        if (t == 3) continue;
+        for (int r = 0; r < K; ++r) {
+          others = others && n.ids[t * K + r] == o.ids[t * K + r] && n.weights[t * K + r] == o.weights[t * K + r];
+        }
+      }
+      check(others, "a NaN token leaves the other tokens' selection bit for bit");
+      std::printf("  %s: NaN token: ids %d..%d, weight %f\n", route_name(route), n.ids[3 * K], n.ids[3 * K + K - 1],
+                  n.weights[3 * K]);
+    }
   }
-  ties_arm();
   chain_arm(dw, w);
-
-  // A token whose activations are NaN: ten distinct ids in range (0..9, since every logit ranks
-  // as -inf), NaN weights for the expert ops to trap on, and its neighbours untouched.
-  {
-    const int count = 8;
-    std::vector<uint16_t> xn(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(count) * H);
-    for (int k = 0; k < H; ++k) xn[static_cast<std::size_t>(3) * H + k] = 0x7FC0;
-    DeviceBytes dxn(xn.size() * 2);
-    upload(dxn, xn);
-    const Out n = run(dxn.p, count, dw.p);
-    bool ok = true;
-    for (int r = 0; r < K; ++r) ok = ok && n.ids[3 * K + r] == r && std::isnan(n.weights[3 * K + r]);
-    check(ok, "a NaN token gets the lowest ids and NaN weights");
-    bool others = true;
-    for (int t = 0; t < count; ++t) {
-      if (t == 3) continue;
-      for (int r = 0; r < K; ++r) {
-        others = others && n.ids[t * K + r] == o.ids[t * K + r] && n.weights[t * K + r] == o.weights[t * K + r];
-      }
-    }
-    check(others, "a NaN token leaves the other tokens' selection bit for bit");
-    std::printf("  NaN token: ids %d..%d, weight %f\n", n.ids[3 * K], n.ids[3 * K + K - 1], n.weights[3 * K]);
-  }
+  widths_arm(dw);
+  switch_arm(dx, dw, T);
+  near_tie_arm();
   if (g_failed != 0) {
     std::fprintf(stderr, "test_moe_router: %d failure(s)\n", g_failed);
     return 1;

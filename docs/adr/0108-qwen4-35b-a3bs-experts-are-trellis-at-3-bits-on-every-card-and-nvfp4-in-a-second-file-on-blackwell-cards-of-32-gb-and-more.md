@@ -21,7 +21,8 @@ the two files is the same bytes, the DFlash2 drafter apart.
     depend on how many rows share its round (ADR 0056); writing is bound by the bytes it reads anyway.
   - They offload as trellis experts do (ADR 0054, #864,
     [replayed](../findings/2026-12-09-qwen4-35b-a3bs-nvfp4-experts-offloaded-replayed-per-card-class.md)), the
-    shortfall paid as the context priority says (ADR 0063); the cache's floor is the family's.
+    shortfall paid as the context priority says (ADR 0063); the cache's floor is the family's, a warning below it
+    (ADR 0045).
   - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
 - **Each card's file, the owner's choice.** The family name `qwen4-35b-a3b` answers with the NVFP4 file on a
   Blackwell card of 32 GB or more, measured on the RTX 5090: a prompt's first token 15-18% sooner from 8,192 tokens

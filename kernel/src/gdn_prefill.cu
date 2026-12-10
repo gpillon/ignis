@@ -12,16 +12,19 @@
 //   S = exp(G_C) S0 + U^T diag(exp(G_C - G)) K           (the state after the chunk)
 //
 // The prepare kernel builds T diag(beta) and P on the CUDA cores in fp32 (the solve by forward
-// substitution, one column per lane), and the recurrence runs the rest with S in registers.
+// substitution, one column per lane; K K^T and Q K^T on the tensor cores with an fp32 accumulator
+// in its Products::TensorCores form, GitHub #933), and the recurrence runs the rest with S in
+// registers.
 //
-// The full-rate rule (spec #503): every MMA here is m16n8k16 with f16 operands and an f16
-// accumulator. A product that needs fp32 accumulation accumulates 32 products in f16 (two MMAs
+// The full-rate rule (spec #503): every MMA of the recurrence is m16n8k16 with f16 operands and an
+// f16 accumulator. A product that needs fp32 accumulation accumulates 32 products in f16 (two MMAs
 // chained) and folds that span into fp32 on the CUDA cores. An f16 operand row that is not bounded
 // by construction (S, R = V - .., U) is multiplied by a power of two that brings its largest
 // magnitude into [2^8, 2^9), and T diag(beta) by one per chunk and head that brings its largest
 // into [1/2, 1); q and k are unit vectors and |P| <= 1. So no span of 32 products exceeds 2^14 in
 // magnitude (32 x 2^9 x 1), far from f16's 65504, every rounding is f16's 2^-11 of what it
-// rounds, and the scales come back off exactly in fp32.
+// rounds, and the scales come back off exactly in fp32. The prepare's tensor-core form (GitHub
+// #933) accumulates its few products in fp32, at half rate on a GeForce card.
 //
 // Layouts are the vendored op's (kernel/vendor/.../gated_delta_net.cpp): q, k [T][qk][128], v and
 // out [T][value][128], g and beta [T][value], the state [value head][value][key].
@@ -114,6 +117,15 @@ __device__ __forceinline__ void mma_h(std::uint32_t (&d)[2], const std::uint32_t
                : "+r"(d[0]), "+r"(d[1])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// D += A B, f16 operands, fp32 accumulator (GitHub #933: the prepare's products in their tensor-core
+// form; half rate on a GeForce card, still far above its fp32 CUDA cores).
+__device__ __forceinline__ void mma_f32(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                        std::uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+               "{%0,%1,%2,%3};\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 __device__ __forceinline__ std::uint32_t pack_h2(float lo, float hi) {
   const __half2 h = __floats2half2_rn(lo, hi);
   return *reinterpret_cast<const std::uint32_t *>(&h);
@@ -164,6 +176,9 @@ static_assert(sizeof(PrepSmem) <= 48 * 1024, "the prepare's static shared memory
 constexpr int kHeadScratch = kC * kC + kC;
 static_assert(4 * kHeadScratch <= kC * (kD + 4), "four heads' scratch per normalized block");
 
+// kTensorCores (GitHub #933): step 2's products on the tensor cores, f16 x f16 with an fp32
+// accumulator, over the same f16 values; false, in fp32 on the CUDA cores (the 27B's form).
+template <bool kTensorCores>
 __global__ void __launch_bounds__(kPrepThreads)
     gdn_prefill_prepare_kernel(const __nv_bfloat16 *__restrict__ q, const __nv_bfloat16 *__restrict__ k,
                                const float *__restrict__ g, const float *__restrict__ beta, int T, int qk_heads,
@@ -201,8 +216,40 @@ __global__ void __launch_bounds__(kPrepThreads)
   }
   __syncthreads();
 
-  // 2. K K^T and Q K^T in fp32: thread (r, cb) takes columns cb, cb + 8, cb + 16, cb + 24 of row r.
-  {
+  // 2. K K^T and Q K^T. On the tensor cores: warp w takes the matrix w / 4 (K K^T, then Q K^T), rows
+  //    16 ((w / 2) % 2) .. + 15 and columns 16 (w % 2) .. + 15, two m16n8 tiles over the 128 dims in
+  //    eight k16 steps, its fragments read from the f16 values the fp32 blocks hold (exact).
+  if constexpr (kTensorCores) {
+    const int g8 = lane >> 2, tq = lane & 3;
+    const float(*a_rows)[kD + 4] = warp < 4 ? sm.kf : sm.qf;
+    float(*dst)[kC + 1] = warp < 4 ? sm.kk : sm.qk;
+    const int m0 = 16 * ((warp >> 1) & 1), n0 = 16 * (warp & 1);
+    float acc[2][4] = {};
+    const auto h2 = [](const float *p) {
+      const float2 v = *reinterpret_cast<const float2 *>(p);
+      return pack_h2(v.x, v.y);
+    };
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+      const int c = 16 * ks + 2 * tq;
+      const std::uint32_t a[4] = {h2(&a_rows[m0 + g8][c]), h2(&a_rows[m0 + g8 + 8][c]), h2(&a_rows[m0 + g8][c + 8]),
+                                  h2(&a_rows[m0 + g8 + 8][c + 8])};
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const float *b = &sm.kf[n0 + 8 * nt + g8][c];
+        mma_f32(acc[nt], a, h2(b), h2(b + 8));
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int col = n0 + 8 * nt + 2 * tq;
+      dst[m0 + g8][col] = acc[nt][0];
+      dst[m0 + g8][col + 1] = acc[nt][1];
+      dst[m0 + g8 + 8][col] = acc[nt][2];
+      dst[m0 + g8 + 8][col + 1] = acc[nt][3];
+    }
+  } else {
+    // In fp32: thread (r, cb) takes columns cb, cb + 8, cb + 16, cb + 24 of row r.
     const int r = tid >> 3, cb = tid & 7;
     float akk[4] = {}, aqk[4] = {};
 #pragma unroll 4
@@ -660,24 +707,25 @@ void require(bool ok, const std::string &what) {
 
 } // namespace
 
-bool route_for_load(int compute_capability_major) {
+bool route_for_load(int compute_capability_major, bool model_takes_ours) {
   switch (ignis::route_switch("IGNIS_GDN_PREFILL")) {
   case ignis::RouteSwitch::Ours: return true;
   case ignis::RouteSwitch::Vendored: return false;
   case ignis::RouteSwitch::Unset: break;
   }
-  return runs_by_default(compute_capability_major);
+  return model_takes_ours && runs_by_default(compute_capability_major);
 }
 
 std::size_t workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads, std::int32_t tokens) {
   return layout_of(qk_heads, value_heads, tokens).total;
 }
 
-std::int32_t recurrence_warps() { return choose_warps(plan_for_current_device(), 48); }
+std::int32_t recurrence_warps(std::int32_t value_heads) { return choose_warps(plan_for_current_device(), value_heads); }
 
 void chunked(const ninfer::Tensor &q, const ninfer::Tensor &k, const ninfer::Tensor &v, const ninfer::Tensor &g,
              const ninfer::Tensor &beta, float scale, const ninfer::Tensor &state_in, ninfer::Tensor &state_out,
-             ninfer::Tensor &out, void *workspace, std::size_t bytes, cudaStream_t stream) {
+             ninfer::Tensor &out, void *workspace, std::size_t bytes, cudaStream_t stream, std::int32_t warps,
+             Products products) {
   const std::int32_t qk_heads = q.ne[1], value_heads = v.ne[1], T = q.ne[2];
   require(T > 0, "T must be positive");
   require(qk_heads > 0 && value_heads % qk_heads == 0 && value_heads / qk_heads <= kMaxGroup,
@@ -700,8 +748,10 @@ void chunked(const ninfer::Tensor &q, const ninfer::Tensor &k, const ninfer::Ten
   require(workspace != nullptr && bytes >= l.total && reinterpret_cast<std::uintptr_t>(workspace) % 256 == 0,
           "the workspace must hold workspace_bytes(..), 256-byte aligned");
 
+  require(warps == 0 || warps == 2 || warps == 4 || warps == 8, "warps must be 0 (the device's), 2, 4 or 8");
   const DevicePlan plan = plan_for_current_device();
-  const int nw = choose_warps(plan, value_heads);
+  const int nw = warps != 0 ? warps : choose_warps(plan, value_heads);
+  require(plan.occupancy[nw == 8 ? 0 : nw == 4 ? 1 : 2] > 0, "the recurrence's warps fit no SM of this device");
   auto *ws = static_cast<unsigned char *>(workspace);
   auto *khat = reinterpret_cast<__half *>(ws + l.khat);
   auto *qhat = reinterpret_cast<__half *>(ws + l.qhat);
@@ -709,11 +759,17 @@ void chunked(const ninfer::Tensor &q, const ninfer::Tensor &k, const ninfer::Ten
   auto *pmat = reinterpret_cast<__half *>(ws + l.pmat);
   auto *rec = reinterpret_cast<float *>(ws + l.record);
 
-  gdn_prefill_prepare_kernel<<<dim3(static_cast<unsigned>(l.chunks), static_cast<unsigned>(qk_heads)), kPrepThreads, 0,
-                               stream>>>(static_cast<const __nv_bfloat16 *>(q.data),
-                                         static_cast<const __nv_bfloat16 *>(k.data), static_cast<const float *>(g.data),
-                                         static_cast<const float *>(beta.data), T, qk_heads, value_heads, khat, qhat,
-                                         tmat, pmat, rec);
+  const auto prepare = [&](auto kernel) {
+    kernel<<<dim3(static_cast<unsigned>(l.chunks), static_cast<unsigned>(qk_heads)), kPrepThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16 *>(q.data), static_cast<const __nv_bfloat16 *>(k.data),
+        static_cast<const float *>(g.data), static_cast<const float *>(beta.data), T, qk_heads, value_heads, khat, qhat,
+        tmat, pmat, rec);
+  };
+  if (products == Products::TensorCores) {
+    prepare(gdn_prefill_prepare_kernel<true>);
+  } else {
+    prepare(gdn_prefill_prepare_kernel<false>);
+  }
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) throw std::runtime_error(std::string("gdn_prefill: prepare launch: ") + cudaGetErrorString(err));
 
