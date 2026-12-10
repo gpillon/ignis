@@ -273,10 +273,12 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   // GitHub #880: a chunk's FP8 activations (fn_linear) beside the peak of the op that calls it, at
   // the widest input a matrix that takes them reads (the GDN's and the attention's output
   // projections'). GitHub #942: INT8 activations take the same bytes (ignis_dense_rowscale_
-  // activation_bytes: codes, then the scales, each 256-byte aligned).
+  // activation_bytes: codes, then the scales, each 256-byte aligned), and its lever the split's
+  // workspace beside them (ignis_dense_rowscale_split_bytes: the card's SMs' partial sums).
   if (fn.prompt_fp8 || fn.prompt_int8) {
     const int32_t widest = std::max({g.hidden, g.gdn_value_heads * g.gdn_head_dim, g.q_heads * g.head_dim});
     s.prefill_scratch += fp8_activation_bytes(chunk, widest);
+    if (fn.prompt_int8) s.prefill_scratch += aligned(ignis_dense_rowscale_split_bytes());
   }
   // GitHub #941: the shared expert's own workspace, on the MoE line (its branch runs beside the
   // router and the experts, which take the prefill scratch). GitHub #942: on INT8 activations its

@@ -243,6 +243,23 @@ typedef struct ignis_dense_rowscale_output {
 int32_t ignis_dense_rowscale_gemm(const void *dense, uint32_t in, uint32_t out, const void *activations,
                                   uint32_t tokens, const ignis_dense_rowscale_output *y, void *stream);
 
+/* The split's workspace on the current device (GitHub #942's lever): its arrival counters and one
+ * int32 tile of partial sums an SM, align256(24 sms) + sms * 131,072 bytes (22,286,336 on 170
+ * SMs); 0 when the device cannot be read. The same at every shape and width. */
+uint64_t ignis_dense_rowscale_split_bytes(void);
+
+/* y = W x, a prompt call's product in one: ignis_dense_rowscale_quantize of x into `activations`
+ * (ignis_dense_rowscale_activation_bytes(in, tokens)), then the GEMM. Where the tile plan's last
+ * wave leaves SMs idle (tiles not a whole number of waves) and `split` is given (256-byte
+ * aligned, ignis_dense_rowscale_split_bytes() bytes, the call's own while it runs), the last
+ * tiles' main-loop stages are shared out over every SM, each tile's int32 partial sums added
+ * exactly by the CTA that arrives last, which runs the epilogue: y's bits are those of
+ * ignis_dense_rowscale_quantize then ignis_dense_rowscale_gemm, split or not (integer sums do not
+ * depend on their order). `split` NULL: the GEMM unsplit. No CTA waits on one not yet running. */
+int32_t ignis_dense_rowscale_linear(const void *x, uint32_t tokens, const void *dense, uint32_t in, uint32_t out,
+                                    void *activations, void *split, const ignis_dense_rowscale_output *y,
+                                    void *stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -44,6 +44,13 @@
 //                                       both by int8_quant.cuh's rules (W8, A8);
 //   dense_rowscale_gemm_kernel<BM, NST> dense_prefill_gemm_kernel's tile and main loop, with an
 //                                       epilogue of per-token and per-row scales, BF16 or fp32.
+// and #942's lever, one more (ignis_dense_rowscale_linear):
+//   dense_rowscale_split_kernel<BM, NST> the same tiles, the main loop and the epilogue, with the
+//                                       last wave split: its CTAs share the last tiles' stages
+//                                       out, each tile's int32 partial sums added exactly by the
+//                                       CTA that arrives last, so a card whose SM count the tiles
+//                                       do not divide keeps every SM busy to the end; the bits
+//                                       are the unsplit kernel's.
 // None of them has a tensor-core form but the s8 x s8 -> s32 MMA (the full-rate rule of spec
 // #503); the SASS check of #512 holds them to it.
 
@@ -566,6 +573,42 @@ __device__ __forceinline__ void mainloop(const GemmParams &p, uint32_t base, con
   ignis_moe::cp_async_wait<0>();
 }
 
+// GitHub #942's lever: mainloop over stages [kb, ke) of the tile only (ke > kb), the same steps.
+// A copy, not a refactor of mainloop: the 27B's kernel keeps its PTX.
+template <int BM, int NST>
+__device__ __forceinline__ void mainloop_range(const GemmParams &p, uint32_t base, const int8_t *wcol, int row0, int wm,
+                                               int wn, int kb, int ke, int32_t (&acc)[Tile<BM>::kMI][Tile<BM>::kNI][4]) {
+  using C = Tile<BM>;
+#pragma unroll
+  for (int s = 0; s < NST - 1; ++s) {
+    if (kb + s < ke) load_stage<BM>(p, base + s * C::kStage, kb + s, row0, wcol);
+    ignis_moe::cp_async_commit();
+  }
+  uint32_t a0[C::kMI][4], b0[C::kNI / 2][4], a1[C::kMI][4], b1[C::kNI / 2][4];
+  ignis_moe::cp_async_wait<NST - 2>();
+  __syncthreads();
+  load_frags<BM>(base, 0, wm, wn, a0, b0);
+  const uint32_t last = base + (NST - 1) * C::kStage;
+  uint32_t rd = base, wr = last;
+#pragma unroll 1
+  for (int kt = kb; kt < ke; ++kt) {
+    load_frags<BM>(rd, 1, wm, wn, a1, b1);
+    const int pf = kt + NST - 1;
+    if (pf < ke) load_stage<BM>(p, wr, pf, row0, wcol);
+    ignis_moe::cp_async_commit();
+    wr = wr == last ? base : wr + C::kStage;
+    mma_frags<BM>(a0, b0, acc);
+    rd = rd == last ? base : rd + C::kStage;
+    if (kt + 1 < ke) {
+      ignis_moe::cp_async_wait<NST - 2>();
+      __syncthreads();
+      load_frags<BM>(rd, 0, wm, wn, a0, b0);
+    }
+    mma_frags<BM>(a1, b1, acc);
+  }
+  ignis_moe::cp_async_wait<0>();
+}
+
 // The tile's epilogue from its full-K accumulators: with p.acc the int32 accumulators, else one
 // m16 block of every warp row at a time through shared memory -- y = acc scale sw + off scale sum
 // per token in fp32 -- then each 128-column row back through the Hadamard, svh, and BF16 out as
@@ -725,12 +768,17 @@ __global__ void __launch_bounds__(kConvertThreads) dense_rowscale_convert_kernel
 
 // One CTA per token: the row's amax over the whole K, then its INT8 codes with no rotation, the row
 // read again from L1 (ignis_dense_prefill.h's row-scale A8). A row holding an Inf or a NaN gets
-// zero codes and a NaN scale.
+// zero codes and a NaN scale. GitHub #942's lever: CTA 0 also zeroes `zero` (the split GEMM's
+// arrival counters, `zero_words` of them) for the GEMM that follows on the stream.
 __global__ void __launch_bounds__(kThreads) dense_rowscale_a8_kernel(const __nv_bfloat16 *x, int tokens, int in,
-                                                                     int8_t *q, float *scale) {
+                                                                     int8_t *q, float *scale, uint32_t *zero,
+                                                                     int zero_words) {
   __shared__ float s_max[kWarps];
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
+  if (blockIdx.x == 0) {
+    for (int i = threadIdx.x; i < zero_words; i += kThreads) zero[i] = 0;
+  }
   const int nb = in / 128;
   const int t = blockIdx.x;
   const __nv_bfloat16 *row = x + static_cast<size_t>(t) * in;
@@ -866,6 +914,161 @@ __global__ void __launch_bounds__(kThreads, 1) dense_rowscale_gemm_kernel(const 
   rowscale_epilogue<BM>(rp, smem, row0, tn, wm, wn, acc);
 }
 
+// ---- the split last wave (GitHub #942's lever) ---------------------------------------------------
+
+// One CTA's partial sums of a 256-row tile: what a slot of the split's workspace holds.
+constexpr int kSlotBytes = 256 * kBlockN * 4;
+
+// The split's workspace for `sms` SMs: count, done and started [2 sms] each (one each a split tile:
+// at most a wave plus the leftover tiles), then a slot an SM.
+constexpr int kSplitCounters = 3;
+__host__ __device__ __forceinline__ uint64_t split_counter_bytes(int sms) {
+  return (4ull * kSplitCounters * 2 * sms + 255) / 256 * 256;
+}
+
+struct SplitParams {
+  RowScaleParams rp;
+  int dp_tiles;     // tiles 0 .. dp_tiles - 1 run whole, one CTA each (blocks 0 .. dp_tiles - 1)
+  int ctas;         // the blocks after them, sharing the other tiles' stages
+  uint32_t *count;    // [2 sms] a split tile's arrivals, zeroed by the A8 launch before
+  uint32_t *done;     // [2 sms] a split tile's partial sums written
+  uint32_t *started;  // [2 sms] a split tile's CTAs but its first that have begun their stages of it
+  int4 *slots;        // [sms][kSlotBytes / 16]
+};
+
+// The tile at raster index `tile`.
+__device__ __forceinline__ void tile_at(const GemmParams &p, int tile, int &tm, int &tn) {
+  tm = p.raster == kTokensFastest ? tile % p.mt : tile / p.nt;
+  tn = p.raster == kTokensFastest ? tile / p.mt : tile % p.nt;
+}
+
+// The CTA of the split whose stages include stage g of the split's run: CTA c has stages
+// [c q + min(c, rem), ...), q + 1 of them for c < rem, else q.
+__device__ __forceinline__ int split_cta_of(int g, int q, int rem) {
+  const int big = rem * (q + 1);
+  return g < big ? g / (q + 1) : rem + (g - big) / q;
+}
+
+// The partial sums of a split tile u, shared by CTAs first .. first + n - 1: the arrival's ticket;
+// an arrival before the last writes its sums to slot first + ticket (its live rows only) and
+// counts itself done; the last waits for those done (each already running: it took its ticket
+// first), adds their slots to its own sums, int32 and exact in any order, and returns true: it
+// runs the tile's epilogue. The tile's first CTA (`owner`, its stages from the tile's first, at
+// the end of its run, the others' at the start of theirs) takes its ticket last when every other
+// CTA of the tile has begun its stages of it (`started`, so each runs and takes its ticket), so the
+// tile's epilogue is its owner's and no CTA runs two while another runs none; when one has not
+// begun (not yet resident) it takes its ticket at once and the last arrival finishes the tile.
+template <int BM>
+__device__ __forceinline__ bool split_arrive(const SplitParams &sp, int u, int first, int n, bool owner, int row0,
+                                             int wm, int32_t (&acc)[Tile<BM>::kMI][Tile<BM>::kNI][4],
+                                             uint32_t *s_ticket) {
+  using C = Tile<BM>;
+  const GemmParams &p = sp.rp.g;
+  const int tid = threadIdx.x;
+  if (tid == 0) {
+    if (owner && static_cast<int>(atomicAdd(&sp.started[u], 0u)) == n - 1) {
+      while (static_cast<int>(atomicAdd(&sp.count[u], 0u)) < n - 1) __nanosleep(64);
+    }
+    *s_ticket = atomicAdd(&sp.count[u], 1u);
+  }
+  __syncthreads();
+  const int ticket = static_cast<int>(*s_ticket);
+  if (ticket + 1 < n) {
+    int4 *slot = sp.slots + static_cast<size_t>(first + ticket) * (kSlotBytes / 16);
+#pragma unroll
+    for (int i = 0; i < C::kMI; ++i) {
+      if (row0 + wm * C::kWM + 16 * i >= p.tokens) continue;
+#pragma unroll
+      for (int j = 0; j < C::kNI; ++j) {
+        __stcg(slot + (i * C::kNI + j) * kThreads + tid, make_int4(acc[i][j][0], acc[i][j][1], acc[i][j][2], acc[i][j][3]));
+      }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) atomicAdd(&sp.done[u], 1u);
+    return false;
+  }
+  if (tid == 0) {
+    while (static_cast<int>(atomicAdd(&sp.done[u], 0u)) < n - 1) __nanosleep(64);
+    __threadfence();
+  }
+  __syncthreads();
+  for (int k = 0; k + 1 < n; ++k) {
+    const int4 *slot = sp.slots + static_cast<size_t>(first + k) * (kSlotBytes / 16);
+#pragma unroll
+    for (int i = 0; i < C::kMI; ++i) {
+      if (row0 + wm * C::kWM + 16 * i >= p.tokens) continue;
+#pragma unroll
+      for (int j = 0; j < C::kNI; ++j) {
+        const int4 v = __ldcg(slot + (i * C::kNI + j) * kThreads + tid);
+        acc[i][j][0] += v.x;
+        acc[i][j][1] += v.y;
+        acc[i][j][2] += v.z;
+        acc[i][j][3] += v.w;
+      }
+    }
+  }
+  return true;
+}
+
+// Blocks below dp_tiles: dense_rowscale_gemm_kernel's tile. The `ctas` after them: CTA c runs
+// stages [c q + min(c, rem), ...) of the split tiles' stages laid end to end (tile after tile, each
+// tile's from its first), a segment a tile it touches; a segment that is its whole tile runs the
+// epilogue, else split_arrive decides who does.
+template <int BM, int NST>
+__global__ void __launch_bounds__(kThreads, 1) dense_rowscale_split_kernel(const __grid_constant__ SplitParams sp) {
+  using C = Tile<BM>;
+  const RowScaleParams &rp = sp.rp;
+  const GemmParams &p = rp.g;
+  extern __shared__ __align__(128) uint8_t smem[];
+  __shared__ uint32_t s_ticket;
+  const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  const int warp = threadIdx.x >> 5;
+  const int wm = warp / C::kWarpsN;
+  const int wn = warp % C::kWarpsN;
+  const int iters = p.in / kBlockK;
+  const size_t col_bytes = static_cast<size_t>(iters) * kBlockBytes;
+  int32_t acc[C::kMI][C::kNI][4];
+  int tm, tn;
+  const int b = static_cast<int>(blockIdx.x);
+  if (b < sp.dp_tiles) {
+#pragma unroll
+    for (int i = 0; i < C::kMI; ++i)
+#pragma unroll
+      for (int n = 0; n < C::kNI; ++n) acc[i][n][0] = acc[i][n][1] = acc[i][n][2] = acc[i][n][3] = 0;
+    tile_at(p, b, tm, tn);
+    mainloop<BM, NST>(p, base, p.w + static_cast<size_t>(tn) * col_bytes, tm * BM, wm, wn, acc);
+    rowscale_epilogue<BM>(rp, smem, tm * BM, tn, wm, wn, acc);
+    return;
+  }
+  const int c = b - sp.dp_tiles;
+  const int total = (p.mt * p.nt - sp.dp_tiles) * iters;
+  const int q = total / sp.ctas;
+  const int rem = total % sp.ctas;
+  const int g1 = (c + 1) * q + min(c + 1, rem);
+  for (int g = c * q + min(c, rem); g < g1;) {
+    const int u = g / iters;
+    const int kb = g - u * iters;
+    const int ke = min(iters, g1 - u * iters);
+#pragma unroll
+    for (int i = 0; i < C::kMI; ++i)
+#pragma unroll
+      for (int n = 0; n < C::kNI; ++n) acc[i][n][0] = acc[i][n][1] = acc[i][n][2] = acc[i][n][3] = 0;
+    tile_at(p, sp.dp_tiles + u, tm, tn);
+    const int row0 = tm * BM;
+    const int first = split_cta_of(u * iters, q, rem);
+    const int n = split_cta_of(u * iters + iters - 1, q, rem) - first + 1;
+    if (n > 1 && c != first && threadIdx.x == 0) atomicAdd(&sp.started[u], 1u);
+    // The last segment's epilogue or slot reads are done with the shared memory and the ticket.
+    __syncthreads();
+    mainloop_range<BM, NST>(p, base, p.w + static_cast<size_t>(tn) * col_bytes, row0, wm, wn, kb, ke, acc);
+    if (n == 1 || split_arrive<BM>(sp, u, first, n, c == first, row0, wm, acc, &s_ticket)) {
+      rowscale_epilogue<BM>(rp, smem, row0, tn, wm, wn, acc);
+    }
+    g = (u + 1) * iters;
+  }
+}
+
 // ---- host --------------------------------------------------------------------------------------
 
 constexpr int kMaxDevices = 64;
@@ -930,6 +1133,19 @@ template <int BM, int NST> int32_t prepare_one(State &st) {
                 std::to_string(NST) + " stages does not fit an SM");
   }
   st.rowscale_resident[BM == 128 ? 1 : 0][NST == 4 ? 1 : 0] = n;
+  // GitHub #942's lever: the split one, its own resident CTAs (the plan splits where it is 1).
+  err = cudaFuncSetAttribute(dense_rowscale_split_kernel<BM, NST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             gemm_smem<BM, NST>());
+  if (err != cudaSuccess) {
+    return fail(std::string("ignis_dense_prefill_prepare: split row-scale GEMM attributes: ") + cudaGetErrorString(err));
+  }
+  n = 0;
+  err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, dense_rowscale_split_kernel<BM, NST>, kThreads, gemm_smem<BM, NST>());
+  if (err != cudaSuccess || n < 1) {
+    return fail("ignis_dense_prefill_prepare: the " + std::to_string(BM) + "-token split row-scale GEMM at " +
+                std::to_string(NST) + " stages does not fit an SM");
+  }
+  st.split_resident[BM == 128 ? 1 : 0][NST == 4 ? 1 : 0] = n;
   return 0;
 }
 
@@ -940,6 +1156,11 @@ template <int BM, int NST> cudaError_t launch_gemm(const GemmParams &p, cudaStre
 
 template <int BM, int NST> cudaError_t launch_rowscale_gemm(const RowScaleParams &p, cudaStream_t s) {
   dense_rowscale_gemm_kernel<BM, NST><<<p.g.mt * p.g.nt, kThreads, gemm_smem<BM, NST>(), s>>>(p);
+  return cudaGetLastError();
+}
+
+template <int BM, int NST> cudaError_t launch_split(const SplitParams &p, cudaStream_t s) {
+  dense_rowscale_split_kernel<BM, NST><<<p.dp_tiles + p.ctas, kThreads, gemm_smem<BM, NST>(), s>>>(p);
   return cudaGetLastError();
 }
 
@@ -1110,9 +1331,10 @@ State rowscale_state(const State &st) {
   return out;
 }
 
-int32_t rowscale_gemm_at(const char *op, const Plan &pl, const void *dense, uint32_t in, uint32_t out,
-                         const void *activations, uint32_t tokens, const ignis_dense_rowscale_output *y,
-                         int32_t *acc, uint32_t ldacc, void *stream) {
+// A row-scale GEMM's parameters at `pl`, after its argument checks.
+int32_t rowscale_params(const char *op, const Plan &pl, const void *dense, uint32_t in, uint32_t out,
+                        const void *activations, uint32_t tokens, const ignis_dense_rowscale_output *y, int32_t *acc,
+                        uint32_t ldacc, RowScaleParams &rp) {
   if (!valid_shape(in, out)) return fail(std::string(op) + ": in and out must be positive multiples of 128");
   if (tokens == 0) return fail(std::string(op) + ": tokens must be positive");
   if (!aligned(dense, 256) || !aligned(activations, 256)) {
@@ -1122,7 +1344,7 @@ int32_t rowscale_gemm_at(const char *op, const Plan &pl, const void *dense, uint
       (pl.raster != kTokensFastest && pl.raster != kOutputsFastest)) {
     return fail(std::string(op) + ": no GEMM at that tile plan");
   }
-  RowScaleParams rp{};
+  rp = RowScaleParams{};
   GemmParams &p = rp.g;
   p.a = static_cast<const int8_t *>(activations);
   p.w = static_cast<const int8_t *>(dense);
@@ -1158,12 +1380,125 @@ int32_t rowscale_gemm_at(const char *op, const Plan &pl, const void *dense, uint
     p.split = static_cast<int>(y->split);
     rp.y_f32 = static_cast<int>(y->y_f32);
   }
+  return 0;
+}
+
+int32_t rowscale_gemm_at(const char *op, const Plan &pl, const void *dense, uint32_t in, uint32_t out,
+                         const void *activations, uint32_t tokens, const ignis_dense_rowscale_output *y,
+                         int32_t *acc, uint32_t ldacc, void *stream) {
+  RowScaleParams rp;
+  if (rowscale_params(op, pl, dense, in, out, activations, tokens, y, acc, ldacc, rp) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   cudaError_t err;
   if (pl.bm == 256) {
     err = pl.stages == 4 ? launch_rowscale_gemm<256, 4>(rp, s) : launch_rowscale_gemm<256, 3>(rp, s);
   } else {
     err = pl.stages == 4 ? launch_rowscale_gemm<128, 4>(rp, s) : launch_rowscale_gemm<128, 3>(rp, s);
+  }
+  if (err != cudaSuccess) return fail(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
+  return 0;
+}
+
+// GitHub #942's lever: what a split costs beyond its stages: kSplitFixupStages stages of its own
+// tile (a CTA's second segment's pipeline fill, an arrival's partial sums written and the
+// finisher's reads of them, 128 KiB a slot at BM 256, 64 at 128) and kSplitFixupFixed 256-row
+// stages whatever the tile (the slowest SM's lag behind the mean once every SM runs, ~10% on the
+// RTX 5090 under Nsight Compute, and the L2's operand feed shared by every SM instead of a partial
+// wave's). Fitted to ignis_kernel_fp8_prefill_bench's int8-whole against int8 and int8-split at 16,
+// 512, 2,048, 4,096 and 8,192 tokens on the RTX 5090 (2026-12-10): the pairs from 2 to 4 and from
+// 9 to 12 tie, each picking within 0.05% of the faster timed candidate of every kind at every width
+// (pairs that pick a candidate never timed left out); 3 and 10 their middle.
+constexpr long long kSplitFixupStages = 3;
+constexpr long long kSplitFixupFixed = 10;
+
+SplitPlan rowscale_plan(const State &st, uint32_t tokens, uint32_t in, uint32_t out) {
+  return rowscale_plan_at(st, tokens, in, out, kSplitFixupStages, kSplitFixupFixed);
+}
+
+SplitPlan rowscale_plan_at(const State &st, uint32_t tokens, uint32_t in, uint32_t out, long long fixup_stages,
+                           long long fixup_fixed) {
+  const State rs = rowscale_state(st);
+  SplitPlan best;
+  best.plan = plan(rs, tokens, in, out);
+  const long long iters = in / kBlockK;
+  const long long nt = out / kBlockN;
+  const auto weight = [](int bm) { return bm == 128 ? kTile128RowCostPercent : 100LL; };
+  // The whole plan's cost: its waves of resident CTAs, each the tile's stages, in stage-rows.
+  {
+    const int bm = best.plan.bm;
+    const long long tiles = (static_cast<long long>(tokens) + bm - 1) / bm * nt;
+    const long long slots = static_cast<long long>(rs.resident[bm == 128 ? 1 : 0][best.plan.stages == 4 ? 1 : 0]) * rs.sms;
+    best.split = Split{};
+    long long best_cost = (tiles + slots - 1) / slots * iters * bm * weight(bm);
+    const bool long_k = in >= 8192;
+    for (const int bm2 : kTileHeights) {
+      const int stages = bm2 == 128 || long_k ? 4 : 3;
+      if (st.split_resident[bm2 == 128 ? 1 : 0][stages == 4 ? 1 : 0] != 1) continue;
+      const long long S = st.sms;
+      const long long t2 = (static_cast<long long>(tokens) + bm2 - 1) / bm2 * nt;
+      if (t2 % S == 0) continue;
+      const long long dp = t2 / S > 0 ? (t2 / S - 1) * S : 0;
+      const long long work = (t2 - dp) * iters;
+      if (work < S) continue;
+      const long long cost = (dp / S * iters + (work + S - 1) / S + fixup_stages) * bm2 * weight(bm2) + fixup_fixed * 256 * 100;
+      if (cost < best_cost) {
+        best_cost = cost;
+        best.plan.bm = bm2;
+        best.plan.stages = stages;
+        best.split = Split{static_cast<int>(dp), static_cast<int>(S)};
+      }
+    }
+  }
+  return best;
+}
+
+int32_t rowscale_linear_at(const char *op, const SplitPlan &sp, const void *x, uint32_t tokens, const void *dense,
+                           uint32_t in, uint32_t out, void *activations, void *split,
+                           const ignis_dense_rowscale_output *y, void *stream) {
+  State st;
+  if (state(op, &st) != 0) return -1;
+  if (y == nullptr) return fail(std::string(op) + ": no output");
+  RowScaleParams rp;
+  if (rowscale_params(op, sp.plan, dense, in, out, activations, tokens, y, nullptr, 0, rp) != 0) return -1;
+  if (!aligned(x, 16)) return fail(std::string(op) + ": x must be 16-byte aligned");
+  const bool splits = split != nullptr && sp.split.ctas > 0;
+  if (split != nullptr && !aligned(split, 256)) return fail(std::string(op) + ": the split's workspace must be 256-byte aligned");
+  SplitParams k{};
+  k.rp = rp;
+  if (splits) {
+    const long long tiles = static_cast<long long>(rp.g.mt) * rp.g.nt;
+    const long long split_tiles = tiles - sp.split.dp_tiles;
+    if (sp.split.ctas > st.sms || sp.split.dp_tiles < 0 || split_tiles < 1 || split_tiles > 2LL * st.sms ||
+        split_tiles * (in / kBlockK) < sp.split.ctas) {
+      return fail(std::string(op) + ": a split of " + std::to_string(sp.split.dp_tiles) + " whole tiles and " +
+                  std::to_string(sp.split.ctas) + " CTAs over " + std::to_string(tiles) + " tiles of " +
+                  std::to_string(in / kBlockK) + " stages: at most " + std::to_string(st.sms) +
+                  " CTAs, 1 to twice that tiles split, a stage a CTA or more");
+    }
+    k.dp_tiles = sp.split.dp_tiles;
+    k.ctas = sp.split.ctas;
+    k.count = static_cast<uint32_t *>(split);
+    k.done = k.count + 2 * st.sms;
+    k.started = k.done + 2 * st.sms;
+    k.slots = reinterpret_cast<int4 *>(static_cast<char *>(split) + split_counter_bytes(st.sms));
+  }
+  const cudaStream_t s = static_cast<cudaStream_t>(stream);
+  auto *q = static_cast<int8_t *>(activations);
+  dense_rowscale_a8_kernel<<<tokens, kThreads, 0, s>>>(static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens),
+                                                       static_cast<int>(in), q, const_cast<float *>(rp.g.scale),
+                                                       splits ? k.count : nullptr, splits ? kSplitCounters * 2 * st.sms : 0);
+  if (check_launch(op) != 0) return -1;
+  cudaError_t err;
+  if (!splits) {
+    if (sp.plan.bm == 256) {
+      err = sp.plan.stages == 4 ? launch_rowscale_gemm<256, 4>(rp, s) : launch_rowscale_gemm<256, 3>(rp, s);
+    } else {
+      err = sp.plan.stages == 4 ? launch_rowscale_gemm<128, 4>(rp, s) : launch_rowscale_gemm<128, 3>(rp, s);
+    }
+  } else if (sp.plan.bm == 256) {
+    err = sp.plan.stages == 4 ? launch_split<256, 4>(k, s) : launch_split<256, 3>(k, s);
+  } else {
+    err = sp.plan.stages == 4 ? launch_split<128, 4>(k, s) : launch_split<128, 3>(k, s);
   }
   if (err != cudaSuccess) return fail(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
   return 0;
@@ -1400,7 +1735,7 @@ extern "C" int32_t ignis_dense_rowscale_quantize(const void *x, uint32_t tokens,
   auto *q = static_cast<int8_t *>(activations);
   auto *scale = reinterpret_cast<float *>(q + ignis_tl::align256(static_cast<uint64_t>(tokens) * in));
   dense_rowscale_a8_kernel<<<tokens, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-      static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(in), q, scale);
+      static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(in), q, scale, nullptr, 0);
   return check_launch(op);
 }
 
@@ -1412,4 +1747,31 @@ extern "C" int32_t ignis_dense_rowscale_gemm(const void *dense, uint32_t in, uin
   if (y == nullptr) return fail(std::string(op) + ": no output");
   return rowscale_gemm_at(op, plan(rowscale_state(st), tokens, in, out), dense, in, out, activations, tokens, y, nullptr,
                           0, stream);
+}
+
+extern "C" uint64_t ignis_dense_rowscale_split_bytes(void) {
+  int device = 0, sms = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
+    return 0;
+  }
+  return split_counter_bytes(sms) + static_cast<uint64_t>(sms) * kSlotBytes;
+}
+
+extern "C" int32_t ignis_dense_rowscale_linear(const void *x, uint32_t tokens, const void *dense, uint32_t in, uint32_t out,
+                                               void *activations, void *split, const ignis_dense_rowscale_output *y,
+                                               void *stream) {
+  const char *op = "ignis_dense_rowscale_linear";
+  State st;
+  if (state(op, &st) != 0) return -1;
+  if (!valid_shape(in, out) || tokens == 0) {
+    return fail(std::string(op) + ": in and out must be positive multiples of 128, tokens positive");
+  }
+  SplitPlan sp;
+  if (split != nullptr) {
+    sp = rowscale_plan(st, tokens, in, out);
+  } else {
+    sp.plan = plan(rowscale_state(st), tokens, in, out);
+  }
+  return rowscale_linear_at(op, sp, x, tokens, dense, in, out, activations, split, y, stream);
 }

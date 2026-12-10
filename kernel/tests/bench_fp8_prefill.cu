@@ -17,10 +17,16 @@
 // timing, as a load does, then in every call the activations quantized per token to INT8 and the
 // dense prefill's integer GEMM, BF16 out (fp32 for the shared expert, whose gate and up are one copy
 // written through the split into two outputs, as served, with no SwiGLU). A kind whose outputs are
-// not a multiple of 128 (the GDN's a and b) has no such copy and prints a line saying so.
+// not a multiple of 128 (the GDN's a and b) has no such copy and prints a line saying so. GitHub
+// #942's lever: `int8` runs each call as served, ignis_dense_rowscale_linear with the split's
+// workspace (its last wave split where the plan splits it); `int8-whole` the two ops before it,
+// quantize then ignis_dense_rowscale_gemm, the GEMM never split: the same bits, the lever's
+// before and after; `int8-split` the split wherever the stages alone favour it (its fixed cost
+// taken as nothing), what calibrates that cost.
 //   ignis_kernel_fp8_prefill_bench [qwen4-35b-a3b|flash-next] [tokens a chunk] [replays]
-//                                  [served|portable|tile0|tile1|tile2|w8a8|int8]
+//                                  [served|portable|tile0|tile1|tile2|w8a8|int8|int8-whole|int8-split]
 
+#include "dense_prefill_internal.cuh"
 #include "fp8_test_common.h"
 #include "ignis_dense_prefill.h"
 #include "ignis_fp8_linear.h"
@@ -201,7 +207,8 @@ int main(int argc, char **argv) {
   const int tokens = argc > 2 ? std::atoi(argv[2]) : 2048;
   const int replays = argc > 3 ? std::atoi(argv[3]) : 10;
   const std::string route = argc > 4 ? argv[4] : "served";
-  const bool w8a8 = route == "w8a8", portable = route == "portable", int8 = route == "int8";
+  const bool w8a8 = route == "w8a8", portable = route == "portable", whole = route == "int8-whole",
+             forced = route == "int8-split", int8 = route == "int8" || whole || forced;
   const int tile = route.size() == 5 && route.rfind("tile", 0) == 0 ? route[4] - '0' : -1;
   const Model *m = nullptr;
   for (const Model &c : kModels) {
@@ -210,7 +217,8 @@ int main(int argc, char **argv) {
   if (m == nullptr || tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 ||
       (route != "served" && !w8a8 && !portable && !int8 && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
     std::fprintf(stderr,
-                 "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] [served|portable|tile0|tile1|tile2|w8a8|int8]\n",
+                 "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] "
+                 "[served|portable|tile0|tile1|tile2|w8a8|int8|int8-whole|int8-split]\n",
                  argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
   }
@@ -242,6 +250,21 @@ int main(int argc, char **argv) {
   DeviceBytes y(std::max(static_cast<size_t>(tokens) * widest_out * 4, static_cast<size_t>(16) * m->vocab * 2));
   DeviceBytes codes(static_cast<size_t>(tokens) * widest_in), scales(static_cast<size_t>(tokens) * 4);
   DeviceBytes act(int8 ? ignis_dense_rowscale_activation_bytes(widest_in, tokens) : 0);
+  DeviceBytes split(int8 && !whole ? ignis_dense_rowscale_split_bytes() : 0);
+  // An INT8 call: as served (the split's workspace), or under int8-whole the ops unsplit.
+  auto int8_call = [&](const void *dense, int cols, int rows, int n, const ignis_dense_rowscale_output &out, const char *name) {
+    if (whole) {
+      check_dense(ignis_dense_rowscale_quantize(x.p, n, cols, act.p, stream), name);
+      check_dense(ignis_dense_rowscale_gemm(dense, cols, rows, act.p, n, &out, stream), name);
+    } else if (forced) {
+      ignis_dense::State st;
+      check_dense(ignis_dense::state(name, &st), name);
+      const ignis_dense::SplitPlan sp = ignis_dense::rowscale_plan_at(st, n, cols, rows, 0, 0);
+      check_dense(ignis_dense::rowscale_linear_at(name, sp, x.p, n, dense, cols, rows, act.p, split.p, &out, stream), name);
+    } else {
+      check_dense(ignis_dense_rowscale_linear(x.p, n, dense, cols, rows, act.p, split.p, &out, stream), name);
+    }
+  };
   fill_bf16<<<1024, 256>>>(static_cast<uint16_t *>(x.p), x.bytes / 2, 0x822u);
   MOE_CUDA(cudaGetLastError());
   MOE_CUDA(cudaDeviceSynchronize());
@@ -251,8 +274,7 @@ int main(int argc, char **argv) {
   auto product = [&](const Weights &w, int l, int n, int y_f32, const char *name) {
     if (int8) {
       const ignis_dense_rowscale_output out{y.p, static_cast<uint32_t>(w.rows), static_cast<uint32_t>(y_f32), 0, 0, nullptr};
-      check_dense(ignis_dense_rowscale_quantize(x.p, n, w.cols, act.p, stream), name);
-      check_dense(ignis_dense_rowscale_gemm(w.int8[l].p, w.cols, w.rows, act.p, n, &out, stream), name);
+      int8_call(w.int8[l].p, w.cols, w.rows, n, out, name);
       return;
     }
     if (portable) {
@@ -295,8 +317,7 @@ int main(int argc, char **argv) {
            if (int8) {
              auto *y1 = static_cast<char *>(y.p) + static_cast<size_t>(tokens) * m->shared * 4;
              const ignis_dense_rowscale_output out{y.p, static_cast<uint32_t>(m->shared), 1, static_cast<uint32_t>(m->shared), 0, y1};
-             check_dense(ignis_dense_rowscale_quantize(x.p, tokens, H, act.p, stream), "swiglu");
-             check_dense(ignis_dense_rowscale_gemm(sg.int8[l].p, H, 2 * m->shared, act.p, tokens, &out, stream), "swiglu");
+             int8_call(sg.int8[l].p, H, 2 * m->shared, tokens, out, "swiglu");
              return;
            }
            if (!w8a8) {

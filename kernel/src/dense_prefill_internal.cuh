@@ -32,7 +32,43 @@ struct State {
   int sms = 0;  // 0: not prepared
   int resident[2][2] = {};
   int rowscale_resident[2][2] = {};
+  int split_resident[2][2] = {};  // GitHub #942's lever: the split row-scale GEMM's
 };
+
+// GitHub #942's lever: how a row-scale GEMM splits its last wave. Tiles 0 .. dp_tiles - 1 (in the
+// plan's raster order) run whole, one CTA each; the `ctas` CTAs after them share the remaining
+// tiles' main-loop stages out evenly, a tile's partial sums added by the CTA that arrives last.
+// ctas 0: no split.
+struct Split {
+  int dp_tiles = 0;
+  int ctas = 0;
+};
+
+struct SplitPlan {
+  Plan plan;
+  Split split;
+};
+
+// A row-scale call's plan with its split (ignis_dense_rowscale_linear's rule): the whole-tile
+// plan (plan() on the row-scale state), unless a tile height whose last wave is split, on a card
+// where that kernel runs one CTA an SM, costs fewer stages: its whole waves but the last, then
+// its last wave and the leftover tiles shared out over the SMs, plus kSplitFixupStages of its
+// stages and kSplitFixupFixed 256-row stages (dense_prefill.cu), a 128-row tile's rows weighed as
+// in plan().
+SplitPlan rowscale_plan(const State &st, uint32_t tokens, uint32_t in, uint32_t out);
+
+// rowscale_plan with what a split costs beyond its stages given: `fixup_stages` of its tile's and
+// `fixup_fixed` 256-row stages (kSplitFixupStages and kSplitFixupFixed in rowscale_plan), so a
+// bench can time the split where it costs nothing.
+SplitPlan rowscale_plan_at(const State &st, uint32_t tokens, uint32_t in, uint32_t out, long long fixup_stages,
+                           long long fixup_fixed);
+
+// GitHub #942's lever: ignis_dense_rowscale_linear at `plan` (a split any the device's state
+// admits: ctas up to its SM count, the split tiles up to twice that, one stage a CTA or more),
+// after the same argument checks, so a test holds any split to the whole GEMM's bytes.
+int32_t rowscale_linear_at(const char *op, const SplitPlan &plan, const void *x, uint32_t tokens, const void *dense,
+                           uint32_t in, uint32_t out, void *activations, void *split,
+                           const ignis_dense_rowscale_output *y, void *stream);
 
 // GitHub #942: `st` with the row-scale GEMM's resident CTAs in place of the trellis GEMM's, the
 // State plan() reads for a row-scale call.
