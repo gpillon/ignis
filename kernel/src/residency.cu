@@ -1369,6 +1369,9 @@ bool lending(const ignis_residency_desc &d) {
 // Whether the pools' slots are extents: rebalancing moves them, lending adds the ring's.
 bool extents(const ignis_residency_desc &d) { return rebalancing(d) || lending(d); }
 
+// GitHub #934: whether the desc names the solo read's block before its ring.
+bool solo_block(const ignis_residency_desc &d) { return d.solo_narrow_bytes != 0 || d.solo_lent_bytes != 0; }
+
 // What a class's own slots are cut by: the rebalance's extent bytes, else the lend's.
 uint64_t own_extent_bytes(const ignis_residency_desc &d) {
   return rebalancing(d) ? d.rebalance.extent_bytes : d.lend.extent_bytes;
@@ -1554,13 +1557,22 @@ int32_t check_desc(const ignis_residency_desc *d) {
         return fail("residency: a class's capacity and lent slots must stay below 2^20");
       }
     }
-    if (lent_bytes(*d) > 2 * d->staging_half_bytes) {
+    if (lent_bytes(*d) > d->solo_lent_bytes + 2 * d->staging_half_bytes) {
       return fail("residency: the lent slots take " + std::to_string(lent_bytes(*d)) + " bytes, more than the " +
-                  std::to_string(2 * d->staging_half_bytes) + "-byte staging ring they are cut from");
+                  std::to_string(d->solo_lent_bytes + 2 * d->staging_half_bytes) +
+                  " bytes of the solo loan and the staging ring they are cut from");
     }
     if (extent_count(*d) > IGNIS_RESIDENCY_MAX_EXTENTS) {
       return fail("residency: the pools and the lent slots cut into " + std::to_string(extent_count(*d)) +
                   " extents, more than " + std::to_string(IGNIS_RESIDENCY_MAX_EXTENTS));
+    }
+  }
+  // GitHub #934: the solo read's block rides lending, before a ring.
+  if (solo_block(*d)) {
+    if (!lending(*d)) return fail("residency: the solo read's loan is lent with the ring: it needs lending");
+    if (d->staging_half_bytes == 0) return fail("residency: the solo read's block sits before a staging ring");
+    if (d->solo_narrow_bytes % 256 != 0 || d->solo_lent_bytes % 256 != 0) {
+      return fail("residency: the solo read's narrow and lent bytes must be multiples of 256");
     }
   }
   return 0;
@@ -1576,6 +1588,8 @@ struct ignis_residency {
   uint8_t *host_dev = nullptr;
   uint8_t *pool[kClasses] = {};
   uint8_t *ring = nullptr;
+  // GitHub #934: the solo read's block, the ring at its end (`ring` points into it); null without one.
+  uint8_t *block = nullptr;
   uint8_t *tables = nullptr;
   Carve layout{};
   Dev dev{};
@@ -1690,7 +1704,8 @@ int32_t ignis_residency_plan_bytes(const ignis_residency_desc *desc, ignis_resid
   for (uint32_t k = 0; k < kClasses; ++k) {
     plan->pools += round_up((static_cast<uint64_t>(desc->capacity[k]) + desc->pinned[k]) * desc->record_bytes[k]);
   }
-  plan->staging = round_up(2 * desc->staging_half_bytes);
+  // GitHub #934: the ring, after the solo read's block where the desc names one.
+  plan->staging = round_up(desc->solo_narrow_bytes + desc->solo_lent_bytes + 2 * desc->staging_half_bytes);
   plan->tables = carve(*desc).total;
   plan->total = plan->pools + plan->staging + plan->tables;
   return 0;
@@ -1815,7 +1830,17 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
     e = cudaMalloc(reinterpret_cast<void **>(&r->pool[k]), bytes);
     if (e != cudaSuccess) return cleanup(fail(std::string("residency: cudaMalloc of a class pool: ") + cudaGetErrorString(e)));
   }
-  if (d.staging_half_bytes > 0) {
+  if (solo_block(d)) {
+    // GitHub #934: [the program's narrow buffers | the loan | the ring], one allocation, so the
+    // solo width's buffers span the first two and the lent slots the last two.
+    e = cudaMalloc(reinterpret_cast<void **>(&r->block), d.solo_narrow_bytes + d.solo_lent_bytes + 2 * d.staging_half_bytes);
+    if (e != cudaSuccess) {
+      r->block = nullptr;
+      return cleanup(fail(std::string("residency: cudaMalloc of the solo read's block and the staging ring: ") +
+                          cudaGetErrorString(e)));
+    }
+    r->ring = r->block + d.solo_narrow_bytes + d.solo_lent_bytes;
+  } else if (d.staging_half_bytes > 0) {
     e = cudaMalloc(reinterpret_cast<void **>(&r->ring), 2 * d.staging_half_bytes);
     if (e != cudaSuccess) return cleanup(fail(std::string("residency: cudaMalloc of the staging ring: ") + cudaGetErrorString(e)));
   }
@@ -1860,14 +1885,16 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
       }
     }
     // Lending: the ring cut from its start, class after class, into each class's lent slots; not
-    // lent (no owner, no slots) until ignis_residency_lend.
+    // lent (no owner, no slots) until ignis_residency_lend. GitHub #934: from the solo read's
+    // loan's start where the block names one, the loan and the ring after it.
     auto *home = reinterpret_cast<uint32_t *>(image.data() + r->layout.lent_home);
     auto *cut = reinterpret_cast<uint32_t *>(image.data() + r->layout.lent_cut);
+    uint8_t *lent_base = r->ring - d.solo_lent_bytes;
     uint64_t offset = 0;
     for (uint32_t k = 0; k < kClasses; ++k) {
       for (uint32_t at = 0; at < d.lend.slots[k]; at += per_lent_extent(d, k), ++e) {
         const uint32_t n = std::min(per_lent_extent(d, k), d.lend.slots[k] - at);
-        base[e] = reinterpret_cast<unsigned long long>(r->ring + offset);
+        base[e] = reinterpret_cast<unsigned long long>(lent_base + offset);
         bytes[e] = static_cast<uint64_t>(n) * d.record_bytes[k];
         owner[e] = kNone;
         first[e] = 0;
@@ -1982,7 +2009,11 @@ void ignis_residency_free(ignis_residency *r) {
   if (r->prefetch_stream) cudaStreamDestroy(r->prefetch_stream);
   if (r->mirror_host) cudaHostUnregister(r->mirror_host);
   if (r->tables) cudaFree(r->tables);
-  if (r->ring) cudaFree(r->ring);
+  if (r->block) {
+    cudaFree(r->block);  // GitHub #934: the ring lies in it
+  } else if (r->ring) {
+    cudaFree(r->ring);
+  }
   for (uint32_t k = 0; k < kClasses; ++k) {
     if (r->pool[k]) cudaFree(r->pool[k]);
   }
@@ -2472,6 +2503,27 @@ int32_t ignis_residency_take_ring(ignis_residency *r, void *stream) {
   if (r == nullptr) return fail("residency: no residency");
   if (r->lent) {
     return fail("residency: the staging ring is lent to the class pools: hand it back first (ignis_residency_hand_back)");
+  }
+  return ignis_residency_join(r, stream);
+}
+
+int32_t ignis_residency_solo_block(const ignis_residency *r, void **base, uint64_t *narrow_bytes, uint64_t *wide_bytes) {
+  if (r == nullptr || base == nullptr || narrow_bytes == nullptr || wide_bytes == nullptr) {
+    return fail("residency: solo block arguments");
+  }
+  if (r->block == nullptr) return fail("residency: no solo read's block (the desc names none)");
+  *base = r->block;
+  *narrow_bytes = r->desc.solo_narrow_bytes;
+  *wide_bytes = r->desc.solo_narrow_bytes + r->desc.solo_lent_bytes;
+  return 0;
+}
+
+int32_t ignis_residency_take_solo(ignis_residency *r, void *stream) {
+  if (r == nullptr) return fail("residency: no residency");
+  if (r->block == nullptr) return fail("residency: no solo read's block (the desc names none)");
+  if (r->lent) {
+    return fail("residency: the solo read's loan is lent to the class pools with the ring: hand it back first "
+                "(ignis_residency_hand_back)");
   }
   return ignis_residency_join(r, stream);
 }

@@ -184,6 +184,44 @@ evicted and what they copied are counters of their own
 A card that holds every expert has no ring, and the 27B has no expert cache:
 both ignore the two settings, with no warning.
 
+### The solo read's loan
+
+From 0.12.0, an expert model whose experts stream and which lends its ring
+borrows the scratch a [solo width](context-and-speculation.md#the-solo-width)
+wider than its prefill chunk adds, instead of reserving it for the whole load:
+writing keeps the expert cache of a load at the chunk, and only a prompt read
+while no lane decodes pays for the wider width.
+
+- **The plan.** The `workspace` line holds the program's buffers at the
+  prefill chunk; the expert cache holds what the solo width adds over them
+  (about 0.91 GB from 2,048 to 8,192 on Qwen4-35B-A3B), so its line is the
+  one a load at the chunk plans, less the residency tables' 64 bytes a token
+  of the wider width. Those bytes sit before the staging ring and are lent
+  to the cache with it, as more LRU slots, from the first decode round on.
+- **The solo read.** The hand-back before a prefill gives them back with the
+  ring (the same eviction of each class's least recently used experts), and a
+  prompt read at the solo width carves its buffers there; a read at the chunk
+  leaves them unused. The read itself runs on the cache a load with the
+  scratch planned at load would have, at the same width, with the same bits.
+- **Where it comes from.** All of it from the expert cache's LRU slots, never
+  its fixed part, and none from the KV pool's free pages: a page's bytes are
+  spread over the pool's planes, in pieces too small for the scratch's
+  buffers. No extent moves between classes while it is out: a prefill
+  rebalances nothing.
+- **Where it runs.** A load whose solo width is wider than its chunk, whose
+  experts stream, and with `--vram-expert-lend on`. Otherwise the scratch is
+  planned at the solo width for the whole load, as before. An image encodes
+  in the scratch at the chunk and the ring, so a vision load's item bound is
+  the one at the chunk.
+
+The load logs `ignis.runtime.solo_loan`: `solo_loan` (`on` or `off`), the
+`prefill_chunk` and the `solo_width`, the program's buffers at the chunk
+(`narrow_bytes`) and the loan (`lent_bytes`), with what of it came from LRU
+slots (`from_lru_bytes`) and from free KV pages (`from_kv_pages_bytes`, 0).
+While lent, `ignis_expert_cache_lent_bytes` counts the loan with the ring.
+Why it is built this way:
+[ADR 0113](../../adr/0113-a-solo-read-borrows-the-scratch-its-width-adds-from-the-expert-caches-lru-and-gives-it-back.md).
+
 Qwen4-35B-A3B takes the expert cache's settings too, which the
 table marks Flash-Next only. On a 32 GB card its experts fit whole: it streams
 none and ignores them. On a smaller card, or under a smaller

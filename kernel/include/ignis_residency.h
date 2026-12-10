@@ -172,6 +172,15 @@ struct ignis_residency_desc {
                                              * slots (above); 0 with no host pool */
   struct ignis_residency_rebalance rebalance; /* all 0: the fixed split */
   struct ignis_residency_lend_desc lend;      /* all 0: nothing lent */
+  /* GitHub #934 (ADR 0113): the solo read's loan. Before the staging ring, in one block with it,
+   * the program's buffers at its prefill chunk (`solo_narrow_bytes`, never lent) and the bytes its
+   * buffers at the solo width add (`solo_lent_bytes`), lent to the class pools with the ring: the
+   * lent slots are cut from the block's `solo_narrow_bytes` on, over the loan and then the ring. A
+   * span wider than the chunk carves its buffers over the narrow part and the loan once the
+   * hand-back has run (ignis_residency_take_solo). Both multiples of 256; both 0: no block, the
+   * ring alone. Needs lending; not on a device-only residency. */
+  uint64_t solo_narrow_bytes;
+  uint64_t solo_lent_bytes;
 };
 
 #ifdef __cplusplus
@@ -181,7 +190,8 @@ static_assert(sizeof(struct ignis_residency_rebalance) == 56 &&
               "ignis_residency_rebalance drifted from crates/core/src/residency/device.rs RebalanceDesc");
 static_assert(sizeof(struct ignis_residency_lend_desc) == 40 && offsetof(struct ignis_residency_lend_desc, extent_bytes) == 32,
               "ignis_residency_lend_desc drifted from crates/core/src/residency/device.rs LendDesc");
-static_assert(sizeof(struct ignis_residency_desc) == 288 && offsetof(struct ignis_residency_desc, lend) == 248 &&
+static_assert(sizeof(struct ignis_residency_desc) == 304 && offsetof(struct ignis_residency_desc, lend) == 248 &&
+                  offsetof(struct ignis_residency_desc, solo_narrow_bytes) == 288 &&
                   offsetof(struct ignis_residency_desc, prefill_lookahead_width) == 112 &&
                   offsetof(struct ignis_residency_desc, top_k) == 116 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_one_row_bytes) == 120 &&
@@ -391,6 +401,18 @@ int32_t ignis_residency_hand_back(struct ignis_residency *r, void *stream);
  * ring is in flight. Refused while the ring is lent (hand it back first, ignis_residency_hand_back): it
  * then joins nothing and the caller must not write the ring. */
 int32_t ignis_residency_take_ring(struct ignis_residency *r, void *stream);
+
+/* GitHub #934: the solo read's block (struct ignis_residency_desc's solo_narrow_bytes): its base, the
+ * bytes the program's buffers take at its prefill chunk, never lent, and those and the loan, which
+ * its buffers at the solo width take. Refused on a residency with no block. */
+int32_t ignis_residency_solo_block(const struct ignis_residency *r, void **base, uint64_t *narrow_bytes,
+                                   uint64_t *wide_bytes);
+
+/* GitHub #934: before a program carves its buffers at the solo width over the block's loan (a span
+ * wider than its chunk), as ignis_residency_take_ring: joins the last step's prefetch copies into
+ * `stream`, and is refused while the loan is lent with the ring (hand it back first,
+ * ignis_residency_hand_back): it then joins nothing and the caller must not write the loan. */
+int32_t ignis_residency_take_solo(struct ignis_residency *r, void *stream);
 
 /* The counters, the slots in use, the LRU slots per class, the extents moved and lending's totals,
  * mirrored in host memory a host reader reads with no CUDA call and no wait. */

@@ -110,6 +110,15 @@ the other. They are no configuration fields: `GET /v1/config` and
   value refuses the load, naming the variable. The load logs what it runs
   under `ignis.model.loaded` (`second_tail_cut`: `true` only where it cuts a
   second time).
+- `IGNIS_SOLO_LOAN=0` plans an expert model's solo-width scratch for the
+  whole load at each model load, as before
+  [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan):
+  the plan's expert cache is that much smaller and the wider width's buffers
+  are the program's own, the comparison a measurement of the loan needs. The
+  solo reads run the same kernels at the same width either way, so the output
+  is the same. Unset, or `1`, the loan runs where it can; any other value
+  refuses the load, naming the variable. The load logs what it runs under
+  `ignis.runtime.solo_loan` (`solo_loan`: `on` or `off`).
 - `IGNIS_HQ_DECODE_ATTENTION=ours|vendored` picks the attention
   route of the 27B's decode and verify rounds over `hq-e8-2b` at each model
   load: ignis's warp-specialized route, or the vendored kernel's route it

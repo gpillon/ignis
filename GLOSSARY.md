@@ -1218,6 +1218,15 @@ wider one is planned. "Solo" names the absence of decoding lanes, not of
 users: two prompts prefilling at once with no lane decoding both take it.
 _Avoid_: idle chunk, burst chunk.
 
+**Solo read's loan**:
+On an expert model whose experts stream and which **lends**, the scratch a
+**solo width** wider than the **prefill chunk** adds over the chunk's: planned
+in the **expert cache**, lent to its LRU with the **expert staging ring**, and
+handed back with it, so a prompt read at the solo width carves its buffers
+there while writing keeps the chunk's cache (`ignis.runtime.solo_loan`, ADR
+0113). Never the **fixed part**, and no KV page. _Avoid_: "solo scratch
+reservation" (nothing is reserved for it beside the cache).
+
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
 the larger of what a **solo width** chunk needs and what a **media encode** of
