@@ -330,8 +330,8 @@ The VRAM slot pools, one per **K class**, that hold the projections in use; a
 plan line at load, which sizes the cache and splits it among the pools. On an
 offloaded load it is a **fixed part** and an **LRU** (ADR 0055). Its bytes are
 fixed for the load; **rebalancing** moves the split. It takes what the **KV
-pool policy** leaves, and an offloaded load refuses to start below its model's
-**expert cache floor**.
+pool policy** leaves, and an offloaded load starts with a warning below its
+model's **expert cache floor**.
 
 **LRU (expert cache)**:
 The part of an offloaded load's **expert cache** whose projections move,
@@ -356,11 +356,14 @@ memory, and a step **holds** its slots only until it ends (the kernel's
 embedding**, where a pinned expert is never released.
 
 **Expert cache floor**:
-The smallest **expert cache** an offloaded load starts with (ADR 0045), each
-model's own unless `--vram-expert-cache-floor-bytes` names one: 12 GiB on
-Flash-Next, 3.5 GiB on Qwen4-35B-A3B. Below it the start is
-refused, naming the bytes missing, unless
-`--vram-allow-expert-cache-below-floor`.
+The **expert cache** below which an offloaded load starts with a warning (ADR
+0045), each model's own unless `--vram-expert-cache-floor-bytes` names one:
+12 GiB on Flash-Next, not measured; 3.5 GiB on Qwen4-35B-A3B, where it writes
+alone at about half the speed of every expert on the card. A rule of speed,
+not a limit: writing slows roughly in proportion to the bytes the cache lacks.
+With `--vram-allow-expert-cache-below-floor false` the start is refused,
+naming the bytes missing; below one decode step's slots in every **K class**
+it is refused either way.
 
 **Rebalancing**:
 The expert cache's split among its **K class** pools following the decode
@@ -739,11 +742,12 @@ MMA with an INT8 activation. The default route of the 8.x cards (GitHub #515).
 **GDN prefill**:
 A GDN layer's pass over a prefill span of 64 tokens or more: the chunked
 delta rule, which carries the sequence's GDN slot from the span's first token
-to its last. The 27B's has two routes: ignis's own (ADR 0080), every card's
-route, and the vendored chunked kernels, which run only when
-the measurement switch names them and stay the oracle of ignis's; Flash-Next's
-and Qwen4-35B-A3B's GDN prefill keeps its own vendored kernels whatever the
-switch says. A shorter span runs the vendored recurrent kernel on every model,
+to its last. It has two routes: ignis's own (ADR 0080), every card's route on
+the 27B and, from 0.12.0, on Qwen4-35B-A3B, and the vendored chunked kernels,
+which stay the oracle of ignis's and run there only when the measurement
+switch names them. Flash-Next's GDN prefill keeps the vendored kernels, ignis's
+one switch away, until its own KLD and first token are measured. A shorter
+span runs the vendored recurrent kernel on every model,
 and so does a decode or verify round on the 27B. On Flash-Next and
 Qwen4-35B-A3B a decode or verify round whose
 shape the GDN decode chain takes runs the chain's recurrence kernels instead,
@@ -1206,7 +1210,8 @@ itself.
 The number of tokens one traversal of the model processes during chunked
 prefill while a lane is decode-ready: a model-load option, default 1024, a
 multiple of 128. The **prefill scratch** is sized for the wider of it and the
-**solo width**.
+**solo width**, but under the **solo read's loan**, where it is sized for the
+chunk.
 
 **Solo width**:
 The prefill chunk a prompt takes while no lane is decode-ready, a model-load
@@ -1215,11 +1220,21 @@ wider one is planned. "Solo" names the absence of decoding lanes, not of
 users: two prompts prefilling at once with no lane decoding both take it.
 _Avoid_: idle chunk, burst chunk.
 
+**Solo read's loan**:
+On an expert model whose experts stream and which **lends**, the scratch a
+**solo width** wider than the **prefill chunk** adds over the chunk's: planned
+in the **expert cache**, lent to its LRU with the **expert staging ring**, and
+handed back with it, so a prompt read at the solo width carves its buffers
+there while writing keeps the chunk's cache (`ignis.runtime.solo_loan`, ADR
+0113). Never the **fixed part**, and no KV page. _Avoid_: "solo scratch
+reservation" (nothing is reserved for it beside the cache).
+
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
 the larger of what a **solo width** chunk needs and what a **media encode** of
 one **item bound** needs (the VRAM plan's `workspace` line); on Flash-Next for
-the chunk alone, the **item bound** being what it holds with the **expert
+the chunk alone (for the **prefill chunk**'s under the **solo read's loan**,
+a solo-width chunk carving it over the loan), the **item bound** being what it holds with the **expert
 staging ring** (ADR 0087), which an encode may take because a lent ring is
 **handed back** first and a ring take while it is lent is refused. The two
 never run at once, and nothing in it survives from one step to the next.

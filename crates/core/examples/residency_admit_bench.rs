@@ -132,6 +132,8 @@ fn main() {
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
         lend: LendDesc::OFF,
+        solo_narrow_bytes: 0,
+        solo_lent_bytes: 0,
     };
 
     // (a) the real path.

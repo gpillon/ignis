@@ -23,10 +23,10 @@ slows, erratically. The reference engine reserves everything once and forbids a 
 - **The plan is printed, and a plan that does not fit refuses the start.** The reservations are named lines in a
   fixed order (`VramLines` in `crates/core/src/vram.rs`), printed as `ignis.runtime.vram_plan`. Flash-Next's plan
   goes through the same call and adds residency's lines and its expert cache (`ignis.runtime.flash_next_plan`),
-  refused below the cache's floor unless `--vram-allow-expert-cache-below-floor` (ADR 0045). Its `prefill_staging`
-  line serves twice, the same bytes: as the staging ring a prefill and an image encode use, and between prefills as
-  more slots of the expert cache, handed back before each (lending, ADR 0107). The KV pool follows ADR
-  0045's policy, the rest of the budget on a resident load and reserved first when experts stream, and a named
+  which warns below the cache's floor and is refused below one decode step's slots in every class (ADR 0045). Its
+  `prefill_staging` line serves twice, the same bytes: as the staging ring a prefill and an image encode use, and
+  between prefills as more slots of the expert cache, handed back before each (lending, ADR 0107). The KV pool follows
+  ADR 0045's policy, the rest of the budget on a resident load and reserved first when experts stream, and a named
   `--vram-kv-pool-bytes` is an override that must fit the plan. The pool's floor, on both models, is one
   `--model-max-context` sequence plus one KV page per retained slot of either kind: a retained checkpoint's partial
   tail page is a KV page, and a claimant cannot take back the page of the checkpoint it claimed. Below the floor the

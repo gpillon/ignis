@@ -192,6 +192,11 @@ pub(crate) mod ffi {
         /// on any other load. The leaf copies them at load.
         pub nvfp4_activation_scales: *const f32,
         pub nvfp4_activation_scale_layers: u32,
+        /// GitHub #934 (ADR 0113): on a Flash-Next program's load whose
+        /// residency names the solo read's block, the prefill chunk the
+        /// program's buffers are carved at there, below the load's solo
+        /// width; 0 on every other load. In the tail padding.
+        pub solo_narrow_tokens: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -350,8 +355,8 @@ impl Model {
         stats
     }
 
-    /// The gated delta net prefill route this load runs (GitHub #514), as
-    /// the leaf decided it at load.
+    /// The gated delta net prefill route this load runs (GitHub #514; a
+    /// Flash-Next program's too, GitHub #933), as the leaf decided it at load.
     pub fn gdn_prefill(&self) -> crate::GdnPrefill {
         let code = unsafe { ffi::ignis_model_gdn_prefill(self.handle) };
         crate::GdnPrefill::from_abi(code).unwrap_or_else(|| panic!("ignis_model_gdn_prefill: unknown route {code}"))
@@ -687,6 +692,7 @@ fn load_options(
             // GitHub #847: nor NVFP4 activation scales.
             nvfp4_activation_scales: std::ptr::null(),
             nvfp4_activation_scale_layers: 0,
+            solo_narrow_tokens: 0,
         }
     })
 }
@@ -1476,6 +1482,12 @@ pub struct FlashNextLoadShape {
     /// GitHub #880: the activations a prompt chunk's dense FP8 matrices take
     /// (Qwen4-35B-A3B's program alone; FP8 widens the prefill scratch).
     pub prefill_dense_activations: PrefillDenseActivations,
+    /// GitHub #934 (ADR 0113): the solo read's loan -- the prefill chunk,
+    /// below `prefill_chunk_tokens` (then the solo width), that the
+    /// program's buffers are carved at in the residency's solo block; 0, the
+    /// buffers the program's own at `prefill_chunk_tokens`. The plan's lines
+    /// are those at `prefill_chunk_tokens` whatever it names.
+    pub solo_narrow_tokens: u32,
 }
 
 /// A Flash-Next load's options: its decode lanes, its borrowed residency
@@ -1544,6 +1556,8 @@ fn flash_next_options(
         // GitHub #847: set from the bind's (`with_activation_scales`).
         nvfp4_activation_scales: std::ptr::null(),
         nvfp4_activation_scale_layers: 0,
+        // GitHub #934: set from the shape (`with_solo_narrow_tokens`).
+        solo_narrow_tokens: 0,
     }
 }
 
@@ -1666,6 +1680,7 @@ pub fn load_flash_next(
         vision,
         dense_six_bit,
         prefill_dense_activations,
+        solo_narrow_tokens,
     } = shape;
     validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
     let placement = |handle: ObjectHandle| {
@@ -1686,6 +1701,8 @@ pub fn load_flash_next(
         mtp.map(|head| head.plan()),
         &fn_plan.activation_scales,
     )?;
+    // GitHub #934: the chunk its buffers are carved at in the residency's solo block, if any.
+    options.solo_narrow_tokens = solo_narrow_tokens;
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
     let mut tensors = tensors;
     if let Some(head) = mtp {
@@ -1811,6 +1828,7 @@ impl FlashNextPlanCall {
             vision,
             dense_six_bit,
             prefill_dense_activations,
+            solo_narrow_tokens: _,
         } = shape;
         validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
         let placement = |handle: ObjectHandle| {
@@ -1985,6 +2003,7 @@ mod tests {
                 vision: None,
                 dense_six_bit: false,
                 prefill_dense_activations: PrefillDenseActivations::Bf16,
+                solo_narrow_tokens: 0,
             };
             let err = plan_flash_next_reservations(&fn_plan, &tree.geometry, shape, None, None, None)
                 .expect_err("the fixture's geometry is not one the program runs");
@@ -2014,6 +2033,7 @@ mod tests {
             vision: None,
             dense_six_bit: false,
             prefill_dense_activations: PrefillDenseActivations::Bf16,
+            solo_narrow_tokens: 0,
         };
         let call = FlashNextPlanCall::new(&fn_plan, &tree.geometry, shape, None, None, None).expect("a plan call");
         let named = call.options.nvfp4_activation_scales;
@@ -2485,6 +2505,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 264);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scales), 248);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scale_layers), 256);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, solo_narrow_tokens), 260);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_column_cost), 224);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_step_cost), 228);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_threshold), 232);

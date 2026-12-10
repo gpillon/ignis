@@ -20,7 +20,10 @@
 // --shared f lets the rows of a call share experts as a verify round's do: a call of t rows routes
 // to max(top_k, round((1 - f) * t * top_k)) distinct experts, each row top_k consecutive ones of
 // them (0, the default: every row its own). --router-prefill (GitHub #837) times only the router at a
-// prompt chunk's widths, each call on another layer's weight as a prompt's layers run it, and exits.
+// prompt chunk's widths, each call on another layer's weight as a prompt's layers run it, and exits;
+// GitHub #930: both routes, the prompt route's tensor cores (ignis_moe_router_prefill) and the FP32
+// chain the decode rounds keep (ignis_moe_router, the prompt's route before #930), at widths up to a
+// solo read of 8,192 tokens, against each unit's floor.
 //
 // The roofline is the device's theoretical DRAM bandwidth (memory clock x bus width x 2, from
 // the device attributes); a sustained read measured by a plain streaming kernel is printed beside
@@ -529,10 +532,11 @@ int main(int argc, char **argv) {
   };
 
   // GitHub #837: the router at a prompt chunk's widths, the selection with it and the logits alone,
-  // each call on the next of 40 router weights (a prompt's layers), against the FP32 FMA floor.
+  // each call on the next of 40 router weights (a prompt's layers), against the FP32 FMA floor;
+  // GitHub #930: on both routes, the tensor cores' against the BF16 MMA floor.
   if (router_prefill) {
     MOE_RC(ignis_moe_prepare(&kGeometry));
-    const int copies = 40, widest = 2048;
+    const int copies = 40, widest = 8192;
     const std::size_t wbytes = static_cast<std::size_t>(kE) * kH * 2;
     DeviceBytes rw(wbytes * copies), ids(static_cast<std::size_t>(widest) * kTop * 4),
         w(static_cast<std::size_t>(widest) * kTop * 4), logits(static_cast<std::size_t>(widest) * kE * 4);
@@ -542,19 +546,29 @@ int main(int argc, char **argv) {
     std::vector<uint16_t> weights(wbytes / 2 * copies);
     for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = f32_to_bf16(hash_uniform(34, i, 0.05f));
     upload(rw, weights);
-    for (int tokens : {17, 512, 2048}) {
+    for (int tokens : {17, 512, 2048, 4096, 8192}) {
+      const auto weight = [&](int c) { return static_cast<char *>(rw.p) + (c % copies) * wbytes; };
       const double us = time_us(copies, [&](int c, cudaStream_t st) {
-        MOE_RC(ignis_moe_router(&kGeometry, drx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes,
-                                ids.as<int32_t>(), w.as<float>(), logits.as<float>(), st));
+        MOE_RC(ignis_moe_router(&kGeometry, drx.p, tokens, weight(c), ids.as<int32_t>(), w.as<float>(), logits.as<float>(), st));
       });
       const double only = time_us(copies, [&](int c, cudaStream_t st) {
-        MOE_RC(ignis_moe_router_logits(&kGeometry, drx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes,
-                                       logits.as<float>(), st));
+        MOE_RC(ignis_moe_router_logits(&kGeometry, drx.p, tokens, weight(c), logits.as<float>(), st));
       });
-      // An FMA is 2 FLOP; 104.8 TFLOPS of FP32 is the RTX 5090's nominal rate.
+      const double mma = time_us(copies, [&](int c, cudaStream_t st) {
+        MOE_RC(ignis_moe_router_prefill(&kGeometry, drx.p, tokens, weight(c), ids.as<int32_t>(), w.as<float>(),
+                                        logits.as<float>(), st));
+      });
+      const double mma_only = time_us(copies, [&](int c, cudaStream_t st) {
+        MOE_RC(ignis_moe_router_logits_prefill(&kGeometry, drx.p, tokens, weight(c), logits.as<float>(), st));
+      });
+      // An FMA is 2 FLOP; 104.8 TFLOPS of FP32 and 209.5 of BF16 MMA with FP32 accumulate are the RTX
+      // 5090's nominal rates.
       const double floor_us = 2.0 * tokens * kE * kH / 104.8e12 * 1e6;
-      std::printf("  router, %d tokens: %.1f us (logits alone %.1f us); FP32 floor %.1f us = %.1f%% of it\n", tokens, us,
-                  only, floor_us, 100.0 * floor_us / only);
+      const double mma_floor_us = 2.0 * tokens * kE * kH / 209.5e12 * 1e6;
+      std::printf("  router, %d tokens: FP32 chain %.1f us (logits alone %.1f us; FP32 floor %.1f us = %.1f%% of it); "
+                  "tensor cores %.1f us (logits alone %.1f us; MMA floor %.1f us = %.1f%% of it); %.2fx\n",
+                  tokens, us, only, floor_us, 100.0 * floor_us / only, mma, mma_only, mma_floor_us,
+                  100.0 * mma_floor_us / mma_only, us / mma);
     }
     return 0;
   }

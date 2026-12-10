@@ -566,6 +566,10 @@ pub struct ExpertContext {
     /// #858): two layers of the projections outside the fixed part, or the
     /// two whole layers kept for an image item; none on the resident branch.
     pub staging_ring_bytes: u64,
+    /// The expert cache is below its floor (GitHub #923): the load started
+    /// with `ignis.runtime.expert_cache_below_floor`'s warning, which
+    /// `vram.allow_expert_cache_below_floor`, on by default, allows.
+    pub expert_cache_below_floor: bool,
 }
 
 impl ExpertContext {
@@ -599,6 +603,7 @@ impl ExpertContext {
             "expert_lru_planned_bytes": self.expert_split.lru_bytes,
             "expert_pool_bytes": self.expert_split.expert_pool_bytes,
             "prefill_staging_bytes": self.staging_ring_bytes,
+            "expert_cache_below_floor": self.expert_cache_below_floor,
         })
     }
 }

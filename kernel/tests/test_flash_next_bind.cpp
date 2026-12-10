@@ -821,6 +821,19 @@ int main() {
       check(the_27b_plan == "(planned)",
             "the 27B plans whatever IGNIS_FN_FIXED_SLOTS says: got \"" + the_27b_plan + "\"");
       check(plan_27b() == "(planned)", "the 27B plans with IGNIS_FN_FIXED_SLOTS unset");
+      // GitHub #931: so is IGNIS_FN_INDEXER_MMA.
+      set_environment("IGNIS_FN_INDEXER_MMA", "2");
+      const std::string unknown_route = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_route_plan = plan_27b();
+      set_environment("IGNIS_FN_INDEXER_MMA", "0");
+      const std::string fma_route = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      set_environment("IGNIS_FN_INDEXER_MMA", nullptr);
+      check(unknown_route.find("IGNIS_FN_INDEXER_MMA") != std::string::npos,
+            "an IGNIS_FN_INDEXER_MMA the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_route + "\"");
+      check(fma_route == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_INDEXER_MMA=0: got \"" + fma_route + "\"");
+      check(the_27b_route_plan == "(planned)",
+            "the 27B plans whatever IGNIS_FN_INDEXER_MMA says: got \"" + the_27b_route_plan + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

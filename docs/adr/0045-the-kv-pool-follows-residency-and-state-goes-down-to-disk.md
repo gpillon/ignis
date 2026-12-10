@@ -13,8 +13,9 @@ never a 503, on both models by one mechanism (`docs/design/kv-tiers-and-live-mov
 - **The invariant**: the pool holds one `--model-max-context` sequence and a page per retained slot (ADR 0030), and
   a smaller pool refuses the start, naming the knobs, rather than silently cutting concurrency. That context bounds
   every request, so a sequence alone always fits.
-- **Each model's expert cache floor** marks where decode gets too slow (ADR 0055): no offloaded load starts below it
-  without `--vram-allow-expert-cache-below-floor`.
+- **Each model's expert cache floor** is a rule of speed (ADR 0055): writing slows in proportion to the bytes the
+  cache lacks, with no cliff, so a load below it starts with a warning; `vram.allow_expert_cache_below_floor` off
+  refuses it. A cache short of one decode step's slots in every class is refused either way.
 - **A reservation is the prompt plus the generation cap**, whole and never grown. A request naming no cap gets
   `--model-default-max-tokens`, clamped to what its prompt leaves: three uncapped clients fit the default pool
   where whole contexts fit two. Concurrency follows the lanes' caps, not their use.
