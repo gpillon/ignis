@@ -336,7 +336,21 @@ The prefill chunk width, in tokens, while a lane is decoding.
 | Per model | `--qwen38-model-prefill-chunk-solo`, `--qwen38flashnext-model-prefill-chunk-solo`, `--qwen435ba3b-model-prefill-chunk-solo` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named.
+The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the widest of those within `prefill_chunk_solo_wait` whose plan leaves part of the experts in host memory and lends the expert cache the scratch the width adds; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named.
+
+### `model.prefill_chunk_solo_wait`
+
+| | |
+|---|---|
+| Flag | `--model-prefill-chunk-solo-wait` |
+| Env var | `IGNIS_MODEL_PREFILL_CHUNK_SOLO_WAIT` |
+| Kind | `percent` |
+| Default | `200` |
+| Rule | >= 100 |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The most a request that arrives while Qwen4-35B-A3B reads a prompt at its solo width waits for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait counted as its tokens': `auto` keeps no solo width wider than this percent of `prefill_chunk`. 200 keeps 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
 
 ### `model.decode_share`
 

@@ -401,10 +401,20 @@ config_group! {
         /// widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM
         /// plan holds with nothing else adapted and, at more than one lane,
         /// `vram.adapt_spare_tokens` left beside the context, for the 27B on
-        /// an RTX 30 or RTX 40 card; otherwise `prefill_chunk`. A width below
+        /// an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the
+        /// widest of those within `prefill_chunk_solo_wait` whose plan leaves
+        /// part of the experts in host memory and lends the expert cache the
+        /// scratch the width adds; otherwise `prefill_chunk`. A width below
         /// `prefill_chunk` is `prefill_chunk`, and refused when both are named.
         prefill_chunk_solo: SoloTokens = super::SoloWidth::Auto, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
+        /// The most a request that arrives while Qwen4-35B-A3B reads a prompt
+        /// at its solo width waits for that chunk to end, in percent of a
+        /// prefill chunk's wait, a chunk's wait counted as its tokens': `auto`
+        /// keeps no solo width wider than this percent of `prefill_chunk`.
+        /// 200 keeps 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
+        prefill_chunk_solo_wait: Percent = super::DEFAULT_SOLO_WAIT_PERCENT, at_least(100), QWEN4_ONLY,
+            [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt
         /// prefills. Unset, the model's own: 25 on both. 0 is one decode
         /// round per chunk, 50 splits time evenly.
@@ -1713,6 +1723,21 @@ mod tests {
         assert_eq!(solo.env(), "IGNIS_MODEL_PREFILL_CHUNK_SOLO");
         assert_eq!(solo.scoped_flag(ModelFamily::Qwen38_27b), "--qwen38-model-prefill-chunk-solo");
         assert_eq!(solo.scoped_flag(ModelFamily::FlashNext), "--qwen38flashnext-model-prefill-chunk-solo");
+    }
+
+    /// GitHub #935: the bound on a short request's wait is a percent of at
+    /// least 100, Qwen4-35B-A3B's alone, which lives in its section, as its
+    /// other fields of its own do.
+    #[test]
+    fn the_solo_wait_bound_is_qwen4s_percent_of_a_prefill_chunks_wait() {
+        let chunk = field("model", "prefill_chunk").unwrap();
+        let wait = field("model", "prefill_chunk_solo_wait").unwrap();
+        assert_eq!(wait.validator, at_least(100));
+        assert_eq!(wait.applies, QWEN4_ONLY);
+        assert_eq!((wait.visible, wait.patchable, wait.reload_required), (chunk.visible, chunk.patchable, chunk.reload_required));
+        assert_eq!(wait.homes(), [ModelFamily::Qwen4_35bA3b]);
+        assert_eq!(wait.flag(), "--model-prefill-chunk-solo-wait");
+        assert_eq!(wait.env(), "IGNIS_MODEL_PREFILL_CHUNK_SOLO_WAIT");
     }
 
     /// The `OneOf` lists are literal (a `const` cannot call `as_str`); each

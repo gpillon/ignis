@@ -1229,6 +1229,14 @@ there while writing keeps the chunk's cache (`ignis.runtime.solo_loan`, ADR
 0113). Never the **fixed part**, and no KV page. _Avoid_: "solo scratch
 reservation" (nothing is reserved for it beside the cache).
 
+**Solo wait bound**:
+The most a request that arrives while a prompt is read at the **solo width**
+waits for the chunk in flight to end, in percent of a **prefill chunk**'s
+wait, a chunk's wait counted as its tokens' (`model.prefill_chunk_solo_wait`,
+200 by default): Qwen4-35B-A3B's `auto` solo width is the widest within it
+whose plan keeps the **solo read's loan**. _Avoid_: "solo latency budget" (it
+bounds a ratio, not seconds).
+
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
 the larger of what a **solo width** chunk needs and what a **media encode** of

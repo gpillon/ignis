@@ -21,7 +21,8 @@ the scratch is a **loan**, for the **solo read** alone, beside ADR 0107's lendin
   device swaps a fixed expert. Nothing writes while the loan is out (a lane decode-ready ends the solo read), so the
   cache is never below its floor (ADR 0045) while anything writes.
 - **Every output bit stays.** The solo read runs the kernels at the width the scratch planned at load ran, on the
-  cache that plan gave. `IGNIS_SOLO_LOAN=0` is that plan, for a comparison.
+  cache that plan gave. `IGNIS_SOLO_LOAN=0` is that plan, for a comparison at a named width: under Qwen4-35B-A3B's
+  `auto` it also keeps the prefill chunk (#935), so its reads differ.
 - **Where it runs.** A load whose experts stream, which lends, and whose solo width is wider than its chunk. A
   vision load's item bound is the chunk's: an image encodes in the scratch at the chunk and the ring.
 
@@ -42,3 +43,8 @@ the scratch is a **loan**, for the **solo read** alone, beside ADR 0107's lendin
 - Every prefill and encode hands back the loan with the ring: a prompt read at the chunk while lanes write runs on
   the cache less the loan, and each of its hand-backs evicts the coldest of the loan's slots too, which the decode
   after it climbs back from. A long prompt arriving while lanes write is the measurement that decides it.
+- Qwen4-35B-A3B's `auto` solo width widens only on a plan that keeps the loan (#935): the widest of 8,192, 4,096
+  and 2,048 within `model.prefill_chunk_solo_wait`, the most a request arriving during the solo read waits for its
+  chunk, in percent of a prefill chunk's wait. Nothing at load gives a card's seconds a token, so the wait is counted
+  as the chunk's tokens', the compute-bound case and the widest it grows; where copies bind, a wider chunk waits less.
+  200 keeps 4,096 on a 2,048-token chunk; a served measurement of the bound decides its value.
