@@ -15,9 +15,11 @@ the scratch is a **loan**, for the **solo read** alone, beside ADR 0107's lendin
   between them, and is cut into lent LRU slots with the ring (ADR 0107): every prefill and encode hands both back,
   and the first decode round lends both. A span wider than the chunk carves the program's buffers over the narrow
   part and the loan, and carves them back at the chunk when it ends, so a captured round reads the same addresses.
-- **From the LRU alone.** The fixed part is the one the cache keeps without the loan, and ADR 0107's rules hold:
-  no fixed expert is lent or evicted, and a prefill moves no extent. Nothing writes while the loan is out (a lane
-  decode-ready ends the solo read), so the cache is never below its floor (ADR 0045) while anything writes.
+- **From the LRU alone.** The fixed part is the one the cache keeps without the loan, so under
+  `vram.expert_lru_bytes` the own LRU is the bytes asked less the loan, and the loan's lent slots give them back
+  while writing. ADR 0107's rules hold: no fixed expert is lent or evicted, a prefill moves no extent, and no
+  device swaps a fixed expert. Nothing writes while the loan is out (a lane decode-ready ends the solo read), so the
+  cache is never below its floor (ADR 0045) while anything writes.
 - **Every output bit stays.** The solo read runs the kernels at the width the scratch planned at load ran, on the
   cache that plan gave. `IGNIS_SOLO_LOAN=0` is that plan, for a comparison.
 - **Where it runs.** A load whose experts stream, which lends, and whose solo width is wider than its chunk. A
@@ -37,5 +39,6 @@ the scratch is a **loan**, for the **solo read** alone, beside ADR 0107's lendin
 
 - `ignis.runtime.solo_loan` names the loan and where it came from; `ignis_expert_cache_lent_bytes` counts it with
   the ring while lent.
-- Every prefill and encode hands back the loan with the ring: with several lanes, a prompt read at the chunk evicts
-  the coldest of the loan's slots too, which the decode after it climbs back from.
+- Every prefill and encode hands back the loan with the ring: a prompt read at the chunk while lanes write runs on
+  the cache less the loan, and each of its hand-backs evicts the coldest of the loan's slots too, which the decode
+  after it climbs back from. A long prompt arriving while lanes write is the measurement that decides it.

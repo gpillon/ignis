@@ -5,17 +5,20 @@
 //!
 //! - **The plan's expert cache is the one at the chunk.** With the loan the
 //!   workspace line holds the program's buffers at 2,048 and the expert cache
-//!   holds what 8,192 adds, lent to its LRU with the staging ring; the cache
-//!   is the plan's at a solo width of 2,048 less the residency tables' 64
-//!   bytes a token of the wider width. `ignis.runtime.solo_loan` says what
-//!   the loan takes, all of it from the cache's LRU slots and none from the
-//!   KV pool's free pages.
+//!   holds what 8,192 adds, lent to its LRU with the staging ring: the cache
+//!   and the ring are the plan's at a solo width of 2,048 less the residency
+//!   tables' 64 bytes a token of the wider width, its fixed part the same.
+//!   `ignis.runtime.solo_loan` says what the loan takes, all of it from the
+//!   cache's LRU slots and none from the KV pool's free pages.
 //! - **The same tokens as the scratch planned for the whole load**
 //!   (`IGNIS_SOLO_LOAN=0`, main's plan): two prompts one after the other,
-//!   each read in spans wider than the chunk -- on the loan, taken back from
+//!   each read in chunks wider than the chunk -- on the loan, taken back from
 //!   the cache by the hand-back before the span -- then written, the loan
 //!   lent to the cache again from the first round. The spans run the same
 //!   kernels at the same width either way, so the tokens are equal.
+//!
+//! Vision is on, as the profile has it: the loads keep its rounds' rope
+//! deltas and an encode's room, which the loan carves beside its buffers.
 //!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names, with the trellis
 //! artifact. Explicit GPU profile (ADR 0006): a missing artifact or GPU is a
@@ -44,8 +47,8 @@ const GENERATED: u32 = 32;
 const CHUNK: u32 = 2048;
 const SOLO: u32 = 8192;
 
-/// Qwen4-35B-A3B's shape under `--profile rtx5090` at [`CONTEXT`], text
-/// only, under [`BUDGET`], at the solo width `solo`.
+/// Qwen4-35B-A3B's shape under `--profile rtx5090` at [`CONTEXT`], under
+/// [`BUDGET`], at the solo width `solo`.
 fn shape(solo: SoloWidth) -> EngineShape {
     let args: Vec<String> = ["--profile", "rtx5090"].iter().map(|flag| flag.to_string()).collect();
     let ignis_server::config::ConfigOutcome::Config(config) =
@@ -57,7 +60,6 @@ fn shape(solo: SoloWidth) -> EngineShape {
     EngineShape {
         adaptable: ignis_server::adaptation::Adaptable::NONE,
         kv_pool: Some(KvPoolSize::Tokens(131_072)),
-        vision: None,
         vram: VramMode::Explicit { budget_bytes: BUDGET, allow_oversubscription: false },
         prefill_chunk: CHUNK,
         prefill_chunk_solo: solo,
@@ -106,12 +108,19 @@ fn prompt(len: u32, salt: u32) -> Vec<u32> {
     (0..len).map(|i| 1000 + (i * 7919 + salt * 104_729) % 60_000).collect()
 }
 
-/// A load of `shape` with `IGNIS_SOLO_LOAN` at `switch`: the tokens each of
-/// `prompts` generates, one request at a time (none asked: the load alone),
-/// its plan and its solo loan's line; `None` on a skip.
-fn run(
-    path: &Path, eos: u32, shape: EngineShape, switch: &str, prompts: &[Vec<u32>],
-) -> Option<(Vec<Vec<u32>>, serde_json::Value, serde_json::Value)> {
+/// What a load ran: the tokens each prompt generated, the widest chunk each
+/// was read in at the solo width, its plan and its solo loan's line.
+struct Ran {
+    tokens: Vec<Vec<u32>>,
+    widest_solo: Vec<u32>,
+    plan: serde_json::Value,
+    loan: serde_json::Value,
+}
+
+/// A load of `shape` with `IGNIS_SOLO_LOAN` at `switch`, generating for each
+/// of `prompts`, one request at a time (none asked: the load alone); `None`
+/// on a skip.
+fn run(path: &Path, eos: u32, shape: EngineShape, switch: &str, prompts: &[Vec<u32>]) -> Option<Ran> {
     // SAFETY: this file's one test, on its one thread, sets it before each load reads it.
     unsafe { std::env::set_var(ignis_server::config::arch::SOLO_LOAN_SWITCH, switch) };
     let (loaded, plan, loan) = logged(|| flash_next_scheduler(path, MODEL.into(), eos, shape, None));
@@ -122,23 +131,26 @@ fn run(
             return None;
         }
     };
-    let mut generated = Vec::new();
+    let (mut generated, mut widest_solo) = (Vec::new(), Vec::new());
     for prompt in prompts {
         let request = sched.submit(input(prompt.clone()), RequestClass::Interactive).expect("submit");
-        let mut tokens = Vec::new();
+        let (mut tokens, mut widest) = (Vec::new(), 0);
         while !sched.is_idle() {
             for event in sched.advance() {
-                if let SchedEvent::Token { request: r, token } = event {
-                    if r == request {
-                        tokens.push(token);
+                match event {
+                    SchedEvent::Token { request: r, token } if r == request => tokens.push(token),
+                    SchedEvent::PrefillChunk { request: r, chunk_tokens, solo: true, .. } if r == request => {
+                        widest = widest.max(chunk_tokens);
                     }
+                    _ => {}
                 }
             }
         }
         assert!(!tokens.is_empty(), "the prompt generated nothing");
         generated.push(tokens);
+        widest_solo.push(widest);
     }
-    Some((generated, plan, loan))
+    Some(Ran { tokens: generated, widest_solo, plan, loan })
 }
 
 #[test]
@@ -154,8 +166,13 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_of_the_
     // Each read in spans wider than the chunk: 8,192 and the rest, then 8,192 and the rest.
     let prompts = [prompt(12_000, 1), prompt(9_000, 2)];
 
-    let Some((lent, plan, loan)) = run(&path, eos, shape(SoloWidth::Tokens(SOLO)), "", &prompts) else { return };
+    let Some(Ran { tokens: lent, widest_solo, plan, loan }) = run(&path, eos, shape(SoloWidth::Tokens(SOLO)), "", &prompts)
+    else {
+        return;
+    };
     eprintln!("loan: {loan}");
+    eprintln!("plan: {plan}");
+    assert_eq!(widest_solo, [SOLO, SOLO], "each prompt read in a chunk at the solo width, on the loan");
     assert_eq!(field(&plan, "kv_pool_policy"), "offloaded", "{plan}");
     assert_eq!(field(&loan, "solo_loan"), "on", "{loan}");
     assert_eq!((bytes(&loan, "prefill_chunk"), bytes(&loan, "solo_width")), (u64::from(CHUNK), u64::from(SOLO)), "{loan}");
@@ -163,26 +180,38 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_of_the_
     assert!(lent_bytes > 256 << 20, "8,192 adds hundreds of MB over 2,048: {loan}");
     assert_eq!((bytes(&loan, "from_lru_bytes"), bytes(&loan, "from_kv_pages_bytes")), (lent_bytes, 0), "{loan}");
 
-    let Some((planned, before, off)) = run(&path, eos, shape(SoloWidth::Tokens(SOLO)), "0", &prompts) else { return };
+    let Some(Ran { tokens: planned, widest_solo, plan: before, loan: off }) =
+        run(&path, eos, shape(SoloWidth::Tokens(SOLO)), "0", &prompts)
+    else {
+        return;
+    };
     assert_eq!(field(&off, "solo_loan"), "off", "IGNIS_SOLO_LOAN=0: {off}");
-    // The loan's cache holds what the solo width adds over the chunk, which
-    // main's plan reserved beside it (rounded to the block's 256 bytes).
-    let gained = bytes(&plan, "expert_cache_bytes") - bytes(&before, "expert_cache_bytes");
-    assert!(gained <= lent_bytes && lent_bytes - gained < 256, "the cache gained {gained} for a {lent_bytes}-byte loan");
+    assert_eq!(widest_solo, [SOLO, SOLO], "main's plan reads at the solo width too");
+    // The expert cache and the ring (which the plan's settle trades between
+    // them as the fixed part moves) hold what the solo width adds over the
+    // chunk, which main's plan reserved beside them, but for the block's 256
+    // bytes.
+    let cache_and_ring = |plan: &serde_json::Value| bytes(plan, "expert_cache_bytes") + bytes(plan, "prefill_staging_bytes");
+    let gained = cache_and_ring(&plan) - cache_and_ring(&before);
+    assert!(gained <= lent_bytes && lent_bytes - gained < 256, "the cache and the ring gained {gained} for a {lent_bytes}-byte loan");
     for (i, (a, b)) in lent.iter().zip(&planned).enumerate() {
         assert_eq!(a, b, "prompt {i}: the tokens on the loan differ from the scratch planned at load's");
     }
 
-    // At the chunk's own solo width: the same cache but for the residency
-    // tables of the wider width (64 bytes a token) and the 256 bytes the
-    // narrow buffers round to.
-    let Some((_, narrow, none)) = run(&path, eos, shape(SoloWidth::Auto), "", &[]) else { return };
+    // At the chunk's own solo width: the same cache and ring but for the
+    // residency tables of the wider width (64 bytes a token) and the 256
+    // bytes the narrow buffers round to, and the same fixed part, within the
+    // few experts those bytes move.
+    let Some(Ran { plan: narrow, loan: none, .. }) = run(&path, eos, shape(SoloWidth::Auto), "", &[]) else { return };
     assert_eq!(field(&none, "solo_loan"), "off", "no wider width, no loan: {none}");
     let tables = 64 * u64::from(SOLO - CHUNK);
-    let at_chunk = bytes(&narrow, "expert_cache_bytes");
-    let at_solo = bytes(&plan, "expert_cache_bytes");
+    let (at_chunk, at_solo) = (cache_and_ring(&narrow), cache_and_ring(&plan));
     assert!(
         at_chunk >= at_solo + tables && at_chunk - at_solo - tables < 256,
-        "the expert cache at {SOLO} on the loan ({at_solo}) is the one at {CHUNK} ({at_chunk}) less {tables} bytes of tables"
+        "the cache and the ring at {SOLO} on the loan ({at_solo}) are those at {CHUNK} ({at_chunk}) less {tables} bytes of tables"
     );
+    for name in ["expert_cache_bytes", "expert_fixed_bytes"] {
+        let (chunk, solo) = (bytes(&narrow, name), bytes(&plan, name));
+        assert!(chunk.abs_diff(solo) < 16 << 20, "{name}: {solo} at {SOLO} on the loan, {chunk} at {CHUNK}");
+    }
 }
