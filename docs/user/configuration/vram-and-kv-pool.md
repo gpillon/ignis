@@ -198,15 +198,20 @@ while no lane decodes pays for the wider width.
   MTP lanes and vision on), so the expert cache and the staging ring
   together are those a load at the chunk plans, less the residency tables'
   64 bytes a token of the wider width, with the same fixed part. Those bytes
-  sit before the staging ring and are lent to the cache with it, as more LRU
-  slots, from the first decode round on; under `--vram-expert-lru-bytes`
-  the plan's `expert_lru_planned_bytes` is the LRU asked less them, which
-  the lent slots give back while writing.
-- **The solo read.** The hand-back before a prefill gives them back with the
-  ring (the same eviction of each class's least recently used experts), and a
-  prompt read at the solo width carves its buffers there; a read at the chunk
-  leaves them unused. The read itself runs on the cache a load with the
-  scratch planned at load would have, at the same width, with the same bits.
+  sit before the staging ring and are lent to the cache on their own, as more
+  LRU slots, from the load on; under `--vram-expert-lru-bytes` the plan's
+  `expert_lru_planned_bytes` is the LRU asked less them, which the lent slots
+  give back while writing.
+- **The solo read.** A prompt read at the solo width takes them back for its
+  span alone (the same eviction of each class's least recently used experts
+  as the ring's hand-back) and carves its buffers there; when the span ends
+  they are lent to the cache again, before any lane decodes, whatever
+  `--vram-expert-lend-after-rounds` says. The hand-back before every prefill
+  gives back the ring alone, so a prompt read at the chunk while lanes write
+  keeps them. Each span wider than the chunk takes them once; between the
+  spans of one long read no step fills them, so taking them again evicts and
+  copies nothing. The read itself runs on the cache a load with the scratch
+  planned at load would have, at the same width, with the same bits.
 - **Where it comes from.** All of it from the expert cache's LRU slots, never
   its fixed part, and none from the KV pool's free pages: a page's bytes are
   spread over the pool's planes, in pieces too small for the scratch's
@@ -225,7 +230,8 @@ The load logs `ignis.runtime.solo_loan`: `solo_loan` (`on` or `off`), the
 `prefill_chunk` and the `solo_width`, the program's buffers at the chunk
 (`narrow_bytes`) and the loan (`lent_bytes`), with what of it came from LRU
 slots (`from_lru_bytes`) and from free KV pages (`from_kv_pages_bytes`, 0).
-While lent, `ignis_expert_cache_lent_bytes` counts the loan with the ring.
+While lent, `ignis_expert_cache_lent_bytes` counts the loan with the ring,
+and the lends and hand-backs counters count its lends and takes too.
 Why it is built this way:
 [ADR 0113](../../adr/0113-a-solo-read-borrows-the-scratch-its-width-adds-from-the-expert-caches-lru-and-gives-it-back.md).
 

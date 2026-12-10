@@ -314,7 +314,10 @@ impl FlashNextLeaf {
     /// with no lending (`ignis_residency_hand_back`, synchronous, on the model's
     /// stream: after the last round by construction). A failed hand-back
     /// leaves the schedule lent, and the device refuses the prefill step and
-    /// the encode's ring take until one has run.
+    /// the encode's ring take until one has run. GitHub #934: the solo read's
+    /// loan stays lent, so a prompt read at the chunk while lanes write keeps
+    /// it; the program takes it for a span wider than the chunk alone and
+    /// lends it again when the span ends (`program.cu`'s `take_solo_loan`).
     fn hand_back(&self, model: &FlashNextModel) -> Result<(), i32> {
         let Some(schedule) = &self.lending else { return Ok(()) };
         let stream = model.model.stream();

@@ -1461,8 +1461,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     return -1;
   }
   // GitHub #934 (ADR 0113): the solo read's loan -- the buffers carved at the prefill chunk at the
-  // base of the residency's solo block; a span wider than the chunk carves them at the solo width
-  // over the block's loan (program_prefill).
+  // base of the residency's solo block, and the loan lent to the expert cache; a span wider than the
+  // chunk takes it back and carves them at the solo width over it (program_prefill).
   // An image encodes in the scratch at the chunk and the ring (the plan's item bound is the one at
   // the chunk): the hand-back before an encode leaves the loan free, and nothing encodes there.
   if (fn.narrow_tokens != 0) {
@@ -1474,6 +1474,11 @@ int32_t finish_load(ignis_model &model, std::string *error) {
       return -1;
     }
     if (carve_solo(model, fn, fn.narrow_tokens, model.stream, error) != 0) return -1;
+    // Lent to the expert cache from the start, so writing has it at every round.
+    if (ignis_residency_lend_solo(fn.residency, model.stream) != 0) {
+      *error = std::string("lending the solo read's loan to the expert cache: ") + ignis_residency_last_error();
+      return -1;
+    }
   }
   // GitHub #557: the embedding pool, the 27B's pages at this model's width: in VRAM, or under the
   // host residency in mapped pinned host memory, which the host plan counted -- a host that will
@@ -1567,10 +1572,12 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   return check_cuda(cudaStreamSynchronize(model.stream), "the load's synchronize", error) ? 0 : -1;
 }
 
-int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
-                        uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
-                        const ignis_prefill_options *options, float *out_logits,
-                        const ignis_ngram_rows_source *source) {
+namespace {
+
+// program_prefill's span, at the width its buffers are carved at now.
+int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
+                     uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
+                     const ignis_prefill_options *options, float *out_logits, const ignis_ngram_rows_source *source) {
   const auto refuse = [](const std::string &why) {
     step::set_error("ignis_program_prefill: " + why);
     return -1;
@@ -1648,29 +1655,6 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   if (fn.draft_vocab != nullptr && draft_vocab::note_prompt(*fn.draft_vocab, token_ids, num_tokens, stream) != 0) {
     return refuse(std::string("the draft vocabulary's context rows: ") + fn_last_error());
   }
-  // GitHub #934 (ADR 0113): a span wider than the prefill chunk on a load with the solo read's loan
-  // runs at the solo width, its buffers carved over the solo block's loan, which the hand-back
-  // before the span gave back (refused while lent); they are carved back at the chunk when it ends,
-  // however it ends, at the addresses the captured rounds read.
-  struct NarrowAgain {
-    ignis_model *model;
-    FlashNextModel *fn;
-    cudaStream_t stream;
-    ~NarrowAgain() {
-      if (fn == nullptr) return;
-      std::string why;
-      // Fits by construction (the load carved it); a failure is the stream's and fails the next call.
-      (void)carve_solo(*model, *fn, fn->narrow_tokens, stream, &why);
-    }
-  } narrow_again{model, nullptr, stream};
-  if (fn.solo_tokens != 0 && num_tokens > fn.narrow_tokens) {
-    if (ignis_residency_take_solo(fn.residency, stream) != 0) {
-      return refuse(std::string("the solo read's loan: ") + ignis_residency_last_error());
-    }
-    narrow_again.fn = &fn;
-    if (std::string why; carve_solo(*model, fn, fn.solo_tokens, stream, &why) != 0) return refuse(why);
-  }
-
   uint64_t offset = 0;
   while (offset < num_tokens) {
     const auto chunk = static_cast<int32_t>(std::min<uint64_t>(fn.prefill_chunk_tokens, num_tokens - offset));
@@ -1992,6 +1976,62 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   model->last_step_kernel_count = static_cast<uint64_t>(g.layers);
   model->last_step_graph_launches = 0;
   return 0;
+}
+
+}  // namespace
+
+int32_t take_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error) {
+  FlashNextModel &fn = *model.flash_next;
+  if (fn.solo_tokens == 0) return 0;
+  if (ignis_residency_take_solo(fn.residency, stream) != 0) {
+    *error = std::string("the solo read's loan: ") + ignis_residency_last_error();
+    return -1;
+  }
+  return carve_solo(model, fn, fn.solo_tokens, stream, error);
+}
+
+int32_t return_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error) {
+  FlashNextModel &fn = *model.flash_next;
+  if (fn.solo_tokens == 0) return 0;
+  if (carve_solo(model, fn, fn.narrow_tokens, stream, error) != 0) return -1;
+  if (ignis_residency_lend_solo(fn.residency, stream) != 0) {
+    *error = std::string("lending the solo read's loan to the expert cache again: ") + ignis_residency_last_error();
+    return -1;
+  }
+  return 0;
+}
+
+int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
+                        uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
+                        const ignis_prefill_options *options, float *out_logits,
+                        const ignis_ngram_rows_source *source) {
+  if (model == nullptr || model->flash_next == nullptr) {
+    step::set_error("ignis_program_prefill: no Flash-Next program");
+    return -1;
+  }
+  // GitHub #934 (ADR 0113): a span wider than the prefill chunk on a load with the solo read's loan
+  // runs at the solo width, its buffers carved over the loan, which it takes from the expert cache's
+  // LRU for the span alone; when the span ends, however it ends, they are carved back at the chunk
+  // and the loan is lent to the cache again, before any lane is decode-ready. A failure to give it
+  // back reaches the caller, after the span's own.
+  const FlashNextModel &fn = *model->flash_next;
+  const bool wide = fn.solo_tokens != 0 && num_tokens > fn.narrow_tokens;
+  if (std::string why; wide && take_solo_loan(*model, model->stream, &why) != 0) {
+    step::set_error("ignis_program_prefill: " + why);
+    // A take that carved part of the way leaves the buffers at the chunk again.
+    if (std::string back; return_solo_loan(*model, model->stream, &back) != 0) {
+      step::set_error("ignis_program_prefill: " + why + "; giving the loan back: " + back);
+    }
+    return -1;
+  }
+  const int32_t ran =
+      prefill_span(model, pool, seq, token_ids, num_tokens, start_position, sampling, options, out_logits, source);
+  if (std::string why; wide && return_solo_loan(*model, model->stream, &why) != 0) {
+    step::set_error(ran == 0 ? "ignis_program_prefill: " + why
+                             : std::string(ignis_step_last_error()) + "; and giving the solo read's loan back: " + why);
+    return -1;
+  }
+  return ran;
 }
 
 namespace {

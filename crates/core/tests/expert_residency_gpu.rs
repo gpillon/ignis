@@ -80,6 +80,7 @@ fn the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound() {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     let plan = device::plan_bytes(&desc).expect("plan");
     let bound = residency_table_bytes(48, 512, 8192, 16);
@@ -158,6 +159,7 @@ fn a_lend_the_leaf_cannot_run_is_refused_by_name() {
         lend: LendDesc { slots: [8; 8], extent_bytes: 8192 },
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     // 64 lent slots of 4 KiB: the whole 256 KiB ring.
     device::plan_bytes(&desc).expect("a lend that runs");
@@ -169,16 +171,20 @@ fn a_lend_the_leaf_cannot_run_is_refused_by_name() {
     let off = device::plan_bytes(&ResidencyDesc { lend: LendDesc::OFF, ..desc }).expect("plan");
     let none = device::plan_bytes(&ResidencyDesc { lend: LendDesc { slots: [0; 8], extent_bytes: 8192 }, ..desc }).expect("plan");
     assert_eq!(off, none);
-    // GitHub #934: the solo read's block before the ring: its loan takes lent
-    // slots past the ring's, its narrow part none; the staging line holds the
-    // three. Without lending, or off 256 bytes, it is refused by name.
-    let solo = ResidencyDesc { solo_narrow_bytes: 4096 * 64, solo_lent_bytes: 4096 * 64, ..desc };
-    let block = device::plan_bytes(&ResidencyDesc { lend: LendDesc { slots: [16; 8], ..desc.lend }, ..solo }).expect("a loan that runs");
+    // GitHub #934: the solo read's block before the ring: its loan cut into
+    // lent slots of its own, each group within its own bytes, its narrow
+    // part none; the staging line holds the three. Without lending, off 256
+    // bytes, or with loan slots and no block, it is refused by name.
+    let solo = ResidencyDesc { solo_narrow_bytes: 4096 * 64, solo_lent_bytes: 4096 * 64, solo_lent_slots: [8; 8], ..desc };
+    let block = device::plan_bytes(&solo).expect("a loan that runs");
     let ring = device::plan_bytes(&desc).expect("plan");
     assert_eq!(block.staging, ring.staging + 2 * 4096 * 64, "the block before the ring");
-    assert!(refused(ResidencyDesc { lend: LendDesc { slots: [17; 8], ..desc.lend }, ..solo }).contains("solo loan and the staging ring"));
+    assert!(block.tables > ring.tables, "the loan's extents in the tables");
+    assert!(refused(ResidencyDesc { solo_lent_slots: [9; 8], ..solo }).contains("loan they are cut from"));
+    assert!(refused(ResidencyDesc { lend: LendDesc { slots: [9; 8], ..desc.lend }, ..solo }).contains("staging ring they are cut from"));
     assert!(refused(ResidencyDesc { lend: LendDesc::OFF, ..solo }).contains("needs lending"));
     assert!(refused(ResidencyDesc { solo_lent_bytes: 4096 * 64 + 16, ..solo }).contains("multiples of 256"));
+    assert!(refused(ResidencyDesc { solo_lent_slots: [1; 8], ..desc }).contains("no block"));
 }
 
 #[test]
@@ -204,6 +210,7 @@ fn a_prefill_width_past_the_decode_width_is_refused_by_name() {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     let refused = device::plan_bytes(&desc).expect_err("a prefill width past the decode width");
     assert!(refused.contains("prefill_lookahead_width exceeds lookahead_width"), "{refused}");
@@ -238,6 +245,7 @@ fn a_residency_holds_one_expert_format_and_refuses_two_by_name() {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     let mut tags = vec![NVFP4_SLOT_TAG; 2 * 16 * 2];
     match DeviceResidency::new(&desc, &tags, &[]) {
@@ -267,7 +275,8 @@ fn the_residency_descriptor_is_the_leaf_s_layout() {
     // GitHub #934: the solo read's block after it.
     assert_eq!(offset_of!(ResidencyDesc, solo_narrow_bytes), 288);
     assert_eq!(offset_of!(ResidencyDesc, solo_lent_bytes), 296);
-    assert_eq!(size_of::<ResidencyDesc>(), 304);
+    assert_eq!(offset_of!(ResidencyDesc, solo_lent_slots), 304);
+    assert_eq!(size_of::<ResidencyDesc>(), 336);
     assert_eq!(offset_of!(RebalanceDesc, extent_bytes), 8);
     assert_eq!(offset_of!(RebalanceDesc, max_slots), 20);
     assert_eq!(size_of::<RebalanceDesc>(), 56);
@@ -309,6 +318,7 @@ fn a_rebalance_the_leaf_cannot_run_is_refused_by_name() {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     device::plan_bytes(&desc).expect("a rebalance that runs");
     let refused = |d: ResidencyDesc| device::plan_bytes(&d).expect_err("refused");
@@ -349,6 +359,7 @@ fn the_leaf_s_pools_line_holds_the_pinned_slots() {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     let unpinned = device::plan_bytes(&desc).expect("plan").pools;
     let pinned = device::plan_bytes(&ResidencyDesc { pinned: [3, 0, 0, 0, 1, 0, 0, 0], ..desc }).expect("plan").pools;
@@ -460,11 +471,14 @@ fn the_device_steps_equal_the_policy_model_while_lending() {
     }
 }
 
-/// GitHub #934 (ADR 0113): the same, the lent slots cut from the solo read's
-/// loan in the block before the ring: step for step against the model, which
-/// knows nothing of where a lent slot lies, and the loan the program's to
-/// take only after a hand-back. No lent slot is a pinned one: the model's
-/// rule, which the steps' equality holds the device to.
+/// GitHub #934 (ADR 0113): the same with the solo read's loan, cut in the
+/// block before the ring into lent slots of its own: lent at load, taken
+/// before every other prefill round (a span wider than the chunk) with the
+/// ring maybe still lent, lent again after it, and left lent by the ring's
+/// hand-back before the prefill rounds at the chunk, the pools full -- step
+/// for step against the model, which knows nothing of where a lent slot
+/// lies, each take's evictions too. No lent slot is a pinned one: the
+/// model's rule, which the steps' equality holds the device to.
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_lending_the_solo_read_s_loan() {
@@ -781,6 +795,7 @@ fn replay_recorded_trace_pinned(trace: RecordedTrace, fix: impl FnOnce(&Recorded
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
         Ok(g) => g,
@@ -947,6 +962,12 @@ fn random_load(seed: u64, pin: bool, rebalance: bool, lend: bool, solo: bool, rn
     if let Some(lent) = lent {
         model.set_lend(lent).expect("lend");
     }
+    // GitHub #934: the solo read's loan, one to four slots a class of its own
+    // (drawn after the ring's, so the other loads draw as before).
+    let loan = (solo && lend).then(|| Lend { slots: std::array::from_fn(|_| 1 + rng.below(4) as u32) });
+    if let Some(loan) = loan {
+        model.set_solo_lend(loan).expect("the loan");
+    }
     let (k2, offsets, pool_bytes) = device::packed_layout_without(&catalog, |id| pinned.contains(&id));
     let heaviest = (0..LAYERS).map(|l| catalog.layer_bytes(l)).max().unwrap();
     let (one_row, per_row) = device::budget_words(budget);
@@ -968,14 +989,11 @@ fn random_load(seed: u64, pin: bool, rebalance: bool, lend: bool, solo: bool, rn
         pinned: model.pinned_counts(),
         rebalance: RebalanceDesc::new(settings, &catalog, model.pinned_counts()),
         lend: LendDesc::new(lent, 8192),
-        // GitHub #934: the solo read's block before the ring, its loan the
-        // lent slots' bytes, so they are cut in the loan alone; a narrow part
-        // the lent slots never reach before it.
+        // GitHub #934: the solo read's block before the ring, its loan its
+        // lent slots' bytes; a narrow part the lent slots never reach before it.
         solo_narrow_bytes: if solo { 4096 } else { 0 },
-        solo_lent_bytes: match (solo, lent) {
-            (true, Some(l)) => l.bytes(&catalog).div_ceil(256) * 256,
-            _ => 0,
-        },
+        solo_lent_bytes: loan.map_or(0, |l| l.bytes(&catalog).div_ceil(256) * 256),
+        solo_lent_slots: loan.unwrap_or_default().slots,
     };
     let warm: Vec<ProjectionId> = (0..6u16)
         .flat_map(|e| (0..LAYERS).map(move |l| (l, e)))
@@ -1116,10 +1134,21 @@ fn the_random_traces_load_and_replay_on_the_host() {
             }
             // The descriptor carries the model's lent slots (all 0 without lending).
             assert_eq!(desc.lend.slots, model.lend_settings().unwrap_or_default().slots, "{at}");
+            assert_eq!(desc.solo_lent_slots, model.solo_lend_settings().unwrap_or_default().slots, "{at}");
             model.warm_start(&warm);
+            if solo {
+                lends += usize::from(!model.lend_solo().iter().all(|&n| n == 0));
+            }
             let mut schedule = LendSchedule::new(1);
             let mut round = usize::MAX;
             for s in random_steps(&mut rng) {
+                if solo && s.round != round {
+                    match solo_op(&mut model, s.round) {
+                        Some(LendOp::HandBack(evicted)) => hand_back_evictions += evicted.len(),
+                        Some(LendOp::Lend(_)) => lends += 1,
+                        None => {}
+                    }
+                }
                 if lend && s.round != round {
                     match lend_or_hand_back(&mut model, &mut schedule, s.prefill) {
                         Some(LendOp::Lend(gained)) => {
@@ -1177,6 +1206,29 @@ fn lend_or_hand_back(model: &mut ResidencyModel, schedule: &mut LendSchedule, pr
     }
 }
 
+/// GitHub #934: whether the random traces' round `round` is a prefill
+/// ([`random_steps`]: every fourth) read as a span wider than the chunk
+/// (rounds 3, 11, 19, 27), which takes the solo read's loan; the others
+/// (7, 15, 23) read at the chunk, which leaves it lent.
+fn wide(round: usize) -> bool {
+    round % 4 == 3 && (round / 4) % 2 == 0
+}
+
+/// GitHub #934: the random traces' solo read's loan, at the first step of a
+/// round, before the ring's [`lend_or_hand_back`]: lent again after a wide
+/// round (the program gives it back when the span ends), its hand-back
+/// before one (the program's take) -- the ring's hand-back runs after it,
+/// so the loan goes back with the ring still lent, as it may on the device.
+fn solo_op(model: &mut ResidencyModel, round: usize) -> Option<LendOp> {
+    if wide(round) {
+        Some(LendOp::HandBack(model.hand_back_solo().evictions))
+    } else if round > 0 && wide(round - 1) {
+        Some(LendOp::Lend(model.lend_solo()))
+    } else {
+        None
+    }
+}
+
 /// Random traces through the device and the policy model, step for step,
 /// with a pinned hot set when `pin`, rebalancing when `rebalance`, and the
 /// staging ring lent and handed back between rounds when `lend`; the host
@@ -1197,7 +1249,7 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool, solo: bool) -> O
     };
     let ids_buf = dev.allocate((MAX_ROWS * TOP_K * 4) as u64).expect("ids");
     let look_buf = dev.allocate((MAX_ROWS * usize::from(EXPERTS) * 4) as u64).expect("lookahead");
-    let (mut steps_run, mut pinned_hits, mut transfers, mut hand_backs) = (0, 0, 0, 0);
+    let (mut steps_run, mut pinned_hits, mut transfers, mut hand_backs, mut solo_takes) = (0, 0, 0, 0, 0);
 
     for seed in 0..SEEDS {
         let mut rng = Rng(1000 + seed);
@@ -1219,7 +1271,7 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool, solo: bool) -> O
             assert_eq!((narrow, wide), (desc.solo_narrow_bytes, desc.solo_narrow_bytes + desc.solo_lent_bytes), "seed {seed}");
             let ring = gpu.layout().expect("layout").ring;
             assert_eq!(ring as usize, base as usize + wide as usize, "seed {seed}: the ring follows the loan");
-            gpu.take_solo(std::ptr::null_mut()).expect("the loan is free before anything is lent");
+            gpu.take_solo(std::ptr::null_mut()).expect("nothing lent: the take hands nothing back");
         } else {
             assert!(gpu.solo_block().is_err_and(|e| e.contains("no solo")), "seed {seed}: no block");
         }
@@ -1253,7 +1305,40 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool, solo: bool) -> O
         let mut round = usize::MAX;
         // Whether a lend or a hand-back has written the mirror's split.
         let mut lent_once = false;
+        // GitHub #934: the solo read's loan lent from the start, as the program lends it at load.
+        if solo {
+            model.lend_solo();
+            if let Err(e) = gpu.lend_solo(std::ptr::null_mut()) {
+                gpu_profile::skip_or_fail(&format!("seed {seed}: lend the solo read's loan: {e}"));
+                return None;
+            }
+            lent_once = true;
+            lending_mark = assert_lent_equal(&gpu, &model, &mirror, &catalog, &format!("seed {seed}: the loan lent at load"));
+        }
         for s in random_steps(&mut rng) {
+            // GitHub #934: the loan taken before a wide prefill round, the ring possibly still lent,
+            // and lent again before the round after it.
+            if solo && s.round != round {
+                let at = format!("seed {seed} before round {}, the solo read's loan", s.round);
+                let op = solo_op(&mut model, s.round);
+                let done = match &op {
+                    Some(LendOp::Lend(_)) => gpu.lend_solo(std::ptr::null_mut()),
+                    Some(LendOp::HandBack(_)) => gpu.take_solo(std::ptr::null_mut()),
+                    None => Ok(()),
+                };
+                if let Err(e) = done {
+                    gpu_profile::skip_or_fail(&format!("{at}: lend or take: {e}"));
+                    return None;
+                }
+                if let Some(LendOp::HandBack(evicted)) = &op {
+                    let report = gpu.last_report(0).expect("the take's report");
+                    assert_eq!(&report.evictions, evicted, "{at}: the take's evictions");
+                    solo_takes += 1;
+                }
+                if op.is_some() {
+                    lending_mark = assert_lent_equal(&gpu, &model, &mirror, &catalog, &at);
+                }
+            }
             if lend && s.round != round {
                 let at = format!("seed {seed} before round {}", s.round);
                 let op = lend_or_hand_back(&mut model, &mut schedule, s.prefill);
@@ -1273,34 +1358,14 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool, solo: bool) -> O
                     gpu_profile::skip_or_fail(&format!("{at}: lend or hand back: {e}"));
                     return None;
                 }
-                if solo && op.is_some() {
-                    // Lent, the loan is the class pools'; handed back, the program's.
-                    let taken = gpu.take_solo(std::ptr::null_mut());
-                    match &op {
-                        Some(LendOp::Lend(_)) => assert!(taken.is_err_and(|e| e.contains("lent")), "{at}: taken while lent"),
-                        _ => taken.unwrap_or_else(|e| panic!("{at}: the loan after a hand-back: {e}")),
-                    }
-                }
                 if let Some(LendOp::HandBack(evicted)) = &op {
                     let report = gpu.last_report(0).expect("the hand-back's report");
                     assert_eq!(&report.evictions, evicted, "{at}: the hand-back's evictions");
                     hand_backs += 1;
                 }
                 if op.is_some() {
-                    assert_eq!(gpu.lending().expect("lending").lent, model.lent_slots(), "{at}: lent slots per class");
-                    assert_eq!(gpu.capacity().expect("capacity").0, model.capacity(), "{at}: LRU slots per class");
-                    assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
-                    // A lend and a hand-back write the mirror's split, its slots in use and lending's totals.
                     lent_once = true;
-                    assert_eq!(mirror.slots_capacity(), model.capacity(), "{at}: the mirror's split");
-                    assert_eq!(mirror.slots_in_use(), model.occupancy(), "{at}: the mirror's slots in use");
-                    let lending = mirror.lending();
-                    let lent_bytes: u64 =
-                        model.lent_slots().iter().zip(KClass::ALL).map(|(&n, c)| u64::from(n) * catalog.slot_bytes(c)).sum();
-                    assert_eq!(lending.lent_bytes, lent_bytes, "{at}: the mirror's lent bytes");
-                    let counts = LendCounts { lends: lending.lends, hand_backs: lending.hand_backs };
-                    assert_eq!(counts, model.lend_counts(), "{at}: the mirror's lends and hand-backs");
-                    lending_mark = lending;
+                    lending_mark = assert_lent_equal(&gpu, &model, &mirror, &catalog, &at);
                 }
             }
             round = s.round;
@@ -1361,9 +1426,35 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool, solo: bool) -> O
     assert_eq!(pinned_hits > 0, pin, "{pinned_hits} pinned hits");
     // A rebalancing replay must move extents, or it says nothing about them.
     assert_eq!(transfers > 0, rebalance, "{transfers} extents moved");
-    // A lending replay must hand back, or it says nothing about it.
+    // A lending replay must hand back, or it says nothing about it; one with the loan, take it.
     assert_eq!(hand_backs > 0, lend, "{hand_backs} hand-backs");
+    assert_eq!(solo_takes > 0, solo, "{solo_takes} takes of the solo read's loan");
     Some(steps_run)
+}
+
+/// After a lend or a hand-back on the device and in the model, the ring's or
+/// the loan's: the lent and LRU slots per class and the slots in use agree,
+/// and the mirror holds the split, the slots in use and lending's totals,
+/// which a lend and a hand-back write (ADR 0107). Returns lending's totals,
+/// which no step writes after it.
+fn assert_lent_equal(
+    gpu: &DeviceResidency,
+    model: &ResidencyModel,
+    mirror: &ResidencyMirror,
+    catalog: &ExpertCatalog,
+    at: &str,
+) -> LendingCounters {
+    assert_eq!(gpu.lending().expect("lending").lent, model.lent_slots(), "{at}: lent slots per class");
+    assert_eq!(gpu.capacity().expect("capacity").0, model.capacity(), "{at}: LRU slots per class");
+    assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
+    assert_eq!(mirror.slots_capacity(), model.capacity(), "{at}: the mirror's split");
+    assert_eq!(mirror.slots_in_use(), model.occupancy(), "{at}: the mirror's slots in use");
+    let lending = mirror.lending();
+    let lent_bytes: u64 = model.lent_slots().iter().zip(KClass::ALL).map(|(&n, c)| u64::from(n) * catalog.slot_bytes(c)).sum();
+    assert_eq!(lending.lent_bytes, lent_bytes, "{at}: the mirror's lent bytes");
+    let counts = LendCounts { lends: lending.lends, hand_backs: lending.hand_backs };
+    assert_eq!(counts, model.lend_counts(), "{at}: the mirror's lends and hand-backs");
+    lending
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,6 +1504,7 @@ fn overflow_load() -> RandomLoad {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     let warm = (0..OVERFLOW_LAYERS).flat_map(|l| [2, 3].map(|e| (l, e))).flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p))).collect();
     RandomLoad { catalog, model, pinned: Vec::new(), desc, k2, offsets, warm }
@@ -1586,6 +1678,7 @@ fn production_load(min_gain_permille: u32) -> RandomLoad {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     let warm: Vec<ProjectionId> = (0..64u16)
         .flat_map(|e| (0..PROD_LAYERS).map(move |l| (l, e)))

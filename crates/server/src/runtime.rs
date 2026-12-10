@@ -2507,9 +2507,6 @@ pub(crate) fn flash_next_load(
         PoolsRefused::Pin(refusal) => FlashNextLoadError::PinnedExperts(refusal),
         split => FlashNextLoadError::Other(split.to_string()),
     })?;
-    // GitHub #934: the solo read's loan rides the lent ring; with no lent
-    // slots the buffers stay at the solo width's own (never in practice).
-    options.solo_loan = ignis_core::flash_next::solo_loan(&options, &cat, load_pools.lend);
     let every_expert_resident = device_only(&options, &cat);
     // A load whose cache holds every expert pins no expert pool: its records
     // go from the file to their slots through a few layer buffers, the

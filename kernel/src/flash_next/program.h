@@ -282,6 +282,17 @@ std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel
 // *error when the buffers pass the block's bytes for that width.
 int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error);
 
+// GitHub #934 (ADR 0113): the solo read's loan taken for a call that needs the program's buffers at
+// the solo width -- a span wider than the chunk, a media encode past the chunk's scratch: its lent
+// slots handed back from the expert cache (ignis_residency_take_solo) and the buffers carved over it
+// (carve_solo). 0 on a load with no loan, which takes nothing; or -1 and *error.
+int32_t take_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error);
+
+// GitHub #934: the loan given back when that call ends, however it ended, before any lane is
+// decode-ready: the buffers carved at the chunk again, at the addresses the captured rounds read, and
+// the loan lent to the expert cache again (ignis_residency_lend_solo). 0, or -1 and *error.
+int32_t return_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error);
+
 // Allocates every reservation and prepares the device (the MoE ops, the FP8
 // linear). `model` carries the bound FlashNextModel. 0, or -1 and *error.
 int32_t finish_load(ignis_model &model, std::string *error);
