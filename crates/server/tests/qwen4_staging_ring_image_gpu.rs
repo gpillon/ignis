@@ -20,6 +20,12 @@
 //!   the item bound at least the device-only one's: the ring adds room to the
 //!   scratch's, it never takes any.
 //!
+//! - **On the solo read's loan** (GitHub #934): the same budget with the solo
+//!   width `auto` gives it, 4,096 on the loan, whose item bound is the one at
+//!   that width, above the pinned load's: the large canary, too large for
+//!   the scratch at the chunk and the ring, takes the loan to encode and is
+//!   answered.
+//!
 //! On both, greedy, thinking off, the loop guard off: a text prompt and a
 //! 448 x 448 canary (196 merged tokens, below either bound) give the same
 //! answers and prompt tokens; the canary scaled to 4096 x 4096 (16,384 merged
@@ -259,4 +265,17 @@ fn where_the_ring_shrank_a_prompt_and_an_image_are_served_as_on_a_device_only_lo
     if bounds[0] == bounds[1] {
         assert_eq!(offloaded.large, device.large, "one bound: one image, one answer");
     }
+
+    // GitHub #934: on the loan the bound is the solo width's, above the chunk's, and the large
+    // canary shrunk to it takes the loan to encode.
+    let Some(lent) = serve(&["--vram-budget-bytes", BUDGET], &artifact) else { return };
+    assert_eq!(lent.plan["kv_pool_policy"], "offloaded", "{}", lent.plan);
+    let bound = field(&lent.plan, "vision_item_max_tokens");
+    assert!(bound > bounds[1], "the loan's item bound {bound}, the chunk's {}: the solo width's scratch", bounds[1]);
+    let side = (1..=128u64).take_while(|s| s * s <= bound).last().expect("a bound of one cell or more");
+    let tokens = lent.large.1 - (lent.canary.1 - CANARY_TOKENS);
+    assert!(tokens == side * side || tokens == (side - 1) * (side - 1), "a {bound}-token bound, {tokens} image tokens: {:?}", lent.large);
+    assert!(tokens > bounds[1], "the large canary needs more than the chunk's bound: {tokens}");
+    assert!(lent.large.0.contains("47"), "the large canary on the loan: {:?}", lent.large);
+    assert_eq!(lent.canary, offloaded.canary, "the small canary, at the chunk on both");
 }
