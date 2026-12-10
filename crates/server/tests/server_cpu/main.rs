@@ -73,6 +73,7 @@ mod default_max_tokens_http;
 mod docs_workflow;
 mod flash_next_http;
 mod fork_publishing;
+mod gpu_profile_host_ram;
 mod held_tools_http;
 mod idle_unload;
 mod image_encoder_input;
