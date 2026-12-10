@@ -387,9 +387,9 @@ impl TracedPlan {
         Some(Self { budget_bytes: metrics.vram_budget_bytes()?, cuda_context_bytes: *lines.get("cuda_context")?, expert_cache_bytes: *lines.get("expert_cache")? })
     }
 
-    /// Whether it is a 16 GB card's budget.
-    pub fn is_16gb(self) -> bool {
-        self.budget_bytes.checked_sub(self.cuda_context_bytes) == Some(CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES)
+    /// Whether it is `card`'s budget (GitHub #929, #936).
+    pub fn is_of(self, card: SmallCard) -> bool {
+        self.budget_bytes.checked_sub(self.cuda_context_bytes) == Some(card.rest_bytes())
     }
 }
 
@@ -416,6 +416,9 @@ pub struct Record {
     /// A 16 GB card's plan, simulated by a VRAM budget (GitHub #929:
     /// [`launch_args`]).
     pub simulated_16gb: bool,
+    /// A 12 GB card's plan, the same way (GitHub #936).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simulated_12gb: bool,
     /// A run to see that the command works: never a measurement.
     pub smoke: bool,
     pub long_tokens: u32,
@@ -423,6 +426,13 @@ pub struct Record {
     pub agent_requests: Result<usize, String>,
     pub builds: Vec<Build>,
     pub starts: Vec<Start>,
+}
+
+impl Record {
+    /// The small card whose plan the run simulated; none for the whole card.
+    pub fn small_card(&self) -> Option<SmallCard> {
+        SmallCard::of(self.simulated_16gb, self.simulated_12gb)
+    }
 }
 
 // ── the run's order ───────────────────────────────────────────────────────
@@ -449,6 +459,8 @@ pub struct Options {
     /// and 1; the most of them sets the lanes and reads long prompts at once.
     pub at_once: Vec<usize>,
     pub simulated_16gb: bool,
+    /// GitHub #936: a 12 GB card's plan.
+    pub simulated_12gb: bool,
     pub smoke: bool,
     /// What an answer may be long.
     pub reply_tokens: u32,
@@ -487,6 +499,7 @@ impl Options {
             starts: 2,
             at_once: vec![4],
             simulated_16gb: false,
+            simulated_12gb: false,
             smoke: false,
             reply_tokens: 512,
             long_tokens: 8192,
@@ -551,10 +564,77 @@ pub const CARD_16GB_LANES: usize = 4;
 /// measured it: the server's own figure for the RTX 5090 under Windows.
 pub const CUDA_CONTEXT_GUESS_BYTES: u64 = 452_595_712;
 
-/// The budget a load of a 16 GB card's plan is given where its CUDA context
-/// is `context` bytes.
-pub fn budget_16gb(context: u64) -> u64 {
-    CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES + context
+/// GitHub #936: a 12 GB card's plan, the RTX 5070's load of Qwen4-35B-A3B's
+/// trellis file under Linux on the `rtx-12gb` profile at 262,144 tokens, 4
+/// lanes, a 4,096-token chunk and the MTP head at 2 drafts (spec #853's
+/// rental, 2026-12-09): the VRAM budget it planned in, 11.81 GB as the
+/// rental's record kept it, to 10 MB. Its CUDA context was not recorded: the
+/// RTX 5060 Ti 16 GB's under Linux stands for it, so the bytes for
+/// everything else are 11,670,408,320.
+pub const CARD_12GB_BUDGET_BYTES: u64 = 11_810_000_000;
+pub const CARD_12GB_CUDA_CONTEXT_BYTES: u64 = CARD_16GB_CUDA_CONTEXT_BYTES;
+
+/// GitHub #929, #936: a small card whose plan a run simulates by a VRAM
+/// budget: the card's budget less its CUDA context plus this host's, on its
+/// class's profile at the whole context, with the class's lanes and prompt
+/// chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmallCard {
+    Gb16,
+    Gb12,
+}
+
+impl SmallCard {
+    /// The card a run's flags name, the 16 GB one where both are.
+    pub fn of(gb16: bool, gb12: bool) -> Option<Self> {
+        if gb16 {
+            Some(Self::Gb16)
+        } else {
+            gb12.then_some(Self::Gb12)
+        }
+    }
+
+    /// "16 GB" or "12 GB".
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gb16 => "16 GB",
+            Self::Gb12 => "12 GB",
+        }
+    }
+
+    fn profile(self) -> &'static str {
+        match self {
+            Self::Gb16 => "rtx-16gb",
+            Self::Gb12 => "rtx-12gb",
+        }
+    }
+
+    /// The bytes of the card's budget past its CUDA context.
+    pub fn rest_bytes(self) -> u64 {
+        match self {
+            Self::Gb16 => CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES,
+            Self::Gb12 => CARD_12GB_BUDGET_BYTES - CARD_12GB_CUDA_CONTEXT_BYTES,
+        }
+    }
+
+    /// The budget a load of the card's plan is given where its CUDA context
+    /// is `context` bytes.
+    pub fn budget(self, context: u64) -> u64 {
+        self.rest_bytes() + context
+    }
+
+    /// Its class's lanes: both profiles' 4.
+    fn lanes(self) -> usize {
+        CARD_16GB_LANES
+    }
+
+    /// Its class's prompt chunk, which both builds' solo width is pinned to.
+    fn prefill_chunk(self) -> u32 {
+        match self {
+            Self::Gb16 => 2048,
+            Self::Gb12 => 4096,
+        }
+    }
 }
 
 impl Options {
@@ -562,24 +642,31 @@ impl Options {
     fn most_at_once(&self) -> usize {
         self.at_once.iter().copied().max().unwrap_or(2)
     }
+
+    /// The small card whose plan the run simulates; none for the whole card.
+    pub fn small_card(&self) -> Option<SmallCard> {
+        SmallCard::of(self.simulated_16gb, self.simulated_12gb)
+    }
 }
 
 /// The flags of a load. Both builds run on the same ones, whatever their
 /// profiles say; a build's own words come after them, and the server keeps the
 /// last of a flag given twice, so a build may set its own solo width (GitHub
-/// #929). A 16 GB card's plan (GitHub #929) is the `rtx-16gb` profile's, at
-/// [`CARD_16GB_LANES`] lanes and the whole context, in [`budget_16gb`] of
-/// `context`, the CUDA context this host's load charges, with vision as the
-/// profile has it and KV-disk's files under the run's directory.
+/// #929). A small card's plan (GitHub #929, #936) is its class's profile's,
+/// at its lanes, its prompt chunk and the whole context, in
+/// [`SmallCard::budget`] of `context`, the CUDA context this host's load
+/// charges, with vision as the profile has it and KV-disk's files under the
+/// run's directory.
 pub fn launch_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
-    let (sim, drafting) = (opts.simulated_16gb, arm.drafting);
+    let (card, drafting) = (opts.small_card(), arm.drafting);
+    let chunk = card.map_or(2048, SmallCard::prefill_chunk).to_string();
     let mut args: Vec<String> = [
-        ("--profile", if sim { "rtx-16gb" } else { "rtx5090" }.to_string()),
+        ("--profile", card.map_or("rtx5090", SmallCard::profile).to_string()),
         ("--model-max-context", CONTEXT.to_string()),
         ("--model-kv-format", "hq-e8-2b".to_string()),
-        ("--model-prefill-chunk", "2048".to_string()),
-        ("--model-prefill-chunk-solo", "2048".to_string()),
-        ("--spec-decode-lanes", if sim { CARD_16GB_LANES } else { opts.most_at_once().max(8) }.to_string()),
+        ("--model-prefill-chunk", chunk.clone()),
+        ("--model-prefill-chunk-solo", chunk),
+        ("--spec-decode-lanes", card.map_or_else(|| opts.most_at_once().max(8), SmallCard::lanes).to_string()),
         ("--spec-backend", drafting.flag().to_string()),
         // Every profile holds the whole table in RAM where the host has room (GitHub #929: a 16 GB card's
         // plan too, as its profile has it).
@@ -590,7 +677,7 @@ pub fn launch_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
     .into_iter()
     .flat_map(|(flag, value)| [flag.to_string(), value])
     .collect();
-    if !sim {
+    if card.is_none() {
         // The rtx5090 profile turns Qwen4-35B-A3B's vision on when its companion is beside the artifact; the
         // baseline has no vision there. The flag for every model is one both builds know, where the model's
         // own (`--qwen435ba3b-vision-enabled`) is unrecognized by a build older than the vision companion.
@@ -607,8 +694,8 @@ pub fn launch_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
     if let Some(rows) = arm.rows {
         args.extend(["--spec-draft-rows".to_string(), rows.to_string()]);
     }
-    if sim {
-        args.extend(["--vram-budget-bytes".to_string(), budget_16gb(context).to_string()]);
+    if let Some(card) = card {
+        args.extend(["--vram-budget-bytes".to_string(), card.budget(context).to_string()]);
         args.extend(["--kv-disk-path".to_string(), opts.out.join("kv-disk").display().to_string()]);
     }
     args
@@ -636,12 +723,12 @@ impl Contexts {
     }
 }
 
-/// GitHub #929: whether a load planned a 16 GB card's plan: its budget less
-/// the CUDA context it measured is the card's, or what it measured instead.
-fn context_of_plan(dir: &Path) -> Result<u64, Option<u64>> {
+/// GitHub #929: whether a load planned `card`'s plan: its budget less the
+/// CUDA context it measured is the card's, or what it measured instead.
+fn context_of_plan(dir: &Path, card: SmallCard) -> Result<u64, Option<u64>> {
     let room = room(dir).ok_or(None)?;
     let context = room.cuda_context_bytes.ok_or(None)?;
-    if room.budget_bytes.checked_sub(context) == Some(CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES) {
+    if room.budget_bytes.checked_sub(context) == Some(card.rest_bytes()) {
         Ok(context)
     } else {
         Err(Some(context))
@@ -665,7 +752,8 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         started_at: now(),
         finished_at: now(),
         artifact: opts.artifact.clone(),
-        simulated_16gb: opts.simulated_16gb,
+        simulated_16gb: opts.small_card() == Some(SmallCard::Gb16),
+        simulated_12gb: opts.small_card() == Some(SmallCard::Gb12),
         smoke: opts.smoke,
         long_tokens: opts.long_tokens,
         agent_requests: agent.as_ref().map(Vec::len).map_err(String::clone),
@@ -731,7 +819,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             // GitHub #929: the budget's start reads the cold prompts alone, for the read stage by stage.
             let reads: &[u32] = if arm == budget { &opts.read_tokens } else { &[] };
             // GitHub #929: a load under the profiler measures a CUDA context of its own (the profiler's
-            // part in it): one that missed a 16 GB card's budget stops before its requests and starts again on
+            // part in it): one that missed a small card's budget stops before its requests and starts again on
             // the context it measured, once, which the later builds' starts under the profiler are given.
             let (mut context, mut again) = (contexts.profiled.unwrap_or_else(|| contexts.of(build)), false);
             let (mut shares, asked, plan) = loop {
@@ -739,11 +827,11 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
                 let args = traced_args(opts, arm, context);
                 let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
                     servers.kernels(build, &args, &dir, &mut |launched| {
-                        (plan, asked) = profiled(opts, launched, reads, opts.simulated_16gb && !again);
+                        (plan, asked) = profiled(opts, launched, reads, opts.small_card().filter(|_| !again));
                         asked.as_ref().map_or(0, Vec::len)
                     })
                 });
-                match plan.filter(|plan| opts.simulated_16gb && !plan.is_16gb()) {
+                match plan.filter(|plan| opts.small_card().is_some_and(|card| !plan.is_of(card))) {
                     Some(missed) if !again => {
                         say(&format!("{}: the load under the profiler measured a CUDA context of {} bytes: started again on it", opts.builds[build].0, missed.cuda_context_bytes));
                         (context, again) = (missed.cuda_context_bytes, true);
@@ -751,7 +839,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
                     _ => break (shares, asked, plan),
                 }
             };
-            if let Some(plan) = plan.filter(|plan| opts.simulated_16gb && plan.is_16gb()) {
+            if let Some(plan) = plan.filter(|plan| opts.small_card().is_some_and(|card| plan.is_of(card))) {
                 contexts.profiled = Some(plan.cuda_context_bytes);
             }
             if arm == budget {
@@ -846,23 +934,27 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
         return start;
     }
     let mut started = servers.start(build, &launch_args(opts, arm, contexts.of(build)), dir);
-    // GitHub #929: a load of a 16 GB card's plan that measured another CUDA context than its budget was set
+    // GitHub #929: a load of a small card's plan that measured another CUDA context than its budget was set
     // for starts again on the one it measured, once.
-    if let (true, Ok(_), Err(Some(measured))) = (opts.simulated_16gb, &started, context_of_plan(dir)) {
-        start.void.extend(servers.stop().into_iter().map(|build| format!("a build ran beside it: {build}")));
-        contexts.measured(build, measured);
-        say(&format!("{}: the load measured a CUDA context of {measured} bytes: started again on it", opts.builds[build].0));
-        started = servers.start(build, &launch_args(opts, arm, measured), dir);
+    let card = opts.small_card();
+    if let (Some(card), Ok(_)) = (card, &started) {
+        if let Err(Some(measured)) = context_of_plan(dir, card) {
+            start.void.extend(servers.stop().into_iter().map(|build| format!("a build ran beside it: {build}")));
+            contexts.measured(build, measured);
+            say(&format!("{}: the load measured a CUDA context of {measured} bytes: started again on it", opts.builds[build].0));
+            started = servers.start(build, &launch_args(opts, arm, measured), dir);
+        }
     }
     match started {
         Ok(launched) => {
-            if opts.simulated_16gb {
-                match context_of_plan(dir) {
+            if let Some(card) = card {
+                match context_of_plan(dir, card) {
                     Ok(context) => contexts.measured(build, context),
                     Err(measured) => start.void.push(format!(
-                        "the load did not plan a 16 GB card's budget: its budget less its CUDA context{} is not {} bytes",
+                        "the load did not plan a {} card's budget: its budget less its CUDA context{} is not {} bytes",
+                        card.name(),
                         measured.map_or(String::new(), |m| format!(" of {m} bytes")),
-                        CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES
+                        card.rest_bytes()
                     )),
                 }
             }
@@ -1185,6 +1277,7 @@ mod tests {
             finished_at: "2026-12-05T09:00:00Z".to_string(),
             artifact: "qwen4.ninfer".to_string(),
             simulated_16gb: false,
+            simulated_12gb: false,
             smoke: false,
             long_tokens: 8192,
             agent_requests: Ok(6),

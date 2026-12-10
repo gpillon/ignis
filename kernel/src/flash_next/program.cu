@@ -1318,7 +1318,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   }
   // GitHub #926, the full-rate rule (full_rate.h): the prompt routes whose tensor-core products
   // accumulate in fp32 -- the indexer's scores, the Pairs form, the GDN prefill's prepare -- run on a
-  // card that runs that accumulator at full rate, compute capability 12.0 and up; an RTX 30 or RTX 40
+  // card outside the rule, compute capability 12.0 and up; an RTX 30 or RTX 40
   // card keeps the routes of before, whatever their switches say (each switch is still read, so a
   // value it does not know refuses the load there too).
   const bool full_rate = ignis::full_rate::f32_accumulate_here();
