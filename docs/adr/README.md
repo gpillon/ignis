@@ -111,3 +111,4 @@ edit it by hand.
 | [0111](0111-qwen4-35b-a3bs-drafting-head-scores-a-draft-vocabulary-built-into-the-program.md) | Qwen4-35B-A3B's drafting head scores a draft vocabulary built into the program | accepted |
 | [0112](0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md) | Qwen4-35B-A3B's DFlash2 lanes verify the drafts that pay, by the chance the drafter states and the measured cost of a column | accepted |
 | [0113](0113-a-solo-read-borrows-the-scratch-its-width-adds-from-the-expert-caches-lru-and-gives-it-back.md) | A solo read borrows the scratch its width adds from the expert cache's LRU, and gives it back | proposed |
+| [0114](0114-qwen4-35b-a3b-reads-a-prompts-products-at-8-bits-where-the-quality-rule-allows-by-file-and-by-card.md) | Qwen4-35B-A3B reads a prompt's products at 8 bits where the quality rule allows, by file and by card | proposed |
