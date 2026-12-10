@@ -650,12 +650,12 @@ pub fn solo_loan_for_load() -> Result<bool, String> {
 /// The solo widths an `auto` load of `family` on a card of `generation`
 /// tries, widest first (GitHub #489, ADR 0018 and ADR 0063):
 /// the one decision, which [`crate::runtime::EngineShape::solo_widths`] asks.
-/// The load keeps the first its VRAM plan holds with nothing else adapted and,
-/// at more than one lane, the spare reservation left beside the context,
-/// otherwise the prefill chunk. The `rtx-12gb`, `rtx-16gb` and `rtx-24gb`
-/// profiles pin the width to their chunk, so the ladder runs on the 8.x cards
-/// no built-in profile pins: a 32 GB one under `rtx5090`, a larger one under
-/// none.
+/// The 27B's load keeps the first its VRAM plan holds with nothing else
+/// adapted and, at more than one lane, the spare reservation left beside the
+/// context, otherwise the prefill chunk. The `rtx-12gb`, `rtx-16gb` and
+/// `rtx-24gb` profiles name the 27B's width, so its ladder runs on the 8.x
+/// cards no built-in profile names it on: a 32 GB one under `rtx5090`, a
+/// larger one under none.
 ///
 /// 8,192, 4,096, then 2,048 for the 27B on Ampere and Ada, where the dense
 /// prefill decodes each trellis matrix once per chunk, so a wider chunk
@@ -666,10 +666,11 @@ pub fn solo_loan_for_load() -> Result<bool, String> {
 /// 2026-10-21-the-27b-prefill-chunk-at-2048). None for Flash-Next on any
 /// card: every chunk pays a near-constant expert stream, so it wants its
 /// widest chunk with lanes decoding as well (finding
-/// 2026-10-07-flash-next-prefill-chunk-and-decode-share). None with no card
-/// read.
+/// 2026-10-07-flash-next-prefill-chunk-and-decode-share). None for the 27B
+/// with no card read.
 ///
-/// GitHub #935: 8,192, 4,096, then 2,048 for Qwen4-35B-A3B on any card:
+/// GitHub #935: 8,192, 4,096, then 2,048 for Qwen4-35B-A3B on any card, a
+/// card read or none, which no built-in profile names the width of:
 /// where its experts stream, a chunk copies those it misses once for its
 /// tokens, so a wider solo chunk copies fewer a token, on whatever card and
 /// link. Its load keeps those within the bound on a short request's wait
@@ -1109,13 +1110,15 @@ mod tests {
     /// on Ampere and Ada, and empty everywhere else: Blackwell, no card
     /// read, Flash-Next on any card, the models with no prefill chunk.
     #[test]
-    fn the_solo_ladder_is_the_27bs_on_ampere_and_ada_only() {
+    fn the_solo_ladder_is_the_27bs_on_ampere_and_ada_and_qwen4s_on_every_card() {
         use GpuGeneration::*;
         assert_eq!(solo_ladder(ModelFamily::Qwen38_27b, Some(Ampere)), [8192, 4096, 2048]);
         assert_eq!(solo_ladder(ModelFamily::Qwen38_27b, Some(Ada)), [8192, 4096, 2048]);
         assert!(solo_ladder(ModelFamily::Qwen38_27b, Some(Blackwell)).is_empty());
         assert!(solo_ladder(ModelFamily::Qwen38_27b, None).is_empty());
         for generation in [Some(Ampere), Some(Ada), Some(Blackwell), None] {
+            // GitHub #935: Qwen4-35B-A3B's on every card, and with no card read.
+            assert_eq!(solo_ladder(ModelFamily::Qwen4_35bA3b, generation), [8192, 4096, 2048], "{generation:?}");
             for family in [ModelFamily::FlashNext, ModelFamily::QwenImage21, ModelFamily::Nemotron3Diarization] {
                 assert!(solo_ladder(family, generation).is_empty(), "{family:?} on {generation:?}");
             }
