@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B's prompt products at 8 bits after spec #937: the default set gets a cold 65,536-token first token 19-24% sooner on the RTX 5090 within #866's rule, the NVFP4 file at a 16 GB plan 5%, and every piece's distance to its limit is in our code
+# Qwen4-35B-A3B's prompt products at 8 bits after spec #937: the default set gets a cold 65,536-token first token 19-24% sooner on the RTX 5090 within #866's rule, the NVFP4 file at a 16 GB plan 5%, and most of every piece's distance to its limit is in our code
 
 - Kind: experiment
 - Status: current
@@ -78,21 +78,22 @@ make most of the NVFP4 prompt route's distance from its writing route. Domain ou
 prompts 1.051x (-0.97 points), mmlu 1.025x. T2's 8,192-token prompts (1.0625x) and T7's code (1.088x) and Python
 (1.133x) are where the dense piece's price shows.
 
-**Guards** (at `36306d8c`):
+**Guards** (at `36306d8c`, at that build's defaults: the W8A8 experts on, as #940 made them, and the mixes following
+the dense route; the logs record the dense route alone):
 
-- ADR 0056's speculative suite on Qwen4-35B-A3B (`flash_next_speculative_gpu`, 23 tests): 23 of 23 with the W8A8
-  experts on (1,265 s), and 23 of 23 with the experts, the dense matrices, the shared expert and the mixes on FP8
+- ADR 0056's speculative suite on Qwen4-35B-A3B (`flash_next_speculative_gpu`, 23 tests): 23 of 23 at those defaults
+  (1,265 s), and 23 of 23 with the W8A8 experts plus the dense matrices, the shared expert and the mixes on FP8
   (`IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS=fp8`, 1,254 s). The event that kept the W8A8 route off main on 2026-12-05
   (four lanes, lane 0, text index 32-33, a verify row picking 332 where plain decode picks 10) was the verify
   route's: the sparse attention set its split from the call's row count, so a 4-row plain call and an 8-row verify
   call summed attention past 64 keys in another order, and the f16 route drifted at the same rows (55 ulps, picks
   moved within 2-3 ulps). #831 and #838 had fixed it on main; the W8A8 branch had neither. The test support's
   near-tie rule now judges a pick on the prompt route the load chose.
-- The reuse test (`qwen4_prompt_cuts_gpu`, `a_prompts_bits_do_not_depend_on_its_cuts`): passes with the W8A8 experts
-  on and the dense matrices, shared expert and mixes on BF16, FP8 and INT8, on BF16 and hq-e8-2b KV: 256-token spans,
+- The reuse test (`qwen4_prompt_cuts_gpu`, `a_prompts_bits_do_not_depend_on_its_cuts`): passes with the dense route
+  on BF16, FP8 and INT8 (`prefill_dense=bf16|fp8|int8` in its load lines), on BF16 and hq-e8-2b KV: 256-token spans,
   a reused prefix and a 64-token last chunk give 0 of 248,320 last logits different and 0 state bytes against the
   served cut on every route. A cut off the gated delta net's 64-token grid, a 5-token last chunk and a 1,029-token
-  chunk differ on every route, BF16 included, as before this spec.
+  chunk differ on every route, BF16 included.
 - `flash_next_writing_gpu::lanes_forced_through_verify_rounds_commit_the_text_every_round`: pass.
 
 **Served first tokens, untraced** (seconds; the default set against #926's final, the speed options against the
