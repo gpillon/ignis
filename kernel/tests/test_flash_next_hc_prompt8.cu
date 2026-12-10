@@ -18,14 +18,19 @@
 //   epilogues   the fused down (the activation) and up (the stream reduce and the inject weights) against
 //               the raw products put through hc.cu's expressions on the device (hc_down_activation,
 //               hc_reduce, inject_weight restated here), bit for bit.
-//   geometry    a down call split over 1, 2, 4 and 8 CTAs a tile and an up call whose row tiles are
-//               split over 1, 3, 16, 21 and 64 CTAs write the same bytes; a row's bytes are the same in
-//               calls of 1 to 9, 127, 129, 511 and 1,024 rows (a prompt's cuts move no bits).
+//   geometry    a down call split over 1, 2, 4 and 8 CTAs a tile and an up call whose
+//               row tiles are split over 1, 3, 16, 21 and 64 CTAs write the same bytes; a row's bytes
+//               are the same in calls of 1 to 9, 127, 129, 511 and 1,024 rows (a prompt's cuts move no
+//               bits).
+//   gate        the up kernel's gate (hc_prompt8_gate.cuh: bf16(sigmoid(u)) with no branch in its fast
+//               form) against hc.cu's expression at all 65,536 BF16 values, bit for bit.
 //   reference   the kernels against the kernels as #943 first shipped them (hc_prompt8::set_reference,
-//               the oracle of the lever that made them faster), byte for byte: both products raw and
+//               the oracle of the levers that made them faster), byte for byte: both products raw and
 //               fused (the activation; the reduce and the inject weights), FP8 and INT8, at every
 //               width a load's waves take (1 to 9, 16, 64, 65, 127, 129, 256, 511, 512, 700, 1,000 and
-//               1,024 rows), the up call over 1 to 64 CTAs a row tile; fn_hc_mix at 16, 512, 2,048 and
+//               1,024 rows), the down call with its split tiles' partials summed from global memory
+//               and across a cluster (which this card must run),
+//               the up call over 1 to 64 CTAs a row tile; fn_hc_mix at 16, 512, 2,048 and
 //               8,192 rows and fn_hc_mix_after with a pending inject at 2,048 and 1,029 rows (the up
 //               launch the down launch's programmatic dependent there).
 //   mix         fn_hc_mix with each format at 16, 512, 2,048 and 8,192 rows against the BF16 module in
@@ -44,6 +49,7 @@
 
 #include "flash_next/hc.h"
 #include "flash_next/hc_prompt8.h"
+#include "flash_next/hc_prompt8_gate.cuh"
 
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
@@ -315,6 +321,30 @@ __global__ void reduce_kernel(const __nv_bfloat16 *up, const __nv_bfloat16 *norm
   }
 }
 
+// The up kernel's gate (hc_prompt8_gate.cuh) at every BF16 value: thread i takes the pair (i, i + 32,768),
+// so the warps of the negative values past -87.3 take the exact branch and the others the fast one.
+// fast: the fast form alone, past: whether it called the value past it; pair: gate_pairs (what the
+// kernel runs); want: hc.cu's bf16(sigmoid(u)), the reference kernels' expression.
+__global__ void gate_kernel(uint16_t *fast, uint8_t *past, uint16_t *pair, uint16_t *want) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int lo = i, hi = i + 32768;
+  __nv_bfloat162 up[1];
+  up[0] = __halves2bfloat162(__ushort_as_bfloat16(static_cast<unsigned short>(lo)),
+                             __ushort_as_bfloat16(static_cast<unsigned short>(hi)));
+  bool past_lo = false, past_hi = false;
+  const float2 u = __bfloat1622float2(up[0]);
+  fast[lo] = __bfloat16_as_ushort(__float2bfloat16(h8::sigmoid_fast(u.x, past_lo)));
+  fast[hi] = __bfloat16_as_ushort(__float2bfloat16(h8::sigmoid_fast(u.y, past_hi)));
+  past[lo] = past_lo ? 1 : 0;
+  past[hi] = past_hi ? 1 : 0;
+  __nv_bfloat162 gate[1];
+  h8::gate_pairs(up, gate);
+  pair[lo] = __bfloat16_as_ushort(gate[0].x);
+  pair[hi] = __bfloat16_as_ushort(gate[0].y);
+  want[lo] = __bfloat16_as_ushort(__float2bfloat16(dsigmoid(u.x)));
+  want[hi] = __bfloat16_as_ushort(__float2bfloat16(dsigmoid(u.y)));
+}
+
 // The weights on the device: the FP8 payloads and their INT8 copies.
 struct Weights {
   std::vector<uint8_t> down_payload, up_payload;
@@ -423,8 +453,9 @@ struct Reference {
   Reference &operator=(const Reference &) = delete;
 };
 
+// `sum`: where a split tile's partials meet (hc_prompt8.h's Down).
 DownRun run_down(const Weights &w, PromptEightBit f, const DownInput &in, int rows, bool raw, int split,
-                 bool reference = false) {
+                 bool reference = false, h8::PartialSum sum = h8::PartialSum::Auto) {
   const Reference frozen(reference);
   auto *d_codes = upload(in.codes);
   auto *d_scales = upload(in.scales);
@@ -444,6 +475,7 @@ DownRun run_down(const Weights &w, PromptEightBit f, const DownInput &in, int ro
   d.act = static_cast<__nv_bfloat16 *>(d_out);
   d.raw = raw;
   d.split = split;
+  d.partial_sum = sum;
   check(h8::launch_down(f, d, nullptr), std::string(name(f)) + " down takes " + std::to_string(rows) + " rows");
   cuda_ok(cudaGetLastError(), "down launch");
   cuda_ok(cudaDeviceSynchronize(), "down sync");
@@ -601,7 +633,7 @@ void geometry_case(const Weights &w, PromptEightBit f) {
     cudaFree(d_act);
   }
   for (int split : {1, 2, 4, 8}) {
-    check(run_down(w, f, din, rows, false, split).out == fused.out,
+    check(run_down(w, f, din, rows, false, split, false, h8::PartialSum::Global).out == fused.out,
           label + "down split over " + std::to_string(split) + " CTAs a tile writes the same bytes");
   }
   check(run_down(w, f, din, rows, false, 4).out == fused.out, label + "down split again (the tiles' counters reset)");
@@ -654,6 +686,52 @@ void geometry_case(const Weights &w, PromptEightBit f) {
   }
 }
 
+// The up kernel's gate against hc.cu's bf16(sigmoid(u)) at all 65,536 BF16 values u: the fast form
+// wherever it does not call u past it, and gate_pairs (the fast form, or the exact one for a warp
+// holding a value past it) everywhere.
+void gate_case() {
+  constexpr int kValues = 65536;
+  auto *d_fast = static_cast<uint16_t *>(device_bytes(kValues * 2));
+  auto *d_past = static_cast<uint8_t *>(device_bytes(kValues));
+  auto *d_pair = static_cast<uint16_t *>(device_bytes(kValues * 2));
+  auto *d_want = static_cast<uint16_t *>(device_bytes(kValues * 2));
+  gate_kernel<<<kValues / 2 / 256, 256>>>(d_fast, d_past, d_pair, d_want);
+  cuda_ok(cudaGetLastError(), "gate launch");
+  cuda_ok(cudaDeviceSynchronize(), "gate sync");
+  const auto fast = download<uint16_t>(d_fast, kValues);
+  const auto past = download<uint8_t>(d_past, kValues);
+  const auto pair = download<uint16_t>(d_pair, kValues);
+  const auto want = download<uint16_t>(d_want, kValues);
+  int fast_bad = 0, pair_bad = 0, past_count = 0, finite_past = 0, past_bad = 0;
+  for (int u = 0; u < kValues; ++u) {
+    const bool nan = (u & 0x7F80) == 0x7F80 && (u & 0x7F) != 0;
+    // 1 + exp(-u) reaches 2^126 at u = -126 ln 2 = -87.34: the BF16 values from -87.5 down, and NaN.
+    const bool beyond = nan || bf16_value(static_cast<uint16_t>(u)) <= -87.5F;
+    if ((past[u] != 0) != beyond && past_bad++ < 4) {
+      std::fprintf(stderr, "  gate fast form at 0x%04X: past %d\n", u, past[u]);
+    }
+    if (past[u] != 0) {
+      ++past_count;
+      if (!nan) ++finite_past;
+    } else if (fast[u] != want[u]) {
+      if (fast_bad++ < 4) std::fprintf(stderr, "  gate fast form at 0x%04X: 0x%04X, want 0x%04X\n", u, fast[u], want[u]);
+    }
+    if (pair[u] != want[u] && pair_bad++ < 4) {
+      std::fprintf(stderr, "  gate_pairs at 0x%04X: 0x%04X, want 0x%04X\n", u, pair[u], want[u]);
+    }
+  }
+  std::printf("  %d of 65,536 BF16 values past the fast form (%d of them not NaN)\n", past_count, finite_past);
+  check(fast_bad == 0, "the gate's fast form is bf16(sigmoid(u)) at every BF16 value it takes (" +
+                           std::to_string(fast_bad) + " differ)");
+  check(pair_bad == 0, "gate_pairs is bf16(sigmoid(u)) at all 65,536 BF16 values (" + std::to_string(pair_bad) + " differ)");
+  check(past_bad == 0, "the fast form leaves exactly NaN and u <= -87.5 to the exact one (" + std::to_string(past_bad) +
+                           " differ)");
+  for (void *p : {static_cast<void *>(d_fast), static_cast<void *>(d_past), static_cast<void *>(d_pair),
+                  static_cast<void *>(d_want)}) {
+    cudaFree(p);
+  }
+}
+
 // The kernels against the frozen ones (hc_prompt8_reference.cuh), byte for byte, at every width a
 // load's waves take: a wave is min(rows, 1,024) rows, its last one any of 1 to 1,024.
 void reference_case(const Weights &w, PromptEightBit f) {
@@ -662,8 +740,15 @@ void reference_case(const Weights &w, PromptEightBit f) {
     const std::string at = " at " + std::to_string(rows) + " rows";
     const DownInput din = down_input(rows, f, 0x7A0U + rows);
     for (bool raw : {true, false}) {
-      check(run_down(w, f, din, rows, raw, 0).out == run_down(w, f, din, rows, raw, 0, true).out,
-            label + (raw ? "the down product" : "down and the activation") + at);
+      const std::string what = raw ? "the down product" : "down and the activation";
+      const DownRun frozen = run_down(w, f, din, rows, raw, 0, true);
+      check(run_down(w, f, din, rows, raw, 0).out == frozen.out, label + what + at);
+      // The split tiles' partials summed by the tile's last CTA from global memory (the device's
+      // split) and across a cluster of the tile's eight CTAs (split eight), whatever the device's pick.
+      check(run_down(w, f, din, rows, raw, 0, false, h8::PartialSum::Global).out == frozen.out,
+            label + what + " (partials in global memory)" + at);
+      check(run_down(w, f, din, rows, raw, kSegments, false, h8::PartialSum::Cluster).out == frozen.out,
+            label + what + " (partials summed across a cluster)" + at);
     }
     const UpInput uin = up_input(rows, 0x7B0U + rows);
     const UpRun up_raw = run_up(w, f, uin.act, uin.normed, uin.part, rows, true, 0);
@@ -1029,6 +1114,15 @@ int main() {
 
   std::printf("INT8 weights against the W8 rule\n");
   weights_case(w);
+  std::printf("the up kernel's gate at every BF16 value\n");
+  gate_case();
+  // Compute capability 9.0 and later run a down call's split tiles as clusters: the checks against the
+  // frozen kernels below take that path on this card, so it must be there.
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+    const int tiles = h8::down_cluster_tiles(f);
+    std::printf("  %s down: %d clusters of %d CTAs at once\n", name(f), tiles, kSegments);
+    check(tiles > 0, std::string(name(f)) + " down runs clusters here");
+  }
   std::printf("the products against fp64 bounds\n");
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
     for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 512, 700, 1024}) {

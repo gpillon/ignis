@@ -60,6 +60,8 @@ constexpr int kMaxDevices = 64;
 std::atomic<int> g_state[2][kMaxDevices];
 // Per device: its SM count, read at prepare.
 std::atomic<int> g_sms[kMaxDevices];
+// Per device and format: the down kernel's clusters it runs at once, read at prepare.
+std::atomic<int> g_clusters[2][kMaxDevices];
 // set_reference's switch: the frozen kernels for every launch.
 std::atomic<bool> g_reference{false};
 
@@ -75,6 +77,17 @@ int current_device() {
 }
 
 std::size_t aligned256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+int32_t down_tiles(int32_t rows, int32_t rank) {
+  return (rank / DownTile::BN) * ((rows + DownTile::BM - 1) / DownTile::BM);
+}
+
+// The fewest CTAs per tile, a power of two up to kSegments, whose grid of `tiles` gives every SM a CTA.
+int32_t split_for(int32_t tiles, int32_t sms) {
+  int32_t split = 1;
+  while (split < kSegments && tiles * split < sms) split *= 2;
+  return split;
+}
 
 }  // namespace
 
@@ -101,7 +114,9 @@ bool prepare(PromptEightBit format) {
     sms = 1;
   }
   g_sms[device].store(sms);
-  const bool ok = format == PromptEightBit::Int8 ? prepare_kernels<true>() : fp8_unit::prepare();
+  int32_t clusters = 0;
+  const bool ok = format == PromptEightBit::Int8 ? prepare_kernels<true>(clusters) : fp8_unit::prepare(clusters);
+  g_clusters[unit(format)][device].store(clusters);
   state.store(ok ? 1 : 2);
   return ok;
 }
@@ -130,11 +145,11 @@ std::size_t partial_bytes(int32_t rows, int32_t rank) {
   return aligned256(static_cast<std::size_t>(kSegments) * rows * rank * sizeof(float));
 }
 
-int32_t down_split(int32_t rows, int32_t rank, int32_t sms) {
-  const int32_t base = (rank / DownTile::BN) * ((rows + DownTile::BM - 1) / DownTile::BM);
-  int32_t split = 1;
-  while (split < kSegments && base * split < sms) split *= 2;
-  return split;
+int32_t down_split(int32_t rows, int32_t rank, int32_t sms) { return split_for(down_tiles(rows, rank), sms); }
+
+int32_t down_cluster_tiles(PromptEightBit format) {
+  const int device = current_device();
+  return here(format) && device >= 0 ? g_clusters[unit(format)][device].load() : 0;
 }
 
 int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
@@ -146,21 +161,35 @@ int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
 void set_reference(bool on) { g_reference.store(on); }
 
 bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
-  if (!here(format) || p.streams != 4 || p.rank <= 0 || p.rank % DownTile::BN != 0 ||
-      p.width % (kSegments * kBK) != 0 || p.rows <= 0 || p.rows > kMaxRows || p.codes == nullptr || p.scales == nullptr || p.w_codes == nullptr || p.w_scales == nullptr || p.act == nullptr) {
+  if (!here(format) || p.streams != 4 || p.rank <= 0 || p.rank % DownTile::BN != 0 || p.width % (kSegments * kBK) != 0 ||
+      p.rows <= 0 || p.rows > kMaxRows || p.codes == nullptr || p.scales == nullptr || p.w_codes == nullptr ||
+      p.w_scales == nullptr || p.act == nullptr) {
     return false;
   }
   const int device = current_device();
-  const int32_t split = p.split > 0 ? p.split : down_split(p.rows, p.rank, g_sms[device].load());
-  if ((split & (split - 1)) != 0 || split > kSegments || (split > 1 && p.partials == nullptr) ||
-      (p.rank / DownTile::BN) * ((p.rows + DownTile::BM - 1) / DownTile::BM) > kMaxTiles) {
-    return false;
-  }
+  const int sms = g_sms[device].load();
   const bool reference = g_reference.load();
-  if (format == PromptEightBit::Int8) {
-    launch_down_kernel<true>(p, split, reference, stream);
+  const int32_t tiles = down_tiles(p.rows, p.rank);
+  DownPlan plan;
+  plan.split = p.split > 0 ? p.split : split_for(tiles, sms);
+  if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;
+  // A split of kSegments sums its partials across clusters where the device runs them: by Auto where
+  // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, L943 round 2: its
+  // tail is the last CTA's sum; with two CTAs an SM the global sum timed faster), by Cluster (the
+  // tests) wherever.
+  const int32_t clusters = g_clusters[unit(format)][device].load();
+  const bool cluster_split = !reference && plan.split == kSegments && clusters > 0;
+  if (p.partial_sum == PartialSum::Cluster) {
+    if (!cluster_split) return false;
+    plan.cluster = true;
   } else {
-    fp8_unit::launch_down(p, split, reference, stream);
+    plan.cluster = p.partial_sum == PartialSum::Auto && cluster_split && tiles <= clusters && tiles * kSegments <= sms;
+  }
+  if (plan.split > 1 && !plan.cluster && p.partials == nullptr) return false;
+  if (format == PromptEightBit::Int8) {
+    launch_down_kernel<true>(p, plan, reference, stream);
+  } else {
+    fp8_unit::launch_down(p, plan, reference, stream);
   }
   return true;
 }

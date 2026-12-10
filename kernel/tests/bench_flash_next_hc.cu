@@ -43,7 +43,9 @@
 // and each format's two products alone on one wave (min(rows, 1,024) rows: the 8-bit kernels; BF16's
 // #879 kernels from 65 rows), the arms alternated `--passes` times, the lower of each; and each 8-bit
 // format's two products on the kernels as #943 first shipped them (hc_prompt8::set_reference, the
-// "ref" columns, and the mix after a pending inject on them: a lever's before and after in one session).
+// "ref" columns, and the mix after a pending inject on them: a lever's before and after in one session);
+// then a line per 8-bit format with its down call's split tiles' partials summed from global memory
+// and across clusters.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -266,6 +268,8 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
     const int n = rows > 8 ? std::max(3, calls * 256 / std::max(rows, 256) / 8) : calls;
     double best[3][7];
     for (auto &a : best) for (double &v : a) v = 1e30;
+    double variants[3][2];
+    for (auto &a : variants) for (double &v : a) v = 1e30;
     int call = 0;
     for (int pass = 0; pass < passes; ++pass) {
       for (int a = 0; a < 3; ++a) {
@@ -291,7 +295,7 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
         }
         const bool bf16_products = f == PromptEightBit::Off && wave >= 65 && fn::hc_prefill::here();
         if (f == PromptEightBit::Off && !bf16_products) continue;
-        const auto down_call = [&](const fn::HcWeights &set) {
+        const auto down_call = [&](const fn::HcWeights &set, h8::PartialSum sum = h8::PartialSum::Auto) {
           if (f == PromptEightBit::Off) {
             fn::hc_prefill::launch_down(static_cast<const __nv_bfloat16 *>(normed), wave, kRank, kWidth,
                                         static_cast<const uint8_t *>(set.mix_down.data),
@@ -312,6 +316,8 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
                             : scales_of(set.mix_down.data, kRank, kWidth);
           d.partials = static_cast<float *>(partials);
           d.act = static_cast<__nv_bfloat16 *>(down_out);
+          d.partial_sum = sum;
+          d.split = sum == h8::PartialSum::Cluster ? h8::kSegments : 0;
           return h8::launch_down(f, d, stream) && cudaGetLastError() == cudaSuccess;
         };
         const auto up_call = [&](const fn::HcWeights &set) {
@@ -355,6 +361,14 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
             return up_call(w[static_cast<std::size_t>(call++ % sets)]);
           }));
           h8::set_reference(false);
+          // The down call's forms (L943 round 2): its split tiles' partials from global memory (the
+          // device's split) and across clusters (a split of eight).
+          for (int v = 0; v < 2; ++v) {
+            const h8::PartialSum sum = v == 0 ? h8::PartialSum::Global : h8::PartialSum::Cluster;
+            variants[a][v] = std::min(variants[a][v], graph_us_per_call(k, replays, stream, [&] {
+              return down_call(w[static_cast<std::size_t>(call++ % sets)], sum);
+            }));
+          }
         }
       }
     }
@@ -368,6 +382,10 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
       } else {
         std::printf("%6d %6s %12.2f %14.2f %12s %12s %12s\n", rows, arm_names[a], best[a][0], best[a][1], "-", "-", "-");
       }
+    }
+    for (int a = 1; a < 3; ++a) {
+      std::printf("%6d %6s down us by form: partials global %.2f, across clusters %.2f (wave %d rows)\n", rows,
+                  arm_names[a], variants[a][0], variants[a][1], wave);
     }
     for (void *p : {hidden, y, normed, act, codes, static_cast<void *>(scales), static_cast<void *>(part), x,
                     static_cast<void *>(inj), down_out, partials, static_cast<void *>(inj_prev)}) {
