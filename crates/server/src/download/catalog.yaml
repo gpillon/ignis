@@ -218,7 +218,11 @@ models:
 
   # Qwen4-35B-A3B's trellis file (spec #796, GitHub #808): one `.ignis` file
   # (ADR 0109), its MTP head, vision tower, n-gram table and conversion record
-  # parts of it, so it lists no sidecar. Its experts are trellis-coded at 3
+  # parts of it, so it lists no sidecar, and from GitHub #912 its DFlash2
+  # drafter too; its model, MTP head, vision tower and n-gram table are
+  # 0.11.3's file's (`d3144f02`, which 0.11.3's catalog keeps fetching),
+  # byte for byte.
+  # Its experts are trellis-coded at 3
   # bits per weight on average, every one in VRAM on a 24 GB card at a
   # context of 1,048,576 by the plan (GitHub #862), part of them in host RAM
   # on a 16 or 12 GB card (GitHub #863). It states no generation: every kernel
@@ -233,14 +237,14 @@ models:
   # original's. Pinned to the upload's hub commit.
   - id: qwen4-35b-a3b-trellis-3bpw
     repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis
-    revision: "d3144f025312f89092fb8e43b1a87eb8016a0223"
+    revision: "59fecd8826976b7a88173226a415eccaf77d738f"
     artifact: qwen4_35b_a3b.ignis
     card_class: 12
     aliases: [qwen4-35b-a3b]
     default: true
-    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE" }
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE" }
     files:
-      - { name: qwen4_35b_a3b.ignis, bytes: 27423106707, sha256: "4122a420f7eef61df9daee120b0be4f0a567f88e1547af2ca880bf57b748b741" }
+      - { name: qwen4_35b_a3b.ignis, bytes: 27645565444, sha256: "5f9baa0e20bfc2099c9556cfd2969b6655720fb9af45fa0c9529462f481be527" }
 
   # Qwen4-35B-A3B's NVFP4 file (spec #842, GitHub #851): the trellis file's
   # parts byte for byte, its DFlash2 drafter a part of it, but for the routed
