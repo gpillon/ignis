@@ -1890,7 +1890,8 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   // flash_next/program.h: the 27B never runs it, so it never refuses a 27B load); IGNIS_FN_INDEXER_MMA
   // (GitHub #931: unset or `1`, `0`; read as IGNIS_FN_FIXED_SLOTS is, flash_next/program.h);
   // IGNIS_PREFILL_HC_ACTIVATIONS (GitHub #943: unset, `bf16`, `fp8` or `int8`; read again when
-  // Qwen4-35B-A3B's program binds, flash_next/program.h);
+  // Qwen4-35B-A3B's program binds, where unset leaves the load option prefill_hc_activations to
+  // decide, GitHub #944, flash_next/program.h);
   // IGNIS_FN_PROMPT_PAIRS (GitHub #932: unset or `0`, `1`; read as those are by a load whose prompt
   // chunks run the Pairs form, Qwen4-35B-A3B's, flash_next/heads.h reads_prompt_pairs).
   bool fp8_gemv_paired = true;

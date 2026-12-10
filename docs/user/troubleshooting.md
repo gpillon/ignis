@@ -76,6 +76,18 @@ On the 27B and Flash-Next a named value is refused before the load instead,
 naming the option and the model, whatever the card: the option is
 Qwen4-35B-A3B's alone.
 
+### `prefill_hc_activations fp8 runs on the block-scaled FP8 MMA, which this card has no image of (compute capability 12.0 alone, and not under IGNIS_SM120A_ROUTES=0); ...`
+
+From 0.12.0: Qwen4-35B-A3B was started with
+`--model-prefill-hc-activations fp8` on a card other than an RTX 50 or RTX PRO
+card (compute capability 12.0), or on one under `IGNIS_SM120A_ROUTES=0`,
+whose FP8 tensor cores the hyper-connection mixes' 8-bit products run on. The
+load is refused before it serves. Unset the option, or name `auto` or `bf16`:
+the mixes then take BF16 on such a card. The same refusal starting
+`IGNIS_PREFILL_HC_ACTIVATIONS=fp8` names the measurement switch instead
+([the switch](contributing/testing.md)). On the 27B and Flash-Next a named
+value is refused before the load, naming the option and the model.
+
 ### `` `--model-prefill-linear int8` names the dense prefill, which decodes the trellis body's matrices, and this artifact's body is NVFP4 ``
 
 The dense prefill was named for the 27B's NVFP4 artifact, whose body has no

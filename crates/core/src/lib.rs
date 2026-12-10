@@ -173,7 +173,8 @@ pub use kv_format::{
 pub use mock::{FakeDisk, MockCall, MockCompute, MockSections};
 pub use exception_weights::{ExceptionWeights, ExceptionWeightsSetting};
 pub use prefill_attention::{
-    GdnPrefill, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillLinear, PrefillSwiglu, W4a4ActivationLayout,
+    GdnPrefill, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear,
+    PrefillSwiglu, W4a4ActivationLayout,
 };
 pub use decode_attention::HqDecodeAttention;
 pub use prefix::{PrefixCache, PrefixClaim, PrefixEntry, PrefixId};

@@ -286,6 +286,7 @@ async fn main() {
         exception_weights: _,
         prefill_dense_activations: _,
         prefill_dense_format: _,
+        prefill_hc_activations: _,
         media: _,
         request_timeout_secs,
         stream_timeout_secs,

@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 use ignis_core::compute::ModelFamily;
 use ignis_core::ngram_cache::CacheLocation;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillLinear, RopeSetting};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, RopeSetting};
 use serde_json::{Map, Value};
 
 use super::field::{Applicability, Attr, FieldMeta, Validator};
@@ -381,30 +381,49 @@ config_group! {
         exception_weights: ExceptionWeightsKind = ExceptionWeightsSetting::default(), Validator::OneOf(&ExceptionWeightsSetting::NAMES), QWEN38_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// The activations Qwen4-35B-A3B's prompt chunks feed their dense
-        /// FP8 matrices (GitHub #880): `bf16`, the default, or `fp8`, each
-        /// call's activations quantized per token to 8 bits on any chunk of
-        /// more than 8 tokens, on the matrices where that runs faster (the
-        /// GDN's qkv, z and out projections and the attention's q and o),
-        /// the shared expert's gate, up and down, and the hyper-connection
-        /// mixes' two products. `prefill_dense_format` picks the 8-bit
-        /// format: by default FP8 on a card of compute capability 12.0 (the
-        /// RTX 50 and RTX PRO cards) and INT8 by INT8 below it (the RTX 30
-        /// and RTX 40 cards, where that route's quality is not measured
-        /// yet). `fp8` moves the prompt's bits, and with them the answer's;
-        /// the decode and verify rounds and the MTP head keep BF16 either
-        /// way. `--speed-options on` turns it on on compute capability 12.0
+        /// FP8 matrices (GitHub #880): `fp8`, each call's activations
+        /// quantized per token to 8 bits on any chunk of more than 8 tokens,
+        /// on the matrices where that runs faster (the GDN's qkv, z and out
+        /// projections and the attention's q and o) and the shared expert's
+        /// gate, up and down; `bf16`, the FP8 weights times BF16
+        /// activations; `auto`, the default (GitHub #944), `fp8` on the
+        /// NVFP4 file and `bf16` on the trellis file, whose prompt with them
+        /// beside its W8A8 experts goes past the quality rule.
+        /// `prefill_dense_format` picks the 8-bit format: by default FP8 on
+        /// a card of compute capability 12.0 (the RTX 50 and RTX PRO cards)
+        /// and INT8 by INT8 below it (the RTX 30 and RTX 40 cards, where
+        /// that route's quality is not measured yet). 8-bit moves the
+        /// prompt's bits, and with them the answer's; the decode and verify
+        /// rounds and the MTP head keep BF16 either way.
+        /// `--speed-options on` turns `fp8` on on compute capability 12.0
         /// alone. The 27B and Flash-Next refuse a named value.
-        prefill_dense_activations: PrefillDenseActivationsKind = PrefillDenseActivations::default(),
-            Validator::OneOf(&PrefillDenseActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
+        prefill_dense_activations: PrefillDenseSwitchKind = PrefillDenseSwitch::default(),
+            Validator::OneOf(&PrefillDenseSwitch::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
+        /// The activations Qwen4-35B-A3B's prompt chunks feed the
+        /// hyper-connection mixes' two products (GitHub #943, #944), on any
+        /// chunk of more than 8 tokens, whatever
+        /// `prefill_dense_activations` says: `auto`, the default, FP8 on a
+        /// card of compute capability 12.0 (the RTX 50 and RTX PRO cards),
+        /// where its quality was measured within the rule, and BF16 below
+        /// it, where INT8's is not measured; `bf16`; `fp8`, refused by the
+        /// load on a card below compute capability 12.0, by name; `int8`,
+        /// INT8 by INT8 on every card, on copies of the mixes made once at
+        /// load (0.34 GB on the VRAM plan's `trellis_dense` line). 8-bit
+        /// moves the prompt's bits; the decode and verify rounds and the
+        /// MTP head keep BF16 either way. The 27B and Flash-Next refuse a
+        /// named value.
+        prefill_hc_activations: PrefillHcActivationsKind = PrefillHcActivations::Auto,
+            Validator::OneOf(&PrefillHcActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
         /// The format of Qwen4-35B-A3B's 8-bit dense prompt products
-        /// (GitHub #941), read when `prefill_dense_activations` is `fp8`
-        /// (8-bit prompt activations on): `auto`, the default, picks by the
+        /// (GitHub #941), read where `prefill_dense_activations` turns
+        /// 8-bit prompt activations on: `auto`, the default, picks by the
         /// card's capability, FP8 on compute capability 12.0 (the RTX 50 and
         /// RTX PRO cards) and INT8 below it; `fp8` and `int8` force one.
         /// INT8 runs on every card, its copies of the matrices made once at
         /// load (the VRAM plan's `trellis_dense` line); `fp8` is refused by
         /// the load on a card below compute capability 12.0, by name. With
-        /// `prefill_dense_activations` `bf16` the field changes nothing.
+        /// 8-bit dense activations off the field changes nothing; the
+        /// hyper-connection mixes take their own, `prefill_hc_activations`.
         /// The 27B and Flash-Next refuse a named value.
         prefill_dense_format: PrefillDenseFormatKind = PrefillDenseFormat::default(),
             Validator::OneOf(&PrefillDenseFormat::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
@@ -1787,7 +1806,8 @@ mod tests {
         }
         assert_eq!(names("model", "prefill_attention"), PrefillAttention::NAMES.to_vec());
         assert_eq!(names("model", "exception_weights"), ExceptionWeightsSetting::NAMES.to_vec());
-        assert_eq!(names("model", "prefill_dense_activations"), vec!["bf16", "fp8"]);
+        assert_eq!(names("model", "prefill_dense_activations"), PrefillDenseSwitch::NAMES.to_vec());
+        assert_eq!(names("model", "prefill_hc_activations"), PrefillHcActivations::NAMES.to_vec());
         assert_eq!(names("model", "prefill_dense_format"), PrefillDenseFormat::NAMES.to_vec());
         for name in names("spec", "backend") {
             assert!(SpecBackend::parse(name).is_ok(), "{name}");

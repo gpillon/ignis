@@ -8,6 +8,9 @@
 
 use std::fmt;
 
+use crate::compute::ModelFamily;
+use crate::residency::ClassSet;
+
 /// `--model-prefill-attention`: the 8-bit band (the default), `fp16` or
 /// `int8`. `8bit` and `fp8` are two spellings of the 8-bit band (spec #503):
 /// [`Self::parse`] reads both as [`Self::Fp8`], which is the block-scaled FP8
@@ -123,9 +126,12 @@ impl fmt::Display for PrefillLinear {
 /// shared expert's. The decode and verify rounds and the MTP head keep BF16
 /// either way.
 ///
-/// The config field `prefill_dense_activations` is the on/off switch, and
-/// names [`Self::Bf16`] or [`Self::Fp8`] ("8-bit on"); the load reads the
-/// route its pair with the format field makes ([`Self::in_format`]).
+/// The config field `prefill_dense_activations` is the on/off switch
+/// ([`PrefillDenseSwitch`], GitHub #944); the load reads the route it makes
+/// with the format field and the file ([`PrefillDenseSwitch::route`]).
+/// [`Self::parse`] reads the switch's two named spellings as
+/// [`Self::Bf16`] or [`Self::Fp8`] ("8-bit on"), for a caller that names the
+/// route itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrefillDenseActivations {
     /// BF16 activations on the FP8 weights' tensor-core route: every load's
@@ -238,6 +244,147 @@ impl PrefillDenseActivations {
 }
 
 impl fmt::Display for PrefillDenseActivations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `model.prefill_dense_activations` as the config names it (GitHub #880;
+/// `auto` GitHub #944, spec #937's default set): the on/off switch of 8-bit
+/// activations on Qwen4-35B-A3B's dense prompt products. The route a load
+/// reads is [`Self::route`]'s, made with the format field and the file the
+/// load binds, which the config never sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefillDenseSwitch {
+    /// On for an NVFP4 file, whose prompt with them on stayed within #866's
+    /// quality rule (1.041x KLD), and off for a trellis file, where beside
+    /// its W8A8 experts it did not (1.052x).
+    #[default]
+    Auto,
+    /// Off: BF16 activations, on any file.
+    Bf16,
+    /// On, on any file: the format field picks FP8 or INT8.
+    Fp8,
+}
+
+impl PrefillDenseSwitch {
+    /// The spellings `parse` accepts, canonical first.
+    pub const NAMES: [&'static str; 3] = ["auto", "bf16", "fp8"];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+        }
+    }
+
+    /// Case-insensitive.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "bf16" => Ok(Self::Bf16),
+            "fp8" => Ok(Self::Fp8),
+            other => Err(format!("unknown prefill dense activations `{other}` (expected `auto`, `bf16` or `fp8`)")),
+        }
+    }
+
+    /// The route a load of `family` from a file whose routed experts are
+    /// `experts` reads: on, the route `format` makes
+    /// ([`PrefillDenseActivations::in_format`]); off, BF16. Every model but
+    /// Qwen4-35B-A3B keeps BF16, which the leaf alone takes there.
+    pub fn route(self, format: PrefillDenseFormat, family: ModelFamily, experts: ClassSet) -> PrefillDenseActivations {
+        let on = match self {
+            Self::Auto => experts == ClassSet::Nvfp4,
+            Self::Bf16 => false,
+            Self::Fp8 => true,
+        };
+        if !on || family != ModelFamily::Qwen4_35bA3b {
+            return PrefillDenseActivations::Bf16;
+        }
+        PrefillDenseActivations::Fp8.in_format(format)
+    }
+}
+
+impl fmt::Display for PrefillDenseSwitch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `model.prefill_hc_activations` (GitHub #944, spec #937): the activations
+/// Qwen4-35B-A3B's prompt chunks feed the hyper-connection mixes' two
+/// products (GitHub #943), the mixes' own field, which wins over
+/// `model.prefill_dense_activations`. Crosses the leaf as
+/// `enum ignis_prefill_hc_activations`; the measurement switch
+/// `IGNIS_PREFILL_HC_ACTIVATIONS`, where it is set, wins over it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillHcActivations {
+    /// The dense products' 8-bit route, the load before the field: a zeroed
+    /// option's, and [`crate::flash_next::EngineOptions`]'s default. No
+    /// spelling of the field.
+    Follow,
+    /// BF16 whatever the dense products take.
+    Bf16,
+    /// FP8, on the block-scaled FP8 MMA: a card without its image refuses
+    /// the load.
+    Fp8,
+    /// INT8 by INT8, on INT8 copies of the mixes the load makes, on every
+    /// card.
+    Int8,
+    /// The field's default: FP8 on compute capability 12, where the prompt
+    /// stayed within #866's rule with it on (1.010x KLD alone), and BF16
+    /// below it, where INT8 is unmeasured. The leaf decides from the card,
+    /// and keeps BF16 on one without the FP8 MMA's image.
+    Auto,
+}
+
+impl PrefillHcActivations {
+    /// The field's spellings, canonical first: [`Self::Follow`] is none.
+    pub const NAMES: [&'static str; 4] = ["auto", "bf16", "fp8", "int8"];
+
+    /// `struct ignis_model_load_options::prefill_hc_activations`: 0 follow,
+    /// 1 BF16, 2 FP8, 3 INT8, 4 by the card.
+    pub const fn abi_code(self) -> u32 {
+        match self {
+            Self::Follow => 0,
+            Self::Bf16 => 1,
+            Self::Fp8 => 2,
+            Self::Int8 => 3,
+            Self::Auto => 4,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Follow => "follow",
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+            Self::Int8 => "int8",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Case-insensitive: the field's spellings.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "bf16" => Ok(Self::Bf16),
+            "fp8" => Ok(Self::Fp8),
+            "int8" => Ok(Self::Int8),
+            other => Err(format!("unknown prefill hc activations `{other}` (expected `auto`, `bf16`, `fp8` or `int8`)")),
+        }
+    }
+
+    /// What a load of `family` crosses: the value on Qwen4-35B-A3B, the
+    /// one model with the mixes' 8-bit products; [`Self::Follow`] on any
+    /// other, whose load reads none.
+    pub fn for_family(self, family: ModelFamily) -> Self {
+        if family == ModelFamily::Qwen4_35bA3b { self } else { Self::Follow }
+    }
+}
+
+impl fmt::Display for PrefillHcActivations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -411,6 +558,52 @@ mod tests {
         assert_eq!([Bf16, Fp8, Auto, Int8].map(PrefillDenseActivations::abi_code), [0, 1, 2, 3]);
         // The default pair is today's default: BF16 prompt activations.
         assert_eq!(PrefillDenseActivations::default().in_format(PrefillDenseFormat::default()), Bf16);
+    }
+
+    /// GitHub #944: the switch's `auto`, its default, turns 8-bit dense prompt products on for an
+    /// NVFP4 file and leaves a trellis file's at BF16; `bf16` and `fp8` are the file's whatever it
+    /// holds; the format picks the route once on, and every model but Qwen4-35B-A3B keeps BF16.
+    #[test]
+    fn the_dense_switchs_auto_is_on_for_an_nvfp4_file_alone() {
+        use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};
+        use PrefillDenseSwitch as Switch;
+        let qwen4 = ModelFamily::Qwen4_35bA3b;
+        assert_eq!(Switch::default(), Switch::Auto);
+        assert_eq!(Switch::NAMES, ["auto", "bf16", "fp8"]);
+        assert_eq!(Switch::parse(" AUTO "), Ok(Switch::Auto));
+        assert_eq!(Switch::parse("fp8"), Ok(Switch::Fp8));
+        assert!(Switch::parse("int8").unwrap_err().contains("`auto`, `bf16` or `fp8`"));
+        let auto = PrefillDenseFormat::Auto;
+        assert_eq!(Switch::Auto.route(auto, qwen4, ClassSet::Nvfp4), Auto, "on, the card's format");
+        assert_eq!(Switch::Auto.route(PrefillDenseFormat::Int8, qwen4, ClassSet::Nvfp4), Int8);
+        assert_eq!(Switch::Auto.route(auto, qwen4, ClassSet::Trellis), Bf16, "off on a trellis file");
+        assert_eq!(Switch::Bf16.route(auto, qwen4, ClassSet::Nvfp4), Bf16);
+        assert_eq!(Switch::Fp8.route(auto, qwen4, ClassSet::Trellis), Auto);
+        assert_eq!(Switch::Fp8.route(PrefillDenseFormat::Fp8, qwen4, ClassSet::Trellis), Fp8);
+        for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+            for switch in [Switch::Auto, Switch::Fp8] {
+                assert_eq!(switch.route(auto, family, ClassSet::Nvfp4), Bf16, "{family:?} {switch}");
+            }
+        }
+    }
+
+    /// GitHub #944: the mixes' own field names `auto`, `bf16`, `fp8` and `int8`, crossing the leaf
+    /// as `enum ignis_prefill_hc_activations`'s codes; `follow`, a zeroed option's, is no spelling of
+    /// it, and a model without the mixes crosses it.
+    #[test]
+    fn the_hc_activations_cross_as_the_headers_codes() {
+        use PrefillHcActivations::{Auto, Bf16, Follow, Fp8, Int8};
+        assert_eq!(PrefillHcActivations::NAMES, ["auto", "bf16", "fp8", "int8"]);
+        for name in PrefillHcActivations::NAMES {
+            assert_eq!(PrefillHcActivations::parse(name).map(PrefillHcActivations::as_str), Ok(name));
+        }
+        assert_eq!(PrefillHcActivations::parse(" Int8 "), Ok(Int8));
+        assert!(PrefillHcActivations::parse("follow").unwrap_err().contains("`auto`, `bf16`, `fp8` or `int8`"));
+        assert_eq!([Follow, Bf16, Fp8, Int8, Auto].map(PrefillHcActivations::abi_code), [0, 1, 2, 3, 4]);
+        assert_eq!(Auto.for_family(ModelFamily::Qwen4_35bA3b), Auto);
+        for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+            assert_eq!(Fp8.for_family(family), Follow, "{family:?}");
+        }
     }
 
     /// The leaf's codes, and the switch's spellings.
