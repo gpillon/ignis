@@ -501,8 +501,9 @@ pub trait Servers {
     /// The compilers seen at work while it ran.
     fn stop(&mut self) -> Vec<String>;
     /// How the kernels share the GPU's time while `drive` asks, from a start
-    /// under the profiler.
-    fn kernels(&mut self, build: usize, args: &[String], dir: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String>;
+    /// under the profiler; `drive` returns how many prompts it read alone
+    /// last, which the shares leave out (GitHub #929).
+    fn kernels(&mut self, build: usize, args: &[String], dir: &Path, drive: &mut dyn FnMut(&Launched) -> usize) -> Result<KernelShares, String>;
 }
 
 /// The context of every load: a recorded agent request is long.
@@ -704,7 +705,12 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             let args = traced_args(opts, arm, contexts.of(build));
             let mut shares = std::fs::create_dir_all(&dir)
                 .map_err(|e| e.to_string())
-                .and_then(|()| servers.kernels(build, &args, &dir, &mut |launched| asked = profiled(opts, launched, reads)));
+                .and_then(|()| {
+                    servers.kernels(build, &args, &dir, &mut |launched| {
+                        asked = profiled(opts, launched, reads);
+                        asked.as_ref().map_or(0, Vec::len)
+                    })
+                });
             if let Ok(shares) = &mut shares {
                 match named_reads(std::mem::take(&mut shares.reads), asked) {
                     Ok(named) => shares.reads = named,

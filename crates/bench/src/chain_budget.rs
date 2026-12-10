@@ -209,6 +209,13 @@ pub(crate) fn fields(line: &str) -> Vec<&str> {
 /// (GitHub #867): a verify round's commit folds and restores its state, its
 /// pass saves it, and a graph that does neither is a plain round's.
 pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
+    shares_before(trace, u64::MAX)
+}
+
+/// [`shares`] of the kernels that start before `before`, in the trace's ns
+/// (GitHub #929): the bench leaves out the prompts it read alone last, a
+/// [`Read`] each, from its first kernel on.
+pub fn shares_before(trace: impl BufRead, before: u64) -> Result<KernelShares, String> {
     let mut lines = trace.lines();
     let header = lines.next().ok_or("the trace is empty")?.map_err(|e| e.to_string())?;
     let columns = fields(header.trim_end());
@@ -229,7 +236,7 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
             continue;
         };
         // A copy or a memset, or a kernel too short for the trace's clock.
-        if took == 0 || kernel.trim_matches('"').starts_with('[') {
+        if took == 0 || at >= before || kernel.trim_matches('"').starts_with('[') {
             continue;
         }
         let (group, role) = match known.get(*kernel) {
@@ -253,24 +260,9 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
     }
     let graph = |k: &Kernel| launches[&k.launch].kernels > 1;
     let first_round = kernels.iter().filter(|k| graph(k)).map(|k| k.start).min().ok_or("the trace has no round")?;
-    // GitHub #929: the burst of the first round, a gap of [`READ_GAP_NS`] closing it; the cold prompts
-    // read alone after it are [`reads`]'.
-    let until = {
-        let mut spans: Vec<(u64, u64)> = kernels.iter().map(|k| (k.start, k.end)).collect();
-        spans.sort_unstable();
-        let mut end = 0u64;
-        spans.iter().find(|&&(start, took_to)| {
-            let after = start > first_round && start > end + READ_GAP_NS;
-            if !after {
-                end = end.max(took_to);
-            }
-            after
-        });
-        end
-    };
     let (mut reading, mut writing) = (Vec::new(), Vec::new());
     let mut by_kind: BTreeMap<&str, Vec<(u64, u64, usize)>> = BTreeMap::new();
-    for k in kernels.iter().filter(|k| k.start <= until) {
+    for k in &kernels {
         if graph(k) {
             let launch = &launches[&k.launch];
             writing.push((k.start, k.end, if launch.drafts { 0 } else { k.group }));
@@ -431,6 +423,9 @@ pub struct Read {
     /// none where the bench does not know the card's figures.
     pub card: String,
     pub onto: Option<String>,
+    /// Where its first kernel starts in the trace, ns: not kept.
+    #[serde(skip)]
+    pub start_ns: u64,
     pub span_ms: f64,
     pub stages: Vec<Stage>,
     /// Of the span, the time no kernel but copies worked: with a copy in
@@ -623,6 +618,7 @@ fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], 
         expert_bytes: None,
         card: card.to_string(),
         onto: from.map(|_| RTX_5060_TI.name.to_string()),
+        start_ns: t0,
         span_ms: ms((t1 - t0) as f64),
         stages,
         idle_copies_ms: ms(idle_copies as f64),
@@ -1263,20 +1259,30 @@ mod tests {
         assert!(other[1].onto.is_none() && other[1].stages.iter().all(|s| s.projected_ms.is_none()) && other[1].projected_ms().is_none(), "{other:?}");
     }
 
+    /// GitHub #929: the load's own rounds, a gap, the warm-up's round and a
+    /// prompt, a gap, then a cold prompt read alone: the shares leave out the
+    /// read from its first kernel on, and keep the rest as before.
     #[test]
-    fn the_shares_are_of_the_first_rounds_burst_and_not_of_the_prompts_read_alone_after_it() {
+    fn the_shares_leave_out_the_prompts_read_alone_last() {
         let ns = 1_000_000;
+        let round = |at: u64, launch: u64| {
+            [row(at, 10, launch, 1, "ignis_moe::<unnamed>::fp8_gemv_kernel<(int)0>"), row(at + 10, 10, launch, 1, "ignis_moe::<unnamed>::combine_kernel<(int)2048>")].concat()
+        };
         let rows = [
             row(0, 500, 1, 1, DENSE),
-            // The warm-up's round, then a prompt read beside it.
-            row(1000 * ns, 10, 2, 1, "ignis_moe::<unnamed>::fp8_gemv_kernel<(int)0>"),
-            row(1000 * ns + 10, 10, 2, 1, "ignis_moe::<unnamed>::combine_kernel<(int)2048>"),
-            row(1100 * ns, 100, 3, 1, "ignis::flash_next::sparse::<unnamed>::attend_kernel<(int)8>"),
-            // Three seconds later, a cold prompt read alone.
-            row(4100 * ns, 100, 4, 1, DENSE),
+            round(1000, 2),
+            round(3000 * ns, 3),
+            row(3100 * ns, 100, 4, 1, "ignis::flash_next::sparse::<unnamed>::attend_kernel<(int)8>"),
+            row(6100 * ns, 100, 5, 1, DENSE),
         ];
-        let shares = shares((HEADER.to_string() + &rows.concat()).as_bytes()).unwrap();
-        assert_eq!(shares.reading, [("attention: QSA sparse attend".to_string(), 1.0)]);
+        let trace = HEADER.to_string() + &rows.concat();
+        let read = reads(trace.as_bytes()).unwrap().pop().unwrap();
+        assert_eq!(read.start_ns, 6100 * ns);
+        let before = shares_before(trace.as_bytes(), read.start_ns).unwrap();
+        assert_eq!(before.reading, [("attention: QSA sparse attend".to_string(), 1.0)]);
+        assert_eq!(before.writing.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["dense matrices in FP8", "experts"]);
+        let whole = shares(trace.as_bytes()).unwrap();
+        assert!(whole.reading.iter().any(|s| s.0 == "dense matrices in FP8"), "without the cut the read is in: {whole:?}");
     }
 
     #[test]

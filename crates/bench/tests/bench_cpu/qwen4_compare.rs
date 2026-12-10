@@ -151,7 +151,7 @@ impl Servers for Fake {
         std::mem::take(&mut self.beside)
     }
 
-    fn kernels(&mut self, build: usize, args: &[String], _: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
+    fn kernels(&mut self, build: usize, args: &[String], _: &Path, drive: &mut dyn FnMut(&Launched) -> usize) -> Result<KernelShares, String> {
         self.traced.push((build, args.to_vec()));
         drive(&Launched { base: self.url.clone(), metrics: self.url.clone() });
         Ok(KernelShares { reading: vec![("attention".to_string(), 1.0)], writing: vec![("experts".to_string(), 1.0)], reads: self.bursts.clone(), ..KernelShares::default() })
@@ -673,6 +673,7 @@ fn burst(span_ms: f64) -> Read {
         expert_bytes: None,
         card: "NVIDIA GeForce RTX 5090 (0)".to_string(),
         onto: Some("RTX 5060 Ti 16 GB".to_string()),
+        start_ns: 0,
         span_ms,
         stages: vec![stage("dense matrices in FP8", Class::Compute, 200.0), stage("router", Class::Memory, 160.0)],
         idle_copies_ms: 10.0,

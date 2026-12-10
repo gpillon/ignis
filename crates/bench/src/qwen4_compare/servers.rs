@@ -87,7 +87,7 @@ impl Servers for IgnisServers {
         }
     }
 
-    fn kernels(&mut self, build: usize, args: &[String], dir: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
+    fn kernels(&mut self, build: usize, args: &[String], dir: &Path, drive: &mut dyn FnMut(&Launched) -> usize) -> Result<KernelShares, String> {
         let nsys = self.nsys.clone().ok_or("Nsight Systems was not found (--nsys names it)")?;
         let env = self.profiled_env(build);
         let launcher = &mut self.launchers[build];
@@ -166,7 +166,7 @@ pub fn listener_of(netstat: &str, port: u16) -> Option<u32> {
 /// `launcher`'s load under the profiler while `drive` asks: its CUDA trace,
 /// flushed twice a second, so that the server can be stopped hard; the
 /// kernels' shares read off it, and the capture deleted.
-fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
+fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Path, drive: &mut dyn FnMut(&Launched) -> usize) -> Result<KernelShares, String> {
     use std::process::{Command, Stdio};
     let others = crate::round_arms::gpu_processes(&crate::round_arms::tasklist());
     if !others.is_empty() {
@@ -205,8 +205,9 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
         }
         std::thread::sleep(Duration::from_secs(1));
     };
+    let mut read_alone = 0;
     if served.is_ok() {
-        drive(&Launched { base, metrics: format!("http://127.0.0.1:{}", launcher.metrics_port) });
+        read_alone = drive(&Launched { base, metrics: format!("http://127.0.0.1:{}", launcher.metrics_port) });
         // Two flushes of the trace.
         std::thread::sleep(Duration::from_millis(1500));
     }
@@ -234,9 +235,12 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
     run_within(stats, Duration::from_secs(900), "nsys stats")?;
     let csv = format!("{}_cuda_gpu_trace.csv", capture.0.display());
     let open = || std::fs::File::open(&csv).map(std::io::BufReader::new).map_err(|e| format!("{csv}: {e}"));
-    let mut shares = chain_budget::shares(open()?)?;
-    // GitHub #929: every burst of kernels, the prompts read alone among them, which the run names.
-    shares.reads = chain_budget::reads(open()?)?;
+    // GitHub #929: every burst of kernels, the prompts the drive read alone last among them, which the run
+    // names; the shares are of what ran before those.
+    let reads = chain_budget::reads(open()?)?;
+    let first_read = reads.len().checked_sub(read_alone).filter(|_| read_alone > 0).and_then(|i| reads.get(i)).map_or(u64::MAX, |r| r.start_ns);
+    let mut shares = chain_budget::shares_before(open()?, first_read)?;
+    shares.reads = reads;
     Ok(shares)
 }
 
