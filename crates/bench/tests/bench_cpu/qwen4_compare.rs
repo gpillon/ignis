@@ -215,7 +215,11 @@ fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) ->
 
 /// [`run_drafting`] on a mock `pace` sets the prefill and the tokens' cadence of.
 fn run_paced(opts: &Options, drafts: bool, pace: impl FnOnce(&MockState), change: impl FnOnce(&mut Fake)) -> Ran {
-    let metrics = if drafts { get(drafted) } else { get(drafted_nothing) };
+    run_on(opts, if drafts { get(drafted) } else { get(drafted_nothing) }, pace, change)
+}
+
+/// [`run_paced`] on a mock whose metrics `metrics` serves.
+fn run_on(opts: &Options, metrics: axum::routing::MethodRouter, pace: impl FnOnce(&MockState), change: impl FnOnce(&mut Fake)) -> Ran {
     let engine = MockEngine::start_with(Router::new().route("/v1/tokenize", post(tokenize)).route("/metrics", metrics));
     pace(&engine.state);
     let mut fake = Fake {
@@ -731,4 +735,28 @@ fn the_start_under_the_profiler_reads_each_cold_prompt_alone_and_the_tables_give
     let ran = run(&opts, |fake| fake.bursts = vec![burst(100.0)]);
     assert!(ran.record.builds.iter().all(|b| b.kernels.as_ref().is_some_and(|k| k.reads.is_empty())), "{:?}", ran.record.builds);
     assert!(ran.text.contains("before: no prompt read stage by stage: the trace holds 1 bursts of kernels, fewer than the 2 prompts read alone"), "{}", ran.text);
+}
+
+/// GitHub #929: a load under the profiler whose plan, by its metrics, is not a
+/// 16 GB card's budget (the profiler takes its part of the CUDA context) is
+/// asked nothing and started again, once, on the context it measured; one
+/// that misses again is measured as it is, and the tables flag its plan.
+#[test]
+fn at_16gb_a_load_under_the_profiler_that_misses_the_cards_budget_starts_again_on_its_context() {
+    async fn profiled() -> String {
+        drafted().await.replace("450000000", "533950464")
+    }
+    let opts = Options { simulated_16gb: true, read_tokens: vec![300], read_gap: Duration::from_millis(5), ..options("sixteen-profiled") };
+    let ran = run_on(&opts, get(profiled), |_| {}, |fake| {
+        fake.plan = |_, _| Some((524_288, 7_768_344_336, ""));
+        fake.context = |_| Some(450_000_000);
+        fake.bursts = vec![burst(100.0)];
+    });
+    let budgets: Vec<(usize, &str)> = ran.traced.iter().map(|(b, args)| (*b, flag(args, "--vram-budget-bytes").unwrap())).collect();
+    let (timed, measured) = ("15315334272", "15399284736");
+    assert_eq!(budgets, [(0, timed), (0, measured), (1, timed), (1, measured)], "each start under the profiler, then again on what it measured");
+    let read: Vec<&Value> = ran.bodies.iter().filter(|b| b["max_tokens"] == 1).collect();
+    assert_eq!(read.len(), 2, "the start that missed was asked nothing; the one again read its prompt");
+    assert!(ran.record.builds.iter().all(|b| b.kernels.as_ref().is_some_and(|k| k.reads.len() == 1)), "{:?}", ran.record.builds);
+    assert!(ran.text.contains("- before, under the profiler: a budget of 15,315,334,272 B (its CUDA context 533,950,464 B), an expert cache of 7,768,344,336 B: not a 16 GB card's budget\n"), "{}", ran.text);
 }

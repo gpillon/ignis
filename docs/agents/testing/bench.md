@@ -674,7 +674,10 @@ records a baseline.
   each load ran: its budget and CUDA context, its context, lanes, solo width
   and expert cache; and its start under the profiler's, whose log the
   profiler keeps, by the server's metrics, flagged where it is not the card's
-  budget.
+  budget. A load under the profiler measures a larger CUDA context, the
+  profiler's part in it: one that misses the card's budget is asked nothing
+  and started again on the context it measured, once, and the later builds'
+  starts under the profiler are given it.
   `--baseline-arg <word>` and `--candidate-arg <word>` (GitHub #880), each
   repeated once per word, add words to that build's command line after these
   flags, and the tables name the build with them: one server against itself
@@ -754,9 +757,7 @@ records a baseline.
   it, sending the tokens) and how long the GPU worked, by its own clock: under a
   tracer the GPU looks idler than it is. The request's way in (HTTP, the chat
   template, the tokenizer) is the time from the send to the server taking it. The
-  GPU's work is split by kernels (the dense matrices in FP8, the
-  hyper-connections, the experts, attention, the KV cache's encoding and reading,
-  drafting, verification, sampling, other kernels) from one more start of each
+  GPU's work is split by kernels (the groups below) from one more start of each
   build under Nsight Systems, whose capture holds the process's environment: the
   profiled server gets none of the user's variables, and the capture is deleted
   when its shares are read. That start reads one long prompt, so a short

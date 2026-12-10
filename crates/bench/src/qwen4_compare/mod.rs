@@ -621,6 +621,8 @@ pub fn launch_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
 struct Contexts {
     of: BTreeMap<usize, u64>,
     last: Option<u64>,
+    /// What a load under the profiler measured, the profiler's part in it.
+    profiled: Option<u64>,
 }
 
 impl Contexts {
@@ -728,16 +730,30 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             let dir = opts.out.join(format!("kernels-{}-{}", arm.dir(), opts.builds[build].0));
             // GitHub #929: the budget's start reads the cold prompts alone, for the read stage by stage.
             let reads: &[u32] = if arm == budget { &opts.read_tokens } else { &[] };
-            let (mut asked, mut plan) = (Ok(Vec::new()), None);
-            let args = traced_args(opts, arm, contexts.of(build));
-            let mut shares = std::fs::create_dir_all(&dir)
-                .map_err(|e| e.to_string())
-                .and_then(|()| {
+            // GitHub #929: a load under the profiler measures a CUDA context of its own (the profiler's
+            // part in it): one that missed a 16 GB card's budget stops before its requests and starts again on
+            // the context it measured, once, which the later builds' starts under the profiler are given.
+            let (mut context, mut again) = (contexts.profiled.unwrap_or_else(|| contexts.of(build)), false);
+            let (mut shares, asked, plan) = loop {
+                let (mut asked, mut plan) = (Ok(Vec::new()), None);
+                let args = traced_args(opts, arm, context);
+                let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
                     servers.kernels(build, &args, &dir, &mut |launched| {
-                        (plan, asked) = profiled(opts, launched, reads);
+                        (plan, asked) = profiled(opts, launched, reads, opts.simulated_16gb && !again);
                         asked.as_ref().map_or(0, Vec::len)
                     })
                 });
+                match plan.filter(|plan| opts.simulated_16gb && !plan.is_16gb()) {
+                    Some(missed) if !again => {
+                        say(&format!("{}: the load under the profiler measured a CUDA context of {} bytes: started again on it", opts.builds[build].0, missed.cuda_context_bytes));
+                        (context, again) = (missed.cuda_context_bytes, true);
+                    }
+                    _ => break (shares, asked, plan),
+                }
+            };
+            if let Some(plan) = plan.filter(|plan| opts.simulated_16gb && plan.is_16gb()) {
+                contexts.profiled = Some(plan.cuda_context_bytes);
+            }
             if arm == budget {
                 record.builds[build].traced_plan = plan;
             }
