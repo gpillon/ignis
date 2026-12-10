@@ -933,6 +933,32 @@ int main() {
       check(hc_fp8.workspace_bytes == bf16.workspace_bytes && hc_fp8.activation_bytes == bf16.activation_bytes &&
                 hc_bf16.workspace_bytes == fp8.workspace_bytes && hc_bf16.activation_bytes == fp8.activation_bytes,
             "the hyper-connections' 8-bit products move no line of the plan");
+      // GitHub #941, the review of #937: so is IGNIS_PREFILL_SHARED_FP8, read where the dense prompt
+      // products take 8-bit activations: `0` holds the shared expert at BF16 (its workspace leaves the
+      // plan), `1` is what the switch unset does; a value it does not know refuses the plan by name; a
+      // load on BF16 activations, which runs no such route, plans whatever it says.
+      set_environment("IGNIS_PREFILL_SHARED_FP8", "0");
+      ignis_model_reservations shared_off{}, shared_on{};
+      const std::string shared_0 = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &shared_off);
+      set_environment("IGNIS_PREFILL_SHARED_FP8", "1");
+      const std::string shared_1 = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &shared_on);
+      set_environment("IGNIS_PREFILL_SHARED_FP8", "off");
+      const std::string unknown_shared = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &odd);
+      const std::string bf16_shared = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      set_environment("IGNIS_PREFILL_SHARED_FP8", nullptr);
+      check(shared_0 == "(planned)" && shared_off.activation_bytes == bf16.activation_bytes &&
+                shared_off.workspace_bytes == fp8.workspace_bytes,
+            "IGNIS_PREFILL_SHARED_FP8=0 plans FP8 prompt activations without the shared expert's workspace: \"" +
+                shared_0 + "\"");
+      check(shared_1 == "(planned)" && shared_on.activation_bytes == fp8.activation_bytes &&
+                shared_on.workspace_bytes == fp8.workspace_bytes,
+            "IGNIS_PREFILL_SHARED_FP8=1 plans what the switch unset does: \"" + shared_1 + "\"");
+      check(unknown_shared.find("IGNIS_PREFILL_SHARED_FP8") != std::string::npos &&
+                unknown_shared.find("off") != std::string::npos,
+            "an IGNIS_PREFILL_SHARED_FP8 the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_shared + "\"");
+      check(bf16_shared == "(planned)",
+            "BF16 prompt activations plan whatever IGNIS_PREFILL_SHARED_FP8 says: got \"" + bf16_shared + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

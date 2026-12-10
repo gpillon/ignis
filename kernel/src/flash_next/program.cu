@@ -1308,9 +1308,15 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->prompt_fp8 = prompt_route_is_fp8(options->prefill_dense_activations, compute_major);
     // GitHub #942: INT8 named, or auto below compute capability 12 (prompt_route_is_int8).
     fn->prompt_int8 = prompt_route_is_int8(options->prefill_dense_activations, compute_major);
-    // The shared expert joins the matrices unless the measurement switch holds it at BF16.
-    const char *shared_env = std::getenv("IGNIS_PREFILL_SHARED_FP8");
-    const bool shared_on = !(shared_env != nullptr && shared_env[0] == '0');
+    // The shared expert joins the matrices unless the measurement switch IGNIS_PREFILL_SHARED_FP8, read
+    // at each such load (process_environment.h), holds it at BF16: `0`; unset or `1`, it joins them.
+    bool shared_on = true;
+    try {
+      shared_on = ignis::named_switch("IGNIS_PREFILL_SHARED_FP8", true, {{"0", false}, {"1", true}});
+    } catch (const std::invalid_argument &e) {
+      *error = e.what();
+      return nullptr;
+    }
     fn->shared_fp8 = fn->prompt_fp8 && shared_on;
     fn->shared_int8 = fn->prompt_int8 && shared_on;
   }
