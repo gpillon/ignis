@@ -677,7 +677,13 @@ records a baseline.
   budget. A load under the profiler measures a larger CUDA context, the
   profiler's part in it: one that misses the card's budget is asked nothing
   and started again on the context it measured, once, and the later builds'
-  starts under the profiler are given it.
+  starts under the profiler are given it. `--12gb` runs a 12 GB card's plan
+  (GitHub #936) the same way: the `rtx-12gb` profile at 262,144 tokens, its 4
+  lanes, the MTP head at 2 drafts and its 4,096-token prefill chunk, to which
+  both builds' solo width is pinned, in the budget the RTX 5070 planned in
+  under Linux on spec #853's rental, 11.81 GB as its record kept it (11,810,000,000
+  bytes, to 10 MB), less a CUDA context of 139,591,680 bytes, the RTX 5060 Ti
+  16 GB's (the RTX 5070's was not recorded), plus this host's.
   `--baseline-arg <word>` and `--candidate-arg <word>` (GitHub #880), each
   repeated once per word, add words to that build's command line after these
   flags, and the tables name the build with them: one server against itself
@@ -685,9 +691,12 @@ records a baseline.
   --candidate-arg --model-prefill-dense-activations --candidate-arg fp8`. The
   server keeps the last of a flag given twice, so a build's words override the
   run's: every start pins the solo width (`--model-prefill-chunk-solo`, the
-  prefill chunk while no lane is decoding) to 2,048, and `--candidate-arg
-  --model-prefill-chunk-solo --candidate-arg 8192` gives the candidate its
-  own. `--solo-widths 2048,4096,8192` (GitHub #929) starts each build at each
+  prefill chunk while no lane is decoding) to the prompt chunk, 2,048 (4,096
+  at `--12gb`), and `--candidate-arg --model-prefill-chunk-solo
+  --candidate-arg 8192` gives the candidate its own. A candidate that chooses
+  its solo width itself (`auto`, GitHub #935) runs at its own default with
+  `--candidate-arg --model-prefill-chunk-solo --candidate-arg auto`, the way
+  to compare it against a baseline at the pinned width on a small card's plan. `--solo-widths 2048,4096,8192` (GitHub #929) starts each build at each
   width, `auto` among them if named, as a build of its own,
   `<name>-solo<width>`, its width after its own words: one run reads the
   widths side by side, and the speed options' way is the last of them.
@@ -816,6 +825,10 @@ records a baseline.
   found part of already read says so; a trace with fewer bursts than reads
   names none and says why. A traced read takes longer than one served
   untraced: the table splits a read, its served time is the first table's.
+  The record (`qwen4-compare.json`, each read's `stages`) names each group's
+  kernels as the trace does, with their launches and their time at work, the
+  longest first (GitHub #936): which route a read ran, such as the router's
+  logits on the tensor cores (`router_logits_mma_kernel`).
 - **A drafted round's extra cost** (GitHub #867), under a drafter's first table:
   a verify round against a plain one, each request written alone, in ms a round
   of the GPU's clock. The server's clock gives by kind of graph (a plain round,

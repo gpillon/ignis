@@ -517,7 +517,7 @@ __global__ void __launch_bounds__(kMmaThreads)
 
 // The prompt score's launch on the current device: its SM count and the CTAs one SM holds, read
 // (and the kernel's shared-memory attribute set) once per device that runs the route (full_rate.h:
-// its fp32 accumulator at full rate, compute capability 12.0 and up).
+// compute capability 12.0 and up, outside the full-rate rule).
 struct MmaPlan {
   int32_t sms = 0;
   int32_t ctas_per_sm = 0;

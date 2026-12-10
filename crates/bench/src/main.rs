@@ -224,7 +224,7 @@
 //!   `qwen4 --from <qwen4.json> [the thresholds]`
 //!       The same table and defaults from a saved record, without the card.
 //!   `qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer> [--out <dir>]
-//!             [--drafting off,mtp,dflash2[:rows=<n>][:drafts=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
+//!             [--drafting off,mtp,dflash2[:rows=<n>][:drafts=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb|--12gb] [--smoke]
 //!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
 //!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
@@ -262,7 +262,12 @@
 //!       profiler reads each of `--read-tokens` (16,384 and 65,536) alone,
 //!       cold, and the tables give that read stage by stage, projected onto
 //!       the RTX 5060 Ti 16 GB; `--solo-widths` starts each build at each
-//!       solo width, a build of its own.
+//!       solo width, a build of its own. GitHub #936: `--12gb` runs a 12 GB
+//!       card's plan the same way, the RTX 5070's budget on the `rtx-12gb`
+//!       profile at 262,144 tokens, 4 lanes and its 4,096-token chunk, which
+//!       both builds' solo width is pinned to as `--16gb` pins 2,048; a build
+//!       runs its own solo width with `--candidate-arg
+//!       --model-prefill-chunk-solo --candidate-arg auto`.
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!   `step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]`
@@ -379,7 +384,7 @@ fn usage() -> String {
                     [--chunk-slower-max 1.10] [--decode-16gb-min 20] [--context-16gb-min 65536] [--host-ram-gib-max 24]
   ignis-bench qwen4 --from <qwen4.json> [the thresholds]
   ignis-bench qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer>
-                            [--out <dir>] [--drafting off,mtp,dflash2[:rows=<n>][:drafts=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
+                            [--out <dir>] [--drafting off,mtp,dflash2[:rows=<n>][:drafts=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb|--12gb] [--smoke]
                             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
                             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
@@ -1657,6 +1662,10 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
         opts.at_once = counts.collect::<Result<_, _>>()?;
     }
     opts.simulated_16gb = args.iter().any(|a| a == "--16gb");
+    opts.simulated_12gb = args.iter().any(|a| a == "--12gb");
+    if opts.simulated_16gb && opts.simulated_12gb {
+        return Err("--16gb and --12gb: one small card's plan a run".to_string());
+    }
     opts.agent_requests = whole("agent-requests", opts.agent_requests)?;
     opts.reply_tokens = whole("reply-tokens", opts.reply_tokens as usize)?.max(16) as u32;
     opts.long_tokens = whole("long-tokens", opts.long_tokens as usize)?.max(256) as u32;

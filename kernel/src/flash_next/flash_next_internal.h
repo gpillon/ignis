@@ -545,8 +545,8 @@ struct Batch {
   bool gdn_prefill_ours = false;
   int32_t prompt_slot = -1;
   // HOST: GitHub #933, #926, whether that route's prepare runs its products on the tensor cores
-  // (gdn_prefill.h Products::TensorCores): on a card that runs their fp32 accumulator at full rate
-  // (FlashNextModel::prompt_gdn_tensor_cores, kernel/src/full_rate.h); else the CUDA cores' form.
+  // (gdn_prefill.h Products::TensorCores): on a card the full-rate rule leaves their fp32 accumulator
+  // to (FlashNextModel::prompt_gdn_tensor_cores, kernel/src/full_rate.h); else the CUDA cores' form.
   bool gdn_prefill_tensor_cores = false;
   // HOST: GitHub #855, whether the call copies each layer's selection and lookahead logits to the
   // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under

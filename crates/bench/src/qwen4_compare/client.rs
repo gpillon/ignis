@@ -317,14 +317,14 @@ pub(super) struct Asked {
 /// then one long prompt and its answer; then (GitHub #929) each of `reads`'
 /// cold prompts alone, its first token alone asked for, each after
 /// [`Options::read_gap`], so that the trace's last bursts are theirs; and
-/// the plan the load ran, by its metrics. With `card_16gb`, a load whose plan
-/// is not a 16 GB card's budget is asked nothing: it is started again.
-pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32], card_16gb: bool) -> (Option<TracedPlan>, Result<Vec<Asked>, String>) {
+/// the plan the load ran, by its metrics. With `card`, a load whose plan is
+/// not that small card's budget is asked nothing: it is started again.
+pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32], card: Option<SmallCard>) -> (Option<TracedPlan>, Result<Vec<Asked>, String>) {
     let metrics = HttpEndpoint::with_timeout(&launched.metrics, Some(Duration::from_secs(30)));
     let counters = || metrics.get_text("/metrics").ok().map(|text| Metrics::parse(&text));
     let plan = counters().as_ref().and_then(TracedPlan::of);
-    if card_16gb && plan.is_some_and(|plan| !plan.is_16gb()) {
-        return (plan, Err("the load under the profiler did not plan a 16 GB card's budget".to_string()));
+    if let Some(card) = card.filter(|&card| plan.is_some_and(|plan| !plan.is_of(card))) {
+        return (plan, Err(format!("the load under the profiler did not plan a {} card's budget", card.name())));
     }
     (plan, read_alone(opts, launched, reads, &counters))
 }
