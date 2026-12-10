@@ -22,6 +22,12 @@
 //   epilogue  y = (acc * scales[t]) * wscale[r], fp32 or BF16, two outputs per store; or (GitHub
 //             #341) the residual add, y = BF16(y + that), read and written in place; or (GitHub
 //             #941) the SwiGLU, h = BF16(swiglu_value(gate, up)) of a gate and an up output.
+//   sized     (GitHub #941, round 2; SIZED) the shared expert's products: the weight's first stages
+//             are loaded before the kernel waits for the launch that writes its activations (a
+//             programmatic dependent launch, pdl_launch.cuh; an ordinary launch waits for nothing),
+//             and every scale an output takes is loaded before the first output is stored (the
+//             pointers may alias y, so a scale loaded after a store waited out its own round trip,
+//             one store after another). The same values in the same operations: the same bits.
 //   segments  (GitHub #341) up to kMaxSegments weights of one input in one launch, their output-row
 //             tiles one sequence: a segment's outputs are the instructions a launch of it alone runs.
 //   paired    (GitHub #941, kYSwiglu) a gate and an up weight of the same rows, each tile's 16-row
@@ -37,6 +43,8 @@
 
 #include "image_common.cuh"
 #include "image_mma.cuh"
+
+#include "../pdl_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -58,9 +66,13 @@ template <int BM_, int BN_, int BK_, int STAGES_, int WM_, int WN_, int CTAS_> s
   static constexpr int KSTEPS = BK / 32;  // k32 MMA steps per stage
   static constexpr int STAGE_BYTES = (BM + BN) * BK;
   static constexpr int SMEM = STAGES * STAGE_BYTES;
+  // GitHub #941: a stage's chunks, A's and B's, and the passes of the CTA's threads that load them
+  // (the last one partial where a tile's chunks are not a whole number of the CTA's threads).
+  static constexpr int A_CHUNKS = BM * CHUNKS, B_CHUNKS = BN * CHUNKS;
+  static constexpr int A_PASSES = (A_CHUNKS + THREADS - 1) / THREADS, B_PASSES = (B_CHUNKS + THREADS - 1) / THREADS;
   static_assert(BK == 64 || BK == 128, "the swizzle covers 64- and 128-byte rows");
-  static_assert(MI >= 1 && NI % 2 == 0 && WARP_M % 16 == 0, "a warp tile is m16 x (2 x n8) tiles");
-  static_assert(BM * CHUNKS % THREADS == 0 && BN * CHUNKS % THREADS == 0, "every thread loads whole chunks");
+  static_assert(MI >= 1 && NI % 2 == 0 && WARP_M % 16 == 0 && WM * WARP_M == BM && WN * WARP_N == BN,
+                "a warp tile is m16 x (2 x n8) tiles");
 };
 
 // The configuration ignis_image_gemm_w8a8 runs: 128 x 256, BK 64, 4 stages, 2 x 4 warps. The sweep
@@ -121,9 +133,12 @@ struct GemmArgs {
 };
 
 // MODE (a YMode) and SEGMENTED are template parameters, not branches: the one-segment BF16 or fp32
-// instantiation is the kernel as it was before GitHub #341, instruction for instruction.
-template <class C, int MODE, bool SEGMENTED>
+// instantiation is the kernel as it was before GitHub #341, instruction for instruction. SIZED
+// (GitHub #941, round 2) is the shared expert's form (the header's "sized"), the others' kernels
+// unchanged without it.
+template <class C, int MODE, bool SEGMENTED, bool SIZED = false>
 __global__ void __launch_bounds__(C::THREADS, C::CTAS) gemm_w8a8_kernel(GemmArgs p) {
+  static_assert(!SIZED || ((MODE == kYF32 || MODE == kYSwiglu) && !SEGMENTED), "the sized products: fp32 or SwiGLU");
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -155,29 +170,41 @@ __global__ void __launch_bounds__(C::THREADS, C::CTAS) gemm_w8a8_kernel(GemmArgs
   auto stage_a = [&](int stage) { return smem_raw + stage * C::STAGE_BYTES; };
   auto stage_b = [&](int stage) { return smem_raw + stage * C::STAGE_BYTES + C::BM * C::BK; };
 
-  auto load_stage = [&](int stage, int k0) {
+  // The activation rows' and the weight rows' chunks of a stage; a tile whose chunks are not a
+  // whole number of the CTA's threads (GitHub #941) skips the last pass's chunks past its own.
+  auto load_a = [&](int stage, int k0) {
     uint8_t *sa = stage_a(stage);
+#pragma unroll
+    for (int i = 0; i < C::A_PASSES; ++i) {
+      const int chunk = tid + i * C::THREADS;
+      if (C::A_CHUNKS % C::THREADS == 0 || chunk < C::A_CHUNKS) {
+        const int row = chunk / C::CHUNKS;
+        const int part = chunk % C::CHUNKS;
+        const bool ok = m0 + row < p.tokens;
+        const uint8_t *src = p.a + static_cast<std::size_t>(ok ? m0 + row : 0) * p.cols + k0 + part * 16;
+        cp_async16_zfill(sa + swz<C::BK>(row, part), src, ok);
+      }
+    }
+  };
+  auto load_b = [&](int stage, int k0) {
     uint8_t *sb = stage_b(stage);
 #pragma unroll
-    for (int i = 0; i < C::BM * C::CHUNKS / C::THREADS; ++i) {
+    for (int i = 0; i < C::B_PASSES; ++i) {
       const int chunk = tid + i * C::THREADS;
-      const int row = chunk / C::CHUNKS;
-      const int part = chunk % C::CHUNKS;
-      const bool ok = m0 + row < p.tokens;
-      const uint8_t *src = p.a + static_cast<std::size_t>(ok ? m0 + row : 0) * p.cols + k0 + part * 16;
-      cp_async16_zfill(sa + swz<C::BK>(row, part), src, ok);
+      if (C::B_CHUNKS % C::THREADS == 0 || chunk < C::B_CHUNKS) {
+        const int row = chunk / C::CHUNKS;
+        const int part = chunk % C::CHUNKS;
+        const int at = MODE == kYSwiglu ? paired_row<C>(nt, row) : n0 + row;
+        const uint8_t *b = MODE == kYSwiglu && (row & 8) != 0 ? p.seg[1].b : seg.b;
+        const bool ok = at < seg.rows;
+        const uint8_t *src = b + static_cast<std::size_t>(ok ? at : 0) * p.cols + k0 + part * 16;
+        cp_async16_zfill(sb + swz<C::BK>(row, part), src, ok);
+      }
     }
-#pragma unroll
-    for (int i = 0; i < C::BN * C::CHUNKS / C::THREADS; ++i) {
-      const int chunk = tid + i * C::THREADS;
-      const int row = chunk / C::CHUNKS;
-      const int part = chunk % C::CHUNKS;
-      const int at = MODE == kYSwiglu ? paired_row<C>(nt, row) : n0 + row;
-      const uint8_t *b = MODE == kYSwiglu && (row & 8) != 0 ? p.seg[1].b : seg.b;
-      const bool ok = at < seg.rows;
-      const uint8_t *src = b + static_cast<std::size_t>(ok ? at : 0) * p.cols + k0 + part * 16;
-      cp_async16_zfill(sb + swz<C::BK>(row, part), src, ok);
-    }
+  };
+  auto load_stage = [&](int stage, int k0) {
+    load_a(stage, k0);
+    load_b(stage, k0);
   };
 
   // ldmatrix addresses: A rows (lane & 15), chunk half (lane >> 4); B rows (lane & 7) plus 8 for
@@ -203,10 +230,27 @@ __global__ void __launch_bounds__(C::THREADS, C::CTAS) gemm_w8a8_kernel(GemmArgs
 
   float acc[C::MI][C::NI][4] = {};
   const int k_tiles = p.cols / C::BK;
+  if constexpr (SIZED) {
+    // The dependent launch may start once every CTA here has; the weight's first stages are no
+    // launch's output, so they load before the wait for the activations' producer. Their
+    // cp.async group is the first stage's: the main loop's waits count as before.
+    ignis::pdl::launch_dependents();
 #pragma unroll
-  for (int s = 0; s < C::STAGES - 1; ++s) {
-    if (s < k_tiles) load_stage(s, s * C::BK);
-    cp_async_commit();
+    for (int s = 0; s < C::STAGES - 1; ++s) {
+      if (s < k_tiles) load_b(s, s * C::BK);
+    }
+    ignis::pdl::wait();
+#pragma unroll
+    for (int s = 0; s < C::STAGES - 1; ++s) {
+      if (s < k_tiles) load_a(s, s * C::BK);
+      cp_async_commit();
+    }
+  } else {
+#pragma unroll
+    for (int s = 0; s < C::STAGES - 1; ++s) {
+      if (s < k_tiles) load_stage(s, s * C::BK);
+      cp_async_commit();
+    }
   }
 
   for (int kt = 0; kt < k_tiles; ++kt) {
@@ -234,6 +278,80 @@ __global__ void __launch_bounds__(C::THREADS, C::CTAS) gemm_w8a8_kernel(GemmArgs
 
   const int g = lane >> 2;
   const int t = lane & 3;
+  if constexpr (SIZED) {
+    // Every scale this thread's outputs take, loaded before the first store (the header's "sized"):
+    // the token's for each of its rows, the weight rows' as BF16 pairs (col is even, the scales
+    // 256-byte aligned), converted where the plain epilogue converts them.
+    float sa[C::MI][2];
+#pragma unroll
+    for (int mi = 0; mi < C::MI; ++mi) {
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        const int row = m0 + warp_m * C::WARP_M + mi * 16 + g + hh * 8;
+        sa[mi][hh] = row < p.tokens ? p.a_scale[row] : 0.0f;
+      }
+    }
+    const __nv_bfloat162 zero2 = __floats2bfloat162_rn(0.0f, 0.0f);
+    if constexpr (MODE == kYSwiglu) {
+      constexpr int NJ = C::NI / 2;
+      __nv_bfloat162 gw[NJ], uw[NJ];
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj) {
+        const int col = nt * (C::BN / 2) + warp_n * (C::WARP_N / 2) + nj * 8 + 2 * t;
+        const bool ok = col < seg.rows;
+        gw[nj] = ok ? *reinterpret_cast<const __nv_bfloat162 *>(seg.b_scale + col) : zero2;
+        uw[nj] = ok ? *reinterpret_cast<const __nv_bfloat162 *>(p.seg[1].b_scale + col) : zero2;
+      }
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj) {
+        const int col = nt * (C::BN / 2) + warp_n * (C::WARP_N / 2) + nj * 8 + 2 * t;
+        if (col >= seg.rows) continue;
+        const float gw0 = __low2float(gw[nj]), gw1 = __high2float(gw[nj]);
+        const float uw0 = __low2float(uw[nj]), uw1 = __high2float(uw[nj]);
+#pragma unroll
+        for (int mi = 0; mi < C::MI; ++mi) {
+#pragma unroll
+          for (int hh = 0; hh < 2; ++hh) {
+            const int row = m0 + warp_m * C::WARP_M + mi * 16 + g + hh * 8;
+            if (row >= p.tokens) continue;
+            const float s = sa[mi][hh];
+            const float g0 = __fmul_rn(__fmul_rn(acc[mi][2 * nj][2 * hh], s), gw0);
+            const float g1 = __fmul_rn(__fmul_rn(acc[mi][2 * nj][2 * hh + 1], s), gw1);
+            const float u0 = __fmul_rn(__fmul_rn(acc[mi][2 * nj + 1][2 * hh], s), uw0);
+            const float u1 = __fmul_rn(__fmul_rn(acc[mi][2 * nj + 1][2 * hh + 1], s), uw1);
+            const std::size_t at = static_cast<std::size_t>(row) * seg.rows + col;
+            *reinterpret_cast<__nv_bfloat162 *>(static_cast<__nv_bfloat16 *>(seg.y) + at) =
+                __floats2bfloat162_rn(swiglu_value(g0, u0), swiglu_value(g1, u1));
+          }
+        }
+      }
+    } else {
+      __nv_bfloat162 w[C::NI];
+#pragma unroll
+      for (int ni = 0; ni < C::NI; ++ni) {
+        const int col = n0 + warp_n * C::WARP_N + ni * 8 + 2 * t;
+        w[ni] = col < seg.rows ? *reinterpret_cast<const __nv_bfloat162 *>(seg.b_scale + col) : zero2;
+      }
+#pragma unroll
+      for (int ni = 0; ni < C::NI; ++ni) {
+        const int col = n0 + warp_n * C::WARP_N + ni * 8 + 2 * t;
+        if (col >= seg.rows) continue;
+        const float w0 = __low2float(w[ni]), w1 = __high2float(w[ni]);
+#pragma unroll
+        for (int mi = 0; mi < C::MI; ++mi) {
+#pragma unroll
+          for (int hh = 0; hh < 2; ++hh) {
+            const int row = m0 + warp_m * C::WARP_M + mi * 16 + g + hh * 8;
+            if (row >= p.tokens) continue;
+            const float v0 = __fmul_rn(__fmul_rn(acc[mi][ni][2 * hh], sa[mi][hh]), w0);
+            const float v1 = __fmul_rn(__fmul_rn(acc[mi][ni][2 * hh + 1], sa[mi][hh]), w1);
+            const std::size_t at = static_cast<std::size_t>(row) * seg.rows + col;
+            *reinterpret_cast<float2 *>(static_cast<float *>(seg.y) + at) = make_float2(v0, v1);
+          }
+        }
+      }
+    }
+  } else {
   if constexpr (MODE == kYSwiglu) {
     // GitHub #941: n8 tiles 2 nj (gate) and 2 nj + 1 (up) hold the same h columns. Each product is
     // the plain epilogue's fp32 value, h = BF16(swiglu_value(gate, up)) into `y` [tokens][rows].
@@ -292,6 +410,7 @@ __global__ void __launch_bounds__(C::THREADS, C::CTAS) gemm_w8a8_kernel(GemmArgs
       }
     }
   }
+  }  // !SIZED
 }
 
 // The kernel's attribute for configuration C (its dynamic shared memory); once per device.
@@ -383,13 +502,14 @@ int32_t gemm_w8a8_launch_segments(const char *op, const void *const *weights, co
 }
 
 // GitHub #941: the checks and launch of one product on configuration C (the caller has prepared
-// its kernel), that kernel alone instantiated: kYF32 of one weight into fp32 `y`, or kYSwiglu of a
-// gate (`weights[0]`) and an up (`weights[1]`) of the same rows into BF16 h `ys[0]` [tokens][rows],
-// their rows paired (paired_row), so its output-row tiles are 2 rows / BN.
+// its kernel), that kernel alone instantiated, in its sized form: kYF32 of one weight into fp32
+// `y`, or kYSwiglu of a gate (`weights[0]`) and an up (`weights[1]`) of the same rows into BF16 h
+// `ys[0]` [tokens][rows], their rows paired (paired_row), so its output-row tiles are 2 rows / BN.
+// With `dependent`, a programmatic dependent of the launch before it on `stream` (pdl_launch.cuh).
 template <class C, int MODE>
 int32_t gemm_w8a8_launch_one(const char *op, const void *const *weights, const uint32_t *rows, void *const *ys,
                              uint32_t count, uint32_t cols, const void *codes, const float *scales, uint32_t tokens,
-                             void *stream) {
+                             bool dependent, void *stream) {
   static_assert(MODE == kYF32 || MODE == kYSwiglu, "one weight into fp32, or the paired SwiGLU");
   if (count != (MODE == kYSwiglu ? 2u : 1u)) {
     return fail(std::string(op) + (MODE == kYSwiglu ? ": the SwiGLU takes a gate and an up" : ": one weight"));
@@ -402,7 +522,9 @@ int32_t gemm_w8a8_launch_one(const char *op, const void *const *weights, const u
     p.n_tiles = p.seg[0].n_tiles = static_cast<int>((2 * static_cast<uint64_t>(rows[0]) + C::BN - 1) / C::BN);
   }
   const dim3 grid(static_cast<unsigned>(static_cast<uint64_t>(p.m_tiles) * static_cast<uint64_t>(p.n_tiles)));
-  gemm_w8a8_kernel<C, MODE, false><<<grid, C::THREADS, C::SMEM, static_cast<cudaStream_t>(stream)>>>(p);
+  const cudaError_t err = ignis::pdl::launch(gemm_w8a8_kernel<C, MODE, false, true>, grid, dim3(C::THREADS), C::SMEM,
+                                             static_cast<cudaStream_t>(stream), dependent, p);
+  if (err != cudaSuccess) return fail(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
   return check_launch(op);
 }
 

@@ -89,25 +89,36 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 #define IGNIS_IMAGE_TILE_64X64 1u   /* 4 warps, 32 KiB, three */
 #define IGNIS_IMAGE_TILE_32X64 2u   /* 4 warps, 24 KiB, four */
 #define IGNIS_IMAGE_TILE_128X256 3u /* the default tile, 8 warps, 96 KiB, one: run when named, never picked */
-#define IGNIS_IMAGE_TILE_COUNT 4u
+/* GitHub #941, round 2: 128-byte stages, for a CTA alone on its SM. */
+#define IGNIS_IMAGE_TILE_128X128_K128 4u /* 8 warps, 96 KiB, one */
+#define IGNIS_IMAGE_TILE_128X112_K128 5u /* 8 warps, 90 KiB, one */
+#define IGNIS_IMAGE_TILE_COUNT 6u
 #define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
 
 /* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest
- * tile no taller than twice the tokens whose grid gives the SMs at least 0.6 CTA each, else the
- * smallest (the FP8 linear's tiled route's rule, GitHub #822). */
+ * of 128 x 128, 64 x 64 and 32 x 64 no taller than twice the tokens whose grid gives the SMs at
+ * least 0.6 CTA each, else the smallest (the FP8 linear's tiled route's rule, GitHub #822). Where
+ * that is 128 x 128 and its grid no more CTAs than SMs, 128-byte stages: 128 x 112 where its grid
+ * is no more CTAs than SMs either, else 128 x 128. */
 uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows);
 
 /* y fp32 [tokens][rows] = ignis_image_gemm_w8a8's product of one row-scale weight, on tile `tile`
- * (an IGNIS_IMAGE_TILE_* or IGNIS_IMAGE_TILE_PICK), its shape and alignment rules. */
+ * (an IGNIS_IMAGE_TILE_* or IGNIS_IMAGE_TILE_PICK), its shape and alignment rules; a 128-byte-stage
+ * tile named takes `cols` a multiple of 128 (IGNIS_IMAGE_TILE_PICK gives 128 x 128 where it is
+ * not). With `dependent` nonzero, a programmatic dependent launch of the kernel before it on
+ * `stream`: it may start before that kernel ends, loading its weight, and waits for that kernel's
+ * writes before it reads `codes` and `scales`. */
 int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
-                                    const float *scales, uint32_t tokens, float *y, uint32_t tile, void *stream);
+                                    const float *scales, uint32_t tokens, float *y, uint32_t tile, uint32_t dependent,
+                                    void *stream);
 
 /* h BF16 [tokens][rows] = BF16(silu(g) * u), silu(g) = g / (1 + e^-g), g and u the fp32 products
  * ignis_image_gemm_w8a8 computes of the row-scale `gate` and `up` [rows][cols] (the SwiGLU in the
- * epilogue: no fp32 product is written), on tile `tile` (its output rows count gate's and up's). */
+ * epilogue: no fp32 product is written), on tile `tile` (its output rows count gate's and up's),
+ * `dependent` as ignis_image_gemm_w8a8_tiled's. */
 int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,
                                      const void *codes, const float *scales, uint32_t tokens, void *h, uint32_t tile,
-                                     void *stream);
+                                     uint32_t dependent, void *stream);
 
 /* Thread-local message from the most recent failed call. Never NULL. */
 const char *ignis_image_gemm_last_error(void);
