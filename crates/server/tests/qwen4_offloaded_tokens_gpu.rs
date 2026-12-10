@@ -43,7 +43,9 @@ const BUDGET: u64 = 15 << 30;
 const GENERATED: u32 = 48;
 
 /// Qwen4-35B-A3B's shape under `--profile rtx5090` at [`CONTEXT`], text only,
-/// with a KV pool that both plans hold.
+/// with a KV pool that both plans hold, its solo width named at the prefill
+/// chunk: the offloaded plan's LRU is then the one asked whole (GitHub #935's
+/// `auto` would lend it 4,096's scratch, `qwen4_solo_loan_gpu`'s case).
 fn rtx5090() -> EngineShape {
     let args: Vec<String> = ["--profile", "rtx5090"].iter().map(|flag| flag.to_string()).collect();
     let ignis_server::config::ConfigOutcome::Config(config) =
@@ -56,6 +58,7 @@ fn rtx5090() -> EngineShape {
         adaptable: ignis_server::adaptation::Adaptable::NONE,
         kv_pool: Some(KvPoolSize::Tokens(131_072)),
         vision: None,
+        prefill_chunk_solo: ignis_server::config::SoloWidth::Tokens(shape.prefill_chunk),
         ..shape.at_context(ModelFamily::Qwen4_35bA3b, CONTEXT)
     }
 }

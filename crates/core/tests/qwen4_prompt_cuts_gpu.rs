@@ -26,7 +26,10 @@
 //! has no power. A cut off the GDN's 64-token grid is printed only: the
 //! recurrence's chunks move there with BF16 activations too, and a chunk of
 //! 8 tokens or fewer, which keeps BF16 activations (the GEMV's rows, another
-//! route under BF16 activations as well), puts a cut off that grid.
+//! route under BF16 activations as well), puts a cut off that grid. So does
+//! a chunk of 1,024 rows and 1 to 8 more (GitHub #944), whose
+//! hyper-connection mixes run its last 1,024-row wave on those rows alone, on
+//! the call's 8-bit products as its first wave (#943): printed only too.
 //!
 //! GitHub #933: each load runs ignis's own GDN prefill, Qwen4-35B-A3B's route
 //! by default (the vendored kernels when `IGNIS_GDN_PREFILL=vendored` names
@@ -76,6 +79,9 @@ fn cuts() -> Vec<(&'static str, Vec<usize>, bool)> {
         // A last chunk of 5 tokens, under the GEMV's 8 rows, which keeps BF16 activations: a chunk that
         // narrow puts a cut off the GDN's grid. Printed only.
         ("a 5-token last chunk", vec![CHUNK, CHUNK, CHUNK, 315, 5], false),
+        // A first chunk of 1,029 tokens, the mixes' last wave of 5 rows on the 8-bit products: off the GDN's
+        // grid. Printed only.
+        ("a 1,029-token chunk", vec![1029, 1019, CHUNK, CHUNK, 320], false),
     ]
 }
 

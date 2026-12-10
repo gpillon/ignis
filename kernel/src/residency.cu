@@ -19,10 +19,12 @@
 // Everything the resolve decides lives in device memory, so the host never waits on it.
 // Lending (struct ignis_residency_lend_desc) adds two calls between forwards, eager and synchronous:
 //   lend              one CTA: each lent extent of the ring joins the class it is cut for, free;
-//   hand_back         one CTA evicting each class's oldest past its own slots, then per lent
-//                     extent one CTA moving its survivors to free own slots and a copy of them,
+//   hand_back         one CTA evicting each class's oldest past the slots it keeps, then per lent
+//                     extent one CTA moving its survivors to free slots it keeps and a copy of them,
 //                     VRAM to VRAM, timing itself into the prefill stall, then one thread closing
 //                     the books.
+// GitHub #934: the solo read's loan is a second group of lent extents, lent and handed back the
+// same way on its own (ignis_residency_lend_solo, ignis_residency_take_solo).
 
 #include "ignis_residency.h"
 
@@ -76,6 +78,9 @@ constexpr uint8_t kGhost = 4;
 // A pinned key's slot_of: this bit and its slot past its class's LRU slots (never an LRU index).
 constexpr int32_t kPinnedSlot = 1 << 30;
 constexpr uint32_t kLists = IGNIS_RESIDENCY_LISTS;
+// Lending's two groups of lent extents (GitHub #934): the staging ring's and the solo read's loan's.
+constexpr uint32_t kRingGroup = 0;
+constexpr uint32_t kSoloGroup = 1;
 enum List : uint32_t { kHits = 0, kPrefetchHits, kMisses, kEvictions, kPrefetches, kDropped };
 
 struct Job {
@@ -134,10 +139,11 @@ struct State {
   uint32_t n_reloc;
   uint16_t evict_count[kClasses];
   unsigned long long ghost_hits[kClasses];
-  // Lending (policy.rs's Lending): per class the slots lent now (within cap), whether lent, the
-  // lends and hand-backs, the projections the hand-backs evicted and the bytes they copied out.
+  // Lending (policy.rs's Lending): per class the slots lent now (within cap), the ring's and the
+  // solo read's loan's; whether each group is lent (kRingGroup, kSoloGroup); the lends and
+  // hand-backs, the projections the hand-backs evicted and the bytes they copied out.
   uint32_t lent[kClasses];
-  uint32_t is_lent;
+  uint32_t is_lent[2];
   unsigned long long lends, hand_backs, hand_back_evicted, relocated_bytes;
 };
 
@@ -174,9 +180,11 @@ struct Dev {
                                  // owner[c], stamp[c], slot_ext[c] hold lru_slots
   uint32_t window[kClasses];     // a class's ghost window: an extent's slots of it
   uint32_t n_ext;
-  // Lending: extents [n_own, n_ext) are the ring's, lent_home[e - n_own] the class extent e is cut
-  // for and lent_cut its slots; ext_owner kNone while it is not lent. n_own == n_ext without lending.
-  uint32_t n_own;
+  // Lending: extents [n_own, n_ext) are lent ones, [n_own, n_ring) the solo read's loan's (GitHub
+  // #934; none without its block) and [n_ring, n_ext) the ring's; lent_home[e - n_own] the class
+  // extent e is cut for and lent_cut its slots; ext_owner kNone while it is not lent. n_own == n_ext
+  // without lending.
+  uint32_t n_own, n_ring;
   uint32_t *lent_home, *lent_cut;
   unsigned long long *ext_base;   // [n_ext] device address of the extent
   unsigned long long *ext_bytes;  // [n_ext]
@@ -634,17 +642,18 @@ __device__ void mirror_lending(const Dev &d) {
   d.mirror->hand_backs = st->hand_backs;
 }
 
-// crates/core's ResidencyModel::lend (one CTA, between forwards): each lent extent in index order
-// joins the class it is cut for with as many of its slots as the class has projections to fill
-// beyond its slots now (max_slots), after the class's slots, free. Nothing while lent.
-__global__ void __launch_bounds__(kThreads) lend_kernel(Dev d) {
+// crates/core's ResidencyModel::lend and lend_solo (one CTA, between forwards): each lent extent of
+// `group`, [from, to), in index order joins the class it is cut for with as many of its slots as the
+// class has projections to fill beyond its slots now (max_slots), after the class's slots, free.
+// Nothing while the group is lent.
+__global__ void __launch_bounds__(kThreads) lend_kernel(Dev d, uint32_t from, uint32_t to, uint32_t group) {
   __shared__ uint32_t s_skip, s_c, s_first, s_gives;
   State *st = d.st;
   const uint32_t t = threadIdx.x;
-  if (t == 0) s_skip = st->is_lent;
+  if (t == 0) s_skip = st->is_lent[group];
   __syncthreads();
   if (s_skip) return;
-  for (uint32_t e = d.n_own; e < d.n_ext; ++e) {
+  for (uint32_t e = from; e < to; ++e) {
     if (t == 0) {
       const uint32_t c = d.lent_home[e - d.n_own];
       const uint32_t cap = st->cap[c];
@@ -670,27 +679,35 @@ __global__ void __launch_bounds__(kThreads) lend_kernel(Dev d) {
     __syncthreads();
   }
   if (t == 0) {
-    st->is_lent = 1;
+    st->is_lent[group] = 1;
     ++st->lends;
     mirror_lending(d);
   }
 }
 
-// The hand-back's first kernel (crates/core's ResidencyModel::hand_back, one CTA): each class holding
-// lent slots evicts its oldest projections by (stamp, key) until the rest fit its own slots. No
-// eviction is a ghost: the class did not ask to lose those slots. With a report, layer 0's report
-// holds them.
-__global__ void __launch_bounds__(kThreads) hand_back_evict_kernel(Dev d) {
+// The hand-back's first kernel (crates/core's ResidencyModel::hand_back and hand_back_solo, one CTA):
+// each class holding lent slots of the group handed back, extents [from, to), evicts its oldest
+// projections by (stamp, key) until the rest fit the slots it keeps: its own and the other group's
+// lent ones. No eviction is a ghost: the class did not ask to lose those slots. With a report, layer
+// 0's report holds them.
+__global__ void __launch_bounds__(kThreads) hand_back_evict_kernel(Dev d, uint32_t from, uint32_t to) {
   __shared__ unsigned long long s_red[32];
-  __shared__ uint32_t s_evicted;
+  __shared__ uint32_t s_evicted, s_going;
   State *st = d.st;
   const uint32_t t = threadIdx.x;
   uint32_t *entries = d.report_entries;  // layer 0's lists
   if (t == 0) s_evicted = 0;
   __syncthreads();
   for (uint32_t c = 0; c < kClasses; ++c) {
-    const uint32_t cap = st->cap[c], used = st->used[c], own = cap - st->lent[c];
-    const uint32_t n_evict = used > own ? used - own : 0;
+    // The class's slots in the group's extents: a few hundred extents at most, on one thread.
+    if (t == 0) {
+      uint32_t going = 0;
+      for (uint32_t x = from; x < to; ++x) going += d.ext_owner[x] == c ? d.ext_slots[x] : 0;
+      s_going = going;
+    }
+    __syncthreads();
+    const uint32_t cap = st->cap[c], used = st->used[c], keep = cap - s_going;
+    const uint32_t n_evict = used > keep ? used - keep : 0;
     __syncthreads();  // every thread has read the class's state before thread 0 changes it
     if (n_evict == 0) continue;
     uint32_t *owner = d.owner[c];
@@ -733,12 +750,12 @@ __global__ void __launch_bounds__(kThreads) hand_back_evict_kernel(Dev d) {
   }
 }
 
-// The hand-back of lent extent `x` (one CTA; the extents in index order, each after the copy of
-// the one before): the projections it holds move to free own slots of its class (outside every lent
-// extent, in slot order; the eviction left as many as it holds), queued as relocation copies; its
-// class's slots past it shift down by its slots, and it leaves the class. Nothing for an extent
-// that is not lent.
-__global__ void __launch_bounds__(kThreads) hand_back_extent_kernel(Dev d, uint32_t x) {
+// The hand-back of lent extent `x` of the group [from, to) (one CTA; the extents in index order, each
+// after the copy of the one before): the projections it holds move to free slots its class keeps
+// (outside every extent of the group, in slot order; the eviction left as many as it holds), queued
+// as relocation copies; its class's slots past it shift down by its slots, and it leaves the class.
+// Nothing for an extent that is not lent.
+__global__ void __launch_bounds__(kThreads) hand_back_extent_kernel(Dev d, uint32_t x, uint32_t from, uint32_t to) {
   __shared__ uint32_t s_found;
   __shared__ BlockScan::TempStorage s_scan;
   State *st = d.st;
@@ -771,7 +788,7 @@ __global__ void __launch_bounds__(kThreads) hand_back_extent_kernel(Dev d, uint3
   __syncthreads();
   for (uint32_t base = 0; base < cap && s_found < left; base += blockDim.x) {
     const uint32_t i = base + t;
-    const uint32_t flag = i < cap && slot_ext[i] < d.n_own && owner[i] == kNone;
+    const uint32_t flag = i < cap && (slot_ext[i] < from || slot_ext[i] >= to) && owner[i] == kNone;
     uint32_t pos, total;
     BlockScan(s_scan).ExclusiveSum(flag, pos, total);
     if (flag && s_found + pos < left) d.reloc_dst[s_found + pos] = i;
@@ -830,11 +847,11 @@ __global__ void __launch_bounds__(kThreads) hand_back_extent_kernel(Dev d, uint3
   }
 }
 
-// The hand-back's last kernel (one thread): nothing is lent now.
-__global__ void hand_back_finish_kernel(Dev d) {
+// The hand-back's last kernel (one thread): nothing of `group` is lent now.
+__global__ void hand_back_finish_kernel(Dev d, uint32_t group) {
   if (threadIdx.x != 0) return;
   State *st = d.st;
-  st->is_lent = 0;
+  st->is_lent[group] = 0;
   ++st->hand_backs;
   mirror_lending(d);
 }
@@ -1384,10 +1401,26 @@ uint32_t per_extent(const ignis_residency_desc &d, uint32_t c) {
   return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(fit, 1), d.capacity[c]));
 }
 
-// The same for a class's lent slots, at most its lent slots.
-uint32_t per_lent_extent(const ignis_residency_desc &d, uint32_t c) {
+// The same for a class's `slots` lent slots (the ring's or the solo read's loan's), at most them.
+uint32_t per_lent_extent(const ignis_residency_desc &d, uint32_t c, uint32_t slots) {
   const uint64_t fit = d.lend.extent_bytes / d.record_bytes[c];
-  return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(fit, 1), d.lend.slots[c]));
+  return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(fit, 1), slots));
+}
+
+// The lent extents `slots` per class are cut into, class after class.
+uint64_t lent_extents_of(const ignis_residency_desc &d, const uint32_t (&slots)[kClasses]) {
+  uint64_t n = 0;
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    if (slots[c] != 0) n += (slots[c] + per_lent_extent(d, c, slots[c]) - 1) / per_lent_extent(d, c, slots[c]);
+  }
+  return n;
+}
+
+// The bytes `slots` per class take.
+uint64_t slot_bytes_of(const ignis_residency_desc &d, const uint32_t (&slots)[kClasses]) {
+  uint64_t bytes = 0;
+  for (uint32_t c = 0; c < kClasses; ++c) bytes += static_cast<uint64_t>(slots[c]) * d.record_bytes[c];
+  return bytes;
 }
 
 // The extents a desc cuts its classes' own LRU slots into, in class order.
@@ -1400,23 +1433,12 @@ uint64_t own_extent_count(const ignis_residency_desc &d) {
   return n;
 }
 
-// The lent extents the ring is cut into, in class order after the own ones.
+// The lent extents after the own ones: the solo read's loan's, then the ring's (GitHub #934).
 uint64_t lent_extent_count(const ignis_residency_desc &d) {
-  uint64_t n = 0;
-  for (uint32_t c = 0; c < kClasses; ++c) {
-    if (d.lend.slots[c] != 0) n += (d.lend.slots[c] + per_lent_extent(d, c) - 1) / per_lent_extent(d, c);
-  }
-  return n;
+  return lent_extents_of(d, d.solo_lent_slots) + lent_extents_of(d, d.lend.slots);
 }
 
 uint64_t extent_count(const ignis_residency_desc &d) { return own_extent_count(d) + lent_extent_count(d); }
-
-// The bytes of the ring the lent slots take.
-uint64_t lent_bytes(const ignis_residency_desc &d) {
-  uint64_t bytes = 0;
-  for (uint32_t c = 0; c < kClasses; ++c) bytes += static_cast<uint64_t>(d.lend.slots[c]) * d.record_bytes[c];
-  return bytes;
-}
 
 // The most slots of any class one extent can be cut into: the relocation lists' length.
 uint64_t max_extent_slots(const ignis_residency_desc &d) {
@@ -1433,7 +1455,8 @@ uint64_t max_extent_slots(const ignis_residency_desc &d) {
 uint64_t reloc_slots(const ignis_residency_desc &d) {
   uint64_t n = max_extent_slots(d);
   for (uint32_t c = 0; c < kClasses; ++c) {
-    if (d.lend.slots[c] != 0) n = std::max<uint64_t>(n, per_lent_extent(d, c));
+    if (d.lend.slots[c] != 0) n = std::max<uint64_t>(n, per_lent_extent(d, c, d.lend.slots[c]));
+    if (d.solo_lent_slots[c] != 0) n = std::max<uint64_t>(n, per_lent_extent(d, c, d.solo_lent_slots[c]));
   }
   return n;
 }
@@ -1441,10 +1464,10 @@ uint64_t reloc_slots(const ignis_residency_desc &d) {
 // A class's LRU slot arrays: its capacity on the fixed split; rebalancing, the most it can hold:
 // max_slots, or its capacity when it starts above that with spare slots it never fills (policy.rs
 // accepts such a class: it gives extents and receives none while it holds that many); lending
-// alone, its capacity and its lent slots.
+// alone, its capacity and its lent slots, the ring's and the solo read's loan's.
 uint64_t lru_slots(const ignis_residency_desc &d, uint32_t c) {
   if (rebalancing(d)) return std::max(d.rebalance.max_slots[c], d.capacity[c]);
-  return static_cast<uint64_t>(d.capacity[c]) + d.lend.slots[c];
+  return static_cast<uint64_t>(d.capacity[c]) + d.lend.slots[c] + d.solo_lent_slots[c];
 }
 
 // The device buffers besides pools and ring, in carve order: (bytes, element alignment).
@@ -1553,21 +1576,31 @@ int32_t check_desc(const ignis_residency_desc *d) {
     if (d->host_pool_bytes == 0) return fail("residency: a device-only residency holds every projection and lends nothing");
     if (l.extent_bytes == 0) return fail("residency: a lend's extent_bytes must be at least 1");
     for (uint32_t k = 0; k < kClasses; ++k) {
-      if (l.slots[k] >= (1u << kKeyBits) - d->capacity[k]) {
+      if (static_cast<uint64_t>(l.slots[k]) + d->solo_lent_slots[k] >= (1u << kKeyBits) - d->capacity[k]) {
         return fail("residency: a class's capacity and lent slots must stay below 2^20");
       }
     }
-    if (lent_bytes(*d) > d->solo_lent_bytes + 2 * d->staging_half_bytes) {
-      return fail("residency: the lent slots take " + std::to_string(lent_bytes(*d)) + " bytes, more than the " +
-                  std::to_string(d->solo_lent_bytes + 2 * d->staging_half_bytes) +
-                  " bytes of the solo loan and the staging ring they are cut from");
+    if (slot_bytes_of(*d, l.slots) > 2 * d->staging_half_bytes) {
+      return fail("residency: the lent slots take " + std::to_string(slot_bytes_of(*d, l.slots)) +
+                  " bytes, more than the " + std::to_string(2 * d->staging_half_bytes) +
+                  "-byte staging ring they are cut from");
+    }
+    if (slot_bytes_of(*d, d->solo_lent_slots) > d->solo_lent_bytes) {
+      return fail("residency: the solo read's loan's lent slots take " +
+                  std::to_string(slot_bytes_of(*d, d->solo_lent_slots)) + " bytes, more than its " +
+                  std::to_string(d->solo_lent_bytes) + "-byte loan they are cut from");
     }
     if (extent_count(*d) > IGNIS_RESIDENCY_MAX_EXTENTS) {
       return fail("residency: the pools and the lent slots cut into " + std::to_string(extent_count(*d)) +
                   " extents, more than " + std::to_string(IGNIS_RESIDENCY_MAX_EXTENTS));
     }
   }
-  // GitHub #934: the solo read's block rides lending, before a ring.
+  // GitHub #934: the solo read's block rides lending, before a ring; its lent slots need it.
+  if (!solo_block(*d)) {
+    for (uint32_t k = 0; k < kClasses; ++k) {
+      if (d->solo_lent_slots[k] != 0) return fail("residency: the solo read's loan's lent slots with no block to cut them from");
+    }
+  }
   if (solo_block(*d)) {
     if (!lending(*d)) return fail("residency: the solo read's loan is lent with the ring: it needs lending");
     if (d->staging_half_bytes == 0) return fail("residency: the solo read's block sits before a staging ring");
@@ -1609,7 +1642,8 @@ struct ignis_residency {
   bool placed_joined = false;
   uint32_t branch_layer = 0, branch_phase = 0;
   bool stepped = false;
-  bool lent = false;  // from a lend's launch until a hand-back (ignis_residency_hand_back) has run
+  bool lent = false;  // the ring: from a lend's launch until a hand-back (ignis_residency_hand_back) has run
+  bool solo_lent = false;  // GitHub #934: the solo read's loan, the same (ignis_residency_lend_solo, _take_solo)
   ignis_residency_mirror *mirror_host = nullptr;  // registered by ignis_residency_set_mirror
   // Device-only (host_pool_bytes 0), or with pinned keys beside a host pool (`pins` of them, their
   // host offsets IGNIS_RESIDENCY_NO_HOST_COPY): the admission's host copy of the tables, uploaded
@@ -1884,26 +1918,29 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
         for (uint32_t i = at; i < at + n; ++i) slot_ext[i] = static_cast<uint16_t>(e);
       }
     }
-    // Lending: the ring cut from its start, class after class, into each class's lent slots; not
-    // lent (no owner, no slots) until ignis_residency_lend. GitHub #934: from the solo read's
-    // loan's start where the block names one, the loan and the ring after it.
+    // Lending: each group cut from its memory's start, class after class, into each class's lent
+    // slots; not lent (no owner, no slots) until its lend. GitHub #934: the solo read's loan's first,
+    // from the loan's start (where the block names one), then the ring's from the ring's.
     auto *home = reinterpret_cast<uint32_t *>(image.data() + r->layout.lent_home);
     auto *cut = reinterpret_cast<uint32_t *>(image.data() + r->layout.lent_cut);
-    uint8_t *lent_base = r->ring - d.solo_lent_bytes;
-    uint64_t offset = 0;
-    for (uint32_t k = 0; k < kClasses; ++k) {
-      for (uint32_t at = 0; at < d.lend.slots[k]; at += per_lent_extent(d, k), ++e) {
-        const uint32_t n = std::min(per_lent_extent(d, k), d.lend.slots[k] - at);
-        base[e] = reinterpret_cast<unsigned long long>(lent_base + offset);
-        bytes[e] = static_cast<uint64_t>(n) * d.record_bytes[k];
-        owner[e] = kNone;
-        first[e] = 0;
-        slots[e] = 0;
-        home[e - own_extent_count(d)] = k;
-        cut[e - own_extent_count(d)] = n;
-        offset += bytes[e];
+    const auto cut_group = [&](uint8_t *from, const uint32_t (&group)[kClasses]) {
+      uint64_t offset = 0;
+      for (uint32_t k = 0; k < kClasses; ++k) {
+        for (uint32_t at = 0; at < group[k]; at += per_lent_extent(d, k, group[k]), ++e) {
+          const uint32_t n = std::min(per_lent_extent(d, k, group[k]), group[k] - at);
+          base[e] = reinterpret_cast<unsigned long long>(from + offset);
+          bytes[e] = static_cast<uint64_t>(n) * d.record_bytes[k];
+          owner[e] = kNone;
+          first[e] = 0;
+          slots[e] = 0;
+          home[e - own_extent_count(d)] = k;
+          cut[e - own_extent_count(d)] = n;
+          offset += bytes[e];
+        }
       }
-    }
+    };
+    cut_group(r->ring - d.solo_lent_bytes, d.solo_lent_slots);
+    cut_group(r->ring, d.lend.slots);
   }
   e = cudaMemcpy(r->tables, image.data(), image.size(), cudaMemcpyHostToDevice);
   if (e != cudaSuccess) return cleanup(fail(std::string("residency: initializing the tables: ") + cudaGetErrorString(e)));
@@ -1952,6 +1989,7 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   if (extents(d)) {
     v.n_ext = static_cast<uint32_t>(extent_count(d));
     v.n_own = static_cast<uint32_t>(own_extent_count(d));
+    v.n_ring = static_cast<uint32_t>(own_extent_count(d) + lent_extents_of(d, d.solo_lent_slots));
     for (uint32_t k = 0; k < kClasses; ++k) {
       // Lending alone: a class's projections outside the pinned hot set, as policy.rs's Lending.
       v.max_slots[k] = rebalancing(d) ? d.rebalance.max_slots[k] : static_cast<uint32_t>(per_class[k] - marked[k]);
@@ -2454,26 +2492,29 @@ int32_t ignis_residency_set_mirror(ignis_residency *r, ignis_residency_mirror *h
   return 0;
 }
 
-int32_t ignis_residency_lend(ignis_residency *r, void *stream) {
-  if (r == nullptr) return fail("residency: no residency");
-  if (!lending(r->desc)) return fail("residency: created with nothing to lend (its desc's lend slots are all 0)");
+namespace {
+
+// A lend of one group, its extents [from, to): ignis_residency_lend's or ignis_residency_lend_solo's.
+// `lent` is the host's flag of the group, set once its kernel is launched.
+int32_t lend_group(ignis_residency *r, void *stream, uint32_t from, uint32_t to, uint32_t group, bool &lent) {
   if (r->pins > 0 && !r->admitted) return fail("residency: a residency lends only once its pinned keys are admitted");
-  if (r->lent) return 0;
+  if (lent) return 0;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (ignis_residency_join(r, stream) != 0) return -1;
   r->stepped = true;
-  lend_kernel<<<1, kThreads, 0, s>>>(r->dev);
+  lend_kernel<<<1, kThreads, 0, s>>>(r->dev, from, to, group);
   RESIDENCY_CUDA(cudaGetLastError());
-  // Launched: the ring may hold lent slots from here on, even if the wait below fails, so a prefill
-  // step and a ring take stay refused until a hand-back has run.
-  r->lent = true;
+  // Launched: the memory may hold lent slots from here on, even if the wait below fails, so what
+  // writes it stays refused until a hand-back has run.
+  lent = true;
   RESIDENCY_CUDA(cudaStreamSynchronize(s));
   return 0;
 }
 
-int32_t ignis_residency_hand_back(ignis_residency *r, void *stream) {
-  if (r == nullptr) return fail("residency: no residency");
-  if (!r->lent) return 0;
+// The hand-back of one group, its extents [from, to): ignis_residency_hand_back's or
+// ignis_residency_take_solo's. `lent` is the host's flag of the group, cleared once it has run.
+int32_t hand_back_group(ignis_residency *r, void *stream, uint32_t from, uint32_t to, uint32_t group, bool &lent) {
+  if (!lent) return 0;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (ignis_residency_join(r, stream) != 0) return -1;
   // VRAM to VRAM, as a rebalance's relocation, and timed as it is: into the prefill stall, since
@@ -2483,20 +2524,33 @@ int32_t ignis_residency_hand_back(ignis_residency *r, void *stream) {
   auto *mirror = r->dev.mirror != nullptr
                      ? reinterpret_cast<unsigned long long *>(&r->dev.mirror->counters.stall_nanos[phase])
                      : nullptr;
-  hand_back_evict_kernel<<<1, kThreads, 0, s>>>(r->dev);
+  hand_back_evict_kernel<<<1, kThreads, 0, s>>>(r->dev, from, to);
   RESIDENCY_CUDA(cudaGetLastError());
-  for (uint32_t x = r->dev.n_own; x < r->dev.n_ext; ++x) {
-    hand_back_extent_kernel<<<1, kThreads, 0, s>>>(r->dev, x);
+  for (uint32_t x = from; x < to; ++x) {
+    hand_back_extent_kernel<<<1, kThreads, 0, s>>>(r->dev, x, from, to);
     RESIDENCY_CUDA(cudaGetLastError());
     copy_jobs_timed<<<blocks, 256, 0, s>>>(r->dev.reloc, &r->dev.st->n_reloc, r->dev.st,
                                            &r->dev.counters->stall_nanos[phase], mirror);
     RESIDENCY_CUDA(cudaGetLastError());
   }
-  hand_back_finish_kernel<<<1, 32, 0, s>>>(r->dev);
+  hand_back_finish_kernel<<<1, 32, 0, s>>>(r->dev, group);
   RESIDENCY_CUDA(cudaGetLastError());
   RESIDENCY_CUDA(cudaStreamSynchronize(s));
-  r->lent = false;
+  lent = false;
   return 0;
+}
+
+}  // namespace
+
+int32_t ignis_residency_lend(ignis_residency *r, void *stream) {
+  if (r == nullptr) return fail("residency: no residency");
+  if (!lending(r->desc)) return fail("residency: created with nothing to lend (its desc's lend slots are all 0)");
+  return lend_group(r, stream, r->dev.n_ring, r->dev.n_ext, kRingGroup, r->lent);
+}
+
+int32_t ignis_residency_hand_back(ignis_residency *r, void *stream) {
+  if (r == nullptr) return fail("residency: no residency");
+  return hand_back_group(r, stream, r->dev.n_ring, r->dev.n_ext, kRingGroup, r->lent);
 }
 
 int32_t ignis_residency_take_ring(ignis_residency *r, void *stream) {
@@ -2521,11 +2575,14 @@ int32_t ignis_residency_solo_block(const ignis_residency *r, void **base, uint64
 int32_t ignis_residency_take_solo(ignis_residency *r, void *stream) {
   if (r == nullptr) return fail("residency: no residency");
   if (r->block == nullptr) return fail("residency: no solo read's block (the desc names none)");
-  if (r->lent) {
-    return fail("residency: the solo read's loan is lent to the class pools with the ring: hand it back first "
-                "(ignis_residency_hand_back)");
-  }
+  if (hand_back_group(r, stream, r->dev.n_own, r->dev.n_ring, kSoloGroup, r->solo_lent) != 0) return -1;
   return ignis_residency_join(r, stream);
+}
+
+int32_t ignis_residency_lend_solo(ignis_residency *r, void *stream) {
+  if (r == nullptr) return fail("residency: no residency");
+  if (r->block == nullptr) return fail("residency: no solo read's block (the desc names none)");
+  return lend_group(r, stream, r->dev.n_own, r->dev.n_ring, kSoloGroup, r->solo_lent);
 }
 
 int32_t ignis_residency_read_lending(ignis_residency *r, ignis_residency_lending *out) {

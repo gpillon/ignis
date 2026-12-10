@@ -80,6 +80,7 @@ fn a_device_only_residency_admits_every_projection_then_hits() {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
     // A device-only residency takes no pool offsets.
     let mut gpu = match DeviceResidency::new(&desc, &k2, &[]) {

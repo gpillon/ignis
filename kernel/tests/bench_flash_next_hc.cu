@@ -41,7 +41,9 @@
 // route before it), FP8 and INT8 (hc_prompt8.h; the INT8 weights converted per set first), at 16,
 // 512, 2,048 and 8,192 rows (or --rows): the mix, the mix after a pending inject (a chunk's calls),
 // and each format's two products alone on one wave (min(rows, 1,024) rows: the 8-bit kernels; BF16's
-// #879 kernels from 65 rows), the arms alternated `--passes` times, the lower of each.
+// #879 kernels from 65 rows), the arms alternated `--passes` times, the lower of each; and each 8-bit
+// format's two products on the kernels as #943 first shipped them (hc_prompt8::set_reference, the
+// "ref" columns, and the mix after a pending inject on them: a lever's before and after in one session).
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -231,8 +233,8 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
   const char *arm_names[3] = {"bf16", "fp8", "int8"};
   std::printf("prompt mix on 8-bit activations (GitHub #943): us a call, the lower of %d passes; products on one wave "
               "of min(rows, 1024) rows\n", passes);
-  std::printf("%6s %6s %12s %14s %12s %12s %12s\n", "rows", "arm", "mix us", "+inject us", "down us", "up us",
-              "products us");
+  std::printf("%6s %6s %12s %14s %12s %12s %12s %12s %12s %14s\n", "rows", "arm", "mix us", "+inject us", "down us",
+              "up us", "products us", "ref down us", "ref up us", "ref +inject us");
   std::vector<int> widths = {16, 512, 2048, 8192};
   if (only_rows > 0) widths = {only_rows};
   for (int rows : widths) {
@@ -262,7 +264,7 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
     std::vector<float> ones(static_cast<std::size_t>(rows) * kStreams, 1.0F);
     auto *inj_prev = static_cast<float *>(upload_bytes(ones.data(), ones.size() * 4));
     const int n = rows > 8 ? std::max(3, calls * 256 / std::max(rows, 256) / 8) : calls;
-    double best[3][4];
+    double best[3][7];
     for (auto &a : best) for (double &v : a) v = 1e30;
     int call = 0;
     for (int pass = 0; pass < passes; ++pass) {
@@ -279,6 +281,14 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
           const auto &set = w[static_cast<std::size_t>(call++ % sets)];
           return fn::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream, 0, f) == 0;
         }));
+        if (f != PromptEightBit::Off) {
+          h8::set_reference(true);
+          best[a][6] = std::min(best[a][6], graph_us_per_call(n, replays, stream, [&] {
+            const auto &set = w[static_cast<std::size_t>(call++ % sets)];
+            return fn::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream, 0, f) == 0;
+          }));
+          h8::set_reference(false);
+        }
         const bool bf16_products = f == PromptEightBit::Off && wave >= 65 && fn::hc_prefill::here();
         if (f == PromptEightBit::Off && !bf16_products) continue;
         const auto down_call = [&](const fn::HcWeights &set) {
@@ -336,10 +346,23 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
         best[a][3] = std::min(best[a][3], graph_us_per_call(k, replays, stream, [&] {
           return up_call(w[static_cast<std::size_t>(call++ % sets)]);
         }));
+        if (f != PromptEightBit::Off) {
+          h8::set_reference(true);
+          best[a][4] = std::min(best[a][4], graph_us_per_call(k, replays, stream, [&] {
+            return down_call(w[static_cast<std::size_t>(call++ % sets)]);
+          }));
+          best[a][5] = std::min(best[a][5], graph_us_per_call(k, replays, stream, [&] {
+            return up_call(w[static_cast<std::size_t>(call++ % sets)]);
+          }));
+          h8::set_reference(false);
+        }
       }
     }
     for (int a = 0; a < 3; ++a) {
-      if (best[a][2] < 1e29) {
+      if (best[a][4] < 1e29) {
+        std::printf("%6d %6s %12.2f %14.2f %12.2f %12.2f %12.2f %12.2f %12.2f %14.2f\n", rows, arm_names[a], best[a][0],
+                    best[a][1], best[a][2], best[a][3], best[a][2] + best[a][3], best[a][4], best[a][5], best[a][6]);
+      } else if (best[a][2] < 1e29) {
         std::printf("%6d %6s %12.2f %14.2f %12.2f %12.2f %12.2f\n", rows, arm_names[a], best[a][0], best[a][1],
                     best[a][2], best[a][3], best[a][2] + best[a][3]);
       } else {

@@ -76,10 +76,13 @@ pub struct ResidencyDesc {
     pub lend: LendDesc,
     /// GitHub #934 (ADR 0113): the solo read's block before the ring -- the
     /// program's buffers at its prefill chunk, never lent, and the loan its
-    /// buffers at the solo width add, lent to the LRU with the ring (the lent
-    /// slots are cut from the loan's start). Both 0: the ring alone.
+    /// buffers at the solo width add -- and the loan's own lent slots per
+    /// class, cut from the loan's start and lent and handed back apart from
+    /// the ring's ([`DeviceResidency::lend_solo`], [`DeviceResidency::take_solo`]).
+    /// All 0: the ring alone.
     pub solo_narrow_bytes: u64,
     pub solo_lent_bytes: u64,
+    pub solo_lent_slots: [u32; KClass::COUNT],
 }
 
 /// 1:1 with `struct ignis_residency_lend_desc`: the policy model's [`Lend`] and
@@ -260,6 +263,7 @@ mod ffi {
             wide_bytes: *mut u64,
         ) -> i32;
         pub fn ignis_residency_take_solo(r: *mut RawResidency, stream: *mut c_void) -> i32;
+        pub fn ignis_residency_lend_solo(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_read_lending(r: *mut RawResidency, out: *mut DeviceLending) -> i32;
         pub fn ignis_residency_set_mirror(r: *mut RawResidency, host: *mut c_void) -> i32;
         pub fn ignis_residency_last_report(
@@ -372,8 +376,8 @@ const _: () = {
     assert!(size_of::<RebalanceDesc>() == 56 && offset_of!(RebalanceDesc, extent_bytes) == 8);
     assert!(offset_of!(RebalanceDesc, max_slots) == 20);
     assert!(size_of::<LendDesc>() == 40 && offset_of!(LendDesc, extent_bytes) == 32);
-    assert!(size_of::<ResidencyDesc>() == 304 && offset_of!(ResidencyDesc, lend) == 248);
-    assert!(offset_of!(ResidencyDesc, solo_narrow_bytes) == 288);
+    assert!(size_of::<ResidencyDesc>() == 336 && offset_of!(ResidencyDesc, lend) == 248);
+    assert!(offset_of!(ResidencyDesc, solo_narrow_bytes) == 288 && offset_of!(ResidencyDesc, solo_lent_slots) == 304);
     assert!(offset_of!(ResidencyDesc, prefill_lookahead_width) == 112 && offset_of!(ResidencyDesc, top_k) == 116);
     assert!(offset_of!(ResidencyDesc, prefetch_budget_one_row_bytes) == 120);
     assert!(offset_of!(ResidencyDesc, prefetch_budget_per_row_bytes) == 128);
@@ -608,11 +612,12 @@ impl DeviceResidency {
         check(unsafe { ffi::ignis_residency_lend(self.raw.as_ptr(), stream) })
     }
 
-    /// Hand the lent slots back (the policy model's
+    /// Hand the ring's lent slots back (the policy model's
     /// [`hand_back`](super::ResidencyModel::hand_back)), on `stream`, as
-    /// [`Self::lend`]; returns once it ran, the ring free. Before every
-    /// prefill and every encode that may write the ring, which the device
-    /// refuses while lent; nothing while nothing is lent.
+    /// [`Self::lend`]; returns once it ran, the ring free, the solo read's
+    /// loan still lent (GitHub #934). Before every prefill and every encode
+    /// that may write the ring, which the device refuses while lent; nothing
+    /// while nothing is lent.
     pub fn hand_back(&self, stream: *mut c_void) -> Result<(), String> {
         check(unsafe { ffi::ignis_residency_hand_back(self.raw.as_ptr(), stream) })
     }
@@ -635,10 +640,20 @@ impl DeviceResidency {
     }
 
     /// GitHub #934: take the solo read's loan as a span wider than the
-    /// chunk takes it before carving its buffers over it, as
-    /// [`Self::take_ring`]: refused while lent with the ring.
+    /// chunk takes it before carving its buffers over it: its lent slots
+    /// handed back when lent (the policy model's
+    /// [`hand_back_solo`](super::ResidencyModel::hand_back_solo)), then the
+    /// last step's copies joined, as [`Self::take_ring`]. Refused with no
+    /// block.
     pub fn take_solo(&self, stream: *mut c_void) -> Result<(), String> {
         check(unsafe { ffi::ignis_residency_take_solo(self.raw.as_ptr(), stream) })
+    }
+
+    /// GitHub #934: lend the solo read's loan to the class pools again (the
+    /// policy model's [`lend_solo`](super::ResidencyModel::lend_solo)), as
+    /// [`Self::lend`] lends the ring. Refused with no block.
+    pub fn lend_solo(&self, stream: *mut c_void) -> Result<(), String> {
+        check(unsafe { ffi::ignis_residency_lend_solo(self.raw.as_ptr(), stream) })
     }
 
     /// What lending holds and did; waits for the device.

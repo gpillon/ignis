@@ -134,6 +134,7 @@ fn main() {
         lend: LendDesc::OFF,
         solo_narrow_bytes: 0,
         solo_lent_bytes: 0,
+        solo_lent_slots: [0; 8],
     };
 
     // (a) the real path.

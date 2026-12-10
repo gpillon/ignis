@@ -39,7 +39,11 @@ include:
   `--vision-residency device`);
 - **workspaces**: the prefill scratch, sized for the wider of
   `--model-prefill-chunk` and
-  [the solo width](../configuration/context-and-speculation.md#the-solo-width) and
+  [the solo width](../configuration/context-and-speculation.md#the-solo-width),
+  or from 0.12.0 for the prefill chunk alone on an expert model under
+  [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan),
+  whose expert cache holds what the solo width adds and lends it to each read
+  that needs it, and
   for the prefill routes the load runs (the dense prefill and ignis's gated
   delta net prefill hold less of it than the fused prefill and the vendored
   kernels; on Qwen4-35B-A3B, it also holds the routed experts' prepared prompt
