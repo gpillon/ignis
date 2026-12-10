@@ -10,7 +10,7 @@
   budget; the RTX 5060 Ti numbers are projections
 - Topic: prefill
 - Related: https://github.com/gpillon/ignis/issues/937, https://github.com/gpillon/ignis/issues/944,
-  https://github.com/gpillon/ignis/issues/936 (#926's finding, the baseline),
+  [#926's finding, the baseline](2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md),
   [the routed experts in prefill, which this supersedes](2026-12-05-qwen4-35b-a3bs-routed-experts-in-prefill.md),
   [the dense prompt matrices on FP8 activations](2026-12-07-qwen4-35b-a3bs-dense-prompt-matrices-on-fp8-activations.md),
   [the sparse attention split at one to eight rows](2026-12-06-qwen4-35b-a3bs-sparse-attention-split-at-one-to-eight-rows.md),
@@ -256,6 +256,9 @@ prompt route's distance from its writing route is the 4-bit activations', since 
 - "Idle, nothing in flight" grew 31-89 ms at 65,536 tokens with the default set and 86-183 ms with the speed
   options (more launches; not attributed).
 - The short request during the 65,536 read spreads 12-35% between starts; those cells say little.
+- Between runs: #926's final build read a cold 65,536-token prompt at the 16 GB plan in 4.445 s in #926's run and in
+  4.382 s in this one, 8,192 tokens in 0.631 and 0.627 s; on the whole card 4.136 and 4.144 s, 0.530 and 0.538 s.
+  Comparisons across this finding's runs (the two files against each other) carry that 1-2%.
 - The six-bit form's own share under the speed options on the trellis file was not run apart.
 
 ## Follow-ups

@@ -361,7 +361,11 @@ Why each:
   On the RTX 5090 held to this plan, a cold 65,536-token prompt's first token
   came in 4.45 s against 5.70 s before 0.12.0's prefill changes, and the
   recorded agent requests' in 2.86 s against 4.58 s
-  ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)).
+  ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md));
+  0.12.0's 8-bit prompt products on the trellis file
+  ([the default set](../configuration/speed-options.md#the-default-set))
+  then took that first token from 4.38 s to 3.56 s, measured in a later run
+  ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md)).
 - **DFlash2 at 7 drafts.** Up to 15 is yours to name
   (`--spec-draft-tokens`): the load then holds the
   [extended round shape](speculative-decoding.md#past-seven-drafts-two-round-shapes)
