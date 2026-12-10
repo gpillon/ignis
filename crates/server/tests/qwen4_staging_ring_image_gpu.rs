@@ -11,8 +11,10 @@
 //!
 //! - **Device-only** on the card's own budget: every expert in VRAM, no ring,
 //!   the item bound what the prefill scratch alone holds.
-//! - **Offloaded** under a VRAM budget of 15 GiB, a 16 GB card's: the cache
-//!   split by the profile's 4 GiB LRU into a fixed part and the LRU, the ring
+//! - **Offloaded** under a VRAM budget of 15 GiB, a 16 GB card's, its solo
+//!   width pinned at the device-only load's 2,048-token chunk (`auto` would
+//!   widen it to 4,096 there, GitHub #935), so both loads read at one width:
+//!   the cache split by the profile's 4 GiB LRU into a fixed part and the LRU, the ring
 //!   (`prefill_staging_bytes`) two layers of the projections outside the
 //!   fixed part, above 0 and below two whole layers (606,601,216 bytes), and
 //!   the item bound at least the device-only one's: the ring adds room to the
@@ -57,6 +59,8 @@ const WHOLE_RING: u64 = 606_601_216;
 const CANARY_SIDE: u32 = 448;
 const CANARY_TOKENS: u64 = 196;
 const LARGE_SIDE: u32 = 4096;
+/// Both loads' prefill chunk under `rtx5090`, the offloaded one's solo width pinned to it.
+const CHUNK: &str = "2048";
 const QUESTION: &str = "What number is shown in the image? Answer with the number only.";
 
 fn events() -> &'static Arc<ignis_logging::MemorySink> {
@@ -222,7 +226,8 @@ fn where_the_ring_shrank_a_prompt_and_an_image_are_served_as_on_a_device_only_lo
         gpu_profile::skip_or_fail(&format!("the card does not hold every expert: {}", device.plan));
         return;
     }
-    let Some(offloaded) = serve(&["--vram-budget-bytes", BUDGET], &artifact) else { return };
+    let solo = support::scoped_flag(FAMILY, "model-prefill-chunk-solo");
+    let Some(offloaded) = serve(&["--vram-budget-bytes", BUDGET, solo.as_str(), CHUNK], &artifact) else { return };
     assert_eq!(offloaded.plan["kv_pool_policy"], "offloaded", "{}", offloaded.plan);
 
     // The ring: none with every expert on the card; two layers of the
