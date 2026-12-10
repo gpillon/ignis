@@ -111,6 +111,14 @@ struct PrefillGrouping {
   float *scale;   // inside it, the W8A8 route's down input scales
   float *term;    // and their terms
   long long *acc;
+  // Qwen4-35B-A3B's set (kPreparedPrefill, GitHub #940): the W8A8 route prepares gate/up's input
+  // once per sorted row, int8 in MMA order with its scale per 128 inputs and its d-term sum, in the
+  // workspace's prefill_a and prefill_scale regions. NULL in Flash-Next's set.
+  const int32_t *ids;  // the router's ids, [tokens][kTopK]
+  uint32_t rows;       // the call's sorted rows, tokens x kTopK
+  int8_t *a8;          // [sorted row][kHidden]
+  float *a8_scale;     // [sorted row][kHidden / 128]
+  float *a8_term;      // [sorted row]
 };
 int32_t prepare_prefill_w8a8();
 int32_t prefill_w8a8(const PrefillGrouping &g, uint32_t items, cudaStream_t stream);

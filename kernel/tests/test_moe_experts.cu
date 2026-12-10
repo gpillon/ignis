@@ -15,9 +15,11 @@
 //               (other slot addresses), and the call captured in a CUDA graph and replayed
 //               twice: every accumulator bit equal, for both routes.
 //   W8A8        the integer route (IGNIS_MOE_PREFILL_W8A8, GitHub #825) at every width of the
-//               prefill arm against fp64 within its own bound (below); the same tokens in one
-//               call and cut into calls of 1, 63 and the rest: each token's accumulator bit for
-//               bit the same; and the determinism arm's three checks.
+//               prefill arm against fp64 within its own bound (below), and its accumulator's
+//               digest at each width equal to the one #825's kernels wrote (GitHub #940: a change
+//               to its schedule keeps every bit); the same tokens in one call and cut into calls
+//               of 1, 63 and the rest: each token's accumulator bit for bit the same; and the
+//               determinism arm's three checks.
 //
 // The W8A8 route's bound. It moves two roundings far past fp16's: each weight w = c (1024 + s) + b
 // becomes 4c round(s / 4) + d, an error of at most 2c = 0.0135 (uniform: RMS 4c / sqrt(12) = 0.0078)
@@ -58,6 +60,23 @@ constexpr double kRelMax = 1e-2;
 constexpr double kW8A8RelL2 = 3e-2;
 constexpr double kW8A8RelMax = 1.5e-1;
 constexpr uint32_t kMaxTokens = 4096;
+
+// The W8A8 accumulator's FNV-1a digest at each width of w8a8_arm, as #825's kernels computed it
+// (their run on the RTX 5090, 2026-12-06, and every run since): the bits a faster schedule of the
+// same arithmetic must keep (GitHub #940).
+struct W8A8Digest {
+  int tokens;
+  uint64_t digest;
+};
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+constexpr W8A8Digest kW8A8Digests[] = {{1, 0xb86ec865d59d0060ull},    {3, 0xcf16378d762aa186ull},
+                                       {64, 0x7d16a0075f8ef8edull},   {257, 0xf236bc3edf7faabdull},
+                                       {2048, 0x81ea67779961e45full}, {4096, 0xff5440b2b67dd3e6ull}};
+#else
+constexpr W8A8Digest kW8A8Digests[] = {{1, 0x359df378c7801720ull},    {3, 0xe3dff5b96f6ec3edull},
+                                       {64, 0xa5a7b65fbcce38fcull},   {257, 0x3c7707a0e187326dull},
+                                       {2048, 0xca7e2a36d23f5398ull}, {4096, 0xeace85d32c2c16a8ull}};
+#endif
 
 struct Buffers {
   DeviceBytes workspace{ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, kMaxTokens)};
@@ -224,7 +243,8 @@ void prefill_arm(Buffers &b, const ExpertSet &set) {
 // call it is in, and the determinism arm's checks (GitHub #825).
 void w8a8_arm(Buffers &b, ExpertSet &set) {
   b.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
-  for (int tokens : {1, 3, 64, 257, 2048, 4096}) {
+  for (const W8A8Digest &want : kW8A8Digests) {
+    const int tokens = want.tokens;
     const Call c(tokens, 1200 + tokens, true);
     const std::vector<int64_t> acc = run_prefill(b, set, c, tokens);
     std::vector<int> sample;
@@ -233,11 +253,10 @@ void w8a8_arm(Buffers &b, ExpertSet &set) {
     if (sample.back() != tokens - 1) sample.push_back(tokens - 1);
     const std::string name = "W8A8 prefill, " + std::to_string(tokens) + " token(s)";
     check_against_f64(name.c_str(), set, c, acc, sample, kW8A8RelL2, kW8A8RelMax);
-    // The accumulator's FNV-1a digest, printed: two builds that should compute the same bits
-    // (a schedule changed, not the arithmetic) compare it.
     uint64_t digest = 1469598103934665603ull;
     for (int64_t v : acc) digest = (digest ^ static_cast<uint64_t>(v)) * 1099511628211ull;
     std::printf("  W8A8 prefill, %d token(s): accumulator digest %016llx\n", tokens, static_cast<unsigned long long>(digest));
+    check(digest == want.digest, name + ": the accumulator's digest is not #825's");
   }
   // The same 257 tokens in one call, then in calls of 1, 63 and 193 tokens (each its own grouping,
   // its own items): every token's accumulator the same bits.

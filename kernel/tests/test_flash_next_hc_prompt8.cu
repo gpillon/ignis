@@ -18,9 +18,16 @@
 //   epilogues   the fused down (the activation) and up (the stream reduce and the inject weights) against
 //               the raw products put through hc.cu's expressions on the device (hc_down_activation,
 //               hc_reduce, inject_weight restated here), bit for bit.
-//   geometry    a down call split over 1, 2, 4 and 8 CTAs a tile and an up call of 1, 2, 4 and 8 weight
-//               tiles a CTA write the same bytes; a row's bytes are the same in calls of 1 to 9, 127,
-//               129, 511 and 1,024 rows (a prompt's cuts move no bits).
+//   geometry    a down call split over 1, 2, 4 and 8 CTAs a tile and an up call whose row tiles are
+//               split over 1, 3, 16, 21 and 64 CTAs write the same bytes; a row's bytes are the same in
+//               calls of 1 to 9, 127, 129, 511 and 1,024 rows (a prompt's cuts move no bits).
+//   reference   the kernels against the kernels as #943 first shipped them (hc_prompt8::set_reference,
+//               the oracle of the lever that made them faster), byte for byte: both products raw and
+//               fused (the activation; the reduce and the inject weights), FP8 and INT8, at every
+//               width a load's waves take (1 to 9, 16, 64, 65, 127, 129, 256, 511, 512, 700, 1,000 and
+//               1,024 rows), the up call over 1 to 64 CTAs a row tile; fn_hc_mix at 16, 512, 2,048 and
+//               8,192 rows and fn_hc_mix_after with a pending inject at 2,048 and 1,029 rows (the up
+//               launch the down launch's programmatic dependent there).
 //   mix         fn_hc_mix with each format at 16, 512, 2,048 and 8,192 rows against the BF16 module in
 //               fp64 with the activations quantized by the rule, within 2^-5 of the stream terms (the
 //               BF16 route's own check is 2^-6: a norm output one BF16 ulp off the fp64 one may move a
@@ -408,8 +415,17 @@ struct DownRun {
   std::vector<uint16_t> out;  // [rows][rank]
 };
 
+// hc_prompt8::set_reference for one scope.
+struct Reference {
+  explicit Reference(bool on) { h8::set_reference(on); }
+  ~Reference() { h8::set_reference(false); }
+  Reference(const Reference &) = delete;
+  Reference &operator=(const Reference &) = delete;
+};
+
 DownRun run_down(const Weights &w, PromptEightBit f, const DownInput &in, int rows, bool raw, int split,
-                 cudaStream_t stream = nullptr) {
+                 bool reference = false) {
+  const Reference frozen(reference);
   auto *d_codes = upload(in.codes);
   auto *d_scales = upload(in.scales);
   void *d_partials = device_bytes(h8::partial_bytes(rows, kRank));
@@ -428,7 +444,7 @@ DownRun run_down(const Weights &w, PromptEightBit f, const DownInput &in, int ro
   d.act = static_cast<__nv_bfloat16 *>(d_out);
   d.raw = raw;
   d.split = split;
-  check(h8::launch_down(f, d, stream), std::string(name(f)) + " down takes " + std::to_string(rows) + " rows");
+  check(h8::launch_down(f, d, nullptr), std::string(name(f)) + " down takes " + std::to_string(rows) + " rows");
   cuda_ok(cudaGetLastError(), "down launch");
   cuda_ok(cudaDeviceSynchronize(), "down sync");
   DownRun run;
@@ -476,7 +492,8 @@ struct UpRun {
 };
 
 UpRun run_up(const Weights &w, PromptEightBit f, const std::vector<uint16_t> &act, const std::vector<uint16_t> &normed,
-             const std::vector<float> &inject_part, int rows, bool raw, int tiles) {
+             const std::vector<float> &inject_part, int rows, bool raw, int groups, bool reference = false) {
+  const Reference frozen(reference);
   auto *d_act = upload(act);
   auto *d_normed = upload(normed);
   auto *d_part = upload(inject_part);
@@ -497,7 +514,7 @@ UpRun run_up(const Weights &w, PromptEightBit f, const std::vector<uint16_t> &ac
   u.x = raw ? nullptr : static_cast<__nv_bfloat16 *>(d_out);
   u.inj = d_inj;
   u.raw = raw ? static_cast<__nv_bfloat16 *>(d_out) : nullptr;
-  u.tiles = tiles;
+  u.groups = groups;
   check(h8::launch_up(f, u, nullptr), std::string(name(f)) + " up takes " + std::to_string(rows) + " rows");
   cuda_ok(cudaGetLastError(), "up launch");
   cuda_ok(cudaDeviceSynchronize(), "up sync");
@@ -613,9 +630,9 @@ void geometry_case(const Weights &w, PromptEightBit f) {
     cudaFree(d_x);
     cudaFree(d_inj);
   }
-  for (int tiles : {1, 2, 4, 8}) {
-    check(run_up(w, f, uin.act, uin.normed, uin.part, rows, false, tiles).out == up_fused.out,
-          label + "up of " + std::to_string(tiles) + " weight tiles a CTA writes the same bytes");
+  for (int groups : {1, 3, 16, 21, 64}) {
+    check(run_up(w, f, uin.act, uin.normed, uin.part, rows, false, groups).out == up_fused.out,
+          label + "up over " + std::to_string(groups) + " CTAs a row tile writes the same bytes");
   }
 
   // Cuts: the first rows of a narrower call are the wide call's, a call's tail wave of 1..8 rows among
@@ -634,6 +651,35 @@ void geometry_case(const Weights &w, PromptEightBit f) {
     const UpRun unarrow = run_up(w, f, upart.act, upart.normed, upart.part, cut, false, 0);
     check(std::equal(unarrow.out.begin(), unarrow.out.end(), up_fused.out.begin()),
           label + "up: a row's bytes in a call of " + std::to_string(cut) + " rows are the 1,024-row call's");
+  }
+}
+
+// The kernels against the frozen ones (hc_prompt8_reference.cuh), byte for byte, at every width a
+// load's waves take: a wave is min(rows, 1,024) rows, its last one any of 1 to 1,024.
+void reference_case(const Weights &w, PromptEightBit f) {
+  const std::string label = std::string(name(f)) + " against the frozen kernels: ";
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 64, 65, 127, 129, 256, 511, 512, 700, 1000, 1024}) {
+    const std::string at = " at " + std::to_string(rows) + " rows";
+    const DownInput din = down_input(rows, f, 0x7A0U + rows);
+    for (bool raw : {true, false}) {
+      check(run_down(w, f, din, rows, raw, 0).out == run_down(w, f, din, rows, raw, 0, true).out,
+            label + (raw ? "the down product" : "down and the activation") + at);
+    }
+    const UpInput uin = up_input(rows, 0x7B0U + rows);
+    const UpRun up_raw = run_up(w, f, uin.act, uin.normed, uin.part, rows, true, 0);
+    check(up_raw.out == run_up(w, f, uin.act, uin.normed, uin.part, rows, true, 0, true).out,
+          label + "the up product" + at);
+    const UpRun fused = run_up(w, f, uin.act, uin.normed, uin.part, rows, false, 0);
+    const UpRun frozen = run_up(w, f, uin.act, uin.normed, uin.part, rows, false, 0, true);
+    check(fused.out == frozen.out && std::memcmp(fused.inj.data(), frozen.inj.data(), fused.inj.size() * 4) == 0,
+          label + "up, the reduce and the inject weights" + at);
+    if (rows == 1024 || rows == 700) {
+      for (int groups : {1, 2, 3, 7, 16, 21, 43, 64}) {
+        const UpRun o = run_up(w, f, uin.act, uin.normed, uin.part, rows, false, groups);
+        check(o.out == frozen.out && std::memcmp(o.inj.data(), frozen.inj.data(), o.inj.size() * 4) == 0,
+              label + "up over " + std::to_string(groups) + " CTAs a row tile" + at);
+      }
+    }
   }
 }
 
@@ -721,7 +767,8 @@ struct MixOut {
 };
 
 MixOut run_mix(const fn::HcWeights &dw, PromptEightBit f, const void *d_hidden, int rows, ninfer::DeviceArena &scratch,
-               cudaStream_t stream = nullptr) {
+               cudaStream_t stream = nullptr, bool reference = false) {
+  const Reference frozen(reference);
   void *d_x = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
   float *d_inj = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
   check(fn::fn_hc_mix(geometry(), dw, d_hidden, rows, d_x, d_inj, scratch, stream, 0, f) == 0,
@@ -771,6 +818,57 @@ void mix_case(const Weights &w, PromptEightBit f, int rows, ninfer::DeviceArena 
   check(bad == 0, label + ": " + std::to_string(bad) + " values past 2^-5 of the 8-bit module");
   check(bad_inj == 0, label + ": the inject weights (from the norm, BF16) are the BF16 route's");
   cudaFree(d_hidden);
+}
+
+// fn_hc_mix and fn_hc_mix_after on the kernels against the same calls on the frozen ones, byte for
+// byte: the up launch the down launch's programmatic dependent there, a wave's act read after it.
+void reference_mix_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch) {
+  const std::string label = std::string(name(f)) + " mix against the frozen kernels: ";
+  const fn::HcWeights dw = device_weights(w);
+  for (int rows : {16, 512, 2048, 8192}) {
+    const auto hidden = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0, 0x5D0U + rows);
+    auto *d_hidden = upload(hidden);
+    const MixOut now = run_mix(dw, f, d_hidden, rows, scratch);
+    const MixOut frozen = run_mix(dw, f, d_hidden, rows, scratch, nullptr, true);
+    check(now.x == frozen.x && std::memcmp(now.inj.data(), frozen.inj.data(), now.inj.size() * 4) == 0,
+          label + "fn_hc_mix at " + std::to_string(rows) + " rows");
+    cudaFree(d_hidden);
+  }
+  constexpr int rows = 2048;
+  const auto hidden = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0, 0x5E0U);
+  const auto y = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0, 0x5E1U);
+  std::vector<float> pinj(static_cast<std::size_t>(rows) * kStreams);
+  uint32_t seed = 0x5E2U;
+  for (auto &v : pinj) v = static_cast<float>(bf(1.0 + 0.5 * uniform(seed)));
+  auto *d_hidden = upload(hidden);
+  auto *d_y = upload(y);
+  auto *d_pinj = upload(pinj);
+  void *d_h = device_bytes(hidden.size() * 2);
+  void *d_x = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
+  float *d_i = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
+  fn::PendingInject pending;
+  pending.y = d_y;
+  pending.inj = d_pinj;
+  for (int n : {rows, 1029}) {
+    std::vector<uint16_t> x[2], h[2];
+    std::vector<float> inj[2];
+    for (int ref = 0; ref < 2; ++ref) {
+      const Reference frozen(ref == 1);
+      cuda_ok(cudaMemcpy(d_h, d_hidden, hidden.size() * 2, cudaMemcpyDeviceToDevice), "copy");
+      check(fn::fn_hc_mix_after(geometry(), dw, pending, d_h, n, d_x, d_i, scratch, nullptr, 0, f) == 0,
+            label + "fn_hc_mix_after runs: " + fn::fn_last_error());
+      cuda_ok(cudaDeviceSynchronize(), "after sync");
+      x[ref] = download<uint16_t>(d_x, static_cast<std::size_t>(n) * kHidden);
+      inj[ref] = download<float>(d_i, static_cast<std::size_t>(n) * kStreams);
+      h[ref] = download<uint16_t>(d_h, hidden.size());
+    }
+    check(x[0] == x[1] && inj[0] == inj[1] && h[0] == h[1],
+          label + "fn_hc_mix_after with a pending inject at " + std::to_string(n) + " rows");
+  }
+  for (void *p : {static_cast<void *>(d_hidden), static_cast<void *>(d_y), static_cast<void *>(d_pinj), d_h, d_x,
+                  static_cast<void *>(d_i)}) {
+    cudaFree(p);
+  }
 }
 
 // A 2,048-row call against the same rows cut into calls of 9, 503 and 1,536 rows; the pending inject
@@ -940,11 +1038,14 @@ int main() {
   }
   std::printf("epilogues, splits, tiles and cuts\n");
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) geometry_case(w, f);
+  std::printf("against the kernels as #943 first shipped them\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) reference_case(w, f);
   std::printf("the mix's 8-bit route\n");
   ninfer::DeviceArena scratch(64u << 20);
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
     for (int rows : {16, 512, 2048, 8192}) mix_case(w, f, rows, scratch);
     mix_route_case(w, f, scratch);
+    reference_mix_case(w, f, scratch);
   }
   if (g_failed != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failed);

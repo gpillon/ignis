@@ -1852,6 +1852,9 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       u.inject_part = with_inject ? inject_part : nullptr;
       u.x = out;
       u.inj = out_inj;
+      // The down launch just before it on `stream` lets it start early (its first weights load
+      // during the down launch's last CTAs); it waits for that launch before reading act.
+      u.dependent = true;
       if (!hc_prompt8::launch_up(eight_bit, u, stream)) {
         fn_set_error("fn_hc_mix: the 8-bit up product refused its call");
         return -1;
