@@ -333,16 +333,21 @@ int32_t ignis_moe_combine(uint32_t hidden, int64_t *acc, const float *shared, co
  * The arithmetic, one definition for these kernels and for the faster ones held to them. A
  * weight's element is e2m1 x e4m3 x s_w, s_w the record's weight scale (the divisor is not read:
  * about one scale in seven is the reciprocal of no binary32). An activation that is quantized goes
- * to FP4 in blocks of 16 by its layer's static activation scale s (struct ignis_moe_nvfp4_scales),
- * as the checkpoint's tool quantizes it, in FP32, each operation rounded to nearest:
+ * to FP4 in blocks of 16 by a scale s, in FP32, each operation rounded to nearest. GitHub #939: s is
+ * the row's own, g = max |v| / 2688 over the row (one division: E2M1's largest 6 times E4M3's
+ * largest 448), a row whose g is not a positive finite float (every value 0, or a quotient that
+ * underflows) taking g = 1, so that its codes are 0; or, where the call names them, the layer's
+ * static activation scale (struct ignis_moe_nvfp4_scales), as the checkpoint's tool quantizes it:
  *   b    = e4m3((max |v| / 6) / s), saturated to 448; a block whose b is 0 has every code 0;
  *   code = e2m1(v / (b x s)), saturated to +-6;
  * its element is then e2m1 x b. A row's product sums its columns in a fixed order, in FP32, and is
  * scaled once, by s_w x s (FP32), or by s_w where the activation is not quantized; each expert's
  * output, times its routing weight, goes into `acc` as the trellis routes' does (fixed point,
- * order-free).
- *   prompt rows (ignis_moe_nvfp4_experts_prefill), W4A4: x quantized by the layer's gate/up scale,
- *       and h = bf16(silu(gate) x up) by its down scale;
+ * order-free). By its own scale a row's codes depend on that row alone, never on where a prompt is
+ * cut or on the rows beside it.
+ *   prompt rows (ignis_moe_nvfp4_experts_prefill), W4A4: x quantized by its token's own scale (a
+ *       row of `hidden`) or the layer's gate/up scale, and each assignment's h = bf16(silu(gate) x
+ *       up) by its own (a row of `intermediate`) or the layer's down scale;
  *   decode and verify rows (ignis_moe_nvfp4_experts_decode), A16: x as given (BF16), and
  *       h = bf16(silu(gate) x up). A row's result is the same bits whatever the call's other rows,
  *       from 1 to decode_tokens of them, and at any position among them.
@@ -363,10 +368,11 @@ struct ignis_moe_nvfp4_scales {
 int32_t ignis_moe_nvfp4_record_bytes(const struct ignis_moe_geometry *geometry, uint32_t projection,
                                      uint64_t *bytes);
 
-/* The activation quantizer above, alone: `rows` BF16 rows of `width` (a multiple of 16) by `scale`
- * into their E2M1 codes [rows][width / 2] and their E4M3 block scales [rows][width / 16], each
- * row-major. Not on the serving path: the quantizer the prompt kernel runs, exposed so that its
- * test can hold it to the definition bit for bit. */
+/* The activation quantizer above, alone: `rows` BF16 rows of `width` (a multiple of 16) by `scale`,
+ * or with a `scale` of 0 each row by its own (GitHub #939), into their E2M1 codes [rows][width / 2]
+ * and their E4M3 block scales [rows][width / 16], each row-major. Not on the serving path: the
+ * quantizer the prompt kernel runs, exposed so that its test can hold it to the definition bit for
+ * bit. */
 int32_t ignis_moe_nvfp4_quantize(const void *x, uint32_t rows, uint32_t width, float scale, uint8_t *codes,
                                  uint8_t *block_scales, void *stream);
 
@@ -377,8 +383,9 @@ int32_t ignis_moe_nvfp4_experts_decode(const void *x, uint32_t tokens, const int
                                        const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
 
 /* The routed experts of 1..workspace->prefill_tokens prompt rows, W4A4, into `acc`, with the
- * layer's activation `scales` (host memory, read at the call: a captured graph keeps them); the
- * other arguments are ignis_moe_experts_prefill's. */
+ * layer's activation `scales` (host memory, read at the call: a captured graph keeps them), or with
+ * NULL each row quantized by its own scale (GitHub #939); the other arguments are
+ * ignis_moe_experts_prefill's. */
 int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                                         const struct ignis_moe_slot *slots,
                                         const struct ignis_moe_nvfp4_scales *scales,
@@ -390,8 +397,9 @@ int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t tokens, const in
  * copies. A row's product sums its columns in the tensor cores' order, FP32, not one after another,
  * so it is the reference's within that sum's rounding and the BF16 and FP4 roundings it moves, not
  * bit for bit. `x` 16-byte aligned; the workspace is the reference's, the x and h codes in its
- * prepared operand's region. The arguments are ignis_moe_nvfp4_experts_prefill's. The program
- * runs a prompt chunk's NVFP4 routed experts on this one. */
+ * prepared operand's region. The arguments are ignis_moe_nvfp4_experts_prefill's, but `scales`
+ * must be named: each row's own scale (NULL) runs on the reference kernels alone in this build. The
+ * program runs a prompt chunk's NVFP4 routed experts on this one. */
 int32_t ignis_moe_nvfp4_experts_prefill_mma(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                                             const struct ignis_moe_slot *slots,
                                             const struct ignis_moe_nvfp4_scales *scales,

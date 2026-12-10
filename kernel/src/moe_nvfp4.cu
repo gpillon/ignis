@@ -11,7 +11,9 @@
 //                 assignment scattered to a row of its expert (in any order: no row's result
 //                 depends on its place in a tile). Then one launch per projection over the work
 //                 items: a CTA takes an item's 64 rows by 64 outputs (gate/up: 64 gate columns and
-//                 the same 64 up columns), 32 inputs a stage, the rows' activations quantized
+//                 the same 64 up columns), each row's activation scale first (GitHub #939: the
+//                 row's own from its largest |v|, four threads a row, unless the call names the
+//                 layer's), then 32 inputs a stage, the rows' activations quantized
 //                 and the weights decoded into shared memory, each thread 4 x 4 outputs (x 2 for
 //                 gate/up). gate/up's epilogue writes h = bf16(silu(gate) x up) per sorted row;
 //                 down's adds weight x output into the fixed-point accumulator.
@@ -34,6 +36,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <string>
 
@@ -146,6 +149,13 @@ __device__ __forceinline__ Fp4Block quantize16(const float (&v)[16], float s) {
   return q;
 }
 
+// GitHub #939: a row's own activation scale from its largest |v|: g = amax / 2688 (E2M1's 6 x
+// E4M3's 448), one division; a row whose g is not a positive finite float takes 1 (its codes 0).
+__device__ __forceinline__ float row_scale(float amax) {
+  const float g = __fdiv_rn(amax, 2688.0f);
+  return g > 0.0f && g <= FLT_MAX ? g : 1.0f;
+}
+
 // The block's elements e2m1 x b (exact), without s.
 __device__ __forceinline__ void dequantized(const Fp4Block &q, float (&out)[16]) {
   const float b = e4m3_value(q.scale);
@@ -153,6 +163,7 @@ __device__ __forceinline__ void dequantized(const Fp4Block &q, float (&out)[16])
   for (int i = 0; i < 16; ++i) out[i] = kE2m1[((i < 8 ? q.lo : q.hi) >> (4 * (i % 8))) & 15u] * b;
 }
 
+// `s` 0: each row by its own scale, which every thread of the row's blocks takes from the whole row.
 __global__ void __launch_bounds__(kThreads) quantize_kernel(const __nv_bfloat16 *__restrict__ x, uint32_t blocks,
                                                             uint32_t width, float s, uint32_t *__restrict__ codes,
                                                             uint8_t *__restrict__ scales) {
@@ -161,7 +172,13 @@ __global__ void __launch_bounds__(kThreads) quantize_kernel(const __nv_bfloat16 
     float v[16];
 #pragma unroll
     for (int k = 0; k < 16; ++k) v[k] = __bfloat162float(x[static_cast<uint64_t>(row) * width + group * 16 + k]);
-    const Fp4Block q = quantize16(v, s);
+    float g = s;
+    if (g == 0.0f) {
+      float amax = 0.0f;
+      for (uint32_t k = 0; k < width; ++k) amax = fmaxf(amax, fabsf(__bfloat162float(x[static_cast<uint64_t>(row) * width + k])));
+      g = row_scale(amax);
+    }
+    const Fp4Block q = quantize16(v, g);
     codes[2 * static_cast<uint64_t>(i)] = q.lo;
     codes[2 * static_cast<uint64_t>(i) + 1] = q.hi;
     scales[i] = q.scale;
@@ -228,17 +245,40 @@ struct PromptParams {
   const int32_t *sorted;
   float *h;  // [sorted rows][kInter], each a BF16 value
   long long *acc;
-  float scale;  // the layer's activation scale of the projection the launch runs
+  float scale;  // the layer's activation scale of the projection the launch runs; 0: each row's own
 };
 
 constexpr int kOut = 64;   // outputs of a CTA (gate/up: pairs)
 constexpr int kStep = 32;  // inputs a stage: two blocks of 16
 constexpr int kPad = kStep + 1;
 
-// The activations of rows [0, rows) of the tile, inputs k0 .. k0 + kStep, quantized by `s` and
-// dequantized into a[row][...] (rows past `rows` zero): one thread per (row, block), 128 of them.
+// The activation scale of each row of the tile into s[row]: the layer's `scale`, or with 0 each
+// row's own (row_scale) over its `width` inputs, four threads a row (a row's four in one warp), the
+// largest |v| of each quarter, then of the four: max is exact, so the order moves no bit. Rows past
+// `rows` take 1. Ends on a barrier.
 template <typename In>
-__device__ __forceinline__ void stage_activations(float (*a)[kPad], int rows, int k0, float s, In in) {
+__device__ __forceinline__ void stage_row_scales(float *s, int rows, float scale, int width, In in) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (scale != 0.0f) {
+    if (tid < kTileRows) s[tid] = scale;
+  } else {
+    const int r = tid >> 2, quarter = tid & 3;
+    float amax = 0.0f;
+    if (r < rows) {
+      for (int k = quarter * (width / 4); k < (quarter + 1) * (width / 4); ++k) amax = fmaxf(amax, fabsf(in(r, k)));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    if (quarter == 0) s[r] = r < rows ? row_scale(amax) : 1.0f;
+  }
+  __syncthreads();
+}
+
+// The activations of rows [0, rows) of the tile, inputs k0 .. k0 + kStep, quantized by their row's
+// scale s[row] and dequantized into a[row][...] (rows past `rows` zero): one thread per (row,
+// block), 128 of them.
+template <typename In>
+__device__ __forceinline__ void stage_activations(float (*a)[kPad], int rows, int k0, const float *s, In in) {
   const int tid = static_cast<int>(threadIdx.x);
   if (tid >= 2 * kTileRows) return;
   const int r = tid >> 1, blk = tid & 1;
@@ -247,7 +287,7 @@ __device__ __forceinline__ void stage_activations(float (*a)[kPad], int rows, in
     float raw[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) raw[i] = in(r, k0 + 16 * blk + i);
-    dequantized(quantize16(raw, s), v);
+    dequantized(quantize16(raw, s[r]), v);
   } else {
 #pragma unroll
     for (int i = 0; i < 16; ++i) v[i] = 0.0f;
@@ -279,6 +319,7 @@ __global__ void __launch_bounds__(kThreads) prompt_gate_up_kernel(PromptParams p
   if (!item_of(p, e, rows, first)) return;
   __shared__ float a[kTileRows][kPad], wg[kOut][kPad], wu[kOut][kPad];
   __shared__ int token[kTileRows];
+  __shared__ float scale[kTileRows];
   const uint8_t *record = nvfp4_record(p.slots, e, IGNIS_MOE_PROJ_GATE_UP);
   const int tid = static_cast<int>(threadIdx.x);
   if (tid < kTileRows) token[tid] = tid < rows ? p.sorted[first + tid] / kTopK : 0;
@@ -287,8 +328,9 @@ __global__ void __launch_bounds__(kThreads) prompt_gate_up_kernel(PromptParams p
   const int ty = tid / 16, tx = tid % 16;
   float g[4][4] = {}, u[4][4] = {};
   auto x_in = [&](int r, int k) { return __bfloat162float(p.x[static_cast<uint64_t>(token[r]) * kHidden + k]); };
+  stage_row_scales(scale, rows, p.scale, kHidden, x_in);
   for (int k0 = 0; k0 < kHidden; k0 += kStep) {
-    stage_activations(a, rows, k0, p.scale, x_in);
+    stage_activations(a, rows, k0, scale, x_in);
     {
       const int wr = tid >> 1, blk = tid & 1;  // 128 weight rows x 2 blocks
       if (wr < kOut) {
@@ -319,11 +361,11 @@ __global__ void __launch_bounds__(kThreads) prompt_gate_up_kernel(PromptParams p
     }
     __syncthreads();
   }
-  const float alpha = __fmul_rn(weight_scale<GateUpRecord>(record), p.scale);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int r = ty + 16 * i;
     if (r >= rows) continue;
+    const float alpha = __fmul_rn(weight_scale<GateUpRecord>(record), scale[r]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int pair = n0 + tx + 16 * j;
@@ -340,6 +382,7 @@ __global__ void __launch_bounds__(kThreads) prompt_down_kernel(PromptParams p) {
   __shared__ float a[kTileRows][kPad], w[kOut][kPad];
   __shared__ int token[kTileRows];
   __shared__ float weight[kTileRows];
+  __shared__ float scale[kTileRows];
   const uint8_t *record = nvfp4_record(p.slots, e, IGNIS_MOE_PROJ_DOWN);
   const int tid = static_cast<int>(threadIdx.x);
   if (tid < kTileRows) {
@@ -352,8 +395,9 @@ __global__ void __launch_bounds__(kThreads) prompt_down_kernel(PromptParams p) {
   const int ty = tid / 16, tx = tid % 16;
   float y[4][4] = {};
   auto h_in = [&](int r, int k) { return p.h[static_cast<uint64_t>(first + r) * kInter + k]; };
+  stage_row_scales(scale, rows, p.scale, kInter, h_in);
   for (int k0 = 0; k0 < kInter; k0 += kStep) {
-    stage_activations(a, rows, k0, p.scale, h_in);
+    stage_activations(a, rows, k0, scale, h_in);
     if (tid < 2 * kOut) {
       const int wr = tid >> 1, blk = tid & 1;
       stage_weights<DownRecord>(w, record, n0 + wr, wr, blk, k0);
@@ -374,11 +418,11 @@ __global__ void __launch_bounds__(kThreads) prompt_down_kernel(PromptParams p) {
     }
     __syncthreads();
   }
-  const float alpha = __fmul_rn(weight_scale<DownRecord>(record), p.scale);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int r = ty + 16 * i;
     if (r >= rows) continue;
+    const float alpha = __fmul_rn(weight_scale<DownRecord>(record), scale[r]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       add_fixed(p.acc + static_cast<uint64_t>(token[r]) * kHidden + n0 + tx + 16 * j, weight[r] * (y[i][j] * alpha));
@@ -520,7 +564,9 @@ extern "C" int32_t ignis_moe_nvfp4_quantize(const void *x, uint32_t rows, uint32
   if (rows == 0 || width == 0 || width % 16 != 0) {
     return fail(std::string(op) + ": rows must be at least 1 and width a positive multiple of 16");
   }
-  if (!(scale > 0.0f) || !std::isfinite(scale)) return fail(std::string(op) + ": scale must be finite and positive");
+  if (scale != 0.0f && (!(scale > 0.0f) || !std::isfinite(scale))) {
+    return fail(std::string(op) + ": scale must be finite and positive, or 0 for each row's own");
+  }
   if ((reinterpret_cast<uintptr_t>(codes) & 3) != 0) return fail(std::string(op) + ": codes must be 4-byte aligned");
   const uint64_t blocks = static_cast<uint64_t>(rows) * (width / 16);
   if (blocks > 0xFFFFFFFFull) return fail(std::string(op) + ": too many blocks");
@@ -561,7 +607,8 @@ extern "C" int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t token
   if (nvfp4::check_nvfp4_args(op, x, ids, weights, slots, acc, tokens, workspace->prefill_tokens, "prefill_tokens") != 0) {
     return -1;
   }
-  if (nvfp4::check_nvfp4_scales(op, scales) != 0) return -1;
+  // GitHub #939: NULL, each row by its own scale.
+  if (scales != nullptr && nvfp4::check_nvfp4_scales(op, scales) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const nvfp4::WorkspaceLayout l = nvfp4::workspace_layout(workspace->decode_tokens, workspace->prefill_tokens);
   char *ws = static_cast<char *>(workspace->base);
@@ -590,10 +637,10 @@ extern "C" int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t token
   nvfp4::group_scatter_kernel<<<spread, nvfp4::kThreads, 0, s>>>(ids, assignments, cursor, const_cast<int32_t *>(p.sorted));
   if (check_launch((std::string(op) + " (grouping)").c_str()) != 0) return -1;
   const uint32_t items = nvfp4::max_items(tokens);
-  p.scale = scales->gate_up;
+  p.scale = scales != nullptr ? scales->gate_up : 0.0f;
   nvfp4::prompt_gate_up_kernel<<<dim3(nvfp4::kInter / nvfp4::kOut, items), nvfp4::kThreads, 0, s>>>(p);
   if (check_launch((std::string(op) + " (gate/up)").c_str()) != 0) return -1;
-  p.scale = scales->down;
+  p.scale = scales != nullptr ? scales->down : 0.0f;
   nvfp4::prompt_down_kernel<<<dim3(nvfp4::kHidden / nvfp4::kOut, items), nvfp4::kThreads, 0, s>>>(p);
   return check_launch((std::string(op) + " (down)").c_str());
 }

@@ -259,6 +259,17 @@ fn quantize_block(v: &[f32], s: f32) -> ([u8; 16], u8) {
     (codes, b)
 }
 
+/// GitHub #939: a row's own activation scale (ignis_moe.h): its largest |v| over E2M1's 6 times
+/// E4M3's 448, one division; 1 where that is not a positive finite float.
+fn row_scale(v: &[f32]) -> f32 {
+    let g = v.iter().fold(0.0f32, |m, x| m.max(x.abs())) / 2688.0;
+    if g > 0.0 && g <= f32::MAX {
+        g
+    } else {
+        1.0
+    }
+}
+
 /// A row quantized by `s` and read back: each element e2m1 x b, without `s`.
 fn quantized_row(v: &[f32], s: f32, stats: &mut Stats) -> Vec<f32> {
     v.chunks(16)
@@ -323,17 +334,21 @@ fn warp_dot(a: &[f32], w: &[f32]) -> f32 {
     lanes[0]
 }
 
-/// Prompt rows, gate/up: each assignment's h, x quantized by `s_gu`.
-fn prompt_h(x: &[u16], routing: &Routing, experts: &[Expert], s_gu: f32, stats: &mut Stats) -> Vec<f32> {
-    let xq: Vec<Vec<f32>> = x
+/// Prompt rows, gate/up: each assignment's h, x quantized by `s_gu` (`None`: each token's own scale).
+fn prompt_h(x: &[u16], routing: &Routing, experts: &[Expert], s_gu: Option<f32>, stats: &mut Stats) -> Vec<f32> {
+    let (xq, xs): (Vec<Vec<f32>>, Vec<f32>) = x
         .chunks(HIDDEN)
-        .map(|row| quantized_row(&row.iter().map(|&b| bf16_value(b)).collect::<Vec<_>>(), s_gu, stats))
-        .collect();
+        .map(|row| {
+            let v: Vec<f32> = row.iter().map(|&b| bf16_value(b)).collect();
+            let s = s_gu.unwrap_or_else(|| row_scale(&v));
+            (quantized_row(&v, s, stats), s)
+        })
+        .unzip();
     let mut h = vec![0.0f32; routing.ids.len() * INTER];
     for e in experts {
         let w = dense(&e.words[0]);
-        let alpha = e.words[0].scale * s_gu;
         for (a, _) in routing.ids.iter().enumerate().filter(|&(_, &id)| id as usize == e.id) {
+            let alpha = e.words[0].scale * xs[a / TOP_K];
             let xa = &xq[a / TOP_K];
             for j in 0..INTER {
                 let g = dot(xa, &w[j * HIDDEN..(j + 1) * HIDDEN]);
@@ -345,14 +360,17 @@ fn prompt_h(x: &[u16], routing: &Routing, experts: &[Expert], s_gu: f32, stats: 
     h
 }
 
-/// Prompt rows, down: the accumulator, each assignment's h quantized by `s_d`.
-fn prompt_down(h: &[f32], routing: &Routing, experts: &[Expert], s_d: f32, tokens: usize, stats: &mut Stats) -> Vec<i64> {
+/// Prompt rows, down: the accumulator, each assignment's h quantized by `s_d` (`None`: each row's
+/// own scale).
+fn prompt_down(h: &[f32], routing: &Routing, experts: &[Expert], s_d: Option<f32>, tokens: usize, stats: &mut Stats) -> Vec<i64> {
     let mut acc = vec![0i64; tokens * HIDDEN];
     for e in experts {
         let w = dense(&e.words[1]);
-        let alpha = e.words[1].scale * s_d;
         for (a, _) in routing.ids.iter().enumerate().filter(|&(_, &id)| id as usize == e.id) {
-            let hq = quantized_row(&h[a * INTER..(a + 1) * INTER], s_d, stats);
+            let row = &h[a * INTER..(a + 1) * INTER];
+            let s = s_d.unwrap_or_else(|| row_scale(row));
+            let alpha = e.words[1].scale * s;
+            let hq = quantized_row(row, s, stats);
             for n in 0..HIDDEN {
                 let y = dot(&hq, &w[n * INTER..(n + 1) * INTER]);
                 acc[(a / TOP_K) * HIDDEN + n] += to_fixed(routing.weights[a] * (y * alpha));
@@ -402,6 +420,11 @@ fn compare(got: &[i64], want: &[i64]) -> (f64, f64) {
         top = top.max(w.abs());
     }
     ((num / den).sqrt(), worst / top)
+}
+
+/// GitHub #939: the worst relative L2 of the tokens' accumulator rows, each against its own row.
+fn worst_row(got: &[i64], want: &[i64]) -> f64 {
+    got.chunks(HIDDEN).zip(want.chunks(HIDDEN)).map(|(g, w)| compare(g, w).0).fold(0.0, f64::max)
 }
 
 fn workspace(dev: &mut CudaDevice, decode_tokens: u32, prefill_tokens: u32, route: u32) -> (DeviceBuffer, MoeWorkspace) {
@@ -478,9 +501,9 @@ fn nvfp4_prompt_rows_w4a4_are_the_host_reference_of_the_decoded_records() {
     let amax = x.iter().fold(0.0f32, |m, &b| m.max(bf16_value(b).abs()));
     let s_gu = amax / 2688.0;
     let mut stats = Stats::default();
-    let h = prompt_h(&x, &routing, &experts, s_gu, &mut stats);
+    let h = prompt_h(&x, &routing, &experts, Some(s_gu), &mut stats);
     let s_d = h.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 2688.0;
-    let want = prompt_down(&h, &routing, &experts, s_d, tokens, &mut stats);
+    let want = prompt_down(&h, &routing, &experts, Some(s_d), tokens, &mut stats);
     assert!(
         stats.clipped == 0 && stats.nonzero * 2 > stats.codes,
         "the quantized activations are not degenerate: {} of {} codes nonzero, {} of {} blocks clipped",
@@ -504,7 +527,7 @@ fn nvfp4_prompt_rows_w4a4_are_the_host_reference_of_the_decoded_records() {
             ptr(&d_ids) as *const i32,
             ptr(&d_w) as *const f32,
             ptr(&table.slots) as *const MoeSlot,
-            &scales,
+            Some(&scales),
             &ws,
             ptr(acc) as *mut i64,
             std::ptr::null_mut(),
@@ -530,6 +553,158 @@ fn nvfp4_prompt_rows_w4a4_are_the_host_reference_of_the_decoded_records() {
         return;
     }
     assert_eq!(i64s(&download(&mut dev, &again)), got, "a rerun is bit-equal");
+}
+
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn nvfp4_activation_quantizer_by_each_rows_own_scale_is_the_headers_definition_bit_for_bit() {
+    let Some(mut dev) = device() else { return };
+    // GitHub #939, a scale of 0: each row by its own. Rows three orders of magnitude apart, a zero
+    // row (g = 1, every code 0), a row of BF16 subnormals (a subnormal g), one whose spikes leave its
+    // other blocks small, and a sign mix with negative zeros.
+    let (rows, width) = (6usize, HIDDEN);
+    let x: Vec<u16> = (0..rows * width)
+        .map(|i| {
+            let (row, col) = (i / width, i % width);
+            let u = uniform(6, i as u64);
+            let v = match row {
+                0 => u,
+                1 => 0.0,
+                2 => u * 1e3,
+                3 => u * 3e-39,
+                4 => if col % 37 == 0 { 500.0 * u.signum() } else { u * 1e-2 },
+                _ => if col % 3 == 0 { -0.0 } else { u * 3e-3 },
+            };
+            nvfp4::bf16_bits(v)
+        })
+        .collect();
+    let d_x = upload(&mut dev, &bytes_of(&x, |v: u16| v.to_le_bytes().to_vec()));
+    let codes = upload(&mut dev, &vec![0u8; rows * width / 2]);
+    let scales = upload(&mut dev, &vec![0u8; rows * width / 16]);
+    let call = unsafe { moe::nvfp4_quantize(ptr(&d_x), rows as u32, width as u32, 0.0, ptr(&codes) as *mut u8, ptr(&scales) as *mut u8, std::ptr::null_mut()) };
+    if !ran(call, "ignis_moe_nvfp4_quantize (each row's own scale)") {
+        return;
+    }
+    let (got_codes, got_scales) = (download(&mut dev, &codes), download(&mut dev, &scales));
+    let blocks = width / 16;
+    for row in 0..rows {
+        let v: Vec<f32> = x[row * width..(row + 1) * width].iter().map(|&b| bf16_value(b)).collect();
+        let s = row_scale(&v);
+        for block in row * blocks..(row + 1) * blocks {
+            let (want_codes, want_scale) = quantize_block(&v[(block - row * blocks) * 16..][..16], s);
+            assert_eq!(got_scales[block], want_scale, "row {row} block {block}: the block scale");
+            for (i, &want) in want_codes.iter().enumerate() {
+                let byte = got_codes[block * 8 + i / 2];
+                let got = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+                assert_eq!(E2M1[usize::from(got)], E2M1[usize::from(want)], "row {row} block {block} element {i}: code {got:#x}, want {want:#x}");
+            }
+        }
+        // By its own scale a row's largest block takes E4M3's largest scale, whatever its magnitude:
+        // what no one static scale gives rows a thousand times apart. The zero row's are all 0.
+        let row_scales = &got_scales[row * blocks..(row + 1) * blocks];
+        if row == 1 {
+            assert!(row_scales.iter().all(|&b| b == 0), "the zero row's block scales are 0");
+        } else if row != 3 {
+            assert_eq!(row_scales.iter().max(), Some(&0x7E), "row {row}: its largest block at 448");
+        }
+    }
+}
+
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn nvfp4_prompt_rows_by_each_rows_own_scale_are_the_host_reference_and_a_rows_bits_do_not_depend_on_its_call() {
+    let Some(mut dev) = device() else { return };
+    let experts = pool(32);
+    let table = slot_table(&mut dev, &experts);
+    let (_ws_buf, ws) = workspace(&mut dev, 8, 128, moe::DECODE_SELECTED);
+    // GitHub #939: tokens about 4,000 times apart (0.01 x 4^(t mod 7)), each quantized by its own
+    // scale, and each assignment's h by its own.
+    let tokens = 128usize;
+    let x: Vec<u16> = (0..tokens * HIDDEN)
+        .map(|i| nvfp4::bf16_bits(uniform(31, i as u64) * 0.01 * 4f32.powi((i / HIDDEN % 7) as i32)))
+        .collect();
+    let routes = routing(&experts, tokens, 3);
+    let loud = routing(&experts, 60, 5);
+    let run = |dev: &mut CudaDevice, x: &[u16], r: &Routing| -> Option<Vec<i64>> {
+        let n = r.ids.len() / TOP_K;
+        let d_x = upload(dev, &bytes_of(x, |v: u16| v.to_le_bytes().to_vec()));
+        let d_ids = upload(dev, &bytes_of(&r.ids, |v: i32| v.to_le_bytes().to_vec()));
+        let d_w = upload(dev, &bytes_of(&r.weights, |v: f32| v.to_le_bytes().to_vec()));
+        let acc = upload(dev, &vec![0u8; n * HIDDEN * 8]);
+        let call = unsafe {
+            moe::nvfp4_experts_prefill(
+                ptr(&d_x),
+                n as u32,
+                ptr(&d_ids) as *const i32,
+                ptr(&d_w) as *const f32,
+                ptr(&table.slots) as *const MoeSlot,
+                None,
+                &ws,
+                ptr(&acc) as *mut i64,
+                std::ptr::null_mut(),
+            )
+        };
+        ran(call, "ignis_moe_nvfp4_experts_prefill (each row's own scale)").then(|| i64s(&download(dev, &acc)))
+    };
+    let Some(got) = run(&mut dev, &x, &routes) else { return };
+
+    let mut stats = Stats::default();
+    let h = prompt_h(&x, &routes, &experts, None, &mut stats);
+    let want = prompt_down(&h, &routes, &experts, None, tokens, &mut stats);
+    // A row's largest block may ask for 448 and an ulp: no other block clips.
+    assert!(
+        stats.clipped <= tokens * (1 + TOP_K) && stats.nonzero * 2 > stats.codes,
+        "by each row's own scale the quantized activations are not degenerate: {} of {} codes nonzero, {} of {} blocks clipped",
+        stats.nonzero,
+        stats.codes,
+        stats.clipped,
+        stats.blocks
+    );
+    // Each token against its own row's norm too: the small tokens' outputs are millions of times
+    // the large ones' smaller, and a sum over every token would not see them.
+    let (rel, worst) = compare(&got, &want);
+    let row = worst_row(&got, &want);
+    assert!(
+        rel <= 2e-3 && worst <= 1e-2 && row <= 1e-2,
+        "each row's own scale against the host reference: relative L2 {rel:.3e}, largest difference {worst:.3e} of the largest output, the worst token's relative L2 {row:.3e}"
+    );
+    // The comparison tells the two arithmetics apart: by static scales, a calibration's (the
+    // largest |x| and |h| at E4M3's largest), the small tokens' h quantize to nothing.
+    let s_gu = x.iter().fold(0.0f32, |m, &b| m.max(bf16_value(b).abs())) / 2688.0;
+    let h_static = prompt_h(&x, &routes, &experts, Some(s_gu), &mut Stats::default());
+    let s_d = h_static.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 2688.0;
+    let static_want = prompt_down(&h_static, &routes, &experts, Some(s_d), tokens, &mut Stats::default());
+    let apart = worst_row(&got, &static_want);
+    assert!(apart > 0.5, "the static scales' reference is within {apart:.3e} of the kernel on every token: the comparison proves nothing");
+
+    // The reuse property: 40 of these tokens again, in another order, two in every five rows of a
+    // call whose other 60 tokens are as large as the largest and share their experts (every token's
+    // first expert is the pool's first), so their tiles, items and call differ: each token keeps its
+    // accumulator row bit for bit.
+    let again: Vec<usize> = (0..40).map(|i| (i * 53 + 7) % tokens).collect();
+    let (mut x2, mut ids2, mut w2, mut at) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for t in 0..again.len() + loud.ids.len() / TOP_K {
+        if t % 5 < 2 && at.len() < again.len() {
+            let from = again[at.len()];
+            at.push((t, from));
+            x2.extend_from_slice(&x[from * HIDDEN..(from + 1) * HIDDEN]);
+            ids2.extend_from_slice(&routes.ids[from * TOP_K..(from + 1) * TOP_K]);
+            w2.extend_from_slice(&routes.weights[from * TOP_K..(from + 1) * TOP_K]);
+        } else {
+            let l = t - at.len();
+            x2.extend((0..HIDDEN).map(|k| nvfp4::bf16_bits(uniform(41, (l * HIDDEN + k) as u64) * 40.0)));
+            ids2.extend_from_slice(&loud.ids[l * TOP_K..(l + 1) * TOP_K]);
+            w2.extend_from_slice(&loud.weights[l * TOP_K..(l + 1) * TOP_K]);
+        }
+    }
+    assert_eq!(at.len(), again.len(), "every reused token has its row");
+    let Some(got2) = run(&mut dev, &x2, &Routing { ids: ids2, weights: w2 }) else { return };
+    for &(t, from) in &at {
+        assert!(
+            got2[t * HIDDEN..(t + 1) * HIDDEN] == got[from * HIDDEN..(from + 1) * HIDDEN],
+            "token {from}, row {t} of the second call: its accumulator row moved with the rows beside it"
+        );
+    }
 }
 
 #[test]
@@ -675,14 +850,14 @@ fn nvfp4_and_trellis_experts_share_one_workspace() {
     let (d, p, td) = (decode_rows as u32, prompt_rows as u32, 4u32);
     let Some(trellis_decode) = step(&mut dev, "trellis decode", unsafe { moe::experts_decode(xp, td, ids, w, tr, &ws, a, null) }) else { return };
     let Some(trellis_prompt) = step(&mut dev, "trellis prefill", unsafe { moe::experts_prefill(xp, p, ids, w, tr, &ws, a, null) }) else { return };
-    let Some(nvfp4_prompt) = step(&mut dev, "NVFP4 prefill", unsafe { moe::nvfp4_experts_prefill(xp, p, ids, w, nv, &scales, &ws, a, null) }) else { return };
+    let Some(nvfp4_prompt) = step(&mut dev, "NVFP4 prefill", unsafe { moe::nvfp4_experts_prefill(xp, p, ids, w, nv, Some(&scales), &ws, a, null) }) else { return };
     let Some(nvfp4_decode) = step(&mut dev, "NVFP4 decode", unsafe { moe::nvfp4_experts_decode(xp, d, ids, w, nv, &ws, a, null) }) else { return };
     assert!(nvfp4_decode.iter().any(|&v| v != 0) && trellis_decode.iter().any(|&v| v != 0), "both formats produce outputs");
     let Some(again) = step(&mut dev, "trellis decode after NVFP4", unsafe { moe::experts_decode(xp, td, ids, w, tr, &ws, a, null) }) else { return };
     assert_eq!(again, trellis_decode, "the trellis decode route after NVFP4 calls is bit-equal to its first");
     let Some(again) = step(&mut dev, "trellis prefill after NVFP4", unsafe { moe::experts_prefill(xp, p, ids, w, tr, &ws, a, null) }) else { return };
     assert_eq!(again, trellis_prompt, "the trellis prompt route after NVFP4 calls is bit-equal to its first");
-    let Some(again) = step(&mut dev, "NVFP4 prefill after trellis", unsafe { moe::nvfp4_experts_prefill(xp, p, ids, w, nv, &scales, &ws, a, null) }) else { return };
+    let Some(again) = step(&mut dev, "NVFP4 prefill after trellis", unsafe { moe::nvfp4_experts_prefill(xp, p, ids, w, nv, Some(&scales), &ws, a, null) }) else { return };
     assert_eq!(again, nvfp4_prompt, "the NVFP4 prompt rows after trellis calls are bit-equal to their first");
     let Some(again) = step(&mut dev, "NVFP4 decode after trellis", unsafe { moe::nvfp4_experts_decode(xp, d, ids, w, nv, &ws, a, null) }) else { return };
     assert_eq!(again, nvfp4_decode, "the NVFP4 decode rows after trellis calls are bit-equal to their first");

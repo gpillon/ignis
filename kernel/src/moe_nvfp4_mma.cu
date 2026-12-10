@@ -419,6 +419,9 @@ extern "C" int32_t ignis_moe_nvfp4_experts_prefill_mma(const void *x, uint32_t t
     return -1;
   }
   if ((reinterpret_cast<uintptr_t>(x) & 15) != 0) return fail(std::string(op) + ": x must be 16-byte aligned");
+  if (scales == nullptr) {
+    return fail(std::string(op) + ": each row's own activation scale (scales NULL) runs on the reference kernels alone in this build");
+  }
   if (mma::check_nvfp4_scales(op, scales) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const mma::WorkspaceLayout l = mma::workspace_layout(workspace->decode_tokens, workspace->prefill_tokens);
