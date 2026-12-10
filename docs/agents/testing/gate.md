@@ -42,6 +42,15 @@ reference per position, and top-1, over the whole set and per domain.
   `w` lanes verifies at the load's window at that width. A window's first row
   is its opening prefill's; every other row is a round's, on the round graphs
   the load captured.
+- **The after-prompt route** (#938): what a user receives after a long
+  prompt. Each window's first half, its first `valid / 2` tokens rounded
+  down, is read as one prompt by prefill, a chunk at a time as the prompt
+  route reads it; the second half is then written through plain decode
+  rounds, teacher-forced, several lanes at once. It scores the rows of the
+  second half's tokens alone, the prompt's last row (the one the first
+  written token is drawn from) included, so its rounds read a KV the prompt
+  route wrote. Beside it the prompt route still sees damage to the prompt's
+  own positions that the written tokens may hide.
 
 **When each is required.** A change to a prefill route's numerics runs the
 prompt route. A change to a decode or verify round's numerics (a kernel those
@@ -57,13 +66,16 @@ from one runner, on the sets its conversion recorded beside the artifact
 (`references/test2048`, `references/long8192`), with the card to itself:
 
 ```bash
-# --route prompt | decode | verify; --kv hq-e8-2b | bf16; --lanes N;
+# --route prompt | decode | verify | after-prompt; --kv hq-e8-2b | bf16; --lanes N;
 # verify: --drafts 7 --rows 0, the load's window at each width
 cargo run -p ignis-server --features cuda --example qwen4_kld -- --route verify --kv bf16 --lanes 4
 ```
 
 It prints `RESULT` lines per set and domain (positions, KLD, top-1, the
 conversion's own figure), a pooled line per set and one over every position.
+The conversion's figure is the whole windows', so on the after-prompt route,
+which scores half of each window, only its KLD and top-1 compare, with the
+same route's on another build.
 The writing route's CI case is the small model of
 `crates/bench/tests/bench_cpu/flash_next_scorers.rs`, walked through mock rounds at one
 lane and at three, as the prompt route's is through a mock prefill.

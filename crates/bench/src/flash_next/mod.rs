@@ -25,7 +25,11 @@
 //! #872 adds the **writing route**, [`run_set_writing`] through the seam
 //! [`WritingRounds`]: the same windows walked teacher-forced through the
 //! engine's decode or verify rounds, several lanes at once, scored the same
-//! way, so a change to those rounds is held by the KLD too.
+//! way, so a change to those rounds is held by the KLD too. GitHub #938 adds
+//! the **after-prompt route**, [`run_set_after_prompt`] through the same
+//! seam: each window's first half read as one prompt by prefill, its second
+//! half written through the rounds, the tokens a user receives after a long
+//! prompt scored alone.
 
 pub mod g1;
 pub mod kld;
@@ -165,11 +169,12 @@ pub trait WritingRounds {
     fn window(&self, width: usize) -> usize;
 
     /// Opens a walk of `openings.len()` lanes, ending any before it: lane
-    /// `i`'s first token `openings[i].0` read on a fresh sequence, the text's
-    /// next token `openings[i].1` its pending one, and the first token's
-    /// logits row into `rows` (`[lanes][vocab]`): the one row of a walk no
-    /// round produces.
-    fn open(&mut self, openings: &[(u32, u32)], rows: &mut [u16]) -> Result<(), String>;
+    /// `i`'s text so far `openings[i].0` read on a fresh sequence by prefill
+    /// as the prompt route reads a span (a chunk of the load at a time), the
+    /// text's next token `openings[i].1` its pending one, and the logits row
+    /// of the text's last token into `rows` (`[lanes][vocab]`): the one row
+    /// of a walk no round produces.
+    fn open(&mut self, openings: &[(&[u32], u32)], rows: &mut [u16]) -> Result<(), String>;
 
     /// One round over the walk's lanes `steps` names, ascending: a lane
     /// consumes its pending token, which must be its step's `anchor`, and the
@@ -204,6 +209,35 @@ const WRITING_SCORE_ROWS: usize = 32;
 /// A window's first row is its opening's, the one read before any round. A
 /// lane whose text ends leaves the walk; the rest go on at their own width.
 pub fn run_set_writing(engine: &mut dyn WritingRounds, set: &ReferenceSet) -> Result<KldReport, String> {
+    run_walks(engine, set, |_| 1)
+}
+
+/// GitHub #938: where the after-prompt route cuts a window of `valid` tokens
+/// (at least 2): its prompt is the first `valid / 2`, rounded down, so an odd
+/// window writes one token more than it reads; a window of 2,048 reads
+/// 1,024, one of 8,192 reads 4,096, two chunks of the load's 2,048.
+pub fn after_prompt_split(valid: usize) -> usize {
+    valid / 2
+}
+
+/// GitHub #938: [`run_set_writing`] after a prompt, what a user receives
+/// after a long prompt. Each window's first [`after_prompt_split`] tokens
+/// open its lane as one prompt, read by prefill a chunk of the load at a
+/// time ([`WritingRounds::open`]); the rest of the window is written through
+/// the rounds, teacher-forced. Its positions are the rows of the second
+/// half's tokens, `valid - after_prompt_split(valid)` a window: the prompt's
+/// last row, the one the first written token is drawn from (it counts: the
+/// user's first token comes from it), then every round's row up to the last
+/// position with a next token. Each is scored as the prompt route's rows
+/// are, against the BF16 reference at its position; the first half's
+/// positions are not scored.
+pub fn run_set_after_prompt(engine: &mut dyn WritingRounds, set: &ReferenceSet) -> Result<KldReport, String> {
+    run_walks(engine, set, after_prompt_split)
+}
+
+/// The windows with a next token walked [`WritingRounds::lanes`] at a time,
+/// each lane opened on its window's first `prompt(valid)` tokens.
+fn run_walks(engine: &mut dyn WritingRounds, set: &ReferenceSet, prompt: fn(usize) -> usize) -> Result<KldReport, String> {
     let (vocab, lanes) = (engine.vocab(), engine.lanes());
     if vocab == 0 || lanes == 0 {
         return Err(format!("the engine reports {vocab} vocabulary columns and {lanes} lanes"));
@@ -211,7 +245,7 @@ pub fn run_set_writing(engine: &mut dyn WritingRounds, set: &ReferenceSet) -> Re
     let mut tally = KldTally::default();
     let windows: Vec<&Window> = set.windows.iter().filter(|w| w.valid >= 2).collect();
     for group in windows.chunks(lanes) {
-        walk(engine, set, group, &mut tally).map_err(|e| {
+        walk(engine, set, group, prompt, &mut tally).map_err(|e| {
             let indices: Vec<String> = group.iter().map(|w| w.index.to_string()).collect();
             format!("{}: windows {}: {e}", set.dir.display(), indices.join(", "))
         })?;
@@ -225,14 +259,25 @@ struct LaneRows {
     rows: Vec<u16>,
 }
 
-/// Walks `group`, one window a lane, scoring its rows into `tally`.
-fn walk(engine: &mut dyn WritingRounds, set: &ReferenceSet, group: &[&Window], tally: &mut KldTally) -> Result<(), String> {
+/// Walks `group`, one window a lane opened on its first `prompt(valid)`
+/// tokens, scoring its rows from the opening's last into `tally`.
+fn walk(
+    engine: &mut dyn WritingRounds,
+    set: &ReferenceSet,
+    group: &[&Window],
+    prompt: fn(usize) -> usize,
+    tally: &mut KldTally,
+) -> Result<(), String> {
     let vocab = engine.vocab();
     // Each lane's text: its window's tokens up to the next token of its last
     // scored position, `valid - 2`.
     let texts: Vec<&[u32]> = group.iter().map(|w| &set.tokens(w)[..w.valid]).collect();
+    let prompts: Vec<usize> = group.iter().map(|w| prompt(w.valid)).collect();
+    if let Some((lane, &cut)) = prompts.iter().enumerate().find(|&(lane, &cut)| cut == 0 || cut >= texts[lane].len()) {
+        return Err(format!("lane {lane}: a prompt of {cut} tokens in a text of {}", texts[lane].len()));
+    }
     let none = BTreeMap::new();
-    let mut held: Vec<LaneRows> = texts.iter().map(|_| LaneRows { first: 0, rows: Vec::new() }).collect();
+    let mut held: Vec<LaneRows> = prompts.iter().map(|&cut| LaneRows { first: cut - 1, rows: Vec::new() }).collect();
     let flush = |lane: usize, held: &mut LaneRows, tally: &mut KldTally| -> Result<(), String> {
         let window = group[lane];
         let outcomes = score_chunk(set, window.first_position + held.first, held.first, &held.rows, vocab, &none, None)?;
@@ -244,13 +289,13 @@ fn walk(engine: &mut dyn WritingRounds, set: &ReferenceSet, group: &[&Window], t
         Ok(())
     };
     let mut opening = vec![0u16; texts.len() * vocab];
-    let openings: Vec<(u32, u32)> = texts.iter().map(|t| (t[0], t[1])).collect();
+    let openings: Vec<(&[u32], u32)> = texts.iter().zip(&prompts).map(|(t, &cut)| (&t[..cut], t[cut])).collect();
     engine.open(&openings, &mut opening)?;
     for (lane, row) in opening.chunks_exact(vocab).enumerate() {
         held[lane].rows.extend_from_slice(row);
     }
     // The position each lane's next round reads first: its anchor's.
-    let mut next = vec![1usize; texts.len()];
+    let mut next = prompts;
     // One buffer for every round's rows (up to tens of MB a round, every
     // column written by the round).
     let mut rows: Vec<u16> = Vec::new();
@@ -283,7 +328,7 @@ fn walk(engine: &mut dyn WritingRounds, set: &ReferenceSet, group: &[&Window], t
     for (lane, held) in held.iter_mut().enumerate() {
         flush(lane, held, tally)?;
         if held.first != texts[lane].len() - 1 {
-            return Err(format!("lane {lane} scored {} positions of {}", held.first, texts[lane].len() - 1));
+            return Err(format!("lane {lane} scored up to position {} of {}", held.first, texts[lane].len() - 1));
         }
     }
     Ok(())

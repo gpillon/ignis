@@ -7,7 +7,9 @@
 //! - lanes forced along their own greedy text, through plain rounds of two
 //!   lanes, read the logits their unforced rounds read, bit for bit, in BF16
 //!   KV and in hq-e8-2b, and the walk's opening prefill, its draw pinned,
-//!   reads the prompt's last row as the prompt route reads it;
+//!   reads the prompt's last row as the prompt route reads it, a prompt
+//!   longer than the load's 2,048-token prefill chunk read a chunk at a time
+//!   as the prompt route cuts it (GitHub #938);
 //! - lanes forced through verify rounds on a verify-only load, the text's
 //!   next tokens as their drafts, commit the text every round (the walk
 //!   fails where a round committed anything else) and read a finite row at
@@ -48,9 +50,10 @@ fn engine(kv_format: KvFormat, speculation: Option<FlashNextSpeculation>) -> Opt
     }
 }
 
-/// Two prompts of unequal length.
+/// Two prompts of unequal length, the first past the load's 2,048-token
+/// prefill chunk (GitHub #938), the second within one.
 fn prompts() -> Vec<Vec<u32>> {
-    vec![(0..48).map(|i| 1000 + 37 * i).collect(), (0..31).map(|i| 5000 + 101 * i).collect()]
+    vec![(0..2100).map(|i| 1000 + 37 * i).collect(), (0..31).map(|i| 5000 + 101 * i).collect()]
 }
 
 /// Each lane's greedy text from its prompt, and the logits row each round

@@ -3,7 +3,7 @@
 //! route of one load:
 //!
 //! ```text
-//! qwen4_kld --route prompt|decode|verify [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
+//! qwen4_kld --route prompt|decode|verify|after-prompt [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
 //!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH]
 //!           [--prefill-dense-activations bf16|fp8] [--dense-six-bit]
 //! ```
@@ -18,6 +18,18 @@
 //!   round of `w` lanes verifies the text's next `min(window(w), left)`
 //!   tokens as its drafts, so every column up to them is a position of the
 //!   text.
+//! - `after-prompt` (GitHub #938): what a user receives after a long prompt.
+//!   Each window's first half, its first `valid / 2` tokens rounded down
+//!   (`ignis_bench::flash_next::after_prompt_split`), is read as one prompt
+//!   by prefill, a chunk of the load's 2,048 tokens at a time as the prompt
+//!   route reads it, its draw pinned to the text's next token; the second
+//!   half is then walked teacher-forced through plain rounds, on a load
+//!   without speculation, `--lanes` windows at once, as `decode` walks it.
+//!   Its positions are the rows of the second half's tokens,
+//!   `valid - valid / 2` a window, about half of `prompt`'s: the prompt's
+//!   last row, the one the first written token is drawn from, counts, since
+//!   the user's first token comes from it; the first half's do not. The
+//!   KV the rounds read is the one the prompt route wrote, at its precision.
 //! - `--dense-six-bit` (GitHub #881): the load's dense matrices in six bits.
 //!
 //! Each walk's first row is its opening prefill's; every other row of the
@@ -28,7 +40,10 @@
 //! #796's limit, which `judge.py`-style comparisons of two builds read), a
 //! pooled line per set and one over every position. Judges nothing: the
 //! quality rule compares two builds' lines (1.05x KLD over the whole set,
-//! top-1 within 0.5 points, each domain reported).
+//! top-1 within 0.5 points, each domain reported), each route's to the same
+//! route's. The conversion's figure, the limit and `pass` are the whole
+//! windows' on every route, so on `after-prompt`'s half windows they are not
+//! its own: compare its `kld` and `top1` with another build's.
 //!
 //! `--prefill-dense-activations fp8` (GitHub #880) loads the engine with
 //! the prompt chunks' dense FP8 matrices on FP8 activations
@@ -46,7 +61,9 @@ use std::time::Instant;
 use ignis_artifact::packer::sidecar_path;
 use ignis_bench::flash_next::kld::{self, KldReport};
 use ignis_bench::flash_next::references::{ConverterRecord, ReferenceSet};
-use ignis_bench::flash_next::{g1, run_set, run_set_writing, RowSink, SpanLogits, WritingRounds, WritingStep};
+use ignis_bench::flash_next::{
+    g1, run_set, run_set_after_prompt, run_set_writing, RowSink, SpanLogits, WritingRounds, WritingStep,
+};
 use ignis_bench::oracle::Fixture;
 use ignis_core::flash_next::writing::{ForcedStep, ForcedWalk};
 use ignis_core::flash_next::{artifact_in, qwen4_dir, EngineOptions, FlashNextEngine};
@@ -63,6 +80,8 @@ enum Route {
     Prompt,
     Decode,
     Verify,
+    /// GitHub #938.
+    AfterPrompt,
 }
 
 struct Args {
@@ -102,7 +121,8 @@ fn parse() -> Result<Args, String> {
                     "prompt" => Route::Prompt,
                     "decode" => Route::Decode,
                     "verify" => Route::Verify,
-                    other => return Err(format!("--route {other}: prompt, decode or verify")),
+                    "after-prompt" => Route::AfterPrompt,
+                    other => return Err(format!("--route {other}: prompt, decode, verify or after-prompt")),
                 })
             }
             "--kv" => args.kv = KvFormat::parse(&value()?)?,
@@ -121,7 +141,7 @@ fn parse() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    args.route = route.ok_or("--route is required: prompt, decode or verify")?;
+    args.route = route.ok_or("--route is required: prompt, decode, verify or after-prompt")?;
     if args.lanes == 0 {
         return Err("--lanes 0".into());
     }
@@ -160,11 +180,10 @@ impl WritingRounds for Writing<'_> {
         self.engine.forced_window(width)
     }
 
-    fn open(&mut self, openings: &[(u32, u32)], rows: &mut [u16]) -> Result<(), String> {
+    fn open(&mut self, openings: &[(&[u32], u32)], rows: &mut [u16]) -> Result<(), String> {
         // The walk before frees its lanes first.
         self.walk = None;
-        let openings: Vec<(&[u32], u32)> = openings.iter().map(|(first, next)| (std::slice::from_ref(first), *next)).collect();
-        self.walk = Some(self.engine.forced_walk(&openings, rows)?);
+        self.walk = Some(self.engine.forced_walk(openings, rows)?);
         Ok(())
     }
 
@@ -282,6 +301,7 @@ fn main() {
         let started = Instant::now();
         let report = match args.route {
             Route::Prompt => run_set(&mut Prompt(&mut engine), &reference, None).map(|run| run.kld),
+            Route::AfterPrompt => run_set_after_prompt(&mut Writing { engine: &engine, walk: None }, &reference),
             _ => run_set_writing(&mut Writing { engine: &engine, walk: None }, &reference),
         }
         .unwrap_or_else(|e| panic!("{e}"));
