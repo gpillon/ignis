@@ -229,7 +229,8 @@
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
 //!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
 //!             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
-//!             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]`
+//!             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>] [--read-tokens 16384,65536]
+//!             [--solo-widths 2048,4096,8192]`
 //!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
 //!       `make bench-qwen4-compare`): each build started `--starts` times for
 //!       each way of drafting, in mirrored order, one table of which writes
@@ -254,6 +255,14 @@
 //!       the host RAM it pinned off its host plan line (GitHub #863). A
 //!       short request sent while a lane reads a prompt of `--longest-tokens`
 //!       is timed too, its first token and its longest wait (GitHub #832).
+//!       GitHub #929: `--16gb` runs a 16 GB card's plan, the RTX 5060 Ti 16
+//!       GB's budget less its CUDA context plus this host's (a load that
+//!       measured another context starts again on it, once), on the
+//!       `rtx-16gb` profile at 262,144 tokens and 4 lanes; the start under the
+//!       profiler reads each of `--read-tokens` (16,384 and 65,536) alone,
+//!       cold, and the tables give that read stage by stage, projected onto
+//!       the RTX 5060 Ti 16 GB; `--solo-widths` starts each build at each
+//!       solo width, a build of its own.
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!   `step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]`
@@ -375,7 +384,8 @@ fn usage() -> String {
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
                             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
                             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
-                            [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]
+                            [--baseline-artifact <artifact>] [--candidate-artifact <artifact>] [--read-tokens 16384,65536]
+                            [--solo-widths 2048,4096,8192]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
@@ -1506,18 +1516,44 @@ struct Way {
 /// GitHub #886: the ways `qwen4-compare` starts its builds (`names`, in
 /// `--baseline`, `--candidate` order): each build exact, with its own words,
 /// then, unless `--exact-only`, the last of them again with the speed
-/// options on, as `<name>-speed-options`.
+/// options on, as `<name>-speed-options`. GitHub #929: with `--solo-widths`
+/// each build exact at each width, `--model-prefill-chunk-solo` after its own
+/// words, as `<name>-solo<width>`.
 fn compare_ways(names: &[&str], args: &[String]) -> Result<Vec<Way>, String> {
-    let mut ways = names
-        .iter()
-        .enumerate()
-        .map(|(build, name)| Ok(Way { name: name.to_string(), build, env: compare_build_env(args, name)?, words: compare_build_words(args, name) }))
-        .collect::<Result<Vec<Way>, String>>()?;
+    let widths: Vec<String> = match opt(args, "solo-widths") {
+        Some(raw) => raw
+            .split(',')
+            .map(|w| match w.trim() {
+                "auto" => Ok("auto".to_string()),
+                w => w.parse::<u32>().ok().filter(|&n| n > 0).map(|n| n.to_string()).ok_or_else(|| format!("--solo-widths {raw}: widths of 1 or more, or auto, `,` between")),
+            })
+            .collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let mut ways = Vec::new();
+    for (build, name) in names.iter().enumerate() {
+        let (env, words) = (compare_build_env(args, name)?, compare_build_words(args, name));
+        if widths.is_empty() {
+            ways.push(Way { name: name.to_string(), build, env, words });
+            continue;
+        }
+        for width in &widths {
+            let words = words.iter().cloned().chain(["--model-prefill-chunk-solo".to_string(), width.clone()]).collect();
+            ways.push(Way { name: format!("{name}-solo{width}"), build, env: env.clone(), words });
+        }
+    }
     if let Some(last) = ways.last().cloned().filter(|_| !args.iter().any(|a| a == "--exact-only")) {
         let words = last.words.into_iter().chain(ignis_bench::qwen4_compare::SPEED_OPTIONS_WORDS.map(String::from)).collect();
         ways.push(Way { name: format!("{}-speed-options", last.name), build: last.build, env: last.env, words });
     }
     Ok(ways)
+}
+
+/// GitHub #886: whether the last way is a build again with the speed options
+/// on; GitHub #929: not merely one way more than the builds, which a run at
+/// several solo widths has without them.
+fn compare_has_speed_options(ways: &[Way]) -> bool {
+    ways.last().is_some_and(|way| way.words.ends_with(&ignis_bench::qwen4_compare::SPEED_OPTIONS_WORDS.map(String::from)))
 }
 
 /// GitHub #850: the artifact each build loads (`names`, in `--baseline`,
@@ -1604,7 +1640,7 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
     let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
     opts.build_artifacts = ways.iter().map(|way| artifacts[way.build].display().to_string()).collect();
-    opts.speed_options = ways.len() > exes.len();
+    opts.speed_options = compare_has_speed_options(&ways);
     if args.iter().any(|a| a == "--smoke") {
         opts = opts.smallest();
     }
@@ -1627,6 +1663,11 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     opts.longest_tokens = whole("longest-tokens", opts.longest_tokens as usize)? as u32;
     opts.samples = whole("samples", opts.samples)?.max(1);
     opts.kernels = !args.iter().any(|a| a == "--no-kernels");
+    // GitHub #929: the cold prompts the start under the profiler reads alone, `0` for none.
+    if let Some(raw) = opt(args, "read-tokens") {
+        let lengths = raw.split(',').map(|n| n.trim().parse::<u32>().map_err(|_| format!("--read-tokens {raw}: whole numbers, `,` between, 0 for none")));
+        opts.read_tokens = lengths.collect::<Result<Vec<u32>, String>>()?.into_iter().filter(|&n| n > 0).collect();
+    }
     let ready = opt(args, "ready-timeout").map_or(Ok(900), |v| v.parse::<u64>().map_err(|_| format!("--ready-timeout {v}: not a number of seconds")))?;
     let users = qwen4::card_users()?;
     if !users.is_empty() {
@@ -2837,6 +2878,34 @@ mod tests {
         assert_eq!(compare_ways(&["baseline"], &argv(&["--baseline", "a.exe"])).unwrap()[1], way("baseline-speed-options", 0, &["--speed-options", "on"]));
         let exact = compare_ways(&["baseline", "candidate"], &argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--exact-only"])).unwrap();
         assert_eq!(exact.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["baseline", "candidate"]);
+    }
+
+    /// GitHub #929: `--solo-widths` starts each build at each width, a build
+    /// of its own, its width after its own words, which the server keeps over
+    /// the run's; the speed options' way is the last of them.
+    #[test]
+    fn qwen4_compare_starts_each_build_at_each_solo_width() {
+        let args = argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--candidate-arg", "--model-max-context", "--candidate-arg", "4096", "--solo-widths", "2048,8192"]);
+        let ways = compare_ways(&["baseline", "candidate"], &args).unwrap();
+        let way = |name: &str, build: usize, w: &[&str]| Way { name: name.to_string(), build, env: Vec::new(), words: w.iter().map(|w| w.to_string()).collect() };
+        let solo = "--model-prefill-chunk-solo";
+        assert_eq!(
+            ways,
+            vec![
+                way("baseline-solo2048", 0, &[solo, "2048"]),
+                way("baseline-solo8192", 0, &[solo, "8192"]),
+                way("candidate-solo2048", 1, &["--model-max-context", "4096", solo, "2048"]),
+                way("candidate-solo8192", 1, &["--model-max-context", "4096", solo, "8192"]),
+                way("candidate-solo8192-speed-options", 1, &["--model-max-context", "4096", solo, "8192", "--speed-options", "on"]),
+            ]
+        );
+        assert!(compare_has_speed_options(&ways));
+        let auto = compare_ways(&["baseline"], &argv(&["--solo-widths", "auto,4096", "--exact-only"])).unwrap();
+        assert_eq!(auto.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["baseline-soloauto", "baseline-solo4096"]);
+        assert!(!compare_has_speed_options(&auto), "more ways than builds, none of them with the speed options");
+        for refused in ["0", "wide", "2048,"] {
+            assert!(compare_ways(&["baseline"], &argv(&["--solo-widths", refused])).unwrap_err().starts_with("--solo-widths "), "{refused}");
+        }
     }
 
     /// GitHub #850: each build loads its own `--<name>-artifact`, else the

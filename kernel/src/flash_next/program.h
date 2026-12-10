@@ -72,7 +72,10 @@ bool fixed_slots_switch();
 // GitHub #931: the measurement switch IGNIS_FN_INDEXER_MMA, read at each load
 // (process_environment.h): unset or `1`, a load's prompt chunks score the QSA
 // indexer's blocks on the tensor cores (Batch::indexer_mma); `0`, on the CUDA
-// cores as before, the comparison a measurement of the route needs. Throws
+// cores as before, the comparison a measurement of the route needs. A card
+// below compute capability 12.0 scores on the CUDA cores whatever it says
+// (finish_load, the full-rate rule: kernel/src/full_rate.h), as it attends one
+// row at a time whatever IGNIS_FN_PROMPT_PAIRS says. Throws
 // std::invalid_argument, naming the variable, on any other value.
 bool indexer_mma_switch();
 
@@ -96,6 +99,14 @@ struct Nvfp4Prompt {
   bool reference = false;
 };
 Nvfp4Prompt nvfp4_prompt_switches();
+
+// GitHub #932: the measurement switch IGNIS_FN_PROMPT_PAIRS, read at each load
+// of a model that runs the Pairs form (heads.h reads_prompt_pairs): `1`, a
+// load's listed prompt calls attend their rows in pairs (Batch::prompt_pairs,
+// qsa_sparse.h PromptForm::Pairs); unset or `0`, one row at a time, the bits
+// they had before. Throws std::invalid_argument, naming the variable, on any
+// other value.
+bool prompt_pairs_switch();
 
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
@@ -189,6 +200,15 @@ struct FlashNextModel {
   // image then refuses the load; one the dense option brings keeps BF16 there).
   PromptEightBit prompt_hc = PromptEightBit::Off;
   bool prompt_hc_named = false;
+  // GitHub #932: a load's listed prompt calls attend their rows in pairs, set by finish_load from
+  // IGNIS_FN_PROMPT_PAIRS on a load that reads it (Batch::prompt_pairs).
+  bool prompt_pairs = false;
+  // GitHub #933, #926: a load's prompt chunks run the GDN prefill's prepare on the tensor cores
+  // (gdn_prefill.h Products::TensorCores) where they take ignis's own GDN prefill: set by finish_load
+  // on a card that runs their fp32 accumulator at full rate (full_rate.h), the CUDA cores' form, the
+  // 27B's, elsewhere (Batch::gdn_prefill_tensor_cores). The full-rate rule also leaves
+  // prompt_indexer_mma and prompt_pairs off on such a card.
+  bool prompt_gdn_tensor_cores = false;
   Sizes sizes;
   // GitHub #934 (ADR 0113): the solo read's loan. On a load whose residency names the solo read's
   // block, the widths its buffers are carved at -- the prefill chunk (`narrow_tokens`), and the
@@ -315,9 +335,17 @@ ignis_model_reservations reservations(const FlashNextModel &fn);
 // What a loaded model holds, read off its buffers (ignis_model_stats).
 ignis_model_reservations reserved(const ignis_model &model);
 
-// GitHub #934 (ADR 0113): the buffers that follow the chunk's width, as carve_solo carves them in
-// the residency's solo read's block, in its order.
-std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel &fn);
+// GitHub #934 (ADR 0113): a buffer carve_solo carves in the residency's solo read's block, and its
+// bytes at the width the program is carved at now (prefill_chunk_tokens).
+struct SoloBuffer {
+  std::unique_ptr<ninfer::DeviceBuffer> *buffer;
+  std::size_t bytes;
+};
+
+// The buffers that follow the chunk's width, in carve_solo's order, the one list it carves and the
+// model's destructor lets go of (views into the block, which the residency frees): those the same at
+// every width first; an MTP load's head's two among them.
+std::vector<SoloBuffer> solo_buffers(FlashNextModel &fn);
 
 // GitHub #934 (ADR 0113): the activations, the MoE block and the call scratch carved over the
 // residency's solo read's block at `width` -- the load's prefill chunk (`narrow_tokens`), or its
@@ -325,9 +353,20 @@ std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel
 // `prefill_chunk_tokens` set to it. The lanes' slots and positions and the MTP head's slot table
 // come first, the same bytes at every width, so their addresses and contents stay; the narrow
 // carve's other addresses are the load's too, which captured rounds read. The MoE workspace and its
-// accumulator are made ready on `stream`: a carve at the other width wrote over them. 0, or -1 and
-// *error when the buffers pass the block's bytes for that width.
+// accumulator are zeroed on `stream` (a carve at the other width wrote over them), the device not
+// prepared again. 0, or -1 and *error when the buffers pass the block's bytes for that width.
 int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error);
+
+// GitHub #934 (ADR 0113): the solo read's loan taken for a call that needs the program's buffers at
+// the solo width -- a span wider than the chunk, a media encode past the chunk's scratch: its lent
+// slots handed back from the expert cache (ignis_residency_take_solo) and the buffers carved over it
+// (carve_solo). 0 on a load with no loan, which takes nothing; or -1 and *error.
+int32_t take_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error);
+
+// GitHub #934: the loan given back when that call ends, however it ended, before any lane is
+// decode-ready: the buffers carved at the chunk again, at the addresses the captured rounds read, and
+// the loan lent to the expert cache again (ignis_residency_lend_solo). 0, or -1 and *error.
+int32_t return_solo_loan(ignis_model &model, cudaStream_t stream, std::string *error);
 
 // Allocates every reservation and prepares the device (the MoE ops, the FP8
 // linear). `model` carries the bound FlashNextModel. 0, or -1 and *error.

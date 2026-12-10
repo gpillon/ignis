@@ -22,26 +22,103 @@ const OTHER: &str = "other kernels";
 /// The kernels that keep and undo a verify round's state.
 const VERIFY_KERNELS: &str = "flash_next::verify::";
 
-/// The groups and what their kernels' names hold, in order: the first that
-/// matches takes the kernel.
-const GROUPS: [(&str, &[&str]); 11] = [
-    (DRAFTING, &["flash_next::mtp::", "first_drafts", "append_drafts", "dflash2"]),
-    ("verification: keeping and undoing a draft's state", &[VERIFY_KERNELS]),
-    ("sampling", &["sampling", "argmax"]),
-    ("KV cache: encoding", &["append_hq", "append_blocks", "append_tail", "slot_copy"]),
-    ("KV cache: reading", &["hq_rows"]),
-    ("hyper-connections", &["::hc_"]),
+/// The expert copies host to device (GitHub #929): kernels that read pinned
+/// host memory on the card's SMs, beside the work, never work of their own.
+const EXPERT_COPIES: &str = "expert copies";
+
+/// How a group's time on the card measured is carried to a smaller card
+/// (GitHub #929, [`Read`]): by its grid's waves over the card's SMs at its
+/// clock (`compute`), by the two cards' memory bandwidth (`memory`), as it is
+/// (`fixed`: small kernels bound by their latency), or at the smaller card's
+/// link (`copies`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class {
+    Compute,
+    Memory,
+    Fixed,
+    Copies,
+}
+
+impl Class {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compute => "compute",
+            Self::Memory => "memory",
+            Self::Fixed => "fixed",
+            Self::Copies => "copies",
+        }
+    }
+}
+
+/// The groups, each one's class and what its kernels' names hold, in order:
+/// the first that matches takes the kernel. A group whose kernels are of two
+/// classes has an entry for each, side by side. A new kernel is named here
+/// with its test (`each_familys_kernels_fall_in_its_group`), or it lands in
+/// "other kernels".
+const GROUPS: [(&str, Class, &[&str]); 19] = [
+    (DRAFTING, Class::Fixed, &["flash_next::mtp::", "first_drafts", "append_drafts", "dflash2", "draft_vocab"]),
+    ("verification: keeping and undoing a draft's state", Class::Fixed, &[VERIFY_KERNELS]),
+    ("sampling", Class::Fixed, &["sampling", "argmax"]),
+    ("KV cache: encoding", Class::Compute, &["append_hq", "append_blocks", "append_tail"]),
+    ("KV cache: reading", Class::Compute, &["hq_rows"]),
+    // GitHub #929: the hyper-connections' norms, reductions and injections read and write rows; their
+    // products are tiles.
+    ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
+    ("hyper-connections", Class::Compute, &["::hc_"]),
     // The GDN decode chain's projections and out projection (GitHub #819) are its FP8 GEMVs, the
     // convolution and the gating riding the first one's epilogue.
-    ("dense matrices in FP8", &["fp8_", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
-    ("experts: which are on the card", &["rank_lookahead", "resolve_", "copy_jobs"]),
-    ("experts", &["ignis_moe::"]),
-    ("GDN layers", &["flash_next::gdn::", "gated_delta_net", "l2norm"]),
-    ("attention", &["flash_next::qsa::", "flash_next::indexer::", "flash_next::sparse::"]),
+    ("dense matrices in FP8", Class::Compute, &["fp8_", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
+    // GitHub #929: the router, the lookahead's too (the next layer's router run ahead on this layer's
+    // input), apart from the experts. Its logits on the tensor cores (GitHub #930, a card of compute
+    // capability 12.0) are a tile product, carried by their grid's waves (the measured card's tile: a
+    // smaller card picks its own from its SM count, so their waves there are an estimate); the FP32
+    // route's logits and the selection read rows, carried by the memory's bandwidth.
+    ("router", Class::Compute, &["::router_logits_mma"]),
+    ("router", Class::Memory, &["::router_"]),
+    // GitHub #929: the step that finds which experts are on the card, the lookahead's ranking, the
+    // prefetch's and the demand's resolution, lending and hand-back, apart from the copies.
+    ("expert management: which are on the card", Class::Fixed, &["rank_lookahead", "resolve_", "hand_back", "lend_kernel"]),
+    (EXPERT_COPIES, Class::Copies, &["copy_jobs"]),
+    ("experts", Class::Compute, &["ignis_moe::"]),
+    // The review of spec #926: the prompt's GDN prefill apart from the layers' convolution, gating and
+    // norm -- the vendored route's chunked kernels, its q and k norms and the recurrence of its tail
+    // under 64 tokens, and ignis's own route (GitHub #933), with the slot copies around the vendored
+    // one -- ahead of the layers' group, whose `flash_next::gdn::` would take the copies.
+    ("GDN prefill", Class::Compute, &["gated_delta_net::chunked::", "gated_delta_net::recurrent_bf16_direct", "l2norm", "gdn_prefill", "::slot_copy"]),
+    ("GDN layers", Class::Compute, &["flash_next::gdn::", "gated_delta_net", "gdn_split_conv"]),
+    // GitHub #929: the QSA indexer apart from the sparse attend.
+    ("attention: QSA indexer", Class::Compute, &["flash_next::indexer::"]),
+    ("attention: QSA sparse attend", Class::Compute, &["flash_next::qsa::", "flash_next::sparse::"]),
+    (
+        "n-gram embedding",
+        Class::Memory,
+        &[
+            "flash_next::<unnamed>::dequant_rows",
+            "flash_next::<unnamed>::gate_rows",
+            "flash_next::<unnamed>::conv_add",
+            "flash_next::<unnamed>::embed_rows",
+            "flash_next::<unnamed>::publish_kernel",
+        ],
+    ),
+    // Kept last: no name above holds it.
+    (OTHER, Class::Fixed, &[]),
 ];
 
+/// The group of `kernel` and its class.
+fn entry_of(kernel: &str) -> (&'static str, Class) {
+    GROUPS.iter().find(|(_, _, names)| names.iter().any(|name| kernel.contains(name))).map_or((OTHER, Class::Fixed), |&(group, class, _)| (group, class))
+}
+
 fn group_of(kernel: &str) -> &'static str {
-    GROUPS.iter().find(|(_, names)| names.iter().any(|name| kernel.contains(name))).map_or(OTHER, |(group, _)| group)
+    entry_of(kernel).0
+}
+
+/// The groups by number, in the order their names are matched, each once.
+pub fn group_names() -> Vec<&'static str> {
+    let mut groups: Vec<&'static str> = GROUPS.iter().map(|g| g.0).collect();
+    groups.dedup();
+    groups
 }
 
 /// Each group's share of the time the GPU worked, the largest first; they add
@@ -59,6 +136,10 @@ pub struct KernelShares {
     /// [`COMMITTED`]. A record saved before has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub graphs: BTreeMap<String, Shares>,
+    /// GitHub #929: the cold prompts read alone, stage by stage ([`reads`]);
+    /// a record saved before has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<Read>,
 }
 
 /// The kinds of the rounds' graphs, as the server's clock names them
@@ -136,6 +217,13 @@ pub(crate) fn fields(line: &str) -> Vec<&str> {
 /// (GitHub #867): a verify round's commit folds and restores its state, its
 /// pass saves it, and a graph that does neither is a plain round's.
 pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
+    shares_before(trace, u64::MAX)
+}
+
+/// [`shares`] of the kernels that start before `before`, in the trace's ns
+/// (GitHub #929): the bench leaves out the prompts it read alone last, a
+/// [`Read`] each, from its first kernel on.
+pub fn shares_before(trace: impl BufRead, before: u64) -> Result<KernelShares, String> {
     let mut lines = trace.lines();
     let header = lines.next().ok_or("the trace is empty")?.map_err(|e| e.to_string())?;
     let columns = fields(header.trim_end());
@@ -143,8 +231,7 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
     let (start, duration, launch, name) = (column("Start (ns)")?, column("Duration (ns)")?, column("CorrId")?, column("Name")?);
 
     // The groups by number, drafting first.
-    let mut groups: Vec<&str> = GROUPS.iter().map(|g| g.0).collect();
-    groups.push(OTHER);
+    let groups = group_names();
     let verification = groups.iter().position(|g| g.starts_with("verification")).expect("a group of the verify kernels");
     let mut known: HashMap<String, (usize, Role)> = HashMap::new();
     let mut kernels: Vec<Kernel> = Vec::new();
@@ -157,7 +244,7 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
             continue;
         };
         // A copy or a memset, or a kernel too short for the trace's clock.
-        if took == 0 || kernel.trim_matches('"').starts_with('[') {
+        if took == 0 || at >= before || kernel.trim_matches('"').starts_with('[') {
             continue;
         }
         let (group, role) = match known.get(*kernel) {
@@ -212,7 +299,7 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
             (kind.to_string(), vec![(DRAFTER.to_string(), sum(drafter)), (COMMITTED.to_string(), sum(own))])
         })
         .collect();
-    Ok(KernelShares { reading: shares_of(&reading, &groups), writing: shares_of(&writing, &groups), graphs })
+    Ok(KernelShares { reading: shares_of(&reading, &groups), writing: shares_of(&writing, &groups), graphs, reads: Vec::new() })
 }
 
 /// The time covered by `kernels` (start, end, group), each instant split
@@ -242,6 +329,311 @@ pub(crate) fn split_instants(kernels: &[(u64, u64, usize)], groups: usize) -> Ve
         if starts { at_work[group] += 1 } else { at_work[group] -= 1 }
     }
     took
+}
+
+// ── a prompt read, stage by stage ─────────────────────────────────────────
+
+/// A gap with no kernel at work this long ends a burst of them (GitHub #929):
+/// the bench leaves twice as long before each prompt it reads alone.
+pub const READ_GAP_NS: u64 = 1_500_000_000;
+
+/// A card a read is traced on or projected onto (GitHub #929): its SMs, the
+/// clock it holds under a prompt's load, its memory's bandwidth and its link
+/// to the host. Both are sm_120, whose SM holds 65,536 registers, 1,536
+/// threads, 100 KiB of shared memory (and 1 KiB a block for the runtime) and
+/// 24 blocks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Card {
+    pub name: &'static str,
+    pub sms: u64,
+    pub clock_mhz: f64,
+    pub memory_gbps: f64,
+    pub link_gbps: f64,
+}
+
+/// The card the bench measures on: 2,809 to 2,850 MHz under a prompt's load
+/// at 400 to 530 W, PCIe 5.0 x16.
+pub const RTX_5090: Card = Card { name: "RTX 5090", sms: 170, clock_mhz: 2850.0, memory_gbps: 1792.0, link_gbps: 63.0 };
+/// The 16 GB card a read is projected onto: 2,767 to 2,805 MHz under a
+/// prompt's load, PCIe 4.0 x8 (16 GT/s on 8 lanes, 128b/130b).
+pub const RTX_5060_TI: Card = Card { name: "RTX 5060 Ti 16 GB", sms: 36, clock_mhz: 2800.0, memory_gbps: 448.0, link_gbps: 15.75 };
+
+const SM_REGISTERS: u64 = 65_536;
+const SM_THREADS: u64 = 1_536;
+const SM_SHARED: u64 = 102_400;
+const BLOCK_SHARED_RESERVED: u64 = 1_024;
+const SM_BLOCKS: u64 = 24;
+
+/// The blocks of a kernel an SM holds at once: its block's threads,
+/// registers and shared memory against the SM's.
+fn blocks_per_sm(threads: u64, registers: u64, shared: u64) -> u64 {
+    let threads = threads.max(1);
+    let warps = threads.div_ceil(32);
+    let by_registers = SM_REGISTERS / ((registers.max(1) * 32).div_ceil(256) * 256) / warps;
+    let by_shared = if shared > 0 { SM_SHARED / (shared + BLOCK_SHARED_RESERVED) } else { SM_BLOCKS };
+    (SM_THREADS / threads).min(by_registers).min(by_shared).min(SM_BLOCKS).max(1)
+}
+
+/// What one kernel's time on `from` becomes on `to`, by its class: a compute
+/// kernel by its grid's waves over each card's SMs at its clock, a memory one
+/// by the two memories' bandwidth, the rest as it is.
+fn projected(class: Class, grid: u64, threads: u64, registers: u64, shared: u64, from: &Card, to: &Card) -> f64 {
+    match class {
+        Class::Compute => {
+            let resident = blocks_per_sm(threads, registers, shared);
+            let waves = |card: &Card| grid.max(1).div_ceil(card.sms * resident) as f64;
+            waves(to) / waves(from) * from.clock_mhz / to.clock_mhz
+        }
+        Class::Memory => from.memory_gbps / to.memory_gbps,
+        Class::Fixed | Class::Copies => 1.0,
+    }
+}
+
+/// One group's time in a read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stage {
+    pub name: String,
+    /// Its kernels' classes.
+    pub classes: Vec<Class>,
+    /// Each instant of the read split evenly among the kernels at work in it,
+    /// the copies left out.
+    pub ms: f64,
+    /// On the card the read is projected onto: `ms` times its kernels'
+    /// projected durations over their measured ones.
+    pub projected_ms: Option<f64>,
+}
+
+/// One prompt read alone, off a profiler's trace (GitHub #929): from its
+/// first kernel to the end of its last that is no copy, each group's time,
+/// the card standing idle while only copies run and with nothing in flight,
+/// and each group projected onto [`RTX_5060_TI`] by its class. The bench
+/// names the prompt it read and what the server's counters say it copied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Read {
+    /// The prompt's tokens as the bench asked for them; 0 for a burst it did
+    /// not name.
+    #[serde(default)]
+    pub tokens: u32,
+    /// As the server counted them, and of them the tokens it had read
+    /// before, which a cold read has none of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u32>,
+    /// The client's wait for its first token under the profiler, ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<f64>,
+    /// The expert bytes it copied host to device, from the server's counters
+    /// around it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_bytes: Option<u64>,
+    /// The card the trace names, and the one the read is projected onto:
+    /// none where the bench does not know the card's figures.
+    pub card: String,
+    pub onto: Option<String>,
+    /// Where its first kernel starts in the trace, ns: not kept.
+    #[serde(skip)]
+    pub start_ns: u64,
+    pub span_ms: f64,
+    pub stages: Vec<Stage>,
+    /// Of the span, the time no kernel but copies worked: with a copy in
+    /// flight, and with nothing.
+    pub idle_copies_ms: f64,
+    pub idle_ms: f64,
+    /// The copies' time in flight within the span, beside work or not, and
+    /// how many ran: copy kernels and host-to-device copies.
+    pub copies_ms: f64,
+    pub copies: u64,
+}
+
+impl Read {
+    /// Every stage's projected time, and the idle time with nothing in flight
+    /// as it is.
+    pub fn projected_work_ms(&self) -> Option<f64> {
+        self.stages.iter().map(|s| s.projected_ms).sum::<Option<f64>>().map(|ms| ms + self.idle_ms)
+    }
+
+    /// The expert bytes at the projected card's link.
+    pub fn projected_copies_ms(&self) -> Option<f64> {
+        self.onto.as_ref()?;
+        Some(self.expert_bytes? as f64 / RTX_5060_TI.link_gbps / 1e6)
+    }
+
+    /// The read projected: its work, or its copies where they take longer,
+    /// since the copies run beside the work.
+    pub fn projected_ms(&self) -> Option<f64> {
+        let work = self.projected_work_ms()?;
+        Some(self.projected_copies_ms().map_or(work, |copies| copies.max(work)))
+    }
+}
+
+struct TracedKernel {
+    start: u64,
+    end: u64,
+    group: usize,
+    class: Class,
+    grid: u64,
+    threads: u64,
+    registers: u64,
+    shared: u64,
+}
+
+/// The intervals of `spans` merged, in order.
+fn merged(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    spans.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in spans {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// The time `a` and `b`, each merged and in order, share.
+fn overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
+    let (mut shared, mut j) = (0, 0);
+    for &(start, end) in a {
+        while j < b.len() && b[j].1 <= start {
+            j += 1;
+        }
+        shared += b[j..].iter().take_while(|s| s.0 < end).map(|&(s, e)| end.min(e).saturating_sub(start.max(s))).sum::<u64>();
+    }
+    shared
+}
+
+/// Every burst of kernels off a trace (`nsys stats -r cuda_gpu_trace -f
+/// csv`), in order, as a [`Read`] (GitHub #929): kernels with less than
+/// [`READ_GAP_NS`] of no kernel between them, a burst of copies alone left
+/// out. The bench reads its cold prompts last, each after a gap, so the last
+/// bursts are theirs.
+pub fn reads(trace: impl BufRead) -> Result<Vec<Read>, String> {
+    let mut lines = trace.lines();
+    let header = lines.next().ok_or("the trace is empty")?.map_err(|e| e.to_string())?;
+    let columns = fields(header.trim_end());
+    let column = |name: &str| columns.iter().position(|c| *c == name).ok_or_else(|| format!("the trace has no column `{name}`"));
+    let (start, duration, name, device) = (column("Start (ns)")?, column("Duration (ns)")?, column("Name")?, column("Device")?);
+    let grid = [column("GrdX")?, column("GrdY")?, column("GrdZ")?];
+    let block = [column("BlkX")?, column("BlkY")?, column("BlkZ")?];
+    let (registers, shared) = (column("Reg/Trd")?, [column("StcSMem (MB)")?, column("DymSMem (MB)")?]);
+
+    let groups = group_names();
+    let mut known: HashMap<String, (usize, Class)> = HashMap::new();
+    let (mut kernels, mut host_copies, mut card) = (Vec::new(), Vec::new(), String::new());
+    for line in lines {
+        let line = line.map_err(|e| e.to_string())?;
+        let row = fields(line.trim_end());
+        let whole = |i: usize| row.get(i).and_then(|v| v.parse::<u64>().ok());
+        let (Some(kernel), Some(at), Some(took)) = (row.get(name), whole(start), whole(duration)) else { continue };
+        if took == 0 {
+            continue;
+        }
+        let kernel = kernel.trim_matches('"');
+        if kernel.starts_with('[') {
+            if kernel.contains("Host-to-Device") {
+                host_copies.push((at, at + took));
+            }
+            continue;
+        }
+        if card.is_empty() {
+            card = row.get(device).map_or("", |d| d.trim_matches('"')).to_string();
+        }
+        let (group, class) = *known.entry(kernel.to_string()).or_insert_with(|| {
+            let (group, class) = entry_of(kernel);
+            (groups.iter().position(|g| *g == group).expect("every group is numbered"), class)
+        });
+        let product = |of: &[usize; 3]| of.iter().map(|&i| whole(i).unwrap_or(1)).product::<u64>();
+        // The profiler gives shared memory in MB of 10^6 bytes, to the kilobyte.
+        let megabytes = |i: usize| row.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let shared = (shared.iter().map(|&i| megabytes(i)).sum::<f64>() * 1e6).round() as u64;
+        kernels.push(TracedKernel { start: at, end: at + took, group, class, grid: product(&grid), threads: product(&block), registers: whole(registers).unwrap_or(0), shared });
+    }
+    kernels.sort_by_key(|k| k.start);
+    let from = [RTX_5090].into_iter().find(|c| card.contains(c.name));
+
+    let mut bursts: Vec<&[TracedKernel]> = Vec::new();
+    let (mut first, mut end) = (0, 0u64);
+    for (i, k) in kernels.iter().enumerate() {
+        if i > first && k.start > end + READ_GAP_NS {
+            bursts.push(&kernels[first..i]);
+            first = i;
+        }
+        end = if i == first { k.end } else { end.max(k.end) };
+    }
+    if first < kernels.len() {
+        bursts.push(&kernels[first..]);
+    }
+    host_copies.sort_unstable();
+    Ok(bursts.into_iter().filter_map(|burst| read_of(burst, &host_copies, &groups, &card, from.as_ref())).collect())
+}
+
+/// One burst as a [`Read`]; `None` for one of copies alone.
+fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], card: &str, from: Option<&Card>) -> Option<Read> {
+    let work: Vec<&TracedKernel> = burst.iter().filter(|k| k.class != Class::Copies).collect();
+    let (t0, t1) = (burst.first()?.start, work.iter().map(|k| k.end).max()?);
+    // Each instant split evenly among the kernels at work, so overlapping
+    // streams are not counted twice; the instants with none are idle.
+    let mut edges: Vec<(u64, bool, usize)> = work.iter().flat_map(|k| [(k.start, true, k.group), (k.end, false, k.group)]).collect();
+    edges.sort_unstable();
+    let (mut at_work, mut took, mut idle, mut now) = (vec![0u64; groups.len()], vec![0.0f64; groups.len()], Vec::new(), t0);
+    for (at, starts, group) in edges {
+        let working: u64 = at_work.iter().sum();
+        if at > now {
+            if working == 0 {
+                idle.push((now, at));
+            } else {
+                let each = (at - now) as f64 / working as f64;
+                took.iter_mut().zip(&at_work).for_each(|(t, &n)| *t += each * n as f64);
+            }
+            now = at;
+        }
+        // At one instant the ends sort before the starts.
+        if starts { at_work[group] += 1 } else { at_work[group] -= 1 }
+    }
+    let clip = |(s, e): (u64, u64)| (s < t1 && e > t0).then(|| (s.max(t0), e.min(t1)));
+    let own = burst.iter().filter(|k| k.class == Class::Copies).map(|k| (k.start, k.end));
+    let beside = host_copies.iter().copied().skip_while(|c| c.1 <= t0).take_while(|c| c.0 < t1);
+    let copy_spans: Vec<(u64, u64)> = own.chain(beside).filter_map(clip).collect();
+    let copies = copy_spans.len() as u64;
+    let in_flight = merged(copy_spans);
+    let idle_copies = overlap(&idle, &in_flight);
+    let idle_all: u64 = idle.iter().map(|(s, e)| e - s).sum();
+    let ms = |ns: f64| ns / 1e6;
+    let stages = groups
+        .iter()
+        .enumerate()
+        .filter(|&(g, _)| took[g] > 0.0)
+        .map(|(g, name)| {
+            let of: Vec<&&TracedKernel> = work.iter().filter(|k| k.group == g).collect();
+            let mut classes: Vec<Class> = of.iter().map(|k| k.class).collect();
+            classes.sort_unstable();
+            classes.dedup();
+            let projected_ms = from.map(|from| {
+                let measured: f64 = of.iter().map(|k| (k.end - k.start) as f64).sum();
+                let carried: f64 =
+                    of.iter().map(|k| (k.end - k.start) as f64 * projected(k.class, k.grid, k.threads, k.registers, k.shared, from, &RTX_5060_TI)).sum();
+                ms(took[g]) * carried / measured
+            });
+            Stage { name: name.to_string(), classes, ms: ms(took[g]), projected_ms }
+        })
+        .collect();
+    Some(Read {
+        tokens: 0,
+        prompt_tokens: None,
+        cached_tokens: None,
+        first_token_ms: None,
+        expert_bytes: None,
+        card: card.to_string(),
+        onto: from.map(|_| RTX_5060_TI.name.to_string()),
+        start_ns: t0,
+        span_ms: ms((t1 - t0) as f64),
+        stages,
+        idle_copies_ms: ms(idle_copies as f64),
+        idle_ms: ms((idle_all - idle_copies) as f64),
+        copies_ms: ms(in_flight.iter().map(|(s, e)| e - s).sum::<u64>() as f64),
+        copies,
+    })
 }
 
 // ── the server's own clock ────────────────────────────────────────────────
@@ -675,8 +1067,258 @@ mod tests {
             "2100,900,5,,,,,,,,,,509.056,9163.008,Pageable,Device,NVIDIA GeForce RTX 5090 (0),1,,13,[CUDA memcpy Host-to-Device]\n".to_string(),
         ];
         let shares = shares((HEADER.to_string() + &rows.concat()).as_bytes()).unwrap();
-        assert_eq!(shares.reading, [("dense matrices in FP8".to_string(), 0.75), ("attention".to_string(), 0.25)]);
+        assert_eq!(shares.reading, [("dense matrices in FP8".to_string(), 0.75), ("attention: QSA sparse attend".to_string(), 0.25)]);
         assert_eq!(shares.writing.len(), 2);
+    }
+
+    /// GitHub #929: each family of the kernels a Qwen4-35B-A3B prompt read
+    /// runs, by the names a trace gives them, in its group; a name no family
+    /// holds is "other kernels". The review of spec #926: the GDN prefill is
+    /// a group apart, and the router's tensor-core product is of the compute
+    /// class beside the FP32 route's memory one.
+    #[test]
+    fn each_familys_kernels_fall_in_its_group() {
+        let families: [(&str, &[&str]); 13] = [
+            (
+                "router",
+                &[
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::router_logits_wide_kernel(const __nv_bfloat16 *, int, const __nv_bfloat16 *, float *)",
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::router_logits_kernel(const __nv_bfloat16 *, int, const __nv_bfloat16 *, int, float *)",
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::router_select_kernel(const float *, int, int *, float *)",
+                    // GitHub #930: the prompt router on the tensor cores.
+                    "void ignis_moe::qwen4_35b_a3b::<unnamed>::router_logits_mma_kernel<(int)64>(const __nv_bfloat16 *, int, const __nv_bfloat16 *, float *)",
+                ],
+            ),
+            (
+                "expert management: which are on the card",
+                &[
+                    "<unnamed>::rank_lookahead(const float *, unsigned int, unsigned int, unsigned int, int *)",
+                    "<unnamed>::resolve_prefetch(<unnamed>::Dev, unsigned int, unsigned int, const int *, unsigned int, unsigned int)",
+                    "<unnamed>::resolve_demand(<unnamed>::Dev, unsigned int, unsigned int, const int *, unsigned int, const int *, unsigned int, unsigned int)",
+                    "void <unnamed>::resolve_demand_routed<(int)256, (int)8>(<unnamed>::Dev, unsigned int, unsigned int, const float *, int *, float *, unsigned int)",
+                    "<unnamed>::hand_back_evict_kernel(<unnamed>::Dev)",
+                    "<unnamed>::hand_back_extent_kernel(<unnamed>::Dev, unsigned int)",
+                    "<unnamed>::hand_back_finish_kernel(<unnamed>::Dev)",
+                    "<unnamed>::lend_kernel(<unnamed>::Dev)",
+                ],
+            ),
+            (
+                "expert copies",
+                &[
+                    "<unnamed>::copy_jobs(const <unnamed>::Job *, const unsigned int *)",
+                    "<unnamed>::copy_jobs_timed(const <unnamed>::Job *, const unsigned int *, <unnamed>::State *, unsigned long long *, unsigned long long *)",
+                ],
+            ),
+            (
+                "attention: QSA indexer",
+                &[
+                    "void ignis::flash_next::indexer::<unnamed>::score_kernel<(int)16, (int)4>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, int, float, float *, int)",
+                    "ignis::flash_next::indexer::<unnamed>::select_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
+                    "ignis::flash_next::indexer::<unnamed>::queries_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Rope, const __nv_bfloat16 *, const __nv_bfloat16 *, int, int, float)",
+                    // GitHub #931: the prompt's scores on the tensor cores.
+                    "ignis::flash_next::indexer::<unnamed>::score_mma_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int)",
+                ],
+            ),
+            (
+                "attention: QSA sparse attend",
+                &[
+                    "void ignis::flash_next::sparse::<unnamed>::staged_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, bool)",
+                    "void ignis::flash_next::sparse::<unnamed>::dense_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::PromptDenseArgs)",
+                    "void ignis::flash_next::sparse::<unnamed>::prompt_rows_kernel<(bool)1>(ignis::flash_next::sparse::<unnamed>::HqArgs, int)",
+                    "void ignis::flash_next::sparse::<unnamed>::combine_kernel<(int)8>(const float *, const float2 *, int, int, int, __nv_bfloat16 *, const __nv_bfloat16 *)",
+                    "void ignis::flash_next::qsa::<unnamed>::prepare_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::PrepareArgs)",
+                    "ignis::flash_next::qsa::<unnamed>::gate_kernel(const __nv_bfloat16 *, __nv_bfloat16 *, long long)",
+                    "void ignis::flash_next::qsa::<unnamed>::dense_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::DenseArgs)",
+                    // GitHub #932: the prompt's two query rows to a pair.
+                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows)",
+                ],
+            ),
+            (
+                "GDN layers",
+                &[
+                    "void ignis::flash_next::gdn::<unnamed>::conv_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, const int *, int, int, int, bool)",
+                    "ignis::flash_next::gdn::<unnamed>::gated_norm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, float, __nv_bfloat16 *, int)",
+                    "gdn_split_conv_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *)",
+                    // A one-token call's recurrence, the vendored snapshot form: no prompt's prefill.
+                    "void ninfer::ops::detail::gated_delta_net::recurrent_snapshot_kernel<(bool)1, (bool)0>(ninfer::ops::detail::gated_delta_net::SnapshotAccess<(bool)1, (bool)0>)",
+                ],
+            ),
+            (
+                "dense matrices in FP8",
+                &[
+                    "void ignis_moe::<unnamed>::fp8_mma_tiled_kernel<ignis_moe::<unnamed>::Tile<(int)128, (int)128, (int)2, (int)4, (int)3, (int)2>, (int)0>(const __nv_bfloat16 *, int, int, int)",
+                    "void ignis_moe::<unnamed>::fp8_mma_kernel<(int)1>(const __nv_bfloat16 *, int, int, int, ignis_moe::<unnamed>::Fp8Weight, ignis_moe::<unnamed>::Fp8Weight, void *, int)",
+                    "void ignis::flash_next::gdn::<unnamed>::proj_paired_kernel<ignis::flash_next::gdn::<unnamed>::Dims<(int)2048, (int)32>, (bool)1, (int)3, (bool)1>(ignis::flash_next::gdn::<unnamed>::ProjArgs)",
+                ],
+            ),
+            (
+                "experts",
+                &[
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prepared_gate_up_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prepare_down_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params, unsigned int)",
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::group_scan_kernel(int, unsigned int *, unsigned int *, unsigned int *, int2 *)",
+                    "void ignis_moe::<unnamed>::combine_kernel<(int)2048>(long long *, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *)",
+                ],
+            ),
+            (
+                "hyper-connections",
+                &[
+                    "void ignis::flash_next::hc_prefill::<unnamed>::up_kernel<ignis::flash_next::hc_prefill::<unnamed>::Tile<(int)128, (int)128, (int)2, (int)4, (int)3, (int)2, (int)32>>(const __nv_bfloat16 *, int, int, int)",
+                    "void ignis::flash_next::<unnamed>::hc_overlap_up<ignis::flash_next::<unnamed>::OverlapDims<(int)2048, (int)256, (int)3, (int)4>, (int)1, (bool)0, (bool)1>(const unsigned char *, const __nv_bfloat16 *)",
+                    "ignis::flash_next::<unnamed>::hc_norm_inject(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, float *, const __nv_bfloat16 *, const float *, int, int, float)",
+                ],
+            ),
+            (
+                "KV cache: encoding",
+                &[
+                    "ignis::flash_next::qsa::<unnamed>::append_hq_kernel(ignis::flash_next::qsa::<unnamed>::AppendArgs)",
+                    "ignis::flash_next::indexer::<unnamed>::append_blocks_kernel(ignis::flash_next::indexer::<unnamed>::KeysArgs)",
+                ],
+            ),
+            (
+                "n-gram embedding",
+                &[
+                    "ignis::flash_next::<unnamed>::conv_add(const __nv_bfloat16 *, const float *, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *, const int *, const int *, __nv_bfloat16 *, __nv_bfloat16 *, int)",
+                    "ignis::flash_next::<unnamed>::dequant_rows(const unsigned char *, int, int, int, int, int, int, __nv_bfloat16 *)",
+                    "ignis::flash_next::<unnamed>::embed_rows(const unsigned char *, bool, long long, const int *, int, int, int, __nv_bfloat16 *)",
+                ],
+            ),
+            (
+                DRAFTING,
+                &[
+                    "ignis::flash_next::mtp::<unnamed>::rms_kernel(const __nv_bfloat16 *, long long, const __nv_bfloat16 *, float, int, int, __nv_bfloat16 *, long long)",
+                    "ignis::flash_next::draft_vocab::<unnamed>::chance_kernel(const ignis::flash_next::draft_vocab::<unnamed>::Mass *, int, float *)",
+                ],
+            ),
+            (
+                // The spec's GDN prefill, apart from the layers' convolution, gating and norm: the
+                // vendored route's chunked kernels, its q/k norms and its tail's recurrence, and ours
+                // (#933), in both forms of its prepare, with the slot copies around the vendored one.
+                "GDN prefill",
+                &[
+                    "void ninfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu::prepare_wy_wu_kernel<(int)32, (int)16, (int)4>(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *)",
+                    "void ninfer::ops::detail::gated_delta_net::chunked::state_passing::state_passing_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *)",
+                    "void ninfer::ops::detail::gated_delta_net::chunked::output::output_kernel<(bool)1>(const __nv_bfloat16 *, const __nv_bfloat16 *)",
+                    "void ninfer::ops::l2norm_warp_bf16x2_kernel<(int)512>(const __nv_bfloat162 *, __nv_bfloat162 *, int, long long, float)",
+                    "void ninfer::ops::detail::gated_delta_net::recurrent_bf16_direct_kernel<(bool)0>(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *)",
+                    "void ignis::gdn_prefill::<unnamed>::gdn_prefill_prepare_kernel<(bool)1>(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *, int, int, int)",
+                    "void ignis::gdn_prefill::<unnamed>::gdn_prefill_prepare_kernel<(bool)0>(const __nv_bfloat16 *, const __nv_bfloat16 *, const float *, const float *, int, int, int)",
+                    "void ignis::gdn_prefill::<unnamed>::gdn_prefill_recurrence_kernel<(int)4>(const __half *, const __half *, const __half *, const __half *)",
+                    "ignis::flash_next::gdn::<unnamed>::slot_copy_kernel(uint4 *, uint4 *, long long, const int *, int, bool)",
+                ],
+            ),
+        ];
+        for (group, kernels) in families {
+            for kernel in kernels {
+                assert_eq!(group_of(kernel), group, "{kernel}");
+            }
+        }
+        // The norms of the hyper-connections are carried by the memory's bandwidth, their products by waves.
+        assert_eq!(entry_of("ignis::flash_next::<unnamed>::hc_reduce(const __nv_bfloat16 *, int)").1, Class::Memory);
+        assert_eq!(entry_of(families[8].1[0]).1, Class::Compute);
+        // GitHub #930: the router's tensor-core product is carried by its waves, the FP32 route's by the
+        // memory's bandwidth; one "router" in the tables either way.
+        assert_eq!(entry_of(families[0].1[3]).1, Class::Compute);
+        assert_eq!(entry_of(families[0].1[0]).1, Class::Memory);
+        assert_eq!(group_names().iter().filter(|g| **g == "router").count(), 1);
+        // The GDN prefill's group comes before the layers' own kernels it is apart from.
+        let names = group_names();
+        let at = |name: &str| names.iter().position(|g| *g == name).unwrap();
+        assert_eq!(at("GDN prefill") + 1, at("GDN layers"));
+        assert_eq!(group_of("ignis::flash_next::<unnamed>::brand_new_kernel"), OTHER);
+    }
+
+    /// A trace row with its launch's shape: grid, block, registers, shared
+    /// memory in MB; on `device`.
+    fn shaped(start_ms: u64, took_ms: u64, grid: u64, block: u64, registers: u64, shared_mb: f64, device: &str, name: &str) -> String {
+        let ns = 1_000_000;
+        format!("{},{},9,{grid},1,1,{block},1,1,{registers},{shared_mb:.3},0.000,,,,,{device},1,,7,\"{name}(int)\"\n", start_ms * ns, took_ms * ns)
+    }
+
+    fn copied(start_ms: u64, took_ms: u64, kind: &str) -> String {
+        let ns = 1_000_000;
+        format!("{},{},9,,,,,,,,,,509.056,9163.008,Pinned,Device,NVIDIA GeForce RTX 5090 (0),1,,13,[CUDA memcpy {kind}]\n", start_ms * ns, took_ms * ns)
+    }
+
+    const DENSE: &str = "ignis_moe::<unnamed>::fp8_mma_tiled_kernel";
+    const EXPERTS: &str = "ignis_moe::qwen4_35b_a3b::<unnamed>::prepared_gate_up_kernel";
+    const ROUTER: &str = "ignis_moe::qwen4_35b_a3b::<unnamed>::router_logits_wide_kernel";
+    const COPY: &str = "<unnamed>::copy_jobs";
+
+    /// A load's kernel, then two seconds later a read: a copy first; a dense
+    /// matrix product of 1,020 blocks of 256 threads (6 an SM: one wave on
+    /// 170 SMs, five on 36) beside a one-block expert kernel for its last
+    /// 50 ms; a host copy with nothing else; 50 ms of nothing (a copy back to
+    /// the host is no copy in); the router; and a copy past its last work.
+    fn read_trace(device: &str) -> String {
+        let at = |ms: u64, took: u64, grid: u64, name: &str| shaped(ms, took, grid, 256, 32, 0.0, device, name);
+        [
+            at(0, 1, 1, DENSE),
+            at(3000, 10, 1, COPY),
+            at(3010, 100, 1020, DENSE),
+            at(3060, 100, 1, EXPERTS),
+            copied(3160, 40, "Host-to-Device"),
+            copied(3200, 50, "Device-to-Host"),
+            at(3250, 100, 1, ROUTER),
+            at(3350, 50, 1, COPY),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_read_is_its_burst_each_instant_split_among_its_kernels_the_idle_time_by_what_is_in_flight_and_each_stage_projected_by_its_class() {
+        let traced = reads((HEADER.to_string() + &read_trace("NVIDIA GeForce RTX 5090 (0)")).as_bytes()).unwrap();
+        assert_eq!(traced.len(), 2, "the load's burst and the read: {traced:?}");
+        let read = &traced[1];
+        // From the first copy to the router's end; the copy after it is not the read's.
+        assert!(close(read.span_ms, 350.0), "{read:?}");
+        let stage = |name: &str| read.stages.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}: {read:?}"));
+        assert_eq!(read.stages.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["dense matrices in FP8", "router", "experts"]);
+        // 50 ms alone and half of 50 shared, each.
+        assert!(close(stage("dense matrices in FP8").ms, 75.0) && close(stage("experts").ms, 75.0) && close(stage("router").ms, 100.0), "{read:?}");
+        // The first copy and the host copy hold the card idle; the 50 ms after them hold nothing.
+        assert!(close(read.idle_copies_ms, 50.0) && close(read.idle_ms, 50.0) && close(read.copies_ms, 50.0) && read.copies == 2, "{read:?}");
+        // Onto the RTX 5060 Ti: five waves for one at 2,800 MHz for 2,850; one block for one; 448 GB/s for 1,792.
+        let clocks = 2850.0 / 2800.0;
+        assert!(close(stage("dense matrices in FP8").projected_ms.unwrap(), 75.0 * 5.0 * clocks), "{read:?}");
+        assert!(close(stage("experts").projected_ms.unwrap(), 75.0 * clocks) && close(stage("router").projected_ms.unwrap(), 400.0), "{read:?}");
+        assert_eq!(stage("router").classes, [Class::Memory]);
+        let work = 75.0 * 5.0 * clocks + 75.0 * clocks + 400.0 + 50.0;
+        assert!(close(read.projected_work_ms().unwrap(), work), "{read:?}");
+        // The copies run beside the work: the larger of the two, at PCIe 4.0 x8.
+        let with = |bytes: u64| Read { expert_bytes: Some(bytes), ..read.clone() };
+        assert!(close(with(31_500_000_000).projected_ms().unwrap(), 2000.0));
+        assert!(close(with(3_150_000_000).projected_ms().unwrap(), work));
+        assert_eq!(read.projected_ms(), read.projected_work_ms(), "no bytes read: the work alone");
+        // A card the bench has no figures of is not projected.
+        let other = reads((HEADER.to_string() + &read_trace("NVIDIA GeForce RTX 4090 (0)")).as_bytes()).unwrap();
+        assert!(other[1].onto.is_none() && other[1].stages.iter().all(|s| s.projected_ms.is_none()) && other[1].projected_ms().is_none(), "{other:?}");
+    }
+
+    /// GitHub #929: the load's own rounds, a gap, the warm-up's round and a
+    /// prompt, a gap, then a cold prompt read alone: the shares leave out the
+    /// read from its first kernel on, and keep the rest as before.
+    #[test]
+    fn the_shares_leave_out_the_prompts_read_alone_last() {
+        let ns = 1_000_000;
+        let round = |at: u64, launch: u64| {
+            [row(at, 10, launch, 1, "ignis_moe::<unnamed>::fp8_gemv_kernel<(int)0>"), row(at + 10, 10, launch, 1, "ignis_moe::<unnamed>::combine_kernel<(int)2048>")].concat()
+        };
+        let rows = [
+            row(0, 500, 1, 1, DENSE),
+            round(1000, 2),
+            round(3000 * ns, 3),
+            row(3100 * ns, 100, 4, 1, "ignis::flash_next::sparse::<unnamed>::attend_kernel<(int)8>"),
+            row(6100 * ns, 100, 5, 1, DENSE),
+        ];
+        let trace = HEADER.to_string() + &rows.concat();
+        let read = reads(trace.as_bytes()).unwrap().pop().unwrap();
+        assert_eq!(read.start_ns, 6100 * ns);
+        let before = shares_before(trace.as_bytes(), read.start_ns).unwrap();
+        assert_eq!(before.reading, [("attention: QSA sparse attend".to_string(), 1.0)]);
+        assert_eq!(before.writing.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["dense matrices in FP8", "experts"]);
+        let whole = shares(trace.as_bytes()).unwrap();
+        assert!(whole.reading.iter().any(|s| s.0 == "dense matrices in FP8"), "without the cut the read is in: {whole:?}");
     }
 
     #[test]
