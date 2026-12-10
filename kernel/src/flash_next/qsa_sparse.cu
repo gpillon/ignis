@@ -505,7 +505,14 @@ __global__ void __launch_bounds__(kThreads) staged_attend_kernel(AttendArgs a) {
   write_out<kGroup>(sm, a, o, row, kvh, split, warp, lane);
 }
 
-// stage_rows on PromptRows: an offset of -2 or less names own row -2 - r, from `own`.
+// cp_async16 through L1 (.ca) as well as L2. GitHub #932: a prompt call's gathers took 1.5x the rows' bytes from
+// L2 to L1 through L2 alone (.cg: Nsight Compute, 12.94 GB for 8.60 GB of rows, in both prompt forms) and ran 25%
+// slower (a 2,048-row call ending at 65,536 tokens: 1,935 against 1,444 us on the RTX 5090); the same bytes land.
+__device__ __forceinline__ void cp_async16_l1(void *dst, const void *src, bool valid) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(valid ? 16 : 0));
+}
+
+// stage_rows on PromptRows: an offset of -2 or less names own row -2 - r, from `own`; through L1.
 __device__ __forceinline__ void stage_prompt_rows(__nv_bfloat16 *dst, const __nv_bfloat16 *src,
                                                   const __nv_bfloat16 *own, const int64_t *rows, int tid) {
 #pragma unroll
@@ -516,7 +523,7 @@ __device__ __forceinline__ void stage_prompt_rows(__nv_bfloat16 *dst, const __nv
     const __nv_bfloat16 *from = r >= 0    ? src + r * kHeadDim + part * 8
                                 : r <= -2 ? own + (-2 - r) * kHeadDim + part * 8
                                           : src;
-    cp_async16(&dst[t * kPitch + part * 8], from, r != -1);
+    cp_async16_l1(&dst[t * kPitch + part * 8], from, r != -1);
   }
 }
 
@@ -1629,7 +1636,7 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
   return attend_prompt_form(form, g, rows, batch, q, selection, out, stream);
 }
 
-bool prompt_pairs() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", true, {{"0", false}, {"1", true}}); }
+bool prompt_pairs() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
 
 void set_dense_prompt_form(PromptForm form) {
   g_dense_prompt_form.store(static_cast<int32_t>(form), std::memory_order_relaxed);

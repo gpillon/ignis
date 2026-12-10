@@ -1459,9 +1459,9 @@ int main() {
   // and narrower than the ring, ending inside an earlier chunk's window, of 9 to 127 rows (which split
   // their rows' lists until #891). Every chunk is wider than the GEMV's 8 rows (a narrower one takes
   // other projections), and every listed chunk starts at an even position but the first, at the dense
-  // threshold in every cut: GitHub #932's Pairs form attends a call's rows (2k, 2k + 1) together, so a cut
-  // between them moves both rows' bits, as a cut off the 64-token GDN grid moves a prompt's anyway. Every
-  // output row and every plane of the stores against the first store's.
+  // threshold in every cut: GitHub #932's Pairs form (IGNIS_FN_PROMPT_PAIRS=1) attends a call's rows
+  // (2k, 2k + 1) together, so a cut between them moves both rows' bits, as a cut off the 64-token GDN grid
+  // moves a prompt's anyway. Every output row and every plane of the stores against the first store's.
   // Then the reads: on two hq-e8-2b stores at the prompt's end, one prompt call of 560 rows (its last
   // rows reading its first as far keys) against 560 one-row calls in turn, each sampled row's listed
   // rows bit for bit.
