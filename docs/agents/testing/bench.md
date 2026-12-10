@@ -693,7 +693,10 @@ records a baseline.
   run's: every start pins the solo width (`--model-prefill-chunk-solo`, the
   prefill chunk while no lane is decoding) to the prompt chunk, 2,048 (4,096
   at `--12gb`), and `--candidate-arg --model-prefill-chunk-solo
-  --candidate-arg 8192` gives the candidate its own. `--solo-widths 2048,4096,8192` (GitHub #929) starts each build at each
+  --candidate-arg 8192` gives the candidate its own. A candidate that chooses
+  its solo width itself (`auto`, GitHub #935) runs at its own default with
+  `--candidate-arg --model-prefill-chunk-solo --candidate-arg auto`, the way
+  to compare it against a baseline at the pinned width on a small card's plan. `--solo-widths 2048,4096,8192` (GitHub #929) starts each build at each
   width, `auto` among them if named, as a build of its own,
   `<name>-solo<width>`, its width after its own words: one run reads the
   widths side by side, and the speed options' way is the last of them.

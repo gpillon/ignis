@@ -265,7 +265,9 @@
 //!       solo width, a build of its own. GitHub #936: `--12gb` runs a 12 GB
 //!       card's plan the same way, the RTX 5070's budget on the `rtx-12gb`
 //!       profile at 262,144 tokens, 4 lanes and its 4,096-token chunk, which
-//!       both builds' solo width is pinned to as `--16gb` pins 2,048.
+//!       both builds' solo width is pinned to as `--16gb` pins 2,048; a build
+//!       runs its own solo width with `--candidate-arg
+//!       --model-prefill-chunk-solo --candidate-arg auto`.
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!   `step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]`
