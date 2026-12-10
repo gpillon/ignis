@@ -38,12 +38,14 @@ mma      dense_prefill_gemm_kernel        kernel/src/dense_prefill.cu
 cuda     dense_rowscale_convert_kernel    kernel/src/dense_prefill.cu   # #942: an FP8 row-scale matrix's INT8 copy, at load
 cuda     dense_rowscale_a8_kernel         kernel/src/dense_prefill.cu   # #942: a token's INT8 codes, no rotation
 mma      dense_rowscale_gemm_kernel       kernel/src/dense_prefill.cu   # #942: the row-scale epilogue on the dense prefill's main loop
+mma      dense_rowscale_split_kernel      kernel/src/dense_prefill.cu   # #942's lever: the row-scale GEMM, its last wave split over every SM
 cuda     swiglu_int8_kernel               kernel/src/flash_next/int8_prompt.cu # #942: the shared expert's SwiGLU between its INT8 products
 
 # The routed experts' prefill on the integer MMA (#825): the trellis decoded in the inner loop
 # into u8, the rotated inputs in s8, both GEMMs s8 x u8 -> s32.
 mma      prefill_w8a8_gate_up_kernel      kernel/src/moe_prefill_w8a8.cu
 mma      prefill_w8a8_down_kernel         kernel/src/moe_prefill_w8a8.cu
+cuda     prepare_w8a8_gate_up_kernel      kernel/src/moe_prefill_w8a8.cu   # #940: gate/up's int8 input prepared once per row, CUDA cores
 
 # The integer band (#510): the attention kernel is integer MMA, the V
 # transpose runs on the CUDA cores.
@@ -134,6 +136,8 @@ cuda     proj_paired_f6_kernel            kernel/src/flash_next/gdn_decode.cu   
 # sm_120a set's): integer MMA, the INT8 copies of their weights made on the CUDA cores.
 mma      hc8_down_kernel                  kernel/src/flash_next/hc_prompt8_kernel.cuh # #943: mix_down and the activation
 mma      hc8_up_kernel                    kernel/src/flash_next/hc_prompt8_kernel.cuh # #943: mix_up and the stream reduce
+mma      hc8_down_reference_kernel        kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_down_kernel
+mma      hc8_up_reference_kernel          kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_up_kernel
 cuda     hc8_int8_weights_kernel          kernel/src/flash_next/hc_prompt8_int8.cu    # #943: the INT8 copy of an FP8 row-scale matrix
 cuda     out_paired_f6_kernel             kernel/src/flash_next/gdn_decode.cu   # #881: the GDN output projection on the form
 cuda     score_f6_kernel                  kernel/src/flash_next/draft_vocab.cu  # #881: the draft vocabulary's head rows on the form

@@ -28,7 +28,9 @@
 // its codes and scales in the call's scratch. GitHub #942: on a matrix with an INT8 copy (a load
 // whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (scale amax / 127, codes
 // rounded to nearest even) and the dense prefill's integer GEMM on the copy
-// (ignis_dense_rowscale_gemm), the activations in the same scratch bytes.
+// (ignis_dense_rowscale_gemm), the activations in the same scratch bytes; GitHub #942's lever: the
+// two as ignis_dense_rowscale_linear, its last wave split over every SM through the split's
+// workspace in the scratch too (ignis_dense_rowscale_split_bytes), the same bits.
 
 #include "flash_next_internal.h"
 
@@ -259,9 +261,10 @@ int32_t int8_activation_linear(const Linear &w, const void *x, int32_t rows, voi
   try {
     auto scope = scratch.scope();
     void *activations = scratch.alloc_bytes(ignis_dense_rowscale_activation_bytes(cols, tokens)).data;
+    const std::size_t split_bytes = ignis_dense_rowscale_split_bytes();
+    void *split = split_bytes != 0 ? scratch.alloc_bytes(split_bytes).data : nullptr;
     const ignis_dense_rowscale_output out{y, outs, y_f32 ? 1U : 0U, 0, 0, nullptr};
-    if (ignis_dense_rowscale_quantize(x, tokens, cols, activations, stream) != 0 ||
-        ignis_dense_rowscale_gemm(w.int8, cols, outs, activations, tokens, &out, stream) != 0) {
+    if (ignis_dense_rowscale_linear(x, tokens, w.int8, cols, outs, activations, split, &out, stream) != 0) {
       fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
                    "], INT8 activations): " + ignis_trellis_last_error());
       return -1;

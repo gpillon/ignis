@@ -1258,6 +1258,8 @@ add_test(NAME ignis_kernel_f6_linear_test COMMAND ignis_kernel_f6_linear_test)
 # The dense FP8 matrices of one prefill chunk at one model's shapes, timed kind by kind (GitHub #822):
 # a tool, NOT a CTest.
 add_executable(ignis_kernel_fp8_prefill_bench bench_fp8_prefill.cu)
+# GitHub #942's lever: int8-split plans through the dense prefill's internal seam.
+target_include_directories(ignis_kernel_fp8_prefill_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_fp8_prefill_bench PRIVATE ignis_kernel ignis_vendor)
 # The token embedding and the head (kernel/src/flash_next/embed_head.cu). GPU.
 add_executable(ignis_kernel_flash_next_embed_head_test test_flash_next_embed_head.cu)

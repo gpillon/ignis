@@ -18,6 +18,7 @@
 #include "flash_next/bind.h"
 #include "flash_next/verify.h"
 
+#include "ignis_dense_prefill.h"
 #include "ignis_dflash2.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_model.h"
@@ -822,9 +823,10 @@ int main() {
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
       // beside the prefill scratch's peak; GitHub #941: and the shared expert's workspace on the
-      // activations' line (x's codes and scales, gate and up in fp32, h's codes and scales at the
-      // 8,192-row chunk: 54,591,488 bytes), and nothing else. GitHub #942: INT8 activations (3) plan
-      // the same two, and the INT8 copies of the five dense matrices and the shared experts on the
+      // activations' line (x's codes and scales and h's at the 8,192-row chunk, the SwiGLU in the gate
+      // and up product's epilogue: 21,037,056 bytes), and nothing else. GitHub #942: INT8 activations
+      // (3) plan the same scratch, their own shared workspace (x's and h's INT8 codes and scales, gate
+      // and up in fp32: 54,591,488 bytes), and the INT8 copies of the five dense matrices and the shared experts on the
       // dense prefill's line: the five's codes 1,258,291,200 and fp32 row scales 2,129,920, the
       // shared experts' 125,829,120 and 491,520, and (GitHub #943, the mixes following the dense
       // route) the 80 hyper-connection mixes' down and up products, 2,098,176 and 2,129,920 bytes
@@ -851,7 +853,7 @@ int main() {
       check(fp8.workspace_bytes - bf16.workspace_bytes == 8192ULL * 4096 + 8192 * 4,
             "FP8 prompt activations widen the prefill scratch by an 8,192-row chunk's codes and scales: " +
                 std::to_string(fp8.workspace_bytes - bf16.workspace_bytes) + " bytes");
-      check(fp8.activation_bytes - bf16.activation_bytes == 54591488ULL,
+      check(fp8.activation_bytes - bf16.activation_bytes == 21037056ULL,
             "FP8 prompt activations plan the shared expert's workspace: " +
                 std::to_string(fp8.activation_bytes - bf16.activation_bytes) + " bytes");
       check(fp8.decode_graph_bytes == bf16.decode_graph_bytes && fp8.sampling_bytes == bf16.sampling_bytes &&
@@ -863,9 +865,15 @@ int main() {
       check(int8.trellis_dense_bytes == 1724989440ULL,
             "INT8 prompt activations plan the INT8 copies on the dense prefill's line: " +
                 std::to_string(int8.trellis_dense_bytes) + " bytes");
-      check(int8.workspace_bytes == fp8.workspace_bytes && int8.activation_bytes == fp8.activation_bytes &&
+      // GitHub #942's lever: each beside the split's workspace on this card (the prefill scratch's for
+      // the dense products, the shared expert's for its two).
+      const uint64_t split = ignis_dense_rowscale_split_bytes();
+      check(split > 0 && int8.workspace_bytes == fp8.workspace_bytes + split &&
+                int8.activation_bytes == fp8.activation_bytes + split &&
                 int8.decode_graph_bytes == bf16.decode_graph_bytes && int8.sampling_bytes == bf16.sampling_bytes,
-            "INT8 prompt activations plan the FP8 route's scratch and shared workspace bytes, and no other line");
+            "INT8 prompt activations plan the FP8 route's scratch and shared workspace bytes, each with the split's " +
+                std::to_string(split) + " bytes, and no other line: " + std::to_string(int8.workspace_bytes - fp8.workspace_bytes) +
+                " and " + std::to_string(int8.activation_bytes - fp8.activation_bytes));
       int device = 0, major = 0;
       if (cudaGetDevice(&device) == cudaSuccess) {
         (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);

@@ -60,9 +60,10 @@ bool mix_copies(const HcWeights &m) {
 
 std::size_t mix_bytes(const Linear &l) { return up256(hc_prompt8::int8_bytes(l.rows, l.cols)); }
 
-// The workspace's regions, in order.
+// The workspace's regions, in order; GitHub #942's lever: last, the split's workspace both GEMMs
+// use in turn (ignis_dense_rowscale_split_bytes).
 struct SharedRegions {
-  std::size_t x, gate, up, h, total;
+  std::size_t x, gate, up, h, split, total;
 };
 
 SharedRegions shared_regions(int32_t rows, int32_t hidden, int32_t intermediate) {
@@ -72,12 +73,13 @@ SharedRegions shared_regions(int32_t rows, int32_t hidden, int32_t intermediate)
   out.gate = out.x + ignis_dense_rowscale_activation_bytes(static_cast<uint32_t>(hidden), r);
   out.up = out.gate + up256(static_cast<std::size_t>(rows) * static_cast<std::size_t>(intermediate) * sizeof(float));
   out.h = out.up + up256(static_cast<std::size_t>(rows) * static_cast<std::size_t>(intermediate) * sizeof(float));
-  out.total = out.h + ignis_dense_rowscale_activation_bytes(static_cast<uint32_t>(intermediate), r);
+  out.split = out.h + ignis_dense_rowscale_activation_bytes(static_cast<uint32_t>(intermediate), r);
+  out.total = out.split + ignis_dense_rowscale_split_bytes();
   return out;
 }
 
 // h[i] = BF16(silu(gate[i]) * up[i]), silu(v) = v / (1 + e^-v): the FP8 route's SwiGLU of the fp32
-// products (shared_fp8.cu), on the CUDA cores.
+// products (fp8_gemm_kernel.cuh's swiglu_value, in its gate and up product's epilogue), on the CUDA cores.
 __global__ void swiglu_int8_kernel(const float *__restrict__ gate, const float *__restrict__ up,
                                    __nv_bfloat16 *__restrict__ h, std::size_t count) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -217,8 +219,8 @@ int32_t fn_shared_expert_int8(const MoeWeights &w, int32_t hidden, int32_t inter
   const auto t = static_cast<uint32_t>(tokens), hid = static_cast<uint32_t>(hidden),
              inter = static_cast<uint32_t>(intermediate);
   const ignis_dense_rowscale_output gate_up{gate, inter, 1, inter, 0, up};
-  if (ignis_dense_rowscale_quantize(x, t, hid, base + r.x, stream) != 0 ||
-      ignis_dense_rowscale_gemm(w.shared_gate_up_int8, hid, 2 * inter, base + r.x, t, &gate_up, stream) != 0) {
+  void *split = r.total > r.split ? base + r.split : nullptr;
+  if (ignis_dense_rowscale_linear(x, t, w.shared_gate_up_int8, hid, 2 * inter, base + r.x, split, &gate_up, stream) != 0) {
     return fail(std::string("gate and up: ") + ignis_trellis_last_error());
   }
   const std::size_t count = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(intermediate);
@@ -229,8 +231,7 @@ int32_t fn_shared_expert_int8(const MoeWeights &w, int32_t hidden, int32_t inter
     return fail(std::string("the SwiGLU launch failed: ") + cudaGetErrorString(err));
   }
   const ignis_dense_rowscale_output down{shared, hid, 1, 0, 0, nullptr};
-  if (ignis_dense_rowscale_quantize(h, t, inter, base + r.h, stream) != 0 ||
-      ignis_dense_rowscale_gemm(w.shared_down_int8, inter, hid, base + r.h, t, &down, stream) != 0) {
+  if (ignis_dense_rowscale_linear(h, t, w.shared_down_int8, inter, hid, base + r.h, split, &down, stream) != 0) {
     return fail(std::string("down: ") + ignis_trellis_last_error());
   }
   return 0;

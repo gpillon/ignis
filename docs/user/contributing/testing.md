@@ -406,7 +406,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   their own prompt kernels, whatever the variable says. Any other value
   refuses the load, naming the variable. The integer route is held to its own fp64 bound, and to
   the same bits wherever a prompt is cut into chunks, by
-  `ignis_kernel_moe_experts_test` at both models' sizes.
+  `ignis_kernel_moe_experts_test` at both models' sizes, which also holds its
+  accumulator at each width to the digest the route's first kernels wrote: a
+  faster schedule of the route keeps every bit (GitHub #940).
 - `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
   load's prompt chunks the router of earlier releases back, the comparison a
   speed or KLD measurement of the router needs (GitHub #930); the 0.11

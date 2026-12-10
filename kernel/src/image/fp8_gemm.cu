@@ -1,9 +1,9 @@
 // ignis kernel leaf: the image model's FP8 W8A8 GEMM (spec image-model/02 acceptance 2, GitHub
 // #319) -- OURS (kernel/include/ignis_image_gemm.h; ADR 0051 tier 1). The kernel is
 // fp8_gemm_kernel.cuh's; this unit instantiates the tile configurations the C ABI runs: the default
-// one and (GitHub #693) the 16-token one of the *_tile16 calls. The other configurations exist for
-// the bench's sweep and are built into the test and the bench, never into the leaf
-// (kernel/tests/image_gemm_sweep.cu).
+// one, (GitHub #693) the 16-token one of the *_tile16 calls and (GitHub #941) the shared expert's
+// tiles sized to the call. The other configurations exist for the bench's sweep and are built into
+// the test and the bench, never into the leaf (kernel/tests/image_gemm_sweep.cu).
 
 #include "fp8_gemm_kernel.cuh"
 #include "ignis_image_gemm.h"
@@ -26,8 +26,29 @@ static_assert(GemmTile16Config::BM == IGNIS_IMAGE_GEMM_TILE16_MAX_TOKENS, "the t
 static_assert(GemmTile16Config::BK == GemmDefaultConfig::BK, "the k32 steps of the default tile, in its order");
 std::atomic<uint64_t> g_tile16_launches{0};
 
+// GitHub #941 (spec #937): the shared expert's products on a tile sized to the call. At a 2,048-token
+// chunk its gate and up [2 x 512][2048] launched 64 default tiles on the RTX 5090's 170 SMs, each
+// the whole K: the call's time was one tile's, whatever the rows. The smaller tiles take the same
+// k32 steps in the same order (BK 64, origins at multiples of 16 tokens and 8 rows), so the same bits.
+// The sweep of 2026-12-10 (the prompt FP8 test's timing, 16 to 8,192 rows): 128 x 128 ran each
+// product at least as fast as the default tile at every width (an SM issues as much of it, two CTAs
+// beside each other, at half the grain), so the rule never picks the default tile, which runs when
+// named; the 16-token tile never ran fastest.
+using Gemm128x128Config = TileConfig<128, 128, 64, 3, 2, 4, 2>;
+using Gemm64x64Config = TileConfig<64, 64, 64, 4, 2, 2, 3>;
+using Gemm32x64Config = TileConfig<32, 64, 64, 4, 2, 2, 4>;
+static_assert(Gemm128x128Config::BK == GemmDefaultConfig::BK && Gemm64x64Config::BK == GemmDefaultConfig::BK &&
+                  Gemm32x64Config::BK == GemmDefaultConfig::BK,
+              "the k32 steps of the default tile, in its order");
+// ignis_image_gemm_pick_tile's rule (fp8_linear_tiled.cu's, GitHub #822): a tile no taller than
+// kTallest times the call's tokens, whose grid gives at least kFillTenths / 10 CTA an SM.
+constexpr uint64_t kTallest = 2;
+constexpr uint64_t kFillTenths = 6;
+
 constexpr int kMaxDevices = 64;
 std::atomic<bool> g_prepared[kMaxDevices];
+// The SM count ignis_image_gemm_prepare read, per device: the tile IGNIS_IMAGE_TILE_PICK gives.
+std::atomic<uint32_t> g_sms[kMaxDevices];
 
 int32_t require_prepared(const char *op) {
   int device = 0;
@@ -75,6 +96,52 @@ int32_t tile16_counted(int32_t rc) {
   return rc;
 }
 
+// GitHub #941: the attributes of configuration C's two sized products: its shared memory, and the
+// largest carveout, so that the CTAs an SM the tile is built for fit beside each other.
+template <class C> cudaError_t sized_attributes() {
+  cudaError_t err = cudaSuccess;
+  for (const void *kernel : {reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYF32, false>),
+                             reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYSwiglu, false>)}) {
+    if (err == cudaSuccess) err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+    if (err == cudaSuccess) {
+      err = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    }
+  }
+  return err;
+}
+
+// GitHub #941: `tile`, or for IGNIS_IMAGE_TILE_PICK the tile the device's SM count gives a call of
+// `tokens` tokens and `rows` output rows.
+uint32_t sized_tile(uint32_t tile, uint32_t tokens, uint32_t rows) {
+  if (tile != IGNIS_IMAGE_TILE_PICK) return tile;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) return IGNIS_IMAGE_TILE_128X128;
+  return ignis_image_gemm_pick_tile(g_sms[device].load(std::memory_order_relaxed), tokens, rows);
+}
+
+// GitHub #941: one sized product of MODE on tile `tile` (an IGNIS_IMAGE_TILE_*).
+template <int MODE>
+int32_t sized_launch(const char *op, uint32_t tile, const void *const *weights, const uint32_t *rows, void *const *ys,
+                     uint32_t count, uint32_t cols, const void *codes, const float *scales, uint32_t tokens,
+                     void *stream) {
+  switch (tile) {
+    case IGNIS_IMAGE_TILE_128X256:
+      return gemm_w8a8_launch_one<GemmDefaultConfig, MODE>(op, weights, rows, ys, count, cols, codes, scales, tokens,
+                                                           stream);
+    case IGNIS_IMAGE_TILE_128X128:
+      return gemm_w8a8_launch_one<Gemm128x128Config, MODE>(op, weights, rows, ys, count, cols, codes, scales, tokens,
+                                                           stream);
+    case IGNIS_IMAGE_TILE_64X64:
+      return gemm_w8a8_launch_one<Gemm64x64Config, MODE>(op, weights, rows, ys, count, cols, codes, scales, tokens,
+                                                         stream);
+    case IGNIS_IMAGE_TILE_32X64:
+      return gemm_w8a8_launch_one<Gemm32x64Config, MODE>(op, weights, rows, ys, count, cols, codes, scales, tokens,
+                                                         stream);
+    default:
+      return fail(std::string(op) + ": no tile " + std::to_string(tile));
+  }
+}
+
 }  // namespace
 }  // namespace ignis_image
 
@@ -85,8 +152,15 @@ extern "C" int32_t ignis_image_gemm_prepare(void) {
   cudaError_t err = cudaGetDevice(&device);
   if (err == cudaSuccess) err = gemm_w8a8_set_attributes<GemmDefaultConfig>();
   if (err == cudaSuccess) err = gemm_w8a8_set_attributes<GemmTile16Config>();
+  if (err == cudaSuccess) err = sized_attributes<GemmDefaultConfig>();
+  if (err == cudaSuccess) err = sized_attributes<Gemm128x128Config>();
+  if (err == cudaSuccess) err = sized_attributes<Gemm64x64Config>();
+  if (err == cudaSuccess) err = sized_attributes<Gemm32x64Config>();
+  int sms = 0;
+  if (err == cudaSuccess) err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
   if (err != cudaSuccess) return fail(std::string("ignis_image_gemm_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_image_gemm_prepare: device id out of range");
+  g_sms[device].store(static_cast<uint32_t>(sms), std::memory_order_relaxed);
   g_prepared[device].store(true);
   return 0;
 }
@@ -133,3 +207,37 @@ extern "C" int32_t ignis_image_gemm_w8a8_add_tile16(const void *weight, uint32_t
 }
 
 extern "C" uint64_t ignis_image_gemm_tile16_launches(void) { return g_tile16_launches.load(std::memory_order_relaxed); }
+
+extern "C" uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows) {
+  // The rule's tiles, the largest first; the last is the smallest.
+  constexpr uint32_t kPicked = IGNIS_IMAGE_TILE_32X64 + 1;
+  const uint64_t bm[kPicked] = {Gemm128x128Config::BM, Gemm64x64Config::BM, Gemm32x64Config::BM};
+  const uint64_t bn[kPicked] = {Gemm128x128Config::BN, Gemm64x64Config::BN, Gemm32x64Config::BN};
+  for (uint32_t t = 0; t + 1 < kPicked; ++t) {
+    const uint64_t tiles = (rows + bn[t] - 1) / bn[t] * ((tokens + bm[t] - 1) / bm[t]);
+    if (bm[t] <= kTallest * tokens && tiles * 10 >= static_cast<uint64_t>(sms) * kFillTenths) return t;
+  }
+  return IGNIS_IMAGE_TILE_32X64;
+}
+
+extern "C" int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
+                                               const float *scales, uint32_t tokens, float *y, uint32_t tile,
+                                               void *stream) {
+  const char *op = "ignis_image_gemm_w8a8_tiled";
+  if (require_prepared(op) != 0) return -1;
+  void *ys[1] = {y};
+  return sized_launch<kYF32>(op, sized_tile(tile, tokens, rows), &weight, &rows, ys, 1, cols, codes, scales, tokens,
+                             stream);
+}
+
+extern "C" int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,
+                                                const void *codes, const float *scales, uint32_t tokens, void *h,
+                                                uint32_t tile, void *stream) {
+  const char *op = "ignis_image_gemm_w8a8_swiglu";
+  if (require_prepared(op) != 0) return -1;
+  const void *weights[2] = {gate, up};
+  const uint32_t both[2] = {rows, rows};
+  void *ys[2] = {h, h};
+  return sized_launch<kYSwiglu>(op, sized_tile(tile, tokens, 2 * rows), weights, both, ys, 2, cols, codes, scales,
+                                tokens, stream);
+}

@@ -298,20 +298,27 @@ inline bool shared_expert_takes_fp8(bool prompt_fp8, bool shared_enabled, int32_
 }
 
 // GitHub #941: the workspace a shared expert call of up to `rows` rows takes on FP8 activations
-// (fn_shared_expert_fp8): x's E4M3 codes and scales, the gate and up products in fp32, h's codes
-// and scales, each in a 256-byte allocation.
+// (fn_shared_expert_fp8): x's E4M3 codes and scales and h's, each in a 256-byte allocation.
 std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate);
 
 // GitHub #941: ignis_moe_shared_expert on FP8 activations, for FP8 row-scale gate and up
 // [intermediate][hidden] and down [hidden][intermediate] (`tokens` above the GEMV's rows, at most
 // the rows `workspace` was sized for by shared_fp8_bytes). x BF16 [tokens][hidden] is quantized per
-// token to E4M3; gate and up are one grouped W8A8 launch into fp32; h = BF16(silu(gate) * up) is
-// written to `h` BF16 [tokens][intermediate], quantized per token in its turn, and the down product
-// written to `shared` fp32 [tokens][hidden]. Each row's bytes are its own whatever call holds it.
+// token to E4M3; gate and up are one W8A8 launch whose epilogue writes h = BF16(silu(gate) * up) to
+// `h` BF16 [tokens][intermediate], quantized per token in its turn, and the down product written to
+// `shared` fp32 [tokens][hidden], both products on the tile the device's SM count gives the call.
+// Each row's bytes are its own whatever call holds it, and the route's as first built (GitHub #941).
 // 0, or -1 with fn_set_error. [shared_fp8.cu]
 int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
                              const void *x, int32_t tokens, void *workspace, void *h, float *shared,
                              cudaStream_t stream);
+
+// GitHub #941: ignis_image_quantize_tokens' per-token E4M3 codes and scales of x BF16 [tokens][cols],
+// bit for bit, with each thread holding 8 of a row's values and 256 / (cols / 8) rows a CTA (the
+// shared expert's quantizer): `cols` a multiple of 256 up to 2,048, `x` 16-byte aligned. 0, or -1 with
+// fn_set_error. [shared_fp8.cu]
+int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales,
+                         cudaStream_t stream);
 
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
