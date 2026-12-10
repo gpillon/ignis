@@ -17,6 +17,7 @@
 //     decays, and per value head the triangular solve T = (I + A)^-1 on the CUDA cores in fp32
 //     (A = strictly lower beta_r (k_r . k_c) exp(G_r - G_c), G the chunk's inclusive cumulative
 //     g). It publishes T diag(beta) and the masked decayed Q K^T (P) per chunk and value head.
+//     K K^T and Q K^T go on the tensor cores in the `Products::TensorCores` form (GitHub #933).
 //   - One recurrence, sequential over the chunks: a warp per 16 value rows of a head holds its
 //     slice of S in registers for the whole prompt and per chunk computes
 //       R = V - diag(exp(G)) K S^T,  U = T diag(beta) R,
@@ -57,13 +58,22 @@ constexpr bool runs_by_default(int compute_capability_major) {
   return compute_capability_major == 8 || compute_capability_major == 12;
 }
 
-// The route a load takes (true: ours): `runs_by_default`, unless the process environment's
-// IGNIS_GDN_PREFILL names one, `ours` or `vendored` -- a measurement switch (timing and KLD of
-// both routes on one card), not an operator setting. Read from the operating system's environment
+// The route a load takes (true: ours): `runs_by_default` for a model that takes ours where its
+// card's generation does (`model_takes_ours`: the 27B's and Qwen4-35B-A3B's GDN layers, GitHub
+// #933), the vendored kernels for one that does not (Flash-Next's, until its own KLD and first
+// token decide), unless the process environment's IGNIS_GDN_PREFILL names one, `ours` or
+// `vendored` -- a measurement switch (timing and KLD of both routes on one card), not an operator
+// setting, which names the route of all three models. Read from the operating system's environment
 // at each call (kernel/src/model.cu calls it once per load): on Windows the C runtime's getenv
 // holds a copy taken at start, which a later SetEnvironmentVariable (Rust's std::env::set_var)
 // does not reach. Throws std::invalid_argument, naming the variable, on any other value.
-bool route_for_load(int compute_capability_major);
+bool route_for_load(int compute_capability_major, bool model_takes_ours = true);
+
+// The prepare's products K K^T and Q K^T, over the same f16 normalized keys and queries: in fp32 on
+// the CUDA cores, the 27B's form, which its route keeps bit for bit; or on the tensor cores, f16 x
+// f16 with an fp32 accumulator (GitHub #933: Qwen4-35B-A3B's and Flash-Next's, whose prepare the
+// CUDA cores' form held to shared-memory bandwidth), which moves the last bits of A and P.
+enum class Products { CudaCores, TensorCores };
 
 // The workspace bytes `chunked` takes at `tokens` (any width; 0 for none).
 std::size_t workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads, std::int32_t tokens);
@@ -74,13 +84,18 @@ std::size_t workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads, std
 // `out` BF16 [128, value_heads, T]. value_heads a multiple of qk_heads, at most 8 per q/k head;
 // every tensor contiguous; `workspace` at least `workspace_bytes(..)`, 256-byte aligned. Throws
 // std::invalid_argument on anything else; enqueues on `stream` and does not synchronize.
+// `warps`: the recurrence's warps per CTA, 0 for the device's own (`recurrence_warps`); 2, 4 or 8
+// only to measure the others (kernel/tests/bench_gdn_prefill.cu), the same bits at every width.
+// `products`: the prepare's (`Products`).
 void chunked(const ninfer::Tensor &q, const ninfer::Tensor &k, const ninfer::Tensor &v,
              const ninfer::Tensor &g, const ninfer::Tensor &beta, float scale, const ninfer::Tensor &state_in,
              ninfer::Tensor &state_out, ninfer::Tensor &out, void *workspace, std::size_t workspace_bytes,
-             cudaStream_t stream);
+             cudaStream_t stream, std::int32_t warps = 0, Products products = Products::CudaCores);
 
-// The recurrence's warps per CTA on this device (2, 4 or 8), chosen from its SM count and the
-// occupancy query (ADR 0077, #478); for the tests and the report.
-std::int32_t recurrence_warps();
+// The recurrence's warps per CTA on this device (2, 4 or 8) at `value_heads` (the 27B's 48 unless
+// named), chosen from its SM count and the occupancy query (ADR 0077, #478); for the tests and the
+// report. The first call on a device sets the kernels' attributes, so a load whose prompt chunks
+// are captured (Flash-Next's program, GitHub #933) calls it before any capture.
+std::int32_t recurrence_warps(std::int32_t value_heads = 48);
 
 } // namespace ignis::gdn_prefill

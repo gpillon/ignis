@@ -415,6 +415,14 @@ struct Batch {
   // (fn_linear's `fp8_activations`): a Qwen4-35B-A3B prompt chunk's of the trunk under the load's
   // prefill_dense_activations; false on every other call (a round, a verify pass, the MTP head's).
   bool fp8_activations = false;
+  // HOST: GitHub #933, whether the call's GDN layers run ignis's own GDN prefill
+  // (kernel/src/gdn_prefill.h) where it takes the call, one lane of gdn_prefill::kMinTokens tokens
+  // or more: a prompt chunk's under the load's route (ignis_model::gdn_prefill_ours); false on
+  // every other call. And the lane's slot, the one `slots` holds, so that route reads and writes
+  // the lane's recurrent state in place; -1 when the caller does not name it (the state then goes
+  // through a scratch image, as the vendored route's does).
+  bool gdn_prefill_ours = false;
+  int32_t prompt_slot = -1;
   // HOST: GitHub #855, whether the call copies each layer's selection and lookahead logits to the
   // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under
   // IGNIS_ROUTING_TRACE; false on every other call.

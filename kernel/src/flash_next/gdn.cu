@@ -29,6 +29,7 @@
 
 #include "ignis_fp8_linear.h"
 #include "ignis_seq_internal.h"
+#include "../gdn_prefill.h"
 
 #include "ninfer/ops/gated_delta_net.h"
 
@@ -420,25 +421,50 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
           ninfer::Tensor(beta, ninfer::DType::FP32, {kValueHeads, 1, rows, 1}), scale, /*normalize_qk=*/true,
           states, ninfer::Tensor{}, lane_slots, lane_slots, out, stream);
     } else {
-      void *image = scratch.alloc_bytes(kRecurrentSlotBytes).data;
-      err = slot_copy(state.recurrent, image, kRecurrentSlotBytes, batch.slots, state.slots, true, stream);
-      if (err != cudaSuccess) {
-        fn_set_error(std::string("gdn: state gather failed: ") + cudaGetErrorString(err));
+      // GitHub #933: ignis's own GDN prefill, the 27B's route (kernel/src/gdn_prefill.h), where the
+      // load takes it and the call is wide enough; below gdn_prefill::kMinTokens, or on the vendored
+      // route, the vendored op (its chunked kernels, or its recurrent kernel alone under 64 tokens).
+      // Ours reads and writes the lane's slot in place when the caller names it: no state image.
+      const bool ours = batch.gdn_prefill_ours && rows >= ignis::gdn_prefill::kMinTokens;
+      const bool in_place = ours && batch.prompt_slot >= 0;
+      if (in_place && batch.prompt_slot >= state.slots) {
+        fn_set_error("gdn: the prompt slot " + std::to_string(batch.prompt_slot) + " is outside the pool's " +
+                     std::to_string(state.slots));
         return -1;
+      }
+      void *image = in_place ? static_cast<void *>(state.recurrent + static_cast<std::size_t>(batch.prompt_slot) *
+                                                                         (kRecurrentSlotBytes / sizeof(float)))
+                             : scratch.alloc_bytes(kRecurrentSlotBytes).data;
+      if (!in_place) {
+        err = slot_copy(state.recurrent, image, kRecurrentSlotBytes, batch.slots, state.slots, true, stream);
+        if (err != cudaSuccess) {
+          fn_set_error(std::string("gdn: state gather failed: ") + cudaGetErrorString(err));
+          return -1;
+        }
       }
       ninfer::Tensor state_image(image, ninfer::DType::FP32, {kHeadDim, kHeadDim, kValueHeads});
       ninfer::Tensor out(qkv, ninfer::DType::BF16, {kHeadDim, kValueHeads, rows, 1});
-      ninfer::ops::gated_delta_net(
-          ninfer::Tensor(q, ninfer::DType::BF16, {kHeadDim, kQkHeads, rows, 1}),
-          ninfer::Tensor(k, ninfer::DType::BF16, {kHeadDim, kQkHeads, rows, 1}),
-          ninfer::Tensor(v, ninfer::DType::BF16, {kHeadDim, kValueHeads, rows, 1}),
-          ninfer::Tensor(gf, ninfer::DType::FP32, {kValueHeads, rows, 1, 1}),
-          ninfer::Tensor(beta, ninfer::DType::FP32, {kValueHeads, rows, 1, 1}), scale, /*normalize_qk=*/true,
-          scratch, state_image, state_image, out, stream);
-      err = slot_copy(state.recurrent, image, kRecurrentSlotBytes, batch.slots, state.slots, false, stream);
-      if (err != cudaSuccess) {
-        fn_set_error(std::string("gdn: state scatter failed: ") + cudaGetErrorString(err));
-        return -1;
+      const ninfer::Tensor q_t(q, ninfer::DType::BF16, {kHeadDim, kQkHeads, rows, 1});
+      const ninfer::Tensor k_t(k, ninfer::DType::BF16, {kHeadDim, kQkHeads, rows, 1});
+      const ninfer::Tensor v_t(v, ninfer::DType::BF16, {kHeadDim, kValueHeads, rows, 1});
+      const ninfer::Tensor g_t(gf, ninfer::DType::FP32, {kValueHeads, rows, 1, 1});
+      const ninfer::Tensor beta_t(beta, ninfer::DType::FP32, {kValueHeads, rows, 1, 1});
+      if (ours) {
+        const ninfer::DeviceSpan ws =
+            scratch.alloc_bytes(ignis::gdn_prefill::workspace_bytes(kQkHeads, kValueHeads, rows));
+        // The prepare's products on the tensor cores: this program's form (gdn_prefill.h Products).
+        ignis::gdn_prefill::chunked(q_t, k_t, v_t, g_t, beta_t, scale, state_image, state_image, out, ws.data,
+                                    ws.bytes, stream, 0, ignis::gdn_prefill::Products::TensorCores);
+      } else {
+        ninfer::ops::gated_delta_net(q_t, k_t, v_t, g_t, beta_t, scale, /*normalize_qk=*/true, scratch, state_image,
+                                     state_image, out, stream);
+      }
+      if (!in_place) {
+        err = slot_copy(state.recurrent, image, kRecurrentSlotBytes, batch.slots, state.slots, false, stream);
+        if (err != cudaSuccess) {
+          fn_set_error(std::string("gdn: state scatter failed: ") + cudaGetErrorString(err));
+          return -1;
+        }
       }
     }
 
@@ -532,11 +558,17 @@ std::size_t fn_gdn_layer_scratch_bytes(const Geometry &g, int32_t rows) {
   if (rows <= 0) return 0;
   std::size_t bytes = gdn::activation_bytes(g.gdn_value_heads, rows);
   if (rows > 1) {
-    // A prefill call's recurrent state image and the chunked recurrence's workspace (a decode
-    // call of several lanes takes neither: counted anyway, the rows alone cannot tell them apart).
-    bytes += gdn::aligned(gdn::recurrent_slot_bytes(g.gdn_value_heads)) +
-             ninfer::ops::gated_delta_net_workspace_capacity_bytes(gdn::kQkHeads, g.gdn_value_heads, true, 1, rows) +
-             256;
+    // A prefill call's recurrent state image and the chunked recurrence's workspace, the vendored
+    // op's or, from gdn_prefill::kMinTokens rows (GitHub #933), ours, whichever the call takes; ours
+    // is the smaller at every width it runs (test_gdn_prefill), so either route plans the same
+    // bytes. A decode call of several lanes takes neither: counted anyway, the rows alone cannot
+    // tell them apart.
+    const std::size_t vendored =
+        ninfer::ops::gated_delta_net_workspace_capacity_bytes(gdn::kQkHeads, g.gdn_value_heads, true, 1, rows);
+    const std::size_t ours = rows >= ignis::gdn_prefill::kMinTokens
+                                 ? ignis::gdn_prefill::workspace_bytes(gdn::kQkHeads, g.gdn_value_heads, rows)
+                                 : 0;
+    bytes += gdn::aligned(gdn::recurrent_slot_bytes(g.gdn_value_heads)) + std::max(vendored, ours) + 256;
   }
   return bytes;
 }

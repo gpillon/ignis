@@ -16,9 +16,12 @@
 // at most 2^-9 relative and about 2^-9 / sqrt(3) RMS. The vendored path stores five bf16
 // intermediates between the inputs and a row (q and k normalized, W or U, the new values, the
 // chunk's state) and the output itself, and its rows land at 2.6 x 2^-9 RMS (measured, printed),
-// their worst over 20,480 rows at about 4.6 times that, the tail of the same spread. So:
-//   - kRmsBound = 4 x 2^-9 on each path's RMS row error against fp64, and kWorstBound = 16 x 2^-9
-//     on its worst row; kRmsBound on each carried state;
+// their worst over 20,480 rows at about 4.6 times that, the tail of the same spread; at
+// Qwen4-35B-A3B's shape one call's worst over 10,240 rows reached 6.9 times it (17.8 x 2^-9 on
+// the RTX 5090, GitHub #933), the same RMS. So:
+//   - kRmsBound = 4 x 2^-9 on each path's RMS row error against fp64, kWorstBound = 16 x 2^-9 on
+//     our worst row and kVendoredWorstBound = 24 x 2^-9 on the vendored path's, whose tail is
+//     the wider; kRmsBound on each carried state;
 //   - ours no farther from fp64 than the vendored path, worst row and RMS each, wherever the
 //     vendored op runs its chunked kernels (64 tokens and more; below, it runs its fp32
 //     recurrent kernel, and so does the layer body). Ours rounds to f16, 2^-11 per operand, q and
@@ -26,9 +29,9 @@
 //     folded into fp32; only its bf16 output is a bf16 rounding. Measured on the RTX 5090 its
 //     rows land at 0.93 x 2^-9 RMS (the output's own rounding) and its states about six times
 //     closer to fp64 than the vendored path's;
-//   - ours against the vendored path on all 48 heads: every row within the triangle
-//     inequality's sum of the two paths' bounds, 2 x kWorstBound (RMS 2 x kRmsBound), and every
-//     carried state within 2 x kRmsBound.
+//   - ours against the vendored path on every head: every row within the triangle
+//     inequality's sum of the two paths' bounds, kWorstBound + kVendoredWorstBound (RMS 2 x
+//     kRmsBound), and every carried state within 2 x kRmsBound.
 //
 // The cases: one call at each of the 27B's prefill chunks, 1024, 2048 and 4096, from a nonzero
 // state; three calls in a row, 4096, 4096 and 777 (a ragged remainder chunk), the state carried in
@@ -37,8 +40,18 @@
 // inputs stress the solve: consecutive keys strongly correlated (a shared direction plus noise),
 // beta up to 0.999, decays from 0.002 to 3 per token, values of different sizes per head.
 //
+// The 27B's shape, 16 q/k heads and 48 value heads, is Flash-Next's too. GitHub #933: CMake builds
+// the test a second time at Qwen4-35B-A3B's, 32 value heads (two per q/k head), with
+// IGNIS_TEST_QWEN4_35B_A3B (CTest `ignis_kernel_gdn_prefill_qwen4_test`): the same bounds, at its
+// prompt chunk and solo widths, 2048, 4096 and 8192, the state carried over 8192, 2048 and 777,
+// and the same short ragged calls. Ours runs in both forms of the prepare's products
+// (gdn_prefill.h Products: the 27B's on the CUDA cores, Qwen4-35B-A3B's and Flash-Next's on the
+// tensor cores), each held to the same bounds.
+//
 // The route per GPU generation and its measurement switch, IGNIS_GDN_PREFILL, are checked on the
-// host: the generation's default, both names, and another value refused by name.
+// host: the generation's default, both names, and another value refused by name; and (GitHub #933)
+// a model that does not take ours by default, Flash-Next's, on the vendored kernels unless the
+// switch names ours.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE, so a missing or busy GPU fails this
 // test rather than skipping it.
@@ -58,6 +71,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -77,18 +91,31 @@ using namespace moe_test;
 
 namespace {
 
-// The 27B's GDN geometry (crates/core/src/compute.rs `ModelConfig::qwen38_27b`).
+// The 27B's GDN geometry (crates/core/src/compute.rs `ModelConfig::qwen38_27b`), Flash-Next's too;
+// or Qwen4-35B-A3B's (kernel/src/flash_next/heads.h).
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+constexpr const char *kShape = "Qwen4-35B-A3B";
+constexpr int32_t kQkHeads = 16, kValueHeads = 32, kDim = 128;
+#else
+constexpr const char *kShape = "the 27B and Flash-Next";
 constexpr int32_t kQkHeads = 16, kValueHeads = 48, kDim = 128;
+#endif
 constexpr int32_t kGroup = kValueHeads / kQkHeads;
 constexpr int32_t kStateFloats = kDim * kDim * kValueHeads;
 const float kScale = 1.0f / std::sqrt(static_cast<float>(kDim));
-// The value heads the fp64 recurrence runs on.
+// The value heads the fp64 recurrence runs on: two q/k groups whole or in part, the first and the
+// last head.
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+constexpr int32_t kRefHeads[] = {0, 1, 2, 17, 31};
+#else
 constexpr int32_t kRefHeads[] = {0, 1, 2, 25, 47};
+#endif
 constexpr int32_t kRefCount = sizeof(kRefHeads) / sizeof(kRefHeads[0]);
 
 // The bounds the header argues.
 constexpr double kRmsBound = 4.0 * 0x1p-9;
 constexpr double kWorstBound = 16.0 * 0x1p-9;
+constexpr double kVendoredWorstBound = 24.0 * 0x1p-9;
 
 struct Inputs {
   std::vector<uint16_t> q, k, v;  // BF16 [T][heads][128]
@@ -205,6 +232,15 @@ void check_route() {
   set_environment(kSwitch, "ours");
   check(ignis::gdn_prefill::route_for_load(8), "IGNIS_GDN_PREFILL=ours runs ours on 8.x");
   check(ignis::gdn_prefill::route_for_load(12), "IGNIS_GDN_PREFILL=ours runs ours on Blackwell");
+  // GitHub #933: a model that does not take ours by default (Flash-Next's) runs the vendored kernels
+  // on every generation, ours only when the switch names it.
+  set_environment(kSwitch, nullptr);
+  check(!ignis::gdn_prefill::route_for_load(8, false), "a model that does not take ours runs the vendored kernels on 8.x");
+  check(!ignis::gdn_prefill::route_for_load(12, false), "a model that does not take ours runs the vendored kernels on Blackwell");
+  set_environment(kSwitch, "ours");
+  check(ignis::gdn_prefill::route_for_load(12, false), "IGNIS_GDN_PREFILL=ours runs ours on a model that does not take it");
+  set_environment(kSwitch, "vendored");
+  check(!ignis::gdn_prefill::route_for_load(12, true), "IGNIS_GDN_PREFILL=vendored runs the vendored kernels on a model that takes ours");
   set_environment(kSwitch, "fp16");
   bool refused = false;
   try {
@@ -271,13 +307,15 @@ Result run_vendored(const Inputs &in, int32_t T, const std::vector<float> &state
   return download_call(d, T);
 }
 
-// Ours, the same call: the state in place, the workspace the op asks for.
+// Ours, the same call: the state in place, the workspace the op asks for; `warps` 0 for the
+// device's own warps per CTA; `products` the prepare's form.
 Result run_ours(const Inputs &in, int32_t T, const std::vector<float> &state, const DeviceBytes &workspace,
-                cudaStream_t stream) {
+                cudaStream_t stream, int32_t warps = 0,
+                ignis::gdn_prefill::Products products = ignis::gdn_prefill::Products::CudaCores) {
   Device d = upload_call(in, T, state);
   Tensors t = tensors(d, T);
   ignis::gdn_prefill::chunked(t.q, t.k, t.v, t.g, t.beta, kScale, t.state, t.state, t.out, workspace.p,
-                              workspace.bytes, stream);
+                              workspace.bytes, stream, warps, products);
   return download_call(d, T);
 }
 
@@ -393,8 +431,12 @@ void check_distance(const std::string &what, const Distance &d, double worst_bou
 void run_case(const char *name, const std::vector<int32_t> &calls, uint32_t stream, ninfer::DeviceArena &arena,
               const DeviceBytes &workspace, cudaStream_t cuda) {
   std::printf("  %s\n", name);
+  using ignis::gdn_prefill::Products;
+  // Ours in each form of the prepare's products (gdn_prefill.h Products), each carrying its own state.
+  constexpr Products kForms[2] = {Products::CudaCores, Products::TensorCores};
+  const char *const kFormName[2] = {"ours", "ours (tensor-core prepare)"};
   std::vector<float> s_vendored = initial_state();
-  std::vector<float> s_ours = s_vendored;
+  std::vector<float> s_ours[2] = {s_vendored, s_vendored};
   std::vector<std::vector<double>> s_ref(kRefCount);
   for (int r = 0; r < kRefCount; ++r) {
     s_ref[r].assign(s_vendored.begin() + static_cast<std::ptrdiff_t>(kRefHeads[r]) * kDim * kDim,
@@ -409,29 +451,35 @@ void run_case(const char *name, const std::vector<int32_t> &calls, uint32_t stre
       workers.emplace_back([&, r] { reference_head(in, T, kRefHeads[r], s_ref[r], o_ref[r]); });
     }
     const Result vendored = run_vendored(in, T, s_vendored, arena, cuda);
-    const Result ours = run_ours(in, T, s_ours, workspace, cuda);
+    Result ours[2];
+    for (int f = 0; f < 2; ++f) ours[f] = run_ours(in, T, s_ours[f], workspace, cuda, 0, kForms[f]);
     for (auto &w : workers) w.join();
     const std::string at = "call " + std::to_string(c + 1) + " (T=" + std::to_string(T) + ")";
     const Distance v_rows = rows_vs_reference(vendored.out, T, o_ref);
     const Distance v_state = states_vs_reference(vendored.state, s_ref);
-    const Distance o_rows = rows_vs_reference(ours.out, T, o_ref);
-    const Distance o_state = states_vs_reference(ours.state, s_ref);
-    check_distance(at + " vendored rows vs fp64", v_rows, kWorstBound, kRmsBound);
+    check_distance(at + " vendored rows vs fp64", v_rows, kVendoredWorstBound, kRmsBound);
     check_distance(at + " vendored state vs fp64", v_state, kRmsBound, kRmsBound);
-    check_distance(at + " ours rows vs fp64", o_rows, kWorstBound, kRmsBound);
-    check_distance(at + " ours state vs fp64", o_state, kRmsBound, kRmsBound);
-    // Below kMinTokens the vendored op runs its fp32 recurrent kernel alone, and so does the layer
-    // body (ours is not called there): only the chunked kernels it replaces are the yardstick.
-    if (T >= ignis::gdn_prefill::kMinTokens) {
-      check(o_rows.worst <= v_rows.worst && o_rows.rms() <= v_rows.rms(), at + ": our rows are farther from fp64");
-      check(o_state.worst <= v_state.worst && o_state.rms() <= v_state.rms(), at + ": our state is farther from fp64");
+    for (int f = 0; f < 2; ++f) {
+      const std::string who = at + " " + kFormName[f];
+      const Distance o_rows = rows_vs_reference(ours[f].out, T, o_ref);
+      const Distance o_state = states_vs_reference(ours[f].state, s_ref);
+      check_distance(who + " rows vs fp64", o_rows, kWorstBound, kRmsBound);
+      check_distance(who + " state vs fp64", o_state, kRmsBound, kRmsBound);
+      // Below kMinTokens the vendored op runs its fp32 recurrent kernel alone, and so does the layer
+      // body (ours is not called there): only the chunked kernels it replaces are the yardstick.
+      if (T >= ignis::gdn_prefill::kMinTokens) {
+        check(o_rows.worst <= v_rows.worst && o_rows.rms() <= v_rows.rms(), who + ": rows farther from fp64 than vendored");
+        check(o_state.worst <= v_state.worst && o_state.rms() <= v_state.rms(),
+              who + ": state farther from fp64 than vendored");
+      }
+      const std::string heads = ", " + std::to_string(kValueHeads) + " heads";
+      check_distance(who + " vs vendored rows" + heads, rows_vs_vendored(ours[f].out, vendored.out, T),
+                     kWorstBound + kVendoredWorstBound, 2 * kRmsBound);
+      check_distance(who + " vs vendored state" + heads, states_vs_vendored(ours[f].state, vendored.state),
+                     2 * kRmsBound, 2 * kRmsBound);
+      s_ours[f] = ours[f].state;
     }
-    check_distance(at + " ours vs vendored rows, 48 heads", rows_vs_vendored(ours.out, vendored.out, T),
-                   2 * kWorstBound, 2 * kRmsBound);
-    check_distance(at + " ours vs vendored state, 48 heads", states_vs_vendored(ours.state, vendored.state),
-                   2 * kRmsBound, 2 * kRmsBound);
     s_vendored = vendored.state;
-    s_ours = ours.state;
   }
 }
 
@@ -442,14 +490,20 @@ int main() {
   MOE_CUDA(cudaGetDevice(&device));
   cudaDeviceProp prop{};
   MOE_CUDA(cudaGetDeviceProperties(&prop, device));
-  std::printf("gdn_prefill: sm_%d%d\n", prop.major, prop.minor);
+  std::printf("gdn_prefill: sm_%d%d, %s's shape (%d q/k heads, %d value heads)\n", prop.major, prop.minor, kShape,
+              kQkHeads, kValueHeads);
   cudaStream_t stream = nullptr;
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  constexpr int32_t kWidest = 8192;
+#else
+  constexpr int32_t kWidest = 4096;
+#endif
   ninfer::DeviceArena arena(
-      ninfer::ops::gated_delta_net_workspace_capacity_bytes(kQkHeads, kValueHeads, /*normalize_qk=*/true, 1, 4096));
+      ninfer::ops::gated_delta_net_workspace_capacity_bytes(kQkHeads, kValueHeads, /*normalize_qk=*/true, 1, kWidest));
 
-  DeviceBytes workspace(ignis::gdn_prefill::workspace_bytes(kQkHeads, kValueHeads, 4096));
-  std::printf("gdn_prefill: the recurrence runs %d warps per CTA here\n", ignis::gdn_prefill::recurrence_warps());
+  DeviceBytes workspace(ignis::gdn_prefill::workspace_bytes(kQkHeads, kValueHeads, kWidest));
+  std::printf("gdn_prefill: the recurrence runs %d warps per CTA here\n", ignis::gdn_prefill::recurrence_warps(kValueHeads));
 
   // The load reserves our workspace at the prefill chunk in place of the vendored op's
   // (kernel/src/model.cu's gdn_layer_scratch_bytes): at every width the body sends here it must not
@@ -469,11 +523,38 @@ int main() {
     }
   }
 
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  run_case("chunk 2048", {2048}, 2000, arena, workspace, stream);
+  run_case("solo width 4096", {4096}, 3000, arena, workspace, stream);
+  run_case("solo width 8192", {8192}, 6000, arena, workspace, stream);
+  run_case("calls 8192, 2048, 777 (the state carried in place)", {8192, 2048, 777}, 4000, arena, workspace, stream);
+#else
   run_case("chunk 1024", {1024}, 1000, arena, workspace, stream);
   run_case("chunk 2048", {2048}, 2000, arena, workspace, stream);
   run_case("chunk 4096", {4096}, 3000, arena, workspace, stream);
   run_case("chunks 4096, 4096, 777 (the state carried in place)", {4096, 4096, 777}, 4000, arena, workspace, stream);
+#endif
   run_case("ragged 64, 100, 1000, 40", {64, 100, 1000, 40}, 5000, arena, workspace, stream);
+
+  // GitHub #933: the recurrence's warps per CTA move no bit (chunked's `warps`, which the bench
+  // measures each of): 2, 4 and 8 against the device's own choice, output and state, in both forms
+  // of the prepare's products; and the two forms do differ (the comparisons above have power).
+  {
+    const int32_t T = 2048;
+    const Inputs in = make_inputs(7000, T);
+    const std::vector<float> s0 = initial_state();
+    for (const auto products : {ignis::gdn_prefill::Products::CudaCores, ignis::gdn_prefill::Products::TensorCores}) {
+      const Result own = run_ours(in, T, s0, workspace, stream, 0, products);
+      for (const int32_t warps : {2, 4, 8}) {
+        const Result r = run_ours(in, T, s0, workspace, stream, warps, products);
+        check(r.out == own.out && std::memcmp(r.state.data(), own.state.data(), r.state.size() * 4) == 0,
+              std::to_string(warps) + " warps per CTA: the device's choice's output and state, bit for bit");
+      }
+    }
+    check(run_ours(in, T, s0, workspace, stream).out !=
+              run_ours(in, T, s0, workspace, stream, 0, ignis::gdn_prefill::Products::TensorCores).out,
+          "the two forms of the prepare's products are not the same bits");
+  }
 
   check_route();
 
