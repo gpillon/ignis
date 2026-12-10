@@ -1549,6 +1549,13 @@ fn compare_ways(names: &[&str], args: &[String]) -> Result<Vec<Way>, String> {
     Ok(ways)
 }
 
+/// GitHub #886: whether the last way is a build again with the speed options
+/// on; GitHub #929: not merely one way more than the builds, which a run at
+/// several solo widths has without them.
+fn compare_has_speed_options(ways: &[Way]) -> bool {
+    ways.last().is_some_and(|way| way.words.ends_with(&ignis_bench::qwen4_compare::SPEED_OPTIONS_WORDS.map(String::from)))
+}
+
 /// GitHub #850: the artifact each build loads (`names`, in `--baseline`,
 /// `--candidate` order): its own `--<name>-artifact`, else the run's
 /// `--artifact`; a build with neither is refused.
@@ -1633,7 +1640,7 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
     let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
     opts.build_artifacts = ways.iter().map(|way| artifacts[way.build].display().to_string()).collect();
-    opts.speed_options = ways.len() > exes.len();
+    opts.speed_options = compare_has_speed_options(&ways);
     if args.iter().any(|a| a == "--smoke") {
         opts = opts.smallest();
     }
@@ -2892,8 +2899,10 @@ mod tests {
                 way("candidate-solo8192-speed-options", 1, &["--model-max-context", "4096", solo, "8192", "--speed-options", "on"]),
             ]
         );
+        assert!(compare_has_speed_options(&ways));
         let auto = compare_ways(&["baseline"], &argv(&["--solo-widths", "auto,4096", "--exact-only"])).unwrap();
         assert_eq!(auto.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["baseline-soloauto", "baseline-solo4096"]);
+        assert!(!compare_has_speed_options(&auto), "more ways than builds, none of them with the speed options");
         for refused in ["0", "wide", "2048,"] {
             assert!(compare_ways(&["baseline"], &argv(&["--solo-widths", refused])).unwrap_err().starts_with("--solo-widths "), "{refused}");
         }
