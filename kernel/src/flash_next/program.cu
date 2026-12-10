@@ -680,11 +680,14 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     }
     const ignis_moe_slot *slots = ignis_residency_slot_table(fn.residency, static_cast<uint32_t>(l));
     const ignis_moe_workspace workspace = moe_workspace(fn);
+    // GitHub #939: NULL, an NVFP4 load's prompt rows by each row's own scale.
     const ignis_moe_nvfp4_scales *scales =
-        static_cast<std::size_t>(l) < fn.nvfp4_scales.size() ? &fn.nvfp4_scales[static_cast<std::size_t>(l)] : nullptr;
+        static_cast<std::size_t>(l) < fn.nvfp4_scales.size() && fn.nvfp4_prompt.static_scales
+            ? &fn.nvfp4_scales[static_cast<std::size_t>(l)]
+            : nullptr;
     const int32_t experts = fn_moe_experts(fn.expert_format, phase == IGNIS_RESIDENCY_DECODE, x,
-                                           static_cast<uint32_t>(rows), ids, weights, slots, scales, workspace, acc,
-                                           stream);
+                                           static_cast<uint32_t>(rows), ids, weights, slots, scales,
+                                           fn.nvfp4_prompt.reference, workspace, acc, stream);
     // The routed accumulator must be zero on every op's entry (ignis_moe.h); a failure before
     // the combine re-zeroes what the experts added, or the next call would add into it.
     const auto fail_moe = [&](const std::string &what, const std::string &detail) {
@@ -768,7 +771,8 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
                        const float *weights, const ignis_moe_slot *slots, const ignis_moe_nvfp4_scales *scales,
-                       const ignis_moe_workspace &workspace, int64_t *acc, cudaStream_t stream) {
+                       bool nvfp4_reference, const ignis_moe_workspace &workspace, int64_t *acc,
+                       cudaStream_t stream) {
   switch (format) {
     case IGNIS_MOE_FORMAT_TRELLIS:
       return decode ? fn_moe_experts_decode(x, rows, ids, weights, slots, workspace, acc, stream)
@@ -776,9 +780,13 @@ int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t row
     case IGNIS_MOE_FORMAT_NVFP4:
       // Decode and verify rows on the tensor-core kernel (GitHub #849), held to #847's reference
       // ignis_moe_nvfp4_experts_decode by test_moe_nvfp4_decode.
-      return decode ? decode_in_launches(ignis_moe_nvfp4_experts_decode_mma, x, rows, ids, weights, slots, workspace,
-                                         acc, stream)
-                    : ignis_moe_nvfp4_experts_prefill_mma(x, rows, ids, weights, slots, scales, &workspace, acc, stream);
+      if (decode) {
+        return decode_in_launches(ignis_moe_nvfp4_experts_decode_mma, x, rows, ids, weights, slots, workspace, acc,
+                                  stream);
+      }
+      // GitHub #939: prompt rows on #847's reference kernels under IGNIS_NVFP4_PROMPT_KERNEL=reference.
+      return (nvfp4_reference ? ignis_moe_nvfp4_experts_prefill : ignis_moe_nvfp4_experts_prefill_mma)(
+          x, rows, ids, weights, slots, scales, &workspace, acc, stream);
     default:
       return -1;  // refused at load (fn_expert_format_refusal)
   }
@@ -968,6 +976,13 @@ uint32_t max_decode_lanes() {
 
 bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", true, {{"0", false}, {"1", true}}); }
 
+Nvfp4Prompt nvfp4_prompt_switches() {
+  Nvfp4Prompt p;
+  p.static_scales = ignis::named_switch("IGNIS_NVFP4_PROMPT_SCALES", true, {{"static", true}, {"token", false}});
+  p.reference = ignis::named_switch("IGNIS_NVFP4_PROMPT_KERNEL", false, {{"mma", false}, {"reference", true}});
+  return p;
+}
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1029,6 +1044,21 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     if (std::string why = fn_expert_format_refusal(table, format, routed, fn->g.moe(), activation_scales);
         !why.empty()) {
       *error = std::move(why);
+      return nullptr;
+    }
+  }
+  // GitHub #939: an NVFP4 load reads its prompt rows' switches; a load whose routed experts are
+  // trellis runs neither, so it never reads them.
+  if (fn->expert_format == IGNIS_MOE_FORMAT_NVFP4) {
+    try {
+      fn->nvfp4_prompt = nvfp4_prompt_switches();
+    } catch (const std::invalid_argument &e) {
+      *error = e.what();
+      return nullptr;
+    }
+    if (!fn->nvfp4_prompt.static_scales && !fn->nvfp4_prompt.reference) {
+      *error = "IGNIS_NVFP4_PROMPT_SCALES=token runs on the reference kernels alone in this build: set "
+               "IGNIS_NVFP4_PROMPT_KERNEL=reference beside it";
       return nullptr;
     }
   }

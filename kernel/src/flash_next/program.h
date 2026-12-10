@@ -69,6 +69,18 @@ uint32_t max_decode_lanes();
 // Throws std::invalid_argument, naming the variable, on any other value.
 bool fixed_slots_switch();
 
+// GitHub #939: how a load's NVFP4 routed experts run prompt rows, read at each load from two
+// switches (process_environment.h). IGNIS_NVFP4_PROMPT_SCALES: unset or `static`, the layer's
+// static activation scales; `token`, each row's own (ignis_moe.h). IGNIS_NVFP4_PROMPT_KERNEL, a
+// measurement switch: unset or `mma`, the tensor-core kernel; `reference`, #847's reference
+// kernels, the oracle served. Each throws std::invalid_argument, naming the variable, on any other
+// value.
+struct Nvfp4Prompt {
+  bool static_scales = true;
+  bool reference = false;
+};
+Nvfp4Prompt nvfp4_prompt_switches();
+
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
 struct Sizes {
@@ -101,6 +113,8 @@ struct FlashNextModel {
   // refused at bind (fn_expert_format_refusal). Copied at bind from the load options'
   // nvfp4_activation_scales, as the checkpoint stores them.
   std::vector<ignis_moe_nvfp4_scales> nvfp4_scales;
+  // GitHub #939: an NVFP4 load's prompt rows, the switches read at bind (nvfp4_prompt_switches).
+  Nvfp4Prompt nvfp4_prompt;
   // GitHub #856: set by finish_load when the residency's slot tables are fixed
   // (ignis_residency_slots_fixed) and IGNIS_FN_FIXED_SLOTS does not turn it off: every call's
   // MoE then reads them with the router's own selection and runs no residency step.

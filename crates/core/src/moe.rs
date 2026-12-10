@@ -374,8 +374,9 @@ pub fn nvfp4_record_bytes(geometry: &MoeGeometry, projection: u32) -> Result<u64
     Ok(bytes)
 }
 
-/// The NVFP4 activation quantizer alone (ignis_moe.h): `rows` BF16 rows of `width` by `scale`
-/// into E2M1 codes `[rows][width / 2]` and E4M3 block scales `[rows][width / 16]`.
+/// The NVFP4 activation quantizer alone (ignis_moe.h): `rows` BF16 rows of `width` by `scale`,
+/// or with a `scale` of 0 each row by its own (GitHub #939), into E2M1 codes `[rows][width / 2]`
+/// and E4M3 block scales `[rows][width / 16]`.
 ///
 /// # Safety
 /// Every pointer is a device pointer of the size the shapes imply; `codes` 4-byte aligned.
@@ -410,7 +411,7 @@ pub unsafe fn nvfp4_experts_decode(
 }
 
 /// Qwen4-35B-A3B's routed experts in NVFP4 on prompt rows (W4A4, by the layer's activation
-/// `scales`), into the fixed-point `acc`.
+/// `scales`, or with `None` each row by its own scale, GitHub #939), into the fixed-point `acc`.
 ///
 /// # Safety
 /// Every pointer is a device pointer of the size `tokens` and the workspace plan imply.
@@ -420,11 +421,12 @@ pub unsafe fn nvfp4_experts_prefill(
     ids: *const i32,
     weights: *const f32,
     slots: *const MoeSlot,
-    scales: &Nvfp4Scales,
+    scales: Option<&Nvfp4Scales>,
     workspace: &MoeWorkspace,
     acc: *mut i64,
     stream: *mut c_void,
 ) -> Result<(), String> {
+    let scales = scales.map_or(std::ptr::null(), |s| s as *const Nvfp4Scales);
     check(unsafe {
         ffi::ignis_moe_nvfp4_experts_prefill(x, tokens, ids, weights, slots, scales, workspace, acc, stream)
     })

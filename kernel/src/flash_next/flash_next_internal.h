@@ -581,12 +581,14 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 // NVFP4's tensor-core entries the same way, ignis_moe_nvfp4_experts_decode_mma (GitHub #849) in
 // launches of workspace.decode_tokens rows too and ignis_moe_nvfp4_experts_prefill_mma (GitHub
 // #848) with its prompt rows quantized by the layer's activation `scales` (NULL for a trellis
-// table).
+// table; for an NVFP4 one, GitHub #939, each row by its own scale), or with `nvfp4_reference`
+// #847's reference kernel ignis_moe_nvfp4_experts_prefill in its place.
 // A format this build has no entries for never reaches it, its load refused by
 // fn_expert_format_refusal. 0, or -1 with ignis_moe_last_error().
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
                        const float *weights, const ignis_moe_slot *slots, const ignis_moe_nvfp4_scales *scales,
-                       const ignis_moe_workspace &workspace, int64_t *acc, cudaStream_t stream);
+                       bool nvfp4_reference, const ignis_moe_workspace &workspace, int64_t *acc,
+                       cudaStream_t stream);
 
 // "" when this build runs `table` (its slot table's name; `routed` for the routed experts', else
 // the MTP head's) in `format` on a model of `geometry`, else why not, by the format's name: NVFP4

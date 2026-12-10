@@ -376,6 +376,27 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
+- `IGNIS_NVFP4_PROMPT_SCALES=token|static` picks, at each load of
+  Qwen4-35B-A3B's NVFP4 file, the scale its routed experts quantize a prompt
+  row's activations by, the gate and up input and the down input alike:
+  each row's own, from its largest value (`token`), or each layer's static
+  scale from the checkpoint (`static`, or unset). In this build `token` runs
+  on the reference kernels alone, so it needs
+  `IGNIS_NVFP4_PROMPT_KERNEL=reference` beside it, and a load without it is
+  refused, naming both variables. Decode and verify rows multiply the
+  experts by 16-bit activations, which neither value moves. Each row's own
+  scale gives a row's bits whatever the rows beside it
+  (`crates/core/tests/moe_nvfp4_gpu.rs`). A load of the trellis file never
+  reads it; any other value refuses an NVFP4 load, naming the variable.
+- `IGNIS_NVFP4_PROMPT_KERNEL=mma|reference` picks, at each load of
+  Qwen4-35B-A3B's NVFP4 file, the kernels its prompt rows' routed experts run
+  on: the FP4 tensor cores' (`mma`, or unset), or the reference kernels they
+  are held to (`reference`), slow by design, on the CUDA cores, so that a
+  quality measurement reads the arithmetic itself
+  (`ignis_kernel_moe_nvfp4_mma_test` holds the two). A load of the trellis
+  file never reads it; any other value refuses an NVFP4 load, naming the
+  variable. Under `ignis-bench qwen4-compare` both reach the server through
+  `--baseline-env` (or `--candidate-env`).
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection
