@@ -742,11 +742,12 @@ MMA with an INT8 activation. The default route of the 8.x cards (GitHub #515).
 **GDN prefill**:
 A GDN layer's pass over a prefill span of 64 tokens or more: the chunked
 delta rule, which carries the sequence's GDN slot from the span's first token
-to its last. The 27B's has two routes: ignis's own (ADR 0080), every card's
-route, and the vendored chunked kernels, which run only when
-the measurement switch names them and stay the oracle of ignis's; Flash-Next's
-and Qwen4-35B-A3B's GDN prefill keeps its own vendored kernels whatever the
-switch says. A shorter span runs the vendored recurrent kernel on every model,
+to its last. It has two routes: ignis's own (ADR 0080), every card's route on
+the 27B and, from 0.12.0, on Qwen4-35B-A3B, and the vendored chunked kernels,
+which stay the oracle of ignis's and run there only when the measurement
+switch names them. Flash-Next's GDN prefill keeps the vendored kernels, ignis's
+one switch away, until its own KLD and first token are measured. A shorter
+span runs the vendored recurrent kernel on every model,
 and so does a decode or verify round on the 27B. On Flash-Next and
 Qwen4-35B-A3B a decode or verify round whose
 shape the GDN decode chain takes runs the chain's recurrence kernels instead,

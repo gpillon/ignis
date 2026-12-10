@@ -48,6 +48,7 @@
 #include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
+#include "../gdn_prefill.h"
 #include "../moe_common.cuh"
 #include "../permitted_tokens.h"
 #include "../process_environment.h"
@@ -1236,6 +1237,16 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = e.what();
     return -1;
   }
+  // GitHub #933: ignis's own GDN prefill sets its kernels' attributes on the device here, outside
+  // any prompt chunk's capture (prefill_graph.h), and refuses a card it fits on no SM of.
+  if (model.gdn_prefill_ours) {
+    try {
+      (void)ignis::gdn_prefill::recurrence_warps(g.gdn_value_heads);
+    } catch (const std::exception &e) {
+      *error = std::string("ignis's own GDN prefill: ") + e.what();
+      return -1;
+    }
+  }
   // GitHub #855: the measurement switch IGNIS_ROUTING_TRACE=<dir> (routing_trace.h): every plain
   // decode round's routing recorded to a file of its own there. It records the lookahead, which only
   // the residency step runs, and plain rounds alone, so a load whose slot tables are fixed, or that
@@ -1565,6 +1576,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
       // `0`; the MTP head's entries (below) append their keys and score nothing.
       batch.indexer_mma = fn.prompt_indexer_mma;
+      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place.
+      batch.gdn_prefill_ours = model->gdn_prefill_ours;
+      batch.prompt_slot = seq->slot;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are
