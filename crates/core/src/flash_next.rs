@@ -210,18 +210,6 @@ impl EngineOptions {
         }
     }
 
-    /// GitHub #934: the shape whose prefill scratch an image encodes in --
-    /// [`Self::load_shape`], at the chunk under the solo read's loan, whose
-    /// scratch between solo reads is the chunk's -- for the item bound
-    /// ([`crate::model_load::plan_flash_next_item_bound`]).
-    pub fn encode_shape(&self) -> FlashNextLoadShape {
-        let shape = self.load_shape();
-        match self.solo_loan {
-            Some(loan) => FlashNextLoadShape { prefill_chunk_tokens: loan.narrow_tokens, solo_narrow_tokens: 0, ..shape },
-            None => shape,
-        }
-    }
-
     /// The rows one decode step carries at most: the lanes, or a verify
     /// round's `lanes * (k + 1)` under speculation (the leaf's
     /// `verify::decode_rows`).
@@ -2649,7 +2637,6 @@ mod tests {
             }
             assert_eq!(without.solo_lend, None, "{at}: no loan, no loan's slots");
             assert_eq!(with.load_shape().solo_narrow_tokens, 2048, "{at}");
-            assert_eq!(with.encode_shape().prefill_chunk_tokens, 2048, "{at}: an image encodes in the chunk's scratch");
             let host_pool = catalog.total_bytes() - pools.pinned.bytes;
             let desc = residency_desc(&with, &catalog, &pools.cache, &pools.pinned, host_pool, pools.lend, pools.solo_lend);
             assert_eq!((desc.solo_narrow_bytes, desc.solo_lent_bytes), (loan.narrow_bytes, lent_bytes), "{at}");

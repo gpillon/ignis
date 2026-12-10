@@ -35,6 +35,7 @@
 #include "ignis_step.h"
 
 #include "model_internal.h"
+#include "flash_next/program.h"
 
 #include "core/layout.h"
 
@@ -808,9 +809,12 @@ void ignis_vision_staging_check(const VisionWeights &weights, std::size_t slot_b
   plan_stages(stages, slot_bytes);
 }
 
-extern "C" int32_t ignis_media_encode(struct ignis_model *model,
-                                      const struct ignis_media_encode_input *input,
-                                      struct ignis_media_embedding **out_embedding) {
+namespace {
+
+// ignis_media_encode's encode; `*loan_taken` set once it took the solo read's loan (GitHub #934),
+// which its caller gives back.
+int32_t media_encode(struct ignis_model *model, const struct ignis_media_encode_input *input,
+                     struct ignis_media_embedding **out_embedding, bool *loan_taken) {
   if (out_embedding != nullptr) {
     *out_embedding = nullptr;
   }
@@ -875,8 +879,20 @@ extern "C" int32_t ignis_media_encode(struct ignis_model *model,
     if (model->vision_ring_lender != nullptr && ignis_residency_get_layout(model->vision_ring_lender, &lent) != 0) {
       throw std::runtime_error(std::string("the expert staging ring: ") + ignis_residency_last_error());
     }
-    const VisionEncodePlacement at =
+    VisionEncodePlacement at =
         ignis_vision_encode_placement(model->scratch->capacity(), lent.ring_bytes, layout.bytes, slots);
+    // GitHub #934 (ADR 0113): an item past the prefill chunk's scratch on a load with the solo read's
+    // loan takes the loan as a span wider than the chunk does, its scratch then the solo width's, which
+    // the load's item bound counted; ignis_media_encode gives it back when the encode ends. A smaller
+    // item encodes at the chunk and leaves the loan lent.
+    if (!at.fits && model->flash_next != nullptr && model->flash_next->solo_tokens != 0) {
+      if (std::string why; ignis::flash_next::take_solo_loan(*model, model->stream, &why) != 0) {
+        *loan_taken = true;  // a take that failed part of the way is given back too
+        throw std::runtime_error(why);
+      }
+      *loan_taken = true;
+      at = ignis_vision_encode_placement(model->scratch->capacity(), lent.ring_bytes, layout.bytes, slots);
+    }
     if (!at.fits) {
       const std::size_t need = staging.staged() ? ignis_vision_staged_share(layout.bytes, staging.slot_bytes).bytes
                                                 : layout.bytes;
@@ -995,6 +1011,27 @@ extern "C" int32_t ignis_media_encode(struct ignis_model *model,
     set_error(std::string("ignis_media_encode: ") + e.what());
     return -1;
   }
+}
+
+}  // namespace
+
+extern "C" int32_t ignis_media_encode(struct ignis_model *model,
+                                      const struct ignis_media_encode_input *input,
+                                      struct ignis_media_embedding **out_embedding) {
+  bool loan_taken = false;
+  const int32_t encoded = media_encode(model, input, out_embedding, &loan_taken);
+  // GitHub #934: the loan given back however the encode ended, before any round; a give-back that
+  // fails fails the encode, its embedding released.
+  if (std::string why; loan_taken && ignis::flash_next::return_solo_loan(*model, model->stream, &why) != 0) {
+    const std::string before = encoded == 0 ? std::string() : g_last_error + "; and ";
+    if (encoded == 0) {
+      ignis_media_embedding_release(*out_embedding);
+      *out_embedding = nullptr;
+    }
+    set_error(before + "ignis_media_encode: giving the solo read's loan back: " + why);
+    return -1;
+  }
+  return encoded;
 }
 
 extern "C" uint32_t ignis_media_embedding_columns(const struct ignis_media_embedding *embedding) {

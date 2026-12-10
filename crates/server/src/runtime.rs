@@ -2414,7 +2414,7 @@ pub(crate) fn flash_next_load(
         },
         |ring| {
             ignis_core::model_load::plan_flash_next_item_bound(
-                &plan, &geometry, options.encode_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
+                &plan, &geometry, options.load_shape(), mtp_plan.as_ref(), tower_plan, dflash2_load, ring,
             )
             .unwrap_or(0)
         },
@@ -2452,11 +2452,12 @@ pub(crate) fn flash_next_load(
     // since the expert cache hands it back first when lent (ADR 0107), so
     // the item bound is the largest item those hold, at most the
     // processor's: the load runs at it, and serves it. It moves no line of
-    // the plan.
+    // the plan. GitHub #934: the scratch is the solo width's, under the solo
+    // read's loan too: an item past the chunk's takes the loan to encode.
     let item_max_tokens = ignis_core::model_load::plan_flash_next_item_bound(
         &plan,
         &geometry,
-        options.encode_shape(),
+        options.load_shape(),
         mtp_plan.as_ref(),
         tower_plan,
         dflash2_load,

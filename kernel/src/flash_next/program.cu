@@ -1466,8 +1466,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   // GitHub #934 (ADR 0113): the solo read's loan -- the buffers carved at the prefill chunk at the
   // base of the residency's solo block, and the loan lent to the expert cache; a span wider than the
   // chunk takes it back and carves them at the solo width over it (program_prefill).
-  // An image encodes in the scratch at the chunk and the ring (the plan's item bound is the one at
-  // the chunk): the hand-back before an encode leaves the loan free, and nothing encodes there.
+  // An item past the chunk's scratch and the ring takes the loan to encode, as a wide span does
+  // (vision_encode.cu): the plan's item bound is the one at the solo width, as without the loan.
   if (fn.narrow_tokens != 0) {
     if (ignis_residency_solo_block(fn.residency, &fn.solo_base, &fn.solo_narrow_bytes, &fn.solo_wide_bytes) != 0) {
       *error = std::string("a load at a narrower chunk than its solo width (solo_narrow_tokens) needs its residency's "

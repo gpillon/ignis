@@ -219,9 +219,12 @@ while no lane decodes pays for the wider width.
   rebalances nothing.
 - **Where it runs.** A load whose solo width is wider than its chunk, whose
   experts stream, and with `--vram-expert-lend on`. Otherwise the scratch is
-  planned at the solo width for the whole load, as before. An image encodes
-  in the scratch at the chunk and the ring, so a vision load's item bound is
-  the one at the chunk. Qwen4-35B-A3B's `auto` solo width widens only on a
+  planned at the solo width for the whole load, as before. An image too
+  large for the scratch at the chunk and the ring takes the loan to encode,
+  as a solo read does, and gives it back when the encode ends, so a vision
+  load's item bound is the one at the solo width, as without the loan; a
+  smaller image encodes at the chunk and leaves it lent. Qwen4-35B-A3B's
+  `auto` solo width widens only on a
   plan that keeps the loan, within the bound on a short request's wait
   ([Qwen4-35B-A3B's `auto`](context-and-speculation.md#qwen4-35b-a3bs-auto)):
   4,096 on a 16 GB card's 2,048-token chunk.
