@@ -1161,6 +1161,13 @@ int32_t ignis_flash_next_round_graphs(const struct ignis_model *model, uint32_t 
  * whatever this says. The 27B is refused. */
 int32_t ignis_flash_next_moe_prefill_route(const struct ignis_model *model, uint32_t *out_route);
 
+/* GitHub #944 (spec #937): the activations a Flash-Next program load's prompt chunks feed their
+ * dense FP8 matrices (`out_dense`), the shared expert (`out_shared`) and the hyper-connection mixes
+ * (`out_hc`), as the load decided them from its options, the measurement switches and the card:
+ * 0 BF16, 1 FP8, 2 INT8 each. The 27B is refused. */
+int32_t ignis_flash_next_prompt_routes(const struct ignis_model *model, uint32_t *out_dense, uint32_t *out_shared,
+                                       uint32_t *out_hc);
+
 /* GitHub #878: a Flash-Next program load's prompt chunk graphs
  * (kernel/src/flash_next/prefill_graph.h). A chunk of the load's full prefill
  * width with no media, no rope delta and no drafter taps runs its forward as

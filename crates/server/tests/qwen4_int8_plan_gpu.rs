@@ -2,7 +2,8 @@
 //! copies. A load whose prompt runs its dense products INT8 by INT8
 //! (`--model-prefill-dense-format int8` with 8-bit prompt activations on)
 //! keeps INT8 copies of the five dense matrices, the shared experts and (#943)
-//! the hyper-connection mixes, 1,724,989,440 bytes beside the 8-bit weights:
+//! the hyper-connection mixes (GitHub #944: `--model-prefill-hc-activations
+//! int8`), 1,724,989,440 bytes beside the 8-bit weights:
 //! the plan the server builds for it (`runtime::flash_next_scheduler`)
 //! charges them on its
 //! `trellis_dense` line, which the start's `ignis.runtime.flash_next_plan`
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::compute::ModelFamily;
-use ignis_core::{gpu_profile, KvPoolSize, PrefillDenseActivations, VramMode};
+use ignis_core::{gpu_profile, KvPoolSize, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, VramMode};
 use ignis_server::runtime::{flash_next_scheduler, EngineShape};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -34,8 +35,9 @@ const BUDGET: u64 = 15 << 30;
 const INT8_COPIES: u64 = 1_724_989_440;
 
 /// Qwen4-35B-A3B's shape under `--profile rtx5090` at 65,536 tokens under
-/// [`BUDGET`], its prompt's dense products on `activations`.
-fn shape(activations: PrefillDenseActivations) -> EngineShape {
+/// [`BUDGET`], its prompt's dense products and hyper-connection mixes INT8 by
+/// INT8 (`int8`) or on BF16 activations.
+fn shape(int8: bool) -> EngineShape {
     let args: Vec<String> = ["--profile", "rtx5090"].iter().map(|flag| flag.to_string()).collect();
     let ignis_server::config::ConfigOutcome::Config(config) =
         ignis_server::config::resolve(&args, |_| None).expect("resolve")
@@ -50,7 +52,9 @@ fn shape(activations: PrefillDenseActivations) -> EngineShape {
         // As the bench's 16 GB plan starts it: a cache below its floor starts with a warning.
         allow_expert_cache_below_floor: true,
         prefill_chunk: 2048,
-        prefill_dense_activations: activations,
+        prefill_dense_activations: if int8 { PrefillDenseSwitch::Fp8 } else { PrefillDenseSwitch::Bf16 },
+        prefill_dense_format: if int8 { PrefillDenseFormat::Int8 } else { PrefillDenseFormat::Auto },
+        prefill_hc_activations: if int8 { PrefillHcActivations::Int8 } else { PrefillHcActivations::Bf16 },
         host_margin_bytes: 1 << 40,
         ..shape.at_context(ModelFamily::Qwen4_35bA3b, 65_536)
     }
@@ -87,8 +91,8 @@ fn the_plan_charges_the_int8_copies_and_the_expert_cache_gives_them_up() {
     }
     let reader = Reader::open(&path).expect("open the Qwen4-35B-A3B artifact");
     let eos = FrontendSet::from_reader(&reader).expect("frontend").eos_token_id().expect("an eos token");
-    let Some(bf16) = planned(&path, eos, shape(PrefillDenseActivations::Bf16)) else { return };
-    let Some(int8) = planned(&path, eos, shape(PrefillDenseActivations::Int8)) else { return };
+    let Some(bf16) = planned(&path, eos, shape(false)) else { return };
+    let Some(int8) = planned(&path, eos, shape(true)) else { return };
     assert_eq!(bytes(&bf16, "trellis_dense_bytes"), 0, "BF16 activations hold no INT8 copy: {bf16}");
     assert_eq!(bytes(&int8, "trellis_dense_bytes"), INT8_COPIES, "the INT8 copies on the plan's line: {int8}");
     let (cache_bf16, cache_int8) = (bytes(&bf16, "expert_cache_bytes"), bytes(&int8, "expert_cache_bytes"));

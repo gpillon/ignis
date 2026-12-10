@@ -385,6 +385,36 @@ struct HcWeights {
 // (hc_prompt8.h), or Off: BF16 activations, the route before it.
 enum class PromptEightBit : int32_t { Off = 0, Fp8 = 1, Int8 = 2 };
 
+// GitHub #944 (spec #937): the format a Qwen4-35B-A3B load's prompt chunks take their
+// hyper-connection products in, from the code that decides it (ignis_model.h's enum
+// ignis_prefill_hc_activations: the load option's, or the one the measurement switch
+// IGNIS_PREFILL_HC_ACTIVATIONS names where it is set), the dense products' route (`dense_fp8`,
+// `dense_int8`: prompt_route_is_fp8, prompt_route_is_int8) and the card's compute capability major.
+// FOLLOW takes the dense products' format; AUTO FP8 on compute capability 12 and BF16 below it,
+// whatever the dense products take; BF16, FP8 and INT8 are named (hc_prompt_format_named). Off past
+// AUTO, a code the load refuses first.
+inline PromptEightBit hc_prompt_format(uint32_t code, bool dense_fp8, bool dense_int8, int compute_major) {
+  switch (code) {
+    case IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW:
+      return dense_fp8 ? PromptEightBit::Fp8 : dense_int8 ? PromptEightBit::Int8 : PromptEightBit::Off;
+    case IGNIS_PREFILL_HC_ACTIVATIONS_FP8:
+      return PromptEightBit::Fp8;
+    case IGNIS_PREFILL_HC_ACTIVATIONS_INT8:
+      return PromptEightBit::Int8;
+    case IGNIS_PREFILL_HC_ACTIVATIONS_AUTO:
+      return compute_major == 12 ? PromptEightBit::Fp8 : PromptEightBit::Off;
+    default:
+      return PromptEightBit::Off;
+  }
+}
+
+// GitHub #944: whether `code` names its format, so a card with no image of its kernels refuses the
+// load; the format FOLLOW or AUTO brings keeps BF16 there.
+inline bool hc_prompt_format_named(uint32_t code) {
+  return code == IGNIS_PREFILL_HC_ACTIVATIONS_BF16 || code == IGNIS_PREFILL_HC_ACTIVATIONS_FP8 ||
+         code == IGNIS_PREFILL_HC_ACTIVATIONS_INT8;
+}
+
 // A layer's MoE block weights, for kern's ignis_moe.h (experts are residency's).
 struct MoeWeights {
   const void *router = nullptr;              // BF16 [experts][hidden]

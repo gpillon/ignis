@@ -363,6 +363,27 @@ enum ignis_prefill_dense_activations {
   IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8 = 3,
 };
 
+/* GitHub #944 (spec #937): the activations a Qwen4-35B-A3B prompt chunk's hyper-connection mixes
+ * feed their two products (GitHub #943), on any chunk past the decode route's rows: the mixes' own
+ * option, which wins over prefill_dense_activations. The measurement switch
+ * IGNIS_PREFILL_HC_ACTIVATIONS, where it is set, wins over it (kernel/src/flash_next/program.h). The
+ * decode and verify rounds and the MTP head keep BF16 either way. */
+enum ignis_prefill_hc_activations {
+  /* The dense products' format: FP8 where prefill_dense_activations runs FP8, INT8 where it runs
+   * INT8, BF16 otherwise; the load before the option. A zeroed option's. */
+  IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW = 0,
+  /* BF16, whatever the dense products take. */
+  IGNIS_PREFILL_HC_ACTIVATIONS_BF16 = 1,
+  /* FP8 on the block-scaled FP8 MMA; a card with no image of it refuses the load, by name. */
+  IGNIS_PREFILL_HC_ACTIVATIONS_FP8 = 2,
+  /* INT8 by INT8 on INT8 copies of the mixes the load makes (the reservations'
+   * trellis_dense_bytes), on every card. */
+  IGNIS_PREFILL_HC_ACTIVATIONS_INT8 = 3,
+  /* By the card: FP8 on compute capability 12, BF16 below it; BF16 on a card with no image of the
+   * FP8 MMA, refusing nothing. */
+  IGNIS_PREFILL_HC_ACTIVATIONS_AUTO = 4,
+};
+
 /* GitHub #514: the gated delta net prefill route, which no load option
  * names: decided once per load from the card's generation and the model
  * (GitHub #933: the 27B's and Qwen4-35B-A3B's take ours where the generation
@@ -764,6 +785,11 @@ struct ignis_model_load_options {
    * has run. 0: the buffers are the program's own, at `prefill_chunk_tokens`, as before. In the
    * tail padding: the struct's size is unchanged. */
   uint32_t solo_narrow_tokens;
+  /* GitHub #944: enum ignis_prefill_hc_activations, read by Qwen4-35B-A3B's program alone; a code
+   * past AUTO is refused by name on a Flash-Next program's load, and every other load reads none.
+   * Fixed for the life of the load. Appended at the end: the struct grew by one uint32 and its tail
+   * padding. */
+  uint32_t prefill_hc_activations;
 };
 
 #ifdef __cplusplus
@@ -771,7 +797,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 264,
+static_assert(sizeof(struct ignis_model_load_options) == 272,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -814,7 +840,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, mtp_expert_format) == 244 &&
                   offsetof(struct ignis_model_load_options, nvfp4_activation_scales) == 248 &&
                   offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256 &&
-                  offsetof(struct ignis_model_load_options, solo_narrow_tokens) == 260,
+                  offsetof(struct ignis_model_load_options, solo_narrow_tokens) == 260 &&
+                  offsetof(struct ignis_model_load_options, prefill_hc_activations) == 264,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

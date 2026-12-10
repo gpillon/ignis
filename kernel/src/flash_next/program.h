@@ -80,11 +80,12 @@ bool fixed_slots_switch();
 bool indexer_mma_switch();
 
 // GitHub #943: the measurement switch IGNIS_PREFILL_HC_ACTIVATIONS, read at each load of
-// Qwen4-35B-A3B (process_environment.h): unset, the hyper-connection mixes' prompt products take the
-// 8-bit dense route's activations (FP8 where prefill_dense_activations and its format run FP8, INT8
-// where they run INT8, on the INT8 copies of the mixes the load makes, BF16 otherwise);
-// `bf16`, BF16 whatever the option; `fp8` or `int8`, that format whatever it (hc_prompt8.h), so each
-// piece is measured alone. Throws std::invalid_argument, naming the variable, on any other value.
+// Qwen4-35B-A3B (process_environment.h): unset (Follow), the load option prefill_hc_activations
+// decides the hyper-connection mixes' prompt products (GitHub #944; ignis_model.h's enum
+// ignis_prefill_hc_activations, whose zeroed FOLLOW takes the 8-bit dense route's activations);
+// `bf16`, BF16 whatever the options; `fp8` or `int8`, that format whatever they (hc_prompt8.h), so
+// each piece is measured alone. Throws std::invalid_argument, naming the variable, on any other
+// value.
 enum class HcActivations { Follow, Bf16, Fp8, Int8 };
 HcActivations hc_activations_switch();
 
@@ -195,11 +196,13 @@ struct FlashNextModel {
   // GitHub #931: a load's prompt chunks score the indexer's blocks on the tensor cores, set by
   // finish_load from IGNIS_FN_INDEXER_MMA (Batch::indexer_mma).
   bool prompt_indexer_mma = true;
-  // GitHub #943: the format a Qwen4-35B-A3B load's prompt chunks take their hyper-connection products
-  // in (Batch::hc_eight_bit), and whether IGNIS_PREFILL_HC_ACTIVATIONS named it (a card without its
-  // image then refuses the load; one the dense option brings keeps BF16 there).
+  // GitHub #943, #944: the format a Qwen4-35B-A3B load's prompt chunks take their hyper-connection
+  // products in (Batch::hc_eight_bit, flash_next_internal.h's hc_prompt_format), whether a code named it
+  // (a card without its image then refuses the load; one FOLLOW or AUTO brings keeps BF16 there), and
+  // whether that code was IGNIS_PREFILL_HC_ACTIVATIONS's rather than the load option's.
   PromptEightBit prompt_hc = PromptEightBit::Off;
   bool prompt_hc_named = false;
+  bool prompt_hc_by_switch = false;
   // GitHub #932: a load's listed prompt calls attend their rows in pairs, set by finish_load from
   // IGNIS_FN_PROMPT_PAIRS on a load that reads it (Batch::prompt_pairs).
   bool prompt_pairs = false;

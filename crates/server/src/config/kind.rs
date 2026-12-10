@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use ignis_core::image::ImageSize;
 use ignis_core::ngram_cache::CacheLocation;
 use ignis_core::ngram_table::HotBudget;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillLinear, ProposalHeadSetting, RopeSetting, ShapePolicy, SpeculativeBackend, VisionResidency};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, ProposalHeadSetting, RopeSetting, ShapePolicy, SpeculativeBackend, VisionResidency};
 use serde_json::Value;
 
 use super::{ApiKey, ApiKeySetting, Expose, SoloWidth, SpecChoice};
@@ -659,18 +659,35 @@ impl FieldKind for PrefillLinearKind {
 }
 
 /// The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8
-/// matrices (GitHub #880): `bf16` or `fp8`.
-pub struct PrefillDenseActivationsKind;
+/// matrices (GitHub #880, #944): `auto`, `bf16` or `fp8`.
+pub struct PrefillDenseSwitchKind;
 
-impl FieldKind for PrefillDenseActivationsKind {
-    type Value = PrefillDenseActivations;
+impl FieldKind for PrefillDenseSwitchKind {
+    type Value = PrefillDenseSwitch;
     const TAG: &'static str = "prefill dense activations";
 
-    fn parse(raw: &str) -> Result<PrefillDenseActivations, String> {
-        PrefillDenseActivations::parse(raw)
+    fn parse(raw: &str) -> Result<PrefillDenseSwitch, String> {
+        PrefillDenseSwitch::parse(raw)
     }
 
-    fn render(value: &PrefillDenseActivations) -> Value {
+    fn render(value: &PrefillDenseSwitch) -> Value {
+        Value::String(value.as_str().to_owned())
+    }
+}
+
+/// The activations Qwen4-35B-A3B's prompt chunks feed the hyper-connection
+/// mixes' products (GitHub #944): `auto`, `bf16`, `fp8` or `int8`.
+pub struct PrefillHcActivationsKind;
+
+impl FieldKind for PrefillHcActivationsKind {
+    type Value = PrefillHcActivations;
+    const TAG: &'static str = "prefill hc activations";
+
+    fn parse(raw: &str) -> Result<PrefillHcActivations, String> {
+        PrefillHcActivations::parse(raw)
+    }
+
+    fn render(value: &PrefillHcActivations) -> Value {
         Value::String(value.as_str().to_owned())
     }
 }
@@ -1447,7 +1464,10 @@ mod tests {
         round_trips::<PrefillAttentionKind>(PrefillAttention::Fp16);
         round_trips::<PrefillAttentionKind>(PrefillAttention::Int8);
         round_trips::<PrefillLinearKind>(PrefillLinear::Int8);
-        round_trips::<PrefillDenseActivationsKind>(PrefillDenseActivations::Fp8);
+        round_trips::<PrefillDenseSwitchKind>(PrefillDenseSwitch::Fp8);
+        round_trips::<PrefillDenseSwitchKind>(PrefillDenseSwitch::Auto);
+        round_trips::<PrefillHcActivationsKind>(PrefillHcActivations::Int8);
+        round_trips::<PrefillHcActivationsKind>(PrefillHcActivations::Auto);
         round_trips::<PrefillDenseFormatKind>(PrefillDenseFormat::Int8);
         round_trips::<ExceptionWeightsKind>(ExceptionWeightsSetting::Fixed(ignis_core::ExceptionWeights::Fp8));
         round_trips::<ExceptionWeightsKind>(ExceptionWeightsSetting::Auto);

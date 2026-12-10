@@ -939,6 +939,91 @@ int main() {
       check(hc_fp8.workspace_bytes == bf16.workspace_bytes && hc_fp8.activation_bytes == bf16.activation_bytes &&
                 hc_bf16.workspace_bytes == fp8.workspace_bytes && hc_bf16.activation_bytes == fp8.activation_bytes,
             "the hyper-connections' 8-bit products move no line of the plan");
+      // GitHub #944: the mixes' own option, prefill_hc_activations, wins over the dense option: under
+      // INT8 dense products its `auto` plans the copies of the dense matrices and shared experts alone,
+      // 1,386,741,760 bytes (the mixes take FP8 on compute capability 12 and BF16 below it, neither on
+      // copies), as `bf16` does; `int8` plans the mixes' 338,247,680 under BF16 dense products and
+      // nothing else; FOLLOW, a zeroed option's, plans all 1,724,989,440 as before; the switch, set,
+      // wins over the option; a code past AUTO is refused by name.
+      const auto mixes = [&](uint32_t dense, uint32_t hc, ignis_model_reservations *r) {
+        const std::vector<ignis_bound_tensor> set = descriptors(trunk);
+        ignis_model_load_options o{};
+        o.size = sizeof(o);
+        o.decode_lanes = 3;
+        o.prefill_dense_activations = dense;
+        o.prefill_hc_activations = hc;
+        *r = ignis_model_reservations{};
+        const int32_t rc = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                         IGNIS_KV_FORMAT_HQ_E8_2B, &o, r);
+        return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+      };
+      ignis_model_reservations field_auto{}, field_bf16{}, field_int8{}, field_follow{}, by_switch{};
+      const std::string auto_field =
+          mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, &field_auto);
+      const std::string bf16_field =
+          mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, IGNIS_PREFILL_HC_ACTIVATIONS_BF16, &field_bf16);
+      const std::string int8_field =
+          mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, IGNIS_PREFILL_HC_ACTIVATIONS_INT8, &field_int8);
+      const std::string follow_field =
+          mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW, &field_follow);
+      set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "int8");
+      const std::string switch_field =
+          mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, IGNIS_PREFILL_HC_ACTIVATIONS_BF16, &by_switch);
+      set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", nullptr);
+      const std::string five = mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, 5, &odd);
+      check(auto_field == "(planned)" && field_auto.trellis_dense_bytes == 1386741760ULL &&
+                bf16_field == "(planned)" && field_bf16.trellis_dense_bytes == 1386741760ULL,
+            "prefill_hc_activations auto and bf16 under INT8 dense products plan their copies alone: \"" + auto_field +
+                "\", " + std::to_string(field_auto.trellis_dense_bytes) + " and " +
+                std::to_string(field_bf16.trellis_dense_bytes) + " bytes");
+      check(int8_field == "(planned)" && field_int8.trellis_dense_bytes == 338247680ULL &&
+                field_int8.workspace_bytes == bf16.workspace_bytes && field_int8.activation_bytes == bf16.activation_bytes,
+            "prefill_hc_activations int8 plans the mixes' INT8 copies and nothing else: \"" + int8_field + "\", " +
+                std::to_string(field_int8.trellis_dense_bytes) + " bytes");
+      check(follow_field == "(planned)" && field_follow.trellis_dense_bytes == 1724989440ULL,
+            "prefill_hc_activations follow under INT8 dense products plans every copy, as before the option: " +
+                std::to_string(field_follow.trellis_dense_bytes) + " bytes");
+      check(switch_field == "(planned)" && by_switch.trellis_dense_bytes == 338247680ULL,
+            "IGNIS_PREFILL_HC_ACTIVATIONS=int8 wins over prefill_hc_activations bf16: " +
+                std::to_string(by_switch.trellis_dense_bytes) + " bytes");
+      check(five.find("prefill_hc_activations 5") != std::string::npos,
+            "a prefill_hc_activations code past auto is refused by name: got \"" + five + "\"");
+      // And the format each code takes, by the dense route and the card (flash_next_internal.h's
+      // hc_prompt_format), on the cards the RTX 5090 is not: auto is FP8 on compute capability 12 alone,
+      // whatever the dense products take; the named codes refuse a card without their image.
+      {
+        namespace fnx = ignis::flash_next;
+        using fnx::PromptEightBit;
+        struct Row {
+          uint32_t code;
+          bool dense_fp8, dense_int8;
+          int major;
+          PromptEightBit format;
+          bool named;
+        };
+        const Row rows[] = {
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 12, PromptEightBit::Fp8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, true, 12, PromptEightBit::Fp8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, true, 8, PromptEightBit::Off, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 9, PromptEightBit::Off, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW, true, false, 12, PromptEightBit::Fp8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW, false, true, 8, PromptEightBit::Int8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW, false, false, 12, PromptEightBit::Off, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_BF16, true, false, 12, PromptEightBit::Off, true},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_FP8, false, false, 8, PromptEightBit::Fp8, true},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_INT8, false, false, 12, PromptEightBit::Int8, true},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_INT8, true, false, 8, PromptEightBit::Int8, true},
+            {5, true, false, 12, PromptEightBit::Off, false},
+        };
+        for (const Row &r : rows) {
+          const std::string label = "hc code " + std::to_string(r.code) + " (dense fp8 " + std::to_string(r.dense_fp8) +
+                                    ", int8 " + std::to_string(r.dense_int8) + ") on compute capability " +
+                                    std::to_string(r.major);
+          check(fnx::hc_prompt_format(r.code, r.dense_fp8, r.dense_int8, r.major) == r.format,
+                label + " takes format " + std::to_string(static_cast<int>(r.format)));
+          check(fnx::hc_prompt_format_named(r.code) == r.named, label + (r.named ? " is named" : " is not named"));
+        }
+      }
       // GitHub #941, the review of #937: so is IGNIS_PREFILL_SHARED_FP8, read where the dense prompt
       // products take 8-bit activations: `0` holds the shared expert at BF16 (its workspace leaves the
       // plan), `1` is what the switch unset does; a value it does not know refuses the plan by name; a
