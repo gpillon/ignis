@@ -492,7 +492,8 @@ impl<T> ExpertLadder<T> {
 
 /// An expert model's `auto` solo width (GitHub #935): `plan` of each of
 /// `widths`, widest first, the first whose plan `lends` (keeps the solo
-/// read's loan, ADR 0113) kept, a width `plan` refuses passed over; where
+/// read's loan, ADR 0113, in a cache that holds it, GitHub #946) kept, a
+/// width `plan` refuses passed over; where
 /// none is, `plan` of the prefill chunk (`None`), whose refusal is the
 /// load's.
 pub fn widest_lent_solo<P, E>(

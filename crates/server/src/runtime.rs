@@ -1556,6 +1556,26 @@ pub fn plan_keeps_solo_loan(request: &mut ignis_core::VramRequest<'_>, narrow_by
     offloaded
 }
 
+/// Whether the expert cache a plan at a solo width left (`expert_cache_bytes`,
+/// beside its staging ring of `staging_ring_bytes`) holds the solo read's loan
+/// of `options` in the load's own split (GitHub #946,
+/// [`ignis_core::flash_next::residency_pools`]): its pools less the loan still
+/// give every class its widest decode step. Where they do not, the load at that
+/// width is refused there, so `auto` keeps a narrower width instead, down to
+/// the prefill chunk, and never refuses a load a narrower width starts.
+#[cfg(feature = "cuda")]
+pub fn pools_hold_solo_loan(
+    options: &ignis_core::flash_next::EngineOptions,
+    expert_cache_bytes: u64,
+    staging_ring_bytes: u64,
+    catalog: &ignis_core::residency::ExpertCatalog,
+    traffic: &ignis_core::residency::ExpertTraffic,
+) -> bool {
+    let options =
+        ignis_core::flash_next::EngineOptions { expert_cache_bytes, planned_staging_ring_bytes: staging_ring_bytes, ..options.clone() };
+    ignis_core::flash_next::residency_pools(&options, catalog, traffic).is_ok()
+}
+
 /// `ignis.runtime.solo_loan` (GitHub #934, ADR 0113): where an offloaded
 /// expert model's solo read takes the scratch its solo width adds -- on (`on`)
 /// the bytes lent to the expert cache with the staging ring between solo
@@ -2434,6 +2454,10 @@ pub(crate) fn flash_next_load(
     // solo read's loan -- the experts offloaded and lent, `IGNIS_SOLO_LOAN` not
     // 0 -- so it costs writing no cache; else the prefill chunk, its tables
     // with it. A named width, and every other model, plan as configured.
+    // GitHub #946: and whose cache holds that loan in the load's own split
+    // ([`pools_hold_solo_loan`]), so a card with less free memory than the
+    // class's takes a narrower width, not a refusal.
+    let traffic = expert_traffic(artifact_path, &cat)?;
     let auto_widths = match shape.solo_widths(family) {
         crate::adaptation::SoloCandidates::Auto(widths) => widths,
         crate::adaptation::SoloCandidates::Named(_) => Vec::new(),
@@ -2441,7 +2465,12 @@ pub(crate) fn flash_next_load(
     let ladder = crate::adaptation::widest_lent_solo(
         &auto_widths,
         |width| ladder_of(width.map_or(shape, |width| EngineShape { prefill_chunk_solo: crate::config::SoloWidth::Tokens(width), ..shape })),
-        |ladder| ladder.plan().is_some_and(|at| at.options.solo_loan.is_some()),
+        |ladder| {
+            ladder.plan().is_some_and(|at| {
+                at.options.solo_loan.is_some()
+                    && pools_hold_solo_loan(&at.options, at.vram.expert_cache_bytes, at.vram.staging_ring_bytes, &cat, &traffic)
+            })
+        },
     )?;
     let (kept, adapted) = ladder.into_plan();
     let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
@@ -2454,7 +2483,6 @@ pub(crate) fn flash_next_load(
     // places no ring, and a split that fixes nothing keeps the whole one.
     // With vision on, an image encodes in the ring too: the ring stays one
     // that holds an item wherever the placed one did.
-    let traffic = expert_traffic(artifact_path, &cat)?;
     let tower_plan = tower.as_ref().map(|(tower, _)| tower);
     let vram = ignis_core::residency::settle_staging_ring_keeping_items(
         &vram,
@@ -3441,6 +3469,79 @@ mod tests {
         assert!(!plan_keeps_solo_loan(&mut whole, NARROW), "every expert on the card");
         assert_eq!(whole.lines.workspace, NARROW + 670_000_000, "the solo width's, planned for the whole load");
         assert_eq!(ignis_core::plan_vram(&whole).expect("fits").staging_ring_bytes, 0, "resident: no ring");
+    }
+
+    /// GitHub #946: `auto` never refuses a load a narrower solo width starts.
+    /// On `rtx-16gb` (its widths 16,384, 8,192 and 4,096) the load keeps the
+    /// widest whose solo read's loan its expert cache holds in the load's own
+    /// split, every class keeping its widest decode step: 16,384 at the
+    /// class's plan and with a desktop's 2 GB less; on a card left a smaller
+    /// cache, 8,192, then 4,096, then the prefill chunk; and the split at the
+    /// width kept holds, so the load starts. A catalog of Qwen4-35B-A3B's size
+    /// (40 layers of 256 experts, 12.08 GB at 3 bits); the loans grow with the
+    /// tokens past the chunk, 2.30 GB at 16,384 as measured for #946. Built
+    /// with the `cuda` feature, as the load's split is; no card is used.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn auto_keeps_the_widest_solo_width_whose_loan_the_expert_cache_holds() {
+        use crate::adaptation::{widest_lent_solo, SoloCandidates};
+        use ignis_core::compute::ModelFamily::Qwen4_35bA3b as Qwen4;
+        use ignis_core::flash_next::{residency_pools, EngineOptions, SoloLoan};
+        use ignis_core::residency::{prefill_staging_ring_bytes, ExpertCatalog, ExpertLend, ExpertSplit, ExpertTraffic, KBits, KClass};
+        const NARROW: u64 = 1_437_531_888;
+        // The 16 GB class's plan at its whole memory (`runtime`'s plan test of the profiles).
+        const AT_THE_CLASS: u64 = 9_091_798_800;
+        let crate::config::ConfigOutcome::Config(config) =
+            crate::config::resolve(&["--profile".to_owned(), "rtx-16gb".to_owned()], |_| None).expect("resolve")
+        else {
+            panic!("expected a runnable config");
+        };
+        let shape = EngineShape::from(&config.for_family(Qwen4).expect("Qwen4-35B-A3B")).for_family(Qwen4);
+        let SoloCandidates::Auto(widths) = shape.solo_widths(Qwen4) else { panic!("`auto`") };
+        assert_eq!((widths.as_slice(), shape.prefill_chunk), ([16_384, 8192, 4096].as_slice(), 2048));
+        let slots = [524_288, 655_360, 786_432, 1_048_576, 262_144, 327_680, 393_216, 524_288];
+        let catalog = ExpertCatalog::new(40, 256, vec![(KBits::K3, KBits::K3); 40 * 256], slots).expect("catalog");
+        let traffic = ExpertTraffic::new(&catalog, (0..40 * 256).map(|e| 1 + e % 7).collect()).expect("traffic");
+        let ring = prefill_staging_ring_bytes(&catalog);
+        let mtp = ignis_core::speculation::FlashNextSpeculation::new(ignis_core::SpeculativeBackend::Mtp, 2, 5).expect("mtp");
+        let options = EngineOptions {
+            prefill_chunk_tokens: shape.prefill_chunk,
+            max_context_tokens: shape.max_context,
+            decode_lanes: 4,
+            speculation: Some(mtp),
+            experts_per_token: 8,
+            expert_split: ExpertSplit::Lru(12 << 30),
+            lend: Some(ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 }),
+            ..EngineOptions::default()
+        };
+        let lent = |width: u32| 2_300_000_000 * u64::from(width - 2048) / (16_384 - 2048);
+        let at_width = |width: Option<u32>| EngineOptions {
+            solo_loan: width.and_then(|width| SoloLoan::of(2048, NARROW, NARROW + lent(width))),
+            ..options.clone()
+        };
+        let kept = |cache: u64| {
+            let (width, options) = widest_lent_solo(
+                &widths,
+                |width| Ok::<_, ()>((width.unwrap_or(shape.prefill_chunk), at_width(width))),
+                |(_, options)| options.solo_loan.is_some() && pools_hold_solo_loan(options, cache, ring, &catalog, &traffic),
+            )
+            .unwrap();
+            let load = EngineOptions { expert_cache_bytes: cache, planned_staging_ring_bytes: ring, ..options };
+            assert!(residency_pools(&load, &catalog, &traffic).is_ok(), "the load at {width} on a cache of {cache} bytes starts");
+            width
+        };
+        // The bytes every class's widest decode step takes: below them and a width's loan, the width is passed over.
+        let counts = catalog.class_counts();
+        let minimum: u64 = (0..KClass::COUNT)
+            .map(|c| u64::from(options.class_minimum_slots()).min(counts[c]) * catalog.slot_bytes_at(c))
+            .sum();
+        let margin = 64 << 20;
+        assert_eq!(kept(AT_THE_CLASS), 16_384, "the class's plan");
+        assert_eq!(kept(AT_THE_CLASS - 2_000_000_000), 16_384, "a desktop's 2 GB less");
+        assert_eq!(kept(minimum + lent(16_384) + margin), 16_384, "16,384's loan held");
+        assert_eq!(kept(minimum + lent(16_384) - margin), 8192, "16,384's loan not held");
+        assert_eq!(kept(minimum + lent(8192) - margin), 4096, "8,192's loan not held");
+        assert_eq!(kept(minimum + lent(4096) - margin), 2048, "no loan held: the prefill chunk");
     }
 
     #[test]

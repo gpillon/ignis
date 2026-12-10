@@ -146,7 +146,9 @@ of a request that arrives during the read.
   say. So the bound reads no card's speed and holds on any card.
 - **What `auto` takes.** The widest of 16384, 8192, 4096 and 2048 above the
   prefill chunk, within the context and within the bound, whose plan keeps the loan:
-  the experts offloaded and lent beside the staging ring. With every expert on
+  the experts offloaded and lent beside the staging ring, and the expert cache
+  holding the loan with every class's widest decode step beside it, so a card
+  left less memory takes a narrower width rather than refusing the start. With every expert on
   the card (the RTX 5090, a 24 GB card at the `rtx-24gb` values, the RTX PRO
   6000), on a load that does not lend (`--vram-expert-lend false`), or under
   `IGNIS_SOLO_LOAN=0`, it is the prefill chunk.

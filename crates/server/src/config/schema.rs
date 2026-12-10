@@ -438,7 +438,8 @@ config_group! {
         /// an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the
         /// widest of 16384, 8192, 4096 and 2048 above `prefill_chunk` within
         /// `prefill_chunk_solo_wait` whose plan leaves part of the experts in
-        /// host memory and lends the expert cache the scratch the width adds;
+        /// host memory and lends the expert cache the scratch the width adds,
+        /// which the cache holds beside every class's widest decode step;
         /// otherwise `prefill_chunk`. A width below
         /// `prefill_chunk` is `prefill_chunk`, and refused when both are named.
         prefill_chunk_solo: SoloTokens = super::SoloWidth::Auto, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,

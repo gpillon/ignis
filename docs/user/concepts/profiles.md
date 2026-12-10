@@ -356,7 +356,8 @@ Why each:
   From 0.12.0 a prompt read with no lane decoding takes 16,384: the solo
   width's `auto` within the class's bound on a short request's wait, 800
   percent of the chunk's, a fixed width for now, until
-  [#946](https://github.com/gpillon/ignis/issues/946) makes it adapt. Its
+  [#946](https://github.com/gpillon/ignis/issues/946) makes it adapt; a
+  narrower one where a card leaves the expert cache too small for its loan. Its
   scratch is borrowed from the expert cache for the read alone, so writing
   keeps the 2,048-token chunk's cache
   ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
