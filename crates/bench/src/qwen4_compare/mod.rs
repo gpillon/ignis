@@ -365,6 +365,32 @@ pub struct Build {
     /// stage by stage ([`KernelShares::reads`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_reads: Option<String>,
+    /// GitHub #929: the plan its start under the profiler ran, by the
+    /// server's metrics (its log is the profiler's there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traced_plan: Option<TracedPlan>,
+}
+
+/// GitHub #929: a load's plan by its metrics: the VRAM budget, and of it the
+/// CUDA context and the expert cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TracedPlan {
+    pub budget_bytes: u64,
+    pub cuda_context_bytes: u64,
+    pub expert_cache_bytes: u64,
+}
+
+impl TracedPlan {
+    /// Off the metrics; `None` where they give no plan.
+    pub fn of(metrics: &Metrics) -> Option<Self> {
+        let lines = metrics.vram_plan();
+        Some(Self { budget_bytes: metrics.vram_budget_bytes()?, cuda_context_bytes: *lines.get("cuda_context")?, expert_cache_bytes: *lines.get("expert_cache")? })
+    }
+
+    /// Whether it is a 16 GB card's budget.
+    pub fn is_16gb(self) -> bool {
+        self.budget_bytes.checked_sub(self.cuda_context_bytes) == Some(CARD_16GB_BUDGET_BYTES - CARD_16GB_CUDA_CONTEXT_BYTES)
+    }
 }
 
 impl Build {
@@ -555,8 +581,9 @@ pub fn launch_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
         ("--model-prefill-chunk-solo", "2048".to_string()),
         ("--spec-decode-lanes", if sim { CARD_16GB_LANES } else { opts.most_at_once().max(8) }.to_string()),
         ("--spec-backend", drafting.flag().to_string()),
-        // A 16 GB card's host is not asked to hold the whole table.
-        ("--ngram-hot-bytes", if sim { "1G" } else { "auto" }.to_string()),
+        // Every profile holds the whole table in RAM where the host has room (GitHub #929: a 16 GB card's
+        // plan too, as its profile has it).
+        ("--ngram-hot-bytes", "auto".to_string()),
         ("--server-request-timeout", "0".to_string()),
         ("--server-stream-timeout", "0".to_string()),
     ]
@@ -647,7 +674,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             .map(|(i, (name, server))| {
                 let speed_options_of = (opts.speed_options && i + 1 == opts.builds.len()).then(|| i.checked_sub(1)).flatten();
                 let artifact = Some(opts.build_artifacts.get(i).unwrap_or(&opts.artifact).clone());
-                Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of, artifact, no_reads: None }
+                Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of, artifact, no_reads: None, traced_plan: None }
             })
             .collect(),
         starts: Vec::new(),
@@ -701,16 +728,19 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             let dir = opts.out.join(format!("kernels-{}-{}", arm.dir(), opts.builds[build].0));
             // GitHub #929: the budget's start reads the cold prompts alone, for the read stage by stage.
             let reads: &[u32] = if arm == budget { &opts.read_tokens } else { &[] };
-            let mut asked = Ok(Vec::new());
+            let (mut asked, mut plan) = (Ok(Vec::new()), None);
             let args = traced_args(opts, arm, contexts.of(build));
             let mut shares = std::fs::create_dir_all(&dir)
                 .map_err(|e| e.to_string())
                 .and_then(|()| {
                     servers.kernels(build, &args, &dir, &mut |launched| {
-                        asked = profiled(opts, launched, reads);
+                        (plan, asked) = profiled(opts, launched, reads);
                         asked.as_ref().map_or(0, Vec::len)
                     })
                 });
+            if arm == budget {
+                record.builds[build].traced_plan = plan;
+            }
             if let Ok(shares) = &mut shares {
                 match named_reads(std::mem::take(&mut shares.reads), asked) {
                     Ok(named) => shares.reads = named,
@@ -1143,7 +1173,7 @@ mod tests {
             long_tokens: 8192,
             agent_requests: Ok(6),
             builds: ["A", "B"]
-                .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None, artifact: None, no_reads: None })
+                .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None, artifact: None, no_reads: None, traced_plan: None })
                 .to_vec(),
             starts,
         }

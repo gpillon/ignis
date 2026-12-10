@@ -34,8 +34,12 @@ async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
     Json(json!({ "count": ids.len(), "max_model_len": MAX_MODEL_LEN, "token_ids": ids }))
 }
 
+/// The drafts counted, and (GitHub #929) the VRAM plan of a 16 GB card's
+/// load on a host whose CUDA context is 450,000,000 bytes.
 async fn drafted() -> String {
-    "ignis_speculative_rounds_total 10\nignis_speculative_drafted_tokens_total 20\nignis_speculative_accepted_tokens_total 15\n".to_string()
+    let plan = "ignis_vram_budget_bytes 15315334272\nignis_vram_reserved_bytes{line=\"cuda_context\"} 450000000\n\
+                ignis_vram_reserved_bytes{line=\"expert_cache\"} 7768344336\n";
+    "ignis_speculative_rounds_total 10\nignis_speculative_drafted_tokens_total 20\nignis_speculative_accepted_tokens_total 15\n".to_string() + plan
 }
 
 async fn drafted_nothing() -> String {
@@ -635,6 +639,7 @@ fn at_16gb_each_start_plans_the_cards_budget_for_the_cuda_context_its_load_measu
     assert_eq!(ran.traced.len(), 2);
     for (build, args) in ran.started.iter().chain(&ran.traced) {
         let pairs = [("--profile", "rtx-16gb"), ("--model-max-context", "262144"), ("--spec-decode-lanes", "4"), ("--spec-draft-tokens", "2")];
+        let pairs = [pairs.as_slice(), &[("--ngram-hot-bytes", "auto")]].concat();
         for (name, value) in pairs {
             assert_eq!(flag(args, name), Some(value), "build {build}: {args:?}");
         }
@@ -646,6 +651,9 @@ fn at_16gb_each_start_plans_the_cards_budget_for_the_cuda_context_its_load_measu
     }
     let plan = "- before: a budget of 15,315,334,272 B (its CUDA context 450,000,000 B), 262,144 tokens of context, 4 lanes, a solo width of 2,048, an expert cache of 7,768,344,336 B\n";
     assert!(ran.text.contains(plan), "{}", ran.text);
+    // Its start under the profiler, whose log is the profiler's, by the server's metrics.
+    let traced = "- after, under the profiler: a budget of 15,315,334,272 B (its CUDA context 450,000,000 B), an expert cache of 7,768,344,336 B\n";
+    assert!(ran.text.contains(traced), "{}", ran.text);
     assert!(ran.text.contains("A 16 GB card's plan, simulated by a VRAM budget"), "{}", ran.text);
 
     // A load whose context moves from one start to the next misses the plan again, and voids the run.

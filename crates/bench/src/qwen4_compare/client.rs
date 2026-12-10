@@ -316,8 +316,16 @@ pub(super) struct Asked {
 /// What the profiler watches: a warm-up whose rounds end the load's own work,
 /// then one long prompt and its answer; then (GitHub #929) each of `reads`'
 /// cold prompts alone, its first token alone asked for, each after
-/// [`Options::read_gap`], so that the trace's last bursts are theirs.
-pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32]) -> Result<Vec<Asked>, String> {
+/// [`Options::read_gap`], so that the trace's last bursts are theirs; and
+/// the plan the load ran, by its metrics.
+pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32]) -> (Option<TracedPlan>, Result<Vec<Asked>, String>) {
+    let metrics = HttpEndpoint::with_timeout(&launched.metrics, Some(Duration::from_secs(30)));
+    let counters = || metrics.get_text("/metrics").ok().map(|text| Metrics::parse(&text));
+    let plan = counters().as_ref().and_then(TracedPlan::of);
+    (plan, read_alone(opts, launched, reads, &counters))
+}
+
+fn read_alone(opts: &Options, launched: &Launched, reads: &[u32], counters: &dyn Fn() -> Option<Metrics>) -> Result<Vec<Asked>, String> {
     let api = HttpEndpoint::with_timeout(&launched.base, Some(Duration::from_secs(600))).as_recorded(true);
     let _ = api.complete(&chat("warm-up".to_string(), one_message("Say hello."), 16));
     let notes = crate::round_arms::soup_text(811, opts.long_tokens as usize / 2, 0);
@@ -329,8 +337,6 @@ pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32]) -> Re
     let specs: Vec<PromptSetSpec<'_>> = reads.iter().map(|&tokens| PromptSetSpec { label: "read alone", count: 1, target_tokens: tokens as usize, suffix: "" }).collect();
     let sets = generate_run_prompt_sets(&ServerTemplate::new(&launched.base), None, &specs).map_err(|_| "the prompts read alone could not be made to length".to_string())?;
     let api = HttpEndpoint::with_timeout(&launched.base, Some(Duration::from_secs(1800))).as_recorded(true);
-    let metrics = HttpEndpoint::with_timeout(&launched.metrics, Some(Duration::from_secs(30)));
-    let counters = || metrics.get_text("/metrics").ok().map(|text| Metrics::parse(&text));
     let mut asked = Vec::new();
     for (&tokens, set) in reads.iter().zip(sets) {
         let set = set.map_err(|_| format!("no prompt of {tokens} tokens could be made to length"))?;

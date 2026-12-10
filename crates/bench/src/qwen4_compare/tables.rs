@@ -260,7 +260,23 @@ fn room_section(record: &Record) -> String {
             (!plans.is_empty()).then(|| format!("- {}: {}\n", build.name, each_or_one(&plans, String::clone)))
         })
         .collect();
-    out.push_str(&format!("\nThe plan each load ran, a build's starts in order where they differ:\n{plans}"));
+    // Its start under the profiler, by its metrics.
+    let traced: String = record
+        .builds
+        .iter()
+        .filter_map(|build| {
+            let plan = build.traced_plan?;
+            let missed = if record.simulated_16gb && !plan.is_16gb() { ": not a 16 GB card's budget" } else { "" };
+            Some(format!(
+                "- {}, under the profiler: a budget of {} B (its CUDA context {} B), an expert cache of {} B{missed}\n",
+                build.name,
+                grouped(plan.budget_bytes),
+                grouped(plan.cuda_context_bytes),
+                grouped(plan.expert_cache_bytes)
+            ))
+        })
+        .collect();
+    out.push_str(&format!("\nThe plan each load ran, a build's starts in order where they differ:\n{plans}{traced}"));
     out
 }
 

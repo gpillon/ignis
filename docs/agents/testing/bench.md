@@ -658,8 +658,10 @@ records a baseline.
   (GitHub #817); or its window (`mtp:drafts=3`, `--spec-draft-tokens`, GitHub
   #882), or both (`mtp:drafts=3:rows=8`). `--16gb` runs a 16 GB card's plan
   (GitHub #929): the `rtx-16gb` profile at the context of 262,144 tokens, 4
-  lanes, the MTP head at 2 drafts, vision as the profile has it, 1 GiB of
-  n-gram table and KV-disk's files under the run's directory, in the VRAM
+  lanes, the MTP head at 2 drafts, vision as the profile has it, the whole
+  n-gram table in RAM where the host has room (as every profile has it, and
+  every start, whole card or not) and KV-disk's files under the run's
+  directory, in the VRAM
   budget the RTX 5060 Ti 16 GB planned in under Linux, 15,004,925,952 bytes,
   less the CUDA context it measured there, 139,591,680, plus this host's: the
   context counts in the budget and is about 452 MB on the RTX 5090 under
@@ -670,7 +672,9 @@ records a baseline.
   build's later starts, and its start under the profiler, are given it. A load
   that still misses the card's budget voids the run. The tables print the plan
   each load ran: its budget and CUDA context, its context, lanes, solo width
-  and expert cache.
+  and expert cache; and its start under the profiler's, whose log the
+  profiler keeps, by the server's metrics, flagged where it is not the card's
+  budget.
   `--baseline-arg <word>` and `--candidate-arg <word>` (GitHub #880), each
   repeated once per word, add words to that build's command line after these
   flags, and the tables name the build with them: one server against itself
