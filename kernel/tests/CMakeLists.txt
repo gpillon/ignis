@@ -1008,9 +1008,9 @@ target_link_libraries(ignis_kernel_moe_slot_trap_test PRIVATE ignis_kernel ignis
 add_executable(ignis_kernel_moe_slot_trap_qwen4_test test_moe_slot_trap.cu)
 target_compile_definitions(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_link_libraries(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE ignis_kernel ignis_vendor)
-foreach(mode IN ITEMS decode prefill decode-id prefill-id decode-nan decode-clusters decode-id-clusters
+foreach(mode IN ITEMS decode prefill decode-id prefill-id decode-nan prefill-nan decode-clusters decode-id-clusters
                      decode-nan-clusters decode-registers decode-id-registers decode-nan-registers decode-selected
-                     decode-id-selected decode-nan-selected)
+                     decode-id-selected decode-nan-selected prefill-w8a8 prefill-id-w8a8 prefill-nan-w8a8)
   add_test(NAME ignis_kernel_moe_slot_trap_${mode}_test COMMAND ignis_kernel_moe_slot_trap_test ${mode})
   add_test(NAME ignis_kernel_moe_slot_trap_qwen4_${mode}_test COMMAND ignis_kernel_moe_slot_trap_qwen4_test ${mode})
 endforeach()

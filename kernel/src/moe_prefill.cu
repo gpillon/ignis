@@ -25,7 +25,9 @@
 // Qwen4-35B-A3B's set runs the prepared route at the end of this file instead (GitHub #837): each
 // sorted row's operand prepared once, then the same GEMMs fed from it, with the same bits.
 // Flash-Next's set runs the kernels above, which are also the prepared route's reference
-// (ignis_moe_experts_prefill_columns, moe_prefill_columns.h).
+// (ignis_moe_experts_prefill_columns, moe_prefill_columns.h). A workspace whose prefill_route is
+// IGNIS_MOE_PREFILL_W8A8 runs the integer route of moe_prefill_w8a8.cu after the same grouping
+// (GitHub #825), in either set.
 
 #include "moe_workspace.cuh"
 #include "trellis_decode.cuh"
@@ -835,6 +837,13 @@ int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const in
 
   if (group_prefill(op, ids, tokens, l, ws, s) != 0) return -1;
   const uint32_t items = max_items(tokens);
+  // GitHub #825: the integer route, its own bits; the column entry (`columns`) stays the f16
+  // route's reference whatever the workspace names.
+  if (!columns && workspace->prefill_route == IGNIS_MOE_PREFILL_W8A8) {
+    const PrefillGrouping g{p.x, p.weights, p.slots, p.offset, p.item_count, p.items, p.sorted, ws + l.prefill_h,
+                            reinterpret_cast<float *>(ws + l.w8a8_scale), reinterpret_cast<float *>(ws + l.w8a8_term), p.acc};
+    return prefill_w8a8(g, items, s);
+  }
 #if IGNIS_MOE_SET_PREPARED_PREFILL
   if (!columns) {
     const uint32_t rows = tokens * kTopK;

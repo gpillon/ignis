@@ -3980,6 +3980,16 @@ extern "C" int32_t ignis_flash_next_round_graphs(const struct ignis_model *model
   return 0;
 }
 
+// GitHub #940: the routed experts' prefill route the load chose (program.cu's moe_prefill_route).
+extern "C" int32_t ignis_flash_next_moe_prefill_route(const struct ignis_model *model, uint32_t *out_route) {
+  if (model == nullptr || !model->flash_next || out_route == nullptr) {
+    set_error("ignis_flash_next_moe_prefill_route: a Flash-Next load and an out pointer");
+    return -1;
+  }
+  *out_route = model->flash_next->moe_prefill_route;
+  return 0;
+}
+
 // GitHub #878: a Flash-Next program load's prompt chunk graphs: what they did, then the switch.
 extern "C" int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on,
                                                    struct ignis_prefill_graph_stats *out) {

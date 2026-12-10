@@ -281,6 +281,15 @@ A conversation's next turn reads only what is new
 drafter's own file beside the artifact, its `.ignis` file's `dflash2` part, or
 `qwen4_35b_a3b.dflash2.ignis` beside a `.ignis` file without one.
 
+From 0.12.0 its trellis file reads a prompt with its experts' products on
+8-bit integers, the form RTX 30, 40 and 50 cards run at full rate: each
+trellis weight is taken to 8 bits as it is read, and each input to 8 bits per
+128 values, so nothing more sits in VRAM; the tokens it writes use 16 bits. A
+token is computed the same way wherever a prompt is cut into chunks, and a
+greedy answer can differ from an earlier release's at a near-tie, where two
+tokens are almost equally likely
+([ADR 0007](../../adr/0007-correctness-is-self-checked-not-matched-against-a-reference-engine.md)).
+
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone
 ([per model](../configuration/index.md)). The `rtx5090` profile sizes it: a context of 1,048,576 tokens, the most the model

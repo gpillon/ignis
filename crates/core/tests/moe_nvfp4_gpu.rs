@@ -408,7 +408,7 @@ fn workspace(dev: &mut CudaDevice, decode_tokens: u32, prefill_tokens: u32, rout
     let bytes = moe::workspace_bytes(&G, decode_tokens, prefill_tokens);
     assert!(bytes > 0, "Qwen4-35B-A3B's workspace");
     let buf = upload(dev, &vec![0u8; bytes as usize]);
-    let ws = MoeWorkspace { base: ptr(&buf), decode_tokens, prefill_tokens, decode_route: route, geometry: G };
+    let ws = MoeWorkspace { base: ptr(&buf), decode_tokens, prefill_tokens, decode_route: route, geometry: G, prefill_route: moe::PREFILL_F16 };
     (buf, ws)
 }
 
@@ -620,7 +620,7 @@ fn trellis_record(expert: usize, projection: u32) -> Vec<u8> {
 fn nvfp4_and_trellis_experts_share_one_workspace() {
     let Some(mut dev) = device() else { return };
     // Another model's workspace is refused by name, before any launch.
-    let foreign = MoeWorkspace { base: 16 as *mut c_void, decode_tokens: 1, prefill_tokens: 1, decode_route: moe::DECODE_SELECTED, geometry: MoeGeometry::FLASH_NEXT };
+    let foreign = MoeWorkspace { base: 16 as *mut c_void, decode_tokens: 1, prefill_tokens: 1, decode_route: moe::DECODE_SELECTED, geometry: MoeGeometry::FLASH_NEXT, prefill_route: moe::PREFILL_F16 };
     let refused = unsafe {
         moe::nvfp4_experts_decode(16 as *const c_void, 1, 16 as *const i32, 16 as *const f32, 16 as *const MoeSlot, &foreign, 16 as *mut i64, std::ptr::null_mut())
     }

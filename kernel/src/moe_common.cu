@@ -90,6 +90,11 @@ const MoeSet *workspace_set(const char *op, const ignis_moe_workspace *ws) {
          "IGNIS_MOE_DECODE_SELECTED");
     return nullptr;
   }
+  if (ws->prefill_route != IGNIS_MOE_PREFILL_F16 && ws->prefill_route != IGNIS_MOE_PREFILL_W8A8) {
+    fail(std::string(op) + ": workspace prefill_route " + std::to_string(ws->prefill_route) +
+         " is none of IGNIS_MOE_PREFILL_F16, IGNIS_MOE_PREFILL_W8A8");
+    return nullptr;
+  }
   return set;
 }
 

@@ -96,6 +96,9 @@ struct FlashNextModel {
   // head's (ignis_moe.h's IGNIS_MOE_FORMAT_*), by their records' expert format (fn_moe_experts).
   uint32_t expert_format = IGNIS_MOE_FORMAT_TRELLIS;
   uint32_t mtp_expert_format = IGNIS_MOE_FORMAT_TRELLIS;
+  // GitHub #940: the routed experts' prefill route (ignis_moe.h's IGNIS_MOE_PREFILL_*), chosen at
+  // bind (moe_prefill_route in program.cu): the MoE workspace of every call but the MTP head's.
+  uint32_t moe_prefill_route = IGNIS_MOE_PREFILL_F16;
   // GitHub #847: each layer's static activation scales, the NVFP4 routed experts' prompt rows
   // quantized by them (fn_moe_experts); one per layer, or none: an NVFP4 load without them is
   // refused at bind (fn_expert_format_refusal). Copied at bind from the load options'

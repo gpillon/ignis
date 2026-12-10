@@ -971,6 +971,15 @@ impl FlashNextEngine {
         crate::step::flash_next_round_graphs(&self.model)
     }
 
+    /// GitHub #940 (test-only): the prefill route the load's routed experts
+    /// read a prompt chunk with, `crate::moe::PREFILL_*`: the integer route
+    /// on Qwen4-35B-A3B's trellis experts, F16 elsewhere, or the one
+    /// `IGNIS_MOE_PREFILL` named. No serving path calls it.
+    #[doc(hidden)]
+    pub fn moe_prefill_route(&self) -> Result<u32, String> {
+        crate::step::flash_next_moe_prefill_route(&self.model)
+    }
+
     /// GitHub #836 (test-only): the GPU's clock since the load's capture,
     /// under `IGNIS_ROUND_TIMING=1`: how long the GPU worked and its wait for
     /// the rounds' launches; nothing without the switch. No serving path
