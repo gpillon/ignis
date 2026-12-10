@@ -2474,7 +2474,10 @@ pub(crate) fn flash_next_load(
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
     // GitHub #857: the family's floor, unless the operator named one, the
-    // same for both of Qwen4-35B-A3B's files (#864).
+    // same for both of Qwen4-35B-A3B's files (#864). GitHub #934: with the
+    // solo read's loan the cache is its own pools and the loan, which writing
+    // has at every round -- lent at load and when each solo span ends, the
+    // ring's hand-back leaving it -- so the check reads what writing has.
     let floor_bytes = shape.expert_cache_floor_for(family);
     let plan_split = plan_expert_cache(&plan_cache_request(
         &vram,

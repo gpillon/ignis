@@ -2649,6 +2649,43 @@ mod tests {
         }
     }
 
+    /// GitHub #934 (ADR 0113, #923): the floor check reads the cache writing
+    /// has. The plan checks the floor on the whole expert cache it left
+    /// ([`plan_cache_request`]); on a load with the solo read's loan writing
+    /// has the class pools' own slots and the loan's lent slots, lent at load
+    /// and at every round after (the ring's hand-back leaves them), which hold
+    /// that cache per class and in bytes but for the trimming that fits the
+    /// loan's slots to its bytes.
+    #[test]
+    fn the_floor_check_reads_the_cache_writing_has_on_the_solo_read_s_loan() {
+        let (catalog, traffic) = flash_next_like_catalog();
+        let tables = residency_table_bytes(48, 512, 8192, u64::from(LOOKAHEAD_WIDTH));
+        let vram = offloaded_vram(&catalog, tables, 7_770_000_000);
+        let loan = SoloLoan { narrow_tokens: 2048, narrow_bytes: 300_000_256, lent_bytes: 909_999_872 };
+        let options = EngineOptions {
+            prefill_chunk_tokens: 8192,
+            max_context_tokens: 262_144,
+            decode_lanes: 3,
+            expert_cache_bytes: vram.expert_cache_bytes,
+            expert_split: ExpertSplit::Lru(4 << 30),
+            lend: Some(ExpertLend { after_rounds: 4, extent_bytes: 64 << 20 }),
+            solo_loan: Some(loan),
+            ..EngineOptions::default()
+        };
+        let floor = vram.expert_cache_bytes + 1;
+        let checked = plan_expert_cache(&plan_cache_request(&vram, tables, floor, true, &options, &catalog, &traffic)).expect("the plan's split");
+        assert!(checked.below_floor, "the check reads the whole cache, {} bytes", vram.expert_cache_bytes);
+        let pools = residency_pools(&options, &catalog, &traffic).expect("the load's pools");
+        let loan_slots = pools.solo_lend.expect("the loan's lent slots").slots;
+        let writing: [u32; KClass::COUNT] = std::array::from_fn(|c| pools.cache.capacity()[c] + loan_slots[c]);
+        let bytes = |slots: &[u32; KClass::COUNT]| -> u64 { (0..KClass::COUNT).map(|c| u64::from(slots[c]) * catalog.slot_bytes_at(c)).sum() };
+        for c in 0..KClass::COUNT {
+            assert!(writing[c].abs_diff(checked.capacity()[c]) <= 64, "class {c}: writing has {} slots, the check {}", writing[c], checked.capacity()[c]);
+        }
+        let (has, read) = (bytes(&writing), bytes(&checked.capacity()));
+        assert!(has.abs_diff(read) < 64 * catalog.slot_bytes(KClass::ALL[3]), "writing has {has} bytes, the check read {read}");
+    }
+
     /// The sidecar's `expert_traffic`, layer after layer, as the residency's
     /// split reads it; none without a sidecar or the section.
     #[test]
