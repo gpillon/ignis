@@ -76,12 +76,10 @@ __device__ __forceinline__ void decode_u8(uint32_t word0, uint32_t word1, const 
   half1 = __byte_perm(__byte_perm(d[4], d[5], 0x0051), __byte_perm(d[6], d[7], 0x0051), 0x5410);
 }
 
-// A lane's 4 inputs (128 * blk + 4 lane + q) of one row's 128-block `x`, times the block's suh, rotated
-// (the 128-wide Hadamard): the one spelling of the A side's rotation, whichever kernel runs it.
-__device__ __forceinline__ void rotate_block(const __nv_bfloat16 *x, const __half *suh, float (&v)[4]) {
-  const int lane = threadIdx.x & 31;
-  const uint2 xr = *reinterpret_cast<const uint2 *>(x + 4 * lane);
-  const uint2 sr = *reinterpret_cast<const uint2 *>(suh + 4 * lane);
+// A lane's 4 inputs (128 * blk + 4 lane + q) of one row's 128-block, its words `xr` of x and `sr` of
+// the block's suh, times suh and rotated (the 128-wide Hadamard): the one spelling of the A side's
+// rotation, whichever kernel runs it.
+__device__ __forceinline__ void rotate_words(uint2 xr, uint2 sr, float (&v)[4]) {
   const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xr.x));
   const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xr.y));
   const float2 s01 = __half22float2(*reinterpret_cast<const __half2 *>(&sr.x));
@@ -106,15 +104,15 @@ __device__ __forceinline__ float quantize_block(const float (&v)[4], int8_t *dst
   const bool finite = ignis_int8::finite(v[0]) && ignis_int8::finite(v[1]) && ignis_int8::finite(v[2]) &&
                       ignis_int8::finite(v[3]);
   if (!__all_sync(0xFFFFFFFFu, finite)) { __trap(); }
-  const float amax = warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+  // The block's largest magnitude in one warp reduction (GitHub #940): a finite float >= 0 orders as
+  // its bits do, so the largest bits are warp_max's value, bit for bit.
+  const float lane_max = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+  const float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(lane_max)));
   const ignis_int8::Scale rs = ignis_int8::row_scale(amax, true);
   int q[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) q[i] = ignis_int8::code(v[i], rs.inverse);
-  int s = q[0] + q[1] + q[2] + q[3];
-#pragma unroll
-  for (int m = 16; m > 0; m >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, m);
-  sum_q = s;
+  sum_q = __reduce_add_sync(0xFFFFFFFFu, q[0] + q[1] + q[2] + q[3]);  // exact in any order
   const int group = 16 * (lane >> 2);
   const int j = 2 * (lane & 3);  // this lane's pairs: j and j + 1 of its 16
   *reinterpret_cast<uint16_t *>(dst + group + pair_offset(j)) =
@@ -176,14 +174,26 @@ __global__ void __launch_bounds__(kPrepareThreads) prepare_w8a8_gate_up_kernel(P
   const __half *suh = record_planes(slot, kHidden, kGateUpOut, slot.k2).suh;
   const __nv_bfloat16 *x = p.x + static_cast<size_t>(a / kTopK) * kHidden;
   int8_t *dst = p.a8 + static_cast<size_t>(row) * kHidden;
+  constexpr int kAhead = 4;  // blocks whose words are loaded before the first of them is rotated
+  static_assert(kABlocks % kAhead == 0, "the row's blocks in groups");
   float term = 0.0f;
-  for (int kb = 0; kb < kABlocks; ++kb) {
-    float v[4];
-    rotate_block(x + kb * 128, suh + kb * 128, v);
-    int sum_q = 0;
-    const float s = quantize_block(v, dst + kb * 128, sum_q);
-    if (lane == 0) p.a8_scale[static_cast<size_t>(row) * kABlocks + kb] = s;
-    term = fmaf(s, static_cast<float>(sum_q), term);
+  for (int k0 = 0; k0 < kABlocks; k0 += kAhead) {
+    uint2 xr[kAhead], sr[kAhead];
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i) {
+      xr[i] = *reinterpret_cast<const uint2 *>(x + (k0 + i) * 128 + 4 * lane);
+      sr[i] = *reinterpret_cast<const uint2 *>(suh + (k0 + i) * 128 + 4 * lane);
+    }
+#pragma unroll
+    for (int i = 0; i < kAhead; ++i) {
+      const int kb = k0 + i;
+      float v[4];
+      rotate_words(xr[i], sr[i], v);
+      int sum_q = 0;
+      const float s = quantize_block(v, dst + kb * 128, sum_q);
+      if (lane == 0) p.a8_scale[static_cast<size_t>(row) * kABlocks + kb] = s;
+      term = fmaf(s, static_cast<float>(sum_q), term);
+    }
   }
   if (lane == 0) p.a8_term[row] = term;
 }
@@ -618,7 +628,8 @@ __device__ void gate_up_tile(const Tile &t, const Params &p, int e, int r0, int 
       const int r = warp + i * (kThreads / 32);
       if (r >= rows) break;
       float v[4];
-      rotate_block(p.x + static_cast<size_t>(t.token[r]) * kHidden + kb * 128, suh + kb * 128, v);
+      rotate_words(*reinterpret_cast<const uint2 *>(p.x + static_cast<size_t>(t.token[r]) * kHidden + kb * 128 + 4 * lane),
+                   *reinterpret_cast<const uint2 *>(suh + kb * 128 + 4 * lane), v);
       int sum_q = 0;
       const float s = quantize_block(v, &t.a[r][0], sum_q);
       if (lane == 0) t.scale[r] = s;
