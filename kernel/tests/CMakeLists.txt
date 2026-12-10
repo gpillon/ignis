@@ -1193,6 +1193,16 @@ target_include_directories(ignis_kernel_flash_next_hc_qwen4_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_hc_qwen4_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_hc_qwen4_test COMMAND ignis_kernel_flash_next_hc_qwen4_test)
+# GitHub #943: the mix's prompt products on 8-bit activations (kernel/src/flash_next/hc_prompt8.h), FP8
+# and INT8, against fp64 bounds at Qwen4-35B-A3B's shapes, their epilogues, the norm's codes, the INT8
+# weights, a row's bytes in any call, and the mix's 8-bit route. GPU; the FP8 kernels are sm_120a's.
+add_executable(ignis_kernel_flash_next_hc_prompt8_test test_flash_next_hc_prompt8.cu)
+target_include_directories(ignis_kernel_flash_next_hc_prompt8_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_hc_prompt8_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_hc_prompt8_test COMMAND ignis_kernel_flash_next_hc_prompt8_test)
+set_target_properties(ignis_kernel_flash_next_hc_prompt8_test PROPERTIES CUDA_ARCHITECTURES
+                      "${IGNIS_SM120A_ARCHITECTURES}")
 # Its microbenchmark at the model's geometry and formats (GitHub #306): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_hc_bench bench_flash_next_hc.cu)
 target_include_directories(ignis_kernel_flash_next_hc_bench
@@ -1702,6 +1712,7 @@ set(ignis_sm120a_only_tests
   ignis_kernel_fp8_exception_arms_test
   ignis_kernel_image_gemm_test
   ignis_kernel_flash_next_prompt_fp8_test
+  ignis_kernel_flash_next_hc_prompt8_test
   ignis_kernel_image_attn_test
   ignis_kernel_image_encoder_test
   ignis_kernel_image_transformer_test

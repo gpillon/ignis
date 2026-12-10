@@ -1,0 +1,917 @@
+// GitHub #943 (spec #937): the hyper-connection mix's prompt products on 8-bit activations
+// (kernel/src/flash_next/hc_prompt8.h) at Qwen4-35B-A3B's geometry (4 streams of 2,048, rank 256) --
+// OURS.
+//
+//   weights     hc_prompt8::int8_weights against #942's W8 rule restated on the host (per row: amax of
+//               the E4M3 values, codes clamp(rn(w * (127 / amax))), scale (amax / 127) * the BF16 row
+//               scale, each one fp32 operation): codes and scales bit for bit, a zero row and a NaN row.
+//   down        the down product (raw: y rounded to BF16) of host-quantized codes (each stream-row's
+//               scale) against an fp64 product of the dequantized operands, within the bound of its
+//               chain (hc_prompt8.h: eight sub-segments, each a k32 walk of the mechanics bound of
+//               kernel/tests/test_image_gemm.cu for FP8, exact for INT8, then fp32 scaling and sums),
+//               FP8 and INT8, at 9, 16, 512, 700 and 1,024 rows (a 16-token chunk, a 512-token one, a
+//               wave of the 2,048- and 8,192-token chunks); outputs poisoned first.
+//   up          the up product (raw) of BF16 act, quantized per token inside the kernel, against an fp64
+//               product of the activations quantized on the host by the rule (FP8: amax / 448, E4M3 RNE
+//               saturated; INT8: amax / 127, clamp(rn)), within its chain's bound, the same rows.
+//   epilogues   the fused down (the activation) and up (the stream reduce and the inject weights) against
+//               the raw products put through hc.cu's expressions on the device (hc_down_activation,
+//               hc_reduce, inject_weight restated here), bit for bit.
+//   geometry    a down call split over 1, 2, 4 and 8 CTAs a tile and an up call of 1, 2, 4 and 8 weight
+//               tiles a CTA write the same bytes; a row's bytes are the same in calls of 9, 127, 129,
+//               511 and 1,024 rows (a prompt's cuts move no bits).
+//   mix         fn_hc_mix with each format at 16, 512, 2,048 and 8,192 rows against the BF16 module in
+//               fp64 with the activations quantized by the rule, within 2^-5 of the stream terms (the
+//               BF16 route's own check is 2^-6: a norm output one BF16 ulp off the fp64 one may move a
+//               code); a 2,048-row call and the same rows cut into 9, 503 and 1,536 rows give the same
+//               bytes; fn_hc_mix_after with a pending inject gives fn_hc_flush then fn_hc_mix's bytes; a
+//               captured call replays its eager bytes; Off is the route before it, bit for bit.
+//   price       the 8-bit products' error against the BF16 activations' (reported only).
+//
+// sm_120a for FP8 (its image is the sm_120a set's). GPU test (ADR 0006): no SKIP_RETURN_CODE, a
+// missing device fails.
+
+#include "flash_next/hc.h"
+#include "flash_next/hc_prompt8.h"
+
+#include "ignis_fp8_linear.h"
+#include "ignis_moe.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace fn = ignis::flash_next;
+namespace h8 = ignis::flash_next::hc_prompt8;
+using fn::PromptEightBit;
+
+int g_failed = 0;
+
+void check(bool ok, const std::string &label) {
+  if (!ok) {
+    std::fprintf(stderr, "  FAIL: %s\n", label.c_str());
+    ++g_failed;
+  }
+}
+
+void cuda_ok(cudaError_t err, const char *what) {
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "FATAL: %s: %s\n", what, cudaGetErrorString(err));
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+constexpr int kStreams = 4;
+constexpr int kHidden = 2048;
+constexpr int kWidth = kStreams * kHidden;
+constexpr int kRank = 256;
+constexpr double kEps = 1e-6;
+constexpr int kSegments = h8::kSegments;
+
+const char *name(PromptEightBit f) { return f == PromptEightBit::Int8 ? "INT8" : "FP8"; }
+
+uint32_t lcg(uint32_t &state) {
+  state = state * 1664525U + 1013904223U;
+  return state;
+}
+
+double uniform(uint32_t &state) { return static_cast<double>(lcg(state) >> 8) / 16777216.0 * 2.0 - 1.0; }
+
+uint16_t bf16_bits(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  if ((u & 0x7FFFFFFFU) > 0x7F800000U) return static_cast<uint16_t>((u >> 16) | 0x40);
+  return static_cast<uint16_t>((u + 0x7FFFU + ((u >> 16) & 1U)) >> 16);
+}
+
+float bf16_value(uint16_t bits) {
+  const uint32_t u = static_cast<uint32_t>(bits) << 16;
+  float v;
+  std::memcpy(&v, &u, 4);
+  return v;
+}
+
+double bf(double v) { return bf16_value(bf16_bits(static_cast<float>(v))); }
+
+double e4m3_value(uint8_t code) {
+  if ((code & 0x7F) == 0x7F) return std::nan("");
+  const int sign = (code & 0x80) ? -1 : 1;
+  const int exponent = (code >> 3) & 0xF;
+  const int mantissa = code & 0x7;
+  if (exponent == 0) return sign * std::ldexp(mantissa / 8.0, -6);
+  return sign * std::ldexp(1.0 + mantissa / 8.0, exponent - 7);
+}
+
+std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+template <typename T> T *upload(const std::vector<T> &host) {
+  T *dev = nullptr;
+  cuda_ok(cudaMalloc(&dev, host.size() * sizeof(T)), "cudaMalloc");
+  cuda_ok(cudaMemcpy(dev, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+  return dev;
+}
+
+template <typename T> std::vector<T> download(const void *dev, std::size_t n) {
+  std::vector<T> host(n);
+  cuda_ok(cudaMemcpy(host.data(), dev, n * sizeof(T), cudaMemcpyDeviceToHost), "download");
+  return host;
+}
+
+void *device_bytes(std::size_t bytes) {
+  void *p = nullptr;
+  cuda_ok(cudaMalloc(&p, bytes), "cudaMalloc");
+  return p;
+}
+
+std::vector<uint16_t> random_bf16(std::size_t n, double scale, uint32_t seed) {
+  std::vector<uint16_t> out(n);
+  for (auto &v : out) v = bf16_bits(static_cast<float>(uniform(seed) * scale));
+  return out;
+}
+
+// An FP8 row-scale payload (flash-next-layout.md 6.1): codes [rows][cols], BF16 scales at the next 256 bytes.
+std::vector<uint8_t> fp8_payload(int rows, int cols, double scale, uint32_t seed) {
+  const std::size_t codes = static_cast<std::size_t>(rows) * cols;
+  const std::size_t at = align256(codes);
+  std::vector<uint8_t> p(at + static_cast<std::size_t>(rows) * 2, 0);
+  for (int r = 0; r < rows; ++r) {
+    const uint16_t bits = bf16_bits(static_cast<float>(scale / 448.0 * (0.75 + static_cast<double>(lcg(seed) % 64) / 128.0)));
+    std::memcpy(&p[at + static_cast<std::size_t>(r) * 2], &bits, 2);
+    for (int c = 0; c < cols; ++c) {
+      p[static_cast<std::size_t>(r) * cols + c] =
+          __nv_cvt_float_to_fp8(static_cast<float>(uniform(seed) * 448.0), __NV_SATFINITE, __NV_E4M3);
+    }
+  }
+  return p;
+}
+
+// A matrix as the products read it: codes (E4M3 or int8), each one's value, and the row scales.
+struct Matrix {
+  int rows = 0, cols = 0;
+  std::vector<uint8_t> codes;
+  std::vector<float> scale;  // the row scale as fp32 (FP8: the BF16 one)
+  double value(int r, int c, PromptEightBit f) const {
+    const uint8_t q = codes[static_cast<std::size_t>(r) * cols + c];
+    return f == PromptEightBit::Int8 ? static_cast<double>(static_cast<int8_t>(q)) : e4m3_value(q);
+  }
+};
+
+Matrix fp8_matrix(const std::vector<uint8_t> &payload, int rows, int cols) {
+  Matrix m;
+  m.rows = rows;
+  m.cols = cols;
+  m.codes.assign(payload.begin(), payload.begin() + static_cast<std::ptrdiff_t>(rows) * cols);
+  m.scale.resize(rows);
+  for (int r = 0; r < rows; ++r) {
+    uint16_t bits;
+    std::memcpy(&bits, &payload[align256(static_cast<std::size_t>(rows) * cols) + static_cast<std::size_t>(r) * 2], 2);
+    m.scale[r] = bf16_value(bits);
+  }
+  return m;
+}
+
+// #942's W8 rule, restated.
+Matrix int8_matrix(const std::vector<uint8_t> &payload, int rows, int cols) {
+  const Matrix f = fp8_matrix(payload, rows, cols);
+  Matrix m;
+  m.rows = rows;
+  m.cols = cols;
+  m.codes.resize(static_cast<std::size_t>(rows) * cols);
+  m.scale.resize(rows);
+  for (int r = 0; r < rows; ++r) {
+    float amax = 0.0F;
+    bool nan = false;
+    for (int c = 0; c < cols; ++c) {
+      const float v = static_cast<float>(e4m3_value(f.codes[static_cast<std::size_t>(r) * cols + c]));
+      nan = nan || v != v;
+      amax = std::max(amax, std::fabs(v));
+    }
+    const bool live = !nan && amax > 0.0F;
+    const float to_q = live ? 127.0F / amax : 0.0F;
+    m.scale[r] = live ? (amax / 127.0F) * f.scale[r] : nan ? std::nanf("") : 0.0F;
+    for (int c = 0; c < cols; ++c) {
+      const float v = static_cast<float>(e4m3_value(f.codes[static_cast<std::size_t>(r) * cols + c]));
+      const long q = live ? std::lrint(v * to_q) : 0;
+      m.codes[static_cast<std::size_t>(r) * cols + c] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(q, -127L, 127L)));
+    }
+  }
+  return m;
+}
+
+// A row's 8-bit codes and scale by the format's rule (hc_prompt8_quant.cuh), from its BF16 values.
+void quantize_row(const float *x, int n, PromptEightBit f, uint8_t *codes, float &scale) {
+  float amax = 0.0F;
+  bool finite = true;
+  for (int i = 0; i < n; ++i) {
+    amax = std::max(amax, std::fabs(x[i]));
+    finite = finite && std::fabs(x[i]) <= 3.402823466e38F;
+  }
+  if (f == PromptEightBit::Int8) {
+    const bool live = finite && amax > 0.0F;
+    scale = live ? amax / 127.0F : finite ? 0.0F : std::nanf("");
+    const float inverse = live ? 127.0F / amax : 0.0F;
+    for (int i = 0; i < n; ++i) {
+      codes[i] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(std::lrint(x[i] * inverse), -127L, 127L)));
+    }
+  } else {
+    const float min_amax = 0x1.cp-118F;
+    scale = amax >= min_amax ? amax / 448.0F : 1.0F;
+    const float inverse = amax >= min_amax ? 448.0F / amax : 0.0F;
+    for (int i = 0; i < n; ++i) codes[i] = __nv_cvt_float_to_fp8(x[i] * inverse, __NV_SATFINITE, __NV_E4M3);
+  }
+}
+
+double code_value(uint8_t q, PromptEightBit f) {
+  return f == PromptEightBit::Int8 ? static_cast<double>(static_cast<int8_t>(q)) : e4m3_value(q);
+}
+
+// One output's fp64 value and the bound of the device chain against it: K in `segments` sub-segments
+// of k32 steps, a sub-segment's scale `a_scale(j)`, the weight row's `w_scale`. FP8: each k32 step a
+// mechanics step (35 * 2^-25 of |S| + E + its products' magnitude); INT8: exact. Then each sub-segment's
+// scaling and the running sum one rounding each, the weight scale one, BF16 half an ulp.
+struct Ref {
+  double value, bound;
+};
+template <class A, class W, class S>
+Ref chain_ref(int cols, int segments, A a, W w, S a_scale, double w_scale, PromptEightBit f) {
+  const int len = cols / segments;
+  double total = 0.0, bound_scaled = 0.0, magnitude = 0.0;
+  for (int j = 0; j < segments; ++j) {
+    double s = 0.0, e = 0.0;
+    for (int k0 = j * len; k0 < (j + 1) * len; k0 += 32) {
+      double step = 0.0, mag = 0.0;
+      for (int k = k0; k < k0 + 32; ++k) {
+        const double p = a(k) * w(k);
+        step += p;
+        mag += std::fabs(p);
+      }
+      if (f == PromptEightBit::Fp8) e += 0x1p-25 * 35.0 * (std::fabs(s) + e + mag);
+      s += step;
+    }
+    const double scale = a_scale(j);
+    total += s * scale;
+    bound_scaled += e * std::fabs(scale);
+    magnitude += std::fabs(s * scale);
+  }
+  const double value = total * w_scale;
+  const double bound = (bound_scaled + magnitude * (segments + 3) * 0x1p-24) * std::fabs(w_scale) +
+                       std::fabs(value) * (0x1p-23 + 0x1p-8) + 1e-30;
+  return {value, bound};
+}
+
+// hc.cu's epilogue expressions, restated as device code: the activation and the stream reduce with
+// the inject weights, on the raw products' BF16 values.
+__device__ __forceinline__ float dbf(float v) { return __bfloat162float(__float2bfloat16(v)); }
+__device__ __forceinline__ float dsigmoid(float v) { return 1.0F / (1.0F + __expf(-v)); }
+
+__global__ void activation_kernel(const __nv_bfloat16 *down, __nv_bfloat16 *act, int count, float streams) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const float d = dbf(__bfloat162float(down[i]) / streams);
+    act[i] = __float2bfloat16(d / (1.0F + __expf(-d)));
+  }
+}
+
+__global__ void reduce_kernel(const __nv_bfloat16 *up, const __nv_bfloat16 *normed, const float *inject_part,
+                              __nv_bfloat16 *x, float *inj, int hidden) {
+  const int row = blockIdx.x;
+  for (int h = threadIdx.x; h < hidden; h += blockDim.x) {
+    float sum = 0.0F;
+    for (int s = 0; s < kStreams; ++s) {
+      const size_t i = (static_cast<size_t>(row) * kStreams + s) * hidden + h;
+      sum += dbf(dbf(dsigmoid(__bfloat162float(up[i]))) * __bfloat162float(normed[i]));
+    }
+    x[static_cast<size_t>(row) * hidden + h] = __float2bfloat16(sum / static_cast<float>(kStreams));
+  }
+  if (threadIdx.x < kStreams) {
+    const int s = threadIdx.x;
+    const float *part = inject_part + static_cast<size_t>(row) * kStreams * kStreams;
+    float raw = 0.0F;
+    for (int q = 0; q < kStreams; ++q) raw += part[q * kStreams + s];
+    const float scaled = dbf(dbf(raw) / static_cast<float>(kStreams));
+    inj[static_cast<size_t>(row) * kStreams + s] = dbf(2.0F * dbf(dsigmoid(scaled)));
+  }
+}
+
+// The weights on the device: the FP8 payloads and their INT8 copies.
+struct Weights {
+  std::vector<uint8_t> down_payload, up_payload;
+  Matrix down8, up8, down_i8, up_i8;
+  void *d_down = nullptr, *d_up = nullptr, *d_down_i8 = nullptr, *d_up_i8 = nullptr;
+  std::vector<uint16_t> norm, inject;
+  void *d_norm = nullptr, *d_inject = nullptr;
+  const Matrix &down(PromptEightBit f) const { return f == PromptEightBit::Int8 ? down_i8 : down8; }
+  const Matrix &up(PromptEightBit f) const { return f == PromptEightBit::Int8 ? up_i8 : up8; }
+  const uint8_t *down_codes(PromptEightBit f) const {
+    return static_cast<const uint8_t *>(f == PromptEightBit::Int8 ? d_down_i8 : d_down);
+  }
+  const uint8_t *up_codes(PromptEightBit f) const {
+    return static_cast<const uint8_t *>(f == PromptEightBit::Int8 ? d_up_i8 : d_up);
+  }
+  const void *down_scales(PromptEightBit f) const {
+    return f == PromptEightBit::Int8 ? down_codes(f) + h8::int8_scales_offset(kRank, kWidth)
+                                     : down_codes(f) + align256(static_cast<std::size_t>(kRank) * kWidth);
+  }
+  const void *up_scales(PromptEightBit f) const {
+    return f == PromptEightBit::Int8 ? up_codes(f) + h8::int8_scales_offset(kWidth, kRank)
+                                     : up_codes(f) + align256(static_cast<std::size_t>(kWidth) * kRank);
+  }
+};
+
+// The INT8 copies against the W8 rule, bit for bit, and its edge rows.
+void weights_case(const Weights &w) {
+  for (int which = 0; which < 2; ++which) {
+    const Matrix &want = which == 0 ? w.down_i8 : w.up_i8;
+    const void *dev = which == 0 ? w.d_down_i8 : w.d_up_i8;
+    const auto codes = download<uint8_t>(dev, static_cast<std::size_t>(want.rows) * want.cols);
+    const auto scales = download<float>(static_cast<const uint8_t *>(dev) + h8::int8_scales_offset(want.rows, want.cols),
+                                        want.rows);
+    check(codes == want.codes, std::string(which == 0 ? "mix_down" : "mix_up") + "'s INT8 codes are the W8 rule's");
+    check(std::memcmp(scales.data(), want.scale.data(), scales.size() * 4) == 0,
+          std::string(which == 0 ? "mix_down" : "mix_up") + "'s INT8 scales are the W8 rule's");
+  }
+  // A zero row and a row holding a NaN code.
+  constexpr int rows = 3, cols = 256;
+  auto payload = fp8_payload(rows, cols, 0.1, 77);
+  std::fill(payload.begin(), payload.begin() + cols, 0);
+  payload[cols + 17] = 0x7F;
+  auto *d_payload = upload(payload);
+  void *out = device_bytes(h8::int8_bytes(rows, cols));
+  check(h8::int8_weights(d_payload, rows, cols, out, nullptr), "int8_weights takes a 3 x 256 matrix");
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const Matrix want = int8_matrix(payload, rows, cols);
+  const auto codes = download<uint8_t>(out, static_cast<std::size_t>(rows) * cols);
+  const auto scales = download<float>(static_cast<uint8_t *>(out) + h8::int8_scales_offset(rows, cols), rows);
+  check(codes == want.codes, "edge rows' INT8 codes are the W8 rule's (zero codes for the zero and the NaN row)");
+  check(scales[0] == 0.0F && std::isnan(scales[1]) && scales[2] == want.scale[2],
+        "edge rows' INT8 scales: 0 for a zero row, NaN for a NaN row");
+  cudaFree(d_payload);
+  cudaFree(out);
+}
+
+std::vector<int> sample(int n, int count) {
+  std::vector<int> out;
+  if (n <= count) {
+    for (int i = 0; i < n; ++i) out.push_back(i);
+    return out;
+  }
+  const int stride = std::max(1, n / count) | 1;
+  for (int i = 0; i < n && static_cast<int>(out.size()) < count; i += stride) out.push_back(i);
+  if (out.back() != n - 1) out.push_back(n - 1);
+  return out;
+}
+
+// The down product's inputs: random normed rows, quantized per (row, stream) on the host.
+struct DownInput {
+  std::vector<float> normed;     // the BF16 values as fp32 [rows][width]
+  std::vector<uint8_t> codes;    // [rows][width]
+  std::vector<float> scales;     // [rows][streams]
+};
+
+DownInput down_input(int rows, PromptEightBit f, uint32_t seed) {
+  DownInput in;
+  in.normed.resize(static_cast<std::size_t>(rows) * kWidth);
+  in.codes.resize(in.normed.size());
+  in.scales.resize(static_cast<std::size_t>(rows) * kStreams);
+  for (int t = 0; t < rows; ++t) {
+    for (int s = 0; s < kStreams; ++s) {
+      // Each stream-row its own magnitude, an outlier now and then (as a norm's output has).
+      const double mag = 0.5 + static_cast<double>(lcg(seed) % 100) / 50.0;
+      float *row = &in.normed[static_cast<std::size_t>(t) * kWidth + s * kHidden];
+      for (int h = 0; h < kHidden; ++h) {
+        const double v = uniform(seed) * mag * ((lcg(seed) % 97) == 0 ? 6.0 : 1.0);
+        row[h] = bf16_value(bf16_bits(static_cast<float>(v)));
+      }
+      quantize_row(row, kHidden, f, &in.codes[static_cast<std::size_t>(t) * kWidth + s * kHidden],
+                   in.scales[static_cast<std::size_t>(t) * kStreams + s]);
+    }
+  }
+  return in;
+}
+
+struct DownRun {
+  std::vector<uint16_t> out;  // [rows][rank]
+};
+
+DownRun run_down(const Weights &w, PromptEightBit f, const DownInput &in, int rows, bool raw, int split,
+                 cudaStream_t stream = nullptr) {
+  auto *d_codes = upload(in.codes);
+  auto *d_scales = upload(in.scales);
+  void *d_partials = device_bytes(h8::partial_bytes(rows, kRank));
+  void *d_out = device_bytes(static_cast<std::size_t>(rows) * kRank * 2);
+  cuda_ok(cudaMemset(d_out, 0xFF, static_cast<std::size_t>(rows) * kRank * 2), "poison");
+  h8::Down d;
+  d.codes = d_codes;
+  d.scales = d_scales;
+  d.rows = rows;
+  d.rank = kRank;
+  d.width = kWidth;
+  d.streams = kStreams;
+  d.w_codes = w.down_codes(f);
+  d.w_scales = w.down_scales(f);
+  d.partials = static_cast<float *>(d_partials);
+  d.act = static_cast<__nv_bfloat16 *>(d_out);
+  d.raw = raw;
+  d.split = split;
+  check(h8::launch_down(f, d, stream), std::string(name(f)) + " down takes " + std::to_string(rows) + " rows");
+  cuda_ok(cudaGetLastError(), "down launch");
+  cuda_ok(cudaDeviceSynchronize(), "down sync");
+  DownRun run;
+  run.out = download<uint16_t>(d_out, static_cast<std::size_t>(rows) * kRank);
+  cudaFree(d_codes);
+  cudaFree(d_scales);
+  cudaFree(d_partials);
+  cudaFree(d_out);
+  return run;
+}
+
+void down_oracle(const Weights &w, PromptEightBit f, int rows) {
+  const DownInput in = down_input(rows, f, 0xD0U + rows);
+  const DownRun run = run_down(w, f, in, rows, true, 0);
+  const Matrix &m = w.down(f);
+  int bad = 0;
+  double worst = 0.0, price = 0.0, price_n = 0.0;
+  for (int t : sample(rows, 48)) {
+    for (int n : sample(kRank, 96)) {
+      const Ref ref = chain_ref(
+          kWidth, kSegments, [&](int k) { return code_value(in.codes[static_cast<std::size_t>(t) * kWidth + k], f); },
+          [&](int k) { return m.value(n, k, f); },
+          [&](int j) { return static_cast<double>(in.scales[static_cast<std::size_t>(t) * kStreams + j * kStreams / kSegments]); },
+          m.scale[n], f);
+      const double got = bf16_value(run.out[static_cast<std::size_t>(t) * kRank + n]);
+      const double err = std::fabs(got - ref.value);
+      bad += !(err <= ref.bound) ? 1 : 0;
+      worst = std::max(worst, std::isnan(err) ? 1e300 : err / ref.bound);
+      // The activations' price: against the product of the BF16 values themselves.
+      double exact = 0.0;
+      for (int k = 0; k < kWidth; ++k) exact += in.normed[static_cast<std::size_t>(t) * kWidth + k] * m.value(n, k, f);
+      exact *= m.scale[n];
+      price += (got - exact) * (got - exact);
+      price_n += exact * exact;
+    }
+  }
+  std::printf("  %s down, %4d rows: worst %.3f of the bound, %d over; against the BF16 activations %.2f%% rms\n",
+              name(f), rows, worst, bad, 100.0 * std::sqrt(price / std::max(price_n, 1e-300)));
+  check(bad == 0, std::string(name(f)) + " down product at " + std::to_string(rows) + " rows within its chain's bound");
+}
+
+struct UpRun {
+  std::vector<uint16_t> out;  // raw [rows][4][hidden] or x [rows][hidden]
+  std::vector<float> inj;
+};
+
+UpRun run_up(const Weights &w, PromptEightBit f, const std::vector<uint16_t> &act, const std::vector<uint16_t> &normed,
+             const std::vector<float> &inject_part, int rows, bool raw, int tiles) {
+  auto *d_act = upload(act);
+  auto *d_normed = upload(normed);
+  auto *d_part = upload(inject_part);
+  const std::size_t out_n = static_cast<std::size_t>(rows) * (raw ? kWidth : kHidden);
+  void *d_out = device_bytes(out_n * 2);
+  float *d_inj = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
+  cuda_ok(cudaMemset(d_out, 0xFF, out_n * 2), "poison");
+  cuda_ok(cudaMemset(d_inj, 0xFF, static_cast<std::size_t>(rows) * kStreams * 4), "poison");
+  h8::Up u;
+  u.act = reinterpret_cast<const __nv_bfloat16 *>(d_act);
+  u.rows = rows;
+  u.hidden = kHidden;
+  u.rank = kRank;
+  u.w_codes = w.up_codes(f);
+  u.w_scales = w.up_scales(f);
+  u.normed = reinterpret_cast<const __nv_bfloat16 *>(d_normed);
+  u.inject_part = d_part;
+  u.x = raw ? nullptr : static_cast<__nv_bfloat16 *>(d_out);
+  u.inj = d_inj;
+  u.raw = raw ? static_cast<__nv_bfloat16 *>(d_out) : nullptr;
+  u.tiles = tiles;
+  check(h8::launch_up(f, u, nullptr), std::string(name(f)) + " up takes " + std::to_string(rows) + " rows");
+  cuda_ok(cudaGetLastError(), "up launch");
+  cuda_ok(cudaDeviceSynchronize(), "up sync");
+  UpRun run;
+  run.out = download<uint16_t>(d_out, out_n);
+  run.inj = download<float>(d_inj, static_cast<std::size_t>(rows) * kStreams);
+  cudaFree(d_act);
+  cudaFree(d_normed);
+  cudaFree(d_part);
+  cudaFree(d_out);
+  cudaFree(d_inj);
+  return run;
+}
+
+struct UpInput {
+  std::vector<uint16_t> act, normed;
+  std::vector<float> part;
+};
+
+UpInput up_input(int rows, uint32_t seed) {
+  UpInput in;
+  in.act = random_bf16(static_cast<std::size_t>(rows) * kRank, 0.6, seed);
+  // An outlier now and then, as silu's output has.
+  for (std::size_t i = 0; i < in.act.size(); i += 61) in.act[i] = bf16_bits(bf16_value(in.act[i]) * 5.0F);
+  in.normed = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0, seed + 1);
+  in.part.resize(static_cast<std::size_t>(rows) * kStreams * kStreams);
+  for (auto &v : in.part) v = static_cast<float>(uniform(seed) * 3.0);
+  return in;
+}
+
+void up_oracle(const Weights &w, PromptEightBit f, int rows) {
+  const UpInput in = up_input(rows, 0x0A0U + rows);
+  const UpRun run = run_up(w, f, in.act, in.normed, in.part, rows, true, 0);
+  const Matrix &m = w.up(f);
+  int bad = 0;
+  double worst = 0.0, price = 0.0, price_n = 0.0;
+  for (int t : sample(rows, 48)) {
+    std::vector<float> a(kRank);
+    for (int k = 0; k < kRank; ++k) a[k] = bf16_value(in.act[static_cast<std::size_t>(t) * kRank + k]);
+    std::vector<uint8_t> codes(kRank);
+    float a_scale = 0.0F;
+    quantize_row(a.data(), kRank, f, codes.data(), a_scale);
+    for (int n : sample(kWidth, 256)) {
+      const Ref ref = chain_ref(
+          kRank, 1, [&](int k) { return code_value(codes[k], f); }, [&](int k) { return m.value(n, k, f); },
+          [&](int) { return static_cast<double>(a_scale); }, m.scale[n], f);
+      const double got = bf16_value(run.out[static_cast<std::size_t>(t) * kWidth + n]);
+      const double err = std::fabs(got - ref.value);
+      bad += !(err <= ref.bound) ? 1 : 0;
+      worst = std::max(worst, std::isnan(err) ? 1e300 : err / ref.bound);
+      double exact = 0.0;
+      for (int k = 0; k < kRank; ++k) exact += a[k] * m.value(n, k, f);
+      exact *= m.scale[n];
+      price += (got - exact) * (got - exact);
+      price_n += exact * exact;
+    }
+  }
+  std::printf("  %s up,   %4d rows: worst %.3f of the bound, %d over; against the BF16 activations %.2f%% rms\n",
+              name(f), rows, worst, bad, 100.0 * std::sqrt(price / std::max(price_n, 1e-300)));
+  check(bad == 0, std::string(name(f)) + " up product at " + std::to_string(rows) + " rows within its chain's bound");
+}
+
+// The fused epilogues against the raw products through hc.cu's expressions, bit for bit; every split
+// and tile count the same bytes; a row's bytes the same in narrower calls.
+void geometry_case(const Weights &w, PromptEightBit f) {
+  constexpr int rows = 1024;
+  const DownInput din = down_input(rows, f, 0x6E0U);
+  const UpInput uin = up_input(rows, 0x6E1U);
+  const std::string label = std::string(name(f)) + " ";
+
+  // The activation, from the raw product on the device.
+  const DownRun raw = run_down(w, f, din, rows, true, 0);
+  const DownRun fused = run_down(w, f, din, rows, false, 0);
+  {
+    auto *d_raw = upload(raw.out);
+    void *d_act = device_bytes(raw.out.size() * 2);
+    activation_kernel<<<static_cast<unsigned>((raw.out.size() + 255) / 256), 256>>>(
+        reinterpret_cast<const __nv_bfloat16 *>(d_raw), static_cast<__nv_bfloat16 *>(d_act), static_cast<int>(raw.out.size()),
+        static_cast<float>(kStreams));
+    cuda_ok(cudaDeviceSynchronize(), "activation");
+    check(download<uint16_t>(d_act, raw.out.size()) == fused.out,
+          label + "down's fused activation is hc_down_activation of its product, bit for bit");
+    cudaFree(d_raw);
+    cudaFree(d_act);
+  }
+  for (int split : {1, 2, 4, 8}) {
+    check(run_down(w, f, din, rows, false, split).out == fused.out,
+          label + "down split over " + std::to_string(split) + " CTAs a tile writes the same bytes");
+  }
+  check(run_down(w, f, din, rows, false, 4).out == fused.out, label + "down split again (the tiles' counters reset)");
+
+  // The reduce, from the raw product on the device.
+  const UpRun up_raw = run_up(w, f, uin.act, uin.normed, uin.part, rows, true, 0);
+  const UpRun up_fused = run_up(w, f, uin.act, uin.normed, uin.part, rows, false, 0);
+  {
+    auto *d_raw = upload(up_raw.out);
+    auto *d_normed = upload(uin.normed);
+    auto *d_part = upload(uin.part);
+    void *d_x = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
+    float *d_inj = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
+    reduce_kernel<<<rows, 256>>>(reinterpret_cast<const __nv_bfloat16 *>(d_raw),
+                                 reinterpret_cast<const __nv_bfloat16 *>(d_normed), d_part,
+                                 static_cast<__nv_bfloat16 *>(d_x), d_inj, kHidden);
+    cuda_ok(cudaDeviceSynchronize(), "reduce");
+    check(download<uint16_t>(d_x, static_cast<std::size_t>(rows) * kHidden) == up_fused.out,
+          label + "up's fused reduce is hc_reduce of its product, bit for bit");
+    const auto inj = download<float>(d_inj, static_cast<std::size_t>(rows) * kStreams);
+    check(std::memcmp(inj.data(), up_fused.inj.data(), inj.size() * 4) == 0,
+          label + "up's inject weights are inject_weight's, bit for bit");
+    cudaFree(d_raw);
+    cudaFree(d_normed);
+    cudaFree(d_part);
+    cudaFree(d_x);
+    cudaFree(d_inj);
+  }
+  for (int tiles : {1, 2, 4, 8}) {
+    check(run_up(w, f, uin.act, uin.normed, uin.part, rows, false, tiles).out == up_fused.out,
+          label + "up of " + std::to_string(tiles) + " weight tiles a CTA writes the same bytes");
+  }
+
+  // Cuts: the first rows of a narrower call are the wide call's.
+  for (int cut : {9, 127, 129, 511}) {
+    DownInput part = din;
+    part.codes.resize(static_cast<std::size_t>(cut) * kWidth);
+    part.scales.resize(static_cast<std::size_t>(cut) * kStreams);
+    const DownRun narrow = run_down(w, f, part, cut, false, 0);
+    check(std::equal(narrow.out.begin(), narrow.out.end(), fused.out.begin()),
+          label + "down: a row's bytes in a call of " + std::to_string(cut) + " rows are the 1,024-row call's");
+    UpInput upart = uin;
+    upart.act.resize(static_cast<std::size_t>(cut) * kRank);
+    upart.normed.resize(static_cast<std::size_t>(cut) * kWidth);
+    upart.part.resize(static_cast<std::size_t>(cut) * kStreams * kStreams);
+    const UpRun unarrow = run_up(w, f, upart.act, upart.normed, upart.part, cut, false, 0);
+    check(std::equal(unarrow.out.begin(), unarrow.out.end(), up_fused.out.begin()),
+          label + "up: a row's bytes in a call of " + std::to_string(cut) + " rows are the 1,024-row call's");
+  }
+}
+
+// The BF16 module in fp64 with the 8-bit activations restated: the norm's BF16 rows, each stream-row
+// quantized, the down product, the activation, act quantized per token, the up product, the reduce.
+void reference_mix(const Weights &w, PromptEightBit f, const std::vector<uint16_t> &hidden, int row,
+                   std::vector<double> &x, std::vector<double> &terms, std::vector<double> &inj) {
+  std::vector<float> normed(kWidth);
+  for (int s = 0; s < kStreams; ++s) {
+    double squares = 0.0;
+    for (int h = 0; h < kHidden; ++h) {
+      const double v = bf16_value(hidden[static_cast<std::size_t>(row) * kWidth + s * kHidden + h]);
+      squares += v * v;
+    }
+    const double inv = 1.0 / std::sqrt(squares / kHidden + kEps);
+    for (int h = 0; h < kHidden; ++h) {
+      const int i = s * kHidden + h;
+      normed[i] = static_cast<float>(
+          bf(bf16_value(hidden[static_cast<std::size_t>(row) * kWidth + i]) * inv * (1.0 + bf16_value(w.norm[i]))));
+    }
+  }
+  std::vector<uint8_t> codes(kWidth);
+  float scales[kStreams];
+  for (int s = 0; s < kStreams; ++s) quantize_row(&normed[s * kHidden], kHidden, f, &codes[s * kHidden], scales[s]);
+  const Matrix &down = w.down(f);
+  const Matrix &up = w.up(f);
+  std::vector<float> act(kRank);
+  for (int k = 0; k < kRank; ++k) {
+    double d = 0.0;
+    for (int i = 0; i < kWidth; ++i) d += code_value(codes[i], f) * scales[i / kHidden] * down.value(k, i, f);
+    d *= down.scale[k];
+    const double scaled = bf(bf(d) / kStreams);
+    act[k] = static_cast<float>(bf(scaled / (1.0 + std::exp(-scaled))));
+  }
+  std::vector<uint8_t> act_codes(kRank);
+  float act_scale = 0.0F;
+  quantize_row(act.data(), kRank, f, act_codes.data(), act_scale);
+  x.assign(kHidden, 0.0);
+  terms.assign(kHidden, 0.0);
+  for (int h = 0; h < kHidden; ++h) {
+    double sum = 0.0, magnitude = 0.0;
+    for (int s = 0; s < kStreams; ++s) {
+      const int n = s * kHidden + h;
+      double u = 0.0;
+      for (int k = 0; k < kRank; ++k) u += code_value(act_codes[k], f) * up.value(n, k, f);
+      u *= static_cast<double>(act_scale) * up.scale[n];
+      const double m = bf(1.0 / (1.0 + std::exp(-bf(u))));
+      sum += bf(m * normed[n]);
+      magnitude += std::fabs(bf(m * normed[n]));
+    }
+    x[h] = bf(sum / kStreams);
+    terms[h] = magnitude / kStreams;
+  }
+  inj.assign(kStreams, 0.0);
+  for (int s = 0; s < kStreams; ++s) {
+    double raw = 0.0;
+    for (int i = 0; i < kWidth; ++i) raw += bf16_value(w.inject[static_cast<std::size_t>(s) * kWidth + i]) * normed[i];
+    inj[s] = bf(2.0 * bf(1.0 / (1.0 + std::exp(-bf(bf(raw) / kStreams)))));
+  }
+}
+
+fn::Geometry geometry() {
+  fn::Geometry g;
+  g.streams = kStreams;
+  g.hidden = kHidden;
+  g.hc_rank = kRank;
+  g.rms_norm_eps = static_cast<float>(kEps);
+  return g;
+}
+
+fn::HcWeights device_weights(const Weights &w) {
+  fn::HcWeights dw;
+  dw.hc_norm = w.d_norm;
+  dw.mix_down = {w.d_down, kRank, kWidth, fn::WeightFormat::Fp8RowScale};
+  dw.mix_up = {w.d_up, kWidth, kRank, fn::WeightFormat::Fp8RowScale};
+  dw.block_inject = w.d_inject;
+  dw.mix_down_int8 = w.d_down_i8;
+  dw.mix_up_int8 = w.d_up_i8;
+  return dw;
+}
+
+struct MixOut {
+  std::vector<uint16_t> x;
+  std::vector<float> inj;
+};
+
+MixOut run_mix(const fn::HcWeights &dw, PromptEightBit f, const void *d_hidden, int rows, ninfer::DeviceArena &scratch,
+               cudaStream_t stream = nullptr) {
+  void *d_x = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
+  float *d_inj = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
+  check(fn::fn_hc_mix(geometry(), dw, d_hidden, rows, d_x, d_inj, scratch, stream, 0, f) == 0,
+        std::string("fn_hc_mix runs: ") + fn::fn_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "mix sync");
+  MixOut out{download<uint16_t>(d_x, static_cast<std::size_t>(rows) * kHidden),
+             download<float>(d_inj, static_cast<std::size_t>(rows) * kStreams)};
+  cudaFree(d_x);
+  cudaFree(d_inj);
+  return out;
+}
+
+void mix_case(const Weights &w, PromptEightBit f, int rows, ninfer::DeviceArena &scratch) {
+  const std::string label = std::string(name(f)) + " mix, " + std::to_string(rows) + " rows";
+  const auto hidden = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0, 0x4C0U + rows);
+  auto *d_hidden = upload(hidden);
+  const fn::HcWeights dw = device_weights(w);
+  check(scratch.capacity() >= fn::fn_hc_mix_scratch_bytes(geometry(), rows), label + ": the scratch holds the mix's figure");
+  const MixOut out = run_mix(dw, f, d_hidden, rows, scratch);
+  const MixOut again = run_mix(dw, f, d_hidden, rows, scratch);
+  check(out.x == again.x && std::memcmp(out.inj.data(), again.inj.data(), out.inj.size() * 4) == 0,
+        label + ": a second run gives the same bits");
+  const MixOut bf16 = run_mix(dw, PromptEightBit::Off, d_hidden, rows, scratch);
+  int bad = 0, bad_inj = 0;
+  double worst = 0.0, moved = 0.0;
+  for (int row : sample(rows, rows > 2048 ? 12 : 24)) {
+    std::vector<double> rx, rterms, rinj;
+    reference_mix(w, f, hidden, row, rx, rterms, rinj);
+    double rms = 0.0;
+    for (double v : rx) rms += v * v;
+    rms = std::sqrt(rms / kHidden);
+    for (int h = 0; h < kHidden; ++h) {
+      const std::size_t i = static_cast<std::size_t>(row) * kHidden + h;
+      const double err = std::fabs(bf16_value(out.x[i]) - rx[h]) / (rterms[h] + 1e-3 * rms);
+      worst = std::max(worst, std::isnan(err) ? 1e300 : err);
+      bad += !(err <= 0x1p-5) ? 1 : 0;
+      moved = std::max(moved, std::fabs(bf16_value(out.x[i]) - bf16_value(bf16.x[i])) / (rterms[h] + 1e-3 * rms));
+    }
+    for (int s = 0; s < kStreams; ++s) {
+      bad_inj += out.inj[static_cast<std::size_t>(row) * kStreams + s] == bf16.inj[static_cast<std::size_t>(row) * kStreams + s]
+                     ? 0
+                     : 1;
+    }
+  }
+  std::printf("  %s: worst %.2e of the terms against the 8-bit module (bound 2^-5); BF16 route to 8-bit moves up to %.2e\n",
+              label.c_str(), worst, moved);
+  check(bad == 0, label + ": " + std::to_string(bad) + " values past 2^-5 of the 8-bit module");
+  check(bad_inj == 0, label + ": the inject weights (from the norm, BF16) are the BF16 route's");
+  cudaFree(d_hidden);
+}
+
+// A 2,048-row call against the same rows cut into calls of 9, 503 and 1,536 rows; the pending inject
+// inside the norm against fn_hc_flush then fn_hc_mix; a captured call against its eager bytes; Off.
+void mix_route_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch) {
+  constexpr int rows = 2048;
+  const std::string label = std::string(name(f)) + " mix route: ";
+  const auto hidden = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0, 0xC07U);
+  auto *d_hidden = upload(hidden);
+  const fn::HcWeights dw = device_weights(w);
+  const MixOut whole = run_mix(dw, f, d_hidden, rows, scratch);
+  std::vector<uint16_t> cut_x;
+  std::vector<float> cut_inj;
+  int first = 0;
+  for (int part : {9, 503, 1536}) {
+    const MixOut o = run_mix(dw, f, static_cast<const uint16_t *>(d_hidden) + static_cast<std::size_t>(first) * kWidth,
+                             part, scratch);
+    cut_x.insert(cut_x.end(), o.x.begin(), o.x.end());
+    cut_inj.insert(cut_inj.end(), o.inj.begin(), o.inj.end());
+    first += part;
+  }
+  check(cut_x == whole.x && std::memcmp(cut_inj.data(), whole.inj.data(), cut_inj.size() * 4) == 0,
+        label + "2,048 rows cut into 9, 503 and 1,536 give the uncut call's bytes");
+
+  // A pending inject: folded into each wave's norm against applied on its own first.
+  const auto y = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0, 0x1E7U);
+  std::vector<float> pinj(static_cast<std::size_t>(rows) * kStreams);
+  uint32_t seed = 0x99U;
+  for (auto &v : pinj) v = static_cast<float>(bf(1.0 + 0.5 * uniform(seed)));
+  auto *d_y = upload(y);
+  auto *d_pinj = upload(pinj);
+  void *d_h1 = device_bytes(hidden.size() * 2);
+  void *d_h2 = device_bytes(hidden.size() * 2);
+  cuda_ok(cudaMemcpy(d_h1, d_hidden, hidden.size() * 2, cudaMemcpyDeviceToDevice), "copy");
+  cuda_ok(cudaMemcpy(d_h2, d_hidden, hidden.size() * 2, cudaMemcpyDeviceToDevice), "copy");
+  void *d_x1 = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
+  void *d_x2 = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
+  float *d_i1 = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
+  float *d_i2 = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
+  fn::PendingInject pending;
+  pending.y = d_y;
+  pending.inj = d_pinj;
+  check(fn::fn_hc_mix_after(geometry(), dw, pending, d_h1, rows, d_x1, d_i1, scratch, nullptr, 0, f) == 0,
+        label + "fn_hc_mix_after runs: " + fn::fn_last_error());
+  check(fn::fn_hc_flush(geometry(), pending, d_h2, rows, nullptr) == 0 &&
+            fn::fn_hc_mix(geometry(), dw, d_h2, rows, d_x2, d_i2, scratch, nullptr, 0, f) == 0,
+        label + "fn_hc_flush and fn_hc_mix run: " + fn::fn_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "after sync");
+  check(download<uint16_t>(d_x1, static_cast<std::size_t>(rows) * kHidden) ==
+                download<uint16_t>(d_x2, static_cast<std::size_t>(rows) * kHidden) &&
+            download<uint16_t>(d_h1, hidden.size()) == download<uint16_t>(d_h2, hidden.size()),
+        label + "a pending inject folded into the norm gives the flush-then-mix bytes");
+
+  // Captured into a graph and replayed: its eager bytes.
+  cudaStream_t stream = nullptr;
+  cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  void *d_x = device_bytes(static_cast<std::size_t>(rows) * kHidden * 2);
+  float *d_inj = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * kStreams * 4));
+  cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+  const int32_t rc = fn::fn_hc_mix(geometry(), dw, d_hidden, rows, d_x, d_inj, scratch, stream, 0, f);
+  cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+  check(rc == 0, label + "captures: " + fn::fn_last_error());
+  cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+  for (int replay = 0; replay < 2; ++replay) cuda_ok(cudaGraphLaunch(exec, stream), "replay");
+  cuda_ok(cudaStreamSynchronize(stream), "replay sync");
+  check(download<uint16_t>(d_x, static_cast<std::size_t>(rows) * kHidden) == whole.x,
+        label + "a captured call replays its eager bytes");
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+
+  // Off is the route before it; an 8-bit call of 8 rows or fewer is too (the decode route).
+  const MixOut off = run_mix(dw, PromptEightBit::Off, d_hidden, 8, scratch);
+  const MixOut narrow = run_mix(dw, f, d_hidden, 8, scratch);
+  check(off.x == narrow.x, label + "8 rows take the decode route, its bytes the BF16 route's");
+  for (void *p : {static_cast<void *>(d_hidden), static_cast<void *>(d_y), static_cast<void *>(d_pinj), d_h1, d_h2, d_x1,
+                  d_x2, static_cast<void *>(d_i1), static_cast<void *>(d_i2), d_x, static_cast<void *>(d_inj)}) {
+    cudaFree(p);
+  }
+}
+
+}  // namespace
+
+int main() {
+  int devices = 0;
+  cuda_ok(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
+  if (devices == 0) {
+    std::fprintf(stderr, "FATAL: no CUDA device\n");
+    return 1;
+  }
+  if (ignis_fp8_linear_prepare() != 0) {
+    std::fprintf(stderr, "FATAL: ignis_fp8_linear_prepare: %s\n", ignis_fp8_linear_last_error());
+    return 1;
+  }
+  fn::fn_hc_prepare();
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+    if (!fn::fn_hc_prepare_eight_bit(f)) {
+      std::fprintf(stderr, "FATAL: the %s prompt products have no image on this device\n", name(f));
+      return 1;
+    }
+  }
+  check(!fn::fn_hc_prepare_eight_bit(PromptEightBit::Off), "Off prepares nothing");
+
+  Weights w;
+  w.down_payload = fp8_payload(kRank, kWidth, 0.03, 5);
+  w.up_payload = fp8_payload(kWidth, kRank, 0.15, 6);
+  w.down8 = fp8_matrix(w.down_payload, kRank, kWidth);
+  w.up8 = fp8_matrix(w.up_payload, kWidth, kRank);
+  w.down_i8 = int8_matrix(w.down_payload, kRank, kWidth);
+  w.up_i8 = int8_matrix(w.up_payload, kWidth, kRank);
+  w.d_down = upload(w.down_payload);
+  w.d_up = upload(w.up_payload);
+  w.d_down_i8 = device_bytes(h8::int8_bytes(kRank, kWidth));
+  w.d_up_i8 = device_bytes(h8::int8_bytes(kWidth, kRank));
+  check(h8::int8_weights(w.d_down, kRank, kWidth, w.d_down_i8, nullptr) &&
+            h8::int8_weights(w.d_up, kWidth, kRank, w.d_up_i8, nullptr),
+        "int8_weights takes both mixes' shapes");
+  cuda_ok(cudaDeviceSynchronize(), "int8 weights");
+  w.norm = random_bf16(kWidth, 0.2, 1);
+  w.inject = random_bf16(static_cast<std::size_t>(kStreams) * kWidth, 0.02, 4);
+  w.d_norm = upload(w.norm);
+  w.d_inject = upload(w.inject);
+
+  std::printf("INT8 weights against the W8 rule\n");
+  weights_case(w);
+  std::printf("the products against fp64 bounds\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+    for (int rows : {9, 16, 512, 700, 1024}) {
+      down_oracle(w, f, rows);
+      up_oracle(w, f, rows);
+    }
+  }
+  std::printf("epilogues, splits, tiles and cuts\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) geometry_case(w, f);
+  std::printf("the mix's 8-bit route\n");
+  ninfer::DeviceArena scratch(64u << 20);
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+    for (int rows : {16, 512, 2048, 8192}) mix_case(w, f, rows, scratch);
+    mix_route_case(w, f, scratch);
+  }
+  if (g_failed != 0) {
+    std::fprintf(stderr, "%d check(s) failed\n", g_failed);
+    return 1;
+  }
+  std::printf("all checks passed\n");
+  return 0;
+}

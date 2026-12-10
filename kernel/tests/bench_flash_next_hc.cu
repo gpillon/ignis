@@ -13,7 +13,7 @@
 //
 //   ignis_kernel_flash_next_hc_bench [--calls 48] [--replays 20] [--sets 24] [--rows N] [--fused 0|1]
 //                                    [--fold 0|1] [--before KB] [--release 0|1] [--prefill 0|1]
-//                                    [--gemv 1 [--join 1] [--passes 2]]
+//                                    [--gemv 1 [--join 1] [--passes 2]] [--prompt8 1 [--passes 3]]
 //
 // --rows times one row count only, any (for a per-kernel profile of one shape). --fused 0 times the
 // decode route with its norm in a launch of its own (fn_hc_set_decode_fused; GitHub #306).
@@ -36,9 +36,17 @@
 // alternated, the lower of each. --join 1 forks a branch before the GEMV and joins it before the
 // mix, as the half's append is. A change to the mix's launches after the GEMV is timed against
 // the chain of the build before it.
+//
+// --prompt8 1 (GitHub #943) times instead the prompt chunk's mix on each activation format, BF16 (the
+// route before it), FP8 and INT8 (hc_prompt8.h; the INT8 weights converted per set first), at 16,
+// 512, 2,048 and 8,192 rows (or --rows): the mix, the mix after a pending inject (a chunk's calls),
+// and each format's two products alone on one wave (min(rows, 1,024) rows: the 8-bit kernels; BF16's
+// #879 kernels from 65 rows), the arms alternated `--passes` times, the lower of each.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
+#include "flash_next/hc_prefill.h"
+#include "flash_next/hc_prompt8.h"
 
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
@@ -189,6 +197,163 @@ double graph_us_per_call(int calls, int replays, cudaStream_t stream, F &&call) 
   return 1e3 * ms[ms.size() / 2] / calls;
 }
 
+// GitHub #943: the --prompt8 table (above).
+int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_next::HcWeights> &w, int calls,
+                  int replays, int passes, int only_rows, cudaStream_t stream) {
+  namespace fn = ignis::flash_next;
+  namespace h8 = ignis::flash_next::hc_prompt8;
+  using fn::PromptEightBit;
+  const int sets = static_cast<int>(w.size());
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+    if (!fn::fn_hc_prepare_eight_bit(f)) {
+      std::fprintf(stderr, "the %s prompt products have no image on this device\n", f == PromptEightBit::Int8 ? "INT8" : "FP8");
+      return 1;
+    }
+  }
+  for (auto &set : w) {
+    void *down = nullptr, *up = nullptr;
+    CUDA_OK(cudaMalloc(&down, h8::int8_bytes(kRank, kWidth)));
+    CUDA_OK(cudaMalloc(&up, h8::int8_bytes(kWidth, kRank)));
+    if (!h8::int8_weights(set.mix_down.data, kRank, kWidth, down, stream) ||
+        !h8::int8_weights(set.mix_up.data, kWidth, kRank, up, stream)) {
+      std::fprintf(stderr, "int8_weights refused the mix's shapes\n");
+      return 1;
+    }
+    set.mix_down_int8 = down;
+    set.mix_up_int8 = up;
+  }
+  CUDA_OK(cudaStreamSynchronize(stream));
+  const auto scales_of = [](const void *payload, int rows, int cols) {
+    return static_cast<const void *>(static_cast<const uint8_t *>(payload) +
+                                     (static_cast<std::size_t>(rows) * cols + 255) / 256 * 256);
+  };
+  const PromptEightBit arms[3] = {PromptEightBit::Off, PromptEightBit::Fp8, PromptEightBit::Int8};
+  const char *arm_names[3] = {"bf16", "fp8", "int8"};
+  std::printf("prompt mix on 8-bit activations (GitHub #943): us a call, the lower of %d passes; products on one wave "
+              "of min(rows, 1024) rows\n", passes);
+  std::printf("%6s %6s %12s %14s %12s %12s %12s\n", "rows", "arm", "mix us", "+inject us", "down us", "up us",
+              "products us");
+  std::vector<int> widths = {16, 512, 2048, 8192};
+  if (only_rows > 0) widths = {only_rows};
+  for (int rows : widths) {
+    const int wave = std::min(rows, h8::kMaxRows);
+    ninfer::DeviceArena scratch(fn::fn_hc_mix_scratch_bytes(g, rows) + (1u << 20));
+    void *hidden = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0F, 0x4C0U + rows);
+    void *y = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0F, 0x1E7U + rows);
+    void *normed = random_bf16(static_cast<std::size_t>(wave) * kWidth, 2.0F, 0x2C0U + rows);
+    void *act = random_bf16(static_cast<std::size_t>(wave) * kRank, 0.5F, 0x3C0U + rows);
+    std::vector<uint8_t> code_host(static_cast<std::size_t>(wave) * kWidth);
+    uint32_t seed = 0x51U;
+    for (auto &c : code_host) {
+      c = static_cast<uint8_t>(lcg(seed) >> 24);
+      c = (c & 0x7F) == 0x7F ? static_cast<uint8_t>(c - 1) : c;
+    }
+    void *codes = upload_bytes(code_host.data(), code_host.size());
+    std::vector<float> scale_host(static_cast<std::size_t>(wave) * kStreams, 0.01F);
+    auto *scales = static_cast<float *>(upload_bytes(scale_host.data(), scale_host.size() * 4));
+    std::vector<float> part_host(static_cast<std::size_t>(wave) * kStreams * kStreams, 0.5F);
+    auto *part = static_cast<float *>(upload_bytes(part_host.data(), part_host.size() * 4));
+    void *x = nullptr, *down_out = nullptr, *partials = nullptr;
+    float *inj = nullptr;
+    CUDA_OK(cudaMalloc(&x, static_cast<std::size_t>(rows) * kHidden * 2));
+    CUDA_OK(cudaMalloc(&inj, static_cast<std::size_t>(rows) * kStreams * 4));
+    CUDA_OK(cudaMalloc(&down_out, static_cast<std::size_t>(wave) * kRank * 2));
+    CUDA_OK(cudaMalloc(&partials, h8::partial_bytes(wave, kRank)));
+    std::vector<float> ones(static_cast<std::size_t>(rows) * kStreams, 1.0F);
+    auto *inj_prev = static_cast<float *>(upload_bytes(ones.data(), ones.size() * 4));
+    const int n = rows > 8 ? std::max(3, calls * 256 / std::max(rows, 256) / 8) : calls;
+    double best[3][4];
+    for (auto &a : best) for (double &v : a) v = 1e30;
+    int call = 0;
+    for (int pass = 0; pass < passes; ++pass) {
+      for (int a = 0; a < 3; ++a) {
+        const PromptEightBit f = arms[a];
+        best[a][0] = std::min(best[a][0], graph_us_per_call(n, replays, stream, [&] {
+          const auto &set = w[static_cast<std::size_t>(call++ % sets)];
+          return fn::fn_hc_mix(g, set, hidden, rows, x, inj, scratch, stream, 0, f) == 0;
+        }));
+        fn::PendingInject pending;
+        pending.y = y;
+        pending.inj = inj_prev;
+        best[a][1] = std::min(best[a][1], graph_us_per_call(n, replays, stream, [&] {
+          const auto &set = w[static_cast<std::size_t>(call++ % sets)];
+          return fn::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream, 0, f) == 0;
+        }));
+        const bool bf16_products = f == PromptEightBit::Off && wave >= 65 && fn::hc_prefill::here();
+        if (f == PromptEightBit::Off && !bf16_products) continue;
+        const auto down_call = [&](const fn::HcWeights &set) {
+          if (f == PromptEightBit::Off) {
+            fn::hc_prefill::launch_down(static_cast<const __nv_bfloat16 *>(normed), wave, kRank, kWidth,
+                                        static_cast<const uint8_t *>(set.mix_down.data),
+                                        static_cast<const __nv_bfloat16 *>(scales_of(set.mix_down.data, kRank, kWidth)),
+                                        kStreams, static_cast<__nv_bfloat16 *>(down_out), stream);
+            return cudaGetLastError() == cudaSuccess;
+          }
+          const bool int8 = f == PromptEightBit::Int8;
+          h8::Down d;
+          d.codes = static_cast<const uint8_t *>(codes);
+          d.scales = scales;
+          d.rows = wave;
+          d.rank = kRank;
+          d.width = kWidth;
+          d.w_codes = static_cast<const uint8_t *>(int8 ? set.mix_down_int8 : set.mix_down.data);
+          d.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(set.mix_down_int8) +
+                                                        h8::int8_scales_offset(kRank, kWidth))
+                            : scales_of(set.mix_down.data, kRank, kWidth);
+          d.partials = static_cast<float *>(partials);
+          d.act = static_cast<__nv_bfloat16 *>(down_out);
+          return h8::launch_down(f, d, stream) && cudaGetLastError() == cudaSuccess;
+        };
+        const auto up_call = [&](const fn::HcWeights &set) {
+          if (f == PromptEightBit::Off) {
+            fn::hc_prefill::launch_up(static_cast<const __nv_bfloat16 *>(act), wave, kHidden, kRank,
+                                      static_cast<const uint8_t *>(set.mix_up.data),
+                                      static_cast<const __nv_bfloat16 *>(scales_of(set.mix_up.data, kWidth, kRank)),
+                                      static_cast<const __nv_bfloat16 *>(normed), part, static_cast<__nv_bfloat16 *>(x),
+                                      inj, stream);
+            return cudaGetLastError() == cudaSuccess;
+          }
+          const bool int8 = f == PromptEightBit::Int8;
+          h8::Up u;
+          u.act = static_cast<const __nv_bfloat16 *>(act);
+          u.rows = wave;
+          u.hidden = kHidden;
+          u.rank = kRank;
+          u.w_codes = static_cast<const uint8_t *>(int8 ? set.mix_up_int8 : set.mix_up.data);
+          u.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(set.mix_up_int8) +
+                                                        h8::int8_scales_offset(kWidth, kRank))
+                            : scales_of(set.mix_up.data, kWidth, kRank);
+          u.normed = static_cast<const __nv_bfloat16 *>(normed);
+          u.inject_part = part;
+          u.x = static_cast<__nv_bfloat16 *>(x);
+          u.inj = inj;
+          return h8::launch_up(f, u, stream) && cudaGetLastError() == cudaSuccess;
+        };
+        const int k = std::max(calls, 8);
+        best[a][2] = std::min(best[a][2], graph_us_per_call(k, replays, stream, [&] {
+          return down_call(w[static_cast<std::size_t>(call++ % sets)]);
+        }));
+        best[a][3] = std::min(best[a][3], graph_us_per_call(k, replays, stream, [&] {
+          return up_call(w[static_cast<std::size_t>(call++ % sets)]);
+        }));
+      }
+    }
+    for (int a = 0; a < 3; ++a) {
+      if (best[a][2] < 1e29) {
+        std::printf("%6d %6s %12.2f %14.2f %12.2f %12.2f %12.2f\n", rows, arm_names[a], best[a][0], best[a][1],
+                    best[a][2], best[a][3], best[a][2] + best[a][3]);
+      } else {
+        std::printf("%6d %6s %12.2f %14.2f %12s %12s %12s\n", rows, arm_names[a], best[a][0], best[a][1], "-", "-", "-");
+      }
+    }
+    for (void *p : {hidden, y, normed, act, codes, static_cast<void *>(scales), static_cast<void *>(part), x,
+                    static_cast<void *>(inj), down_out, partials, static_cast<void *>(inj_prev)}) {
+      CUDA_OK(cudaFree(p));
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -201,6 +366,7 @@ int main(int argc, char **argv) {
   bool gemv = false;
   bool join = false;
   int passes = 2;
+  bool prompt8 = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--calls") == 0) {
       calls = std::max(1, std::atoi(argv[i + 1]));
@@ -226,6 +392,8 @@ int main(int argc, char **argv) {
       join = std::atoi(argv[i + 1]) != 0;
     } else if (std::strcmp(argv[i], "--passes") == 0) {
       passes = std::max(1, std::atoi(argv[i + 1]));
+    } else if (std::strcmp(argv[i], "--prompt8") == 0) {
+      prompt8 = std::atoi(argv[i + 1]) != 0;
     }
   }
   // ignis_moe_prepare prepares the FP8 linear too; the unfolded combine needs the MoE ops'.
@@ -253,6 +421,11 @@ int main(int argc, char **argv) {
   CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   std::printf("HC mix, 4 x %d streams, rank %d, FP8 mix_down/mix_up; %d calls per graph over %d weight sets\n", kHidden,
               kRank, calls, sets);
+  if (prompt8) {
+    const int rc = prompt8_bench(g, w, calls, replays, passes, only_rows, stream);
+    CUDA_OK(cudaStreamDestroy(stream));
+    return rc;
+  }
   if (gemv) {
     // o_proj: [hidden][heads * 256], 16 heads on Qwen4-35B-A3B, 24 on Flash-Next.
     const int o_cols = (kHidden == 2048 ? 16 : 24) * 256;

@@ -76,6 +76,16 @@ bool fixed_slots_switch();
 // std::invalid_argument, naming the variable, on any other value.
 bool indexer_mma_switch();
 
+// GitHub #943: the measurement switch IGNIS_PREFILL_HC_ACTIVATIONS, read at each load of
+// Qwen4-35B-A3B (process_environment.h): unset, the hyper-connection mixes' prompt products take the
+// 8-bit dense route's activations (FP8 where prefill_dense_activations and its format run FP8, BF16
+// otherwise, the INT8 route among them until the load makes the mixes' INT8 copies);
+// `bf16`, BF16 whatever the option; `fp8`, FP8 whatever it (hc_prompt8.h), so each piece is measured
+// alone; `int8`, refused until the load holds the mixes' INT8 copies. Throws std::invalid_argument,
+// naming the variable, on any other value.
+enum class HcActivations { Follow, Bf16, Fp8, Int8 };
+HcActivations hc_activations_switch();
+
 // GitHub #939: how a load's NVFP4 routed experts run prompt rows, read at each load from two
 // switches (process_environment.h). IGNIS_NVFP4_PROMPT_SCALES: unset or `static`, the layer's
 // static activation scales; `token`, each row's own (ignis_moe.h). IGNIS_NVFP4_PROMPT_KERNEL, a
@@ -169,6 +179,11 @@ struct FlashNextModel {
   // GitHub #931: a load's prompt chunks score the indexer's blocks on the tensor cores, set by
   // finish_load from IGNIS_FN_INDEXER_MMA (Batch::indexer_mma).
   bool prompt_indexer_mma = true;
+  // GitHub #943: the format a Qwen4-35B-A3B load's prompt chunks take their hyper-connection products
+  // in (Batch::hc_eight_bit), and whether IGNIS_PREFILL_HC_ACTIVATIONS named it (a card without its
+  // image then refuses the load; one the dense option brings keeps BF16 there).
+  PromptEightBit prompt_hc = PromptEightBit::Off;
+  bool prompt_hc_named = false;
   Sizes sizes;
   // GitHub #934 (ADR 0113): the solo read's loan. On a load whose residency names the solo read's
   // block, the widths its buffers are carved at -- the prefill chunk (`narrow_tokens`), and the

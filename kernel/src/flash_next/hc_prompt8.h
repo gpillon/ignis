@@ -1,0 +1,117 @@
+// ignis kernel leaf -- the hyper-connection mix's two products on 8-bit activations, on kernels
+// shaped for their narrow matrices (OURS, ADR 0043; GitHub #943, spec #937). hc.cu's private seam:
+// hc.cu decides the route (a prompt chunk's wave past the decode route's rows, the load's 8-bit
+// format, Qwen4-35B-A3B's or Flash-Next's geometry with FP8 row-scale projections, on a device that
+// holds the format's image) and launches it here.
+//
+// mix_down [rank][4 x hidden] reads the norm's 8-bit codes: hc.cu's norm writes each stream-row's
+// codes and its scale (quant.cuh) beside its BF16 values. mix_up [4 x hidden][rank] reads mix_down's
+// BF16 activation and quantizes each row per token (its rank values) in the CTA. The formats:
+//   FP8    E4M3 activations (scale amax / 448, ignis_image_quantize_tokens' rule) by the file's E4M3
+//          weights and their BF16 row scales, on the block-scaled FP8 MMA (kind::mxf8f6f4, unit
+//          block scales: the 838-class rate with fp32 accumulation). The sm_120a set alone.
+//   INT8   INT8 activations (scale amax / 127, #942's A8 rule) by INT8 weights converted from the
+//          FP8 payload per row (int8_weights: #942's W8 rule), on the s8 x s8 -> s32 MMA, full rate on
+//          RTX 30, RTX 40 and RTX 50 cards: every architecture the build holds.
+//
+// The chain of an output, whatever the call's rows, tiles, split or the device's SM count:
+//   down   K in kSegments fixed sub-segments of width / kSegments (each stream's halves); acc_j the
+//          MMA chain over sub-segment j's k32 steps in order from zero (fp32 / int32, exact for
+//          INT8); p_j = fl(acc_j) * a_scale[t][stream of j]; y = (((p_0 + p_1) + ..) + p_7) *
+//          w_scale[n], each step one fp32 operation; then BF16 and hc.cu's activation, as #879's.
+//   up     one chain over the rank's k32 steps from zero; y = (fl(acc) * a_scale[t]) * w_scale[n];
+//          then BF16 and hc.cu's stream reduce (and the inject weights), as #879's.
+// So a row's bytes are its own in any call that holds it, and a prompt's cuts move no bits.
+// Deterministic: a split down call's partials are summed by its tile's last CTA in sub-segment
+// order; one call at a time on a device (the last-CTA counters are the device's).
+#pragma once
+
+#include "flash_next_internal.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ignis::flash_next::hc_prompt8 {
+
+// mix_down's fixed sub-segments of K (above), and the most CTAs one tile's K is split over.
+inline constexpr int32_t kSegments = 8;
+
+// Configures the current device for `format`'s kernels, once per process and format, outside any
+// capture: true when the device holds the format's image (kernel attributes set), false otherwise
+// (the route is not taken). Thread-safe; later calls return the first answer.
+bool prepare(PromptEightBit format);
+
+// Whether prepare() found the format's image on the current device (false before it ran).
+bool here(PromptEightBit format);
+
+// Whether the kernels take a mix of this geometry: four streams, rank a multiple of 64, hidden a
+// multiple of 32, the width's sub-segments whole K stages, and at most kMaxRows rows a call.
+inline constexpr int32_t kMaxRows = 1024;
+bool takes(int32_t streams, int32_t hidden, int32_t rank, int32_t rows);
+
+// mix_down and the activation: act[t][n] = silu(bf16(bf16(y[t][n]) / streams)), hc_down_activation's
+// expressions, for `rows` rows; or, with `raw` (the tests), y[t][n] rounded to BF16 into `act`.
+struct Down {
+  const uint8_t *codes = nullptr;   // the norm's 8-bit codes [rows][width], 16-byte aligned
+  const float *scales = nullptr;    // [rows][streams]: each stream-row's activation scale
+  int32_t rows = 0;
+  int32_t rank = 0;
+  int32_t width = 0;                // streams * hidden
+  int32_t streams = 4;
+  const uint8_t *w_codes = nullptr;  // [rank][width]: E4M3 (FP8) or int8 (INT8)
+  const void *w_scales = nullptr;    // [rank]: BF16 (FP8, the payload's) or fp32 (INT8)
+  float *partials = nullptr;         // fp32 [kSegments][rows][rank] (partial_bytes), for a split call
+  __nv_bfloat16 *act = nullptr;      // [rows][rank]
+  bool raw = false;
+  int32_t split = 0;                 // CTAs a tile's K is split over (1, 2, 4, 8); 0 by the device
+};
+
+// The scratch a down call of `rows` rows takes for its partials: the most a split can write.
+std::size_t partial_bytes(int32_t rows, int32_t rank);
+
+// The split a down call of `rows` rows takes on a device of `sms` SMs: the fewest CTAs per tile, a
+// power of two up to kSegments, whose grid gives every SM a CTA.
+int32_t down_split(int32_t rows, int32_t rank, int32_t sms);
+
+// mix_up and the stream reduce: x[t][h] = bf16(mean_s(bf(bf(sigmoid(u_s)) * normed[t][s][h]))),
+// u_s the product's BF16 output for weight row s * hidden + h, and, with `inject_part`, inj[t][s]
+// from the norm's per-stream inject partials (hc_prefill.h's launch_up, the same expressions); or,
+// with `raw` (the tests), the product u [rows][4 * hidden] in BF16, x and inj not written.
+struct Up {
+  const __nv_bfloat16 *act = nullptr;  // [rows][rank], 16-byte aligned
+  int32_t rows = 0;
+  int32_t hidden = 0;
+  int32_t rank = 0;
+  const uint8_t *w_codes = nullptr;    // [4 * hidden][rank]
+  const void *w_scales = nullptr;      // [4 * hidden]: BF16 (FP8) or fp32 (INT8)
+  const __nv_bfloat16 *normed = nullptr;
+  const float *inject_part = nullptr;  // fp32 [rows][4][4], or null
+  __nv_bfloat16 *x = nullptr;          // [rows][hidden]
+  float *inj = nullptr;                // [rows][4]
+  __nv_bfloat16 *raw = nullptr;        // tests: [rows][4 * hidden]
+  int32_t tiles = 0;                   // 128-row weight tiles a CTA runs (1, 2, 4, 8); 0 by the device
+};
+
+// The weight tiles an up call of `rows` rows runs per CTA on a device of `sms` SMs: the most, a power
+// of two up to 8 dividing hidden / 32, whose grid still gives every SM a CTA.
+int32_t up_tiles(int32_t rows, int32_t hidden, int32_t sms);
+
+// Launch on `stream`; a launch error is left for the caller's cudaGetLastError. Each refuses (false,
+// nothing launched) a format whose image prepare() did not find or a shape takes() refuses.
+bool launch_down(PromptEightBit format, const Down &args, cudaStream_t stream);
+bool launch_up(PromptEightBit format, const Up &args, cudaStream_t stream);
+
+// The INT8 copy of an FP8 row-scale matrix [rows][cols] (#942's W8 rule, per output row: w =
+// e4m3(code) exactly, amax = max |w|, q = clamp(rn(w * (127 / amax)), -127, 127), w_scale = (amax /
+// 127) * bf16_scale; a row of zeros codes 0 and scale 0, a row holding a NaN code codes 0 and scale
+// NaN): int8 codes [rows][cols] from byte 0, fp32 w_scale [rows] from int8_scales_offset.
+std::size_t int8_scales_offset(int32_t rows, int32_t cols);
+std::size_t int8_bytes(int32_t rows, int32_t cols);
+// Converts `payload` (the FP8 row-scale layout: codes, BF16 scales at the next 256 bytes) into `out`
+// (int8_bytes, 16-byte aligned) on `stream`. False (nothing launched) on a shape it refuses.
+bool int8_weights(const void *payload, int32_t rows, int32_t cols, void *out, cudaStream_t stream);
+
+}  // namespace ignis::flash_next::hc_prompt8
