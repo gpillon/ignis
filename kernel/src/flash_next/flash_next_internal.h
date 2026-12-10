@@ -202,6 +202,10 @@ struct Linear {
   // the FP8 route (the head's spare bytes, program.cu); null for the head itself, whose calls past
   // them run the form's GEMV in launches of its rows.
   void *stage = nullptr;
+  // GitHub #942: on a load whose prompt runs INT8 by INT8, the matrix's INT8 copy (ignis_dense_
+  // prefill.h's row-scale matrices, converted once at load from the FP8 or six-bit codes), which a
+  // prompt call that takes 8-bit activations runs on in place of the FP8 route; null otherwise.
+  const void *int8 = nullptr;
 };
 
 // y[r][o] = sum_c W[o][c] * x[r][c] for `rows` rows of BF16 x, fp32
@@ -212,8 +216,10 @@ struct Linear {
 // (GitHub #838, heads.h's verify_launch_rows) in launches of at most that many rows. With
 // `fp8_activations` (GitHub #880, a prompt chunk's Batch::fp8_activations), a weight
 // takes_fp8_activations takes runs on FP8 activations instead: x quantized per token to E4M3 in
-// `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); every other call, and
-// every call without it, runs the route above.
+// `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); GitHub #942: or, on a
+// weight with an INT8 copy (Linear::int8), x quantized per token to INT8 in the same scratch bytes
+// and the dense prefill's integer GEMM on the copy (ignis_dense_rowscale_gemm), every card's route
+// below compute capability 12; every other call, and every call without it, runs the route above.
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
                   bool fp8_activations = false);
@@ -327,6 +333,10 @@ struct MoeWeights {
   // E4M3 codes (the head's spare bytes past the linears' stage, program.cu): gate, up, then down.
   bool shared_f6 = false;
   void *shared_stage = nullptr;
+  // GitHub #942: on a load whose prompt runs INT8 by INT8, the INT8 copies (int8_prompt.h) of gate
+  // above up [2 shared_intermediate, hidden] and of down; null otherwise.
+  const void *shared_gate_up_int8 = nullptr;
+  const void *shared_down_int8 = nullptr;
 };
 
 // The n-gram embedding's device weights (decoder layer `ngram_layer` only).

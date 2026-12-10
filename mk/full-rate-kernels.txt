@@ -33,6 +33,12 @@ cuda     dense_prefill_a8_kernel          kernel/src/dense_prefill.cu
 cuda     dense_prefill_a8_wide_kernel     kernel/src/dense_prefill.cu
 cuda     dense_prefill_rmsnorm_a8_kernel  kernel/src/dense_prefill.cu   # #511: the A8 quantisation fused into its producer (RMSNorm), CUDA cores
 mma      dense_prefill_gemm_kernel        kernel/src/dense_prefill.cu
+# Qwen4-35B-A3B's dense prompt products INT8 by INT8 (#942), on the same main loop: the load's
+# conversion and the A8 on the CUDA cores, the GEMM integer MMA.
+cuda     dense_rowscale_convert_kernel    kernel/src/dense_prefill.cu   # #942: an FP8 row-scale matrix's INT8 copy, at load
+cuda     dense_rowscale_a8_kernel         kernel/src/dense_prefill.cu   # #942: a token's INT8 codes, no rotation
+mma      dense_rowscale_gemm_kernel       kernel/src/dense_prefill.cu   # #942: the row-scale epilogue on the dense prefill's main loop
+cuda     swiglu_int8_kernel               kernel/src/flash_next/int8_prompt.cu # #942: the shared expert's SwiGLU between its INT8 products
 
 # The integer band (#510): the attention kernel is integer MMA, the V
 # transpose runs on the CUDA cores.

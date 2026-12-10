@@ -35,6 +35,14 @@
 // Down's A8 stays dense_prefill_a8_wide_kernel's standalone pass: fused into gate+up's epilogue
 // (each block's max kept there, then a light second pass) it measured slower than that pass on
 // the RTX 5090 and on an sm_86 card.
+// GitHub #942 runs the same main loop on row-scale matrices (Qwen4-35B-A3B's dense prompt
+// products, ignis_dense_prefill.h's "Row-scale matrices"), with three more:
+//   dense_rowscale_convert_kernel       one CTA per output row of an FP8 row-scale payload, at
+//                                       load: its amax, then its W8 codes into the blocked copy;
+//   dense_rowscale_a8_kernel            one CTA per token, two passes over the row (the second
+//                                       from L1): its amax, then its INT8 codes, no rotation;
+//   dense_rowscale_gemm_kernel<BM, NST> dense_prefill_gemm_kernel's tile and main loop, with an
+//                                       epilogue of per-token and per-row scales, BF16 or fp32.
 // None of them has a tensor-core form but the s8 x s8 -> s32 MMA (the full-rate rule of spec
 // #503); the SASS check of #512 holds them to it.
 
@@ -50,6 +58,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -659,6 +668,204 @@ __global__ void __launch_bounds__(kThreads, 1) dense_prefill_gemm_kernel(const _
   epilogue<BM>(p, smem, row0, tn, wm, wn, acc);
 }
 
+// ---- row-scale matrices (GitHub #942) ----------------------------------------------------------
+
+constexpr int kConvertThreads = 128;
+
+// The exact value of an E4M3FN code.
+__device__ __forceinline__ float e4m3_value(uint8_t b) {
+  const __half_raw h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
+  return __half2float(__half(h));
+}
+
+// One output row n of an FP8 row-scale payload, row0 + blockIdx.x of the copy: its E4M3 values
+// read twice (once for the amax, once for the codes), its codes written into the copy's blocked
+// layout, four inputs a thread a step, and its fp32 scale (ignis_dense_prefill.h's W8).
+__global__ void __launch_bounds__(kConvertThreads) dense_rowscale_convert_kernel(const uint8_t *codes,
+                                                                                 const __nv_bfloat16 *scales, int in,
+                                                                                 int row0, int8_t *w, float *w_scale) {
+  __shared__ float s_max[kConvertThreads / 32];
+  const int r = blockIdx.x;
+  const int n = row0 + r;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const uint8_t *row = codes + static_cast<size_t>(r) * in;
+  float mx = 0.0f;
+  bool nan = false;
+  for (int k = 4 * static_cast<int>(threadIdx.x); k < in; k += 4 * kConvertThreads) {
+    const uint32_t q = *reinterpret_cast<const uint32_t *>(row + k);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float v = e4m3_value(static_cast<uint8_t>(q >> (8 * i)));
+      nan = nan || v != v;
+      mx = fmaxf(mx, fabsf(v));
+    }
+  }
+  mx = ignis_moe::warp_max(mx);
+  if (lane == 0) s_max[warp] = mx;
+  nan = __syncthreads_or(nan) != 0;
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kConvertThreads / 32; ++i) amax = fmaxf(amax, s_max[i]);
+  const bool live = !nan && amax > 0.0f;
+  const float to_q = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+  if (threadIdx.x == 0) {
+    w_scale[n] = live ? __fmul_rn(__fdiv_rn(amax, 127.0f), __bfloat162float(scales[r])) : nan ? __int_as_float(0x7FC00000) : 0.0f;
+  }
+  int8_t *col = w + static_cast<size_t>(n >> 7) * (in / kBlockK) * kBlockBytes + (n & 127) * kBlockK;
+  for (int k = 4 * static_cast<int>(threadIdx.x); k < in; k += 4 * kConvertThreads) {
+    const uint32_t q = *reinterpret_cast<const uint32_t *>(row + k);
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = e4m3_value(static_cast<uint8_t>(q >> (8 * i)));
+    int sum = 0;
+    *reinterpret_cast<uint32_t *>(col + static_cast<size_t>(k >> 6) * kBlockBytes + (k & 63)) = quantize4(v, to_q, sum);
+  }
+}
+
+// One CTA per token: the row's amax over the whole K, then its INT8 codes with no rotation, the row
+// read again from L1 (ignis_dense_prefill.h's row-scale A8). A row holding an Inf or a NaN gets
+// zero codes and a NaN scale.
+__global__ void __launch_bounds__(kThreads) dense_rowscale_a8_kernel(const __nv_bfloat16 *x, int tokens, int in,
+                                                                     int8_t *q, float *scale) {
+  __shared__ float s_max[kWarps];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int nb = in / 128;
+  const int t = blockIdx.x;
+  const __nv_bfloat16 *row = x + static_cast<size_t>(t) * in;
+  float mx = 0.0f;
+  bool bad = false;
+  for (int blk = warp; blk < nb; blk += kWarps) {
+    float v[4];
+    ignis_tl::load_bf16x4(row + blk * 128 + 4 * lane, v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) bad = bad || !(fabsf(v[i]) <= 3.402823466e38f);
+    mx = fmaxf(mx, max4(v));
+  }
+  mx = ignis_moe::warp_max(mx);
+  if (lane == 0) s_max[warp] = mx;
+  bad = __syncthreads_or(bad) != 0;
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kWarps; ++i) amax = fmaxf(amax, s_max[i]);
+  const bool live = !bad && amax > 0.0f;
+  const float to_q = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+  if (threadIdx.x == 0) scale[t] = live ? __fdiv_rn(amax, 127.0f) : bad ? __int_as_float(0x7FC00000) : 0.0f;
+  for (int blk = warp; blk < nb; blk += kWarps) {
+    float v[4];
+    ignis_tl::load_bf16x4(row + blk * 128 + 4 * lane, v);
+    int sum = 0;
+    *reinterpret_cast<uint32_t *>(q + a_index(tokens, t, blk * 128 + 4 * lane)) = quantize4(v, to_q, sum);
+  }
+}
+
+// What a row-scale GEMM reads beyond the main loop's: GemmParams' operands, tile grid and output
+// (its `scale` the activations' a_scale, its sum and svh unused), the rows' w_scale, and whether y
+// is fp32.
+struct RowScaleParams {
+  GemmParams g;
+  const float *w_scale;  // [out]
+  int y_f32;
+};
+
+// The row-scale epilogue from the tile's full-K accumulators: with g.acc the int32 accumulators,
+// else one m16 block of every warp row at a time through shared memory, y = (a_scale[t] fl(acc))
+// w_scale[n] in fp32, then each 128-column row out as BF16 or fp32, four columns a lane.
+template <int BM>
+__device__ __forceinline__ void rowscale_epilogue(const RowScaleParams &rp, uint8_t *smem, int row0, int tn, int wm, int wn,
+                                                  const int32_t (&acc)[Tile<BM>::kMI][Tile<BM>::kNI][4]) {
+  using C = Tile<BM>;
+  const GemmParams &p = rp.g;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int g = lane >> 2;
+  const int c4 = lane & 3;
+  if (p.acc != nullptr) {
+#pragma unroll
+    for (int i = 0; i < C::kMI; ++i) {
+      const int t = row0 + wm * C::kWM + 16 * i + g;
+#pragma unroll
+      for (int n = 0; n < C::kNI; ++n) {
+        const int col = tn * kBlockN + wn * C::kWN + 8 * n + 2 * c4;
+        if (t < p.tokens) *reinterpret_cast<int2 *>(p.acc + static_cast<size_t>(t) * p.ldacc + col) = make_int2(acc[i][n][0], acc[i][n][1]);
+        if (t + 8 < p.tokens) *reinterpret_cast<int2 *>(p.acc + static_cast<size_t>(t + 8) * p.ldacc + col) = make_int2(acc[i][n][2], acc[i][n][3]);
+      }
+    }
+    return;
+  }
+  // Where the tile's 128 columns land: y at column tn 128, or under the split the head's half.
+  void *dst = p.y;
+  int dcol = tn * kBlockN;
+  if (p.split != 0) {
+    const int head = dcol / (2 * p.split);
+    const int within = dcol % (2 * p.split);
+    dst = within < p.split ? static_cast<void *>(p.y) : static_cast<void *>(p.y2);
+    dcol = head * p.split + (within < p.split ? within : within - p.split);
+  }
+  float *e = reinterpret_cast<float *>(smem);
+#pragma unroll
+  for (int i = 0; i < C::kMI; ++i) {
+    __syncthreads();
+    const int t0 = row0 + wm * C::kWM + 16 * i + g;
+    float s[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (t0 + 8 * h < p.tokens) s[h] = p.scale[t0 + 8 * h];
+    }
+#pragma unroll
+    for (int n = 0; n < C::kNI; ++n) {
+      const int col = wn * C::kWN + 8 * n + 2 * c4;
+      const float w0 = rp.w_scale[tn * kBlockN + col];
+      const float w1 = rp.w_scale[tn * kBlockN + col + 1];
+      const int er = wm * 16 + g;
+      *reinterpret_cast<float2 *>(e + er * kERow + col) =
+          make_float2(__fmul_rn(__fmul_rn(s[0], __int2float_rn(acc[i][n][0])), w0),
+                      __fmul_rn(__fmul_rn(s[0], __int2float_rn(acc[i][n][1])), w1));
+      *reinterpret_cast<float2 *>(e + (er + 8) * kERow + col) =
+          make_float2(__fmul_rn(__fmul_rn(s[1], __int2float_rn(acc[i][n][2])), w0),
+                      __fmul_rn(__fmul_rn(s[1], __int2float_rn(acc[i][n][3])), w1));
+    }
+    __syncthreads();
+    for (int rr = warp; rr < C::kWarpsM * 16; rr += kWarps) {
+      const int t = row0 + (rr >> 4) * C::kWM + 16 * i + (rr & 15);
+      if (t >= p.tokens) continue;
+      const float4 q = *reinterpret_cast<const float4 *>(e + rr * kERow + 4 * lane);
+      const size_t at = static_cast<size_t>(t) * p.ldy + dcol + 4 * lane;
+      if (rp.y_f32 != 0) {
+        *reinterpret_cast<float4 *>(static_cast<float *>(dst) + at) = q;
+      } else {
+        const float v[4] = {q.x, q.y, q.z, q.w};
+        ignis_tl::store_bf16x4(static_cast<__nv_bfloat16 *>(dst) + at, v, false);
+      }
+    }
+  }
+}
+
+// dense_prefill_gemm_kernel's tile and main loop, with the row-scale epilogue.
+template <int BM, int NST>
+__global__ void __launch_bounds__(kThreads, 1) dense_rowscale_gemm_kernel(const __grid_constant__ RowScaleParams rp) {
+  using C = Tile<BM>;
+  const GemmParams &p = rp.g;
+  extern __shared__ __align__(128) uint8_t smem[];
+  const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  const int tile = static_cast<int>(blockIdx.x);
+  const int tm = p.raster == kTokensFastest ? tile % p.mt : tile / p.nt;
+  const int tn = p.raster == kTokensFastest ? tile / p.mt : tile % p.nt;
+  const int row0 = tm * BM;
+  const int warp = threadIdx.x >> 5;
+  const int wm = warp / C::kWarpsN;
+  const int wn = warp % C::kWarpsN;
+  int32_t acc[C::kMI][C::kNI][4];
+#pragma unroll
+  for (int i = 0; i < C::kMI; ++i)
+#pragma unroll
+    for (int n = 0; n < C::kNI; ++n) acc[i][n][0] = acc[i][n][1] = acc[i][n][2] = acc[i][n][3] = 0;
+  const int8_t *wcol = p.w + static_cast<size_t>(tn) * (p.in / kBlockK) * kBlockBytes;
+  mainloop<BM, NST>(p, base, wcol, row0, wm, wn, acc);
+  rowscale_epilogue<BM>(rp, smem, row0, tn, wm, wn, acc);
+}
+
 // ---- host --------------------------------------------------------------------------------------
 
 constexpr int kMaxDevices = 64;
@@ -710,11 +917,29 @@ template <int BM, int NST> int32_t prepare_one(State &st) {
                 " stages does not fit an SM");
   }
   st.resident[BM == 128 ? 1 : 0][NST == 4 ? 1 : 0] = n;
+  // GitHub #942: the row-scale GEMM at the same tile, its own resident CTAs.
+  err = cudaFuncSetAttribute(dense_rowscale_gemm_kernel<BM, NST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             gemm_smem<BM, NST>());
+  if (err != cudaSuccess) {
+    return fail(std::string("ignis_dense_prefill_prepare: row-scale GEMM attributes: ") + cudaGetErrorString(err));
+  }
+  n = 0;
+  err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, dense_rowscale_gemm_kernel<BM, NST>, kThreads, gemm_smem<BM, NST>());
+  if (err != cudaSuccess || n < 1) {
+    return fail("ignis_dense_prefill_prepare: the " + std::to_string(BM) + "-token row-scale GEMM at " +
+                std::to_string(NST) + " stages does not fit an SM");
+  }
+  st.rowscale_resident[BM == 128 ? 1 : 0][NST == 4 ? 1 : 0] = n;
   return 0;
 }
 
 template <int BM, int NST> cudaError_t launch_gemm(const GemmParams &p, cudaStream_t s) {
   dense_prefill_gemm_kernel<BM, NST><<<p.mt * p.nt, kThreads, gemm_smem<BM, NST>(), s>>>(p);
+  return cudaGetLastError();
+}
+
+template <int BM, int NST> cudaError_t launch_rowscale_gemm(const RowScaleParams &p, cudaStream_t s) {
+  dense_rowscale_gemm_kernel<BM, NST><<<p.g.mt * p.g.nt, kThreads, gemm_smem<BM, NST>(), s>>>(p);
   return cudaGetLastError();
 }
 
@@ -873,6 +1098,72 @@ int32_t gemm_at(const char *op, const Plan &pl, const ignis_trellis_weight *w, c
     err = pl.stages == 4 ? launch_gemm<256, 4>(p, s) : launch_gemm<256, 3>(p, s);
   } else {
     err = pl.stages == 4 ? launch_gemm<128, 4>(p, s) : launch_gemm<128, 3>(p, s);
+  }
+  if (err != cudaSuccess) return fail(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
+  return 0;
+}
+
+State rowscale_state(const State &st) {
+  State out = st;
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 2; ++j) out.resident[i][j] = st.rowscale_resident[i][j];
+  return out;
+}
+
+int32_t rowscale_gemm_at(const char *op, const Plan &pl, const void *dense, uint32_t in, uint32_t out,
+                         const void *activations, uint32_t tokens, const ignis_dense_rowscale_output *y,
+                         int32_t *acc, uint32_t ldacc, void *stream) {
+  if (!valid_shape(in, out)) return fail(std::string(op) + ": in and out must be positive multiples of 128");
+  if (tokens == 0) return fail(std::string(op) + ": tokens must be positive");
+  if (!aligned(dense, 256) || !aligned(activations, 256)) {
+    return fail(std::string(op) + ": the INT8 copy and the activations must be 256-byte aligned");
+  }
+  if ((pl.bm != 256 && pl.bm != 128) || (pl.stages != 3 && pl.stages != 4) ||
+      (pl.raster != kTokensFastest && pl.raster != kOutputsFastest)) {
+    return fail(std::string(op) + ": no GEMM at that tile plan");
+  }
+  RowScaleParams rp{};
+  GemmParams &p = rp.g;
+  p.a = static_cast<const int8_t *>(activations);
+  p.w = static_cast<const int8_t *>(dense);
+  p.scale = reinterpret_cast<const float *>(static_cast<const char *>(activations) + ignis_tl::align256(static_cast<uint64_t>(tokens) * in));
+  rp.w_scale = reinterpret_cast<const float *>(static_cast<const char *>(dense) + ignis_tl::align256(static_cast<uint64_t>(in) * out));
+  p.tokens = static_cast<int>(tokens);
+  p.in = static_cast<int>(in);
+  p.out = static_cast<int>(out);
+  p.mt = static_cast<int>((tokens + pl.bm - 1) / pl.bm);
+  p.nt = static_cast<int>(out / kBlockN);
+  p.raster = pl.raster;
+  if (acc != nullptr) {
+    if (!aligned(acc, 8) || ldacc < out || ldacc % 2 != 0) {
+      return fail(std::string(op) + ": acc must be 8-byte aligned and ldacc even, at least out");
+    }
+    p.acc = acc;
+    p.ldacc = static_cast<int>(ldacc);
+  } else {
+    if (y == nullptr) return fail(std::string(op) + ": no output");
+    if (y->y_f32 > 1 || y->reserved != 0) return fail(std::string(op) + ": y_f32 is 0 or 1, reserved 0");
+    const uint32_t width = y->split == 0 ? out : out / 2;
+    const uintptr_t align = y->y_f32 != 0 ? 16 : 8;
+    if (!aligned(y->y, align) || y->ldy % 4 != 0 || y->ldy < width) {
+      return fail(std::string(op) + ": y must be " + std::to_string(align) +
+                  "-byte aligned and ldy a multiple of 4, at least the columns it holds");
+    }
+    if (y->split != 0 && (y->split % 128 != 0 || out % (2 * y->split) != 0 || !aligned(y->y2, align))) {
+      return fail(std::string(op) + ": a split is a multiple of 128 dividing out / 2, with y2 aligned as y");
+    }
+    p.y = static_cast<__nv_bfloat16 *>(y->y);
+    p.y2 = static_cast<__nv_bfloat16 *>(y->y2);
+    p.ldy = static_cast<int>(y->ldy);
+    p.split = static_cast<int>(y->split);
+    rp.y_f32 = static_cast<int>(y->y_f32);
+  }
+  const cudaStream_t s = static_cast<cudaStream_t>(stream);
+  cudaError_t err;
+  if (pl.bm == 256) {
+    err = pl.stages == 4 ? launch_rowscale_gemm<256, 4>(rp, s) : launch_rowscale_gemm<256, 3>(rp, s);
+  } else {
+    err = pl.stages == 4 ? launch_rowscale_gemm<128, 4>(rp, s) : launch_rowscale_gemm<128, 3>(rp, s);
   }
   if (err != cudaSuccess) return fail(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
   return 0;
@@ -1065,4 +1356,60 @@ extern "C" uint32_t ignis_dense_prefill_fused_producers(void) { return g_fused_p
 
 extern "C" uint64_t ignis_dense_prefill_fused_norm_launches(void) {
   return g_fused_norm_launches.load(std::memory_order_relaxed);
+}
+
+extern "C" uint64_t ignis_dense_rowscale_weight_bytes(uint32_t in, uint32_t out) {
+  if (!valid_shape(in, out)) return 0;
+  return ignis_tl::align256(static_cast<uint64_t>(in) * out) + ignis_tl::align256(4ull * out);
+}
+
+extern "C" uint64_t ignis_dense_rowscale_activation_bytes(uint32_t in, uint32_t tokens) {
+  if (in == 0 || in % 128 != 0 || tokens == 0) return 0;
+  return ignis_tl::align256(static_cast<uint64_t>(tokens) * in) + ignis_tl::align256(4ull * tokens);
+}
+
+extern "C" int32_t ignis_dense_rowscale_convert(const void *payload, uint32_t rows, uint32_t in, void *dense, uint32_t out,
+                                                uint32_t row0, void *stream) {
+  const char *op = "ignis_dense_rowscale_convert";
+  if (!valid_shape(in, out)) return fail(std::string(op) + ": in and out must be positive multiples of 128");
+  if (rows == 0 || row0 > out || rows > out - row0) {
+    return fail(std::string(op) + ": rows [" + std::to_string(row0) + ", " + std::to_string(row0 + rows) +
+                ") must be a nonempty range of the copy's " + std::to_string(out));
+  }
+  if (!aligned(payload, 4) || !aligned(dense, 256)) {
+    return fail(std::string(op) + ": the payload must be 4-byte aligned and the INT8 copy 256-byte aligned");
+  }
+  // The payload's BF16 scales follow its codes and their zero padding to 256 bytes (row-scale-v1).
+  const auto *codes = static_cast<const uint8_t *>(payload);
+  const auto *scales = reinterpret_cast<const __nv_bfloat16 *>(codes + ignis_tl::align256(static_cast<uint64_t>(rows) * in));
+  auto *w = static_cast<int8_t *>(dense);
+  auto *w_scale = reinterpret_cast<float *>(w + ignis_tl::align256(static_cast<uint64_t>(in) * out));
+  dense_rowscale_convert_kernel<<<rows, kConvertThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+      codes, scales, static_cast<int>(in), static_cast<int>(row0), w, w_scale);
+  return check_launch(op);
+}
+
+extern "C" int32_t ignis_dense_rowscale_quantize(const void *x, uint32_t tokens, uint32_t in, void *activations,
+                                                 void *stream) {
+  const char *op = "ignis_dense_rowscale_quantize";
+  if (in == 0 || in % 128 != 0) return fail(std::string(op) + ": in must be a positive multiple of 128");
+  if (tokens == 0) return fail(std::string(op) + ": tokens must be positive");
+  if (!aligned(x, 16) || !aligned(activations, 256)) {
+    return fail(std::string(op) + ": x must be 16-byte aligned and the activations 256-byte aligned");
+  }
+  auto *q = static_cast<int8_t *>(activations);
+  auto *scale = reinterpret_cast<float *>(q + ignis_tl::align256(static_cast<uint64_t>(tokens) * in));
+  dense_rowscale_a8_kernel<<<tokens, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(in), q, scale);
+  return check_launch(op);
+}
+
+extern "C" int32_t ignis_dense_rowscale_gemm(const void *dense, uint32_t in, uint32_t out, const void *activations,
+                                             uint32_t tokens, const ignis_dense_rowscale_output *y, void *stream) {
+  const char *op = "ignis_dense_rowscale_gemm";
+  State st;
+  if (state(op, &st) != 0) return -1;
+  if (y == nullptr) return fail(std::string(op) + ": no output");
+  return rowscale_gemm_at(op, plan(rowscale_state(st), tokens, in, out), dense, in, out, activations, tokens, y, nullptr,
+                          0, stream);
 }

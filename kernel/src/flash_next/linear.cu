@@ -25,10 +25,14 @@
 // the load set aside first), runs the 27B's exception route instead (fp8_exception.h): x
 // quantized per token to E4M3 (ignis_image_quantize_tokens: scale amax / 448, codes rounded to
 // nearest even), then the W8A8 GEMM on the block-scaled FP8 tensor cores (ignis_image_gemm_w8a8),
-// its codes and scales in the call's scratch.
+// its codes and scales in the call's scratch. GitHub #942: on a matrix with an INT8 copy (a load
+// whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (scale amax / 127, codes
+// rounded to nearest even) and the dense prefill's integer GEMM on the copy
+// (ignis_dense_rowscale_gemm), the activations in the same scratch bytes.
 
 #include "flash_next_internal.h"
 
+#include "ignis_dense_prefill.h"
 #include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_image_gemm.h"
@@ -247,6 +251,29 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
   }
 }
 
+// GitHub #942: y = W x on INT8 activations, on the weight's INT8 copy (Linear::int8).
+int32_t int8_activation_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
+                               ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  const auto tokens = static_cast<uint32_t>(rows), cols = static_cast<uint32_t>(w.cols),
+             outs = static_cast<uint32_t>(w.rows);
+  try {
+    auto scope = scratch.scope();
+    void *activations = scratch.alloc_bytes(ignis_dense_rowscale_activation_bytes(cols, tokens)).data;
+    const ignis_dense_rowscale_output out{y, outs, y_f32 ? 1U : 0U, 0, 0, nullptr};
+    if (ignis_dense_rowscale_quantize(x, tokens, cols, activations, stream) != 0 ||
+        ignis_dense_rowscale_gemm(w.int8, cols, outs, activations, tokens, &out, stream) != 0) {
+      fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
+                   "], INT8 activations): " + ignis_trellis_last_error());
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &e) {
+    fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
+                 "], INT8 activations): " + e.what());
+    return -1;
+  }
+}
+
 }  // namespace
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
@@ -269,6 +296,7 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
     return 0;
   }
   if (fp8_activations && takes_fp8_activations(w, rows)) {
+    if (w.int8 != nullptr) return int8_activation_linear(w, x, rows, y, y_f32, scratch, stream);
     return fp8_activation_linear(w, x, rows, y, y_f32, scratch, stream);
   }
   switch (w.format) {
