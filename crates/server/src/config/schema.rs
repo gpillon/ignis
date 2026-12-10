@@ -382,15 +382,18 @@ config_group! {
             [Visible, Patchable, ReloadRequired];
         /// The activations Qwen4-35B-A3B's prompt chunks feed their dense
         /// FP8 matrices (GitHub #880): `bf16`, the default, or `fp8`, each
-        /// call's activations quantized per token to FP8 and multiplied on
-        /// the FP8 tensor cores, on the matrices where that runs faster (the
-        /// GDN's qkv, z and out projections and the attention's q and o, on
-        /// any chunk of more than 8 tokens). `fp8` moves the prompt's bits,
-        /// and with them the answer's; the decode and verify rounds, the MTP
-        /// head and the shared expert keep BF16 either way. It runs on a
-        /// card of compute capability 12.0 (the RTX 50 and RTX PRO cards),
-        /// and the load refuses it on any other by name. The 27B and
-        /// Flash-Next refuse a named value.
+        /// call's activations quantized per token to 8 bits on any chunk of
+        /// more than 8 tokens, on the matrices where that runs faster (the
+        /// GDN's qkv, z and out projections and the attention's q and o),
+        /// the shared expert's gate, up and down, and the hyper-connection
+        /// mixes' two products. `prefill_dense_format` picks the 8-bit
+        /// format: by default FP8 on a card of compute capability 12.0 (the
+        /// RTX 50 and RTX PRO cards) and INT8 by INT8 below it (the RTX 30
+        /// and RTX 40 cards, where that route's quality is not measured
+        /// yet). `fp8` moves the prompt's bits, and with them the answer's;
+        /// the decode and verify rounds and the MTP head keep BF16 either
+        /// way. `--speed-options on` turns it on on compute capability 12.0
+        /// alone. The 27B and Flash-Next refuse a named value.
         prefill_dense_activations: PrefillDenseActivationsKind = PrefillDenseActivations::default(),
             Validator::OneOf(&PrefillDenseActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
         /// The format of Qwen4-35B-A3B's 8-bit dense prompt products

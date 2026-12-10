@@ -35,3 +35,24 @@ fn the_generated_reference_is_the_codes() {
         stale.join(", ")
     );
 }
+
+/// The review of spec #937: the speed options' page says an option runs on
+/// every card where the switch's own rule does (`Member::runs_on` with no
+/// card read: whether every card runs it), and only there, so the page never
+/// promises a card the route the switch does not give it.
+#[test]
+fn the_speed_options_page_says_every_card_where_every_card_runs_the_option() {
+    use ignis_server::config::speed_options::MEMBERS;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/user/configuration/speed-options.md");
+    let page = std::fs::read_to_string(&path).expect("the guide's page");
+    for member in MEMBERS {
+        let meta = ignis_server::config::schema::field(member.group, member.name).expect("a declared field");
+        let flag = format!("| `{} {}`", meta.flag(), member.on);
+        let row = page.lines().find(|line| line.starts_with(&flag)).unwrap_or_else(|| panic!("no row of {flag}"));
+        assert_eq!(
+            row.contains("Runs on every card"),
+            (member.runs_on)(None),
+            "{flag}: the page's \"Runs on every card\" is not the switch's rule"
+        );
+    }
+}
