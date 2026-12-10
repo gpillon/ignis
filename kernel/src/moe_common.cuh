@@ -41,10 +41,11 @@ struct MoeSet {
   int32_t (*cluster_size)(int device);  // 0: not prepared, or no cluster runs
   int32_t (*staged_grid)(int device);   // 0: not prepared, or the staged kernel does not run
   uint64_t (*workspace_bytes)(uint32_t decode_tokens, uint32_t prefill_tokens);
+  // `prompt`: a prompt chunk's call (ignis_moe_router_prefill), on the tensor cores where the device runs them.
   int32_t (*router_logits)(const char *op, const void *x, uint32_t tokens, const void *w_router, float *logits,
-                           void *stream);
-  int32_t (*router)(const void *x, uint32_t tokens, const void *w_router, int32_t *ids, float *weights, float *logits,
-                    void *stream);
+                           bool prompt, void *stream);
+  int32_t (*router)(const char *op, const void *x, uint32_t tokens, const void *w_router, int32_t *ids, float *weights,
+                    float *logits, bool prompt, void *stream);
   int32_t (*experts_decode)(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                             const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc,
                             unsigned long long *trace, void *stream);

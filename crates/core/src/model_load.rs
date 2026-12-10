@@ -355,8 +355,8 @@ impl Model {
         stats
     }
 
-    /// The gated delta net prefill route this load runs (GitHub #514), as
-    /// the leaf decided it at load.
+    /// The gated delta net prefill route this load runs (GitHub #514; a
+    /// Flash-Next program's too, GitHub #933), as the leaf decided it at load.
     pub fn gdn_prefill(&self) -> crate::GdnPrefill {
         let code = unsafe { ffi::ignis_model_gdn_prefill(self.handle) };
         crate::GdnPrefill::from_abi(code).unwrap_or_else(|| panic!("ignis_model_gdn_prefill: unknown route {code}"))

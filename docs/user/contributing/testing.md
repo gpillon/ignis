@@ -90,11 +90,14 @@ A few environment variables pick a kernel route only to measure it against
 the other. They are no configuration fields: `GET /v1/config` and
 `config print` do not show them, and an operator has no reason to set one.
 
-- `IGNIS_GDN_PREFILL=ours|vendored` picks the 27B's gated delta net prefill at
+- `IGNIS_GDN_PREFILL=ours|vendored` picks the gated delta net prefill at
   each model load, on any card: ignis's own full-rate kernels, or the vendored
   chunked kernels they replaced ([ADR 0080](../../adr/0080-on-sm8x-the-trellis-prefill-decodes-each-matrix-once-per-chunk-and-multiplies-on-the-integer-mma.md)).
-  Unset, every card runs ignis's own. Any other value refuses the load,
-  naming the variable. The load logs the route it runs, under
+  Unset, the 27B runs ignis's own on every card, and from 0.12.0 so does
+  Qwen4-35B-A3B, while Flash-Next runs the vendored kernels: from 0.12.0 the
+  variable names Flash-Next's and Qwen4-35B-A3B's route too, where the 0.11
+  releases ignore it. Any other value refuses the load, naming the variable.
+  The 27B's load logs the route it runs, under
   `ignis.runtime.prefill_routes`, with the trellis prefill and the prompt
   attention band beside it, and its VRAM plan is sized for that route. The
   sm_86 gate's quality leg ([Releases](releases.md)) names `ours` beside the
@@ -385,6 +388,29 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
+- `IGNIS_ROUTER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
+  chunks the router of earlier releases back, the comparison a speed or KLD
+  measurement of the router needs (GitHub #930). Unset, or `1`, a prompt
+  chunk's router and its lookahead compute their logits on the tensor cores,
+  on any card of compute capability 8.0 or more: the same BF16 inputs and
+  fp32 sums, in another order, so a logit's last bits move and a near-tie may
+  pick another expert (`ignis_kernel_moe_router_test` counts them); a
+  token's logits do not depend on the chunk's width or where it is cut. A
+  decode or verify round keeps the fp32 router either way. `0` makes a prompt
+  chunk's router the decode rounds' one, bit for bit. A Qwen4-35B-A3B or
+  Flash-Next load reads it at each load; any other value refuses that load,
+  naming the variable. A 27B load never reads it.
+- `IGNIS_FN_INDEXER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
+  chunks the QSA indexer's block scores on the CUDA cores back, the
+  comparison a speed measurement of the tensor cores' route needs. Unset, or
+  `1`, a prompt chunk scores its rows against the lane's block keys on BF16
+  tensor cores with fp32 accumulation, on every card; the sums run in another
+  order, so a score may differ in its last bits and a block at a near-tie of
+  the selection may change (`ignis_kernel_flash_next_indexer_test` bounds
+  both against the CUDA cores' route and counts those blocks). Decode and
+  verify rounds score on the CUDA cores either way. A Qwen4-35B-A3B or
+  Flash-Next load reads it at each load; any other value refuses that load,
+  naming the variable. A 27B load never reads it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection

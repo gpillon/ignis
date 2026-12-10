@@ -1036,6 +1036,13 @@ impl FlashNextEngine {
         &self.options
     }
 
+    /// GitHub #933: the GDN prefill route this load's prompt chunks run, as
+    /// the leaf decided it at load (Qwen4-35B-A3B's ignis's own by default,
+    /// Flash-Next's the vendored kernels, either under `IGNIS_GDN_PREFILL`).
+    pub fn gdn_prefill(&self) -> crate::GdnPrefill {
+        self.model.gdn_prefill()
+    }
+
     /// Bit `w - 1` set when the round of `w` lanes replays a graph.
     pub fn graphs_ready(&self) -> u32 {
         self.graphs_ready

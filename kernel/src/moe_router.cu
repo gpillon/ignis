@@ -28,6 +28,11 @@
 // sixteen tokens and the next chunk's loads in flight. Every chain is the narrow kernel's (the
 // accumulator from 0, the lane's chunks in order, each chunk's products in order, the same
 // butterfly), so a logit has the same bits on either kernel.
+//
+// GitHub #930: a prompt chunk's call (ignis_moe_router_prefill, ignis_moe_router_logits_prefill) runs
+// its logits on the tensor cores instead (moe_router_mma.cu) and the same selection; these FP32
+// kernels stay the decode and verify rounds' route, that route's oracle, and its route under
+// IGNIS_ROUTER_MMA=0.
 
 #include "moe_router_select.cuh"
 #include "moe_set.cuh"
@@ -197,8 +202,9 @@ int32_t prepare_router() {
   return 0;
 }
 
-// The logits launch, after the checks both entry points make.
-int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void *w_router, float *logits,
+// The logits launch, after the checks every entry point makes: a prompt chunk's (`prompt`) on the
+// tensor cores where the device runs them (moe_router_mma.cu, GitHub #930), else the FP32 kernels.
+int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void *w_router, float *logits, bool prompt,
                       void *stream) {
   if (x == nullptr || w_router == nullptr) return fail(std::string(op) + ": NULL pointer");
   if (logits == nullptr) return fail(std::string(op) + ": the fp32 logits buffer [tokens][experts] is required");
@@ -208,6 +214,11 @@ int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void
   }
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (require_prepared(op, nullptr) != 0) return -1;
+  int device = 0;
+  if (prompt && cudaGetDevice(&device) == cudaSuccess && router_mma_runs(device)) {
+    return router_logits_mma(device, op, static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens),
+                             static_cast<const __nv_bfloat16 *>(w_router), logits, s);
+  }
   if (tokens > static_cast<uint32_t>(kTokenTile)) {
     static_assert(kExperts % (kWideWarps * kWideExperts) == 0, "the wide kernel's expert groups tile the experts");
     const dim3 grid((tokens + kTokenTile - 1) / kTokenTile, kExperts / (kWideWarps * kWideExperts));
@@ -224,11 +235,11 @@ int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void
   return check_launch((std::string(op) + " (logits)").c_str());
 }
 
-int32_t router(const void *x, uint32_t tokens, const void *w_router, int32_t *ids, float *weights, float *logits,
-               void *stream) {
-  if (ids == nullptr || weights == nullptr) return fail("ignis_moe_router: NULL pointer");
+int32_t router(const char *op, const void *x, uint32_t tokens, const void *w_router, int32_t *ids, float *weights,
+               float *logits, bool prompt, void *stream) {
+  if (ids == nullptr || weights == nullptr) return fail(std::string(op) + ": NULL pointer");
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  if (router_logits("ignis_moe_router", x, tokens, w_router, logits, stream) != 0) return -1;
+  if (router_logits(op, x, tokens, w_router, logits, prompt, stream) != 0) return -1;
   const int warps = 8;
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3((tokens + warps - 1) / warps);
@@ -241,8 +252,8 @@ int32_t router(const void *x, uint32_t tokens, const void *w_router, int32_t *id
   cfg.numAttrs = ignis::pdl::available() ? 1 : 0;
   const cudaError_t err = cudaLaunchKernelEx(&cfg, router_select_kernel, static_cast<const float *>(logits),
                                              static_cast<int>(tokens), ids, weights);
-  if (err != cudaSuccess) return fail(std::string("ignis_moe_router (select): ") + cudaGetErrorString(err));
-  return check_launch("ignis_moe_router (select)");
+  if (err != cudaSuccess) return fail(std::string(op) + " (select): " + cudaGetErrorString(err));
+  return check_launch((std::string(op) + " (select)").c_str());
 }
 
 }  // namespace ignis_moe::IGNIS_MOE_SET

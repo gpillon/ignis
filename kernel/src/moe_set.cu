@@ -12,9 +12,10 @@
 namespace ignis_moe::IGNIS_MOE_SET {
 
 // The ops the table names (their sources' own).
-int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void *w_router, float *logits, void *stream);
-int32_t router(const void *x, uint32_t tokens, const void *w_router, int32_t *ids, float *weights, float *logits,
-               void *stream);
+int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void *w_router, float *logits, bool prompt,
+                      void *stream);
+int32_t router(const char *op, const void *x, uint32_t tokens, const void *w_router, int32_t *ids, float *weights,
+               float *logits, bool prompt, void *stream);
 int32_t experts_decode(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                        const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc,
                        unsigned long long *trace, void *stream);
@@ -31,7 +32,9 @@ std::atomic<int> g_nvfp4_grid[kMoeMaxDevices];    // 0: the device runs no NVFP4
 
 int32_t prepare(int device) {
   int grid = 0, staged_grid = 0;
-  if (prepare_router() != 0 || prepare_prefill() != 0 || prepare_decode(&grid) != 0) return -1;
+  if (prepare_router() != 0 || prepare_router_mma(device) != 0 || prepare_prefill() != 0 || prepare_decode(&grid) != 0) {
+    return -1;
+  }
   // GitHub #862: IGNIS_SM120A_ROUTES=0 prepares neither the staged kernel nor the decode clusters
   // below, as a card without their image; the NVFP4 decode kernel after them stays prepared.
   bool routes = true;

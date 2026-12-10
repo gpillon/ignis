@@ -48,6 +48,7 @@
 #include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
+#include "../gdn_prefill.h"
 #include "../moe_common.cuh"
 #include "../permitted_tokens.h"
 #include "../process_environment.h"
@@ -632,11 +633,16 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // was never read: the prefetch ranks the logits). GitHub #856: on a load whose slot tables are
     // fixed (fn.fixed_slots) no step runs, in any call: the router selects, as a prompt chunk's
     // always did (the same ids and weights a routed step writes), and the experts read the table.
+    // GitHub #930: a prompt chunk's router and its lookahead run their logits on the tensor cores
+    // (ignis_moe_router_prefill); a decode or verify round keeps the FP32 one.
     const bool routed = fused(Fusion::Route);
     const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE && !fn.fixed_slots;
+    const bool prompt = phase == IGNIS_RESIDENCY_PREFILL;
+    const auto route = prompt ? ignis_moe_router_prefill : ignis_moe_router;
+    const auto route_logits = prompt ? ignis_moe_router_logits_prefill : ignis_moe_router_logits;
     if (select_in_step ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, logits, stream) != 0
-                       : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
-                                          stream) != 0) {
+                       : route(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
+                               stream) != 0) {
       return fail_joined(where + " router", ignis_moe_last_error());
     }
     // The step's demand half on the layer's stream; its lookahead -- the next layer's router on
@@ -664,10 +670,10 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     if (branch != nullptr) {
       const void *next_router = w.layers[static_cast<std::size_t>(l + 1)].moe.router;
       auto *lookahead_logits = static_cast<float *>(fn.lookahead_logits->p);
-      if ((routed ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
-                  : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), next_router,
-                                     static_cast<int32_t *>(fn.lookahead_ids->p),
-                                     static_cast<float *>(fn.lookahead_weights->p), lookahead_logits, branch)) != 0) {
+      if ((routed ? route_logits(&moe, x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
+                  : route(&moe, x, static_cast<uint32_t>(rows), next_router,
+                          static_cast<int32_t *>(fn.lookahead_ids->p),
+                          static_cast<float *>(fn.lookahead_weights->p), lookahead_logits, branch)) != 0) {
         return fail_joined(where + " lookahead router", ignis_moe_last_error());
       }
       if (cudaEventRecord(fn.lookahead_read, static_cast<cudaStream_t>(branch)) != cudaSuccess) {
@@ -967,6 +973,8 @@ uint32_t max_decode_lanes() {
 }
 
 bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", true, {{"0", false}, {"1", true}}); }
+
+bool indexer_mma_switch() { return ignis::named_switch("IGNIS_FN_INDEXER_MMA", true, {{"0", false}, {"1", true}}); }
 
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
@@ -1307,9 +1315,21 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   // GitHub #856: the residency is admitted before the model loads (flash_next.rs build_residency).
   try {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
+    // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
+    fn.prompt_indexer_mma = indexer_mma_switch();
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
+  }
+  // GitHub #933: ignis's own GDN prefill sets its kernels' attributes on the device here, outside
+  // any prompt chunk's capture (prefill_graph.h), and refuses a card it fits on no SM of.
+  if (model.gdn_prefill_ours) {
+    try {
+      (void)ignis::gdn_prefill::recurrence_warps(g.gdn_value_heads);
+    } catch (const std::exception &e) {
+      *error = std::string("ignis's own GDN prefill: ") + e.what();
+      return -1;
+    }
   }
   // GitHub #855: the measurement switch IGNIS_ROUTING_TRACE=<dir> (routing_trace.h): every plain
   // decode round's routing recorded to a file of its own there. It records the lookahead, which only
@@ -1685,6 +1705,12 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
       // head's entries (below) keep BF16.
       batch.fp8_activations = fn.prompt_fp8;
+      // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
+      // `0`; the MTP head's entries (below) append their keys and score nothing.
+      batch.indexer_mma = fn.prompt_indexer_mma;
+      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place.
+      batch.gdn_prefill_ours = model->gdn_prefill_ours;
+      batch.prompt_slot = seq->slot;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are
