@@ -469,8 +469,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   elsewhere the load is refused, naming the variable); `int8` takes INT8
   without it, on every card, on the INT8 copies of the mixes' weights the
   load makes (0.34 GB on the VRAM plan's `trellis_dense` line). Every wave of a chunk past
-  8 rows takes the format and a row's bytes are the same in any wave, so a
-  prompt's cuts move its bits no more than under BF16
+  8 rows takes the format, its last one of 1 to 8 rows too, and a row's bytes
+  are the same in any wave, so a prompt's cuts move its bits no more than
+  under BF16
   (`ignis_kernel_flash_next_hc_prompt8_test`); the mix before the output
   head keeps BF16. A Qwen4-35B-A3B or Flash-Next load reads it at each load,
   and any other value refuses that load, naming the variable; Flash-Next
