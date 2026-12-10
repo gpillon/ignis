@@ -376,6 +376,18 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
+- `IGNIS_ROUTER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
+  chunks the router of earlier releases back, the comparison a speed or KLD
+  measurement of the router needs (GitHub #930). Unset, or `1`, a prompt
+  chunk's router and its lookahead compute their logits on the tensor cores,
+  on any card of compute capability 8.0 or more: the same BF16 inputs and
+  fp32 sums, in another order, so a logit's last bits move and a near-tie may
+  pick another expert (`ignis_kernel_moe_router_test` counts them); a
+  token's logits do not depend on the chunk's width or where it is cut. A
+  decode or verify round keeps the fp32 router either way. `0` makes a prompt
+  chunk's router the decode rounds' one, bit for bit. A Qwen4-35B-A3B or
+  Flash-Next load reads it at each load; any other value refuses that load,
+  naming the variable. A 27B load never reads it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection
