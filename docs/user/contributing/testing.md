@@ -119,7 +119,10 @@ the other. They are no configuration fields: `GET /v1/config` and
   the plan's expert cache is that much smaller and the wider width's buffers
   are the program's own, the comparison a measurement of the loan needs. The
   solo reads run the same kernels at the same width either way, so the output
-  is the same. Unset, or `1`, the loan runs where it can; any other value
+  is the same, at a solo width you name: under `auto`, from 0.12.0, it also
+  keeps Qwen4-35B-A3B's solo width at the prefill chunk
+  ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)),
+  whose reads differ from a wider width's. Unset, or `1`, the loan runs where it can; any other value
   refuses the load, naming the variable. The load logs what it runs under
   `ignis.runtime.solo_loan` (`solo_loan`: `on` or `off`).
 - `IGNIS_HQ_DECODE_ATTENTION=ours|vendored` picks the attention

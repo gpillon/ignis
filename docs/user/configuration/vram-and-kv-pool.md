@@ -216,7 +216,10 @@ while no lane decodes pays for the wider width.
   experts stream, and with `--vram-expert-lend on`. Otherwise the scratch is
   planned at the solo width for the whole load, as before. An image encodes
   in the scratch at the chunk and the ring, so a vision load's item bound is
-  the one at the chunk.
+  the one at the chunk. Qwen4-35B-A3B's `auto` solo width widens only on a
+  plan that keeps the loan, within the bound on a short request's wait
+  ([Qwen4-35B-A3B's `auto`](context-and-speculation.md#qwen4-35b-a3bs-auto)):
+  4,096 on a 16 GB card's 2,048-token chunk.
 
 The load logs `ignis.runtime.solo_loan`: `solo_loan` (`on` or `off`), the
 `prefill_chunk` and the `solo_width`, the program's buffers at the chunk

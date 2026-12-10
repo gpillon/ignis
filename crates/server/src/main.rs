@@ -238,6 +238,8 @@ async fn main() {
         loop_guard,
         prefill_chunk: _,
         prefill_chunk_solo: _,
+        // GitHub #935: read through `EngineShape`, like the solo width.
+        prefill_chunk_solo_wait: _,
         decode_share_percent: _,
         overtake_share_percent: _,
         overtake_max_passes: _,
