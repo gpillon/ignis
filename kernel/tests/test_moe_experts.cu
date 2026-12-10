@@ -14,6 +14,20 @@
 //   determinism the same call twice, the records placed in a different order in device memory
 //               (other slot addresses), and the call captured in a CUDA graph and replayed
 //               twice: every accumulator bit equal, for both routes.
+//   W8A8        the integer route (IGNIS_MOE_PREFILL_W8A8, GitHub #825) at every width of the
+//               prefill arm against fp64 within its own bound (below); the same tokens in one
+//               call and cut into calls of 1, 63 and the rest: each token's accumulator bit for
+//               bit the same; and the determinism arm's three checks.
+//
+// The W8A8 route's bound. It moves two roundings far past fp16's: each weight w = c (1024 + s) + b
+// becomes 4c round(s / 4) + d, an error of at most 2c = 0.0135 (uniform: RMS 4c / sqrt(12) = 0.0078)
+// on codebook values of standard deviation 1; each rotated input becomes s q with s = max / 127,
+// an error of at most s / 2 (RMS s / sqrt(12) = max / 440). On the test's inputs (rotated sums of
+// uniform values: max / RMS about 3.5) that is about 0.8% of a row's RMS per projection, and the
+// two projections with the SwiGLU between them compound to about 2% relative L2 per token, with
+// single outputs further off where they are small. Asserted per token: relative L2 <= 3e-2 and max
+// <= 1.5e-1 of the token's largest output, 1.2 and 2.2 times the worst measured on the RTX 5090
+// (2.45e-2 and 6.7e-2, both sizes, every width; printed).
 //
 // Tolerance. The kernels round each rotated activation to fp16 for the tensor cores (scaled by a
 // power of two so it is a normal number: relative error <= 2^-11) twice, at the gate/up input
@@ -41,6 +55,8 @@ namespace {
 
 constexpr double kRelL2 = 2e-3;
 constexpr double kRelMax = 1e-2;
+constexpr double kW8A8RelL2 = 3e-2;
+constexpr double kW8A8RelMax = 1.5e-1;
 constexpr uint32_t kMaxTokens = 4096;
 
 struct Buffers {
@@ -129,7 +145,7 @@ std::vector<int64_t> run_decode(Buffers &b, const ExpertSet &set, const Call &c,
 }
 
 void check_against_f64(const char *route, const ExpertSet &set, const Call &c, const std::vector<int64_t> &acc,
-                       const std::vector<int> &token_list) {
+                       const std::vector<int> &token_list, double bound_l2 = kRelL2, double bound_max = kRelMax) {
   double worst_l2 = 0.0, worst_max = 0.0;
   for (int t : token_list) {
     const std::vector<double> ref = routed_f64(set, &c.ids[static_cast<std::size_t>(t) * kTop],
@@ -138,8 +154,8 @@ void check_against_f64(const char *route, const ExpertSet &set, const Call &c, c
     rel_errors(fixed_to_f64(acc, t), ref, &l2, &mx);
     worst_l2 = std::max(worst_l2, l2);
     worst_max = std::max(worst_max, mx);
-    check(l2 <= kRelL2, std::string(route) + ": token " + std::to_string(t) + " relative L2 error " + std::to_string(l2));
-    check(mx <= kRelMax, std::string(route) + ": token " + std::to_string(t) + " relative max error " + std::to_string(mx));
+    check(l2 <= bound_l2, std::string(route) + ": token " + std::to_string(t) + " relative L2 error " + std::to_string(l2));
+    check(mx <= bound_max, std::string(route) + ": token " + std::to_string(t) + " relative max error " + std::to_string(mx));
   }
   std::printf("  %-28s %zu tokens checked: worst relative L2 %.2e, worst relative max %.2e\n", route,
               token_list.size(), worst_l2, worst_max);
@@ -204,13 +220,64 @@ void prefill_arm(Buffers &b, const ExpertSet &set) {
   }
 }
 
+// The W8A8 route: against fp64 within its bound at every width, a token's bits independent of the
+// call it is in, and the determinism arm's checks (GitHub #825).
+void w8a8_arm(Buffers &b, ExpertSet &set) {
+  b.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+  for (int tokens : {1, 3, 64, 257, 2048, 4096}) {
+    const Call c(tokens, 1200 + tokens, true);
+    const std::vector<int64_t> acc = run_prefill(b, set, c, tokens);
+    std::vector<int> sample;
+    const int step = tokens > 24 ? tokens / 23 : 1;
+    for (int t = 0; t < tokens; t += step) sample.push_back(t);
+    if (sample.back() != tokens - 1) sample.push_back(tokens - 1);
+    const std::string name = "W8A8 prefill, " + std::to_string(tokens) + " token(s)";
+    check_against_f64(name.c_str(), set, c, acc, sample, kW8A8RelL2, kW8A8RelMax);
+    // The accumulator's FNV-1a digest, printed: two builds that should compute the same bits
+    // (a schedule changed, not the arithmetic) compare it.
+    uint64_t digest = 1469598103934665603ull;
+    for (int64_t v : acc) digest = (digest ^ static_cast<uint64_t>(v)) * 1099511628211ull;
+    std::printf("  W8A8 prefill, %d token(s): accumulator digest %016llx\n", tokens, static_cast<unsigned long long>(digest));
+  }
+  // The same 257 tokens in one call, then in calls of 1, 63 and 193 tokens (each its own grouping,
+  // its own items): every token's accumulator the same bits.
+  {
+    const int tokens = 257;
+    const Call c(tokens, 1957, true);
+    const std::vector<int64_t> whole = run_prefill(b, set, c, tokens);
+    std::vector<int64_t> cut;
+    int at = 0;
+    for (int n : {1, 63, 193}) {
+      std::vector<uint16_t> x(c.x.begin() + static_cast<std::ptrdiff_t>(at) * kH, c.x.begin() + static_cast<std::ptrdiff_t>(at + n) * kH);
+      std::vector<int32_t> ids(c.ids.begin() + static_cast<std::ptrdiff_t>(at) * kTop, c.ids.begin() + static_cast<std::ptrdiff_t>(at + n) * kTop);
+      std::vector<float> w(c.weights.begin() + static_cast<std::ptrdiff_t>(at) * kTop,
+                           c.weights.begin() + static_cast<std::ptrdiff_t>(at + n) * kTop);
+      DeviceBytes dx(x.size() * 2), dids(ids.size() * 4), dw(w.size() * 4);
+      upload(dx, x);
+      upload(dids, ids);
+      upload(dw, w);
+      b.clear_acc(n);
+      MOE_RC(ignis_moe_experts_prefill(dx.p, n, dids.as<int32_t>(), dw.as<float>(), set.d_slots.as<ignis_moe_slot>(), &b.ws,
+                                       b.acc.as<int64_t>(), nullptr));
+      MOE_CUDA(cudaDeviceSynchronize());
+      const std::vector<int64_t> part = download<int64_t>(b.acc.p, static_cast<std::size_t>(n) * kH);
+      cut.insert(cut.end(), part.begin(), part.end());
+      at += n;
+    }
+    check(cut == whole, "W8A8 prefill: 257 tokens cut into calls of 1, 63 and 193 differ from one call");
+    std::printf("  W8A8 prefill: 257 tokens in one call and in calls of 1, 63 and 193, bit for bit\n");
+  }
+  b.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+}
+
 void determinism_arm(Buffers &b, ExpertSet &set) {
   struct Route {
     const char *name;
     int tokens;
     bool prefill;
   };
-  for (const Route &route : {Route{"decode", 3, false}, Route{"prefill", 257, true}}) {
+  for (const Route &route : {Route{"decode", 3, false}, Route{"prefill", 257, true}, Route{"W8A8 prefill", 257, true}}) {
+    b.ws.prefill_route = std::string(route.name) == "W8A8 prefill" ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
     const Call c(route.tokens, route.prefill ? 901 : 900, route.prefill);
     const int tokens = route.tokens;
     auto enqueue = [&](cudaStream_t stream) {
@@ -280,6 +347,7 @@ int main(int argc, char **argv) {
   decode_arm(buffers, set);
   accumulator_arm(buffers, set);
   prefill_arm(buffers, set);
+  w8a8_arm(buffers, set);
   determinism_arm(buffers, set);
   if (g_failed != 0) {
     std::fprintf(stderr, "test_moe_experts: %d failure(s)\n", g_failed);

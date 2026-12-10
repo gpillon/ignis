@@ -192,6 +192,9 @@ pub(crate) mod ffi {
         /// what its round graphs hold (`ignis_step.h`).
         pub fn ignis_flash_next_ngram_rows_in_ram(model: *mut IgnisModel, in_ram: i32) -> i32;
         pub fn ignis_flash_next_round_graphs(model: *const IgnisModel, out_flags: *mut u32) -> i32;
+        /// GitHub #940: the routed experts' prefill route a Flash-Next
+        /// program load chose (`ignis_step.h`).
+        pub fn ignis_flash_next_moe_prefill_route(model: *const IgnisModel, out_route: *mut u32) -> i32;
         /// GitHub #878: a Flash-Next program load's prompt chunk graphs
         /// (`ignis_step.h`).
         pub fn ignis_flash_next_prefill_graphs(model: *mut IgnisModel, on: i32, out: *mut IgnisPrefillGraphStats) -> i32;
@@ -767,6 +770,17 @@ pub fn flash_next_round_graphs(model: &Model) -> Result<RoundGraphs, String> {
         verify_gate: flags & 4 != 0,
         verify_hand_back: flags & 8 != 0,
     })
+}
+
+/// GitHub #940: the prefill route a Flash-Next program load's routed experts
+/// read a prompt chunk with, `crate::moe::PREFILL_*` (`ignis_step.h`).
+pub fn flash_next_moe_prefill_route(model: &Model) -> Result<u32, String> {
+    let mut route = 0u32;
+    let rc = unsafe { ffi::ignis_flash_next_moe_prefill_route(model.handle(), &mut route) };
+    if rc != 0 {
+        return Err(last_error());
+    }
+    Ok(route)
 }
 
 /// What a Flash-Next program load's prompt chunk graphs did since the load

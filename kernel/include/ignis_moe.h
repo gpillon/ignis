@@ -191,12 +191,30 @@ int32_t ignis_moe_prepare(const struct ignis_moe_geometry *geometry);
 #define IGNIS_MOE_DECODE_CLUSTERS 1
 #define IGNIS_MOE_DECODE_REGISTERS 2
 #define IGNIS_MOE_DECODE_SELECTED 3
+/* `prefill_route` picks the prefill kernels the same way (GitHub #825); both group the tokens by
+ * expert and run work items of up to 64 rows of one expert:
+ *   IGNIS_MOE_PREFILL_F16  (0) fp16 operands, each row scaled by a power of two, on the f16 MMA
+ *                              with an fp32 accumulator: on Qwen4-35B-A3B the prepared route
+ *                              (GitHub #837), on Flash-Next the column route;
+ *   IGNIS_MOE_PREFILL_W8A8 (1) the integer MMA (s8 x u8 -> s32), the form a GeForce card runs at
+ *                              full rate (ADR 0080): each weight's codebook value c (1024 + s) + b
+ *                              taken as 4c round(s / 4) + d, the rotated inputs in int8 with one
+ *                              scale per row and 128 inputs, a CTA an item's rows x 256 columns
+ *                              that decodes each weight tile once. Its own bits, held to its own
+ *                              fp64 bound.
+ * On both a row's result depends on that row only, so where a prompt is cut into calls moves no
+ * bit. Qwen4-35B-A3B's trellis experts load W8A8 (GitHub #940), Flash-Next F16 (its bits, until it
+ * has passed its own quality checks again); the MTP head's own expert layer takes F16 on both.
+ * The column entry, ignis_moe_experts_prefill_columns, is F16 whatever the workspace names. */
+#define IGNIS_MOE_PREFILL_F16 0
+#define IGNIS_MOE_PREFILL_W8A8 1
 struct ignis_moe_workspace {
   void *base;
   uint32_t decode_tokens;
   uint32_t prefill_tokens;
   uint32_t decode_route;
   struct ignis_moe_geometry geometry;  /* the model's; the ops run its set */
+  uint32_t prefill_route;
 };
 
 /* The bytes `base` must hold (the routed accumulator `acc` is separate, see below); 0 for a

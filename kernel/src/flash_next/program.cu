@@ -93,6 +93,37 @@ uint32_t moe_decode_route() {
   return route;
 }
 
+// The routed experts' prefill kernels (GitHub #825, #940): Qwen4-35B-A3B's trellis experts take
+// the integer route (W8A8), which moves their prompt's bits within the quality rule; Flash-Next
+// the F16 route, its bits until it has passed its own quality checks again; an NVFP4 file's
+// experts have their own prompt entry, which reads no route (F16 stands there).
+// IGNIS_MOE_PREFILL=f16|w8a8 names one for either model, for a measurement, read once per process;
+// any other value refuses the load (moe_prefill_switch_error).
+int moe_prefill_named() {
+  static const int named = [] {
+    const char *env = std::getenv("IGNIS_MOE_PREFILL");
+    const std::string v = env != nullptr ? env : "";
+    return v.empty() ? -1 : v == "f16" ? IGNIS_MOE_PREFILL_F16 : v == "w8a8" ? IGNIS_MOE_PREFILL_W8A8 : -2;
+  }();
+  return named;
+}
+
+// The reason a load refuses IGNIS_MOE_PREFILL, or empty.
+std::string moe_prefill_switch_error() {
+  if (moe_prefill_named() != -2) return {};
+  return std::string("IGNIS_MOE_PREFILL=") + std::getenv("IGNIS_MOE_PREFILL") + " is neither f16 nor w8a8";
+}
+
+uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format) {
+  if (expert_format != IGNIS_MOE_FORMAT_TRELLIS) return IGNIS_MOE_PREFILL_F16;
+  const int named = moe_prefill_named();
+  if (named >= 0) return static_cast<uint32_t>(named);
+  const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
+  const bool is_qwen4 = moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
+                        moe.intermediate == qwen4.intermediate;
+  return is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
+}
+
 // The rows of a span-logits block (the measurement readout): the head over this many rows at a
 // time, their logits in the chunk's scratch, then copied out.
 constexpr int32_t kSpanLogitRows = 32;
@@ -106,7 +137,7 @@ uint32_t moe_decode_tokens(const FlashNextModel &fn) {
 
 ignis_moe_workspace moe_workspace(const FlashNextModel &fn) {
   return ignis_moe_workspace{fn.moe_workspace->p, moe_decode_tokens(fn), fn.prefill_chunk_tokens, moe_decode_route(),
-                             fn.g.moe()};
+                             fn.g.moe(), fn.moe_prefill_route};
 }
 
 }  // namespace
@@ -824,6 +855,8 @@ mtp::Buffers mtp_buffers(FlashNextModel &fn) {
   b.y = fn.y->p;
   b.inj = static_cast<float *>(fn.injections->p);
   b.workspace = moe_workspace(fn);
+  // The MTP head's own MoE layer keeps the F16 route: its drafts were measured on those bits.
+  b.workspace.prefill_route = IGNIS_MOE_PREFILL_F16;
   b.decode_rows = fn.decode_rows;
   b.expert_format = fn.mtp_expert_format;
   b.acc = static_cast<int64_t *>(fn.moe_acc->p);
@@ -1063,6 +1096,11 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       return nullptr;
     }
   }
+  if (std::string refused = moe_prefill_switch_error(); !refused.empty()) {
+    *error = std::move(refused);
+    return nullptr;
+  }
+  fn->moe_prefill_route = moe_prefill_route(fn->g.moe(), fn->expert_format);
   fn->decode_rows = fn->decode_lanes;
   if (fn->decode_lanes > max_decode_lanes()) {
     *error = "decode_lanes " + std::to_string(fn->decode_lanes) + " is more than the " +

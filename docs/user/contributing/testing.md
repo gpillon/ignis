@@ -388,6 +388,17 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
+- `IGNIS_MOE_PREFILL=w8a8|f16` picks, at each Qwen4-35B-A3B or Flash-Next
+  load, the kernels its routed experts read a prompt with: on the integer MMA,
+  each trellis weight and each rotated input rounded to 8 bits (`w8a8`, the
+  value when unset on Qwen4-35B-A3B's trellis file, from 0.12.0), or the f16
+  kernels of earlier releases (`f16`, the value when unset on Flash-Next): the
+  comparison a speed or quality measurement of the two needs. The MTP head's
+  own expert layer takes `f16`, and the NVFP4 file's experts their own prompt
+  kernels, whatever the variable says. Any other value refuses the load,
+  naming the variable. The integer route is held to its own fp64 bound, and to
+  the same bits wherever a prompt is cut into chunks, by
+  `ignis_kernel_moe_experts_test` at both models' sizes.
 - `IGNIS_ROUTER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
   chunks the router of earlier releases back, the comparison a speed or KLD
   measurement of the router needs (GitHub #930). Unset, or `1`, a prompt

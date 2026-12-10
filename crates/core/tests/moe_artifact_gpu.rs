@@ -286,7 +286,7 @@ fn run_block(
     let decode_tokens = if decode.is_some() { n } else { 1 };
     let workspace = zeroed(dev, moe::workspace_bytes(&G, decode_tokens, n) as usize)?;
     let acc = zeroed(dev, tokens * H * 8)?;
-    let ws = MoeWorkspace { base: ptr(&workspace), decode_tokens, prefill_tokens: n, decode_route: decode.unwrap_or(moe::DECODE_TICKETS), geometry: G };
+    let ws = MoeWorkspace { base: ptr(&workspace), decode_tokens, prefill_tokens: n, decode_route: decode.unwrap_or(moe::DECODE_TICKETS), geometry: G, prefill_route: moe::PREFILL_F16 };
     let null = std::ptr::null_mut();
     if !ran(unsafe { moe::workspace_init(&ws, ptr(&acc) as *mut i64, null) }, "workspace init") {
         return None;
