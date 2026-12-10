@@ -514,6 +514,23 @@ int main() {
     const std::string wide = plan(&lanes);
     check(wide.find("decode_lanes 9") != std::string::npos,
           "nine decode lanes are refused by name: got \"" + wide + "\"");
+    // GitHub #940, the review of #937: the measurement switch IGNIS_MOE_PREFILL, read at each load
+    // (process_environment.h): `w8a8` names the integer route, which Qwen4-35B-A3B's trellis experts
+    // alone take, so Flash-Next's load refuses it by name; `f16`, its own route, plans; a value the
+    // switch does not know is refused by name.
+    set_environment("IGNIS_MOE_PREFILL", "w8a8");
+    const std::string fn_w8a8 = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", "f16");
+    const std::string fn_f16 = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", "int8");
+    const std::string fn_unknown = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", nullptr);
+    check(fn_w8a8.find("IGNIS_MOE_PREFILL=w8a8") != std::string::npos &&
+              fn_w8a8.find("Qwen4-35B-A3B") != std::string::npos,
+          "IGNIS_MOE_PREFILL=w8a8 refuses Flash-Next's plan by name: got \"" + fn_w8a8 + "\"");
+    check(fn_f16 == "(planned)", "Flash-Next plans under IGNIS_MOE_PREFILL=f16: got \"" + fn_f16 + "\"");
+    check(fn_unknown.find("IGNIS_MOE_PREFILL") != std::string::npos && fn_unknown.find("int8") != std::string::npos,
+          "an IGNIS_MOE_PREFILL the switch does not know refuses Flash-Next's plan by name: got \"" + fn_unknown + "\"");
     // GitHub #846: a slot table in an expert format whose kernel entries this build does not have
     // is refused at load by name, before any launch: the routed experts' and the MTP head's. NVFP4's
     // (GitHub #847) are Qwen4-35B-A3B's routed experts' only.
@@ -778,6 +795,23 @@ int main() {
           const std::string trellis = with(bad_scales, bad_kernel, IGNIS_MOE_FORMAT_TRELLIS);
           check(trellis == "(planned)", std::string("a trellis load plans whatever ") + name + " says: got \"" + trellis + "\"");
         }
+        // GitHub #940: an NVFP4 file's experts have their own prompt entry, which reads no route, so its
+        // load plans under IGNIS_MOE_PREFILL=w8a8 as under f16; a trellis load plans both, w8a8 its default.
+        for (const char *route : {"w8a8", "f16"}) {
+          set_environment("IGNIS_MOE_PREFILL", route);
+          const std::string nvfp4 = with("static", nullptr, IGNIS_MOE_FORMAT_NVFP4);
+          const std::string trellis = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+          set_environment("IGNIS_MOE_PREFILL", nullptr);
+          check(nvfp4 == "(planned)" && trellis == "(planned)",
+                std::string("Qwen4-35B-A3B's NVFP4 and trellis loads plan under IGNIS_MOE_PREFILL=") + route + ": got \"" +
+                    nvfp4 + "\", \"" + trellis + "\"");
+        }
+        set_environment("IGNIS_MOE_PREFILL", "W8A8");
+        const std::string unknown_route = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        set_environment("IGNIS_MOE_PREFILL", nullptr);
+        check(unknown_route.find("IGNIS_MOE_PREFILL") != std::string::npos,
+              "an IGNIS_MOE_PREFILL the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" + unknown_route +
+                  "\"");
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)

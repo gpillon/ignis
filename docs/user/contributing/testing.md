@@ -393,10 +393,11 @@ the other. They are no configuration fields: `GET /v1/config` and
   each trellis weight and each rotated input rounded to 8 bits (`w8a8`, the
   value when unset on Qwen4-35B-A3B's trellis file, from 0.12.0), or the f16
   kernels of earlier releases (`f16`, the value when unset on Flash-Next): the
-  comparison a speed or quality measurement of the two needs. The MTP head's
-  own expert layer takes `f16`, and the NVFP4 file's experts their own prompt
-  kernels, whatever the variable says. Any other value refuses the load,
-  naming the variable. The integer route is held to its own fp64 bound, and to
+  comparison a speed or quality measurement of the two needs. `w8a8` is
+  Qwen4-35B-A3B's alone: a Flash-Next load refuses it, naming the variable.
+  The MTP head's own expert layer takes `f16`, and the NVFP4 file's experts
+  their own prompt kernels, whatever the variable says. Any other value
+  refuses the load, naming the variable. The integer route is held to its own fp64 bound, and to
   the same bits wherever a prompt is cut into chunks, by
   `ignis_kernel_moe_experts_test` at both models' sizes.
 - `IGNIS_ROUTER_MMA=0` gives a Qwen4-35B-A3B or Flash-Next load's prompt
