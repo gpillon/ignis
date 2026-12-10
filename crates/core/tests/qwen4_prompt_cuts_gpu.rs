@@ -27,6 +27,13 @@
 //! 8 tokens or fewer, which keeps BF16 activations (the GEMV's rows, another
 //! route under BF16 activations as well), puts a cut off that grid.
 //!
+//! GitHub #933: each load runs ignis's own GDN prefill, Qwen4-35B-A3B's route
+//! by default (the vendored kernels when `IGNIS_GDN_PREFILL=vendored` names
+//! them), whose 32-token chunks the cuts on the 64-token grid keep whole; and
+//! on the first load the served cut prefilled with its chunks captured as
+//! graphs is the eager cut's bits, no graph failing: that route under a prompt
+//! chunk's capture.
+//!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's).
 //! The real artifact is on the owner's machine only, so CI cannot have it,
 //! and the option runs on a card of compute capability 12.0. Explicit GPU
@@ -39,6 +46,7 @@ use ignis_core::flash_next::{artifact_in, qwen4_dir, DeferredRows, EngineOptions
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::prefill_attention::PrefillDenseActivations;
+use ignis_core::GdnPrefill;
 
 /// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
 const CHUNK: usize = 2048;
@@ -105,12 +113,23 @@ fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32
             return None;
         }
     };
+    // #933: the load's GDN prefill route, ignis's own unless the switch names the vendored kernels.
+    let route = if std::env::var("IGNIS_GDN_PREFILL").as_deref() == Ok("vendored") { GdnPrefill::Vendored } else { GdnPrefill::Ours };
+    assert_eq!(engine.gdn_prefill(), route, "{what}: the GDN prefill route the load reports");
     // Eager chunks: a graphed chunk is the eager one's bits (#878's test), one route fewer here.
     engine.prefill_graphs(Some(false)).expect("the switch");
     let cuts = cuts();
     let (logits, state) = prefill(&engine, tokens, &cuts[0].1, &format!("{what}, {}", cuts[0].0));
     let again = prefill(&engine, tokens, &cuts[0].1, &format!("{what}, {} again", cuts[0].0));
     assert!(again == (logits.clone(), state.clone()), "{what}: the served cut twice gives other bits");
+    if activations == PrefillDenseActivations::Bf16 && kv_format == KvFormat::Bf16 {
+        // #933: the served cut with its chunks captured as graphs, the GDN prefill's route among them.
+        engine.prefill_graphs(Some(true)).expect("the switch");
+        let graphed = prefill(&engine, tokens, &cuts[0].1, &format!("{what}, {} graphed", cuts[0].0));
+        let counters = engine.prefill_graphs(Some(false)).expect("the switch");
+        assert!(counters.graphed > 0 && counters.failed == 0, "{what}: the graphed cut's chunks: {counters:?}");
+        assert!(graphed == (logits.clone(), state.clone()), "{what}: the graphed served cut gives other bits");
+    }
     let mut out = Vec::new();
     for (name, widths, _) in &cuts[1..] {
         let (l, s) = prefill(&engine, tokens, widths, &format!("{what}, {name}"));

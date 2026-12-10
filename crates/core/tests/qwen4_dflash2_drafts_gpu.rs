@@ -12,10 +12,12 @@
 //!   proposes what a window fed by reading the same text proposes, up to a
 //!   near tie. The text is read, and the window fed, on the route that
 //!   computed the run's (`support/logit_drift.rs`'s `near_tie_route`): the
-//!   prompt route on the trellis file; on the NVFP4 file, whose prompt route
-//!   reads the experts with 4-bit activations where a round reads them with
-//!   16-bit ones, the prompt prefilled and the rest walked through one-token
-//!   rounds, each draw pinned to the text.
+//!   prompt route where it reads the experts with a round's 16-bit
+//!   activations (the trellis file under `IGNIS_MOE_PREFILL=f16`); where it
+//!   reads them with fewer bits -- the NVFP4 file's 4-bit activations, the
+//!   trellis file's integer route, its default since GitHub #940 -- the
+//!   prompt prefilled and the rest walked through one-token rounds, each draw
+//!   pinned to the text.
 //! - **It proposes the reference's drafts.** On the recorded texts
 //!   (#813's dump, in the directory `IGNIS_QWEN4_TEXTS` names),
 //!   at the positions a reference file names (`IGNIS_QWEN4_DFLASH2_REFERENCE`,
@@ -49,7 +51,7 @@ use ignis_core::step::SamplingParams;
 #[path = "support/logit_drift.rs"]
 mod logit_drift;
 
-use logit_drift::{near_tie_route, near_tie_row, Divergence, NearTieRoute};
+use logit_drift::{near_tie_route, near_tie_row, prompt_experts, Divergence, NearTieRoute};
 
 const DRAFTS: u32 = 7;
 
@@ -195,10 +197,12 @@ fn a_dflash2_load_the_program_cannot_run_is_refused_by_name_and_one_without_plan
 /// The window a run left standing at `seq` against the one reading `prompt`, its committed
 /// `emitted` and its pending token feeds: the same drafts, or apart at a near tie of the latter's.
 /// The reading is the route's that fed the run's window past the prompt (`near_tie_route`, GitHub
-/// #847): the whole text prefilled on trellis experts; on NVFP4 ones [`walked_window`].
+/// #847, #940): the whole text prefilled where the prompt reads the experts as a round does
+/// (trellis ones on the f16 prefill route); where it reads them with fewer bits (NVFP4 ones, or
+/// trellis ones on the integer route) [`walked_window`].
 fn same_window(engine: &mut FlashNextEngine, standing: (Dflash2Proposal, u32), prompt: &[u32], emitted: &[u32], what: &str) {
     let (proposal, pending) = standing;
-    let route = near_tie_route(engine.residency().classes(), emitted.len());
+    let route = near_tie_route(prompt_experts(engine), emitted.len());
     let frontier = prompt.len() + emitted.len();
     let reference = match route {
         NearTieRoute::Prompt => {
@@ -312,8 +316,9 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
         same_window(&mut engine, standing, &prompts[0], &emitted, "one-token rounds");
 
         // The text: drafting off's, or apart at a near tie the route that computed the picks rates
-        // (`near_tie_route`, GitHub #847): the prompt route on trellis experts, the writing route
-        // on NVFP4 ones. The writing route is drafting off's own row, read one lane wide where
+        // (`near_tie_route`, GitHub #847, #940): the prompt route where it reads the experts as a
+        // round does, the writing route where it reads them with fewer bits (NVFP4 experts, trellis
+        // ones on the integer route). The writing route is drafting off's own row, read one lane wide where
         // drafting off ran two, so it never sides with drafting on (`Divergence::judge`): a row
         // that depended on its round's width would.
         for (lane, ((prompt, a), b)) in prompts.iter().zip(&off).zip(&on).enumerate() {
@@ -321,7 +326,7 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
                 assert_eq!(a.len(), b.len(), "lane {lane}: lengths");
                 continue;
             };
-            let route = near_tie_route(engine.residency().classes(), at);
+            let route = near_tie_route(prompt_experts(&engine), at);
             let d = Divergence::of(&near_tie_row(&mut engine, route, prompt, &a[..at]), a[at], b[at]);
             let line = format!(
                 "lane {lane}: diverges at {at}: off {} on {}, {} gap {} (ulp {})",

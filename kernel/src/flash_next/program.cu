@@ -48,6 +48,7 @@
 #include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
+#include "../gdn_prefill.h"
 #include "../moe_common.cuh"
 #include "../permitted_tokens.h"
 #include "../process_environment.h"
@@ -92,6 +93,37 @@ uint32_t moe_decode_route() {
   return route;
 }
 
+// The routed experts' prefill kernels (GitHub #825, #940): Qwen4-35B-A3B's trellis experts take
+// the integer route (W8A8), which moves their prompt's bits within the quality rule; Flash-Next
+// the F16 route, its bits until it has passed its own quality checks again; an NVFP4 file's
+// experts have their own prompt entry, which reads no route (F16 stands there).
+// IGNIS_MOE_PREFILL=f16|w8a8 names one for either model, for a measurement, read once per process;
+// any other value refuses the load (moe_prefill_switch_error).
+int moe_prefill_named() {
+  static const int named = [] {
+    const char *env = std::getenv("IGNIS_MOE_PREFILL");
+    const std::string v = env != nullptr ? env : "";
+    return v.empty() ? -1 : v == "f16" ? IGNIS_MOE_PREFILL_F16 : v == "w8a8" ? IGNIS_MOE_PREFILL_W8A8 : -2;
+  }();
+  return named;
+}
+
+// The reason a load refuses IGNIS_MOE_PREFILL, or empty.
+std::string moe_prefill_switch_error() {
+  if (moe_prefill_named() != -2) return {};
+  return std::string("IGNIS_MOE_PREFILL=") + std::getenv("IGNIS_MOE_PREFILL") + " is neither f16 nor w8a8";
+}
+
+uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format) {
+  if (expert_format != IGNIS_MOE_FORMAT_TRELLIS) return IGNIS_MOE_PREFILL_F16;
+  const int named = moe_prefill_named();
+  if (named >= 0) return static_cast<uint32_t>(named);
+  const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
+  const bool is_qwen4 = moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
+                        moe.intermediate == qwen4.intermediate;
+  return is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
+}
+
 // The rows of a span-logits block (the measurement readout): the head over this many rows at a
 // time, their logits in the chunk's scratch, then copied out.
 constexpr int32_t kSpanLogitRows = 32;
@@ -105,7 +137,7 @@ uint32_t moe_decode_tokens(const FlashNextModel &fn) {
 
 ignis_moe_workspace moe_workspace(const FlashNextModel &fn) {
   return ignis_moe_workspace{fn.moe_workspace->p, moe_decode_tokens(fn), fn.prefill_chunk_tokens, moe_decode_route(),
-                             fn.g.moe()};
+                             fn.g.moe(), fn.moe_prefill_route};
 }
 
 }  // namespace
@@ -193,6 +225,12 @@ std::size_t prefill_vision_inputs_bytes(const FlashNextModel &fn) {
          aligned(media_row_count(fn) * sizeof(int32_t));
 }
 
+// GitHub #941: the rows the shared expert's FP8 workspace holds: the widest call a prompt chunk makes,
+// the load's rows or its prefill chunk, or its solo width under the solo read's loan.
+int32_t shared_fp8_rows(const FlashNextModel &fn) {
+  return std::max({fn.rows(), static_cast<int32_t>(fn.prefill_chunk_tokens), static_cast<int32_t>(fn.solo_tokens)});
+}
+
 Sizes plan_sizes(const FlashNextModel &fn) {
   const Geometry &g = fn.g;
   const ignis_moe_geometry moe = g.moe();
@@ -243,6 +281,9 @@ Sizes plan_sizes(const FlashNextModel &fn) {
     const int32_t widest = std::max({g.hidden, g.gdn_value_heads * g.gdn_head_dim, g.q_heads * g.head_dim});
     s.prefill_scratch += fp8_activation_bytes(chunk, widest);
   }
+  // GitHub #941: the shared expert's own workspace, on the MoE line (its branch runs beside the
+  // router and the experts, which take the prefill scratch).
+  if (fn.shared_fp8) s.moe += aligned(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
   // GitHub #558 (ADR 0087): a vision load's prefill chunk inputs ride in the decode graph scratch,
   // which already holds them at any chunk a card serves (a round's scratch is megabytes, the
   // inputs 160 KiB at an 8,192-token chunk with MTP), so the line is a text load's; past that it
@@ -433,9 +474,11 @@ std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
 
 // GitHub #881: ignis_moe_shared_expert on the six-bit form: up to its GEMV's rows that GEMV's SwiGLU
 // and down projection, past them the three's E4M3 codes staged (MoeWeights::shared_stage) and the
-// FP8 shared expert on them. An empty string, or what failed.
+// FP8 shared expert on them. GitHub #941: with `fp8_workspace` (a prompt chunk of a load that runs the
+// shared expert on FP8 activations), that FP8 shared expert runs on FP8 activations, on the codes the
+// staging wrote, as the FP8 matrix of the rounded codes would. An empty string, or what failed.
 std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w, const void *x, uint32_t tokens,
-                             void *h, float *shared, cudaStream_t side) {
+                             void *h, float *shared, cudaStream_t side, void *fp8_workspace = nullptr) {
   const uint32_t inter = moe.intermediate, hidden = moe.hidden;
   if (tokens <= IGNIS_F6_MAX_TOKENS) {
     const ignis_fp8_segment down{w.shared_down, hidden, shared};
@@ -453,6 +496,13 @@ std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w,
       ignis_f6_to_fp8(w.shared_up, inter, hidden, up, side) != 0 ||
       ignis_f6_to_fp8(w.shared_down, hidden, inter, down, side) != 0) {
     return ignis_f6_linear_last_error();
+  }
+  if (fp8_workspace != nullptr) {
+    if (fn_shared_expert_fp8(gate, up, down, static_cast<int32_t>(hidden), static_cast<int32_t>(inter), x,
+                             static_cast<int32_t>(tokens), fp8_workspace, h, shared, side) != 0) {
+      return fn_last_error();
+    }
+    return {};
   }
   if (ignis_moe_shared_expert(&moe, gate, up, down, x, tokens, h, shared, side) != 0) return ignis_moe_last_error();
   return {};
@@ -603,8 +653,20 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
               branch_error = shared_expert_f6(moe, layer.moe, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                               static_cast<uint32_t>(std::min(step, rows - first)),
                                               static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
-                                              shared + at * g.hidden, side);
+                                              shared + at * g.hidden, side,
+                                              batch.fp8_activations && fn.shared_fp8 ? fn.shared_fp8_workspace->p
+                                                                                     : nullptr);
               if (!branch_error.empty()) return -1;
+            } else if (shared_expert_takes_fp8(batch.fp8_activations, fn.shared_fp8, std::min(step, rows - first))) {
+              // GitHub #941: a prompt chunk's shared expert on FP8 activations.
+              if (fn_shared_expert_fp8(layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down, g.hidden,
+                                       g.shared_intermediate, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
+                                       std::min(step, rows - first), fn.shared_fp8_workspace->p,
+                                       static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
+                                       shared + at * g.hidden, side) != 0) {
+                branch_error = fn_last_error();
+                return -1;
+              }
             } else if (ignis_moe_shared_expert(&moe, layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down,
                                         static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                         static_cast<uint32_t>(std::min(step, rows - first)),
@@ -632,11 +694,16 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // was never read: the prefetch ranks the logits). GitHub #856: on a load whose slot tables are
     // fixed (fn.fixed_slots) no step runs, in any call: the router selects, as a prompt chunk's
     // always did (the same ids and weights a routed step writes), and the experts read the table.
+    // GitHub #930: a prompt chunk's router and its lookahead run their logits on the tensor cores
+    // (ignis_moe_router_prefill); a decode or verify round keeps the FP32 one.
     const bool routed = fused(Fusion::Route);
     const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE && !fn.fixed_slots;
+    const bool prompt = phase == IGNIS_RESIDENCY_PREFILL;
+    const auto route = prompt ? ignis_moe_router_prefill : ignis_moe_router;
+    const auto route_logits = prompt ? ignis_moe_router_logits_prefill : ignis_moe_router_logits;
     if (select_in_step ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, logits, stream) != 0
-                       : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
-                                          stream) != 0) {
+                       : route(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
+                               stream) != 0) {
       return fail_joined(where + " router", ignis_moe_last_error());
     }
     // The step's demand half on the layer's stream; its lookahead -- the next layer's router on
@@ -664,10 +731,10 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     if (branch != nullptr) {
       const void *next_router = w.layers[static_cast<std::size_t>(l + 1)].moe.router;
       auto *lookahead_logits = static_cast<float *>(fn.lookahead_logits->p);
-      if ((routed ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
-                  : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), next_router,
-                                     static_cast<int32_t *>(fn.lookahead_ids->p),
-                                     static_cast<float *>(fn.lookahead_weights->p), lookahead_logits, branch)) != 0) {
+      if ((routed ? route_logits(&moe, x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
+                  : route(&moe, x, static_cast<uint32_t>(rows), next_router,
+                          static_cast<int32_t *>(fn.lookahead_ids->p),
+                          static_cast<float *>(fn.lookahead_weights->p), lookahead_logits, branch)) != 0) {
         return fail_joined(where + " lookahead router", ignis_moe_last_error());
       }
       if (cudaEventRecord(fn.lookahead_read, static_cast<cudaStream_t>(branch)) != cudaSuccess) {
@@ -680,11 +747,14 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     }
     const ignis_moe_slot *slots = ignis_residency_slot_table(fn.residency, static_cast<uint32_t>(l));
     const ignis_moe_workspace workspace = moe_workspace(fn);
+    // GitHub #939: NULL, an NVFP4 load's prompt rows by each row's own scale.
     const ignis_moe_nvfp4_scales *scales =
-        static_cast<std::size_t>(l) < fn.nvfp4_scales.size() ? &fn.nvfp4_scales[static_cast<std::size_t>(l)] : nullptr;
+        static_cast<std::size_t>(l) < fn.nvfp4_scales.size() && fn.nvfp4_prompt.static_scales
+            ? &fn.nvfp4_scales[static_cast<std::size_t>(l)]
+            : nullptr;
     const int32_t experts = fn_moe_experts(fn.expert_format, phase == IGNIS_RESIDENCY_DECODE, x,
-                                           static_cast<uint32_t>(rows), ids, weights, slots, scales, workspace, acc,
-                                           stream);
+                                           static_cast<uint32_t>(rows), ids, weights, slots, scales,
+                                           fn.nvfp4_prompt.reference, workspace, acc, stream);
     // The routed accumulator must be zero on every op's entry (ignis_moe.h); a failure before
     // the combine re-zeroes what the experts added, or the next call would add into it.
     const auto fail_moe = [&](const std::string &what, const std::string &detail) {
@@ -768,7 +838,8 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
                        const float *weights, const ignis_moe_slot *slots, const ignis_moe_nvfp4_scales *scales,
-                       const ignis_moe_workspace &workspace, int64_t *acc, cudaStream_t stream) {
+                       bool nvfp4_reference, const ignis_moe_workspace &workspace, int64_t *acc,
+                       cudaStream_t stream) {
   switch (format) {
     case IGNIS_MOE_FORMAT_TRELLIS:
       return decode ? fn_moe_experts_decode(x, rows, ids, weights, slots, workspace, acc, stream)
@@ -776,9 +847,13 @@ int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t row
     case IGNIS_MOE_FORMAT_NVFP4:
       // Decode and verify rows on the tensor-core kernel (GitHub #849), held to #847's reference
       // ignis_moe_nvfp4_experts_decode by test_moe_nvfp4_decode.
-      return decode ? decode_in_launches(ignis_moe_nvfp4_experts_decode_mma, x, rows, ids, weights, slots, workspace,
-                                         acc, stream)
-                    : ignis_moe_nvfp4_experts_prefill_mma(x, rows, ids, weights, slots, scales, &workspace, acc, stream);
+      if (decode) {
+        return decode_in_launches(ignis_moe_nvfp4_experts_decode_mma, x, rows, ids, weights, slots, workspace, acc,
+                                  stream);
+      }
+      // GitHub #939: prompt rows on #847's reference kernels under IGNIS_NVFP4_PROMPT_KERNEL=reference.
+      return (nvfp4_reference ? ignis_moe_nvfp4_experts_prefill : ignis_moe_nvfp4_experts_prefill_mma)(
+          x, rows, ids, weights, slots, scales, &workspace, acc, stream);
     default:
       return -1;  // refused at load (fn_expert_format_refusal)
   }
@@ -818,6 +893,8 @@ mtp::Buffers mtp_buffers(FlashNextModel &fn) {
   b.y = fn.y->p;
   b.inj = static_cast<float *>(fn.injections->p);
   b.workspace = moe_workspace(fn);
+  // The MTP head's own MoE layer keeps the F16 route: its drafts were measured on those bits.
+  b.workspace.prefill_route = IGNIS_MOE_PREFILL_F16;
   b.decode_rows = fn.decode_rows;
   b.expert_format = fn.mtp_expert_format;
   b.acc = static_cast<int64_t *>(fn.moe_acc->p);
@@ -968,6 +1045,15 @@ uint32_t max_decode_lanes() {
 
 bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", true, {{"0", false}, {"1", true}}); }
 
+bool indexer_mma_switch() { return ignis::named_switch("IGNIS_FN_INDEXER_MMA", true, {{"0", false}, {"1", true}}); }
+
+Nvfp4Prompt nvfp4_prompt_switches() {
+  Nvfp4Prompt p;
+  p.static_scales = ignis::named_switch("IGNIS_NVFP4_PROMPT_SCALES", true, {{"static", true}, {"token", false}});
+  p.reference = ignis::named_switch("IGNIS_NVFP4_PROMPT_KERNEL", false, {{"mma", false}, {"reference", true}});
+  return p;
+}
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -977,6 +1063,19 @@ FlashNextModel::~FlashNextModel() {
   if (lookahead_read != nullptr) cudaEventDestroy(lookahead_read);
   shared_branch.destroy();
   gpu_clock.destroy();
+  // GitHub #934: buffers carved in the residency's solo block are views; the residency frees it.
+  if (solo_base != nullptr) {
+    for (std::unique_ptr<ninfer::DeviceBuffer> *buffer : solo_buffers(*this)) {
+      if (*buffer != nullptr) (*buffer)->p = nullptr;
+    }
+  }
+}
+
+std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel &fn) {
+  return {&fn.slots,        &fn.positions,     &fn.mtp_slots,      &fn.residual,         &fn.x,
+          &fn.y,            &fn.injections,    &fn.token_ids,      &fn.ngram_rows,       &fn.moe_workspace,
+          &fn.moe_acc,      &fn.router_ids,    &fn.router_weights, &fn.router_logits,    &fn.lookahead_ids,
+          &fn.lookahead_weights, &fn.lookahead_logits, &fn.shared_h, &fn.shared_out, &fn.mtp_tokens};
 }
 
 std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, uint64_t count,
@@ -994,6 +1093,16 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
   fn->decode_lanes = options != nullptr && options->decode_lanes != 0 ? options->decode_lanes : kDefaultDecodeLanes;
   fn->residency = options != nullptr ? options->residency : nullptr;
   if (options != nullptr) {
+    // GitHub #934: a narrower width to carve the buffers at, in the residency's solo block.
+    if (options->solo_narrow_tokens != 0) {
+      if (options->solo_narrow_tokens >= prefill_chunk_tokens || options->solo_narrow_tokens % 128 != 0) {
+        *error = "solo_narrow_tokens " + std::to_string(options->solo_narrow_tokens) +
+                 " is not a multiple of 128 below prefill_chunk_tokens " + std::to_string(prefill_chunk_tokens);
+        return nullptr;
+      }
+      fn->narrow_tokens = options->solo_narrow_tokens;
+      fn->solo_tokens = prefill_chunk_tokens;
+    }
     fn->speculative_backend = options->speculative_backend;
     fn->draft_tokens = options->draft_tokens;
     fn->draft_row_budget = options->draft_row_budget;
@@ -1029,6 +1138,26 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     if (std::string why = fn_expert_format_refusal(table, format, routed, fn->g.moe(), activation_scales);
         !why.empty()) {
       *error = std::move(why);
+      return nullptr;
+    }
+  }
+  if (std::string refused = moe_prefill_switch_error(); !refused.empty()) {
+    *error = std::move(refused);
+    return nullptr;
+  }
+  fn->moe_prefill_route = moe_prefill_route(fn->g.moe(), fn->expert_format);
+  // GitHub #939: an NVFP4 load reads its prompt rows' switches; a load whose routed experts are
+  // trellis runs neither, so it never reads them.
+  if (fn->expert_format == IGNIS_MOE_FORMAT_NVFP4) {
+    try {
+      fn->nvfp4_prompt = nvfp4_prompt_switches();
+    } catch (const std::invalid_argument &e) {
+      *error = e.what();
+      return nullptr;
+    }
+    if (!fn->nvfp4_prompt.static_scales && !fn->nvfp4_prompt.reference) {
+      *error = "IGNIS_NVFP4_PROMPT_SCALES=token runs on the reference kernels alone in this build: set "
+               "IGNIS_NVFP4_PROMPT_KERNEL=reference beside it";
       return nullptr;
     }
   }
@@ -1138,9 +1267,9 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
   // GitHub #880: FP8 activations for a prompt chunk's dense matrices, Qwen4-35B-A3B's alone: they move
   // bits, and Flash-Next keeps its bits until its quality checks run on them.
   if (options != nullptr && options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16) {
-    if (options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8) {
+    if (options->prefill_dense_activations > IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8) {
       *error = "prefill_dense_activations " + std::to_string(options->prefill_dense_activations) +
-               " is neither BF16 (0) nor FP8 (1)";
+               " is none of BF16 (0), FP8 (1), auto (2) or INT8 (3)";
       return nullptr;
     }
     if (fn->g.hidden != kQwen4Heads.hidden || fn->g.q_heads != kQwen4Heads.q_heads) {
@@ -1148,7 +1277,16 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
                "BF16 activations)";
       return nullptr;
     }
-    fn->prompt_fp8 = true;
+    // GitHub #941: the route by the card's capability (flash_next_internal.h's prompt_route_is_fp8):
+    // FP8 named runs, and a card with no image of the GEMM refuses it by name at the prepare below.
+    int device = 0, compute_major = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      (void)cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, device);
+    }
+    fn->prompt_fp8 = prompt_route_is_fp8(options->prefill_dense_activations, compute_major);
+    // The shared expert joins the matrices unless the measurement switch holds it at BF16.
+    const char *shared_env = std::getenv("IGNIS_PREFILL_SHARED_FP8");
+    fn->shared_fp8 = fn->prompt_fp8 && !(shared_env != nullptr && shared_env[0] == '0');
   }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
@@ -1198,7 +1336,8 @@ ignis_model_reservations reserved(const ignis_model &model) {
   for (const auto *buffer : {&fn.residual, &fn.x, &fn.y, &fn.injections, &fn.token_ids, &fn.slots, &fn.positions,
                              &fn.ngram_rows, &fn.moe_workspace, &fn.moe_acc, &fn.router_ids, &fn.router_weights,
                              &fn.router_logits, &fn.lookahead_ids, &fn.lookahead_weights, &fn.lookahead_logits,
-                             &fn.shared_h, &fn.shared_out, &fn.mtp_tokens, &fn.mtp_slots}) {
+                             &fn.shared_h, &fn.shared_out, &fn.shared_fp8_workspace, &fn.mtp_tokens,
+                             &fn.mtp_slots}) {
     out.activation_bytes += bytes(*buffer);
   }
   out.verify_round_bytes = fn.verify != nullptr ? fn.verify->device_bytes() : 0;
@@ -1206,6 +1345,67 @@ ignis_model_reservations reserved(const ignis_model &model) {
   out.drafter_round_bytes += fn.draft_vocab != nullptr ? draft_vocab::held_bytes(*fn.draft_vocab) : 0;
   out.media_embedding_bytes = model.vision_pool.device_bytes();
   return out;
+}
+
+int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error) {
+  const Geometry &g = fn.g;
+  fn.prefill_chunk_tokens = width;
+  const Sizes s = plan_sizes(fn);
+  const auto rows = static_cast<std::size_t>(fn.rows());
+  const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
+  const ignis_moe_geometry moe = g.moe();
+  auto *base = static_cast<unsigned char *>(fn.solo_base);
+  std::size_t used = 0;
+  const auto take = [&](std::unique_ptr<ninfer::DeviceBuffer> &buffer, std::size_t bytes) {
+    if (buffer == nullptr) buffer = std::make_unique<ninfer::DeviceBuffer>();
+    buffer->p = base + used;
+    buffer->bytes = aligned(bytes);
+    used += buffer->bytes;
+  };
+  // The same bytes at every width first: the lanes' slots and positions (a vision load's rope
+  // deltas after them) and the MTP head's slot table, which the load uploads once.
+  take(fn.slots, lanes * sizeof(int32_t));
+  take(fn.positions, positions_bytes(fn));
+  if (fn.mtp != nullptr) take(fn.mtp_slots, static_cast<std::size_t>(g.experts) * 2 * sizeof(ignis_moe_slot));
+  take(fn.residual, rows * g.residual_width() * 2);
+  take(fn.x, rows * g.hidden * 2);
+  take(fn.y, rows * g.hidden * 2);
+  take(fn.injections, 2 * rows * g.streams * sizeof(float));
+  take(fn.token_ids, rows * sizeof(int32_t));
+  take(fn.ngram_rows, rows * g.ngram_heads * g.ngram_row_bytes());
+  take(fn.moe_workspace, ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens));
+  take(fn.moe_acc, rows * g.hidden * sizeof(int64_t));
+  take(fn.router_ids, rows * g.experts_per_token * sizeof(int32_t));
+  take(fn.router_weights, rows * g.experts_per_token * sizeof(float));
+  take(fn.router_logits, rows * g.experts * sizeof(float));
+  take(fn.lookahead_ids, rows * g.experts_per_token * sizeof(int32_t));
+  take(fn.lookahead_weights, rows * g.experts_per_token * sizeof(float));
+  take(fn.lookahead_logits, rows * g.experts * sizeof(float));
+  take(fn.shared_h, rows * g.shared_intermediate * sizeof(__nv_bfloat16));
+  take(fn.shared_out, rows * g.hidden * sizeof(float));
+  if (fn.mtp != nullptr) take(fn.mtp_tokens, rows * sizeof(int32_t));
+  const std::size_t scratch_at = used;
+  used += s.prefill_scratch;
+  const uint64_t room = width == fn.narrow_tokens ? fn.solo_narrow_bytes : fn.solo_wide_bytes;
+  if (used > room) {
+    *error = "the program's buffers at " + std::to_string(width) + " tokens take " + std::to_string(used) +
+             " bytes, more than the " + std::to_string(room) + " the residency's solo read's block holds for them";
+    return -1;
+  }
+  try {
+    model.scratch = std::make_unique<ninfer::DeviceArena>(ninfer::DeviceSpan{base + scratch_at, s.prefill_scratch});
+  } catch (const std::exception &e) {
+    *error = std::string("the prefill scratch in the solo read's block: ") + e.what();
+    return -1;
+  }
+  model.prefill_scratch_bytes = s.prefill_scratch;
+  if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
+  const ignis_moe_workspace workspace = moe_workspace(fn);
+  if (ignis_moe_workspace_init(&workspace, static_cast<int64_t *>(fn.moe_acc->p), stream) != 0) {
+    *error = std::string("ignis_moe_workspace_init at ") + std::to_string(width) + " tokens: " + ignis_moe_last_error();
+    return -1;
+  }
+  return 0;
 }
 
 int32_t finish_load(ignis_model &model, std::string *error) {
@@ -1223,9 +1423,21 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   // GitHub #856: the residency is admitted before the model loads (flash_next.rs build_residency).
   try {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
+    // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
+    fn.prompt_indexer_mma = indexer_mma_switch();
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
+  }
+  // GitHub #933: ignis's own GDN prefill sets its kernels' attributes on the device here, outside
+  // any prompt chunk's capture (prefill_graph.h), and refuses a card it fits on no SM of.
+  if (model.gdn_prefill_ours) {
+    try {
+      (void)ignis::gdn_prefill::recurrence_warps(g.gdn_value_heads);
+    } catch (const std::exception &e) {
+      *error = std::string("ignis's own GDN prefill: ") + e.what();
+      return -1;
+    }
   }
   // GitHub #855: the measurement switch IGNIS_ROUTING_TRACE=<dir> (routing_trace.h): every plain
   // decode round's routing recorded to a file of its own there. It records the lookahead, which only
@@ -1303,9 +1515,14 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     const auto rows = static_cast<std::size_t>(fn.rows());
     const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
     const auto buffer = [](std::size_t bytes) { return std::make_unique<ninfer::DeviceBuffer>(aligned(bytes)); };
+    // GitHub #934 (ADR 0113): with the solo read's loan the call scratch, the activations and the
+    // MoE block are carved in the residency's solo block at the prefill chunk (carve_solo), below.
+    const bool solo = fn.narrow_tokens != 0;
 
-    model.scratch = std::make_unique<ninfer::DeviceArena>(s.prefill_scratch);
-    model.prefill_scratch_bytes = s.prefill_scratch;
+    if (!solo) {
+      model.scratch = std::make_unique<ninfer::DeviceArena>(s.prefill_scratch);
+      model.prefill_scratch_bytes = s.prefill_scratch;
+    }
     model.decode_graph_scratch = std::make_unique<ninfer::DeviceArena>(s.decode_scratch);
 
     // The sampling staging, as model.cu reserves it for the 27B.
@@ -1324,30 +1541,52 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     model.sampling_decode_permitted_probs = std::make_unique<ninfer::DeviceBuffer>(sizeof(float) * IGNIS_DECODE_MAX_BATCH);
     model.sampling_workspace = std::make_unique<ninfer::DeviceArena>(s.sampling_workspace);
 
-    fn.residual = buffer(rows * g.residual_width() * 2);
-    fn.x = buffer(rows * g.hidden * 2);
-    fn.y = buffer(rows * g.hidden * 2);
-    fn.injections = buffer(2 * rows * g.streams * sizeof(float));  // two mixes' (forward)
-    fn.token_ids = buffer(rows * sizeof(int32_t));
-    fn.slots = buffer(lanes * sizeof(int32_t));
-    fn.positions = buffer(positions_bytes(fn));
-    fn.ngram_rows = buffer(rows * g.ngram_heads * g.ngram_row_bytes());
-    fn.moe_workspace = buffer(ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens));
-    fn.moe_acc = buffer(rows * g.hidden * sizeof(int64_t));
-    fn.router_ids = buffer(rows * g.experts_per_token * sizeof(int32_t));
-    fn.router_weights = buffer(rows * g.experts_per_token * sizeof(float));
-    fn.router_logits = buffer(rows * g.experts * sizeof(float));
-    fn.lookahead_ids = buffer(rows * g.experts_per_token * sizeof(int32_t));
-    fn.lookahead_weights = buffer(rows * g.experts_per_token * sizeof(float));
-    fn.lookahead_logits = buffer(rows * g.experts * sizeof(float));
-    fn.shared_h = buffer(rows * g.shared_intermediate * sizeof(__nv_bfloat16));
-    fn.shared_out = buffer(rows * g.hidden * sizeof(float));
+    if (!solo) {
+      fn.residual = buffer(rows * g.residual_width() * 2);
+      fn.x = buffer(rows * g.hidden * 2);
+      fn.y = buffer(rows * g.hidden * 2);
+      fn.injections = buffer(2 * rows * g.streams * sizeof(float));  // two mixes' (forward)
+      fn.token_ids = buffer(rows * sizeof(int32_t));
+      fn.slots = buffer(lanes * sizeof(int32_t));
+      fn.positions = buffer(positions_bytes(fn));
+      fn.ngram_rows = buffer(rows * g.ngram_heads * g.ngram_row_bytes());
+      fn.moe_workspace = buffer(ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens));
+      fn.moe_acc = buffer(rows * g.hidden * sizeof(int64_t));
+      fn.router_ids = buffer(rows * g.experts_per_token * sizeof(int32_t));
+      fn.router_weights = buffer(rows * g.experts_per_token * sizeof(float));
+      fn.router_logits = buffer(rows * g.experts * sizeof(float));
+      fn.lookahead_ids = buffer(rows * g.experts_per_token * sizeof(int32_t));
+      fn.lookahead_weights = buffer(rows * g.experts_per_token * sizeof(float));
+      fn.lookahead_logits = buffer(rows * g.experts * sizeof(float));
+      fn.shared_h = buffer(rows * g.shared_intermediate * sizeof(__nv_bfloat16));
+      fn.shared_out = buffer(rows * g.hidden * sizeof(float));
+      // GitHub #558 (ADR 0087): a vision load's rope deltas, after the positions (positions_bytes).
+      if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
+    }
+    // GitHub #941: the shared expert's FP8 workspace, outside the solo read's block (a view of the
+    // loan would not hold it), at the widest chunk the load runs.
+    if (fn.shared_fp8) {
+      fn.shared_fp8_workspace = buffer(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
+    }
     fn.round_inputs = std::make_unique<ninfer::PinnedHostBuffer>(round_inputs_layout(fn).total);
-    // GitHub #558 (ADR 0087): a vision load's rope deltas, after the positions (positions_bytes).
-    if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
   } catch (const std::exception &e) {
     *error = std::string("Flash-Next's reservations: ") + e.what();
     return -1;
+  }
+  // GitHub #934 (ADR 0113): the solo read's loan -- the buffers carved at the prefill chunk at the
+  // base of the residency's solo block; a span wider than the chunk carves them at the solo width
+  // over the block's loan (program_prefill).
+  // An image encodes in the scratch at the chunk and the ring (the plan's item bound is the one at
+  // the chunk): the hand-back before an encode leaves the loan free, and nothing encodes there.
+  if (fn.narrow_tokens != 0) {
+    if (ignis_residency_solo_block(fn.residency, &fn.solo_base, &fn.solo_narrow_bytes, &fn.solo_wide_bytes) != 0) {
+      *error = std::string("a load at a narrower chunk than its solo width (solo_narrow_tokens) needs its residency's "
+                           "solo read's block: ") +
+               ignis_residency_last_error();
+      fn.solo_base = nullptr;
+      return -1;
+    }
+    if (carve_solo(model, fn, fn.narrow_tokens, model.stream, error) != 0) return -1;
   }
   // GitHub #557: the embedding pool, the 27B's pages at this model's width: in VRAM, or under the
   // host residency in mapped pinned host memory, which the host plan counted -- a host that will
@@ -1416,10 +1655,13 @@ int32_t finish_load(ignis_model &model, std::string *error) {
       }
     }
     try {
-      const auto rows = static_cast<std::size_t>(fn.rows());
-      fn.mtp_tokens = std::make_unique<ninfer::DeviceBuffer>(aligned(rows * sizeof(int32_t)));
-      fn.mtp_slots =
-          std::make_unique<ninfer::DeviceBuffer>(aligned(fn.mtp_slot_table.size() * sizeof(ignis_moe_slot)));
+      // GitHub #934: carved with the other buffers in the solo read's block (carve_solo).
+      if (fn.narrow_tokens == 0) {
+        const auto rows = static_cast<std::size_t>(fn.rows());
+        fn.mtp_tokens = std::make_unique<ninfer::DeviceBuffer>(aligned(rows * sizeof(int32_t)));
+        fn.mtp_slots =
+            std::make_unique<ninfer::DeviceBuffer>(aligned(fn.mtp_slot_table.size() * sizeof(ignis_moe_slot)));
+      }
     } catch (const std::exception &e) {
       *error = std::string("the MTP head's reservations: ") + e.what();
       return -1;
@@ -1503,8 +1745,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
     try {
       late_host.resize(num_tokens * row_bytes);
       if (fn.late_rows_pinned == nullptr) {
-        fn.late_rows_pinned =
-            std::make_unique<ninfer::PinnedHostBuffer>(static_cast<std::size_t>(fn.prefill_chunk_tokens) * row_bytes);
+        // GitHub #934: at the widest chunk the load runs, its solo width under the loan.
+        const uint32_t widest = std::max(fn.prefill_chunk_tokens, fn.solo_tokens);
+        fn.late_rows_pinned = std::make_unique<ninfer::PinnedHostBuffer>(static_cast<std::size_t>(widest) * row_bytes);
       }
     } catch (const std::exception &e) {
       return refuse(std::string("the deferred rows' blocks: ") + e.what());
@@ -1517,6 +1760,28 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   // the rounds that draft after it.
   if (fn.draft_vocab != nullptr && draft_vocab::note_prompt(*fn.draft_vocab, token_ids, num_tokens, stream) != 0) {
     return refuse(std::string("the draft vocabulary's context rows: ") + fn_last_error());
+  }
+  // GitHub #934 (ADR 0113): a span wider than the prefill chunk on a load with the solo read's loan
+  // runs at the solo width, its buffers carved over the solo block's loan, which the hand-back
+  // before the span gave back (refused while lent); they are carved back at the chunk when it ends,
+  // however it ends, at the addresses the captured rounds read.
+  struct NarrowAgain {
+    ignis_model *model;
+    FlashNextModel *fn;
+    cudaStream_t stream;
+    ~NarrowAgain() {
+      if (fn == nullptr) return;
+      std::string why;
+      // Fits by construction (the load carved it); a failure is the stream's and fails the next call.
+      (void)carve_solo(*model, *fn, fn->narrow_tokens, stream, &why);
+    }
+  } narrow_again{model, nullptr, stream};
+  if (fn.solo_tokens != 0 && num_tokens > fn.narrow_tokens) {
+    if (ignis_residency_take_solo(fn.residency, stream) != 0) {
+      return refuse(std::string("the solo read's loan: ") + ignis_residency_last_error());
+    }
+    narrow_again.fn = &fn;
+    if (std::string why; carve_solo(*model, fn, fn.solo_tokens, stream, &why) != 0) return refuse(why);
   }
 
   uint64_t offset = 0;
@@ -1553,6 +1818,12 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
       // head's entries (below) keep BF16.
       batch.fp8_activations = fn.prompt_fp8;
+      // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
+      // `0`; the MTP head's entries (below) append their keys and score nothing.
+      batch.indexer_mma = fn.prompt_indexer_mma;
+      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place.
+      batch.gdn_prefill_ours = model->gdn_prefill_ours;
+      batch.prompt_slot = seq->slot;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are

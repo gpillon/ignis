@@ -69,6 +69,25 @@ uint32_t max_decode_lanes();
 // Throws std::invalid_argument, naming the variable, on any other value.
 bool fixed_slots_switch();
 
+// GitHub #931: the measurement switch IGNIS_FN_INDEXER_MMA, read at each load
+// (process_environment.h): unset or `1`, a load's prompt chunks score the QSA
+// indexer's blocks on the tensor cores (Batch::indexer_mma); `0`, on the CUDA
+// cores as before, the comparison a measurement of the route needs. Throws
+// std::invalid_argument, naming the variable, on any other value.
+bool indexer_mma_switch();
+
+// GitHub #939: how a load's NVFP4 routed experts run prompt rows, read at each load from two
+// switches (process_environment.h). IGNIS_NVFP4_PROMPT_SCALES: unset or `static`, the layer's
+// static activation scales; `token`, each row's own (ignis_moe.h). IGNIS_NVFP4_PROMPT_KERNEL, a
+// measurement switch: unset or `mma`, the tensor-core kernel; `reference`, #847's reference
+// kernels, the oracle served. Each throws std::invalid_argument, naming the variable, on any other
+// value.
+struct Nvfp4Prompt {
+  bool static_scales = true;
+  bool reference = false;
+};
+Nvfp4Prompt nvfp4_prompt_switches();
+
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
 struct Sizes {
@@ -96,11 +115,16 @@ struct FlashNextModel {
   // head's (ignis_moe.h's IGNIS_MOE_FORMAT_*), by their records' expert format (fn_moe_experts).
   uint32_t expert_format = IGNIS_MOE_FORMAT_TRELLIS;
   uint32_t mtp_expert_format = IGNIS_MOE_FORMAT_TRELLIS;
+  // GitHub #940: the routed experts' prefill route (ignis_moe.h's IGNIS_MOE_PREFILL_*), chosen at
+  // bind (moe_prefill_route in program.cu): the MoE workspace of every call but the MTP head's.
+  uint32_t moe_prefill_route = IGNIS_MOE_PREFILL_F16;
   // GitHub #847: each layer's static activation scales, the NVFP4 routed experts' prompt rows
   // quantized by them (fn_moe_experts); one per layer, or none: an NVFP4 load without them is
   // refused at bind (fn_expert_format_refusal). Copied at bind from the load options'
   // nvfp4_activation_scales, as the checkpoint stores them.
   std::vector<ignis_moe_nvfp4_scales> nvfp4_scales;
+  // GitHub #939: an NVFP4 load's prompt rows, the switches read at bind (nvfp4_prompt_switches).
+  Nvfp4Prompt nvfp4_prompt;
   // GitHub #856: set by finish_load when the residency's slot tables are fixed
   // (ignis_residency_slots_fixed) and IGNIS_FN_FIXED_SLOTS does not turn it off: every call's
   // MoE then reads them with the router's own selection and runs no residency step.
@@ -139,7 +163,23 @@ struct FlashNextModel {
   // GitHub #880: a Qwen4-35B-A3B load's prompt chunks take FP8 activations in their dense FP8
   // matrices (ignis_model.h's prefill_dense_activations; Batch::fp8_activations).
   bool prompt_fp8 = false;
+  // GitHub #941: the shared expert's prompt products take them too (fn_shared_expert_fp8), unless
+  // IGNIS_PREFILL_SHARED_FP8=0 holds them at BF16, the route of #880.
+  bool shared_fp8 = false;
+  // GitHub #931: a load's prompt chunks score the indexer's blocks on the tensor cores, set by
+  // finish_load from IGNIS_FN_INDEXER_MMA (Batch::indexer_mma).
+  bool prompt_indexer_mma = true;
   Sizes sizes;
+  // GitHub #934 (ADR 0113): the solo read's loan. On a load whose residency names the solo read's
+  // block, the widths its buffers are carved at -- the prefill chunk (`narrow_tokens`), and the
+  // solo width (`solo_tokens`, the load's prefill_chunk_tokens) while a wider span runs -- and the
+  // block (ignis_residency_solo_block); all 0 on any other load, whose buffers are its own.
+  // `prefill_chunk_tokens` is then the width they are carved at now (carve_solo).
+  uint32_t narrow_tokens = 0;
+  uint32_t solo_tokens = 0;
+  void *solo_base = nullptr;
+  uint64_t solo_narrow_bytes = 0;
+  uint64_t solo_wide_bytes = 0;
 
   // The rows every activation buffer holds: a chunk's, or a round's widest call.
   int32_t rows() const;
@@ -180,6 +220,9 @@ struct FlashNextModel {
   std::unique_ptr<ninfer::DeviceBuffer> lookahead_logits;
   std::unique_ptr<ninfer::DeviceBuffer> shared_h;
   std::unique_ptr<ninfer::DeviceBuffer> shared_out;
+  // GitHub #941: the shared expert's FP8 activations' workspace (shared_fp8_bytes); null unless
+  // shared_fp8.
+  std::unique_ptr<ninfer::DeviceBuffer> shared_fp8_workspace;
   // GitHub #557: a vision load's embedding pool -- its bytes and whether it is in mapped host
   // memory (the vision residency), allocated by finish_load as the handle's `vision_pool`
   // (model_internal.h, the 27B's) -- and a round's rope deltas (I32 [decode_lanes], staged with
@@ -247,6 +290,20 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
 ignis_model_reservations reservations(const FlashNextModel &fn);
 // What a loaded model holds, read off its buffers (ignis_model_stats).
 ignis_model_reservations reserved(const ignis_model &model);
+
+// GitHub #934 (ADR 0113): the buffers that follow the chunk's width, as carve_solo carves them in
+// the residency's solo read's block, in its order.
+std::vector<std::unique_ptr<ninfer::DeviceBuffer> *> solo_buffers(FlashNextModel &fn);
+
+// GitHub #934 (ADR 0113): the activations, the MoE block and the call scratch carved over the
+// residency's solo read's block at `width` -- the load's prefill chunk (`narrow_tokens`), or its
+// solo width while a wider span runs -- each where a load at that width allocates it, and
+// `prefill_chunk_tokens` set to it. The lanes' slots and positions and the MTP head's slot table
+// come first, the same bytes at every width, so their addresses and contents stay; the narrow
+// carve's other addresses are the load's too, which captured rounds read. The MoE workspace and its
+// accumulator are made ready on `stream`: a carve at the other width wrote over them. 0, or -1 and
+// *error when the buffers pass the block's bytes for that width.
+int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error);
 
 // Allocates every reservation and prepares the device (the MoE ops, the FP8
 // linear). `model` carries the bound FlashNextModel. 0, or -1 and *error.

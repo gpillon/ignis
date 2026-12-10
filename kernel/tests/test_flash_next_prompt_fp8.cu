@@ -27,6 +27,16 @@
 //               staged first; flagged or not, its call is that matrix's; one with no stage (the
 //               head's) does not take them.
 //
+//   shared      GitHub #941 (spec #937): the shared expert's prompt products on FP8 activations
+//               (fn_shared_expert_fp8) at its real shapes (gate and up [512][2048], down [2048][512]) at
+//               9, 128, 700 and 2,048 rows: h (BF16) against the fp64 SwiGLU of the FP8 activations'
+//               products within the GEMM's bound and BF16's rounding, and the fp32 output against the
+//               fp64 down product of that same h, itself quantized per token, within the GEMM's bound;
+//               outputs poisoned first; a row's bytes the same in calls of 9 to 1,272 rows; the route's
+//               selection (the load option's codes by compute capability; the shared expert past the
+//               GEMV's rows only, off under its switch). With IGNIS_SHARED_FP8_TIMING=1 beside it, the
+//               route's time against the BF16 shared expert's at 16, 512, 2,048 and 8,192 rows.
+//
 // sm_120a only (the W8A8 GEMM's image). GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing
 // device fails.
 
@@ -35,6 +45,7 @@
 #include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_image_gemm.h"
+#include "ignis_moe.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -45,6 +56,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -419,6 +431,267 @@ void six_bit_case(ninfer::DeviceArena &scratch) {
   }
 }
 
+// The bounded fp64 dot product of one weight row against dequantized activations `a`, k32 step by
+// step as the GEMM's mechanics bound has it (product_case): the sum and its error bound.
+void bounded_dot(const uint8_t *wr, const std::vector<double> &a, int32_t cols, double &sum, double &bound) {
+  const double per_step = 0x1p-25 * 35.0;
+  sum = 0.0;
+  bound = 0.0;
+  for (int32_t k0 = 0; k0 < cols; k0 += 32) {
+    double step = 0.0, mag = 0.0;
+    for (int32_t c = k0; c < k0 + 32; ++c) {
+      const double w = e4m3_value(wr[c]);
+      step += a[c] * w;
+      mag += std::fabs(a[c] * w);
+    }
+    bound += per_step * (std::fabs(sum) + bound + mag);
+    sum += step;
+  }
+}
+
+constexpr int32_t kSharedHidden = 2048, kSharedInter = 512;
+
+struct SharedFixture {
+  std::vector<uint8_t> gate_codes, up_codes, down_codes;
+  std::vector<double> gate_scale, up_scale, down_scale;
+  Device gate, up, down;
+  explicit SharedFixture(const std::vector<uint8_t> &g, const std::vector<uint8_t> &u, const std::vector<uint8_t> &d)
+      : gate(g.size()), up(u.size()), down(d.size()) {
+    upload(gate, g);
+    upload(up, u);
+    upload(down, d);
+  }
+};
+
+std::unique_ptr<SharedFixture> make_shared_fixture() {
+  std::vector<uint8_t> gc, uc, dc;
+  std::vector<double> gs, us, ds;
+  const auto g = fp8_payload(kSharedInter, kSharedHidden, 0x941A, gc, gs);
+  const auto u = fp8_payload(kSharedInter, kSharedHidden, 0x941B, uc, us);
+  const auto d = fp8_payload(kSharedHidden, kSharedInter, 0x941C, dc, ds);
+  auto f = std::make_unique<SharedFixture>(g, u, d);
+  f->gate_codes = gc, f->up_codes = uc, f->down_codes = dc;
+  f->gate_scale = gs, f->up_scale = us, f->down_scale = ds;
+  return f;
+}
+
+double silu64(double v) { return v / (1.0 + std::exp(-v)); }
+
+// The shared expert's FP8 route at `tokens` rows against fp64.
+void shared_case(const SharedFixture &f, int32_t tokens) {
+  const std::string label = "shared expert x " + std::to_string(tokens) + " rows";
+  const auto x = activations(tokens, kSharedHidden, 0x9410U + static_cast<uint32_t>(tokens));
+  Device dx(x.size() * 2), dh(static_cast<std::size_t>(tokens) * kSharedInter * 2),
+      ds(static_cast<std::size_t>(tokens) * kSharedHidden * 4),
+      ws(fn::shared_fp8_bytes(tokens, kSharedHidden, kSharedInter));
+  upload(dx, x);
+  cuda_ok(cudaMemset(dh.p, 0xFF, static_cast<std::size_t>(tokens) * kSharedInter * 2), "poison");
+  cuda_ok(cudaMemset(ds.p, 0xFF, static_cast<std::size_t>(tokens) * kSharedHidden * 4), "poison");
+  check(fn::fn_shared_expert_fp8(f.gate.p, f.up.p, f.down.p, kSharedHidden, kSharedInter, dx.p, tokens, ws.p, dh.p,
+                                 static_cast<float *>(ds.p), nullptr) == 0,
+        label + ": runs: " + fn::fn_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const auto h_bytes = bytes_of(dh, static_cast<std::size_t>(tokens) * kSharedInter * 2);
+  const auto s_bytes = bytes_of(ds, static_cast<std::size_t>(tokens) * kSharedHidden * 4);
+  int h_bad = 0, s_bad = 0;
+  double h_worst = 0.0, s_worst = 0.0;
+  std::vector<double> a, a_h;
+  for (int32_t t : sample_tokens(tokens)) {
+    quantize_row(&x[static_cast<std::size_t>(t) * kSharedHidden], kSharedHidden, a);
+    std::vector<uint16_t> h_row(kSharedInter);
+    std::memcpy(h_row.data(), &h_bytes[static_cast<std::size_t>(t) * kSharedInter * 2], kSharedInter * 2);
+    for (int32_t r = 0; r < kSharedInter; ++r) {
+      double gs, ge, us, ue;
+      bounded_dot(&f.gate_codes[static_cast<std::size_t>(r) * kSharedHidden], a, kSharedHidden, gs, ge);
+      bounded_dot(&f.up_codes[static_cast<std::size_t>(r) * kSharedHidden], a, kSharedHidden, us, ue);
+      const double g = gs * f.gate_scale[r], u = us * f.up_scale[r];
+      const double g_tol = ge * f.gate_scale[r] + std::fabs(g) * 0x1p-23, u_tol = ue * f.up_scale[r] + std::fabs(u) * 0x1p-23;
+      const double h64 = silu64(g) * u;
+      const double tol = std::fabs(h64) * 0x1p-8 + 1.1 * g_tol * std::fabs(u) + std::fabs(silu64(g)) * u_tol + 1e-30;
+      const double h = bf16_value(h_row[r]);
+      const double err = std::fabs(h - h64);
+      if (!(err <= tol)) ++h_bad;
+      h_worst = std::isnan(err) ? 1e300 : std::max(h_worst, err / tol);
+    }
+    // The down product of the h the device wrote, quantized as the route quantizes it.
+    quantize_row(h_row.data(), kSharedInter, a_h);
+    for (int32_t o = 0; o < kSharedHidden; ++o) {
+      double sum, bound;
+      bounded_dot(&f.down_codes[static_cast<std::size_t>(o) * kSharedInter], a_h, kSharedInter, sum, bound);
+      const double ref = sum * f.down_scale[o];
+      const double tol = bound * f.down_scale[o] + std::fabs(ref) * 0x1p-23 + 1e-30;
+      float v;
+      std::memcpy(&v, &s_bytes[(static_cast<std::size_t>(t) * kSharedHidden + o) * 4], 4);
+      const double err = std::fabs(static_cast<double>(v) - ref);
+      if (!(err <= tol)) ++s_bad;
+      s_worst = std::isnan(err) ? 1e300 : std::max(s_worst, err / tol);
+    }
+  }
+  std::printf("  %s: h worst %.3f of its bound, down worst %.3f of its bound\n", label.c_str(), h_worst, s_worst);
+  check(h_bad == 0, label + ": " + std::to_string(h_bad) + " h values outside the fp64 SwiGLU's bound");
+  check(s_bad == 0, label + ": " + std::to_string(s_bad) + " outputs outside the fp64 down product's bound");
+}
+
+// A row's bytes (h and the output) are the same in a call of any rows past the GEMV's.
+void shared_cut_case(const SharedFixture &f, int32_t tokens, const std::vector<int32_t> &cuts) {
+  const std::string label = "shared expert, " + std::to_string(tokens) + " rows cut " + std::to_string(cuts.size()) + " ways";
+  const auto x = activations(tokens, kSharedHidden, 0x9411U);
+  const std::size_t h_bytes = static_cast<std::size_t>(tokens) * kSharedInter * 2,
+                    s_bytes = static_cast<std::size_t>(tokens) * kSharedHidden * 4;
+  Device dx(x.size() * 2), dh(h_bytes), ds(s_bytes), dh_cut(h_bytes), ds_cut(s_bytes),
+      ws(fn::shared_fp8_bytes(tokens, kSharedHidden, kSharedInter));
+  upload(dx, x);
+  cuda_ok(cudaMemset(dh.p, 0xFF, h_bytes), "poison");
+  cuda_ok(cudaMemset(ds.p, 0xFF, s_bytes), "poison");
+  cuda_ok(cudaMemset(dh_cut.p, 0xEE, h_bytes), "poison");
+  cuda_ok(cudaMemset(ds_cut.p, 0xEE, s_bytes), "poison");
+  check(fn::fn_shared_expert_fp8(f.gate.p, f.up.p, f.down.p, kSharedHidden, kSharedInter, dx.p, tokens, ws.p, dh.p,
+                                 static_cast<float *>(ds.p), nullptr) == 0,
+        label + ": the one call runs: " + fn::fn_last_error());
+  int32_t first = 0;
+  for (int32_t n : cuts) {
+    const auto at = static_cast<std::size_t>(first);
+    check(fn::fn_shared_expert_fp8(f.gate.p, f.up.p, f.down.p, kSharedHidden, kSharedInter,
+                                   static_cast<const char *>(dx.p) + at * kSharedHidden * 2, n, ws.p,
+                                   static_cast<char *>(dh_cut.p) + at * kSharedInter * 2,
+                                   reinterpret_cast<float *>(static_cast<char *>(ds_cut.p) + at * kSharedHidden * 4),
+                                   nullptr) == 0,
+          label + ": the call of " + std::to_string(n) + " rows runs: " + fn::fn_last_error());
+    first += n;
+  }
+  check(first == tokens, label + ": the cuts cover the rows");
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  check(bytes_of(dh, h_bytes) == bytes_of(dh_cut, h_bytes), label + ": h's bytes are the one call's");
+  check(bytes_of(ds, s_bytes) == bytes_of(ds_cut, s_bytes), label + ": the output's bytes are the one call's");
+}
+
+// GitHub #941, the six-bit option: a chunk's shared expert stages the three matrices back to E4M3 codes
+// in one region (program.cu's shared_expert_f6: each payload at a multiple of 256 bytes) and runs the
+// FP8 route on them; against the FP8 route on the three matrices' rounded codes staged one by one,
+// the same bytes.
+void shared_six_bit_case() {
+  const int32_t tokens = 700;
+  std::vector<uint8_t> gc, uc, dc;
+  std::vector<double> gs, us, ds;
+  const auto g = fp8_payload(kSharedInter, kSharedHidden, 0x9461U, gc, gs);
+  const auto u = fp8_payload(kSharedInter, kSharedHidden, 0x9462U, uc, us);
+  const auto d = fp8_payload(kSharedHidden, kSharedInter, 0x9463U, dc, ds);
+  Device fg(g.size()), fu(u.size()), fd(d.size());
+  upload(fg, g);
+  upload(fu, u);
+  upload(fd, d);
+  uint64_t unheld = 0;
+  check(ignis_f6_rewrite(fg.p, kSharedInter, kSharedHidden, &unheld) == 0 && unheld == 0 &&
+            ignis_f6_rewrite(fu.p, kSharedInter, kSharedHidden, &unheld) == 0 && unheld == 0 &&
+            ignis_f6_rewrite(fd.p, kSharedHidden, kSharedInter, &unheld) == 0 && unheld == 0,
+        std::string("six-bit shared expert: the matrices take the form: ") + ignis_f6_linear_last_error());
+  const std::size_t gate_bytes = (ignis_fp8_payload_bytes(kSharedInter, kSharedHidden) + 255) / 256 * 256;
+  const std::size_t down_bytes = (ignis_fp8_payload_bytes(kSharedHidden, kSharedInter) + 255) / 256 * 256;
+  Device stage(2 * gate_bytes + down_bytes), rg(gate_bytes), ru(gate_bytes), rd(down_bytes);
+  auto *base = static_cast<uint8_t *>(stage.p);
+  check(ignis_f6_to_fp8(fg.p, kSharedInter, kSharedHidden, base, nullptr) == 0 &&
+            ignis_f6_to_fp8(fu.p, kSharedInter, kSharedHidden, base + gate_bytes, nullptr) == 0 &&
+            ignis_f6_to_fp8(fd.p, kSharedHidden, kSharedInter, base + 2 * gate_bytes, nullptr) == 0 &&
+            ignis_f6_to_fp8(fg.p, kSharedInter, kSharedHidden, rg.p, nullptr) == 0 &&
+            ignis_f6_to_fp8(fu.p, kSharedInter, kSharedHidden, ru.p, nullptr) == 0 &&
+            ignis_f6_to_fp8(fd.p, kSharedHidden, kSharedInter, rd.p, nullptr) == 0,
+        std::string("six-bit shared expert: the staging: ") + ignis_f6_linear_last_error());
+  const auto x = activations(tokens, kSharedHidden, 0x9464U);
+  const std::size_t s_bytes = static_cast<std::size_t>(tokens) * kSharedHidden * 4,
+                    h_bytes = static_cast<std::size_t>(tokens) * kSharedInter * 2;
+  Device dx(x.size() * 2), dh(h_bytes), ds_staged(s_bytes), dh2(h_bytes), ds_rounded(s_bytes),
+      ws(fn::shared_fp8_bytes(tokens, kSharedHidden, kSharedInter));
+  upload(dx, x);
+  check(fn::fn_shared_expert_fp8(base, base + gate_bytes, base + 2 * gate_bytes, kSharedHidden, kSharedInter, dx.p, tokens,
+                                 ws.p, dh.p, static_cast<float *>(ds_staged.p), nullptr) == 0,
+        std::string("six-bit shared expert: the staged codes run: ") + fn::fn_last_error());
+  check(fn::fn_shared_expert_fp8(rg.p, ru.p, rd.p, kSharedHidden, kSharedInter, dx.p, tokens, ws.p, dh2.p,
+                                 static_cast<float *>(ds_rounded.p), nullptr) == 0,
+        std::string("six-bit shared expert: the rounded codes run: ") + fn::fn_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  check(bytes_of(dh, h_bytes) == bytes_of(dh2, h_bytes) && bytes_of(ds_staged, s_bytes) == bytes_of(ds_rounded, s_bytes),
+        "six-bit shared expert: the staged region's bytes are the rounded matrices'");
+}
+
+// The route's selection: the load option's codes by compute capability, and the shared expert's calls.
+void shared_selection_case() {
+  using E = int;
+  const struct {
+    uint32_t code;
+    E major;
+    bool fp8;
+  } routes[] = {{IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, 12, false}, {IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, 12, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, 8, true},    {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 12, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 9, false},  {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 8, false},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, 12, false}, {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, 8, false}};
+  for (const auto &r : routes) {
+    check(fn::prompt_route_is_fp8(r.code, r.major) == r.fp8,
+          "route code " + std::to_string(r.code) + " on compute capability " + std::to_string(r.major) + (r.fp8 ? " runs FP8" : " keeps BF16"));
+  }
+  check(fn::shared_expert_takes_fp8(true, true, 2048) && fn::shared_expert_takes_fp8(true, true, 9),
+        "the shared expert takes FP8 activations past the GEMV's rows");
+  check(!fn::shared_expert_takes_fp8(true, true, IGNIS_FP8_GEMV_MAX_TOKENS) && !fn::shared_expert_takes_fp8(true, true, 1),
+        "the shared expert keeps BF16 activations on the GEMV's 8 rows or fewer");
+  check(!fn::shared_expert_takes_fp8(false, true, 2048), "a call that is not a prompt chunk's keeps BF16");
+  check(!fn::shared_expert_takes_fp8(true, false, 2048), "the measurement switch holds the shared expert at BF16");
+}
+
+// IGNIS_SHARED_FP8_TIMING=1: the FP8 route against the BF16 shared expert, per call (one layer's).
+void shared_timing(const SharedFixture &f) {
+  const ignis_moe_geometry moe = IGNIS_MOE_QWEN4_35B_A3B;
+  cudaEvent_t t0, t1;
+  cuda_ok(cudaEventCreate(&t0), "event");
+  cuda_ok(cudaEventCreate(&t1), "event");
+  std::printf("shared expert, one layer's call (ms): rows, BF16, FP8 route\n");
+  for (int32_t tokens : {16, 512, 2048, 8192}) {
+    const auto x = activations(tokens, kSharedHidden, 0x9412U);
+    Device dx(x.size() * 2), dh(static_cast<std::size_t>(tokens) * kSharedInter * 2),
+        ds(static_cast<std::size_t>(tokens) * kSharedHidden * 4), ws(fn::shared_fp8_bytes(tokens, kSharedHidden, kSharedInter));
+    upload(dx, x);
+    // Each arm's 20 calls captured into one graph, so the host's launch cost (which a chunk's call
+    // hides behind the GPU's work) is not what is timed.
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    const auto bf16 = [&] {
+      return ignis_moe_shared_expert(&moe, f.gate.p, f.up.p, f.down.p, dx.p, static_cast<uint32_t>(tokens), dh.p,
+                                     static_cast<float *>(ds.p), stream);
+    };
+    const auto fp8 = [&] {
+      return fn::fn_shared_expert_fp8(f.gate.p, f.up.p, f.down.p, kSharedHidden, kSharedInter, dx.p, tokens, ws.p, dh.p,
+                                      static_cast<float *>(ds.p), stream);
+    };
+    double ms[2] = {0, 0};
+    constexpr int kCalls = 20, kLaunches = 10;
+    for (int arm = 0; arm < 2; ++arm) {
+      const auto run = [&] { return arm == 0 ? bf16() : fp8(); };
+      cudaGraph_t graph = nullptr;
+      cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+      int rc = 0;
+      for (int i = 0; i < kCalls; ++i) rc |= run();
+      cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+      check(rc == 0, "timing: the arm captures");
+      cudaGraphExec_t exec = nullptr;
+      cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+      for (int i = 0; i < 3; ++i) cuda_ok(cudaGraphLaunch(exec, stream), "warm-up");
+      cuda_ok(cudaStreamSynchronize(stream), "sync");
+      cuda_ok(cudaEventRecord(t0, stream), "event");
+      for (int i = 0; i < kLaunches; ++i) cuda_ok(cudaGraphLaunch(exec, stream), "launch");
+      cuda_ok(cudaEventRecord(t1, stream), "event");
+      cuda_ok(cudaEventSynchronize(t1), "sync");
+      float elapsed = 0;
+      cuda_ok(cudaEventElapsedTime(&elapsed, t0, t1), "elapsed");
+      ms[arm] = elapsed / (kCalls * kLaunches);
+      cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+    }
+    cudaStreamDestroy(stream);
+    std::printf("  TIMING %5d  %.4f  %.4f  (x40 layers: %.3f  %.3f)\n", tokens, ms[0], ms[1], ms[0] * 40, ms[1] * 40);
+  }
+  cudaEventDestroy(t0);
+  cudaEventDestroy(t1);
+}
+
 }  // namespace
 
 int main() {
@@ -489,6 +762,17 @@ int main() {
 
   capture_case(scratch);
   six_bit_case(scratch);
+
+  std::printf("The shared expert on FP8 activations (GitHub #941)\n");
+  shared_selection_case();
+  const auto shared_fixture = make_shared_fixture();
+  const SharedFixture &shared = *shared_fixture;
+  for (int32_t tokens : {9, 128, 700, 2048}) shared_case(shared, tokens);
+  shared_cut_case(shared, 2048, {9, 127, 129, 511, 1272});
+  shared_six_bit_case();
+  if (const char *timing = std::getenv("IGNIS_SHARED_FP8_TIMING"); timing != nullptr && timing[0] == '1') {
+    shared_timing(shared);
+  }
 
   if (g_failed != 0) {
     std::fprintf(stderr, "flash-next prompt FP8 test: %d check(s) failed\n", g_failed);

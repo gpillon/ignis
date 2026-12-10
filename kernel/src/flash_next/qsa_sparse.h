@@ -160,9 +160,15 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 // with a dense selection, every key up to the row's own. The Staged walk, one split a row at any
 // width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
 // GEMV's projections, other K/V bits); the output gate is gate()'s. A dense selection takes the Dense
-// form (PromptForm), a listed one the PerRow form.
+// form (PromptForm), a listed one the PerRow form, or the Pairs form while prompt_pairs() is on.
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
+// GitHub #932: whether a listed prompt call takes the Pairs form, by the switch IGNIS_FN_PROMPT_PAIRS,
+// read at each call: `1`, the Pairs form; unset (or empty) or `0`, the PerRow form, whose bits the call
+// had before. Off by default: with the gathers through L1 the Pairs form's gain at a real prompt's
+// overlap (~60% of a pair's blocks shared) is ~4% of the attention at 2,048 and 4,096 rows and none at
+// 8,192, and it moves bits. Throws std::invalid_argument, naming the variable, on any other value.
+bool prompt_pairs();
 // attend_prompt's two forms on a dense selection, the same bits on any call (GitHub #891's follow-up: a
 // prompt of up to 2,048 tokens shares its K/V tiles between rows again, as on S2's dense kernel, its
 // reads #891's):
@@ -177,8 +183,16 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           the first row (the window's for it, the far rows' for the second) -- the warp runs those 8
 //           keys' scores, or their 16 keys' P V step, once on each row's copies and keeps each row's
 //           half.
-// The PerRow form serves any selection, the Dense form a dense one.
-enum class PromptForm : int32_t { PerRow = 0, Dense = 1 };
+//   Pairs   GitHub #932, a listed selection: a CTA of the Staged walk a KV head's pair of positions
+//           (2k, 2k + 1), whose two rows' 8 query heads fill the MMA's 16 rows, walking the union of their
+//           lists, so a key both rows list is gathered once for both. A key one row lists only, and a
+//           key the rows read from different copies (the Dense form's two), is scored -inf for the other
+//           row. Each row's softmax steps over the union's 32-key tiles, not its list's: the same
+//           attention, other bits than the PerRow form's, but a row whose pair's other row is outside
+//           the call walks its own list's tiles and has the PerRow form's bits. A pair's bits depend on
+//           its other row's list, so a call cut at an odd position moves the bits of the pair it cuts.
+// The PerRow form serves any selection, the Dense form a dense one, the Pairs form a listed one.
+enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2 };
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
                           const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
                           cudaStream_t stream);

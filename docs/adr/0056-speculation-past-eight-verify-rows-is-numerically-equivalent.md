@@ -12,8 +12,9 @@ Qwen4-35B-A3B a round past 8 rows runs in launches of 8 rows (`kVerifyLaunchRows
 speculation off's, bit for bit, at any budget.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a
-divergence passing only within one BF16 ulp on the prefill route, or on NVFP4 experts, which that route reads with
-4-bit activations, on speculation off's one-token rounds: `near_tie_route`), refuses wide rounds where 8 rows show no
+divergence passing only within one BF16 ulp on the prefill route, or, where that route reads the routed experts with
+fewer bits than a round -- NVFP4 experts' 4-bit activations, trellis experts' 8-bit integer route (GitHub #940) -- on
+speculation off's one-token rounds: `near_tie_route`), refuses wide rounds where 8 rows show no
 divergence on the same prompts. But a flip at a near tie is permanent in a free-running text, so that rule measures where the
 first near tie falls as much as how far the routes drift. Teacher-forced, the same tokens through both routes, the
 default's own 8-row round already moves its logits from spec-off's one-token rounds, and the wide routes are the same

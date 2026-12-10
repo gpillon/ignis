@@ -117,10 +117,15 @@ impl fmt::Display for PrefillLinear {
     }
 }
 
-/// `model.prefill_dense_activations` (GitHub #880, spec #866): the
-/// activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices.
-/// The decode and verify rounds, the MTP head and the shared expert keep BF16
+/// `model.prefill_dense_activations` (GitHub #880, spec #866) with
+/// `model.prefill_dense_format` (GitHub #941, spec #937): the activations
+/// Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices, and the
+/// shared expert's. The decode and verify rounds and the MTP head keep BF16
 /// either way.
+///
+/// The config field `prefill_dense_activations` is the on/off switch, and
+/// names [`Self::Bf16`] or [`Self::Fp8`] ("8-bit on"); the load reads the
+/// route its pair with the format field makes ([`Self::in_format`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrefillDenseActivations {
     /// BF16 activations on the FP8 weights' tensor-core route: every load's
@@ -128,20 +133,75 @@ pub enum PrefillDenseActivations {
     #[default]
     Bf16,
     /// Each call's activations quantized per token to E4M3, then the W8A8
-    /// GEMM, on the matrices where that runs faster. Moves bits.
+    /// GEMM, on the matrices where that runs faster and on the shared
+    /// expert. Moves bits. Named, so the load refuses it on a card with no
+    /// image of the GEMM (compute capability 12.0 alone).
     Fp8,
+    /// The 8-bit route by the card's capability: FP8 on compute capability
+    /// 12, and below it BF16 until the INT8 route exists (spec #937's
+    /// #942). Never refused on a card.
+    Auto,
+    /// The INT8 route (spec #937's #942): BF16 until it exists.
+    Int8,
+}
+
+/// `model.prefill_dense_format` (GitHub #941, spec #937): the format of the
+/// 8-bit dense prompt products, once `model.prefill_dense_activations` turns
+/// 8-bit activations on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefillDenseFormat {
+    /// By the card's capability: FP8 on compute capability 12, INT8 below
+    /// it (the RTX 30 and RTX 40 cards, where INT8 runs at full rate).
+    #[default]
+    Auto,
+    /// FP8 by FP8: the file's FP8 weights as they are. Refused by the load
+    /// on a card below compute capability 12.
+    Fp8,
+    /// INT8 by INT8, the weights converted once at load.
+    Int8,
+}
+
+impl PrefillDenseFormat {
+    /// The spellings `parse` accepts, canonical first.
+    pub const NAMES: [&'static str; 3] = ["auto", "fp8", "int8"];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fp8 => "fp8",
+            Self::Int8 => "int8",
+        }
+    }
+
+    /// Case-insensitive.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "fp8" => Ok(Self::Fp8),
+            "int8" => Ok(Self::Int8),
+            other => Err(format!("unknown prefill dense format `{other}` (expected `auto`, `fp8` or `int8`)")),
+        }
+    }
+}
+
+impl fmt::Display for PrefillDenseFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl PrefillDenseActivations {
-    /// The spellings `parse` accepts, canonical first.
+    /// The spellings `parse` accepts, canonical first: the on/off switch's.
     pub const NAMES: [&'static str; 2] = ["bf16", "fp8"];
 
     /// `struct ignis_model_load_options::prefill_dense_activations`: 0 =
-    /// BF16, 1 = FP8.
+    /// BF16, 1 = FP8, 2 = by capability, 3 = INT8.
     pub const fn abi_code(self) -> u32 {
         match self {
             Self::Bf16 => 0,
             Self::Fp8 => 1,
+            Self::Auto => 2,
+            Self::Int8 => 3,
         }
     }
 
@@ -149,10 +209,23 @@ impl PrefillDenseActivations {
         match self {
             Self::Bf16 => "bf16",
             Self::Fp8 => "fp8",
+            Self::Auto => "auto",
+            Self::Int8 => "int8",
         }
     }
 
-    /// Case-insensitive.
+    /// The route the switch (`bf16` off, `fp8` on) and the format make: off
+    /// stays BF16 whatever the format; on takes the format's route.
+    pub const fn in_format(self, format: PrefillDenseFormat) -> Self {
+        match (self, format) {
+            (Self::Bf16, _) => Self::Bf16,
+            (_, PrefillDenseFormat::Auto) => Self::Auto,
+            (_, PrefillDenseFormat::Fp8) => Self::Fp8,
+            (_, PrefillDenseFormat::Int8) => Self::Int8,
+        }
+    }
+
+    /// Case-insensitive: the switch's two spellings.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "bf16" => Ok(Self::Bf16),
@@ -168,16 +241,19 @@ impl fmt::Display for PrefillDenseActivations {
     }
 }
 
-/// The 27B's gated delta net prefill route (GitHub #514), which no load option
-/// names: the leaf decides it once per load from the card's generation, or from
-/// the measurement switch `IGNIS_GDN_PREFILL`, and reports it
+/// The gated delta net prefill route (GitHub #514), which no load option
+/// names: the leaf decides it once per load from the card's generation and the
+/// model (GitHub #933: the 27B's and Qwen4-35B-A3B's ours where the generation
+/// runs it, Flash-Next's the vendored kernels), or from the measurement switch
+/// `IGNIS_GDN_PREFILL`, and reports it
 /// ([`crate::model_load::Model::gdn_prefill`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GdnPrefill {
     /// The vendored chunked kernels: what `IGNIS_GDN_PREFILL=vendored` names.
     Vendored,
     /// ignis's own kernels in full-rate forms: what every card runs unless the
-    /// switch names the other (on Blackwell since GitHub #536, by #514's rule).
+    /// switch names the other (on Blackwell since GitHub #536, by #514's rule),
+    /// Flash-Next's GDN layers only when the switch names them (GitHub #933).
     Ours,
 }
 
@@ -312,6 +388,27 @@ mod tests {
         assert_eq!(PrefillDenseActivations::parse(" FP8 "), Ok(PrefillDenseActivations::Fp8));
         assert_eq!(PrefillDenseActivations::parse("bf16"), Ok(PrefillDenseActivations::Bf16));
         assert!(PrefillDenseActivations::parse("int8").unwrap_err().contains("`bf16` or `fp8`"));
+    }
+
+    /// GitHub #941: the format field's names and default, the codes of the routes its pair with
+    /// the switch makes, and that off stays off whatever the format.
+    #[test]
+    fn the_dense_format_picks_the_route_the_switch_turns_on() {
+        use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};
+        assert_eq!(PrefillDenseFormat::default(), PrefillDenseFormat::Auto);
+        assert_eq!(PrefillDenseFormat::parse(" INT8 "), Ok(PrefillDenseFormat::Int8));
+        assert_eq!(PrefillDenseFormat::parse("fp8"), Ok(PrefillDenseFormat::Fp8));
+        assert!(PrefillDenseFormat::parse("bf16").unwrap_err().contains("`auto`, `fp8` or `int8`"));
+        assert_eq!(PrefillDenseFormat::NAMES, ["auto", "fp8", "int8"]);
+        for format in [PrefillDenseFormat::Auto, PrefillDenseFormat::Fp8, PrefillDenseFormat::Int8] {
+            assert_eq!(Bf16.in_format(format), Bf16, "off stays off: {format}");
+        }
+        assert_eq!(Fp8.in_format(PrefillDenseFormat::Auto), Auto);
+        assert_eq!(Fp8.in_format(PrefillDenseFormat::Fp8), Fp8);
+        assert_eq!(Fp8.in_format(PrefillDenseFormat::Int8), Int8);
+        assert_eq!([Bf16, Fp8, Auto, Int8].map(PrefillDenseActivations::abi_code), [0, 1, 2, 3]);
+        // The default pair is today's default: BF16 prompt activations.
+        assert_eq!(PrefillDenseActivations::default().in_format(PrefillDenseFormat::default()), Bf16);
     }
 
     /// The leaf's codes, and the switch's spellings.

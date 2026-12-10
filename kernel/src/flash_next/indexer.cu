@@ -13,7 +13,10 @@
 //   score          a CTA per (row tile, 64 blocks): the tile's block keys and queries in shared
 //                  memory, sum_h relu(q_h . k) in fp32 per (row, block). A decode call (one token
 //                  per lane) takes score_decode instead: each key staged in 16-byte loads behind
-//                  one page lookup, the grid capped and strided (GitHub #306, step 3).
+//                  one page lookup, the grid capped and strided (GitHub #306, step 3). A prompt
+//                  chunk (Batch::indexer_mma) takes score_mma (GitHub #931): the same sum on BF16
+//                  m16n8k16 tensor cores with fp32 accumulation, 64 rows a CTA over a span of
+//                  32-block key stages sized from the card's SM count.
 //   select         one CTA per row: an MSB-first radix select of the k-th largest score, then
 //                  the selected blocks in ascending order -- every score above the k-th, and
 //                  the lowest-index blocks among those equal to it -- and the row's tail tokens.
@@ -25,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 
 namespace ignis::flash_next::indexer {
 namespace {
@@ -328,6 +332,221 @@ __global__ void __launch_bounds__(kBlocksPerScoreCta)
   }
 }
 
+// GitHub #931: a prompt chunk's scores on the tensor cores. The products q_h . k over a call's
+// rows and their lane's complete blocks are one matrix product per head, [rows x 128] by [128 x
+// blocks], which this kernel runs on BF16 m16n8k16 MMAs with fp32 accumulation (a form sm_80,
+// sm_86, sm_89 and sm_120 all hold), k ascending in steps of 16; the epilogue is block_score's,
+// sum_h relu in head order times the scale. A CTA holds 64 rows' four queries in shared memory
+// (64 KiB) and walks a span of 32-block key stages, double-buffered with cp.async; eight warps,
+// four along the rows and two along the blocks, each multiply 16 rows by 16 blocks for the four
+// heads. Every (row, block) score is the same chain of instructions wherever its row and block sit
+// in a tile, a wave or a grid, so a prompt's scores do not depend on its cut or on the card's SM
+// count; they are not score_kernel's bits (another order of the sums). Shared-memory rows are 1 KiB
+// (queries) and 256 bytes (keys), so each 16-byte chunk is XOR-swizzled by the row's low three
+// bits: the eight rows one ldmatrix reads hit eight distinct bank groups. A key stage looks up a
+// page only for blocks below its row tile's last row's count, zero-filling the rest.
+constexpr int32_t kMmaRows = 64;
+constexpr int32_t kMmaBlocks = 32;
+constexpr int32_t kMmaWarps = 8;
+constexpr int32_t kMmaThreads = kMmaWarps * 32;
+constexpr int32_t kMmaHeads = 4;  // check_geometry's
+constexpr int32_t kRowChunks = kMmaHeads * kHeadDim / 8;  // 16-byte chunks of a row's queries
+constexpr int32_t kKeyChunks = kHeadDim / 8;              // of a block key
+constexpr int32_t kMmaQBytes = kMmaRows * kRowChunks * 16;
+constexpr int32_t kMmaStageBytes = kMmaBlocks * kKeyChunks * 16;
+constexpr int32_t kMmaSmemBytes = kMmaQBytes + 2 * kMmaStageBytes;
+static_assert(kMmaSmemBytes <= 99 * 1024, "the prompt score's shared memory, within sm_86, sm_89 and sm_120's 99 KiB");
+
+__device__ __forceinline__ uint32_t q_chunk(int row, int chunk) {
+  return static_cast<uint32_t>((row * kRowChunks + (chunk ^ (row & 7))) * 16);
+}
+__device__ __forceinline__ uint32_t key_chunk(int block, int chunk) {
+  return static_cast<uint32_t>((block * kKeyChunks + (chunk ^ (block & 7))) * 16);
+}
+
+__device__ __forceinline__ void cp_async16(uint32_t dst, const void *src, bool valid) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_one() { asm volatile("cp.async.wait_group 1;\n" ::); }
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+      "{%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Key stage `stage` of a row tile's walk (blocks stage * kMmaBlocks ..) into `dst`; blocks at or
+// past `blocks` are zero-filled and their pages never looked up.
+__device__ __forceinline__ void load_stage(const Paged &paged, int32_t slot, int32_t stage, int32_t blocks,
+                                           uint32_t dst) {
+  for (int i = static_cast<int>(threadIdx.x); i < kMmaBlocks * kKeyChunks; i += kMmaThreads) {
+    const int jj = i / kKeyChunks, chunk = i % kKeyChunks;
+    const int32_t b = stage * kMmaBlocks + jj;
+    const bool valid = b < blocks;
+    const __nv_bfloat16 *src = paged.block_keys;
+    if (valid) {
+      const int32_t page = paged.block_tables[static_cast<size_t>(slot) * paged.logical_pages + b / kBlocksPerPage];
+      src += (static_cast<size_t>(page) * kBlocksPerPage + b % kBlocksPerPage) * kHeadDim + chunk * 8;
+    }
+    cp_async16(dst + key_chunk(jj, chunk), src, valid);
+  }
+}
+
+__global__ void __launch_bounds__(kMmaThreads)
+    score_mma_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride,
+                     int32_t span) {
+  extern __shared__ __align__(128) uint8_t mma_smem[];
+  const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(mma_smem));
+  const uint32_t q_smem = base;
+  const uint32_t stage_smem = base + kMmaQBytes;  // two stages, kMmaStageBytes apart
+
+  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * kMmaRows;
+  const int32_t tile_rows = min(kMmaRows, r.rows - row0);
+  // Rows of a tile are one lane's consecutive tokens, so the last has the most blocks.
+  const int32_t tile_blocks = (row_position(r, row0 + tile_rows - 1) + 1) / kCompress;
+  const int32_t stages = (tile_blocks + kMmaBlocks - 1) / kMmaBlocks;
+  const int32_t first = static_cast<int32_t>(blockIdx.x) * span;
+  const int32_t end = min(first + span, stages);
+  if (first >= end) return;
+  const int32_t slot = r.slots[row_seq(r, row0)];
+
+  for (int i = static_cast<int>(threadIdx.x); i < kMmaRows * kRowChunks; i += kMmaThreads) {
+    const int rr = i / kRowChunks, chunk = i % kRowChunks;
+    const bool valid = rr < tile_rows;
+    cp_async16(q_smem + q_chunk(rr, chunk), q + (static_cast<size_t>(row0 + (valid ? rr : 0)) * kRowChunks + chunk) * 8,
+               valid);
+  }
+  load_stage(paged, slot, first, tile_blocks, stage_smem);
+  cp_async_commit();
+  if (first + 1 < end) load_stage(paged, slot, first + 1, tile_blocks, stage_smem + kMmaStageBytes);
+  cp_async_commit();
+
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int wm = warp % 4, wn = warp / 4;
+  // The two rows this lane's accumulators hold (fragment rows lane / 4 and lane / 4 + 8), and
+  // whether their score rows take a block pair in one 8-byte store (the row starts 8-byte aligned).
+  int32_t row_blocks[2];
+  float *out[2];
+  bool paired[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int32_t local = row0 + wm * 16 + lane / 4 + half * 8;
+    const bool here = local < row0 + tile_rows;
+    row_blocks[half] = here ? (row_position(r, local) + 1) / kCompress : 0;
+    out[half] = scores + static_cast<size_t>(here ? local : row0) * score_stride;
+    paired[half] = (reinterpret_cast<uintptr_t>(out[half]) & 7) == 0;
+  }
+
+  for (int32_t stage = first; stage < end; ++stage) {
+    const uint32_t keys = stage_smem + static_cast<uint32_t>((stage - first) & 1) * kMmaStageBytes;
+    cp_async_wait_one();
+    __syncthreads();
+    float acc[kMmaHeads][2][4];
+#pragma unroll
+    for (int h = 0; h < kMmaHeads; ++h)
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[h][nt][i] = 0.0F;
+    // Fragments double-buffered across the k steps: step ks + 1's are read from shared memory
+    // before step ks's MMAs issue (the asm statements keep their source order), so a read's latency
+    // hides behind the MMAs before it.
+    uint32_t a[2][kMmaHeads][4], b[2][4];  // b: two n8 tiles of k16, blocks wn * 16 + 0..7 and 8..15
+    const auto fragments = [&](int ks, int buf) {
+      ldmatrix_x4(b[buf], keys + key_chunk(wn * 16 + (lane >> 4) * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
+#pragma unroll
+      for (int h = 0; h < kMmaHeads; ++h) {
+        ldmatrix_x4(a[buf][h], q_smem + q_chunk(wm * 16 + (lane & 15), h * kKeyChunks + 2 * ks + (lane >> 4)));
+      }
+    };
+    fragments(0, 0);
+#pragma unroll
+    for (int ks = 0; ks < kHeadDim / 16; ++ks) {
+      if (ks + 1 < kHeadDim / 16) fragments(ks + 1, (ks + 1) & 1);
+#pragma unroll
+      for (int h = 0; h < kMmaHeads; ++h) {
+        mma_bf16(acc[h][0], a[ks & 1][h], b[ks & 1][0], b[ks & 1][1]);
+        mma_bf16(acc[h][1], a[ks & 1][h], b[ks & 1][2], b[ks & 1][3]);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int32_t b0 = stage * kMmaBlocks + wn * 16 + nt * 8 + (lane & 3) * 2;  // even
+        float score[2];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float heads[4];
+#pragma unroll
+          for (int h = 0; h < kMmaHeads; ++h) heads[h] = acc[h][nt][half * 2 + e];
+          score[e] = block_score(heads, scale);
+        }
+        if (paired[half] && b0 + 1 < row_blocks[half]) {
+          *reinterpret_cast<float2 *>(out[half] + b0) = make_float2(score[0], score[1]);
+        } else {
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            if (b0 + e < row_blocks[half]) out[half][b0 + e] = score[e];
+          }
+        }
+      }
+    }
+    __syncthreads();  // every warp is done with this stage's keys
+    if (stage + 2 < end) load_stage(paged, slot, stage + 2, tile_blocks, keys);
+    cp_async_commit();
+  }
+}
+
+// The prompt score's launch on the current device: its SM count and the CTAs one SM holds, read
+// (and the kernel's shared-memory attribute set) once per device.
+struct MmaPlan {
+  int32_t sms = 0;
+  int32_t ctas_per_sm = 0;
+};
+
+constexpr int kMaxDevices = 64;
+std::mutex g_mma_plan_mutex;
+MmaPlan g_mma_plans[kMaxDevices];
+
+Status mma_plan(MmaPlan *out) {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+    return "indexer: no current CUDA device for the prompt score";
+  }
+  std::lock_guard<std::mutex> lock(g_mma_plan_mutex);
+  MmaPlan &p = g_mma_plans[device];
+  if (p.ctas_per_sm == 0) {
+    int sms = 0, ctas = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0 ||
+        cudaFuncSetAttribute(score_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmemBytes) !=
+            cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, score_mma_kernel, kMmaThreads, kMmaSmemBytes) !=
+            cudaSuccess ||
+        ctas <= 0) {
+      return "indexer: the prompt score does not fit this card's multiprocessors";
+    }
+    p.sms = sms;
+    p.ctas_per_sm = ctas;
+  }
+  *out = p;
+  return nullptr;
+}
+
+// The prompt route takes a call whose rows stay in one lane: a prompt chunk's (any width), never a
+// decode call's rows across lanes.
+bool mma_route(const Batch &batch) { return batch.indexer_mma && (batch.tokens > 1 || batch.lanes == 1); }
+
 // A score's radix key: scores are >= 0, so their bits order like their values; -0 and NaN count
 // as 0.
 __device__ __forceinline__ uint32_t score_key(float s) { return s > 0.0F ? __float_as_uint(s) : 0U; }
@@ -542,7 +761,21 @@ Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t 
   const size_t q_bytes_per_row = (static_cast<size_t>(heads) * (kHeadDim / 2) + 1) * 4;
   const size_t key_bytes = static_cast<size_t>(kBlocksPerScoreCta) * kKeyPitchWords * 4;
   const unsigned bx = static_cast<unsigned>((max_blocks + kBlocksPerScoreCta - 1) / kBlocksPerScoreCta);
-  if (batch.tokens == 1 && fused(Fusion::Score)) {
+  if (mma_route(batch)) {
+    MmaPlan plan;
+    if (const Status st = mma_plan(&plan)) return st;
+    // The rows' blocks are bounded by their last row's: a lane's first position is at most
+    // max_visible - tokens, so that row sees at most max_visible - tokens + its index + 1 tokens.
+    const int32_t last = (row_begin + rows - 1) % batch.tokens;
+    const int32_t bound = std::min(max_blocks, std::max(batch.max_visible - batch.tokens + last + 1, 0) / kCompress);
+    const int32_t stages = std::max((bound + kMmaBlocks - 1) / kMmaBlocks, 1);
+    const int32_t row_tiles = (rows + kMmaRows - 1) / kMmaRows;
+    // One wave of CTAs on this card: each CTA walks `span` stages of its row tile.
+    const int64_t room = static_cast<int64_t>(plan.sms) * plan.ctas_per_sm;
+    const auto span = static_cast<int32_t>((static_cast<int64_t>(stages) * row_tiles + room - 1) / room);
+    const dim3 grid(static_cast<unsigned>((stages + span - 1) / span), static_cast<unsigned>(row_tiles));
+    score_mma_kernel<<<grid, kMmaThreads, kMmaSmemBytes, stream>>>(r, paged, q, scale, scores, score_stride, span);
+  } else if (batch.tokens == 1 && fused(Fusion::Score)) {
     const unsigned grid = std::min(bx, static_cast<unsigned>(kDecodeScoreCtas));
     score_decode_kernel<<<dim3(grid, rows), kBlocksPerScoreCta, key_bytes + q_bytes_per_row, stream>>>(
         r, paged, q, heads, scale, scores, score_stride);

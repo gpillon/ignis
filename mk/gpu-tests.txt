@@ -311,7 +311,7 @@ needs host-ram 33.2G crates/server/tests/flash_next_vision_mtp_gpu.rs crates/ser
 needs host-ram 33.2G crates/server/tests/kv_disk_contention_gpu.rs crates/server/tests/kv_disk_gpu.rs
 needs host-ram 33.2G crates/server/tests/live_move_contention_gpu.rs crates/server/tests/live_moves_gpu.rs
 needs host-ram 33.2G crates/server/tests/model_switch_gpu.rs crates/server/tests/model_switch_vision_gpu.rs
-needs host-ram 16.9G crates/server/tests/qwen4_offloaded_tokens_gpu.rs
+needs host-ram 16.9G crates/server/tests/qwen4_offloaded_tokens_gpu.rs crates/server/tests/qwen4_solo_loan_gpu.rs
 # The same load with vision on under `host` (#858) adds the tower and the embedding pool, 614 MB.
 needs host-ram 11.9G crates/server/tests/qwen4_staging_ring_image_gpu.rs
 # The 16 and 12 GB profiles' loads (#863) are offloaded with vision on under `host` too.
@@ -508,6 +508,7 @@ quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
 full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
 quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
 quick crates/server/tests/qwen4_offloaded_tokens_gpu.rs qwen4 residency load
+quick crates/server/tests/qwen4_solo_loan_gpu.rs qwen4 residency fn load
 quick crates/server/tests/qwen4_staging_ring_image_gpu.rs qwen4 residency vision load
 full crates/server/tests/route_policy_comparison_gpu.rs prefill layers bench
 quick crates/server/tests/solo_width_gpu.rs load prefill

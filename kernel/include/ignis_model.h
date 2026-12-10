@@ -349,19 +349,29 @@ enum ignis_prefill_dense_activations {
   /* FP8: each call's activations quantized per token to E4M3, then the W8A8 GEMM on the
    * block-scaled FP8 tensor cores (ignis_image_gemm.h), on the matrices where that runs faster
    * (kernel/src/flash_next/flash_next_internal.h `takes_fp8_activations`); moves bits. Qwen4-35B-A3B's
-   * program alone, on a card of compute capability 12.0, which holds the GEMM. */
+   * program alone, on a card of compute capability 12.0, which holds the GEMM. GitHub #941: the
+ * shared expert's gate/up and down products take FP8 activations on the same calls (the
+ * measurement switch IGNIS_PREFILL_SHARED_FP8=0 holds them at BF16, the route of #880). */
   IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8 = 1,
+  /* GitHub #941 (spec #937): the 8-bit route by the card's capability: FP8 on compute capability
+   * 12, and below it BF16 until the INT8 route exists (#942). Never refused for the card. */
+  IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO = 2,
+  /* GitHub #941: the INT8 route (#942): BF16 until it exists. */
+  IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8 = 3,
 };
 
-/* GitHub #514: the 27B's gated delta net prefill route, which no load option
- * names: decided once per load from the card's generation, unless the
- * measurement switch IGNIS_GDN_PREFILL (`ours` or `vendored`) does
- * (kernel/src/gdn_prefill.h). `ignis_model_gdn_prefill` reports it. */
+/* GitHub #514: the gated delta net prefill route, which no load option
+ * names: decided once per load from the card's generation and the model
+ * (GitHub #933: the 27B's and Qwen4-35B-A3B's take ours where the generation
+ * does, Flash-Next's the vendored kernels), unless the measurement switch
+ * IGNIS_GDN_PREFILL (`ours` or `vendored`) does (kernel/src/gdn_prefill.h).
+ * `ignis_model_gdn_prefill` reports it. */
 enum ignis_gdn_prefill {
   /* The vendored chunked kernels: what IGNIS_GDN_PREFILL=vendored names. */
   IGNIS_GDN_PREFILL_VENDORED = 0,
   /* ignis's own kernels in full-rate forms: what an 8.x and a Blackwell
-   * card run unless the switch names the other. */
+   * card run unless the switch names the other (Flash-Next: only when the
+   * switch names them). */
   IGNIS_GDN_PREFILL_OURS = 1,
 };
 
@@ -744,6 +754,13 @@ struct ignis_model_load_options {
    * Appended at the end: the struct grew by a pointer, a uint32 and its tail padding. */
   const float *nvfp4_activation_scales;
   uint32_t nvfp4_activation_scale_layers;
+  /* GitHub #934 (ADR 0113): on a Flash-Next program's load whose residency names the solo read's
+   * block (ignis_residency.h's solo_narrow_bytes), the prefill chunk, below `prefill_chunk_tokens`
+   * (then the solo width): the program's buffers sit in the block, carved at this width, and a span
+   * wider than it carves them at `prefill_chunk_tokens` over the block's loan, once the hand-back
+   * has run. 0: the buffers are the program's own, at `prefill_chunk_tokens`, as before. In the
+   * tail padding: the struct's size is unchanged. */
+  uint32_t solo_narrow_tokens;
 };
 
 #ifdef __cplusplus
@@ -793,7 +810,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, expert_format) == 240 &&
                   offsetof(struct ignis_model_load_options, mtp_expert_format) == 244 &&
                   offsetof(struct ignis_model_load_options, nvfp4_activation_scales) == 248 &&
-                  offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256,
+                  offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256 &&
+                  offsetof(struct ignis_model_load_options, solo_narrow_tokens) == 260,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 
@@ -1018,10 +1036,10 @@ int32_t ignis_model_load(const struct ignis_bound_tensor *tensors, uint64_t coun
  * argument. */
 int32_t ignis_model_stats(const struct ignis_model *model, struct ignis_model_stats *out_stats);
 
-/* The gated delta net prefill route a loaded 27B runs (enum
- * ignis_gdn_prefill; the review of spec #503): what the load decided, which
- * also sized its scratch. IGNIS_GDN_PREFILL_VENDORED for NULL and for
- * Flash-Next, whose GDN layers are its own. */
+/* The gated delta net prefill route a loaded model runs (enum
+ * ignis_gdn_prefill; the review of spec #503, GitHub #933): what the load
+ * decided, which also sized the 27B's scratch. IGNIS_GDN_PREFILL_VENDORED
+ * for NULL. */
 uint32_t ignis_model_gdn_prefill(const struct ignis_model *model);
 
 /* The attention route a loaded 27B's decode and verify rounds run (enum

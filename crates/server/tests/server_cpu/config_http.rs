@@ -121,7 +121,9 @@ async fn get_shows_the_visible_fields_and_never_the_key() {
 /// its context: configured and kept, the priority and what it was ignored
 /// beside, the step it took, the experts left off the card; #857: and the
 /// expert cache's split, its fixed part, its LRU and the expert pool; #858:
-/// and the staging ring the load reserved. No other load
+/// and the staging ring the load reserved; #923: and whether the expert
+/// cache is below its floor, which a start now warns of rather than refuses.
+/// No other load
 /// carries the key, the YAML answer (a config file) never does, and a
 /// `PATCH` naming it is refused as no group.
 #[tokio::test]
@@ -149,6 +151,7 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
             expert_pool_bytes: 11_130_058_240,
         },
         staging_ring_bytes: 25_427_968,
+        expert_cache_below_floor: false,
     };
     server.update_active(|model| model.expert_context = Some(context));
     let (status, document) = send(&app, Method::GET, "/v1/config", None).await;
@@ -167,6 +170,7 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
             "expert_lru_planned_bytes": 8_600_000_000u64,
             "expert_pool_bytes": 11_130_058_240u64,
             "prefill_staging_bytes": 25_427_968u64,
+            "expert_cache_below_floor": false,
         }),
         "{document}"
     );
@@ -194,6 +198,13 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
     let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
     let plan = &document["plan"];
     assert_eq!((&plan["context_priority_ignored"], &plan["adapted"]), (&json!("model.max_context"), &json!("")), "{document}");
+    assert_eq!(plan["expert_cache_below_floor"], json!(false), "{document}");
+
+    // A cache below its floor, which the load started with a warning: said so.
+    let below = ExpertContext { expert_cache_below_floor: true, ..Default::default() };
+    server.update_active(|model| model.expert_context = Some(below));
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!(document["plan"]["expert_cache_below_floor"], json!(true), "{document}");
 }
 
 /// #843: the configuration keeps the values configured, and the

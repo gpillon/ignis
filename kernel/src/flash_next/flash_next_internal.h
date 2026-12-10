@@ -258,6 +258,46 @@ inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
          up(static_cast<std::size_t>(rows) * sizeof(float));
 }
 
+// GitHub #941 (spec #937): whether a prompt load's FP8 activations run, from the load option's code
+// (ignis_model.h's enum ignis_prefill_dense_activations) and the card's compute capability major.
+// FP8 (1) is named: it runs, and the load refuses a card that has no image of the GEMM. AUTO (2)
+// runs FP8 on compute capability 12 and keeps BF16 below it, where the INT8 route will take it
+// (#942, which extends this switch); INT8 (3) has no route yet and keeps BF16.
+inline bool prompt_route_is_fp8(uint32_t code, int compute_major) {
+  switch (code) {
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8:
+      return true;
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO:
+      return compute_major == 12;
+    default:
+      return false;
+  }
+}
+
+// GitHub #941: whether a call of `rows` rows of the shared expert takes FP8 activations: on a load
+// whose prompt chunks do (`prompt_fp8`), unless the measurement switch IGNIS_PREFILL_SHARED_FP8=0
+// holds it at BF16 (`shared_enabled`), past the GEMV's rows, as every matrix of takes_fp8_activations
+// does, so a row's product is the same bits in any call past it.
+inline bool shared_expert_takes_fp8(bool prompt_fp8, bool shared_enabled, int32_t rows) {
+  return prompt_fp8 && shared_enabled && rows > IGNIS_FP8_GEMV_MAX_TOKENS;
+}
+
+// GitHub #941: the workspace a shared expert call of up to `rows` rows takes on FP8 activations
+// (fn_shared_expert_fp8): x's E4M3 codes and scales, the gate and up products in fp32, h's codes
+// and scales, each in a 256-byte allocation.
+std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate);
+
+// GitHub #941: ignis_moe_shared_expert on FP8 activations, for FP8 row-scale gate and up
+// [intermediate][hidden] and down [hidden][intermediate] (`tokens` above the GEMV's rows, at most
+// the rows `workspace` was sized for by shared_fp8_bytes). x BF16 [tokens][hidden] is quantized per
+// token to E4M3; gate and up are one grouped W8A8 launch into fp32; h = BF16(silu(gate) * up) is
+// written to `h` BF16 [tokens][intermediate], quantized per token in its turn, and the down product
+// written to `shared` fp32 [tokens][hidden]. Each row's bytes are its own whatever call holds it.
+// 0, or -1 with fn_set_error. [shared_fp8.cu]
+int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
+                             const void *x, int32_t tokens, void *workspace, void *h, float *shared,
+                             cudaStream_t stream);
+
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
 // (ignis_fp8_linear_grouped_paired) up to its IGNIS_FP8_PAIRED_MAX_COLS columns, the one-row form
@@ -425,6 +465,19 @@ struct Batch {
   // (fn_linear's `fp8_activations`): a Qwen4-35B-A3B prompt chunk's of the trunk under the load's
   // prefill_dense_activations; false on every other call (a round, a verify pass, the MTP head's).
   bool fp8_activations = false;
+  // HOST: GitHub #931, whether the indexer scores the call's blocks on the tensor cores (indexer.h's
+  // score): a prompt chunk's of the trunk under the load's IGNIS_FN_INDEXER_MMA
+  // (FlashNextModel::prompt_indexer_mma); false on every other call (a round, a verify pass, the MTP
+  // head's), whose scores keep the CUDA cores' route.
+  bool indexer_mma = false;
+  // HOST: GitHub #933, whether the call's GDN layers run ignis's own GDN prefill
+  // (kernel/src/gdn_prefill.h) where it takes the call, one lane of gdn_prefill::kMinTokens tokens
+  // or more: a prompt chunk's under the load's route (ignis_model::gdn_prefill_ours); false on
+  // every other call. And the lane's slot, the one `slots` holds, so that route reads and writes
+  // the lane's recurrent state in place; -1 when the caller does not name it (the state then goes
+  // through a scratch image, as the vendored route's does).
+  bool gdn_prefill_ours = false;
+  int32_t prompt_slot = -1;
   // HOST: GitHub #855, whether the call copies each layer's selection and lookahead logits to the
   // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under
   // IGNIS_ROUTING_TRACE; false on every other call.
@@ -591,12 +644,14 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 // NVFP4's tensor-core entries the same way, ignis_moe_nvfp4_experts_decode_mma (GitHub #849) in
 // launches of workspace.decode_tokens rows too and ignis_moe_nvfp4_experts_prefill_mma (GitHub
 // #848) with its prompt rows quantized by the layer's activation `scales` (NULL for a trellis
-// table).
+// table; for an NVFP4 one, GitHub #939, each row by its own scale), or with `nvfp4_reference`
+// #847's reference kernel ignis_moe_nvfp4_experts_prefill in its place.
 // A format this build has no entries for never reaches it, its load refused by
 // fn_expert_format_refusal. 0, or -1 with ignis_moe_last_error().
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
                        const float *weights, const ignis_moe_slot *slots, const ignis_moe_nvfp4_scales *scales,
-                       const ignis_moe_workspace &workspace, int64_t *acc, cudaStream_t stream);
+                       bool nvfp4_reference, const ignis_moe_workspace &workspace, int64_t *acc,
+                       cudaStream_t stream);
 
 // "" when this build runs `table` (its slot table's name; `routed` for the routed experts', else
 // the MTP head's) in `format` on a model of `geometry`, else why not, by the format's name: NVFP4

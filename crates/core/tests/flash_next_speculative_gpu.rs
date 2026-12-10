@@ -103,11 +103,14 @@
 //! through the same row route, with 16-bit activations, so the bit-for-bit
 //! rules hold there as on the trellis file. The near-tie rule's arbiter reads
 //! the route that computed the two picks ([`assert_near_tie`],
-//! `support/logit_drift.rs`'s `near_tie_route`): on the trellis file the
-//! prompt route's logits after the agreed text, as before; on the NVFP4 file,
-//! whose prompt route reads the experts with 4-bit activations, the writing
-//! route's, one lane's one-token rounds with speculation off walked along the
-//! agreed text, which
+//! `support/logit_drift.rs`'s `near_tie_route`): where the prompt route reads
+//! the experts with a round's 16-bit activations (trellis experts on the f16
+//! prefill route, `IGNIS_MOE_PREFILL=f16`), its logits after the agreed text,
+//! as before; where it reads them with fewer bits -- the NVFP4 file's 4-bit
+//! activations, the trellis file's integer route with 8-bit weights and
+//! activations, its default since GitHub #940 -- the writing route's, one
+//! lane's one-token rounds with speculation off walked along the agreed text,
+//! which
 //! [`the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`] and
 //! [`on_a_dflash2_load_the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`]
 //! hold to spec-off's rows. Its DFlash2 drafter is a part of the file
@@ -147,8 +150,8 @@ use ignis_core::step::SamplingParams;
 mod logit_drift;
 
 use logit_drift::{
-    acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, row_drift, Divergence, LaneCommit,
-    RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, prompt_experts, row_drift, Divergence,
+    LaneCommit, RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
 const DRAFT_TOKENS: u32 = 3;
@@ -430,10 +433,11 @@ fn qwen4() -> bool {
 /// divergence where the logits after the agreed text put the two picks within
 /// [`near_tie_ulps`], or side with `on` (the reference's own decode drifted).
 /// The logits are the route's that computed the picks (`near_tie_route`):
-/// the prompt route's, the text prefilled afresh, on trellis experts; on
-/// NVFP4 experts past the first token, the writing route's
-/// (`FlashNextEngine::writing_logits`), the prompt route reading them with
-/// 4-bit activations where a round reads them with 16-bit ones. The writing
+/// the prompt route's, the text prefilled afresh, where it reads the experts
+/// with a round's 16-bit activations (trellis experts on the f16 prefill
+/// route); past the first token where it reads them with fewer bits (NVFP4
+/// experts' 4-bit activations, the trellis experts' integer route, GitHub
+/// #940), the writing route's (`FlashNextEngine::writing_logits`). The writing
 /// route is spec-off's own row, so it never sides with `on`
 /// (`Divergence::judge`). Returns a line per divergence; panics on a
 /// divergence that route lays at `on`'s door.
@@ -444,7 +448,7 @@ fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Ve
             assert_eq!(a.len(), b.len(), "{what} lane {lane}: lengths");
             continue;
         };
-        let route = near_tie_route(engine.residency().classes(), at);
+        let route = near_tie_route(prompt_experts(engine), at);
         let d = Divergence::of(&near_tie_row(engine, route, prompt, &a[..at]), a[at], b[at]);
         let line = format!(
             "{what} lane {lane}: diverges at {at}: off {} on {} ({} pick {}), gap off - on = {} (ulp {})",

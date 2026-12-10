@@ -49,6 +49,7 @@
 #include "ignis_dflash2_topk.h"
 
 #include "flash_next/bind.h"
+#include "flash_next/heads.h"
 #include "flash_next/program.h"
 
 #include "core/gdn_replay_records.h"
@@ -1378,15 +1379,17 @@ template <class Read, class Value> bool load_switch(Read read, Value &named) {
 // decides (ours on 8.x and on Blackwell, `ignis::gdn_prefill::runs_by_default`)
 // unless the measurement switch IGNIS_GDN_PREFILL names a route
 // (`ignis::gdn_prefill::route_for_load`);
-// any other value is refused by name. False (error set) on a refusal or when the
-// device cannot say its generation.
-bool gdn_prefill_route(bool &ours) {
+// any other value is refused by name. GitHub #933: Flash-Next's program reads
+// it too, its default the model's (`model_takes_ours`:
+// ignis::flash_next::gdn_prefill_ours_by_default). False (error set) on a
+// refusal or when the device cannot say its generation.
+bool gdn_prefill_route(bool &ours, bool model_takes_ours) {
   int major = 0;
   if (!device_major("the GDN prefill", major)) {
     return false;
   }
   try {
-    ours = ignis::gdn_prefill::route_for_load(major);
+    ours = ignis::gdn_prefill::route_for_load(major, model_takes_ours);
   } catch (const std::invalid_argument &e) {
     set_error(std::string("ignis_model_load: ") + e.what());
     return false;
@@ -1884,13 +1887,17 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   // kernel/src/dflash2_small_t.h); unset, those last three run their lever on a card of compute
   // capability 12 alone (kernel/src/card_lever.h); IGNIS_FN_FIXED_SLOTS (GitHub #856: unset or `1`,
   // `0`; a Flash-Next program's load alone reads it, here and again when it finishes,
-  // flash_next/program.h: the 27B never runs it, so it never refuses a 27B load).
+  // flash_next/program.h: the 27B never runs it, so it never refuses a 27B load); IGNIS_FN_INDEXER_MMA
+  // (GitHub #931: unset or `1`, `0`; read as IGNIS_FN_FIXED_SLOTS is, flash_next/program.h).
   bool fp8_gemv_paired = true;
   bool fp8_w8a8_tile16 = true;
   bool dflash2_append_kv_only = true;
   bool dflash2_small_t_fill = true;
   bool fn_fixed_slots = true;
-  if (!gdn_prefill_route(out.gdn_prefill_ours) ||
+  bool fn_indexer_mma = true;
+  if (!gdn_prefill_route(out.gdn_prefill_ours,
+                         !flash_next || ignis::flash_next::gdn_prefill_ours_by_default(
+                                            ignis::flash_next::Geometry::from(*topology))) ||
       !load_switch(ignis::hq_decode_attention::switch_for_load, out.hq_decode_attention) ||
       !mtp_head_linear_route(out.mtp_head_linear_ours) ||
       !tma_descriptor_cache_route(out.tma_descriptor_cache) ||
@@ -1901,6 +1908,7 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
       !load_switch(ignis::dflash2_small_t::append_kv_only, dflash2_append_kv_only) ||
       !load_switch(ignis::dflash2_small_t::small_t_fill, dflash2_small_t_fill) ||
       (flash_next && !load_switch(ignis::flash_next::fixed_slots_switch, fn_fixed_slots)) ||
+      (flash_next && !load_switch(ignis::flash_next::indexer_mma_switch, fn_indexer_mma)) ||
       // GitHub #715: unset, the shape policy asks, where it is `mixed`.
       !load_switch(
           [&out] { return ignis::mixed_graphs::asked(out.shape_policy.policy == ignis::round_shape::Policy::kMixed); },
@@ -2932,6 +2940,10 @@ extern "C" int32_t ignis_model_load(const struct ignis_bound_tensor *tensors, ui
   // GitHub #302: a Flash-Next load reserves and prepares its own program;
   // GitHub #557: and with vision, its companion's tower as the 27B's is.
   if (model->flash_next) {
+    // GitHub #933: its prompt chunks' GDN prefill route, which the program
+    // reads at every chunk (kernel/src/flash_next/program.cu) and
+    // ignis_model_gdn_prefill reports.
+    model->gdn_prefill_ours = load.gdn_prefill_ours;
     std::string error;
     int32_t rc = ignis::flash_next::finish_load(*model, &error);
     if (rc == 0 && vision_max_tokens > 0) {
@@ -3367,7 +3379,7 @@ extern "C" void *ignis_model_stream(const struct ignis_model *model) {
 }
 
 extern "C" uint32_t ignis_model_gdn_prefill(const struct ignis_model *model) {
-  if (model == nullptr || model->flash_next) {
+  if (model == nullptr) {
     return IGNIS_GDN_PREFILL_VENDORED;
   }
   return model->gdn_prefill_ours ? IGNIS_GDN_PREFILL_OURS : IGNIS_GDN_PREFILL_VENDORED;

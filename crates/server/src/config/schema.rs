@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 use ignis_core::compute::ModelFamily;
 use ignis_core::ngram_cache::CacheLocation;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseActivations, PrefillLinear, RopeSetting};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillLinear, RopeSetting};
 use serde_json::{Map, Value};
 
 use super::field::{Applicability, Attr, FieldMeta, Validator};
@@ -393,6 +393,18 @@ config_group! {
         /// Flash-Next refuse a named value.
         prefill_dense_activations: PrefillDenseActivationsKind = PrefillDenseActivations::default(),
             Validator::OneOf(&PrefillDenseActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
+        /// The format of Qwen4-35B-A3B's 8-bit dense prompt products
+        /// (GitHub #941), read when `prefill_dense_activations` is `fp8`
+        /// (8-bit prompt activations on): `auto`, the default, picks by the
+        /// card's capability, FP8 on compute capability 12.0 (the RTX 50 and
+        /// RTX PRO cards) and INT8 below it; `fp8` and `int8` force one.
+        /// The INT8 route is not built yet: `int8`, and `auto` on a card
+        /// below compute capability 12.0, keep BF16 activations, and `fp8`
+        /// is refused by the load on such a card, by name. With
+        /// `prefill_dense_activations` `bf16` the field changes nothing.
+        /// The 27B and Flash-Next refuse a named value.
+        prefill_dense_format: PrefillDenseFormatKind = PrefillDenseFormat::default(),
+            Validator::OneOf(&PrefillDenseFormat::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
         /// The prefill chunk width, in tokens, while a lane is decoding.
         prefill_chunk: Tokens = super::DEFAULT_PREFILL_CHUNK, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
@@ -645,13 +657,16 @@ config_group! {
         allow_oversubscription: Bool = false, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Start with an expert cache below its floor (`expert_cache_floor_bytes`:
         /// 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning —
-        /// decode is slower below it. One that holds every expert has no
-        /// floor.
-        allow_expert_cache_below_floor: Bool = false, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
-        /// The smallest expert cache an offloaded load starts with: below
-        /// it the start is refused, naming the bytes missing. Unset, the
-        /// model's own: 12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B
-        /// (measured: about half its device-only writing speed there).
+        /// writing slows roughly in proportion to the bytes the cache lacks.
+        /// Off, such a start is refused. A cache short of one decode step's
+        /// experts in every class is refused either way; one that holds every
+        /// expert has no floor.
+        allow_expert_cache_below_floor: Bool = true, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The expert cache below which an offloaded load starts with a
+        /// warning, or is refused with `allow_expert_cache_below_floor` off,
+        /// naming the bytes missing. Unset, the model's own: 12 GiB on
+        /// Flash-Next (not measured), 3.5 GiB on Qwen4-35B-A3B (measured:
+        /// about half its device-only writing speed there).
         expert_cache_floor_bytes: Opt<Bytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The expert cache's fixed part, the pinned hot set: the
         /// calibration-hottest experts held in the cache for the whole load,
@@ -1735,6 +1750,7 @@ mod tests {
         assert_eq!(names("model", "prefill_attention"), PrefillAttention::NAMES.to_vec());
         assert_eq!(names("model", "exception_weights"), ExceptionWeightsSetting::NAMES.to_vec());
         assert_eq!(names("model", "prefill_dense_activations"), vec!["bf16", "fp8"]);
+        assert_eq!(names("model", "prefill_dense_format"), PrefillDenseFormat::NAMES.to_vec());
         for name in names("spec", "backend") {
             assert!(SpecBackend::parse(name).is_ok(), "{name}");
         }

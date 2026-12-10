@@ -145,16 +145,19 @@ and [Qwen4-35B-A3B's](../concepts/speculative-decoding.md#qwen4-35b-a3bs-two-dra
 **Expert cache.** On an expert model (Flash-Next, Qwen4-35B-A3B), the pools of
 VRAM, one per K class, that hold the experts in use. When the card cannot hold
 every expert it is a fixed part, the pinned hot set, and an LRU. It takes what
-the KV pool leaves and is refused below its model's floor (12 GiB on Flash-Next,
+the KV pool leaves and warns below its model's floor (12 GiB on Flash-Next,
 3.5 GiB on Qwen4-35B-A3B, `--vram-expert-cache-floor-bytes`). Its bytes are fixed
 for the load; their split among the pools follows the decode traffic
 (rebalancing). See [models and artifacts](../concepts/models-and-artifacts.md),
 [the VRAM plan](../concepts/vram-plan.md) and [host RAM](../configuration/host-ram.md).
 
-**Expert cache floor.** The smallest expert cache an expert model's load starts
-with when its experts stream, each model's own unless
-`--vram-expert-cache-floor-bytes` names another: below it the start is refused,
-naming the bytes missing, unless `--vram-allow-expert-cache-below-floor`. See
+**Expert cache floor.** The expert cache below which an expert model's load
+starts with a warning when its experts stream, each model's own unless
+`--vram-expert-cache-floor-bytes` names another: a rule of speed, not a limit,
+since writing slows roughly in proportion to the bytes the cache lacks (12 GiB
+on Flash-Next, not measured; 3.5 GiB on Qwen4-35B-A3B, about half its speed
+with every expert on the card). With `--vram-allow-expert-cache-below-floor
+false` the start is refused instead, naming the bytes missing. See
 [the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool).
 
 **Expert pool.** The host RAM an expert model holds its experts in when the card

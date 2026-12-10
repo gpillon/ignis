@@ -394,7 +394,7 @@ fn no_args_no_env_falls_back_to_defaults() {
     assert_eq!(config.max_context, DEFAULT_MAX_CONTEXT);
     assert_eq!(config.kv_format, KvFormat::HqE8_2b);
     assert_eq!(config.kv_pool, None, "the KV pool policy's size");
-    assert!(!config.allow_expert_cache_below_floor);
+    assert!(config.allow_expert_cache_below_floor, "GitHub #923: below the floor, a warning");
     assert_eq!(config.vram, VramMode::Derived { headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES });
     assert_eq!(config.host_pool_bytes, DEFAULT_HOST_POOL_BYTES);
     assert_eq!(config.speculation, None);
@@ -910,6 +910,39 @@ fn the_prefill_dense_activations_are_qwen4s_and_refuse_the_other_models() {
     }
 }
 
+/// GitHub #941: the format of the 8-bit dense prompt products is `auto` unless named, from the flag,
+/// the env var and a file; the switch stays the on/off, so the route the load reads is BF16 whatever
+/// the format while the switch is off, and the format's route once it is on. Until the INT8 route
+/// exists (spec #937's #942), `auto` below compute capability 12 and `int8` keep BF16 in the leaf.
+#[test]
+fn the_prefill_dense_format_picks_the_route_the_switch_turns_on() {
+    use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};
+    assert_eq!(config(&[]).prefill_dense_format, PrefillDenseFormat::Auto);
+    assert_eq!(config(&[]).prefill_dense_route(), Bf16, "nothing named: today's BF16 prompt");
+    let route = |args: &[&str]| config(args).for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_route();
+    assert_eq!(route(&["--model-prefill-dense-activations", "fp8"]), Auto, "on, the format unnamed");
+    assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "fp8"]), Fp8);
+    assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "INT8"]), Int8);
+    assert_eq!(route(&["--model-prefill-dense-format", "int8"]), Bf16, "the format alone does not turn 8-bit on");
+    let env = env_map(&[("IGNIS_MODEL_PREFILL_DENSE_FORMAT", "fp8")]);
+    let from_env = expect_config(resolve(&[], env).expect("resolve"));
+    assert_eq!(from_env.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_format, PrefillDenseFormat::Fp8);
+    let err = refused(&["--model-prefill-dense-format", "bf16"]);
+    assert!(err.contains("--model-prefill-dense-format") && err.contains("bf16") && err.contains("auto"), "{err}");
+}
+
+/// GitHub #941: the format is Qwen4-35B-A3B's alone, as the switch is.
+#[test]
+fn the_prefill_dense_format_is_qwen4s_and_refuses_the_other_models() {
+    let named = config(&["--model-prefill-dense-format", "int8"]);
+    assert!(served_model_for(&named, ModelFamily::Qwen4_35bA3b).is_ok());
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-dense-format") && err.contains(name), "{family:?}: {err}");
+        assert!(served_model_for(&config(&[]), family).is_ok(), "{family:?}: unnamed");
+    }
+}
+
 // ── the speed options: one switch for the options that move bits (GitHub #886) ──
 
 /// The prompt activations a Qwen4-35B-A3B load of `config` runs.
@@ -1187,13 +1220,31 @@ fn a_malformed_pool_budget_is_a_usage_error() {
     }
 }
 
-/// ADR 0045 (AC 6): `--vram-allow-expert-cache-below-floor` is the expert
-/// models'; off by default, on from the flag or the environment, and ignored
-/// by the 27B, which has no expert cache (GitHub #729's rule).
+/// ADR 0045, GitHub #923: `--vram-allow-expert-cache-below-floor` is the
+/// expert models'; on by default for both, so a cache below its floor starts
+/// with a warning; off from the flag, the environment or a model's own flag,
+/// which turns it off for that model alone; and ignored by the 27B, which has
+/// no expert cache (GitHub #729's rule).
 #[test]
-fn the_expert_cache_floor_opt_in_parses_and_the_27b_ignores_it() {
+fn the_expert_cache_floor_warning_is_on_by_default_parses_and_the_27b_ignores_it() {
+    let experts = [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b];
+    let allowed = |config: &Config, family: ModelFamily| {
+        config.for_family(family).unwrap_or_else(|e| panic!("a {family:?} start: {e}")).allow_expert_cache_below_floor
+    };
     let default = config(&[]);
-    assert!(!default.allow_expert_cache_below_floor);
+    assert!(default.allow_expert_cache_below_floor);
+    for family in experts {
+        assert!(allowed(&default, family), "{family:?}: on by default");
+    }
+    let off = config(&["--vram-allow-expert-cache-below-floor", "false"]);
+    assert!(!off.allow_expert_cache_below_floor);
+    for family in experts {
+        assert!(!allowed(&off, family), "{family:?}: off restores the refusal");
+    }
+    let qwen4_off = config(&["--qwen435ba3b-vram-allow-expert-cache-below-floor", "false"]);
+    assert_eq!((allowed(&qwen4_off, ModelFamily::Qwen4_35bA3b), allowed(&qwen4_off, ModelFamily::FlashNext)), (false, true));
+    let flash_next_off = config(&["--qwen38flashnext-vram-allow-expert-cache-below-floor", "false"]);
+    assert_eq!((allowed(&flash_next_off, ModelFamily::FlashNext), allowed(&flash_next_off, ModelFamily::Qwen4_35bA3b)), (false, true));
     let flag = config(&["--vram-allow-expert-cache-below-floor"]);
     assert!(flag.allow_expert_cache_below_floor);
     for (raw, on) in [("true", true), ("1", true), ("off", false)] {
@@ -1202,9 +1253,9 @@ fn the_expert_cache_floor_opt_in_parses_and_the_27b_ignores_it() {
     }
     let err = resolve(&[], env_map(&[("IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR", "maybe")])).expect_err("bad");
     assert!(err.0.contains("IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR"), "{}", err.0);
-    assert!(served_model_for(&flag, ModelFamily::FlashNext).is_ok());
+    assert!(served_model_for(&off, ModelFamily::FlashNext).is_ok());
     assert!(served_model_for(&default, ModelFamily::Qwen38_27b).is_ok());
-    assert!(served_model_for(&flag, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
+    assert!(served_model_for(&off, ModelFamily::Qwen38_27b).is_ok(), "no expert cache: ignored");
 }
 
 /// GitHub #329 item 12: `--vram-pinned-expert-bytes` is the expert models':
@@ -1335,8 +1386,10 @@ fn the_27b_ignores_the_expert_cache_s_floor_and_split_and_the_context_priority()
             "{how}"
         );
     };
+    // GitHub #923: the floor's setting named off, since on is its default.
     let pinned = [
         "--vram-allow-expert-cache-below-floor",
+        "false",
         "--vram-expert-cache-floor-bytes",
         "6G",
         "--vram-pinned-expert-bytes",
@@ -1373,7 +1426,7 @@ fn the_27b_ignores_the_expert_cache_s_floor_and_split_and_the_context_priority()
     let from_file = with_files(&["--config", "c.yaml"], no_env, &files).and_then(|read| read.for_family(ModelFamily::Qwen38_27b));
     as_plain(&from_file.expect("from a file"), "from a file");
     for (name, raw) in [
-        ("allow_expert_cache_below_floor", "true"),
+        ("allow_expert_cache_below_floor", "false"),
         ("expert_cache_floor_bytes", "6G"),
         ("pinned_expert_bytes", "1G"),
         ("expert_lru_bytes", "8G"),
@@ -3866,11 +3919,13 @@ fn a_switch_drops_the_values_only_the_other_model_takes_and_names_them() {
     assert_eq!(fitted.vision.map(|v| v.max_tokens()), Some(8192), "a switch keeps vision");
     assert_eq!(fitted.model, "qwen3.8-flash-next");
 
-    let flash = config(&["--spec-decode-lanes", "1", "--ngram-hot-bytes", "4G", "--vram-allow-expert-cache-below-floor", "--spec-draft-rows", "6"]);
+    let flash =
+        config(&["--spec-decode-lanes", "1", "--ngram-hot-bytes", "4G", "--vram-allow-expert-cache-below-floor", "false", "--spec-draft-rows", "6"]);
     let (fitted, dropped) = fit_to_family(&flash, ModelFamily::Qwen38_27b).unwrap();
-    // GitHub #729: the expert cache's floor is ignored on the 27B, not dropped.
+    // GitHub #729: the expert cache's floor is ignored on the 27B, not dropped:
+    // its setting named off is the default's, on (GitHub #923), there.
     assert_eq!(dropped, ["--ngram-hot-bytes"]);
-    assert!(fitted.ngram_hot_bytes.is_none() && !fitted.allow_expert_cache_below_floor);
+    assert!(fitted.ngram_hot_bytes.is_none() && fitted.allow_expert_cache_below_floor);
     // GitHub #336: the lanes are both models'; a general value is the 27B's too.
     assert_eq!(fitted.decode_lanes, Some(1));
 

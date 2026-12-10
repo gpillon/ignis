@@ -28,9 +28,14 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// 6 GiB left Flash-Next no room for its KV-RAM arena.
 pub const DEFAULT_HOST_MARGIN_BYTES: u64 = 4 * GIB;
 
-/// The smallest VRAM expert cache a Flash-Next load whose experts stream
-/// accepts (spec flash-next/03: "12 GB", taken as GiB). Below it the hit
-/// rate, and with it decode speed, collapses.
+/// The VRAM expert cache floor of a Flash-Next load whose experts stream
+/// (spec flash-next/03: "12 GB", taken as GiB), not measured. What was
+/// measured is about half the speed and no collapse: 102 tokens a second
+/// with a cache of 15.6 GB, 96 with 13.7 GB and 51-59 with 7.38 GB (a 16 GB
+/// budget), the same text; nothing between 13.7 and 7.4 GB, nor below 7.4 GB
+/// (`docs/findings/2026-12-04-the-expert-cache-levers-served-on-the-rtx-5090-after-spec-781.md`).
+/// Below it a load starts with a warning, or is refused with
+/// `vram.allow_expert_cache_below_floor` off (GitHub #923).
 pub const EXPERT_CACHE_FLOOR_BYTES: u64 = 12 * GIB;
 
 /// Qwen4-35B-A3B's floor (GitHub #857), measured in GitHub #863: the expert
@@ -46,7 +51,10 @@ pub const EXPERT_CACHE_FLOOR_BYTES: u64 = 12 * GIB;
 /// a GiB
 /// (`docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`).
 /// Below the expert cache its 12 and 16 GB profiles leave (about 6 and 9
-/// GB), so neither is refused. It is the family's, so both of its files
+/// GB). A rule of speed, not a limit: below it a load starts with a warning,
+/// or is refused with `vram.allow_expert_cache_below_floor` off (GitHub
+/// #923), as a desktop's VRAM on a real 12 GB card can put it there. It is
+/// the family's, so both of its files
 /// have it (GitHub #864): about 31% of the trellis file's 12.1 GB of experts
 /// and about 21% of the NVFP4 file's 18.1 GB.
 const QWEN4_EXPERT_CACHE_FLOOR_BYTES: u64 = 7 * GIB / 2;
@@ -537,9 +545,10 @@ pub struct ExpertCacheRequest<'a> {
     pub table_bytes: u64,
     /// The family's floor for a real load ([`expert_cache_floor_bytes`]).
     pub floor_bytes: u64,
-    /// `--vram-allow-expert-cache-below-floor` (ADR 0045): a cache below the floor
-    /// is planned anyway, flagged [`ExpertCachePlan::below_floor`] for the
-    /// load's warning, instead of refused. The class minimum still refuses.
+    /// `--vram-allow-expert-cache-below-floor` (ADR 0045), the server's default
+    /// (GitHub #923): a cache below the floor is planned anyway, flagged
+    /// [`ExpertCachePlan::below_floor`] for the load's warning, instead of
+    /// refused. The class minimum still refuses.
     pub allow_below_floor: bool,
     /// The artifact's experts: slot bytes and projections per class.
     pub catalog: &'a ExpertCatalog,
@@ -574,8 +583,8 @@ pub struct ExpertCachePlan {
     /// study's routing at 21.5 GB it reads 73.8% where the replay measures
     /// 94.5%, so read it as a floor and compare plans by it, not tok/s.
     pub expected_hit_rate: f64,
-    /// The cache is below the request's floor, planned only because the
-    /// operator allowed it (`--vram-allow-expert-cache-below-floor`).
+    /// The cache is below the request's floor, planned because the request
+    /// allowed it (`--vram-allow-expert-cache-below-floor`, on by default).
     pub below_floor: bool,
     /// The catalog's classes, which the load's per-class lines name
     /// (`ignis.runtime.flash_next_pinned_experts`).
@@ -670,8 +679,8 @@ impl std::fmt::Display for ExpertCachePlanError {
              --vram-headroom-bytes or --reuse-retained-device, turn the drafter off (--spec-backend off), \
              let a context you did not set pay part of the shortfall (a lower --vram-context-priority), \
              or close what holds VRAM on the desktop; \
-             --vram-allow-expert-cache-below-floor (or a lower --vram-expert-cache-floor-bytes) starts anyway, \
-             with decode slower than the floor's"
+             --vram-allow-expert-cache-below-floor true, its default, (or a lower --vram-expert-cache-floor-bytes) \
+             starts anyway, with a warning: writing slows roughly in proportion to the bytes the cache lacks"
         )
     }
 }

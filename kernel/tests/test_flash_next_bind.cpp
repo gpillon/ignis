@@ -736,6 +736,46 @@ int main() {
                                                             IGNIS_KV_FORMAT_HQ_E8_2B, &o, &r);
         check(named == 0, "Qwen4-35B-A3B's NVFP4 experts with every layer's activation scales plan: got \"" +
                               std::string(named == 0 ? "(planned)" : ignis_model_last_error()) + "\"");
+        // GitHub #939: the NVFP4 load reads IGNIS_NVFP4_PROMPT_SCALES and IGNIS_NVFP4_PROMPT_KERNEL; a
+        // value either does not know refuses it by name, and a trellis load, which runs neither, plans
+        // whatever they say. Each row's own scale runs on the reference kernels alone in this build.
+        const auto with = [&](const char *scales_switch, const char *kernel_switch, uint32_t format) {
+          set_environment("IGNIS_NVFP4_PROMPT_SCALES", scales_switch);
+          set_environment("IGNIS_NVFP4_PROMPT_KERNEL", kernel_switch);
+          ignis_model_load_options f = o;
+          f.expert_format = format;
+          if (format != IGNIS_MOE_FORMAT_NVFP4) {
+            f.nvfp4_activation_scales = nullptr;
+            f.nvfp4_activation_scale_layers = 0;
+          }
+          const int32_t planned = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                                IGNIS_KV_FORMAT_HQ_E8_2B, &f, &r);
+          const std::string got = planned == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+          set_environment("IGNIS_NVFP4_PROMPT_SCALES", nullptr);
+          set_environment("IGNIS_NVFP4_PROMPT_KERNEL", nullptr);
+          return got;
+        };
+        for (const auto &[scales_switch, kernel_switch] :
+             {std::pair<const char *, const char *>{"static", nullptr}, {"static", "mma"}, {"static", "reference"},
+              {"token", "reference"}}) {
+          const std::string got = with(scales_switch, kernel_switch, IGNIS_MOE_FORMAT_NVFP4);
+          check(got == "(planned)", std::string("the NVFP4 load plans under IGNIS_NVFP4_PROMPT_SCALES=") + scales_switch +
+                                        " IGNIS_NVFP4_PROMPT_KERNEL=" + (kernel_switch ? kernel_switch : "(unset)") +
+                                        ": got \"" + got + "\"");
+        }
+        const std::string token_mma = with("token", nullptr, IGNIS_MOE_FORMAT_NVFP4);
+        check(token_mma.find("IGNIS_NVFP4_PROMPT_KERNEL=reference") != std::string::npos,
+              "each row's own scale on the tensor-core kernel is refused by name in this build: got \"" + token_mma + "\"");
+        for (const char *name : {"IGNIS_NVFP4_PROMPT_SCALES", "IGNIS_NVFP4_PROMPT_KERNEL"}) {
+          const bool scales_switch = std::string(name) == "IGNIS_NVFP4_PROMPT_SCALES";
+          const char *bad_scales = scales_switch ? "layer" : nullptr;
+          const char *bad_kernel = scales_switch ? nullptr : "fast";
+          const std::string unknown = with(bad_scales, bad_kernel, IGNIS_MOE_FORMAT_NVFP4);
+          check(unknown.find(name) != std::string::npos,
+                std::string("a value ") + name + " does not know refuses the NVFP4 load by name: got \"" + unknown + "\"");
+          const std::string trellis = with(bad_scales, bad_kernel, IGNIS_MOE_FORMAT_TRELLIS);
+          check(trellis == "(planned)", std::string("a trellis load plans whatever ") + name + " says: got \"" + trellis + "\"");
+        }
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
@@ -781,6 +821,19 @@ int main() {
       check(the_27b_plan == "(planned)",
             "the 27B plans whatever IGNIS_FN_FIXED_SLOTS says: got \"" + the_27b_plan + "\"");
       check(plan_27b() == "(planned)", "the 27B plans with IGNIS_FN_FIXED_SLOTS unset");
+      // GitHub #931: so is IGNIS_FN_INDEXER_MMA.
+      set_environment("IGNIS_FN_INDEXER_MMA", "2");
+      const std::string unknown_route = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_route_plan = plan_27b();
+      set_environment("IGNIS_FN_INDEXER_MMA", "0");
+      const std::string fma_route = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      set_environment("IGNIS_FN_INDEXER_MMA", nullptr);
+      check(unknown_route.find("IGNIS_FN_INDEXER_MMA") != std::string::npos,
+            "an IGNIS_FN_INDEXER_MMA the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_route + "\"");
+      check(fma_route == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_INDEXER_MMA=0: got \"" + fma_route + "\"");
+      check(the_27b_route_plan == "(planned)",
+            "the 27B plans whatever IGNIS_FN_INDEXER_MMA says: got \"" + the_27b_route_plan + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.
