@@ -825,6 +825,10 @@ records a baseline.
   found part of already read says so; a trace with fewer bursts than reads
   names none and says why. A traced read takes longer than one served
   untraced: the table splits a read, its served time is the first table's.
+  The record (`qwen4-compare.json`, each read's `stages`) names each group's
+  kernels as the trace does, with their launches and their time at work, the
+  longest first (GitHub #936): which route a read ran, such as the router's
+  logits on the tensor cores (`router_logits_mma_kernel`).
 - **A drafted round's extra cost** (GitHub #867), under a drafter's first table:
   a verify round against a plain one, each request written alone, in ms a round
   of the GPU's clock. The server's clock gives by kind of graph (a plain round,
