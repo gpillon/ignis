@@ -508,6 +508,7 @@ full crates/server/tests/needle_128k_gpu.rs serving bench
 quick crates/server/tests/openai_http_gpu.rs serving
 quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
 full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
+quick crates/server/tests/qwen4_int8_plan_gpu.rs qwen4 load fn
 quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
 quick crates/server/tests/qwen4_offloaded_tokens_gpu.rs qwen4 residency load
 quick crates/server/tests/qwen4_solo_loan_gpu.rs qwen4 residency fn load

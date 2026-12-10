@@ -61,7 +61,8 @@ include:
   same line, `trellis_dense`, holds the **INT8 copies** of its dense prompt
   matrices and shared experts, converted once at load: 1.39 GB, beside the
   8-bit weights the decode and verify rounds keep reading, so the KV pool and
-  the expert cache have that much less;
+  the expert cache have that much less (the start's
+  `ignis.runtime.flash_next_plan` line gives them as `trellis_dense_bytes`);
 - on Windows, on the 27B's NVFP4 entries on an RTX 50 or RTX PRO
   card, the **TMA descriptor slots** (`tma_descriptors`): 512 bytes for each of a prompt
   chunk's matrix products (247 on the 27B) at every chunk width from 1,024
