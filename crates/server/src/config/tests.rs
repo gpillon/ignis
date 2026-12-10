@@ -910,6 +910,39 @@ fn the_prefill_dense_activations_are_qwen4s_and_refuse_the_other_models() {
     }
 }
 
+/// GitHub #941: the format of the 8-bit dense prompt products is `auto` unless named, from the flag,
+/// the env var and a file; the switch stays the on/off, so the route the load reads is BF16 whatever
+/// the format while the switch is off, and the format's route once it is on. Until the INT8 route
+/// exists (spec #937's #942), `auto` below compute capability 12 and `int8` keep BF16 in the leaf.
+#[test]
+fn the_prefill_dense_format_picks_the_route_the_switch_turns_on() {
+    use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};
+    assert_eq!(config(&[]).prefill_dense_format, PrefillDenseFormat::Auto);
+    assert_eq!(config(&[]).prefill_dense_route(), Bf16, "nothing named: today's BF16 prompt");
+    let route = |args: &[&str]| config(args).for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_route();
+    assert_eq!(route(&["--model-prefill-dense-activations", "fp8"]), Auto, "on, the format unnamed");
+    assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "fp8"]), Fp8);
+    assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "INT8"]), Int8);
+    assert_eq!(route(&["--model-prefill-dense-format", "int8"]), Bf16, "the format alone does not turn 8-bit on");
+    let env = env_map(&[("IGNIS_MODEL_PREFILL_DENSE_FORMAT", "fp8")]);
+    let from_env = expect_config(resolve(&[], env).expect("resolve"));
+    assert_eq!(from_env.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_format, PrefillDenseFormat::Fp8);
+    let err = refused(&["--model-prefill-dense-format", "bf16"]);
+    assert!(err.contains("--model-prefill-dense-format") && err.contains("bf16") && err.contains("auto"), "{err}");
+}
+
+/// GitHub #941: the format is Qwen4-35B-A3B's alone, as the switch is.
+#[test]
+fn the_prefill_dense_format_is_qwen4s_and_refuses_the_other_models() {
+    let named = config(&["--model-prefill-dense-format", "int8"]);
+    assert!(served_model_for(&named, ModelFamily::Qwen4_35bA3b).is_ok());
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-dense-format") && err.contains(name), "{family:?}: {err}");
+        assert!(served_model_for(&config(&[]), family).is_ok(), "{family:?}: unnamed");
+    }
+}
+
 // ── the speed options: one switch for the options that move bits (GitHub #886) ──
 
 /// The prompt activations a Qwen4-35B-A3B load of `config` runs.

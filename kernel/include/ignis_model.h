@@ -349,8 +349,15 @@ enum ignis_prefill_dense_activations {
   /* FP8: each call's activations quantized per token to E4M3, then the W8A8 GEMM on the
    * block-scaled FP8 tensor cores (ignis_image_gemm.h), on the matrices where that runs faster
    * (kernel/src/flash_next/flash_next_internal.h `takes_fp8_activations`); moves bits. Qwen4-35B-A3B's
-   * program alone, on a card of compute capability 12.0, which holds the GEMM. */
+   * program alone, on a card of compute capability 12.0, which holds the GEMM. GitHub #941: the
+ * shared expert's gate/up and down products take FP8 activations on the same calls (the
+ * measurement switch IGNIS_PREFILL_SHARED_FP8=0 holds them at BF16, the route of #880). */
   IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8 = 1,
+  /* GitHub #941 (spec #937): the 8-bit route by the card's capability: FP8 on compute capability
+   * 12, and below it BF16 until the INT8 route exists (#942). Never refused for the card. */
+  IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO = 2,
+  /* GitHub #941: the INT8 route (#942): BF16 until it exists. */
+  IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8 = 3,
 };
 
 /* GitHub #514: the gated delta net prefill route, which no load option

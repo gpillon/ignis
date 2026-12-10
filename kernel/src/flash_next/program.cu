@@ -225,6 +225,12 @@ std::size_t prefill_vision_inputs_bytes(const FlashNextModel &fn) {
          aligned(media_row_count(fn) * sizeof(int32_t));
 }
 
+// GitHub #941: the rows the shared expert's FP8 workspace holds: the widest call a prompt chunk makes,
+// the load's rows or its prefill chunk, or its solo width under the solo read's loan.
+int32_t shared_fp8_rows(const FlashNextModel &fn) {
+  return std::max({fn.rows(), static_cast<int32_t>(fn.prefill_chunk_tokens), static_cast<int32_t>(fn.solo_tokens)});
+}
+
 Sizes plan_sizes(const FlashNextModel &fn) {
   const Geometry &g = fn.g;
   const ignis_moe_geometry moe = g.moe();
@@ -275,6 +281,9 @@ Sizes plan_sizes(const FlashNextModel &fn) {
     const int32_t widest = std::max({g.hidden, g.gdn_value_heads * g.gdn_head_dim, g.q_heads * g.head_dim});
     s.prefill_scratch += fp8_activation_bytes(chunk, widest);
   }
+  // GitHub #941: the shared expert's own workspace, on the MoE line (its branch runs beside the
+  // router and the experts, which take the prefill scratch).
+  if (fn.shared_fp8) s.moe += aligned(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
   // GitHub #558 (ADR 0087): a vision load's prefill chunk inputs ride in the decode graph scratch,
   // which already holds them at any chunk a card serves (a round's scratch is megabytes, the
   // inputs 160 KiB at an 8,192-token chunk with MTP), so the line is a text load's; past that it
@@ -465,9 +474,11 @@ std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
 
 // GitHub #881: ignis_moe_shared_expert on the six-bit form: up to its GEMV's rows that GEMV's SwiGLU
 // and down projection, past them the three's E4M3 codes staged (MoeWeights::shared_stage) and the
-// FP8 shared expert on them. An empty string, or what failed.
+// FP8 shared expert on them. GitHub #941: with `fp8_workspace` (a prompt chunk of a load that runs the
+// shared expert on FP8 activations), that FP8 shared expert runs on FP8 activations, on the codes the
+// staging wrote, as the FP8 matrix of the rounded codes would. An empty string, or what failed.
 std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w, const void *x, uint32_t tokens,
-                             void *h, float *shared, cudaStream_t side) {
+                             void *h, float *shared, cudaStream_t side, void *fp8_workspace = nullptr) {
   const uint32_t inter = moe.intermediate, hidden = moe.hidden;
   if (tokens <= IGNIS_F6_MAX_TOKENS) {
     const ignis_fp8_segment down{w.shared_down, hidden, shared};
@@ -485,6 +496,13 @@ std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w,
       ignis_f6_to_fp8(w.shared_up, inter, hidden, up, side) != 0 ||
       ignis_f6_to_fp8(w.shared_down, hidden, inter, down, side) != 0) {
     return ignis_f6_linear_last_error();
+  }
+  if (fp8_workspace != nullptr) {
+    if (fn_shared_expert_fp8(gate, up, down, static_cast<int32_t>(hidden), static_cast<int32_t>(inter), x,
+                             static_cast<int32_t>(tokens), fp8_workspace, h, shared, side) != 0) {
+      return fn_last_error();
+    }
+    return {};
   }
   if (ignis_moe_shared_expert(&moe, gate, up, down, x, tokens, h, shared, side) != 0) return ignis_moe_last_error();
   return {};
@@ -635,8 +653,20 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
               branch_error = shared_expert_f6(moe, layer.moe, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                               static_cast<uint32_t>(std::min(step, rows - first)),
                                               static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
-                                              shared + at * g.hidden, side);
+                                              shared + at * g.hidden, side,
+                                              batch.fp8_activations && fn.shared_fp8 ? fn.shared_fp8_workspace->p
+                                                                                     : nullptr);
               if (!branch_error.empty()) return -1;
+            } else if (shared_expert_takes_fp8(batch.fp8_activations, fn.shared_fp8, std::min(step, rows - first))) {
+              // GitHub #941: a prompt chunk's shared expert on FP8 activations.
+              if (fn_shared_expert_fp8(layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down, g.hidden,
+                                       g.shared_intermediate, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
+                                       std::min(step, rows - first), fn.shared_fp8_workspace->p,
+                                       static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
+                                       shared + at * g.hidden, side) != 0) {
+                branch_error = fn_last_error();
+                return -1;
+              }
             } else if (ignis_moe_shared_expert(&moe, layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down,
                                         static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                         static_cast<uint32_t>(std::min(step, rows - first)),
@@ -1237,9 +1267,9 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
   // GitHub #880: FP8 activations for a prompt chunk's dense matrices, Qwen4-35B-A3B's alone: they move
   // bits, and Flash-Next keeps its bits until its quality checks run on them.
   if (options != nullptr && options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16) {
-    if (options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8) {
+    if (options->prefill_dense_activations > IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8) {
       *error = "prefill_dense_activations " + std::to_string(options->prefill_dense_activations) +
-               " is neither BF16 (0) nor FP8 (1)";
+               " is none of BF16 (0), FP8 (1), auto (2) or INT8 (3)";
       return nullptr;
     }
     if (fn->g.hidden != kQwen4Heads.hidden || fn->g.q_heads != kQwen4Heads.q_heads) {
@@ -1247,7 +1277,16 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
                "BF16 activations)";
       return nullptr;
     }
-    fn->prompt_fp8 = true;
+    // GitHub #941: the route by the card's capability (flash_next_internal.h's prompt_route_is_fp8):
+    // FP8 named runs, and a card with no image of the GEMM refuses it by name at the prepare below.
+    int device = 0, compute_major = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      (void)cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, device);
+    }
+    fn->prompt_fp8 = prompt_route_is_fp8(options->prefill_dense_activations, compute_major);
+    // The shared expert joins the matrices unless the measurement switch holds it at BF16.
+    const char *shared_env = std::getenv("IGNIS_PREFILL_SHARED_FP8");
+    fn->shared_fp8 = fn->prompt_fp8 && !(shared_env != nullptr && shared_env[0] == '0');
   }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
@@ -1297,7 +1336,8 @@ ignis_model_reservations reserved(const ignis_model &model) {
   for (const auto *buffer : {&fn.residual, &fn.x, &fn.y, &fn.injections, &fn.token_ids, &fn.slots, &fn.positions,
                              &fn.ngram_rows, &fn.moe_workspace, &fn.moe_acc, &fn.router_ids, &fn.router_weights,
                              &fn.router_logits, &fn.lookahead_ids, &fn.lookahead_weights, &fn.lookahead_logits,
-                             &fn.shared_h, &fn.shared_out, &fn.mtp_tokens, &fn.mtp_slots}) {
+                             &fn.shared_h, &fn.shared_out, &fn.shared_fp8_workspace, &fn.mtp_tokens,
+                             &fn.mtp_slots}) {
     out.activation_bytes += bytes(*buffer);
   }
   out.verify_round_bytes = fn.verify != nullptr ? fn.verify->device_bytes() : 0;
@@ -1522,6 +1562,11 @@ int32_t finish_load(ignis_model &model, std::string *error) {
       fn.shared_out = buffer(rows * g.hidden * sizeof(float));
       // GitHub #558 (ADR 0087): a vision load's rope deltas, after the positions (positions_bytes).
       if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
+    }
+    // GitHub #941: the shared expert's FP8 workspace, outside the solo read's block (a view of the
+    // loan would not hold it), at the widest chunk the load runs.
+    if (fn.shared_fp8) {
+      fn.shared_fp8_workspace = buffer(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
     }
     fn.round_inputs = std::make_unique<ninfer::PinnedHostBuffer>(round_inputs_layout(fn).total);
   } catch (const std::exception &e) {

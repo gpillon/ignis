@@ -65,10 +65,13 @@ is named.
 
 ### `FP8 prefill dense activations run on the W8A8 GEMM, which this card has no image of (compute capability 12.0 alone); prefill_dense_activations 0 keeps BF16`
 
-Qwen4-35B-A3B was started with `--model-prefill-dense-activations fp8` on a
+Qwen4-35B-A3B was started with `--model-prefill-dense-activations fp8` and
+`--model-prefill-dense-format fp8` on a
 card other than an RTX 50 or RTX PRO card (compute capability 12.0), whose FP8
 tensor cores the option's GEMM runs on. The load is refused before it serves.
 Unset the option, or name `bf16`: the prompt then runs as it does by default.
+With the format left at `auto` the load starts on such a card, and the prompt
+keeps BF16 activations.
 On the 27B and Flash-Next a named value is refused before the load instead,
 naming the option and the model, whatever the card: the option is
 Qwen4-35B-A3B's alone.

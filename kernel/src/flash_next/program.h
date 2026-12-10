@@ -163,6 +163,9 @@ struct FlashNextModel {
   // GitHub #880: a Qwen4-35B-A3B load's prompt chunks take FP8 activations in their dense FP8
   // matrices (ignis_model.h's prefill_dense_activations; Batch::fp8_activations).
   bool prompt_fp8 = false;
+  // GitHub #941: the shared expert's prompt products take them too (fn_shared_expert_fp8), unless
+  // IGNIS_PREFILL_SHARED_FP8=0 holds them at BF16, the route of #880.
+  bool shared_fp8 = false;
   // GitHub #931: a load's prompt chunks score the indexer's blocks on the tensor cores, set by
   // finish_load from IGNIS_FN_INDEXER_MMA (Batch::indexer_mma).
   bool prompt_indexer_mma = true;
@@ -217,6 +220,9 @@ struct FlashNextModel {
   std::unique_ptr<ninfer::DeviceBuffer> lookahead_logits;
   std::unique_ptr<ninfer::DeviceBuffer> shared_h;
   std::unique_ptr<ninfer::DeviceBuffer> shared_out;
+  // GitHub #941: the shared expert's FP8 activations' workspace (shared_fp8_bytes); null unless
+  // shared_fp8.
+  std::unique_ptr<ninfer::DeviceBuffer> shared_fp8_workspace;
   // GitHub #557: a vision load's embedding pool -- its bytes and whether it is in mapped host
   // memory (the vision residency), allocated by finish_load as the handle's `vision_pool`
   // (model_internal.h, the 27B's) -- and a round's rope deltas (I32 [decode_lanes], staged with
