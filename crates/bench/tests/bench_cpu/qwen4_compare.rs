@@ -671,6 +671,55 @@ fn at_16gb_each_start_plans_the_cards_budget_for_the_cuda_context_its_load_measu
     assert_eq!(exit_code(&ran.record), 1, "{}", ran.text);
 }
 
+/// GitHub #936: at `--12gb` each start runs a 12 GB card's plan, the analog
+/// of `--16gb`: the `rtx-12gb` profile, the whole context, the class's 4
+/// lanes and its 4,096-token chunk, the solo width pinned to it on both
+/// builds, and the RTX 5070's budget (11.81 GB, spec #853's rental) less its
+/// CUDA context plus this host's: 11,670,408,320 bytes for the rest, a load
+/// that measured another context starting again on it, once.
+#[test]
+fn at_12gb_each_start_plans_a_12_gb_cards_budget_at_its_lanes_and_chunk() {
+    let opts = Options { simulated_12gb: true, kernels: false, ..options("twelve") };
+    let ran = run(&opts, |fake| {
+        fake.plan = |_, _| Some((262_656, 5_240_000_000, ""));
+        fake.context = |_| Some(450_000_000);
+    });
+    let budget = |args: &[String]| flag(args, "--vram-budget-bytes").unwrap().to_string();
+    let (guessed, measured) = ("12123004032".to_string(), "12120408320".to_string());
+    let started: Vec<(usize, String)> = ran.started.iter().map(|(b, a)| (*b, budget(a))).collect();
+    assert_eq!(started, [(0, guessed), (0, measured.clone()), (1, measured.clone()), (1, measured.clone()), (0, measured)]);
+    for (build, args) in &ran.started {
+        let pairs = [
+            ("--profile", "rtx-12gb"),
+            ("--model-max-context", "262144"),
+            ("--spec-decode-lanes", "4"),
+            ("--spec-draft-tokens", "2"),
+            ("--model-prefill-chunk", "4096"),
+            ("--model-prefill-chunk-solo", "4096"),
+        ];
+        for (name, value) in pairs {
+            assert_eq!(flag(args, name), Some(value), "build {build}: {args:?}");
+        }
+        assert!(flag(args, "--kv-disk-path").is_some_and(|p| Path::new(p).starts_with(&opts.out)), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--vision-enabled"), "{args:?}");
+    }
+    for start in &ran.record.starts {
+        assert!(start.void.is_empty() && start.errors.is_empty(), "{start:?}");
+    }
+    let plan = "- before: a budget of 12,120,408,320 B (its CUDA context 450,000,000 B), 262,144 tokens of context, 4 lanes, a solo width of 4,096, an expert cache of 5,240,000,000 B\n";
+    assert!(ran.text.contains(plan), "{}", ran.text);
+    assert!(ran.text.contains("A 12 GB card's plan, simulated by a VRAM budget"), "{}", ran.text);
+
+    // A load whose context moves from one start to the next misses the 12 GB card's plan, by its name.
+    let opts = Options { simulated_12gb: true, kernels: false, ..options("twelve-missed") };
+    let ran = run(&opts, |fake| {
+        fake.plan = |_, _| Some((262_656, 5_240_000_000, ""));
+        fake.context = |n| Some(450_000_000 + n as u64);
+    });
+    let missed = "the load did not plan a 12 GB card's budget: its budget less its CUDA context of 450000001 bytes is not 11670408320 bytes";
+    assert_eq!(ran.record.starts[0].void, [missed], "{:?}", ran.record.starts[0]);
+}
+
 /// A burst of a read the fake's trace holds, `span_ms` long: 40 ms of the
 /// router and of a dense matrix product each, projected onto the RTX 5060 Ti
 /// at four and five times, 10 ms idle with a copy in flight and 10 with
