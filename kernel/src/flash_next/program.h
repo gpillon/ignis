@@ -76,6 +76,14 @@ bool fixed_slots_switch();
 // std::invalid_argument, naming the variable, on any other value.
 bool indexer_mma_switch();
 
+// GitHub #932: the measurement switch IGNIS_FN_PROMPT_PAIRS, read at each load
+// of a model that runs the Pairs form (heads.h reads_prompt_pairs): `1`, a
+// load's listed prompt calls attend their rows in pairs (Batch::prompt_pairs,
+// qsa_sparse.h PromptForm::Pairs); unset or `0`, one row at a time, the bits
+// they had before. Throws std::invalid_argument, naming the variable, on any
+// other value.
+bool prompt_pairs_switch();
+
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
 struct Sizes {
@@ -149,6 +157,9 @@ struct FlashNextModel {
   // GitHub #931: a load's prompt chunks score the indexer's blocks on the tensor cores, set by
   // finish_load from IGNIS_FN_INDEXER_MMA (Batch::indexer_mma).
   bool prompt_indexer_mma = true;
+  // GitHub #932: a load's listed prompt calls attend their rows in pairs, set by finish_load from
+  // IGNIS_FN_PROMPT_PAIRS on a load that reads it (Batch::prompt_pairs).
+  bool prompt_pairs = false;
   Sizes sizes;
   // GitHub #934 (ADR 0113): the solo read's loan. On a load whose residency names the solo read's
   // block, the widths its buffers are carved at -- the prefill chunk (`narrow_tokens`), and the

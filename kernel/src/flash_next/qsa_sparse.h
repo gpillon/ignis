@@ -160,15 +160,13 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 // with a dense selection, every key up to the row's own. The Staged walk, one split a row at any
 // width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
 // GEMV's projections, other K/V bits); the output gate is gate()'s. A dense selection takes the Dense
-// form (PromptForm), a listed one the PerRow form, or the Pairs form while prompt_pairs() is on.
+// form (PromptForm), a listed one the PerRow form, or the Pairs form where `batch.prompt_pairs` names
+// it (GitHub #932: the load's IGNIS_FN_PROMPT_PAIRS, read once at load, program.h prompt_pairs_switch).
+// The Pairs form is off by default: with the gathers through L1 its gain at a real prompt's overlap
+// (~60% of a pair's blocks shared) is ~4% of the attention at 2,048 and 4,096 rows and none at 8,192,
+// and it moves bits.
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
-// GitHub #932: whether a listed prompt call takes the Pairs form, by the switch IGNIS_FN_PROMPT_PAIRS,
-// read at each call: `1`, the Pairs form; unset (or empty) or `0`, the PerRow form, whose bits the call
-// had before. Off by default: with the gathers through L1 the Pairs form's gain at a real prompt's
-// overlap (~60% of a pair's blocks shared) is ~4% of the attention at 2,048 and 4,096 rows and none at
-// 8,192, and it moves bits. Throws std::invalid_argument, naming the variable, on any other value.
-bool prompt_pairs();
 // attend_prompt's two forms on a dense selection, the same bits on any call (GitHub #891's follow-up: a
 // prompt of up to 2,048 tokens shares its K/V tiles between rows again, as on S2's dense kernel, its
 // reads #891's):

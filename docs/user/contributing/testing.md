@@ -421,10 +421,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   whose neighbour is outside the chunk keeps the one-row form's bits
   (`ignis_kernel_flash_next_sparse_attention_qwen4_test`), so under `1` a
   chunk cut between two neighbours moves both rows' bits, as a cut off the
-  gated delta net's 64-token steps moves a prompt's anyway. Read at each
-  attention call, so a graph keeps the form its capture read; any other
-  value fails the call, naming the variable. Flash-Next and the 27B never
-  read it.
+  gated delta net's 64-token steps moves a prompt's anyway. A Qwen4-35B-A3B
+  load reads it at each load; any other value refuses that load, naming the
+  variable. Flash-Next and the 27B never read it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection

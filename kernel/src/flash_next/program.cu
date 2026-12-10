@@ -976,6 +976,8 @@ bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", t
 
 bool indexer_mma_switch() { return ignis::named_switch("IGNIS_FN_INDEXER_MMA", true, {{"0", false}, {"1", true}}); }
 
+bool prompt_pairs_switch() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1317,6 +1319,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
     // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
     fn.prompt_indexer_mma = indexer_mma_switch();
+    // GitHub #932: so is IGNIS_FN_PROMPT_PAIRS, on a load whose prompt chunks run the Pairs form.
+    fn.prompt_pairs = reads_prompt_pairs(g) && prompt_pairs_switch();
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
@@ -1708,6 +1712,8 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
       // `0`; the MTP head's entries (below) append their keys and score nothing.
       batch.indexer_mma = fn.prompt_indexer_mma;
+      // GitHub #932: a listed attention call attends its rows in pairs under the load's switch.
+      batch.prompt_pairs = fn.prompt_pairs;
       // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place.
       batch.gdn_prefill_ours = model->gdn_prefill_ours;
       batch.prompt_slot = seq->slot;

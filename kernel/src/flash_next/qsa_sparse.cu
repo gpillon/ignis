@@ -20,7 +20,6 @@
 
 #include "heads.h"
 
-#include "../process_environment.h"
 #include "ops/kernel/hq_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -1631,12 +1630,10 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream) {
   const PromptForm form =
       selection.dense ? static_cast<PromptForm>(g_dense_prompt_form.load(std::memory_order_relaxed))
-      : prompt_pairs() ? PromptForm::Pairs
-                       : PromptForm::PerRow;
+      : batch.prompt_pairs ? PromptForm::Pairs
+                           : PromptForm::PerRow;
   return attend_prompt_form(form, g, rows, batch, q, selection, out, stream);
 }
-
-bool prompt_pairs() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
 
 void set_dense_prompt_form(PromptForm form) {
   g_dense_prompt_form.store(static_cast<int32_t>(form), std::memory_order_relaxed);
