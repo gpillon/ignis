@@ -24,9 +24,11 @@
 // arithmetic as torch runs it (cos/sin times the table's YaRN attention factor rounded to BF16,
 // each product rounded to BF16, then their sum), with the checkpoint's fp32 frequency table (1.0f / (float)theta^(2i/rotary), which is not
 // (float) of the double table for 15 of the 32 pairs) and phi = fp32(position) * inv_freq in fp32;
-// the pooled key's mean in fp32 rounded to BF16; dot products exact BF16 products summed in fp32;
-// the 1/sqrt(head_dim) applied as torch CUDA applies a division by a host scalar (a multiplication
-// by its fp32 reciprocal).
+// the pooled key's mean in fp32 rounded to BF16; dot products exact BF16 products summed in fp32
+// (in order on the decode route; GitHub #931: a prompt chunk's on BF16 tensor cores with fp32
+// accumulation, k ascending in steps of 16, each step summed in the unit's own order); the
+// 1/sqrt(head_dim) applied as torch CUDA applies a division by a host scalar (a multiplication by
+// its fp32 reciprocal).
 //
 // The tie rule (documented, kernel/tests/fixtures/flash_next_indexer/): the k largest scores, and
 // among scores equal to the k-th the LOWEST block indices -- torch CUDA topk's gather order, the
@@ -118,7 +120,10 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
 //   prepare_queries: q [rows][heads][kHeadDim] BF16, normed and roped at the row's rotation (the
 //          batch's three axes, its position plus its lane's rope delta, or its position);
 //   score: scores [rows][score_stride] fp32 for every complete visible block of the row (columns
-//          past the row's block count are not written); max_blocks bounds the grid (host);
+//          past the row's block count are not written); max_blocks bounds the grid (host). With
+//          batch.indexer_mma (GitHub #931), a call whose rows stay in one lane (more than one
+//          token a lane, or one lane) scores on the tensor cores, its grid sized from the current
+//          device's SM count; every other call keeps the CUDA cores' route, decode's bits;
 //   select_blocks: the row's token list into tokens[row][selection_width] / counts[row]: every
 //          visible token when it has at most budget / compress blocks, else the selected blocks'
 //          tokens then its incomplete block's, ascending; -1 past counts[row].

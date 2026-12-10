@@ -69,6 +69,13 @@ uint32_t max_decode_lanes();
 // Throws std::invalid_argument, naming the variable, on any other value.
 bool fixed_slots_switch();
 
+// GitHub #931: the measurement switch IGNIS_FN_INDEXER_MMA, read at each load
+// (process_environment.h): unset or `1`, a load's prompt chunks score the QSA
+// indexer's blocks on the tensor cores (Batch::indexer_mma); `0`, on the CUDA
+// cores as before, the comparison a measurement of the route needs. Throws
+// std::invalid_argument, naming the variable, on any other value.
+bool indexer_mma_switch();
+
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
 struct Sizes {
@@ -139,6 +146,9 @@ struct FlashNextModel {
   // GitHub #880: a Qwen4-35B-A3B load's prompt chunks take FP8 activations in their dense FP8
   // matrices (ignis_model.h's prefill_dense_activations; Batch::fp8_activations).
   bool prompt_fp8 = false;
+  // GitHub #931: a load's prompt chunks score the indexer's blocks on the tensor cores, set by
+  // finish_load from IGNIS_FN_INDEXER_MMA (Batch::indexer_mma).
+  bool prompt_indexer_mma = true;
   Sizes sizes;
 
   // The rows every activation buffer holds: a chunk's, or a round's widest call.

@@ -17,14 +17,17 @@
 //   y = out_proj(o)
 //
 // The projections are fn_linear; the recurrence is the vendored ninfer op, which takes both models'
-// head counts; the convolution, the gating and the sigmoid-gated norm are ours
+// head counts, or on a prompt chunk of 64 tokens or more under the load's route (Batch::
+// gdn_prefill_ours, GitHub #933) ignis's own GDN prefill, the 27B's (kernel/src/gdn_prefill.h),
+// which takes them too; the convolution, the gating and the sigmoid-gated norm are ours
 // (the vendored convolution reads its weight tap-major, the 27B's gating takes FP32 A_log /
 // dt_bias, its norm gates with SiLU).
 //
 // A call is either one token per lane (decode, and a one-token prefill chunk), whose recurrence
 // runs on the vendored snapshot form, reading and writing each lane's state at its slot from
 // device memory (graph-safe); or one lane of several tokens (prefill, eager), whose recurrent
-// state is gathered from its slot into scratch, advanced by the plain form and scattered back. The
+// state is gathered from its slot into scratch, advanced by the plain form and scattered back (on
+// ignis's own GDN prefill with the lane's slot named, Batch::prompt_slot, advanced in place). The
 // convolution reads and writes the lane's taps at its slot in both.
 
 #pragma once
