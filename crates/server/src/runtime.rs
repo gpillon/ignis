@@ -1501,8 +1501,9 @@ pub fn log_flash_next_expert_lend(
 /// the solo width the plan reserves for the whole load, as before (a solo
 /// width no wider than the chunk, a load that does not lend or holds every
 /// expert, or `IGNIS_SOLO_LOAN=0`).
-pub fn log_flash_next_solo_loan(prefill_chunk: u32, solo_width: u32, loan: Option<ignis_core::flash_next::SoloLoan>) {
-    let (narrow_bytes, lent_bytes) = loan.map_or((0, 0), |loan| (loan.narrow_bytes, loan.lent_bytes));
+/// `loan` is the program's buffers at the chunk and the loan, in bytes.
+pub fn log_flash_next_solo_loan(prefill_chunk: u32, solo_width: u32, loan: Option<(u64, u64)>) {
+    let (narrow_bytes, lent_bytes) = loan.unwrap_or((0, 0));
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
         name: "ignis.runtime.solo_loan",
@@ -2492,7 +2493,11 @@ pub(crate) fn flash_next_load(
         &cat,
         load_pools.cache.staging_ring_bytes,
     );
-    log_flash_next_solo_loan(shape.prefill_chunk, shape.solo_width(), options.solo_loan);
+    log_flash_next_solo_loan(
+        shape.prefill_chunk,
+        shape.solo_width(),
+        options.solo_loan.map(|loan| (loan.narrow_bytes, loan.lent_bytes)),
+    );
     // Spec flash-next/05: what one sequence's reusable state costs, derived
     // from the topology -- the image a retained slot or a blob holds, and
     // what each token adds to the pages.

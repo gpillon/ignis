@@ -15,9 +15,9 @@ the scratch is a **loan**, for the **solo read** alone, beside ADR 0107's lendin
   between them, and is cut into lent LRU slots with the ring (ADR 0107): every prefill and encode hands both back,
   and the first decode round lends both. A span wider than the chunk carves the program's buffers over the narrow
   part and the loan, and carves them back at the chunk when it ends, so a captured round reads the same addresses.
-- **From the LRU alone.** ADR 0107's rules hold: no fixed expert is lent or evicted, and a prefill moves no
-  extent. Nothing writes while the loan is out (a lane decode-ready ends the solo read), so the cache is never
-  below its floor (ADR 0045) while anything writes.
+- **From the LRU alone.** The fixed part is the one the cache keeps without the loan, and ADR 0107's rules hold:
+  no fixed expert is lent or evicted, and a prefill moves no extent. Nothing writes while the loan is out (a lane
+  decode-ready ends the solo read), so the cache is never below its floor (ADR 0045) while anything writes.
 - **Every output bit stays.** The solo read runs the kernels at the width the scratch planned at load ran, on the
   cache that plan gave. `IGNIS_SOLO_LOAN=0` is that plan, for a comparison.
 - **Where it runs.** A load whose experts stream, which lends, and whose solo width is wider than its chunk. A

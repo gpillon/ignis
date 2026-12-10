@@ -264,7 +264,10 @@ fn the_residency_descriptor_is_the_leaf_s_layout() {
     assert_eq!(offset_of!(ResidencyDesc, pinned), 160);
     assert_eq!(offset_of!(ResidencyDesc, rebalance), 192);
     assert_eq!(offset_of!(ResidencyDesc, lend), 248);
-    assert_eq!(size_of::<ResidencyDesc>(), 288);
+    // GitHub #934: the solo read's block after it.
+    assert_eq!(offset_of!(ResidencyDesc, solo_narrow_bytes), 288);
+    assert_eq!(offset_of!(ResidencyDesc, solo_lent_bytes), 296);
+    assert_eq!(size_of::<ResidencyDesc>(), 304);
     assert_eq!(offset_of!(RebalanceDesc, extent_bytes), 8);
     assert_eq!(offset_of!(RebalanceDesc, max_slots), 20);
     assert_eq!(size_of::<RebalanceDesc>(), 56);
