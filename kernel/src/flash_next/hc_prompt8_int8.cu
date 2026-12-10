@@ -174,7 +174,7 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   plan.split = p.split > 0 ? p.split : split_for(tiles, sms);
   if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;
   // A split of kSegments sums its partials across clusters where the device runs them: by Auto where
-  // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, L943 round 2: its
+  // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, #943: its
   // tail is the last CTA's sum; with two CTAs an SM the global sum timed faster), by Cluster (the
   // tests) wherever.
   const int32_t clusters = g_clusters[unit(format)][device].load();

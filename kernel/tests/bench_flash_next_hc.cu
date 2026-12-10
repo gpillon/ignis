@@ -361,7 +361,7 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
             return up_call(w[static_cast<std::size_t>(call++ % sets)]);
           }));
           h8::set_reference(false);
-          // The down call's forms (L943 round 2): its split tiles' partials from global memory (the
+          // The down call's forms (#943): its split tiles' partials from global memory (the
           // device's split) and across clusters (a split of eight).
           for (int v = 0; v < 2; ++v) {
             const h8::PartialSum sum = v == 0 ? h8::PartialSum::Global : h8::PartialSum::Cluster;

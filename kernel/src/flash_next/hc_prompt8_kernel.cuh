@@ -78,7 +78,7 @@ constexpr int kBK = 128;  // K bytes a down stage
 
 // Eight warps a CTA, two CTAs an SM (Nsight Compute, #943: with four warps a CTA, 1.5 warps a
 // scheduler waited on their MMA chains and loads, the L2 at half its rate and issue at a tenth). A
-// 64 x 128 tile on 64-byte stages timed slower at every width (L943 round 2: its last CTA sums twice
+// 64 x 128 tile on 64-byte stages timed slower at every width (#943: its last CTA sums twice
 // the partials, 21.9 against 18.1 us a 1,024-row wave).
 struct DownTile {
   static constexpr int BM = 64, BN = 64, WM = 2, WN = 4, STAGES = 3, BK = kBK;
@@ -180,7 +180,7 @@ __device__ __forceinline__ void down_out(const Down &p, int t, int col, float to
 
 // The cluster barrier, from compute capability 9.0 (the down kernel calls these there alone): arrive
 // releasing this CTA's shared-memory writes to the cluster (on sm_120 a MEMBAR.ALL.GPU, the ISA's one
-// fence for it), or relaxed where nothing is to be released (L943 round 2's Nsight Compute capture:
+// fence for it), or relaxed where nothing is to be released (#943's Nsight Compute capture:
 // cooperative_groups' sync fenced at both), then wait.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void cluster_barrier_release() {
@@ -353,8 +353,8 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
     // A split of kSegments, the tile's CTAs one cluster, CTA z (cluster rank z) holding sub-segment z's
     // partial: each puts its partial in its drained stages, then sums rows [rank * BM / kSegments, ..)
     // of the tile from every CTA's shared memory in rank order, from zero, as the last CTA sums the
-    // global partials, with no partials through L2 and no last CTA alone: a narrow call's tail (L943
-    // round 2, FP8 at 64, 128 and 256 rows: 7.0, 7.1 and 8.3 against 9.0, 9.0 and 9.5 us; from 384
+    // global partials, with no partials through L2 and no last CTA alone: a narrow call's tail (#943,
+    // FP8 at 64, 128 and 256 rows: 7.0, 7.1 and 8.3 against 9.0, 9.0 and 9.5 us; from 384
     // rows, where the grid holds two CTAs on some SMs, the global sum is the faster).
     static_assert(T::BM * kRow * 4 <= T::SMEM, "a partial fits the stages");
     static_assert(T::BM / kSegments == T::THREADS / 32 && T::BN == 64, "a warp a row of the CTA's slice, two outputs a lane");
