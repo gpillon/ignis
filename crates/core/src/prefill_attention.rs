@@ -168,16 +168,19 @@ impl fmt::Display for PrefillDenseActivations {
     }
 }
 
-/// The 27B's gated delta net prefill route (GitHub #514), which no load option
-/// names: the leaf decides it once per load from the card's generation, or from
-/// the measurement switch `IGNIS_GDN_PREFILL`, and reports it
+/// The gated delta net prefill route (GitHub #514), which no load option
+/// names: the leaf decides it once per load from the card's generation and the
+/// model (GitHub #933: the 27B's and Qwen4-35B-A3B's ours where the generation
+/// runs it, Flash-Next's the vendored kernels), or from the measurement switch
+/// `IGNIS_GDN_PREFILL`, and reports it
 /// ([`crate::model_load::Model::gdn_prefill`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GdnPrefill {
     /// The vendored chunked kernels: what `IGNIS_GDN_PREFILL=vendored` names.
     Vendored,
     /// ignis's own kernels in full-rate forms: what every card runs unless the
-    /// switch names the other (on Blackwell since GitHub #536, by #514's rule).
+    /// switch names the other (on Blackwell since GitHub #536, by #514's rule),
+    /// Flash-Next's GDN layers only when the switch names them (GitHub #933).
     Ours,
 }
 
