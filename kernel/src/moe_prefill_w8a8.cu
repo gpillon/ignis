@@ -27,6 +27,7 @@
 // A row's result depends on that row only (its scales, its sums, an MMA row's independence):
 // the rows beside it in a call, and so where a prompt is cut into calls, move no bit.
 
+#include "int8_quant.cuh"
 #include "moe_workspace.cuh"
 #include "trellis_decode.cuh"
 
@@ -78,17 +79,18 @@ __device__ __forceinline__ int pair_offset(int j) { return 4 * (j & 3) + 2 * (j 
 // Quantizes a lane's 4 rotated inputs (128 * blk + 4 lane + q) of one row into `dst` (the row's
 // 128 bytes of this block, in MMA order); returns the row's scale s and sets `sum_q` (warp-wide).
 // An input that is not finite traps, as a non-finite contribution does on the F16 route: as an
-// int8 code it would become a finite wrong number.
+// int8 code it would become a finite wrong number. The block's scale and codes are int8_quant.cuh's
+// A8 rule, every input finite.
 __device__ __forceinline__ float quantize_block(const float (&v)[4], int8_t *dst, int &sum_q) {
   const int lane = threadIdx.x & 31;
-  const bool finite = fabsf(v[0]) <= 3.402823466e38f && fabsf(v[1]) <= 3.402823466e38f &&
-                      fabsf(v[2]) <= 3.402823466e38f && fabsf(v[3]) <= 3.402823466e38f;
+  const bool finite = ignis_int8::finite(v[0]) && ignis_int8::finite(v[1]) && ignis_int8::finite(v[2]) &&
+                      ignis_int8::finite(v[3]);
   if (!__all_sync(0xFFFFFFFFu, finite)) { __trap(); }
   const float amax = warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
-  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+  const ignis_int8::Scale rs = ignis_int8::row_scale(amax, true);
   int q[4];
 #pragma unroll
-  for (int i = 0; i < 4; ++i) q[i] = max(-127, min(127, __float2int_rn(v[i] * inv)));
+  for (int i = 0; i < 4; ++i) q[i] = ignis_int8::code(v[i], rs.inverse);
   int s = q[0] + q[1] + q[2] + q[3];
 #pragma unroll
   for (int m = 16; m > 0; m >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, m);
@@ -99,7 +101,7 @@ __device__ __forceinline__ float quantize_block(const float (&v)[4], int8_t *dst
       static_cast<uint16_t>((q[0] & 0xFF) | ((q[1] & 0xFF) << 8));
   *reinterpret_cast<uint16_t *>(dst + group + pair_offset(j + 1)) =
       static_cast<uint16_t>((q[2] & 0xFF) | ((q[3] & 0xFF) << 8));
-  return amax / 127.0f;
+  return rs.scale;
 }
 
 struct Params {
