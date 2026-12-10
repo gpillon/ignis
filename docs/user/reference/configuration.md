@@ -1021,7 +1021,7 @@ The expert cache's fixed part, the pinned hot set: the calibration-hottest exper
 | Per model | `--qwen38flashnext-vram-expert-lru-bytes`, `--qwen435ba3b-vram-expert-lru-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The expert cache's LRU: the bytes of the cache whose experts move, each with its copy in the expert pool in host RAM. The LRU keeps at least this much, and the fixed part takes the rest, hottest whole experts first; never less than the widest decode step's slots. Not with `pinned_expert_bytes`. Unset, the profile's for the model and the card, else the whole cache is the LRU. A card that holds every expert ignores it.
+The expert cache's LRU: the bytes of the cache whose experts move, each with its copy in the expert pool in host RAM. The LRU keeps at least this much, and the fixed part takes the rest, hottest whole experts first; never less than the widest decode step's slots. With the solo read's loan (a solo width wider than the prefill chunk, on a load that lends its ring) a prompt read at that width while no lane decodes borrows the scratch the width adds from the LRU, for its span alone, and gives it back before any lane decodes: while anything writes the LRU holds these bytes, less what slot sizes round away, and the plan's LRU is them less the loan. Not with `pinned_expert_bytes`. Unset, the profile's for the model and the card, else the whole cache is the LRU. A card that holds every expert ignores it.
 
 ### `vram.expert_rebalance`
 
