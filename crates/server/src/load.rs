@@ -382,7 +382,10 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     // GitHub #886: the speed options this model runs, said at every load of
     // a text model, a start's and a switch's.
     let speed_options = crate::config::speed_options::SpeedOptions::of(config.basis.resolution(), family);
-    speed_options.log();
+    // A Flash-Next program's load says it itself, once the file's dense route is resolved (#944).
+    if !(cfg!(feature = "cuda") && matches!(family, ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b)) {
+        speed_options.log();
+    }
 
     // The thinking budget's forced close (2026-09-24), in this model's own
     // tokens. A tokenizer that splits `</think>` leaves every budget inert:

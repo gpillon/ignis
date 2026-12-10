@@ -118,10 +118,10 @@ after the prompt 1.020x (-0.19 points).
 - **Off** (the default): every option runs at its own field's value, and with
   none named the model runs exactly as a build without the switch.
 - **`auto`**, an option's own default from 0.12.0
-  (`--model-prefill-dense-activations`), counts as off in the start line, the
-  metrics and the Monitor, as the switch did not set it: on the NVFP4 file it
-  runs the option all the same. The load's `ignis.runtime.prompt_routes` line
-  says what it runs.
+  (`--model-prefill-dense-activations`), is said as the route the file gets:
+  on the NVFP4 file the start line, the metrics and the Monitor show `fp8`,
+  on, with the file's default as its source; on the trellis file `bf16`, off.
+  The load's `ignis.runtime.prompt_routes` line says the same.
 - **On**: every option whose own field is not set takes its faster value, on
   a card that runs it. On a card that does not, the option keeps its own
   value and the start line says it is off: the switch never makes a load
@@ -154,9 +154,10 @@ the switch: delete its line to let the switch decide.
   the model takes, with its value and what set it, as the
   `ignis.config.speed_options` event:
   `speed options on: 2 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options)`.
-  With the switch off: `speed options off: 0 of 2 on for Qwen4-35B-A3B; off:
-  model.prefill_dense_activations auto (default), model.dense_six_bit false
-  (default); --speed-options on turns them on`. A model that takes none: `speed options on: none for
+  With the switch off: `speed options off: 1 of 2 on for Qwen4-35B-A3B; on:
+  model.prefill_dense_activations fp8 (the file's default); off:
+  model.dense_six_bit false (default); --speed-options on turns them on`
+  (the NVFP4 file; the trellis file says `bf16 (the file's default)` among the off ones). A model that takes none: `speed options on: none for
   Qwen3.8-27B`.
 - **`GET /v1/config`** shows the switch under `speed.options` and each
   option's value in force in its model's section
