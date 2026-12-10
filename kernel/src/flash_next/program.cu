@@ -290,8 +290,9 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   if (fn.shared_fp8) s.moe += aligned(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
   if (fn.shared_int8) s.moe += aligned(shared_int8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
   // GitHub #942: the INT8 copies of the matrices whose prompt calls take INT8 activations, read off
-  // their shapes (a plan's descriptors give the load's figure).
-  if (fn.prompt_int8) s.int8_copies = int8_copy_bytes(*fn.weights, g.hidden, g.shared_intermediate, fn.shared_int8);
+  // their shapes (a plan's descriptors give the load's figure); GitHub #943: the mixes' on INT8 too.
+  s.int8_copies = int8_copy_bytes(*fn.weights, g.hidden, g.shared_intermediate, fn.prompt_int8, fn.shared_int8,
+                                  fn.prompt_hc == PromptEightBit::Int8);
   // GitHub #558 (ADR 0087): a vision load's prefill chunk inputs ride in the decode graph scratch,
   // which already holds them at any chunk a card serves (a round's scratch is megabytes, the
   // inputs 160 KiB at an 8,192-token chunk with MTP), so the line is a text load's; past that it
@@ -593,7 +594,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The attention sublayer.
     float *inj = injections[next_injections];
     next_injections ^= 1;
-    if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream, launch) != 0) {
+    if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream, launch,
+                        batch.hc_eight_bit) != 0) {
       return fail_pending(where + " attention mix", fn_last_error());
     }
     pending = PendingInject{};
@@ -641,7 +643,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The MoE sublayer.
     float *mlp_inj = injections[next_injections];
     next_injections ^= 1;
-    if (fn_hc_mix_after(g, layer.mlp_hc, pending, residual, rows, x, mlp_inj, scratch, stream, launch) != 0) {
+    if (fn_hc_mix_after(g, layer.mlp_hc, pending, residual, rows, x, mlp_inj, scratch, stream, launch,
+                        batch.hc_eight_bit) != 0) {
       return fail(where + " MoE mix", fn_last_error());
     }
     pending = PendingInject{};
@@ -1066,6 +1069,11 @@ bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", t
 
 bool indexer_mma_switch() { return ignis::named_switch("IGNIS_FN_INDEXER_MMA", true, {{"0", false}, {"1", true}}); }
 
+HcActivations hc_activations_switch() {
+  return ignis::named_switch("IGNIS_PREFILL_HC_ACTIVATIONS", HcActivations::Follow,
+                             {{"bf16", HcActivations::Bf16}, {"fp8", HcActivations::Fp8}, {"int8", HcActivations::Int8}});
+}
+
 Nvfp4Prompt nvfp4_prompt_switches() {
   Nvfp4Prompt p;
   p.static_scales = ignis::named_switch("IGNIS_NVFP4_PROMPT_SCALES", true, {{"static", true}, {"token", false}});
@@ -1311,6 +1319,23 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->shared_fp8 = fn->prompt_fp8 && shared_on;
     fn->shared_int8 = fn->prompt_int8 && shared_on;
   }
+  // GitHub #943: the hyper-connection mixes' prompt products, Qwen4-35B-A3B's alone: unset, the dense
+  // option's activations; IGNIS_PREFILL_HC_ACTIVATIONS names them otherwise.
+  if (fn->g.hidden == kQwen4Heads.hidden && fn->g.q_heads == kQwen4Heads.q_heads) {
+    HcActivations hc = HcActivations::Follow;
+    try {
+      hc = hc_activations_switch();
+    } catch (const std::invalid_argument &e) {
+      *error = e.what();
+      return nullptr;
+    }
+    fn->prompt_hc_named = hc != HcActivations::Follow;
+    // GitHub #942: INT8 named, or the dense products' INT8 route followed, on the load's INT8 copies of
+    // the mixes (int8_prompt.h).
+    fn->prompt_hc = hc == HcActivations::Fp8 || (hc == HcActivations::Follow && fn->prompt_fp8)    ? PromptEightBit::Fp8
+                    : hc == HcActivations::Int8 || (hc == HcActivations::Follow && fn->prompt_int8) ? PromptEightBit::Int8
+                                                                                                    : PromptEightBit::Off;
+  }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
       *error = "Qwen3.8-Flash-Next's plan: trained_positions is 0, and a YaRN table is built from the model's";
@@ -1530,6 +1555,22 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = std::string("ignis_dense_prefill_prepare: ") + ignis_trellis_last_error();
     return -1;
   }
+  // GitHub #943: so do the mixes' 8-bit prompt products. A format IGNIS_PREFILL_HC_ACTIVATIONS named on
+  // a card without its image refuses the load; one the dense option brought keeps BF16 there (the
+  // RTX 5090 under IGNIS_SM120A_ROUTES=0, as the mix's #879 route does).
+  if (fn.prompt_hc != PromptEightBit::Off && !fn_hc_prepare_eight_bit(fn.prompt_hc)) {
+    if (fn.prompt_hc_named) {
+      // GitHub #942: INT8's integer kernels are in every architecture the build holds.
+      *error = fn.prompt_hc == PromptEightBit::Int8
+                   ? std::string("IGNIS_PREFILL_HC_ACTIVATIONS=int8: this card has no image of the mixes' integer "
+                                 "kernels; `bf16` keeps BF16")
+                   : std::string("IGNIS_PREFILL_HC_ACTIVATIONS=fp8 runs on the block-scaled FP8 MMA, which this card "
+                                 "has no image of (compute capability 12.0 alone, and not under "
+                                 "IGNIS_SM120A_ROUTES=0); `bf16` keeps BF16");
+      return -1;
+    }
+    fn.prompt_hc = PromptEightBit::Off;
+  }
   if (!check_cuda(cudaStreamCreate(&model.stream), "cudaStreamCreate", error)) {
     model.stream = nullptr;
     return -1;
@@ -1605,11 +1646,11 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     if (fn.shared_int8) {
       fn.shared_fp8_workspace = buffer(shared_int8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
     }
-    if (fn.prompt_int8) {
+    if (s.int8_copies != 0) {
       fn.int8_copies = buffer(s.int8_copies);
       std::string why;
-      if (make_int8_copies(*fn.weights, g.hidden, g.shared_intermediate, fn.shared_int8, fn.int8_copies->p,
-                           s.int8_copies, nullptr, &why) != 0 ||
+      if (make_int8_copies(*fn.weights, g.hidden, g.shared_intermediate, fn.prompt_int8, fn.shared_int8,
+                           fn.prompt_hc == PromptEightBit::Int8, fn.int8_copies->p, s.int8_copies, nullptr, &why) != 0 ||
           !check_cuda(cudaDeviceSynchronize(), "the INT8 copies", &why)) {
         *error = "the INT8 prompt route's copies: " + why;
         return -1;
@@ -1865,6 +1906,8 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
       // head's entries (below) keep BF16.
       batch.fp8_activations = fn.prompt_fp8 || fn.prompt_int8;
+      // GitHub #943: and the hyper-connection mixes' products in the load's format.
+      batch.hc_eight_bit = fn.prompt_hc;
       // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
       // `0`; the MTP head's entries (below) append their keys and score nothing.
       batch.indexer_mma = fn.prompt_indexer_mma;

@@ -786,7 +786,9 @@ int main() {
       // 8,192-row chunk: 54,591,488 bytes), and nothing else. GitHub #942: INT8 activations (3) plan
       // the same two, and the INT8 copies of the five dense matrices and the shared experts on the
       // dense prefill's line: the five's codes 1,258,291,200 and fp32 row scales 2,129,920, the
-      // shared experts' 125,829,120 and 491,520; `auto` (2) plans the FP8 route on compute
+      // shared experts' 125,829,120 and 491,520, and (GitHub #943, the mixes following the dense
+      // route) the 80 hyper-connection mixes' down and up products, 2,098,176 and 2,129,920 bytes
+      // each: 1,724,989,440 in all; `auto` (2) plans the FP8 route on compute
       // capability 12 and the INT8 one below it. Past INT8 a value is refused by name.
       const auto activations = [&](uint32_t value, ignis_model_reservations *r) {
         const std::vector<ignis_bound_tensor> set = descriptors(trunk);
@@ -818,7 +820,7 @@ int main() {
       ignis_model_reservations int8{}, automatic{};
       const std::string int8_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, &int8);
       check(int8_plan == "(planned)", "Qwen4-35B-A3B plans INT8 prompt activations: \"" + int8_plan + "\"");
-      check(int8.trellis_dense_bytes == 1386741760ULL,
+      check(int8.trellis_dense_bytes == 1724989440ULL,
             "INT8 prompt activations plan the INT8 copies on the dense prefill's line: " +
                 std::to_string(int8.trellis_dense_bytes) + " bytes");
       check(int8.workspace_bytes == fp8.workspace_bytes && int8.activation_bytes == fp8.activation_bytes &&
@@ -863,6 +865,40 @@ int main() {
       check(fma_route == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_INDEXER_MMA=0: got \"" + fma_route + "\"");
       check(the_27b_route_plan == "(planned)",
             "the 27B plans whatever IGNIS_FN_INDEXER_MMA says: got \"" + the_27b_route_plan + "\"");
+      // GitHub #943: so is IGNIS_PREFILL_HC_ACTIVATIONS; `fp8` and `bf16` plan what the switch unset does
+      // (the 8-bit route's codes ride the mix's own scratch); GitHub #942: `int8` plans the 80 mixes'
+      // INT8 copies on the dense prefill's line, 338,247,680 bytes, and nothing else, and `bf16` under
+      // INT8 dense products leaves the copies of the dense matrices and shared experts alone.
+      set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "fp16");
+      const std::string unknown_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_hc_plan = plan_27b();
+      set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "int8");
+      ignis_model_reservations hc_int8{}, dense_int8_hc_bf16{};
+      const std::string int8_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &hc_int8);
+      ignis_model_reservations hc_fp8{}, hc_bf16{};
+      set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "fp8");
+      const std::string fp8_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &hc_fp8);
+      set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "bf16");
+      const std::string bf16_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &hc_bf16);
+      const std::string int8_dense_bf16_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, &dense_int8_hc_bf16);
+      set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", nullptr);
+      check(unknown_hc.find("IGNIS_PREFILL_HC_ACTIVATIONS") != std::string::npos,
+            "an IGNIS_PREFILL_HC_ACTIVATIONS the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_hc + "\"");
+      check(the_27b_hc_plan == "(planned)",
+            "the 27B plans whatever IGNIS_PREFILL_HC_ACTIVATIONS says: got \"" + the_27b_hc_plan + "\"");
+      check(int8_hc == "(planned)" && hc_int8.trellis_dense_bytes == 338247680ULL &&
+                hc_int8.workspace_bytes == bf16.workspace_bytes && hc_int8.activation_bytes == bf16.activation_bytes,
+            "IGNIS_PREFILL_HC_ACTIVATIONS=int8 plans the mixes' INT8 copies and nothing else: \"" + int8_hc + "\", " +
+                std::to_string(hc_int8.trellis_dense_bytes) + " bytes");
+      check(int8_dense_bf16_hc == "(planned)" && dense_int8_hc_bf16.trellis_dense_bytes == 1386741760ULL,
+            "IGNIS_PREFILL_HC_ACTIVATIONS=bf16 under INT8 dense products plans their copies alone: " +
+                std::to_string(dense_int8_hc_bf16.trellis_dense_bytes) + " bytes");
+      check(fp8_hc == "(planned)" && bf16_hc == "(planned)",
+            "Qwen4-35B-A3B plans IGNIS_PREFILL_HC_ACTIVATIONS=fp8 and =bf16: \"" + fp8_hc + "\", \"" + bf16_hc + "\"");
+      check(hc_fp8.workspace_bytes == bf16.workspace_bytes && hc_fp8.activation_bytes == bf16.activation_bytes &&
+                hc_bf16.workspace_bytes == fp8.workspace_bytes && hc_bf16.activation_bytes == fp8.activation_bytes,
+            "the hyper-connections' 8-bit products move no line of the plan");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

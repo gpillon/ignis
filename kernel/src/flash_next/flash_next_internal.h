@@ -375,7 +375,15 @@ struct HcWeights {
   Linear mix_down;                     // [hc_rank, streams * hidden]
   Linear mix_up;                       // [streams * hidden, hc_rank]
   const void *block_inject = nullptr;  // BF16 [streams][streams * hidden]
+  // GitHub #943: the INT8 copies of mix_down and mix_up a load makes for the INT8 prompt products
+  // (hc_prompt8.h's int8_weights layout), or null.
+  const void *mix_down_int8 = nullptr;
+  const void *mix_up_int8 = nullptr;
 };
+
+// GitHub #943 (spec #937): the 8-bit format of the hyper-connection mix's prompt products
+// (hc_prompt8.h), or Off: BF16 activations, the route before it.
+enum class PromptEightBit : int32_t { Off = 0, Fp8 = 1, Int8 = 2 };
 
 // A layer's MoE block weights, for kern's ignis_moe.h (experts are residency's).
 struct MoeWeights {
@@ -497,6 +505,11 @@ struct Batch {
   // load's routing recorder (FlashNextModel::routing_trace): an eager plain decode round's under
   // IGNIS_ROUTING_TRACE; false on every other call.
   bool record_routing = false;
+  // HOST: GitHub #943, the format the call's hyper-connection mixes take their products in past the
+  // decode route's rows (fn_hc_mix_after's `eight_bit`): a prompt chunk's of the trunk under the
+  // load's choice (FlashNextModel::prompt_hc); Off on every other call (a round, a verify pass, the
+  // MTP head's).
+  PromptEightBit hc_eight_bit = PromptEightBit::Off;
   int32_t rows() const { return lanes * tokens; }
 };
 

@@ -2,11 +2,12 @@
 //! INT8 on a real load. A load whose prompt runs INT8
 //! (`--model-prefill-dense-format int8`) converts the five dense matrices of
 //! #880 (each GDN layer's qkv, z and out projections, each attention layer's
-//! q and o) and every layer's shared expert to INT8 once, and holds what its
-//! plan laid out, the copies on the plan's `trellis_dense` line:
-//! 1,386,741,760 bytes, the five's codes 1,258,291,200 and fp32 row scales
-//! 2,129,920, the shared experts' 125,829,120 and 491,520 (every copy a
-//! multiple of 256 bytes already). A prompt of two chunks and a last one of
+//! q and o), every layer's shared expert and (#943) its two hyper-connection
+//! mixes to INT8 once, and holds what its plan laid out, the copies on the
+//! plan's `trellis_dense` line: 1,724,989,440 bytes, the five's codes
+//! 1,258,291,200 and fp32 row scales 2,129,920, the shared experts'
+//! 125,829,120 and 491,520, the 80 mixes' 338,247,680 (every copy a multiple
+//! of 256 bytes already). A prompt of two chunks and a last one of
 //! 320 tokens, prefilled on INT8 activations, ends on finite last logits. So
 //! does a load with the dense matrices in six bits (`--model-dense-six-bit`,
 //! what `--speed-options on` loads), whose copies are made from the six-bit
@@ -28,7 +29,7 @@ use ignis_core::prefill_attention::PrefillDenseActivations;
 /// The served chunk.
 const CHUNK: usize = 2048;
 /// The INT8 copies' bytes, from the model's shapes (the notes of #942).
-const INT8_COPIES: u64 = 1_386_741_760;
+const INT8_COPIES: u64 = 1_724_989_440;
 
 fn load(activations: PrefillDenseActivations, dense_six_bit: bool) -> Option<FlashNextEngine> {
     let options = EngineOptions {

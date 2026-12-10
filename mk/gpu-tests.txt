@@ -233,7 +233,7 @@ measured crates/core/tests/prompt_checkpoint_gpu.rs              14s
 measured crates/core/tests/prompt_checkpoint_one_cut_gpu.rs      12s
 measured crates/core/tests/qwen4_dflash2_drafts_gpu.rs           46s
 measured crates/core/tests/qwen4_fixed_slots_gpu.rs              46s
-measured crates/core/tests/qwen4_int8_prompt_gpu.rs              32s
+measured crates/core/tests/qwen4_int8_prompt_gpu.rs              41s
 measured crates/core/tests/qwen4_launch_wait_gpu.rs              53s
 measured crates/core/tests/qwen4_prompt_cuts_gpu.rs              86s
 measured crates/core/tests/repair_gpu.rs                         11s
@@ -287,6 +287,7 @@ measured crates/server/tests/model_switch_gpu.rs                 59s
 measured crates/server/tests/mtp_serving_gpu.rs                  111s
 measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
+measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/vision_residency_gpu.rs             18s
 

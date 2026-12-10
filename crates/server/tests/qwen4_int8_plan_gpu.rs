@@ -1,9 +1,10 @@
 //! GitHub #942 (spec #937): the server's VRAM plan holds Qwen4-35B-A3B's INT8
 //! copies. A load whose prompt runs its dense products INT8 by INT8
 //! (`--model-prefill-dense-format int8` with 8-bit prompt activations on)
-//! keeps INT8 copies of the five dense matrices and the shared experts,
-//! 1,386,741,760 bytes beside the 8-bit weights: the plan the server builds
-//! for it (`runtime::flash_next_scheduler`) charges them on its
+//! keeps INT8 copies of the five dense matrices, the shared experts and (#943)
+//! the hyper-connection mixes, 1,724,989,440 bytes beside the 8-bit weights:
+//! the plan the server builds for it (`runtime::flash_next_scheduler`)
+//! charges them on its
 //! `trellis_dense` line, which the start's `ignis.runtime.flash_next_plan`
 //! line gives as `trellis_dense_bytes`, and under a 16 GB card's budget the
 //! expert cache has at least that much less than a load of BF16 activations.
@@ -30,7 +31,7 @@ const MODEL: &str = "qwen4-35b-a3b";
 /// A 16 GB card's budget, simulated on the RTX 5090.
 const BUDGET: u64 = 15 << 30;
 /// The INT8 copies' bytes, from the model's shapes (the notes of #942).
-const INT8_COPIES: u64 = 1_386_741_760;
+const INT8_COPIES: u64 = 1_724_989_440;
 
 /// Qwen4-35B-A3B's shape under `--profile rtx5090` at 65,536 tokens under
 /// [`BUDGET`], its prompt's dense products on `activations`.

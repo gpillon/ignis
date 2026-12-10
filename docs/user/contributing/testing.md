@@ -457,10 +457,28 @@ the other. They are no configuration fields: `GET /v1/config` and
   file never reads it; any other value refuses an NVFP4 load, naming the
   variable. Under `ignis-bench qwen4-compare` both reach the server through
   `--baseline-env` (or `--candidate-env`).
+- `IGNIS_PREFILL_HC_ACTIVATIONS=bf16|fp8|int8` names the activations a
+  Qwen4-35B-A3B load's prompt chunks feed the hyper-connection mixes' two
+  products (GitHub #943, from 0.12.0), the comparison a speed or quality
+  measurement of that piece alone needs. Unset, they follow
+  `--model-prefill-dense-activations`: FP8 where it and its format run FP8,
+  INT8 where they run INT8 (GitHub #942), BF16 otherwise. `bf16` holds them
+  at BF16 under it; `fp8` takes FP8 without it, on a card that holds the FP8
+  kernels (compute capability 12.0, and not under `IGNIS_SM120A_ROUTES=0`;
+  elsewhere the load is refused, naming the variable); `int8` takes INT8
+  without it, on every card, on the INT8 copies of the mixes' weights the
+  load makes (0.34 GB on the VRAM plan's `trellis_dense` line). Every wave of a chunk past
+  8 rows takes the format and a row's bytes are the same in any wave, so a
+  prompt's cuts move its bits no more than under BF16
+  (`ignis_kernel_flash_next_hc_prompt8_test`); the mix before the output
+  head keeps BF16. A Qwen4-35B-A3B or Flash-Next load reads it at each load,
+  and any other value refuses that load, naming the variable; Flash-Next
+  keeps BF16 whatever it says, and a 27B load never reads it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection
-  mix's prompt products through it, and the MoE decode without its staged
+  mix's prompt products through it (on BF16 activations where the 8-bit
+  option would give them FP8, from 0.12.0), and the MoE decode without its staged
   kernel or its clusters. It is how Qwen4-35B-A3B's identity and near-tie
   tests run on those cards' routes on the RTX 5090 (GitHub #862): each route
   computes the bits of the one it replaces, so the tokens are the same. It

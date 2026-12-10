@@ -59,7 +59,8 @@ include:
   ([`--model-prefill-dense-format int8`](../configuration/context-and-speculation.md),
   or `auto` on an RTX 30 or RTX 40 card, with 8-bit prompt activations on), the
   same line, `trellis_dense`, holds the **INT8 copies** of its dense prompt
-  matrices and shared experts, converted once at load: 1.39 GB, beside the
+  matrices, shared experts and hyper-connection mixes, converted once at
+  load: 1.72 GB, beside the
   8-bit weights the decode and verify rounds keep reading, so the KV pool and
   the expert cache have that much less (the start's
   `ignis.runtime.flash_next_plan` line gives them as `trellis_dense_bytes`);

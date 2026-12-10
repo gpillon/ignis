@@ -6,6 +6,7 @@
 
 #include "int8_prompt.h"
 
+#include "hc_prompt8.h"
 #include "ignis_dense_prefill.h"
 #include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
@@ -44,6 +45,21 @@ std::size_t copy_bytes(int32_t rows, int32_t cols) {
   return ignis_dense_rowscale_weight_bytes(static_cast<uint32_t>(cols), static_cast<uint32_t>(rows));
 }
 
+// GitHub #943: the mixes that take INT8 copies, in the copies' order: each layer's attention and MLP
+// mixes (the final mixer, before the output head, keeps BF16 activations), and one copy's bytes.
+template <class W, class F> void each_mix(W &w, F &&f) {
+  for (auto &layer : w.layers) {
+    f(layer.attn_hc);
+    f(layer.mlp_hc);
+  }
+}
+
+bool mix_copies(const HcWeights &m) {
+  return m.mix_down.format == WeightFormat::Fp8RowScale && m.mix_up.format == WeightFormat::Fp8RowScale;
+}
+
+std::size_t mix_bytes(const Linear &l) { return up256(hc_prompt8::int8_bytes(l.rows, l.cols)); }
+
 // The workspace's regions, in order.
 struct SharedRegions {
   std::size_t x, gate, up, h, total;
@@ -72,22 +88,30 @@ __global__ void swiglu_int8_kernel(const float *__restrict__ gate, const float *
 
 }  // namespace
 
-std::size_t int8_copy_bytes(const Weights &w, int32_t hidden, int32_t shared_intermediate, bool shared) {
+std::size_t int8_copy_bytes(const Weights &w, int32_t hidden, int32_t shared_intermediate, bool dense, bool shared,
+                            bool mixes) {
   std::size_t total = 0;
   for (const LayerWeights &layer : w.layers) {
-    each_linear(layer, [&](const Linear &l) {
-      if (copies(l)) total += copy_bytes(l.rows, l.cols);
-    });
+    if (dense) {
+      each_linear(layer, [&](const Linear &l) {
+        if (copies(l)) total += copy_bytes(l.rows, l.cols);
+      });
+    }
     if (shared) total += copy_bytes(2 * shared_intermediate, hidden) + copy_bytes(hidden, shared_intermediate);
+  }
+  if (mixes) {
+    each_mix(w, [&](const HcWeights &m) {
+      if (mix_copies(m)) total += mix_bytes(m.mix_down) + mix_bytes(m.mix_up);
+    });
   }
   return total;
 }
 
-int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate, bool shared, void *base,
-                         std::size_t bytes, cudaStream_t stream, std::string *error) {
-  if (bytes != int8_copy_bytes(w, hidden, shared_intermediate, shared) || base == nullptr) {
-    *error = "the INT8 copies take " + std::to_string(int8_copy_bytes(w, hidden, shared_intermediate, shared)) +
-             " bytes, " + std::to_string(bytes) + " given";
+int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate, bool dense, bool shared, bool mixes,
+                         void *base, std::size_t bytes, cudaStream_t stream, std::string *error) {
+  const std::size_t want = int8_copy_bytes(w, hidden, shared_intermediate, dense, shared, mixes);
+  if (bytes != want || base == nullptr) {
+    *error = "the INT8 copies take " + std::to_string(want) + " bytes, " + std::to_string(bytes) + " given";
     return -1;
   }
   auto *at = static_cast<char *>(base);
@@ -119,7 +143,7 @@ int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate
   for (LayerWeights &layer : w.layers) {
     bool ok = true;
     each_linear(layer, [&](Linear &l) {
-      if (!ok || !copies(l)) return;
+      if (!dense || !ok || !copies(l)) return;
       const void *payload = nullptr;
       ok = codes_of(l.data, l.format == WeightFormat::F6RowScale, l.stage, l.rows, l.cols, &payload) &&
            convert(payload, l.rows, l.cols, at, l.rows, 0);
@@ -150,6 +174,21 @@ int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate
     }
     m.shared_down_int8 = at;
     at += copy_bytes(hidden, shared_intermediate);
+  }
+  if (!mixes) return 0;
+  bool ok = true;
+  each_mix(w, [&](HcWeights &m) {
+    if (!ok || !mix_copies(m)) return;
+    if (!hc_prompt8::int8_weights(m.mix_down.data, m.mix_down.rows, m.mix_down.cols, at, stream)) ok = false;
+    m.mix_down_int8 = at;
+    at += mix_bytes(m.mix_down);
+    if (!ok || !hc_prompt8::int8_weights(m.mix_up.data, m.mix_up.rows, m.mix_up.cols, at, stream)) ok = false;
+    m.mix_up_int8 = at;
+    at += mix_bytes(m.mix_up);
+  });
+  if (!ok) {
+    *error = "a hyper-connection mix's INT8 copy: its shape is one hc_prompt8::int8_weights refuses";
+    return -1;
   }
   return 0;
 }
