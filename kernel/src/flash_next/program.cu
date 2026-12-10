@@ -1801,7 +1801,10 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       // prefill_graphs_line; the review of #866). Its late rows are taken before the capture, as
       // the forward would take them: the card runs nothing while a capture is taken, so the host's
       // gather overlaps nothing there, and the fill runs outside it.
-      const bool graphed = fn.prefill_graphs.on() && chunk == static_cast<int32_t>(fn.prefill_chunk_tokens) &&
+      // GitHub #934: the full width is the load's widest, its solo width under the solo read's loan,
+      // as on a load without it: a chunk at the loan's narrower width runs eagerly, as it did there.
+      const bool graphed = fn.prefill_graphs.on() &&
+                           chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens)) &&
                            options->media == nullptr && !multimodal && !shifted && fn.dflash2 == nullptr;
       if (late) {
         fn.late_rows = FlashNextModel::LateRows{source, late_host.data(), num_tokens * row_bytes, chunk * row_bytes};
