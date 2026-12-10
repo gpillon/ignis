@@ -588,9 +588,10 @@ pub fn residency_pools(
     let mut pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
     // GitHub #934: the solo read's loan comes out of the LRU of the cache's
     // own pools, split as a cache that much smaller, and is lent to it with
-    // the ring: the fixed part is the whole cache's where the smaller pools
-    // hold it beside each class's widest decode step, so writing has the
-    // fixed part and the LRU of a load whose cache never lent a loan.
+    // the ring: the fixed part is the whole cache's, so writing has the fixed
+    // part and the LRU of a load whose cache never lent a loan. Where a class
+    // of the smaller pools cannot hold its pins beside its widest decode
+    // step, the hottest experts that fit are fixed up to the same bytes.
     let loan = options.solo_loan.filter(|_| lend_settings(options, catalog).is_some()).map_or(0, |loan| loan.lent_bytes);
     let request = ExpertCacheRequest { budget_bytes: options.expert_cache_bytes.saturating_sub(loan) + tables, ..whole };
     if loan > 0 {
@@ -598,7 +599,7 @@ pub fn residency_pools(
         let keep = options.class_minimum_slots();
         let held = (0..KClass::COUNT).all(|c| pinned.per_class[c] + keep <= cache.capacity()[c] || pinned.per_class[c] == 0);
         if !held {
-            pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
+            pinned = crate::residency::pin_hot_experts(catalog, traffic, cache.capacity(), keep, pinned.bytes);
         }
     }
     let staging_ring =
@@ -2566,26 +2567,38 @@ mod tests {
         let lent_bytes = 909_999_872;
         let loan = SoloLoan { narrow_tokens: 2048, narrow_bytes: 300_000_256, lent_bytes };
         let lend = Some(ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 });
-        for expert_split in [ExpertSplit::Lru(4 << 30), ExpertSplit::Fixed(0)] {
+        let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 0).expect("mtp");
+        let shapes = [(3, None, ExpertSplit::Lru(4 << 30)), (3, None, ExpertSplit::Fixed(0)), (8, Some(mtp), ExpertSplit::Lru(4 << 30))];
+        let expert = (0..KClass::COUNT).map(|c| catalog.slot_bytes_at(c)).max().unwrap() * 2;
+        for (decode_lanes, speculation, expert_split) in shapes {
             let base = EngineOptions {
                 prefill_chunk_tokens: 8192,
                 max_context_tokens: 262_144,
+                decode_lanes,
+                speculation,
                 expert_cache_bytes: 7_770_000_000,
                 expert_split,
                 lend,
                 ..EngineOptions::default()
             };
-            let at = format!("{expert_split}");
+            let at = format!("{decode_lanes} lanes, {expert_split}");
             let with = EngineOptions { solo_loan: Some(loan), ..base.clone() };
             let pools = residency_pools(&with, &catalog, &traffic).expect("pools with the loan");
             let without = residency_pools(&base, &catalog, &traffic).expect("pools without the loan");
             let smaller = EngineOptions { expert_cache_bytes: base.expert_cache_bytes - lent_bytes, ..base.clone() };
             let smaller = residency_pools(&smaller, &catalog, &traffic).expect("pools of the smaller cache");
             assert_eq!(pools.cache.capacity(), smaller.cache.capacity(), "{at}: the own pools are the smaller cache's");
-            assert_eq!(pools.pinned, without.pinned, "{at}: the fixed part of the cache that lends no loan");
             assert!(!pools.pinned.is_empty() || expert_split == ExpertSplit::Fixed(0), "{at}: a fixed part to keep");
+            // The fixed part of the cache that lends no loan: the same experts, or as many bytes of
+            // the hottest that fit, to within an expert.
+            assert!(
+                pools.pinned == without.pinned || pools.pinned.bytes.abs_diff(without.pinned.bytes) <= expert,
+                "{at}: fixed {} bytes, {} without the loan",
+                pools.pinned.bytes,
+                without.pinned.bytes
+            );
             let ring = pools.cache.staging_ring_bytes;
-            assert_eq!(ring, without.cache.staging_ring_bytes, "{at}: the same ring");
+            assert!(ring.abs_diff(without.cache.staging_ring_bytes) <= 2 * expert, "{at}: the ring of the cache without the loan");
             let lent = pools.lend.expect("lent slots").bytes(&catalog);
             assert!(lent <= ring + lent_bytes, "{at}: {lent} lent past the ring and the loan");
             assert!(lent + 64 * catalog.slot_bytes(KClass::ALL[3]) > ring + lent_bytes, "{at}: the loan and the ring lent near whole");
