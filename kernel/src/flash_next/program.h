@@ -72,7 +72,10 @@ bool fixed_slots_switch();
 // GitHub #931: the measurement switch IGNIS_FN_INDEXER_MMA, read at each load
 // (process_environment.h): unset or `1`, a load's prompt chunks score the QSA
 // indexer's blocks on the tensor cores (Batch::indexer_mma); `0`, on the CUDA
-// cores as before, the comparison a measurement of the route needs. Throws
+// cores as before, the comparison a measurement of the route needs. A card
+// below compute capability 12.0 scores on the CUDA cores whatever it says
+// (finish_load, the full-rate rule: kernel/src/full_rate.h), as it attends one
+// row at a time whatever IGNIS_FN_PROMPT_PAIRS says. Throws
 // std::invalid_argument, naming the variable, on any other value.
 bool indexer_mma_switch();
 
