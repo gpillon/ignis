@@ -725,7 +725,7 @@ fn at_12gb_each_start_plans_a_12_gb_cards_budget_at_its_lanes_and_chunk() {
 /// at four and five times, 10 ms idle with a copy in flight and 10 with
 /// nothing.
 fn burst(span_ms: f64) -> Read {
-    let stage = |name: &str, class: Class, projected: f64| Stage { name: name.to_string(), classes: vec![class], ms: 40.0, projected_ms: Some(projected) };
+    let stage = |name: &str, class: Class, projected: f64| Stage { name: name.to_string(), classes: vec![class], ms: 40.0, projected_ms: Some(projected), kernels: Vec::new() };
     Read {
         tokens: 0,
         prompt_tokens: None,
