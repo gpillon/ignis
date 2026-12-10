@@ -20,7 +20,6 @@
 // Each including test reads the rules it needs.
 #![allow(dead_code)]
 
-use ignis_core::residency::ClassSet;
 use ignis_core::speculation::FLASH_NEXT_DEFAULT_VERIFY_ROWS;
 
 /// The teacher-forced tolerance, in BF16 ulps at the reference row's largest
@@ -85,18 +84,40 @@ impl NearTieRoute {
     }
 }
 
+/// How a load's prompt route reads its routed experts, against a round
+/// (GitHub #847, #940): [`near_tie_route`]'s key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptExperts {
+    /// With the 16-bit activations a round reads them with: trellis experts
+    /// on the f16 prefill route (Flash-Next's, or `IGNIS_MOE_PREFILL=f16`).
+    Sixteen,
+    /// With fewer bits than a round: NVFP4 experts, with 4-bit activations,
+    /// or trellis experts on the integer route, 8-bit weights and activations
+    /// (GitHub #825), Qwen4-35B-A3B's default since #940.
+    FewerBits,
+}
+
+/// How `engine`'s prompt route reads its routed experts: their format
+/// (`engine.residency().classes()`) and the prefill route the load chose
+/// (`FlashNextEngine::moe_prefill_route`).
+#[cfg(feature = "cuda")]
+pub fn prompt_experts(engine: &ignis_core::flash_next::FlashNextEngine) -> PromptExperts {
+    let trellis = engine.residency().classes() == ignis_core::residency::ClassSet::Trellis;
+    let route = engine.moe_prefill_route().unwrap_or_else(|e| panic!("the load's prefill route: {e}"));
+    if trellis && route == ignis_core::moe::PREFILL_F16 { PromptExperts::Sixteen } else { PromptExperts::FewerBits }
+}
+
 /// The route that judges a divergence `at` tokens into the agreed text on a
-/// load whose routed experts make `experts`, keyed on how each route reads
-/// them. Trellis experts: the prompt route, which reads them with the 16-bit
-/// activations a round reads them with. NVFP4 experts: the prompt route reads
-/// them with 4-bit activations where a round reads them with 16-bit ones, so
-/// its logits would lay that arithmetic at a round's door; the writing route
-/// judges, but at the first token, which the prefill drew for both texts.
-pub fn near_tie_route(experts: ClassSet, at: usize) -> NearTieRoute {
+/// load whose prompt route reads the routed experts as `experts` says. With
+/// a round's 16-bit activations: the prompt route. With fewer bits (NVFP4
+/// experts, or trellis ones on the integer route), its logits would lay that
+/// arithmetic at a round's door; the writing route judges, but at the first
+/// token, which the prefill drew for both texts.
+pub fn near_tie_route(experts: PromptExperts, at: usize) -> NearTieRoute {
     match experts {
-        ClassSet::Trellis => NearTieRoute::Prompt,
-        ClassSet::Nvfp4 if at == 0 => NearTieRoute::Prompt,
-        ClassSet::Nvfp4 => NearTieRoute::Writing,
+        PromptExperts::Sixteen => NearTieRoute::Prompt,
+        PromptExperts::FewerBits if at == 0 => NearTieRoute::Prompt,
+        PromptExperts::FewerBits => NearTieRoute::Writing,
     }
 }
 

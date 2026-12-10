@@ -4,29 +4,31 @@
 
 use crate::logit_drift;
 
-use ignis_core::residency::ClassSet;
 use logit_drift::{
     acceptance_within_band, argmax, bf16, bf16_ulp, commit_follows_argmax, log_prob, near_tie_route, row_drift, within,
-    Divergence, LaneCommit, NearTieRoute, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS,
-    TOLERANCE_ULPS,
+    Divergence, LaneCommit, NearTieRoute, PromptExperts, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS,
+    PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
-/// GitHub #847: the near-tie rule judges a divergence on the route that
-/// computed the two picks, by how each route reads the routed experts. On
-/// trellis experts that is the prompt route, as before: it reads them with the
-/// 16-bit activations a round reads them with. On NVFP4 experts the prompt
-/// route reads them with 4-bit activations where a round reads them with
-/// 16-bit ones, so a divergence is judged on the writing route, one lane's
-/// one-token rounds with speculation off; the first token alone is still the
-/// prompt route's, the prefill having drawn it for both texts.
+/// GitHub #847, #940: the near-tie rule judges a divergence on the route that
+/// computed the two picks, by how each route reads the routed experts. Where
+/// the prompt route reads them with the 16-bit activations a round reads them
+/// with (trellis experts on the f16 prefill route), that is the prompt route,
+/// as before. Where it reads them with fewer bits than a round -- NVFP4
+/// experts with 4-bit activations, trellis experts on the integer route with
+/// 8-bit weights and activations (GitHub #825), Qwen4-35B-A3B's default since
+/// #940 -- its logits are not the round's, and a divergence is judged on the
+/// writing route, one lane's one-token rounds with speculation off; the first
+/// token alone is still the prompt route's, the prefill having drawn it for
+/// both texts.
 #[test]
 fn the_near_tie_rule_judges_on_the_route_that_computed_the_picks() {
     for at in [0, 1, 39, 159] {
-        assert_eq!(near_tie_route(ClassSet::Trellis, at), NearTieRoute::Prompt, "trellis experts at {at}");
+        assert_eq!(near_tie_route(PromptExperts::Sixteen, at), NearTieRoute::Prompt, "16-bit prompt experts at {at}");
     }
-    assert_eq!(near_tie_route(ClassSet::Nvfp4, 0), NearTieRoute::Prompt, "NVFP4 experts at the first token");
-    for at in [1, 39, 159] {
-        assert_eq!(near_tie_route(ClassSet::Nvfp4, at), NearTieRoute::Writing, "NVFP4 experts at {at}");
+    assert_eq!(near_tie_route(PromptExperts::FewerBits, 0), NearTieRoute::Prompt, "fewer bits at the first token");
+    for at in [1, 32, 39, 159] {
+        assert_eq!(near_tie_route(PromptExperts::FewerBits, at), NearTieRoute::Writing, "fewer bits at {at}");
     }
 }
 
