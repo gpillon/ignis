@@ -124,12 +124,15 @@ template <class C> cudaError_t sized_attributes() {
 }
 
 // GitHub #941: `tile`, or for IGNIS_IMAGE_TILE_PICK the tile the device's SM count gives a call of
-// `tokens` tokens and `rows` output rows.
-uint32_t sized_tile(uint32_t tile, uint32_t tokens, uint32_t rows) {
+// `tokens` tokens and `rows` output rows, 128 x 128 where that is a 128-byte-stage tile and `cols`
+// is not a multiple of 128.
+uint32_t sized_tile(uint32_t tile, uint32_t tokens, uint32_t rows, uint32_t cols) {
   if (tile != IGNIS_IMAGE_TILE_PICK) return tile;
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) return IGNIS_IMAGE_TILE_128X128;
-  return ignis_image_gemm_pick_tile(g_sms[device].load(std::memory_order_relaxed), tokens, rows);
+  const uint32_t picked = ignis_image_gemm_pick_tile(g_sms[device].load(std::memory_order_relaxed), tokens, rows);
+  const bool wide_stages = picked == IGNIS_IMAGE_TILE_128X128_K128 || picked == IGNIS_IMAGE_TILE_128X112_K128;
+  return wide_stages && cols % Gemm128x128K128Config::BK != 0 ? IGNIS_IMAGE_TILE_128X128 : picked;
 }
 
 // GitHub #941: one sized product of MODE on tile `tile` (an IGNIS_IMAGE_TILE_*).
@@ -254,8 +257,8 @@ extern "C" int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows
   const char *op = "ignis_image_gemm_w8a8_tiled";
   if (require_prepared(op) != 0) return -1;
   void *ys[1] = {y};
-  return sized_launch<kYF32>(op, sized_tile(tile, tokens, rows), &weight, &rows, ys, 1, cols, codes, scales, tokens,
-                             dependent != 0, stream);
+  return sized_launch<kYF32>(op, sized_tile(tile, tokens, rows, cols), &weight, &rows, ys, 1, cols, codes, scales,
+                             tokens, dependent != 0, stream);
 }
 
 extern "C" int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,
@@ -266,6 +269,6 @@ extern "C" int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up
   const void *weights[2] = {gate, up};
   const uint32_t both[2] = {rows, rows};
   void *ys[2] = {h, h};
-  return sized_launch<kYSwiglu>(op, sized_tile(tile, tokens, 2 * rows), weights, both, ys, 2, cols, codes, scales,
-                                tokens, dependent != 0, stream);
+  return sized_launch<kYSwiglu>(op, sized_tile(tile, tokens, 2 * rows, cols), weights, both, ys, 2, cols, codes,
+                                scales, tokens, dependent != 0, stream);
 }

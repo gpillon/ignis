@@ -103,10 +103,11 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows);
 
 /* y fp32 [tokens][rows] = ignis_image_gemm_w8a8's product of one row-scale weight, on tile `tile`
- * (an IGNIS_IMAGE_TILE_* or IGNIS_IMAGE_TILE_PICK), its shape and alignment rules. With `dependent`
- * nonzero, a programmatic dependent launch of the kernel before it on `stream`: it may start before
- * that kernel ends, loading its weight, and waits for that kernel's writes before it reads `codes`
- * and `scales`. */
+ * (an IGNIS_IMAGE_TILE_* or IGNIS_IMAGE_TILE_PICK), its shape and alignment rules; a 128-byte-stage
+ * tile named takes `cols` a multiple of 128 (IGNIS_IMAGE_TILE_PICK gives 128 x 128 where it is
+ * not). With `dependent` nonzero, a programmatic dependent launch of the kernel before it on
+ * `stream`: it may start before that kernel ends, loading its weight, and waits for that kernel's
+ * writes before it reads `codes` and `scales`. */
 int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
                                     const float *scales, uint32_t tokens, float *y, uint32_t tile, uint32_t dependent,
                                     void *stream);

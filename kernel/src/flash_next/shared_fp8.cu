@@ -106,10 +106,11 @@ int32_t quantize(const void *x, uint32_t tokens, uint32_t cols, void *codes, flo
     return -1;
   }
   const uint32_t rows_a_cta = kQuantThreads / (cols / 8);
-  cudaError_t err = ignis::pdl::launch(quantize_rows, dim3((tokens + rows_a_cta - 1) / rows_a_cta), dim3(kQuantThreads),
-                                       0, stream, dependent, static_cast<const __nv_bfloat16 *>(x),
-                                       static_cast<int>(tokens), static_cast<int>(cols), static_cast<uint8_t *>(codes),
-                                       scales);
+  const dim3 grid((tokens + rows_a_cta - 1) / rows_a_cta);
+  cudaError_t err =
+      ignis::pdl::launch(quantize_rows, grid, dim3(kQuantThreads), 0, stream, dependent,
+                         static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols),
+                         static_cast<uint8_t *>(codes), scales);
   if (err == cudaSuccess) err = cudaGetLastError();
   if (err != cudaSuccess) {
     error = std::string("the quantization's launch failed: ") + cudaGetErrorString(err);
@@ -123,6 +124,11 @@ int32_t quantize(const void *x, uint32_t tokens, uint32_t cols, void *codes, flo
 // 2,048 rows against 6.2 (4.3 against 6.4 at 8,192), within 0.5 us of it below 2,048; on x's 2,048,
 // where ignis_image_quantize_tokens' CTA is a row whole, within 0.6 us either way, so x keeps it.
 constexpr bool kRowsX = false, kRowsH = true;
+// The route's launches after x's quantization are programmatic dependents, each kernel letting the
+// next start at its own start. The timing of 2026-12-10 (five interleaved repeats, medians): 15.1 us
+// against 17.2 as ordinary launches at 512 rows, the same at 2,048 and 8,192 (35.3 / 35.4, 165.2 /
+// 165.4), and letting the next start only after the K loop (or as a CTA ends) no different.
+constexpr bool kDependent = true;
 
 Regions regions(int32_t rows, int32_t hidden, int32_t intermediate) {
   const auto r = static_cast<std::size_t>(rows);
@@ -182,13 +188,13 @@ int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down,
   // x's quantization follows whatever the stream ordered before the call (the fork of the side
   // branch): an ordinary launch. Each launch after it depends on the one before alone.
   if (quantize(x, t, hid, x_codes, x_scales, kRowsX, stream, error) != 0) return fail("x: " + error);
-  if (ignis_image_gemm_w8a8_swiglu(gate, up, inter, hid, x_codes, x_scales, t, h, IGNIS_IMAGE_TILE_PICK, 1, stream) !=
-      0) {
+  if (ignis_image_gemm_w8a8_swiglu(gate, up, inter, hid, x_codes, x_scales, t, h, IGNIS_IMAGE_TILE_PICK, kDependent,
+                                   stream) != 0) {
     return fail(std::string("gate and up: ") + ignis_image_gemm_last_error());
   }
-  if (quantize(h, t, inter, h_codes, h_scales, kRowsH, stream, error, true) != 0) return fail("h: " + error);
-  if (ignis_image_gemm_w8a8_tiled(down, hid, inter, h_codes, h_scales, t, shared, IGNIS_IMAGE_TILE_PICK, 1, stream) !=
-      0) {
+  if (quantize(h, t, inter, h_codes, h_scales, kRowsH, stream, error, kDependent) != 0) return fail("h: " + error);
+  if (ignis_image_gemm_w8a8_tiled(down, hid, inter, h_codes, h_scales, t, shared, IGNIS_IMAGE_TILE_PICK, kDependent,
+                                  stream) != 0) {
     return fail(std::string("down: ") + ignis_image_gemm_last_error());
   }
   return 0;
