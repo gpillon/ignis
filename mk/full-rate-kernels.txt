@@ -44,6 +44,7 @@ cuda     swiglu_int8_kernel               kernel/src/flash_next/int8_prompt.cu #
 # into u8, the rotated inputs in s8, both GEMMs s8 x u8 -> s32.
 mma      prefill_w8a8_gate_up_kernel      kernel/src/moe_prefill_w8a8.cu
 mma      prefill_w8a8_down_kernel         kernel/src/moe_prefill_w8a8.cu
+cuda     prepare_w8a8_gate_up_kernel      kernel/src/moe_prefill_w8a8.cu   # #940: gate/up's int8 input prepared once per row, CUDA cores
 
 # The integer band (#510): the attention kernel is integer MMA, the V
 # transpose runs on the CUDA cores.

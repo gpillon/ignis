@@ -855,12 +855,23 @@ int main(int argc, char **argv) {
           MOE_RC(ignis_moe_experts_prefill(dpx.p, tokens, dids.as<int32_t>(), dw.as<float>(), d_slots.as<ignis_moe_slot>(), &prd,
                                            pacc.as<int64_t>(), st));
         });
+        // One call more on a cleared accumulator, its FNV-1a digest printed: two builds of one route
+        // that should compute the same bits on these records compare it (GitHub #940).
+        MOE_CUDA(cudaMemset(pacc.p, 0, static_cast<std::size_t>(tokens) * kH * 8));
+        MOE_RC(ignis_moe_experts_prefill(dpx.p, tokens, dids.as<int32_t>(), dw.as<float>(), d_slots.as<ignis_moe_slot>(), &prd,
+                                         pacc.as<int64_t>(), nullptr));
+        MOE_CUDA(cudaDeviceSynchronize());
+        uint64_t digest = 1469598103934665603ull;
+        for (int64_t v : download<int64_t>(pacc.p, static_cast<std::size_t>(tokens) * kH)) {
+          digest = (digest ^ static_cast<uint64_t>(v)) * 1099511628211ull;
+        }
         const double flops = 2.0 * tokens * kTop * (static_cast<double>(kH) * 2 * kI + static_cast<double>(kI) * kH);
         std::printf("  routed prefill (%s), %d tokens: %.0f us per layer, %.1f TFLOP/s = %.1f%% of the %.1f FP16 tensor peak; "
-                    "weights %.0f MB = %.0f GB/s (%.0f%% of roofline); %d experts with rows, %.1f rows mean (cv %.2f), %d most\n",
+                    "weights %.0f MB = %.0f GB/s (%.0f%% of roofline); %d experts with rows, %.1f rows mean (cv %.2f), %d most; "
+                    "accumulator digest %016llx\n",
                     pr.name, tokens, us, flops / (us * 1e-6) / 1e12, 100.0 * flops / (us * 1e-6) / 1e12 / peak_tflops, peak_tflops,
                     weight_bytes / 1e6, weight_bytes / (us * 1e-6) / 1e9, 100.0 * weight_bytes / (us * 1e-6) / 1e9 / roof, used,
-                    mean, cv, most);
+                    mean, cv, most, static_cast<unsigned long long>(digest));
       }
     }
     if (!prefill_only) {
