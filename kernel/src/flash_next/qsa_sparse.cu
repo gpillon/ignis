@@ -887,22 +887,23 @@ __global__ void __launch_bounds__(kPairThreads, 1) dense_prompt_attend_kernel(Pr
         const uint32_t at = static_cast<uint32_t>(lane >> 4) * 16;  // the lane's chunk of a column pair
         const uint32_t ra = lay.key_row(vbuf, 1, xa, key, t0) + at;
         if (both && ((own >> 4) == kk || (rim >> 4) == kk)) {
+          // Each row's half on its own copies, in place (GitHub #914: no copy of the accumulators, so no
+          // spill): the first row's P (the A fragment's registers 0 and 2, MMA rows 0-7) on the first
+          // row's V, then the second row's (registers 1 and 3, rows 8-15) on the second's. An output
+          // element depends on its A row, B column and accumulator only, and the other row's zero A rows
+          // add exact zeros to it: each half gets the one MMA the PerRow form runs for its row.
           const uint32_t rb = lay.key_row(vbuf, 1, xb, key, t0) + at;
+          const uint32_t first_row[4] = {pa[kk][0], 0u, pa[kk][2], 0u};
+          const uint32_t second_row[4] = {0u, pa[kk][1], 0u, pa[kk][3]};
 #pragma unroll
           for (int cb = 0; cb < kHeadDim / 8; cb += 2) {
-            uint32_t b[4], c[4];
+            uint32_t b[4];
             ldsm_x4_trans_at(b, ra + cb * 16);
-            ldsm_x4_trans_at(c, rb + cb * 16);
-            float lo_[4] = {o[cb][0], o[cb][1], o[cb][2], o[cb][3]};
-            float hi_[4] = {o[cb + 1][0], o[cb + 1][1], o[cb + 1][2], o[cb + 1][3]};
-            mma_bf16(o[cb], pa[kk], b[0], b[1]);
-            mma_bf16(o[cb + 1], pa[kk], b[2], b[3]);
-            mma_bf16(lo_, pa[kk], c[0], c[1]);
-            mma_bf16(hi_, pa[kk], c[2], c[3]);
-            o[cb][2] = lo_[2];
-            o[cb][3] = lo_[3];
-            o[cb + 1][2] = hi_[2];
-            o[cb + 1][3] = hi_[3];
+            mma_bf16(o[cb], first_row, b[0], b[1]);
+            mma_bf16(o[cb + 1], first_row, b[2], b[3]);
+            ldsm_x4_trans_at(b, rb + cb * 16);
+            mma_bf16(o[cb], second_row, b[0], b[1]);
+            mma_bf16(o[cb + 1], second_row, b[2], b[3]);
           }
         } else {
 #pragma unroll
