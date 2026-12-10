@@ -398,9 +398,9 @@ config_group! {
         /// (8-bit prompt activations on): `auto`, the default, picks by the
         /// card's capability, FP8 on compute capability 12.0 (the RTX 50 and
         /// RTX PRO cards) and INT8 below it; `fp8` and `int8` force one.
-        /// The INT8 route is not built yet: `int8`, and `auto` on a card
-        /// below compute capability 12.0, keep BF16 activations, and `fp8`
-        /// is refused by the load on such a card, by name. With
+        /// INT8 runs on every card, its copies of the matrices made once at
+        /// load (the VRAM plan's `trellis_dense` line); `fp8` is refused by
+        /// the load on a card below compute capability 12.0, by name. With
         /// `prefill_dense_activations` `bf16` the field changes nothing.
         /// The 27B and Flash-Next refuse a named value.
         prefill_dense_format: PrefillDenseFormatKind = PrefillDenseFormat::default(),

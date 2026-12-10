@@ -25,6 +25,8 @@
 #include "ignis_seq.h"
 #include "model_internal.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -779,8 +781,15 @@ int main() {
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
-      // beside the prefill scratch's peak, and nothing else; anything but BF16 (0) and FP8 (1) is
-      // refused by name.
+      // beside the prefill scratch's peak; GitHub #941: and the shared expert's workspace on the
+      // activations' line (x's codes and scales, gate and up in fp32, h's codes and scales at the
+      // 8,192-row chunk: 54,591,488 bytes), and nothing else. GitHub #942: INT8 activations (3) plan
+      // the same two, and the INT8 copies of the five dense matrices and the shared experts on the
+      // dense prefill's line: the five's codes 1,258,291,200 and fp32 row scales 2,129,920, the
+      // shared experts' 125,829,120 and 491,520, and (GitHub #943, the mixes following the dense
+      // route) the 80 hyper-connection mixes' down and up products, 2,098,176 and 2,129,920 bytes
+      // each: 1,724,989,440 in all; `auto` (2) plans the FP8 route on compute
+      // capability 12 and the INT8 one below it. Past INT8 a value is refused by name.
       const auto activations = [&](uint32_t value, ignis_model_reservations *r) {
         const std::vector<ignis_bound_tensor> set = descriptors(trunk);
         ignis_model_load_options o{};
@@ -802,12 +811,34 @@ int main() {
       check(fp8.workspace_bytes - bf16.workspace_bytes == 8192ULL * 4096 + 8192 * 4,
             "FP8 prompt activations widen the prefill scratch by an 8,192-row chunk's codes and scales: " +
                 std::to_string(fp8.workspace_bytes - bf16.workspace_bytes) + " bytes");
-      check(fp8.activation_bytes == bf16.activation_bytes && fp8.decode_graph_bytes == bf16.decode_graph_bytes &&
-                fp8.sampling_bytes == bf16.sampling_bytes,
-            "FP8 prompt activations move no other line");
-      const std::string two = activations(2, &odd);
-      check(two.find("prefill_dense_activations 2") != std::string::npos,
-            "a prompt activation value past FP8 is refused by name: got \"" + two + "\"");
+      check(fp8.activation_bytes - bf16.activation_bytes == 54591488ULL,
+            "FP8 prompt activations plan the shared expert's workspace: " +
+                std::to_string(fp8.activation_bytes - bf16.activation_bytes) + " bytes");
+      check(fp8.decode_graph_bytes == bf16.decode_graph_bytes && fp8.sampling_bytes == bf16.sampling_bytes &&
+                fp8.trellis_dense_bytes == 0 && bf16.trellis_dense_bytes == 0,
+            "FP8 prompt activations move no other line, and neither plans an INT8 copy");
+      ignis_model_reservations int8{}, automatic{};
+      const std::string int8_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, &int8);
+      check(int8_plan == "(planned)", "Qwen4-35B-A3B plans INT8 prompt activations: \"" + int8_plan + "\"");
+      check(int8.trellis_dense_bytes == 1724989440ULL,
+            "INT8 prompt activations plan the INT8 copies on the dense prefill's line: " +
+                std::to_string(int8.trellis_dense_bytes) + " bytes");
+      check(int8.workspace_bytes == fp8.workspace_bytes && int8.activation_bytes == fp8.activation_bytes &&
+                int8.decode_graph_bytes == bf16.decode_graph_bytes && int8.sampling_bytes == bf16.sampling_bytes,
+            "INT8 prompt activations plan the FP8 route's scratch and shared workspace bytes, and no other line");
+      int device = 0, major = 0;
+      if (cudaGetDevice(&device) == cudaSuccess) {
+        (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+      }
+      const std::string auto_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, &automatic);
+      const ignis_model_reservations &by_card = major == 12 ? fp8 : int8;
+      check(auto_plan == "(planned)" && automatic.trellis_dense_bytes == by_card.trellis_dense_bytes &&
+                automatic.workspace_bytes == by_card.workspace_bytes,
+            "auto prompt activations plan " + std::string(major == 12 ? "FP8's" : "INT8's") + " lines on compute capability " +
+                std::to_string(major) + ": \"" + auto_plan + "\"");
+      const std::string four = activations(4, &odd);
+      check(four.find("prefill_dense_activations 4") != std::string::npos,
+            "a prompt activation value past INT8 is refused by name: got \"" + four + "\"");
       // GitHub #856: the measurement switch IGNIS_FN_FIXED_SLOTS is a Flash-Next program's: a value
       // it does not know refuses Qwen4-35B-A3B's plan by name, and the 27B, which never reads it,
       // plans as if it were unset.
@@ -834,28 +865,35 @@ int main() {
       check(fma_route == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_INDEXER_MMA=0: got \"" + fma_route + "\"");
       check(the_27b_route_plan == "(planned)",
             "the 27B plans whatever IGNIS_FN_INDEXER_MMA says: got \"" + the_27b_route_plan + "\"");
-      // GitHub #943: so is IGNIS_PREFILL_HC_ACTIVATIONS; `int8` is refused by name while the load makes
-      // no INT8 copies of the mixes; `fp8` and `bf16` plan what the switch unset does (the 8-bit route's
-      // codes ride the mix's own scratch).
+      // GitHub #943: so is IGNIS_PREFILL_HC_ACTIVATIONS; `fp8` and `bf16` plan what the switch unset does
+      // (the 8-bit route's codes ride the mix's own scratch); GitHub #942: `int8` plans the 80 mixes'
+      // INT8 copies on the dense prefill's line, 338,247,680 bytes, and nothing else, and `bf16` under
+      // INT8 dense products leaves the copies of the dense matrices and shared experts alone.
       set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "fp16");
       const std::string unknown_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
       const std::string the_27b_hc_plan = plan_27b();
       set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "int8");
-      const std::string int8_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      ignis_model_reservations hc_int8{}, dense_int8_hc_bf16{};
+      const std::string int8_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &hc_int8);
       ignis_model_reservations hc_fp8{}, hc_bf16{};
       set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "fp8");
       const std::string fp8_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &hc_fp8);
       set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "bf16");
       const std::string bf16_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &hc_bf16);
+      const std::string int8_dense_bf16_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, &dense_int8_hc_bf16);
       set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", nullptr);
       check(unknown_hc.find("IGNIS_PREFILL_HC_ACTIVATIONS") != std::string::npos,
             "an IGNIS_PREFILL_HC_ACTIVATIONS the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
                 unknown_hc + "\"");
       check(the_27b_hc_plan == "(planned)",
             "the 27B plans whatever IGNIS_PREFILL_HC_ACTIVATIONS says: got \"" + the_27b_hc_plan + "\"");
-      check(int8_hc.find("IGNIS_PREFILL_HC_ACTIVATIONS=int8") != std::string::npos,
-            "IGNIS_PREFILL_HC_ACTIVATIONS=int8 is refused by name while the load makes no INT8 copies: got \"" + int8_hc +
-                "\"");
+      check(int8_hc == "(planned)" && hc_int8.trellis_dense_bytes == 338247680ULL &&
+                hc_int8.workspace_bytes == bf16.workspace_bytes && hc_int8.activation_bytes == bf16.activation_bytes,
+            "IGNIS_PREFILL_HC_ACTIVATIONS=int8 plans the mixes' INT8 copies and nothing else: \"" + int8_hc + "\", " +
+                std::to_string(hc_int8.trellis_dense_bytes) + " bytes");
+      check(int8_dense_bf16_hc == "(planned)" && dense_int8_hc_bf16.trellis_dense_bytes == 1386741760ULL,
+            "IGNIS_PREFILL_HC_ACTIVATIONS=bf16 under INT8 dense products plans their copies alone: " +
+                std::to_string(dense_int8_hc_bf16.trellis_dense_bytes) + " bytes");
       check(fp8_hc == "(planned)" && bf16_hc == "(planned)",
             "Qwen4-35B-A3B plans IGNIS_PREFILL_HC_ACTIVATIONS=fp8 and =bf16: \"" + fp8_hc + "\", \"" + bf16_hc + "\"");
       check(hc_fp8.workspace_bytes == bf16.workspace_bytes && hc_fp8.activation_bytes == bf16.activation_bytes &&

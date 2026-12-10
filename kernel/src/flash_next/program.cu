@@ -35,6 +35,7 @@
 #include "heads.h"
 #include "hc.h"
 #include "indexer.h"
+#include "int8_prompt.h"
 #include "qsa.h"
 #include "qsa_decode.h"
 #include "mtp.h"
@@ -42,6 +43,7 @@
 #include "routing_trace.h"
 #include "verify.h"
 
+#include "ignis_dense_prefill.h"
 #include "ignis_f6_linear.h"
 #include "ignis_fn_residual_tap.h"
 #include "ignis_fp8_linear.h"
@@ -276,14 +278,21 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   }
   // GitHub #880: a chunk's FP8 activations (fn_linear) beside the peak of the op that calls it, at
   // the widest input a matrix that takes them reads (the GDN's and the attention's output
-  // projections').
-  if (fn.prompt_fp8) {
+  // projections'). GitHub #942: INT8 activations take the same bytes (ignis_dense_rowscale_
+  // activation_bytes: codes, then the scales, each 256-byte aligned).
+  if (fn.prompt_fp8 || fn.prompt_int8) {
     const int32_t widest = std::max({g.hidden, g.gdn_value_heads * g.gdn_head_dim, g.q_heads * g.head_dim});
     s.prefill_scratch += fp8_activation_bytes(chunk, widest);
   }
   // GitHub #941: the shared expert's own workspace, on the MoE line (its branch runs beside the
-  // router and the experts, which take the prefill scratch).
+  // router and the experts, which take the prefill scratch). GitHub #942: on INT8 activations its
+  // own workspace's.
   if (fn.shared_fp8) s.moe += aligned(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
+  if (fn.shared_int8) s.moe += aligned(shared_int8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
+  // GitHub #942: the INT8 copies of the matrices whose prompt calls take INT8 activations, read off
+  // their shapes (a plan's descriptors give the load's figure); GitHub #943: the mixes' on INT8 too.
+  s.int8_copies = int8_copy_bytes(*fn.weights, g.hidden, g.shared_intermediate, fn.prompt_int8, fn.shared_int8,
+                                  fn.prompt_hc == PromptEightBit::Int8);
   // GitHub #558 (ADR 0087): a vision load's prefill chunk inputs ride in the decode graph scratch,
   // which already holds them at any chunk a card serves (a round's scratch is megabytes, the
   // inputs 160 KiB at an 8,192-token chunk with MTP), so the line is a text load's; past that it
@@ -651,7 +660,18 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
           const int32_t step = launch > 0 ? launch : rows;
           for (int32_t first = 0; first < rows; first += step) {
             const auto at = static_cast<std::size_t>(first);
-            if (layer.moe.shared_f6) {
+            if (batch.fp8_activations && fn.shared_int8 && std::min(step, rows - first) > IGNIS_FP8_GEMV_MAX_TOKENS) {
+              // GitHub #942: a prompt chunk's shared expert on INT8 activations, on the load's copies
+              // (a six-bit expert's made from its rounded codes), past the GEMV's rows as on FP8.
+              if (fn_shared_expert_int8(layer.moe, g.hidden, g.shared_intermediate,
+                                        static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
+                                        std::min(step, rows - first), fn.shared_fp8_workspace->p,
+                                        static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
+                                        shared + at * g.hidden, side) != 0) {
+                branch_error = fn_last_error();
+                return -1;
+              }
+            } else if (layer.moe.shared_f6) {
               branch_error = shared_expert_f6(moe, layer.moe, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                               static_cast<uint32_t>(std::min(step, rows - first)),
                                               static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
@@ -1291,9 +1311,13 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       (void)cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, device);
     }
     fn->prompt_fp8 = prompt_route_is_fp8(options->prefill_dense_activations, compute_major);
+    // GitHub #942: INT8 named, or auto below compute capability 12 (prompt_route_is_int8).
+    fn->prompt_int8 = prompt_route_is_int8(options->prefill_dense_activations, compute_major);
     // The shared expert joins the matrices unless the measurement switch holds it at BF16.
     const char *shared_env = std::getenv("IGNIS_PREFILL_SHARED_FP8");
-    fn->shared_fp8 = fn->prompt_fp8 && !(shared_env != nullptr && shared_env[0] == '0');
+    const bool shared_on = !(shared_env != nullptr && shared_env[0] == '0');
+    fn->shared_fp8 = fn->prompt_fp8 && shared_on;
+    fn->shared_int8 = fn->prompt_int8 && shared_on;
   }
   // GitHub #943: the hyper-connection mixes' prompt products, Qwen4-35B-A3B's alone: unset, the dense
   // option's activations; IGNIS_PREFILL_HC_ACTIVATIONS names them otherwise.
@@ -1305,14 +1329,12 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       *error = e.what();
       return nullptr;
     }
-    if (hc == HcActivations::Int8) {
-      *error = "IGNIS_PREFILL_HC_ACTIVATIONS=int8 needs the hyper-connection mixes' INT8 copies, which this build's "
-               "load does not make yet; `fp8` or `bf16`";
-      return nullptr;
-    }
     fn->prompt_hc_named = hc != HcActivations::Follow;
-    fn->prompt_hc = hc == HcActivations::Fp8 || (hc == HcActivations::Follow && fn->prompt_fp8) ? PromptEightBit::Fp8
-                                                                                               : PromptEightBit::Off;
+    // GitHub #942: INT8 named, or the dense products' INT8 route followed, on the load's INT8 copies of
+    // the mixes (int8_prompt.h).
+    fn->prompt_hc = hc == HcActivations::Fp8 || (hc == HcActivations::Follow && fn->prompt_fp8)    ? PromptEightBit::Fp8
+                    : hc == HcActivations::Int8 || (hc == HcActivations::Follow && fn->prompt_int8) ? PromptEightBit::Int8
+                                                                                                    : PromptEightBit::Off;
   }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
@@ -1336,6 +1358,8 @@ ignis_model_reservations reservations(const FlashNextModel &fn) {
   out.activation_bytes = fn.sizes.activations + fn.sizes.moe;
   out.verify_round_bytes = fn.sizes.verify;
   out.drafter_round_bytes = fn.sizes.drafter;
+  // GitHub #942: the INT8 copies, on the dense prefill's line.
+  out.trellis_dense_bytes = fn.sizes.int8_copies;
   // GitHub #557: the embedding pool where it takes VRAM; a host-resident one is not in the plan.
   out.media_embedding_bytes = fn.vision_pool_host ? 0 : fn.vision_pool_bytes;
   return out;
@@ -1370,6 +1394,7 @@ ignis_model_reservations reserved(const ignis_model &model) {
   out.drafter_round_bytes = fn.dflash2 != nullptr ? dflash2::device_bytes(model, *fn.dflash2) : 0;
   out.drafter_round_bytes += fn.draft_vocab != nullptr ? draft_vocab::held_bytes(*fn.draft_vocab) : 0;
   out.media_embedding_bytes = model.vision_pool.device_bytes();
+  out.trellis_dense_bytes = bytes(fn.int8_copies);
   return out;
 }
 
@@ -1524,13 +1549,24 @@ int32_t finish_load(ignis_model &model, std::string *error) {
                  : std::string("ignis_image_gemm_prepare: ") + ignis_image_gemm_last_error();
     return -1;
   }
+  // GitHub #942: and the dense prefill's integer GEMM INT8 activations run on, which every card from
+  // compute capability 8.6 holds.
+  if (fn.prompt_int8 && ignis_dense_prefill_prepare() != 0) {
+    *error = std::string("ignis_dense_prefill_prepare: ") + ignis_trellis_last_error();
+    return -1;
+  }
   // GitHub #943: so do the mixes' 8-bit prompt products. A format IGNIS_PREFILL_HC_ACTIVATIONS named on
   // a card without its image refuses the load; one the dense option brought keeps BF16 there (the
   // RTX 5090 under IGNIS_SM120A_ROUTES=0, as the mix's #879 route does).
   if (fn.prompt_hc != PromptEightBit::Off && !fn_hc_prepare_eight_bit(fn.prompt_hc)) {
     if (fn.prompt_hc_named) {
-      *error = "IGNIS_PREFILL_HC_ACTIVATIONS=fp8 runs on the block-scaled FP8 MMA, which this card has no image of "
-               "(compute capability 12.0 alone, and not under IGNIS_SM120A_ROUTES=0); `bf16` keeps BF16";
+      // GitHub #942: INT8's integer kernels are in every architecture the build holds.
+      *error = fn.prompt_hc == PromptEightBit::Int8
+                   ? std::string("IGNIS_PREFILL_HC_ACTIVATIONS=int8: this card has no image of the mixes' integer "
+                                 "kernels; `bf16` keeps BF16")
+                   : std::string("IGNIS_PREFILL_HC_ACTIVATIONS=fp8 runs on the block-scaled FP8 MMA, which this card "
+                                 "has no image of (compute capability 12.0 alone, and not under "
+                                 "IGNIS_SM120A_ROUTES=0); `bf16` keeps BF16");
       return -1;
     }
     fn.prompt_hc = PromptEightBit::Off;
@@ -1604,6 +1640,21 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     // loan would not hold it), at the widest chunk the load runs.
     if (fn.shared_fp8) {
       fn.shared_fp8_workspace = buffer(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
+    }
+    // GitHub #942: on INT8 activations its own workspace there, and the INT8 copies, converted once
+    // here from the placed weights (a six-bit matrix's staged back as E4M3 first) before any chunk runs.
+    if (fn.shared_int8) {
+      fn.shared_fp8_workspace = buffer(shared_int8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
+    }
+    if (s.int8_copies != 0) {
+      fn.int8_copies = buffer(s.int8_copies);
+      std::string why;
+      if (make_int8_copies(*fn.weights, g.hidden, g.shared_intermediate, fn.prompt_int8, fn.shared_int8,
+                           fn.prompt_hc == PromptEightBit::Int8, fn.int8_copies->p, s.int8_copies, nullptr, &why) != 0 ||
+          !check_cuda(cudaDeviceSynchronize(), "the INT8 copies", &why)) {
+        *error = "the INT8 prompt route's copies: " + why;
+        return -1;
+      }
     }
     fn.round_inputs = std::make_unique<ninfer::PinnedHostBuffer>(round_inputs_layout(fn).total);
   } catch (const std::exception &e) {
@@ -1854,7 +1905,7 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       batch.max_visible = position + chunk;
       // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
       // head's entries (below) keep BF16.
-      batch.fp8_activations = fn.prompt_fp8;
+      batch.fp8_activations = fn.prompt_fp8 || fn.prompt_int8;
       // GitHub #943: and the hyper-connection mixes' products in the load's format.
       batch.hc_eight_bit = fn.prompt_hc;
       // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says

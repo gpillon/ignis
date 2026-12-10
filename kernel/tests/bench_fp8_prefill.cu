@@ -12,10 +12,17 @@
 // prefill (kernel/src/fp8_exception.h): each call's activations quantized per token to E4M3, then the
 // W8A8 GEMM on the block-scaled FP8 tensor cores (ignis_image_gemm.h), the SwiGLU's gate and up as
 // two segments of one launch with no SwiGLU: a measurement of the card's FP8 rate at these shapes.
+// `int8` (GitHub #942) measures the INT8 by INT8 route of the dense prompt products
+// (ignis_dense_prefill.h's row-scale matrices): each matrix's INT8 copy converted once before the
+// timing, as a load does, then in every call the activations quantized per token to INT8 and the
+// dense prefill's integer GEMM, BF16 out (fp32 for the shared expert, whose gate and up are one copy
+// written through the split into two outputs, as served, with no SwiGLU). A kind whose outputs are
+// not a multiple of 128 (the GDN's a and b) has no such copy and prints a line saying so.
 //   ignis_kernel_fp8_prefill_bench [qwen4-35b-a3b|flash-next] [tokens a chunk] [replays]
-//                                  [served|portable|tile0|tile1|tile2|w8a8]
+//                                  [served|portable|tile0|tile1|tile2|w8a8|int8]
 
 #include "fp8_test_common.h"
+#include "ignis_dense_prefill.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_image_gemm.h"
 
@@ -83,6 +90,7 @@ struct Weights {
   int rows, cols;
   int count;                       // the chunk's calls of this kind (layers x waves)
   std::vector<DeviceBytes> layer;  // one payload a layer
+  std::vector<DeviceBytes> int8;   // GitHub #942: under `int8`, each layer's INT8 copy
 };
 
 Weights make(int layers, int rows, int cols, uint32_t seed) {
@@ -145,6 +153,31 @@ void check_image(int rc, const char *what) {
   }
 }
 
+void check_dense(int rc, const char *what) {
+  if (rc != 0) {
+    std::fprintf(stderr, "%s: %s\n", what, ignis_trellis_last_error());
+    std::exit(1);
+  }
+}
+
+// GitHub #942: whether the INT8 route has a copy of a matrix of this shape.
+bool int8_shape(int rows, int cols) { return ignis_dense_rowscale_weight_bytes(cols, rows) != 0; }
+
+// Each layer's INT8 copy of `w` (one, or with `up` gate above up in one copy), converted before the
+// timing as a load does.
+void make_int8(Weights &w, const Weights *up) {
+  const int rows = up != nullptr ? 2 * w.rows : w.rows;
+  if (!int8_shape(rows, w.cols)) return;
+  for (size_t l = 0; l < w.layer.size(); ++l) {
+    w.int8.emplace_back(ignis_dense_rowscale_weight_bytes(w.cols, rows));
+    check_dense(ignis_dense_rowscale_convert(w.layer[l].p, w.rows, w.cols, w.int8.back().p, rows, 0, nullptr), "convert");
+    if (up != nullptr) {
+      check_dense(ignis_dense_rowscale_convert(up->layer[l].p, w.rows, w.cols, w.int8.back().p, rows, w.rows, nullptr), "convert");
+    }
+  }
+  MOE_CUDA(cudaDeviceSynchronize());
+}
+
 double g_total_us = 0, g_total_flop = 0;
 bool g_timed = true;  // false: the profiler's run, nothing timed
 
@@ -168,16 +201,16 @@ int main(int argc, char **argv) {
   const int tokens = argc > 2 ? std::atoi(argv[2]) : 2048;
   const int replays = argc > 3 ? std::atoi(argv[3]) : 10;
   const std::string route = argc > 4 ? argv[4] : "served";
-  const bool w8a8 = route == "w8a8", portable = route == "portable";
+  const bool w8a8 = route == "w8a8", portable = route == "portable", int8 = route == "int8";
   const int tile = route.size() == 5 && route.rfind("tile", 0) == 0 ? route[4] - '0' : -1;
   const Model *m = nullptr;
   for (const Model &c : kModels) {
     if (want == c.name) m = &c;
   }
   if (m == nullptr || tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 ||
-      (route != "served" && !w8a8 && !portable && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
+      (route != "served" && !w8a8 && !portable && !int8 && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
     std::fprintf(stderr,
-                 "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] [served|portable|tile0|tile1|tile2|w8a8]\n",
+                 "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] [served|portable|tile0|tile1|tile2|w8a8|int8]\n",
                  argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
   }
@@ -185,6 +218,7 @@ int main(int argc, char **argv) {
   MOE_CUDA(cudaSetDevice(0));
   check(ignis_fp8_linear_prepare(), "prepare");
   if (w8a8) check_image(ignis_image_gemm_prepare(), "prepare");
+  if (int8) check_dense(ignis_dense_prefill_prepare(), "prepare");
   cudaStream_t stream;
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   const int H = m->hidden, G = m->gdn_layers, A = m->attn_layers, L = G + A, rank = H / 8, width = 4 * H;
@@ -196,12 +230,18 @@ int main(int argc, char **argv) {
   Weights sg = make(L, m->shared, H, 11), su = make(L, m->shared, H, 12), sd = make(L, H, m->shared, 13);
   Weights hd = make(m->hc_mixes, rank, width, 14), hu = make(m->hc_mixes, width, rank, 15);
   MOE_CUDA(cudaDeviceSynchronize());
+  if (int8) {
+    for (Weights *w : {&qkv, &z, &ga, &gb, &gout, &q, &k, &v, &o, &ix, &sd, &hd, &hu}) make_int8(*w, nullptr);
+    make_int8(sg, &su);
+  }
 
   const int widest_in = std::max({H, m->value_width, m->o_cols, width});
   const int widest_out = std::max({m->conv_channels, m->q_width, width});
   DeviceBytes x(static_cast<size_t>(tokens) * widest_in * 2);
-  DeviceBytes y(static_cast<size_t>(tokens) * widest_out * 4);
+  // The head's 16 rows beside the total write 16 x vocab BF16, more than a narrow chunk's widest product.
+  DeviceBytes y(std::max(static_cast<size_t>(tokens) * widest_out * 4, static_cast<size_t>(16) * m->vocab * 2));
   DeviceBytes codes(static_cast<size_t>(tokens) * widest_in), scales(static_cast<size_t>(tokens) * 4);
+  DeviceBytes act(int8 ? ignis_dense_rowscale_activation_bytes(widest_in, tokens) : 0);
   fill_bf16<<<1024, 256>>>(static_cast<uint16_t *>(x.p), x.bytes / 2, 0x822u);
   MOE_CUDA(cudaGetLastError());
   MOE_CUDA(cudaDeviceSynchronize());
@@ -209,6 +249,12 @@ int main(int argc, char **argv) {
   std::printf("%s, %d tokens a chunk, %d replays, route %s\n", m->name, tokens, replays, route.c_str());
   // y = W x for `n` tokens on the route.
   auto product = [&](const Weights &w, int l, int n, int y_f32, const char *name) {
+    if (int8) {
+      const ignis_dense_rowscale_output out{y.p, static_cast<uint32_t>(w.rows), static_cast<uint32_t>(y_f32), 0, 0, nullptr};
+      check_dense(ignis_dense_rowscale_quantize(x.p, n, w.cols, act.p, stream), name);
+      check_dense(ignis_dense_rowscale_gemm(w.int8[l].p, w.cols, w.rows, act.p, n, &out, stream), name);
+      return;
+    }
     if (portable) {
       check(ignis_fp8_linear_portable(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, stream), name);
       return;
@@ -227,6 +273,10 @@ int main(int argc, char **argv) {
   };
   // One kind's calls of y = W x at the chunk's width, a layer's weight each.
   auto linear = [&](const char *name, const Weights &w, int y_f32) {
+    if (int8 && w.int8.empty()) {
+      std::printf("  %-26s [%5d x %5d] no INT8 copy (outputs not a multiple of 128)\n", name, w.rows, w.cols);
+      return;
+    }
     report(name, w.rows, w.cols, w.count, tokens,
            graph_us(w.count, replays, stream, [&](int l) { product(w, l, tokens, y_f32, name); }));
   };
@@ -242,6 +292,13 @@ int main(int argc, char **argv) {
   linear("indexer qk", ix, 0);
   // Gate and up in one launch: twice the rows' FLOP.
   report("shared gate|up (SwiGLU)", 2 * m->shared, H, sg.count, tokens, graph_us(sg.count, replays, stream, [&](int l) {
+           if (int8) {
+             auto *y1 = static_cast<char *>(y.p) + static_cast<size_t>(tokens) * m->shared * 4;
+             const ignis_dense_rowscale_output out{y.p, static_cast<uint32_t>(m->shared), 1, static_cast<uint32_t>(m->shared), 0, y1};
+             check_dense(ignis_dense_rowscale_quantize(x.p, tokens, H, act.p, stream), "swiglu");
+             check_dense(ignis_dense_rowscale_gemm(sg.int8[l].p, H, 2 * m->shared, act.p, tokens, &out, stream), "swiglu");
+             return;
+           }
            if (!w8a8) {
              check(ignis_fp8_linear_swiglu(sg.layer[l].p, su.layer[l].p, m->shared, H, x.p, tokens, y.p, stream), "swiglu");
              return;
@@ -256,6 +313,10 @@ int main(int argc, char **argv) {
   linear("shared down", sd, 1);
   // The mixes: a wave of at most kHcWave rows a call, as many waves as the chunk takes.
   auto mix = [&](const char *name, const Weights &w) {
+    if (int8 && w.int8.empty()) {
+      std::printf("  %-26s [%5d x %5d] no INT8 copy (outputs not a multiple of 128)\n", name, w.rows, w.cols);
+      return;
+    }
     report(name, w.rows, w.cols, w.count, tokens, graph_us(w.count, replays, stream, [&](int l) {
              for (int t0 = 0; t0 < tokens; t0 += kHcWave) product(w, l, std::min(kHcWave, tokens - t0), 0, name);
            }));
@@ -270,6 +331,7 @@ int main(int argc, char **argv) {
   {
     Weights head = make(1, m->vocab, H, 16);
     MOE_CUDA(cudaDeviceSynchronize());
+    if (int8) make_int8(head, nullptr);
     report("lm head, 16 tokens (aside)", head.rows, head.cols, 1, 16,
            graph_us(1, replays, stream, [&](int) { product(head, 0, 16, 0, "head"); }));
   }

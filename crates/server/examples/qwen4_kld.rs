@@ -5,7 +5,7 @@
 //! ```text
 //! qwen4_kld --route prompt|decode|verify|after-prompt [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
 //!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH]
-//!           [--prefill-dense-activations bf16|fp8] [--dense-six-bit]
+//!           [--prefill-dense-activations bf16|fp8] [--prefill-dense-format auto|fp8|int8] [--dense-six-bit]
 //! ```
 //!
 //! - `prompt`: every window prefilled, every row a prefill's
@@ -48,6 +48,9 @@
 //! `--prefill-dense-activations fp8` (GitHub #880) loads the engine with
 //! the prompt chunks' dense FP8 matrices on FP8 activations
 //! (`model.prefill_dense_activations`); BF16 unless named.
+//! `--prefill-dense-format int8` beside it (GitHub #942, `model.prefill_dense_format`) runs those
+//! products INT8 by INT8 instead, on any card; `auto` by the card's capability; unnamed, FP8 as
+//! before. Without `--prefill-dense-activations fp8` it changes nothing, as the field does.
 //!
 //! Machine-local: the artifact (`--artifact`, else the main container
 //! `artifact_in` finds), its `references/` and its record in the directory
@@ -68,7 +71,7 @@ use ignis_bench::oracle::Fixture;
 use ignis_core::flash_next::writing::{ForcedStep, ForcedWalk};
 use ignis_core::flash_next::{artifact_in, qwen4_dir, EngineOptions, FlashNextEngine};
 use ignis_core::kv_format::KvFormat;
-use ignis_core::prefill_attention::PrefillDenseActivations;
+use ignis_core::prefill_attention::{PrefillDenseActivations, PrefillDenseFormat};
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
 /// The longest window a set holds (`long8192`), and the room past it a verify
@@ -112,6 +115,7 @@ fn parse() -> Result<Args, String> {
         prefill_dense_activations: PrefillDenseActivations::Bf16,
     };
     let mut route = None;
+    let mut format = None;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -135,6 +139,7 @@ fn parse() -> Result<Args, String> {
             "--prefill-dense-activations" => {
                 args.prefill_dense_activations = PrefillDenseActivations::parse(&value()?)?
             }
+            "--prefill-dense-format" => format = Some(PrefillDenseFormat::parse(&value()?)?),
             "--expert-cache-gib" => {
                 args.expert_cache_gib = value()?.parse().map_err(|e| format!("--expert-cache-gib: {e}"))?
             }
@@ -142,6 +147,10 @@ fn parse() -> Result<Args, String> {
         }
     }
     args.route = route.ok_or("--route is required: prompt, decode, verify or after-prompt")?;
+    // GitHub #942: the format picks the route the switch turns on, as the config's pair does.
+    if let Some(format) = format {
+        args.prefill_dense_activations = args.prefill_dense_activations.in_format(format);
+    }
     if args.lanes == 0 {
         return Err("--lanes 0".into());
     }

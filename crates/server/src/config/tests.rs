@@ -912,8 +912,8 @@ fn the_prefill_dense_activations_are_qwen4s_and_refuse_the_other_models() {
 
 /// GitHub #941: the format of the 8-bit dense prompt products is `auto` unless named, from the flag,
 /// the env var and a file; the switch stays the on/off, so the route the load reads is BF16 whatever
-/// the format while the switch is off, and the format's route once it is on. Until the INT8 route
-/// exists (spec #937's #942), `auto` below compute capability 12 and `int8` keep BF16 in the leaf.
+/// the format while the switch is off, and the format's route once it is on: the leaf runs `auto`
+/// FP8 on compute capability 12 and INT8 below it, `int8` INT8 on every card (spec #937's #942).
 #[test]
 fn the_prefill_dense_format_picks_the_route_the_switch_turns_on() {
     use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};

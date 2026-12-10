@@ -202,6 +202,10 @@ struct Linear {
   // the FP8 route (the head's spare bytes, program.cu); null for the head itself, whose calls past
   // them run the form's GEMV in launches of its rows.
   void *stage = nullptr;
+  // GitHub #942: on a load whose prompt runs INT8 by INT8, the matrix's INT8 copy (ignis_dense_
+  // prefill.h's row-scale matrices, converted once at load from the FP8 or six-bit codes), which a
+  // prompt call that takes 8-bit activations runs on in place of the FP8 route; null otherwise.
+  const void *int8 = nullptr;
 };
 
 // y[r][o] = sum_c W[o][c] * x[r][c] for `rows` rows of BF16 x, fp32
@@ -212,8 +216,10 @@ struct Linear {
 // (GitHub #838, heads.h's verify_launch_rows) in launches of at most that many rows. With
 // `fp8_activations` (GitHub #880, a prompt chunk's Batch::fp8_activations), a weight
 // takes_fp8_activations takes runs on FP8 activations instead: x quantized per token to E4M3 in
-// `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); every other call, and
-// every call without it, runs the route above.
+// `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); GitHub #942: or, on a
+// weight with an INT8 copy (Linear::int8), x quantized per token to INT8 in the same scratch bytes
+// and the dense prefill's integer GEMM on the copy (ignis_dense_rowscale_gemm), every card's route
+// below compute capability 12; every other call, and every call without it, runs the route above.
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
                   bool fp8_activations = false);
@@ -255,14 +261,29 @@ inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
 // GitHub #941 (spec #937): whether a prompt load's FP8 activations run, from the load option's code
 // (ignis_model.h's enum ignis_prefill_dense_activations) and the card's compute capability major.
 // FP8 (1) is named: it runs, and the load refuses a card that has no image of the GEMM. AUTO (2)
-// runs FP8 on compute capability 12 and keeps BF16 below it, where the INT8 route will take it
-// (#942, which extends this switch); INT8 (3) has no route yet and keeps BF16.
+// runs FP8 on compute capability 12; below it, and INT8 (3) named, the INT8 route runs instead
+// (prompt_route_is_int8).
 inline bool prompt_route_is_fp8(uint32_t code, int compute_major) {
   switch (code) {
     case IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8:
       return true;
     case IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO:
       return compute_major == 12;
+    default:
+      return false;
+  }
+}
+
+// GitHub #942: whether a prompt load's 8-bit activations run INT8 by INT8 (int8_prompt.h, the dense
+// prefill's integer GEMM, which every card from compute capability 8.6 runs at full rate): INT8 (3)
+// named, on any card, the RTX 5090 included, and AUTO (2) below compute capability 12 (the RTX 30
+// and RTX 40 cards, where FP8 has no full-rate form).
+inline bool prompt_route_is_int8(uint32_t code, int compute_major) {
+  switch (code) {
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8:
+      return true;
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO:
+      return compute_major != 12;
     default:
       return false;
   }
@@ -375,6 +396,10 @@ struct MoeWeights {
   // E4M3 codes (the head's spare bytes past the linears' stage, program.cu): gate, up, then down.
   bool shared_f6 = false;
   void *shared_stage = nullptr;
+  // GitHub #942: on a load whose prompt runs INT8 by INT8, the INT8 copies (int8_prompt.h) of gate
+  // above up [2 shared_intermediate, hidden] and of down; null otherwise.
+  const void *shared_gate_up_int8 = nullptr;
+  const void *shared_down_int8 = nullptr;
 };
 
 // The n-gram embedding's device weights (decoder layer `ngram_layer` only).

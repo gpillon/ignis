@@ -55,6 +55,15 @@ include:
   int8`, the default on an RTX 30 or RTX 40 card), the **dense prefill buffer** (`trellis_dense`): the largest matrix
   decoded to INT8, 89 MB, which every matrix of a prefill chunk is decoded into
   in turn, so it costs the KV pool about that much and no more;
+- on Qwen4-35B-A3B, when its prompt runs INT8 by INT8
+  ([`--model-prefill-dense-format int8`](../configuration/context-and-speculation.md),
+  or `auto` on an RTX 30 or RTX 40 card, with 8-bit prompt activations on), the
+  same line, `trellis_dense`, holds the **INT8 copies** of its dense prompt
+  matrices, shared experts and hyper-connection mixes, converted once at
+  load: 1.72 GB, beside the
+  8-bit weights the decode and verify rounds keep reading, so the KV pool and
+  the expert cache have that much less (the start's
+  `ignis.runtime.flash_next_plan` line gives them as `trellis_dense_bytes`);
 - on Windows, on the 27B's NVFP4 entries on an RTX 50 or RTX PRO
   card, the **TMA descriptor slots** (`tma_descriptors`): 512 bytes for each of a prompt
   chunk's matrix products (247 on the 27B) at every chunk width from 1,024

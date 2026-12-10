@@ -1080,6 +1080,16 @@ add_test(NAME ignis_kernel_dense_prefill_test COMMAND ignis_kernel_dense_prefill
 add_executable(ignis_kernel_dense_prefill_bench bench_dense_prefill.cu)
 target_include_directories(ignis_kernel_dense_prefill_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_dense_prefill_bench PRIVATE ignis_kernel ignis_vendor)
+# GitHub #942 (spec #937): OURS -- the dense prefill's row-scale matrices, Qwen4-35B-A3B's dense
+# prompt products INT8 by INT8: the load's W8 and the A8 against a host restatement bit for bit, the
+# int32 accumulators against an exact integer reference at every tile plan, and every output against
+# its definition and the fp64 bound, on every shape the route runs at 16 to 8,192 tokens, at the
+# plans the card's and a 36- and 84-SM card's SM counts pick. Not sm120a-only: the kernels fit sm_86.
+# It sees kernel/src for the leaf-internal tile plan.
+add_executable(ignis_kernel_dense_rowscale_test test_dense_rowscale.cu)
+target_include_directories(ignis_kernel_dense_rowscale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_dense_rowscale_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_dense_rowscale_test COMMAND ignis_kernel_dense_rowscale_test)
 # The dense trellis microbenchmark: spec 02's report (DRAM bandwidth at 1..64 tokens, prefill
 # TFLOP/s, under the debug SM caps). A tool and NOT a CTest; timing wants the card to itself.
 add_executable(ignis_kernel_trellis_linear_bench bench_trellis_linear.cu)

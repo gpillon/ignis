@@ -138,10 +138,12 @@ pub enum PrefillDenseActivations {
     /// image of the GEMM (compute capability 12.0 alone).
     Fp8,
     /// The 8-bit route by the card's capability: FP8 on compute capability
-    /// 12, and below it BF16 until the INT8 route exists (spec #937's
-    /// #942). Never refused on a card.
+    /// 12, and below it INT8 (spec #937's #942). Never refused on a card.
     Auto,
-    /// The INT8 route (spec #937's #942): BF16 until it exists.
+    /// The INT8 route (spec #937's #942): each call's activations
+    /// quantized per token to INT8, then the dense prefill's integer GEMM
+    /// on INT8 copies of the matrices made once at load. Moves bits. Runs on
+    /// every card, the RTX 5090 included.
     Int8,
 }
 

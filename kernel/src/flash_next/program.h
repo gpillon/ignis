@@ -109,6 +109,7 @@ struct Sizes {
   std::size_t sampling_workspace = 0;
   std::size_t verify = 0;           // the verify round's buffers (verify.h), 0 without speculation
   std::size_t drafter = 0;          // GitHub #814: a DFlash2 load's round buffers (dflash2.h), else 0
+  std::size_t int8_copies = 0;      // GitHub #942: the INT8 copies (int8_prompt.h), 0 unless prompt_int8
 };
 
 struct FlashNextModel {
@@ -176,6 +177,11 @@ struct FlashNextModel {
   // GitHub #941: the shared expert's prompt products take them too (fn_shared_expert_fp8), unless
   // IGNIS_PREFILL_SHARED_FP8=0 holds them at BF16, the route of #880.
   bool shared_fp8 = false;
+  // GitHub #942: they take INT8 activations instead, on INT8 copies the load makes of them
+  // (int8_prompt.h; Batch::fp8_activations carries either route), and the shared expert's too
+  // (shared_int8), unless IGNIS_PREFILL_SHARED_FP8=0 holds it at BF16.
+  bool prompt_int8 = false;
+  bool shared_int8 = false;
   // GitHub #931: a load's prompt chunks score the indexer's blocks on the tensor cores, set by
   // finish_load from IGNIS_FN_INDEXER_MMA (Batch::indexer_mma).
   bool prompt_indexer_mma = true;
@@ -238,6 +244,10 @@ struct FlashNextModel {
   // GitHub #941: the shared expert's FP8 activations' workspace (shared_fp8_bytes); null unless
   // shared_fp8.
   std::unique_ptr<ninfer::DeviceBuffer> shared_fp8_workspace;
+  // GitHub #942: the INT8 copies (Sizes::int8_copies; Linear::int8, MoeWeights' shared_*_int8 point
+  // into it), on the plan's trellis_dense line; null unless prompt_int8. The shared expert's INT8
+  // workspace (shared_int8_bytes, the same bytes as the FP8 one's) is shared_fp8_workspace.
+  std::unique_ptr<ninfer::DeviceBuffer> int8_copies;
   // GitHub #557: a vision load's embedding pool -- its bytes and whether it is in mapped host
   // memory (the vision residency), allocated by finish_load as the handle's `vision_pool`
   // (model_internal.h, the 27B's) -- and a round's rope deltas (I32 [decode_lanes], staged with

@@ -26,11 +26,17 @@ struct Plan {
 };
 
 // What ignis_dense_prefill_prepare records for the current device: the SM count and, per
-// instantiation [bm == 128][stages == 4], the GEMM's resident CTAs per SM.
+// instantiation [bm == 128][stages == 4], the GEMM's resident CTAs per SM; GitHub #942: and the
+// row-scale GEMM's, which the row-scale ops' plans read (rowscale_state).
 struct State {
   int sms = 0;  // 0: not prepared
   int resident[2][2] = {};
+  int rowscale_resident[2][2] = {};
 };
+
+// GitHub #942: `st` with the row-scale GEMM's resident CTAs in place of the trellis GEMM's, the
+// State plan() reads for a row-scale call.
+State rowscale_state(const State &st);
 
 // The current device's state; -1 (with the error set) when it was not prepared.
 int32_t state(const char *op, State *out);
@@ -49,6 +55,13 @@ Plan plan(const State &st, uint32_t tokens, uint32_t in, uint32_t out);
 int32_t gemm_at(const char *op, const Plan &plan, const ignis_trellis_weight *w, const void *dense,
                 const ignis_dense_prefill_activations *a, uint32_t tokens, const ignis_dense_prefill_output *out,
                 int32_t *acc, uint32_t ldacc, void *stream);
+
+// GitHub #942: the row-scale GEMM at `plan` (ignis_dense_rowscale_gemm), after the same argument
+// checks; with `acc` non-null its int32 accumulators [tokens][ldacc] instead of y, so a test holds
+// the integer MMA at every plan to an exact reference.
+int32_t rowscale_gemm_at(const char *op, const Plan &plan, const void *dense, uint32_t in, uint32_t out,
+                         const void *activations, uint32_t tokens, const ignis_dense_rowscale_output *y,
+                         int32_t *acc, uint32_t ldacc, void *stream);
 
 }  // namespace ignis_dense
 

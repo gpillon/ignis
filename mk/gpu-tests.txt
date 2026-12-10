@@ -83,7 +83,7 @@ area seq kernel/src/seq*.cu kernel/include/ignis_seq*.h kernel/tests/test_seq_* 
 area reuse crates/core/src/checkpoint.rs crates/core/src/prefix.rs crates/core/src/retained_slot.rs crates/server/src/reuse.rs
 area kv-host crates/runtime/src/kv_disk.rs crates/runtime/src/kv_ram_transfer.rs crates/runtime/src/disk_transfer.rs crates/core/src/disk.rs crates/core/src/host.rs crates/core/src/arena.rs crates/core/src/kv.rs kernel/tests/test_host_mapped_embedding.cu
 area leaf-27b crates/runtime/src/cuda_leaf.rs crates/runtime/src/lib.rs
-area prefill kernel/src/dense_prefill* kernel/src/prefill_swiglu* kernel/src/gdn_prefill* kernel/include/ignis_dense_prefill.h kernel/tests/test_dense_prefill.cu kernel/tests/test_prefill_swiglu.cu kernel/tests/test_gdn_prefill* kernel/tests/test_one_lane_chunks.cpp crates/core/src/prefill_attention.rs crates/core/src/concrete/prefill_entry.rs
+area prefill kernel/src/dense_prefill* kernel/src/prefill_swiglu* kernel/src/gdn_prefill* kernel/include/ignis_dense_prefill.h kernel/tests/test_dense_prefill.cu kernel/tests/test_dense_rowscale.cu kernel/tests/test_prefill_swiglu.cu kernel/tests/test_gdn_prefill* kernel/tests/test_one_lane_chunks.cpp crates/core/src/prefill_attention.rs crates/core/src/concrete/prefill_entry.rs
 area layers kernel/src/gqa_layer.cu kernel/src/gdn_layer.cu kernel/src/gdn_input_proj.cu kernel/src/gdn_gating_home.* kernel/src/gdn_conv_split.* kernel/src/attn_input_proj.cu kernel/src/linear*.cu kernel/src/w8_imma.* kernel/src/nvfp4_a16_mma.cu kernel/src/w4a4_* kernel/include/ignis_gqa_*.h kernel/include/ignis_gdn_layer.h kernel/include/ignis_nvfp4_a16_mma.h kernel/tests/test_gqa_* kernel/tests/test_gdn_gating_home.cu kernel/tests/test_gdn_conv_split.cu kernel/tests/test_w8_imma.cu kernel/tests/test_w4a4_* kernel/tests/test_nvfp4_* crates/core/src/gqa_layer.rs crates/core/src/gdn_layer.rs crates/core/src/gdn.rs crates/artifact/src/f64_reference.rs crates/artifact/src/nvfp4_27b.rs
 area rounds kernel/src/decode_graph* kernel/src/deferred_verify.* kernel/src/extended_attention.* kernel/src/round_*.h kernel/src/verify_return.h kernel/src/mixed_graphs.h kernel/src/graph_nodes.h kernel/src/teacher_forcing.h kernel/tests/test_decode_graph_copies.cpp kernel/tests/test_round_shape.cpp kernel/tests/test_verify_return.cpp kernel/tests/test_teacher_forcing.cpp crates/core/src/verify_run.rs crates/core/src/shape_grant.rs crates/core/src/lane_lines.rs crates/core/src/chain_timing.rs
 area sampling kernel/src/permitted_tokens.* kernel/src/tiled_argmax.* kernel/tests/test_tiled_argmax.cu kernel/tests/test_permit_mask_bits.cu crates/core/src/constrained.rs crates/core/src/structured.rs crates/core/src/forced_literal.rs crates/core/src/thinking_budget.rs crates/grammar/src/**
@@ -118,6 +118,7 @@ ctest ignis_kernel_f6_ fp8
 ctest ignis_kernel_seq_ seq
 ctest ignis_kernel_host_mapped_embedding kv-host
 ctest ignis_kernel_dense_prefill prefill
+ctest ignis_kernel_dense_rowscale prefill fn
 ctest ignis_kernel_prefill_swiglu prefill
 ctest ignis_kernel_gdn_prefill prefill
 ctest ignis_kernel_one_lane_chunks prefill
@@ -232,6 +233,7 @@ measured crates/core/tests/prompt_checkpoint_gpu.rs              14s
 measured crates/core/tests/prompt_checkpoint_one_cut_gpu.rs      12s
 measured crates/core/tests/qwen4_dflash2_drafts_gpu.rs           46s
 measured crates/core/tests/qwen4_fixed_slots_gpu.rs              46s
+measured crates/core/tests/qwen4_int8_prompt_gpu.rs              41s
 measured crates/core/tests/qwen4_launch_wait_gpu.rs              53s
 measured crates/core/tests/qwen4_prompt_cuts_gpu.rs              86s
 measured crates/core/tests/repair_gpu.rs                         11s
@@ -285,6 +287,7 @@ measured crates/server/tests/model_switch_gpu.rs                 59s
 measured crates/server/tests/mtp_serving_gpu.rs                  111s
 measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
+measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/vision_residency_gpu.rs             18s
 
@@ -407,6 +410,7 @@ quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
 quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
 quick crates/core/tests/qwen4_dflash2_drafts_gpu.rs fn qwen4 dflash2
+quick crates/core/tests/qwen4_int8_prompt_gpu.rs fn qwen4 prefill
 quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_routing_trace_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_launch_wait_gpu.rs fn qwen4 rounds
@@ -505,6 +509,7 @@ full crates/server/tests/needle_128k_gpu.rs serving bench
 quick crates/server/tests/openai_http_gpu.rs serving
 quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
 full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
+quick crates/server/tests/qwen4_int8_plan_gpu.rs qwen4 load fn
 quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
 quick crates/server/tests/qwen4_offloaded_tokens_gpu.rs qwen4 residency load
 quick crates/server/tests/qwen4_solo_loan_gpu.rs qwen4 residency fn load

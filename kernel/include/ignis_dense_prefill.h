@@ -181,6 +181,68 @@ void ignis_dense_prefill_set_fused_producers(uint32_t fused);
 uint32_t ignis_dense_prefill_fused_producers(void);
 uint64_t ignis_dense_prefill_fused_norm_launches(void);
 
+/* ---- Row-scale matrices (GitHub #942, spec #937) -------------------------------------------------
+ * The same GEMM (its main loop, tile plan and layouts, ignis_dense_prefill_prepare's state) on a
+ * matrix with one scale per output row and activations with no rotation: Qwen4-35B-A3B's dense
+ * FP8 row-scale matrices in a prompt chunk, INT8 by INT8, their INT8 copy converted once at load.
+ * The numerics, each step one fp32 operation rounded to nearest even:
+ *   W8   per output row n of an FP8 row-scale payload (ignis_fp8_linear.h's row-scale-v1: E4M3FN
+ *        codes [rows][in], zero padding to 256 bytes, BF16 scales [rows]): w = e4m3(code[n][k])
+ *        (exact), amax = max_k |w|, q_w = clamp(rn(w * (127 / amax)), -127, 127) and
+ *        w_scale[n] = (amax / 127) * bf16_scale[n]. A row of zeros: codes 0, scale 0; a row
+ *        holding a NaN code: codes 0, scale NaN.
+ *   A8   per token t of BF16 x [tokens][in]: amax = max_k |x[t][k]|, q_a = clamp(rn(x * (127 /
+ *        amax)), -127, 127), a_scale[t] = amax / 127: the FP8 prompt route's per-token rule
+ *        (ignis_image_quantize_tokens) at 127 for 448. A row of zeros: codes 0, scale 0; a row
+ *        holding an Inf or a NaN: codes 0, scale NaN, so its outputs are NaN, never finite.
+ *   acc  acc[t][n] = sum_k q_a[t][k] q_w[n][k], int32, exact (|acc| < 127^2 in < 2^31 for every
+ *        in up to 2^17).
+ *   y    y[t][n] = (a_scale[t] * fl(acc)) * w_scale[n] in fp32, then BF16 (round to nearest even)
+ *        or fp32 out. Every output depends only on its token's row and its matrix row, whatever
+ *        the call's tokens and tile plan: a row's bits are the same in any call.
+ * Against the fp64 value Y = a_scale w_scale acc: |y - Y| <= (2^-8 + 2^-21) |Y| with a BF16
+ * output, <= 2^-21 |Y| with fp32 (fl(acc) and the two products, each within 2^-24, then BF16's
+ * half ulp).
+ * Layouts: the INT8 copy of a matrix of `out` rows is its W8 codes in the dense prefill's blocked
+ * layout (above: 128-output x 64-input blocks, in * out bytes) from byte 0, then the fp32 w_scale
+ * [out] from byte align256(in * out); the activations of `tokens` rows are the codes int8
+ * [in / 64][tokens][64] from byte 0, then the fp32 a_scale [tokens] from byte align256(tokens *
+ * in). `in` and `out` positive multiples of 128; the buffers 256-byte aligned. */
+
+/* The bytes of the INT8 copy of a matrix [out][in]: align256(in * out) + align256(4 * out); 0
+ * for a shape the ops refuse. */
+uint64_t ignis_dense_rowscale_weight_bytes(uint32_t in, uint32_t out);
+
+/* The bytes of `tokens` rows of activations of `in` inputs: align256(tokens * in) +
+ * align256(4 * tokens); 0 for a call the ops refuse. */
+uint64_t ignis_dense_rowscale_activation_bytes(uint32_t in, uint32_t tokens);
+
+/* W8 of the FP8 row-scale `payload` [rows][in] (4-byte aligned) into rows [row0, row0 + rows) of
+ * the INT8 copy `dense` of a matrix of `out` rows, so two payloads of one input fill one copy
+ * (the shared expert's gate above its up). row0 + rows <= out. Run once at load; deterministic. */
+int32_t ignis_dense_rowscale_convert(const void *payload, uint32_t rows, uint32_t in, void *dense, uint32_t out,
+                                     uint32_t row0, void *stream);
+
+/* A8 of BF16 x [tokens][in] (16-byte aligned) into `activations`. */
+int32_t ignis_dense_rowscale_quantize(const void *x, uint32_t tokens, uint32_t in, void *activations, void *stream);
+
+/* Where a row-scale GEMM writes: y [tokens][ldy], BF16 (y_f32 0, y 8-byte aligned) or fp32
+ * (y_f32 1, y 16-byte aligned), ldy a multiple of 4; `split` and `y2` as
+ * ignis_dense_prefill_output's (the shared expert's gate | up into two buffers). */
+typedef struct ignis_dense_rowscale_output {
+  void *y;
+  uint32_t ldy;
+  uint32_t y_f32;
+  uint32_t split;
+  uint32_t reserved; /* 0 */
+  void *y2;          /* NULL unless split */
+} ignis_dense_rowscale_output;
+
+/* y = the GEMM above of the INT8 copy `dense` [out][in] by `activations` of `tokens` rows, at the
+ * tile plan the device's SM count and the call's shape choose (ignis_dense_prefill_gemm's). */
+int32_t ignis_dense_rowscale_gemm(const void *dense, uint32_t in, uint32_t out, const void *activations,
+                                  uint32_t tokens, const ignis_dense_rowscale_output *y, void *stream);
+
 #ifdef __cplusplus
 }
 #endif
