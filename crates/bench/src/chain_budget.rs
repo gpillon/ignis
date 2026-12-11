@@ -1182,6 +1182,8 @@ mod tests {
                     // GitHub #947: the W8A8 product on FP8 activations, its activations' quantize and the
                     // six-bit matrices' GEMV, as the speed options' 65,536-token read named them.
                     "void ignis_image::<unnamed>::gemm_w8a8_kernel<ignis_image::<unnamed>::TileConfig<(int)128, (int)256, (int)64, (int)4, (int)2, (int)4, (int)1>, (int)0, (bool)0>(ignis_image::<unnamed>::GemmArgs)",
+                    // GitHub #957, round 2: its persistent form, the five dense products' route.
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
                     "ignis_image::<unnamed>::quantize_tokens_kernel(const __nv_bfloat16 *, int, unsigned char *, float *)",
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
                     // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.

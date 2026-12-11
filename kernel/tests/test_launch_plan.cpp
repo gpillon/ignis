@@ -207,6 +207,78 @@ void fp8_gemm_long_case() {
          "RTX 5090: a long product's 128-byte-stage pick over 2,112 inputs falls back to 128 x 128");
 }
 
+// GitHub #957, round 2: the FP8 GEMM's persistent form. Its ring holds as many 64-byte stages of 128 A
+// rows and 256 B rows (24,576 bytes, a full and an empty barrier of 8 bytes each) as an SM's shared
+// memory holds beside two tiles' scales (2 x (128 x 4 + 256 x 2) = 2,048 bytes, a barrier each) and the
+// 1,024 bytes CUDA reserves a CTA, at most 8, none below 2: on 100 KiB (102,400 bytes) 4 x 24,592 +
+// 2,064 = 100,432 bytes, and a fifth stage would take 125,024. Its grid is a CTA for each SM (the
+// occupancy the runtime reports for 100,432 bytes: one), no more than the call's work: its tiles of 128
+// tokens x 256 outputs in stride, its 32-output slabs of each 128-token tile balanced. Where the long
+// product's own rule takes a call (above), the persistent form's balanced walk, on a card whose ring
+// holds two stages and where the kernel runs; elsewhere, and with no occupancy, the rule above.
+void fp8_gemm_persistent_case() {
+  for (const Card &card : kCards) {
+    expect(lp::fp8_persistent_stages(card.record) == 4, at(card, "the persistent ring holds 4 stages"));
+    expect(lp::fp8_persistent_smem(4) == 100432, at(card, "4 stages and the scales take 100,432 bytes"));
+  }
+  constexpr lp::DeviceRecord kSmem228{170, 96ll << 20, 228 * 1024, 12, 0};
+  constexpr lp::DeviceRecord kSmem48{170, 96ll << 20, 48 * 1024, 12, 0};
+  expect(lp::fp8_persistent_stages(kSmem228) == 8, "228 KiB an SM: 9 stages would fit (224,416 bytes), 8 at most");
+  expect(lp::fp8_persistent_stages(kSmem48) == 0, "48 KiB an SM: one stage (27,680 bytes with the reserve), none");
+  const struct {
+    const Card &card;
+    uint32_t tokens, rows;
+    bool balanced;
+    uint32_t work, ctas;
+  } cases[] = {
+      {kCards[0], 2048, 8192, true, 4096, 170},   // 16 token tiles x 256 slabs: 24.1 slabs a CTA
+      {kCards[0], 2048, 4096, true, 2048, 170},   // 16 x 128
+      {kCards[0], 2048, 2048, true, 1024, 170},   // 16 x 64
+      {kCards[0], 4096, 8192, true, 8192, 170},   // 32 x 256
+      {kCards[0], 4096, 2048, true, 2048, 170},   // 32 x 64
+      {kCards[0], 2048, 8192, false, 512, 170},   // 16 x 32 tiles
+      {kCards[0], 2048, 2048, false, 128, 128},   // 16 x 8: fewer tiles than SMs
+      {kCards[0], 9, 2048, true, 64, 64},         // one token tile x 64 slabs
+      {kCards[1], 2048, 8192, true, 4096, 36},    // 113.8 slabs a CTA
+      {kCards[1], 4096, 2048, true, 2048, 36},
+      {kCards[1], 9, 2048, true, 64, 36},
+  };
+  for (const auto &c : cases) {
+    const lp::Fp8PersistentPlan p = lp::fp8_persistent_plan(c.card.record, 1, c.tokens, c.rows, c.balanced);
+    expect(p.stages == 4 && p.smem == 100432 && p.work == c.work && p.ctas == c.ctas,
+           at(c.card, std::string("persistent ") + (c.balanced ? "balanced" : "in stride") + " at " +
+                          std::to_string(c.tokens) + " x " + std::to_string(c.rows) + ": work " + std::to_string(c.work) +
+                          ", " + std::to_string(c.ctas) + " CTAs; got " + std::to_string(p.work) + ", " +
+                          std::to_string(p.ctas) + " (" + std::to_string(p.stages) + " stages)"));
+  }
+  expect(lp::fp8_persistent_plan(kRtx5090, 0, 2048, 8192, true).ctas == 0, "no occupancy: no persistent launch");
+  expect(lp::fp8_persistent_plan(kSmem48, 1, 2048, 8192, true).ctas == 0, "a ring of fewer than 2 stages: none");
+  // The tile at the five products' shapes, the kernel running one CTA an SM.
+  for (const Card &card : kCards) {
+    for (uint32_t tokens : {2048u, 4096u}) {
+      for (uint32_t rows : {8192u, 4096u, 2048u}) {
+        expect(lp::fp8_gemm_tile(card.record, tokens, rows, rows == 2048 ? 4096 : 2048, true, 1) ==
+                   IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
+               at(card, "the persistent form, balanced, at " + std::to_string(tokens) + " x " + std::to_string(rows)));
+      }
+    }
+  }
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 8192, 2112, true, 1) == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
+         "RTX 5090: over 2,112 inputs too (64-byte stages)");
+  expect(lp::fp8_gemm_tile(kCard36, 512, 2048, 2048, true, 1) == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
+         "36-SM card: 512 x 2,048, the long rule's own (32 tiles >= 21.6)");
+  expect(lp::fp8_gemm_tile(kRtx5090, 512, 2048, 2048, true, 1) == IGNIS_IMAGE_TILE_64X64,
+         "RTX 5090: 512 x 2,048 keeps the rule above (32 tiles < 102): 64 x 64");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 8192, 2048, true, 0) == IGNIS_IMAGE_TILE_128X128_K128,
+         "RTX 5090: no occupancy, 2,048 x 8,192: the long rule's 128 x 128 on 128-byte stages");
+  expect(lp::fp8_gemm_tile(kSmem48, 2048, 8192, 2048, true, 1) == IGNIS_IMAGE_TILE_128X128_K128,
+         "48 KiB an SM, 2,048 x 8,192: no ring, the long rule's 128 x 128 on 128-byte stages");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 1024, 2048, false, 1) == IGNIS_IMAGE_TILE_128X112_K128,
+         "RTX 5090: the SwiGLU at 2,048 x 1,024 keeps the rule above: 128 x 112");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 2048, 512, true, 1) == IGNIS_IMAGE_TILE_128X128,
+         "RTX 5090: a plain product of 512 inputs keeps the rule above: 128 x 128");
+}
+
 // The trellis experts' 8-bit prompt route (#825, #940): the same CTAs on every card. Qwen4-35B-A3B's
 // set (2,048 hidden, 512 intermediate) prepares each sorted row's input first, eight rows a CTA, then
 // runs gate/up as 4 output blocks x items and down as items x 8 column blocks, 256 threads each;
@@ -262,6 +334,7 @@ int main() {
   fp8_linear_case();
   fp8_gemm_case();
   fp8_gemm_long_case();
+  fp8_gemm_persistent_case();
   experts_w8a8_case();
   sparse_prompt_case();
   if (failures != 0) {

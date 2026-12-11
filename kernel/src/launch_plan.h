@@ -168,15 +168,20 @@ inline constexpr uint32_t kFp8GemmDefaultOutputs = 256;
 inline constexpr uint32_t kFp8GemmLongInputs = IGNIS_IMAGE_GEMM_LONG_INPUTS;
 inline constexpr uint64_t kFp8GemmLongHurdleTenths = 11;
 
-inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows) {
+// Whether fp8_gemm_pick_long's own rule takes the call (the default tile no taller than twice the
+// tokens, its grid at least 0.6 CTA an SM), not fp8_gemm_pick's.
+inline bool fp8_gemm_long_takes(uint32_t sms, uint32_t tokens, uint32_t rows) {
   constexpr uint64_t kTallest = 2;
   constexpr uint64_t kFillTenths = 6;
+  const uint64_t wide = (rows + kFp8GemmDefaultOutputs - 1) / kFp8GemmDefaultOutputs *
+                        ((tokens + kFp8GemmDefaultTokens - 1) / kFp8GemmDefaultTokens);
+  return kFp8GemmDefaultTokens <= kTallest * tokens && sms != 0 && wide * 10 >= static_cast<uint64_t>(sms) * kFillTenths;
+}
+
+inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows) {
   const auto tiles_of = [&](uint64_t bm, uint64_t bn) { return (rows + bn - 1) / bn * ((tokens + bm - 1) / bm); };
   const uint64_t wide = tiles_of(kFp8GemmDefaultTokens, kFp8GemmDefaultOutputs);
-  if (kFp8GemmDefaultTokens > kTallest * tokens || sms == 0 ||
-      wide * 10 < static_cast<uint64_t>(sms) * kFillTenths) {
-    return fp8_gemm_pick(sms, tokens, rows);
-  }
+  if (!fp8_gemm_long_takes(sms, tokens, rows)) return fp8_gemm_pick(sms, tokens, rows);
   // 128 x 128 on 128-byte stages, 128 x 128's tokens and outputs.
   const uint64_t narrow =
       tiles_of(kFp8GemmTileTokens[IGNIS_IMAGE_TILE_128X128], kFp8GemmTileOutputs[IGNIS_IMAGE_TILE_128X128]);
@@ -186,15 +191,76 @@ inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows)
                                                                                      : IGNIS_IMAGE_TILE_128X256;
 }
 
+// GitHub #957, round 2: the persistent form (IGNIS_IMAGE_TILE_PERSISTENT and _BALANCED): one CTA an SM
+// walks its tiles, 8 warps multiplying and 4 loading A's and B's 64-byte stages into a ring in shared
+// memory, as deep as the SM's shared memory holds. A tile is 128 tokens x up to 256 outputs; the
+// balanced walk gives each CTA an equal share of the call's 32-output slabs (a token tile's outputs in
+// slabs of kFp8PersistentSlabOutputs), cut into tiles of up to 8 slabs.
+inline constexpr uint32_t kFp8PersistentTokens = 128;
+inline constexpr uint32_t kFp8PersistentOutputs = 256;
+inline constexpr uint32_t kFp8PersistentSlabOutputs = 32;
+inline constexpr int32_t kFp8PersistentStageBytes = (128 + 256) * 64;     // A's 128 and B's 256 rows of 64 bytes
+inline constexpr int32_t kFp8PersistentScaleBytes = 2 * (128 * 4 + 256 * 2);  // two tiles' fp32 and BF16 scales
+inline constexpr int32_t kMbarrierBytes = 8;
+inline constexpr int32_t kFp8PersistentMaxStages = 8;
+// The shared memory CUDA reserves for each CTA on an SM (compute capability 8.0 and up).
+inline constexpr int32_t kSmemReservedPerCta = 1024;
+
+// A ring of `stages` stages' shared memory: the stages, each with its full and empty barrier, and two
+// tiles' scales with a barrier each.
+inline constexpr int32_t fp8_persistent_smem(int32_t stages) {
+  return stages * (kFp8PersistentStageBytes + 2 * kMbarrierBytes) + kFp8PersistentScaleBytes + 2 * kMbarrierBytes;
+}
+
+// The ring's depth on the card: the most stages (at most kFp8PersistentMaxStages) whose shared memory
+// and the CTA's reserved share fit in an SM's; below 2, no persistent form.
+inline int32_t fp8_persistent_stages(const DeviceRecord &d) {
+  int32_t stages = 0;
+  while (stages < kFp8PersistentMaxStages && fp8_persistent_smem(stages + 1) + kSmemReservedPerCta <= d.smem_per_sm) {
+    ++stages;
+  }
+  return stages >= 2 ? stages : 0;
+}
+
+struct Fp8PersistentPlan {
+  int32_t stages = 0;  // the ring's depth (0: no persistent form on the card)
+  int32_t smem = 0;    // its dynamic shared memory
+  uint32_t work = 0;   // the call's tiles (in stride) or slabs (balanced)
+  uint32_t ctas = 0;   // the grid: a CTA for each of the SMs' `ctas_per_sm`, no more than the work
+};
+
+// The persistent form's launch for a call of `tokens` x `rows` outputs, `ctas_per_sm` the kernel's
+// occupancy with the ring's shared memory (the runtime's, read at prepare).
+inline Fp8PersistentPlan fp8_persistent_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t tokens, uint32_t rows,
+                                             bool balanced) {
+  Fp8PersistentPlan p;
+  p.stages = fp8_persistent_stages(d);
+  if (p.stages == 0 || ctas_per_sm <= 0 || d.sms <= 0) return Fp8PersistentPlan{};
+  p.smem = fp8_persistent_smem(p.stages);
+  const uint64_t m_tiles = (static_cast<uint64_t>(tokens) + kFp8PersistentTokens - 1) / kFp8PersistentTokens;
+  const uint32_t outputs = balanced ? kFp8PersistentSlabOutputs : kFp8PersistentOutputs;
+  const uint64_t work = m_tiles * ((static_cast<uint64_t>(rows) + outputs - 1) / outputs);
+  const uint64_t room = static_cast<uint64_t>(d.sms) * static_cast<uint64_t>(ctas_per_sm);
+  p.work = static_cast<uint32_t>(work);
+  p.ctas = static_cast<uint32_t>(work < room ? work : room);
+  return p;
+}
+
 // The tile IGNIS_IMAGE_TILE_PICK gives a call of `tokens` x `rows` outputs over `cols` inputs on the
 // card: fp8_gemm_pick's (GitHub #957: fp8_gemm_pick_long's for a plain product, `plain`, of at least
 // kFp8GemmLongInputs inputs), 128 x 128 where that is a 128-byte-stage tile and `cols` is not a multiple
-// of its stage's inputs.
+// of its stage's inputs. GitHub #957, round 2: where the long rule would take the default tile or 128 x
+// 128 on 128-byte stages, the persistent form's balanced walk instead, on a card whose ring holds two
+// stages and where the kernel runs (`persistent_ctas_per_sm`, its occupancy, above 0).
 inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols,
-                              bool plain = false) {
+                              bool plain = false, int32_t persistent_ctas_per_sm = 0) {
   const auto sms = static_cast<uint32_t>(d.sms);
   const uint32_t picked =
       plain && cols >= kFp8GemmLongInputs ? fp8_gemm_pick_long(sms, tokens, rows) : fp8_gemm_pick(sms, tokens, rows);
+  if (plain && cols >= kFp8GemmLongInputs && fp8_gemm_long_takes(sms, tokens, rows) && persistent_ctas_per_sm > 0 &&
+      fp8_persistent_stages(d) > 0) {
+    return IGNIS_IMAGE_TILE_PERSISTENT_BALANCED;
+  }
   const bool wide_stages = picked == IGNIS_IMAGE_TILE_128X128_K128 || picked == IGNIS_IMAGE_TILE_128X112_K128;
   return wide_stages && cols % kFp8GemmWideStageInputs != 0 ? IGNIS_IMAGE_TILE_128X128 : picked;
 }

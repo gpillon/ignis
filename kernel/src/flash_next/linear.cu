@@ -28,7 +28,9 @@
 // quantized per token to E4M3 (ignis_image_quantize_tokens: scale amax / 448, codes rounded to
 // nearest even), then the W8A8 GEMM on the block-scaled FP8 tensor cores (ignis_image_gemm_w8a8),
 // its codes and scales in the call's scratch; GitHub #957: the GEMM on the tile the device's SM count
-// picks for the call's shape (ignis_image_gemm_w8a8_sized), the default tile's bytes on every tile.
+// picks for the call's shape (ignis_image_gemm_w8a8_sized), the default tile's bytes on every tile;
+// round 2: the persistent form where the device runs it, unless the measurement switch
+// IGNIS_FP8_W8A8_PERSISTENT=0 (fp8_persistent_switch) holds the call to a grid of one CTA a tile.
 // GitHub #942: on a matrix with an INT8 copy (a load
 // whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (scale amax / 127, codes
 // rounded to nearest even) and the dense prefill's integer GEMM on the copy
@@ -37,6 +39,8 @@
 // workspace in the scratch too (ignis_dense_rowscale_split_bytes), the same bits.
 
 #include "flash_next_internal.h"
+
+#include "../process_environment.h"
 
 #include "ignis_dense_prefill.h"
 #include "ignis_f6_linear.h"
@@ -250,10 +254,12 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
     auto *scales = static_cast<float *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(float)).data);
     // GitHub #957: the GEMM on the tile the device picks for the call's shape (ignis_image_gemm_pick_tile),
     // the default tile's bytes; an ordinary launch (`dependent` 0), so a weight staged on this stream
-    // just before is written before its first stage loads.
+    // just before is written before its first stage loads. Round 2: the persistent form among them,
+    // unless the measurement switch holds the call to the grid's tiles.
+    const uint32_t tile = fp8_persistent_switch() ? IGNIS_IMAGE_TILE_PICK : IGNIS_IMAGE_TILE_PICK_GRID;
     if (ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) != 0 ||
         ignis_image_gemm_w8a8_sized(codes_of_w, static_cast<uint32_t>(w.rows), cols, codes, scales, tokens, y,
-                                    y_f32 ? 1U : 0U, IGNIS_IMAGE_TILE_PICK, 0, stream) != 0) {
+                                    y_f32 ? 1U : 0U, tile, 0, stream) != 0) {
       fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
                    "], FP8 activations): " + ignis_image_gemm_last_error());
       return -1;
@@ -291,6 +297,10 @@ int32_t int8_activation_linear(const Linear &w, const void *x, int32_t rows, voi
 }
 
 }  // namespace
+
+bool fp8_persistent_switch() {
+  return ignis::named_switch("IGNIS_FP8_W8A8_PERSISTENT", true, {{"0", false}, {"1", true}});
+}
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows, bool fp8_activations) {
