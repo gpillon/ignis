@@ -816,8 +816,8 @@ records a baseline.
   experts are on the card: the lookahead's ranking, the prefetch's and the
   demand's resolution, lending and hand-back), the expert copies, the experts,
   the dense matrices in FP8 (from GitHub #947 the W8A8 product on FP8
-  activations, `gemm_w8a8_kernel`, its activations' per-token quantize and the
-  six-bit matrices' GEMV among them), the hyper-connections, the GDN prefill (the
+  activations, `gemm_w8a8_kernel`, its activations' per-token quantize, the
+  shared expert's among them, and the six-bit matrices' GEMV among them), the hyper-connections, the GDN prefill (the
   vendored route's chunked kernels, its q and k norms and its tail's
   recurrence, ignis's own route, and the slot copies around the vendored one),
   the GDN layers (their convolution, gating and norm, and the rounds'

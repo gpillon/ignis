@@ -21,6 +21,7 @@
 #include "heads.h"
 
 #include "../full_rate.h"
+#include "../launch_plan.h"
 #include "ops/kernel/hq_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -2135,7 +2136,10 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 
 int32_t union_first(const Geometry &g) { return g.dense_threshold() / kPromptCutGrid * kPromptCutGrid; }
 
-int32_t union_rows_here() { return ignis::full_rate::f32_accumulate_here() ? 4 : 1; }  // PLAN949: #955's record
+int32_t union_rows_here() {
+  launch_plan::DeviceRecord card;
+  return launch_plan::current_device_record(&card) == nullptr ? launch_plan::sparse_union_rows(card) : 1;
+}
 
 void set_dense_prompt_form(PromptForm form) {
   g_dense_prompt_form.store(static_cast<int32_t>(form), std::memory_order_relaxed);
@@ -2174,6 +2178,17 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   if (selection.dense && batch.max_visible > width) {
     return "sparse attention: a dense prompt call is at most selection_width() visible tokens";
   }
+  // GitHub #955: the form's grid and the rows a CTA attends together, its launch plan's (launch_plan.h).
+  static_assert(static_cast<int32_t>(PromptForm::PerRow) == static_cast<int32_t>(launch_plan::SparsePromptForm::PerRow) &&
+                    static_cast<int32_t>(PromptForm::Dense) == static_cast<int32_t>(launch_plan::SparsePromptForm::Dense) &&
+                    static_cast<int32_t>(PromptForm::Pairs) == static_cast<int32_t>(launch_plan::SparsePromptForm::Pairs) &&
+                    static_cast<int32_t>(PromptForm::Union) == static_cast<int32_t>(launch_plan::SparsePromptForm::Union),
+                "the prompt forms, as their launch plan numbers them");
+  launch_plan::DeviceRecord card;
+  if (launch_plan::current_device_record(&card) != nullptr) return "sparse attention: the card does not say its properties";
+  const launch_plan::SparsePromptPlan plan =
+      launch_plan::sparse_prompt_plan(card, static_cast<launch_plan::SparsePromptForm>(form), g.kv_heads, n, group_rows);
+  const dim3 grid(plan.grid.x, plan.grid.y, plan.grid.z);
   if (form == PromptForm::Dense) {
     static_assert(kDenseSmemBytes <= 99 * 1024,
                   "the Dense prompt form's shared memory, within sm_86, sm_89 and sm_120's 99 KiB a block");
@@ -2183,7 +2198,7 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
     }
     // Positions from the call's first (on the device) rounded down to even: one CTA more than the
     // rows need when it is odd, so the grid depends on the row count only.
-    const dim3 grid(static_cast<unsigned>(g.kv_heads), static_cast<unsigned>((n + 1 + kPairRows - 1) / kPairRows));
+    static_assert(kPairRows == 8, "the Dense form's rows a CTA, as its launch plan reads them");
     const PromptDenseArgs args{rows, q, out, n, g.q_heads, g.kv_heads};
     dense_prompt_attend_kernel<kQwen4Group><<<grid, kPairThreads, kDenseSmemBytes, stream>>>(args);
     return launched("sparse attention: Dense prompt attend launch failed");
@@ -2203,7 +2218,7 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   if (form == PromptForm::Pairs) {
     // Pairs from the call's first position rounded down to even: one more than the rows need when it is
     // odd or the rows are even, so the grid depends on the row count only.
-    pair_prompt_attend_kernel<kQwen4Group><<<dim3(g.kv_heads, n / 2 + 1), kPairWalkThreads, 0, stream>>>(a, rows);
+    pair_prompt_attend_kernel<kQwen4Group><<<grid, kPairWalkThreads, 0, stream>>>(a, rows);
     return launched("sparse attention: Pairs prompt attend launch failed");
   }
   if (form == PromptForm::Union) {
@@ -2218,9 +2233,8 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
       if (const Status st = attend_prompt(g, rows, low, q, every, out, stream)) return st;
       if (low.tokens == n) return nullptr;
     }
-    // Groups from the first row at or past union_first, down to a multiple of the group: one more than the
-    // rows need, so the grid depends on the row count only.
-    const dim3 grid(static_cast<unsigned>(g.kv_heads), static_cast<unsigned>((n + group_rows - 1) / group_rows + 1));
+    // Groups from the first row at or past union_first, down to a multiple of the group: its launch plan's
+    // grid, one group more than the rows need, so it depends on the row count only.
     const auto launch = [&](auto kernel, int threads, std::size_t smem) -> Status {
       if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
           cudaSuccess) {
@@ -2233,7 +2247,7 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
     if (group_rows == 4) return launch(union_prompt_attend_kernel<4>, UnionShape<4>::kThreads, sizeof(UnionSmem<4>));
     return launch(union_prompt_attend_kernel<8>, UnionShape<8>::kThreads, sizeof(UnionSmem<8>));
   }
-  staged_prompt_attend_kernel<kQwen4Group><<<dim3(1, g.kv_heads, n), kThreads, 0, stream>>>(a, rows, selection.dense);
+  staged_prompt_attend_kernel<kQwen4Group><<<grid, kThreads, 0, stream>>>(a, rows, selection.dense);
   return launched("sparse attention: prompt attend launch failed");
 }
 
