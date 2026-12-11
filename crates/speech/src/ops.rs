@@ -2,11 +2,13 @@
 //! LayerNorm, RMSNorm, GELU, SiLU, softmax, RoPE / M-RoPE, attention and the
 //! 3×3 stride-2 convolution.
 //!
-//! Each op has one body for the scalar reference and the AVX2 path: the
-//! elementwise and row ops compile the same Rust under `#[target_feature]`
+//! Each op has one body for the scalar reference and the fast path: on x86-64
+//! the elementwise and row ops compile the same Rust under `#[target_feature]`
 //! (same bits, vectorised), and attention's inner products are written with
-//! intrinsics. Each is tested against fp64 at the model's real geometry, with
-//! a negative control that must fail (ADR 0043).
+//! intrinsics. On aarch64 NEON is the baseline, so the plain Rust already
+//! vectorises and the attention intrinsics carry the row bit-identically. Each
+//! is tested against fp64 at the model's real geometry, with a negative
+//! control that must fail (ADR 0043).
 
 use std::cell::RefCell;
 
@@ -192,6 +194,12 @@ pub fn to_f16(isa: Isa, src: &[f32], dst: &mut [u16]) {
         unsafe { to_f16_avx2(src, dst) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if isa.neon() {
+        // SAFETY: a NEON Isa is the A64 baseline; both slices hold src.len() elements.
+        unsafe { to_f16_neon(src, dst) };
+        return;
+    }
     let _ = isa;
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = crate::quant::f32_to_f16(s);
@@ -211,6 +219,26 @@ unsafe fn to_f16_avx2(src: &[f32], dst: &mut [u16]) {
         }
     }
     for i in n8..src.len() {
+        dst[i] = crate::quant::f32_to_f16(src[i]);
+    }
+}
+
+/// The aarch64 counterpart of the x86-64 `to_f16_avx2`: the hardware `vcvt` gives the
+/// same bits as the scalar conversion, ties and subnormals and overflow and
+/// ±inf included (the ops tests hold it to the scalar path bit for bit). NEON
+/// is the baseline, so no `#[target_feature]`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn to_f16_neon(src: &[f32], dst: &mut [u16]) {
+    use std::arch::aarch64::*;
+    let n4 = src.len() / 4 * 4;
+    for i in (0..n4).step_by(4) {
+        // SAFETY: i + 4 <= len for both slices.
+        unsafe {
+            let h = vcvt_f16_f32(vld1q_f32(src.as_ptr().add(i)));
+            vst1_s16(dst.as_mut_ptr().add(i) as *mut i16, vreinterpret_s16_f16(h));
+        }
+    }
+    for i in n4..src.len() {
         dst[i] = crate::quant::f32_to_f16(src[i]);
     }
 }
@@ -383,6 +411,12 @@ fn attend_row(isa: Isa, q: &[f32], kv: Kv, kvs: usize, off: usize, len: usize, s
         unsafe { attend_row_avx2(q, kv, kvs, off, len, scale, s, out) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if isa.is_avx2() {
+        // SAFETY: a NEON Isa is the A64 baseline; the slices hold len rows at stride kvs.
+        unsafe { attend_row_neon(q, kv, kvs, off, len, scale, s, out) };
+        return;
+    }
     let _ = isa;
     let hd = q.len();
     let key = |j: usize, d: usize| match kv {
@@ -450,6 +484,67 @@ unsafe fn attend_row_avx2(q: &[f32], kv: Kv, kvs: usize, off: usize, len: usize,
             for (c, a) in acc.iter().enumerate().take(w) {
                 _mm256_storeu_ps(out.as_mut_ptr().add(d0 + 8 * c), *a);
             }
+        }
+    }
+}
+
+/// The aarch64 counterpart of the x86-64 `attend_row_avx2`, and unlike it bit-identical
+/// to the scalar body above: the scores' eight lanes are two 4-lane
+/// accumulators (mul then add, never an FMA) paired elementwise at the end in
+/// [`lanes_sum`]'s order, and each output dimension accumulates over the keys
+/// in the scalar's ascending j order, from zero. `hd` is a multiple of 8 (the
+/// caller asserts it), so the 4-lane chunks tile the row exactly. NEON is the
+/// baseline, so no `#[target_feature]`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_row_neon(q: &[f32], kv: Kv, kvs: usize, off: usize, len: usize, scale: f32, s: &mut [f32], out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let hd = q.len();
+    unsafe {
+        let (kb, vb, f16) = match kv {
+            Kv::F16 { k, v } => (k.as_ptr() as *const u8, v.as_ptr() as *const u8, true),
+            Kv::F32 { k, v } => (k.as_ptr() as *const u8, v.as_ptr() as *const u8, false),
+        };
+        for j in 0..len {
+            let mut acc_lo = vdupq_n_f32(0.0);
+            let mut acc_hi = vdupq_n_f32(0.0);
+            for d in (0..hd).step_by(8) {
+                let k4 = if f16 {
+                    vcvt_f32_f16(vreinterpret_f16_s16(vld1_s16((kb as *const i16).add(j * kvs + off + d))))
+                } else {
+                    vld1q_f32((kb as *const f32).add(j * kvs + off + d))
+                };
+                let k4b = if f16 {
+                    vcvt_f32_f16(vreinterpret_f16_s16(vld1_s16((kb as *const i16).add(j * kvs + off + d + 4))))
+                } else {
+                    vld1q_f32((kb as *const f32).add(j * kvs + off + d + 4))
+                };
+                acc_lo = vaddq_f32(acc_lo, vmulq_f32(vld1q_f32(q.as_ptr().add(d)), k4));
+                acc_hi = vaddq_f32(acc_hi, vmulq_f32(vld1q_f32(q.as_ptr().add(d + 4)), k4b));
+            }
+            // vaddq is elementwise, not the pairwise vpaddq: lanes_sum pairs acc[j] with
+            // acc[j + 4], then (x0 + x2) + (x1 + x3) in scalar.
+            let x = vaddq_f32(acc_lo, acc_hi);
+            let mut o = [0f32; 4];
+            vst1q_f32(o.as_mut_ptr(), x);
+            s[j] = ((o[0] + o[2]) + (o[1] + o[3])) * scale;
+        }
+        softmax_body(s);
+        // Σ_j p_j · v_j: each chunk of four dimensions accumulates over the keys in
+        // ascending j from zero, the scalar's own order for every dimension.
+        for d0 in (0..hd).step_by(4) {
+            let mut acc = vdupq_n_f32(0.0);
+            for (j, &p) in s.iter().enumerate() {
+                let pv = vdupq_n_f32(p);
+                let v4 = if f16 {
+                    vcvt_f32_f16(vreinterpret_f16_s16(vld1_s16((vb as *const i16).add(j * kvs + off + d0))))
+                } else {
+                    vld1q_f32((vb as *const f32).add(j * kvs + off + d0))
+                };
+                acc = vaddq_f32(acc, vmulq_f32(pv, v4));
+            }
+            // SAFETY: out[d0..d0 + 4] is this row's output, hd a multiple of 8.
+            vst1q_f32(out.as_mut_ptr().add(d0), acc);
         }
     }
 }

@@ -134,6 +134,18 @@ fn quantize_row(isa: Isa, ty: AType, x: &[f32], dst: &mut [u8]) {
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if isa.neon() {
+        // SAFETY: a NEON Isa is the A64 baseline; x holds k floats and dst a row of ty.
+        unsafe {
+            match ty {
+                AType::Q8K => crate::neon::quantize_q8k(x.as_ptr(), dst.as_mut_ptr() as *mut BlockQ8K, k / QK_K),
+                AType::Q80 => crate::neon::quantize_q80(x.as_ptr(), dst.as_mut_ptr() as *mut BlockQ80, k / QK8_0),
+                AType::F32 => unreachable!("f32 activations are not quantized"),
+            }
+        }
+        return;
+    }
     let _ = isa;
     match ty {
         AType::Q8K => quantize_q8k(x, cast_slice_mut(dst, k / QK_K)),
@@ -178,9 +190,18 @@ fn run(pool: &Pool, isa: Isa, w: &Weight, a: *const u8, arb: usize, m: usize, ou
     #[cfg(target_arch = "x86_64")]
     if isa.avx2() {
         if w.ty == WType::Q4Kx8 {
-            run_x8_avx2(pool, w, ap, arb, m, op, tiles);
+            run_x8_tiled(pool, w, ap, arb, m, op, tiles);
         } else {
-            run_avx2(pool, w, ap, arb, m, op, tiles);
+            run_tiled(pool, w, ap, arb, m, op, tiles);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if isa.neon() {
+        if w.ty == WType::Q4Kx8 {
+            run_x8_tiled(pool, w, ap, arb, m, op, tiles);
+        } else {
+            run_tiled(pool, w, ap, arb, m, op, tiles);
         }
         return;
     }
@@ -221,9 +242,12 @@ pub fn dot_scalar(ty: WType, data: &[u8], c: usize, k: usize, a: &[u8]) -> f32 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn run_avx2(pool: &Pool, w: &Weight, ap: SendPtr<u8>, arb: usize, m: usize, op: SendPtr<f32>, tiles: Tiles) {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_tiled(pool: &Pool, w: &Weight, ap: SendPtr<u8>, arb: usize, m: usize, op: SendPtr<f32>, tiles: Tiles) {
+    #[cfg(target_arch = "x86_64")]
     use crate::avx2::tile_fn;
+    #[cfg(target_arch = "aarch64")]
+    use crate::neon::tile_fn;
     let (n, k, ty) = (w.n, w.k, w.ty);
     let wrb = ty.row_bytes(k);
     let nb = match ty {
@@ -288,9 +312,12 @@ fn run_avx2(pool: &Pool, w: &Weight, ap: SendPtr<u8>, arb: usize, m: usize, op: 
     });
 }
 
-#[cfg(target_arch = "x86_64")]
-fn run_x8_avx2(pool: &Pool, w: &Weight, ap: SendPtr<u8>, arb: usize, m: usize, op: SendPtr<f32>, tiles: Tiles) {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_x8_tiled(pool: &Pool, w: &Weight, ap: SendPtr<u8>, arb: usize, m: usize, op: SendPtr<f32>, tiles: Tiles) {
+    #[cfg(target_arch = "x86_64")]
     use crate::avx2::tile_x8_fn;
+    #[cfg(target_arch = "aarch64")]
+    use crate::neon::tile_x8_fn;
     let (n, k) = (w.n, w.k);
     let nb = k / QK_K;
     let gbytes = nb * 1184;

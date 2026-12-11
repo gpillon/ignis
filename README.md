@@ -464,8 +464,9 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
   last seconds to decode. Up to four sessions (`speech.max_sessions`), served
   ahead of the queued clips. See
   [live transcription](docs/user/api/realtime-transcription.md).
-- **Requirements.** A CPU with AVX2 (Haswell, 2013, or later) and 1.4 to
-  3.1 GB of RAM while the model is in use. WAV, FLAC, MP3 and AAC are decoded,
+- **Requirements.** A CPU with AVX2 (Haswell, 2013, or later) on x86-64 — from
+  0.12.0 an aarch64 host too, on NEON kernels of its own — and 1.4 to 3.1 GB of
+  RAM while the model is in use. WAV, FLAC, MP3 and AAC are decoded,
   and the Ogg and Matroska/WebM containers when they carry FLAC; Opus is not
   decoded yet. A clip may be 20 minutes long, and is never split: the wait is
   proportional to the audio, a few times faster than real time on a desktop CPU

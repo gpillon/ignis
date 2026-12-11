@@ -42,7 +42,7 @@ them.
 | `crates/artifact` | The `.ninfer` container reader; its build script builds the kernel leaf for `--features cuda` |
 | `crates/logging` | The structured-logging event model |
 | `crates/grammar` | `ignis-grammar`: structured output's grammar, pure Rust: `json_object` and JSON schemas compiled to an automaton over the vocabulary's bytes, which checks each sampled token and gives the permitted set a repair samples from |
-| `crates/speech` | `ignis-speech`: the speech model's CPU executor (Qwen3-ASR), pure Rust: the GGUF reader, the quantized AVX2 kernels, the encoder and decoder graphs, the mel front end and the incremental transcription API; and `server_vad`'s voice activity detection, Silero VAD ported, its weights built in |
+| `crates/speech` | `ignis-speech`: the speech model's CPU executor (Qwen3-ASR), pure Rust: the GGUF reader, the quantized kernels — AVX2 on x86-64, NEON on aarch64 — the encoder and decoder graphs, the mel front end and the incremental transcription API; and `server_vad`'s voice activity detection, Silero VAD ported, its weights built in |
 | `crates/bench` | `ignis-bench`: the trace-replay harness, the canary suite, TTFT and gate measurements |
 | `crates/vendor` | The kernel-leaf vendoring tool, and the integrity check of the vendored subtree |
 | `crates/gpu-plan` | The GPU test profile's quick and minimal tiers (from 0.12.0): which GPU tests a diff runs, from the manifest `mk/gpu-tests.txt`, and the check that every GPU test file is in it |

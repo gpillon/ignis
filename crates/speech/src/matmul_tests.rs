@@ -13,7 +13,7 @@ fn avx2() -> Option<Isa> {
     match select(Features::detect()) {
         Ok(isa) => Some(isa),
         Err(_) => {
-            eprintln!("SKIP: this CPU lacks AVX2; only the scalar kernels are checked");
+            eprintln!("SKIP: this CPU lacks the AVX2 or NEON kernels; only the scalar kernels are checked");
             None
         }
     }
@@ -67,9 +67,12 @@ fn weight(ty: WType, n: usize, k: usize, seed: u64) -> Weight {
 
 /// Every tile shape the driver can pick for `ty`, for m = 1 and m > 1.
 fn tile_sweep(ty: WType, m: usize) -> Vec<Tiles> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
         let shapes: &[(usize, usize)] = if ty == WType::Q4Kx8 { &crate::avx2::TILES_X8 } else { &crate::avx2::TILES };
+        #[cfg(target_arch = "aarch64")]
+        let shapes: &[(usize, usize)] = if ty == WType::Q4Kx8 { &crate::neon::TILES_X8 } else { &crate::neon::TILES };
         let d = Tiles::default_for(ty);
         if m == 1 {
             shapes.iter().filter(|s| s.0 == 1).map(|&s| Tiles { gemv: s, gemm: d.gemm }).collect()
@@ -77,7 +80,7 @@ fn tile_sweep(ty: WType, m: usize) -> Vec<Tiles> {
             shapes.iter().map(|&s| Tiles { gemv: d.gemv, gemm: s }).collect()
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         vec![Tiles::default_for(ty)]
     }
