@@ -171,9 +171,9 @@ struct Up {
 // GitHub #958, round 4: the up product's route, which hc.cu's mix sets each call by (the tests and the timing
 // tool name the others). Auto, the default, round 3's: each up CTA quantizes its rows of act, inject_weight at the
 // first run's end; the others measured slower on the RTX 5090 (#958, round 4's timed session: a 2,048-token
-// chunk's stage +1.2-1.6%, +2.2-3.0% and +4.5-5.5% on FP8). Bf16: inject_weight spread; Codes: that, and the down
-// writes the up's codes (Down::act_codes), the device picking the up's tile; Codes64 and Codes128 name the tile.
-// The same bytes on every route.
+// chunk's stage +1.2-1.6%, +2.5-3.0% and +5.0-5.5% on FP8, each route with the ones before). Bf16:
+// inject_weight spread; Codes: that, and the down writes the up's codes (Down::act_codes), the device picking
+// the up's tile; Codes64 and Codes128 name the tile. The same bytes on every route.
 enum class UpForm : int32_t { Auto, Bf16, Codes, Codes64, Codes128 };
 void set_up_form(UpForm form);
 // The current route (set_up_form's), and whether hc.cu's mix asks the down for the up's codes on it: on Codes,
