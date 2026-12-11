@@ -13,6 +13,7 @@
 //   ignis_kernel_flash_next_sparse_bench lists <file> [samples] [form] [hold]
 
 #include "flash_next_sparse_test_common.h"
+#include "flash_next_rows_ideal.cuh"
 
 #include "ninfer/ops/gqa_attention.h"
 
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <set>
 #include <string>
@@ -94,8 +96,9 @@ double middle_mean(std::vector<double> v) {
 // in L2). Prints each form's median and percentiles, the K/V bytes it gathers (a group's distinct (key, copy)
 // entries), and, for the Union forms, the union's size in rows' lists.
 // `only` (rows, end, share), when given, runs that synthetic listed cell alone (a profiler's capture); `form`,
-// when given, that form alone (PerRow, Union2, Union4, Union8, Rows4, Rows8); `hold`, the Rows form's chunks a row
-// holds (set_rows_hold).
+// when given, the forms it names by comma (PerRow, Union2, Union4, Union8, Rows4, Rows8, and #949's probe arms, the
+// Rows form's ideal: Ideal, Ideal32, Ideal1w, IdealNoX with H2, H3 or H4, or "Ideal" for all of them, each held
+// against the PerRow form's output); `hold`, the Rows form's chunks a row holds (set_rows_hold).
 //
 // A lists file: records of the magic "QSALIST1", then int32 rows, width, first, layer, then int32 counts[rows],
 // then int32 tokens[rows][width] (-1 past a row's count), as the indexer leaves them.
@@ -136,8 +139,63 @@ std::vector<ListedCall> read_lists(const char *path) {
   return calls;
 }
 
+// GitHub #949, probe: the Rows form's ideal (flash_next_rows_ideal.cuh) reads, for each aligned group of 8 rows of a
+// call, the union of its rows' entries, each a key and the copy a row reads it from (0 far, 1 window, 2 own, as
+// stage_prompt_rows), in order of key and copy, as its source row and position; and each row's entries as indices
+// into its group's union, in order. Computed here, before any timed call.
+struct IdealLists {
+  std::vector<int32_t> off;  // [groups + 1]
+  std::vector<int2> ent;     // {source row << 2 | copy, position}
+  std::vector<int32_t> row;  // [rows][width]: union index << 3 | position & 7
+};
+
+IdealLists ideal_lists(int first, int rows, int width, int window_row, const std::vector<int32_t> &tok,
+                       const std::vector<int32_t> &cnt) {
+  constexpr int kRecent = static_cast<int>(ninfer::ops::kGqaHqRecentKeys);
+  constexpr int kGroup = rows_ideal::kRows;
+  const int end = first + rows, window_first = std::max(0, first - kRecent);
+  const int groups = ((end - 1) / kGroup) - (first / kGroup) + 1;
+  IdealLists l;
+  l.off.assign(static_cast<std::size_t>(groups) + 1, 0);
+  l.row.assign(static_cast<std::size_t>(rows) * width, -1);
+  std::vector<int64_t> keys;
+  std::vector<int32_t> us;
+  const auto key_of = [&](int x, int pos) {
+    const int copy = pos == x ? 2 : pos >= x - kRecent ? 1 : 0;
+    return static_cast<int64_t>(pos) * 4 + copy;
+  };
+  for (int gi = 0; gi < groups; ++gi) {
+    const int q0 = (first / kGroup) * kGroup + kGroup * gi;
+    const int lo = std::max(q0, first), hi = std::min(q0 + kGroup, end) - 1;
+    keys.clear();
+    for (int x = lo; x <= hi; ++x) {
+      for (int j = 0; j < cnt[x - first]; ++j) keys.push_back(key_of(x, tok[static_cast<std::size_t>(x - first) * width + j]));
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    for (const int64_t k : keys) {
+      const int pos = static_cast<int>(k >> 2), copy = static_cast<int>(k & 3);
+      const int src = copy == 0 ? pos : copy == 1 ? window_row + (pos - window_first) : pos - first;
+      l.ent.push_back(make_int2(src << 2 | copy, pos));
+    }
+    for (int x = lo; x <= hi; ++x) {
+      us.clear();
+      for (int j = 0; j < cnt[x - first]; ++j) {
+        const int pos = tok[static_cast<std::size_t>(x - first) * width + j];
+        const int u = static_cast<int>(std::lower_bound(keys.begin(), keys.end(), key_of(x, pos)) - keys.begin());
+        us.push_back(u << 3 | (pos & 7));
+      }
+      std::sort(us.begin(), us.end());
+      std::copy(us.begin(), us.end(), l.row.begin() + static_cast<std::size_t>(x - first) * width);
+    }
+    l.off[gi + 1] = l.off[gi] + static_cast<int32_t>(keys.size());
+  }
+  return l;
+}
+
 int prompt_main(int samples, const std::vector<int> &only, const char *lists_path, const std::string &only_form) {
   constexpr int kRecent = static_cast<int>(ninfer::ops::kGqaHqRecentKeys);
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // each line out as it is printed: a run killed by a timeout keeps them
   fn::Geometry g = geometry();
   g.q_heads = 16;
   SP_OK(sp::check_geometry(g));
@@ -155,6 +213,29 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
   constexpr Form kForms[] = {{"PerRow", sp::PromptForm::PerRow, 1}, {"Union2", sp::PromptForm::Union, 2},
                              {"Union4", sp::PromptForm::Union, 4}, {"Union8", sp::PromptForm::Union, 8},
                              {"Rows4", sp::PromptForm::Rows, 4},   {"Rows8", sp::PromptForm::Rows, 8}};
+  // GitHub #949, probe: the Rows form's ideal (flash_next_rows_ideal.cuh) on the real lists, at holds 2, 3 and 4 of
+  // a ring of 5 chunks: Ideal (round 2's four causes removed), Ideal32 (cause 1 back: round 2's 32-byte copies),
+  // Ideal1w (cause 3 back: one warp a row, 8 row warps an SM), IdealNoX (the halves' partial scores not exchanged:
+  // wrong values, a bound on the exchange's cost). `form` names arms by comma; "Ideal" names every ideal arm.
+  struct IdealVariant {
+    const char *name;
+    void (*kernel)(rows_ideal::Args);
+    bool split, checked;
+  };
+  const IdealVariant kIdeal[] = {{"Ideal", rows_ideal::rows_ideal_kernel<true, true, true>, true, true},
+                                 {"Ideal32", rows_ideal::rows_ideal_kernel<true, false, true>, true, true},
+                                 {"Ideal1w", rows_ideal::rows_ideal_kernel<false, true, false>, false, true},
+                                 {"IdealNoX", rows_ideal::rows_ideal_kernel<true, true, false>, true, false}};
+  constexpr int kIdealRing = 5;
+  constexpr int kIdealHolds[] = {2, 3, 4};
+  const auto selected = [&](const std::string &name) {
+    return only_form.empty() || ("," + only_form + ",").find("," + name + ",") != std::string::npos;
+  };
+  const auto ideal_selected = [&](const std::string &name) { return selected(name) || selected("Ideal"); };
+  bool any_ideal = false;
+  for (const IdealVariant &v : kIdeal) {
+    for (const int hold : kIdealHolds) any_ideal |= ideal_selected(std::string(v.name) + "H" + std::to_string(hold));
+  }
   const std::vector<ListedCall> real = lists_path != nullptr ? read_lists(lists_path) : std::vector<ListedCall>{};
   int max_rows = 0;
   std::size_t max_scratch = 0;
@@ -189,7 +270,34 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
   int sms = 0;
   MOE_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   std::printf("qwen4-35b-a3b prompt attention on PromptRows: %d SMs, %d samples a cell\n", sms, samples);
+  if (any_ideal) {
+    // Each ideal kernel's shape as compiled: a spill or fewer CTAs an SM than one would change what it measures.
+    for (const IdealVariant &v : kIdeal) {
+      cudaFuncAttributes at{};
+      MOE_CUDA(cudaFuncGetAttributes(&at, v.kernel));
+      const std::size_t smem = rows_ideal::smem_bytes(v.split, kIdealRing);
+      MOE_CUDA(cudaFuncSetAttribute(v.kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+      int blocks = 0;
+      MOE_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, v.kernel, rows_ideal::threads(v.split), smem));
+      std::printf("  ideal %-8s %3d threads  %3d registers  %zu B local  %zu B shared  %d CTA an SM\n", v.name,
+                  rows_ideal::threads(v.split), at.numRegs, static_cast<std::size_t>(at.localSizeBytes), smem, blocks);
+    }
+  }
 
+  // Times `samples` calls of `launch` (after 3 untimed ones): median, p10, p90 in us.
+  const auto time_launch = [&](const auto &launch) {
+    std::vector<double> us;
+    for (int i = 0; i < samples + 3; ++i) {
+      MOE_CUDA(cudaEventRecord(start, stream));
+      launch();
+      MOE_CUDA(cudaEventRecord(stop, stream));
+      MOE_CUDA(cudaEventSynchronize(stop));
+      float ms = 0.0F;
+      MOE_CUDA(cudaEventElapsedTime(&ms, start, stop));
+      if (i >= 3) us.push_back(1000.0 * ms);
+    }
+    return std::vector<double>{percentile(us, 0.5), percentile(us, 0.1), percentile(us, 0.9)};
+  };
   // Times `samples` calls of `form` (after 3 untimed ones): median, p10, p90 in us.
   const auto time_form = [&](const Form &form, const fn::Batch &b, const sp::PromptRows &pr, const fn::Selection &sel) {
     std::vector<double> us;
@@ -262,14 +370,95 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
     const fn::Selection sel{tokens.as<int32_t>(), counts.as<int32_t>()};
     double listed = 0.0;
     for (int r = 0; r < rows; ++r) listed += cnt[r];
+    // With the ideal arms: the PerRow form's output, the oracle each arm's is held against (largest difference).
+    const std::size_t out_elems = static_cast<std::size_t>(rows) * g.q_heads * kHd;
+    std::vector<uint16_t> oracle;
+    if (any_ideal) {
+      SP_OK(sp::attend_prompt_form(sp::PromptForm::PerRow, g, pr, b, q.as<__nv_bfloat16>(), sel,
+                                   out.as<__nv_bfloat16>(), stream, 1));
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      oracle = download<uint16_t>(out.p, out_elems);
+    }
+    const auto max_diff = [&]() {
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      const std::vector<uint16_t> got = download<uint16_t>(out.p, out_elems);
+      const auto f = [](uint16_t h) {
+        const uint32_t bits = static_cast<uint32_t>(h) << 16;
+        float x;
+        std::memcpy(&x, &bits, 4);
+        return x;
+      };
+      double worst = 0.0;
+      for (std::size_t i = 0; i < out_elems; ++i) {
+        const double d = std::fabs(static_cast<double>(f(got[i])) - f(oracle[i]));
+        worst = d > worst || d != d ? d : worst;
+      }
+      return worst;
+    };
     for (const Form &form : kForms) {
-      if (!only_form.empty() && only_form != form.name) continue;
+      if (!selected(form.name)) continue;
       const double gathered =
           form.group == 1 ? listed : entries(form.group, end - rows, rows, tok, cnt, form.form != sp::PromptForm::PerRow);
       const std::vector<double> t = time_form(form, b, pr, sel);
-      std::printf("  %s  %-7s median %8.1f us  p10 %8.1f  p90 %8.1f  gathers %6.2f GB  %5.2f TB/s  U %.3f\n",
-                  label.c_str(), form.name, t[0], t[1], t[2], gathered * row_bytes / 1e9,
-                  gathered * row_bytes / (t[0] * 1e-6) / 1e12, gathered / listed * form.group);
+      std::printf("  %s  %-7s median %8.1f us  p10 %8.1f  p90 %8.1f  gathers %6.2f GB  %5.2f TB/s  U %.3f", label.c_str(),
+                  form.name, t[0], t[1], t[2], gathered * row_bytes / 1e9, gathered * row_bytes / (t[0] * 1e-6) / 1e12,
+                  gathered / listed * form.group);
+      if (any_ideal) std::printf("  diff %.4f", max_diff());
+      std::printf("\n");
+    }
+    if (!any_ideal) return;
+    // The ideal arms: the host's lists first (outside the timed calls), then each arm as the forms above.
+    const int first_pos = end - rows;
+    if (first_pos % rows_ideal::kRows != 0 || first_pos < sp::union_first(g)) {
+      std::fprintf(stderr, "the ideal arms take a call from a multiple of 8 at or past union_first\n");
+      std::exit(EXIT_FAILURE);
+    }
+    const IdealLists il = ideal_lists(first_pos, rows, width, pr.window_row, tok, cnt);
+    const double gathered = entries(rows_ideal::kRows, first_pos, rows, tok, cnt, true);
+    if (static_cast<double>(il.off.back()) != gathered) {
+      std::fprintf(stderr, "the ideal union holds %d entries, the Rows form of 8 gathers %.0f\n", il.off.back(), gathered);
+      std::exit(EXIT_FAILURE);
+    }
+    DeviceBytes d_off(il.off.size() * 4), d_ent(il.ent.size() * sizeof(int2)), d_row(il.row.size() * 4);
+    upload(d_off, il.off);
+    upload(d_ent, il.ent);
+    upload(d_row, il.row);
+    const int groups = static_cast<int>(il.off.size()) - 1;
+    for (const IdealVariant &v : kIdeal) {
+      for (const int hold : kIdealHolds) {
+        const std::string name = std::string(v.name) + "H" + std::to_string(hold);
+        if (!ideal_selected(name)) continue;
+        rows_ideal::Args args;
+        args.q = q.as<__nv_bfloat16>();
+        args.out = out.as<__nv_bfloat16>();
+        args.k = pr.k;
+        args.v = pr.v;
+        args.own_k = pr.own_k;
+        args.own_v = pr.own_v;
+        args.union_off = d_off.as<int32_t>();
+        args.union_ent = d_ent.as<int2>();
+        args.row_ent = d_row.as<int32_t>();
+        args.counts = counts.as<int32_t>();
+        args.first = first_pos;
+        args.end = end;
+        args.width = width;
+        args.kv_heads = kKvHeads;
+        args.q_heads = g.q_heads;
+        args.ring = kIdealRing;
+        args.hold = std::min(hold, kIdealRing);
+        const std::size_t smem = rows_ideal::smem_bytes(v.split, kIdealRing);
+        MOE_CUDA(cudaMemsetAsync(out.p, 0, out_elems * 2, stream));
+        const std::vector<double> t = time_launch([&] {
+          // As the product's launch: its shared memory size set each call.
+          MOE_CUDA(cudaFuncSetAttribute(v.kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+          v.kernel<<<groups * kKvHeads, rows_ideal::threads(v.split), smem, stream>>>(args);
+          MOE_CUDA(cudaGetLastError());
+        });
+        std::printf("  %s  %-7s median %8.1f us  p10 %8.1f  p90 %8.1f  gathers %6.2f GB  %5.2f TB/s  U %.3f  diff %.4f%s\n",
+                    label.c_str(), name.c_str(), t[0], t[1], t[2], gathered * row_bytes / 1e9,
+                    gathered * row_bytes / (t[0] * 1e-6) / 1e12, gathered / listed * rows_ideal::kRows, max_diff(),
+                    v.checked ? "" : " (not checked: a bound)");
+      }
     }
   };
 
