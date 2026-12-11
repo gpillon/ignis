@@ -106,14 +106,22 @@ struct Up {
   const uint8_t *w_codes = nullptr;    // [4 * hidden][rank]
   const void *w_scales = nullptr;      // [4 * hidden]: BF16 (FP8) or fp32 (INT8)
   const __nv_bfloat16 *normed = nullptr;
+  // GitHub #958: with `residual`, the reduce's normed values are rebuilt from the residual rows as the
+  // norm read them, each (row, stream)'s inverse RMS and the norm's weights, hc.cu's norm_stream_of
+  // expression bf16(v * inv * (1 + w)): the same values; `normed` is not read. Not with set_reference.
+  const __nv_bfloat16 *residual = nullptr;  // [rows][4][hidden]
+  const float *inv_rms = nullptr;           // [rows][4], 16-byte aligned
+  const __nv_bfloat16 *norm_w = nullptr;    // [4][hidden]: the norm's weights
   const float *inject_part = nullptr;  // fp32 [rows][4][4], or null
   __nv_bfloat16 *x = nullptr;          // [rows][hidden]
   float *inj = nullptr;                // [rows][4]
   __nv_bfloat16 *raw = nullptr;        // tests: [rows][4 * hidden]
-  int32_t groups = 0;                  // CTAs a 64-row tile's hidden / 32 weight tiles are split over,
-                                       // a contiguous run each (1 to hidden / 32); 0 by the device
+  int32_t groups = 0;                  // CTAs a 64-row tile's hidden / 16 half tiles are split over,
+                                       // a contiguous run each (1 to hidden / 16); 0 by the device
   bool dependent = false;              // launched as the programmatic dependent of the down launch
                                        // just before it on `stream` (pdl_launch.cuh): hc.cu's call
+  bool whole_runs = false;             // the runs in whole tiles (two halves), as #943 split them:
+                                       // hc.cu's route before GitHub #958 (fn_hc_set_row_norm off)
 };
 
 // The CTAs an up call of `rows` rows splits each 64-row tile's weight tiles over on a device of `sms`
@@ -122,8 +130,10 @@ int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms);
 
 // Tests and the timing tool: every later launch of this process takes the kernels as #943 first
 // shipped them (hc_prompt8_reference.cuh: the up launch with the frozen tiles a CTA, no programmatic
-// dependence, `groups` and `dependent` ignored), or, with false, the kernels above again.
+// dependence, `groups` and `dependent` ignored, the normed rows read), or, with false, the kernels
+// above again. hc.cu's mix then runs its norm as #943 did too (it writes the normed rows): reference_on().
 void set_reference(bool on);
+bool reference_on();
 
 // Launch on `stream`; a launch error is left for the caller's cudaGetLastError. Each refuses (false,
 // nothing launched) a format whose image prepare() did not find or a shape takes() refuses.
