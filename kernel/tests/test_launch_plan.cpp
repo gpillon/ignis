@@ -116,6 +116,52 @@ void fp8_linear_case() {
   }
 }
 
+// GitHub #956: the 16-bit route's equal-share form. Units of 16 tokens by a column tile of 128 B rows;
+// slots are SMs x the form's CTAs an SM (2 as the runtime reports for its 48 KiB of shared memory:
+// 340 and 72); `full` is floor(units / (slots x 8)) whole waves of a pass (8 units) a CTA, then the
+// units left over min(left, slots) CTAs; a single product takes the form where `full` is not 0; the band the most whole passes of 8 groups whose x (32 x
+// cols bytes a group) fits half the L2, at least 8, at most every group. Half the L2 is 50,331,648
+// bytes on the RTX 5090, 16,777,216 on the 36-SM card.
+void fp8_linear_shares_case() {
+  const struct {
+    const Card &card;
+    int32_t ctas_per_sm;
+    uint32_t b_rows, cols, tokens;
+    int32_t ctas, full, band;
+    const char *what;
+  } cases[] = {
+      // Qwen4-35B-A3B's GDN qkv|z|a|b in one launch: 97 tiles x 128 groups; 2,048 inputs, 65,536 bytes a
+      // group: 768 groups fit on the RTX 5090, 256 on the 36-SM card, both more than the call's 128.
+      {kCards[0], 2, 12352, 2048, 2048, 1700, 1360, 128, "GDN qkv|z|a|b, 2,048 tokens: 4 waves of passes, 1,536 units left on 340"},
+      {kCards[1], 2, 12352, 2048, 2048, 1584, 1512, 128, "GDN qkv|z|a|b, 2,048 tokens: 21 waves of passes, 320 units left on 72"},
+      // The 16 GB plan's solo span of 16,384 tokens: 1,024 groups.
+      {kCards[0], 2, 12352, 2048, 16384, 12580, 12240, 768, "GDN qkv|z|a|b, 16,384 tokens: 36 waves, 1,408 left, bands of 768"},
+      {kCards[1], 2, 12352, 2048, 16384, 12456, 12384, 256, "GDN qkv|z|a|b, 16,384 tokens: 172 waves, 256 left, bands of 256"},
+      // The out projection over 4,096 inputs at 4,096 tokens: 131,072 bytes a group, 384 and 128 fit.
+      {kCards[0], 2, 2048, 4096, 4096, 680, 340, 256, "GDN out, 4,096 tokens: 1 wave of passes, 1,376 left, one band"},
+      {kCards[1], 2, 2048, 4096, 4096, 568, 504, 128, "GDN out, 4,096 tokens: 7 waves, 64 left a CTA each, bands of 128"},
+      // The shared expert's SwiGLU: 512 gate and 512 up rows, 8 tiles x 128 groups.
+      {kCards[0], 2, 1024, 2048, 2048, 340, 0, 128, "shared gate|up, 2,048 tokens: no wave of passes, 1,024 units on 340"},
+      {kCards[1], 2, 1024, 2048, 2048, 144, 72, 128, "shared gate|up, 2,048 tokens: 1 wave of passes, 448 left on 72"},
+      // Narrow calls: the attention's q|k|v at 17 tokens (72 tiles x 2 groups), a 32-row GDN gate at 9.
+      {kCards[0], 2, 9216, 2048, 17, 144, 0, 2, "QSA q|k|v, 17 tokens: 144 units, a CTA each"},
+      {kCards[1], 2, 9216, 2048, 17, 72, 0, 2, "QSA q|k|v, 17 tokens: 144 units on 72"},
+      {kCards[0], 2, 32, 2048, 9, 1, 0, 1, "a 32-row product at 9 tokens: one unit"},
+      // Flash-Next's GDN in one launch (16,480 rows, 129 tiles; 2,560 inputs, 81,920 bytes a group: 614
+      // and 204 groups fit, 608 and 200 in whole passes), and a card that holds one CTA an SM.
+      {kCards[0], 2, 16480, 2560, 16384, 16660, 16320, 608, "Flash-Next GDN, 16,384 tokens: 48 waves, 1,536 left, bands of 608"},
+      {kCards[1], 2, 16480, 2560, 16384, 16560, 16488, 200, "Flash-Next GDN, 16,384 tokens: 229 waves, 192 left, bands of 200"},
+      {kCards[1], 1, 16480, 2560, 2048, 2088, 2052, 128, "Flash-Next GDN, 2,048 tokens, one CTA an SM: 57 waves, 96 left on 36"},
+  };
+  for (const auto &c : cases) {
+    const lp::Fp8SharesPlan p = lp::fp8_linear_shares_plan(c.card.record, c.ctas_per_sm, c.b_rows, c.cols, c.tokens);
+    expect(lp::fp8_linear_takes_shares(p) == (c.full > 0), at(c.card, std::string("16-bit equal shares taken, ") + c.what));
+    expect(p.ctas == c.ctas && p.full == c.full && p.band == c.band,
+           at(c.card, std::string("16-bit equal shares, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, " +
+                          std::to_string(p.full) + " a pass, bands of " + std::to_string(p.band)));
+  }
+}
+
 // The dense products' FP8 route (#941): the tile rule of the 16-bit tiled form (0.6 CTA an SM, no taller
 // than twice the tokens) over 128 x 128, 64 x 64 and 32 x 64; 128 x 128 tiles no more than the SMs take
 // 128-byte stages, on 128 x 112 where its tiles are no more than the SMs either; a 128-byte-stage tile
@@ -213,6 +259,7 @@ void sparse_prompt_case() {
 int main() {
   indexer_case();
   fp8_linear_case();
+  fp8_linear_shares_case();
   fp8_gemm_case();
   experts_w8a8_case();
   sparse_prompt_case();

@@ -107,21 +107,23 @@ struct Fp8Shares {
   int count;
 };
 
-// How a call is shared out: `ctas` resident CTAs, and the units' order. A unit is 16 tokens (one
-// m16 group) by a column tile (128 B rows: 128 outputs, or a SwiGLU's 64 gate and 64 up rows);
-// the units run band by band, a band being `band` groups of tokens, within a band column tile by
-// column tile and within a tile group by group, and CTA c takes units [U c / ctas, U (c + 1) / ctas).
+// How a call is shared out (launch_plan.h's Fp8SharesPlan): `ctas` CTAs, and the units' order. A
+// unit is 16 tokens (one m16 group) by a column tile (128 B rows: 128 outputs, or a SwiGLU's 64 gate
+// and 64 up rows); the units run band by band, a band being `band` groups of tokens, within a band
+// column tile by column tile and within a tile group by group. CTA c < `full` takes units
+// [8 c, 8 c + 8), a pass; the other ctas - full share the R units left equally, CTA full + i taking
+// [8 full + R i / (ctas - full), 8 full + R (i + 1) / (ctas - full)).
 struct Fp8SharesPlan {
   int ctas;
+  int full;
   int band;
+  bool takes;  // whether a single product takes the form (launch_plan.h's fp8_linear_takes_shares)
 };
 
-// The plan of a call of `tokens` x `rows` outputs over `cols` inputs (a SwiGLU's `rows` gate and
-// up rows each) on a card of `sms` SMs and `l2_bytes` of L2: every resident slot of the 128 x 128
-// tile's (two CTAs an SM) holding a share, or one CTA a unit where there are fewer; bands as tall as
-// half the L2 holds of x (at least a tile's 8 groups), so each band's x stays in the L2 while each
-// column tile's weights pass once.
-Fp8SharesPlan fp8_shares_plan(int sms, int64_t l2_bytes, uint32_t rows, uint32_t cols, uint32_t tokens, bool swiglu);
+// The plan of a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x `tokens`
+// over `cols` inputs on `device`: its launch plan's (launch_plan.h's fp8_linear_shares_plan), from the
+// device's record and the form's CTAs an SM, which fp8_tiled_prepare reads; no CTA (0) before it.
+Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens);
 
 // Enqueues the form on `plan` (counted in fp8_tiled_launches): `mode` an Fp8YMode, or kFp8Swiglu.
 // The caller checked the shapes, the alignment and the device.

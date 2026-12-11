@@ -34,11 +34,12 @@
 //            and hyper-connection products) and the 27B's, widths 9..4100, every output form, at
 //            the route the call picks, at each tile and on the equal-share form (GitHub #956); the
 //            tiled launches counted; on a card with no image of the tiled form, the portable form
-//            taken and the tiled entries refused. GitHub #956: the shared expert's SwiGLU against
-//            its portable form, byte for byte, 9..4100 tokens; ignis_fp8_linear_segments (the
-//            products of one x in one launch: the GDN's qkv|z|a|b, the attention's q|k|v, a
-//            ragged set whose segments end inside a column tile) against the portable form on
-//            each weight, byte for byte, one launch where the card holds the form; its refusals.
+//            taken and the tiled entries refused. GitHub #956: the shared expert's SwiGLU, as the
+//            call picks and on the equal-share form, against its portable form, byte for byte,
+//            9..6000 tokens; ignis_fp8_linear_segments (the products of one x in one launch: the
+//            GDN's qkv|z|a|b, the attention's q|k|v, a ragged set whose segments end inside a
+//            column tile) against the portable form on each weight, byte for byte, one launch where
+//            the card holds the form; its refusals.
 //   routes   (GitHub #862) IGNIS_SM120A_ROUTES at a prepare: `0` keeps every call on the portable
 //            form, as on a card with no image of the tiled form; `1` gives the card its own; any
 //            other value refuses the prepare, naming the variable.
@@ -421,9 +422,10 @@ void tiled_arm(int rows, int cols, int tokens, uint32_t y_mode, const std::strin
               here ? "the call, every tile and the equal shares against the portable form, byte for byte" : "portable form kept");
 }
 
-// GitHub #956: ignis_fp8_linear_swiglu over the shared expert's gate and up at `tokens` against
-// ignis_fp8_linear_swiglu_portable, byte for byte, every output poisoned first; where the device
-// holds the tiled route the call takes its form, one tiled launch, elsewhere none.
+// GitHub #956: ignis_fp8_linear_swiglu over the shared expert's gate and up at `tokens`, and
+// ignis_fp8_linear_swiglu_shares (the equal-share form whatever the plan picks), against
+// ignis_fp8_linear_swiglu_portable, byte for byte, every output poisoned first; the call launches at
+// most one tiled kernel, the form exactly one where the device holds it, and is refused elsewhere.
 void swiglu_tiled_arm(int rows, int cols, int tokens) {
   DeviceBytes dg(ignis_fp8_payload_bytes(rows, cols)), du(ignis_fp8_payload_bytes(rows, cols)),
       dx(static_cast<size_t>(tokens) * cols * 2);
@@ -442,14 +444,25 @@ void swiglu_tiled_arm(int rows, int cols, int tokens) {
   check(ignis_fp8_linear_tiled_launches() == before_ref, name + ": the portable reference launches no tiled kernel");
   const std::vector<uint8_t> reference = download<uint8_t>(dref.p, bytes);
   const bool here = ignis_fp8_linear_tiled_here() != 0;
-  const uint64_t before = ignis_fp8_linear_tiled_launches();
+  uint64_t before = ignis_fp8_linear_tiled_launches();
   MOE_RC(ignis_fp8_linear_swiglu(dg.p, du.p, rows, cols, dx.p, tokens, dh.p, nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
   const uint64_t launches = ignis_fp8_linear_tiled_launches() - before;
-  check(launches == (here ? 1U : 0U), name + ": " + (here ? "the call takes the tiled form" : "the call keeps the portable form") +
-                                          " (" + std::to_string(launches) + " tiled launches)");
+  check(launches <= (here ? 1U : 0U), name + ": the call launches " + std::to_string(launches) + " tiled kernels");
   check(download<uint8_t>(dh.p, bytes) == reference, name + ": the call's bytes are the portable form's");
-  std::printf("  %s: %s\n", name.c_str(), here ? "the tiled form against the portable form, byte for byte" : "portable form kept");
+  MOE_CUDA(cudaMemset(dh.p, 0xFF, bytes));
+  before = ignis_fp8_linear_tiled_launches();
+  const int32_t rc = ignis_fp8_linear_swiglu_shares(dg.p, du.p, rows, cols, dx.p, tokens, dh.p, nullptr);
+  MOE_CUDA(cudaDeviceSynchronize());
+  if (!here) {
+    check(rc != 0, name + ": the equal-share form refused where the device holds no tiled image");
+  } else {
+    check(rc == 0 && ignis_fp8_linear_tiled_launches() - before == 1U, name + ": the equal-share form runs, one launch");
+    check(download<uint8_t>(dh.p, bytes) == reference, name + ": the equal-share form's bytes are the portable form's");
+  }
+  std::printf("  %s: %s (%s)\n", name.c_str(),
+              here ? "the call and the equal shares against the portable form, byte for byte" : "portable form kept",
+              launches != 0 ? "the call on the equal shares" : "the call on the portable form");
 }
 
 // GitHub #956: ignis_fp8_linear_segments over `rows` (the weights side by side) at `tokens` against
@@ -532,7 +545,7 @@ void tiled_shapes() {
   tiled_arm(6144, 5120, 128, IGNIS_FP8_Y_BF16, "27B q");
   // GitHub #956: the shared expert's gate and up; the products of one x in one launch -- the GDN's
   // four and the attention's three -- and a ragged set whose segments end inside a column tile.
-  for (int tokens : {9, 48, 600, 2048, 4100}) swiglu_tiled_arm(shared, h, tokens);
+  for (int tokens : {9, 48, 600, 2048, 4100, 6000}) swiglu_tiled_arm(shared, h, tokens);
   for (int tokens : {9, 70, 600, 2048, 4100}) segments_arm({conv, value, ab, ab}, h, tokens, "GDN qkv|z|a|b");
   for (int tokens : {17, 2048}) segments_arm({q, 512, 512}, h, tokens, "QSA q|k|v");
   segments_arm({208, 48, 16, 240}, h, 300, "ragged [208|48|16|240]");

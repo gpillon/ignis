@@ -118,6 +118,62 @@ inline Grid fp8_linear_portable_grid(const DeviceRecord &, bool swiglu, uint32_t
   return g;
 }
 
+// GitHub #956: the tiled form's equal-share form, which takes every call past the GEMV's widths where
+// the card holds the tiled form: the 128 x 128 tile's warps and stages on a grid of resident CTAs, each
+// of which takes an equal share of the call's units, 16 tokens (one m16 group) by a column tile of 128
+// B rows (128 outputs, or a SwiGLU's 64 gate and 64 up rows). A CTA runs its share band by band (a
+// band: consecutive groups of tokens), within a band column tile by column tile, as passes of up to a
+// tile's 8 groups.
+inline constexpr uint32_t kFp8SharesGroupTokens = 16;
+inline constexpr uint32_t kFp8SharesTileRows = 128;
+inline constexpr uint32_t kFp8SharesPassGroups = 8;
+
+struct Fp8SharesPlan {
+  int32_t ctas = 0;  // the grid
+  int32_t full = 0;  // its first CTAs, which take a pass of 8 groups each
+  int32_t band = 0;  // groups of tokens a band
+};
+
+// The form's plan for a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x
+// `tokens` over `cols` inputs, `ctas_per_sm` of its CTAs an SM (its occupancy, which the runtime
+// reports):
+// - the grid: as many whole waves of the card's resident slots (SMs x CTAs an SM) as the call has
+//   passes of 8 groups for, a CTA a pass (`full`: the 128 x 128 tile's own work, so each runs at the
+//   tile's rate, an SM whose CTA ends taking the next one), then the units left (less than a wave of
+//   passes) in equal shares, within a unit, over the slots or over a CTA a unit where fewer: the last
+//   wave spread over the card rather than part empty. A CTA holding its share to the call's
+//   end ran its last part alone on its SM, its partner having ended first, and a share of a pass
+//   and a bit ran its bit at a pass's cost: both measured, so the passes are whole and the shares
+//   are the last wave alone;
+// - the band: the most whole passes of groups whose x (16 tokens x `cols` BF16 a group) fits half the
+//   card's L2, at least one pass and at most every group, so that a band's x stays in the L2 while
+//   each column tile's weights pass through it once a band.
+inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t b_rows, uint32_t cols,
+                                            uint32_t tokens) {
+  const uint64_t groups = (static_cast<uint64_t>(tokens) + kFp8SharesGroupTokens - 1) / kFp8SharesGroupTokens;
+  const uint64_t units = (static_cast<uint64_t>(b_rows) + kFp8SharesTileRows - 1) / kFp8SharesTileRows * groups;
+  const uint64_t slots = static_cast<uint64_t>(d.sms > 0 ? d.sms : 1) * static_cast<uint64_t>(ctas_per_sm > 0 ? ctas_per_sm : 1);
+  const uint64_t group_bytes = static_cast<uint64_t>(kFp8SharesGroupTokens) * cols * 2;
+  const uint64_t half_l2 = d.l2_bytes > 0 ? static_cast<uint64_t>(d.l2_bytes) / 2 : 0;
+  const uint64_t fits = group_bytes == 0 ? 0 : half_l2 / group_bytes / kFp8SharesPassGroups * kFp8SharesPassGroups;
+  const uint64_t band = fits > kFp8SharesPassGroups ? fits : kFp8SharesPassGroups;
+  const uint64_t full = units / (slots * kFp8SharesPassGroups) * slots;
+  const uint64_t rest = units - full * kFp8SharesPassGroups;
+  Fp8SharesPlan p;
+  p.full = static_cast<int32_t>(full);
+  p.ctas = static_cast<int32_t>(full + (rest < slots ? rest : slots));
+  p.band = static_cast<int32_t>(band < groups ? band : groups);
+  return p;
+}
+
+// Whether a single product (one weight, or a SwiGLU's gate and up) takes the form: where its plan has
+// a wave of passes or more. With none the form's shares are the whole call, and the tiles (the
+// SwiGLU: the portable form) ran as fast or faster there (#956's captures: a GDN out projection at
+// 2,048 tokens, 2,048 units on 340 slots, 324.8 us on the form against 321.9 on the tiles; the
+// shared expert's SwiGLU 104.0 to 121.8 against 99.0); the products of one x in one launch take it
+// at every width.
+inline bool fp8_linear_takes_shares(const Fp8SharesPlan &p) { return p.full > 0; }
+
 // ---- the dense products' FP8 route (image/fp8_gemm.cu) ---------------------------------------------
 
 // The tiles the rule picks among (GitHub #941): tokens (BM) x outputs (BN) a CTA, and the inputs a

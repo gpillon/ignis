@@ -8,8 +8,9 @@
 // once, for a profiler. The route: `served`, the entry points as the program calls them (the tiled
 // tensor-core form wherever the card holds it); `portable`, the portable form at every call
 // (ignis_fp8_linear_portable, the SwiGLU's ignis_fp8_linear_swiglu_portable); `tile0`..`tile2`, the
-// tiled form at that tile (ignis_fp8_linear_tiled); `shares` (GitHub #956), the tiled route's
-// equal-share form at every call (ignis_fp8_linear_shares); the SwiGLU as served in the last two.
+// tiled form at that tile (ignis_fp8_linear_tiled), the SwiGLU as served; `shares` (GitHub #956), the
+// tiled route's equal-share form at every call (ignis_fp8_linear_shares, the SwiGLU's
+// ignis_fp8_linear_swiglu_shares).
 // GitHub #956: under `served` and `shares` the products of one x the program runs in one launch,
 // the GDN's qkv|z|a|b and the attention's q|k|v (ignis_fp8_linear_segments), print a line each
 // beside their kinds' own; the total counts them once, by the program's launches under `served`. `w8a8` measures instead what the 27B's FP8 exception matrices run in
@@ -355,6 +356,11 @@ int main(int argc, char **argv) {
            }
            if (portable) {
              check(ignis_fp8_linear_swiglu_portable(sg.layer[l].p, su.layer[l].p, m->shared, H, x.p, tokens, y.p, stream),
+                   "swiglu");
+             return;
+           }
+           if (shares) {
+             check(ignis_fp8_linear_swiglu_shares(sg.layer[l].p, su.layer[l].p, m->shared, H, x.p, tokens, y.p, stream),
                    "swiglu");
              return;
            }

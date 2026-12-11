@@ -96,9 +96,10 @@ int32_t ignis_fp8_linear_add(const void *weight, uint32_t rows, uint32_t cols, c
  * form runs every output on 128 tokens x 128 outputs a CTA, one CTA an SM, on any card. The tiled form
  * (the sm_120a set's image alone, so cards of compute capability 12.0) runs each output's
  * instructions in the portable form's order, so the same bits, on a tile sized to the call: 128 x
- * 128 two CTAs an SM, 64 x 64 or 32 x 64 where fewer tiles would leave SMs idle. ignis_fp8_linear
- * and ignis_fp8_linear_add take the tiled form wherever the device holds it, ignis_fp8_linear_swiglu
- * the portable one.
+ * 128 two CTAs an SM, 64 x 64 or 32 x 64 where fewer tiles would leave SMs idle. ignis_fp8_linear and
+ * ignis_fp8_linear_add take the tiled form wherever the device holds it, and (GitHub #956) its
+ * equal-share form (below) where the call has a wave of the card's passes or more; there
+ * ignis_fp8_linear_swiglu takes the equal-share form too, else the portable one.
  *
  * ignis_fp8_linear_portable and ignis_fp8_linear_tiled run one form whatever the device holds (the
  * tiled one at the named tile, refused where the device has no image of it): the references the
@@ -124,8 +125,9 @@ uint64_t ignis_fp8_linear_tiled_launches(void);
  * tile a unit), so the card's SMs all work until the call's end at any width. Its launches count
  * in ignis_fp8_linear_tiled_launches.
  *
- * ignis_fp8_linear_shares runs a single call or residual add on it whatever the device's plan
- * picks (refused where the device has no image of it): the tests' and the bench's arm.
+ * ignis_fp8_linear_shares runs a single call or residual add on it, ignis_fp8_linear_swiglu_shares
+ * a SwiGLU, whatever the device's plan picks (refused where the device has no image of it): the
+ * tests' and the bench's arms.
  * ignis_fp8_linear_swiglu_portable runs ignis_fp8_linear_swiglu's portable form whatever the
  * device holds, past IGNIS_FP8_GEMV_MAX_TOKENS tokens: the reference the tests hold the SwiGLU's
  * tiled form to. Nothing in the program calls either.
@@ -137,6 +139,8 @@ uint64_t ignis_fp8_linear_tiled_launches(void);
  * segments and limits, but more than IGNIS_FP8_GEMV_MAX_TOKENS tokens. */
 int32_t ignis_fp8_linear_shares(const void *weight, uint32_t rows, uint32_t cols, const void *x,
                                 uint32_t tokens, void *y, uint32_t y_mode, void *stream);
+int32_t ignis_fp8_linear_swiglu_shares(const void *gate, const void *up, uint32_t rows, uint32_t cols,
+                                       const void *x, uint32_t tokens, void *h, void *stream);
 int32_t ignis_fp8_linear_swiglu_portable(const void *gate, const void *up, uint32_t rows, uint32_t cols,
                                          const void *x, uint32_t tokens, void *h, void *stream);
 int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,

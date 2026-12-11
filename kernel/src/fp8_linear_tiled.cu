@@ -25,6 +25,10 @@
 // issue: below 0.6 CTA an SM its idle SMs cost more than a smaller tile's slower inner loop, and a
 // tile much taller than the call multiplies padding. The K loop stays rolled: one instantiation a tile
 // and output form.
+//
+// GitHub #956: a call with a wave of the card's passes or more runs the 128 x 128 tile's equal-share
+// form (below), the SwiGLU's too, and the products of one x in one launch run it at every width; the
+// tiles above run the other calls.
 // Deterministic: no atomics, a fixed order per output.
 
 #include "fp8_linear_internal.cuh"
@@ -32,7 +36,6 @@
 #include "moe_common.cuh"
 #include "process_environment.h"
 
-#include <algorithm>
 #include <atomic>
 #include <stdexcept>
 #include <string>
@@ -176,10 +179,10 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
 // of its resident CTAs: at Qwen4-35B-A3B's chunk of 2,048 rows the GDN's qkv and the attention's
 // q are 1,024 tiles of 128 x 128 for the RTX 5090's 340 resident CTAs (3.01 waves), the GDN's z
 // 512 (1.51) and the out projections 256 (0.75). This form runs the 128 x 128 tile's warps and
-// stages on a grid of resident CTAs, each of which takes an equal share of the call's units, 16
-// tokens by a column tile each (fp8_linear_internal.cuh, Fp8SharesPlan): a CTA runs its share as
-// passes of up to 8 consecutive groups of one column tile, its stages flowing from one pass into
-// the next, each pass's outputs stored as its last stage is done.
+// stages on whole waves of equal CTAs, each of which takes an equal share of the call's units, 16
+// tokens by a column tile each, about a tile's 8 groups (launch_plan.h, fp8_linear_shares_plan): a
+// CTA runs its share as passes of up to 8 consecutive groups of one column tile, each the tile's own
+// loop, its outputs stored as its last stage is done.
 //
 // Each output is the chain the portable route runs for it: the A fragment from ldmatrix, the B
 // pair widened from the codes as fp8_mma_kernel widens it, mma.m16n8k16 in k order from 0 to the
@@ -195,6 +198,9 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
 // warp's registers, as fp8_mma_kernel<1> forms it through shared memory.
 
 constexpr int kSwigluTile = Tile128::BN / 2;  // outputs a SwiGLU tile computes
+static_assert(Tile128::BN == ignis::launch_plan::kFp8SharesTileRows && Tile128::BM / 16 == ignis::launch_plan::kFp8SharesPassGroups &&
+                  ignis::launch_plan::kFp8SharesGroupTokens == 16,
+              "the equal-share form's units and passes, as its launch plan reads them (launch_plan.h)");
 
 // The pass that starts at unit u of a share ending at `end`: its column tile, first group and
 // groups (up to a tile's 8, within its band and the share).
@@ -266,7 +272,7 @@ __device__ __forceinline__ void shares_mma_any(int ma, int na, float (&acc)[Tile
 template <int MODE>
 __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
     fp8_mma_shares_kernel(const __nv_bfloat16 *__restrict__ x, int tokens, int cols, const __grid_constant__ Fp8Shares s,
-                          int groups, int band, int tiles) {
+                          int groups, int band, int tiles, int full) {
   using T = Tile128;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto a_at = [&](int stage, int row, int col) {
@@ -283,8 +289,11 @@ __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
   const int outs = s.first[s.count];  // B rows: every segment's, or the SwiGLU's gate (= up) rows
   // fp8_shares_launch holds a call's units under 2^31.
   const int units = tiles * groups;
-  const int begin = static_cast<int>(static_cast<long long>(units) * blockIdx.x / gridDim.x);
-  const int end = static_cast<int>(static_cast<long long>(units) * (blockIdx.x + 1) / gridDim.x);
+  const int cta = static_cast<int>(blockIdx.x);
+  const int shares = static_cast<int>(gridDim.x) - full;
+  const long long rest = units - 8ll * full;
+  const int begin = cta < full ? 8 * cta : static_cast<int>(8ll * full + rest * (cta - full) / shares);
+  const int end = cta < full ? 8 * cta + 8 : static_cast<int>(8ll * full + rest * (cta - full + 1) / shares);
   if (begin >= end) return;
   const int k_steps = cols / T::BK;
 
@@ -305,94 +314,78 @@ __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
     }
   };
 
-  // The loader: this thread's two A chunks (their offsets in x) and one B chunk of the pass it loads.
-  int lu = begin;
-  Pass lp = pass_at(lu, end, groups, band, tiles);
-  int lk = 0;
-  int a_at_x[2];
-  bool a_ok[2];
-  const uint8_t *b_src;
-  bool b_ok;
-  auto sources = [&]() {
+  const int g = lane >> 2;
+  const int c = lane & 3;
+  // The share's passes one after another, each the 128 x 128 tile's loop on its groups: its stages
+  // loaded and multiplied as the tiles' are, its outputs stored as the portable route's epilogue
+  // stores them.
+  for (int u = begin; u < end;) {
+    const Pass p = pass_at(u, end, groups, band, tiles);
+    u += p.count;
+    // This thread's two A chunks (their offsets in x) and one B chunk.
+    int a_at_x[2];
+    bool a_ok[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int chunk = tid + i * T::THREADS;
       const int row = chunk >> 2;
-      const int token = lp.group * 16 + row;
-      a_ok[i] = row < lp.count * 16 && token < tokens;
+      const int token = p.group * 16 + row;
+      a_ok[i] = row < p.count * 16 && token < tokens;
       a_at_x[i] = (a_ok[i] ? token : 0) * cols + (chunk & 3) * 8;
     }
-    const int row = tid >> 1;
     int segment = 0, first = 0;
-    b_ok = group_row(lp.tile, row >> 3, segment, first);
-    b_src = b_ok ? s.codes[segment] + static_cast<size_t>(first + (row & 7)) * cols + (tid & 1) * 16 : s.codes[0];
-  };
-  sources();
-  auto load_next = [&](int stage) {
-    if (lu >= end) return;
-    const int k0 = lk * T::BK;
+    const bool b_ok = group_row(p.tile, tid >> 4, segment, first);
+    const uint8_t *b_src =
+        b_ok ? s.codes[segment] + static_cast<size_t>(first + ((tid >> 1) & 7)) * cols + (tid & 1) * 16 : s.codes[0];
+    auto load_stage = [&](int stage, int k0) {
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const int chunk = tid + i * T::THREADS;
-      cp_async16_zfill(a_at(stage, chunk >> 2, (chunk & 3) * 8), x + a_at_x[i] + (a_ok[i] ? k0 : 0), a_ok[i]);
-    }
-    cp_async16_zfill(b_at(stage, tid >> 1, (tid & 1) * 16), b_src + (b_ok ? k0 : 0), b_ok);
-    if (++lk == k_steps) {
-      lk = 0;
-      lu += lp.count;
-      if (lu < end) {
-        lp = pass_at(lu, end, groups, band, tiles);
-        sources();
+      for (int i = 0; i < 2; ++i) {
+        const int chunk = tid + i * T::THREADS;
+        cp_async16_zfill(a_at(stage, chunk >> 2, (chunk & 3) * 8), x + a_at_x[i] + (a_ok[i] ? k0 : 0), a_ok[i]);
       }
-    }
-  };
-
-  // The consumer: the pass it multiplies, and how many of its warp's token groups (ma) and column
-  // groups (na) the pass holds: the first of each, as the groups go in order.
-  int cu = begin;
-  Pass cp = pass_at(cu, end, groups, band, tiles);
-  int ck = 0;
-  int ma = 0, na = 0;
-  auto holds = [&]() {
-    ma = cp.count > warp_m ? min(T::MI, (cp.count - warp_m + 1) / 2) : 0;
-    na = 0;
+      cp_async16_zfill(b_at(stage, tid >> 1, (tid & 1) * 16), b_src + (b_ok ? k0 : 0), b_ok);
+    };
+    // How many of its warp's token groups (ma) and column groups (na) the pass holds: the first of
+    // each, as the groups go in order.
+    const int ma = p.count > warp_m ? min(T::MI, (p.count - warp_m + 1) / 2) : 0;
+    int na = 0;
 #pragma unroll
     for (int ni = 0; ni < T::NI; ++ni) {
-      int segment, row;
-      if (group_row(cp.tile, ni * T::WN + warp_n, segment, row)) na = ni + 1;
+      int seg, row;
+      if (group_row(p.tile, ni * T::WN + warp_n, seg, row)) na = ni + 1;
     }
-  };
-  holds();
 
-  float acc[T::MI][T::NI][4] = {};
+    float acc[T::MI][T::NI][4] = {};
 #pragma unroll
-  for (int st = 0; st < T::STAGES - 1; ++st) {
-    load_next(st);
-    cp_async_commit();
-  }
-  const int g = lane >> 2;
-  const int c = lane & 3;
-  for (int it = 0; cu < end; ++it) {
-    cp_async_wait<T::STAGES - 2>();
-    __syncthreads();
-    load_next((it + T::STAGES - 1) % T::STAGES);
-    cp_async_commit();
-    const int st = it % T::STAGES;
-    if (ma == T::MI && na == T::NI) {
-      shares_mma<T::MI, T::NI>(acc, smem_raw + st * (T::A_STAGE + T::B_STAGE), warp_m, warp_n, lane);
-    } else {
-      shares_mma_any(ma, na, acc, smem_raw + st * (T::A_STAGE + T::B_STAGE), warp_m, warp_n, lane);
+    for (int st = 0; st < T::STAGES - 1; ++st) {
+      if (st < k_steps) load_stage(st, st * T::BK);
+      cp_async_commit();
     }
-    if (++ck < k_steps) continue;
+    for (int ks = 0; ks < k_steps; ++ks) {
+      cp_async_wait<T::STAGES - 2>();
+      __syncthreads();
+      const int next = ks + T::STAGES - 1;
+      if (next < k_steps) load_stage(next % T::STAGES, next * T::BK);
+      cp_async_commit();
+      const unsigned char *stage = smem_raw + (ks % T::STAGES) * (T::A_STAGE + T::B_STAGE);
+      if (ma == T::MI && na == T::NI) {
+        shares_mma<T::MI, T::NI>(acc, stage, warp_m, warp_n, lane);
+      } else {
+        shares_mma_any(ma, na, acc, stage, warp_m, warp_n, lane);
+      }
+    }
+    cp_async_wait<0>();
+    // The next pass's first loads overwrite the stages this one read last.
+    __syncthreads();
 
-    // The pass is done: its outputs, as the portable route's epilogue stores them.
+    // The pass's outputs, as the portable route's epilogue stores them.
     if constexpr (MODE == kFp8Swiglu) {
       const auto *gate_scales = s.scales[0];
       const auto *up_scales = s.scales[1];
 #pragma unroll
       for (int nh = 0; nh < T::NI / 2; ++nh) {
         if (2 * nh >= na) continue;
-        const int out = cp.tile * kSwigluTile + (nh * T::WN + warp_n) * 8 + 2 * c;
+        const int out = p.tile * kSwigluTile + (nh * T::WN + warp_n) * 8 + 2 * c;
         const float sg0 = __bfloat162float(gate_scales[out]), sg1 = __bfloat162float(gate_scales[out + 1]);
         const float su0 = __bfloat162float(up_scales[out]), su1 = __bfloat162float(up_scales[out + 1]);
 #pragma unroll
@@ -400,7 +393,7 @@ __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
           if (mi >= ma) continue;
 #pragma unroll
           for (int hh = 0; hh < 2; ++hh) {
-            const int t = (cp.group + 2 * mi + warp_m) * 16 + g + hh * 8;
+            const int t = (p.group + 2 * mi + warp_m) * 16 + g + hh * 8;
             if (t >= tokens) continue;
             const float h0 = silu(acc[mi][2 * nh][2 * hh] * sg0) * (acc[mi][2 * nh + 1][2 * hh] * su0);
             const float h1 = silu(acc[mi][2 * nh][2 * hh + 1] * sg1) * (acc[mi][2 * nh + 1][2 * hh + 1] * su1);
@@ -413,55 +406,45 @@ __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
 #pragma unroll
       for (int ni = 0; ni < T::NI; ++ni) {
         if (ni >= na) continue;
-        int segment, row;
-        group_row(cp.tile, ni * T::WN + warp_n, segment, row);
+        int seg, row;
+        group_row(p.tile, ni * T::WN + warp_n, seg, row);
         row += 2 * c;
-        const int rows = s.first[segment + 1] - s.first[segment];
-        const float s0 = __bfloat162float(s.scales[segment][row]);
-        const float s1 = __bfloat162float(s.scales[segment][row + 1]);
+        const int rows = s.first[seg + 1] - s.first[seg];
+        const float s0 = __bfloat162float(s.scales[seg][row]);
+        const float s1 = __bfloat162float(s.scales[seg][row + 1]);
 #pragma unroll
         for (int mi = 0; mi < T::MI; ++mi) {
           if (mi >= ma) continue;
 #pragma unroll
           for (int hh = 0; hh < 2; ++hh) {
-            const int t = (cp.group + 2 * mi + warp_m) * 16 + g + hh * 8;
+            const int t = (p.group + 2 * mi + warp_m) * 16 + g + hh * 8;
             if (t >= tokens) continue;
             const float v0 = acc[mi][ni][2 * hh] * s0;
             const float v1 = acc[mi][ni][2 * hh + 1] * s1;
             const size_t at = static_cast<size_t>(t) * rows + row;
             if constexpr (MODE == kYAdd) {
-              __nv_bfloat162 *yp = reinterpret_cast<__nv_bfloat162 *>(static_cast<__nv_bfloat16 *>(s.y[segment]) + at);
+              __nv_bfloat162 *yp = reinterpret_cast<__nv_bfloat162 *>(static_cast<__nv_bfloat16 *>(s.y[seg]) + at);
               const float2 r = __bfloat1622float2(*yp);
               *yp = __floats2bfloat162_rn(__fadd_rn(r.x, v0), __fadd_rn(r.y, v1));
             } else if constexpr (MODE == kYF32) {
-              *reinterpret_cast<float2 *>(static_cast<float *>(s.y[segment]) + at) = make_float2(v0, v1);
+              *reinterpret_cast<float2 *>(static_cast<float *>(s.y[seg]) + at) = make_float2(v0, v1);
             } else {
-              *reinterpret_cast<__nv_bfloat162 *>(static_cast<__nv_bfloat16 *>(s.y[segment]) + at) = __floats2bfloat162_rn(v0, v1);
+              *reinterpret_cast<__nv_bfloat162 *>(static_cast<__nv_bfloat16 *>(s.y[seg]) + at) = __floats2bfloat162_rn(v0, v1);
             }
           }
         }
       }
     }
-#pragma unroll
-    for (int mi = 0; mi < T::MI; ++mi)
-#pragma unroll
-      for (int ni = 0; ni < T::NI; ++ni)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0.0f;
-    ck = 0;
-    cu += cp.count;
-    if (cu < end) {
-      cp = pass_at(cu, end, groups, band, tiles);
-      holds();
-    }
   }
-  cp_async_wait<0>();
 }
 
 // Per device: 0 not prepared, 1 the image is here, 2 it is not, or the last prepare ran under
 // IGNIS_SM120A_ROUTES=0, which keeps the portable route.
 std::atomic<int> g_state[kMaxDevices];
 std::atomic<uint64_t> g_launches{0};
+// GitHub #956: per device, the equal-share form's CTAs an SM, as the runtime reports them at the
+// prepare (0 before it): its plan's input beside the device record.
+std::atomic<int> g_shares_ctas[kMaxDevices];
 
 // The tiles as fp8_tiled_pick's rule reads them (launch_plan.h's fp8_linear_tile, GitHub #955).
 namespace plan = ignis::launch_plan;
@@ -552,7 +535,13 @@ int32_t fp8_tiled_prepare(int device, bool &here) {
   if (err == cudaSuccess) err = set_attributes<Tile64>();
   if (err == cudaSuccess) err = set_attributes<Tile32>();
   if (err == cudaSuccess) err = set_shares_attributes();
+  int shares_ctas = 0;
+  if (err == cudaSuccess) {
+    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&shares_ctas, fp8_mma_shares_kernel<kYBf16>, Tile128::THREADS,
+                                                        Tile128::SMEM);
+  }
   if (err != cudaSuccess) return fail(std::string("fp8_tiled_prepare: ") + cudaGetErrorString(err));
+  g_shares_ctas[device].store(shares_ctas);
   g_state[device].store(1);
   here = true;
   return 0;
@@ -580,14 +569,13 @@ void fp8_tiled_launch(Fp8Tile tile, Fp8YMode mode, const __nv_bfloat16 *x, int t
 
 uint64_t fp8_tiled_launches() { return g_launches.load(std::memory_order_relaxed); }
 
-Fp8SharesPlan fp8_shares_plan(int sms, int64_t l2_bytes, uint32_t rows, uint32_t cols, uint32_t tokens, bool swiglu) {
-  const uint64_t groups = (tokens + 15) / 16;
-  const uint32_t tile = swiglu ? static_cast<uint32_t>(kSwigluTile) : static_cast<uint32_t>(Tile128::BN);
-  const uint64_t units = static_cast<uint64_t>((rows + tile - 1) / tile) * groups;
-  const uint64_t slots = static_cast<uint64_t>(sms > 0 ? sms : 1) * Tile128::MIN_CTAS;
-  // The tallest band whose x fits half the L2, in whole tiles of 8 groups.
-  const uint64_t fits = static_cast<uint64_t>(l2_bytes > 0 ? l2_bytes : 0) / 2 / (16ull * cols * 2) / 8 * 8;
-  return Fp8SharesPlan{static_cast<int>(std::min(units, slots)), static_cast<int>(std::min(groups, std::max<uint64_t>(fits, 8)))};
+Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens) {
+  const int ctas_per_sm = device >= 0 && device < kMaxDevices ? g_shares_ctas[device].load() : 0;
+  if (ctas_per_sm <= 0) return Fp8SharesPlan{0, 0, 0, false};
+  plan::DeviceRecord card;
+  (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare, before any launch
+  const plan::Fp8SharesPlan p = plan::fp8_linear_shares_plan(card, ctas_per_sm, b_rows, cols, tokens);
+  return Fp8SharesPlan{p.ctas, p.full, p.band, plan::fp8_linear_takes_shares(p)};
 }
 
 void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 *x, int tokens, int cols,
@@ -598,16 +586,16 @@ void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 
   const dim3 grid(static_cast<unsigned>(plan.ctas));
   if (mode == kFp8Swiglu) {
     fp8_mma_shares_kernel<kFp8Swiglu><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups,
-                                                                                       plan.band, tiles);
+                                                                                       plan.band, tiles, plan.full);
   } else if (mode == kYAdd) {
     fp8_mma_shares_kernel<kYAdd><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups, plan.band,
-                                                                                  tiles);
+                                                                                  tiles, plan.full);
   } else if (mode == kYF32) {
     fp8_mma_shares_kernel<kYF32><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups, plan.band,
-                                                                                  tiles);
+                                                                                  tiles, plan.full);
   } else {
     fp8_mma_shares_kernel<kYBf16><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups,
-                                                                                   plan.band, tiles);
+                                                                                   plan.band, tiles, plan.full);
   }
   g_launches.fetch_add(1, std::memory_order_relaxed);
 }
