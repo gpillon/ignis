@@ -28,12 +28,19 @@
 //   keys        (GitHub #837) qsa::run_keys leaves every plane of the store as qsa::run does, bit
 //               for bit, in fewer kernels: decode rows of one lane and three, a ragged prefill
 //               chunk, one wider than the ring and a sparse one past dense_threshold(), both
-//               formats, fused and not.
+//               formats, fused and not; GitHub #956: past 8 rows fused, q, k and v in one launch
+//               where the card holds the tiled route (qsa::run's tiled launches two fewer).
 //   one-row     (GitHub #838) a verify call's rows against the one-row calls at their positions,
 //               on two hq-e8-2b stores filled by the same calls: the listed rows each row decodes
 //               and the layer's output, within 8 rows and past them. Qwen4-35B-A3B: bit for bit;
 //               Flash-Next keeps its rule until #826 (a later column reads its round's earlier
 //               columns as the call's plain rows).
+//   producers   (GitHub #960) prompt chunks on FP8 activations (Batch::fp8_activations) with their
+//               producers' codes -- x's given as the mix writes them, the o projection's written by the
+//               gate -- against the chunks quantizing them themselves (Batch::producer_codes off): a
+//               dense chunk of 70 and a sparse one of 40 past dense_threshold(), both formats, the
+//               output and every plane of the store bit for bit, from the same store; on a card with
+//               the W8A8 GEMM's image (compute capability 12), the only cards that run them.
 //   cuts        (GitHub #891) one lane's prompt in chunks cut three ways, on stores of both formats:
 //               every output row and every plane of the store, and on hq-e8-2b the rows a prompt
 //               call's rows read against the one-row decode calls' at their positions.
@@ -61,6 +68,7 @@
 #include "flash_next_s2_test_common.h"
 #include "flash_next_test_geometry.h"
 #include "ignis_fp8_linear.h"
+#include "ignis_image_gemm.h"
 #include "ignis_seq.h"
 #include "ignis_seq_internal.h"
 
@@ -1013,6 +1021,7 @@ int main() {
         const Store &store = f == 0 ? bf16_store : hq_store;
         const qsa::Kv &kv = f == 0 ? kv_bf16 : kv_hq;
         const auto before = planes_of(store);
+        uint64_t run_tiled[2] = {};  // GitHub #956: qsa::run's tiled launches, unfused and fused
         for (int fused = 0; fused < 2; ++fused) {
           const std::string name = "keys (" + std::string(f == 0 ? "bf16" : "hq-e8-2b") + (fused ? ", fused" : "") +
                                    "), " + what;
@@ -1027,8 +1036,10 @@ int main() {
             put_back(store, before);
             MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
             MOE_CUDA(cudaDeviceSynchronize());
+            const uint64_t tiled_before = ignis_fp8_linear_tiled_launches();
             FN_RC(launch());
             MOE_CUDA(cudaStreamSynchronize(stream));
+            if (only_keys == 0) run_tiled[fused] = ignis_fp8_linear_tiled_launches() - tiled_before;
             after[only_keys] = planes_of(store);
             put_back(store, before);
             kernels[only_keys] = kernels_of(launch);
@@ -1037,6 +1048,13 @@ int main() {
           check(after[1] == after[0], name + ": the store is run's, bit for bit");
           check(kernels[1] > 0 && kernels[1] < kernels[0], name + ": fewer kernels (got " + std::to_string(kernels[1]) +
                                                                " of run's " + std::to_string(kernels[0]) + ")");
+        }
+        if (rows > IGNIS_FP8_GEMV_MAX_TOKENS) {
+          const uint64_t fewer = ignis_fp8_linear_tiled_here() != 0 ? 2 : 0;
+          check(run_tiled[0] - run_tiled[1] == fewer,
+                std::string("keys (") + (f == 0 ? "bf16" : "hq-e8-2b") + "), " + what + ": q, k and v in " +
+                    (fewer != 0 ? "one launch fused" : "their own launches") + " (tiled launches " +
+                    std::to_string(run_tiled[0]) + " and " + std::to_string(run_tiled[1]) + ")");
         }
         fn::set_fused(fn::Fusion::Qsa, true);
         put_back(store, before);
@@ -1047,6 +1065,107 @@ int main() {
     keys_case("lane C, a ragged prefill chunk of 5", {2}, 5, false);
     keys_case("lane B, a prefill chunk of 600 (wider than the ring)", {1}, 600, false);
     keys_case("lane A, a sparse prefill chunk of 40 past dense_threshold", {0}, kSparseRows, true);
+
+    // GitHub #960: prompt chunks on FP8 activations, with their producers' codes and without. Arms: 0 the
+    // route before (Batch::producer_codes off), 1 the codes (x's given, the o projection's by the gate),
+    // 2 the gate's alone. Each from the same store, put back after.
+    int device = 0, major = 0;
+    MOE_CUDA(cudaGetDevice(&device));
+    MOE_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    if (major < 12 || ignis_image_gemm_prepare() != 0) {
+      (void)cudaGetLastError();
+      std::printf("  GitHub #960: no W8A8 GEMM image on this card (compute capability %d): its FP8 chunks not run\n", major);
+    } else {
+      ninfer::DeviceArena fp8_arena(arena.capacity() + fn::fp8_activation_bytes(70, OW) + 4096);
+      DeviceBytes xc(static_cast<std::size_t>(70) * H), xs(70 * 4);
+      const auto fp8_case = [&](const std::string &what, int lane, int tokens, bool listed) {
+        std::vector<uint16_t> x;
+        std::vector<int32_t> tok(listed ? static_cast<std::size_t>(tokens) * kWidth : 0, -1), counts(listed ? tokens : 0);
+        for (int t = 0; t < tokens; ++t) {
+          const std::vector<uint16_t> xt = token_input(lane, frontier[lane] + t);
+          x.insert(x.end(), xt.begin(), xt.end());
+          if (listed) {
+            const std::vector<int32_t> list = selection_at(frontier[lane] + t);
+            std::copy(list.begin(), list.end(), tok.begin() + static_cast<std::size_t>(t) * kWidth);
+            counts[t] = static_cast<int32_t>(list.size());
+          }
+        }
+        upload(d_x, x);
+        upload(d_slots, std::vector<int32_t>{slot_of[lane]});
+        upload(d_positions, std::vector<int32_t>{frontier[lane]});
+        if (listed) {
+          upload(d_sel_tokens, tok);
+          upload(d_sel_counts, counts);
+        }
+        MOE_CUDA(cudaDeviceSynchronize());
+        check(ignis_image_quantize_tokens(d_x.p, static_cast<uint32_t>(tokens), H, xc.p, xs.as<float>(), stream) == 0,
+              what + ": x's codes by the pass");
+        fn::Fp8Activations x_codes;
+        x_codes.codes = xc.as<uint8_t>();
+        x_codes.scales = xs.as<float>();
+        x_codes.cols = H;
+        fn::Batch batch;
+        batch.lanes = 1;
+        batch.tokens = tokens;
+        batch.slots = d_slots.as<int32_t>();
+        batch.positions = d_positions.as<int32_t>();
+        batch.max_visible = frontier[lane] + tokens;
+        batch.fp8_activations = true;
+        fn::Selection selection;
+        selection.dense = !listed;
+        if (listed) {
+          selection.tokens = d_sel_tokens.as<int32_t>();
+          selection.counts = d_sel_counts.as<int32_t>();
+        }
+        for (int f = 0; f < 2; ++f) {
+          const Store &store = f == 0 ? bf16_store : hq_store;
+          const qsa::Kv &kv = f == 0 ? kv_bf16 : kv_hq;
+          const std::string name = "GitHub #960: " + what + " (" + (f == 0 ? "bf16" : "hq-e8-2b") + ")";
+          const auto before = planes_of(store);
+          std::vector<uint16_t> y[3];
+          std::vector<std::vector<uint8_t>> after[3];
+          int kernels[3] = {};
+          for (int arm = 0; arm < 3; ++arm) {
+            batch.producer_codes = arm != 0;
+            // The arm's launches, captured (not run): its passes counted.
+            kernels[arm] = kernels_of([&] {
+              return qsa::run(g, kv, ix_rope, wv, batch, d_x.p, selection, d_y_bf16.p, fp8_arena, stream,
+                              arm == 1 ? &x_codes : nullptr);
+            });
+            put_back(store, before);
+            MOE_CUDA(cudaMemset(fp8_arena.base(), 0xFF, fp8_arena.capacity()));
+            MOE_CUDA(cudaMemset(d_y_bf16.p, 0xFF, d_y_bf16.bytes));
+            MOE_CUDA(cudaDeviceSynchronize());
+            FN_RC(qsa::run(g, kv, ix_rope, wv, batch, d_x.p, selection, d_y_bf16.p, fp8_arena, stream,
+                           arm == 1 ? &x_codes : nullptr));
+            MOE_CUDA(cudaStreamSynchronize(stream));
+            y[arm] = download<uint16_t>(d_y_bf16.p, static_cast<std::size_t>(tokens) * H);
+            after[arm] = planes_of(store);
+          }
+          put_back(store, before);
+          const bool finite =
+              std::all_of(y[0].begin(), y[0].end(), [](uint16_t v) { return (v & 0x7F80U) != 0x7F80U; });
+          check(finite, name + ": the route before's output is finite (the comparison has power)");
+          for (int arm : {1, 2}) {
+            const std::string how = arm == 1 ? ", with its producers' codes" : ", with the gate's codes alone";
+            check(y[arm] == y[0], name + how + ": the output is the route before's, bit for bit");
+            check(after[arm] == after[0] && after[0] != before, name + how + ": the store is the route before's, bit for bit");
+            // The passes gone (the comparison's power): the query's and the o projection's, or that one; a
+            // call whose split combine takes the gate (qsa.cu's `gated`: a listed call not read as decode
+            // rows) keeps the o projection's pass.
+            const bool as_decode = f == 1 && sparse::prompt_reads_as_decode(g, kv.residual_k != nullptr, batch);
+            const bool gate_writes = selection.dense || as_decode || !fn::fused(fn::Fusion::Qsa) ||
+                                     sparse::splits_for(g, tokens) <= 1;
+            const int fewer = (arm == 1 ? 1 : 0) + (gate_writes ? 1 : 0);
+            check(kernels[0] > 0 && kernels[0] - kernels[arm] == fewer,
+                  name + how + ": " + std::to_string(fewer) + " launches fewer (got " + std::to_string(kernels[0]) +
+                      " and " + std::to_string(kernels[arm]) + ")");
+          }
+        }
+      };
+      fp8_case("lane C, a dense FP8 prefill chunk of 70", 2, 70, false);
+      fp8_case("lane A, a sparse FP8 prefill chunk of 40 past dense_threshold", 0, kSparseRows, true);
+    }
   }
 
   // A prefill chunk past dense_threshold: every row its own selection, on S3's sparse route.

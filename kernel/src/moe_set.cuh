@@ -119,6 +119,11 @@ struct PrefillGrouping {
   int8_t *a8;          // [sorted row][kHidden]
   float *a8_scale;     // [sorted row][kHidden / 128]
   float *a8_term;      // [sorted row]
+  // GitHub #959 round 4: down's token waves: the grouping's per-chunk bases (each expert's first sorted
+  // row in each 64-token chunk of the call), and inside prefill_h the waves' first items and their items.
+  const uint32_t *chunk_rows;  // [chunks][kExperts]
+  uint32_t *wave_start;        // [waves + 1]
+  int4 *wave_items;            // (expert, first row within it, rows, 0)
 };
 int32_t prepare_prefill_w8a8();
 // `split` (IGNIS_MOE_PREFILL_W8A8_SPLIT, GitHub #959): the producer/consumer kernels, W8A8's bits;

@@ -5,6 +5,8 @@
 #ifndef IGNIS_FP8_LINEAR_INTERNAL_CUH
 #define IGNIS_FP8_LINEAR_INTERNAL_CUH
 
+#include "launch_plan.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -85,6 +87,44 @@ void fp8_tiled_launch(Fp8Tile tile, Fp8YMode mode, const __nv_bfloat16 *x, int t
                       const uint8_t *codes, const __nv_bfloat16 *scales, void *y, cudaStream_t stream);
 
 uint64_t fp8_tiled_launches();
+
+// ---- the equal-share form (GitHub #956, fp8_linear_tiled.cu) ----------------------------------
+//
+// The tiled route's chain for every output on the 128 x 128 tile's warps and stages, on a grid of
+// resident CTAs each of which takes an equal share of the call, within 16 tokens: the card's SMs
+// all work until the call's end at any width. Its B rows may be several weights side by side (the
+// products of one x in one launch) or a SwiGLU's gate and up.
+
+// The most weights one launch takes side by side (ignis_fp8_linear.h's IGNIS_FP8_MAX_SEGMENTS).
+inline constexpr int kShareSegments = 4;
+
+// A launch's weights: segment i holds the B rows [first[i], first[i + 1]) of the call, its codes
+// and row scales as fp8_weight splits a payload, written to y[i] as a single call of its rows
+// writes them. A SwiGLU's is two segments of the same rows, its gate then its up, written to y[0].
+struct Fp8Shares {
+  const uint8_t *codes[kShareSegments];
+  const __nv_bfloat16 *scales[kShareSegments];
+  void *y[kShareSegments];
+  int first[kShareSegments + 1];
+  int count;
+};
+
+// How a call is shared out: launch_plan.h's Fp8SharesPlan, its `ctas` CTAs and its layout (the
+// units' order, a unit being 16 tokens by a column tile of 128 B rows: 128 outputs, or a SwiGLU's 64
+// gate and 64 up rows; which units each CTA takes, no share holding units of two segments), which
+// the kernel reads through the same functions as the plan's CPU test.
+using Fp8SharesPlan = ignis::launch_plan::Fp8SharesPlan;
+
+// The plan of a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x `tokens`
+// over `cols` inputs on `device`, a SwiGLU's or not: its launch plan's (launch_plan.h's fp8_linear_shares_plan), from the
+// device's record and the form's CTAs an SM, which fp8_tiled_prepare reads; no CTA (0) before it.
+Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens, bool swiglu);
+
+// Enqueues the form on `plan` (counted in fp8_tiled_launches): `mode` an Fp8YMode, or kFp8Swiglu.
+// The caller checked the shapes, the alignment and the device.
+inline constexpr int kFp8Swiglu = 3;
+void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 *x, int tokens, int cols,
+                       const Fp8Shares &s, cudaStream_t stream);
 
 }  // namespace ignis_moe
 

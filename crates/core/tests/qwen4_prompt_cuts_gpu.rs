@@ -31,6 +31,13 @@
 //! hyper-connection mixes run its last 1,024-row wave on those rows alone, on
 //! the call's 8-bit products as its first wave (#943): printed only too.
 //!
+//! GitHub #960: on FP8 activations the products read the codes their
+//! activations' producers wrote (the GDN's gated norm, the attention's gate):
+//! a load that keeps the passes of before (`IGNIS_PREFILL_PRODUCER_CODES=0`),
+//! one whose GDN layers' mixes write x's codes too (`gdn`) and one whose every
+//! mix does (`all`) end the served cut on the same last logits and state, bit
+//! for bit, on BF16 and on `hq-e8-2b` KV.
+//!
 //! GitHub #933: each load runs ignis's own GDN prefill, Qwen4-35B-A3B's route
 //! by default (the vendored kernels when `IGNIS_GDN_PREFILL=vendored` names
 //! them), whose 32-token chunks the cuts on the 64-token grid keep whole; and
@@ -101,9 +108,11 @@ fn prefill(engine: &FlashNextEngine, tokens: &[u32], widths: &[usize], what: &st
     (logits, state)
 }
 
-/// For each cut, whether it ends on the served cut's last logits and state, under `activations`.
-fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32]) -> Option<Vec<(bool, bool)>> {
-    let what = format!("Qwen4-35B-A3B, {activations:?} activations, {kv_format:?} KV");
+/// The served cut's last logits and state.
+type Served = (Vec<f32>, Vec<u8>);
+
+/// A load of the artifact for these cuts, or None (a skip, or a failure under the profile).
+fn load(activations: PrefillDenseActivations, kv_format: KvFormat, what: &str) -> Option<FlashNextEngine> {
     let options = EngineOptions {
         prefill_chunk_tokens: CHUNK as u32,
         max_context_tokens: 8 * 1024,
@@ -113,13 +122,20 @@ fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32
         prefill_dense_activations: activations,
         ..EngineOptions::default()
     };
-    let engine = match FlashNextEngine::load_artifact(&artifact_in(&qwen4_dir()), options) {
-        Ok(engine) => engine,
+    match FlashNextEngine::load_artifact(&artifact_in(&qwen4_dir()), options) {
+        Ok(engine) => Some(engine),
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
-            return None;
+            None
         }
-    };
+    }
+}
+
+/// For each cut, whether it ends on the served cut's last logits and state, under `activations`; and the
+/// served cut's own.
+fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32]) -> Option<(Vec<(bool, bool)>, Served)> {
+    let what = format!("Qwen4-35B-A3B, {activations:?} activations, {kv_format:?} KV");
+    let engine = load(activations, kv_format, &what)?;
     // #933: the load's GDN prefill route, ignis's own unless the switch names the vendored kernels.
     let route = if std::env::var("IGNIS_GDN_PREFILL").as_deref() == Ok("vendored") { GdnPrefill::Vendored } else { GdnPrefill::Ours };
     assert_eq!(engine.gdn_prefill(), route, "{what}: the GDN prefill route the load reports");
@@ -145,7 +161,7 @@ fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32
         println!("{what}, {name} against the served cut: {differing} of {} last logits differ, {bytes} state bytes", l.len());
         out.push((differing == 0, bytes == 0));
     }
-    Some(out)
+    Some((out, (logits, state)))
 }
 
 #[test]
@@ -156,8 +172,9 @@ fn a_prompts_bits_do_not_depend_on_its_cuts() {
         return;
     }
     let tokens = prompt();
-    let Some(bf16) = held(PrefillDenseActivations::Bf16, KvFormat::Bf16, &tokens) else { return };
+    let Some((bf16, _)) = held(PrefillDenseActivations::Bf16, KvFormat::Bf16, &tokens) else { return };
     let mut loads = Vec::new();
+    let mut fp8_served = Vec::new();
     for (activations, kv_format) in [
         (PrefillDenseActivations::Fp8, KvFormat::Bf16),
         (PrefillDenseActivations::Bf16, KvFormat::HqE8_2b),
@@ -166,8 +183,30 @@ fn a_prompts_bits_do_not_depend_on_its_cuts() {
         (PrefillDenseActivations::Int8, KvFormat::Bf16),
         (PrefillDenseActivations::Int8, KvFormat::HqE8_2b),
     ] {
-        let Some(load) = held(activations, kv_format, &tokens) else { return };
+        let Some((load, served)) = held(activations, kv_format, &tokens) else { return };
+        if activations == PrefillDenseActivations::Fp8 {
+            fp8_served.push((kv_format, served));
+        }
         loads.push((format!("{activations:?} activations, {kv_format:?} KV"), load));
+    }
+    // GitHub #960: the FP8 loads again with the passes of before, and with x's codes from the GDN mixes and
+    // from every mix: the served cut's bits.
+    for (kv_format, served) in &fp8_served {
+        for codes in ["0", "gdn", "all"] {
+            let what = format!("Qwen4-35B-A3B, FP8 activations, {kv_format:?} KV, IGNIS_PREFILL_PRODUCER_CODES={codes}");
+            unsafe { std::env::set_var("IGNIS_PREFILL_PRODUCER_CODES", codes) };
+            let engine = load(PrefillDenseActivations::Fp8, *kv_format, &what);
+            unsafe { std::env::remove_var("IGNIS_PREFILL_PRODUCER_CODES") };
+            let Some(engine) = engine else { return };
+            engine.prefill_graphs(Some(false)).expect("the switch");
+            let other = prefill(&engine, &tokens, &cuts()[0].1, &what);
+            assert!(
+                other == *served,
+                "{what}: the served cut on other bits than the default load's ({} of {} last logits differ)",
+                other.0.iter().zip(&served.0).filter(|(a, b)| a.to_bits() != b.to_bits()).count(),
+                served.0.len()
+            );
+        }
     }
     let mut failures = Vec::new();
     let mut controlled = 0;

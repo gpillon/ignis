@@ -93,6 +93,12 @@ void fn_hc_set_row_norm_rebuild(bool on);
 // the next row's residual copied into shared memory while this one finishes) override its plan, so a
 // test runs any card's. The same bits either way.
 void fn_hc_set_row_norm_loop(bool on, int32_t ctas = 0, int32_t ahead = -1);
+// GitHub #958, round 3: for the tests and benches: a prompt call's waves hold `rows` rows (0, the default:
+// launch_plan.h's hc_mix_wave_rows for the device, the most that keeps the rows' bytes the wave's norm
+// moves within the card's L2: 1,024 on the RTX 5090, 512 on a card of 32 MiB; at most 1,024, the scratch
+// the load plans), and with `dependent_down` (the default) an 8-bit wave's down launch is the norm
+// launch's programmatic dependent. The same bits either way.
+void fn_hc_set_wave_plan(int32_t rows = 0, bool dependent_down = true);
 
 // hidden_s += y * inj_s for every stream, in place, in BF16 (each product and
 // each sum rounded, as the reference's bf16 ops do).
@@ -126,9 +132,18 @@ struct PendingInject {
 // as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
 // else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x. `launch_rows`
 // and `eight_bit`: fn_hc_mix's.
+// GitHub #960 (spec #954): with `codes`, a call whose every wave runs the 8-bit products in FP8 (on the
+// card's image, every wave's up launch fitting the card: hc_prompt8::codes_fit) writes x's FP8
+// activations there too, ignis_image_quantize_tokens' bytes of x (Fp8Activations of hidden columns),
+// for the products that read x, and sets codes->written; any other call leaves it false.
+struct MixCodes {
+  Fp8Activations x;
+  bool written = false;
+};
 int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
                         int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream,
-                        int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off);
+                        int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off,
+                        MixCodes *codes = nullptr);
 
 // `pending` applied on its own (its combine, then fn_hc_inject): before anything else reads the
 // residual. Nothing pending: nothing launched.

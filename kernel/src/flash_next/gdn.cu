@@ -30,6 +30,7 @@
 #include "ignis_fp8_linear.h"
 #include "ignis_seq_internal.h"
 #include "../gdn_prefill.h"
+#include "../image/fp8_quant.cuh"
 
 #include "ninfer/ops/gated_delta_net.h"
 
@@ -175,15 +176,13 @@ __global__ void gating_kernel(const __nv_bfloat16 *__restrict__ a, const __nv_bf
   gate_one<kValueHeads>(a, b, a_log, dt_bias, g, beta, i);
 }
 
-// The checkpoint's Qwen4ExpTextRMSNormGated with a sigmoid gate, one warp per (token, value
-// head): n = bf16(o / sqrt(mean(o^2) + eps)), m = bf16(weight * n), out = bf16(m * sigmoid(z)).
-__global__ void gated_norm_kernel(const __nv_bfloat16 *__restrict__ o, const __nv_bfloat16 *__restrict__ z,
-                                  const __nv_bfloat16 *__restrict__ weight, float eps,
-                                  __nv_bfloat16 *__restrict__ out, int32_t units) {
-  const int32_t unit = static_cast<int32_t>((blockIdx.x * blockDim.x + threadIdx.x) / 32);
-  const int32_t lane = static_cast<int32_t>(threadIdx.x % 32);
-  if (unit >= units) return;
-  const int64_t at = static_cast<int64_t>(unit) * kHeadDim + lane * 4;
+// The checkpoint's Qwen4ExpTextRMSNormGated with a sigmoid gate, for one (token, value head) `unit`
+// on a whole warp, lane `lane` holding its values lane * 4 .. + 3: n = bf16(o / sqrt(mean(o^2) +
+// eps)), m = bf16(weight * n), out = bf16(m * sigmoid(z)), the lane's four out values returned.
+__device__ __forceinline__ uint2 gated_norm_unit(const __nv_bfloat16 *__restrict__ o, const __nv_bfloat16 *__restrict__ z,
+                                                 const __nv_bfloat16 *__restrict__ weight, float eps, int64_t unit,
+                                                 int32_t lane) {
+  const int64_t at = unit * kHeadDim + lane * 4;
   const uint2 ov = *reinterpret_cast<const uint2 *>(o + at);
   const uint2 zv = *reinterpret_cast<const uint2 *>(z + at);
   const uint2 wv = *reinterpret_cast<const uint2 *>(weight + lane * 4);
@@ -206,7 +205,70 @@ __global__ void gated_norm_kernel(const __nv_bfloat16 *__restrict__ o, const __n
     const float gate = 1.0F / (1.0F + expf(-__bfloat162float(zh[i])));
     rh[i] = __float2bfloat16_rn(m * gate);
   }
-  *reinterpret_cast<uint2 *>(out + at) = result;
+  return result;
+}
+
+// The gated norm, one warp per (token, value head).
+__global__ void gated_norm_kernel(const __nv_bfloat16 *__restrict__ o, const __nv_bfloat16 *__restrict__ z,
+                                  const __nv_bfloat16 *__restrict__ weight, float eps,
+                                  __nv_bfloat16 *__restrict__ out, int32_t units) {
+  const int32_t unit = static_cast<int32_t>((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x % 32);
+  if (unit >= units) return;
+  *reinterpret_cast<uint2 *>(out + static_cast<int64_t>(unit) * kHeadDim + lane * 4) =
+      gated_norm_unit(o, z, weight, eps, unit, lane);
+}
+
+// GitHub #960 (spec #954): the gated norm of a row on one CTA, each warp its heads warp, warp + 8, ...
+// as gated_norm_kernel computes them, then the out projection's FP8 activations of the row's BF16
+// values: their amax (fmaxf of |v| from 0 in the warps, then across them: a max, any order) and
+// image/fp8_quant.cuh's steps, ignis_image_quantize_tokens' codes and scale byte for byte. The BF16
+// values are written too where `out` is not null (the tests); the route does not write them, since
+// the out projection reads the codes alone.
+template <int32_t kValueHeads>
+__global__ void __launch_bounds__(kThreads) gated_norm_codes_kernel(const __nv_bfloat16 *__restrict__ o,
+                                                                    const __nv_bfloat16 *__restrict__ z,
+                                                                    const __nv_bfloat16 *__restrict__ weight, float eps,
+                                                                    __nv_bfloat16 *__restrict__ out,
+                                                                    uint8_t *__restrict__ codes,
+                                                                    float *__restrict__ scales) {
+  constexpr int32_t kWarps = kThreads / 32;
+  constexpr int32_t kHeads = kValueHeads / kWarps;  // a warp's heads
+  static_assert(kValueHeads % kWarps == 0, "a row's heads split evenly over the CTA's warps");
+  __shared__ float partial[kWarps];
+  const int64_t row = blockIdx.x;
+  const int32_t warp = static_cast<int32_t>(threadIdx.x / 32);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x % 32);
+  uint2 values[kHeads];
+  float amax = 0.0F;
+#pragma unroll
+  for (int32_t j = 0; j < kHeads; ++j) {
+    const int64_t unit = row * kValueHeads + warp + j * kWarps;
+    values[j] = gated_norm_unit(o, z, weight, eps, unit, lane);
+    const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&values[j]);
+#pragma unroll
+    for (int32_t i = 0; i < 2; ++i) {
+      const float2 f = __bfloat1622float2(h[i]);
+      amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+    if (out != nullptr) *reinterpret_cast<uint2 *>(out + unit * kHeadDim + lane * 4) = values[j];
+  }
+  for (int32_t offset = 16; offset > 0; offset /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, offset));
+  if (lane == 0) partial[warp] = amax;
+  __syncthreads();
+  amax = 0.0F;
+#pragma unroll
+  for (int32_t w = 0; w < kWarps; ++w) amax = fmaxf(amax, partial[w]);
+  const float inverse = ignis_image::e4m3_token_inverse(amax);
+  if (threadIdx.x == 0) scales[row] = ignis_image::e4m3_token_scale(amax);
+#pragma unroll
+  for (int32_t j = 0; j < kHeads; ++j) {
+    const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&values[j]);
+    const float2 lo = __bfloat1622float2(h[0]), hi = __bfloat1622float2(h[1]);
+    const uint32_t packed = static_cast<uint32_t>(ignis_image::e4m3x2_quantize(lo.x, lo.y, inverse)) |
+                            (static_cast<uint32_t>(ignis_image::e4m3x2_quantize(hi.x, hi.y, inverse)) << 16);
+    *reinterpret_cast<uint32_t *>(codes + (row * kValueHeads + warp + j * kWarps) * kHeadDim + lane * 4) = packed;
+  }
 }
 
 // One slot's state between the pool (slots of `vectors` 16-byte vectors each) and a scratch
@@ -259,7 +321,7 @@ std::size_t activation_bytes(int32_t value_heads, int32_t rows) {
 template <int32_t kValueHeads>
 int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
                   const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal,
-                  bool chain) {
+                  bool chain, const Fp8Activations *x_codes) {
   constexpr int32_t kValueWidth = value_width(kValueHeads);
   constexpr int32_t kConvChannels = conv_channels(kValueHeads);
   constexpr std::size_t kRecurrentSlotBytes = recurrent_slot_bytes(kValueHeads);
@@ -351,8 +413,20 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
         fn_set_error(std::string("gdn: the grouped projections: ") + fn_last_error());
         return -1;
       }
-    } else if (fn_linear(w.in_proj_qkv, x, rows, qkv, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
-               fn_linear(w.in_proj_z, x, rows, z, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
+    } else if (fusion && prompt_groupable({&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b}, rows, launch,
+                                          batch.fp8_activations)) {
+      // GitHub #956: a prompt chunk's four on the 16-bit route in one tensor-core launch.
+      const ignis_fp8_segment segments[4] = {{w.in_proj_qkv.data, static_cast<uint32_t>(kConvChannels), qkv},
+                                             {w.in_proj_z.data, static_cast<uint32_t>(kValueWidth), z},
+                                             {w.in_proj_a.data, static_cast<uint32_t>(kValueHeads), a},
+                                             {w.in_proj_b.data, static_cast<uint32_t>(kValueHeads), b}};
+      if (fn_linear_segments(segments, 4, g.hidden, x, rows, stream) != 0) {
+        fn_set_error(std::string("gdn: the prompt's projections: ") + fn_last_error());
+        return -1;
+      }
+    } else if (fn_linear(w.in_proj_qkv, x, rows, qkv, false, scratch, stream, launch, batch.fp8_activations,
+                         x_codes) != 0 ||
+               fn_linear(w.in_proj_z, x, rows, z, false, scratch, stream, launch, batch.fp8_activations, x_codes) != 0 ||
                fn_linear(w.in_proj_a, x, rows, a, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
                fn_linear(w.in_proj_b, x, rows, b, false, scratch, stream, launch, batch.fp8_activations) != 0) {
       return -1;
@@ -472,15 +546,23 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
       }
     }
 
-    const int32_t units = rows * kValueHeads;
-    gated_norm_kernel<<<(units * 32 + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        qkv, z, static_cast<const __nv_bfloat16 *>(w.norm), g.rms_norm_eps, split, units);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) {
-      fn_set_error(std::string("gdn: launch failed: ") + cudaGetErrorString(err));
+    // GitHub #960: where the out projection takes FP8 activations (an FP8 row-scale or staged six-bit
+    // matrix, not an INT8 copy), the gated norm writes their codes and scales, in the scratch the
+    // projection would have quantized them into, and not the BF16 rows nobody else reads.
+    Fp8Activations codes;
+    const bool norm_codes = batch.fp8_activations && batch.producer_codes && launch == 0 &&
+                            w.out_proj.int8 == nullptr && takes_fp8_activations(w.out_proj, rows);
+    if (norm_codes) {
+      codes.codes = static_cast<uint8_t *>(scratch.alloc_bytes(r * kValueWidth).data);
+      codes.scales = static_cast<float *>(scratch.alloc_bytes(r * sizeof(float)).data);
+      codes.cols = kValueWidth;
+    }
+    if (gated_norm(kValueHeads, qkv, z, w.norm, g.rms_norm_eps, rows, norm_codes ? nullptr : split,
+                   norm_codes ? &codes : nullptr, stream) != 0) {
       return -1;
     }
-    return fn_linear(w.out_proj, split, rows, y, false, scratch, stream, launch, batch.fp8_activations);
+    return fn_linear(w.out_proj, split, rows, y, false, scratch, stream, launch, batch.fp8_activations,
+                     norm_codes ? &codes : nullptr);
   } catch (const std::exception &e) {
     fn_set_error(std::string("gdn: ") + e.what());
     return -1;
@@ -488,6 +570,37 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
 }
 
 }  // namespace
+
+int32_t gated_norm(int32_t value_heads, const void *o, const void *z, const void *weight, float eps, int32_t rows,
+                   void *out, const Fp8Activations *codes, cudaStream_t stream) {
+  if (o == nullptr || z == nullptr || weight == nullptr || rows <= 0 ||
+      (value_heads != kFlashNextHeads.gdn_value_heads && value_heads != kQwen4Heads.gdn_value_heads) ||
+      (codes == nullptr ? out == nullptr
+                        : codes->codes == nullptr || codes->scales == nullptr || codes->cols != value_width(value_heads))) {
+    fn_set_error("gdn: the gated norm's operands, rows or heads are refused");
+    return -1;
+  }
+  const auto *ob = static_cast<const __nv_bfloat16 *>(o);
+  const auto *zb = static_cast<const __nv_bfloat16 *>(z);
+  const auto *wb = static_cast<const __nv_bfloat16 *>(weight);
+  auto *outb = static_cast<__nv_bfloat16 *>(out);
+  if (codes == nullptr) {
+    const int32_t units = rows * value_heads;
+    gated_norm_kernel<<<(units * 32 + kThreads - 1) / kThreads, kThreads, 0, stream>>>(ob, zb, wb, eps, outb, units);
+  } else if (value_heads == kQwen4Heads.gdn_value_heads) {
+    gated_norm_codes_kernel<kQwen4Heads.gdn_value_heads><<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+        ob, zb, wb, eps, outb, codes->codes, codes->scales);
+  } else {
+    gated_norm_codes_kernel<kFlashNextHeads.gdn_value_heads><<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+        ob, zb, wb, eps, outb, codes->codes, codes->scales);
+  }
+  const cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    fn_set_error(std::string("gdn: launch failed: ") + cudaGetErrorString(err));
+    return -1;
+  }
+  return 0;
+}
 
 const char *check_geometry(const Geometry &g) {
   const bool value_heads =
@@ -502,32 +615,37 @@ const char *check_geometry(const Geometry &g) {
 namespace {
 
 int32_t run_any(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x, void *y,
-                ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal, bool chain) {
+                ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal, bool chain,
+                const Fp8Activations *x_codes) {
   if (const char *why = check_geometry(g)) {
     fn_set_error(why);
     return -1;
   }
   return g.gdn_value_heads == kFlashNextHeads.gdn_value_heads
-             ? run_heads<kFlashNextHeads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal, chain)
-             : run_heads<kQwen4Heads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal, chain);
+             ? run_heads<kFlashNextHeads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal, chain,
+                                                          x_codes)
+             : run_heads<kQwen4Heads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal, chain,
+                                                      x_codes);
 }
 
 }  // namespace
 
 int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
-            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
-  return run_any(g, state, w, batch, x, y, scratch, stream, ordinal, true);
+            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal,
+            const Fp8Activations *x_codes) {
+  return run_any(g, state, w, batch, x, y, scratch, stream, ordinal, true, x_codes);
 }
 
 int32_t run_route(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x, void *y,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
-  return run_any(g, state, w, batch, x, y, scratch, stream, ordinal, false);
+  return run_any(g, state, w, batch, x, y, scratch, stream, ordinal, false, nullptr);
 }
 
 }  // namespace gdn
 
 int32_t fn_gdn_layer(const Context &ctx, int32_t gdn_ordinal, const GdnWeights &w, const Batch &batch,
-                     const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+                     const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream,
+                     const Fp8Activations *x_codes) {
   if (ctx.pool == nullptr) {
     fn_set_error("fn_gdn_layer: no seq pool");
     return -1;
@@ -555,7 +673,7 @@ int32_t fn_gdn_layer(const Context &ctx, int32_t gdn_ordinal, const GdnWeights &
     fn_set_error(std::string("fn_gdn_layer: GDN layer ") + std::to_string(gdn_ordinal) + ": " + e.what());
     return -1;
   }
-  return gdn::run(ctx.g, state, w, batch, x, y, scratch, stream, gdn_ordinal);
+  return gdn::run(ctx.g, state, w, batch, x, y, scratch, stream, gdn_ordinal, x_codes);
 }
 
 std::size_t fn_gdn_layer_scratch_bytes(const Geometry &g, int32_t rows) {

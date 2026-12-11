@@ -71,6 +71,54 @@ __device__ __forceinline__ void decode(const Chunk &v, int c, float2 (&w)[8]) {
   }
 }
 
+// Chunk `c`'s 16 codes as E4M3 (the bytes ignis_f6_to_fp8 writes; GitHub #957, round 3: the persistent
+// W8A8 GEMM's loaders write the same): decode's values, each pair converted round to nearest even with
+// satfinite, code k at byte k.
+__device__ __forceinline__ uint4 to_e4m3(const Chunk &v, int c) {
+  float2 w[8];
+  decode(v, c, w);
+  uint32_t out[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const uint32_t lo = __nv_cvt_float2_to_fp8x2(w[2 * p], __NV_SATFINITE, __NV_E4M3);
+    const uint32_t hi = __nv_cvt_float2_to_fp8x2(w[2 * p + 1], __NV_SATFINITE, __NV_E4M3);
+    out[p] = (lo & 0xFFFFu) | (hi << 16);
+  }
+  return make_uint4(out[0], out[1], out[2], out[3]);
+}
+
+// to_e4m3's codes with the scaling in FP16 (GitHub #957, round 3: fewer instructions for the persistent
+// GEMM's loaders): a code pair's FP16 pair (decode's bits) times 2^8 and then 2^(s - 3), both exact (every
+// product an FP16 normal or the code's signed zero, at most 480, at least 2^-12), then converted to E4M3
+// round to nearest even with satfinite. The same real values as decode's fp32 ones, so the same codes:
+// ignis_kernel_flash_next_prompt_fp8_test compares the two on every code at every shift and place.
+__device__ __forceinline__ uint4 to_e4m3_f16(const Chunk &v, int c) {
+  const uint32_t s = (c & 1) ? (v.shift >> 4) & 15u : v.shift & 15u;
+  const uint32_t scale_bits = ((s + 12u) << 10) * 0x10001u;  // 2^(s - 3) in both halves
+  const __half2 scale = *reinterpret_cast<const __half2 *>(&scale_bits);
+  const uint32_t k256_bits = 0x5C005C00u;                     // 2^8 in both halves
+  const __half2 k256 = *reinterpret_cast<const __half2 *>(&k256_bits);
+  uint32_t out[4];
+#pragma unroll
+  for (int p = 0; p < 8; ++p) {
+    const uint32_t n = p < 4 ? v.nib.x : v.nib.y;
+    const int q = p & 3;
+    const uint32_t nibs = (q == 0 ? n << 7 : q == 1 ? n << 3 : q == 2 ? n >> 1 : n >> 5) & 0x07800780u;
+    const int b = p < 4 ? p : p + 4;
+    const uint32_t crumbs = (v.crumb << (11 - b)) & 0x88008800u;
+    const uint32_t bits = nibs | crumbs;
+    const __half2 h = __hmul2(__hmul2(*reinterpret_cast<const __half2 *>(&bits), k256), scale);
+    uint16_t pair;
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(pair) : "r"(*reinterpret_cast<const uint32_t *>(&h)));
+    if (p & 1) {
+      out[p / 2] |= static_cast<uint32_t>(pair) << 16;
+    } else {
+      out[p / 2] = pair;
+    }
+  }
+  return make_uint4(out[0], out[1], out[2], out[3]);
+}
+
 // acc[r][t] += the products of the batch's chunks of row r with token t of x [TOK][cols], chunk by
 // chunk in order: fp8_rows::accumulate's loop on the decoded weights. kReadOnly: the activations
 // through the read-only cache; off for a kernel that reads them right after its producer's
