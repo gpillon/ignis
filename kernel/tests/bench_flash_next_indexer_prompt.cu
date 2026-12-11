@@ -15,7 +15,8 @@
 // claim the same bits print the same); `real <dir> <ordinal>` times the stage on real text
 // (crates/core/examples/qwen4_indexer_tap.rs): the score in each of its tiles, the select both ways;
 // `sweep <dir> <ordinal>` times it per wave size; `profile-real <dir> <ordinal> <tokens>` launches one
-// wave for a profiler; `pipe` times the score's MMA stream with its memory taken away.
+// wave for a profiler; `pipe` times the score's MMA stream with its memory taken away, then the
+// plan's tile rebuilt around that stream one element at a time (the ladder) and the kernel itself.
 //   ignis_kernel_flash_next_indexer_prompt_bench [replays] [profile | digest | real <dir> <ordinal> |
 //                                                sweep <dir> <ordinal> | profile-real <dir> <ordinal> <tokens> |
 //                                                pipe]
@@ -29,10 +30,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace moe_test;
@@ -550,6 +553,371 @@ void pipe_case(Bench &b, int sms, DeviceBytes &sink, DeviceBytes &clocks) {
               100.0 * tflops * 1e12 / (mhz * 1e6 * sms) / 512.0, times.front(), times.back());
 }
 
+// The pipe's ladder (GitHub #950, its narrow leg): the plan's tile, the overlapped 64 x 32
+// (score_mma_kernel<64, 32, 16, true>), rebuilt around the same MMA stream one element at a time, to say
+// which costs the ~840 cycles a 32-block stage that the kernel took above its 4,096 of products. Its
+// grid and walk are the kernel's at a ~254,000-token wave (indexer_score_grid); each element a flag:
+//   kLadderEpilogue  the accumulators reset each stage, and the stage before's epilogue (block_score)
+//                    with its scores' stores between the k steps, where the kernel places them;
+//   kLadderBarrier   cp.async.wait_group 0 and one CTA barrier a stage;
+//   kLadderCopy      the next stage's keys copied into the other buffer (cp.async through the page
+//                    table, its pages read a stage ahead behind the kernel's fence);
+//   kLadderWave      the wave's geometry: stores at the wave's row stride, a CTA's columns and pages
+//                    advancing over its walk (without it, every stage stores to and copies the walk's
+//                    first columns and pages again);
+//   kLadderQueries   the prologue's copy of the tile's 64 rows of queries;
+//   kLadderLateCopy  the copy issued after the first k step's MMAs, not before them.
+// Operands not copied are filled in shared memory before the clock starts; the row bounds and the
+// scale are kernel arguments, so the epilogue's compares stay.
+constexpr int kLadderEpilogue = 1, kLadderBarrier = 2, kLadderCopy = 4, kLadderWave = 8, kLadderQueries = 16,
+              kLadderLateCopy = 32;
+constexpr int kLadderThreads = 256, kLadderRowChunks = 64, kLadderKeyChunks = 16;
+constexpr int kLadderQBytes = 64 * kLadderRowChunks * 16, kLadderStageBytes = 32 * kLadderKeyChunks * 16;
+constexpr int kLadderSmem = kLadderQBytes + 2 * kLadderStageBytes;
+
+struct LadderArgs {
+  const int32_t *table;       // the lane's page table (slot 0)
+  const __nv_bfloat16 *keys;  // the paged block keys
+  const __nv_bfloat16 *q;     // the wave's queries, [rows][4 x 128]
+  float *scores;
+  int32_t stride;      // a score row's floats (kLadderWave), else 32
+  int32_t walk;        // the stages a CTA walks before it starts its walk again
+  int32_t row_blocks;  // every row's blocks
+  float scale;
+  int passes;
+  int32_t zero;  // 0, unknown to the compiler: an odd stage's query address (ptxas reuses an even stage's
+                 // A fragments where nothing between the two writes shared memory, which the kernel never can)
+  unsigned long long *clocks;
+  float *sink;
+};
+
+__device__ __forceinline__ uint32_t ladder_q_chunk(int row, int chunk) {
+  return static_cast<uint32_t>((row * kLadderRowChunks + (chunk ^ (row & 7))) * 16);
+}
+__device__ __forceinline__ uint32_t ladder_key_chunk(int block, int chunk) {
+  return static_cast<uint32_t>((block * kLadderKeyChunks + (chunk ^ (block & 7))) * 16);
+}
+__device__ __forceinline__ void ladder_cp_async16(uint32_t dst, const void *src, bool valid) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void ladder_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void ladder_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+
+// The kernel's stage_pages and load_stage at its tile (two pages a stage, a page a copy step).
+__device__ __forceinline__ void ladder_pages(const LadderArgs &a, int32_t stage, int32_t (&page)[2]) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int32_t logical = stage * 2 + h;
+    page[h] = logical * ix::kBlocksPerPage < a.row_blocks ? a.table[logical] : -1;
+  }
+}
+__device__ __forceinline__ void ladder_load_stage(const LadderArgs &a, const int32_t (&page)[2], int32_t stage,
+                                                  uint32_t dst) {
+  const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int i = it * kLadderThreads + tid;
+    const int jj = i / kLadderKeyChunks, chunk = i % kLadderKeyChunks;
+    const int32_t blk = stage * 32 + jj;
+    const bool valid = blk < a.row_blocks;
+    const __nv_bfloat16 *src = a.keys;
+    if (valid) src += (static_cast<size_t>(page[it]) * ix::kBlocksPerPage + blk % ix::kBlocksPerPage) * kHd + chunk * 8;
+    ladder_cp_async16(dst + ladder_key_chunk(jj, chunk), src, valid);
+  }
+}
+
+// The kernel's stage_products at its tile (two n8 tiles a warp), the reset kept or not.
+template <bool kReset, class Between>
+__device__ __forceinline__ void ladder_products(float (&acc)[4][2][4], uint32_t q_smem, uint32_t keys, int wm, int wn,
+                                                int lane, Between between) {
+  if (kReset) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[h][nt][i] = 0.0F;
+  }
+  uint32_t a[2][4][4], b[2][4];
+  const auto fragments = [&](int ks, int buf) {
+    pipe_ldmatrix_x4(b[buf], keys + ladder_key_chunk(wn * 16 + (lane >> 4) * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      pipe_ldmatrix_x4(a[buf][h], q_smem + ladder_q_chunk(wm * 16 + (lane & 15), h * kLadderKeyChunks + 2 * ks + (lane >> 4)));
+    }
+  };
+  fragments(0, 0);
+#pragma unroll
+  for (int ks = 0; ks < kHd / 16; ++ks) {
+    if (ks + 1 < kHd / 16) fragments(ks + 1, (ks + 1) & 1);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) pipe_mma(acc[h][nt], a[ks & 1][h], b[ks & 1][2 * nt], b[ks & 1][2 * nt + 1]);
+    }
+    between(ks);
+  }
+}
+
+// The kernel's stage_scores at its tile: one piece of a stage's epilogue, its columns those of `column`.
+__device__ __forceinline__ void ladder_scores(const float (&acc)[4][2][4], int nt, int half, int32_t column, int wn,
+                                              int lane, float scale, const int32_t (&row_blocks)[2],
+                                              float *const (&out)[2], const bool (&paired)[2]) {
+  const int32_t b0 = column * 32 + wn * 16 + nt * 8 + (lane & 3) * 2;
+  float score[2];
+#pragma unroll
+  for (int e = 0; e < 2; ++e) {
+    float s = 0.0F;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) s += fmaxf(acc[h][nt][half * 2 + e], 0.0F);
+    score[e] = s * scale;
+  }
+  if (paired[half] && b0 + 1 < row_blocks[half]) {
+    *reinterpret_cast<float2 *>(out[half] + b0) = make_float2(score[0], score[1]);
+  } else {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      if (b0 + e < row_blocks[half]) out[half][b0 + e] = score[e];
+    }
+  }
+}
+
+template <int kFlags>
+__global__ void __launch_bounds__(kLadderThreads) ladder_kernel(LadderArgs a) {
+  constexpr bool kE = (kFlags & kLadderEpilogue) != 0, kB = (kFlags & kLadderBarrier) != 0;
+  constexpr bool kC = (kFlags & kLadderCopy) != 0, kW = (kFlags & kLadderWave) != 0;
+  constexpr bool kQ = (kFlags & kLadderQueries) != 0, kLate = (kFlags & kLadderLateCopy) != 0;
+  static_assert(kB || !(kC || kQ), "a copy is waited for at the barrier");
+  extern __shared__ __align__(128) uint8_t ladder_smem[];
+  const uint32_t q_smem = static_cast<uint32_t>(__cvta_generic_to_shared(ladder_smem));
+  const uint32_t stage_smem = q_smem + kLadderQBytes;
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  const int wm = warp % 4, wn = warp / 4;
+  if (!(kQ && kC)) {
+    for (int i = tid; i < kLadderSmem / 4; i += kLadderThreads) {
+      reinterpret_cast<uint32_t *>(ladder_smem)[i] = pipe_bf16x2(i * 2654435761u + 7u);
+    }
+    __syncthreads();
+  }
+  const bool timer = blockIdx.x == 0 && blockIdx.y == 0 && tid == 0;
+  unsigned long long c0 = 0, g0 = 0;
+  if (timer) {
+    c0 = clock64();
+    g0 = pipe_globaltimer();
+  }
+  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * 64, first = static_cast<int32_t>(blockIdx.x) * a.walk;
+  // The stage of this step, of the next two and of the one before, as the kernel's stage, stage + 1, stage + 2
+  // and stage - 1: the CTA's walk started again at its end (kLadderWave), or its first stage throughout.
+  const auto advance = [&](int32_t s) { return kW && s + 1 < first + a.walk ? s + 1 : first; };
+  int32_t now = first, ahead = advance(first), ahead2 = advance(ahead), behind = first;
+  if (kQ) {
+    for (int i = tid; i < 64 * kLadderRowChunks; i += kLadderThreads) {
+      const int rr = i / kLadderRowChunks, chunk = i % kLadderRowChunks;
+      ladder_cp_async16(q_smem + ladder_q_chunk(rr, chunk), a.q + (static_cast<size_t>(row0 + rr) * kLadderRowChunks + chunk) * 8,
+                        true);
+    }
+  }
+  int32_t next[2] = {-1, -1};
+  if (kC) {
+    int32_t page[2];
+    ladder_pages(a, now, page);
+    ladder_load_stage(a, page, now, stage_smem);
+    if (a.passes > 1) ladder_pages(a, ahead, next);
+  }
+  if (kQ || kC) ladder_commit();
+  int32_t row_blocks[2];
+  float *out[2];
+  bool paired[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int32_t local = row0 + wm * 16 + lane / 4 + half * 8;
+    const int32_t row = kW ? local : (static_cast<int32_t>(blockIdx.y * gridDim.x + blockIdx.x) * 64 + local - row0);
+    row_blocks[half] = a.row_blocks;
+    out[half] = a.scores + static_cast<size_t>(row) * a.stride;
+    paired[half] = (reinterpret_cast<uintptr_t>(out[half]) & 7) == 0;
+  }
+  float acc[2][4][2][4] = {};
+  const auto copy_next = [&](int p) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) asm volatile("" : "+r"(next[h]));
+    if (p + 1 < a.passes) ladder_load_stage(a, next, ahead, stage_smem + static_cast<uint32_t>((p + 1) & 1) * kLadderStageBytes);
+    ladder_commit();
+    next[0] = next[1] = -1;
+    if (p + 2 < a.passes) ladder_pages(a, ahead2, next);
+  };
+  const auto step = [&](auto parity, int p) {
+    constexpr int kP = decltype(parity)::value;
+    if (kB) {
+      ladder_wait_all();
+      __syncthreads();
+    }
+    if (kC && !kLate) copy_next(p);
+    const bool before = kE && p > 0;
+    const int32_t column = kW ? behind : 0;
+    const uint32_t keys = stage_smem + static_cast<uint32_t>(p & 1) * kLadderStageBytes;
+    ladder_products<kE>(acc[kP], q_smem + static_cast<uint32_t>(kP * a.zero), keys, wm, wn, lane, [&](int ks) {
+      if (kC && kLate && ks == 0) copy_next(p);
+      if (before && ks % 2 == 1) {
+        const int piece = ks / 2;
+        ladder_scores(acc[1 - kP], piece / 2, piece % 2, column, wn, lane, a.scale, row_blocks, out, paired);
+      }
+    });
+    behind = now;
+    now = ahead;
+    ahead = ahead2;
+    ahead2 = advance(ahead2);
+  };
+  int p = 0;
+  for (; p + 1 < a.passes; p += 2) {
+    step(std::integral_constant<int, 0>{}, p);
+    step(std::integral_constant<int, 1>{}, p + 1);
+  }
+  if (p < a.passes) step(std::integral_constant<int, 0>{}, p);
+  if (kE) {
+    const int last = (a.passes - 1) & 1;
+    const int32_t column = kW ? behind : 0;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        if (last == 0) {
+          ladder_scores(acc[0], nt, half, column, wn, lane, a.scale, row_blocks, out, paired);
+        } else {
+          ladder_scores(acc[1], nt, half, column, wn, lane, a.scale, row_blocks, out, paired);
+        }
+      }
+    }
+  }
+  if (timer) {
+    a.clocks[0] = clock64() - c0;
+    a.clocks[1] = pipe_globaltimer() - g0;
+  }
+  float s = 0.0F;
+#pragma unroll
+  for (int u = 0; u < 2; ++u)
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s += acc[u][h][nt][i];
+  if (s == 12345.0F) a.sink[tid] = s;  // keeps the products
+}
+
+// One rung: `launches` launches between two events, the median of the replays; the cycles a stage of
+// block 0 (its clock64 over its passes) and of the launch (its time at block 0's clock, over the passes).
+struct LadderTime {
+  double us = 0, mhz = 0, cta_cycles = 0, launch_cycles = 0;
+};
+template <int kFlags>
+LadderTime ladder_case(Bench &b, LadderArgs a, dim3 grid, int launches, DeviceBytes &clocks) {
+  MOE_CUDA(cudaFuncSetAttribute(ladder_kernel<kFlags>, cudaFuncAttributeMaxDynamicSharedMemorySize, kLadderSmem));
+  a.clocks = clocks.as<unsigned long long>();
+  ladder_kernel<kFlags><<<grid, kLadderThreads, kLadderSmem, b.stream>>>(a);
+  std::vector<float> times;
+  for (int r = 0; r < b.replays; ++r) {
+    MOE_CUDA(cudaEventRecord(b.t0, b.stream));
+    for (int l = 0; l < launches; ++l) ladder_kernel<kFlags><<<grid, kLadderThreads, kLadderSmem, b.stream>>>(a);
+    MOE_CUDA(cudaEventRecord(b.t1, b.stream));
+    MOE_CUDA(cudaEventSynchronize(b.t1));
+    float ms = 0.0F;
+    MOE_CUDA(cudaEventElapsedTime(&ms, b.t0, b.t1));
+    times.push_back(ms);
+  }
+  std::sort(times.begin(), times.end());
+  const auto clk = download<unsigned long long>(clocks.p, 2);
+  LadderTime t;
+  t.us = 1e3 * times[times.size() / 2] / launches;
+  t.mhz = static_cast<double>(clk[0]) / (static_cast<double>(clk[1]) * 1e-3);
+  t.cta_cycles = static_cast<double>(clk[0]) / a.passes;
+  t.launch_cycles = t.us * t.mhz / a.passes;
+  return t;
+}
+
+void ladder_line(const char *name, const LadderTime &t, double base) {
+  std::printf("  %-44s %6.0f cycles a stage (%+5.0f) | launch %9.1f us, %6.0f cycles a stage | %5.0f MHz\n", name,
+              t.cta_cycles, t.cta_cycles - base, t.us, t.launch_cycles, t.mhz);
+}
+
+// The ladder's session: the keys of a ~254,000-token read appended (the bench's synthetic text) and its
+// last chunk's first plan wave prepared, as profile-real takes it; the rungs at 20,000 passes, then the
+// whole ladder at the kernel's walk (one launch's stages), then the kernel itself on that wave.
+void ladder_session(Bench &b) {
+  constexpr int32_t n = 253952, w = 2048, max_blocks = n / 4;
+  fn::Batch batch;
+  for (int32_t p = 0; p < n; p += w) {
+    upload(b.position, std::vector<int32_t>{p});
+    batch = fn::Batch{};
+    batch.lanes = 1;
+    batch.tokens = w;
+    batch.slots = b.slot.as<int32_t>();
+    batch.positions = b.position.as<int32_t>();
+    batch.max_visible = p + w;
+    batch.indexer_mma = true;
+    IX_OK(ix::append_keys(b.g, b.paged, b.rope, b.k_norm.p, batch, b.qk.p, b.stream));
+  }
+  const int32_t rows = prompt_wave(w, max_blocks);
+  auto *q = b.q.as<__nv_bfloat16>();
+  IX_OK(ix::prepare_queries(b.g, b.rope, b.q_norm.p, batch, 0, rows, b.qk.p, q, b.stream));
+  ignis::launch_plan::DeviceRecord card;
+  (void)ignis::launch_plan::current_device_record(&card);
+  constexpr int32_t kTile = ignis::launch_plan::kIndexerScoreTile64x32Overlapped;
+  const ignis::launch_plan::IndexerScoreGrid g =
+      ignis::launch_plan::indexer_score_grid(card, 1, ignis::launch_plan::kIndexerScoreTile[kTile], rows, max_blocks);
+  const dim3 grid(g.x, g.y);
+  DeviceBytes sink(kLadderThreads * 4), clocks(16);
+  LadderArgs a{};
+  a.table = b.table.as<int32_t>();
+  a.keys = b.keys.as<__nv_bfloat16>();
+  a.q = q;
+  a.scores = b.scores.as<float>();
+  a.walk = g.span;
+  a.row_blocks = max_blocks;
+  a.scale = 1.0F / std::sqrt(static_cast<float>(kHd));
+  a.sink = sink.as<float>();
+  LadderArgs small = a, wave = a;
+  small.stride = 32;
+  wave.stride = max_blocks;
+  small.passes = wave.passes = 20000;
+  std::printf("the ladder: the plan's tile (64 x 32 overlapped), grid %u x %u, a CTA's walk %d stages (%d rows, %d "
+              "blocks); median of %d; the products alone 4,096 cycles a stage\n",
+              grid.x, grid.y, g.span, rows, max_blocks, b.replays);
+  constexpr int E = kLadderEpilogue, B = kLadderBarrier, C = kLadderCopy, W = kLadderWave, Q = kLadderQueries,
+                L = kLadderLateCopy;
+  const LadderTime none = ladder_case<0>(b, small, grid, 1, clocks);
+  const double base = none.cta_cycles;
+  ladder_line("products (fragments from shared memory)", none, base);
+  ladder_line("+ reset, epilogue, stores", ladder_case<E>(b, small, grid, 1, clocks), base);
+  ladder_line("+ barrier", ladder_case<B>(b, small, grid, 1, clocks), base);
+  ladder_line("+ reset, epilogue, stores + barrier", ladder_case<E | B>(b, small, grid, 1, clocks), base);
+  ladder_line("+ reset, epilogue, stores + barrier + copy", ladder_case<E | B | C>(b, small, grid, 1, clocks), base);
+  ladder_line("all, the wave's geometry", ladder_case<E | B | C | W>(b, wave, grid, 1, clocks), base);
+  ladder_line("all, the wave's geometry, the copy late", ladder_case<E | B | C | W | L>(b, wave, grid, 1, clocks), base);
+  LadderArgs walk = wave;
+  walk.passes = g.span;
+  constexpr int kLaunches = 20;
+  const LadderTime one = ladder_case<E | B | C | W | Q>(b, walk, grid, kLaunches, clocks);
+  ladder_line("all + the queries' prologue, the kernel's walk", one, base);
+  ladder_line("the same, the copy late", ladder_case<E | B | C | W | Q | L>(b, walk, grid, kLaunches, clocks), base);
+  // The kernel itself on the wave the ladder mirrors, timed as the short rungs (its cycles at their clock).
+  std::vector<float> times;
+  for (int r = 0; r < b.replays + 1; ++r) {
+    MOE_CUDA(cudaEventRecord(b.t0, b.stream));
+    for (int l = 0; l < kLaunches; ++l) {
+      IX_OK(ix::score(b.g, b.paged, batch, 0, rows, q, max_blocks, b.scores.as<float>(), max_blocks, b.stream, kTile));
+    }
+    MOE_CUDA(cudaEventRecord(b.t1, b.stream));
+    MOE_CUDA(cudaEventSynchronize(b.t1));
+    float ms = 0.0F;
+    MOE_CUDA(cudaEventElapsedTime(&ms, b.t0, b.t1));
+    if (r > 0) times.push_back(ms);
+  }
+  std::sort(times.begin(), times.end());
+  const double us = 1e3 * times[times.size() / 2] / kLaunches;
+  std::printf("  %-44s %6s                     | launch %9.1f us, %6.0f cycles a stage at the walk's %5.0f MHz\n",
+              "score_mma_kernel, the plan's tile", "", us, us * one.mhz / g.span, one.mhz);
+}
+
 void pipe_session(Bench &b, int sms) {
   DeviceBytes sink(512 * 4), clocks(16);
   std::printf("tensor pipe, the prompt score's MMA stream without its memory: %d CTAs (one an SM), median of %d\n", sms,
@@ -560,6 +928,7 @@ void pipe_session(Bench &b, int sms) {
   pipe_case<1, 16>(b, sms, sink, clocks);
   pipe_case<2, 8>(b, sms, sink, clocks);
   pipe_case<2, 16>(b, sms, sink, clocks);
+  ladder_session(b);
 }
 
 // The `profile` mode: one tensor-core score of the last wave of a 65,536-token read's last chunk.
