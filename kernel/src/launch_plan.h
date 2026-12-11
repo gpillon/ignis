@@ -699,7 +699,8 @@ inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden
   return slots < 1 ? 1 : slots < columns ? slots : columns;
 }
 
-// GitHub #960: the most CTAs an up launch that writes x's codes takes (the kernel's slots of row amax).
+// GitHub #960: the most CTAs an up launch that writes x's codes takes, CTAs that wait for each other (the
+// plan's own grids take at most two an SM: 340 on the RTX 5090).
 inline constexpr int32_t kHc8UpMaxCodesCtas = 1024;
 
 // GitHub #960: whether an up call of `rows` rows over `groups` CTAs a row tile (0: hc8_up_groups') can

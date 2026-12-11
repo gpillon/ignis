@@ -2666,7 +2666,9 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
   const bool eight_bit_call = eight_bit != PromptEightBit::Off && rows > kDecodeRows && launch_rows == 0;
   // GitHub #960: x's FP8 activations by the up product, on a call whose every wave takes the 8-bit
   // products in FP8 with them (the full waves' and the last one's rows), the up CTAs' row amax in `down`'s
-  // rows past the code scales and the inverse RMS (the 8-bit route reads `down` for nothing else).
+  // rows past the code scales and the inverse RMS (the 8-bit route reads `down` for nothing else): 480
+  // bytes a row at Qwen4-35B-A3B's rank, against 256 bytes a CTA, so a call whose wave holds too few
+  // (on the RTX 5090: 9 to 34 rows, and 65 to 68) writes none and its products quantize x.
   const int32_t last_wave = rows - (rows - 1) / wave * wave;
   const std::size_t down_bytes = static_cast<std::size_t>(wave) * g.hc_rank * 2;
   const std::size_t kept_bytes = 2 * static_cast<std::size_t>(wave) * g.streams * sizeof(float);

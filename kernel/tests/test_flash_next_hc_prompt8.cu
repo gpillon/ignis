@@ -1575,9 +1575,10 @@ void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
                                 " pending, " + std::to_string(rows) + " rows";
       const Out without = mix_call(f, rows, kind, false);
       const Out with = mix_call(f, rows, kind, true);
-      // A call of 16 rows or fewer writes none: its mix's scratch (`down`, 512 bytes a row) holds too few
-      // slots for its up CTAs' row amax (the plan's 64 CTAs a tile, 256 bytes each); its products then
-      // quantize x, the same bytes.
+      // A call of 9 or 16 rows writes none: its mix's scratch (`down`'s 480 bytes a row past the code scales
+      // and the inverse RMS) holds too few slots for its up CTAs' row amax (256 bytes a CTA; the RTX 5090's
+      // plan gives a one-tile call 64 CTAs, so 9 to 34 rows write none there, and 65 to 68); its products
+      // then quantize x, the same bytes.
       const bool expect = rows > 16;
       check(with.written == expect, label + (expect ? ": the codes are written" : ": no codes are written"));
       check(with.x == without.x && with.h == without.h && with.acc == without.acc &&
