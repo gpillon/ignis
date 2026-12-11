@@ -1,8 +1,8 @@
 // GitHub #955 (spec #954): the launch plans of the prompt kernels spec #954 changes -- OURS. Each plan
 // is a pure function of the device record (kernel/src/launch_plan.h): the QSA indexer's wave and its
 // prompt score's grid, the dense products' 16-bit route (the tiled form's tile, the portable form's
-// grid), their FP8 route's tile, the trellis experts' 8-bit prompt route and the QSA sparse attend's
-// prompt forms. Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
+// grid), their FP8 route's tile, the trellis experts' 8-bit prompt route, the QSA sparse attend's
+// prompt forms and the hyper-connection mixes' 8-bit products (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
 // with 32 MiB of L2 (the RTX 5060 Ti's figures, the card spec #954 projects onto), at the shapes the
 // stages run; every expected value is worked out by hand from the rule each plan states, and on the
 // RTX 5090 it is the grid each kernel launched before #955.
@@ -265,6 +265,32 @@ void sparse_prompt_case() {
   }
 }
 
+// GitHub #958: the hyper-connection mixes' 8-bit prompt products at Qwen4-35B-A3B's geometry (rank 256,
+// hidden 2,048), a call of 16, 512 and 1,024 rows (a wave). The down product's split: the fewest CTAs a
+// tile, a power of two up to 8, whose grid of (256 / 64) x ceil(rows / 64) tiles gives every SM a CTA.
+// The up product's CTAs a 64-row tile: two an SM over the row tiles, at most 2,048 / 32 = 64.
+void hc8_case() {
+  const struct {
+    const Card &card;
+    int32_t rows, split, groups;
+    const char *what;
+  } cases[] = {
+      {kCards[0], 1024, 4, 21, "1,024 rows: 64 tiles x 4 = 256 CTAs; 340 / 16 = 21 a row tile"},
+      {kCards[0], 512, 8, 42, "512 rows: 32 tiles x 8 = 256 (x 4 = 128 < 170); 340 / 8 = 42"},
+      {kCards[0], 16, 8, 64, "16 rows: 4 tiles x 8 = 32, the most; 340 capped at 64"},
+      {kCards[1], 1024, 1, 4, "1,024 rows: 64 tiles >= 36 SMs; 72 / 16 = 4"},
+      {kCards[1], 512, 2, 9, "512 rows: 32 x 2 = 64 >= 36; 72 / 8 = 9"},
+      {kCards[1], 16, 8, 64, "16 rows: 4 x 8 = 32 < 36, the most; 72 capped at 64"},
+  };
+  for (const auto &c : cases) {
+    const int32_t split = lp::hc8_down_split(c.card.record, c.rows, 256);
+    const int32_t groups = lp::hc8_up_groups(c.card.record, c.rows, 2048);
+    expect(split == c.split && groups == c.groups,
+           at(c.card, std::string("HC 8-bit products, ") + c.what + ": got split " + std::to_string(split) + ", " +
+                          std::to_string(groups) + " up CTAs a row tile"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -274,6 +300,7 @@ int main() {
   fp8_gemm_long_case();
   experts_w8a8_case();
   sparse_prompt_case();
+  hc8_case();
   if (failures != 0) {
     std::fprintf(stderr, "ignis_kernel_launch_plan_test: %d failure(s)\n", failures);
     return 1;

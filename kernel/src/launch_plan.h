@@ -6,7 +6,8 @@
 // score's grid (flash_next/indexer.cu), the dense products' 16-bit route (fp8_linear.cu's portable
 // form, fp8_linear_tiled.cu's tiles), their FP8 route's tile (image/fp8_gemm.cu), the trellis experts'
 // 8-bit prompt route (moe_prefill_w8a8.cu) and the QSA sparse attend's prompt forms
-// (flash_next/qsa_sparse.cu). A plan reads the card from its record alone, never a constant tuned on
+// (flash_next/qsa_sparse.cu), and the hyper-connection mixes' 8-bit prompt products (#958:
+// flash_next/hc_prompt8_int8.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
 // #955 moved each plan here as it was: on every card each gives the grid its kernel launched before.
 //
@@ -296,6 +297,36 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptFor
     break;
   }
   return p;
+}
+
+// ---- the hyper-connection mixes' 8-bit prompt products (flash_next/hc_prompt8_int8.cu) -------------
+
+// The down product's tile (64 rows x 64 outputs) and its K's fixed sub-segments, the up product's tile
+// rows and the hidden columns of its whole tile (four streams each), and the up CTAs an SM's shared
+// memory holds; hc_prompt8_kernel.cuh asserts its own against them (GitHub #958).
+inline constexpr int32_t kHc8DownRows = 64;
+inline constexpr int32_t kHc8DownOutputs = 64;
+inline constexpr int32_t kHc8Segments = 8;
+inline constexpr int32_t kHc8UpRows = 64;
+inline constexpr int32_t kHc8UpColumns = 32;
+inline constexpr int32_t kHc8UpCtasPerSm = 2;
+
+// The down product's split for a call of `rows` rows: the fewest CTAs a tile, a power of two up to the
+// sub-segments, whose grid gives every SM a CTA.
+inline int32_t hc8_down_split(const DeviceRecord &d, int32_t rows, int32_t rank) {
+  const int32_t tiles = (rank / kHc8DownOutputs) * ((rows + kHc8DownRows - 1) / kHc8DownRows);
+  int32_t split = 1;
+  while (split < kHc8Segments && tiles * split < d.sms) split *= 2;
+  return split;
+}
+
+// The up product's CTAs a 64-row tile: as many as fill the card's resident slots (two CTAs an SM), at
+// most hidden / 32, each a contiguous run of the tile's hidden / 16 half tiles (GitHub #958).
+inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden) {
+  const int32_t columns = hidden / kHc8UpColumns;
+  const int32_t row_tiles = (rows + kHc8UpRows - 1) / kHc8UpRows;
+  const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
+  return slots < 1 ? 1 : slots < columns ? slots : columns;
 }
 
 }  // namespace ignis::launch_plan
