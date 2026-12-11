@@ -364,7 +364,21 @@ The prefill chunk width, in tokens, while a lane is decoding.
 | Per model | `--qwen38-model-prefill-chunk-solo`, `--qwen38flashnext-model-prefill-chunk-solo`, `--qwen435ba3b-model-prefill-chunk-solo` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the widest of 16384, 8192, 4096 and 2048 above `prefill_chunk` within `prefill_chunk_solo_wait` whose plan leaves part of the experts in host memory and lends the expert cache the scratch the width adds, which the cache holds beside every class's widest decode step; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named.
+The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the widest of 16384, 12288, 8192, 4096 and 2048 above `prefill_chunk` whose plan leaves part of the experts in host memory and lends the expert cache the scratch the width adds, which the cache holds beside every class's widest decode step, each of its reads then adapting below it within `prefill_solo_wait_ms`; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named. On Qwen4-35B-A3B a read's first span is `prefill_chunk` and a wider one starts on the 2048-token grid, named or `auto`.
+
+### `model.prefill_solo_wait_ms`
+
+| | |
+|---|---|
+| Flag | `--model-prefill-solo-wait-ms` |
+| Env var | `IGNIS_MODEL_PREFILL_SOLO_WAIT_MS` |
+| Kind | `ms` |
+| Default | `1000` |
+| Rule | 1..=60000 |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The longest, in milliseconds, a request that arrives while Qwen4-35B-A3B reads a prompt under the `auto` solo width waits for the span in progress: the read times its spans, the first at `prefill_chunk`, and each later one takes the widest width up to the solo width whose time they predict within this bound, so the width narrows as the context grows.
 
 ### `model.prefill_chunk_solo_wait`
 
@@ -378,7 +392,7 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The most a request that arrives while Qwen4-35B-A3B reads a prompt at its solo width waits for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait counted as its tokens': `auto` keeps no solo width wider than this percent of `prefill_chunk`. 200 keeps 4096 on a 2048-token chunk, 800 (`rtx-16gb`'s) 16384; 100 keeps `prefill_chunk`.
+Under the `auto` solo width on Qwen4-35B-A3B, the widest span a read takes before it has timed one wider than `prefill_chunk`, in percent of `prefill_chunk`, while its latest span's time is within `prefill_solo_wait_ms`: a span's wait counted as its tokens'. 200 allows 4096 on a 2048-token chunk; 100 leaves the width to the spans' times alone.
 
 ### `model.decode_share`
 

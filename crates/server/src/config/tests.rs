@@ -772,11 +772,11 @@ fn a_solo_width_wider_than_the_context_is_refused() {
 }
 
 /// GitHub #935: the bound on a short request's wait Qwen4-35B-A3B's `auto`
-/// solo width is held to is 200 percent of a prefill chunk's wait unless
-/// named, from its flag or its environment variable (a profile's, its
-/// section: `qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation`);
-/// below 100 is refused by name, and a named value refuses the 27B's and
-/// Flash-Next's starts, whose `auto` it does not bound.
+/// solo width is held to before a read has timed a span wider than the chunk
+/// (GitHub #946: its fallback) is 200 percent of a prefill chunk's wait
+/// unless named, from its flag or its environment variable; below 100 is
+/// refused by name, and a named value refuses the 27B's and Flash-Next's
+/// starts, whose `auto` it does not bound.
 #[test]
 fn the_solo_wait_bound_is_two_prefill_chunks_unless_named_and_qwen4s_alone() {
     let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_chunk_solo_wait;
@@ -791,6 +791,32 @@ fn the_solo_wait_bound_is_two_prefill_chunks_unless_named_and_qwen4s_alone() {
         let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
         assert!(err.contains("--model-prefill-chunk-solo-wait") && err.contains(name), "{family:?}: {err}");
         assert!(served_model_for(&config(&[]), family).is_ok(), "{family:?}: unnamed");
+    }
+}
+
+/// GitHub #946 (decision D of spec #954): the wait bound Qwen4-35B-A3B's
+/// adaptive solo width holds a span to is 1,000 ms unless named, from its
+/// flag or its environment variable, on every built-in profile; 0 and more
+/// than a minute are refused by name, and a named value refuses the 27B's and
+/// Flash-Next's starts, whose solo width it does not bound.
+#[test]
+fn the_solo_read_s_wait_bound_is_one_second_unless_named_and_qwen4s_alone() {
+    let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_solo_wait_ms;
+    assert_eq!(qwen4(&config(&[])), 1000);
+    for profile in ["rtx5090", "rtx-24gb", "rtx-16gb", "rtx-12gb"] {
+        assert_eq!(qwen4(&config(&["--profile", profile])), 1000, "{profile}");
+    }
+    assert_eq!(qwen4(&config(&["--model-prefill-solo-wait-ms", "600"])), 600);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_PREFILL_SOLO_WAIT_MS", "1500")])).expect("resolve"));
+    assert_eq!(qwen4(&env), 1500);
+    for refused_value in ["0", "60001"] {
+        let err = refused(&["--model-prefill-solo-wait-ms", refused_value]);
+        assert!(err.contains("--model-prefill-solo-wait-ms"), "{refused_value}: {err}");
+    }
+    let named = config(&["--model-prefill-solo-wait-ms", "600"]);
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-solo-wait-ms") && err.contains(name), "{family:?}: {err}");
     }
 }
 
@@ -6032,11 +6058,10 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
 /// the LRU past every expert: on 16 GB a 2,048-token prompt chunk and the pool
 /// the plan sizes; on 12 GB a 4,096-token chunk alone or beside others, a KV
 /// pool of one full sequence and a page a host slot, and 512 MiB of headroom.
-/// GitHub #935: on both the solo width is `auto`, held to a short request's
-/// wait: on 16 GB a bound of 800 percent of a chunk's (GitHub #946, until the
-/// width adapts), so its widths are 16,384, 8,192 and 4,096; on 12 GB a bound
-/// of 100, so its 4,096-token chunk alone, until 8,192's wait there is
-/// measured.
+/// GitHub #935, #946: on 16 GB the solo width is `auto`, its widths 16,384,
+/// 12,288, 8,192 and 4,096, each read adapting within the default 1 s wait
+/// bound, #935's 200 percent its fallback; on 12 GB it is named at the
+/// 4,096-token chunk, until a wider one's wait and loan there are measured.
 /// And the start #811's command makes of each simulation (its own flags, then
 /// the words that name the class) is that load under the class's whole memory.
 #[test]
@@ -6046,12 +6071,28 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
     let head = Some(Speculation::new(SpeculativeBackend::Mtp, 2).unwrap());
     let one_sequence = Some(ignis_core::KvPoolSize::Tokens(262_144 + 8 * 64));
-    // The chunk, the solo width, its wait bound and the widths `auto` plans.
+    // The chunk, the solo width, its fallback, its wait bound and the widths the load tries.
     let classes = [
-        ("rtx-16gb", 16.0, 524_288, (2048, SoloWidth::Auto, 800, vec![16_384, 8192, 4096]), None, DEFAULT_VRAM_HEADROOM_BYTES, profile::RTX_16GB_SIMULATED_BUDGET_BYTES),
-        ("rtx-12gb", 12.0, 262_144, (4096, SoloWidth::Auto, 100, vec![]), one_sequence, 512 << 20, profile::RTX_12GB_SIMULATED_BUDGET_BYTES),
+        (
+            "rtx-16gb",
+            16.0,
+            524_288,
+            (2048, SoloWidth::Auto, 200, 1000, SoloCandidates::Auto(vec![16_384, 12_288, 8192, 4096])),
+            None,
+            DEFAULT_VRAM_HEADROOM_BYTES,
+            profile::RTX_16GB_SIMULATED_BUDGET_BYTES,
+        ),
+        (
+            "rtx-12gb",
+            12.0,
+            262_144,
+            (4096, SoloWidth::Tokens(4096), 200, 1000, SoloCandidates::Named(4096)),
+            one_sequence,
+            512 << 20,
+            profile::RTX_12GB_SIMULATED_BUDGET_BYTES,
+        ),
     ];
-    for (name, gib, context, (chunk, solo, wait, widths), kv_pool, headroom_bytes, budget) in classes {
+    for (name, gib, context, (chunk, solo, fallback, wait_ms, widths), kv_pool, headroom_bytes, budget) in classes {
         for card in [
             card_of(gib, "NVIDIA RTX (Ampere)", (8, 6), "86;120a"),
             card_of(gib, "NVIDIA GeForce RTX (Ada)", (8, 9), "86;120a"),
@@ -6065,9 +6106,9 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
                 (context, (chunk, solo), Some(4), Some(5), head),
                 "{card:?}"
             );
-            assert_eq!(fitted.prefill_chunk_solo_wait, wait, "{card:?}");
+            assert_eq!((fitted.prefill_chunk_solo_wait, fitted.prefill_solo_wait_ms), (fallback, wait_ms), "{card:?}");
             let shape = crate::runtime::EngineShape::from(&fitted).for_family(qwen4);
-            assert_eq!(shape.solo_widths(qwen4), SoloCandidates::Auto(widths.clone()), "{card:?}: `auto`'s widths");
+            assert_eq!(shape.solo_widths(qwen4), widths, "{card:?}: the widths the load tries");
             // Flash-Next's `auto` stays its prefill chunk on the class (#526 parked).
             let flash = started.for_family(ModelFamily::FlashNext).expect("Flash-Next resolves under the class's profile");
             let flash_shape = crate::runtime::EngineShape::from(&flash).for_family(ModelFamily::FlashNext);
@@ -6117,27 +6158,31 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     }
 }
 
-/// GitHub #946: until the solo width adapts, Qwen4-35B-A3B's `auto` reads a
-/// prompt alone at 16,384 tokens on the 16 GB class, its plan lending the
-/// scratch (its experts offloaded), and at its 2,048-token chunk where the
-/// plan lends none. The 12 GB class keeps its 4,096-token chunk, and the
-/// whole card, whose plan holds every expert and lends nothing, its
-/// 2,048-token chunk, as `auto` gave them before.
+/// GitHub #946: Qwen4-35B-A3B's `auto` keeps the widest proven width, up to
+/// 16,384, whose loan its plan lends (its experts offloaded), on the 16 GB
+/// class and the whole card's profile alike, no class's constant but the
+/// loan's, each read then adapting within the 1 s wait bound; where the plan
+/// lends none (the whole card, whose plan holds every expert), its
+/// 2,048-token chunk, the whole card's own width as before. The 12 GB class
+/// names its 4,096-token chunk.
 #[test]
-fn qwen4_s_auto_solo_width_is_16384_on_the_16gb_class_alone() {
+fn qwen4_s_auto_solo_width_is_the_widest_its_loan_holds_and_adapts_below_it() {
     use crate::adaptation::{widest_lent_solo, SoloCandidates};
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    // The class's bound, its widths, and the width `auto` keeps where its plan lends and where it does not.
-    for (gib, wait, widths, lent, unlent) in [
-        (16.0, 800, vec![16_384, 8192, 4096], 16_384, 2048),
-        (12.0, 100, vec![], 4096, 4096),
-        (32.0, 200, vec![4096], 4096, 2048),
+    let auto = vec![16_384, 12_288, 8192, 4096];
+    // The class's widths, and the width the load keeps where its plan lends and where it does not.
+    for (gib, solo, widths, lent, unlent) in [
+        (16.0, SoloWidth::Auto, auto.clone(), 16_384, 2048),
+        (12.0, SoloWidth::Tokens(4096), vec![], 4096, 4096),
+        (32.0, SoloWidth::Auto, auto, 16_384, 2048),
     ] {
         let fitted = on_total(&[], gib).unwrap().for_family(qwen4).unwrap_or_else(|e| panic!("{gib} GiB: {e}"));
-        assert_eq!(fitted.prefill_chunk_solo, SoloWidth::Auto, "{gib} GiB");
-        assert_eq!(fitted.prefill_chunk_solo_wait, wait, "{gib} GiB");
+        assert_eq!(fitted.prefill_chunk_solo, solo, "{gib} GiB");
+        assert_eq!((fitted.prefill_chunk_solo_wait, fitted.prefill_solo_wait_ms), (200, 1000), "{gib} GiB");
         let shape = crate::runtime::EngineShape::from(&fitted).for_family(qwen4);
-        assert_eq!(shape.solo_widths(qwen4), SoloCandidates::Auto(widths.clone()), "{gib} GiB: `auto`'s widths");
+        if solo == SoloWidth::Auto {
+            assert_eq!(shape.solo_widths(qwen4), SoloCandidates::Auto(widths.clone()), "{gib} GiB: `auto`'s widths");
+        }
         let kept = |lends: bool| {
             widest_lent_solo(&widths, |width| Ok::<_, ()>(width.unwrap_or(fitted.prefill_chunk)), |_| lends).unwrap()
         };
