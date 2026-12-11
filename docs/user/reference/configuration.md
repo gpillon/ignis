@@ -373,7 +373,7 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 | Flag | `--model-prefill-solo-wait-ms` |
 | Env var | `IGNIS_MODEL_PREFILL_SOLO_WAIT_MS` |
 | Kind | `ms` |
-| Default | `1000` |
+| Default | `2000` |
 | Rule | 1..=60000 |
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |

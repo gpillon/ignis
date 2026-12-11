@@ -618,19 +618,33 @@ struct ExpertsW8a8Set {
   int32_t hidden = 0;
   int32_t intermediate = 0;
   bool prepared = false;
+  int32_t experts = 0;
 };
+
+// GitHub #959 round 3: the tiles of the prepared set's two GEMMs, as the measurement switch
+// IGNIS_MOE_W8A8_TILES names them (experts_w8a8_tiles.h): the plan's own (Default), round 2's 64-row
+// tiles in both (Rows64), down's 128 x 128 beside gate/up's 64 rows (Down128), or 128 rows in both,
+// gate/up's stages handed over by mbarriers (Rows128), the same with each warp decoding a k-block ahead
+// (Rows128Ahead), or by a CTA barrier a k-block (Rows128Barrier). The same bits whichever runs.
+enum class ExpertsW8a8Tiles : int32_t { Default = 0, Rows64 = 1, Down128 = 2, Rows128 = 3, Rows128Barrier = 4, Rows128Ahead = 5 };
 
 struct ExpertsW8a8Plan {
   Grid prepare;             // x 0: no prepare launch
   int32_t prepare_threads = 0;
+  int32_t item_rows = 64;   // the items' rows: the grouping's 64, or 128, which the prepare rewrites them to
   Grid gate_up;
+  int32_t gate_up_rows = 64;  // gate/up's CTA tile: 64 rows (over 128-row items, a CTA an item's half) or 128
+  bool gate_up_mbar = false;  // the 128-row tile's stages handed over by mbarriers, not a CTA barrier a k-block
+  bool gate_up_ahead = false; // and each warp decoding the next k-block between this one's MMAs
+  int32_t gate_up_threads = 0;
   Grid down;
-  int32_t threads = 0;      // gate/up's and down's
-  // GitHub #959, the prepared set's split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT): the same grids, a CTA
+  int32_t down_rows = 64;     // down's CTA tile: 64 rows x 256 columns, or 128 x 128
+  int32_t down_threads = 0;
+  // GitHub #959, the prepared set's split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT): the 64-row grids, a CTA
   // of 8 consumer warps and 2 producer warps; the CTAs an SM the card's shared memory holds of them
   // (0 in the other set, which has no split kernels), and whether they run: only where the card holds
   // the two CTAs an SM their registers allow, since one CTA an SM leaves each CTA's prologue and
-  // epilogue with nothing behind them; elsewhere the route runs today's kernels, its same bits.
+  // epilogue with nothing behind them; elsewhere the route runs the 64-row tiles, its same bits.
   int32_t split_threads = 0;
   int32_t split_ctas_per_sm = 0;
   bool split = false;
@@ -645,32 +659,97 @@ inline constexpr int32_t kExpertsSplitSmemBytes = 41856;
 inline constexpr int32_t kExpertsSplitRegisterCtas = 2;    // 65,536 / (320 x 102)
 inline constexpr int32_t kSharedReservedPerCta = 1024;    // the runtime's own, a CTA, on 8.x and 12.x
 
-// The launches of a chunk's `rows` sorted rows in `items` items (up to 64 rows of one expert): a CTA an
-// item x 128 gate and 128 up outputs, and an item x 256 down outputs; the prepare a warp a row. 256
-// threads, two CTAs an SM, in the prepared set; 512 in the other. The prepared set's split kernels take
-// the same grids, and the CTAs an SM the card's shared memory holds of their 320-thread CTA, at most the
-// two its registers hold; they run where it holds two.
+// GitHub #959 round 3, the tiles' CTAs (moe_prefill_w8a8.cu's QShape asserts its own against these).
+// Each holds 64 fp32 accumulators a thread at 128 registers: two CTAs of 256 threads an SM fill its
+// 65,536 registers, as one of 512 does. 64 x 256 (256 threads): two stages and the rows' terms; down's
+// 128 x 128 (256 threads): two stages, its rows' ids in the stage its last k-block frees; gate/up's
+// 128 x 256 (512 threads, one CTA an SM): three stages, the rows' terms and the stages' mbarriers (the
+// CTA-barrier form leaves their 48 bytes unused).
+inline constexpr int32_t kExpertsQ64SmemBytes = 49920;
+inline constexpr int32_t kExpertsDown128SmemBytes = 50176;
+inline constexpr int32_t kExpertsGateUp128SmemBytes = 100400;
+inline constexpr int32_t kExpertsGateUp128Threads = 512;
+inline constexpr int32_t kExpertsTileThreads = 256;
+inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)
+
+// The tiles a call of `rows` sorted rows runs when the switch names none (GitHub #959 round 3). Where the
+// call's mean expert fills a 64-row item (rows >= 64 x experts: from 2,048 tokens on Qwen4-35B-A3B), 128
+// rows in both GEMMs, gate/up's stages handed over by mbarriers where the card suspends a warp on one
+// (compute capability 9 and up: try_wait), below it, where a wait polls (test_wait and a sleep, 512
+// threads at once), by a CTA barrier a k-block; a narrower call, whose experts mostly hold less than an
+// item of 64 rows, the 64-row tiles. Measured on the RTX 5090 on a prompt of the bench's bank (#959's
+// timed sessions): 128 rows 2.8 / 6.5 / 11.9% faster than 64 at 2,048 / 4,096 / 16,384 tokens, 3% slower
+// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width.
+inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows) {
+  if (static_cast<int64_t>(rows) < 64 * static_cast<int64_t>(set.experts)) return ExpertsW8a8Tiles::Rows64;
+  return d.major >= 9 ? ExpertsW8a8Tiles::Rows128 : ExpertsW8a8Tiles::Rows128Barrier;
+}
+
+// The CTAs an SM the record's shared memory holds of a CTA of `bytes`.
+inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
+  return d.smem_per_sm / (bytes + kSharedReservedPerCta);
+}
+
+// The launches of a chunk's `rows` sorted rows in `items` items of up to 64 rows of one expert (the
+// grouping's). The prepared set: the prepare a warp a row; then the tiles `tiles` names, of those the
+// card's shared memory holds (Default: experts_w8a8_default_tiles):
+//   64-row   gate/up a CTA an item x 128 gate and 128 up outputs (grid 4 x items), down an item x 256
+//            outputs (items x 8), 256 threads, two CTAs an SM;
+//   128-row  the items rewritten to 128 rows, at most rows / 128 + min(rows, experts) of them (each
+//            expert's last partial); down a 128 x 128 CTA (items x 16), 256 threads, where the SM holds
+//            two of it, and gate/up a 128 x 256 CTA of 512 threads (4 x items) where it holds one, its
+//            stages handed over by mbarriers (by a CTA barrier under Rows128Barrier), else (Down128)
+//            the 64-row CTA on each half of an item (4 x 2 items).
+// Down's 128 x 128 runs only where two of its CTAs fit an SM (one would leave its epilogue with nothing
+// behind it): else the 64-row tiles in both. The other set: gate/up as items x 5, down as items x 10,
+// 512 threads, no prepare. The prepared set's split kernels take the 64-row grids, and the CTAs an SM
+// the card's shared memory holds of their 320-thread CTA, at most the two its registers allow; they run
+// where it holds two.
 inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows,
-                                         uint32_t items) {
+                                         uint32_t items, ExpertsW8a8Tiles tiles = ExpertsW8a8Tiles::Default) {
   const uint32_t gate_up_blocks = static_cast<uint32_t>(set.intermediate / 128);
-  const uint32_t down_blocks = static_cast<uint32_t>(set.hidden / 256);
   ExpertsW8a8Plan p;
-  if (set.prepared) {
-    constexpr int32_t kPrepareThreads = 256;
-    p.prepare.x = static_cast<uint32_t>((rows + kPrepareThreads / 32 - 1) / (kPrepareThreads / 32));
-    p.prepare_threads = kPrepareThreads;
-    p.gate_up = Grid{gate_up_blocks, items, 1};
-    p.threads = 256;
-    p.split_threads = kExpertsSplitThreads;
-    const int32_t by_shared = d.smem_per_sm / (kExpertsSplitSmemBytes + kSharedReservedPerCta);
-    p.split_ctas_per_sm = by_shared < kExpertsSplitRegisterCtas ? by_shared : kExpertsSplitRegisterCtas;
-    p.split = p.split_ctas_per_sm == kExpertsSplitRegisterCtas;
-  } else {
+  if (!set.prepared) {
     p.prepare.x = 0;
     p.gate_up = Grid{items, gate_up_blocks, 1};
-    p.threads = 512;
+    p.gate_up_threads = 512;
+    p.down = Grid{items, static_cast<uint32_t>(set.hidden / 256), 1};
+    p.down_threads = 512;
+    return p;
   }
-  p.down = Grid{items, down_blocks, 1};
+  constexpr int32_t kPrepareThreads = 256;
+  p.prepare.x = static_cast<uint32_t>((rows + kPrepareThreads / 32 - 1) / (kPrepareThreads / 32));
+  p.prepare_threads = kPrepareThreads;
+  p.split_threads = kExpertsSplitThreads;
+  const int32_t by_shared = experts_ctas_by_shared(d, kExpertsSplitSmemBytes);
+  p.split_ctas_per_sm = by_shared < kExpertsSplitRegisterCtas ? by_shared : kExpertsSplitRegisterCtas;
+  p.split = p.split_ctas_per_sm == kExpertsSplitRegisterCtas;
+  const bool down128 = experts_ctas_by_shared(d, kExpertsDown128SmemBytes) >= kExpertsTileRegisterCtas;
+  const bool gate_up128 = experts_ctas_by_shared(d, kExpertsGateUp128SmemBytes) >= 1;
+  if (tiles == ExpertsW8a8Tiles::Default) tiles = experts_w8a8_default_tiles(d, set, rows);
+  const bool wide = tiles != ExpertsW8a8Tiles::Rows64 && down128;
+  p.gate_up_threads = kExpertsTileThreads;
+  p.down_threads = kExpertsTileThreads;
+  if (!wide) {
+    p.gate_up = Grid{gate_up_blocks, items, 1};
+    p.down = Grid{items, static_cast<uint32_t>(set.hidden / 256), 1};
+    return p;
+  }
+  const uint32_t n = static_cast<uint32_t>(rows);
+  const uint32_t experts = static_cast<uint32_t>(set.experts);
+  const uint32_t items128 = n / 128 + (n < experts ? n : experts);
+  p.item_rows = 128;
+  p.down_rows = 128;
+  p.down = Grid{items128, static_cast<uint32_t>(set.hidden / 128), 1};
+  if (tiles != ExpertsW8a8Tiles::Down128 && gate_up128) {
+    p.gate_up_rows = 128;
+    p.gate_up_mbar = tiles != ExpertsW8a8Tiles::Rows128Barrier;
+    p.gate_up_ahead = tiles == ExpertsW8a8Tiles::Rows128Ahead;
+    p.gate_up_threads = kExpertsGateUp128Threads;
+    p.gate_up = Grid{gate_up_blocks, items128, 1};
+  } else {
+    p.gate_up = Grid{gate_up_blocks, 2 * items128, 1};
+  }
   return p;
 }
 
@@ -787,6 +866,21 @@ inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden
   const int32_t row_tiles = (rows + kHc8UpRows - 1) / kHc8UpRows;
   const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
   return slots < 1 ? 1 : slots < columns ? slots : columns;
+}
+
+// GitHub #960: the most CTAs an up launch that writes x's codes takes, CTAs that wait for each other (the
+// plan's own grids take at most two an SM: 340 on the RTX 5090).
+inline constexpr int32_t kHc8UpMaxCodesCtas = 1024;
+
+// GitHub #960: whether an up call of `rows` rows over `groups` CTAs a row tile (0: hc8_up_groups') can
+// write x's FP8 codes: each CTA of a row tile waits for the tile's others, so every CTA of the launch
+// must be on the card at once, no more than `ctas_per_sm` (the kernel's occupancy, the runtime's figure)
+// times its SMs, and no more than kHc8UpMaxCodesCtas. The plan's own grid always fits where two CTAs
+// share an SM (at most two an SM over the row tiles, or one CTA a tile).
+inline bool hc8_up_codes_fit(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t groups, int32_t ctas_per_sm) {
+  const int32_t count = groups > 0 ? groups : hc8_up_groups(d, rows, hidden);
+  const int32_t grid = count * ((rows + kHc8UpRows - 1) / kHc8UpRows);
+  return count >= 1 && grid <= ctas_per_sm * (d.sms > 1 ? d.sms : 1) && grid <= kHc8UpMaxCodesCtas;
 }
 
 // ---- the hyper-connection mixes' prompt norm (flash_next/hc.cu's hc_row_norm_loop) ----------------
