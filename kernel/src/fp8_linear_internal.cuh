@@ -117,13 +117,13 @@ struct Fp8SharesPlan {
   int ctas;
   int full;
   int band;
-  bool takes;  // whether a single product takes the form (launch_plan.h's fp8_linear_takes_shares)
+  bool takes;  // whether a single product takes the form
 };
 
 // The plan of a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x `tokens`
-// over `cols` inputs on `device`: its launch plan's (launch_plan.h's fp8_linear_shares_plan), from the
+// over `cols` inputs on `device`, a SwiGLU's or not: its launch plan's (launch_plan.h's fp8_linear_shares_plan), from the
 // device's record and the form's CTAs an SM, which fp8_tiled_prepare reads; no CTA (0) before it.
-Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens);
+Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens, bool swiglu);
 
 // Enqueues the form on `plan` (counted in fp8_tiled_launches): `mode` an Fp8YMode, or kFp8Swiglu.
 // The caller checked the shapes, the alignment and the device.

@@ -667,11 +667,12 @@ int32_t require_fp8_prepared(const char *op) {
 // GitHub #956: the equal-share form's plan for a call of `b_rows` B rows (a SwiGLU's gate and up rows
 // together) on `device`, which holds the tiled form; no CTA where the form does not take the call (its
 // offsets into x and its unit count past 32 bits, or a prepare that read no occupancy for it).
-Fp8SharesPlan shares_plan_for(int device, uint64_t b_rows, uint64_t cols, uint64_t tokens) {
+Fp8SharesPlan shares_plan_for(int device, uint64_t b_rows, uint64_t cols, uint64_t tokens, bool swiglu = false) {
   if (tokens * cols > 0x7FFFFFFFull || (b_rows + 127) / 128 * ((tokens + 15) / 16) > 0x7FFFFFFFull) {
     return Fp8SharesPlan{0, 0, 0, false};
   }
-  return fp8_shares_plan(device, static_cast<uint32_t>(b_rows), static_cast<uint32_t>(cols), static_cast<uint32_t>(tokens));
+  return fp8_shares_plan(device, static_cast<uint32_t>(b_rows), static_cast<uint32_t>(cols), static_cast<uint32_t>(tokens),
+                         swiglu);
 }
 
 // The form's table of one weight (`w1` unread), or of a SwiGLU's gate `w0` and up `w1` into `y`.
@@ -718,12 +719,12 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
     fp8_gemv_kernel<MODE><<<(rows + warps - 1) / warps, warps * 32, 0, s>>>(xb, static_cast<int>(tokens), static_cast<int>(rows),
                                                                           static_cast<int>(cols), w0, w1, y, static_cast<int>(y_f32));
   } else if (int device = 0; !portable && cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device) &&
-                             (MODE == 0 || shares_plan_for(device, 2ull * rows, cols, tokens).takes)) {
+                             (MODE == 0 || shares_plan_for(device, 2ull * rows, cols, tokens, true).takes)) {
     const Fp8YMode mode = y_f32 == static_cast<uint32_t>(kGemvAdd) ? kYAdd : y_f32 != 0 ? kYF32 : kYBf16;
     const uint64_t b_rows = MODE == 0 ? rows : 2ull * rows;
-    if (const Fp8SharesPlan plan = shares_plan_for(device, b_rows, cols, tokens); plan.takes) {
-      // GitHub #956: the equal-share form where the call has a wave of passes or more
-      // (launch_plan.h's fp8_linear_takes_shares), the same bits, every SM at work until its end.
+    if (const Fp8SharesPlan plan = shares_plan_for(device, b_rows, cols, tokens, MODE != 0); plan.takes) {
+      // GitHub #956: the equal-share form where its plan takes the call (launch_plan.h's
+      // fp8_linear_shares_plan), the same bits, every SM at work until its end.
       fp8_shares_launch(plan, MODE == 0 ? static_cast<int>(mode) : kFp8Swiglu, xb, static_cast<int>(tokens),
                         static_cast<int>(cols), shares_of(w0, w1, rows, y, MODE != 0), s);
     } else {
@@ -1051,7 +1052,7 @@ extern "C" int32_t ignis_fp8_linear_swiglu_shares(const void *gate, const void *
   }
   const int device = tiled_device(op);
   if (device < 0) return -1;
-  const Fp8SharesPlan plan = shares_plan_for(device, 2ull * rows, cols, tokens);
+  const Fp8SharesPlan plan = shares_plan_for(device, 2ull * rows, cols, tokens, true);
   if (plan.ctas <= 0) return fail(std::string(op) + ": the call is past the form's 32-bit offsets");
   fp8_shares_launch(plan, kFp8Swiglu, static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols),
                     shares_of(fp8_weight(gate, rows, cols), fp8_weight(up, rows, cols), rows, h, true),

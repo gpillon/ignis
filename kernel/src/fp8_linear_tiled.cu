@@ -569,13 +569,13 @@ void fp8_tiled_launch(Fp8Tile tile, Fp8YMode mode, const __nv_bfloat16 *x, int t
 
 uint64_t fp8_tiled_launches() { return g_launches.load(std::memory_order_relaxed); }
 
-Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens) {
+Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens, bool swiglu) {
   const int ctas_per_sm = device >= 0 && device < kMaxDevices ? g_shares_ctas[device].load() : 0;
   if (ctas_per_sm <= 0) return Fp8SharesPlan{0, 0, 0, false};
   plan::DeviceRecord card;
   (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare, before any launch
-  const plan::Fp8SharesPlan p = plan::fp8_linear_shares_plan(card, ctas_per_sm, b_rows, cols, tokens);
-  return Fp8SharesPlan{p.ctas, p.full, p.band, plan::fp8_linear_takes_shares(p)};
+  const plan::Fp8SharesPlan p = plan::fp8_linear_shares_plan(card, ctas_per_sm, b_rows, cols, tokens, swiglu);
+  return Fp8SharesPlan{p.ctas, p.full, p.band, p.takes};
 }
 
 void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 *x, int tokens, int cols,
