@@ -14,17 +14,22 @@
 //!   as their eager twins do.
 //! - **One exec a shape**: a prompt's first chunk (dense attention) and its
 //!   later ones (sparse) take two, every later chunk updating its shape's in
-//!   place; the ragged last chunk runs eagerly; no graph fails.
+//!   place; the ragged last chunk runs eagerly, and (GitHub #951) the load
+//!   counts it so; no graph fails.
+//! - **A graphed chunk's n-gram rows come after its launch** (GitHub #951):
+//!   the graph waits for them at its n-gram layer, so a fill slower than the
+//!   launches before that layer (the fill sleeping first) still gives the
+//!   eager chunk's bits.
 //! - **The execs' memory is within the plan's line**
 //!   (`ignis_core::vram::prefill_graph_bytes`); a load with a DFlash2 drafter,
 //!   whose plan has none, graphs no chunk.
-//! - **A fill that fails fails its span with its error** before any capture,
-//!   and the graphs serve on.
+//! - **A fill that fails fails its span with its error**, after its graph's
+//!   launch, which its gate lets run on, and the graphs serve on.
 //! - **A chunk whose capture fails runs eagerly, its host side once**: a
 //!   forward that fails under capture at its last layer (a test tap that
 //!   copies to pageable memory) leaves nothing a second run sees twice -- the
 //!   residency's steps are device work and the joins its capture rules name,
-//!   the n-gram rows were taken before the capture -- so the chunk and the
+//!   the n-gram rows are filled only after a launch -- so the chunk and the
 //!   eager chunks after it prefill as the eager twin does, the tap writing its
 //!   rows once, and the load's graphs are off, naming why.
 //!
@@ -32,8 +37,9 @@
 //! a chunk's time graphed and eager) for #878's finding; the served speed is
 //! #811's command's.
 //!
-//! Machine-local: the directory `IGNIS_QWEN4_DIR` names and
-//! the directory `IGNIS_FLASH_NEXT_DIR` names; the
+//! Qwen4-35B-A3B's loads are one test, Flash-Next's another (GitHub #951), so
+//! that either runs alone. Machine-local: the directory `IGNIS_QWEN4_DIR`
+//! names and the directory `IGNIS_FLASH_NEXT_DIR` names; the
 //! real artifacts are on the owner's machine only, so CI cannot have these.
 //! Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing
 //! artifact or GPU is a skip, under it a failure.
@@ -82,8 +88,16 @@ impl Spans {
 
     /// One span of `tokens` on `seq`, kept.
     fn span(&mut self, engine: &FlashNextEngine, seq: &mut Seq<'_>, context: &mut NgramContext, tokens: &[u32], what: &str) {
+        self.span_with(engine, seq, context, tokens, DeferredRows::default(), what);
+    }
+
+    /// [`Self::span`] with its fill acting as `deferred` says.
+    fn span_with(
+        &mut self, engine: &FlashNextEngine, seq: &mut Seq<'_>, context: &mut NgramContext, tokens: &[u32], deferred: DeferredRows,
+        what: &str,
+    ) {
         let began = Instant::now();
-        let logits = engine.span_at(seq, context, tokens, DeferredRows::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let logits = engine.span_at(seq, context, tokens, deferred).unwrap_or_else(|e| panic!("{what}: {e}"));
         self.times.push(began.elapsed());
         self.logits.push(logits);
         self.states.push(seq.snapshot().unwrap_or_else(|e| panic!("{what}: snapshot: {e:?}")));
@@ -154,6 +168,7 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     let a = prompt(3 * CHUNK + 11 * 64 + 37, 1);
     let b = prompt(2 * CHUNK + 5 * 64 + 13, 2);
     let full = |tokens: &[u32]| (tokens.len() / CHUNK) as u64;
+    let chunks = |tokens: &[u32]| tokens.len().div_ceil(CHUNK) as u64;
 
     // The eager twins: graphs off.
     let eager_a = chunked(&engine, &a, &format!("{what}: eager a"));
@@ -163,6 +178,9 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     let eager_whole_state = seq.snapshot().unwrap();
     drop(seq);
     assert_eq!(graphs(&engine).graphed, 0, "{what}: the eager spans ran no graph");
+    // GitHub #951: and the load counted every chunk of them eager: a's twice, chunk by chunk and whole.
+    let eager = graphs(&engine).eager - loaded.eager;
+    assert_eq!(eager, 2 * chunks(&a) + chunks(&b), "{what}: every chunk eager: {:?}", graphs(&engine));
 
     // Graphed: the two sequences' spans alternating chunk by chunk, as an overtake interleaves them.
     let on = engine.prefill_graphs(Some(true)).expect("the switch");
@@ -190,6 +208,7 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     }
     let alternated = graphs(&engine);
     assert_eq!(alternated.graphed - on.graphed, full(&a) + full(&b), "{what}: every full chunk ran as a graph, the ragged ones eagerly");
+    assert_eq!(alternated.eager - on.eager, 2, "{what}: the two ragged chunks counted eager: {alternated:?}");
     assert!(alternated.instantiated - on.instantiated <= 2, "{what}: one exec a shape, the first chunk's and the later ones': {alternated:?}");
     assert_eq!(
         alternated.updated - on.updated,
@@ -226,7 +245,24 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     drop(seq);
     assert_eq!(graphs(&engine).graphed - before_whole.graphed, full(&a), "{what}: the span's full chunks ran as graphs");
 
-    // A fill that fails: the span fails with its error, before any capture; the graphs serve on.
+    // GitHub #951: a graphed chunk's rows come after its launch, the graph waiting for them at its
+    // n-gram layer: a fill that sleeps 30 ms first, past the launches before that layer at this
+    // chunk, still gives the eager chunk's bits.
+    let (mut seq, mut context) = engine.sequence().unwrap();
+    let mut late = Spans::new();
+    let slow = DeferredRows { delay: Duration::from_millis(30), ..DeferredRows::default() };
+    for (i, span) in spans_a.iter().enumerate() {
+        late.span_with(&engine, &mut seq, &mut context, span, slow, &format!("{what}: a's span {i}, its rows late"));
+    }
+    drop(seq);
+    for (i, (l, e)) in late.logits.iter().zip(&eager_a.logits).enumerate() {
+        assert!(l == e, "{what}: a's span {i}, its rows late: the last position's logits, graphed against eager");
+    }
+    let (l, e) = (late.states.last().unwrap(), eager_a.states.last().unwrap());
+    assert!(l == e, "{what}: a's state, its rows late, graphed against eager: {:?}", first_difference(l, e));
+
+    // A fill that fails: the span fails with its error, after the launch its gate lets run on; the
+    // graphs serve on.
     let (mut seq, mut context) = engine.sequence().unwrap();
     let failing = DeferredRows { fail_round: Some(0), ..DeferredRows::default() };
     let err = engine.span_at(&mut seq, &mut context, &a[..CHUNK], failing).map(|_| ()).expect_err("a span with no rows fails");
@@ -364,18 +400,26 @@ fn a_dflash2_load_graphs_no_chunk(path: &Path) {
 #[ignore = "GPU profile only: the real artifacts"]
 fn a_graphed_chunk_prefills_as_an_eager_one() {
     let qwen4 = artifact_in(&qwen4_dir());
-    let flash_next = artifact_in(&flash_next_dir());
-    for path in [&qwen4, &flash_next] {
-        if !path.exists() {
-            gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
-            return;
-        }
+    if !qwen4.exists() {
+        gpu_profile::skip_or_fail(&format!("no artifact at {}", qwen4.display()));
+        return;
     }
     // Every Qwen4-35B-A3B expert on the card, as the model is served; and a cache of under half of
     // them, which stages experts through the prompt.
-    let (qwen4_last, flash_next_last) = (LastLayer { layer: 39, hidden: 2048 }, LastLayer { layer: 47, hidden: 2560 });
+    let qwen4_last = LastLayer { layer: 39, hidden: 2048 };
     check(&qwen4, Some(14 << 30), qwen4_last);
     check(&qwen4, Some(6 << 30), qwen4_last);
-    check(&flash_next, None, flash_next_last);
     a_dflash2_load_graphs_no_chunk(&qwen4);
+}
+
+/// Flash-Next's load, apart from Qwen4-35B-A3B's (GitHub #951).
+#[test]
+#[ignore = "GPU profile only: the real artifacts"]
+fn a_graphed_flash_next_chunk_prefills_as_an_eager_one() {
+    let flash_next = artifact_in(&flash_next_dir());
+    if !flash_next.exists() {
+        gpu_profile::skip_or_fail(&format!("no artifact at {}", flash_next.display()));
+        return;
+    }
+    check(&flash_next, None, LastLayer { layer: 47, hidden: 2560 });
 }

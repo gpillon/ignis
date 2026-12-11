@@ -466,16 +466,39 @@ bool copy_feature_tap(const FeatureTaps &taps, int32_t layer, const void *x, int
 namespace {
 
 // GitHub #837: the deferred prefill's rows: its source's fill writes the span's into the host block,
-// then the chunk's go to the card through the page-locked block, queued after the launches before
-// the n-gram layer. An empty string, or what failed.
-std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
+// then the chunk's into the page-locked block they go to the card from. Taken (cleared); an empty
+// string, or what failed.
+std::string fill_late_rows(FlashNextModel &fn) {
   const FlashNextModel::LateRows late = fn.late_rows;
   fn.late_rows = FlashNextModel::LateRows{};
   if (late.source->fill(late.source->context, late.host, late.span_bytes) != 0) return "the source's fill failed";
   std::memcpy(fn.late_rows_pinned->data(), late.host, late.chunk_bytes);
+  return {};
+}
+
+// GitHub #837: an eager chunk's rows, filled in line and queued after the launches before the
+// n-gram layer, so the host gathers while the card runs those. An empty string, or what failed.
+std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
+  const std::size_t bytes = fn.late_rows.chunk_bytes;
+  if (std::string why = fill_late_rows(fn); !why.empty()) return why;
   const cudaError_t err =
-      cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), late.chunk_bytes, cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), bytes, cudaMemcpyHostToDevice, stream);
   return err == cudaSuccess ? std::string{} : std::string("staging them: ") + cudaGetErrorString(err);
+}
+
+// GitHub #951: a graphed chunk's rows, which the host fills after the graph's launch: under the
+// capture, the late-rows gate's host node (prefill_graph.h), then their copy from the page-locked
+// block, so the graph's n-gram layer waits for them and the launches before it run meanwhile. Left
+// to fill (fn.late_rows.gated); an empty string, or what failed.
+std::string gate_late_rows(FlashNextModel &fn, cudaStream_t stream) {
+  cudaError_t err = cudaLaunchHostFunc(stream, LateRowsGate::wait, &fn.late_gate);
+  if (err == cudaSuccess) {
+    err = cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), fn.late_rows.chunk_bytes,
+                          cudaMemcpyHostToDevice, stream);
+  }
+  if (err != cudaSuccess) return std::string("gating them: ") + cudaGetErrorString(err);
+  fn.late_rows.gated = true;
+  return {};
 }
 
 // GitHub #881: ignis_moe_shared_expert on the six-bit form: up to its GEMV's rows that GEMV's SwiGLU
@@ -577,9 +600,11 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
       }
       pending = PendingInject{};
       // GitHub #837: a deferred prefill's first chunk takes its rows here, the host gathering them
-      // while the card runs the launches before this layer.
+      // while the card runs the launches before this layer; GitHub #951: a graphed one's wait here
+      // for the host's fill after the graph's launch.
       if (fn.late_rows.source != nullptr) {
-        if (const std::string why = take_late_rows(fn, stream); !why.empty()) return fail(where + " n-gram rows", why.c_str());
+        const std::string why = fn.late_rows.after_launch ? gate_late_rows(fn, stream) : take_late_rows(fn, stream);
+        if (!why.empty()) return fail(where + " n-gram rows", why.c_str());
       }
       // GitHub #820: a round's graph captured with the n-gram gate takes its rows here, after its
       // launch (ngram_gate.h).
@@ -1876,21 +1901,30 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
   Views views = views_of(fn, pool);
   const std::size_t row_bytes = static_cast<std::size_t>(g.ngram_heads) * g.ngram_row_bytes();
   // GitHub #837: a deferred span's rows, which its first chunk asks its source for; the later
-  // chunks stage theirs from here as a staged span's do.
-  std::vector<uint8_t> late_host;
+  // chunks stage theirs from here as a staged span's do. GitHub #951: a span of one chunk (every
+  // span the server sends) fills the load's own block, made once at the widest chunk, so it neither
+  // allocates nor zeroes them first; a wider span takes a block of its own, as before.
+  std::vector<uint8_t> late_wider;
+  uint8_t *late_host = nullptr;
   const uint8_t *span_rows = options->ngram_rows;
   if (source != nullptr) {
     try {
-      late_host.resize(num_tokens * row_bytes);
+      // GitHub #934: at the widest chunk the load runs, its solo width under the loan.
+      const std::size_t widest = std::max(fn.prefill_chunk_tokens, fn.solo_tokens) * row_bytes;
       if (fn.late_rows_pinned == nullptr) {
-        // GitHub #934: at the widest chunk the load runs, its solo width under the loan.
-        const uint32_t widest = std::max(fn.prefill_chunk_tokens, fn.solo_tokens);
-        fn.late_rows_pinned = std::make_unique<ninfer::PinnedHostBuffer>(static_cast<std::size_t>(widest) * row_bytes);
+        fn.late_rows_pinned = std::make_unique<ninfer::PinnedHostBuffer>(widest);
+        fn.late_rows_host = std::make_unique<uint8_t[]>(widest);
+      }
+      if (num_tokens * row_bytes <= widest) {
+        late_host = fn.late_rows_host.get();
+      } else {
+        late_wider.resize(num_tokens * row_bytes);
+        late_host = late_wider.data();
       }
     } catch (const std::exception &e) {
       return refuse(std::string("the deferred rows' blocks: ") + e.what());
     }
-    span_rows = late_host.data();
+    span_rows = late_host;
   }
   std::uint16_t *span_logits = options->out_span_logits;
   const auto vocab = static_cast<std::size_t>(g.vocab);
@@ -2045,28 +2079,38 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       // with no DFlash2 drafter, runs its forward as one graph captured for it (prefill_graph.h).
       // A DFlash2 load taps the last chunk of each span, and each span the server sends is one
       // chunk, so it graphs none and its plan has no line for them (crates/core/src/vram.rs
-      // prefill_graphs_line; the review of #866). Its late rows are taken before the capture, as
-      // the forward would take them: the card runs nothing while a capture is taken, so the host's
-      // gather overlaps nothing there, and the fill runs outside it.
+      // prefill_graphs_line; the review of #866). GitHub #951: its late rows are filled after the
+      // launch, the graph waiting for them at the n-gram layer, so the host's gather overlaps the
+      // launches before it as an eager chunk's does (#837); before, it took them before its
+      // capture, the card idle meanwhile.
       // GitHub #934: the full width is the load's widest, its solo width under the solo read's loan,
       // as on a load without it: a chunk at the loan's narrower width runs eagerly, as it did there.
       const bool graphed = fn.prefill_graphs.on() &&
                            chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens)) &&
                            options->media == nullptr && !multimodal && !shifted && fn.dflash2 == nullptr;
       if (late) {
-        fn.late_rows = FlashNextModel::LateRows{source, late_host.data(), num_tokens * row_bytes, chunk * row_bytes};
-        if (graphed) {
-          if (const std::string why = take_late_rows(fn, stream); !why.empty()) {
-            error = "layer " + std::to_string(g.ngram_layer) + " n-gram rows: " + why;
-            return false;
-          }
-        }
+        fn.late_rows = FlashNextModel::LateRows{source, late_host, num_tokens * row_bytes, chunk * row_bytes};
+        fn.late_rows.after_launch = graphed;
       }
       const auto eager = [&](std::string *why) {
         return forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, why, &media);
       };
       std::string graph_error;
+      // GitHub #951: the ticket the graph's gate waits for, armed before its launch.
+      const uint64_t ticket = graphed && late ? fn.late_gate.arm() : 0;
       const bool ran_graph = graphed && fn.prefill_graphs.run(stream, fn.residency, eager, &graph_error) == 0;
+      if (ran_graph && late) {
+        // The rows while the card runs the launches before the n-gram layer; delivered whatever the
+        // fill did, so the graph runs on and the chunk fails after it.
+        const std::string why = fn.late_rows.gated ? fill_late_rows(fn) : std::string("its graph never asked for them");
+        fn.late_gate.deliver(ticket);
+        if (!why.empty()) {
+          error = "layer " + std::to_string(g.ngram_layer) + " n-gram rows: " + why;
+          return false;
+        }
+      }
+      // A chunk that did not run as a graph takes its rows in line.
+      fn.late_rows.after_launch = fn.late_rows.gated = false;
       const int32_t forwarded = ran_graph ? 0 : eager(&error);
       const bool asked = fn.late_rows.source == nullptr;
       fn.late_rows = FlashNextModel::LateRows{};

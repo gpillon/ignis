@@ -81,6 +81,13 @@ RAM (`auto` on a host with the room for it) a round gathers its
 rows in microseconds, before it starts: the wait on the card
 would only cost there, so the load leaves it out.
 
+A prompt chunk gathers its rows the same way, whatever the table's share in
+RAM: while the card runs the embedding and the first layer, the second layer
+waiting for them on the card, whether the chunk runs as one captured graph or
+kernel by kernel. From 0.12.0 a graphed chunk does too (GitHub #951); before,
+it gathered them before it started, the card idle meanwhile, about 1 µs a
+prompt token with the whole table in RAM.
+
 A disk that stops answering for a while (something else saturating it, a
 drive that stalls) makes the round wait for its rows as long as the disk
 takes, and the answer goes on once they come: the request pauses. A round

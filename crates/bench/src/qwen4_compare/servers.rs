@@ -139,12 +139,28 @@ const PROFILED_ENV: [&str; 16] = [
 /// the profiler's interim file always.
 struct Capture(PathBuf, bool);
 
-impl Drop for Capture {
-    fn drop(&mut self) {
-        let ends: &[&str] = if self.1 { &[".qdstrm"] } else { &[".nsys-rep", ".qdstrm", ".sqlite", "_cuda_gpu_trace.csv"] };
+/// What a capture at `path` leaves.
+const CAPTURE_FILES: [&str; 4] = [".nsys-rep", ".qdstrm", ".sqlite", "_cuda_gpu_trace.csv"];
+
+impl Capture {
+    /// A capture at `path`, the files a kept one of an earlier start there
+    /// left removed first: the profiler's report would not overwrite them.
+    fn at(path: PathBuf, keep: bool) -> Self {
+        let capture = Self(path, keep);
+        capture.remove(&CAPTURE_FILES);
+        capture
+    }
+
+    fn remove(&self, ends: &[&str]) {
         for end in ends {
             let _ = std::fs::remove_file(format!("{}{end}", self.0.display()));
         }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.remove(if self.1 { &[".qdstrm"] } else { &CAPTURE_FILES });
     }
 }
 
@@ -187,7 +203,7 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
         return Err(format!("another GPU process runs ({}): nothing started", others.join(", ")));
     }
     std::fs::write(&launcher.config, "").map_err(|e| format!("{}: {e}", launcher.config.display()))?;
-    let capture = Capture(dir.join("capture"), keep);
+    let capture = Capture::at(dir.join("capture"), keep);
     let mut command = Command::new(nsys);
     command
         .args(["profile", "--trace=cuda", "--cuda-graph-trace=node", "--sample=none", "--cpuctxsw=none", "--cuda-flush-interval=500"])
@@ -258,3 +274,33 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
     Ok(shares)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GitHub #951: a capture starts with none of an earlier start's files
+    /// in its directory (a kept capture of a load the bench started again,
+    /// which the profiler's report would not overwrite), and a kept one
+    /// leaves all but the profiler's interim file.
+    #[test]
+    fn a_capture_clears_an_earlier_starts_files_and_a_kept_one_stays() {
+        let dir = std::env::temp_dir().join(format!("ignis-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture");
+        let file = |end: &str| PathBuf::from(format!("{}{end}", path.display()));
+        let write_all = || CAPTURE_FILES.iter().for_each(|end| std::fs::write(file(end), b"earlier").unwrap());
+        write_all();
+        let capture = Capture::at(path.clone(), true);
+        assert!(CAPTURE_FILES.iter().all(|end| !file(end).exists()), "an earlier start's files are gone");
+        write_all();
+        drop(capture);
+        let kept: Vec<bool> = CAPTURE_FILES.iter().map(|end| file(end).exists()).collect();
+        assert_eq!(kept, [true, false, true, true], "kept: all but the interim .qdstrm");
+        drop(Capture::at(path.clone(), false));
+        write_all();
+        drop(Capture(path.clone(), false));
+        assert!(CAPTURE_FILES.iter().all(|end| !file(end).exists()), "not kept: none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

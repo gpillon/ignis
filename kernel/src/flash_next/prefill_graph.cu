@@ -20,6 +20,25 @@ uint64_t nanos_since(std::chrono::steady_clock::time_point began) {
 
 }  // namespace
 
+uint64_t LateRowsGate::arm() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ++armed_;
+}
+
+void LateRowsGate::deliver(uint64_t ticket) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    delivered_ = std::max(delivered_, ticket);
+  }
+  delivered_cv_.notify_all();
+}
+
+void CUDART_CB LateRowsGate::wait(void *gate) {
+  auto &self = *static_cast<LateRowsGate *>(gate);
+  std::unique_lock<std::mutex> lock(self.mutex_);
+  self.delivered_cv_.wait(lock, [&] { return self.delivered_ >= self.armed_; });
+}
+
 PrefillGraphs::~PrefillGraphs() {
   for (Slot &slot : slots_) {
     if (slot.exec != nullptr) cudaGraphExecDestroy(slot.exec);
@@ -118,11 +137,12 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency,
   } else {
     counted_.updated += 1;
   }
-  cudaGraphDestroy(graph);
-  graph = nullptr;
   slot->last_use = ++uses_;
   const cudaError_t launched = cudaGraphLaunch(slot->exec, stream);
   if (launched != cudaSuccess) return drop(std::string("launching the chunk's graph: ") + cudaGetErrorString(launched));
+  // GitHub #951: the capture destroyed once the card has the exec's launch, so its host time (about
+  // 2 ms of a 16,384-token chunk) is not the card's idle time.
+  cudaGraphDestroy(graph);
   counted_.graphed += 1;
   return 0;
 }
