@@ -1012,10 +1012,137 @@ void hc_row_loop_case() {
 
 }  // namespace
 
+// GitHub #956, round 3: the 16-bit route's persistent form (fp8_linear_persistent_plan). On both cards: its
+// ring (5 stages of 16 KB and their barriers, 83,024 bytes with the alignment's 1,024); one CTA an SM; every
+// share a run of whole pieces the kernel's walk (fp8_linear_persistent_piece) gives, each within a column
+// and at most 8 rows, the shares in order covering every atom once; the time-equal shares' slowest CTA
+// within 4% of their mean on the products a chunk runs, where shares equal in atoms leave the GDN's one
+// launch (its a and b, 32 outputs each, two narrow columns at the walk's end) a CTA 15% or more past it
+// on the RTX 5090; on the RTX 5090 the a|b columns' 1,024 atoms at 2,048 tokens spread over three shares
+// or more, a piece of them at the loader's floor, and the out projection's shares that cross a column's
+// edge fewer atoms
+// than those that do not; and the take rule: every product a 2,048- or 4,096-token chunk runs on this
+// route takes the form (but Flash-Next's GDN one launch on the 36-SM card), a narrow call on a smaller
+// tile keeps its route.
+void fp8_linear_persistent_case() {
+  struct Call {
+    std::vector<uint32_t> rows;
+    uint32_t cols, tokens;
+    bool one_launch, chunk;
+    const char *what;
+  };
+  const Call calls[] = {
+      {{8192, 4096, 32, 32}, 2048, 2048, true, true, "GDN qkv|z|a|b"},
+      {{8192, 4096, 32, 32}, 2048, 4096, true, true, "GDN qkv|z|a|b"},
+      {{8192, 4096, 32, 32}, 2048, 8192, true, true, "GDN qkv|z|a|b"},
+      {{8192, 4096, 32, 32}, 2048, 129, true, false, "GDN qkv|z|a|b"},
+      {{8192, 4096, 32, 32}, 2048, 9, true, false, "GDN qkv|z|a|b"},
+      {{8192, 512, 512}, 2048, 2048, true, true, "QSA q|k|v"},
+      {{8192, 512, 512}, 2048, 4096, true, true, "QSA q|k|v"},
+      {{2048}, 4096, 2048, false, true, "GDN out"},
+      {{2048}, 4096, 4096, false, true, "GDN out"},
+      {{10240, 6144, 48, 48}, 2560, 2048, true, true, "Flash-Next GDN qkv|z|a|b"},
+      {{208, 48, 16, 240}, 2048, 300, true, false, "ragged [208|48|16|240]"},
+  };
+  for (const Card &c : kCards) {
+    for (const Call &call : calls) {
+      const std::string name = std::string(c.name) + " " + call.what + " x " + std::to_string(call.tokens);
+      const uint32_t count = static_cast<uint32_t>(call.rows.size());
+      const lp::Fp8LinearPersistentPlan p = lp::fp8_linear_persistent_plan(c.record, call.tokens, count, call.rows.data(), true);
+      const lp::Fp8LinearPersistentPlan q = lp::fp8_linear_persistent_plan(c.record, call.tokens, count, call.rows.data(), false);
+      expect(p.stages == 5 && p.smem == 83024, name + ": a ring of 5 stages, 83,024 bytes");
+      uint64_t atoms = 0;
+      for (uint32_t r : call.rows) atoms += (call.tokens + 15) / 16 * (r / 8);
+      expect(p.layout.first[count] == atoms, name + ": the call's atoms");
+      expect(p.ctas == std::min<uint64_t>(atoms, static_cast<uint64_t>(c.record.sms)), name + ": one CTA an SM");
+      for (const lp::Fp8LinearPersistentPlan *plan : {&p, &q}) {
+        bool ok = plan->begin[0] == 0 && plan->begin[plan->ctas] == atoms;
+        for (uint32_t i = 0; i < plan->ctas && ok; ++i) {
+          ok = plan->begin[i] < plan->begin[i + 1];
+          for (uint32_t a = plan->begin[i]; ok && a < plan->begin[i + 1];) {
+            const lp::Fp8LinearPersistentPiece pc = lp::fp8_linear_persistent_piece(plan->layout, a, plan->begin[i + 1]);
+            const uint32_t s = pc.seg, groups = pc.col < plan->layout.whole[s] ? 32 : plan->layout.tail[s];
+            ok = pc.next > a && pc.next <= plan->begin[i + 1] && pc.rows >= 1 && pc.rows <= 8 &&
+                 pc.row0 + pc.rows <= plan->layout.row_units && pc.groups == groups && pc.lo < groups && pc.hi >= 1 &&
+                 pc.hi <= groups && (pc.rows > 1 || pc.lo < pc.hi) &&
+                 pc.next - a == (pc.rows - 1) * groups + pc.hi - pc.lo;
+            a = pc.next;
+          }
+        }
+        expect(ok, name + (plan == &p ? ": the time-equal" : ": the atom-equal") + " shares, whole pieces of the walk, cover every atom once");
+      }
+      auto spread = [&](const lp::Fp8LinearPersistentPlan &plan) {
+        uint64_t sum = 0;
+        for (uint32_t i = 0; i < plan.ctas; ++i) sum += lp::fp8_linear_persistent_share_time(plan.layout, plan.begin[i], plan.begin[i + 1]);
+        return static_cast<double>(plan.time) * plan.ctas / static_cast<double>(sum);
+      };
+      if (call.chunk) {
+        // Within 4%: a share's boundary inside a narrow column leaves a short piece on each side, which pays
+        // the loader floor's fixed part the rows' weights spread over 8 rows (3.3% on the GDN one launch).
+        expect(spread(p) <= 1.04, name + ": the time-equal shares' slowest CTA within 4% of their mean (" + std::to_string(spread(p)) + ")");
+        const lp::Fp8SharesPlan r2 = lp::fp8_linear_shares_plan(c.record, 2, p.layout.first[count] / p.layout.row_units * 8,
+                                                                call.cols, call.tokens, false);
+        // On the 36-SM card round 2's form fills the card in Flash-Next's GDN one launch (28.7 waves of its
+        // passes, its share wave small), where the two forms' stages are equal (the bridge), so the a and b
+        // columns' floor tips the near-tie (1.3% by the models) to round 2's form.
+        const bool want = !(&c == &kCards[1] && count == 4 && call.rows[0] == 10240);
+        expect(lp::fp8_linear_persistent_takes(p, r2, call.cols, call.one_launch) == want,
+               name + (want ? ": the chunk's product takes the form" : ": the chunk's product keeps round 2's form"));
+      }
+      if (&c == &kCards[0] && call.chunk && count == 4 && call.rows[2] == 32) {
+        expect(spread(q) >= 1.15, name + ": shares equal in atoms leave a CTA 15% past the mean (" + std::to_string(spread(q)) + ")");
+      }
+    }
+  }
+  // The RTX 5090 at 2,048 tokens: the a|b columns' 1,024 atoms (2 x 128 rows x 4 groups, at the walk's end)
+  // spread over at least three shares, each piece of them at the loader's floor (600 + 275 x 8 clocks a
+  // stage of 8 rows, against 922 by its MMAs).
+  {
+    const uint32_t rows[4] = {8192, 4096, 32, 32};
+    const lp::Fp8LinearPersistentPlan p = lp::fp8_linear_persistent_plan(kRtx5090, 2048, 4, rows, true);
+    const uint32_t ab = p.layout.first[2];
+    uint32_t holders = 0;
+    for (uint32_t i = 0; i < p.ctas; ++i) holders += p.begin[i + 1] > ab ? 1u : 0u;
+    expect(holders >= 3, "RTX 5090 GDN qkv|z|a|b x 2048: the a|b columns spread over " + std::to_string(holders) + " shares");
+    const lp::Fp8LinearPersistentPiece narrow = lp::fp8_linear_persistent_piece(p.layout, ab, ab + 8 * 4);
+    expect(narrow.groups == 4 && narrow.rows == 8 && lp::fp8_linear_persistent_stage_clocks(narrow) == 2800,
+           "RTX 5090 GDN qkv|z|a|b x 2048: a piece of the a column, 8 rows of 4 groups, at the floor's 2,800 clocks a stage");
+  }
+  // The out projection at 2,048 tokens on the RTX 5090: 8 columns of 128 rows; a share crossing a column's
+  // edge holds fewer atoms than the median share.
+  {
+    const uint32_t rows[1] = {2048};
+    const lp::Fp8LinearPersistentPlan p = lp::fp8_linear_persistent_plan(kRtx5090, 2048, 1, rows, true);
+    std::vector<uint32_t> sizes;
+    for (uint32_t i = 0; i < p.ctas; ++i) sizes.push_back(p.begin[i + 1] - p.begin[i]);
+    std::vector<uint32_t> sorted = sizes;
+    std::sort(sorted.begin(), sorted.end());
+    const uint32_t median = sorted[sorted.size() / 2], column = 128 * 32;
+    bool ok = true;
+    int crossing = 0;
+    for (uint32_t i = 0; i < p.ctas; ++i) {
+      if (p.begin[i] / column != (p.begin[i + 1] - 1) / column) {
+        ++crossing;
+        ok = ok && sizes[i] < median;
+      }
+    }
+    expect(crossing >= 1 && ok, "RTX 5090 GDN out x 2048: the shares crossing a column's edge hold fewer atoms (" +
+                                    std::to_string(crossing) + " of them)");
+  }
+  // A narrow call on a smaller tile (the GDN qkv alone at 9 tokens) keeps its route.
+  for (const Card &c : kCards) {
+    const uint32_t rows[1] = {8192};
+    const lp::Fp8LinearPersistentPlan p = lp::fp8_linear_persistent_plan(c.record, 9, 1, rows, true);
+    const lp::Fp8SharesPlan r2 = lp::fp8_linear_shares_plan(c.record, 2, 8192, 2048, 9, false);
+    expect(!lp::fp8_linear_persistent_takes(p, r2, 2048, false), std::string(c.name) + " GDN qkv x 9: keeps the smaller tile");
+  }
+}
+
 int main() {
   indexer_case();
   fp8_linear_case();
   fp8_linear_shares_case();
+  fp8_linear_persistent_case();
   fp8_gemm_case();
   fp8_gemm_long_case();
   fp8_gemm_persistent_case();

@@ -46,6 +46,8 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <stdexcept>
+#include <string>
 
 namespace ignis_moe {
 namespace {
@@ -690,6 +692,31 @@ Fp8Shares shares_of(Fp8Weight w0, Fp8Weight w1, uint32_t rows, void *y, bool swi
   return s;
 }
 
+// GitHub #956, round 3: a BF16-out call of `s`'s segments (the products of one x side by side where
+// `one_launch`) on the persistent form, where the switch lets it and its plan's time is no more than round
+// 2's (`r2`, the equal-share form's plan of the same call): 1 launched, 0 not taken, -1 with the error
+// recorded as `op`'s.
+int32_t persistent_route(const char *op, int device, const __nv_bfloat16 *x, uint32_t tokens, uint32_t cols,
+                         const Fp8Shares &s, const Fp8SharesPlan &r2, bool one_launch, cudaStream_t stream) {
+  Fp8PersistentSwitch on = Fp8PersistentSwitch::kOn;
+  try {
+    on = fp8_persistent_switch();
+  } catch (const std::invalid_argument &e) {
+    return fail(std::string(op) + ": " + e.what());
+  }
+  if (on == Fp8PersistentSwitch::kOff) return 0;
+  uint32_t rows[kShareSegments] = {};
+  for (int i = 0; i < s.count; ++i) rows[i] = static_cast<uint32_t>(s.first[i + 1] - s.first[i]);
+  const Fp8LinearPersistentPlan plan = fp8_persistent_plan(device, tokens, static_cast<uint32_t>(s.count), rows, true);
+  if (!ignis::launch_plan::fp8_linear_persistent_takes(plan, r2, cols, one_launch)) return 0;
+  const char *why = on == Fp8PersistentSwitch::kAtoms
+                        ? fp8_persistent_launch(fp8_persistent_plan(device, tokens, static_cast<uint32_t>(s.count), rows, false),
+                                                x, static_cast<int>(tokens), static_cast<int>(cols), s, stream)
+                        : fp8_persistent_launch(plan, x, static_cast<int>(tokens), static_cast<int>(cols), s, stream);
+  if (why != nullptr) return fail(std::string(op) + ": " + why);
+  return check_launch(op) == 0 ? 1 : -1;
+}
+
 // `one_row`: the GEMV route's one-row form at every width (ignis_fp8_linear_swiglu_one_row's).
 // `portable`: past the GEMV route, this file's MMA kernel whatever the device holds
 // (ignis_fp8_linear_portable's).
@@ -722,7 +749,13 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
                              (MODE == 0 || shares_plan_for(device, 2ull * rows, cols, tokens, true).takes)) {
     const Fp8YMode mode = y_f32 == static_cast<uint32_t>(kGemvAdd) ? kYAdd : y_f32 != 0 ? kYF32 : kYBf16;
     const uint64_t b_rows = MODE == 0 ? rows : 2ull * rows;
-    if (const Fp8SharesPlan plan = shares_plan_for(device, b_rows, cols, tokens, MODE != 0); plan.takes) {
+    const Fp8SharesPlan plan = shares_plan_for(device, b_rows, cols, tokens, MODE != 0);
+    if (MODE == 0 && mode == kYBf16) {
+      // GitHub #956, round 3: the persistent form where its plan takes the call.
+      const int32_t taken = persistent_route(op, device, xb, tokens, cols, shares_of(w0, w1, rows, y, false), plan, false, s);
+      if (taken != 0) return taken > 0 ? 0 : -1;
+    }
+    if (plan.takes) {
       // GitHub #956: the equal-share form where its plan takes the call (launch_plan.h's
       // fp8_linear_shares_plan), the same bits, every SM at work until its end.
       fp8_shares_launch(plan, MODE == 0 ? static_cast<int>(mode) : kFp8Swiglu, xb, static_cast<int>(tokens),
@@ -1085,14 +1118,6 @@ extern "C" int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, 
   int device = 0;
   const bool here = cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device);
   const Fp8SharesPlan plan = here ? shares_plan_for(device, total, cols, tokens) : Fp8SharesPlan{};
-  if (plan.ctas <= 0) {
-    // No image of the form (or a call past its offsets): each segment on ignis_fp8_linear's route.
-    for (uint32_t i = 0; i < count; ++i) {
-      const Fp8Weight w = fp8_weight(segments[i].weight, segments[i].rows, cols);
-      if (launch<0>(op, w, w, segments[i].rows, cols, x, tokens, segments[i].y, 0, st) != 0) return -1;
-    }
-    return 0;
-  }
   Fp8Shares s{};
   for (uint32_t i = 0; i < count; ++i) {
     const Fp8Weight w = fp8_weight(segments[i].weight, segments[i].rows, cols);
@@ -1102,7 +1127,63 @@ extern "C" int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, 
     s.first[i + 1] = s.first[i] + static_cast<int>(segments[i].rows);
   }
   s.count = static_cast<int>(count);
+  if (here) {
+    // GitHub #956, round 3: the persistent form where its plan takes the call.
+    const int32_t taken = persistent_route(op, device, static_cast<const __nv_bfloat16 *>(x), tokens, cols, s, plan, true, st);
+    if (taken != 0) return taken > 0 ? 0 : -1;
+  }
+  if (plan.ctas <= 0) {
+    // No image of the form (or a call past its offsets): each segment on ignis_fp8_linear's route.
+    for (uint32_t i = 0; i < count; ++i) {
+      const Fp8Weight w = fp8_weight(segments[i].weight, segments[i].rows, cols);
+      if (launch<0>(op, w, w, segments[i].rows, cols, x, tokens, segments[i].y, 0, st) != 0) return -1;
+    }
+    return 0;
+  }
   fp8_shares_launch(plan, kYBf16, static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols), s,
                     st);
+  return check_launch(op);
+}
+
+extern "C" int32_t ignis_fp8_linear_persistent(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
+                                               const void *x, uint32_t tokens, void *stream) {
+  const char *op = "ignis_fp8_linear_persistent";
+  if (segments == nullptr || x == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (count == 0 || count > IGNIS_FP8_MAX_SEGMENTS) {
+    return fail(std::string(op) + ": 1.." + std::to_string(IGNIS_FP8_MAX_SEGMENTS) + " segments");
+  }
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+    return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+  }
+  if (reinterpret_cast<uintptr_t>(x) & 15) return fail(std::string(op) + ": x must be 16-byte aligned");
+  Fp8Shares s{};
+  uint32_t rows[IGNIS_FP8_MAX_SEGMENTS] = {};
+  for (uint32_t i = 0; i < count; ++i) {
+    const ignis_fp8_segment &seg = segments[i];
+    if (seg.weight == nullptr || seg.y == nullptr) return fail(std::string(op) + ": NULL pointer");
+    if (validate(op, seg.rows, cols, tokens, seg.y) != 0) return -1;
+    if (reinterpret_cast<uintptr_t>(seg.weight) & 15) return fail(std::string(op) + ": every weight must be 16-byte aligned");
+    const Fp8Weight w = fp8_weight(seg.weight, seg.rows, cols);
+    s.codes[i] = w.codes;
+    s.scales[i] = w.scales;
+    s.y[i] = seg.y;
+    s.first[i + 1] = s.first[i] + static_cast<int>(seg.rows);
+    rows[i] = seg.rows;
+  }
+  s.count = static_cast<int>(count);
+  const int device = tiled_device(op);
+  if (device < 0) return -1;
+  bool atoms = false;
+  try {
+    atoms = fp8_persistent_switch() == Fp8PersistentSwitch::kAtoms;
+  } catch (const std::invalid_argument &e) {
+    return fail(std::string(op) + ": " + e.what());
+  }
+  const Fp8LinearPersistentPlan plan = fp8_persistent_plan(device, tokens, count, rows, !atoms);
+  if (plan.ctas == 0) return fail(std::string(op) + ": the device holds no room for the form, or the call is past its 32-bit atoms");
+  if (const char *why = fp8_persistent_launch(plan, static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens),
+                                              static_cast<int>(cols), s, static_cast<cudaStream_t>(stream))) {
+    return fail(std::string(op) + ": " + why);
+  }
   return check_launch(op);
 }

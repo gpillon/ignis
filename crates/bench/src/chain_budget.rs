@@ -1301,6 +1301,8 @@ mod tests {
                     "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)1, (bool)0>(ignis_image::<unnamed>::GemmPersistentArgs, ignis_image::<unnamed>::PersistentMaps)",
                     // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
                     "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
+                    // GitHub #956, round 3: its persistent form, one CTA an SM on TMA stages.
+                    "ignis_moe::<unnamed>::fp8_mma_persistent_kernel(ignis_moe::<unnamed>::Fp8PersistentArgs, ignis_moe::<unnamed>::Fp8PersistentMaps)",
                 ],
             ),
             (

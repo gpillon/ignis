@@ -39,7 +39,9 @@
 //            9..6000 tokens; ignis_fp8_linear_segments (the products of one x in one launch: the
 //            GDN's qkv|z|a|b, the attention's q|k|v, a ragged set whose segments end inside a
 //            column tile) against the portable form on each weight, byte for byte, one launch where
-//            the card holds the form; its refusals.
+//            the card holds the form; its refusals. GitHub #956, round 3: the persistent form
+//            (ignis_fp8_linear_persistent) on every BF16 call and every set of segments above, byte for
+//            byte, one launch; refused on a card with no image of it.
 //   routes   (GitHub #862) IGNIS_SM120A_ROUTES at a prepare: `0` keeps every call on the portable
 //            form, as on a card with no image of the tiled form; `1` gives the card its own; any
 //            other value refuses the prepare, naming the variable.
@@ -418,8 +420,24 @@ void tiled_arm(int rows, int cols, int tokens, uint32_t y_mode, const std::strin
     check(shares == 0, name + ": the equal-share form runs (" + (shares == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
     check(download<uint8_t>(dy.p, bytes) == reference, name + ": the equal-share form's bytes are the portable form's");
   }
+  // GitHub #956, round 3: the persistent form (BF16 out), one launch.
+  if (y_mode == IGNIS_FP8_Y_BF16) {
+    fresh(dy);
+    const ignis_fp8_segment seg{dw.p, static_cast<uint32_t>(rows), dy.p};
+    const uint64_t at = ignis_fp8_linear_tiled_launches();
+    const int32_t rc = ignis_fp8_linear_persistent(&seg, 1, cols, dx.p, tokens, nullptr);
+    MOE_CUDA(cudaDeviceSynchronize());
+    if (!here) {
+      check(rc != 0, name + ": the persistent form refused where the device holds no tiled image");
+    } else {
+      check(rc == 0 && ignis_fp8_linear_tiled_launches() - at == 1U,
+            name + ": the persistent form runs, one launch (" + (rc == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
+      check(download<uint8_t>(dy.p, bytes) == reference, name + ": the persistent form's bytes are the portable form's");
+    }
+  }
   std::printf("  %s: %s\n", name.c_str(),
-              here ? "the call, every tile and the equal shares against the portable form, byte for byte" : "portable form kept");
+              here ? "the call, every tile, the equal shares and the persistent form against the portable form, byte for byte"
+                   : "portable form kept");
 }
 
 // GitHub #956: ignis_fp8_linear_swiglu over the shared expert's gate and up at `tokens`, and
@@ -498,7 +516,22 @@ void segments_arm(const std::vector<int> &rows, int cols, int tokens, const std:
     check(download<uint8_t>(dy[i].p, dy[i].bytes) == download<uint8_t>(dref[i].p, dref[i].bytes),
           name + ": segment " + std::to_string(i) + "'s bytes are the portable form's");
   }
-  std::printf("  %s: every segment against the portable form, byte for byte (%s)\n", name.c_str(),
+  // GitHub #956, round 3: the persistent form on the same segments, one launch.
+  for (int i = 0; i < count; ++i) MOE_CUDA(cudaMemset(dy[i].p, 0xFF, dy[i].bytes));
+  const uint64_t at = ignis_fp8_linear_tiled_launches();
+  const int32_t rc = ignis_fp8_linear_persistent(segments.data(), count, cols, dx.p, tokens, nullptr);
+  MOE_CUDA(cudaDeviceSynchronize());
+  if (!here) {
+    check(rc != 0, name + ": the persistent form refused where the device holds no tiled image");
+  } else {
+    check(rc == 0 && ignis_fp8_linear_tiled_launches() - at == 1U,
+          name + ": the persistent form runs, one launch (" + (rc == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
+    for (int i = 0; i < count; ++i) {
+      check(download<uint8_t>(dy[i].p, dy[i].bytes) == download<uint8_t>(dref[i].p, dref[i].bytes),
+            name + ": segment " + std::to_string(i) + "'s bytes on the persistent form are the portable form's");
+    }
+  }
+  std::printf("  %s: every segment, and on the persistent form, against the portable form, byte for byte (%s)\n", name.c_str(),
               here ? "one launch" : "a launch each");
 }
 
