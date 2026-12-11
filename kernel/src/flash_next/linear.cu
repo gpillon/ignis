@@ -31,6 +31,10 @@
 // (ignis_dense_rowscale_gemm), the activations in the same scratch bytes; GitHub #942's lever: the
 // two as ignis_dense_rowscale_linear, its last wave split over every SM through the split's
 // workspace in the scratch too (ignis_dense_rowscale_split_bytes), the same bits.
+//
+// GitHub #956: a prompt chunk's FP8 row-scale matrices of one x on the 16-bit route
+// (prompt_groupable) run as one launch of the tensor cores' equal-share form (fn_linear_segments,
+// ignis_fp8_linear_segments), each output the bits its own call writes.
 
 #include "flash_next_internal.h"
 
@@ -374,6 +378,15 @@ int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int
            ? ignis_fp8_linear_grouped_paired(segments, count, columns, x, tokens, 0, stream)
            : ignis_fp8_linear_grouped(segments, count, columns, x, tokens, 0, stream)) != 0) {
     fn_set_error(ignis_fp8_linear_last_error());
+    return -1;
+  }
+  return 0;
+}
+
+int32_t fn_linear_segments(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
+                           cudaStream_t stream) {
+  if (ignis_fp8_linear_segments(segments, count, static_cast<uint32_t>(cols), x, static_cast<uint32_t>(rows), stream) != 0) {
+    fn_set_error(std::string("fn_linear_segments: ") + ignis_fp8_linear_last_error());
     return -1;
   }
   return 0;

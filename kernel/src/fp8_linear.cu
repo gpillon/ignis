@@ -888,6 +888,7 @@ extern "C" int32_t ignis_fp8_linear_swiglu_one_row(const void *gate, const void 
 static_assert(IGNIS_FP8_Y_BF16 == kYBf16 && IGNIS_FP8_Y_F32 == kYF32 && IGNIS_FP8_Y_ADD == kYAdd,
               "the header's output forms are the tiled route's");
 static_assert(IGNIS_FP8_TILES == kTileCount, "the header counts the tiled route's tiles");
+static_assert(IGNIS_FP8_MAX_SEGMENTS == kShareSegments, "the equal-share form takes the grouped calls' segments");
 
 namespace {
 
@@ -943,3 +944,109 @@ extern "C" int32_t ignis_fp8_linear_tiled_here(void) {
 }
 
 extern "C" uint64_t ignis_fp8_linear_tiled_launches(void) { return fp8_tiled_launches(); }
+
+// ---- GitHub #956: the equal-share form ------------------------------------------------------------
+
+namespace {
+
+// Whether the equal-share form takes a call: its 32-bit offsets into x and its unit count.
+bool shares_fit(uint64_t rows, uint64_t cols, uint64_t tokens) {
+  return tokens * cols <= 0x7FFFFFFFull && (rows + 127) / 128 * ((tokens + 15) / 16) <= 0x7FFFFFFFull;
+}
+
+// Where the current device holds the tiled route's image: its id, else -1 with the error recorded
+// as `op`'s.
+int tiled_device(const char *op) {
+  if (require_fp8_prepared(op) != 0) return -1;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || !fp8_tiled_here(device)) {
+    fail(std::string(op) + ": this device holds no image of the tiled route (the sm_120a set)");
+    return -1;
+  }
+  return device;
+}
+
+}  // namespace
+
+extern "C" int32_t ignis_fp8_linear_shares(const void *weight, uint32_t rows, uint32_t cols, const void *x,
+                                           uint32_t tokens, void *y, uint32_t y_mode, void *stream) {
+  const char *op = "ignis_fp8_linear_shares";
+  return checked(op, weight, rows, cols, x, tokens, y, y_mode, [&](Fp8Weight w) {
+    if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+      return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+    }
+    if (!shares_fit(rows, cols, tokens)) return fail(std::string(op) + ": past 2^31 - 1 elements of x");
+    const int device = tiled_device(op);
+    if (device < 0) return -1;
+    Fp8Shares s{};
+    s.codes[0] = w.codes;
+    s.scales[0] = w.scales;
+    s.y[0] = y;
+    s.first[1] = static_cast<int>(rows);
+    s.count = 1;
+    fp8_shares_launch(fp8_shares_plan(fp8_device_sms(device), 0 /* L2: the record */, rows, cols, tokens, false), static_cast<int>(y_mode),
+                      static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols), s,
+                      static_cast<cudaStream_t>(stream));
+    return check_launch(op);
+  });
+}
+
+extern "C" int32_t ignis_fp8_linear_swiglu_portable(const void *gate, const void *up, uint32_t rows, uint32_t cols,
+                                                    const void *x, uint32_t tokens, void *h, void *stream) {
+  const char *op = "ignis_fp8_linear_swiglu_portable";
+  if (gate == nullptr || up == nullptr || x == nullptr || h == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (validate(op, rows, cols, tokens, h) != 0) return -1;
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+    return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+  }
+  if ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(x)) & 15) {
+    return fail(std::string(op) + ": weights and x must be 16-byte aligned");
+  }
+  return launch<1>(op, fp8_weight(gate, rows, cols), fp8_weight(up, rows, cols), rows, cols, x, tokens, h, 0,
+                   static_cast<cudaStream_t>(stream), false, true);
+}
+
+extern "C" int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
+                                             const void *x, uint32_t tokens, void *stream) {
+  const char *op = "ignis_fp8_linear_segments";
+  if (segments == nullptr || x == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (count == 0 || count > IGNIS_FP8_MAX_SEGMENTS) {
+    return fail(std::string(op) + ": 1.." + std::to_string(IGNIS_FP8_MAX_SEGMENTS) + " segments");
+  }
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+    return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+  }
+  if (reinterpret_cast<uintptr_t>(x) & 15) return fail(std::string(op) + ": x must be 16-byte aligned");
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const ignis_fp8_segment &seg = segments[i];
+    if (seg.weight == nullptr || seg.y == nullptr) return fail(std::string(op) + ": NULL pointer");
+    if (validate(op, seg.rows, cols, tokens, seg.y) != 0) return -1;
+    if (reinterpret_cast<uintptr_t>(seg.weight) & 15) return fail(std::string(op) + ": every weight must be 16-byte aligned");
+    total += seg.rows;
+  }
+  if (total > 0x7FFFFFFFu) return fail(std::string(op) + ": more than 2^31 - 1 rows");
+  if (require_fp8_prepared(op) != 0) return -1;
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || !fp8_tiled_here(device) || !shares_fit(total, cols, tokens)) {
+    // No image of the form (or a call past its offsets): each segment on ignis_fp8_linear's route.
+    for (uint32_t i = 0; i < count; ++i) {
+      const Fp8Weight w = fp8_weight(segments[i].weight, segments[i].rows, cols);
+      if (launch<0>(op, w, w, segments[i].rows, cols, x, tokens, segments[i].y, 0, st) != 0) return -1;
+    }
+    return 0;
+  }
+  Fp8Shares s{};
+  for (uint32_t i = 0; i < count; ++i) {
+    const Fp8Weight w = fp8_weight(segments[i].weight, segments[i].rows, cols);
+    s.codes[i] = w.codes;
+    s.scales[i] = w.scales;
+    s.y[i] = segments[i].y;
+    s.first[i + 1] = s.first[i] + static_cast<int>(segments[i].rows);
+  }
+  s.count = static_cast<int>(count);
+  fp8_shares_launch(fp8_shares_plan(fp8_device_sms(device), 0 /* L2: the record */, static_cast<uint32_t>(total), cols, tokens, false), kYBf16,
+                    static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols), s, st);
+  return check_launch(op);
+}

@@ -353,6 +353,14 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
       if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream, launch, w.q_proj.format) != 0) {
         return fail(std::string("the grouped projections: ") + fn_last_error());
       }
+    } else if (fusion && prompt_groupable({&w.q_proj, &w.k_proj, &w.v_proj}, rows, launch, batch.fp8_activations)) {
+      // GitHub #956: a prompt chunk's three on the 16-bit route in one tensor-core launch.
+      const ignis_fp8_segment segments[3] = {{w.q_proj.data, static_cast<uint32_t>(q_width), qg},
+                                             {w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
+                                             {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
+      if (fn_linear_segments(segments, 3, g.hidden, x, rows, stream) != 0) {
+        return fail(std::string("the prompt's projections: ") + fn_last_error());
+      }
     } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
                fn_linear(w.k_proj, x, rows, k, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
                fn_linear(w.v_proj, x, rows, v, false, scratch, stream, launch, batch.fp8_activations) != 0) {

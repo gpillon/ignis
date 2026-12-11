@@ -13,7 +13,8 @@
 // [channels][4] (conv1d.weight), random per tap, so a tap-major read cannot pass. Then
 // fn_gdn_layer itself on a seq pool: its layer and slot, and its refusals. And (GitHub #306) the
 // fused route -- one grouped projection launch, the gating inside the convolution's -- against
-// the five launches, bit for bit, at decode and prefill shapes; and (GitHub #819) the decode chain
+// the five launches, bit for bit, at decode and prefill shapes (GitHub #956: past 8 rows the four
+// in one tensor-core launch); and (GitHub #819) the decode chain
 // (gdn_decode.h), which gdn::run takes for every decode call it admits, against gdn::run's own
 // route (gdn::run_route), bit for bit, eager and from a captured graph, at 1 to 5 and 8 lanes, with
 // its old switches set to `0` from the start, which no longer turn it off. The decode rounds above
@@ -612,7 +613,9 @@ int main() {
   // gating inside the convolution's launch, against the five launches, bit for bit -- the output
   // and every slot's conv taps and recurrent state, each run from the same state over a poisoned
   // arena -- for 1, 3 and 5 decode lanes and one-lane prefills of 6 tokens (grouped) and 70 (past
-  // the GEMV's 8 rows: only the gating moves). Fused, a call captures 4 fewer kernels (1 past 8 rows).
+  // the GEMV's 8 rows: the four in one tensor-core launch where the card holds the tiled route,
+  // GitHub #956, else only the gating moves). Fused, a call captures 4 fewer kernels (1 past 8 rows
+  // on a card without the tiled route).
   // gdn::run's own routes (gdn::run_route), never the decode chain the arm after this one checks.
   {
     const std::size_t conv_bytes = dev.conv.bytes, rec_bytes = dev.recurrent.bytes;
@@ -664,7 +667,8 @@ int main() {
             name + ": the conv taps are the five-launch route's, bit for bit");
       check(rec_after[1] == rec_after[0] && rec_after[0] != rec0,
             name + ": the recurrent state is the five-launch route's, bit for bit");
-      const int fewer = rows <= 8 ? 4 : 1;
+      // GitHub #956: past 8 rows the four in one launch where the card holds the tiled route.
+      const int fewer = rows <= 8 || ignis_fp8_linear_tiled_here() != 0 ? 4 : 1;
       check(kernels[0] - kernels[1] == fewer, name + ": " + std::to_string(fewer) + " fewer kernels fused (got " +
                                                   std::to_string(kernels[0]) + " and " + std::to_string(kernels[1]) +
                                                   ")");

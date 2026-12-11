@@ -7,8 +7,12 @@
 // at most 1,024 rows at a time, as the mix's prefill route does. Replays 0 runs each kind's call
 // once, for a profiler. The route: `served`, the entry points as the program calls them (the tiled
 // tensor-core form wherever the card holds it); `portable`, the portable form at every call
-// (ignis_fp8_linear_portable); `tile0`..`tile2`, the tiled form at that tile (ignis_fp8_linear_tiled);
-// the SwiGLU as served in each. `w8a8` measures instead what the 27B's FP8 exception matrices run in
+// (ignis_fp8_linear_portable, the SwiGLU's ignis_fp8_linear_swiglu_portable); `tile0`..`tile2`, the
+// tiled form at that tile (ignis_fp8_linear_tiled); `shares` (GitHub #956), the tiled route's
+// equal-share form at every call (ignis_fp8_linear_shares); the SwiGLU as served in the last two.
+// GitHub #956: under `served` and `shares` the products of one x the program runs in one launch,
+// the GDN's qkv|z|a|b and the attention's q|k|v (ignis_fp8_linear_segments), print a line each
+// beside their kinds' own; the total counts them once, by the program's launches under `served`. `w8a8` measures instead what the 27B's FP8 exception matrices run in
 // prefill (kernel/src/fp8_exception.h): each call's activations quantized per token to E4M3, then the
 // W8A8 GEMM on the block-scaled FP8 tensor cores (ignis_image_gemm.h), the SwiGLU's gate and up as
 // two segments of one launch with no SwiGLU: a measurement of the card's FP8 rate at these shapes.
@@ -24,7 +28,7 @@
 // before and after; `int8-split` the split wherever the stages alone favour it (its fixed cost
 // taken as nothing), what calibrates that cost.
 //   ignis_kernel_fp8_prefill_bench [qwen4-35b-a3b|flash-next] [tokens a chunk] [replays]
-//                                  [served|portable|tile0|tile1|tile2|w8a8|int8|int8-whole|int8-split]
+//                                  [served|portable|tile0|tile1|tile2|shares|w8a8|int8|int8-whole|int8-split]
 
 #include "dense_prefill_internal.cuh"
 #include "fp8_test_common.h"
@@ -187,17 +191,21 @@ void make_int8(Weights &w, const Weights *up) {
 double g_total_us = 0, g_total_flop = 0;
 bool g_timed = true;  // false: the profiler's run, nothing timed
 
-// One kind: `us` for its `calls` products of a [rows x cols] matrix by the chunk's `tokens`.
-void report(const char *name, int rows, int cols, int calls, int tokens, double us) {
+// One kind: `us` for its `calls` products of a [rows x cols] matrix by the chunk's `tokens`; in the
+// total unless `counted` is false (GitHub #956: a kind the route runs inside a one-launch line, or
+// that line where the route runs the kinds), which the line marks with a `~`.
+void report(const char *name, int rows, int cols, int calls, int tokens, double us, bool counted = true) {
   if (!g_timed) {
     std::printf("  %-26s launched once, not timed\n", name);
     return;
   }
   const double flop = 2.0 * rows * static_cast<double>(cols) * tokens * calls;
-  g_total_us += us;
-  g_total_flop += flop;
-  std::printf("  %-26s [%5d x %5d] x %3d  %9.1f us  %7.2f TFLOP  %6.1f TFLOPS  %4.0f%% of BF16 peak\n", name, rows, cols,
-              calls, us, flop / 1e12, flop / us / 1e6, flop / us * 1e6 / kBf16Peak * 100);
+  if (counted) {
+    g_total_us += us;
+    g_total_flop += flop;
+  }
+  std::printf("%c %-26s [%5d x %5d] x %3d  %9.1f us  %7.2f TFLOP  %6.1f TFLOPS  %4.0f%% of BF16 peak\n", counted ? ' ' : '~',
+              name, rows, cols, calls, us, flop / 1e12, flop / us / 1e6, flop / us * 1e6 / kBf16Peak * 100);
 }
 
 }  // namespace
@@ -207,7 +215,7 @@ int main(int argc, char **argv) {
   const int tokens = argc > 2 ? std::atoi(argv[2]) : 2048;
   const int replays = argc > 3 ? std::atoi(argv[3]) : 10;
   const std::string route = argc > 4 ? argv[4] : "served";
-  const bool w8a8 = route == "w8a8", portable = route == "portable", whole = route == "int8-whole",
+  const bool w8a8 = route == "w8a8", portable = route == "portable", shares = route == "shares", whole = route == "int8-whole",
              forced = route == "int8-split", int8 = route == "int8" || whole || forced;
   const int tile = route.size() == 5 && route.rfind("tile", 0) == 0 ? route[4] - '0' : -1;
   const Model *m = nullptr;
@@ -215,10 +223,10 @@ int main(int argc, char **argv) {
     if (want == c.name) m = &c;
   }
   if (m == nullptr || tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 ||
-      (route != "served" && !w8a8 && !portable && !int8 && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
+      (route != "served" && !w8a8 && !portable && !shares && !int8 && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
     std::fprintf(stderr,
                  "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] "
-                 "[served|portable|tile0|tile1|tile2|w8a8|int8|int8-whole|int8-split]\n",
+                 "[served|portable|tile0|tile1|tile2|shares|w8a8|int8|int8-whole|int8-split]\n",
                  argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
   }
@@ -285,6 +293,10 @@ int main(int argc, char **argv) {
       check(ignis_fp8_linear_tiled(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, tile, stream), name);
       return;
     }
+    if (shares) {
+      check(ignis_fp8_linear_shares(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, stream), name);
+      return;
+    }
     if (!w8a8) {
       check(ignis_fp8_linear(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, stream), name);
       return;
@@ -294,22 +306,43 @@ int main(int argc, char **argv) {
     check_image(ignis_image_gemm_w8a8(w.layer[l].p, w.rows, w.cols, codes.p, sc, n, y.p, y_f32, stream), name);
   };
   // One kind's calls of y = W x at the chunk's width, a layer's weight each.
-  auto linear = [&](const char *name, const Weights &w, int y_f32) {
+  auto linear = [&](const char *name, const Weights &w, int y_f32, bool counted = true) {
     if (int8 && w.int8.empty()) {
       std::printf("  %-26s [%5d x %5d] no INT8 copy (outputs not a multiple of 128)\n", name, w.rows, w.cols);
       return;
     }
     report(name, w.rows, w.cols, w.count, tokens,
-           graph_us(w.count, replays, stream, [&](int l) { product(w, l, tokens, y_f32, name); }));
+           graph_us(w.count, replays, stream, [&](int l) { product(w, l, tokens, y_f32, name); }), counted);
   };
-  linear("GDN in-proj qkv", qkv, 0);
-  linear("GDN in-proj z", z, 0);
-  linear("GDN in-proj a", ga, 0);
-  linear("GDN in-proj b", gb, 0);
+  // GitHub #956: the products of one x in one launch (ignis_fp8_linear_segments) under `served` and
+  // `shares`, the total counting the one launch under `served` and the kinds under `shares`.
+  const bool one_launch = route == "served" || shares;
+  auto segments = [&](const char *name, std::initializer_list<const Weights *> ws) {
+    if (!one_launch) return;
+    int rows = 0;
+    for (const Weights *w : ws) rows += w->rows;
+    report(name, rows, H, (*ws.begin())->count, tokens, graph_us((*ws.begin())->count, replays, stream, [&](int l) {
+             ignis_fp8_segment s[IGNIS_FP8_MAX_SEGMENTS];
+             uint32_t n = 0;
+             size_t at = 0;
+             for (const Weights *w : ws) {
+               s[n++] = {w->layer[l].p, static_cast<uint32_t>(w->rows), static_cast<char *>(y.p) + at};
+               at += static_cast<size_t>(tokens) * w->rows * 2;
+             }
+             check(ignis_fp8_linear_segments(s, n, H, x.p, tokens, stream), name);
+           }), route == "served");
+  };
+  const bool kinds = route != "served";
+  segments("GDN qkv|z|a|b (one launch)", {&qkv, &z, &ga, &gb});
+  linear("GDN in-proj qkv", qkv, 0, kinds);
+  linear("GDN in-proj z", z, 0, kinds);
+  linear("GDN in-proj a", ga, 0, kinds);
+  linear("GDN in-proj b", gb, 0, kinds);
   linear("GDN out-proj", gout, 0);
-  linear("QSA q", q, 0);
-  linear("QSA k", k, 0);
-  linear("QSA v", v, 0);
+  segments("QSA q|k|v (one launch)", {&q, &k, &v});
+  linear("QSA q", q, 0, kinds);
+  linear("QSA k", k, 0, kinds);
+  linear("QSA v", v, 0, kinds);
   linear("QSA o-proj", o, 0);
   linear("indexer qk", ix, 0);
   // Gate and up in one launch: twice the rows' FLOP.
@@ -318,6 +351,11 @@ int main(int argc, char **argv) {
              auto *y1 = static_cast<char *>(y.p) + static_cast<size_t>(tokens) * m->shared * 4;
              const ignis_dense_rowscale_output out{y.p, static_cast<uint32_t>(m->shared), 1, static_cast<uint32_t>(m->shared), 0, y1};
              int8_call(sg.int8[l].p, H, 2 * m->shared, tokens, out, "swiglu");
+             return;
+           }
+           if (portable) {
+             check(ignis_fp8_linear_swiglu_portable(sg.layer[l].p, su.layer[l].p, m->shared, H, x.p, tokens, y.p, stream),
+                   "swiglu");
              return;
            }
            if (!w8a8) {
