@@ -739,18 +739,21 @@ struct OneReadShared {
   uint32_t hist[256];                             // the in-shared k-th's digit counts
   int warp_totals[2 * kSelectWarps];
   uint32_t prefix;
-  int remaining, bin_count, listed, zeros, picked;
+  int remaining, bin_count, listed, picked;
 };
 
-// Lane `threadIdx.x` (< 32) of warp 0: the digit of `bins` counts (the highest digit first) where the
-// count from the top reaches `remaining`: sh.prefix gains it at `shift`, sh.remaining becomes the rank
-// left inside it, sh.bin_count its count.
+// Lane `threadIdx.x` (< 32) of warp 0: the digit of `bins` counts (a multiple of 32, the highest digit
+// first) where the count from the top reaches `remaining`: sh.prefix gains it at `shift`, sh.remaining
+// becomes the rank left inside it, sh.bin_count its count. Lane l sums the l-th run of bins / 32 from the
+// top, each lane starting its run at its own offset, so that a step's reads fall in distinct banks; one
+// scan of the runs' sums, and the lane whose run holds the digit walks it.
 __device__ __forceinline__ void digit_at(const uint32_t *counts, int bins, uint32_t prefix, int shift, int remaining,
                                          OneReadShared &sh) {
   const int lane = static_cast<int>(threadIdx.x);
   const int per = bins / 32;  // lane l: bins bins - 1 - per l .. bins - per (l + 1), highest first
+  const int high = bins - 1 - per * lane;
   int own = 0;
-  for (int k = 0; k < per; ++k) own += static_cast<int>(counts[bins - 1 - per * lane - k]);
+  for (int k = 0; k < per; ++k) own += static_cast<int>(counts[high - ((k + lane) & (per - 1))]);  // per: a power of two
   int incl = own;
 #pragma unroll
   for (int off = 1; off < 32; off <<= 1) {
@@ -761,35 +764,15 @@ __device__ __forceinline__ void digit_at(const uint32_t *counts, int bins, uint3
   if (excl < remaining && remaining <= incl) {
     int cum = excl;
     for (int k = 0; k < per; ++k) {
-      const int bin = bins - 1 - per * lane - k;
-      const int count = static_cast<int>(counts[bin]);
+      const int count = static_cast<int>(counts[high - k]);
       if (cum + count >= remaining) {
-        sh.prefix = prefix | (static_cast<uint32_t>(bin) << shift);
+        sh.prefix = prefix | (static_cast<uint32_t>(high - k) << shift);
         sh.remaining = remaining - cum;
         sh.bin_count = count;
         break;
       }
       cum += count;
     }
-  }
-}
-
-// Counts a warp's digits (`counted` lanes) into `counts`. A score's top digits gather in a few
-// values (its exponent), and a warp's adds to one counter serialize; so where the warp's digits span
-// fewer than eight values, each value present is added once, by its lowest lane. The whole warp calls.
-__device__ __forceinline__ void count_digit(uint32_t *counts, uint32_t digit, bool counted) {
-  constexpr uint32_t kNarrow = 8;
-  if (__ballot_sync(0xFFFFFFFFu, counted) == 0U) return;
-  const uint32_t lo = __reduce_min_sync(0xFFFFFFFFu, counted ? digit : 0xFFFFFFFFU);
-  const uint32_t hi = __reduce_max_sync(0xFFFFFFFFu, counted ? digit : 0U);
-  if (hi - lo >= kNarrow) {
-    if (counted) atomicAdd(&counts[digit], 1U);
-    return;
-  }
-  const unsigned before_lane = (1U << (threadIdx.x & 31)) - 1U;
-  for (uint32_t d = lo; d <= hi; ++d) {
-    const unsigned same = __ballot_sync(0xFFFFFFFFu, counted && digit == d);
-    if (counted && digit == d && (same & before_lane) == 0U) atomicAdd(&counts[d], static_cast<uint32_t>(__popc(same)));
   }
 }
 
@@ -802,10 +785,9 @@ __device__ void shared_kth(const uint32_t *keys, int32_t n, int rank, OneReadSha
   for (int shift = 24; shift >= 0; shift -= 8) {
     for (int i = threadIdx.x; i < 256; i += kSelectThreads) sh.hist[i] = 0U;
     __syncthreads();
-    for (int32_t base = 0; base < n; base += kSelectThreads) {
-      const int32_t i = base + static_cast<int32_t>(threadIdx.x);
-      const uint32_t key = i < n ? keys[i] : 0U;
-      count_digit(sh.hist, (key >> shift) & 255U, i < n && (key & mask) == prefix);
+    for (int32_t i = threadIdx.x; i < n; i += kSelectThreads) {
+      const uint32_t key = keys[i];
+      if ((key & mask) == prefix) atomicAdd(&sh.hist[(key >> shift) & 255U], 1U);
     }
     __syncthreads();
     if (threadIdx.x < 32) digit_at(sh.hist, 256, prefix, shift, remaining, sh);
@@ -886,43 +868,67 @@ __device__ void write_held(const uint32_t *keys, int32_t blocks, uint32_t kth, i
   }
 }
 
-// One read listing the row's nonzero keys at or above `t` (keys in sh.a, blocks after kListCap; past
-// kListCap only counted); with `count_levels`, the nonzero keys also counted by their top 10 bits into
-// sh.h and the zero keys into sh.zeros. sh.listed (and those counts) zeroed by the caller.
-__device__ void list_row(const float *s, int32_t blocks, uint32_t t, bool count_levels, OneReadShared &sh) {
-  const int lane = static_cast<int>(threadIdx.x & 31);
-  const unsigned before_lane = (1U << lane) - 1U;
+// A row's keys in one read, each handed to f(key, block): up to the scores' first 16-byte boundary a
+// score a thread, then four scores a load, four loads a thread in flight, then the tail.
+template <class F>
+__device__ __forceinline__ void read_keys(const float *s, int32_t blocks, F f) {
+  const auto tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lead = min(blocks, static_cast<int32_t>((16U - (reinterpret_cast<uintptr_t>(s) & 15U)) & 15U) / 4);
+  if (tid < lead) f(score_key(s[tid]), tid);
+  const int32_t groups = (blocks - lead) / 4;
+  const auto *v = reinterpret_cast<const float4 *>(s + lead);
   constexpr int kUnroll = 4;
-  for (int32_t base = 0; base < blocks; base += kSelectThreads * kUnroll) {
-    uint32_t key[kUnroll];
+  for (int32_t base = 0; base < groups; base += kSelectThreads * kUnroll) {
+    float4 x[kUnroll];
 #pragma unroll
     for (int j = 0; j < kUnroll; ++j) {
-      const int32_t b = base + j * kSelectThreads + static_cast<int32_t>(threadIdx.x);
-      key[j] = b < blocks ? score_key(s[b]) : 0U;
+      const int32_t g = base + j * kSelectThreads + tid;
+      x[j] = g < groups ? v[g] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
     }
 #pragma unroll
     for (int j = 0; j < kUnroll; ++j) {
-      const int32_t b = base + j * kSelectThreads + static_cast<int32_t>(threadIdx.x);
-      const bool valid = b < blocks;
-      if (count_levels) {
-        count_digit(sh.h, key[j] >> level_shift(0), valid && key[j] != 0U);
-        const unsigned zeros = __ballot_sync(0xFFFFFFFFu, valid && key[j] == 0U);
-        if (lane == 0 && zeros != 0U) atomicAdd(&sh.zeros, __popc(zeros));
-      }
-      const bool listed = valid && key[j] != 0U && key[j] >= t;
-      const unsigned list = __ballot_sync(0xFFFFFFFFu, listed);
-      if (list != 0U) {
-        int first = 0;
-        if (lane == 0) first = atomicAdd(&sh.listed, __popc(list));
-        first = __shfl_sync(0xFFFFFFFFu, first, 0);
-        const int at = first + __popc(list & before_lane);
-        if (listed && at < kListCap) {
-          sh.a[at] = key[j];
-          sh.a[kListCap + at] = static_cast<uint32_t>(b);
-        }
+      const int32_t g = base + j * kSelectThreads + tid;
+      if (g < groups) {
+        const int32_t b = lead + 4 * g;
+        f(score_key(x[j].x), b);
+        f(score_key(x[j].y), b + 1);
+        f(score_key(x[j].z), b + 2);
+        f(score_key(x[j].w), b + 3);
       }
     }
   }
+  const int32_t done = lead + 4 * groups;
+  if (tid < blocks - done) f(score_key(s[done + tid]), done + tid);
+}
+
+// One read listing the row's nonzero keys at or above `t` (keys in sh.a, blocks after kListCap; past
+// kListCap only counted); with `count_levels`, the nonzero keys also counted by their top 10 bits into
+// sh.h. sh.listed (and those counts) zeroed by the caller.
+__device__ void list_row(const float *s, int32_t blocks, uint32_t t, bool count_levels, OneReadShared &sh) {
+  read_keys(s, blocks, [&](uint32_t key, int32_t b) {
+    if (key == 0U) return;
+    if (count_levels) atomicAdd(&sh.h[key >> level_shift(0)], 1U);
+    if (key >= t) {
+      const int at = atomicAdd(&sh.listed, 1);
+      if (at < kListCap) {
+        sh.a[at] = key;
+        sh.a[kListCap + at] = static_cast<uint32_t>(b);
+      }
+    }
+  });
+}
+
+// The sum of every thread's `v` (a barrier before and after).
+__device__ __forceinline__ int block_sum(int v, OneReadShared &sh) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) sh.warp_totals[threadIdx.x >> 5] = v;
+  __syncthreads();
+  int all = 0;
+  for (int w = 0; w < kSelectWarps; ++w) all += sh.warp_totals[w];
+  __syncthreads();
+  return all;
 }
 
 // The selection of a listed row from its list of `listed` (block_topk .. kListCap) keys, which holds
@@ -988,8 +994,7 @@ __global__ void __launch_bounds__(kSelectThreads, 2) select_once_kernel(SelectAr
   const int k = a.block_topk;
   int path = kSelectResident, misjudged = -1;
   if (blocks <= kResidentBlocks) {
-#pragma unroll 4
-    for (int32_t b = threadIdx.x; b < blocks; b += kSelectThreads) sh.a[b] = score_key(s[b]);
+    read_keys(s, blocks, [&](uint32_t key, int32_t b) { sh.a[b] = key; });
     uint32_t kth = 0;
     int take_equal = 0, equal = 0;
     shared_kth(sh.a, blocks, k, sh, &kth, &take_equal, &equal);
@@ -1001,16 +1006,31 @@ __global__ void __launch_bounds__(kSelectThreads, 2) select_once_kernel(SelectAr
     for (int32_t i = threadIdx.x; i < sampled; i += kSelectThreads) {
       sh.h[i] = score_key(s[select_sample_block(i / kSamplePiece, pieces, blocks) + i % kSamplePiece]);
     }
+    // The threshold: the m-th largest sampled key to its top 21 bits (the first two levels' digits,
+    // counted in the held keys' room, free until the read lists), m aimed at kListTarget keys of the row.
     const int m = max(1, static_cast<int>(static_cast<int64_t>(sampled) * kListTarget / blocks));
-    uint32_t t = 0;
-    int unused_take = 0, unused_equal = 0;
-    shared_kth(sh.h, sampled, m, sh, &t, &unused_take, &unused_equal);
+    uint32_t t = 0, mask = 0;
+    int rank = m;
+    for (int level = 0; level < 2; ++level) {
+      const int shift = level_shift(level), bins = level_bins(level);
+      const uint32_t digits = static_cast<uint32_t>(bins - 1);
+      for (int i = threadIdx.x; i < bins; i += kSelectThreads) sh.a[i] = 0U;
+      __syncthreads();
+      for (int32_t i = threadIdx.x; i < sampled; i += kSelectThreads) {
+        const uint32_t key = sh.h[i];
+        if ((key & mask) == t) atomicAdd(&sh.a[(key >> shift) & digits], 1U);
+      }
+      __syncthreads();
+      if (threadIdx.x < 32) digit_at(sh.a, bins, t, shift, rank, sh);
+      __syncthreads();
+      t = sh.prefix;
+      rank = sh.remaining;
+      mask |= digits << shift;
+      __syncthreads();
+    }
     // The read: the list, and the first level's counts.
     for (int i = threadIdx.x; i < level_bins(0); i += kSelectThreads) sh.h[i] = 0U;
-    if (threadIdx.x == 0) {
-      sh.listed = 0;
-      sh.zeros = 0;
-    }
+    if (threadIdx.x == 0) sh.listed = 0;
     __syncthreads();
     list_row(s, blocks, t, true, sh);
     __syncthreads();
@@ -1020,7 +1040,9 @@ __global__ void __launch_bounds__(kSelectThreads, 2) select_once_kernel(SelectAr
       write_listed(listed, k, out, sh);
     } else {
       misjudged = listed < k ? kSelectUnderflow : kSelectOverflow;
-      const int nonzero = blocks - sh.zeros;
+      int counted = 0;  // the nonzero keys: the first level's counts
+      for (int i = threadIdx.x; i < level_bins(0); i += kSelectThreads) counted += static_cast<int>(sh.h[i]);
+      const int nonzero = block_sum(counted, sh);
       if (nonzero < k) {  // the k-th largest key is 0: every nonzero key, then the lowest zero keys
         path = kSelectZeroKth;
         write_in_order(s, blocks, 0U, k - nonzero, out, sh.warp_totals);
@@ -1034,12 +1056,9 @@ __global__ void __launch_bounds__(kSelectThreads, 2) select_once_kernel(SelectAr
           if (level > 0) {  // one more read: the next level's counts among the keys matching the prefix
             for (int i = threadIdx.x; i < bins; i += kSelectThreads) sh.h[i] = 0U;
             __syncthreads();
-#pragma unroll 4
-            for (int32_t base = 0; base < blocks; base += kSelectThreads) {
-              const int32_t b = base + static_cast<int32_t>(threadIdx.x);
-              const uint32_t key = b < blocks ? score_key(s[b]) : 0U;
-              count_digit(sh.h, (key >> shift) & digits, key != 0U && (key & mask) == prefix);
-            }
+            read_keys(s, blocks, [&](uint32_t key, int32_t) {
+              if (key != 0U && (key & mask) == prefix) atomicAdd(&sh.h[(key >> shift) & digits], 1U);
+            });
             __syncthreads();
           }
           if (threadIdx.x < 32) digit_at(sh.h, bins, prefix, shift, remaining, sh);
