@@ -21,7 +21,8 @@
 //               not take, the output is ignis_fp8_linear's (the route before #880) bit for bit.
 //   capture     a flagged call captured into a graph and replayed writes its eager bytes: the
 //               route syncs and allocates nothing inside a chunk (#878 captures one). Its stream is
-//               a non-blocking one, so every copy and poison is ordered on it or synchronized.
+//               a non-blocking one, so every copy and poison is ordered on it or synchronized. GitHub
+//               #957, round 3: also two calls the device gives the persistent form, on its TMA boxes.
 //   six-bit     GitHub #881: a matrix in the six-bit form (ignis_f6_linear.h) with a stage takes
 //               FP8 activations as the FP8 matrix of its rounded codes does, bit for bit, its codes
 //               staged first; flagged or not, its call is that matrix's; one with no stage (the
@@ -407,8 +408,7 @@ void cut_case(const char *name, int32_t rows, int32_t cols, int32_t tokens, cons
 }
 
 // A flagged call captured on a stream, replayed, against its eager bytes.
-void capture_case(ninfer::DeviceArena &scratch) {
-  const int32_t rows = 2048, cols = 4096, tokens = 700;
+void capture_case(ninfer::DeviceArena &scratch, int32_t rows = 2048, int32_t cols = 4096, int32_t tokens = 700) {
   std::vector<uint8_t> codes;
   std::vector<double> wscale;
   const auto payload = fp8_payload(rows, cols, 0xCA9U, codes, wscale);
@@ -1484,6 +1484,21 @@ void persistent_case(ninfer::DeviceArena &scratch) {
     }
     set_environment("IGNIS_FP8_W8A8_TMA", nullptr);
     if (all_arms) {
+      // Scales only 4-byte aligned (a TMA box's global address must be 16-byte aligned): the copies run, the
+      // same bytes.
+      Device shifted((static_cast<std::size_t>(tokens) + 4) * 4);
+      cuda_ok(cudaMemcpy(static_cast<float *>(shifted.p) + 1, xs.p, static_cast<std::size_t>(tokens) * 4,
+                         cudaMemcpyDeviceToDevice),
+              "the scales shifted");
+      for (const bool balanced : {true, false}) {
+        same(std::string(balanced ? "balanced" : "in stride") + " on scales 4-byte aligned", [&] {
+          return ignis_image_gemm_w8a8_sized(dw.p, r, c, xc.p, static_cast<const float *>(shifted.p) + 1, t, got.p, 0,
+                                             balanced ? IGNIS_IMAGE_TILE_PERSISTENT_BALANCED : IGNIS_IMAGE_TILE_PERSISTENT,
+                                             0, nullptr);
+        });
+      }
+    }
+    if (all_arms) {
       const fn::Linear linear{dw.p, rows, cols, fn::WeightFormat::Fp8RowScale};
       same("the route", [&] { return fn::fn_linear(linear, dx.p, tokens, got.p, false, scratch, nullptr, 0, true); });
     }
@@ -2226,6 +2241,10 @@ int main() {
   unchanged_case("HC mix down", 256, 8192, 1024, true, scratch);
 
   capture_case(scratch);
+  // GitHub #957, round 3: calls the device gives the persistent form, on TMA boxes (the default): balanced (GDN
+  // qkv at 2,048 rows) and in stride (GDN z).
+  capture_case(scratch, 8192, 2048, 2048);
+  capture_case(scratch, 4096, 2048, 2048);
   six_bit_case(scratch);
   six_bit_once_case(scratch);
 
