@@ -670,6 +670,36 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
   `hotpath-lint-allow:` comment marks a reviewed, intentional exception, never
   a silent one.
 
+### A launch plan and its CPU test
+
+A kernel's launch geometry (its grid, tile, wave, group size or CTA shape)
+follows the card it runs on, never a constant tuned on one card (spec #954,
+#955). The card's SM count, L2 size, shared memory per SM and compute
+capability are read once per device into one record (`DeviceRecord` in
+`kernel/src/launch_plan.h`, read by `kernel/src/device_record.cu`): a kernel
+takes them from it and asks the device for none of them itself. Its plan is a
+pure function of the record and the call's shape, written in that header,
+which includes no CUDA header; the kernel's source asserts the constants the
+plan reads (a tile's tokens and outputs) against its own, and launches what
+the plan returns. What the runtime reports of a kernel rather than of the card,
+its CTAs an SM (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`), is the plan's
+input, read beside the record.
+
+The plans' test is `kernel/tests/test_launch_plan.cpp`
+(`ignis_kernel_launch_plan_test`), a CTest executable linked against nothing:
+it creates no CUDA context, so it runs on a card another process holds and on
+a host with none. A plan added or changed takes its case there, held on the
+RTX 5090 (170 SMs, 96 MiB of L2) and on a 36-SM card with 32 MiB of L2 (the
+card spec #954 projects onto), at the shapes the stage runs, and the input
+read from the runtime named in the case. Each expected value is worked out by
+hand from the rule the plan states, never by the plan's own expression, and a
+plan that keeps a launch as it was holds, on the RTX 5090, the grid the kernel
+launched before. Once the leaf is built, `ctest --test-dir kernel/build -R
+ignis_kernel_launch_plan_test` runs it alone; the op tests of the GPU profile
+run it with the rest. CI does not: `ci/<n>` runs `cargo test`, which builds no
+CTest executable. No area of `mk/gpu-tests.txt` claims the header or the test,
+so a change to either runs every op test in the quick tier.
+
 ## GPU tests that compare output or load an option
 
 Every ignis leg of a bench or a gate runs with the loop guard off:
@@ -1024,10 +1054,16 @@ RTX 30 or RTX 40 card runs some tensor-core forms at half the rate of others, an
 a kernel the sm_8x prefill work or the 27B's MTP head on those cards (#627) added
 uses only the full-rate ones, INT8 and HMMA with an f16 accumulator, or the CUDA
 cores alone. `mk/full-rate-kernels.txt` is the one place that lists
-the covered kernels and the declared exceptions: #488's in the prompt prefill,
-and #642's, the vendored small-T attention over hq-e8-2b the target's decode
-and the MTP head's rounds share. The check dumps the `sm_86` SASS with
-`cuobjdump` (the CUDA toolkit's, wherever nvcc is) and refuses a covered kernel
+the kernels the rule names and the declared exceptions: #488's, the prompt prefill's, the older
+sparse and dense attend kernels', the DFlash2 window attention's and the image kernels',
+#642's, the vendored small-T attention over hq-e8-2b the target's decode
+and the MTP head's rounds share, and #884's. The rule holds every kernel of the `86` cubin
+(#948), listed or not: a kernel in no line is held as a `cuda` one, so a new kernel of any
+source that holds a refused form fails the build by name, and only an `exempt` line leaves a kernel
+as it is. The two prompt routes of spec #926 kept off 8.x by a guard in code (`score_mma_kernel`,
+`pair_prompt_attend_kernel`) each have a `cuda` line, so the check holds the guard: their `86`
+code carries no MMA. The check dumps the `sm_86` SASS with
+`cuobjdump` (the CUDA toolkit's, wherever nvcc is) and refuses a kernel
 that holds HMMA with an f32 accumulator, any BF16, TF32 or FP8/FP6/FP4 form, a
 warpgroup or tensor-memory MMA or a form it does not know, or that holds no
 integer MMA where the list asks for it; the refusal names the kernel and the
@@ -1052,10 +1088,10 @@ is not in its file. A kernel that predates the rule and stays as it is takes an
 `exempt` line whose comment names the issue that decided it, never a reason of
 its own: #488's, #642's, and #884's, Qwen4-35B-A3B's expert GEMMs, which #862
 left as they are when it opened the model to these cards. A form the rule refuses is fixed in the
-kernel, not excused in the list. A route that needs a refused form, such as the tensor cores' fp32
+kernel, not excused in the list; the line is only for a kernel that must be present (`cuda`, `mma`), and the check refuses an unlisted one that holds a refused form with no line at all. A route that needs a refused form, such as the tensor cores' fp32
 accumulator, runs where the card's capability puts it outside the rule (`kernel/src/full_rate.h`, compute
 capability 12.0 and up, where that accumulator measured half rate too; spec #926's prompt routes), keeps the route of before on 8.x, and compiles its
-kernel's body for 12.0 and up alone, a trap in the 8.x code; where the list can name its file, the
+kernel's body for 12.0 and up alone, a trap in the 8.x code; the
 kernel takes a `cuda` line, so the check holds that guard. The selftest (`make cuda-build-check-selftest`)
 runs the whole rule on SASS text and needs no GPU or CUDA toolkit, and its passing dump follows the list, so a new line needs no selftest edit; to run the
 check by hand on a build, `IGNIS_CUDA_ARCHITECTURES='86;120a' bash

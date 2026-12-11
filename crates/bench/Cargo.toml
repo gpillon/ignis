@@ -46,6 +46,9 @@ sha2 = "0.10"
 # operator's PNG gets one changed pixel, so no engine's preprocessing cache
 # (keyed by the image's digest) can serve it. The workspace's own version.
 png = "0.18"
+# GitHub #947: the text bank's committed snapshot (`bank/text-bank.txt.gz`) is
+# read back. Already in the tree under `png`.
+flate2 = "1.1"
 
 [dev-dependencies]
 # The in-process mock engine (the tests): a small axum router mimicking the
