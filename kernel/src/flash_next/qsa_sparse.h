@@ -200,7 +200,7 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           position (its max_visible is its end exactly). On a card of compute capability 12.0 or more
 //           alone (kernel/src/full_rate.h: its MMA accumulates in fp32): elsewhere attend_prompt_form refuses
 //           it by name, and a load never names it. A load's groups of 4 and 8 take the Rows form: the Union form
-//           of 4 and 8 rows multiplies every union key for every row and measured slower than the PerRow form
+//           of 4 and 8 rows multiplies every union key for every row and measured slower than the pairs
 //           (GitHub #949's no-go, kept for the benches and the tests).
 //   Rows    GitHub #949, round 2, a listed selection: the Union form's groups of `group_rows` (2, 4 or 8) rows, a
 //           group's union of keys gathered once into a ring of shared memory, but each row multiplies its own
