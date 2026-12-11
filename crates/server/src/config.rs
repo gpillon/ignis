@@ -401,11 +401,15 @@ pub const DEFAULT_SOLO_WAIT_PERCENT: u32 = 200;
 
 /// `--model-prefill-solo-wait-ms`'s default (GitHub #946, decision D of spec
 /// #954): the longest a request that arrives while Qwen4-35B-A3B reads a
-/// prompt under the `auto` solo width waits for the span in progress, 1 s,
-/// about what the fixed 16,384-token span of the 16 GB plan cost before it
-/// (0.94 s on the trellis file, #946's table; 869-896 ms a span in #947's
-/// baseline), so no short request waits longer than it did.
-pub const DEFAULT_SOLO_WAIT_MS: u32 = 1000;
+/// prompt under the `auto` solo width waits for the span in progress, 2 s
+/// (the owner's amendment of decision D, 2026-12-11). At 1 s the NVFP4 file
+/// at the 16 GB plan, whose 16,384-token span takes about 1.15 s, would fall
+/// to 4,096-token spans (a 65,536-token read about 15 s instead of 5.2 s); at
+/// 2 s both files keep the 16,384-token spans on the RTX 5090, so a request
+/// waits about 0.94 s and 1.15 s, as before (#946's table; 869-896 ms a span
+/// in #947's baseline), and a slower card, a 36-SM 16 GB one, takes wider
+/// spans than at 1 s.
+pub const DEFAULT_SOLO_WAIT_MS: u32 = 2000;
 
 /// `--reuse-prompt`'s default (GitHub #186, ADR 0029): on. Cross-request
 /// reuse is the owner's workload — an agent's tool loop re-sends its whole
