@@ -26,9 +26,10 @@
 // tile much taller than the call multiplies padding. The K loop stays rolled: one instantiation a tile
 // and output form.
 //
-// GitHub #956: a call with a wave of the card's passes or more runs the 128 x 128 tile's equal-share
-// form (below), the SwiGLU's too, and the products of one x in one launch run it at every width; the
-// tiles above run the other calls.
+// GitHub #956: a call whose last wave the 128 x 128 tile's equal-share form (below) runs in less time
+// than the tiles above (launch_plan.h's take rule) runs on it, the SwiGLU's where it beats the
+// portable form, and the products of one x in one launch run it at every width; the tiles above run
+// the other calls.
 // Deterministic: no atomics, a fixed order per output.
 
 #include "fp8_linear_internal.cuh"
@@ -187,10 +188,10 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
 // of its resident CTAs: at Qwen4-35B-A3B's chunk of 2,048 rows the GDN's qkv and the attention's
 // q are 1,024 tiles of 128 x 128 for the RTX 5090's 340 resident CTAs (3.01 waves), the GDN's z
 // 512 (1.51) and the out projections 256 (0.75). This form runs the 128 x 128 tile's warps and
-// stages on whole waves of equal CTAs, each of which takes an equal share of the call's units, 16
-// tokens by a column tile each, about a tile's 8 groups (launch_plan.h, fp8_linear_shares_plan): a
-// CTA runs its share as passes of up to 8 consecutive groups of one column tile, each the tile's own
-// loop, its outputs stored as its last stage is done.
+// stages on whole waves of CTAs that each take a whole pass, 8 groups of 16 tokens of one column
+// tile, then one wave that shares the units left over every slot, no share holding units of two
+// column tiles or bands (launch_plan.h's Fp8SharesLayout, the same functions the plan's CPU test
+// runs): each pass the tile's own loop, its outputs stored as its last stage is done.
 //
 // Each output is the chain the portable route runs for it: the A fragment from ldmatrix, the B
 // pair widened from the codes as fp8_mma_kernel widens it, mma.m16n8k16 in k order from 0 to the
@@ -207,24 +208,14 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
 
 constexpr int kSwigluTile = Tile128::BN / 2;  // outputs a SwiGLU tile computes
 static_assert(Tile128::BN == ignis::launch_plan::kFp8SharesTileRows && Tile128::BM / 16 == ignis::launch_plan::kFp8SharesPassGroups &&
-                  ignis::launch_plan::kFp8SharesGroupTokens == 16,
+                  ignis::launch_plan::kFp8SharesGroupTokens == 16 && Tile128::BK == ignis::launch_plan::kFp8SharesStageInputs,
               "the equal-share form's units and passes, as its launch plan reads them (launch_plan.h)");
 
-// The pass that starts at unit u of a share ending at `end`: its column tile, first group and
-// groups (up to a tile's 8, within its band and the share).
+// A pass (launch_plan.h's fp8_shares_pass) in the kernel's ints: its column tile, first group and
+// groups.
 struct Pass {
   int tile, group, count;
 };
-
-__device__ __forceinline__ Pass pass_at(int u, int end, int groups, int band, int tiles) {
-  const int band_units = tiles * band;
-  const int b = u / band_units;
-  const int height = min(band, groups - b * band);
-  const int in_band = u - b * band_units;
-  const int tile = in_band / height;
-  const int in = in_band - tile * height;
-  return Pass{tile, b * band + in, min(min(8, height - in), end - u)};
-}
 
 // One stage's products of a warp's first `MA` token groups (m, m + 2, ..) and first `NA` column
 // groups (n, n + 4, ..), each output's in the portable route's order. Compiled apart for each count
@@ -280,7 +271,7 @@ __device__ __forceinline__ void shares_mma_any(int ma, int na, float (&acc)[Tile
 template <int MODE>
 __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
     fp8_mma_shares_kernel(const __nv_bfloat16 *__restrict__ x, int tokens, int cols, const __grid_constant__ Fp8Shares s,
-                          int groups, int band, int tiles, int full) {
+                          const __grid_constant__ ignis::launch_plan::Fp8SharesLayout layout) {
   using T = Tile128;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto a_at = [&](int stage, int row, int col) {
@@ -295,13 +286,9 @@ __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
   const int warp_m = warp / T::WN;
   const int warp_n = warp % T::WN;
   const int outs = s.first[s.count];  // B rows: every segment's, or the SwiGLU's gate (= up) rows
-  // fp8_shares_launch holds a call's units under 2^31.
-  const int units = tiles * groups;
-  const int cta = static_cast<int>(blockIdx.x);
-  const int shares = static_cast<int>(gridDim.x) - full;
-  const long long rest = units - 8ll * full;
-  const int begin = cta < full ? 8 * cta : static_cast<int>(8ll * full + rest * (cta - full) / shares);
-  const int end = cta < full ? 8 * cta + 8 : static_cast<int>(8ll * full + rest * (cta - full + 1) / shares);
+  // This CTA's units: a whole pass, or a share of the units left within one segment (launch_plan.h).
+  uint32_t begin = 0, end = 0;
+  ignis::launch_plan::fp8_shares_cta(layout, blockIdx.x, begin, end);
   if (begin >= end) return;
   const int k_steps = cols / T::BK;
 
@@ -327,9 +314,10 @@ __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
   // The share's passes one after another, each the 128 x 128 tile's loop on its groups: its stages
   // loaded and multiplied as the tiles' are, its outputs stored as the portable route's epilogue
   // stores them.
-  for (int u = begin; u < end;) {
-    const Pass p = pass_at(u, end, groups, band, tiles);
-    u += p.count;
+  for (uint32_t u = begin; u < end;) {
+    const ignis::launch_plan::Fp8SharesPass pass = ignis::launch_plan::fp8_shares_pass(layout, u, end);
+    const Pass p{static_cast<int>(pass.tile), static_cast<int>(pass.group), static_cast<int>(pass.count)};
+    u += pass.count;
     if constexpr (MODE != kFp8Swiglu) {
       // A whole pass inside one weight: the tile kernel's own body.
       int seg_first = 0, seg_last = 0, row_first = 0, row_last = 0;
@@ -592,31 +580,24 @@ uint64_t fp8_tiled_launches() { return g_launches.load(std::memory_order_relaxed
 
 Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32_t tokens, bool swiglu) {
   const int ctas_per_sm = device >= 0 && device < kMaxDevices ? g_shares_ctas[device].load() : 0;
-  if (ctas_per_sm <= 0) return Fp8SharesPlan{0, 0, 0, false};
+  if (ctas_per_sm <= 0) return Fp8SharesPlan{};
   plan::DeviceRecord card;
   (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare, before any launch
-  const plan::Fp8SharesPlan p = plan::fp8_linear_shares_plan(card, ctas_per_sm, b_rows, cols, tokens, swiglu);
-  return Fp8SharesPlan{p.ctas, p.full, p.band, p.takes};
+  return plan::fp8_linear_shares_plan(card, ctas_per_sm, b_rows, cols, tokens, swiglu);
 }
 
 void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 *x, int tokens, int cols,
                        const Fp8Shares &s, cudaStream_t stream) {
-  const int groups = (tokens + 15) / 16;
-  const int tile = mode == kFp8Swiglu ? kSwigluTile : Tile128::BN;
-  const int tiles = (s.first[s.count] + tile - 1) / tile;
   const dim3 grid(static_cast<unsigned>(plan.ctas));
+  const plan::Fp8SharesLayout &l = plan.layout;
   if (mode == kFp8Swiglu) {
-    fp8_mma_shares_kernel<kFp8Swiglu><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups,
-                                                                                       plan.band, tiles, plan.full);
+    fp8_mma_shares_kernel<kFp8Swiglu><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, l);
   } else if (mode == kYAdd) {
-    fp8_mma_shares_kernel<kYAdd><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups, plan.band,
-                                                                                  tiles, plan.full);
+    fp8_mma_shares_kernel<kYAdd><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, l);
   } else if (mode == kYF32) {
-    fp8_mma_shares_kernel<kYF32><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups, plan.band,
-                                                                                  tiles, plan.full);
+    fp8_mma_shares_kernel<kYF32><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, l);
   } else {
-    fp8_mma_shares_kernel<kYBf16><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, groups,
-                                                                                   plan.band, tiles, plan.full);
+    fp8_mma_shares_kernel<kYBf16><<<grid, Tile128::THREADS, Tile128::SMEM, stream>>>(x, tokens, cols, s, l);
   }
   g_launches.fetch_add(1, std::memory_order_relaxed);
 }
