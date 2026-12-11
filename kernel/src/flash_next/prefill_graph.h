@@ -74,6 +74,10 @@ class PrefillGraphs {
   // A chunk whose graph failed ran eagerly and did not fail: the load's graphs are off from now on.
   void fail(const std::string &why);
 
+  // GitHub #951: a chunk's forward ran eagerly -- not of a graphed shape, its graph failed, or the
+  // graphs are off -- counted beside the graphed ones (ignis_prefill_graph_stats.eager).
+  void ran_eagerly() { counted_.eager += 1; }
+
   // What the graphs did since the load (ignis_prefill_graph_stats).
   void stats(ignis_prefill_graph_stats *out) const;
 

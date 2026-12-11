@@ -230,7 +230,7 @@
 //!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
 //!             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
 //!             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>] [--read-tokens 16384,65536]
-//!             [--solo-widths 2048,4096,8192] [--prompts bank|synthetic]`
+//!             [--solo-widths 2048,4096,8192] [--prompts bank|synthetic] [--keep-capture]`
 //!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
 //!       `make bench-qwen4-compare`): each build started `--starts` times for
 //!       each way of drafting, in mirrored order, one table of which writes
@@ -272,7 +272,10 @@
 //!       docs at one commit (`ignis_bench::bank`), cut once a run, and
 //!       `--prompts synthetic` takes the filler generator's instead; the
 //!       tables give the expert bytes each read moved per prompt token, the
-//!       recorded agent requests' beside them.
+//!       recorded agent requests' beside them. GitHub #951: and how each
+//!       server ran the prompt chunks it read, graphed or eagerly, with the
+//!       graphs' host time; `--keep-capture` keeps each start under the
+//!       profiler's capture beside its log instead of deleting it.
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!   `step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]`
@@ -395,7 +398,7 @@ fn usage() -> String {
                             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
                             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
                             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>] [--read-tokens 16384,65536]
-                            [--solo-widths 2048,4096,8192] [--prompts bank|synthetic]
+                            [--solo-widths 2048,4096,8192] [--prompts bank|synthetic] [--keep-capture]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
@@ -1709,7 +1712,8 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
         })
         .collect::<Vec<_>>();
     let nsys = opt(args, "nsys").map(PathBuf::from).or_else(compare::find_nsys);
-    let mut servers = IgnisServers::new(launchers, nsys).with_env(env);
+    // GitHub #951: the captures kept for a reading of their own.
+    let mut servers = IgnisServers::new(launchers, nsys).with_env(env).keeping_captures(args.iter().any(|a| a == "--keep-capture"));
     let record = compare::run(&opts, &mut servers);
     drop(servers);
     let text = compare::render(&record);

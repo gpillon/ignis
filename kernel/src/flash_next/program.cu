@@ -1080,6 +1080,11 @@ Nvfp4Prompt nvfp4_prompt_switches() {
 
 bool prompt_pairs_switch() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
 
+// GitHub #951: the measurement switch IGNIS_PREFILL_GRAPHS=0 runs every prompt chunk eagerly
+// (prefill_graph.h), the same kernels on the same arguments, for a comparison graphed against
+// eager; unset or 1, the chunks of a graphed shape run as graphs.
+bool prefill_graphs_switch() { return ignis::named_switch("IGNIS_PREFILL_GRAPHS", true, {{"0", false}, {"1", true}}); }
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1511,6 +1516,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     fn.prompt_indexer_mma = indexer_mma_switch() && full_rate;
     // GitHub #932: so is IGNIS_FN_PROMPT_PAIRS, on a load whose prompt chunks run the Pairs form.
     fn.prompt_pairs = reads_prompt_pairs(g) && prompt_pairs_switch() && full_rate;
+    // GitHub #951: and IGNIS_PREFILL_GRAPHS, on every load.
+    fn.prefill_graphs.set_on(prefill_graphs_switch());
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
@@ -2067,6 +2074,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       // A graph that failed where its chunk then ran eagerly was the graph's: the load's later chunks
       // run eagerly.
       if (graphed && !ran_graph) fn.prefill_graphs.fail(graph_error);
+      if (!ran_graph) fn.prefill_graphs.ran_eagerly();
       if (!asked) {
         error = "the forward never asked for the deferred n-gram rows";
         return false;

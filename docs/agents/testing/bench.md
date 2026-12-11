@@ -865,6 +865,18 @@ records a baseline.
   and each cold prompt read alone under the profiler. A bank that routes to
   fewer experts than an agent's prompts shows itself against the agent
   requests' row.
+- **The prompt chunks: graphed or eager** (GitHub #951): one table, a column
+  a build, of how its server ran the prompt chunks it read, by its counters
+  around each read (`ignis_prefill_chunks_total{way}`,
+  `ignis_prefill_graph_failures_total`,
+  `ignis_prefill_graph_host_seconds_total{part}`): chunks run as one captured
+  graph and chunks launched kernel by kernel, the graphs that failed, and the
+  host's time taking the graphs before their launches (capturing, updating an
+  exec in place, instantiating one), during which the card has nothing of the
+  chunk in flight; the long prompts sent alone and the agent requests at
+  temperature 0, a build's starts together, then each cold prompt read alone
+  under the profiler, which its stage table also gives under the idle rows.
+  A build without the counters (before #951) shows none.
 - **A drafted round's extra cost** (GitHub #867), under a drafter's first table:
   a verify round against a plain one, each request written alone, in ms a round
   of the GPU's clock. The server's clock gives by kind of graph (a plain round,
@@ -924,7 +936,14 @@ records a baseline.
   printed; per start the server's command line and logs. A saved record is
   printed again without the card: `ignis-bench qwen4-compare --from
   .scratch/qwen4-compare/qwen4-compare.json`. Exit 0 is a run whose figures count
-  and are all there, 1 otherwise.
+  and are all there, 1 otherwise. `--keep-capture` (GitHub #951) keeps each
+  start under the profiler's capture in its directory (`capture.nsys-rep`, its
+  `.sqlite` export and `capture_cuda_gpu_trace.csv`) instead of deleting it,
+  for a reading the tables do not make, such as which host calls the card's
+  idle time with nothing in flight falls in (the `.sqlite`'s
+  `CUPTI_ACTIVITY_KIND_RUNTIME`); it holds the profiled server's environment,
+  which is the run's few system variables and the build's `IGNIS_` ones, and
+  stays out of git (`*.nsys-rep`, and the default `--out` under `.scratch/`).
 
 ## The expert residency's step in its parts (GitHub #854)
 
