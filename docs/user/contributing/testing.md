@@ -445,9 +445,11 @@ the other. They are no configuration fields: `GET /v1/config` and
   wave's input is read from VRAM once and the part of the sums it adds into
   stays in the card's L2 cache, while each wave past the first reads down's
   weights again. Unset, the route sizes the waves from the card's L2: the
-  fewest whose input and sums fit in 7/8 of it, where they spare more bytes
-  than they add (an RTX 5090 runs a chunk of 16,384 tokens in two waves, a
-  card of 32 MB of L2 in four, one with a few MB in one). The comparison a
+  fewest whose input and sums fit in it, where they spare more bytes than
+  they add (an RTX 5090 runs every chunk up to 16,384 tokens as one wave, a
+  card of 32 MB of L2 a chunk of 16,384 tokens in three, one with a few MB
+  in one). On the RTX 5090 two waves at 16,384 tokens measured as fast as
+  one, and four slower. The comparison a
   speed measurement of the waves needs; every value gives the same bits
   (`ignis_kernel_moe_experts_test` holds waves of 128 tokens to the route's
   digests). Read with `IGNIS_MOE_W8A8_TILES`, at the same loads and calls; any

@@ -527,7 +527,8 @@ inline constexpr int32_t kExpertsGateUpSplitSmemBytes = 100656;
 // threads at once), by a CTA barrier a k-block; a narrower call, whose experts mostly hold less than an
 // item of 64 rows, the 64-row tiles. Measured on the RTX 5090 on a prompt of the bench's bank (#959's
 // timed sessions): 128 rows 2.8 / 6.5 / 11.9% faster than 64 at 2,048 / 4,096 / 16,384 tokens, 3% slower
-// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width.
+// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width; round
+// 4's split warps 8-22% slower than Rows128 from 1,024 to 16,384 tokens (Rows128Split; Rows128Hybrid 14-22%).
 inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows) {
   if (static_cast<int64_t>(rows) < 64 * static_cast<int64_t>(set.experts)) return ExpertsW8a8Tiles::Rows64;
   return d.major >= 9 ? ExpertsW8a8Tiles::Rows128 : ExpertsW8a8Tiles::Rows128Barrier;
@@ -543,9 +544,14 @@ inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
 // accumulator's 128-column slice of every token; where the input and that slice outgrow the L2, every
 // pass reads the input from DRAM again (16 passes of 67 MB at 16,384 tokens). In waves of tokens, each
 // wave's rows run all of the passes before the next wave's, so a wave's input is read from DRAM once and
-// its slice stays in L2; each wave reads down's weights again. The share of the L2 a wave fills, in
-// eighths, and the grouping's chunk (moe_workspace.cuh kGroupChunk), whose rows a wave takes whole.
-inline constexpr int64_t kExpertsDownWaveL2Eighths = 7;
+// its slice stays in L2; each wave reads down's weights again and decodes each expert's last partial
+// item of the wave. The share of the L2 a wave fills, in eighths: the whole of it. Measured on the RTX 5090
+// at 16,384 tokens (#959's timed session, a prompt of the bench's bank), where the call's bytes fill 89% of
+// its L2: two waves read 190 MB less of DRAM but run 4.3% more instructions, as fast as one (down 1,106
+// against 1,112 us), four 4% slower; two waves at 4,096 tokens, whose bytes fit either way, 5% slower in
+// the call. So one wave holds where the call's bytes fill up to 89% of the L2: a lower bound on the share,
+// not its knee. And the grouping's chunk (moe_workspace.cuh kGroupChunk), whose rows a wave takes whole.
+inline constexpr int64_t kExpertsDownWaveL2Eighths = 8;
 inline constexpr int32_t kExpertsGroupChunkTokens = 64;
 inline constexpr int32_t kExpertsDownColumns = 128;  // QDown's columns, a pass's slice
 

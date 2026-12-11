@@ -452,14 +452,14 @@ void fp8_gemm_persistent_case() {
 // Round 4: `128-split` and `128-hybrid` run gate/up's 128-row grid on 640-thread CTAs of 100,656 B (one
 // fits an SM, 101,680 <= 102,400) whose producer warps decode 16 or 8 of the 16 column tiles. Down's
 // token waves: a token holds 8 x (512 + 8 x 4 + 8) + 8 x 128 = 5,440 bytes through a wave's passes, a
-// 64-token chunk 348,160; 7/8 of the L2 holds 252 chunks on the RTX 5090 (88,080,384 bytes) and 84 on
-// the 36-SM card (29,360,128). 16,384 tokens (256 chunks): the RTX 5090 two waves of 128 chunks (8,192
-// tokens), the 36-SM card four of 64 (4,096); 8,192 tokens (128 chunks): the RTX 5090 one, the 36-SM card
-// two of 64; 4,096 tokens one on both. Each wave past the first reads down's 134,217,728 bytes of
-// weights at 4 bits again, fewer than the 15 re-reads of the 67,108,864-byte input it spares at 16,384
-// tokens (1,006,632,960; at 8,192, 503,316,480). Down's grid is then 131,072 / 128 + min(131,072, waves
-// x 256) x 16. An RTX 30 card's 6 MiB (5,505,024 bytes, 15 chunks) would take 18 waves of 15 chunks,
-// whose 17 re-reads of the weights (2,281,701,376 bytes) outweigh the input's: one wave.
+// 64-token chunk 348,160; the whole L2 holds 289 chunks on the RTX 5090 (100,663,296 bytes) and 96 on
+// the 36-SM card (33,554,432). 16,384 tokens (256 chunks): the RTX 5090 one wave, the 36-SM card three
+// of 86 chunks (5,504 tokens, the last 84); 8,192 tokens (128 chunks): the 36-SM card two of 64 (4,096);
+// 4,096 tokens one on both. Each wave past the first reads down's 134,217,728 bytes of weights at 4 bits
+// again, fewer than the 15 re-reads of the 67,108,864-byte input it spares at 16,384 tokens
+// (1,006,632,960; at 8,192, 503,316,480). Down's grid is then 131,072 / 128 + min(131,072, waves x 256)
+// x 16. An RTX 30 card's 6 MiB (6,291,456 bytes, 18 chunks) would take 15 waves of 18 chunks, whose 14
+// re-reads of the weights (1,879,048,192 bytes) outweigh the input's: one wave.
 void experts_w8a8_case() {
   using T = lp::ExpertsW8a8Tiles;
   for (const Card &card : kCards) {
@@ -558,7 +558,7 @@ void experts_w8a8_case() {
   expect(ra.gate_up_mbar && ra.gate_up_ahead, "an RTX 30 card: a named 128-ahead runs its mbarriers");
   const lp::ExpertsW8a8Plan rw = lp::experts_w8a8_plan(rtx30, kQwen4Experts, 131072, 2304);
   expect(rw.down_rows == 128 && rw.down_waves == 1 && rw.down.x == 1024 + 256,
-         "an RTX 30 card at 16,384 tokens: 18 waves would not pay, so one");
+         "an RTX 30 card at 16,384 tokens: 15 waves would not pay, so one");
   // Neither card of less shared memory holds the split CTA: Rows128's gate/up, or the 64-row tiles.
   expect(lp::experts_w8a8_plan(small_shared, kQwen4Experts, 16384, 700, T::Rows128Split).gate_up_fed == 0 &&
              lp::experts_w8a8_plan(mid_shared, kQwen4Experts, 16384, 700, T::Rows128Hybrid).gate_up_fed == 0,
@@ -572,9 +572,9 @@ void experts_w8a8_case() {
     uint32_t down_x;
     const char *what;
   } waves[] = {
-      {kCards[0], 131072, 2304, 2, 8192, 1024 + 512, "16,384 tokens: two waves of 8,192"},
+      {kCards[0], 131072, 2304, 1, 0, 1024 + 256, "16,384 tokens: one wave"},
       {kCards[0], 65536, 1280, 1, 0, 512 + 256, "8,192 tokens: one wave"},
-      {kCards[1], 131072, 2304, 4, 4096, 1024 + 1024, "16,384 tokens: four waves of 4,096"},
+      {kCards[1], 131072, 2304, 3, 5504, 1024 + 768, "16,384 tokens: three waves of 5,504"},
       {kCards[1], 65536, 1280, 2, 4096, 512 + 512, "8,192 tokens: two waves of 4,096"},
       {kCards[1], 32768, 768, 1, 0, 256 + 256, "4,096 tokens: one wave"},
   };
