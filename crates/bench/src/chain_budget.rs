@@ -1205,7 +1205,11 @@ mod tests {
                     "ignis::flash_next::indexer::<unnamed>::select_once_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
                     "ignis::flash_next::indexer::<unnamed>::queries_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Rope, const __nv_bfloat16 *, const __nv_bfloat16 *, int, int, float)",
                     // GitHub #931: the prompt's scores on the tensor cores.
-                    "ignis::flash_next::indexer::<unnamed>::score_mma_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int)",
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)64, (int)32, (int)16, (bool)0>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
+                    // GitHub #950, round 2: its tiles, and its stages overlapped.
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)64, (int)64, (int)16, (bool)0>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)32, (int)32, (int)8, (bool)0>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)64, (int)32, (int)16, (bool)1>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
                 ],
             ),
             (
