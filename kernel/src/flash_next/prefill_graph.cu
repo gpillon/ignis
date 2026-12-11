@@ -25,6 +25,25 @@ uint64_t nanos_since(std::chrono::steady_clock::time_point began) {
 
 }  // namespace
 
+uint64_t LateRowsGate::arm() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return ++armed_;
+}
+
+void LateRowsGate::deliver(uint64_t ticket) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    delivered_ = std::max(delivered_, ticket);
+  }
+  delivered_cv_.notify_all();
+}
+
+void CUDART_CB LateRowsGate::wait(void *gate) {
+  auto &self = *static_cast<LateRowsGate *>(gate);
+  std::unique_lock<std::mutex> lock(self.mutex_);
+  self.delivered_cv_.wait(lock, [&] { return self.delivered_ >= self.armed_; });
+}
+
 PrefillGraphs::~PrefillGraphs() {
   if (ahead_.graph != nullptr) cudaGraphDestroy(ahead_.graph);
   for (Slot &slot : slots_) {
