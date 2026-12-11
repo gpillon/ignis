@@ -101,9 +101,9 @@ which the workflow requires apart from the list (`--require`): a release
 without code for 8.6, or without code for 12.0, is not published, whatever
 the list says. The sm_120a code in such a build is the same, byte for byte, as
 a `120a`-only build's.
-The same check refuses a build whose 8.6 code holds, in a kernel of the RTX 30 and
-RTX 40 prefill or of the 27B's MTP head on those cards, a tensor-core form those
-cards run at half rate (`mk/full-rate-kernels.txt`). The kernels that predate
+The same check refuses a build whose 8.6 code holds, in any kernel, listed or not
+(a kernel no line names is held too, and named in the refusal), a tensor-core form
+those cards run at half rate (`mk/full-rate-kernels.txt`). The kernels that predate
 the rule are listed there as declared exceptions, each naming the issue that
 parks its conversion. One of them the head runs: the vendored small-T attention
 over hq-e8-2b, BF16 with an f32 accumulator, which the target's attention

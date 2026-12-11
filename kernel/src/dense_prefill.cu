@@ -57,6 +57,7 @@
 #include "dense_prefill_internal.cuh"
 
 #include "int8_quant.cuh"
+#include "launch_plan.h"
 #include "moe_common.cuh"
 #include "trellis_decode.cuh"
 #include "trellis_linear_internal.cuh"
@@ -1514,8 +1515,12 @@ extern "C" int32_t ignis_dense_prefill_prepare(void) {
   if (err != cudaSuccess) return fail(std::string("ignis_dense_prefill_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_dense_prefill_prepare: device index out of range");
   State st;
-  err = cudaDeviceGetAttribute(&st.sms, cudaDevAttrMultiProcessorCount, device);
-  if (err != cudaSuccess || st.sms <= 0) return fail("ignis_dense_prefill_prepare: no multiprocessor count");
+  // GitHub #955: the SM count of the card's record.
+  ignis::launch_plan::DeviceRecord card;
+  if (const char *why = ignis::launch_plan::device_record(device, &card)) {
+    return fail(std::string("ignis_dense_prefill_prepare: ") + why);
+  }
+  st.sms = card.sms;
   if (prepare_one<256, 3>(st) != 0 || prepare_one<256, 4>(st) != 0 || prepare_one<128, 3>(st) != 0 ||
       prepare_one<128, 4>(st) != 0) {
     return -1;
@@ -1750,12 +1755,9 @@ extern "C" int32_t ignis_dense_rowscale_gemm(const void *dense, uint32_t in, uin
 }
 
 extern "C" uint64_t ignis_dense_rowscale_split_bytes(void) {
-  int device = 0, sms = 0;
-  if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
-    return 0;
-  }
-  return split_counter_bytes(sms) + static_cast<uint64_t>(sms) * kSlotBytes;
+  ignis::launch_plan::DeviceRecord card;  // GitHub #955: the SM count of the card's record
+  if (ignis::launch_plan::current_device_record(&card) != nullptr) return 0;
+  return split_counter_bytes(card.sms) + static_cast<uint64_t>(card.sms) * kSlotBytes;
 }
 
 extern "C" int32_t ignis_dense_rowscale_linear(const void *x, uint32_t tokens, const void *dense, uint32_t in, uint32_t out,

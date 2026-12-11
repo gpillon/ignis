@@ -64,15 +64,17 @@ const GROUPS: [(&str, Class, &[&str]); 20] = [
     ("KV cache: reading", Class::Compute, &["hq_rows"]),
     // GitHub #929: the hyper-connections' norms, reductions and injections read and write rows; their
     // products are tiles.
-    ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
+    // GitHub #958: the prompt waves' norm on one CTA a row (hc_row_norm) reads and writes rows too, and with
+    // it the MoE combine it folds on the 8-bit route.
+    ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_row_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
     ("hyper-connections", Class::Compute, &["::hc_"]),
     // The GDN decode chain's projections and out projection (GitHub #819) are its FP8 GEMVs, the
     // convolution and the gating riding the first one's epilogue. GitHub #947: the W8A8 products on FP8
     // activations (`gemm_w8a8_kernel`, the speed options' dense route on the trellis file and the NVFP4
     // file's default: the attention's input and output projections, the dense linears and the shared
-    // expert, no hyper-connection) are tiles; the per-token quantize of their activations and the
-    // six-bit matrices' GEMVs at decode widths read rows.
-    ("dense matrices in FP8", Class::Memory, &["::quantize_tokens_kernel", "::f6_gemv_kernel"]),
+    // expert, no hyper-connection) are tiles; the per-token quantize of their activations (the shared
+    // expert's own, `quantize_rows`, among them) and the six-bit matrices' GEMVs at decode widths read rows.
+    ("dense matrices in FP8", Class::Memory, &["::quantize_tokens_kernel", "flash_next::<unnamed>::quantize_rows", "::f6_gemv_kernel"]),
     ("dense matrices in FP8", Class::Compute, &["fp8_", "gemm_w8a8_kernel", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
     // GitHub #929: the router, the lookahead's too (the next layer's router run ahead on this layer's
     // input), apart from the experts. Its logits on the tensor cores (GitHub #930, a card of compute
@@ -1239,6 +1241,8 @@ mod tests {
                     "void ignis_image::<unnamed>::gemm_w8a8_kernel<ignis_image::<unnamed>::TileConfig<(int)128, (int)256, (int)64, (int)4, (int)2, (int)4, (int)1>, (int)0, (bool)0>(ignis_image::<unnamed>::GemmArgs)",
                     "ignis_image::<unnamed>::quantize_tokens_kernel(const __nv_bfloat16 *, int, unsigned char *, float *)",
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
+                    // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.
+                    "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
                 ],
             ),
             (
@@ -1256,6 +1260,7 @@ mod tests {
                     "void ignis::flash_next::hc_prefill::<unnamed>::up_kernel<ignis::flash_next::hc_prefill::<unnamed>::Tile<(int)128, (int)128, (int)2, (int)4, (int)3, (int)2, (int)32>>(const __nv_bfloat16 *, int, int, int)",
                     "void ignis::flash_next::<unnamed>::hc_overlap_up<ignis::flash_next::<unnamed>::OverlapDims<(int)2048, (int)256, (int)3, (int)4>, (int)1, (bool)0, (bool)1>(const unsigned char *, const __nv_bfloat16 *)",
                     "ignis::flash_next::<unnamed>::hc_norm_inject(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, float *, const __nv_bfloat16 *, const float *, int, int, float)",
+                    "void ignis::flash_next::<unnamed>::hc_row_norm<(int)2048, (int)1, (ignis::flash_next::<unnamed>::PendingKind)2, (bool)0>(ignis::flash_next::<unnamed>::RowNormArgs)",
                 ],
             ),
             (
@@ -1306,6 +1311,8 @@ mod tests {
         // The norms of the hyper-connections are carried by the memory's bandwidth, their products by waves.
         assert_eq!(entry_of("ignis::flash_next::<unnamed>::hc_reduce(const __nv_bfloat16 *, int)").1, Class::Memory);
         assert_eq!(entry_of(families[8].1[0]).1, Class::Compute);
+        // GitHub #958: the norm on one CTA a row, the combine folded in, by the memory's bandwidth.
+        assert_eq!(entry_of(families[8].1[3]).1, Class::Memory);
         // GitHub #930: the router's tensor-core product is carried by its waves, the FP32 route's by the
         // memory's bandwidth; one "router" in the tables either way.
         assert_eq!(entry_of(families[0].1[3]).1, Class::Compute);
@@ -1314,7 +1321,7 @@ mod tests {
         // GitHub #947: the W8A8 product is carried by its waves, its quantize and the six-bit GEMV by the
         // memory's bandwidth; one "dense matrices in FP8" in the tables either way.
         let dense = families[6].1;
-        assert_eq!([3, 4, 5].map(|i| entry_of(dense[i]).1), [Class::Compute, Class::Memory, Class::Memory]);
+        assert_eq!([3, 4, 5, 6].map(|i| entry_of(dense[i]).1), [Class::Compute, Class::Memory, Class::Memory, Class::Memory]);
         assert_eq!(group_names().iter().filter(|g| **g == "dense matrices in FP8").count(), 1);
         // The GDN prefill's group comes before the layers' own kernels it is apart from.
         let names = group_names();

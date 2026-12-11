@@ -65,8 +65,8 @@ rule.
 
 What they gain, by the kernels alone on the RTX 5090 at a 65,536-token
 prompt: the W8A8 experts 611 ms of expert products instead of 1,233 ms; the
-mixes about 174 ms less (a 2,048-token chunk's 80 mixes 11.7 ms instead of
-17.2 ms); the dense matrices with the shared expert about 423 ms of products
+mixes about 230 ms less (a 2,048-token chunk's 80 mixes 11.1 ms instead of
+18.3 ms); the dense matrices with the shared expert about 423 ms of products
 instead of 1,100 ms (326 ms INT8 by INT8), the shared expert's part a
 2,048-token chunk's 40 in 1.4 ms instead of 4.0 ms.
 
@@ -119,7 +119,10 @@ Measured on the RTX 5090 at 0.11.3's release check: Qwen4-35B-A3B on the
 
 A short prompt's first token is later because the six-bit form widens each
 dense matrix back to 8 bits for every prompt chunk, a fixed cost that a long
-prompt's FP8 activations more than pay back.
+prompt's FP8 activations more than pay back. From 0.12.0 the load widens once,
+in bytes the rewrite left unread, every matrix that fits there, and a chunk
+widens only the largest again (101 of 322 matrices on Qwen4-35B-A3B); the
+figures here were measured before.
 
 From 0.12.0, measured the same way beside [the default set](#the-default-set)
 with the MTP head ([the finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md)):

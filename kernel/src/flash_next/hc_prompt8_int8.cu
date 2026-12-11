@@ -6,6 +6,7 @@
 
 #include "hc_prompt8_kernel.cuh"
 
+#include "../launch_plan.h"
 #include "../process_environment.h"
 
 #include <cuda_fp16.h>
@@ -82,11 +83,11 @@ int32_t down_tiles(int32_t rows, int32_t rank) {
   return (rank / DownTile::BN) * ((rows + DownTile::BM - 1) / DownTile::BM);
 }
 
-// The fewest CTAs per tile, a power of two up to kSegments, whose grid of `tiles` gives every SM a CTA.
-int32_t split_for(int32_t tiles, int32_t sms) {
-  int32_t split = 1;
-  while (split < kSegments && tiles * split < sms) split *= 2;
-  return split;
+// The card's record as the plans read it (GitHub #958: launch_plan.h's hc8_* plans): its SM count.
+launch_plan::DeviceRecord card_of(int32_t sms) {
+  launch_plan::DeviceRecord card;
+  card.sms = sms;
+  return card;
 }
 
 }  // namespace
@@ -108,12 +109,9 @@ bool prepare(PromptEightBit format) {
   }
   std::atomic<int> &state = g_state[unit(format)][device];
   if (const int s = state.load(); s != 0) return s == 1;
-  int sms = 0;
-  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
-    (void)cudaGetLastError();
-    sms = 1;
-  }
-  g_sms[device].store(sms);
+  // GitHub #955: the SM count of the card's record; one where the card does not say it.
+  launch_plan::DeviceRecord card;
+  g_sms[device].store(launch_plan::device_record(device, &card) == nullptr ? card.sms : 1);
   int32_t clusters = 0;
   const bool ok = format == PromptEightBit::Int8 ? prepare_kernels<true>(clusters) : fp8_unit::prepare(clusters);
   g_clusters[unit(format)][device].store(clusters);
@@ -145,7 +143,7 @@ std::size_t partial_bytes(int32_t rows, int32_t rank) {
   return aligned256(static_cast<std::size_t>(kSegments) * rows * rank * sizeof(float));
 }
 
-int32_t down_split(int32_t rows, int32_t rank, int32_t sms) { return split_for(down_tiles(rows, rank), sms); }
+int32_t down_split(int32_t rows, int32_t rank, int32_t sms) { return launch_plan::hc8_down_split(card_of(sms), rows, rank); }
 
 int32_t down_cluster_tiles(PromptEightBit format) {
   const int device = current_device();
@@ -153,12 +151,12 @@ int32_t down_cluster_tiles(PromptEightBit format) {
 }
 
 int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
-  const int32_t columns = hidden / (UpTile::BN / 4);
-  const int32_t row_tiles = (rows + UpTile::BM - 1) / UpTile::BM;
-  return std::max(1, std::min(columns, UpTile::CTAS_PER_SM * std::max(sms, 1) / row_tiles));
+  return launch_plan::hc8_up_groups(card_of(sms), rows, hidden);
 }
 
 void set_reference(bool on) { g_reference.store(on); }
+
+bool reference_on() { return g_reference.load(); }
 
 bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   if (!here(format) || p.streams != 4 || p.rank <= 0 || p.rank % DownTile::BN != 0 || p.width % (kSegments * kBK) != 0 ||
@@ -171,7 +169,7 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   const bool reference = g_reference.load();
   const int32_t tiles = down_tiles(p.rows, p.rank);
   DownPlan plan;
-  plan.split = p.split > 0 ? p.split : split_for(tiles, sms);
+  plan.split = p.split > 0 ? p.split : launch_plan::hc8_down_split(card_of(sms), p.rows, p.rank);
   if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;
   // A split of kSegments sums its partials across clusters where the device runs them: by Auto where
   // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, #943: its
@@ -195,19 +193,25 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
 }
 
 bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
+  const bool rebuild = p.residual != nullptr;
+  const bool rows_in = rebuild ? p.inv_rms != nullptr && p.norm_w != nullptr &&
+                                     reinterpret_cast<std::uintptr_t>(p.inv_rms) % 16 == 0
+                               : p.normed != nullptr;
   if (!here(format) || !takes(4, p.hidden, p.rank, p.rows) || p.act == nullptr || p.w_codes == nullptr ||
-      p.w_scales == nullptr || (p.raw == nullptr && (p.normed == nullptr || p.x == nullptr)) ||
+      p.w_scales == nullptr || (p.raw == nullptr && (!rows_in || p.x == nullptr)) ||
       (p.inject_part != nullptr && p.inj == nullptr)) {
     return false;
   }
   const int device = current_device();
   const int sms = g_sms[device].load();
   const bool reference = g_reference.load();
-  const int32_t columns = p.hidden / (UpTile::BN / 4);
+  // The frozen up kernel reads the normed rows.
+  if (reference && rebuild) return false;
+  const int32_t halves = p.hidden / (UpTile::BN / 8);
   const int32_t count = reference ? reference::up_tiles(p.rows, p.hidden, sms)
                         : p.groups > 0 ? p.groups
                                        : up_groups(p.rows, p.hidden, sms);
-  if (count < 1 || count > columns) return false;
+  if (count < 1 || count > (p.whole_runs ? halves / 2 : halves)) return false;
   if (format == PromptEightBit::Int8) {
     launch_up_kernel<true>(p, count, reference, stream);
   } else {
