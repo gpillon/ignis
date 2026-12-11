@@ -23,10 +23,11 @@ uint64_t nanos_since(std::chrono::steady_clock::time_point began) {
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
 }
 
-// GitHub #951: the reserve's placeholder kernel, instantiated and never launched; its arguments
-// about a prompt chunk kernel's.
+// GitHub #951: the reserve's placeholder kernel, instantiated and never launched. Its arguments, 512
+// bytes, pass most of a prompt chunk's kernels' (pointers, sizes, a plan), so what a node of it takes
+// of the card is at least what one of theirs does: the estimate errs on the side of the line.
 struct ReserveArgs {
-  uint64_t words[32];
+  uint64_t words[64];
 };
 
 __global__ void reserve_placeholder(ReserveArgs) {}
