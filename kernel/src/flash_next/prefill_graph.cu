@@ -105,9 +105,7 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
   return fits() || keep == nullptr || keep->exec == nullptr ? slot : nullptr;
 }
 
-void PrefillGraphs::make_room(const Key &key, bool readies_next) {
-  // The exec this chunk launches, readied for it, stays; the others go, the least recently used first.
-  const Slot *keep = readied(key) && ahead_.slot >= 0 ? &slots_[ahead_.slot] : nullptr;
+void PrefillGraphs::make_room(const Slot *keep, bool readies_next) {
   const auto retire_oldest = [&] {
     Slot *victim = nullptr;
     for (Slot &s : slots_) {
@@ -121,9 +119,7 @@ void PrefillGraphs::make_room(const Key &key, bool readies_next) {
     while (kept_bytes(nullptr) + estimate(wanted_) > budget_ && retire_oldest()) {
     }
   }
-  // A slot free for the next chunk's exec when this one readies it, or a readiness found none: the
-  // oldest exec but this chunk's destroyed when every slot holds one (the most recent stays, for a
-  // chunk captured at its call).
+  // A slot free for the next chunk's exec when this one readies it, or a readiness found none.
   if (readies_next || wanted_ != 0) {
     bool free = false;
     for (const Slot &s : slots_) free = free || (s.exec == nullptr && &s != keep);
@@ -131,6 +127,8 @@ void PrefillGraphs::make_room(const Key &key, bool readies_next) {
   }
   wanted_ = 0;
 }
+
+void PrefillGraphs::before_eager(bool readies_next) { make_room(nullptr, readies_next); }
 
 void PrefillGraphs::set_on(bool on) {
   on_ = on;
@@ -256,7 +254,7 @@ void PrefillGraphs::remember(Slot &slot, const Key &key) {
 }
 
 int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, const Key &key, bool may_instantiate,
-                           const std::function<int32_t(std::string *)> &forward,
+                           bool readies_next, const std::function<int32_t(std::string *)> &forward,
                            const std::function<void()> &before_fresh_launch, bool *ahead, std::string *why) {
   *ahead = false;
   // The call before synchronized its stream: no exec runs.
@@ -305,6 +303,8 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
       slot.last_use = ++uses_;
       // Set before the launch, whose before_fresh_launch may read it.
       *ahead = true;
+      // GitHub #951: the card idle: the room the next chunk's readiness needs, this exec kept.
+      make_room(&slot, readies_next);
       const cudaError_t launched = launch(slot, stream, before_fresh_launch);
       if (launched != cudaSuccess) {
         *ahead = false;
@@ -365,6 +365,7 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
     counted_.instantiate_nanos += nanos_since(at);
   }
   remember(*slot, key);
+  make_room(slot, readies_next);
   const cudaError_t launched = launch(*slot, stream, before_fresh_launch);
   // The capture destroyed once the card has the exec's launch, so its host time (about 2 ms of a
   // 16,384-token chunk) is not the card's idle time.
@@ -418,8 +419,8 @@ void PrefillGraphs::ready_ahead(cudaStream_t stream, ignis_residency *residency,
     Slot *running = running_ >= 0 ? &slots_[running_] : nullptr;
     slot = room_for(nodes, running, false);
     if (slot == nullptr) {
-      // GitHub #951: no room: the chunk named runs eagerly at its call (run), whose start, the card
-      // idle, destroys what the room needs (make_room), so the one after it is readied.
+      // GitHub #951: no room: the chunk named runs eagerly at its call (run), before which, the card
+      // idle, what the room needs is destroyed (before_eager), so the one after it is readied.
       cudaGraphDestroy(graph);
       ahead_.ready = true;
       ahead_.key = key;

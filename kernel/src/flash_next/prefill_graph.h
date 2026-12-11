@@ -45,8 +45,8 @@
 // estimated at its node count times what a node took, the memory over the nodes alive when it last
 // grew (one exec alone is always instantiated), and a readiness whose exec would pass the line
 // beside the kept ones leaves its chunk to run eagerly at its call -- cheaper for the card than an
-// instantiation there -- whose start, the card idle, destroys the execs the room needs
-// (make_room): a destroy while the card works waits for that work in the served process (round 3's
+// instantiation there -- before which, the card idle, the execs the room needs are destroyed
+// (make_room, before a launch too): a destroy while the card works waits for that work in the served process (round 3's
 // served capture, 98-558 ms a destroy, though not in the probe), so none is made then; the chunk
 // after it is readied with that room. A readied exec is uploaded on a stream of its own: an upload
 // on the stream the card works on waits for that work to end (the same probe), which put a new
@@ -178,7 +178,7 @@ class PrefillGraphs {
   // `forward` eagerly, after a failure turning the graphs off (fail). `before_fresh_launch`, when
   // set, runs before the first launch of an exec that was not uploaded, which takes tens of ms
   // while the card starts on it.
-  int32_t run(cudaStream_t stream, ignis_residency *residency, const Key &key, bool may_instantiate,
+  int32_t run(cudaStream_t stream, ignis_residency *residency, const Key &key, bool may_instantiate, bool readies_next,
               const std::function<int32_t(std::string *)> &forward, const std::function<void()> &before_fresh_launch,
               bool *ahead, std::string *why);
 
@@ -187,7 +187,7 @@ class PrefillGraphs {
   // count updated from the capture (the running one's next launch takes it), or one instantiated
   // in an empty slot and uploaded on the graphs' own stream, where it fits the budget beside the
   // kept execs; or, when it does not, none, the chunk marked to run eagerly at the next call (run's
-  // kNoExec), whose start makes the room (make_room). Nothing is destroyed and nothing runs on the
+  // kNoExec), before which the room is made (before_eager). Nothing is destroyed and nothing runs on the
   // card but the upload; a capture or an exec that fails leaves nothing readied and the graphs on.
   // Host time counted apart (ahead_nanos).
   void ready_ahead(cudaStream_t stream, ignis_residency *residency, const Key &key,
@@ -195,11 +195,11 @@ class PrefillGraphs {
   // Forgets the exec readied ahead (counted missed when one was).
   void drop_ahead();
 
-  // GitHub #951: at a chunk's start, the card idle: the room a readiness found missing made, the kept
-  // execs but the one readied for `key` destroyed as it needs, and, when the chunk readies the next
-  // one's exec (`readies_next`) or a readiness found no room, a slot freed for it. A destroy waits
-  // for the card's work in the served process, so none is made while the card works.
-  void make_room(const Key &key, bool readies_next);
+  // GitHub #951: before a chunk runs eagerly, the card idle: the room a readiness found missing made
+  // and, when the chunk readies the next one's exec (`readies_next`), a slot freed for it (run does
+  // the same before its launch, keeping the exec it launches). A destroy waits for the card's work in
+  // the served process, so none is made while the card works.
+  void before_eager(bool readies_next);
 
   // A chunk whose graph failed ran eagerly and did not fail: the load's graphs are off from now on.
   void fail(const std::string &why);
@@ -245,6 +245,10 @@ class PrefillGraphs {
   // least recently used first; without, an empty slot the exec fits in beside the kept ones. Null
   // when it does not fit beside `keep`'s.
   Slot *room_for(std::size_t nodes, const Slot *keep, bool may_destroy);
+  // GitHub #951: the card idle, `keep` the exec about to launch (or none): the kept execs but `keep`
+  // destroyed, the least recently used first, as the room a readiness found missing needs, and one
+  // more if no slot is free for the next chunk's exec where `readies_next` or that readiness asks.
+  void make_room(const Slot *keep, bool readies_next);
 
   Slot slots_[kSlots];
   bool on_ = true;

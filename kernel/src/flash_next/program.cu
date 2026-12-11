@@ -2205,13 +2205,13 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       // launches before it as an eager chunk's does (#837).
       const PrefillGraphs::Key key =
           graphable ? chunk_key(position, chunk, late, fn.program_calls) : PrefillGraphs::Key{};
-      // GitHub #951: the card idle before the chunk's launches: the room a readiness found missing, and
-      // a slot for the next chunk's exec where this one readies it (below: its span's last chunk, a
-      // span that draws nothing, the next span named or this chunk of the load's widest width).
-      if (graphable) {
-        const bool widest_now = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
-        fn.prefill_graphs.make_room(key, last && !draws && (options->next_span_tokens != 0 || widest_now));
-      }
+      // GitHub #951: whether this chunk readies the next one's exec (below: its span's last chunk, a span
+      // that draws nothing, the next span named or this chunk of the load's widest width), for which
+      // the room is made before its launch, the card idle.
+      const bool readies_next =
+          graphable && last && !draws &&
+          (options->next_span_tokens != 0 ||
+           chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens)));
       // GitHub #934: a chunk of the load's widest width, its solo width under the solo read's loan, is
       // instantiated at its call where no kept exec has its shape, as every graphed chunk was before.
       const bool widest = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
@@ -2248,8 +2248,8 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
         delivered = true;
       };
       const int32_t graph_ran =
-          graphed ? fn.prefill_graphs.run(stream, fn.residency, key, widest, eager, before_fresh_launch, &readied,
-                                          &graph_error)
+          graphed ? fn.prefill_graphs.run(stream, fn.residency, key, widest, readies_next, eager, before_fresh_launch,
+                                          &readied, &graph_error)
                   : PrefillGraphs::kNoExec;
       const bool ran_graph = graph_ran == 0;
       if (ran_graph && late) {
@@ -2260,8 +2260,10 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
           return false;
         }
       }
-      // A chunk that did not run as a graph takes its rows in line.
+      // A chunk that did not run as a graph takes its rows in line; before its launches, the card idle,
+      // the room the next chunk's readiness needs (GitHub #951).
       fn.late_rows.after_launch = fn.late_rows.gated = false;
+      if (!ran_graph && graphable) fn.prefill_graphs.before_eager(readies_next);
       const int32_t forwarded = ran_graph ? 0 : eager(&error);
       const bool asked = fn.late_rows.source == nullptr;
       fn.late_rows = FlashNextModel::LateRows{};
