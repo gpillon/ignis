@@ -380,6 +380,8 @@ pub struct IgnisPrefillGraphStats {
     pub on: u32,
     pub slots: u32,
     pub off_reason: [u8; 256],
+    /// GitHub #951: chunks whose forward ran eagerly.
+    pub eager: u64,
 }
 
 impl Default for IgnisPrefillGraphStats {
@@ -397,6 +399,7 @@ impl Default for IgnisPrefillGraphStats {
             on: 0,
             slots: 0,
             off_reason: [0; 256],
+            eager: 0,
         }
     }
 }
@@ -471,12 +474,14 @@ mod tests {
     }
 
     /// GitHub #878: `ignis_prefill_graph_stats`, nine u64, two u32 and the
-    /// 256-byte reason; the leaf pins the same numbers.
+    /// 256-byte reason, then GitHub #951's u64; the leaf pins the same
+    /// numbers.
     #[test]
     fn the_prefill_graph_stats_mirror_is_the_leaf_structs_layout() {
-        assert_eq!(std::mem::size_of::<IgnisPrefillGraphStats>(), 336);
+        assert_eq!(std::mem::size_of::<IgnisPrefillGraphStats>(), 344);
         assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, on), 72);
         assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, off_reason), 80);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, eager), 336);
     }
 
     /// GitHub #836: `ignis_launch_wait`, seven arrays of three u64 (the last

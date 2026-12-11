@@ -40,7 +40,7 @@ use ignis_artifact::{Device, Reader};
 use ignis_core::chain_timing::{self, Part};
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next::{build_residency, DeviceWeights, EngineOptions};
-use ignis_core::flash_next_counters::FlashNextCounterSource;
+use ignis_core::flash_next_counters::{FlashNextCounterSource, PrefillGraphCounters};
 use ignis_core::model_load::{self, Model as CoreModel};
 use ignis_core::ngram::NgramContext;
 use ignis_core::ngram_table::{GatherGate, NgramTable, PendingRows};
@@ -348,16 +348,26 @@ impl FlashNextLeaf {
         Ok(())
     }
 
+    /// GitHub #951: what the load's prompt chunk graphs did, stored after
+    /// each span for the metrics (`kernel/src/flash_next/prefill_graph.h`).
     /// GitHub #878: a prompt chunk whose graph failed ran eagerly, and so do
-    /// the load's later chunks (`kernel/src/flash_next/prefill_graph.h`): said
-    /// once, after the span it happened in, with why.
-    fn say_if_prefill_graphs_went_off(model: &FlashNextModel) {
+    /// the load's later chunks: said once, after the span it happened in,
+    /// with why.
+    fn note_prefill_graphs(&self, model: &FlashNextModel) {
         use std::sync::atomic::Ordering;
-        if model.prefill_graphs_off_said.load(Ordering::Relaxed) {
-            return;
-        }
         let Ok(graphs) = step::flash_next_prefill_graphs(&model.model, None) else { return };
-        if graphs.failed == 0 {
+        let nanos = |took: std::time::Duration| u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        self.counters.prefill_graphs().store(&PrefillGraphCounters {
+            graphed: graphs.graphed,
+            eager: graphs.eager,
+            failed: graphs.failed,
+            instantiated: graphs.instantiated,
+            updated: graphs.updated,
+            capture_nanos: nanos(graphs.capture),
+            update_nanos: nanos(graphs.update),
+            instantiate_nanos: nanos(graphs.instantiate),
+        });
+        if graphs.failed == 0 || model.prefill_graphs_off_said.load(Ordering::Relaxed) {
             return;
         }
         model.prefill_graphs_off_said.store(true, Ordering::Relaxed);
@@ -660,7 +670,7 @@ impl FlashNextLeaf {
         )
         .map_err(|e| ("prefill", e))?;
         Self::ran_on_the_gpu(model);
-        Self::say_if_prefill_graphs_went_off(model);
+        self.note_prefill_graphs(model);
         sequence.context = context;
         sequence.drafts.clear();
         if let Some(redirect) = redirect.as_deref_mut() {
