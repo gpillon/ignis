@@ -75,7 +75,7 @@ void PrefillGraphs::retire(Slot &slot) {
   counted_.exec_bytes = kept_bytes(nullptr);
 }
 
-PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep) {
+PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep, bool may_destroy) {
   // The slot: an empty one, else the least recently used, never `keep`.
   Slot *slot = nullptr;
   for (Slot &s : slots_) {
@@ -86,7 +86,9 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
       slot = &s;
     }
   }
+  if (slot != nullptr && slot->exec != nullptr && !may_destroy) return nullptr;
   if (slot == nullptr || budget_ == 0) return slot;
+  if (!may_destroy) return kept_bytes(slot) + estimate(nodes) <= budget_ || keep == nullptr || keep->exec == nullptr ? slot : nullptr;
   // The others but `keep`'s destroyed, the least recently used first, until it fits.
   const auto fits = [&] { return kept_bytes(slot) + estimate(nodes) <= budget_; };
   while (!fits()) {
@@ -101,6 +103,24 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
   }
   // An exec alone is instantiated whatever its estimate: the line is the most there is.
   return fits() || keep == nullptr || keep->exec == nullptr ? slot : nullptr;
+}
+
+void PrefillGraphs::make_room(const Key &key) {
+  if (wanted_ == 0) return;
+  const std::size_t nodes = wanted_;
+  wanted_ = 0;
+  if (budget_ == 0) return;
+  // The exec this chunk launches, readied for it, stays; the others go, the least recently used
+  // first, until the exec wanted fits beside it.
+  const Slot *keep = readied(key) && ahead_.slot >= 0 ? &slots_[ahead_.slot] : nullptr;
+  while (kept_bytes(nullptr) + estimate(nodes) > budget_) {
+    Slot *victim = nullptr;
+    for (Slot &s : slots_) {
+      if (s.exec != nullptr && &s != keep && (victim == nullptr || s.last_use < victim->last_use)) victim = &s;
+    }
+    if (victim == nullptr) break;
+    retire(*victim);
+  }
 }
 
 void PrefillGraphs::set_on(bool on) {
@@ -324,7 +344,7 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
     // Instantiated from the capture in place of the exec whose update was refused, or in the slot
     // the budget makes room in (no exec runs at a call), and uploaded on the chunk's stream.
     if (slot != nullptr) retire(*slot);
-    slot = room_for(nodes, nullptr);
+    slot = room_for(nodes, nullptr, true);
     const auto at = std::chrono::steady_clock::now();
     if (slot == nullptr || !instantiate(*slot, graph, nodes, stream, why)) {
       if (slot == nullptr) *why = "no slot for the chunk's exec";
@@ -383,20 +403,20 @@ void PrefillGraphs::ready_ahead(cudaStream_t stream, ignis_residency *residency,
     }
   }
   if (!ready) {
-    // An exec whose update was refused is instantiated in its place, unless it runs; else in the
-    // slot the budget makes room in beside the one running (bench_prefill_graph_launch.cu `memory`:
-    // a destroy beside the card's work does not wait for it).
+    // In an empty slot whose exec fits the budget beside the ones kept: nothing is destroyed here, a
+    // destroy while the card works waits for that work in the served process (round 3's served
+    // capture: 98-558 ms, though not in bench_prefill_graph_launch.cu's).
     Slot *running = running_ >= 0 ? &slots_[running_] : nullptr;
-    if (slot != nullptr && slot != running) retire(*slot);
-    slot = room_for(nodes, running);
+    slot = room_for(nodes, running, false);
     if (slot == nullptr) {
-      // GitHub #951: no room beside the exec running: the chunk named runs eagerly at its call (run),
-      // which readies the one after it with nothing running.
+      // GitHub #951: no room: the chunk named runs eagerly at its call (run), whose start, the card
+      // idle, destroys what the room needs (make_room), so the one after it is readied.
       cudaGraphDestroy(graph);
       ahead_.ready = true;
       ahead_.key = key;
       ahead_.slot = -1;
       ahead_.nodes = nodes;
+      wanted_ = nodes;
       counted_.ahead_nanos += nanos_since(began);
       return;
     }

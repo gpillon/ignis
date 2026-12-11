@@ -130,6 +130,17 @@ impl WidthTimes {
     pub fn of(&self, tokens: u32) -> Option<Duration> {
         self.latest.iter().find(|span| span.tokens == tokens).map(|span| span.took)
     }
+
+    /// The time a lone call of `tokens` is taken to take where none of its
+    /// width was timed: on the line through the latest calls of the two
+    /// timed widths nearest it (none below 0); `None` with fewer than two.
+    pub fn line(&self, tokens: u32) -> Option<Duration> {
+        let mut near: Vec<TimedSpan> = self.latest.clone();
+        near.sort_by_key(|span| span.tokens.abs_diff(tokens));
+        let (a, b) = (near.first()?, near.get(1)?);
+        let slope = (b.took.as_secs_f64() - a.took.as_secs_f64()) / (f64::from(b.tokens) - f64::from(a.tokens));
+        Some(Duration::from_secs_f64((a.took.as_secs_f64() + slope * (f64::from(tokens) - f64::from(a.tokens))).max(0.0)))
+    }
 }
 
 impl SoloRead {
@@ -174,13 +185,16 @@ impl SoloRead {
     /// GitHub #951: the time a span of `width` tokens in flight is taken to
     /// take for [`SoloRead::next_width`]: the latest lone call of its width's
     /// (`widths`, any read's: a read's spans of a width take about the same at
-    /// the same context), else [`SoloAdapt::predicted`] from the read's own
-    /// spans; for a width the operator named, any time (its widths do not
-    /// follow times). `None` when nothing predicts it.
+    /// the same context), else on the line through the two timed widths
+    /// nearest it ([`WidthTimes::line`]: a read's first chunk, which moves its
+    /// experts in cold, overstates the time a token of the wider spans after
+    /// it), else [`SoloAdapt::predicted`] from the read's own spans; for a
+    /// width the operator named, any time (its widths do not follow times).
+    /// `None` when nothing predicts it.
     pub fn in_flight(&self, chunk: u32, width: u32, times: &SpanTimes, widths: &WidthTimes) -> Option<Duration> {
         match &self.adapt {
             None => Some(Duration::ZERO),
-            Some(adapt) => widths.of(width).or_else(|| adapt.predicted(chunk, times, width)),
+            Some(adapt) => widths.of(width).or_else(|| widths.line(width)).or_else(|| adapt.predicted(chunk, times, width)),
         }
     }
 

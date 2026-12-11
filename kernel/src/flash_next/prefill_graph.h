@@ -44,12 +44,13 @@
 // it only when the execs alive need more, so the line holds the execs alive at once: an exec is
 // estimated at its node count times what a node took, the memory over the nodes alive when it last
 // grew (one exec alone is always instantiated), and a readiness whose exec would pass the line
-// beside the one running
-// destroys the others (a destroy beside the card's work does not wait for it, the same probe) and,
-// if that is not room enough, leaves its chunk to run eagerly at its call -- cheaper for the card
-// than an instantiation there -- and the chunk after it is readied with nothing running. A readied
-// exec is uploaded on a stream of its own: an upload on the stream the card works on waits for that
-// work to end (the same probe), which put a new shape's upload after the span before it.
+// beside the kept ones leaves its chunk to run eagerly at its call -- cheaper for the card than an
+// instantiation there -- whose start, the card idle, destroys the execs the room needs
+// (make_room): a destroy while the card works waits for that work in the served process (round 3's
+// served capture, 98-558 ms a destroy, though not in the probe), so none is made then; the chunk
+// after it is readied with that room. A readied exec is uploaded on a stream of its own: an upload
+// on the stream the card works on waits for that work to end (the same probe), which put a new
+// shape's upload after the span before it.
 //
 // What the forward may launch: what a graph may hold. Kernels, device-to-device copies and
 // memsets, event records and waits on streams forked from the chunk's, copies from page-locked
@@ -194,6 +195,11 @@ class PrefillGraphs {
   // Forgets the exec readied ahead (counted missed when one was).
   void drop_ahead();
 
+  // GitHub #951: at a chunk's start, the card idle: the room a readiness found missing made, the kept
+  // execs but the one readied for `key` destroyed as it needs. A destroy waits for the card's work in
+  // the served process, so none is made while the card works.
+  void make_room(const Key &key);
+
   // A chunk whose graph failed ran eagerly and did not fail: the load's graphs are off from now on.
   void fail(const std::string &why);
 
@@ -233,10 +239,11 @@ class PrefillGraphs {
   uint64_t estimate(std::size_t nodes) const;
   uint64_t kept_bytes(const Slot *except) const;
   void retire(Slot &slot);
-  // Room made for an exec of `nodes` in the budget by destroying the kept execs but `keep`'s, the
-  // least recently used first, as few as it needs; `slot` the one to instantiate it in, or null
-  // when even then it would not fit beside `keep`'s.
-  Slot *room_for(std::size_t nodes, const Slot *keep);
+  // The slot an exec of `nodes` is instantiated in within the budget, never `keep`'s: with
+  // `may_destroy` (the card idle), the kept execs but `keep`'s destroyed as the room needs, the
+  // least recently used first; without, an empty slot the exec fits in beside the kept ones. Null
+  // when it does not fit beside `keep`'s.
+  Slot *room_for(std::size_t nodes, const Slot *keep, bool may_destroy);
 
   Slot slots_[kSlots];
   bool on_ = true;
@@ -257,6 +264,7 @@ class PrefillGraphs {
   // the instantiations took of it in all (the driver keeps it), and the stream readied execs are
   // uploaded on, with the event a launch waits for.
   uint64_t budget_ = 0;
+  std::size_t wanted_ = 0;  // the nodes of an exec a readiness found no room for (make_room)
   double node_bytes_ = 0;
   uint64_t taken_ = 0;
   cudaStream_t upload_stream_ = nullptr;

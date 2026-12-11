@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use ignis_core::compute::{QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};
 use ignis_core::scheduler::{Compute, DecodeJob, DecodeOutcome, PrefillJob, PrefillOutcome};
-use ignis_core::solo_read::{SoloAdapt, SoloRead, SpanTimes};
+use ignis_core::solo_read::{SoloAdapt, SoloRead, SpanTimes, WidthTimes};
 use ignis_core::types::{ComputeError, DecodeParams, RequestClass, RequestInput, RequestState, SchedEvent};
 use ignis_core::{Clock, ConcreteScheduler, MockCompute, Scheduler, SchedulerConfig};
 
@@ -381,6 +381,18 @@ fn a_lone_read_s_call_names_the_span_it_takes_next() {
     }).collect();
     assert!(ends.contains(&49_984), "a span ends at the publish point: {spans:?}");
     assert_eq!(named(&hints), next, "each call names the span after it, cut where its job is: {hints:?}");
+
+    // A width no lone call has taken yet is timed on the line through the two
+    // timed widths nearest it.
+    let mut widths = WidthTimes::default();
+    assert_eq!(widths.line(4096), None, "nothing timed");
+    widths.record(CHUNK, Duration::from_millis(300));
+    assert_eq!(widths.line(4096), None, "one width timed");
+    widths.record(SOLO, Duration::from_millis(1000));
+    widths.record(8192, Duration::from_millis(600));
+    let ms = |d: Option<Duration>| d.map(|d| (d.as_secs_f64() * 1000.0).round() as u64);
+    assert_eq!(ms(widths.line(4096)), Some(400), "between 2,048 and 8,192");
+    assert_eq!(ms(widths.line(12_288)), Some(800), "between 8,192 and 16,384");
 
     // A width the operator named: the solo width after the first chunk.
     let (mut sched, compute) = served(SM_36, Some(SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, adapt: None }));
