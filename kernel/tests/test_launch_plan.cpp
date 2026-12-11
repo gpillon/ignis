@@ -2,7 +2,7 @@
 // is a pure function of the device record (kernel/src/launch_plan.h): the QSA indexer's wave and its
 // prompt score's grid, the dense products' 16-bit route (the tiled form's tile, the portable form's
 // grid), their FP8 route's tile, the trellis experts' 8-bit prompt route, the QSA sparse attend's
-// prompt forms and the hyper-connection mixes' 8-bit products (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
+// prompt forms, the hyper-connection mixes' 8-bit products and their prompt norm's loop (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
 // with 32 MiB of L2 (the RTX 5060 Ti's figures, the card spec #954 projects onto), at the shapes the
 // stages run; every expected value is worked out by hand from the rule each plan states, and on the
 // RTX 5090 it is the grid each kernel launched before #955.
@@ -281,6 +281,37 @@ void hc8_case() {
   }
 }
 
+// The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the
+// kernel's CTAs an SM, ceil(rows / 2)), its two groups a CTA walking the rest of the wave's rows, no row
+// loaded ahead (#958's timed session). Its 98,304 bytes of shared memory hold one CTA an SM on both cards
+// (the occupancy the runtime reports, an input); 0 where they do not fit: no loop.
+void hc_row_loop_case() {
+  const struct {
+    const Card &card;
+    int32_t ctas_per_sm, rows;
+    uint32_t ctas;
+    int32_t ahead;
+    const char *what;
+  } cases[] = {
+      {kCards[0], 1, 1024, 170, 0, "a 1,024-row wave: 512 groups' worth > 170 CTAs, 3 or 4 rows a group"},
+      {kCards[0], 1, 340, 170, 0, "340 rows: 170 CTAs, a row a group"},
+      {kCards[0], 1, 341, 170, 0, "341 rows: 171 > 170, one group walks two"},
+      {kCards[0], 1, 16, 8, 0, "16 rows: 8 CTAs"},
+      {kCards[0], 1, 5, 3, 0, "5 rows: 3 CTAs, a group idle"},
+      {kCards[0], 0, 1024, 0, 0, "the kernel does not fit: no loop"},
+      {kCards[1], 1, 1024, 36, 0, "a 1,024-row wave: 36 CTAs, 14 or 15 rows a group"},
+      {kCards[1], 1, 72, 36, 0, "72 rows: 36 CTAs, a row a group"},
+      {kCards[1], 1, 73, 36, 0, "73 rows: 37 > 36"},
+      {kCards[1], 1, 16, 8, 0, "16 rows: 8 CTAs"},
+  };
+  for (const auto &c : cases) {
+    const lp::HcRowLoopPlan p = lp::hc_row_loop_plan(c.card.record, c.ctas_per_sm, c.rows);
+    expect(p.ctas == c.ctas && p.ahead == c.ahead,
+           at(c.card, std::string("HC norm loop, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, " +
+                          std::to_string(p.ahead) + " row ahead"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -291,6 +322,7 @@ int main() {
   experts_w8a8_case();
   sparse_prompt_case();
   hc8_case();
+  hc_row_loop_case();
   if (failures != 0) {
     std::fprintf(stderr, "ignis_kernel_launch_plan_test: %d failure(s)\n", failures);
     return 1;

@@ -50,14 +50,13 @@
 //
 // --stage 1 (GitHub #958) times the stage a prompt chunk's mixes are: at 1,024 rows (one wave), 2,048 and
 // 8,192 (a chunk's call), or --rows, each arm (--arms, a mask: 1 FP8, 2 INT8, 4 BF16) and each call (the mix,
-// after an inject, after a MoE block's combine and inject) on the route before #958 (fn_hc_set_row_norm
-// off: the norm one CTA a (row, stream) writing the normed rows, the combine on its own, the up
-// product's whole-tile runs), on #958's with the up product rebuilding the normed rows
-// (fn_hc_set_row_norm_rebuild on), and on #958's default (the normed rows written and read), alternated
-// `--passes` times, the lower and the higher (the change column: rebuilt against before); the
-// residual each call reads cycles through eight buffers, past the L2. Then each 8-bit arm's up product
-// alone on a wave in its three forms (#943's, half-tile runs, the normed rows rebuilt). --capture 1
-// instead runs each arm's three calls once on each route, eagerly, for Nsight Compute.
+// after an inject, after a MoE block's combine and inject) with #958's first norm (round 1: one CTA a row,
+// fn_hc_set_row_norm_loop off) and with its loop over rows (round 2, the default, on its plan for this
+// card), alternated `--passes` times, the lower and the higher (the change column: round 2 against round
+// 1); the residual each call reads cycles through eight buffers, past the L2. Then each 8-bit arm's up
+// product alone on a wave in its three forms (#943's, half-tile runs, the normed rows rebuilt). --capture 1
+// instead runs each arm's three calls once with round 1's norm, round 2's, and round 2's with a row loaded
+// ahead (the plan's no-go), eagerly, for Nsight Compute.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -496,8 +495,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
         for (int route = 0; route < 3; ++route) {
-          fn::fn_hc_set_row_norm(route != 0);
-          fn::fn_hc_set_row_norm_rebuild(route == 1);
+          fn::fn_hc_set_row_norm_loop(route != 0, 0, route == 2 ? 1 : -1);
           for (int kind = 0; kind < 3; ++kind) {
             if (!mix_call(kind, arms[a])) {
               std::fprintf(stderr, "a call failed: %s\n", fn::fn_last_error());
@@ -507,27 +505,22 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      fn::fn_hc_set_row_norm(true);
-      fn::fn_hc_set_row_norm_rebuild(false);
+      fn::fn_hc_set_row_norm_loop(true);
       std::printf("captured calls at %d rows\n", rows);
     } else {
-      std::printf("stage at %d rows (GitHub #958): us a call, the lower and the higher of %d passes, the route before "
-                  "#958 (fn_hc_set_row_norm off), #958's with the up product rebuilding the normed rows "
-                  "(fn_hc_set_row_norm_rebuild on), and #958's default (the normed rows written and read)\n", rows,
-                  passes);
-      std::printf("%6s %6s %10s %14s %14s %10s %14s\n", "rows", "arm", "call", "before us", "#958 rebuilt us", "change",
-                  "#958 us");
+      std::printf("stage at %d rows (GitHub #958): us a call, the lower and the higher of %d passes, the norm of round 1 "
+                  "(a CTA a row) and of round 2 (a loop over rows)\n", rows, passes);
+      std::printf("%6s %6s %10s %14s %14s %10s\n", "rows", "arm", "call", "round 1 us", "round 2 us", "change");
       const int n = std::max(kResiduals, calls * 256 / std::max(rows, 256) / 8);
-      double lo[3][3][3], hi[3][3][3];
+      double lo[3][3][2], hi[3][3][2];
       for (auto &a : lo) for (auto &b : a) for (double &v : b) v = 1e30;
       for (auto &a : hi) for (auto &b : a) for (double &v : b) v = 0.0;
       for (int pass = 0; pass < passes; ++pass) {
         for (int a = 0; a < 3; ++a) {
           if ((arms_mask >> a & 1) == 0) continue;
           for (int kind = 0; kind < 3; ++kind) {
-            for (int route = 0; route < 3; ++route) {
-              fn::fn_hc_set_row_norm(route != 0);
-              fn::fn_hc_set_row_norm_rebuild(route == 1);
+            for (int route = 0; route < 2; ++route) {
+              fn::fn_hc_set_row_norm_loop(route != 0);
               const double us = graph_us_per_call(n, replays, stream, [&] { return mix_call(kind, arms[a]); });
               lo[a][kind][route] = std::min(lo[a][kind][route], us);
               hi[a][kind][route] = std::max(hi[a][kind][route], us);
@@ -535,14 +528,13 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      fn::fn_hc_set_row_norm(true);
-      fn::fn_hc_set_row_norm_rebuild(false);
+      fn::fn_hc_set_row_norm_loop(true);
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
         for (int kind = 0; kind < 3; ++kind) {
-          std::printf("%6d %6s %10s %6.2f-%-7.2f %6.2f-%-7.2f %+9.1f%% %6.2f-%-7.2f\n", rows, arm_names[a], kinds[kind],
+          std::printf("%6d %6s %10s %6.2f-%-7.2f %6.2f-%-7.2f %+9.1f%%\n", rows, arm_names[a], kinds[kind],
                       lo[a][kind][0], hi[a][kind][0], lo[a][kind][1], hi[a][kind][1],
-                      100.0 * (lo[a][kind][1] / lo[a][kind][0] - 1.0), lo[a][kind][2], hi[a][kind][2]);
+                      100.0 * (lo[a][kind][1] / lo[a][kind][0] - 1.0));
         }
       }
       // The up product alone on one wave, its three forms: #943's (the normed rows, whole-tile runs),

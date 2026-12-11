@@ -102,7 +102,9 @@ constexpr int kRank = 256;
 constexpr double kEps = 1e-6;
 constexpr int kSegments = h8::kSegments;
 
-const char *name(PromptEightBit f) { return f == PromptEightBit::Int8 ? "INT8" : "FP8"; }
+const char *name(PromptEightBit f) {
+  return f == PromptEightBit::Int8 ? "INT8" : f == PromptEightBit::Fp8 ? "FP8" : "BF16";
+}
 
 uint32_t lcg(uint32_t &state) {
   state = state * 1664525U + 1013904223U;
@@ -1133,11 +1135,15 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
       }
       // 0: the route of this ticket with the rebuild (fn_hc_set_row_norm_rebuild on); 1: the route before
       // it; 2: the pending applied on its own first; 3: the route of this ticket (the normed rows written
-      // and read, the default).
-      Out out[4];
-      for (int arm = 0; arm < 4; ++arm) {
+      // and read, the default: since round 2 the norm's loop over rows, its plan for this card); 4: round
+      // 1's norm, a CTA a row (fn_hc_set_row_norm_loop off); 5, 6: the loop on a 36-SM card's plan, 36
+      // CTAs, with its next row loaded ahead and without.
+      constexpr int kArms = 7;
+      Out out[kArms];
+      for (int arm = 0; arm < kArms; ++arm) {
         fn::fn_hc_set_row_norm(arm != 1);
-        fn::fn_hc_set_row_norm_rebuild(arm != 3);
+        fn::fn_hc_set_row_norm_rebuild(arm < 3);
+        fn::fn_hc_set_row_norm_loop(arm != 4, arm >= 5 ? 36 : 0, arm == 5 ? 1 : arm == 6 ? 0 : -1);
         cuda_ok(cudaMemcpy(d_h, hidden.data(), hidden.size() * 2, cudaMemcpyHostToDevice), "reset hidden");
         cuda_ok(cudaMemcpy(d_acc, acc.data(), acc.size() * 8, cudaMemcpyHostToDevice), "reset acc");
         cuda_ok(cudaMemcpy(d_y, y_in.data(), y_in.size() * 2, cudaMemcpyHostToDevice), "reset y");
@@ -1164,13 +1170,17 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
       }
       fn::fn_hc_set_row_norm(true);
       fn::fn_hc_set_row_norm_rebuild(false);
+      fn::fn_hc_set_row_norm_loop(true);
       const bool moved = out[1].x != std::vector<uint16_t>(out[1].x.size(), 0xFFFF);
       check(moved, label + "the route before it wrote x (the comparison has power)");
-      for (int arm : {1, 2, 3}) {
+      for (int arm = 1; arm < kArms; ++arm) {
         if (kind == 0 && arm == 2) continue;
         const std::string other = arm == 1   ? "the route before it's"
                                   : arm == 2 ? "fn_hc_flush then fn_hc_mix's"
-                                             : "the default's (the normed rows written and read)";
+                                  : arm == 3 ? "the default's (the normed rows written and read)"
+                                  : arm == 4 ? "round 1's norm's (a CTA a row)"
+                                  : arm == 5 ? "the loop's on 36 CTAs, a row ahead,"
+                                             : "the loop's on 36 CTAs, no row ahead,";
         check(out[0].x == out[arm].x, label + "x is " + other + ", bit for bit");
         check(std::memcmp(out[0].inj.data(), out[arm].inj.data(), out[0].inj.size() * 4) == 0,
               label + "the injection weights are " + other + ", bit for bit");
@@ -1179,8 +1189,9 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
       }
       if (kind == 2) {
         check(out[0].acc == std::vector<long long>(out[0].acc.size(), 0), label + "the accumulator is zeroed");
-        // A prompt call past the narrow wave's rows takes the combine inside its norms: y stays as it was.
-        if (rows >= 65) {
+        // A prompt call past the narrow wave's rows takes the combine inside its norms on the 8-bit route:
+        // y stays as it was.
+        if (rows >= 65 && f != PromptEightBit::Off) {
           check(out[0].y == std::vector<uint16_t>(y_in.begin(), y_in.begin() + out[0].y.size()),
                 label + "the folded combine leaves y unwritten");
         }
@@ -1272,8 +1283,10 @@ int main() {
     std::fprintf(stderr, "FATAL: ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }
-  std::printf("the norm on one CTA a row (GitHub #958)\n");
-  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) row_norm_case(w, f, scratch);
+  std::printf("the norm on one CTA a row and in a loop over rows (GitHub #958)\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off}) {
+    row_norm_case(w, f, scratch);
+  }
   if (g_failed != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failed);
     return 1;
