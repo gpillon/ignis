@@ -1,14 +1,16 @@
 //! What a Flash-Next load counts beside the scheduler (GitHub #301, #302):
 //! its expert residency, as the device mirrors it into host memory
-//! ([`ResidencyMirror`]), the K-class pools' slots, and its n-gram table's
-//! rows ([`NgramCounts`]). A [`FlashNextCounterSource`] reads them on any
-//! thread with no CUDA call and no wait. The leaf builds it at open and does
-//! nothing for it after: a step costs the same whoever reads, or whether
-//! anyone does.
+//! ([`ResidencyMirror`]), the K-class pools' slots, its n-gram table's
+//! rows ([`NgramCounts`]), and (GitHub #951) its prompt chunk graphs
+//! ([`PrefillGraphCounts`], which the leaf stores after each prompt span). A
+//! [`FlashNextCounterSource`] reads them on any thread with no CUDA call and
+//! no wait. The leaf builds it at open and does nothing else for it: a step
+//! costs the same whoever reads, or whether anyone does.
 //!
 //! Numbers only: a reader that outlives the model holds none of the model's
 //! resources, and reads the last totals the model wrote.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::ngram_table::{NgramCounters, NgramCounts};
@@ -33,6 +35,49 @@ pub struct FlashNextCounters {
     /// lends and hand-backs, and what the hand-backs evicted and copied.
     pub lending: LendingCounters,
     pub ngram: NgramCounters,
+    pub prefill_graphs: PrefillGraphCounters,
+}
+
+/// GitHub #951: what a load's prompt chunk graphs did since the load
+/// (`kernel/src/flash_next/prefill_graph.h`), as the leaf last read them:
+/// the chunks whose forward ran as one captured graph and those that ran
+/// eagerly, the graphs that failed, the execs instantiated and updated in
+/// place, and the host's time capturing, updating and instantiating them,
+/// which the card spends with nothing in flight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefillGraphCounters {
+    pub graphed: u64,
+    pub eager: u64,
+    pub failed: u64,
+    pub instantiated: u64,
+    pub updated: u64,
+    pub capture_nanos: u64,
+    pub update_nanos: u64,
+    pub instantiate_nanos: u64,
+}
+
+/// Where the leaf stores [`PrefillGraphCounters`] after a prompt span, and a
+/// reader reads the last it stored.
+#[derive(Debug, Default)]
+pub struct PrefillGraphCounts {
+    each: [AtomicU64; 8],
+}
+
+impl PrefillGraphCounts {
+    pub fn store(&self, counters: &PrefillGraphCounters) {
+        let c = counters;
+        let values =
+            [c.graphed, c.eager, c.failed, c.instantiated, c.updated, c.capture_nanos, c.update_nanos, c.instantiate_nanos];
+        for (series, value) in self.each.iter().zip(values) {
+            series.store(value, Ordering::Relaxed);
+        }
+    }
+
+    pub fn read(&self) -> PrefillGraphCounters {
+        let [graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos] =
+            self.each.each_ref().map(|series| series.load(Ordering::Relaxed));
+        PrefillGraphCounters { graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos }
+    }
 }
 
 /// Where a reader reads a Flash-Next load's counters.
@@ -41,6 +86,7 @@ pub struct FlashNextCounterSource {
     classes: ClassSet,
     slots_capacity: [u32; KClass::COUNT],
     ngram: Arc<NgramCounts>,
+    prefill_graphs: PrefillGraphCounts,
 }
 
 impl std::fmt::Debug for FlashNextCounterSource {
@@ -56,7 +102,12 @@ impl FlashNextCounterSource {
     pub fn new(
         residency: Arc<ResidencyMirror>, classes: ClassSet, slots_capacity: [u32; KClass::COUNT], ngram: Arc<NgramCounts>,
     ) -> Self {
-        Self { residency, classes, slots_capacity, ngram }
+        Self { residency, classes, slots_capacity, ngram, prefill_graphs: PrefillGraphCounts::default() }
+    }
+
+    /// GitHub #951: where the leaf stores its prompt chunk graphs' counters.
+    pub fn prefill_graphs(&self) -> &PrefillGraphCounts {
+        &self.prefill_graphs
     }
 
     /// What the device and the table last wrote: the capacity at load until
@@ -74,6 +125,7 @@ impl FlashNextCounterSource {
             transfers,
             lending,
             ngram: self.ngram.read(),
+            prefill_graphs: self.prefill_graphs.read(),
         }
     }
 
@@ -134,5 +186,27 @@ mod tests {
         mirror.store_lending(&lending);
         let reading = source.read();
         assert_eq!((reading.slots_capacity, reading.transfers, reading.lending), (lent, 0, lending));
+    }
+
+    /// GitHub #951: the prompt chunk graphs' counters the leaf stored, each
+    /// series on its own; zeros before the first span.
+    #[test]
+    fn a_source_reads_the_prompt_chunk_graphs_the_leaf_stored() {
+        let source = FlashNextCounterSource::new(
+            Arc::new(ResidencyMirror::new()), ClassSet::Trellis, [0; KClass::COUNT], Arc::new(NgramCounts::default()),
+        );
+        assert_eq!(source.read().prefill_graphs, PrefillGraphCounters::default());
+        let stored = PrefillGraphCounters {
+            graphed: 31,
+            eager: 2,
+            failed: 0,
+            instantiated: 2,
+            updated: 29,
+            capture_nanos: 133_000_000,
+            update_nanos: 40_000_007,
+            instantiate_nanos: 21_000_000,
+        };
+        source.prefill_graphs().store(&stored);
+        assert_eq!(source.read().prefill_graphs, stored);
     }
 }

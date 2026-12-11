@@ -303,14 +303,25 @@ struct FlashNextModel {
   // host block its fill writes, set by program_prefill for that chunk alone and taken (cleared) by
   // the forward; and the page-locked block the chunk's rows go to the card from, made by the first
   // deferred span.
+  // GitHub #951: a graphed chunk's (`after_launch`) are filled after its launch, the forward under
+  // its capture gating them (`gated`) at late_gate.
   struct LateRows {
     const ignis_ngram_rows_source *source = nullptr;
     uint8_t *host = nullptr;
     std::size_t span_bytes = 0;
     std::size_t chunk_bytes = 0;
+    bool after_launch = false;
+    bool gated = false;
+    // Filled already (before a fresh exec's first launch), and how: a run after a launch that
+    // failed takes them from the page-locked block instead of filling again.
+    bool filled = false;
+    std::string fill_error;
   };
   LateRows late_rows;
   std::unique_ptr<ninfer::PinnedHostBuffer> late_rows_pinned;
+  // GitHub #951: the host block a span of one chunk's fill writes, made with the page-locked one.
+  std::unique_ptr<uint8_t[]> late_rows_host;
+  LateRowsGate late_gate;
   // GitHub #878: a chunk of the full prefill width with no media, no rope delta and no drafter
   // taps runs its forward as one graph captured for it (prefill_graph.h), on from the load.
   PrefillGraphs prefill_graphs;

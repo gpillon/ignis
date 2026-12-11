@@ -456,6 +456,14 @@ the other. They are no configuration fields: `GET /v1/config` and
   nothing to switch. A Qwen4-35B-A3B load reads it at each load; any other
   value refuses that load, naming the variable. Flash-Next and the 27B never
   read it.
+- `IGNIS_PREFILL_GRAPHS=0`, from 0.12.0, runs every prompt chunk of a
+  Flash-Next or Qwen4-35B-A3B load kernel by kernel, where unset, or `1`, a
+  chunk of the load's widest width with no image runs as one captured graph
+  ([the VRAM plan](../concepts/vram-plan.md#what-the-plan-counts)): the same
+  kernels on the same arguments, so the same output, the comparison a
+  measurement of the graphs needs (GitHub #951). The metrics count the chunks
+  each way (`ignis_prefill_chunks_total`). Read at each model load; any other
+  value refuses the load, naming the variable. The 27B never reads it.
 - `IGNIS_NVFP4_PROMPT_SCALES=token|static` picks, at each load of
   Qwen4-35B-A3B's NVFP4 file, the scale its routed experts quantize a prompt
   row's activations by, the gate and up input and the down input alike:
