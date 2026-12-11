@@ -1117,6 +1117,12 @@ target_link_libraries(ignis_kernel_moe_bench PRIVATE ignis_kernel ignis_vendor)
 add_executable(ignis_kernel_moe_bench_qwen4 bench_moe.cu)
 target_compile_definitions(ignis_kernel_moe_bench_qwen4 PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_link_libraries(ignis_kernel_moe_bench_qwen4 PRIVATE ignis_kernel ignis_vendor)
+# GitHub #959: the split gate/up's producer-rate probe, the split tile's producer loop with the
+# kernel's conditions added one at a time. A tool and NOT a CTest; timing wants the card to itself.
+add_executable(ignis_kernel_moe_split_producer_bench bench_moe_split_producer.cu)
+target_include_directories(ignis_kernel_moe_split_producer_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_moe_split_producer_bench PRIVATE CUDA::cudart)
+set_target_properties(ignis_kernel_moe_split_producer_bench PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 # GitHub #849: Qwen4-35B-A3B's NVFP4 decode kernel against the trellis one on one layer's real
 # records of each file and real routing, per call, from the DRAM and from the L2. A tool and NOT a
 # CTest; timing wants the card to itself.
