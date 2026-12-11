@@ -395,20 +395,25 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
-- `IGNIS_MOE_PREFILL=w8a8|f16` picks, at each Qwen4-35B-A3B or Flash-Next
+- `IGNIS_MOE_PREFILL=w8a8|w8a8-split|f16` picks, at each Qwen4-35B-A3B or Flash-Next
   load, the kernels its routed experts read a prompt with: on the integer MMA,
   each trellis weight and each rotated input rounded to 8 bits (`w8a8`, the
   value when unset on Qwen4-35B-A3B's trellis file, from 0.12.0), or the f16
   kernels of earlier releases (`f16`, the value when unset on Flash-Next): the
-  comparison a speed or quality measurement of the two needs. `w8a8` is
-  Qwen4-35B-A3B's alone: a Flash-Next load refuses it, naming the variable.
+  comparison a speed or quality measurement of the two needs. `w8a8-split`
+  (from 0.12.0, GitHub #959) gives `w8a8`'s bits on kernels whose warps split the
+  work, some decoding the weights while the others multiply, for a speed
+  comparison of the two schedules; on a card whose SM cannot hold two of their
+  CTAs it runs `w8a8`'s kernels. `w8a8` and `w8a8-split` are
+  Qwen4-35B-A3B's alone: a Flash-Next load refuses them, naming the variable.
   The MTP head's own expert layer takes `f16`, and the NVFP4 file's experts
   their own prompt kernels, whatever the variable says. Any other value
   refuses the load, naming the variable. The integer route is held to its own fp64 bound, and to
   the same bits wherever a prompt is cut into chunks, by
   `ignis_kernel_moe_experts_test` at both models' sizes, which also holds its
   accumulator at each width to the digest the route's first kernels wrote: a
-  faster schedule of the route keeps every bit (GitHub #940).
+  faster schedule of the route keeps every bit (GitHub #940), the split kernels
+  included.
 - `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
   load's prompt chunks the router of earlier releases back, the comparison a
   speed or KLD measurement of the router needs (GitHub #930); the 0.11
@@ -439,23 +444,29 @@ the other. They are no configuration fields: `GET /v1/config` and
   whatever the variable says (the full-rate rule): there it has nothing to
   switch. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any other
   value refuses that load, naming the variable. A 27B load never reads it.
-- `IGNIS_FN_PROMPT_PAIRS=1`, from 0.12.0 (the 0.11 releases do not read
-  it), gives Qwen4-35B-A3B's prompt chunks on
-  hq-e8-2b KV past the first 2,051 tokens a sparse attention that attends
-  two neighbouring rows together, the keys both rows list read once for both
-  (GitHub #932), the comparison a speed or quality measurement of the pairs
-  needs. Unset, or `0`, a chunk attends one query row at a time, as before.
-  The two compute the same attention, but under `1` each row's softmax steps
-  over other groups of keys, so the logits move in their last bits. A row
-  whose neighbour is outside the chunk keeps the one-row form's bits
-  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`), so under `1` a
-  chunk cut between two neighbours moves both rows' bits, as a cut off the
-  gated delta net's 64-token steps moves a prompt's anyway. The pairs run on
+- `IGNIS_FN_PROMPT_UNION=0`, from 0.12.0, gives Qwen4-35B-A3B's prompt
+  chunks on hq-e8-2b KV past the first 2,048 tokens back the sparse attention
+  that attends one query row at a time, the comparison a speed or quality
+  measurement of the groups needs (GitHub #949). Unset, a chunk attends its
+  rows in groups of neighbouring rows, the keys any row of a group lists read
+  once for the whole group, the group's size the one the card's SM count, L2
+  size and compute capability give it (pairs on the RTX 5090). `2`, `4` or
+  `8` names the size whatever the card, so one card measures the size
+  another card takes. The groups compute the same attention as one row at a
+  time, but each row's softmax steps over other groups of keys, so the
+  logits move in their last bits. A group's rows start at a multiple of its
+  size, which divides the 64-token steps prompt chunks are cut on, so a cut
+  on those steps keeps every row's bits; a cut off them moves the bits of
+  the group it splits, as it moves the gated delta net's anyway. A row whose
+  group has no other row in the chunk, and every row of the first 2,048
+  tokens, keeps the one-row form's bits
+  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`). The groups run on
   an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40 card attends one row
   at a time whatever the variable says (the full-rate rule), so there it has
-  nothing to switch. A Qwen4-35B-A3B load reads it at each load; any other
-  value refuses that load, naming the variable. Flash-Next and the 27B never
-  read it.
+  nothing to switch. It replaces 0.12.0-beta.1's `IGNIS_FN_PROMPT_PAIRS=1`,
+  now `IGNIS_FN_PROMPT_UNION=2`. A Qwen4-35B-A3B load reads it at each load;
+  any other value refuses that load, naming the variable. Flash-Next and the
+  27B never read it.
 - `IGNIS_FP8_W8A8_PERSISTENT=0`, from 0.12.0 (the 0.11 releases do not read
   it), gives Qwen4-35B-A3B's five dense products on FP8 activations (the
   gated delta net's qkv, z and output projections, the attention's query and

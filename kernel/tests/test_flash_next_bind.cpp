@@ -505,12 +505,12 @@ int main() {
     };
     const std::string bound = plan(nullptr);
     check(bound == "(planned)", "the load ABI plans a complete Flash-Next set: got \"" + bound + "\"");
-    // GitHub #932: Flash-Next runs no Pairs form, so it plans whatever IGNIS_FN_PROMPT_PAIRS says.
-    set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
-    const std::string pairs_switch = plan(nullptr);
-    set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
-    check(pairs_switch == "(planned)",
-          "Flash-Next plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + pairs_switch + "\"");
+    // GitHub #949: Flash-Next runs no Union form, so it plans whatever IGNIS_FN_PROMPT_UNION says.
+    set_environment("IGNIS_FN_PROMPT_UNION", "3");
+    const std::string union_switch = plan(nullptr);
+    set_environment("IGNIS_FN_PROMPT_UNION", nullptr);
+    check(union_switch == "(planned)",
+          "Flash-Next plans whatever IGNIS_FN_PROMPT_UNION says: got \"" + union_switch + "\"");
     check(out.workspace_bytes > 0 && out.decode_graph_bytes > 0 && out.sampling_bytes > 0 &&
               out.activation_bytes > 0 && out.verify_round_bytes == 0 && out.drafter_round_bytes == 0 &&
               out.media_embedding_bytes == 0,
@@ -527,6 +527,8 @@ int main() {
     // switch does not know is refused by name.
     set_environment("IGNIS_MOE_PREFILL", "w8a8");
     const std::string fn_w8a8 = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", "w8a8-split");  // GitHub #959: the same route on its split kernels
+    const std::string fn_split = plan(nullptr);
     set_environment("IGNIS_MOE_PREFILL", "f16");
     const std::string fn_f16 = plan(nullptr);
     set_environment("IGNIS_MOE_PREFILL", "int8");
@@ -535,6 +537,9 @@ int main() {
     check(fn_w8a8.find("IGNIS_MOE_PREFILL=w8a8") != std::string::npos &&
               fn_w8a8.find("Qwen4-35B-A3B") != std::string::npos,
           "IGNIS_MOE_PREFILL=w8a8 refuses Flash-Next's plan by name: got \"" + fn_w8a8 + "\"");
+    check(fn_split.find("IGNIS_MOE_PREFILL=w8a8-split") != std::string::npos &&
+              fn_split.find("Qwen4-35B-A3B") != std::string::npos,
+          "IGNIS_MOE_PREFILL=w8a8-split refuses Flash-Next's plan by name: got \"" + fn_split + "\"");
     check(fn_f16 == "(planned)", "Flash-Next plans under IGNIS_MOE_PREFILL=f16: got \"" + fn_f16 + "\"");
     check(fn_unknown.find("IGNIS_MOE_PREFILL") != std::string::npos && fn_unknown.find("int8") != std::string::npos,
           "an IGNIS_MOE_PREFILL the switch does not know refuses Flash-Next's plan by name: got \"" + fn_unknown + "\"");
@@ -803,8 +808,9 @@ int main() {
           check(trellis == "(planned)", std::string("a trellis load plans whatever ") + name + " says: got \"" + trellis + "\"");
         }
         // GitHub #940: an NVFP4 file's experts have their own prompt entry, which reads no route, so its
-        // load plans under IGNIS_MOE_PREFILL=w8a8 as under f16; a trellis load plans both, w8a8 its default.
-        for (const char *route : {"w8a8", "f16"}) {
+        // load plans under IGNIS_MOE_PREFILL=w8a8 (and w8a8-split, GitHub #959) as under f16; a trellis load
+        // plans each, w8a8 its default.
+        for (const char *route : {"w8a8", "w8a8-split", "f16"}) {
           set_environment("IGNIS_MOE_PREFILL", route);
           const std::string nvfp4 = with("static", nullptr, IGNIS_MOE_FORMAT_NVFP4);
           const std::string trellis = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
@@ -1060,20 +1066,25 @@ int main() {
                 unknown_shared + "\"");
       check(bf16_shared == "(planned)",
             "BF16 prompt activations plan whatever IGNIS_PREFILL_SHARED_FP8 says: got \"" + bf16_shared + "\"");
-      // GitHub #932: and IGNIS_FN_PROMPT_PAIRS, read at the load and not at each attention call: a value it
-      // does not know refuses Qwen4-35B-A3B's plan by name, `1` plans, and the 27B plans whatever it says.
-      set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
-      const std::string unknown_pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
-      const std::string the_27b_pairs_plan = plan_27b();
-      set_environment("IGNIS_FN_PROMPT_PAIRS", "1");
-      const std::string pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
-      set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
-      check(unknown_pairs.find("IGNIS_FN_PROMPT_PAIRS") != std::string::npos,
-            "an IGNIS_FN_PROMPT_PAIRS the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
-                unknown_pairs + "\"");
-      check(pairs == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_PAIRS=1: got \"" + pairs + "\"");
-      check(the_27b_pairs_plan == "(planned)",
-            "the 27B plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + the_27b_pairs_plan + "\"");
+      // GitHub #949: and IGNIS_FN_PROMPT_UNION, read at the load and not at each attention call: a value it
+      // does not know (`3`) refuses Qwen4-35B-A3B's plan by name, `0`, `2`, `4` and `8` plan, and the 27B plans
+      // whatever it says.
+      set_environment("IGNIS_FN_PROMPT_UNION", "3");
+      const std::string unknown_union = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_union_plan = plan_27b();
+      std::string unions;
+      for (const char *named : {"0", "2", "4", "8"}) {
+        set_environment("IGNIS_FN_PROMPT_UNION", named);
+        unions += activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      }
+      set_environment("IGNIS_FN_PROMPT_UNION", nullptr);
+      check(unknown_union.find("IGNIS_FN_PROMPT_UNION") != std::string::npos,
+            "an IGNIS_FN_PROMPT_UNION the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_union + "\"");
+      check(unions == "(planned)(planned)(planned)(planned)",
+            "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_UNION=0, 2, 4 and 8: got \"" + unions + "\"");
+      check(the_27b_union_plan == "(planned)",
+            "the 27B plans whatever IGNIS_FN_PROMPT_UNION says: got \"" + the_27b_union_plan + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

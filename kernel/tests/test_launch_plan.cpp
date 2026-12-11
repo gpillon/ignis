@@ -348,16 +348,27 @@ void experts_w8a8_case() {
            at(card, "Qwen4-35B-A3B's 16,384 sorted rows: 2,048 prepare CTAs of 256 threads"));
     expect(q.gate_up.x == 4 && q.gate_up.y == 700 && q.down.x == 700 && q.down.y == 8 && q.threads == 256,
            at(card, "Qwen4-35B-A3B's 700 items: gate/up 4 x 700, down 700 x 8, 256 threads"));
+    // GitHub #959: the split kernels' 320-thread CTA of 41,856 B; 102,400 B an SM on both cards hold two
+    // (2 x (41,856 + 1,024) = 85,760), the most their registers allow.
+    expect(q.split_threads == 320 && q.split_ctas_per_sm == 2 && q.split,
+           at(card, "Qwen4-35B-A3B's split kernels: 320 threads, two CTAs an SM, run"));
     const lp::ExpertsW8a8Plan f = lp::experts_w8a8_plan(card.record, kFlashNextExperts, 20480, 900);
     expect(f.prepare.x == 0 && f.gate_up.x == 900 && f.gate_up.y == 5 && f.down.x == 900 && f.down.y == 10 &&
                f.threads == 512,
            at(card, "Flash-Next's 900 items: no prepare, gate/up 900 x 5, down 900 x 10, 512 threads"));
+    expect(f.split_threads == 0 && f.split_ctas_per_sm == 0 && !f.split, at(card, "Flash-Next's set: no split kernels"));
   }
+  // A card whose SM holds 64 KiB of shared memory (65,536 / 42,880): one split CTA an SM, which would cost
+  // the second CTA, so the route runs today's kernels there.
+  const lp::DeviceRecord small_shared{36, 32ll << 20, 64 * 1024, 12, 0};
+  const lp::ExpertsW8a8Plan s = lp::experts_w8a8_plan(small_shared, kQwen4Experts, 16384, 700);
+  expect(s.split_ctas_per_sm == 1 && !s.split, "a card of 64 KiB of shared memory an SM: one split CTA an SM, not run");
 }
 
 // The QSA sparse attend's prompt forms (Qwen4-35B-A3B, 2 KV heads): the per-row form a CTA a row and
-// head, Pairs two rows a CTA from the call's first position rounded down to even (n / 2 + 1 groups),
-// Dense eight rows a CTA the same way ((n + 1) / 8 rounded up). The same on every card.
+// head, Dense eight rows a CTA from the call's first position rounded down to even ((n + 1) / 8 rounded
+// up), the Union form (GitHub #949) its group's rows a CTA from a multiple of them, ceil(n / group) + 1.
+// The same on every card.
 void sparse_prompt_case() {
   for (const Card &card : kCards) {
     const struct {
@@ -368,20 +379,42 @@ void sparse_prompt_case() {
       const char *what;
     } cases[] = {
         {lp::SparsePromptForm::PerRow, 2048, 1, 2, 2048, 1, "per row, 2,048 rows: 1 x 2 x 2,048"},
-        {lp::SparsePromptForm::Pairs, 2048, 2, 1025, 1, 2, "Pairs, 2,048 rows: 2 x 1,025"},
-        {lp::SparsePromptForm::Pairs, 1, 2, 1, 1, 2, "Pairs, one row: 2 x 1"},
         {lp::SparsePromptForm::Dense, 2048, 2, 257, 1, 8, "Dense, 2,048 rows: 2 x 257"},
         {lp::SparsePromptForm::Dense, 4096, 2, 513, 1, 8, "Dense, 4,096 rows: 2 x 513"},
         {lp::SparsePromptForm::Dense, 1, 2, 1, 1, 8, "Dense, one row: 2 x 1"},
+        {lp::SparsePromptForm::Union, 2048, 2, 1025, 1, 2, "Union of 2, 2,048 rows: 2 x 1,025"},
+        {lp::SparsePromptForm::Union, 1, 2, 2, 1, 2, "Union of 2, one row: 2 x 2"},
+        {lp::SparsePromptForm::Union, 2048, 2, 513, 1, 4, "Union of 4, 2,048 rows: 2 x 513"},
+        {lp::SparsePromptForm::Union, 16384, 2, 2049, 1, 8, "Union of 8, 16,384 rows: 2 x 2,049"},
+        {lp::SparsePromptForm::Union, 1, 2, 2, 1, 8, "Union of 8, one row: 2 x 2"},
     };
     for (const auto &c : cases) {
-      const lp::SparsePromptPlan p = lp::sparse_prompt_plan(card.record, c.form, 2, c.rows);
+      const lp::SparsePromptPlan p = lp::sparse_prompt_plan(card.record, c.form, 2, c.rows, c.group);
       expect(p.grid.x == c.x && p.grid.y == c.y && p.grid.z == c.z && p.group_rows == c.group,
              at(card, std::string("sparse attend, ") + c.what + ": got " + std::to_string(p.grid.x) + " x " +
                           std::to_string(p.grid.y) + " x " + std::to_string(p.grid.z) + ", " +
                           std::to_string(p.group_rows) + " rows a group"));
     }
   }
+}
+
+// GitHub #949: the rows the Union form groups, from the card's L2 and capability. Worked by hand from the plan's
+// rule (launch_plan.h sparse_union_rows), a key of a row's list costing the larger of its MMA, U(n) x 8,192 / (500 x
+// share) clocks of an SM (one row: 16,384 / (500 x 0.47) = 69.7; 2 rows 1.41 x 38.1 = 53.7; 4 rows 1.94 x 38.1 = 73.9;
+// 8 rows 2.68 x 28.2 = 75.7), and its gathers, U(n) x 1,024 / (n x rate):
+//   the RTX 5090: the DRAM serves 1.5% of the gathers on its 96 MiB, 4.4 / 0.015 = 293 bytes a clock, so the
+//     L2's 14.9 bind: gathers 68.7 / 48.5 / 33.3 / 23.0 (1, 2, 4, 8 rows): costs 69.7, 53.7, 73.9, 75.7: 2;
+//   the 36-SM card: 32 MiB, 4.5% to the DRAM, 97.8 a clock, the L2's 14.9 bind: the same costs: 2;
+//   a card of 2 MiB of L2: 72% to the DRAM, 4.4 / 0.72 = 6.11 a clock: gathers 167.6 / 118.1 / 81.3 / 56.1,
+//     costs 167.6, 118.1, 81.3, 75.7: 8, the larger group's fewer bytes paying where the DRAM binds;
+//   an RTX 30 or RTX 40 card (8.x): 1.
+void sparse_union_rows_case() {
+  constexpr lp::DeviceRecord kSmallL2{24, 2ll << 20, 100 * 1024, 12, 0};
+  constexpr lp::DeviceRecord kAmpere{82, 6ll << 20, 100 * 1024, 8, 6};
+  expect(lp::sparse_union_rows(kRtx5090) == 2, at(kCards[0], "the Union form groups 2 rows"));
+  expect(lp::sparse_union_rows(kCard36) == 2, at(kCards[1], "the Union form groups 2 rows"));
+  expect(lp::sparse_union_rows(kSmallL2) == 8, "a card of 2 MiB of L2: the Union form groups 8 rows");
+  expect(lp::sparse_union_rows(kAmpere) == 1, "compute capability 8.6: one row at a time (the full-rate rule)");
 }
 
 // GitHub #958: the hyper-connection mixes' 8-bit prompt products at Qwen4-35B-A3B's geometry (rank 256,
@@ -455,6 +488,7 @@ int main() {
   fp8_gemm_persistent_case();
   experts_w8a8_case();
   sparse_prompt_case();
+  sparse_union_rows_case();
   hc8_case();
   hc_row_loop_case();
   if (failures != 0) {

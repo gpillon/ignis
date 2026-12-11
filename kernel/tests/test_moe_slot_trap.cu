@@ -13,7 +13,8 @@
 //                          contributions are not finite, and the fixed-point accumulator traps
 //                          rather than storing a finite wrong number (the W8A8 prefill route traps
 //                          on the NaN input itself, which an int8 code could not hold).
-// A "-w8a8" suffix runs a prefill mode on the W8A8 prefill route (GitHub #825).
+// A "-w8a8" suffix runs a prefill mode on the W8A8 prefill route (GitHub #825), "-w8a8split" on its
+// split kernels (GitHub #959, Qwen4-35B-A3B's build alone).
 //
 // A trap leaves the CUDA context unusable, so every mode is its own process (one CTest entry
 // each). ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
@@ -44,7 +45,8 @@ int main(int argc, char **argv) {
   const bool clusters = strip("-clusters");
   const bool registers = strip("-registers");
   const bool selected = strip("-selected");
-  const bool w8a8 = strip("-w8a8");
+  const bool split = strip("-w8a8split");
+  const bool w8a8 = split || strip("-w8a8");
   const bool prefill = mode.rfind("prefill", 0) == 0;
   const bool bad_id = mode.find("-id") != std::string::npos;
   const bool nan = mode == "decode-nan" || mode == "prefill-nan";
@@ -88,7 +90,7 @@ int main(int argc, char **argv) {
                          : selected  ? IGNIS_MOE_DECODE_SELECTED
                                      : IGNIS_MOE_DECODE_TICKETS;
   const ignis_moe_workspace ws{wsb.p, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens, route, kGeometry,
-                               w8a8 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16};
+                               split ? IGNIS_MOE_PREFILL_W8A8_SPLIT : w8a8 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16};
   MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
   if (clusters && ignis_moe_decode_cluster_size(&kGeometry) == 0) {

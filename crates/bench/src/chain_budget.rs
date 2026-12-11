@@ -1253,8 +1253,11 @@ mod tests {
                     "void ignis::flash_next::qsa::<unnamed>::prepare_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::PrepareArgs)",
                     "ignis::flash_next::qsa::<unnamed>::gate_kernel(const __nv_bfloat16 *, __nv_bfloat16 *, long long)",
                     "void ignis::flash_next::qsa::<unnamed>::dense_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::DenseArgs)",
-                    // GitHub #932: the prompt's two query rows to a pair.
-                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows)",
+                    // GitHub #932, #949: the prompt's query rows in pairs (the Union form of 2) walking their lists' union.
+                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    // GitHub #949: in groups of 4 or 8.
+                    "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)4>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
                 ],
             ),
             (
@@ -1289,6 +1292,9 @@ mod tests {
                 &[
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prepared_gate_up_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prepare_down_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params, unsigned int)",
+                    // GitHub #959: the integer route's split kernels.
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_split_gate_up_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_split_down_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::group_scan_kernel(int, unsigned int *, unsigned int *, unsigned int *, int2 *)",
                     "void ignis_moe::<unnamed>::combine_kernel<(int)2048>(long long *, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *)",
                 ],

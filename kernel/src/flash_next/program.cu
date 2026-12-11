@@ -104,21 +104,26 @@ uint32_t moe_decode_route() {
 // The measurement switch IGNIS_MOE_PREFILL, read at each load (process_environment.h), names one:
 // `f16` on either model; `w8a8` on Qwen4-35B-A3B's trellis experts alone, the integer route being
 // theirs, so Flash-Next's load refuses it by name (an NVFP4 file's experts run their own entry
-// whatever it names). Throws std::invalid_argument, naming the variable, on that and on any other value.
-enum class MoePrefill { Unset, F16, W8a8 };
+// whatever it names); `w8a8-split` (GitHub #959) the same route's bits on its split kernels, on
+// Qwen4-35B-A3B's trellis experts alone as well. Throws std::invalid_argument, naming the variable,
+// on that and on any other value.
+enum class MoePrefill { Unset, F16, W8a8, W8a8Split };
 
 uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format) {
-  const MoePrefill named =
-      ignis::named_switch("IGNIS_MOE_PREFILL", MoePrefill::Unset, {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}});
+  const MoePrefill named = ignis::named_switch(
+      "IGNIS_MOE_PREFILL", MoePrefill::Unset,
+      {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}, {"w8a8-split", MoePrefill::W8a8Split}});
   if (expert_format != IGNIS_MOE_FORMAT_TRELLIS) return IGNIS_MOE_PREFILL_F16;
   const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
   const bool is_qwen4 = moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
                         moe.intermediate == qwen4.intermediate;
-  if (named == MoePrefill::W8a8 && !is_qwen4) {
-    throw std::invalid_argument("IGNIS_MOE_PREFILL=w8a8 names the integer prefill route, which Qwen4-35B-A3B's trellis "
-                                "experts alone take; this load's are Qwen3.8-Flash-Next's: unset it, or name f16");
+  if ((named == MoePrefill::W8a8 || named == MoePrefill::W8a8Split) && !is_qwen4) {
+    throw std::invalid_argument(std::string("IGNIS_MOE_PREFILL=") + (named == MoePrefill::W8a8 ? "w8a8" : "w8a8-split") +
+                                " names the integer prefill route, which Qwen4-35B-A3B's trellis experts alone take; this "
+                                "load's are Qwen3.8-Flash-Next's: unset it, or name f16");
   }
   if (named == MoePrefill::F16) return IGNIS_MOE_PREFILL_F16;
+  if (named == MoePrefill::W8a8Split) return IGNIS_MOE_PREFILL_W8A8_SPLIT;
   return named == MoePrefill::W8a8 || is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
 }
 
@@ -1117,7 +1122,9 @@ Nvfp4Prompt nvfp4_prompt_switches() {
   return p;
 }
 
-bool prompt_pairs_switch() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
+int32_t prompt_union_switch() {
+  return ignis::named_switch("IGNIS_FN_PROMPT_UNION", -1, {{"0", 0}, {"2", 2}, {"4", 4}, {"8", 8}});
+}
 
 // GitHub #951: the measurement switch IGNIS_PREFILL_GRAPHS=0 runs every prompt chunk eagerly
 // (prefill_graph.h), the same kernels on the same arguments, for a comparison graphed against
@@ -1544,7 +1551,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     return -1;
   }
   // GitHub #926, the full-rate rule (full_rate.h): the prompt routes whose tensor-core products
-  // accumulate in fp32 -- the indexer's scores, the Pairs form, the GDN prefill's prepare -- run on a
+  // accumulate in fp32 -- the indexer's scores, the Union form, the GDN prefill's prepare -- run on a
   // card outside the rule, compute capability 12.0 and up; an RTX 30 or RTX 40
   // card keeps the routes of before, whatever their switches say (each switch is still read, so a
   // value it does not know refuses the load there too).
@@ -1555,8 +1562,10 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
     // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
     fn.prompt_indexer_mma = indexer_mma_switch() && full_rate;
-    // GitHub #932: so is IGNIS_FN_PROMPT_PAIRS, on a load whose prompt chunks run the Pairs form.
-    fn.prompt_pairs = reads_prompt_pairs(g) && prompt_pairs_switch() && full_rate;
+    // GitHub #949: so is IGNIS_FN_PROMPT_UNION, on a load whose prompt chunks run the Union form; unset,
+    // the card's plan (qsa_sparse.h union_rows_here).
+    const int32_t union_rows = reads_prompt_union(g) ? prompt_union_switch() : 0;
+    fn.prompt_union_rows = !full_rate ? 0 : union_rows < 0 ? sparse::union_rows_here() : union_rows;
     // GitHub #951: and IGNIS_PREFILL_GRAPHS, on every load.
     fn.prefill_graphs.set_on(prefill_graphs_switch());
   } catch (const std::invalid_argument &e) {
@@ -1976,8 +1985,8 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
     // `0`; the MTP head's entries (below) append their keys and score nothing.
     batch.indexer_mma = fn.prompt_indexer_mma;
-    // GitHub #932: a listed attention call attends its rows in pairs under the load's switch.
-    batch.prompt_pairs = fn.prompt_pairs;
+    // GitHub #949: a listed attention call attends its rows in the load's groups.
+    batch.prompt_union_rows = fn.prompt_union_rows;
     // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place, its
     // prepare's products on the tensor cores where the card runs them at full rate.
     batch.gdn_prefill_ours = model->gdn_prefill_ours;
