@@ -29,14 +29,15 @@
 //! at a context no shallower than the one asked about, bounds a span of `w`
 //! tokens there by `t` times `max(1, w / L)`. The read's latest span bounds
 //! its next one so (its context grows by one span only), and every lone call
-//! the load timed of a width of the ladder (the chunk or
-//! [`SoloAdapt::widths`]) that started no earlier in its prompt than the span
-//! asked about bounds it too: a later read's first span takes the width the
+//! the load timed, of any width (a span cut at a publish point included),
+//! that started no earlier in its prompt than the span asked about bounds it
+//! too: a later read's first span takes the width the
 //! earlier reads' spans put within the bound, and a read after a reused
 //! prefix, or on a KV format whose first span is the chunk, its widest width
 //! from its first span on the grid. The guard: a width is refused when the
 //! read's latest span, no wider, took longer than the bound, or when a
-//! prompt's first span no wider did, the shallowest context there is (one
+//! prompt's first span no wider, of a width of the ladder (the chunk or
+//! [`SoloAdapt::widths`]: a call that carried an image is no evidence), did, the shallowest context there is (one
 //! wide first span that came in over the bound is not tried again from the
 //! warm spans of its width). Where the read has timed two widths of its
 //! ladder, the line through its latest span and the latest of the other
@@ -284,9 +285,9 @@ impl SoloAdapt {
     /// #946), from the read's spans timed so far `times` and the load's lone
     /// calls `widths`. Refused when the read's latest span, no wider, took
     /// longer than the bound, or, at the prompt's first token, a first span
-    /// no wider did. Otherwise admitted when a span of the ladder (the chunk
-    /// `chunk` or [`SoloAdapt::widths`]) the load timed from no earlier in
-    /// its prompt, or the read's latest span, puts it within the bound at its
+    /// no wider of the ladder (the chunk `chunk` or [`SoloAdapt::widths`])
+    /// did. Otherwise admitted when a span of any width the load timed from no
+    /// earlier in its prompt, or the read's latest span, puts it within the bound at its
     /// time a token where `width` is wider, its own time where not; or within
     /// it as [`SoloAdapt::predicted`], at most one width past the widest the
     /// read timed; or, before the read has timed a span wider than the
@@ -300,8 +301,8 @@ impl SoloAdapt {
         if times.latest.as_ref().is_some_and(over) || (position == 0 && widths.first.iter().filter(|span| ladder(span)).any(over)) {
             return false;
         }
-        let load = widths.latest.iter().any(|(span, start)| *start >= position && ladder(span) && bounds(span))
-            || (position == 0 && widths.first.iter().any(|span| ladder(span) && bounds(span)));
+        let load = widths.latest.iter().any(|(span, start)| *start >= position && bounds(span))
+            || (position == 0 && widths.first.iter().any(bounds));
         let Some(latest) = times.latest else { return load };
         let next = self.widths.iter().copied().find(|&each| each > times.widest).unwrap_or(times.widest);
         let line = width <= next && self.predicted(chunk, times, width).is_some_and(within);

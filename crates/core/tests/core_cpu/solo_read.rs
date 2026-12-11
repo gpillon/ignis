@@ -470,6 +470,13 @@ fn a_later_read_on_the_same_load_starts_at_a_proven_width_on_hq_e8_2b() {
         }
         assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S), "{kv}: {:?}", compute.calls.lock().unwrap());
     }
+    // Prompts cut at a publish point (a retained slot): an 8,192-token read's
+    // first span of 8,128 tokens, no width of the ladder, bounds a later read's
+    // first span too, as served (#946b's run: 8,192-token prompts, then 65,536).
+    let (mut sched, _) = served_reusing(COPY_BOUND, Some(on_hq(auto(WAIT_2S, 200))));
+    read_input(&mut sched, salted(8150, 1));
+    assert_eq!(read_input(&mut sched, salted(8150, 2)), [(8128, true), (22, false)]);
+    assert_eq!(read_input(&mut sched, salted(65_536, 3))[0], (SOLO, true));
     // A width the operator named, proven from the first token: wide from it on hq-e8-2b, the chunk first on BF16.
     let named = SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, first: Vec::new(), adapt: None };
     let (mut sched, _) = served(COPY_BOUND, Some(on_hq(named.clone())));
