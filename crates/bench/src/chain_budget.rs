@@ -1236,8 +1236,6 @@ mod tests {
                 "dense matrices in FP8",
                 &[
                     "void ignis_moe::<unnamed>::fp8_mma_tiled_kernel<ignis_moe::<unnamed>::Tile<(int)128, (int)128, (int)2, (int)4, (int)3, (int)2>, (int)0>(const __nv_bfloat16 *, int, int, int)",
-                    // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
-                    "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
                     "void ignis_moe::<unnamed>::fp8_mma_kernel<(int)1>(const __nv_bfloat16 *, int, int, int, ignis_moe::<unnamed>::Fp8Weight, ignis_moe::<unnamed>::Fp8Weight, void *, int)",
                     "void ignis::flash_next::gdn::<unnamed>::proj_paired_kernel<ignis::flash_next::gdn::<unnamed>::Dims<(int)2048, (int)32>, (bool)1, (int)3, (bool)1>(ignis::flash_next::gdn::<unnamed>::ProjArgs)",
                     // GitHub #947: the W8A8 product on FP8 activations, its activations' quantize and the
@@ -1247,6 +1245,8 @@ mod tests {
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
                     // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
+                    // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
+                    "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
                 ],
             ),
             (
