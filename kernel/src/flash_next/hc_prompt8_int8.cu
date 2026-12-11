@@ -181,7 +181,7 @@ UpForm up_form() { return static_cast<UpForm>(g_up_form.load()); }
 
 bool up_codes() {
   const UpForm form = up_form();
-  return form != UpForm::Bf16 && form != UpForm::Round3 && !g_reference.load();
+  return (form == UpForm::Codes || form == UpForm::Codes64 || form == UpForm::Codes128) && !g_reference.load();
 }
 
 std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups) {

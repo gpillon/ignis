@@ -59,8 +59,9 @@
 //               at 1 to 1,024 rows; the up on them, on the 64-row and the 128-row tile at 1 to 1,024 rows
 //               and 1 to the most CTAs a row tile, and inject_weight spread, against round 3's kernel: the
 //               product, x and the injection weights byte for byte; the mix's waves on each up route
-//               (round 3's, spread, the codes on either tile, on the square and the wide down tiles)
-//               against round 2's route, byte for byte (the tiles' case above).
+//               (round 3's, the default; spread; the codes on either tile, on the square and the wide down
+//               tiles) against round 2's route, byte for byte (the tiles' case above); the norm's and x
+//               codes' cases on the default route and on the codes.
 //   x codes     GitHub #960 (spec #954): the FP8 up product with x's FP8 activations (Up::x_codes)
 //               against ignis_image_quantize_tokens run on the x it writes, codes and scales byte for
 //               byte, x and the inject weights as the launch without them writes them: at 1 to 1,024
@@ -1339,24 +1340,24 @@ void wave_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch)
     std::vector<long long> acc;
   };
   // 0: round 2's route (1,024-row waves, the square tile, the down launch on its own, the up quantizing its
-  // rows, inject_weight at its first run's end); 1: the default (the plan's waves and tile, the down launch
-  // dependent, the down's codes on the plan's up tile); 2: 512-row waves, the 128 x 128 tile; 3: 256-row waves,
-  // the 64 x 128 tile; 4: 1,024-row waves, the 128 x 128 tile, the down launch on its own. GitHub #958, round
-  // 4: 5 the plan's waves, round 3's up; 6 the up quantizing its rows, inject_weight spread; 7 the down's codes
-  // on the 64-row up tile; 8 1,024-row waves on the square tile, its codes on the 128-row up tile; 9 256-row
-  // waves on the square tile, its codes on the 64-row up tile.
+  // rows, inject_weight at its first run's end); 1: the plan's waves and tile, the down launch dependent, the
+  // down's codes on the plan's up tile (GitHub #958, round 4, as arms 2 to 4); 2: 512-row waves, the 128 x 128
+  // tile; 3: 256-row waves, the 64 x 128 tile; 4: 1,024-row waves, the 128 x 128 tile, the down launch on its
+  // own. GitHub #958, round 4: 5 the default (the plan's waves and tile, round 3's up); 6 the up quantizing its
+  // rows, inject_weight spread; 7 the down's codes on the 64-row up tile; 8 1,024-row waves on the square
+  // tile, its codes on the 128-row up tile; 9 256-row waves on the square tile, its codes on the 64-row up tile.
   constexpr int kArms = 10;
   const struct {
     int32_t wave;
     h8::DownForm form;
     bool dependent;
     h8::UpForm up;
-  } arms[kArms] = {{1024, h8::DownForm::Square, false, h8::UpForm::Round3},
+  } arms[kArms] = {{1024, h8::DownForm::Square, false, h8::UpForm::Auto},
+                   {0, h8::DownForm::Auto, true, h8::UpForm::Codes},
+                   {512, h8::DownForm::Wide128, true, h8::UpForm::Codes},
+                   {256, h8::DownForm::Wide64, true, h8::UpForm::Codes},
+                   {1024, h8::DownForm::Wide128, false, h8::UpForm::Codes},
                    {0, h8::DownForm::Auto, true, h8::UpForm::Auto},
-                   {512, h8::DownForm::Wide128, true, h8::UpForm::Auto},
-                   {256, h8::DownForm::Wide64, true, h8::UpForm::Auto},
-                   {1024, h8::DownForm::Wide128, false, h8::UpForm::Auto},
-                   {0, h8::DownForm::Auto, true, h8::UpForm::Round3},
                    {0, h8::DownForm::Auto, true, h8::UpForm::Bf16},
                    {0, h8::DownForm::Auto, true, h8::UpForm::Codes64},
                    {1024, h8::DownForm::Square, false, h8::UpForm::Codes128},
@@ -1402,11 +1403,11 @@ void wave_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch)
       h8::set_up_form(h8::UpForm::Auto);
       check(out[0].x != std::vector<uint16_t>(out[0].x.size(), 0xFFFF), label + "round 2's route wrote x (the comparison has power)");
       static const char *const kArm[] = {"",
-                                         "the default's",
+                                         "the plan's down and its codes on the plan's up tile",
                                          "512-row waves' on the 128 x 128 tile",
                                          "256-row waves' on the 64 x 128 tile",
                                          "the down launch's on its own",
-                                         "round 3's up's",
+                                         "the default's (round 3's up)",
                                          "the up's with inject_weight spread",
                                          "the down's codes' on the 64-row up tile",
                                          "the square down tile's codes' on the 128-row up tile",
@@ -2035,16 +2036,28 @@ int main() {
     std::fprintf(stderr, "FATAL: ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }
-  std::printf("the norm on one CTA a row and in a loop over rows (GitHub #958)\n");
-  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off}) {
-    row_norm_case(w, f, scratch);
+  // GitHub #958, round 4: the norm's routes (the rows rebuilt among them) and x's codes on the default up route
+  // and on the down's codes, the plan's up tile.
+  for (h8::UpForm up : {h8::UpForm::Auto, h8::UpForm::Codes}) {
+    h8::set_up_form(up);
+    std::printf("the norm on one CTA a row and in a loop over rows (GitHub #958), the up %s\n",
+                up == h8::UpForm::Auto ? "on round 3's route" : "on the down's codes");
+    for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off}) {
+      row_norm_case(w, f, scratch);
+    }
   }
+  h8::set_up_form(h8::UpForm::Auto);
   std::printf("a prompt call's waves and its down launch (GitHub #958, round 3)\n");
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off}) {
     wave_case(w, f, scratch);
   }
-  std::printf("x's FP8 activations by the up product (GitHub #960)\n");
-  x_codes_case(w, scratch);
+  for (h8::UpForm up : {h8::UpForm::Auto, h8::UpForm::Codes}) {
+    h8::set_up_form(up);
+    std::printf("x's FP8 activations by the up product (GitHub #960), the up %s\n",
+                up == h8::UpForm::Auto ? "on round 3's route" : "on the down's codes");
+    x_codes_case(w, scratch);
+  }
+  h8::set_up_form(h8::UpForm::Auto);
   if (g_failed != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failed);
     return 1;

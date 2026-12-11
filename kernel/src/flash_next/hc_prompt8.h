@@ -164,18 +164,20 @@ struct Up {
   bool act_codes = false;
   int32_t tile_rows = 0;
   // GitHub #958, round 4: inject_weight on the CTAs of the first run after their products, as round 3 placed
-  // it (the timing tool's baseline); else spread over the row tile's CTAs, beside their first loads.
+  // it (hc.cu's default route); else spread over the row tile's CTAs, beside their first loads.
   bool inject_tail = false;
 };
 
 // GitHub #958, round 4: the up product's route, which hc.cu's mix sets each call by (the tests and the timing
-// tool): Auto, the default, the down writes the up's codes (Down::act_codes) and the device picks the tile;
-// Codes64 and Codes128 name the tile; Bf16, the up CTAs quantize their rows; Round3, that and inject_weight at
-// the first run's end, as round 3's kernels. The same bytes on every route.
-enum class UpForm : int32_t { Auto, Codes64, Codes128, Bf16, Round3 };
+// tool name the others). Auto, the default, round 3's: each up CTA quantizes its rows of act, inject_weight at the
+// first run's end; the others measured slower on the RTX 5090 (#958, round 4's timed session: a 2,048-token
+// chunk's stage +1.2-1.6%, +2.2-3.0% and +4.5-5.5% on FP8). Bf16: inject_weight spread; Codes: that, and the down
+// writes the up's codes (Down::act_codes), the device picking the up's tile; Codes64 and Codes128 name the tile.
+// The same bytes on every route.
+enum class UpForm : int32_t { Auto, Bf16, Codes, Codes64, Codes128 };
 void set_up_form(UpForm form);
-// The current route (set_up_form's), and whether hc.cu's mix asks the down for the up's codes on it: not on
-// Bf16 or Round3, nor with set_reference.
+// The current route (set_up_form's), and whether hc.cu's mix asks the down for the up's codes on it: on Codes,
+// Codes64 and Codes128, not with set_reference.
 UpForm up_form();
 bool up_codes();
 

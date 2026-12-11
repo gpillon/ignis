@@ -52,14 +52,14 @@
 // 8,192 (a chunk's call), or --rows, each arm (--arms, a mask: 1 FP8, 2 INT8, 4 BF16) and each call (the mix,
 // after an inject, after a MoE block's combine and inject, and the flush: the combine and the inject on their
 // own) on each of round 4's routes, the device's waves and down tile on each (hc_prompt8.h's set_up_form):
-// round 3's, inject_weight spread over the up's CTAs, the down's codes on the 64-row up tile, and the default
-// (the down's codes, the device's up tile); alternated `--passes` times, the lower and the higher, and a
+// round 3's (the default), inject_weight spread over the up's CTAs, the down's codes on the 64-row up tile and on
+// the device's up tile; alternated `--passes` times, the lower and the higher, and a
 // chunk's stage (40 mixes after an inject, 38 after a combine, 2 plain, 2 flushes). Every operand a call
 // reads (the residual, y, the MoE block's accumulator, shared expert and x) cycles through eight buffers,
 // past the L2. Then each 8-bit arm's down product alone on a wave of 1,024 and of 512 rows, each tile,
 // without and with the up's codes, and its up product alone on a wave in three forms (round 3's, the codes
 // on the 64-row and on the 128-row tile). --capture 1 instead runs each arm's three calls once on round 3's
-// route and the default, eagerly, for Nsight Compute.
+// route and the codes on the device's up tile, eagerly, for Nsight Compute.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -456,17 +456,17 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
   // row of them, 336 MiB at 1,024 rows, 3.5 times the RTX 5090's L2.
   constexpr int kResiduals = 8;
   // GitHub #958, round 4: the routes, each the plan's waves and down tile (round 3's), the up product's route
-  // (hc_prompt8.h's set_up_form): 0 round 3's (each up CTA quantizes its rows, inject_weight at the first run's
-  // end); 1 that, inject_weight spread over the row tile's CTAs; 2 the down's codes, the 64-row up tile; 3 the
-  // default (the down's codes, the plan's up tile).
+  // (hc_prompt8.h's set_up_form): 0 the default, round 3's (each up CTA quantizes its rows, inject_weight at the
+  // first run's end); 1 that, inject_weight spread over the row tile's CTAs; 2 the down's codes, the 64-row up
+  // tile; 3 the down's codes, the plan's up tile.
   constexpr int kRoutes = 4;
   const struct {
     h8::UpForm up;
     const char *name;
-  } routes[kRoutes] = {{h8::UpForm::Round3, "round 3"},
+  } routes[kRoutes] = {{h8::UpForm::Auto, "round 3"},
                        {h8::UpForm::Bf16, "inject spread"},
                        {h8::UpForm::Codes64, "codes 64"},
-                       {h8::UpForm::Auto, "default"}};
+                       {h8::UpForm::Codes, "codes, plan"}};
   const auto set_route = [&](int r) {
     fn::fn_hc_set_wave_plan();
     h8::set_down_form(h8::DownForm::Auto);
@@ -519,7 +519,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
     };
     if (capture) {
       // One eager call of each kind and route, FP8 (and INT8 with --arms), for Nsight Compute: round 3's
-      // route and the default.
+      // route (the default) and the down's codes on the plan's up tile.
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
         for (int r : {0, kRoutes - 1}) {
@@ -533,7 +533,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      set_route(kRoutes - 1);
+      set_route(0);
       std::printf("captured calls at %d rows\n", rows);
     } else {
       std::printf("stage at %d rows (GitHub #958, round 4): us a call, the lower and the higher of %d passes, on each "
@@ -560,7 +560,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      set_route(kRoutes - 1);
+      set_route(0);
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
         for (int kind = 0; kind < 4; ++kind) {
