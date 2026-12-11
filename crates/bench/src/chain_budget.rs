@@ -1262,6 +1262,8 @@ mod tests {
                     // GitHub #949: in groups of 4 or 8.
                     "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)4>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
                     "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    // GitHub #949, round 2: each row of a group its own products over the group's union.
+                    "ignis::flash_next::sparse::<unnamed>::rows_prompt_attend_kernel(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, ignis::flash_next::sparse::<unnamed>::RowsLaunch)",
                     // GitHub #960: the gate writing the o projection's FP8 activations.
                     "void ignis::flash_next::qsa::<unnamed>::gate_codes_kernel<(int)2>(const __nv_bfloat16 *, __nv_bfloat16 *, bool, unsigned char *, float *)",
                 ],

@@ -160,9 +160,9 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 // with a dense selection, every key up to the row's own. The Staged walk, one split a row at any
 // width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
 // GEMV's projections, other K/V bits); the output gate is gate()'s. A dense selection takes the Dense
-// form (PromptForm), a listed one the Union form of `batch.prompt_union_rows` rows where it names more
-// than one (GitHub #949: the load's, program.h prompt_union_switch, the card's plan unless the switch names
-// a size), else the PerRow form.
+// form (PromptForm), a listed one, by `batch.prompt_union_rows` (GitHub #949: the load's, program.h
+// prompt_union_switch, the card's plan unless the switch names a size), the Rows form of 4 or 8 rows where it
+// names 4 or 8, the Union form of 2 (the pair walk) where it names 2, else the PerRow form.
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
 // attend_prompt's forms, the two of a dense selection the same bits on any call (GitHub #891's follow-up: a
@@ -199,20 +199,37 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           rows those are the host reads from the call's max_visible less its rows, a prefill call's first
 //           position (its max_visible is its end exactly). On a card of compute capability 12.0 or more
 //           alone (kernel/src/full_rate.h: its MMA accumulates in fp32): elsewhere attend_prompt_form refuses
-//           it by name, and a load never names it.
-// The PerRow form serves any selection, the Dense form a dense one, the Union form a listed one.
-enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Union = 2 };
+//           it by name, and a load never names it. A load's groups of 4 and 8 take the Rows form: the Union form
+//           of 4 and 8 rows multiplies every union key for every row and measured slower than the pairs
+//           (GitHub #949's no-go, kept for the benches and the tests).
+//   Rows    GitHub #949, round 2, a listed selection: the Union form's groups of `group_rows` (2, 4 or 8) rows, a
+//           group's union of keys gathered once into a ring of shared memory, but each row multiplies its own
+//           keys alone, sixteen at a time on the MMA's M with its 8 query heads on the N, so no product falls on
+//           a key the row does not list. Each row's softmax steps over its own keys in sixteens, which its
+//           group's lists cut short where its keys sit too far apart in the ring: other bits than the PerRow
+//           form's for every row, the same on any call that holds its group whole, so a cut on the 64-token grid
+//           keeps them. The rows below union_first and the compute capability as the Union form.
+// The PerRow form serves any selection, the Dense form a dense one, the Union and Rows forms a listed one.
+enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Union = 2, Rows = 3 };
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
                           const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
                           cudaStream_t stream, int32_t group_rows = 0);
 // GitHub #949: the first position whose rows the Union form groups (qsa_sparse.h, PromptForm): the dense
 // threshold down to the 64-token grid served cuts are on, 2,048 on Qwen4-35B-A3B.
 int32_t union_first(const Geometry &g);
-// GitHub #949: the rows the Union form groups on the current card, its launch plan's (launch_plan.h
-// sparse_union_rows); 1, one row at a time, below compute capability 12.0 (the full-rate rule).
+// GitHub #949: the rows a load's listed prompt calls group on the current card, its launch plan's (launch_plan.h
+// sparse_union_rows: 2 the Union form's pair walk, 4 or 8 the Rows form); 1, one row at a time, below compute
+// capability 12.0 (the full-rate rule).
 int32_t union_rows_here();
 // For the benches: the form attend_prompt takes on a dense selection (Dense, the default).
 void set_dense_prompt_form(PromptForm form);
+// For the tests (GitHub #949): the Rows form's units of the last wave in at most `parts` parts of the output
+// dimensions (a power of two; 1, every unit whole; 0, the plan's, the default), so a test holds the parts to the
+// whole units' bits.
+void set_rows_tail_parts_cap(int32_t parts);
+// For the benches (GitHub #949): the chunks of the Rows form's ring a row's warp holds at most (1 to the ring's
+// chunks; 0, the plan's, the default).
+void set_rows_hold(int32_t chunks);
 
 // Everything a QSA layer call of `rows` rows (`tokens` per lane) needs from the arena for the
 // sparse route and the hq decode, at the load's kv_format (enum ignis_kv_format): decode splits'

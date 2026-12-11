@@ -10,7 +10,7 @@
 // splits, the median and the mean of the middle 80% of a call's time, and the 10th and 90th percentiles.
 // GitHub #932, #949: `prompt` and `lists` time a Qwen4-35B-A3B prompt call's attention instead (prompt_main, below).
 //   ignis_kernel_flash_next_sparse_bench [flash-next|qwen4-35b-a3b|prompt] [samples] [rows end share [form]]
-//   ignis_kernel_flash_next_sparse_bench lists <file> [samples] [form]
+//   ignis_kernel_flash_next_sparse_bench lists <file> [samples] [form] [hold]
 
 #include "flash_next_sparse_test_common.h"
 
@@ -84,16 +84,18 @@ double middle_mean(std::vector<double> v) {
 
 // GitHub #932, #949: a Qwen4-35B-A3B prompt call's attention on hq-e8-2b (sparse::attend_prompt on PromptRows, the
 // rows its decode leaves, random), each form on the same call: the PerRow form and the Union form of 2 (#932's pair
-// walk), 4 and 8 rows (qsa_sparse.h, PromptForm). Synthetic lists: a listed chunk of 2,048 rows ending at 8,192 and
-// 65,536 tokens and of 4,096, 8,192 and 16,384 rows (the solo widths) ending at 65,536, each row's 512 blocks
-// sharing `share` of them with the other rows of its aligned group of 8 (0: the repo's selection shape, a hash a
+// walk), 4 and 8 rows, and the Rows form of 4 and 8 rows (qsa_sparse.h, PromptForm). Synthetic lists: a listed chunk
+// of 2,048 rows ending at 8,192 and 65,536 tokens and of 4,096, 8,192 and 16,384 rows (the solo widths) ending at
+// 65,536, each row's 512 blocks sharing `share` of them with the other rows of its aligned group of 8 (0: the
+// repo's selection shape, a hash a
 // row; 256; 460; 512); and the first, dense chunk of 2,048 rows on the Dense and the PerRow form. Real lists:
 // `lists <file>` reads the calls a prompt's indexer selected (the file's records, below) and times each the same
 // way. A sample is one call, after the call before it (no flush: the decode before a call leaves what it wrote
 // in L2). Prints each form's median and percentiles, the K/V bytes it gathers (a group's distinct (key, copy)
 // entries), and, for the Union forms, the union's size in rows' lists.
 // `only` (rows, end, share), when given, runs that synthetic listed cell alone (a profiler's capture); `form`,
-// when given, that form alone (PerRow, Union2, Union4, Union8).
+// when given, that form alone (PerRow, Union2, Union4, Union8, Rows4, Rows8); `hold`, the Rows form's chunks a row
+// holds (set_rows_hold).
 //
 // A lists file: records of the magic "QSALIST1", then int32 rows, width, first, layer, then int32 counts[rows],
 // then int32 tokens[rows][width] (-1 past a row's count), as the indexer leaves them.
@@ -151,7 +153,8 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
     int group;  // the rows whose keys it gathers together
   };
   constexpr Form kForms[] = {{"PerRow", sp::PromptForm::PerRow, 1}, {"Union2", sp::PromptForm::Union, 2},
-                             {"Union4", sp::PromptForm::Union, 4}, {"Union8", sp::PromptForm::Union, 8}};
+                             {"Union4", sp::PromptForm::Union, 4}, {"Union8", sp::PromptForm::Union, 8},
+                             {"Rows4", sp::PromptForm::Rows, 4},   {"Rows8", sp::PromptForm::Rows, 8}};
   const std::vector<ListedCall> real = lists_path != nullptr ? read_lists(lists_path) : std::vector<ListedCall>{};
   int max_rows = 0;
   std::size_t max_scratch = 0;
@@ -262,7 +265,7 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
     for (const Form &form : kForms) {
       if (!only_form.empty() && only_form != form.name) continue;
       const double gathered =
-          form.group == 1 ? listed : entries(form.group, end - rows, rows, tok, cnt, form.form == sp::PromptForm::Union);
+          form.group == 1 ? listed : entries(form.group, end - rows, rows, tok, cnt, form.form != sp::PromptForm::PerRow);
       const std::vector<double> t = time_form(form, b, pr, sel);
       std::printf("  %s  %-7s median %8.1f us  p10 %8.1f  p90 %8.1f  gathers %6.2f GB  %5.2f TB/s  U %.3f\n",
                   label.c_str(), form.name, t[0], t[1], t[2], gathered * row_bytes / 1e9,
@@ -329,11 +332,12 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
 int main(int argc, char **argv) {
   const std::string name = argc > 1 ? argv[1] : "qwen4-35b-a3b";
   if (name == "lists") {
-    // lists <file> [samples] [form]
+    // lists <file> [samples] [form] [hold]
     if (argc < 3) {
-      std::fprintf(stderr, "usage: %s lists <file> [samples] [form]\n", argv[0]);
+      std::fprintf(stderr, "usage: %s lists <file> [samples] [form] [hold]\n", argv[0]);
       return 1;
     }
+    if (argc > 5) sp::set_rows_hold(std::atoi(argv[5]));
     return prompt_main(argc > 3 ? std::atoi(argv[3]) : 20, {}, argv[2], argc > 4 ? argv[4] : "");
   }
   const int samples = argc > 2 ? std::atoi(argv[2]) : 200;
