@@ -121,7 +121,9 @@ struct PrefillGrouping {
   float *a8_term;      // [sorted row]
 };
 int32_t prepare_prefill_w8a8();
-int32_t prefill_w8a8(const PrefillGrouping &g, uint32_t items, cudaStream_t stream);
+// `split` (IGNIS_MOE_PREFILL_W8A8_SPLIT, GitHub #959): the producer/consumer kernels, W8A8's bits;
+// Qwen4-35B-A3B's set alone, refused by Flash-Next's.
+int32_t prefill_w8a8(const PrefillGrouping &g, uint32_t items, bool split, cudaStream_t stream);
 
 // ---- slots -----------------------------------------------------------------------------------
 

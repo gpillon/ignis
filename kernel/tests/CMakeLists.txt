@@ -1021,6 +1021,10 @@ foreach(mode IN ITEMS decode prefill decode-id prefill-id decode-nan prefill-nan
   add_test(NAME ignis_kernel_moe_slot_trap_${mode}_test COMMAND ignis_kernel_moe_slot_trap_test ${mode})
   add_test(NAME ignis_kernel_moe_slot_trap_qwen4_${mode}_test COMMAND ignis_kernel_moe_slot_trap_qwen4_test ${mode})
 endforeach()
+# GitHub #959: the W8A8 route's split kernels, Qwen4-35B-A3B's set alone.
+foreach(mode IN ITEMS prefill-w8a8split prefill-id-w8a8split prefill-nan-w8a8split)
+  add_test(NAME ignis_kernel_moe_slot_trap_qwen4_${mode}_test COMMAND ignis_kernel_moe_slot_trap_qwen4_test ${mode})
+endforeach()
 # The decode route's other implementations (IGNIS_MOE_DECODE_CLUSTERS, one thread-block cluster
 # per expert; IGNIS_MOE_DECODE_REGISTERS, the ticket kernel before #306; IGNIS_MOE_DECODE_SELECTED,
 # its units on each expert's selecting tokens only, GitHub #824) held to the same tests as

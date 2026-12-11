@@ -395,20 +395,24 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
-- `IGNIS_MOE_PREFILL=w8a8|f16` picks, at each Qwen4-35B-A3B or Flash-Next
+- `IGNIS_MOE_PREFILL=w8a8|w8a8-split|f16` picks, at each Qwen4-35B-A3B or Flash-Next
   load, the kernels its routed experts read a prompt with: on the integer MMA,
   each trellis weight and each rotated input rounded to 8 bits (`w8a8`, the
   value when unset on Qwen4-35B-A3B's trellis file, from 0.12.0), or the f16
   kernels of earlier releases (`f16`, the value when unset on Flash-Next): the
-  comparison a speed or quality measurement of the two needs. `w8a8` is
-  Qwen4-35B-A3B's alone: a Flash-Next load refuses it, naming the variable.
+  comparison a speed or quality measurement of the two needs. `w8a8-split`
+  (GitHub #959) gives `w8a8`'s bits on kernels whose warps split the work, some
+  decoding the weights while the others multiply, for a speed comparison of
+  the two schedules. `w8a8` and `w8a8-split` are
+  Qwen4-35B-A3B's alone: a Flash-Next load refuses them, naming the variable.
   The MTP head's own expert layer takes `f16`, and the NVFP4 file's experts
   their own prompt kernels, whatever the variable says. Any other value
   refuses the load, naming the variable. The integer route is held to its own fp64 bound, and to
   the same bits wherever a prompt is cut into chunks, by
   `ignis_kernel_moe_experts_test` at both models' sizes, which also holds its
   accumulator at each width to the digest the route's first kernels wrote: a
-  faster schedule of the route keeps every bit (GitHub #940).
+  faster schedule of the route keeps every bit (GitHub #940), the split kernels
+  included.
 - `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
   load's prompt chunks the router of earlier releases back, the comparison a
   speed or KLD measurement of the router needs (GitHub #930); the 0.11

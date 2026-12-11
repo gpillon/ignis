@@ -1191,6 +1191,9 @@ mod tests {
                 &[
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prepared_gate_up_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prepare_down_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params, unsigned int)",
+                    // GitHub #959: the integer route's split kernels.
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_split_gate_up_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_split_down_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::group_scan_kernel(int, unsigned int *, unsigned int *, unsigned int *, int2 *)",
                     "void ignis_moe::<unnamed>::combine_kernel<(int)2048>(long long *, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *)",
                 ],

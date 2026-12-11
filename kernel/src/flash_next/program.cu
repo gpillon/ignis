@@ -103,21 +103,26 @@ uint32_t moe_decode_route() {
 // The measurement switch IGNIS_MOE_PREFILL, read at each load (process_environment.h), names one:
 // `f16` on either model; `w8a8` on Qwen4-35B-A3B's trellis experts alone, the integer route being
 // theirs, so Flash-Next's load refuses it by name (an NVFP4 file's experts run their own entry
-// whatever it names). Throws std::invalid_argument, naming the variable, on that and on any other value.
-enum class MoePrefill { Unset, F16, W8a8 };
+// whatever it names); `w8a8-split` (GitHub #959) the same route's bits on its split kernels, on
+// Qwen4-35B-A3B's trellis experts alone as well. Throws std::invalid_argument, naming the variable,
+// on that and on any other value.
+enum class MoePrefill { Unset, F16, W8a8, W8a8Split };
 
 uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format) {
-  const MoePrefill named =
-      ignis::named_switch("IGNIS_MOE_PREFILL", MoePrefill::Unset, {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}});
+  const MoePrefill named = ignis::named_switch(
+      "IGNIS_MOE_PREFILL", MoePrefill::Unset,
+      {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}, {"w8a8-split", MoePrefill::W8a8Split}});
   if (expert_format != IGNIS_MOE_FORMAT_TRELLIS) return IGNIS_MOE_PREFILL_F16;
   const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
   const bool is_qwen4 = moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
                         moe.intermediate == qwen4.intermediate;
-  if (named == MoePrefill::W8a8 && !is_qwen4) {
-    throw std::invalid_argument("IGNIS_MOE_PREFILL=w8a8 names the integer prefill route, which Qwen4-35B-A3B's trellis "
-                                "experts alone take; this load's are Qwen3.8-Flash-Next's: unset it, or name f16");
+  if ((named == MoePrefill::W8a8 || named == MoePrefill::W8a8Split) && !is_qwen4) {
+    throw std::invalid_argument(std::string("IGNIS_MOE_PREFILL=") + (named == MoePrefill::W8a8 ? "w8a8" : "w8a8-split") +
+                                " names the integer prefill route, which Qwen4-35B-A3B's trellis experts alone take; this "
+                                "load's are Qwen3.8-Flash-Next's: unset it, or name f16");
   }
   if (named == MoePrefill::F16) return IGNIS_MOE_PREFILL_F16;
+  if (named == MoePrefill::W8a8Split) return IGNIS_MOE_PREFILL_W8A8_SPLIT;
   return named == MoePrefill::W8a8 || is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
 }
 
