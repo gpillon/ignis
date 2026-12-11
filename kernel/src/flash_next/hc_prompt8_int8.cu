@@ -63,6 +63,9 @@ std::atomic<int> g_state[2][kMaxDevices];
 std::atomic<int> g_sms[kMaxDevices];
 // Per device and format: the down kernel's clusters it runs at once, read at prepare.
 std::atomic<int> g_clusters[2][kMaxDevices];
+// GitHub #960, per device: how many CTAs of the FP8 up kernels that write x's codes an SM holds at once,
+// the runtime's figure read at prepare (0: none).
+std::atomic<int> g_codes_ctas_per_sm[kMaxDevices];
 // set_reference's switch: the frozen kernels for every launch.
 std::atomic<bool> g_reference{false};
 
@@ -115,6 +118,7 @@ bool prepare(PromptEightBit format) {
   int32_t clusters = 0;
   const bool ok = format == PromptEightBit::Int8 ? prepare_kernels<true>(clusters) : fp8_unit::prepare(clusters);
   g_clusters[unit(format)][device].store(clusters);
+  if (ok && format == PromptEightBit::Fp8) g_codes_ctas_per_sm[device].store(fp8_unit::codes_ctas_per_sm());
   state.store(ok ? 1 : 2);
   return ok;
 }
@@ -152,6 +156,19 @@ int32_t down_cluster_tiles(PromptEightBit format) {
 
 int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
   return launch_plan::hc8_up_groups(card_of(sms), rows, hidden);
+}
+
+std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups) {
+  const int device = current_device();
+  const int32_t count = groups > 0 ? groups : up_groups(rows, hidden, device >= 0 ? g_sms[device].load() : 1);
+  return static_cast<std::size_t>(count) * ((rows + UpTile::BM - 1) / UpTile::BM) * UpTile::BM * sizeof(float);
+}
+
+bool codes_fit(int32_t rows, int32_t hidden, int32_t groups) {
+  if (!here(PromptEightBit::Fp8) || g_reference.load() || rows <= 0 || rows > kMaxRows) return false;
+  const int device = current_device();
+  return launch_plan::hc8_up_codes_fit(card_of(g_sms[device].load()), rows, hidden, groups,
+                                       g_codes_ctas_per_sm[device].load());
 }
 
 void set_reference(bool on) { g_reference.store(on); }
@@ -200,6 +217,13 @@ bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
   if (!here(format) || !takes(4, p.hidden, p.rank, p.rows) || p.act == nullptr || p.w_codes == nullptr ||
       p.w_scales == nullptr || (p.raw == nullptr && (!rows_in || p.x == nullptr)) ||
       (p.inject_part != nullptr && p.inj == nullptr)) {
+    return false;
+  }
+  // GitHub #960: x's codes, FP8 alone, beside x (16-byte rows both), every CTA of a row tile resident at once.
+  if (p.x_codes != nullptr &&
+      (format != PromptEightBit::Fp8 || p.raw != nullptr || p.x_scales == nullptr || !codes_fit(p.rows, p.hidden, p.groups) ||
+       p.x_partials == nullptr || p.x_partial_bytes < codes_partial_bytes(p.rows, p.hidden, p.groups) ||
+       reinterpret_cast<std::uintptr_t>(p.x_codes) % 16 != 0 || reinterpret_cast<std::uintptr_t>(p.x) % 16 != 0)) {
     return false;
   }
   const int device = current_device();

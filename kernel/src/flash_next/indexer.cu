@@ -538,8 +538,10 @@ __device__ __forceinline__ void stage_scores(const float (&acc)[kMmaHeads][kNt][
 // stage s's MMAs issue with stage s - 1's epilogue placed between their k steps, one barrier a stage
 // (after it, the next stage's keys load into the buffer the stage before read), and the keys' copy is
 // waited for in full at the next stage (one group in flight). On the RTX 5090 it took the pipe to 82%,
-// 3.4% of the score's time at ~254,000 tokens; the rest of the distance to the pipe's rate is not
-// attributed yet.
+// 3.4% of the score's time at ~254,000 tokens. The rest (~880 cycles a 32-block stage above the products'
+// 4,096 at a ~254,000-token wave), by #950's ladder (the bench's `pipe` mode: this loop rebuilt one element
+// at a time), lies in the next stage's copy issued between the barrier and the first products, the barrier
+// with the epilogue, the wave's memory traffic, and each walk's prologue, tail and launch: none of them most.
 template <int kRows, int kBlocks, int kWarpBlocks, bool kOverlap>
 __global__ void __launch_bounds__(MmaTile<kRows, kBlocks, kWarpBlocks>::kThreads)
     score_mma_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride,

@@ -98,13 +98,22 @@ Status append(const Geometry &g, const Kv &kv, const Batch &batch, const __nv_bf
 Status attend_dense(const Geometry &g, const sparse::KvSource &source, int32_t slots, const Batch &batch,
                     const __nv_bfloat16 *q, __nv_bfloat16 *out, cudaStream_t stream);
 
-// out = bf16(out * bf16(sigmoid(gate))) in place, gate the second half of each head in qg.
-Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream);
+// out = bf16(out * bf16(sigmoid(gate))) in place, gate the second half of each head in qg. GitHub #960
+// (spec #954): with `codes` (of out_width columns), a row a CTA, the o projection's FP8 activations of
+// those values (ignis_image_quantize_tokens' bytes of them) instead, the values written back to `out`
+// only with `keep` (the tests).
+Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream,
+            const Fp8Activations *codes = nullptr, bool keep = false);
 
 // The whole sublayer for one call on the given K/V -- fn_qsa_attention's body, which only builds
 // `kv` from the seq pool. x, y: BF16 [rows][hidden]. 0, or -1 with fn_set_error.
+// GitHub #960: `x_codes`, x's FP8 activations as its producer wrote them (Fp8Activations), or null: the
+// query projection reads them where it takes FP8 activations (fn_linear's `codes`); and on such a call
+// (Batch::fp8_activations) whose o projection takes FP8 activations, the gate writes their codes in
+// place of its BF16 rows (Batch::producer_codes).
 int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const QsaWeights &w, const Batch &batch,
-            const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream);
+            const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream,
+            const Fp8Activations *x_codes = nullptr);
 
 // GitHub #837: run's state writes alone, for a call whose output nobody reads (fn_qsa_keys): the
 // k and v projections as run makes them (grouped where run groups them), the k norm and rope in
