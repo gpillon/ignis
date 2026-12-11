@@ -1156,6 +1156,17 @@ int32_t prompt_union_switch() {
   return ignis::named_switch("IGNIS_FN_PROMPT_UNION", -1, {{"0", 0}, {"2", 2}, {"4", 4}, {"8", 8}});
 }
 
+// GitHub #949: the rows a load's listed prompt calls attend together, from the load option (`option`, enum
+// ignis_prefill_attention_pairs: off, one row at a time; on, the pairs; auto, the card's plan), the measurement
+// switch (`union_switch`, -1 unset) and the full-rate rule (`full_rate`, off a card outside it): the one place the
+// choice is made, which finish_load and ignis_model_prefill_attention_pairs_here both read.
+int32_t prompt_union_rows_for(uint32_t option, int32_t union_switch, bool full_rate) {
+  const int32_t by_option = option == IGNIS_PREFILL_ATTENTION_PAIRS_OFF  ? 0
+                            : option == IGNIS_PREFILL_ATTENTION_PAIRS_ON ? 2
+                                                                         : sparse::union_rows_here();
+  return !full_rate ? 0 : union_switch < 0 ? by_option : union_switch;
+}
+
 // GitHub #951: the measurement switch IGNIS_PREFILL_GRAPHS=0 runs every prompt chunk eagerly
 // (prefill_graph.h), the same kernels on the same arguments, for a comparison graphed against
 // eager; unset or 1, the chunks of a graphed shape run as graphs.
@@ -1624,11 +1635,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     // GitHub #949: so is IGNIS_FN_PROMPT_UNION, on a load whose prompt chunks run the Union form; unset,
     // the load option prefill_attention_pairs: off, one row at a time; on, the pairs; auto, the card's
     // plan (qsa_sparse.h union_rows_here).
-    const int32_t union_rows = reads_prompt_union(g) ? prompt_union_switch() : 0;
-    const int32_t by_option = fn.prompt_pairs_option == IGNIS_PREFILL_ATTENTION_PAIRS_OFF  ? 0
-                              : fn.prompt_pairs_option == IGNIS_PREFILL_ATTENTION_PAIRS_ON ? 2
-                                                                                            : sparse::union_rows_here();
-    fn.prompt_union_rows = !full_rate ? 0 : union_rows < 0 ? by_option : union_rows;
+    fn.prompt_union_rows = prompt_union_rows_for(fn.prompt_pairs_option, reads_prompt_union(g) ? prompt_union_switch() : 0, full_rate);
     // GitHub #951: and IGNIS_PREFILL_GRAPHS, on every load.
     fn.prefill_graphs.set_on(prefill_graphs_switch());
   } catch (const std::invalid_argument &e) {
@@ -3078,4 +3085,16 @@ uint32_t verify_ready_mask(const ignis_model &model) {
 
 void ignis::flash_next::FlashNextModelDeleter::operator()(FlashNextModel *model) const {
   delete model;
+}
+
+// GitHub #949: whether a Qwen4-35B-A3B load of `option` on the current device attends its listed prompt calls in
+// pairs (declared in ignis_model.h), for the load's configuration line before the load runs.
+extern "C" int32_t ignis_model_prefill_attention_pairs_here(uint32_t option) {
+  int32_t union_switch = -1;
+  try {
+    union_switch = ignis::flash_next::prompt_union_switch();
+  } catch (const std::invalid_argument &) {
+    // the load refuses a value the switch does not know, by name
+  }
+  return ignis::flash_next::prompt_union_rows_for(option, union_switch, ignis::full_rate::f32_accumulate_here()) > 1 ? 1 : 0;
 }

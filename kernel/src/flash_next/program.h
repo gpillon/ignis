@@ -114,6 +114,11 @@ Nvfp4Prompt nvfp4_prompt_switches();
 // naming the variable, on any other value.
 int32_t prompt_union_switch();
 
+// GitHub #949: the rows a load's listed prompt calls attend together (Batch::prompt_union_rows) from the load
+// option (enum ignis_prefill_attention_pairs), the switch above (-1 unset) and the full-rate rule (`full_rate`):
+// 0 off the rule, else the switch's value where set, else the option's (the card's plan for AUTO).
+int32_t prompt_union_rows_for(uint32_t option, int32_t union_switch, bool full_rate);
+
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
 struct Sizes {

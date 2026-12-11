@@ -193,11 +193,14 @@ the switch: delete its line to let the switch decide.
 - **The start line.** Every text model's load says the switch and each option
   the model takes, with its value and what set it, as the
   `ignis.config.speed_options` event:
-  `speed options on: 2 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options)`.
-  With the switch off: `speed options off: 1 of 2 on for Qwen4-35B-A3B; on:
-  model.prefill_dense_activations fp8 (the file's default); off:
+  `speed options on: 3 of 3 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options), model.prefill_attention_pairs on (--speed-options)`.
+  With the switch off: `speed options off: 2 of 3 on for Qwen4-35B-A3B; on:
+  model.prefill_dense_activations fp8 (the file's default),
+  model.prefill_attention_pairs on (the card's plan); off:
   model.dense_six_bit false (default); --speed-options on turns them on`
-  (the NVFP4 file; the trellis file says `bf16 (the file's default)` among the off ones). A model that takes none: `speed options on: none for
+  (the NVFP4 file on an RTX 50 or RTX PRO card, where the pairs run; the trellis
+  file says `bf16 (the file's default)` among the off ones, and a card below
+  compute capability 12.0 says `model.prefill_attention_pairs off (the card's plan)`). A model that takes none: `speed options on: none for
   Qwen3.8-27B`.
 - **`GET /v1/config`** shows the switch under `speed.options` and each
   option's value in force in its model's section

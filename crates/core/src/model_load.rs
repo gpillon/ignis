@@ -332,6 +332,8 @@ pub(crate) mod ffi {
 
         pub fn ignis_model_gdn_prefill(model: *const IgnisModel) -> u32;
 
+        pub fn ignis_model_prefill_attention_pairs_here(option: u32) -> i32;
+
         pub fn ignis_model_hq_decode_attention(model: *const IgnisModel) -> u32;
 
         pub fn ignis_model_extended_attention(model: *const IgnisModel) -> u32;
@@ -364,6 +366,12 @@ pub struct Model {
     /// One token's n-gram table rows, as its steps read them; 0 on a model
     /// without the n-gram embedding.
     ngram_token_bytes: usize,
+}
+
+/// GitHub #949: whether a Qwen4-35B-A3B load of `option` on the current device attends its listed prompt calls
+/// in pairs, as the leaf will decide it at load (the card's plan for `auto`), asked before the load.
+pub fn prefill_attention_pairs_run(option: PrefillAttentionPairs) -> bool {
+    unsafe { ffi::ignis_model_prefill_attention_pairs_here(option.abi_code()) == 1 }
 }
 
 impl Model {

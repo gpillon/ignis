@@ -2357,6 +2357,8 @@ pub(crate) fn flash_next_load(
     let prompt_activations = shape.prompt_activations(family, cat.class_set());
     // The start line, the metric and the Monitor say that same route, not the field's `auto`.
     let speed_options = speed_options.resolved_dense(prompt_activations.0);
+    // GitHub #949: and the pairs, as the card's plan makes them (the leaf's own choice, asked once).
+    let speed_options = speed_options.resolved_pairs(ignis_core::model_load::prefill_attention_pairs_run(shape.prefill_attention_pairs));
     speed_options.log();
     // GitHub #847: NVFP4 experts run on Blackwell's kernels alone; #864: they offload as trellis ones do.
     if cat.class_set() == ignis_core::residency::ClassSet::Nvfp4 {

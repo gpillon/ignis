@@ -1103,6 +1103,12 @@ int32_t ignis_model_stats(const struct ignis_model *model, struct ignis_model_st
  * for NULL. */
 uint32_t ignis_model_gdn_prefill(const struct ignis_model *model);
 
+/* GitHub #949: 1 where a Qwen4-35B-A3B load of `option` (enum ignis_prefill_attention_pairs) on the current
+ * device attends its listed prompt calls in pairs, 0 where one row at a time: the load's own choice (AUTO the
+ * card's launch plan, the measurement switch IGNIS_FN_PROMPT_UNION winning where set, a card below compute
+ * capability 12.0 one row at a time), asked before the load for its configuration line. */
+int32_t ignis_model_prefill_attention_pairs_here(uint32_t option);
+
 /* The attention route a loaded 27B's decode and verify rounds run (enum
  * ignis_hq_decode_attention; GitHub #572): what the load decided, which every
  * decode and verify graph captured on it holds. IGNIS_HQ_DECODE_ATTENTION_VENDORED
