@@ -227,6 +227,9 @@ void set_dense_prompt_form(PromptForm form);
 // dimensions (a power of two; 1, every unit whole; 0, the plan's, the default), so a test holds the parts to the
 // whole units' bits.
 void set_rows_tail_parts_cap(int32_t parts);
+// For the benches (GitHub #949): the chunks of the Rows form's ring a row's warp holds at most (1 to the ring's
+// chunks; 0, the plan's, the default).
+void set_rows_hold(int32_t chunks);
 
 // Everything a QSA layer call of `rows` rows (`tokens` per lane) needs from the arena for the
 // sparse route and the hq decode, at the load's kv_format (enum ignis_kv_format): decode splits'

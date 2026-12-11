@@ -1637,18 +1637,22 @@ __global__ void __launch_bounds__(UnionShape<kRows>::kThreads, UnionShape<kRows>
 // ---- GitHub #949, round 2: attend_prompt's Rows form on a listed selection (qsa_sparse.h, PromptForm) --------
 //
 // A CTA a KV head's group of n consecutive positions [q0, q0 + n), q0 a multiple of n (n = 2, 4 or 8): a warp a
-// row of the group, and a producer warp after them. The producer merges the rows' lists into their union, as the
-// Union form's merge does, 32 keys a batch, and gathers each union key's K and V rows once into a ring of `ring`
-// chunks of kChunkKeys keys (a key's K row, then its V row, 1 KiB, each 16-byte part p at p ^ (position & 7) so
-// that the eight keys an ldmatrix phase reads fall on eight bank quads where their positions differ in their last
-// three bits), with each row's entries in the chunk as a mask. Each row's warp walks its own entries, sixteen at a
-// time, wherever they sit in the ring: S^T = K Q^T with the sixteen keys on the MMA's M (their K rows addressed
+// row of the group, and two producer warps after them. The producers merge the rows' lists into their union a
+// window of 1,024 aligned positions at a time, alternate windows each (each row's entries in it as a bitmap, a
+// 32-bit word a lane; their union word by word; its entries in order by a scan of the words' counts; a window's
+// chunks filled after the window before it's, in window order), and gather each union key's K and V rows once,
+// two lanes a key, into a ring of `ring` chunks of kChunkKeys keys (a window's last chunk short;
+// a key's K row, then its V row, 1 KiB, each 16-byte part p at p ^ (position & 7) so that the eight keys an
+// ldmatrix phase reads fall on eight bank quads where their positions differ in their last three bits), with each
+// row's entries in the chunk as a mask. Each row's warp walks its own entries, sixteen at a time, wherever they
+// sit in the ring: S^T = K Q^T with the sixteen keys on the MMA's M (their K rows addressed
 // lane by lane) and the row's 8 query heads on its N (Q^T held in registers for the whole walk), the online softmax
 // on the sixteen scores in registers, P^T moved into the B operand by movmatrix, and O^T += V^T P^T, V's rows
 // through ldmatrix.trans: each MMA row a key the row lists, no product on a key it does not. A full barrier a chunk
-// says its rows landed (the copies' own arrivals and the producer's), an empty barrier that every row's warp has
-// passed it; a warp never waits on a chunk `ring` or more past the oldest it holds, but runs the entries it holds
-// first (fewer than sixteen, the rest of the MMA rows scored -inf), so the producer can always refill. Where a row's
+// says its rows landed (the copies' own arrivals and their producer's), an empty barrier that every row's warp has
+// passed it; a warp never waits on a chunk `hold` (at most `ring`) or more past the oldest it holds, but runs the
+// entries it holds first (fewer than sixteen, the rest of the MMA rows scored -inf), so the producer can always
+// refill, and fill `ring - hold` chunks ahead of the warps while their gathers land. Where a row's
 // sixteen keys fall, and so its softmax's steps, depends on its group's lists alone: a call cut on a multiple of n
 // keeps its rows' bits. A key the group's rows read from different copies is walked last, an entry a copy, as the
 // Union form's merge does.
@@ -1657,11 +1661,13 @@ __global__ void __launch_bounds__(UnionShape<kRows>::kThreads, UnionShape<kRows>
 // its part's dimensions alone. Each output element is the one a whole CTA computes, the same operands in the same
 // order: a part moves no bit. On a card of compute capability 12.0 or more alone (kernel/src/full_rate.h).
 constexpr int kRowsMax = 8;                       // a CTA's rows at most, a warp each
-constexpr int kRowsThreads = 32 * (kRowsMax + 1);  // and the producer
+constexpr int kRowsProducers = 2;                 // the producer warps, after the rows'
+constexpr int kRowsThreads = 32 * (kRowsMax + kRowsProducers);
 constexpr int kChunkKeys = launch_plan::kSparseRowsChunkKeys;
 constexpr int kGroupKeys = 16;                    // a row's keys a step: the MMA's M
 constexpr uint32_t kSlotBytes = 2 * kHeadDim * 2;  // a key's K row, then its V row
 constexpr int kRingMax = launch_plan::kSparseRowsRingMax;
+constexpr int32_t kRowsWindow = 32 * 32;          // the merge's window: a 32-bit word a lane
 static_assert(kSlotBytes == launch_plan::kSparseRowsSlotBytes, "a ring slot's bytes, as the launch plan reads them");
 static_assert(kChunkKeys == 16, "a chunk's entries a row are a 16-bit mask");
 
@@ -1670,9 +1676,9 @@ struct RowsMeta {
   int32_t count[kRingMax];                   // a chunk's entries; 0, the walk's end
   uint16_t mask[kRingMax][kRowsMax];         // a chunk's entries each row reads, a bit a slot
   uint8_t sw[kRingMax * kChunkKeys];         // a slot's swizzle: its key's position & 7
-  uint32_t words[kUnionWords];               // the merge's window (the Union form's)
-  int32_t word_end[kUnionWords];
+  uint32_t rbits[kRowsProducers][kRowsMax][32];  // each producer's window: a row's entries, a bit a position
   uint32_t mixed[2 * kRowsMax];  // the rows that list each key the rows read from different copies
+  int32_t turn, base;            // the window whose chunks are next, and its first chunk
 };
 static_assert(sizeof(RowsMeta) <= launch_plan::kSparseRowsMetaBytes, "the Rows form's barriers and merge, as planned");
 
@@ -1680,6 +1686,7 @@ struct RowsLaunch {
   int32_t from;        // union_first
   int32_t group_rows;  // n
   int32_t ring;        // chunks
+  int32_t hold;        // the chunks a row's warp holds at most (the rest the producer's to fill ahead)
   int32_t whole;       // CTAs of a whole (group, KV head) each; then `tail_parts` CTAs a unit
   int32_t tail_parts;
 };
@@ -1711,8 +1718,8 @@ __device__ __forceinline__ uint32_t movmatrix_trans(uint32_t x) {
   asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(y) : "r"(x));
   return y;
 }
-__device__ __forceinline__ void cp_async16_l1_at(uint32_t dst, const void *src) {
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src) : "memory");
+__device__ __forceinline__ void cp_async16_l2_at(uint32_t dst, const void *src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src) : "memory");
 }
 #endif
 
@@ -1745,10 +1752,12 @@ __global__ void __launch_bounds__(kRowsThreads, 1) rows_prompt_attend_kernel(Att
     mbar_init(smem_addr(&rm.empty[tid]), hi - lo + 1);  // a warp a row in the call
   }
   if (tid < 2 * kRowsMax) rm.mixed[tid] = 0u;
+  if (tid == 0) rm.turn = rm.base = 0;
+  for (int i = tid; i < kRowsProducers * kRowsMax * 32; i += 32 * (n + kRowsProducers)) (&rm.rbits[0][0][0])[i] = 0u;
   __syncthreads();
 
-  if (warp == n) {
-    // ---- the producer: the union, a batch of up to 32 entries (lane t entry t), into the ring's chunks ----
+  if (warp >= n) {
+    // ---- the producer: the union a window of kRowsWindow positions at a time, into the ring's chunks ----
     const int32_t window_first = max(0, first - kRecent);
     const auto copy_row = [&](int32_t pos, int c) -> int64_t {  // copy c (0 far, 1 window, 2 own) as stage_prompt_rows
       if (c == 2) return -2 - (static_cast<int64_t>(pos - first) * kv_heads + kvh);
@@ -1771,172 +1780,211 @@ __global__ void __launch_bounds__(kRowsThreads, 1) rows_prompt_attend_kernel(Att
       cnt[i] = in ? a.counts[x - first] : 0;
       list[i] = a.list + static_cast<size_t>(in ? x - first : 0) * a.width;
     }
-    // Each row's next 32 entries, read a batch ahead.
-    const auto load = [&]() {
+    // Row i's next 32 entries, lane t entry cur + t (kUnionPast past its count).
+    const auto load = [&](int i) { cand[i] = cur[i] + lane < cnt[i] ? list[i][cur[i] + lane] : kUnionPast; };
 #pragma unroll
-      for (int i = 0; i < kRowsMax; ++i) cand[i] = cur[i] + lane < cnt[i] ? list[i][cur[i] + lane] : kUnionPast;
-    };
-    load();
-    // Chunk c's entries [b, e) of the batch: once every row passed the chunk `ring` before, the masks, the
-    // swizzles and the count, then each key's K and V rows (a lane a 16-byte part), and the barrier's arrivals.
+    for (int i = 0; i < kRowsMax; ++i) load(i);
+    // Chunk c holds a round's entries [b, e) (lane t entry t): once every row passed the chunk `ring` before, the
+    // masks, the swizzles and the count, then each key's K and V rows, two lanes a key (lane l key l / 2, the
+    // 16-byte parts of its parity: a 32-byte sector a key and copy), and the barrier's arrivals.
+    const uint32_t v_tiles = ((1u << t1) - 1u) & ~((1u << t0) - 1u);  // the 16-dimension tiles whose V rows it copies
     const auto fill = [&](int32_t c, int b, int e, int32_t e_pos, int64_t e_row, uint32_t e_bits) {
-      const int s = c % ring;
-      if (c >= ring) mbar_wait(smem_addr(&rm.empty[s]), static_cast<uint32_t>((c / ring - 1) & 1));
+      const int fs = c % ring;
+      if (c >= ring) mbar_wait(smem_addr(&rm.empty[fs]), static_cast<uint32_t>((c / ring - 1) & 1));
       const bool mine = lane >= b && lane < e;
 #pragma unroll
       for (int i = 0; i < kRowsMax; ++i) {
         const uint32_t m = __ballot_sync(kFull, mine && ((e_bits >> i) & 1u)) >> b;
-        if (lane == i) rm.mask[s][i] = static_cast<uint16_t>(m);
+        if (lane == i) rm.mask[fs][i] = static_cast<uint16_t>(m);
       }
-      if (mine) rm.sw[s * kChunkKeys + lane - b] = static_cast<uint8_t>(e_pos & 7);
-      if (lane == 0) rm.count[s] = e - b;
-      const uint32_t slot0 = ring_base + static_cast<uint32_t>(s * kChunkKeys) * kSlotBytes;
-      const bool v_part = lane >= 2 * t0 && lane < 2 * t1;
-      for (int k = 0; k < e - b; ++k) {
-        const int64_t r = __shfl_sync(kFull, e_row, b + k);
-        const int sw = __shfl_sync(kFull, e_pos, b + k) & 7;
-        const uint32_t d = slot0 + static_cast<uint32_t>(k) * kSlotBytes + (static_cast<uint32_t>(lane ^ sw) << 4);
-        const int64_t at = (r >= 0 ? r : -2 - r) * kHeadDim + lane * 8;
-        cp_async16_l1_at(d, (r >= 0 ? p.k : p.own_k) + at);
-        if (v_part) cp_async16_l1_at(d + kHeadDim * 2, (r >= 0 ? p.v : p.own_v) + at);
+      if (mine) rm.sw[fs * kChunkKeys + lane - b] = static_cast<uint8_t>(e_pos & 7);
+      if (lane == 0) rm.count[fs] = e - b;
+      const int k = lane >> 1, half = lane & 1;
+      const int from = min(b + k, 31);
+      const int64_t r = __shfl_sync(kFull, e_row, from);
+      const int sw = __shfl_sync(kFull, e_pos, from) & 7;
+      if (k < e - b) {
+        // Part 8 j + 2 q + half of each row lands at 8 j + ((2 q + half) ^ sw).
+        const int64_t at = (r >= 0 ? r : -2 - r) * kHeadDim + half * 8;
+        const __nv_bfloat16 *ksrc = (r >= 0 ? p.k : p.own_k) + at, *vsrc = (r >= 0 ? p.v : p.own_v) + at;
+        const uint32_t slot = ring_base + static_cast<uint32_t>(fs * kChunkKeys + k) * kSlotBytes;
+        uint32_t dst[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) dst[q] = slot + (static_cast<uint32_t>((2 * q + half) ^ sw) << 4);
+#pragma unroll
+        for (int j = 0; j < kHeadDim / 64; ++j) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) cp_async16_l2_at(dst[q] + 128 * j, ksrc + 64 * j + 16 * q);
+        }
+#pragma unroll
+        for (int j = 0; j < kHeadDim / 64; ++j) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            if ((v_tiles >> (4 * j + q)) & 1u) cp_async16_l2_at(dst[q] + kHeadDim * 2 + 128 * j, vsrc + 64 * j + 16 * q);
+          }
+        }
       }
-      const uint32_t full = smem_addr(&rm.full[s]);
+      const uint32_t full = smem_addr(&rm.full[fs]);
       mbar_arrive_copies(full);
       mbar_arrive(full);
     };
-    int stage = 0;  // 0 the walk, 1 the split keys' batch, 2 done
-    for (int32_t chunk = 0;;) {
-      int32_t e_pos = 0;
-      int64_t e_row = -1;
-      uint32_t e_bits = 0;
-      int emitted = 0;
-      while (stage == 0) {
-        int left = 0;
+    // A round's entries from chunk c on, chunks of kChunkKeys (the last short).
+    const auto emit = [&](int32_t c, int got, int32_t e_pos, int64_t e_row, uint32_t e_bits) {
+      fill(c, 0, min(got, kChunkKeys), e_pos, e_row, e_bits);
+      if (got > kChunkKeys) fill(c + 1, kChunkKeys, got, e_pos, e_row, e_bits);
+    };
+    // The chunks are filled in their order, a window's after the window before it's: a producer waits for its
+    // window's turn and its first chunk, fills its chunks, then hands the next window the chunk after them. (A fill
+    // ahead of an earlier chunk of its slot could pass that slot's empty barrier on a phase two rounds old.)
+    const auto wait_turn = [&](int32_t k) -> int32_t {
+      if (lane == 0) {
+        while (*reinterpret_cast<volatile int32_t *>(&rm.turn) != k) __nanosleep(64);
+      }
+      __syncwarp();
+      __threadfence_block();
+      return *reinterpret_cast<volatile int32_t *>(&rm.base);
+    };
+    const auto pass_turn = [&](int32_t k, int32_t next) {
+      __syncwarp();
+      if (lane == 0) {
+        *reinterpret_cast<volatile int32_t *>(&rm.base) = next;
+        __threadfence_block();
+        *reinterpret_cast<volatile int32_t *>(&rm.turn) = k + 1;
+      }
+    };
+    // Producer pw takes the windows pw, pw + kRowsProducers, ... of kRowsWindow aligned positions below the call's
+    // end; a window's chunks follow the window before it, whichever producer merged it.
+    const int pw = warp - n;
+    const int32_t windows = (end + kRowsWindow - 1) / kRowsWindow;
+    int32_t k = pw;
+    for (; k < windows; k += kRowsProducers) {
+      const int32_t w0 = k * kRowsWindow, wend = w0 + kRowsWindow;
+      // Each row's entries in the window into its bitmap (a word a lane), the split ones into `mixed`; the
+      // entries before it are the other producers' windows'.
 #pragma unroll
-        for (int i = 0; i < kRowsMax; ++i) left += cur[i] < cnt[i];
-        if (left == 0) {
-          stage = 1;
-          break;
+      for (int i = 0; i < kRowsMax; ++i) {
+        for (;;) {
+          const int32_t c = cand[i];
+          const bool in = c != kUnionPast && c >= w0 && c < wend;
+          if (in) {
+            if (split(c)) {
+              atomicOr(&rm.mixed[split_index(c)], 1u << i);
+            } else {
+              atomicOr(&rm.rbits[pw][i][(c - w0) >> 5], 1u << (c & 31));
+            }
+          }
+          const int taken = __popc(__ballot_sync(kFull, c != kUnionPast && c < wend));
+          cur[i] += taken;
+          if (taken > 0) load(i);
+          if (taken < 32) break;
         }
-        int32_t top = kUnionPast, least = kUnionPast;  // every row's entries up to top are loaded
+      }
+      __syncwarp();
+      uint32_t rw[kRowsMax], u = 0u;
+#pragma unroll
+      for (int i = 0; i < kRowsMax; ++i) {
+        rw[i] = rm.rbits[pw][i][lane];
+        u |= rw[i];
+      }
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < kRowsMax; ++i) rm.rbits[pw][i][lane] = 0u;
+      const int mine = __popc(u);
+      int incl = mine;
+#pragma unroll
+      for (int dd = 1; dd < 32; dd <<= 1) {
+        const int t = __shfl_up_sync(kFull, incl, dd);
+        if (lane >= dd) incl += t;
+      }
+      const int total = __shfl_sync(kFull, incl, 31), excl = incl - mine;
+      // A round of 32 entries fills two chunks, the last round's maybe one, short.
+      const int chunks = total / 32 * 2 + (total % 32 == 0 ? 0 : total % 32 > kChunkKeys ? 2 : 1);
+      const int32_t base = wait_turn(k);
+      for (int r0 = 0; r0 < total; r0 += 32) {
+        // Entry r0 + lane: the word (lane w) whose entries reach past it, its bit, the rows that list it.
+        const int e = r0 + lane;
+        int w = 0;
+#pragma unroll
+        for (int step = 16; step > 0; step >>= 1) {
+          if (__shfl_sync(kFull, incl, w + step - 1) <= e) w += step;
+        }
+        const uint32_t uw = __shfl_sync(kFull, u, w);
+        const int ew = __shfl_sync(kFull, excl, w);
+        uint32_t rows_w[kRowsMax];
+#pragma unroll
+        for (int i = 0; i < kRowsMax; ++i) rows_w[i] = __shfl_sync(kFull, rw[i], w);
+        int32_t e_pos = 0;
+        int64_t e_row = -1;
+        uint32_t e_bits = 0u;
+        if (e < total) {
+          const int bit = nth_set_bit(uw, e - ew);
+          e_pos = w0 + 32 * w + bit;
+          e_row = copy_row(e_pos, copy_of(e_pos, lo));
+#pragma unroll
+          for (int i = 0; i < kRowsMax; ++i) e_bits |= ((rows_w[i] >> bit) & 1u) << i;
+        }
+        emit(base + r0 / 32 * 2, min(total - r0, 32), e_pos, e_row, e_bits);
+      }
+      pass_turn(k, base + chunks);
+    }
+    if (k == windows) {
+      // After every window: the keys the rows read from different copies, an entry for each copy its rows read, in
+      // order of key and copy (staged by rank in this producer's first bitmap words, then read back a lane an
+      // entry), then the walk's end.
+      const int32_t base = wait_turn(windows);
+      const int keys = 2 * (hi - lo) + 1;
+      int32_t pos = 0;
+      uint32_t far_rows = 0u, win_rows = 0u, own_rows = 0u;
+      if (several && lane < keys) {
+        pos = lane < hi - lo ? lo - kRecent + lane : lo + (lane - (hi - lo));
+        const uint32_t listed = rm.mixed[lane];
 #pragma unroll
         for (int i = 0; i < kRowsMax; ++i) {
-          const int32_t last = __shfl_sync(kFull, cand[i], 31);
-          if (cur[i] + kTileTokens < cnt[i]) top = min(top, last);
-          if (cand[i] != kUnionPast && !split(cand[i])) least = min(least, cand[i]);
-        }
-        least = static_cast<int32_t>(__reduce_min_sync(kFull, static_cast<uint32_t>(least)));
-        int32_t upto = top;  // the entries the batch consumes: those up to it
-        if (least != kUnionPast) {
-          const int32_t wend = top - least >= kUnionWindow ? least + kUnionWindow - 1 : top;
-#pragma unroll
-          for (int k = 0; k < kUnionWords / 32; ++k) rm.words[lane * (kUnionWords / 32) + k] = 0u;
-          __syncwarp();
-#pragma unroll
-          for (int i = 0; i < kRowsMax; ++i) {
-            const int32_t c = cand[i];
-            if (c != kUnionPast && c <= wend && !split(c)) atomicOr(&rm.words[(c - least) >> 5], 1u << ((c - least) & 31));
-          }
-          __syncwarp();
-          uint32_t u[kUnionWords / 32];
-          int mine = 0;
-#pragma unroll
-          for (int k = 0; k < kUnionWords / 32; ++k) {
-            u[k] = rm.words[lane * (kUnionWords / 32) + k];
-            mine += __popc(u[k]);
-          }
-          int incl = mine;
-#pragma unroll
-          for (int dd = 1; dd < 32; dd <<= 1) {
-            const int t = __shfl_up_sync(kFull, incl, dd);
-            if (lane >= dd) incl += t;
-          }
-          const int total = __shfl_sync(kFull, incl, 31);
-          int run = incl - mine;
-#pragma unroll
-          for (int k = 0; k < kUnionWords / 32; ++k) {
-            run += __popc(u[k]);
-            rm.word_end[lane * (kUnionWords / 32) + k] = run;
-          }
-          __syncwarp();
-          emitted = min(total, 32);
-          if (lane < emitted) {
-            int w = 0;  // the first word whose entries reach past `lane`
-#pragma unroll
-            for (int step = kUnionWords / 2; step > 0; step >>= 1) {
-              if (rm.word_end[w + step - 1] <= lane) w += step;
-            }
-            e_pos = least + 32 * w + nth_set_bit(rm.words[w], lane - (w == 0 ? 0 : rm.word_end[w - 1]));
-            e_row = copy_row(e_pos, copy_of(e_pos, lo));
-          }
-          upto = emitted == 32 ? __shfl_sync(kFull, e_pos, 31) : wend;
-          // Each row's entries up to `upto`, by their rank in the batch.
-#pragma unroll
-          for (int i = 0; i < kRowsMax; ++i) {
-            const int32_t c = cand[i];
-            uint32_t bit = 0u;
-            if (c != kUnionPast && c <= upto && !split(c)) {
-              const int off = c - least, w = off >> 5;
-              bit = 1u << ((w == 0 ? 0 : rm.word_end[w - 1]) + __popc(rm.words[w] & ((1u << (off & 31)) - 1u)));
-            }
-            e_bits |= ((__reduce_or_sync(kFull, bit) >> lane) & 1u) << i;
+          if ((listed >> i) & 1u) {
+            const int c = copy_of(pos, q0 + i);
+            far_rows |= c == 0 ? 1u << i : 0u;
+            win_rows |= c == 1 ? 1u << i : 0u;
+            own_rows |= c == 2 ? 1u << i : 0u;
           }
         }
-#pragma unroll
-        for (int i = 0; i < kRowsMax; ++i) {
-          const bool used = cand[i] != kUnionPast && cand[i] <= upto;
-          if (used && split(cand[i])) atomicOr(&rm.mixed[split_index(cand[i])], 1u << i);
-          cur[i] += __popc(__ballot_sync(kFull, used));
-        }
-        load();
-        if (emitted > 0) break;
       }
-      if (emitted == 0 && stage == 1) {
-        // The split keys, an entry for each copy its rows read, in order of key and copy (staged by rank in the
-        // merge's words, then read back a lane an entry).
-        stage = 2;
-        __syncwarp();
-        const int keys = 2 * (hi - lo) + 1;
-        int32_t pos = 0;
-        uint32_t by_copy[3] = {0u, 0u, 0u};
-        if (several && lane < keys) {
-          pos = lane < hi - lo ? lo - kRecent + lane : lo + (lane - (hi - lo));
-          const uint32_t listed = rm.mixed[lane];
+      const int e = (far_rows != 0u) + (win_rows != 0u) + (own_rows != 0u);
+      int incl = e;
 #pragma unroll
-          for (int i = 0; i < kRowsMax; ++i) {
-            if ((listed >> i) & 1u) by_copy[copy_of(pos, q0 + i)] |= 1u << i;
-          }
-        }
-        const int e = (by_copy[0] != 0u) + (by_copy[1] != 0u) + (by_copy[2] != 0u);
-        int incl = e;
-#pragma unroll
-        for (int dd = 1; dd < 32; dd <<= 1) {
-          const int t = __shfl_up_sync(kFull, incl, dd);
-          if (lane >= dd) incl += t;
-        }
-        emitted = __shfl_sync(kFull, incl, 31);
-        int rank = incl - e;
-#pragma unroll
-        for (int c = 0; c < 3; ++c) {
-          if (by_copy[c] != 0u) {
-            rm.words[rank] = static_cast<uint32_t>(pos);
-            rm.word_end[rank++] = c | static_cast<int32_t>(by_copy[c] << 2);
-          }
-        }
-        __syncwarp();
-        if (lane < emitted) {
-          e_pos = static_cast<int32_t>(rm.words[lane]);
-          e_row = copy_row(e_pos, rm.word_end[lane] & 3);
-          e_bits = static_cast<uint32_t>(rm.word_end[lane]) >> 2;
-        }
-        __syncwarp();
+      for (int dd = 1; dd < 32; dd <<= 1) {
+        const int t = __shfl_up_sync(kFull, incl, dd);
+        if (lane >= dd) incl += t;
       }
-      if (emitted == 0) {
-        fill(chunk, 0, 0, 0, -1, 0u);  // the walk's end: a chunk of no entries
-        break;
+      const int total = __shfl_sync(kFull, incl, 31);
+      int rank = incl - e;
+      uint32_t *const stage_pos = rm.rbits[pw][0], *const stage_rows = rm.rbits[pw][1];
+      if (far_rows != 0u) {
+        stage_pos[rank] = static_cast<uint32_t>(pos);
+        stage_rows[rank++] = far_rows << 2;
       }
-      fill(chunk++, 0, min(emitted, kChunkKeys), e_pos, e_row, e_bits);
-      if (emitted > kChunkKeys) fill(chunk++, kChunkKeys, emitted, e_pos, e_row, e_bits);
+      if (win_rows != 0u) {
+        stage_pos[rank] = static_cast<uint32_t>(pos);
+        stage_rows[rank++] = win_rows << 2 | 1u;
+      }
+      if (own_rows != 0u) {
+        stage_pos[rank] = static_cast<uint32_t>(pos);
+        stage_rows[rank] = own_rows << 2 | 2u;
+      }
+      __syncwarp();
+      int32_t c = base;
+      if (total > 0) {
+        int32_t e_pos = 0;
+        int64_t e_row = -1;
+        uint32_t e_bits = 0u;
+        if (lane < total) {
+          e_pos = static_cast<int32_t>(stage_pos[lane]);
+          e_row = copy_row(e_pos, static_cast<int>(stage_rows[lane] & 3u));
+          e_bits = stage_rows[lane] >> 2;
+        }
+        emit(c, total, e_pos, e_row, e_bits);
+        c += total > kChunkKeys ? 2 : 1;
+      }
+      fill(c, 0, 0, 0, -1, 0u);  // the walk's end: a chunk of no entries
     }
   } else if (q0 + warp >= lo && q0 + warp <= hi) {
     // ---- a row's warp: its entries, sixteen at a time ----
@@ -1955,23 +2003,32 @@ __global__ void __launch_bounds__(kRowsThreads, 1) rows_prompt_attend_kernel(Att
     for (int t = 0; t < kHeadDim / 16; ++t) o[t][0] = o[t][1] = o[t][2] = o[t][3] = 0.0F;
     float m0 = neg_inf(), m1 = neg_inf(), l0 = 0.0F, l1 = 0.0F;  // heads 2 tig and 2 tig + 1
     const float scale = kLog2e / sqrtf(static_cast<float>(kHeadDim));
-    int32_t head = 0;             // the oldest chunk this warp has not passed
+    int hs = 0;                   // the oldest chunk this warp has not passed: its slot, its round's parity
+    uint32_t hph = 0u;
     uint32_t head_left = 0u;      // its entries this warp has not run, once read
     bool head_read = false;
+    int landed = 0;               // the chunks from head this warp has seen land
     for (bool done = false; !done;) {
-      // The next sixteen entries: lane j (j = lane & 15) the slot of entry j.
-      int have = 0, slot = 0;
-      int32_t c = head;
+      // The next sixteen entries: lane j (j = lane & 15) the slot of entry j, from chunks head + c.
+      int have = 0, slot = 0, c = 0;
       uint32_t left = 0u;
       bool filled = false;
-      while (c < head + ring) {
-        const int s = c % ring;
-        mbar_wait(smem_addr(&rm.full[s]), static_cast<uint32_t>((c / ring) & 1));
+      while (c < l.hold) {
+        int s = hs + c;
+        uint32_t ph = hph;
+        if (s >= ring) {
+          s -= ring;
+          ph ^= 1u;
+        }
+        if (c >= landed) {
+          mbar_wait(smem_addr(&rm.full[s]), ph);
+          landed = c + 1;
+        }
         if (rm.count[s] == 0) {
           done = true;
           break;
         }
-        const uint32_t m = c == head && head_read ? head_left : rm.mask[s][w];
+        const uint32_t m = c == 0 && head_read ? head_left : rm.mask[s][w];
         const int nm = __popc(m), k = (lane & 15) - have;
         if (k >= 0 && k < nm) slot = s * kChunkKeys + nth_set_bit(m, k);
         if (have + nm >= kGroupKeys) {
@@ -1983,20 +2040,25 @@ __global__ void __launch_bounds__(kRowsThreads, 1) rows_prompt_attend_kernel(Att
         have += nm;
         ++c;
       }
-      const int32_t next = filled && left == 0u ? c + 1 : c;  // the chunks before it are passed
+      const int passed = filled && left == 0u ? c + 1 : c;  // the chunks from head this warp has passed
       if (have > 0) {
         // Entries past `have` read entry 0's rows, their scores -inf, so their weights are exactly 0.
         const int slot0 = __shfl_sync(kFull, slot, 0);
         const int ks_slot = (lane & 15) < have ? slot : slot0;
         const int ksw = rm.sw[ks_slot];
         const uint32_t kaddr = ring_base + static_cast<uint32_t>(ks_slot) * kSlotBytes;
-        float st[4] = {0.0F, 0.0F, 0.0F, 0.0F};  // S^T: keys g and g + 8, heads 2 tig and 2 tig + 1
+        // S^T: keys g and g + 8, heads 2 tig and 2 tig + 1; the even and the odd 16 dimensions in two sums.
+        float st[4] = {0.0F, 0.0F, 0.0F, 0.0F}, su[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
-        for (int ks = 0; ks < kHeadDim / 16; ++ks) {
-          uint32_t af[4];
+        for (int ks = 0; ks < kHeadDim / 16; ks += 2) {
+          uint32_t af[4], ag[4];
           ldsm_x4_at(af, kaddr + (static_cast<uint32_t>((2 * ks + (lane >> 4)) ^ ksw) << 4));
+          ldsm_x4_at(ag, kaddr + (static_cast<uint32_t>((2 * ks + 2 + (lane >> 4)) ^ ksw) << 4));
           mma_bf16(st, af, qb[ks][0], qb[ks][1]);
+          mma_bf16(su, ag, qb[ks + 1][0], qb[ks + 1][1]);
         }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) st[j] += su[j];
         const bool v0 = g < have, v1 = g + 8 < have;
         const float x0 = v0 ? st[0] * scale : neg_inf(), x1 = v0 ? st[1] * scale : neg_inf();
         const float x2 = v1 ? st[2] * scale : neg_inf(), x3 = v1 ? st[3] * scale : neg_inf();
@@ -2028,13 +2090,19 @@ __global__ void __launch_bounds__(kRowsThreads, 1) rows_prompt_attend_kernel(Att
         const int jv = (lane & 7) + ((lane >> 4) << 3);
         const int vs = __shfl_sync(kFull, ks_slot, jv), vsw = __shfl_sync(kFull, ksw, jv);
         const uint32_t vaddr = ring_base + static_cast<uint32_t>(vs) * kSlotBytes + kHeadDim * 2;
+        // O^T's rescale, where a head's maximum moved (alpha exactly 1 elsewhere: the same bits).
+        if (__any_sync(kFull, al0 != 1.0F || al1 != 1.0F)) {
+#pragma unroll
+          for (int t = 0; t < kHeadDim / 16; ++t) {
+            o[t][0] *= al0;
+            o[t][1] *= al1;
+            o[t][2] *= al0;
+            o[t][3] *= al1;
+          }
+        }
 #pragma unroll
         for (int t = 0; t < kHeadDim / 16; ++t) {
           if (t < t0 || t >= t1) continue;
-          o[t][0] *= al0;
-          o[t][1] *= al1;
-          o[t][2] *= al0;
-          o[t][3] *= al1;
           uint32_t af[4];
           ldsm_x4_trans_at(af, vaddr + (static_cast<uint32_t>((2 * t + ((lane >> 3) & 1)) ^ vsw) << 4));
           mma_bf16(o[t], af, b0, b1);
@@ -2042,9 +2110,14 @@ __global__ void __launch_bounds__(kRowsThreads, 1) rows_prompt_attend_kernel(Att
       }
       __syncwarp();  // every lane's reads of the chunks it passes are done
       if (lane == 0) {
-        for (int32_t r = head; r < next; ++r) mbar_arrive(smem_addr(&rm.empty[r % ring]));
+        for (int r = 0; r < passed; ++r) mbar_arrive(smem_addr(&rm.empty[hs + r < ring ? hs + r : hs + r - ring]));
       }
-      head = next;
+      hs += passed;
+      landed = landed > passed ? landed - passed : 0;
+      if (hs >= ring) {
+        hs -= ring;
+        hph ^= 1u;
+      }
       head_left = left;
       head_read = left != 0u;
     }
@@ -2512,6 +2585,7 @@ constexpr int32_t kRecentKeys = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKe
 std::atomic<bool> g_prompt_reads_as_decode{true};
 std::atomic<int32_t> g_dense_prompt_form{static_cast<int32_t>(PromptForm::Dense)};
 std::atomic<int32_t> g_rows_tail_parts_cap{0};
+std::atomic<int32_t> g_rows_hold{0};
 
 }  // namespace
 
@@ -2578,6 +2652,8 @@ void set_dense_prompt_form(PromptForm form) {
 }
 
 void set_rows_tail_parts_cap(int32_t parts) { g_rows_tail_parts_cap.store(parts, std::memory_order_relaxed); }
+
+void set_rows_hold(int32_t chunks) { g_rows_hold.store(chunks, std::memory_order_relaxed); }
 
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
                           const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
@@ -2678,14 +2754,16 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
                                static_cast<int>(smem)) != cudaSuccess) {
         return "sparse attention: the Rows prompt form cannot set its shared memory size";
       }
-      RowsLaunch l{from, group_rows, plan.ring, plan.whole, plan.tail_parts};
+      const int32_t hold = g_rows_hold.load(std::memory_order_relaxed);
+      RowsLaunch l{from, group_rows, plan.ring, hold > 0 && hold <= plan.ring ? hold : plan.hold, plan.whole,
+                   plan.tail_parts};
       dim3 rows_grid = grid;
       const int32_t cap = g_rows_tail_parts_cap.load(std::memory_order_relaxed);
       if (cap > 0 && l.tail_parts > cap) {
         rows_grid.x = static_cast<unsigned>(l.whole + (plan.grid.x - l.whole) / l.tail_parts * cap);
         l.tail_parts = cap;
       }
-      rows_prompt_attend_kernel<<<rows_grid, 32 * (group_rows + 1), smem, stream>>>(a, rows, l);
+      rows_prompt_attend_kernel<<<rows_grid, 32 * (group_rows + kRowsProducers), smem, stream>>>(a, rows, l);
       return launched("sparse attention: Rows prompt attend launch failed");
     }
     if (group_rows == 2) {

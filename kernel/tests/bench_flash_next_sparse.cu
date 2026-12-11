@@ -10,7 +10,7 @@
 // splits, the median and the mean of the middle 80% of a call's time, and the 10th and 90th percentiles.
 // GitHub #932, #949: `prompt` and `lists` time a Qwen4-35B-A3B prompt call's attention instead (prompt_main, below).
 //   ignis_kernel_flash_next_sparse_bench [flash-next|qwen4-35b-a3b|prompt] [samples] [rows end share [form]]
-//   ignis_kernel_flash_next_sparse_bench lists <file> [samples] [form]
+//   ignis_kernel_flash_next_sparse_bench lists <file> [samples] [form] [hold]
 
 #include "flash_next_sparse_test_common.h"
 
@@ -94,7 +94,8 @@ double middle_mean(std::vector<double> v) {
 // in L2). Prints each form's median and percentiles, the K/V bytes it gathers (a group's distinct (key, copy)
 // entries), and, for the Union forms, the union's size in rows' lists.
 // `only` (rows, end, share), when given, runs that synthetic listed cell alone (a profiler's capture); `form`,
-// when given, that form alone (PerRow, Union2, Union4, Union8, Rows4, Rows8).
+// when given, that form alone (PerRow, Union2, Union4, Union8, Rows4, Rows8); `hold`, the Rows form's chunks a row
+// holds (set_rows_hold).
 //
 // A lists file: records of the magic "QSALIST1", then int32 rows, width, first, layer, then int32 counts[rows],
 // then int32 tokens[rows][width] (-1 past a row's count), as the indexer leaves them.
@@ -331,11 +332,12 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
 int main(int argc, char **argv) {
   const std::string name = argc > 1 ? argv[1] : "qwen4-35b-a3b";
   if (name == "lists") {
-    // lists <file> [samples] [form]
+    // lists <file> [samples] [form] [hold]
     if (argc < 3) {
-      std::fprintf(stderr, "usage: %s lists <file> [samples] [form]\n", argv[0]);
+      std::fprintf(stderr, "usage: %s lists <file> [samples] [form] [hold]\n", argv[0]);
       return 1;
     }
+    if (argc > 5) sp::set_rows_hold(std::atoi(argv[5]));
     return prompt_main(argc > 3 ? std::atoi(argv[3]) : 20, {}, argv[2], argc > 4 ? argv[4] : "");
   }
   const int samples = argc > 2 ? std::atoi(argv[2]) : 200;

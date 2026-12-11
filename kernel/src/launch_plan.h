@@ -390,13 +390,16 @@ enum class SparsePromptForm : int32_t { PerRow = 0, Dense = 1, Union = 2, Rows =
 // kSparseRowsRingMax: one CTA an SM.
 inline constexpr int32_t kSparseRowsChunkKeys = 16;
 inline constexpr int32_t kSparseRowsSlotBytes = 1024;
-inline constexpr int32_t kSparseRowsMetaBytes = 2048;
+inline constexpr int32_t kSparseRowsMetaBytes = 3072;
 inline constexpr int32_t kSparseRowsRingMax = 8;
 // The fewest chunks the form runs on: fewer and a row's sixteen keys run short too often to pay (GitHub #949's
 // reading: 4-7% short steps at 6 chunks of 16 keys).
 inline constexpr int32_t kSparseRowsRingMin = 4;
 // The parts of a tail unit's 256 output dimensions at most: 16 tiles of 16.
 inline constexpr int32_t kSparseRowsTailPartsMax = 16;
+// The chunks of the ring a row's warp leaves to the producer to fill ahead (GitHub #949): a warp holds at most the
+// rest, and runs its entries short past them.
+inline constexpr int32_t kSparseRowsAhead = 3;
 
 inline int32_t sparse_rows_ring(const DeviceRecord &d) {
   const int32_t room = (d.smem_per_sm - kSharedReservedPerCta - kSparseRowsMetaBytes) /
@@ -413,6 +416,7 @@ struct SparsePromptPlan {
   // The Rows form: its ring's chunks; the CTAs of a whole unit (a group on a KV head) each, then the parts of
   // the 256 output dimensions each of the units left takes, a CTA a part.
   int32_t ring = 0;
+  int32_t hold = 0;
   int32_t whole = 0;
   int32_t tail_parts = 1;
 };
@@ -434,6 +438,7 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &d, SparsePromptFo
   case SparsePromptForm::Rows: {
     p.group_rows = union_rows;
     p.ring = sparse_rows_ring(d);
+    p.hold = p.ring > kSparseRowsAhead ? p.ring - kSparseRowsAhead : 1;
     const int32_t units = kv_heads * ((rows + union_rows - 1) / union_rows + 1);
     const int32_t slots = d.sms > 0 ? d.sms : 1;
     const int32_t left = units % slots;
@@ -464,7 +469,8 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &d, SparsePromptFo
 // lists of a prompt of the bench's bank (#949's timed readings and Nsight Compute sessions):
 //   kUnionMmaFlops      the BF16 MMA with an fp32 accumulator (kernel/src/full_rate.h);
 //   kUnionTensorShare   the share of it each form's kernel runs at: one row (n = 1), the pair walk (2), the Rows
-//                       form of 4 and of 8 rows (the tensor pipe's active share);
+//                       form of 4 and of 8 rows (the tensor pipe's active share; the Rows form's 27% on 16,384 rows
+//                       ending at 65,536, #949 round 2's best version, taken for both its sizes);
 //   kUnionL2Bytes       the gathers' bytes where the L2 serves them (the one-row form at 92% of the L2's peak, 69.4
 //                       GB in 13.59 ms on 170 SMs at Nsight Compute's 2.01 GHz);
 //   kUnionDramBytes     the DRAM's bandwidth an SM (the cards of a generation carry about the same: the RTX 5090's
@@ -476,7 +482,7 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &d, SparsePromptFo
 //   kRowsMmaRows        the MMA rows the Rows form issues a listed key: its steps of sixteen keys run short where a
 //                       row's keys sit too far apart in the ring (1.03-1.07 at 6 chunks on the bank's lists).
 inline constexpr double kUnionMmaFlops = 500.0;
-inline constexpr double kUnionTensorShare[4] = {0.47, 0.43, 0.60, 0.60};
+inline constexpr double kUnionTensorShare[4] = {0.47, 0.43, 0.27, 0.27};
 inline constexpr double kUnionL2Bytes = 14.9;
 inline constexpr double kUnionDramBytes = 4.4;
 inline constexpr double kUnionMissShare = 0.015;
@@ -490,8 +496,10 @@ inline constexpr double kRowsMmaRows = 1.05;
 // its form issues and the bytes it gathers, each at its rate. One row alone issues 16 MMA rows for its 8 query
 // heads (2 x 8 x 1,024 FLOP a key), the pairs their union's keys for both rows, the Rows form each row's own keys
 // (kRowsMmaRows); a group of n gathers U(n) / n of a row's 1 KiB a key, at the L2's rate, or the DRAM's over the
-// share it serves where that is lower. 1 below compute capability 12.0 (the full-rate rule: the forms' MMA
-// accumulates in fp32).
+// share it serves where that is lower. On the RTX 5090 and a 36-SM card of 32 MiB the gathers run at the L2's rate
+// and the pairs cost least: 2 (the Rows form gathers the fewest bytes but ran its MMA at 27%: GitHub #949's no-go
+// there); only an L2 that leaves most of the gathers to the DRAM makes the Rows form's fewer bytes pay. 1 below
+// compute capability 12.0 (the full-rate rule: the forms' MMA accumulates in fp32).
 inline int32_t sparse_union_rows(const DeviceRecord &d) {
   if (d.major < 12) return 1;
   const double miss = kUnionMissShare * kUnionMissL2Bytes / static_cast<double>(d.l2_bytes);
