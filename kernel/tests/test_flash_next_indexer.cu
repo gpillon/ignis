@@ -57,6 +57,7 @@
 #include "../src/flash_next/fusion.h"
 #include "../src/flash_next/indexer.h"
 #include "../src/full_rate.h"
+#include "../src/launch_plan.h"
 
 #include "ignis_moe.h"
 #include "ignis_seq_internal.h"
@@ -734,9 +735,10 @@ void prompt_route_at_length(const fn::Geometry &g, cudaStream_t stream, RouteSta
   }
 }
 
-// GitHub #950: the prompt route's bits are #931's whatever the card's waves. Cold reads of 16,384,
-// 65,536 and 253,952 tokens on the indexer bench's synthetic state, in waves of the plan's rows (this
-// card's) and of 64 rows: every score's bits and every row's selection digested
+// GitHub #950: the prompt route's bits are #931's whatever the card's waves and the score's tile. Cold
+// reads of 16,384, 65,536 and 253,952 tokens on the indexer bench's synthetic state, in waves of the
+// plan's rows (this card's) in each of the score's tiles (launch_plan.h kIndexerScoreTile) and in waves
+// of 64 rows in the plan's tile: every score's bits and every row's selection digested
 // (kernel/tests/indexer_digest.cuh) equal the digests 9dd6d52d's bench printed for its waves of 256
 // rows (#931's score kernel and five-pass select). The digests carry 64 bits each; a test's own
 // derivation could not give them, so they are the recorded output of the build before.
@@ -755,10 +757,21 @@ void prompt_route_as_931(cudaStream_t stream) {
       return ix::prompt_wave_rows(synthetic.g, tokens, max_blocks);
     };
     const auto small = [](int32_t tokens, int32_t) { return std::min<int32_t>(tokens, 64); };
-    for (const auto &[name, wave] : {std::make_pair("the plan's waves", std::function<int32_t(int32_t, int32_t)>(plan)),
-                                     std::make_pair("waves of 64 rows", std::function<int32_t(int32_t, int32_t)>(small))}) {
-      const indexer_digest::Digests got = indexer_digest::cold_read(synthetic, r.tokens, wave, stream);
-      char line[200];
+    struct Arm {
+      const char *name;
+      std::function<int32_t(int32_t, int32_t)> wave;
+      int32_t tile;
+    };
+    const Arm arms[] = {{"the plan's waves, the 64 x 32 tile", plan, ignis::launch_plan::kIndexerScoreTile64x32},
+                        {"the plan's waves, the 64 x 64 tile", plan, ignis::launch_plan::kIndexerScoreTile64x64},
+                        {"the plan's waves, the 32 x 32 tile", plan, ignis::launch_plan::kIndexerScoreTile32x32},
+                        {"the plan's waves, the 64 x 32 tile overlapped", plan,
+                         ignis::launch_plan::kIndexerScoreTile64x32Overlapped},
+                        {"waves of 64 rows, the plan's tile", small, ix::kScoreTilePlan}};
+    for (const Arm &arm : arms) {
+      const indexer_digest::Digests got = indexer_digest::cold_read(synthetic, r.tokens, arm.wave, stream, arm.tile);
+      const char *name = arm.name;
+      char line[220];
       std::snprintf(line, sizeof(line), "%d tokens in %s: scores %016llx, selection %016llx; #931's %016llx, %016llx",
                     r.tokens, name, got.scores, got.selection, r.scores, r.selection);
       std::printf("  prompt route as #931's: %s\n", line);
@@ -776,7 +789,8 @@ void prompt_route_as_931(cudaStream_t stream) {
 // higher ones sit elsewhere) and the counts that recover it; a k-th largest of zero (an all-zero row,
 // fewer positive scores than the budget); more than the list's room of exactly equal scores; ties at
 // the k-th; NaN, -0 and negative scores (key 0); and columns past a row's blocks holding scores that
-// would be selected if read. Each way must be reached.
+// would be selected if read; a listed row up to the last block its selection's bitmap holds and one past
+// it, which sorts its selection instead (round 2). Each way must be reached.
 void select_one_read(const fn::Geometry &g, cudaStream_t stream) {
   struct Case {
     const char *what;
@@ -799,6 +813,10 @@ void select_one_read(const fn::Geometry &g, cudaStream_t stream) {
       {"listed, ties at the k-th", 80000, 8, 0, DiscreteTies},
       {"listed, the sample holds the highest", 80000, 4, 0, SampleHigh},
       {"listed, the sample holds the lowest", 80000, 4, 0, SampleLow},
+      // Round 2: a listed row orders its selection on a bitmap of its blocks in shared memory
+      // (ix::kSelectBitmapBlocks); a longer row sorts it instead.
+      {"listed, the bitmap's last block", 4 * ix::kSelectBitmapBlocks - 2, 4, 0, Random},
+      {"listed, past the bitmap's room", 4 * ix::kSelectBitmapBlocks + 4000, 4, 3, Locality},
   };
   int32_t max_rows = 0, max_stride = 0;
   for (const Case &c : cases) {

@@ -355,7 +355,7 @@ impl FlashNextLeaf {
     /// with why.
     fn note_prefill_graphs(&self, model: &FlashNextModel) {
         use std::sync::atomic::Ordering;
-        let Ok(graphs) = step::flash_next_prefill_graphs(&model.model, None) else { return };
+        let Ok(graphs) = step::flash_next_prefill_graphs(&model.model, step::PrefillGraphsSwitch::Leave) else { return };
         let nanos = |took: std::time::Duration| u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
         self.counters.prefill_graphs().store(&PrefillGraphCounters {
             graphed: graphs.graphed,
@@ -366,6 +366,11 @@ impl FlashNextLeaf {
             capture_nanos: nanos(graphs.capture),
             update_nanos: nanos(graphs.update),
             instantiate_nanos: nanos(graphs.instantiate),
+            ahead: graphs.ahead,
+            ahead_missed: graphs.ahead_missed,
+            ahead_nanos: nanos(graphs.ahead_time),
+            exec_bytes: graphs.exec_bytes,
+            peak_exec_bytes: graphs.peak_exec_bytes,
         });
         if graphs.failed == 0 || model.prefill_graphs_off_said.load(Ordering::Relaxed) {
             return;

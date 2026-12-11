@@ -10,7 +10,7 @@
 // (#958: flash_next/hc_prompt8_int8.cu, flash_next/hc.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
 // #955 moved each plan here as it was: on every card each gives the grid its kernel launched before, but
-// the QSA indexer's wave and its score's grid, which #950 changed.
+// the QSA indexer's wave, its score's tile and its score's grid, which #950 changed.
 //
 // Host code with no CUDA header, so that test builds linked against nothing. A kernel's shape that a
 // plan reads (a tile's rows and tokens) is a constant here, and the kernel's source asserts its own
@@ -50,9 +50,24 @@ struct Grid {
 
 // ---- the QSA indexer (flash_next/indexer.cu) -------------------------------------------------------
 
-// The prompt score's tile on the tensor cores: a CTA's rows, and the key blocks of each of its stages.
+// The prompt score's tiles on the tensor cores (GitHub #950, round 2): a CTA's rows, the key blocks of each
+// of its stages, the blocks a warp multiplies (16 rows a warp, the four heads), and whether its stages
+// overlap (a stage's products issue with the stage before's epilogue between them, one barrier a stage).
+// The kernel's source asserts its forms against this table.
+struct IndexerScoreTile {
+  int32_t rows, blocks, warp_blocks;
+  bool overlap;
+};
+inline constexpr int32_t kIndexerScoreTile64x32 = 0;            // #931's: 8 warps
+inline constexpr int32_t kIndexerScoreTile64x64 = 1;            // 16 warps
+inline constexpr int32_t kIndexerScoreTile32x32 = 2;            // 8 warps of 16 x 8, two CTAs an SM where they fit
+inline constexpr int32_t kIndexerScoreTile64x32Overlapped = 3;  // #931's tile, its stages overlapped
+inline constexpr int32_t kIndexerScoreTiles = 4;
+inline constexpr IndexerScoreTile kIndexerScoreTile[kIndexerScoreTiles] = {
+    {64, 32, 16, false}, {64, 64, 16, false}, {32, 32, 8, false}, {64, 32, 16, true}};
+
+// A wave's rows are a multiple of this: the tiles' rows.
 inline constexpr int32_t kIndexerScoreRows = 64;
-inline constexpr int32_t kIndexerScoreBlocks = 32;
 
 // The rows of the wave the load's scratch holds (select_scratch_bytes): one wave's queries and scores at
 // the load's bound, #931's 256 rows, kept so that the VRAM plan does not move (GitHub #950).
@@ -64,6 +79,8 @@ inline constexpr int64_t kIndexerQueryBytes = 4 * 128 * 2;
 // GitHub #950: the share of the card's L2, in eighths, that a wave fills. On the RTX 5090 at ~254,000 tokens
 // #950's sweep found the select's knee between 320 rows (81 MB of scores, 97 MB with the keys) and 384 (98 MB
 // of scores): 7/8 with a power of two takes 256 rows there, and 1,024 at 65,536 tokens, the sweep's best.
+// Round 2 timed twice the share against it, three starts: the same at 65,536 tokens, 2.5% slower at ~254,000.
+// A property of the card's cache, not a margin a user would trade: a launch-plan constant.
 inline constexpr int64_t kIndexerWaveL2Eighths = 7;
 
 // The rows of a wave (GitHub #950): select() prepares, scores and selects a lane's `rows` rows, whose
@@ -90,21 +107,60 @@ inline int32_t indexer_wave_rows(const DeviceRecord &d, int32_t rows, int32_t bl
   return wave;
 }
 
+// A tile's threads (a warp per 16 rows and warp_blocks blocks) and its dynamic shared memory: its rows'
+// queries and two stages of block keys (256 bytes a block).
+inline constexpr int32_t indexer_score_threads(const IndexerScoreTile &t) {
+  return t.rows / 16 * (t.blocks / t.warp_blocks) * 32;
+}
+inline constexpr int32_t indexer_score_smem(const IndexerScoreTile &t) {
+  return t.rows * static_cast<int32_t>(kIndexerQueryBytes) + 2 * t.blocks * 256;
+}
+
+// The shared memory the runtime keeps a CTA on compute capability 8.0 and later.
+inline constexpr int64_t kCtaReservedSmem = 1024;
+
+// The prompt score's tile on this card (GitHub #950, round 2): an overlapped one where the SM's shared
+// memory holds its CTA, else the one with the most warps an SM -- its warps times the CTAs the SM's
+// shared memory holds -- and of those the one with more rows (each key stage read once for more rows).
+// GitHub #950 on the RTX 5090 at ~254,000 tokens: the overlapped 64 x 32 tile 3.4% faster than #931's, 16
+// warps an SM (64 x 64) no faster than 8, the 32-row tile 10% slower; the tensor pipe takes the score's MMA
+// stream at 99% of its peak with no barrier and no epilogue, so warps are not what the score lacks. On 100
+// KiB an SM (sm_86, sm_89, sm_120) the overlapped 64 x 32 tile; with no tile fitting, the first.
+inline int32_t indexer_score_tile(const DeviceRecord &d) {
+  int32_t best = 0;
+  int64_t best_warps = -1;
+  bool best_overlap = false;
+  for (int32_t t = 0; t < kIndexerScoreTiles; ++t) {
+    const IndexerScoreTile &tile = kIndexerScoreTile[t];
+    const int64_t ctas = static_cast<int64_t>(d.smem_per_sm) / (indexer_score_smem(tile) + kCtaReservedSmem);
+    const int64_t warps = ctas * (indexer_score_threads(tile) / 32);
+    const bool overlap = tile.overlap && ctas > 0;
+    if ((overlap && !best_overlap) ||
+        (overlap == best_overlap &&
+         (warps > best_warps || (warps == best_warps && tile.rows > kIndexerScoreTile[best].rows)))) {
+      best = t;
+      best_warps = warps;
+      best_overlap = overlap;
+    }
+  }
+  return best;
+}
+
 struct IndexerScoreGrid {
   uint32_t x = 1, y = 1;  // stage groups x row tiles
   int32_t span = 1;       // the stages each CTA walks
 };
 
-// The prompt score's grid for `rows` rows whose blocks are bounded by `bound_blocks`: one wave of CTAs
-// on the card, `ctas_per_sm` of them an SM (the kernel's occupancy, which the runtime reports), each
-// walking `span` consecutive stages of its row tile. Each row tile takes floor(SMs x CTAs an SM / row
+// The prompt score's grid for `rows` rows whose blocks are bounded by `bound_blocks`, in `tile`: one wave
+// of CTAs on the card, `ctas_per_sm` of them an SM (the kernel's occupancy, which the runtime reports),
+// each walking `span` consecutive stages of its row tile. Each row tile takes floor(SMs x CTAs an SM / row
 // tiles) CTAs, one at least (GitHub #950: #931's span, ceil(stages x row tiles / that room), could split
 // a tile into one CTA more: 172 CTAs on 170 SMs at ~254,000 tokens, a second wave of two).
-inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows,
-                                           int32_t bound_blocks) {
-  const int32_t stages_raw = (bound_blocks + kIndexerScoreBlocks - 1) / kIndexerScoreBlocks;
+inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_per_sm, const IndexerScoreTile &tile,
+                                           int32_t rows, int32_t bound_blocks) {
+  const int32_t stages_raw = (bound_blocks + tile.blocks - 1) / tile.blocks;
   const int32_t stages = stages_raw > 1 ? stages_raw : 1;
-  const int32_t row_tiles = (rows + kIndexerScoreRows - 1) / kIndexerScoreRows;
+  const int32_t row_tiles = (rows + tile.rows - 1) / tile.rows;
   const int64_t room = static_cast<int64_t>(d.sms) * ctas_per_sm;
   const int64_t parts = room / row_tiles > 1 ? room / row_tiles : 1;
   IndexerScoreGrid g;
@@ -152,6 +208,76 @@ inline Grid fp8_linear_portable_grid(const DeviceRecord &, bool swiglu, uint32_t
   g.x = (rows + outputs - 1) / outputs;
   g.y = (tokens + kFp8LinearPortableTokens - 1) / kFp8LinearPortableTokens;
   return g;
+}
+
+// GitHub #956: the tiled form's equal-share form, which takes every call past the GEMV's widths where
+// the card holds the tiled form: the 128 x 128 tile's warps and stages on a grid of resident CTAs, each
+// of which takes an equal share of the call's units, 16 tokens (one m16 group) by a column tile of 128
+// B rows (128 outputs, or a SwiGLU's 64 gate and 64 up rows). A CTA runs its share band by band (a
+// band: consecutive groups of tokens), within a band column tile by column tile, as passes of up to a
+// tile's 8 groups.
+inline constexpr uint32_t kFp8SharesGroupTokens = 16;
+inline constexpr uint32_t kFp8SharesTileRows = 128;
+inline constexpr uint32_t kFp8SharesPassGroups = 8;
+
+struct Fp8SharesPlan {
+  int32_t ctas = 0;    // the grid
+  int32_t full = 0;    // its first CTAs, which take a pass of 8 groups each
+  int32_t band = 0;    // groups of tokens a band
+  bool takes = false;  // whether a single product (one weight, or a SwiGLU) takes the form
+};
+
+// The form's plan for a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x
+// `tokens` over `cols` inputs, `ctas_per_sm` of its CTAs an SM (its occupancy, which the runtime
+// reports):
+// - the grid: as many whole waves of the card's resident slots (SMs x CTAs an SM) as the call has
+//   passes of 8 groups for, a CTA a pass (`full`: the 128 x 128 tile's own work, so each runs at the
+//   tile's rate, a whole pass inside one weight running the tile kernel's own body, an SM whose CTA
+//   ends taking the next one), then the units left (less than a wave of
+//   passes) in equal shares, within a unit, over the slots or over a CTA a unit where fewer: the last
+//   wave spread over the card rather than part empty. A CTA holding its share to the call's end ran
+//   its last part alone on its SM, its partner having ended first, and a share of a pass and a bit
+//   ran its bit at a pass's cost: both measured, so the passes are whole and the shares are the last
+//   wave alone;
+// - the band: the most whole passes of groups whose x (16 tokens x `cols` BF16 a group) fits half the
+//   card's L2, at least one pass and at most every group, so that a band's x stays in the L2 while
+//   each column tile's weights pass through it once a band (measured faster than the tiles' order,
+//   the weights held, at 2,048 and 4,096 tokens: #956's timed sessions A and B);
+// - takes: a single product takes the form where its plan has a wave of passes or more, the 128 x
+//   128 tiles leave a tenth of their waves' slots or more empty, a pass has 1,024 inputs or more (32
+//   stages: a shorter one's fixed cost outweighs the fill) and the units left are fewer than the
+//   slots (a unit a CTA) or 4 groups a slot or more (a share of a group or two costs nearly a pass);
+//   a SwiGLU where its units fill half a wave of passes. Where any of these fails the tiles (a
+//   SwiGLU: the portable form) ran as fast or faster in #956's timed sessions (RTX 5090, us a chunk,
+//   form against tiles): a GDN out projection at 2,048 tokens with no wave of passes, 6,983 against
+//   6,676; a qkv at 16,384 with the tiles' waves 0.96 full, 82,159 against 81,619; the mix's up
+//   product (256 inputs) at 2,048, 5,864 against 5,209; the shared expert's down (512 inputs) at
+//   4,096, 2,446 against 2,366; Flash-Next's GDN z at 2,048 (2 units a slot left), 13,600 against
+//   12,560; the portable SwiGLU at 1,024 units, 2,724 against 3,540, but 5,400 against 4,645 at
+//   2,048. The products of one x in one launch take the form at every width.
+inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t b_rows, uint32_t cols,
+                                            uint32_t tokens, bool swiglu) {
+  const uint64_t groups = (static_cast<uint64_t>(tokens) + kFp8SharesGroupTokens - 1) / kFp8SharesGroupTokens;
+  const uint64_t units = (static_cast<uint64_t>(b_rows) + kFp8SharesTileRows - 1) / kFp8SharesTileRows * groups;
+  const uint64_t slots = static_cast<uint64_t>(d.sms > 0 ? d.sms : 1) * static_cast<uint64_t>(ctas_per_sm > 0 ? ctas_per_sm : 1);
+  const uint64_t half_l2 = d.l2_bytes > 0 ? static_cast<uint64_t>(d.l2_bytes) / 2 : 0;
+  const uint64_t group_bytes = static_cast<uint64_t>(kFp8SharesGroupTokens) * cols * 2;
+  const uint64_t fits = group_bytes == 0 ? 0 : half_l2 / group_bytes / kFp8SharesPassGroups * kFp8SharesPassGroups;
+  const uint64_t band = fits > kFp8SharesPassGroups ? fits : kFp8SharesPassGroups;
+  const uint64_t pass_units = slots * kFp8SharesPassGroups;
+  const uint64_t full = units / pass_units * slots;
+  const uint64_t rest = units - full * kFp8SharesPassGroups;
+  Fp8SharesPlan p;
+  p.full = static_cast<int32_t>(full);
+  p.ctas = static_cast<int32_t>(full + (rest < slots ? rest : slots));
+  p.band = static_cast<int32_t>(band < groups ? band : groups);
+  const uint64_t tile_m = kFp8LinearTileTokens[kFp8LinearTile128x128], tile_n = kFp8LinearTileOutputs[kFp8LinearTile128x128];
+  const uint64_t tiles = (static_cast<uint64_t>(b_rows) + tile_n - 1) / tile_n * ((static_cast<uint64_t>(tokens) + tile_m - 1) / tile_m);
+  const uint64_t tile_slots = (tiles + slots - 1) / slots * slots;
+  const bool short_left = rest < slots || rest >= 4 * slots;
+  p.takes = swiglu ? 2 * units >= pass_units
+                   : full > 0 && tiles * 10 < tile_slots * 9 && cols >= 1024 && short_left;
+  return p;
 }
 
 // ---- the dense products' FP8 route (image/fp8_gemm.cu) ---------------------------------------------
@@ -382,7 +508,7 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a
 // ---- the QSA sparse attend's prompt forms (flash_next/qsa_sparse.cu) -------------------------------
 
 // The forms, as sparse::PromptForm numbers them.
-enum class SparsePromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2 };
+enum class SparsePromptForm : int32_t { PerRow = 0, Dense = 1, Union = 2 };
 
 struct SparsePromptPlan {
   Grid grid;
@@ -390,17 +516,18 @@ struct SparsePromptPlan {
 };
 
 // The grid of a prompt call of `rows` rows over `kv_heads` KV heads: the per-row form a CTA a row and
-// KV head; Pairs two rows and Dense eight a CTA, counted from the call's first position rounded down
-// to even, so one group more than the rows need where it is odd, and the grid depends on the row count
-// alone.
+// KV head; Dense eight rows a CTA, counted from the call's first position rounded down to even, so one
+// group more than the rows need where it is odd, and the grid depends on the row count alone; the Union
+// form (GitHub #949) `union_rows` rows a CTA, from a multiple of them, one group more than the rows need
+// (sparse_union_rows's size, or one a switch names).
 inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptForm form, int32_t kv_heads,
-                                           int32_t rows) {
+                                           int32_t rows, int32_t union_rows = 0) {
   SparsePromptPlan p;
   const auto heads = static_cast<uint32_t>(kv_heads);
   switch (form) {
-  case SparsePromptForm::Pairs:
-    p.group_rows = 2;
-    p.grid = Grid{heads, static_cast<uint32_t>(rows / p.group_rows + 1), 1};
+  case SparsePromptForm::Union:
+    p.group_rows = union_rows;
+    p.grid = Grid{heads, static_cast<uint32_t>((rows + union_rows - 1) / union_rows + 1), 1};
     break;
   case SparsePromptForm::Dense:
     p.group_rows = 8;
@@ -412,6 +539,55 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptFor
     break;
   }
   return p;
+}
+
+// What the Union form's group size is chosen from (GitHub #949), per SM and clock on compute capability 12, the
+// architecture's and not one card's, each measured on the RTX 5090 on the selection lists of a prompt of the
+// bench's bank (#949's timed reading and Nsight Compute session):
+//   kUnionMmaFlops      the BF16 MMA with an fp32 accumulator (kernel/src/full_rate.h);
+//   kUnionTensorShare   the share of it each form's kernel runs at: one row (n = 1), the pair walk (2), the
+//                       bitmap union of 4 and of 8 rows (the tensor pipe's active share);
+//   kUnionL2Bytes       the gathers' bytes where the L2 serves them (the one-row form at 92% of the L2's peak, 69.4
+//                       GB in 13.59 ms on 170 SMs at Nsight Compute's 2.01 GHz);
+//   kUnionDramBytes     the DRAM's bandwidth an SM (the cards of a generation carry about the same: the RTX 5090's
+//                       1,792 GB/s on 170 SMs, the RTX 5060 Ti's 448 GB/s on 36);
+//   kUnionMissShare     the share of the gathered bytes the DRAM serves on an L2 of kUnionMissL2Bytes (0.86 GB of
+//                       50-69 GB on the RTX 5090's 96 MiB), taken to grow as the L2 shrinks;
+//   kUnionSizes         the union of the lists of a group of 2, 4 and 8 neighbouring rows, in rows' lists, at
+//                       65,536 tokens (the mean of the ten attention layers).
+inline constexpr double kUnionMmaFlops = 500.0;
+inline constexpr double kUnionTensorShare[4] = {0.47, 0.43, 0.43, 0.58};
+inline constexpr double kUnionL2Bytes = 14.9;
+inline constexpr double kUnionDramBytes = 4.4;
+inline constexpr double kUnionMissShare = 0.015;
+inline constexpr double kUnionMissL2Bytes = 96.0 * 1024 * 1024;
+inline constexpr double kUnionSizes[4] = {1.0, 1.41, 1.94, 2.68};
+
+// The rows the Union form groups on the card (GitHub #949): of 1 (one row at a time), 2, 4 and 8, the size whose
+// key of a row's list costs least, a key costing the larger of the MMA its form issues and the bytes it gathers,
+// each at its rate. A group of n rows issues its union's keys (U(n) rows' lists) for all its rows, and one row
+// alone 16 MMA rows for its 8 query heads (2 x 8 x 1,024 FLOP a key); it gathers U(n) / n of a row's 1 KiB a
+// key, at the L2's rate, or the DRAM's over the share it serves where that is lower. On the RTX 5090 and a
+// 36-SM card of 32 MiB the gathers run at the L2's rate and the pairs issue the least MMA: 2. Only an L2 that
+// leaves most of the gathers to the DRAM would make the larger groups' fewer bytes pay. 1 below compute
+// capability 12.0 (the full-rate rule: the form's MMA accumulates in fp32).
+inline int32_t sparse_union_rows(const DeviceRecord &d) {
+  if (d.major < 12) return 1;
+  const double miss = kUnionMissShare * kUnionMissL2Bytes / static_cast<double>(d.l2_bytes);
+  const double rate = miss * kUnionL2Bytes > kUnionDramBytes ? kUnionDramBytes / miss : kUnionL2Bytes;
+  int32_t best = 0;
+  double least = 0.0;
+  for (int32_t i = 0; i < 4; ++i) {
+    const int32_t rows = 1 << i;
+    const double mma = (rows == 1 ? 2.0 : kUnionSizes[i]) * 8.0 * 1024.0 / (kUnionMmaFlops * kUnionTensorShare[i]);
+    const double gathers = kUnionSizes[i] * 1024.0 / (rows * rate);
+    const double cost = mma > gathers ? mma : gathers;
+    if (best == 0 || cost < least) {
+      best = rows;
+      least = cost;
+    }
+  }
+  return best;
 }
 
 // ---- the hyper-connection mixes' 8-bit prompt products (flash_next/hc_prompt8_int8.cu) -------------

@@ -941,7 +941,7 @@ struct FlashNextSeries {
     ngram_reads: AtomicU64,
     ngram_read_bytes: AtomicU64,
     /// GitHub #951: [`PrefillGraphCounters`], in its fields' order.
-    prefill_graphs: [AtomicU64; 8],
+    prefill_graphs: [AtomicU64; 13],
 }
 
 impl FlashNextSeries {
@@ -976,7 +976,21 @@ impl FlashNextSeries {
         store(&self.ngram_reads, n.reads);
         store(&self.ngram_read_bytes, n.read_bytes);
         let g = &reading.prefill_graphs;
-        let graphs = [g.graphed, g.eager, g.failed, g.instantiated, g.updated, g.capture_nanos, g.update_nanos, g.instantiate_nanos];
+        let graphs = [
+            g.graphed,
+            g.eager,
+            g.failed,
+            g.instantiated,
+            g.updated,
+            g.capture_nanos,
+            g.update_nanos,
+            g.instantiate_nanos,
+            g.ahead,
+            g.ahead_missed,
+            g.ahead_nanos,
+            g.exec_bytes,
+            g.peak_exec_bytes,
+        ];
         for (series, value) in self.prefill_graphs.iter().zip(graphs) {
             store(series, value);
         }
@@ -1014,9 +1028,36 @@ impl FlashNextSeries {
                 read_bytes: load(&self.ngram_read_bytes),
             },
             prefill_graphs: {
-                let [graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos] =
-                    self.prefill_graphs.each_ref().map(load);
-                PrefillGraphCounters { graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos }
+                let [
+                    graphed,
+                    eager,
+                    failed,
+                    instantiated,
+                    updated,
+                    capture_nanos,
+                    update_nanos,
+                    instantiate_nanos,
+                    ahead,
+                    ahead_missed,
+                    ahead_nanos,
+                    exec_bytes,
+                    peak_exec_bytes,
+                ] = self.prefill_graphs.each_ref().map(load);
+                PrefillGraphCounters {
+                    graphed,
+                    eager,
+                    failed,
+                    instantiated,
+                    updated,
+                    capture_nanos,
+                    update_nanos,
+                    instantiate_nanos,
+                    ahead,
+                    ahead_missed,
+                    ahead_nanos,
+                    exec_bytes,
+                    peak_exec_bytes,
+                }
             },
         }
     }
@@ -2441,15 +2482,16 @@ pub fn render_ngram(out: &mut String, counters: &NgramCounters) {
 
 /// A Flash-Next load's prompt chunk graphs (GitHub #878, #951;
 /// `kernel/src/flash_next/prefill_graph.h`): the chunks by how their forward
-/// ran, the graphs that failed, the execs instantiated and updated, and the
-/// host's time taking them, before each launch. Fixed cardinality, zeros
+/// ran, the graphs that failed, the execs instantiated and updated, the
+/// host's time taking them, before each launch and ahead of it, the execs
+/// readied ahead by outcome, and the execs' memory. Fixed cardinality, zeros
 /// exported; a 27B load never renders these.
 pub fn render_prefill_graphs(out: &mut String, graphs: &PrefillGraphCounters) {
     declare(
         out,
         "ignis_prefill_chunks_total",
         "counter",
-        "Prompt chunks of a Flash-Next load's prefill, by how their forward ran: as one captured graph, or launched kernel by kernel (a chunk narrower than the load's widest, with an image or a rope shift, on a DFlash2 load, or once a graph failed).",
+        "Prompt chunks of a Flash-Next load's prefill, by how their forward ran: as one captured graph, or launched kernel by kernel (a chunk of a shape no kept exec has, with an image or a rope shift, on a DFlash2 load, or once a graph failed).",
     );
     for (way, chunks) in [("graphed", graphs.graphed), ("eager", graphs.eager)] {
         let _ = writeln!(out, "ignis_prefill_chunks_total{{way=\"{way}\"}} {chunks}");
@@ -2474,12 +2516,33 @@ pub fn render_prefill_graphs(out: &mut String, graphs: &PrefillGraphCounters) {
         out,
         "ignis_prefill_graph_host_seconds_total",
         "counter",
-        "Host time a graphed prompt chunk took before its launch, by part: capturing its forward, updating its shape's exec in place, instantiating one. Nothing of the chunk runs on the card meanwhile.",
+        "Host time taking a prompt chunk's graph, by part: before its launch, with nothing of the chunk on the card meanwhile, capturing its forward, updating its shape's exec in place, instantiating one; and ahead, readying the next chunk's exec (capture, update or instantiation, upload) while the card runs the chunk before it.",
     );
-    for (part, nanos) in
-        [("capture", graphs.capture_nanos), ("update", graphs.update_nanos), ("instantiate", graphs.instantiate_nanos)]
-    {
+    for (part, nanos) in [
+        ("capture", graphs.capture_nanos),
+        ("update", graphs.update_nanos),
+        ("instantiate", graphs.instantiate_nanos),
+        ("ahead", graphs.ahead_nanos),
+    ] {
         let _ = writeln!(out, "ignis_prefill_graph_host_seconds_total{{part=\"{part}\"}} {}", decimal(nanos, 1_000_000_000));
+    }
+    declare(
+        out,
+        "ignis_prefill_graph_ahead_total",
+        "counter",
+        "Prompt chunk graph execs readied ahead, while the card ran the chunk before theirs, by outcome: launched by the next chunk with no capture of its own, or missed (another call came first).",
+    );
+    for (outcome, execs) in [("launched", graphs.ahead), ("missed", graphs.ahead_missed)] {
+        let _ = writeln!(out, "ignis_prefill_graph_ahead_total{{outcome=\"{outcome}\"}} {execs}");
+    }
+    declare(
+        out,
+        "ignis_prefill_graph_exec_bytes",
+        "gauge",
+        "Device memory the kept prompt chunk graph execs took at their instantiation, now and at the peak since the load, which the VRAM plan's prefill_graphs line plans for.",
+    );
+    for (at, bytes) in [("now", graphs.exec_bytes), ("peak", graphs.peak_exec_bytes)] {
+        let _ = writeln!(out, "ignis_prefill_graph_exec_bytes{{at=\"{at}\"}} {bytes}");
     }
 }
 
@@ -3879,6 +3942,11 @@ mod tests {
             capture_nanos: 133_000_000,
             update_nanos: 40_000_007,
             instantiate_nanos: 21_500_000,
+            ahead: 26,
+            ahead_missed: 3,
+            ahead_nanos: 312_000_000,
+            exec_bytes: 20 << 20,
+            peak_exec_bytes: 22 << 20,
         };
         reading
     }
@@ -3917,6 +3985,8 @@ mod tests {
                 ("ignis_prefill_graph_failures_total", "counter"),
                 ("ignis_prefill_graph_execs_total", "counter"),
                 ("ignis_prefill_graph_host_seconds_total", "counter"),
+                ("ignis_prefill_graph_ahead_total", "counter"),
+                ("ignis_prefill_graph_exec_bytes", "gauge"),
             ],
         );
         // The extents moved, through the projection's own atomic.
@@ -3957,8 +4027,14 @@ mod tests {
         assert_eq!(value(&with, "ignis_prefill_graph_execs_total", "how=\"updated\""), "29");
         let host = |part: &str| value(&with, "ignis_prefill_graph_host_seconds_total", &format!("part=\"{part}\""));
         assert_eq!((host("capture"), host("update"), host("instantiate")), ("0.133".into(), "0.040000007".into(), "0.0215".into()));
-        // 55 residency series, 5 of lending, 4 n-gram ones and 8 of the graphs, nothing else added.
-        assert_eq!(samples(&with).len(), samples(&without).len() + 72);
+        // The chunks' execs readied ahead, the time readying them, and the execs' memory.
+        assert_eq!(value(&with, "ignis_prefill_graph_ahead_total", "outcome=\"launched\""), "26");
+        assert_eq!(value(&with, "ignis_prefill_graph_ahead_total", "outcome=\"missed\""), "3");
+        assert_eq!(host("ahead"), "0.312");
+        assert_eq!(value(&with, "ignis_prefill_graph_exec_bytes", "at=\"now\""), "20971520");
+        assert_eq!(value(&with, "ignis_prefill_graph_exec_bytes", "at=\"peak\""), "23068672");
+        // 55 residency series, 5 of lending, 4 n-gram ones and 13 of the graphs, nothing else added.
+        assert_eq!(samples(&with).len(), samples(&without).len() + 77);
     }
 
     #[test]

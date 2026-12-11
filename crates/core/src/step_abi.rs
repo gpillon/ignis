@@ -382,6 +382,15 @@ pub struct IgnisPrefillGraphStats {
     pub off_reason: [u8; 256],
     /// GitHub #951: chunks whose forward ran eagerly.
     pub eager: u64,
+    /// GitHub #951: chunks launched from an exec readied ahead, execs
+    /// readied that the next call did not launch, the host's time readying
+    /// them, and (checking) the chunks held to the exec readied and those
+    /// that differed.
+    pub ahead: u64,
+    pub ahead_missed: u64,
+    pub ahead_nanos: u64,
+    pub ahead_checked: u64,
+    pub ahead_mismatched: u64,
 }
 
 impl Default for IgnisPrefillGraphStats {
@@ -400,6 +409,11 @@ impl Default for IgnisPrefillGraphStats {
             slots: 0,
             off_reason: [0; 256],
             eager: 0,
+            ahead: 0,
+            ahead_missed: 0,
+            ahead_nanos: 0,
+            ahead_checked: 0,
+            ahead_mismatched: 0,
         }
     }
 }
@@ -478,10 +492,12 @@ mod tests {
     /// numbers.
     #[test]
     fn the_prefill_graph_stats_mirror_is_the_leaf_structs_layout() {
-        assert_eq!(std::mem::size_of::<IgnisPrefillGraphStats>(), 344);
+        assert_eq!(std::mem::size_of::<IgnisPrefillGraphStats>(), 384);
         assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, on), 72);
         assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, off_reason), 80);
         assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, eager), 336);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, ahead), 344);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, ahead_mismatched), 376);
     }
 
     /// GitHub #836: `ignis_launch_wait`, seven arrays of three u64 (the last
