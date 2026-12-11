@@ -71,9 +71,10 @@ instead of 1,100 ms (326 ms INT8 by INT8), the shared expert's part a
 2,048-token chunk's 40 in 1.4 ms instead of 4.0 ms. From 0.12.0 the gated
 delta net's gated norm and the attention's output gate write the FP8 codes
 their output projections read, in place of their 16-bit output and the pass
-that quantized it: 40 launches fewer a 2,048-token chunk, with the same bits
-(by the kernels alone on the RTX 5090, figures in [the
-finding](../../findings/README.md) of spec #954).
+that quantized it: 40 launches fewer a 2,048-token chunk, with the same bits.
+By the kernels alone on the RTX 5090 that is within the noise at a
+2,048-token chunk and 0.38 ms less at a 4,096-token one, about 6 ms of a
+65,536-token prompt.
 
 Served on the RTX 5090 with the MTP head, each file on its default set
 against 0.12.0's code before it, every prompt cold (the 16 GB plan is the
