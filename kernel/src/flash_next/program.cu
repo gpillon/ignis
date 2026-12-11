@@ -3003,9 +3003,6 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     (void)capture_verify_graphs(model, pool, &failure);
     if (!failure.empty()) *error = "ignis_decode_graph_capture: " + failure;
   }
-  // GitHub #951: the prompt chunk graphs' line taken from the card once, after the rounds' graphs
-  // (prefill_graph.h reserve); a DFlash2 load graphs no chunk.
-  if (fn.dflash2 == nullptr) fn.prefill_graphs.reserve();
   fn.captured_pool = pool;
   return 0;
 }

@@ -130,10 +130,10 @@ include:
   [Metrics](../reference/metrics.md)). The load keeps at most two graphs,
   the running one, which the next chunk of its shape finds updated for it,
   and one other, planned at 12 MiB each, 24 MiB, where the RTX 5090 measured
-  at most 8 MiB each at the 2,048-token chunk; the load takes the 24 MiB once,
-  after its other graphs, and a graph that would not fit beside the running
-  one waits for it to end (a chunk of the load's widest width), or its chunk
-  runs kernel by kernel. 0 on the
+  at most 8 MiB each at the 2,048-token chunk; the graphs alive at once stay
+  within the 24 MiB, so a chunk whose graph would not fit beside the running
+  one runs kernel by kernel, and the chunk after it finds its graph ready.
+  0 on the
   27B, and on a load with a DFlash2 drafter, whose window keeps the rows of
   every chunk the server sends: their chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every

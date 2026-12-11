@@ -19,7 +19,9 @@
 // `growth` (a process of its own): instantiations that grow that memory while the card runs a graph,
 // and a destroy of the graph running.
 //
-// Run: ignis_kernel_prefill_graph_launch_bench [memory | growth], under the GPU lock.
+// `reserve` (a process of its own): a reserve of placeholder execs, then execs of a prompt chunk's node counts.
+//
+// Run: ignis_kernel_prefill_graph_launch_bench [memory | growth | reserve], under the GPU lock.
 
 #include <cuda_runtime.h>
 
@@ -473,9 +475,74 @@ int growth_probe() {
   return 0;
 }
 
+// `reserve`, in a process of its own: a reserve of the line tried for #951 and dropped -- placeholder
+// execs of 1,000 explicit kernel nodes of 512 bytes of arguments until they took 24 MiB, destroyed --
+// after a kept exec as the rounds' graphs are, then execs of a prompt chunk's node counts instantiated
+// beside each other: whether they take the memory the placeholders gave up (they did not, and one
+// placeholder exec took 94 MiB).
+struct Big {
+  uint64_t words[64];
+};
+
+__global__ void big(Big) {}
+
+int reserve_probe() {
+  check(cudaSetDevice(0), "device");
+  cudaStream_t stream = nullptr;
+  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  int *counts = nullptr;
+  check(cudaMalloc(&counts, sizeof(int)), "counts");
+  check(cudaMemset(counts, 0, sizeof(int)), "counts zero");
+  wide<<<1, 32, 0, stream>>>(Wide{counts, {}});
+  check(cudaStreamSynchronize(stream), "warm");
+  cudaGraphExec_t rounds = used_exec(stream, 836, counts, 1);
+  std::printf("F. the leaf's reserve replayed, after a kept exec of 836 kernels\n");
+  cudaGraph_t graph = nullptr;
+  check(cudaGraphCreate(&graph, 0), "graph");
+  Big args{};
+  void *params[] = {&args};
+  cudaKernelNodeParams kernel{};
+  kernel.func = reinterpret_cast<void *>(big);
+  kernel.gridDim = dim3(1);
+  kernel.blockDim = dim3(32);
+  kernel.kernelParams = params;
+  for (int i = 0; i < 1000; ++i) {
+    cudaGraphNode_t node = nullptr;
+    check(cudaGraphAddKernelNode(&node, graph, nullptr, 0, &kernel), "add node");
+  }
+  std::vector<cudaGraphExec_t> placeholders;
+  long long taken = 0;
+  for (int i = 0; i < 16 && taken < (24ll << 20); ++i) {
+    double ms = 0;
+    long long took = 0;
+    placeholders.push_back(instantiate_timed(graph, &ms, &took));
+    taken += took;
+    std::printf("  placeholder %2d: %6.2f ms %+6.1f MiB (%.1f in all)\n", i, ms, mib(took), mib(taken));
+  }
+  size_t at = free_bytes();
+  for (cudaGraphExec_t exec : placeholders) check(cudaGraphExecDestroy(exec), "destroy");
+  std::printf("  destroyed: %+.1f MiB back\n", mib(static_cast<long long>(free_bytes()) - static_cast<long long>(at)));
+  std::vector<cudaGraphExec_t> real;
+  for (int n : {2300, 2300, 1200, 5000, 7000}) {
+    cudaGraph_t g = capture_wide(stream, n, counts, static_cast<uint64_t>(n));
+    double ms = 0;
+    long long took = 0;
+    real.push_back(instantiate_timed(g, &ms, &took));
+    check(cudaGraphDestroy(g), "graph destroy");
+    std::printf("  %5d kernels of 128 bytes, the ones before alive: %6.2f ms %+6.1f MiB\n", n, ms, mib(took));
+  }
+  for (cudaGraphExec_t exec : real) check(cudaGraphExecDestroy(exec), "destroy");
+  check(cudaGraphDestroy(graph), "graph destroy");
+  check(cudaGraphExecDestroy(rounds), "destroy");
+  check(cudaFree(counts), "free counts");
+  check(cudaStreamDestroy(stream), "stream destroy");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "reserve") return reserve_probe();
   if (argc > 1 && std::string(argv[1]) == "memory") return memory_probe();
   if (argc > 1 && std::string(argv[1]) == "growth") return growth_probe();
   check(cudaSetDevice(0), "device");

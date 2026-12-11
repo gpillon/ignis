@@ -39,10 +39,12 @@
 // GitHub #951, round 3: the chunk readied is the one the caller names (the scheduler's next span:
 // a solo read's next width, cut where its job is), so a read whose widths change span by span
 // launches a readied exec at each; and the execs take no more of the card than the VRAM plan's
-// line (set_budget). The driver keeps what an instantiation takes for later execs and gives none
-// of it back at a destroy (kernel/tests/bench_prefill_graph_launch.cu, `memory`), so the line holds
-// the execs alive at once: an exec is estimated at its node count times the most a node took of the
-// card at an instantiation, and a readiness whose exec would pass the line beside the one running
+// line (set_budget). The driver keeps what an instantiation takes for later execs of their kind and
+// gives none of it back at a destroy (kernel/tests/bench_prefill_graph_launch.cu, `memory`), growing
+// it only when the execs alive need more, so the line holds the execs alive at once: an exec is
+// estimated at its node count times what a node took, the memory over the nodes alive when it last
+// grew (one exec alone is always instantiated), and a readiness whose exec would pass the line
+// beside the one running
 // destroys the others (a destroy beside the card's work does not wait for it, the same probe) and,
 // if that is not room enough, leaves its chunk to run eagerly at its call -- cheaper for the card
 // than an instantiation there -- and the chunk after it is readied with nothing running. A readied
@@ -148,13 +150,6 @@ class PrefillGraphs {
   // GitHub #951: the VRAM plan's line for the load's execs, in bytes (ignis_model_load_options's
   // prefill_graph_bytes); 0, none. An exec alone is instantiated whatever its size.
   void set_budget(uint64_t bytes) { budget_ = bytes; }
-  // GitHub #951: the line taken from the card once, after the load's other graphs, the card idle:
-  // execs of placeholder kernels instantiated until what they took is as much of the line as they
-  // fit, then destroyed. The driver keeps their memory for the execs to come, so no exec within the
-  // line grows it later -- an instantiation that grows it waits for the card's work to end
-  // (bench_prefill_graph_launch.cu `growth`), which put a readied exec after the span before it --
-  // and what a node of them took is the first estimate of an exec. Once a load; none without a line.
-  void reserve();
 
   // Whether the next chunk of a graphed shape runs as a graph: on from the load, off once a graph
   // failed (fail) or when a test turns it off. set_on(true) also forgets a failure. Either drops
@@ -262,7 +257,6 @@ class PrefillGraphs {
   // the instantiations took of it in all (the driver keeps it), and the stream readied execs are
   // uploaded on, with the event a launch waits for.
   uint64_t budget_ = 0;
-  bool reserved_ = false;
   double node_bytes_ = 0;
   uint64_t taken_ = 0;
   cudaStream_t upload_stream_ = nullptr;
