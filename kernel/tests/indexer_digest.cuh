@@ -104,10 +104,10 @@ struct Digests {
 };
 
 // A cold read of `n` tokens in chunks of 2,048 on the tensor-core route, every chunk's rows in waves of
-// wave(tokens, max_blocks) rows: per wave the queries, the score (digested) and the select; per chunk
-// its selection digested.
+// wave(tokens, max_blocks) rows: per wave the queries, the score (digested; in the prompt score's tile
+// `tile`, ix::score's) and the select; per chunk its selection digested.
 inline Digests cold_read(Synthetic &s, int32_t n, const std::function<int32_t(int32_t, int32_t)> &wave_of,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, int32_t tile = ix::kScoreTilePlan) {
   using namespace moe_test;
   MOE_CUDA(cudaMemset(s.digests.p, 0, s.digests.bytes));
   auto *d = s.digests.as<unsigned long long>();
@@ -135,7 +135,9 @@ inline Digests cold_read(Synthetic &s, int32_t n, const std::function<int32_t(in
     for (int32_t t0 = 0; t0 < tokens; t0 += wave) {
       const int32_t rows = std::min(wave, tokens - t0);
       ix::Status st = ix::prepare_queries(s.g, s.rope, s.norm.p, batch, t0, rows, s.qk.p, q, stream);
-      if (st == nullptr) st = ix::score(s.g, s.paged, batch, t0, rows, q, max_blocks, s.scores.as<float>(), max_blocks, stream);
+      if (st == nullptr) {
+        st = ix::score(s.g, s.paged, batch, t0, rows, q, max_blocks, s.scores.as<float>(), max_blocks, stream, tile);
+      }
       if (st != nullptr) {
         std::fprintf(stderr, "FATAL: the digest's read: %s\n", st);
         std::exit(EXIT_FAILURE);

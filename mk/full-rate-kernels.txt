@@ -77,7 +77,8 @@ cuda     router_logits_mma_kernel         kernel/src/moe_router_mma.cu  # #930: 
 # no source file here: the file of each holds older kernels, listed below as exceptions (#488), and
 # the check holds every kernel of every file anyway (#948).
 cuda     score_mma_kernel                 # #931: the QSA indexer's tensor-core scores, Blackwell's route; its 8.x code a trap
-cuda     pair_prompt_attend_kernel        # #932: the sparse attend's Pairs form, Blackwell's route; its 8.x code a trap
+cuda     pair_prompt_attend_kernel        # #932, #949: the sparse attend's Union form of 2 rows, Blackwell's route; its 8.x code a trap
+cuda     union_prompt_attend_kernel       # #949: the sparse attend's Union form of 4 and 8 rows, Blackwell's route; its 8.x code a trap
 
 # The QSA indexer's select of a prompt chunk's rows (#950): one read of each row's scores, on the CUDA
 # cores of every card.

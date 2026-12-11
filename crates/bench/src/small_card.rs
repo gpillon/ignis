@@ -367,6 +367,10 @@ impl Metrics {
             capture_ms: host_ms("capture")?,
             update_ms: host_ms("update")?,
             instantiate_ms: host_ms("instantiate")?,
+            // GitHub #951: none from a server before it.
+            ahead: labelled("ignis_prefill_graph_ahead_total", "outcome", "launched").unwrap_or(0.0) as u64,
+            ahead_ms: host_ms("ahead").unwrap_or(0.0),
+            peak_exec_bytes: labelled("ignis_prefill_graph_exec_bytes", "at", "peak").unwrap_or(0.0) as u64,
         })
     }
 
@@ -504,6 +508,10 @@ pub fn graphs_between(before: Option<&Metrics>, after: Option<&Metrics>) -> Opti
         capture_ms: ms(a.capture_ms, b.capture_ms),
         update_ms: ms(a.update_ms, b.update_ms),
         instantiate_ms: ms(a.instantiate_ms, b.instantiate_ms),
+        ahead: a.ahead.saturating_sub(b.ahead),
+        ahead_ms: ms(a.ahead_ms, b.ahead_ms),
+        // A peak since the load, not a change.
+        peak_exec_bytes: a.peak_exec_bytes,
     })
 }
 

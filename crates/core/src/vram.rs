@@ -139,8 +139,9 @@ impl VramMode {
 
 /// GitHub #878: the shapes of a prompt chunk a Flash-Next program's load
 /// keeps an exec of its graph for (`kSlots`,
-/// `kernel/src/flash_next/prefill_graph.h`): a prompt's first chunk, whose
-/// attention is dense, and every later one.
+/// `kernel/src/flash_next/prefill_graph.h`): GitHub #951, the running one,
+/// which the next chunk of its shape finds updated for it while it runs, and
+/// another (a prompt's first chunk's, or the next chunk's of a new shape).
 pub const PREFILL_GRAPH_SLOTS: u32 = 2;
 /// The device memory one exec of a chunk's graph takes: the RTX 5090
 /// measured an instantiation at 2,048 tokens to take at most 8 MiB (16 MiB for

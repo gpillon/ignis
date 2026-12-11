@@ -112,17 +112,25 @@ include:
   the head 3 MiB a window, 6 MiB at 2 drafts, what it measured. 0 on every
   other load;
 - on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
-  (`prefill_graphs`): a prompt chunk of the full prefill width with no image
-  runs its layers as one captured graph, the same kernels on the same
-  arguments without a launch between each, so the same tokens sooner
-  (from 0.12.0, `ignis_prefill_chunks_total` counts the chunks run each way, and
-  `ignis_prefill_graph_host_seconds_total` the host's time capturing them,
-  [Metrics](../reference/metrics.md)). The load
-  keeps one graph for a prompt's first chunk and one for its later chunks,
-  planned at 12 MiB each, 24 MiB, where the RTX 5090 measured at most 8 MiB
-  each at the 2,048-token chunk. 0 on the 27B, and on a load with a DFlash2
-  drafter, whose window keeps the rows of every chunk the server sends: their
-  chunks run as before;
+  (`prefill_graphs`): a prompt chunk with no image runs its layers as one
+  captured graph, the same kernels on the same arguments without a launch
+  between each, so the same tokens sooner. From 0.12.0, while the card runs
+  one chunk of a long prompt, the host readies the next chunk's graph, so the
+  card goes from one chunk to the next without waiting for it; a chunk no
+  graph was readied for (a prompt's first, one after another request's)
+  takes a kept graph of its shape, updated for it, or, at the load's widest
+  chunk, one made for it, and any other chunk of a shape no kept graph has (a
+  short last one) runs kernel by kernel, as before
+  (`ignis_prefill_chunks_total` counts the
+  chunks run each way, `ignis_prefill_graph_ahead_total` the graphs readied
+  ahead, `ignis_prefill_graph_host_seconds_total` the host's time taking them,
+  and `ignis_prefill_graph_exec_bytes` their memory,
+  [Metrics](../reference/metrics.md)). The load keeps two graphs, the
+  running one, which the next chunk of its shape finds updated for it, and
+  one other, planned at 12 MiB each, 24 MiB, where the RTX 5090 measured at
+  most 8 MiB each at the 2,048-token chunk. 0 on the
+  27B, and on a load with a DFlash2 drafter, whose window keeps the rows of
+  every chunk the server sends: their chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every
   lane and retained slot (40 MiB each) and its round, or the 27B's MTP head's
   weights (0.45 GB), one call over the widest round in the decode graph's line,
