@@ -88,8 +88,9 @@ void fn_hc_set_row_norm_rebuild(bool on);
 // above, a CTA a row; on (the default), at Qwen4-35B-A3B's hidden with the normed rows written, on a
 // device fn_hc_prepare made ready, in a loop over the wave's rows (hc.cu's hc_row_norm_loop): as many
 // CTAs as the SMs hold, each walking rows with its loads and stores 16 bytes wide. `ctas` (0:
-// launch_plan.h's hc_row_loop_plan's) and `ahead` (-1: the plan's, none; 1: each group loads its next
-// row before it reduces this one, a measured loss kept for the owner's review) override its plan, so a
+// launch_plan.h's hc_row_loop_plan's) and `ahead` (-1: the plan's; 0 a row's loads at its top; 1 the
+// next row into registers before this one's reductions, a measured loss kept for the owner's review; 2
+// the next row's residual copied into shared memory while this one finishes) override its plan, so a
 // test runs any card's. The same bits either way.
 void fn_hc_set_row_norm_loop(bool on, int32_t ctas = 0, int32_t ahead = -1);
 

@@ -1136,14 +1136,16 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
       // 0: the route of this ticket with the rebuild (fn_hc_set_row_norm_rebuild on); 1: the route before
       // it; 2: the pending applied on its own first; 3: the route of this ticket (the normed rows written
       // and read, the default: since round 2 the norm's loop over rows, its plan for this card); 4: round
-      // 1's norm, a CTA a row (fn_hc_set_row_norm_loop off); 5, 6: the loop on a 36-SM card's plan, 36
-      // CTAs, with its next row loaded ahead and without.
-      constexpr int kArms = 7;
+      // 1's norm, a CTA a row (fn_hc_set_row_norm_loop off); 5, 6, 7: the loop on a 36-SM card's CTAs with
+      // its next row loaded into registers ahead, at the row's top, and copied into the row copy ahead; 8:
+      // the loop on this card's CTAs, its rows loaded at their tops.
+      constexpr int kArms = 9;
       Out out[kArms];
       for (int arm = 0; arm < kArms; ++arm) {
         fn::fn_hc_set_row_norm(arm != 1);
         fn::fn_hc_set_row_norm_rebuild(arm < 3);
-        fn::fn_hc_set_row_norm_loop(arm != 4, arm >= 5 ? 36 : 0, arm == 5 ? 1 : arm == 6 ? 0 : -1);
+        fn::fn_hc_set_row_norm_loop(arm != 4, arm >= 5 && arm <= 7 ? 36 : 0,
+                                    arm == 5 ? 1 : arm == 6 ? 0 : arm == 7 ? 2 : arm == 8 ? 0 : -1);
         cuda_ok(cudaMemcpy(d_h, hidden.data(), hidden.size() * 2, cudaMemcpyHostToDevice), "reset hidden");
         cuda_ok(cudaMemcpy(d_acc, acc.data(), acc.size() * 8, cudaMemcpyHostToDevice), "reset acc");
         cuda_ok(cudaMemcpy(d_y, y_in.data(), y_in.size() * 2, cudaMemcpyHostToDevice), "reset y");
@@ -1179,8 +1181,10 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
                                   : arm == 2 ? "fn_hc_flush then fn_hc_mix's"
                                   : arm == 3 ? "the default's (the normed rows written and read)"
                                   : arm == 4 ? "round 1's norm's (a CTA a row)"
-                                  : arm == 5 ? "the loop's on 36 CTAs, a row ahead,"
-                                             : "the loop's on 36 CTAs, no row ahead,";
+                                  : arm == 5 ? "the loop's on 36 CTAs, a row ahead in registers,"
+                                  : arm == 6 ? "the loop's on 36 CTAs, its rows loaded at their tops,"
+                                  : arm == 7 ? "the loop's on 36 CTAs, a row ahead in its copy,"
+                                             : "the loop's on this card's CTAs, its rows loaded at their tops,";
         check(out[0].x == out[arm].x, label + "x is " + other + ", bit for bit");
         check(std::memcmp(out[0].inj.data(), out[arm].inj.data(), out[0].inj.size() * 4) == 0,
               label + "the injection weights are " + other + ", bit for bit");

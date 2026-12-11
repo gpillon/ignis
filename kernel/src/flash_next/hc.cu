@@ -1568,9 +1568,9 @@ RowNormKernel row_norm_kernel(int32_t hidden, int32_t codes, PendingKind kind, b
 // at three or four CTAs an SM); and its elements t, t + 256, ... make every global access 1 or 2 bytes a
 // thread. hc_row_norm_loop keeps its arithmetic, chain for chain, and moves the bytes otherwise:
 // - a CTA of kLoopGroups groups of kThreads threads, as many CTAs as the SMs hold at once (launch_plan.h's
-//   hc_row_loop_plan), each group walking the wave's rows gridDim.x * kLoopGroups apart (kAhead: loading
-//   its next row into registers before it reduces this one, slower on the RTX 5090: #958's timed session,
-//   so not the plan's; kept for the owner's review);
+//   hc_row_loop_plan), each group walking the wave's rows gridDim.x * kLoopGroups apart, a row's loads at
+//   its top, or with nothing pending its residual copied by cp.async into the group's row copy while it
+//   finishes the row before (kAhead, LoopAhead below: the plan's choice, by #958's timed session);
 // - thread t of a group holds the 16-byte vector t of each stream (elements 8t .. 8t + 7), loaded and
 //   stored 16 bytes at a time (its codes 8), with block_inject in shared memory for every row the CTA
 //   reduces;
@@ -1616,12 +1616,14 @@ struct LoopRow {
   uint4 x;
 };
 
-template <PendingKind kPending>
+template <PendingKind kPending, bool kResidual = true>
 __device__ __forceinline__ void loop_load(LoopRow &l, const RowNormArgs &a, std::int64_t row, int32_t t) {
-  const auto *residual = reinterpret_cast<const uint4 *>(a.hidden + row * kDecodeStreams * kLoopHidden);
+  if constexpr (kResidual) {
+    const auto *residual = reinterpret_cast<const uint4 *>(a.hidden + row * kDecodeStreams * kLoopHidden);
 #pragma unroll
-  for (int32_t s = 0; s < kDecodeStreams; ++s) {
-    l.r[s] = __ldcg(residual + s * kLoopVectors + t);
+    for (int32_t s = 0; s < kDecodeStreams; ++s) {
+      l.r[s] = __ldcg(residual + s * kLoopVectors + t);
+    }
   }
   if constexpr (kPending != kNothing) {
     l.inj = __ldcg(reinterpret_cast<const float4 *>(a.inj) + row);
@@ -1695,7 +1697,32 @@ __device__ __forceinline__ void group_sync(int32_t group) {
   asm volatile("bar.sync %0, %1;" ::"r"(group + 1), "n"(kThreads) : "memory");
 }
 
-template <int32_t kCodes, PendingKind kPending, bool kAhead>
+// 16 bytes from global memory into shared memory by cp.async (through the L2 only), its group committed, and
+// the wait for every group the thread committed: what it copied is then its to read.
+__device__ __forceinline__ void copy_async16(void *shared, const void *global) {
+  const auto address = static_cast<uint32_t>(__cvta_generic_to_shared(shared));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(address), "l"(global) : "memory");
+}
+__device__ __forceinline__ void copy_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void copy_async_wait() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+
+// Thread t's slots of a row's residual (its vector t of each stream) into its slots of the row copy.
+__device__ __forceinline__ void loop_copy_residual(uint4 *copy_v, const RowNormArgs &a, std::int64_t row, int32_t t) {
+  const auto *residual = reinterpret_cast<const uint4 *>(a.hidden + row * kDecodeStreams * kLoopHidden);
+#pragma unroll
+  for (int32_t s = 0; s < kDecodeStreams; ++s) {
+    copy_async16(copy_v + s * kLoopVectors + t, residual + s * kLoopVectors + t);
+  }
+  copy_async_commit();
+}
+
+// How a group's next row comes in (hc_row_norm_loop's kAhead): kLoadAtRow, its loads at the row's top;
+// kAheadRegisters, into registers before this row's reductions;
+// kAheadCopy, its residual into the row copy by cp.async once this row's squares have read the copy, its
+// other operands into registers then.
+enum LoopAhead : int32_t { kLoadAtRow = 0, kAheadRegisters = 1, kAheadCopy = 2 };
+
+template <int32_t kCodes, PendingKind kPending, int32_t kAhead>
 __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNormArgs a) {
   constexpr int32_t kStreams = kDecodeStreams;
   constexpr bool kInt8 = kCodes == 2;
@@ -1712,25 +1739,34 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
   const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * kLoopGroups;
   std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * kLoopGroups + group;
 
+  // With a row ahead, the first row's loads before the CTA's weights (at the loop's top, the combine form
+  // spilled 42-58 bytes a thread with them here: #958's ptxas reports).
   LoopRow cur;
-  if constexpr (kAhead) {
-    if (row < a.rows) {
+  if (row < a.rows) {
+    if constexpr (kAhead == kAheadCopy) {
+      loop_copy_residual(copy_v, a, row, t);
+      loop_load<kPending, false>(cur, a, row, t);
+    } else if constexpr (kAhead == kAheadRegisters) {
       loop_load<kPending>(cur, a, row, t);
     }
   }
-  // The CTA's weights for every row it reduces: block_inject in shared memory; the norm's (each thread its
-  // vector t of each stream) and the gate's (its elements t, t + 256, ..., BF16 pairs) in registers. With a
-  // row loaded ahead the norm's come from the L1 at each row instead: in registers they spilled those forms
-  // (#958's ptxas reports).
+  // The CTA's weights for every row it reduces: block_inject into shared memory by cp.async, every thread's
+  // vectors in flight at once (#958's capture R3: loaded and stored one at a time, 18-24% of the stall
+  // samples waited on them); the norm's (each thread its vector t of each stream) and the gate's (its elements
+  // t, t + 256, ..., BF16 pairs) in registers. With kAheadRegisters the norm's come from the L1 at each row
+  // instead: in registers they spilled those forms (#958's ptxas reports).
   if (a.inject != nullptr) {
     const auto *inject = reinterpret_cast<const uint4 *>(a.inject);
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < kLoopWeightVectors; i += kLoopThreads) {
-      loop_smem[i] = __ldg(inject + i);
+#pragma unroll
+    for (int32_t i = 0; i < kLoopWeightVectors / kLoopThreads; ++i) {
+      const int32_t at = i * kLoopThreads + static_cast<int32_t>(threadIdx.x);
+      copy_async16(loop_smem + at, inject + at);
     }
+    copy_async_commit();
   }
   const auto *norm_v = reinterpret_cast<const uint4 *>(a.w);
   uint4 norm_w[kStreams];
-  if constexpr (!kAhead) {
+  if constexpr (kAhead != kAheadRegisters) {
 #pragma unroll
     for (int32_t s = 0; s < kStreams; ++s) {
       norm_w[s] = __ldg(norm_v + s * kLoopVectors + t);
@@ -1743,16 +1779,24 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
       gate_w[j / 2] = __halves2bfloat162(__ldg(a.w_gate + t + j * kThreads), __ldg(a.w_gate + t + (j + 1) * kThreads));
     }
   }
+  copy_async_wait();
   __syncthreads();
 
   for (; row < a.rows; row += stride) {
     const std::int64_t next = row + stride;
     LoopRow ahead;
-    if constexpr (!kAhead) {
+    if constexpr (kAhead == kLoadAtRow) {
       loop_load<kPending>(cur, a, row, t);
-    } else if constexpr (kPending != kCombine) {
+    } else if constexpr (kAhead == kAheadRegisters && kPending != kCombine) {
       if (next < a.rows) {
         loop_load<kPending>(ahead, a, next, t);
+      }
+    } else if constexpr (kAhead == kAheadCopy) {
+      // The row's residual, which this thread copied into its own slots: no barrier.
+      copy_async_wait();
+#pragma unroll
+      for (int32_t s = 0; s < kStreams; ++s) {
+        cur.r[s] = copy_v[s * kLoopVectors + t];
       }
     }
     __nv_bfloat16 *residual = a.hidden + row * kStreams * kLoopHidden;
@@ -1798,7 +1842,7 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
         }
         group_sync(group);
         unpack8(copy_v[t], y);
-        if constexpr (kAhead) {
+        if constexpr (kAhead == kAheadRegisters) {
           if (next < a.rows) {
             loop_load<kPending>(ahead, a, next, t);
           }
@@ -1820,10 +1864,13 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
 
     // 2. Each stream's squares in hc_row_norm's chains (thread t's elements t, t + 256, ... from the copy:
     //    16-byte stores, 2-byte loads with no bank conflict), one barrier for the four; its inverse RMS.
-    //    The combine's gate read the copy before its second barrier.
+    //    The combine's gate read the copy before its second barrier; with kAheadCopy and nothing pending the
+    //    copy holds the row already.
+    if constexpr (kAhead != kAheadCopy || kPending != kNothing) {
 #pragma unroll
-    for (int32_t s = 0; s < kStreams; ++s) {
-      copy_v[s * kLoopVectors + t] = cur.r[s];
+      for (int32_t s = 0; s < kStreams; ++s) {
+        copy_v[s * kLoopVectors + t] = cur.r[s];
+      }
     }
     group_sync(group);
     float squares[kStreams];
@@ -1841,6 +1888,13 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
       red.partial[butterfly4_value(lane)][warp] = stream_squares;
     }
     group_sync(group);
+    // Every thread has read the copy: the next row's residual comes into it while this one finishes.
+    if constexpr (kAhead == kAheadCopy) {
+      if (next < a.rows) {
+        loop_copy_residual(copy_v, a, next, t);
+        loop_load<kPending, false>(ahead, a, next, t);
+      }
+    }
     float inv[kStreams];
 #pragma unroll
     for (int32_t s = 0; s < kStreams; ++s) {
@@ -1858,7 +1912,7 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
     for (int32_t s = 0; s < kStreams; ++s) {
       float v[8], w[8];
       unpack8(cur.r[s], v);
-      if constexpr (kAhead) {
+      if constexpr (kAhead == kAheadRegisters) {
         unpack8(__ldg(norm_v + s * kLoopVectors + t), w);
       } else {
         unpack8(norm_w[s], w);
@@ -1949,7 +2003,7 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
         a.part[(row * kStreams + s) * kStreams + j] = total;
       }
     }
-    if constexpr (kAhead) {
+    if constexpr (kAhead != kLoadAtRow) {
       cur = ahead;
     }
   }
@@ -1957,13 +2011,15 @@ __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNor
 
 using RowLoopKernel = void (*)(RowNormArgs);
 
-template <int32_t kCodes, PendingKind kPending> RowLoopKernel row_loop_of(bool ahead) {
-  return ahead ? hc_row_norm_loop<kCodes, kPending, true> : hc_row_norm_loop<kCodes, kPending, false>;
+template <int32_t kCodes, PendingKind kPending> RowLoopKernel row_loop_of(int32_t ahead) {
+  return ahead == kAheadCopy        ? hc_row_norm_loop<kCodes, kPending, kAheadCopy>
+         : ahead == kAheadRegisters ? hc_row_norm_loop<kCodes, kPending, kAheadRegisters>
+                                    : hc_row_norm_loop<kCodes, kPending, kLoadAtRow>;
 }
 
 // The loop's form of a wave: the 8-bit route's (kCodes 1 FP8, 2 INT8), any pending kind; the 16-bit
-// route's, nothing or an inject pending. Null where none is compiled.
-RowLoopKernel row_loop_kernel(int32_t codes, PendingKind kind, bool ahead) {
+// route's, nothing or an inject pending; `ahead` a LoopAhead. Null where none is compiled.
+RowLoopKernel row_loop_kernel(int32_t codes, PendingKind kind, int32_t ahead) {
   if (codes == 0) {
     return kind == kNothing  ? row_loop_of<0, kNothing>(ahead)
            : kind == kInject ? row_loop_of<0, kInject>(ahead)
@@ -2053,11 +2109,11 @@ std::atomic<int32_t> g_row_loop_ahead{-1};
 // Per device and loop form (loop_form): its CTAs an SM as the runtime reported them at fn_hc_prepare;
 // 0 before it, or where the form's shared memory does not fit the card.
 constexpr int kLoopDevices = 64;
-constexpr int kLoopForms = 3 * 3 * 2;
+constexpr int kLoopForms = 3 * 3 * 3;
 std::atomic<int32_t> g_loop_ctas_per_sm[kLoopDevices][kLoopForms];
 
-int loop_form(int32_t codes, PendingKind kind, bool ahead) {
-  return (codes * 3 + static_cast<int>(kind)) * 2 + (ahead ? 1 : 0);
+int loop_form(int32_t codes, PendingKind kind, int32_t ahead) {
+  return (codes * 3 + static_cast<int>(kind)) * 3 + ahead;
 }
 
 struct RowLoopLaunch {
@@ -2089,9 +2145,11 @@ RowLoopLaunch row_loop_launch(const Geometry &g, int32_t codes, PendingKind kind
   if (launch_plan::device_record(device, &card) != nullptr) {
     return l;
   }
-  const int32_t per_sm = std::min(g_loop_ctas_per_sm[device][loop_form(codes, kind, false)].load(),
-                                  g_loop_ctas_per_sm[device][loop_form(codes, kind, true)].load());
-  launch_plan::HcRowLoopPlan plan = launch_plan::hc_row_loop_plan(card, per_sm, a.rows);
+  int32_t per_sm = g_loop_ctas_per_sm[device][loop_form(codes, kind, kLoadAtRow)].load();
+  for (const int32_t ahead : {kAheadRegisters, kAheadCopy}) {
+    per_sm = std::min(per_sm, g_loop_ctas_per_sm[device][loop_form(codes, kind, ahead)].load());
+  }
+  launch_plan::HcRowLoopPlan plan = launch_plan::hc_row_loop_plan(card, per_sm, a.rows, kind != kNothing);
   if (plan.ctas == 0) {
     return l;
   }
@@ -2099,9 +2157,9 @@ RowLoopLaunch row_loop_launch(const Geometry &g, int32_t codes, PendingKind kind
     plan.ctas = static_cast<uint32_t>(ctas);
   }
   if (const int32_t ahead = g_row_loop_ahead.load(std::memory_order_relaxed); ahead >= 0) {
-    plan.ahead = ahead > 0 ? 1 : 0;
+    plan.ahead = std::min(ahead, static_cast<int32_t>(kAheadCopy));
   }
-  l.kernel = row_loop_kernel(codes, kind, plan.ahead != 0);
+  l.kernel = row_loop_kernel(codes, kind, plan.ahead);
   l.ctas = plan.ctas;
   return l;
 }
@@ -2285,7 +2343,7 @@ void prepare_row_loop() {
   (void)launch_plan::device_record(device, &card);
   for (int32_t codes = 0; codes <= 2; ++codes) {
     for (const PendingKind kind : {kNothing, kInject, kCombine}) {
-      for (const bool ahead : {false, true}) {
+      for (const int32_t ahead : {kLoadAtRow, kAheadRegisters, kAheadCopy}) {
         const RowLoopKernel kernel = row_loop_kernel(codes, kind, ahead);
         if (kernel == nullptr) {
           continue;

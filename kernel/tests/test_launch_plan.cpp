@@ -321,33 +321,37 @@ void hc8_case() {
 }
 
 // The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the
-// kernel's CTAs an SM, ceil(rows / 2)), its two groups a CTA walking the rest of the wave's rows, no row
-// loaded ahead (#958's timed session). Its 98,304 bytes of shared memory hold one CTA an SM on both cards
-// (the occupancy the runtime reports, an input); 0 where they do not fit: no loop.
+// kernel's CTAs an SM, ceil(rows / 2)), its two groups a CTA walking the rest of the wave's rows; a row's
+// residual copied ahead (2) with nothing pending, its loads at its top (0) with an inject or a combine
+// pending, whatever the card. Its 98,304 bytes of shared memory hold one CTA an SM on both cards (the
+// occupancy the runtime reports, an input); 0 where they do not fit: no loop.
 void hc_row_loop_case() {
   const struct {
     const Card &card;
     int32_t ctas_per_sm, rows;
+    bool pending;
     uint32_t ctas;
     int32_t ahead;
     const char *what;
   } cases[] = {
-      {kCards[0], 1, 1024, 170, 0, "a 1,024-row wave: 512 groups' worth > 170 CTAs, 3 or 4 rows a group"},
-      {kCards[0], 1, 340, 170, 0, "340 rows: 170 CTAs, a row a group"},
-      {kCards[0], 1, 341, 170, 0, "341 rows: 171 > 170, one group walks two"},
-      {kCards[0], 1, 16, 8, 0, "16 rows: 8 CTAs"},
-      {kCards[0], 1, 5, 3, 0, "5 rows: 3 CTAs, a group idle"},
-      {kCards[0], 0, 1024, 0, 0, "the kernel does not fit: no loop"},
-      {kCards[1], 1, 1024, 36, 0, "a 1,024-row wave: 36 CTAs, 14 or 15 rows a group"},
-      {kCards[1], 1, 72, 36, 0, "72 rows: 36 CTAs, a row a group"},
-      {kCards[1], 1, 73, 36, 0, "73 rows: 37 > 36"},
-      {kCards[1], 1, 16, 8, 0, "16 rows: 8 CTAs"},
+      {kCards[0], 1, 1024, true, 170, 0, "a 1,024-row wave after an inject: 512 groups' worth > 170 CTAs, 3 or 4 rows a group"},
+      {kCards[0], 1, 1024, false, 170, 2, "a 1,024-row wave, nothing pending: its residual copied ahead"},
+      {kCards[0], 1, 340, true, 170, 0, "340 rows: 170 CTAs, a row a group"},
+      {kCards[0], 1, 341, false, 170, 2, "341 rows: 171 > 170, one group walks two"},
+      {kCards[0], 1, 16, true, 8, 0, "16 rows: 8 CTAs"},
+      {kCards[0], 1, 5, false, 3, 2, "5 rows: 3 CTAs, a group idle"},
+      {kCards[0], 0, 1024, true, 0, 0, "the kernel does not fit: no loop"},
+      {kCards[1], 1, 1024, true, 36, 0, "a 1,024-row wave after an inject: 36 CTAs, 14 or 15 rows a group"},
+      {kCards[1], 1, 1024, false, 36, 2, "a 1,024-row wave, nothing pending"},
+      {kCards[1], 1, 72, true, 36, 0, "72 rows: 36 CTAs, a row a group"},
+      {kCards[1], 1, 73, false, 36, 2, "73 rows: 37 > 36"},
+      {kCards[1], 1, 16, true, 8, 0, "16 rows: 8 CTAs"},
   };
   for (const auto &c : cases) {
-    const lp::HcRowLoopPlan p = lp::hc_row_loop_plan(c.card.record, c.ctas_per_sm, c.rows);
+    const lp::HcRowLoopPlan p = lp::hc_row_loop_plan(c.card.record, c.ctas_per_sm, c.rows, c.pending);
     expect(p.ctas == c.ctas && p.ahead == c.ahead,
-           at(c.card, std::string("HC norm loop, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, " +
-                          std::to_string(p.ahead) + " row ahead"));
+           at(c.card, std::string("HC norm loop, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, ahead " +
+                          std::to_string(p.ahead)));
   }
 }
 

@@ -350,22 +350,26 @@ inline constexpr int32_t kHcRowLoopGroups = 2;
 
 struct HcRowLoopPlan {
   uint32_t ctas = 0;  // 0: the loop does not run (the kernel does not fit the card): hc_row_norm's CTA a row
-  int32_t ahead = 0;  // the rows a group loads before it reduces the one it holds: 0 or 1
+  int32_t ahead = 0;  // how a group's next row comes in (hc.cu's LoopAhead): 0 at its top, 1 into registers
+                      // before this row's reductions, 2 its residual into the row copy by cp.async
 };
 
-// The loop's plan for a wave of `rows` rows: as many CTAs as the card holds at once (`ctas_per_sm`, the
-// kernel's occupancy the runtime reports, 0 where its shared memory does not fit), no more than the rows'
-// groups; no row loaded ahead. A row ahead in registers keeps 20 to 44 KiB in flight a group, past the ~10 KB
-// an SM's share of DRAM bandwidth times its latency asks on the RTX 5090 and a 36-SM card alike, but it costs
-// the registers the reductions' latency is hidden with: #958's timed session (RTX 5090, a 1,024-row wave) had
-// it 1.7 to 6 us slower than none on every 8-bit form.
-inline HcRowLoopPlan hc_row_loop_plan(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows) {
+// The loop's plan for a wave of `rows` rows, with an inject (or a combine) `pending` or not: as many CTAs as
+// the card holds at once (`ctas_per_sm`, the kernel's occupancy the runtime reports, 0 where its shared
+// memory does not fit), no more than the rows' groups. A row's residual copied ahead (2) with nothing
+// pending, its loads at its top (0) with something pending. One row ahead a group is 16 KiB of residual in
+// flight, past the ~10 KB an SM's share of DRAM bandwidth times its latency asks on the RTX 5090 (10.5 GB/s
+// an SM) and a 36-SM card at 448 GB/s (12.4 GB/s an SM) alike; with something pending the row's other operands
+// must come ahead into registers, which the reductions' latency is hidden with: #958's timed session (RTX
+// 5090), against the loads at the top, had the copy 1-9% faster on a plain mix and 1-5% slower after an
+// inject or a combine, the registers ahead (1) slower on every 8-bit form.
+inline HcRowLoopPlan hc_row_loop_plan(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows, bool pending) {
   HcRowLoopPlan p;
   if (ctas_per_sm <= 0 || rows <= 0) return p;
   const int64_t room = static_cast<int64_t>(d.sms > 1 ? d.sms : 1) * ctas_per_sm;
   const int64_t need = (static_cast<int64_t>(rows) + kHcRowLoopGroups - 1) / kHcRowLoopGroups;
   p.ctas = static_cast<uint32_t>(need < room ? need : room);
-  p.ahead = 0;
+  p.ahead = pending ? 0 : 2;
   return p;
 }
 

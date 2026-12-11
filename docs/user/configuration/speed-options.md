@@ -65,8 +65,8 @@ rule.
 
 What they gain, by the kernels alone on the RTX 5090 at a 65,536-token
 prompt: the W8A8 experts 611 ms of expert products instead of 1,233 ms; the
-mixes about 230 ms less (a 2,048-token chunk's 80 mixes 9.6 ms instead of
-16.7 ms); the dense matrices with the shared expert about 423 ms of products
+mixes about 230 ms less (a 2,048-token chunk's 80 mixes 9.7 ms instead of
+16.8 ms); the dense matrices with the shared expert about 423 ms of products
 instead of 1,100 ms (326 ms INT8 by INT8), the shared expert's part a
 2,048-token chunk's 40 in 1.4 ms instead of 4.0 ms.
 
