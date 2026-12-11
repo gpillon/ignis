@@ -178,35 +178,6 @@ impl SoloLoan {
     }
 }
 
-/// GitHub #952 (decision F of spec #954): the solo widths a Qwen4-35B-A3B
-/// prompt span may take, wider than the served 2,048-token prefill chunk,
-/// after the prompt's first span at that chunk, and end on the bits of the
-/// served cut, the prompt read in 2,048-token chunks: the last logits and the
-/// sequence's state bit for bit, on hq-e8-2b KV under the BF16 dense
-/// activations (the hyper-connection mixes at their default, FP8 on compute
-/// capability 12, and following them), the FP8 and the INT8 ones, and on
-/// BF16 KV (`tests/qwen4_solo_widths_gpu.rs`, which holds every one). Each
-/// span after the first starts past the attention's dense threshold, as the
-/// served cut's do, and on the 2,048-token grid: a span after a reused prefix
-/// off that grid is not read. The rungs the adaptive solo width may take
-/// (GitHub #946): a width that is not here would answer the same prompt
-/// otherwise under another load.
-pub const QWEN4_PROVEN_SOLO_WIDTHS: &[u32] = &[4096, 8192, 12_288, 16_384];
-
-/// GitHub #952: those of [`QWEN4_PROVEN_SOLO_WIDTHS`] proven for the
-/// prompt's first span too, a read that starts at the solo width at the
-/// prompt's first token, as a fixed solo width reads it, on hq-e8-2b KV, the
-/// served format, on the same routes. A wider
-/// first span selects blocks for the rows before the attention's dense
-/// threshold, which the served cut's first chunk reads densely; on hq-e8-2b
-/// a prompt row attends on one kernel either way, read as a decode row
-/// (#891), while on BF16 KV a dense call and a selecting one attend on two.
-/// There every one of these widths moves the bits from its first span's end
-/// (measured 2026-12-11 on the trellis file: 4,096 at position 4,096, 215,447
-/// of the last logits; 16,384 at 16,384, 227,811), so a BF16 KV load keeps
-/// the served cut's bits only with its first span at the chunk.
-pub const QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B: &[u32] = &[4096, 8192, 12_288, 16_384];
-
 impl EngineOptions {
     /// These options with the decode lanes normalized once: 0 is the
     /// default, as the leaf reads it -- so the pool, the residency and the

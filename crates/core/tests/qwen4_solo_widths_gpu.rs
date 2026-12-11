@@ -36,10 +36,8 @@
 
 #![cfg(feature = "cuda")]
 
-use ignis_core::flash_next::{
-    qwen4_test_artifact, qwen4_test_options, DeferredRows, EngineOptions, FlashNextEngine,
-    QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B, QWEN4_PROVEN_SOLO_WIDTHS,
-};
+use ignis_core::compute::{QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B, QWEN4_PROVEN_SOLO_WIDTHS};
+use ignis_core::flash_next::{qwen4_test_artifact, qwen4_test_options, DeferredRows, EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::prefill_attention::{PrefillDenseActivations, PrefillHcActivations};

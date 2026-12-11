@@ -1,14 +1,13 @@
 //! GitHub #952 (decision F of spec #954): Qwen4-35B-A3B's solo ladder takes
 //! only widths proven to end a prompt on the bits of the served cut, the
-//! prompt read in 2,048-token chunks (`ignis_core::flash_next`'s proven
+//! prompt read in 2,048-token chunks (`ignis_core::compute`'s proven
 //! sets, which `crates/core/tests/qwen4_solo_widths_gpu.rs` holds on the
 //! card): a width that is not proven would answer the same prompt otherwise
 //! under another load. The scheduler reads a prompt's first span at the solo
 //! width while no lane decodes, so the ladder's widths are held to those
 //! proven from the prompt's first token, on hq-e8-2b KV.
 
-use ignis_core::compute::ModelFamily;
-use ignis_core::flash_next::QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B;
+use ignis_core::compute::{ModelFamily, QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B};
 use ignis_server::config::arch::{solo_ladder, GpuGeneration};
 
 /// The served chunk the widths are proven against: a width at it or below
