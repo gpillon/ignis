@@ -32,11 +32,11 @@
 //! the call's 8-bit products as its first wave (#943): printed only too.
 //!
 //! GitHub #960: on FP8 activations the products read the codes their
-//! activations' producers wrote (the GDN layers' mixes' up product, the GDN's
-//! gated norm, the attention's gate): a load that keeps the passes of before
-//! (`IGNIS_PREFILL_PRODUCER_CODES=0`), and one whose every mix writes x's codes
-//! (`all`), end the served cut on the same last logits and state, bit for bit,
-//! on BF16 and on `hq-e8-2b` KV.
+//! activations' producers wrote (the GDN's gated norm, the attention's gate):
+//! a load that keeps the passes of before (`IGNIS_PREFILL_PRODUCER_CODES=0`),
+//! one whose GDN layers' mixes write x's codes too (`gdn`) and one whose every
+//! mix does (`all`) end the served cut on the same last logits and state, bit
+//! for bit, on BF16 and on `hq-e8-2b` KV.
 //!
 //! GitHub #933: each load runs ignis's own GDN prefill, Qwen4-35B-A3B's route
 //! by default (the vendored kernels when `IGNIS_GDN_PREFILL=vendored` names
@@ -189,10 +189,10 @@ fn a_prompts_bits_do_not_depend_on_its_cuts() {
         }
         loads.push((format!("{activations:?} activations, {kv_format:?} KV"), load));
     }
-    // GitHub #960: the FP8 loads again with the passes of before, and with x's codes from every mix: the
-    // served cut's bits.
+    // GitHub #960: the FP8 loads again with the passes of before, and with x's codes from the GDN mixes and
+    // from every mix: the served cut's bits.
     for (kv_format, served) in &fp8_served {
-        for codes in ["0", "all"] {
+        for codes in ["0", "gdn", "all"] {
             let what = format!("Qwen4-35B-A3B, FP8 activations, {kv_format:?} KV, IGNIS_PREFILL_PRODUCER_CODES={codes}");
             unsafe { std::env::set_var("IGNIS_PREFILL_PRODUCER_CODES", codes) };
             let engine = load(PrefillDenseActivations::Fp8, *kv_format, &what);

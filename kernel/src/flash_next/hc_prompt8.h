@@ -132,12 +132,18 @@ struct Up {
   // device's).
   uint8_t *x_codes = nullptr;          // [rows][hidden], 16-byte aligned
   float *x_scales = nullptr;           // [rows]
+  float *x_partials = nullptr;         // the CTAs' row amax: codes_partial_bytes, x_partial_bytes of room
+  std::size_t x_partial_bytes = 0;
 };
 
 // GitHub #960: whether an FP8 up call of `rows` rows at `groups` CTAs a row tile (0: up_groups') can write
 // x's codes: the format's image here, every CTA of the launch on the device at once
 // (launch_plan.h's hc8_up_codes_fit).
 bool codes_fit(int32_t rows, int32_t hidden, int32_t groups = 0);
+
+// GitHub #960: the bytes of the CTAs' row amax (Up::x_partials) an FP8 up call of `rows` rows at `groups`
+// CTAs a row tile (0: up_groups') writes x's codes with: 64 floats a CTA.
+std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups = 0);
 
 // The CTAs an up call of `rows` rows splits each 64-row tile's weight tiles over on a device of `sms`
 // SMs: as many as fill the device's resident slots (two CTAs an SM), at most hidden / 32.

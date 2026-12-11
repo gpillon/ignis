@@ -158,6 +158,12 @@ int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
   return launch_plan::hc8_up_groups(card_of(sms), rows, hidden);
 }
 
+std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups) {
+  const int device = current_device();
+  const int32_t count = groups > 0 ? groups : up_groups(rows, hidden, device >= 0 ? g_sms[device].load() : 1);
+  return static_cast<std::size_t>(count) * ((rows + UpTile::BM - 1) / UpTile::BM) * UpTile::BM * sizeof(float);
+}
+
 bool codes_fit(int32_t rows, int32_t hidden, int32_t groups) {
   if (!here(PromptEightBit::Fp8) || g_reference.load() || rows <= 0 || rows > kMaxRows) return false;
   const int device = current_device();
@@ -216,6 +222,7 @@ bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
   // GitHub #960: x's codes, FP8 alone, beside x (16-byte rows both), every CTA of a row tile resident at once.
   if (p.x_codes != nullptr &&
       (format != PromptEightBit::Fp8 || p.raw != nullptr || p.x_scales == nullptr || !codes_fit(p.rows, p.hidden, p.groups) ||
+       p.x_partials == nullptr || p.x_partial_bytes < codes_partial_bytes(p.rows, p.hidden, p.groups) ||
        reinterpret_cast<std::uintptr_t>(p.x_codes) % 16 != 0 || reinterpret_cast<std::uintptr_t>(p.x) % 16 != 0)) {
     return false;
   }

@@ -2665,12 +2665,18 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
   // routes before them.
   const bool eight_bit_call = eight_bit != PromptEightBit::Off && rows > kDecodeRows && launch_rows == 0;
   // GitHub #960: x's FP8 activations by the up product, on a call whose every wave takes the 8-bit
-  // products in FP8 with them (the full waves' and the last one's rows).
+  // products in FP8 with them (the full waves' and the last one's rows), the up CTAs' row amax in `down`'s
+  // rows past the code scales and the inverse RMS (the 8-bit route reads `down` for nothing else).
   const int32_t last_wave = rows - (rows - 1) / wave * wave;
+  const std::size_t down_bytes = static_cast<std::size_t>(wave) * g.hc_rank * 2;
+  const std::size_t kept_bytes = 2 * static_cast<std::size_t>(wave) * g.streams * sizeof(float);
+  const std::size_t partial_room = down_bytes > kept_bytes ? down_bytes - kept_bytes : 0;
   const bool x_codes = mix_codes != nullptr && mix_codes->x.codes != nullptr && mix_codes->x.scales != nullptr &&
                        mix_codes->x.cols == g.hidden && eight_bit_call && eight_bit == PromptEightBit::Fp8 &&
                        prompt8_products(g, w, wave, eight_bit) && prompt8_products(g, w, last_wave, eight_bit) &&
-                       hc_prompt8::codes_fit(wave, g.hidden) && hc_prompt8::codes_fit(last_wave, g.hidden);
+                       hc_prompt8::codes_fit(wave, g.hidden) && hc_prompt8::codes_fit(last_wave, g.hidden) &&
+                       hc_prompt8::codes_partial_bytes(wave, g.hidden) <= partial_room &&
+                       hc_prompt8::codes_partial_bytes(last_wave, g.hidden) <= partial_room;
 
   for (int32_t first = 0; first < rows; first += wave) {
     const int32_t n = std::min(wave, rows - first);
@@ -2871,6 +2877,8 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       if (x_codes) {
         u.x_codes = mix_codes->x.codes + static_cast<std::int64_t>(first) * g.hidden;
         u.x_scales = mix_codes->x.scales + first;
+        u.x_partials = inv_rms + static_cast<std::size_t>(wave) * g.streams;
+        u.x_partial_bytes = partial_room;
       }
       // The down launch just before it on `stream` lets it start early (its first weights load
       // during the down launch's last CTAs); it waits for that launch before reading act.

@@ -1316,6 +1316,9 @@ CodesRun run_up_codes(const void *w_codes, const void *w_scales, const CodesInpu
   float *d_inj = static_cast<float *>(device_bytes(rows * kStreams * 4));
   void *d_codes = device_bytes(rows * hidden);
   float *d_scales = static_cast<float *>(device_bytes(rows * 4));
+  const std::size_t partial_bytes = h8::codes_partial_bytes(in.rows, in.hidden, groups);
+  float *d_partials = static_cast<float *>(device_bytes(partial_bytes));
+  cuda_ok(cudaMemset(d_partials, 0xFF, partial_bytes), "poison");
   cuda_ok(cudaMemset(d_x, 0xFF, rows * hidden * 2), "poison");
   cuda_ok(cudaMemset(d_inj, 0xFF, rows * kStreams * 4), "poison");
   cuda_ok(cudaMemset(d_codes, 0x5A, rows * hidden), "poison");
@@ -1341,6 +1344,8 @@ CodesRun run_up_codes(const void *w_codes, const void *w_scales, const CodesInpu
   if (codes) {
     u.x_codes = static_cast<uint8_t *>(d_codes);
     u.x_scales = d_scales;
+    u.x_partials = d_partials;
+    u.x_partial_bytes = partial_bytes;
   }
   CodesRun run;
   if (capture) {
@@ -1368,7 +1373,7 @@ CodesRun run_up_codes(const void *w_codes, const void *w_scales, const CodesInpu
   if (codes) run.codes = Codes{download<uint8_t>(d_codes, rows * hidden), download<float>(d_scales, rows)};
   for (void *p : {static_cast<void *>(d_act), static_cast<void *>(d_normed), static_cast<void *>(d_residual),
                   static_cast<void *>(d_norm_w), static_cast<void *>(d_part), static_cast<void *>(d_inv), d_x,
-                  static_cast<void *>(d_inj), d_codes, static_cast<void *>(d_scales)}) {
+                  static_cast<void *>(d_inj), d_codes, static_cast<void *>(d_scales), static_cast<void *>(d_partials)}) {
     cudaFree(p);
   }
   return run;
@@ -1438,11 +1443,16 @@ void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
     u.x = static_cast<__nv_bfloat16 *>(d_x);
     u.x_codes = static_cast<uint8_t *>(d_codes);
     u.x_scales = d_scales;
+    u.x_partials = d_scales;
+    u.x_partial_bytes = h8::codes_partial_bytes(64, kHidden);
     check(!h8::launch_up(PromptEightBit::Int8, u, nullptr), "x codes: the INT8 up product refuses them");
     u.w_codes = w.up_codes(f);
     u.w_scales = w.up_scales(f);
     u.raw = static_cast<__nv_bfloat16 *>(d_x);
     check(!h8::launch_up(f, u, nullptr), "x codes: a raw call refuses them");
+    u.raw = nullptr;
+    u.x_partial_bytes = h8::codes_partial_bytes(64, kHidden) - 4;
+    check(!h8::launch_up(f, u, nullptr), "x codes: slots too small for the CTAs' row amax refuse them");
     check(h8::codes_fit(1024, kHidden) && !h8::codes_fit(1025, kHidden), "x codes: codes_fit takes a wave of 1,024 rows");
     check(!h8::codes_fit(1024, kHidden, 64), "x codes: codes_fit refuses a grid the card cannot hold at once (64 x 16)");
     for (void *p : {static_cast<void *>(d_act), static_cast<void *>(d_normed), d_x, d_codes, static_cast<void *>(d_scales)}) {

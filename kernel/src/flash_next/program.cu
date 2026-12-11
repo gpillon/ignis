@@ -613,9 +613,10 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
   // sublayer, and nothing reads that workspace between a mix and the products that read x (the shared
   // expert's branch is joined before the next mix). The GDN's qkv and z, the attention's query and the
   // shared expert read them and quantize nothing; a mix that writes none leaves them to quantize x. The
-  // GDN layers' mixes write them (two passes saved a mix, qkv's and z's); the attention layers' and the
-  // MoE mixes only under IGNIS_PREFILL_PRODUCER_CODES=all: #960's timed session (RTX 5090, a 1,024-row
-  // wave) measured the up product's codes at 3.3-3.6 us against the 2.7-3.5 us of the one pass they save.
+  // mixes write them only under IGNIS_PREFILL_PRODUCER_CODES=gdn (the GDN layers' mixes, two passes saved
+  // a mix, qkv's and z's) or `all` (every mix): #960's timed session (RTX 5090) measured the up product's
+  // codes at +3.3-3.6 us a 1,024-row wave, and a chunk with them from the GDN mixes no faster than one
+  // with the gated norm's and the gate's codes alone.
   const bool x_codes_on = batch.fp8_activations && batch.producer_codes && fn.prompt_fp8 && fn.shared_fp8 &&
                           fn.shared_fp8_workspace && launch == 0;
   MixCodes x_codes;
@@ -650,7 +651,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     x_codes.written = false;  // a mix that is not asked for them writes none (fn_hc_mix_after sets it)
     if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream, launch,
                         batch.hc_eight_bit,
-                        x_codes_on && (!layer.attention || fn.every_mix_codes) ? &x_codes : nullptr) != 0) {
+                        x_codes_on && ((fn.gdn_mix_codes && !layer.attention) || fn.every_mix_codes) ? &x_codes
+                                                                                                      : nullptr) != 0) {
       return fail_pending(where + " attention mix", fn_last_error());
     }
     pending = PendingInject{};
@@ -1419,12 +1421,14 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->shared_int8 = fn->prompt_int8 && shared_on;
     // GitHub #960: the products read their producers' codes unless the measurement switch
     // IGNIS_PREFILL_PRODUCER_CODES, read at each such load, keeps the passes of before: `0`; unset or
-    // `1`, they read them, x's from the GDN layers' mixes; `all`, x's from every mix. The same bytes
-    // whatever it says.
+    // `1`, they read the gated norm's and the gate's; `gdn`, x's from the GDN layers' mixes too; `all`, x's
+    // from every mix too. The same bytes whatever it says.
     try {
-      const int codes = ignis::named_switch("IGNIS_PREFILL_PRODUCER_CODES", 1, {{"0", 0}, {"1", 1}, {"all", 2}});
+      const int codes =
+          ignis::named_switch("IGNIS_PREFILL_PRODUCER_CODES", 1, {{"0", 0}, {"1", 1}, {"gdn", 2}, {"all", 3}});
       fn->producer_codes = codes != 0;
-      fn->every_mix_codes = codes == 2;
+      fn->gdn_mix_codes = codes == 2;
+      fn->every_mix_codes = codes == 3;
     } catch (const std::invalid_argument &e) {
       *error = e.what();
       return nullptr;

@@ -2070,7 +2070,8 @@ struct HcUp {
 
 struct ProducerBuffers {
   int32_t rows;
-  Device act, normed, part, x, inj, x_codes, x_scales, o, z, split, n_codes, n_scales, qg, att, g_codes, g_scales, norm_w;
+  Device act, normed, part, x, inj, x_codes, x_scales, o, z, split, n_codes, n_scales, qg, att, g_codes, g_scales, norm_w,
+      partials;
   explicit ProducerBuffers(int32_t r)
       : rows(r), act(static_cast<std::size_t>(kWave) * kHcRank * 2), normed(static_cast<std::size_t>(kWave) * 4 * kQwen4Hidden * 2),
         part(static_cast<std::size_t>(kWave) * 16 * 4), x(static_cast<std::size_t>(r) * kQwen4Hidden * 2),
@@ -2079,7 +2080,8 @@ struct ProducerBuffers {
         z(static_cast<std::size_t>(r) * kValueWidth * 2), split(static_cast<std::size_t>(r) * kValueWidth * 2),
         n_codes(static_cast<std::size_t>(r) * kValueWidth), n_scales(static_cast<std::size_t>(r) * 4),
         qg(static_cast<std::size_t>(r) * 2 * kOutWidth * 2), att(static_cast<std::size_t>(r) * kOutWidth * 2),
-        g_codes(static_cast<std::size_t>(r) * kOutWidth), g_scales(static_cast<std::size_t>(r) * 4), norm_w(128 * 2) {
+        g_codes(static_cast<std::size_t>(r) * kOutWidth), g_scales(static_cast<std::size_t>(r) * 4), norm_w(128 * 2),
+        partials(static_cast<std::size_t>(1024) * 64 * 4) {
     upload(act, activations(kWave, kHcRank, 0x960AU));
     upload(normed, activations(kWave, 4 * kQwen4Hidden, 0x960BU));
     cuda_ok(cudaMemset(part.p, 0, static_cast<std::size_t>(kWave) * 16 * 4), "zero");
@@ -2111,6 +2113,8 @@ int32_t up_wave(ProducerBuffers &b, const void *w_codes, const HcUp &hc, int32_t
   if (codes != nullptr) {
     u.x_codes = codes->codes + static_cast<std::size_t>(first) * kQwen4Hidden;
     u.x_scales = codes->scales + first;
+    u.x_partials = static_cast<float *>(b.partials.p);
+    u.x_partial_bytes = static_cast<std::size_t>(1024) * 64 * 4;
   }
   return h8::launch_up(fn::PromptEightBit::Fp8, u, stream) ? 0 : -1;
 }
@@ -2150,8 +2154,9 @@ int graph_kernels(cudaGraph_t graph) {
 //   CHUNK  a chunk's producers and every product that reads their codes, a prompt's 40 layers in order
 //          (30 GDN layers: the mix's up, qkv, z, the gated norm, out; 10 attention layers: the mix's up,
 //          q, the gate, o; 40 MoE mixes' up and shared experts), each layer's weights its own: before (the
-//          passes), now (the producers' codes) and now with x's codes from the GDN layers' mixes alone
-//          (the attention layers' query and the shared experts quantizing x themselves), each graph's
+//          passes), now (the producers' codes), now with x's codes from the GDN layers' mixes alone
+//          (the attention layers' query and the shared experts quantizing x themselves), and now with
+//          the gated norm's and the gate's codes alone (every product of x quantizing it), each graph's
 //          launches.
 void producer_timing() {
   cudaEvent_t t0, t1;
@@ -2279,7 +2284,8 @@ void producer_timing() {
       fn::Batch batch;
       batch.lanes = 1;
       batch.tokens = rows;
-      // The chunk: before (arm 0), now (1), now with x's codes from the GDN layers' mixes alone (2).
+      // The chunk: before (arm 0), now (1), now with x's codes from the GDN layers' mixes alone (2), now
+      // with no x codes (3).
       const auto chunk = [&](int arm) {
         int32_t rc = 0;
         const bool now = arm != 0;
@@ -2309,10 +2315,10 @@ void producer_timing() {
         }
         return rc;
       };
-      int kernels[3] = {};
-      std::vector<double> ms[3];
+      int kernels[4] = {};
+      std::vector<double> ms[4];
       for (int r = 0; r < kReps; ++r) {
-        for (int now = 0; now < 3; ++now) {
+        for (int now = 0; now < 4; ++now) {
           cudaGraph_t graph = nullptr;
           cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
           const int32_t rc = chunk(now);
@@ -2335,11 +2341,12 @@ void producer_timing() {
           ms[now].push_back(elapsed / kLaunches);
         }
       }
-      const Spread before = spread_of(ms[0]), now = spread_of(ms[1]), gdn = spread_of(ms[2]);
+      const Spread before = spread_of(ms[0]), now = spread_of(ms[1]), gdn = spread_of(ms[2]), none = spread_of(ms[3]);
       std::printf("  CHUNK %5d rows, 40 layers: before %.3f [%.3f..%.3f] ms, %d launches; now %.3f [%.3f..%.3f] ms, %d "
-                  "launches; x codes from the GDN mixes alone %.3f [%.3f..%.3f] ms, %d launches\n",
+                  "launches; x codes from the GDN mixes alone %.3f [%.3f..%.3f] ms, %d launches; no x codes %.3f "
+                  "[%.3f..%.3f] ms, %d launches\n",
                   rows, before.median, before.low, before.high, kernels[0], now.median, now.low, now.high, kernels[1],
-                  gdn.median, gdn.low, gdn.high, kernels[2]);
+                  gdn.median, gdn.low, gdn.high, kernels[2], none.median, none.low, none.high, kernels[3]);
     }
   }
   cudaStreamDestroy(stream);
