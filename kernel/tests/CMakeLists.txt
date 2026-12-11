@@ -1245,6 +1245,10 @@ add_executable(ignis_kernel_flash_next_indexer_prompt_bench bench_flash_next_ind
 target_include_directories(ignis_kernel_flash_next_indexer_prompt_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_indexer_prompt_bench PRIVATE ignis_kernel ignis_vendor)
+# A prompt chunk graph's first launch with the n-gram gate's host node in it, uploaded or not, against
+# its second and one without the node (GitHub #951): a tool, NOT a CTest.
+add_executable(ignis_kernel_prefill_graph_launch_bench bench_prefill_graph_launch.cu)
+target_link_libraries(ignis_kernel_prefill_graph_launch_bench PRIVATE CUDA::cudart)
 # The GDN and the QSA attention layer at one model's geometry, timed, with a digest of their bits
 # (GitHub #799): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_layers_bench bench_flash_next_layers.cu)

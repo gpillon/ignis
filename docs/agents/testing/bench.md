@@ -877,7 +877,11 @@ records a baseline.
   graph and chunks launched kernel by kernel, the graphs that failed, and the
   host's time taking the graphs before their launches (capturing, updating an
   exec in place, instantiating one), during which the card has nothing of the
-  chunk in flight; the long prompts sent alone and the agent requests at
+  chunk in flight; from a server that readies the next chunk's exec while the
+  card runs the one before it (`ignis_prefill_graph_ahead_total`,
+  `part="ahead"`, `ignis_prefill_graph_exec_bytes`), the chunks launched so,
+  the host's time readying them and the most memory the kept execs took; the
+  long prompts sent alone and the agent requests at
   temperature 0, a build's starts together, then each cold prompt read alone
   under the profiler, which its stage table also gives under the idle rows.
   A build without the counters (before #951) shows none.

@@ -101,6 +101,11 @@ int32_t ignis_fn_attention_input_tap_record(int32_t layer, int64_t position, int
 int32_t ignis_fn_indexer_tap_record(int32_t attn_ordinal, int64_t position, int32_t rows, int32_t row_elems,
                                     const void *qk, const void *q_norm, const void *k_norm, const float *rope,
                                     cudaStream_t stream);
+
+/* GitHub #951: how many times any of the three taps was armed or disarmed, so
+ * a prompt chunk's graph readied ahead is launched only by a chunk whose
+ * forward the taps left as they were (prefill_graph.h's Key). */
+uint64_t ignis_fn_taps_generation(void);
 #endif
 
 #endif /* IGNIS_FN_RESIDUAL_TAP_H */

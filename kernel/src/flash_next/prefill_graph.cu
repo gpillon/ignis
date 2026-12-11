@@ -7,7 +7,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace ignis::flash_next {
 
@@ -40,6 +45,7 @@ void CUDART_CB LateRowsGate::wait(void *gate) {
 }
 
 PrefillGraphs::~PrefillGraphs() {
+  if (ahead_.graph != nullptr) cudaGraphDestroy(ahead_.graph);
   for (Slot &slot : slots_) {
     if (slot.exec != nullptr) cudaGraphExecDestroy(slot.exec);
   }
@@ -48,50 +54,170 @@ PrefillGraphs::~PrefillGraphs() {
 void PrefillGraphs::set_on(bool on) {
   on_ = on;
   if (on) off_reason_.clear();
+  drop_ahead();
 }
 
 void PrefillGraphs::fail(const std::string &why) {
   counted_.failed += 1;
   off_reason_ = why.empty() ? std::string("the chunk's graph failed") : why;
+  drop_ahead();
 }
 
-int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency,
-                           const std::function<int32_t(std::string *)> &forward,
-                           const std::function<void()> &before_fresh_launch, std::string *why) {
+void PrefillGraphs::drop_ahead() {
+  if (ahead_.ready) counted_.ahead_missed += 1;
+  if (ahead_.graph != nullptr) cudaGraphDestroy(ahead_.graph);
+  ahead_ = Ahead{};
+}
+
+bool PrefillGraphs::keeps(int32_t row_block, int32_t tokens, bool dense) const {
+  const auto blocks = [&](int32_t rows) { return (rows + row_block - 1) / row_block; };
+  for (const Slot &slot : slots_) {
+    if (slot.exec != nullptr && slot.dense == dense && blocks(slot.tokens) == blocks(tokens)) return true;
+  }
+  return false;
+}
+
+bool PrefillGraphs::capture(cudaStream_t stream, ignis_residency *residency,
+                            const std::function<int32_t(std::string *)> &forward, cudaGraph_t *graph, std::size_t *nodes,
+                            std::string *why) {
+  *graph = nullptr;
   // Rule (a): residency's fork joined before the capture begins.
   (void)ignis_residency_join(residency, stream);
-  const auto began = std::chrono::steady_clock::now();
   const cudaError_t begun = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
   if (begun != cudaSuccess) {
     (void)cudaGetLastError();
     *why = std::string("beginning the chunk's capture: ") + cudaGetErrorString(begun);
-    return -1;
+    return false;
   }
   std::string error;
   const int32_t forwarded = forward(&error);
   // Rule (b): a forward that stopped after a step with a lookahead left its fork open.
   if (forwarded != 0) (void)ignis_residency_join(residency, stream);
-  cudaGraph_t graph = nullptr;
-  const cudaError_t ended = cudaStreamEndCapture(stream, &graph);
-  counted_.capture_nanos += nanos_since(began);
+  const cudaError_t ended = cudaStreamEndCapture(stream, graph);
   const auto drop = [&](const std::string &reason) {
-    if (graph != nullptr) cudaGraphDestroy(graph);
+    if (*graph != nullptr) cudaGraphDestroy(*graph);
+    *graph = nullptr;
     (void)cudaGetLastError();
     // A fork left on the dead capture: one join outside it clears it (ignis_residency_join).
     (void)ignis_residency_join(residency, stream);
     (void)cudaGetLastError();
     *why = reason;
-    return -1;
+    return false;
   };
   if (forwarded != 0) return drop("the forward under capture: " + error);
-  if (ended != cudaSuccess || graph == nullptr) {
+  if (ended != cudaSuccess || *graph == nullptr) {
     return drop(std::string("ending the chunk's capture: ") + cudaGetErrorString(ended));
   }
-  std::size_t nodes = 0;
-  if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) return drop("reading the chunk's graph");
+  if (cudaGraphGetNodes(*graph, nullptr, nodes) != cudaSuccess) return drop("reading the chunk's graph");
+  return true;
+}
 
-  // The exec of the shape: the kept one of the same node count, updated in place; else the least
-  // recently used slot's, instantiated from the capture.
+bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes, std::string *why) {
+  if (slot.exec != nullptr) {
+    cudaGraphExecDestroy(slot.exec);
+    slot.exec = nullptr;
+  }
+  counted_.exec_bytes -= slot.bytes;
+  slot = Slot{};
+  std::size_t free_before = 0;
+  std::size_t free_after = 0;
+  std::size_t total = 0;
+  const bool measured = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
+  const cudaError_t made = cudaGraphInstantiate(&slot.exec, graph, 0);
+  if (made != cudaSuccess) {
+    slot = Slot{};
+    (void)cudaGetLastError();
+    *why = std::string("instantiating the chunk's graph: ") + cudaGetErrorString(made);
+    return false;
+  }
+  slot.nodes = nodes;
+  if (measured && cudaMemGetInfo(&free_after, &total) == cudaSuccess && free_after < free_before) {
+    slot.bytes = free_before - free_after;
+  }
+  counted_.instantiated += 1;
+  counted_.exec_bytes += slot.bytes;
+  counted_.peak_exec_bytes = std::max(counted_.peak_exec_bytes, counted_.exec_bytes);
+  return true;
+}
+
+cudaError_t PrefillGraphs::launch(Slot &slot, cudaStream_t stream, const std::function<void()> &before_fresh_launch) {
+  if (slot.launches == 0 && !slot.uploaded && before_fresh_launch) before_fresh_launch();
+  const cudaError_t launched = cudaGraphLaunch(slot.exec, stream);
+  if (launched == cudaSuccess) {
+    slot.launches += 1;
+    running_ = static_cast<int32_t>(&slot - slots_);
+  }
+  return launched;
+}
+
+void PrefillGraphs::remember(Slot &slot, const Key &key) {
+  slot.last_use = ++uses_;
+  slot.tokens = key.tokens;
+  slot.dense = key.dense;
+}
+
+int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, const Key &key, bool may_instantiate,
+                           const std::function<int32_t(std::string *)> &forward,
+                           const std::function<void()> &before_fresh_launch, bool *ahead, std::string *why) {
+  *ahead = false;
+  // The call before synchronized its stream: no exec runs.
+  running_ = -1;
+  const bool readied = ahead_.ready && ahead_.key == key;
+  if (ahead_.ready && !readied) drop_ahead();
+  cudaGraph_t graph = nullptr;
+  std::size_t nodes = 0;
+  if (readied) {
+    Slot &slot = slots_[ahead_.slot];
+    bool same = true;
+    if (checking_) {
+      // The hypothesis the readiness rests on, held where the tests run: the chunk's own capture is
+      // the one readied for it.
+      const auto began = std::chrono::steady_clock::now();
+      if (!capture(stream, residency, forward, &graph, &nodes, why)) {
+        drop_ahead();
+        return -1;
+      }
+      counted_.capture_nanos += nanos_since(began);
+      const std::string difference = graph_difference(graph, ahead_.graph);
+      same = difference.empty();
+      counted_.ahead_checked += 1;
+      if (!same) {
+        counted_.ahead_mismatched += 1;
+        std::fprintf(stderr, "ignis prefill graphs: the exec readied ahead differs from the chunk's capture: %s\n",
+                     difference.c_str());
+      }
+    }
+    if (same) {
+      if (graph != nullptr) cudaGraphDestroy(graph);
+      graph = nullptr;
+      // Residency's rule (c): its fork joined before a captured graph launches after eager steps.
+      (void)ignis_residency_join(residency, stream);
+      ahead_.ready = false;
+      drop_ahead();
+      slot.last_use = ++uses_;
+      // Set before the launch, whose before_fresh_launch may read it.
+      *ahead = true;
+      const cudaError_t launched = launch(slot, stream, before_fresh_launch);
+      if (launched != cudaSuccess) {
+        *ahead = false;
+        (void)cudaGetLastError();
+        *why = std::string("launching the chunk's exec readied ahead: ") + cudaGetErrorString(launched);
+        return -1;
+      }
+      counted_.ahead += 1;
+      counted_.graphed += 1;
+      return 0;
+    }
+    // Checked and found to differ: the chunk runs its own capture, the readied exec counted as
+    // mismatched, not missed.
+    ahead_.ready = false;
+    drop_ahead();
+  } else {
+    const auto began = std::chrono::steady_clock::now();
+    if (!capture(stream, residency, forward, &graph, &nodes, why)) return -1;
+    counted_.capture_nanos += nanos_since(began);
+  }
+  // The kept exec of the capture's node count, updated in place.
   Slot *slot = nullptr;
   for (Slot &s : slots_) {
     if (s.exec != nullptr && s.nodes == nodes) slot = &s;
@@ -103,50 +229,275 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency,
     updated = cudaGraphExecUpdate(slot->exec, graph, &info) == cudaSuccess;
     counted_.update_nanos += nanos_since(at);
     if (!updated) (void)cudaGetLastError();
-  } else {
-    slot = &slots_[0];
-    for (Slot &s : slots_) {
-      if (s.last_use < slot->last_use) slot = &s;
-    }
   }
-  if (!updated) {
-    if (slot->exec != nullptr) {
-      cudaGraphExecDestroy(slot->exec);
-      slot->exec = nullptr;
+  if (!updated && !may_instantiate) {
+    // GitHub #951: no exec of its shape: an instantiation here, with the card idle, costs more than
+    // the chunk's eager launches; the next chunk's exec is readied ahead instead.
+    cudaGraphDestroy(graph);
+    (void)ignis_residency_join(residency, stream);
+    (void)cudaGetLastError();
+    *why = "no kept exec of its shape";
+    return kNoExec;
+  }
+  if (updated) {
+    counted_.updated += 1;
+  } else {
+    // The least recently used slot's, instantiated from the capture (no exec runs at a call).
+    if (slot == nullptr) {
+      slot = &slots_[0];
+      for (Slot &s : slots_) {
+        if (s.last_use < slot->last_use) slot = &s;
+      }
     }
-    counted_.exec_bytes -= slot->bytes;
-    slot->bytes = 0;
-    slot->nodes = nodes;
     const auto at = std::chrono::steady_clock::now();
-    std::size_t free_before = 0;
-    std::size_t free_after = 0;
-    std::size_t total = 0;
-    const bool measured = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
-    const cudaError_t made = cudaGraphInstantiate(&slot->exec, graph, 0);
-    if (made != cudaSuccess) {
-      slot->exec = nullptr;
-      slot->nodes = 0;
-      return drop(std::string("instantiating the chunk's graph: ") + cudaGetErrorString(made));
+    if (!instantiate(*slot, graph, nodes, why)) {
+      cudaGraphDestroy(graph);
+      (void)ignis_residency_join(residency, stream);
+      (void)cudaGetLastError();
+      return -1;
     }
-    if (measured && cudaMemGetInfo(&free_after, &total) == cudaSuccess && free_after < free_before) {
-      slot->bytes = free_before - free_after;
+    // GitHub #951: uploaded before its launch, which then is a warm one and takes its rows after it:
+    // a fresh exec's first launch maps its memory (the CUDA Programming Guide, 4.2.5.4.1), 50-60 ms of
+    // the host's at about 7,100 nodes against 11-19 ms for the upload (bench_prefill_graph_launch.cu).
+    if (cudaGraphUpload(slot->exec, stream) == cudaSuccess) {
+      slot->uploaded = true;
+    } else {
+      (void)cudaGetLastError();
     }
     counted_.instantiate_nanos += nanos_since(at);
-    counted_.instantiated += 1;
-    counted_.exec_bytes += slot->bytes;
-    counted_.peak_exec_bytes = std::max(counted_.peak_exec_bytes, counted_.exec_bytes);
-    if (before_fresh_launch) before_fresh_launch();
-  } else {
-    counted_.updated += 1;
   }
-  slot->last_use = ++uses_;
-  const cudaError_t launched = cudaGraphLaunch(slot->exec, stream);
-  if (launched != cudaSuccess) return drop(std::string("launching the chunk's graph: ") + cudaGetErrorString(launched));
-  // GitHub #951: the capture destroyed once the card has the exec's launch, so its host time (about
-  // 2 ms of a 16,384-token chunk) is not the card's idle time.
+  remember(*slot, key);
+  const cudaError_t launched = launch(*slot, stream, before_fresh_launch);
+  // The capture destroyed once the card has the exec's launch, so its host time (about 2 ms of a
+  // 16,384-token chunk) is not the card's idle time.
   cudaGraphDestroy(graph);
+  if (launched != cudaSuccess) {
+    (void)cudaGetLastError();
+    (void)ignis_residency_join(residency, stream);
+    (void)cudaGetLastError();
+    *why = std::string("launching the chunk's graph: ") + cudaGetErrorString(launched);
+    return -1;
+  }
   counted_.graphed += 1;
   return 0;
+}
+
+void PrefillGraphs::ready_ahead(cudaStream_t stream, ignis_residency *residency, const Key &key,
+                                const std::function<int32_t(std::string *)> &forward) {
+  drop_ahead();
+  if (!on()) return;
+  const auto began = std::chrono::steady_clock::now();
+  cudaGraph_t graph = nullptr;
+  std::size_t nodes = 0;
+  std::string why;
+  if (!capture(stream, residency, forward, &graph, &nodes, &why)) {
+    counted_.ahead_nanos += nanos_since(began);
+    return;
+  }
+  // The kept exec of the capture's node count updated in place, the one this call launched first
+  // (so the other keeps another shape): an update takes effect at the exec's next launch and leaves
+  // one running as it was (the CUDA Programming Guide, 4.2.3: "Updates take effect the next time the
+  // graph is launched, so they do not impact previous graph launches, even if they are running at
+  // the time of the update"); else the least recently used of the others instantiated from it.
+  Slot *slot = nullptr;
+  for (Slot &s : slots_) {
+    if (s.exec != nullptr && s.nodes == nodes && (slot == nullptr || &s - slots_ == running_)) slot = &s;
+  }
+  bool ready = false;
+  if (slot != nullptr) {
+    cudaGraphExecUpdateResultInfo info{};
+    ready = cudaGraphExecUpdate(slot->exec, graph, &info) == cudaSuccess;
+    if (ready) {
+      counted_.updated += 1;
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
+  if (!ready) {
+    // An exec whose update was refused is instantiated in its place, unless it runs.
+    if (slot != nullptr && slot - slots_ == running_) slot = nullptr;
+    if (slot == nullptr) {
+      for (Slot &s : slots_) {
+        if (&s - slots_ == running_) continue;
+        if (slot == nullptr || s.last_use < slot->last_use) slot = &s;
+      }
+    }
+    // An upload makes its first launch a warm one: the work a fresh exec's first launch does (tens of
+    // ms of the host's with a host node in it) is done here, beside the card's work.
+    ready = slot != nullptr && instantiate(*slot, graph, nodes, &why) && cudaGraphUpload(slot->exec, stream) == cudaSuccess;
+    if (ready) {
+      slot->uploaded = true;
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
+  if (ready) {
+    remember(*slot, key);
+    ahead_.ready = true;
+    ahead_.key = key;
+    ahead_.slot = static_cast<int32_t>(slot - slots_);
+    if (checking_) {
+      ahead_.graph = graph;
+      graph = nullptr;
+    }
+  }
+  if (graph != nullptr) cudaGraphDestroy(graph);
+  counted_.ahead_nanos += nanos_since(began);
+}
+
+namespace {
+
+// A kernel node's argument bytes, each argument's, by its function's parameter layout; false when
+// the runtime cannot name it.
+bool kernel_arguments(const cudaKernelNodeParams &p, std::vector<std::pair<std::size_t, const void *>> *out) {
+  out->clear();
+  for (std::size_t i = 0;; ++i) {
+    std::size_t offset = 0;
+    std::size_t size = 0;
+    if (cudaFuncGetParamInfo(p.func, i, &offset, &size) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return true;
+    }
+    if (p.kernelParams == nullptr || p.kernelParams[i] == nullptr) return false;
+    out->emplace_back(size, p.kernelParams[i]);
+  }
+}
+
+std::string node_difference(cudaGraphNode_t a, cudaGraphNode_t b) {
+  cudaGraphNodeType ta{};
+  cudaGraphNodeType tb{};
+  if (cudaGraphNodeGetType(a, &ta) != cudaSuccess || cudaGraphNodeGetType(b, &tb) != cudaSuccess) {
+    return "a node's type unread";
+  }
+  if (ta != tb) return "node types " + std::to_string(ta) + " and " + std::to_string(tb);
+  switch (ta) {
+    case cudaGraphNodeTypeKernel: {
+      cudaKernelNodeParams pa{};
+      cudaKernelNodeParams pb{};
+      if (cudaGraphKernelNodeGetParams(a, &pa) != cudaSuccess || cudaGraphKernelNodeGetParams(b, &pb) != cudaSuccess) {
+        return "a kernel node's parameters unread";
+      }
+      if (pa.func != pb.func) return "kernel functions";
+      if (pa.gridDim.x != pb.gridDim.x || pa.gridDim.y != pb.gridDim.y || pa.gridDim.z != pb.gridDim.z) {
+        return "kernel grids";
+      }
+      if (pa.blockDim.x != pb.blockDim.x || pa.blockDim.y != pb.blockDim.y || pa.blockDim.z != pb.blockDim.z) {
+        return "kernel blocks";
+      }
+      if (pa.sharedMemBytes != pb.sharedMemBytes) return "kernel shared memory";
+      std::vector<std::pair<std::size_t, const void *>> xa;
+      std::vector<std::pair<std::size_t, const void *>> xb;
+      if (!kernel_arguments(pa, &xa) || !kernel_arguments(pb, &xb)) return "a kernel's arguments unread";
+      if (xa.size() != xb.size()) return "kernel argument counts";
+      for (std::size_t i = 0; i < xa.size(); ++i) {
+        if (xa[i].first != xb[i].first || std::memcmp(xa[i].second, xb[i].second, xa[i].first) != 0) {
+          return "kernel argument " + std::to_string(i);
+        }
+      }
+      return {};
+    }
+    case cudaGraphNodeTypeMemcpy: {
+      cudaMemcpy3DParms pa{};
+      cudaMemcpy3DParms pb{};
+      if (cudaGraphMemcpyNodeGetParams(a, &pa) != cudaSuccess || cudaGraphMemcpyNodeGetParams(b, &pb) != cudaSuccess) {
+        return "a copy node's parameters unread";
+      }
+      const bool same = pa.srcArray == pb.srcArray && pa.dstArray == pb.dstArray && pa.srcPtr.ptr == pb.srcPtr.ptr &&
+                        pa.dstPtr.ptr == pb.dstPtr.ptr && pa.srcPtr.pitch == pb.srcPtr.pitch &&
+                        pa.dstPtr.pitch == pb.dstPtr.pitch && pa.srcPtr.xsize == pb.srcPtr.xsize &&
+                        pa.dstPtr.xsize == pb.dstPtr.xsize && pa.srcPtr.ysize == pb.srcPtr.ysize &&
+                        pa.dstPtr.ysize == pb.dstPtr.ysize && pa.extent.width == pb.extent.width &&
+                        pa.extent.height == pb.extent.height && pa.extent.depth == pb.extent.depth &&
+                        pa.kind == pb.kind && pa.srcPos.x == pb.srcPos.x && pa.srcPos.y == pb.srcPos.y &&
+                        pa.srcPos.z == pb.srcPos.z && pa.dstPos.x == pb.dstPos.x && pa.dstPos.y == pb.dstPos.y &&
+                        pa.dstPos.z == pb.dstPos.z;
+      return same ? std::string{} : std::string("copy operands");
+    }
+    case cudaGraphNodeTypeMemset: {
+      cudaMemsetParams pa{};
+      cudaMemsetParams pb{};
+      if (cudaGraphMemsetNodeGetParams(a, &pa) != cudaSuccess || cudaGraphMemsetNodeGetParams(b, &pb) != cudaSuccess) {
+        return "a memset node's parameters unread";
+      }
+      const bool same = pa.dst == pb.dst && pa.pitch == pb.pitch && pa.value == pb.value &&
+                        pa.elementSize == pb.elementSize && pa.width == pb.width && pa.height == pb.height;
+      return same ? std::string{} : std::string("memset operands");
+    }
+    case cudaGraphNodeTypeHost: {
+      cudaHostNodeParams pa{};
+      cudaHostNodeParams pb{};
+      if (cudaGraphHostNodeGetParams(a, &pa) != cudaSuccess || cudaGraphHostNodeGetParams(b, &pb) != cudaSuccess) {
+        return "a host node's parameters unread";
+      }
+      return pa.fn == pb.fn && pa.userData == pb.userData ? std::string{} : std::string("host node functions");
+    }
+    case cudaGraphNodeTypeEventRecord:
+    case cudaGraphNodeTypeWaitEvent: {
+      cudaEvent_t ea = nullptr;
+      cudaEvent_t eb = nullptr;
+      const bool record = ta == cudaGraphNodeTypeEventRecord;
+      const cudaError_t ra = record ? cudaGraphEventRecordNodeGetEvent(a, &ea) : cudaGraphEventWaitNodeGetEvent(a, &ea);
+      const cudaError_t rb = record ? cudaGraphEventRecordNodeGetEvent(b, &eb) : cudaGraphEventWaitNodeGetEvent(b, &eb);
+      if (ra != cudaSuccess || rb != cudaSuccess) return "an event node's event unread";
+      return ea == eb ? std::string{} : std::string("event nodes' events");
+    }
+    case cudaGraphNodeTypeEmpty:
+      return {};
+    default:
+      // A child graph, a conditional node, a semaphore or an allocation: the prefill's forward makes
+      // none, and none is compared.
+      return "a node of type " + std::to_string(ta) + ", which is not compared";
+  }
+}
+
+}  // namespace
+
+std::string graph_difference(cudaGraph_t a, cudaGraph_t b) {
+  const auto nodes_of = [](cudaGraph_t g, std::vector<cudaGraphNode_t> *out) {
+    std::size_t n = 0;
+    if (cudaGraphGetNodes(g, nullptr, &n) != cudaSuccess) return false;
+    out->resize(n);
+    return cudaGraphGetNodes(g, out->data(), &n) == cudaSuccess;
+  };
+  std::vector<cudaGraphNode_t> na;
+  std::vector<cudaGraphNode_t> nb;
+  if (!nodes_of(a, &na) || !nodes_of(b, &nb)) {
+    (void)cudaGetLastError();
+    return "the graphs' nodes unread";
+  }
+  if (na.size() != nb.size()) return std::to_string(na.size()) + " nodes against " + std::to_string(nb.size());
+  for (std::size_t i = 0; i < na.size(); ++i) {
+    if (std::string why = node_difference(na[i], nb[i]); !why.empty()) {
+      (void)cudaGetLastError();
+      return "node " + std::to_string(i) + ": " + why;
+    }
+  }
+  // The edges, as pairs of node indices with their data, in one order.
+  using Edge = std::tuple<std::size_t, std::size_t, unsigned, unsigned, unsigned>;
+  const auto edges_of = [](cudaGraph_t g, const std::vector<cudaGraphNode_t> &nodes, std::vector<Edge> *out) {
+    std::size_t n = 0;
+    if (cudaGraphGetEdges(g, nullptr, nullptr, nullptr, &n) != cudaSuccess) return false;
+    std::vector<cudaGraphNode_t> from(n);
+    std::vector<cudaGraphNode_t> to(n);
+    std::vector<cudaGraphEdgeData> data(n);
+    if (n != 0 && cudaGraphGetEdges(g, from.data(), to.data(), data.data(), &n) != cudaSuccess) return false;
+    std::unordered_map<cudaGraphNode_t, std::size_t> index;
+    for (std::size_t i = 0; i < nodes.size(); ++i) index[nodes[i]] = i;
+    out->clear();
+    for (std::size_t e = 0; e < n; ++e) {
+      out->emplace_back(index.at(from[e]), index.at(to[e]), data[e].from_port, data[e].to_port, data[e].type);
+    }
+    std::sort(out->begin(), out->end());
+    return true;
+  };
+  std::vector<Edge> ea;
+  std::vector<Edge> eb;
+  if (!edges_of(a, na, &ea) || !edges_of(b, nb, &eb)) {
+    (void)cudaGetLastError();
+    return "the graphs' edges unread";
+  }
+  if (ea != eb) return std::to_string(ea.size()) + " edges against " + std::to_string(eb.size()) + ", or other ones";
+  return {};
 }
 
 void PrefillGraphs::stats(ignis_prefill_graph_stats *out) const {

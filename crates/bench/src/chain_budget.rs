@@ -481,6 +481,9 @@ pub struct Read {
 /// kernel, the graphs that failed, and the host's time taking the graphs
 /// before their launches, ms: capturing, updating an exec in place,
 /// instantiating one. The card has nothing of the chunk in flight then.
+/// GitHub #951 (a server since): the chunks launched from an exec readied
+/// ahead, the host's time readying them while the card ran the chunk before,
+/// and the most device memory the kept execs took.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptGraphs {
     pub graphed: u64,
@@ -489,6 +492,12 @@ pub struct PromptGraphs {
     pub capture_ms: f64,
     pub update_ms: f64,
     pub instantiate_ms: f64,
+    #[serde(default)]
+    pub ahead: u64,
+    #[serde(default)]
+    pub ahead_ms: f64,
+    #[serde(default)]
+    pub peak_exec_bytes: u64,
 }
 
 impl PromptGraphs {
@@ -506,16 +515,24 @@ impl PromptGraphs {
             capture_ms: self.capture_ms + other.capture_ms,
             update_ms: self.update_ms + other.update_ms,
             instantiate_ms: self.instantiate_ms + other.instantiate_ms,
+            ahead: self.ahead + other.ahead,
+            ahead_ms: self.ahead_ms + other.ahead_ms,
+            peak_exec_bytes: self.peak_exec_bytes.max(other.peak_exec_bytes),
         }
     }
 
     /// As a table's cell: `4 graphed, 1 eager; 23 ms (18 + 4 + 1)`, the
-    /// failures where there were any.
+    /// failures where there were any; from a server that readies execs
+    /// ahead, `4 graphed (3 readied ahead), 1 eager; 8 ms (6 + 2 + 0), 40 ms
+    /// ahead; execs at most 20 MiB`.
     pub fn say(&self) -> String {
         let failed = if self.failed > 0 { format!(", {} failed", self.failed) } else { String::new() };
+        let readied = self.ahead > 0 || self.ahead_ms > 0.0;
+        let graphed = if readied { format!("{} graphed ({} readied ahead)", self.graphed, self.ahead) } else { format!("{} graphed", self.graphed) };
+        let ahead = if readied { format!(", {:.0} ms ahead", self.ahead_ms) } else { String::new() };
+        let execs = if self.peak_exec_bytes > 0 { format!("; execs at most {:.0} MiB", self.peak_exec_bytes as f64 / (1u64 << 20) as f64) } else { String::new() };
         format!(
-            "{} graphed, {} eager{failed}; {:.0} ms ({:.0} + {:.0} + {:.0})",
-            self.graphed,
+            "{graphed}, {} eager{failed}; {:.0} ms ({:.0} + {:.0} + {:.0}){ahead}{execs}",
             self.eager,
             self.host_ms(),
             self.capture_ms,

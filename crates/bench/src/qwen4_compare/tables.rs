@@ -276,7 +276,8 @@ fn graphs_section(record: &Record) -> String {
     }
     let mut out = "\n## The prompt chunks: graphed or eager\n\nHow each server ran the prompt chunks it read, by its counters: as one captured \
 graph or launched kernel by kernel, and the host's time taking the graphs before their launches (capturing, updating an exec in place, \
-instantiating one), a build's starts together.\n\n| prompts read |"
+instantiating one), a build's starts together; on a server that readies a chunk's exec ahead, while the card runs the chunk before it, \
+how many chunks it launched so and the host's time readying them, and the most device memory the kept execs took.\n\n| prompts read |"
         .to_string();
     record.builds.iter().for_each(|b| out.push_str(&format!(" {} |", b.name)));
     out.push_str(&format!("\n|---|{}\n", "--:|".repeat(record.builds.len())));

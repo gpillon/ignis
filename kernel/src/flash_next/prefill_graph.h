@@ -12,10 +12,29 @@
 // step, the scratch's addresses) is the capture's, and a later ticket that changes the forward's
 // kernels needs nothing here. An exec is kept per shape, keyed by its node count: a chunk whose
 // forward launches as many nodes as a kept exec updates that exec in place (about 1 ms at 2,048
-// tokens) instead of instantiating one (about 10 ms); one whose update is refused (another
-// topology of the same count) is instantiated in its place. kSlots shapes are kept, the least
-// recently used replaced: a served prompt's chunks take two, its first chunk's dense attention and
-// every later chunk's sparse one.
+// tokens) instead of instantiating one (about 10 ms). kSlots execs are kept, the least recently
+// used replaced.
+//
+// GitHub #951: the capture, the update and the instantiation are the host's, and the card waits
+// for them when they come between two chunks (9 ms, 3 ms and 28 ms of a 16,384-token chunk). So a
+// chunk that more chunks of its prompt follow readies the next one's exec while the card runs its
+// own (ready_ahead): it captures the forward the next chunk would run -- the same sequence, its
+// next position, the same width -- updates the kept exec of its node count in place from it, the
+// running one too (an update takes effect at the next launch), or instantiates one in a slot that
+// is not running, and uploads a new exec, so its first launch is a warm one (a fresh exec's first
+// launch maps its memory, tens of ms of the host's). The next call launches that exec
+// without a capture of its own when its chunk is the one readied, by a Key of everything the
+// forward's capture reads on the host (the sequence's slot, the position, the width, the buffers'
+// carve, the scratch arena's state, the deferred rows, the test taps) and of the calls between:
+// any other program call (a round, another sequence's span) drops it. A chunk that finds none
+// captures at the call and launches a kept exec of its node count, updated in place; one whose
+// shape no kept exec has runs eagerly (an instantiation at the call costs the card more than the
+// eager chunk's own launches), not a failure: the next chunk's exec is readied after it. Only a
+// chunk of the load's widest width is instantiated at its call, as every graphed chunk was before:
+// a load whose spans each draw (no next span to ready) still graphs those. Checking
+// (a test's) captures the chunk at the call too and holds the exec readied ahead to it, node for
+// node (same_graph), so the hypothesis the readiness rests on -- the forward's capture is a pure
+// function of the Key -- is checked where the tests run.
 //
 // What the forward may launch: what a graph may hold. Kernels, device-to-device copies and
 // memsets, event records and waits on streams forked from the chunk's, copies from page-locked
@@ -82,9 +101,31 @@ class LateRowsGate {
 
 class PrefillGraphs {
  public:
-  // The shapes kept, each one exec (crates/core/src/vram.rs PREFILL_GRAPH_SLOTS, which plans
-  // their memory as a line of the VRAM plan).
+  // The shapes kept, one exec each (crates/core/src/vram.rs PREFILL_GRAPH_SLOTS, which plans their
+  // memory as a line of the VRAM plan): the running one, updated for the next chunk of its shape,
+  // and another (a prompt's first chunk's, or the next chunk's of a new shape).
   static constexpr int32_t kSlots = 2;
+
+  // GitHub #951: everything a chunk's capture reads on the host, so an exec captured from a Key is
+  // the chunk's whose Key it equals.
+  struct Key {
+    int32_t slot = -1;       // the sequence's slot
+    int32_t position = -1;   // the chunk's first position
+    int32_t tokens = 0;      // its width
+    bool dense = false;      // its attention dense (its context within the dense threshold)
+    bool late = false;       // its rows deferred, the gate in its graph
+    uint32_t carve = 0;      // the width the program's buffers are carved at
+    const void *pool = nullptr;
+    const void *scratch = nullptr;  // the scratch arena's base, its capacity and its use at the forward
+    std::size_t scratch_capacity = 0;
+    std::size_t scratch_used = 0;
+    uint64_t taps = 0;   // the test taps' generation (ignis_fn_taps_generation)
+    uint64_t calls = 0;  // the program call the chunk runs in
+    bool operator==(const Key &) const = default;
+  };
+
+  // run()'s outcomes besides 0 (launched) and -1 (the graph failed).
+  static constexpr int32_t kNoExec = 1;
 
   PrefillGraphs() = default;
   PrefillGraphs(const PrefillGraphs &) = delete;
@@ -92,24 +133,52 @@ class PrefillGraphs {
   ~PrefillGraphs();
 
   // Whether the next chunk of a graphed shape runs as a graph: on from the load, off once a graph
-  // failed (fail) or when a test turns it off. set_on(true) also forgets a failure.
+  // failed (fail) or when a test turns it off. set_on(true) also forgets a failure. Either drops
+  // an exec readied ahead.
   bool on() const { return on_ && off_reason_.empty(); }
   void set_on(bool on);
+  // A test's: the chunk an exec was readied for captures at the call as well, and the two graphs
+  // are held to each other node for node (ignis_prefill_graph_stats.ahead_checked).
+  void set_checking(bool checking) { checking_ = checking; }
 
-  // `forward` (the chunk's forward on `stream`: 0, or -1 and its error) captured and launched as a
-  // graph. 0 when the graph was launched. -1 with *why when it was not: nothing of the chunk was
-  // launched, residency's fork is joined and CUDA's last error is clear; the caller runs `forward`
-  // eagerly. GitHub #951: `before_fresh_launch`, when set, runs before the first launch of an exec
-  // just instantiated, which takes tens of ms (its upload) while the card starts on it.
-  int32_t run(cudaStream_t stream, ignis_residency *residency, const std::function<int32_t(std::string *)> &forward,
-              const std::function<void()> &before_fresh_launch, std::string *why);
+  // Whether a kept exec was captured from a chunk of `tokens`' rows in blocks of `row_block` (the
+  // forward's launches follow the rows by such blocks) and of `dense` attention: a chunk of
+  // another shape finds none at its capture, and runs eagerly without one.
+  bool keeps(int32_t row_block, int32_t tokens, bool dense) const;
+
+  // The chunk `key` names, its forward `forward` (0, or -1 and its error) on `stream`, as a graph.
+  // 0: launched -- the exec readied ahead for `key` (*ahead true; its rows' gate is in it when
+  // key.late), a kept exec of its capture's node count updated in place, or, `may_instantiate`
+  // (a chunk of the load's widest width, as before #951), one instantiated from it. kNoExec: no
+  // kept exec has its capture's shape; -1 with *why: its graph failed. Either way nothing of the
+  // chunk was launched, residency's fork is joined and CUDA's last error is clear; the caller runs
+  // `forward` eagerly, after a failure turning the graphs off (fail). `before_fresh_launch`, when
+  // set, runs before the first launch of an exec that was not uploaded, which takes tens of ms
+  // while the card starts on it.
+  int32_t run(cudaStream_t stream, ignis_residency *residency, const Key &key, bool may_instantiate,
+              const std::function<int32_t(std::string *)> &forward, const std::function<void()> &before_fresh_launch,
+              bool *ahead, std::string *why);
+
+  // GitHub #951: while the card runs the chunk just launched, the exec of the chunk `key` names --
+  // its forward `forward`, captured now -- readied for the next call: the kept exec of its node
+  // count updated from the capture (the running one's next launch takes it), or one instantiated
+  // in a slot that is not running and uploaded. Nothing runs on the card but the upload, ordered
+  // after the stream's work; a capture or an exec that fails leaves nothing readied and the graphs
+  // on. Host time counted apart (ahead_nanos).
+  void ready_ahead(cudaStream_t stream, ignis_residency *residency, const Key &key,
+                   const std::function<int32_t(std::string *)> &forward);
+  // Forgets the exec readied ahead (counted missed when one was).
+  void drop_ahead();
 
   // A chunk whose graph failed ran eagerly and did not fail: the load's graphs are off from now on.
   void fail(const std::string &why);
 
   // GitHub #951: a chunk's forward ran eagerly -- not of a graphed shape, its graph failed, or the
   // graphs are off -- counted beside the graphed ones (ignis_prefill_graph_stats.eager).
-  void ran_eagerly() { counted_.eager += 1; }
+  void ran_eagerly() {
+    counted_.eager += 1;
+    running_ = -1;
+  }
 
   // What the graphs did since the load (ignis_prefill_graph_stats).
   void stats(ignis_prefill_graph_stats *out) const;
@@ -118,14 +187,42 @@ class PrefillGraphs {
   struct Slot {
     std::size_t nodes = 0;
     cudaGraphExec_t exec = nullptr;
-    uint64_t bytes = 0;     // device memory its instantiation took
-    uint64_t last_use = 0;  // the chunk that last launched it
+    uint64_t bytes = 0;      // device memory its instantiation took
+    uint64_t last_use = 0;   // the chunk that last launched or readied it
+    int32_t tokens = 0;      // the width and the attention of the chunk it was captured from
+    bool dense = false;
+    uint64_t launches = 0;   // launched since its instantiation
+    bool uploaded = false;   // uploaded after its instantiation (its first launch a warm one)
   };
+  // The capture of `forward` on `stream` into *graph, its node count in *nodes; false with *why.
+  bool capture(cudaStream_t stream, ignis_residency *residency, const std::function<int32_t(std::string *)> &forward,
+               cudaGraph_t *graph, std::size_t *nodes, std::string *why);
+  // `slot`'s exec instantiated from `graph`; false with *why.
+  bool instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes, std::string *why);
+  // `slot` launched on `stream`.
+  cudaError_t launch(Slot &slot, cudaStream_t stream, const std::function<void()> &before_fresh_launch);
+  void remember(Slot &slot, const Key &key);
+
   Slot slots_[kSlots];
   bool on_ = true;
+  bool checking_ = false;
   std::string off_reason_;
   uint64_t uses_ = 0;
+  // The slot this call launched, which a readying updates but never replaces; -1 between calls.
+  int32_t running_ = -1;
+  struct Ahead {
+    bool ready = false;
+    Key key;
+    int32_t slot = -1;
+    cudaGraph_t graph = nullptr;  // its capture, kept while checking
+  } ahead_;
   ignis_prefill_graph_stats counted_{};
 };
+
+// GitHub #951: whether two captures hold the same nodes, in the same order, of the same types and
+// parameters (a kernel's function, grid, block, shared memory and argument bytes; a copy's or a
+// memset's operands; a host node's function and data; an event's handle), and the same edges. An
+// empty string, or the first difference.
+std::string graph_difference(cudaGraph_t a, cudaGraph_t b);
 
 }  // namespace ignis::flash_next

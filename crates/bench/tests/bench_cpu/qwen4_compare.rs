@@ -949,8 +949,9 @@ fn the_long_prompts_are_windows_of_the_text_bank_and_each_read_says_its_expert_b
 /// server without the counters prints neither.
 #[test]
 fn each_read_says_how_its_prompt_chunks_ran_and_the_graphs_host_time() {
-    // Each reading of the counters finds three more chunks graphed and one eager, 10 ms more
-    // capturing and 2 ms more updating; the instantiations were the load's.
+    // Each reading of the counters finds three more chunks graphed, two of them from execs readied
+    // ahead, and one eager, 10 ms more capturing, 2 ms more updating and 30 ms more readying; the
+    // instantiations were the load's, the execs at most 20 MiB.
     let readings = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counted = Arc::clone(&readings);
     let metrics = get(move || {
@@ -961,22 +962,28 @@ fn each_read_says_how_its_prompt_chunks_ran_and_the_graphs_host_time() {
                 "ignis_prefill_chunks_total{{way=\"graphed\"}} {}\nignis_prefill_chunks_total{{way=\"eager\"}} {n}\n\
                  ignis_prefill_graph_failures_total 0\nignis_prefill_graph_execs_total{{how=\"instantiated\"}} 2\n\
                  ignis_prefill_graph_execs_total{{how=\"updated\"}} {n}\nignis_prefill_graph_host_seconds_total{{part=\"capture\"}} {}\n\
-                 ignis_prefill_graph_host_seconds_total{{part=\"update\"}} {}\nignis_prefill_graph_host_seconds_total{{part=\"instantiate\"}} 0.02\n",
+                 ignis_prefill_graph_host_seconds_total{{part=\"update\"}} {}\nignis_prefill_graph_host_seconds_total{{part=\"instantiate\"}} 0.02\n\
+                 ignis_prefill_graph_ahead_total{{outcome=\"launched\"}} {}\nignis_prefill_graph_host_seconds_total{{part=\"ahead\"}} {}\n\
+                 ignis_prefill_graph_exec_bytes{{at=\"peak\"}} 20971520\n",
                 3 * n,
                 n as f64 * 0.010,
-                n as f64 * 0.002
+                n as f64 * 0.002,
+                2 * n,
+                n as f64 * 0.030
             );
             drafted().await + &expert + &graphs
         }
     });
     let opts = Options { read_tokens: vec![300], read_gap: Duration::from_millis(5), ..options("graphs") };
     let ran = run_on(&opts, metrics, |_| {}, |fake| fake.bursts = vec![burst(100.0)]);
-    let one = "3 graphed, 1 eager; 12 ms (10 + 2 + 0)";
+    let one = "3 graphed (2 readied ahead), 1 eager; 12 ms (10 + 2 + 0), 30 ms ahead; execs at most 20 MiB";
     let rows = [
         "\n## The prompt chunks: graphed or eager\n".to_string(),
         "| prompts read | before | after |\n".to_string(),
         // Each build's two starts, one 200-token prompt alone in each.
-        "| 200-token prompts alone | 6 graphed, 2 eager; 24 ms (20 + 4 + 0) | 6 graphed, 2 eager; 24 ms (20 + 4 + 0) |\n".to_string(),
+        "| 200-token prompts alone | 6 graphed (4 readied ahead), 2 eager; 24 ms (20 + 4 + 0), 60 ms ahead; execs at most 20 MiB \
+         | 6 graphed (4 readied ahead), 2 eager; 24 ms (20 + 4 + 0), 60 ms ahead; execs at most 20 MiB |\n"
+            .to_string(),
         format!("| the cold 300-token prompt read alone under the profiler | {one} | {one} |\n"),
         format!("| its prompt chunks, and the graphs' host time: capture + update + instantiation |  | {one} | - | {one} | - |\n"),
     ];
