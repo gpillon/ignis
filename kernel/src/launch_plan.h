@@ -6,8 +6,8 @@
 // score's grid (flash_next/indexer.cu), the dense products' 16-bit route (fp8_linear.cu's portable
 // form, fp8_linear_tiled.cu's tiles), their FP8 route's tile (image/fp8_gemm.cu), the trellis experts'
 // 8-bit prompt route (moe_prefill_w8a8.cu) and the QSA sparse attend's prompt forms
-// (flash_next/qsa_sparse.cu), and the hyper-connection mixes' 8-bit prompt products (#958:
-// flash_next/hc_prompt8_int8.cu). A plan reads the card from its record alone, never a constant tuned on
+// (flash_next/qsa_sparse.cu), and the hyper-connection mixes' 8-bit prompt products and prompt norm
+// (#958: flash_next/hc_prompt8_int8.cu, flash_next/hc.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
 // #955 moved each plan here as it was: on every card each gives the grid its kernel launched before, but
 // the QSA indexer's wave and its score's grid, which #950 changed.
@@ -419,6 +419,38 @@ inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden
   const int32_t row_tiles = (rows + kHc8UpRows - 1) / kHc8UpRows;
   const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
   return slots < 1 ? 1 : slots < columns ? slots : columns;
+}
+
+// ---- the hyper-connection mixes' prompt norm (flash_next/hc.cu's hc_row_norm_loop) ----------------
+
+// The loop's CTA: this many groups of 256 threads, each reducing one row at a time; its shared memory
+// holds block_inject and a copy of each group's row (98,304 bytes at Qwen4-35B-A3B's hidden), so one
+// CTA an SM on a card of 100 KB an SM (GitHub #958).
+inline constexpr int32_t kHcRowLoopGroups = 2;
+
+struct HcRowLoopPlan {
+  uint32_t ctas = 0;  // 0: the loop does not run (the kernel does not fit the card): hc_row_norm's CTA a row
+  int32_t ahead = 0;  // how a group's next row comes in (hc.cu's LoopAhead): 0 at its top, 1 into registers
+                      // before this row's reductions, 2 its residual into the row copy by cp.async
+};
+
+// The loop's plan for a wave of `rows` rows, with an inject (or a combine) `pending` or not: as many CTAs as
+// the card holds at once (`ctas_per_sm`, the kernel's occupancy the runtime reports, 0 where its shared
+// memory does not fit), no more than the rows' groups. A row's residual copied ahead (2) with nothing
+// pending, its loads at its top (0) with something pending. One row ahead a group is 16 KiB of residual in
+// flight, past the ~10 KB an SM's share of DRAM bandwidth times its latency asks on the RTX 5090 (10.5 GB/s
+// an SM) and a 36-SM card at 448 GB/s (12.4 GB/s an SM) alike; with something pending the row's other operands
+// must come ahead into registers, which the reductions' latency is hidden with: #958's timed session (RTX
+// 5090), against the loads at the top, had the copy 1-9% faster on a plain mix and 1-5% slower after an
+// inject or a combine, the registers ahead (1) slower on every 8-bit form.
+inline HcRowLoopPlan hc_row_loop_plan(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows, bool pending) {
+  HcRowLoopPlan p;
+  if (ctas_per_sm <= 0 || rows <= 0) return p;
+  const int64_t room = static_cast<int64_t>(d.sms > 1 ? d.sms : 1) * ctas_per_sm;
+  const int64_t need = (static_cast<int64_t>(rows) + kHcRowLoopGroups - 1) / kHcRowLoopGroups;
+  p.ctas = static_cast<uint32_t>(need < room ? need : room);
+  p.ahead = pending ? 0 : 2;
+  return p;
 }
 
 }  // namespace ignis::launch_plan
