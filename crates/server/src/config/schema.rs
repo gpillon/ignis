@@ -436,20 +436,30 @@ config_group! {
         /// plan holds with nothing else adapted and, at more than one lane,
         /// `vram.adapt_spare_tokens` left beside the context, for the 27B on
         /// an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the
-        /// widest of 16384, 8192, 4096 and 2048 above `prefill_chunk` within
-        /// `prefill_chunk_solo_wait` whose plan leaves part of the experts in
-        /// host memory and lends the expert cache the scratch the width adds,
-        /// which the cache holds beside every class's widest decode step;
-        /// otherwise `prefill_chunk`. A width below
-        /// `prefill_chunk` is `prefill_chunk`, and refused when both are named.
+        /// widest of 16384, 12288, 8192, 4096 and 2048 above `prefill_chunk`
+        /// whose plan leaves part of the experts in host memory and lends the
+        /// expert cache the scratch the width adds, which the cache holds
+        /// beside every class's widest decode step, each of its reads then
+        /// adapting below it within `prefill_solo_wait_ms`; otherwise
+        /// `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`,
+        /// and refused when both are named. On Qwen4-35B-A3B a read's first
+        /// span is `prefill_chunk` and a wider one starts on the 2048-token
+        /// grid, named or `auto`.
         prefill_chunk_solo: SoloTokens = super::SoloWidth::Auto, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
-        /// The most a request that arrives while Qwen4-35B-A3B reads a prompt
-        /// at its solo width waits for that chunk to end, in percent of a
-        /// prefill chunk's wait, a chunk's wait counted as its tokens': `auto`
-        /// keeps no solo width wider than this percent of `prefill_chunk`.
-        /// 200 keeps 4096 on a 2048-token chunk, 800 (`rtx-16gb`'s) 16384;
-        /// 100 keeps `prefill_chunk`.
+        /// The longest, in milliseconds, a request that arrives while
+        /// Qwen4-35B-A3B reads a prompt under the `auto` solo width waits for
+        /// the span in progress: the read times its spans, the first at
+        /// `prefill_chunk`, and each later one takes the widest width up to
+        /// the solo width whose time they predict within this bound, so the
+        /// width narrows as the context grows.
+        prefill_solo_wait_ms: Millis = super::DEFAULT_SOLO_WAIT_MS, between(1, 60_000), QWEN4_ONLY,
+            [Visible, Patchable, ReloadRequired];
+        /// Under the `auto` solo width on Qwen4-35B-A3B, the widest span a
+        /// read takes before it has timed one wider than `prefill_chunk`, in
+        /// percent of `prefill_chunk`, while its latest span's time is within
+        /// `prefill_solo_wait_ms`: a span's wait counted as its tokens'. 200
+        /// allows 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
         prefill_chunk_solo_wait: Percent = super::DEFAULT_SOLO_WAIT_PERCENT, at_least(100), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt
@@ -1785,6 +1795,22 @@ mod tests {
         assert_eq!(wait.homes(), [ModelFamily::Qwen4_35bA3b]);
         assert_eq!(wait.flag(), "--model-prefill-chunk-solo-wait");
         assert_eq!(wait.env(), "IGNIS_MODEL_PREFILL_CHUNK_SOLO_WAIT");
+    }
+
+    /// GitHub #946 (decision D of spec #954): the wait bound the adaptive
+    /// solo width holds a span to is Qwen4-35B-A3B's own, in milliseconds,
+    /// 1 s by default, reloaded as the width it bounds is.
+    #[test]
+    fn the_solo_read_s_wait_bound_is_qwen4s_milliseconds() {
+        let chunk = field("model", "prefill_chunk").unwrap();
+        let wait = field("model", "prefill_solo_wait_ms").unwrap();
+        assert_eq!(wait.validator, between(1, 60_000));
+        assert_eq!(wait.applies, QWEN4_ONLY);
+        assert_eq!((wait.visible, wait.patchable, wait.reload_required), (chunk.visible, chunk.patchable, chunk.reload_required));
+        assert_eq!(wait.homes(), [ModelFamily::Qwen4_35bA3b]);
+        assert_eq!(wait.flag(), "--model-prefill-solo-wait-ms");
+        assert_eq!(wait.env(), "IGNIS_MODEL_PREFILL_SOLO_WAIT_MS");
+        assert_eq!(super::super::DEFAULT_SOLO_WAIT_MS, 1000);
     }
 
     /// The `OneOf` lists are literal (a `const` cannot call `as_str`); each

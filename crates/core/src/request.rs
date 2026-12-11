@@ -312,6 +312,11 @@ pub struct Request {
     /// starts (GitHub #770): the wait runs from here to that call, and is
     /// taken once.
     pub submitted_at: Option<std::time::Instant>,
+    /// The prefill calls of this request's read it ran alone, timed (GitHub
+    /// #946): what its solo spans' widths are chosen from
+    /// ([`crate::solo_read::SoloRead::span_width`]). A re-prefill starts a
+    /// new read with none.
+    pub span_times: crate::solo_read::SpanTimes,
 }
 
 /// A request's progress through its grammar before its first token (GitHub
@@ -381,6 +386,7 @@ impl Request {
             prefill_first_error: None,
             queue: PrefillQueue::default(),
             submitted_at: None,
+            span_times: crate::solo_read::SpanTimes::default(),
         }
     }
 
@@ -901,6 +907,8 @@ impl Request {
         self.prefill_progress = 0;
         self.prefill_failures = 0;
         self.prefill_first_error = None;
+        // GitHub #946: a new read, timed afresh.
+        self.span_times = crate::solo_read::SpanTimes::default();
         // GitHub #286: and so do its thinking budget and its forced literal
         // — the re-prefill draws its first token again, and a block it
         // closed before is open again. A budget left at its old close
