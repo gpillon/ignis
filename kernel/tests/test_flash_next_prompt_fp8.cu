@@ -33,7 +33,8 @@
 //               the product on every tile named (ignis_image_gemm_w8a8_sized) write the bytes of the
 //               route before (ignis_image_quantize_tokens, then ignis_image_gemm_w8a8 on the default
 //               tile), BF16 and fp32 out, an all-zero row and one below the smallest amax among them.
-//               The long product's tile rule (ignis_image_gemm_pick_tile_long) on 170 and 36 SMs.
+//               (The long product's tile rule is held on a 36-SM card and the RTX 5090 by
+//               test_launch_plan.cpp.)
 //               IGNIS_DENSE_FP8_TIMING=1, alone: the timed session (dense_timing; `chunk`, its CHUNK rows
 //               alone); IGNIS_DENSE_FP8_PROFILE=1, alone: each of their kernels once at 2,048 and 4,096
 //               rows, for a profiler. With IGNIS_SHARED_FP8_TIMING or _PROFILE beside it, the shared
@@ -1196,40 +1197,6 @@ void dense_bits_case(const DenseShape &shape, int32_t tokens, ninfer::DeviceAren
               tile_name(ignis_image_gemm_pick_tile_long(sms, t, static_cast<uint32_t>(rows))), sms, differing == 0 ? "yes" : "NO");
 }
 
-// GitHub #957: the long plain product's tile rule (ignis_image_gemm_pick_tile_long), worked by hand from its
-// words: the default 128 x 256 tile where its grid gives the SMs at least 0.6 CTA each (no taller than
-// twice the tokens), there 128 x 128 on 128-byte stages where that grid's last round fills the SMs at least
-// 1.1 times as well (a round's fill: its tiles over rounds x SMs), else ignis_image_gemm_pick_tile's.
-void dense_pick_case() {
-  const struct {
-    uint32_t sms, tokens, rows, tile;
-  } cases[] = {
-      {170, 2048, 8192, IGNIS_IMAGE_TILE_128X128_K128},  // 512 tiles: 4 rounds, 0.753; 1024: 7, 0.860 (1.14)
-      {170, 2048, 4096, IGNIS_IMAGE_TILE_128X256},       // 256: 2, 0.753; 512: 4, 0.753
-      {170, 2048, 2048, IGNIS_IMAGE_TILE_128X256},       // 128 >= 102: 1, 0.753; 256: 2, 0.753
-      {170, 4096, 8192, IGNIS_IMAGE_TILE_128X256},       // 1024: 7, 0.860; 2048: 13, 0.927 (1.08)
-      {170, 4096, 4096, IGNIS_IMAGE_TILE_128X128_K128},  // 512: 0.753; 1024: 0.860
-      {170, 4096, 2048, IGNIS_IMAGE_TILE_128X256},       // 256: 0.753; 512: 0.753
-      {170, 8192, 2048, IGNIS_IMAGE_TILE_128X128_K128},  // 512: 0.753; 1024: 0.860
-      {170, 8192, 4096, IGNIS_IMAGE_TILE_128X256},       // 1024: 0.860; 2048: 0.927
-      {170, 16384, 2048, IGNIS_IMAGE_TILE_128X256},      // 1024: 0.860; 2048: 0.927
-      {170, 512, 4096, IGNIS_IMAGE_TILE_128X112_K128},   // 64 < 102: the shorter rule's
-      {170, 512, 2048, IGNIS_IMAGE_TILE_64X64},          // 32 < 102: the shorter rule's
-      {170, 32, 8192, IGNIS_IMAGE_TILE_64X64},           // 128 taller than 64 tokens: the shorter rule's
-      {36, 2048, 8192, IGNIS_IMAGE_TILE_128X256},        // 512: 15 rounds, 0.948; 1024: 29, 0.981 (1.03)
-      {36, 2048, 4096, IGNIS_IMAGE_TILE_128X256},        // 256: 8, 0.889; 512: 15, 0.948 (1.07)
-      {36, 2048, 2048, IGNIS_IMAGE_TILE_128X256},        // 128: 4, 0.889; 256: 8, 0.889
-      {36, 4096, 4096, IGNIS_IMAGE_TILE_128X256},        // 512: 0.948; 1024: 0.981
-      {36, 4096, 2048, IGNIS_IMAGE_TILE_128X256},        // 256: 0.889; 512: 0.948
-      {36, 512, 2048, IGNIS_IMAGE_TILE_128X256},         // 32 >= 21.6: 1, 0.889; 64: 2, 0.889
-  };
-  for (const auto &c : cases) {
-    const uint32_t got = ignis_image_gemm_pick_tile_long(c.sms, c.tokens, c.rows);
-    check(got == c.tile, "the long product's tile rule on " + std::to_string(c.sms) + " SMs at " + std::to_string(c.tokens) +
-                             " x " + std::to_string(c.rows) + ": " + tile_name(c.tile) + ", got " + tile_name(got));
-  }
-}
-
 // GitHub #957: a six-bit matrix whose codes the load staged once (Linear::staged) writes the bytes of
 // the same matrix staged per call, flagged (FP8 activations) and not, at a chunk's 700 rows; its
 // per-call stage is not written (it keeps its poison).
@@ -1598,7 +1565,6 @@ int main() {
   // GitHub #957: the five dense products on the tile the device picks, and on every tile, at the
   // widths a prompt's calls take (the chunks of 2,048 and 4,096, the solo 8,192, and cuts between).
   std::printf("The dense products on every tile (GitHub #957)\n");
-  dense_pick_case();
   {
     ninfer::DeviceArena wide(fn::fp8_activation_bytes(8192, 4096) + 4096);
     for (const DenseShape &shape : kDenseShapes) {
