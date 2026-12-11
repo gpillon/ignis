@@ -103,8 +103,7 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 #define IGNIS_IMAGE_TILE_COUNT 8u
 #define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
 /* GitHub #957, round 2: the tile IGNIS_IMAGE_TILE_PICK gives the device among those a grid of one CTA a
- * tile launches (never a persistent one): the five products' route's, unless the measurement switch
- * IGNIS_FP8_W8A8_PERSISTENT=1 asks for the persistent form. */
+ * tile launches (never a persistent one): the measurement switch IGNIS_FP8_W8A8_PERSISTENT=0's. */
 #define IGNIS_IMAGE_TILE_PICK_GRID 0xFFFFFFFEu
 
 /* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest
@@ -138,9 +137,9 @@ int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t 
  * alignment rules) on tile `tile` as ignis_image_gemm_w8a8_tiled takes it, `dependent` as there: the
  * same bytes as ignis_image_gemm_w8a8 on every tile. Qwen4-35B-A3B's five dense prompt products.
  * GitHub #957, round 2: IGNIS_IMAGE_TILE_PICK gives a product of at least IGNIS_IMAGE_GEMM_LONG_INPUTS
- * inputs, where ignis_image_gemm_pick_tile_long's own rule takes it, the persistent form's balanced walk
- * on a card whose shared memory holds its ring; IGNIS_IMAGE_TILE_PICK_GRID ignis_image_gemm_pick_tile_long's
- * tile there. */
+ * inputs, where ignis_image_gemm_pick_tile_long's own rule takes it, the persistent form on a card whose
+ * shared memory holds its ring: balanced where each CTA's share is at least 16 slabs, else in stride;
+ * IGNIS_IMAGE_TILE_PICK_GRID ignis_image_gemm_pick_tile_long's tile there. */
 int32_t ignis_image_gemm_w8a8_sized(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
                                     const float *scales, uint32_t tokens, void *y, uint32_t y_f32, uint32_t tile,
                                     uint32_t dependent, void *stream);

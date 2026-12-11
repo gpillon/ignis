@@ -36,7 +36,7 @@
 //               (The long product's tile rule is held on a 36-SM card and the RTX 5090 by
 //               test_launch_plan.cpp.) GitHub #957, round 2: the persistent form among the tiles named,
 //               in stride and balanced, and the route under the measurement switch
-//               IGNIS_FP8_W8A8_PERSISTENT=1 (the persistent form) too; another value fails the call, naming it.
+//               IGNIS_FP8_W8A8_PERSISTENT=0 (the grid's tiles) too; another value fails the call, naming it.
 //               IGNIS_DENSE_FP8_TIMING=1, alone: the timed session (dense_timing; `chunk`, its CHUNK rows
 //               alone; round 2's `power`, long arms for the clock and power each runs at, dense_power);
 //               IGNIS_DENSE_FP8_PROFILE=1, alone: each of their kernels once at 2,048 and 4,096
@@ -1227,16 +1227,16 @@ void dense_bits_case(const DenseShape &shape, int32_t tokens, ninfer::DeviceAren
     const bool same_route = bytes_of(got, bytes) == oracle;
     check(same_route, label + out + ": the route writes the oracle's bytes");
     differing += same_route ? 0 : 1;
-    // GitHub #957, round 2: the route under IGNIS_FP8_W8A8_PERSISTENT=1 (the persistent form where the
-    // device picks it) writes them too; another value fails the call, naming the variable.
-    set_environment("IGNIS_FP8_W8A8_PERSISTENT", "1");
+    // GitHub #957, round 2: the route under IGNIS_FP8_W8A8_PERSISTENT=0 (the grid's tiles) writes them
+    // too; another value fails the call, naming the variable.
+    set_environment("IGNIS_FP8_W8A8_PERSISTENT", "0");
     cuda_ok(cudaMemset(got.p, 0xFF, bytes), "poison");
     check(fn::fn_linear(linear, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true) == 0,
-          label + out + ": the route under the switch's 1 runs: " + fn::fn_last_error());
+          label + out + ": the route under the switch's 0 runs: " + fn::fn_last_error());
     cuda_ok(cudaDeviceSynchronize(), "sync");
-    const bool same_persistent = bytes_of(got, bytes) == oracle;
-    check(same_persistent, label + out + ": the route under the switch's 1 writes the oracle's bytes");
-    differing += same_persistent ? 0 : 1;
+    const bool same_grid = bytes_of(got, bytes) == oracle;
+    check(same_grid, label + out + ": the route under the switch's 0 writes the oracle's bytes");
+    differing += same_grid ? 0 : 1;
     set_environment("IGNIS_FP8_W8A8_PERSISTENT", "2");
     const int32_t refused = fn::fn_linear(linear, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true);
     check(refused != 0 && std::string(fn::fn_last_error()).find("IGNIS_FP8_W8A8_PERSISTENT") != std::string::npos,
@@ -1254,8 +1254,8 @@ void dense_bits_case(const DenseShape &shape, int32_t tokens, ninfer::DeviceAren
     }
   }
   const uint32_t sms = device_sms();
-  std::printf("  %s: the route (the grid's tile %s on %u SMs), under the switch's 1 (the persistent form where picked), "
-              "and every tile the oracle's bytes, BF16 and fp32: %s\n", label.c_str(),
+  std::printf("  %s: the route (the persistent form where picked, else the grid's tile), under the switch's 0 (the "
+              "grid's tile %s on %u SMs), and every tile the oracle's bytes, BF16 and fp32: %s\n", label.c_str(),
               tile_name(ignis_image_gemm_pick_tile_long(sms, t, static_cast<uint32_t>(rows))), sms, differing == 0 ? "yes" : "NO");
 }
 
@@ -1426,11 +1426,7 @@ void persistent_case(ninfer::DeviceArena &scratch) {
     }
     if (all_arms) {
       const fn::Linear linear{dw.p, rows, cols, fn::WeightFormat::Fp8RowScale};
-      set_environment("IGNIS_FP8_W8A8_PERSISTENT", "1");
-      same("the route under the switch's 1", [&] {
-        return fn::fn_linear(linear, dx.p, tokens, got.p, false, scratch, nullptr, 0, true);
-      });
-      set_environment("IGNIS_FP8_W8A8_PERSISTENT", nullptr);
+      same("the route", [&] { return fn::fn_linear(linear, dx.p, tokens, got.p, false, scratch, nullptr, 0, true); });
     }
   };
   const DenseShape odd{"[2064,2048]", 2064, 2048};
@@ -1469,7 +1465,7 @@ void persistent_case(ninfer::DeviceArena &scratch) {
 //   CHUNK  a chunk's five products in order (30 GDN layers' qkv, z, out and 10 attention layers' q, o,
 //          each its own weights), at 2,048 and 4,096 rows, the stage's time: before, and quantize + the
 //          GEMM on the grid's tile (IGNIS_IMAGE_TILE_PICK_GRID: round 1's route), on the persistent form in
-//          stride and on the persistent form balanced, each tile named;
+//          stride and on the persistent form balanced, each tile named, and the route (fn_linear);
 //   STAGE  ignis_f6_to_fp8 on each six-bit shape the prompt stages (one launch), for the six-bit
 //          staging's share before and after GitHub #957's staged-once placement.
 // IGNIS_DENSE_FP8_TIMING=chunk: the CHUNK rows alone (a fix's measurement again).
@@ -1569,14 +1565,17 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
       const auto x = activations(tokens, 4096, 0x957DU);
       upload(dx, x);
       cuda_ok(cudaDeviceSynchronize(), "sync");
-      std::vector<double> before, grid, route, stride;
-      // 0 before, 1 the grid's tiles (round 1's route), 2 the persistent form balanced, 3 in stride.
+      std::vector<double> before, grid, route, stride, now;
+      // 0 before, 1 the grid's tiles (round 1's route), 2 the persistent form balanced, 3 in stride, 4 the route.
       const auto chunk_ms = [&](int arm) {
         cudaGraph_t graph = nullptr;
         cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
         int32_t rc = 0;
         for (const auto &c : calls) {
-          if (arm != 0) {
+          if (arm == 4) {
+            const fn::Linear w{c.second, c.first->rows, c.first->cols, fn::WeightFormat::Fp8RowScale};
+            rc |= fn::fn_linear(w, dx.p, tokens, dy.p, false, scratch, stream, 0, true);
+          } else if (arm != 0) {
             const auto t = static_cast<uint32_t>(tokens), cols = static_cast<uint32_t>(c.first->cols);
             const uint32_t tile = arm == 1   ? IGNIS_IMAGE_TILE_PICK_GRID
                                   : arm == 2 ? IGNIS_IMAGE_TILE_PERSISTENT_BALANCED
@@ -1611,12 +1610,14 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
         grid.push_back(chunk_ms(1));
         route.push_back(chunk_ms(2));
         stride.push_back(chunk_ms(3));
+        now.push_back(chunk_ms(4));
       }
-      const Spread b = spread_of(before), gr = spread_of(grid), n = spread_of(route), st = spread_of(stride);
+      const Spread b = spread_of(before), gr = spread_of(grid), n = spread_of(route), st = spread_of(stride),
+                   rt = spread_of(now);
       std::printf("  CHUNK %5d rows, the five products of 40 layers (%zu calls): before %.3f [%.3f..%.3f]  grid %.3f "
-                  "[%.3f..%.3f]  balanced %.3f [%.3f..%.3f]  stride %.3f [%.3f..%.3f] ms\n",
+                  "[%.3f..%.3f]  balanced %.3f [%.3f..%.3f]  stride %.3f [%.3f..%.3f]  now %.3f [%.3f..%.3f] ms\n",
                   tokens, calls.size(), b.median, b.low, b.high, gr.median, gr.low, gr.high, n.median, n.low, n.high,
-                  st.median, st.low, st.high);
+                  st.median, st.low, st.high, rt.median, rt.low, rt.high);
     }
   }
   // STAGE: the six-bit staging, one launch of each shape.

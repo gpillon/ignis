@@ -214,8 +214,9 @@ void fp8_gemm_long_case() {
 // 2,064 = 100,432 bytes, and a fifth stage would take 125,024. Its grid is a CTA for each SM (the
 // occupancy the runtime reports for 100,432 bytes: one), no more than the call's work: its tiles of 128
 // tokens x 256 outputs in stride, its 32-output slabs of each 128-token tile balanced. Where the long
-// product's own rule takes a call (above), the persistent form's balanced walk, on a card whose ring
-// holds two stages and where the kernel runs; elsewhere, and with no occupancy, the rule above.
+// product's own rule takes a call (above), the persistent form, on a card whose ring holds two stages and
+// where the kernel runs: balanced where a CTA's share of the slabs is at least 16 (two default tiles), in
+// stride below it; elsewhere, and with no occupancy, the rule above.
 void fp8_gemm_persistent_case() {
   for (const Card &card : kCards) {
     expect(lp::fp8_persistent_stages(card.record) == 4, at(card, "the persistent ring holds 4 stages"));
@@ -253,20 +254,37 @@ void fp8_gemm_persistent_case() {
   }
   expect(lp::fp8_persistent_plan(kRtx5090, 0, 2048, 8192, true).ctas == 0, "no occupancy: no persistent launch");
   expect(lp::fp8_persistent_plan(kSmem48, 1, 2048, 8192, true).ctas == 0, "a ring of fewer than 2 stages: none");
-  // The tile at the five products' shapes, the kernel running one CTA an SM.
-  for (const Card &card : kCards) {
-    for (uint32_t tokens : {2048u, 4096u}) {
-      for (uint32_t rows : {8192u, 4096u, 2048u}) {
-        expect(lp::fp8_gemm_tile(card.record, tokens, rows, rows == 2048 ? 4096 : 2048, true, 1) ==
-                   IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
-               at(card, "the persistent form, balanced, at " + std::to_string(tokens) + " x " + std::to_string(rows)));
-      }
-    }
+  // The tile at the five products' shapes, the kernel running one CTA an SM: a share of the slabs (16
+  // token tiles at 2,048 rows, 32 at 4,096, x 256, 128 or 64 slabs) over 170 CTAs against 16 x 170 = 2,720,
+  // over 36 against 576.
+  const struct {
+    const Card &card;
+    uint32_t tokens, rows;
+    uint32_t tile;
+  } walks[] = {
+      {kCards[0], 2048, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 4,096 slabs >= 2,720: 24.1 a CTA
+      {kCards[0], 2048, 4096, IGNIS_IMAGE_TILE_PERSISTENT},           // 2,048 < 2,720: 12.05
+      {kCards[0], 2048, 2048, IGNIS_IMAGE_TILE_PERSISTENT},           // 1,024: 6.02
+      {kCards[0], 4096, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 8,192: 48.2
+      {kCards[0], 4096, 4096, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 4,096: 24.1
+      {kCards[0], 4096, 2048, IGNIS_IMAGE_TILE_PERSISTENT},           // 2,048: 12.05
+      {kCards[1], 2048, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 4,096 >= 576: 113.8
+      {kCards[1], 2048, 4096, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 2,048: 56.9
+      {kCards[1], 2048, 2048, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 1,024: 28.4
+      {kCards[1], 4096, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 8,192: 227.6
+      {kCards[1], 4096, 4096, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},
+      {kCards[1], 4096, 2048, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 2,048: 56.9
+  };
+  for (const auto &w : walks) {
+    const uint32_t got = lp::fp8_gemm_tile(w.card.record, w.tokens, w.rows, w.rows == 2048 ? 4096 : 2048, true, 1);
+    expect(got == w.tile, at(w.card, "the persistent form at " + std::to_string(w.tokens) + " x " +
+                                         std::to_string(w.rows) + ": " + std::to_string(w.tile) + ", got " +
+                                         std::to_string(got)));
   }
   expect(lp::fp8_gemm_tile(kRtx5090, 2048, 8192, 2112, true, 1) == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
          "RTX 5090: over 2,112 inputs too (64-byte stages)");
-  expect(lp::fp8_gemm_tile(kCard36, 512, 2048, 2048, true, 1) == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
-         "36-SM card: 512 x 2,048, the long rule's own (32 tiles >= 21.6)");
+  expect(lp::fp8_gemm_tile(kCard36, 512, 2048, 2048, true, 1) == IGNIS_IMAGE_TILE_PERSISTENT,
+         "36-SM card: 512 x 2,048, the long rule's own (32 tiles >= 21.6), 256 slabs < 576: in stride");
   expect(lp::fp8_gemm_tile(kRtx5090, 512, 2048, 2048, true, 1) == IGNIS_IMAGE_TILE_64X64,
          "RTX 5090: 512 x 2,048 keeps the rule above (32 tiles < 102): 64 x 64");
   expect(lp::fp8_gemm_tile(kRtx5090, 2048, 8192, 2048, true, 0) == IGNIS_IMAGE_TILE_128X128_K128,
