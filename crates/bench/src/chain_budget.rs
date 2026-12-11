@@ -1159,10 +1159,9 @@ mod tests {
                     "void ignis::flash_next::qsa::<unnamed>::prepare_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::PrepareArgs)",
                     "ignis::flash_next::qsa::<unnamed>::gate_kernel(const __nv_bfloat16 *, __nv_bfloat16 *, long long)",
                     "void ignis::flash_next::qsa::<unnamed>::dense_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::DenseArgs)",
-                    // GitHub #932: the prompt's two query rows to a pair.
-                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows)",
-                    // GitHub #949: the prompt's query rows in groups of 2, 4 or 8 walking their lists' union.
-                    "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)2>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    // GitHub #932, #949: the prompt's query rows in pairs (the Union form of 2) walking their lists' union.
+                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    // GitHub #949: in groups of 4 or 8.
                     "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)4>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
                     "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
                 ],

@@ -439,45 +439,29 @@ the other. They are no configuration fields: `GET /v1/config` and
   whatever the variable says (the full-rate rule): there it has nothing to
   switch. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any other
   value refuses that load, naming the variable. A 27B load never reads it.
-- `IGNIS_FN_PROMPT_PAIRS=1`, from 0.12.0 (the 0.11 releases do not read
-  it), gives Qwen4-35B-A3B's prompt chunks on
-  hq-e8-2b KV past the first 2,051 tokens a sparse attention that attends
-  two neighbouring rows together, the keys both rows list read once for both
-  (GitHub #932), the comparison a speed or quality measurement of the pairs
-  needs. Unset, or `0`, a chunk attends one query row at a time, as before.
-  The two compute the same attention, but under `1` each row's softmax steps
-  over other groups of keys, so the logits move in their last bits. A row
-  whose neighbour is outside the chunk keeps the one-row form's bits
-  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`), so under `1` a
-  chunk cut between two neighbours moves both rows' bits, as a cut off the
-  gated delta net's 64-token steps moves a prompt's anyway. The pairs run on
-  an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40 card attends one row
-  at a time whatever the variable says (the full-rate rule), so there it has
-  nothing to switch. A Qwen4-35B-A3B load reads it at each load; any other
-  value refuses that load, naming the variable. Flash-Next and the 27B never
-  read it.
 - `IGNIS_FN_PROMPT_UNION=0`, from 0.12.0, gives Qwen4-35B-A3B's prompt
   chunks on hq-e8-2b KV past the first 2,048 tokens back the sparse attention
   that attends one query row at a time, the comparison a speed or quality
   measurement of the groups needs (GitHub #949). Unset, a chunk attends its
-  rows in groups of neighbouring rows, the keys any row of a group lists
-  read once for the whole group; the group's size comes from the card's SM
-  count, L2 size and compute capability. `2`, `4` or `8` names the size
-  whatever the card, so one card measures the size another card takes. The
-  groups compute the same attention as one row at a time, but each row's
-  softmax steps over other groups of keys, so the logits move in their last
-  bits. A group's rows start at a multiple of its size, which divides the
-  64-token steps prompt chunks are cut on, so a cut on those steps keeps
-  every row's bits; a cut off them moves the bits of the group it splits,
-  as it moves the gated delta net's anyway. A row whose group has no other
-  row in the chunk, and every row of the first 2,048 tokens, keeps the
-  one-row form's bits (`ignis_kernel_flash_next_sparse_attention_qwen4_test`).
-  The groups run on an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40
-  card attends one row at a time whatever the variable says (the full-rate
-  rule), so there it has nothing to switch. `IGNIS_FN_PROMPT_PAIRS=1` takes
-  the pairs over it. A Qwen4-35B-A3B load reads it at each load; any other
-  value refuses that load, naming the variable. Flash-Next and the 27B never
-  read it.
+  rows in groups of neighbouring rows, the keys any row of a group lists read
+  once for the whole group, the group's size the one the card's SM count, L2
+  size and compute capability give it (pairs on the RTX 5090). `2`, `4` or
+  `8` names the size whatever the card, so one card measures the size
+  another card takes. The groups compute the same attention as one row at a
+  time, but each row's softmax steps over other groups of keys, so the
+  logits move in their last bits. A group's rows start at a multiple of its
+  size, which divides the 64-token steps prompt chunks are cut on, so a cut
+  on those steps keeps every row's bits; a cut off them moves the bits of
+  the group it splits, as it moves the gated delta net's anyway. A row whose
+  group has no other row in the chunk, and every row of the first 2,048
+  tokens, keeps the one-row form's bits
+  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`). The groups run on
+  an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40 card attends one row
+  at a time whatever the variable says (the full-rate rule), so there it has
+  nothing to switch. It replaces 0.12.0-beta.1's `IGNIS_FN_PROMPT_PAIRS=1`,
+  now `IGNIS_FN_PROMPT_UNION=2`. A Qwen4-35B-A3B load reads it at each load;
+  any other value refuses that load, naming the variable. Flash-Next and the
+  27B never read it.
 - `IGNIS_NVFP4_PROMPT_SCALES=token|static` picks, at each load of
   Qwen4-35B-A3B's NVFP4 file, the scale its routed experts quantize a prompt
   row's activations by, the gate and up input and the down input alike:

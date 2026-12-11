@@ -27,11 +27,13 @@
 //   prompt   GitHub #891's follow-up, Qwen4-35B-A3B: a dense prompt call's Dense form against its
 //            PerRow form (qsa_sparse.h, PromptForm) on the same PromptRows, bit for bit, at 1 to 2,048
 //            rows, first and later chunks; the Dense form refuses a listed selection;
-//   pairs    GitHub #932, Qwen4-35B-A3B: a listed prompt call's Pairs form, exactly on coded rows and
-//            within the fp64 bound on random ones, both forms, and a row whose pair's other row is
-//            outside the call bit for bit its PerRow form's; the Pairs form refuses a dense selection;
-//            GitHub #926, the full-rate rule (kernel/src/full_rate.h): the Pairs form runs from
-//            compute capability 12.0, so on an older card the arm checks it is refused by name;
+//   listed   GitHub #932, #949, Qwen4-35B-A3B: a listed prompt call's Union form of 2 (the pair walk),
+//            4 and 8 rows, exactly on coded rows and within the fp64 bound on random ones, with the PerRow
+//            form, a row alone in its group in the call, and a row below 2,048, bit for bit its PerRow
+//            form's, and a call cut at a multiple of the group bit for bit the uncut one; the Union form
+//            refuses a dense selection and a group of 3; GitHub #926, the full-rate rule
+//            (kernel/src/full_rate.h): the Union form runs from compute capability 12.0, so on an older
+//            card the arm checks it is refused by name;
 //   refusals a dense selection, a GQA group other than 12 or 8.
 //
 // K, V and q are counter-hash BF16 values in [-1, 1) (q in [-3, 3) for peaked softmaxes) outside
@@ -499,19 +501,22 @@ int main() {
     check(sp::attend_prompt_form(sp::PromptForm::Dense, g, pr, one, d_pq.as<__nv_bfloat16>(), listed,
                                  dense_out.as<__nv_bfloat16>(), stream) != nullptr,
           "the Dense prompt form must refuse a listed selection");
-    check(sp::attend_prompt_form(sp::PromptForm::Pairs, g, pr, one, d_pq.as<__nv_bfloat16>(), dense_selection,
-                                 dense_out.as<__nv_bfloat16>(), stream) != nullptr,
-          "the Pairs prompt form must refuse a dense selection");
-    // GitHub #926: below compute capability 12.0 the Pairs form is refused by name, its arm below not run.
+    check(sp::attend_prompt_form(sp::PromptForm::Union, g, pr, one, d_pq.as<__nv_bfloat16>(), dense_selection,
+                                 dense_out.as<__nv_bfloat16>(), stream, 4) != nullptr,
+          "the Union prompt form must refuse a dense selection");
+    check(sp::attend_prompt_form(sp::PromptForm::Union, g, pr, one, d_pq.as<__nv_bfloat16>(), listed,
+                                 dense_out.as<__nv_bfloat16>(), stream, 3) != nullptr,
+          "the Union prompt form must refuse a group of 3 rows");
+    // GitHub #926, #949: below compute capability 12.0 the Union form is refused by name, its arm below not run.
     if (!ignis::full_rate::f32_accumulate_here()) {
-      const char *why = sp::attend_prompt_form(sp::PromptForm::Pairs, g, pr, one, d_pq.as<__nv_bfloat16>(), listed,
-                                               dense_out.as<__nv_bfloat16>(), stream);
+      const char *why = sp::attend_prompt_form(sp::PromptForm::Union, g, pr, one, d_pq.as<__nv_bfloat16>(), listed,
+                                               dense_out.as<__nv_bfloat16>(), stream, 4);
       check(why != nullptr && std::string(why).find("compute capability 12.0") != std::string::npos,
-            "below compute capability 12.0 the Pairs prompt form is refused by name");
+            "below compute capability 12.0 the Union prompt form is refused by name");
     }
   }
 
-  // GitHub #932, #949: a listed prompt call's Pairs form and its Union form of 2, 4 and 8 rows (qsa_sparse.h,
+  // GitHub #932, #949: a listed prompt call's Union form of 2 (#932's pair walk), 4 and 8 rows (qsa_sparse.h,
   // PromptForm) against its PerRow form, past the dense threshold (first 5,000) and across it (first 2,000), each
   // key of three copies with values of its own: the far rows, the window rows, the call's own rows. The rows of an
   // aligned group of 8 share a fraction of their 512 blocks (all, about 90%, half, none; among them the blocks of
@@ -538,8 +543,7 @@ int main() {
       sp::PromptForm form;
       int group;  // the rows whose keys it gathers together
     };
-    const std::vector<Listed> forms = {{"Pairs", sp::PromptForm::Pairs, 2},
-                                       {"Union of 2", sp::PromptForm::Union, 2},
+    const std::vector<Listed> forms = {{"Union of 2", sp::PromptForm::Union, 2},
                                        {"Union of 4", sp::PromptForm::Union, 4},
                                        {"Union of 8", sp::PromptForm::Union, 8}};
     const int union_first = sp::union_first(g);

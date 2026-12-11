@@ -945,7 +945,7 @@ __global__ void __launch_bounds__(kPairThreads, 1) dense_prompt_attend_kernel(Pr
   }
 }
 
-// ---- GitHub #932: attend_prompt's Pairs form on a listed selection (qsa_sparse.h, PromptForm) -------
+// ---- GitHub #932: the pair walk, attend_prompt's Union form of 2 rows (GitHub #949; qsa_sparse.h, PromptForm) --
 //
 // A CTA of the Staged walk a KV head's pair of positions (qa, qa + 1), qa even: MMA rows 0-7 the first
 // row's 8 query heads, rows 8-15 the second's, where the PerRow form leaves rows 8-15 empty. It walks
@@ -986,12 +986,12 @@ __device__ __forceinline__ void pair_tile_scores(StagedSmem &sm, const uint32_t 
 }
 
 template <int32_t kGroup>
-__global__ void __launch_bounds__(kPairWalkThreads) pair_prompt_attend_kernel(AttendArgs a, PromptRows p) {
+__global__ void __launch_bounds__(kPairWalkThreads) pair_prompt_attend_kernel(AttendArgs a, PromptRows p, int32_t from) {
   static_assert(kGroup == 8, "a pair's two rows of 8 query heads fill the MMA's 16 rows");
   constexpr int32_t kRecent = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
   constexpr int32_t kPast = 0x7FFFFFFF;  // a window's key past its list
 #if !IGNIS_F32_ACCUMULATE_MMA
-  __trap();  // below compute capability 12.0 the Pairs form refuses (attend_prompt_form, full_rate.h)
+  __trap();  // below compute capability 12.0 the Union form refuses (attend_prompt_form, full_rate.h)
 #else
   __shared__ __align__(16) PairSmem sm;
   const int kvh = static_cast<int>(blockIdx.x);
@@ -1000,8 +1000,10 @@ __global__ void __launch_bounds__(kPairWalkThreads) pair_prompt_attend_kernel(At
   const int32_t kv_heads = a.kv.kv_heads;
   const int32_t first = p.positions[0];
   const int32_t end = first + a.tokens;
-  const int32_t qa = (first & ~1) + 2 * static_cast<int32_t>(blockIdx.y), qb = qa + 1;
-  const bool a_on = qa >= first && qa < end, b_on = qb < end;
+  // GitHub #949: the rows from `from` on (the Union form's pairs: union_first's), the call's own before it.
+  const int32_t start = max(first, from);
+  const int32_t qa = (start & ~1) + 2 * static_cast<int32_t>(blockIdx.y), qb = qa + 1;
+  const bool a_on = qa >= start && qa < end, b_on = qb < end;
   if (!a_on && !b_on) return;  // the grid's spare CTA
   const int32_t window_first = max(0, first - kRecent);
   const int32_t ca = a_on ? a.counts[qa - first] : 0, cb = b_on ? a.counts[qb - first] : 0;
@@ -1171,12 +1173,12 @@ constexpr int32_t kPromptCutGrid = 64;
 
 template <int32_t kRows>
 struct UnionShape {
-  static_assert(kRows == 2 || kRows == 4 || kRows == 8, "a group of 2, 4 or 8 rows");
+  static_assert(kRows == 4 || kRows == 8, "a group of 4 or 8 rows (groups of 2 take the pair walk)");
   static constexpr int kTiles = kRows / 2;                // m16 tiles: two rows of 8 query heads each
   static constexpr int kM = 16 * kTiles;                  // MMA rows
   static constexpr int kComputeThreads = 64 * kTiles;     // two warps a m16 tile
   static constexpr int kThreads = kComputeThreads + 32;  // and the merge warp
-  // CTAs an SM: two of 2 or 4 rows (their shared memory holds two, their registers capped so), one of 8.
+  // CTAs an SM: two of 4 rows (their shared memory holds two, their registers capped so), one of 8.
   static constexpr int kMinBlocks = kRows == 8 ? 1 : 2;
 };
 
@@ -2128,7 +2130,6 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream) {
   const PromptForm form =
       selection.dense ? static_cast<PromptForm>(g_dense_prompt_form.load(std::memory_order_relaxed))
-      : batch.prompt_pairs          ? PromptForm::Pairs
       : batch.prompt_union_rows > 1 ? PromptForm::Union
                                     : PromptForm::PerRow;
   return attend_prompt_form(form, g, rows, batch, q, selection, out, stream, batch.prompt_union_rows);
@@ -2154,21 +2155,14 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   if (form == PromptForm::Dense && !selection.dense) {
     return "sparse attention: the Dense prompt form reads a dense selection";
   }
-  if (form == PromptForm::Pairs && selection.dense) {
-    return "sparse attention: the Pairs prompt form reads a listed selection";
-  }
-  // GitHub #926, the full-rate rule: the Pairs form's products accumulate in fp32, which an RTX 30 or
-  // RTX 40 card runs at half rate; a load there leaves its prompt chunks on the PerRow form.
-  if (form == PromptForm::Pairs && !ignis::full_rate::f32_accumulate_here()) {
-    return "sparse attention: the Pairs prompt form runs from compute capability 12.0 (the full-rate rule)";
-  }
   if (form == PromptForm::Union && selection.dense) {
     return "sparse attention: the Union prompt form reads a listed selection";
   }
   if (form == PromptForm::Union && group_rows != 2 && group_rows != 4 && group_rows != 8) {
     return "sparse attention: the Union prompt form groups 2, 4 or 8 rows";
   }
-  // GitHub #949, the full-rate rule, as the Pairs form's.
+  // GitHub #926, #949, the full-rate rule: the Union form's products accumulate in fp32, which an RTX 30 or
+  // RTX 40 card runs at half rate; a load there leaves its prompt chunks on the PerRow form.
   if (form == PromptForm::Union && !ignis::full_rate::f32_accumulate_here()) {
     return "sparse attention: the Union prompt form runs from compute capability 12.0 (the full-rate rule)";
   }
@@ -2181,7 +2175,6 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   // GitHub #955: the form's grid and the rows a CTA attends together, its launch plan's (launch_plan.h).
   static_assert(static_cast<int32_t>(PromptForm::PerRow) == static_cast<int32_t>(launch_plan::SparsePromptForm::PerRow) &&
                     static_cast<int32_t>(PromptForm::Dense) == static_cast<int32_t>(launch_plan::SparsePromptForm::Dense) &&
-                    static_cast<int32_t>(PromptForm::Pairs) == static_cast<int32_t>(launch_plan::SparsePromptForm::Pairs) &&
                     static_cast<int32_t>(PromptForm::Union) == static_cast<int32_t>(launch_plan::SparsePromptForm::Union),
                 "the prompt forms, as their launch plan numbers them");
   launch_plan::DeviceRecord card;
@@ -2215,12 +2208,6 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   a.splits = 1;
   a.chunk = (width + kTileTokens - 1) / kTileTokens * kTileTokens;
   a.out = out;
-  if (form == PromptForm::Pairs) {
-    // Pairs from the call's first position rounded down to even: one more than the rows need when it is
-    // odd or the rows are even, so the grid depends on the row count only.
-    pair_prompt_attend_kernel<kQwen4Group><<<grid, kPairWalkThreads, 0, stream>>>(a, rows);
-    return launched("sparse attention: Pairs prompt attend launch failed");
-  }
   if (form == PromptForm::Union) {
     // The rows below union_first take the form a dense call takes (a prefill call's max_visible is its end).
     const int32_t from = union_first(g), first = batch.max_visible - n;
@@ -2243,7 +2230,11 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
       kernel<<<grid, threads, smem, stream>>>(a, rows, from);
       return launched("sparse attention: Union prompt attend launch failed");
     };
-    if (group_rows == 2) return launch(union_prompt_attend_kernel<2>, UnionShape<2>::kThreads, sizeof(UnionSmem<2>));
+    if (group_rows == 2) {
+      // #932's pair walk, from union_first's pair.
+      pair_prompt_attend_kernel<kQwen4Group><<<grid, kPairWalkThreads, 0, stream>>>(a, rows, from);
+      return launched("sparse attention: Union prompt attend (pairs) launch failed");
+    }
     if (group_rows == 4) return launch(union_prompt_attend_kernel<4>, UnionShape<4>::kThreads, sizeof(UnionSmem<4>));
     return launch(union_prompt_attend_kernel<8>, UnionShape<8>::kThreads, sizeof(UnionSmem<8>));
   }

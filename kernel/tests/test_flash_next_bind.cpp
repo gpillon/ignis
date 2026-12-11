@@ -505,13 +505,7 @@ int main() {
     };
     const std::string bound = plan(nullptr);
     check(bound == "(planned)", "the load ABI plans a complete Flash-Next set: got \"" + bound + "\"");
-    // GitHub #932: Flash-Next runs no Pairs form, so it plans whatever IGNIS_FN_PROMPT_PAIRS says.
-    set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
-    const std::string pairs_switch = plan(nullptr);
-    set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
-    check(pairs_switch == "(planned)",
-          "Flash-Next plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + pairs_switch + "\"");
-    // GitHub #949: nor any Union form, so it plans whatever IGNIS_FN_PROMPT_UNION says.
+    // GitHub #949: Flash-Next runs no Union form, so it plans whatever IGNIS_FN_PROMPT_UNION says.
     set_environment("IGNIS_FN_PROMPT_UNION", "3");
     const std::string union_switch = plan(nullptr);
     set_environment("IGNIS_FN_PROMPT_UNION", nullptr);
@@ -1066,22 +1060,9 @@ int main() {
                 unknown_shared + "\"");
       check(bf16_shared == "(planned)",
             "BF16 prompt activations plan whatever IGNIS_PREFILL_SHARED_FP8 says: got \"" + bf16_shared + "\"");
-      // GitHub #932: and IGNIS_FN_PROMPT_PAIRS, read at the load and not at each attention call: a value it
-      // does not know refuses Qwen4-35B-A3B's plan by name, `1` plans, and the 27B plans whatever it says.
-      set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
-      const std::string unknown_pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
-      const std::string the_27b_pairs_plan = plan_27b();
-      set_environment("IGNIS_FN_PROMPT_PAIRS", "1");
-      const std::string pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
-      set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
-      check(unknown_pairs.find("IGNIS_FN_PROMPT_PAIRS") != std::string::npos,
-            "an IGNIS_FN_PROMPT_PAIRS the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
-                unknown_pairs + "\"");
-      check(pairs == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_PAIRS=1: got \"" + pairs + "\"");
-      check(the_27b_pairs_plan == "(planned)",
-            "the 27B plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + the_27b_pairs_plan + "\"");
-      // GitHub #949: and IGNIS_FN_PROMPT_UNION, the same way: `3` refuses by name, `0`, `2`, `4` and `8` plan,
-      // and the 27B plans whatever it says.
+      // GitHub #949: and IGNIS_FN_PROMPT_UNION, read at the load and not at each attention call: a value it
+      // does not know (`3`) refuses Qwen4-35B-A3B's plan by name, `0`, `2`, `4` and `8` plan, and the 27B plans
+      // whatever it says.
       set_environment("IGNIS_FN_PROMPT_UNION", "3");
       const std::string unknown_union = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
       const std::string the_27b_union_plan = plan_27b();

@@ -532,10 +532,6 @@ struct Batch {
   // capability 12.0 or more (FlashNextModel::prompt_indexer_mma, kernel/src/full_rate.h); false on
   // every other call (a round, a verify pass, the MTP head's), whose scores keep the CUDA cores' route.
   bool indexer_mma = false;
-  // HOST: GitHub #932, whether a listed prompt call's sparse attention attends its rows in pairs
-  // (qsa_sparse.h attend_prompt, PromptForm::Pairs): a Qwen4-35B-A3B prompt chunk's of the trunk
-  // under the load's IGNIS_FN_PROMPT_PAIRS (FlashNextModel::prompt_pairs); false on every other call.
-  bool prompt_pairs = false;
   // HOST: GitHub #949, the rows a listed prompt call's sparse attention groups to gather each listed key
   // once for them (qsa_sparse.h attend_prompt, PromptForm::Union): 2, 4 or 8 on a Qwen4-35B-A3B prompt
   // chunk of the trunk under the load's choice (FlashNextModel::prompt_union_rows); 1 or 0, one row at a

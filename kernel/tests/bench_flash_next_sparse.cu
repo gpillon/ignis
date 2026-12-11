@@ -83,8 +83,8 @@ double middle_mean(std::vector<double> v) {
 }
 
 // GitHub #932, #949: a Qwen4-35B-A3B prompt call's attention on hq-e8-2b (sparse::attend_prompt on PromptRows, the
-// rows its decode leaves, random), each form on the same call: the PerRow form, the Pairs form and the Union form
-// of 2, 4 and 8 rows (qsa_sparse.h, PromptForm). Synthetic lists: a listed chunk of 2,048 rows ending at 8,192 and
+// rows its decode leaves, random), each form on the same call: the PerRow form and the Union form of 2 (#932's pair
+// walk), 4 and 8 rows (qsa_sparse.h, PromptForm). Synthetic lists: a listed chunk of 2,048 rows ending at 8,192 and
 // 65,536 tokens and of 4,096, 8,192 and 16,384 rows (the solo widths) ending at 65,536, each row's 512 blocks
 // sharing `share` of them with the other rows of its aligned group of 8 (0: the repo's selection shape, a hash a
 // row; 256; 460; 512); and the first, dense chunk of 2,048 rows on the Dense and the PerRow form. Real lists:
@@ -93,7 +93,7 @@ double middle_mean(std::vector<double> v) {
 // in L2). Prints each form's median and percentiles, the K/V bytes it gathers (a group's distinct (key, copy)
 // entries), and, for the Union forms, the union's size in rows' lists.
 // `only` (rows, end, share), when given, runs that synthetic listed cell alone (a profiler's capture); `form`,
-// when given, that form alone (PerRow, Pairs, Union2, Union4, Union8).
+// when given, that form alone (PerRow, Union2, Union4, Union8).
 //
 // A lists file: records of the magic "QSALIST1", then int32 rows, width, first, layer, then int32 counts[rows],
 // then int32 tokens[rows][width] (-1 past a row's count), as the indexer leaves them.
@@ -150,9 +150,8 @@ int prompt_main(int samples, const std::vector<int> &only, const char *lists_pat
     sp::PromptForm form;
     int group;  // the rows whose keys it gathers together
   };
-  constexpr Form kForms[] = {{"PerRow", sp::PromptForm::PerRow, 1}, {"Pairs", sp::PromptForm::Pairs, 2},
-                             {"Union2", sp::PromptForm::Union, 2},  {"Union4", sp::PromptForm::Union, 4},
-                             {"Union8", sp::PromptForm::Union, 8}};
+  constexpr Form kForms[] = {{"PerRow", sp::PromptForm::PerRow, 1}, {"Union2", sp::PromptForm::Union, 2},
+                             {"Union4", sp::PromptForm::Union, 4}, {"Union8", sp::PromptForm::Union, 8}};
   const std::vector<ListedCall> real = lists_path != nullptr ? read_lists(lists_path) : std::vector<ListedCall>{};
   int max_rows = 0;
   std::size_t max_scratch = 0;

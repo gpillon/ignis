@@ -180,8 +180,9 @@ void experts_w8a8_case() {
 }
 
 // The QSA sparse attend's prompt forms (Qwen4-35B-A3B, 2 KV heads): the per-row form a CTA a row and
-// head, Pairs two rows a CTA from the call's first position rounded down to even (n / 2 + 1 groups),
-// Dense eight rows a CTA the same way ((n + 1) / 8 rounded up). The same on every card.
+// head, Dense eight rows a CTA from the call's first position rounded down to even ((n + 1) / 8 rounded
+// up), the Union form (GitHub #949) its group's rows a CTA from a multiple of them, ceil(n / group) + 1.
+// The same on every card.
 void sparse_prompt_case() {
   for (const Card &card : kCards) {
     const struct {
@@ -192,13 +193,11 @@ void sparse_prompt_case() {
       const char *what;
     } cases[] = {
         {lp::SparsePromptForm::PerRow, 2048, 1, 2, 2048, 1, "per row, 2,048 rows: 1 x 2 x 2,048"},
-        {lp::SparsePromptForm::Pairs, 2048, 2, 1025, 1, 2, "Pairs, 2,048 rows: 2 x 1,025"},
-        {lp::SparsePromptForm::Pairs, 1, 2, 1, 1, 2, "Pairs, one row: 2 x 1"},
         {lp::SparsePromptForm::Dense, 2048, 2, 257, 1, 8, "Dense, 2,048 rows: 2 x 257"},
         {lp::SparsePromptForm::Dense, 4096, 2, 513, 1, 8, "Dense, 4,096 rows: 2 x 513"},
         {lp::SparsePromptForm::Dense, 1, 2, 1, 1, 8, "Dense, one row: 2 x 1"},
-        // GitHub #949: the Union form, its group's rows a CTA from a multiple of them, ceil(n / group) + 1.
         {lp::SparsePromptForm::Union, 2048, 2, 1025, 1, 2, "Union of 2, 2,048 rows: 2 x 1,025"},
+        {lp::SparsePromptForm::Union, 1, 2, 2, 1, 2, "Union of 2, one row: 2 x 2"},
         {lp::SparsePromptForm::Union, 2048, 2, 513, 1, 4, "Union of 4, 2,048 rows: 2 x 513"},
         {lp::SparsePromptForm::Union, 16384, 2, 2049, 1, 8, "Union of 8, 16,384 rows: 2 x 2,049"},
         {lp::SparsePromptForm::Union, 1, 2, 2, 1, 8, "Union of 8, one row: 2 x 2"},
@@ -214,20 +213,21 @@ void sparse_prompt_case() {
 }
 
 // GitHub #949: the rows the Union form groups, from the card's L2 and capability. Worked by hand from the plan's
-// rule (launch_plan.h sparse_union_rows), a key of a row's list costing U(n) x max(8 x 1,024 / 500 = 16.4,
-// 1,024 / (n x rate)) clocks of an SM, U(2, 4, 8) = 1.40, 1.95, 2.70:
-//   RTX 5090: its 96 MiB of L2 hold 0.75 of a 65,536-token read's 128 MiB of far rows, so the gathers run at
-//     min(14.7, 4.4 / 0.25 = 17.6) = 14.7 bytes a clock: 2 rows 1.40 x 34.8 = 48.7, 4 rows 1.95 x 17.4 = 33.9,
-//     8 rows 2.70 x 16.4 = 44.2: 4;
-//   the 36-SM card: 32 MiB hold 0.25, min(14.7, 4.4 / 0.75 = 5.87) = 5.87: 2 rows 1.40 x 87.2 = 122,
-//     4 rows 1.95 x 43.6 = 85.0, 8 rows 2.70 x 21.8 = 58.9: 8;
-//   a card of 128 MiB of L2 holds them all, 14.7: 4, as the RTX 5090; an RTX 30 or RTX 40 card (8.x): 1.
+// rule (launch_plan.h sparse_union_rows), a key of a row's list costing the larger of its MMA, U(n) x 8,192 / (500 x
+// share) clocks of an SM (one row: 16,384 / (500 x 0.47) = 69.7; 2 rows 1.41 x 38.1 = 53.7; 4 rows 1.94 x 38.1 = 73.9;
+// 8 rows 2.68 x 28.2 = 75.7), and its gathers, U(n) x 1,024 / (n x rate):
+//   the RTX 5090: the DRAM serves 1.5% of the gathers on its 96 MiB, 4.4 / 0.015 = 293 bytes a clock, so the
+//     L2's 15.2 bind: gathers 67.4 / 47.5 / 32.7 / 22.6 (1, 2, 4, 8 rows): costs 69.7, 53.7, 73.9, 75.7: 2;
+//   the 36-SM card: 32 MiB, 4.5% to the DRAM, 97.8 a clock, the L2's 15.2 bind: the same costs: 2;
+//   a card of 2 MiB of L2: 72% to the DRAM, 4.4 / 0.72 = 6.11 a clock: gathers 167.6 / 118.1 / 81.3 / 56.1,
+//     costs 167.6, 118.1, 81.3, 75.7: 8, the larger group's fewer bytes paying where the DRAM binds;
+//   an RTX 30 or RTX 40 card (8.x): 1.
 void sparse_union_rows_case() {
-  constexpr lp::DeviceRecord kL2All{188, 128ll << 20, 100 * 1024, 12, 0};
+  constexpr lp::DeviceRecord kSmallL2{24, 2ll << 20, 100 * 1024, 12, 0};
   constexpr lp::DeviceRecord kAmpere{82, 6ll << 20, 100 * 1024, 8, 6};
-  expect(lp::sparse_union_rows(kRtx5090) == 4, at(kCards[0], "the Union form groups 4 rows"));
-  expect(lp::sparse_union_rows(kCard36) == 8, at(kCards[1], "the Union form groups 8 rows"));
-  expect(lp::sparse_union_rows(kL2All) == 4, "a card whose L2 holds the far rows: the Union form groups 4 rows");
+  expect(lp::sparse_union_rows(kRtx5090) == 2, at(kCards[0], "the Union form groups 2 rows"));
+  expect(lp::sparse_union_rows(kCard36) == 2, at(kCards[1], "the Union form groups 2 rows"));
+  expect(lp::sparse_union_rows(kSmallL2) == 8, "a card of 2 MiB of L2: the Union form groups 8 rows");
   expect(lp::sparse_union_rows(kAmpere) == 1, "compute capability 8.6: one row at a time (the full-rate rule)");
 }
 

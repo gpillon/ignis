@@ -161,14 +161,11 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 // width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
 // GEMV's projections, other K/V bits); the output gate is gate()'s. A dense selection takes the Dense
 // form (PromptForm), a listed one the Union form of `batch.prompt_union_rows` rows where it names more
-// than one (GitHub #949: the load's, program.h prompt_union_switch), else the PerRow form, or the Pairs
-// form where `batch.prompt_pairs` names it (GitHub #932: the load's IGNIS_FN_PROMPT_PAIRS, read once at
-// load, program.h prompt_pairs_switch). The Pairs form is off by default: with the gathers through L1
-// its gain at a real prompt's overlap (~60% of a pair's blocks shared) is ~4% of the attention at 2,048
-// and 4,096 rows and none at 8,192, and it moves bits.
+// than one (GitHub #949: the load's, program.h prompt_union_switch, the card's plan unless the switch names
+// a size), else the PerRow form.
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
-// attend_prompt's two forms on a dense selection, the same bits on any call (GitHub #891's follow-up: a
+// attend_prompt's forms, the two of a dense selection the same bits on any call (GitHub #891's follow-up: a
 // prompt of up to 2,048 tokens shares its K/V tiles between rows again, as on S2's dense kernel, its
 // reads #891's):
 //   PerRow  a CTA of the Staged walk a (row, KV head), as on a listed selection (#891's route);
@@ -182,35 +179,29 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           the first row (the window's for it, the far rows' for the second) -- the warp runs those 8
 //           keys' scores, or their 16 keys' P V step, once on each row's copies and keeps each row's
 //           half.
-//   Pairs   GitHub #932, a listed selection: a CTA of the Staged walk a KV head's pair of positions
-//           (2k, 2k + 1), whose two rows' 8 query heads fill the MMA's 16 rows, walking the union of their
-//           lists, so a key both rows list is gathered once for both. A key one row lists only, and a
-//           key the rows read from different copies (the Dense form's two), is scored -inf for the other
-//           row. Each row's softmax steps over the union's 32-key tiles, not its list's: the same
-//           attention, other bits than the PerRow form's, but a row whose pair's other row is outside
-//           the call walks its own list's tiles and has the PerRow form's bits. A pair's bits depend on
-//           its other row's list, so a call cut at an odd position moves the bits of the pair it cuts.
-//           On a card of compute capability 12.0 or more alone (kernel/src/full_rate.h): elsewhere
-//           attend_prompt_form refuses it by name, and a load never names it.
 //   Union   GitHub #949, a listed selection: a CTA a KV head's group of `group_rows` consecutive positions
 //           (2, 4 or 8, from a multiple of it), whose rows' 8 query heads each fill 8 of the MMA's rows,
 //           walking the union of their lists in 32-key tiles, so a key the group's rows list is gathered
-//           once for all of them, and scored -inf for a row that does not list it. A key the rows read
-//           from different copies -- [lo - kGqaHqRecentKeys, hi - kGqaHqRecentKeys) (the window's for
-//           some, the far rows' for others) and [lo, hi] (a row's own, the window's for the rows after
-//           it), lo and hi the group's first and last rows in the call -- is walked last, an entry for
-//           each copy. Each row's softmax steps over the union's tiles: the same attention, other bits
-//           than the PerRow form's, but a group with one row in the call walks that row's list's tiles
-//           and has the PerRow form's bits. A group's bits depend on its rows' lists, so a call cut off a
-//           multiple of `group_rows` moves the bits of the group it cuts; served cuts are on the 64-token
-//           grid, which every group size divides. A row below union_first(g) (the dense threshold, down to
-//           that grid) takes the form a dense call takes, Dense by default (set_dense_prompt_form): its
-//           list is every key up to its own (indexer.h), and a cut there may make its call dense, so it
-//           keeps those bits in any call; which rows those are the host reads from the call's
-//           max_visible less its rows, a prefill call's first position (its max_visible is its end exactly).
-//           On a card of compute capability 12.0 or more alone, as Pairs.
-// The PerRow form serves any selection, the Dense form a dense one, the Pairs and Union forms a listed one.
-enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2, Union = 3 };
+//           once for all of them, and scored -inf for a row that does not list it. Each row's softmax
+//           steps over the union's tiles: the same attention, other bits than the PerRow form's, but a
+//           group with one row in the call walks that row's list's tiles and has the PerRow form's bits. A
+//           group's bits depend on its rows' lists, so a call cut off a multiple of `group_rows` moves the
+//           bits of the group it cuts; served cuts are on the 64-token grid, which every group size
+//           divides. Groups of 2 are #932's pair walk: a merge of the two lists a tile ahead, a key the
+//           rows read from different copies (the Dense form's two) an entry of its own. Groups of 4 and 8
+//           merge their rows' lists by a bitmap of positions a tile ahead; a key the rows read from
+//           different copies -- [lo - kGqaHqRecentKeys, hi - kGqaHqRecentKeys) (the window's for some, the
+//           far rows' for others) and [lo, hi] (a row's own, the window's for the rows after it), lo and hi
+//           the group's first and last rows in the call -- is walked last, an entry for each copy. A row
+//           below union_first(g) (the dense threshold, down to that grid) takes the form a dense call
+//           takes, Dense by default (set_dense_prompt_form): its list is every key up to its own
+//           (indexer.h), and a cut there may make its call dense, so it keeps those bits in any call; which
+//           rows those are the host reads from the call's max_visible less its rows, a prefill call's first
+//           position (its max_visible is its end exactly). On a card of compute capability 12.0 or more
+//           alone (kernel/src/full_rate.h: its MMA accumulates in fp32): elsewhere attend_prompt_form refuses
+//           it by name, and a load never names it.
+// The PerRow form serves any selection, the Dense form a dense one, the Union form a listed one.
+enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Union = 2 };
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
                           const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
                           cudaStream_t stream, int32_t group_rows = 0);
