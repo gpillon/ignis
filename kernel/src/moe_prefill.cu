@@ -27,7 +27,8 @@
 // Flash-Next's set runs the kernels above, which are also the prepared route's reference
 // (ignis_moe_experts_prefill_columns, moe_prefill_columns.h). A workspace whose prefill_route is
 // IGNIS_MOE_PREFILL_W8A8 runs the integer route of moe_prefill_w8a8.cu after the same grouping
-// (GitHub #825), in either set.
+// (GitHub #825), in either set; IGNIS_MOE_PREFILL_W8A8_SPLIT the same route's bits on its split
+// kernels (GitHub #959), in Qwen4-35B-A3B's set.
 
 #include "moe_workspace.cuh"
 #include "trellis_decode.cuh"
@@ -839,13 +840,13 @@ int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const in
   const uint32_t items = max_items(tokens);
   // GitHub #825: the integer route, its own bits; the column entry (`columns`) stays the f16
   // route's reference whatever the workspace names.
-  if (!columns && workspace->prefill_route == IGNIS_MOE_PREFILL_W8A8) {
+  if (!columns && (workspace->prefill_route == IGNIS_MOE_PREFILL_W8A8 || workspace->prefill_route == IGNIS_MOE_PREFILL_W8A8_SPLIT)) {
     const PrefillGrouping g{p.x, p.weights, p.slots, p.offset, p.item_count, p.items, p.sorted, ws + l.prefill_h,
                             reinterpret_cast<float *>(ws + l.w8a8_scale), reinterpret_cast<float *>(ws + l.w8a8_term), p.acc,
                             ids, tokens * kTopK, kPreparedPrefill ? reinterpret_cast<int8_t *>(ws + l.prefill_a) : nullptr,
                             kPreparedPrefill ? reinterpret_cast<float *>(ws + l.w8a8_a_scale) : nullptr,
                             kPreparedPrefill ? reinterpret_cast<float *>(ws + l.prefill_scale) : nullptr};
-    return prefill_w8a8(g, items, s);
+    return prefill_w8a8(g, items, workspace->prefill_route == IGNIS_MOE_PREFILL_W8A8_SPLIT, s);
   }
 #if IGNIS_MOE_SET_PREPARED_PREFILL
   if (!columns) {
