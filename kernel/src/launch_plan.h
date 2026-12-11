@@ -8,7 +8,8 @@
 // 8-bit prompt route (moe_prefill_w8a8.cu) and the QSA sparse attend's prompt forms
 // (flash_next/qsa_sparse.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
-// #955 moved each plan here as it was: on every card each gives the grid its kernel launched before.
+// #955 moved each plan here as it was: on every card each gives the grid its kernel launched before, but
+// the QSA indexer's wave and its score's grid, which #950 changed.
 //
 // Host code with no CUDA header, so that test builds linked against nothing. A kernel's shape that a
 // plan reads (a tile's rows and tokens) is a constant here, and the kernel's source asserts its own
@@ -59,8 +60,9 @@ inline constexpr int32_t kIndexerScratchWaveRows = 256;
 // A wave row's queries: four heads of 128 BF16 values.
 inline constexpr int64_t kIndexerQueryBytes = 4 * 128 * 2;
 
-// GitHub #950: the share of the card's L2, in eighths, that a wave fills. #931's 256-row wave at ~254,000
-// tokens filled 83% of the RTX 5090's with no spill measured; the wave sweep of #950 reads the knee.
+// GitHub #950: the share of the card's L2, in eighths, that a wave fills. On the RTX 5090 at ~254,000 tokens
+// #950's sweep found the select's knee between 320 rows (81 MB of scores, 97 MB with the keys) and 384 (98 MB
+// of scores): 7/8 with a power of two takes 256 rows there, and 1,024 at 65,536 tokens, the sweep's best.
 inline constexpr int64_t kIndexerWaveL2Eighths = 7;
 
 // The rows of a wave (GitHub #950): select() prepares, scores and selects a lane's `rows` rows, whose
