@@ -195,6 +195,7 @@ IdealLists ideal_lists(int first, int rows, int width, int window_row, const std
 
 int prompt_main(int samples, const std::vector<int> &only, const char *lists_path, const std::string &only_form) {
   constexpr int kRecent = static_cast<int>(ninfer::ops::kGqaHqRecentKeys);
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // each line out as it is printed: a run killed by a timeout keeps them
   fn::Geometry g = geometry();
   g.q_heads = 16;
   SP_OK(sp::check_geometry(g));

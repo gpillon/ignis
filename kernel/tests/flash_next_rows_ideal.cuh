@@ -250,8 +250,10 @@ __global__ void __launch_bounds__(threads(kSplit), 1) rows_ideal_kernel(Args a) 
     const int nce = nb + j < cnt ? rl[nb + j] : INT_MAX;  // the next step's entries, loading under this one
     const int c_last = __shfl_sync(kFull, ce, have - 1) >> 7;
     for (; waited <= c_last; ++waited) wait_full(waited);
+    __syncwarp();  // the lanes converged for the .aligned ldmatrix and mma below
     // Entries past `have` read entry 0's rows, their scores -inf, so their weights are exactly 0.
-    const int ent = valid ? ce : __shfl_sync(kFull, ce, 0);
+    const int ce0 = __shfl_sync(kFull, ce, 0);  // every lane: a full-mask shuffle in a branch hangs the warp
+    const int ent = valid ? ce : ce0;
     const int ks_slot = (ent >> 3) % (ring * kChunk), ksw = ent & 7;
     const uint32_t kaddr = ring_base + static_cast<uint32_t>(ks_slot) * kSlot;
     float st[4] = {0.0F, 0.0F, 0.0F, 0.0F}, su[4] = {0.0F, 0.0F, 0.0F, 0.0F};
