@@ -52,7 +52,8 @@
 //   x codes     GitHub #960 (spec #954): the FP8 up product with x's FP8 activations (Up::x_codes)
 //               against ignis_image_quantize_tokens run on the x it writes, codes and scales byte for
 //               byte, x and the inject weights as the launch without them writes them: at 1 to 1,024
-//               rows, the row tiles split over 1 to 64 CTAs and the device's, the normed rows read and
+//               rows, the row tiles split over 1 to 64 CTAs (every grid the card holds at once, as
+//               codes_fit asks; a larger one refused) and the device's, the normed rows read and
 //               rebuilt, a zero row, rows below the smallest amax, with an Inf and with a NaN; launches
 //               back to back as programmatic dependents and a captured launch replayed (the state the
 //               launch's CTAs share reset by each); at Flash-Next's hidden (2,560) too; INT8 and a raw
@@ -1380,7 +1381,10 @@ void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
     for (bool rebuild : {false, true}) {
       const std::string at = "x codes, " + std::to_string(rows) + " rows" + (rebuild ? ", rebuilt rows" : "");
       const CodesRun without = run_up_codes(w.up_codes(f), w.up_scales(f), in, 0, rebuild, false);
-      const std::vector<int> groups = rows == 1024 ? std::vector<int>{0, 1, 3, 21, 64} : std::vector<int>{0, 1, 7};
+      // Explicit splits whose whole grid fits the card at once (codes_fit), as the plan's does.
+      const std::vector<int> groups = rows == 1024 ? std::vector<int>{0, 1, 3, 16, 21}
+                                      : rows <= 320 ? std::vector<int>{0, 1, 7, 64}
+                                                    : std::vector<int>{0, 1, 7};
       for (int gr : groups) {
         check_codes_run(run_up_codes(w.up_codes(f), w.up_scales(f), in, gr, rebuild, true), without, in,
                         at + ", " + (gr == 0 ? std::string("the device's") : std::to_string(gr)) + " CTAs a row tile");
@@ -1425,6 +1429,7 @@ void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
     u.raw = static_cast<__nv_bfloat16 *>(d_x);
     check(!h8::launch_up(f, u, nullptr), "x codes: a raw call refuses them");
     check(h8::codes_fit(1024, kHidden) && !h8::codes_fit(1025, kHidden), "x codes: codes_fit takes a wave of 1,024 rows");
+    check(!h8::codes_fit(1024, kHidden, 64), "x codes: codes_fit refuses a grid the card cannot hold at once (64 x 16)");
     for (void *p : {static_cast<void *>(d_act), static_cast<void *>(d_normed), d_x, d_codes, static_cast<void *>(d_scales)}) {
       cudaFree(p);
     }

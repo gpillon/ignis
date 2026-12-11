@@ -318,24 +318,28 @@ void hc8_case() {
            at(c.card, std::string("HC 8-bit products, ") + c.what + ": got split " + std::to_string(split) + ", " +
                           std::to_string(groups) + " up CTAs a row tile"));
   }
-  // GitHub #960: an up call writes x's codes where a row tile's CTAs are on the card at once: at most the
-  // kernel's CTAs an SM (2, or 1 for the check) times the SMs.
+  // GitHub #960: an up call writes x's codes where all its CTAs are on the card at once: groups x row
+  // tiles at most the kernel's CTAs an SM (2, or 1 for the check) times the SMs, and at most 1,024.
+  constexpr lp::DeviceRecord kCard1000{1000, 96ll << 20, 100 * 1024, 12, 0};
+  const Card big{"1,000-SM card", kCard1000};
   const struct {
     const Card &card;
     int32_t rows, groups, ctas_per_sm;
     bool fits;
     const char *what;
   } codes[] = {
-      {kCards[0], 1024, 0, 2, true, "1,024 rows, the plan's 21 of 340"},
-      {kCards[0], 16, 0, 2, true, "16 rows, the plan's 64 of 340"},
-      {kCards[0], 1024, 340, 2, true, "340 of 340"},
-      {kCards[0], 1024, 341, 2, false, "341 of 340"},
-      {kCards[0], 1024, 171, 1, false, "171 of 170 at one CTA an SM"},
-      {kCards[1], 1024, 0, 2, true, "1,024 rows, the plan's 4 of 72"},
-      {kCards[1], 16, 0, 2, true, "16 rows, the plan's 64 of 72"},
+      {kCards[0], 1024, 0, 2, true, "1,024 rows, the plan's 21 x 16 tiles = 336 of 340"},
+      {kCards[0], 16, 0, 2, true, "16 rows, the plan's 64 x 1 of 340"},
+      {kCards[0], 1024, 22, 2, false, "1,024 rows, 22 x 16 = 352 of 340"},
+      {kCards[0], 320, 64, 2, true, "320 rows, 64 x 5 = 320 of 340"},
+      {kCards[0], 384, 64, 2, false, "384 rows, 64 x 6 = 384 of 340"},
+      {kCards[0], 1024, 0, 1, false, "1,024 rows, the plan's 336 of 170 at one CTA an SM"},
+      {kCards[1], 1024, 0, 2, true, "1,024 rows, the plan's 4 x 16 = 64 of 72"},
+      {kCards[1], 16, 0, 2, true, "16 rows, the plan's 64 x 1 of 72"},
       {kCards[1], 16, 0, 1, false, "16 rows, the plan's 64 of 36 at one CTA an SM"},
-      {kCards[1], 1024, 73, 2, false, "73 of 72"},
+      {kCards[1], 1024, 5, 2, false, "1,024 rows, 5 x 16 = 80 of 72"},
       {kCards[1], 1024, 4, 0, false, "no CTA an SM"},
+      {big, 1024, 64, 2, true, "1,024 rows, 64 x 16 = 1,024, the kernel's most"},
   };
   for (const auto &c : codes) {
     expect(lp::hc8_up_codes_fit(c.card.record, c.rows, 2048, c.groups, c.ctas_per_sm) == c.fits,

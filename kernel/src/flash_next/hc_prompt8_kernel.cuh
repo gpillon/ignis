@@ -33,10 +33,11 @@
 //          tile and run by a ticket as it starts, keeps its rows' largest |x| in registers through its
 //          epilogues, adds them to the tile's in global memory (the bits' max), loads its run's
 //          columns of x back from the L2 and waits for the tile's other CTAs, then writes their
-//          codes. The state the CTAs share needs no pass to put it back: the ticket wraps, the tile's
-//          last CTA puts its arrivals back to 0 as it moves the tile's generation on, and zeroes the
-//          amax buffer of the next. That holds while the kernel never lets a dependent start before it
-//          ends (no launch_dependents).
+//          codes. Every CTA of the launch is on the card at once (codes_fit: the grid within the CTAs
+//          the card holds), so none waits for one that cannot start. The state the CTAs share needs no
+//          pass to put it back: the tile's last CTA puts its arrivals back to 0 as it moves the tile's
+//          generation on, and every CTA writes its slot whole. That holds while the kernel never lets a
+//          dependent start before it ends (no launch_dependents).
 // hc_prompt8_reference.cuh holds the kernels as #943 first shipped them, the byte-for-byte oracle.
 #pragma once
 
@@ -89,6 +90,8 @@ template <> struct Fmt<true> {
 };
 
 constexpr int kBK = 128;  // K bytes a down stage
+// GitHub #960: the most CTAs an up launch that writes x's codes takes (each its slot of row amax).
+constexpr int kMaxCodesCtas = launch_plan::kHc8UpMaxCodesCtas;
 
 // Eight warps a CTA, two CTAs an SM (Nsight Compute, #943: with four warps a CTA, 1.5 warps a
 // scheduler waited on their MMA chains and loads, the L2 at half its rate and issue at a tenth). A
@@ -131,16 +134,16 @@ static_assert(UpTile::CTAS_PER_SM * (UpTile::SMEM + 1024) <= 100 * 1024, "two up
 constexpr int kMaxTiles = 1024;
 __device__ unsigned int g_tile_done[kMaxTiles];
 
-// GitHub #960: an up launch's state while it writes x's codes (Up::x_codes): the next CTA's ticket (it
-// wraps to 0 at the launch's last CTA, atomicInc); per row tile one count, its generation (the high 32
-// bits: the times the tile's rows were done, never put back) and the CTAs arrived in it (the low 32
-// bits, put back to 0 by the tile's last CTA in the same add that moves the generation on); and the
-// tile's rows' largest |x| (the fp32 bits: a non-negative float's bits order as its value) in two
-// buffers by the generation's parity, the last CTA of one zeroing the buffer the next takes.
+// GitHub #960: an up launch's state while it writes x's codes (Up::x_codes): per row tile one count, on a
+// line of its own, its generation (the high 32 bits: the times the tile's rows were done, never put back)
+// and the CTAs arrived in it (the low 32 bits, put back to 0 by the tile's last CTA in the same add that
+// moves the generation on); and each CTA's largest |x| of its tile's rows, written whole by every launch.
 constexpr int kMaxUpTiles = kMaxRows / UpTile::BM;
-__device__ unsigned int g_up_ticket;
-__device__ unsigned long long g_up_count[kMaxUpTiles];
-__device__ unsigned int g_up_amax[2][kMaxUpTiles * UpTile::BM];
+struct alignas(128) TileCount {
+  unsigned long long v;
+};
+__device__ TileCount g_up_count[kMaxUpTiles];
+__device__ float g_up_partial[kMaxCodesCtas][UpTile::BM];
 
 __device__ __forceinline__ unsigned long long ld_acquire_gpu(const unsigned long long *p) {
   unsigned long long v;
@@ -517,21 +520,14 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
   const int warp = tid >> 5;
   const int g = lane >> 2;
   const int c = lane & 3;
-  // The CTA's row tile and run: its grid position; GitHub #960, with x's codes, its ticket, taken as it
-  // starts, so a CTA that waits for its tile's others waits only for CTAs that started before it (and
-  // will arrive) or start behind it once a CTA ahead of the tile ends.
-  int tile_y = static_cast<int>(blockIdx.y);
-  int run = static_cast<int>(blockIdx.x);
-  // kCodes: the ticket, then the tile's generation parity and whether this CTA is the tile's last.
-  __shared__ unsigned int s_word;
-  [[maybe_unused]] unsigned int generation = 0;  // the tile's before this CTA arrives (thread 0's)
+  // The CTA's row tile and run: its grid position.
+  const int tile_y = static_cast<int>(blockIdx.y);
+  const int run = static_cast<int>(blockIdx.x);
+  // GitHub #960, kCodes: the tile's generation before this CTA arrives (thread 0's), read now: it moves only
+  // once every CTA of the tile has arrived, this one among them.
+  [[maybe_unused]] unsigned int generation = 0;
   if constexpr (kCodes) {
-    if (tid == 0) s_word = atomicInc(&g_up_ticket, gridDim.x * gridDim.y - 1U);
-    __syncthreads();
-    tile_y = static_cast<int>(s_word) / groups;
-    run = static_cast<int>(s_word) % groups;
-    // Read now: it moves only once every CTA of the tile has arrived, this one among them.
-    if (tid == 0) generation = static_cast<unsigned int>(ld_acquire_gpu(&g_up_count[tile_y]) >> 32);
+    if (tid == 0) generation = static_cast<unsigned int>(ld_acquire_gpu(&g_up_count[tile_y].v) >> 32);
   }
   const int m0 = tile_y * T::BM;
   // This CTA's run of the row tile's half tiles (16 hidden columns of the four streams): [first, end)
@@ -830,9 +826,7 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
       for (int mi = 0; mi < T::MI; ++mi) row_max((warp / T::WN) * T::WARP_M + mi * 16 + g + hh * 8, amax_whole[mi][hh]);
       row_max((warp / 2) * 16 + g + hh * 8, amax_half[hh]);
     }
-    if (tid == 0) s_word = generation & 1U;
     __syncthreads();
-    const unsigned int parity = s_word;
     const int tile_rows = min(T::BM, p.rows - m0);
     // The run's columns of x, 8 a thread a step (thread tid's i-th step: chunk tid + i x THREADS of the
     // run's rows, its row and column stepped on without a division): the first kAhead steps loaded now,
@@ -861,37 +855,39 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
         step(r, col);
       }
     }
-    // The rows' amax into the tile's (this generation's buffer), then this CTA's arrival: the tile's last
-    // CTA moves the generation on (and puts the arrivals back to 0) in one add, the others wait for it.
-    unsigned int *tile_amax = g_up_amax[parity] + static_cast<size_t>(tile_y) * T::BM;
+    // This CTA's amax of the tile's rows into its own slot (a row past the call's: 0), then its arrival:
+    // the tile's last CTA moves the generation on (and puts the arrivals back to 0) in one add, the
+    // others wait for it.
+    const int cta = tile_y * static_cast<int>(gridDim.x) + run;
     if (tid < T::BM) {
-      if (tid < tile_rows && s_amax[tid] != 0U) atomicMax(&tile_amax[tid], s_amax[tid]);
+      __stcg(&g_up_partial[cta][tid], __uint_as_float(s_amax[tid]));
       __threadfence();
     }
     __syncthreads();
     if (tid == 0) {
-      const unsigned long long before = atomicAdd(&g_up_count[tile_y], 1ULL);
-      const bool last = static_cast<unsigned int>(before) + 1U == static_cast<unsigned int>(groups);
-      if (last) {
-        atomicAdd(&g_up_count[tile_y], (1ULL << 32) - static_cast<unsigned long long>(groups));
+      const unsigned long long before = atomicAdd(&g_up_count[tile_y].v, 1ULL);
+      if (static_cast<unsigned int>(before) + 1U == static_cast<unsigned int>(groups)) {
+        atomicAdd(&g_up_count[tile_y].v, (1ULL << 32) - static_cast<unsigned long long>(groups));
         __threadfence();
       } else {
-        while (static_cast<unsigned int>(ld_acquire_gpu(&g_up_count[tile_y]) >> 32) == generation) __nanosleep(32);
+        while (static_cast<unsigned int>(ld_acquire_gpu(&g_up_count[tile_y].v) >> 32) == generation) __nanosleep(32);
       }
-      s_word = last ? 1U : 0U;
+    }
+    // Final: each row's amax over the tile's CTAs' slots, then its codes multiplier; the tile's first run
+    // writes the scales.
+    if (tid < T::BM) s_amax[tid] = 0U;
+    __syncthreads();
+    const int base = tile_y * static_cast<int>(gridDim.x);
+    for (int j = tid; j < groups * T::BM; j += T::THREADS) {
+      const float v = __ldcg(&g_up_partial[base + j / T::BM][j % T::BM]);
+      if (v > 0.0F) atomicMax(&s_amax[j % T::BM], __float_as_uint(v));
     }
     __syncthreads();
-    // Final: each row's codes multiplier; the tile's last CTA writes the scales and zeroes the buffer the
-    // tile's next generation takes.
-    const bool last = s_word != 0U;
     float *s_inverse = s_scale;
     if (tid < T::BM) {
-      const float amax = __uint_as_float(__ldcg(&tile_amax[tid]));
+      const float amax = __uint_as_float(s_amax[tid]);
       s_inverse[tid] = ignis_image::e4m3_token_inverse(amax);
-      if (last) {
-        if (tid < tile_rows) p.x_scales[m0 + tid] = ignis_image::e4m3_token_scale(amax);
-        g_up_amax[parity ^ 1U][static_cast<size_t>(tile_y) * T::BM + tid] = 0U;
-      }
+      if (run == 0 && tid < tile_rows) p.x_scales[m0 + tid] = ignis_image::e4m3_token_scale(amax);
     }
     __syncthreads();
     const auto write_codes = [&](int r, int col, const uint4 &v) {

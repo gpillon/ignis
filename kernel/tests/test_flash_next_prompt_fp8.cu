@@ -1776,7 +1776,9 @@ int graph_kernels(cudaGraph_t graph) {
 //   CHUNK  a chunk's producers and every product that reads their codes, a prompt's 40 layers in order
 //          (30 GDN layers: the mix's up, qkv, z, the gated norm, out; 10 attention layers: the mix's up,
 //          q, the gate, o; 40 MoE mixes' up and shared experts), each layer's weights its own: before (the
-//          passes) and now (the producers' codes), and each graph's launches.
+//          passes), now (the producers' codes) and now with x's codes from the GDN layers' mixes alone
+//          (the attention layers' query and the shared experts quantizing x themselves), each graph's
+//          launches.
 void producer_timing() {
   cudaEvent_t t0, t1;
   cuda_ok(cudaEventCreate(&t0), "event");
@@ -1803,10 +1805,10 @@ void producer_timing() {
   {
     ProducerBuffers b(kWave);
     fn::Fp8Activations xa{static_cast<uint8_t *>(b.x_codes.p), static_cast<float *>(b.x_scales.p), kQwen4Hidden};
-    // The codes kernels' CTAs an SM, as codes_fit reads them: two (340 of 340 fit, 341 do not) or fewer.
-    std::printf("  the up kernels with x's codes: a row tile of 340 CTAs %s, of 341 %s (%u SMs)\n",
-                fn::hc_prompt8::codes_fit(kWave, kQwen4Hidden, 340) ? "fits" : "does not fit",
-                fn::hc_prompt8::codes_fit(kWave, kQwen4Hidden, 341) ? "fits" : "does not fit", device_sms());
+    // The codes kernels' CTAs an SM, as codes_fit reads them: two (a grid of 340 fits, 341 does not) or fewer.
+    std::printf("  the up kernels with x's codes: a grid of 340 CTAs %s, of 341 %s (%u SMs)\n",
+                fn::hc_prompt8::codes_fit(64, kQwen4Hidden, 340) ? "fits" : "does not fit",
+                fn::hc_prompt8::codes_fit(64, kQwen4Hidden, 341) ? "fits" : "does not fit", device_sms());
     int call = 0;
     std::vector<double> ms[5];
     for (int r = 0; r < kReps; ++r) {
@@ -1903,11 +1905,12 @@ void producer_timing() {
       fn::Batch batch;
       batch.lanes = 1;
       batch.tokens = rows;
-      // The chunk, before (`now` false) or now.
-      const auto chunk = [&](bool now) {
+      // The chunk: before (arm 0), now (1), now with x's codes from the GDN layers' mixes alone (2).
+      const auto chunk = [&](int arm) {
         int32_t rc = 0;
-        const fn::Fp8Activations *x_codes = now ? &xa : nullptr;
+        const bool now = arm != 0;
         for (const Layer &layer : layers) {
+          const fn::Fp8Activations *x_codes = arm == 1 || (arm == 2 && !layer.attention) ? &xa : nullptr;
           rc |= up_mix(b, layer.up_attn->p, hc, rows, x_codes, stream);
           const fn::Linear in{layer.in->p, 8192, kQwen4Hidden, fn::WeightFormat::Fp8RowScale};
           const fn::Linear out_w{layer.out->p, kQwen4Hidden, kOutWidth, fn::WeightFormat::Fp8RowScale};
@@ -1925,19 +1928,20 @@ void producer_timing() {
                       : -1;
             rc |= fn::fn_linear(out_w, b.att.p, rows, y_out.p, false, arena, stream, 0, true, now ? &gc : nullptr);
           }
-          rc |= up_mix(b, layer.up_mlp->p, hc, rows, x_codes, stream);
+          const fn::Fp8Activations *mlp_codes = arm == 1 ? &xa : nullptr;
+          rc |= up_mix(b, layer.up_mlp->p, hc, rows, mlp_codes, stream);
           rc |= fn::fn_shared_expert_fp8(layer.gate->p, layer.up->p, layer.down->p, kSharedHidden, kSharedInter, b.x.p, rows,
-                                         ws.p, h.p, static_cast<float *>(shared.p), stream, now);
+                                         ws.p, h.p, static_cast<float *>(shared.p), stream, mlp_codes != nullptr);
         }
         return rc;
       };
-      int kernels[2] = {};
-      std::vector<double> ms[2];
+      int kernels[3] = {};
+      std::vector<double> ms[3];
       for (int r = 0; r < kReps; ++r) {
-        for (int now = 0; now < 2; ++now) {
+        for (int now = 0; now < 3; ++now) {
           cudaGraph_t graph = nullptr;
           cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
-          const int32_t rc = chunk(now == 1);
+          const int32_t rc = chunk(now);
           cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
           check(rc == 0, std::string("timing: the chunk captures: ") + fn::fn_last_error());
           kernels[now] = graph_kernels(graph);
@@ -1957,10 +1961,11 @@ void producer_timing() {
           ms[now].push_back(elapsed / kLaunches);
         }
       }
-      const Spread before = spread_of(ms[0]), now = spread_of(ms[1]);
+      const Spread before = spread_of(ms[0]), now = spread_of(ms[1]), gdn = spread_of(ms[2]);
       std::printf("  CHUNK %5d rows, 40 layers: before %.3f [%.3f..%.3f] ms, %d launches; now %.3f [%.3f..%.3f] ms, %d "
-                  "launches\n",
-                  rows, before.median, before.low, before.high, kernels[0], now.median, now.low, now.high, kernels[1]);
+                  "launches; x codes from the GDN mixes alone %.3f [%.3f..%.3f] ms, %d launches\n",
+                  rows, before.median, before.low, before.high, kernels[0], now.median, now.low, now.high, kernels[1],
+                  gdn.median, gdn.low, gdn.high, kernels[2]);
     }
   }
   cudaStreamDestroy(stream);

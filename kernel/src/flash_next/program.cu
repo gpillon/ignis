@@ -603,11 +603,14 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
       }
     }
   }
-  // GitHub #960: on a prompt chunk of the FP8 route, each mix that can writes x's FP8 activations beside
-  // x (fn_hc_mix_after's `codes`), into the shared expert's workspace: they are its x codes on the MoE
+  // GitHub #960: on a prompt chunk of the FP8 route, a mix that can writes x's FP8 activations beside x
+  // (fn_hc_mix_after's `codes`), into the shared expert's workspace: they are its x codes on the MoE
   // sublayer, and nothing reads that workspace between a mix and the products that read x (the shared
   // expert's branch is joined before the next mix). The GDN's qkv and z, the attention's query and the
-  // shared expert read them and quantize nothing; a mix that writes none leaves them to quantize x.
+  // shared expert read them and quantize nothing; a mix that writes none leaves them to quantize x. The
+  // GDN layers' mixes write them (two passes saved a mix, qkv's and z's); the attention layers' and the
+  // MoE mixes only under IGNIS_PREFILL_PRODUCER_CODES=all: #960's timed session (RTX 5090, a 1,024-row
+  // wave) measured the up product's codes at 3.3-3.6 us against the 2.7-3.5 us of the one pass they save.
   const bool x_codes_on = batch.fp8_activations && batch.producer_codes && fn.prompt_fp8 && fn.shared_fp8 &&
                           fn.shared_fp8_workspace && launch == 0;
   MixCodes x_codes;
@@ -639,8 +642,10 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The attention sublayer.
     float *inj = injections[next_injections];
     next_injections ^= 1;
+    x_codes.written = false;  // a mix that is not asked for them writes none (fn_hc_mix_after sets it)
     if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream, launch,
-                        batch.hc_eight_bit, x_codes_on ? &x_codes : nullptr) != 0) {
+                        batch.hc_eight_bit,
+                        x_codes_on && (!layer.attention || fn.every_mix_codes) ? &x_codes : nullptr) != 0) {
       return fail_pending(where + " attention mix", fn_last_error());
     }
     pending = PendingInject{};
@@ -690,8 +695,9 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The MoE sublayer.
     float *mlp_inj = injections[next_injections];
     next_injections ^= 1;
+    x_codes.written = false;
     if (fn_hc_mix_after(g, layer.mlp_hc, pending, residual, rows, x, mlp_inj, scratch, stream, launch,
-                        batch.hc_eight_bit, x_codes_on ? &x_codes : nullptr) != 0) {
+                        batch.hc_eight_bit, x_codes_on && fn.every_mix_codes ? &x_codes : nullptr) != 0) {
       return fail(where + " MoE mix", fn_last_error());
     }
     pending = PendingInject{};
@@ -1406,9 +1412,12 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->shared_int8 = fn->prompt_int8 && shared_on;
     // GitHub #960: the products read their producers' codes unless the measurement switch
     // IGNIS_PREFILL_PRODUCER_CODES, read at each such load, keeps the passes of before: `0`; unset or
-    // `1`, they read them. The same bytes either way.
+    // `1`, they read them, x's from the GDN layers' mixes; `all`, x's from every mix. The same bytes
+    // whatever it says.
     try {
-      fn->producer_codes = ignis::named_switch("IGNIS_PREFILL_PRODUCER_CODES", true, {{"0", false}, {"1", true}});
+      const int codes = ignis::named_switch("IGNIS_PREFILL_PRODUCER_CODES", 1, {{"0", 0}, {"1", 1}, {"all", 2}});
+      fn->producer_codes = codes != 0;
+      fn->every_mix_codes = codes == 2;
     } catch (const std::invalid_argument &e) {
       *error = e.what();
       return nullptr;

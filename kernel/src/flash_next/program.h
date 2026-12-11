@@ -190,8 +190,11 @@ struct FlashNextModel {
   bool shared_fp8 = false;
   // GitHub #960: the FP8 products of its prompt chunks read the codes their activations' producer
   // wrote (Batch::producer_codes), unless the measurement switch IGNIS_PREFILL_PRODUCER_CODES=0 keeps
-  // their passes of before: the same bytes either way.
+  // their passes of before: the same bytes either way. x's codes come from the GDN layers' mixes alone
+  // (#960's timed session: the up product's codes cost more than the one pass an attention layer's or a
+  // MoE mix saves), from every mix under IGNIS_PREFILL_PRODUCER_CODES=all (`every_mix_codes`).
   bool producer_codes = true;
+  bool every_mix_codes = false;
   // GitHub #942: they take INT8 activations instead, on INT8 copies the load makes of them
   // (int8_prompt.h; Batch::fp8_activations carries either route), and the shared expert's too
   // (shared_int8), unless IGNIS_PREFILL_SHARED_FP8=0 holds it at BF16.

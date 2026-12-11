@@ -32,10 +32,11 @@
 //! the call's 8-bit products as its first wave (#943): printed only too.
 //!
 //! GitHub #960: on FP8 activations the products read the codes their
-//! activations' producers wrote (the mixes' up product, the GDN's gated
-//! norm, the attention's gate): a load that keeps the passes of before
-//! (`IGNIS_PREFILL_PRODUCER_CODES=0`) ends the served cut on the same last
-//! logits and state, bit for bit, on BF16 and on `hq-e8-2b` KV.
+//! activations' producers wrote (the GDN layers' mixes' up product, the GDN's
+//! gated norm, the attention's gate): a load that keeps the passes of before
+//! (`IGNIS_PREFILL_PRODUCER_CODES=0`), and one whose every mix writes x's codes
+//! (`all`), end the served cut on the same last logits and state, bit for bit,
+//! on BF16 and on `hq-e8-2b` KV.
 //!
 //! GitHub #933: each load runs ignis's own GDN prefill, Qwen4-35B-A3B's route
 //! by default (the vendored kernels when `IGNIS_GDN_PREFILL=vendored` names
@@ -188,22 +189,24 @@ fn a_prompts_bits_do_not_depend_on_its_cuts() {
         }
         loads.push((format!("{activations:?} activations, {kv_format:?} KV"), load));
     }
-    // GitHub #960: the FP8 loads again with the passes of before: the served cut's bits.
+    // GitHub #960: the FP8 loads again with the passes of before, and with x's codes from every mix: the
+    // served cut's bits.
     for (kv_format, served) in &fp8_served {
-        let what = format!("Qwen4-35B-A3B, FP8 activations, {kv_format:?} KV, IGNIS_PREFILL_PRODUCER_CODES=0");
-        unsafe { std::env::set_var("IGNIS_PREFILL_PRODUCER_CODES", "0") };
-        let engine = load(PrefillDenseActivations::Fp8, *kv_format, &what);
-        unsafe { std::env::remove_var("IGNIS_PREFILL_PRODUCER_CODES") };
-        let Some(engine) = engine else { return };
-        engine.prefill_graphs(Some(false)).expect("the switch");
-        let passes_served = prefill(&engine, &tokens, &cuts()[0].1, &what);
-        assert!(
-            passes_served == *served,
-            "FP8 activations on {kv_format:?} KV: the products on their producers' codes end the served cut on other bits \
-             than the passes of before ({} of {} last logits differ)",
-            passes_served.0.iter().zip(&served.0).filter(|(a, b)| a.to_bits() != b.to_bits()).count(),
-            served.0.len()
-        );
+        for codes in ["0", "all"] {
+            let what = format!("Qwen4-35B-A3B, FP8 activations, {kv_format:?} KV, IGNIS_PREFILL_PRODUCER_CODES={codes}");
+            unsafe { std::env::set_var("IGNIS_PREFILL_PRODUCER_CODES", codes) };
+            let engine = load(PrefillDenseActivations::Fp8, *kv_format, &what);
+            unsafe { std::env::remove_var("IGNIS_PREFILL_PRODUCER_CODES") };
+            let Some(engine) = engine else { return };
+            engine.prefill_graphs(Some(false)).expect("the switch");
+            let other = prefill(&engine, &tokens, &cuts()[0].1, &what);
+            assert!(
+                other == *served,
+                "{what}: the served cut on other bits than the default load's ({} of {} last logits differ)",
+                other.0.iter().zip(&served.0).filter(|(a, b)| a.to_bits() != b.to_bits()).count(),
+                served.0.len()
+            );
+        }
     }
     let mut failures = Vec::new();
     let mut controlled = 0;
