@@ -6,9 +6,11 @@
 // score's grid (flash_next/indexer.cu), the dense products' 16-bit route (fp8_linear.cu's portable
 // form, fp8_linear_tiled.cu's tiles), their FP8 route's tile (image/fp8_gemm.cu), the trellis experts'
 // 8-bit prompt route (moe_prefill_w8a8.cu) and the QSA sparse attend's prompt forms
-// (flash_next/qsa_sparse.cu). A plan reads the card from its record alone, never a constant tuned on
+// (flash_next/qsa_sparse.cu), and the hyper-connection mixes' 8-bit prompt products (#958:
+// flash_next/hc_prompt8_int8.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
-// #955 moved each plan here as it was: on every card each gives the grid its kernel launched before.
+// #955 moved each plan here as it was: on every card each gives the grid its kernel launched before, but
+// the QSA indexer's wave and its score's grid, which #950 changed.
 //
 // Host code with no CUDA header, so that test builds linked against nothing. A kernel's shape that a
 // plan reads (a tile's rows and tokens) is a constant here, and the kernel's source asserts its own
@@ -48,14 +50,45 @@ struct Grid {
 
 // ---- the QSA indexer (flash_next/indexer.cu) -------------------------------------------------------
 
-// The rows of a wave: select() prepares, scores and selects a batch's rows in waves of at most this
-// many, its scratch (select_scratch_bytes) holding one wave's queries and scores. 256 on every card
-// (#931's constant; #950 sizes it from the record).
-inline int32_t indexer_wave_rows(const DeviceRecord &) { return 256; }
-
 // The prompt score's tile on the tensor cores: a CTA's rows, and the key blocks of each of its stages.
 inline constexpr int32_t kIndexerScoreRows = 64;
 inline constexpr int32_t kIndexerScoreBlocks = 32;
+
+// The rows of the wave the load's scratch holds (select_scratch_bytes): one wave's queries and scores at
+// the load's bound, #931's 256 rows, kept so that the VRAM plan does not move (GitHub #950).
+inline constexpr int32_t kIndexerScratchWaveRows = 256;
+
+// A wave row's queries: four heads of 128 BF16 values.
+inline constexpr int64_t kIndexerQueryBytes = 4 * 128 * 2;
+
+// GitHub #950: the share of the card's L2, in eighths, that a wave fills. On the RTX 5090 at ~254,000 tokens
+// #950's sweep found the select's knee between 320 rows (81 MB of scores, 97 MB with the keys) and 384 (98 MB
+// of scores): 7/8 with a power of two takes 256 rows there, and 1,024 at 65,536 tokens, the sweep's best.
+inline constexpr int64_t kIndexerWaveL2Eighths = 7;
+
+// The rows of a wave (GitHub #950): select() prepares, scores and selects a lane's `rows` rows, whose
+// blocks number at most `blocks` and whose selections hold `width` tokens, in waves of this many, so that
+// the select reads from L2 the scores the score just wrote. The largest power of two times one score
+// tile whose footprint -- a row's scores (4 bytes a block), queries and selection (4 bytes a token), and
+// the lane's block keys (256 bytes a block) -- fits kIndexerWaveL2Eighths of the L2; one tile where none
+// does; never more than the rows, nor than `room` bytes of scratch hold of a wave's queries and scores
+// (each buffer 256-byte aligned). A power of two, so that a read changes its waves a chunk (and with them
+// its prompt graph's nodes) a few times at most.
+inline int32_t indexer_wave_rows(const DeviceRecord &d, int32_t rows, int32_t blocks, int32_t width, int64_t room) {
+  const auto aligned = [](int64_t bytes) { return (bytes + 255) / 256 * 256; };
+  const auto bytes = [&](int64_t w) {
+    return aligned(w * kIndexerQueryBytes) + aligned(w * 4 * static_cast<int64_t>(blocks));
+  };
+  const int64_t per_row = 4 * static_cast<int64_t>(blocks) + kIndexerQueryBytes + 4 * static_cast<int64_t>(width);
+  const int64_t budget = d.l2_bytes * kIndexerWaveL2Eighths / 8 - 256 * static_cast<int64_t>(blocks);
+  int32_t wave = kIndexerScoreRows;
+  while (wave < rows && 2 * wave * per_row <= budget && bytes(2 * wave < rows ? 2 * wave : rows) <= room) {
+    wave *= 2;
+  }
+  if (wave > rows) wave = rows;
+  while (wave > 1 && bytes(wave) > room) wave /= 2;
+  return wave;
+}
 
 struct IndexerScoreGrid {
   uint32_t x = 1, y = 1;  // stage groups x row tiles
@@ -64,15 +97,18 @@ struct IndexerScoreGrid {
 
 // The prompt score's grid for `rows` rows whose blocks are bounded by `bound_blocks`: one wave of CTAs
 // on the card, `ctas_per_sm` of them an SM (the kernel's occupancy, which the runtime reports), each
-// walking `span` consecutive stages of its row tile.
+// walking `span` consecutive stages of its row tile. Each row tile takes floor(SMs x CTAs an SM / row
+// tiles) CTAs, one at least (GitHub #950: #931's span, ceil(stages x row tiles / that room), could split
+// a tile into one CTA more: 172 CTAs on 170 SMs at ~254,000 tokens, a second wave of two).
 inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows,
                                            int32_t bound_blocks) {
   const int32_t stages_raw = (bound_blocks + kIndexerScoreBlocks - 1) / kIndexerScoreBlocks;
   const int32_t stages = stages_raw > 1 ? stages_raw : 1;
   const int32_t row_tiles = (rows + kIndexerScoreRows - 1) / kIndexerScoreRows;
   const int64_t room = static_cast<int64_t>(d.sms) * ctas_per_sm;
+  const int64_t parts = room / row_tiles > 1 ? room / row_tiles : 1;
   IndexerScoreGrid g;
-  g.span = static_cast<int32_t>((static_cast<int64_t>(stages) * row_tiles + room - 1) / room);
+  g.span = static_cast<int32_t>((stages + parts - 1) / parts);
   g.x = static_cast<uint32_t>((stages + g.span - 1) / g.span);
   g.y = static_cast<uint32_t>(row_tiles);
   return g;
@@ -149,11 +185,52 @@ inline uint32_t fp8_gemm_pick(uint32_t sms, uint32_t tokens, uint32_t rows) {
   return IGNIS_IMAGE_TILE_32X64;
 }
 
+// GitHub #957 (spec #954): a long plain product (one weight into BF16 or fp32, at least
+// kFp8GemmLongInputs inputs: Qwen4-35B-A3B's five dense prompt products, 2,048 and 4,096) takes the
+// default tile, 128 x 256 a CTA, where its grid gives the SMs at least 0.6 CTA each (no taller than
+// twice the tokens): its warps' 64 x 64 tiles give each operand byte the most MMAs, and over a long sum
+// that sets a busy SM's rate. 128 x 128 on 128-byte stages, one CTA an SM too, takes it from the default
+// tile where its grid's last round fills the SMs at least kFp8GemmLongHurdleTenths / 10 as well (a
+// grid's fill: its tiles over its rounds x SMs). Else fp8_gemm_pick's. The timed session of 2026-12-11
+// (the prompt FP8 test's DENSE rows, the five at 512 to 16,384 rows, the RTX 5090's 170 SMs): on whole
+// waves (16,384 rows) the default tile ran each 1.04-1.05 times as fast as 128 x 128 on 128-byte stages;
+// where the default tile's waves were 0.75 full and 128 x 128's 0.86 or 0.93 (a ratio of 1.14 or 1.23:
+// GDN qkv at 2,048 rows, z at 4,096, out at 8,192) 128 x 128 ran 3-5% faster, beyond the repeats' spread;
+// at a ratio of 1.08 (qkv at 4,096, z at 8,192) 3-4% slower; #941's 128 x 128 on two CTAs an SM was 4-8%
+// slower than the default tile from 4,096 rows. On a 36-SM card the default tile's waves fill 0.89-0.98
+// at those shapes, and it is the rule's pick there.
+inline constexpr uint32_t kFp8GemmDefaultTokens = 128;  // IGNIS_IMAGE_TILE_128X256
+inline constexpr uint32_t kFp8GemmDefaultOutputs = 256;
+inline constexpr uint32_t kFp8GemmLongInputs = IGNIS_IMAGE_GEMM_LONG_INPUTS;
+inline constexpr uint64_t kFp8GemmLongHurdleTenths = 11;
+
+inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows) {
+  constexpr uint64_t kTallest = 2;
+  constexpr uint64_t kFillTenths = 6;
+  const auto tiles_of = [&](uint64_t bm, uint64_t bn) { return (rows + bn - 1) / bn * ((tokens + bm - 1) / bm); };
+  const uint64_t wide = tiles_of(kFp8GemmDefaultTokens, kFp8GemmDefaultOutputs);
+  if (kFp8GemmDefaultTokens > kTallest * tokens || sms == 0 ||
+      wide * 10 < static_cast<uint64_t>(sms) * kFillTenths) {
+    return fp8_gemm_pick(sms, tokens, rows);
+  }
+  // 128 x 128 on 128-byte stages, 128 x 128's tokens and outputs.
+  const uint64_t narrow =
+      tiles_of(kFp8GemmTileTokens[IGNIS_IMAGE_TILE_128X128], kFp8GemmTileOutputs[IGNIS_IMAGE_TILE_128X128]);
+  const uint64_t wide_rounds = (wide + sms - 1) / sms, narrow_rounds = (narrow + sms - 1) / sms;
+  // narrow / (narrow_rounds x sms) >= hurdle x wide / (wide_rounds x sms), cross-multiplied.
+  return narrow * wide_rounds * 10 >= kFp8GemmLongHurdleTenths * wide * narrow_rounds ? IGNIS_IMAGE_TILE_128X128_K128
+                                                                                     : IGNIS_IMAGE_TILE_128X256;
+}
+
 // The tile IGNIS_IMAGE_TILE_PICK gives a call of `tokens` x `rows` outputs over `cols` inputs on the
-// card: fp8_gemm_pick's, 128 x 128 where that is a 128-byte-stage tile and `cols` is not a multiple of
-// its stage's inputs.
-inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols) {
-  const uint32_t picked = fp8_gemm_pick(static_cast<uint32_t>(d.sms), tokens, rows);
+// card: fp8_gemm_pick's (GitHub #957: fp8_gemm_pick_long's for a plain product, `plain`, of at least
+// kFp8GemmLongInputs inputs), 128 x 128 where that is a 128-byte-stage tile and `cols` is not a multiple
+// of its stage's inputs.
+inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols,
+                              bool plain = false) {
+  const auto sms = static_cast<uint32_t>(d.sms);
+  const uint32_t picked =
+      plain && cols >= kFp8GemmLongInputs ? fp8_gemm_pick_long(sms, tokens, rows) : fp8_gemm_pick(sms, tokens, rows);
   const bool wide_stages = picked == IGNIS_IMAGE_TILE_128X128_K128 || picked == IGNIS_IMAGE_TILE_128X112_K128;
   return wide_stages && cols % kFp8GemmWideStageInputs != 0 ? IGNIS_IMAGE_TILE_128X128 : picked;
 }
@@ -281,6 +358,36 @@ inline int32_t sparse_union_rows(const DeviceRecord &d) {
     }
   }
   return best;
+}
+
+// ---- the hyper-connection mixes' 8-bit prompt products (flash_next/hc_prompt8_int8.cu) -------------
+
+// The down product's tile (64 rows x 64 outputs) and its K's fixed sub-segments, the up product's tile
+// rows and the hidden columns of its whole tile (four streams each), and the up CTAs an SM's shared
+// memory holds; hc_prompt8_kernel.cuh asserts its own against them (GitHub #958).
+inline constexpr int32_t kHc8DownRows = 64;
+inline constexpr int32_t kHc8DownOutputs = 64;
+inline constexpr int32_t kHc8Segments = 8;
+inline constexpr int32_t kHc8UpRows = 64;
+inline constexpr int32_t kHc8UpColumns = 32;
+inline constexpr int32_t kHc8UpCtasPerSm = 2;
+
+// The down product's split for a call of `rows` rows: the fewest CTAs a tile, a power of two up to the
+// sub-segments, whose grid gives every SM a CTA.
+inline int32_t hc8_down_split(const DeviceRecord &d, int32_t rows, int32_t rank) {
+  const int32_t tiles = (rank / kHc8DownOutputs) * ((rows + kHc8DownRows - 1) / kHc8DownRows);
+  int32_t split = 1;
+  while (split < kHc8Segments && tiles * split < d.sms) split *= 2;
+  return split;
+}
+
+// The up product's CTAs a 64-row tile: as many as fill the card's resident slots (two CTAs an SM), at
+// most hidden / 32, each a contiguous run of the tile's hidden / 16 half tiles (GitHub #958).
+inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden) {
+  const int32_t columns = hidden / kHc8UpColumns;
+  const int32_t row_tiles = (rows + kHc8UpRows - 1) / kHc8UpRows;
+  const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
+  return slots < 1 ? 1 : slots < columns ? slots : columns;
 }
 
 }  // namespace ignis::launch_plan

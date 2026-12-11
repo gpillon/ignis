@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::chain_budget::{self, Budget, KernelShares, Read, Shares, Spent, Timed};
+use crate::chain_budget::{self, Budget, KernelShares, PromptGraphs, Read, Shares, Spent, Timed};
 use crate::client::{Endpoint, HttpEndpoint, Outcome, Request};
 use crate::expert_cache::Launched;
 use crate::round_arms::{compare, short_messages, ArmStat, Text};
@@ -204,12 +204,16 @@ pub struct Start {
 /// tokens it read (those it served from prompts read before left out): the
 /// expert bytes moved per prompt token, which shows a text that routes to
 /// fewer distinct experts than a user's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Moved {
     /// What was read: `8,192-token prompts alone`, `agent requests`.
     pub what: String,
     pub expert_bytes: u64,
     pub tokens: u64,
+    /// GitHub #951: how its server ran their prompt chunks, graphed or
+    /// eagerly; none from a server without the counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphs: Option<PromptGraphs>,
 }
 
 /// GitHub #947: where a run's long prompts come from.
@@ -941,6 +945,7 @@ fn named_reads(bursts: Vec<Read>, asked: Result<Vec<Asked>, String>) -> Result<V
         cached_tokens: asked.cached_tokens,
         first_token_ms: Some(asked.first_token_ms),
         expert_bytes: asked.expert_bytes,
+        graphs: asked.graphs,
         ..read
     });
     Ok(named.collect())

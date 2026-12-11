@@ -820,8 +820,10 @@ pub struct PrefillGraphs {
     pub on: bool,
     /// The shapes kept, one exec each.
     pub slots: u32,
-    /// Chunks whose forward ran as a graph.
+    /// Chunks whose forward ran as a graph, and (GitHub #951) eagerly: not
+    /// of a graphed shape, their graph failed, or the graphs are off.
     pub graphed: u64,
+    pub eager: u64,
     /// Execs instantiated, and updated in place from a chunk's capture.
     pub instantiated: u64,
     pub updated: u64,
@@ -855,6 +857,7 @@ pub fn flash_next_prefill_graphs(model: &Model, on: Option<bool>) -> Result<Pref
         on: out.on != 0,
         slots: out.slots,
         graphed: out.graphed,
+        eager: out.eager,
         instantiated: out.instantiated,
         updated: out.updated,
         failed: out.failed,

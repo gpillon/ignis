@@ -158,8 +158,9 @@ impl Client {
             Ok(cut) => cut,
             Err(e) => return start.errors.push(format!("the long prompts could not be made to length: {e}")),
         };
-        // GitHub #947: the expert bytes each length's prompts alone moved, and their tokens read.
-        let mut moved: Vec<(u32, u64, u64)> = Vec::new();
+        // GitHub #947: the expert bytes each length's prompts alone moved, and their tokens read;
+        // GitHub #951: and how their chunks ran.
+        let mut moved: Vec<(u32, u64, u64, Option<PromptGraphs>)> = Vec::new();
         for (&(at_once, tokens, _), set) in asked.iter().zip(sets) {
             let how = if at_once > 1 { format!("{at_once} requests at once") } else { "one request".to_string() };
             let set = match set {
@@ -176,10 +177,12 @@ impl Client {
                 requests.iter().enumerate().map(|(i, request)| {
                     let before = self.counters();
                     let (outcome, timed, log, sha256) = self.alone(request, None)?;
-                    if let Some(bytes) = prefill_bytes(&before, &self.counters()) {
+                    let after = self.counters();
+                    if let Some(bytes) = prefill_bytes(&before, &after) {
+                        let graphs = crate::small_card::graphs_between(Some(&before), Some(&after));
                         match moved.iter_mut().find(|m| m.0 == tokens) {
-                            Some(m) => (m.1, m.2) = (m.1 + bytes, m.2 + read_tokens(&outcome)),
-                            None => moved.push((tokens, bytes, read_tokens(&outcome))),
+                            Some(m) => (m.1, m.2, m.3) = (m.1 + bytes, m.2 + read_tokens(&outcome), m.3.zip(graphs).map(|(a, b)| a.plus(b))),
+                            None => moved.push((tokens, bytes, read_tokens(&outcome), graphs)),
                         }
                     }
                     if tokens == opts.long_tokens {
@@ -200,8 +203,8 @@ impl Client {
                 Err(e) => start.errors.push(format!("first token of {tokens} tokens, {how}: {}", status_of(&e))),
             }
         }
-        for (tokens, expert_bytes, read) in moved {
-            start.moved.push(Moved { what: format!("{}-token prompts alone", super::tables::grouped(u64::from(tokens))), expert_bytes, tokens: read });
+        for (tokens, expert_bytes, read, graphs) in moved {
+            start.moved.push(Moved { what: format!("{}-token prompts alone", super::tables::grouped(u64::from(tokens))), expert_bytes, tokens: read, graphs });
         }
         match reading {
             Some(Ok(set)) => self.while_reading(opts, start, &set.prompts[0]),
@@ -278,9 +281,11 @@ impl Client {
             if temperature == 0 {
                 self.count_drafts(start, "agent requests", &before);
                 // GitHub #947: what the recorded requests' prompts moved, beside the long prompts'.
-                if let Some(expert_bytes) = prefill_bytes(&before, &self.counters()).filter(|_| !outcomes.is_empty()) {
+                let after = self.counters();
+                if let Some(expert_bytes) = prefill_bytes(&before, &after).filter(|_| !outcomes.is_empty()) {
                     let tokens = outcomes.iter().map(read_tokens).sum();
-                    start.moved.push(Moved { what: "agent requests".to_string(), expert_bytes, tokens });
+                    let graphs = crate::small_card::graphs_between(Some(&before), Some(&after));
+                    start.moved.push(Moved { what: "agent requests".to_string(), expert_bytes, tokens, graphs });
                 }
             }
             let writing = (clocked && us > 0 && tokens > 0.0).then(|| tokens * 1e6 / us as f64);
@@ -428,6 +433,8 @@ pub(super) struct Asked {
     pub first_token_ms: f64,
     /// The expert bytes the server's counters say it copied host to device.
     pub expert_bytes: Option<u64>,
+    /// GitHub #951: how the server ran its prompt chunks, by its counters.
+    pub graphs: Option<PromptGraphs>,
 }
 
 /// What the profiler watches: a warm-up whose rounds end the load's own work,
@@ -467,13 +474,15 @@ fn read_alone(opts: &Options, launched: &Launched, reads: &[u32], counters: &dyn
         std::thread::sleep(opts.read_gap);
         let before = counters();
         let outcome = api.complete(&chat(format!("read-alone-{tokens}"), one_message(&set.prompts[0]), 1)).map_err(|e| format!("the {tokens}-token prompt read alone: {}", status_of(&e)))?;
-        let moved = crate::small_card::expert_between(before.as_ref(), counters().as_ref(), crate::small_card::ExpertPhase::Prefill);
+        let after = counters();
+        let moved = crate::small_card::expert_between(before.as_ref(), after.as_ref(), crate::small_card::ExpertPhase::Prefill);
         asked.push(Asked {
             tokens,
             prompt_tokens: outcome.prompt_tokens,
             cached_tokens: outcome.cached_prompt_tokens,
             first_token_ms: outcome.ttft_ms,
             expert_bytes: moved.map(|moved| moved.bytes_moved),
+            graphs: crate::small_card::graphs_between(before.as_ref(), after.as_ref()),
         });
     }
     Ok(asked)

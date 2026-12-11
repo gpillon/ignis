@@ -14,6 +14,7 @@
 //   ignis_kernel_flash_next_hc_bench [--calls 48] [--replays 20] [--sets 24] [--rows N] [--fused 0|1]
 //                                    [--fold 0|1] [--before KB] [--release 0|1] [--prefill 0|1]
 //                                    [--gemv 1 [--join 1] [--passes 2]] [--prompt8 1 [--passes 3]]
+//                                    [--stage 1 [--arms 7] [--passes 3] [--capture 1]]
 //
 // --rows times one row count only, any (for a per-kernel profile of one shape). --fused 0 times the
 // decode route with its norm in a launch of its own (fn_hc_set_decode_fused; GitHub #306).
@@ -46,6 +47,17 @@
 // "ref" columns, and the mix after a pending inject on them: a lever's before and after in one session);
 // then a line per 8-bit format with its down call's split tiles' partials summed from global memory
 // and across clusters.
+//
+// --stage 1 (GitHub #958) times the stage a prompt chunk's mixes are: at 1,024 rows (one wave), 2,048 and
+// 8,192 (a chunk's call), or --rows, each arm (--arms, a mask: 1 FP8, 2 INT8, 4 BF16) and each call (the mix,
+// after an inject, after a MoE block's combine and inject) on the route before #958 (fn_hc_set_row_norm
+// off: the norm one CTA a (row, stream) writing the normed rows, the combine on its own, the up
+// product's whole-tile runs), on #958's with the up product rebuilding the normed rows
+// (fn_hc_set_row_norm_rebuild on), and on #958's default (the normed rows written and read), alternated
+// `--passes` times, the lower and the higher (the change column: rebuilt against before); the
+// residual each call reads cycles through eight buffers, past the L2. Then each 8-bit arm's up product
+// alone on a wave in its three forms (#943's, half-tile runs, the normed rows rebuilt). --capture 1
+// instead runs each arm's three calls once on each route, eagerly, for Nsight Compute.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -395,6 +407,208 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
   return 0;
 }
 
+// GitHub #958: the --stage table (above).
+int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_next::HcWeights> &w, int calls,
+                int replays, int passes, int only_rows, int arms_mask, bool capture, cudaStream_t stream) {
+  namespace fn = ignis::flash_next;
+  namespace h8 = ignis::flash_next::hc_prompt8;
+  using fn::PromptEightBit;
+  const int sets = static_cast<int>(w.size());
+  // The 8-bit products take Qwen4-35B-A3B's rank alone; at Flash-Next's an 8-bit arm is its BF16 route.
+  const bool eight_here = kRank == 256;
+  if (eight_here) {
+    for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+      if (!fn::fn_hc_prepare_eight_bit(f)) {
+        std::fprintf(stderr, "the %s prompt products have no image on this device\n",
+                     f == PromptEightBit::Int8 ? "INT8" : "FP8");
+        return 1;
+      }
+    }
+    for (auto &set : w) {
+      void *down = nullptr, *up = nullptr;
+      CUDA_OK(cudaMalloc(&down, h8::int8_bytes(kRank, kWidth)));
+      CUDA_OK(cudaMalloc(&up, h8::int8_bytes(kWidth, kRank)));
+      if (!h8::int8_weights(set.mix_down.data, kRank, kWidth, down, stream) ||
+          !h8::int8_weights(set.mix_up.data, kWidth, kRank, up, stream)) {
+        std::fprintf(stderr, "int8_weights refused the mix's shapes\n");
+        return 1;
+      }
+      set.mix_down_int8 = down;
+      set.mix_up_int8 = up;
+    }
+    CUDA_OK(cudaStreamSynchronize(stream));
+  }
+  const auto scales_of = [](const void *payload, int rows, int cols) {
+    return static_cast<const void *>(static_cast<const uint8_t *>(payload) +
+                                     (static_cast<std::size_t>(rows) * cols + 255) / 256 * 256);
+  };
+  const PromptEightBit arms[3] = {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off};
+  const char *arm_names[3] = {"fp8", "int8", "bf16"};
+  const char *kinds[3] = {"mix", "+inject", "+combine"};
+  std::vector<int> widths = {1024, 2048, 8192};
+  if (only_rows > 0) widths = {only_rows};
+  // The residual a call reads cycles through kResiduals buffers (a graph holds as many calls), past the
+  // L2 as a chunk's residual is when its mix comes round again (the sublayer between two mixes streams
+  // its own weights): 128 MiB at 1,024 rows.
+  constexpr int kResiduals = 8;
+  for (int rows : widths) {
+    const int wave = std::min(rows, h8::kMaxRows);
+    ninfer::DeviceArena scratch(fn::fn_hc_mix_scratch_bytes(g, rows) + (1u << 20));
+    std::vector<void *> residuals(kResiduals);
+    for (int i = 0; i < kResiduals; ++i) {
+      residuals[static_cast<std::size_t>(i)] = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0F, 0x958U + 16 * i);
+    }
+    void *y = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0F, 0x1E7U + rows);
+    void *cx = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0F, 0x2E7U + rows);
+    void *w_gate = random_bf16(kHidden, 0.05F, 0x3E7U);
+    std::vector<float> shared_host(static_cast<std::size_t>(rows) * kHidden);
+    uint32_t seed = 0x4E7U;
+    for (auto &v : shared_host) v = static_cast<float>(lcg(seed) >> 8) / 16777216.0F * 2.0F - 1.0F;
+    auto *shared = static_cast<float *>(upload_bytes(shared_host.data(), shared_host.size() * 4));
+    void *acc = nullptr, *x = nullptr;
+    float *inj = nullptr;
+    CUDA_OK(cudaMalloc(&acc, static_cast<std::size_t>(rows) * kHidden * 8));
+    CUDA_OK(cudaMemset(acc, 0, static_cast<std::size_t>(rows) * kHidden * 8));
+    CUDA_OK(cudaMalloc(&x, static_cast<std::size_t>(rows) * kHidden * 2));
+    CUDA_OK(cudaMalloc(&inj, static_cast<std::size_t>(rows) * kStreams * 4));
+    std::vector<float> ones(static_cast<std::size_t>(rows) * kStreams, 1.0F);
+    auto *inj_prev = static_cast<float *>(upload_bytes(ones.data(), ones.size() * 4));
+    fn::PendingInject pending[3];
+    for (int k = 1; k < 3; ++k) {
+      pending[k].y = y;
+      pending[k].inj = inj_prev;
+    }
+    pending[2].acc = static_cast<int64_t *>(acc);
+    pending[2].shared = shared;
+    pending[2].x = cx;
+    pending[2].w_gate = w_gate;
+    int call = 0;
+    const auto mix_call = [&](int kind, PromptEightBit f) {
+      const auto &set = w[static_cast<std::size_t>(call % sets)];
+      void *hidden = residuals[static_cast<std::size_t>(call % kResiduals)];
+      ++call;
+      return kind == 0 ? fn::fn_hc_mix(g, set, hidden, rows, x, inj, scratch, stream, 0, f) == 0
+                       : fn::fn_hc_mix_after(g, set, pending[kind], hidden, rows, x, inj, scratch, stream, 0, f) == 0;
+    };
+    if (capture) {
+      // One eager call of each kind and route, FP8 (and INT8 with --arms), for Nsight Compute: the
+      // route before #958, then #958's.
+      for (int a = 0; a < 3; ++a) {
+        if ((arms_mask >> a & 1) == 0) continue;
+        for (int route = 0; route < 3; ++route) {
+          fn::fn_hc_set_row_norm(route != 0);
+          fn::fn_hc_set_row_norm_rebuild(route == 1);
+          for (int kind = 0; kind < 3; ++kind) {
+            if (!mix_call(kind, arms[a])) {
+              std::fprintf(stderr, "a call failed: %s\n", fn::fn_last_error());
+              return 1;
+            }
+            CUDA_OK(cudaStreamSynchronize(stream));
+          }
+        }
+      }
+      fn::fn_hc_set_row_norm(true);
+      fn::fn_hc_set_row_norm_rebuild(false);
+      std::printf("captured calls at %d rows\n", rows);
+    } else {
+      std::printf("stage at %d rows (GitHub #958): us a call, the lower and the higher of %d passes, the route before "
+                  "#958 (fn_hc_set_row_norm off), #958's with the up product rebuilding the normed rows "
+                  "(fn_hc_set_row_norm_rebuild on), and #958's default (the normed rows written and read)\n", rows,
+                  passes);
+      std::printf("%6s %6s %10s %14s %14s %10s %14s\n", "rows", "arm", "call", "before us", "#958 rebuilt us", "change",
+                  "#958 us");
+      const int n = std::max(kResiduals, calls * 256 / std::max(rows, 256) / 8);
+      double lo[3][3][3], hi[3][3][3];
+      for (auto &a : lo) for (auto &b : a) for (double &v : b) v = 1e30;
+      for (auto &a : hi) for (auto &b : a) for (double &v : b) v = 0.0;
+      for (int pass = 0; pass < passes; ++pass) {
+        for (int a = 0; a < 3; ++a) {
+          if ((arms_mask >> a & 1) == 0) continue;
+          for (int kind = 0; kind < 3; ++kind) {
+            for (int route = 0; route < 3; ++route) {
+              fn::fn_hc_set_row_norm(route != 0);
+              fn::fn_hc_set_row_norm_rebuild(route == 1);
+              const double us = graph_us_per_call(n, replays, stream, [&] { return mix_call(kind, arms[a]); });
+              lo[a][kind][route] = std::min(lo[a][kind][route], us);
+              hi[a][kind][route] = std::max(hi[a][kind][route], us);
+            }
+          }
+        }
+      }
+      fn::fn_hc_set_row_norm(true);
+      fn::fn_hc_set_row_norm_rebuild(false);
+      for (int a = 0; a < 3; ++a) {
+        if ((arms_mask >> a & 1) == 0) continue;
+        for (int kind = 0; kind < 3; ++kind) {
+          std::printf("%6d %6s %10s %6.2f-%-7.2f %6.2f-%-7.2f %+9.1f%% %6.2f-%-7.2f\n", rows, arm_names[a], kinds[kind],
+                      lo[a][kind][0], hi[a][kind][0], lo[a][kind][1], hi[a][kind][1],
+                      100.0 * (lo[a][kind][1] / lo[a][kind][0] - 1.0), lo[a][kind][2], hi[a][kind][2]);
+        }
+      }
+      // The up product alone on one wave, its three forms: #943's (the normed rows, whole-tile runs),
+      // the half-tile runs, and #958's (the normed rows rebuilt from the residual, half-tile runs).
+      if (eight_here) {
+        void *act = random_bf16(static_cast<std::size_t>(wave) * kRank, 0.5F, 0x3C0U + rows);
+        void *normed = random_bf16(static_cast<std::size_t>(wave) * kWidth, 2.0F, 0x2C0U + rows);
+        std::vector<float> inv_host(static_cast<std::size_t>(wave) * kStreams, 0.7F);
+        auto *inv_rms = static_cast<float *>(upload_bytes(inv_host.data(), inv_host.size() * 4));
+        std::vector<float> part_host(static_cast<std::size_t>(wave) * kStreams * kStreams, 0.5F);
+        auto *part = static_cast<float *>(upload_bytes(part_host.data(), part_host.size() * 4));
+        const char *forms[3] = {"normed, whole runs", "normed, half runs", "rebuilt, half runs"};
+        for (int a = 0; a < 2; ++a) {
+          if ((arms_mask >> a & 1) == 0) continue;
+          const PromptEightBit f = arms[a];
+          const bool int8 = f == PromptEightBit::Int8;
+          double up_lo[3] = {1e30, 1e30, 1e30}, up_hi[3] = {0, 0, 0};
+          for (int pass = 0; pass < passes; ++pass) {
+            for (int form = 0; form < 3; ++form) {
+              const double us = graph_us_per_call(std::max(calls, 8), replays, stream, [&] {
+                const auto &set = w[static_cast<std::size_t>(call % sets)];
+                ++call;
+                h8::Up u;
+                u.act = static_cast<const __nv_bfloat16 *>(act);
+                u.rows = wave;
+                u.hidden = kHidden;
+                u.rank = kRank;
+                u.w_codes = static_cast<const uint8_t *>(int8 ? set.mix_up_int8 : set.mix_up.data);
+                u.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(set.mix_up_int8) +
+                                                              h8::int8_scales_offset(kWidth, kRank))
+                                  : scales_of(set.mix_up.data, kWidth, kRank);
+                if (form == 2) {
+                  // One wave's residual, as warm in the L2 as `normed` is: the norm wrote both just before.
+                  u.residual = static_cast<const __nv_bfloat16 *>(residuals[0]);
+                  u.inv_rms = inv_rms;
+                  u.norm_w = static_cast<const __nv_bfloat16 *>(set.hc_norm);
+                } else {
+                  u.normed = static_cast<const __nv_bfloat16 *>(normed);
+                }
+                u.whole_runs = form == 0;
+                u.inject_part = part;
+                u.x = static_cast<__nv_bfloat16 *>(x);
+                u.inj = inj;
+                return h8::launch_up(f, u, stream) && cudaGetLastError() == cudaSuccess;
+              });
+              up_lo[form] = std::min(up_lo[form], us);
+              up_hi[form] = std::max(up_hi[form], us);
+            }
+          }
+          for (int form = 0; form < 3; ++form) {
+            std::printf("%6d %6s up alone on a wave of %d rows, %-20s %6.2f-%-7.2f\n", rows, arm_names[a], wave,
+                        forms[form], up_lo[form], up_hi[form]);
+          }
+        }
+        for (void *p : {act, normed, static_cast<void *>(inv_rms), static_cast<void *>(part)}) CUDA_OK(cudaFree(p));
+      }
+    }
+    for (void *p : residuals) CUDA_OK(cudaFree(p));
+    for (void *p : {y, cx, w_gate, static_cast<void *>(shared), acc, x, static_cast<void *>(inj),
+                    static_cast<void *>(inj_prev)}) {
+      CUDA_OK(cudaFree(p));
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -408,6 +622,9 @@ int main(int argc, char **argv) {
   bool join = false;
   int passes = 2;
   bool prompt8 = false;
+  bool stage = false;
+  bool capture = false;
+  int arms_mask = 7;
   for (int i = 1; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--calls") == 0) {
       calls = std::max(1, std::atoi(argv[i + 1]));
@@ -435,6 +652,12 @@ int main(int argc, char **argv) {
       passes = std::max(1, std::atoi(argv[i + 1]));
     } else if (std::strcmp(argv[i], "--prompt8") == 0) {
       prompt8 = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--stage") == 0) {
+      stage = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--capture") == 0) {
+      capture = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--arms") == 0) {
+      arms_mask = std::atoi(argv[i + 1]) & 7;
     }
   }
   // ignis_moe_prepare prepares the FP8 linear too; the unfolded combine needs the MoE ops'.
@@ -464,6 +687,11 @@ int main(int argc, char **argv) {
               kRank, calls, sets);
   if (prompt8) {
     const int rc = prompt8_bench(g, w, calls, replays, passes, only_rows, stream);
+    CUDA_OK(cudaStreamDestroy(stream));
+    return rc;
+  }
+  if (stage) {
+    const int rc = stage_bench(g, w, calls, replays, passes, only_rows, arms_mask, capture, stream);
     CUDA_OK(cudaStreamDestroy(stream));
     return rc;
   }
