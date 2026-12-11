@@ -238,6 +238,10 @@ pub struct IgnisPrefillOptions {
     /// MTP head needs them on a multimodal span that continues a sequence: the
     /// head's row there rotates where the target's hidden did.
     pub mrope_previous: *const i32,
+    /// GitHub #951: the tokens of the sequence's next span if the caller
+    /// sends it next, as it would cut it now, or 0 for none known: a hint a
+    /// Flash-Next program readies that span's prompt chunk graph by.
+    pub next_span_tokens: u32,
 }
 
 /// Opaque `struct ignis_media_embedding` (GitHub #178).
@@ -473,11 +477,13 @@ mod tests {
     /// `next_prompt_token`, so `size` alone no longer tells the layout before
     /// it from the layout after; GitHub #287's `keeps_scores` follows it,
     /// GitHub #620's `out_span_hidden` them and GitHub #624's
-    /// `mrope_previous` that. The leaf pins the same numbers
-    /// (kernel/include/ignis_step.h), as for the decode options.
+    /// `mrope_previous` that, GitHub #951's `next_span_tokens` that. The
+    /// leaf pins the same numbers (kernel/include/ignis_step.h), as for the
+    /// decode options.
     #[test]
     fn the_prefill_options_mirror_is_the_leaf_structs_layout() {
-        assert_eq!(std::mem::size_of::<IgnisPrefillOptions>(), 248);
+        assert_eq!(std::mem::size_of::<IgnisPrefillOptions>(), 256);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, next_span_tokens), 248);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, mrope_previous), 240);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, out_reasoning_redirected), 200);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, drafter_floor), 208);

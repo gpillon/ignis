@@ -204,6 +204,12 @@ pub(crate) mod ffi {
         /// none. Appended at the end: the struct grew by one uint32 and its
         /// tail padding.
         pub prefill_hc_activations: u32,
+        /// GitHub #951: on a Flash-Next program's load, the VRAM plan's line
+        /// for its prompt chunk graphs in bytes
+        /// ([`crate::vram::prefill_graphs_line`]), which the execs it keeps
+        /// and readies take no more of at once; 0 on every other load. In
+        /// the tail padding.
+        pub prefill_graph_bytes: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -695,6 +701,8 @@ fn load_options(
             prefill_dense_activations: 0,
             // GitHub #944: and so are the hyper-connection mixes'.
             prefill_hc_activations: 0,
+            // GitHub #951: its prompt chunks run no graphs.
+            prefill_graph_bytes: 0,
             // GitHub #846: no expert of its own.
             expert_format: 0,
             mtp_expert_format: 0,
@@ -1502,6 +1510,14 @@ pub struct FlashNextLoadShape {
     pub solo_narrow_tokens: u32,
 }
 
+/// GitHub #951: the VRAM plan's line for a Flash-Next program's prompt chunk
+/// graphs under `speculation` ([`crate::vram::prefill_graphs_line`]), which
+/// the leaf holds its execs to.
+fn prefill_graph_line(speculation: Option<FlashNextSpeculation>) -> u32 {
+    let line = crate::vram::prefill_graphs_line(speculation.map(|s| s.backend()));
+    u32::try_from(line).expect("the prompt chunk graphs' line fits a uint32")
+}
+
 /// A Flash-Next load's options: its decode lanes, its borrowed residency
 /// (null when only planning), its speculation (spec flash-next/07), its
 /// rotary table (ADR 0059) and its vision (GitHub #557: the envelope, the
@@ -1571,6 +1587,8 @@ fn flash_next_options(
         // GitHub #934: set from the shape (`with_solo_narrow_tokens`).
         solo_narrow_tokens: 0,
         prefill_hc_activations: 0,
+        // GitHub #951: set from the shape's speculation (`prefill_graphs_line`).
+        prefill_graph_bytes: 0,
     }
 }
 
@@ -1725,6 +1743,8 @@ pub fn load_flash_next(
     )?;
     // GitHub #934: the chunk its buffers are carved at in the residency's solo block, if any.
     options.solo_narrow_tokens = solo_narrow_tokens;
+    // GitHub #951: the plan's line for its prompt chunk graphs, the most their execs take at once.
+    options.prefill_graph_bytes = prefill_graph_line(speculation);
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
     let mut tensors = tensors;
     if let Some(head) = mtp {
@@ -2569,6 +2589,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scales), 248);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scale_layers), 256);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, solo_narrow_tokens), 260);
+        // GitHub #951: then the prompt chunk graphs' line, a uint32 in the padding.
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_graph_bytes), 268);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_column_cost), 224);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_step_cost), 228);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_threshold), 232);

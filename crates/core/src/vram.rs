@@ -153,7 +153,11 @@ pub const PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
 pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 
 /// What a Flash-Next program's load whose chunks run as graphs keeps of
-/// them: every shape's exec, in whole pages.
+/// them: every shape's exec, in whole pages. GitHub #951: the leaf holds the
+/// execs it keeps and readies within it at once
+/// (`ignis_model_load_options::prefill_graph_bytes`,
+/// `kernel/src/flash_next/prefill_graph.h`): the driver gives back nothing an
+/// exec took, so the line is what the execs ever need at once.
 pub fn prefill_graph_bytes() -> u64 {
     (u64::from(PREFILL_GRAPH_SLOTS) * PREFILL_GRAPH_EXEC_BYTES).div_ceil(PREFILL_GRAPHS_PAGE_BYTES)
         * PREFILL_GRAPHS_PAGE_BYTES

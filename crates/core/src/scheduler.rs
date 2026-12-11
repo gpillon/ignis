@@ -733,6 +733,18 @@ pub trait Compute: Send + Sync {
     /// for a retry.
     fn prefill_step(&self, jobs: &[PrefillJob]) -> Result<Vec<PrefillOutcome>, ComputeError>;
 
+    /// [`Compute::prefill_step`] with, for each job, its request's **next
+    /// span** (GitHub #951): the tokens of the job that request's next call
+    /// carries if the scheduler sends it alone next, as it would cut it now
+    /// (the solo read's width, the publish point), or 0 for none known.
+    /// A hint: a backend may ready that span's work while it runs this one,
+    /// and the span that comes is the one it runs. `next_spans` may be
+    /// shorter than `jobs` (no hint for the rest). By default dropped.
+    fn prefill_step_next(&self, jobs: &[PrefillJob], next_spans: &[u32]) -> Result<Vec<PrefillOutcome>, ComputeError> {
+        let _ = next_spans;
+        self.prefill_step(jobs)
+    }
+
     /// Run one decode round over every running lane. Returns, per job in
     /// order, the [`DecodeOutcome`]: the tokens the round committed for that
     /// lane (one, or a run under speculation) and, when the request finished

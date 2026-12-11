@@ -2539,7 +2539,7 @@ pub fn render_prefill_graphs(out: &mut String, graphs: &PrefillGraphCounters) {
         out,
         "ignis_prefill_graph_exec_bytes",
         "gauge",
-        "Device memory the kept prompt chunk graph execs took at their instantiation, now and at the peak since the load, which the VRAM plan's prefill_graphs line plans for.",
+        "Device memory of the prompt chunk graph execs: the kept ones' now, and at the peak what the driver took for them since the load, which it keeps for later execs, held within the VRAM plan's prefill_graphs line.",
     );
     for (at, bytes) in [("now", graphs.exec_bytes), ("peak", graphs.peak_exec_bytes)] {
         let _ = writeln!(out, "ignis_prefill_graph_exec_bytes{{at=\"{at}\"}} {bytes}");
