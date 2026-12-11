@@ -59,7 +59,8 @@
 //               launch's CTAs share reset by each); at Flash-Next's hidden (2,560) too; INT8 and a raw
 //               call refused. fn_hc_mix_after with MixCodes: every wave's codes the pass's and x
 //               unchanged at 9, 16, 1,029 and 2,048 rows with an inject or a combine pending, written
-//               set; a call of 8 rows, the INT8 format, Off and the frozen kernels write none; a
+//               set at 1,029 and 2,048 rows; a call of 9 or 16 rows (too few slots in the mix's scratch for
+//               its up CTAs' row amax), of 8 rows, the INT8 format, Off and the frozen kernels write none; a
 //               captured call replays its eager codes.
 //
 // sm_120a for FP8 (its image is the sm_120a set's). GPU test (ADR 0006): no SKIP_RETURN_CODE, a
@@ -1570,14 +1571,20 @@ void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
                                 " pending, " + std::to_string(rows) + " rows";
       const Out without = mix_call(f, rows, kind, false);
       const Out with = mix_call(f, rows, kind, true);
-      check(with.written, label + ": the codes are written");
+      // A call of 16 rows or fewer writes none: its mix's scratch (`down`, 512 bytes a row) holds too few
+      // slots for its up CTAs' row amax (the plan's 64 CTAs a tile, 256 bytes each); its products then
+      // quantize x, the same bytes.
+      const bool expect = rows > 16;
+      check(with.written == expect, label + (expect ? ": the codes are written" : ": no codes are written"));
       check(with.x == without.x && with.h == without.h && with.acc == without.acc &&
                 std::memcmp(with.inj.data(), without.inj.data(), with.inj.size() * 4) == 0,
             label + ": x, the residual, the accumulator and the inject weights are the call without codes'");
-      auto *d_xw = upload(with.x);
-      check(with.codes == pass_codes(d_xw, rows, kHidden),
-            label + ": x's codes and scales are ignis_image_quantize_tokens' of x, byte for byte");
-      cudaFree(d_xw);
+      if (expect) {
+        auto *d_xw = upload(with.x);
+        check(with.codes == pass_codes(d_xw, rows, kHidden),
+              label + ": x's codes and scales are ignis_image_quantize_tokens' of x, byte for byte");
+        cudaFree(d_xw);
+      }
     }
   }
   {
@@ -1585,8 +1592,15 @@ void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
     cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     const Out eager = mix_call(f, kRows, 2, true);
     const Out replayed = mix_call(f, kRows, 2, true, stream);
-    check(replayed.written && replayed.codes == eager.codes && replayed.x == eager.x,
-          "x codes: a captured fn_hc_mix_after replays its eager codes and x");
+    check(replayed.written, "x codes: a captured fn_hc_mix_after writes the codes");
+    check(replayed.x == eager.x, "x codes: a captured fn_hc_mix_after replays its eager x");
+    check(replayed.codes == eager.codes, "x codes: a captured fn_hc_mix_after replays its eager codes and scales");
+    {
+      auto *d_xr = upload(replayed.x);
+      check(replayed.codes == pass_codes(d_xr, kRows, kHidden),
+            "x codes: a captured fn_hc_mix_after's codes are ignis_image_quantize_tokens' of its x");
+      cudaFree(d_xr);
+    }
     cudaStreamDestroy(stream);
   }
   // None written: a call of 8 rows (the decode route), the INT8 format, Off, the frozen kernels.
