@@ -94,8 +94,9 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 #define IGNIS_IMAGE_TILE_128X112_K128 5u /* 8 warps, 90 KiB, one */
 /* GitHub #957, round 2: a plain product (one weight, BF16 or fp32 out; not the SwiGLU) in the persistent
  * form: one CTA an SM walks the call's tiles of 128 tokens x up to 256 outputs, 8 warps multiplying
- * and 4 loading 64-byte stages into a ring as deep as the SM's shared memory holds (4 stages, 98 KiB,
- * on an RTX 50 card), the next tile's loads under this one's stores. In stride: the tiles of the
+ * and the loads of 64-byte stages into a ring as deep as the SM's shared memory holds (4 stages, 98 KiB,
+ * on an RTX 50 card), the next tile's loads under this one's stores (GitHub #957, round 3: TMA boxes one
+ * thread issues; 4 warps' 16-byte copies under the measurement switch IGNIS_FP8_W8A8_TMA=0). In stride: the tiles of the
  * default tile's grid, a CTA every grid-th; balanced: each CTA an equal share of the call's 32-output
  * slabs. The same bits as every other tile. */
 #define IGNIS_IMAGE_TILE_PERSISTENT 6u
