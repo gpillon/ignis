@@ -138,7 +138,7 @@ of a request that arrives during the read.
 
 - **The wait.** A request that arrives while a prompt is read alone waits for
   the span in flight to end, then, if its prompt fits the solo width,
-  [overtakes](#overtakes) the prompt: its own read starts at the prefill chunk
+  [overtakes](#overtakes) the prompt: its own read starts as any read does
   and goes on as the long one's does, and the long one goes on at the prefill
   chunk while the short one decodes. Its first token comes up to one span
   later than its own read.
@@ -151,17 +151,26 @@ of a request that arrives during the read.
   did; at 1 s the NVFP4 file would fall to 4,096-token spans, a 65,536-token
   read of about 15 s instead of 5.2 s. A slower card, a 36-SM 16 GB one,
   takes wider spans than it would at 1 s.
-- **The width adapts to the read.** The read's first span is the prefill
-  chunk, and the server times it, its wall time with the expert copies in it.
-  Each later span takes the widest of 4096, 8192, 12288 and 16384, up to the
-  width the load kept, whose time the read's own spans predict within the
-  bound: a width at least the latest span's at that span's time a token, the
-  copies counted again for every token, the most it can take; any width from
-  the line through the latest spans of two widths, the time a token adds,
-  at most one width past the widest the read has timed. Every span is timed,
-  so the width follows the card and the context: a card that reads slower
-  takes narrower spans, and the width narrows as the context grows and the
-  indexer and the attention cost more a token. No card's constant is read.
+- **The width adapts to the read.** The server times every span a prompt
+  read alone takes, its wall time with the expert copies in it, and keeps the
+  times for the load's later reads. Each span takes the widest of 4096, 8192,
+  12288 and 16384, up to the width the load kept, whose time the spans timed
+  so far put within the bound: the read's latest span, or a span of the load
+  that started no earlier in its prompt, at its time a token where the width
+  is wider (the copies counted again for every token, the most it can take);
+  or the line through the read's latest spans of two widths, the time a token
+  adds, at most one width past the widest the read has timed. A width is
+  refused while the read's latest span, no wider, took longer than the bound,
+  and from a prompt's first token while a first span no wider did. The
+  load's first read has nothing timed: its first span is the prefill chunk,
+  and on the RTX 5090 held to a 16 GB card's plan it climbs 2,048, 4,096,
+  12,288, then 16,384, since a narrow span's time a token overstates a wide
+  one's there. A later read takes its widths from the load's times from its
+  first span on: 16,384 from the first token there, as a fixed 16,384 reads.
+  Every span is timed, so the width follows the card and the context: a card
+  that reads slower takes narrower spans, and the width narrows as the
+  context grows and the indexer and the attention cost more a token. No
+  card's constant is read.
 - **The fallback.** Before a read has timed a span wider than the chunk,
   `--model-prefill-chunk-solo-wait` (`model.prefill_chunk_solo_wait`, in
   percent of the prefill chunk, 200 by default) also allows the widths within
@@ -170,14 +179,16 @@ of a request that arrives during the read.
   whose first chunk takes more than half the bound but where the copies make
   a wider span cost less than its tokens say. 100 allows nothing wider until
   the spans' times do.
-- **The bits.** A read's first span is the prefill chunk, and a span wider
-  than it starts at a multiple of 2,048 tokens, past the first 2,048: the
-  spans the widths were proven on, each giving the bits a read in 2,048-token
-  chunks gives, on every KV format
-  ([#952](https://github.com/gpillon/ignis/issues/952)). A narrow span that
-  starts elsewhere (after a reused prefix, or an image cut) ends on that grid
-  so the next may be wide, and a request that overtakes enters at the chunk.
-  A width you name is read the same way, at that width.
+- **The bits.** A span wider than the prefill chunk starts at the prompt's
+  first token on hq-e8-2b KV, or at a multiple of 2,048 tokens past the first
+  2,048: the spans the widths were proven on, each giving the bits a read in
+  2,048-token chunks gives
+  ([#952](https://github.com/gpillon/ignis/issues/952)). On BF16 KV a span
+  from the first token moves the bits, so a read's first span there is the
+  prefill chunk. A narrow span that starts elsewhere (after a reused prefix
+  off the grid, or an image cut) ends on that grid so the next may be wide.
+  A width you name is read the same way, at that width: from the first token
+  on hq-e8-2b, after the first chunk on BF16 KV.
 - **What `auto` keeps at load.** The widest of 16384, 12288, 8192, 4096 and
   2048 above the prefill chunk, within the context, whose plan keeps the
   loan: the experts offloaded and lent beside the staging ring, and the expert

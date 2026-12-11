@@ -557,8 +557,9 @@ impl EngineShape {
 
     /// How a solo read of this loaded shape cuts its spans (GitHub #946,
     /// [`ignis_core::solo_read::SoloRead`]): on Qwen4-35B-A3B at a solo width
-    /// wider than the chunk, its first span at the chunk and a wider one on
-    /// the grid its widths are proven on (decision F of spec #954); under
+    /// wider than the chunk, its first span at the chunk, or on hq-e8-2b KV at
+    /// a width proven from the prompt's first token, and a wider one on the
+    /// grid its widths are proven on (decision F of spec #954); under
     /// `auto` (`adaptive`, the setting before the load resolved it) each
     /// later one the widest proven width up to the solo width whose time the
     /// read's timed spans predict within `prefill_solo_wait_ms`, the widths
@@ -566,11 +567,19 @@ impl EngineShape {
     /// has timed one wider. `None` elsewhere: the 27B, Flash-Next, a load at
     /// one width.
     pub fn solo_read(&self, family: ignis_core::compute::ModelFamily, adaptive: bool) -> Option<ignis_core::solo_read::SoloRead> {
-        use ignis_core::compute::{QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};
+        use ignis_core::compute::{QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B, QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};
         let (chunk, solo) = (self.prefill_chunk, self.solo_width());
         if family != ignis_core::compute::ModelFamily::Qwen4_35bA3b || solo <= chunk {
             return None;
         }
+        // GitHub #946, the owner's option (b): on BF16 KV every width moves
+        // the bits from a first span's end, so its first span is the chunk.
+        let first: Vec<u32> = match self.kv_format {
+            ignis_core::KvFormat::HqE8_2b => {
+                QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B.iter().copied().filter(|&width| width > chunk && width <= solo).collect()
+            }
+            ignis_core::KvFormat::Bf16 => Vec::new(),
+        };
         let adapt = adaptive.then(|| {
             let widths: Vec<u32> = QWEN4_PROVEN_SOLO_WIDTHS.iter().copied().filter(|&width| width > chunk && width <= solo).collect();
             let fallback = widths
@@ -587,7 +596,7 @@ impl EngineShape {
         });
         // A width the load kept that no proven width is at or below: one width, as named.
         let adapt = adapt.filter(|adapt| !adapt.widths.is_empty());
-        Some(ignis_core::solo_read::SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, adapt })
+        Some(ignis_core::solo_read::SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, first, adapt })
     }
 
     /// The values the 27B's adaptation starts from (ADR 0063): this
@@ -3489,15 +3498,23 @@ mod tests {
         let adapt = |widths: &[u32], wait_ms, fallback| SoloAdapt { widths: widths.to_vec(), wait: Duration::from_millis(wait_ms), fallback };
         assert_eq!(
             kept(16_384, 1000, 200).solo_read(qwen4, true),
-            Some(SoloRead { grid: 2048, adapt: Some(adapt(&[4096, 8192, 12_288, 16_384], 1000, 4096)) })
+            Some(SoloRead { grid: 2048, first: vec![4096, 8192, 12_288, 16_384], adapt: Some(adapt(&[4096, 8192, 12_288, 16_384], 1000, 4096)) })
         );
         assert_eq!(
             kept(8192, 500, 100).solo_read(qwen4, true),
-            Some(SoloRead { grid: 2048, adapt: Some(adapt(&[4096, 8192], 500, 2048)) }),
+            Some(SoloRead { grid: 2048, first: vec![4096, 8192], adapt: Some(adapt(&[4096, 8192], 500, 2048)) }),
             "a ratio of 100 falls back to the chunk"
         );
         assert_eq!(kept(16_384, 1000, 800).solo_read(qwen4, true).and_then(|read| read.adapt).map(|adapt| adapt.fallback), Some(16_384));
-        assert_eq!(kept(16_384, 1000, 200).solo_read(qwen4, false), Some(SoloRead { grid: 2048, adapt: None }), "named");
+        assert_eq!(
+            kept(16_384, 1000, 200).solo_read(qwen4, false),
+            Some(SoloRead { grid: 2048, first: vec![4096, 8192, 12_288, 16_384], adapt: None }),
+            "named: on hq-e8-2b from the prompt's first token"
+        );
+        // GitHub #946: on BF16 KV a read's first span is the chunk, named or adapting.
+        let bf16 = |solo| EngineShape { kv_format: ignis_core::KvFormat::Bf16, ..kept(solo, 1000, 200) };
+        assert_eq!(bf16(16_384).solo_read(qwen4, false), Some(SoloRead { grid: 2048, first: Vec::new(), adapt: None }));
+        assert_eq!(bf16(16_384).solo_read(qwen4, true).map(|read| read.first), Some(Vec::new()));
         assert_eq!(kept(2048, 1000, 200).solo_read(qwen4, true), None, "at the chunk: one width");
         for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
             assert_eq!(kept(8192, 1000, 200).solo_read(family, true), None, "{family:?}");

@@ -29,7 +29,8 @@
 //!
 //! GitHub #946: the adaptive solo width cuts a read alone into spans of
 //! several widths, each from the 2,048-token grid after a first span at the
-//! chunk (or a narrow one to the grid after a reused prefix): those cuts are
+//! chunk (or a narrow one to the grid after a reused prefix), or on hq-e8-2b
+//! from a first span of a width proven from the first token: those cuts are
 //! held to the served cut too, on the control and two served routes.
 //!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's),
@@ -277,13 +278,22 @@ const ADAPTIVE_CUTS: [(&str, &[usize]); 4] = [
     ("after a reused prefix, to the grid", &[1408, 640, WIDEST, 320]),
 ];
 
+/// GitHub #946, the owner's option (b): on hq-e8-2b KV a later read's first
+/// span takes a width proven from the prompt's first token, the load's timed
+/// spans putting it within the bound, and the read goes on in spans of the
+/// widths its own times allow, wider or narrower.
+const FIRST_WIDE_CUTS: [(&str, &[usize]); 2] = [
+    ("wide from the first token, then narrowing", &[12_288, 4096, CHUNK, 320]),
+    ("wide from the first token, narrowed to the chunk, wide again", &[8192, CHUNK, 8192, 320]),
+];
+
 /// GitHub #946 (decision F of spec #954): a prompt read alone under the
 /// adaptive solo width ends on the bits of the served cut whatever widths its
 /// spans took, as each proven width alone does: the control on BF16 KV, and
 /// the served hq-e8-2b KV under the trellis file's default products and
 /// mixes and under FP8 ones, each cut of [`ADAPTIVE_CUTS`] held to the served
-/// cut on every load, the last logits at every span end the two share and
-/// the state at the end.
+/// cut on every load, and each of [`FIRST_WIDE_CUTS`] on the hq-e8-2b ones,
+/// the last logits at every span end the two share and the state at the end.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
 fn an_adaptive_read_s_mixed_widths_give_the_served_cut_s_bits() {
@@ -320,7 +330,8 @@ fn an_adaptive_read_s_mixed_widths_give_the_served_cut_s_bits() {
         };
         engine.prefill_graphs(Some(false)).expect("the switch");
         let served = read_in_spans(&engine, &tokens, &solo_cut(CHUNK, 0), &format!("{what}, the served cut"));
-        for (name, cut) in ADAPTIVE_CUTS {
+        let first_wide: &[(&str, &[usize])] = if kv_format == KvFormat::HqE8_2b { &FIRST_WIDE_CUTS } else { &[] };
+        for &(name, cut) in ADAPTIVE_CUTS.iter().chain(first_wide) {
             let moved = Moved::of(&read_in_spans(&engine, &tokens, cut, &format!("{what}, {name}")), &served);
             println!("{what}, {name} {cut:?} against the served cut: {moved}");
             if !moved.held() {

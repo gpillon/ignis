@@ -13,8 +13,9 @@
 //!    token stream). While no lane is decode-ready the chunk is the wider
 //!    `solo_chunk_tokens` instead (GitHub #489), chosen anew every advance;
 //!    under `solo_read` (GitHub #946) a read's first span is the prefill
-//!    chunk and each later one as wide as its own timed spans predict within
-//!    a wait bound (`crate::solo_read`).
+//!    chunk, or a proven width on a KV format whose first span may be wide,
+//!    and each span as wide as its own timed spans or the load's predict
+//!    within a wait bound (`crate::solo_read`).
 //!    A lane is decode-ready from the end of its request's prefill until the
 //!    request ends, holding a lane or waiting for one; a suspended one is
 //!    not, and restored onto a lane it is again.
@@ -1034,6 +1035,12 @@ impl ConcreteScheduler {
         // the prefill chunk and within the solo width, the fallback between.
         if let Some(read) = &config.solo_read {
             assert!(read.grid > 0, "a solo read's grid must be non-zero");
+            let (chunk, solo) = (config.serving_chunk_tokens, config.solo_chunk_tokens.unwrap_or(0));
+            assert!(
+                read.first.windows(2).all(|pair| pair[0] < pair[1]) && read.first.iter().all(|&width| width > chunk && width <= solo),
+                "a solo read's first-span widths ({:?}) must ascend above the prefill chunk ({chunk}) to at most the solo width ({solo})",
+                read.first
+            );
             if let Some(adapt) = &read.adapt {
                 let (chunk, solo) = (config.serving_chunk_tokens, config.solo_chunk_tokens.unwrap_or(0));
                 assert!(
@@ -1268,7 +1275,7 @@ impl ConcreteScheduler {
                 let Some(took) = read.in_flight(narrow, width, &r.span_times, &self.width_times) else {
                     return 0;
                 };
-                read.next_width(narrow, solo_width, start, width, total - start, &r.span_times, took)
+                read.next_width(narrow, solo_width, start, width, total - start, &r.span_times, &self.width_times, took)
             }
             None => solo_width,
         };
@@ -5791,13 +5798,14 @@ impl Scheduler for ConcreteScheduler {
             }
         };
         // GitHub #946: a lone job's span is its read's: the prefill chunk
-        // first, then as wide as its timed spans allow. A call shared by
+        // or a first-span width first, then as wide as the read's timed
+        // spans and the load's allow. A call shared by
         // several jobs is no read's span alone: each at the prefill chunk.
         let width = match (self.config.solo_read.as_ref().filter(|_| solo_read), batch.as_slice()) {
             (Some(read), &[i]) => {
                 let r = &self.requests[i];
                 let left = r.input.tokens.len() as u32 - r.prefill_progress;
-                read.span_width(narrow, solo_width, r.prefill_progress, left, &r.span_times)
+                read.span_width(narrow, solo_width, r.prefill_progress, left, &r.span_times, &self.width_times)
             }
             _ => width,
         };
@@ -6207,7 +6215,7 @@ impl Scheduler for ConcreteScheduler {
                         // alone is a span of its read, timed.
                         if jobs.len() == 1 {
                             r.span_times.record(job.tokens.len() as u32, took);
-                            self.width_times.record(job.tokens.len() as u32, took);
+                            self.width_times.record(job.tokens.len() as u32, job.start_position, took);
                         }
                         // GitHub #238: a decision's answer, off the one
                         // chunk that asked for it. Held on the request
