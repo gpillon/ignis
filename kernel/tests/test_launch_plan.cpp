@@ -909,6 +909,31 @@ void hc8_case() {
     expect(lp::hc8_up_codes_fit(c.card.record, c.rows, 2048, c.groups, c.ctas_per_sm) == c.fits,
            at(c.card, std::string("HC up product's x codes, ") + c.what + (c.fits ? ": fit" : ": do not fit")));
   }
+  // GitHub #958, round 4: the up tile on the down's codes, hidden 2,048. A half tile is 64 rows x 16 columns
+  // (128 a row tile) or 128 x 8 (256); the busiest CTA's half tiles, ceil(halves / groups), decide: 128 rows
+  // where no more than the 64-row tile's and past one 64-row tile.
+  const struct {
+    const Card &card;
+    int32_t rows, groups128, tile_rows;
+    const char *what;
+  } tiles[] = {
+      {kCards[0], 1024, 42, 128, "1,024 rows: 340 / 8 = 42 CTAs, ceil(256 / 42) = 7 against ceil(128 / 21) = 7"},
+      {kCards[0], 512, 85, 128, "512 rows: 340 / 4 = 85, ceil(256 / 85) = 4 against ceil(128 / 42) = 4"},
+      {kCards[0], 300, 113, 64, "300 rows: 340 / 3 = 113, ceil(256 / 113) = 3 against ceil(128 / 68 capped 64) = 2"},
+      {kCards[0], 64, 128, 64, "64 rows: one 64-row tile reads the weights once either way"},
+      {kCards[0], 65, 128, 128, "65 rows: 340 capped at 128, 2 against 2, the weights read once, not twice"},
+      {kCards[1], 1024, 9, 128, "1,024 rows: 72 / 8 = 9, ceil(256 / 9) = 29 against ceil(128 / 4) = 32"},
+      {kCards[1], 512, 18, 128, "512 rows: 72 / 4 = 18, ceil(256 / 18) = 15 against ceil(128 / 9) = 15"},
+      {kCards[1], 100, 72, 128, "100 rows: 72, ceil(256 / 72) = 4 against ceil(128 / 36) = 4"},
+      {kCards[1], 150, 36, 64, "150 rows: 72 / 2 = 36, ceil(256 / 36) = 8 against ceil(128 / 24) = 6"},
+  };
+  for (const auto &c : tiles) {
+    const int32_t groups = lp::hc8_up_groups(c.card.record, c.rows, 2048, lp::kHc8UpWideRows);
+    const int32_t rows = lp::hc8_up_rows(c.card.record, c.rows, 2048);
+    expect(groups == c.groups128 && rows == c.tile_rows,
+           at(c.card, std::string("HC up tile, ") + c.what + ": got " + std::to_string(groups) +
+                          " CTAs a 128-row tile, a tile of " + std::to_string(rows) + " rows"));
+  }
 }
 
 // The down product's form (#958, round 3) at rank 256, width 8,192: the busiest SM's shared-memory bytes,

@@ -15,8 +15,8 @@ void launch_down(const Down &p, const DownPlan &plan, bool reference, cudaStream
   launch_down_kernel<false>(p, plan, reference, stream);
 }
 
-void launch_up(const Up &p, int32_t count, bool reference, cudaStream_t stream) {
-  launch_up_kernel<false>(p, count, reference, stream);
+void launch_up(const Up &p, int32_t count, int32_t tile_rows, bool reference, cudaStream_t stream) {
+  launch_up_kernel<false>(p, count, tile_rows, reference, stream);
 }
 
 }  // namespace ignis::flash_next::hc_prompt8::fp8_unit

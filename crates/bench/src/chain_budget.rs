@@ -1333,6 +1333,8 @@ mod tests {
                     "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_up_kernel<(bool)0, (bool)0, (bool)1>(ignis::flash_next::hc_prompt8::Up, int, int)",
                     // GitHub #958 round 3: the 8-bit down product's wide tile.
                     "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_down_wide_kernel<(bool)0, (int)128>(ignis::flash_next::hc_prompt8::Down)",
+                    // GitHub #958 round 4: the 8-bit up product's 128-row tile on the down's codes.
+                    "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_up_kernel<(bool)0, (bool)0, (bool)0, (bool)1, (int)128>(ignis::flash_next::hc_prompt8::Up, int, int)",
                 ],
             ),
             (
