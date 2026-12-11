@@ -1024,10 +1024,16 @@ RTX 30 or RTX 40 card runs some tensor-core forms at half the rate of others, an
 a kernel the sm_8x prefill work or the 27B's MTP head on those cards (#627) added
 uses only the full-rate ones, INT8 and HMMA with an f16 accumulator, or the CUDA
 cores alone. `mk/full-rate-kernels.txt` is the one place that lists
-the covered kernels and the declared exceptions: #488's in the prompt prefill,
-and #642's, the vendored small-T attention over hq-e8-2b the target's decode
-and the MTP head's rounds share. The check dumps the `sm_86` SASS with
-`cuobjdump` (the CUDA toolkit's, wherever nvcc is) and refuses a covered kernel
+the kernels the rule names and the declared exceptions: #488's, the prompt prefill's, the older
+sparse and dense attend kernels', the DFlash2 window attention's and the image kernels',
+#642's, the vendored small-T attention over hq-e8-2b the target's decode
+and the MTP head's rounds share, and #884's. The rule holds every kernel of the `86` cubin
+(#948), listed or not: a kernel in no line is held as a `cuda` one, so a new kernel of any
+source that holds a refused form fails the build by name, and only an `exempt` line leaves a kernel
+as it is. The two prompt routes of spec #926 kept off 8.x by a guard in code (`score_mma_kernel`,
+`pair_prompt_attend_kernel`) each have a `cuda` line, so the check holds the guard: their `86`
+code carries no MMA. The check dumps the `sm_86` SASS with
+`cuobjdump` (the CUDA toolkit's, wherever nvcc is) and refuses a kernel
 that holds HMMA with an f32 accumulator, any BF16, TF32 or FP8/FP6/FP4 form, a
 warpgroup or tensor-memory MMA or a form it does not know, or that holds no
 integer MMA where the list asks for it; the refusal names the kernel and the
@@ -1052,10 +1058,10 @@ is not in its file. A kernel that predates the rule and stays as it is takes an
 `exempt` line whose comment names the issue that decided it, never a reason of
 its own: #488's, #642's, and #884's, Qwen4-35B-A3B's expert GEMMs, which #862
 left as they are when it opened the model to these cards. A form the rule refuses is fixed in the
-kernel, not excused in the list. A route that needs a refused form, such as the tensor cores' fp32
+kernel, not excused in the list; the line is only for a kernel that must be present (`cuda`, `mma`), and the check refuses an unlisted one that holds a refused form with no line at all. A route that needs a refused form, such as the tensor cores' fp32
 accumulator, runs where the card's capability puts it outside the rule (`kernel/src/full_rate.h`, compute
 capability 12.0 and up, where that accumulator measured half rate too; spec #926's prompt routes), keeps the route of before on 8.x, and compiles its
-kernel's body for 12.0 and up alone, a trap in the 8.x code; where the list can name its file, the
+kernel's body for 12.0 and up alone, a trap in the 8.x code; the
 kernel takes a `cuda` line, so the check holds that guard. The selftest (`make cuda-build-check-selftest`)
 runs the whole rule on SASS text and needs no GPU or CUDA toolkit, and its passing dump follows the list, so a new line needs no selftest edit; to run the
 check by hand on a build, `IGNIS_CUDA_ARCHITECTURES='86;120a' bash
