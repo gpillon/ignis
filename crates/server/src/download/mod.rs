@@ -509,6 +509,8 @@ mod tests {
         // where the trellis file is chosen.
         for (generation, (major, minor), chosen, nvfp4_refused) in [
             ("Ampere", (8, 6), [t, t, t, t, t, t], "model_above_gpu_generation"),
+            // #953: 8.0 is Ampere, in a build that carries `80`.
+            ("Ampere 8.0", (8, 0), [t, t, t, t, t, t], "model_above_gpu_generation"),
             ("Ada", (8, 9), [t, t, t, t, t, t], "model_above_gpu_generation"),
             ("Blackwell", (12, 0), [t, t, t, n, n, n], "model_above_card_class"),
         ] {

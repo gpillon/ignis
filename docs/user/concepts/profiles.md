@@ -33,7 +33,12 @@ card's total memory from NVML and takes the built-in profile of its class,
 20 GiB up to 28 GiB, `rtx5090` from
 28 to 40 GiB, `rtxpro6000` from 88 to 104 GiB. The log line
 `ignis.config.source` names the profile chosen and
-the total it was chosen by. To skip the layer entirely and run on the hardcoded
+the total it was chosen by. From 0.12.0, on a card split into MIG instances the
+total is the instance's own, the one the server runs on, so an instance takes
+the profile of its own class; 0.11.3 read the whole card's total there, where
+it could read one
+([ADR 0115](../../adr/0115-a-mig-instance-answers-for-its-own-memory.md)).
+To skip the layer entirely and run on the hardcoded
 defaults, name `none`. A name that is not defined is refused with the list of
 the ones that are.
 
