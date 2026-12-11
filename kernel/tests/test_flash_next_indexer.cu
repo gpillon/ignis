@@ -61,6 +61,7 @@
 #include "ignis_moe.h"
 #include "ignis_seq_internal.h"
 #include "flash_next_test_geometry.h"
+#include "indexer_digest.cuh"
 #include "moe_fixture.h"
 
 #include <algorithm>
@@ -733,6 +734,155 @@ void prompt_route_at_length(const fn::Geometry &g, cudaStream_t stream, RouteSta
   }
 }
 
+// GitHub #950: the prompt route's bits are #931's whatever the card's waves. Cold reads of 16,384,
+// 65,536 and 253,952 tokens on the indexer bench's synthetic state, in waves of the plan's rows (this
+// card's) and of 64 rows: every score's bits and every row's selection digested
+// (kernel/tests/indexer_digest.cuh) equal the digests 9dd6d52d's bench printed for its waves of 256
+// rows (#931's score kernel and five-pass select). The digests carry 64 bits each; a test's own
+// derivation could not give them, so they are the recorded output of the build before.
+void prompt_route_as_931(cudaStream_t stream) {
+  struct Recorded {
+    int32_t tokens;
+    unsigned long long scores, selection;
+  };
+  // 9dd6d52d's ignis_kernel_flash_next_indexer_prompt_bench 1 digest, on the RTX 5090, 2026-12-11.
+  constexpr Recorded kRecorded[] = {{16384, 0xccb0fa14aa9ba383ULL, 0xe4e289c32d201137ULL},
+                                    {65536, 0xaed32acc2ecef211ULL, 0x429b90522ed56674ULL},
+                                    {253952, 0x18c25b26dd2df445ULL, 0xc199e2be98c77e95ULL}};
+  indexer_digest::Synthetic synthetic;
+  for (const Recorded &r : kRecorded) {
+    const auto plan = [&](int32_t tokens, int32_t max_blocks) {
+      return ix::prompt_wave_rows(synthetic.g, tokens, max_blocks);
+    };
+    const auto small = [](int32_t tokens, int32_t) { return std::min<int32_t>(tokens, 64); };
+    for (const auto &[name, wave] : {std::make_pair("the plan's waves", std::function<int32_t(int32_t, int32_t)>(plan)),
+                                     std::make_pair("waves of 64 rows", std::function<int32_t(int32_t, int32_t)>(small))}) {
+      const indexer_digest::Digests got = indexer_digest::cold_read(synthetic, r.tokens, wave, stream);
+      char line[200];
+      std::snprintf(line, sizeof(line), "%d tokens in %s: scores %016llx, selection %016llx; #931's %016llx, %016llx",
+                    r.tokens, name, got.scores, got.selection, r.scores, r.selection);
+      std::printf("  prompt route as #931's: %s\n", line);
+      check(got.scores == r.scores && got.selection == r.selection,
+            std::string("prompt route: ") + line + ": not #931's bits");
+    }
+  }
+}
+
+// GitHub #950: the prompt select's one read against today's five passes (select_blocks_passes, the
+// oracle), token lists and counts bit for bit, on synthetic score rows built to reach each of its
+// ways (ix::SelectPath): rows held in shared memory and rows listed above a sampled threshold, near
+// the boundary between them and at 65,536 blocks on an odd stride; a sample that misjudges its row
+// (its sampled pieces, ix::select_sample_block, hold the row's highest scores, or its lowest while
+// higher ones sit elsewhere) and the counts that recover it; a k-th largest of zero (an all-zero row,
+// fewer positive scores than the budget); more than the list's room of exactly equal scores; ties at
+// the k-th; NaN, -0 and negative scores (key 0); and columns past a row's blocks holding scores that
+// would be selected if read. Each way must be reached.
+void select_one_read(const fn::Geometry &g, cudaStream_t stream) {
+  struct Case {
+    const char *what;
+    int32_t position, rows, stride_pad;
+    int kind;
+  };
+  enum Kind { Random, Locality, AllZero, FewPositive, EightLevels, DiscreteTies, SampleHigh, SampleLow };
+  const Case cases[] = {
+      {"just past the budget", 2051, 16, 0, Random},
+      {"held, 4,000 blocks", 16000, 8, 0, Random},
+      {"held, eight levels", 16000, 8, 0, EightLevels},
+      {"held, all zero", 12000, 4, 0, AllZero},
+      {"across the held bound", 32757, 16, 0, Random},
+      {"listed, 20,000 blocks", 80000, 8, 0, Random},
+      {"listed, 65,536 blocks on an odd stride", 262140, 4, 5, Random},
+      {"listed, the high scores at the end", 120000, 4, 0, Locality},
+      {"listed, all zero", 80000, 4, 0, AllZero},
+      {"listed, 300 positive", 80000, 4, 0, FewPositive},
+      {"listed, eight levels", 80000, 4, 0, EightLevels},
+      {"listed, ties at the k-th", 80000, 8, 0, DiscreteTies},
+      {"listed, the sample holds the highest", 80000, 4, 0, SampleHigh},
+      {"listed, the sample holds the lowest", 80000, 4, 0, SampleLow},
+  };
+  int32_t max_rows = 0, max_stride = 0;
+  for (const Case &c : cases) {
+    max_rows = std::max(max_rows, c.rows);
+    max_stride = std::max(max_stride, (c.position + c.rows) / 4 + c.stride_pad);
+  }
+  DeviceBytes d_scores(static_cast<std::size_t>(max_rows) * max_stride * 4);
+  DeviceBytes d_tok[2] = {DeviceBytes(static_cast<std::size_t>(max_rows) * kWidth * 4),
+                          DeviceBytes(static_cast<std::size_t>(max_rows) * kWidth * 4)};
+  DeviceBytes d_cnt[2] = {DeviceBytes(max_rows * 4), DeviceBytes(max_rows * 4)};
+  DeviceBytes d_pos(4), d_slot(4), d_paths(ix::kSelectPaths * 4);
+  upload(d_slot, std::vector<int32_t>{0});
+  MOE_CUDA(cudaMemset(d_paths.p, 0, d_paths.bytes));
+  uint64_t seed = 0;
+  for (const Case &c : cases) {
+    const int32_t stride = (c.position + c.rows) / 4 + c.stride_pad;
+    std::vector<float> s(static_cast<std::size_t>(c.rows) * stride, 3.0e38F);  // past a row's blocks: never read
+    for (int32_t r = 0; r < c.rows; ++r) {
+      const int32_t blocks = (c.position + r + 1) / 4;
+      float *row = &s[static_cast<std::size_t>(r) * stride];
+      const auto u = [&](int32_t b) { return 0.5F * (hash_uniform(0x950A, ++seed + b, 1.0F) + 1.0F); };  // [0, 1)
+      std::vector<bool> sampled(blocks, false);
+      if (blocks > ix::kResidentBlocks) {
+        const int32_t pieces = ix::select_sample_pieces(blocks);
+        for (int32_t i = 0; i < pieces; ++i) {
+          for (int32_t e = 0; e < ix::kSamplePiece; ++e) sampled[ix::select_sample_block(i, pieces, blocks) + e] = true;
+        }
+      }
+      for (int32_t b = 0; b < blocks; ++b) {
+        const float v = u(b);
+        switch (c.kind) {
+        case Random: {  // relu's zeros, and a few scores the key reads as 0
+          const uint32_t h = hash_u32(0x950B, seed + b) % 1000;
+          row[b] = h < 60 ? 0.0F : h == 60 ? -0.0F : h == 61 ? std::nanf("") : h == 62 ? -v : v * 8.0F;
+          break;
+        }
+        case Locality: row[b] = b >= blocks - 2000 ? 4.0F + v : v; break;
+        case AllZero: row[b] = 0.0F; break;
+        case FewPositive: row[b] = hash_u32(0x950C, seed + b) % blocks < 300 ? v + 0.01F : 0.0F; break;
+        case EightLevels: row[b] = static_cast<float>(hash_u32(0x950D, seed + b) % 8); break;
+        case DiscreteTies: row[b] = static_cast<float>(hash_u32(0x950E, seed + b) % 5000) * 0.001F; break;
+        case SampleHigh: row[b] = sampled[b] && b % ix::kSamplePiece < 4 ? 100.0F + 100.0F * v : v; break;
+        case SampleLow: row[b] = !sampled[b] && hash_u32(0x950F, seed + b) % 6 == 0 ? 100.0F + 0.5F * v : v; break;
+        default: break;
+        }
+      }
+    }
+    upload(d_scores, s);
+    upload(d_pos, std::vector<int32_t>{c.position});
+    fn::Batch b;
+    b.lanes = 1;
+    b.tokens = c.rows;
+    b.slots = d_slot.as<int32_t>();
+    b.positions = d_pos.as<int32_t>();
+    b.max_visible = c.position + c.rows;
+    std::vector<int32_t> tok[2], cnt[2];
+    for (int form = 0; form < 2; ++form) {
+      MOE_CUDA(cudaMemsetAsync(d_tok[form].p, 0x5A, d_tok[form].bytes, stream));
+      if (form == 0) {
+        IX_OK(ix::select_blocks_passes(g, b, 0, c.rows, d_scores.as<float>(), stride, d_tok[0].as<int32_t>(),
+                                       d_cnt[0].as<int32_t>(), stream));
+      } else {
+        IX_OK(ix::select_blocks(g, b, 0, c.rows, d_scores.as<float>(), stride, d_tok[1].as<int32_t>(),
+                                d_cnt[1].as<int32_t>(), stream, d_paths.as<int32_t>()));
+      }
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      tok[form] = download<int32_t>(d_tok[form].p, static_cast<std::size_t>(c.rows) * kWidth);
+      cnt[form] = download<int32_t>(d_cnt[form].p, c.rows);
+    }
+    check(tok[1] == tok[0] && cnt[1] == cnt[0],
+          std::string("one-read select, ") + c.what + ": the token lists or counts differ from the five passes'");
+  }
+  const auto paths = download<int32_t>(d_paths.p, ix::kSelectPaths);
+  const char *names[ix::kSelectPaths] = {"held",        "listed",           "underflow",        "overflow",
+                                         "k-th zero",   "listed at level 1", "listed at level 2", "k-th at level 3"};
+  std::string line, missing;
+  for (int p = 0; p < ix::kSelectPaths; ++p) {
+    line += std::string(p == 0 ? "" : ", ") + names[p] + " " + std::to_string(paths[p]);
+    if (paths[p] == 0) missing += std::string(" ") + names[p];
+  }
+  std::printf("  one-read select against the five passes: rows by way: %s\n", line.c_str());
+  check(missing.empty(), "one-read select: no row went the way(s):" + missing);
+}
+
 }  // namespace
 
 int main() {
@@ -1145,6 +1295,7 @@ int main() {
   if (g_tensor_cores) {
     RouteStats length_routes;
     prompt_route_at_length(g, d.stream, &length_routes);
+    prompt_route_as_931(d.stream);
     int prompt_rows = 0;
     for (const Row &rec : recorded) prompt_rows += rec.position < 4096 && (rec.lane == 1 || rec.position >= 2051);
     std::printf("  prompt route: %d recorded rows checked; scores within %.2f of their derived bounds; %d block(s) differ "
@@ -1173,6 +1324,9 @@ int main() {
     check(refused != nullptr && std::string(refused).find("compute capability 12.0") != std::string::npos,
           "below compute capability 12.0 a prompt call under the flag is refused by name");
   }
+
+  // GitHub #950: the prompt select's one read, on rows built to reach each of its ways.
+  select_one_read(g, d.stream);
 
   std::printf("  %d recorded rows checked; scores within %.2f of their derived bounds; queries %zu / %zu bit-exact, "
               "%zu past the element bound; %d block(s) differ from the module, all at documented ties\n",

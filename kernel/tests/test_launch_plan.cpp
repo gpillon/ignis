@@ -1,17 +1,19 @@
 // GitHub #955 (spec #954): the launch plans of the prompt kernels spec #954 changes -- OURS. Each plan
 // is a pure function of the device record (kernel/src/launch_plan.h): the QSA indexer's wave and its
 // prompt score's grid, the dense products' 16-bit route (the tiled form's tile, the portable form's
-// grid), their FP8 route's tile, the trellis experts' 8-bit prompt route and the QSA sparse attend's
-// prompt forms. Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
+// grid), their FP8 route's tile, the trellis experts' 8-bit prompt route, the QSA sparse attend's
+// prompt forms and the hyper-connection mixes' 8-bit products (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
 // with 32 MiB of L2 (the RTX 5060 Ti's figures, the card spec #954 projects onto), at the shapes the
 // stages run; every expected value is worked out by hand from the rule each plan states, and on the
-// RTX 5090 it is the grid each kernel launched before #955.
+// RTX 5090 it is the grid each kernel launched before #955, but the QSA indexer's wave and its score's
+// grid, which #950 changed (their cases say from what).
 //
 // Pure host logic, built without any CUDA library (kernel/tests/CMakeLists.txt links nothing), so this
 // test can create no CUDA context: it runs on a card another process holds, and on a host with none.
 
 #include "launch_plan.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -44,13 +46,43 @@ constexpr lp::ExpertsW8a8Set kFlashNextExperts{2560, 640, false};
 
 std::string at(const Card &card, const std::string &what) { return std::string(card.name) + ": " + what; }
 
-// The QSA indexer: a wave of 256 rows on both cards (today's constant, #950 makes it follow the L2), and
-// the prompt score's grid, one wave of CTAs whatever the card: each CTA walks `span` stages of 32
-// blocks of its 64-row tile, span = ceil(stages x row tiles / (SMs x CTAs an SM)). The score's
-// 80 KiB of shared memory holds one CTA an SM on both (the occupancy the runtime reports, an input).
+// The QSA indexer. A prompt chunk's wave follows the card's L2 (GitHub #950): the largest power of two
+// times one 64-row score tile whose footprint -- a row's scores (4 bytes a block), queries (1 KiB) and
+// selection (2,051 tokens of 4 bytes), 4 x blocks + 9,228 bytes, and the lane's block keys (256 bytes a
+// block) -- fits 7/8 of the L2 (RTX 5090: 88,080,384 bytes; the 36-SM card: 29,360,128), one tile where
+// none does, at most the rows and what the scratch room holds (each of the queries' and the scores'
+// buffers 256-byte aligned). The load's scratch keeps a 256-row wave at the load's bound. The prompt
+// score's grid is one wave of CTAs: each row tile takes floor(SMs x CTAs an SM / row tiles) CTAs (at
+// least one), each walking span = ceil(stages / that) stages of 32 blocks. The score's 80 KiB of shared
+// memory holds one CTA an SM on both cards (the occupancy the runtime reports, an input).
 void indexer_case() {
-  for (const Card &card : kCards) {
-    expect(lp::indexer_wave_rows(card.record) == 256, at(card, "the indexer's wave is 256 rows"));
+  constexpr int64_t kAny = int64_t{1} << 40;  // a scratch that holds any wave
+  const struct {
+    const Card &card;
+    int32_t rows, blocks;
+    int64_t room;
+    int32_t wave;
+    const char *what;
+  } waves[] = {
+      // ~254,000 tokens, 63,488 blocks: 263,180 bytes a row, keys 16,252,928.
+      {kCards[0], 2048, 63488, kAny, 256, "253,952 tokens: 71,827,456 bytes left; 256 rows take 67,374,080, 512 do not"},
+      {kCards[1], 2048, 63488, kAny, 64, "253,952 tokens: 13,107,200 left, less than one tile's 16,843,520: one tile"},
+      // 65,536 tokens, 16,384 blocks: 74,764 a row, keys 4,194,304.
+      {kCards[0], 2048, 16384, kAny, 1024, "65,536 tokens: 83,886,080 left; 1,024 rows take 76,558,336, 2,048 do not"},
+      {kCards[1], 2048, 16384, kAny, 256, "65,536 tokens: 25,165,824 left; 256 rows take 19,139,584, 512 do not"},
+      // 16,384 tokens, 4,096 blocks: 25,612 a row, keys 1,048,576.
+      {kCards[0], 2048, 4096, kAny, 2048, "16,384 tokens: 87,031,808 left; the chunk's 2,048 rows take 52,453,376"},
+      {kCards[1], 2048, 4096, kAny, 1024, "16,384 tokens: 28,311,552 left; 1,024 rows take 26,226,688, 2,048 do not"},
+      // The scratch: one 256-row wave at 16,384 blocks (262,144 + 16,777,216 bytes) holds 256 rows, not 512.
+      {kCards[0], 2048, 16384, 17039360, 256, "65,536 tokens in a scratch of one 256-row wave: 256"},
+      // A lane's few rows: a verify pass's 16, a round's 4 lanes, a chunk's last 100.
+      {kCards[0], 16, 63488, kAny, 16, "a verify pass's 16 rows: all of them"},
+      {kCards[1], 4, 63488, kAny, 4, "a round's 4 rows: all of them"},
+      {kCards[0], 100, 16384, kAny, 100, "a chunk's last 100 rows: all of them"},
+  };
+  for (const auto &c : waves) {
+    const int32_t got = lp::indexer_wave_rows(c.card.record, c.rows, c.blocks, 2051, c.room);
+    expect(got == c.wave, at(c.card, std::string("indexer wave, ") + c.what + ": got " + std::to_string(got)));
   }
   const struct {
     const Card &card;
@@ -59,17 +91,22 @@ void indexer_case() {
     int32_t span;
     const char *what;
   } cases[] = {
-      // A 2,048-token chunk's last wave at 65,536 tokens: 16,384 blocks, 512 stages, 4 row tiles.
-      {kCards[0], 256, 16384, 40, 4, 13, "65,536 tokens: span ceil(2,048 / 170) = 13, 40 x 4 CTAs"},
-      {kCards[1], 256, 16384, 9, 4, 57, "65,536 tokens: span ceil(2,048 / 36) = 57, 9 x 4 CTAs"},
-      // About 254,000 tokens: 63,500 blocks, 1,985 stages.
-      {kCards[0], 256, 63500, 43, 4, 47, "254,000 tokens: span ceil(7,940 / 170) = 47, 43 x 4 CTAs"},
-      {kCards[1], 256, 63500, 9, 4, 221, "254,000 tokens: span ceil(7,940 / 36) = 221, 9 x 4 CTAs"},
+      // A 2,048-token chunk's last 256-row wave at 65,536 tokens: 16,384 blocks, 512 stages, 4 row tiles.
+      {kCards[0], 256, 16384, 40, 4, 13, "65,536 tokens: 42 CTAs a tile, span ceil(512 / 42) = 13, 40 x 4 CTAs"},
+      {kCards[1], 256, 16384, 9, 4, 57, "65,536 tokens: 9 CTAs a tile, span ceil(512 / 9) = 57, 9 x 4 CTAs"},
+      // About 254,000 tokens: 63,500 blocks, 1,985 stages; #931's span (47) split a tile into 43, 172 CTAs.
+      {kCards[0], 256, 63500, 42, 4, 48, "254,000 tokens: span ceil(1,985 / 42) = 48, 42 x 4 = 168 CTAs"},
+      {kCards[1], 256, 63500, 9, 4, 221, "254,000 tokens: span ceil(1,985 / 9) = 221, 9 x 4 CTAs"},
+      {kCards[1], 64, 63500, 36, 1, 56, "254,000 tokens, one tile: span ceil(1,985 / 36) = 56, 36 CTAs"},
       // 4,096 tokens: 1,024 blocks, 32 stages.
-      {kCards[0], 256, 1024, 32, 4, 1, "4,096 tokens: 128 stage tiles fit one wave, span 1"},
-      {kCards[1], 256, 1024, 8, 4, 4, "4,096 tokens: span ceil(128 / 36) = 4, 8 x 4 CTAs"},
+      {kCards[0], 256, 1024, 32, 4, 1, "4,096 tokens: span ceil(32 / 42) = 1, 32 x 4 CTAs"},
+      {kCards[1], 256, 1024, 8, 4, 4, "4,096 tokens: span ceil(32 / 9) = 4, 8 x 4 CTAs"},
+      // The plan's waves: 1,024 rows at 65,536 tokens, 2,048 at 16,384 (#931's span gave 176 and 192 CTAs).
+      {kCards[0], 1024, 16384, 10, 16, 52, "1,024 rows at 65,536 tokens: span ceil(512 / 10) = 52, 10 x 16 CTAs"},
+      {kCards[0], 2048, 4096, 5, 32, 26, "2,048 rows at 16,384 tokens: span ceil(128 / 5) = 26, 5 x 32 CTAs"},
+      {kCards[1], 1024, 4096, 2, 16, 64, "1,024 rows at 16,384 tokens: span ceil(128 / 2) = 64, 2 x 16 CTAs"},
       // A wave's tail of 100 rows (2 row tiles) and one row with no block yet (one stage).
-      {kCards[0], 100, 16384, 74, 2, 7, "a 100-row tail: span ceil(1,024 / 170) = 7, 74 x 2 CTAs"},
+      {kCards[0], 100, 16384, 74, 2, 7, "a 100-row tail: span ceil(512 / 85) = 7, 74 x 2 CTAs"},
       {kCards[1], 1, 0, 1, 1, 1, "one row, no block: one stage, one CTA"},
   };
   for (const auto &c : cases) {
@@ -77,6 +114,8 @@ void indexer_case() {
     expect(g.x == c.x && g.y == c.y && g.span == c.span,
            at(c.card, std::string("indexer score, ") + c.what + ": got " + std::to_string(g.x) + " x " +
                           std::to_string(g.y) + ", span " + std::to_string(g.span)));
+    expect(static_cast<int64_t>(g.x) * g.y <= std::max<int64_t>(c.card.record.sms, g.y),
+           at(c.card, std::string("indexer score, ") + c.what + ": more CTAs than one wave"));
   }
 }
 
@@ -255,6 +294,32 @@ void sparse_prompt_case() {
   }
 }
 
+// GitHub #958: the hyper-connection mixes' 8-bit prompt products at Qwen4-35B-A3B's geometry (rank 256,
+// hidden 2,048), a call of 16, 512 and 1,024 rows (a wave). The down product's split: the fewest CTAs a
+// tile, a power of two up to 8, whose grid of (256 / 64) x ceil(rows / 64) tiles gives every SM a CTA.
+// The up product's CTAs a 64-row tile: two an SM over the row tiles, at most 2,048 / 32 = 64.
+void hc8_case() {
+  const struct {
+    const Card &card;
+    int32_t rows, split, groups;
+    const char *what;
+  } cases[] = {
+      {kCards[0], 1024, 4, 21, "1,024 rows: 64 tiles x 4 = 256 CTAs; 340 / 16 = 21 a row tile"},
+      {kCards[0], 512, 8, 42, "512 rows: 32 tiles x 8 = 256 (x 4 = 128 < 170); 340 / 8 = 42"},
+      {kCards[0], 16, 8, 64, "16 rows: 4 tiles x 8 = 32, the most; 340 capped at 64"},
+      {kCards[1], 1024, 1, 4, "1,024 rows: 64 tiles >= 36 SMs; 72 / 16 = 4"},
+      {kCards[1], 512, 2, 9, "512 rows: 32 x 2 = 64 >= 36; 72 / 8 = 9"},
+      {kCards[1], 16, 8, 64, "16 rows: 4 x 8 = 32 < 36, the most; 72 capped at 64"},
+  };
+  for (const auto &c : cases) {
+    const int32_t split = lp::hc8_down_split(c.card.record, c.rows, 256);
+    const int32_t groups = lp::hc8_up_groups(c.card.record, c.rows, 2048);
+    expect(split == c.split && groups == c.groups,
+           at(c.card, std::string("HC 8-bit products, ") + c.what + ": got split " + std::to_string(split) + ", " +
+                          std::to_string(groups) + " up CTAs a row tile"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -264,6 +329,7 @@ int main() {
   fp8_gemm_long_case();
   experts_w8a8_case();
   sparse_prompt_case();
+  hc8_case();
   if (failures != 0) {
     std::fprintf(stderr, "ignis_kernel_launch_plan_test: %d failure(s)\n", failures);
     return 1;

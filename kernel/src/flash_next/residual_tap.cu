@@ -46,6 +46,21 @@ struct InputTap {
 
 InputTap g_input_tap;
 
+// The indexer tap (GitHub #950): one attention layer's index_qk_proj rows, its norms and its rope.
+struct IndexerTap {
+  std::atomic<bool> armed{false};
+  std::uint16_t *out = nullptr;
+  std::uint16_t *norms = nullptr;
+  float *rope = nullptr;
+  std::int64_t first = 0;
+  std::int64_t max_rows = 0;
+  std::int32_t attn_ordinal = 0;
+  std::int32_t row_elems = 0;
+  std::int64_t written = 0;
+};
+
+IndexerTap g_indexer_tap;
+
 }  // namespace
 
 extern "C" int32_t ignis_fn_residual_tap_arm(uint16_t *out_rows, int64_t first_position, int64_t max_rows,
@@ -193,5 +208,74 @@ int32_t ignis_fn_attention_input_tap_record(int32_t layer, int64_t position, int
     return -1;
   }
   if (slot == layers.begin()) g_input_tap.written += end - begin;
+  return 0;
+}
+
+extern "C" int32_t ignis_fn_indexer_tap_arm(uint16_t *out_qk, int64_t first_position, int64_t max_rows,
+                                            int32_t attn_ordinal, int32_t row_elems, uint16_t *out_norms,
+                                            float *out_rope) {
+  if (out_qk == nullptr || out_norms == nullptr || out_rope == nullptr) {
+    set_error("ignis_fn_indexer_tap_arm: null out_qk, out_norms or out_rope");
+    return -1;
+  }
+  if (first_position < 0 || max_rows <= 0 || row_elems <= 0 || attn_ordinal < 0) {
+    set_error("ignis_fn_indexer_tap_arm: first_position " + std::to_string(first_position) + ", max_rows " +
+              std::to_string(max_rows) + ", row_elems " + std::to_string(row_elems) + ", attn_ordinal " +
+              std::to_string(attn_ordinal) + ": the first and the last must be >= 0 and the others > 0");
+    return -1;
+  }
+  if (g_indexer_tap.armed.load()) {
+    set_error("ignis_fn_indexer_tap_arm: already armed (one arm per process)");
+    return -1;
+  }
+  g_indexer_tap.out = out_qk;
+  g_indexer_tap.norms = out_norms;
+  g_indexer_tap.rope = out_rope;
+  g_indexer_tap.first = first_position;
+  g_indexer_tap.max_rows = max_rows;
+  g_indexer_tap.attn_ordinal = attn_ordinal;
+  g_indexer_tap.row_elems = row_elems;
+  g_indexer_tap.written = 0;
+  g_indexer_tap.armed.store(true);
+  return 0;
+}
+
+extern "C" int32_t ignis_fn_indexer_tap_disarm(int64_t *rows_written) {
+  if (rows_written != nullptr) *rows_written = g_indexer_tap.armed.load() ? g_indexer_tap.written : 0;
+  g_indexer_tap.armed.store(false);
+  g_indexer_tap.out = nullptr;
+  g_indexer_tap.norms = nullptr;
+  g_indexer_tap.rope = nullptr;
+  g_indexer_tap.written = 0;
+  return 0;
+}
+
+int32_t ignis_fn_indexer_tap_record(int32_t attn_ordinal, int64_t position, int32_t rows, int32_t row_elems,
+                                    const void *qk, const void *q_norm, const void *k_norm, const float *rope,
+                                    cudaStream_t stream) {
+  if (!g_indexer_tap.armed.load() || attn_ordinal != g_indexer_tap.attn_ordinal) return 0;
+  if (row_elems != g_indexer_tap.row_elems) {
+    set_error("the indexer tap was armed for rows of " + std::to_string(g_indexer_tap.row_elems) +
+              " elements, attention layer " + std::to_string(attn_ordinal) + "'s have " + std::to_string(row_elems));
+    return -1;
+  }
+  const std::int64_t begin = std::max<std::int64_t>(position, g_indexer_tap.first);
+  const std::int64_t end = std::min<std::int64_t>(position + rows, g_indexer_tap.first + g_indexer_tap.max_rows);
+  if (begin >= end) return 0;
+  if (refuses_capture(stream, "indexer tap")) return -1;
+  const auto row_bytes = static_cast<std::size_t>(row_elems) * sizeof(std::uint16_t);
+  constexpr std::size_t kNorm = 128 * sizeof(std::uint16_t);
+  cudaError_t err = cudaMemcpyAsync(
+      g_indexer_tap.out + (begin - g_indexer_tap.first) * row_elems,
+      static_cast<const unsigned char *>(qk) + static_cast<std::size_t>(begin - position) * row_bytes,
+      static_cast<std::size_t>(end - begin) * row_bytes, cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess) err = cudaMemcpyAsync(g_indexer_tap.norms, q_norm, kNorm, cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess) err = cudaMemcpyAsync(g_indexer_tap.norms + 128, k_norm, kNorm, cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) {
+    set_error(std::string("the indexer tap's copy: ") + cudaGetErrorString(err));
+    return -1;
+  }
+  std::copy(rope, rope + 33, g_indexer_tap.rope);
+  g_indexer_tap.written += end - begin;
   return 0;
 }

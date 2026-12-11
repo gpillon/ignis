@@ -43,6 +43,12 @@
 //               and 1,029 rows; a captured call replays its eager bytes; Off is the route before it, bit
 //               for bit, and so is an 8-bit call of 1 to 8 rows (the decode route).
 //   price       the 8-bit products' error against the BF16 activations' (reported only).
+//   row norm    GitHub #958: the waves' norm on one CTA a row (a pending combine inside the norm's load),
+//               with the normed rows written and read (the default) and with the up product rebuilding
+//               them (fn_hc_set_row_norm_rebuild on), against the route before it (fn_hc_set_row_norm
+//               off) and against fn_hc_flush then fn_hc_mix, byte for byte: x, the
+//               injection weights, the residual, the accumulator, at 16, 1,029 and 2,048 rows with
+//               nothing, an inject or a combine pending; a folded combine leaves y unwritten.
 //
 // sm_120a for FP8 (its image is the sm_120a set's). GPU test (ADR 0006): no SKIP_RETURN_CODE, a
 // missing device fails.
@@ -1070,6 +1076,124 @@ void mix_route_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scr
   }
 }
 
+// GitHub #958: an 8-bit call's waves with their norm on one CTA a row (a pending combine inside the
+// norm's load; with fn_hc_set_row_norm_rebuild on, no normed rows: the up product rebuilds them from the
+// residual and the rows' inverse RMS)
+// against the same call on the route before it (fn_hc_set_row_norm off: the normed rows written and
+// read, the combine on its own) and, with an inject or a combine pending, against fn_hc_flush (the MoE
+// combine's own kernel, the inject's) then fn_hc_mix: x, the injection weights, the residual and the
+// accumulator (zeroed) byte for byte, nothing, an inject or a combine pending, at 16 rows (one narrow
+// wave; its pending flushed first), 1,029 (a wave and a tail of 5) and 2,048; a folded combine leaves y
+// unwritten.
+void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch) {
+  static const char *const kKind[] = {"nothing", "an inject", "a combine"};
+  const fn::HcWeights dw = device_weights(w);
+  constexpr int kMaxRows = 2048;
+  const auto hidden = random_bf16(static_cast<std::size_t>(kMaxRows) * kWidth, 2.0, 0x958U);
+  const auto y_in = random_bf16(static_cast<std::size_t>(kMaxRows) * kHidden, 1.0, 0x959U);
+  std::vector<float> pinj(static_cast<std::size_t>(kMaxRows) * kStreams);
+  uint32_t seed = 0x95AU;
+  for (auto &v : pinj) v = static_cast<float>(bf(1.0 + 0.5 * uniform(seed)));
+  std::vector<long long> acc(static_cast<std::size_t>(kMaxRows) * kHidden);
+  std::vector<float> shared(acc.size());
+  for (std::size_t i = 0; i < acc.size(); ++i) {
+    acc[i] = static_cast<long long>(std::llround(uniform(seed) * 2.0 * 4294967296.0));
+    shared[i] = static_cast<float>(uniform(seed));
+  }
+  const auto combine_x = random_bf16(acc.size(), 1.0, 0x95BU);
+  const auto w_gate = random_bf16(kHidden, 0.05, 0x95CU);
+  auto *d_y = upload(y_in);
+  auto *d_pinj = upload(pinj);
+  auto *d_shared = upload(shared);
+  auto *d_cx = upload(combine_x);
+  auto *d_gate = upload(w_gate);
+  auto *d_acc = static_cast<long long *>(device_bytes(acc.size() * 8));
+  void *d_h = device_bytes(hidden.size() * 2);
+  void *d_x = device_bytes(static_cast<std::size_t>(kMaxRows) * kHidden * 2);
+  float *d_i = static_cast<float *>(device_bytes(static_cast<std::size_t>(kMaxRows) * kStreams * 4));
+  struct Out {
+    std::vector<uint16_t> x, h, y;
+    std::vector<float> inj;
+    std::vector<long long> acc;
+  };
+  for (int kind = 0; kind < 3; ++kind) {
+    for (int rows : {16, 1029, kMaxRows}) {
+      const std::string label = std::string(name(f)) + " mix on one CTA a row, " + kKind[kind] + " pending, " +
+                                std::to_string(rows) + " rows: ";
+      fn::PendingInject pending;
+      if (kind > 0) {
+        pending.y = d_y;
+        pending.inj = d_pinj;
+      }
+      if (kind == 2) {
+        pending.acc = reinterpret_cast<int64_t *>(d_acc);
+        pending.shared = d_shared;
+        pending.x = d_cx;
+        pending.w_gate = d_gate;
+      }
+      // 0: the route of this ticket with the rebuild (fn_hc_set_row_norm_rebuild on); 1: the route before
+      // it; 2: the pending applied on its own first; 3: the route of this ticket (the normed rows written
+      // and read, the default).
+      Out out[4];
+      for (int arm = 0; arm < 4; ++arm) {
+        fn::fn_hc_set_row_norm(arm != 1);
+        fn::fn_hc_set_row_norm_rebuild(arm != 3);
+        cuda_ok(cudaMemcpy(d_h, hidden.data(), hidden.size() * 2, cudaMemcpyHostToDevice), "reset hidden");
+        cuda_ok(cudaMemcpy(d_acc, acc.data(), acc.size() * 8, cudaMemcpyHostToDevice), "reset acc");
+        cuda_ok(cudaMemcpy(d_y, y_in.data(), y_in.size() * 2, cudaMemcpyHostToDevice), "reset y");
+        cuda_ok(cudaMemset(static_cast<char *>(scratch.base()) + scratch.used(), 0xFF, scratch.capacity() - scratch.used()),
+                "poison the scratch");
+        cuda_ok(cudaMemset(d_x, 0xFF, static_cast<std::size_t>(kMaxRows) * kHidden * 2), "poison x");
+        cuda_ok(cudaMemset(d_i, 0xFF, static_cast<std::size_t>(kMaxRows) * kStreams * 4), "poison inj");
+        int32_t rc = 0;
+        if (kind == 0) {
+          rc = fn::fn_hc_mix(geometry(), dw, d_h, rows, d_x, d_i, scratch, nullptr, 0, f);
+        } else if (arm != 2) {
+          rc = fn::fn_hc_mix_after(geometry(), dw, pending, d_h, rows, d_x, d_i, scratch, nullptr, 0, f);
+        } else {
+          rc = fn::fn_hc_flush(geometry(), pending, d_h, rows, nullptr);
+          if (rc == 0) rc = fn::fn_hc_mix(geometry(), dw, d_h, rows, d_x, d_i, scratch, nullptr, 0, f);
+        }
+        check(rc == 0, label + "arm " + std::to_string(arm) + " runs: " + fn::fn_last_error());
+        cuda_ok(cudaDeviceSynchronize(), "row norm sync");
+        out[arm].x = download<uint16_t>(d_x, static_cast<std::size_t>(rows) * kHidden);
+        out[arm].h = download<uint16_t>(d_h, static_cast<std::size_t>(rows) * kWidth);
+        out[arm].y = download<uint16_t>(d_y, static_cast<std::size_t>(rows) * kHidden);
+        out[arm].inj = download<float>(d_i, static_cast<std::size_t>(rows) * kStreams);
+        out[arm].acc = download<long long>(d_acc, static_cast<std::size_t>(rows) * kHidden);
+      }
+      fn::fn_hc_set_row_norm(true);
+      fn::fn_hc_set_row_norm_rebuild(false);
+      const bool moved = out[1].x != std::vector<uint16_t>(out[1].x.size(), 0xFFFF);
+      check(moved, label + "the route before it wrote x (the comparison has power)");
+      for (int arm : {1, 2, 3}) {
+        if (kind == 0 && arm == 2) continue;
+        const std::string other = arm == 1   ? "the route before it's"
+                                  : arm == 2 ? "fn_hc_flush then fn_hc_mix's"
+                                             : "the default's (the normed rows written and read)";
+        check(out[0].x == out[arm].x, label + "x is " + other + ", bit for bit");
+        check(std::memcmp(out[0].inj.data(), out[arm].inj.data(), out[0].inj.size() * 4) == 0,
+              label + "the injection weights are " + other + ", bit for bit");
+        check(out[0].h == out[arm].h, label + "the residual is " + other + ", bit for bit");
+        check(out[0].acc == out[arm].acc, label + "the accumulator is " + other);
+      }
+      if (kind == 2) {
+        check(out[0].acc == std::vector<long long>(out[0].acc.size(), 0), label + "the accumulator is zeroed");
+        // A prompt call past the narrow wave's rows takes the combine inside its norms: y stays as it was.
+        if (rows >= 65) {
+          check(out[0].y == std::vector<uint16_t>(y_in.begin(), y_in.begin() + out[0].y.size()),
+                label + "the folded combine leaves y unwritten");
+        }
+      }
+    }
+  }
+  for (void *p : {static_cast<void *>(d_y), static_cast<void *>(d_pinj), static_cast<void *>(d_shared),
+                  static_cast<void *>(d_cx), static_cast<void *>(d_gate), static_cast<void *>(d_acc), d_h, d_x,
+                  static_cast<void *>(d_i)}) {
+    cudaFree(p);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1141,6 +1265,15 @@ int main() {
     mix_route_case(w, f, scratch);
     reference_mix_case(w, f, scratch);
   }
+  // GitHub #958: the MoE combine's own kernel (a pending combine flushed, the route before it) needs
+  // the MoE ops prepared.
+  const ignis_moe_geometry moe = IGNIS_MOE_QWEN4_35B_A3B;
+  if (ignis_moe_prepare(&moe) != 0) {
+    std::fprintf(stderr, "FATAL: ignis_moe_prepare: %s\n", ignis_moe_last_error());
+    return 1;
+  }
+  std::printf("the norm on one CTA a row (GitHub #958)\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) row_norm_case(w, f, scratch);
   if (g_failed != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failed);
     return 1;
