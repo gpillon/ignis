@@ -188,6 +188,10 @@ struct FlashNextModel {
   // GitHub #941: the shared expert's prompt products take them too (fn_shared_expert_fp8), unless
   // IGNIS_PREFILL_SHARED_FP8=0 holds them at BF16, the route of #880.
   bool shared_fp8 = false;
+  // GitHub #960: the FP8 products of its prompt chunks read the codes their activations' producer
+  // wrote (Batch::producer_codes), unless the measurement switch IGNIS_PREFILL_PRODUCER_CODES=0 keeps
+  // their passes of before: the same bytes either way.
+  bool producer_codes = true;
   // GitHub #942: they take INT8 activations instead, on INT8 copies the load makes of them
   // (int8_prompt.h; Batch::fp8_activations carries either route), and the shared expert's too
   // (shared_int8), unless IGNIS_PREFILL_SHARED_FP8=0 holds it at BF16.

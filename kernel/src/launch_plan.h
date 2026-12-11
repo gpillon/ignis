@@ -306,6 +306,15 @@ inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden
   return slots < 1 ? 1 : slots < columns ? slots : columns;
 }
 
+// GitHub #960: whether an up call of `rows` rows over `groups` CTAs a row tile (0: hc8_up_groups') can
+// write x's FP8 codes: each CTA of a row tile waits for the tile's others, so a tile's CTAs must all be
+// on the card at once, no more than `ctas_per_sm` (the kernel's occupancy, the runtime's figure) times
+// its SMs. The plan's own groups always fit where two CTAs share an SM.
+inline bool hc8_up_codes_fit(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t groups, int32_t ctas_per_sm) {
+  const int32_t count = groups > 0 ? groups : hc8_up_groups(d, rows, hidden);
+  return count >= 1 && count <= ctas_per_sm * (d.sms > 1 ? d.sms : 1);
+}
+
 }  // namespace ignis::launch_plan
 
 #endif  // IGNIS_LAUNCH_PLAN_H

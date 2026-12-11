@@ -498,6 +498,22 @@ the other. They are no configuration fields: `GET /v1/config` and
   head keeps BF16. A Qwen4-35B-A3B or Flash-Next load reads it at each load,
   and any other value refuses that load, naming the variable; Flash-Next
   keeps BF16 whatever it says, and a 27B load never reads it.
+- `IGNIS_PREFILL_PRODUCER_CODES=0`, from 0.12.0, gives a Qwen4-35B-A3B load
+  whose prompt chunks take FP8 activations back the passes that quantize
+  them (GitHub #960), the comparison a speed measurement of the producers'
+  codes needs. Unset, or `1`, the kernels that write the activations write
+  their FP8 codes and scales too, and the products read those: the
+  hyper-connection mixes' up product for the gated delta net's qkv and z,
+  the attention's query and the shared expert (on the mixes' FP8 format),
+  the gated delta net's gated norm for its output projection and the
+  attention's output gate for its own. The codes are the passes' byte for
+  byte, so either value gives the same bits
+  (`crates/core/tests/qwen4_prompt_cuts_gpu.rs`,
+  `ignis_kernel_flash_next_hc_prompt8_test`,
+  `ignis_kernel_flash_next_prompt_fp8_test`). The INT8 route keeps its passes
+  either way. A Qwen4-35B-A3B load whose dense activations are not `bf16`
+  reads it at each load, and any other value refuses that load, naming the
+  variable; Flash-Next and the 27B never read it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
   linear's portable form where it took the tiled one, the hyper-connection

@@ -122,7 +122,22 @@ struct Up {
                                        // just before it on `stream` (pdl_launch.cuh): hc.cu's call
   bool whole_runs = false;             // the runs in whole tiles (two halves), as #943 split them:
                                        // hc.cu's route before GitHub #958 (fn_hc_set_row_norm off)
+  // GitHub #960 (spec #954): with `x_codes`, x's FP8 activations beside x: per row, the E4M3 codes and
+  // fp32 scale ignis_image_quantize_tokens writes of x's BF16 row, byte for byte, which the products
+  // that read x take in place of quantizing it (flash_next_internal.h's Fp8Activations). A row's amax
+  // spans its tile's CTAs: each CTA takes its row tile and run by a ticket, in the order the CTAs
+  // start, adds its rows' amax to the tile's in global memory and waits for the tile's other CTAs,
+  // each of which started before it or starts after it while it waits (every CTA of a row tile fits the
+  // device at once: codes_fit), then quantizes its own run's columns of x, read back from the L2. The
+  // FP8 format alone, not with set_reference or `raw`; one launch at a time on a device (its state is
+  // the device's, reset by the launch's last CTA).
+  uint8_t *x_codes = nullptr;          // [rows][hidden], 16-byte aligned
+  float *x_scales = nullptr;           // [rows]
 };
+
+// GitHub #960: whether an FP8 up call of `rows` rows at the device's `groups` (0: up_groups') can write
+// x's codes: the format's image here, every CTA of a row tile resident at once on the device.
+bool codes_fit(int32_t rows, int32_t hidden, int32_t groups = 0);
 
 // The CTAs an up call of `rows` rows splits each 64-row tile's weight tiles over on a device of `sms`
 // SMs: as many as fill the device's resident slots (two CTAs an SM), at most hidden / 32.

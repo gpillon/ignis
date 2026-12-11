@@ -23,7 +23,11 @@
 // the six-bit form against FP8 projections holding its rounded codes, bit for bit, through the
 // chain's six-bit twins, the form's GEMV and its codes staged for the FP8 route. And (GitHub #933)
 // a prompt chunk on ignis's own GDN prefill, in place and through the state image, against the
-// fp64 restatement and the vendored route, its oracle.
+// fp64 restatement and the vendored route, its oracle. And (GitHub #960) prompt chunks on FP8
+// activations (Batch::fp8_activations) with their producers' codes -- x's given as the mix writes them,
+// the out projection's written by the gated norm -- against the chunks quantizing them themselves
+// (Batch::producer_codes off): the output and the state bit for bit, the scratch peak no higher; on a
+// card with the W8A8 GEMM's image (compute capability 12), the only cards that run them.
 //
 // Tolerance: the layer's output inherits the vendored recurrence's own criterion (relative L2
 // 4.1e-3, gross 5.5e-3 of the largest reference; vendor/tests/ops/test_gated_delta_net.cpp),
@@ -43,6 +47,7 @@
 #include "flash_next_test_geometry.h"
 #include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
+#include "ignis_image_gemm.h"
 #include "ignis_seq.h"
 #include "ignis_seq_internal.h"
 #include "pdl_launch.cuh"
@@ -1025,6 +1030,80 @@ int main() {
     }
     upload(dev.conv, conv0);
     upload(dev.recurrent, rec0);
+  }
+
+  // GitHub #960: prompt chunks on FP8 activations with their producers' codes against the chunks that
+  // quantize them themselves, on two states run through the same chunks (70 rows, then 9 on the
+  // carried state): the output, the conv taps and the recurrent state bit for bit, the scratch peak no
+  // higher. Arms: 0 the route before (Batch::producer_codes off), 1 the codes (x's given, the out
+  // projection's by the gated norm), 2 the gated norm's alone (no x codes given).
+  {
+    int device = 0, major = 0;
+    MOE_CUDA(cudaGetDevice(&device));
+    MOE_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    if (major < 12 || ignis_image_gemm_prepare() != 0) {
+      (void)cudaGetLastError();
+      std::printf("  GitHub #960: no W8A8 GEMM image on this card (compute capability %d): its FP8 chunks not run\n", major);
+    } else {
+      constexpr int kRows = 70;
+      ninfer::DeviceArena fp8_arena(fn::fn_gdn_layer_scratch_bytes(g, kRows) + fn::fp8_activation_bytes(kRows, VW) + 4096);
+      Device arms[3];
+      for (Device &a : arms) {
+        MOE_CUDA(cudaMemset(a.conv.p, 0, a.conv.bytes));
+        MOE_CUDA(cudaMemset(a.recurrent.p, 0, a.recurrent.bytes));
+      }
+      DeviceBytes xc(static_cast<std::size_t>(kRows) * H), xs(static_cast<std::size_t>(kRows) * 4);
+      DeviceBytes ys[3] = {DeviceBytes(d_y.bytes), DeviceBytes(d_y.bytes), DeviceBytes(d_y.bytes)};
+      upload(d_slots, std::vector<int32_t>{5});
+      int position = 0;
+      for (int tokens : {kRows, 9}) {
+        std::vector<uint16_t> x;
+        for (int t = 0; t < tokens; ++t) {
+          const std::vector<uint16_t> xt = token_input(9, position + t);
+          x.insert(x.end(), xt.begin(), xt.end());
+        }
+        position += tokens;
+        upload(d_x, x);
+        MOE_CUDA(cudaDeviceSynchronize());
+        check(ignis_image_quantize_tokens(d_x.p, static_cast<uint32_t>(tokens), H, xc.p, xs.as<float>(), stream) == 0,
+              "GitHub #960: x's codes by the pass");
+        fn::Fp8Activations x_codes;
+        x_codes.codes = xc.as<uint8_t>();
+        x_codes.scales = xs.as<float>();
+        x_codes.cols = H;
+        fn::Batch batch;
+        batch.lanes = 1;
+        batch.tokens = tokens;
+        batch.slots = d_slots.as<int32_t>();
+        batch.fp8_activations = true;
+        std::size_t peak[3] = {};
+        for (int arm = 0; arm < 3; ++arm) {
+          batch.producer_codes = arm != 0;
+          MOE_CUDA(cudaMemset(fp8_arena.base(), 0xFF, fp8_arena.capacity()));
+          MOE_CUDA(cudaMemset(ys[arm].p, 0xFF, ys[arm].bytes));
+          MOE_CUDA(cudaDeviceSynchronize());
+          fp8_arena.reset_peak();
+          FN_RC(fn::gdn::run(g, arms[arm].state(), wv, batch, d_x.p, ys[arm].p, fp8_arena, stream, 0,
+                             arm == 1 ? &x_codes : nullptr));
+          MOE_CUDA(cudaStreamSynchronize(stream));
+          peak[arm] = fp8_arena.peak_used();
+        }
+        const std::string at = "GitHub #960: an FP8 chunk of " + std::to_string(tokens) + " rows";
+        const std::size_t y_bytes = static_cast<std::size_t>(tokens) * H * 2;
+        const std::vector<uint8_t> y0 = download<uint8_t>(ys[0].p, y_bytes);
+        check(y0 != std::vector<uint8_t>(y_bytes, 0xFF), at + ": the route before wrote y (the comparison has power)");
+        for (int arm : {1, 2}) {
+          const std::string what = arm == 1 ? " with its producers' codes" : " with the gated norm's codes alone";
+          check(download<uint8_t>(ys[arm].p, y_bytes) == y0, at + what + ": the output is the route before's, bit for bit");
+          check(download<uint8_t>(arms[arm].conv.p, arms[arm].conv.bytes) == download<uint8_t>(arms[0].conv.p, arms[0].conv.bytes) &&
+                    download<uint8_t>(arms[arm].recurrent.p, arms[arm].recurrent.bytes) ==
+                        download<uint8_t>(arms[0].recurrent.p, arms[0].recurrent.bytes),
+                at + what + ": the conv taps and the recurrent state are the route before's, bit for bit");
+          check(peak[arm] <= peak[0], at + what + ": the scratch peak " + std::to_string(peak[arm]) + " no higher than " +
+                                          std::to_string(peak[0]));
+        }
+      }
+    }
   }
 
   // Refusals by name.

@@ -1163,6 +1163,8 @@ mod tests {
                     "void ignis::flash_next::qsa::<unnamed>::dense_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::DenseArgs)",
                     // GitHub #932: the prompt's two query rows to a pair.
                     "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows)",
+                    // GitHub #960: the gate writing the o projection's FP8 activations.
+                    "void ignis::flash_next::qsa::<unnamed>::gate_codes_kernel<(int)2>(const __nv_bfloat16 *, __nv_bfloat16 *, bool, unsigned char *, float *)",
                 ],
             ),
             (
@@ -1170,6 +1172,8 @@ mod tests {
                 &[
                     "void ignis::flash_next::gdn::<unnamed>::conv_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, const int *, int, int, int, bool)",
                     "ignis::flash_next::gdn::<unnamed>::gated_norm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, float, __nv_bfloat16 *, int)",
+                    // GitHub #960: the gated norm writing the out projection's FP8 activations.
+                    "void ignis::flash_next::gdn::<unnamed>::gated_norm_codes_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, float, __nv_bfloat16 *, unsigned char *, float *)",
                     "gdn_split_conv_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *)",
                     // A one-token call's recurrence, the vendored snapshot form: no prompt's prefill.
                     "void ninfer::ops::detail::gated_delta_net::recurrent_snapshot_kernel<(bool)1, (bool)0>(ninfer::ops::detail::gated_delta_net::SnapshotAccess<(bool)1, (bool)0>)",
@@ -1206,6 +1210,8 @@ mod tests {
                     "void ignis::flash_next::<unnamed>::hc_overlap_up<ignis::flash_next::<unnamed>::OverlapDims<(int)2048, (int)256, (int)3, (int)4>, (int)1, (bool)0, (bool)1>(const unsigned char *, const __nv_bfloat16 *)",
                     "ignis::flash_next::<unnamed>::hc_norm_inject(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, float *, const __nv_bfloat16 *, const float *, int, int, float)",
                     "void ignis::flash_next::<unnamed>::hc_row_norm<(int)2048, (int)1, (ignis::flash_next::<unnamed>::PendingKind)2, (bool)0>(ignis::flash_next::<unnamed>::RowNormArgs)",
+                    // GitHub #960: the 8-bit up product writing x's FP8 activations too.
+                    "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_up_kernel<(bool)0, (bool)0, (bool)1>(ignis::flash_next::hc_prompt8::Up, int, int)",
                 ],
             ),
             (

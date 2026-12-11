@@ -29,6 +29,10 @@
 //          The reduce reads the normed rows, or (GitHub #958, Up::residual) rebuilds them from the
 //          residual, the rows' inverse RMS and the norm's weights, the norm's own expression.
 //          rank 256: K in one pass. The reduce's gates by hc_prompt8_gate.cuh (no branch a gate).
+//          GitHub #960 (spec #954): with x's FP8 activations (Up::x_codes), each CTA takes its row
+//          tile and run by a ticket as it starts, keeps its rows' largest |x| in registers through its
+//          epilogues, adds them to the tile's in global memory (the bits' max), waits for the tile's
+//          other CTAs, then quantizes its run's columns of x, read back from the L2.
 // hc_prompt8_reference.cuh holds the kernels as #943 first shipped them, the byte-for-byte oracle.
 #pragma once
 
@@ -37,6 +41,7 @@
 #include "hc_prompt8_quant.cuh"
 #include "hc_prompt8_reference.cuh"
 
+#include "../image/fp8_quant.cuh"
 #include "../image/image_mma.cuh"
 #include "../launch_plan.h"
 #include "../pdl_launch.cuh"
@@ -121,6 +126,22 @@ static_assert(UpTile::CTAS_PER_SM * (UpTile::SMEM + 1024) <= 100 * 1024, "two up
 // The most tiles one down launch counts on (rank / 64 x row tiles).
 constexpr int kMaxTiles = 1024;
 __device__ unsigned int g_tile_done[kMaxTiles];
+
+// GitHub #960: an up launch's state while it writes x's codes (Up::x_codes): the next CTA's ticket, the
+// CTAs done with the state, each row tile's CTAs arrived and its rows' largest |x| (the fp32 bits: a
+// non-negative float's bits order as its value). Zero between launches: the launch's last CTA done
+// resets what it used.
+constexpr int kMaxUpTiles = kMaxRows / UpTile::BM;
+__device__ unsigned int g_up_ticket;
+__device__ unsigned int g_up_done;
+__device__ unsigned int g_up_arrived[kMaxUpTiles];
+__device__ unsigned int g_up_amax[kMaxUpTiles * UpTile::BM];
+
+__device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int *p) {
+  unsigned int v;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
 
 // Byte offset of (row, 16-byte chunk) in shared rows of `row_bytes` bytes (a multiple of 128): the
 // chunk's low three bits XOR the row's position in its eight-row ldmatrix group, so ldmatrix's
@@ -474,8 +495,8 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
 
 // kRebuild (GitHub #958): the reduce's normed values rebuilt from the residual (Up::residual), each
 // (row, stream)'s inverse RMS and the norm's weights, by hc.cu's norm_stream_of expression; else read
-// from Up::normed.
-template <bool kInt8, bool kRebuild>
+// from Up::normed. kCodes (GitHub #960): x's FP8 activations written too (Up::x_codes).
+template <bool kInt8, bool kRebuild, bool kCodes>
 __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_kernel(const Up p, int groups,
                                                                                        int granule) {
   using T = UpTile;
@@ -491,7 +512,19 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
   const int warp = tid >> 5;
   const int g = lane >> 2;
   const int c = lane & 3;
-  const int m0 = blockIdx.y * T::BM;
+  // The CTA's row tile and run: its grid position; GitHub #960, with x's codes, its ticket, taken as it
+  // starts, so a CTA that waits for its tile's others waits only for CTAs that started before it (and
+  // will arrive) or start behind it once a CTA ahead of the tile ends.
+  int tile_y = static_cast<int>(blockIdx.y);
+  int run = static_cast<int>(blockIdx.x);
+  __shared__ unsigned int s_word;  // kCodes: the ticket, then whether this CTA is the launch's last done
+  if constexpr (kCodes) {
+    if (tid == 0) s_word = atomicAdd(&g_up_ticket, 1U);
+    __syncthreads();
+    tile_y = static_cast<int>(s_word) / groups;
+    run = static_cast<int>(s_word) % groups;
+  }
+  const int m0 = tile_y * T::BM;
   // This CTA's run of the row tile's half tiles (16 hidden columns of the four streams): [first, end)
   // of hidden / 16, one of `groups` contiguous runs whose lengths differ by at most one (GitHub #958:
   // in half tiles, so the runs of a wide call differ by half a tile where they differed by a whole
@@ -499,8 +532,8 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
   // at a time, as one tile of 32 columns; a run of odd length ends on a half tile (`tile` below).
   // `granule` 2 (Up::whole_runs) splits the runs in whole tiles, as #943 did.
   const int units = p.hidden / kHalf / granule;
-  const int first = static_cast<int>(static_cast<long long>(blockIdx.x) * units / groups) * granule;
-  const int end = static_cast<int>(static_cast<long long>(blockIdx.x + 1) * units / groups) * granule;
+  const int first = static_cast<int>(static_cast<long long>(run) * units / groups) * granule;
+  const int end = static_cast<int>(static_cast<long long>(run + 1) * units / groups) * granule;
 
   // The tile from half tile `u`: 32 columns, or 16 where the run ends after one half.
   auto load_b = [&](int u) {
@@ -612,6 +645,10 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
   const int a_half = lane >> 4;
   const int b_half = (lane >> 3) & 1;
   int u = first;  // the run's next half tile: the tile after the current one loads during its epilogue
+  // GitHub #960: the largest |x| this thread stored of each of its rows, for each warp layout: a whole
+  // tile's rows (mi, hh) and a half tile's (hh).
+  [[maybe_unused]] float amax_whole[T::MI][2] = {};
+  [[maybe_unused]] float amax_half[2] = {};
   // One tile of the run: kMi 2, 32 columns (128 weight rows), the warps 2 x 4 of 32 x 32; kMi 1, a half
   // tile of 16 columns (64 weight rows), the warps 4 x 2 of 16 x 32, so its time is half a tile's on
   // every warp. Either way each warp's four n8 fragments are the four streams of its two columns, and
@@ -737,9 +774,20 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
           sum1 += term.y;
         }
         if (t < p.rows) {
-          *reinterpret_cast<__nv_bfloat162 *>(p.x + static_cast<size_t>(t) * p.hidden + h) =
-              __halves2bfloat162(__float2bfloat16(sum0 / static_cast<float>(kStreams)),
-                                 __float2bfloat16(sum1 / static_cast<float>(kStreams)));
+          const __nv_bfloat162 xv = __halves2bfloat162(__float2bfloat16(sum0 / static_cast<float>(kStreams)),
+                                                       __float2bfloat16(sum1 / static_cast<float>(kStreams)));
+          *reinterpret_cast<__nv_bfloat162 *>(p.x + static_cast<size_t>(t) * p.hidden + h) = xv;
+          if constexpr (kCodes) {
+            // The stored values' magnitudes, as ignis_image_quantize_tokens reads them (fmaxf from 0:
+            // a NaN never enters, any order gives the same).
+            const float2 f = __bfloat1622float2(xv);
+            const float m = fmaxf(fabsf(f.x), fabsf(f.y));
+            if constexpr (kMi == T::MI) {
+              amax_whole[mi][hh] = fmaxf(amax_whole[mi][hh], m);
+            } else {
+              amax_half[hh] = fmaxf(amax_half[hh], m);
+            }
+          }
         }
       }
     }
@@ -754,8 +802,81 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
       tile(std::integral_constant<int, 1>{}, h0);
     }
   }
+  if constexpr (kCodes) {
+    // GitHub #960: x's FP8 activations. Every warp is past its last epilogue: s_scale, the act scales
+    // they read, holds the tile's rows' amax bits from here, then their inverses.
+    unsigned int *s_amax = reinterpret_cast<unsigned int *>(s_scale);
+    __syncthreads();
+    if (tid < T::BM) s_amax[tid] = 0U;
+    __syncthreads();
+    // A row's amax over the warp's columns (lanes c = 0..3 of a row group), then over the warps.
+    const auto row_max = [&](int r, float m) {
+      m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, 1));
+      m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, 2));
+      if (c == 0 && m > 0.0F) atomicMax(&s_amax[r], __float_as_uint(m));
+    };
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+      for (int mi = 0; mi < T::MI; ++mi) row_max((warp / T::WN) * T::WARP_M + mi * 16 + g + hh * 8, amax_whole[mi][hh]);
+      row_max((warp / 2) * 16 + g + hh * 8, amax_half[hh]);
+    }
+    __syncthreads();
+    // The tile's rows' amax across its CTAs, then this CTA's arrival; it waits for the tile's others.
+    const int tile_rows = min(T::BM, p.rows - m0);
+    unsigned int *tile_amax = g_up_amax + static_cast<size_t>(tile_y) * T::BM;
+    if (tid < tile_rows && s_amax[tid] != 0U) atomicMax(&tile_amax[tid], s_amax[tid]);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+      atomicAdd(&g_up_arrived[tile_y], 1U);
+      while (ld_acquire_gpu(&g_up_arrived[tile_y]) < static_cast<unsigned int>(groups)) __nanosleep(32);
+    }
+    __syncthreads();
+    // Final: each row's codes multiplier, and its scale by the tile's first run.
+    float *s_inverse = s_scale;
+    if (tid < T::BM) {
+      const float amax = __uint_as_float(__ldcg(&tile_amax[tid]));
+      s_inverse[tid] = ignis_image::e4m3_token_inverse(amax);
+      if (run == 0 && tid < tile_rows) p.x_scales[m0 + tid] = ignis_image::e4m3_token_scale(amax);
+    }
+    __syncthreads();
+    // The run's columns of x, 8 a thread a step, read back from the L2 (this CTA's own stores).
+    const int col0 = first * kHalf;
+    const int row_chunks = (end - first) * kHalf / 8;
+    for (int i = tid; i < tile_rows * row_chunks; i += T::THREADS) {
+      const int r = i / row_chunks;
+      const size_t at = static_cast<size_t>(m0 + r) * p.hidden + col0 + (i % row_chunks) * 8;
+      const uint4 v = __ldcg(reinterpret_cast<const uint4 *>(p.x + at));
+      const auto *pairs = reinterpret_cast<const __nv_bfloat162 *>(&v);
+      const float inverse = s_inverse[r];
+      uint32_t packed[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const float2 lo = __bfloat1622float2(pairs[2 * j]), hi = __bfloat1622float2(pairs[2 * j + 1]);
+        packed[j] = static_cast<uint32_t>(ignis_image::e4m3x2_quantize(lo.x, lo.y, inverse)) |
+                    (static_cast<uint32_t>(ignis_image::e4m3x2_quantize(hi.x, hi.y, inverse)) << 16);
+      }
+      *reinterpret_cast<uint2 *>(p.x_codes + at) = make_uint2(packed[0], packed[1]);
+    }
+    // Done with the state: the launch's last CTA done resets what the launch used.
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_word = atomicAdd(&g_up_done, 1U) == gridDim.x * gridDim.y - 1 ? 1U : 0U;
+    __syncthreads();
+    if (s_word != 0U) {
+      __threadfence();
+      for (int i = tid; i < static_cast<int>(gridDim.y) * T::BM; i += T::THREADS) g_up_amax[i] = 0U;
+      for (int i = tid; i < static_cast<int>(gridDim.y); i += T::THREADS) g_up_arrived[i] = 0U;
+      if (tid == 0) {
+        g_up_ticket = 0U;
+        g_up_done = 0U;
+      }
+      __threadfence();
+    }
+  }
   // hc.cu's inject_weight for the tile's rows, by the CTAs of the first columns.
-  if (blockIdx.x == 0 && p.inject_part != nullptr && p.raw == nullptr) {
+  if (run == 0 && p.inject_part != nullptr && p.raw == nullptr) {
     for (int i = tid; i < T::BM * kStreams; i += T::THREADS) {
       const int t = m0 + i / kStreams;
       const int s = i % kStreams;
@@ -821,9 +942,14 @@ template <bool kInt8> bool prepare_kernels(int32_t &clusters) {
   clusters = 0;
   cudaFuncAttributes attributes{};
   bool ok = prepare_down<kInt8, false>() && prepare_down<kInt8, true>() &&
-            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8, false>) == cudaSuccess &&
-            set_attributes(hc8_up_kernel<kInt8, false>, UpTile::SMEM) == cudaSuccess &&
-            set_attributes(hc8_up_kernel<kInt8, true>, UpTile::SMEM) == cudaSuccess && reference::prepare_kernels<kInt8>();
+            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8, false, false>) == cudaSuccess &&
+            set_attributes(hc8_up_kernel<kInt8, false, false>, UpTile::SMEM) == cudaSuccess &&
+            set_attributes(hc8_up_kernel<kInt8, true, false>, UpTile::SMEM) == cudaSuccess && reference::prepare_kernels<kInt8>();
+  // GitHub #960: the FP8 kernels that write x's codes too.
+  if constexpr (!kInt8) {
+    ok = ok && set_attributes(hc8_up_kernel<false, false, true>, UpTile::SMEM) == cudaSuccess &&
+         set_attributes(hc8_up_kernel<false, true, true>, UpTile::SMEM) == cudaSuccess;
+  }
   // No image for this device, or no attribute: consumed here, so no later launch check reads it as its own.
   if (!ok) (void)cudaGetLastError();
   int device = 0;
@@ -860,9 +986,31 @@ template <bool kInt8> void launch_up_kernel(const Up &p, int32_t count, bool ref
     return;
   }
   const dim3 grid(static_cast<uint32_t>(count), static_cast<uint32_t>((p.rows + UpTile::BM - 1) / UpTile::BM));
-  const auto kernel = p.residual != nullptr ? hc8_up_kernel<kInt8, true> : hc8_up_kernel<kInt8, false>;
+  auto kernel = p.residual != nullptr ? hc8_up_kernel<kInt8, true, false> : hc8_up_kernel<kInt8, false, false>;
+  // GitHub #960: x's codes too, FP8 alone (hc_prompt8_int8.cu's launch_up refuses them elsewhere).
+  if constexpr (!kInt8) {
+    if (p.x_codes != nullptr) kernel = p.residual != nullptr ? hc8_up_kernel<false, true, true> : hc8_up_kernel<false, false, true>;
+  }
   (void)ignis::pdl::launch(kernel, grid, dim3(UpTile::THREADS), UpTile::SMEM, stream, p.dependent, p,
                            static_cast<int>(count), p.whole_runs ? 2 : 1);
+}
+
+// GitHub #960: how many CTAs of the FP8 up kernels that write x's codes an SM holds at once (the
+// fewer of the two forms').
+template <bool kInt8> int32_t codes_ctas_per_sm() {
+  if constexpr (kInt8) {
+    return 0;
+  } else {
+    int a = 0, b = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, hc8_up_kernel<false, false, true>, UpTile::THREADS,
+                                                      UpTile::SMEM) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, hc8_up_kernel<false, true, true>, UpTile::THREADS,
+                                                      UpTile::SMEM) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    return a < b ? a : b;
+  }
 }
 
 }  // namespace
@@ -870,6 +1018,7 @@ template <bool kInt8> void launch_up_kernel(const Up &p, int32_t count, bool ref
 // The FP8 translation unit's entries (hc_prompt8_fp8.cu), which the INT8 one's dispatch calls.
 namespace fp8_unit {
 bool prepare(int32_t &clusters);
+int32_t codes_ctas_per_sm();
 void launch_down(const Down &p, const DownPlan &plan, bool reference, cudaStream_t stream);
 void launch_up(const Up &p, int32_t count, bool reference, cudaStream_t stream);
 }  // namespace fp8_unit

@@ -279,6 +279,29 @@ void hc8_case() {
            at(c.card, std::string("HC 8-bit products, ") + c.what + ": got split " + std::to_string(split) + ", " +
                           std::to_string(groups) + " up CTAs a row tile"));
   }
+  // GitHub #960: an up call writes x's codes where a row tile's CTAs are on the card at once: at most the
+  // kernel's CTAs an SM (2, or 1 for the check) times the SMs.
+  const struct {
+    const Card &card;
+    int32_t rows, groups, ctas_per_sm;
+    bool fits;
+    const char *what;
+  } codes[] = {
+      {kCards[0], 1024, 0, 2, true, "1,024 rows, the plan's 21 of 340"},
+      {kCards[0], 16, 0, 2, true, "16 rows, the plan's 64 of 340"},
+      {kCards[0], 1024, 340, 2, true, "340 of 340"},
+      {kCards[0], 1024, 341, 2, false, "341 of 340"},
+      {kCards[0], 1024, 171, 1, false, "171 of 170 at one CTA an SM"},
+      {kCards[1], 1024, 0, 2, true, "1,024 rows, the plan's 4 of 72"},
+      {kCards[1], 16, 0, 2, true, "16 rows, the plan's 64 of 72"},
+      {kCards[1], 16, 0, 1, false, "16 rows, the plan's 64 of 36 at one CTA an SM"},
+      {kCards[1], 1024, 73, 2, false, "73 of 72"},
+      {kCards[1], 1024, 4, 0, false, "no CTA an SM"},
+  };
+  for (const auto &c : codes) {
+    expect(lp::hc8_up_codes_fit(c.card.record, c.rows, 2048, c.groups, c.ctas_per_sm) == c.fits,
+           at(c.card, std::string("HC up product's x codes, ") + c.what + (c.fits ? ": fit" : ": do not fit")));
+  }
 }
 
 }  // namespace
