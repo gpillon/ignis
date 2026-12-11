@@ -182,11 +182,52 @@ inline uint32_t fp8_gemm_pick(uint32_t sms, uint32_t tokens, uint32_t rows) {
   return IGNIS_IMAGE_TILE_32X64;
 }
 
+// GitHub #957 (spec #954): a long plain product (one weight into BF16 or fp32, at least
+// kFp8GemmLongInputs inputs: Qwen4-35B-A3B's five dense prompt products, 2,048 and 4,096) takes the
+// default tile, 128 x 256 a CTA, where its grid gives the SMs at least 0.6 CTA each (no taller than
+// twice the tokens): its warps' 64 x 64 tiles give each operand byte the most MMAs, and over a long sum
+// that sets a busy SM's rate. 128 x 128 on 128-byte stages, one CTA an SM too, takes it from the default
+// tile where its grid's last round fills the SMs at least kFp8GemmLongHurdleTenths / 10 as well (a
+// grid's fill: its tiles over its rounds x SMs). Else fp8_gemm_pick's. The timed session of 2026-12-11
+// (the prompt FP8 test's DENSE rows, the five at 512 to 16,384 rows, the RTX 5090's 170 SMs): on whole
+// waves (16,384 rows) the default tile ran each 1.04-1.05 times as fast as 128 x 128 on 128-byte stages;
+// where the default tile's waves were 0.75 full and 128 x 128's 0.86 or 0.93 (a ratio of 1.14 or 1.23:
+// GDN qkv at 2,048 rows, z at 4,096, out at 8,192) 128 x 128 ran 3-5% faster, beyond the repeats' spread;
+// at a ratio of 1.08 (qkv at 4,096, z at 8,192) 3-4% slower; #941's 128 x 128 on two CTAs an SM was 4-8%
+// slower than the default tile from 4,096 rows. On a 36-SM card the default tile's waves fill 0.89-0.98
+// at those shapes, and it is the rule's pick there.
+inline constexpr uint32_t kFp8GemmDefaultTokens = 128;  // IGNIS_IMAGE_TILE_128X256
+inline constexpr uint32_t kFp8GemmDefaultOutputs = 256;
+inline constexpr uint32_t kFp8GemmLongInputs = IGNIS_IMAGE_GEMM_LONG_INPUTS;
+inline constexpr uint64_t kFp8GemmLongHurdleTenths = 11;
+
+inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows) {
+  constexpr uint64_t kTallest = 2;
+  constexpr uint64_t kFillTenths = 6;
+  const auto tiles_of = [&](uint64_t bm, uint64_t bn) { return (rows + bn - 1) / bn * ((tokens + bm - 1) / bm); };
+  const uint64_t wide = tiles_of(kFp8GemmDefaultTokens, kFp8GemmDefaultOutputs);
+  if (kFp8GemmDefaultTokens > kTallest * tokens || sms == 0 ||
+      wide * 10 < static_cast<uint64_t>(sms) * kFillTenths) {
+    return fp8_gemm_pick(sms, tokens, rows);
+  }
+  // 128 x 128 on 128-byte stages, 128 x 128's tokens and outputs.
+  const uint64_t narrow =
+      tiles_of(kFp8GemmTileTokens[IGNIS_IMAGE_TILE_128X128], kFp8GemmTileOutputs[IGNIS_IMAGE_TILE_128X128]);
+  const uint64_t wide_rounds = (wide + sms - 1) / sms, narrow_rounds = (narrow + sms - 1) / sms;
+  // narrow / (narrow_rounds x sms) >= hurdle x wide / (wide_rounds x sms), cross-multiplied.
+  return narrow * wide_rounds * 10 >= kFp8GemmLongHurdleTenths * wide * narrow_rounds ? IGNIS_IMAGE_TILE_128X128_K128
+                                                                                     : IGNIS_IMAGE_TILE_128X256;
+}
+
 // The tile IGNIS_IMAGE_TILE_PICK gives a call of `tokens` x `rows` outputs over `cols` inputs on the
-// card: fp8_gemm_pick's, 128 x 128 where that is a 128-byte-stage tile and `cols` is not a multiple of
-// its stage's inputs.
-inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols) {
-  const uint32_t picked = fp8_gemm_pick(static_cast<uint32_t>(d.sms), tokens, rows);
+// card: fp8_gemm_pick's (GitHub #957: fp8_gemm_pick_long's for a plain product, `plain`, of at least
+// kFp8GemmLongInputs inputs), 128 x 128 where that is a 128-byte-stage tile and `cols` is not a multiple
+// of its stage's inputs.
+inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols,
+                              bool plain = false) {
+  const auto sms = static_cast<uint32_t>(d.sms);
+  const uint32_t picked =
+      plain && cols >= kFp8GemmLongInputs ? fp8_gemm_pick_long(sms, tokens, rows) : fp8_gemm_pick(sms, tokens, rows);
   const bool wide_stages = picked == IGNIS_IMAGE_TILE_128X128_K128 || picked == IGNIS_IMAGE_TILE_128X112_K128;
   return wide_stages && cols % kFp8GemmWideStageInputs != 0 ? IGNIS_IMAGE_TILE_128X128 : picked;
 }

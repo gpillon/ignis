@@ -45,6 +45,12 @@ struct Weights {
 std::unique_ptr<Weights> bind_flash_next(const ignis_bound_tensor *tensors, uint64_t count,
                                          const ignis_topology &topology, std::string *error);
 
+// GitHub #957: writes the E4M3 codes of every six-bit matrix the binder staged once (bind.cu's
+// place_f6_stages: Linear::staged, MoeWeights' shared_*_staged) on `stream`, from its form; at load,
+// before any call reads them. 0, or -1 with *error.
+int32_t stage_f6_once(Weights &w, int32_t hidden, int32_t shared_intermediate, cudaStream_t stream,
+                      std::string *error);
+
 // The MTP head's non-expert weights (spec flash-next/07; flash-next-layout.md section 13.3, the companion
 // container's names, `mtp.` kept): the fusion of the trunk's stack with the next token's
 // embedding, one QSA + MoE decoder layer with its hyper-connections, and its mixer. The token

@@ -199,6 +199,53 @@ void fp8_gemm_case() {
          "RTX 5090: FP8 tile at 512 x 1,024 over 2,112 inputs: 64 x 64, the inputs' rule leaves it");
 }
 
+// GitHub #957: a long plain product's tile (fp8_gemm_tile's `plain`, at least 2,048 inputs): the default
+// 128 x 256 where its grid gives the SMs at least 0.6 CTA each, there 128 x 128 on 128-byte stages where
+// that grid's last round fills the SMs at least 1.1 times as well (a grid's fill: its tiles over its
+// rounds x SMs, one CTA an SM each), else the rule above; at Qwen4-35B-A3B's five dense prompt products
+// (qkv and q 8,192 outputs, z 4,096, out and o 2,048) and the chunks they run. A shorter plain product
+// and the SwiGLU keep the rule above.
+void fp8_gemm_long_case() {
+  const struct {
+    const Card &card;
+    uint32_t tokens, rows;
+    uint32_t tile;
+  } cases[] = {
+      {kCards[0], 2048, 8192, IGNIS_IMAGE_TILE_128X128_K128},  // 512 tiles: 4 rounds, 0.753; 1,024: 7, 0.860 (1.14)
+      {kCards[0], 2048, 4096, IGNIS_IMAGE_TILE_128X256},       // 256: 2, 0.753; 512: 4, 0.753
+      {kCards[0], 2048, 2048, IGNIS_IMAGE_TILE_128X256},       // 128 >= 102: 1, 0.753; 256: 2, 0.753
+      {kCards[0], 4096, 8192, IGNIS_IMAGE_TILE_128X256},       // 1,024: 7, 0.860; 2,048: 13, 0.927 (1.08)
+      {kCards[0], 4096, 4096, IGNIS_IMAGE_TILE_128X128_K128},  // 512: 0.753; 1,024: 0.860
+      {kCards[0], 4096, 2048, IGNIS_IMAGE_TILE_128X256},       // 256: 0.753; 512: 0.753
+      {kCards[0], 8192, 2048, IGNIS_IMAGE_TILE_128X128_K128},  // 512: 0.753; 1,024: 0.860
+      {kCards[0], 8192, 4096, IGNIS_IMAGE_TILE_128X256},       // 1,024: 0.860; 2,048: 0.927
+      {kCards[0], 16384, 2048, IGNIS_IMAGE_TILE_128X256},      // 1,024: 0.860; 2,048: 0.927
+      {kCards[0], 512, 4096, IGNIS_IMAGE_TILE_128X112_K128},   // 64 < 102: the rule above
+      {kCards[0], 512, 2048, IGNIS_IMAGE_TILE_64X64},          // 32 < 102: the rule above
+      {kCards[0], 32, 8192, IGNIS_IMAGE_TILE_64X64},           // 128 taller than 64 tokens: the rule above
+      {kCards[1], 2048, 8192, IGNIS_IMAGE_TILE_128X256},       // 512: 15 rounds, 0.948; 1,024: 29, 0.981 (1.03)
+      {kCards[1], 2048, 4096, IGNIS_IMAGE_TILE_128X256},       // 256: 8, 0.889; 512: 15, 0.948 (1.07)
+      {kCards[1], 2048, 2048, IGNIS_IMAGE_TILE_128X256},       // 128: 4, 0.889; 256: 8, 0.889
+      {kCards[1], 4096, 8192, IGNIS_IMAGE_TILE_128X256},       // 1,024: 29, 0.981; 2,048: 57, 0.998
+      {kCards[1], 4096, 4096, IGNIS_IMAGE_TILE_128X256},       // 512: 0.948; 1,024: 0.981
+      {kCards[1], 4096, 2048, IGNIS_IMAGE_TILE_128X256},       // 256: 0.889; 512: 0.948
+      {kCards[1], 512, 2048, IGNIS_IMAGE_TILE_128X256},        // 32 >= 21.6: 1, 0.889; 64: 2, 0.889
+  };
+  for (const auto &c : cases) {
+    const uint32_t got = lp::fp8_gemm_tile(c.card.record, c.tokens, c.rows, 2048, true);
+    expect(got == c.tile, at(c.card, "long FP8 tile at " + std::to_string(c.tokens) + " x " + std::to_string(c.rows) +
+                                         ": " + std::to_string(c.tile) + ", got " + std::to_string(got)));
+  }
+  // The rule above where the product is shorter (the shared expert's down, 512 inputs) or not plain (the
+  // shared expert's SwiGLU, 2,048 inputs): 128 x 128 at 2,048 x 2,048 on the RTX 5090, 128 x 112 at 1,024.
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 2048, 512, true) == IGNIS_IMAGE_TILE_128X128,
+         "RTX 5090: a plain product of 512 inputs at 2,048 x 2,048 keeps the rule above: 128 x 128");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 1024, 2048, false) == IGNIS_IMAGE_TILE_128X112_K128,
+         "RTX 5090: the SwiGLU at 2,048 x 1,024 keeps the rule above: 128 x 112");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 8192, 2112, true) == IGNIS_IMAGE_TILE_128X128,
+         "RTX 5090: a long product's 128-byte-stage pick over 2,112 inputs falls back to 128 x 128");
+}
+
 // The trellis experts' 8-bit prompt route (#825, #940): the same CTAs on every card. Qwen4-35B-A3B's
 // set (2,048 hidden, 512 intermediate) prepares each sorted row's input first, eight rows a CTA, then
 // runs gate/up as 4 output blocks x items and down as items x 8 column blocks, 256 threads each;
@@ -253,6 +300,7 @@ int main() {
   indexer_case();
   fp8_linear_case();
   fp8_gemm_case();
+  fp8_gemm_long_case();
   experts_w8a8_case();
   sparse_prompt_case();
   if (failures != 0) {
