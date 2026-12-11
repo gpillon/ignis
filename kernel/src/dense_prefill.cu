@@ -76,6 +76,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <type_traits>
 
 namespace ignis_dense {
 namespace {
@@ -169,6 +170,7 @@ struct A8Target {
 struct A8Group {
   A8Target m[IGNIS_DENSE_PREFILL_MAX_GROUP];
   int count;
+  int unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
 
 // One 128-block's four entries of a lane, x o suh then the Hadamard. Each product is rounded on
@@ -433,12 +435,14 @@ struct GemmParams {
   int nt;       // output tiles
   int raster;   // kTokensFastest or kOutputsFastest
   int epilogue; // ignis_tl::kStore, kAdd or kSwiGluUp
+  int unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   __nv_bfloat16 *y;
   __nv_bfloat16 *y2;  // the split's second half, else unused
   int ldy;
   int split;          // 0, or the split's half width
   int32_t *acc;       // non-null: the int32 accumulators [tokens][ldacc] instead of y
   int ldacc;
+  int unused1 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
 
 template <int BM> struct Tile {
@@ -816,6 +820,7 @@ struct RowScaleParams {
   GemmParams g;
   const float *w_scale;  // [out]
   int y_f32;
+  int unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
 
 // The row-scale epilogue from the tile's full-K accumulators: with g.acc the int32 accumulators,
@@ -936,6 +941,12 @@ struct SplitParams {
   uint32_t *started;  // [2 sms] a split tile's CTAs but its first that have begun their stages of it
   int4 *slots;        // [sms][kSlotBytes / 16]
 };
+static_assert(std::has_unique_object_representations_v<A8Target> &&
+                  std::has_unique_object_representations_v<A8Group> &&
+                  std::has_unique_object_representations_v<GemmParams> &&
+                  std::has_unique_object_representations_v<RowScaleParams> &&
+                  std::has_unique_object_representations_v<SplitParams>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // The tile at raster index `tile`.
 __device__ __forceinline__ void tile_at(const GemmParams &p, int tile, int &tm, int &tn) {

@@ -48,6 +48,7 @@
 #include <atomic>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ignis_moe {
 namespace {
@@ -151,9 +152,14 @@ __global__ void fp8_gemv_kernel(const __nv_bfloat16 *__restrict__ x, int tokens,
 struct Segments {
   Fp8Weight w[IGNIS_FP8_MAX_SEGMENTS];
   int first[IGNIS_FP8_MAX_SEGMENTS + 1];  // the segments' first rows in the launch; first[count] = all
+  int unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   void *y[IGNIS_FP8_MAX_SEGMENTS];
   int count;
+  int unused1 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<Fp8Weight> &&
+                  std::has_unique_object_representations_v<Segments>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 __global__ void fp8_gemv_grouped_kernel(const __nv_bfloat16 *__restrict__ x, int tokens, int cols, Segments s,
                                         int y_f32) {

@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <exception>
 #include <string>
+#include <type_traits>
 
 namespace ignis::flash_next {
 
@@ -52,6 +53,7 @@ __device__ __forceinline__ int32_t row_position(const int32_t *positions, int32_
 
 struct PrepareArgs {
   indexer::Rope rope;
+  int32_t unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   const __nv_bfloat16 *q_norm;
   const __nv_bfloat16 *k_norm;
   const int32_t *positions;
@@ -61,10 +63,13 @@ struct PrepareArgs {
   int32_t rows;
   int32_t tokens;
   float eps;
+  int32_t unused1 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   const __nv_bfloat16 *qg;
   __nv_bfloat16 *q;
   __nv_bfloat16 *k;
 };
+static_assert(sizeof(PrepareArgs) == sizeof(indexer::Rope) + 4 * sizeof(int32_t) + 8 * sizeof(void *) + sizeof(float),
+              "no padding in a launch argument (its floats rule out the unique-representation check): every byte of a captured node is the call's");
 
 // The position rope pair `pair` of row `row` rotates at: its axis's (pair % 3) under a span's three
 // axes, its position plus its lane's delta, or (every text call) its position.
@@ -112,6 +117,8 @@ struct AppendArgs {
   const __nv_bfloat16 *k;
   const __nv_bfloat16 *v;
 };
+static_assert(std::has_unique_object_representations_v<AppendArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // The physical page of `position` in the lane's block-table row; a slot outside the table or an
 // unmapped page traps rather than write another sequence's page or residual window.
@@ -292,9 +299,9 @@ Status prepare(const Geometry &g, const indexer::Rope &rope, const void *q_norm,
   if (batch.rope_positions != nullptr && batch.rope_deltas != nullptr) {
     return "qsa prepare: a batch rotates at a span's three axes or at a rope delta, not both";
   }
-  PrepareArgs a{rope, static_cast<const __nv_bfloat16 *>(q_norm), static_cast<const __nv_bfloat16 *>(k_norm),
+  PrepareArgs a{rope, 0, static_cast<const __nv_bfloat16 *>(q_norm), static_cast<const __nv_bfloat16 *>(k_norm),
                 batch.positions, batch.rope_positions, batch.rope_deltas, batch.rows(), batch.tokens,
-                g.rms_norm_eps, qg, q, k};
+                g.rms_norm_eps, 0, qg, q, k};
   const int32_t threads = (g.q_heads + kKvHeads) * 32;
   if (g.q_heads == kFlashNextHeads.q_heads) {
     prepare_kernel<kFlashNextHeads.q_heads><<<batch.rows(), threads, 0, stream>>>(a);
@@ -316,8 +323,8 @@ Status prepare_keys(const indexer::Rope &rope, const void *k_norm, const Batch &
   if (batch.rope_positions != nullptr && batch.rope_deltas != nullptr) {
     return "qsa prepare: a batch rotates at a span's three axes or at a rope delta, not both";
   }
-  PrepareArgs a{rope, nullptr, static_cast<const __nv_bfloat16 *>(k_norm), batch.positions, batch.rope_positions,
-                batch.rope_deltas, batch.rows(), batch.tokens, eps, nullptr, nullptr, k};
+  PrepareArgs a{rope, 0, nullptr, static_cast<const __nv_bfloat16 *>(k_norm), batch.positions, batch.rope_positions,
+                batch.rope_deltas, batch.rows(), batch.tokens, eps, 0, nullptr, nullptr, k};
   prepare_kernel<0><<<batch.rows(), kKvHeads * 32, 0, stream>>>(a);
   return launched("qsa prepare (keys): launch failed");
 }

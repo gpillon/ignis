@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis_moe {
 namespace {
@@ -104,6 +105,10 @@ struct Fp8Shares {
   int first[kShareSegments + 1];
   int count;
 };
+static_assert(std::has_unique_object_representations_v<Fp8Weight> &&
+                  std::has_unique_object_representations_v<Fp8Shares> &&
+                  std::has_unique_object_representations_v<ignis::launch_plan::Fp8SharesLayout>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // How a call is shared out: launch_plan.h's Fp8SharesPlan, its `ctas` CTAs and its layout (the
 // units' order, a unit being 16 tokens by a column tile of 128 B rows: 128 outputs, or a SwiGLU's 64

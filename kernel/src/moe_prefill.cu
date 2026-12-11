@@ -36,6 +36,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
@@ -128,6 +129,8 @@ struct Params {
   __half *a;           // the prepared route's operands, fp16 [sorted rows][kHidden], then [..][kInter]
   float *scale;        // the prepared route's row scales, [sorted rows]
 };
+static_assert(std::has_unique_object_representations_v<Params>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // Dynamic shared memory, carved by hand: the A tile and two weight stages, then the epilogue's
 // fp32 tile over the same bytes, then the rows' metadata after both.

@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace {
 
@@ -173,9 +174,14 @@ F6Weight f6_weight(const void *payload, uint32_t rows, uint32_t cols) {
 struct Segments {
   F6Weight w[IGNIS_FP8_MAX_SEGMENTS];
   int first[IGNIS_FP8_MAX_SEGMENTS + 1];
+  int unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   void *y[IGNIS_FP8_MAX_SEGMENTS];
   int count;
+  int unused1 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<F6Weight> &&
+                  std::has_unique_object_representations_v<Segments>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // fp8_gemv_paired_sized_kernel on the form: CHUNKS (1, 2, 4 or 8) bounds a lane's chunks
 // (cols <= CHUNKS * 512).

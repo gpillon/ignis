@@ -45,6 +45,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::indexer {
 
@@ -59,6 +60,7 @@ inline constexpr int32_t kBlocksPerPage = kPageTokens / kCompress;
 struct Paged {
   const int32_t *block_tables = nullptr;  // DEVICE [table rows][logical_pages]: physical KV page ids
   int32_t logical_pages = 0;              // a block-table row's length
+  int32_t unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   __nv_bfloat16 *block_keys = nullptr;    // [physical page][kBlocksPerPage][kHeadDim]
   __nv_bfloat16 *tail_keys = nullptr;     // [slot][kCompress - 1][kHeadDim]
   // GitHub #558: a vision load's section. An incomplete block's key slot holds its first token's
@@ -67,7 +69,10 @@ struct Paged {
   // rotates at that token's three axes. Off (a text load): nothing is written there, and every
   // block rotates at its first token's KV position, as before.
   bool axis_records = false;
+  uint8_t unused1[7] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<Paged>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // GitHub #558: what an incomplete block's key slot holds on a vision load, in its first bytes,
 // until the block completes. Nothing reads a key slot before its block completes (a row's scores
@@ -93,6 +98,8 @@ struct Rope {
   float inv_freq[kRotaryDim / 2] = {};
   float scale = 1.0F;
 };
+static_assert(sizeof(Rope) == (kRotaryDim / 2 + 1) * sizeof(float),
+              "no padding in a launch argument (its floats rule out the unique-representation check): every byte of a captured node is the call's");
 
 // The checkpoint's fp32 table from the load's double table: 1.0f / (float)(1 / inv_frequency[i]),
 // and its attention_factor as the scale.

@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <type_traits>
 
 namespace ignis::flash_next::sparse {
 namespace {
@@ -94,10 +95,13 @@ struct AttendArgs {
   int32_t width;
   int32_t splits;
   int32_t chunk;  // listed tokens per split, a multiple of kTileTokens
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   __nv_bfloat16 *out;
   float *partial_o;   // [rows][kv_heads][splits][group][kHeadDim]
   float2 *partial_ml;  // [rows][kv_heads][splits][group]: (max, sum), max in log2 units
 };
+static_assert(std::has_unique_object_representations_v<AttendArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 struct Smem {
   __nv_bfloat16 k[kTileTokens * kPitch];  // also stages Q before the loop
@@ -638,7 +642,10 @@ struct PromptDenseArgs {
   int32_t tokens;  // the call's rows
   int32_t q_heads;
   int32_t kv_heads;
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<PromptDenseArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 __device__ __forceinline__ void cp_async16_at(uint32_t dst, const void *src, bool valid) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(valid ? 16 : 0));
@@ -1690,6 +1697,8 @@ struct RowsLaunch {
   int32_t whole;       // CTAs of a whole (group, KV head) each; then `tail_parts` CTAs a unit
   int32_t tail_parts;
 };
+static_assert(std::has_unique_object_representations_v<RowsLaunch>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 #if IGNIS_F32_ACCUMULATE_MMA
 __device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
@@ -2172,6 +2181,7 @@ struct HqArgs {
   const int32_t *slots;
   const int32_t *positions;
   int32_t tokens;
+  int32_t unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   const int32_t *list;    // listed: [rows][width]
   const int32_t *counts;  // listed: [rows]
   int32_t width;
@@ -2181,7 +2191,10 @@ struct HqArgs {
   // listed (GitHub #838): a row reads its call's earlier columns as the residual ring returns them
   // to the one-row call at its own position, and ends its residual window there.
   bool as_one_row;
+  uint8_t unused1[7] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<HqArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 template <bool kListed>
 __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {

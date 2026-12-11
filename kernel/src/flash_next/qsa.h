@@ -34,6 +34,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::qsa {
 
@@ -56,6 +57,7 @@ using Status = const char *;
 // One attention layer's K/V in the lanes' pages (the seq pool's planes of the layer, or a test's).
 struct Kv {
   int32_t kv_format = 0;                  // enum ignis_kv_format
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   const int32_t *block_tables = nullptr;  // DEVICE [slots][logical_pages]: physical page ids
   int32_t logical_pages = 0;
   int32_t slots = 0;                      // block-table rows; a lane's slot outside them traps
@@ -71,6 +73,8 @@ struct Kv {
   __nv_bfloat16 *residual_v = nullptr;
   uint32_t *ring = nullptr;
 };
+static_assert(std::has_unique_object_representations_v<Kv>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // The geometry check fn_qsa_attention makes.
 Status check_geometry(const Geometry &g);

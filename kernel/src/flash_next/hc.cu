@@ -62,6 +62,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace ignis::flash_next {
 
@@ -485,6 +486,8 @@ struct PendingArgs {
   const __nv_bfloat16 *x = nullptr;
   const __nv_bfloat16 *w_gate = nullptr;
 };
+static_assert(std::has_unique_object_representations_v<PendingArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // The folded combine runs ignis_moe_combine's own gate and value (moe_combine.cuh), whose
 // reduction order is written for the CTA this kernel launches.
@@ -1311,6 +1314,8 @@ struct RowNormArgs {
   float eps = 0.0F;
   int32_t rows = 0;                       // the wave's rows (hc_row_norm_loop; hc_row_norm takes a CTA a row)
 };
+static_assert(sizeof(RowNormArgs) == 14 * sizeof(void *) + sizeof(float) + sizeof(int32_t),
+              "no padding in a launch argument (its floats rule out the unique-representation check): every byte of a captured node is the call's");
 
 // Its 64-80 registers a thread hold three or four CTAs an SM; held to four (64), the 8-bit forms spilled
 // (16-80 bytes a thread on sm_120a, #958's ptxas reports), so the compiler's count stands.

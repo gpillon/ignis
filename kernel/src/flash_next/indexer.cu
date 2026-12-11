@@ -75,6 +75,7 @@ __device__ __forceinline__ void rope_row(float (&x)[4], const Rope &rope, const 
 struct KeysArgs {
   Paged paged;
   Rope rope;
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   const __nv_bfloat16 *k_norm;
   const int32_t *slots;
   RotationSource source;  // its positions are also the KV positions
@@ -84,6 +85,8 @@ struct KeysArgs {
   int32_t tokens;
   float eps;
 };
+static_assert(sizeof(KeysArgs) == sizeof(Paged) + sizeof(Rope) + sizeof(int32_t) + 3 * sizeof(void *) + sizeof(RotationSource) + 3 * sizeof(int32_t) + sizeof(float),
+              "no padding in a launch argument (its floats rule out the unique-representation check): every byte of a captured node is the call's");
 
 __global__ void append_blocks_kernel(KeysArgs a) {
   const int seq = blockIdx.y;
@@ -155,8 +158,11 @@ struct RowArgs {
   int32_t tokens;
   int32_t row_begin;
   int32_t rows;
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   RotationSource source;  // GitHub #558: where the queries rotate
 };
+static_assert(std::has_unique_object_representations_v<RowArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 __device__ __forceinline__ int32_t row_seq(const RowArgs &r, int32_t local) { return (r.row_begin + local) / r.tokens; }
 
@@ -777,10 +783,13 @@ struct SelectArgs {
   int32_t score_stride;
   int32_t block_topk;
   int32_t width;
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   int32_t *tokens;  // at the batch's global rows
   int32_t *counts;
   int32_t *paths;  // GitHub #950: the one-read select's rows by SelectPath; null where nobody counts them
 };
+static_assert(std::has_unique_object_representations_v<SelectArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // The five passes: four 8-bit digits of the k-th largest key over the row's scores, then the
 // selected blocks in index order. A round's and a verify pass's select, and the one read's oracle.
@@ -1416,7 +1425,7 @@ RotationSource source_of(const Batch &batch) {
 }
 
 RowArgs row_args(const Batch &batch, int32_t row_begin, int32_t rows) {
-  return RowArgs{batch.slots, batch.positions, batch.tokens, row_begin, rows, source_of(batch)};
+  return RowArgs{batch.slots, batch.positions, batch.tokens, row_begin, rows, 0, source_of(batch)};
 }
 
 // GitHub #557, #558: one rotation source at a time, as qsa::prepare refuses it.
@@ -1456,6 +1465,7 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
   if (const Status st = source_refusal(batch)) return st;
   KeysArgs a{paged,
              rope,
+             0,
              static_cast<const __nv_bfloat16 *>(k_norm),
              batch.slots,
              source_of(batch),
@@ -1534,7 +1544,7 @@ Status select_blocks(const Geometry &g, const Batch &batch, int32_t row_begin, i
   if (const Status st = check_geometry(g)) return st;
   if (rows <= 0) return nullptr;
   SelectArgs a{row_args(batch, row_begin, rows), scores, score_stride, g.indexer_budget / kCompress,
-               g.selection_width(), tokens, counts, paths};
+               g.selection_width(), 0, tokens, counts, paths};
   // GitHub #950: a prompt chunk's rows (a lane's several tokens, not a verify pass) read their scores
   // once; a round's and a verify pass's keep the five passes.
   if (batch.tokens > 1 && batch.verify == nullptr && a.block_topk <= kMaxTopk && 2 * a.block_topk <= kListCap) {
@@ -1551,7 +1561,7 @@ Status select_blocks_passes(const Geometry &g, const Batch &batch, int32_t row_b
   if (const Status st = check_geometry(g)) return st;
   if (rows <= 0) return nullptr;
   SelectArgs a{row_args(batch, row_begin, rows), scores, score_stride, g.indexer_budget / kCompress,
-               g.selection_width(), tokens, counts, nullptr};
+               g.selection_width(), 0, tokens, counts, nullptr};
   select_passes_kernel<<<rows, kSelectThreads, 0, stream>>>(a);
   return launched("indexer: select launch failed");
 }

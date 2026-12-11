@@ -37,6 +37,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::sparse {
 
@@ -69,7 +70,10 @@ struct KvSource {
   int32_t logical_pages = 0;              // Paged only
   int32_t kv_heads = 0;
   Mode mode = Mode::Paged;
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<KvSource>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // hq-e8-2b K/V of one attention layer (ADR 0022), and where its rows are read EXACTLY instead of
 // decoded -- the 27B's rules (vendored gqa_attention_*_hq), so the sparse route reads the same
@@ -103,6 +107,8 @@ struct HqSource {
   const __nv_bfloat16 *residual_k = nullptr, *residual_v = nullptr;
   const uint32_t *ring_valid = nullptr;
 };
+static_assert(std::has_unique_object_representations_v<HqSource>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // Decode lanes: every listed token of every row into k/v [rows][selection_width][kv_heads][head_dim]
 // (listed_hq_bytes each); `out` becomes the ByIndex source over them. Graph-safe.
@@ -137,7 +143,10 @@ struct PromptRows {
   const __nv_bfloat16 *own_k = nullptr, *own_v = nullptr;
   const int32_t *positions = nullptr;  // DEVICE: the lane's first position
   int32_t window_row = 0;              // max(0, the call's max_visible - kGqaHqRecentKeys)
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<PromptRows>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // Whether a call's rows read as PromptRows: a Qwen4-35B-A3B prefill call (one lane of several tokens,
 // no verify records) on hq-e8-2b with the residual window, which every load's pool keeps; and, for

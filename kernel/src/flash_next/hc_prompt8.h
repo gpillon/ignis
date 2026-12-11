@@ -39,6 +39,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::hc_prompt8 {
 
@@ -83,6 +84,7 @@ struct Down {
   float *partials = nullptr;         // fp32 [kSegments][rows][rank] (partial_bytes), for a split call
   __nv_bfloat16 *act = nullptr;      // [rows][rank]
   bool raw = false;
+  uint8_t unused0[3] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
   int32_t split = 0;                 // CTAs a tile's K is split over (1, 2, 4, 8); 0 by the device
   PartialSum partial_sum = PartialSum::Auto;  // tests and the timing tool; Auto by the device
   // GitHub #958, round 3: the tile (tests and the timing tool; Auto: set_down_form's, else by the device,
@@ -99,7 +101,10 @@ struct Down {
   // rest of the row is not defined. The last of the CTAs that write a row's outputs reads the row back from the
   // L2 and writes them. Not with `raw` or set_reference.
   bool act_codes = false;
+  uint8_t unused1[6] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<Down>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // GitHub #958, round 3: for the benches, every later down call that asks Auto takes `form` (Auto: the
 // device's plan again).
@@ -126,6 +131,7 @@ struct Up {
   int32_t rows = 0;
   int32_t hidden = 0;
   int32_t rank = 0;
+  int32_t unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   const uint8_t *w_codes = nullptr;    // [4 * hidden][rank]
   const void *w_scales = nullptr;      // [4 * hidden]: BF16 (FP8) or fp32 (INT8)
   const __nv_bfloat16 *normed = nullptr;
@@ -144,6 +150,7 @@ struct Up {
   bool dependent = false;              // launched as the programmatic dependent of the down launch
                                        // just before it on `stream` (pdl_launch.cuh): hc.cu's call
   bool whole_runs = false;             // the runs in whole tiles (two halves), as #943 split them:
+  uint8_t unused1[2] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
                                        // hc.cu's route before GitHub #958 (fn_hc_set_row_norm off)
   // GitHub #960 (spec #954): with `x_codes`, x's FP8 activations beside x: per row, the E4M3 codes and
   // fp32 scale ignis_image_quantize_tokens writes of x's BF16 row, byte for byte, which the products
@@ -162,11 +169,15 @@ struct Up {
   // (launch_plan.h's hc8_up_rows), 64 (64 rows x 32 hidden columns a tile), or 128 (128 x 16: the weights read
   // half as often, the same MMAs and epilogue a warp); a call that writes x's codes takes 64. Without codes, 64.
   bool act_codes = false;
+  uint8_t unused2[3] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
   int32_t tile_rows = 0;
   // GitHub #958, round 4: inject_weight on the CTAs of the first run after their products, as round 3 placed
   // it (hc.cu's default route, measured faster); false, spread over the row tile's CTAs, beside their first loads.
   bool inject_tail = false;
+  uint8_t unused3[7] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<Up>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // GitHub #958, round 4: the up product's route, which hc.cu's mix sets each call by (the tests and the timing
 // tool name the others). Auto, the default, round 3's: each up CTA quantizes its rows of act, inject_weight at the

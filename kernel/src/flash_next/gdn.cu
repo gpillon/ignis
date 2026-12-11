@@ -40,6 +40,7 @@
 #include <cmath>
 #include <exception>
 #include <string>
+#include <type_traits>
 
 namespace ignis::flash_next {
 
@@ -87,6 +88,8 @@ struct ConvGating {
   float *g = nullptr;
   float *beta = nullptr;
 };
+static_assert(std::has_unique_object_representations_v<ConvGating>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // The checkpoint's causal_conv1d_fn / causal_conv1d_update with SiLU: per channel c and token t,
 // bf16(silu(bf16(sum_j w[c][j] u[t - 3 + j]))) over u = the lane's three taps then its tokens --
