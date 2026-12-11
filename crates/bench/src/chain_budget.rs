@@ -70,9 +70,9 @@ const GROUPS: [(&str, Class, &[&str]); 20] = [
     // convolution and the gating riding the first one's epilogue. GitHub #947: the W8A8 products on FP8
     // activations (`gemm_w8a8_kernel`, the speed options' dense route on the trellis file and the NVFP4
     // file's default: the attention's input and output projections, the dense linears and the shared
-    // expert, no hyper-connection) are tiles; the per-token quantize of their activations and the
-    // six-bit matrices' GEMVs at decode widths read rows.
-    ("dense matrices in FP8", Class::Memory, &["::quantize_tokens_kernel", "::f6_gemv_kernel"]),
+    // expert, no hyper-connection) are tiles; the per-token quantize of their activations (the shared
+    // expert's own, `quantize_rows`, among them) and the six-bit matrices' GEMVs at decode widths read rows.
+    ("dense matrices in FP8", Class::Memory, &["::quantize_tokens_kernel", "flash_next::<unnamed>::quantize_rows", "::f6_gemv_kernel"]),
     ("dense matrices in FP8", Class::Compute, &["fp8_", "gemm_w8a8_kernel", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
     // GitHub #929: the router, the lookahead's too (the next layer's router run ahead on this layer's
     // input), apart from the experts. Its logits on the tensor cores (GitHub #930, a card of compute
@@ -1184,6 +1184,8 @@ mod tests {
                     "void ignis_image::<unnamed>::gemm_w8a8_kernel<ignis_image::<unnamed>::TileConfig<(int)128, (int)256, (int)64, (int)4, (int)2, (int)4, (int)1>, (int)0, (bool)0>(ignis_image::<unnamed>::GemmArgs)",
                     "ignis_image::<unnamed>::quantize_tokens_kernel(const __nv_bfloat16 *, int, unsigned char *, float *)",
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
+                    // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.
+                    "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
                 ],
             ),
             (
@@ -1259,7 +1261,7 @@ mod tests {
         // GitHub #947: the W8A8 product is carried by its waves, its quantize and the six-bit GEMV by the
         // memory's bandwidth; one "dense matrices in FP8" in the tables either way.
         let dense = families[6].1;
-        assert_eq!([3, 4, 5].map(|i| entry_of(dense[i]).1), [Class::Compute, Class::Memory, Class::Memory]);
+        assert_eq!([3, 4, 5, 6].map(|i| entry_of(dense[i]).1), [Class::Compute, Class::Memory, Class::Memory, Class::Memory]);
         assert_eq!(group_names().iter().filter(|g| **g == "dense matrices in FP8").count(), 1);
         // The GDN prefill's group comes before the layers' own kernels it is apart from.
         let names = group_names();
