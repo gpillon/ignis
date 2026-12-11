@@ -1289,6 +1289,8 @@ mod tests {
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
                     // GitHub #957, round 2: its persistent form, the five dense products' route.
                     "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
+                    // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
+                    "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
                 ],
             ),
             (

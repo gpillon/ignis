@@ -23,8 +23,10 @@
 //            GitHub #822 the single calls and the residual add take its tiled form
 //            (fp8_linear_tiled.cu) wherever the device holds that form's image (the sm_120a set):
 //            each output's instructions in the same order, so the same bits, on a tile sized to the
-//            call. This kernel is the portable route: every call on any other card, the SwiGLU form
-//            everywhere, and the reference ignis_fp8_linear_portable runs.
+//            call; since GitHub #956 its equal-share form, the SwiGLU's too, where a call has a wave
+//            of the card's passes or more. This kernel is the portable route: every call on any other
+//            card, the SwiGLU below that wave, and the references ignis_fp8_linear_portable and
+//            ignis_fp8_linear_swiglu_portable run.
 //
 // The SwiGLU form runs the gate and up weights in the same CTA and writes silu(g) * u in BF16.
 // The row quantizer (GitHub #341) writes that payload from a BF16 weight on the device, for the 27B's
@@ -662,6 +664,32 @@ int32_t require_fp8_prepared(const char *op) {
   return 0;
 }
 
+// GitHub #956: the equal-share form's plan for a call of `b_rows` B rows (a SwiGLU's gate and up rows
+// together) on `device`, which holds the tiled form; no CTA where the form does not take the call (its
+// offsets into x and its unit count past 32 bits, or a prepare that read no occupancy for it).
+Fp8SharesPlan shares_plan_for(int device, uint64_t b_rows, uint64_t cols, uint64_t tokens, bool swiglu = false) {
+  if (tokens * cols > 0x7FFFFFFFull || (b_rows + 127) / 128 * ((tokens + 15) / 16) > 0x7FFFFFFFull) {
+    return Fp8SharesPlan{0, 0, 0, false};
+  }
+  return fp8_shares_plan(device, static_cast<uint32_t>(b_rows), static_cast<uint32_t>(cols), static_cast<uint32_t>(tokens),
+                         swiglu);
+}
+
+// The form's table of one weight (`w1` unread), or of a SwiGLU's gate `w0` and up `w1` into `y`.
+Fp8Shares shares_of(Fp8Weight w0, Fp8Weight w1, uint32_t rows, void *y, bool swiglu) {
+  Fp8Shares s{};
+  s.codes[0] = w0.codes;
+  s.scales[0] = w0.scales;
+  if (swiglu) {
+    s.codes[1] = w1.codes;
+    s.scales[1] = w1.scales;
+  }
+  s.y[0] = y;
+  s.first[1] = static_cast<int>(rows);
+  s.count = 1;
+  return s;
+}
+
 // `one_row`: the GEMV route's one-row form at every width (ignis_fp8_linear_swiglu_one_row's).
 // `portable`: past the GEMV route, this file's MMA kernel whatever the device holds
 // (ignis_fp8_linear_portable's).
@@ -690,11 +718,20 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
     const int warps = 8;
     fp8_gemv_kernel<MODE><<<(rows + warps - 1) / warps, warps * 32, 0, s>>>(xb, static_cast<int>(tokens), static_cast<int>(rows),
                                                                           static_cast<int>(cols), w0, w1, y, static_cast<int>(y_f32));
-  } else if (int device = 0; MODE == 0 && !portable && cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device)) {
-    // GitHub #822: the tiled form, the same bits on a tile sized to the call.
+  } else if (int device = 0; !portable && cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device) &&
+                             (MODE == 0 || shares_plan_for(device, 2ull * rows, cols, tokens, true).takes)) {
     const Fp8YMode mode = y_f32 == static_cast<uint32_t>(kGemvAdd) ? kYAdd : y_f32 != 0 ? kYF32 : kYBf16;
-    fp8_tiled_launch(fp8_tiled_pick(device, rows, tokens), mode, xb, static_cast<int>(tokens), static_cast<int>(rows),
-                     static_cast<int>(cols), w0.codes, w0.scales, y, s);
+    const uint64_t b_rows = MODE == 0 ? rows : 2ull * rows;
+    if (const Fp8SharesPlan plan = shares_plan_for(device, b_rows, cols, tokens, MODE != 0); plan.takes) {
+      // GitHub #956: the equal-share form where its plan takes the call (launch_plan.h's
+      // fp8_linear_shares_plan), the same bits, every SM at work until its end.
+      fp8_shares_launch(plan, MODE == 0 ? static_cast<int>(mode) : kFp8Swiglu, xb, static_cast<int>(tokens),
+                        static_cast<int>(cols), shares_of(w0, w1, rows, y, MODE != 0), s);
+    } else {
+      // GitHub #822: the tiled form, the same bits on a tile sized to the call.
+      fp8_tiled_launch(fp8_tiled_pick(device, rows, tokens), mode, xb, static_cast<int>(tokens), static_cast<int>(rows),
+                       static_cast<int>(cols), w0.codes, w0.scales, y, s);
+    }
   } else {
     // GitHub #955: the portable form's grid, its launch plan's (launch_plan.h).
     ignis::launch_plan::DeviceRecord card;
@@ -895,6 +932,7 @@ extern "C" int32_t ignis_fp8_linear_swiglu_one_row(const void *gate, const void 
 static_assert(IGNIS_FP8_Y_BF16 == kYBf16 && IGNIS_FP8_Y_F32 == kYF32 && IGNIS_FP8_Y_ADD == kYAdd,
               "the header's output forms are the tiled route's");
 static_assert(IGNIS_FP8_TILES == kTileCount, "the header counts the tiled route's tiles");
+static_assert(IGNIS_FP8_MAX_SEGMENTS == kShareSegments, "the equal-share form takes the grouped calls' segments");
 
 namespace {
 
@@ -950,3 +988,121 @@ extern "C" int32_t ignis_fp8_linear_tiled_here(void) {
 }
 
 extern "C" uint64_t ignis_fp8_linear_tiled_launches(void) { return fp8_tiled_launches(); }
+
+// ---- GitHub #956: the equal-share form ------------------------------------------------------------
+
+namespace {
+
+// Where the current device holds the tiled route's image: its id, else -1 with the error recorded
+// as `op`'s.
+int tiled_device(const char *op) {
+  if (require_fp8_prepared(op) != 0) return -1;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess || !fp8_tiled_here(device)) {
+    fail(std::string(op) + ": this device holds no image of the tiled route (the sm_120a set)");
+    return -1;
+  }
+  return device;
+}
+
+}  // namespace
+
+extern "C" int32_t ignis_fp8_linear_shares(const void *weight, uint32_t rows, uint32_t cols, const void *x,
+                                           uint32_t tokens, void *y, uint32_t y_mode, void *stream) {
+  const char *op = "ignis_fp8_linear_shares";
+  return checked(op, weight, rows, cols, x, tokens, y, y_mode, [&](Fp8Weight w) {
+    if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+      return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+    }
+    const int device = tiled_device(op);
+    if (device < 0) return -1;
+    const Fp8SharesPlan plan = shares_plan_for(device, rows, cols, tokens);
+    if (plan.ctas <= 0) return fail(std::string(op) + ": the call is past the form's 32-bit offsets");
+    fp8_shares_launch(plan, static_cast<int>(y_mode), static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens),
+                      static_cast<int>(cols), shares_of(w, w, rows, y, false), static_cast<cudaStream_t>(stream));
+    return check_launch(op);
+  });
+}
+
+extern "C" int32_t ignis_fp8_linear_swiglu_portable(const void *gate, const void *up, uint32_t rows, uint32_t cols,
+                                                    const void *x, uint32_t tokens, void *h, void *stream) {
+  const char *op = "ignis_fp8_linear_swiglu_portable";
+  if (gate == nullptr || up == nullptr || x == nullptr || h == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (validate(op, rows, cols, tokens, h) != 0) return -1;
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+    return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+  }
+  if ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(x)) & 15) {
+    return fail(std::string(op) + ": weights and x must be 16-byte aligned");
+  }
+  return launch<1>(op, fp8_weight(gate, rows, cols), fp8_weight(up, rows, cols), rows, cols, x, tokens, h, 0,
+                   static_cast<cudaStream_t>(stream), false, true);
+}
+
+extern "C" int32_t ignis_fp8_linear_swiglu_shares(const void *gate, const void *up, uint32_t rows, uint32_t cols,
+                                                  const void *x, uint32_t tokens, void *h, void *stream) {
+  const char *op = "ignis_fp8_linear_swiglu_shares";
+  if (gate == nullptr || up == nullptr || x == nullptr || h == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (validate(op, rows, cols, tokens, h) != 0) return -1;
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+    return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+  }
+  if ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(x)) & 15) {
+    return fail(std::string(op) + ": weights and x must be 16-byte aligned");
+  }
+  const int device = tiled_device(op);
+  if (device < 0) return -1;
+  const Fp8SharesPlan plan = shares_plan_for(device, 2ull * rows, cols, tokens, true);
+  if (plan.ctas <= 0) return fail(std::string(op) + ": the call is past the form's 32-bit offsets");
+  fp8_shares_launch(plan, kFp8Swiglu, static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols),
+                    shares_of(fp8_weight(gate, rows, cols), fp8_weight(up, rows, cols), rows, h, true),
+                    static_cast<cudaStream_t>(stream));
+  return check_launch(op);
+}
+
+extern "C" int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
+                                             const void *x, uint32_t tokens, void *stream) {
+  const char *op = "ignis_fp8_linear_segments";
+  if (segments == nullptr || x == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (count == 0 || count > IGNIS_FP8_MAX_SEGMENTS) {
+    return fail(std::string(op) + ": 1.." + std::to_string(IGNIS_FP8_MAX_SEGMENTS) + " segments");
+  }
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+    return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+  }
+  if (reinterpret_cast<uintptr_t>(x) & 15) return fail(std::string(op) + ": x must be 16-byte aligned");
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const ignis_fp8_segment &seg = segments[i];
+    if (seg.weight == nullptr || seg.y == nullptr) return fail(std::string(op) + ": NULL pointer");
+    if (validate(op, seg.rows, cols, tokens, seg.y) != 0) return -1;
+    if (reinterpret_cast<uintptr_t>(seg.weight) & 15) return fail(std::string(op) + ": every weight must be 16-byte aligned");
+    total += seg.rows;
+  }
+  if (total > 0x7FFFFFFFu) return fail(std::string(op) + ": more than 2^31 - 1 rows");
+  if (require_fp8_prepared(op) != 0) return -1;
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  int device = 0;
+  const bool here = cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device);
+  const Fp8SharesPlan plan = here ? shares_plan_for(device, total, cols, tokens) : Fp8SharesPlan{0, 0, 0, false};
+  if (plan.ctas <= 0) {
+    // No image of the form (or a call past its offsets): each segment on ignis_fp8_linear's route.
+    for (uint32_t i = 0; i < count; ++i) {
+      const Fp8Weight w = fp8_weight(segments[i].weight, segments[i].rows, cols);
+      if (launch<0>(op, w, w, segments[i].rows, cols, x, tokens, segments[i].y, 0, st) != 0) return -1;
+    }
+    return 0;
+  }
+  Fp8Shares s{};
+  for (uint32_t i = 0; i < count; ++i) {
+    const Fp8Weight w = fp8_weight(segments[i].weight, segments[i].rows, cols);
+    s.codes[i] = w.codes;
+    s.scales[i] = w.scales;
+    s.y[i] = segments[i].y;
+    s.first[i + 1] = s.first[i] + static_cast<int>(segments[i].rows);
+  }
+  s.count = static_cast<int>(count);
+  fp8_shares_launch(plan, kYBf16, static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<int>(cols), s,
+                    st);
+  return check_launch(op);
+}
