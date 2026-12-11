@@ -57,12 +57,58 @@ impl FlashNextEngine {
         Ok(logits)
     }
 
+    /// GitHub #951: `tokens` prefilled as one span at `seq`'s frontier as
+    /// the server sends a long prompt's spans: with the prompt's `next`
+    /// token, drawing nothing (`step::prefill_flash_next_deferred`'s
+    /// `next_prompt_token`), or, with `None`, drawing greedily at its last
+    /// position, whose logits it returns. Its n-gram rows as
+    /// [`Self::span_at`]'s. Test-only: `tests/flash_next_prefill_graphs_gpu.rs`.
+    /// No serving path calls it.
+    #[doc(hidden)]
+    pub fn span_served(
+        &self,
+        seq: &mut crate::seq::Seq<'_>,
+        context: &mut NgramContext,
+        tokens: &[u32],
+        next: Option<u32>,
+        deferred: DeferredRows,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if next.is_none() {
+            return self.span_at(seq, context, tokens, deferred).map(Some);
+        }
+        let start = seq.stats().position;
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let table = &self.table;
+        let mut fill = |out: &mut [u8]| {
+            deferred.before(0)?;
+            table.stage(context, tokens, out)
+        };
+        prefill_flash_next_deferred(
+            &self.model,
+            &self.pool,
+            seq,
+            &ids,
+            start,
+            next,
+            false,
+            SamplingParams::greedy(),
+            &[],
+            Redirect::NONE,
+            &mut fill,
+            None,
+            None,
+            None,
+        )?;
+        Ok(None)
+    }
+
     /// GitHub #878: what this load's prompt chunk graphs did
-    /// (`step::flash_next_prefill_graphs`), then `on` turns them on or off.
+    /// (`step::flash_next_prefill_graphs`), then `on` turns them on or off
+    /// (or, GitHub #951, on checking each exec readied ahead).
     /// Test-only: `tests/flash_next_prefill_graphs_gpu.rs` holds the graphed
     /// chunks to the eager ones. No serving path calls it.
     #[doc(hidden)]
-    pub fn prefill_graphs(&self, on: Option<bool>) -> Result<crate::step::PrefillGraphs, String> {
+    pub fn prefill_graphs(&self, on: impl Into<crate::step::PrefillGraphsSwitch>) -> Result<crate::step::PrefillGraphs, String> {
         crate::step::flash_next_prefill_graphs(&self.model, on)
     }
 }

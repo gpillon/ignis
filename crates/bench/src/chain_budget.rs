@@ -457,9 +457,13 @@ pub struct Read {
     pub start_ns: u64,
     pub span_ms: f64,
     pub stages: Vec<Stage>,
-    /// Of the span, the time no kernel but copies worked: with a copy in
-    /// flight, and with nothing.
+    /// Of the span, the time no kernel but copies worked: with an expert
+    /// copy in flight; (GitHub #951) with the card's own copies only -- to
+    /// the host, such as a prompt's state imaged at its publish page, within
+    /// its memory, and its memsets; and with nothing.
     pub idle_copies_ms: f64,
+    #[serde(default)]
+    pub idle_card_copies_ms: f64,
     pub idle_ms: f64,
     /// The copies' time in flight within the span, beside work or not, and
     /// how many ran: copy kernels and host-to-device copies.
@@ -477,6 +481,9 @@ pub struct Read {
 /// kernel, the graphs that failed, and the host's time taking the graphs
 /// before their launches, ms: capturing, updating an exec in place,
 /// instantiating one. The card has nothing of the chunk in flight then.
+/// GitHub #951 (a server since): the chunks launched from an exec readied
+/// ahead, the host's time readying them while the card ran the chunk before,
+/// and the most device memory the kept execs took.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptGraphs {
     pub graphed: u64,
@@ -485,6 +492,12 @@ pub struct PromptGraphs {
     pub capture_ms: f64,
     pub update_ms: f64,
     pub instantiate_ms: f64,
+    #[serde(default)]
+    pub ahead: u64,
+    #[serde(default)]
+    pub ahead_ms: f64,
+    #[serde(default)]
+    pub peak_exec_bytes: u64,
 }
 
 impl PromptGraphs {
@@ -502,16 +515,24 @@ impl PromptGraphs {
             capture_ms: self.capture_ms + other.capture_ms,
             update_ms: self.update_ms + other.update_ms,
             instantiate_ms: self.instantiate_ms + other.instantiate_ms,
+            ahead: self.ahead + other.ahead,
+            ahead_ms: self.ahead_ms + other.ahead_ms,
+            peak_exec_bytes: self.peak_exec_bytes.max(other.peak_exec_bytes),
         }
     }
 
     /// As a table's cell: `4 graphed, 1 eager; 23 ms (18 + 4 + 1)`, the
-    /// failures where there were any.
+    /// failures where there were any; from a server that readies execs
+    /// ahead, `4 graphed (3 readied ahead), 1 eager; 8 ms (6 + 2 + 0), 40 ms
+    /// ahead; execs at most 20 MiB`.
     pub fn say(&self) -> String {
         let failed = if self.failed > 0 { format!(", {} failed", self.failed) } else { String::new() };
+        let readied = self.ahead > 0 || self.ahead_ms > 0.0;
+        let graphed = if readied { format!("{} graphed ({} readied ahead)", self.graphed, self.ahead) } else { format!("{} graphed", self.graphed) };
+        let ahead = if readied { format!(", {:.0} ms ahead", self.ahead_ms) } else { String::new() };
+        let execs = if self.peak_exec_bytes > 0 { format!("; execs at most {:.0} MiB", self.peak_exec_bytes as f64 / (1u64 << 20) as f64) } else { String::new() };
         format!(
-            "{} graphed, {} eager{failed}; {:.0} ms ({:.0} + {:.0} + {:.0})",
-            self.graphed,
+            "{graphed}, {} eager{failed}; {:.0} ms ({:.0} + {:.0} + {:.0}){ahead}{execs}",
             self.eager,
             self.host_ms(),
             self.capture_ms,
@@ -522,10 +543,10 @@ impl PromptGraphs {
 }
 
 impl Read {
-    /// Every stage's projected time, and the idle time with nothing in flight
-    /// as it is.
+    /// Every stage's projected time, and the card's own copies and the idle
+    /// time with nothing in flight as they are.
     pub fn projected_work_ms(&self) -> Option<f64> {
-        self.stages.iter().map(|s| s.projected_ms).sum::<Option<f64>>().map(|ms| ms + self.idle_ms)
+        self.stages.iter().map(|s| s.projected_ms).sum::<Option<f64>>().map(|ms| ms + self.idle_card_copies_ms + self.idle_ms)
     }
 
     /// The expert bytes at the projected card's link.
@@ -597,7 +618,7 @@ pub fn reads(trace: impl BufRead) -> Result<Vec<Read>, String> {
 
     let groups = group_names();
     let (mut known, mut names): (HashMap<String, (usize, Class, usize)>, Vec<String>) = (HashMap::new(), Vec::new());
-    let (mut kernels, mut host_copies, mut card) = (Vec::new(), Vec::new(), String::new());
+    let (mut kernels, mut host_copies, mut card_copies, mut card) = (Vec::new(), Vec::new(), Vec::new(), String::new());
     for line in lines {
         let line = line.map_err(|e| e.to_string())?;
         let row = fields(line.trim_end());
@@ -608,8 +629,12 @@ pub fn reads(trace: impl BufRead) -> Result<Vec<Read>, String> {
         }
         let kernel = kernel.trim_matches('"');
         if kernel.starts_with('[') {
+            // GitHub #951: every other copy or memset is the card's own work, not idle with nothing in
+            // flight.
             if kernel.contains("Host-to-Device") {
                 host_copies.push((at, at + took));
+            } else {
+                card_copies.push((at, at + took));
             }
             continue;
         }
@@ -643,11 +668,15 @@ pub fn reads(trace: impl BufRead) -> Result<Vec<Read>, String> {
         bursts.push(&kernels[first..]);
     }
     host_copies.sort_unstable();
-    Ok(bursts.into_iter().filter_map(|burst| read_of(burst, &host_copies, &groups, &names, &card, from.as_ref())).collect())
+    card_copies.sort_unstable();
+    Ok(bursts.into_iter().filter_map(|burst| read_of(burst, &host_copies, &card_copies, &groups, &names, &card, from.as_ref())).collect())
 }
 
 /// One burst as a [`Read`]; `None` for one of copies alone.
-fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], names: &[String], card: &str, from: Option<&Card>) -> Option<Read> {
+fn read_of(
+    burst: &[TracedKernel], host_copies: &[(u64, u64)], card_copies: &[(u64, u64)], groups: &[&str], names: &[String], card: &str,
+    from: Option<&Card>,
+) -> Option<Read> {
     let work: Vec<&TracedKernel> = burst.iter().filter(|k| k.class != Class::Copies).collect();
     let (t0, t1) = (burst.first()?.start, work.iter().map(|k| k.end).max()?);
     // Each instant split evenly among the kernels at work, so overlapping
@@ -676,6 +705,11 @@ fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], 
     let copies = copy_spans.len() as u64;
     let in_flight = merged(copy_spans);
     let idle_copies = overlap(&idle, &in_flight);
+    // The card's own copies, where no expert copy is in flight too: the expert copies' and theirs
+    // together, less the expert copies'.
+    let own: Vec<(u64, u64)> = card_copies.iter().copied().skip_while(|c| c.1 <= t0).take_while(|c| c.0 < t1).filter_map(clip).collect();
+    let either = merged(in_flight.iter().copied().chain(own).collect());
+    let idle_card_copies = overlap(&idle, &either) - idle_copies;
     let idle_all: u64 = idle.iter().map(|(s, e)| e - s).sum();
     let ms = |ns: f64| ns / 1e6;
     let stages = groups
@@ -716,7 +750,8 @@ fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], 
         span_ms: ms((t1 - t0) as f64),
         stages,
         idle_copies_ms: ms(idle_copies as f64),
-        idle_ms: ms((idle_all - idle_copies) as f64),
+        idle_card_copies_ms: ms(idle_card_copies as f64),
+        idle_ms: ms((idle_all - idle_copies - idle_card_copies) as f64),
         copies_ms: ms(in_flight.iter().map(|(s, e)| e - s).sum::<u64>() as f64),
         copies,
         graphs: None,
@@ -1205,7 +1240,11 @@ mod tests {
                     "ignis::flash_next::indexer::<unnamed>::select_once_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
                     "ignis::flash_next::indexer::<unnamed>::queries_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Rope, const __nv_bfloat16 *, const __nv_bfloat16 *, int, int, float)",
                     // GitHub #931: the prompt's scores on the tensor cores.
-                    "ignis::flash_next::indexer::<unnamed>::score_mma_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int)",
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)64, (int)32, (int)16, (bool)0>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
+                    // GitHub #950, round 2: its tiles, and its stages overlapped.
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)64, (int)64, (int)16, (bool)0>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)32, (int)32, (int)8, (bool)0>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
+                    "void ignis::flash_next::indexer::<unnamed>::score_mma_kernel<(int)64, (int)32, (int)16, (bool)1>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int, int)",
                 ],
             ),
             (
@@ -1218,8 +1257,11 @@ mod tests {
                     "void ignis::flash_next::qsa::<unnamed>::prepare_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::PrepareArgs)",
                     "ignis::flash_next::qsa::<unnamed>::gate_kernel(const __nv_bfloat16 *, __nv_bfloat16 *, long long)",
                     "void ignis::flash_next::qsa::<unnamed>::dense_kernel<(int)16>(ignis::flash_next::qsa::<unnamed>::DenseArgs)",
-                    // GitHub #932: the prompt's two query rows to a pair.
-                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows)",
+                    // GitHub #932, #949: the prompt's query rows in pairs (the Union form of 2) walking their lists' union.
+                    "void ignis::flash_next::sparse::<unnamed>::pair_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    // GitHub #949: in groups of 4 or 8.
+                    "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)4>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
                     // GitHub #960: the gate writing the o projection's FP8 activations.
                     "void ignis::flash_next::qsa::<unnamed>::gate_codes_kernel<(int)2>(const __nv_bfloat16 *, __nv_bfloat16 *, bool, unsigned char *, float *)",
                 ],
@@ -1251,6 +1293,8 @@ mod tests {
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
                     // GitHub #957, round 2: its persistent form, the five dense products' route.
                     "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
+                    // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
+                    "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
                 ],
             ),
             (
@@ -1357,6 +1401,11 @@ mod tests {
         format!("{},{},9,,,,,,,,,,509.056,9163.008,Pinned,Device,NVIDIA GeForce RTX 5090 (0),1,,13,[CUDA memcpy {kind}]\n", start_ms * ns, took_ms * ns)
     }
 
+    fn memset(start_ms: u64, took_ms: u64) -> String {
+        let ns = 1_000_000;
+        format!("{},{},9,,,,,,,,,,1.048,,,Device,NVIDIA GeForce RTX 5090 (0),1,,13,[CUDA memset]\n", start_ms * ns, took_ms * ns)
+    }
+
     const DENSE: &str = "ignis_moe::<unnamed>::fp8_mma_tiled_kernel";
     const EXPERTS: &str = "ignis_moe::qwen4_35b_a3b::<unnamed>::prepared_gate_up_kernel";
     const ROUTER: &str = "ignis_moe::qwen4_35b_a3b::<unnamed>::router_logits_wide_kernel";
@@ -1365,8 +1414,9 @@ mod tests {
     /// A load's kernel, then two seconds later a read: a copy first; a dense
     /// matrix product of 1,020 blocks of 256 threads (6 an SM: one wave on
     /// 170 SMs, five on 36) beside a one-block expert kernel for its last
-    /// 50 ms; a host copy with nothing else; 50 ms of nothing (a copy back to
-    /// the host is no copy in); the router; and a copy past its last work.
+    /// 50 ms; a host copy with nothing else; a copy back to the host, the
+    /// card's own (GitHub #951), and a memset, 30 ms together; 20 ms of
+    /// nothing; the router; and a copy past its last work.
     fn read_trace(device: &str) -> String {
         let at = |ms: u64, took: u64, grid: u64, name: &str| shaped(ms, took, grid, 256, 32, 0.0, device, name);
         [
@@ -1375,7 +1425,8 @@ mod tests {
             at(3010, 100, 1020, DENSE),
             at(3060, 100, 1, EXPERTS),
             copied(3160, 40, "Host-to-Device"),
-            copied(3200, 50, "Device-to-Host"),
+            copied(3200, 20, "Device-to-Host"),
+            memset(3220, 10),
             at(3250, 100, 1, ROUTER),
             at(3350, 50, 1, COPY),
         ]
@@ -1393,8 +1444,10 @@ mod tests {
         assert_eq!(read.stages.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["dense matrices in FP8", "router", "experts"]);
         // 50 ms alone and half of 50 shared, each.
         assert!(close(stage("dense matrices in FP8").ms, 75.0) && close(stage("experts").ms, 75.0) && close(stage("router").ms, 100.0), "{read:?}");
-        // The first copy and the host copy hold the card idle; the 50 ms after them hold nothing.
-        assert!(close(read.idle_copies_ms, 50.0) && close(read.idle_ms, 50.0) && close(read.copies_ms, 50.0) && read.copies == 2, "{read:?}");
+        // The first copy and the host copy hold the card idle on the expert copies; the copy back and
+        // the memset are the card's own; the 20 ms after them hold nothing.
+        assert!(close(read.idle_copies_ms, 50.0) && close(read.copies_ms, 50.0) && read.copies == 2, "{read:?}");
+        assert!(close(read.idle_card_copies_ms, 30.0) && close(read.idle_ms, 20.0), "{read:?}");
         // Onto the RTX 5060 Ti: five waves for one at 2,800 MHz for 2,850; one block for one; 448 GB/s for 1,792.
         let clocks = 2850.0 / 2800.0;
         assert!(close(stage("dense matrices in FP8").projected_ms.unwrap(), 75.0 * 5.0 * clocks), "{read:?}");

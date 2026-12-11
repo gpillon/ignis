@@ -75,7 +75,7 @@ bool fixed_slots_switch();
 // cores as before, the comparison a measurement of the route needs. A card
 // below compute capability 12.0 scores on the CUDA cores whatever it says
 // (finish_load, the full-rate rule: kernel/src/full_rate.h), as it attends one
-// row at a time whatever IGNIS_FN_PROMPT_PAIRS says. Throws
+// row at a time whatever IGNIS_FN_PROMPT_UNION says. Throws
 // std::invalid_argument, naming the variable, on any other value.
 bool indexer_mma_switch();
 
@@ -101,13 +101,17 @@ struct Nvfp4Prompt {
 };
 Nvfp4Prompt nvfp4_prompt_switches();
 
-// GitHub #932: the measurement switch IGNIS_FN_PROMPT_PAIRS, read at each load
-// of a model that runs the Pairs form (heads.h reads_prompt_pairs): `1`, a
-// load's listed prompt calls attend their rows in pairs (Batch::prompt_pairs,
-// qsa_sparse.h PromptForm::Pairs); unset or `0`, one row at a time, the bits
-// they had before. Throws std::invalid_argument, naming the variable, on any
-// other value.
-bool prompt_pairs_switch();
+// GitHub #949: the switch IGNIS_FN_PROMPT_UNION, read at each load of a model
+// that runs the Union form (heads.h reads_prompt_union): unset (-1), a load's
+// listed prompt calls attend their rows in groups of the size the card's plan
+// gives (Batch::prompt_union_rows, qsa_sparse.h PromptForm::Union; one row at
+// a time where it gives 1); `0`, one row at a time, the bits of before (the
+// Union form's oracle); `2`, `4` or `8`, groups of that size whatever the
+// card, so one card measures another's. A card below compute capability 12.0
+// attends one row at a time whatever it says (finish_load, the full-rate rule).
+// GitHub #932's IGNIS_FN_PROMPT_PAIRS is its `2`. Throws std::invalid_argument,
+// naming the variable, on any other value.
+int32_t prompt_union_switch();
 
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
@@ -211,14 +215,14 @@ struct FlashNextModel {
   PromptEightBit prompt_hc = PromptEightBit::Off;
   bool prompt_hc_named = false;
   bool prompt_hc_by_switch = false;
-  // GitHub #932: a load's listed prompt calls attend their rows in pairs, set by finish_load from
-  // IGNIS_FN_PROMPT_PAIRS on a load that reads it (Batch::prompt_pairs).
-  bool prompt_pairs = false;
+  // GitHub #949: the rows a load's listed prompt calls attend together (Batch::prompt_union_rows), set by
+  // finish_load from IGNIS_FN_PROMPT_UNION and the card's plan on a load that reads it; 0, one at a time.
+  int32_t prompt_union_rows = 0;
   // GitHub #933, #926: a load's prompt chunks run the GDN prefill's prepare on the tensor cores
   // (gdn_prefill.h Products::TensorCores) where they take ignis's own GDN prefill: set by finish_load
   // on a card the full-rate rule leaves their fp32 accumulator to (full_rate.h), the CUDA cores' form, the
   // 27B's, elsewhere (Batch::gdn_prefill_tensor_cores). The full-rate rule also leaves
-  // prompt_indexer_mma and prompt_pairs off on such a card.
+  // prompt_indexer_mma and prompt_union_rows off on such a card.
   bool prompt_gdn_tensor_cores = false;
   Sizes sizes;
   // GitHub #934 (ADR 0113): the solo read's loan. On a load whose residency names the solo read's
@@ -329,6 +333,9 @@ struct FlashNextModel {
   // GitHub #878: a chunk of the full prefill width with no media, no rope delta and no drafter
   // taps runs its forward as one graph captured for it (prefill_graph.h), on from the load.
   PrefillGraphs prefill_graphs;
+  // GitHub #951: the program's calls (prefills and rounds), so a chunk's graph readied ahead serves
+  // the next call alone (PrefillGraphs::Key::calls).
+  uint64_t program_calls = 0;
 
   // The lane-state views of the pool the decode graphs were captured
   // against (a replay reads these addresses): one indexer section per

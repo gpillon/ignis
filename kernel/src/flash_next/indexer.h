@@ -125,7 +125,10 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
 //          token a lane, or one lane) scores on the tensor cores, its grid sized from the current
 //          device's SM count, on a device of compute capability 12.0 or more (kernel/src/
 //          full_rate.h; elsewhere the call is refused by name, and a load leaves indexer_mma off);
-//          every other call keeps the CUDA cores' route, decode's bits;
+//          every other call keeps the CUDA cores' route, decode's bits. GitHub #950: the prompt
+//          route's tile is the plan's for the card (launch_plan.h indexer_score_tile), or `tile`, an
+//          index of launch_plan.h's kIndexerScoreTile (the bench's and the tests' arms): every tile
+//          gives the same bits;
 //   select_blocks: the row's token list into tokens[row][selection_width] / counts[row]: every
 //          visible token when it has at most budget / compress blocks, else the selected blocks'
 //          tokens then its incomplete block's, ascending; -1 past counts[row].
@@ -133,9 +136,10 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
 Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, const Batch &batch,
                        int32_t row_begin, int32_t rows, const void *qk, __nv_bfloat16 *q,
                        cudaStream_t stream);
+inline constexpr int32_t kScoreTilePlan = -1;
 Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t row_begin, int32_t rows,
              const __nv_bfloat16 *q, int32_t max_blocks, float *scores, int32_t score_stride,
-             cudaStream_t stream);
+             cudaStream_t stream, int32_t tile = kScoreTilePlan);
 //          GitHub #950: a prompt chunk's rows (a lane's several tokens, not a verify pass) read their
 //          scores once (the ways below); a round's and a verify pass's in today's five passes.
 //          `paths`, when not null, counts the one-read rows by SelectPath (the benches' and tests').
@@ -156,9 +160,12 @@ Status select_blocks_passes(const Geometry &g, const Batch &batch, int32_t row_b
 // budget's blocks listed (underflow) or more than kListCap (overflow) -- goes on from the counts that
 // read took: a k-th largest of zero writes the tokens in one more read; else each further level of
 // the counts reads the row once more until its candidates fit the list (listed at level 1 or 2) or
-// the k-th largest is known in full (k-th at level 3). At most four reads and the sample.
+// the k-th largest is known in full (k-th at level 3). At most four reads and the sample. Round 2: a
+// listed row's selection is written in block order from a bitmap of its blocks in shared memory, which
+// holds kSelectBitmapBlocks (524,288 tokens); a longer row sorts its selection instead.
 inline constexpr int32_t kResidentBlocks = 8192;
 inline constexpr int32_t kListCap = 2048;
+inline constexpr int32_t kSelectBitmapBlocks = (kResidentBlocks - 2 * kListCap) * 32;
 inline constexpr int32_t kSamplePiece = 8;  // one 32-byte sector of scores
 inline constexpr int32_t kSamplePieces = 256;
 __host__ __device__ inline int32_t select_sample_pieces(int32_t blocks) {

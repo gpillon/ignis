@@ -811,9 +811,10 @@ pub fn flash_next_prompt_routes(model: &Model) -> Result<[&'static str; 3], Stri
 }
 
 /// What a Flash-Next program load's prompt chunk graphs did since the load
-/// (GitHub #878, `kernel/src/flash_next/prefill_graph.h`): a chunk of the
-/// load's full prefill width with no media, no rope delta and no drafter taps
-/// runs its forward as one captured graph, the exec of its shape kept.
+/// (GitHub #878, `kernel/src/flash_next/prefill_graph.h`): a chunk with no
+/// media, no rope delta and no drafter taps runs its forward as one graph
+/// from a kept exec of its shape, the one readied for it while the card ran
+/// the chunk before it (GitHub #951) or one its capture updates in place.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrefillGraphs {
     /// Whether the load's chunks of those shapes run as graphs.
@@ -835,18 +836,52 @@ pub struct PrefillGraphs {
     /// and at most.
     pub exec_bytes: u64,
     pub peak_exec_bytes: u64,
-    /// The host's time capturing, updating and instantiating.
+    /// The host's time capturing, updating and instantiating, before a
+    /// chunk's launch.
     pub capture: std::time::Duration,
     pub update: std::time::Duration,
     pub instantiate: std::time::Duration,
+    /// GitHub #951: chunks launched from an exec readied ahead, with no
+    /// capture of their own; execs readied that the next call did not
+    /// launch; and the host's time readying them, beside the card's work.
+    pub ahead: u64,
+    pub ahead_missed: u64,
+    pub ahead_time: std::time::Duration,
+    /// Checking: chunks whose own capture was held to the exec readied for
+    /// them, and those that differed from it.
+    pub ahead_checked: u64,
+    pub ahead_mismatched: u64,
+}
+
+/// How [`flash_next_prefill_graphs`] leaves the graphs after reading them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillGraphsSwitch {
+    /// As they are.
+    Leave,
+    /// On (forgetting a failure), or off.
+    On(bool),
+    /// GitHub #951, a test's: on, each exec readied ahead held to the
+    /// chunk's own capture, node for node.
+    Checking,
+}
+
+impl From<Option<bool>> for PrefillGraphsSwitch {
+    fn from(on: Option<bool>) -> Self {
+        on.map_or(Self::Leave, Self::On)
+    }
 }
 
 /// [`PrefillGraphs`] of `model`, then the switch: `Some(true)` turns the
-/// graphs on (forgetting a failure), `Some(false)` off, `None` leaves them.
-/// The 27B is refused.
-pub fn flash_next_prefill_graphs(model: &Model, on: Option<bool>) -> Result<PrefillGraphs, String> {
+/// graphs on (forgetting a failure), `Some(false)` off, `None` leaves them,
+/// [`PrefillGraphsSwitch::Checking`] turns them on checking. The 27B is
+/// refused.
+pub fn flash_next_prefill_graphs(model: &Model, on: impl Into<PrefillGraphsSwitch>) -> Result<PrefillGraphs, String> {
     let mut out = ffi::IgnisPrefillGraphStats::default();
-    let switch = on.map_or(-1, i32::from);
+    let switch = match on.into() {
+        PrefillGraphsSwitch::Leave => -1,
+        PrefillGraphsSwitch::On(on) => i32::from(on),
+        PrefillGraphsSwitch::Checking => 2,
+    };
     let rc = unsafe { ffi::ignis_flash_next_prefill_graphs(model.handle(), switch, &mut out) };
     if rc != 0 {
         return Err(last_error());
@@ -867,6 +902,11 @@ pub fn flash_next_prefill_graphs(model: &Model, on: Option<bool>) -> Result<Pref
         capture: ns(out.capture_nanos),
         update: ns(out.update_nanos),
         instantiate: ns(out.instantiate_nanos),
+        ahead: out.ahead,
+        ahead_missed: out.ahead_missed,
+        ahead_time: ns(out.ahead_nanos),
+        ahead_checked: out.ahead_checked,
+        ahead_mismatched: out.ahead_mismatched,
     })
 }
 

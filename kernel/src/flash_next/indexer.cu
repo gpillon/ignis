@@ -15,9 +15,10 @@
 //                  per lane) takes score_decode instead: each key staged in 16-byte loads behind
 //                  one page lookup, the grid capped and strided (GitHub #306, step 3). A prompt
 //                  chunk (Batch::indexer_mma) takes score_mma (GitHub #931): the same sum on BF16
-//                  m16n8k16 tensor cores with fp32 accumulation, 64 rows a CTA over a span of
-//                  32-block key stages sized from the card's SM count; on a card of compute
-//                  capability 12.0 or more alone (full_rate.h), its body a trap in older cards' code.
+//                  m16n8k16 tensor cores with fp32 accumulation, a tile of rows a CTA over a span of
+//                  key stages sized from the card's SM count (GitHub #950: the tile the card's plan
+//                  picks); on a card of compute capability 12.0 or more alone (full_rate.h), its body
+//                  a trap in older cards' code.
 //   select        one CTA per row: the k-th largest score, then the selected blocks in ascending
 //                  order -- every score above the k-th, and the lowest-index blocks among those
 //                  equal to it -- and the row's tail tokens. A prompt chunk's rows read their scores
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#include <type_traits>
 
 namespace ignis::flash_next::indexer {
 namespace {
@@ -342,26 +344,50 @@ __global__ void __launch_bounds__(kBlocksPerScoreCta)
 // rows and their lane's complete blocks are one matrix product per head, [rows x 128] by [128 x
 // blocks], which this kernel runs on BF16 m16n8k16 MMAs with fp32 accumulation (a form sm_80,
 // sm_86, sm_89 and sm_120 all hold), k ascending in steps of 16; the epilogue is block_score's,
-// sum_h relu in head order times the scale. A CTA holds 64 rows' four queries in shared memory
-// (64 KiB) and walks a span of 32-block key stages, double-buffered with cp.async; eight warps,
-// four along the rows and two along the blocks, each multiply 16 rows by 16 blocks for the four
-// heads. Every (row, block) score is the same chain of instructions wherever its row and block sit
-// in a tile, a wave or a grid, so a prompt's scores do not depend on its cut or on the card's SM
-// count; they are not score_kernel's bits (another order of the sums). Shared-memory rows are 1 KiB
-// (queries) and 256 bytes (keys), so each 16-byte chunk is XOR-swizzled by the row's low three
-// bits: the eight rows one ldmatrix reads hit eight distinct bank groups. A key stage looks up a
-// page only for blocks below its row tile's last row's count, zero-filling the rest.
-constexpr int32_t kMmaRows = launch_plan::kIndexerScoreRows;  // 64 (GitHub #955: the plan's tile)
-constexpr int32_t kMmaBlocks = launch_plan::kIndexerScoreBlocks;  // 32
-constexpr int32_t kMmaWarps = 8;
-constexpr int32_t kMmaThreads = kMmaWarps * 32;
+// sum_h relu in head order times the scale. A CTA holds its tile's rows' four queries in shared
+// memory (1 KiB a row) and walks a span of key stages of kBlocks blocks, double-buffered with
+// cp.async; each warp multiplies 16 rows by kWarpBlocks blocks (one or two n8 tiles) for the four
+// heads. GitHub #950, round 2: the tile is a template (launch_plan.h kIndexerScoreTile; the plan
+// picks the card's), #931's 64 x 32 (8 warps), 64 x 64 (16 warps, one 96 KiB CTA an SM) or 32 x 32
+// (8 warps of 16 x 8 blocks, 48 KiB, two an SM). Every (row, block) score is the same chain of
+// instructions wherever its row and block sit in a tile, a wave or a grid -- a row's place in its
+// m16 fragment and a block's in its n8 fragment are the same in every tile, rows and stages starting
+// at multiples of 16 and 8 -- so a prompt's scores do not depend on its cut, its tile or the card's
+// SM count; they are not score_kernel's bits (another order of the sums). Shared-memory rows are 1 KiB
+// (queries) and 256 bytes (keys), so each 16-byte chunk is XOR-swizzled by the row's low three bits:
+// the eight rows one ldmatrix reads hit eight distinct bank groups. A key stage looks up a page only
+// for blocks below its row tile's last row's count, zero-filling the rest.
 constexpr int32_t kMmaHeads = 4;  // check_geometry's
 constexpr int32_t kRowChunks = kMmaHeads * kHeadDim / 8;  // 16-byte chunks of a row's queries
 constexpr int32_t kKeyChunks = kHeadDim / 8;              // of a block key
-constexpr int32_t kMmaQBytes = kMmaRows * kRowChunks * 16;
-constexpr int32_t kMmaStageBytes = kMmaBlocks * kKeyChunks * 16;
-constexpr int32_t kMmaSmemBytes = kMmaQBytes + 2 * kMmaStageBytes;
-static_assert(kMmaSmemBytes <= 99 * 1024, "the prompt score's shared memory, within sm_86, sm_89 and sm_120's 99 KiB");
+
+template <int kRows, int kBlocks, int kWarpBlocks>
+struct MmaTile {
+  static constexpr int kWarpsM = kRows / 16;
+  static constexpr int kThreads = kWarpsM * (kBlocks / kWarpBlocks) * 32;
+  static constexpr int kNt = kWarpBlocks / 8;  // n8 tiles a warp
+  static constexpr int kPages = kBlocks / kBlocksPerPage;
+  static constexpr int kQBytes = kRows * kRowChunks * 16;
+  static constexpr int kStageBytes = kBlocks * kKeyChunks * 16;
+  static constexpr int kSmem = kQBytes + 2 * kStageBytes;
+  static_assert(kSmem <= 99 * 1024, "the prompt score's shared memory, within sm_86, sm_89 and sm_120's 99 KiB");
+  static_assert(kNt == 1 || kNt == 2, "a warp multiplies one or two n8 tiles");
+};
+
+// The plan's tiles (launch_plan.h), each a form of score_mma_kernel below.
+template <int kTile, int kRows, int kBlocks, int kWarpBlocks, bool kOverlap>
+constexpr bool tile_is() {
+  constexpr launch_plan::IndexerScoreTile t = launch_plan::kIndexerScoreTile[kTile];
+  return t.rows == kRows && t.blocks == kBlocks && t.warp_blocks == kWarpBlocks && t.overlap == kOverlap &&
+         launch_plan::indexer_score_threads(t) == MmaTile<kRows, kBlocks, kWarpBlocks>::kThreads &&
+         launch_plan::indexer_score_smem(t) == MmaTile<kRows, kBlocks, kWarpBlocks>::kSmem;
+}
+static_assert(tile_is<launch_plan::kIndexerScoreTile64x32, 64, 32, 16, false>() &&
+                  tile_is<launch_plan::kIndexerScoreTile64x64, 64, 64, 16, false>() &&
+                  tile_is<launch_plan::kIndexerScoreTile32x32, 32, 32, 8, false>() &&
+                  tile_is<launch_plan::kIndexerScoreTile64x32Overlapped, 64, 32, 16, true>() &&
+                  launch_plan::kIndexerScoreTiles == 4,
+              "the prompt score's forms are launch_plan.h's tiles");
 
 __device__ __forceinline__ uint32_t q_chunk(int row, int chunk) {
   return static_cast<uint32_t>((row * kRowChunks + (chunk ^ (row & 7))) * 16);
@@ -381,6 +407,9 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(addr));
 }
+__device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+}
 
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile(
@@ -390,18 +419,20 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// A key stage's two pages (GitHub #950: read a stage before its keys, so the page table's latency
-// hides behind the products): the physical pages of logical pages 2 stage and 2 stage + 1, -1 for a
-// page past `blocks` (never looked up).
-static_assert(kMmaBlocks == 2 * kBlocksPerPage, "a key stage spans two KV pages");
+// A key stage's pages (GitHub #950: read a stage before its keys, so the page table's latency hides
+// behind the products): the physical pages of its kPages logical pages, -1 for a page past `blocks`
+// (never looked up).
+template <int kPages>
 struct StagePages {
-  int32_t page[2];
+  int32_t page[kPages];
 };
-__device__ __forceinline__ StagePages stage_pages(const Paged &paged, int32_t slot, int32_t stage, int32_t blocks) {
-  StagePages p;
+template <int kPages>
+__device__ __forceinline__ StagePages<kPages> stage_pages(const Paged &paged, int32_t slot, int32_t stage,
+                                                          int32_t blocks) {
+  StagePages<kPages> p;
 #pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    const int32_t logical = stage * 2 + h;
+  for (int h = 0; h < kPages; ++h) {
+    const int32_t logical = stage * kPages + h;
     p.page[h] = logical * kBlocksPerPage < blocks
                     ? paged.block_tables[static_cast<size_t>(slot) * paged.logical_pages + logical]
                     : -1;
@@ -409,61 +440,148 @@ __device__ __forceinline__ StagePages stage_pages(const Paged &paged, int32_t sl
   return p;
 }
 
-// Key stage `stage` of a row tile's walk (blocks stage * kMmaBlocks ..) into `dst`, from its pages;
-// blocks at or past `blocks` are zero-filled.
-__device__ __forceinline__ void load_stage(const Paged &paged, const StagePages &pages, int32_t stage, int32_t blocks,
-                                           uint32_t dst) {
-  for (int i = static_cast<int>(threadIdx.x); i < kMmaBlocks * kKeyChunks; i += kMmaThreads) {
+// Key stage `stage` of a row tile's walk (blocks stage * kBlocks ..) into `dst`, from its pages; blocks
+// at or past `blocks` are zero-filled. Step `it` of a thread copies chunk it * kThreads + its index, in
+// page it * kThreads / 256 + its index / 256 (a page's 16 keys are 256 chunks): each page read by a
+// constant index, so that the pages stay in registers.
+template <int kBlocks, int kThreads, int kPages>
+__device__ __forceinline__ void load_stage(const Paged &paged, const StagePages<kPages> &pages, int32_t stage,
+                                           int32_t blocks, uint32_t dst) {
+  constexpr int kPageChunks = kBlocksPerPage * kKeyChunks;
+  static_assert(kThreads % kPageChunks == 0 && kThreads <= 2 * kPageChunks && kBlocks * kKeyChunks % kThreads == 0,
+                "a step of a stage's copy covers one or two whole pages");
+  const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+  for (int it = 0; it < kBlocks * kKeyChunks / kThreads; ++it) {
+    const int i = it * kThreads + tid;
     const int jj = i / kKeyChunks, chunk = i % kKeyChunks;
-    const int32_t b = stage * kMmaBlocks + jj;
+    const int32_t b = stage * kBlocks + jj;
     const bool valid = b < blocks;
+    constexpr int kSpan = kThreads / kPageChunks;  // pages a step
+    const int32_t page = kSpan == 1 || tid < kPageChunks ? pages.page[it * kSpan] : pages.page[it * kSpan + kSpan - 1];
     const __nv_bfloat16 *src = paged.block_keys;
-    if (valid) {
-      const int32_t page = pages.page[jj / kBlocksPerPage];
-      src += (static_cast<size_t>(page) * kBlocksPerPage + b % kBlocksPerPage) * kHeadDim + chunk * 8;
-    }
+    if (valid) src += (static_cast<size_t>(page) * kBlocksPerPage + b % kBlocksPerPage) * kHeadDim + chunk * 8;
     cp_async16(dst + key_chunk(jj, chunk), src, valid);
   }
 }
 
-__global__ void __launch_bounds__(kMmaThreads)
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+
+// One stage's MMAs: acc[h][nt] = the stage's keys (`keys`, kWarpBlocks blocks a warp) against the tile's
+// queries, the four heads, k ascending in steps of 16 from zero. `between(ks)` runs after k step ks's MMAs
+// (round 2's overlapped form puts the stage before's epilogue there). Fragments double-buffered across the
+// k steps: step ks + 1's are read from shared memory before step ks's MMAs issue (the asm statements keep
+// their source order), so a read's latency hides behind the MMAs before it.
+template <int kNt, int kWarpBlocks, class Between>
+__device__ __forceinline__ void stage_products(float (&acc)[kMmaHeads][kNt][4], uint32_t q_smem, uint32_t keys, int wm,
+                                               int wn, int lane, Between between) {
+#pragma unroll
+  for (int h = 0; h < kMmaHeads; ++h)
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[h][nt][i] = 0.0F;
+  uint32_t a[2][kMmaHeads][4], b[2][2 * kNt];  // b: kNt n8 tiles of k16, blocks wn * kWarpBlocks + 0..7, 8..15
+  const auto fragments = [&](int ks, int buf) {
+    if constexpr (kNt == 2) {
+      ldmatrix_x4(b[buf], keys + key_chunk(wn * 16 + (lane >> 4) * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
+    } else {
+      ldmatrix_x2(b[buf], keys + key_chunk(wn * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
+    }
+#pragma unroll
+    for (int h = 0; h < kMmaHeads; ++h) {
+      ldmatrix_x4(a[buf][h], q_smem + q_chunk(wm * 16 + (lane & 15), h * kKeyChunks + 2 * ks + (lane >> 4)));
+    }
+  };
+  fragments(0, 0);
+#pragma unroll
+  for (int ks = 0; ks < kHeadDim / 16; ++ks) {
+    if (ks + 1 < kHeadDim / 16) fragments(ks + 1, (ks + 1) & 1);
+#pragma unroll
+    for (int h = 0; h < kMmaHeads; ++h) {
+#pragma unroll
+      for (int nt = 0; nt < kNt; ++nt) mma_bf16(acc[h][nt], a[ks & 1][h], b[ks & 1][2 * nt], b[ks & 1][2 * nt + 1]);
+    }
+    between(ks);
+  }
+}
+
+// One piece of a stage's epilogue (n8 tile nt, fragment rows half): its scores, sum_h relu in head order
+// times the scale, stored for the blocks below each row's count.
+template <int kNt, int kBlocks, int kWarpBlocks>
+__device__ __forceinline__ void stage_scores(const float (&acc)[kMmaHeads][kNt][4], int nt, int half, int32_t stage,
+                                             int wn, int lane, float scale, const int32_t (&row_blocks)[2],
+                                             float *const (&out)[2], const bool (&paired)[2]) {
+  const int32_t b0 = stage * kBlocks + wn * kWarpBlocks + nt * 8 + (lane & 3) * 2;  // even
+  float score[2];
+#pragma unroll
+  for (int e = 0; e < 2; ++e) {
+    float heads[4];
+#pragma unroll
+    for (int h = 0; h < kMmaHeads; ++h) heads[h] = acc[h][nt][half * 2 + e];
+    score[e] = block_score(heads, scale);
+  }
+  if (paired[half] && b0 + 1 < row_blocks[half]) {
+    *reinterpret_cast<float2 *>(out[half] + b0) = make_float2(score[0], score[1]);
+  } else {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      if (b0 + e < row_blocks[half]) out[half][b0 + e] = score[e];
+    }
+  }
+}
+
+// kOverlap (GitHub #950, round 2): the stage loop overlapped. #950's `pipe` mode found the tensor pipe
+// taking this kernel's MMA stream, its fragments read from shared memory, at 99% of its peak, while the
+// kernel kept it 78% busy; at each stage's end every warp waits for its last MMAs (the epilogue reads
+// them), writes its scores and meets two barriers. The overlapped form keeps two sets of accumulators:
+// stage s's MMAs issue with stage s - 1's epilogue placed between their k steps, one barrier a stage
+// (after it, the next stage's keys load into the buffer the stage before read), and the keys' copy is
+// waited for in full at the next stage (one group in flight). On the RTX 5090 it took the pipe to 82%,
+// 3.4% of the score's time at ~254,000 tokens; the rest of the distance to the pipe's rate is not
+// attributed yet.
+template <int kRows, int kBlocks, int kWarpBlocks, bool kOverlap>
+__global__ void __launch_bounds__(MmaTile<kRows, kBlocks, kWarpBlocks>::kThreads)
     score_mma_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride,
                      int32_t span) {
 #if !IGNIS_F32_ACCUMULATE_MMA
   __trap();  // below compute capability 12.0 the prompt route refuses (mma_plan, full_rate.h)
 #else
+  using T = MmaTile<kRows, kBlocks, kWarpBlocks>;
+  constexpr int kNt = T::kNt;
   extern __shared__ __align__(128) uint8_t mma_smem[];
   const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(mma_smem));
   const uint32_t q_smem = base;
-  const uint32_t stage_smem = base + kMmaQBytes;  // two stages, kMmaStageBytes apart
+  const uint32_t stage_smem = base + T::kQBytes;  // two stages, kStageBytes apart
 
-  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * kMmaRows;
-  const int32_t tile_rows = min(kMmaRows, r.rows - row0);
+  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * kRows;
+  const int32_t tile_rows = min(kRows, r.rows - row0);
   // Rows of a tile are one lane's consecutive tokens, so the last has the most blocks.
   const int32_t tile_blocks = (row_position(r, row0 + tile_rows - 1) + 1) / kCompress;
-  const int32_t stages = (tile_blocks + kMmaBlocks - 1) / kMmaBlocks;
+  const int32_t stages = (tile_blocks + kBlocks - 1) / kBlocks;
   const int32_t first = static_cast<int32_t>(blockIdx.x) * span;
   const int32_t end = min(first + span, stages);
   if (first >= end) return;
   const int32_t slot = r.slots[row_seq(r, row0)];
 
-  for (int i = static_cast<int>(threadIdx.x); i < kMmaRows * kRowChunks; i += kMmaThreads) {
+  for (int i = static_cast<int>(threadIdx.x); i < kRows * kRowChunks; i += T::kThreads) {
     const int rr = i / kRowChunks, chunk = i % kRowChunks;
     const bool valid = rr < tile_rows;
     cp_async16(q_smem + q_chunk(rr, chunk), q + (static_cast<size_t>(row0 + (valid ? rr : 0)) * kRowChunks + chunk) * 8,
                valid);
   }
-  load_stage(paged, stage_pages(paged, slot, first, tile_blocks), first, tile_blocks, stage_smem);
+  load_stage<kBlocks, T::kThreads>(paged, stage_pages<T::kPages>(paged, slot, first, tile_blocks), first, tile_blocks,
+                                   stage_smem);
   cp_async_commit();
-  if (first + 1 < end) {
-    load_stage(paged, stage_pages(paged, slot, first + 1, tile_blocks), first + 1, tile_blocks,
-               stage_smem + kMmaStageBytes);
+  if (!kOverlap && first + 1 < end) {
+    load_stage<kBlocks, T::kThreads>(paged, stage_pages<T::kPages>(paged, slot, first + 1, tile_blocks), first + 1,
+                                     tile_blocks, stage_smem + T::kStageBytes);
   }
-  cp_async_commit();
+  if (!kOverlap) cp_async_commit();
 
   const int lane = static_cast<int>(threadIdx.x & 31);
   const int warp = static_cast<int>(threadIdx.x >> 5);
-  const int wm = warp % 4, wn = warp / 4;
+  const int wm = warp % T::kWarpsM, wn = warp / T::kWarpsM;
   // The two rows this lane's accumulators hold (fragment rows lane / 4 and lane / 4 + 8), and
   // whether their score rows take a block pair in one 8-byte store (the row starts 8-byte aligned).
   int32_t row_blocks[2];
@@ -477,77 +595,108 @@ __global__ void __launch_bounds__(kMmaThreads)
     out[half] = scores + static_cast<size_t>(here ? local : row0) * score_stride;
     paired[half] = (reinterpret_cast<uintptr_t>(out[half]) & 7) == 0;
   }
+  const auto no_pages = [] {
+    StagePages<T::kPages> p;
+#pragma unroll
+    for (int h = 0; h < T::kPages; ++h) p.page[h] = -1;
+    return p;
+  };
 
-  for (int32_t stage = first; stage < end; ++stage) {
-    const uint32_t keys = stage_smem + static_cast<uint32_t>((stage - first) & 1) * kMmaStageBytes;
-    // The pages of the stage this iteration loads after its products, read before them.
-    const StagePages ahead = stage + 2 < end ? stage_pages(paged, slot, stage + 2, tile_blocks) : StagePages{{-1, -1}};
-    cp_async_wait_one();
-    __syncthreads();
-    float acc[kMmaHeads][2][4];
+  if constexpr (!kOverlap) {
+    for (int32_t stage = first; stage < end; ++stage) {
+      const uint32_t keys = stage_smem + static_cast<uint32_t>((stage - first) & 1) * T::kStageBytes;
+      // The pages of the stage this iteration loads after its products, read before them.
+      StagePages<T::kPages> ahead = no_pages();
+      if (stage + 2 < end) ahead = stage_pages<T::kPages>(paged, slot, stage + 2, tile_blocks);
+      cp_async_wait_one();
+      __syncthreads();
+      float acc[kMmaHeads][kNt][4];
+      stage_products<kNt, kWarpBlocks>(acc, q_smem, keys, wm, wn, lane, [](int) {});
 #pragma unroll
-    for (int h = 0; h < kMmaHeads; ++h)
+      for (int nt = 0; nt < kNt; ++nt) {
 #pragma unroll
-      for (int nt = 0; nt < 2; ++nt)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) acc[h][nt][i] = 0.0F;
-    // Fragments double-buffered across the k steps: step ks + 1's are read from shared memory
-    // before step ks's MMAs issue (the asm statements keep their source order), so a read's latency
-    // hides behind the MMAs before it.
-    uint32_t a[2][kMmaHeads][4], b[2][4];  // b: two n8 tiles of k16, blocks wn * 16 + 0..7 and 8..15
-    const auto fragments = [&](int ks, int buf) {
-      ldmatrix_x4(b[buf], keys + key_chunk(wn * 16 + (lane >> 4) * 8 + (lane & 7), 2 * ks + ((lane >> 3) & 1)));
-#pragma unroll
-      for (int h = 0; h < kMmaHeads; ++h) {
-        ldmatrix_x4(a[buf][h], q_smem + q_chunk(wm * 16 + (lane & 15), h * kKeyChunks + 2 * ks + (lane >> 4)));
+        for (int half = 0; half < 2; ++half) {
+          stage_scores<kNt, kBlocks, kWarpBlocks>(acc, nt, half, stage, wn, lane, scale, row_blocks, out, paired);
+        }
       }
-    };
-    fragments(0, 0);
+      __syncthreads();  // every warp is done with this stage's keys
+      // GitHub #950, round 2: the compiler computed the ahead pages' addresses next to their loads, at the
+      // top of the iteration, which waited out the page table's latency there (#950's Nsight: 5% of the
+      // score's samples); the pages pass through here, after the products, before any use.
 #pragma unroll
-    for (int ks = 0; ks < kHeadDim / 16; ++ks) {
-      if (ks + 1 < kHeadDim / 16) fragments(ks + 1, (ks + 1) & 1);
-#pragma unroll
-      for (int h = 0; h < kMmaHeads; ++h) {
-        mma_bf16(acc[h][0], a[ks & 1][h], b[ks & 1][0], b[ks & 1][1]);
-        mma_bf16(acc[h][1], a[ks & 1][h], b[ks & 1][2], b[ks & 1][3]);
-      }
+      for (int h = 0; h < T::kPages; ++h) asm volatile("" : "+r"(ahead.page[h]));
+      if (stage + 2 < end) load_stage<kBlocks, T::kThreads>(paged, ahead, stage + 2, tile_blocks, keys);
+      cp_async_commit();
     }
+  } else {
+    float acc[2][kMmaHeads][kNt][4];
+    // The pages of the stage the next step loads, read a step before (their use behind the fence below).
+    StagePages<T::kPages> next = no_pages();
+    if (first + 1 < end) next = stage_pages<T::kPages>(paged, slot, first + 1, tile_blocks);
+    // Step `stage` (accumulators kP): its keys waited for, the next stage's copy issued into the buffer the
+    // stage before read, its products with the stage before's epilogue between their k steps.
+    const auto step = [&](auto parity, int32_t stage) {
+      constexpr int kP = decltype(parity)::value;
+      cp_async_wait_all();
+      __syncthreads();  // the stage's keys are in; every warp is done reading the stage before's
 #pragma unroll
-    for (int nt = 0; nt < 2; ++nt) {
+      for (int h = 0; h < T::kPages; ++h) asm volatile("" : "+r"(next.page[h]));
+      if (stage + 1 < end) {
+        load_stage<kBlocks, T::kThreads>(paged, next, stage + 1, tile_blocks,
+                                         stage_smem + static_cast<uint32_t>((stage + 1 - first) & 1) * T::kStageBytes);
+      }
+      cp_async_commit();
+      next = no_pages();
+      if (stage + 2 < end) next = stage_pages<T::kPages>(paged, slot, stage + 2, tile_blocks);
+      const bool before = stage > first;
+      const uint32_t keys = stage_smem + static_cast<uint32_t>((stage - first) & 1) * T::kStageBytes;
+      stage_products<kNt, kWarpBlocks>(acc[kP], q_smem, keys, wm, wn, lane, [&](int ks) {
+        // The stage before's epilogue, a piece after every other k step.
+        constexpr int kPieces = 2 * kNt, kEvery = (kHeadDim / 16) / kPieces;
+        if (before && ks % kEvery == kEvery - 1) {
+          const int piece = ks / kEvery;
+          stage_scores<kNt, kBlocks, kWarpBlocks>(acc[1 - kP], piece / 2, piece % 2, stage - 1, wn, lane, scale,
+                                                  row_blocks, out, paired);
+        }
+      });
+    };
+    int32_t stage = first;
+    for (; stage + 1 < end; stage += 2) {
+      step(std::integral_constant<int, 0>{}, stage);
+      step(std::integral_constant<int, 1>{}, stage + 1);
+    }
+    if (stage < end) step(std::integral_constant<int, 0>{}, stage);
+    // The last stage's epilogue.
+    const int last = (end - 1 - first) & 1;
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
-        const int32_t b0 = stage * kMmaBlocks + wn * 16 + nt * 8 + (lane & 3) * 2;  // even
-        float score[2];
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          float heads[4];
-#pragma unroll
-          for (int h = 0; h < kMmaHeads; ++h) heads[h] = acc[h][nt][half * 2 + e];
-          score[e] = block_score(heads, scale);
-        }
-        if (paired[half] && b0 + 1 < row_blocks[half]) {
-          *reinterpret_cast<float2 *>(out[half] + b0) = make_float2(score[0], score[1]);
+        if (last == 0) {
+          stage_scores<kNt, kBlocks, kWarpBlocks>(acc[0], nt, half, end - 1, wn, lane, scale, row_blocks, out, paired);
         } else {
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            if (b0 + e < row_blocks[half]) out[half][b0 + e] = score[e];
-          }
+          stage_scores<kNt, kBlocks, kWarpBlocks>(acc[1], nt, half, end - 1, wn, lane, scale, row_blocks, out, paired);
         }
       }
     }
-    __syncthreads();  // every warp is done with this stage's keys
-    if (stage + 2 < end) load_stage(paged, ahead, stage + 2, tile_blocks, keys);
-    cp_async_commit();
   }
 #endif
 }
 
-// The prompt score's launch on the current device: the card's record (GitHub #955) and the CTAs one SM
-// holds, read (and the kernel's shared-memory attribute set) once per device that runs the route
-// (full_rate.h: compute capability 12.0 and up, outside the full-rate rule).
+using MmaKernel = void (*)(RowArgs, Paged, const __nv_bfloat16 *, float, float *, int32_t, int32_t);
+constexpr MmaKernel kMmaKernels[launch_plan::kIndexerScoreTiles] = {
+    score_mma_kernel<64, 32, 16, false>, score_mma_kernel<64, 64, 16, false>, score_mma_kernel<32, 32, 8, false>,
+    score_mma_kernel<64, 32, 16, true>};
+
+// The prompt score's launch on the current device: the card's record (GitHub #955), its tile
+// (launch_plan.h indexer_score_tile) and the CTAs one SM holds of each tile, read (and each form's
+// shared-memory attribute set) once per device that runs the route (full_rate.h: compute capability
+// 12.0 and up, outside the full-rate rule).
 struct MmaPlan {
   launch_plan::DeviceRecord card;
-  int32_t ctas_per_sm = 0;
+  int32_t tile = 0;
+  int32_t ctas_per_sm[launch_plan::kIndexerScoreTiles] = {};
+  bool ready = false;
 };
 
 constexpr int kMaxDevices = 64;
@@ -561,8 +710,7 @@ Status mma_plan(MmaPlan *out) {
   }
   std::lock_guard<std::mutex> lock(g_mma_plan_mutex);
   MmaPlan &p = g_mma_plans[device];
-  if (p.ctas_per_sm == 0) {
-    int ctas = 0;
+  if (!p.ready) {
     launch_plan::DeviceRecord card;
     if (launch_plan::device_record(device, &card) != nullptr) {
       return "indexer: the card does not say its compute capability";
@@ -573,15 +721,23 @@ Status mma_plan(MmaPlan *out) {
       return "indexer: the prompt score on the tensor cores runs from compute capability 12.0 (the full-rate "
              "rule); this card scores on the CUDA cores";
     }
-    if (cudaFuncSetAttribute(score_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmemBytes) !=
-            cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, score_mma_kernel, kMmaThreads, kMmaSmemBytes) !=
-            cudaSuccess ||
-        ctas <= 0) {
-      return "indexer: the prompt score does not fit this card's multiprocessors";
+    MmaPlan plan;
+    plan.card = card;
+    plan.tile = launch_plan::indexer_score_tile(card);
+    for (int t = 0; t < launch_plan::kIndexerScoreTiles; ++t) {
+      const launch_plan::IndexerScoreTile &tile = launch_plan::kIndexerScoreTile[t];
+      const int smem = launch_plan::indexer_score_smem(tile);
+      int ctas = 0;
+      if (cudaFuncSetAttribute(kMmaKernels[t], cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess &&
+          cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kMmaKernels[t], launch_plan::indexer_score_threads(tile),
+                                                        smem) == cudaSuccess) {
+        plan.ctas_per_sm[t] = ctas;
+      }
+      (void)cudaGetLastError();  // a tile this card cannot hold is refused at its launch, not here
     }
-    p.card = card;
-    p.ctas_per_sm = ctas;
+    if (plan.ctas_per_sm[plan.tile] <= 0) return "indexer: the prompt score does not fit this card's multiprocessors";
+    plan.ready = true;
+    p = plan;
   }
   *out = p;
   return nullptr;
@@ -719,86 +875,119 @@ __global__ void __launch_bounds__(kSelectThreads) select_passes_kernel(SelectArg
 // samples kSamplePieces runs of kSamplePiece consecutive keys over the row (select_sample_block), takes
 // as threshold the sample's key that kListTarget of the row's keys should reach, then reads the row
 // once, listing each key at or above it (kListCap at most) and counting the nonzero keys by their top
-// bits; with block_topk to kListCap listed, the k-th largest and the selected blocks' order are found
-// in the list. A row the sample misjudges goes on from those counts (select_once_kernel). The blocks
-// selected are select_passes_kernel's: every key above the k-th largest, and the lowest blocks among
-// those equal to it.
+// bits; with block_topk to kListCap listed, the k-th largest is found in the list and the selected
+// blocks are written in block order. A row the sample misjudges goes on from those counts
+// (select_once_kernel). The blocks selected are select_passes_kernel's: every key above the k-th
+// largest, and the lowest blocks among those equal to it.
+//
+// Round 2 (#950's Nsight with the scores in L2: the row's read 44% of the samples at ~254,000 tokens,
+// about 30 instructions a score; the phases around it 45%, a warp's serial digit search with fifteen
+// warps waiting at the barrier, the list's four 8-bit passes and a bitonic sort): the read takes a
+// score in a load, a compare, a count and a rare append; every digit is found by the whole CTA
+// (block_digit); a k-th largest takes three levels of counts (10, 11 and 10 bits), the list's first
+// from the read's own counts; the sample's keys stay in registers; and a listed row writes its
+// selection in block order from a bitmap of its blocks instead of sorting it.
 constexpr int32_t kSelectWarps = kSelectThreads / 32;
 constexpr int32_t kListTarget = 1024;
-constexpr int32_t kMaxTopk = kSelectThreads;  // the selected blocks are sorted a thread each
-// The counts' levels: a key's bits 30..21, 20..10 and 9..0 (a key has 31 bits: scores are >= 0).
-__host__ __device__ constexpr int level_shift(int level) { return level == 0 ? 21 : level == 1 ? 10 : 0; }
-__host__ __device__ constexpr int level_bins(int level) { return level == 1 ? 2048 : 1024; }
-constexpr int32_t kLevelCountBins = 2048;
+constexpr int32_t kMaxTopk = kSelectThreads;  // the selected blocks: at most one a thread to sort
+constexpr int32_t kBitmapWords = kSelectBitmapBlocks / 32;
+static_assert(2 * kListCap + kBitmapWords == kResidentBlocks, "the list and the bitmap share the held keys' room");
 static_assert(2 * kListCap + kMaxTopk <= kResidentBlocks, "the list and the sorted selection share the held keys' room");
-static_assert(kSamplePieces * kSamplePiece >= kLevelCountBins, "a level's counts take the sample's room");
+static_assert(kListCap == 4 * kSelectThreads, "a thread picks among four listed keys");
+static_assert(kSamplePieces * kSamplePiece == 4 * kSelectThreads, "a thread holds four sampled keys");
+// The counts' levels: a key's bits 30..21, 20..10 and 9..0 (a key has 31 bits: scores are >= 0).
+constexpr int kLevel0Shift = 21, kLevel1Shift = 10;
+constexpr int32_t kLevel0Bins = 1024, kLevel1Bins = 2048, kLevel2Bins = 1024;
 
-struct OneReadShared {
-  uint32_t a[kResidentBlocks];                    // held: the row's keys; listed: the list's keys, its blocks, the selection
-  uint32_t h[kSamplePieces * kSamplePiece];       // listed: the sample, then a level's counts
-  uint32_t hist[256];                             // the in-shared k-th's digit counts
+struct __align__(16) OneReadShared {
+  // held: the row's keys; listed: the list's keys [0, kListCap), their blocks [kListCap, 2 kListCap) and the
+  // bitmap of the selected blocks past them (or the sorted selection's room, for a row past the bitmap's).
+  uint32_t a[kResidentBlocks];
+  uint32_t c0[kLevel0Bins + 4];  // the first level's counts (the sample's, then the read's), the third's; the read's
+                                 // zero keys in bin kLevel0Bins, never read (an atomic with no branch)
+  uint32_t c1[kLevel1Bins];  // the second level's; the order's scan
   int warp_totals[2 * kSelectWarps];
   uint32_t prefix;
   int remaining, bin_count, listed, picked;
 };
 
-// Lane `threadIdx.x` (< 32) of warp 0: the digit of `bins` counts (a multiple of 32, the highest digit
-// first) where the count from the top reaches `remaining`: sh.prefix gains it at `shift`, sh.remaining
-// becomes the rank left inside it, sh.bin_count its count. Lane l sums the l-th run of bins / 32 from the
-// top, each lane starting its run at its own offset, so that a step's reads fall in distinct banks; one
-// scan of the runs' sums, and the lane whose run holds the digit walks it.
-__device__ __forceinline__ void digit_at(const uint32_t *counts, int bins, uint32_t prefix, int shift, int remaining,
-                                         OneReadShared &sh) {
-  const int lane = static_cast<int>(threadIdx.x);
-  const int per = bins / 32;  // lane l: bins bins - 1 - per l .. bins - per (l + 1), highest first
-  const int high = bins - 1 - per * lane;
+// The digit of `kBins` counts (the highest digit first) where the count from the top reaches `remaining`,
+// found by the whole CTA: each thread sums its run of kBins / kSelectThreads bins, one scan over the CTA,
+// and the thread whose run holds it walks the run. sh.prefix gains the digit at `shift`, sh.remaining
+// becomes the rank left inside it and sh.bin_count its count. Two barriers; `remaining` is at least 1 and
+// at most the counts' total.
+template <int kBins>
+__device__ __forceinline__ void block_digit(const uint32_t *counts, uint32_t prefix, int shift, int remaining,
+                                            OneReadShared &sh) {
+  constexpr int kPer = kBins / kSelectThreads;
+  static_assert(kPer == 2 || kPer == 4, "a thread sums two or four bins");
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  const int top = kBins - kPer * tid;  // this thread's bins: top - kPer .. top - 1, highest first
+  int c[kPer];
+  if constexpr (kPer == 4) {
+    const uint4 v = *reinterpret_cast<const uint4 *>(counts + top - 4);
+    c[0] = static_cast<int>(v.w), c[1] = static_cast<int>(v.z), c[2] = static_cast<int>(v.y), c[3] = static_cast<int>(v.x);
+  } else {
+    const uint2 v = *reinterpret_cast<const uint2 *>(counts + top - 2);
+    c[0] = static_cast<int>(v.y), c[1] = static_cast<int>(v.x);
+  }
   int own = 0;
-  for (int k = 0; k < per; ++k) own += static_cast<int>(counts[high - ((k + lane) & (per - 1))]);  // per: a power of two
+#pragma unroll
+  for (int k = 0; k < kPer; ++k) own += c[k];
   int incl = own;
 #pragma unroll
   for (int off = 1; off < 32; off <<= 1) {
     const int v = __shfl_up_sync(0xFFFFFFFFu, incl, off);
     if (lane >= off) incl += v;
   }
-  const int excl = incl - own;
-  if (excl < remaining && remaining <= incl) {
+  if (lane == 31) sh.warp_totals[warp] = incl;
+  __syncthreads();
+  int excl = incl - own;
+  for (int w = 0; w < warp; ++w) excl += sh.warp_totals[w];
+  if (excl < remaining && remaining <= excl + own) {
     int cum = excl;
-    for (int k = 0; k < per; ++k) {
-      const int count = static_cast<int>(counts[high - k]);
-      if (cum + count >= remaining) {
-        sh.prefix = prefix | (static_cast<uint32_t>(high - k) << shift);
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+      if (cum < remaining && remaining <= cum + c[k]) {
+        sh.prefix = prefix | (static_cast<uint32_t>(top - 1 - k) << shift);
         sh.remaining = remaining - cum;
-        sh.bin_count = count;
-        break;
+        sh.bin_count = c[k];
       }
-      cum += count;
+      cum += c[k];
     }
   }
+  __syncthreads();
 }
 
-// The `rank`-th largest of `n` keys in shared memory, four 8-bit digits: *kth, how many of the keys
-// equal to it are taken (*take: the rank left among them) and how many equal it (*equal).
-__device__ void shared_kth(const uint32_t *keys, int32_t n, int rank, OneReadShared &sh, uint32_t *kth, int *take,
-                           int *equal) {
-  uint32_t prefix = 0, mask = 0;
-  int remaining = rank;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    for (int i = threadIdx.x; i < 256; i += kSelectThreads) sh.hist[i] = 0U;
-    __syncthreads();
-    for (int32_t i = threadIdx.x; i < n; i += kSelectThreads) {
-      const uint32_t key = keys[i];
-      if ((key & mask) == prefix) atomicAdd(&sh.hist[(key >> shift) & 255U], 1U);
+// The `rank`-th largest of the `n` keys at `keys` (shared memory), every key at or above it among them,
+// in three levels: the first's counts already in sh.c0 (of those keys, or of a set that holds as many of
+// them at or above the rank-th: the row's), sh.c1 zero. *kth, how many of the keys equal to it are taken
+// (*take: the rank left among them) and how many equal it (*equal); sh.c0 and sh.c1 left holding counts.
+__device__ __forceinline__ void keys_kth(const uint32_t *keys, int32_t n, int rank, OneReadShared &sh, uint32_t *kth,
+                                         int *take, int *equal) {
+  const int tid = static_cast<int>(threadIdx.x);
+  block_digit<kLevel0Bins>(sh.c0, 0U, kLevel0Shift, rank, sh);
+  uint32_t prefix = sh.prefix;
+  int remaining = sh.remaining;
+  for (int i = tid; i < kLevel2Bins; i += kSelectThreads) sh.c0[i] = 0U;
+  for (int32_t i = tid; i < n; i += kSelectThreads) {
+    const uint32_t key = keys[i];
+    if ((key >> kLevel0Shift) == (prefix >> kLevel0Shift)) {
+      atomicAdd(&sh.c1[(key >> kLevel1Shift) & (kLevel1Bins - 1)], 1U);
     }
-    __syncthreads();
-    if (threadIdx.x < 32) digit_at(sh.hist, 256, prefix, shift, remaining, sh);
-    __syncthreads();
-    prefix = sh.prefix;
-    remaining = sh.remaining;
-    mask |= 255U << shift;
-    __syncthreads();
   }
-  *kth = prefix;
-  *take = remaining;
+  __syncthreads();
+  block_digit<kLevel1Bins>(sh.c1, prefix, kLevel1Shift, remaining, sh);
+  prefix = sh.prefix;
+  remaining = sh.remaining;
+  for (int32_t i = tid; i < n; i += kSelectThreads) {
+    const uint32_t key = keys[i];
+    if ((key >> kLevel1Shift) == (prefix >> kLevel1Shift)) atomicAdd(&sh.c0[key & (kLevel2Bins - 1)], 1U);
+  }
+  __syncthreads();
+  block_digit<kLevel2Bins>(sh.c0, prefix, 0, remaining, sh);
+  *kth = sh.prefix;
+  *take = sh.remaining;
   *equal = sh.bin_count;
 }
 
@@ -901,21 +1090,61 @@ __device__ __forceinline__ void read_keys(const float *s, int32_t blocks, F f) {
   if (tid < blocks - done) f(score_key(s[done + tid]), done + tid);
 }
 
+// A listed key: its place in the list (kListCap at most; past it only counted).
+__device__ __forceinline__ void list_key(uint32_t key, int32_t b, OneReadShared &sh) {
+  const int at = atomicAdd(&sh.listed, 1);
+  if (at < kListCap) {
+    sh.a[at] = key;
+    sh.a[kListCap + at] = static_cast<uint32_t>(b);
+  }
+}
+
 // One read listing the row's nonzero keys at or above `t` (keys in sh.a, blocks after kListCap; past
-// kListCap only counted); with `count_levels`, the nonzero keys also counted by their top 10 bits into
-// sh.h. sh.listed (and those counts) zeroed by the caller.
-__device__ void list_row(const float *s, int32_t blocks, uint32_t t, bool count_levels, OneReadShared &sh) {
-  read_keys(s, blocks, [&](uint32_t key, int32_t b) {
-    if (key == 0U) return;
-    if (count_levels) atomicAdd(&sh.h[key >> level_shift(0)], 1U);
-    if (key >= t) {
-      const int at = atomicAdd(&sh.listed, 1);
-      if (at < kListCap) {
-        sh.a[at] = key;
-        sh.a[kListCap + at] = static_cast<uint32_t>(b);
+// kListCap only counted); with kCount, the nonzero keys also counted by their top 10 bits into sh.c0.
+// sh.listed (and those counts) zeroed by the caller. A score is a load, a compare, a count and, rarely,
+// an append (#950, round 2).
+template <bool kCount>
+__device__ __forceinline__ void list_row(const float *s, int32_t blocks, uint32_t t, OneReadShared &sh) {
+  const uint32_t te = max(t, 1U);  // nonzero keys alone
+  // A key's bin among the first level's counts; a zero key's is past them.
+  const auto bin = [](uint32_t key) { return key != 0U ? key >> kLevel0Shift : static_cast<uint32_t>(kLevel0Bins); };
+  const auto one = [&](uint32_t key, int32_t b) {
+    if (kCount) atomicAdd(&sh.c0[bin(key)], 1U);
+    if (key >= te) list_key(key, b, sh);
+  };
+  const auto tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lead = min(blocks, static_cast<int32_t>((16U - (reinterpret_cast<uintptr_t>(s) & 15U)) & 15U) / 4);
+  if (tid < lead) one(score_key(s[tid]), tid);
+  const int32_t groups = (blocks - lead) / 4;
+  const auto *v = reinterpret_cast<const float4 *>(s + lead);
+  constexpr int kUnroll = 4;
+  for (int32_t base = 0; base < groups; base += kSelectThreads * kUnroll) {
+    float4 x[kUnroll];
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j) {
+      const int32_t g = base + j * kSelectThreads + tid;
+      x[j] = g < groups ? v[g] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    }
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j) {
+      const uint32_t k0 = score_key(x[j].x), k1 = score_key(x[j].y), k2 = score_key(x[j].z), k3 = score_key(x[j].w);
+      if (kCount) {  // a padding group past `groups` is four zero keys: counted past the bins
+        atomicAdd(&sh.c0[bin(k0)], 1U);
+        atomicAdd(&sh.c0[bin(k1)], 1U);
+        atomicAdd(&sh.c0[bin(k2)], 1U);
+        atomicAdd(&sh.c0[bin(k3)], 1U);
+      }
+      if (k0 >= te || k1 >= te || k2 >= te || k3 >= te) {
+        const int32_t b = lead + 4 * (base + j * kSelectThreads + tid);
+        if (k0 >= te) list_key(k0, b, sh);
+        if (k1 >= te) list_key(k1, b + 1, sh);
+        if (k2 >= te) list_key(k2, b + 2, sh);
+        if (k3 >= te) list_key(k3, b + 3, sh);
       }
     }
-  });
+  }
+  const int32_t done = lead + 4 * groups;
+  if (tid < blocks - done) one(score_key(s[done + tid]), done + tid);
 }
 
 // The sum of every thread's `v` (a barrier before and after).
@@ -931,32 +1160,81 @@ __device__ __forceinline__ int block_sum(int v, OneReadShared &sh) {
   return all;
 }
 
-// The selection of a listed row from its list of `listed` (block_topk .. kListCap) keys, which holds
-// every key at or above the k-th largest: that k-th in the list, the selected blocks compacted, sorted
-// ascending (bitonic, a thread each) and written as tokens.
-__device__ void write_listed(int listed, int k, int32_t *out, OneReadShared &sh) {
+// The exclusive prefix of every thread's `v` over the CTA in thread order (a barrier).
+__device__ __forceinline__ int block_exclusive(int v, OneReadShared &sh) {
+  const int lane = static_cast<int>(threadIdx.x & 31), warp = static_cast<int>(threadIdx.x >> 5);
+  int incl = v;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int u = __shfl_up_sync(0xFFFFFFFFu, incl, off);
+    if (lane >= off) incl += u;
+  }
+  if (lane == 31) sh.warp_totals[kSelectWarps + warp] = incl;
+  __syncthreads();
+  int excl = incl - v;
+  for (int w = 0; w < warp; ++w) excl += sh.warp_totals[kSelectWarps + w];
+  return excl;
+}
+
+// The selection of a listed row of `blocks` blocks from its list of `listed` (block_topk .. kListCap)
+// keys, which holds every key at or above the k-th largest: that k-th from the list (the first level's
+// counts in sh.c0, the row's nonzero keys'; sh.c1 zero), the selected blocks marked in a bitmap of the
+// row's blocks (zeroed by the caller), each one's place the bitmap's count below it, written as tokens.
+// A row past the bitmap's room sorts its selected blocks (bitonic, a thread each) instead.
+__device__ void write_listed(int listed, int k, int32_t blocks, int32_t *out, OneReadShared &sh) {
   uint32_t kth = 0;
   int take_equal = 0, equal = 0;
-  shared_kth(sh.a, listed, k, sh, &kth, &take_equal, &equal);
-  uint32_t *picked = sh.a + 2 * kListCap;
-  if (threadIdx.x == 0) sh.picked = 0;
-  __syncthreads();
-  for (int i = static_cast<int>(threadIdx.x); i < listed; i += kSelectThreads) {
+  keys_kth(sh.a, listed, k, sh, &kth, &take_equal, &equal);
+  const int tid = static_cast<int>(threadIdx.x);
+  // Whether listed key i is selected: above the k-th, or equal to it among the lowest blocks.
+  const auto picked_at = [&](int i) {
     const uint32_t key = sh.a[i], block = sh.a[kListCap + i];
-    bool pick = key > kth;
-    if (key == kth) {
-      if (equal == take_equal) {
-        pick = true;
-      } else {  // the lowest blocks among the keys equal to the k-th
-        int lower = 0;
-        for (int j = 0; j < listed; ++j) lower += sh.a[j] == kth && sh.a[kListCap + j] < block;
-        pick = lower < take_equal;
+    if (key != kth) return key > kth;
+    if (equal == take_equal) return true;
+    int lower = 0;  // the lowest blocks among the keys equal to the k-th
+    for (int j = 0; j < listed; ++j) lower += sh.a[j] == kth && sh.a[kListCap + j] < block;
+    return lower < take_equal;
+  };
+  const int32_t words = (blocks + 31) / 32;
+  if (words <= kBitmapWords) {
+    uint32_t *bits = sh.a + 2 * kListCap;
+    int32_t mine[kListCap / kSelectThreads];
+#pragma unroll
+    for (int j = 0; j < kListCap / kSelectThreads; ++j) {
+      const int i = tid + j * kSelectThreads;
+      mine[j] = -1;
+      if (i < listed && picked_at(i)) {
+        mine[j] = static_cast<int32_t>(sh.a[kListCap + i]);
+        atomicOr(&bits[mine[j] >> 5], 1U << (mine[j] & 31));
       }
     }
-    if (pick) picked[atomicAdd(&sh.picked, 1)] = block;
+    __syncthreads();
+    // Each thread's run of `per` words: its selected blocks' count, the CTA's scan of them.
+    const int32_t per = (words + kSelectThreads - 1) / kSelectThreads;
+    const int32_t w0 = min(tid * per, words), w1 = min(w0 + per, words);
+    int own = 0;
+    for (int32_t w = w0; w < w1; ++w) own += __popc(bits[w]);
+    sh.c1[tid] = static_cast<uint32_t>(block_exclusive(own, sh));
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kListCap / kSelectThreads; ++j) {
+      const int32_t b = mine[j];
+      if (b < 0) continue;
+      const int32_t w = b >> 5, owner = w / per;
+      int at = static_cast<int>(sh.c1[owner]) + __popc(bits[w] & ((1U << (b & 31)) - 1U));
+      for (int32_t u = owner * per; u < w; ++u) at += __popc(bits[u]);
+#pragma unroll
+      for (int t = 0; t < kCompress; ++t) out[at * kCompress + t] = b * kCompress + t;
+    }
+    return;
+  }
+  uint32_t *picked = sh.a + 2 * kListCap;
+  if (tid == 0) sh.picked = 0;
+  __syncthreads();
+  for (int i = tid; i < listed; i += kSelectThreads) {
+    if (picked_at(i)) picked[atomicAdd(&sh.picked, 1)] = sh.a[kListCap + i];
   }
   __syncthreads();
-  const int tid = static_cast<int>(threadIdx.x);
   uint32_t v = tid < k ? picked[tid] : 0xFFFFFFFFU;
   for (int size = 2; size <= kMaxTopk; size <<= 1) {
     for (int stride = size >> 1; stride > 0; stride >>= 1) {
@@ -990,95 +1268,122 @@ __global__ void __launch_bounds__(kSelectThreads, 2) select_once_kernel(SelectAr
     if (threadIdx.x == 0) a.counts[row] = visible;
     return;
   }
+  const int tid = static_cast<int>(threadIdx.x);
   const float *s = a.scores + static_cast<size_t>(local) * a.score_stride;
   const int k = a.block_topk;
   int path = kSelectResident, misjudged = -1;
+  for (int i = tid; i < kLevel0Bins; i += kSelectThreads) sh.c0[i] = 0U;
+  for (int i = tid; i < kLevel1Bins; i += kSelectThreads) sh.c1[i] = 0U;
   if (blocks <= kResidentBlocks) {
-    read_keys(s, blocks, [&](uint32_t key, int32_t b) { sh.a[b] = key; });
+    __syncthreads();
+    read_keys(s, blocks, [&](uint32_t key, int32_t b) {
+      sh.a[b] = key;
+      atomicAdd(&sh.c0[key >> kLevel0Shift], 1U);
+    });
+    __syncthreads();
     uint32_t kth = 0;
     int take_equal = 0, equal = 0;
-    shared_kth(sh.a, blocks, k, sh, &kth, &take_equal, &equal);
+    keys_kth(sh.a, blocks, k, sh, &kth, &take_equal, &equal);
     write_held(sh.a, blocks, kth, take_equal, out, sh);
   } else {
-    // The sample's threshold.
+    const int32_t words = (blocks + 31) / 32;
+    if (words <= kBitmapWords) {
+      for (int32_t i = tid; i < words; i += kSelectThreads) sh.a[2 * kListCap + i] = 0U;
+    }
+    if (tid == 0) sh.listed = 0;
+    // The sample, four keys a thread, kept in registers.
     const int32_t pieces = select_sample_pieces(blocks);
     const int32_t sampled = pieces * kSamplePiece;
-    for (int32_t i = threadIdx.x; i < sampled; i += kSelectThreads) {
-      sh.h[i] = score_key(s[select_sample_block(i / kSamplePiece, pieces, blocks) + i % kSamplePiece]);
+    uint32_t sample[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int32_t i = tid + j * kSelectThreads;
+      sample[j] = i < sampled ? score_key(s[select_sample_block(i / kSamplePiece, pieces, blocks) + i % kSamplePiece]) : 0U;
     }
-    // The threshold: the m-th largest sampled key to its top 21 bits (the first two levels' digits,
-    // counted in the held keys' room, free until the read lists), m aimed at kListTarget keys of the row.
-    const int m = max(1, static_cast<int>(static_cast<int64_t>(sampled) * kListTarget / blocks));
-    uint32_t t = 0, mask = 0;
-    int rank = m;
-    for (int level = 0; level < 2; ++level) {
-      const int shift = level_shift(level), bins = level_bins(level);
-      const uint32_t digits = static_cast<uint32_t>(bins - 1);
-      for (int i = threadIdx.x; i < bins; i += kSelectThreads) sh.a[i] = 0U;
-      __syncthreads();
-      for (int32_t i = threadIdx.x; i < sampled; i += kSelectThreads) {
-        const uint32_t key = sh.h[i];
-        if ((key & mask) == t) atomicAdd(&sh.a[(key >> shift) & digits], 1U);
-      }
-      __syncthreads();
-      if (threadIdx.x < 32) digit_at(sh.a, bins, t, shift, rank, sh);
-      __syncthreads();
-      t = sh.prefix;
-      rank = sh.remaining;
-      mask |= digits << shift;
-      __syncthreads();
-    }
-    // The read: the list, and the first level's counts.
-    for (int i = threadIdx.x; i < level_bins(0); i += kSelectThreads) sh.h[i] = 0U;
-    if (threadIdx.x == 0) sh.listed = 0;
     __syncthreads();
-    list_row(s, blocks, t, true, sh);
+    // The threshold: the m-th largest sampled key to its top 21 bits (the first two levels' digits), m
+    // aimed at kListTarget keys of the row.
+    const int m = max(1, static_cast<int>(static_cast<int64_t>(sampled) * kListTarget / blocks));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (tid + j * kSelectThreads < sampled) atomicAdd(&sh.c0[sample[j] >> kLevel0Shift], 1U);
+    }
+    __syncthreads();
+    block_digit<kLevel0Bins>(sh.c0, 0U, kLevel0Shift, m, sh);
+    uint32_t t = sh.prefix;
+    const int rank = sh.remaining;
+    for (int i = tid; i < kLevel0Bins; i += kSelectThreads) sh.c0[i] = 0U;  // the read's counts
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (tid + j * kSelectThreads < sampled && (sample[j] >> kLevel0Shift) == (t >> kLevel0Shift)) {
+        atomicAdd(&sh.c1[(sample[j] >> kLevel1Shift) & (kLevel1Bins - 1)], 1U);
+      }
+    }
+    __syncthreads();
+    block_digit<kLevel1Bins>(sh.c1, t, kLevel1Shift, rank, sh);
+    t = sh.prefix;
+    for (int i = tid; i < kLevel1Bins; i += kSelectThreads) sh.c1[i] = 0U;
+    // The read: the list, and the first level's counts.
+    list_row<true>(s, blocks, t, sh);
     __syncthreads();
     const int listed = sh.listed;
     if (listed >= k && listed <= kListCap) {
       path = kSelectListed;
-      write_listed(listed, k, out, sh);
+      write_listed(listed, k, blocks, out, sh);
     } else {
       misjudged = listed < k ? kSelectUnderflow : kSelectOverflow;
       int counted = 0;  // the nonzero keys: the first level's counts
-      for (int i = threadIdx.x; i < level_bins(0); i += kSelectThreads) counted += static_cast<int>(sh.h[i]);
+      for (int i = tid; i < kLevel0Bins; i += kSelectThreads) counted += static_cast<int>(sh.c0[i]);
       const int nonzero = block_sum(counted, sh);
       if (nonzero < k) {  // the k-th largest key is 0: every nonzero key, then the lowest zero keys
         path = kSelectZeroKth;
         write_in_order(s, blocks, 0U, k - nonzero, out, sh.warp_totals);
       } else {
-        uint32_t prefix = 0, mask = 0;
-        int remaining = k;
-        path = kSelectKthLevel3;
-        for (int level = 0; level < 3; ++level) {
-          const int shift = level_shift(level), bins = level_bins(level);
-          const uint32_t digits = static_cast<uint32_t>(bins - 1);
-          if (level > 0) {  // one more read: the next level's counts among the keys matching the prefix
-            for (int i = threadIdx.x; i < bins; i += kSelectThreads) sh.h[i] = 0U;
-            __syncthreads();
-            read_keys(s, blocks, [&](uint32_t key, int32_t) {
-              if (key != 0U && (key & mask) == prefix) atomicAdd(&sh.h[(key >> shift) & digits], 1U);
-            });
-            __syncthreads();
-          }
-          if (threadIdx.x < 32) digit_at(sh.h, bins, prefix, shift, remaining, sh);
+        block_digit<kLevel0Bins>(sh.c0, 0U, kLevel0Shift, k, sh);
+        uint32_t prefix = sh.prefix;
+        int remaining = sh.remaining;
+        if (k - remaining + sh.bin_count <= kListCap) {  // one more read lists the keys at or above the prefix
+          path = kSelectListLevel1;
+          if (tid == 0) sh.listed = 0;
           __syncthreads();
+          list_row<false>(s, blocks, prefix, sh);
+          __syncthreads();
+          write_listed(sh.listed, k, blocks, out, sh);
+        } else {  // one more read: the second level's counts among the keys matching the prefix
+          read_keys(s, blocks, [&](uint32_t key, int32_t) {
+            if (key != 0U && (key >> kLevel0Shift) == (prefix >> kLevel0Shift)) {
+              atomicAdd(&sh.c1[(key >> kLevel1Shift) & (kLevel1Bins - 1)], 1U);
+            }
+          });
+          __syncthreads();
+          block_digit<kLevel1Bins>(sh.c1, prefix, kLevel1Shift, remaining, sh);
           prefix = sh.prefix;
           remaining = sh.remaining;
-          mask |= digits << shift;
-          const int candidates = k - remaining + sh.bin_count;  // the keys at or above the prefix
-          __syncthreads();
-          if (level < 2 && candidates <= kListCap) {  // one more read lists them
-            path = level == 0 ? kSelectListLevel1 : kSelectListLevel2;
-            if (threadIdx.x == 0) sh.listed = 0;
+          const int candidates = k - remaining + sh.bin_count;
+          for (int i = tid; i < kLevel1Bins; i += kSelectThreads) sh.c1[i] = 0U;
+          if (candidates <= kListCap) {
+            path = kSelectListLevel2;
+            if (tid == 0) sh.listed = 0;
             __syncthreads();
-            list_row(s, blocks, prefix, false, sh);
+            list_row<false>(s, blocks, prefix, sh);
             __syncthreads();
-            write_listed(sh.listed, k, out, sh);
-            break;
+            write_listed(sh.listed, k, blocks, out, sh);
+          } else {  // one more read: the third level's counts, the k-th exact; one more writes the tokens
+            path = kSelectKthLevel3;
+            for (int i = tid; i < kLevel2Bins; i += kSelectThreads) sh.c0[i] = 0U;
+            __syncthreads();
+            read_keys(s, blocks, [&](uint32_t key, int32_t) {
+              if (key != 0U && (key >> kLevel1Shift) == (prefix >> kLevel1Shift)) {
+                atomicAdd(&sh.c0[key & (kLevel2Bins - 1)], 1U);
+              }
+            });
+            __syncthreads();
+            block_digit<kLevel2Bins>(sh.c0, prefix, 0, remaining, sh);
+            const uint32_t kth = sh.prefix;
+            const int take_equal = sh.remaining;
+            write_in_order(s, blocks, kth, take_equal, out, sh.warp_totals);
           }
         }
-        if (path == kSelectKthLevel3) write_in_order(s, blocks, prefix, remaining, out, sh.warp_totals);
       }
     }
   }
@@ -1180,7 +1485,7 @@ Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, 
 
 Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t row_begin, int32_t rows,
              const __nv_bfloat16 *q, int32_t max_blocks, float *scores, int32_t score_stride,
-             cudaStream_t stream) {
+             cudaStream_t stream, int32_t tile) {
   if (const Status st = check_geometry(g)) return st;
   if (rows <= 0 || max_blocks <= 0) return nullptr;
   if (score_stride < max_blocks) return "indexer: score stride below the block bound";
@@ -1193,14 +1498,19 @@ Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t 
   if (mma_route(batch)) {
     MmaPlan plan;
     if (const Status st = mma_plan(&plan)) return st;
+    if (tile < kScoreTilePlan || tile >= launch_plan::kIndexerScoreTiles) return "indexer: no such prompt score tile";
+    const int32_t t = tile == kScoreTilePlan ? plan.tile : tile;
+    if (plan.ctas_per_sm[t] <= 0) return "indexer: the prompt score's tile does not fit this card's multiprocessors";
+    const launch_plan::IndexerScoreTile &shape = launch_plan::kIndexerScoreTile[t];
     // The rows' blocks are bounded by their last row's: a lane's first position is at most
     // max_visible - tokens, so that row sees at most max_visible - tokens + its index + 1 tokens.
     const int32_t last = (row_begin + rows - 1) % batch.tokens;
     const int32_t bound = std::min(max_blocks, std::max(batch.max_visible - batch.tokens + last + 1, 0) / kCompress);
     // One wave of CTAs on this card: each CTA walks `span` stages of its row tile (launch_plan.h).
-    const launch_plan::IndexerScoreGrid sg = launch_plan::indexer_score_grid(plan.card, plan.ctas_per_sm, rows, bound);
-    score_mma_kernel<<<dim3(sg.x, sg.y), kMmaThreads, kMmaSmemBytes, stream>>>(r, paged, q, scale, scores, score_stride,
-                                                                              sg.span);
+    const launch_plan::IndexerScoreGrid sg =
+        launch_plan::indexer_score_grid(plan.card, plan.ctas_per_sm[t], shape, rows, bound);
+    kMmaKernels[t]<<<dim3(sg.x, sg.y), launch_plan::indexer_score_threads(shape), launch_plan::indexer_score_smem(shape),
+                     stream>>>(r, paged, q, scale, scores, score_stride, sg.span);
   } else if (batch.tokens == 1 && fused(Fusion::Score)) {
     const unsigned grid = std::min(bx, static_cast<unsigned>(kDecodeScoreCtas));
     score_decode_kernel<<<dim3(grid, rows), kBlocksPerScoreCta, key_bytes + q_bytes_per_row, stream>>>(
