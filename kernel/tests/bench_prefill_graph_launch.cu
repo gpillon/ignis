@@ -7,7 +7,19 @@
 // recorded just before the launch; its first launch and its second. The gate's rows are ready before
 // each launch, so a gate passed long after the launches before it ended is the launch call's own.
 //
-// Run: ignis_kernel_prefill_graph_launch_bench (no arguments), under the GPU lock.
+// GitHub #951, round 3 (`memory`): what an exec holds of the card and when the driver makes the host
+// wait for the card. Graphs of N kernels whose arguments are 128 bytes (a prompt chunk's kernels
+// take tens to hundreds): the device memory each instantiation, upload and destroy takes or gives
+// back (cudaMemGetInfo), and the host's time in each call with the card idle; then, while the card
+// runs a graph of 400 ms, the time of a destroy of another exec (launched before, or never), of an
+// instantiation that the driver's memory holds room for and of one it does not, of an upload, of an
+// update in place, and of a destroy on another host thread while this one captures, instantiates
+// and uploads.
+//
+// `growth` (a process of its own): instantiations that grow that memory while the card runs a graph,
+// and a destroy of the graph running.
+//
+// Run: ignis_kernel_prefill_graph_launch_bench [memory | growth], under the GPU lock.
 
 #include <cuda_runtime.h>
 
@@ -16,6 +28,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -119,9 +133,351 @@ void variant(const char *name, bool host_node, bool upload, cudaStream_t stream,
   for (cudaEvent_t ev : {e.before, e.start, e.passed, e.end}) check(cudaEventDestroy(ev), "event destroy");
 }
 
+// GitHub #951 round 3: the memory and serialization probe.
+struct Wide {
+  int *counts;
+  uint64_t pad[15];
+};
+
+__global__ void wide(Wide w) {
+  if (threadIdx.x == 0 && w.pad[blockIdx.x % 15] == 1) w.counts[0] += 1;
+}
+
+size_t free_bytes() {
+  size_t free = 0, total = 0;
+  check(cudaMemGetInfo(&free, &total), "memory");
+  return free;
+}
+
+double mib(long long bytes) { return static_cast<double>(bytes) / 1048576.0; }
+
+cudaGraph_t capture_wide(cudaStream_t stream, int n, int *counts, uint64_t salt) {
+  check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+  Wide w{};
+  w.counts = counts;
+  for (int i = 0; i < n; ++i) {
+    w.pad[0] = salt + static_cast<uint64_t>(i);
+    wide<<<1, 32, 0, stream>>>(w);
+  }
+  cudaGraph_t graph = nullptr;
+  check(cudaStreamEndCapture(stream, &graph), "end capture");
+  return graph;
+}
+
+cudaGraphExec_t instantiate_timed(cudaGraph_t graph, double *ms, long long *took) {
+  const size_t before = free_bytes();
+  const auto at = std::chrono::steady_clock::now();
+  cudaGraphExec_t exec = nullptr;
+  check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+  *ms = ms_since(at);
+  *took = static_cast<long long>(before) - static_cast<long long>(free_bytes());
+  return exec;
+}
+
+// A graph of 100 spins of 4 ms: the card busy 400 ms, as a 16,384-token chunk's graph keeps it.
+cudaGraphExec_t busy_exec(cudaStream_t stream) {
+  check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+  for (int i = 0; i < 100; ++i) spin<<<1, 32, 0, stream>>>(4'000'000);
+  cudaGraph_t graph = nullptr;
+  check(cudaStreamEndCapture(stream, &graph), "end capture");
+  cudaGraphExec_t exec = nullptr;
+  check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+  check(cudaGraphUpload(exec, stream), "upload");
+  check(cudaGraphLaunch(exec, stream), "launch");
+  check(cudaStreamSynchronize(stream), "synchronize");
+  check(cudaGraphDestroy(graph), "graph destroy");
+  return exec;
+}
+
+// An exec of `n` wide kernels, instantiated, uploaded and launched once, the card idle after.
+cudaGraphExec_t used_exec(cudaStream_t stream, int n, int *counts, uint64_t salt) {
+  cudaGraph_t graph = capture_wide(stream, n, counts, salt);
+  cudaGraphExec_t exec = nullptr;
+  check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+  check(cudaGraphUpload(exec, stream), "upload");
+  check(cudaGraphLaunch(exec, stream), "launch");
+  check(cudaStreamSynchronize(stream), "synchronize");
+  check(cudaGraphDestroy(graph), "graph destroy");
+  return exec;
+}
+
+int memory_probe() {
+  check(cudaSetDevice(0), "device");
+  cudaStream_t stream = nullptr;
+  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  int *counts = nullptr;
+  check(cudaMalloc(&counts, sizeof(int)), "counts");
+  check(cudaMemset(counts, 0, sizeof(int)), "counts zero");
+  wide<<<1, 32, 0, stream>>>(Wide{counts, {}});
+  spin<<<1, 32, 0, stream>>>(1000);
+  check(cudaStreamSynchronize(stream), "warm");
+  cudaGraphExec_t busy = busy_exec(stream);
+
+  std::printf("A. one exec at a time, the card idle (MiB taken from the card's free memory; ms of the host's)\n");
+  for (int n : {1000, 2000, 4000, 6000, 8000, 6000}) {
+    cudaGraph_t graph = capture_wide(stream, n, counts, 0);
+    double inst_ms = 0;
+    long long inst = 0;
+    cudaGraphExec_t exec = instantiate_timed(graph, &inst_ms, &inst);
+    size_t at = free_bytes();
+    auto t = std::chrono::steady_clock::now();
+    check(cudaGraphUpload(exec, stream), "upload");
+    check(cudaStreamSynchronize(stream), "synchronize");
+    const double up_ms = ms_since(t);
+    const long long up = static_cast<long long>(at) - static_cast<long long>(free_bytes());
+    at = free_bytes();
+    check(cudaGraphLaunch(exec, stream), "launch");
+    check(cudaStreamSynchronize(stream), "synchronize");
+    const long long run = static_cast<long long>(at) - static_cast<long long>(free_bytes());
+    at = free_bytes();
+    t = std::chrono::steady_clock::now();
+    check(cudaGraphExecDestroy(exec), "exec destroy");
+    const double destroy_ms = ms_since(t);
+    const long long back = static_cast<long long>(free_bytes()) - static_cast<long long>(at);
+    check(cudaGraphDestroy(graph), "graph destroy");
+    std::printf("  %5d kernels: instantiate %6.2f ms %+6.1f MiB | upload %6.2f ms %+6.1f MiB | first launch %+6.1f MiB | "
+                "destroy %6.2f ms, %+6.1f MiB back\n",
+                n, inst_ms, mib(inst), up_ms, mib(up), mib(run), destroy_ms, mib(back));
+  }
+
+  std::printf("B. two execs of 6,000 kernels alive, then one destroyed and a third instantiated, the card idle\n");
+  {
+    cudaGraph_t ga = capture_wide(stream, 6000, counts, 1);
+    cudaGraph_t gb = capture_wide(stream, 6000, counts, 2);
+    cudaGraph_t gc = capture_wide(stream, 6000, counts, 3);
+    double ms = 0;
+    long long took = 0;
+    cudaGraphExec_t a = instantiate_timed(ga, &ms, &took);
+    std::printf("  a: instantiate %6.2f ms %+6.1f MiB\n", ms, mib(took));
+    cudaGraphExec_t b = instantiate_timed(gb, &ms, &took);
+    std::printf("  b: instantiate %6.2f ms %+6.1f MiB\n", ms, mib(took));
+    size_t at = free_bytes();
+    check(cudaGraphExecDestroy(a), "destroy a");
+    std::printf("  a destroyed: %+6.1f MiB back\n", mib(static_cast<long long>(free_bytes()) - static_cast<long long>(at)));
+    cudaGraphExec_t c = instantiate_timed(gc, &ms, &took);
+    std::printf("  c: instantiate %6.2f ms %+6.1f MiB\n", ms, mib(took));
+    at = free_bytes();
+    check(cudaGraphExecDestroy(b), "destroy b");
+    check(cudaGraphExecDestroy(c), "destroy c");
+    std::printf("  b and c destroyed: %+6.1f MiB back\n", mib(static_cast<long long>(free_bytes()) - static_cast<long long>(at)));
+    for (cudaGraph_t g : {ga, gb, gc}) check(cudaGraphDestroy(g), "graph destroy");
+  }
+
+  std::printf("C. while the card runs a 400 ms graph (host ms of each call)\n");
+  const auto busy_call = [&](const char *what, const std::function<void()> &call) {
+    check(cudaGraphLaunch(busy, stream), "busy launch");
+    const auto t = std::chrono::steady_clock::now();
+    call();
+    const double ms = ms_since(t);
+    check(cudaStreamSynchronize(stream), "synchronize");
+    std::printf("  %-78s %8.2f ms\n", what, ms);
+  };
+  {
+    cudaGraphExec_t used = used_exec(stream, 6000, counts, 4);
+    busy_call("destroy of another exec, launched before", [&] { check(cudaGraphExecDestroy(used), "destroy"); });
+    cudaGraph_t g = capture_wide(stream, 6000, counts, 5);
+    cudaGraphExec_t fresh = nullptr;
+    check(cudaGraphInstantiate(&fresh, g, 0), "instantiate");
+    busy_call("destroy of another exec, never uploaded nor launched", [&] { check(cudaGraphExecDestroy(fresh), "destroy"); });
+    check(cudaGraphInstantiate(&fresh, g, 0), "instantiate");
+    check(cudaGraphUpload(fresh, stream), "upload");
+    check(cudaStreamSynchronize(stream), "synchronize");
+    busy_call("destroy of another exec, uploaded, never launched", [&] { check(cudaGraphExecDestroy(fresh), "destroy"); });
+    cudaGraphExec_t room = nullptr;
+    busy_call("instantiate 6,000 kernels just after an exec of 6,000 was destroyed", [&] {
+      check(cudaGraphInstantiate(&room, g, 0), "instantiate");
+    });
+    busy_call("upload it (the stream busy)", [&] { check(cudaGraphUpload(room, stream), "upload"); });
+    cudaGraph_t g2 = capture_wide(stream, 6000, counts, 6);
+    busy_call("update it in place from another capture of its shape", [&] {
+      cudaGraphExecUpdateResultInfo info{};
+      check(cudaGraphExecUpdate(room, g2, &info), "update");
+    });
+    cudaGraph_t g3 = capture_wide(stream, 6000, counts, 7);
+    cudaGraphExec_t second = nullptr;
+    long long grew = 0;
+    busy_call("instantiate 6,000 more with that one alive", [&] {
+      const size_t before = free_bytes();
+      check(cudaGraphInstantiate(&second, g3, 0), "instantiate");
+      grew = static_cast<long long>(before) - static_cast<long long>(free_bytes());
+    });
+    std::printf("    (it took %+.1f MiB)\n", mib(grew));
+    cudaGraph_t g4 = capture_wide(stream, 2000, counts, 8);
+    cudaGraphExec_t small = nullptr;
+    busy_call("instantiate 2,000 more with both alive", [&] { check(cudaGraphInstantiate(&small, g4, 0), "instantiate"); });
+    check(cudaGraphExecDestroy(small), "destroy");
+    // A destroy on another host thread while this one captures, instantiates and uploads.
+    double helper_ms = 0, capture_ms = 0, inst_ms = 0, upload_ms = 0;
+    check(cudaGraphLaunch(busy, stream), "busy launch");
+    std::thread helper([&] {
+      const auto t = std::chrono::steady_clock::now();
+      check(cudaGraphExecDestroy(second), "helper destroy");
+      helper_ms = ms_since(t);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    cudaStream_t side = nullptr;
+    check(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "side stream");
+    auto t = std::chrono::steady_clock::now();
+    cudaGraph_t g5 = capture_wide(side, 6000, counts, 9);
+    capture_ms = ms_since(t);
+    t = std::chrono::steady_clock::now();
+    cudaGraphExec_t third = nullptr;
+    check(cudaGraphInstantiate(&third, g5, 0), "instantiate");
+    inst_ms = ms_since(t);
+    t = std::chrono::steady_clock::now();
+    check(cudaGraphUpload(third, stream), "upload");
+    upload_ms = ms_since(t);
+    helper.join();
+    check(cudaStreamSynchronize(stream), "synchronize");
+    std::printf("  a destroy on another thread %.2f ms, while this one captured 6,000 kernels in %.2f ms, instantiated them in "
+                "%.2f ms and uploaded in %.2f ms\n",
+                helper_ms, capture_ms, inst_ms, upload_ms);
+    // The same work with the busy graph on another stream than the destroyed exec's uploads.
+    cudaGraphExec_t other = used_exec(side, 6000, counts, 10);
+    busy_call("destroy of an exec uploaded and launched on another stream", [&] { check(cudaGraphExecDestroy(other), "destroy"); });
+    const auto t2 = std::chrono::steady_clock::now();
+    check(cudaGraphExecDestroy(third), "destroy");
+    std::printf("  the card idle: destroy of an exec of 6,000 kernels, uploaded, never launched %.2f ms\n", ms_since(t2));
+    const auto t3 = std::chrono::steady_clock::now();
+    check(cudaGraphExecDestroy(room), "destroy");
+    std::printf("  the card idle: destroy of an exec of 6,000 kernels, uploaded and launched %.2f ms\n", ms_since(t3));
+    for (cudaGraph_t each : {g, g2, g3, g4, g5}) check(cudaGraphDestroy(each), "graph destroy");
+    check(cudaStreamDestroy(side), "side destroy");
+  }
+  std::printf("D. the driver's memory for execs trimmed (cudaDeviceGraphMemTrim), and a prompt chunk's node kinds\n");
+  {
+    size_t at = free_bytes();
+    auto t = std::chrono::steady_clock::now();
+    check(cudaDeviceGraphMemTrim(0), "trim");
+    std::printf("  trim with only the busy exec alive: %.2f ms, %+.1f MiB back\n", ms_since(t),
+                mib(static_cast<long long>(free_bytes()) - static_cast<long long>(at)));
+    cudaGraph_t ga = capture_wide(stream, 6000, counts, 11);
+    cudaGraph_t gb = capture_wide(stream, 6000, counts, 12);
+    double ms = 0;
+    long long took = 0;
+    cudaGraphExec_t a = instantiate_timed(ga, &ms, &took);
+    std::printf("  then 6,000 kernels: instantiate %.2f ms %+.1f MiB\n", ms, mib(took));
+    // Instantiated while the card runs a graph, the driver's memory growing.
+    cudaGraphExec_t b = nullptr;
+    busy_call("instantiate 6,000 more, the driver's memory growing", [&] {
+      const size_t before = free_bytes();
+      check(cudaGraphInstantiate(&b, gb, 0), "instantiate");
+      took = static_cast<long long>(before) - static_cast<long long>(free_bytes());
+    });
+    std::printf("    (it took %+.1f MiB)\n", mib(took));
+    cudaStream_t side = nullptr;
+    check(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "side stream");
+    busy_call("upload it on another stream, idle", [&] { check(cudaGraphUpload(b, side), "upload"); });
+    check(cudaStreamSynchronize(side), "side synchronize");
+    check(cudaGraphLaunch(b, stream), "launch after a side upload");
+    check(cudaStreamSynchronize(stream), "synchronize");
+    at = free_bytes();
+    check(cudaGraphExecDestroy(a), "destroy");
+    busy_call("trim after a destroy", [&] { check(cudaDeviceGraphMemTrim(0), "trim"); });
+    std::printf("    (%+.1f MiB back)\n", mib(static_cast<long long>(free_bytes()) - static_cast<long long>(at)));
+    // A chunk's node kinds: a host node, a copy from page-locked memory, and a fork to another stream
+    // joined by events.
+    void *dst = nullptr;
+    void *pinned = nullptr;
+    check(cudaMalloc(&dst, 1 << 20), "dst");
+    check(cudaMallocHost(&pinned, 1 << 20), "pinned");
+    cudaEvent_t fork = nullptr, join = nullptr;
+    check(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming), "fork event");
+    check(cudaEventCreateWithFlags(&join, cudaEventDisableTiming), "join event");
+    g_open.store(1);
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    Wide w{};
+    w.counts = counts;
+    for (int i = 0; i < 3000; ++i) {
+      wide<<<1, 32, 0, stream>>>(w);
+      if (i % 500 == 0) {
+        check(cudaEventRecord(fork, stream), "fork");
+        check(cudaStreamWaitEvent(side, fork, 0), "fork wait");
+        wide<<<1, 32, 0, side>>>(w);
+        check(cudaEventRecord(join, side), "join");
+        check(cudaStreamWaitEvent(stream, join, 0), "join wait");
+      }
+    }
+    check(cudaLaunchHostFunc(stream, gate, nullptr), "host node");
+    check(cudaMemcpyAsync(dst, pinned, 1 << 20, cudaMemcpyHostToDevice, stream), "rows copy");
+    for (int i = 0; i < 3000; ++i) wide<<<1, 32, 0, stream>>>(w);
+    cudaGraph_t gk = nullptr;
+    check(cudaStreamEndCapture(stream, &gk), "end capture");
+    cudaGraphExec_t k = nullptr;
+    busy_call("instantiate 6,000 with a host node, a page-locked copy and forks", [&] {
+      check(cudaGraphInstantiate(&k, gk, 0), "instantiate");
+    });
+    check(cudaGraphUpload(k, side), "upload");
+    check(cudaStreamSynchronize(side), "side synchronize");
+    check(cudaGraphLaunch(k, stream), "launch");
+    check(cudaStreamSynchronize(stream), "synchronize");
+    busy_call("destroy it, launched before", [&] { check(cudaGraphExecDestroy(k), "destroy"); });
+    check(cudaGraphExecDestroy(b), "destroy");
+    for (cudaGraph_t each : {ga, gb, gk}) check(cudaGraphDestroy(each), "graph destroy");
+    check(cudaEventDestroy(fork), "fork destroy");
+    check(cudaEventDestroy(join), "join destroy");
+    check(cudaFreeHost(pinned), "free pinned");
+    check(cudaFree(dst), "free dst");
+    check(cudaStreamDestroy(side), "side destroy");
+  }
+  check(cudaGraphExecDestroy(busy), "busy destroy");
+  check(cudaFree(counts), "free counts");
+  check(cudaStreamDestroy(stream), "stream destroy");
+  return 0;
+}
+
+// `growth`, in a process of its own: instantiations that grow the driver's memory for execs while the
+// card runs a graph, the first ones of the process, and a destroy of the graph running.
+int growth_probe() {
+  check(cudaSetDevice(0), "device");
+  cudaStream_t stream = nullptr;
+  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  int *counts = nullptr;
+  check(cudaMalloc(&counts, sizeof(int)), "counts");
+  check(cudaMemset(counts, 0, sizeof(int)), "counts zero");
+  wide<<<1, 32, 0, stream>>>(Wide{counts, {}});
+  check(cudaStreamSynchronize(stream), "warm");
+  cudaGraphExec_t busy = busy_exec(stream);
+  std::printf("E. a fresh process: instantiations growing the driver's memory while the card runs a 400 ms graph\n");
+  for (int n : {6000, 8000, 2000}) {
+    cudaGraph_t g = capture_wide(stream, n, counts, static_cast<uint64_t>(n));
+    cudaGraphExec_t exec = nullptr;
+    check(cudaGraphLaunch(busy, stream), "busy launch");
+    const size_t before = free_bytes();
+    const auto t = std::chrono::steady_clock::now();
+    check(cudaGraphInstantiate(&exec, g, 0), "instantiate");
+    const double ms = ms_since(t);
+    const long long took = static_cast<long long>(before) - static_cast<long long>(free_bytes());
+    check(cudaStreamSynchronize(stream), "synchronize");
+    std::printf("  instantiate %5d kernels %8.2f ms, %+.1f MiB (all alive)\n", n, ms, mib(took));
+    check(cudaGraphDestroy(g), "graph destroy");
+    (void)exec;  // kept alive, so the next grows the memory again
+  }
+  // The graph running destroyed: the call's time, and an instantiation right after.
+  cudaGraph_t g = capture_wide(stream, 6000, counts, 77);
+  check(cudaGraphLaunch(busy, stream), "busy launch");
+  auto t = std::chrono::steady_clock::now();
+  check(cudaGraphExecDestroy(busy), "destroy running");
+  std::printf("  destroy of the graph running: %.2f ms\n", ms_since(t));
+  const size_t before = free_bytes();
+  t = std::chrono::steady_clock::now();
+  cudaGraphExec_t after = nullptr;
+  check(cudaGraphInstantiate(&after, g, 0), "instantiate");
+  std::printf("  instantiate 6,000 right after it: %.2f ms, %+.1f MiB\n", ms_since(t),
+              mib(static_cast<long long>(before) - static_cast<long long>(free_bytes())));
+  check(cudaStreamSynchronize(stream), "synchronize");
+  check(cudaGraphExecDestroy(after), "destroy");
+  check(cudaGraphDestroy(g), "graph destroy");
+  check(cudaFree(counts), "free counts");
+  check(cudaStreamDestroy(stream), "stream destroy");
+  return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "memory") return memory_probe();
+  if (argc > 1 && std::string(argv[1]) == "growth") return growth_probe();
   check(cudaSetDevice(0), "device");
   cudaStream_t stream = nullptr;
   check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
