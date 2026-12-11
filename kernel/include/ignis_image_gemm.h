@@ -88,15 +88,11 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 #define IGNIS_IMAGE_TILE_128X128 0u /* 8 warps, 48 KiB, two CTAs an SM */
 #define IGNIS_IMAGE_TILE_64X64 1u   /* 4 warps, 32 KiB, three */
 #define IGNIS_IMAGE_TILE_32X64 2u   /* 4 warps, 24 KiB, four */
-#define IGNIS_IMAGE_TILE_128X256 3u /* the default tile, 8 warps, 96 KiB, one: run when named, never picked */
+#define IGNIS_IMAGE_TILE_128X256 3u /* the default tile, 8 warps, 96 KiB, one: a long plain product's (below) */
 /* GitHub #941, round 2: 128-byte stages, for a CTA alone on its SM. */
 #define IGNIS_IMAGE_TILE_128X128_K128 4u /* 8 warps, 96 KiB, one */
 #define IGNIS_IMAGE_TILE_128X112_K128 5u /* 8 warps, 90 KiB, one */
-/* GitHub #957: wider than tall, sized so a dense product's grid fills a card's waves (a chunk's
- * 2,048 x 2,048 output in 160 tiles where 128 x 256 leaves 170 SMs a quarter idle). */
-#define IGNIS_IMAGE_TILE_128X208 6u /* 8 warps of 16 x 208, 84 KiB, one */
-#define IGNIS_IMAGE_TILE_128X224 7u /* 8 warps of 32 x 112, 88 KiB, one */
-#define IGNIS_IMAGE_TILE_COUNT 8u
+#define IGNIS_IMAGE_TILE_COUNT 6u
 #define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
 
 /* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest
@@ -105,6 +101,16 @@ uint64_t ignis_image_gemm_tile16_launches(void);
  * that is 128 x 128 and its grid no more CTAs than SMs, 128-byte stages: 128 x 112 where its grid
  * is no more CTAs than SMs either, else 128 x 128. */
 uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows);
+
+/* GitHub #957 (spec #954): the tile IGNIS_IMAGE_TILE_PICK gives a plain product (one weight, BF16 or
+ * fp32 out: ignis_image_gemm_w8a8_sized, ignis_image_gemm_w8a8_tiled) of at least
+ * IGNIS_IMAGE_GEMM_LONG_INPUTS inputs, `tokens` tokens and `rows` output rows on `sms` SMs: the
+ * default tile, no taller than twice the tokens, where its grid gives the SMs at least 0.6 CTA each;
+ * there 128 x 128 on 128-byte stages instead where its grid's last round fills the SMs at least 1.1
+ * times as well (a round's fill: its tiles over the rounds' slots); else ignis_image_gemm_pick_tile's.
+ * A shorter product, and the SwiGLU, take ignis_image_gemm_pick_tile's. */
+#define IGNIS_IMAGE_GEMM_LONG_INPUTS 2048u
+uint32_t ignis_image_gemm_pick_tile_long(uint32_t sms, uint32_t tokens, uint32_t rows);
 
 /* y fp32 [tokens][rows] = ignis_image_gemm_w8a8's product of one row-scale weight, on tile `tile`
  * (an IGNIS_IMAGE_TILE_* or IGNIS_IMAGE_TILE_PICK), its shape and alignment rules; a 128-byte-stage
