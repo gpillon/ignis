@@ -55,6 +55,8 @@
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
 
+#include "../src/launch_plan.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -406,6 +408,78 @@ void determinism_arm(Buffers &b, ExpertSet &set) {
   set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
 }
 
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+// The words of `a` and `b` (`n` each) that differ, added to `*count`.
+__global__ void differing_words(const uint32_t *a, const uint32_t *b, std::size_t n, unsigned long long *count) {
+  unsigned long long d = 0;
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += gridDim.x * static_cast<std::size_t>(blockDim.x)) {
+    d += a[i] != b[i] ? 1 : 0;
+  }
+  if (d != 0) atomicAdd(count, d);
+}
+
+// Spec #954's race sweep (GitHub #959): the 128-row gate/up tiles on the stage ring (QGateUpM, the
+// default on a 9.x or newer card from 64 rows an expert) gave each stage back (a warp's arrive on its
+// empty barrier) before the warp's last loads of the stage, its scales, had landed, as fp8_linear's
+// persistent form did with its ldmatrix (#956), so the producers' next copies could overwrite them under
+// the read. `tokens` tokens' W8A8 prefill `iterations` times back to back on one stream, on one of two
+// calls (alternating: other tokens, other routing), each accumulator compared on the device with the
+// 128-row barrier tiles' bits on the same call. On the kernel without the release store none of 4,000
+// iterations differed in the run that added this arm (the copies are generic-proxy writes, which the
+// arrive's release orders in the PTX memory model; the store makes the SASS keep that order too); a race,
+// so a green run promises nothing.
+void w8a8_stage_ring_arm(Buffers &b, ExpertSet &set, int tokens, int iterations) {
+  namespace plan = ignis::launch_plan;
+  plan::DeviceRecord card;
+  if (const char *why = plan::current_device_record(&card)) {
+    check(false, std::string("the device record: ") + why);
+    return;
+  }
+  const plan::ExpertsW8a8Plan taken = plan::experts_w8a8_plan(card, {kH, kI, true, kE, kTop}, tokens * kTop, 1);
+  if (card.major < 9) {
+    std::printf("  W8A8 prefill back to back: the 128-row barrier tiles are this card's default, no stage ring\n");
+    return;
+  }
+  check(taken.gate_up_rows == 128 && taken.gate_up_mbar && !taken.gate_up_ahead && taken.gate_up_fed == 0,
+        "W8A8 prefill back to back: the default gate/up is the 128-row tiles on the stage ring");
+  const std::size_t bytes = static_cast<std::size_t>(tokens) * kH * 8;
+  const Call calls[2] = {Call(tokens, 9540, true), Call(tokens, 9541, true)};
+  b.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+  DeviceBytes want[2] = {DeviceBytes(bytes), DeviceBytes(bytes)};
+  set_environment("IGNIS_MOE_W8A8_TILES", "128-barrier");
+  for (int h = 0; h < 2; ++h) {
+    b.clear_acc(tokens);
+    MOE_RC(ignis_moe_experts_prefill(calls[h].dx.p, tokens, calls[h].dids.as<int32_t>(), calls[h].dw.as<float>(),
+                                     set.d_slots.as<ignis_moe_slot>(), &b.ws, b.acc.as<int64_t>(), nullptr));
+    MOE_CUDA(cudaMemcpy(want[h].p, b.acc.p, bytes, cudaMemcpyDeviceToDevice));
+  }
+  MOE_CUDA(cudaDeviceSynchronize());  // the references' calls done before the stream below takes the workspace
+  set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+  DeviceBytes count(sizeof(unsigned long long));
+  MOE_CUDA(cudaMemset(count.p, 0, count.bytes));
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  for (int it = 0; it < iterations; ++it) {
+    const Call &c = calls[it & 1];
+    MOE_CUDA(cudaMemsetAsync(b.acc.p, 0, bytes, st));
+    MOE_RC(ignis_moe_experts_prefill(c.dx.p, tokens, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                     &b.ws, b.acc.as<int64_t>(), st));
+    differing_words<<<340, 256, 0, st>>>(b.acc.as<uint32_t>(), want[it & 1].as<uint32_t>(), bytes / 4,
+                                         count.as<unsigned long long>());
+  }
+  MOE_CUDA(cudaStreamSynchronize(st));
+  MOE_CUDA(cudaGetLastError());
+  MOE_CUDA(cudaStreamDestroy(st));
+  b.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+  const unsigned long long differing = download<unsigned long long>(count.p, 1)[0];
+  check(differing == 0, "W8A8 prefill back to back: " + std::to_string(differing) + " words in " + std::to_string(iterations) +
+                            " iterations differ from the 128-row barrier tiles'");
+  std::printf("  W8A8 prefill back to back x %d tokens: %d iterations on the stage ring, %llu words differ from the 128-row "
+              "barrier tiles'\n", tokens, iterations, differing);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -464,6 +538,7 @@ int main(int argc, char **argv) {
     std::printf("  W8A8 prefill, IGNIS_MOE_W8A8_TILES=256: refused (%s)\n", why.c_str());
   }
   w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8_SPLIT);
+  if (argc < 2) w8a8_stage_ring_arm(buffers, set, 4096, 4000);  // the default decode route's run alone
 #else
   {  // GitHub #959: the split kernels are Qwen4-35B-A3B's set alone; Flash-Next's workspace naming them is refused.
     const Call c(3, 77, true);

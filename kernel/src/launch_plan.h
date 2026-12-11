@@ -981,11 +981,11 @@ inline constexpr int32_t kSharedReservedPerCta = 1024;    // the runtime's own, 
 // Each holds 64 fp32 accumulators a thread at 128 registers: two CTAs of 256 threads an SM fill its
 // 65,536 registers, as one of 512 does. 64 x 256 (256 threads): two stages and the rows' terms; down's
 // 128 x 128 (256 threads): two stages, its rows' ids in the stage its last k-block frees; gate/up's
-// 128 x 256 (512 threads, one CTA an SM): three stages, the rows' terms and the stages' mbarriers (the
-// CTA-barrier form leaves their 48 bytes unused).
+// 128 x 256 (512 threads, one CTA an SM): three stages, the rows' terms, the stages' mbarriers and a
+// release word a warp (spec #954; the CTA-barrier form leaves their 112 bytes unused).
 inline constexpr int32_t kExpertsQ64SmemBytes = 49920;
 inline constexpr int32_t kExpertsDown128SmemBytes = 50176;
-inline constexpr int32_t kExpertsGateUp128SmemBytes = 100400;
+inline constexpr int32_t kExpertsGateUp128SmemBytes = 100464;
 inline constexpr int32_t kExpertsGateUp128Threads = 512;
 inline constexpr int32_t kExpertsTileThreads = 256;
 inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)

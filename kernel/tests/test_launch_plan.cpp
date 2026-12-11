@@ -622,8 +622,8 @@ void fp8_gemm_persistent_case() {
 // 3: on both cards (102,400 B of shared memory an SM) a call whose mean expert fills a 64-row item (16,384
 // sorted rows = 64 x 256 and up) defaults to 128 rows in both GEMMs: the items rewritten to 128 rows, at
 // most rows / 128 + min(rows, 256) of them (16,384 rows: 128 + 256 = 384), gate/up a 512-thread CTA of
-// 100,400 B an item x 128 gate and 128 up outputs, its stages handed over by mbarriers (4 x 384; one fits
-// an SM, 101,424 <= 102,400; `128-ahead` the same with the decode a k-block ahead, `128-barrier` with a CTA
+// 100,464 B an item x 128 gate and 128 up outputs, its stages handed over by mbarriers (4 x 384; one fits
+// an SM, 101,488 <= 102,400; `128-ahead` the same with the decode a k-block ahead, `128-barrier` with a CTA
 // barrier a k-block, the default below compute capability 9), down a 256-thread 128 x 128 CTA of 50,176 B
 // (384 x 16; two fit an SM, 2 x 51,200 = 102,400); a narrower call defaults to the 64-row tiles.
 // IGNIS_MOE_W8A8_TILES's `down` keeps down's and runs gate/up's 64-row CTA on each half of an
@@ -715,7 +715,7 @@ void experts_w8a8_case() {
   }
   // A card whose SM holds 64 KiB of shared memory (65,536 / 42,880): one split CTA an SM, which would cost
   // the second CTA, so the route runs the 64-row tiles there; neither 128-row CTA fits it (down's two
-  // 51,200, gate/up's 101,424), so whatever the tiles say the route runs round 2's 64-row ones.
+  // 51,200, gate/up's 101,488), so whatever the tiles say the route runs round 2's 64-row ones.
   const lp::DeviceRecord small_shared{36, 32ll << 20, 64 * 1024, 12, 0};
   const lp::ExpertsW8a8Plan s = lp::experts_w8a8_plan(small_shared, kQwen4Experts, 16384, 700);
   expect(s.split_ctas_per_sm == 1 && !s.split, "a card of 64 KiB of shared memory an SM: one split CTA an SM, not run");

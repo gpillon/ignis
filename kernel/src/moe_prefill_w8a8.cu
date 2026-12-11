@@ -45,6 +45,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
@@ -190,6 +191,7 @@ struct Params {
   float *a8_scale;     // [sorted row][kABlocks]: its s per block
   float *a8_term;      // [sorted row]: its d-term sum, sum_b s_b sum q
   int item_rows;       // the items' rows: the grouping's kTileRows, or 128 (GitHub #959, the prepare rewrites them)
+  int unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   // GitHub #959 round 4: down's token waves (down_waves > 1: the prepare writes their items), each
   // wave_chunks of the call's `chunks` grouping chunks, from the grouping's per-chunk bases.
   const uint32_t *chunk_rows;
@@ -198,7 +200,10 @@ struct Params {
   int down_waves;
   int wave_chunks;
   int chunks;
+  int unused1 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<Params>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // A k-block's weight tiles at the widest K: 8 k-tiles of 16 column tiles.
 constexpr int kStageWordsMax = 8 * 16 * ignis_trellis::tile_words(8);
@@ -462,7 +467,8 @@ struct QShape {
   static constexpr bool kAhead = Ahead;
   static_assert(!kAhead || (kMbar && Tiles == 1 && Stages == 3 && Rows / 16 >= 4), "the decode a k-block ahead's shape");
   static constexpr size_t kBarsOffset = kStagesBytes + (TermSlot ? sizeof(float) * Rows : 0);  // full[Stages], empty[Stages]
-  static constexpr size_t kSmemBytes = kBarsOffset + (Mbar ? 2 * sizeof(uint64_t) * Stages : 0);
+  static constexpr size_t kReleasedOffset = kBarsOffset + 2 * sizeof(uint64_t) * Stages;  // a word a warp (q_loop_mbar's release)
+  static constexpr size_t kSmemBytes = Mbar ? kReleasedOffset + sizeof(uint32_t) * Warps : kBarsOffset;
   static constexpr int kYStride = kCols + 8;
   static constexpr size_t kYBytes = sizeof(float) * kQYRows * kYStride;
   static constexpr size_t kTokOffset = kYBytes;  // down's rows' tokens, then their routing weights (GitHub #959)
@@ -475,7 +481,7 @@ struct QShape {
 using Q64 = QShape<64, 8, 2, 2, true>;              // 49,920 B: two CTAs an SM
 using QDown = QShape<128, 8, 1, 2, false>;          // 50,176 B: two CTAs an SM (2 x (50,176 + 1,024) = 102,400)
 using QGateUp = QShape<128, 16, 1, 3, true>;        // 100,352 B: one CTA an SM
-using QGateUpM = QShape<128, 16, 1, 3, true, true>; // 100,400 B: one CTA an SM
+using QGateUpM = QShape<128, 16, 1, 3, true, true>; // 100,464 B: one CTA an SM
 using QGateUpA = QShape<128, 16, 1, 3, true, true, true>;
 static_assert(Q64::kRows == kTileRows, "the grouping's items");
 static_assert(Q64::kSmemBytes == static_cast<size_t>(ignis::launch_plan::kExpertsQ64SmemBytes) &&
@@ -703,12 +709,19 @@ __device__ __forceinline__ void q_mma_pipelined(const unsigned char *stage, cons
 // k-block kb - 1 used with k-block kb + Stages - 1 once every warp has released that one: a warp may run
 // a k-block ahead of the slowest, so the warps' decode and MMAs need not fall in step. A stage's uses
 // alternate fills and releases strictly, so no waiter falls two phases behind its parity. The same
-// k-blocks, folded in the same order: the same bits.
+// k-blocks, folded in the same order: the same bits. Release (spec #954's race sweep): an arrive is not
+// held behind a load still in flight, and the compiler placed the folds' scale loads (and their FFMAs)
+// after it, so the arrive could land first and the next fill's copies overwrite the scales under the read,
+// as fp8_linear's persistent form's loader did its rows (GitHub #956). Each lane stores the XOR of a fold
+// of every m16 block and tile, which reads every A fragment, B word and scale of the stage the warp used,
+// to the warp's word past the barriers before the arrive, a store of the loaded values, which the
+// arrive's release orders: the reads have landed when the stage goes back.
 template <int K2, class S, int MB>
 __device__ __forceinline__ void q_loop_mbar(unsigned char *smem, int kblocks, const int8_t *a, int stride, const float *scales,
                                             int scale_stride, int rows, int mblocks, const uint32_t *words, int kb_words, int run_gap,
                                             const ignis_trellis::LanePlan &plan, float (&acc)[S::kM][S::kTiles][2][4]) {
   uint64_t *full = reinterpret_cast<uint64_t *>(smem + S::kBarsOffset), *empty = full + S::kStages;
+  const uint32_t released = s_smem(smem + S::kReleasedOffset) + 4 * (threadIdx.x >> 5);
   if (threadIdx.x == 0) {
 #pragma unroll
     for (int s = 0; s < S::kStages; ++s) {
@@ -732,6 +745,16 @@ __device__ __forceinline__ void q_loop_mbar(unsigned char *smem, int kblocks, co
     } else {
       q_mma_pipelined<K2, S, MB>(smem + s * S::kStageBytes, plan, acc);
     }
+    // The header's release: the store waits for the folds, so for every read of the stage, the arrive
+    // for the store.
+    constexpr int kFolded = MB == 0 ? S::kM : MB;
+    uint32_t landed = 0;
+#pragma unroll
+    for (int mi = 0; mi < kFolded; ++mi) {
+#pragma unroll
+      for (int n = 0; n < S::kTiles; ++n) landed ^= __float_as_uint(acc[mi][n][0][0]) ^ __float_as_uint(acc[mi][n][0][2]);
+    }
+    asm volatile("st.shared.b32 [%0], %1;\n" ::"r"(released), "r"(landed) : "memory");
     __syncwarp();
     if ((threadIdx.x & 31) == 0) s_bar_arrive(empty + s);
     const int next = kb + S::kStages - 1;
