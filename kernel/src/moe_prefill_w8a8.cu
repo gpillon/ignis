@@ -218,17 +218,22 @@ __device__ __forceinline__ int item_rows(const Params &p, int e, int r0) {
 // inputs inside the lane and bits 2, 3 between the block's four lanes: warp_hadamard128's stages in its
 // order, each the same sum and difference of the same pair, so the same bits on 8 shuffles a block
 // instead of 20 (the kernel ran on the shuffles' LSU pipe, 93% busy at 16,384 tokens); the loads still
-// four consecutive inputs a lane, the codes quantize_block's MMA order; the block's amax and code sum, a
-// max and an integer sum, in any order.
+// four consecutive inputs a lane; the codes, in quantize_block's MMA order, through the warp's shared
+// row of the eight blocks (two-byte pairs scattered there, 16-byte stores of consecutive bytes out:
+// scattered global stores throttled the first form); the block's amax and code sum, a max and an
+// integer sum, in any order.
 constexpr int kABlocks = kHidden / 128;
 constexpr int kPrepareThreads = 256;
-constexpr int kPrepareBlocks = 8;  // blocks a warp rotates at a time, four lanes each
+constexpr int kPrepareBlocks = 8;      // blocks a warp rotates at a time, four lanes each
+constexpr int kPrepareStride = 128 + 16;  // a block's codes in the warp's shared row, 16 bytes apart in banks
 static_assert(kABlocks % kPrepareBlocks == 0, "the row's blocks in passes of eight");
 __global__ void __launch_bounds__(kPrepareThreads) prepare_w8a8_gate_up_kernel(Params p, uint32_t rows) {
+  __shared__ __align__(16) int8_t codes[kPrepareThreads / 32][kPrepareBlocks * kPrepareStride];
   const uint32_t row = blockIdx.x * (kPrepareThreads / 32) + (threadIdx.x >> 5);
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
   const int v = lane >> 2, l = lane & 3;
+  int8_t *staged = codes[threadIdx.x >> 5];
   const int a = p.sorted[row];
   const ignis_moe_slot slot = load_slot(p.slots, p.ids[a], IGNIS_MOE_PROJ_GATE_UP);
   const __half *suh = record_planes(slot, kHidden, kGateUpOut, slot.k2).suh;
@@ -300,10 +305,18 @@ __global__ void __launch_bounds__(kPrepareThreads) prepare_w8a8_gate_up_kernel(P
         q[j] = ignis_int8::code(e[4 * i + j], rs.inverse);
         sum_q += q[j];
       }
-      int8_t *group = dst + kb * 128 + 16 * i;
+      int8_t *group = staged + v * kPrepareStride + 16 * i;
       *reinterpret_cast<uint16_t *>(group + pair_offset(2 * l)) = static_cast<uint16_t>((q[0] & 0xFF) | ((q[1] & 0xFF) << 8));
       *reinterpret_cast<uint16_t *>(group + pair_offset(2 * l + 1)) = static_cast<uint16_t>((q[2] & 0xFF) | ((q[3] & 0xFF) << 8));
     }
+    __syncwarp();  // the eight blocks' codes in the shared row; lane L takes bytes 16 L, 16 L + 512 of them
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int at = 16 * lane + 512 * h;
+      *reinterpret_cast<uint4 *>(dst + k0 * 128 + at) =
+          *reinterpret_cast<const uint4 *>(staged + (at >> 7) * kPrepareStride + (at & 127));
+    }
+    __syncwarp();  // the shared row read before the next pass writes it
     sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
     sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
     if (l == 0) p.a8_scale[static_cast<size_t>(row) * kABlocks + kb] = rs.scale;
