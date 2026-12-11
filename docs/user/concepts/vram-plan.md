@@ -115,7 +115,7 @@ include:
   (`prefill_graphs`): a prompt chunk of the full prefill width with no image
   runs its layers as one captured graph, the same kernels on the same
   arguments without a launch between each, so the same tokens sooner
-  (`ignis_prefill_chunks_total` counts the chunks run each way, and
+  (from 0.12.0, `ignis_prefill_chunks_total` counts the chunks run each way, and
   `ignis_prefill_graph_host_seconds_total` the host's time capturing them,
   [Metrics](../reference/metrics.md)). The load
   keeps one graph for a prompt's first chunk and one for its later chunks,

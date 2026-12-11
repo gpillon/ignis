@@ -497,7 +497,7 @@ chunk whose graph could not be captured, instantiated or launched still
 prefills: it runs eagerly, the same tokens without the graph's speed, and so
 does every later chunk of the load, which goes on. The `reason` names what
 failed; when it is the card's memory, restart the server with the card quiet,
-or with more `--vram-headroom-bytes`. The metrics count it
+or with more `--vram-headroom-bytes`. From 0.12.0 the metrics count it
 (`ignis_prefill_graph_failures_total`), and `ignis_prefill_chunks_total`
 says how the load's chunks ran, graphed or eager
 ([Metrics](reference/metrics.md)).
