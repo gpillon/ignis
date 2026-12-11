@@ -528,3 +528,46 @@ fn a_first_span_over_the_bound_is_not_tried_again() {
     }
     assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S), "{:?}", compute.calls.lock().unwrap());
 }
+
+/// GitHub #946: requests that overtake a read together share a call from
+/// their prompts' first tokens. On hq-e8-2b each job is a first span of its
+/// own read, as wide as its prompt (two of 8,192 in one call, as main read
+/// them), its bits its read's alone (`qwen4_solo_widths_gpu.rs`,
+/// `jobs_sharing_a_wide_call_give_each_its_own_read_s_bits`), the call held
+/// to the bound by the load's times as a lone first span of its tokens; on
+/// BF16 KV, whose first span is the chunk, each job at the chunk.
+#[test]
+fn requests_that_overtake_together_share_a_wide_call_from_their_first_tokens_on_hq_e8_2b() {
+    for (kv, rule, first) in [("hq-e8-2b", on_hq(auto(WAIT_2S, 200)), (8192, true)), ("BF16", auto(WAIT_2S, 200), (CHUNK, false))] {
+        let (mut sched, _) = served_with(COPY_BOUND, Some(rule), 0.25);
+        // An earlier read, so the load has its times, then a long read the two overtake.
+        read_alone(&mut sched, 65_536);
+        let long = sched.submit(salted(65_536, 3), RequestClass::Agent).unwrap();
+        sched.advance();
+        let pair = [
+            sched.submit(salted(8192, 1), RequestClass::Interactive).unwrap(),
+            sched.submit(salted(8192, 2), RequestClass::Interactive).unwrap(),
+        ];
+        let mut calls: Vec<Vec<(u64, u32, bool)>> = Vec::new();
+        while pair.iter().any(|&id| sched.request_state(id) != Some(RequestState::Done)) {
+            let call: Vec<(u64, u32, bool)> = sched
+                .advance()
+                .into_iter()
+                .filter_map(|event| match event {
+                    SchedEvent::PrefillChunk { request, chunk_tokens, solo, .. } if pair.contains(&request) => {
+                        Some((request, chunk_tokens, solo))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !call.is_empty() {
+                calls.push(call);
+            }
+        }
+        assert_eq!(calls[0], [(pair[0], first.0, first.1), (pair[1], first.0, first.1)], "{kv}: {calls:?}");
+        if kv == "hq-e8-2b" {
+            assert_eq!(calls.len(), 1, "{kv}: one call: {calls:?}");
+        }
+        assert_ne!(sched.request_state(long), Some(RequestState::Done), "{kv}: the long read resumes after them");
+    }
+}

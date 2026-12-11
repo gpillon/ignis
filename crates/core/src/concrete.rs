@@ -5799,13 +5799,20 @@ impl Scheduler for ConcreteScheduler {
         };
         // GitHub #946: a lone job's span is its read's: the prefill chunk
         // or a first-span width first, then as wide as the read's timed
-        // spans and the load's allow. A call shared by
-        // several jobs is no read's span alone: each at the prefill chunk.
+        // spans and the load's allow. A call shared by several jobs each
+        // from its prompt's first token (an overtake's members, a fresh
+        // batch's) takes a width proven from the first token on hq-e8-2b,
+        // each job a first span of its own read (`SoloRead::
+        // shared_first_width`); any other shared call, each at the chunk.
         let width = match (self.config.solo_read.as_ref().filter(|_| solo_read), batch.as_slice()) {
             (Some(read), &[i]) => {
                 let r = &self.requests[i];
                 let left = r.input.tokens.len() as u32 - r.prefill_progress;
                 read.span_width(narrow, solo_width, r.prefill_progress, left, &r.span_times, &self.width_times)
+            }
+            (Some(read), jobs) if jobs.len() > 1 && jobs.iter().all(|&i| self.requests[i].prefill_progress == 0) => {
+                let remaining: Vec<u32> = jobs.iter().map(|&i| self.requests[i].input.tokens.len() as u32).collect();
+                read.shared_first_width(narrow, solo_width, &remaining, &self.width_times)
             }
             _ => width,
         };

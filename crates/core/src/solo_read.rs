@@ -217,6 +217,33 @@ impl SoloRead {
         }
     }
 
+    /// GitHub #946: the width of a call several jobs share, each from its
+    /// prompt's first token, `remaining` each job's tokens left: on a KV
+    /// format with widths proven from the first token ([`SoloRead::first`]),
+    /// each job a first span of its own read, its bits its read's alone
+    /// (the backend runs a call's jobs one after the other, each on its own
+    /// sequence), the widest of them at most `solo` whose spans in all are
+    /// at most `solo` and, under `auto`, within the bound as a lone first
+    /// span of their tokens from the load's times `widths`
+    /// ([`SoloAdapt::admits`]); else the prefill chunk `chunk`, as where
+    /// every job ends within it.
+    pub fn shared_first_width(&self, chunk: u32, solo: u32, remaining: &[u32], widths: &WidthTimes) -> u32 {
+        if remaining.iter().all(|&left| left <= chunk) {
+            return chunk;
+        }
+        self.first
+            .iter()
+            .rev()
+            .copied()
+            .find(|&width| {
+                let tokens: u32 = remaining.iter().map(|&left| left.min(width)).sum();
+                width <= solo
+                    && tokens <= solo
+                    && self.adapt.as_ref().is_none_or(|adapt| adapt.admits(chunk, 0, &SpanTimes::default(), widths, tokens))
+            })
+            .unwrap_or(chunk)
+    }
+
     /// GitHub #951: the width of a read's span after the one in flight --
     /// `width` tokens from `position`, `remaining` tokens left from there --
     /// as [`SoloRead::span_width`] takes it once the span in flight is timed,

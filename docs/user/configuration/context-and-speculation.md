@@ -141,7 +141,11 @@ of a request that arrives during the read.
   [overtakes](#overtakes) the prompt: its own read starts as any read does
   and goes on as the long one's does, and the long one goes on at the prefill
   chunk while the short one decodes. Its first token comes up to one span
-  later than its own read.
+  later than its own read. Prompts that overtake together share one call:
+  on hq-e8-2b KV each from its first token as one span, as wide as a read's
+  first span may be, their tokens together within the solo width and the
+  bound, each prompt's bits those of its read alone; on BF16 KV each at the
+  prefill chunk.
 - **The bound.** `--model-prefill-solo-wait-ms` (`model.prefill_solo_wait_ms`,
   2000 by default) is the most that wait may be, in milliseconds: no span is
   planned longer, so the first request to arrive is held to it too. 2 s
