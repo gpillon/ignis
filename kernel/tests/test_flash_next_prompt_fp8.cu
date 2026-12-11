@@ -36,7 +36,7 @@
 //               (The long product's tile rule is held on a 36-SM card and the RTX 5090 by
 //               test_launch_plan.cpp.) GitHub #957, round 2: the persistent form among the tiles named,
 //               in stride and balanced, and the route under the measurement switch
-//               IGNIS_FP8_W8A8_PERSISTENT=0 (the grid's tiles) too; another value fails the call, naming it.
+//               IGNIS_FP8_W8A8_PERSISTENT=1 (the persistent form) too; another value fails the call, naming it.
 //               IGNIS_DENSE_FP8_TIMING=1, alone: the timed session (dense_timing; `chunk`, its CHUNK rows
 //               alone); IGNIS_DENSE_FP8_PROFILE=1, alone: each of their kernels once at 2,048 and 4,096
 //               rows, for a profiler (round 2: the persistent form's ceilings among them). With IGNIS_SHARED_FP8_TIMING or _PROFILE beside it, the shared
@@ -1223,16 +1223,16 @@ void dense_bits_case(const DenseShape &shape, int32_t tokens, ninfer::DeviceAren
     const bool same_route = bytes_of(got, bytes) == oracle;
     check(same_route, label + out + ": the route writes the oracle's bytes");
     differing += same_route ? 0 : 1;
-    // GitHub #957, round 2: the route under IGNIS_FP8_W8A8_PERSISTENT=0 (the grid's tiles) writes them
-    // too; another value fails the call, naming the variable.
-    set_environment("IGNIS_FP8_W8A8_PERSISTENT", "0");
+    // GitHub #957, round 2: the route under IGNIS_FP8_W8A8_PERSISTENT=1 (the persistent form where the
+    // device picks it) writes them too; another value fails the call, naming the variable.
+    set_environment("IGNIS_FP8_W8A8_PERSISTENT", "1");
     cuda_ok(cudaMemset(got.p, 0xFF, bytes), "poison");
     check(fn::fn_linear(linear, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true) == 0,
-          label + out + ": the route under the switch's 0 runs: " + fn::fn_last_error());
+          label + out + ": the route under the switch's 1 runs: " + fn::fn_last_error());
     cuda_ok(cudaDeviceSynchronize(), "sync");
-    const bool same_grid = bytes_of(got, bytes) == oracle;
-    check(same_grid, label + out + ": the route under the switch's 0 writes the oracle's bytes");
-    differing += same_grid ? 0 : 1;
+    const bool same_persistent = bytes_of(got, bytes) == oracle;
+    check(same_persistent, label + out + ": the route under the switch's 1 writes the oracle's bytes");
+    differing += same_persistent ? 0 : 1;
     set_environment("IGNIS_FP8_W8A8_PERSISTENT", "2");
     const int32_t refused = fn::fn_linear(linear, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true);
     check(refused != 0 && std::string(fn::fn_last_error()).find("IGNIS_FP8_W8A8_PERSISTENT") != std::string::npos,
@@ -1250,8 +1250,8 @@ void dense_bits_case(const DenseShape &shape, int32_t tokens, ninfer::DeviceAren
     }
   }
   const uint32_t sms = device_sms();
-  std::printf("  %s: the route (the grid's tile %s on %u SMs, or the persistent form), under the switch's 0, and every "
-              "tile the oracle's bytes, BF16 and fp32: %s\n", label.c_str(),
+  std::printf("  %s: the route (the grid's tile %s on %u SMs), under the switch's 1 (the persistent form where picked), "
+              "and every tile the oracle's bytes, BF16 and fp32: %s\n", label.c_str(),
               tile_name(ignis_image_gemm_pick_tile_long(sms, t, static_cast<uint32_t>(rows))), sms, differing == 0 ? "yes" : "NO");
 }
 
@@ -1422,7 +1422,11 @@ void persistent_case(ninfer::DeviceArena &scratch) {
     }
     if (all_arms) {
       const fn::Linear linear{dw.p, rows, cols, fn::WeightFormat::Fp8RowScale};
-      same("the route", [&] { return fn::fn_linear(linear, dx.p, tokens, got.p, false, scratch, nullptr, 0, true); });
+      set_environment("IGNIS_FP8_W8A8_PERSISTENT", "1");
+      same("the route under the switch's 1", [&] {
+        return fn::fn_linear(linear, dx.p, tokens, got.p, false, scratch, nullptr, 0, true);
+      });
+      set_environment("IGNIS_FP8_W8A8_PERSISTENT", nullptr);
     }
   };
   const DenseShape odd{"[2064,2048]", 2064, 2048};

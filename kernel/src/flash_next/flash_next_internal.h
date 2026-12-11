@@ -260,9 +260,9 @@ inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
 
 // GitHub #957, round 2: the measurement switch IGNIS_FP8_W8A8_PERSISTENT (process_environment.h), read at
 // each FP8-activation call, so a graph keeps what its capture read, and at each Qwen4-35B-A3B load whose
-// prompt runs FP8 activations: unset or `1`, a call runs the W8A8 GEMM's persistent form where the device
-// picks it (ignis_image_gemm.h's IGNIS_IMAGE_TILE_PICK); `0`, the tile of a grid of one CTA a tile that
-// picked before (IGNIS_IMAGE_TILE_PICK_GRID). The same bytes either way. Throws std::invalid_argument,
+// prompt runs FP8 activations: `1`, a call runs the W8A8 GEMM's persistent form where the device picks it
+// (ignis_image_gemm.h's IGNIS_IMAGE_TILE_PICK); unset or `0`, the tile of a grid of one CTA a tile
+// (IGNIS_IMAGE_TILE_PICK_GRID), which measured as fast on the RTX 5090. The same bytes either way. Throws std::invalid_argument,
 // naming the variable, on any other value: the load's read refuses it.
 bool fp8_persistent_switch();
 

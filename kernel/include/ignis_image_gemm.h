@@ -103,7 +103,8 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 #define IGNIS_IMAGE_TILE_COUNT 8u
 #define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
 /* GitHub #957, round 2: the tile IGNIS_IMAGE_TILE_PICK gives the device among those a grid of one CTA a
- * tile launches (never a persistent one): the measurement switch IGNIS_FP8_W8A8_PERSISTENT=0's. */
+ * tile launches (never a persistent one): the five products' route's, unless the measurement switch
+ * IGNIS_FP8_W8A8_PERSISTENT=1 asks for the persistent form. */
 #define IGNIS_IMAGE_TILE_PICK_GRID 0xFFFFFFFEu
 
 /* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest
