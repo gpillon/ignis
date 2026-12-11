@@ -641,11 +641,14 @@ constexpr int64_t hc8_down_smem_per_k(int32_t bm, int32_t bn) {
 
 // The down form and split for a call of `rows` rows (rank x width, the codes' bytes a row): the one whose
 // busiest SM moves the fewest bytes through its shared memory -- its CTAs on that SM, from the CTAs (or the
-// clusters a round, `clusters`) the card runs at once, times the bytes each moves; a square split's last CTA
-// adds its copy and read of the tile's kHc8Segments partials -- the wide 128 x 128 tile, then the wide
-// 64 x 128 one, then the square one on a tie. The square form's split and cluster as hc8_down_split and
-// #943 had them: a split of kHc8Segments sums across a cluster where every tile's cluster runs at once and
-// the grid gives no SM two CTAs. A wide form only where its clusters run (and the rank is whole wide tiles).
+// clusters, `clusters`) the card runs at once, times the bytes each moves; a square split's last CTA adds its
+// copy and read of the tile's kHc8Segments partials -- the square one on a tie, then the wide 64 x 128 one.
+// The square form's split and cluster as hc8_down_split and #943 had them: a split of kHc8Segments sums
+// across a cluster where every tile's cluster runs at once and the grid gives no SM two CTAs. A wide form
+// only where every one of its clusters runs at once (one round: #958's timed session measured that, the
+// 128 x 128 tile at 1,024 rows and the 64 x 128 one at 512 faster than the square one on the RTX 5090, 15.3
+// and 9.3 us against 20.1 and 14.5; a card holding fewer clusters is not measured) and the rank is whole wide
+// tiles.
 inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t rank, int32_t width,
                                  const Hc8DownClusters &clusters) {
   const int64_t sms = d.sms > 1 ? d.sms : 1;
@@ -664,12 +667,10 @@ inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t ra
     int32_t bm, at_once;
   } wide[] = {{Hc8DownForm::Wide64, 64, clusters.wide64}, {Hc8DownForm::Wide128, 128, clusters.wide128}};
   for (const auto &w : wide) {
-    if (w.at_once <= 0) continue;
     const int64_t needed = static_cast<int64_t>(rank / kHc8WideOutputs) * ceil_div(rows, w.bm);
-    const int64_t round = needed < w.at_once ? needed : w.at_once;
-    const int64_t cost = ceil_div(needed, w.at_once) * ceil_div(round * kHc8Segments, sms) * (width / kHc8Segments) *
-                         hc8_down_smem_per_k(w.bm, kHc8WideOutputs);
-    if (cost <= best) {
+    if (w.at_once <= 0 || needed > w.at_once) continue;
+    const int64_t cost = ceil_div(needed * kHc8Segments, sms) * (width / kHc8Segments) * hc8_down_smem_per_k(w.bm, kHc8WideOutputs);
+    if (cost < best) {
       best = cost;
       plan.form = w.form;
       plan.split = kHc8Segments;
