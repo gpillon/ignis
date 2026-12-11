@@ -704,7 +704,7 @@ int32_t persistent_route(const char *op, int device, const __nv_bfloat16 *x, uin
   } catch (const std::invalid_argument &e) {
     return fail(std::string(op) + ": " + e.what());
   }
-  if (on == Fp8PersistentSwitch::kOff) return 0;
+  if (on == Fp8PersistentSwitch::kOff || ignis::launch_plan::fp8_linear_persistent_r2_time(r2, one_launch) == 0) return 0;
   uint32_t rows[kShareSegments] = {};
   for (int i = 0; i < s.count; ++i) rows[i] = static_cast<uint32_t>(s.first[i + 1] - s.first[i]);
   const Fp8LinearPersistentPlan plan = fp8_persistent_plan(device, tokens, static_cast<uint32_t>(s.count), rows, true);

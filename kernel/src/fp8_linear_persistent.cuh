@@ -28,8 +28,9 @@
 //   ragged    a piece's first and last rows may hold some of a column's groups alone, and a segment's last
 //             column fewer than 32: a warp-uniform switch over the row's range of the warp's groups, so a
 //             group outside the share costs no MMA.
-//   PDL       launched as a dependent of the kernel before it: the codes of its first stages load before
-//             the wait (a weight is no launch's output), x after it.
+//   PDL       launched as a dependent of the kernel before it: its barriers set up and its CTAs resident
+//             before that kernel ends, every load after the wait (x is the launch before's output, and so is
+//             a weight: a six-bit matrix is staged to its 8-bit codes by the launch before its product).
 // Deterministic: no atomics, each output one thread's chain in a fixed order.
 #ifndef IGNIS_FP8_LINEAR_PERSISTENT_CUH
 #define IGNIS_FP8_LINEAR_PERSISTENT_CUH
@@ -181,35 +182,19 @@ __global__ void __launch_bounds__(kLpThreads, 1)
   if (warp >= kLpMmaWarps) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(kLpLoaderRegisters));
     if (warp != kLpMmaWarps) return;
-    // The codes of the first stages before the wait for the launch before (a weight is no launch's
-    // output), with each stage's expected bytes; then x for those, and every stage after in full.
-    const auto bytes = [](const lp::Fp8LinearPersistentPiece &pc) { return static_cast<uint32_t>(pc.rows * kLpRowBox + kLpWStage); };
-    int early = 0;
-    for (uint32_t a = begin; a < end && early < stages;) {
-      const lp::Fp8LinearPersistentPiece pc = lp::fp8_linear_persistent_piece(l, a, end);
-      for (int kt = 0; kt < k_tiles && early < stages; ++kt, ++early) {
-        if (lp_elect_one()) {
-          const uint32_t bar = full + 8 * early;
-          lp_mbar_expect(bar, bytes(pc));
-          lp_tma_2d(base + early * kLpStageBytes + kLpAStage, &maps.w[pc.seg], kt * kLpBK, static_cast<int>(pc.col) * kLpColumn, bar);
-        }
-        __syncwarp();
-      }
-      a = pc.next;
-    }
+    // Every load after the wait for the launch before, which may write x or a weight.
     ignis::pdl::wait();
-    int slot = 0, stage = 0;
+    int slot = 0;
     uint32_t phase = 0;
     for (uint32_t a = begin; a < end;) {
       const lp::Fp8LinearPersistentPiece pc = lp::fp8_linear_persistent_piece(l, a, end);
-      for (int kt = 0; kt < k_tiles; ++kt, ++stage) {
+      const uint32_t bytes = static_cast<uint32_t>(pc.rows * kLpRowBox + kLpWStage);
+      for (int kt = 0; kt < k_tiles; ++kt) {
         const uint32_t bar = full + 8 * slot, sa = base + slot * kLpStageBytes;
-        if (stage >= early) lp_mbar_wait(empty + 8 * slot, phase ^ 1);
+        lp_mbar_wait(empty + 8 * slot, phase ^ 1);
         if (lp_elect_one()) {
-          if (stage >= early) {
-            lp_mbar_expect(bar, bytes(pc));
-            lp_tma_2d(sa + kLpAStage, &maps.w[pc.seg], kt * kLpBK, static_cast<int>(pc.col) * kLpColumn, bar);
-          }
+          lp_mbar_expect(bar, bytes);
+          lp_tma_2d(sa + kLpAStage, &maps.w[pc.seg], kt * kLpBK, static_cast<int>(pc.col) * kLpColumn, bar);
           for (uint32_t r = 0; r < pc.rows; ++r) {
             lp_tma_2d(sa + r * kLpRowBox, &maps.x, kt * kLpBK, static_cast<int>((pc.row0 + r) * 16), bar);
           }

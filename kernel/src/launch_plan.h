@@ -723,11 +723,17 @@ inline Fp8LinearPersistentPlan fp8_linear_persistent_plan(const DeviceRecord &d,
 // equal-share form's plan for the same call: its form's time where it takes the call or the call is the
 // products of one x in one launch (`one_launch`), which take it at every width, else the tiles'; a call
 // with neither, a narrow call on a smaller tile, keeps its route). Both in clocks of one SM.
+// Round 2's time for the call, 0 where its model has none (no form, or a narrow call's smaller tile): the
+// form is then not weighed, so a caller may skip its plan.
+inline uint64_t fp8_linear_persistent_r2_time(const Fp8SharesPlan &r2, bool one_launch) {
+  if (r2.ctas <= 0) return 0;
+  return one_launch || r2.takes ? r2.form_time : r2.other_time;
+}
+
 inline bool fp8_linear_persistent_takes(const Fp8LinearPersistentPlan &p, const Fp8SharesPlan &r2, uint32_t cols,
                                         bool one_launch) {
-  if (p.ctas == 0 || r2.ctas <= 0) return false;
-  const uint64_t r2_time = one_launch || r2.takes ? r2.form_time : r2.other_time;
-  if (r2_time == 0) return false;
+  const uint64_t r2_time = fp8_linear_persistent_r2_time(r2, one_launch);
+  if (p.ctas == 0 || r2_time == 0) return false;
   // r2's time: 64ths of a pass's stage over the call's stages; the form's: clocks a stage, times its stages.
   const uint64_t stages = cols / kFp8LinearPersistentStageInputs > 0 ? cols / kFp8LinearPersistentStageInputs : 1;
   return (p.time * stages + kFp8LinearPersistentPassStageClocks) * 64 <= r2_time * kFp8LinearPersistentPassStageClocks;

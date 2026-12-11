@@ -24,7 +24,9 @@
 //            own programmatic dependent, which the GEMV releases before it is done (the copy reads
 //            after its wait); and a test kernel launched as the producer's dependent
 //            that reads x before any wait sees the poison in the graph (the window the arm checks
-//            is open; eagerly the card may not open it, which the arm prints).
+//            is open; eagerly the card may not open it, which the arm prints). GitHub #956, round 3:
+//            the persistent form behind a late producer of x and of its weights (as a six-bit matrix's
+//            staging writes them), eager and graph, read back by its dependent, the portable form's bytes.
 //   add      (GitHub #341) the residual add on both routes against BF16(residual + the fp32
 //            linear), bit for bit.
 //   quantize (GitHub #341) a BF16 weight to the row-scale-v1 payload, every code and scale
@@ -912,6 +914,102 @@ void dependent_window() {
   MOE_CUDA(cudaStreamDestroy(st));
 }
 
+// GitHub #956, round 3: up to 4 copies of `n[i]` BF16 words of `src[i]` into `dst[i]`, late_producer's way:
+// its dependent let launch at entry, the copies after `wait_ns`.
+struct LateCopies {
+  const uint16_t *src[5];
+  uint16_t *dst[5];
+  size_t n[5];
+  int count;
+};
+__global__ void late_copies(LateCopies c, unsigned long long wait_ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+  unsigned long long start = 0, now = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  } while (now - start < wait_ns);
+  for (int k = 0; k < c.count; ++k) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < c.n[k]; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+      c.dst[k][i] = c.src[k][i];
+    }
+  }
+}
+
+// GitHub #956, round 3: the persistent form as a programmatic dependent of a late producer that writes
+// both x and every segment's weight (as a six-bit matrix's staging writes its 8-bit codes) over the poison
+// the stream wrote first; each output read back by dependent_copy; eagerly and replaying a captured graph,
+// against the portable form, byte for byte. Where the device has no image of the form, nothing to run.
+void persistent_dependent(const std::vector<int> &rows, int cols, int tokens, const std::string &what) {
+  if (ignis_fp8_linear_tiled_here() == 0) {
+    std::printf("  persistent dependent %s: no image of the form\n", what.c_str());
+    return;
+  }
+  const int count = static_cast<int>(rows.size());
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DeviceBytes srcx(static_cast<size_t>(tokens) * cols * 2), dx(srcx.bytes);
+  device_hash(srcx, 0, static_cast<uint32_t>(tokens * 29 + cols), true);
+  std::vector<DeviceBytes> srcw, dw, dref, dy, got;
+  std::vector<ignis_fp8_segment> segments;
+  LateCopies copies{};
+  copies.src[0] = srcx.as<uint16_t>();
+  copies.dst[0] = dx.as<uint16_t>();
+  copies.n[0] = srcx.bytes / 2;
+  for (int i = 0; i < count; ++i) {
+    srcw.emplace_back(ignis_fp8_payload_bytes(rows[i], cols));
+    dw.emplace_back(srcw.back().bytes);
+    device_hash(srcw.back(), static_cast<size_t>(rows[i]) * cols, static_cast<uint32_t>(rows[i] * 47 + cols + i), false);
+    dref.emplace_back(static_cast<size_t>(tokens) * rows[i] * 2);
+    dy.emplace_back(dref.back().bytes);
+    got.emplace_back(dref.back().bytes);
+  }
+  for (int i = 0; i < count; ++i) {
+    MOE_RC(ignis_fp8_linear_portable(srcw[i].p, rows[i], cols, srcx.p, tokens, dref[i].p, IGNIS_FP8_Y_BF16, nullptr));
+    segments.push_back({dw[i].p, static_cast<uint32_t>(rows[i]), dy[i].p});
+    copies.src[i + 1] = srcw[i].as<uint16_t>();
+    copies.dst[i + 1] = dw[i].as<uint16_t>();
+    copies.n[i + 1] = srcw[i].bytes / 2;
+  }
+  copies.count = count + 1;
+  MOE_CUDA(cudaDeviceSynchronize());
+  for (const bool graph : {false, true}) {
+    for (int i = 0; i < count; ++i) MOE_CUDA(cudaMemset(got[i].p, 0xFF, got[i].bytes));
+    MOE_CUDA(cudaDeviceSynchronize());
+    if (graph) MOE_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    MOE_CUDA(cudaMemsetAsync(dx.p, 0xFF, dx.bytes, st));
+    for (int i = 0; i < count; ++i) {
+      MOE_CUDA(cudaMemsetAsync(dw[i].p, 0xFF, dw[i].bytes, st));
+      MOE_CUDA(cudaMemsetAsync(dy[i].p, 0xFF, dy[i].bytes, st));
+    }
+    late_copies<<<8, 256, 0, st>>>(copies, kLateNs);
+    MOE_CUDA(cudaGetLastError());
+    MOE_RC(ignis_fp8_linear_persistent(segments.data(), count, cols, dx.p, tokens, st));
+    for (int i = 0; i < count; ++i) launch_dependent_copy(dy[i].p, got[i].p, got[i].bytes, st, true);
+    if (graph) {
+      cudaGraph_t captured = nullptr;
+      MOE_CUDA(cudaStreamEndCapture(st, &captured));
+      cudaGraphExec_t exec = nullptr;
+      MOE_CUDA(cudaGraphInstantiate(&exec, captured, 0));
+      MOE_CUDA(cudaGraphLaunch(exec, st));
+      MOE_CUDA(cudaStreamSynchronize(st));
+      MOE_CUDA(cudaGraphExecDestroy(exec));
+      MOE_CUDA(cudaGraphDestroy(captured));
+    }
+    MOE_CUDA(cudaStreamSynchronize(st));
+    for (int i = 0; i < count; ++i) {
+      check(download<uint8_t>(got[i].p, got[i].bytes) == download<uint8_t>(dref[i].p, dref[i].bytes),
+            "fp8 persistent dependent " + what + " x " + std::to_string(tokens) + (graph ? " (graph)" : " (eager)") +
+                ": segment " + std::to_string(i) + " behind a late producer of x and its weight, the portable form's bytes");
+    }
+  }
+  MOE_CUDA(cudaStreamDestroy(st));
+  std::printf("  persistent dependent %s x %d: behind a late producer of x and the weights, eager and graph, read back by "
+              "its dependent, against the portable form byte for byte\n", what.c_str(), tokens);
+}
+
 // This model's decode GEMVs, each behind a late producer.
 void dependent_shapes() {
   const int h = kGeometry.hidden, inter = kGeometry.intermediate;
@@ -919,6 +1017,9 @@ void dependent_shapes() {
   const int q = qwen4 ? 8192 : 12288, o_cols = qwen4 ? 4096 : 6144;
   const int conv = qwen4 ? 8192 : 10240, value = qwen4 ? 4096 : 6144, heads = qwen4 ? 32 : 48;
   dependent_window();
+  // GitHub #956, round 3: the persistent form behind a late producer of x and its weights.
+  persistent_dependent({conv, value, heads, heads}, h, 300, "GDN qkv|z|a|b");
+  persistent_dependent({h}, o_cols, 2048, "GDN out");
   // One linear of [rows][cols] into BF16 (or fp32) y.
   const auto linear_case = [&](const std::string &what, int rows, int cols, uint32_t f32) {
     const Fp8Matrix m = make_fp8(static_cast<uint32_t>(7100 + rows + cols), rows, cols, 0.004f);
