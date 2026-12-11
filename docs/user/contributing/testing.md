@@ -449,17 +449,19 @@ the other. They are no configuration fields: `GET /v1/config` and
   that attends one query row at a time, the comparison a speed or quality
   measurement of the groups needs (GitHub #949). Unset, a chunk attends its
   rows in groups of neighbouring rows, the keys any row of a group lists read
-  once for the whole group, the group's size the one the card's SM count, L2
-  size and compute capability give it (pairs on the RTX 5090). `2`, `4` or
-  `8` names the size whatever the card, so one card measures the size
-  another card takes. The groups compute the same attention as one row at a
-  time, but each row's softmax steps over other groups of keys, so the
-  logits move in their last bits. A group's rows start at a multiple of its
-  size, which divides the 64-token steps prompt chunks are cut on, so a cut
-  on those steps keeps every row's bits; a cut off them moves the bits of
-  the group it splits, as it moves the gated delta net's anyway. A row whose
-  group has no other row in the chunk, and every row of the first 2,048
-  tokens, keeps the one-row form's bits
+  once for the whole group and each row multiplying only the keys it lists,
+  the group's size the one the card's SM count, L2 size, shared memory and
+  compute capability give it (8 on the RTX 5090). `4` or `8` names that size
+  whatever the card, so one card measures the size another card takes; `2`
+  names pairs of rows that multiply together every key either lists (#932's
+  form). The groups compute the same attention as one row at a time, but
+  each row's softmax steps over other groups of keys, so the logits move in
+  their last bits. A group's rows start at a multiple of its size, which
+  divides the 64-token steps prompt chunks are cut on, so a cut on those
+  steps keeps every row's bits; a cut off them moves the bits of the group it
+  splits, as it moves the gated delta net's anyway. Every row of the first
+  2,048 tokens keeps the one-row form's bits, and under `2` so does a row
+  whose pair has no other row in the chunk
   (`ignis_kernel_flash_next_sparse_attention_qwen4_test`). The groups run on
   an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40 card attends one row
   at a time whatever the variable says (the full-rate rule), so there it has

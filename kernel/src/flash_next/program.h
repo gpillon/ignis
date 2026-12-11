@@ -104,10 +104,11 @@ Nvfp4Prompt nvfp4_prompt_switches();
 // GitHub #949: the switch IGNIS_FN_PROMPT_UNION, read at each load of a model
 // that runs the Union form (heads.h reads_prompt_union): unset (-1), a load's
 // listed prompt calls attend their rows in groups of the size the card's plan
-// gives (Batch::prompt_union_rows, qsa_sparse.h PromptForm::Union; one row at
-// a time where it gives 1); `0`, one row at a time, the bits of before (the
-// Union form's oracle); `2`, `4` or `8`, groups of that size whatever the
-// card, so one card measures another's. A card below compute capability 12.0
+// gives (Batch::prompt_union_rows: qsa_sparse.h PromptForm::Rows for 4 and 8,
+// PromptForm::Union's pair walk for 2; one row at a time where it gives 1);
+// `0`, one row at a time, the bits of before (the grouped forms' oracle); `2`,
+// `4` or `8`, groups of that size whatever the card, so one card measures
+// another's. A card below compute capability 12.0
 // attends one row at a time whatever it says (finish_load, the full-rate rule).
 // GitHub #932's IGNIS_FN_PROMPT_PAIRS is its `2`. Throws std::invalid_argument,
 // naming the variable, on any other value.

@@ -555,7 +555,7 @@ struct Batch {
   // every other call (a round, a verify pass, the MTP head's), whose scores keep the CUDA cores' route.
   bool indexer_mma = false;
   // HOST: GitHub #949, the rows a listed prompt call's sparse attention groups to gather each listed key
-  // once for them (qsa_sparse.h attend_prompt, PromptForm::Union): 2, 4 or 8 on a Qwen4-35B-A3B prompt
+  // once for them (qsa_sparse.h attend_prompt: PromptForm::Union for 2, Rows for 4 and 8): 2, 4 or 8 on a Qwen4-35B-A3B prompt
   // chunk of the trunk under the load's choice (FlashNextModel::prompt_union_rows); 1 or 0, one row at a
   // time, on every other call.
   int32_t prompt_union_rows = 0;
