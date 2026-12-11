@@ -38,6 +38,10 @@
 //               place in its m16n8k32 fragment (tokens at multiples of 16, outputs of 8), and the sized
 //               epilogue's operations: the default tile's bits.
 //
+//   TMA         (GitHub #957, round 3) by default the loads are TMA boxes (cp.async.bulk.tensor, the 64-byte
+//               swizzle in hardware: the same bytes in the same places), one elected thread of one loader warp
+//               issuing a stage's A box and B's 32-output slabs, a tile's scales with its first stage; the
+//               measurement switch IGNIS_FP8_W8A8_TMA=0 keeps the loader warpgroup's cp.async copies.
 //   six-bit     (F6, GitHub #957, round 3) B a weight in ignis_f6_linear.h's six-bit form: the loaders read
 //               each stage's records into registers, decode them as ignis_f6_to_fp8 does (F6 1: f6_rows.cuh's
 //               to_e4m3, its very code; 2: to_e4m3_f16, the same codes in fewer instructions) and store
@@ -55,7 +59,11 @@
 
 #include "../f6_rows.cuh"
 #include "../launch_plan.h"
+#include "../process_environment.h"
 
+#include <cuda.h>
+
+#include <stdexcept>
 #include <type_traits>
 
 namespace ignis_image {
@@ -87,6 +95,14 @@ static_assert(GemmPersistentConfig::BM == ignis::launch_plan::kFp8PersistentToke
 static_assert(GemmPersistentConfig::WM * GemmPersistentConfig::WN == 8 && GemmPersistentConfig::MI == 4 &&
                   GemmPersistentConfig::NI == 2 * kWarpGroups && GemmPersistentConfig::BK == 64,
               "8 multiplying warps of 64 tokens x four 16-output groups, 64-byte stages");
+
+// GitHub #957, round 3: the tensor maps of the TMA loader (TMA): A's and B's codes in 64-byte boxes of 128
+// and 32 rows, swizzled by 64 bytes (the default tile's swz: chunk c of row r at c ^ ((r >> 1) & 3) in a
+// 512-byte-aligned stage), and A's fp32 and B's BF16 scales in boxes of 128 and 256.
+struct alignas(64) PersistentMaps {
+  CUtensorMap a, b, a_scale, b_scale;
+};
+constexpr int kTmaBRows = 32;  // a B box: one 32-output slab
 
 struct GemmPersistentArgs {
   GemmArgs g;      // one segment
@@ -135,6 +151,30 @@ __device__ __forceinline__ void cp_async16_below(uint32_t dst, const void *src, 
 }
 __device__ __forceinline__ void st_shared_v4(uint32_t dst, uint4 v) {
   asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+// One lane of the (converged) warp.
+__device__ __forceinline__ bool elect_one() {
+  uint32_t elected = 0;
+  asm volatile("{\n .reg .pred p;\n .reg .b32 r;\n elect.sync r|p, 0xffffffff;\n selp.u32 %0, 1, 0, p;\n}\n"
+               : "=r"(elected));
+  return elected != 0;
+}
+// TMA: the barrier's next phase also waits for `bytes` bytes of bulk copies (this thread's arrive).
+__device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t *bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
+}
+// TMA: the box of `map` at {x, y} (x the inner coordinate, in elements) into shared memory at `dst`, its
+// bytes counted on `bar`; and the one-dimensional box at {x}.
+__device__ __forceinline__ void tma_load_2d(uint32_t dst, const CUtensorMap *map, int x, int y, uint64_t *bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n" ::"r"(dst),
+      "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(smem_u32(bar))
+      : "memory");
+}
+__device__ __forceinline__ void tma_load_1d(uint32_t dst, const CUtensorMap *map, int x, uint64_t *bar) {
+  asm volatile("cp.async.bulk.tensor.1d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2}], [%3];\n" ::"r"(dst),
+               "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(smem_u32(bar))
+               : "memory");
 }
 // A 4-byte cp.async, zero-filled where `valid` is false.
 __device__ __forceinline__ void cp_async4_zfill(void *smem, const void *gmem, bool valid) {
@@ -196,9 +236,11 @@ struct PersistentWalk {
   }
 };
 
-template <int MODE, int PROBE = 0, int F6 = 0>
-__global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persistent(GemmPersistentArgs p) {
+template <int MODE, int PROBE = 0, int F6 = 0, bool TMA = false>
+__global__ void __launch_bounds__(kPersistentThreads, 1)
+    gemm_w8a8_kernel_persistent(GemmPersistentArgs p, const __grid_constant__ PersistentMaps maps) {
   using C = GemmPersistentConfig;
+  static_assert(!TMA || (PROBE == 0 && F6 == 0), "the TMA loader loads the 8-bit product");
   static_assert(MODE == kYBf16 || MODE == kYF32, "a plain product, BF16 or fp32");
   static_assert(F6 == 0 || PROBE == 0, "the ceilings measure the 8-bit codes' route");
   static_assert(PROBE >= 0 && PROBE <= 3, "the product, its two ceilings, or its loaders' extra instructions");
@@ -227,12 +269,17 @@ __global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persis
 
   if (tid == 0) {
     for (int s = 0; s < stages; ++s) {
-      // F6: each loader thread's copies' arrive and its own after its stores.
-      mbar_init(&full[s], F6 != 0 ? 2 * kLoaderThreads : kLoaderThreads);
+      // F6: each loader thread's copies' arrive and its own after its stores; TMA: the issuing thread's.
+      mbar_init(&full[s], TMA ? 1 : F6 != 0 ? 2 * kLoaderThreads : kLoaderThreads);
       mbar_init(&empty[s], C::WM * C::WN);
     }
     mbar_init(&scales_free[0], C::WM * C::WN);
     mbar_init(&scales_free[1], C::WM * C::WN);
+    if constexpr (TMA) {
+      // The barriers' initialisation seen by the bulk copies; the swizzle read from address bits 7-8.
+      asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+      if ((smem_u32(smem_raw) & 511u) != 0) __trap();
+    }
   }
   __syncthreads();
   ignis::pdl::launch_dependents();
@@ -244,6 +291,46 @@ __global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persis
     PersistentWalk walk(p.balanced, p.work, p.slabs, rows, p.g.m_tiles, p.g.n_tiles);
     PersistentTile tile;
     const int ltid = tid - C::THREADS;
+    if constexpr (TMA) {
+      // GitHub #957, round 3: one warp walks the stages and one thread of it, elected, issues each stage's
+      // boxes (A's, and B's one a 32-output slab of the tile's) and, with a tile's first stage, its scales'
+      // boxes; rows past the tensors arrive as zeros. The warp runs as one, so the maps' addresses stay
+      // uniform.
+      if (ltid >= 32) return;
+      int slot = 0;
+      uint32_t phase = 0;
+      for (int local = 0; walk.next(tile); ++local) {
+        const int slabs = (tile.groups * kGroupOutputs + kTmaBRows - 1) / kTmaBRows;
+        const uint32_t stage_bytes = static_cast<uint32_t>(C::BM * C::BK + slabs * kTmaBRows * C::BK);
+        for (int kt = 0; kt < k_tiles; ++kt) {
+          mbar_wait(&empty[slot], phase ^ 1);
+          const int b = local & 1;
+          if (kt == 0) mbar_wait(&scales_free[b], ((local >> 1) & 1) ^ 1);
+          if (elect_one()) {
+            const uint32_t sa = smem_u32(stage_a(slot)), sb = smem_u32(stage_b(slot));
+            if (kt == 0) {
+              mbar_arrive_expect_tx(&full[slot], stage_bytes + static_cast<uint32_t>(kScaleBytes));
+              tma_load_1d(smem_u32(tile_a_scale(b)), &maps.a_scale, tile.m0, &full[slot]);
+              tma_load_1d(smem_u32(tile_b_scale(b)), &maps.b_scale, tile.n0, &full[slot]);
+            } else {
+              mbar_arrive_expect_tx(&full[slot], stage_bytes);
+            }
+            const int k0 = kt * C::BK;
+            tma_load_2d(sa, &maps.a, k0, tile.m0, &full[slot]);
+            for (int s = 0; s < slabs; ++s) {
+              tma_load_2d(sb + static_cast<uint32_t>(s * kTmaBRows * C::BK), &maps.b, k0, tile.n0 + s * kTmaBRows,
+                          &full[slot]);
+            }
+          }
+          __syncwarp();
+          if (++slot == stages) {
+            slot = 0;
+            phase ^= 1;
+          }
+        }
+      }
+      return;
+    }
     // A's codes (and B's 8-bit ones): thread l copies 16-byte chunk (l & 3) of rows (l >> 2) + 32 i. The
     // swizzle's term repeats every 8 rows, so a thread's copies land at one shared address and passes of
     // 2,048 bytes in every stage (GitHub #957, round 3: a base and immediates, the reviewer's count of
@@ -612,6 +699,41 @@ __global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persis
 // the launch plan's grid and ring for the current device, `ctas_per_sm` the kernel's occupancy (read at
 // prepare), `balanced` its walk; `cta_cap` above 0 holds the grid to that many CTAs (a measurement of a
 // card with that many SMs). The kernel's dynamic shared memory attribute is set (prepare).
+// GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_TMA (process_environment.h), read at each
+// launch of the persistent form's 8-bit product: unset or `1`, its loads are TMA boxes issued by one thread
+// where the call's scales are 16-byte aligned; `0`, the loader warpgroup's 16-byte cp.async copies (round 2's
+// form, its instructions cut in round 3). The same bytes in the same places either way. Throws
+// std::invalid_argument, naming the variable, on any other value.
+inline bool persistent_tma_switch() {
+  return ignis::named_switch("IGNIS_FP8_W8A8_TMA", true, {{"0", false}, {"1", true}});
+}
+
+// The tensor maps of a call (PersistentMaps); the driver's message where one cannot be made.
+inline const char *persistent_maps(const GemmArgs &g, PersistentMaps &m) {
+  const auto encode = [](CUtensorMap &map, CUtensorMapDataType type, uint32_t rank, const void *base,
+                         const cuuint64_t *dims, const cuuint64_t *strides, const cuuint32_t *box,
+                         CUtensorMapSwizzle swizzle) {
+    const cuuint32_t unit[2] = {1, 1};
+    return cuTensorMapEncodeTiled(&map, type, rank, const_cast<void *>(base), dims, strides, box, unit,
+                                  CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  };
+  using C = GemmPersistentConfig;
+  const auto cols = static_cast<cuuint64_t>(g.cols);
+  const cuuint64_t a_dims[2] = {cols, static_cast<cuuint64_t>(g.tokens)}, b_dims[2] = {cols, static_cast<cuuint64_t>(g.seg[0].rows)};
+  const cuuint64_t stride[1] = {cols};  // a row's bytes (a one-dimensional map reads none)
+  const cuuint32_t a_box[2] = {C::BK, C::BM}, b_box[2] = {C::BK, kTmaBRows};
+  const cuuint64_t as_dims[1] = {static_cast<cuuint64_t>(g.tokens)}, bs_dims[1] = {static_cast<cuuint64_t>(g.seg[0].rows)};
+  const cuuint32_t as_box[1] = {C::BM}, bs_box[1] = {C::BN};
+  if (encode(m.a, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.a, a_dims, stride, a_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
+      encode(m.b, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.seg[0].b, b_dims, stride, b_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
+      encode(m.a_scale, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 1, g.a_scale, as_dims, stride, as_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS ||
+      encode(m.b_scale, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 1, g.seg[0].b_scale, bs_dims, stride, bs_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS) {
+    return "a tensor map of the call could not be made";
+  }
+  return nullptr;
+}
+
 template <int MODE, int PROBE = 0, int F6 = 0>
 int32_t gemm_w8a8_persistent_launch(const char *op, const void *weight, uint32_t rows, uint32_t cols,
                                     const void *codes, const float *scales, uint32_t tokens, void *y,
@@ -633,9 +755,37 @@ int32_t gemm_w8a8_persistent_launch(const char *op, const void *weight, uint32_t
   p.work = static_cast<int>(pl.work);
   p.slabs = static_cast<int>((rows + plan::kFp8PersistentSlabOutputs - 1) / plan::kFp8PersistentSlabOutputs);
   const uint32_t ctas = cta_cap > 0 && cta_cap < pl.ctas ? cta_cap : pl.ctas;
-  const cudaError_t err = ignis::pdl::launch(gemm_w8a8_kernel_persistent<MODE, PROBE, F6>, dim3(ctas),
-                                             dim3(kPersistentThreads), static_cast<std::size_t>(pl.smem),
-                                             static_cast<cudaStream_t>(stream), dependent, p);
+  // GitHub #957, round 3: the 8-bit product's loads as TMA boxes where the switch and the scales' alignment
+  // allow (a box's global address is 16-byte aligned); the kernel takes its tensor maps as a parameter,
+  // so a captured graph holds them.
+  alignas(64) PersistentMaps maps{};
+  bool tma = false;
+  if constexpr (PROBE == 0 && F6 == 0) {
+    try {
+      tma = persistent_tma_switch() && (reinterpret_cast<uintptr_t>(scales) & 15u) == 0;
+    } catch (const std::invalid_argument &e) {
+      return fail(std::string(op) + ": " + e.what());
+    }
+    if (tma) {
+      if (const char *why = persistent_maps(p.g, maps)) return fail(std::string(op) + ": " + why);
+    }
+  }
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(ctas);
+  cfg.blockDim = dim3(kPersistentThreads);
+  cfg.dynamicSmemBytes = static_cast<std::size_t>(pl.smem);
+  cfg.stream = static_cast<cudaStream_t>(stream);
+  cfg.attrs = &attr;
+  cfg.numAttrs = dependent && ignis::pdl::available() ? 1 : 0;
+  void *params[2] = {&p, &maps};
+  const void *kernel = reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<MODE, PROBE, F6>);
+  if constexpr (PROBE == 0 && F6 == 0) {
+    if (tma) kernel = reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<MODE, 0, 0, true>);
+  }
+  const cudaError_t err = cudaLaunchKernelExC(&cfg, kernel, params);
   if (err != cudaSuccess) return fail(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
   return check_launch(op);
 }

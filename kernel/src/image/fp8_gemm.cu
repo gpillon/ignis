@@ -236,6 +236,8 @@ extern "C" int32_t ignis_image_gemm_prepare(void) {
     const int smem = plan::fp8_persistent_smem(stages);
     for (const void *kernel : {reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYBf16>),
                                reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYF32>),
+                               reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYBf16, 0, 0, true>),
+                               reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYF32, 0, 0, true>),
                                reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYBf16, 0, kF6Leaf>),
                                reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYF32, 0, kF6Leaf>)}) {
       if (err == cudaSuccess) err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
