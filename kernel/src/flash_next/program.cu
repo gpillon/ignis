@@ -526,7 +526,8 @@ std::string gate_late_rows(FlashNextModel &fn, cudaStream_t stream) {
 // shared expert on FP8 activations), that FP8 shared expert runs on FP8 activations, on the codes the
 // staging wrote, as the FP8 matrix of the rounded codes would. An empty string, or what failed.
 std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w, const void *x, uint32_t tokens,
-                             void *h, float *shared, cudaStream_t side, void *fp8_workspace = nullptr) {
+                             void *h, float *shared, cudaStream_t side, void *fp8_workspace = nullptr,
+                             bool x_quantized = false) {
   const uint32_t inter = moe.intermediate, hidden = moe.hidden;
   if (tokens <= IGNIS_F6_MAX_TOKENS) {
     const ignis_fp8_segment down{w.shared_down, hidden, shared};
@@ -552,7 +553,7 @@ std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w,
   }
   if (fp8_workspace != nullptr) {
     if (fn_shared_expert_fp8(gate, up, down, static_cast<int32_t>(hidden), static_cast<int32_t>(inter), x,
-                             static_cast<int32_t>(tokens), fp8_workspace, h, shared, side) != 0) {
+                             static_cast<int32_t>(tokens), fp8_workspace, h, shared, side, x_quantized) != 0) {
       return fn_last_error();
     }
     return {};
@@ -613,6 +614,19 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
       }
     }
   }
+  // GitHub #960: on a prompt chunk of the FP8 route, a mix that can writes x's FP8 activations beside x
+  // (fn_hc_mix_after's `codes`), into the shared expert's workspace: they are its x codes on the MoE
+  // sublayer, and nothing reads that workspace between a mix and the products that read x (the shared
+  // expert's branch is joined before the next mix). The GDN's qkv and z, the attention's query and the
+  // shared expert read them and quantize nothing; a mix that writes none leaves them to quantize x. The
+  // mixes write them only under IGNIS_PREFILL_PRODUCER_CODES=gdn (the GDN layers' mixes, two passes saved
+  // a mix, qkv's and z's) or `all` (every mix): #960's timed session (RTX 5090) measured the up product's
+  // codes at +3.3-3.6 us a 1,024-row wave, and a chunk with them from the GDN mixes no faster than one
+  // with the gated norm's and the gate's codes alone.
+  const bool x_codes_on = batch.fp8_activations && batch.producer_codes && fn.prompt_fp8 && fn.shared_fp8 &&
+                          fn.shared_fp8_workspace && launch == 0;
+  MixCodes x_codes;
+  if (x_codes_on) x_codes.x = shared_fp8_x(fn.shared_fp8_workspace->p, rows, g.hidden);
   int32_t attention_ordinal = 0;
   int32_t gdn_ordinal = 0;
   for (int32_t l = 0; l < g.layers; ++l) {
@@ -640,11 +654,15 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The attention sublayer.
     float *inj = injections[next_injections];
     next_injections ^= 1;
+    x_codes.written = false;  // a mix that is not asked for them writes none (fn_hc_mix_after sets it)
     if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream, launch,
-                        batch.hc_eight_bit) != 0) {
+                        batch.hc_eight_bit,
+                        x_codes_on && ((fn.gdn_mix_codes && !layer.attention) || fn.every_mix_codes) ? &x_codes
+                                                                                                      : nullptr) != 0) {
       return fail_pending(where + " attention mix", fn_last_error());
     }
     pending = PendingInject{};
+    const Fp8Activations *attention_x_codes = x_codes_on && x_codes.written ? &x_codes.x : nullptr;
     // Test-only attention-input tap (GitHub #813, kernel/include/ignis_fn_residual_tap.h): a prefill
     // chunk's (one lane, at max_visible - rows) is copied for the armed layers; one flag load when
     // disarmed, none in a decode or verify round.
@@ -673,12 +691,13 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
         }
       } else if (fn_indexer_select(ctx, attention_ordinal, layer.qsa.indexer, batch, x, selection, scratch, stream) != 0) {
         return fail(where + " indexer", fn_last_error());
-      } else if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream) != 0) {
+      } else if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream,
+                                  attention_x_codes) != 0) {
         return fail(where + " attention", fn_last_error());
       }
       ++attention_ordinal;
     } else {
-      if (fn_gdn_layer(ctx, gdn_ordinal, layer.gdn, batch, x, y, scratch, stream) != 0) {
+      if (fn_gdn_layer(ctx, gdn_ordinal, layer.gdn, batch, x, y, scratch, stream, attention_x_codes) != 0) {
         return fail(where + " GDN", fn_last_error());
       }
       ++gdn_ordinal;
@@ -689,11 +708,14 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The MoE sublayer.
     float *mlp_inj = injections[next_injections];
     next_injections ^= 1;
+    x_codes.written = false;
     if (fn_hc_mix_after(g, layer.mlp_hc, pending, residual, rows, x, mlp_inj, scratch, stream, launch,
-                        batch.hc_eight_bit) != 0) {
+                        batch.hc_eight_bit, x_codes_on && fn.every_mix_codes ? &x_codes : nullptr) != 0) {
       return fail(where + " MoE mix", fn_last_error());
     }
     pending = PendingInject{};
+    // GitHub #960: the shared expert's x codes, where the mix wrote them in its workspace.
+    const bool shared_x_quantized = x_codes_on && x_codes.written;
     // The shared expert reads only `x`: it runs on a branch of its own (side_branch.h) beside the
     // router, residency and the routed experts, joined before the combine. Every failure after
     // the fork joins that branch and residency's lookahead branch first, so no return leaves
@@ -723,7 +745,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
                                               static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
                                               shared + at * g.hidden, side,
                                               batch.fp8_activations && fn.shared_fp8 ? fn.shared_fp8_workspace->p
-                                                                                     : nullptr);
+                                                                                     : nullptr,
+                                              shared_x_quantized);
               if (!branch_error.empty()) return -1;
             } else if (shared_expert_takes_fp8(batch.fp8_activations, fn.shared_fp8, std::min(step, rows - first))) {
               // GitHub #941: a prompt chunk's shared expert on FP8 activations.
@@ -731,7 +754,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
                                        g.shared_intermediate, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                        std::min(step, rows - first), fn.shared_fp8_workspace->p,
                                        static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
-                                       shared + at * g.hidden, side) != 0) {
+                                       shared + at * g.hidden, side, shared_x_quantized) != 0) {
                 branch_error = fn_last_error();
                 return -1;
               }
@@ -1404,6 +1427,20 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     }
     fn->shared_fp8 = fn->prompt_fp8 && shared_on;
     fn->shared_int8 = fn->prompt_int8 && shared_on;
+    // GitHub #960: the products read their producers' codes unless the measurement switch
+    // IGNIS_PREFILL_PRODUCER_CODES, read at each such load, keeps the passes of before: `0`; unset or
+    // `1`, they read the gated norm's and the gate's; `gdn`, x's from the GDN layers' mixes too; `all`, x's
+    // from every mix too. The same bytes whatever it says.
+    try {
+      const int codes =
+          ignis::named_switch("IGNIS_PREFILL_PRODUCER_CODES", 1, {{"0", 0}, {"1", 1}, {"gdn", 2}, {"all", 3}});
+      fn->producer_codes = codes != 0;
+      fn->gdn_mix_codes = codes == 2;
+      fn->every_mix_codes = codes == 3;
+    } catch (const std::invalid_argument &e) {
+      *error = e.what();
+      return nullptr;
+    }
   }
   // GitHub #943, #944: the hyper-connection mixes' prompt products, Qwen4-35B-A3B's alone: the load
   // option prefill_hc_activations, which wins over the dense option (its zeroed FOLLOW takes the dense
@@ -1987,6 +2024,8 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     batch.fp8_activations = fn.prompt_fp8 || fn.prompt_int8;
     // GitHub #943: and the hyper-connection mixes' products in the load's format.
     batch.hc_eight_bit = fn.prompt_hc;
+    // GitHub #960: those products on their producers' codes, under the load's switch.
+    batch.producer_codes = fn.producer_codes;
     // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
     // `0`; the MTP head's entries (below) append their keys and score nothing.
     batch.indexer_mma = fn.prompt_indexer_mma;

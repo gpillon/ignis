@@ -41,6 +41,8 @@
 // GitHub #956: a prompt chunk's FP8 row-scale matrices of one x on the 16-bit route
 // (prompt_groupable) run as one launch of the tensor cores' equal-share form (fn_linear_segments,
 // ignis_fp8_linear_segments), each output the bits its own call writes.
+// GitHub #960 (spec #954): on the FP8 route, a call that names its input's codes (Fp8Activations,
+// written by the kernel that writes the input) runs the GEMM on them: no quantization, the same bytes.
 
 #include "flash_next_internal.h"
 
@@ -236,9 +238,10 @@ int32_t f6_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
   return 0;
 }
 
-// GitHub #880: y = W x on FP8 activations, for a weight takes_fp8_activations takes.
+// GitHub #880: y = W x on FP8 activations, for a weight takes_fp8_activations takes; GitHub #960: on
+// the codes and scales x's producer wrote where the call names them (`given`), x not read.
 int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
-                              ninfer::DeviceArena &scratch, cudaStream_t stream) {
+                              ninfer::DeviceArena &scratch, cudaStream_t stream, const Fp8Activations *given) {
   const auto tokens = static_cast<uint32_t>(rows), cols = static_cast<uint32_t>(w.cols);
   // GitHub #881: a six-bit matrix's codes staged back as E4M3 first (takes_fp8_activations: one
   // with a stage), the FP8 matrix its other prompt calls read; GitHub #957: or where the load staged
@@ -254,14 +257,17 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
   }
   try {
     auto scope = scratch.scope();
-    void *codes = scratch.alloc_bytes(static_cast<std::size_t>(rows) * cols).data;
-    auto *scales = static_cast<float *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(float)).data);
+    void *codes = given != nullptr ? static_cast<void *>(given->codes)
+                                   : scratch.alloc_bytes(static_cast<std::size_t>(rows) * cols).data;
+    auto *scales = given != nullptr
+                       ? given->scales
+                       : static_cast<float *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(float)).data);
     // GitHub #957: the GEMM on the tile the device picks for the call's shape (ignis_image_gemm_pick_tile),
     // the default tile's bytes; an ordinary launch (`dependent` 0), so a weight staged on this stream
     // just before is written before its first stage loads. Round 2: the persistent form among them,
     // unless the measurement switch holds the call to the grid's tiles.
     const uint32_t tile = fp8_persistent_switch() ? IGNIS_IMAGE_TILE_PICK : IGNIS_IMAGE_TILE_PICK_GRID;
-    if (ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) != 0 ||
+    if ((given == nullptr && ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) != 0) ||
         ignis_image_gemm_w8a8_sized(codes_of_w, static_cast<uint32_t>(w.rows), cols, codes, scales, tokens, y,
                                     y_f32 ? 1U : 0U, tile, 0, stream) != 0) {
       fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
@@ -307,7 +313,8 @@ bool fp8_persistent_switch() {
 }
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
-                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows, bool fp8_activations) {
+                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows, bool fp8_activations,
+                  const Fp8Activations *codes) {
   // The GEMV and the tensor cores need no workspace; FP8 activations (GitHub #880) take theirs from `scratch`.
   if (w.data == nullptr || x == nullptr || y == nullptr || rows <= 0 || w.rows <= 0 || w.cols <= 0) {
     fn_set_error("fn_linear: null operand or empty shape");
@@ -327,7 +334,9 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
   }
   if (fp8_activations && takes_fp8_activations(w, rows)) {
     if (w.int8 != nullptr) return int8_activation_linear(w, x, rows, y, y_f32, scratch, stream);
-    return fp8_activation_linear(w, x, rows, y, y_f32, scratch, stream);
+    // GitHub #960: the producer's codes where they are this matrix's input's.
+    const bool given = codes != nullptr && codes->codes != nullptr && codes->scales != nullptr && codes->cols == w.cols;
+    return fp8_activation_linear(w, x, rows, y, y_f32, scratch, stream, given ? codes : nullptr);
   }
   switch (w.format) {
     case WeightFormat::F6RowScale:

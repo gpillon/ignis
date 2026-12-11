@@ -699,6 +699,21 @@ inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden
   return slots < 1 ? 1 : slots < columns ? slots : columns;
 }
 
+// GitHub #960: the most CTAs an up launch that writes x's codes takes, CTAs that wait for each other (the
+// plan's own grids take at most two an SM: 340 on the RTX 5090).
+inline constexpr int32_t kHc8UpMaxCodesCtas = 1024;
+
+// GitHub #960: whether an up call of `rows` rows over `groups` CTAs a row tile (0: hc8_up_groups') can
+// write x's FP8 codes: each CTA of a row tile waits for the tile's others, so every CTA of the launch
+// must be on the card at once, no more than `ctas_per_sm` (the kernel's occupancy, the runtime's figure)
+// times its SMs, and no more than kHc8UpMaxCodesCtas. The plan's own grid always fits where two CTAs
+// share an SM (at most two an SM over the row tiles, or one CTA a tile).
+inline bool hc8_up_codes_fit(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t groups, int32_t ctas_per_sm) {
+  const int32_t count = groups > 0 ? groups : hc8_up_groups(d, rows, hidden);
+  const int32_t grid = count * ((rows + kHc8UpRows - 1) / kHc8UpRows);
+  return count >= 1 && grid <= ctas_per_sm * (d.sms > 1 ? d.sms : 1) && grid <= kHc8UpMaxCodesCtas;
+}
+
 // ---- the hyper-connection mixes' prompt norm (flash_next/hc.cu's hc_row_norm_loop) ----------------
 
 // The loop's CTA: this many groups of 256 threads, each reducing one row at a time; its shared memory
