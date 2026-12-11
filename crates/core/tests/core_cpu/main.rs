@@ -98,6 +98,7 @@ mod routing_recorder;
 mod sampled_draft_forced_oracle;
 mod sampled_draft_oracle;
 mod sampled_draft_price;
+mod solo_read;
 mod structured_verify_cut;
 mod superseded_checkpoint_claim;
 mod thinking_budget;

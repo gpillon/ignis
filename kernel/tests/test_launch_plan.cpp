@@ -2,7 +2,7 @@
 // is a pure function of the device record (kernel/src/launch_plan.h): the QSA indexer's wave and its
 // prompt score's grid, the dense products' 16-bit route (the tiled form's tile, the portable form's
 // grid), their FP8 route's tile, the trellis experts' 8-bit prompt route, the QSA sparse attend's
-// prompt forms and the hyper-connection mixes' 8-bit products (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
+// prompt forms, the hyper-connection mixes' 8-bit products and their prompt norm's loop (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
 // with 32 MiB of L2 (the RTX 5060 Ti's figures, the card spec #954 projects onto), at the shapes the
 // stages run; every expected value is worked out by hand from the rule each plan states, and on the
 // RTX 5090 it is the grid each kernel launched before #955, but the QSA indexer's wave and its score's
@@ -274,6 +274,96 @@ void fp8_gemm_long_case() {
          "RTX 5090: a long product's 128-byte-stage pick over 2,112 inputs falls back to 128 x 128");
 }
 
+// GitHub #957, round 2: the FP8 GEMM's persistent form. Its ring holds as many 64-byte stages of 128 A
+// rows and 256 B rows (24,576 bytes, a full and an empty barrier of 8 bytes each) as an SM's shared
+// memory holds beside two tiles' scales (2 x (128 x 4 + 256 x 2) = 2,048 bytes, a barrier each) and the
+// 1,024 bytes CUDA reserves a CTA, at most 8, none below 2: on 100 KiB (102,400 bytes) 4 x 24,592 +
+// 2,064 = 100,432 bytes, and a fifth stage would take 125,024. Its grid is a CTA for each SM (the
+// occupancy the runtime reports for 100,432 bytes: one), no more than the call's work: its tiles of 128
+// tokens x 256 outputs in stride, its 32-output slabs of each 128-token tile balanced. Where the long
+// product's own rule takes a call (above), the persistent form, on a card whose ring holds two stages and
+// where the kernel runs: balanced where a CTA's share of the slabs is at least 16 (two default tiles), in
+// stride below it; elsewhere, and with no occupancy, the rule above.
+void fp8_gemm_persistent_case() {
+  for (const Card &card : kCards) {
+    expect(lp::fp8_persistent_stages(card.record) == 4, at(card, "the persistent ring holds 4 stages"));
+    expect(lp::fp8_persistent_smem(4) == 100432, at(card, "4 stages and the scales take 100,432 bytes"));
+  }
+  constexpr lp::DeviceRecord kSmem228{170, 96ll << 20, 228 * 1024, 12, 0};
+  constexpr lp::DeviceRecord kSmem48{170, 96ll << 20, 48 * 1024, 12, 0};
+  expect(lp::fp8_persistent_stages(kSmem228) == 8, "228 KiB an SM: 9 stages would fit (224,416 bytes), 8 at most");
+  expect(lp::fp8_persistent_stages(kSmem48) == 0, "48 KiB an SM: one stage (27,680 bytes with the reserve), none");
+  const struct {
+    const Card &card;
+    uint32_t tokens, rows;
+    bool balanced;
+    uint32_t work, ctas;
+  } cases[] = {
+      {kCards[0], 2048, 8192, true, 4096, 170},   // 16 token tiles x 256 slabs: 24.1 slabs a CTA
+      {kCards[0], 2048, 4096, true, 2048, 170},   // 16 x 128
+      {kCards[0], 2048, 2048, true, 1024, 170},   // 16 x 64
+      {kCards[0], 4096, 8192, true, 8192, 170},   // 32 x 256
+      {kCards[0], 4096, 2048, true, 2048, 170},   // 32 x 64
+      {kCards[0], 2048, 8192, false, 512, 170},   // 16 x 32 tiles
+      {kCards[0], 2048, 2048, false, 128, 128},   // 16 x 8: fewer tiles than SMs
+      {kCards[0], 9, 2048, true, 64, 64},         // one token tile x 64 slabs
+      {kCards[1], 2048, 8192, true, 4096, 36},    // 113.8 slabs a CTA
+      {kCards[1], 4096, 2048, true, 2048, 36},
+      {kCards[1], 9, 2048, true, 64, 36},
+  };
+  for (const auto &c : cases) {
+    const lp::Fp8PersistentPlan p = lp::fp8_persistent_plan(c.card.record, 1, c.tokens, c.rows, c.balanced);
+    expect(p.stages == 4 && p.smem == 100432 && p.work == c.work && p.ctas == c.ctas,
+           at(c.card, std::string("persistent ") + (c.balanced ? "balanced" : "in stride") + " at " +
+                          std::to_string(c.tokens) + " x " + std::to_string(c.rows) + ": work " + std::to_string(c.work) +
+                          ", " + std::to_string(c.ctas) + " CTAs; got " + std::to_string(p.work) + ", " +
+                          std::to_string(p.ctas) + " (" + std::to_string(p.stages) + " stages)"));
+  }
+  expect(lp::fp8_persistent_plan(kRtx5090, 0, 2048, 8192, true).ctas == 0, "no occupancy: no persistent launch");
+  expect(lp::fp8_persistent_plan(kSmem48, 1, 2048, 8192, true).ctas == 0, "a ring of fewer than 2 stages: none");
+  // The tile at the five products' shapes, the kernel running one CTA an SM: a share of the slabs (16
+  // token tiles at 2,048 rows, 32 at 4,096, x 256, 128 or 64 slabs) over 170 CTAs against 16 x 170 = 2,720,
+  // over 36 against 576.
+  const struct {
+    const Card &card;
+    uint32_t tokens, rows;
+    uint32_t tile;
+  } walks[] = {
+      {kCards[0], 2048, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 4,096 slabs >= 2,720: 24.1 a CTA
+      {kCards[0], 2048, 4096, IGNIS_IMAGE_TILE_PERSISTENT},           // 2,048 < 2,720: 12.05
+      {kCards[0], 2048, 2048, IGNIS_IMAGE_TILE_PERSISTENT},           // 1,024: 6.02
+      {kCards[0], 4096, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 8,192: 48.2
+      {kCards[0], 4096, 4096, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 4,096: 24.1
+      {kCards[0], 4096, 2048, IGNIS_IMAGE_TILE_PERSISTENT},           // 2,048: 12.05
+      {kCards[1], 2048, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 4,096 >= 576: 113.8
+      {kCards[1], 2048, 4096, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 2,048: 56.9
+      {kCards[1], 2048, 2048, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 1,024: 28.4
+      {kCards[1], 4096, 8192, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 8,192: 227.6
+      {kCards[1], 4096, 4096, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},
+      {kCards[1], 4096, 2048, IGNIS_IMAGE_TILE_PERSISTENT_BALANCED},  // 2,048: 56.9
+  };
+  for (const auto &w : walks) {
+    const uint32_t got = lp::fp8_gemm_tile(w.card.record, w.tokens, w.rows, w.rows == 2048 ? 4096 : 2048, true, 1);
+    expect(got == w.tile, at(w.card, "the persistent form at " + std::to_string(w.tokens) + " x " +
+                                         std::to_string(w.rows) + ": " + std::to_string(w.tile) + ", got " +
+                                         std::to_string(got)));
+  }
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 8192, 2112, true, 1) == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
+         "RTX 5090: over 2,112 inputs too (64-byte stages)");
+  expect(lp::fp8_gemm_tile(kCard36, 512, 2048, 2048, true, 1) == IGNIS_IMAGE_TILE_PERSISTENT,
+         "36-SM card: 512 x 2,048, the long rule's own (32 tiles >= 21.6), 256 slabs < 576: in stride");
+  expect(lp::fp8_gemm_tile(kRtx5090, 512, 2048, 2048, true, 1) == IGNIS_IMAGE_TILE_64X64,
+         "RTX 5090: 512 x 2,048 keeps the rule above (32 tiles < 102): 64 x 64");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 8192, 2048, true, 0) == IGNIS_IMAGE_TILE_128X128_K128,
+         "RTX 5090: no occupancy, 2,048 x 8,192: the long rule's 128 x 128 on 128-byte stages");
+  expect(lp::fp8_gemm_tile(kSmem48, 2048, 8192, 2048, true, 1) == IGNIS_IMAGE_TILE_128X128_K128,
+         "48 KiB an SM, 2,048 x 8,192: no ring, the long rule's 128 x 128 on 128-byte stages");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 1024, 2048, false, 1) == IGNIS_IMAGE_TILE_128X112_K128,
+         "RTX 5090: the SwiGLU at 2,048 x 1,024 keeps the rule above: 128 x 112");
+  expect(lp::fp8_gemm_tile(kRtx5090, 2048, 2048, 512, true, 1) == IGNIS_IMAGE_TILE_128X128,
+         "RTX 5090: a plain product of 512 inputs keeps the rule above: 128 x 128");
+}
+
 // The trellis experts' 8-bit prompt route (#825, #940): the same CTAs on every card. Qwen4-35B-A3B's
 // set (2,048 hidden, 512 intermediate) prepares each sorted row's input first, eight rows a CTA, then
 // runs gate/up as 4 output blocks x items and down as items x 8 column blocks, 256 threads each;
@@ -286,11 +376,21 @@ void experts_w8a8_case() {
            at(card, "Qwen4-35B-A3B's 16,384 sorted rows: 2,048 prepare CTAs of 256 threads"));
     expect(q.gate_up.x == 4 && q.gate_up.y == 700 && q.down.x == 700 && q.down.y == 8 && q.threads == 256,
            at(card, "Qwen4-35B-A3B's 700 items: gate/up 4 x 700, down 700 x 8, 256 threads"));
+    // GitHub #959: the split kernels' 320-thread CTA of 41,856 B; 102,400 B an SM on both cards hold two
+    // (2 x (41,856 + 1,024) = 85,760), the most their registers allow.
+    expect(q.split_threads == 320 && q.split_ctas_per_sm == 2 && q.split,
+           at(card, "Qwen4-35B-A3B's split kernels: 320 threads, two CTAs an SM, run"));
     const lp::ExpertsW8a8Plan f = lp::experts_w8a8_plan(card.record, kFlashNextExperts, 20480, 900);
     expect(f.prepare.x == 0 && f.gate_up.x == 900 && f.gate_up.y == 5 && f.down.x == 900 && f.down.y == 10 &&
                f.threads == 512,
            at(card, "Flash-Next's 900 items: no prepare, gate/up 900 x 5, down 900 x 10, 512 threads"));
+    expect(f.split_threads == 0 && f.split_ctas_per_sm == 0 && !f.split, at(card, "Flash-Next's set: no split kernels"));
   }
+  // A card whose SM holds 64 KiB of shared memory (65,536 / 42,880): one split CTA an SM, which would cost
+  // the second CTA, so the route runs today's kernels there.
+  const lp::DeviceRecord small_shared{36, 32ll << 20, 64 * 1024, 12, 0};
+  const lp::ExpertsW8a8Plan s = lp::experts_w8a8_plan(small_shared, kQwen4Experts, 16384, 700);
+  expect(s.split_ctas_per_sm == 1 && !s.split, "a card of 64 KiB of shared memory an SM: one split CTA an SM, not run");
 }
 
 // The QSA sparse attend's prompt forms (Qwen4-35B-A3B, 2 KV heads): the per-row form a CTA a row and
@@ -348,6 +448,41 @@ void hc8_case() {
   }
 }
 
+// The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the
+// kernel's CTAs an SM, ceil(rows / 2)), its two groups a CTA walking the rest of the wave's rows; a row's
+// residual copied ahead (2) with nothing pending, its loads at its top (0) with an inject or a combine
+// pending, whatever the card. Its 98,304 bytes of shared memory hold one CTA an SM on both cards (the
+// occupancy the runtime reports, an input); 0 where they do not fit: no loop.
+void hc_row_loop_case() {
+  const struct {
+    const Card &card;
+    int32_t ctas_per_sm, rows;
+    bool pending;
+    uint32_t ctas;
+    int32_t ahead;
+    const char *what;
+  } cases[] = {
+      {kCards[0], 1, 1024, true, 170, 0, "a 1,024-row wave after an inject: 512 groups' worth > 170 CTAs, 3 or 4 rows a group"},
+      {kCards[0], 1, 1024, false, 170, 2, "a 1,024-row wave, nothing pending: its residual copied ahead"},
+      {kCards[0], 1, 340, true, 170, 0, "340 rows: 170 CTAs, a row a group"},
+      {kCards[0], 1, 341, false, 170, 2, "341 rows: 171 > 170, one group walks two"},
+      {kCards[0], 1, 16, true, 8, 0, "16 rows: 8 CTAs"},
+      {kCards[0], 1, 5, false, 3, 2, "5 rows: 3 CTAs, a group idle"},
+      {kCards[0], 0, 1024, true, 0, 0, "the kernel does not fit: no loop"},
+      {kCards[1], 1, 1024, true, 36, 0, "a 1,024-row wave after an inject: 36 CTAs, 14 or 15 rows a group"},
+      {kCards[1], 1, 1024, false, 36, 2, "a 1,024-row wave, nothing pending"},
+      {kCards[1], 1, 72, true, 36, 0, "72 rows: 36 CTAs, a row a group"},
+      {kCards[1], 1, 73, false, 36, 2, "73 rows: 37 > 36"},
+      {kCards[1], 1, 16, true, 8, 0, "16 rows: 8 CTAs"},
+  };
+  for (const auto &c : cases) {
+    const lp::HcRowLoopPlan p = lp::hc_row_loop_plan(c.card.record, c.ctas_per_sm, c.rows, c.pending);
+    expect(p.ctas == c.ctas && p.ahead == c.ahead,
+           at(c.card, std::string("HC norm loop, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, ahead " +
+                          std::to_string(p.ahead)));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -355,9 +490,11 @@ int main() {
   fp8_linear_case();
   fp8_gemm_case();
   fp8_gemm_long_case();
+  fp8_gemm_persistent_case();
   experts_w8a8_case();
   sparse_prompt_case();
   hc8_case();
+  hc_row_loop_case();
   if (failures != 0) {
     std::fprintf(stderr, "ignis_kernel_launch_plan_test: %d failure(s)\n", failures);
     return 1;

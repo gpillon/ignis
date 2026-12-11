@@ -130,6 +130,9 @@ pub mod scheduler;
 #[cfg(feature = "cuda")]
 pub mod seq;
 pub mod shape_grant;
+// GitHub #946: the widths of a solo read's spans, Qwen4-35B-A3B's adapting to
+// the read's own measured speed within a wait bound.
+pub mod solo_read;
 pub mod speculation;
 pub mod structured;
 pub mod thinking_budget;

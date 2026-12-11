@@ -6,8 +6,8 @@
 // score's grid (flash_next/indexer.cu), the dense products' 16-bit route (fp8_linear.cu's portable
 // form, fp8_linear_tiled.cu's tiles), their FP8 route's tile (image/fp8_gemm.cu), the trellis experts'
 // 8-bit prompt route (moe_prefill_w8a8.cu) and the QSA sparse attend's prompt forms
-// (flash_next/qsa_sparse.cu), and the hyper-connection mixes' 8-bit prompt products (#958:
-// flash_next/hc_prompt8_int8.cu). A plan reads the card from its record alone, never a constant tuned on
+// (flash_next/qsa_sparse.cu), and the hyper-connection mixes' 8-bit prompt products and prompt norm
+// (#958: flash_next/hc_prompt8_int8.cu, flash_next/hc.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
 // #955 moved each plan here as it was: on every card each gives the grid its kernel launched before, but
 // the QSA indexer's wave, its score's tile and its score's grid, which #950 changed.
@@ -260,15 +260,20 @@ inline constexpr uint32_t kFp8GemmDefaultOutputs = 256;
 inline constexpr uint32_t kFp8GemmLongInputs = IGNIS_IMAGE_GEMM_LONG_INPUTS;
 inline constexpr uint64_t kFp8GemmLongHurdleTenths = 11;
 
-inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows) {
+// Whether fp8_gemm_pick_long's own rule takes the call (the default tile no taller than twice the
+// tokens, its grid at least 0.6 CTA an SM), not fp8_gemm_pick's.
+inline bool fp8_gemm_long_takes(uint32_t sms, uint32_t tokens, uint32_t rows) {
   constexpr uint64_t kTallest = 2;
   constexpr uint64_t kFillTenths = 6;
+  const uint64_t wide = (rows + kFp8GemmDefaultOutputs - 1) / kFp8GemmDefaultOutputs *
+                        ((tokens + kFp8GemmDefaultTokens - 1) / kFp8GemmDefaultTokens);
+  return kFp8GemmDefaultTokens <= kTallest * tokens && sms != 0 && wide * 10 >= static_cast<uint64_t>(sms) * kFillTenths;
+}
+
+inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows) {
   const auto tiles_of = [&](uint64_t bm, uint64_t bn) { return (rows + bn - 1) / bn * ((tokens + bm - 1) / bm); };
   const uint64_t wide = tiles_of(kFp8GemmDefaultTokens, kFp8GemmDefaultOutputs);
-  if (kFp8GemmDefaultTokens > kTallest * tokens || sms == 0 ||
-      wide * 10 < static_cast<uint64_t>(sms) * kFillTenths) {
-    return fp8_gemm_pick(sms, tokens, rows);
-  }
+  if (!fp8_gemm_long_takes(sms, tokens, rows)) return fp8_gemm_pick(sms, tokens, rows);
   // 128 x 128 on 128-byte stages, 128 x 128's tokens and outputs.
   const uint64_t narrow =
       tiles_of(kFp8GemmTileTokens[IGNIS_IMAGE_TILE_128X128], kFp8GemmTileOutputs[IGNIS_IMAGE_TILE_128X128]);
@@ -278,15 +283,90 @@ inline uint32_t fp8_gemm_pick_long(uint32_t sms, uint32_t tokens, uint32_t rows)
                                                                                      : IGNIS_IMAGE_TILE_128X256;
 }
 
+// GitHub #957, round 2: the persistent form (IGNIS_IMAGE_TILE_PERSISTENT and _BALANCED): one CTA an SM
+// walks its tiles, 8 warps multiplying and 4 loading A's and B's 64-byte stages into a ring in shared
+// memory, as deep as the SM's shared memory holds. A tile is 128 tokens x up to 256 outputs; the
+// balanced walk gives each CTA an equal share of the call's 32-output slabs (a token tile's outputs in
+// slabs of kFp8PersistentSlabOutputs), cut into tiles of up to 8 slabs.
+inline constexpr uint32_t kFp8PersistentTokens = 128;
+inline constexpr uint32_t kFp8PersistentOutputs = 256;
+inline constexpr uint32_t kFp8PersistentSlabOutputs = 32;
+inline constexpr int32_t kFp8PersistentStageBytes = (128 + 256) * 64;     // A's 128 and B's 256 rows of 64 bytes
+inline constexpr int32_t kFp8PersistentScaleBytes = 2 * (128 * 4 + 256 * 2);  // two tiles' fp32 and BF16 scales
+inline constexpr int32_t kMbarrierBytes = 8;
+inline constexpr int32_t kFp8PersistentMaxStages = 8;
+// The shared memory CUDA reserves for each CTA on an SM (compute capability 8.0 and up).
+inline constexpr int32_t kSmemReservedPerCta = 1024;
+
+// A ring of `stages` stages' shared memory: the stages, each with its full and empty barrier, and two
+// tiles' scales with a barrier each.
+inline constexpr int32_t fp8_persistent_smem(int32_t stages) {
+  return stages * (kFp8PersistentStageBytes + 2 * kMbarrierBytes) + kFp8PersistentScaleBytes + 2 * kMbarrierBytes;
+}
+
+// The ring's depth on the card: the most stages (at most kFp8PersistentMaxStages) whose shared memory
+// and the CTA's reserved share fit in an SM's; below 2, no persistent form.
+inline int32_t fp8_persistent_stages(const DeviceRecord &d) {
+  int32_t stages = 0;
+  while (stages < kFp8PersistentMaxStages && fp8_persistent_smem(stages + 1) + kSmemReservedPerCta <= d.smem_per_sm) {
+    ++stages;
+  }
+  return stages >= 2 ? stages : 0;
+}
+
+struct Fp8PersistentPlan {
+  int32_t stages = 0;  // the ring's depth (0: no persistent form on the card)
+  int32_t smem = 0;    // its dynamic shared memory
+  uint32_t work = 0;   // the call's tiles (in stride) or slabs (balanced)
+  uint32_t ctas = 0;   // the grid: a CTA for each of the SMs' `ctas_per_sm`, no more than the work
+};
+
+// The persistent form's launch for a call of `tokens` x `rows` outputs, `ctas_per_sm` the kernel's
+// occupancy with the ring's shared memory (the runtime's, read at prepare).
+inline Fp8PersistentPlan fp8_persistent_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t tokens, uint32_t rows,
+                                             bool balanced) {
+  Fp8PersistentPlan p;
+  p.stages = fp8_persistent_stages(d);
+  if (p.stages == 0 || ctas_per_sm <= 0 || d.sms <= 0) return Fp8PersistentPlan{};
+  p.smem = fp8_persistent_smem(p.stages);
+  const uint64_t m_tiles = (static_cast<uint64_t>(tokens) + kFp8PersistentTokens - 1) / kFp8PersistentTokens;
+  const uint32_t outputs = balanced ? kFp8PersistentSlabOutputs : kFp8PersistentOutputs;
+  const uint64_t work = m_tiles * ((static_cast<uint64_t>(rows) + outputs - 1) / outputs);
+  const uint64_t room = static_cast<uint64_t>(d.sms) * static_cast<uint64_t>(ctas_per_sm);
+  p.work = static_cast<uint32_t>(work);
+  p.ctas = static_cast<uint32_t>(work < room ? work : room);
+  return p;
+}
+
+// GitHub #957, round 2: the persistent form walks balanced where a CTA's share of the call's slabs is at
+// least kFp8PersistentBalancedShare (two default tiles' 8 slabs), in stride below it. The timed session of
+// 2026-12-11 (r2/s2: the five at 512 to 16,384 rows on the RTX 5090's 170 SMs, and on 36 CTAs): balanced
+// ran 3-12% faster at shares of 24-96 slabs (GDN qkv at 2,048 rows, z at 4,096, out at 8,192, ...) and level
+// at 193, 1-15% slower at 6-12 (out at 2,048 and 4,096, z at 2,048: a share cut at a column's edge into up to
+// two partial tiles, each a full tile's A, costs more than its fill gains), and on 36 CTAs (shares of 28
+// slabs and up) up to 10% faster at every shape or level with stride (within 0.6%).
+inline constexpr uint64_t kFp8PersistentBalancedShare = 16;
+
 // The tile IGNIS_IMAGE_TILE_PICK gives a call of `tokens` x `rows` outputs over `cols` inputs on the
 // card: fp8_gemm_pick's (GitHub #957: fp8_gemm_pick_long's for a plain product, `plain`, of at least
 // kFp8GemmLongInputs inputs), 128 x 128 where that is a 128-byte-stage tile and `cols` is not a multiple
-// of its stage's inputs.
+// of its stage's inputs. GitHub #957, round 2: where the long rule's own rule takes the call, the
+// persistent form instead, balanced or in stride as its share says, on a card whose ring holds two stages
+// and where the kernel runs (`persistent_ctas_per_sm`, its occupancy, above 0). The timed session of
+// 2026-12-11 (r2/s2): the persistent form, on the walk this rule picks, ran each of the five 5-12% faster than
+// the long rule's tile at 2,048 and 4,096 rows on the RTX 5090.
 inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols,
-                              bool plain = false) {
+                              bool plain = false, int32_t persistent_ctas_per_sm = 0) {
   const auto sms = static_cast<uint32_t>(d.sms);
   const uint32_t picked =
       plain && cols >= kFp8GemmLongInputs ? fp8_gemm_pick_long(sms, tokens, rows) : fp8_gemm_pick(sms, tokens, rows);
+  if (plain && cols >= kFp8GemmLongInputs && fp8_gemm_long_takes(sms, tokens, rows) && persistent_ctas_per_sm > 0 &&
+      fp8_persistent_stages(d) > 0) {
+    const Fp8PersistentPlan balanced = fp8_persistent_plan(d, persistent_ctas_per_sm, tokens, rows, true);
+    // share = work / CTAs >= the hurdle, cross-multiplied.
+    return balanced.work >= kFp8PersistentBalancedShare * balanced.ctas ? IGNIS_IMAGE_TILE_PERSISTENT_BALANCED
+                                                                        : IGNIS_IMAGE_TILE_PERSISTENT;
+  }
   const bool wide_stages = picked == IGNIS_IMAGE_TILE_128X128_K128 || picked == IGNIS_IMAGE_TILE_128X112_K128;
   return wide_stages && cols % kFp8GemmWideStageInputs != 0 ? IGNIS_IMAGE_TILE_128X128 : picked;
 }
@@ -307,12 +387,31 @@ struct ExpertsW8a8Plan {
   Grid gate_up;
   Grid down;
   int32_t threads = 0;      // gate/up's and down's
+  // GitHub #959, the prepared set's split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT): the same grids, a CTA
+  // of 8 consumer warps and 2 producer warps; the CTAs an SM the card's shared memory holds of them
+  // (0 in the other set, which has no split kernels), and whether they run: only where the card holds
+  // the two CTAs an SM their registers allow, since one CTA an SM leaves each CTA's prologue and
+  // epilogue with nothing behind them; elsewhere the route runs today's kernels, its same bits.
+  int32_t split_threads = 0;
+  int32_t split_ctas_per_sm = 0;
+  bool split = false;
 };
+
+// The split kernels' CTA (moe_prefill_w8a8.cu asserts its own against these): 8 consumer warps that hold
+// an item's 64 x 256 accumulators and 2 producer warps, at most 102 registers a thread so that two CTAs
+// fill an SM's 65,536 registers, and the shared memory of its input stages, a slot a consumer, the
+// producers' staged words, the rows' terms and the slots' barriers.
+inline constexpr int32_t kExpertsSplitThreads = 320;
+inline constexpr int32_t kExpertsSplitSmemBytes = 41856;
+inline constexpr int32_t kExpertsSplitRegisterCtas = 2;    // 65,536 / (320 x 102)
+inline constexpr int32_t kSharedReservedPerCta = 1024;    // the runtime's own, a CTA, on 8.x and 12.x
 
 // The launches of a chunk's `rows` sorted rows in `items` items (up to 64 rows of one expert): a CTA an
 // item x 128 gate and 128 up outputs, and an item x 256 down outputs; the prepare a warp a row. 256
-// threads, two CTAs an SM, in the prepared set; 512 in the other.
-inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &, const ExpertsW8a8Set &set, int32_t rows,
+// threads, two CTAs an SM, in the prepared set; 512 in the other. The prepared set's split kernels take
+// the same grids, and the CTAs an SM the card's shared memory holds of their 320-thread CTA, at most the
+// two its registers hold; they run where it holds two.
+inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows,
                                          uint32_t items) {
   const uint32_t gate_up_blocks = static_cast<uint32_t>(set.intermediate / 128);
   const uint32_t down_blocks = static_cast<uint32_t>(set.hidden / 256);
@@ -323,6 +422,10 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &, const ExpertsW8a8
     p.prepare_threads = kPrepareThreads;
     p.gate_up = Grid{gate_up_blocks, items, 1};
     p.threads = 256;
+    p.split_threads = kExpertsSplitThreads;
+    const int32_t by_shared = d.smem_per_sm / (kExpertsSplitSmemBytes + kSharedReservedPerCta);
+    p.split_ctas_per_sm = by_shared < kExpertsSplitRegisterCtas ? by_shared : kExpertsSplitRegisterCtas;
+    p.split = p.split_ctas_per_sm == kExpertsSplitRegisterCtas;
   } else {
     p.prepare.x = 0;
     p.gate_up = Grid{items, gate_up_blocks, 1};
@@ -395,6 +498,38 @@ inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden
   const int32_t row_tiles = (rows + kHc8UpRows - 1) / kHc8UpRows;
   const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
   return slots < 1 ? 1 : slots < columns ? slots : columns;
+}
+
+// ---- the hyper-connection mixes' prompt norm (flash_next/hc.cu's hc_row_norm_loop) ----------------
+
+// The loop's CTA: this many groups of 256 threads, each reducing one row at a time; its shared memory
+// holds block_inject and a copy of each group's row (98,304 bytes at Qwen4-35B-A3B's hidden), so one
+// CTA an SM on a card of 100 KB an SM (GitHub #958).
+inline constexpr int32_t kHcRowLoopGroups = 2;
+
+struct HcRowLoopPlan {
+  uint32_t ctas = 0;  // 0: the loop does not run (the kernel does not fit the card): hc_row_norm's CTA a row
+  int32_t ahead = 0;  // how a group's next row comes in (hc.cu's LoopAhead): 0 at its top, 1 into registers
+                      // before this row's reductions, 2 its residual into the row copy by cp.async
+};
+
+// The loop's plan for a wave of `rows` rows, with an inject (or a combine) `pending` or not: as many CTAs as
+// the card holds at once (`ctas_per_sm`, the kernel's occupancy the runtime reports, 0 where its shared
+// memory does not fit), no more than the rows' groups. A row's residual copied ahead (2) with nothing
+// pending, its loads at its top (0) with something pending. One row ahead a group is 16 KiB of residual in
+// flight, past the ~10 KB an SM's share of DRAM bandwidth times its latency asks on the RTX 5090 (10.5 GB/s
+// an SM) and a 36-SM card at 448 GB/s (12.4 GB/s an SM) alike; with something pending the row's other operands
+// must come ahead into registers, which the reductions' latency is hidden with: #958's timed session (RTX
+// 5090), against the loads at the top, had the copy 1-9% faster on a plain mix and 1-5% slower after an
+// inject or a combine, the registers ahead (1) slower on every 8-bit form.
+inline HcRowLoopPlan hc_row_loop_plan(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows, bool pending) {
+  HcRowLoopPlan p;
+  if (ctas_per_sm <= 0 || rows <= 0) return p;
+  const int64_t room = static_cast<int64_t>(d.sms > 1 ? d.sms : 1) * ctas_per_sm;
+  const int64_t need = (static_cast<int64_t>(rows) + kHcRowLoopGroups - 1) / kHcRowLoopGroups;
+  p.ctas = static_cast<uint32_t>(need < room ? need : room);
+  p.ahead = pending ? 0 : 2;
+  return p;
 }
 
 }  // namespace ignis::launch_plan
