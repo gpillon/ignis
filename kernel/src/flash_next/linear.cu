@@ -30,7 +30,11 @@
 // its codes and scales in the call's scratch; GitHub #957: the GEMM on the tile the device's SM count
 // picks for the call's shape (ignis_image_gemm_w8a8_sized), the default tile's bytes on every tile;
 // round 2: the persistent form where the device picks it, the same bytes, unless the measurement switch
-// IGNIS_FP8_W8A8_PERSISTENT=0 (fp8_persistent_switch) holds the call to the grid's tiles.
+// IGNIS_FP8_W8A8_PERSISTENT=0 (fp8_persistent_switch) holds the call to the grid's tiles. Round 3: under
+// the measurement switch IGNIS_FP8_W8A8_F6_LOADER=1 (fp8_f6_loader_switch), a six-bit matrix staged per
+// call whose call the pick gives the persistent form has its codes decoded by that GEMM's loading warps
+// instead (ignis_image_gemm_w8a8_f6), the same bytes; measured 1.4 times slower than staging them
+// (the timed session of 2026-12-11), so off by default.
 // GitHub #942: on a matrix with an INT8 copy (a load
 // whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (scale amax / 127, codes
 // rounded to nearest even) and the dense prefill's integer GEMM on the copy
@@ -242,19 +246,13 @@ int32_t f6_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 // the codes and scales x's producer wrote where the call names them (`given`), x not read.
 int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                               ninfer::DeviceArena &scratch, cudaStream_t stream, const Fp8Activations *given) {
-  const auto tokens = static_cast<uint32_t>(rows), cols = static_cast<uint32_t>(w.cols);
+  const auto tokens = static_cast<uint32_t>(rows), cols = static_cast<uint32_t>(w.cols),
+             outs = static_cast<uint32_t>(w.rows);
   // GitHub #881: a six-bit matrix's codes staged back as E4M3 first (takes_fp8_activations: one
   // with a stage), the FP8 matrix its other prompt calls read; GitHub #957: or where the load staged
-  // them once.
+  // them once; round 3: or decoded by the persistent GEMM's loaders where the call takes that form.
+  const bool per_call = w.format == WeightFormat::F6RowScale && w.staged == nullptr;
   const void *codes_of_w = w.format == WeightFormat::F6RowScale && w.staged != nullptr ? w.staged : w.data;
-  if (w.format == WeightFormat::F6RowScale && w.staged == nullptr) {
-    if (ignis_f6_to_fp8(w.data, static_cast<uint32_t>(w.rows), cols, w.stage, stream) != 0) {
-      fn_set_error("fn_linear (six-bit [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
-                   "], FP8 activations): " + ignis_f6_linear_last_error());
-      return -1;
-    }
-    codes_of_w = w.stage;
-  }
   try {
     auto scope = scratch.scope();
     void *codes = given != nullptr ? static_cast<void *>(given->codes)
@@ -267,12 +265,28 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
     // just before is written before its first stage loads. Round 2: the persistent form among them,
     // unless the measurement switch holds the call to the grid's tiles.
     const uint32_t tile = fp8_persistent_switch() ? IGNIS_IMAGE_TILE_PICK : IGNIS_IMAGE_TILE_PICK_GRID;
-    if ((given == nullptr && ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) != 0) ||
-        ignis_image_gemm_w8a8_sized(codes_of_w, static_cast<uint32_t>(w.rows), cols, codes, scales, tokens, y,
-                                    y_f32 ? 1U : 0U, tile, 0, stream) != 0) {
-      fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
-                   "], FP8 activations): " + ignis_image_gemm_last_error());
+    const auto failed = [&](const std::string &detail) {
+      fn_set_error("fn_linear (" + std::string(per_call ? "six-bit [" : "FP8 [") + std::to_string(w.rows) + "," +
+                   std::to_string(w.cols) + "], FP8 activations): " + detail);
       return -1;
+    };
+    if (given == nullptr && ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) != 0) {
+      return failed(ignis_image_gemm_last_error());
+    }
+    if (per_call && fp8_f6_loader_switch()) {
+      // Round 3, under the switch: the persistent form's loaders decode the codes where the pick gives that form.
+      const int32_t rc = ignis_image_gemm_w8a8_f6(w.data, outs, cols, codes, scales, tokens, y, y_f32 ? 1U : 0U, tile, 0,
+                                                  stream);
+      if (rc == 0) return 0;
+      if (rc != IGNIS_IMAGE_GEMM_F6_NOT_TAKEN) return failed(ignis_image_gemm_last_error());
+    }
+    if (per_call) {
+      if (ignis_f6_to_fp8(w.data, outs, cols, w.stage, stream) != 0) return failed(ignis_f6_linear_last_error());
+      codes_of_w = w.stage;
+    }
+    if (ignis_image_gemm_w8a8_sized(codes_of_w, outs, cols, codes, scales, tokens, y, y_f32 ? 1U : 0U, tile, 0,
+                                    stream) != 0) {
+      return failed(ignis_image_gemm_last_error());
     }
     return 0;
   } catch (const std::exception &e) {
@@ -310,6 +324,10 @@ int32_t int8_activation_linear(const Linear &w, const void *x, int32_t rows, voi
 
 bool fp8_persistent_switch() {
   return ignis::named_switch("IGNIS_FP8_W8A8_PERSISTENT", true, {{"0", false}, {"1", true}});
+}
+
+bool fp8_f6_loader_switch() {
+  return ignis::named_switch("IGNIS_FP8_W8A8_F6_LOADER", false, {{"0", false}, {"1", true}});
 }
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
