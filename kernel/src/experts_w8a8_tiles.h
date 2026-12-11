@@ -6,7 +6,8 @@
 // tiles its capture read: unset, the tiles the launch plan picks for the card (launch_plan.h
 // experts_w8a8_plan); `64` round 2's 64-row tiles in both GEMMs; `down` down's 128 x 128 tile beside
 // gate/up's 64-row one; `128` both GEMMs on 128 rows, gate/up's stages handed over by mbarriers;
-// `128-barrier` the same with a CTA barrier a k-block. The same bits whatever it names: only which CTA
+// `128-barrier` the same with a CTA barrier a k-block; `128-ahead` with each gate/up warp decoding the
+// next k-block between this one's MMAs. The same bits whatever it names: only which CTA
 // multiplies which rows, and in what schedule. Throws std::invalid_argument, naming the variable, on any
 // other value.
 #pragma once
@@ -21,7 +22,8 @@ inline ExpertsW8a8Tiles experts_w8a8_tiles_switch() {
                              {{"64", ExpertsW8a8Tiles::Rows64},
                               {"down", ExpertsW8a8Tiles::Down128},
                               {"128", ExpertsW8a8Tiles::Rows128},
-                              {"128-barrier", ExpertsW8a8Tiles::Rows128Barrier}});
+                              {"128-barrier", ExpertsW8a8Tiles::Rows128Barrier},
+                              {"128-ahead", ExpertsW8a8Tiles::Rows128Ahead}});
 }
 
 }  // namespace ignis::launch_plan

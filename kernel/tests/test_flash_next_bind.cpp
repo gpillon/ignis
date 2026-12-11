@@ -833,7 +833,7 @@ int main() {
         // GitHub #959 round 3: IGNIS_MOE_W8A8_TILES, read at a load whose prompt runs the integer route: the
         // trellis load plans under each of its values and refuses one it does not know by name; the NVFP4
         // load, whose experts run their own entry, and a trellis load on f16 plan whatever it says.
-        for (const char *tiles : {"64", "down", "128", "128-barrier"}) {
+        for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead"}) {
           set_environment("IGNIS_MOE_W8A8_TILES", tiles);
           const std::string trellis = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
           set_environment("IGNIS_MOE_W8A8_TILES", nullptr);

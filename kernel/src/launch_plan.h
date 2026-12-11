@@ -329,9 +329,9 @@ struct ExpertsW8a8Set {
 // GitHub #959 round 3: the tiles of the prepared set's two GEMMs, as the measurement switch
 // IGNIS_MOE_W8A8_TILES names them (experts_w8a8_tiles.h): the plan's own (Default), round 2's 64-row
 // tiles in both (Rows64), down's 128 x 128 beside gate/up's 64 rows (Down128), or 128 rows in both,
-// gate/up's stages handed over by mbarriers (Rows128) or by a CTA barrier a k-block (Rows128Barrier).
-// The same bits whichever runs.
-enum class ExpertsW8a8Tiles : int32_t { Default = 0, Rows64 = 1, Down128 = 2, Rows128 = 3, Rows128Barrier = 4 };
+// gate/up's stages handed over by mbarriers (Rows128), the same with each warp decoding a k-block ahead
+// (Rows128Ahead), or by a CTA barrier a k-block (Rows128Barrier). The same bits whichever runs.
+enum class ExpertsW8a8Tiles : int32_t { Default = 0, Rows64 = 1, Down128 = 2, Rows128 = 3, Rows128Barrier = 4, Rows128Ahead = 5 };
 
 struct ExpertsW8a8Plan {
   Grid prepare;             // x 0: no prepare launch
@@ -340,6 +340,7 @@ struct ExpertsW8a8Plan {
   Grid gate_up;
   int32_t gate_up_rows = 64;  // gate/up's CTA tile: 64 rows (over 128-row items, a CTA an item's half) or 128
   bool gate_up_mbar = false;  // the 128-row tile's stages handed over by mbarriers, not a CTA barrier a k-block
+  bool gate_up_ahead = false; // and each warp decoding the next k-block between this one's MMAs
   int32_t gate_up_threads = 0;
   Grid down;
   int32_t down_rows = 64;     // down's CTA tile: 64 rows x 256 columns, or 128 x 128
@@ -376,6 +377,14 @@ inline constexpr int32_t kExpertsGateUp128Threads = 512;
 inline constexpr int32_t kExpertsTileThreads = 256;
 inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)
 
+// The tiles a call runs when the switch names none (GitHub #959 round 3): 128 rows in both GEMMs, gate/up's
+// stages handed over by mbarriers with each warp decoding a k-block ahead where the card suspends a warp on
+// an mbarrier (compute capability 9 and up: try_wait); below it, where a wait polls (test_wait and a sleep,
+// 512 threads at once), by a CTA barrier a k-block.
+inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d) {
+  return d.major >= 9 ? ExpertsW8a8Tiles::Rows128Ahead : ExpertsW8a8Tiles::Rows128Barrier;
+}
+
 // The CTAs an SM the record's shared memory holds of a CTA of `bytes`.
 inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
   return d.smem_per_sm / (bytes + kSharedReservedPerCta);
@@ -383,7 +392,7 @@ inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
 
 // The launches of a chunk's `rows` sorted rows in `items` items of up to 64 rows of one expert (the
 // grouping's). The prepared set: the prepare a warp a row; then the tiles `tiles` names, of those the
-// card's shared memory holds (Default: 128 rows in both GEMMs where it holds them):
+// card's shared memory holds (Default: experts_w8a8_default_tiles):
 //   64-row   gate/up a CTA an item x 128 gate and 128 up outputs (grid 4 x items), down an item x 256
 //            outputs (items x 8), 256 threads, two CTAs an SM;
 //   128-row  the items rewritten to 128 rows, at most rows / 128 + min(rows, experts) of them (each
@@ -417,6 +426,7 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a
   p.split = p.split_ctas_per_sm == kExpertsSplitRegisterCtas;
   const bool down128 = experts_ctas_by_shared(d, kExpertsDown128SmemBytes) >= kExpertsTileRegisterCtas;
   const bool gate_up128 = experts_ctas_by_shared(d, kExpertsGateUp128SmemBytes) >= 1;
+  if (tiles == ExpertsW8a8Tiles::Default) tiles = experts_w8a8_default_tiles(d);
   const bool wide = tiles != ExpertsW8a8Tiles::Rows64 && down128;
   p.gate_up_threads = kExpertsTileThreads;
   p.down_threads = kExpertsTileThreads;
@@ -434,6 +444,7 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a
   if (tiles != ExpertsW8a8Tiles::Down128 && gate_up128) {
     p.gate_up_rows = 128;
     p.gate_up_mbar = tiles != ExpertsW8a8Tiles::Rows128Barrier;
+    p.gate_up_ahead = tiles == ExpertsW8a8Tiles::Rows128Ahead;
     p.gate_up_threads = kExpertsGateUp128Threads;
     p.gate_up = Grid{gate_up_blocks, items128, 1};
   } else {

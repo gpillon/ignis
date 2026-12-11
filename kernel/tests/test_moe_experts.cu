@@ -23,7 +23,7 @@
 //               split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT, GitHub #959), against the same
 //               digests: the route's bits; Flash-Next's build refuses that route by name. And
 //               (GitHub #959 round 3) on each of the tiles IGNIS_MOE_W8A8_TILES names (`64`,
-//               `down`, `128`, `128-barrier`: 128-row items of one to eight m16 blocks, each
+//               `down`, `128`, `128-barrier`, `128-ahead`: 128-row items of one to eight m16 blocks, each
 //               expert's last partial, in one call with the 64-row items of gate/up's halves),
 //               the same digests, cuts and determinism; a value it does not know fails the call
 //               by name.
@@ -334,7 +334,7 @@ void determinism_arm(Buffers &b, ExpertSet &set) {
   std::vector<Route> routes = {Route{"decode", 3, false}, Route{"prefill", 257, true}, Route{"W8A8 prefill", 257, true}};
 #if defined(IGNIS_TEST_QWEN4_35B_A3B)
   routes.push_back(Route{"W8A8 split prefill", 257, true});
-  for (const char *tiles : {"64", "down", "128", "128-barrier"}) routes.push_back(Route{"W8A8 prefill", 1029, true, tiles});
+  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead"}) routes.push_back(Route{"W8A8 prefill", 1029, true, tiles});
 #endif
   for (const Route &route : routes) {
     const std::string n = route.name;
@@ -415,7 +415,7 @@ int main(int argc, char **argv) {
 #if defined(IGNIS_TEST_QWEN4_35B_A3B)
   // GitHub #959 round 3: each tile IGNIS_MOE_W8A8_TILES names, the same digests; a value it does not know
   // fails the call by name.
-  for (const char *tiles : {"64", "down", "128", "128-barrier"}) {
+  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead"}) {
     set_environment("IGNIS_MOE_W8A8_TILES", tiles);
     w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8, tiles);
   }
