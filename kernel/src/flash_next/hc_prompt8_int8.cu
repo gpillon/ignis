@@ -193,7 +193,8 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   if (asked == DownForm::Wide128 || asked == DownForm::Wide64) {
     const bool rows128 = asked == DownForm::Wide128;
     if (reference || (p.split != 0 && p.split != kSegments) || p.partial_sum == PartialSum::Global ||
-        (rows128 ? at_once.wide128 : at_once.wide64) <= 0 || p.rank % launch_plan::kHc8WideOutputs != 0) {
+        (rows128 ? at_once.wide128 : at_once.wide64) <= 0 || p.rank % launch_plan::kHc8WideOutputs != 0 ||
+        p.partials == nullptr) {
       return false;
     }
     plan.form = rows128 ? launch_plan::Hc8DownForm::Wide128 : launch_plan::Hc8DownForm::Wide64;
@@ -205,6 +206,7 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
     plan.split = chosen.split;
     plan.cluster = chosen.cluster;
     if (plan.form == launch_plan::Hc8DownForm::Square && tiles > kMaxTiles) return false;
+    if (plan.form != launch_plan::Hc8DownForm::Square && p.partials == nullptr) return false;
   } else {
     plan.split = p.split > 0 ? p.split : launch_plan::hc8_down_split(card_of(sms), p.rows, p.rank);
     if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;

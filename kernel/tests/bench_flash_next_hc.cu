@@ -52,14 +52,14 @@
 // 8,192 (a chunk's call), or --rows, each arm (--arms, a mask: 1 FP8, 2 INT8, 4 BF16) and each call (the mix,
 // after an inject, after a MoE block's combine and inject, and the flush: the combine and the inject on their
 // own) on each of round 3's routes: round 2's (1,024-row waves, the 64 x 64 down tile, the down launch on its
-// own), the down tile of the device's plan, its down launch the norm's programmatic dependent too, the
-// plan's waves too (the default), and the 64 x 128 tile; alternated `--passes` times, the lower and the
+// own), the 128 x 128 tile with its down launch the norm's programmatic dependent and on its own, the 64 x 128
+// tile so, and the default (the device's waves and tile); alternated `--passes` times, the lower and the
 // higher, and a chunk's stage (40 mixes after an inject, 38 after a combine, 2 plain, 2 flushes). Every
 // operand a call reads (the residual, y, the MoE block's accumulator, shared expert and x) cycles through
 // eight buffers, past the L2. Then each 8-bit arm's down product alone on a wave of 1,024 and of 512 rows,
 // each tile, and its up product alone on a wave in its three forms (#943's, half-tile runs, the normed rows
-// rebuilt). --capture 1 instead runs each arm's three calls once on round 2's route, the default and the
-// 64 x 128 tile, eagerly, for Nsight Compute.
+// rebuilt). --capture 1 instead runs each arm's three calls once on round 2's route and the two wide tiles,
+// eagerly, for Nsight Compute.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -456,8 +456,8 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
   // row of them, 336 MiB at 1,024 rows, 3.5 times the RTX 5090's L2.
   constexpr int kResiduals = 8;
   // The routes, each its waves, its down tile and its down launch: 0 round 2's (1,024-row waves, the square
-  // tile, the down launch on its own); 1 the plan's tile; 2 and the down launch the norm's dependent; 3 and
-  // the plan's waves (the default); 4 the 64 x 128 tile on 1,024-row waves, dependent.
+  // tile, the down launch on its own); 1 the 128 x 128 tile, the down launch the norm's dependent; 2 that tile
+  // on its own; 3 the 64 x 128 tile, dependent; 4 the default (the plan's waves and tile, dependent).
   constexpr int kRoutes = 5;
   const struct {
     int32_t wave;
@@ -465,10 +465,10 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
     bool dependent;
     const char *name;
   } routes[kRoutes] = {{1024, h8::DownForm::Square, false, "round 2"},
-                       {1024, h8::DownForm::Auto, false, "plan tile"},
-                       {1024, h8::DownForm::Auto, true, "+dependent"},
-                       {0, h8::DownForm::Auto, true, "+plan waves"},
-                       {1024, h8::DownForm::Wide64, true, "64x128 dep"}};
+                       {1024, h8::DownForm::Wide128, true, "128x128 dep"},
+                       {1024, h8::DownForm::Wide128, false, "128x128"},
+                       {1024, h8::DownForm::Wide64, true, "64x128 dep"},
+                       {0, h8::DownForm::Auto, true, "default"}};
   const auto set_route = [&](int r) {
     fn::fn_hc_set_wave_plan(routes[r].wave, routes[r].dependent);
     h8::set_down_form(routes[r].form);
@@ -520,10 +520,10 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
     };
     if (capture) {
       // One eager call of each kind and route, FP8 (and INT8 with --arms), for Nsight Compute: round 2's
-      // route, the default, the 64 x 128 tile.
+      // route, the 128 x 128 and the 64 x 128 tiles.
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
-        for (int r : {0, 3, 4}) {
+        for (int r : {0, 1, 3}) {
           set_route(r);
           for (int kind = 0; kind < 3; ++kind) {
             if (!mix_call(kind, arms[a])) {
@@ -534,7 +534,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      set_route(3);
+      set_route(4);
       std::printf("captured calls at %d rows\n", rows);
     } else {
       std::printf("stage at %d rows (GitHub #958, round 3): us a call, the lower and the higher of %d passes, on each "
@@ -561,7 +561,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      set_route(3);
+      set_route(4);
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
         for (int kind = 0; kind < 4; ++kind) {

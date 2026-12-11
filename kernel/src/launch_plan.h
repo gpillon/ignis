@@ -632,11 +632,12 @@ struct Hc8DownPlan {
   bool cluster = false;  // the tile's CTAs one cluster, summing their partials in shared memory
 };
 
-// The shared-memory bytes a down CTA of a bm x bn tile moves for each byte of K it runs, its eight warps
-// 2 x 4: the stage written once (bm + bn), each warp's ldmatrix of its rows of A (4 x bm in all) and of B
-// (2 x bn). Square 512, wide 128 x 128 1,024, wide 64 x 128 704, against 4,096, 16,384 and 8,192 MMA
-// products: half the square tile's bytes a product on the 128 x 128 tile.
-constexpr int64_t hc8_down_smem_per_k(int32_t bm, int32_t bn) { return 5 * static_cast<int64_t>(bm) + 3 * static_cast<int64_t>(bn); }
+// The shared-memory bytes a down CTA of a bm x bn tile moves for each byte of K it runs, its warps bm / 32 x 4:
+// the stage written once (bm + bn), each warp's ldmatrix of its rows of A (4 x bm in all) and of B (bm / 32 x
+// bn). Square 512, wide 128 x 128 1,280, wide 64 x 128 704, against 4,096, 16,384 and 8,192 MMA products.
+constexpr int64_t hc8_down_smem_per_k(int32_t bm, int32_t bn) {
+  return 5 * static_cast<int64_t>(bm) + static_cast<int64_t>(bn) + static_cast<int64_t>(bm / 32) * bn;
+}
 
 // The down form and split for a call of `rows` rows (rank x width, the codes' bytes a row): the one whose
 // busiest SM moves the fewest bytes through its shared memory -- its CTAs on that SM, from the CTAs (or the
@@ -681,16 +682,16 @@ inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t ra
 // GitHub #958, round 3: the rows of a mix's prompt wave (hc.cu), the scratch the load plans holding
 // kHcMixWaveRows (and the 8-bit kernels taking no more): the largest power of two up to it, 64 at least,
 // whose bytes the wave's norm moves through the L2 -- the residual read and written, y, the codes and the
-// normed rows, 60 KiB a row at Qwen4-35B-A3B's width; after a MoE block (`combine`) its accumulator read and
-// zeroed, the shared expert's output and the MoE's x too, 104 KiB -- fit the card's L2, so that the codes
-// and normed rows it writes are still there when the products read them. A card whose L2 is not known
-// keeps kHcMixWaveRows.
+// normed rows, 60 KiB a row at Qwen4-35B-A3B's width -- fit the card's L2, so that the codes and normed rows
+// it writes are still there when the products read them. A MoE block's combine operands, read and zeroed
+// once, are not counted: on the RTX 5090, where with them a 1,024-row wave's 104 MiB pass its 96 MiB, #958's
+// timed session had 512-row waves 15% slower after a combine than 1,024-row ones. A card whose L2 is not
+// known keeps kHcMixWaveRows.
 inline constexpr int32_t kHcMixWaveRows = 1024;
 inline constexpr int64_t kHcWaveRowBytes = 60 * 1024;
-inline constexpr int64_t kHcWaveCombineRowBytes = 104 * 1024;
-inline int32_t hc_mix_wave_rows(const DeviceRecord &d, bool combine) {
+inline int32_t hc_mix_wave_rows(const DeviceRecord &d) {
   if (d.l2_bytes <= 0) return kHcMixWaveRows;
-  const int64_t per_row = combine ? kHcWaveCombineRowBytes : kHcWaveRowBytes;
+  const int64_t per_row = kHcWaveRowBytes;
   int32_t wave = kHcMixWaveRows;
   while (wave > 64 && wave * per_row > d.l2_bytes) wave /= 2;
   return wave;

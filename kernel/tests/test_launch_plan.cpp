@@ -545,10 +545,10 @@ void hc8_case() {
 }
 
 // The down product's form (#958, round 3) at rank 256, width 8,192: the busiest SM's shared-memory bytes,
-// CTAs on it x K bytes a CTA x (5 bm + 3 bn) a byte of K (square 512, wide 128 x 128 1,024, wide 64 x 128
-// 704), a square split's last CTA + 2 x 8 x 64 x 64 x 4 = 262,144; the least wins, wide 128, wide 64, square
-// on a tie. The clusters each form runs at once (the runtime's figure, an input): RTX 5090, 8 GPCs of 16 SMs
-// and 3 of 14, square (two CTAs an SM) 41, wide (one an SM) 2 x 8 + 3 = 19; the 36-SM card, 3 GPCs of 12,
+// CTAs on it x K bytes a CTA x (5 bm + bn + bm / 32 x bn) a byte of K (square 512, wide 128 x 128 1,280, wide
+// 64 x 128 704), a square split's last CTA + 2 x 8 x 64 x 64 x 4 = 262,144; the least wins, wide 128, wide 64,
+// square on a tie. The clusters each form runs at once (the runtime's figure, an input): RTX 5090, 8 GPCs of 16
+// SMs and 3 of 14, square (two CTAs an SM) 41, wide (one an SM) 2 x 8 + 3 = 19; the 36-SM card, 3 GPCs of 12,
 // square 3 x 3 = 9, wide 3.
 void hc8_down_plan_case() {
   const lp::Hc8DownClusters k5090{41, 19, 19};
@@ -564,26 +564,26 @@ void hc8_down_plan_case() {
     const char *what;
   } cases[] = {
       {kCards[0], k5090, 1024, F::Wide128, 8, true,
-       "1,024 rows: square 2 CTAs x 2,048 x 512 + 262,144 = 2,359,296; wide 128 16 clusters, 1 x 1,024 x 1,024 = "
-       "1,048,576; wide 64 32 clusters, 2 rounds, 1,441,792"},
+       "1,024 rows: square 2 CTAs x 2,048 x 512 + 262,144 = 2,359,296; wide 128 16 clusters, 1 x 1,024 x 1,280 = "
+       "1,310,720; wide 64 32 clusters, 2 rounds, 1,441,792"},
       {kCards[0], k5090, 700, F::Wide128, 8, true,
-       "700 rows: square 44 tiles split 4, 2,359,296; wide 128 12 clusters, 1,048,576; wide 64 22 clusters, 2 rounds, "
+       "700 rows: square 44 tiles split 4, 2,359,296; wide 128 12 clusters, 1,310,720; wide 64 22 clusters, 2 rounds, "
        "1,441,792"},
       {kCards[0], k5090, 512, F::Wide64, 8, true,
-       "512 rows: square split 8 global (256 CTAs), 2 x 1,024 x 512 + 262,144 = 1,310,720; wide 128 1,048,576; wide "
+       "512 rows: square split 8 global (256 CTAs), 2 x 1,024 x 512 + 262,144 = 1,310,720; wide 128 1,310,720; wide "
        "64 16 clusters, 720,896"},
       {kCards[0], k5090, 384, F::Wide64, 8, true, "384 rows: square 192 CTAs global, 1,310,720; wide 64 12 clusters, 720,896"},
       {kCards[0], k5090, 256, F::Square, 8, true,
        "256 rows: square 16 tiles split 8 on clusters (128 CTAs), 524,288; wide 64 720,896"},
       {kCards[0], k5090, 16, F::Square, 8, true, "16 rows: square 32 CTAs on clusters, 524,288; wide 64 720,896"},
       {kCards[1], k36, 1024, F::Wide128, 8, true,
-       "1,024 rows: square split 1, 2 x 8,192 x 512 = 8,388,608; wide 128 16 clusters, 6 rounds, 6,291,456; wide 64 "
+       "1,024 rows: square split 1, 2 x 8,192 x 512 = 8,388,608; wide 128 16 clusters, 6 rounds, 7,864,320; wide 64 "
        "11 rounds, 7,929,856"},
       {kCards[1], k36, 512, F::Wide128, 8, true,
-       "512 rows: square split 2, 2 x 4,096 x 512 + 262,144 = 4,456,448; wide 128 3 rounds, 3,145,728; wide 64 6 "
+       "512 rows: square split 2, 2 x 4,096 x 512 + 262,144 = 4,456,448; wide 128 3 rounds, 3,932,160; wide 64 6 "
        "rounds, 4,325,376"},
-      {kCards[1], k36, 256, F::Wide128, 8, true,
-       "256 rows: square split 4, 2,359,296; wide 128 2 rounds, 2,097,152; wide 64 3 rounds, 2,162,688"},
+      {kCards[1], k36, 256, F::Wide64, 8, true,
+       "256 rows: square split 4, 2,359,296; wide 128 2 rounds, 2,621,440; wide 64 3 rounds, 2,162,688"},
       {kCards[1], k36, 16, F::Square, 8, true, "16 rows: square 32 CTAs on clusters, 524,288; wide 64 720,896"},
       {kCards[1], lp::Hc8DownClusters{}, 1024, F::Square, 1, false, "no clusters (below 9.0): square, split 1"},
   };
@@ -599,24 +599,14 @@ void hc8_down_plan_case() {
   expect(p.form == F::Square && p.split == 1, "compute capability 8.6: no wide form, whatever the clusters say");
 }
 
-// The mix's prompt wave (#958, round 3): the largest power of two up to 1,024, 64 at least, whose rows x 60 KiB
-// (104 KiB after a MoE block) fit the L2. RTX 5090, 100,663,296 bytes: 1,024 x 61,440 = 62,914,560 fits; after a
-// combine 1,024 x 106,496 = 109,051,904 does not, 512 (54,525,952) does. 36-SM card, 33,554,432 bytes: 512 x
-// 61,440 = 31,457,280; after a combine 512 x 106,496 = 54,525,952 does not, 256 (27,262,976) does.
+// The mix's prompt wave (#958, round 3): the largest power of two up to 1,024, 64 at least, whose rows x 60 KiB fit
+// the L2. RTX 5090, 100,663,296 bytes: 1,024 x 61,440 = 62,914,560 fits. 36-SM card, 33,554,432 bytes: 1,024 rows
+// do not, 512 x 61,440 = 31,457,280 do.
 void hc_mix_wave_case() {
-  const struct {
-    const Card &card;
-    bool combine;
-    int32_t wave;
-  } cases[] = {
-      {kCards[0], false, 1024}, {kCards[0], true, 512}, {kCards[1], false, 512}, {kCards[1], true, 256}};
-  for (const auto &c : cases) {
-    const int32_t wave = lp::hc_mix_wave_rows(c.card.record, c.combine);
-    expect(wave == c.wave, at(c.card, std::string("HC mix wave") + (c.combine ? " after a combine" : "") + ": got " +
-                                          std::to_string(wave) + ", want " + std::to_string(c.wave)));
-  }
-  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{}, true) == 1024, "an unknown L2 keeps 1,024 rows");
-  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{36, 4ll << 20, 100 * 1024, 12, 0}, true) == 64, "a 4 MiB L2: 64 rows");
+  expect(lp::hc_mix_wave_rows(kRtx5090) == 1024, at(kCards[0], "HC mix wave: 1,024 rows"));
+  expect(lp::hc_mix_wave_rows(kCard36) == 512, at(kCards[1], "HC mix wave: 512 rows"));
+  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{}) == 1024, "an unknown L2 keeps 1,024 rows");
+  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{36, 4ll << 20, 100 * 1024, 12, 0}) == 64, "a 4 MiB L2: 64 rows");
 }
 
 // The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the

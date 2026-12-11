@@ -2115,13 +2115,13 @@ std::atomic<int32_t> g_row_loop_ahead{-1};
 std::atomic<int32_t> g_wave_rows{0};
 std::atomic<bool> g_down_dependent{true};
 
-// The rows of a prompt call's waves (`combine`: a MoE block's combine pending): launch_plan.h's
-// hc_mix_wave_rows for the current device, or fn_hc_set_wave_plan's.
-int32_t prompt_wave(bool combine) {
+// The rows of a prompt call's waves: launch_plan.h's hc_mix_wave_rows for the current device, or
+// fn_hc_set_wave_plan's.
+int32_t prompt_wave() {
   if (const int32_t rows = g_wave_rows.load(std::memory_order_relaxed); rows > 0) return std::min(rows, kWaveRows);
   launch_plan::DeviceRecord card;
   if (launch_plan::current_device_record(&card) != nullptr) return kWaveRows;
-  return launch_plan::hc_mix_wave_rows(card, combine);
+  return launch_plan::hc_mix_wave_rows(card);
 }
 
 // Per device and loop form (loop_form): its CTAs an SM as the runtime reported them at fn_hc_prepare;
@@ -2543,7 +2543,7 @@ bool folds_inject_in_overlap(const Geometry &g, const HcWeights &w, const Pendin
 // over the residual (77 us at Qwen4-35B-A3B's 2,048 rows, the norm's two waves 49 us) gone, the norm
 // with it 68 us (#879's microbenchmark, the residual past the L2 as the sublayer leaves it).
 bool folds_inject_in_prefill(const PendingInject &pending, int32_t rows, int32_t launch_rows) {
-  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : prompt_wave(pending.acc != nullptr));
+  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : prompt_wave());
   return pending.pending() && wave >= kPrefillFusedRows && g_prefill_fused.load(std::memory_order_relaxed);
 }
 
@@ -2557,7 +2557,7 @@ bool folds_combine_in_prefill(const Geometry &g, const HcWeights &w, const Pendi
   if (pending.acc == nullptr || eight_bit == PromptEightBit::Off || rows <= kDecodeRows || launch_rows != 0) {
     return false;
   }
-  const int32_t wave = std::min(rows, prompt_wave(true));
+  const int32_t wave = std::min(rows, prompt_wave());
   const int32_t last = rows - (rows - 1) / wave * wave;
   return prompt8_products(g, w, wave, eight_bit) && prompt8_products(g, w, last, eight_bit) &&
          row_norm_wave(g, true, wave);
@@ -2669,8 +2669,7 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
   auto scope = scratch.scope();
   // GitHub #838: a verify call's waves of launch_rows rows take the decode route, as its one-row
   // calls do. GitHub #958, round 3: a prompt call's, prompt_wave's.
-  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows)
-                                                      : prompt_wave(wave_inject != nullptr && wave_inject->acc != nullptr));
+  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : prompt_wave());
   auto *normed = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(static_cast<std::size_t>(wave) * width * 2).data);
   auto *up = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(static_cast<std::size_t>(wave) * width * 2).data);
   auto *down = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(static_cast<std::size_t>(wave) * g.hc_rank * 2).data);

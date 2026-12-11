@@ -1132,18 +1132,23 @@ void down_form_case(const Weights &w, PromptEightBit f) {
   d.w_codes = w.down_codes(f);
   d.w_scales = w.down_scales(f);
   d.act = static_cast<__nv_bfloat16 *>(device_bytes(64 * kRank * 2));
+  d.partials = static_cast<float *>(device_bytes(h8::partial_bytes(64, kRank)));
   check(!h8::launch_down(f, d, nullptr), label + "a wide tile refuses a split of 4");
   d.split = 0;
   d.partial_sum = h8::PartialSum::Global;
   check(!h8::launch_down(f, d, nullptr), label + "a wide tile refuses the global sum");
+  d.partial_sum = h8::PartialSum::Auto;
+  float *partials = d.partials;
+  d.partials = nullptr;
+  check(!h8::launch_down(f, d, nullptr), label + "a wide tile refuses a call with no partials");
   cudaFree(codes);
   cudaFree(scales);
   cudaFree(d.act);
+  cudaFree(partials);
 }
 
-// GitHub #958, round 3: a prompt call's waves of 1,024 (the RTX 5090's plan without a combine), 512 (its plan
-// after a MoE block, a 36-SM card's without) and 256 rows (a 36-SM card's after a MoE block), each down
-// form, and the down launch the norm launch's programmatic dependent or not: x, the injection weights, the
+// GitHub #958, round 3: a prompt call's waves of 1,024 (the RTX 5090's plan), 512 (a 36-SM card's) and 256
+// rows, each down form, and the down launch the norm launch's programmatic dependent or not: x, the injection weights, the
 // residual and the accumulator the same bytes, at 1,029 and 2,048 rows, nothing, an inject or a combine
 // pending.
 void wave_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch) {

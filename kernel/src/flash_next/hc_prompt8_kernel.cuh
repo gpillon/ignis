@@ -17,8 +17,8 @@
 //          hc.cu) start at once, so the up CTAs load their first weights during its last CTAs.
 //          GitHub #958, round 3: the wide forms, 128 (or 64) rows x 128 outputs a tile, a K sub-segment
 //          a CTA, the tile's CTAs one cluster (hc8_down_wide_kernel); launch_plan.h's hc8_down_plan picks
-//          the form. Either may be the norm launch's programmatic dependent (Down::dependent): the wide
-//          one loads its first weight stages before its wait.
+//          the form. A wide one may be the norm launch's programmatic dependent (Down::dependent): it
+//          loads its first weight stages before its wait.
 //   up     64 rows x 128 weight rows a tile (the four streams of 32 hidden columns, #879's
 //          permutation, so a thread's four n8 fragments are the four streams of its two columns
 //          and the reduce runs in its registers), 2 x 4 warps of 32 x 32, one weight buffer, so
@@ -237,10 +237,8 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
 #endif
   extern __shared__ __align__(128) unsigned char smem_raw[];
   // The up launch after it (a programmatic dependent in hc.cu) may start: it reads nothing of this
-  // launch's before its wait. GitHub #958, round 3: this one may be the norm launch's programmatic
-  // dependent: everything below reads the norm's codes and scales.
+  // launch's before its wait.
   ignis::pdl::launch_dependents();
-  ignis::pdl::wait();
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -479,27 +477,27 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
   }
 }
 
-// GitHub #958, round 3: the down product's wide tiles, kRows (128 or 64) rows x 128 outputs, eight warps
-// 2 x 4 of kRows / 2 x 32, three 128-byte K stages (96 or 72 KiB: one CTA an SM). Each CTA runs one K
-// sub-segment, the tile's kSegments CTAs one cluster (cluster rank = sub-segment) summing their partials
-// across its shared memory, as the square kernel's narrow form does. Against the square tile: a K byte of
-// A is read by 2 CTAs, not 4, and of B by rows / kRows, not rows / 64; each warp's k32 step is 16 (or 8)
-// MMAs on 6 (or 4) ldmatrix, not 4 on 3, so half the shared-memory bytes a product (launch_plan.h's
-// hc8_down_smem_per_k); and no partials through the L2.
+// GitHub #958, round 3: the down product's wide tiles, kRows (128 or 64) rows x 128 outputs, warps of
+// 32 x 32 (kRows / 32 x 4 of them: 16 or 8), three 128-byte K stages (96 or 72 KiB: one CTA an SM). Each CTA
+// runs one K sub-segment, the tile's kSegments CTAs one cluster (cluster rank = sub-segment): each writes its
+// partial to the partials, and after the cluster's barrier sums a slice of the tile's rows over them in
+// sub-segment order. Against the square tile: a K byte of A is read by 2 CTAs, not 4, and of B by rows /
+// kRows, not rows / 64; each warp's k32 step is 8 MMAs on 4 ldmatrix, not 4 on 3 (launch_plan.h's
+// hc8_down_smem_per_k); no tile waits for a last CTA. #958's timed session: the 128-row tile on eight warps of
+// 64 x 32 took 23.5 us a 1,024-row wave against the square tile's 20.2, its warps waiting on their loads at one
+// CTA an SM (long scoreboard 10.5 a issue) and half its stall samples in the cluster's sum across its shared
+// memory: sixteen warps of 32 x 32, a row a warp, and the partials through the L2.
 template <int kRows> struct WideTile {
-  static constexpr int BM = kRows, BN = launch_plan::kHc8WideOutputs, WM = 2, WN = 4, STAGES = 3, BK = kBK;
+  static constexpr int BM = kRows, BN = launch_plan::kHc8WideOutputs, WM = kRows / 32, WN = 4, STAGES = 3, BK = kBK;
   static constexpr int THREADS = WM * WN * 32;
   static constexpr int WARP_M = BM / WM, WARP_N = BN / WN;
   static constexpr int MI = WARP_M / 16, NI = WARP_N / 8;
   static constexpr int CHUNKS = BK / 16, KSTEPS = BK / 32;
   static constexpr int STAGE_BYTES = (BM + BN) * BK;
   static constexpr int SMEM = STAGES * STAGE_BYTES;
-  static constexpr int ROW = BN + 8;  // floats a shared row of partials: a warp's float2 stores hit 32 distinct banks
   static constexpr int SLICE = BM / kSegments;  // the tile's rows a CTA of the cluster sums
 };
-static_assert(WideTile<128>::SMEM + 1024 <= 100 * 1024 && WideTile<128>::BM * WideTile<128>::ROW * 4 <= WideTile<128>::SMEM &&
-                  WideTile<64>::BM * WideTile<64>::ROW * 4 <= WideTile<64>::SMEM,
-              "a wide CTA fits an SM, its partial its drained stages");
+static_assert(WideTile<128>::SMEM + 1024 <= 100 * 1024, "a wide CTA fits an SM");
 static_assert(WideTile<128>::SLICE % (WideTile<128>::THREADS / 32) == 0 && WideTile<64>::SLICE % (WideTile<64>::THREADS / 32) == 0 &&
                   WideTile<128>::BN == 32 * 4,
               "whole rows of the slice a warp, four outputs a lane");
@@ -507,23 +505,10 @@ static_assert(launch_plan::hc8_down_smem_per_k(DownTile::BM, DownTile::BN) ==
                       DownTile::BM + DownTile::BN + DownTile::WN * DownTile::BM + DownTile::WM * DownTile::BN &&
                   launch_plan::hc8_down_smem_per_k(128, 128) ==
                       WideTile<128>::BM + WideTile<128>::BN + WideTile<128>::WN * WideTile<128>::BM +
-                          WideTile<128>::WM * WideTile<128>::BN,
+                          WideTile<128>::WM * WideTile<128>::BN &&
+                  launch_plan::hc8_down_smem_per_k(64, 128) ==
+                      WideTile<64>::BM + WideTile<64>::BN + WideTile<64>::WN * WideTile<64>::BM + WideTile<64>::WM * WideTile<64>::BN,
               "the plan's shared-memory bytes are the tiles' warps' own");
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-// Four floats at shared-memory address `local` of the cluster's CTA `rank`.
-__device__ __forceinline__ float4 cluster_load4(const void *local, uint32_t rank) {
-  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(local));
-  uint32_t remote;
-  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(remote) : "r"(s), "r"(rank));
-  float4 v;
-  asm volatile("ld.shared::cluster.v4.f32 {%0, %1, %2, %3}, [%4];\n"
-               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-               : "r"(remote)
-               : "memory");
-  return v;
-}
-#endif
 
 // grid (rank / 128, row tiles, kSegments), clusters of (1, 1, kSegments). Below compute capability 9.0 (no
 // clusters) a trap: the plan never launches it there (launch_plan.h's hc8_down_plan).
@@ -623,34 +608,43 @@ __global__ void __launch_bounds__(WideTile<kRows>::THREADS, 1) hc8_down_wide_ker
     }
   }
   cp_async_wait<0>();
-  // The sub-segment's chain is complete: scaled by its stream's activation scale, into the drained stages.
-  auto *sp = reinterpret_cast<float *>(smem_raw);
-  __syncthreads();  // every warp has read its last stage
+  // The sub-segment's chain is complete: scaled by its stream's activation scale, into the partials (fp32
+  // [kSegments][rows][rank], the square form's global layout), then the cluster's barrier, its release and
+  // acquire ordering them for the cluster's CTAs. #958's timed session: summed across the cluster's shared
+  // memory instead, the remote loads (64 KiB a CTA) held half the kernel's stall samples (lg throttle 9.9, long
+  // scoreboard 11.5 a issue at sixteen warps): through the L2 they are coalesced 16-byte loads.
 #pragma unroll
   for (int mi = 0; mi < T::MI; ++mi) {
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-      const int r = warp_m * T::WARP_M + mi * 16 + g + hh * 8;
+      const int t = m0 + warp_m * T::WARP_M + mi * 16 + g + hh * 8;
       const float s = a_scale[mi][hh];
+      if (t >= p.rows) continue;
 #pragma unroll
       for (int ni = 0; ni < T::NI; ++ni) {
-        *reinterpret_cast<float2 *>(sp + r * T::ROW + warp_n * T::WARP_N + ni * 8 + 2 * c) =
-            make_float2(__fmul_rn(Fmt<kInt8>::value(acc[mi][ni][2 * hh]), s),
-                        __fmul_rn(Fmt<kInt8>::value(acc[mi][ni][2 * hh + 1]), s));
+        const int col = n0 + warp_n * T::WARP_N + ni * 8 + 2 * c;
+        __stcg(reinterpret_cast<float2 *>(p.partials + (static_cast<size_t>(j) * p.rows + t) * p.rank + col),
+               make_float2(__fmul_rn(Fmt<kInt8>::value(acc[mi][ni][2 * hh]), s),
+                           __fmul_rn(Fmt<kInt8>::value(acc[mi][ni][2 * hh + 1]), s)));
       }
     }
   }
-  cluster_barrier_release();  // every CTA's partial is in its shared memory
-  // This CTA sums rows [rank * SLICE, ..) of the tile from every CTA's shared memory in rank (sub-segment)
-  // order, from zero, as the square kernel's last CTA sums the global partials; four outputs a lane.
+  cluster_barrier_release();  // every CTA's partial is in the L2
+  // This CTA sums rows [rank * SLICE, ..) of the tile over the sub-segments in order, from zero, as the square
+  // kernel's last CTA sums them; a row a warp, four outputs a lane, every sub-segment's load in flight at once.
   const float streams = static_cast<float>(p.streams);
   constexpr int kWarpRows = T::SLICE / (T::THREADS / 32);
 #pragma unroll
   for (int i = 0; i < kWarpRows; ++i) {
     const int r = static_cast<int>(cluster_rank()) * T::SLICE + warp * kWarpRows + i;
+    const int t = m0 + r;
+    if (t >= p.rows) continue;
     float4 part[kSegments];
 #pragma unroll
-    for (int q = 0; q < kSegments; ++q) part[q] = cluster_load4(sp + r * T::ROW + lane * 4, static_cast<uint32_t>(q));
+    for (int q = 0; q < kSegments; ++q) {
+      part[q] = __ldcg(reinterpret_cast<const float4 *>(p.partials + (static_cast<size_t>(q) * p.rows + t) * p.rank + n0 +
+                                                        lane * 4));
+    }
     float sum[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
     for (int q = 0; q < kSegments; ++q) {
@@ -659,13 +653,9 @@ __global__ void __launch_bounds__(WideTile<kRows>::THREADS, 1) hc8_down_wide_ker
       sum[2] = __fadd_rn(sum[2], part[q].z);
       sum[3] = __fadd_rn(sum[3], part[q].w);
     }
-    const int t = m0 + r;
-    if (t < p.rows) {
-      down_out<kInt8>(p, t, n0 + lane * 4, sum[0], sum[1], streams);
-      down_out<kInt8>(p, t, n0 + lane * 4 + 2, sum[2], sum[3], streams);
-    }
+    down_out<kInt8>(p, t, n0 + lane * 4, sum[0], sum[1], streams);
+    down_out<kInt8>(p, t, n0 + lane * 4 + 2, sum[2], sum[3], streams);
   }
-  cluster_barrier_relaxed();  // no CTA leaves while the cluster reads its shared memory
 #else
   __trap();
 #endif
@@ -1056,21 +1046,22 @@ template <bool kInt8> void launch_down_kernel(const Down &p, const DownPlan &pla
     const int bm = rows128 ? WideTile<128>::BM : WideTile<64>::BM;
     const dim3 grid(static_cast<uint32_t>(p.rank / launch_plan::kHc8WideOutputs), static_cast<uint32_t>((p.rows + bm - 1) / bm),
                     static_cast<uint32_t>(kSegments));
-    const ClusterLaunch launch(grid, WideTile<128>::THREADS, rows128 ? WideTile<128>::SMEM : WideTile<64>::SMEM, stream,
-                               p.dependent);
+    const ClusterLaunch launch(grid, rows128 ? WideTile<128>::THREADS : WideTile<64>::THREADS,
+                               rows128 ? WideTile<128>::SMEM : WideTile<64>::SMEM, stream, p.dependent);
     (void)cudaLaunchKernelEx(&launch.cfg, rows128 ? hc8_down_wide_kernel<kInt8, 128> : hc8_down_wide_kernel<kInt8, 64>, p);
     return;
   }
   using T = DownTile;
   const dim3 grid(static_cast<uint32_t>(p.rank / T::BN), static_cast<uint32_t>((p.rows + T::BM - 1) / T::BM),
                   static_cast<uint32_t>(plan.split));
+  // The square tile launches on its own whatever Down::dependent says: as the norm's dependent it timed
+  // 1-2% slower a chunk (#958's timed session), its CTAs taking the SMs the norm left two at a time.
   if (plan.cluster) {
-    const ClusterLaunch launch(grid, T::THREADS, T::SMEM, stream, p.dependent);
+    const ClusterLaunch launch(grid, T::THREADS, T::SMEM, stream);
     (void)cudaLaunchKernelEx(&launch.cfg, hc8_down_kernel<kInt8, true>, p, static_cast<int>(plan.split));
     return;
   }
-  (void)ignis::pdl::launch(hc8_down_kernel<kInt8, false>, grid, dim3(T::THREADS), T::SMEM, stream, p.dependent, p,
-                           static_cast<int>(plan.split));
+  hc8_down_kernel<kInt8, false><<<grid, T::THREADS, T::SMEM, stream>>>(p, plan.split);
 }
 
 template <bool kInt8> void launch_up_kernel(const Up &p, int32_t count, bool reference, cudaStream_t stream) {

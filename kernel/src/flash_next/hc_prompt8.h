@@ -86,12 +86,13 @@ struct Down {
   int32_t split = 0;                 // CTAs a tile's K is split over (1, 2, 4, 8); 0 by the device
   PartialSum partial_sum = PartialSum::Auto;  // tests and the timing tool; Auto by the device
   // GitHub #958, round 3: the tile (tests and the timing tool; Auto: set_down_form's, else by the device,
-  // launch_plan.h's hc8_down_plan). A wide one runs a split of kSegments across clusters, refused where the
-  // device runs none (below compute capability 9.0), with `split` or `partial_sum` asking otherwise, or with
-  // set_reference. The same bytes in every form.
+  // launch_plan.h's hc8_down_plan). A wide one runs a split of kSegments on clusters, its partials through
+  // `partials`, refused where the device runs none (below compute capability 9.0), with `split` or
+  // `partial_sum` asking otherwise, without `partials`, or with set_reference. The same bytes in every form.
   DownForm form = DownForm::Auto;
-  bool dependent = false;            // launched as the programmatic dependent of the norm launch just
-                                     // before it on `stream` (pdl_launch.cuh): hc.cu's call
+  bool dependent = false;            // a wide tile launched as the programmatic dependent of the norm launch
+                                     // just before it on `stream` (pdl_launch.cuh): hc.cu's call; the
+                                     // square tile launches on its own (#958: slower so)
 };
 
 // GitHub #958, round 3: for the benches, every later down call that asks Auto takes `form` (Auto: the
