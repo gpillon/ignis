@@ -303,8 +303,8 @@ void sparse_prompt_case() {
 // share) clocks of an SM (one row: 16,384 / (500 x 0.47) = 69.7; 2 rows 1.41 x 38.1 = 53.7; 4 rows 1.94 x 38.1 = 73.9;
 // 8 rows 2.68 x 28.2 = 75.7), and its gathers, U(n) x 1,024 / (n x rate):
 //   the RTX 5090: the DRAM serves 1.5% of the gathers on its 96 MiB, 4.4 / 0.015 = 293 bytes a clock, so the
-//     L2's 15.2 bind: gathers 67.4 / 47.5 / 32.7 / 22.6 (1, 2, 4, 8 rows): costs 69.7, 53.7, 73.9, 75.7: 2;
-//   the 36-SM card: 32 MiB, 4.5% to the DRAM, 97.8 a clock, the L2's 15.2 bind: the same costs: 2;
+//     L2's 14.9 bind: gathers 68.7 / 48.5 / 33.3 / 23.0 (1, 2, 4, 8 rows): costs 69.7, 53.7, 73.9, 75.7: 2;
+//   the 36-SM card: 32 MiB, 4.5% to the DRAM, 97.8 a clock, the L2's 14.9 bind: the same costs: 2;
 //   a card of 2 MiB of L2: 72% to the DRAM, 4.4 / 0.72 = 6.11 a clock: gathers 167.6 / 118.1 / 81.3 / 56.1,
 //     costs 167.6, 118.1, 81.3, 75.7: 8, the larger group's fewer bytes paying where the DRAM binds;
 //   an RTX 30 or RTX 40 card (8.x): 1.

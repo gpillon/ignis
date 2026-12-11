@@ -318,7 +318,8 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptFor
 //   kUnionMmaFlops      the BF16 MMA with an fp32 accumulator (kernel/src/full_rate.h);
 //   kUnionTensorShare   the share of it each form's kernel runs at: one row (n = 1), the pair walk (2), the
 //                       bitmap union of 4 and of 8 rows (the tensor pipe's active share);
-//   kUnionL2Bytes       the gathers' bytes where the L2 serves them (the one-row form at 92% of the L2's peak);
+//   kUnionL2Bytes       the gathers' bytes where the L2 serves them (the one-row form at 92% of the L2's peak, 69.4
+//                       GB in 13.59 ms on 170 SMs at Nsight Compute's 2.01 GHz);
 //   kUnionDramBytes     the DRAM's bandwidth an SM (the cards of a generation carry about the same: the RTX 5090's
 //                       1,792 GB/s on 170 SMs, the RTX 5060 Ti's 448 GB/s on 36);
 //   kUnionMissShare     the share of the gathered bytes the DRAM serves on an L2 of kUnionMissL2Bytes (0.86 GB of
@@ -327,7 +328,7 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptFor
 //                       65,536 tokens (the mean of the ten attention layers).
 inline constexpr double kUnionMmaFlops = 500.0;
 inline constexpr double kUnionTensorShare[4] = {0.47, 0.43, 0.43, 0.58};
-inline constexpr double kUnionL2Bytes = 15.2;
+inline constexpr double kUnionL2Bytes = 14.9;
 inline constexpr double kUnionDramBytes = 4.4;
 inline constexpr double kUnionMissShare = 0.015;
 inline constexpr double kUnionMissL2Bytes = 96.0 * 1024 * 1024;

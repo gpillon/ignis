@@ -30,8 +30,9 @@
 //   listed   GitHub #932, #949, Qwen4-35B-A3B: a listed prompt call's Union form of 2 (the pair walk),
 //            4 and 8 rows, exactly on coded rows and within the fp64 bound on random ones, with the PerRow
 //            form, a row alone in its group in the call, and a row below 2,048, bit for bit its PerRow
-//            form's, and a call cut at a multiple of the group bit for bit the uncut one; the Union form
-//            refuses a dense selection and a group of 3; GitHub #926, the full-rate rule
+//            form's, and a call cut at a multiple of the group bit for bit the uncut one; attend_prompt at
+//            the group the card's plan gives a load (union_rows_here) that size's call, bit for bit; the Union
+//            form refuses a dense selection and a group of 3; GitHub #926, the full-rate rule
 //            (kernel/src/full_rate.h): the Union form runs from compute capability 12.0, so on an older
 //            card the arm checks it is refused by name;
 //   refusals a dense selection, a GQA group other than 12 or 8.
@@ -547,6 +548,13 @@ int main() {
                                        {"Union of 4", sp::PromptForm::Union, 4},
                                        {"Union of 8", sp::PromptForm::Union, 8}};
     const int union_first = sp::union_first(g);
+    // The group a load takes on this card (its launch plan's, launch_plan.h sparse_union_rows): a prompt chunk's call
+    // through attend_prompt with it must be that form's call, bit for bit.
+    const int plan_rows = sp::union_rows_here();
+    std::printf("  listed forms: this card's plan groups %d rows\n", plan_rows);
+    check(plan_rows == 2 || plan_rows == 4 || plan_rows == 8,
+          "listed forms: on compute capability 12 the card's plan groups 2, 4 or 8 rows, got " + std::to_string(plan_rows));
+    int planned_moved = 0;
     const std::vector<std::pair<int, int>> calls = {{5000, kMaxRows}, {5001, 7},  {5000, 7},   {5000, 1},  {5007, 10},
                                                     {5000, 64},       {5064, 236}, {2000, 100}, {9000, 16}};
     constexpr size_t kWhole = 0, kCutHead = 5, kCutTail = 6;  // the 300-row call and its two halves
@@ -689,6 +697,16 @@ int main() {
           MOE_CUDA(cudaStreamSynchronize(stream));
           got.push_back(download<uint16_t>(form_out.p, out_bytes / 2));
         }
+        {
+          fn::Batch planned = b;
+          planned.prompt_union_rows = plan_rows;
+          MOE_CUDA(cudaMemsetAsync(form_out.p, 0xFF, out_bytes, stream));
+          SP_OK(sp::attend_prompt(g, pr, planned, d_pq.as<__nv_bfloat16>(), listed, form_out.as<__nv_bfloat16>(), stream));
+          MOE_CUDA(cudaStreamSynchronize(stream));
+          const std::vector<uint16_t> served = download<uint16_t>(form_out.p, out_bytes / 2);
+          const std::vector<uint16_t> &want = plan_rows == 2 ? got[0] : plan_rows == 4 ? got[1] : got[2];
+          planned_moved += served != want;
+        }
         const std::string call = "first " + std::to_string(first) + ", " + std::to_string(rows) + " rows";
         int bad = 0, checked = 0;
         std::vector<int> moved(forms.size(), 0);
@@ -779,7 +797,10 @@ int main() {
       check(forms[fi].form != sp::PromptForm::Union || below[fi] > 0,
             std::string("listed forms, ") + forms[fi].name + ": no call holds a row below union_first");
     }
-    std::printf("  listed forms: %d coded rows exact on every form\n", coded_rows);
+    std::printf("  listed forms: %d coded rows exact on every form; attend_prompt at the card's %d rows, %d calls off "
+                "that form's bits\n",
+                coded_rows, plan_rows, planned_moved);
+    check(planned_moved == 0, "listed forms: attend_prompt at the card's plan is not the Union form's call of its size");
   }
 #endif
 
