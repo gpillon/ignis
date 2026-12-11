@@ -379,4 +379,8 @@ fn a_lone_read_s_call_names_the_span_it_takes_next() {
     let (mut sched, compute) = served(SM_36, Some(SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, adapt: None }));
     read_alone(&mut sched, 20_480);
     assert_eq!(*compute.hints.lock().unwrap(), [(CHUNK, SOLO), (SOLO, CHUNK), (CHUNK, 0)]);
+    // With no solo read's rules (the 27B, Flash-Next): the solo width, the rest last.
+    let (mut sched, compute) = served(SM_36, None);
+    read_alone(&mut sched, 20_480);
+    assert_eq!(*compute.hints.lock().unwrap(), [(SOLO, 4096), (4096, 0)]);
 }
