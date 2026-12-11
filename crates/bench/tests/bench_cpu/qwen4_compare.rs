@@ -740,7 +740,8 @@ fn burst(span_ms: f64) -> Read {
         span_ms,
         stages: vec![stage("dense matrices in FP8", Class::Compute, 200.0), stage("router", Class::Memory, 160.0)],
         idle_copies_ms: 10.0,
-        idle_ms: 10.0,
+        idle_card_copies_ms: 4.0,
+        idle_ms: 6.0,
         copies_ms: 20.0,
         copies: 3,
         graphs: None,
@@ -774,8 +775,9 @@ fn the_start_under_the_profiler_reads_each_cold_prompt_alone_and_the_tables_give
         "| dense matrices in FP8 | compute | 40 (40%) | 200 | 40 (40%) | 200 |\n",
         "| router | memory | 40 (40%) | 160 | 40 (40%) | 160 |\n",
         "| idle, waiting on the expert copies | copies | 10 (10%) | - | 10 (10%) | - |\n",
-        "| idle, nothing in flight | fixed | 10 (10%) | 10 | 10 (10%) | 10 |\n",
-        "| the work: the stages and the idle time with nothing in flight |  | 90 | 370 | 90 | 370 |\n",
+        "| idle, the card's own copies and memsets in flight | fixed | 4 (4%) | 4 | 4 (4%) | 4 |\n",
+        "| idle, nothing in flight | fixed | 6 (6%) | 6 | 6 (6%) | 6 |\n",
+        "| the work: the stages, the card's own copies and the idle time with nothing in flight |  | 90 | 370 | 90 | 370 |\n",
         "| **the read** |  | **100** | **370** | **100** | **370** |\n",
     ];
     for row in rows {

@@ -159,15 +159,22 @@ the work.\n\n| stage | class |",
             format!("| {label} | {class} |{cells}\n")
         };
         out.push_str(&row("idle, waiting on the expert copies", "copies", &|r| format!(" {} | - |", share(r.idle_copies_ms, r))));
-        out.push_str(&row("idle, nothing in flight", "fixed", &|r| format!(" {} | {} |", share(r.idle_ms, r), r.onto.as_ref().map_or("-".to_string(), |_| ms(r.idle_ms)))));
+        // GitHub #951: the card's own copies (to the host, within its memory) and memsets, apart.
+        let fixed = |r: &Read, ms_of: f64| format!(" {} | {} |", share(ms_of, r), r.onto.as_ref().map_or("-".to_string(), |_| ms(ms_of)));
+        out.push_str(&row("idle, the card's own copies and memsets in flight", "fixed", &|r| fixed(r, r.idle_card_copies_ms)));
+        out.push_str(&row("idle, nothing in flight", "fixed", &|r| fixed(r, r.idle_ms)));
         // GitHub #951: how its chunks ran, and the graphs' host time before their launches.
         if reads.iter().any(|(_, r)| r.graphs.is_some()) {
             out.push_str(&row("its prompt chunks, and the graphs' host time: capture + update + instantiation", "", &|r| {
                 format!(" {} | - |", r.graphs.map_or("-".to_string(), |g| g.say()))
             }));
         }
-        let work = |r: &Read| r.stages.iter().map(|s| s.ms).sum::<f64>() + r.idle_ms;
-        out.push_str(&row("the work: the stages and the idle time with nothing in flight", "", &|r| format!(" {} | {} |", ms(work(r)), projected(r.projected_work_ms()))));
+        let work = |r: &Read| r.stages.iter().map(|s| s.ms).sum::<f64>() + r.idle_card_copies_ms + r.idle_ms;
+        out.push_str(&row(
+            "the work: the stages, the card's own copies and the idle time with nothing in flight",
+            "",
+            &|r| format!(" {} | {} |", ms(work(r)), projected(r.projected_work_ms())),
+        ));
         let gb = |bytes: Option<u64>| bytes.map_or("bytes not counted".to_string(), |b| format!("{:.1} GB", b as f64 / 1e9));
         out.push_str(&row("the expert copies host to device, beside the work", "copies", &|r| {
             format!(" {}, {} ms in flight, {} copies | {} |", gb(r.expert_bytes), ms(r.copies_ms), grouped(r.copies), projected(r.projected_copies_ms()))

@@ -836,7 +836,11 @@ records a baseline.
   split evenly among the kernels at work in it, the copies left out) and its
   share, from the read's first kernel to the end of its last that is no copy;
   the card idle while only the expert copies are in flight (the copy kernels
-  and host-to-device copies), apart from idle with nothing in flight; the
+  and host-to-device copies), apart from idle with the card's own copies and
+  memsets alone in flight (copies to the host, such as a prompt's state imaged
+  at its publish page, copies within its memory, memsets; GitHub #951: before,
+  idle with nothing in flight counted them), apart from idle with nothing in
+  flight; the
   copies' bytes, their time in flight and their count. Beside each, the read
   projected onto the RTX 5060 Ti 16 GB (36 SMs at about 2,800 MHz, 448 GB/s,
   PCIe 4.0 x8 at 15.75 GB/s), each group by its class: a compute kernel by
@@ -844,7 +848,7 @@ records a baseline.
   block's threads, registers and shared memory) at each card's clock, a
   memory one by the two memories' bandwidth (the router's FP32 logits and
   its selection are memory, its logits on the tensor cores compute, at the
-  measured card's tile), a fixed one and the idle time
+  measured card's tile), a fixed one, the card's own copies and the idle time
   with nothing in flight as they are; the copies at the card's link, beside
   the work, so the read is the larger of the two. The projection is from the
   RTX 5090 alone: on another card the column is empty. A read the server
