@@ -1,0 +1,143 @@
+# An experiment, on its own branch and never merged as it is: does ignis build
+# for the DGX Spark (GB10: an aarch64 CPU, compute capability 12.1)?
+#
+# One job on an arm64 runner compiles the kernel leaf for `121a`, links the
+# CUDA binaries for aarch64-unknown-linux-gnu, checks them as the release
+# does, and keeps them as a run artifact for whoever has a Spark to try. The
+# runner has no GPU: nothing here launches a kernel, so a green run says the
+# build works and nothing about the card. It publishes nothing.
+
+name: dgx-spark
+
+on:
+  push:
+    branches: ["exp/dgx-spark"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dgx-spark-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The toolkit and the Rust release the Containerfile builds with. The
+  # Spark's driver (R580) is CUDA 13.0's, which runs a 13.1 runtime
+  # (crates/artifact/src/device.rs, driver_check).
+  CUDA_IMAGE: docker.io/nvidia/cuda:13.1.1-devel-ubuntu24.04
+  RUST_VERSION: "1.98.0"
+  TARGET: aarch64-unknown-linux-gnu
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          for d in /usr/share/dotnet /usr/share/swift /usr/local/lib/android \
+                   /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+                   /opt/hostedtoolcache/CodeQL; do
+            sudo rm -rf "$d" &
+          done
+          wait
+          df -h /
+          nproc
+          free -g
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the Playground
+        run: npm --prefix web ci && npm --prefix web run build
+
+      # One container for every step below, so each is timed and read on its
+      # own. The toolkit comes from NVIDIA's arm64 image, as the release's
+      # comes from the amd64 one.
+      - name: Start the toolchain container
+        run: |
+          docker run -d --name spark -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -e CUDA_HOME=/usr/local/cuda \
+            -e IGNIS_CUDA_ARCHITECTURES=121a \
+            -e IGNIS_KERNEL_BUILD_JOBS=3 \
+            -e CARGO_BUILD_TARGET="$TARGET" \
+            "$CUDA_IMAGE" sleep infinity
+          docker exec spark bash -euo pipefail -c "
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build pkg-config curl ca-certificates git perl
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain $RUST_VERSION --profile minimal
+            git config --global --add safe.directory /src
+            uname -m; gcc --version | head -1; cmake --version | head -1
+            /usr/local/cuda/bin/nvcc --version | tail -2
+            /root/.cargo/bin/rustc -vV"
+          df -h /
+
+      - name: Compile the kernel leaf for 121a
+        run: docker exec spark bash kernel/build.sh --archives-only
+
+      - name: Build the CUDA binaries
+        run: |
+          docker exec spark bash -euo pipefail -c '
+            export PATH=/root/.cargo/bin:$PATH
+            cargo build --release --locked --workspace --features cuda'
+          df -h /
+
+      # The release's own check: a real CUDA build, with machine code for 12.1.
+      - name: Check the binaries
+        run: |
+          docker exec spark bash -euo pipefail -c '
+            out=target/$CARGO_BUILD_TARGET/release
+            bash mk/cuda-build-check.sh --require 121a $out/ignis-server $out/ignis-bench $out/ignis-artifact-inspect
+            file $out/ignis-server 2>/dev/null || true
+            LD_LIBRARY_PATH=/usr/local/cuda/lib64 ldd $out/ignis-server
+            LD_LIBRARY_PATH=/usr/local/cuda/lib64 $out/ignis-server --version'
+
+      - name: Package
+        run: |
+          docker exec -e NAME="ignis-dgx-spark-${GITHUB_SHA::7}-$TARGET" spark bash -euo pipefail -c '
+            out=target/$CARGO_BUILD_TARGET/release
+            mkdir "$NAME"
+            for b in ignis-server ignis-bench ignis-artifact-inspect; do
+              strip -o "$NAME/$b" "$out/$b"
+            done
+            cp -L /usr/local/cuda/lib64/libcudart.so.13 "$NAME/"
+            cp LICENSE NOTICE "$NAME/"
+            cp kernel/NOTICE "$NAME/NOTICE-kernel"
+            cat > "$NAME/README.txt" <<EOF
+          ignis for the DGX Spark: an experimental build, never run on one.
+
+          Name a budget, always: the Spark has one memory for the CPU and the
+          GPU, and without --vram-budget-bytes the server plans on nearly all
+          of it and can leave the system none.
+
+            export LD_LIBRARY_PATH=\$PWD
+            ./ignis-server --profile rtx-24gb --vram-budget-bytes 24G --model-id qwen3.8-27b-16g
+
+          --profile auto is refused: the memory is no card class it knows.
+          Speech to text is not available on this CPU.
+          EOF
+            tar -czf "$NAME.tar.gz" "$NAME"
+            sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
+            ls -l "$NAME"'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ignis-dgx-spark
+          path: ignis-dgx-spark-*.tar.gz*
+          if-no-files-found: error
+
+      # Last, so a red test does not cost the binaries: the artifact crate's
+      # CPU suite on arm64, the NVML fallback's /proc/meminfo reading in it.
+      - name: Test the artifact crate on arm64
+        run: |
+          docker exec spark bash -euo pipefail -c '
+            export PATH=/root/.cargo/bin:$PATH
+            cargo test --locked -p ignis-artifact'
