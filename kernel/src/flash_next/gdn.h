@@ -72,8 +72,13 @@ const char *check_geometry(const Geometry &g);
 // y = the layer core of x for the batch, advancing the lanes' states at batch.slots. x, y: BF16
 // [rows][hidden]. 0, or -1 with fn_set_error.
 // `ordinal` is the layer's GDN ordinal: where a verify call's records go (Batch::verify).
+// GitHub #960: `x_codes`, x's FP8 activations as its producer wrote them (Fp8Activations), or null:
+// the qkv and z projections read them where they take FP8 activations (fn_linear's `codes`); and on
+// such a call (Batch::fp8_activations) whose out projection takes FP8 activations, the gated norm
+// writes their codes (gated_norm below) in place of its BF16 rows (Batch::producer_codes).
 int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
-            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal = 0);
+            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal = 0,
+            const Fp8Activations *x_codes = nullptr);
 
 // GitHub #819: run's own launches for every call it takes, never the decode chain or its verify form
 // (gdn_decode.h), which run takes wherever their shapes admit the call: the route those shapes
@@ -81,5 +86,13 @@ int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Ba
 // for bit. Nothing in the program calls it.
 int32_t run_route(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x, void *y,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal = 0);
+
+// GitHub #960 (spec #954): the layer's sigmoid-gated norm of `rows` rows for a model of `value_heads`
+// heads (o, z: BF16 [rows][value width]; weight BF16 [128]): without `codes`, its BF16 values into
+// `out` (one warp a head, the route before #960); with them, a row a CTA, the out projection's FP8
+// activations of those values (ignis_image_quantize_tokens' bytes of them), and the values into `out`
+// too where it is not null. 0, or -1 with fn_set_error.
+int32_t gated_norm(int32_t value_heads, const void *o, const void *z, const void *weight, float eps, int32_t rows,
+                   void *out, const Fp8Activations *codes, cudaStream_t stream);
 
 }  // namespace ignis::flash_next::gdn

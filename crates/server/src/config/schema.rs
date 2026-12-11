@@ -1800,7 +1800,7 @@ mod tests {
 
     /// GitHub #946 (decision D of spec #954): the wait bound the adaptive
     /// solo width holds a span to is Qwen4-35B-A3B's own, in milliseconds,
-    /// 1 s by default, reloaded as the width it bounds is.
+    /// 2 s by default, reloaded as the width it bounds is.
     #[test]
     fn the_solo_read_s_wait_bound_is_qwen4s_milliseconds() {
         let chunk = field("model", "prefill_chunk").unwrap();
@@ -1811,7 +1811,7 @@ mod tests {
         assert_eq!(wait.homes(), [ModelFamily::Qwen4_35bA3b]);
         assert_eq!(wait.flag(), "--model-prefill-solo-wait-ms");
         assert_eq!(wait.env(), "IGNIS_MODEL_PREFILL_SOLO_WAIT_MS");
-        assert_eq!(super::super::DEFAULT_SOLO_WAIT_MS, 1000);
+        assert_eq!(super::super::DEFAULT_SOLO_WAIT_MS, 2000);
     }
 
     /// The `OneOf` lists are literal (a `const` cannot call `as_str`); each

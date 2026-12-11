@@ -833,7 +833,7 @@ int main() {
         // GitHub #959 round 3: IGNIS_MOE_W8A8_TILES, read at a load whose prompt runs the integer route: the
         // trellis load plans under each of its values and refuses one it does not know by name; the NVFP4
         // load, whose experts run their own entry, and a trellis load on f16 plan whatever it says.
-        for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead"}) {
+        for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead", "128-split", "128-hybrid"}) {
           set_environment("IGNIS_MOE_W8A8_TILES", tiles);
           const std::string trellis = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
           set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
@@ -853,6 +853,17 @@ int main() {
         check(nvfp4_tiles == "(planned)" && f16_tiles == "(planned)",
               "the NVFP4 load and the trellis load on f16 plan whatever IGNIS_MOE_W8A8_TILES says: got \"" + nvfp4_tiles + "\", \"" +
                   f16_tiles + "\"");
+        // Round 4: IGNIS_MOE_W8A8_DOWN_WAVE, a wave's tokens (a multiple of 64): the trellis load plans under one
+        // and refuses a value that is not, by name.
+        set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "128");
+        const std::string wave = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "100");
+        const std::string bad_wave = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
+        check(wave == "(planned)", "Qwen4-35B-A3B's trellis load plans under IGNIS_MOE_W8A8_DOWN_WAVE=128: got \"" + wave + "\"");
+        check(bad_wave.find("IGNIS_MOE_W8A8_DOWN_WAVE") != std::string::npos && bad_wave.find("100") != std::string::npos,
+              "an IGNIS_MOE_W8A8_DOWN_WAVE that is not a multiple of 64 refuses Qwen4-35B-A3B's trellis plan by name: got \"" +
+                  bad_wave + "\"");
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)

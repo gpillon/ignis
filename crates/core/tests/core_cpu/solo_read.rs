@@ -145,6 +145,13 @@ fn the_width_follows_the_measured_speed_the_context_and_the_bound() {
     assert!(SM_36.span(247_808, CHUNK) < WAIT);
     // A bound of 2 s: 8,192 (1,750 ms) one width past the widest timed, 12,288 not.
     assert_eq!(auto(Duration::from_secs(2), 200).span_width(CHUNK, SOLO, 6144, 200_000, &second), 8192);
+    // The default bound, 2 s (decision D as amended by the owner): the RTX 5090
+    // takes 16,384 (1,424 ms at the first chunk's time a token) from its first
+    // chunk, where 1 s holds it to 8,192; the 36-SM card still 4,096.
+    let two = auto(Duration::from_secs(2), 200);
+    let first = timed(RTX_5090, &[(0, CHUNK)]);
+    assert_eq!(two.span_width(CHUNK, SOLO, CHUNK, 200_000, &first), SOLO);
+    assert_eq!(two.span_width(CHUNK, SOLO, CHUNK, 200_000, &timed(SM_36, &[(0, CHUNK)])), 4096);
 }
 
 /// A `Compute` whose prefill calls take a card's [`Speed`] on a hand-driven

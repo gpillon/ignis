@@ -461,7 +461,7 @@ pub const NONE_PROFILE: &str = "none";
 /// default, and a 2,048-token chunk, since 4,096 wrote 2-7% slower alone and
 /// 12% slower four at once for a first token 7-8% sooner; a prompt read alone
 /// by the `auto` solo width, up to 16,384 tokens a span, each span within the
-/// default wait bound of 1 s (GitHub #946, `model.prefill_solo_wait_ms`),
+/// default wait bound of 2 s (GitHub #946, `model.prefill_solo_wait_ms`),
 /// since against 4,096 a 65,536-token prompt's first token came in 3.86 s
 /// against 5.51 s on the trellis file and 5.21 s against 12.64 s on the NVFP4
 /// one, for a short request that arrives during the read waiting about 0.94 s

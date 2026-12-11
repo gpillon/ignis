@@ -64,6 +64,11 @@ bool takes(int32_t streams, int32_t hidden, int32_t rank, int32_t rows);
 // cluster (a split of kSegments only, compute capability 9.0 and later; refused elsewhere).
 enum class PartialSum : int32_t { Auto, Global, Cluster };
 
+// The down product's tile (GitHub #958, round 3): Square, 64 rows x 64 outputs, its K split over 1 to
+// kSegments CTAs; Wide128 and Wide64, 128 or 64 rows x 128 outputs, a K sub-segment a CTA, the tile's
+// CTAs one cluster (compute capability 9.0 and later).
+enum class DownForm : int32_t { Auto, Square, Wide128, Wide64 };
+
 // mix_down and the activation: act[t][n] = silu(bf16(bf16(y[t][n]) / streams)), hc_down_activation's
 // expressions, for `rows` rows; or, with `raw` (the tests), y[t][n] rounded to BF16 into `act`.
 struct Down {
@@ -80,7 +85,19 @@ struct Down {
   bool raw = false;
   int32_t split = 0;                 // CTAs a tile's K is split over (1, 2, 4, 8); 0 by the device
   PartialSum partial_sum = PartialSum::Auto;  // tests and the timing tool; Auto by the device
+  // GitHub #958, round 3: the tile (tests and the timing tool; Auto: set_down_form's, else by the device,
+  // launch_plan.h's hc8_down_plan). A wide one runs a split of kSegments on clusters, its partials through
+  // `partials`, refused where the device runs none (below compute capability 9.0), with `split` or
+  // `partial_sum` asking otherwise, without `partials`, or with set_reference. The same bytes in every form.
+  DownForm form = DownForm::Auto;
+  bool dependent = false;            // a wide tile launched as the programmatic dependent of the norm launch
+                                     // just before it on `stream` (pdl_launch.cuh): hc.cu's call; the
+                                     // square tile launches on its own (#958: slower so)
 };
+
+// GitHub #958, round 3: for the benches, every later down call that asks Auto takes `form` (Auto: the
+// device's plan again).
+void set_down_form(DownForm form);
 
 // The scratch a down call of `rows` rows takes for its partials: the most a split can write.
 std::size_t partial_bytes(int32_t rows, int32_t rank);
@@ -122,7 +139,28 @@ struct Up {
                                        // just before it on `stream` (pdl_launch.cuh): hc.cu's call
   bool whole_runs = false;             // the runs in whole tiles (two halves), as #943 split them:
                                        // hc.cu's route before GitHub #958 (fn_hc_set_row_norm off)
+  // GitHub #960 (spec #954): with `x_codes`, x's FP8 activations beside x: per row, the E4M3 codes and
+  // fp32 scale ignis_image_quantize_tokens writes of x's BF16 row, byte for byte, which the products
+  // that read x take in place of quantizing it (flash_next_internal.h's Fp8Activations). A row's amax
+  // spans its tile's CTAs: each CTA writes its rows' amax to a slot of its own and waits for the tile's
+  // other CTAs (every CTA of the launch on the device at once: codes_fit), then takes the rows' amax
+  // over the tile's slots and quantizes its own run's columns of x, read back from the L2. The FP8
+  // format alone, not with set_reference or `raw`; one launch at a time on a device (its state is the
+  // device's).
+  uint8_t *x_codes = nullptr;          // [rows][hidden], 16-byte aligned
+  float *x_scales = nullptr;           // [rows]
+  float *x_partials = nullptr;         // the CTAs' row amax: codes_partial_bytes, x_partial_bytes of room
+  std::size_t x_partial_bytes = 0;
 };
+
+// GitHub #960: whether an FP8 up call of `rows` rows at `groups` CTAs a row tile (0: up_groups') can write
+// x's codes: the format's image here, every CTA of the launch on the device at once
+// (launch_plan.h's hc8_up_codes_fit).
+bool codes_fit(int32_t rows, int32_t hidden, int32_t groups = 0);
+
+// GitHub #960: the bytes of the CTAs' row amax (Up::x_partials) an FP8 up call of `rows` rows at `groups`
+// CTAs a row tile (0: up_groups') writes x's codes with: 64 floats a CTA.
+std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups = 0);
 
 // The CTAs an up call of `rows` rows splits each 64-row tile's weight tiles over on a device of `sms`
 // SMs: as many as fill the device's resident slots (two CTAs an SM), at most hidden / 32.

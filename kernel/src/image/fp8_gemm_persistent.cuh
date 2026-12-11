@@ -18,7 +18,8 @@
 //               give theirs back (setmaxnreg: 56), the multiplying warps take them (224), as the 12 warps'
 //               launch (168 each) and the SM's 65,536 registers allow.
 //   ring        `stages` stages (the plan's: as many as the SM's shared memory holds), each with a full
-//               barrier (the loaders' 128 threads' cp.async.mbarrier.arrive) and an empty one (each
+//               barrier (the loaders' 128 threads' cp.async.mbarrier.arrive; the six-bit form's, each
+//               thread's arrive after its stores too) and an empty one (each
 //               multiplying warp's arrive after its last ldmatrix of the stage). No CTA-wide barrier: a
 //               warp waits for its stage's bytes alone, and loads the next stage's first fragments while
 //               its last k32 step's MMAs run. A CTA's stages are one sequence across its tiles: the ring's
@@ -37,15 +38,32 @@
 //               place in its m16n8k32 fragment (tokens at multiples of 16, outputs of 8), and the sized
 //               epilogue's operations: the default tile's bits.
 //
-// PROBE (the prompt FP8 test's measurement, never the leaf's): 1 loads nothing (the stages hold what they
-// held), 2 loads and stores nothing: the multiplying warps' own time, the form's ceiling.
+//   TMA         (GitHub #957, round 3) by default the loads are TMA boxes (cp.async.bulk.tensor, the 64-byte
+//               swizzle in hardware: the same bytes in the same places), one elected thread of one loader warp
+//               issuing a stage's A box and B's 32-output slabs, a tile's scales with its first stage; the
+//               measurement switch IGNIS_FP8_W8A8_TMA=0 keeps the loader warpgroup's cp.async copies.
+//   six-bit     (F6, GitHub #957, round 3) B a weight in ignis_f6_linear.h's six-bit form: the loaders read
+//               each stage's records into registers, decode them as ignis_f6_to_fp8 does (F6 1: f6_rows.cuh's
+//               to_e4m3, its very code; 2: to_e4m3_f16, the same codes in fewer instructions) and store
+//               them where the 8-bit codes' copies would have put them, so the products read the same
+//               operands with no staged copy of the matrix.
+//
+// PROBE (the prompt FP8 test's measurement, never the leaf's): 1 fills the ring once with the call's first
+// stages (real codes) and then loads nothing, 2 does so and stores nothing: the multiplying warps' own time
+// on real operands, the form's ceiling; 3 is the product with ~60 more loader instructions a stage (a live
+// integer chain after each stage's arrive), round 2's loader issue back: what the loaders' issue costs.
 #ifndef IGNIS_IMAGE_FP8_GEMM_PERSISTENT_CUH
 #define IGNIS_IMAGE_FP8_GEMM_PERSISTENT_CUH
 
 #include "fp8_gemm_kernel.cuh"
 
+#include "../f6_rows.cuh"
 #include "../launch_plan.h"
+#include "../process_environment.h"
 
+#include <cuda.h>
+
+#include <stdexcept>
 #include <type_traits>
 
 namespace ignis_image {
@@ -56,9 +74,13 @@ using GemmPersistentConfig = TileConfig<128, 256, 64, 4, 2, 4, 1>;
 constexpr int kLoaderThreads = 128;
 constexpr int kPersistentThreads = GemmPersistentConfig::THREADS + kLoaderThreads;
 constexpr int kLoaderRegisters = 56, kMultiplierRegisters = 224;  // setmaxnreg's, multiples of 8
-static_assert(kLoaderThreads * kLoaderRegisters + GemmPersistentConfig::THREADS * kMultiplierRegisters <= 65536 &&
+// The launch gives every thread 168 registers (65,536 / 384, in steps of 8): setmaxnreg moves registers
+// within that pool, and a sub-partition holds one loader and two multiplying warps in its quarter.
+constexpr int kLaunchRegisters = 65536 / kPersistentThreads / 8 * 8;
+static_assert(kLoaderThreads * kLoaderRegisters + GemmPersistentConfig::THREADS * kMultiplierRegisters <=
+                      kPersistentThreads * kLaunchRegisters &&
                   32 * (kLoaderRegisters + 2 * kMultiplierRegisters) <= 16384,
-              "the SM's registers and each sub-partition's quarter: one loader and two multiplying warps");
+              "the launch's registers and each sub-partition's quarter: one loader and two multiplying warps");
 constexpr int kGroupOutputs = 16;                                       // a B ldmatrix.x4's outputs
 constexpr int kTileGroups = GemmPersistentConfig::BN / kGroupOutputs;  // 16
 constexpr int kWarpGroups = kTileGroups / 4;                            // 4 a warp
@@ -73,6 +95,14 @@ static_assert(GemmPersistentConfig::BM == ignis::launch_plan::kFp8PersistentToke
 static_assert(GemmPersistentConfig::WM * GemmPersistentConfig::WN == 8 && GemmPersistentConfig::MI == 4 &&
                   GemmPersistentConfig::NI == 2 * kWarpGroups && GemmPersistentConfig::BK == 64,
               "8 multiplying warps of 64 tokens x four 16-output groups, 64-byte stages");
+
+// GitHub #957, round 3: the tensor maps of the TMA loader (TMA): A's and B's codes in 64-byte boxes of 128
+// and 32 rows, swizzled by 64 bytes (the default tile's swz: chunk c of row r at c ^ ((r >> 1) & 3) in a
+// 512-byte-aligned stage), and A's fp32 and B's BF16 scales in boxes of 128 and 256.
+struct alignas(64) PersistentMaps {
+  CUtensorMap a, b, a_scale, b_scale;
+};
+constexpr int kTmaBRows = 32;  // a B box: one 32-output slab
 
 struct GemmPersistentArgs {
   GemmArgs g;      // one segment
@@ -105,6 +135,46 @@ __device__ __forceinline__ void mbar_wait(uint64_t *bar, uint32_t parity) {
 // The barrier's next phase completes once this thread's cp.async copies before it have landed.
 __device__ __forceinline__ void mbar_arrive_copies(uint64_t *bar) {
   asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(smem_u32(bar)) : "memory");
+}
+// 16-byte cp.asyncs to a shared address: whole, and zero-filled past `bytes` (16 or 0).
+__device__ __forceinline__ void cp_async16_at(uint32_t dst, const void *src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src));
+}
+__device__ __forceinline__ void cp_async16_zfill_at(uint32_t dst, const void *src, uint32_t bytes) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(bytes));
+}
+// A 16-byte cp.async issued where `pass` < `passes`, the test made in the copy's own predicate where it
+// stands (not held across a loop in registers).
+__device__ __forceinline__ void cp_async16_below(uint32_t dst, const void *src, int pass, int passes) {
+  asm volatile("{\n .reg .pred p;\n setp.gt.s32 p, %2, %3;\n @p cp.async.cg.shared.global [%0], [%1], 16;\n}\n" ::"r"(dst),
+               "l"(src), "r"(passes), "r"(pass));
+}
+__device__ __forceinline__ void st_shared_v4(uint32_t dst, uint4 v) {
+  asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};\n" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+// One lane of the (converged) warp.
+__device__ __forceinline__ bool elect_one() {
+  uint32_t elected = 0;
+  asm volatile("{\n .reg .pred p;\n .reg .b32 r;\n elect.sync r|p, 0xffffffff;\n selp.u32 %0, 1, 0, p;\n}\n"
+               : "=r"(elected));
+  return elected != 0;
+}
+// TMA: the barrier's next phase also waits for `bytes` bytes of bulk copies (this thread's arrive).
+__device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t *bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
+}
+// TMA: the box of `map` at {x, y} (x the inner coordinate, in elements) into shared memory at `dst`, its
+// bytes counted on `bar`; and the one-dimensional box at {x}.
+__device__ __forceinline__ void tma_load_2d(uint32_t dst, const CUtensorMap *map, int x, int y, uint64_t *bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];\n" ::"r"(dst),
+      "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(smem_u32(bar))
+      : "memory");
+}
+__device__ __forceinline__ void tma_load_1d(uint32_t dst, const CUtensorMap *map, int x, uint64_t *bar) {
+  asm volatile("cp.async.bulk.tensor.1d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2}], [%3];\n" ::"r"(dst),
+               "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(smem_u32(bar))
+               : "memory");
 }
 // A 4-byte cp.async, zero-filled where `valid` is false.
 __device__ __forceinline__ void cp_async4_zfill(void *smem, const void *gmem, bool valid) {
@@ -166,10 +236,16 @@ struct PersistentWalk {
   }
 };
 
-template <int MODE, int PROBE = 0>
-__global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persistent(GemmPersistentArgs p) {
+template <int MODE, int PROBE = 0, int F6 = 0, bool TMA = false>
+__global__ void __launch_bounds__(kPersistentThreads, 1)
+    gemm_w8a8_kernel_persistent(GemmPersistentArgs p, const __grid_constant__ PersistentMaps maps) {
   using C = GemmPersistentConfig;
+  static_assert(!TMA || (PROBE == 0 && F6 == 0), "the TMA loader loads the 8-bit product");
   static_assert(MODE == kYBf16 || MODE == kYF32, "a plain product, BF16 or fp32");
+  static_assert(F6 == 0 || PROBE == 0, "the ceilings measure the 8-bit codes' route");
+  static_assert(PROBE >= 0 && PROBE <= 3, "the product, its two ceilings, or its loaders' extra instructions");
+  constexpr bool kLoads = PROBE == 0 || PROBE == 3;  // every stage loaded (PROBE 3: and the dummy chain)
+  static_assert(F6 >= 0 && F6 <= 2, "8-bit codes, or six-bit ones decoded through fp32 or FP16");
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   // The arguments as values (a reference to the parameter would copy it to the stack).
@@ -193,86 +269,266 @@ __global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persis
 
   if (tid == 0) {
     for (int s = 0; s < stages; ++s) {
-      mbar_init(&full[s], kLoaderThreads);
+      // F6: each loader thread's copies' arrive and its own after its stores; TMA: the issuing thread's.
+      mbar_init(&full[s], TMA ? 1 : F6 != 0 ? 2 * kLoaderThreads : kLoaderThreads);
       mbar_init(&empty[s], C::WM * C::WN);
     }
     mbar_init(&scales_free[0], C::WM * C::WN);
     mbar_init(&scales_free[1], C::WM * C::WN);
+    if constexpr (TMA) {
+      // The barriers' initialisation seen by the bulk copies; the swizzle read from address bits 7-8.
+      asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+      if ((smem_u32(smem_raw) & 511u) != 0) __trap();
+    }
   }
   __syncthreads();
   ignis::pdl::launch_dependents();
   ignis::pdl::wait();
-  const int k_tiles = cols_i / C::BK;
-  PersistentWalk walk(p.balanced, p.work, p.slabs, rows, p.g.m_tiles, p.g.n_tiles);
-  PersistentTile tile;
+  const int k_tiles = static_cast<int>(static_cast<uint32_t>(cols_i) / C::BK);
 
   if (warp >= C::WM * C::WN) {
-    // The loaders: thread l of 128 takes 16-byte chunk (l & 3) of rows (l >> 2) + 32 i, A's 4 and B's up to 8.
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(kLoaderRegisters));
+    PersistentWalk walk(p.balanced, p.work, p.slabs, rows, p.g.m_tiles, p.g.n_tiles);
+    PersistentTile tile;
     const int ltid = tid - C::THREADS;
-    const int part = ltid & 3, row0 = ltid >> 2;
-    int slot = 0;
-    uint32_t phase = 0;
-    const std::size_t cols = static_cast<std::size_t>(cols_i);
-    for (int local = 0; walk.next(tile); ++local) {
-      const uint8_t *a_src = a + static_cast<std::size_t>(tile.m0 + row0) * cols + part * 16;
-      const uint8_t *b_src = weight + static_cast<std::size_t>(tile.n0 + row0) * cols + part * 16;
-      constexpr int kRowStep = kLoaderThreads / 4;  // 32 rows a pass
-      uint32_t a_valid = 0;
-#pragma unroll
-      for (int i = 0; i < C::BM / kRowStep; ++i) a_valid |= (tile.m0 + row0 + kRowStep * i < tokens ? 1u : 0u) << i;
-      const int b_rows = tile.groups * kGroupOutputs;  // B's rows to load (the tile's outputs)
-      for (int kt = 0; kt < k_tiles; ++kt) {
-        mbar_wait(&empty[slot], phase ^ 1);
-        if (kt == 0) {
-          // The tile's scales, beside its first stage, once the tile two before has stored.
+    if constexpr (TMA) {
+      // GitHub #957, round 3: one warp walks the stages and one thread of it, elected, issues each stage's
+      // boxes (A's, and B's one a 32-output slab of the tile's) and, with a tile's first stage, its scales'
+      // boxes; rows past the tensors arrive as zeros. The warp runs as one, so the maps' addresses stay
+      // uniform.
+      if (ltid >= 32) return;
+      int slot = 0;
+      uint32_t phase = 0;
+      for (int local = 0; walk.next(tile); ++local) {
+        const int slabs = (tile.groups * kGroupOutputs + kTmaBRows - 1) / kTmaBRows;
+        const uint32_t stage_bytes = static_cast<uint32_t>(C::BM * C::BK + slabs * kTmaBRows * C::BK);
+        for (int kt = 0; kt < k_tiles; ++kt) {
+          mbar_wait(&empty[slot], phase ^ 1);
           const int b = local & 1;
-          mbar_wait(&scales_free[b], ((local >> 1) & 1) ^ 1);
-          if constexpr (PROBE == 0) {
-            static_assert(C::BM == kLoaderThreads && C::BN / 8 <= kLoaderThreads, "a scale chunk a loader thread");
-            const bool a_ok = tile.m0 + ltid < tokens;
-            cp_async4_zfill(tile_a_scale(b) + ltid, a_scale + (a_ok ? tile.m0 + ltid : 0), a_ok);
-            if (ltid < C::BN / 8) {
-              const bool ok = 8 * ltid < b_rows;
-              cp_async16_zfill(tile_b_scale(b) + 8 * ltid, weight_scale + (ok ? tile.n0 + 8 * ltid : 0), ok);
+          if (kt == 0) mbar_wait(&scales_free[b], ((local >> 1) & 1) ^ 1);
+          if (elect_one()) {
+            const uint32_t sa = smem_u32(stage_a(slot)), sb = smem_u32(stage_b(slot));
+            if (kt == 0) {
+              mbar_arrive_expect_tx(&full[slot], stage_bytes + static_cast<uint32_t>(kScaleBytes));
+              tma_load_1d(smem_u32(tile_a_scale(b)), &maps.a_scale, tile.m0, &full[slot]);
+              tma_load_1d(smem_u32(tile_b_scale(b)), &maps.b_scale, tile.n0, &full[slot]);
+            } else {
+              mbar_arrive_expect_tx(&full[slot], stage_bytes);
+            }
+            const int k0 = kt * C::BK;
+            tma_load_2d(sa, &maps.a, k0, tile.m0, &full[slot]);
+            for (int s = 0; s < slabs; ++s) {
+              tma_load_2d(sb + static_cast<uint32_t>(s * kTmaBRows * C::BK), &maps.b, k0, tile.n0 + s * kTmaBRows,
+                          &full[slot]);
             }
           }
-        }
-        if constexpr (PROBE == 0) {
-          const std::size_t k0 = static_cast<std::size_t>(kt) * C::BK;
-          uint8_t *sa = stage_a(slot);
-          uint8_t *sb = stage_b(slot);
-#pragma unroll
-          for (int i = 0; i < C::BM / kRowStep; ++i) {
-            const bool ok = ((a_valid >> i) & 1u) != 0;
-            cp_async16_zfill(sa + swz<C::BK>(row0 + kRowStep * i, part), ok ? a_src + kRowStep * i * cols + k0 : a, ok);
+          __syncwarp();
+          if (++slot == stages) {
+            slot = 0;
+            phase ^= 1;
           }
-#pragma unroll
-          for (int i = 0; i < C::BN / kRowStep; ++i) {
-            if (row0 + kRowStep * i < b_rows) {
-              cp_async16_zfill(sb + swz<C::BK>(row0 + kRowStep * i, part), b_src + kRowStep * i * cols + k0, true);
-            }
-          }
-        }
-        // The stage's full barrier completes once this thread's copies land (a measurement that loads
-        // nothing arrives at once).
-        if constexpr (PROBE == 0) {
-          mbar_arrive_copies(&full[slot]);
-        } else {
-          mbar_arrive(&full[slot]);
-        }
-        if (++slot == stages) {
-          slot = 0;
-          phase ^= 1;
         }
       }
+      return;
+    }
+    // A's codes (and B's 8-bit ones): thread l copies 16-byte chunk (l & 3) of rows (l >> 2) + 32 i. The
+    // swizzle's term repeats every 8 rows, so a thread's copies land at one shared address and passes of
+    // 2,048 bytes in every stage (GitHub #957, round 3: a base and immediates, the reviewer's count of
+    // 108 instructions a warp a stage for 12 copies down to the copies and a pointer's steps).
+    const int part = ltid & 3, row0 = ltid >> 2;
+    constexpr int kRowStep = kLoaderThreads / 4;               // 32 rows a pass
+    constexpr uint32_t kPassBytes = kRowStep * C::BK;          // their 2,048 shared bytes
+    const uint32_t ring = smem_u32(smem_raw);
+    const uint32_t a_dst = ring + static_cast<uint32_t>(swz<C::BK>(row0, part));
+    const std::size_t cols = static_cast<std::size_t>(cols_i);
+    const std::size_t pass_src = kRowStep * cols;
+    const uint32_t pass32 = static_cast<uint32_t>(pass_src);  // the launch holds it below 2^32
+    // F6 (GitHub #957, round 3): B's six-bit records (ignis_f6_linear.h's form), decoded here. Thread l
+    // takes chunks 2h and 2h + 1 (h = l & 1) of a stage's four of rows (l >> 1) + 64 i: its nibbles' 16
+    // bytes, crumbs' 8 and shift byte, then f6_rows::to_e4m3 of each chunk (ignis_f6_to_fp8's bytes) into
+    // the stage's swizzled row, where the 8-bit codes' copies would have put them.
+    const int h = ltid & 1, f6_row0 = ltid >> 1;
+    constexpr int kF6RowStep = kLoaderThreads / 2;             // 64 rows a pass
+    constexpr uint32_t kF6PassBytes = kF6RowStep * C::BK;      // their 4,096 shared bytes
+    const std::size_t record = ignis::f6_rows::row_bytes(cols_i);
+    const uint32_t record32 = static_cast<uint32_t>(record);
+    // From the nibbles at 32 kt + 16 h: the crumbs at cols / 2 + 16 kt + 8 h, the shifts at 3 cols / 4 + 2 kt + h.
+    const int crumb_at = cols_i / 2, shift_at = cols_i / 4 * 3;
+    const uint32_t f6_dst = ring + C::BM * C::BK + static_cast<uint32_t>(swz<C::BK>(f6_row0, 2 * h));
+    const int f6_next = swz<C::BK>(f6_row0, 2 * h + 1) - swz<C::BK>(f6_row0, 2 * h);  // chunk 2h + 1's place
+    int slot = 0, filled = 0;
+    uint32_t phase = 0;
+    uint32_t chain = static_cast<uint32_t>(tid);  // PROBE 3's, through the tiles by value
+    for (int local = 0; walk.next(tile); ++local) {
+      const uint8_t *const a_first = a + static_cast<std::size_t>(tile.m0 + row0) * cols + part * 16;
+      const uint8_t *const b_first = weight + static_cast<std::size_t>(tile.n0 + row0) * cols + part * 16;
+      const uint8_t *const f6_first = weight + static_cast<std::size_t>(tile.n0) * record + 16 * h;
+      const int b_rows = tile.groups * kGroupOutputs;  // B's rows to load (the tile's outputs)
+      const int first_slot = slot, first_filled = filled;
+      const uint32_t first_phase = phase;
+      // The tile's stages, compiled for a whole tile (every row of A a token's, all 256 of B's) with no
+      // predicate, and for a tile at an edge. Its state as values: the body writes nothing it captures
+      // (a written capture would live in local memory).
+      const bool a_whole = tile.m0 + C::BM <= tokens;
+      // This thread's B passes inside the tile's outputs (8 on a whole tile): the same in a warp, whose rows
+      // are 8 consecutive ones, since a tile's outputs are a multiple of 16.
+      const int b_passes = min(C::BN / kRowStep, max(0, (b_rows - row0 + kRowStep - 1) / kRowStep));
+      const auto tile_stages = [&](auto whole_constant, auto a_whole_constant) {
+        constexpr bool kWhole = decltype(whole_constant)::value;      // A's and B's every row
+        constexpr bool kAWhole = decltype(a_whole_constant)::value;  // A's every row (B's maybe not)
+        int slot = first_slot, filled = first_filled;
+        uint32_t phase = first_phase;
+        const uint8_t *ga = a_first, *gb = b_first;  // the stage's sources, stepped 64 bytes a stage
+        // F6: the tile's first row's nibbles (32 bytes a stage, this thread's 16 at 16 h), stepped a stage at
+        // a time; a row's crumbs (16 a stage, 8 at 8 h) and shift (2 a stage, 1 at h) at fixed distances.
+        const uint8_t *gf = f6_first;
+        uint32_t links = chain;
+        for (int kt = 0; kt < k_tiles; ++kt) {
+          // F6: the stage's records into registers first, under the wait for its slot.
+          uint4 nib[C::BN / kF6RowStep];
+          uint2 crumb[C::BN / kF6RowStep];
+          uint32_t shift[C::BN / kF6RowStep];
+          if constexpr (F6 != 0) {
+            // Every pass loads (a row past the tile's outputs the tile's last row again, never stored): no
+            // branch between the loads, no read past the matrix.
+            const int to_crumb = crumb_at - 16 * kt - 8 * h, to_shift = shift_at - 30 * kt - 15 * h;
+#pragma unroll
+            for (int i = 0; i < C::BN / kF6RowStep; ++i) {
+              const uint8_t *r = gf + static_cast<uint32_t>(min(f6_row0 + kF6RowStep * i, b_rows - 1)) * record32;
+              nib[i] = __ldg(reinterpret_cast<const uint4 *>(r));
+              crumb[i] = __ldg(reinterpret_cast<const uint2 *>(r + to_crumb));
+              shift[i] = __ldg(r + to_shift);
+            }
+          }
+          mbar_wait(&empty[slot], phase ^ 1);
+          if (kt == 0) {
+            // The tile's scales, beside its first stage, once the tile two before has stored.
+            const int b = local & 1;
+            mbar_wait(&scales_free[b], ((local >> 1) & 1) ^ 1);
+            if constexpr (kLoads) {
+              static_assert(C::BM == kLoaderThreads && C::BN / 8 <= kLoaderThreads, "a scale chunk a loader thread");
+              const bool a_ok = tile.m0 + ltid < tokens;
+              cp_async4_zfill(tile_a_scale(b) + ltid, a_scale + (a_ok ? tile.m0 + ltid : 0), a_ok);
+              if (ltid < C::BN / 8) {
+                const bool ok = 8 * ltid < b_rows;
+                cp_async16_zfill(tile_b_scale(b) + 8 * ltid, weight_scale + (ok ? tile.n0 + 8 * ltid : 0), ok);
+              }
+            }
+          }
+          // A measurement that loads nothing (PROBE) still fills the ring once with the call's codes: its
+          // MMAs multiply real operands.
+          const bool load = kLoads || filled < stages;
+          const uint32_t sa = a_dst + static_cast<uint32_t>(slot) * C::STAGE_BYTES;
+          if (load) {
+            const uint32_t sb = sa + C::BM * C::BK;
+            if constexpr (kWhole) {
+#pragma unroll
+              for (int i = 0; i < C::BM / kRowStep; ++i) cp_async16_at(sa + i * kPassBytes, ga + i * pass_src);
+              if constexpr (F6 == 0) {
+#pragma unroll
+                for (int i = 0; i < C::BN / kRowStep; ++i) cp_async16_at(sb + i * kPassBytes, gb + i * pass_src);
+              }
+            } else {
+              // An edge tile: A's rows past the tokens zero-filled (a rolled loop: its tests are not held
+              // across the stages, in registers the loaders have no room for), unless A is whole; B's rows
+              // past its outputs not loaded, each copy's test made in its own predicate at each stage (the
+              // round 2 form's predicates, held across the stages, spilled; a rolled loop cost the
+              // balanced walk's partial tiles 4-21% of their cycles: #957's round 3 capture).
+              if constexpr (kAWhole) {
+#pragma unroll
+                for (int i = 0; i < C::BM / kRowStep; ++i) cp_async16_at(sa + i * kPassBytes, ga + i * pass_src);
+              } else {
+#pragma unroll 1
+                for (int i = 0; i < C::BM / kRowStep; ++i) {
+                  const bool ok = tile.m0 + row0 + kRowStep * i < tokens;
+                  cp_async16_zfill_at(sa + i * kPassBytes, ok ? ga + i * pass_src : a, ok ? 16u : 0u);
+                }
+              }
+              if constexpr (F6 == 0) {
+#pragma unroll
+                for (int i = 0; i < C::BN / kRowStep; ++i) {
+                  cp_async16_below(sb + i * kPassBytes, gb + static_cast<uint32_t>(i) * pass32, i, b_passes);
+                }
+              }
+            }
+          }
+          if constexpr (F6 != 0) {
+            // The full barrier counts two arrives a thread: its copies' (A's, the scales), once they land,
+            // and its own below, which releases its stores.
+            mbar_arrive_copies(&full[slot]);
+            const uint32_t sb = f6_dst + static_cast<uint32_t>(slot) * C::STAGE_BYTES;
+            const int j = 4 * kt + 2 * h;
+#pragma unroll
+            for (int i = 0; i < C::BN / kF6RowStep; ++i) {
+              if (kWhole || f6_row0 + kF6RowStep * i < b_rows) {
+                namespace f6 = ignis::f6_rows;
+                const uint32_t at = sb + i * kF6PassBytes;
+                const f6::Chunk first{make_uint2(nib[i].x, nib[i].y), crumb[i].x, shift[i]};
+                const f6::Chunk second{make_uint2(nib[i].z, nib[i].w), crumb[i].y, shift[i]};
+                if constexpr (F6 == 1) {
+                  st_shared_v4(at, f6::to_e4m3(first, j));
+                  st_shared_v4(at + f6_next, f6::to_e4m3(second, j + 1));
+                } else {
+                  st_shared_v4(at, f6::to_e4m3_f16(first, j));
+                  st_shared_v4(at + f6_next, f6::to_e4m3_f16(second, j + 1));
+                }
+              }
+            }
+            mbar_arrive(&full[slot]);
+          } else if (load) {
+            // The stage's full barrier completes once this thread's copies land.
+            mbar_arrive_copies(&full[slot]);
+          } else {
+            mbar_arrive(&full[slot]);
+          }
+          if constexpr (PROBE == 3) {
+            // Two independent integer chains of 10 steps, 3 instructions a step.
+            uint32_t c0 = links, c1 = links ^ 0x9E3779B9u;
+#pragma unroll
+            for (int d = 0; d < 10; ++d) {
+              c0 = c0 * 1664525u + 1013904223u;
+              c0 ^= c0 >> 7;
+              c1 = c1 * 22695477u + 1u;
+              c1 ^= c1 >> 9;
+            }
+            links = c0 ^ c1;
+          }
+          ga += C::BK;
+          gb += C::BK;
+          gf += 32;
+          ++filled;
+          if (++slot == stages) {
+            slot = 0;
+            phase ^= 1;
+          }
+        }
+        return links;
+      };
+      // (The six-bit loaders keep one body: their whole tile's unpredicated loads, all four rows' records
+      // live together, would not fit their 56 registers.)
+      if (F6 == 0 && a_whole && b_rows == C::BN) {
+        chain = tile_stages(std::true_type{}, std::true_type{});
+      } else if (F6 == 0 && a_whole) {
+        chain = tile_stages(std::false_type{}, std::true_type{});
+      } else {
+        chain = tile_stages(std::false_type{}, std::false_type{});
+      }
+      // The ring after the tile's k_tiles stages.
+      const int passed = first_slot + k_tiles;
+      slot = passed % stages;
+      phase = first_phase ^ (static_cast<uint32_t>(passed / stages) & 1u);
+      filled = first_filled + k_tiles;
     }
     cp_async_wait<0>();
+    // PROBE 3's chain is live: a store no value reaches.
+    if (PROBE == 3 && chain == 0x7FFFFFFFu && tokens < 0) static_cast<float *>(y)[0] = 0.0f;
     return;
   }
 
   // The multiplying warps: warp w, tokens 64 (w & 1) on of the tile, groups (w >> 1) + 4 j.
   asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(kMultiplierRegisters));
+  PersistentWalk walk(p.balanced, p.work, p.slabs, rows, p.g.m_tiles, p.g.n_tiles);
+  PersistentTile tile;
   const int half = warp & 1, column = warp >> 1;
   const int a_row = half * C::WARP_M + (lane & 15);
   const int a_half = lane >> 4;
@@ -438,11 +694,47 @@ __global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persis
   }
 }
 
-// The persistent form of one plain product (one weight into BF16, or fp32 with `y_f32`) on `stream`:
+// The persistent form of one plain product (one weight into BF16, or fp32 with `y_f32`; F6: a weight in the
+// six-bit form, ignis_f6_admits' shapes, which the caller checks) on `stream`:
 // the launch plan's grid and ring for the current device, `ctas_per_sm` the kernel's occupancy (read at
 // prepare), `balanced` its walk; `cta_cap` above 0 holds the grid to that many CTAs (a measurement of a
 // card with that many SMs). The kernel's dynamic shared memory attribute is set (prepare).
-template <int MODE, int PROBE = 0>
+// GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_TMA (process_environment.h), read at each
+// launch of the persistent form's 8-bit product: unset or `1`, its loads are TMA boxes issued by one thread
+// where the call's scales are 16-byte aligned; `0`, the loader warpgroup's 16-byte cp.async copies (round 2's
+// form, its instructions cut in round 3). The same bytes in the same places either way. Throws
+// std::invalid_argument, naming the variable, on any other value.
+inline bool persistent_tma_switch() {
+  return ignis::named_switch("IGNIS_FP8_W8A8_TMA", true, {{"0", false}, {"1", true}});
+}
+
+// The tensor maps of a call (PersistentMaps); the driver's message where one cannot be made.
+inline const char *persistent_maps(const GemmArgs &g, PersistentMaps &m) {
+  const auto encode = [](CUtensorMap &map, CUtensorMapDataType type, uint32_t rank, const void *base,
+                         const cuuint64_t *dims, const cuuint64_t *strides, const cuuint32_t *box,
+                         CUtensorMapSwizzle swizzle) {
+    const cuuint32_t unit[2] = {1, 1};
+    return cuTensorMapEncodeTiled(&map, type, rank, const_cast<void *>(base), dims, strides, box, unit,
+                                  CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  };
+  using C = GemmPersistentConfig;
+  const auto cols = static_cast<cuuint64_t>(g.cols);
+  const cuuint64_t a_dims[2] = {cols, static_cast<cuuint64_t>(g.tokens)}, b_dims[2] = {cols, static_cast<cuuint64_t>(g.seg[0].rows)};
+  const cuuint64_t stride[1] = {cols};  // a row's bytes (a one-dimensional map reads none)
+  const cuuint32_t a_box[2] = {C::BK, C::BM}, b_box[2] = {C::BK, kTmaBRows};
+  const cuuint64_t as_dims[1] = {static_cast<cuuint64_t>(g.tokens)}, bs_dims[1] = {static_cast<cuuint64_t>(g.seg[0].rows)};
+  const cuuint32_t as_box[1] = {C::BM}, bs_box[1] = {C::BN};
+  if (encode(m.a, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.a, a_dims, stride, a_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
+      encode(m.b, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.seg[0].b, b_dims, stride, b_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
+      encode(m.a_scale, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 1, g.a_scale, as_dims, stride, as_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS ||
+      encode(m.b_scale, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 1, g.seg[0].b_scale, bs_dims, stride, bs_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS) {
+    return "a tensor map of the call could not be made";
+  }
+  return nullptr;
+}
+
+template <int MODE, int PROBE = 0, int F6 = 0>
 int32_t gemm_w8a8_persistent_launch(const char *op, const void *weight, uint32_t rows, uint32_t cols,
                                     const void *codes, const float *scales, uint32_t tokens, void *y,
                                     int32_t ctas_per_sm, bool balanced, bool dependent, uint32_t cta_cap,
@@ -455,7 +747,7 @@ int32_t gemm_w8a8_persistent_launch(const char *op, const void *weight, uint32_t
   if (const char *why = plan::current_device_record(&card)) return fail(std::string(op) + ": " + why);
   const plan::Fp8PersistentPlan pl = plan::fp8_persistent_plan(card, ctas_per_sm, tokens, rows, balanced);
   if (pl.ctas == 0) return fail(std::string(op) + ": the persistent form does not run on this card");
-  if (static_cast<uint64_t>(pl.ctas) * pl.work >= 0x80000000ull) {
+  if (static_cast<uint64_t>(pl.ctas) * pl.work >= 0x80000000ull || 32ull * cols >= 0x100000000ull) {
     return fail(std::string(op) + ": the shape is too large for the persistent form");
   }
   p.stages = pl.stages;
@@ -463,9 +755,37 @@ int32_t gemm_w8a8_persistent_launch(const char *op, const void *weight, uint32_t
   p.work = static_cast<int>(pl.work);
   p.slabs = static_cast<int>((rows + plan::kFp8PersistentSlabOutputs - 1) / plan::kFp8PersistentSlabOutputs);
   const uint32_t ctas = cta_cap > 0 && cta_cap < pl.ctas ? cta_cap : pl.ctas;
-  const cudaError_t err = ignis::pdl::launch(gemm_w8a8_kernel_persistent<MODE, PROBE>, dim3(ctas),
-                                             dim3(kPersistentThreads), static_cast<std::size_t>(pl.smem),
-                                             static_cast<cudaStream_t>(stream), dependent, p);
+  // GitHub #957, round 3: the 8-bit product's loads as TMA boxes where the switch and the scales' alignment
+  // allow (a box's global address is 16-byte aligned); the kernel takes its tensor maps as a parameter,
+  // so a captured graph holds them.
+  alignas(64) PersistentMaps maps{};
+  bool tma = false;
+  if constexpr (PROBE == 0 && F6 == 0) {
+    try {
+      tma = persistent_tma_switch() && (reinterpret_cast<uintptr_t>(scales) & 15u) == 0;
+    } catch (const std::invalid_argument &e) {
+      return fail(std::string(op) + ": " + e.what());
+    }
+    if (tma) {
+      if (const char *why = persistent_maps(p.g, maps)) return fail(std::string(op) + ": " + why);
+    }
+  }
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(ctas);
+  cfg.blockDim = dim3(kPersistentThreads);
+  cfg.dynamicSmemBytes = static_cast<std::size_t>(pl.smem);
+  cfg.stream = static_cast<cudaStream_t>(stream);
+  cfg.attrs = &attr;
+  cfg.numAttrs = dependent && ignis::pdl::available() ? 1 : 0;
+  void *params[2] = {&p, &maps};
+  const void *kernel = reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<MODE, PROBE, F6>);
+  if constexpr (PROBE == 0 && F6 == 0) {
+    if (tma) kernel = reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<MODE, 0, 0, true>);
+  }
+  const cudaError_t err = cudaLaunchKernelExC(&cfg, kernel, params);
   if (err != cudaSuccess) return fail(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
   return check_launch(op);
 }

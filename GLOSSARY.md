@@ -1245,7 +1245,7 @@ reservation" (nothing is reserved for it beside the cache).
 **Solo wait bound**:
 The most a request that arrives while Qwen4-35B-A3B reads a prompt with no
 lane decode-ready waits for the span in flight to end, in milliseconds
-(`model.prefill_solo_wait_ms`, 1000 by default): under `auto` the read's
+(`model.prefill_solo_wait_ms`, 2000 by default): under `auto` the read's
 first span is the **prefill chunk**, timed, and each later one the widest
 proven width, up to the **solo width** the load kept, whose time the read's
 own timed spans predict within it. Before a read has timed a span wider than

@@ -210,73 +210,242 @@ inline Grid fp8_linear_portable_grid(const DeviceRecord &, bool swiglu, uint32_t
   return g;
 }
 
-// GitHub #956: the tiled form's equal-share form, which takes every call past the GEMV's widths where
-// the card holds the tiled form: the 128 x 128 tile's warps and stages on a grid of resident CTAs, each
-// of which takes an equal share of the call's units, 16 tokens (one m16 group) by a column tile of 128
-// B rows (128 outputs, or a SwiGLU's 64 gate and 64 up rows). A CTA runs its share band by band (a
-// band: consecutive groups of tokens), within a band column tile by column tile, as passes of up to a
-// tile's 8 groups.
+// GitHub #956: the tiled form's equal-share form: the 128 x 128 tile's warps and stages on a grid of
+// resident CTAs. Its unit of work is 16 tokens (one m16 group) by a column tile of 128 B rows (128
+// outputs, or a SwiGLU's 64 gate and 64 up rows); a pass is up to a tile's 8 groups of one column
+// tile over every stage of the inputs, the tile's own loop.
 inline constexpr uint32_t kFp8SharesGroupTokens = 16;
 inline constexpr uint32_t kFp8SharesTileRows = 128;
 inline constexpr uint32_t kFp8SharesPassGroups = 8;
+inline constexpr uint32_t kFp8SharesStageInputs = 32;  // the inputs a stage of the K loop takes
+
+// The form's layout below is one code on the host (its plan, the CPU test) and in its kernel.
+#if defined(__CUDACC__)
+#define IGNIS_PLAN_HD __host__ __device__
+#else
+#define IGNIS_PLAN_HD
+#endif
+
+// How a call's units are ordered and shared over its CTAs. The order: band by band (a band:
+// `band` consecutive groups of tokens, a multiple of 8 or every group, the last band `last` of
+// them), within a band column tile by column tile, each column tile's groups in whole passes of 8
+// (the last band's in as many as it holds: `passes` whole passes in all); then, column tile by
+// column tile, the last band's groups past its whole passes (fewer than 8). A segment is a column
+// tile's whole passes in one band, or its groups after them: the units one pass may take. CTA c <
+// `full` takes the whole pass [8 c, 8 c + 8). The `shares` CTAs after them share the `rest` units
+// left, which begin in segment `rest_first` (perhaps inside it) and span `rest_segments`. Where those
+// segments are no more than the CTAs, each takes one CTA and its part of the others in proportion to
+// its units (the CTAs before the rest's segment i: i + floor(the rest's units before it x (shares -
+// rest_segments) / rest)), its units split evenly over them: no share holds units of two segments,
+// so a share is one pass, never two at a pass's cost each. Where the segments are more (a narrow call
+// on a small card), each CTA takes whole consecutive segments, as evenly as they come. Every count is
+// under 2^31 and rest x shares under 2^32 (the plan gives no CTA otherwise), so 32-bit sums hold.
+struct Fp8SharesLayout {
+  uint32_t tiles = 0, groups = 0;              // column tiles; groups of tokens
+  uint32_t band = 0, bands = 0, last = 0;      // groups a band; bands; the last band's groups
+  uint32_t passes = 0;                         // whole passes
+  uint32_t full = 0, shares = 0;               // CTAs that take a whole pass; CTAs that share the rest
+  uint32_t rest = 0, rest_first = 0, rest_segments = 0;
+};
+
+// The segments of whole passes: a column tile's in each band that holds one.
+IGNIS_PLAN_HD inline uint32_t fp8_shares_pass_segments(const Fp8SharesLayout &l) {
+  return l.tiles * (l.bands - 1) + (l.last >= kFp8SharesPassGroups ? l.tiles : 0);
+}
+
+// Every segment: then a column tile's groups past the last band's whole passes, where it has any.
+IGNIS_PLAN_HD inline uint32_t fp8_shares_segments(const Fp8SharesLayout &l) {
+  return fp8_shares_pass_segments(l) + (l.last % kFp8SharesPassGroups != 0 ? l.tiles : 0);
+}
+
+// The first unit of segment g; the call's unit count for g = fp8_shares_segments.
+IGNIS_PLAN_HD inline uint32_t fp8_shares_segment_start(const Fp8SharesLayout &l, uint32_t g) {
+  const uint32_t whole = fp8_shares_pass_segments(l);
+  if (g >= whole) return kFp8SharesPassGroups * l.passes + (g - whole) * (l.last % kFp8SharesPassGroups);
+  const uint32_t b = g / l.tiles, t = g - b * l.tiles;
+  const uint32_t height = b + 1 < l.bands ? l.band : l.last / kFp8SharesPassGroups * kFp8SharesPassGroups;
+  return b * l.tiles * l.band + t * height;
+}
+
+// A pass: its column tile, its first group of tokens, its groups.
+struct Fp8SharesPass {
+  uint32_t tile = 0, group = 0, count = 0;
+};
+
+// The pass that starts at unit u of a share ending at `end`: up to 8 groups, within u's segment and
+// the share.
+IGNIS_PLAN_HD inline Fp8SharesPass fp8_shares_pass(const Fp8SharesLayout &l, uint32_t u, uint32_t end) {
+  constexpr uint32_t kPass = kFp8SharesPassGroups;
+  const uint32_t whole_units = kPass * l.passes;
+  const uint32_t last_whole = l.last / kPass * kPass;
+  Fp8SharesPass p;
+  uint32_t left = 0;
+  if (u < whole_units) {
+    const uint32_t band_units = l.tiles * l.band;
+    const uint32_t b = u / band_units;
+    const uint32_t height = b + 1 < l.bands ? l.band : last_whole;
+    const uint32_t in = u - b * band_units;
+    p.tile = in / height;
+    const uint32_t at = in - p.tile * height;
+    p.group = b * l.band + at;
+    left = height - at;
+  } else {
+    const uint32_t tail = l.last % kPass, in = u - whole_units;
+    p.tile = in / tail;
+    const uint32_t at = in - p.tile * tail;
+    p.group = (l.bands - 1) * l.band + last_whole + at;
+    left = tail - at;
+  }
+  const uint32_t room = end - u;
+  p.count = left < room ? left : room;
+  if (p.count > kPass) p.count = kPass;
+  return p;
+}
+
+// The units [begin, end) CTA `cta` takes.
+IGNIS_PLAN_HD inline void fp8_shares_cta(const Fp8SharesLayout &l, uint32_t cta, uint32_t &begin, uint32_t &end) {
+  constexpr uint32_t kPass = kFp8SharesPassGroups;
+  if (cta < l.full) {
+    begin = kPass * cta;
+    end = begin + kPass;
+    return;
+  }
+  const uint32_t j = cta - l.full, first = kPass * l.full, n = l.rest_segments;
+  // The rest's units before its segment i.
+  auto before = [&](uint32_t i) -> uint32_t {
+    return i == 0 ? 0u : i >= n ? l.rest : fp8_shares_segment_start(l, l.rest_first + i) - first;
+  };
+  if (n > l.shares) {
+    begin = first + before(j * n / l.shares);
+    end = first + before((j + 1) * n / l.shares);
+    return;
+  }
+  const uint32_t spare = l.shares - n;
+  // The share CTAs before the rest's segment i: one a segment, and the spare ones in proportion.
+  auto ctas_before = [&](uint32_t i) -> uint32_t { return i + before(i) * spare / l.rest; };
+  uint32_t lo = 0, hi = n;  // ctas_before(lo) <= j < ctas_before(hi)
+  while (hi - lo > 1) {
+    const uint32_t mid = (lo + hi) / 2;
+    if (ctas_before(mid) <= j) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const uint32_t k0 = ctas_before(lo), k = ctas_before(lo + 1) - k0;
+  const uint32_t at = before(lo), size = before(lo + 1) - at;
+  begin = first + at + size * (j - k0) / k;
+  end = first + at + size * (j - k0 + 1) / k;
+}
+
+// The take rule's time model, in 64ths of a pass with a second CTA beside it on its SM (P). Ratios of
+// one SM's own times, so the same on any card holding the form's image (the same SM): the card enters
+// the rule through its SMs and slots alone. Measured on the RTX 5090's SMs (#956's Nsight captures and
+// its round 2 timed session, the form's share waves split within a column tile).
+// - A pass with no second CTA on its SM takes 41/64 P: the tensor pipe busy 69% of a lone CTA's active
+//   cycles against 89% with two, 0.89 / (2 x 0.69) = 0.645.
+// - A share of u units (u <= 8) takes (32 + 4 u)/64 P: every stage of its K loop at least at half a
+//   pass's pace (the stages' latency, whatever the share holds), plus u/8 of the other half for its
+//   products; a whole pass's 8 units, P. Measured: shares of 2 units 0.60 P, 4 0.72-0.84, 5 0.75-0.82,
+//   7 0.94-1.0. A share wave of no more CTAs than SMs runs each alone: 41/64 of that.
+// - Each wave of the form's CTAs costs one stage of the K loop more than the tiles' (its plan and its
+//   pass lookups a CTA, a barrier a pass: +0.9% a whole pass at 64 stages), a fixed time, so a larger
+//   share of a short loop: at the same shares of 2 units against lone tiles at 129 tokens the GDN's
+//   qkv (64 stages) ran 7% faster on the form and the mix's up product (8 stages) 12% slower.
+inline constexpr uint64_t kFp8SharesLonePass = 41;
+inline constexpr uint64_t kFp8SharesShareFloor = 32;
+inline constexpr uint64_t kFp8SharesShareUnit = 4;
 
 struct Fp8SharesPlan {
-  int32_t ctas = 0;    // the grid
-  int32_t full = 0;    // its first CTAs, which take a pass of 8 groups each
-  int32_t band = 0;    // groups of tokens a band
+  Fp8SharesLayout layout;
+  int32_t ctas = 0;    // the grid: full + shares; 0 where the form cannot take the call
   bool takes = false;  // whether a single product (one weight, or a SwiGLU) takes the form
 };
 
 // The form's plan for a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x
 // `tokens` over `cols` inputs, `ctas_per_sm` of its CTAs an SM (its occupancy, which the runtime
-// reports):
-// - the grid: as many whole waves of the card's resident slots (SMs x CTAs an SM) as the call has
-//   passes of 8 groups for, a CTA a pass (`full`: the 128 x 128 tile's own work, so each runs at the
-//   tile's rate, a whole pass inside one weight running the tile kernel's own body, an SM whose CTA
-//   ends taking the next one), then the units left (less than a wave of
-//   passes) in equal shares, within a unit, over the slots or over a CTA a unit where fewer: the last
-//   wave spread over the card rather than part empty. A CTA holding its share to the call's end ran
-//   its last part alone on its SM, its partner having ended first, and a share of a pass and a bit
-//   ran its bit at a pass's cost: both measured, so the passes are whole and the shares are the last
-//   wave alone;
+// reports), slots = SMs x that:
+// - the CTAs: as many whole waves of the slots as the call has whole passes for, a CTA a pass (the
+//   128 x 128 tile's own work: a whole pass inside one weight runs the tile kernel's own body, and an
+//   SM whose CTA ends takes the next one), then the units left over the slots, or a CTA a unit where
+//   fewer: the last wave spread over the card rather than part empty (the layout above);
 // - the band: the most whole passes of groups whose x (16 tokens x `cols` BF16 a group) fits half the
 //   card's L2, at least one pass and at most every group, so that a band's x stays in the L2 while
-//   each column tile's weights pass through it once a band (measured faster than the tiles' order,
-//   the weights held, at 2,048 and 4,096 tokens: #956's timed sessions A and B);
-// - takes: a single product takes the form where its plan has a wave of passes or more, the 128 x
-//   128 tiles leave a tenth of their waves' slots or more empty, a pass has 1,024 inputs or more (32
-//   stages: a shorter one's fixed cost outweighs the fill) and the units left are fewer than the
-//   slots (a unit a CTA) or 4 groups a slot or more (a share of a group or two costs nearly a pass);
-//   a SwiGLU where its units fill half a wave of passes. Where any of these fails the tiles (a
-//   SwiGLU: the portable form) ran as fast or faster in #956's timed sessions (RTX 5090, us a chunk,
-//   form against tiles): a GDN out projection at 2,048 tokens with no wave of passes, 6,983 against
-//   6,676; a qkv at 16,384 with the tiles' waves 0.96 full, 82,159 against 81,619; the mix's up
-//   product (256 inputs) at 2,048, 5,864 against 5,209; the shared expert's down (512 inputs) at
-//   4,096, 2,446 against 2,366; Flash-Next's GDN z at 2,048 (2 units a slot left), 13,600 against
-//   12,560; the portable SwiGLU at 1,024 units, 2,724 against 3,540, but 5,400 against 4,645 at
-//   2,048. The products of one x in one launch take the form at every width.
+//   each column tile's weights pass through it once a band;
+// - takes: a single product takes the form where the model above gives it no more time than what it
+//   would run otherwise. Both run the same whole waves; the form gains where the other leaves its last
+//   wave's SMs idle. The tiles (where the call's tile is the 128 x 128 one, fp8_linear_tile; a smaller
+//   tile is a narrow call's, which the form does not take): floor(tiles / slots) waves of P, then a
+//   last wave of L tiles, P where an SM holds two (L > SMs) and 41/64 P where none does. A SwiGLU's
+//   portable form (one CTA an SM): ceil(its CTAs / SMs) waves of 41/64 P. The form: its waves of a
+//   pass and a stage, then its share wave, the largest share's time and a stage. A card that holds one
+//   CTA of the form an SM runs every pass alone, its unit then a lone pass. The products of one x in
+//   one launch take the form at every width, whatever this says.
 inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t b_rows, uint32_t cols,
                                             uint32_t tokens, bool swiglu) {
+  constexpr uint64_t kPass = kFp8SharesPassGroups;
+  Fp8SharesPlan p;
   const uint64_t groups = (static_cast<uint64_t>(tokens) + kFp8SharesGroupTokens - 1) / kFp8SharesGroupTokens;
-  const uint64_t units = (static_cast<uint64_t>(b_rows) + kFp8SharesTileRows - 1) / kFp8SharesTileRows * groups;
-  const uint64_t slots = static_cast<uint64_t>(d.sms > 0 ? d.sms : 1) * static_cast<uint64_t>(ctas_per_sm > 0 ? ctas_per_sm : 1);
+  const uint64_t tiles = (static_cast<uint64_t>(b_rows) + kFp8SharesTileRows - 1) / kFp8SharesTileRows;
+  const uint64_t units = tiles * groups;
+  if (units == 0 || units >= (uint64_t{1} << 31)) return p;
+  const uint64_t sms = static_cast<uint64_t>(d.sms > 0 ? d.sms : 1);
+  const uint64_t per_sm = static_cast<uint64_t>(ctas_per_sm > 0 ? ctas_per_sm : 1);
+  const uint64_t slots = sms * per_sm;
   const uint64_t half_l2 = d.l2_bytes > 0 ? static_cast<uint64_t>(d.l2_bytes) / 2 : 0;
   const uint64_t group_bytes = static_cast<uint64_t>(kFp8SharesGroupTokens) * cols * 2;
-  const uint64_t fits = group_bytes == 0 ? 0 : half_l2 / group_bytes / kFp8SharesPassGroups * kFp8SharesPassGroups;
-  const uint64_t band = fits > kFp8SharesPassGroups ? fits : kFp8SharesPassGroups;
-  const uint64_t pass_units = slots * kFp8SharesPassGroups;
-  const uint64_t full = units / pass_units * slots;
-  const uint64_t rest = units - full * kFp8SharesPassGroups;
-  Fp8SharesPlan p;
-  p.full = static_cast<int32_t>(full);
-  p.ctas = static_cast<int32_t>(full + (rest < slots ? rest : slots));
-  p.band = static_cast<int32_t>(band < groups ? band : groups);
-  const uint64_t tile_m = kFp8LinearTileTokens[kFp8LinearTile128x128], tile_n = kFp8LinearTileOutputs[kFp8LinearTile128x128];
-  const uint64_t tiles = (static_cast<uint64_t>(b_rows) + tile_n - 1) / tile_n * ((static_cast<uint64_t>(tokens) + tile_m - 1) / tile_m);
-  const uint64_t tile_slots = (tiles + slots - 1) / slots * slots;
-  const bool short_left = rest < slots || rest >= 4 * slots;
-  p.takes = swiglu ? 2 * units >= pass_units
-                   : full > 0 && tiles * 10 < tile_slots * 9 && cols >= 1024 && short_left;
+  const uint64_t fits = group_bytes == 0 ? 0 : half_l2 / group_bytes / kPass * kPass;
+  const uint64_t band_fit = fits > kPass ? fits : kPass;
+  const uint64_t band = band_fit < groups ? band_fit : groups;
+  const uint64_t bands = (groups + band - 1) / band;
+  const uint64_t last = groups - (bands - 1) * band;
+  const uint64_t passes = tiles * ((bands - 1) * band / kPass + last / kPass);
+  const uint64_t full = passes / slots * slots;
+  const uint64_t rest = units - kPass * full;
+  const uint64_t shares = rest < slots ? rest : slots;
+  if (rest * shares >= (uint64_t{1} << 32)) return p;
+  Fp8SharesLayout &l = p.layout;
+  l.tiles = static_cast<uint32_t>(tiles);
+  l.groups = static_cast<uint32_t>(groups);
+  l.band = static_cast<uint32_t>(band);
+  l.bands = static_cast<uint32_t>(bands);
+  l.last = static_cast<uint32_t>(last);
+  l.passes = static_cast<uint32_t>(passes);
+  l.full = static_cast<uint32_t>(full);
+  l.shares = static_cast<uint32_t>(shares);
+  l.rest = static_cast<uint32_t>(rest);
+  // The segment the rest begins in: the whole pass after the last full one's, else the first of the
+  // groups past them.
+  uint64_t first = fp8_shares_pass_segments(l);
+  if (full < passes) {
+    const uint64_t b = kPass * full / (tiles * band);
+    const uint64_t height = b + 1 < bands ? band : last / kPass * kPass;
+    first = b * tiles + (kPass * full - b * tiles * band) / height;
+  }
+  l.rest_first = static_cast<uint32_t>(first);
+  l.rest_segments = rest == 0 ? 0 : fp8_shares_segments(l) - l.rest_first;
+  p.ctas = static_cast<int32_t>(full + shares);
+
+  // The take rule, in 64ths of P times the stages (a stage of the K loop: 64).
+  const uint64_t stages = cols / kFp8SharesStageInputs > 0 ? cols / kFp8SharesStageInputs : 1;
+  const uint64_t lone = per_sm >= 2 ? kFp8SharesLonePass : 64;
+  const uint64_t share = shares == 0 ? 0 : (rest + shares - 1) / shares;
+  uint64_t share_time = kFp8SharesShareFloor + kFp8SharesShareUnit * share;
+  if (per_sm >= 2 && shares <= sms) share_time = share_time * kFp8SharesLonePass / 64;
+  const uint64_t form = full / slots * (64 * stages + 64) + (rest == 0 ? 0 : share_time * stages + 64);
+  uint64_t other = 0;
+  if (swiglu) {
+    const uint64_t outputs = kFp8LinearPortableOutputs / 2;
+    const uint64_t ctas = (b_rows / 2 + outputs - 1) / outputs * ((tokens + kFp8LinearPortableTokens - 1) / kFp8LinearPortableTokens);
+    other = (ctas + sms - 1) / sms * lone * stages;
+  } else if (fp8_linear_tile(d, b_rows, tokens) == kFp8LinearTile128x128) {
+    const uint64_t bm = kFp8LinearTileTokens[kFp8LinearTile128x128], bn = kFp8LinearTileOutputs[kFp8LinearTile128x128];
+    const uint64_t tiles128 = (b_rows + bn - 1) / bn * ((tokens + bm - 1) / bm);
+    const uint64_t left = tiles128 % slots;
+    const uint64_t tail = left == 0 ? 0 : left > sms || per_sm < 2 ? 64 : lone;
+    other = (tiles128 / slots * 64 + tail) * stages;
+  }
+  p.takes = other > 0 && form <= other;
   return p;
 }
 
@@ -443,21 +612,27 @@ inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t r
 
 // ---- the trellis experts' 8-bit prompt route (moe_prefill_w8a8.cu) ---------------------------------
 
-// The MoE set the route is compiled for (moe_set.cuh): its sizes, and whether it prepares each sorted
-// row's input once before gate/up (Qwen4-35B-A3B's set, GitHub #940).
+// The MoE set the route is compiled for (moe_set.cuh): its sizes, whether it prepares each sorted
+// row's input once before gate/up (Qwen4-35B-A3B's set, GitHub #940), and the experts a token routes to.
 struct ExpertsW8a8Set {
   int32_t hidden = 0;
   int32_t intermediate = 0;
   bool prepared = false;
   int32_t experts = 0;
+  int32_t top_k = 0;
 };
 
 // GitHub #959 round 3: the tiles of the prepared set's two GEMMs, as the measurement switch
 // IGNIS_MOE_W8A8_TILES names them (experts_w8a8_tiles.h): the plan's own (Default), round 2's 64-row
 // tiles in both (Rows64), down's 128 x 128 beside gate/up's 64 rows (Down128), or 128 rows in both,
 // gate/up's stages handed over by mbarriers (Rows128), the same with each warp decoding a k-block ahead
-// (Rows128Ahead), or by a CTA barrier a k-block (Rows128Barrier). The same bits whichever runs.
-enum class ExpertsW8a8Tiles : int32_t { Default = 0, Rows64 = 1, Down128 = 2, Rows128 = 3, Rows128Barrier = 4, Rows128Ahead = 5 };
+// (Rows128Ahead), or by a CTA barrier a k-block (Rows128Barrier). Round 4: gate/up's 128-row tile with
+// its warps split, producer warps decoding every column tile's weights for the consumer warps that
+// multiply them (Rows128Split), or half of them while the other consumers decode their own
+// (Rows128Hybrid). The same bits whichever runs.
+enum class ExpertsW8a8Tiles : int32_t {
+  Default = 0, Rows64 = 1, Down128 = 2, Rows128 = 3, Rows128Barrier = 4, Rows128Ahead = 5, Rows128Split = 6, Rows128Hybrid = 7
+};
 
 struct ExpertsW8a8Plan {
   Grid prepare;             // x 0: no prepare launch
@@ -467,10 +642,15 @@ struct ExpertsW8a8Plan {
   int32_t gate_up_rows = 64;  // gate/up's CTA tile: 64 rows (over 128-row items, a CTA an item's half) or 128
   bool gate_up_mbar = false;  // the 128-row tile's stages handed over by mbarriers, not a CTA barrier a k-block
   bool gate_up_ahead = false; // and each warp decoding the next k-block between this one's MMAs
+  int32_t gate_up_fed = 0;    // GitHub #959 round 4: the 128-row tile's column tiles producer warps decode (16 or 8), 0 none
   int32_t gate_up_threads = 0;
   Grid down;
   int32_t down_rows = 64;     // down's CTA tile: 64 rows x 256 columns, or 128 x 128
   int32_t down_threads = 0;
+  // GitHub #959 round 4: down's token waves (128 x 128 tiles only): a wave's tokens, a multiple of the
+  // grouping's 64-token chunks (0: the call is one wave), and the waves.
+  int32_t down_wave_tokens = 0;
+  int32_t down_waves = 1;
   // GitHub #959, the prepared set's split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT): the 64-row grids, a CTA
   // of 8 consumer warps and 2 producer warps; the CTAs an SM the card's shared memory holds of them
   // (0 in the other set, which has no split kernels), and whether they run: only where the card holds
@@ -502,6 +682,12 @@ inline constexpr int32_t kExpertsGateUp128SmemBytes = 100400;
 inline constexpr int32_t kExpertsGateUp128Threads = 512;
 inline constexpr int32_t kExpertsTileThreads = 256;
 inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)
+// GitHub #959 round 4: gate/up's 128 x 256 tile with its warps split, one CTA an SM: 16 consumer warps,
+// each a column tile's 64 accumulators over the item's eight m16 blocks, and 4 producer warps, 640
+// threads at 96 registers; three input stages, the rows' terms, a 2 KB slot of decoded fragments a fed
+// consumer, the producers' staged weights and the barriers: 100,656 B in either form.
+inline constexpr int32_t kExpertsGateUpSplitThreads = 640;
+inline constexpr int32_t kExpertsGateUpSplitSmemBytes = 100656;
 
 // The tiles a call of `rows` sorted rows runs when the switch names none (GitHub #959 round 3). Where the
 // call's mean expert fills a 64-row item (rows >= 64 x experts: from 2,048 tokens on Qwen4-35B-A3B), 128
@@ -510,7 +696,9 @@ inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)
 // threads at once), by a CTA barrier a k-block; a narrower call, whose experts mostly hold less than an
 // item of 64 rows, the 64-row tiles. Measured on the RTX 5090 on a prompt of the bench's bank (#959's
 // timed sessions): 128 rows 2.8 / 6.5 / 11.9% faster than 64 at 2,048 / 4,096 / 16,384 tokens, 3% slower
-// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width.
+// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width; round
+// 4's split warps 8-16% slower than Rows128 in the call at 2,048-16,384 tokens (Rows128Split, its gate/up 20-29%;
+// Rows128Hybrid 14-16%), and 22% slower than the 64-row tiles at 1,024.
 inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows) {
   if (static_cast<int64_t>(rows) < 64 * static_cast<int64_t>(set.experts)) return ExpertsW8a8Tiles::Rows64;
   return d.major >= 9 ? ExpertsW8a8Tiles::Rows128 : ExpertsW8a8Tiles::Rows128Barrier;
@@ -519,6 +707,54 @@ inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const 
 // The CTAs an SM the record's shared memory holds of a CTA of `bytes`.
 inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
   return d.smem_per_sm / (bytes + kSharedReservedPerCta);
+}
+
+// GitHub #959 round 4: down's token waves. Down's 128 x 128 tiles run the call's items once a 128-column
+// output block, so each of its hidden / 128 passes reads every row's int8 input (h8) and adds into the
+// accumulator's 128-column slice of every token; where the input and that slice outgrow the L2, every
+// pass reads the input from DRAM again (16 passes of 67 MB at 16,384 tokens). In waves of tokens, each
+// wave's rows run all of the passes before the next wave's, so a wave's input is read from DRAM once and
+// its slice stays in L2; each wave reads down's weights again and decodes each expert's last partial
+// item of the wave. The share of the L2 a wave fills, in eighths: the whole of it. Measured on the RTX 5090
+// at 16,384 tokens (#959's timed session, a prompt of the bench's bank), where the call's bytes fill 89% of
+// its L2: two waves read 190 MB less of DRAM but run 4.3% more instructions, as fast as one (down 1,106
+// against 1,112 us), four 4% slower; two waves at 4,096 tokens, whose bytes fit either way, 5% slower in
+// the call. So one wave holds where the call's bytes fill up to 89% of the L2: a lower bound on the share,
+// not its knee. And the grouping's chunk (moe_workspace.cuh kGroupChunk), whose rows a wave takes whole.
+inline constexpr int64_t kExpertsDownWaveL2Eighths = 8;
+inline constexpr int32_t kExpertsGroupChunkTokens = 64;
+inline constexpr int32_t kExpertsDownColumns = 128;  // QDown's columns, a pass's slice
+
+// The bytes a token holds in L2 through a wave's passes: its rows' input (intermediate bytes), scales
+// and terms (8 bytes a 128-input block), router id and routing weight (8 bytes), and its 128 int64
+// columns of the accumulator.
+inline int64_t experts_down_token_bytes(const ExpertsW8a8Set &set) {
+  return static_cast<int64_t>(set.top_k) * (set.intermediate + 8 * (set.intermediate / 128) + 8) + 8 * kExpertsDownColumns;
+}
+
+// The grouping chunks of a wave of a call of `rows` sorted rows, 0 where the call is one wave.
+// `wave_tokens` > 0 (the switch IGNIS_MOE_W8A8_DOWN_WAVE): that many tokens a wave, a multiple of the
+// chunk. Else from the record: the fewest waves of whole chunks, as equal as chunks allow, whose bytes
+// (experts_down_token_bytes) fit kExpertsDownWaveL2Eighths of the L2, and only where they pay in DRAM
+// bytes: the waves past the first read down's weights again (at the widest K, 4 bits), fewer bytes than
+// the input's re-reads they spare (each pass past the first). One wave where none fits a chunk.
+inline int32_t experts_down_wave_chunks(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows, int32_t wave_tokens) {
+  const int64_t tokens = rows / set.top_k;
+  const int64_t chunks = (tokens + kExpertsGroupChunkTokens - 1) / kExpertsGroupChunkTokens;
+  int64_t per = 0;
+  if (wave_tokens > 0) {
+    per = wave_tokens / kExpertsGroupChunkTokens;
+  } else {
+    const int64_t fit = d.l2_bytes * kExpertsDownWaveL2Eighths / 8 / (kExpertsGroupChunkTokens * experts_down_token_bytes(set));
+    if (fit <= 0 || fit >= chunks) return 0;
+    const int64_t waves = (chunks + fit - 1) / fit;
+    per = (chunks + waves - 1) / waves;
+    const int64_t taken = (chunks + per - 1) / per;
+    const int64_t weights = static_cast<int64_t>(set.experts) * set.intermediate * set.hidden / 2;
+    const int64_t input = tokens * set.top_k * set.intermediate;
+    if ((taken - 1) * weights >= (set.hidden / kExpertsDownColumns - 1) * input) return 0;
+  }
+  return per > 0 && per < chunks ? static_cast<int32_t>(per) : 0;
 }
 
 // The launches of a chunk's `rows` sorted rows in `items` items of up to 64 rows of one expert (the
@@ -530,14 +766,19 @@ inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
 //            expert's last partial); down a 128 x 128 CTA (items x 16), 256 threads, where the SM holds
 //            two of it, and gate/up a 128 x 256 CTA of 512 threads (4 x items) where it holds one, its
 //            stages handed over by mbarriers (by a CTA barrier under Rows128Barrier), else (Down128)
-//            the 64-row CTA on each half of an item (4 x 2 items).
+//            the 64-row CTA on each half of an item (4 x 2 items); under Rows128Split or Rows128Hybrid,
+//            where the SM holds its 100,656 B, the same grid of 640-thread CTAs whose producer warps
+//            decode 16 or 8 of the 16 column tiles (else Rows128's).
 // Down's 128 x 128 runs only where two of its CTAs fit an SM (one would leave its epilogue with nothing
-// behind it): else the 64-row tiles in both. The other set: gate/up as items x 5, down as items x 10,
+// behind it): else the 64-row tiles in both. In token waves (experts_down_wave_chunks, `wave_tokens` the
+// switch's tokens a wave or 0) down's grid is the waves' items, at most rows / 128 + min(rows, waves x
+// experts), x 16. The other set: gate/up as items x 5, down as items x 10,
 // 512 threads, no prepare. The prepared set's split kernels take the 64-row grids, and the CTAs an SM
 // the card's shared memory holds of their 320-thread CTA, at most the two its registers allow; they run
 // where it holds two.
 inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows,
-                                         uint32_t items, ExpertsW8a8Tiles tiles = ExpertsW8a8Tiles::Default) {
+                                         uint32_t items, ExpertsW8a8Tiles tiles = ExpertsW8a8Tiles::Default,
+                                         int32_t wave_tokens = 0) {
   const uint32_t gate_up_blocks = static_cast<uint32_t>(set.intermediate / 128);
   ExpertsW8a8Plan p;
   if (!set.prepared) {
@@ -572,12 +813,27 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a
   p.item_rows = 128;
   p.down_rows = 128;
   p.down = Grid{items128, static_cast<uint32_t>(set.hidden / 128), 1};
+  const int32_t wave_chunks = experts_down_wave_chunks(d, set, rows, wave_tokens);
+  if (wave_chunks > 0) {
+    const int32_t chunks = (rows / set.top_k + kExpertsGroupChunkTokens - 1) / kExpertsGroupChunkTokens;
+    p.down_wave_tokens = kExpertsGroupChunkTokens * wave_chunks;
+    p.down_waves = (chunks + wave_chunks - 1) / wave_chunks;
+    // An expert's rows in a wave are its items there, the last partial: at most rows / 128 + one an
+    // expert a wave.
+    const uint32_t partial = static_cast<uint32_t>(p.down_waves) * experts;
+    p.down.x = n / 128 + (n < partial ? n : partial);
+  }
   if (tiles != ExpertsW8a8Tiles::Down128 && gate_up128) {
     p.gate_up_rows = 128;
     p.gate_up_mbar = tiles != ExpertsW8a8Tiles::Rows128Barrier;
     p.gate_up_ahead = tiles == ExpertsW8a8Tiles::Rows128Ahead;
     p.gate_up_threads = kExpertsGateUp128Threads;
     p.gate_up = Grid{gate_up_blocks, items128, 1};
+    if ((tiles == ExpertsW8a8Tiles::Rows128Split || tiles == ExpertsW8a8Tiles::Rows128Hybrid) &&
+        experts_ctas_by_shared(d, kExpertsGateUpSplitSmemBytes) >= 1) {
+      p.gate_up_fed = tiles == ExpertsW8a8Tiles::Rows128Split ? 16 : 8;
+      p.gate_up_threads = kExpertsGateUpSplitThreads;
+    }
   } else {
     p.gate_up = Grid{gate_up_blocks, 2 * items128, 1};
   }
@@ -690,6 +946,93 @@ inline int32_t hc8_down_split(const DeviceRecord &d, int32_t rows, int32_t rank)
   return split;
 }
 
+// GitHub #958, round 3: the down product's forms. Square: the 64 x 64 tile above, its K split over `split`
+// CTAs (hc8_down_split), their partials summed by the tile's last CTA from global memory or, a split of
+// kHc8Segments on a narrow call, across a cluster. Wide: 128 outputs and 128 or 64 rows a tile, one K
+// sub-segment a CTA, the tile's kHc8Segments CTAs one cluster summing their partials across its shared
+// memory (compute capability 9.0 and up), one CTA an SM (three 128-byte K stages: 96 or 72 KiB).
+enum class Hc8DownForm : int32_t { Square = 0, Wide128 = 1, Wide64 = 2 };
+inline constexpr int32_t kHc8WideOutputs = 128;
+
+// What the runtime reports of the down kernels on the device, read beside the record: how many clusters of
+// kHc8Segments CTAs each form runs at once (cudaOccupancyMaxActiveClusters; 0 below compute capability 9.0
+// or with no image).
+struct Hc8DownClusters {
+  int32_t square = 0, wide128 = 0, wide64 = 0;
+};
+
+struct Hc8DownPlan {
+  Hc8DownForm form = Hc8DownForm::Square;
+  int32_t split = 1;     // CTAs a tile's K is split over (kHc8Segments for a wide form)
+  bool cluster = false;  // the tile's CTAs one cluster, summing their partials in shared memory
+};
+
+// The shared-memory bytes a down CTA of a bm x bn tile moves for each byte of K it runs, its warps bm / 32 x 4:
+// the stage written once (bm + bn), each warp's ldmatrix of its rows of A (4 x bm in all) and of B (bm / 32 x
+// bn). Square 512, wide 128 x 128 1,280, wide 64 x 128 704, against 4,096, 16,384 and 8,192 MMA products.
+constexpr int64_t hc8_down_smem_per_k(int32_t bm, int32_t bn) {
+  return 5 * static_cast<int64_t>(bm) + static_cast<int64_t>(bn) + static_cast<int64_t>(bm / 32) * bn;
+}
+
+// The down form and split for a call of `rows` rows (rank x width, the codes' bytes a row): the one whose
+// busiest SM moves the fewest bytes through its shared memory -- its CTAs on that SM, from the CTAs (or the
+// clusters, `clusters`) the card runs at once, times the bytes each moves; a square split's last CTA adds its
+// copy and read of the tile's kHc8Segments partials -- the square one on a tie, then the wide 64 x 128 one.
+// The square form's split and cluster as hc8_down_split and #943 had them: a split of kHc8Segments sums
+// across a cluster where every tile's cluster runs at once and the grid gives no SM two CTAs. A wide form
+// only where every one of its clusters runs at once (one round: #958's timed session measured that, the
+// 128 x 128 tile at 1,024 rows and the 64 x 128 one at 512 faster than the square one on the RTX 5090, 15.3
+// and 9.3 us against 20.1 and 14.5; a card holding fewer clusters is not measured) and the rank is whole wide
+// tiles.
+inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t rank, int32_t width,
+                                 const Hc8DownClusters &clusters) {
+  const int64_t sms = d.sms > 1 ? d.sms : 1;
+  const auto ceil_div = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
+  Hc8DownPlan square;
+  square.split = hc8_down_split(d, rows, rank);
+  const int64_t tiles = static_cast<int64_t>(rank / kHc8DownOutputs) * ceil_div(rows, kHc8DownRows);
+  const int64_t ctas = tiles * square.split;
+  square.cluster = square.split == kHc8Segments && clusters.square > 0 && tiles <= clusters.square && ctas <= sms;
+  int64_t best = ceil_div(ctas, sms) * (width / square.split) * hc8_down_smem_per_k(kHc8DownRows, kHc8DownOutputs);
+  if (square.split > 1 && !square.cluster) best += 2 * kHc8Segments * kHc8DownRows * kHc8DownOutputs * 4;
+  Hc8DownPlan plan = square;
+  if (d.major < 9 || rank % kHc8WideOutputs != 0) return plan;
+  const struct {
+    Hc8DownForm form;
+    int32_t bm, at_once;
+  } wide[] = {{Hc8DownForm::Wide64, 64, clusters.wide64}, {Hc8DownForm::Wide128, 128, clusters.wide128}};
+  for (const auto &w : wide) {
+    const int64_t needed = static_cast<int64_t>(rank / kHc8WideOutputs) * ceil_div(rows, w.bm);
+    if (w.at_once <= 0 || needed > w.at_once) continue;
+    const int64_t cost = ceil_div(needed * kHc8Segments, sms) * (width / kHc8Segments) * hc8_down_smem_per_k(w.bm, kHc8WideOutputs);
+    if (cost < best) {
+      best = cost;
+      plan.form = w.form;
+      plan.split = kHc8Segments;
+      plan.cluster = true;
+    }
+  }
+  return plan;
+}
+
+// GitHub #958, round 3: the rows of a mix's prompt wave (hc.cu), the scratch the load plans holding
+// kHcMixWaveRows (and the 8-bit kernels taking no more): the largest power of two up to it, 64 at least,
+// whose bytes the wave's norm moves through the L2 -- the residual read and written, y, the codes and the
+// normed rows, 60 KiB a row at Qwen4-35B-A3B's width -- fit the card's L2, so that the codes and normed rows
+// it writes are still there when the products read them. A MoE block's combine operands, read and zeroed
+// once, are not counted: on the RTX 5090, where with them a 1,024-row wave's 104 MiB pass its 96 MiB, #958's
+// timed session had 512-row waves 15% slower after a combine than 1,024-row ones. A card whose L2 is not
+// known keeps kHcMixWaveRows.
+inline constexpr int32_t kHcMixWaveRows = 1024;
+inline constexpr int64_t kHcWaveRowBytes = 60 * 1024;
+inline int32_t hc_mix_wave_rows(const DeviceRecord &d) {
+  if (d.l2_bytes <= 0) return kHcMixWaveRows;
+  const int64_t per_row = kHcWaveRowBytes;
+  int32_t wave = kHcMixWaveRows;
+  while (wave > 64 && wave * per_row > d.l2_bytes) wave /= 2;
+  return wave;
+}
+
 // The up product's CTAs a 64-row tile: as many as fill the card's resident slots (two CTAs an SM), at
 // most hidden / 32, each a contiguous run of the tile's hidden / 16 half tiles (GitHub #958).
 inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden) {
@@ -697,6 +1040,21 @@ inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden
   const int32_t row_tiles = (rows + kHc8UpRows - 1) / kHc8UpRows;
   const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
   return slots < 1 ? 1 : slots < columns ? slots : columns;
+}
+
+// GitHub #960: the most CTAs an up launch that writes x's codes takes, CTAs that wait for each other (the
+// plan's own grids take at most two an SM: 340 on the RTX 5090).
+inline constexpr int32_t kHc8UpMaxCodesCtas = 1024;
+
+// GitHub #960: whether an up call of `rows` rows over `groups` CTAs a row tile (0: hc8_up_groups') can
+// write x's FP8 codes: each CTA of a row tile waits for the tile's others, so every CTA of the launch
+// must be on the card at once, no more than `ctas_per_sm` (the kernel's occupancy, the runtime's figure)
+// times its SMs, and no more than kHc8UpMaxCodesCtas. The plan's own grid always fits where two CTAs
+// share an SM (at most two an SM over the row tiles, or one CTA a tile).
+inline bool hc8_up_codes_fit(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t groups, int32_t ctas_per_sm) {
+  const int32_t count = groups > 0 ? groups : hc8_up_groups(d, rows, hidden);
+  const int32_t grid = count * ((rows + kHc8UpRows - 1) / kHc8UpRows);
+  return count >= 1 && grid <= ctas_per_sm * (d.sms > 1 ? d.sms : 1) && grid <= kHc8UpMaxCodesCtas;
 }
 
 // ---- the hyper-connection mixes' prompt norm (flash_next/hc.cu's hc_row_norm_loop) ----------------

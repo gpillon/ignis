@@ -1262,6 +1262,8 @@ mod tests {
                     // GitHub #949: in groups of 4 or 8.
                     "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)4>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
                     "void ignis::flash_next::sparse::<unnamed>::union_prompt_attend_kernel<(int)8>(ignis::flash_next::sparse::<unnamed>::AttendArgs, ignis::flash_next::sparse::PromptRows, int)",
+                    // GitHub #960: the gate writing the o projection's FP8 activations.
+                    "void ignis::flash_next::qsa::<unnamed>::gate_codes_kernel<(int)2>(const __nv_bfloat16 *, __nv_bfloat16 *, bool, unsigned char *, float *)",
                 ],
             ),
             (
@@ -1269,6 +1271,8 @@ mod tests {
                 &[
                     "void ignis::flash_next::gdn::<unnamed>::conv_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, const int *, int, int, int, bool)",
                     "ignis::flash_next::gdn::<unnamed>::gated_norm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, float, __nv_bfloat16 *, int)",
+                    // GitHub #960: the gated norm writing the out projection's FP8 activations.
+                    "void ignis::flash_next::gdn::<unnamed>::gated_norm_codes_kernel<(int)32>(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, float, __nv_bfloat16 *, unsigned char *, float *)",
                     "gdn_split_conv_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *)",
                     // A one-token call's recurrence, the vendored snapshot form: no prompt's prefill.
                     "void ninfer::ops::detail::gated_delta_net::recurrent_snapshot_kernel<(bool)1, (bool)0>(ninfer::ops::detail::gated_delta_net::SnapshotAccess<(bool)1, (bool)0>)",
@@ -1287,8 +1291,12 @@ mod tests {
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
                     // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
-                    // GitHub #957, round 2: its persistent form, the five dense products' route.
-                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
+                    // GitHub #957, round 2: its persistent form, the five dense products' route; round 3: on TMA
+                    // boxes (the default), on the loaders' copies (IGNIS_FP8_W8A8_TMA=0) and its six-bit form, the
+                    // loaders decoding the codes (behind IGNIS_FP8_W8A8_F6_LOADER=1).
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)0, (bool)1>(ignis_image::<unnamed>::GemmPersistentArgs, ignis_image::<unnamed>::PersistentMaps)",
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)0, (bool)0>(ignis_image::<unnamed>::GemmPersistentArgs, ignis_image::<unnamed>::PersistentMaps)",
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)1, (bool)0>(ignis_image::<unnamed>::GemmPersistentArgs, ignis_image::<unnamed>::PersistentMaps)",
                     // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
                     "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
                 ],
@@ -1304,6 +1312,8 @@ mod tests {
                     // GitHub #959 round 3: its 128-row tiles.
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_gate_up128_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_down128_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
+                    // Round 4: its 128-row gate/up with its warps split.
+                    "void ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_gate_up_split128_kernel<(int)16>(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::group_scan_kernel(int, unsigned int *, unsigned int *, unsigned int *, int2 *)",
                     "void ignis_moe::<unnamed>::combine_kernel<(int)2048>(long long *, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *)",
                 ],
@@ -1315,6 +1325,10 @@ mod tests {
                     "void ignis::flash_next::<unnamed>::hc_overlap_up<ignis::flash_next::<unnamed>::OverlapDims<(int)2048, (int)256, (int)3, (int)4>, (int)1, (bool)0, (bool)1>(const unsigned char *, const __nv_bfloat16 *)",
                     "ignis::flash_next::<unnamed>::hc_norm_inject(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, float *, const __nv_bfloat16 *, const float *, int, int, float)",
                     "void ignis::flash_next::<unnamed>::hc_row_norm<(int)2048, (int)1, (ignis::flash_next::<unnamed>::PendingKind)2, (bool)0>(ignis::flash_next::<unnamed>::RowNormArgs)",
+                    // GitHub #960: the 8-bit up product writing x's FP8 activations too.
+                    "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_up_kernel<(bool)0, (bool)0, (bool)1>(ignis::flash_next::hc_prompt8::Up, int, int)",
+                    // GitHub #958 round 3: the 8-bit down product's wide tile.
+                    "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_down_wide_kernel<(bool)0, (int)128>(ignis::flash_next::hc_prompt8::Down)",
                 ],
             ),
             (
