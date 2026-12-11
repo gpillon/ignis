@@ -68,8 +68,9 @@ namespace ignis::flash_next {
 namespace {
 
 // Rows a mix processes at once: its scratch is a few of these rows' streams,
-// so a prefill chunk of any width needs at most this many rows of it.
-constexpr int32_t kWaveRows = 1024;
+// so a prefill chunk of any width needs at most this many rows of it. GitHub #958, round 3: a prompt
+// call's waves are prompt_wave's, at most this many.
+constexpr int32_t kWaveRows = launch_plan::kHcMixWaveRows;
 constexpr int32_t kThreads = 256;
 constexpr int32_t kWarps = kThreads / 32;
 // The norm's per-stream inject partials hold one accumulator per stream, and
@@ -1724,6 +1725,9 @@ enum LoopAhead : int32_t { kLoadAtRow = 0, kAheadRegisters = 1, kAheadCopy = 2 }
 
 template <int32_t kCodes, PendingKind kPending, int32_t kAhead>
 __global__ void __launch_bounds__(kLoopThreads, 1) hc_row_norm_loop(const RowNormArgs a) {
+  // GitHub #958, round 3: the 8-bit down launch after it may start (its programmatic dependent): it waits
+  // for this launch before reading anything it writes, and takes an SM only as this launch's CTAs leave.
+  ignis::pdl::launch_dependents();
   constexpr int32_t kStreams = kDecodeStreams;
   constexpr bool kInt8 = kCodes == 2;
   extern __shared__ uint4 loop_smem[];
@@ -2106,6 +2110,20 @@ std::atomic<bool> g_row_loop{true};
 std::atomic<int32_t> g_row_loop_ctas{0};
 std::atomic<int32_t> g_row_loop_ahead{-1};
 
+// GitHub #958, round 3: fn_hc_set_wave_plan's overrides: a prompt call's wave rows (0: the plan's), and
+// whether an 8-bit wave's down launch is the norm launch's programmatic dependent.
+std::atomic<int32_t> g_wave_rows{0};
+std::atomic<bool> g_down_dependent{true};
+
+// The rows of a prompt call's waves: launch_plan.h's hc_mix_wave_rows for the current device, or
+// fn_hc_set_wave_plan's.
+int32_t prompt_wave() {
+  if (const int32_t rows = g_wave_rows.load(std::memory_order_relaxed); rows > 0) return std::min(rows, kWaveRows);
+  launch_plan::DeviceRecord card;
+  if (launch_plan::current_device_record(&card) != nullptr) return kWaveRows;
+  return launch_plan::hc_mix_wave_rows(card);
+}
+
 // Per device and loop form (loop_form): its CTAs an SM as the runtime reported them at fn_hc_prepare;
 // 0 before it, or where the form's shared memory does not fit the card.
 constexpr int kLoopDevices = 64;
@@ -2384,6 +2402,11 @@ void fn_hc_set_row_norm_loop(bool on, int32_t ctas, int32_t ahead) {
   g_row_loop_ahead.store(ahead, std::memory_order_relaxed);
 }
 
+void fn_hc_set_wave_plan(int32_t rows, bool dependent_down) {
+  g_wave_rows.store(rows, std::memory_order_relaxed);
+  g_down_dependent.store(dependent_down, std::memory_order_relaxed);
+}
+
 std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows) {
   const auto wave = static_cast<std::size_t>(std::min(rows, kWaveRows));
   const auto width = static_cast<std::size_t>(g.residual_width());
@@ -2521,7 +2544,7 @@ bool folds_inject_in_overlap(const Geometry &g, const HcWeights &w, const Pendin
 // over the residual (77 us at Qwen4-35B-A3B's 2,048 rows, the norm's two waves 49 us) gone, the norm
 // with it 68 us (#879's microbenchmark, the residual past the L2 as the sublayer leaves it).
 bool folds_inject_in_prefill(const PendingInject &pending, int32_t rows, int32_t launch_rows) {
-  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : kWaveRows);
+  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : prompt_wave());
   return pending.pending() && wave >= kPrefillFusedRows && g_prefill_fused.load(std::memory_order_relaxed);
 }
 
@@ -2535,7 +2558,7 @@ bool folds_combine_in_prefill(const Geometry &g, const HcWeights &w, const Pendi
   if (pending.acc == nullptr || eight_bit == PromptEightBit::Off || rows <= kDecodeRows || launch_rows != 0) {
     return false;
   }
-  const int32_t wave = std::min(rows, kWaveRows);
+  const int32_t wave = std::min(rows, prompt_wave());
   const int32_t last = rows - (rows - 1) / wave * wave;
   return prompt8_products(g, w, wave, eight_bit) && prompt8_products(g, w, last, eight_bit) &&
          row_norm_wave(g, true, wave);
@@ -2647,8 +2670,8 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
   const int32_t width = g.residual_width();
   auto scope = scratch.scope();
   // GitHub #838: a verify call's waves of launch_rows rows take the decode route, as its one-row
-  // calls do.
-  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : kWaveRows);
+  // calls do. GitHub #958, round 3: a prompt call's, prompt_wave's.
+  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : prompt_wave());
   auto *normed = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(static_cast<std::size_t>(wave) * width * 2).data);
   auto *up = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(static_cast<std::size_t>(wave) * width * 2).data);
   auto *down = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(static_cast<std::size_t>(wave) * g.hc_rank * 2).data);
@@ -2847,6 +2870,10 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
                         : static_cast<const void *>(fp8_scales(w.mix_down));
       d.partials = partials;
       d.act = act;
+      // GitHub #958, round 3: the norm launch just before it on `stream` lets it start early (the wide form
+      // loads its first weight stages during the norm's last CTAs); it waits for that launch before
+      // reading the codes.
+      d.dependent = g_down_dependent.load(std::memory_order_relaxed);
       if (!hc_prompt8::launch_down(eight_bit, d, stream)) {
         fn_set_error("fn_hc_mix: the 8-bit down product refused its call");
         return -1;
