@@ -79,6 +79,7 @@ pub fn render(record: &Record) -> String {
     }
     out.push_str(&stages_section(record));
     out.push_str(&moved_section(record));
+    out.push_str(&graphs_section(record));
     for (i, build) in record.builds.iter().enumerate() {
         if let Some(e) = record.starts.iter().filter(|s| s.build == i).find_map(|s| s.no_budget.as_ref()) {
             out.push_str(&format!("\n{} does not say where its time goes: {e}\n", build.name));
@@ -159,6 +160,12 @@ the work.\n\n| stage | class |",
         };
         out.push_str(&row("idle, waiting on the expert copies", "copies", &|r| format!(" {} | - |", share(r.idle_copies_ms, r))));
         out.push_str(&row("idle, nothing in flight", "fixed", &|r| format!(" {} | {} |", share(r.idle_ms, r), r.onto.as_ref().map_or("-".to_string(), |_| ms(r.idle_ms)))));
+        // GitHub #951: how its chunks ran, and the graphs' host time before their launches.
+        if reads.iter().any(|(_, r)| r.graphs.is_some()) {
+            out.push_str(&row("its prompt chunks, and the graphs' host time: capture + update + instantiation", "", &|r| {
+                format!(" {} | - |", r.graphs.map_or("-".to_string(), |g| g.say()))
+            }));
+        }
         let work = |r: &Read| r.stages.iter().map(|s| s.ms).sum::<f64>() + r.idle_ms;
         out.push_str(&row("the work: the stages and the idle time with nothing in flight", "", &|r| format!(" {} | {} |", ms(work(r)), projected(r.projected_work_ms()))));
         let gb = |bytes: Option<u64>| bytes.map_or("bytes not counted".to_string(), |b| format!("{:.1} GB", b as f64 / 1e9));
@@ -236,6 +243,49 @@ tokens it read (those it served from prompts read before left out), a build's st
         out.push_str(&format!("| the cold {}-token prompt read alone under the profiler |", grouped(u64::from(tokens))));
         for build in &record.builds {
             out.push_str(&format!(" {} |", read_of(build, tokens).map_or("-".to_string(), |(bytes, read)| per_token(bytes, read))));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// GitHub #951: how each build's server ran the prompt chunks it read, its
+/// starts together, by its counters: as one captured graph or kernel by
+/// kernel, and the host's time taking the graphs before their launches;
+/// then each cold prompt its start under the profiler read alone. Empty
+/// where no server counted any.
+fn graphs_section(record: &Record) -> String {
+    let mut kinds: Vec<&str> = Vec::new();
+    for moved in record.starts.iter().flat_map(|s| &s.moved).filter(|m| m.graphs.is_some()) {
+        if !kinds.contains(&moved.what.as_str()) {
+            kinds.push(&moved.what);
+        }
+    }
+    let read_of = |build: &Build, tokens: u32| build.kernels.as_ref().and_then(|k| k.reads.iter().find(|r| r.tokens == tokens)).and_then(|r| r.graphs);
+    let lengths: BTreeSet<u32> =
+        record.builds.iter().flat_map(|b| b.kernels.iter().flat_map(|k| k.reads.iter().filter(|r| r.graphs.is_some()).map(|r| r.tokens))).collect();
+    if kinds.is_empty() && lengths.is_empty() {
+        return String::new();
+    }
+    let mut out = "\n## The prompt chunks: graphed or eager\n\nHow each server ran the prompt chunks it read, by its counters: as one captured \
+graph or launched kernel by kernel, and the host's time taking the graphs before their launches (capturing, updating an exec in place, \
+instantiating one), a build's starts together.\n\n| prompts read |"
+        .to_string();
+    record.builds.iter().for_each(|b| out.push_str(&format!(" {} |", b.name)));
+    out.push_str(&format!("\n|---|{}\n", "--:|".repeat(record.builds.len())));
+    for kind in kinds {
+        out.push_str(&format!("| {kind} |"));
+        for build in 0..record.builds.len() {
+            let of = record.starts.iter().filter(|s| s.build == build).flat_map(|s| &s.moved).filter(|m| m.what == kind).filter_map(|m| m.graphs);
+            let cell = of.reduce(PromptGraphs::plus).map_or("-".to_string(), |g| g.say());
+            out.push_str(&format!(" {cell} |"));
+        }
+        out.push('\n');
+    }
+    for tokens in lengths {
+        out.push_str(&format!("| the cold {}-token prompt read alone under the profiler |", grouped(u64::from(tokens))));
+        for build in &record.builds {
+            out.push_str(&format!(" {} |", read_of(build, tokens).map_or("-".to_string(), |g| g.say())));
         }
         out.push('\n');
     }

@@ -136,18 +136,61 @@ Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, 
 Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t row_begin, int32_t rows,
              const __nv_bfloat16 *q, int32_t max_blocks, float *scores, int32_t score_stride,
              cudaStream_t stream);
+//          GitHub #950: a prompt chunk's rows (a lane's several tokens, not a verify pass) read their
+//          scores once (the ways below); a round's and a verify pass's in today's five passes.
+//          `paths`, when not null, counts the one-read rows by SelectPath (the benches' and tests').
 Status select_blocks(const Geometry &g, const Batch &batch, int32_t row_begin, int32_t rows,
                      const float *scores, int32_t score_stride, int32_t *tokens, int32_t *counts,
-                     cudaStream_t stream);
+                     cudaStream_t stream, int32_t *paths = nullptr);
+// The five passes on any call: four radix passes over a row's scores for its k-th largest, then one
+// writing the selected blocks. The one read's oracle (the same tokens and counts) and the bench's
+// reference.
+Status select_blocks_passes(const Geometry &g, const Batch &batch, int32_t row_begin, int32_t rows,
+                            const float *scores, int32_t score_stride, int32_t *tokens, int32_t *counts,
+                            cudaStream_t stream);
 
-// Prepare, score and select every row of the batch, in waves of at most the card's wave rows
-// (launch_plan.h's indexer_wave_rows) through scratch; out.tokens / out.counts are written at the
-// batch's global rows. A call whose batch.max_visible is at most dense_threshold() (prefill only) sets
-// out.dense and launches nothing.
+// GitHub #950: the one-read select's shape. A row of at most kResidentBlocks blocks holds its keys in
+// shared memory. A longer one samples select_sample_pieces runs of kSamplePiece consecutive blocks,
+// run i at select_sample_block, for the threshold that about 1,024 of its keys reach, and lists the
+// keys at or above it (kListCap at most) in its one read. A row the sample misjudges -- fewer than the
+// budget's blocks listed (underflow) or more than kListCap (overflow) -- goes on from the counts that
+// read took: a k-th largest of zero writes the tokens in one more read; else each further level of
+// the counts reads the row once more until its candidates fit the list (listed at level 1 or 2) or
+// the k-th largest is known in full (k-th at level 3). At most four reads and the sample.
+inline constexpr int32_t kResidentBlocks = 8192;
+inline constexpr int32_t kListCap = 2048;
+inline constexpr int32_t kSamplePiece = 8;  // one 32-byte sector of scores
+inline constexpr int32_t kSamplePieces = 256;
+__host__ __device__ inline int32_t select_sample_pieces(int32_t blocks) {
+  return blocks / 64 < kSamplePieces ? blocks / 64 : kSamplePieces;
+}
+__host__ __device__ inline int32_t select_sample_block(int32_t piece, int32_t pieces, int32_t blocks) {
+  return static_cast<int32_t>(static_cast<int64_t>(piece) * (blocks / kSamplePiece) / pieces) * kSamplePiece;
+}
+enum SelectPath : int32_t {
+  kSelectResident,    // held in shared memory
+  kSelectListed,      // listed above the sample's threshold
+  kSelectUnderflow,   // the sample misjudged its row: these also count one of the four below
+  kSelectOverflow,
+  kSelectZeroKth,
+  kSelectListLevel1,
+  kSelectListLevel2,
+  kSelectKthLevel3,
+  kSelectPaths
+};
+
+// Prepare, score and select every row of the batch, in waves of prompt_wave_rows (launch_plan.h's
+// indexer_wave_rows: a lane's rows as the card's L2 holds their scores, GitHub #950) through scratch,
+// within the scratch select_scratch_bytes reserves (a 256-row wave at the bound) or what the caller's
+// arena has free beyond it; out.tokens / out.counts are written at the batch's global rows. A call whose
+// batch.max_visible is at most dense_threshold() (prefill only) sets out.dense and launches nothing.
 Status select(const Geometry &g, const Paged &paged, const Rope &rope, const void *q_norm,
               const Batch &batch, const void *qk, Selection &out, ninfer::DeviceArena &scratch,
               cudaStream_t stream);
 std::size_t select_scratch_bytes(const Geometry &g, int32_t rows, int32_t max_visible);
+// GitHub #950: the rows of select()'s waves for a lane of `rows` rows whose blocks number at most
+// `max_blocks`, on the current card, within `room` bytes of scratch for a wave's queries and scores.
+int32_t prompt_wave_rows(const Geometry &g, int32_t rows, int32_t max_blocks, std::size_t room = SIZE_MAX);
 
 // [indexer_entry.cu] fn_indexer_select's body on the section `paged`: the projection of x, a verify
 // call's raw keys to its records (attention layer `attn_ordinal`'s), append_keys, then select. 0, or

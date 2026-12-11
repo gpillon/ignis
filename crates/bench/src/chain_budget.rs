@@ -64,7 +64,9 @@ const GROUPS: [(&str, Class, &[&str]); 20] = [
     ("KV cache: reading", Class::Compute, &["hq_rows"]),
     // GitHub #929: the hyper-connections' norms, reductions and injections read and write rows; their
     // products are tiles.
-    ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
+    // GitHub #958: the prompt waves' norm on one CTA a row (hc_row_norm) reads and writes rows too, and with
+    // it the MoE combine it folds on the 8-bit route.
+    ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_row_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
     ("hyper-connections", Class::Compute, &["::hc_"]),
     // The GDN decode chain's projections and out projection (GitHub #819) are its FP8 GEMVs, the
     // convolution and the gating riding the first one's epilogue. GitHub #947: the W8A8 products on FP8
@@ -463,6 +465,60 @@ pub struct Read {
     /// how many ran: copy kernels and host-to-device copies.
     pub copies_ms: f64,
     pub copies: u64,
+    /// GitHub #951: how its prompt chunks ran, by the server's counters
+    /// around it; none from a server without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphs: Option<PromptGraphs>,
+}
+
+/// GitHub #951: how a server ran the prompt chunks of what it read, by its
+/// counters around it (`ignis_prefill_chunks_total`,
+/// `ignis_prefill_graph_*`): as one captured graph or launched kernel by
+/// kernel, the graphs that failed, and the host's time taking the graphs
+/// before their launches, ms: capturing, updating an exec in place,
+/// instantiating one. The card has nothing of the chunk in flight then.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptGraphs {
+    pub graphed: u64,
+    pub eager: u64,
+    pub failed: u64,
+    pub capture_ms: f64,
+    pub update_ms: f64,
+    pub instantiate_ms: f64,
+}
+
+impl PromptGraphs {
+    /// The graphs' host time, every part.
+    pub fn host_ms(&self) -> f64 {
+        self.capture_ms + self.update_ms + self.instantiate_ms
+    }
+
+    /// Two readings together.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            graphed: self.graphed + other.graphed,
+            eager: self.eager + other.eager,
+            failed: self.failed + other.failed,
+            capture_ms: self.capture_ms + other.capture_ms,
+            update_ms: self.update_ms + other.update_ms,
+            instantiate_ms: self.instantiate_ms + other.instantiate_ms,
+        }
+    }
+
+    /// As a table's cell: `4 graphed, 1 eager; 23 ms (18 + 4 + 1)`, the
+    /// failures where there were any.
+    pub fn say(&self) -> String {
+        let failed = if self.failed > 0 { format!(", {} failed", self.failed) } else { String::new() };
+        format!(
+            "{} graphed, {} eager{failed}; {:.0} ms ({:.0} + {:.0} + {:.0})",
+            self.graphed,
+            self.eager,
+            self.host_ms(),
+            self.capture_ms,
+            self.update_ms,
+            self.instantiate_ms
+        )
+    }
 }
 
 impl Read {
@@ -663,6 +719,7 @@ fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], 
         idle_ms: ms((idle_all - idle_copies) as f64),
         copies_ms: ms(in_flight.iter().map(|(s, e)| e - s).sum::<u64>() as f64),
         copies,
+        graphs: None,
     })
 }
 
@@ -1143,7 +1200,9 @@ mod tests {
                 "attention: QSA indexer",
                 &[
                     "void ignis::flash_next::indexer::<unnamed>::score_kernel<(int)16, (int)4>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, int, float, float *, int)",
-                    "ignis::flash_next::indexer::<unnamed>::select_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
+                    "ignis::flash_next::indexer::<unnamed>::select_passes_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
+                    // GitHub #950: a prompt chunk's select, one read of each row's scores.
+                    "ignis::flash_next::indexer::<unnamed>::select_once_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
                     "ignis::flash_next::indexer::<unnamed>::queries_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Rope, const __nv_bfloat16 *, const __nv_bfloat16 *, int, int, float)",
                     // GitHub #931: the prompt's scores on the tensor cores.
                     "ignis::flash_next::indexer::<unnamed>::score_mma_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int)",
@@ -1205,6 +1264,7 @@ mod tests {
                     "void ignis::flash_next::hc_prefill::<unnamed>::up_kernel<ignis::flash_next::hc_prefill::<unnamed>::Tile<(int)128, (int)128, (int)2, (int)4, (int)3, (int)2, (int)32>>(const __nv_bfloat16 *, int, int, int)",
                     "void ignis::flash_next::<unnamed>::hc_overlap_up<ignis::flash_next::<unnamed>::OverlapDims<(int)2048, (int)256, (int)3, (int)4>, (int)1, (bool)0, (bool)1>(const unsigned char *, const __nv_bfloat16 *)",
                     "ignis::flash_next::<unnamed>::hc_norm_inject(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, float *, const __nv_bfloat16 *, const float *, int, int, float)",
+                    "void ignis::flash_next::<unnamed>::hc_row_norm<(int)2048, (int)1, (ignis::flash_next::<unnamed>::PendingKind)2, (bool)0>(ignis::flash_next::<unnamed>::RowNormArgs)",
                 ],
             ),
             (
@@ -1255,6 +1315,8 @@ mod tests {
         // The norms of the hyper-connections are carried by the memory's bandwidth, their products by waves.
         assert_eq!(entry_of("ignis::flash_next::<unnamed>::hc_reduce(const __nv_bfloat16 *, int)").1, Class::Memory);
         assert_eq!(entry_of(families[8].1[0]).1, Class::Compute);
+        // GitHub #958: the norm on one CTA a row, the combine folded in, by the memory's bandwidth.
+        assert_eq!(entry_of(families[8].1[3]).1, Class::Memory);
         // GitHub #930: the router's tensor-core product is carried by its waves, the FP32 route's by the
         // memory's bandwidth; one "router" in the tables either way.
         assert_eq!(entry_of(families[0].1[3]).1, Class::Compute);

@@ -51,7 +51,9 @@ void fn_hc_set_overlap_dependent(bool on);
 // first): where the device holds their image, a wave of 65 rows or more at Flash-Next's or
 // Qwen4-35B-A3B's geometry with FP8 projections runs mix_down and mix_up with the activation and the
 // reduce in their epilogues, two launches where there were four; elsewhere, or unprepared, through
-// fn_linear as before. The same bits either way.
+// fn_linear as before. The same bits either way. GitHub #958: and the prompt waves' norm on one CTA a
+// row (fn_hc_set_row_norm) takes the least shared memory, so the L1 keeps its weights; unprepared it
+// runs at the device's default carveout, the same bits.
 void fn_hc_prepare();
 
 // GitHub #943: configures the device for the 8-bit prompt products in `format` (hc_prompt8.h), once
@@ -67,6 +69,22 @@ bool fn_hc_prepare_eight_bit(PromptEightBit format);
 // The same bits either way.
 void fn_hc_set_prefill_fused(bool on);
 
+// GitHub #958: for the tests and benches: off, a prompt wave's norm runs as before, one CTA a (row,
+// stream) writing the normed rows, which the 8-bit up product reads, and a pending combine on its own
+// first; on (the default), one CTA a row and all its streams, y loaded once a row: on an 8-bit call's
+// waves (Qwen4-35B-A3B) it also takes a pending combine inside its load (fn_hc_mix_after); on a 16-bit
+// wave of 65 rows or more (either model, the prefill route's fusions on) it replaces the norm of before
+// launch for launch. Either way it writes the normed rows, which the up product reads. The same bits
+// either way.
+void fn_hc_set_row_norm(bool on);
+// GitHub #958: for the tests and benches: on, an 8-bit call's norm on one CTA a row writes each (row,
+// stream)'s inverse RMS instead of the normed rows and the up product rebuilds them from the residual
+// (hc_prompt8.h's Up::residual); off (the default), it writes them and the up product reads them.
+// #958's timed session (RTX 5090, a 1,024-row wave): the rebuild cost the up product 4.8 us against the
+// 1.5-3.5 us the norm's stores took, so it stays off; kept for the owner's review of that no-go. The
+// same bits either way.
+void fn_hc_set_row_norm_rebuild(bool on);
+
 // hidden_s += y * inj_s for every stream, in place, in BF16 (each product and
 // each sum rounded, as the reference's bf16 ops do).
 int32_t fn_hc_inject(const Geometry &g, const void *y, const float *inj, int32_t rows, void *hidden,
@@ -74,7 +92,8 @@ int32_t fn_hc_inject(const Geometry &g, const void *y, const float *inj, int32_t
 
 // The inject a sublayer leaves for the next mix (GitHub #306, step 2): hidden_s += y * inj_s, y
 // the sublayer's BF16 output -- or, with `acc`, the MoE combine's, ignis_moe_combine(acc, shared,
-// x, w_gate) written to `y` first. `inj` is the injection weights of the mix before the sublayer.
+// x, w_gate) written to `y` first (on an 8-bit prompt call's waves combined inside the norm instead,
+// `y` not written: GitHub #958). `inj` is the injection weights of the mix before the sublayer.
 struct PendingInject {
   void *y = nullptr;           // BF16 [rows][hidden]
   const float *inj = nullptr;  // fp32 [rows][streams]; null: nothing pending
@@ -92,7 +111,9 @@ struct PendingInject {
 // launch the same way up to four rows on Qwen4-35B-A3B and two on Flash-Next, and a combine and its
 // inject run in one launch before the mix, up to the decode route's rows. From 65 rows, past every
 // verify round's (a prompt chunk's waves, GitHub #879), the combine runs on its own and the inject
-// inside each wave's norm. All of it the same bits
+// inside each wave's norm; on an 8-bit call (`eight_bit`, GitHub #958) the combine runs inside each
+// wave's norm too, which zeroes the accumulator and does not write y (fn_hc_set_row_norm). All of it
+// the same bits (x, the injection weights, the residual, the accumulator)
 // as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
 // else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x. `launch_rows`
 // and `eight_bit`: fn_hc_mix's.

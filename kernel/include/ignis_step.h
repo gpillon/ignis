@@ -1191,13 +1191,15 @@ struct ignis_prefill_graph_stats {
   uint32_t on;                /* 1 while the load's chunks run as graphs */
   uint32_t slots;             /* the shapes kept, one exec each */
   char off_reason[256];       /* why a failed graph turned them off, NUL-terminated; empty while on */
+  uint64_t eager;             /* GitHub #951: chunks whose forward ran eagerly, a failed graph's among them */
 };
 #ifdef __cplusplus
 /* Both sides pin the layout (here, and crates/core/src/step_abi.rs's mirror
  * test, on CPU). */
-static_assert(sizeof(struct ignis_prefill_graph_stats) == 336 &&
+static_assert(sizeof(struct ignis_prefill_graph_stats) == 344 &&
                   offsetof(struct ignis_prefill_graph_stats, on) == 72 &&
-                  offsetof(struct ignis_prefill_graph_stats, off_reason) == 80,
+                  offsetof(struct ignis_prefill_graph_stats, off_reason) == 80 &&
+                  offsetof(struct ignis_prefill_graph_stats, eager) == 336,
               "ignis_prefill_graph_stats drifted from crates/core/src/step_abi.rs IgnisPrefillGraphStats");
 #endif
 int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, struct ignis_prefill_graph_stats *out);
