@@ -1,0 +1,239 @@
+// ignis kernel leaf: the device record and the launch plans of spec #954's prompt kernels -- OURS
+// (GitHub #955).
+//
+// A card's properties are read once per device into one record (device_record.cu), and the launch
+// plan of each kernel spec #954 changes is a pure function of it: the QSA indexer's wave and its prompt
+// score's grid (flash_next/indexer.cu), the dense products' 16-bit route (fp8_linear.cu's portable
+// form, fp8_linear_tiled.cu's tiles), their FP8 route's tile (image/fp8_gemm.cu), the trellis experts'
+// 8-bit prompt route (moe_prefill_w8a8.cu) and the QSA sparse attend's prompt forms
+// (flash_next/qsa_sparse.cu). A plan reads the card from its record alone, never a constant tuned on
+// one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
+// #955 moved each plan here as it was: on every card each gives the grid its kernel launched before.
+//
+// Host code with no CUDA header, so that test builds linked against nothing. A kernel's shape that a
+// plan reads (a tile's rows and tokens) is a constant here, and the kernel's source asserts its own
+// against it.
+#ifndef IGNIS_LAUNCH_PLAN_H
+#define IGNIS_LAUNCH_PLAN_H
+
+#include "ignis_image_gemm.h"  // IGNIS_IMAGE_TILE_*
+
+#include <cstdint>
+
+namespace ignis::launch_plan {
+
+// ---- the device record ----------------------------------------------------------------------------
+
+// What a launch plan may read of a card.
+struct DeviceRecord {
+  int32_t sms = 0;          // multiprocessors
+  int64_t l2_bytes = 0;     // the L2 cache's size
+  int32_t smem_per_sm = 0;  // shared memory an SM holds, in bytes
+  int32_t major = 0;        // compute capability
+  int32_t minor = 0;
+};
+
+// [device_record.cu] The record of `device`, read on the first call for it and kept: the CUDA
+// runtime's attribute queries, which create no context. nullptr, or why the card did not say.
+// Thread-safe; after the first call for a device an atomic load, so it costs nothing at a launch, but
+// make that first call at load, outside any stream capture.
+const char *device_record(int device, DeviceRecord *out);
+// The current device's (cudaGetDevice).
+const char *current_device_record(DeviceRecord *out);
+
+// A launch's grid.
+struct Grid {
+  uint32_t x = 1, y = 1, z = 1;
+};
+
+// ---- the QSA indexer (flash_next/indexer.cu) -------------------------------------------------------
+
+// The rows of a wave: select() prepares, scores and selects a batch's rows in waves of at most this
+// many, its scratch (select_scratch_bytes) holding one wave's queries and scores. 256 on every card
+// (#931's constant; #950 sizes it from the record).
+inline int32_t indexer_wave_rows(const DeviceRecord &) { return 256; }
+
+// The prompt score's tile on the tensor cores: a CTA's rows, and the key blocks of each of its stages.
+inline constexpr int32_t kIndexerScoreRows = 64;
+inline constexpr int32_t kIndexerScoreBlocks = 32;
+
+struct IndexerScoreGrid {
+  uint32_t x = 1, y = 1;  // stage groups x row tiles
+  int32_t span = 1;       // the stages each CTA walks
+};
+
+// The prompt score's grid for `rows` rows whose blocks are bounded by `bound_blocks`: one wave of CTAs
+// on the card, `ctas_per_sm` of them an SM (the kernel's occupancy, which the runtime reports), each
+// walking `span` consecutive stages of its row tile.
+inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows,
+                                           int32_t bound_blocks) {
+  const int32_t stages_raw = (bound_blocks + kIndexerScoreBlocks - 1) / kIndexerScoreBlocks;
+  const int32_t stages = stages_raw > 1 ? stages_raw : 1;
+  const int32_t row_tiles = (rows + kIndexerScoreRows - 1) / kIndexerScoreRows;
+  const int64_t room = static_cast<int64_t>(d.sms) * ctas_per_sm;
+  IndexerScoreGrid g;
+  g.span = static_cast<int32_t>((static_cast<int64_t>(stages) * row_tiles + room - 1) / room);
+  g.x = static_cast<uint32_t>((stages + g.span - 1) / g.span);
+  g.y = static_cast<uint32_t>(row_tiles);
+  return g;
+}
+
+// ---- the dense products' 16-bit route (fp8_linear.cu, fp8_linear_tiled.cu) -------------------------
+
+// The tiled form's tiles (GitHub #822), largest first: tokens (BM) x outputs (BN) a CTA. The indices
+// are fp8_linear_internal.cuh's Fp8Tile.
+inline constexpr int32_t kFp8LinearTile128x128 = 0;
+inline constexpr int32_t kFp8LinearTile64x64 = 1;
+inline constexpr int32_t kFp8LinearTile32x64 = 2;
+inline constexpr int32_t kFp8LinearTiles = 3;
+inline constexpr uint32_t kFp8LinearTileTokens[kFp8LinearTiles] = {128, 64, 32};
+inline constexpr uint32_t kFp8LinearTileOutputs[kFp8LinearTiles] = {128, 64, 64};
+
+// The tile a call of `rows` outputs x `tokens` tokens takes: the largest no taller than twice the
+// call's tokens whose grid gives the SMs at least 0.6 CTA each, else the smallest. The rule that picked
+// the fastest tile of each dense FP8 call of #822's sweep, within noise.
+inline int32_t fp8_linear_tile(const DeviceRecord &d, uint32_t rows, uint32_t tokens) {
+  constexpr uint32_t kTallest = 2;
+  constexpr uint64_t kFillTenths = 6;
+  const uint64_t sms = static_cast<uint64_t>(d.sms);
+  for (int32_t t = 0; t < kFp8LinearTiles - 1; ++t) {
+    const uint32_t bm = kFp8LinearTileTokens[t], bn = kFp8LinearTileOutputs[t];
+    const uint64_t tiles = static_cast<uint64_t>((rows + bn - 1) / bn) * ((tokens + bm - 1) / bm);
+    if (bm <= kTallest * tokens && tiles * 10 >= sms * kFillTenths) return t;
+  }
+  return kFp8LinearTile32x64;
+}
+
+// The portable form's CTA (fp8_mma_kernel): 128 tokens x 128 outputs, 64 gate and 64 up outputs in the
+// SwiGLU form, one CTA an SM (its SwiGLU epilogue's tile sizes the shared memory of both).
+inline constexpr uint32_t kFp8LinearPortableTokens = 128;
+inline constexpr uint32_t kFp8LinearPortableOutputs = 128;
+
+// The portable form's grid for `rows` outputs (of each of gate and up in the SwiGLU form) x `tokens`.
+inline Grid fp8_linear_portable_grid(const DeviceRecord &, bool swiglu, uint32_t rows, uint32_t tokens) {
+  const uint32_t outputs = swiglu ? kFp8LinearPortableOutputs / 2 : kFp8LinearPortableOutputs;
+  Grid g;
+  g.x = (rows + outputs - 1) / outputs;
+  g.y = (tokens + kFp8LinearPortableTokens - 1) / kFp8LinearPortableTokens;
+  return g;
+}
+
+// ---- the dense products' FP8 route (image/fp8_gemm.cu) ---------------------------------------------
+
+// The tiles the rule picks among (GitHub #941): tokens (BM) x outputs (BN) a CTA, and the inputs a
+// 128-byte stage takes.
+inline constexpr uint32_t kFp8GemmTileTokens[3] = {128, 64, 32};  // IGNIS_IMAGE_TILE_128X128, 64X64, 32X64
+inline constexpr uint32_t kFp8GemmTileOutputs[3] = {128, 64, 64};
+inline constexpr uint32_t kFp8GemmNarrowTokens = 128;  // IGNIS_IMAGE_TILE_128X112_K128
+inline constexpr uint32_t kFp8GemmNarrowOutputs = 112;
+inline constexpr uint32_t kFp8GemmWideStageInputs = 128;
+
+// The tile a call of `tokens` x `rows` outputs takes on `sms` SMs (ignis_image_gemm_pick_tile, whose
+// C signature takes the SM count): #822's rule over 128 x 128, 64 x 64 and 32 x 64; 128 x 128 tiles
+// no more than the SMs run a CTA alone on each SM, on 128-byte stages, and on 128 x 112 where its
+// tiles are no more than the SMs either.
+inline uint32_t fp8_gemm_pick(uint32_t sms, uint32_t tokens, uint32_t rows) {
+  constexpr uint64_t kTallest = 2;
+  constexpr uint64_t kFillTenths = 6;
+  constexpr uint32_t kPicked = IGNIS_IMAGE_TILE_32X64 + 1;
+  for (uint32_t t = 0; t + 1 < kPicked; ++t) {
+    const uint64_t bm = kFp8GemmTileTokens[t], bn = kFp8GemmTileOutputs[t];
+    const uint64_t tiles = (rows + bn - 1) / bn * ((tokens + bm - 1) / bm);
+    if (bm <= kTallest * tokens && tiles * 10 >= static_cast<uint64_t>(sms) * kFillTenths) {
+      if (t != IGNIS_IMAGE_TILE_128X128 || tiles > sms) return t;
+      const uint64_t narrow = (rows + kFp8GemmNarrowOutputs - 1) / kFp8GemmNarrowOutputs *
+                              ((tokens + kFp8GemmNarrowTokens - 1) / kFp8GemmNarrowTokens);
+      return narrow <= sms ? IGNIS_IMAGE_TILE_128X112_K128 : IGNIS_IMAGE_TILE_128X128_K128;
+    }
+  }
+  return IGNIS_IMAGE_TILE_32X64;
+}
+
+// The tile IGNIS_IMAGE_TILE_PICK gives a call of `tokens` x `rows` outputs over `cols` inputs on the
+// card: fp8_gemm_pick's, 128 x 128 where that is a 128-byte-stage tile and `cols` is not a multiple of
+// its stage's inputs.
+inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols) {
+  const uint32_t picked = fp8_gemm_pick(static_cast<uint32_t>(d.sms), tokens, rows);
+  const bool wide_stages = picked == IGNIS_IMAGE_TILE_128X128_K128 || picked == IGNIS_IMAGE_TILE_128X112_K128;
+  return wide_stages && cols % kFp8GemmWideStageInputs != 0 ? IGNIS_IMAGE_TILE_128X128 : picked;
+}
+
+// ---- the trellis experts' 8-bit prompt route (moe_prefill_w8a8.cu) ---------------------------------
+
+// The MoE set the route is compiled for (moe_set.cuh): its sizes, and whether it prepares each sorted
+// row's input once before gate/up (Qwen4-35B-A3B's set, GitHub #940).
+struct ExpertsW8a8Set {
+  int32_t hidden = 0;
+  int32_t intermediate = 0;
+  bool prepared = false;
+};
+
+struct ExpertsW8a8Plan {
+  Grid prepare;             // x 0: no prepare launch
+  int32_t prepare_threads = 0;
+  Grid gate_up;
+  Grid down;
+  int32_t threads = 0;      // gate/up's and down's
+};
+
+// The launches of a chunk's `rows` sorted rows in `items` items (up to 64 rows of one expert): a CTA an
+// item x 128 gate and 128 up outputs, and an item x 256 down outputs; the prepare a warp a row. 256
+// threads, two CTAs an SM, in the prepared set; 512 in the other.
+inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &, const ExpertsW8a8Set &set, int32_t rows,
+                                         uint32_t items) {
+  const uint32_t gate_up_blocks = static_cast<uint32_t>(set.intermediate / 128);
+  const uint32_t down_blocks = static_cast<uint32_t>(set.hidden / 256);
+  ExpertsW8a8Plan p;
+  if (set.prepared) {
+    constexpr int32_t kPrepareThreads = 256;
+    p.prepare.x = static_cast<uint32_t>((rows + kPrepareThreads / 32 - 1) / (kPrepareThreads / 32));
+    p.prepare_threads = kPrepareThreads;
+    p.gate_up = Grid{gate_up_blocks, items, 1};
+    p.threads = 256;
+  } else {
+    p.prepare.x = 0;
+    p.gate_up = Grid{items, gate_up_blocks, 1};
+    p.threads = 512;
+  }
+  p.down = Grid{items, down_blocks, 1};
+  return p;
+}
+
+// ---- the QSA sparse attend's prompt forms (flash_next/qsa_sparse.cu) -------------------------------
+
+// The forms, as sparse::PromptForm numbers them.
+enum class SparsePromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2 };
+
+struct SparsePromptPlan {
+  Grid grid;
+  int32_t group_rows = 1;  // the neighbouring rows a CTA attends together
+};
+
+// The grid of a prompt call of `rows` rows over `kv_heads` KV heads: the per-row form a CTA a row and
+// KV head; Pairs two rows and Dense eight a CTA, counted from the call's first position rounded down
+// to even, so one group more than the rows need where it is odd, and the grid depends on the row count
+// alone.
+inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptForm form, int32_t kv_heads,
+                                           int32_t rows) {
+  SparsePromptPlan p;
+  const auto heads = static_cast<uint32_t>(kv_heads);
+  switch (form) {
+  case SparsePromptForm::Pairs:
+    p.group_rows = 2;
+    p.grid = Grid{heads, static_cast<uint32_t>(rows / p.group_rows + 1), 1};
+    break;
+  case SparsePromptForm::Dense:
+    p.group_rows = 8;
+    p.grid = Grid{heads, static_cast<uint32_t>((rows + 1 + p.group_rows - 1) / p.group_rows), 1};
+    break;
+  default:
+    p.group_rows = 1;
+    p.grid = Grid{1, heads, static_cast<uint32_t>(rows)};
+    break;
+  }
+  return p;
+}
+
+}  // namespace ignis::launch_plan
+
+#endif  // IGNIS_LAUNCH_PLAN_H

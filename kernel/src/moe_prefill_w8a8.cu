@@ -35,6 +35,7 @@
 // the rows beside it in a call, and so where a prompt is cut into calls, move no bit.
 
 #include "int8_quant.cuh"
+#include "launch_plan.h"
 #include "moe_workspace.cuh"
 #include "trellis_decode.cuh"
 
@@ -795,6 +796,11 @@ int32_t prepare_prefill_w8a8() {
   if (a1 != cudaSuccess || a2 != cudaSuccess) {
     return fail(std::string("ignis_moe_prepare (prefill, W8A8): ") + cudaGetErrorString(a1 != cudaSuccess ? a1 : a2));
   }
+  // GitHub #955: the card's record, read here first so that no launch reads the card.
+  ignis::launch_plan::DeviceRecord card;
+  if (const char *why = ignis::launch_plan::current_device_record(&card)) {
+    return fail(std::string("ignis_moe_prepare (prefill, W8A8): ") + why);
+  }
   return 0;
 }
 
@@ -815,16 +821,24 @@ int32_t prefill_w8a8(const PrefillGrouping &g, uint32_t items, cudaStream_t stre
   p.a8 = g.a8;
   p.a8_scale = g.a8_scale;
   p.a8_term = g.a8_term;
+  // GitHub #955: the grids and the CTA's threads, the launch plan's (launch_plan.h).
+  ignis::launch_plan::DeviceRecord card;
+  if (const char *why = ignis::launch_plan::current_device_record(&card)) {
+    return fail(std::string("ignis_moe_experts_prefill (W8A8): ") + why);
+  }
+  const ignis::launch_plan::ExpertsW8a8Plan plan =
+      ignis::launch_plan::experts_w8a8_plan(card, {kHidden, kInter, kPreparedPrefill}, static_cast<int32_t>(g.rows), items);
+  const dim3 gate_up(plan.gate_up.x, plan.gate_up.y), down(plan.down.x, plan.down.y);
 #if IGNIS_MOE_SET_PREPARED_PREFILL
-  prepare_w8a8_gate_up_kernel<<<(g.rows + kPrepareThreads / 32 - 1) / (kPrepareThreads / 32), kPrepareThreads, 0, stream>>>(p, g.rows);
+  prepare_w8a8_gate_up_kernel<<<plan.prepare.x, plan.prepare_threads, 0, stream>>>(p, g.rows);
   if (check_launch("ignis_moe_experts_prefill (W8A8 gate/up input)") != 0) return -1;
-  prefill_w8a8_gate_up_kernel<<<dim3(kGateUpBlocks, items), kQThreads, kQSmemBytes, stream>>>(p);
+  prefill_w8a8_gate_up_kernel<<<gate_up, plan.threads, kQSmemBytes, stream>>>(p);
   if (check_launch("ignis_moe_experts_prefill (W8A8 gate/up)") != 0) return -1;
-  prefill_w8a8_down_kernel<<<dim3(items, kHidden / 256), kQThreads, kQSmemBytes, stream>>>(p);
+  prefill_w8a8_down_kernel<<<down, plan.threads, kQSmemBytes, stream>>>(p);
 #else
-  prefill_w8a8_gate_up_kernel<<<dim3(items, kGateUpBlocks), kThreads, kSmemBytes, stream>>>(p);
+  prefill_w8a8_gate_up_kernel<<<gate_up, plan.threads, kSmemBytes, stream>>>(p);
   if (check_launch("ignis_moe_experts_prefill (W8A8 gate/up)") != 0) return -1;
-  prefill_w8a8_down_kernel<<<dim3(items, kHidden / 256), kThreads, kSmemBytes, stream>>>(p);
+  prefill_w8a8_down_kernel<<<down, plan.threads, kSmemBytes, stream>>>(p);
 #endif
   return check_launch("ignis_moe_experts_prefill (W8A8 down)");
 }

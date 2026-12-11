@@ -140,10 +140,10 @@ Status select_blocks(const Geometry &g, const Batch &batch, int32_t row_begin, i
                      const float *scores, int32_t score_stride, int32_t *tokens, int32_t *counts,
                      cudaStream_t stream);
 
-// Prepare, score and select every row of the batch, in waves of at most kWaveRows rows through
-// scratch; out.tokens / out.counts are written at the batch's global rows. A call whose
-// batch.max_visible is at most dense_threshold() (prefill only) sets out.dense and launches nothing.
-inline constexpr int32_t kWaveRows = 256;
+// Prepare, score and select every row of the batch, in waves of at most the card's wave rows
+// (launch_plan.h's indexer_wave_rows) through scratch; out.tokens / out.counts are written at the
+// batch's global rows. A call whose batch.max_visible is at most dense_threshold() (prefill only) sets
+// out.dense and launches nothing.
 Status select(const Geometry &g, const Paged &paged, const Rope &rope, const void *q_norm,
               const Batch &batch, const void *qk, Selection &out, ninfer::DeviceArena &scratch,
               cudaStream_t stream);

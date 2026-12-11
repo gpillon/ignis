@@ -343,6 +343,15 @@ add_executable(ignis_kernel_verify_return_test test_verify_return.cpp)
 target_include_directories(ignis_kernel_verify_return_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 add_test(NAME ignis_kernel_verify_return_test COMMAND ignis_kernel_verify_return_test)
 
+# GitHub #955 (spec #954): OURS -- the launch plans of the prompt kernels spec #954 changes
+# (kernel/src/launch_plan.h), each a pure function of the device record, held on the RTX 5090 and on a
+# 36-SM card with 32 MiB of L2. Header-only and linked against nothing, like the verify return's test
+# above, so it runs while another process holds the card, and on a host with none.
+add_executable(ignis_kernel_launch_plan_test test_launch_plan.cpp)
+target_include_directories(ignis_kernel_launch_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME ignis_kernel_launch_plan_test COMMAND ignis_kernel_launch_plan_test)
+
 # P4-03 (GitHub #119): the hq-e8-2b row codec's own op-level oracle. It was
 # FOUND in the reference at `tools/test_kv/`, not `tests/ops/` — that is why
 # no hq arm existed in the vendored `test_gqa_attention.cpp` (P1-15, GitHub

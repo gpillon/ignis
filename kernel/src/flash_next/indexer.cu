@@ -28,6 +28,7 @@
 #include "rope.cuh"
 
 #include "../full_rate.h"
+#include "../launch_plan.h"
 
 #include <algorithm>
 #include <cmath>
@@ -348,8 +349,8 @@ __global__ void __launch_bounds__(kBlocksPerScoreCta)
 // (queries) and 256 bytes (keys), so each 16-byte chunk is XOR-swizzled by the row's low three
 // bits: the eight rows one ldmatrix reads hit eight distinct bank groups. A key stage looks up a
 // page only for blocks below its row tile's last row's count, zero-filling the rest.
-constexpr int32_t kMmaRows = 64;
-constexpr int32_t kMmaBlocks = 32;
+constexpr int32_t kMmaRows = launch_plan::kIndexerScoreRows;  // 64 (GitHub #955: the plan's tile)
+constexpr int32_t kMmaBlocks = launch_plan::kIndexerScoreBlocks;  // 32
 constexpr int32_t kMmaWarps = 8;
 constexpr int32_t kMmaThreads = kMmaWarps * 32;
 constexpr int32_t kMmaHeads = 4;  // check_geometry's
@@ -515,11 +516,11 @@ __global__ void __launch_bounds__(kMmaThreads)
 #endif
 }
 
-// The prompt score's launch on the current device: its SM count and the CTAs one SM holds, read
-// (and the kernel's shared-memory attribute set) once per device that runs the route (full_rate.h:
-// compute capability 12.0 and up, outside the full-rate rule).
+// The prompt score's launch on the current device: the card's record (GitHub #955) and the CTAs one SM
+// holds, read (and the kernel's shared-memory attribute set) once per device that runs the route
+// (full_rate.h: compute capability 12.0 and up, outside the full-rate rule).
 struct MmaPlan {
-  int32_t sms = 0;
+  launch_plan::DeviceRecord card;
   int32_t ctas_per_sm = 0;
 };
 
@@ -535,25 +536,25 @@ Status mma_plan(MmaPlan *out) {
   std::lock_guard<std::mutex> lock(g_mma_plan_mutex);
   MmaPlan &p = g_mma_plans[device];
   if (p.ctas_per_sm == 0) {
-    int sms = 0, ctas = 0, major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+    int ctas = 0;
+    launch_plan::DeviceRecord card;
+    if (launch_plan::device_record(device, &card) != nullptr) {
       return "indexer: the card does not say its compute capability";
     }
     // GitHub #926, the full-rate rule: an RTX 30 or RTX 40 card runs the fp32 accumulator at half rate,
     // and the load leaves its prompt chunks on the CUDA cores' route (program.cu finish_load).
-    if (!ignis::full_rate::f32_accumulate(major)) {
+    if (!ignis::full_rate::f32_accumulate(card.major)) {
       return "indexer: the prompt score on the tensor cores runs from compute capability 12.0 (the full-rate "
              "rule); this card scores on the CUDA cores";
     }
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0 ||
-        cudaFuncSetAttribute(score_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmemBytes) !=
+    if (cudaFuncSetAttribute(score_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmemBytes) !=
             cudaSuccess ||
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, score_mma_kernel, kMmaThreads, kMmaSmemBytes) !=
             cudaSuccess ||
         ctas <= 0) {
       return "indexer: the prompt score does not fit this card's multiprocessors";
     }
-    p.sms = sms;
+    p.card = card;
     p.ctas_per_sm = ctas;
   }
   *out = p;
@@ -785,13 +786,10 @@ Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t 
     // max_visible - tokens, so that row sees at most max_visible - tokens + its index + 1 tokens.
     const int32_t last = (row_begin + rows - 1) % batch.tokens;
     const int32_t bound = std::min(max_blocks, std::max(batch.max_visible - batch.tokens + last + 1, 0) / kCompress);
-    const int32_t stages = std::max((bound + kMmaBlocks - 1) / kMmaBlocks, 1);
-    const int32_t row_tiles = (rows + kMmaRows - 1) / kMmaRows;
-    // One wave of CTAs on this card: each CTA walks `span` stages of its row tile.
-    const int64_t room = static_cast<int64_t>(plan.sms) * plan.ctas_per_sm;
-    const auto span = static_cast<int32_t>((static_cast<int64_t>(stages) * row_tiles + room - 1) / room);
-    const dim3 grid(static_cast<unsigned>((stages + span - 1) / span), static_cast<unsigned>(row_tiles));
-    score_mma_kernel<<<grid, kMmaThreads, kMmaSmemBytes, stream>>>(r, paged, q, scale, scores, score_stride, span);
+    // One wave of CTAs on this card: each CTA walks `span` stages of its row tile (launch_plan.h).
+    const launch_plan::IndexerScoreGrid sg = launch_plan::indexer_score_grid(plan.card, plan.ctas_per_sm, rows, bound);
+    score_mma_kernel<<<dim3(sg.x, sg.y), kMmaThreads, kMmaSmemBytes, stream>>>(r, paged, q, scale, scores, score_stride,
+                                                                              sg.span);
   } else if (batch.tokens == 1 && fused(Fusion::Score)) {
     const unsigned grid = std::min(bx, static_cast<unsigned>(kDecodeScoreCtas));
     score_decode_kernel<<<dim3(grid, rows), kBlocksPerScoreCta, key_bytes + q_bytes_per_row, stream>>>(
@@ -818,8 +816,19 @@ Status select_blocks(const Geometry &g, const Batch &batch, int32_t row_begin, i
   return launched("indexer: select launch failed");
 }
 
+namespace {
+// The current card's wave (launch_plan.h), the same in select_scratch_bytes and select. With no current
+// device the record stays empty: nothing launches on it.
+int32_t wave_rows(int32_t rows) {
+  launch_plan::DeviceRecord card;
+  (void)launch_plan::current_device_record(&card);
+  const int32_t wave = launch_plan::indexer_wave_rows(card);
+  return rows < wave ? rows : wave;
+}
+}  // namespace
+
 std::size_t select_scratch_bytes(const Geometry &g, int32_t rows, int32_t max_visible) {
-  const size_t wave = static_cast<size_t>(rows < kWaveRows ? rows : kWaveRows);
+  const size_t wave = static_cast<size_t>(wave_rows(rows));
   const size_t blocks = static_cast<size_t>(max_visible / kCompress > 0 ? max_visible / kCompress : 1);
   return align256(wave * g.indexer_heads * kHeadDim * sizeof(__nv_bfloat16)) + align256(wave * blocks * sizeof(float));
 }
@@ -833,7 +842,7 @@ Status select(const Geometry &g, const Paged &paged, const Rope &rope, const voi
   const int32_t rows = batch.rows();
   const int32_t max_blocks = batch.max_visible / kCompress;
   auto scope = scratch.scope();
-  const int32_t wave = rows < kWaveRows ? rows : kWaveRows;
+  const int32_t wave = wave_rows(rows);
   auto *q = static_cast<__nv_bfloat16 *>(
       scratch.alloc_bytes(static_cast<size_t>(wave) * g.indexer_heads * kHeadDim * sizeof(__nv_bfloat16)).data);
   auto *scores = static_cast<float *>(scratch.alloc_bytes(static_cast<size_t>(wave) * max_blocks * sizeof(float)).data);

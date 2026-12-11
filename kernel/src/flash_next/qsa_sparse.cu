@@ -21,6 +21,7 @@
 #include "heads.h"
 
 #include "../full_rate.h"
+#include "../launch_plan.h"
 #include "ops/kernel/hq_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -1667,6 +1668,16 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   if (selection.dense && batch.max_visible > width) {
     return "sparse attention: a dense prompt call is at most selection_width() visible tokens";
   }
+  // GitHub #955: the form's grid and the rows a CTA attends together, its launch plan's (launch_plan.h).
+  static_assert(static_cast<int32_t>(PromptForm::PerRow) == static_cast<int32_t>(launch_plan::SparsePromptForm::PerRow) &&
+                    static_cast<int32_t>(PromptForm::Dense) == static_cast<int32_t>(launch_plan::SparsePromptForm::Dense) &&
+                    static_cast<int32_t>(PromptForm::Pairs) == static_cast<int32_t>(launch_plan::SparsePromptForm::Pairs),
+                "the prompt forms, as their launch plan numbers them");
+  launch_plan::DeviceRecord card;
+  if (launch_plan::current_device_record(&card) != nullptr) return "sparse attention: the card does not say its properties";
+  const launch_plan::SparsePromptPlan plan =
+      launch_plan::sparse_prompt_plan(card, static_cast<launch_plan::SparsePromptForm>(form), g.kv_heads, n);
+  const dim3 grid(plan.grid.x, plan.grid.y, plan.grid.z);
   if (form == PromptForm::Dense) {
     static_assert(kDenseSmemBytes <= 99 * 1024,
                   "the Dense prompt form's shared memory, within sm_86, sm_89 and sm_120's 99 KiB a block");
@@ -1676,7 +1687,7 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
     }
     // Positions from the call's first (on the device) rounded down to even: one CTA more than the
     // rows need when it is odd, so the grid depends on the row count only.
-    const dim3 grid(static_cast<unsigned>(g.kv_heads), static_cast<unsigned>((n + 1 + kPairRows - 1) / kPairRows));
+    static_assert(kPairRows == 8, "the Dense form's rows a CTA, as its launch plan reads them");
     const PromptDenseArgs args{rows, q, out, n, g.q_heads, g.kv_heads};
     dense_prompt_attend_kernel<kQwen4Group><<<grid, kPairThreads, kDenseSmemBytes, stream>>>(args);
     return launched("sparse attention: Dense prompt attend launch failed");
@@ -1696,10 +1707,10 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
   if (form == PromptForm::Pairs) {
     // Pairs from the call's first position rounded down to even: one more than the rows need when it is
     // odd or the rows are even, so the grid depends on the row count only.
-    pair_prompt_attend_kernel<kQwen4Group><<<dim3(g.kv_heads, n / 2 + 1), kPairWalkThreads, 0, stream>>>(a, rows);
+    pair_prompt_attend_kernel<kQwen4Group><<<grid, kPairWalkThreads, 0, stream>>>(a, rows);
     return launched("sparse attention: Pairs prompt attend launch failed");
   }
-  staged_prompt_attend_kernel<kQwen4Group><<<dim3(1, g.kv_heads, n), kThreads, 0, stream>>>(a, rows, selection.dense);
+  staged_prompt_attend_kernel<kQwen4Group><<<grid, kThreads, 0, stream>>>(a, rows, selection.dense);
   return launched("sparse attention: prompt attend launch failed");
 }
 

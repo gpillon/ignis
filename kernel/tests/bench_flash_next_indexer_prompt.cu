@@ -1,7 +1,7 @@
 // The QSA indexer's prompt stage at Qwen4-35B-A3B's indexer geometry, which is Flash-Next's (4 query
 // heads of 128, one key head, compress 4, budget 2048): a tool, NOT a CTest (GitHub #931). One
 // attention layer's indexer over a cold read of N tokens in chunks of W, as the program runs it: per
-// chunk append_keys, then per wave of kWaveRows rows the queries, the score and the selection; both
+// chunk append_keys, then per wave of the card's wave rows (launch_plan.h) the queries, the score and the selection; both
 // score routes (the CUDA cores', Batch::indexer_mma off, and the tensor cores') on the same state.
 // Per chunk each part is captured in a graph and replayed, the median of R replays: the queries
 // alone, the score alone (each route), the whole wave loop (each route); the append once. The sums
@@ -13,6 +13,7 @@
 //   ignis_kernel_flash_next_indexer_prompt_bench [replays] [profile]
 
 #include "flash_next/indexer.h"
+#include "launch_plan.h"
 
 #include "moe_fixture.h"
 
@@ -43,6 +44,13 @@ constexpr int kWidth = 2051;
       std::exit(EXIT_FAILURE);                                                                     \
     }                                                                                              \
   } while (0)
+
+// The card's indexer wave (launch_plan.h, GitHub #955).
+int32_t wave_rows() {
+  ignis::launch_plan::DeviceRecord card;
+  IX_OK(ignis::launch_plan::current_device_record(&card));
+  return ignis::launch_plan::indexer_wave_rows(card);
+}
 
 struct Bench {
   fn::Geometry g;
@@ -109,11 +117,12 @@ Read cold_read(Bench &b, int32_t n, int32_t w) {
     for (int32_t t = 0; t < tokens; ++t) out.work += static_cast<double>((p + t + 1) / 4) * kHeads * kHd * 2;
     auto *q = b.q.as<__nv_bfloat16>();
     auto *scores = b.scores.as<float>();
+    const int32_t wave = wave_rows();
     const auto waves = [&](bool queries, int score_route, bool select) {
       fn::Batch c = batch;
       c.indexer_mma = score_route == 1;
-      for (int32_t t0 = 0; t0 < tokens; t0 += ix::kWaveRows) {
-        const int32_t rows = std::min(ix::kWaveRows, tokens - t0);
+      for (int32_t t0 = 0; t0 < tokens; t0 += wave) {
+        const int32_t rows = std::min(wave, tokens - t0);
         __nv_bfloat16 *wave_q = q + static_cast<std::size_t>(t0) * kHeads * kHd;
         if (queries) IX_OK(ix::prepare_queries(b.g, b.rope, b.q_norm.p, c, t0, rows, b.qk.p, wave_q, b.stream));
         if (score_route >= 0) {
@@ -148,10 +157,11 @@ void profile_one(Bench &b) {
     IX_OK(ix::append_keys(b.g, b.paged, b.rope, b.k_norm.p, batch, b.qk.p, b.stream));
     if (p + w < n) continue;
     batch.indexer_mma = true;
-    const int32_t t0 = w - ix::kWaveRows;
+    const int32_t wave = wave_rows();
+    const int32_t t0 = w - wave;
     auto *q = b.q.as<__nv_bfloat16>();
-    IX_OK(ix::prepare_queries(b.g, b.rope, b.q_norm.p, batch, t0, ix::kWaveRows, b.qk.p, q, b.stream));
-    IX_OK(ix::score(b.g, b.paged, batch, t0, ix::kWaveRows, q, n / 4, b.scores.as<float>(), n / 4, b.stream));
+    IX_OK(ix::prepare_queries(b.g, b.rope, b.q_norm.p, batch, t0, wave, b.qk.p, q, b.stream));
+    IX_OK(ix::score(b.g, b.paged, batch, t0, wave, q, n / 4, b.scores.as<float>(), n / 4, b.stream));
   }
   MOE_CUDA(cudaStreamSynchronize(b.stream));
   std::printf("profile: one tensor-core score of 256 rows at positions 65,280..65,535\n");
@@ -183,7 +193,7 @@ int main(int argc, char **argv) {
   b.tail = DeviceBytes(3 * kHd * 2);
   b.qk = DeviceBytes(qk.size() * 2);
   b.q = DeviceBytes(static_cast<std::size_t>(kWideChunk) * kHeads * kHd * 2);
-  b.scores = DeviceBytes(static_cast<std::size_t>(ix::kWaveRows) * (kMaxTokens / 4) * 4);
+  b.scores = DeviceBytes(static_cast<std::size_t>(wave_rows()) * (kMaxTokens / 4) * 4);
   b.tokens = DeviceBytes(static_cast<std::size_t>(kWideChunk) * kWidth * 4);
   b.counts = DeviceBytes(kWideChunk * 4);
   b.q_norm = DeviceBytes(kHd * 2);

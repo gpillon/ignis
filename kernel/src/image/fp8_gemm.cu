@@ -7,6 +7,7 @@
 
 #include "fp8_gemm_kernel.cuh"
 #include "ignis_image_gemm.h"
+#include "../launch_plan.h"
 
 #include <atomic>
 
@@ -53,15 +54,23 @@ static_assert(Gemm128x128Config::BK == GemmDefaultConfig::BK && Gemm64x64Config:
                   Gemm128x128K128Config::BK == 2 * GemmDefaultConfig::BK &&
                   Gemm128x112K128Config::BK == 2 * GemmDefaultConfig::BK,
               "the k32 steps of the default tile, in its order");
-// ignis_image_gemm_pick_tile's rule (fp8_linear_tiled.cu's, GitHub #822): a tile no taller than
-// kTallest times the call's tokens, whose grid gives at least kFillTenths / 10 CTA an SM.
-constexpr uint64_t kTallest = 2;
-constexpr uint64_t kFillTenths = 6;
+// ignis_image_gemm_pick_tile's rule (fp8_linear_tiled.cu's, GitHub #822) is the launch plan's
+// (launch_plan.h's fp8_gemm_tile, GitHub #955), which reads the tiles as these configurations hold them.
+namespace plan = ignis::launch_plan;
+static_assert(Gemm128x128Config::BM == plan::kFp8GemmTileTokens[IGNIS_IMAGE_TILE_128X128] &&
+                  Gemm128x128Config::BN == plan::kFp8GemmTileOutputs[IGNIS_IMAGE_TILE_128X128] &&
+                  Gemm64x64Config::BM == plan::kFp8GemmTileTokens[IGNIS_IMAGE_TILE_64X64] &&
+                  Gemm64x64Config::BN == plan::kFp8GemmTileOutputs[IGNIS_IMAGE_TILE_64X64] &&
+                  Gemm32x64Config::BM == plan::kFp8GemmTileTokens[IGNIS_IMAGE_TILE_32X64] &&
+                  Gemm32x64Config::BN == plan::kFp8GemmTileOutputs[IGNIS_IMAGE_TILE_32X64] &&
+                  Gemm128x112K128Config::BM == plan::kFp8GemmNarrowTokens &&
+                  Gemm128x112K128Config::BN == plan::kFp8GemmNarrowOutputs &&
+                  Gemm128x128K128Config::BK == plan::kFp8GemmWideStageInputs &&
+                  Gemm128x112K128Config::BK == plan::kFp8GemmWideStageInputs,
+              "the picked tiles' tokens, outputs and wide stages, as their launch plan reads them");
 
 constexpr int kMaxDevices = 64;
 std::atomic<bool> g_prepared[kMaxDevices];
-// The SM count ignis_image_gemm_prepare read, per device: the tile IGNIS_IMAGE_TILE_PICK gives.
-std::atomic<uint32_t> g_sms[kMaxDevices];
 
 int32_t require_prepared(const char *op) {
   int device = 0;
@@ -123,16 +132,14 @@ template <class C> cudaError_t sized_attributes() {
   return err;
 }
 
-// GitHub #941: `tile`, or for IGNIS_IMAGE_TILE_PICK the tile the device's SM count gives a call of
-// `tokens` tokens and `rows` output rows, 128 x 128 where that is a 128-byte-stage tile and `cols`
-// is not a multiple of 128.
+// GitHub #941: `tile`, or for IGNIS_IMAGE_TILE_PICK the tile the device's record gives a call of
+// `tokens` tokens and `rows` output rows (launch_plan.h's fp8_gemm_tile, GitHub #955), 128 x 128 where
+// that is a 128-byte-stage tile and `cols` is not a multiple of 128.
 uint32_t sized_tile(uint32_t tile, uint32_t tokens, uint32_t rows, uint32_t cols) {
   if (tile != IGNIS_IMAGE_TILE_PICK) return tile;
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) return IGNIS_IMAGE_TILE_128X128;
-  const uint32_t picked = ignis_image_gemm_pick_tile(g_sms[device].load(std::memory_order_relaxed), tokens, rows);
-  const bool wide_stages = picked == IGNIS_IMAGE_TILE_128X128_K128 || picked == IGNIS_IMAGE_TILE_128X112_K128;
-  return wide_stages && cols % Gemm128x128K128Config::BK != 0 ? IGNIS_IMAGE_TILE_128X128 : picked;
+  plan::DeviceRecord card;
+  if (plan::current_device_record(&card) != nullptr) return IGNIS_IMAGE_TILE_128X128;
+  return plan::fp8_gemm_tile(card, tokens, rows, cols);
 }
 
 // GitHub #941: one sized product of MODE on tile `tile` (an IGNIS_IMAGE_TILE_*).
@@ -180,11 +187,11 @@ extern "C" int32_t ignis_image_gemm_prepare(void) {
   if (err == cudaSuccess) err = sized_attributes<Gemm32x64Config>();
   if (err == cudaSuccess) err = sized_attributes<Gemm128x128K128Config>();
   if (err == cudaSuccess) err = sized_attributes<Gemm128x112K128Config>();
-  int sms = 0;
-  if (err == cudaSuccess) err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
   if (err != cudaSuccess) return fail(std::string("ignis_image_gemm_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_image_gemm_prepare: device id out of range");
-  g_sms[device].store(static_cast<uint32_t>(sms), std::memory_order_relaxed);
+  // GitHub #955: the card's record, read here first so that no launch reads the card (sized_tile).
+  plan::DeviceRecord card;
+  if (const char *why = plan::device_record(device, &card)) return fail(std::string("ignis_image_gemm_prepare: ") + why);
   g_prepared[device].store(true);
   return 0;
 }
@@ -233,22 +240,10 @@ extern "C" int32_t ignis_image_gemm_w8a8_add_tile16(const void *weight, uint32_t
 extern "C" uint64_t ignis_image_gemm_tile16_launches(void) { return g_tile16_launches.load(std::memory_order_relaxed); }
 
 extern "C" uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows) {
-  // The rule's tiles, the largest first; the last is the smallest.
-  constexpr uint32_t kPicked = IGNIS_IMAGE_TILE_32X64 + 1;
-  const uint64_t bm[kPicked] = {Gemm128x128Config::BM, Gemm64x64Config::BM, Gemm32x64Config::BM};
-  const uint64_t bn[kPicked] = {Gemm128x128Config::BN, Gemm64x64Config::BN, Gemm32x64Config::BN};
-  for (uint32_t t = 0; t + 1 < kPicked; ++t) {
-    const uint64_t tiles = (rows + bn[t] - 1) / bn[t] * ((tokens + bm[t] - 1) / bm[t]);
-    if (bm[t] <= kTallest * tokens && tiles * 10 >= static_cast<uint64_t>(sms) * kFillTenths) {
-      if (t != IGNIS_IMAGE_TILE_128X128 || tiles > sms) return t;
-      // GitHub #941, round 2: 128 x 128 tiles no more than the SMs run a CTA alone on each SM: on
-      // 128-byte stages, 128 x 112 where its tiles are no more than the SMs either.
-      const uint64_t narrow = (rows + Gemm128x112K128Config::BN - 1) / Gemm128x112K128Config::BN *
-                              ((tokens + Gemm128x112K128Config::BM - 1) / Gemm128x112K128Config::BM);
-      return narrow <= sms ? IGNIS_IMAGE_TILE_128X112_K128 : IGNIS_IMAGE_TILE_128X128_K128;
-    }
-  }
-  return IGNIS_IMAGE_TILE_32X64;
+  // GitHub #941, round 2: 128 x 128 tiles no more than the SMs run a CTA alone on each SM: on 128-byte
+  // stages, 128 x 112 where its tiles are no more than the SMs either. The rule is the launch plan's
+  // (GitHub #955).
+  return plan::fp8_gemm_pick(sms, tokens, rows);
 }
 
 extern "C" int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *codes,

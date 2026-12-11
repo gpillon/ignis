@@ -47,8 +47,8 @@ __host__ inline Fp8Weight fp8_weight(const void *payload, uint32_t rows, uint32_
 // by ignis_fp8_linear_prepare).
 inline constexpr int kMaxDevices = 64;
 
-// The SM count ignis_fp8_linear_prepare read for `device`, 0 before it or out of range: the sized
-// GEMV's grid (GitHub #874) and the tiled route's tile (GitHub #822) are held to it. [fp8_linear.cu]
+// The SM count of `device`'s record (launch_plan.h, GitHub #955), which ignis_fp8_linear_prepare reads
+// first, 0 out of range: the sized GEMV's grid (GitHub #874) is held to it. [fp8_linear.cu]
 int fp8_device_sms(int device);
 
 // ---- the tiled tensor-core route (GitHub #822, fp8_linear_tiled.cu) ---------------------------
@@ -74,8 +74,8 @@ int32_t fp8_tiled_prepare(int device, bool &here);
 // Whether the device's prepare found the image.
 bool fp8_tiled_here(int device);
 
-// The tile a call of `rows` x `tokens` takes on `device`: the largest no taller than twice the call's
-// tokens whose grid gives the SMs at least 0.6 CTA each, else the smallest.
+// The tile a call of `rows` x `tokens` takes on `device`: its launch plan's (launch_plan.h's
+// fp8_linear_tile), from the device's record.
 Fp8Tile fp8_tiled_pick(int device, uint32_t rows, uint32_t tokens);
 
 // Enqueues y = the linear of x on `tile` (counted in fp8_tiled_launches), the weight's codes and

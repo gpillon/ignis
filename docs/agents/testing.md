@@ -670,6 +670,36 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
   `hotpath-lint-allow:` comment marks a reviewed, intentional exception, never
   a silent one.
 
+### A launch plan and its CPU test
+
+A kernel's launch geometry (its grid, tile, wave, group size or CTA shape)
+follows the card it runs on, never a constant tuned on one card (spec #954,
+#955). The card's SM count, L2 size, shared memory per SM and compute
+capability are read once per device into one record (`DeviceRecord` in
+`kernel/src/launch_plan.h`, read by `kernel/src/device_record.cu`): a kernel
+takes them from it and asks the device for none of them itself. Its plan is a
+pure function of the record and the call's shape, written in that header,
+which includes no CUDA header; the kernel's source asserts the constants the
+plan reads (a tile's tokens and outputs) against its own, and launches what
+the plan returns. What the runtime reports of a kernel rather than of the card,
+its CTAs an SM (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`), is the plan's
+input, read beside the record.
+
+The plans' test is `kernel/tests/test_launch_plan.cpp`
+(`ignis_kernel_launch_plan_test`), a CTest executable linked against nothing:
+it creates no CUDA context, so it runs on a card another process holds and on
+a host with none. A plan added or changed takes its case there, held on the
+RTX 5090 (170 SMs, 96 MiB of L2) and on a 36-SM card with 32 MiB of L2 (the
+card spec #954 projects onto), at the shapes the stage runs, and the input
+read from the runtime named in the case. Each expected value is worked out by
+hand from the rule the plan states, never by the plan's own expression, and a
+plan that keeps a launch as it was holds, on the RTX 5090, the grid the kernel
+launched before. Once the leaf is built, `ctest --test-dir kernel/build -R
+ignis_kernel_launch_plan_test` runs it alone; the op tests of the GPU profile
+run it with the rest. CI does not: `ci/<n>` runs `cargo test`, which builds no
+CTest executable. No area of `mk/gpu-tests.txt` claims the header or the test,
+so a change to either runs every op test in the quick tier.
+
 ## GPU tests that compare output or load an option
 
 Every ignis leg of a bench or a gate runs with the loop guard off:
