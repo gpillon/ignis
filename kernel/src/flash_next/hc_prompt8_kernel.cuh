@@ -38,6 +38,7 @@
 #include "hc_prompt8_reference.cuh"
 
 #include "../image/image_mma.cuh"
+#include "../launch_plan.h"
 #include "../pdl_launch.cuh"
 
 #include <cuda_bf16.h>
@@ -110,6 +111,11 @@ struct UpTile {
   static constexpr int CTAS_PER_SM = 2;
 };
 static_assert(UpTile::WARP_N == 32 && UpTile::NI == 4, "a thread's four n8 fragments are the four streams");
+// The launch plans (launch_plan.h, GitHub #958) read these shapes.
+static_assert(DownTile::BM == launch_plan::kHc8DownRows && DownTile::BN == launch_plan::kHc8DownOutputs &&
+                  kSegments == launch_plan::kHc8Segments && UpTile::BM == launch_plan::kHc8UpRows &&
+                  UpTile::BN / 4 == launch_plan::kHc8UpColumns && UpTile::CTAS_PER_SM == launch_plan::kHc8UpCtasPerSm,
+              "the 8-bit products' launch plans read the kernels' tiles");
 static_assert(UpTile::CTAS_PER_SM * (UpTile::SMEM + 1024) <= 100 * 1024, "two up CTAs fit an SM's shared memory");
 
 // The most tiles one down launch counts on (rank / 64 x row tiles).
