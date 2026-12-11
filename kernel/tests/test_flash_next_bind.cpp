@@ -1481,24 +1481,44 @@ int main() {
     };
     std::string error;
     const std::vector<ignis_bound_tensor> set = set_of(six_bit);
-    const auto w = bound(set, &error);
+    // GitHub #957: the same set with each plane at an address of its own, its payload's length apart,
+    // so a staged region's place is a real range: which payload holds it and what it overlaps.
+    std::vector<ignis_bound_tensor> spaced = set;
+    std::vector<std::pair<uintptr_t, std::size_t>> planes;  // base, payload bytes
+    {
+      uintptr_t at = 1 << 20;
+      for (std::size_t i = 0; i < trunk.size(); ++i) {
+        std::size_t bytes = 2;
+        for (int32_t d : trunk[i].shape) bytes *= static_cast<std::size_t>(d);
+        if (trunk[i].linear) {
+          bytes = ignis_fp8_payload_bytes(static_cast<uint32_t>(trunk[i].shape[0]), static_cast<uint32_t>(trunk[i].shape[1]));
+        }
+        spaced[i].qdata = reinterpret_cast<const void *>(at);
+        planes.emplace_back(at, bytes);
+        at += (bytes + 4095) / 4096 * 4096;
+      }
+    }
+    const auto w = bound(spaced, &error);
     check(w != nullptr, "Qwen4-35B-A3B's six-bit set binds: " + error);
     if (w != nullptr) {
-      std::size_t stage = 0, rewritten = 0;
-      for (std::size_t i = 0; i < trunk.size(); ++i) {
-        if (!trunk[i].linear || !six_bit(trunk[i].name) || trunk[i].name == "lm_head.weight" ||
-            trunk[i].name.find("shared_expert.") != std::string::npos) {
-          continue;
-        }
-        ++rewritten;
-        const auto rows = static_cast<uint32_t>(trunk[i].shape[0]), cols = static_cast<uint32_t>(trunk[i].shape[1]);
-        stage = std::max<std::size_t>(stage, (ignis_fp8_payload_bytes(rows, cols) + 255) / 256 * 256);
-      }
+      const auto up256 = [](std::size_t b) { return (b + 255) / 256 * 256; };
+      const auto payload = [&](int64_t rows, int64_t cols) {
+        return up256(ignis_fp8_payload_bytes(static_cast<uint32_t>(rows), static_cast<uint32_t>(cols)));
+      };
+      // ignis_f6_linear.h's layout: the form's rows take rows * cols * 25 / 32 bytes from the payload's
+      // start; the rest of the codes' rows * cols is read by no call.
+      const auto form_end = [&](int64_t rows, int64_t cols) {
+        return up256(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32 * 25));
+      };
+      const auto codes_end = [](int64_t rows, int64_t cols) {
+        return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) / 256 * 256;
+      };
       const auto *head = static_cast<const uint8_t *>(w->head.data);
-      const std::size_t form = (static_cast<std::size_t>(V) * 2048 / 32 * 25 + 255) / 256 * 256;
+      const std::size_t form = form_end(V, 2048);
       const auto &gdn = w->layers[0].attention ? w->layers[1] : w->layers[0];
       const auto &qsa = w->layers[3].attention ? w->layers[3] : w->layers[7];
-      check(w->head.format == WeightFormat::F6RowScale && w->head.stage == nullptr, "the head six-bit, staging nothing");
+      check(w->head.format == WeightFormat::F6RowScale && w->head.stage == nullptr && w->head.staged == nullptr,
+            "the head six-bit, staging nothing");
       check(gdn.gdn.in_proj_qkv.format == WeightFormat::F6RowScale && gdn.gdn.in_proj_b.format == WeightFormat::F6RowScale &&
                 gdn.gdn.out_proj.format == WeightFormat::F6RowScale && qsa.qsa.q_proj.format == WeightFormat::F6RowScale &&
                 qsa.qsa.o_proj.format == WeightFormat::F6RowScale &&
@@ -1508,14 +1528,93 @@ int main() {
       check(w->embed.format == WeightFormat::Fp8RowScale && gdn.attn_hc.mix_down.format == WeightFormat::Fp8RowScale &&
                 w->final_mixer.mix_up.format == WeightFormat::Fp8RowScale,
             "the embedding and the hyper-connection mixes FP8");
-      check(gdn.gdn.in_proj_qkv.stage == head + form && qsa.qsa.q_proj.stage == head + form &&
-                w->ngram.value_proj.stage == head + form,
-            "every six-bit linear stages past the head's form");
-      check(gdn.moe.shared_f6 && qsa.moe.shared_f6 && gdn.moe.shared_stage == head + form + stage,
-            "the shared expert six-bit, staging past the linears' " + std::to_string(stage) + " bytes");
-      std::printf("flash-next bind: Qwen4-35B-A3B six-bit, %zu linears and the shared expert stage in the head's "
-                  "%zu spare bytes from %zu\n",
-                  rewritten, static_cast<std::size_t>(V) * 2048 / 256 * 256 - form, form);
+      // Every six-bit matrix: staged once (its region) or staged per call (the per-call stages).
+      struct Matrix {
+        std::string name;
+        const void *data, *staged, *stage;
+        int64_t rows, cols;
+      };
+      std::vector<Matrix> matrices;
+      for (std::size_t l = 0; l < w->layers.size(); ++l) {
+        const auto &layer = w->layers[l];
+        const std::string p = "layers." + std::to_string(l) + ".";
+        const auto linear = [&](const char *name, const ignis::flash_next::Linear &x) {
+          matrices.push_back({p + name, x.data, x.staged, x.stage, x.rows, x.cols});
+        };
+        if (layer.attention) {
+          linear("q", layer.qsa.q_proj), linear("k", layer.qsa.k_proj), linear("v", layer.qsa.v_proj);
+          linear("o", layer.qsa.o_proj), linear("indexer qk", layer.qsa.indexer.qk_proj);
+        } else {
+          linear("qkv", layer.gdn.in_proj_qkv), linear("z", layer.gdn.in_proj_z), linear("a", layer.gdn.in_proj_a);
+          linear("b", layer.gdn.in_proj_b), linear("out", layer.gdn.out_proj);
+        }
+        const auto &m = layer.moe;
+        check(m.shared_f6 && m.shared_stage == nullptr, p + "shared expert: six-bit, with no per-call stage");
+        matrices.push_back({p + "shared gate", m.shared_gate, m.shared_gate_staged, nullptr, 512, 2048});
+        matrices.push_back({p + "shared up", m.shared_up, m.shared_up_staged, nullptr, 512, 2048});
+        matrices.push_back({p + "shared down", m.shared_down, m.shared_down_staged, nullptr, 2048, 512});
+      }
+      matrices.push_back({"n-gram key", w->ngram.key_proj.data, w->ngram.key_proj.staged, w->ngram.key_proj.stage, 8192, 2048});
+      matrices.push_back(
+          {"n-gram value", w->ngram.value_proj.data, w->ngram.value_proj.staged, w->ngram.value_proj.stage, 2048, 2048});
+      // The per-call stage: the largest a matrix staged per call takes, the GDN qkv's.
+      const std::size_t linear_stage = payload(8192, 2048);
+      std::vector<std::pair<uintptr_t, uintptr_t>> regions{
+          {reinterpret_cast<uintptr_t>(head + form), reinterpret_cast<uintptr_t>(head + form + linear_stage)}};
+      std::size_t once = 0, once_bytes = 0, per_call = 0, misplaced = 0;
+      std::vector<std::string> per_call_names;
+      for (const Matrix &m : matrices) {
+        if (m.staged == nullptr) {
+          ++per_call;
+          per_call_names.push_back(m.name);
+          check(m.stage == head + form, m.name + ": staged per call at the head's stage");
+          continue;
+        }
+        check(m.stage == nullptr, m.name + ": staged once, no per-call stage");
+        ++once;
+        const auto from = reinterpret_cast<uintptr_t>(m.staged), to = from + payload(m.rows, m.cols);
+        once_bytes += to - from;
+        regions.emplace_back(from, to);
+        // The plane that holds it, and whether the region is in that plane's unread bytes.
+        bool held = false;
+        for (std::size_t i = 0; i < trunk.size() && !held; ++i) {
+          if (from < planes[i].first || from >= planes[i].first + planes[i].second) continue;
+          held = true;
+          const bool six = set[i].qtype == IGNIS_QTYPE_F6B16_ROW_BF16S;
+          const int64_t rows = trunk[i].shape[0], cols = trunk[i].shape[1];
+          const uintptr_t unread = planes[i].first + (trunk[i].name == "lm_head.weight" ? form + linear_stage : form_end(rows, cols));
+          if (!six || from < unread || to > planes[i].first + codes_end(rows, cols)) ++misplaced;
+        }
+        if (!held) ++misplaced;
+      }
+      check(misplaced == 0, std::to_string(misplaced) + " staged regions outside a six-bit payload's unread bytes");
+      std::sort(regions.begin(), regions.end());
+      std::size_t overlapping = 0;
+      for (std::size_t i = 1; i < regions.size(); ++i) overlapping += regions[i].first < regions[i - 1].second ? 1 : 0;
+      check(overlapping == 0, std::to_string(overlapping) + " staged regions overlap another or the per-call stage");
+      // A worked example of the rule: layer 0's a, b and shared expert's three in its qkv's tail, from its
+      // form's end (8192 x 1600 bytes), each at the next 256-byte offset; the head's tail past the
+      // stage holds the n-gram value (4,198,400 bytes) and then the first ten out and o projections.
+      const auto &l0 = w->layers[0];
+      const auto *qkv0 = static_cast<const uint8_t *>(l0.gdn.in_proj_qkv.data);
+      check(!l0.attention && l0.gdn.in_proj_a.staged == qkv0 + 13107200 && l0.gdn.in_proj_b.staged == qkv0 + 13172992 &&
+                l0.moe.shared_gate_staged == qkv0 + 13238784 && l0.moe.shared_up_staged == qkv0 + 14288384 &&
+                l0.moe.shared_down_staged == qkv0 + 15337984,
+            "layer 0's a, b, shared gate, up and down staged once in its qkv's tail, in that order");
+      check(w->ngram.value_proj.staged == head + form + linear_stage &&
+                l0.gdn.out_proj.staged == head + form + linear_stage + 4198400 &&
+                w->layers[3].qsa.o_proj.staged == head + form + linear_stage + 4198400 + 3 * 8392704 &&
+                w->layers[9].gdn.out_proj.staged == head + form + linear_stage + 4198400 + 9 * 8392704 &&
+                w->layers[10].gdn.out_proj.staged == nullptr,
+            "the head's tail past the stage: the n-gram value, then layers 0 to 9's out and o projections");
+      // Staged per call: every qkv, z and q, the n-gram key, and the out and o projections from layer 10.
+      std::size_t expected = 1;
+      for (std::size_t l = 0; l < w->layers.size(); ++l) expected += w->layers[l].attention ? (l >= 10 ? 2 : 1) : (l >= 10 ? 3 : 2);
+      check(per_call == expected, std::to_string(per_call) + " matrices staged per call, " + std::to_string(expected) +
+                                      " expected (qkv, z, q, the n-gram key, out and o from layer 10)");
+      std::printf("flash-next bind: Qwen4-35B-A3B six-bit, %zu of %zu matrices staged once (%zu bytes) in unread "
+                  "bytes, %zu per call at the head's %zu-byte stage\n",
+                  once, matrices.size(), once_bytes, per_call, linear_stage);
     }
     // The plan: the six-bit load's lines are the FP8 load's.
     const auto plan = [&](const std::vector<ignis_bound_tensor> &tensors, ignis_model_reservations *r) {

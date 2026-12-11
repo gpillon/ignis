@@ -83,7 +83,7 @@ use axum::http::header;
 use axum::routing::get;
 use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::scheduler::{DiskOp, DiskSource};
-use ignis_core::flash_next_counters::{FlashNextCounterSource, FlashNextCounters};
+use ignis_core::flash_next_counters::{FlashNextCounterSource, FlashNextCounters, PrefillGraphCounters};
 use ignis_core::structured::StructuredKind;
 use ignis_core::ngram_table::NgramCounters;
 use ignis_core::residency::{ClassSet, KClass, LendingCounters, Phase, ResidencyCounters};
@@ -940,6 +940,8 @@ struct FlashNextSeries {
     ngram_file_rows: AtomicU64,
     ngram_reads: AtomicU64,
     ngram_read_bytes: AtomicU64,
+    /// GitHub #951: [`PrefillGraphCounters`], in its fields' order.
+    prefill_graphs: [AtomicU64; 8],
 }
 
 impl FlashNextSeries {
@@ -973,6 +975,11 @@ impl FlashNextSeries {
         store(&self.ngram_file_rows, n.file_rows);
         store(&self.ngram_reads, n.reads);
         store(&self.ngram_read_bytes, n.read_bytes);
+        let g = &reading.prefill_graphs;
+        let graphs = [g.graphed, g.eager, g.failed, g.instantiated, g.updated, g.capture_nanos, g.update_nanos, g.instantiate_nanos];
+        for (series, value) in self.prefill_graphs.iter().zip(graphs) {
+            store(series, value);
+        }
     }
 
     fn load(&self) -> FlashNextCounters {
@@ -1005,6 +1012,11 @@ impl FlashNextSeries {
                 file_rows,
                 reads: load(&self.ngram_reads),
                 read_bytes: load(&self.ngram_read_bytes),
+            },
+            prefill_graphs: {
+                let [graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos] =
+                    self.prefill_graphs.each_ref().map(load);
+                PrefillGraphCounters { graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos }
             },
         }
     }
@@ -2239,6 +2251,7 @@ impl Metrics {
             );
             render_expert_lending(&mut out, &reading.lending);
             render_ngram(&mut out, &reading.ngram);
+            render_prefill_graphs(&mut out, &reading.prefill_graphs);
         }
         out
     }
@@ -2423,6 +2436,50 @@ pub fn render_ngram(out: &mut String, counters: &NgramCounters) {
     ] {
         declare(out, name, "counter", help);
         let _ = writeln!(out, "{name} {value}");
+    }
+}
+
+/// A Flash-Next load's prompt chunk graphs (GitHub #878, #951;
+/// `kernel/src/flash_next/prefill_graph.h`): the chunks by how their forward
+/// ran, the graphs that failed, the execs instantiated and updated, and the
+/// host's time taking them, before each launch. Fixed cardinality, zeros
+/// exported; a 27B load never renders these.
+pub fn render_prefill_graphs(out: &mut String, graphs: &PrefillGraphCounters) {
+    declare(
+        out,
+        "ignis_prefill_chunks_total",
+        "counter",
+        "Prompt chunks of a Flash-Next load's prefill, by how their forward ran: as one captured graph, or launched kernel by kernel (a chunk narrower than the load's widest, with an image or a rope shift, on a DFlash2 load, or once a graph failed).",
+    );
+    for (way, chunks) in [("graphed", graphs.graphed), ("eager", graphs.eager)] {
+        let _ = writeln!(out, "ignis_prefill_chunks_total{{way=\"{way}\"}} {chunks}");
+    }
+    declare(
+        out,
+        "ignis_prefill_graph_failures_total",
+        "counter",
+        "Prompt chunks whose graph failed: each ran eagerly, and the load's later chunks run eagerly too (ignis.runtime.prefill_graphs_off).",
+    );
+    let _ = writeln!(out, "ignis_prefill_graph_failures_total {}", graphs.failed);
+    declare(
+        out,
+        "ignis_prefill_graph_execs_total",
+        "counter",
+        "Prompt chunk graph execs instantiated from a chunk's capture, or updated in place from it (an exec kept per shape).",
+    );
+    for (how, execs) in [("instantiated", graphs.instantiated), ("updated", graphs.updated)] {
+        let _ = writeln!(out, "ignis_prefill_graph_execs_total{{how=\"{how}\"}} {execs}");
+    }
+    declare(
+        out,
+        "ignis_prefill_graph_host_seconds_total",
+        "counter",
+        "Host time a graphed prompt chunk took before its launch, by part: capturing its forward, updating its shape's exec in place, instantiating one. Nothing of the chunk runs on the card meanwhile.",
+    );
+    for (part, nanos) in
+        [("capture", graphs.capture_nanos), ("update", graphs.update_nanos), ("instantiate", graphs.instantiate_nanos)]
+    {
+        let _ = writeln!(out, "ignis_prefill_graph_host_seconds_total{{part=\"{part}\"}} {}", decimal(nanos, 1_000_000_000));
     }
 }
 
@@ -3795,6 +3852,7 @@ mod tests {
         let text = Metrics::new().render();
         assert!(!text.contains("ignis_expert_"), "{text}");
         assert!(!text.contains("ignis_ngram_"), "{text}");
+        assert!(!text.contains("ignis_prefill_"), "{text}");
     }
 
     /// A Flash-Next reading, with figures in every family.
@@ -3812,6 +3870,16 @@ mod tests {
         reading.lending =
             LendingCounters { lent_bytes: 1_574_649_856, lends: 12, hand_backs: 11, hand_back_evicted: 20_100, relocated_bytes: 15_000_000_000 };
         reading.ngram = NgramCounters { rows: 320, hot_rows: 300, file_rows: 20, reads: 7, read_bytes: 28_672 };
+        reading.prefill_graphs = PrefillGraphCounters {
+            graphed: 31,
+            eager: 2,
+            failed: 1,
+            instantiated: 2,
+            updated: 29,
+            capture_nanos: 133_000_000,
+            update_nanos: 40_000_007,
+            instantiate_nanos: 21_500_000,
+        };
         reading
     }
 
@@ -3845,6 +3913,10 @@ mod tests {
                 ("ignis_ngram_rows_total", "counter"),
                 ("ignis_ngram_reads_total", "counter"),
                 ("ignis_ngram_read_bytes_total", "counter"),
+                ("ignis_prefill_chunks_total", "counter"),
+                ("ignis_prefill_graph_failures_total", "counter"),
+                ("ignis_prefill_graph_execs_total", "counter"),
+                ("ignis_prefill_graph_host_seconds_total", "counter"),
             ],
         );
         // The extents moved, through the projection's own atomic.
@@ -3877,8 +3949,16 @@ mod tests {
             value(&with, "ignis_expert_residency_stall_seconds_total", "phase=\"decode\""),
             "0.000000009"
         );
-        // 55 residency series, 5 of lending and 4 n-gram ones, nothing else added.
-        assert_eq!(samples(&with).len(), samples(&without).len() + 64);
+        // GitHub #951: the prompt chunk graphs, nanoseconds as exact seconds.
+        assert_eq!(value(&with, "ignis_prefill_chunks_total", "way=\"graphed\""), "31");
+        assert_eq!(value(&with, "ignis_prefill_chunks_total", "way=\"eager\""), "2");
+        assert_eq!(value(&with, "ignis_prefill_graph_failures_total", ""), "1");
+        assert_eq!(value(&with, "ignis_prefill_graph_execs_total", "how=\"instantiated\""), "2");
+        assert_eq!(value(&with, "ignis_prefill_graph_execs_total", "how=\"updated\""), "29");
+        let host = |part: &str| value(&with, "ignis_prefill_graph_host_seconds_total", &format!("part=\"{part}\""));
+        assert_eq!((host("capture"), host("update"), host("instantiate")), ("0.133".into(), "0.040000007".into(), "0.0215".into()));
+        // 55 residency series, 5 of lending, 4 n-gram ones and 8 of the graphs, nothing else added.
+        assert_eq!(samples(&with).len(), samples(&without).len() + 72);
     }
 
     #[test]
@@ -3895,5 +3975,6 @@ mod tests {
         let text = metrics.render();
         assert_eq!(value(&text, "ignis_expert_cache_hits_total", "class=\"gate_up_k4\",phase=\"decode\""), "0");
         assert_eq!(value(&text, "ignis_ngram_reads_total", ""), "0");
+        assert_eq!(value(&text, "ignis_prefill_chunks_total", "way=\"graphed\""), "0");
     }
 }
