@@ -262,6 +262,14 @@ inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
          w.rows >= kFp8ActivationsMinOutputs && rows > IGNIS_FP8_GEMV_MAX_TOKENS;
 }
 
+// GitHub #957, round 2: the measurement switch IGNIS_FP8_W8A8_PERSISTENT (process_environment.h), read at
+// each FP8-activation call, so a graph keeps what its capture read, and at each Qwen4-35B-A3B load whose
+// prompt runs FP8 activations: unset or `1`, a call runs the W8A8 GEMM's persistent form where the device
+// picks it (ignis_image_gemm.h's IGNIS_IMAGE_TILE_PICK); `0`, the tile of a grid of one CTA a tile that
+// picked before (IGNIS_IMAGE_TILE_PICK_GRID). The same bytes either way. Throws std::invalid_argument,
+// naming the variable, on any other value: the load's read refuses it.
+bool fp8_persistent_switch();
+
 // GitHub #880: the scratch a call of `rows` rows of `cols` inputs takes on FP8 activations: the E4M3
 // codes [rows][cols] and the fp32 scales [rows], each in a 256-byte allocation of the arena.
 inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {

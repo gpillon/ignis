@@ -19,7 +19,9 @@
 //               digest at each width equal to the one #825's kernels wrote (GitHub #940: a change
 //               to its schedule keeps every bit); the same tokens in one call and cut into calls
 //               of 1, 63 and the rest: each token's accumulator bit for bit the same; and the
-//               determinism arm's three checks.
+//               determinism arm's three checks. In Qwen4-35B-A3B's build all of it again on the
+//               split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT, GitHub #959), against the same
+//               digests: the route's bits; Flash-Next's build refuses that route by name.
 //
 // The W8A8 route's bound. It moves two roundings far past fp16's: each weight w = c (1024 + s) + b
 // becomes 4c round(s / 4) + d, an error of at most 2c = 0.0135 (uniform: RMS 4c / sqrt(12) = 0.0078)
@@ -239,10 +241,12 @@ void prefill_arm(Buffers &b, const ExpertSet &set) {
   }
 }
 
-// The W8A8 route: against fp64 within its bound at every width, a token's bits independent of the
-// call it is in, and the determinism arm's checks (GitHub #825).
-void w8a8_arm(Buffers &b, ExpertSet &set) {
-  b.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+// The W8A8 route on `route`'s kernels (IGNIS_MOE_PREFILL_W8A8, or its split kernels): against fp64
+// within its bound at every width, the accumulator's digest #825's, and a token's bits independent
+// of the call it is in (GitHub #825, #959).
+void w8a8_arm(Buffers &b, ExpertSet &set, uint32_t route) {
+  const std::string label = route == IGNIS_MOE_PREFILL_W8A8_SPLIT ? "W8A8 split prefill" : "W8A8 prefill";
+  b.ws.prefill_route = route;
   for (const W8A8Digest &want : kW8A8Digests) {
     const int tokens = want.tokens;
     const Call c(tokens, 1200 + tokens, true);
@@ -251,11 +255,11 @@ void w8a8_arm(Buffers &b, ExpertSet &set) {
     const int step = tokens > 24 ? tokens / 23 : 1;
     for (int t = 0; t < tokens; t += step) sample.push_back(t);
     if (sample.back() != tokens - 1) sample.push_back(tokens - 1);
-    const std::string name = "W8A8 prefill, " + std::to_string(tokens) + " token(s)";
+    const std::string name = label + ", " + std::to_string(tokens) + " token(s)";
     check_against_f64(name.c_str(), set, c, acc, sample, kW8A8RelL2, kW8A8RelMax);
     uint64_t digest = 1469598103934665603ull;
     for (int64_t v : acc) digest = (digest ^ static_cast<uint64_t>(v)) * 1099511628211ull;
-    std::printf("  W8A8 prefill, %d token(s): accumulator digest %016llx\n", tokens, static_cast<unsigned long long>(digest));
+    std::printf("  %s, %d token(s): accumulator digest %016llx\n", label.c_str(), tokens, static_cast<unsigned long long>(digest));
     check(digest == want.digest, name + ": the accumulator's digest is not #825's");
   }
   // The same 257 tokens in one call, then in calls of 1, 63 and 193 tokens (each its own grouping,
@@ -283,8 +287,8 @@ void w8a8_arm(Buffers &b, ExpertSet &set) {
       cut.insert(cut.end(), part.begin(), part.end());
       at += n;
     }
-    check(cut == whole, "W8A8 prefill: 257 tokens cut into calls of 1, 63 and 193 differ from one call");
-    std::printf("  W8A8 prefill: 257 tokens in one call and in calls of 1, 63 and 193, bit for bit\n");
+    check(cut == whole, label + ": 257 tokens cut into calls of 1, 63 and 193 differ from one call");
+    std::printf("  %s: 257 tokens in one call and in calls of 1, 63 and 193, bit for bit\n", label.c_str());
   }
   b.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
 }
@@ -295,8 +299,13 @@ void determinism_arm(Buffers &b, ExpertSet &set) {
     int tokens;
     bool prefill;
   };
-  for (const Route &route : {Route{"decode", 3, false}, Route{"prefill", 257, true}, Route{"W8A8 prefill", 257, true}}) {
-    b.ws.prefill_route = std::string(route.name) == "W8A8 prefill" ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
+  std::vector<Route> routes = {Route{"decode", 3, false}, Route{"prefill", 257, true}, Route{"W8A8 prefill", 257, true}};
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+  routes.push_back(Route{"W8A8 split prefill", 257, true});
+#endif
+  for (const Route &route : routes) {
+    const std::string n = route.name;
+    b.ws.prefill_route = n == "W8A8 prefill" ? IGNIS_MOE_PREFILL_W8A8 : n == "W8A8 split prefill" ? IGNIS_MOE_PREFILL_W8A8_SPLIT : IGNIS_MOE_PREFILL_F16;
     const Call c(route.tokens, route.prefill ? 901 : 900, route.prefill);
     const int tokens = route.tokens;
     auto enqueue = [&](cudaStream_t stream) {
@@ -366,7 +375,21 @@ int main(int argc, char **argv) {
   decode_arm(buffers, set);
   accumulator_arm(buffers, set);
   prefill_arm(buffers, set);
-  w8a8_arm(buffers, set);
+  w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8);
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+  w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8_SPLIT);
+#else
+  {  // GitHub #959: the split kernels are Qwen4-35B-A3B's set alone; Flash-Next's workspace naming them is refused.
+    const Call c(3, 77, true);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8_SPLIT;
+    const int32_t rc = ignis_moe_experts_prefill(c.dx.p, 3, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                                 &buffers.ws, buffers.acc.as<int64_t>(), nullptr);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+    const std::string why = rc != 0 && ignis_moe_last_error() != nullptr ? ignis_moe_last_error() : "";
+    check(rc != 0 && why.find("split") != std::string::npos, "Flash-Next's set refuses the W8A8 split route by name: got \"" + why + "\"");
+    std::printf("  W8A8 split prefill: refused by Flash-Next's set (%s)\n", why.c_str());
+  }
+#endif
   determinism_arm(buffers, set);
   if (g_failed != 0) {
     std::fprintf(stderr, "test_moe_experts: %d failure(s)\n", g_failed);

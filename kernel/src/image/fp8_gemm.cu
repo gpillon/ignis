@@ -2,11 +2,13 @@
 // #319) -- OURS (kernel/include/ignis_image_gemm.h; ADR 0051 tier 1). The kernel is
 // fp8_gemm_kernel.cuh's; this unit instantiates the tile configurations the C ABI runs: the default
 // one, (GitHub #693) the 16-token one of the *_tile16 calls and (GitHub #941) the shared expert's
-// tiles sized to the call, (GitHub #957) Qwen4-35B-A3B's five dense prompt products' too. The other
+// tiles sized to the call, (GitHub #957) Qwen4-35B-A3B's five dense prompt products' too, and (GitHub
+// #957, round 2) the persistent form of fp8_gemm_persistent.cuh. The other
 // configurations exist for the bench's sweep and are built into
 // the test and the bench, never into the leaf (kernel/tests/image_gemm_sweep.cu).
 
 #include "fp8_gemm_kernel.cuh"
+#include "fp8_gemm_persistent.cuh"
 #include "ignis_image_gemm.h"
 #include "../launch_plan.h"
 
@@ -74,6 +76,19 @@ static_assert(Gemm128x128Config::BM == plan::kFp8GemmTileTokens[IGNIS_IMAGE_TILE
 
 constexpr int kMaxDevices = 64;
 std::atomic<bool> g_prepared[kMaxDevices];
+// GitHub #957, round 2: the persistent form's CTAs an SM on each device (the runtime's occupancy with the
+// launch plan's ring, read at prepare), 0 where it does not run.
+std::atomic<int32_t> g_persistent_ctas[kMaxDevices];
+
+// The current device's g_persistent_ctas.
+int32_t persistent_ctas_here() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  return device >= 0 && device < kMaxDevices ? g_persistent_ctas[device].load() : 0;
+}
 
 int32_t require_prepared(const char *op) {
   int device = 0;
@@ -140,12 +155,14 @@ template <class C> cudaError_t sized_attributes() {
 // `tokens` tokens and `rows` output rows (launch_plan.h's fp8_gemm_tile, GitHub #955), 128 x 128 where
 // that is a 128-byte-stage tile and `cols` is not a multiple of 128. GitHub #957: a plain product (one
 // weight into BF16 or fp32, `plain`) of at least IGNIS_IMAGE_GEMM_LONG_INPUTS inputs takes the long
-// product's rule there.
+// product's rule there; round 2: the persistent form where the device runs it, never for
+// IGNIS_IMAGE_TILE_PICK_GRID.
 uint32_t sized_tile(uint32_t tile, uint32_t tokens, uint32_t rows, uint32_t cols, bool plain) {
-  if (tile != IGNIS_IMAGE_TILE_PICK) return tile;
+  if (tile != IGNIS_IMAGE_TILE_PICK && tile != IGNIS_IMAGE_TILE_PICK_GRID) return tile;
   plan::DeviceRecord card;
   if (plan::current_device_record(&card) != nullptr) return IGNIS_IMAGE_TILE_128X128;
-  return plan::fp8_gemm_tile(card, tokens, rows, cols, plain);
+  return plan::fp8_gemm_tile(card, tokens, rows, cols, plain,
+                             tile == IGNIS_IMAGE_TILE_PICK ? persistent_ctas_here() : 0);
 }
 
 // GitHub #941: one sized product of MODE on tile `tile` (an IGNIS_IMAGE_TILE_*).
@@ -172,6 +189,17 @@ int32_t sized_launch(const char *op, uint32_t tile, const void *const *weights, 
     case IGNIS_IMAGE_TILE_128X112_K128:
       return gemm_w8a8_launch_one<Gemm128x112K128Config, MODE>(op, weights, rows, ys, count, cols, codes, scales,
                                                                tokens, dependent, stream);
+    case IGNIS_IMAGE_TILE_PERSISTENT:
+    case IGNIS_IMAGE_TILE_PERSISTENT_BALANCED:
+      // GitHub #957, round 2: one weight into BF16 or fp32.
+      if constexpr (MODE == kYSwiglu) {
+        return fail(std::string(op) + ": the persistent tiles take one weight, not the SwiGLU");
+      } else {
+        if (count != 1) return fail(std::string(op) + ": one weight");
+        return gemm_w8a8_persistent_launch<MODE>(op, weights[0], rows[0], cols, codes, scales, tokens, ys[0],
+                                                 persistent_ctas_here(), tile == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED,
+                                                 dependent, 0, stream);
+      }
     default:
       return fail(std::string(op) + ": no tile " + std::to_string(tile));
   }
@@ -198,6 +226,24 @@ extern "C" int32_t ignis_image_gemm_prepare(void) {
   // GitHub #955: the card's record, read here first so that no launch reads the card (sized_tile).
   plan::DeviceRecord card;
   if (const char *why = plan::device_record(device, &card)) return fail(std::string("ignis_image_gemm_prepare: ") + why);
+  // GitHub #957, round 2: the persistent form's ring as the record holds it, and the CTAs an SM the
+  // runtime gives the kernel with it (the launch plan's input); none where the ring holds fewer than 2.
+  int32_t persistent_ctas = 0;
+  if (const int32_t stages = plan::fp8_persistent_stages(card); stages > 0) {
+    const int smem = plan::fp8_persistent_smem(stages);
+    for (const void *kernel : {reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYBf16>),
+                               reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYF32>)}) {
+      if (err == cudaSuccess) err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    }
+    int ctas = 0;
+    if (err == cudaSuccess) {
+      err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, gemm_w8a8_kernel_persistent<kYBf16>, kPersistentThreads,
+                                                          static_cast<std::size_t>(smem));
+    }
+    if (err != cudaSuccess) return fail(std::string("ignis_image_gemm_prepare: ") + cudaGetErrorString(err));
+    persistent_ctas = ctas;
+  }
+  g_persistent_ctas[device].store(persistent_ctas);
   g_prepared[device].store(true);
   return 0;
 }
