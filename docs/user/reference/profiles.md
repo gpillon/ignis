@@ -29,7 +29,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen3.8-27B | `512` |
 | [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen4-35B-A3B | `4096` |
 | [`model.prefill_chunk_solo`](configuration.md#modelprefill_chunk_solo) | Qwen3.8-27B | `512` |
-| [`model.prefill_chunk_solo_wait`](configuration.md#modelprefill_chunk_solo_wait) | Qwen4-35B-A3B | `100` |
+| [`model.prefill_chunk_solo`](configuration.md#modelprefill_chunk_solo) | Qwen4-35B-A3B | `4096` |
 | [`ngram.hot_bytes`](configuration.md#ngramhot_bytes) | Qwen4-35B-A3B | `auto` |
 | [`spec.backend`](configuration.md#specbackend) | Qwen3.8-27B | `mtp` |
 | [`spec.backend`](configuration.md#specbackend) | Qwen4-35B-A3B | `mtp` |
@@ -59,7 +59,6 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen3.8-Flash-Next | `2048` |
 | [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen4-35B-A3B | `2048` |
 | [`model.prefill_chunk_solo`](configuration.md#modelprefill_chunk_solo) | Qwen3.8-27B | `1024` |
-| [`model.prefill_chunk_solo_wait`](configuration.md#modelprefill_chunk_solo_wait) | Qwen4-35B-A3B | `800` |
 | [`ngram.hot_bytes`](configuration.md#ngramhot_bytes) | Qwen4-35B-A3B | `auto` |
 | [`spec.backend`](configuration.md#specbackend) | Qwen3.8-27B | `dflash2` |
 | [`spec.backend`](configuration.md#specbackend) | Qwen4-35B-A3B | `mtp` |

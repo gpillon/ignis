@@ -27,6 +27,11 @@
 //! width, the eager cut's bits. Under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` it
 //! runs on the NVFP4 file.
 //!
+//! GitHub #946: the adaptive solo width cuts a read alone into spans of
+//! several widths, each from the 2,048-token grid after a first span at the
+//! chunk (or a narrow one to the grid after a reused prefix): those cuts are
+//! held to the served cut too, on the control and two served routes.
+//!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's),
 //! or under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the one `IGNIS_QWEN4_NVFP4_DIR`
 //! names. The real artifact is on the owner's machine only, so CI cannot have
@@ -255,6 +260,73 @@ fn each_proven_solo_width_gives_the_served_cut_s_bits() {
     }
     for width in QWEN4_PROVEN_SOLO_WIDTHS.iter().chain(QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B) {
         assert!(SOLO_WIDTHS.contains(&(*width as usize)), "{width} is proven by no cut this test reads");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// GitHub #946: the cuts the adaptive solo width makes of a prompt read
+/// alone, each span's width chosen from the read's timed spans, so a span
+/// may be wider or narrower than the one before it: its first span at the
+/// chunk, or a narrow span cut to end on the 2,048-token grid (after a reused
+/// prefix of 1,408 tokens), then spans of proven widths from the grid, the
+/// rest last.
+const ADAPTIVE_CUTS: [(&str, &[usize]); 4] = [
+    ("widening", &[CHUNK, 4096, 12_288, 320]),
+    ("widening, then narrowing", &[CHUNK, 8192, 4096, 4096, 320]),
+    ("narrowed back to the chunk", &[CHUNK, 12_288, CHUNK, CHUNK, 320]),
+    ("after a reused prefix, to the grid", &[1408, 640, WIDEST, 320]),
+];
+
+/// GitHub #946 (decision F of spec #954): a prompt read alone under the
+/// adaptive solo width ends on the bits of the served cut whatever widths its
+/// spans took, as each proven width alone does: the control on BF16 KV, and
+/// the served hq-e8-2b KV under the trellis file's default products and
+/// mixes and under FP8 ones, each cut of [`ADAPTIVE_CUTS`] held to the served
+/// cut on every load, the last logits at every span end the two share and
+/// the state at the end.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
+fn an_adaptive_read_s_mixed_widths_give_the_served_cut_s_bits() {
+    let artifact = qwen4_test_artifact();
+    if !artifact.exists() {
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", artifact.display()));
+        return;
+    }
+    let tokens = prompt(SOLO_PROMPT);
+    let (follow, auto) = (PrefillHcActivations::Follow, PrefillHcActivations::Auto);
+    let mut failures = Vec::new();
+    for (activations, mixes, kv_format) in [
+        (PrefillDenseActivations::Bf16, follow, KvFormat::Bf16),
+        (PrefillDenseActivations::Bf16, auto, KvFormat::HqE8_2b),
+        (PrefillDenseActivations::Fp8, follow, KvFormat::HqE8_2b),
+    ] {
+        let what = format!("Qwen4-35B-A3B at {WIDEST}, {activations:?} activations, {mixes:?} mixes, {kv_format:?} KV");
+        let options = qwen4_test_options(EngineOptions {
+            prefill_chunk_tokens: WIDEST as u32,
+            max_context_tokens: 20 * 1024,
+            kv_format,
+            decode_lanes: 1,
+            capture_graphs: false,
+            prefill_dense_activations: activations,
+            prefill_hc_activations: mixes,
+            ..EngineOptions::default()
+        });
+        let engine = match FlashNextEngine::load_artifact(&qwen4_test_artifact(), options) {
+            Ok(engine) => engine,
+            Err(e) => {
+                gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
+                return;
+            }
+        };
+        engine.prefill_graphs(Some(false)).expect("the switch");
+        let served = read_in_spans(&engine, &tokens, &solo_cut(CHUNK, 0), &format!("{what}, the served cut"));
+        for (name, cut) in ADAPTIVE_CUTS {
+            let moved = Moved::of(&read_in_spans(&engine, &tokens, cut, &format!("{what}, {name}")), &served);
+            println!("{what}, {name} {cut:?} against the served cut: {moved}");
+            if !moved.held() {
+                failures.push(format!("{what}, {name} {cut:?}: {moved}"));
+            }
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

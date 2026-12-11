@@ -3,11 +3,13 @@
 //! prompt read in 2,048-token chunks (`ignis_core::compute`'s proven
 //! sets, which `crates/core/tests/qwen4_solo_widths_gpu.rs` holds on the
 //! card): a width that is not proven would answer the same prompt otherwise
-//! under another load. The scheduler reads a prompt's first span at the solo
-//! width while no lane decodes, so the ladder's widths are held to those
-//! proven from the prompt's first token, on hq-e8-2b KV.
+//! under another load. GitHub #946: a solo read's first span is the prefill
+//! chunk and a wider one starts on the grid the widths are proven on
+//! (`ignis_core::solo_read`), so the ladder's widths are held to those proven
+//! after a first span at the chunk, on every KV format, and the grid to the
+//! proof's chunk.
 
-use ignis_core::compute::{ModelFamily, QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B};
+use ignis_core::compute::{ModelFamily, QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};
 use ignis_server::config::arch::{solo_ladder, GpuGeneration};
 
 /// The served chunk the widths are proven against: a width at it or below
@@ -18,11 +20,12 @@ const CHUNK: u32 = 2048;
 #[test]
 fn qwen4s_solo_ladder_takes_only_widths_proven_to_keep_the_served_cut_s_bits() {
     use GpuGeneration::*;
+    assert_eq!(QWEN4_PROVEN_SOLO_GRID, CHUNK, "the grid is the proof's first chunk");
     for generation in [Some(Ampere), Some(Ada), Some(Blackwell), None] {
         for &width in solo_ladder(ModelFamily::Qwen4_35bA3b, generation) {
             assert!(
-                width <= CHUNK || QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B.contains(&width),
-                "{width} on {generation:?} is not proven from a prompt's first token: {QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B:?}"
+                width <= CHUNK || QWEN4_PROVEN_SOLO_WIDTHS.contains(&width),
+                "{width} on {generation:?} is not proven after a first span at the chunk: {QWEN4_PROVEN_SOLO_WIDTHS:?}"
             );
         }
     }

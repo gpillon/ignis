@@ -21,8 +21,14 @@
 //!   vocabulary's log-sum-exp and argmax are equal bit for bit. At 8,192
 //!   and at 16,384, the 16 GB class's width.
 //! - **`auto` widens on the loan** (GitHub #935): the solo width unnamed is
-//!   4,096, the widest within the default bound on a short request's wait
-//!   whose plan keeps the loan, the cache the chunk's.
+//!   the widest proven width whose plan keeps the loan, the cache the
+//!   chunk's but for that width's tables. GitHub #946: a prompt read under it
+//!   alone takes its first span at the chunk, timed, and each wider span from
+//!   the 2,048-token grid, as wide as its timed spans allow within the wait
+//!   bound, up to that width, on the loan.
+//! - GitHub #946: a solo read's first span is the chunk, at a named width
+//!   too, so each prompt here is read at most the solo width a span past its
+//!   first 2,048 tokens.
 //! - **The device is prepared at load alone** (GitHub #934's review): with
 //!   `IGNIS_ROUTER_MMA` set to a value the MoE ops' prepare refuses once
 //!   each load is up, the spans carved at the solo width still run.
@@ -131,6 +137,8 @@ struct Ran {
     tokens: Vec<Vec<u32>>,
     readouts: Vec<Readout>,
     widest_solo: Vec<u32>,
+    /// Each prompt's prefill spans, `(start, tokens)` in order (GitHub #946).
+    spans: Vec<Vec<(u32, u32)>>,
     plan: serde_json::Value,
     loan: serde_json::Value,
 }
@@ -199,16 +207,19 @@ fn run(
     // span carved at another width (the loan's) reads no switch again.
     // SAFETY: as above; removed before the next load reads it.
     unsafe { std::env::set_var("IGNIS_ROUTER_MMA", "refused-after-load") };
-    let (mut generated, mut widest_solo) = (Vec::new(), Vec::new());
+    let (mut generated, mut widest_solo, mut spans) = (Vec::new(), Vec::new(), Vec::new());
     for prompt in prompts {
         let request = sched.submit(input(prompt.clone()), RequestClass::Interactive).expect("submit");
-        let (mut tokens, mut widest) = (Vec::new(), 0);
+        let (mut tokens, mut widest, mut read) = (Vec::new(), 0, Vec::new());
         while !sched.is_idle() {
             for event in sched.advance() {
                 match event {
                     SchedEvent::Token { request: r, token } if r == request => tokens.push(token),
-                    SchedEvent::PrefillChunk { request: r, chunk_tokens, solo: true, .. } if r == request => {
-                        widest = widest.max(chunk_tokens);
+                    SchedEvent::PrefillChunk { request: r, chunk_tokens, prefilled_tokens, solo, .. } if r == request => {
+                        read.push((prefilled_tokens - chunk_tokens, chunk_tokens));
+                        if solo {
+                            widest = widest.max(chunk_tokens);
+                        }
                     }
                     _ => {}
                 }
@@ -217,6 +228,7 @@ fn run(
         assert!(!tokens.is_empty(), "the prompt generated nothing");
         generated.push(tokens);
         widest_solo.push(widest);
+        spans.push(read);
     }
     // GitHub #952: each read after the writing lent the loan to the cache, so its span takes it back.
     let mut read = Vec::new();
@@ -242,7 +254,7 @@ fn run(
     }
     // SAFETY: as above.
     unsafe { std::env::remove_var("IGNIS_ROUTER_MMA") };
-    Some(Ran { tokens: generated, readouts: read, widest_solo, plan, loan })
+    Some(Ran { tokens: generated, readouts: read, widest_solo, spans, plan, loan })
 }
 
 /// The loan against the scratch planned at load at the solo width `solo`:
@@ -261,9 +273,9 @@ fn same_on_the_loan(
     assert_eq!(bytes(&lent.loan, "solo_width"), u64::from(solo), "{}", lent.loan);
     let planned = run(path, eos, shape(SoloWidth::Tokens(solo)), "0", prompts, readouts, vocab)?;
     assert_eq!(field(&planned.loan, "solo_loan"), "off", "IGNIS_SOLO_LOAN=0: {}", planned.loan);
-    let every = prompts.len() + readouts.len();
-    assert_eq!(lent.widest_solo, vec![solo; every], "each prompt read in a chunk at the solo width, on the loan");
-    assert_eq!(planned.widest_solo, vec![solo; every], "main's plan reads at the solo width too");
+    // GitHub #946: past a first span at the chunk, wider spans up to the solo width, the same cuts either way.
+    assert!(lent.widest_solo.iter().all(|&widest| widest > CHUNK && widest <= solo), "{:?}: read wider than the chunk, on the loan", lent.widest_solo);
+    assert_eq!(planned.widest_solo, lent.widest_solo, "main's plan reads at the same widths");
     for (i, (a, b)) in lent.tokens.iter().zip(&planned.tokens).enumerate() {
         assert_eq!(a, b, "at {solo}, prompt {i}: the tokens on the loan differ from the scratch planned at load's");
     }
@@ -287,7 +299,8 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_and_log
     let eos = FrontendSet::from_reader(&reader).expect("frontend").eos_token_id().expect("an eos token");
     let vocab = u32::try_from(FlashNextGeometry::of(&reader).expect("the geometry").vocab).expect("a vocabulary of u32 ids");
     drop(reader);
-    // Each read in spans wider than the chunk: 8,192 and the rest, then 8,192 and the rest; then the decision's.
+    // Each read in spans wider than the chunk past its first 2,048 tokens: 8,192 and the rest, then the rest;
+    // then the decision's.
     let prompts = [prompt(12_000, 1), prompt(9_000, 2)];
 
     let Some((Ran { plan, loan, .. }, Ran { plan: before, .. })) =
@@ -329,18 +342,31 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_and_log
         assert!(chunk.abs_diff(solo) < 16 << 20, "{name}: {solo} at {SOLO} on the loan, {chunk} at {CHUNK}");
     }
 
-    // GitHub #935: `auto` here is the widest width within the default bound
-    // on a short request's wait, 200 percent of the chunk's, whose plan keeps
-    // the loan: 4,096, on the loan, the cache and the ring the chunk's but
-    // for 4,096's tables.
-    let Some(Ran { plan: auto, loan: widened, .. }) = run(&path, eos, shape(SoloWidth::Auto), "", &[], &[], vocab) else { return };
+    // GitHub #935, #946: `auto` here is the widest proven width whose plan
+    // keeps the loan, on the loan, the cache and the ring the chunk's but for
+    // its tables; a prompt read under it alone starts at the chunk and widens
+    // from the 2,048-token grid, each span within the wait bound.
+    let Some(Ran { plan: auto, loan: widened, spans, .. }) = run(&path, eos, shape(SoloWidth::Auto), "", &[prompt(40_000, 4)], &[], vocab)
+    else {
+        return;
+    };
+    let spans = &spans[0];
     assert_eq!(field(&widened, "solo_loan"), "on", "`auto` widens on the loan: {widened}");
-    assert_eq!((bytes(&widened, "prefill_chunk"), bytes(&widened, "solo_width")), (u64::from(CHUNK), 4096), "{widened}");
-    let (tables, at_auto) = (64 * u64::from(4096 - CHUNK), cache_and_ring(&auto));
+    let kept = u32::try_from(bytes(&widened, "solo_width")).expect("a width");
+    assert_eq!(bytes(&widened, "prefill_chunk"), u64::from(CHUNK), "{widened}");
+    assert!(ignis_core::compute::QWEN4_PROVEN_SOLO_WIDTHS.contains(&kept), "`auto` keeps a proven width: {widened}");
+    let (tables, at_auto) = (64 * u64::from(kept - CHUNK), cache_and_ring(&auto));
     assert!(
         at_chunk >= at_auto + tables && at_chunk - at_auto - tables < 256,
         "the cache and the ring of `auto` ({at_auto}) are those at {CHUNK} ({at_chunk}) less {tables} bytes of tables"
     );
+    eprintln!("`auto` kept {kept}; a 40,000-token prompt alone read in spans (start, tokens): {spans:?}");
+    assert_eq!(spans.first(), Some(&(0, CHUNK)), "the read's first span is the chunk");
+    assert!(spans.iter().any(|&(_, tokens)| tokens > CHUNK), "the read widens: {spans:?}");
+    for &(start, tokens) in spans {
+        assert!(tokens <= kept, "no span past the width kept: {spans:?}");
+        assert!(tokens <= CHUNK || (start >= CHUNK && start % CHUNK == 0), "a wide span starts on the grid: {spans:?}");
+    }
 
     // GitHub #952: at the 16 GB class's width, a prompt and a decision past it.
     let Some((Ran { loan: wide, .. }, _)) =

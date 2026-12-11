@@ -1243,12 +1243,15 @@ KV page. _Avoid_: "solo scratch
 reservation" (nothing is reserved for it beside the cache).
 
 **Solo wait bound**:
-The most a request that arrives while a prompt is read at the **solo width**
-waits for the chunk in flight to end, in percent of a **prefill chunk**'s
-wait, a chunk's wait counted as its tokens' (`model.prefill_chunk_solo_wait`,
-200 by default): Qwen4-35B-A3B's `auto` solo width is the widest within it
-whose plan keeps the **solo read's loan**. _Avoid_: "solo latency budget" (it
-bounds a ratio, not seconds).
+The most a request that arrives while Qwen4-35B-A3B reads a prompt with no
+lane decode-ready waits for the span in flight to end, in milliseconds
+(`model.prefill_solo_wait_ms`, 1000 by default): under `auto` the read's
+first span is the **prefill chunk**, timed, and each later one the widest
+proven width, up to the **solo width** the load kept, whose time the read's
+own timed spans predict within it. Before a read has timed a span wider than
+the chunk, `model.prefill_chunk_solo_wait` (200 percent of a prefill chunk's
+wait by default, a chunk's wait counted as its tokens') is the fallback.
+_Avoid_: "solo latency budget".
 
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
