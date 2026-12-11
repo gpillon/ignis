@@ -832,8 +832,10 @@ pub struct PrefillGraphs {
     /// load's chunks run eagerly; and why the first one failed.
     pub failed: u64,
     pub off_reason: String,
-    /// The device memory the kept execs took at their instantiation, now
-    /// and at most.
+    /// The device memory the kept execs take (GitHub #951: estimated, their
+    /// nodes at the most a node took), and the most the execs took of the
+    /// card: what the driver took for them, which it keeps for later execs,
+    /// or the kept ones' at once if more.
     pub exec_bytes: u64,
     pub peak_exec_bytes: u64,
     /// The host's time capturing, updating and instantiating, before a
@@ -1057,6 +1059,7 @@ impl PrefillRoute {
             keeps_scores: 0,
             out_span_hidden: std::ptr::null_mut(),
             mrope_previous: std::ptr::null(),
+            next_span_tokens: 0,
         }
     }
 }
@@ -1498,6 +1501,7 @@ pub fn prefill_flash_next(
         start_position,
         next_prompt_token,
         keeps_draw,
+        0,
         sampling,
         permitted,
         redirect,
@@ -1516,6 +1520,10 @@ pub fn prefill_flash_next(
 /// fails fails the span, its error first; the layers before the n-gram layer
 /// have run, so the sequence is not usable past it, as after any failed
 /// chunk.
+///
+/// `next_span` (GitHub #951) is the tokens of the sequence's next span if
+/// the caller sends it next, or 0 (`ignis_prefill_options::next_span_tokens`):
+/// a hint the program readies that span's prompt chunk graph by.
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_flash_next_deferred(
     model: &Model,
@@ -1525,6 +1533,7 @@ pub fn prefill_flash_next_deferred(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    next_span: u32,
     sampling: SamplingParams,
     permitted: &[i32],
     redirect: Redirect<'_>,
@@ -1543,6 +1552,7 @@ pub fn prefill_flash_next_deferred(
         start_position,
         next_prompt_token,
         keeps_draw,
+        next_span,
         sampling,
         permitted,
         redirect,
@@ -1571,6 +1581,7 @@ fn prefill_span_call(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    next_span: u32,
     sampling: SamplingParams,
     permitted: &[i32],
     redirect: Redirect<'_>,
@@ -1616,6 +1627,7 @@ fn prefill_span_call(
         out_reasoning_redirected: &mut redirected,
         next_prompt_token: next_prompt_token_field("prefill_flash_next", next_prompt_token)?,
         keeps_draw: i32::from(keeps_draw),
+        next_span_tokens: next_span,
         ..PrefillRoute::Chunked.to_options(ComputePolicy::EngineDefault)
     };
     if let Some(span) = span {

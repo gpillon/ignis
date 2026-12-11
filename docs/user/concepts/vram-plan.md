@@ -116,19 +116,24 @@ include:
   captured graph, the same kernels on the same arguments without a launch
   between each, so the same tokens sooner. From 0.12.0, while the card runs
   one chunk of a long prompt, the host readies the next chunk's graph, so the
-  card goes from one chunk to the next without waiting for it; a chunk no
-  graph was readied for (a prompt's first, one after another request's)
-  takes a kept graph of its shape, updated for it, or, at the load's widest
-  chunk, one made for it, and any other chunk of a shape no kept graph has (a
-  short last one) runs kernel by kernel, as before
+  card goes from one chunk to the next without waiting for it. The chunk
+  readied is the one the scheduler sends next: under the adaptive solo width
+  its next width, cut where its job is, so a read whose spans widen still
+  finds each span's graph ready. A chunk no graph was readied for (a prompt's
+  first, one after another request's) takes a kept graph of its shape,
+  updated for it, or, at the load's widest chunk, one made for it, and any
+  other chunk of a shape no kept graph has runs kernel by kernel, as before
   (`ignis_prefill_chunks_total` counts the
   chunks run each way, `ignis_prefill_graph_ahead_total` the graphs readied
   ahead, `ignis_prefill_graph_host_seconds_total` the host's time taking them,
   and `ignis_prefill_graph_exec_bytes` their memory,
-  [Metrics](../reference/metrics.md)). The load keeps two graphs, the
-  running one, which the next chunk of its shape finds updated for it, and
-  one other, planned at 12 MiB each, 24 MiB, where the RTX 5090 measured at
-  most 8 MiB each at the 2,048-token chunk. 0 on the
+  [Metrics](../reference/metrics.md)). The load keeps at most two graphs,
+  the running one, which the next chunk of its shape finds updated for it,
+  and one other, planned at 12 MiB each, 24 MiB, where the RTX 5090 measured
+  at most 8 MiB each at the 2,048-token chunk; the graphs alive at once stay
+  within the 24 MiB, so a chunk whose graph would not fit beside the running
+  one runs kernel by kernel, and the chunk after it finds its graph ready.
+  0 on the
   27B, and on a load with a DFlash2 drafter, whose window keeps the rows of
   every chunk the server sends: their chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every

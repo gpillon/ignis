@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use ignis_core::compute::{QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};
 use ignis_core::scheduler::{Compute, DecodeJob, DecodeOutcome, PrefillJob, PrefillOutcome};
-use ignis_core::solo_read::{SoloAdapt, SoloRead, SpanTimes};
+use ignis_core::solo_read::{SoloAdapt, SoloRead, SpanTimes, WidthTimes};
 use ignis_core::types::{ComputeError, DecodeParams, RequestClass, RequestInput, RequestState, SchedEvent};
 use ignis_core::{Clock, ConcreteScheduler, MockCompute, Scheduler, SchedulerConfig};
 
@@ -161,6 +161,8 @@ struct SpanCompute {
     speed: Speed,
     micros: Arc<AtomicU64>,
     calls: Mutex<Vec<Duration>>,
+    /// GitHub #951: each call's lone job's tokens and the next span it named.
+    hints: Mutex<Vec<(u32, u32)>>,
 }
 
 impl Compute for SpanCompute {
@@ -169,6 +171,12 @@ impl Compute for SpanCompute {
         self.micros.fetch_add(took.as_micros() as u64, Ordering::SeqCst);
         self.calls.lock().unwrap().push(took);
         self.inner.prefill_step(jobs)
+    }
+    fn prefill_step_next(&self, jobs: &[PrefillJob], next_spans: &[u32]) -> Result<Vec<PrefillOutcome>, ComputeError> {
+        if let [job] = jobs {
+            self.hints.lock().unwrap().push((job.tokens.len() as u32, next_spans.first().copied().unwrap_or(0)));
+        }
+        self.prefill_step(jobs)
     }
     fn decode_step(&self, jobs: &[DecodeJob]) -> Result<Vec<DecodeOutcome>, ComputeError> {
         self.micros.fetch_add(10_000, Ordering::SeqCst);
@@ -183,9 +191,24 @@ fn served(speed: Speed, read: Option<SoloRead>) -> (ConcreteScheduler, Arc<SpanC
 
 /// [`served`] at an overtake share of `overtake_share`.
 fn served_with(speed: Speed, read: Option<SoloRead>, overtake_share: f64) -> (ConcreteScheduler, Arc<SpanCompute>) {
+    served_as(speed, read, overtake_share, false)
+}
+
+/// [`served`] with a retained slot for prompt reuse's images (GitHub #951).
+fn served_reusing(speed: Speed, read: Option<SoloRead>) -> (ConcreteScheduler, Arc<SpanCompute>) {
+    served_as(speed, read, 0.0, true)
+}
+
+/// [`served_with`], prompt reuse on with one retained slot when `reuse`.
+fn served_as(speed: Speed, read: Option<SoloRead>, overtake_share: f64, reuse: bool) -> (ConcreteScheduler, Arc<SpanCompute>) {
     let micros = Arc::new(AtomicU64::new(0));
-    let compute =
-        Arc::new(SpanCompute { inner: MockCompute::new(), speed, micros: micros.clone(), calls: Mutex::new(Vec::new()) });
+    let compute = Arc::new(SpanCompute {
+        inner: MockCompute::new(),
+        speed,
+        micros: micros.clone(),
+        calls: Mutex::new(Vec::new()),
+        hints: Mutex::new(Vec::new()),
+    });
     let base = Instant::now();
     let clock: Clock = Arc::new(move || base + Duration::from_micros(micros.load(Ordering::SeqCst)));
     let sched = ConcreteScheduler::with_config(
@@ -199,8 +222,8 @@ fn served_with(speed: Speed, read: Option<SoloRead>, overtake_share: f64) -> (Co
             solo_read: read,
             overtake_share,
             // No publish or capture cuts: the spans are the read's alone.
-            prompt_reuse: false,
-            retained_slots: 0,
+            prompt_reuse: reuse,
+            retained_slots: u32::from(reuse),
             ..SchedulerConfig::default()
         },
         compute.clone(),
@@ -234,7 +257,12 @@ fn salted(tokens: u32, salt: u32) -> RequestInput {
 
 /// The spans a lone prompt of `tokens` tokens is read in, as `(width, solo)`.
 fn read_alone(sched: &mut ConcreteScheduler, tokens: u32) -> Vec<(u32, bool)> {
-    let id = sched.submit(prompt(tokens), RequestClass::Agent).unwrap();
+    read_input(sched, prompt(tokens))
+}
+
+/// [`read_alone`] of `input`.
+fn read_input(sched: &mut ConcreteScheduler, input: RequestInput) -> Vec<(u32, bool)> {
+    let id = sched.submit(input, RequestClass::Agent).unwrap();
     let mut spans = Vec::new();
     while sched.request_state(id) != Some(RequestState::Done) {
         for event in sched.advance() {
@@ -315,4 +343,63 @@ fn a_request_that_arrives_during_a_read_overtakes_it_from_its_first_chunk() {
     }
     assert_eq!(spans, [(CHUNK, false), (2952, true)]);
     assert_ne!(sched.request_state(long), Some(RequestState::Done), "the long read resumes after it");
+}
+
+/// GitHub #951: each call that reads a prompt alone names the span its read
+/// takes next, as the scheduler cuts it if the read is alone then too: the
+/// solo read's rule with the span in flight timed as the latest call of its
+/// width took, then the prompt's own cuts; the prompt's last call names none.
+/// A read's first spans have nothing to time them by on a fresh load, and the
+/// next read's take the times the first one's spans left.
+#[test]
+fn a_lone_read_s_call_names_the_span_it_takes_next() {
+    let (mut sched, compute) = served(RTX_5090, Some(auto(WAIT, 200)));
+    let first = read_alone(&mut sched, 65_536);
+    let named = |hints: &[(u32, u32)]| hints.iter().map(|&(_, next)| next).collect::<Vec<_>>();
+    let hints = std::mem::take(&mut *compute.hints.lock().unwrap());
+    assert_eq!(hints.iter().map(|&(tokens, _)| tokens).collect::<Vec<_>>(), first.iter().map(|&(w, _)| w).collect::<Vec<_>>());
+    assert_eq!(named(&hints)[0], 0, "nothing times a fresh load's first chunk: {hints:?}");
+    assert_eq!(*named(&hints).last().unwrap(), 0, "the prompt's last call names none: {hints:?}");
+
+    let second = read_alone(&mut sched, 65_536);
+    assert_eq!(second, first, "the same read");
+    let hints = std::mem::take(&mut *compute.hints.lock().unwrap());
+    let next: Vec<u32> = second.iter().skip(1).map(|&(w, _)| w).chain([0]).collect();
+    assert_eq!(named(&hints), next, "each call names the span after it: {hints:?}");
+
+    // Cut at a publish point: 50,000 tokens, read with a retained slot, its
+    // prefix published at the last page boundary before its end.
+    let (mut sched, compute) = served_reusing(RTX_5090, Some(auto(WAIT, 200)));
+    read_input(&mut sched, salted(50_001, 1));
+    compute.hints.lock().unwrap().clear();
+    let spans = read_input(&mut sched, salted(50_001, 2));
+    let hints = std::mem::take(&mut *compute.hints.lock().unwrap());
+    let next: Vec<u32> = spans.iter().skip(1).map(|&(w, _)| w).chain([0]).collect();
+    let ends: Vec<u32> = spans.iter().scan(0, |at, &(w, _)| {
+        *at += w;
+        Some(*at)
+    }).collect();
+    assert!(ends.contains(&49_984), "a span ends at the publish point: {spans:?}");
+    assert_eq!(named(&hints), next, "each call names the span after it, cut where its job is: {hints:?}");
+
+    // A width no lone call has taken yet is timed on the line through the two
+    // timed widths nearest it.
+    let mut widths = WidthTimes::default();
+    assert_eq!(widths.line(4096), None, "nothing timed");
+    widths.record(CHUNK, Duration::from_millis(300));
+    assert_eq!(widths.line(4096), None, "one width timed");
+    widths.record(SOLO, Duration::from_millis(1000));
+    widths.record(8192, Duration::from_millis(600));
+    let ms = |d: Option<Duration>| d.map(|d| (d.as_secs_f64() * 1000.0).round() as u64);
+    assert_eq!(ms(widths.line(4096)), Some(400), "between 2,048 and 8,192");
+    assert_eq!(ms(widths.line(12_288)), Some(800), "between 8,192 and 16,384");
+
+    // A width the operator named: the solo width after the first chunk.
+    let (mut sched, compute) = served(SM_36, Some(SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, adapt: None }));
+    read_alone(&mut sched, 20_480);
+    assert_eq!(*compute.hints.lock().unwrap(), [(CHUNK, SOLO), (SOLO, CHUNK), (CHUNK, 0)]);
+    // With no solo read's rules (the 27B, Flash-Next): the solo width, the rest last.
+    let (mut sched, compute) = served(SM_36, None);
+    read_alone(&mut sched, 20_480);
+    assert_eq!(*compute.hints.lock().unwrap(), [(SOLO, 4096), (4096, 0)]);
 }

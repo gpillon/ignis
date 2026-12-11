@@ -483,6 +483,13 @@ impl Request {
         self.publish_boundaries(page_tokens).min().unwrap_or(0)
     }
 
+    /// GitHub #951: the lowest boundary [`Request::publish_point`] walks
+    /// that lies past `at`, or 0: where the request's job from `at` is cut,
+    /// once the job before it has published at the boundary it lands on.
+    pub fn publish_point_past(&self, page_tokens: u32, at: u32) -> u32 {
+        self.publish_boundaries(page_tokens).filter(|&boundary| boundary > at).min().unwrap_or(0)
+    }
+
     /// Every boundary past what the request shares that it may still publish
     /// a prefix at, in no particular order: [`Request::publish_point`] is the
     /// lowest of them, and the drafter floor (GitHub #506) reads them all.

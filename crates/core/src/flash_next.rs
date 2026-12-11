@@ -1325,6 +1325,7 @@ impl FlashNextEngine {
             0,
             None,
             false,
+            0,
             SamplingParams::greedy(),
             &[],
             Redirect::NONE,

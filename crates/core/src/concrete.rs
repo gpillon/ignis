@@ -935,6 +935,9 @@ pub struct ConcreteScheduler {
     /// The overtake share's account against the prefill lane's holder, and
     /// the overtake under way (GitHub #769).
     overtakes: Overtakes,
+    /// GitHub #951: the latest time a lone prefill call of each width took,
+    /// which a solo read's next-span hint takes for the span in flight.
+    width_times: crate::solo_read::WidthTimes,
     // ── KV-disk, Tier 2 (spec vram-budget/03, ADR 0045) ─────────────────
     /// The disk tier's ledger, or `None` on a load without it.
     disk: Option<DiskTier>,
@@ -1112,6 +1115,7 @@ impl ConcreteScheduler {
             clock: Arc::new(Instant::now),
             prefill_held_until: None,
             overtakes: Overtakes::default(),
+            width_times: crate::solo_read::WidthTimes::default(),
         }
     }
 
@@ -1240,6 +1244,42 @@ impl ConcreteScheduler {
             Some(solo) if solo > narrow && !self.requests.iter().any(Request::decode_ready) => solo,
             _ => narrow,
         }
+    }
+
+    /// GitHub #951: the tokens of request `i`'s next job if the scheduler
+    /// sends it alone on a tick like this one (no lane decode-ready, the solo
+    /// width `solo_width`), as it would cut it now: under a solo read's rules
+    /// the width [`crate::solo_read::SoloRead::next_width`] gives with the
+    /// span in flight (`job`) timed as
+    /// [`crate::solo_read::SoloRead::in_flight`] guesses, else the solo
+    /// width; then the prompt's tail rule, and the next publish point and
+    /// generation opener where retained slots can take their images. 0 when
+    /// `job` ends the prompt or nothing predicts the width.
+    fn next_span(&self, i: usize, job: &PrefillJob, solo_width: u32) -> u32 {
+        let r = &self.requests[i];
+        let narrow = self.config.serving_chunk_tokens;
+        let (start, width, total) = (job.start_position, job.tokens.len() as u32, r.input.tokens.len() as u32);
+        let next = start + width;
+        if next >= total {
+            return 0;
+        }
+        let next_width = match &self.config.solo_read {
+            Some(read) => {
+                let Some(took) = read.in_flight(narrow, width, &r.span_times, &self.width_times) else {
+                    return 0;
+                };
+                read.next_width(narrow, solo_width, start, width, total - start, &r.span_times, took)
+            }
+            None => solo_width,
+        };
+        let take = chunk_take_from(r, next, next_width);
+        if self.config.retained_slots == 0 {
+            return take;
+        }
+        let page = self.config.kv_page_tokens;
+        let take = cut_at(next, take, r.publish_point_past(page, next));
+        let opener = if self.config.prompt_reuse && !r.input.is_decision() { r.checkpoint_point(page) } else { 0 };
+        cut_at(next, take, opener)
     }
 
     /// The KV-RAM tier, for observation.
@@ -6107,7 +6147,13 @@ impl Scheduler for ConcreteScheduler {
             for &i in &batch {
                 self.prefill_call_starts(i, began, overtaking, &mut events);
             }
-            let result = self.compute.prefill_step(&jobs);
+            // GitHub #951: a lone job's next span, which the backend may
+            // ready while the card runs this one.
+            let next_spans: Vec<u32> = match (batch.as_slice(), jobs.as_slice()) {
+                (&[i], [job]) if solo_width > narrow => vec![self.next_span(i, job, solo_width)],
+                _ => Vec::new(),
+            };
+            let result = self.compute.prefill_step_next(&jobs, &next_spans);
             let took = self.now().saturating_duration_since(began);
             // GitHub #769: an overtaking call takes the holder's turn, and the
             // decode share holds the holder's next chunk after it as after one
@@ -6161,6 +6207,7 @@ impl Scheduler for ConcreteScheduler {
                         // alone is a span of its read, timed.
                         if jobs.len() == 1 {
                             r.span_times.record(job.tokens.len() as u32, took);
+                            self.width_times.record(job.tokens.len() as u32, took);
                         }
                         // GitHub #238: a decision's answer, off the one
                         // chunk that asked for it. Held on the request
