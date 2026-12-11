@@ -226,6 +226,12 @@ extern "C" int32_t ignis_image_gemm_prepare(void) {
   if (err == cudaSuccess) err = sized_attributes<Gemm128x112K128Config>();
   if (err != cudaSuccess) return fail(std::string("ignis_image_gemm_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_image_gemm_prepare: device id out of range");
+  // The review of spec #954: IGNIS_FP8_W8A8_TMA read here, at load, and kept for the launches.
+  try {
+    (void)persistent_tma_kept().read();
+  } catch (const std::invalid_argument &e) {
+    return fail(std::string("ignis_image_gemm_prepare: ") + e.what());
+  }
   // GitHub #955: the card's record, read here first so that no launch reads the card (sized_tile).
   plan::DeviceRecord card;
   if (const char *why = plan::device_record(device, &card)) return fail(std::string("ignis_image_gemm_prepare: ") + why);

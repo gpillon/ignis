@@ -834,6 +834,12 @@ extern "C" int32_t ignis_fp8_linear_prepare(void) {
   }
   if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_fp8_linear_prepare: device id out of range");
+  // The review of spec #954: IGNIS_FP8_LINEAR_PERSISTENT read here, at load, and kept for the calls.
+  try {
+    read_fp8_persistent_switch();
+  } catch (const std::invalid_argument &e) {
+    return fail(std::string("ignis_fp8_linear_prepare: ") + e.what());
+  }
   // GitHub #874: the SM count the sized GEMV's grid and the tiled route's tile are held to, the device
   // record's (GitHub #955), read here first so that no launch reads the card.
   ignis::launch_plan::DeviceRecord card;

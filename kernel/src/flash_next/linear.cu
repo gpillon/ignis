@@ -322,12 +322,28 @@ int32_t int8_activation_linear(const Linear &w, const void *x, int32_t rows, voi
 
 }  // namespace
 
-bool fp8_persistent_switch() {
+namespace {
+
+bool parse_fp8_persistent_switch() {
   return ignis::named_switch("IGNIS_FP8_W8A8_PERSISTENT", true, {{"0", false}, {"1", true}});
 }
 
-bool fp8_f6_loader_switch() {
+bool parse_fp8_f6_loader_switch() {
   return ignis::named_switch("IGNIS_FP8_W8A8_F6_LOADER", false, {{"0", false}, {"1", true}});
+}
+
+ignis::KeptSwitch<bool> g_fp8_persistent{parse_fp8_persistent_switch};
+ignis::KeptSwitch<bool> g_fp8_f6_loader{parse_fp8_f6_loader_switch};
+
+}  // namespace
+
+bool fp8_persistent_switch() { return g_fp8_persistent.get(); }
+
+bool fp8_f6_loader_switch() { return g_fp8_f6_loader.get(); }
+
+void read_fp8_route_switches() {
+  (void)g_fp8_persistent.read();
+  (void)g_fp8_f6_loader.read();
 }
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,

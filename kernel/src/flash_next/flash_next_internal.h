@@ -263,20 +263,25 @@ inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
 }
 
 // GitHub #957, round 2: the measurement switch IGNIS_FP8_W8A8_PERSISTENT (process_environment.h), read at
-// each FP8-activation call, so a graph keeps what its capture read, and at each Qwen4-35B-A3B load whose
-// prompt runs FP8 activations: unset or `1`, a call runs the W8A8 GEMM's persistent form where the device
+// each Qwen4-35B-A3B load whose prompt runs FP8 activations (read_fp8_route_switches) and kept for its
+// calls (the review of spec #954: no call reads the environment): unset or `1`, a call runs the W8A8
+// GEMM's persistent form where the device
 // picks it (ignis_image_gemm.h's IGNIS_IMAGE_TILE_PICK); `0`, the tile of a grid of one CTA a tile that
 // picked before (IGNIS_IMAGE_TILE_PICK_GRID). The same bytes either way. Throws std::invalid_argument,
 // naming the variable, on any other value: the load's read refuses it.
 bool fp8_persistent_switch();
 
-// GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_F6_LOADER (process_environment.h), read as
-// fp8_persistent_switch is: `1`, a six-bit matrix staged per call (Linear::stage) whose FP8-activation call
+// GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_F6_LOADER (process_environment.h), read and
+// kept as fp8_persistent_switch is: `1`, a six-bit matrix staged per call (Linear::stage) whose FP8-activation call
 // the device gives the persistent form has its codes decoded by that GEMM's loading warps
 // (ignis_image_gemm_w8a8_f6), no stage written; unset or `0`, staged on every call (ignis_f6_to_fp8) as
 // before, the faster (the timed session of 2026-12-11: the decode 1.4 times the staged chunk's time). The
 // same bytes either way. Throws std::invalid_argument, naming the variable, on any other value.
 bool fp8_f6_loader_switch();
+
+// Reads both switches again and keeps them (a load; a test that changes one between calls). Throws
+// std::invalid_argument, naming the variable, on a value neither knows; what each kept before stays.
+void read_fp8_route_switches();
 
 // GitHub #880: the scratch a call of `rows` rows of `cols` inputs takes on FP8 activations: the E4M3
 // codes [rows][cols] and the fp32 scales [rows], each in a 256-byte allocation of the arena.

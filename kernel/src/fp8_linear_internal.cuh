@@ -128,13 +128,16 @@ void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 
 // side) on one CTA an SM, each a share of the call's atoms (16 tokens x 8 outputs) equal in modelled time,
 // 8 warps multiplying while a loader fills a ring of TMA stages: launch_plan.h's
 // fp8_linear_persistent_plan, which the kernel walks through the same functions as the plan's CPU test.
-// The switch IGNIS_FP8_LINEAR_PERSISTENT (process_environment.h), read at each call: unset or `1`, a
+// The switch IGNIS_FP8_LINEAR_PERSISTENT (process_environment.h KeptSwitch), read by
+// ignis_fp8_linear_prepare (read_fp8_persistent_switch) and kept for the calls after it: unset or `1`, a
 // call takes the form where launch_plan.h's fp8_linear_persistent_takes says so; `0`, never (round 2's
 // route, the comparison a measurement of the form needs); `atoms`, where it says so, on shares equal in
 // atoms (the measurement of the time-equal shares). Throws std::invalid_argument, naming the variable,
 // on any other value.
 enum class Fp8PersistentSwitch : int { kOff = 0, kOn = 1, kAtoms = 2 };
 Fp8PersistentSwitch fp8_persistent_switch();
+// Reads the switch again and keeps it; throws as fp8_persistent_switch does. [fp8_linear_tiled.cu]
+void read_fp8_persistent_switch();
 using Fp8LinearPersistentPlan = ignis::launch_plan::Fp8LinearPersistentPlan;
 // The form's plan for `count` segments of `rows[i]` outputs x `tokens` on `device` (no CTA where the
 // device's prepare did not set the form up), its shares equal in modelled time or (`time_equal` false)

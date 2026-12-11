@@ -37,10 +37,14 @@
 #include "launch_plan.h"
 #include "moe_common.cuh"
 #include "process_environment.h"
+#include "tensor_map_memo.h"
 
 #include <atomic>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace ignis_moe {
 namespace {
@@ -603,17 +607,63 @@ Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32
   return plan::fp8_linear_shares_plan(card, ctas_per_sm, b_rows, cols, tokens, swiglu);
 }
 
-Fp8PersistentSwitch fp8_persistent_switch() {
+namespace {
+
+Fp8PersistentSwitch parse_fp8_persistent_switch() {
   return ignis::named_switch("IGNIS_FP8_LINEAR_PERSISTENT", Fp8PersistentSwitch::kOn,
                              {{"0", Fp8PersistentSwitch::kOff}, {"1", Fp8PersistentSwitch::kOn}, {"atoms", Fp8PersistentSwitch::kAtoms}});
 }
 
+ignis::KeptSwitch<Fp8PersistentSwitch> g_persistent_switch{parse_fp8_persistent_switch};
+
+// The review of spec #954: a call's plan, kept by its shape (the plan is a pure function of the card's
+// record and the shape), so an eager call of a shape planned before costs a lookup, not the plan's
+// 75-247 us of host time. Bounded: dropped whole when full.
+struct PlanKey {
+  int device;
+  uint32_t tokens, count, rows[kLpSegments];
+  bool time_equal;
+  bool operator==(const PlanKey &o) const { return std::memcmp(this, &o, sizeof(PlanKey)) == 0; }
+};
+struct PlanKeyHash {
+  std::size_t operator()(const PlanKey &k) const {
+    uint64_t h = static_cast<uint64_t>(k.device) << 40 ^ static_cast<uint64_t>(k.tokens) << 8 ^ static_cast<uint64_t>(k.count) << 1 ^ static_cast<uint64_t>(k.time_equal ? 1 : 0);
+    for (const uint32_t r : k.rows) h = (h ^ r) * 0x100000001b3ull;
+    return static_cast<std::size_t>(h);
+  }
+};
+constexpr std::size_t kPlanMemoEntries = 1024;
+std::mutex g_plans_mutex;
+std::unordered_map<PlanKey, Fp8LinearPersistentPlan, PlanKeyHash> g_plans;
+
+}  // namespace
+
+Fp8PersistentSwitch fp8_persistent_switch() { return g_persistent_switch.get(); }
+
+void read_fp8_persistent_switch() { (void)g_persistent_switch.read(); }
+
 Fp8LinearPersistentPlan fp8_persistent_plan(int device, uint32_t tokens, uint32_t count, const uint32_t *rows,
                                             bool time_equal) {
   if (device < 0 || device >= kMaxDevices || g_persistent[device].load() != 1) return Fp8LinearPersistentPlan{};
+  if (count > static_cast<uint32_t>(kLpSegments)) return Fp8LinearPersistentPlan{};
+  PlanKey key;
+  std::memset(&key, 0, sizeof(key));  // the padding too: the key compares as bytes
+  key.device = device;
+  key.tokens = tokens;
+  key.count = count;
+  for (uint32_t i = 0; i < count; ++i) key.rows[i] = rows[i];
+  key.time_equal = time_equal;
+  {
+    std::lock_guard<std::mutex> lock(g_plans_mutex);
+    if (const auto it = g_plans.find(key); it != g_plans.end()) return it->second;
+  }
   plan::DeviceRecord card;
   (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare, before any launch
-  return plan::fp8_linear_persistent_plan(card, tokens, count, rows, time_equal);
+  const Fp8LinearPersistentPlan made = plan::fp8_linear_persistent_plan(card, tokens, count, rows, time_equal);
+  std::lock_guard<std::mutex> lock(g_plans_mutex);
+  if (g_plans.size() >= kPlanMemoEntries) g_plans.clear();
+  g_plans.emplace(key, made);
+  return made;
 }
 
 const char *fp8_persistent_launch(const Fp8LinearPersistentPlan &plan, const __nv_bfloat16 *x, int tokens, int cols,
@@ -634,7 +684,10 @@ const char *fp8_persistent_launch(const Fp8LinearPersistentPlan &plan, const __n
   }
   for (int i = 0; i < s.count; ++i) {
     const uint64_t rows = static_cast<uint64_t>(s.first[i + 1] - s.first[i]);
-    if (!encode(maps.w[i], CU_TENSOR_MAP_DATA_TYPE_UINT8, s.codes[i], k, rows, k, kLpBK, kLpColumn, CU_TENSOR_MAP_SWIZZLE_32B)) {
+    // The review of spec #954: a weight's map, the same region at every call, kept by what it encodes.
+    const ignis::TensorMapKey key{s.codes[i], CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, {k, rows}, k, {kLpBK, kLpColumn},
+                                  CU_TENSOR_MAP_SWIZZLE_32B};
+    if (ignis::kept_tensor_map(&maps.w[i], key) != CUDA_SUCCESS) {
       return "a tensor map of a weight could not be made";
     }
     args.scales[i] = s.scales[i];

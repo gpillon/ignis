@@ -487,14 +487,16 @@ the other. They are no configuration fields: `GET /v1/config` and
 - `IGNIS_FN_PROMPT_UNION=0`, from 0.12.0, gives Qwen4-35B-A3B's prompt chunks
   on hq-e8-2b KV past the first 2,048 tokens back the sparse attention that
   attends one query row at a time, the comparison a speed or quality
-  measurement of the groups needs (GitHub #949). Unset, a chunk attends its
-  rows in groups of neighbouring rows, the keys any row of a group lists read
-  once for the whole group, the group's size the one the card's SM count, L2
-  size, shared memory and compute capability give it (pairs on the RTX 5090,
-  whose two rows multiply together every key either lists, #932's form). `2`,
-  `4` or `8` names the size whatever the card, so one card measures the size
-  another card takes; in groups of `4` or `8` each row multiplies only its own
-  keys. The groups compute the same attention as one row at a time, but each
+  measurement of the groups needs (GitHub #949). Unset,
+  [`--model-prefill-attention-pairs`](../configuration/speed-options.md)
+  decides: under its `auto` default a chunk attends its rows in pairs of
+  neighbouring rows on an RTX 50 or RTX PRO card, the keys either row lists
+  read once for the pair, the two rows multiplying together every key either
+  lists (#932's form). `2` names the pairs and `4` or `8` groups of that size
+  whatever the field and the card, so one card measures the size another card
+  would take; in groups of `4` or `8` each row multiplies only its own keys.
+  No card's plan takes groups of `4` or `8` by itself: they are #949's no-go,
+  kept for the owner's review, measurable through this variable alone. The groups compute the same attention as one row at a time, but each
   row's softmax steps over other groups of keys, so the logits move in their
   last bits. A group's rows start at a multiple of its size, which divides the
   64-token steps prompt chunks are cut on, so a cut on those steps keeps every
@@ -524,8 +526,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   runs those products on shares equal in outputs instead, the measurement of
   the time-equal shares. The outputs are the same bytes whatever it says
   (`ignis_kernel_fp8_linear_test`), so the tokens are the same. It is read
-  at each call, so a graph keeps what its capture read; any other value
-  fails that product, naming the variable. An RTX 30 or RTX 40 card runs no
+  at each model load and kept for that load's products; any other value
+  refuses the load, naming the variable. An RTX 30 or RTX 40 card runs no
   such form, so there it has nothing to switch.
 - `IGNIS_FP8_W8A8_PERSISTENT=0`, from 0.12.0 (the 0.11 releases do not read
   it), gives Qwen4-35B-A3B's five dense products on FP8 activations (the
@@ -538,9 +540,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   while eight warps multiply, and its outputs are the grid's tiles'
   byte for byte (`ignis_kernel_flash_next_prompt_fp8_test`), so the tokens
   are the same. A load whose prompt runs BF16 or INT8 activations runs no
-  such product. It is read at each call, so a graph keeps the form its
-  capture read, and at each Qwen4-35B-A3B load whose prompt takes FP8
-  activations; any other value refuses that load, naming the variable.
+  such product. It is read at each Qwen4-35B-A3B load whose prompt takes FP8
+  activations and kept for that load's products; any other value refuses
+  that load, naming the variable.
   Flash-Next and the 27B never read it.
 - `IGNIS_FP8_W8A8_TMA=0`, from 0.12.0 (the 0.11 releases do not read it),
   has the persistent form above load its operands with its four loading
@@ -549,9 +551,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   each stage's operands as tensor-memory-accelerator boxes, the card's copy
   engine laying them out where the copies would. The outputs are the same
   bytes either way (`ignis_kernel_flash_next_prompt_fp8_test`), so the
-  tokens are the same. It is read at each product's launch, so a graph keeps
-  what its capture read; any other value fails that product, naming the
-  variable. Flash-Next and the 27B never run the persistent form.
+  tokens are the same. It is read at each model load and kept for that
+  load's products; any other value refuses the load, naming the variable.
+  Flash-Next and the 27B never run the persistent form.
 - `IGNIS_FP8_W8A8_F6_LOADER=1`, from 0.12.0 (the 0.11 releases do not read
   it), has a Qwen4-35B-A3B load's six-bit dense matrices
   (`--model-dense-six-bit`) that are staged back to their 8-bit codes on
@@ -563,9 +565,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   but it is slower: on the RTX 5090 a 2,048-token chunk's five products took
   14.9 ms instead of 10.7 when it was measured (with `IGNIS_FP8_W8A8_TMA=0`'s
   loads, which a decoding loader keeps). Unset, or `0`, they are staged on every chunk, as
-  before. It is read at each call, so a graph keeps what its capture read,
-  and at each Qwen4-35B-A3B load whose prompt takes FP8 activations; any
-  other value refuses that load, naming the variable. Flash-Next and the 27B
+  before. It is read at each Qwen4-35B-A3B load whose prompt takes FP8
+  activations and kept for that load's products; any other value refuses
+  that load, naming the variable. Flash-Next and the 27B
   never read it.
 - `IGNIS_PREFILL_GRAPHS=0`, from 0.12.0, runs every prompt chunk of a
   Flash-Next or Qwen4-35B-A3B load kernel by kernel, where unset, or `1`, a

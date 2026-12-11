@@ -1208,6 +1208,14 @@ target_link_libraries(ignis_kernel_flash_next_prompt_fp8_test PRIVATE ignis_kern
 add_test(NAME ignis_kernel_flash_next_prompt_fp8_test COMMAND ignis_kernel_flash_next_prompt_fp8_test)
 set_target_properties(ignis_kernel_flash_next_prompt_fp8_test PROPERTIES CUDA_ARCHITECTURES
                       "${IGNIS_SM120A_ARCHITECTURES}")
+# Their timed sessions and profiler runs (GitHub #941, #957, #960), each named by its environment
+# variable: a tool, NOT a CTest (the review of spec #954 moved them out of the test above).
+add_executable(ignis_kernel_flash_next_prompt_fp8_bench bench_flash_next_prompt_fp8.cu)
+target_include_directories(ignis_kernel_flash_next_prompt_fp8_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_prompt_fp8_bench PRIVATE ignis_kernel ignis_vendor)
+set_target_properties(ignis_kernel_flash_next_prompt_fp8_bench PROPERTIES CUDA_ARCHITECTURES
+                      "${IGNIS_SM120A_ARCHITECTURES}")
 # The hyper-connection mix and inject (kernel/src/flash_next/hc.cu) against a
 # BF16-rounding fp64 reference of the checkpoint's module. GPU.
 add_executable(ignis_kernel_flash_next_hc_test test_flash_next_hc.cu)

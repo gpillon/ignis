@@ -48,10 +48,9 @@
 //               them where the 8-bit codes' copies would have put them, so the products read the same
 //               operands with no staged copy of the matrix.
 //
-// PROBE (the prompt FP8 test's measurement, never the leaf's): 1 fills the ring once with the call's first
-// stages (real codes) and then loads nothing, 2 does so and stores nothing: the multiplying warps' own time
-// on real operands, the form's ceiling; 3 is the product with ~60 more loader instructions a stage (a live
-// integer chain after each stage's arrive), round 2's loader issue back: what the loaders' issue costs.
+// PROBE: the kernel's measurement hooks, PersistentProbe below. The leaf runs PROBE 0, none; the prompt FP8
+// timing tool's measurements (its ceilings, its loaders' extra instructions) are defined with that tool, in
+// kernel/tests/fp8_gemm_persistent_probe.cuh (the review of spec #954: no measurement in the leaf's header).
 #ifndef IGNIS_IMAGE_FP8_GEMM_PERSISTENT_CUH
 #define IGNIS_IMAGE_FP8_GEMM_PERSISTENT_CUH
 
@@ -60,6 +59,7 @@
 #include "../f6_rows.cuh"
 #include "../launch_plan.h"
 #include "../process_environment.h"
+#include "../tensor_map_memo.h"
 
 #include <cuda.h>
 
@@ -236,15 +236,30 @@ struct PersistentWalk {
   }
 };
 
+// The persistent kernel's measurement hooks: PROBE 0, the leaf's product, has none of them. A measurement
+// specializes another PROBE where its tool is built (kernel/tests/fp8_gemm_persistent_probe.cuh).
+//   kLoads      every stage loaded; else the ring is filled once with the call's first stages, then not.
+//   kStores     the epilogue stores the outputs; else `sink` takes the accumulators.
+//   after_stage a loader thread's chain after each stage's arrive (`links` in, the next out).
+//   keep        the loaders' chain at their end, kept live.
+template <int PROBE> struct PersistentProbe;
+template <> struct PersistentProbe<0> {
+  static constexpr bool kLoads = true;
+  static constexpr bool kStores = true;
+  __device__ __forceinline__ static uint32_t after_stage(uint32_t links) { return links; }
+  __device__ __forceinline__ static void keep(uint32_t, int, void *) {}
+  template <int NI, class Acc> __device__ __forceinline__ static void sink(const Acc &, void *, int) {}
+};
+
 template <int MODE, int PROBE = 0, int F6 = 0, bool TMA = false>
 __global__ void __launch_bounds__(kPersistentThreads, 1)
     gemm_w8a8_kernel_persistent(GemmPersistentArgs p, const __grid_constant__ PersistentMaps maps) {
   using C = GemmPersistentConfig;
+  using Probe = PersistentProbe<PROBE>;
   static_assert(!TMA || (PROBE == 0 && F6 == 0), "the TMA loader loads the 8-bit product");
   static_assert(MODE == kYBf16 || MODE == kYF32, "a plain product, BF16 or fp32");
-  static_assert(F6 == 0 || PROBE == 0, "the ceilings measure the 8-bit codes' route");
-  static_assert(PROBE >= 0 && PROBE <= 3, "the product, its two ceilings, or its loaders' extra instructions");
-  constexpr bool kLoads = PROBE == 0 || PROBE == 3;  // every stage loaded (PROBE 3: and the dummy chain)
+  static_assert(F6 == 0 || PROBE == 0, "the measurements measure the 8-bit codes' route");
+  constexpr bool kLoads = Probe::kLoads;
   static_assert(F6 >= 0 && F6 <= 2, "8-bit codes, or six-bit ones decoded through fp32 or FP16");
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -358,7 +373,7 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
     const int f6_next = swz<C::BK>(f6_row0, 2 * h + 1) - swz<C::BK>(f6_row0, 2 * h);  // chunk 2h + 1's place
     int slot = 0, filled = 0;
     uint32_t phase = 0;
-    uint32_t chain = static_cast<uint32_t>(tid);  // PROBE 3's, through the tiles by value
+    uint32_t chain = static_cast<uint32_t>(tid);  // Probe::after_stage's, through the tiles by value
     for (int local = 0; walk.next(tile); ++local) {
       const uint8_t *const a_first = a + static_cast<std::size_t>(tile.m0 + row0) * cols + part * 16;
       const uint8_t *const b_first = weight + static_cast<std::size_t>(tile.n0 + row0) * cols + part * 16;
@@ -415,7 +430,7 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
               }
             }
           }
-          // A measurement that loads nothing (PROBE) still fills the ring once with the call's codes: its
+          // A measurement that loads nothing (!Probe::kLoads) still fills the ring once with the call's codes: its
           // MMAs multiply real operands.
           const bool load = kLoads || filled < stages;
           const uint32_t sa = a_dst + static_cast<uint32_t>(slot) * C::STAGE_BYTES;
@@ -481,18 +496,7 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
           } else {
             mbar_arrive(&full[slot]);
           }
-          if constexpr (PROBE == 3) {
-            // Two independent integer chains of 10 steps, 3 instructions a step.
-            uint32_t c0 = links, c1 = links ^ 0x9E3779B9u;
-#pragma unroll
-            for (int d = 0; d < 10; ++d) {
-              c0 = c0 * 1664525u + 1013904223u;
-              c0 ^= c0 >> 7;
-              c1 = c1 * 22695477u + 1u;
-              c1 ^= c1 >> 9;
-            }
-            links = c0 ^ c1;
-          }
+          links = Probe::after_stage(links);
           ga += C::BK;
           gb += C::BK;
           gf += 32;
@@ -520,8 +524,7 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
       filled = first_filled + k_tiles;
     }
     cp_async_wait<0>();
-    // PROBE 3's chain is live: a store no value reaches.
-    if (PROBE == 3 && chain == 0x7FFFFFFFu && tokens < 0) static_cast<float *>(y)[0] = 0.0f;
+    Probe::keep(chain, tokens, y);
     return;
   }
 
@@ -604,7 +607,7 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
       }
 
       // The sized epilogue's operations, its scales from the tile's buffer (loaded with its first stage).
-      if constexpr (PROBE != 2 && NJ > 0) {
+      if constexpr (Probe::kStores && NJ > 0) {
         const float *as = tile_a_scale(b);
         const __nv_bfloat16 *bs = tile_b_scale(b);
         const int gq = lane >> 2, t = lane & 3;
@@ -664,15 +667,8 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
             }
           }
         }
-      } else if constexpr (PROBE == 2 && NJ > 0) {
-        // The ceiling's sink: every accumulator summed, stored where no value reaches, so no MMA is dropped.
-        float sum = 0.0f;
-#pragma unroll
-        for (int mi = 0; mi < C::MI; ++mi) {
-#pragma unroll
-          for (int ni = 0; ni < 2 * NJ; ++ni) sum += acc[mi][ni][0] + acc[mi][ni][1] + acc[mi][ni][2] + acc[mi][ni][3];
-        }
-        if (sum == -1.0e-30f) static_cast<float *>(y)[tid] = sum;
+      } else if constexpr (NJ > 0) {
+        Probe::template sink<2 * NJ>(acc, y, tid);
       }
     };
     // This warp's groups of the tile: the first `mine` of column + 4 j.
@@ -699,14 +695,20 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
 // the launch plan's grid and ring for the current device, `ctas_per_sm` the kernel's occupancy (read at
 // prepare), `balanced` its walk; `cta_cap` above 0 holds the grid to that many CTAs (a measurement of a
 // card with that many SMs). The kernel's dynamic shared memory attribute is set (prepare).
-// GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_TMA (process_environment.h), read at each
-// launch of the persistent form's 8-bit product: unset or `1`, its loads are TMA boxes issued by one thread
-// where the call's scales are 16-byte aligned; `0`, the loader warpgroup's 16-byte cp.async copies (round 2's
-// form, its instructions cut in round 3). The same bytes in the same places either way. Throws
+// GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_TMA (process_environment.h KeptSwitch), read
+// by ignis_image_gemm_prepare at load and kept for the launches of the persistent form's 8-bit product (the
+// review of spec #954: no launch reads the environment): unset or `1`, its loads are TMA boxes issued by one
+// thread where the call's scales are 16-byte aligned; `0`, the loader warpgroup's 16-byte cp.async copies
+// (round 2's form, its instructions cut in round 3). The same bytes in the same places either way. Throws
 // std::invalid_argument, naming the variable, on any other value.
-inline bool persistent_tma_switch() {
+inline bool parse_persistent_tma_switch() {
   return ignis::named_switch("IGNIS_FP8_W8A8_TMA", true, {{"0", false}, {"1", true}});
 }
+inline ignis::KeptSwitch<bool> &persistent_tma_kept() {
+  static ignis::KeptSwitch<bool> kept{parse_persistent_tma_switch};
+  return kept;
+}
+inline bool persistent_tma_switch() { return persistent_tma_kept().get(); }
 
 // The tensor maps of a call (PersistentMaps); the driver's message where one cannot be made.
 inline const char *persistent_maps(const GemmArgs &g, PersistentMaps &m) {
@@ -725,10 +727,16 @@ inline const char *persistent_maps(const GemmArgs &g, PersistentMaps &m) {
   const cuuint32_t a_box[2] = {C::BK, C::BM}, b_box[2] = {C::BK, kTmaBRows};
   const cuuint64_t as_dims[1] = {static_cast<cuuint64_t>(g.tokens)}, bs_dims[1] = {static_cast<cuuint64_t>(g.seg[0].rows)};
   const cuuint32_t as_box[1] = {C::BM}, bs_box[1] = {C::BN};
+  // The review of spec #954: the weight's codes and scales, the same region at every call, kept by what
+  // they encode (tensor_map_memo.h); the activations' encoded at each launch.
+  const ignis::TensorMapKey b_key{g.seg[0].b, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, {b_dims[0], b_dims[1]}, stride[0],
+                                  {b_box[0], b_box[1]}, CU_TENSOR_MAP_SWIZZLE_64B};
+  const ignis::TensorMapKey bs_key{g.seg[0].b_scale, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 1, {bs_dims[0], 0}, stride[0],
+                                   {bs_box[0], 0}, CU_TENSOR_MAP_SWIZZLE_NONE};
   if (encode(m.a, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.a, a_dims, stride, a_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
-      encode(m.b, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.seg[0].b, b_dims, stride, b_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
+      ignis::kept_tensor_map(&m.b, b_key) != CUDA_SUCCESS ||
       encode(m.a_scale, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 1, g.a_scale, as_dims, stride, as_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS ||
-      encode(m.b_scale, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 1, g.seg[0].b_scale, bs_dims, stride, bs_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS) {
+      ignis::kept_tensor_map(&m.b_scale, bs_key) != CUDA_SUCCESS) {
     return "a tensor map of the call could not be made";
   }
   return nullptr;
