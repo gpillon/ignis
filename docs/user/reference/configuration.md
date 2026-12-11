@@ -392,7 +392,7 @@ The longest, in milliseconds, a request that arrives while Qwen4-35B-A3B reads a
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Under the `auto` solo width on Qwen4-35B-A3B, the widest span a read takes before it has timed one wider than `prefill_chunk`, in percent of `prefill_chunk`, while its latest span's time is within `prefill_solo_wait_ms`: a span's wait counted as its tokens'. 200 allows 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
+Under the `auto` solo width on Qwen4-35B-A3B, the widest span a read takes before it has timed one wider than `prefill_chunk`, in percent of `prefill_chunk`, while its latest span's time is within `prefill_solo_wait_ms`: a span's wait counted as its tokens'. 200 allows 4096 on a 2048-token chunk; 100 leaves the width to the spans' times alone.
 
 ### `model.decode_share`
 

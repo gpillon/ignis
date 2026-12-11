@@ -459,7 +459,8 @@ config_group! {
         /// read takes before it has timed one wider than `prefill_chunk`, in
         /// percent of `prefill_chunk`, while its latest span's time is within
         /// `prefill_solo_wait_ms`: a span's wait counted as its tokens'. 200
-        /// allows 4096 on a 2048-token chunk; 100 keeps `prefill_chunk`.
+        /// allows 4096 on a 2048-token chunk; 100 leaves the width to the
+        /// spans' times alone.
         prefill_chunk_solo_wait: Percent = super::DEFAULT_SOLO_WAIT_PERCENT, at_least(100), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt
