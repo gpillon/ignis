@@ -45,6 +45,12 @@
 //! graphs is the eager cut's bits, no graph failing: that route under a prompt
 //! chunk's capture.
 //!
+//! GitHub #945: `IGNIS_TEST_QWEN4_CUTS_TOKENS` sets the prompt's length, 6,464
+//! (three chunks and 320 tokens) unset; a longer one adds served chunks before
+//! every cut, so 65,856 (64K and 320) holds a reused prefix of 60,800 tokens
+//! and every other cut there against the control. It must be 6,464 and a
+//! whole number of 2,048-token chunks; the load's context follows it.
+//!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's).
 //! The real artifact is on the owner's machine only, so CI cannot have it,
 //! and the option runs on a card of compute capability 12.0. Explicit GPU
@@ -61,16 +67,40 @@ use ignis_core::GdnPrefill;
 
 /// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
 const CHUNK: usize = 2048;
-/// Three chunks and a last one of 320 tokens.
+/// Three chunks and a last one of 320 tokens: the cuts below, each after
+/// [`extra_chunks`] served chunks.
 const PROMPT: usize = 3 * CHUNK + 320;
 
+/// GitHub #945: the served chunks `IGNIS_TEST_QWEN4_CUTS_TOKENS` adds before
+/// every cut, 0 unset.
+fn extra_chunks() -> usize {
+    let Ok(raw) = std::env::var("IGNIS_TEST_QWEN4_CUTS_TOKENS") else { return 0 };
+    let tokens: usize = raw.trim().parse().unwrap_or_else(|_| panic!("IGNIS_TEST_QWEN4_CUTS_TOKENS={raw}: not a token count"));
+    assert!(
+        tokens >= PROMPT && (tokens - PROMPT) % CHUNK == 0,
+        "IGNIS_TEST_QWEN4_CUTS_TOKENS={tokens}: {PROMPT} and a whole number of {CHUNK}-token chunks"
+    );
+    (tokens - PROMPT) / CHUNK
+}
+
 fn prompt() -> Vec<u32> {
-    (0..PROMPT as u32).map(|i| 1000 + (i * 7919 + 3 * 104_729) % 60_000).collect()
+    let tokens = PROMPT + extra_chunks() * CHUNK;
+    (0..tokens as u32).map(|i| 1000 + (i * 7919 + 3 * 104_729) % 60_000).collect()
 }
 
 /// The cuts: span widths summing to the prompt, and whether the cut is held.
 fn cuts() -> Vec<(&'static str, Vec<usize>, bool)> {
-    let mut narrow = vec![256; (PROMPT - 320) / 256];
+    let extra = extra_chunks();
+    let mut cuts = cuts_of_the_last(PROMPT);
+    for (_, widths, _) in &mut cuts {
+        widths.splice(0..0, std::iter::repeat_n(CHUNK, extra));
+    }
+    cuts
+}
+
+/// The cuts of the prompt's last `last` tokens, [`PROMPT`] of them.
+fn cuts_of_the_last(last: usize) -> Vec<(&'static str, Vec<usize>, bool)> {
+    let mut narrow = vec![256; (last - 320) / 256];
     narrow.push(320);
     vec![
         // The served cut, which every other is held to.
@@ -115,7 +145,8 @@ type Served = (Vec<f32>, Vec<u8>);
 fn load(activations: PrefillDenseActivations, kv_format: KvFormat, what: &str) -> Option<FlashNextEngine> {
     let options = EngineOptions {
         prefill_chunk_tokens: CHUNK as u32,
-        max_context_tokens: 8 * 1024,
+        // GitHub #945: the prompt's whole context, whatever its length.
+        max_context_tokens: (PROMPT + extra_chunks() * CHUNK).div_ceil(1024).max(8) as u32 * 1024,
         kv_format,
         decode_lanes: 1,
         capture_graphs: false,
