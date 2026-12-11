@@ -503,7 +503,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   Flash-Next and the 27B never read it.
 - `IGNIS_PREFILL_GRAPHS=0`, from 0.12.0, runs every prompt chunk of a
   Flash-Next or Qwen4-35B-A3B load kernel by kernel, where unset, or `1`, a
-  chunk of the load's widest width with no image runs as one captured graph
+  chunk with no image runs as one captured graph where a kept graph has its
+  shape, the next chunk's readied while the card runs the one before it
   ([the VRAM plan](../concepts/vram-plan.md#what-the-plan-counts)): the same
   kernels on the same arguments, so the same output, the comparison a
   measurement of the graphs needs (GitHub #951). The metrics count the chunks
@@ -553,7 +554,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   keeps BF16 whatever it says, and a 27B load never reads it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
-  linear's portable form where it took the tiled one, the hyper-connection
+  linear's portable form where it took the tiled one (from 0.12.0 its
+  equal-share form, the shared expert's gate and up and a prompt's products
+  of one input in one launch among them), the hyper-connection
   mix's prompt products through it (on BF16 activations where the 8-bit
   option would give them FP8, from 0.12.0), and the MoE decode without its staged
   kernel or its clusters. It is how Qwen4-35B-A3B's identity and near-tie

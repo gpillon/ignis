@@ -61,7 +61,12 @@ struct IndexerTap {
 
 IndexerTap g_indexer_tap;
 
+// GitHub #951: each arm and disarm of any of the three.
+std::atomic<std::uint64_t> g_generation{0};
+
 }  // namespace
+
+uint64_t ignis_fn_taps_generation(void) { return g_generation.load(); }
 
 extern "C" int32_t ignis_fn_residual_tap_arm(uint16_t *out_rows, int64_t first_position, int64_t max_rows,
                                              int32_t row_elems) {
@@ -85,12 +90,14 @@ extern "C" int32_t ignis_fn_residual_tap_arm(uint16_t *out_rows, int64_t first_p
   g_tap.row_elems = row_elems;
   g_tap.written = 0;
   g_tap.armed.store(true);
+  g_generation.fetch_add(1);
   return 0;
 }
 
 extern "C" int32_t ignis_fn_residual_tap_disarm(int64_t *rows_written) {
   if (rows_written != nullptr) *rows_written = g_tap.armed.load() ? g_tap.written : 0;
   g_tap.armed.store(false);
+  g_generation.fetch_add(1);
   g_tap.out = nullptr;
   g_tap.written = 0;
   return 0;
@@ -168,12 +175,14 @@ extern "C" int32_t ignis_fn_attention_input_tap_arm(uint16_t *out_rows, int64_t 
   g_input_tap.layers = std::move(armed);
   g_input_tap.written = 0;
   g_input_tap.armed.store(true);
+  g_generation.fetch_add(1);
   return 0;
 }
 
 extern "C" int32_t ignis_fn_attention_input_tap_disarm(int64_t *rows_written) {
   if (rows_written != nullptr) *rows_written = g_input_tap.armed.load() ? g_input_tap.written : 0;
   g_input_tap.armed.store(false);
+  g_generation.fetch_add(1);
   g_input_tap.out = nullptr;
   g_input_tap.layers.clear();
   g_input_tap.written = 0;
@@ -237,12 +246,14 @@ extern "C" int32_t ignis_fn_indexer_tap_arm(uint16_t *out_qk, int64_t first_posi
   g_indexer_tap.row_elems = row_elems;
   g_indexer_tap.written = 0;
   g_indexer_tap.armed.store(true);
+  g_generation.fetch_add(1);
   return 0;
 }
 
 extern "C" int32_t ignis_fn_indexer_tap_disarm(int64_t *rows_written) {
   if (rows_written != nullptr) *rows_written = g_indexer_tap.armed.load() ? g_indexer_tap.written : 0;
   g_indexer_tap.armed.store(false);
+  g_generation.fetch_add(1);
   g_indexer_tap.out = nullptr;
   g_indexer_tap.norms = nullptr;
   g_indexer_tap.rope = nullptr;

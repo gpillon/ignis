@@ -42,8 +42,12 @@ pub struct FlashNextCounters {
 /// (`kernel/src/flash_next/prefill_graph.h`), as the leaf last read them:
 /// the chunks whose forward ran as one captured graph and those that ran
 /// eagerly, the graphs that failed, the execs instantiated and updated in
-/// place, and the host's time capturing, updating and instantiating them,
-/// which the card spends with nothing in flight.
+/// place, and the host's time capturing, updating and instantiating them
+/// before a chunk's launch, which the card spends with nothing in flight;
+/// and the chunks launched from an exec readied ahead, the execs readied
+/// that the next call did not launch, the host's time readying them beside
+/// the card's work, and the device memory the kept execs take, now and at
+/// most.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefillGraphCounters {
     pub graphed: u64,
@@ -54,29 +58,74 @@ pub struct PrefillGraphCounters {
     pub capture_nanos: u64,
     pub update_nanos: u64,
     pub instantiate_nanos: u64,
+    pub ahead: u64,
+    pub ahead_missed: u64,
+    pub ahead_nanos: u64,
+    pub exec_bytes: u64,
+    pub peak_exec_bytes: u64,
 }
 
 /// Where the leaf stores [`PrefillGraphCounters`] after a prompt span, and a
 /// reader reads the last it stored.
 #[derive(Debug, Default)]
 pub struct PrefillGraphCounts {
-    each: [AtomicU64; 8],
+    each: [AtomicU64; 13],
 }
 
 impl PrefillGraphCounts {
     pub fn store(&self, counters: &PrefillGraphCounters) {
         let c = counters;
-        let values =
-            [c.graphed, c.eager, c.failed, c.instantiated, c.updated, c.capture_nanos, c.update_nanos, c.instantiate_nanos];
+        let values = [
+            c.graphed,
+            c.eager,
+            c.failed,
+            c.instantiated,
+            c.updated,
+            c.capture_nanos,
+            c.update_nanos,
+            c.instantiate_nanos,
+            c.ahead,
+            c.ahead_missed,
+            c.ahead_nanos,
+            c.exec_bytes,
+            c.peak_exec_bytes,
+        ];
         for (series, value) in self.each.iter().zip(values) {
             series.store(value, Ordering::Relaxed);
         }
     }
 
     pub fn read(&self) -> PrefillGraphCounters {
-        let [graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos] =
-            self.each.each_ref().map(|series| series.load(Ordering::Relaxed));
-        PrefillGraphCounters { graphed, eager, failed, instantiated, updated, capture_nanos, update_nanos, instantiate_nanos }
+        let [
+            graphed,
+            eager,
+            failed,
+            instantiated,
+            updated,
+            capture_nanos,
+            update_nanos,
+            instantiate_nanos,
+            ahead,
+            ahead_missed,
+            ahead_nanos,
+            exec_bytes,
+            peak_exec_bytes,
+        ] = self.each.each_ref().map(|series| series.load(Ordering::Relaxed));
+        PrefillGraphCounters {
+            graphed,
+            eager,
+            failed,
+            instantiated,
+            updated,
+            capture_nanos,
+            update_nanos,
+            instantiate_nanos,
+            ahead,
+            ahead_missed,
+            ahead_nanos,
+            exec_bytes,
+            peak_exec_bytes,
+        }
     }
 }
 
@@ -205,6 +254,11 @@ mod tests {
             capture_nanos: 133_000_000,
             update_nanos: 40_000_007,
             instantiate_nanos: 21_000_000,
+            ahead: 27,
+            ahead_missed: 3,
+            ahead_nanos: 350_000_011,
+            exec_bytes: 20 << 20,
+            peak_exec_bytes: 22 << 20,
         };
         source.prefill_graphs().store(&stored);
         assert_eq!(source.read().prefill_graphs, stored);
