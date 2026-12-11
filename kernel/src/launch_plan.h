@@ -122,10 +122,10 @@ inline constexpr int64_t kCtaReservedSmem = 1024;
 // The prompt score's tile on this card (GitHub #950, round 2): an overlapped one where the SM's shared
 // memory holds its CTA, else the one with the most warps an SM -- its warps times the CTAs the SM's
 // shared memory holds -- and of those the one with more rows (each key stage read once for more rows).
-// #950's measurements on the RTX 5090 (.scratch notes): the tensor pipe takes the score's MMA stream at
-// 99% of its peak with no memory and no barrier; the kernel ran at 78% with each stage's epilogue and
-// barriers emptying the pipe, the same with 8 warps or 16, slower with the 32-row tile. On 100 KiB an
-// SM (sm_86, sm_89, sm_120) the overlapped 64 x 32 tile; with no tile fitting, the first.
+// GitHub #950 on the RTX 5090 at ~254,000 tokens: the overlapped 64 x 32 tile 3.4% faster than #931's, 16
+// warps an SM (64 x 64) no faster than 8, the 32-row tile 10% slower; the tensor pipe takes the score's MMA
+// stream at 99% of its peak with no barrier and no epilogue, so warps are not what the score lacks. On 100
+// KiB an SM (sm_86, sm_89, sm_120) the overlapped 64 x 32 tile; with no tile fitting, the first.
 inline int32_t indexer_score_tile(const DeviceRecord &d) {
   int32_t best = 0;
   int64_t best_warps = -1;

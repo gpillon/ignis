@@ -533,11 +533,13 @@ __device__ __forceinline__ void stage_scores(const float (&acc)[kMmaHeads][kNt][
 
 // kOverlap (GitHub #950, round 2): the stage loop overlapped. #950's `pipe` mode found the tensor pipe
 // taking this kernel's MMA stream, its fragments read from shared memory, at 99% of its peak, while the
-// kernel ran at 78%: each stage ended with every warp waiting for its last MMAs (the epilogue reads
-// them), writing its scores, then two barriers, so the pipe emptied once a stage. The overlapped form
-// keeps two sets of accumulators: stage s's MMAs issue with stage s - 1's epilogue placed between their
-// k steps, one barrier a stage (after it, the next stage's keys load into the buffer the stage before
-// read), and the keys' copy is waited for in full at the next stage (one group in flight).
+// kernel kept it 78% busy; at each stage's end every warp waits for its last MMAs (the epilogue reads
+// them), writes its scores and meets two barriers. The overlapped form keeps two sets of accumulators:
+// stage s's MMAs issue with stage s - 1's epilogue placed between their k steps, one barrier a stage
+// (after it, the next stage's keys load into the buffer the stage before read), and the keys' copy is
+// waited for in full at the next stage (one group in flight). On the RTX 5090 it took the pipe to 82%,
+// 3.4% of the score's time at ~254,000 tokens; the rest of the distance to the pipe's rate is not
+// attributed yet.
 template <int kRows, int kBlocks, int kWarpBlocks, bool kOverlap>
 __global__ void __launch_bounds__(MmaTile<kRows, kBlocks, kWarpBlocks>::kThreads)
     score_mma_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride,
