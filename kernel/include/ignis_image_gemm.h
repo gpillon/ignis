@@ -92,7 +92,11 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 /* GitHub #941, round 2: 128-byte stages, for a CTA alone on its SM. */
 #define IGNIS_IMAGE_TILE_128X128_K128 4u /* 8 warps, 96 KiB, one */
 #define IGNIS_IMAGE_TILE_128X112_K128 5u /* 8 warps, 90 KiB, one */
-#define IGNIS_IMAGE_TILE_COUNT 6u
+/* GitHub #957: wider than tall, sized so a dense product's grid fills a card's waves (a chunk's
+ * 2,048 x 2,048 output in 160 tiles where 128 x 256 leaves 170 SMs a quarter idle). */
+#define IGNIS_IMAGE_TILE_128X208 6u /* 8 warps of 16 x 208, 84 KiB, one */
+#define IGNIS_IMAGE_TILE_128X224 7u /* 8 warps of 32 x 112, 88 KiB, one */
+#define IGNIS_IMAGE_TILE_COUNT 8u
 #define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
 
 /* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest
@@ -111,6 +115,13 @@ uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows
 int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
                                     const float *scales, uint32_t tokens, float *y, uint32_t tile, uint32_t dependent,
                                     void *stream);
+
+/* GitHub #957 (spec #954): ignis_image_gemm_w8a8 (y BF16, or fp32 with `y_f32` nonzero, its shape and
+ * alignment rules) on tile `tile` as ignis_image_gemm_w8a8_tiled takes it, `dependent` as there: the
+ * same bytes as ignis_image_gemm_w8a8 on every tile. Qwen4-35B-A3B's five dense prompt products. */
+int32_t ignis_image_gemm_w8a8_sized(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
+                                    const float *scales, uint32_t tokens, void *y, uint32_t y_f32, uint32_t tile,
+                                    uint32_t dependent, void *stream);
 
 /* h BF16 [tokens][rows] = BF16(silu(g) * u), silu(g) = g / (1 + e^-g), g and u the fp32 products
  * ignis_image_gemm_w8a8 computes of the row-scale `gate` and `up` [rows][cols] (the SwiGLU in the

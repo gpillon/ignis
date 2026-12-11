@@ -119,7 +119,10 @@ Measured on the RTX 5090 at 0.11.3's release check: Qwen4-35B-A3B on the
 
 A short prompt's first token is later because the six-bit form widens each
 dense matrix back to 8 bits for every prompt chunk, a fixed cost that a long
-prompt's FP8 activations more than pay back.
+prompt's FP8 activations more than pay back. From 0.12.0 the load widens once,
+in bytes the rewrite left unread, every matrix that fits there, and a chunk
+widens only the largest again (101 of 322 matrices on Qwen4-35B-A3B); the
+figures here were measured before.
 
 From 0.12.0, measured the same way beside [the default set](#the-default-set)
 with the MTP head ([the finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md)):

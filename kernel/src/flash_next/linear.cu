@@ -11,6 +11,8 @@
 // - GitHub #881, the six-bit form of an FP8 payload (ignis_f6_linear.h): its GEMV up to 8 tokens;
 //   past them its E4M3 codes staged where the load set aside (Linear::stage) and the FP8 route on
 //   them, the values the GEMV reads; a matrix with no stage (the head) its GEMV in launches of 8.
+//   GitHub #957: a matrix whose codes the load staged once (Linear::staged) reads them there and
+//   stages nothing.
 //
 // The BF16 route, y[t][o] = sum_c W[o][c] * x[t][c], fp32 accumulation:
 // - up to kGemvTokens tokens: one warp per output row over every token, the
@@ -25,7 +27,9 @@
 // the load set aside first), runs the 27B's exception route instead (fp8_exception.h): x
 // quantized per token to E4M3 (ignis_image_quantize_tokens: scale amax / 448, codes rounded to
 // nearest even), then the W8A8 GEMM on the block-scaled FP8 tensor cores (ignis_image_gemm_w8a8),
-// its codes and scales in the call's scratch. GitHub #942: on a matrix with an INT8 copy (a load
+// its codes and scales in the call's scratch; GitHub #957: the GEMM on the tile the device's SM count
+// picks for the call's shape (ignis_image_gemm_w8a8_sized), the default tile's bytes on every tile.
+// GitHub #942: on a matrix with an INT8 copy (a load
 // whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (scale amax / 127, codes
 // rounded to nearest even) and the dense prefill's integer GEMM on the copy
 // (ignis_dense_rowscale_gemm), the activations in the same scratch bytes; GitHub #942's lever: the
@@ -198,9 +202,14 @@ int32_t f6_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
     fn_set_error("fn_linear (six-bit [" + std::to_string(w.rows) + "," + std::to_string(w.cols) + "]): " + detail);
     return -1;
   };
-  if (rows > IGNIS_F6_MAX_TOKENS && w.stage != nullptr) {
-    if (ignis_f6_to_fp8(w.data, out_rows, cols, w.stage, stream) != 0) return fail(ignis_f6_linear_last_error());
-    if (ignis_fp8_linear(w.stage, out_rows, cols, x, static_cast<uint32_t>(rows), y, y_f32 ? 1U : 0U, stream) != 0) {
+  if (rows > IGNIS_F6_MAX_TOKENS && (w.stage != nullptr || w.staged != nullptr)) {
+    // GitHub #957: the codes staged once at load where they are, else staged now.
+    const void *codes = w.staged;
+    if (codes == nullptr) {
+      if (ignis_f6_to_fp8(w.data, out_rows, cols, w.stage, stream) != 0) return fail(ignis_f6_linear_last_error());
+      codes = w.stage;
+    }
+    if (ignis_fp8_linear(codes, out_rows, cols, x, static_cast<uint32_t>(rows), y, y_f32 ? 1U : 0U, stream) != 0) {
       return fail(ignis_fp8_linear_last_error());
     }
     return 0;
@@ -224,9 +233,10 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
                               ninfer::DeviceArena &scratch, cudaStream_t stream) {
   const auto tokens = static_cast<uint32_t>(rows), cols = static_cast<uint32_t>(w.cols);
   // GitHub #881: a six-bit matrix's codes staged back as E4M3 first (takes_fp8_activations: one
-  // with a stage), the FP8 matrix its other prompt calls read.
-  const void *codes_of_w = w.data;
-  if (w.format == WeightFormat::F6RowScale) {
+  // with a stage), the FP8 matrix its other prompt calls read; GitHub #957: or where the load staged
+  // them once.
+  const void *codes_of_w = w.format == WeightFormat::F6RowScale && w.staged != nullptr ? w.staged : w.data;
+  if (w.format == WeightFormat::F6RowScale && w.staged == nullptr) {
     if (ignis_f6_to_fp8(w.data, static_cast<uint32_t>(w.rows), cols, w.stage, stream) != 0) {
       fn_set_error("fn_linear (six-bit [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
                    "], FP8 activations): " + ignis_f6_linear_last_error());
@@ -238,9 +248,12 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
     auto scope = scratch.scope();
     void *codes = scratch.alloc_bytes(static_cast<std::size_t>(rows) * cols).data;
     auto *scales = static_cast<float *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(float)).data);
+    // GitHub #957: the GEMM on the tile the device picks for the call's shape (ignis_image_gemm_pick_tile),
+    // the default tile's bytes; an ordinary launch (`dependent` 0), so a weight staged on this stream
+    // just before is written before its first stage loads.
     if (ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) != 0 ||
-        ignis_image_gemm_w8a8(codes_of_w, static_cast<uint32_t>(w.rows), cols, codes, scales, tokens, y, y_f32 ? 1U : 0U,
-                              stream) != 0) {
+        ignis_image_gemm_w8a8_sized(codes_of_w, static_cast<uint32_t>(w.rows), cols, codes, scales, tokens, y,
+                                    y_f32 ? 1U : 0U, IGNIS_IMAGE_TILE_PICK, 0, stream) != 0) {
       fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
                    "], FP8 activations): " + ignis_image_gemm_last_error());
       return -1;

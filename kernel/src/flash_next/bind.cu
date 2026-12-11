@@ -214,31 +214,86 @@ std::string geometry_fault(const Geometry &g) {
 // that stream: gate, up, down). The head stages nothing: a call past its GEMV's rows runs that GEMV
 // in launches. A six-bit load holds the head six-bit; the token embedding (read by rows) and the
 // hyper-connection mixes (their own kernels) are never six-bit.
+//
+// GitHub #957 (spec #954): a matrix whose codes bytes no weight reads can hold is staged once, at
+// load (stage_f6_once), and its calls read it there (Linear::staged, MoeWeights' shared_*_staged).
+// Those bytes are every six-bit payload's unread tail, from its form's end (rows * cols * 25 / 32,
+// rounded up to 256) to its codes' (rows * cols, rounded down to 256), and the head's past the
+// per-call stages: no new byte of VRAM, so none from the KV pool or the expert cache (decision E of
+// #954). Three passes, each matrix at the next 256-byte offset of the first place with room:
+//  1. every six-bit layer matrix (each layer's GDN qkv, z, a, b, out or attention q, k, v, o and
+//     indexer qk, its shared expert's gate, up and down; the n-gram's key and value last), in that
+//     order, into the same matrices' tails in the same order;
+//  2. the per-call stages in the head's tail: the linears' sized to the largest linear pass 1 left,
+//     the shared expert's three where a layer's shared expert has one left (none otherwise);
+//  3. what pass 1 left, the smallest first (ties in pass 1's order), into the head's tail past them.
+// A matrix staged once has no per-call stage; a shared expert takes its staged codes only with all
+// three, else stages the three per call as before.
 std::size_t stage_bytes(int64_t rows, int64_t cols) {
   return (ignis_fp8_payload_bytes(static_cast<uint32_t>(rows), static_cast<uint32_t>(cols)) + 255) / 256 * 256;
 }
 
+// The offsets [first, second) of a six-bit payload [rows][cols] that no call reads (above).
+std::pair<std::size_t, std::size_t> unread_tail(int64_t rows, int64_t cols) {
+  const auto r = static_cast<std::size_t>(rows), c = static_cast<std::size_t>(cols);
+  const std::size_t from = (r * (c / 32 * 25) + 255) / 256 * 256;
+  return {from, std::max(from, r * c / 256 * 256)};
+}
+
+// A six-bit matrix pass 1 places: its payload, shape, where its staged codes go (and, a linear's,
+// its per-call stage), and the place found: the bin's index and the offset in it.
+struct F6Matrix {
+  const void *data;
+  int64_t rows, cols;
+  const void **staged;
+  void **stage;  // a linear's; null for the shared expert's three
+  bool shared;
+  std::size_t bin = SIZE_MAX, at = 0;
+};
+
+// Room in a payload: its base, the next free offset and the end.
+struct F6Bin {
+  const void *base;
+  std::size_t at, end;
+};
+
+// First fit of `m` into `bins`, at a 256-byte offset.
+void first_fit(F6Matrix &m, std::vector<F6Bin> &bins) {
+  const std::size_t bytes = stage_bytes(m.rows, m.cols);
+  for (std::size_t b = 0; b < bins.size(); ++b) {
+    if (bins[b].end - bins[b].at >= bytes) {
+      m.bin = b;
+      m.at = bins[b].at;
+      bins[b].at += bytes;
+      return;
+    }
+  }
+}
+
 bool place_f6_stages(Schema &s, const Geometry &g, Weights &w) {
-  std::vector<Linear *> linears;
+  std::vector<F6Matrix> matrices;
   for (LayerWeights &layer : w.layers) {
     for (Linear *l : {&layer.gdn.in_proj_qkv, &layer.gdn.in_proj_z, &layer.gdn.in_proj_a, &layer.gdn.in_proj_b,
                       &layer.gdn.out_proj, &layer.qsa.q_proj, &layer.qsa.k_proj, &layer.qsa.v_proj, &layer.qsa.o_proj,
                       &layer.qsa.indexer.qk_proj}) {
-      linears.push_back(l);
+      if (l->format == WeightFormat::F6RowScale) {
+        matrices.push_back({l->data, l->rows, l->cols, &l->staged, &l->stage, false});
+      }
+    }
+    MoeWeights &m = layer.moe;
+    if (m.shared_f6) {
+      matrices.push_back({m.shared_gate, g.shared_intermediate, g.hidden, &m.shared_gate_staged, nullptr, true});
+      matrices.push_back({m.shared_up, g.shared_intermediate, g.hidden, &m.shared_up_staged, nullptr, true});
+      matrices.push_back({m.shared_down, g.hidden, g.shared_intermediate, &m.shared_down_staged, nullptr, true});
     }
   }
-  linears.push_back(&w.ngram.key_proj);
-  linears.push_back(&w.ngram.value_proj);
-  bool any = w.head.format == WeightFormat::F6RowScale;
-  std::size_t linear_stage = 0;
-  for (const Linear *l : linears) {
-    if (l->format != WeightFormat::F6RowScale) continue;
-    any = true;
-    linear_stage = std::max(linear_stage, stage_bytes(l->rows, l->cols));
+  for (Linear *l : {&w.ngram.key_proj, &w.ngram.value_proj}) {
+    if (l->format == WeightFormat::F6RowScale) {
+      matrices.push_back({l->data, l->rows, l->cols, &l->staged, &l->stage, false});
+    }
   }
-  bool shared = false;
-  for (const LayerWeights &layer : w.layers) shared = shared || layer.moe.shared_f6;
-  if (!any && !shared) {
+  const bool any = w.head.format == WeightFormat::F6RowScale || !matrices.empty();
+  if (!any) {
     for (const LayerWeights &layer : w.layers) {
       for (const Linear *l : {&layer.attn_hc.mix_down, &layer.attn_hc.mix_up, &layer.mlp_hc.mix_down,
                               &layer.mlp_hc.mix_up}) {
@@ -260,25 +315,81 @@ bool place_f6_stages(Schema &s, const Geometry &g, Weights &w) {
       if (l->format == WeightFormat::F6RowScale) return s.fail("a hyper-connection mix has no six-bit form");
     }
   }
+  // Pass 1: the layer matrices into their own tails.
+  std::vector<F6Bin> bins;
+  for (const F6Matrix &m : matrices) {
+    const auto tail = unread_tail(m.rows, m.cols);
+    bins.push_back({m.data, tail.first, tail.second});
+  }
+  for (F6Matrix &m : matrices) first_fit(m, bins);
+  // Pass 2: the per-call stages of what it left.
+  std::size_t linear_stage = 0;
+  bool shared_left = false;
+  for (const F6Matrix &m : matrices) {
+    if (m.bin != SIZE_MAX) continue;
+    if (m.shared) shared_left = true;
+    else linear_stage = std::max(linear_stage, stage_bytes(m.rows, m.cols));
+  }
   const std::size_t gate_bytes = stage_bytes(g.shared_intermediate, g.hidden);
   const std::size_t down_bytes = stage_bytes(g.hidden, g.shared_intermediate);
-  const std::size_t shared_stage = shared ? 2 * gate_bytes + down_bytes : 0;
-  const auto rows = static_cast<std::size_t>(w.head.rows), cols = static_cast<std::size_t>(w.head.cols);
-  const std::size_t form_end = (rows * (cols / 32 * 25) + 255) / 256 * 256;
-  const std::size_t spare_end = rows * cols / 256 * 256;
+  const std::size_t shared_stage = shared_left ? 2 * gate_bytes + down_bytes : 0;
+  const auto head_tail = unread_tail(w.head.rows, w.head.cols);
+  const std::size_t form_end = head_tail.first, spare_end = head_tail.second;
   if (form_end + linear_stage + shared_stage > spare_end) {
     return s.fail("lm_head.weight's six-bit form leaves " + std::to_string(spare_end - form_end) +
                   " bytes, short of the stages' " + std::to_string(linear_stage + shared_stage));
   }
+  // Pass 3: the rest, smallest first, into the head's tail past the stages.
+  std::vector<std::size_t> left;
+  for (std::size_t i = 0; i < matrices.size(); ++i) {
+    if (matrices[i].bin == SIZE_MAX) left.push_back(i);
+  }
+  std::stable_sort(left.begin(), left.end(), [&](std::size_t a, std::size_t b) {
+    return stage_bytes(matrices[a].rows, matrices[a].cols) < stage_bytes(matrices[b].rows, matrices[b].cols);
+  });
+  std::vector<F6Bin> head_bin{{w.head.data, form_end + linear_stage + shared_stage, spare_end}};
+  for (std::size_t i : left) {
+    first_fit(matrices[i], head_bin);
+    if (matrices[i].bin != SIZE_MAX) matrices[i].bin = bins.size();
+  }
+  bins.push_back(head_bin[0]);
   if (w.head.data == nullptr) return true;  // a plan's descriptors: nothing to place
   auto *base = static_cast<uint8_t *>(const_cast<void *>(w.head.data));
-  for (Linear *l : linears) {
-    if (l->format == WeightFormat::F6RowScale) l->stage = base + form_end;
+  for (F6Matrix &m : matrices) {
+    if (m.bin != SIZE_MAX) {
+      *m.staged = static_cast<const uint8_t *>(bins[m.bin].base) + m.at;
+    } else if (m.stage != nullptr) {
+      *m.stage = base + form_end;
+    }
   }
-  for (LayerWeights &layer : w.layers) {
-    if (layer.moe.shared_f6) layer.moe.shared_stage = base + form_end + linear_stage;
+  if (shared_stage != 0) {
+    for (LayerWeights &layer : w.layers) {
+      if (layer.moe.shared_f6) layer.moe.shared_stage = base + form_end + linear_stage;
+    }
   }
   return true;
+}
+
+// The six-bit matrices the binder placed (Linear::staged, MoeWeights' shared_*_staged), for
+// stage_f6_once: their payloads, shapes and staged codes' addresses.
+template <class F> void each_staged(Weights &w, int32_t hidden, int32_t shared_intermediate, F f) {
+  const auto linear = [&](const Linear &l) {
+    if (l.format == WeightFormat::F6RowScale && l.staged != nullptr) f(l.data, l.rows, l.cols, l.staged);
+  };
+  for (const LayerWeights &layer : w.layers) {
+    for (const Linear *l : {&layer.gdn.in_proj_qkv, &layer.gdn.in_proj_z, &layer.gdn.in_proj_a, &layer.gdn.in_proj_b,
+                            &layer.gdn.out_proj, &layer.qsa.q_proj, &layer.qsa.k_proj, &layer.qsa.v_proj,
+                            &layer.qsa.o_proj, &layer.qsa.indexer.qk_proj}) {
+      linear(*l);
+    }
+    const MoeWeights &m = layer.moe;
+    if (!m.shared_f6) continue;
+    if (m.shared_gate_staged != nullptr) f(m.shared_gate, shared_intermediate, hidden, m.shared_gate_staged);
+    if (m.shared_up_staged != nullptr) f(m.shared_up, shared_intermediate, hidden, m.shared_up_staged);
+    if (m.shared_down_staged != nullptr) f(m.shared_down, hidden, shared_intermediate, m.shared_down_staged);
+  }
+  linear(w.ngram.key_proj);
+  linear(w.ngram.value_proj);
 }
 
 }  // namespace
@@ -361,6 +472,20 @@ std::unique_ptr<MtpWeights> bind_mtp(const ignis_bound_tensor *tensors, uint64_t
     return nullptr;
   }
   return w;
+}
+
+int32_t stage_f6_once(Weights &w, int32_t hidden, int32_t shared_intermediate, cudaStream_t stream,
+                      std::string *error) {
+  int32_t rc = 0;
+  each_staged(w, hidden, shared_intermediate, [&](const void *data, int32_t rows, int32_t cols, const void *staged) {
+    if (rc == 0 && ignis_f6_to_fp8(data, static_cast<uint32_t>(rows), static_cast<uint32_t>(cols),
+                                   const_cast<void *>(staged), stream) != 0) {
+      *error = "a six-bit [" + std::to_string(rows) + "," + std::to_string(cols) + "] matrix staged once: " +
+               ignis_f6_linear_last_error();
+      rc = -1;
+    }
+  });
+  return rc;
 }
 
 }  // namespace ignis::flash_next

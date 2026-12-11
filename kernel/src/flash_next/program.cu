@@ -494,14 +494,19 @@ std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w,
     }
     return {};
   }
-  auto *gate = static_cast<uint8_t *>(w.shared_stage);
-  const std::size_t gate_bytes = (ignis_fp8_payload_bytes(inter, hidden) + 255) / 256 * 256;
-  uint8_t *up = gate + gate_bytes;
-  uint8_t *down = up + gate_bytes;
-  if (ignis_f6_to_fp8(w.shared_gate, inter, hidden, gate, side) != 0 ||
-      ignis_f6_to_fp8(w.shared_up, inter, hidden, up, side) != 0 ||
-      ignis_f6_to_fp8(w.shared_down, hidden, inter, down, side) != 0) {
-    return ignis_f6_linear_last_error();
+  // GitHub #957: the three's codes where the load staged them once, else staged now.
+  const void *gate = w.shared_gate_staged, *up = w.shared_up_staged, *down = w.shared_down_staged;
+  if (gate == nullptr || up == nullptr || down == nullptr) {
+    auto *stage = static_cast<uint8_t *>(w.shared_stage);
+    const std::size_t gate_bytes = (ignis_fp8_payload_bytes(inter, hidden) + 255) / 256 * 256;
+    gate = stage;
+    up = stage + gate_bytes;
+    down = stage + 2 * gate_bytes;
+    if (ignis_f6_to_fp8(w.shared_gate, inter, hidden, stage, side) != 0 ||
+        ignis_f6_to_fp8(w.shared_up, inter, hidden, stage + gate_bytes, side) != 0 ||
+        ignis_f6_to_fp8(w.shared_down, hidden, inter, stage + 2 * gate_bytes, side) != 0) {
+      return ignis_f6_linear_last_error();
+    }
   }
   if (fp8_workspace != nullptr) {
     if (fn_shared_expert_fp8(gate, up, down, static_cast<int32_t>(hidden), static_cast<int32_t>(inter), x,
@@ -1676,6 +1681,16 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     // loan would not hold it), at the widest chunk the load runs.
     if (fn.shared_fp8) {
       fn.shared_fp8_workspace = buffer(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
+    }
+    // GitHub #957: the six-bit matrices the binder staged once in bytes no weight reads, their codes
+    // written here before any chunk (or the INT8 copies below) reads them.
+    {
+      std::string why;
+      if (stage_f6_once(*fn.weights, g.hidden, g.shared_intermediate, nullptr, &why) != 0 ||
+          !check_cuda(cudaDeviceSynchronize(), "the six-bit matrices staged once", &why)) {
+        *error = "the six-bit matrices staged once: " + why;
+        return -1;
+      }
     }
     // GitHub #942: on INT8 activations its own workspace there, and the INT8 copies, converted once
     // here from the placed weights (a six-bit matrix's staged back as E4M3 first) before any chunk runs.

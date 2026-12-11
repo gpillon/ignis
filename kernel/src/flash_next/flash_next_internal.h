@@ -202,6 +202,12 @@ struct Linear {
   // the FP8 route (the head's spare bytes, program.cu); null for the head itself, whose calls past
   // them run the form's GEMV in launches of its rows.
   void *stage = nullptr;
+  // GitHub #957, F6RowScale only: the form's E4M3 codes staged once at load (an FP8 row-scale payload,
+  // the rounded codes ignis_f6_to_fp8 writes) in bytes no weight reads, a six-bit payload's unread tail
+  // or the head's past the stages (bind.cu's place_f6_stages), which every call past the GEMV's rows
+  // reads instead of staging the codes at `stage`; null where none fits, the call staging them as
+  // before.
+  const void *staged = nullptr;
   // GitHub #942: on a load whose prompt runs INT8 by INT8, the matrix's INT8 copy (ignis_dense_
   // prefill.h's row-scale matrices, converted once at load from the FP8 or six-bit codes), which a
   // prompt call that takes 8-bit activations runs on in place of the FP8 route; null otherwise.
@@ -244,9 +250,11 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 inline constexpr int32_t kFp8ActivationsMinOutputs = 1024;
 
 // GitHub #880: whether a call of `rows` rows of `w` takes FP8 activations where its call asks for
-// them (above); GitHub #881: a six-bit matrix with a stage too, its codes staged first.
+// them (above); GitHub #881: a six-bit matrix with a stage too, its codes staged first (GitHub #957:
+// or staged once at load).
 inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
-  return (w.format == WeightFormat::Fp8RowScale || (w.format == WeightFormat::F6RowScale && w.stage != nullptr)) &&
+  return (w.format == WeightFormat::Fp8RowScale ||
+          (w.format == WeightFormat::F6RowScale && (w.stage != nullptr || w.staged != nullptr))) &&
          w.rows >= kFp8ActivationsMinOutputs && rows > IGNIS_FP8_GEMV_MAX_TOKENS;
 }
 
@@ -435,6 +443,12 @@ struct MoeWeights {
   // E4M3 codes (the head's spare bytes past the linears' stage, program.cu): gate, up, then down.
   bool shared_f6 = false;
   void *shared_stage = nullptr;
+  // GitHub #957: the three's E4M3 codes staged once at load where bytes no weight reads hold them
+  // (Linear::staged's), each null where none fits: gate, up, down. With all three, a call past the
+  // GEMV's rows reads them and stages nothing; otherwise it stages the three at `shared_stage`.
+  const void *shared_gate_staged = nullptr;
+  const void *shared_up_staged = nullptr;
+  const void *shared_down_staged = nullptr;
   // GitHub #942: on a load whose prompt runs INT8 by INT8, the INT8 copies (int8_prompt.h) of gate
   // above up [2 shared_intermediate, hidden] and of down; null otherwise.
   const void *shared_gate_up_int8 = nullptr;

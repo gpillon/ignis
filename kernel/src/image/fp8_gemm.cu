@@ -2,7 +2,8 @@
 // #319) -- OURS (kernel/include/ignis_image_gemm.h; ADR 0051 tier 1). The kernel is
 // fp8_gemm_kernel.cuh's; this unit instantiates the tile configurations the C ABI runs: the default
 // one, (GitHub #693) the 16-token one of the *_tile16 calls and (GitHub #941) the shared expert's
-// tiles sized to the call. The other configurations exist for the bench's sweep and are built into
+// tiles sized to the call, (GitHub #957) Qwen4-35B-A3B's five dense prompt products' too. The other
+// configurations exist for the bench's sweep and are built into
 // the test and the bench, never into the leaf (kernel/tests/image_gemm_sweep.cu).
 
 #include "fp8_gemm_kernel.cuh"
@@ -48,8 +49,16 @@ using Gemm32x64Config = TileConfig<32, 64, 64, 4, 2, 2, 4>;
 // steps in the default tile's order, origins at multiples of 16 tokens and 8 rows, so the same bits.
 using Gemm128x128K128Config = TileConfig<128, 128, 128, 3, 2, 4, 1>;
 using Gemm128x112K128Config = TileConfig<128, 112, 128, 3, 8, 1, 1>;
+// GitHub #957 (spec #954): Qwen4-35B-A3B's five dense prompt products are [8192|4096|2048] output rows
+// of a 2,048- or 4,096-row chunk, whose power-of-two tile counts land just past whole waves of 170
+// SMs (512 of 128 x 256 = 3.01 waves: four rounds for 3.01 of work). Tiles of 208 and 224 output rows
+// cover a 2,048 x 2,048 product in 160 tiles, one round. The same k32 steps in the default tile's
+// order (BK 64), origins at multiples of 16 tokens and 8 rows: the same bits.
+using Gemm128x208Config = TileConfig<128, 208, 64, 4, 8, 1, 1>;
+using Gemm128x224Config = TileConfig<128, 224, 64, 4, 4, 2, 1>;
 static_assert(Gemm128x128Config::BK == GemmDefaultConfig::BK && Gemm64x64Config::BK == GemmDefaultConfig::BK &&
-                  Gemm32x64Config::BK == GemmDefaultConfig::BK &&
+                  Gemm32x64Config::BK == GemmDefaultConfig::BK && Gemm128x208Config::BK == GemmDefaultConfig::BK &&
+                  Gemm128x224Config::BK == GemmDefaultConfig::BK &&
                   Gemm128x128K128Config::BK == 2 * GemmDefaultConfig::BK &&
                   Gemm128x112K128Config::BK == 2 * GemmDefaultConfig::BK,
               "the k32 steps of the default tile, in its order");
@@ -114,6 +123,7 @@ int32_t tile16_counted(int32_t rc) {
 template <class C> cudaError_t sized_attributes() {
   cudaError_t err = cudaSuccess;
   for (const void *kernel : {reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYF32, false, true>),
+                             reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYBf16, false, true>),
                              reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYSwiglu, false, true>)}) {
     if (err == cudaSuccess) err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
     if (err == cudaSuccess) {
@@ -159,6 +169,12 @@ int32_t sized_launch(const char *op, uint32_t tile, const void *const *weights, 
     case IGNIS_IMAGE_TILE_128X112_K128:
       return gemm_w8a8_launch_one<Gemm128x112K128Config, MODE>(op, weights, rows, ys, count, cols, codes, scales,
                                                                tokens, dependent, stream);
+    case IGNIS_IMAGE_TILE_128X208:
+      return gemm_w8a8_launch_one<Gemm128x208Config, MODE>(op, weights, rows, ys, count, cols, codes, scales, tokens,
+                                                           dependent, stream);
+    case IGNIS_IMAGE_TILE_128X224:
+      return gemm_w8a8_launch_one<Gemm128x224Config, MODE>(op, weights, rows, ys, count, cols, codes, scales, tokens,
+                                                           dependent, stream);
     default:
       return fail(std::string(op) + ": no tile " + std::to_string(tile));
   }
@@ -180,6 +196,8 @@ extern "C" int32_t ignis_image_gemm_prepare(void) {
   if (err == cudaSuccess) err = sized_attributes<Gemm32x64Config>();
   if (err == cudaSuccess) err = sized_attributes<Gemm128x128K128Config>();
   if (err == cudaSuccess) err = sized_attributes<Gemm128x112K128Config>();
+  if (err == cudaSuccess) err = sized_attributes<Gemm128x208Config>();
+  if (err == cudaSuccess) err = sized_attributes<Gemm128x224Config>();
   int sms = 0;
   if (err == cudaSuccess) err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
   if (err != cudaSuccess) return fail(std::string("ignis_image_gemm_prepare: ") + cudaGetErrorString(err));
@@ -259,6 +277,19 @@ extern "C" int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows
   void *ys[1] = {y};
   return sized_launch<kYF32>(op, sized_tile(tile, tokens, rows, cols), &weight, &rows, ys, 1, cols, codes, scales,
                              tokens, dependent != 0, stream);
+}
+
+extern "C" int32_t ignis_image_gemm_w8a8_sized(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
+                                               const float *scales, uint32_t tokens, void *y, uint32_t y_f32,
+                                               uint32_t tile, uint32_t dependent, void *stream) {
+  const char *op = "ignis_image_gemm_w8a8_sized";
+  if (require_prepared(op) != 0) return -1;
+  void *ys[1] = {y};
+  const uint32_t at = sized_tile(tile, tokens, rows, cols);
+  return y_f32 != 0 ? sized_launch<kYF32>(op, at, &weight, &rows, ys, 1, cols, codes, scales, tokens, dependent != 0,
+                                          stream)
+                    : sized_launch<kYBf16>(op, at, &weight, &rows, ys, 1, cols, codes, scales, tokens, dependent != 0,
+                                           stream);
 }
 
 extern "C" int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,

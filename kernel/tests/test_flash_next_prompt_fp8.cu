@@ -25,7 +25,16 @@
 //   six-bit     GitHub #881: a matrix in the six-bit form (ignis_f6_linear.h) with a stage takes
 //               FP8 activations as the FP8 matrix of its rounded codes does, bit for bit, its codes
 //               staged first; flagged or not, its call is that matrix's; one with no stage (the
-//               head's) does not take them.
+//               head's) does not take them. GitHub #957: one whose codes the load staged once
+//               (Linear::staged) writes the bytes of the same matrix staged per call, flagged or not,
+//               and writes nothing to a per-call stage.
+//   tiles       GitHub #957 (spec #954): the five dense products (GDN qkv and attention q, GDN z, GDN
+//               out and attention o) at 9 to 8,192 rows: the route (on the tile the device picks) and
+//               the product on every tile named (ignis_image_gemm_w8a8_sized) write the bytes of the
+//               route before (ignis_image_quantize_tokens, then ignis_image_gemm_w8a8 on the default
+//               tile), BF16 and fp32 out, an all-zero row and one below the smallest amax among them.
+//               IGNIS_DENSE_FP8_TIMING=1, alone: the timed session (dense_timing); IGNIS_DENSE_FP8_PROFILE=1,
+//               alone: each of their kernels once at 2,048 and 4,096 rows, for a profiler.
 //
 //   shared      GitHub #941 (spec #937): the shared expert's prompt products on FP8 activations
 //               (fn_shared_expert_fp8) at its real shapes (gate and up [512][2048], down [2048][512]) at
@@ -683,8 +692,8 @@ std::vector<uint16_t> shared_bits_x(int32_t tokens, uint32_t seed) {
 }
 
 const char *tile_name(uint32_t tile) {
-  static const char *const names[IGNIS_IMAGE_TILE_COUNT] = {"128x128", "64x64",       "32x64",
-                                                             "128x256", "128x128k128", "128x112k128"};
+  static const char *const names[IGNIS_IMAGE_TILE_COUNT] = {"128x128",     "64x64",       "32x64",   "128x256",
+                                                             "128x128k128", "128x112k128", "128x208", "128x224"};
   return tile < IGNIS_IMAGE_TILE_COUNT ? names[tile] : "?";
 }
 
@@ -1104,6 +1113,350 @@ void shared_profile(const SharedFixture &f) {
   }
 }
 
+// GitHub #957 (spec #954): the five dense products' shapes, each with the calls that run it in a
+// chunk: the GDN's qkv (and the attention's q), z, and out (and the attention's o).
+struct DenseShape {
+  const char *name;
+  int32_t rows, cols;
+};
+constexpr DenseShape kDenseShapes[] = {{"GDN qkv / QSA q", 8192, 2048}, {"GDN z", 4096, 2048}, {"GDN out / QSA o", 2048, 4096}};
+
+// x for the bit comparisons at `cols`: activations with an all-zero row (1) and a row below the
+// quantization's smallest amax (2), both of which quantize to zero codes at scale 1.
+std::vector<uint16_t> dense_bits_x(int32_t tokens, int32_t cols, uint32_t seed) {
+  auto x = activations(tokens, cols, seed);
+  const uint16_t tiny = bf16_bits(std::ldexp(1.0F, -125));
+  for (int32_t c = 0; c < cols; ++c) {
+    if (tokens > 1) x[static_cast<std::size_t>(cols) + c] = 0;
+    if (tokens > 2) x[2 * static_cast<std::size_t>(cols) + c] = static_cast<uint16_t>(tiny | ((c & 1) << 15));
+  }
+  return x;
+}
+
+// GitHub #957: the route as it ran before (x quantized by ignis_image_quantize_tokens, then
+// ignis_image_gemm_w8a8 on the default tile), the bits the five products keep.
+int32_t dense_oracle(const void *weight, int32_t rows, int32_t cols, const void *x, int32_t tokens, void *codes,
+                     float *scales, void *y, bool y_f32, cudaStream_t stream) {
+  const auto t = static_cast<uint32_t>(tokens);
+  int32_t rc = ignis_image_quantize_tokens(x, t, static_cast<uint32_t>(cols), codes, scales, stream);
+  rc |= ignis_image_gemm_w8a8(weight, static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), codes, scales, t, y,
+                              y_f32 ? 1U : 0U, stream);
+  return rc;
+}
+
+// GitHub #957: a dense product at `tokens` rows: the route (fn_linear's FP8 activations, on the tile
+// the device picks) and the product on every tile named (ignis_image_gemm_w8a8_sized, on the oracle's
+// codes) write the oracle's bytes, BF16 and fp32 out, every output poisoned first.
+void dense_bits_case(const DenseShape &shape, int32_t tokens, ninfer::DeviceArena &scratch) {
+  const int32_t rows = shape.rows, cols = shape.cols;
+  const std::string label = std::string(shape.name) + " bits x " + std::to_string(tokens) + " rows";
+  const auto t = static_cast<uint32_t>(tokens);
+  std::vector<uint8_t> codes;
+  std::vector<double> wscale;
+  const auto payload = fp8_payload(rows, cols, 0x957U + static_cast<uint32_t>(rows + cols), codes, wscale);
+  const auto x = dense_bits_x(tokens, cols, 0x9570U + static_cast<uint32_t>(tokens));
+  const std::size_t outs = static_cast<std::size_t>(tokens) * rows;
+  Device dw(payload.size()), dx(x.size() * 2), xc(static_cast<std::size_t>(tokens) * cols), xs(static_cast<std::size_t>(tokens) * 4),
+      want(outs * 4), got(outs * 4);
+  upload(dw, payload);
+  upload(dx, x);
+  const fn::Linear linear{dw.p, rows, cols, fn::WeightFormat::Fp8RowScale};
+  int differing = 0;
+  for (const bool y_f32 : {false, true}) {
+    const std::size_t bytes = outs * (y_f32 ? 4 : 2);
+    const char *out = y_f32 ? ", fp32 out" : ", BF16 out";
+    cuda_ok(cudaMemset(want.p, 0xEE, bytes), "poison");
+    check(dense_oracle(dw.p, rows, cols, dx.p, tokens, xc.p, static_cast<float *>(xs.p), want.p, y_f32, nullptr) == 0,
+          label + out + ": the oracle runs: " + ignis_image_gemm_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    const auto oracle = bytes_of(want, bytes);
+    cuda_ok(cudaMemset(got.p, 0xFF, bytes), "poison");
+    check(fn::fn_linear(linear, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true) == 0,
+          label + out + ": the route runs: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    const bool same_route = bytes_of(got, bytes) == oracle;
+    check(same_route, label + out + ": the route writes the oracle's bytes");
+    differing += same_route ? 0 : 1;
+    for (uint32_t tile = 0; tile < IGNIS_IMAGE_TILE_COUNT; ++tile) {
+      cuda_ok(cudaMemset(got.p, 0xFF, bytes), "poison");
+      check(ignis_image_gemm_w8a8_sized(dw.p, static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), xc.p,
+                                        static_cast<const float *>(xs.p), t, got.p, y_f32 ? 1U : 0U, tile, 0, nullptr) == 0,
+            label + out + ": tile " + tile_name(tile) + " runs: " + ignis_image_gemm_last_error());
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+      const bool same = bytes_of(got, bytes) == oracle;
+      check(same, label + out + ": tile " + tile_name(tile) + " writes the oracle's bytes");
+      differing += same ? 0 : 1;
+    }
+  }
+  const uint32_t sms = device_sms();
+  std::printf("  %s: the route (tile %s on %u SMs) and every tile the oracle's bytes, BF16 and fp32: %s\n", label.c_str(),
+              tile_name(ignis_image_gemm_pick_tile(sms, t, static_cast<uint32_t>(rows))), sms, differing == 0 ? "yes" : "NO");
+}
+
+// GitHub #957: a six-bit matrix whose codes the load staged once (Linear::staged) writes the bytes of
+// the same matrix staged per call, flagged (FP8 activations) and not, at a chunk's 700 rows; its
+// per-call stage is not written (it keeps its poison).
+void six_bit_once_case(ninfer::DeviceArena &scratch) {
+  const int32_t rows = 2048, cols = 4096, tokens = 700;
+  std::vector<uint8_t> codes;
+  std::vector<double> wscale;
+  const auto payload = fp8_payload(rows, cols, 0x957F6U, codes, wscale);
+  const auto x = activations(tokens, cols, 0x9576U);
+  const std::size_t bytes = static_cast<std::size_t>(tokens) * rows * 2;
+  Device form(payload.size()), staged(payload.size()), stage(payload.size()), dx(x.size() * 2), dy(bytes), dref(bytes);
+  upload(form, payload);
+  upload(dx, x);
+  uint64_t unheld = 0;
+  check(ignis_f6_rewrite(form.p, rows, cols, &unheld) == 0 && unheld == 0,
+        std::string("six-bit once: the matrix takes the form: ") + ignis_f6_linear_last_error());
+  check(ignis_f6_to_fp8(form.p, rows, cols, staged.p, nullptr) == 0,
+        std::string("six-bit once: its codes staged: ") + ignis_f6_linear_last_error());
+  fn::Linear per_call{form.p, rows, cols, fn::WeightFormat::F6RowScale};
+  per_call.stage = stage.p;
+  fn::Linear once{form.p, rows, cols, fn::WeightFormat::F6RowScale};
+  once.staged = staged.p;
+  check(fn::takes_fp8_activations(once, tokens), "six-bit once: a matrix staged once takes FP8 activations");
+  for (const bool flag : {true, false}) {
+    const std::string label = std::string("six-bit once [2048,4096] x 700 rows, flag ") + (flag ? "on" : "off");
+    cuda_ok(cudaMemset(dref.p, 0xEE, bytes), "poison");
+    check(fn::fn_linear(per_call, dx.p, tokens, dref.p, false, scratch, nullptr, 0, flag) == 0,
+          label + ": staged per call runs: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    cuda_ok(cudaMemset(stage.p, 0xA5, payload.size()), "poison");
+    once.stage = stage.p;  // there, but a matrix staged once never writes it
+    cuda_ok(cudaMemset(dy.p, 0xFF, bytes), "poison");
+    check(fn::fn_linear(once, dx.p, tokens, dy.p, false, scratch, nullptr, 0, flag) == 0,
+          label + ": staged once runs: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    check(bytes_of(dy, bytes) == bytes_of(dref, bytes), label + ": staged once writes the per-call bytes");
+    const auto left = bytes_of(stage, payload.size());
+    check(std::all_of(left.begin(), left.end(), [](uint8_t b) { return b == 0xA5; }),
+          label + ": the per-call stage is not written");
+    once.stage = nullptr;
+  }
+}
+
+// L2-sized rings for the timing: `count` copies of a weight payload, so a run of calls reads its
+// weights from DRAM as a chunk's layers do, not from a cache the previous call warmed.
+struct WeightRing {
+  std::vector<std::unique_ptr<Device>> copies;
+  WeightRing(const std::vector<uint8_t> &payload, int count) {
+    for (int i = 0; i < count; ++i) {
+      copies.push_back(std::make_unique<Device>(payload.size()));
+      upload(*copies.back(), payload);
+    }
+  }
+  const void *at(int i) const { return copies[static_cast<std::size_t>(i) % copies.size()]->p; }
+};
+
+int device_l2_bytes() {
+  int device = 0, l2 = 0;
+  cuda_ok(cudaGetDevice(&device), "cudaGetDevice");
+  cuda_ok(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device), "L2 size");
+  return l2;
+}
+
+// Median, minimum and maximum of `v`.
+struct Spread {
+  double median, low, high;
+};
+Spread spread_of(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return {v[v.size() / 2], v.front(), v.back()};
+}
+
+// IGNIS_DENSE_FP8_TIMING=1: GitHub #957's timed session. Per call (ms), each arm a CUDA graph of 20
+// calls over a ring of weights twice the L2, five interleaved repeats (median [min..max]):
+//   DENSE  each shape at 512 to 16,384 rows: the route before (quantize + the default tile), the route
+//          (fn_linear: quantize + the picked tile), the quantizer alone, and the GEMM on every tile alone;
+//   CHUNK  a chunk's five products in order (30 GDN layers' qkv, z, out and 10 attention layers' q, o,
+//          each its own weights), before and now, at 2,048 and 4,096 rows: the stage's time;
+//   STAGE  ignis_f6_to_fp8 on each six-bit shape the prompt stages (one launch), for the six-bit
+//          staging's share before and after GitHub #957's staged-once placement.
+void dense_timing(ninfer::DeviceArena &scratch) {
+  cudaEvent_t t0, t1;
+  cuda_ok(cudaEventCreate(&t0), "event");
+  cuda_ok(cudaEventCreate(&t1), "event");
+  const uint32_t sms = device_sms();
+  const int l2 = device_l2_bytes();
+  std::printf("dense products on FP8 activations, one call (ms), %u SMs, %d-byte L2\n", sms, l2);
+  constexpr int kReps = 5;
+  cudaStream_t stream = nullptr;
+  cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
+  for (const DenseShape &shape : kDenseShapes) {
+    std::vector<uint8_t> codes;
+    std::vector<double> wscale;
+    const auto payload = fp8_payload(shape.rows, shape.cols, 0x957AU, codes, wscale);
+    const int ring_count = std::max(2, static_cast<int>((2 * static_cast<std::size_t>(l2)) / payload.size()) + 1);
+    const WeightRing ring(payload, ring_count);
+    for (int32_t tokens : {512, 1024, 2048, 4096, 8192, 16384}) {
+      const auto t = static_cast<uint32_t>(tokens);
+      const auto x = activations(tokens, shape.cols, 0x957BU);
+      Device dx(x.size() * 2), xc(static_cast<std::size_t>(tokens) * shape.cols), xs(static_cast<std::size_t>(tokens) * 4),
+          dy(static_cast<std::size_t>(tokens) * shape.rows * 2);
+      upload(dx, x);
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+      auto *scales = static_cast<float *>(xs.p);
+      int call = 0;
+      const auto rows = static_cast<uint32_t>(shape.rows), cols = static_cast<uint32_t>(shape.cols);
+      // Arms: 0 before, 1 route, 2 quantizer, 3.. the tiles.
+      constexpr int kArms = 3 + IGNIS_IMAGE_TILE_COUNT;
+      std::vector<double> ms[kArms];
+      for (int r = 0; r < kReps; ++r) {
+        ms[0].push_back(graph_ms(stream, t0, t1, [&] {
+          return dense_oracle(ring.at(call++), shape.rows, shape.cols, dx.p, tokens, xc.p, scales, dy.p, false, stream);
+        }));
+        ms[1].push_back(graph_ms(stream, t0, t1, [&] {
+          const fn::Linear w{ring.at(call++), shape.rows, shape.cols, fn::WeightFormat::Fp8RowScale};
+          return fn::fn_linear(w, dx.p, tokens, dy.p, false, scratch, stream, 0, true);
+        }));
+        ms[2].push_back(graph_ms(stream, t0, t1, [&] { return ignis_image_quantize_tokens(dx.p, t, cols, xc.p, scales, stream); }));
+        for (uint32_t tile = 0; tile < IGNIS_IMAGE_TILE_COUNT; ++tile) {
+          ms[3 + tile].push_back(graph_ms(stream, t0, t1, [&] {
+            return ignis_image_gemm_w8a8_sized(ring.at(call++), rows, cols, xc.p, scales, t, dy.p, 0, tile, 0, stream);
+          }));
+        }
+      }
+      std::printf("  DENSE %-16s %6d  picked %-11s", shape.name, tokens, tile_name(ignis_image_gemm_pick_tile(sms, t, rows)));
+      const char *arm_names[3] = {"before", "route", "quantize"};
+      for (int a = 0; a < kArms; ++a) {
+        const Spread sp = spread_of(ms[a]);
+        std::printf("  [%s] %.4f [%.4f..%.4f]", a < 3 ? arm_names[a] : tile_name(static_cast<uint32_t>(a - 3)), sp.median,
+                    sp.low, sp.high);
+      }
+      std::printf("\n");
+    }
+  }
+  // CHUNK: the stage, each layer's weights its own.
+  {
+    std::vector<std::unique_ptr<Device>> weights;
+    std::vector<std::pair<const DenseShape *, const void *>> calls;  // in a chunk's order
+    std::vector<uint8_t> payloads[3];
+    for (int s = 0; s < 3; ++s) {
+      std::vector<uint8_t> codes;
+      std::vector<double> wscale;
+      payloads[s] = fp8_payload(kDenseShapes[s].rows, kDenseShapes[s].cols, 0x957CU + static_cast<uint32_t>(s), codes, wscale);
+    }
+    for (int layer = 0; layer < 40; ++layer) {
+      const bool attention = (layer + 1) % 4 == 0;
+      for (int s : attention ? std::vector<int>{0, 2} : std::vector<int>{0, 1, 2}) {
+        weights.push_back(std::make_unique<Device>(payloads[s].size()));
+        upload(*weights.back(), payloads[s]);
+        calls.emplace_back(&kDenseShapes[s], weights.back()->p);
+      }
+    }
+    for (int32_t tokens : {2048, 4096}) {
+      Device dx(static_cast<std::size_t>(tokens) * 4096 * 2), xc(static_cast<std::size_t>(tokens) * 4096),
+          xs(static_cast<std::size_t>(tokens) * 4), dy(static_cast<std::size_t>(tokens) * 8192 * 2);
+      const auto x = activations(tokens, 4096, 0x957DU);
+      upload(dx, x);
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+      std::vector<double> before, route;
+      const auto chunk_ms = [&](bool now) {
+        cudaGraph_t graph = nullptr;
+        cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+        int32_t rc = 0;
+        for (const auto &c : calls) {
+          if (now) {
+            const fn::Linear w{c.second, c.first->rows, c.first->cols, fn::WeightFormat::Fp8RowScale};
+            rc |= fn::fn_linear(w, dx.p, tokens, dy.p, false, scratch, stream, 0, true);
+          } else {
+            rc |= dense_oracle(c.second, c.first->rows, c.first->cols, dx.p, tokens, xc.p, static_cast<float *>(xs.p), dy.p,
+                               false, stream);
+          }
+        }
+        cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+        check(rc == 0, "timing: the chunk captures");
+        cudaGraphExec_t exec = nullptr;
+        cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        cuda_ok(cudaGraphLaunch(exec, stream), "warm-up");
+        cuda_ok(cudaStreamSynchronize(stream), "sync");
+        constexpr int kLaunches = 5;
+        cuda_ok(cudaEventRecord(t0, stream), "event");
+        for (int i = 0; i < kLaunches; ++i) cuda_ok(cudaGraphLaunch(exec, stream), "launch");
+        cuda_ok(cudaEventRecord(t1, stream), "event");
+        cuda_ok(cudaEventSynchronize(t1), "sync");
+        float elapsed = 0;
+        cuda_ok(cudaEventElapsedTime(&elapsed, t0, t1), "elapsed");
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        return elapsed / kLaunches;
+      };
+      for (int r = 0; r < kReps; ++r) {
+        before.push_back(chunk_ms(false));
+        route.push_back(chunk_ms(true));
+      }
+      const Spread b = spread_of(before), n = spread_of(route);
+      std::printf("  CHUNK %5d rows, the five products of 40 layers (%zu calls): before %.3f [%.3f..%.3f]  now %.3f "
+                  "[%.3f..%.3f] ms\n",
+                  tokens, calls.size(), b.median, b.low, b.high, n.median, n.low, n.high);
+    }
+  }
+  // STAGE: the six-bit staging, one launch of each shape.
+  {
+    const struct {
+      const char *name;
+      int32_t rows, cols;
+    } shapes[] = {{"qkv/q/n-gram key", 8192, 2048}, {"z", 4096, 2048},   {"out/o", 2048, 4096},
+                  {"a/b", 32, 2048},                 {"k/v", 512, 2048},  {"indexer qk", 640, 2048},
+                  {"shared gate/up", 512, 2048},     {"shared down", 2048, 512}, {"n-gram value", 2048, 2048}};
+    for (const auto &sh : shapes) {
+      std::vector<uint8_t> codes;
+      std::vector<double> wscale;
+      const auto payload = fp8_payload(sh.rows, sh.cols, 0x957EU, codes, wscale);
+      const int ring_count = std::max(2, static_cast<int>((2 * static_cast<std::size_t>(l2)) / payload.size()) + 1);
+      std::vector<std::unique_ptr<Device>> forms;
+      for (int i = 0; i < std::min(ring_count, 64); ++i) {
+        forms.push_back(std::make_unique<Device>(payload.size()));
+        upload(*forms.back(), payload);
+        uint64_t unheld = 0;
+        check(ignis_f6_rewrite(forms.back()->p, sh.rows, sh.cols, &unheld) == 0, "timing: the six-bit form");
+      }
+      Device out(payload.size());
+      int call = 0;
+      std::vector<double> ms;
+      for (int r = 0; r < kReps; ++r) {
+        ms.push_back(graph_ms(stream, t0, t1, [&] {
+          return ignis_f6_to_fp8(forms[static_cast<std::size_t>(call++) % forms.size()]->p, static_cast<uint32_t>(sh.rows),
+                                 static_cast<uint32_t>(sh.cols), out.p, stream);
+        }));
+      }
+      const Spread sp = spread_of(ms);
+      std::printf("  STAGE %-18s [%d,%d] %.4f [%.4f..%.4f] ms\n", sh.name, sh.rows, sh.cols, sp.median, sp.low, sp.high);
+    }
+  }
+  cudaStreamDestroy(stream);
+  cudaEventDestroy(t0);
+  cudaEventDestroy(t1);
+}
+
+// IGNIS_DENSE_FP8_PROFILE=1: at 2,048 and 4,096 rows, each shape's quantizer, its default-tile GEMM
+// and its GEMM on every tile once, ordinary launches, for a profiler.
+void dense_profile() {
+  for (int32_t tokens : {2048, 4096}) {
+    for (const DenseShape &shape : kDenseShapes) {
+      const auto t = static_cast<uint32_t>(tokens);
+      std::vector<uint8_t> codes;
+      std::vector<double> wscale;
+      const auto payload = fp8_payload(shape.rows, shape.cols, 0x957AU, codes, wscale);
+      const auto x = activations(tokens, shape.cols, 0x957BU);
+      Device dw(payload.size()), dx(x.size() * 2), xc(static_cast<std::size_t>(tokens) * shape.cols),
+          xs(static_cast<std::size_t>(tokens) * 4), dy(static_cast<std::size_t>(tokens) * shape.rows * 2);
+      upload(dw, payload);
+      upload(dx, x);
+      const auto rows = static_cast<uint32_t>(shape.rows), cols = static_cast<uint32_t>(shape.cols);
+      auto *scales = static_cast<float *>(xs.p);
+      int32_t rc = ignis_image_quantize_tokens(dx.p, t, cols, xc.p, scales, nullptr);
+      rc |= ignis_image_gemm_w8a8(dw.p, rows, cols, xc.p, scales, t, dy.p, 0, nullptr);
+      for (uint32_t tile = 0; tile < IGNIS_IMAGE_TILE_COUNT; ++tile) {
+        rc |= ignis_image_gemm_w8a8_sized(dw.p, rows, cols, xc.p, scales, t, dy.p, 0, tile, 0, nullptr);
+      }
+      check(rc == 0, "profile: every kernel runs");
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1122,8 +1475,23 @@ int main() {
     return 1;
   }
   // The measurement modes run alone: the suite is not run again beside them.
+  // GitHub #957: the five dense products' (an arena for a call of 16,384 rows of 4,096 inputs).
+  const char *dense_profile_mode = std::getenv("IGNIS_DENSE_FP8_PROFILE");
+  const char *dense_timing_mode = std::getenv("IGNIS_DENSE_FP8_TIMING");
+  const bool dense_measured = (dense_profile_mode != nullptr && dense_profile_mode[0] == '1') ||
+                              (dense_timing_mode != nullptr && dense_timing_mode[0] == '1');
+  if (dense_measured) {
+    ninfer::DeviceArena wide(fn::fp8_activation_bytes(16384, 4096) + 4096);
+    if (dense_profile_mode != nullptr && dense_profile_mode[0] == '1') dense_profile();
+    if (dense_timing_mode != nullptr && dense_timing_mode[0] == '1') dense_timing(wide);
+  }
+  // With a dense mode, a shared expert's runs in the same invocation (one timed session).
   const char *profile = std::getenv("IGNIS_SHARED_FP8_PROFILE");
   const char *timing = std::getenv("IGNIS_SHARED_FP8_TIMING");
+  if (dense_measured && !((profile != nullptr && profile[0] == '1') || (timing != nullptr && timing[0] != '\0'))) {
+    std::printf("flash-next prompt FP8 test: measurement mode (%d check(s) failed)\n", g_failed);
+    return g_failed == 0 ? 0 : 1;
+  }
   if ((profile != nullptr && profile[0] == '1') || (timing != nullptr && (timing[0] == '1' || std::string(timing) == "pdl"))) {
     const auto fixture = make_shared_fixture();
     if (profile != nullptr && profile[0] == '1') shared_profile(*fixture);
@@ -1185,6 +1553,19 @@ int main() {
 
   capture_case(scratch);
   six_bit_case(scratch);
+  six_bit_once_case(scratch);
+
+  // GitHub #957: the five dense products on the tile the device picks, and on every tile, at the
+  // widths a prompt's calls take (the chunks of 2,048 and 4,096, the solo 8,192, and cuts between).
+  std::printf("The dense products on every tile (GitHub #957)\n");
+  {
+    ninfer::DeviceArena wide(fn::fp8_activation_bytes(8192, 4096) + 4096);
+    for (const DenseShape &shape : kDenseShapes) {
+      for (int32_t tokens : {9, 15, 16, 17, 100, 127, 128, 129, 255, 512, 700, 1272, 2047, 2048, 4096, 8192}) {
+        dense_bits_case(shape, tokens, wide);
+      }
+    }
+  }
 
   std::printf("The shared expert on FP8 activations (GitHub #941)\n");
   shared_selection_case();
