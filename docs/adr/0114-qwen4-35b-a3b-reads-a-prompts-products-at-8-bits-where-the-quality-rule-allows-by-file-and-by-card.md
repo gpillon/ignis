@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Qwen4-35B-A3B reads a prompt's products at 8 bits where the quality rule allows, by file and by card
@@ -28,5 +28,7 @@ product on by default. A product that misses waits behind its own field, grouped
 - **Dense FP8 on the trellis file instead of the 8-bit experts:** rejected. It passes only at the rule's edge, and
   the 8-bit experts serve every card where dense FP8 serves compute capability 12 alone.
 - **Per-token activation scales on the NVFP4 experts' prompt products:** no gain on the final code (#939).
-
-Proposed until the owner decides whether the NVFP4 file becomes the default on 16 GB cards (#944).
+- **The NVFP4 file as the default on 16 GB cards:** not for now (#944). Fewer of its larger experts stay on such a
+  card, so a long prompt's read copies more of them over PCIe, and it reads and writes slower than the trellis file,
+  which stays the default there (ADR 0108). The choice is interim, weighed again once the solo read adapts its width
+  (#946).
