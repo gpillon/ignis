@@ -11,6 +11,9 @@
 // tiled form at that tile (ignis_fp8_linear_tiled), the SwiGLU as served; `shares` (GitHub #956), the
 // tiled route's equal-share form at every call (ignis_fp8_linear_shares, the SwiGLU's
 // ignis_fp8_linear_swiglu_shares).
+// GitHub #956, round 3: `persistent`, the tiled route's persistent form at every BF16-out call and the
+// products of one x in one launch (ignis_fp8_linear_persistent), the other calls as served; under
+// `served` the program's route, IGNIS_FP8_LINEAR_PERSISTENT in the bench's environment deciding it.
 // GitHub #956: under `served` and `shares` the products of one x the program runs in one launch,
 // the GDN's qkv|z|a|b and the attention's q|k|v (ignis_fp8_linear_segments), print a line each
 // beside their kinds' own; the total counts them once, by the program's launches under `served`. `w8a8` measures instead what the 27B's FP8 exception matrices run in
@@ -217,17 +220,17 @@ int main(int argc, char **argv) {
   const int replays = argc > 3 ? std::atoi(argv[3]) : 10;
   const std::string route = argc > 4 ? argv[4] : "served";
   const bool w8a8 = route == "w8a8", portable = route == "portable", shares = route == "shares", whole = route == "int8-whole",
-             forced = route == "int8-split", int8 = route == "int8" || whole || forced;
+             forced = route == "int8-split", int8 = route == "int8" || whole || forced, persistent = route == "persistent";
   const int tile = route.size() == 5 && route.rfind("tile", 0) == 0 ? route[4] - '0' : -1;
   const Model *m = nullptr;
   for (const Model &c : kModels) {
     if (want == c.name) m = &c;
   }
   if (m == nullptr || tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 ||
-      (route != "served" && !w8a8 && !portable && !shares && !int8 && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
+      (route != "served" && !w8a8 && !portable && !shares && !int8 && !persistent && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
     std::fprintf(stderr,
                  "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] "
-                 "[served|portable|tile0|tile1|tile2|shares|w8a8|int8|int8-whole|int8-split]\n",
+                 "[served|portable|tile0|tile1|tile2|shares|persistent|w8a8|int8|int8-whole|int8-split]\n",
                  argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
   }
@@ -298,6 +301,11 @@ int main(int argc, char **argv) {
       check(ignis_fp8_linear_shares(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, stream), name);
       return;
     }
+    if (persistent && y_f32 == 0) {
+      const ignis_fp8_segment seg{w.layer[l].p, static_cast<uint32_t>(w.rows), y.p};
+      check(ignis_fp8_linear_persistent(&seg, 1, w.cols, x.p, n, stream), name);
+      return;
+    }
     if (!w8a8) {
       check(ignis_fp8_linear(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, stream), name);
       return;
@@ -317,7 +325,7 @@ int main(int argc, char **argv) {
   };
   // GitHub #956: the products of one x in one launch (ignis_fp8_linear_segments) under `served` and
   // `shares`, the total counting the one launch under `served` and the kinds under `shares`.
-  const bool one_launch = route == "served" || shares;
+  const bool one_launch = route == "served" || shares || persistent;
   auto segments = [&](const char *name, std::initializer_list<const Weights *> ws) {
     if (!one_launch) return;
     int rows = 0;
@@ -330,7 +338,9 @@ int main(int argc, char **argv) {
                s[n++] = {w->layer[l].p, static_cast<uint32_t>(w->rows), static_cast<char *>(y.p) + at};
                at += static_cast<size_t>(tokens) * w->rows * 2;
              }
-             check(ignis_fp8_linear_segments(s, n, H, x.p, tokens, stream), name);
+             check(persistent ? ignis_fp8_linear_persistent(s, n, H, x.p, tokens, stream)
+                              : ignis_fp8_linear_segments(s, n, H, x.p, tokens, stream),
+                   name);
            }), route == "served");
   };
   const bool kinds = route != "served";

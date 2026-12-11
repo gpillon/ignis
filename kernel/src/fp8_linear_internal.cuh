@@ -126,6 +126,32 @@ inline constexpr int kFp8Swiglu = 3;
 void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 *x, int tokens, int cols,
                        const Fp8Shares &s, cudaStream_t stream);
 
+// ---- the persistent form (GitHub #956, round 3, fp8_linear_persistent.cuh) ----------------------
+//
+// The route's chain for every output of a BF16-out call (one weight, or the products of one x side by
+// side) on one CTA an SM, each a share of the call's atoms (16 tokens x 8 outputs) equal in modelled time,
+// 8 warps multiplying while a loader fills a ring of TMA stages: launch_plan.h's
+// fp8_linear_persistent_plan, which the kernel walks through the same functions as the plan's CPU test.
+// The switch IGNIS_FP8_LINEAR_PERSISTENT (process_environment.h), read at each call: unset or `1`, a
+// call takes the form where launch_plan.h's fp8_linear_persistent_takes says so; `0`, never (round 2's
+// route, the comparison a measurement of the form needs); `atoms`, where it says so, on shares equal in
+// atoms (the measurement of the time-equal shares). Throws std::invalid_argument, naming the variable,
+// on any other value.
+enum class Fp8PersistentSwitch : int { kOff = 0, kOn = 1, kAtoms = 2 };
+Fp8PersistentSwitch fp8_persistent_switch();
+using Fp8LinearPersistentPlan = ignis::launch_plan::Fp8LinearPersistentPlan;
+// The form's plan for `count` segments of `rows[i]` outputs x `tokens` on `device` (no CTA where the
+// device's prepare did not set the form up), its shares equal in modelled time or (`time_equal` false)
+// in atoms.
+Fp8LinearPersistentPlan fp8_persistent_plan(int device, uint32_t tokens, uint32_t count, const uint32_t *rows,
+                                            bool time_equal);
+// Enqueues the form on `plan` (counted in fp8_tiled_launches), as a dependent of the launch before it on
+// the stream, `s` its segments (codes, row scales, BF16 outputs). nullptr, or why it did not launch (a
+// tensor map the driver refused, the launch's error). The caller checked the shapes, the alignment and the
+// device.
+const char *fp8_persistent_launch(const Fp8LinearPersistentPlan &plan, const __nv_bfloat16 *x, int tokens, int cols,
+                                  const Fp8Shares &s, cudaStream_t stream);
+
 }  // namespace ignis_moe
 
 #endif  // IGNIS_FP8_LINEAR_INTERNAL_CUH

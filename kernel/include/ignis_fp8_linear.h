@@ -146,6 +146,23 @@ int32_t ignis_fp8_linear_swiglu_portable(const void *gate, const void *up, uint3
 int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
                                   const void *x, uint32_t tokens, void *stream);
 
+/* GitHub #956, round 3: the tensor-core route's persistent form (the sm_120a set's image alone): each
+ * output's instructions in the portable form's order, so the same bits, on one CTA an SM, each an equal
+ * share in modelled time of the call's atoms (16 tokens by 8 outputs), its 8 multiplying warps fed by a
+ * ring of TMA stages and widening each code in registers, launched as a programmatic dependent of the
+ * launch before it on the stream. ignis_fp8_linear (BF16 out) and ignis_fp8_linear_segments take it where
+ * its plan's modelled time is no more than the equal-share form's or the tiles' (launch_plan.h's
+ * fp8_linear_persistent_takes); its launches count in ignis_fp8_linear_tiled_launches. The switch
+ * IGNIS_FP8_LINEAR_PERSISTENT, read at each call: unset or `1`, as above; `0`, no call takes it (the
+ * comparison a measurement of the form needs); `atoms`, the calls it takes run on shares equal in atoms
+ * instead; any other value fails the call, naming the variable.
+ *
+ * ignis_fp8_linear_persistent runs ignis_fp8_linear_segments' call (one segment: ignis_fp8_linear's, BF16
+ * out) on the form whatever its rule says (refused where the device has no image of it): the tests' and
+ * the bench's arm. Nothing in the program calls it. */
+int32_t ignis_fp8_linear_persistent(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
+                                    const void *x, uint32_t tokens, void *stream);
+
 /* GitHub #341: the bytes of a row-scale-v1 payload [rows][cols] -- the codes, zero padding to a
  * multiple of 256, the BF16 scales. */
 uint64_t ignis_fp8_payload_bytes(uint32_t rows, uint32_t cols);
