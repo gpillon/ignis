@@ -285,10 +285,10 @@ inline Fp8PersistentPlan fp8_persistent_plan(const DeviceRecord &d, int32_t ctas
 // GitHub #957, round 2: the persistent form walks balanced where a CTA's share of the call's slabs is at
 // least kFp8PersistentBalancedShare (two default tiles' 8 slabs), in stride below it. The timed session of
 // 2026-12-11 (r2/s2: the five at 512 to 16,384 rows on the RTX 5090's 170 SMs, and on 36 CTAs): balanced
-// ran 7-12% faster at shares of 24-193 slabs (GDN qkv at 2,048 rows, z at 4,096, out at 8,192, ...), 2-14%
-// slower at 6-12 (out at 2,048 and 4,096, z at 2,048: a share cut at a column's edge into up to two partial
-// tiles, each a full tile's A, costs more than its fill gains), and 4-10% faster at every shape on 36 CTAs
-// (shares of 28 slabs and up).
+// ran 3-12% faster at shares of 24-96 slabs (GDN qkv at 2,048 rows, z at 4,096, out at 8,192, ...) and level
+// at 193, 1-15% slower at 6-12 (out at 2,048 and 4,096, z at 2,048: a share cut at a column's edge into up to
+// two partial tiles, each a full tile's A, costs more than its fill gains), and on 36 CTAs (shares of 28
+// slabs and up) up to 10% faster at every shape or level with stride (within 0.6%).
 inline constexpr uint64_t kFp8PersistentBalancedShare = 16;
 
 // The tile IGNIS_IMAGE_TILE_PICK gives a call of `tokens` x `rows` outputs over `cols` inputs on the
@@ -297,8 +297,8 @@ inline constexpr uint64_t kFp8PersistentBalancedShare = 16;
 // of its stage's inputs. GitHub #957, round 2: where the long rule's own rule takes the call, the
 // persistent form instead, balanced or in stride as its share says, on a card whose ring holds two stages
 // and where the kernel runs (`persistent_ctas_per_sm`, its occupancy, above 0). The timed session of
-// 2026-12-11 (r2/s2): the persistent form ran each of the five 4-10% faster than the long rule's tile at 2,048
-// and 4,096 rows on the RTX 5090.
+// 2026-12-11 (r2/s2): the persistent form, on the walk this rule picks, ran each of the five 5-12% faster than
+// the long rule's tile at 2,048 and 4,096 rows on the RTX 5090.
 inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t rows, uint32_t cols,
                               bool plain = false, int32_t persistent_ctas_per_sm = 0) {
   const auto sms = static_cast<uint32_t>(d.sms);
