@@ -990,8 +990,14 @@ __global__ void __launch_bounds__(UpTileOf<kRows>::THREADS, UpTileOf<kRows>::CTA
     constexpr int kWarpM = 16 * kMi;
     const int wm = warp / kWn;
     const int wn = warp % kWn;
-    const int a_row = wm * kWarpM + (lane & 15);
-    const int b_row = wn * T::WARP_N + (lane & 7) + ((lane >> 4) << 3);
+    // The review of spec #954: on the INT8 kernel the lane's shared-memory rows are made opaque to the
+    // compiler at each tile, so the MMAs' ldmatrix addresses (both tile shapes' sets) are computed at each
+    // tile, not held across the run: held, they spilled its 128 registers 60 bytes a thread on sm_86 (88-92
+    // on the act-codes forms), now none. Addresses only: the same bits. The FP8 kernel's code is as it was.
+    int lane_rows = lane;
+    if constexpr (kInt8) asm volatile("" : "+r"(lane_rows));
+    const int a_row = wm * kWarpM + (lane_rows & 15);
+    const int b_row = wn * T::WARP_N + (lane_rows & 7) + ((lane_rows >> 4) << 3);
     // The tile's local weight row l is stream (l % 32) / 8's row of hidden column h0 + (l / 32) * 8 + l % 8,
     // so warp wn's fragment ni holds stream ni of the columns h, h + 1. Its epilogue's operands -- the
     // weight scales, the normed values (or the residual they are rebuilt from, read through the L2 alone
