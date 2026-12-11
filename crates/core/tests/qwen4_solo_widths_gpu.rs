@@ -420,7 +420,7 @@ fn jobs_sharing_a_wide_call_give_each_its_own_read_s_bits() {
         let what = format!("Qwen4-35B-A3B at {WIDEST}, {activations:?} activations, {mixes:?} mixes, HqE8_2b KV");
         let options = qwen4_test_options(EngineOptions {
             prefill_chunk_tokens: WIDEST as u32,
-            max_context_tokens: 13 * 1024,
+            max_context_tokens: WIDEST as u32,
             kv_format: KvFormat::HqE8_2b,
             decode_lanes: 4,
             capture_graphs: false,
