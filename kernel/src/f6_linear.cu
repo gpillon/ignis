@@ -150,16 +150,7 @@ __global__ void to_fp8_kernel(const uint8_t *__restrict__ form, int rows, int co
     v.nib = *reinterpret_cast<const uint2 *>(rec + 8 * j);
     v.crumb = *reinterpret_cast<const uint32_t *>(rec + cols / 2 + 4 * j);
     v.shift = rec[cols / 4 * 3 + j / 2];
-    float2 w[8];
-    f6::decode(v, j, w);
-    uint32_t out[4];
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      const uint32_t lo = __nv_cvt_float2_to_fp8x2(w[2 * p], __NV_SATFINITE, __NV_E4M3);
-      const uint32_t hi = __nv_cvt_float2_to_fp8x2(w[2 * p + 1], __NV_SATFINITE, __NV_E4M3);
-      out[p] = (lo & 0xFFFFu) | (hi << 16);
-    }
-    *reinterpret_cast<uint4 *>(codes + r * cols + 16 * j) = make_uint4(out[0], out[1], out[2], out[3]);
+    *reinterpret_cast<uint4 *>(codes + r * cols + 16 * j) = f6::to_e4m3(v, j);
   }
 }
 

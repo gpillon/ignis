@@ -1291,8 +1291,12 @@ mod tests {
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
                     // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
-                    // GitHub #957, round 2: its persistent form, the five dense products' route.
-                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
+                    // GitHub #957, round 2: its persistent form, the five dense products' route; round 3: on TMA
+                    // boxes (the default), on the loaders' copies (IGNIS_FP8_W8A8_TMA=0) and its six-bit form, the
+                    // loaders decoding the codes (behind IGNIS_FP8_W8A8_F6_LOADER=1).
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)0, (bool)1>(ignis_image::<unnamed>::GemmPersistentArgs, ignis_image::<unnamed>::PersistentMaps)",
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)0, (bool)0>(ignis_image::<unnamed>::GemmPersistentArgs, ignis_image::<unnamed>::PersistentMaps)",
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)1, (bool)0>(ignis_image::<unnamed>::GemmPersistentArgs, ignis_image::<unnamed>::PersistentMaps)",
                     // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
                     "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
                 ],

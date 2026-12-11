@@ -1419,8 +1419,12 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     bool shared_on = true;
     try {
       shared_on = ignis::named_switch("IGNIS_PREFILL_SHARED_FP8", true, {{"0", false}, {"1", true}});
-      // GitHub #957, round 2: IGNIS_FP8_W8A8_PERSISTENT, read again at each call, refuses the load here.
-      if (fn->prompt_fp8) (void)fp8_persistent_switch();
+      // GitHub #957, round 2: IGNIS_FP8_W8A8_PERSISTENT, read again at each call, refuses the load here;
+      // round 3: IGNIS_FP8_W8A8_F6_LOADER too.
+      if (fn->prompt_fp8) {
+        (void)fp8_persistent_switch();
+        (void)fp8_f6_loader_switch();
+      }
     } catch (const std::invalid_argument &e) {
       *error = e.what();
       return nullptr;
