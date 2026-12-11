@@ -60,6 +60,18 @@ tells the two apart. A difference from the reference it causes is a declared
 departure, not a regression (ADR 0037).
 _Avoid_: fork, divergence.
 
+**Device record**:
+What a kernel's launch may read of a card: its SM count, L2 size, shared
+memory per SM and compute capability, read once per device by the **kernel
+leaf** (`kernel/src/launch_plan.h`, #955). A kernel takes them from the record
+and asks the device for none of them itself.
+
+**Launch plan**:
+A kernel's launch geometry (its grid, tile, wave, group size or CTA shape) as a
+pure function of the **device record** and the call's shape, never a constant
+tuned on one card. A CPU test holds each plan on the RTX 5090 and on a 36-SM
+card (#955; `docs/agents/testing.md`, "A launch plan and its CPU test").
+
 **Lane**:
 A concurrent decode slot. Requests hold a lane while decoding.
 

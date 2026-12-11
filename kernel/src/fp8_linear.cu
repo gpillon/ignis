@@ -34,6 +34,7 @@
 #include "ignis_fp8_linear.h"
 #include "fp8_gemv_rows.cuh"
 #include "fp8_linear_internal.cuh"
+#include "launch_plan.h"
 #include "moe_common.cuh"
 #include "pdl_launch.cuh"
 
@@ -350,10 +351,9 @@ int sized_chunks(uint32_t cols, int mode) {
 }
 
 // GitHub #874: whether the sized form launches as a programmatic dependent of the launch before it
-// (ignis_fp8_linear_set_dependent: the tests' and the bench's other form), and each prepared
-// device's SM count (fp8_device_sms), which the form's grid is held to.
+// (ignis_fp8_linear_set_dependent: the tests' and the bench's other form). The form's grid is held to
+// the device's SM count (fp8_device_sms).
 std::atomic<bool> g_sized_dependent{true};
-std::atomic<int> g_sms[kMaxDevices];
 
 template <int MODE, int TOK>
 cudaError_t launch_sized_tok(int chunks, dim3 grid, dim3 block, bool dependent, cudaStream_t st,
@@ -426,6 +426,8 @@ Segments one_segment(Fp8Weight w, uint32_t rows, void *y) {
 
 constexpr int kBM = 128;     // tokens per CTA
 constexpr int kBN = 128;     // output columns per CTA (MODE 1: 64 gate + 64 up)
+static_assert(kBM == ignis::launch_plan::kFp8LinearPortableTokens && kBN == ignis::launch_plan::kFp8LinearPortableOutputs,
+              "the portable form's CTA, as its launch plan reads it (launch_plan.h)");
 constexpr int kBK = 32;      // inputs per stage
 constexpr int kStages = 3;
 constexpr int kAPad = kBK + 8;   // BF16 per A row in shared memory
@@ -694,8 +696,11 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
     fp8_tiled_launch(fp8_tiled_pick(device, rows, tokens), mode, xb, static_cast<int>(tokens), static_cast<int>(rows),
                      static_cast<int>(cols), w0.codes, w0.scales, y, s);
   } else {
-    const int cols_per_cta = MODE == 0 ? kBN : kBN / 2;
-    const dim3 grid((rows + cols_per_cta - 1) / cols_per_cta, (tokens + kBM - 1) / kBM);
+    // GitHub #955: the portable form's grid, its launch plan's (launch_plan.h).
+    ignis::launch_plan::DeviceRecord card;
+    if (const char *why = ignis::launch_plan::current_device_record(&card)) return fail(std::string(op) + ": " + why);
+    const ignis::launch_plan::Grid g = ignis::launch_plan::fp8_linear_portable_grid(card, MODE != 0, rows, tokens);
+    const dim3 grid(g.x, g.y);
     fp8_mma_kernel<MODE><<<grid, 256, kMmaSmem, s>>>(xb, static_cast<int>(tokens), static_cast<int>(rows), static_cast<int>(cols),
                                                      w0, w1, y, static_cast<int>(y_f32));
   }
@@ -744,7 +749,8 @@ int32_t grouped_segments(const char *op, const ignis_fp8_segment *segments, uint
 }  // namespace
 
 int fp8_device_sms(int device) {
-  return device >= 0 && device < kMaxDevices ? g_sms[device].load(std::memory_order_relaxed) : 0;
+  ignis::launch_plan::DeviceRecord card;
+  return ignis::launch_plan::device_record(device, &card) == nullptr ? card.sms : 0;
 }
 
 }  // namespace ignis_moe
@@ -762,11 +768,12 @@ extern "C" int32_t ignis_fp8_linear_prepare(void) {
   }
   if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_fp8_linear_prepare: device id out of range");
-  // GitHub #874: the SM count the sized GEMV's grid and the tiled route's tile are held to.
-  int sms = 0;
-  err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-  if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
-  g_sms[device].store(sms, std::memory_order_relaxed);
+  // GitHub #874: the SM count the sized GEMV's grid and the tiled route's tile are held to, the device
+  // record's (GitHub #955), read here first so that no launch reads the card.
+  ignis::launch_plan::DeviceRecord card;
+  if (const char *why = ignis::launch_plan::device_record(device, &card)) {
+    return fail(std::string("ignis_fp8_linear_prepare: ") + why);
+  }
   // GitHub #822: the tiled route, where the device holds its image.
   bool tiled = false;
   if (fp8_tiled_prepare(device, tiled) != 0) return -1;

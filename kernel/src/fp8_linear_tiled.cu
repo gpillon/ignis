@@ -28,6 +28,7 @@
 // Deterministic: no atomics, a fixed order per output.
 
 #include "fp8_linear_internal.cuh"
+#include "launch_plan.h"
 #include "moe_common.cuh"
 #include "process_environment.h"
 
@@ -173,10 +174,18 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
 std::atomic<int> g_state[kMaxDevices];
 std::atomic<uint64_t> g_launches{0};
 
-// fp8_tiled_pick's rule: a tile no taller than kTallest times the call's tokens, whose grid gives at
-// least kFillTenths / 10 CTA an SM.
-constexpr uint32_t kTallest = 2;
-constexpr uint64_t kFillTenths = 6;
+// The tiles as fp8_tiled_pick's rule reads them (launch_plan.h's fp8_linear_tile, GitHub #955).
+namespace plan = ignis::launch_plan;
+static_assert(kTileCount == plan::kFp8LinearTiles && kTile128x128 == plan::kFp8LinearTile128x128 &&
+                  kTile64x64 == plan::kFp8LinearTile64x64 && kTile32x64 == plan::kFp8LinearTile32x64,
+              "the tiles' order");
+static_assert(Tile128::BM == plan::kFp8LinearTileTokens[kTile128x128] &&
+                  Tile128::BN == plan::kFp8LinearTileOutputs[kTile128x128] &&
+                  Tile64::BM == plan::kFp8LinearTileTokens[kTile64x64] &&
+                  Tile64::BN == plan::kFp8LinearTileOutputs[kTile64x64] &&
+                  Tile32::BM == plan::kFp8LinearTileTokens[kTile32x64] &&
+                  Tile32::BN == plan::kFp8LinearTileOutputs[kTile32x64],
+              "the tiles' tokens and outputs");
 
 template <class T> cudaError_t set_attributes() {
   cudaError_t err = cudaSuccess;
@@ -247,14 +256,9 @@ int32_t fp8_tiled_prepare(int device, bool &here) {
 bool fp8_tiled_here(int device) { return device >= 0 && device < kMaxDevices && g_state[device].load() == 1; }
 
 Fp8Tile fp8_tiled_pick(int device, uint32_t rows, uint32_t tokens) {
-  const uint32_t bm[kTileCount] = {Tile128::BM, Tile64::BM, Tile32::BM};
-  const uint32_t bn[kTileCount] = {Tile128::BN, Tile64::BN, Tile32::BN};
-  const uint64_t sms = static_cast<uint64_t>(fp8_device_sms(device));
-  for (int t = 0; t < kTileCount - 1; ++t) {
-    const uint64_t tiles = static_cast<uint64_t>((rows + bn[t] - 1) / bn[t]) * ((tokens + bm[t] - 1) / bm[t]);
-    if (bm[t] <= kTallest * tokens && tiles * 10 >= sms * kFillTenths) return static_cast<Fp8Tile>(t);
-  }
-  return kTile32x64;
+  plan::DeviceRecord card;
+  (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare, before any launch
+  return static_cast<Fp8Tile>(plan::fp8_linear_tile(card, rows, tokens));
 }
 
 void fp8_tiled_launch(Fp8Tile tile, Fp8YMode mode, const __nv_bfloat16 *x, int tokens, int rows, int cols,
