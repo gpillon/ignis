@@ -1,0 +1,262 @@
+//! GitHub #952 (decision F of #954): a Qwen4-35B-A3B prompt read alone at a
+//! solo width ends on the bits of the served cut, the prompt read in
+//! 2,048-token chunks, as a lane-decoding read cuts it -- the last logits and
+//! the sequence's state, bit for bit -- so a width the server picks never
+//! changes an answer. The solo widths' sibling of `qwen4_prompt_cuts_gpu.rs`,
+//! whose cuts are at most the served chunk wide.
+//!
+//! A load at the widest, 16,384 tokens, its prefill chunk (the leaf cuts a
+//! span at the load's chunk, so a narrower load would read a wide span as
+//! served chunks), reads an 18,752-token prompt in the served cut and in
+//! spans of each solo width of 4,096, 8,192, 12,288 and 16,384 tokens and the
+//! rest, the solo read's cut: from the prompt's first token, as a fixed solo
+//! width reads it, and after a first span at 2,048, which keeps every row on
+//! the served cut's side of the attention's dense threshold. Each span's last
+//! logits are kept by the position it ends at, each a span end of the served
+//! cut too, so a cut that moves says where. A width
+//! [`QWEN4_PROVEN_SOLO_WIDTHS`] names is held to the served cut on every load
+//! after a chunk, and one [`QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B`] names
+//! from the first token on the hq-e8-2b loads, where a prompt row attends on
+//! one kernel whether its call is dense or selects (BF16 KV's first span
+//! moves the bits at every width, its dense and selecting calls attending on
+//! two kernels: printed only). Every other cut is printed, with the first
+//! span end its logits move at, never asserted: a width that misses is not a
+//! rung of the adaptive solo width (#946), not a red test. The control's
+//! widest cut is read once more with its chunks graphed, as the server reads
+//! it: one chunk graphed, the 16,384-token span as one chunk of the load's
+//! width, the eager cut's bits. Under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` it
+//! runs on the NVFP4 file.
+//!
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's),
+//! or under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the one `IGNIS_QWEN4_NVFP4_DIR`
+//! names. The real artifact is on the owner's machine only, so CI cannot have
+//! it, and the FP8 route runs on a card of compute capability 12.0. Explicit
+//! GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact
+//! or GPU is a skip, under it a failure.
+
+#![cfg(feature = "cuda")]
+
+use ignis_core::flash_next::{
+    qwen4_test_artifact, qwen4_test_options, DeferredRows, EngineOptions, FlashNextEngine,
+    QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B, QWEN4_PROVEN_SOLO_WIDTHS,
+};
+use ignis_core::gpu_profile;
+use ignis_core::kv_format::KvFormat;
+use ignis_core::prefill_attention::{PrefillDenseActivations, PrefillHcActivations};
+
+/// The served chunk (the 16 GB class's Qwen4-35B-A3B `prefill_chunk`, and the `rtx5090` profile's).
+const CHUNK: usize = 2048;
+/// The solo widths held to the served cut: the ladder's above the chunk, and 12,288.
+const SOLO_WIDTHS: [usize; 4] = [4096, 8192, 12_288, 16_384];
+/// The widest, the load's prefill chunk: a span up to it runs as one chunk.
+const WIDEST: usize = 16_384;
+/// A chunk, the widest span and a last one of 320 tokens: past each width after a first span at the chunk.
+const SOLO_PROMPT: usize = CHUNK + WIDEST + 320;
+
+fn prompt(len: usize) -> Vec<u32> {
+    (0..len as u32).map(|i| 1000 + (i * 7919 + 3 * 104_729) % 60_000).collect()
+}
+
+/// GitHub #952: the solo read's cut of the solo widths' prompt at `width`: `first` tokens at the served chunk
+/// (none, or one chunk), then spans of `width` and the rest, as the scheduler cuts a prompt read alone.
+fn solo_cut(width: usize, first: usize) -> Vec<usize> {
+    let mut cut: Vec<usize> = (first > 0).then_some(first).into_iter().collect();
+    let mut left = SOLO_PROMPT - first;
+    while left > 0 {
+        let span = width.min(left);
+        cut.push(span);
+        left -= span;
+    }
+    cut
+}
+
+/// What a cut ended on: each span's last logits, by the position the span ends at, and the sequence's state.
+#[derive(PartialEq)]
+struct Ended {
+    spans: Vec<(usize, Vec<f32>)>,
+    state: Vec<u8>,
+}
+
+/// `tokens` prefilled in spans of `widths`, the last logits of each kept.
+fn read_in_spans(engine: &FlashNextEngine, tokens: &[u32], widths: &[usize], what: &str) -> Ended {
+    assert_eq!(widths.iter().sum::<usize>(), tokens.len(), "{what}: the cut covers the prompt");
+    let (mut seq, mut context) = engine.sequence().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut spans = Vec::new();
+    let mut first = 0;
+    for &width in widths {
+        let logits = engine
+            .span_at(&mut seq, &mut context, &tokens[first..first + width], DeferredRows::default())
+            .unwrap_or_else(|e| panic!("{what}: the span at {first}: {e}"));
+        first += width;
+        spans.push((first, logits));
+    }
+    let state = seq.snapshot().unwrap_or_else(|e| panic!("{what}: snapshot: {e:?}"));
+    Ended { spans, state }
+}
+
+/// Where a cut moved off the served cut: the first span end the two share whose last logits differ, with how many
+/// differ and the first that does (its column, the served cut's bits and the cut's); and the state bytes that
+/// differ.
+#[derive(Debug)]
+struct Moved {
+    logits: Option<(usize, usize, usize, u32, u32)>,
+    state_bytes: usize,
+}
+
+impl Moved {
+    fn of(cut: &Ended, served: &Ended) -> Self {
+        let logits = cut.spans.iter().find_map(|(end, logits)| {
+            let (_, at_served) = served.spans.iter().find(|(e, _)| e == end)?;
+            let differing: Vec<usize> =
+                logits.iter().zip(at_served).enumerate().filter(|(_, (a, b))| a.to_bits() != b.to_bits()).map(|(i, _)| i).collect();
+            let &column = differing.first()?;
+            Some((*end, differing.len(), column, at_served[column].to_bits(), logits[column].to_bits()))
+        });
+        let state_bytes =
+            cut.state.iter().zip(&served.state).filter(|(a, b)| a != b).count() + cut.state.len().abs_diff(served.state.len());
+        Self { logits, state_bytes }
+    }
+
+    fn held(&self) -> bool {
+        self.logits.is_none() && self.state_bytes == 0
+    }
+}
+
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.logits {
+            None if self.state_bytes == 0 => write!(f, "held"),
+            None => write!(f, "moved: the logits at every span end held, {} state bytes differ", self.state_bytes),
+            Some((end, count, column, served, cut)) => write!(
+                f,
+                "moved at the span ending at {end}: {count} last logits differ, the first column {column} ({} served, {} here; \
+                 bits {served:#010x}, {cut:#010x}); {} state bytes differ at the end",
+                f32::from_bits(served),
+                f32::from_bits(cut),
+                self.state_bytes
+            ),
+        }
+    }
+}
+
+/// One width on one load: where the cut from the prompt's first token and the cut after a first chunk moved.
+struct WidthRead {
+    width: usize,
+    first: Moved,
+    after: Moved,
+}
+
+/// One load at [`WIDEST`] of the solo widths' test, its dense products on `activations` and its hyper-connection
+/// mixes on `mixes`: each width's two cuts against the served cut, and on the control the widest cut's graphed read
+/// held to its eager one, a miss of which `failures` takes; `None` on a skip.
+fn solo_widths_read(
+    activations: PrefillDenseActivations,
+    mixes: PrefillHcActivations,
+    kv_format: KvFormat,
+    tokens: &[u32],
+    failures: &mut Vec<String>,
+) -> Option<Vec<WidthRead>> {
+    let what = format!("Qwen4-35B-A3B at {WIDEST}, {activations:?} activations, {mixes:?} mixes, {kv_format:?} KV");
+    let options = qwen4_test_options(EngineOptions {
+        prefill_chunk_tokens: WIDEST as u32,
+        max_context_tokens: 20 * 1024,
+        kv_format,
+        decode_lanes: 1,
+        capture_graphs: false,
+        prefill_dense_activations: activations,
+        prefill_hc_activations: mixes,
+        ..EngineOptions::default()
+    });
+    let engine = match FlashNextEngine::load_artifact(&qwen4_test_artifact(), options) {
+        Ok(engine) => engine,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
+            return None;
+        }
+    };
+    engine.prefill_graphs(Some(false)).expect("the switch");
+    let served = read_in_spans(&engine, tokens, &solo_cut(CHUNK, 0), &format!("{what}, the served cut"));
+    let again = read_in_spans(&engine, tokens, &solo_cut(CHUNK, 0), &format!("{what}, the served cut again"));
+    assert!(again == served, "{what}: the served cut twice gives other bits");
+    let mut out = Vec::new();
+    for width in SOLO_WIDTHS {
+        let first = read_in_spans(&engine, tokens, &solo_cut(width, 0), &format!("{what}, {width} from the first token"));
+        let after = read_in_spans(&engine, tokens, &solo_cut(width, CHUNK), &format!("{what}, {width} after a chunk"));
+        let read = WidthRead { width, first: Moved::of(&first, &served), after: Moved::of(&after, &served) };
+        println!("{what}, {width} from the first token against the served cut: {}", read.first);
+        println!("{what}, {width} after a chunk against the served cut: {}", read.after);
+        if width == WIDEST && activations == PrefillDenseActivations::Bf16 && kv_format == KvFormat::Bf16 {
+            // As the server reads it: the chunk of the load's width graphed, one chunk for the widest span.
+            engine.prefill_graphs(Some(true)).expect("the switch");
+            let graphed = read_in_spans(&engine, tokens, &solo_cut(width, 0), &format!("{what}, {width} graphed"));
+            let counters = engine.prefill_graphs(Some(false)).expect("the switch");
+            println!("{what}, {width} from the first token graphed: {counters:?}");
+            if counters.graphed != 1 || counters.failed != 0 {
+                failures.push(format!("{what}: the widest cut graphed one chunk of {WIDEST}: {counters:?}"));
+            }
+            if graphed != first {
+                failures.push(format!("{what}: the widest cut graphed gives other bits than eager: {}", Moved::of(&graphed, &first)));
+            }
+        }
+        out.push(read);
+    }
+    Some(out)
+}
+
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
+fn each_proven_solo_width_gives_the_served_cut_s_bits() {
+    let artifact = qwen4_test_artifact();
+    if !artifact.exists() {
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", artifact.display()));
+        return;
+    }
+    let tokens = prompt(SOLO_PROMPT);
+    let mut failures = Vec::new();
+    let mut loads = Vec::new();
+    let (follow, auto) = (PrefillHcActivations::Follow, PrefillHcActivations::Auto);
+    for (activations, mixes, kv_format) in [
+        // The control.
+        (PrefillDenseActivations::Bf16, follow, KvFormat::Bf16),
+        // The served KV under each route of the dense products and the mixes: the trellis file's default, BF16
+        // products with the mixes' own default (FP8 on compute capability 12, the RTX 5090's and the 16 GB
+        // class's; BF16 below it, as they follow BF16 products); FP8 products and mixes (the NVFP4 file's
+        // default, the trellis file's speed option); INT8 (the products' 8-bit route below compute capability 12).
+        (PrefillDenseActivations::Bf16, auto, KvFormat::HqE8_2b),
+        (PrefillDenseActivations::Bf16, follow, KvFormat::HqE8_2b),
+        (PrefillDenseActivations::Fp8, follow, KvFormat::HqE8_2b),
+        (PrefillDenseActivations::Int8, follow, KvFormat::HqE8_2b),
+    ] {
+        let Some(load) = solo_widths_read(activations, mixes, kv_format, &tokens, &mut failures) else { return };
+        loads.push((kv_format, format!("{activations:?} activations, {mixes:?} mixes, {kv_format:?} KV"), load));
+    }
+    println!("Qwen4-35B-A3B's solo widths against the served cut, a {SOLO_PROMPT}-token prompt ({}):", artifact.display());
+    for (i, &width) in SOLO_WIDTHS.iter().enumerate() {
+        // Each form, the list that names its proven widths, the loads it holds them on and the cut it reads: from
+        // the first token on hq-e8-2b KV alone, where a prompt row attends on one kernel whether its call is dense
+        // or selects (BF16 KV's dense and selecting calls attend on two: printed only).
+        let forms: [(&str, &[u32], fn(KvFormat) -> bool, fn(&WidthRead) -> &Moved); 2] = [
+            ("from the first token", QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B, |kv| kv == KvFormat::HqE8_2b, |read| &read.first),
+            ("after a chunk", QWEN4_PROVEN_SOLO_WIDTHS, |_| true, |read| &read.after),
+        ];
+        for (form, proven, held_on, moved) in forms {
+            let listed = proven.contains(&(width as u32));
+            let missed: Vec<&str> =
+                loads.iter().filter(|(_, _, reads)| !moved(&reads[i]).held()).map(|(_, load, _)| load.as_str()).collect();
+            let verdict = if missed.is_empty() { "held on every load".to_string() } else { format!("moved on {missed:?}") };
+            println!("  {width} {form}: {verdict}, {}", if listed { "proven" } else { "not a rung" });
+            if listed {
+                for (_, load, reads) in loads.iter().filter(|(kv, _, _)| held_on(*kv)) {
+                    assert_eq!(reads[i].width, width);
+                    if !moved(&reads[i]).held() {
+                        failures.push(format!("{width} {form}, proven: {load} {}", moved(&reads[i])));
+                    }
+                }
+            }
+        }
+    }
+    for width in QWEN4_PROVEN_SOLO_WIDTHS.iter().chain(QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B) {
+        assert!(SOLO_WIDTHS.contains(&(*width as usize)), "{width} is proven by no cut this test reads");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

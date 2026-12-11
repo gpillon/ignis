@@ -125,6 +125,7 @@ mod serve_joins_model_thread;
 mod serve_on_listener;
 mod serve_shutdown_drain;
 mod slot_alphabet;
+mod solo_widths_proven;
 mod speech_diarizer_models;
 mod speech_http;
 mod speech_realtime;
