@@ -140,32 +140,35 @@ struct Fp8SharesPlan {
 // reports):
 // - the grid: as many whole waves of the card's resident slots (SMs x CTAs an SM) as the call has
 //   passes of 8 groups for, a CTA a pass (`full`: the 128 x 128 tile's own work, so each runs at the
-//   tile's rate, an SM whose CTA ends taking the next one), then the units left (less than a wave of
+//   tile's rate, a whole pass inside one weight running the tile kernel's own body, an SM whose CTA
+//   ends taking the next one), then the units left (less than a wave of
 //   passes) in equal shares, within a unit, over the slots or over a CTA a unit where fewer: the last
 //   wave spread over the card rather than part empty. A CTA holding its share to the call's end ran
 //   its last part alone on its SM, its partner having ended first, and a share of a pass and a bit
 //   ran its bit at a pass's cost: both measured, so the passes are whole and the shares are the last
 //   wave alone;
-// - the band: a tile's 8 groups where the weights fit half the card's L2 (they stay in it while each
-//   band's x passes once: the tiles' own order), else the most whole passes of groups whose x (16
-//   tokens x `cols` BF16 a group) fits half the L2, at most every group (each band's x stays while
-//   the weights pass once a band);
-// - takes: a single product takes the form where its plan has a wave of passes or more, a SwiGLU
-//   where its units fill half a wave of passes. Below them the form's shares are the whole call and
-//   the tiles ran as fast or faster (#956's timed session, a GDN out projection at 2,048 tokens: 2,048
-//   units on 340 slots, 6,783 us a chunk on the form against 6,646 on the tiles), and the portable
-//   SwiGLU, one CTA an SM, ran faster at 1,024 units (2,709 against 3,490) and slower at 2,048 (5,372
-//   against 4,646). The products of one x in one launch take it at every width.
+// - the band: the most whole passes of groups whose x (16 tokens x `cols` BF16 a group) fits half the
+//   card's L2, at least one pass and at most every group, so that a band's x stays in the L2 while
+//   each column tile's weights pass through it once a band (measured faster than the tiles' order,
+//   the weights held, at 2,048 and 4,096 tokens: #956's timed sessions A and B);
+// - takes: a single product takes the form where its plan has a wave of passes or more and the
+//   128 x 128 tiles leave a tenth of their waves' slots or more empty, a SwiGLU where its units fill
+//   half a wave of passes. With no wave of passes the form's shares are the whole call and the tiles
+//   ran as fast or faster (#956's timed session A, a GDN out projection at 2,048 tokens: 2,048 units
+//   on 340 slots, 6,783 us a chunk on the form against 6,646 on the tiles); with the tiles' waves
+//   nine tenths full the form gains nothing and lost about 1% (qkv at 16,384 tokens, 8,192 tiles in
+//   25 waves of 340: 3,537 against 3,507 us, Nsight Compute); the portable SwiGLU, one CTA an SM, ran
+//   faster at 1,024 units (2,709 against 3,490) and slower at 2,048 (5,372 against 4,646). The
+//   products of one x in one launch take the form at every width.
 inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t b_rows, uint32_t cols,
                                             uint32_t tokens, bool swiglu) {
   const uint64_t groups = (static_cast<uint64_t>(tokens) + kFp8SharesGroupTokens - 1) / kFp8SharesGroupTokens;
   const uint64_t units = (static_cast<uint64_t>(b_rows) + kFp8SharesTileRows - 1) / kFp8SharesTileRows * groups;
   const uint64_t slots = static_cast<uint64_t>(d.sms > 0 ? d.sms : 1) * static_cast<uint64_t>(ctas_per_sm > 0 ? ctas_per_sm : 1);
   const uint64_t half_l2 = d.l2_bytes > 0 ? static_cast<uint64_t>(d.l2_bytes) / 2 : 0;
-  const uint64_t w_bytes = static_cast<uint64_t>(b_rows) * cols;
   const uint64_t group_bytes = static_cast<uint64_t>(kFp8SharesGroupTokens) * cols * 2;
   const uint64_t fits = group_bytes == 0 ? 0 : half_l2 / group_bytes / kFp8SharesPassGroups * kFp8SharesPassGroups;
-  const uint64_t band = w_bytes <= half_l2 || fits < kFp8SharesPassGroups ? kFp8SharesPassGroups : fits;
+  const uint64_t band = fits > kFp8SharesPassGroups ? fits : kFp8SharesPassGroups;
   const uint64_t pass_units = slots * kFp8SharesPassGroups;
   const uint64_t full = units / pass_units * slots;
   const uint64_t rest = units - full * kFp8SharesPassGroups;
@@ -173,7 +176,10 @@ inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_
   p.full = static_cast<int32_t>(full);
   p.ctas = static_cast<int32_t>(full + (rest < slots ? rest : slots));
   p.band = static_cast<int32_t>(band < groups ? band : groups);
-  p.takes = swiglu ? 2 * units >= pass_units : full > 0;
+  const uint64_t tile_m = kFp8LinearTileTokens[kFp8LinearTile128x128], tile_n = kFp8LinearTileOutputs[kFp8LinearTile128x128];
+  const uint64_t tiles = (static_cast<uint64_t>(b_rows) + tile_n - 1) / tile_n * ((static_cast<uint64_t>(tokens) + tile_m - 1) / tile_m);
+  const uint64_t tile_slots = (tiles + slots - 1) / slots * slots;
+  p.takes = swiglu ? 2 * units >= pass_units : full > 0 && tiles * 10 < tile_slots * 9;
   return p;
 }
 

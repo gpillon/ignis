@@ -67,11 +67,13 @@ __device__ __forceinline__ void cp_async16_zfill(void *smem, const void *gmem, b
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(bytes));
 }
 
+// One tile of a call: tokens [m0, m0 + BM) by outputs [n0, n0 + BN) of the weight `codes` / `scales`
+// of `rows` outputs, written to y. GitHub #956: the tile kernel's body, which the equal-share form
+// runs for each of its whole passes too.
 template <class T, int MODE>
-__global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
-    fp8_mma_tiled_kernel(const __nv_bfloat16 *__restrict__ x, int tokens, int rows, int cols, const uint8_t *codes,
-                         const __nv_bfloat16 *scales, void *y) {
-  extern __shared__ __align__(16) unsigned char smem_raw[];
+__device__ __forceinline__ void tile_product(const __nv_bfloat16 *__restrict__ x, int tokens, int rows, int cols,
+                                             const uint8_t *codes, const __nv_bfloat16 *scales, void *y, int m0, int n0,
+                                             unsigned char *smem_raw) {
   auto a_at = [&](int stage, int row, int col) {
     return reinterpret_cast<__nv_bfloat16 *>(smem_raw + stage * (T::A_STAGE + T::B_STAGE)) + row * T::A_ROW + col;
   };
@@ -83,8 +85,6 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
   const int warp = tid >> 5;
   const int warp_m = warp / T::WN;
   const int warp_n = warp % T::WN;
-  const int m0 = blockIdx.y * T::BM;
-  const int n0 = blockIdx.x * T::BN;
 
   auto load_stage = [&](int stage, int k0) {
     // A: BM rows x 64 bytes, 16-byte chunks.
@@ -171,6 +171,14 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
       }
     }
   }
+}
+
+template <class T, int MODE>
+__global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
+    fp8_mma_tiled_kernel(const __nv_bfloat16 *__restrict__ x, int tokens, int rows, int cols, const uint8_t *codes,
+                         const __nv_bfloat16 *scales, void *y) {
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  tile_product<T, MODE>(x, tokens, rows, cols, codes, scales, y, blockIdx.y * T::BM, blockIdx.x * T::BN, smem_raw);
 }
 
 // ---- GitHub #956: the equal-share form ----------------------------------------------------------
@@ -322,6 +330,19 @@ __global__ void __launch_bounds__(Tile128::THREADS, Tile128::MIN_CTAS)
   for (int u = begin; u < end;) {
     const Pass p = pass_at(u, end, groups, band, tiles);
     u += p.count;
+    if constexpr (MODE != kFp8Swiglu) {
+      // A whole pass inside one weight: the tile kernel's own body.
+      int seg_first = 0, seg_last = 0, row_first = 0, row_last = 0;
+      const bool first_ok = group_row(p.tile, 0, seg_first, row_first);
+      const bool last_ok = group_row(p.tile, T::BN / 8 - 1, seg_last, row_last);
+      if (p.count == T::BM / 16 && first_ok && last_ok && seg_first == seg_last) {
+        tile_product<T, MODE>(x, tokens, s.first[seg_first + 1] - s.first[seg_first], cols, s.codes[seg_first],
+                              s.scales[seg_first], s.y[seg_first], p.group * 16, row_first, smem_raw);
+        // The next pass's first loads overwrite the stages this one read last.
+        __syncthreads();
+        continue;
+      }
+    }
     // This thread's two A chunks (their offsets in x) and one B chunk.
     int a_at_x[2];
     bool a_ok[2];
