@@ -57,6 +57,10 @@ struct WorkspaceLayout {
   // f32 [10 T][5] each.
   std::size_t w8a8_scale = 0;
   std::size_t w8a8_term = 0;
+  // Then (GitHub #959 round 4) down's token waves: each wave's first item, u32 [chunks + 1], and the
+  // waves' items, int4 [at most a row each and an eighth]: (expert, first row within it, rows).
+  std::size_t w8a8_wave_start = 0;
+  std::size_t w8a8_wave_items = 0;
   std::size_t prefill_a = 0;        // fp16 [10 T][max(hidden, inter)], kPreparedPrefill only: each
                                     // sorted row's prepared operand, gate/up's then down's
   std::size_t prefill_scale = 0;    // f32 [10 T], kPreparedPrefill only: each sorted row's scale
@@ -89,8 +93,10 @@ inline WorkspaceLayout workspace_layout(uint32_t decode_tokens, uint32_t max_tok
   l.prefill_h = take(sizeof(float) * static_cast<std::size_t>(max_tokens) * kTopK * kInter);
   l.w8a8_scale = l.prefill_h + align256(static_cast<std::size_t>(max_tokens) * kTopK * kInter);
   l.w8a8_term = l.w8a8_scale + align256(sizeof(float) * static_cast<std::size_t>(max_tokens) * kTopK * kGateUpBlocks);
-  static_assert(kInter >= 128 && 2 * 4 * kGateUpBlocks + 2 * 256 <= 3 * kInter,
-                "the W8A8 route's down input, scales and terms fit in prefill_h");
+  l.w8a8_wave_start = l.w8a8_term + align256(sizeof(float) * static_cast<std::size_t>(max_tokens) * kTopK * kGateUpBlocks);
+  l.w8a8_wave_items = l.w8a8_wave_start + align256(sizeof(uint32_t) * (group_chunks(max_tokens) + 1));
+  static_assert(kInter >= 128 && 2 * 4 * kGateUpBlocks + 4 + 17 + 4 * 256 <= 3 * kInter,
+                "the W8A8 route's down input, scales and terms, and its waves' table and items, fit in prefill_h");
   const std::size_t rows = kPreparedPrefill ? static_cast<std::size_t>(max_tokens) * kTopK : 0;
   l.prefill_a = take(sizeof(uint16_t) * rows * (kHidden > kInter ? kHidden : kInter));
   l.w8a8_a_scale = l.prefill_a + align256(rows * kHidden);

@@ -23,10 +23,14 @@
 //               split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT, GitHub #959), against the same
 //               digests: the route's bits; Flash-Next's build refuses that route by name. And
 //               (GitHub #959 round 3) on each of the tiles IGNIS_MOE_W8A8_TILES names (`64`,
-//               `down`, `128`, `128-barrier`, `128-ahead`: 128-row items of one to eight m16 blocks, each
-//               expert's last partial, in one call with the 64-row items of gate/up's halves),
-//               the same digests, cuts and determinism; a value it does not know fails the call
-//               by name.
+//               `down`, `128`, `128-barrier`, `128-ahead`, and round 4's `128-split` and
+//               `128-hybrid`: 128-row items of one to eight m16 blocks, each expert's last
+//               partial, in one call with the 64-row items of gate/up's halves), the same
+//               digests, cuts and determinism; a value it does not know fails the call by name.
+//               Round 4: down's token waves pinned by IGNIS_MOE_W8A8_DOWN_WAVE=128 (two grouping
+//               chunks a wave: 257 tokens three waves, the last of one token; 4,096 tokens 32;
+//               experts with no rows in a wave) on the 128-row tiles, the same digests, cuts and
+//               determinism; a wave that is not a multiple of 64 tokens fails the call by name.
 //
 // The W8A8 route's bound. It moves two roundings far past fp16's: each weight w = c (1024 + s) + b
 // becomes 4c round(s / 4) + d, an error of at most 2c = 0.0135 (uniform: RMS 4c / sqrt(12) = 0.0078)
@@ -274,9 +278,10 @@ void prefill_arm(Buffers &b, const ExpertSet &set) {
 // IGNIS_MOE_W8A8_TILES names (`tiles`, set by the caller; nullptr: unset, the plan's): against fp64
 // within its bound at every width, the accumulator's digest #825's, and a token's bits independent
 // of the call it is in (GitHub #825, #959).
-void w8a8_arm(Buffers &b, ExpertSet &set, uint32_t route, const char *tiles = nullptr) {
+void w8a8_arm(Buffers &b, ExpertSet &set, uint32_t route, const char *tiles = nullptr, const char *wave = nullptr) {
   const std::string label = std::string(route == IGNIS_MOE_PREFILL_W8A8_SPLIT ? "W8A8 split prefill" : "W8A8 prefill") +
-                            (tiles != nullptr ? std::string(" (tiles ") + tiles + ")" : "");
+                            (tiles != nullptr ? std::string(" (tiles ") + tiles + ")" : "") +
+                            (wave != nullptr ? std::string(" (down waves of ") + wave + " tokens)" : "");
   b.ws.prefill_route = route;
   for (const W8A8Digest &want : kW8A8Digests) {
     const int tokens = want.tokens;
@@ -330,15 +335,20 @@ void determinism_arm(Buffers &b, ExpertSet &set) {
     int tokens;
     bool prefill;
     const char *tiles = nullptr;  // IGNIS_MOE_W8A8_TILES (GitHub #959 round 3), unset when nullptr
+    const char *wave = nullptr;   // IGNIS_MOE_W8A8_DOWN_WAVE (round 4), unset when nullptr
   };
   std::vector<Route> routes = {Route{"decode", 3, false}, Route{"prefill", 257, true}, Route{"W8A8 prefill", 257, true}};
 #if defined(IGNIS_TEST_QWEN4_35B_A3B)
   routes.push_back(Route{"W8A8 split prefill", 257, true});
-  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead"}) routes.push_back(Route{"W8A8 prefill", 1029, true, tiles});
+  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead", "128-split", "128-hybrid"}) {
+    routes.push_back(Route{"W8A8 prefill", 1029, true, tiles});
+  }
+  routes.push_back(Route{"W8A8 prefill", 1029, true, "128", "128"});  // 17 chunks: nine waves, the last of one chunk
 #endif
   for (const Route &route : routes) {
     const std::string n = route.name;
     set_environment("IGNIS_MOE_W8A8_TILES", route.tiles);
+    set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", route.wave);
     b.ws.prefill_route = n == "W8A8 prefill" ? IGNIS_MOE_PREFILL_W8A8 : n == "W8A8 split prefill" ? IGNIS_MOE_PREFILL_W8A8_SPLIT : IGNIS_MOE_PREFILL_F16;
     const Call c(route.tokens, route.prefill ? 901 : 900, route.prefill);
     const int tokens = route.tokens;
@@ -388,10 +398,12 @@ void determinism_arm(Buffers &b, ExpertSet &set) {
     std::vector<int> identity(2 * kRecords);
     std::iota(identity.begin(), identity.end(), 0);
     set.place(identity);
-    std::printf("  determinism (%s%s%s, %d tokens): rerun, other slots and two graph replays compared bit for bit\n", route.name,
-                route.tiles != nullptr ? ", tiles " : "", route.tiles != nullptr ? route.tiles : "", tokens);
+    std::printf("  determinism (%s%s%s%s%s, %d tokens): rerun, other slots and two graph replays compared bit for bit\n", route.name,
+                route.tiles != nullptr ? ", tiles " : "", route.tiles != nullptr ? route.tiles : "",
+                route.wave != nullptr ? ", down waves of " : "", route.wave != nullptr ? route.wave : "", tokens);
   }
   set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+  set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
 }
 
 }  // namespace
@@ -415,9 +427,28 @@ int main(int argc, char **argv) {
 #if defined(IGNIS_TEST_QWEN4_35B_A3B)
   // GitHub #959 round 3: each tile IGNIS_MOE_W8A8_TILES names, the same digests; a value it does not know
   // fails the call by name.
-  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead"}) {
+  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead", "128-split", "128-hybrid"}) {
     set_environment("IGNIS_MOE_W8A8_TILES", tiles);
     w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8, tiles);
+  }
+  // Round 4: down's token waves pinned at two grouping chunks, on the 128-row tiles at every width.
+  set_environment("IGNIS_MOE_W8A8_TILES", "128");
+  set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "128");
+  w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8, "128", "128");
+  set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
+  set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+  {
+    set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "100");
+    const Call c(3, 77, true);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+    const int32_t rc = ignis_moe_experts_prefill(c.dx.p, 3, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                                 &buffers.ws, buffers.acc.as<int64_t>(), nullptr);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+    set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
+    const std::string why = rc != 0 && ignis_moe_last_error() != nullptr ? ignis_moe_last_error() : "";
+    check(rc != 0 && why.find("IGNIS_MOE_W8A8_DOWN_WAVE") != std::string::npos,
+          "an IGNIS_MOE_W8A8_DOWN_WAVE that is not a multiple of 64 fails the call by name: got \"" + why + "\"");
+    std::printf("  W8A8 prefill, IGNIS_MOE_W8A8_DOWN_WAVE=100: refused (%s)\n", why.c_str());
   }
   {
     set_environment("IGNIS_MOE_W8A8_TILES", "256");

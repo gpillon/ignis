@@ -1304,6 +1304,8 @@ mod tests {
                     // GitHub #959 round 3: its 128-row tiles.
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_gate_up128_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_down128_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
+                    // Round 4: its 128-row gate/up with its warps split.
+                    "void ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_gate_up_split128_kernel<(int)16>(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::group_scan_kernel(int, unsigned int *, unsigned int *, unsigned int *, int2 *)",
                     "void ignis_moe::<unnamed>::combine_kernel<(int)2048>(long long *, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *)",
                 ],
