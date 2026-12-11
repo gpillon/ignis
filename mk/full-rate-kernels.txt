@@ -23,7 +23,10 @@
 # A kernel in a covered role must be in the cubin of one of the binaries the
 # check is given (a renamed or dropped kernel is refused, not skipped), and the
 # tests hold every `__global__` function of each source file named here to a
-# line of this file. A new kernel of the sm_8x prefill work joins with one line
+# line of this file. A kernel in no line at all is held too (#948): the check holds
+# every kernel of the `86` cubin to the `cuda` form of the rule, so a new f32-accumulate
+# kernel fails the build by name; a line is for a kernel that must be present, needs
+# integer MMA, or is an exception. A new kernel of the sm_8x prefill work joins with one line
 # (docs/agents/testing.md, "A new kernel and the full-rate rule").
 
 # The dense prefill (#509): the trellis decode and the A8 quantisation run on
@@ -64,11 +67,15 @@ cuda     gdn_prefill_recurrence_kernel    kernel/src/gdn_prefill.cu     # #514: 
 # The router of a prompt chunk on the tensor cores (#930): BF16 MMA with an f32 accumulator, which runs
 # from compute capability 12.0 alone (kernel/src/full_rate.h); below it the FP32 router runs and this
 # kernel's 8.x code is a trap with no MMA, which its line holds. The indexer's and the sparse attend's
-# routes of spec #926 (score_mma_kernel, pair_prompt_attend_kernel) are kept off 8.x the same way, but
-# their files hold kernels this list cannot name (indexer.cu's score_kernel shares draft_vocab.cu's
-# name; qsa_sparse.cu's attend kernels from before #926 hold BF16 MMA, with no exception decided for
-# them), so they have no line.
+# routes of spec #926 are kept off 8.x the same way and held the same way, below.
 cuda     router_logits_mma_kernel         kernel/src/moe_router_mma.cu  # #930: Blackwell's route; its 8.x code a trap (full_rate.h)
+
+# The prompt routes of spec #926 that need the fp32 accumulator, kept off 8.x by a guard in code
+# (kernel/src/full_rate.h): their 8.x code is a trap with no MMA, which the check holds. They have
+# no source file here: the file of each holds older kernels, listed below as exceptions (#488), and
+# the check holds every kernel of every file anyway (#948).
+cuda     score_mma_kernel                 # #931: the QSA indexer's tensor-core scores, Blackwell's route; its 8.x code a trap
+cuda     pair_prompt_attend_kernel        # #932: the sparse attend's Pairs form, Blackwell's route; its 8.x code a trap
 
 # The 27B's MTP head on 8.x (spec #618, #627): its own steps on the CUDA cores,
 # its W8G32 matrices on the vendored SIMT route up to 8 tokens and on our
@@ -150,6 +157,31 @@ exempt   output_kernel                              # #488: the GDN chunked delt
 exempt   prepare_wy_wu_kernel                       # #488: the GDN chunked delta rule, WY/WU preparation
 exempt   state_passing_kernel                       # #488: the GDN chunked delta rule, state passing
 exempt   fp8_mma_kernel                             # #488: the FP8 linear's portable MMA route (Qwen4-35B-A3B's dense matrices in a prompt chunk), BF16 MMA
+
+# The attention, image and dense kernels that predate the rule and keep BF16 MMA with an f32
+# accumulator on 8.x (#488, parked; the check reports them, and holds every other kernel of the
+# build to the rule, listed or not). The name stands for every kernel of it in every source.
+exempt   attend_kernel                              # #488: kernel/src/flash_next/qsa_sparse.cu, the older sparse attend, BF16 MMA
+exempt   staged_attend_kernel                       # #488: qsa_sparse.cu, the staged sparse attend, BF16 MMA
+exempt   staged_prompt_attend_kernel                # #488: qsa_sparse.cu, the staged prompt attend, BF16 MMA
+exempt   dense_prompt_attend_kernel                 # #488: qsa_sparse.cu, the dense prompt attend, BF16 MMA
+exempt   dense_kernel                               # #488: kernel/src/flash_next/qsa_dense.cu, the dense QSA attend, BF16 MMA
+exempt   bf16_gemm                                  # #488: kernel/src/flash_next/linear.cu, the BF16 linear's GEMM, BF16 MMA
+exempt   window_attention_kernel                    # #488: kernel/src/dflash2_window.cuh, the DFlash2 drafter's window attention, BF16 MMA
+exempt   encoder_attn_kernel                        # #488: kernel/src/image/encoder_attn.cu, the image encoder's attention, BF16 MMA
+exempt   vae_conv_kernel                            # #488: kernel/src/image/vae_conv.cu, the image decoder's convolution, BF16 MMA
+
+# The vendored BF16 kernels of the 27B's own prompt and attention on 8.x (kernel/vendor/src), the
+# same (#488): a name stands for every instantiation.
+exempt   bf16_gemm_mma_kernel                       # #488: vendored, the BF16 linear's GEMM, BF16 MMA
+exempt   q4_rowsplit_gemm_mma_kernel                # #488: vendored, the 4-bit linear's GEMM on BF16 activations, BF16 MMA
+exempt   q4_small_t_mma_kernel                      # #488: vendored, the 4-bit linear's small-T form, BF16 MMA
+exempt   q5_rowsplit_gemm_mma_kernel                # #488: vendored, the 5-bit linear's GEMM on BF16 activations, BF16 MMA
+exempt   q6_rowsplit_gemm_mma_kernel                # #488: vendored, the 6-bit linear's GEMM on BF16 activations, BF16 MMA
+exempt   w8_rowsplit_gemm_mma_kernel                # #488: vendored, the 8-bit linear's GEMM on BF16 activations, BF16 MMA
+exempt   gqa_attention_prefill_bf16_kernel          # #488: vendored, the GQA layers' prompt attention, BF16 MMA
+exempt   swa_split_partial_kernel                   # #488: vendored, the sliding-window attention's split partial, BF16 MMA
+exempt   vision_attention_flash_kernel              # #488: vendored, the vision tower's attention, BF16 MMA
 
 # The vendored small-T attention over hq-e8-2b, which the target's GQA layers
 # run in their decode and verify rounds on 8.x and the 27B's MTP head runs too

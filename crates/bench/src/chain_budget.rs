@@ -56,7 +56,7 @@ impl Class {
 /// classes has an entry for each, side by side. A new kernel is named here
 /// with its test (`each_familys_kernels_fall_in_its_group`), or it lands in
 /// "other kernels".
-const GROUPS: [(&str, Class, &[&str]); 19] = [
+const GROUPS: [(&str, Class, &[&str]); 20] = [
     (DRAFTING, Class::Fixed, &["flash_next::mtp::", "first_drafts", "append_drafts", "dflash2", "draft_vocab"]),
     ("verification: keeping and undoing a draft's state", Class::Fixed, &[VERIFY_KERNELS]),
     ("sampling", Class::Fixed, &["sampling", "argmax"]),
@@ -67,8 +67,13 @@ const GROUPS: [(&str, Class, &[&str]); 19] = [
     ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
     ("hyper-connections", Class::Compute, &["::hc_"]),
     // The GDN decode chain's projections and out projection (GitHub #819) are its FP8 GEMVs, the
-    // convolution and the gating riding the first one's epilogue.
-    ("dense matrices in FP8", Class::Compute, &["fp8_", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
+    // convolution and the gating riding the first one's epilogue. GitHub #947: the W8A8 products on FP8
+    // activations (`gemm_w8a8_kernel`, the speed options' dense route on the trellis file and the NVFP4
+    // file's default: the attention's input and output projections, the dense linears and the shared
+    // expert, no hyper-connection) are tiles; the per-token quantize of their activations and the
+    // six-bit matrices' GEMVs at decode widths read rows.
+    ("dense matrices in FP8", Class::Memory, &["::quantize_tokens_kernel", "::f6_gemv_kernel"]),
+    ("dense matrices in FP8", Class::Compute, &["fp8_", "gemm_w8a8_kernel", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
     // GitHub #929: the router, the lookahead's too (the next layer's router run ahead on this layer's
     // input), apart from the experts. Its logits on the tensor cores (GitHub #930, a card of compute
     // capability 12.0) are a tile product, carried by their grid's waves (the measured card's tile: a
@@ -1174,6 +1179,11 @@ mod tests {
                     "void ignis_moe::<unnamed>::fp8_mma_tiled_kernel<ignis_moe::<unnamed>::Tile<(int)128, (int)128, (int)2, (int)4, (int)3, (int)2>, (int)0>(const __nv_bfloat16 *, int, int, int)",
                     "void ignis_moe::<unnamed>::fp8_mma_kernel<(int)1>(const __nv_bfloat16 *, int, int, int, ignis_moe::<unnamed>::Fp8Weight, ignis_moe::<unnamed>::Fp8Weight, void *, int)",
                     "void ignis::flash_next::gdn::<unnamed>::proj_paired_kernel<ignis::flash_next::gdn::<unnamed>::Dims<(int)2048, (int)32>, (bool)1, (int)3, (bool)1>(ignis::flash_next::gdn::<unnamed>::ProjArgs)",
+                    // GitHub #947: the W8A8 product on FP8 activations, its activations' quantize and the
+                    // six-bit matrices' GEMV, as the speed options' 65,536-token read named them.
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel<ignis_image::<unnamed>::TileConfig<(int)128, (int)256, (int)64, (int)4, (int)2, (int)4, (int)1>, (int)0, (bool)0>(ignis_image::<unnamed>::GemmArgs)",
+                    "ignis_image::<unnamed>::quantize_tokens_kernel(const __nv_bfloat16 *, int, unsigned char *, float *)",
+                    "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
                 ],
             ),
             (
@@ -1246,6 +1256,11 @@ mod tests {
         assert_eq!(entry_of(families[0].1[3]).1, Class::Compute);
         assert_eq!(entry_of(families[0].1[0]).1, Class::Memory);
         assert_eq!(group_names().iter().filter(|g| **g == "router").count(), 1);
+        // GitHub #947: the W8A8 product is carried by its waves, its quantize and the six-bit GEMV by the
+        // memory's bandwidth; one "dense matrices in FP8" in the tables either way.
+        let dense = families[6].1;
+        assert_eq!([3, 4, 5].map(|i| entry_of(dense[i]).1), [Class::Compute, Class::Memory, Class::Memory]);
+        assert_eq!(group_names().iter().filter(|g| **g == "dense matrices in FP8").count(), 1);
         // The GDN prefill's group comes before the layers' own kernels it is apart from.
         let names = group_names();
         let at = |name: &str| names.iter().position(|g| *g == name).unwrap();

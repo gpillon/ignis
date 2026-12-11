@@ -747,6 +747,30 @@ records a baseline.
   That file is never committed: without it the run says so and measures the
   rest, and the record holds no text of its requests, nor of their errors. A
   start that drafts and whose server counted no draft is not measured.
+- **The long prompts** (GitHub #947): the prompts of 8,192 tokens alone and at
+  once, of 65,536 alone and beside a short request, and the start under the
+  profiler's warm-up and its cold prompts read alone are windows of the text
+  bank, `crates/bench/bank/text-bank.txt.gz`: 260 files of ignis's own source
+  and docs at commit `9dd6d52d` (the crates' Rust, the kernel leaf's CUDA and
+  headers, the user guide and the ADRs), each whole under the `==> <path> <==`
+  line `head` prints before each of several files, code and prose in turn,
+  about 60% of the bytes code, 821,595 tokens by Qwen4-35B-A3B's tokenizer.
+  `crates/bench/bank/text-bank.sha256` names the files in order with each one's
+  sha256, and `crates/bench/src/bank.rs` says how they were chosen. A synthetic
+  prompt routes Qwen4-35B-A3B's tokens to fewer distinct experts than real
+  text, so it measures the expert copies smaller than a user's prompt does
+  (spec #926: 30 GB of experts copied in a 65,536-token read at the 16 GB plan,
+  53 GB on real text). The bench tokenizes the bank with the server's own
+  tokenizer (`/v1/tokenize` with a raw prompt, `/v1/detokenize`) and cuts every
+  long prompt of the run once, on the first start, each a window of the bank
+  landed on its exact length, the run's windows spread over the bank; every
+  start of every build then reads the same prompts. A prompt longer than the
+  bank is refused, its window reading part of the bank twice. The record keeps
+  each prompt's sha256 (`long_prompts`), never its text: a run with the same
+  `--long-tokens`, `--longest-tokens`, `--samples`, `--at-once` and
+  `--read-tokens` reads the same text, and one that changes any of them moves
+  every window. `--prompts synthetic` takes the filler generator's words
+  instead, as a record saved before #947 did.
 - **The first table**, one for each way of drafting: each measure's mean over a
   build's starts, how far apart its starts were, and the candidate against the
   baseline. A difference inside the larger of the starts' ranges and the 95%
@@ -791,7 +815,9 @@ records a baseline.
   router (the lookahead's too), expert management (the step that finds which
   experts are on the card: the lookahead's ranking, the prefetch's and the
   demand's resolution, lending and hand-back), the expert copies, the experts,
-  the dense matrices in FP8, the hyper-connections, the GDN prefill (the
+  the dense matrices in FP8 (from GitHub #947 the W8A8 product on FP8
+  activations, `gemm_w8a8_kernel`, its activations' per-token quantize and the
+  six-bit matrices' GEMV among them), the hyper-connections, the GDN prefill (the
   vendored route's chunked kernels, its q and k norms and its tail's
   recurrence, ignis's own route, and the slot copies around the vendored one),
   the GDN layers (their convolution, gating and norm, and the rounds'
@@ -828,7 +854,17 @@ records a baseline.
   The record (`qwen4-compare.json`, each read's `stages`) names each group's
   kernels as the trace does, with their launches and their time at work, the
   longest first (GitHub #936): which route a read ran, such as the router's
-  logits on the tensor cores (`router_logits_mma_kernel`).
+  logits on the tensor cores (`router_logits_mma_kernel`). Each read's table
+  ends with the expert bytes it moved per prompt token (GitHub #947).
+- **Expert bytes moved per prompt token** (GitHub #947): one table, a column a
+  build, of the expert bytes its server copied host to device while it read
+  (its prefill counter, `ignis_expert_bytes_moved_total{phase="prefill"}`,
+  before and after), over the prompt tokens it read (those it served from
+  prompts read before left out), a build's starts together: each length of
+  the long prompts sent alone, the recorded agent requests at temperature 0,
+  and each cold prompt read alone under the profiler. A bank that routes to
+  fewer experts than an agent's prompts shows itself against the agent
+  requests' row.
 - **A drafted round's extra cost** (GitHub #867), under a drafter's first table:
   a verify round against a plain one, each request written alone, in ms a round
   of the GPU's clock. The server's clock gives by kind of graph (a plain round,
