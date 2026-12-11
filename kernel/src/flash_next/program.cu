@@ -50,6 +50,7 @@
 #include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
+#include "../experts_w8a8_tiles.h"
 #include "../full_rate.h"
 #include "../gdn_prefill.h"
 #include "../moe_common.cuh"
@@ -105,7 +106,8 @@ uint32_t moe_decode_route() {
 // theirs, so Flash-Next's load refuses it by name (an NVFP4 file's experts run their own entry
 // whatever it names); `w8a8-split` (GitHub #959) the same route's bits on its split kernels, on
 // Qwen4-35B-A3B's trellis experts alone as well. Throws std::invalid_argument, naming the variable,
-// on that and on any other value.
+// on that and on any other value; on the `w8a8` route, also on a value of IGNIS_MOE_W8A8_TILES
+// (experts_w8a8_tiles.h, GitHub #959) it does not know.
 enum class MoePrefill { Unset, F16, W8a8, W8a8Split };
 
 uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format) {
@@ -123,7 +125,10 @@ uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format
   }
   if (named == MoePrefill::F16) return IGNIS_MOE_PREFILL_F16;
   if (named == MoePrefill::W8a8Split) return IGNIS_MOE_PREFILL_W8A8_SPLIT;
-  return named == MoePrefill::W8a8 || is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
+  if (named != MoePrefill::W8a8 && !is_qwen4) return IGNIS_MOE_PREFILL_F16;
+  // GitHub #959 round 3: IGNIS_MOE_W8A8_TILES, read again at each call of the route, refuses the load here.
+  (void)ignis::launch_plan::experts_w8a8_tiles_switch();
+  return IGNIS_MOE_PREFILL_W8A8;
 }
 
 // The rows of a span-logits block (the measurement readout): the head over this many rows at a

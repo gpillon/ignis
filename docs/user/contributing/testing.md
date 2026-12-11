@@ -414,6 +414,22 @@ the other. They are no configuration fields: `GET /v1/config` and
   accumulator at each width to the digest the route's first kernels wrote: a
   faster schedule of the route keeps every bit (GitHub #940), the split kernels
   included.
+- `IGNIS_MOE_W8A8_TILES=64|down|128|128-barrier`, from 0.12.0 (GitHub #959),
+  picks the tiles Qwen4-35B-A3B's integer prompt route (`w8a8` above)
+  multiplies its experts in, the comparison a speed measurement of the tiles
+  needs. Unset, a card whose SM's shared memory holds them (every RTX 30, 40
+  and 50 card) runs `128`: each expert's rows taken 128 at a time, so a
+  decoded weight serves twice the rows of `64`, gate/up on CTAs of 512
+  threads whose warps hand each stage of weights on without waiting for the
+  whole CTA, and down on 128 x 128 tiles; `128-barrier` is `128` with
+  gate/up's warps meeting at a barrier at each stage; `down` keeps down's
+  tiles and runs gate/up 64 rows at a time; `64` gives both products the
+  64-row tiles of earlier builds. Every value gives the
+  same bits (`ignis_kernel_moe_experts_test` holds each to the route's
+  digests). A card whose SM cannot hold the 128-row tiles runs `64` whatever
+  the variable says. A Qwen4-35B-A3B load whose prompt runs `w8a8` reads it at
+  each load and each prompt call; any other value refuses that load, naming the
+  variable. Other loads and routes never read it.
 - `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
   load's prompt chunks the router of earlier releases back, the comparison a
   speed or KLD measurement of the router needs (GitHub #930); the 0.11
