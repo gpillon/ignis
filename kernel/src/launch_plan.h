@@ -10,7 +10,7 @@
 // flash_next/hc_prompt8_int8.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
 // #955 moved each plan here as it was: on every card each gives the grid its kernel launched before, but
-// the QSA indexer's wave and its score's grid, which #950 changed.
+// the QSA indexer's wave, its score's tile and its score's grid, which #950 changed.
 //
 // Host code with no CUDA header, so that test builds linked against nothing. A kernel's shape that a
 // plan reads (a tile's rows and tokens) is a constant here, and the kernel's source asserts its own
@@ -50,9 +50,24 @@ struct Grid {
 
 // ---- the QSA indexer (flash_next/indexer.cu) -------------------------------------------------------
 
-// The prompt score's tile on the tensor cores: a CTA's rows, and the key blocks of each of its stages.
+// The prompt score's tiles on the tensor cores (GitHub #950, round 2): a CTA's rows, the key blocks of each
+// of its stages, the blocks a warp multiplies (16 rows a warp, the four heads), and whether its stages
+// overlap (a stage's products issue with the stage before's epilogue between them, one barrier a stage).
+// The kernel's source asserts its forms against this table.
+struct IndexerScoreTile {
+  int32_t rows, blocks, warp_blocks;
+  bool overlap;
+};
+inline constexpr int32_t kIndexerScoreTile64x32 = 0;            // #931's: 8 warps
+inline constexpr int32_t kIndexerScoreTile64x64 = 1;            // 16 warps
+inline constexpr int32_t kIndexerScoreTile32x32 = 2;            // 8 warps of 16 x 8, two CTAs an SM where they fit
+inline constexpr int32_t kIndexerScoreTile64x32Overlapped = 3;  // #931's tile, its stages overlapped
+inline constexpr int32_t kIndexerScoreTiles = 4;
+inline constexpr IndexerScoreTile kIndexerScoreTile[kIndexerScoreTiles] = {
+    {64, 32, 16, false}, {64, 64, 16, false}, {32, 32, 8, false}, {64, 32, 16, true}};
+
+// A wave's rows are a multiple of this: the tiles' rows.
 inline constexpr int32_t kIndexerScoreRows = 64;
-inline constexpr int32_t kIndexerScoreBlocks = 32;
 
 // The rows of the wave the load's scratch holds (select_scratch_bytes): one wave's queries and scores at
 // the load's bound, #931's 256 rows, kept so that the VRAM plan does not move (GitHub #950).
@@ -64,6 +79,8 @@ inline constexpr int64_t kIndexerQueryBytes = 4 * 128 * 2;
 // GitHub #950: the share of the card's L2, in eighths, that a wave fills. On the RTX 5090 at ~254,000 tokens
 // #950's sweep found the select's knee between 320 rows (81 MB of scores, 97 MB with the keys) and 384 (98 MB
 // of scores): 7/8 with a power of two takes 256 rows there, and 1,024 at 65,536 tokens, the sweep's best.
+// Round 2 timed twice the share against it, three starts: the same at 65,536 tokens, 2.5% slower at ~254,000.
+// A property of the card's cache, not a margin a user would trade: a launch-plan constant.
 inline constexpr int64_t kIndexerWaveL2Eighths = 7;
 
 // The rows of a wave (GitHub #950): select() prepares, scores and selects a lane's `rows` rows, whose
@@ -90,21 +107,60 @@ inline int32_t indexer_wave_rows(const DeviceRecord &d, int32_t rows, int32_t bl
   return wave;
 }
 
+// A tile's threads (a warp per 16 rows and warp_blocks blocks) and its dynamic shared memory: its rows'
+// queries and two stages of block keys (256 bytes a block).
+inline constexpr int32_t indexer_score_threads(const IndexerScoreTile &t) {
+  return t.rows / 16 * (t.blocks / t.warp_blocks) * 32;
+}
+inline constexpr int32_t indexer_score_smem(const IndexerScoreTile &t) {
+  return t.rows * static_cast<int32_t>(kIndexerQueryBytes) + 2 * t.blocks * 256;
+}
+
+// The shared memory the runtime keeps a CTA on compute capability 8.0 and later.
+inline constexpr int64_t kCtaReservedSmem = 1024;
+
+// The prompt score's tile on this card (GitHub #950, round 2): an overlapped one where the SM's shared
+// memory holds its CTA, else the one with the most warps an SM -- its warps times the CTAs the SM's
+// shared memory holds -- and of those the one with more rows (each key stage read once for more rows).
+// #950's measurements on the RTX 5090 (.scratch notes): the tensor pipe takes the score's MMA stream at
+// 99% of its peak with no memory and no barrier; the kernel ran at 78% with each stage's epilogue and
+// barriers emptying the pipe, the same with 8 warps or 16, slower with the 32-row tile. On 100 KiB an
+// SM (sm_86, sm_89, sm_120) the overlapped 64 x 32 tile; with no tile fitting, the first.
+inline int32_t indexer_score_tile(const DeviceRecord &d) {
+  int32_t best = 0;
+  int64_t best_warps = -1;
+  bool best_overlap = false;
+  for (int32_t t = 0; t < kIndexerScoreTiles; ++t) {
+    const IndexerScoreTile &tile = kIndexerScoreTile[t];
+    const int64_t ctas = static_cast<int64_t>(d.smem_per_sm) / (indexer_score_smem(tile) + kCtaReservedSmem);
+    const int64_t warps = ctas * (indexer_score_threads(tile) / 32);
+    const bool overlap = tile.overlap && ctas > 0;
+    if ((overlap && !best_overlap) ||
+        (overlap == best_overlap &&
+         (warps > best_warps || (warps == best_warps && tile.rows > kIndexerScoreTile[best].rows)))) {
+      best = t;
+      best_warps = warps;
+      best_overlap = overlap;
+    }
+  }
+  return best;
+}
+
 struct IndexerScoreGrid {
   uint32_t x = 1, y = 1;  // stage groups x row tiles
   int32_t span = 1;       // the stages each CTA walks
 };
 
-// The prompt score's grid for `rows` rows whose blocks are bounded by `bound_blocks`: one wave of CTAs
-// on the card, `ctas_per_sm` of them an SM (the kernel's occupancy, which the runtime reports), each
-// walking `span` consecutive stages of its row tile. Each row tile takes floor(SMs x CTAs an SM / row
+// The prompt score's grid for `rows` rows whose blocks are bounded by `bound_blocks`, in `tile`: one wave
+// of CTAs on the card, `ctas_per_sm` of them an SM (the kernel's occupancy, which the runtime reports),
+// each walking `span` consecutive stages of its row tile. Each row tile takes floor(SMs x CTAs an SM / row
 // tiles) CTAs, one at least (GitHub #950: #931's span, ceil(stages x row tiles / that room), could split
 // a tile into one CTA more: 172 CTAs on 170 SMs at ~254,000 tokens, a second wave of two).
-inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows,
-                                           int32_t bound_blocks) {
-  const int32_t stages_raw = (bound_blocks + kIndexerScoreBlocks - 1) / kIndexerScoreBlocks;
+inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_per_sm, const IndexerScoreTile &tile,
+                                           int32_t rows, int32_t bound_blocks) {
+  const int32_t stages_raw = (bound_blocks + tile.blocks - 1) / tile.blocks;
   const int32_t stages = stages_raw > 1 ? stages_raw : 1;
-  const int32_t row_tiles = (rows + kIndexerScoreRows - 1) / kIndexerScoreRows;
+  const int32_t row_tiles = (rows + tile.rows - 1) / tile.rows;
   const int64_t room = static_cast<int64_t>(d.sms) * ctas_per_sm;
   const int64_t parts = room / row_tiles > 1 ? room / row_tiles : 1;
   IndexerScoreGrid g;
