@@ -63,12 +63,12 @@ impl Client {
         Ok((outcome, timed, log, sha256))
     }
 
-    pub(super) fn measure(&mut self, opts: &Options, agent: &[Request], start: &mut Start) {
+    pub(super) fn measure(&mut self, opts: &Options, agent: &[Request], start: &mut Start, long: &mut LongPrompts) {
         // A cold server's first request pays one-off costs.
         let _ = self.api.complete(&chat("warm-up".to_string(), one_message("Say hello."), 16));
         self.write_alone(opts, start);
         self.write_together(opts, start);
-        self.first_tokens(opts, start);
+        self.first_tokens(opts, start, long);
         self.agent(agent, start);
         // A load that takes a drafter and drafts nothing is not measuring it.
         if start.drafting != Drafting::Off {
@@ -139,7 +139,7 @@ impl Client {
         })
     }
 
-    fn first_tokens(&mut self, opts: &Options, start: &mut Start) {
+    fn first_tokens(&mut self, opts: &Options, start: &mut Start, long: &mut LongPrompts) {
         let mut short = Vec::new();
         for i in 0..opts.samples {
             match self.alone(&chat(format!("short-{i}"), one_message(&format!("Say hello to guest {i}.")), 8), None) {
@@ -153,36 +153,35 @@ impl Client {
         }
         push(start, "first token of a short prompt".to_string(), Unit::Seconds, median(&short).map(|ms| ms / 1000.0));
 
-        // (requests at once, the prompt's tokens, how often).
-        let mut asked = vec![(1, opts.long_tokens, opts.samples), (opts.most_at_once(), opts.long_tokens, 1)];
-        if opts.longest_tokens > 0 {
-            asked.push((1, opts.longest_tokens, 1));
-        }
-        let mut specs: Vec<PromptSetSpec<'_>> = asked
-            .iter()
-            .map(|&(at_once, tokens, times)| PromptSetSpec { label: "ttft", count: at_once * times, target_tokens: tokens as usize, suffix: "" })
-            .collect();
-        // GitHub #832: the prompt a lane reads while a short request waits beside it, one no other request sends.
-        if opts.longest_tokens > 0 {
-            specs.push(PromptSetSpec { label: "reading", count: 1, target_tokens: opts.longest_tokens as usize, suffix: "" });
-        }
-        let mut sets = match generate_run_prompt_sets(&self.template, None, &specs) {
-            Ok(sets) => sets,
-            Err(_) => return start.errors.push("the long prompts could not be made to length".to_string()),
+        let asked = served(opts);
+        let Cut { served: sets, reading, .. } = match long.cut(opts, &self.template) {
+            Ok(cut) => cut,
+            Err(e) => return start.errors.push(format!("the long prompts could not be made to length: {e}")),
         };
-        let reading = if opts.longest_tokens > 0 { sets.pop() } else { None };
+        // GitHub #947: the expert bytes each length's prompts alone moved, and their tokens read.
+        let mut moved: Vec<(u32, u64, u64)> = Vec::new();
         for (&(at_once, tokens, _), set) in asked.iter().zip(sets) {
             let how = if at_once > 1 { format!("{at_once} requests at once") } else { "one request".to_string() };
-            let Ok(set) = set else {
-                start.errors.push(format!("first token of {tokens} tokens, {how}: no prompt could be made to length"));
-                continue;
+            let set = match set {
+                Ok(set) => set,
+                Err(e) => {
+                    start.errors.push(format!("first token of {tokens} tokens, {how}: no prompt could be made to length: {e}"));
+                    continue;
+                }
             };
             let requests: Vec<Request> = set.prompts.iter().enumerate().map(|(i, p)| chat(format!("long-{tokens}-{at_once}-{i}"), one_message(p), 8)).collect();
             let outcomes: Result<Vec<Outcome>, String> = if at_once > 1 {
                 self.together(&requests, None)
             } else {
                 requests.iter().enumerate().map(|(i, request)| {
+                    let before = self.counters();
                     let (outcome, timed, log, sha256) = self.alone(request, None)?;
+                    if let Some(bytes) = prefill_bytes(&before, &self.counters()) {
+                        match moved.iter_mut().find(|m| m.0 == tokens) {
+                            Some(m) => (m.1, m.2) = (m.1 + bytes, m.2 + read_tokens(&outcome)),
+                            None => moved.push((tokens, bytes, read_tokens(&outcome))),
+                        }
+                    }
                     if tokens == opts.long_tokens {
                         note(&mut start.reading, chain_budget::reading(&chain_budget::marks_in(&log), &timed), &mut start.no_budget);
                     }
@@ -201,9 +200,12 @@ impl Client {
                 Err(e) => start.errors.push(format!("first token of {tokens} tokens, {how}: {}", status_of(&e))),
             }
         }
+        for (tokens, expert_bytes, read) in moved {
+            start.moved.push(Moved { what: format!("{}-token prompts alone", super::tables::grouped(u64::from(tokens))), expert_bytes, tokens: read });
+        }
         match reading {
             Some(Ok(set)) => self.while_reading(opts, start, &set.prompts[0]),
-            Some(Err(_)) => start.errors.push(format!("while {} tokens are read: no prompt could be made to length", opts.longest_tokens)),
+            Some(Err(e)) => start.errors.push(format!("while {} tokens are read: no prompt could be made to length: {e}", opts.longest_tokens)),
             None => {}
         }
     }
@@ -255,7 +257,7 @@ impl Client {
     fn agent(&mut self, requests: &[Request], start: &mut Start) {
         let warm = Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, base_seed: 811 };
         for (temperature, sampling) in [(0, None), (1, Some(warm))] {
-            let mut outcomes = Vec::new();
+            let mut outcomes: Vec<Outcome> = Vec::new();
             let (mut tokens, mut us, mut clocked) = (0.0, 0u64, true);
             let before = self.counters();
             for (i, request) in requests.iter().enumerate() {
@@ -275,6 +277,11 @@ impl Client {
             }
             if temperature == 0 {
                 self.count_drafts(start, "agent requests", &before);
+                // GitHub #947: what the recorded requests' prompts moved, beside the long prompts'.
+                if let Some(expert_bytes) = prefill_bytes(&before, &self.counters()).filter(|_| !outcomes.is_empty()) {
+                    let tokens = outcomes.iter().map(read_tokens).sum();
+                    start.moved.push(Moved { what: "agent requests".to_string(), expert_bytes, tokens });
+                }
             }
             let writing = (clocked && us > 0 && tokens > 0.0).then(|| tokens * 1e6 / us as f64);
             // A name of its own: a record saved before #817 holds the client's span under the old one.
@@ -287,6 +294,116 @@ impl Client {
             };
             push(start, measure, Unit::Seconds, median(&times));
         }
+    }
+}
+
+/// GitHub #947: the expert bytes the server's prefill copied host to device
+/// between two readings of its counters; `None` where they have none.
+fn prefill_bytes(before: &Metrics, after: &Metrics) -> Option<u64> {
+    crate::small_card::expert_between(Some(before), Some(after), crate::small_card::ExpertPhase::Prefill).map(|moved| moved.bytes_moved)
+}
+
+/// The prompt tokens a request's server read: its prompt less what it served
+/// from prompts read before.
+fn read_tokens(outcome: &Outcome) -> u64 {
+    u64::from(outcome.prompt_tokens.unwrap_or(0).saturating_sub(outcome.cached_prompt_tokens.unwrap_or(0)))
+}
+
+/// The long prompts a start sends, (requests at once, the prompt's tokens,
+/// how often): a prompt of `--long-tokens` alone `--samples` times and as
+/// many at once as the most of `--at-once`, and one of `--longest-tokens`
+/// alone where it names one.
+fn served(opts: &Options) -> Vec<(usize, u32, usize)> {
+    let mut asked = vec![(1, opts.long_tokens, opts.samples), (opts.most_at_once(), opts.long_tokens, 1)];
+    if opts.longest_tokens > 0 {
+        asked.push((1, opts.longest_tokens, 1));
+    }
+    asked
+}
+
+/// GitHub #947: a run's long prompts, cut once, by the first start's server
+/// that asks, in one run of the cutter so that no two of them begin alike,
+/// and sent by every start after it: each build reads the same text, and no
+/// start pays the cut again.
+#[derive(Debug, Default)]
+pub(super) struct LongPrompts {
+    cut: Option<Cut>,
+}
+
+/// A run's long prompts, set by set.
+#[derive(Debug, Clone)]
+pub(super) struct Cut {
+    /// The starts' long prompts, in [`served`]'s order, and (GitHub #832)
+    /// the one a lane reads while a short request waits beside it, one no
+    /// other request sends.
+    pub served: Vec<Result<PromptSet, String>>,
+    pub reading: Option<Result<PromptSet, String>>,
+    /// The start under the profiler's warm-up long prompt, from the bank (the
+    /// filler's run writes its own), and its cold prompts read alone.
+    pub warm_up: Option<Result<PromptSet, String>>,
+    pub reads: Vec<Result<PromptSet, String>>,
+    /// Each prompt as cut, never its text.
+    named: Vec<LongPrompt>,
+}
+
+impl LongPrompts {
+    /// The run's long prompts, cut by `template` where none was yet.
+    pub(super) fn cut(&mut self, opts: &Options, template: &dyn PromptTemplate) -> Result<Cut, String> {
+        if let Some(cut) = &self.cut {
+            return Ok(cut.clone());
+        }
+        let asked = served(opts);
+        let mut specs: Vec<PromptSetSpec<'static>> = asked
+            .iter()
+            .map(|&(at_once, tokens, times)| {
+                let label = if at_once > 1 { "at once" } else { "alone" };
+                PromptSetSpec { label, count: at_once * times, target_tokens: tokens as usize, suffix: "" }
+            })
+            .collect();
+        let reading = opts.longest_tokens > 0;
+        if reading {
+            specs.push(PromptSetSpec { label: "read beside a short request", count: 1, target_tokens: opts.longest_tokens as usize, suffix: "" });
+        }
+        let profiled = opts.kernels;
+        let warm_up = profiled && opts.prompts == Prompts::Bank;
+        if warm_up {
+            let ask = LONG_REPLIES[0].1.trim();
+            specs.push(PromptSetSpec { label: "warm-up under the profiler", count: 1, target_tokens: opts.long_tokens as usize / 2, suffix: ask });
+        }
+        if profiled {
+            specs.extend(opts.read_tokens.iter().map(|&tokens| PromptSetSpec { label: "read alone", count: 1, target_tokens: tokens as usize, suffix: "" }));
+        }
+        let sets = match opts.prompts {
+            Prompts::Bank => crate::bank::prompt_sets(template, &specs)?,
+            Prompts::Synthetic => generate_run_prompt_sets(template, None, &specs)?,
+        };
+        let named = specs
+            .iter()
+            .zip(&sets)
+            .flat_map(|(spec, set)| {
+                let texts = set.as_ref().map_or(&[][..], |set| &set.prompts[..]);
+                texts.iter().enumerate().map(move |(i, text)| LongPrompt {
+                    what: format!("{}, prompt {}", spec.label, i + 1),
+                    tokens: spec.target_tokens as u32,
+                    sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                })
+            })
+            .collect();
+        let mut sets = sets.into_iter();
+        let cut = Cut {
+            served: sets.by_ref().take(asked.len()).collect(),
+            reading: sets.by_ref().take(usize::from(reading)).next(),
+            warm_up: sets.by_ref().take(usize::from(warm_up)).next(),
+            reads: sets.collect(),
+            named,
+        };
+        self.cut = Some(cut.clone());
+        Ok(cut)
+    }
+
+    /// Each prompt as cut; none before the cut.
+    pub(super) fn named(&self) -> Vec<LongPrompt> {
+        self.cut.as_ref().map_or_else(Vec::new, |cut| cut.named.clone())
     }
 }
 
@@ -319,31 +436,34 @@ pub(super) struct Asked {
 /// [`Options::read_gap`], so that the trace's last bursts are theirs; and
 /// the plan the load ran, by its metrics. With `card`, a load whose plan is
 /// not that small card's budget is asked nothing: it is started again.
-pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32], card: Option<SmallCard>) -> (Option<TracedPlan>, Result<Vec<Asked>, String>) {
+pub(super) fn profiled(opts: &Options, launched: &Launched, reads: &[u32], card: Option<SmallCard>, long: &mut LongPrompts) -> (Option<TracedPlan>, Result<Vec<Asked>, String>) {
     let metrics = HttpEndpoint::with_timeout(&launched.metrics, Some(Duration::from_secs(30)));
     let counters = || metrics.get_text("/metrics").ok().map(|text| Metrics::parse(&text));
     let plan = counters().as_ref().and_then(TracedPlan::of);
     if let Some(card) = card.filter(|&card| plan.is_some_and(|plan| !plan.is_of(card))) {
         return (plan, Err(format!("the load under the profiler did not plan a {} card's budget", card.name())));
     }
-    (plan, read_alone(opts, launched, reads, &counters))
+    (plan, read_alone(opts, launched, reads, &counters, long))
 }
 
-fn read_alone(opts: &Options, launched: &Launched, reads: &[u32], counters: &dyn Fn() -> Option<Metrics>) -> Result<Vec<Asked>, String> {
+fn read_alone(opts: &Options, launched: &Launched, reads: &[u32], counters: &dyn Fn() -> Option<Metrics>, long: &mut LongPrompts) -> Result<Vec<Asked>, String> {
     let api = HttpEndpoint::with_timeout(&launched.base, Some(Duration::from_secs(600))).as_recorded(true);
     let _ = api.complete(&chat("warm-up".to_string(), one_message("Say hello."), 16));
-    let notes = crate::round_arms::soup_text(811, opts.long_tokens as usize / 2, 0);
-    let ask = format!("{notes}\n\n{}", LONG_REPLIES[0].1.trim());
+    let cut = long.cut(opts, &ServerTemplate::new(&launched.base));
+    // GitHub #947: the warm-up's long prompt is the bank's where the run's are.
+    let ask = match &cut {
+        Ok(Cut { warm_up: Some(Ok(set)), .. }) => set.prompts[0].clone(),
+        _ => format!("{}\n\n{}", crate::round_arms::soup_text(811, opts.long_tokens as usize / 2, 0), LONG_REPLIES[0].1.trim()),
+    };
     let _ = api.complete(&chat("traced".to_string(), one_message(&ask), opts.reply_tokens.min(256)));
     if reads.is_empty() {
         return Ok(Vec::new());
     }
-    let specs: Vec<PromptSetSpec<'_>> = reads.iter().map(|&tokens| PromptSetSpec { label: "read alone", count: 1, target_tokens: tokens as usize, suffix: "" }).collect();
-    let sets = generate_run_prompt_sets(&ServerTemplate::new(&launched.base), None, &specs).map_err(|_| "the prompts read alone could not be made to length".to_string())?;
+    let sets = cut.map_err(|e| format!("the prompts read alone could not be made to length: {e}"))?.reads;
     let api = HttpEndpoint::with_timeout(&launched.base, Some(Duration::from_secs(1800))).as_recorded(true);
     let mut asked = Vec::new();
     for (&tokens, set) in reads.iter().zip(sets) {
-        let set = set.map_err(|_| format!("no prompt of {tokens} tokens could be made to length"))?;
+        let set = set.map_err(|e| format!("no prompt of {tokens} tokens could be made to length: {e}"))?;
         std::thread::sleep(opts.read_gap);
         let before = counters();
         let outcome = api.complete(&chat(format!("read-alone-{tokens}"), one_message(&set.prompts[0]), 1)).map_err(|e| format!("the {tokens}-token prompt read alone: {}", status_of(&e)))?;

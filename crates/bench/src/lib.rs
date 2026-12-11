@@ -119,6 +119,7 @@
 //! proxy and the G1 run on the expected-argmax column, through one seam
 //! (`flash_next::SpanLogits`).
 
+pub mod bank;
 pub mod canary;
 pub mod chain_budget;
 pub mod client;

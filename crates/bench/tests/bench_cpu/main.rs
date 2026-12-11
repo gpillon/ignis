@@ -29,6 +29,7 @@ mod report_from_json;
 mod request_deadline;
 mod small_card;
 mod sse_reader;
+mod text_bank;
 mod ttft_cell;
 mod ttft_image_real_frontend;
 mod ttft_pool;
