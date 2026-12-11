@@ -187,15 +187,18 @@ struct Fp8SharesPlan {
 //   card's L2, at least one pass and at most every group, so that a band's x stays in the L2 while
 //   each column tile's weights pass through it once a band (measured faster than the tiles' order,
 //   the weights held, at 2,048 and 4,096 tokens: #956's timed sessions A and B);
-// - takes: a single product takes the form where its plan has a wave of passes or more and the
-//   128 x 128 tiles leave a tenth of their waves' slots or more empty, a SwiGLU where its units fill
-//   half a wave of passes. With no wave of passes the form's shares are the whole call and the tiles
-//   ran as fast or faster (#956's timed session A, a GDN out projection at 2,048 tokens: 2,048 units
-//   on 340 slots, 6,783 us a chunk on the form against 6,646 on the tiles); with the tiles' waves
-//   nine tenths full the form gains nothing and lost about 1% (qkv at 16,384 tokens, 8,192 tiles in
-//   25 waves of 340: 3,537 against 3,507 us, Nsight Compute); the portable SwiGLU, one CTA an SM, ran
-//   faster at 1,024 units (2,709 against 3,490) and slower at 2,048 (5,372 against 4,646). The
-//   products of one x in one launch take the form at every width.
+// - takes: a single product takes the form where its plan has a wave of passes or more, the 128 x
+//   128 tiles leave a tenth of their waves' slots or more empty, a pass has 1,024 inputs or more (32
+//   stages: a shorter one's fixed cost outweighs the fill) and the units left are fewer than the
+//   slots (a unit a CTA) or 4 groups a slot or more (a share of a group or two costs nearly a pass);
+//   a SwiGLU where its units fill half a wave of passes. Where any of these fails the tiles (a
+//   SwiGLU: the portable form) ran as fast or faster in #956's timed sessions (RTX 5090, us a chunk,
+//   form against tiles): a GDN out projection at 2,048 tokens with no wave of passes, 6,983 against
+//   6,676; a qkv at 16,384 with the tiles' waves 0.96 full, 82,159 against 81,619; the mix's up
+//   product (256 inputs) at 2,048, 5,864 against 5,209; the shared expert's down (512 inputs) at
+//   4,096, 2,446 against 2,366; Flash-Next's GDN z at 2,048 (2 units a slot left), 13,600 against
+//   12,560; the portable SwiGLU at 1,024 units, 2,724 against 3,540, but 5,400 against 4,645 at
+//   2,048. The products of one x in one launch take the form at every width.
 inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t b_rows, uint32_t cols,
                                             uint32_t tokens, bool swiglu) {
   const uint64_t groups = (static_cast<uint64_t>(tokens) + kFp8SharesGroupTokens - 1) / kFp8SharesGroupTokens;
@@ -215,7 +218,9 @@ inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_
   const uint64_t tile_m = kFp8LinearTileTokens[kFp8LinearTile128x128], tile_n = kFp8LinearTileOutputs[kFp8LinearTile128x128];
   const uint64_t tiles = (static_cast<uint64_t>(b_rows) + tile_n - 1) / tile_n * ((static_cast<uint64_t>(tokens) + tile_m - 1) / tile_m);
   const uint64_t tile_slots = (tiles + slots - 1) / slots * slots;
-  p.takes = swiglu ? 2 * units >= pass_units : full > 0 && tiles * 10 < tile_slots * 9;
+  const bool short_left = rest < slots || rest >= 4 * slots;
+  p.takes = swiglu ? 2 * units >= pass_units
+                   : full > 0 && tiles * 10 < tile_slots * 9 && cols >= 1024 && short_left;
   return p;
 }
 

@@ -160,8 +160,9 @@ void fp8_linear_case() {
 // 340 and 72); `full` is floor(units / (slots x 8)) whole waves of a pass (8 units) a CTA, then the
 // units left over min(left, slots) CTAs; the band the most whole passes of 8 groups whose x (32 x
 // cols bytes a group) fits half the L2, at least 8, at most every group; a single product takes the
-// form where `full` is not 0 and its 128 x 128 tiles fill less than nine tenths of their waves' slots
-// (tiles x 10 < ceil(tiles / slots) x slots x 9), a SwiGLU where 2 x units >= slots x 8. Half the L2 is 50,331,648 bytes
+// form where `full` is not 0, its 128 x 128 tiles fill less than nine tenths of their waves' slots
+// (tiles x 10 < ceil(tiles / slots) x slots x 9), cols >= 1,024 and the units left are fewer than the
+// slots or 4 x slots or more; a SwiGLU where 2 x units >= slots x 8. Half the L2 is 50,331,648 bytes
 // on the RTX 5090 (768 groups of 2,048 inputs, 384 of 4,096, 608 of 2,560), 16,777,216 on the 36-SM
 // card (256, 128, 200).
 void fp8_linear_shares_case() {
@@ -178,6 +179,12 @@ void fp8_linear_shares_case() {
       // at 16,384 8,192 of 8,500 (0.96).
       {kCards[0], 2, 8192, 2048, 2048, false, 1052, 1020, 128, true, "GDN qkv, 2,048: 3 waves of passes, 32 left"},
       {kCards[0], 2, 8192, 2048, 16384, false, 8416, 8160, 768, false, "GDN qkv, 16,384: the tiles' waves 0.96 full"},
+      // The GDN's z at 2,048 tokens: 4,096 units, a wave of passes, 1,376 left (4.05 a slot); Flash-Next's
+      // (6,144 rows, 2,560 inputs): 6,144 units, 2 waves, 704 left (2.07 a slot), not taken.
+      {kCards[0], 2, 4096, 2048, 2048, false, 680, 340, 128, true, "GDN z, 2,048: 1,376 units left, 4 a slot"},
+      {kCards[0], 2, 6144, 2560, 2048, false, 1020, 680, 128, false, "Flash-Next GDN z, 2,048: 704 left, 2 a slot"},
+      // The mix's up product (8,192 rows over 256 inputs) at 1,024 tokens: a wave of passes, but 8 stages.
+      {kCards[0], 2, 8192, 256, 1024, false, 680, 340, 64, false, "the mix's up product: 256 inputs, not taken"},
       // Qwen4-35B-A3B's GDN qkv|z|a|b in one launch: 97 tiles x 128 groups at 2,048 tokens (as a single
       // product its 1,552 tiles would fill 0.91 of 1,700 slots: one launch takes the form whatever that says).
       {kCards[0], 2, 12352, 2048, 2048, false, 1700, 1360, 128, false, "GDN qkv|z|a|b, 2,048: 4 waves of passes, 1,536 units left"},
