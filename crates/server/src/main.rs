@@ -240,6 +240,8 @@ async fn main() {
         prefill_chunk_solo: _,
         // GitHub #935: read through `EngineShape`, like the solo width.
         prefill_chunk_solo_wait: _,
+        // GitHub #946: and so is the solo read's wait bound.
+        prefill_solo_wait_ms: _,
         decode_share_percent: _,
         overtake_share_percent: _,
         overtake_max_passes: _,

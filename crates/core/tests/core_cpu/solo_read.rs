@@ -1,0 +1,311 @@
+//! GitHub #946 (spec #954, decisions D and F): Qwen4-35B-A3B's solo read. A
+//! read's first span is the prefill chunk, a span wider than the chunk starts
+//! on the 2,048-token grid its widths are proven on, and under `auto` each
+//! span after the first takes the widest proven width whose time, predicted
+//! from the read's own timed spans, fits the wait bound
+//! (`ignis_core::solo_read`).
+//!
+//! The speeds are the measured ones of a Qwen4-35B-A3B read at the 16 GB
+//! plan, as a span's time `a + n * (r0 + r1 * context)` for `n` tokens:
+//! - **the RTX 5090** (trellis, 170 SMs): #926's finding, main, 65,536
+//!   tokens in 2,048-token chunks in 5.695 s, 178 ms a chunk; #947's
+//!   baseline (`.scratch/954/report-947.md`, 9dd6d52d, at 16,384), its
+//!   65,536-token read 3,477 ms and its 254,000-token one 13,881 ms, 869
+//!   and 896 ms a 16,384-token span: `a` 80 ms, `r0` 48 us, `r1` 0.0173 ns;
+//! - **a 36-SM card** (the RTX 5060 Ti 16 GB, #926's finding's projection
+//!   for the candidate): 65,536 tokens at 2,048 in 18.7 s, 584 ms a chunk,
+//!   at 4,096 in 16.0 s, 1,000 ms a span; 254,000 tokens at 4,096 in 71.3 s,
+//!   1,150 ms a span: `a` 168 ms, `r0` 190.7 us, `r1` 0.385 ns.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ignis_core::compute::{QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};
+use ignis_core::scheduler::{Compute, DecodeJob, DecodeOutcome, PrefillJob, PrefillOutcome};
+use ignis_core::solo_read::{SoloAdapt, SoloRead, SpanTimes};
+use ignis_core::types::{ComputeError, DecodeParams, RequestClass, RequestInput, RequestState, SchedEvent};
+use ignis_core::{Clock, ConcreteScheduler, MockCompute, Scheduler, SchedulerConfig};
+
+/// The served prefill chunk, and the 16 GB plan's solo width.
+const CHUNK: u32 = 2048;
+const SOLO: u32 = 16_384;
+/// Decision D: the wait bound's default, 1 s.
+const WAIT: Duration = Duration::from_millis(1000);
+
+/// A card's speed reading a Qwen4-35B-A3B prompt at the 16 GB plan: a
+/// span's fixed time (the copies of the experts it misses, its launches)
+/// and its time a token at a context of `context` tokens.
+#[derive(Debug, Clone, Copy)]
+struct Speed {
+    fixed_us: f64,
+    per_token_us: f64,
+    per_token_per_context_us: f64,
+}
+
+/// The RTX 5090 held to the 16 GB plan, the trellis file.
+const RTX_5090: Speed = Speed { fixed_us: 80_000.0, per_token_us: 48.0, per_token_per_context_us: 0.0173e-3 };
+/// A 36-SM 16 GB card, projected.
+const SM_36: Speed = Speed { fixed_us: 168_000.0, per_token_us: 190.7, per_token_per_context_us: 0.385e-3 };
+
+impl Speed {
+    /// A span of `tokens` tokens from `start`, its rows at the span's middle context.
+    fn span(&self, start: u32, tokens: u32) -> Duration {
+        let middle = f64::from(start) + f64::from(tokens) / 2.0;
+        let us = self.fixed_us + f64::from(tokens) * (self.per_token_us + self.per_token_per_context_us * middle);
+        Duration::from_secs_f64(us / 1e6)
+    }
+}
+
+/// `auto`'s rule at the 16 GB plan: the proven widths, the bound `wait`, and
+/// #935's ratio at `percent` of the chunk as the fallback.
+fn auto(wait: Duration, percent: u32) -> SoloRead {
+    let widths: Vec<u32> = QWEN4_PROVEN_SOLO_WIDTHS.iter().copied().filter(|&w| w > CHUNK && w <= SOLO).collect();
+    let fallback = widths.iter().copied().filter(|&w| u64::from(w) * 100 <= u64::from(CHUNK) * u64::from(percent)).max();
+    SoloRead {
+        grid: QWEN4_PROVEN_SOLO_GRID,
+        adapt: Some(SoloAdapt { widths, wait, fallback: fallback.unwrap_or(CHUNK) }),
+    }
+}
+
+/// The spans `(start, tokens)` timed at `speed`.
+fn timed(speed: Speed, spans: &[(u32, u32)]) -> SpanTimes {
+    let mut times = SpanTimes::default();
+    for &(start, tokens) in spans {
+        times.record(tokens, speed.span(start, tokens));
+    }
+    times
+}
+
+#[test]
+fn a_read_starts_at_the_chunk_and_a_wide_span_starts_on_the_grid() {
+    let rule = auto(WAIT, 200);
+    let none = SpanTimes::default();
+    // A read's first span: the chunk, whatever the bound would allow.
+    assert_eq!(rule.span_width(CHUNK, SOLO, 0, 65_536, &none), CHUNK);
+    // After a reused prefix of 59,968 tokens: the chunk cut to the grid, so the next may be wide.
+    assert_eq!(rule.span_width(CHUNK, SOLO, 59_968, 5_000, &none), 61_440 - 59_968);
+    // One that ends within the chunk is not cut.
+    assert_eq!(rule.span_width(CHUNK, SOLO, 59_968, 2_000, &none), CHUNK);
+    // Timed, but off the grid (an image cut the span before): narrow, to the grid.
+    let times = timed(RTX_5090, &[(0, CHUNK)]);
+    assert_eq!(rule.span_width(CHUNK, SOLO, 3_000, 30_000, &times), 4_096 - 3_000);
+    // A 1,024-token chunk: no span is wide before the grid's first point.
+    assert_eq!(rule.span_width(1024, SOLO, 1024, 30_000, &timed(RTX_5090, &[(0, 1024)])), 1024);
+    // A 4,096-token chunk ends on the grid uncut.
+    assert_eq!(rule.span_width(4096, SOLO, 0, 30_000, &none), 4096);
+    // A width the operator named: the chunk first, then the named width from the grid on.
+    let named = SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, adapt: None };
+    assert_eq!(named.span_width(CHUNK, 8192, 0, 30_000, &none), CHUNK);
+    assert_eq!(named.span_width(CHUNK, 8192, CHUNK, 28_000, &times), 8192);
+    assert_eq!(named.span_width(CHUNK, 8192, 3_000, 27_000, &times), 4_096 - 3_000);
+}
+
+#[test]
+fn the_width_follows_the_measured_speed_the_context_and_the_bound() {
+    let rule = auto(WAIT, 200);
+    let adapt = rule.adapt.clone().expect("auto");
+    let width = |times: &SpanTimes, at: u32| rule.span_width(CHUNK, SOLO, at, 200_000, times);
+
+    // The RTX 5090: its first chunk in 178 ms. 8,192 at that time a token
+    // (712 ms) fits the bound, 12,288 (1,068 ms) does not.
+    let first = timed(RTX_5090, &[(0, CHUNK)]);
+    assert_eq!(width(&first, CHUNK), 8192);
+    // 8,192 timed: the line through both spans says 12,288 takes 671 ms,
+    // and 16,384 at 8,192's time a token 948 ms: 16,384.
+    let second = timed(RTX_5090, &[(0, CHUNK), (CHUNK, 8192)]);
+    let line = adapt.predicted(CHUNK, &second, 12_288).unwrap();
+    assert!(line > Duration::from_millis(650) && line < Duration::from_millis(690), "{line:?}");
+    assert_eq!(width(&second, 10_240), SOLO);
+    // At 16,384 from then on, to 250,000 tokens of context: 935 ms there.
+    let late = timed(RTX_5090, &[(0, CHUNK), (CHUNK, 8192), (229_376, SOLO)]);
+    assert!(late.latest().unwrap().took < WAIT, "{late:?}");
+    assert_eq!(width(&late, 245_760), SOLO);
+    // A tighter bound, 500 ms: 8,192 (474 ms) and never wider.
+    let tight = auto(Duration::from_millis(500), 200);
+    assert_eq!(tight.span_width(CHUNK, SOLO, CHUNK, 200_000, &first), 4096, "at the first chunk's time a token");
+    assert_eq!(tight.span_width(CHUNK, SOLO, 10_240, 200_000, &second), 8192);
+
+    // A 36-SM card: its first chunk in 559 ms, 4,096 at that time a token
+    // 1,118 ms: refused by the rate, admitted by #935's ratio (200%) as the
+    // fallback, the chunk's own time within the bound.
+    let first = timed(SM_36, &[(0, CHUNK)]);
+    assert_eq!(width(&first, CHUNK), 4096);
+    assert_eq!(auto(WAIT, 100).span_width(CHUNK, SOLO, CHUNK, 200_000, &first), CHUNK, "a ratio of 100 falls back to the chunk");
+    // 4,096 timed (955 ms): 8,192 on the line 1,750 ms. 4,096 again.
+    let second = timed(SM_36, &[(0, CHUNK), (CHUNK, 4096)]);
+    assert_eq!(width(&second, 6144), 4096);
+    // Past about 32,000 tokens of context a 4,096-token span outgrows the
+    // bound: the width narrows to the chunk, 756 ms at 250,000 tokens.
+    let late = timed(SM_36, &[(0, CHUNK), (CHUNK, 4096), (34_816, 4096)]);
+    assert!(late.latest().unwrap().took > WAIT, "{late:?}");
+    assert_eq!(width(&late, 38_912), CHUNK);
+    let narrowed = timed(SM_36, &[(0, CHUNK), (34_816, 4096), (38_912, CHUNK)]);
+    assert_eq!(width(&narrowed, 40_960), CHUNK, "the line through 4,096's span holds it at the chunk");
+    assert!(SM_36.span(247_808, CHUNK) < WAIT);
+    // A bound of 2 s: 8,192 (1,750 ms) one width past the widest timed, 12,288 not.
+    assert_eq!(auto(Duration::from_secs(2), 200).span_width(CHUNK, SOLO, 6144, 200_000, &second), 8192);
+}
+
+/// A `Compute` whose prefill calls take a card's [`Speed`] on a hand-driven
+/// clock, recording each call's time, and whose rounds take 10 ms.
+struct SpanCompute {
+    inner: MockCompute,
+    speed: Speed,
+    micros: Arc<AtomicU64>,
+    calls: Mutex<Vec<Duration>>,
+}
+
+impl Compute for SpanCompute {
+    fn prefill_step(&self, jobs: &[PrefillJob]) -> Result<Vec<PrefillOutcome>, ComputeError> {
+        let took: Duration = jobs.iter().map(|job| self.speed.span(job.start_position, job.tokens.len() as u32)).sum();
+        self.micros.fetch_add(took.as_micros() as u64, Ordering::SeqCst);
+        self.calls.lock().unwrap().push(took);
+        self.inner.prefill_step(jobs)
+    }
+    fn decode_step(&self, jobs: &[DecodeJob]) -> Result<Vec<DecodeOutcome>, ComputeError> {
+        self.micros.fetch_add(10_000, Ordering::SeqCst);
+        self.inner.decode_step(jobs)
+    }
+}
+
+/// A scheduler at the 16 GB plan's widths under `read`, over a card of `speed`.
+fn served(speed: Speed, read: Option<SoloRead>) -> (ConcreteScheduler, Arc<SpanCompute>) {
+    served_with(speed, read, 0.0)
+}
+
+/// [`served`] at an overtake share of `overtake_share`.
+fn served_with(speed: Speed, read: Option<SoloRead>, overtake_share: f64) -> (ConcreteScheduler, Arc<SpanCompute>) {
+    let micros = Arc::new(AtomicU64::new(0));
+    let compute =
+        Arc::new(SpanCompute { inner: MockCompute::new(), speed, micros: micros.clone(), calls: Mutex::new(Vec::new()) });
+    let base = Instant::now();
+    let clock: Clock = Arc::new(move || base + Duration::from_micros(micros.load(Ordering::SeqCst)));
+    let sched = ConcreteScheduler::with_config(
+        SchedulerConfig {
+            model: "qwen4-35b-a3b".into(),
+            kv_page_tokens: 64,
+            max_sequence_tokens: 1 << 20,
+            kv_capacity_pages: 1 << 14,
+            serving_chunk_tokens: CHUNK,
+            solo_chunk_tokens: Some(SOLO),
+            solo_read: read,
+            overtake_share,
+            // No publish or capture cuts: the spans are the read's alone.
+            prompt_reuse: false,
+            retained_slots: 0,
+            ..SchedulerConfig::default()
+        },
+        compute.clone(),
+    )
+    .with_clock(clock);
+    (sched, compute)
+}
+
+fn prompt(tokens: u32) -> RequestInput {
+    salted(tokens, 0)
+}
+
+/// A prompt of `tokens` tokens of its own, `salt` apart from another's.
+fn salted(tokens: u32, salt: u32) -> RequestInput {
+    RequestInput {
+        decision: None,
+        multimodal: None,
+        opener_tokens: None,
+        user_turn_tokens: None,
+        system_block_tokens: None,
+        reuse_boundaries: Vec::new(),
+        model: "qwen4-35b-a3b".into(),
+        tokens: (0..tokens).map(|i| 1 + (i + 7 * salt) % 1000 + 1000 * salt).collect(),
+        params: DecodeParams { max_tokens: Some(1), ..DecodeParams::default() },
+        constrained: None,
+        forced_literal: None,
+        grammar: None,
+        warm_up: false,
+    }
+}
+
+/// The spans a lone prompt of `tokens` tokens is read in, as `(width, solo)`.
+fn read_alone(sched: &mut ConcreteScheduler, tokens: u32) -> Vec<(u32, bool)> {
+    let id = sched.submit(prompt(tokens), RequestClass::Agent).unwrap();
+    let mut spans = Vec::new();
+    while sched.request_state(id) != Some(RequestState::Done) {
+        for event in sched.advance() {
+            if let SchedEvent::PrefillChunk { request, chunk_tokens, solo, .. } = event
+                && request == id
+            {
+                spans.push((chunk_tokens, solo));
+            }
+        }
+    }
+    spans
+}
+
+#[test]
+fn a_lone_read_widens_from_its_first_chunk_as_its_spans_are_timed() {
+    // The RTX 5090: 2,048, 8,192, then 16,384 to the end, every span within the bound.
+    let (mut sched, compute) = served(RTX_5090, Some(auto(WAIT, 200)));
+    let spans = read_alone(&mut sched, 65_536);
+    assert_eq!(
+        spans,
+        [(CHUNK, false), (8192, true), (SOLO, true), (SOLO, true), (SOLO, true), (6144, true)],
+        "{:?}",
+        compute.calls.lock().unwrap()
+    );
+    assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT));
+
+    // A 36-SM card: 2,048, then 4,096 while it fits, the chunk once the context outgrows it.
+    let (mut sched, compute) = served(SM_36, Some(auto(WAIT, 200)));
+    let spans = read_alone(&mut sched, 65_536);
+    let calls = compute.calls.lock().unwrap().clone();
+    assert_eq!(spans[0], (CHUNK, false), "{spans:?}");
+    // 4,096 from 2,048 to 34,816 tokens: the span from 30,720 takes 1,000.8 ms, past the bound by its context's growth.
+    let wide = spans[1..].iter().take_while(|&&span| span == (4096, true)).count();
+    assert_eq!(wide, 8, "{spans:?}");
+    assert!(spans[1 + wide..].iter().all(|&span| span == (CHUNK, false)), "never wide again: {spans:?}");
+    assert_eq!(spans.iter().map(|&(width, _)| width).sum::<u32>(), 65_536);
+    // Every span within the bound but the one whose context outgrew it, by that context's growth alone.
+    let over: Vec<_> = calls.iter().filter(|&&took| took > WAIT).collect();
+    assert!(over.len() <= 1 && over.iter().all(|&&took| took < WAIT + Duration::from_millis(10)), "{calls:?}");
+
+    // A width the operator named: the chunk first, then the named width, the
+    // last span the rest of the prompt.
+    let (mut sched, _) = served(SM_36, Some(SoloRead { grid: QWEN4_PROVEN_SOLO_GRID, adapt: None }));
+    assert_eq!(read_alone(&mut sched, 20_480), [(CHUNK, false), (SOLO, true), (CHUNK, true)]);
+    // With no solo read's rules (the 27B, Flash-Next): the solo width from the first token, as before.
+    let (mut sched, _) = served(SM_36, None);
+    assert_eq!(read_alone(&mut sched, 20_480), [(SOLO, true), (4096, true)]);
+}
+
+#[test]
+#[should_panic(expected = "adaptive solo widths")]
+fn an_adaptive_width_past_the_solo_width_is_refused() {
+    let mut read = auto(WAIT, 200);
+    read.adapt.as_mut().unwrap().widths.push(32_768);
+    served(RTX_5090, Some(read));
+}
+
+#[test]
+fn a_request_that_arrives_during_a_read_overtakes_it_from_its_first_chunk() {
+    // A 5,000-token prompt that arrives while 65,536 are read on the RTX 5090,
+    // after the read's first two spans: it overtakes at the read's next span
+    // boundary, its first span at the chunk and the rest as a span of its own
+    // read, timed from that first one; the long read resumes after it.
+    let (mut sched, _) = served_with(RTX_5090, Some(auto(WAIT, 200)), 0.25);
+    let long = sched.submit(prompt(65_536), RequestClass::Agent).unwrap();
+    sched.advance();
+    sched.advance();
+    let short = sched.submit(salted(5_000, 1), RequestClass::Interactive).unwrap();
+    let mut spans = Vec::new();
+    while sched.request_state(short) != Some(RequestState::Done) {
+        for event in sched.advance() {
+            if let SchedEvent::PrefillChunk { request, chunk_tokens, solo, .. } = event
+                && request == short
+            {
+                spans.push((chunk_tokens, solo));
+            }
+        }
+    }
+    assert_eq!(spans, [(CHUNK, false), (2952, true)]);
+    assert_ne!(sched.request_state(long), Some(RequestState::Done), "the long read resumes after it");
+}
