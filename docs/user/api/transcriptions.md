@@ -73,7 +73,9 @@ speech_unavailable`, with the same reason and **no `Retry-After`**: waiting
 changes nothing.
 
 **Requirements.** A CPU with AVX2, and 1.4 GB (0.6B) to 3.1 GB (1.7B Q8_0) of
-RAM while the model is in use, nothing once it is unloaded. On a 4-core
+RAM while the model is in use, nothing once it is unloaded. AVX2 is x86-64's
+minimum; from 0.12.0 an aarch64 host runs the model on NEON kernels of its own,
+which the architecture always has. On a 4-core
 container sharing a desktop CPU's memory the 1.7B Q4_K_M model ran at 3.0 times
 real time; a budget 4-core with slower RAM can fall under 2. The fallback for a
 weak CPU is `speech.model: qwen3-asr-0.6b`.

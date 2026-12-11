@@ -100,6 +100,13 @@ what closing it took (ADR 0115):
    provide. There is still no ARM release archive or container image — the
    [Containerfile](../../../Containerfile) names `linux/amd64` — so on a Spark
    ignis is built, not pulled.
+
+   Speech was the one piece that refused aarch64: its quantized kernels were
+   AVX2-only, and the CPU executor answered with "the CPU lacks AVX2". A NEON
+   kernel family now carries the same matmul tiles and quantizers,
+   bit-identical to the scalar reference — NEON is the architecture's baseline,
+   so there is nothing to detect and nothing to refuse — and the speech model,
+   with the diarizer that computes on it, serves on a Spark.
 3. **NVML memory query — closed with a fallback.** On the Spark's unified
    memory NVML reports no memory at all (`nvmlDeviceGetMemoryInfo` answers not
    supported; `nvidia-smi` shows N/A), and the start refuses where the free

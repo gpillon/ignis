@@ -1,6 +1,6 @@
 //! Acceptance 9: every op within a threshold of an fp64 reference at the
-//! model's real geometry, scalar and AVX2, each with a negative control (a
-//! plausible wrong variant) that the same check rejects.
+//! model's real geometry, scalar and the AVX2 or NEON path, each with a
+//! negative control (a plausible wrong variant) that the same check rejects.
 
 use super::*;
 use crate::cpu::{select, Features};
@@ -15,7 +15,7 @@ fn isas() -> Vec<Isa> {
     let mut v = vec![Isa::scalar()];
     match select(Features::detect()) {
         Ok(isa) => v.push(isa),
-        Err(_) => eprintln!("SKIP: this CPU lacks AVX2; only the scalar ops are checked"),
+        Err(_) => eprintln!("SKIP: this CPU lacks the AVX2 or NEON kernels; only the scalar ops are checked"),
     }
     v
 }
