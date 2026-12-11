@@ -52,6 +52,7 @@
 #include <cuda_runtime.h>
 
 #include <string>
+#include <type_traits>
 
 namespace ignis_image {
 namespace {
@@ -132,7 +133,13 @@ struct GemmArgs {
   int segments;
   int tokens, cols;
   int m_tiles, n_tiles;          // n_tiles: every segment's, in order
+  // The 4 bytes the pointers' alignment leaves after n_tiles, written: a graph node's copy of the argument
+  // holds every byte, and the prefill graphs' readiness check compares them all (padding would carry the
+  // launching frame's stack: GitHub #956's Fp8PersistentArgs).
+  int unused = 0;
 };
+static_assert(std::has_unique_object_representations_v<GemmSegment> && std::has_unique_object_representations_v<GemmArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // MODE (a YMode) and SEGMENTED are template parameters, not branches: the one-segment BF16 or fp32
 // instantiation is the kernel as it was before GitHub #341, instruction for instruction. SIZED

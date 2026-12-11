@@ -1021,6 +1021,137 @@ void persistent_case(ninfer::DeviceArena &scratch) {
               "route) and the five shapes on 36 CTAs: %s\n", g_failed == 0 ? "the oracle's bytes" : "FAILURES above");
 }
 
+// Spec #954's race sweep: up to 4 copies of `n[k]` words of `src[k]` into `dst[k]`, its dependents let
+// launch at entry, the copies after `wait_ns` (test_fp8_linear.cu's late_copies).
+struct LateWords {
+  const uint32_t *src[4];
+  uint32_t *dst[4];
+  std::size_t n[4];
+  int count;
+};
+__global__ void late_words(LateWords c, unsigned long long wait_ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+  unsigned long long start = 0, now = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  } while (now - start < wait_ns);
+  for (int k = 0; k < c.count; ++k) {
+    for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < c.n[k];
+         i += gridDim.x * static_cast<std::size_t>(blockDim.x)) {
+      c.dst[k][i] = c.src[k][i];
+    }
+  }
+}
+
+// The words of `a` and `b` (`n` each) that differ, added to `*count`.
+__global__ void differing_words(const uint32_t *a, const uint32_t *b, std::size_t n, unsigned long long *count) {
+  unsigned long long d = 0;
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += gridDim.x * static_cast<std::size_t>(blockDim.x)) {
+    d += a[i] != b[i] ? 1 : 0;
+  }
+  if (d != 0) atomicAdd(count, d);
+}
+
+// Spec #954's race sweep (GitHub #957): the persistent form's MMA warps each gave its stage back (the
+// empty barrier's arrive) before its last ldmatrix of the stage had landed, as fp8_linear's persistent
+// form did (#956), so the loaders' next TMA boxes could overwrite the rows under the read. The three
+// dense products at `tokens` rows back to back, `iterations` times, each iteration behind a late copy of
+// their codes and scales from one of two inputs (alternating), on the named persistent tiles (both
+// walks, alternating; TMA boxes, the default), the first a programmatic dependent of the copy, the
+// others of the product before; every output compared on the device with the 128 x 256 tile's bytes
+// on the same input. On the kernel without the release store none of 7,000 iterations differed in the run
+// that added this arm: the store is the PTX memory model's order (an mbarrier's release does not order
+// generic-proxy reads before the async proxy's TMA writes), not a failure seen here; a race, so a green
+// run promises nothing.
+void persistent_back_to_back(int32_t tokens, int iterations) {
+  const auto t = static_cast<uint32_t>(tokens);
+  const int32_t widths[2] = {2048, 4096};
+  const auto width = [&](int32_t cols) { return cols == widths[0] ? 0 : 1; };
+  // codes[3 * w + h], scales alike: width w's input h (0, 1) and (2) the one the products read.
+  std::vector<std::unique_ptr<Device>> codes, scales;
+  for (int w = 0; w < 2; ++w) {
+    for (int h = 0; h < 3; ++h) {
+      codes.push_back(std::make_unique<Device>(static_cast<std::size_t>(tokens) * widths[w]));
+      scales.push_back(std::make_unique<Device>(static_cast<std::size_t>(tokens) * 4));
+    }
+    for (int h = 0; h < 2; ++h) {
+      const auto x = activations(tokens, widths[w], 0x9540U + static_cast<uint32_t>(2 * w + h));
+      Device dx(x.size() * 2);
+      upload(dx, x);
+      check(ignis_image_quantize_tokens(dx.p, t, static_cast<uint32_t>(widths[w]), codes[3 * w + h]->p,
+                                        static_cast<float *>(scales[3 * w + h]->p), nullptr) == 0 &&
+                cudaDeviceSynchronize() == cudaSuccess,
+            std::string("back to back: the quantize runs: ") + ignis_image_gemm_last_error());
+    }
+  }
+  std::vector<std::unique_ptr<Device>> weights, y, want;  // want[2 * s + h]: shape s on input h
+  for (const DenseShape &shape : kDenseShapes) {
+    std::vector<uint8_t> wcodes;
+    std::vector<double> wscale;
+    const auto payload = fp8_payload(shape.rows, shape.cols, 0x954AU + static_cast<uint32_t>(shape.rows + shape.cols), wcodes, wscale);
+    weights.push_back(std::make_unique<Device>(payload.size()));
+    upload(*weights.back(), payload);
+    const std::size_t bytes = static_cast<std::size_t>(tokens) * shape.rows * 2;
+    y.push_back(std::make_unique<Device>(bytes));
+    const int w = width(shape.cols);
+    for (int h = 0; h < 2; ++h) {
+      want.push_back(std::make_unique<Device>(bytes));
+      check(ignis_image_gemm_w8a8_sized(weights.back()->p, static_cast<uint32_t>(shape.rows), static_cast<uint32_t>(shape.cols),
+                                        codes[3 * w + h]->p, static_cast<const float *>(scales[3 * w + h]->p), t,
+                                        want.back()->p, 0, IGNIS_IMAGE_TILE_128X256, 0, nullptr) == 0 &&
+                cudaDeviceSynchronize() == cudaSuccess,
+            std::string("back to back: the 128 x 256 tile runs: ") + ignis_image_gemm_last_error());
+    }
+  }
+  cudaStream_t st = nullptr;
+  cuda_ok(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
+  Device count(sizeof(unsigned long long));
+  cuda_ok(cudaMemset(count.p, 0, sizeof(unsigned long long)), "count");
+  int32_t rc = 0;
+  for (int it = 0; it < iterations; ++it) {
+    const int h = it & 1;
+    const uint32_t tile = ((it >> 1) & 1) != 0 ? IGNIS_IMAGE_TILE_PERSISTENT_BALANCED : IGNIS_IMAGE_TILE_PERSISTENT;
+    LateWords copies{};
+    for (int w = 0; w < 2; ++w) {
+      copies.src[2 * w] = static_cast<const uint32_t *>(codes[3 * w + h]->p);
+      copies.dst[2 * w] = static_cast<uint32_t *>(codes[3 * w + 2]->p);
+      copies.n[2 * w] = static_cast<std::size_t>(tokens) * widths[w] / 4;
+      copies.src[2 * w + 1] = static_cast<const uint32_t *>(scales[3 * w + h]->p);
+      copies.dst[2 * w + 1] = static_cast<uint32_t *>(scales[3 * w + 2]->p);
+      copies.n[2 * w + 1] = static_cast<std::size_t>(tokens);
+    }
+    copies.count = 4;
+    late_words<<<170, 256, 0, st>>>(copies, (it % 3) * 20000ull);
+    cuda_ok(cudaGetLastError(), "late copies");
+    for (std::size_t s = 0; s < 3; ++s) {
+      const DenseShape &shape = kDenseShapes[s];
+      const int w = width(shape.cols);
+      rc |= ignis_image_gemm_w8a8_sized(weights[s]->p, static_cast<uint32_t>(shape.rows), static_cast<uint32_t>(shape.cols),
+                                        codes[3 * w + 2]->p, static_cast<const float *>(scales[3 * w + 2]->p), t, y[s]->p,
+                                        0, tile, 1, st);
+    }
+    for (std::size_t s = 0; s < 3; ++s) {
+      differing_words<<<340, 256, 0, st>>>(static_cast<const uint32_t *>(y[s]->p), static_cast<const uint32_t *>(want[2 * s + h]->p),
+                                           static_cast<std::size_t>(tokens) * kDenseShapes[s].rows / 2,
+                                           static_cast<unsigned long long *>(count.p));
+    }
+  }
+  cuda_ok(cudaStreamSynchronize(st), "sync");
+  cuda_ok(cudaGetLastError(), "back to back");
+  cudaStreamDestroy(st);
+  check(rc == 0, std::string("back to back: the persistent products run: ") + ignis_image_gemm_last_error());
+  unsigned long long differing = 0;
+  cuda_ok(cudaMemcpy(&differing, count.p, sizeof differing, cudaMemcpyDeviceToHost), "download");
+  check(differing == 0, "the persistent form back to back: " + std::to_string(differing) + " words in " +
+                            std::to_string(iterations) + " iterations differ from the 128 x 256 tile's");
+  std::printf("  the persistent form back to back x %d: %d iterations of the three products behind a late copy of their "
+              "codes, %llu words differ from the 128 x 256 tile's\n", tokens, iterations, differing);
+}
+
 // GitHub #957, round 3: the six-bit form's two decodes to E4M3 (f6_rows.cuh's to_e4m3, the staging's, and
 // to_e4m3_f16, the persistent GEMM's FP16 form) write the same codes: every six-bit code at every one of a
 // chunk's 16 places under every shift, in an even and an odd chunk (each chunk's codes packed as
@@ -1487,6 +1618,7 @@ int main() {
       }
     }
     persistent_case(wide);
+    persistent_back_to_back(8192, 7000);  // spec #954's race sweep
     // GitHub #957, round 3: six-bit matrices decoded by the persistent form's loaders.
     f6_decodes_case();
     const int32_t ctas_per_sm = persistent_measured_prepare();

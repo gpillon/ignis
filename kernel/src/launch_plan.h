@@ -838,14 +838,16 @@ inline constexpr uint32_t kFp8PersistentSlabOutputs = 32;
 inline constexpr int32_t kFp8PersistentStageBytes = (128 + 256) * 64;     // A's 128 and B's 256 rows of 64 bytes
 inline constexpr int32_t kFp8PersistentScaleBytes = 2 * (128 * 4 + 256 * 2);  // two tiles' fp32 and BF16 scales
 inline constexpr int32_t kMbarrierBytes = 8;
+inline constexpr int32_t kFp8PersistentReleasedBytes = 32;  // a word each multiplying warp stores before its arrive
 inline constexpr int32_t kFp8PersistentMaxStages = 8;
 // The shared memory CUDA reserves for each CTA on an SM (compute capability 8.0 and up).
 inline constexpr int32_t kSmemReservedPerCta = 1024;
 
-// A ring of `stages` stages' shared memory: the stages, each with its full and empty barrier, and two
-// tiles' scales with a barrier each.
+// A ring of `stages` stages' shared memory: the stages, each with its full and empty barrier, two
+// tiles' scales with a barrier each, and the multiplying warps' release words.
 inline constexpr int32_t fp8_persistent_smem(int32_t stages) {
-  return stages * (kFp8PersistentStageBytes + 2 * kMbarrierBytes) + kFp8PersistentScaleBytes + 2 * kMbarrierBytes;
+  return stages * (kFp8PersistentStageBytes + 2 * kMbarrierBytes) + kFp8PersistentScaleBytes + 2 * kMbarrierBytes +
+         kFp8PersistentReleasedBytes;
 }
 
 // The ring's depth on the card: the most stages (at most kFp8PersistentMaxStages) whose shared memory

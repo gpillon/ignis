@@ -20,10 +20,17 @@
 //   ring        `stages` stages (the plan's: as many as the SM's shared memory holds), each with a full
 //               barrier (the loaders' 128 threads' cp.async.mbarrier.arrive; the six-bit form's, each
 //               thread's arrive after its stores too) and an empty one (each
-//               multiplying warp's arrive after its last ldmatrix of the stage). No CTA-wide barrier: a
+//               multiplying warp's arrive after its ldmatrix of the stage have landed). No CTA-wide barrier: a
 //               warp waits for its stage's bytes alone, and loads the next stage's first fragments while
 //               its last k32 step's MMAs run. A CTA's stages are one sequence across its tiles: the ring's
 //               slot and phase never restart.
+//   release     (spec #954's race sweep) an arrive is not held behind a load still in flight: the stage's
+//               last k32 step's fragments are consumed by MMAs the compiler places after the arrive, so the
+//               arrive could land first and the loader's next boxes overwrite the slot under the read, as
+//               fp8_linear's persistent form did (GitHub #956). Each lane stores a word of every
+//               ldmatrix of the stage (their XOR) to the warp's word past the barriers before the arrive, a
+//               store of the loaded values, which the arrive's release orders: the reads have landed when
+//               the slot goes back.
 //   scales      the tokens' fp32 and the weight rows' BF16 scales of a tile, two tiles' in shared memory,
 //               each with a barrier the multiplying warps arrive on after that tile's stores.
 //   walk        in stride (the default tile's grid and raster, a CTA every grid-th tile), or balanced: the
@@ -94,6 +101,8 @@ static_assert(GemmPersistentConfig::BM == ignis::launch_plan::kFp8PersistentToke
 static_assert(GemmPersistentConfig::WM * GemmPersistentConfig::WN == 8 && GemmPersistentConfig::MI == 4 &&
                   GemmPersistentConfig::NI == 2 * kWarpGroups && GemmPersistentConfig::BK == 64,
               "8 multiplying warps of 64 tokens x four 16-output groups, 64-byte stages");
+static_assert(ignis::launch_plan::kFp8PersistentReleasedBytes == GemmPersistentConfig::WM * GemmPersistentConfig::WN * 4,
+              "a release word each multiplying warp");
 
 // GitHub #957, round 3: the tensor maps of the TMA loader (TMA): A's and B's codes in 64-byte boxes of 128
 // and 32 rows, swizzled by 64 bytes (the default tile's swz: chunk c of row r at c ^ ((r >> 1) & 3) in a
@@ -110,6 +119,9 @@ struct GemmPersistentArgs {
   int work;        // the call's tiles (in stride) or slabs (balanced)
   int slabs;       // a 128-token tile's slabs (balanced)
 };
+static_assert(std::has_unique_object_representations_v<GemmPersistentArgs> &&
+                  std::has_unique_object_representations_v<PersistentMaps>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 __device__ __forceinline__ uint32_t smem_u32(const void *p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -271,11 +283,13 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
   void *const y = p.g.seg[0].y;
   const int rows = p.g.seg[0].rows, tokens = p.g.tokens, cols_i = p.g.cols;
   // [stages x STAGE_BYTES][2 x (BM fp32 + BN BF16) scales][full x stages][empty x stages][scales' x 2]
+  // [a release word each multiplying warp]
   unsigned char *scale_base = smem_raw + stages * C::STAGE_BYTES;
   constexpr int kScaleBytes = C::BM * 4 + C::BN * 2;
   uint64_t *full = reinterpret_cast<uint64_t *>(scale_base + 2 * kScaleBytes);
   uint64_t *empty = full + stages;
   uint64_t *scales_free = empty + stages;
+  uint32_t *const released = reinterpret_cast<uint32_t *>(scales_free + 2);
   auto stage_a = [&](int slot) { return smem_raw + slot * C::STAGE_BYTES; };
   auto stage_b = [&](int slot) { return smem_raw + slot * C::STAGE_BYTES + C::BM * C::BK; };
   auto tile_a_scale = [&](int b) { return reinterpret_cast<float *>(scale_base + b * kScaleBytes); };
@@ -581,8 +595,20 @@ __global__ void __launch_bounds__(kPersistentThreads, 1)
           if (ks + 1 < C::KSTEPS) {
             load_frags(at, ks + 1, af[(ks + 1) & 1], bf[(ks + 1) & 1]);
           } else {
-            // The stage's last ldmatrix is behind this warp: its slot is free for the loader. The next
-            // stage's first fragments load under this step's MMAs.
+            // The stage's last ldmatrix is behind this warp: its slot goes back to the loader once its
+            // reads have landed (the header's release: the store waits for every fragment of the stage,
+            // the arrive for the store). The next stage's first fragments load under this step's MMAs.
+            uint32_t landed = 0;
+            if constexpr (NJ > 0) {
+#pragma unroll
+              for (int f = 0; f < 2; ++f) {
+#pragma unroll
+                for (int mi = 0; mi < C::MI; ++mi) landed ^= af[f][mi][0];
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) landed ^= bf[f][2 * j][0];
+              }
+            }
+            asm volatile("st.shared.b32 [%0], %1;\n" ::"r"(smem_u32(released + warp)), "r"(landed) : "memory");
             __syncwarp();
             if (lane == 0) mbar_arrive(&empty[at]);
             if (++slot == stages) {

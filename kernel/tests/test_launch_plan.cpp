@@ -528,10 +528,11 @@ void fp8_gemm_long_case() {
 
 // GitHub #957, round 2: the FP8 GEMM's persistent form. Its ring holds as many 64-byte stages of 128 A
 // rows and 256 B rows (24,576 bytes, a full and an empty barrier of 8 bytes each) as an SM's shared
-// memory holds beside two tiles' scales (2 x (128 x 4 + 256 x 2) = 2,048 bytes, a barrier each) and the
-// 1,024 bytes CUDA reserves a CTA, at most 8, none below 2: on 100 KiB (102,400 bytes) 4 x 24,592 +
-// 2,064 = 100,432 bytes, and a fifth stage would take 125,024. Its grid is a CTA for each SM (the
-// occupancy the runtime reports for 100,432 bytes: one), no more than the call's work: its tiles of 128
+// memory holds beside two tiles' scales (2 x (128 x 4 + 256 x 2) = 2,048 bytes, a barrier each), the
+// multiplying warps' release words (8 x 4 bytes, spec #954) and the 1,024 bytes CUDA reserves a CTA, at
+// most 8, none below 2: on 100 KiB (102,400 bytes) 4 x 24,592 + 2,064 + 32 = 100,464 bytes, and a fifth
+// stage would take 125,056. Its grid is a CTA for each SM (the
+// occupancy the runtime reports for 100,464 bytes: one), no more than the call's work: its tiles of 128
 // tokens x 256 outputs in stride, its 32-output slabs of each 128-token tile balanced. Where the long
 // product's own rule takes a call (above), the persistent form, on a card whose ring holds two stages and
 // where the kernel runs: balanced where a CTA's share of the slabs is at least 16 (two default tiles), in
@@ -539,12 +540,12 @@ void fp8_gemm_long_case() {
 void fp8_gemm_persistent_case() {
   for (const Card &card : kCards) {
     expect(lp::fp8_persistent_stages(card.record) == 4, at(card, "the persistent ring holds 4 stages"));
-    expect(lp::fp8_persistent_smem(4) == 100432, at(card, "4 stages and the scales take 100,432 bytes"));
+    expect(lp::fp8_persistent_smem(4) == 100464, at(card, "4 stages, the scales and the release words take 100,464 bytes"));
   }
   constexpr lp::DeviceRecord kSmem228{170, 96ll << 20, 228 * 1024, 12, 0};
   constexpr lp::DeviceRecord kSmem48{170, 96ll << 20, 48 * 1024, 12, 0};
-  expect(lp::fp8_persistent_stages(kSmem228) == 8, "228 KiB an SM: 9 stages would fit (224,416 bytes), 8 at most");
-  expect(lp::fp8_persistent_stages(kSmem48) == 0, "48 KiB an SM: one stage (27,680 bytes with the reserve), none");
+  expect(lp::fp8_persistent_stages(kSmem228) == 8, "228 KiB an SM: 9 stages would fit (224,448 bytes), 8 at most");
+  expect(lp::fp8_persistent_stages(kSmem48) == 0, "48 KiB an SM: one stage (27,712 bytes with the reserve), none");
   const struct {
     const Card &card;
     uint32_t tokens, rows;
@@ -565,7 +566,7 @@ void fp8_gemm_persistent_case() {
   };
   for (const auto &c : cases) {
     const lp::Fp8PersistentPlan p = lp::fp8_persistent_plan(c.card.record, 1, c.tokens, c.rows, c.balanced);
-    expect(p.stages == 4 && p.smem == 100432 && p.work == c.work && p.ctas == c.ctas,
+    expect(p.stages == 4 && p.smem == 100464 && p.work == c.work && p.ctas == c.ctas,
            at(c.card, std::string("persistent ") + (c.balanced ? "balanced" : "in stride") + " at " +
                           std::to_string(c.tokens) + " x " + std::to_string(c.rows) + ": work " + std::to_string(c.work) +
                           ", " + std::to_string(c.ctas) + " CTAs; got " + std::to_string(p.work) + ", " +
