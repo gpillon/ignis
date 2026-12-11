@@ -308,6 +308,10 @@ struct FlashNextModel {
     std::size_t chunk_bytes = 0;
     bool after_launch = false;
     bool gated = false;
+    // Filled already (before a fresh exec's first launch), and how: a run after a launch that
+    // failed takes them from the page-locked block instead of filling again.
+    bool filled = false;
+    std::string fill_error;
   };
   LateRows late_rows;
   std::unique_ptr<ninfer::PinnedHostBuffer> late_rows_pinned;

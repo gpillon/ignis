@@ -56,7 +56,8 @@ void PrefillGraphs::fail(const std::string &why) {
 }
 
 int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency,
-                           const std::function<int32_t(std::string *)> &forward, std::string *why) {
+                           const std::function<int32_t(std::string *)> &forward,
+                           const std::function<void()> &before_fresh_launch, std::string *why) {
   // Rule (a): residency's fork joined before the capture begins.
   (void)ignis_residency_join(residency, stream);
   const auto began = std::chrono::steady_clock::now();
@@ -134,6 +135,7 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency,
     counted_.instantiated += 1;
     counted_.exec_bytes += slot->bytes;
     counted_.peak_exec_bytes = std::max(counted_.peak_exec_bytes, counted_.exec_bytes);
+    if (before_fresh_launch) before_fresh_launch();
   } else {
     counted_.updated += 1;
   }

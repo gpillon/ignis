@@ -99,9 +99,10 @@ class PrefillGraphs {
   // `forward` (the chunk's forward on `stream`: 0, or -1 and its error) captured and launched as a
   // graph. 0 when the graph was launched. -1 with *why when it was not: nothing of the chunk was
   // launched, residency's fork is joined and CUDA's last error is clear; the caller runs `forward`
-  // eagerly.
+  // eagerly. GitHub #951: `before_fresh_launch`, when set, runs before the first launch of an exec
+  // just instantiated, which takes tens of ms (its upload) while the card starts on it.
   int32_t run(cudaStream_t stream, ignis_residency *residency, const std::function<int32_t(std::string *)> &forward,
-              std::string *why);
+              const std::function<void()> &before_fresh_launch, std::string *why);
 
   // A chunk whose graph failed ran eagerly and did not fail: the load's graphs are off from now on.
   void fail(const std::string &why);

@@ -466,21 +466,29 @@ bool copy_feature_tap(const FeatureTaps &taps, int32_t layer, const void *x, int
 namespace {
 
 // GitHub #837: the deferred prefill's rows: its source's fill writes the span's into the host block,
-// then the chunk's into the page-locked block they go to the card from. Taken (cleared); an empty
-// string, or what failed.
+// then the chunk's into the page-locked block they go to the card from; once (GitHub #951: a fresh
+// exec's are filled before its launch, which may still fail). An empty string, or what failed.
 std::string fill_late_rows(FlashNextModel &fn) {
-  const FlashNextModel::LateRows late = fn.late_rows;
-  fn.late_rows = FlashNextModel::LateRows{};
-  if (late.source->fill(late.source->context, late.host, late.span_bytes) != 0) return "the source's fill failed";
-  std::memcpy(fn.late_rows_pinned->data(), late.host, late.chunk_bytes);
-  return {};
+  FlashNextModel::LateRows &late = fn.late_rows;
+  if (!late.filled) {
+    late.filled = true;
+    if (late.source->fill(late.source->context, late.host, late.span_bytes) != 0) {
+      late.fill_error = "the source's fill failed";
+    } else {
+      std::memcpy(fn.late_rows_pinned->data(), late.host, late.chunk_bytes);
+    }
+  }
+  return late.fill_error;
 }
 
 // GitHub #837: an eager chunk's rows, filled in line and queued after the launches before the
-// n-gram layer, so the host gathers while the card runs those. An empty string, or what failed.
+// n-gram layer, so the host gathers while the card runs those. Taken (cleared); an empty string, or
+// what failed.
 std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
   const std::size_t bytes = fn.late_rows.chunk_bytes;
-  if (std::string why = fill_late_rows(fn); !why.empty()) return why;
+  const std::string filled = fill_late_rows(fn);
+  fn.late_rows = FlashNextModel::LateRows{};
+  if (!filled.empty()) return filled;
   const cudaError_t err =
       cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), bytes, cudaMemcpyHostToDevice, stream);
   return err == cudaSuccess ? std::string{} : std::string("staging them: ") + cudaGetErrorString(err);
@@ -2096,16 +2104,31 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
         return forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, why, &media);
       };
       std::string graph_error;
-      // GitHub #951: the ticket the graph's gate waits for, armed before its launch.
+      // GitHub #951: the ticket the graph's gate waits for, armed before its launch. The rows are
+      // filled after the launch, while the card runs the launches before the n-gram layer; but an
+      // exec just instantiated takes tens of ms to launch while the card starts on it, so its gate
+      // would wait: its rows are filled first. Delivered whatever the fill did, so the graph runs on
+      // and the chunk fails after it.
       const uint64_t ticket = graphed && late ? fn.late_gate.arm() : 0;
-      const bool ran_graph = graphed && fn.prefill_graphs.run(stream, fn.residency, eager, &graph_error) == 0;
-      if (ran_graph && late) {
-        // The rows while the card runs the launches before the n-gram layer; delivered whatever the
-        // fill did, so the graph runs on and the chunk fails after it.
+      const auto fill_and_deliver = [&] {
         const std::string why = fn.late_rows.gated ? fill_late_rows(fn) : std::string("its graph never asked for them");
         fn.late_gate.deliver(ticket);
-        if (!why.empty()) {
-          error = "layer " + std::to_string(g.ngram_layer) + " n-gram rows: " + why;
+        return why;
+      };
+      std::string late_error;
+      bool delivered = false;
+      const auto before_fresh_launch = [&] {
+        if (!late) return;
+        late_error = fill_and_deliver();
+        delivered = true;
+      };
+      const bool ran_graph =
+          graphed && fn.prefill_graphs.run(stream, fn.residency, eager, before_fresh_launch, &graph_error) == 0;
+      if (ran_graph && late) {
+        if (!delivered) late_error = fill_and_deliver();
+        fn.late_rows = FlashNextModel::LateRows{};
+        if (!late_error.empty()) {
+          error = "layer " + std::to_string(g.ngram_layer) + " n-gram rows: " + late_error;
           return false;
         }
       }
