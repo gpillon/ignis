@@ -2311,10 +2311,14 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     // width, as the server sends a long prompt's, its rows deferred as this span's were. Its forward
     // captured with the scratch arena as the next call's forward finds it (this chunk's scopes
     // closed) and its late rows gated; the next call launches it only if its Key is this one.
+    // Only after a chunk of the load's widest width: a narrower one is a prompt's cut (its next span
+    // the short one at the page its KV publishes at) or a rung of a width that grows, so the chunk
+    // readied would not come.
     const int32_t next_at = position + chunk;
     const uint64_t next_end = static_cast<uint64_t>(next_at) + static_cast<uint64_t>(chunk);
-    if (ok && last && !draws && graphable && fn.prefill_graphs.on() && next_end <= fn.max_context_tokens &&
-        next_end <= ignis_seq_token_capacity(*seq)) {
+    const bool widest_chunk = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
+    if (ok && last && !draws && graphable && widest_chunk && fn.prefill_graphs.on() &&
+        next_end <= fn.max_context_tokens && next_end <= ignis_seq_token_capacity(*seq)) {
       const PrefillGraphs::Key next = chunk_key(next_at, chunk, source != nullptr, fn.program_calls + 1);
       const Batch batch = prompt_batch(next_at, chunk);
       if (next.late) {

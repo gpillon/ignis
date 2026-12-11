@@ -174,10 +174,12 @@ class PrefillGraphs {
   void fail(const std::string &why);
 
   // GitHub #951: a chunk's forward ran eagerly -- not of a graphed shape, its graph failed, or the
-  // graphs are off -- counted beside the graphed ones (ignis_prefill_graph_stats.eager).
+  // graphs are off -- counted beside the graphed ones (ignis_prefill_graph_stats.eager); an exec
+  // readied ahead was not this chunk's, and is dropped.
   void ran_eagerly() {
     counted_.eager += 1;
     running_ = -1;
+    drop_ahead();
   }
 
   // What the graphs did since the load (ignis_prefill_graph_stats).

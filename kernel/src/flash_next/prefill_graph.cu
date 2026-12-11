@@ -348,7 +348,7 @@ void PrefillGraphs::ready_ahead(cudaStream_t stream, ignis_residency *residency,
 namespace {
 
 // A kernel node's argument bytes, each argument's, by its function's parameter layout; false when
-// the runtime cannot name it.
+// the runtime names a parameter the node holds no value for.
 bool kernel_arguments(const cudaKernelNodeParams &p, std::vector<std::pair<std::size_t, const void *>> *out) {
   out->clear();
   for (std::size_t i = 0;; ++i) {
@@ -363,7 +363,8 @@ bool kernel_arguments(const cudaKernelNodeParams &p, std::vector<std::pair<std::
   }
 }
 
-std::string node_difference(cudaGraphNode_t a, cudaGraphNode_t b) {
+// `*compared` counts the argument bytes held to each other, so a check that read none says so.
+std::string node_difference(cudaGraphNode_t a, cudaGraphNode_t b, std::size_t *compared) {
   cudaGraphNodeType ta{};
   cudaGraphNodeType tb{};
   if (cudaGraphNodeGetType(a, &ta) != cudaSuccess || cudaGraphNodeGetType(b, &tb) != cudaSuccess) {
@@ -393,6 +394,7 @@ std::string node_difference(cudaGraphNode_t a, cudaGraphNode_t b) {
         if (xa[i].first != xb[i].first || std::memcmp(xa[i].second, xb[i].second, xa[i].first) != 0) {
           return "kernel argument " + std::to_string(i);
         }
+        *compared += xa[i].first;
       }
       return {};
     }
@@ -466,12 +468,15 @@ std::string graph_difference(cudaGraph_t a, cudaGraph_t b) {
     return "the graphs' nodes unread";
   }
   if (na.size() != nb.size()) return std::to_string(na.size()) + " nodes against " + std::to_string(nb.size());
+  std::size_t compared = 0;
   for (std::size_t i = 0; i < na.size(); ++i) {
-    if (std::string why = node_difference(na[i], nb[i]); !why.empty()) {
+    if (std::string why = node_difference(na[i], nb[i], &compared); !why.empty()) {
       (void)cudaGetLastError();
       return "node " + std::to_string(i) + ": " + why;
     }
   }
+  // A check whose kernels' arguments the runtime named none of compared nothing of them.
+  if (compared == 0 && !na.empty()) return "no kernel's arguments could be read";
   // The edges, as pairs of node indices with their data, in one order.
   using Edge = std::tuple<std::size_t, std::size_t, unsigned, unsigned, unsigned>;
   const auto edges_of = [](cudaGraph_t g, const std::vector<cudaGraphNode_t> &nodes, std::vector<Edge> *out) {
