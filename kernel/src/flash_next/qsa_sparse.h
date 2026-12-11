@@ -160,11 +160,12 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 // with a dense selection, every key up to the row's own. The Staged walk, one split a row at any
 // width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
 // GEMV's projections, other K/V bits); the output gate is gate()'s. A dense selection takes the Dense
-// form (PromptForm), a listed one the PerRow form, or the Pairs form where `batch.prompt_pairs` names
-// it (GitHub #932: the load's IGNIS_FN_PROMPT_PAIRS, read once at load, program.h prompt_pairs_switch).
-// The Pairs form is off by default: with the gathers through L1 its gain at a real prompt's overlap
-// (~60% of a pair's blocks shared) is ~4% of the attention at 2,048 and 4,096 rows and none at 8,192,
-// and it moves bits.
+// form (PromptForm), a listed one the Union form of `batch.prompt_union_rows` rows where it names more
+// than one (GitHub #949: the load's, program.h prompt_union_switch), else the PerRow form, or the Pairs
+// form where `batch.prompt_pairs` names it (GitHub #932: the load's IGNIS_FN_PROMPT_PAIRS, read once at
+// load, program.h prompt_pairs_switch). The Pairs form is off by default: with the gathers through L1
+// its gain at a real prompt's overlap (~60% of a pair's blocks shared) is ~4% of the attention at 2,048
+// and 4,096 rows and none at 8,192, and it moves bits.
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
 // attend_prompt's two forms on a dense selection, the same bits on any call (GitHub #891's follow-up: a
@@ -191,11 +192,32 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           its other row's list, so a call cut at an odd position moves the bits of the pair it cuts.
 //           On a card of compute capability 12.0 or more alone (kernel/src/full_rate.h): elsewhere
 //           attend_prompt_form refuses it by name, and a load never names it.
-// The PerRow form serves any selection, the Dense form a dense one, the Pairs form a listed one.
-enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2 };
+//   Union   GitHub #949, a listed selection: a CTA a KV head's group of `group_rows` consecutive positions
+//           (2, 4 or 8, from a multiple of it), whose rows' 8 query heads each fill 8 of the MMA's rows,
+//           walking the union of their lists in 32-key tiles, so a key the group's rows list is gathered
+//           once for all of them, and scored -inf for a row that does not list it. A key the rows read
+//           from different copies -- [lo - kGqaHqRecentKeys, hi - kGqaHqRecentKeys) (the window's for
+//           some, the far rows' for others) and [lo, hi] (a row's own, the window's for the rows after
+//           it), lo and hi the group's first and last rows in the call -- is walked last, an entry for
+//           each copy. Each row's softmax steps over the union's tiles: the same attention, other bits
+//           than the PerRow form's, but a group with one row in the call walks that row's list's tiles
+//           and has the PerRow form's bits. A group's bits depend on its rows' lists, so a call cut off a
+//           multiple of `group_rows` moves the bits of the group it cuts; served cuts are on the 64-token
+//           grid, which every group size divides. A row below union_first(g) (the dense threshold, down to
+//           that grid) takes the form a dense call takes, Dense by default (set_dense_prompt_form): its
+//           list is every key up to its own (indexer.h), and a cut there may make its call dense, so it
+//           keeps those bits in any call. On a card of compute capability 12.0 or more alone, as Pairs.
+// The PerRow form serves any selection, the Dense form a dense one, the Pairs and Union forms a listed one.
+enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2, Union = 3 };
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
                           const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
-                          cudaStream_t stream);
+                          cudaStream_t stream, int32_t group_rows = 0);
+// GitHub #949: the first position whose rows the Union form groups (qsa_sparse.h, PromptForm): the dense
+// threshold down to the 64-token grid served cuts are on, 2,048 on Qwen4-35B-A3B.
+int32_t union_first(const Geometry &g);
+// GitHub #949: the rows the Union form groups on the current card, its launch plan's (launch_plan.h
+// sparse_union_rows); 1, one row at a time, below compute capability 12.0 (the full-rate rule).
+int32_t union_rows_here();
 // For the benches: the form attend_prompt takes on a dense selection (Dense, the default).
 void set_dense_prompt_form(PromptForm form);
 

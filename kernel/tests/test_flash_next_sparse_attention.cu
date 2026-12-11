@@ -511,41 +511,64 @@ int main() {
     }
   }
 
-  // GitHub #932: a listed prompt call's Pairs form (qsa_sparse.h, PromptForm), past the dense threshold
-  // (first 5,000), each key of three copies with values of its own: the far rows, the window rows, the
-  // call's own rows. A pair's two lists share a fraction of their blocks (all, about 90%, half, none; the
-  // blocks of its first row and of the key kGqaHqRecentKeys before it, where the rows read different
-  // copies, among them), some cut to 0, 1, 31, 33 or 100 tokens, so the union's tiles start and end
-  // anywhere. Calls of 300 rows from an even first, 7 rows from an odd one (its first row's pair's other
-  // row outside it), 7 from an even one (its last row's outside it) and 1 row.
-  //   coded   every K row zero, every V row one-hot at a dimension coding its position, KV head and copy:
-  //           every weight is exactly 1, so each output is exactly the histogram of what its row reads,
-  //           and a wrong copy, a missing, an extra or another row's key moves it by 1/count; both forms;
-  //   values  counter-hash K/V/q, rows of both forms (every third of the 300-row call) against fp64
-  //           attention over their own keys, within reference()'s bound; a row whose pair's other row is
-  //           outside the call has the PerRow form's bits.
+  // GitHub #932, #949: a listed prompt call's Pairs form and its Union form of 2, 4 and 8 rows (qsa_sparse.h,
+  // PromptForm) against its PerRow form, past the dense threshold (first 5,000) and across it (first 2,000), each
+  // key of three copies with values of its own: the far rows, the window rows, the call's own rows. The rows of an
+  // aligned group of 8 share a fraction of their 512 blocks (all, about 90%, half, none; among them the blocks of
+  // the keys its rows read from different copies, its first rows' and the keys kGqaHqRecentKeys before them, where
+  // complete), some lists cut to 0, 1, 31, 33 or 100 tokens, so the unions' tiles start and end anywhere; a row
+  // below 2,051 lists every key up to its own (the indexer's selection there). Calls: 300 rows from 5,000; 7 rows
+  // from an odd first and from an even one; 1 row; 10 rows from 5,007 (at each end a group of every size with one
+  // row in the call); the 300 rows cut at 5,064, a multiple of every group; 100 rows from 2,000 (rows below
+  // union_first).
+  //   coded   every K row zero, every V row one-hot at a dimension coding its position, KV head and copy: every
+  //           weight is exactly 1, so each output is exactly the histogram of what its row reads, and a wrong
+  //           copy, a missing, an extra or another row's key moves it by 1/count; every form;
+  //   values  counter-hash K/V/q, rows of every form (every third of the 300-row call) against fp64 attention
+  //           over their own keys, within reference()'s bound; a row alone in its pair or group in the call, and
+  //           a row below union_first in the Union form, has the PerRow form's bits;
+  //   cuts    the Union form's rows of the 300-row call have the same bits in the two calls cut at 5,064.
   if (ignis::full_rate::f32_accumulate_here()) {
     constexpr int kRecent = static_cast<int>(ninfer::ops::kGqaHqRecentKeys);
     constexpr int kShares[] = {512, 460, 256, 0};
     constexpr int kCuts[] = {0, 1, 31, 33, 100};
-    const std::vector<std::pair<int, int>> calls = {{5000, kMaxRows}, {5001, 7}, {5000, 7}, {5000, 1}};
+    struct Listed {
+      const char *name;
+      sp::PromptForm form;
+      int group;  // the rows whose keys it gathers together
+    };
+    const std::vector<Listed> forms = {{"Pairs", sp::PromptForm::Pairs, 2},
+                                       {"Union of 2", sp::PromptForm::Union, 2},
+                                       {"Union of 4", sp::PromptForm::Union, 4},
+                                       {"Union of 8", sp::PromptForm::Union, 8}};
+    const int union_first = sp::union_first(g);
+    const std::vector<std::pair<int, int>> calls = {{5000, kMaxRows}, {5001, 7}, {5000, 7},  {5000, 1},
+                                                    {5007, 10},       {5000, 64}, {5064, 236}, {2000, 100}};
+    constexpr size_t kWhole = 0, kCutHead = 5, kCutTail = 6;  // the 300-row call and its two halves
     // The copy row x reads key pos from: 0 far, 1 window, 2 own.
     const auto copy_of = [&](int pos, int x) { return pos == x ? 2 : pos >= x - kRecent ? 1 : 0; };
-    // A row's list: 512 blocks, `share` of them its pair's (of the pair's first row qa = x & ~1), the rest its
-    // own, the blocks of qa and qa - kRecent among the pair's where complete; then its incomplete block's tokens.
-    const auto make_pair_list = [&](int x, int share) {
-      const int qa = x & ~1, blocks = (x + 1) / 4;
+    // A row's list: every key up to its own while it has at most 512 blocks; else 512 blocks, `share` of them
+    // its group of 8's (q8 = x & ~7), the blocks of [q8, q8 + 8) and [q8 - kRecent, q8 + 8 - kRecent) among them
+    // where complete, the rest its own; then its incomplete block's tokens.
+    const auto make_group_list = [&](int x, int share) {
+      const int q8 = x & ~7, blocks = (x + 1) / 4;
+      std::vector<int32_t> list;
+      if (blocks <= 512) {
+        for (int t = 0; t <= x; ++t) list.push_back(t);
+        return list;
+      }
       std::set<int> picked;
-      for (const int must : {qa / 4, (qa - kRecent) / 4}) {
-        if (must < blocks) picked.insert(must);
+      for (const int base : {q8, q8 - kRecent}) {
+        for (int b = base / 4; b <= (base + 7) / 4; ++b) {
+          if (b >= 0 && b < blocks) picked.insert(b);
+        }
       }
       for (uint32_t i = 0; static_cast<int>(picked.size()) < share; ++i) {
-        picked.insert(static_cast<int>(hash_u32(kPick + 0x932, static_cast<uint64_t>(qa) * 65536 + i) % blocks));
+        picked.insert(static_cast<int>(hash_u32(kPick + 0x949, static_cast<uint64_t>(q8) * 65536 + i) % blocks));
       }
       for (uint32_t i = 0; picked.size() < 512; ++i) {
-        picked.insert(static_cast<int>(hash_u32(kPick + 0x933, static_cast<uint64_t>(x) * 65536 + i) % blocks));
+        picked.insert(static_cast<int>(hash_u32(kPick + 0x94A, static_cast<uint64_t>(x) * 65536 + i) % blocks));
       }
-      std::vector<int32_t> list;
       for (const int b : picked)
         for (int t = 0; t < 4; ++t) list.push_back(4 * b + t);
       for (int t = blocks * 4; t <= x; ++t) list.push_back(t);
@@ -556,15 +579,27 @@ int main() {
     DeviceBytes d_own(static_cast<size_t>(kMaxRows) * kKvHeads * kHd * 2), d_ownv(d_own.bytes);
     DeviceBytes d_pq(static_cast<size_t>(kMaxRows) * kQHeads * kHd * 2), d_first(4), d_slot(4);
     DeviceBytes d_tokens(static_cast<size_t>(kMaxRows) * kWidth * 4), d_counts(kMaxRows * 4);
-    DeviceBytes per_row_out(d_pq.bytes), pairs_out(d_pq.bytes);
+    DeviceBytes per_row_out(d_pq.bytes), form_out(d_pq.bytes);
     upload(d_slot, std::vector<int32_t>{0});
-    int lone_rows = 0, coded_rows = 0;
+    std::vector<int> alone(forms.size(), 0), below(forms.size(), 0);
+    int coded_rows = 0;
     for (const bool coded : {true, false}) {
-      std::vector<uint16_t> pq(static_cast<size_t>(kMaxRows) * kQHeads * kHd);
-      for (size_t i = 0; i < pq.size(); ++i) pq[i] = coded ? 0 : f32_to_bf16(hash_uniform(kQ + 0x20, i, 3.0F));
-      upload(d_pq, pq);
-      for (const auto &[first, rows] : calls) {
+      // The q rows of position x, whatever the call: row r of a call from `first` is position first + r.
+      const auto q_of = [&](int x, size_t i) {
+        return coded ? uint16_t{0} : f32_to_bf16(hash_uniform(kQ + 0x20, static_cast<uint64_t>(x) * kQHeads * kHd + i, 3.0F));
+      };
+      // Each call's outputs of every form, for the cuts' check.
+      std::vector<std::vector<std::vector<uint16_t>>> outputs(calls.size());
+      for (size_t ci = 0; ci < calls.size(); ++ci) {
+        const auto [first, rows] = calls[ci];
         const int end = first + rows, w = std::max(0, first - kRecent), window_row = std::max(0, end - kRecent);
+        std::vector<uint16_t> pq(static_cast<size_t>(rows) * kQHeads * kHd);
+        for (int r = 0; r < rows; ++r) {
+          for (size_t i = 0; i < static_cast<size_t>(kQHeads) * kHd; ++i) {
+            pq[static_cast<size_t>(r) * kQHeads * kHd + i] = q_of(first + r, i);
+          }
+        }
+        upload(d_pq, pq);
         // Dimension d of copy c of key pos on KV head h, role 0 K or 1 V.
         const auto value = [&](int role, int c, int pos, int h, int d) -> float {
           if (coded) return role == 0 ? 0.0F : d == (pos * 7 + h * 3 + c * 101) % kHd ? 1.0F : 0.0F;
@@ -603,8 +638,8 @@ int main() {
         std::vector<int32_t> tokens(static_cast<size_t>(rows) * kWidth, -1), counts(rows);
         for (int r = 0; r < rows; ++r) {
           const int x = first + r, pair = x >> 1;
-          lists[r] = make_pair_list(x, kShares[pair % 4]);
-          if (pair % 7 == 3) lists[r].resize(std::min<size_t>(lists[r].size(), kCuts[(x / 7) % 5]));
+          lists[r] = make_group_list(x, kShares[(x >> 3) % 4]);
+          if (x >= union_first && pair % 7 == 3) lists[r].resize(std::min<size_t>(lists[r].size(), kCuts[(x / 7) % 5]));
           counts[r] = static_cast<int32_t>(lists[r].size());
           std::copy(lists[r].begin(), lists[r].end(), tokens.begin() + static_cast<size_t>(r) * kWidth);
         }
@@ -626,24 +661,35 @@ int main() {
         const fn::Selection listed{d_tokens.as<int32_t>(), d_counts.as<int32_t>()};
         const size_t out_bytes = static_cast<size_t>(rows) * kQHeads * kHd * 2;
         MOE_CUDA(cudaMemsetAsync(per_row_out.p, 0xFF, out_bytes, stream));
-        MOE_CUDA(cudaMemsetAsync(pairs_out.p, 0xFF, out_bytes, stream));
         SP_OK(sp::attend_prompt_form(sp::PromptForm::PerRow, g, pr, b, d_pq.as<__nv_bfloat16>(), listed,
                                      per_row_out.as<__nv_bfloat16>(), stream));
-        SP_OK(sp::attend_prompt_form(sp::PromptForm::Pairs, g, pr, b, d_pq.as<__nv_bfloat16>(), listed,
-                                     pairs_out.as<__nv_bfloat16>(), stream));
         MOE_CUDA(cudaStreamSynchronize(stream));
         const std::vector<uint16_t> per_row = download<uint16_t>(per_row_out.p, out_bytes / 2);
-        const std::vector<uint16_t> pairs = download<uint16_t>(pairs_out.p, out_bytes / 2);
+        std::vector<std::vector<uint16_t>> &got = outputs[ci];
+        for (const Listed &f : forms) {
+          MOE_CUDA(cudaMemsetAsync(form_out.p, 0xFF, out_bytes, stream));
+          SP_OK(sp::attend_prompt_form(f.form, g, pr, b, d_pq.as<__nv_bfloat16>(), listed,
+                                       form_out.as<__nv_bfloat16>(), stream, f.group));
+          MOE_CUDA(cudaStreamSynchronize(stream));
+          got.push_back(download<uint16_t>(form_out.p, out_bytes / 2));
+        }
         const std::string call = "first " + std::to_string(first) + ", " + std::to_string(rows) + " rows";
-        int bad = 0, lone_moved = 0, checked = 0;
-        double worst[2] = {0.0, 0.0};
+        int bad = 0, checked = 0;
+        std::vector<int> moved(forms.size(), 0);
+        std::vector<double> worst(forms.size() + 1, 0.0);
         for (int r = 0; r < rows; ++r) {
           const int x = first + r;
-          const bool lone = (x ^ 1) < first || (x ^ 1) >= end;
-          if (lone) {
-            const size_t at = static_cast<size_t>(r) * kQHeads * kHd;
-            lone_moved += !std::equal(per_row.begin() + at, per_row.begin() + at + kQHeads * kHd, pairs.begin() + at);
-            lone_rows += !coded;
+          const size_t at = static_cast<size_t>(r) * kQHeads * kHd;
+          // Rows that keep the PerRow form's bits: alone in their pair or group in the call; below union_first.
+          for (size_t fi = 0; fi < forms.size(); ++fi) {
+            const int n = forms[fi].group, g0 = x & ~(n - 1);
+            bool lone = true;
+            for (int y = g0; y < g0 + n; ++y) lone = lone && (y == x || y < first || y >= end);
+            const bool low = forms[fi].form == sp::PromptForm::Union && x < union_first;
+            if ((lone && !low && x >= union_first) || low) {
+              moved[fi] += !std::equal(per_row.begin() + at, per_row.begin() + at + kQHeads * kHd, got[fi].begin() + at);
+              if (!coded) (low ? below : alone)[fi] += 1;
+            }
           }
           if (coded) {
             // The histogram of the dimensions coding what row x reads, over its count (coded_mismatches' rule).
@@ -654,44 +700,70 @@ int main() {
               for (int d = 0; d < kHd; ++d) {
                 const double wd = lists[r].empty() ? 0.0 : want[d] / static_cast<double>(lists[r].size());
                 const double ulp = wd == 0.0 ? 0.0 : std::ldexp(1.0, std::ilogb(wd) - 7);
-                const size_t at = (static_cast<size_t>(r) * kQHeads + h) * kHd + d;
-                bad += !(std::fabs(bf16_to_f32(per_row[at]) - wd) <= ulp);
-                bad += !(std::fabs(bf16_to_f32(pairs[at]) - wd) <= ulp);
+                const size_t i = at + static_cast<size_t>(h) * kHd + d;
+                bad += !(std::fabs(bf16_to_f32(per_row[i]) - wd) <= ulp);
+                for (const std::vector<uint16_t> &f : got) bad += !(std::fabs(bf16_to_f32(f[i]) - wd) <= ulp);
               }
             }
             ++coded_rows;
             continue;
           }
-          if (rows > 8 && r % 3 != 0 && !lone) continue;
+          if (rows > 8 && r % 3 != 0) continue;
           const RowFn reads = [&](int role, int, int pos, int h, double *out) {
             for (int d = 0; d < kHd; ++d) out[d] = bf16_to_f32(f32_to_bf16(value(role, copy_of(pos, x), pos, h, d)));
           };
           const Reference ref = reference(reads, pq, r, 0, lists[r]);
-          for (int form = 0; form < 2; ++form) {
-            const std::vector<uint16_t> &got = form == 0 ? per_row : pairs;
+          for (size_t fi = 0; fi <= forms.size(); ++fi) {
+            const std::vector<uint16_t> &o = fi == 0 ? per_row : got[fi - 1];
             for (size_t i = 0; i < ref.out.size(); ++i) {
-              const double err = std::fabs(bf16_to_f32(got[static_cast<size_t>(r) * kQHeads * kHd + i]) - ref.out[i]);
-              worst[form] = std::max(worst[form], err / ref.bound[i]);
+              const double err = std::fabs(bf16_to_f32(o[at + i]) - ref.out[i]);
+              worst[fi] = std::max(worst[fi], err / ref.bound[i]);
               bad += !(err <= ref.bound[i]);
             }
           }
           ++checked;
         }
         if (coded) {
-          std::printf("  pairs, coded, %s: %d outputs off the exact histogram\n", call.c_str(), bad);
+          std::printf("  listed forms, coded, %s: %d outputs off the exact histogram\n", call.c_str(), bad);
         } else {
-          std::printf("  pairs, values, %s: %d rows, worst error %.3f (PerRow) and %.3f (Pairs) of the bound\n",
-                      call.c_str(), checked, worst[0], worst[1]);
+          std::printf("  listed forms, values, %s: %d rows, worst error of the bound: PerRow %.3f", call.c_str(),
+                      checked, worst[0]);
+          for (size_t fi = 0; fi < forms.size(); ++fi) std::printf(", %s %.3f", forms[fi].name, worst[fi + 1]);
+          std::printf("\n");
         }
-        check(bad == 0, std::string("pairs, ") + (coded ? "coded" : "values") + ", " + call + ": " +
+        check(bad == 0, std::string("listed forms, ") + (coded ? "coded" : "values") + ", " + call + ": " +
                             std::to_string(bad) + " outputs off");
-        check(lone_moved == 0, "pairs, " + call + ": a row whose pair's other row is outside the call moved from "
-                               "the PerRow form's bits");
+        for (size_t fi = 0; fi < forms.size(); ++fi) {
+          check(moved[fi] == 0, std::string("listed forms, ") + forms[fi].name + ", " + call +
+                                    ": a row alone in its group, or below union_first, moved from the PerRow form's bits");
+        }
+      }
+      // The cuts: the 300-row call's rows against the same rows of its two halves, cut at 5,064.
+      for (size_t fi = 0; fi < forms.size(); ++fi) {
+        if (forms[fi].form != sp::PromptForm::Union) continue;
+        const size_t row = static_cast<size_t>(kQHeads) * kHd;
+        const std::vector<uint16_t> &whole = outputs[kWhole][fi];
+        const int head = calls[kCutHead].second;
+        int cut_moved = 0;
+        for (int r = 0; r < kMaxRows; ++r) {
+          const std::vector<uint16_t> &part = r < head ? outputs[kCutHead][fi] : outputs[kCutTail][fi];
+          const size_t at = static_cast<size_t>(r < head ? r : r - head) * row;
+          cut_moved += !std::equal(whole.begin() + r * row, whole.begin() + (r + 1) * row, part.begin() + at);
+        }
+        std::printf("  listed forms, %s, %s: the 300-row call cut at 5,064, %d rows moved\n", forms[fi].name,
+                    coded ? "coded" : "values", cut_moved);
+        check(cut_moved == 0, std::string("listed forms, ") + forms[fi].name +
+                                  ": a call cut at a multiple of its group moved its rows' bits");
       }
     }
-    std::printf("  pairs: %d coded rows exact on both forms, %d lone rows the PerRow form's bits\n", coded_rows,
-                lone_rows);
-    check(lone_rows == 3, "pairs: the calls hold 3 rows whose pair's other row is outside the call");
+    for (size_t fi = 0; fi < forms.size(); ++fi) {
+      std::printf("  listed forms, %s: %d rows alone in their group, %d rows below union_first, the PerRow form's bits\n",
+                  forms[fi].name, alone[fi], below[fi]);
+      check(alone[fi] > 0, std::string("listed forms, ") + forms[fi].name + ": no call holds a row alone in its group");
+      check(forms[fi].form != sp::PromptForm::Union || below[fi] > 0,
+            std::string("listed forms, ") + forms[fi].name + ": no call holds a row below union_first");
+    }
+    std::printf("  listed forms: %d coded rows exact on every form\n", coded_rows);
   }
 #endif
 

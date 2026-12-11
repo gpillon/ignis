@@ -511,6 +511,12 @@ int main() {
     set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
     check(pairs_switch == "(planned)",
           "Flash-Next plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + pairs_switch + "\"");
+    // GitHub #949: nor any Union form, so it plans whatever IGNIS_FN_PROMPT_UNION says.
+    set_environment("IGNIS_FN_PROMPT_UNION", "3");
+    const std::string union_switch = plan(nullptr);
+    set_environment("IGNIS_FN_PROMPT_UNION", nullptr);
+    check(union_switch == "(planned)",
+          "Flash-Next plans whatever IGNIS_FN_PROMPT_UNION says: got \"" + union_switch + "\"");
     check(out.workspace_bytes > 0 && out.decode_graph_bytes > 0 && out.sampling_bytes > 0 &&
               out.activation_bytes > 0 && out.verify_round_bytes == 0 && out.drafter_round_bytes == 0 &&
               out.media_embedding_bytes == 0,
@@ -1074,6 +1080,24 @@ int main() {
       check(pairs == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_PAIRS=1: got \"" + pairs + "\"");
       check(the_27b_pairs_plan == "(planned)",
             "the 27B plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + the_27b_pairs_plan + "\"");
+      // GitHub #949: and IGNIS_FN_PROMPT_UNION, the same way: `3` refuses by name, `0`, `2`, `4` and `8` plan,
+      // and the 27B plans whatever it says.
+      set_environment("IGNIS_FN_PROMPT_UNION", "3");
+      const std::string unknown_union = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_union_plan = plan_27b();
+      std::string unions;
+      for (const char *named : {"0", "2", "4", "8"}) {
+        set_environment("IGNIS_FN_PROMPT_UNION", named);
+        unions += activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      }
+      set_environment("IGNIS_FN_PROMPT_UNION", nullptr);
+      check(unknown_union.find("IGNIS_FN_PROMPT_UNION") != std::string::npos,
+            "an IGNIS_FN_PROMPT_UNION the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_union + "\"");
+      check(unions == "(planned)(planned)(planned)(planned)",
+            "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_UNION=0, 2, 4 and 8: got \"" + unions + "\"");
+      check(the_27b_union_plan == "(planned)",
+            "the 27B plans whatever IGNIS_FN_PROMPT_UNION says: got \"" + the_27b_union_plan + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

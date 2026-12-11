@@ -1080,6 +1080,10 @@ Nvfp4Prompt nvfp4_prompt_switches() {
 
 bool prompt_pairs_switch() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
 
+int32_t prompt_union_switch() {
+  return ignis::named_switch("IGNIS_FN_PROMPT_UNION", -1, {{"0", 0}, {"2", 2}, {"4", 4}, {"8", 8}});
+}
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1511,6 +1515,9 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     fn.prompt_indexer_mma = indexer_mma_switch() && full_rate;
     // GitHub #932: so is IGNIS_FN_PROMPT_PAIRS, on a load whose prompt chunks run the Pairs form.
     fn.prompt_pairs = reads_prompt_pairs(g) && prompt_pairs_switch() && full_rate;
+    // GitHub #949: and IGNIS_FN_PROMPT_UNION; unset, the card's plan (qsa_sparse.h union_rows_here).
+    const int32_t union_rows = reads_prompt_pairs(g) ? prompt_union_switch() : 0;
+    fn.prompt_union_rows = !full_rate ? 0 : union_rows < 0 ? sparse::union_rows_here() : union_rows;
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
@@ -1933,6 +1940,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       batch.indexer_mma = fn.prompt_indexer_mma;
       // GitHub #932: a listed attention call attends its rows in pairs under the load's switch.
       batch.prompt_pairs = fn.prompt_pairs;
+      batch.prompt_union_rows = fn.prompt_union_rows;
       // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place, its
       // prepare's products on the tensor cores where the card runs them at full rate.
       batch.gdn_prefill_ours = model->gdn_prefill_ours;

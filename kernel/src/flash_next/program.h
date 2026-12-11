@@ -109,6 +109,18 @@ Nvfp4Prompt nvfp4_prompt_switches();
 // other value.
 bool prompt_pairs_switch();
 
+// GitHub #949: the switch IGNIS_FN_PROMPT_UNION, read at each load of a model
+// that runs the Union form (heads.h reads_prompt_pairs): unset (-1), a load's
+// listed prompt calls attend their rows in groups of the size the card's plan
+// gives (Batch::prompt_union_rows, qsa_sparse.h PromptForm::Union; one row at
+// a time where it gives 1); `0`, one row at a time, the bits of before (the
+// Union form's oracle); `2`, `4` or `8`, groups of that size whatever the
+// card, so one card measures another's. A card below compute capability 12.0
+// attends one row at a time whatever it says (finish_load, the full-rate rule).
+// IGNIS_FN_PROMPT_PAIRS=1 takes the Pairs form over it. Throws
+// std::invalid_argument, naming the variable, on any other value.
+int32_t prompt_union_switch();
+
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
 struct Sizes {
@@ -206,11 +218,14 @@ struct FlashNextModel {
   // GitHub #932: a load's listed prompt calls attend their rows in pairs, set by finish_load from
   // IGNIS_FN_PROMPT_PAIRS on a load that reads it (Batch::prompt_pairs).
   bool prompt_pairs = false;
+  // GitHub #949: the rows a load's listed prompt calls attend together (Batch::prompt_union_rows), set by
+  // finish_load from IGNIS_FN_PROMPT_UNION and the card's plan on a load that reads it; 0, one at a time.
+  int32_t prompt_union_rows = 0;
   // GitHub #933, #926: a load's prompt chunks run the GDN prefill's prepare on the tensor cores
   // (gdn_prefill.h Products::TensorCores) where they take ignis's own GDN prefill: set by finish_load
   // on a card the full-rate rule leaves their fp32 accumulator to (full_rate.h), the CUDA cores' form, the
   // 27B's, elsewhere (Batch::gdn_prefill_tensor_cores). The full-rate rule also leaves
-  // prompt_indexer_mma and prompt_pairs off on such a card.
+  // prompt_indexer_mma, prompt_pairs and prompt_union_rows off on such a card.
   bool prompt_gdn_tensor_cores = false;
   Sizes sizes;
   // GitHub #934 (ADR 0113): the solo read's loan. On a load whose residency names the solo read's

@@ -536,6 +536,11 @@ struct Batch {
   // (qsa_sparse.h attend_prompt, PromptForm::Pairs): a Qwen4-35B-A3B prompt chunk's of the trunk
   // under the load's IGNIS_FN_PROMPT_PAIRS (FlashNextModel::prompt_pairs); false on every other call.
   bool prompt_pairs = false;
+  // HOST: GitHub #949, the rows a listed prompt call's sparse attention groups to gather each listed key
+  // once for them (qsa_sparse.h attend_prompt, PromptForm::Union): 2, 4 or 8 on a Qwen4-35B-A3B prompt
+  // chunk of the trunk under the load's choice (FlashNextModel::prompt_union_rows); 1 or 0, one row at a
+  // time, on every other call.
+  int32_t prompt_union_rows = 0;
   // HOST: GitHub #933, whether the call's GDN layers run ignis's own GDN prefill
   // (kernel/src/gdn_prefill.h) where it takes the call, one lane of gdn_prefill::kMinTokens tokens
   // or more: a prompt chunk's under the load's route (ignis_model::gdn_prefill_ours); false on
