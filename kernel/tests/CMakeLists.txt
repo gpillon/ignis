@@ -1278,6 +1278,11 @@ add_executable(ignis_kernel_fp8_prefill_bench bench_fp8_prefill.cu)
 # GitHub #942's lever: int8-split plans through the dense prefill's internal seam.
 target_include_directories(ignis_kernel_fp8_prefill_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_fp8_prefill_bench PRIVATE ignis_kernel ignis_vendor)
+# GitHub #956, round 3: the probe of the persistent, warp-specialised 16-bit dense GEMM's K loop on the
+# dense products' shapes (setmaxnreg, TMA: the sm_120a set's): a tool, NOT a CTest.
+add_executable(ignis_bf16_persistent_probe bench_bf16_persistent_probe.cu)
+target_link_libraries(ignis_bf16_persistent_probe PRIVATE ignis_kernel ignis_vendor)
+set_target_properties(ignis_bf16_persistent_probe PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 # The token embedding and the head (kernel/src/flash_next/embed_head.cu). GPU.
 add_executable(ignis_kernel_flash_next_embed_head_test test_flash_next_embed_head.cu)
 target_include_directories(ignis_kernel_flash_next_embed_head_test
