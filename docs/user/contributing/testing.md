@@ -401,9 +401,10 @@ the other. They are no configuration fields: `GET /v1/config` and
   value when unset on Qwen4-35B-A3B's trellis file, from 0.12.0), or the f16
   kernels of earlier releases (`f16`, the value when unset on Flash-Next): the
   comparison a speed or quality measurement of the two needs. `w8a8-split`
-  (GitHub #959) gives `w8a8`'s bits on kernels whose warps split the work, some
-  decoding the weights while the others multiply, for a speed comparison of
-  the two schedules. `w8a8` and `w8a8-split` are
+  (from 0.12.0, GitHub #959) gives `w8a8`'s bits on kernels whose warps split the
+  work, some decoding the weights while the others multiply, for a speed
+  comparison of the two schedules; on a card whose SM cannot hold two of their
+  CTAs it runs `w8a8`'s kernels. `w8a8` and `w8a8-split` are
   Qwen4-35B-A3B's alone: a Flash-Next load refuses them, naming the variable.
   The MTP head's own expert layer takes `f16`, and the NVFP4 file's experts
   their own prompt kernels, whatever the variable says. Any other value

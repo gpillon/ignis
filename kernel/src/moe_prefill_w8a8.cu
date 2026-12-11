@@ -522,6 +522,9 @@ constexpr size_t kSSmemBytes = kSBarsOffset + 2 * kQWarps * sizeof(uint64_t);   
 constexpr int kSBarConsumers = 1;  // the consumers' named barrier (0 is __syncthreads')
 static_assert(kQYBytes <= kSTermOffset && kSAStage % 16 == 0 && kSBarsOffset % 8 == 0, "the epilogue's rows over the stages");
 static_assert(kQWarps % kSProducers == 0 && kQTilesPerWarp == 2, "whole consumers a producer, two tiles a consumer");
+static_assert(kSThreads == ignis::launch_plan::kExpertsSplitThreads &&
+                  kSSmemBytes == static_cast<size_t>(ignis::launch_plan::kExpertsSplitSmemBytes),
+              "the split kernels' shape, as their launch plan reads it (launch_plan.h)");
 
 // Every consumer warp, as __syncthreads is for the whole CTA (the producers never wait on it).
 __device__ __forceinline__ void consumers_sync() {
@@ -1137,10 +1140,10 @@ int32_t prefill_w8a8(const PrefillGrouping &g, uint32_t items, bool split, cudaS
 #if IGNIS_MOE_SET_PREPARED_PREFILL
   prepare_w8a8_gate_up_kernel<<<plan.prepare.x, plan.prepare_threads, 0, stream>>>(p, g.rows);
   if (check_launch("ignis_moe_experts_prefill (W8A8 gate/up input)") != 0) return -1;
-  if (split) {
-    prefill_w8a8_split_gate_up_kernel<<<gate_up, kSThreads, kSSmemBytes, stream>>>(p);
+  if (split && plan.split) {  // where the card holds two CTAs of it an SM (launch_plan.h); else today's, same bits
+    prefill_w8a8_split_gate_up_kernel<<<gate_up, plan.split_threads, kSSmemBytes, stream>>>(p);
     if (check_launch("ignis_moe_experts_prefill (W8A8 split gate/up)") != 0) return -1;
-    prefill_w8a8_split_down_kernel<<<down, kSThreads, kSSmemBytes, stream>>>(p);
+    prefill_w8a8_split_down_kernel<<<down, plan.split_threads, kSSmemBytes, stream>>>(p);
     return check_launch("ignis_moe_experts_prefill (W8A8 split down)");
   }
   prefill_w8a8_gate_up_kernel<<<gate_up, plan.threads, kQSmemBytes, stream>>>(p);
