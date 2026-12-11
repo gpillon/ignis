@@ -62,21 +62,68 @@ __device__ __forceinline__ void mma_s8u8(int (&d)[4], const uint32_t (&a)[4], ui
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// Where a lane reads state j of class K2 from its normalized window (GitHub #959): r, the state's
+// offset above the window's low word (state_shift - 32); the top 16 bits (r = 16) by one shift; or
+// bytes k, k + 1 of a base x, the window's 32 bits at offset rb, by one byte permute with zeros, x
+// shared by two states 8 bits apart (one shift for both) or the window's high word itself; else a
+// shift and a mask. The same 16 bits as (window >> (32 + r)) & 0xFFFF in fewer instructions where
+// the class's offsets allow it (K = 2, 2.5 and 4; K = 3's eight offsets differ modulo 8).
+struct StatePlan {
+  int kind;  // 0 shift and mask, 1 the top 16 bits, 2 bytes k, k + 1 of the base at rb
+  int rb;
+  int k;
+};
+__host__ __device__ constexpr int state_r(int k2, int j) { return ignis_trellis::state_shift(k2, j) - 32; }
+__host__ __device__ constexpr bool has_state_r(int k2, int r) {
+  for (int j = 0; j < 8; ++j) {
+    if (state_r(k2, j) == r) return true;
+  }
+  return false;
+}
+__host__ __device__ constexpr StatePlan state_plan(int k2, int j) {
+  const int r = state_r(k2, j);
+  if (r == 16) return StatePlan{1, 0, 0};
+  if (r >= 0 && r % 8 == 0) return StatePlan{2, 0, r / 8};
+  if (has_state_r(k2, r - 8)) return StatePlan{2, r - 8, 1};
+  if (has_state_r(k2, r + 8)) return StatePlan{2, r, 0};
+  return StatePlan{0, 0, 0};
+}
+// The window's 32 bits at offset r above its low word, r in (-32, 32).
+template <int R>
+__device__ __forceinline__ uint32_t window_at(uint32_t hi, uint32_t lo) {
+  if constexpr (R >= 0) {
+    return hi >> R;
+  } else {
+    return __funnelshift_r(lo, hi, 32 + R);
+  }
+}
+// State j's 64 (s + 2), s the byte sum of the hashed state: u = (s + 2) >> 2 in byte 1.
+template <int K2, int J>
+__device__ __forceinline__ uint32_t state_code(uint32_t hi, uint32_t lo) {
+  constexpr StatePlan sp = state_plan(K2, J);
+  uint32_t state;
+  if constexpr (sp.kind == 1) {
+    state = hi >> 16;
+  } else if constexpr (sp.kind == 2) {
+    state = __byte_perm(window_at<sp.rb>(hi, lo), 0u, 0x4400u | ((sp.k + 1) << 4) | sp.k);
+  } else {
+    state = window_at<state_r(K2, J)>(hi, lo) & 0xFFFFu;
+  }
+  return __dp4a(state * ignis_trellis::kMul1, 0x40404040u, 128u);
+}
+
 // A lane's eight u of one tile, as two B registers: states 0-3 (n8 half 0) and 4-7 (half 1).
 template <int K2>
 __device__ __forceinline__ void decode_u8(uint32_t word0, uint32_t word1, const ignis_trellis::LanePlan &plan,
                                           uint32_t &half0, uint32_t &half1) {
   const uint64_t window = ((static_cast<uint64_t>(word0) << 32) | word1) << plan.off;
   const uint32_t hi = static_cast<uint32_t>(window >> 32), lo = static_cast<uint32_t>(window);
-  uint32_t d[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const int sh = ignis_trellis::state_shift(K2, j);
-    const uint32_t raw = sh >= 32 ? hi >> (sh - 32) : __funnelshift_r(lo, hi, sh);
-    d[j] = __dp4a((raw & 0xFFFFu) * ignis_trellis::kMul1, 0x40404040u, 128u);  // 64 (s + 2): u in byte 1
-  }
-  half0 = __byte_perm(__byte_perm(d[0], d[1], 0x0051), __byte_perm(d[2], d[3], 0x0051), 0x5410);
-  half1 = __byte_perm(__byte_perm(d[4], d[5], 0x0051), __byte_perm(d[6], d[7], 0x0051), 0x5410);
+  const uint32_t d0 = state_code<K2, 0>(hi, lo), d1 = state_code<K2, 1>(hi, lo);
+  const uint32_t d2 = state_code<K2, 2>(hi, lo), d3 = state_code<K2, 3>(hi, lo);
+  const uint32_t d4 = state_code<K2, 4>(hi, lo), d5 = state_code<K2, 5>(hi, lo);
+  const uint32_t d6 = state_code<K2, 6>(hi, lo), d7 = state_code<K2, 7>(hi, lo);
+  half0 = __byte_perm(__byte_perm(d0, d1, 0x0051), __byte_perm(d2, d3, 0x0051), 0x5410);
+  half1 = __byte_perm(__byte_perm(d4, d5, 0x0051), __byte_perm(d6, d7, 0x0051), 0x5410);
 }
 
 // A lane's 4 inputs (128 * blk + 4 lane + q) of one row's 128-block, its words `xr` of x and `sr` of
@@ -210,46 +257,67 @@ constexpr size_t kQStageBytes = kQAStageBytes + kQBStageBytes + sizeof(float) * 
 constexpr int kQYRows = 32;                                                           // rows the epilogue holds at once
 constexpr int kQYStride = 256 + 8;  // an m16 block's float2 stores (8 rows x 4 lanes) on 32 banks
 constexpr size_t kQYBytes = sizeof(float) * kQYRows * kQYStride;                      // 33,792
-constexpr size_t kQTermOffset = 2 * kQStageBytes;
+constexpr size_t kQTermOffset = 2 * kQStageBytes;  // down's: its rows' router ids during the main loop (GitHub #959)
 constexpr size_t kQSmemBytes = kQTermOffset + sizeof(float) * kTileRows;              // 49,920: two CTAs an SM
+// Down's epilogue's rows (GitHub #959): their tokens and routing weights, read once a CTA, over the
+// stages past the epilogue's window.
+constexpr size_t kQTokOffset = kQYBytes;
+constexpr size_t kQWeightOffset = kQTokOffset + sizeof(int32_t) * kTileRows;
 static_assert(kQYBytes <= kQTermOffset && kQStageBytes % 16 == 0, "the epilogue's rows over the stages");
+static_assert(kQWeightOffset + sizeof(float) * kTileRows <= kQTermOffset, "down's rows over the stages, past the window");
 
 // Byte offset of 16-byte chunk c of row r in a stage's input: the chunks of a row are permuted by its
 // low three bits, so ldmatrix's eight rows of one chunk column hit eight banks.
 __device__ __forceinline__ int q_offset(int r, int c) { return (r * 8 + (c ^ (r & 7))) * 16; }
 
-// Stage k-block kb: the rows' input (row stride `stride`; rows past `rows` zero, past the last m16
-// block untouched) and scales, and the weight tiles of two runs of 8 consecutive tiles (columns rs0
-// and rs1) into slots kt * 16 + 8 r.
+__device__ __forceinline__ uint32_t q_smem(const void *p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+
+// A 4-byte cp.async, zero past `bytes` (the .ca form, the one of that size).
+__device__ __forceinline__ void cp_async4(uint32_t dst, const void *src, int bytes) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src), "r"(bytes));
+}
+
+// Stage k-block kb (GitHub #959: a few instructions a copy, from the thread's index and the tile's
+// uniform values, so no address of it is held across the main loop): the rows' input, rows
+// r = tid / 8 and r + 32 at 16-byte chunk tid % 8 (row stride `stride`; a row past `rows` zero, one
+// past the last m16 block not copied); below kTileRows the row's scale (row stride `scale_stride`, zero
+// past `rows`); and the weight tiles of two runs of 8 consecutive tiles into slots kt * 16 + 8 r, each
+// warp the runs' k-tile kt = warp: `words` its run 0 at this k-block, its run 1 `run_gap` words on, the
+// warp's lanes on consecutive 16-byte chunks.
 template <int K2>
 __device__ __forceinline__ void q_stage(unsigned char *stage, const int8_t *a, int stride, const float *scales, int scale_stride,
-                                        int rows, int mblocks, const uint32_t *trellis, int tiles_n, int rs0, int rs1, int kb) {
-  const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(stage));
-  for (int i = threadIdx.x; i < mblocks * 16 * 8; i += kQThreads) {
-    const int r = i >> 3, c = i & 7;
-    const bool valid = r < rows;
-    const int8_t *src = a + static_cast<size_t>(valid ? r : 0) * stride + kb * 128 + 16 * c;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(base + q_offset(r, c)), "l"(src), "r"(valid ? 16 : 0));
+                                        int rows, int mblocks, const uint32_t *words, int run_gap, int kb) {
+  const uint32_t base = q_smem(stage);
+  const int t = static_cast<int>(threadIdx.x), r = t >> 3, ch = t & 7;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int row = r + 32 * i;
+    if (row < 16 * mblocks) {
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(base + q_offset(row, ch)),
+                   "l"(a + (row < rows ? row : 0) * stride + kb * 128 + 16 * ch), "r"(row < rows ? 16 : 0));
+    }
   }
-  constexpr int words = ignis_trellis::tile_words(K2);
-  constexpr int chunks_per_run = 8 * words / 4;
-  uint32_t *b = reinterpret_cast<uint32_t *>(stage + kQAStageBytes);
-  for (int c = threadIdx.x; c < 16 * chunks_per_run; c += kQThreads) {
-    const int run = c / chunks_per_run;
-    const int within = c % chunks_per_run;
-    const int kt = run >> 1;
-    const int start = (run & 1) ? rs1 : rs0;
-    cp_async16(b + (kt * 16 + 8 * (run & 1)) * words + within * 4,
-               trellis + (static_cast<size_t>(kb * 8 + kt) * tiles_n + start) * words + within * 4);
+  constexpr int tile = ignis_trellis::tile_words(K2);
+  constexpr int chunks = 2 * tile;  // 16-byte chunks of a run's 8 tiles
+  const int lane = threadIdx.x & 31;
+  uint32_t *b = reinterpret_cast<uint32_t *>(stage + kQAStageBytes) + (threadIdx.x >> 5) * 16 * tile;
+#pragma unroll
+  for (int j = 0; j < (chunks + 31) / 32; ++j) {
+    const int q = lane + 32 * j;
+    if (chunks % 32 == 0 || q < chunks) {
+      cp_async16(b + 4 * q, words + 4 * q);
+      cp_async16(b + 8 * tile + 4 * q, words + run_gap + 4 * q);
+    }
   }
-  float *sc = reinterpret_cast<float *>(stage + kQAStageBytes + kQBStageBytes);
-  if (threadIdx.x < kTileRows) {
-    sc[threadIdx.x] = static_cast<int>(threadIdx.x) < rows ? scales[static_cast<int>(threadIdx.x) * scale_stride + kb] : 0.0f;
+  if (t < kTileRows) {
+    cp_async4(base + kQAStageBytes + kQBStageBytes + 4 * t, scales + (t < rows ? t : 0) * scale_stride + kb, t < rows ? 4 : 0);
   }
 }
 
 // One k-block for a warp: tile by tile (its two), the tile decoded once into B registers, then every
 // m16 block's s32 sums folded into the fp32 accumulators times the row's s, as mma_block folds them.
+// The item's four m16 blocks' form (GitHub #959): the count read at run time, whose loop holds one
+// block's sums and fragments at a time, in the registers two CTAs an SM leave a thread.
 template <int K2>
 __device__ __forceinline__ void q_mma(const unsigned char *stage, int mblocks, const ignis_trellis::LanePlan &plan,
                                       float (&acc)[4][kQTilesPerWarp][2][4]) {
@@ -293,27 +361,121 @@ __device__ __forceinline__ void q_mma(const unsigned char *stage, int mblocks, c
   }
 }
 
-// The tile's k-blocks in order, each staged while the one before is multiplied.
-template <int K2>
-__device__ __forceinline__ void q_main_loop(unsigned char *smem, int kblocks, const int8_t *a, int stride, const float *scales,
-                                            int scale_stride, int rows, const uint32_t *trellis, int tiles_n, int rs0, int rs1,
-                                            float (&acc)[4][kQTilesPerWarp][2][4]) {
-  const int mblocks = (rows + 15) / 16;
+// q_mma's sums for an item of MB < 4 m16 blocks, the decode beside the MMAs inside the warp (GitHub
+// #959): k32 step by k32 step over both tiles, the next step's two decode calls issued before this
+// step's MMAs over the MB blocks, whose s32 sums are kept across a tile's four steps and folded once,
+// in q_mma's order (exact integer sums of the same products, the same fmaf a k-block: the same bits),
+// and no branch inside the loop. At four blocks the sums and fragments it keeps do not fit the
+// registers two CTAs an SM leave a thread (spilled, it runs at less than half q_mma's rate): q_mma.
+template <int K2, int MB>
+__device__ __forceinline__ void q_mma_pipelined(const unsigned char *stage, const ignis_trellis::LanePlan &plan,
+                                                float (&acc)[4][kQTilesPerWarp][2][4]) {
+  constexpr int words = ignis_trellis::tile_words(K2);
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int slot0 = kQTilesPerWarp * (threadIdx.x >> 5);
+  const uint32_t *b = reinterpret_cast<const uint32_t *>(stage + kQAStageBytes);
+  const float *sc = reinterpret_cast<const float *>(stage + kQAStageBytes + kQBStageBytes);
+  const auto decode = [&](int n, int ks, uint32_t (&f)[2][2]) {  // f[n8 half][k half]
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      const uint32_t *tile = b + ((2 * ks + kh) * 16 + slot0 + n) * words;
+      decode_u8<K2>(tile[plan.w0], tile[plan.w1], plan, f[0][kh], f[1][kh]);
+    }
+  };
+  uint32_t cur[2][2];
+  decode(0, 0, cur);
+#pragma unroll
+  for (int n = 0; n < kQTilesPerWarp; ++n) {
+    int sums[MB][2][4];
+#pragma unroll
+    for (int mi = 0; mi < MB; ++mi) {
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) sums[mi][hf][q] = 0;
+      }
+    }
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const bool more = ks < 3 || n + 1 < kQTilesPerWarp;
+      uint32_t next[2][2] = {};
+      if (more) decode(ks < 3 ? n : n + 1, ks < 3 ? ks + 1 : 0, next);
+#pragma unroll
+      for (int mi = 0; mi < MB; ++mi) {
+        uint32_t af[4];
+        ldmatrix_x4(af, stage + q_offset(mi * 16 + (lane & 15), 2 * ks + (lane >> 4)));
+        mma_s8u8(sums[mi][0], af, cur[0][0], cur[0][1]);
+        mma_s8u8(sums[mi][1], af, cur[1][0], cur[1][1]);
+      }
+      if (more) {
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          cur[hf][0] = next[hf][0];
+          cur[hf][1] = next[hf][1];
+        }
+      }
+    }
+#pragma unroll
+    for (int mi = 0; mi < MB; ++mi) {
+      const float s0 = sc[mi * 16 + g], s1 = sc[mi * 16 + g + 8];
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) {
+        acc[mi][n][hf][0] = fmaf(s0, static_cast<float>(sums[mi][hf][0]), acc[mi][n][hf][0]);
+        acc[mi][n][hf][1] = fmaf(s0, static_cast<float>(sums[mi][hf][1]), acc[mi][n][hf][1]);
+        acc[mi][n][hf][2] = fmaf(s1, static_cast<float>(sums[mi][hf][2]), acc[mi][n][hf][2]);
+        acc[mi][n][hf][3] = fmaf(s1, static_cast<float>(sums[mi][hf][3]), acc[mi][n][hf][3]);
+      }
+    }
+  }
+}
+
+// The tile's k-blocks in order, each staged while the one before is multiplied; the caller's own
+// copies issued before it ride in k-block 0's group. MB 0: the item's m16 block count `mblocks` (4)
+// read at run time, q_mma; else MB, q_mma_pipelined.
+template <int K2, int MB>
+__device__ __forceinline__ void q_loop(unsigned char *smem, int kblocks, const int8_t *a, int stride, const float *scales,
+                                       int scale_stride, int rows, int mblocks, const uint32_t *words, int kb_words, int run_gap,
+                                       float (&acc)[4][kQTilesPerWarp][2][4]) {
   const ignis_trellis::LanePlan plan = ignis_trellis::lane_plan(K2, threadIdx.x & 31);
-  q_stage<K2>(smem, a, stride, scales, scale_stride, rows, mblocks, trellis, tiles_n, rs0, rs1, 0);
+  q_stage<K2>(smem, a, stride, scales, scale_stride, rows, mblocks, words, run_gap, 0);
   cp_async_commit();
   for (int kb = 0; kb < kblocks; ++kb) {
     // k-block kb has landed, and every warp is done with the stage refilled below (kb - 1's).
     cp_async_wait<0>();
     __syncthreads();
     if (kb + 1 < kblocks) {
-      q_stage<K2>(smem + ((kb + 1) & 1) * kQStageBytes, a, stride, scales, scale_stride, rows, mblocks, trellis, tiles_n, rs0, rs1,
-                  kb + 1);
+      q_stage<K2>(smem + ((kb + 1) & 1) * kQStageBytes, a, stride, scales, scale_stride, rows, mblocks, words + (kb + 1) * kb_words,
+                  run_gap, kb + 1);
     }
     cp_async_commit();
-    q_mma<K2>(smem + (kb & 1) * kQStageBytes, mblocks, plan, acc);
+    if constexpr (MB == 0) {
+      q_mma<K2>(smem + (kb & 1) * kQStageBytes, mblocks, plan, acc);
+    } else {
+      q_mma_pipelined<K2, MB>(smem + (kb & 1) * kQStageBytes, plan, acc);
+    }
   }
   __syncthreads();  // every warp is done with the stages the epilogue's rows overlay
+}
+
+// The rows' input `a` (row stride `stride`) and scales (row stride `scale_stride`), the weight tiles of
+// two runs of 8 column tiles (starting at columns rs0 and rs1 of `tiles_n`); the loop of the item's m16
+// block count.
+template <int K2>
+__device__ __forceinline__ void q_main_loop(unsigned char *smem, int kblocks, const int8_t *a, int stride, const float *scales,
+                                            int scale_stride, int rows, const uint32_t *trellis, int tiles_n, int rs0, int rs1,
+                                            float (&acc)[4][kQTilesPerWarp][2][4]) {
+  static_assert(kQWarps == 8, "a warp stages one of a k-block's 8 k-tiles");
+  constexpr int tile = ignis_trellis::tile_words(K2);
+  const int mblocks = (rows + 15) / 16;
+  const uint32_t *words = trellis + (static_cast<size_t>(threadIdx.x >> 5) * tiles_n + rs0) * tile;
+  const int kb_words = 8 * tiles_n * tile, run_gap = (rs1 - rs0) * tile;
+  switch (mblocks) {
+  case 1: q_loop<K2, 1>(smem, kblocks, a, stride, scales, scale_stride, rows, mblocks, words, kb_words, run_gap, acc); break;
+  case 2: q_loop<K2, 2>(smem, kblocks, a, stride, scales, scale_stride, rows, mblocks, words, kb_words, run_gap, acc); break;
+  case 3: q_loop<K2, 3>(smem, kblocks, a, stride, scales, scale_stride, rows, mblocks, words, kb_words, run_gap, acc); break;
+  default: q_loop<K2, 0>(smem, kblocks, a, stride, scales, scale_stride, rows, mblocks, words, kb_words, run_gap, acc); break;
+  }
 }
 
 // store_cols for the rows y0 .. y0 + kQYRows - 1, into y from its first row on.
@@ -357,6 +519,15 @@ __device__ __forceinline__ void q_gate_up_epilogue(unsigned char *smem, const Pa
   const int warp = threadIdx.x >> 5;
   const int mblocks = (rows + 15) / 16;
   float(*y)[kQYStride] = reinterpret_cast<float(*)[kQYStride]>(smem);
+  // A lane's gate and up svh and down's suh, read once a CTA (GitHub #959), not once a row.
+  float gate_v[4], up_v[4], down_u[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int j = 128 * b + 4 * lane + q;
+    gate_v[q] = __half2float(svh[j]);
+    up_v[q] = __half2float(svh[kInter + j]);
+    down_u[q] = __half2float(suh_down[j]);
+  }
   for (int y0 = 0; y0 < rows; y0 += kQYRows) {
     if (y0 > 0) sync();  // the window before is read
     q_store(y, term, mblocks, y0, acc);
@@ -370,10 +541,7 @@ __device__ __forceinline__ void q_gate_up_epilogue(unsigned char *smem, const Pa
       warp_hadamard128(uv);
       float v[4];
 #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const int j = 128 * b + 4 * lane + q;
-        v[q] = silu(gv[q] * __half2float(svh[j])) * (uv[q] * __half2float(svh[kInter + j])) * __half2float(suh_down[j]);
-      }
+      for (int q = 0; q < 4; ++q) v[q] = silu(gv[q] * gate_v[q]) * (uv[q] * up_v[q]) * down_u[q];
       warp_hadamard128(v);
       const size_t row = first_row + r;
       int sum_q = 0;
@@ -386,24 +554,60 @@ __device__ __forceinline__ void q_gate_up_epilogue(unsigned char *smem, const Pa
   }
 }
 
+// Down's rows, below kTileRows a thread a row, after the main loop (GitHub #959): the row's d-term sum
+// (its gate/up blocks' terms in order) into `term`, its token and routing weight past the epilogue's
+// window, the router id from `ids` (the copy in `term`'s slot from the CTA's start, or the global
+// sorted rows): row t's id read before its term is written over it, by the same thread.
+__device__ __forceinline__ void q_down_rows(unsigned char *smem, const Params &p, const int32_t *ids, int rows, uint32_t first_row,
+                                            float *term) {
+  static_assert(kGateUpBlocks == 4, "a row's gate/up block terms are one float4");
+  const int t = static_cast<int>(threadIdx.x);
+  if (t < kTileRows) {
+    float tm = 0.0f, w = 0.0f;
+    int token = 0;
+    if (t < rows) {
+      const float4 h = *reinterpret_cast<const float4 *>(p.h_term + static_cast<size_t>(first_row + t) * kGateUpBlocks);
+      const int a = ids[t];
+      w = p.weights[a];
+      token = a / kTopK;
+      tm += h.x;
+      tm += h.y;
+      tm += h.z;
+      tm += h.w;
+    }
+    __syncwarp();  // the id's read is ordered before the term's write, whatever the pointers' types
+    term[t] = tm;
+    reinterpret_cast<int32_t *>(smem + kQTokOffset)[t] = token;
+    reinterpret_cast<float *>(smem + kQWeightOffset)[t] = w;
+  }
+}
+
 // The down epilogue of a CTA's rows: rotated back, svh and the routing weight, added into the
-// fixed-point accumulator's 256-column slice cb; `sync` as above.
+// fixed-point accumulator's 256-column slice cb; `sync` as above. The rows' terms, tokens and
+// weights are q_down_rows', written just before by other threads: published by the barrier first.
 template <typename Sync>
-__device__ __forceinline__ void q_down_epilogue(unsigned char *smem, const Params &p, int rows, uint32_t first_row, int cb,
-                                                const __half *svh, const float *term, const float (&acc)[4][kQTilesPerWarp][2][4],
-                                                Sync &&sync) {
+__device__ __forceinline__ void q_down_epilogue(unsigned char *smem, const Params &p, int rows, int cb, const __half *svh,
+                                                const float *term, const float (&acc)[4][kQTilesPerWarp][2][4], Sync &&sync) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int mblocks = (rows + 15) / 16;
   float(*y)[kQYStride] = reinterpret_cast<float(*)[kQYStride]>(smem);
+  const int32_t *tokens = reinterpret_cast<const int32_t *>(smem + kQTokOffset);
+  const float *weights = reinterpret_cast<const float *>(smem + kQWeightOffset);
+  float sv[2][4];  // a lane's svh, read once a CTA (GitHub #959)
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) sv[half][q] = __half2float(svh[256 * cb + 128 * half + 4 * lane + q]);
+  }
+  sync();  // q_down_rows' terms, read by q_store's threads, and its tokens and weights
   for (int y0 = 0; y0 < rows; y0 += kQYRows) {
     if (y0 > 0) sync();  // the window before is read
     q_store(y, term, mblocks, y0, acc);
     sync();
     for (int r = y0 + warp; r < min(rows, y0 + kQYRows); r += kQWarps) {
-      const int a = p.sorted[first_row + r];
-      const float w = p.weights[a];
-      long long *dst = p.acc + static_cast<size_t>(a / kTopK) * kHidden + 256 * cb;
+      const float w = weights[r];
+      long long *dst = p.acc + static_cast<size_t>(tokens[r]) * kHidden + 256 * cb;
       float *yr = &y[r - y0][0];
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
@@ -411,7 +615,7 @@ __device__ __forceinline__ void q_down_epilogue(unsigned char *smem, const Param
         float v[4] = {v4.x, v4.y, v4.z, v4.w};
         warp_hadamard128(v);
 #pragma unroll
-        for (int q = 0; q < 4; ++q) v[q] = w * (v[q] * __half2float(svh[256 * cb + 128 * half + 4 * lane + q]));
+        for (int q = 0; q < 4; ++q) v[q] = w * (v[q] * sv[half][q]);
         *reinterpret_cast<float4 *>(yr + 128 * half + 4 * lane) = make_float4(v[0], v[1], v[2], v[3]);
       }
       __syncwarp();
@@ -421,21 +625,19 @@ __device__ __forceinline__ void q_down_epilogue(unsigned char *smem, const Param
   }
 }
 
-// The rows' d-term sums of a gate/up tile (its prepared input's) and of a down tile (the sum of its
-// blocks' terms), written by the threads below kTileRows.
+// The rows' d-term sums of a gate/up tile (its prepared input's), written by the threads below
+// kTileRows (the split kernels').
 __device__ __forceinline__ void q_gate_up_terms(float *term, const Params &p, int rows, uint32_t first_row) {
   if (threadIdx.x < kTileRows) {
     term[threadIdx.x] = static_cast<int>(threadIdx.x) < rows ? p.a8_term[first_row + threadIdx.x] : 0.0f;
   }
 }
-__device__ __forceinline__ void q_down_terms(float *term, const Params &p, int rows, uint32_t first_row) {
-  if (threadIdx.x < kTileRows) {
-    float tm = 0.0f;
-    if (static_cast<int>(threadIdx.x) < rows) {
-      for (int blk = 0; blk < kGateUpBlocks; ++blk) tm += p.h_term[(first_row + threadIdx.x) * kGateUpBlocks + blk];
-    }
-    term[threadIdx.x] = tm;
-  }
+// A 4-byte value a row, src[t] into shared dst[t] (zero past `rows`), a thread below kTileRows a row:
+// issued before the main loop, it rides in k-block 0's copies (GitHub #959) instead of stalling the
+// tile's start on a load.
+__device__ __forceinline__ void q_copy_rows(void *dst, const void *src, int rows) {
+  const int t = static_cast<int>(threadIdx.x);
+  if (t < kTileRows) cp_async4(q_smem(dst) + 4 * t, static_cast<const uint32_t *>(src) + (t < rows ? t : 0), t < rows ? 4 : 0);
 }
 
 template <int K2>
@@ -445,7 +647,7 @@ __device__ void q_gate_up_tile(unsigned char *smem, const Params &p, int e, int 
   const uint32_t first_row = p.offset[e] + r0;
   const RecordPlanes planes = record_planes(slot, kHidden, kGateUpOut, K2);
   float *term = reinterpret_cast<float *>(smem + kQTermOffset);
-  q_gate_up_terms(term, p, rows, first_row);
+  q_copy_rows(term, p.a8_term + first_row, rows);
   float acc[4][kQTilesPerWarp][2][4] = {};
   q_main_loop<K2>(smem, kABlocks, p.a8 + static_cast<size_t>(first_row) * kHidden, kHidden,
                   p.a8_scale + static_cast<size_t>(first_row) * kABlocks, kABlocks, rows, planes.trellis, kGateUpOut / 16, 8 * b,
@@ -460,32 +662,42 @@ __device__ void q_down_tile(unsigned char *smem, const Params &p, int e, int r0,
   const uint32_t first_row = p.offset[e] + r0;
   const RecordPlanes planes = record_planes(slot, kInter, kHidden, K2);
   float *term = reinterpret_cast<float *>(smem + kQTermOffset);
-  q_down_terms(term, p, rows, first_row);
+  const int32_t *ids = reinterpret_cast<const int32_t *>(smem + kQTermOffset);  // until q_down_rows writes the terms
+  q_copy_rows(smem + kQTermOffset, p.sorted + first_row, rows);
   float acc[4][kQTilesPerWarp][2][4] = {};
   q_main_loop<K2>(smem, kGateUpBlocks, p.h8 + static_cast<size_t>(first_row) * kInter, kInter,
                   p.h_scale + static_cast<size_t>(first_row) * kGateUpBlocks, kGateUpBlocks, rows, planes.trellis, kHidden / 16,
                   16 * cb, 16 * cb + 8, acc);
-  q_down_epilogue(smem, p, rows, first_row, cb, planes.svh, term, acc, [] { __syncthreads(); });
+  q_down_rows(smem, p, ids, rows, first_row, term);
+  q_down_epilogue(smem, p, rows, cb, planes.svh, term, acc, [] { __syncthreads(); });
 }
 
-// Grid (output block, item): an item's output blocks are neighbours, its prepared input read while
-// it is in L2.
+// The item of a gate/up CTA (grid (output block, item)): an item's output blocks are neighbours, its
+// prepared input read while it is in L2; the last items first (GitHub #959), whose rows the prepare
+// wrote last, the ones L2 still holds when the call is wider than it.
+__device__ __forceinline__ uint32_t q_gate_up_item(uint32_t count) { return count - 1 - blockIdx.y; }
+// The item of a down CTA (grid (item, output block)): the CTAs in flight share an output block, so the
+// accumulator's atomics stay on its 256-column slice of every token row, which L2 holds where the
+// whole accumulator passes it (8,192 tokens: 134 MB, a slice 17 MB); every other output block walks
+// the items backwards (GitHub #959), so its first items' inputs are the ones the block before read
+// last (the first block's, the ones gate/up wrote last).
+__device__ __forceinline__ uint32_t q_down_item(uint32_t count) { return (blockIdx.y & 1) ? count - 1 - blockIdx.x : blockIdx.x; }
+
 __global__ void __launch_bounds__(kQThreads, 2) prefill_w8a8_gate_up_kernel(Params p) {
-  if (blockIdx.y >= *p.item_count) return;
+  const uint32_t count = *p.item_count;
+  if (blockIdx.y >= count) return;
   extern __shared__ __align__(16) unsigned char smem[];
-  const int2 item = p.items[blockIdx.y];
+  const int2 item = p.items[q_gate_up_item(count)];
   const ignis_moe_slot slot = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_GATE_UP);
   const ignis_moe_slot down = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_DOWN);
   dispatch_k2(slot.k2, [&](auto k2) { q_gate_up_tile<decltype(k2)::value>(smem, p, item.x, item.y, blockIdx.x, slot, down); });
 }
 
-// Grid (item, output block): the CTAs in flight share an output block, so the accumulator's atomics
-// stay on its 256-column slice of every token row, which L2 holds where the whole accumulator
-// passes it (8,192 tokens: 134 MB, a slice 17 MB).
 __global__ void __launch_bounds__(kQThreads, 2) prefill_w8a8_down_kernel(Params p) {
-  if (blockIdx.x >= *p.item_count) return;
+  const uint32_t count = *p.item_count;
+  if (blockIdx.x >= count) return;
   extern __shared__ __align__(16) unsigned char smem[];
-  const int2 item = p.items[blockIdx.x];
+  const int2 item = p.items[q_down_item(count)];
   const ignis_moe_slot slot = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_DOWN);
   dispatch_k2(slot.k2, [&](auto k2) { q_down_tile<decltype(k2)::value>(smem, p, item.x, item.y, blockIdx.y, slot); });
 }
@@ -521,6 +733,7 @@ constexpr size_t kSBarsOffset = kSTermOffset + sizeof(float) * kTileRows;       
 constexpr size_t kSSmemBytes = kSBarsOffset + 2 * kQWarps * sizeof(uint64_t);          // 41,856: two CTAs an SM
 constexpr int kSBarConsumers = 1;  // the consumers' named barrier (0 is __syncthreads')
 static_assert(kQYBytes <= kSTermOffset && kSAStage % 16 == 0 && kSBarsOffset % 8 == 0, "the epilogue's rows over the stages");
+static_assert(kQWeightOffset + sizeof(float) * kTileRows <= kSTermOffset, "down's rows over the stages, past the window");
 static_assert(kQWarps % kSProducers == 0 && kQTilesPerWarp == 2, "whole consumers a producer, two tiles a consumer");
 static_assert(kSThreads == ignis::launch_plan::kExpertsSplitThreads &&
                   kSSmemBytes == static_cast<size_t>(ignis::launch_plan::kExpertsSplitSmemBytes),
@@ -734,29 +947,31 @@ __device__ void s_down_tile(unsigned char *smem, const Params &p, int e, int r0,
     return;
   }
   float *term = reinterpret_cast<float *>(smem + kSTermOffset);
-  q_down_terms(term, p, rows, first_row);
   float acc[4][kQTilesPerWarp][2][4] = {};
   s_consume(smem, kGateUpBlocks, p.h8 + static_cast<size_t>(first_row) * kInter, kInter,
             p.h_scale + static_cast<size_t>(first_row) * kGateUpBlocks, kGateUpBlocks, rows, acc);
-  q_down_epilogue(smem, p, rows, first_row, cb, planes.svh, term, acc, [] { consumers_sync(); });
+  q_down_rows(smem, p, p.sorted + first_row, rows, first_row, term);
+  q_down_epilogue(smem, p, rows, cb, planes.svh, term, acc, [] { consumers_sync(); });
 }
 
 // The grids of the kernels above.
 __global__ void __launch_bounds__(kSThreads, 2) prefill_w8a8_split_gate_up_kernel(Params p) {
-  if (blockIdx.y >= *p.item_count) return;
+  const uint32_t count = *p.item_count;
+  if (blockIdx.y >= count) return;
   extern __shared__ __align__(16) unsigned char smem[];
   s_bars_init(smem);
-  const int2 item = p.items[blockIdx.y];
+  const int2 item = p.items[q_gate_up_item(count)];
   const ignis_moe_slot slot = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_GATE_UP);
   const ignis_moe_slot down = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_DOWN);
   dispatch_k2(slot.k2, [&](auto k2) { s_gate_up_tile<decltype(k2)::value>(smem, p, item.x, item.y, blockIdx.x, slot, down); });
 }
 
 __global__ void __launch_bounds__(kSThreads, 2) prefill_w8a8_split_down_kernel(Params p) {
-  if (blockIdx.x >= *p.item_count) return;
+  const uint32_t count = *p.item_count;
+  if (blockIdx.x >= count) return;
   extern __shared__ __align__(16) unsigned char smem[];
   s_bars_init(smem);
-  const int2 item = p.items[blockIdx.x];
+  const int2 item = p.items[q_down_item(count)];
   const ignis_moe_slot slot = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_DOWN);
   dispatch_k2(slot.k2, [&](auto k2) { s_down_tile<decltype(k2)::value>(smem, p, item.x, item.y, blockIdx.y, slot); });
 }
