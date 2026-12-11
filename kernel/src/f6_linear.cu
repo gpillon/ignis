@@ -18,6 +18,7 @@
 #include "ignis_f6_linear.h"
 
 #include "f6_rows.cuh"
+#include "launch_plan.h"
 #include "moe_common.cuh"
 #include "pdl_launch.cuh"
 
@@ -260,18 +261,7 @@ int chunks_for(uint32_t cols) {
   return need <= 1 ? 1 : need <= 2 ? 2 : need <= 4 ? 4 : 8;
 }
 
-constexpr int kSmDevices = 64;
-std::atomic<int> g_sms[kSmDevices];
-
-int sm_count() {
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kSmDevices) return 0;
-  int sms = g_sms[device].load(std::memory_order_relaxed);
-  if (sms == 0 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess) {
-    g_sms[device].store(sms, std::memory_order_relaxed);
-  }
-  return sms;
-}
+static_assert(kPairWarps == ignis::launch_plan::kPairedGemvWarps, "launch_plan.h kPairedGemvWarps");
 
 template <int MODE, int TOK>
 cudaError_t launch_tok(int chunks, dim3 grid, dim3 block, cudaStream_t st, const __nv_bfloat16 *x, int cols,
@@ -284,12 +274,14 @@ cudaError_t launch_tok(int chunks, dim3 grid, dim3 block, cudaStream_t st, const
   }
 }
 
-// Two warps a CTA where that leaves no SM idle, else one (fp8_linear.cu's launch_sized).
+// The warps a CTA by the card's plan (launch_plan.h paired_gemv_warps_per_cta, as fp8_linear.cu's launch_sized).
 template <int MODE>
 int32_t launch(const char *op, int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
                F6Weight up, int y_f32) {
   const int warps = s.first[s.count] / kPairRows;
-  const int per_cta = (warps + kPairWarps - 1) / kPairWarps >= sm_count() ? kPairWarps : 1;
+  ignis::launch_plan::DeviceRecord card;
+  (void)ignis::launch_plan::current_device_record(&card);
+  const int per_cta = ignis::launch_plan::paired_gemv_warps_per_cta(card, warps);
   const dim3 grid(static_cast<unsigned>((warps + per_cta - 1) / per_cta)), block(static_cast<unsigned>(per_cta * 32));
   const int chunks = chunks_for(static_cast<uint32_t>(cols));
   cudaError_t err = cudaSuccess;

@@ -170,6 +170,20 @@ inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_p
   return g;
 }
 
+// ---- the paired GEMVs (fp8_linear.cu's sized form, f6_linear.cu) ------------------------------------
+
+// The warps a CTA of the paired GEMVs holds at most, each two rows of the call's matrices; the kernels assert
+// their own against it.
+inline constexpr int32_t kPairedGemvWarps = 2;
+
+// The warps a CTA of a paired GEMV of `warps` warps holds (GitHub #874): two where that leaves no SM idle,
+// else one, so a call of 512 or 640 rows (the shared expert's gate and up, the indexer's projection) runs on
+// 256 or 320 CTAs rather than 128 or 160 on a card of more SMs than that. A card that did not say its SMs
+// (0) takes two.
+inline int32_t paired_gemv_warps_per_cta(const DeviceRecord &d, int32_t warps) {
+  return (warps + kPairedGemvWarps - 1) / kPairedGemvWarps >= d.sms ? kPairedGemvWarps : 1;
+}
+
 // ---- the dense products' 16-bit route (fp8_linear.cu, fp8_linear_tiled.cu) -------------------------
 
 // The tiled form's tiles (GitHub #822), largest first: tokens (BM) x outputs (BN) a CTA. The indices

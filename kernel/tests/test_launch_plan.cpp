@@ -1164,8 +1164,22 @@ void fp8_linear_persistent_case() {
   }
 }
 
+// The review of spec #954: the paired GEMVs' warps a CTA (fp8_linear.cu's sized form, f6_linear.cu), two where
+// the call's CTAs at two warps still cover every SM, else one:
+//   the RTX 5090, 170 SMs: 512 warps (1,024 rows), 256 CTAs >= 170: 2; 320 warps, 160 CTAs < 170: 1;
+//   the 36-SM card: 320 warps, 160 >= 36: 2; 64 warps, 32 < 36: 1;
+//   a card that did not say its SMs (0): 2.
+void paired_gemv_case() {
+  expect(lp::paired_gemv_warps_per_cta(kRtx5090, 512) == 2, at(kCards[0], "512 warps: two a CTA"));
+  expect(lp::paired_gemv_warps_per_cta(kRtx5090, 320) == 1, at(kCards[0], "320 warps: one a CTA"));
+  expect(lp::paired_gemv_warps_per_cta(kCard36, 320) == 2, at(kCards[1], "320 warps: two a CTA"));
+  expect(lp::paired_gemv_warps_per_cta(kCard36, 64) == 1, at(kCards[1], "64 warps: one a CTA"));
+  expect(lp::paired_gemv_warps_per_cta(lp::DeviceRecord{}, 64) == 2, "no SM count: two a CTA");
+}
+
 int main() {
   indexer_case();
+  paired_gemv_case();
   fp8_linear_case();
   fp8_linear_shares_case();
   fp8_linear_persistent_case();

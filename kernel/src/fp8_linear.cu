@@ -179,6 +179,7 @@ __global__ void fp8_gemv_grouped_kernel(const __nv_bfloat16 *__restrict__ x, int
 // to kPairChunks * 512 columns: the bound the 27B's 5120 were measured at.
 constexpr int kPairRows = 2;
 constexpr int kPairWarps = 2;
+static_assert(kPairWarps == ignis::launch_plan::kPairedGemvWarps, "launch_plan.h kPairedGemvWarps");
 constexpr int kPairChunks = 12;
 constexpr uint32_t kPairMaxCols = kPairChunks * 512;
 static_assert(kPairMaxCols == IGNIS_FP8_PAIRED_MAX_COLS, "the header names the paired form's columns");
@@ -356,7 +357,7 @@ int sized_chunks(uint32_t cols, int mode) {
 
 // GitHub #874: whether the sized form launches as a programmatic dependent of the launch before it
 // (ignis_fp8_linear_set_dependent: the tests' and the bench's other form). The form's grid is held to
-// the device's SM count (fp8_device_sms).
+// the device's SM count (launch_plan.h paired_gemv_warps_per_cta).
 std::atomic<bool> g_sized_dependent{true};
 
 template <int MODE, int TOK>
@@ -385,9 +386,9 @@ template <int MODE>
 cudaError_t launch_sized(int tokens, int chunks, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
                          Fp8Weight up, int y_f32) {
   const int warps = s.first[s.count] / kPairRows;
-  int device = 0;
-  const int sms = cudaGetDevice(&device) == cudaSuccess ? fp8_device_sms(device) : 0;
-  const int per_cta = (warps + kPairWarps - 1) / kPairWarps >= sms ? kPairWarps : 1;
+  ignis::launch_plan::DeviceRecord card;
+  (void)ignis::launch_plan::current_device_record(&card);
+  const int per_cta = ignis::launch_plan::paired_gemv_warps_per_cta(card, warps);
   const dim3 grid(static_cast<unsigned>((warps + per_cta - 1) / per_cta)), block(static_cast<unsigned>(per_cta * 32));
   const bool dependent = g_sized_dependent.load(std::memory_order_relaxed);
   cudaError_t err = cudaSuccess;
@@ -817,11 +818,6 @@ int32_t grouped_segments(const char *op, const ignis_fp8_segment *segments, uint
 }
 
 }  // namespace
-
-int fp8_device_sms(int device) {
-  ignis::launch_plan::DeviceRecord card;
-  return ignis::launch_plan::device_record(device, &card) == nullptr ? card.sms : 0;
-}
 
 }  // namespace ignis_moe
 

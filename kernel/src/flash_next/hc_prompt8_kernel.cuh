@@ -1311,10 +1311,9 @@ template <bool kInt8> bool prepare_kernels(launch_plan::Hc8DownClusters &cluster
   }
   // No image for this device, or no attribute: consumed here, so no later launch check reads it as its own.
   if (!ok) (void)cudaGetLastError();
-  int device = 0;
-  int major = 0;
-  if (ok && cudaGetDevice(&device) == cudaSuccess &&
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 9) {
+  // The cluster picks where the card's record says clusters run (compute capability 9.0 and up).
+  launch_plan::DeviceRecord card;
+  if (ok && launch_plan::current_device_record(&card) == nullptr && card.major >= 9) {
     clusters.square = clusters_at_once(hc8_down_kernel<kInt8, true>, DownTile::THREADS, DownTile::SMEM);
     clusters.wide128 = clusters_at_once(hc8_down_wide_kernel<kInt8, 128>, WideTile<128>::THREADS, WideTile<128>::SMEM);
     clusters.wide64 = clusters_at_once(hc8_down_wide_kernel<kInt8, 64>, WideTile<64>::THREADS, WideTile<64>::SMEM);
