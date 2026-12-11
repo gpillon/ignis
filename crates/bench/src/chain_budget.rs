@@ -1325,6 +1325,8 @@ mod tests {
                     "void ignis::flash_next::<unnamed>::hc_row_norm<(int)2048, (int)1, (ignis::flash_next::<unnamed>::PendingKind)2, (bool)0>(ignis::flash_next::<unnamed>::RowNormArgs)",
                     // GitHub #960: the 8-bit up product writing x's FP8 activations too.
                     "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_up_kernel<(bool)0, (bool)0, (bool)1>(ignis::flash_next::hc_prompt8::Up, int, int)",
+                    // GitHub #958 round 3: the 8-bit down product's wide tile.
+                    "void ignis::flash_next::hc_prompt8::<unnamed>::hc8_down_wide_kernel<(bool)0, (int)128>(ignis::flash_next::hc_prompt8::Down)",
                 ],
             ),
             (
