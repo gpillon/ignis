@@ -88,9 +88,9 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
   }
   if (slot != nullptr && slot->exec != nullptr && !may_destroy) return nullptr;
   if (slot == nullptr || budget_ == 0) return slot;
-  if (!may_destroy) return kept_bytes(slot) + estimate(nodes) <= budget_ || keep == nullptr || keep->exec == nullptr ? slot : nullptr;
+  const auto fits = [&] { return fits_beside(nodes, slot); };
+  if (!may_destroy) return fits() ? slot : nullptr;
   // The others but `keep`'s destroyed, the least recently used first, until it fits.
-  const auto fits = [&] { return kept_bytes(slot) + estimate(nodes) <= budget_; };
   while (!fits()) {
     Slot *victim = nullptr;
     for (Slot &s : slots_) {
@@ -101,8 +101,16 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
     if (victim == nullptr) break;
     retire(*victim);
   }
-  // An exec alone is instantiated whatever its estimate: the line is the most there is.
-  return fits() || keep == nullptr || keep->exec == nullptr ? slot : nullptr;
+  return fits() ? slot : nullptr;
+}
+
+bool PrefillGraphs::fits_beside(std::size_t nodes, const Slot *replaced) const {
+  // An exec alone fits whatever its estimate: the line is the most there is, and the driver's memory
+  // the execs before it gave up holds it. Beside others, the kept execs and it within the budget, and
+  // the driver's memory within it too were none of what it holds free taken again (an instantiation
+  // beside others that grew it past the line in run 4 and 5: 26 and 28 MiB).
+  const uint64_t others = kept_bytes(replaced);
+  return others == 0 || (others + estimate(nodes) <= budget_ && taken_ + estimate(nodes) <= budget_);
 }
 
 void PrefillGraphs::make_room(const Slot *keep, bool readies_next) {
@@ -116,7 +124,7 @@ void PrefillGraphs::make_room(const Slot *keep, bool readies_next) {
   };
   // The room a readiness found missing, for its exec beside the ones kept.
   if (wanted_ != 0 && budget_ != 0) {
-    while (kept_bytes(nullptr) + estimate(wanted_) > budget_ && retire_oldest()) {
+    while (!fits_beside(wanted_, nullptr) && retire_oldest()) {
     }
   }
   // A slot free for the next chunk's exec when this one readies it, or a readiness found none.

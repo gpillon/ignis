@@ -43,7 +43,8 @@
 // gives none of it back at a destroy (kernel/tests/bench_prefill_graph_launch.cu, `memory`), growing
 // it only when the execs alive need more, so the line holds the execs alive at once: an exec is
 // estimated at its node count times what a node took, the memory over the nodes alive when it last
-// grew (one exec alone is always instantiated), and a readiness whose exec would pass the line
+// grew (one exec alone is always instantiated; beside others, only while the driver's memory would
+// stay within the line were none of it reused), and a readiness whose exec would pass the line
 // beside the kept ones leaves its chunk to run eagerly at its call -- cheaper for the card than an
 // instantiation there -- before which, the card idle, the execs the room needs are destroyed
 // (make_room, before a launch too): a destroy while the card works waits for that work in the served process (round 3's
@@ -245,6 +246,8 @@ class PrefillGraphs {
   // least recently used first; without, an empty slot the exec fits in beside the kept ones. Null
   // when it does not fit beside `keep`'s.
   Slot *room_for(std::size_t nodes, const Slot *keep, bool may_destroy);
+  // Whether an exec of `nodes` fits the budget beside the kept execs but `replaced`'s.
+  bool fits_beside(std::size_t nodes, const Slot *replaced) const;
   // GitHub #951: the card idle, `keep` the exec about to launch (or none): the kept execs but `keep`
   // destroyed, the least recently used first, as the room a readiness found missing needs, and one
   // more if no slot is free for the next chunk's exec where `readies_next` or that readiness asks.
