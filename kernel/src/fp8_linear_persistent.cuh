@@ -18,8 +18,15 @@
 //             5), each the piece's rows of x (a 16-token x 64-byte box a row, swizzled by 64 bytes) and its
 //             column's codes (one 256 x 32-byte box, swizzled by 32 bytes, rows past the weight zero), a
 //             full mbarrier (the loader's expect_tx) and an empty one (each multiplying warp's arrive after
-//             its last read of the stage). No CTA-wide barrier; a CTA's stages are one sequence across its
-//             pieces, the ring's slot and phase never restart.
+//             its last read of the stage has landed). No CTA-wide barrier; a CTA's stages are one sequence
+//             across its pieces, the ring's slot and phase never restart.
+//   release   an arrive is not held behind a load still in flight: the warp's last ldmatrix of a stage
+//             (its last row's second half) is consumed by an MMA after the arrive, so the arrive could land
+//             first and the loader's next boxes overwrite the slot under the read (one warp's 16 tokens x
+//             32 outputs wrong, a few times in 7,000 calls of GDN's qkv|z|a|b at 8,192 tokens: GitHub
+//             #956). Each lane stores that fragment's first word to the warp's word past the barriers
+//             before the arrive, a store of the loaded value, which the arrive's release orders: the read
+//             has landed when the slot goes back.
 //   widening  in the multiplying warps' registers, each code once: two 32-bit loads of the codes' natural
 //             layout, a PRMT gathering k = 2q, 2q + 1 (and 2q + 8, 2q + 9) with each byte's sign above it,
 //             a shift and mask into BF16's field, and a bf16x2 multiply by 2^120, the exponent biases' gap:
@@ -59,6 +66,7 @@ constexpr int kLpWStage = kLpColumn * kLpBK;         // 8 KB
 constexpr int kLpStageBytes = kLpAStage + kLpWStage;
 static_assert(kLpStageBytes == lp::kFp8LinearPersistentStageBytes, "the stage as the plan reads it");
 constexpr int kLpMmaWarps = 8;
+static_assert(lp::kFp8LinearPersistentReleasedBytes == kLpMmaWarps * 4, "a release word each multiplying warp");
 constexpr int kLpThreads = kLpMmaWarps * 32 + 128;
 constexpr int kLpLoaderRegisters = 40, kLpMmaRegisters = 232;  // setmaxnreg's, multiples of 8
 constexpr int kLpLaunchRegisters = 65536 / kLpThreads / 8 * 8;  // 168
@@ -75,11 +83,18 @@ struct Fp8PersistentArgs {
   lp::Fp8LinearPersistentLayout layout;
   int tokens, k_tiles, stages;
   uint32_t begin[lp::kFp8LinearPersistentMaxCtas + 1];  // CTA i's atoms [begin[i], begin[i + 1])
+  // The 4 bytes the pointers' alignment leaves after begin, written: a graph node's copy of the argument
+  // holds every byte, and the prefill graphs' readiness check compares them all (padding would carry the
+  // launching frame's stack, a capture differing from its twin: GitHub #956).
+  uint32_t unused = 0;
 };
 struct alignas(64) Fp8PersistentMaps {
   CUtensorMap x;                // x [tokens][cols] BF16: boxes of 16 tokens x 32 inputs, 64-byte swizzle
   CUtensorMap w[kLpSegments];   // each weight's codes [rows][cols]: boxes of 256 x 32, 32-byte swizzle
 };
+static_assert(std::has_unique_object_representations_v<Fp8PersistentArgs> &&
+                  std::has_unique_object_representations_v<Fp8PersistentMaps>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 __device__ __forceinline__ uint32_t lp_smem(const void *p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void lp_mbar_init(uint32_t bar, uint32_t count) {
@@ -164,7 +179,7 @@ __global__ void __launch_bounds__(kLpThreads, 1)
   extern __shared__ unsigned char smem_raw[];
   const uint32_t base = (lp_smem(smem_raw) + 1023u) & ~1023u;  // the swizzled boxes' 1,024-byte alignment
   const int stages = p.stages;
-  const uint32_t full = base + stages * kLpStageBytes, empty = full + stages * 8;
+  const uint32_t full = base + stages * kLpStageBytes, empty = full + stages * 8, released = empty + stages * 8;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   if (tid == 0) {
     for (int s = 0; s < stages; ++s) {
@@ -295,7 +310,9 @@ __global__ void __launch_bounds__(kLpThreads, 1)
             } else if (ks == 0) {
               lp_ldsm_x4(a[buf ^ 1], sa + x_off1);
             } else {
-              // The stage's last read is behind this warp: its slot goes back to the loader.
+              // The stage's last read is behind this warp: its slot goes back to the loader once that read
+              // has landed (the header's release: the store waits for the fragment, the arrive for the store).
+              asm volatile("st.shared.b32 [%0], %1;\n" ::"r"(released + 4 * w), "r"(a[buf][0]) : "memory");
               __syncwarp();
               if (lane == 0) lp_mbar_arrive(empty + 8 * s);
               if (more) lp_ldsm_x4(a[buf ^ 1], sa_next + x_off0);

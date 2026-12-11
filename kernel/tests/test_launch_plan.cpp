@@ -1039,7 +1039,8 @@ void hc_row_loop_case() {
 }  // namespace
 
 // GitHub #956, round 3: the 16-bit route's persistent form (fp8_linear_persistent_plan). On both cards: its
-// ring (5 stages of 16 KB and their barriers, 83,024 bytes with the alignment's 1,024); one CTA an SM; every
+// ring (5 stages of 16 KB, their barriers and the warps' release words: 83,056 bytes with the alignment's
+// 1,024); one CTA an SM; every
 // share a run of whole pieces the kernel's walk (fp8_linear_persistent_piece) gives, each within a column
 // and at most 8 rows, the shares in order covering every atom once; the time-equal shares' slowest CTA
 // within 4% of their mean on the products a chunk runs, where shares equal in atoms leave the GDN's one
@@ -1076,7 +1077,7 @@ void fp8_linear_persistent_case() {
       const uint32_t count = static_cast<uint32_t>(call.rows.size());
       const lp::Fp8LinearPersistentPlan p = lp::fp8_linear_persistent_plan(c.record, call.tokens, count, call.rows.data(), true);
       const lp::Fp8LinearPersistentPlan q = lp::fp8_linear_persistent_plan(c.record, call.tokens, count, call.rows.data(), false);
-      expect(p.stages == 5 && p.smem == 83024, name + ": a ring of 5 stages, 83,024 bytes");
+      expect(p.stages == 5 && p.smem == 83056, name + ": a ring of 5 stages, 83,056 bytes");
       uint64_t atoms = 0;
       for (uint32_t r : call.rows) atoms += (call.tokens + 15) / 16 * (r / 8);
       expect(p.layout.first[count] == atoms, name + ": the call's atoms");

@@ -27,6 +27,11 @@
 //            is open; eagerly the card may not open it, which the arm prints). GitHub #956, round 3:
 //            the persistent form behind a late producer of x and of its weights (as a six-bit matrix's
 //            staging writes them), eager and graph, read back by its dependent, the portable form's bytes.
+//            GitHub #956 (the review of spec #954): its call captured twice over other stack bytes, the
+//            same graph to prefill_graph.cu's graph_difference (every argument byte the call's); and
+//            GDN's qkv|z|a|b, q|k|v and out at 8,192 tokens, 7,000 times behind a copy of x from one of
+//            two inputs, every output the portable form's bytes (a warp once gave its stage back under its
+//            last read of it: a race, which a run may miss).
 //   add      (GitHub #341) the residual add on both routes against BF16(residual + the fp32
 //            linear), bit for bit.
 //   quantize (GitHub #341) a BF16 weight to the row-scale-v1 payload, every code and scale
@@ -58,6 +63,14 @@
 
 #include "fp8_test_common.h"
 #include "ignis_fp8_linear.h"
+
+#include <string>
+
+// prefill_graph.h's (the leaf's kernel/src/flash_next): the prefill graphs' readiness check, held here to
+// the persistent form's captures.
+namespace ignis::flash_next {
+std::string graph_difference(cudaGraph_t a, cudaGraph_t b);
+}
 #include "ignis_moe.h"
 #include "moe_fixture.h"
 
@@ -1010,6 +1023,144 @@ void persistent_dependent(const std::vector<int> &rows, int cols, int tokens, co
               "its dependent, against the portable form byte for byte\n", what.c_str(), tokens);
 }
 
+// GitHub #956 (the review of spec #954): the bytes of `pattern` over the stack below the caller, so a
+// frame the next call builds there reads them wherever it writes nothing (a struct's padding).
+__noinline__ void poison_stack(unsigned char pattern) {
+  volatile unsigned char block[64 * 1024];
+  for (std::size_t i = 0; i < sizeof(block); ++i) block[i] = pattern;
+}
+
+// GitHub #956 (the review of spec #954): the persistent form's call captured twice, the stack below it
+// holding other bytes each time, gives two graphs prefill_graph.cu's graph_difference finds the same:
+// every argument byte of its launch is the call's, as the prefill graphs' readiness check (a chunk's exec
+// readied ahead held to the chunk's own capture) needs. Its argument once held four bytes of padding,
+// which the launch's copy carried from whatever the stack held.
+void persistent_captures_alike(const std::vector<int> &rows, int cols, int tokens, const std::string &what) {
+  if (ignis_fp8_linear_tiled_here() == 0) {
+    std::printf("  persistent captures %s: no image of the form\n", what.c_str());
+    return;
+  }
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DeviceBytes dx(static_cast<size_t>(tokens) * cols * 2);
+  std::vector<DeviceBytes> dw, dy;
+  std::vector<ignis_fp8_segment> segments;
+  for (const int r : rows) {
+    dw.emplace_back(ignis_fp8_payload_bytes(r, cols));
+    dy.emplace_back(static_cast<size_t>(tokens) * r * 2);
+  }
+  for (std::size_t i = 0; i < rows.size(); ++i) segments.push_back({dw[i].p, static_cast<uint32_t>(rows[i]), dy[i].p});
+  cudaGraph_t graphs[2] = {nullptr, nullptr};
+  const unsigned char patterns[2] = {0x00, 0xFF};
+  for (int i = 0; i < 2; ++i) {
+    MOE_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    poison_stack(patterns[i]);
+    const int32_t rc = ignis_fp8_linear_persistent(segments.data(), static_cast<uint32_t>(rows.size()), cols, dx.p, tokens, st);
+    MOE_CUDA(cudaStreamEndCapture(st, &graphs[i]));
+    MOE_RC(rc);
+  }
+  const std::string difference = ignis::flash_next::graph_difference(graphs[0], graphs[1]);
+  check(difference.empty(), "fp8 persistent captures " + what + ": the same call captured twice differs: " + difference);
+  for (cudaGraph_t g : graphs) MOE_CUDA(cudaGraphDestroy(g));
+  MOE_CUDA(cudaStreamDestroy(st));
+  if (difference.empty()) {
+    std::printf("  persistent captures %s x %d: the call captured twice over other stack bytes, the same graph\n",
+                what.c_str(), tokens);
+  }
+}
+
+// Words of `a` and `b` that differ, added to *count.
+__global__ void count_differing_words(const uint32_t *a, const uint32_t *b, size_t words, unsigned long long *count) {
+  unsigned long long n = 0;
+  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < words; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+    n += a[i] != b[i] ? 1 : 0;
+  }
+  if (n != 0) atomicAdd(count, n);
+}
+
+// GitHub #956 (the review of spec #954): a prefill's persistent products `iterations` times on one
+// stream (GDN's qkv|z|a|b and the attention's q|k|v on one x, the out projection on another), each
+// iteration's x written first by a copy that waits 0, 20 or 40 us, from one of two inputs in turn; every
+// output compared on the card with the portable form's on that input. A multiplying warp once gave its
+// stage back before its last ldmatrix of it had landed, and the loader's next boxes overwrote the rows
+// under the read: one warp's 16 tokens x 32 outputs wrong, about 2 to 9 times in 7,000 iterations, in
+// all 6 runs of that kernel (as a dependent, plainly, with PDL off), almost all in qkv|z|a|b. A race:
+// this arm, red on that kernel in every run seen, cannot promise to be red in every one.
+void persistent_back_to_back(const std::vector<int> &qkvzab, const std::vector<int> &qkv, int out_rows, int cols, int out_cols,
+                             int tokens, int iterations) {
+  if (ignis_fp8_linear_tiled_here() == 0) {
+    std::printf("  persistent back to back: no image of the form\n");
+    return;
+  }
+  struct Call {
+    std::vector<int> rows;
+    int cols;
+  };
+  const std::vector<Call> calls = {{qkvzab, cols}, {qkv, cols}, {{out_rows}, out_cols}};
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  // Each width's x and its two inputs.
+  DeviceBytes xa_in(static_cast<size_t>(tokens) * cols * 2), xb_in(xa_in.bytes), xa(xa_in.bytes);
+  DeviceBytes oa_in(static_cast<size_t>(tokens) * out_cols * 2), ob_in(oa_in.bytes), xo(oa_in.bytes);
+  device_hash(xa_in, 0, 9561, true);
+  device_hash(xb_in, 0, 9562, true);
+  device_hash(oa_in, 0, 9563, true);
+  device_hash(ob_in, 0, 9564, true);
+  std::vector<std::vector<DeviceBytes>> w(calls.size()), y(calls.size()), ref[2] = {decltype(y)(calls.size()), decltype(y)(calls.size())};
+  std::vector<std::vector<ignis_fp8_segment>> segments(calls.size());
+  for (std::size_t c = 0; c < calls.size(); ++c) {
+    const int k = calls[c].cols;
+    const void *in[2] = {k == cols ? xa_in.p : oa_in.p, k == cols ? xb_in.p : ob_in.p};
+    for (std::size_t i = 0; i < calls[c].rows.size(); ++i) {
+      const int r = calls[c].rows[i];
+      w[c].emplace_back(ignis_fp8_payload_bytes(r, k));
+      device_hash(w[c].back(), static_cast<size_t>(r) * k, static_cast<uint32_t>(9570 + 16 * c + i), false);
+      y[c].emplace_back(static_cast<size_t>(tokens) * r * 2);
+      for (int h = 0; h < 2; ++h) {
+        ref[h][c].emplace_back(y[c].back().bytes);
+        MOE_RC(ignis_fp8_linear_portable(w[c][i].p, r, k, in[h], tokens, ref[h][c][i].p, IGNIS_FP8_Y_BF16, nullptr));
+      }
+      segments[c].push_back({w[c][i].p, static_cast<uint32_t>(r), y[c][i].p});
+    }
+  }
+  DeviceBytes count(sizeof(unsigned long long));
+  MOE_CUDA(cudaMemset(count.p, 0, count.bytes));
+  MOE_CUDA(cudaDeviceSynchronize());
+  for (int it = 0; it < iterations; ++it) {
+    const int h = it & 1;
+    LateCopies copies{};
+    copies.src[0] = (h == 0 ? xa_in : xb_in).as<uint16_t>();
+    copies.dst[0] = xa.as<uint16_t>();
+    copies.n[0] = xa.bytes / 2;
+    copies.src[1] = (h == 0 ? oa_in : ob_in).as<uint16_t>();
+    copies.dst[1] = xo.as<uint16_t>();
+    copies.n[1] = xo.bytes / 2;
+    copies.count = 2;
+    late_copies<<<170, 256, 0, st>>>(copies, (it % 3) * 20000ull);
+    MOE_CUDA(cudaGetLastError());
+    for (std::size_t c = 0; c < calls.size(); ++c) {
+      MOE_RC(ignis_fp8_linear_persistent(segments[c].data(), static_cast<uint32_t>(segments[c].size()), calls[c].cols,
+                                         calls[c].cols == cols ? xa.p : xo.p, tokens, st));
+    }
+    for (std::size_t c = 0; c < calls.size(); ++c) {
+      for (std::size_t i = 0; i < segments[c].size(); ++i) {
+        count_differing_words<<<340, 256, 0, st>>>(y[c][i].as<uint32_t>(), ref[h][c][i].as<uint32_t>(), y[c][i].bytes / 4,
+                                                    static_cast<unsigned long long *>(count.p));
+      }
+    }
+  }
+  MOE_CUDA(cudaStreamSynchronize(st));
+  MOE_CUDA(cudaGetLastError());
+  const unsigned long long differing = download<unsigned long long>(count.p, 1)[0];
+  check(differing == 0, "fp8 persistent back to back: " + std::to_string(differing) + " words of " +
+                            std::to_string(iterations) + " iterations differ from the portable form");
+  MOE_CUDA(cudaStreamDestroy(st));
+  if (differing == 0) {
+    std::printf("  persistent back to back x %d: %d iterations of GDN qkv|z|a|b, q|k|v and out behind a copy of x, "
+                "every output the portable form's bytes\n", tokens, iterations);
+  }
+}
+
 // This model's decode GEMVs, each behind a late producer.
 void dependent_shapes() {
   const int h = kGeometry.hidden, inter = kGeometry.intermediate;
@@ -1020,6 +1171,9 @@ void dependent_shapes() {
   // GitHub #956, round 3: the persistent form behind a late producer of x and its weights.
   persistent_dependent({conv, value, heads, heads}, h, 300, "GDN qkv|z|a|b");
   persistent_dependent({h}, o_cols, 2048, "GDN out");
+  persistent_captures_alike({conv, value, heads, heads}, h, 2048, "GDN qkv|z|a|b");
+  persistent_captures_alike({h}, o_cols, 8192, "GDN out");
+  if (qwen4) persistent_back_to_back({conv, value, heads, heads}, {q, 512, 512}, h, h, o_cols, 8192, 7000);  // where it raced
   // One linear of [rows][cols] into BF16 (or fp32) y.
   const auto linear_case = [&](const std::string &what, int rows, int cols, uint32_t f32) {
     const Fp8Matrix m = make_fp8(static_cast<uint32_t>(7100 + rows + cols), rows, cols, 0.004f);

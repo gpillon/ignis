@@ -489,6 +489,7 @@ inline constexpr int32_t kFp8LinearPersistentMaxStages = 5;     // the ring the 
 inline constexpr uint32_t kFp8LinearPersistentMaxCtas = 256;
 inline constexpr uint32_t kFp8LinearPersistentSegments = 4;     // ignis_fp8_linear.h's IGNIS_FP8_MAX_SEGMENTS
 inline constexpr int32_t kFp8LinearPersistentBarrierBytes = 8;  // an mbarrier
+inline constexpr int32_t kFp8LinearPersistentReleasedBytes = 32;  // a word each multiplying warp stores before its arrive
 inline constexpr int32_t kFp8LinearPersistentReservedSmem = 1024;  // CUDA's a CTA (kSmemReservedPerCta below)
 // The time model, fitted to round 3's probe (its CTAs' K-loop times, mean and slowest, at the GDN qkv's
 // and out projection's shapes at 2,048 and 4,096 tokens on the RTX 5090: rms 3%): a stage of a piece takes
@@ -604,10 +605,10 @@ struct Fp8LinearPersistentPlan {
   uint64_t time = 0;   // the modelled time of its slowest CTA, clocks a stage of the inputs (k_tiles of them)
 };
 
-// The ring's shared memory: its stages, each with a full and an empty barrier, and its alignment to the
-// 1,024 bytes the swizzled boxes need.
+// The ring's shared memory: its stages, each with a full and an empty barrier, the multiplying warps'
+// release words, and its alignment to the 1,024 bytes the swizzled boxes need.
 inline constexpr int32_t fp8_linear_persistent_smem(int32_t stages) {
-  return stages * (kFp8LinearPersistentStageBytes + 2 * kFp8LinearPersistentBarrierBytes) + 1024;
+  return stages * (kFp8LinearPersistentStageBytes + 2 * kFp8LinearPersistentBarrierBytes) + kFp8LinearPersistentReleasedBytes + 1024;
 }
 
 // A CTA's modelled time: its pieces' stages, clocks a stage of the inputs.
