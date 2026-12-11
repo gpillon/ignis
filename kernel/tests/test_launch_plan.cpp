@@ -183,6 +183,13 @@ void fp8_linear_shares_case() {
       // (6,144 rows, 2,560 inputs): 6,144 units, 2 waves, 704 left (2.07 a slot), not taken.
       {kCards[0], 2, 4096, 2048, 2048, false, 680, 340, 128, true, "GDN z, 2,048: 1,376 units left, 4 a slot"},
       {kCards[0], 2, 6144, 2560, 2048, false, 1020, 680, 128, false, "Flash-Next GDN z, 2,048: 704 left, 2 a slot"},
+      // The 27B's FP8 exception products (its output projection [5120][6144], its q [6144][5120]) at
+      // 2,048 and 4,096 tokens keep the tiles: their tiles' waves 0.94, 0.75 with 2 units a slot left,
+      // 0.94 and 0.90 full.
+      {kCards[0], 2, 5120, 6144, 2048, false, 680, 340, 128, false, "27B output, 2,048: the tiles' waves 0.94 full"},
+      {kCards[0], 2, 6144, 5120, 2048, false, 1020, 680, 128, false, "27B q, 2,048: 704 units left, 2 a slot"},
+      {kCards[0], 2, 5120, 6144, 4096, false, 1360, 1020, 256, false, "27B output, 4,096: the tiles' waves 0.94 full"},
+      {kCards[0], 2, 6144, 5120, 4096, false, 1700, 1360, 256, false, "27B q, 4,096: the tiles' waves 0.90 full"},
       // The mix's up product (8,192 rows over 256 inputs) at 1,024 tokens: a wave of passes, but 8 stages.
       {kCards[0], 2, 8192, 256, 1024, false, 680, 340, 64, false, "the mix's up product: 256 inputs, not taken"},
       // Qwen4-35B-A3B's GDN qkv|z|a|b in one launch: 97 tiles x 128 groups at 2,048 tokens (as a single
