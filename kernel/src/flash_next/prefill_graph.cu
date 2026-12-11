@@ -297,9 +297,11 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
   running_ = -1;
   const bool readied = ahead_.ready && ahead_.key == key;
   if (ahead_.ready && !readied) drop_ahead();
-  if (readied && ahead_.slot < 0 && !may_instantiate) {
-    // GitHub #951: a capture that waited for the room, of a width the load instantiates no exec of at
-    // a call: its instantiation now would cost the card more than the chunk's eager launches.
+  if (readied && ahead_.slot < 0) {
+    // GitHub #951: readied as a capture that found no room for its exec beside the one running. Its
+    // instantiation now, the card idle (destroy, instantiate, upload: ~40 ms at 6,000 nodes, the
+    // probe), would cost the card more than the chunk's eager launches (~13 ms of a 16,384-token
+    // chunk's ~800): it runs eagerly, and the next chunk's exec is readied beside it, nothing running.
     drop_ahead();
     *why = "no room for its exec";
     return kNoExec;
@@ -331,23 +333,6 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
       graph = nullptr;
       // Residency's rule (c): its fork joined before a captured graph launches after eager steps.
       (void)ignis_residency_join(residency, stream);
-      if (ahead_.slot < 0) {
-        // GitHub #951: readied as a capture that waited for the room: the card idle, the execs the
-        // budget needs destroyed, its exec instantiated from it.
-        Slot *room = room_for(ahead_.nodes, nullptr);
-        const auto at = std::chrono::steady_clock::now();
-        if (room == nullptr || !instantiate(*room, ahead_.graph, ahead_.nodes, stream, why)) {
-          if (room == nullptr) *why = "no slot for the chunk's exec readied ahead";
-          ahead_.ready = false;
-          drop_ahead();
-          (void)ignis_residency_join(residency, stream);
-          (void)cudaGetLastError();
-          return -1;
-        }
-        counted_.instantiate_nanos += nanos_since(at);
-        ahead_.slot = static_cast<int32_t>(room - slots_);
-        remember(*room, key);
-      }
       Slot &slot = slots_[ahead_.slot];
       ahead_.ready = false;
       drop_ahead();
@@ -468,12 +453,12 @@ void PrefillGraphs::ready_ahead(cudaStream_t stream, ignis_residency *residency,
     if (slot != nullptr && slot != running) retire(*slot);
     slot = room_for(nodes, running);
     if (slot == nullptr) {
-      // GitHub #951: no room beside the exec running: its capture kept for the next call, which
-      // instantiates it with the card idle once that exec is destroyed.
+      // GitHub #951: no room beside the exec running: the chunk named runs eagerly at its call (run),
+      // which readies the one after it with nothing running.
+      cudaGraphDestroy(graph);
       ahead_.ready = true;
       ahead_.key = key;
       ahead_.slot = -1;
-      ahead_.graph = graph;
       ahead_.nodes = nodes;
       counted_.ahead_nanos += nanos_since(began);
       return;

@@ -44,10 +44,10 @@
 // the execs alive at once: an exec is estimated at its node count times the most a node took of the
 // card at an instantiation, and a readiness whose exec would pass the line beside the one running
 // destroys the others (a destroy beside the card's work does not wait for it, the same probe) and,
-// if that is not room enough, keeps its capture and waits for the room: the next call, the card
-// idle, destroys the exec that ran and instantiates from the capture. A readied exec is uploaded
-// on a stream of its own: an upload on the stream the card works on waits for that work to end
-// (the same probe), which put a new shape's upload after the span before it.
+// if that is not room enough, leaves its chunk to run eagerly at its call -- cheaper for the card
+// than an instantiation there -- and the chunk after it is readied with nothing running. A readied
+// exec is uploaded on a stream of its own: an upload on the stream the card works on waits for that
+// work to end (the same probe), which put a new shape's upload after the span before it.
 //
 // What the forward may launch: what a graph may hold. Kernels, device-to-device copies and
 // memsets, event records and waits on streams forked from the chunk's, copies from page-locked
@@ -169,8 +169,8 @@ class PrefillGraphs {
   // forward's launches follow the rows by such blocks) and of `dense` attention: a chunk of
   // another shape finds none at its capture, and runs eagerly without one.
   bool keeps(int32_t row_block, int32_t tokens, bool dense) const;
-  // GitHub #951: whether the chunk `key` names was readied ahead (its exec, or its capture waiting
-  // for the room).
+  // GitHub #951: whether the chunk `key` names was readied ahead (its exec, or none for want of room:
+  // it then runs eagerly).
   bool readied(const Key &key) const { return ahead_.ready && ahead_.key == key; }
 
   // The chunk `key` names, its forward `forward` (0, or -1 and its error) on `stream`, as a graph.
@@ -191,9 +191,9 @@ class PrefillGraphs {
   // count updated from the capture (the running one's next launch takes it), or one instantiated
   // in a slot that is not running and uploaded on the graphs' own stream, the other execs not
   // running destroyed first where the budget needs their room; or, when the exec would not fit
-  // the budget beside the one running, the capture kept for the next call to instantiate. Nothing
-  // runs on the card but the upload; a capture or an exec that fails leaves nothing readied and
-  // the graphs on. Host time counted apart (ahead_nanos).
+  // the budget beside the one running, none, the chunk marked to run eagerly at the next call
+  // (run's kNoExec). Nothing runs on the card but the upload; a capture or an exec that fails
+  // leaves nothing readied and the graphs on. Host time counted apart (ahead_nanos).
   void ready_ahead(cudaStream_t stream, ignis_residency *residency, const Key &key,
                    const std::function<int32_t(std::string *)> &forward);
   // Forgets the exec readied ahead (counted missed when one was).
@@ -253,8 +253,8 @@ class PrefillGraphs {
   struct Ahead {
     bool ready = false;
     Key key;
-    int32_t slot = -1;            // its exec's; -1 while it waits for the room
-    cudaGraph_t graph = nullptr;  // its capture, kept while checking or waiting for the room
+    int32_t slot = -1;            // its exec's; -1: no room for one, the chunk to run eagerly
+    cudaGraph_t graph = nullptr;  // its capture, kept while checking
     std::size_t nodes = 0;
   } ahead_;
   ignis_prefill_graph_stats counted_{};

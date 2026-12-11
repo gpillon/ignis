@@ -553,10 +553,10 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
 /// adaptive width cuts one (#946: the chunk, 4,096, 12,288, 16,384, the
 /// rest), each span naming the next: every span after the first launches the
 /// exec readied for it while the card ran the one before, held node for node
-/// to its own capture, with the eager cut's bits -- one whose exec would not
-/// fit the plan's line beside the exec running waits for the room, its
-/// capture instantiated at its call, a span of the load's widest width -- and
-/// the execs take no more of the card than the line at any time.
+/// to its own capture, with the eager cut's bits -- but one whose exec would
+/// not fit the plan's line beside the exec running, which runs eagerly at its
+/// call (the 16,384-token span's beside the 12,288-token one's, at most) --
+/// and the execs take no more of the card than the line at any time.
 fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
     const WIDEST: usize = 16_384;
     let cut = [CHUNK, 4096, 12_288, WIDEST, CHUNK];
@@ -583,10 +583,12 @@ fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
     same_spans(&named, &eager, &format!("{what}: named against eager"), &engine);
     let after = graphs(&engine);
     let later = cut.len() as u64 - 1;
-    assert_eq!(after.ahead - before.ahead, later, "{what}: every span after the first on the exec readied for it: {after:?}");
+    let (ahead, eager) = (after.ahead - before.ahead, after.eager - before.eager);
+    assert!(ahead >= later - 1, "{what}: every span after the first on the exec readied for it, one at most short: {after:?}");
+    assert_eq!(ahead + eager, cut.len() as u64, "{what}: the others eager, the first among them: {after:?}");
     assert_eq!(
         (after.ahead_checked - before.ahead_checked, after.ahead_mismatched - before.ahead_mismatched),
-        (later, 0),
+        (ahead, 0),
         "{what}: each the span's own capture, node for node: {after:?}"
     );
     assert!(after.on && after.failed == 0, "{what}: no graph failed: {after:?}");
