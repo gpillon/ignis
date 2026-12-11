@@ -382,7 +382,7 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a
 // ---- the QSA sparse attend's prompt forms (flash_next/qsa_sparse.cu) -------------------------------
 
 // The forms, as sparse::PromptForm numbers them.
-enum class SparsePromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2 };
+enum class SparsePromptForm : int32_t { PerRow = 0, Dense = 1, Union = 2 };
 
 struct SparsePromptPlan {
   Grid grid;
@@ -390,17 +390,18 @@ struct SparsePromptPlan {
 };
 
 // The grid of a prompt call of `rows` rows over `kv_heads` KV heads: the per-row form a CTA a row and
-// KV head; Pairs two rows and Dense eight a CTA, counted from the call's first position rounded down
-// to even, so one group more than the rows need where it is odd, and the grid depends on the row count
-// alone.
+// KV head; Dense eight rows a CTA, counted from the call's first position rounded down to even, so one
+// group more than the rows need where it is odd, and the grid depends on the row count alone; the Union
+// form (GitHub #949) `union_rows` rows a CTA, from a multiple of them, one group more than the rows need
+// (sparse_union_rows's size, or one a switch names).
 inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptForm form, int32_t kv_heads,
-                                           int32_t rows) {
+                                           int32_t rows, int32_t union_rows = 0) {
   SparsePromptPlan p;
   const auto heads = static_cast<uint32_t>(kv_heads);
   switch (form) {
-  case SparsePromptForm::Pairs:
-    p.group_rows = 2;
-    p.grid = Grid{heads, static_cast<uint32_t>(rows / p.group_rows + 1), 1};
+  case SparsePromptForm::Union:
+    p.group_rows = union_rows;
+    p.grid = Grid{heads, static_cast<uint32_t>((rows + union_rows - 1) / union_rows + 1), 1};
     break;
   case SparsePromptForm::Dense:
     p.group_rows = 8;
@@ -412,6 +413,55 @@ inline SparsePromptPlan sparse_prompt_plan(const DeviceRecord &, SparsePromptFor
     break;
   }
   return p;
+}
+
+// What the Union form's group size is chosen from (GitHub #949), per SM and clock on compute capability 12, the
+// architecture's and not one card's, each measured on the RTX 5090 on the selection lists of a prompt of the
+// bench's bank (#949's timed reading and Nsight Compute session):
+//   kUnionMmaFlops      the BF16 MMA with an fp32 accumulator (kernel/src/full_rate.h);
+//   kUnionTensorShare   the share of it each form's kernel runs at: one row (n = 1), the pair walk (2), the
+//                       bitmap union of 4 and of 8 rows (the tensor pipe's active share);
+//   kUnionL2Bytes       the gathers' bytes where the L2 serves them (the one-row form at 92% of the L2's peak, 69.4
+//                       GB in 13.59 ms on 170 SMs at Nsight Compute's 2.01 GHz);
+//   kUnionDramBytes     the DRAM's bandwidth an SM (the cards of a generation carry about the same: the RTX 5090's
+//                       1,792 GB/s on 170 SMs, the RTX 5060 Ti's 448 GB/s on 36);
+//   kUnionMissShare     the share of the gathered bytes the DRAM serves on an L2 of kUnionMissL2Bytes (0.86 GB of
+//                       50-69 GB on the RTX 5090's 96 MiB), taken to grow as the L2 shrinks;
+//   kUnionSizes         the union of the lists of a group of 2, 4 and 8 neighbouring rows, in rows' lists, at
+//                       65,536 tokens (the mean of the ten attention layers).
+inline constexpr double kUnionMmaFlops = 500.0;
+inline constexpr double kUnionTensorShare[4] = {0.47, 0.43, 0.43, 0.58};
+inline constexpr double kUnionL2Bytes = 14.9;
+inline constexpr double kUnionDramBytes = 4.4;
+inline constexpr double kUnionMissShare = 0.015;
+inline constexpr double kUnionMissL2Bytes = 96.0 * 1024 * 1024;
+inline constexpr double kUnionSizes[4] = {1.0, 1.41, 1.94, 2.68};
+
+// The rows the Union form groups on the card (GitHub #949): of 1 (one row at a time), 2, 4 and 8, the size whose
+// key of a row's list costs least, a key costing the larger of the MMA its form issues and the bytes it gathers,
+// each at its rate. A group of n rows issues its union's keys (U(n) rows' lists) for all its rows, and one row
+// alone 16 MMA rows for its 8 query heads (2 x 8 x 1,024 FLOP a key); it gathers U(n) / n of a row's 1 KiB a
+// key, at the L2's rate, or the DRAM's over the share it serves where that is lower. On the RTX 5090 and a
+// 36-SM card of 32 MiB the gathers run at the L2's rate and the pairs issue the least MMA: 2. Only an L2 that
+// leaves most of the gathers to the DRAM would make the larger groups' fewer bytes pay. 1 below compute
+// capability 12.0 (the full-rate rule: the form's MMA accumulates in fp32).
+inline int32_t sparse_union_rows(const DeviceRecord &d) {
+  if (d.major < 12) return 1;
+  const double miss = kUnionMissShare * kUnionMissL2Bytes / static_cast<double>(d.l2_bytes);
+  const double rate = miss * kUnionL2Bytes > kUnionDramBytes ? kUnionDramBytes / miss : kUnionL2Bytes;
+  int32_t best = 0;
+  double least = 0.0;
+  for (int32_t i = 0; i < 4; ++i) {
+    const int32_t rows = 1 << i;
+    const double mma = (rows == 1 ? 2.0 : kUnionSizes[i]) * 8.0 * 1024.0 / (kUnionMmaFlops * kUnionTensorShare[i]);
+    const double gathers = kUnionSizes[i] * 1024.0 / (rows * rate);
+    const double cost = mma > gathers ? mma : gathers;
+    if (best == 0 || cost < least) {
+      best = rows;
+      least = cost;
+    }
+  }
+  return best;
 }
 
 // ---- the hyper-connection mixes' 8-bit prompt products (flash_next/hc_prompt8_int8.cu) -------------
