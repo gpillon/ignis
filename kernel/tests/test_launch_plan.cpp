@@ -844,7 +844,8 @@ void sparse_rows_case() {
 //     L2's 14.9 bind: gathers 68.7 / 48.5 / 33.3 / 23.0 (1, 2, 4, 8 rows): costs 69.7, 53.7, 63.7, 63.7: 2;
 //   the 36-SM card: 32 MiB, 4.5% to the DRAM, 97.8 a clock, the L2's 14.9 bind: the same costs: 2;
 //   a card of 2 MiB of L2: 72% to the DRAM, 4.4 / 0.72 = 6.11 a clock: gathers 167.6 / 118.1 / 81.3 / 56.1,
-//     costs 167.6, 118.1, 81.3, 63.7: 8;
+//     costs 167.6, 118.1, 81.3, 63.7: the Rows form's 8 would cost least, but the plan weighs 1 and 2 alone
+//     (kUnionPlanRowsMax, the Rows form held for the owner's review): 2;
 //   a card of 64 KiB of shared memory an SM: a ring of 3 chunks, fewer than the Rows form's 4: costs 69.7, 53.7: 2;
 //   an RTX 30 or RTX 40 card (8.x): 1.
 void sparse_union_rows_case() {
@@ -853,7 +854,7 @@ void sparse_union_rows_case() {
   constexpr lp::DeviceRecord kAmpere{82, 6ll << 20, 100 * 1024, 8, 6};
   expect(lp::sparse_union_rows(kRtx5090) == 2, at(kCards[0], "the pairs, 2 rows"));
   expect(lp::sparse_union_rows(kCard36) == 2, at(kCards[1], "the pairs, 2 rows"));
-  expect(lp::sparse_union_rows(kSmallL2) == 8, "a card of 2 MiB of L2: the Rows form groups 8 rows");
+  expect(lp::sparse_union_rows(kSmallL2) == 2, "a card of 2 MiB of L2: the pairs, the Rows form not the plan's");
   expect(lp::sparse_union_rows(kSmallShared) == 2, "64 KiB of shared memory an SM: the pairs, no Rows form");
   expect(lp::sparse_union_rows(kAmpere) == 1, "compute capability 8.6: one row at a time (the full-rate rule)");
 }

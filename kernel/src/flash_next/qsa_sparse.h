@@ -218,8 +218,8 @@ Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &
 // threshold down to the 64-token grid served cuts are on, 2,048 on Qwen4-35B-A3B.
 int32_t union_first(const Geometry &g);
 // GitHub #949: the rows a load's listed prompt calls group on the current card, its launch plan's (launch_plan.h
-// sparse_union_rows: 2 the Union form's pair walk, 4 or 8 the Rows form); 1, one row at a time, below compute
-// capability 12.0 (the full-rate rule).
+// sparse_union_rows: 2 the Union form's pair walk; never the Rows form, which a switch alone names); 1, one row at
+// a time, below compute capability 12.0 (the full-rate rule).
 int32_t union_rows_here();
 // For the benches: the form attend_prompt takes on a dense selection (Dense, the default).
 void set_dense_prompt_form(PromptForm form);

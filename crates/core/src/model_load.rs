@@ -31,7 +31,7 @@ use crate::compute::{ModelConfig, ModelFamily};
 use crate::exception_weights::ExceptionWeights;
 use crate::expert_format::ExpertKernels;
 use crate::kv_format::KvFormat;
-use crate::prefill_attention::{PrefillAttention, PrefillDenseActivations, PrefillHcActivations, PrefillLinear};
+use crate::prefill_attention::{PrefillAttention, PrefillAttentionPairs, PrefillDenseActivations, PrefillHcActivations, PrefillLinear};
 use crate::rope_scaling::RopeScaling;
 use crate::speculation::{FlashNextSpeculation, ProposalHead, SpeculativeBackend, Speculation};
 use crate::vision::Vision;
@@ -210,6 +210,13 @@ pub(crate) mod ffi {
         /// and readies take no more of at once; 0 on every other load. In
         /// the tail padding.
         pub prefill_graph_bytes: u32,
+        /// GitHub #949: whether Qwen4-35B-A3B's listed prompt calls attend
+        /// their rows in pairs
+        /// ([`crate::prefill_attention::PrefillAttentionPairs::abi_code`]);
+        /// 0 (the card's plan) on every other load, which reads none.
+        /// Appended at the end: the struct grew by one uint32 and its tail
+        /// padding.
+        pub prefill_attention_pairs: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -703,6 +710,8 @@ fn load_options(
             prefill_hc_activations: 0,
             // GitHub #951: its prompt chunks run no graphs.
             prefill_graph_bytes: 0,
+            // GitHub #949: nor pairs of prompt rows.
+            prefill_attention_pairs: 0,
             // GitHub #846: no expert of its own.
             expert_format: 0,
             mtp_expert_format: 0,
@@ -1589,6 +1598,8 @@ fn flash_next_options(
         prefill_hc_activations: 0,
         // GitHub #951: set from the shape's speculation (`prefill_graphs_line`).
         prefill_graph_bytes: 0,
+        // GitHub #949: set from the shape.
+        prefill_attention_pairs: 0,
     }
 }
 
@@ -2584,7 +2595,10 @@ mod tests {
         // uint32, appended at the end and padded to the pointer's alignment.
         // GitHub #944: then the hyper-connection mixes' prompt activations, a
         // uint32 appended at the end, padded to the pointer's alignment.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 272);
+        // GitHub #949: then the prompt rows' pairs, a uint32 appended at the
+        // end, padded to the pointer's alignment.
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 280);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_attention_pairs), 272);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_hc_activations), 264);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scales), 248);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scale_layers), 256);

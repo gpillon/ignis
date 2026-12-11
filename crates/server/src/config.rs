@@ -228,8 +228,8 @@ pub const DEFAULT_IMAGE_SIZES: [ImageSize; 8] = [
 pub use ignis_runtime::{DEFAULT_MAX_CONTEXT, DEFAULT_PREFILL_CHUNK, PREFILL_CHUNK_ALIGNMENT};
 
 pub use ignis_core::{
-    ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillDenseSwitch,
-    PrefillHcActivations, PrefillLinear, VramMode,
+    ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillAttentionPairs, PrefillDenseActivations, PrefillDenseFormat,
+    PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, VramMode,
 };
 use ignis_core::compute::ModelFamily;
 
@@ -715,6 +715,11 @@ pub struct Config {
     /// 12 and BF16 below it), whatever `prefill_dense_activations` says.
     /// Fixed for the life of the load; Qwen4-35B-A3B's alone.
     pub prefill_hc_activations: PrefillHcActivations,
+    /// Whether Qwen4-35B-A3B's prompt chunks attend their rows in pairs
+    /// (`--model-prefill-attention-pairs`, GitHub #949): `auto` by default,
+    /// the card's plan. Fixed for the life of the load; Qwen4-35B-A3B's
+    /// alone; one of the speed options.
+    pub prefill_attention_pairs: PrefillAttentionPairs,
     /// Media acquisition (`--media-allow-private-network`,
     /// `--media-cache-mib`, GitHub #179). Only nameable with vision on.
     pub media: MediaOptions,
@@ -1782,6 +1787,7 @@ fn derive(
         prefill_dense_activations: s.model.prefill_dense_activations,
         prefill_dense_format: s.model.prefill_dense_format,
         prefill_hc_activations: s.model.prefill_hc_activations,
+        prefill_attention_pairs: s.model.prefill_attention_pairs,
         media,
         request_timeout_secs: s.server.request_timeout,
         stream_timeout_secs: s.server.stream_timeout,

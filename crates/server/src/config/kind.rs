@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use ignis_core::image::ImageSize;
 use ignis_core::ngram_cache::CacheLocation;
 use ignis_core::ngram_table::HotBudget;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, ProposalHeadSetting, RopeSetting, ShapePolicy, SpeculativeBackend, VisionResidency};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, KvPoolSize, PrefillAttention, PrefillAttentionPairs, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, ProposalHeadSetting, RopeSetting, ShapePolicy, SpeculativeBackend, VisionResidency};
 use serde_json::Value;
 
 use super::{ApiKey, ApiKeySetting, Expose, SoloWidth, SpecChoice};
@@ -688,6 +688,23 @@ impl FieldKind for PrefillHcActivationsKind {
     }
 
     fn render(value: &PrefillHcActivations) -> Value {
+        Value::String(value.as_str().to_owned())
+    }
+}
+
+/// Whether Qwen4-35B-A3B's prompt chunks attend their rows in pairs (GitHub
+/// #949): `auto`, `on` or `off`.
+pub struct PrefillAttentionPairsKind;
+
+impl FieldKind for PrefillAttentionPairsKind {
+    type Value = PrefillAttentionPairs;
+    const TAG: &'static str = "prefill attention pairs";
+
+    fn parse(raw: &str) -> Result<PrefillAttentionPairs, String> {
+        PrefillAttentionPairs::parse(raw)
+    }
+
+    fn render(value: &PrefillAttentionPairs) -> Value {
         Value::String(value.as_str().to_owned())
     }
 }
@@ -1468,6 +1485,8 @@ mod tests {
         round_trips::<PrefillDenseSwitchKind>(PrefillDenseSwitch::Auto);
         round_trips::<PrefillHcActivationsKind>(PrefillHcActivations::Int8);
         round_trips::<PrefillHcActivationsKind>(PrefillHcActivations::Auto);
+        round_trips::<PrefillAttentionPairsKind>(PrefillAttentionPairs::Off);
+        round_trips::<PrefillAttentionPairsKind>(PrefillAttentionPairs::Auto);
         round_trips::<PrefillDenseFormatKind>(PrefillDenseFormat::Int8);
         round_trips::<ExceptionWeightsKind>(ExceptionWeightsSetting::Fixed(ignis_core::ExceptionWeights::Fp8));
         round_trips::<ExceptionWeightsKind>(ExceptionWeightsSetting::Auto);

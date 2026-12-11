@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 use ignis_core::compute::ModelFamily;
 use ignis_core::ngram_cache::CacheLocation;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, RopeSetting};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillAttentionPairs, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, RopeSetting};
 use serde_json::{Map, Value};
 
 use super::field::{Applicability, Attr, FieldMeta, Validator};
@@ -414,6 +414,18 @@ config_group! {
         /// named value.
         prefill_hc_activations: PrefillHcActivationsKind = PrefillHcActivations::Auto,
             Validator::OneOf(&PrefillHcActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Whether Qwen4-35B-A3B's prompt chunks attend their selected rows
+        /// in pairs past the attention's dense threshold (GitHub #949): each
+        /// pair reads the keys of both rows' lists once, so a long prompt's
+        /// attention gathers fewer bytes a row. `auto`, the default, the
+        /// card's plan: the pairs on compute capability 12.0 (the RTX 50 and
+        /// RTX PRO cards); `on`, the pairs there; `off`, one row at a time,
+        /// as before. Below compute capability 12.0 one row at a time,
+        /// whatever it says. The pairs move the prompt's bits; the decode
+        /// and verify rounds attend one row either way. One of the speed
+        /// options. The 27B and Flash-Next refuse a named value.
+        prefill_attention_pairs: PrefillAttentionPairsKind = PrefillAttentionPairs::Auto,
+            Validator::OneOf(&PrefillAttentionPairs::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
         /// The format of Qwen4-35B-A3B's 8-bit dense prompt products
         /// (GitHub #941), read where `prefill_dense_activations` turns
         /// 8-bit prompt activations on: `auto`, the default, picks by the

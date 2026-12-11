@@ -363,6 +363,21 @@ enum ignis_prefill_dense_activations {
   IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8 = 3,
 };
 
+/* GitHub #949 (the review of spec #954): whether a Qwen4-35B-A3B load's listed prompt calls attend
+ * their selected rows in pairs (the Union form's pair walk, kernel/src/flash_next/qsa_sparse.h), which
+ * moves the prompt's bits, or one row at a time, the bits of before. The measurement switch
+ * IGNIS_FN_PROMPT_UNION, where it is set, wins over it (kernel/src/flash_next/program.h). A card below
+ * compute capability 12.0 attends one row at a time whatever it says (the full-rate rule). */
+enum ignis_prefill_attention_pairs {
+  /* The card's launch plan (launch_plan.h sparse_union_rows): the pairs on compute capability 12.0
+   * and up. A zeroed option's. */
+  IGNIS_PREFILL_ATTENTION_PAIRS_AUTO = 0,
+  /* One row at a time. */
+  IGNIS_PREFILL_ATTENTION_PAIRS_OFF = 1,
+  /* The pairs, on compute capability 12.0 and up. */
+  IGNIS_PREFILL_ATTENTION_PAIRS_ON = 2,
+};
+
 /* GitHub #944 (spec #937): the activations a Qwen4-35B-A3B prompt chunk's hyper-connection mixes
  * feed their two products (GitHub #943), on any chunk past the decode route's rows: the mixes' own
  * option, which wins over prefill_dense_activations. The measurement switch
@@ -796,6 +811,11 @@ struct ignis_model_load_options {
    * line (a load whose chunks run as graphs with no bound, as before). Read by a Flash-Next program
    * alone. In the tail padding: the struct's size is unchanged. */
   uint32_t prefill_graph_bytes;
+  /* GitHub #949 (the review of spec #954): enum ignis_prefill_attention_pairs, read by Qwen4-35B-A3B's
+   * program alone; a code past ON is refused by name on a Flash-Next program's load, and every other
+   * load reads none. Fixed for the life of the load. Appended at the end: the struct grew by one
+   * uint32 and its tail padding. */
+  uint32_t prefill_attention_pairs;
 };
 
 #ifdef __cplusplus
@@ -803,7 +823,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 272,
+static_assert(sizeof(struct ignis_model_load_options) == 280,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -848,7 +868,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256 &&
                   offsetof(struct ignis_model_load_options, solo_narrow_tokens) == 260 &&
                   offsetof(struct ignis_model_load_options, prefill_hc_activations) == 264 &&
-                  offsetof(struct ignis_model_load_options, prefill_graph_bytes) == 268,
+                  offsetof(struct ignis_model_load_options, prefill_graph_bytes) == 268 &&
+                  offsetof(struct ignis_model_load_options, prefill_attention_pairs) == 272,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

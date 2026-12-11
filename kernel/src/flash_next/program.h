@@ -101,14 +101,14 @@ struct Nvfp4Prompt {
 };
 Nvfp4Prompt nvfp4_prompt_switches();
 
-// GitHub #949: the switch IGNIS_FN_PROMPT_UNION, read at each load of a model
-// that runs the Union form (heads.h reads_prompt_union): unset (-1), a load's
-// listed prompt calls attend their rows in groups of the size the card's plan
-// gives (Batch::prompt_union_rows: qsa_sparse.h PromptForm::Rows for 4 and 8,
-// PromptForm::Union's pair walk for 2; one row at a time where it gives 1);
+// GitHub #949: the measurement switch IGNIS_FN_PROMPT_UNION, read at each load
+// of a model that runs the Union form (heads.h reads_prompt_union): unset (-1),
+// the load option prefill_attention_pairs decides (its AUTO the card's plan,
+// PromptForm::Union's pair walk or one row at a time, never the Rows form);
 // `0`, one row at a time, the bits of before (the grouped forms' oracle); `2`,
-// `4` or `8`, groups of that size whatever the card, so one card measures
-// another's. A card below compute capability 12.0
+// the pairs; `4` or `8`, the Rows form (qsa_sparse.h PromptForm::Rows, GitHub
+// #949's no-go, held for the owner's review), whatever the card or the
+// option, so one card measures another's. A card below compute capability 12.0
 // attends one row at a time whatever it says (finish_load, the full-rate rule).
 // GitHub #932's IGNIS_FN_PROMPT_PAIRS is its `2`. Throws std::invalid_argument,
 // naming the variable, on any other value.
@@ -217,8 +217,11 @@ struct FlashNextModel {
   bool prompt_hc_named = false;
   bool prompt_hc_by_switch = false;
   // GitHub #949: the rows a load's listed prompt calls attend together (Batch::prompt_union_rows), set by
-  // finish_load from IGNIS_FN_PROMPT_UNION and the card's plan on a load that reads it; 0, one at a time.
+  // finish_load from IGNIS_FN_PROMPT_UNION, the load option prefill_attention_pairs and the card's plan on
+  // a load that reads them; 0, one at a time.
   int32_t prompt_union_rows = 0;
+  // The load option prefill_attention_pairs (enum ignis_prefill_attention_pairs), kept by the bind.
+  uint32_t prompt_pairs_option = IGNIS_PREFILL_ATTENTION_PAIRS_AUTO;
   // GitHub #933, #926: a load's prompt chunks run the GDN prefill's prepare on the tensor cores
   // (gdn_prefill.h Products::TensorCores) where they take ignis's own GDN prefill: set by finish_load
   // on a card the full-rate rule leaves their fp32 accumulator to (full_rate.h), the CUDA cores' form, the

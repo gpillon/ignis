@@ -289,6 +289,7 @@ async fn main() {
         prefill_dense_activations: _,
         prefill_dense_format: _,
         prefill_hc_activations: _,
+        prefill_attention_pairs: _,
         media: _,
         request_timeout_secs,
         stream_timeout_secs,

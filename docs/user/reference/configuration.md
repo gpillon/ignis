@@ -322,6 +322,20 @@ The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices (Git
 
 The activations Qwen4-35B-A3B's prompt chunks feed the hyper-connection mixes' two products (GitHub #943, #944), on any chunk of more than 8 tokens, whatever `prefill_dense_activations` says: `auto`, the default, FP8 on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), where its quality was measured within the rule, and BF16 below it, where INT8's is not measured; `bf16`; `fp8`, refused by the load on a card below compute capability 12.0, by name; `int8`, INT8 by INT8 on every card, on copies of the mixes made once at load (0.34 GB on the VRAM plan's `trellis_dense` line). 8-bit moves the prompt's bits; the decode and verify rounds and the MTP head keep BF16 either way. The 27B and Flash-Next refuse a named value.
 
+### `model.prefill_attention_pairs`
+
+| | |
+|---|---|
+| Flag | `--model-prefill-attention-pairs` |
+| Env var | `IGNIS_MODEL_PREFILL_ATTENTION_PAIRS` |
+| Kind | `prefill attention pairs` |
+| Default | `auto` |
+| Rule | one of auto, on, off |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Whether Qwen4-35B-A3B's prompt chunks attend their selected rows in pairs past the attention's dense threshold (GitHub #949): each pair reads the keys of both rows' lists once, so a long prompt's attention gathers fewer bytes a row. `auto`, the default, the card's plan: the pairs on compute capability 12.0 (the RTX 50 and RTX PRO cards); `on`, the pairs there; `off`, one row at a time, as before. Below compute capability 12.0 one row at a time, whatever it says. The pairs move the prompt's bits; the decode and verify rounds attend one row either way. One of the speed options. The 27B and Flash-Next refuse a named value.
+
 ### `model.prefill_dense_format`
 
 | | |

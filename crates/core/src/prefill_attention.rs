@@ -390,6 +390,73 @@ impl fmt::Display for PrefillHcActivations {
     }
 }
 
+/// `model.prefill_attention_pairs` (GitHub #949, spec #954): whether
+/// Qwen4-35B-A3B's listed prompt calls attend their selected rows in pairs
+/// (the Union form's pair walk, `kernel/src/flash_next/qsa_sparse.h`), which
+/// moves the prompt's bits, or one row at a time, the bits of before. Its own
+/// field, one of the speed options, so the spec's KLD verdict only sets its
+/// default. Crosses the leaf as `enum ignis_prefill_attention_pairs`; the
+/// measurement switch `IGNIS_FN_PROMPT_UNION`, where it is set, wins over it
+/// there. A card below compute capability 12.0 attends one row at a time
+/// whatever it says (the full-rate rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillAttentionPairs {
+    /// The field's default: the card's launch plan (`launch_plan.h`
+    /// `sparse_union_rows`), the pairs on compute capability 12.0 and up; a
+    /// zeroed option's.
+    Auto,
+    /// The pairs, on compute capability 12.0 and up.
+    On,
+    /// One row at a time.
+    Off,
+}
+
+impl PrefillAttentionPairs {
+    /// The field's spellings, canonical first.
+    pub const NAMES: [&'static str; 3] = ["auto", "on", "off"];
+
+    /// `struct ignis_model_load_options::prefill_attention_pairs`: 0 the
+    /// card's plan, 1 one row at a time, 2 the pairs.
+    pub const fn abi_code(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::Off => 1,
+            Self::On => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// Case-insensitive: the field's spellings.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => Err(format!("unknown prefill attention pairs `{other}` (expected `auto`, `on` or `off`)")),
+        }
+    }
+
+    /// What a load of `family` crosses: the value on Qwen4-35B-A3B, the one
+    /// model whose prompt calls run the pairs; [`Self::Auto`] on any other,
+    /// whose load reads none.
+    pub fn for_family(self, family: ModelFamily) -> Self {
+        if family == ModelFamily::Qwen4_35bA3b { self } else { Self::Auto }
+    }
+}
+
+impl fmt::Display for PrefillAttentionPairs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The gated delta net prefill route (GitHub #514), which no load option
 /// names: the leaf decides it once per load from the card's generation and the
 /// model (GitHub #933: the 27B's and Qwen4-35B-A3B's ours where the generation
@@ -603,6 +670,24 @@ mod tests {
         assert_eq!(Auto.for_family(ModelFamily::Qwen4_35bA3b), Auto);
         for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
             assert_eq!(Fp8.for_family(family), Follow, "{family:?}");
+        }
+    }
+
+    /// GitHub #949: `model.prefill_attention_pairs` crosses as `enum
+    /// ignis_prefill_attention_pairs`'s codes, its default the zeroed
+    /// option's, the card's plan; another model's load reads none.
+    #[test]
+    fn the_attention_pairs_cross_as_the_headers_codes() {
+        use PrefillAttentionPairs::{Auto, Off, On};
+        assert_eq!(PrefillAttentionPairs::NAMES, ["auto", "on", "off"]);
+        for name in PrefillAttentionPairs::NAMES {
+            assert_eq!(PrefillAttentionPairs::parse(name).map(PrefillAttentionPairs::as_str), Ok(name));
+        }
+        assert!(PrefillAttentionPairs::parse("2").unwrap_err().contains("`auto`, `on` or `off`"));
+        assert_eq!([Auto, Off, On].map(PrefillAttentionPairs::abi_code), [0, 1, 2]);
+        assert_eq!(Off.for_family(ModelFamily::Qwen4_35bA3b), Off);
+        for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+            assert_eq!(On.for_family(family), Auto, "{family:?}");
         }
     }
 

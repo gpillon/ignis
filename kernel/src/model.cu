@@ -1893,7 +1893,8 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   // Qwen4-35B-A3B's program binds, where unset leaves the load option prefill_hc_activations to
   // decide, GitHub #944, flash_next/program.h);
   // IGNIS_FN_PROMPT_UNION (GitHub #949: unset, `0`, `2`, `4` or `8`; read as those are by a load whose
-  // prompt chunks run the Union form, Qwen4-35B-A3B's, flash_next/heads.h reads_prompt_union).
+  // prompt chunks run the Union form, Qwen4-35B-A3B's, flash_next/heads.h reads_prompt_union, where unset
+  // leaves the load option prefill_attention_pairs to decide).
   bool fp8_gemv_paired = true;
   bool fp8_w8a8_tile16 = true;
   bool dflash2_append_kv_only = true;

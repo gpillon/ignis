@@ -1249,8 +1249,11 @@ inline constexpr double kRowsMmaRows = 1.05;
 // (kRowsMmaRows); a group of n gathers U(n) / n of a row's 1 KiB a key, at the L2's rate, or the DRAM's over the
 // share it serves where that is lower. On the RTX 5090 and a 36-SM card of 32 MiB the gathers run at the L2's rate
 // and the pairs cost least: 2 (the Rows form gathers the fewest bytes but ran its MMA at 27%: GitHub #949's no-go
-// there); only an L2 that leaves most of the gathers to the DRAM makes the Rows form's fewer bytes pay. 1 below
-// compute capability 12.0 (the full-rate rule: the forms' MMA accumulates in fp32).
+// there); only an L2 that leaves most of the gathers to the DRAM makes the Rows form's fewer bytes pay. The plan
+// weighs 1 and 2 alone (kUnionPlanRowsMax): the Rows form is GitHub #949's no-go, held for the owner's review (spec
+// #954, decision G), so no card takes it by itself; IGNIS_FN_PROMPT_UNION=4 or 8 still names it, to measure it. 1
+// below compute capability 12.0 (the full-rate rule: the forms' MMA accumulates in fp32).
+inline constexpr int32_t kUnionPlanRowsMax = 2;
 inline int32_t sparse_union_rows(const DeviceRecord &d) {
   if (d.major < 12) return 1;
   const double miss = kUnionMissShare * kUnionMissL2Bytes / static_cast<double>(d.l2_bytes);
@@ -1260,7 +1263,7 @@ inline int32_t sparse_union_rows(const DeviceRecord &d) {
   double least = 0.0;
   for (int32_t i = 0; i < 4; ++i) {
     const int32_t rows = 1 << i;
-    if (rows > 2 && !rows_form) break;
+    if (rows > kUnionPlanRowsMax || (rows > 2 && !rows_form)) break;
     const double issued = rows == 1 ? 2.0 : rows == 2 ? kUnionSizes[i] : kRowsMmaRows;
     const double mma = issued * 8.0 * 1024.0 / (kUnionMmaFlops * kUnionTensorShare[i]);
     const double gathers = kUnionSizes[i] * 1024.0 / (rows * rate);

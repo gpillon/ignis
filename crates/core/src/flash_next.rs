@@ -197,6 +197,7 @@ impl EngineOptions {
         }
         self.dense_six_bit &= crate::dense_six_bit::applies(config.family);
         self.prefill_hc_activations = self.prefill_hc_activations.for_family(config.family);
+        self.prefill_attention_pairs = self.prefill_attention_pairs.for_family(config.family);
         self
     }
 

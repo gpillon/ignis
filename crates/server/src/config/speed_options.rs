@@ -64,6 +64,17 @@ pub const MEMBERS: &[Member] = &[
         runs_on: |_| true,
         changes: "the dense FP8 matrices are held in six bits",
     },
+    // GitHub #949: a prompt chunk's selected rows attended in pairs; `auto`,
+    // its default, already runs them on compute capability 12.0, until the
+    // spec's KLD verdict sets that default.
+    Member {
+        group: "model",
+        name: "prefill_attention_pairs",
+        families: &[ModelFamily::Qwen4_35bA3b],
+        on: "on",
+        runs_on: super::arch::runs_sm120a,
+        changes: "a prompt chunk's selected rows are attended in pairs",
+    },
 ];
 
 /// The switch's own field, `speed.options`.

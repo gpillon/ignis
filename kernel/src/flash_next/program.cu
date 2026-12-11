@@ -1239,6 +1239,13 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->mtp_expert_format = options->mtp_expert_format;
     // GitHub #951: the VRAM plan's line for the prompt chunk graphs' execs.
     fn->prefill_graphs.set_budget(options->prefill_graph_bytes);
+    // GitHub #949: whether the prompt calls attend their rows in pairs, read by finish_load.
+    if (options->prefill_attention_pairs > IGNIS_PREFILL_ATTENTION_PAIRS_ON) {
+      *error = "prefill_attention_pairs " + std::to_string(options->prefill_attention_pairs) +
+               " is none of auto (0), off (1) or on (2)";
+      return nullptr;
+    }
+    fn->prompt_pairs_option = options->prefill_attention_pairs;
     // GitHub #847: the layers' NVFP4 activation scales, copied: every layer's, or none.
     const uint32_t layers = options->nvfp4_activation_scale_layers;
     if (layers != 0 || options->nvfp4_activation_scales != nullptr) {
@@ -1618,9 +1625,13 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
     fn.prompt_indexer_mma = indexer_mma_switch() && full_rate;
     // GitHub #949: so is IGNIS_FN_PROMPT_UNION, on a load whose prompt chunks run the Union form; unset,
-    // the card's plan (qsa_sparse.h union_rows_here).
+    // the load option prefill_attention_pairs: off, one row at a time; on, the pairs; auto, the card's
+    // plan (qsa_sparse.h union_rows_here).
     const int32_t union_rows = reads_prompt_union(g) ? prompt_union_switch() : 0;
-    fn.prompt_union_rows = !full_rate ? 0 : union_rows < 0 ? sparse::union_rows_here() : union_rows;
+    const int32_t by_option = fn.prompt_pairs_option == IGNIS_PREFILL_ATTENTION_PAIRS_OFF  ? 0
+                              : fn.prompt_pairs_option == IGNIS_PREFILL_ATTENTION_PAIRS_ON ? 2
+                                                                                            : sparse::union_rows_here();
+    fn.prompt_union_rows = !full_rate ? 0 : union_rows < 0 ? by_option : union_rows;
     // GitHub #951: and IGNIS_PREFILL_GRAPHS, on every load.
     fn.prefill_graphs.set_on(prefill_graphs_switch());
   } catch (const std::invalid_argument &e) {
