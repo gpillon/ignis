@@ -9,7 +9,7 @@
 
 use crate::common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ use axum::{Json, Router};
 use common::{MockEngine, MockState, MAX_MODEL_LEN};
 use ignis_bench::chain_budget::{Class, KernelShares, Read, Stage, PARTS};
 use ignis_bench::expert_cache::Launched;
-use ignis_bench::qwen4_compare::{self, exit_code, render, Arm, Drafting, Options, Record, Servers};
+use ignis_bench::qwen4_compare::{self, exit_code, render, Arm, Drafting, Options, Prompts, Record, Servers};
 use serde_json::{json, Value};
 
 async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
@@ -176,7 +176,8 @@ fn session(dir: &Path) -> PathBuf {
     path
 }
 
-/// The run at lengths a mock answers quickly.
+/// The run at lengths a mock answers quickly, its long prompts the filler
+/// generator's: the mock's tokenizer cannot spell an id back.
 fn options(name: &str) -> Options {
     let out = std::env::temp_dir().join(format!("ignis-qwen4-compare-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
@@ -192,6 +193,7 @@ fn options(name: &str) -> Options {
         samples: 1,
         agent_requests: 2,
         read_tokens: Vec::new(),
+        prompts: Prompts::Synthetic,
         ..Options::new(out, "qwen4.ninfer".to_string(), builds.to_vec(), trace)
     }
 }
@@ -808,4 +810,130 @@ fn at_16gb_a_load_under_the_profiler_that_misses_the_cards_budget_starts_again_o
     assert_eq!(read.len(), 2, "the start that missed was asked nothing; the one again read its prompt");
     assert!(ran.record.builds.iter().all(|b| b.kernels.as_ref().is_some_and(|k| k.reads.len() == 1)), "{:?}", ran.record.builds);
     assert!(ran.text.contains("- before, under the profiler: a budget of 15,315,334,272 B (its CUDA context 533,950,464 B), an expert cache of 7,768,344,336 B: not a 16 GB card's budget\n"), "{}", ran.text);
+}
+
+/// GitHub #947: a tokenizer of whole words for the text bank's run, the same
+/// id for a word whoever asks.
+#[derive(Default)]
+struct Vocabulary {
+    words: Vec<String>,
+    ids: std::collections::HashMap<String, u32>,
+}
+
+static VOCABULARY: std::sync::Mutex<Option<Vocabulary>> = std::sync::Mutex::new(None);
+
+fn word_ids(text: &str) -> Vec<u32> {
+    let mut vocabulary = VOCABULARY.lock().unwrap();
+    let Vocabulary { words, ids } = vocabulary.get_or_insert_with(Vocabulary::default);
+    text.split_whitespace()
+        .map(|word| {
+            *ids.entry(word.to_string()).or_insert_with(|| {
+                words.push(word.to_string());
+                words.len() as u32 - 1
+            })
+        })
+        .collect()
+}
+
+/// `/v1/tokenize`, a raw prompt or a user message's words.
+async fn tokenize_words(Json(body): Json<Value>) -> Json<Value> {
+    let text = body["prompt"].as_str().or(body["messages"][0]["content"].as_str()).unwrap_or("");
+    let ids = word_ids(text);
+    Json(json!({ "count": ids.len(), "max_model_len": MAX_MODEL_LEN, "token_ids": ids }))
+}
+
+/// `/v1/detokenize`: the words, a space between.
+async fn detokenize_words(Json(body): Json<Value>) -> Json<Value> {
+    let vocabulary = VOCABULARY.lock().unwrap();
+    let words = &vocabulary.as_ref().expect("ids were handed out").words;
+    let text: Vec<&str> = body["token_ids"].as_array().unwrap().iter().map(|id| words[id.as_u64().unwrap() as usize].as_str()).collect();
+    Json(json!({ "text": text.join(" ") }))
+}
+
+/// GitHub #947: by default the long prompts are windows of the text bank,
+/// cut once for the run, so that every start of every build reads the same
+/// text and the record keeps each prompt's sha256; the tables say where the
+/// prompts came from and the expert bytes each read moved per prompt token,
+/// the long prompts sent alone, the recorded agent requests and the cold
+/// prompts read alone under the profiler. `--prompts synthetic` takes the
+/// filler generator's.
+#[test]
+fn the_long_prompts_are_windows_of_the_text_bank_and_each_read_says_its_expert_bytes_per_prompt_token() {
+    // Each reading of the counters finds 1,000,000 more expert bytes copied in the prompts' reads.
+    let readings = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = Arc::clone(&readings);
+    let metrics = get(move || {
+        let n = counted.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let expert = format!("ignis_expert_cache_hits_total{{phase=\"prefill\"}} 1\nignis_expert_bytes_moved_total{{phase=\"prefill\"}} {}\n", n * 1_000_000);
+            drafted().await + &expert
+        }
+    });
+    let opts = Options { read_tokens: vec![300], read_gap: Duration::from_millis(5), prompts: Prompts::Bank, ..options("bank") };
+    let engine = MockEngine::start_with(
+        Router::new()
+            .route("/v1/tokenize", post(tokenize_words))
+            .route("/v1/detokenize", post(detokenize_words))
+            // The bank tokenized whole is past axum's own 2 MiB, as the server's limit is (16 MiB).
+            .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
+            .route("/metrics", metrics),
+    );
+    let mut fake = Fake {
+        url: engine.url().to_string(),
+        config_source: "explicit",
+        beside: Vec::new(),
+        clock: true,
+        rows: vec![(11_500_000_000, true)],
+        plan: |_, _| None,
+        host: |_, _| None,
+        context: |_| None,
+        bursts: vec![burst(100.0)],
+        started: Vec::new(),
+        traced: Vec::new(),
+        stop: Arc::default(),
+    };
+    let record = qwen4_compare::run(&opts, &mut fake);
+    let text = render(&record);
+    assert_eq!(record.prompts, Prompts::Bank);
+    let bank = ignis_bench::bank::text().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    let long: Vec<String> = engine
+        .state
+        .bodies()
+        .iter()
+        .filter(|b| b["max_tokens"] == 8 || b["max_tokens"] == 1)
+        .filter_map(|b| b["messages"][0]["content"].as_str().map(str::to_string))
+        .filter(|content| content.split_whitespace().count() >= 150)
+        .collect();
+    // Each build's start, then each one's start under the profiler: the 200-token prompt alone, two at once; the 300 read alone.
+    assert_eq!(long.len(), 4 * 3 + 2, "{}", long.len());
+    for content in &long {
+        assert!(bank.contains(content.as_str()), "a window of the bank: {}", &content[..80]);
+    }
+    let sent: BTreeSet<&String> = long.iter().collect();
+    assert_eq!(sent.len(), 4, "every start reads the same four prompts: {}", sent.len());
+    let named: Vec<(&str, u32)> = record.long_prompts.iter().map(|p| (p.what.as_str(), p.tokens)).collect();
+    assert_eq!(
+        named,
+        [("alone, prompt 1", 200), ("at once, prompt 1", 200), ("at once, prompt 2", 200), ("warm-up under the profiler, prompt 1", 100), ("read alone, prompt 1", 300)]
+    );
+    assert!(record.long_prompts.iter().all(|p| p.sha256.len() == 64), "{:?}", record.long_prompts);
+    assert!(text.contains("The long prompts are windows of the text bank, 260 files of ignis's source and docs at 9dd6d52d, 821,595 tokens"), "{text}");
+    let rows = [
+        "\n## Expert bytes moved per prompt token\n",
+        "| prompts read | before | after |\n",
+        // 1,000,000 bytes between the readings around a 200-token prompt read alone, and a 300-token one.
+        "| 200-token prompts alone | 5,000 B | 5,000 B |\n",
+        "| the cold 300-token prompt read alone under the profiler | 3,333 B | 3,333 B |\n",
+        "| the expert bytes moved per prompt token |  | 3,333 B | - | 3,333 B | - |\n",
+    ];
+    for row in rows {
+        assert!(text.contains(row), "{row}: {text}");
+    }
+    assert!(text.contains("| agent requests | "), "{text}");
+    assert!(record.starts.iter().all(|s| s.moved.iter().any(|m| m.what == "agent requests" && m.tokens > 0)), "{:?}", record.starts);
+    assert_eq!(exit_code(&record), 0, "{text}");
+
+    let synthetic = run(&Options { kernels: false, ..options("synthetic") }, |_| {});
+    assert_eq!(synthetic.record.prompts, Prompts::Synthetic);
+    assert!(synthetic.text.contains("The long prompts are the filler generator's words.\n"), "{}", synthetic.text);
 }

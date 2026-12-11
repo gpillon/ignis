@@ -2430,6 +2430,14 @@ so no prefix cache or host KV tier on either engine can serve it; the engine's
 own computed-prefill-token count must equal the prompt length or the sample is
 void.
 
+**Text bank**:
+The real text `ignis-bench qwen4-compare` cuts its long prompts from (GitHub
+#947): ignis's own source and docs at one commit, committed with the bench as
+a snapshot, longer than its longest read, so that a prompt routes to as many
+distinct experts as a user's does where a synthetic prompt routes to fewer.
+Each long prompt is a window of it.
+_Avoid_: corpus (the `--corpus` path's pre-tokenized ids), fixture.
+
 **ITL measurement window**:
 The stretch of a G3 ITL cell in which *every* decode lane was alive: it opens
 at the last lane's first token and closes at the first lane's end, and only

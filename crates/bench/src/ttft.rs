@@ -86,6 +86,14 @@ pub trait PromptTemplate: Send + Sync {
     /// receives (and re-tokenizes with the same tokenizer).
     fn decode(&self, ids: &[u32]) -> Result<String, String>;
 
+    /// The ids of `text` with no chat template around it (GitHub #947): a
+    /// bank of text tokenized into the corpus its prompts are cut from
+    /// ([`crate::bank`]). A template that cannot tokenize raw text says so.
+    fn encode_text(&self, text: &str) -> Result<Vec<u32>, String> {
+        let _ = text;
+        Err("this template cannot tokenize raw text".to_string())
+    }
+
     /// The model's terminal token, when the artifact exposes it. Long-lived
     /// measurement lanes suppress this token until their window closes.
     fn eos_token_ids(&self) -> Vec<u32> {

@@ -21,7 +21,7 @@ use crate::round_arms::{compare, short_messages, ArmStat, Text};
 use crate::sampling::Sampling;
 use crate::small_card::{Metrics, ServerTemplate, LONG_REPLIES};
 use crate::trace::{RequestClass, Trace};
-use crate::ttft::{generate_run_prompt_sets, median, PromptSetSpec};
+use crate::ttft::{generate_run_prompt_sets, median, PromptSet, PromptSetSpec, PromptTemplate};
 
 mod client;
 mod servers;
@@ -30,7 +30,7 @@ mod tables;
 pub use servers::{find_nsys, listener_of, IgnisServers};
 pub use tables::{exit_code, render};
 use tables::budget_drafting;
-use client::{profiled, Asked, Client};
+use client::{profiled, Asked, Client, LongPrompts};
 #[cfg(test)]
 use tables::{drafts_table, figures};
 
@@ -193,6 +193,55 @@ pub struct Start {
     /// GitHub #850: the room its load planned for conversations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<Room>,
+    /// GitHub #947: the expert bytes its server copied while it read the
+    /// long prompts sent alone and the agent requests at temperature 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<Moved>,
+}
+
+/// GitHub #947: the expert bytes a server copied host to device while it
+/// read some prompts, by its prefill counters around them, and the prompt
+/// tokens it read (those it served from prompts read before left out): the
+/// expert bytes moved per prompt token, which shows a text that routes to
+/// fewer distinct experts than a user's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    /// What was read: `8,192-token prompts alone`, `agent requests`.
+    pub what: String,
+    pub expert_bytes: u64,
+    pub tokens: u64,
+}
+
+/// GitHub #947: where a run's long prompts come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Prompts {
+    /// Windows of the text bank, ignis's own source and docs ([`crate::bank`]).
+    Bank,
+    /// The filler generator's words; a record saved before #947 read its
+    /// prompts so.
+    #[default]
+    Synthetic,
+}
+
+impl Prompts {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "bank" => Ok(Self::Bank),
+            "synthetic" => Ok(Self::Synthetic),
+            other => Err(format!("--prompts {other}: bank or synthetic")),
+        }
+    }
+}
+
+/// GitHub #947: one long prompt of a run, as it was cut: its set, its
+/// tokens, its place in the set and the sha256 of its text, never the text,
+/// so that a later run is seen to read the same prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongPrompt {
+    pub what: String,
+    pub tokens: u32,
+    pub sha256: String,
 }
 
 /// GitHub #850: the room a load leaves for conversations, from its
@@ -426,6 +475,11 @@ pub struct Record {
     pub agent_requests: Result<usize, String>,
     pub builds: Vec<Build>,
     pub starts: Vec<Start>,
+    /// GitHub #947: where its long prompts came from, and each one as cut.
+    #[serde(default)]
+    pub prompts: Prompts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub long_prompts: Vec<LongPrompt>,
 }
 
 impl Record {
@@ -486,6 +540,9 @@ pub struct Options {
     /// stage; none for no such table.
     pub read_tokens: Vec<u32>,
     pub read_gap: Duration,
+    /// GitHub #947: where the long prompts come from, the text bank unless
+    /// named.
+    pub prompts: Prompts,
 }
 
 impl Options {
@@ -512,6 +569,7 @@ impl Options {
             reading_head_start: Duration::from_secs(1),
             read_tokens: vec![16_384, 65_536],
             read_gap: Duration::from_nanos(2 * chain_budget::READ_GAP_NS),
+            prompts: Prompts::Bank,
         }
     }
 
@@ -768,6 +826,8 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             })
             .collect(),
         starts: Vec::new(),
+        prompts: opts.prompts,
+        long_prompts: Vec::new(),
     };
     let save = |record: &mut Record| {
         record.finished_at = now();
@@ -778,6 +838,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
     };
     let agent = agent.unwrap_or_default();
     let mut contexts = Contexts::default();
+    let mut long = LongPrompts::default();
     for &arm in &opts.drafting {
         for (turn, build) in mirrored(opts.builds.len(), opts.starts).into_iter().enumerate() {
             if record.starts.iter().any(|s| s.build == build && s.drafting == arm.drafting && s.skipped.is_some()) {
@@ -789,8 +850,9 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             }
             let dir = opts.out.join(format!("{}-{}-{}", arm.dir(), turn + 1, opts.builds[build].0));
             say(&format!("{}, {}, start {}", opts.builds[build].0, arm.name(), turn + 1));
-            let start = measure(opts, servers, build, arm, &dir, &agent, &mut contexts);
+            let start = measure(opts, servers, build, arm, &dir, &agent, &mut contexts, &mut long);
             record.starts.push(start);
+            record.long_prompts = long.named();
             save(&mut record);
         }
     }
@@ -827,7 +889,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
                 let args = traced_args(opts, arm, context);
                 let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
                     servers.kernels(build, &args, &dir, &mut |launched| {
-                        (plan, asked) = profiled(opts, launched, reads, opts.small_card().filter(|_| !again));
+                        (plan, asked) = profiled(opts, launched, reads, opts.small_card().filter(|_| !again), &mut long);
                         asked.as_ref().map_or(0, Vec::len)
                     })
                 });
@@ -858,6 +920,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
                 }
             }
             record.builds[build].traces.insert(arm.dir(), shares);
+            record.long_prompts = long.named();
             save(&mut record);
         }
     }
@@ -907,7 +970,8 @@ fn agent_requests(opts: &Options) -> Result<Vec<Request>, String> {
     Ok((0..wanted).map(|i| Request { max_tokens: opts.reply_tokens, stream: true, ..lines[i * lines.len() / wanted].request() }).collect())
 }
 
-fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, dir: &Path, agent: &[Request], contexts: &mut Contexts) -> Start {
+#[allow(clippy::too_many_arguments)]
+fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, dir: &Path, agent: &[Request], contexts: &mut Contexts, long: &mut LongPrompts) -> Start {
     let drafting = arm.drafting;
     let mut start = Start {
         build,
@@ -926,6 +990,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
         drafted: Vec::new(),
         answers: Vec::new(),
         room: None,
+        moved: Vec::new(),
     };
     // A start that never ran writes no log: an earlier run's is not its.
     let _ = std::fs::remove_dir_all(dir);
@@ -966,7 +1031,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
                 None => start.void.push("the load does not say how many n-gram rows it held in RAM".to_string()),
             }
             start.room = room(dir);
-            Client::new(&launched, dir).measure(opts, agent, &mut start);
+            Client::new(&launched, dir).measure(opts, agent, &mut start, long);
         }
         Err(e) => match refused_drafter(dir).filter(|_| drafting == Drafting::Dflash2).or_else(|| refused_switch(dir)) {
             Some(refusal) => start.skipped = Some(refusal),
@@ -1267,6 +1332,7 @@ mod tests {
             drafted: Vec::new(),
             answers: Vec::new(),
             room: None,
+            moved: Vec::new(),
         }
     }
 
@@ -1285,6 +1351,8 @@ mod tests {
                 .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None, artifact: None, no_reads: None, traced_plan: None })
                 .to_vec(),
             starts,
+            prompts: Prompts::Bank,
+            long_prompts: Vec::new(),
         }
     }
 
