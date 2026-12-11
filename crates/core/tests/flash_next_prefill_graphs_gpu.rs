@@ -583,9 +583,9 @@ fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
     same_spans(&named, &eager, &format!("{what}: named against eager"), &engine);
     let after = graphs(&engine);
     let later = cut.len() as u64 - 1;
-    let (ahead, eager) = (after.ahead - before.ahead, after.eager - before.eager);
+    let (ahead, eagerly) = (after.ahead - before.ahead, after.eager - before.eager);
     assert!(ahead >= later - 1, "{what}: every span after the first on the exec readied for it, one at most short: {after:?}");
-    assert_eq!(ahead + eager, cut.len() as u64, "{what}: the others eager, the first among them: {after:?}");
+    assert_eq!(ahead + eagerly, cut.len() as u64, "{what}: the others eager, the first among them: {after:?}");
     assert_eq!(
         (after.ahead_checked - before.ahead_checked, after.ahead_mismatched - before.ahead_mismatched),
         (ahead, 0),
