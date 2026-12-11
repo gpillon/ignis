@@ -414,8 +414,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   accumulator at each width to the digest the route's first kernels wrote: a
   faster schedule of the route keeps every bit (GitHub #940), the split kernels
   included.
-- `IGNIS_MOE_W8A8_TILES=64|down|128|128-barrier|128-ahead`, from 0.12.0
-  (GitHub #959), picks the tiles Qwen4-35B-A3B's integer prompt route (`w8a8`
+- `IGNIS_MOE_W8A8_TILES=64|down|128|128-barrier|128-ahead|128-split|128-hybrid`,
+  from 0.12.0 (GitHub #959), picks the tiles Qwen4-35B-A3B's integer prompt route (`w8a8`
   above) multiplies its experts in, the comparison a speed measurement of the
   tiles needs. Every value but `64` takes each expert's rows 128 at a time, so
   a decoded weight serves twice the rows it does under `64`, and runs down on
@@ -423,7 +423,11 @@ the other. They are no configuration fields: `GET /v1/config` and
   warps hand each stage of weights on without waiting for the whole CTA;
   `128-barrier` has them meet at a barrier at each stage; `128-ahead` is
   `128` with each warp decoding the next stage between its multiplies of this
-  one (measured slower, kept for the comparison). `down` runs gate/up 64 rows
+  one (measured slower, kept for the comparison). `128-split` runs gate/up on
+  CTAs of 640 threads, four warps decoding the weights that the other sixteen
+  multiply; `128-hybrid` has those four decode half of them and the
+  multiplying warps the other half themselves (both measured slower, kept for
+  the comparison); a card whose SM cannot hold their CTA runs `128`. `down` runs gate/up 64 rows
   at a time; `64` gives both products the 64-row tiles of earlier builds.
   Unset, a prompt chunk of 2,048 tokens or more runs `128` on an RTX 50 or
   RTX PRO card and `128-barrier` on an RTX 30 or RTX 40 card (where the
@@ -433,6 +437,23 @@ the other. They are no configuration fields: `GET /v1/config` and
   the variable says. A Qwen4-35B-A3B load whose prompt runs `w8a8` reads it at
   each load and each prompt call; any other value refuses that load, naming the
   variable. Other loads and routes never read it.
+- `IGNIS_MOE_W8A8_DOWN_WAVE=<tokens>`, from 0.12.0 (GitHub #959), sets the
+  token waves Qwen4-35B-A3B's integer prompt route runs down's 128 x 128 tiles
+  in: a prompt chunk's tokens taken that many at a time (a positive multiple of
+  64; a value of at least the chunk's tokens runs it as one wave), each wave's
+  rows through all of down's output columns before the next wave's, so a
+  wave's input is read from VRAM once and the part of the sums it adds into
+  stays in the card's L2 cache, while each wave past the first reads down's
+  weights again. Unset, the route sizes the waves from the card's L2: the
+  fewest whose input and sums fit in it, where they spare more bytes than
+  they add (an RTX 5090 runs every chunk up to 16,384 tokens as one wave, a
+  card of 32 MB of L2 a chunk of 16,384 tokens in three, one with a few MB
+  in one). On the RTX 5090 two waves at 16,384 tokens measured as fast as
+  one, and four slower. The comparison a
+  speed measurement of the waves needs; every value gives the same bits
+  (`ignis_kernel_moe_experts_test` holds waves of 128 tokens to the route's
+  digests). Read with `IGNIS_MOE_W8A8_TILES`, at the same loads and calls; any
+  other value refuses that load, naming the variable.
 - `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
   load's prompt chunks the router of earlier releases back, the comparison a
   speed or KLD measurement of the router needs (GitHub #930); the 0.11

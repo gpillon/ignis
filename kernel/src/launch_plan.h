@@ -612,21 +612,27 @@ inline uint32_t fp8_gemm_tile(const DeviceRecord &d, uint32_t tokens, uint32_t r
 
 // ---- the trellis experts' 8-bit prompt route (moe_prefill_w8a8.cu) ---------------------------------
 
-// The MoE set the route is compiled for (moe_set.cuh): its sizes, and whether it prepares each sorted
-// row's input once before gate/up (Qwen4-35B-A3B's set, GitHub #940).
+// The MoE set the route is compiled for (moe_set.cuh): its sizes, whether it prepares each sorted
+// row's input once before gate/up (Qwen4-35B-A3B's set, GitHub #940), and the experts a token routes to.
 struct ExpertsW8a8Set {
   int32_t hidden = 0;
   int32_t intermediate = 0;
   bool prepared = false;
   int32_t experts = 0;
+  int32_t top_k = 0;
 };
 
 // GitHub #959 round 3: the tiles of the prepared set's two GEMMs, as the measurement switch
 // IGNIS_MOE_W8A8_TILES names them (experts_w8a8_tiles.h): the plan's own (Default), round 2's 64-row
 // tiles in both (Rows64), down's 128 x 128 beside gate/up's 64 rows (Down128), or 128 rows in both,
 // gate/up's stages handed over by mbarriers (Rows128), the same with each warp decoding a k-block ahead
-// (Rows128Ahead), or by a CTA barrier a k-block (Rows128Barrier). The same bits whichever runs.
-enum class ExpertsW8a8Tiles : int32_t { Default = 0, Rows64 = 1, Down128 = 2, Rows128 = 3, Rows128Barrier = 4, Rows128Ahead = 5 };
+// (Rows128Ahead), or by a CTA barrier a k-block (Rows128Barrier). Round 4: gate/up's 128-row tile with
+// its warps split, producer warps decoding every column tile's weights for the consumer warps that
+// multiply them (Rows128Split), or half of them while the other consumers decode their own
+// (Rows128Hybrid). The same bits whichever runs.
+enum class ExpertsW8a8Tiles : int32_t {
+  Default = 0, Rows64 = 1, Down128 = 2, Rows128 = 3, Rows128Barrier = 4, Rows128Ahead = 5, Rows128Split = 6, Rows128Hybrid = 7
+};
 
 struct ExpertsW8a8Plan {
   Grid prepare;             // x 0: no prepare launch
@@ -636,10 +642,15 @@ struct ExpertsW8a8Plan {
   int32_t gate_up_rows = 64;  // gate/up's CTA tile: 64 rows (over 128-row items, a CTA an item's half) or 128
   bool gate_up_mbar = false;  // the 128-row tile's stages handed over by mbarriers, not a CTA barrier a k-block
   bool gate_up_ahead = false; // and each warp decoding the next k-block between this one's MMAs
+  int32_t gate_up_fed = 0;    // GitHub #959 round 4: the 128-row tile's column tiles producer warps decode (16 or 8), 0 none
   int32_t gate_up_threads = 0;
   Grid down;
   int32_t down_rows = 64;     // down's CTA tile: 64 rows x 256 columns, or 128 x 128
   int32_t down_threads = 0;
+  // GitHub #959 round 4: down's token waves (128 x 128 tiles only): a wave's tokens, a multiple of the
+  // grouping's 64-token chunks (0: the call is one wave), and the waves.
+  int32_t down_wave_tokens = 0;
+  int32_t down_waves = 1;
   // GitHub #959, the prepared set's split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT): the 64-row grids, a CTA
   // of 8 consumer warps and 2 producer warps; the CTAs an SM the card's shared memory holds of them
   // (0 in the other set, which has no split kernels), and whether they run: only where the card holds
@@ -671,6 +682,12 @@ inline constexpr int32_t kExpertsGateUp128SmemBytes = 100400;
 inline constexpr int32_t kExpertsGateUp128Threads = 512;
 inline constexpr int32_t kExpertsTileThreads = 256;
 inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)
+// GitHub #959 round 4: gate/up's 128 x 256 tile with its warps split, one CTA an SM: 16 consumer warps,
+// each a column tile's 64 accumulators over the item's eight m16 blocks, and 4 producer warps, 640
+// threads at 96 registers; three input stages, the rows' terms, a 2 KB slot of decoded fragments a fed
+// consumer, the producers' staged weights and the barriers: 100,656 B in either form.
+inline constexpr int32_t kExpertsGateUpSplitThreads = 640;
+inline constexpr int32_t kExpertsGateUpSplitSmemBytes = 100656;
 
 // The tiles a call of `rows` sorted rows runs when the switch names none (GitHub #959 round 3). Where the
 // call's mean expert fills a 64-row item (rows >= 64 x experts: from 2,048 tokens on Qwen4-35B-A3B), 128
@@ -679,7 +696,9 @@ inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)
 // threads at once), by a CTA barrier a k-block; a narrower call, whose experts mostly hold less than an
 // item of 64 rows, the 64-row tiles. Measured on the RTX 5090 on a prompt of the bench's bank (#959's
 // timed sessions): 128 rows 2.8 / 6.5 / 11.9% faster than 64 at 2,048 / 4,096 / 16,384 tokens, 3% slower
-// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width.
+// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width; round
+// 4's split warps 8-16% slower than Rows128 in the call at 2,048-16,384 tokens (Rows128Split, its gate/up 20-29%;
+// Rows128Hybrid 14-16%), and 22% slower than the 64-row tiles at 1,024.
 inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows) {
   if (static_cast<int64_t>(rows) < 64 * static_cast<int64_t>(set.experts)) return ExpertsW8a8Tiles::Rows64;
   return d.major >= 9 ? ExpertsW8a8Tiles::Rows128 : ExpertsW8a8Tiles::Rows128Barrier;
@@ -688,6 +707,54 @@ inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const 
 // The CTAs an SM the record's shared memory holds of a CTA of `bytes`.
 inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
   return d.smem_per_sm / (bytes + kSharedReservedPerCta);
+}
+
+// GitHub #959 round 4: down's token waves. Down's 128 x 128 tiles run the call's items once a 128-column
+// output block, so each of its hidden / 128 passes reads every row's int8 input (h8) and adds into the
+// accumulator's 128-column slice of every token; where the input and that slice outgrow the L2, every
+// pass reads the input from DRAM again (16 passes of 67 MB at 16,384 tokens). In waves of tokens, each
+// wave's rows run all of the passes before the next wave's, so a wave's input is read from DRAM once and
+// its slice stays in L2; each wave reads down's weights again and decodes each expert's last partial
+// item of the wave. The share of the L2 a wave fills, in eighths: the whole of it. Measured on the RTX 5090
+// at 16,384 tokens (#959's timed session, a prompt of the bench's bank), where the call's bytes fill 89% of
+// its L2: two waves read 190 MB less of DRAM but run 4.3% more instructions, as fast as one (down 1,106
+// against 1,112 us), four 4% slower; two waves at 4,096 tokens, whose bytes fit either way, 5% slower in
+// the call. So one wave holds where the call's bytes fill up to 89% of the L2: a lower bound on the share,
+// not its knee. And the grouping's chunk (moe_workspace.cuh kGroupChunk), whose rows a wave takes whole.
+inline constexpr int64_t kExpertsDownWaveL2Eighths = 8;
+inline constexpr int32_t kExpertsGroupChunkTokens = 64;
+inline constexpr int32_t kExpertsDownColumns = 128;  // QDown's columns, a pass's slice
+
+// The bytes a token holds in L2 through a wave's passes: its rows' input (intermediate bytes), scales
+// and terms (8 bytes a 128-input block), router id and routing weight (8 bytes), and its 128 int64
+// columns of the accumulator.
+inline int64_t experts_down_token_bytes(const ExpertsW8a8Set &set) {
+  return static_cast<int64_t>(set.top_k) * (set.intermediate + 8 * (set.intermediate / 128) + 8) + 8 * kExpertsDownColumns;
+}
+
+// The grouping chunks of a wave of a call of `rows` sorted rows, 0 where the call is one wave.
+// `wave_tokens` > 0 (the switch IGNIS_MOE_W8A8_DOWN_WAVE): that many tokens a wave, a multiple of the
+// chunk. Else from the record: the fewest waves of whole chunks, as equal as chunks allow, whose bytes
+// (experts_down_token_bytes) fit kExpertsDownWaveL2Eighths of the L2, and only where they pay in DRAM
+// bytes: the waves past the first read down's weights again (at the widest K, 4 bits), fewer bytes than
+// the input's re-reads they spare (each pass past the first). One wave where none fits a chunk.
+inline int32_t experts_down_wave_chunks(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows, int32_t wave_tokens) {
+  const int64_t tokens = rows / set.top_k;
+  const int64_t chunks = (tokens + kExpertsGroupChunkTokens - 1) / kExpertsGroupChunkTokens;
+  int64_t per = 0;
+  if (wave_tokens > 0) {
+    per = wave_tokens / kExpertsGroupChunkTokens;
+  } else {
+    const int64_t fit = d.l2_bytes * kExpertsDownWaveL2Eighths / 8 / (kExpertsGroupChunkTokens * experts_down_token_bytes(set));
+    if (fit <= 0 || fit >= chunks) return 0;
+    const int64_t waves = (chunks + fit - 1) / fit;
+    per = (chunks + waves - 1) / waves;
+    const int64_t taken = (chunks + per - 1) / per;
+    const int64_t weights = static_cast<int64_t>(set.experts) * set.intermediate * set.hidden / 2;
+    const int64_t input = tokens * set.top_k * set.intermediate;
+    if ((taken - 1) * weights >= (set.hidden / kExpertsDownColumns - 1) * input) return 0;
+  }
+  return per > 0 && per < chunks ? static_cast<int32_t>(per) : 0;
 }
 
 // The launches of a chunk's `rows` sorted rows in `items` items of up to 64 rows of one expert (the
@@ -699,14 +766,19 @@ inline int32_t experts_ctas_by_shared(const DeviceRecord &d, int32_t bytes) {
 //            expert's last partial); down a 128 x 128 CTA (items x 16), 256 threads, where the SM holds
 //            two of it, and gate/up a 128 x 256 CTA of 512 threads (4 x items) where it holds one, its
 //            stages handed over by mbarriers (by a CTA barrier under Rows128Barrier), else (Down128)
-//            the 64-row CTA on each half of an item (4 x 2 items).
+//            the 64-row CTA on each half of an item (4 x 2 items); under Rows128Split or Rows128Hybrid,
+//            where the SM holds its 100,656 B, the same grid of 640-thread CTAs whose producer warps
+//            decode 16 or 8 of the 16 column tiles (else Rows128's).
 // Down's 128 x 128 runs only where two of its CTAs fit an SM (one would leave its epilogue with nothing
-// behind it): else the 64-row tiles in both. The other set: gate/up as items x 5, down as items x 10,
+// behind it): else the 64-row tiles in both. In token waves (experts_down_wave_chunks, `wave_tokens` the
+// switch's tokens a wave or 0) down's grid is the waves' items, at most rows / 128 + min(rows, waves x
+// experts), x 16. The other set: gate/up as items x 5, down as items x 10,
 // 512 threads, no prepare. The prepared set's split kernels take the 64-row grids, and the CTAs an SM
 // the card's shared memory holds of their 320-thread CTA, at most the two its registers allow; they run
 // where it holds two.
 inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows,
-                                         uint32_t items, ExpertsW8a8Tiles tiles = ExpertsW8a8Tiles::Default) {
+                                         uint32_t items, ExpertsW8a8Tiles tiles = ExpertsW8a8Tiles::Default,
+                                         int32_t wave_tokens = 0) {
   const uint32_t gate_up_blocks = static_cast<uint32_t>(set.intermediate / 128);
   ExpertsW8a8Plan p;
   if (!set.prepared) {
@@ -741,12 +813,27 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a
   p.item_rows = 128;
   p.down_rows = 128;
   p.down = Grid{items128, static_cast<uint32_t>(set.hidden / 128), 1};
+  const int32_t wave_chunks = experts_down_wave_chunks(d, set, rows, wave_tokens);
+  if (wave_chunks > 0) {
+    const int32_t chunks = (rows / set.top_k + kExpertsGroupChunkTokens - 1) / kExpertsGroupChunkTokens;
+    p.down_wave_tokens = kExpertsGroupChunkTokens * wave_chunks;
+    p.down_waves = (chunks + wave_chunks - 1) / wave_chunks;
+    // An expert's rows in a wave are its items there, the last partial: at most rows / 128 + one an
+    // expert a wave.
+    const uint32_t partial = static_cast<uint32_t>(p.down_waves) * experts;
+    p.down.x = n / 128 + (n < partial ? n : partial);
+  }
   if (tiles != ExpertsW8a8Tiles::Down128 && gate_up128) {
     p.gate_up_rows = 128;
     p.gate_up_mbar = tiles != ExpertsW8a8Tiles::Rows128Barrier;
     p.gate_up_ahead = tiles == ExpertsW8a8Tiles::Rows128Ahead;
     p.gate_up_threads = kExpertsGateUp128Threads;
     p.gate_up = Grid{gate_up_blocks, items128, 1};
+    if ((tiles == ExpertsW8a8Tiles::Rows128Split || tiles == ExpertsW8a8Tiles::Rows128Hybrid) &&
+        experts_ctas_by_shared(d, kExpertsGateUpSplitSmemBytes) >= 1) {
+      p.gate_up_fed = tiles == ExpertsW8a8Tiles::Rows128Split ? 16 : 8;
+      p.gate_up_threads = kExpertsGateUpSplitThreads;
+    }
   } else {
     p.gate_up = Grid{gate_up_blocks, 2 * items128, 1};
   }

@@ -845,7 +845,9 @@ int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const in
                             reinterpret_cast<float *>(ws + l.w8a8_scale), reinterpret_cast<float *>(ws + l.w8a8_term), p.acc,
                             ids, tokens * kTopK, kPreparedPrefill ? reinterpret_cast<int8_t *>(ws + l.prefill_a) : nullptr,
                             kPreparedPrefill ? reinterpret_cast<float *>(ws + l.w8a8_a_scale) : nullptr,
-                            kPreparedPrefill ? reinterpret_cast<float *>(ws + l.prefill_scale) : nullptr};
+                            kPreparedPrefill ? reinterpret_cast<float *>(ws + l.prefill_scale) : nullptr,
+                            reinterpret_cast<const uint32_t *>(ws + l.chunk_hist), reinterpret_cast<uint32_t *>(ws + l.w8a8_wave_start),
+                            reinterpret_cast<int4 *>(ws + l.w8a8_wave_items)};
     return prefill_w8a8(g, items, workspace->prefill_route == IGNIS_MOE_PREFILL_W8A8_SPLIT, s);
   }
 #if IGNIS_MOE_SET_PREPARED_PREFILL

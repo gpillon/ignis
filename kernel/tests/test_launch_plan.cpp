@@ -44,8 +44,8 @@ struct Card {
 constexpr Card kCards[] = {{"RTX 5090", kRtx5090}, {"36-SM card", kCard36}};
 
 // The two MoE sets the 8-bit expert route is compiled for (kernel/include/ignis_moe.h's geometries).
-constexpr lp::ExpertsW8a8Set kQwen4Experts{2048, 512, true, 256};
-constexpr lp::ExpertsW8a8Set kFlashNextExperts{2560, 640, false, 512};
+constexpr lp::ExpertsW8a8Set kQwen4Experts{2048, 512, true, 256, 8};
+constexpr lp::ExpertsW8a8Set kFlashNextExperts{2560, 640, false, 512, 10};
 
 std::string at(const Card &card, const std::string &what) { return std::string(card.name) + ": " + what; }
 
@@ -628,6 +628,17 @@ void fp8_gemm_persistent_case() {
 // item (4 x 768, 256 threads); `64` round 2's tiles on the grouping's items: gate/up 4 x items, down items
 // x 8, 256 threads. Flash-Next's (2,560 hidden, 640 intermediate) runs gate/up as items x 5 and down as
 // items x 10, 512 threads each, with no prepare, whatever the tiles say.
+// Round 4: `128-split` and `128-hybrid` run gate/up's 128-row grid on 640-thread CTAs of 100,656 B (one
+// fits an SM, 101,680 <= 102,400) whose producer warps decode 16 or 8 of the 16 column tiles. Down's
+// token waves: a token holds 8 x (512 + 8 x 4 + 8) + 8 x 128 = 5,440 bytes through a wave's passes, a
+// 64-token chunk 348,160; the whole L2 holds 289 chunks on the RTX 5090 (100,663,296 bytes) and 96 on
+// the 36-SM card (33,554,432). 16,384 tokens (256 chunks): the RTX 5090 one wave, the 36-SM card three
+// of 86 chunks (5,504 tokens, the last 84); 8,192 tokens (128 chunks): the 36-SM card two of 64 (4,096);
+// 4,096 tokens one on both. Each wave past the first reads down's 134,217,728 bytes of weights at 4 bits
+// again, fewer than the 15 re-reads of the 67,108,864-byte input it spares at 16,384 tokens
+// (1,006,632,960; at 8,192, 503,316,480). Down's grid is then 131,072 / 128 + min(131,072, waves x 256)
+// x 16. An RTX 30 card's 6 MiB (6,291,456 bytes, 18 chunks) would take 15 waves of 18 chunks, whose 14
+// re-reads of the weights (1,879,048,192 bytes) outweigh the input's: one wave.
 void experts_w8a8_case() {
   using T = lp::ExpertsW8a8Tiles;
   for (const Card &card : kCards) {
@@ -666,6 +677,28 @@ void experts_w8a8_case() {
     // A call of 3 tokens (24 rows) on the 128-row tiles: 24 / 128 + min(24, 256) = 24 items at most.
     const lp::ExpertsW8a8Plan small = lp::experts_w8a8_plan(card.record, kQwen4Experts, 24, 24, T::Rows128);
     expect(small.item_rows == 128 && small.gate_up.y == 24 && small.down.x == 24, at(card, "24 sorted rows: at most 24 items of 128 rows"));
+    // Round 4: gate/up's split warps on the 128-row grid.
+    expect(q.gate_up_fed == 0 && q.down_waves == 1 && q.down_wave_tokens == 0,
+           at(card, "the default at 16,384 rows: no producer warps, one wave"));
+    const lp::ExpertsW8a8Plan split = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128Split);
+    expect(split.gate_up_rows == 128 && split.gate_up_mbar && split.gate_up_fed == 16 && split.gate_up_threads == 640 &&
+               split.gate_up.x == 4 && split.gate_up.y == 384 && split.down_rows == 128 && split.down.x == 384,
+           at(card, "IGNIS_MOE_W8A8_TILES=128-split: gate/up 4 x 384 CTAs of 640 threads, every column tile fed"));
+    const lp::ExpertsW8a8Plan hybrid = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128Hybrid);
+    expect(hybrid.gate_up_fed == 8 && hybrid.gate_up_threads == 640 && hybrid.gate_up.y == 384,
+           at(card, "IGNIS_MOE_W8A8_TILES=128-hybrid: 640 threads, 8 column tiles fed"));
+    // Down's waves forced by the switch: 257 tokens (2,056 rows, 5 chunks) in waves of 128 tokens: three,
+    // the last one token; down 2,056 / 128 + min(2,056, 3 x 256) = 16 + 768 = 784 items at most.
+    const lp::ExpertsW8a8Plan forced = lp::experts_w8a8_plan(card.record, kQwen4Experts, 2056, 290, T::Rows128, 128);
+    expect(forced.down_waves == 3 && forced.down_wave_tokens == 128 && forced.down.x == 784 && forced.down.y == 16 &&
+               forced.gate_up.y == 16 + 256,
+           at(card, "IGNIS_MOE_W8A8_DOWN_WAVE=128 at 257 tokens: three waves, down 784 x 16, gate/up's items as before"));
+    const lp::ExpertsW8a8Plan whole = lp::experts_w8a8_plan(card.record, kQwen4Experts, 131072, 2304, T::Rows128, 16384);
+    expect(whole.down_waves == 1 && whole.down_wave_tokens == 0 && whole.down.x == 1024 + 256,
+           at(card, "IGNIS_MOE_W8A8_DOWN_WAVE=16384 at 16,384 tokens: one wave"));
+    const lp::ExpertsW8a8Plan narrow_waves = lp::experts_w8a8_plan(card.record, kQwen4Experts, 131072, 2304, T::Rows64);
+    expect(narrow_waves.down_rows == 64 && narrow_waves.down_waves == 1 && narrow_waves.down.x == 2304,
+           at(card, "the 64-row tiles at 16,384 tokens: down's one wave"));
     // GitHub #959: the split kernels' 320-thread CTA of 41,856 B; 102,400 B an SM on both cards hold two
     // (2 x (41,856 + 1,024) = 85,760), the most their registers allow.
     expect(q.split_threads == 320 && q.split_ctas_per_sm == 2 && q.split,
@@ -702,6 +735,34 @@ void experts_w8a8_case() {
          "an RTX 30 card: the 128-row tiles, gate/up on a CTA barrier a k-block by default");
   const lp::ExpertsW8a8Plan ra = lp::experts_w8a8_plan(rtx30, kQwen4Experts, 16384, 700, T::Rows128Ahead);
   expect(ra.gate_up_mbar && ra.gate_up_ahead, "an RTX 30 card: a named 128-ahead runs its mbarriers");
+  const lp::ExpertsW8a8Plan rw = lp::experts_w8a8_plan(rtx30, kQwen4Experts, 131072, 2304);
+  expect(rw.down_rows == 128 && rw.down_waves == 1 && rw.down.x == 1024 + 256,
+         "an RTX 30 card at 16,384 tokens: 15 waves would not pay, so one");
+  // Neither card of less shared memory holds the split CTA: Rows128's gate/up, or the 64-row tiles.
+  expect(lp::experts_w8a8_plan(small_shared, kQwen4Experts, 16384, 700, T::Rows128Split).gate_up_fed == 0 &&
+             lp::experts_w8a8_plan(mid_shared, kQwen4Experts, 16384, 700, T::Rows128Hybrid).gate_up_fed == 0,
+         "cards of 64 and 76 KiB an SM: no split gate/up");
+  // Down's waves from the L2 (the comment above), 16,384 and 8,192 tokens and 4,096, on the two cards.
+  const struct {
+    const Card &card;
+    int32_t rows;
+    uint32_t items;
+    int32_t waves, wave_tokens;
+    uint32_t down_x;
+    const char *what;
+  } waves[] = {
+      {kCards[0], 131072, 2304, 1, 0, 1024 + 256, "16,384 tokens: one wave"},
+      {kCards[0], 65536, 1280, 1, 0, 512 + 256, "8,192 tokens: one wave"},
+      {kCards[1], 131072, 2304, 3, 5504, 1024 + 768, "16,384 tokens: three waves of 5,504"},
+      {kCards[1], 65536, 1280, 2, 4096, 512 + 512, "8,192 tokens: two waves of 4,096"},
+      {kCards[1], 32768, 768, 1, 0, 256 + 256, "4,096 tokens: one wave"},
+  };
+  for (const auto &w : waves) {
+    const lp::ExpertsW8a8Plan p = lp::experts_w8a8_plan(w.card.record, kQwen4Experts, w.rows, w.items);
+    expect(p.down_rows == 128 && p.down_waves == w.waves && p.down_wave_tokens == w.wave_tokens && p.down.x == w.down_x &&
+               p.down.y == 16 && p.gate_up.y == static_cast<uint32_t>(w.rows / 128 + 256),
+           at(w.card, std::string("down's waves at ") + w.what));
+  }
 }
 
 // The QSA sparse attend's prompt forms (Qwen4-35B-A3B, 2 KV heads): the per-row form a CTA a row and
