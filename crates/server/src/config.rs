@@ -522,10 +522,8 @@ pub struct Config {
     /// Below `prefill_chunk` it is refused when both are named, and otherwise
     /// runs as `prefill_chunk` (`runtime::EngineShape::solo_width`).
     pub prefill_chunk_solo: SoloWidth,
-    /// The widest span a Qwen4-35B-A3B read takes under the `auto` solo
-    /// width before it has timed one wider than the chunk
-    /// (`--model-prefill-chunk-solo-wait`, GitHub #935, #946), in percent of
-    /// the prefill chunk, at least 100 (`runtime::EngineShape::solo_read`).
+    /// `--model-prefill-chunk-solo-wait` (GitHub #935), read by no load
+    /// since GitHub #954's review of #946 ([`RETIRED_SOLO_FALLBACK_PERCENT`]).
     pub prefill_chunk_solo_wait: u32,
     /// The longest a span of a Qwen4-35B-A3B read under the `auto` solo
     /// width is planned to take, in milliseconds

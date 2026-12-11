@@ -90,8 +90,9 @@ pub const QWEN4_PROVEN_SOLO_GRID: u32 = 2048;
 /// There every one of these widths moves the bits from its first span's end
 /// (measured 2026-12-11 on the trellis file: 4,096 at position 4,096, 215,447
 /// of the last logits; 16,384 at 16,384, 227,811), so a BF16 KV load keeps
-/// the served cut's bits only with its first span at the chunk.
-pub const QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B: &[u32] = &[4096, 8192, 12_288, 16_384];
+/// the served cut's bits only with its first span at the chunk. Every one of
+/// them, today.
+pub const QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B: &[u32] = QWEN4_PROVEN_SOLO_WIDTHS;
 
 /// What a model produces (ADR 0050, `GLOSSARY.md`): a **text model** tokens,
 /// an **image model** pixels. Above the [`ModelFamily`]: every family is of

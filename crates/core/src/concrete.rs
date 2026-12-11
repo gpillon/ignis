@@ -1032,7 +1032,7 @@ impl ConcreteScheduler {
             config.serving_chunk_tokens
         );
         // GitHub #946: a solo read's grid, and its adaptive widths each above
-        // the prefill chunk and within the solo width, the fallback between.
+        // the prefill chunk and within the solo width.
         if let Some(read) = &config.solo_read {
             assert!(read.grid > 0, "a solo read's grid must be non-zero");
             let (chunk, solo) = (config.serving_chunk_tokens, config.solo_chunk_tokens.unwrap_or(0));
@@ -1049,11 +1049,6 @@ impl ConcreteScheduler {
                         && adapt.widths.iter().all(|&width| width > chunk && width <= solo),
                     "the adaptive solo widths ({:?}) must ascend above the prefill chunk ({chunk}) to at most the solo width ({solo})",
                     adapt.widths
-                );
-                assert!(
-                    (chunk..=solo).contains(&adapt.fallback),
-                    "the solo width's fallback ({}) must be between the prefill chunk ({chunk}) and the solo width ({solo})",
-                    adapt.fallback
                 );
                 assert!(!adapt.wait.is_zero(), "the solo read's wait bound must be non-zero");
             }

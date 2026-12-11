@@ -51,9 +51,11 @@
 //! what slows a load's first read's climb: 2,048, 4,096, 12,288, then
 //! 16,384 at the RTX 5090's speed. Every span is timed, so the width follows
 //! the read: it narrows as the context grows and the indexer and the
-//! attention cost more a token. Before the read has timed a span wider than
-//! the chunk, the widths #935's ratio held ([`SoloAdapt::fallback`]) are
-//! admitted while the latest span's own time fits.
+//! attention cost more a token. No width is admitted on less: #935's ratio
+//! of the chunk, once admitted before the read had timed a span wider than
+//! the chunk, let a compute-bound card's span run past the bound (GitHub
+//! #954's review), so a read whose chunk takes more than half the bound stays
+//! at the chunk until a span's time puts a wider one within it.
 
 use std::time::Duration;
 
@@ -88,12 +90,6 @@ pub struct SoloAdapt {
     /// The longest a span is planned to take (`model.prefill_solo_wait_ms`):
     /// the most a request that arrives during the read waits for it.
     pub wait: Duration,
-    /// The widest width admitted before the read has timed a span wider
-    /// than the prefill chunk, while its latest span fits the bound: #935's
-    /// ratio (`model.prefill_chunk_solo_wait`), a chunk's wait counted as
-    /// its tokens'; the prefill chunk when it holds none of
-    /// [`SoloAdapt::widths`].
-    pub fallback: u32,
 }
 
 /// One timed prefill call of a read: its tokens and its wall time.
@@ -317,9 +313,7 @@ impl SoloAdapt {
     /// earlier in its prompt, or the read's latest span, puts it within the bound at its
     /// time a token where `width` is wider, its own time where not; or within
     /// it as [`SoloAdapt::predicted`], at most one width past the widest the
-    /// read timed; or, before the read has timed a span wider than the
-    /// chunk, within [`SoloAdapt::fallback`] while the latest span's time is
-    /// within the bound.
+    /// read timed.
     pub fn admits(&self, chunk: u32, position: u32, times: &SpanTimes, widths: &WidthTimes, width: u32) -> bool {
         let within = |took: Duration| took <= self.wait;
         let ladder = |span: &TimedSpan| span.tokens == chunk || self.widths.contains(&span.tokens);
@@ -333,7 +327,6 @@ impl SoloAdapt {
         let Some(latest) = times.latest else { return load };
         let next = self.widths.iter().copied().find(|&each| each > times.widest).unwrap_or(times.widest);
         let line = width <= next && self.predicted(chunk, times, width).is_some_and(within);
-        let fallback = times.widest <= chunk && width <= self.fallback && within(latest.took);
-        load || (width >= latest.tokens && bounds(&latest)) || line || fallback
+        load || (width >= latest.tokens && bounds(&latest)) || line
     }
 }

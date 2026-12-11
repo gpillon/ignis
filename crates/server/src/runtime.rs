@@ -48,11 +48,6 @@ pub struct EngineShape {
     /// 27B load resolves it ([`EngineShape::at`]), or a Qwen4-35B-A3B one
     /// (GitHub #935); [`EngineShape::solo_width`] is the width it stands for.
     pub prefill_chunk_solo: crate::config::SoloWidth,
-    /// The widest span a Qwen4-35B-A3B read takes under the `auto` solo width
-    /// before it has timed one wider than the chunk
-    /// (`--model-prefill-chunk-solo-wait`, GitHub #935, #946), in percent of
-    /// the prefill chunk ([`EngineShape::solo_read`]).
-    pub prefill_chunk_solo_wait: u32,
     /// The longest a span of a Qwen4-35B-A3B read under the `auto` solo width
     /// is planned to take, in milliseconds (`--model-prefill-solo-wait-ms`,
     /// GitHub #946, [`EngineShape::solo_read`]).
@@ -249,7 +244,6 @@ impl Default for EngineShape {
             // `auto` resolves only where a 27B load on an RTX 30 or RTX 40
             // card finds room for a wider one.
             prefill_chunk_solo: crate::config::SoloWidth::Auto,
-            prefill_chunk_solo_wait: crate::config::DEFAULT_SOLO_WAIT_PERCENT,
             prefill_solo_wait_ms: crate::config::DEFAULT_SOLO_WAIT_MS,
             decode_share_percent: None,
             overtake_share_percent: ignis_core::concrete::DEFAULT_OVERTAKE_SHARE_PERCENT,
@@ -317,7 +311,6 @@ impl From<&crate::config::Config> for EngineShape {
         Self {
             prefill_chunk: config.prefill_chunk,
             prefill_chunk_solo: config.prefill_chunk_solo,
-            prefill_chunk_solo_wait: config.prefill_chunk_solo_wait,
             prefill_solo_wait_ms: config.prefill_solo_wait_ms,
             decode_share_percent: config.decode_share_percent,
             overtake_share_percent: config.overtake_share_percent,
@@ -562,37 +555,25 @@ impl EngineShape {
     /// grid its widths are proven on (decision F of spec #954); under
     /// `auto` (`adaptive`, the setting before the load resolved it) each
     /// later one the widest proven width up to the solo width whose time the
-    /// read's timed spans predict within `prefill_solo_wait_ms`, the widths
-    /// `prefill_chunk_solo_wait` holds of the chunk the fallback before it
-    /// has timed one wider. `None` elsewhere: the 27B, Flash-Next, a load at
-    /// one width.
+    /// read's timed spans predict within `prefill_solo_wait_ms`. `None`
+    /// elsewhere: the 27B, Flash-Next, a load at one width.
     pub fn solo_read(&self, family: ignis_core::compute::ModelFamily, adaptive: bool) -> Option<ignis_core::solo_read::SoloRead> {
         use ignis_core::compute::{QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B, QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};
         let (chunk, solo) = (self.prefill_chunk, self.solo_width());
         if family != ignis_core::compute::ModelFamily::Qwen4_35bA3b || solo <= chunk {
             return None;
         }
+        // The proven widths above the chunk and within the solo width.
+        let kept = |widths: &[u32]| -> Vec<u32> { widths.iter().copied().filter(|&width| width > chunk && width <= solo).collect() };
         // GitHub #946, the owner's option (b): on BF16 KV every width moves
         // the bits from a first span's end, so its first span is the chunk.
-        let first: Vec<u32> = match self.kv_format {
-            ignis_core::KvFormat::HqE8_2b => {
-                QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B.iter().copied().filter(|&width| width > chunk && width <= solo).collect()
-            }
+        let first = match self.kv_format {
+            ignis_core::KvFormat::HqE8_2b => kept(QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B),
             ignis_core::KvFormat::Bf16 => Vec::new(),
         };
-        let adapt = adaptive.then(|| {
-            let widths: Vec<u32> = QWEN4_PROVEN_SOLO_WIDTHS.iter().copied().filter(|&width| width > chunk && width <= solo).collect();
-            let fallback = widths
-                .iter()
-                .copied()
-                .filter(|&width| crate::config::arch::solo_wait_holds(family, width, chunk, self.prefill_chunk_solo_wait))
-                .max()
-                .unwrap_or(chunk);
-            ignis_core::solo_read::SoloAdapt {
-                widths,
-                wait: std::time::Duration::from_millis(u64::from(self.prefill_solo_wait_ms)),
-                fallback,
-            }
+        let adapt = adaptive.then(|| ignis_core::solo_read::SoloAdapt {
+            widths: kept(QWEN4_PROVEN_SOLO_WIDTHS),
+            wait: std::time::Duration::from_millis(u64::from(self.prefill_solo_wait_ms)),
         });
         // A width the load kept that no proven width is at or below: one width, as named.
         let adapt = adapt.filter(|adapt| !adapt.widths.is_empty());
@@ -3450,35 +3431,29 @@ mod tests {
         assert_eq!(named.solo_width(), 8192);
 
         // GitHub #935: Qwen4-35B-A3B's, on every card, its proven widths
-        // above the chunk and within the context; GitHub #946: whatever
-        // `prefill_chunk_solo_wait`, the fallback of a read now, not a cap.
+        // above the chunk and within the context.
         let qwen4 = ModelFamily::Qwen4_35bA3b;
-        let bounded = |chunk, wait| EngineShape { prefill_chunk_solo_wait: wait, ..shape(Some(Blackwell), chunk, 1_048_576) };
-        assert_eq!(EngineShape::default().prefill_chunk_solo_wait, 200, "the default fallback");
-        for wait in [100, 200, 800] {
-            assert_eq!(bounded(2048, wait).solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 12_288, 8192, 4096]), "{wait}");
-        }
-        assert_eq!(bounded(1024, 200).solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 12_288, 8192, 4096, 2048]));
-        assert_eq!(bounded(4096, 100).solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 12_288, 8192]), "above the chunk only");
-        assert_eq!(EngineShape { max_context: 9216, ..bounded(1024, 800) }.solo_widths(qwen4), SoloCandidates::Auto(vec![8192, 4096, 2048]), "within the context");
+        let bounded = |chunk| shape(Some(Blackwell), chunk, 1_048_576);
+        assert_eq!(bounded(2048).solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 12_288, 8192, 4096]));
+        assert_eq!(bounded(1024).solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 12_288, 8192, 4096, 2048]));
+        assert_eq!(bounded(4096).solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 12_288, 8192]), "above the chunk only");
+        assert_eq!(EngineShape { max_context: 9216, ..bounded(1024) }.solo_widths(qwen4), SoloCandidates::Auto(vec![8192, 4096, 2048]), "within the context");
         for generation in [Some(Ampere), Some(Ada), None] {
-            let on = EngineShape { gpu_generation: generation, ..bounded(2048, 200) };
+            let on = EngineShape { gpu_generation: generation, ..bounded(2048) };
             assert_eq!(on.solo_widths(qwen4), SoloCandidates::Auto(vec![16_384, 12_288, 8192, 4096]), "{generation:?}");
         }
-        assert_eq!(EngineShape { prefill_chunk_solo: Tokens(8192), ..bounded(2048, 100) }.solo_widths(qwen4), SoloCandidates::Named(8192));
-        // The 27B's ladder is bounded by its plan's room, not the wait (GitHub
-        // #489); Flash-Next has none (#526).
-        let narrow_27b = EngineShape { prefill_chunk_solo_wait: 100, ..shape(Some(Ampere), 2048, 1_048_576) };
-        assert_eq!(narrow_27b.solo_widths(qwen), SoloCandidates::Auto(vec![8192, 4096]));
-        assert_eq!(bounded(2048, 400).solo_widths(ModelFamily::FlashNext), SoloCandidates::Auto(vec![]));
+        assert_eq!(EngineShape { prefill_chunk_solo: Tokens(8192), ..bounded(2048) }.solo_widths(qwen4), SoloCandidates::Named(8192));
+        // The 27B's ladder is bounded by its plan's room (GitHub #489);
+        // Flash-Next has none (#526).
+        assert_eq!(shape(Some(Ampere), 2048, 1_048_576).solo_widths(qwen), SoloCandidates::Auto(vec![8192, 4096]));
+        assert_eq!(bounded(2048).solo_widths(ModelFamily::FlashNext), SoloCandidates::Auto(vec![]));
     }
 
     /// GitHub #946 (decisions D and F of spec #954): a Qwen4-35B-A3B load at
     /// a solo width wider than its chunk reads a prompt's first span at the
     /// chunk and its wide ones from the 2,048-token grid; under `auto` each
     /// later span adapts over the proven widths up to the width kept, within
-    /// `prefill_solo_wait_ms`, `prefill_chunk_solo_wait`'s widths of the
-    /// chunk the fallback. A named width is one width; the 27B, Flash-Next and
+    /// `prefill_solo_wait_ms`. A named width is one width; the 27B, Flash-Next and
     /// a load at its chunk keep every solo span at the solo width, as before.
     #[test]
     fn qwen4s_solo_read_adapts_under_auto_within_the_wait_bound() {
@@ -3487,37 +3462,34 @@ mod tests {
         use ignis_core::solo_read::{SoloAdapt, SoloRead};
         use std::time::Duration;
         let qwen4 = ModelFamily::Qwen4_35bA3b;
-        let kept = |solo, wait_ms, percent| EngineShape {
+        let kept = |solo, wait_ms| EngineShape {
             prefill_chunk: 2048,
             prefill_chunk_solo: Tokens(solo),
             prefill_solo_wait_ms: wait_ms,
-            prefill_chunk_solo_wait: percent,
             ..EngineShape::default()
         };
         assert_eq!(EngineShape::default().prefill_solo_wait_ms, 2000, "decision D as amended by the owner, 2 s");
-        let adapt = |widths: &[u32], wait_ms, fallback| SoloAdapt { widths: widths.to_vec(), wait: Duration::from_millis(wait_ms), fallback };
+        let adapt = |widths: &[u32], wait_ms| SoloAdapt { widths: widths.to_vec(), wait: Duration::from_millis(wait_ms) };
         assert_eq!(
-            kept(16_384, 1000, 200).solo_read(qwen4, true),
-            Some(SoloRead { grid: 2048, first: vec![4096, 8192, 12_288, 16_384], adapt: Some(adapt(&[4096, 8192, 12_288, 16_384], 1000, 4096)) })
+            kept(16_384, 1000).solo_read(qwen4, true),
+            Some(SoloRead { grid: 2048, first: vec![4096, 8192, 12_288, 16_384], adapt: Some(adapt(&[4096, 8192, 12_288, 16_384], 1000)) })
         );
         assert_eq!(
-            kept(8192, 500, 100).solo_read(qwen4, true),
-            Some(SoloRead { grid: 2048, first: vec![4096, 8192], adapt: Some(adapt(&[4096, 8192], 500, 2048)) }),
-            "a ratio of 100 falls back to the chunk"
+            kept(8192, 500).solo_read(qwen4, true),
+            Some(SoloRead { grid: 2048, first: vec![4096, 8192], adapt: Some(adapt(&[4096, 8192], 500)) })
         );
-        assert_eq!(kept(16_384, 1000, 800).solo_read(qwen4, true).and_then(|read| read.adapt).map(|adapt| adapt.fallback), Some(16_384));
         assert_eq!(
-            kept(16_384, 1000, 200).solo_read(qwen4, false),
+            kept(16_384, 1000).solo_read(qwen4, false),
             Some(SoloRead { grid: 2048, first: vec![4096, 8192, 12_288, 16_384], adapt: None }),
             "named: on hq-e8-2b from the prompt's first token"
         );
         // GitHub #946: on BF16 KV a read's first span is the chunk, named or adapting.
-        let bf16 = |solo| EngineShape { kv_format: ignis_core::KvFormat::Bf16, ..kept(solo, 1000, 200) };
+        let bf16 = |solo| EngineShape { kv_format: ignis_core::KvFormat::Bf16, ..kept(solo, 1000) };
         assert_eq!(bf16(16_384).solo_read(qwen4, false), Some(SoloRead { grid: 2048, first: Vec::new(), adapt: None }));
         assert_eq!(bf16(16_384).solo_read(qwen4, true).map(|read| read.first), Some(Vec::new()));
-        assert_eq!(kept(2048, 1000, 200).solo_read(qwen4, true), None, "at the chunk: one width");
+        assert_eq!(kept(2048, 1000).solo_read(qwen4, true), None, "at the chunk: one width");
         for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
-            assert_eq!(kept(8192, 1000, 200).solo_read(family, true), None, "{family:?}");
+            assert_eq!(kept(8192, 1000).solo_read(family, true), None, "{family:?}");
         }
     }
 
@@ -3648,7 +3620,6 @@ mod tests {
         let shape = EngineShape {
             prefill_chunk: 512,
             prefill_chunk_solo: crate::config::SoloWidth::Tokens(2048),
-            prefill_chunk_solo_wait: 200,
             prefill_solo_wait_ms: 1000,
             decode_share_percent: Some(25),
             overtake_share_percent: 20,

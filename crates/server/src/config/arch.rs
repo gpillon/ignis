@@ -683,26 +683,23 @@ pub fn solo_loan_for_load() -> Result<bool, String> {
 pub fn solo_ladder(family: ModelFamily, generation: Option<GpuGeneration>) -> &'static [u32] {
     match (family, generation) {
         (ModelFamily::Qwen38_27b, Some(GpuGeneration::Ampere | GpuGeneration::Ada)) => &[8192, 4096, 2048],
-        (ModelFamily::Qwen4_35bA3b, _) => &[16_384, 12_288, 8192, 4096, 2048],
+        (ModelFamily::Qwen4_35bA3b, _) => &QWEN4_SOLO_LADDER,
         _ => &[],
     }
 }
 
-/// Whether a solo width of `width` tokens holds a short request's wait within
-/// `bound` percent of a prefill chunk's (`chunk` tokens) on a load of
-/// `family` (GitHub #935, `model.prefill_chunk_solo_wait`). A request that
-/// arrives while a prompt is read at the solo width waits for the chunk in
-/// flight to end; the wait is taken as the chunk's tokens', the compute-bound
-/// case: where copying the experts a chunk misses binds instead, a wider
-/// chunk copies about as many as a narrower one and waits less than its
-/// tokens say, so this is the most the wait grows on any card, read off no
-/// card's rate. Qwen4-35B-A3B's alone: the 27B's ladder is bounded by its
-/// plan's room (GitHub #489), and Flash-Next has none. Since GitHub #946 the
-/// widths a Qwen4-35B-A3B read takes before it has timed one wider than the
-/// chunk (`ignis_core::solo_read::SoloAdapt::fallback`).
-pub fn solo_wait_holds(family: ModelFamily, width: u32, chunk: u32, bound: u32) -> bool {
-    family != ModelFamily::Qwen4_35bA3b || u64::from(width) * 100 <= u64::from(chunk) * u64::from(bound)
-}
+/// Qwen4-35B-A3B's solo ladder: its proven widths, widest first, then the
+/// grid they are proven on (the served prefill chunk).
+const QWEN4_SOLO_LADDER: [u32; ignis_core::compute::QWEN4_PROVEN_SOLO_WIDTHS.len() + 1] = {
+    use ignis_core::compute::{QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS as PROVEN};
+    let mut ladder = [QWEN4_PROVEN_SOLO_GRID; PROVEN.len() + 1];
+    let mut i = 0;
+    while i < PROVEN.len() {
+        ladder[i] = PROVEN[PROVEN.len() - 1 - i];
+        i += 1;
+    }
+    ladder
+};
 
 /// The 27B's BF16 exception tensors on `card` (`--model-exception-weights`,
 /// GitHub #456, #682, ADR 0065): held in FP8, they prefill on the W8A8 GEMM,

@@ -771,10 +771,10 @@ fn a_solo_width_wider_than_the_context_is_refused() {
     assert!(err.contains("--model-prefill-chunk-solo 16384") && err.contains("--model-max-context 8192"), "{err}");
 }
 
-/// GitHub #935: the bound on a short request's wait Qwen4-35B-A3B's `auto`
-/// solo width is held to before a read has timed a span wider than the chunk
-/// (GitHub #946: its fallback) is 200 percent of a prefill chunk's wait
-/// unless named, from its flag or its environment variable; below 100 is
+/// GitHub #935: `model.prefill_chunk_solo_wait`, read by no load since
+/// GitHub #954's review of #946 but accepted so a configuration that names
+/// it still starts, is 200 unless named, from its flag or its environment
+/// variable; below 100 is
 /// refused by name, and a named value refuses the 27B's and Flash-Next's
 /// starts, whose `auto` it does not bound.
 #[test]

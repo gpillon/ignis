@@ -457,13 +457,14 @@ config_group! {
         /// width narrows as the context grows.
         prefill_solo_wait_ms: Millis = super::DEFAULT_SOLO_WAIT_MS, between(1, 60_000), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
-        /// Under the `auto` solo width on Qwen4-35B-A3B, the widest span a
-        /// read takes before it has timed one wider than `prefill_chunk`, in
-        /// percent of `prefill_chunk`, while its latest span's time is within
-        /// `prefill_solo_wait_ms`: a span's wait counted as its tokens'. 200
-        /// allows 4096 on a 2048-token chunk; 100 leaves the width to the
-        /// spans' times alone.
-        prefill_chunk_solo_wait: Percent = super::DEFAULT_SOLO_WAIT_PERCENT, at_least(100), QWEN4_ONLY,
+        /// Read by no load from 0.12.0: in 0.12.0-beta.1, under the `auto`
+        /// solo width on Qwen4-35B-A3B, the widest span a read took before
+        /// it had timed one wider than `prefill_chunk`, in percent of
+        /// `prefill_chunk`, which let a span run past
+        /// `prefill_solo_wait_ms` on a card whose compute binds. The spans'
+        /// times alone set the width now; the field is accepted so a
+        /// configuration that names it still starts.
+        prefill_chunk_solo_wait: Percent = super::RETIRED_SOLO_FALLBACK_PERCENT, at_least(100), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt
         /// prefills. Unset, the model's own: 25 on both. 0 is one decode
@@ -1785,9 +1786,9 @@ mod tests {
         assert_eq!(solo.scoped_flag(ModelFamily::FlashNext), "--qwen38flashnext-model-prefill-chunk-solo");
     }
 
-    /// GitHub #935: the bound on a short request's wait is a percent of at
-    /// least 100, Qwen4-35B-A3B's alone, which lives in its section, as its
-    /// other fields of its own do.
+    /// GitHub #935: `prefill_chunk_solo_wait`, read by no load since GitHub
+    /// #954's review of #946, is a percent of at least 100, Qwen4-35B-A3B's
+    /// alone, which lives in its section, as its other fields of its own do.
     #[test]
     fn the_solo_wait_bound_is_qwen4s_percent_of_a_prefill_chunks_wait() {
         let chunk = field("model", "prefill_chunk").unwrap();

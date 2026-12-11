@@ -238,7 +238,7 @@ async fn main() {
         loop_guard,
         prefill_chunk: _,
         prefill_chunk_solo: _,
-        // GitHub #935: read through `EngineShape`, like the solo width.
+        // GitHub #935: read by no load since GitHub #954's review of #946.
         prefill_chunk_solo_wait: _,
         // GitHub #946: and so is the solo read's wait bound.
         prefill_solo_wait_ms: _,
