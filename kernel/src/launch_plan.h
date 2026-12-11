@@ -360,6 +360,9 @@ struct Fp8SharesPlan {
   Fp8SharesLayout layout;
   int32_t ctas = 0;    // the grid: full + shares; 0 where the form cannot take the call
   bool takes = false;  // whether a single product (one weight, or a SwiGLU) takes the form
+  // GitHub #956, round 3: the take rule's two times below, in 64ths of P times the stages: the form's,
+  // and what a single product would run otherwise (0: no time for it, a narrow call's smaller tile).
+  uint64_t form_time = 0, other_time = 0;
 };
 
 // The form's plan for a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x
@@ -446,7 +449,294 @@ inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_
     other = (tiles128 / slots * 64 + tail) * stages;
   }
   p.takes = other > 0 && form <= other;
+  p.form_time = form;
+  p.other_time = other;
   return p;
+}
+
+// ---- GitHub #956, round 3: the 16-bit route's persistent form (fp8_linear_persistent.cuh) -------------
+//
+// One CTA an SM (no more than kFp8LinearPersistentMaxCtas, nor than the call's atoms): 8 warps multiply and
+// a warpgroup loads, one thread of it issuing TMA boxes into a ring of stages of 32 inputs, a stage the
+// piece's rows of x (16 tokens of 64 bytes each) and a column's codes (256 outputs of 32 bytes). A call's
+// outputs (its weights side by side, a segment each) are cut into columns of 256 outputs, each segment's
+// last one narrower where its rows end inside one (groups of 8 outputs: rows are a multiple of 16), and its
+// work into atoms of 16 tokens x 8 outputs, ordered segment by segment, column by column, a column's rows
+// of 16 tokens in turn, a row's groups in turn. CTA i takes the atoms [begin[i], begin[i + 1]) and walks
+// them in pieces of up to 8 rows of one column, each piece over every stage of the inputs: no K split,
+// each output one thread's chain of MMAs in k order, so the bits of every other form of the route.
+inline constexpr uint32_t kFp8LinearPersistentColumn = 256;     // outputs a column
+inline constexpr uint32_t kFp8LinearPersistentGroups = 32;      // its groups of 8 outputs
+inline constexpr uint32_t kFp8LinearPersistentRowTokens = 16;   // tokens a row (an atom's)
+inline constexpr uint32_t kFp8LinearPersistentPieceRows = 8;    // rows a piece at most: 128 tokens
+inline constexpr uint32_t kFp8LinearPersistentStageInputs = 32;
+inline constexpr int32_t kFp8LinearPersistentStageBytes = 128 * 64 + 256 * 32;  // x's 128 rows, the codes' 256
+inline constexpr int32_t kFp8LinearPersistentMaxStages = 5;     // the ring the probe measured (round 3)
+inline constexpr uint32_t kFp8LinearPersistentMaxCtas = 256;
+inline constexpr uint32_t kFp8LinearPersistentSegments = 4;     // ignis_fp8_linear.h's IGNIS_FP8_MAX_SEGMENTS
+inline constexpr int32_t kFp8LinearPersistentBarrierBytes = 8;  // an mbarrier
+inline constexpr int32_t kFp8LinearPersistentReservedSmem = 1024;  // CUDA's a CTA (kSmemReservedPerCta below)
+// The time model, fitted to round 3's probe (its CTAs' K-loop times, mean and slowest, at the GDN qkv's
+// and out projection's shapes at 2,048 and 4,096 tokens on the RTX 5090: rms 3%): a stage of a piece takes
+// its busiest SM sub-partition's MMAs (its two multiplying warps', kFp8LinearPersistentMmaClocks each, two
+// k16 steps a stage) at the full rate, plus kFp8LinearPersistentStageClocks the MMAs hide nothing of (the
+// barriers, the next step's codes, a piece's epilogue spread over its stages): 410 of a whole stage's
+// 4,096 MMA clocks. Clocks of one SM, so the same on any card holding the form's image (the same SM).
+inline constexpr uint64_t kFp8LinearPersistentMmaClocks = 32;
+inline constexpr uint64_t kFp8LinearPersistentStageClocks = 410;
+// A stage is never faster than the loader fills it: kFp8LinearPersistentFloorClocks and
+// kFp8LinearPersistentFloorRowClocks for each row's x box, fitted to round 3's first timed session (every
+// one-launch line of Qwen4-35B-A3B at 16 to 8,192 tokens, its shares equal in atoms, Flash-Next's, and the
+// single products at 2,048 to 8,192: rms 7.4%, within 2% on the one launches of a 2,048- to 8,192-token
+// chunk): 2,800 clocks a stage of 8 rows, which a whole stage's MMAs (4,096) hide, and which binds a piece
+// with few MMAs a stage (the GDN's a and b, 4 groups a column: 2,600 clocks a stage measured, 922 without
+// the floor).
+inline constexpr uint64_t kFp8LinearPersistentFloorClocks = 600;
+inline constexpr uint64_t kFp8LinearPersistentFloorRowClocks = 275;
+// Round 2's take rule counts in a pass's stage (P a stage, a 128 x 128 pass with a second CTA beside it):
+// one SM's 128 x 256 of a stage, a whole stage of this form, 4,096 + 410 clocks (round 2's tiles at 2,048
+// tokens read 4,486-4,619 clocks a pass's stage at their clocks): the two models' common unit.
+inline constexpr uint64_t kFp8LinearPersistentPassStageClocks = 4096 + kFp8LinearPersistentStageClocks;
+
+// A call's columns: rows of 16 tokens, and for each segment its whole columns, its last column's groups
+// (0: none) and its first atom (first[count] the call's atoms). Every count under 2^32 (the plan gives no
+// CTA otherwise).
+struct Fp8LinearPersistentLayout {
+  uint32_t row_units = 0, count = 0;
+  uint32_t whole[kFp8LinearPersistentSegments] = {};
+  uint32_t tail[kFp8LinearPersistentSegments] = {};
+  uint32_t first[kFp8LinearPersistentSegments + 1] = {};
+};
+
+// A piece: segment `seg`'s column `col` (its first output 256 col of the segment) of `groups` groups, its
+// rows row0 .. row0 + rows - 1, the first from group `lo`, the last to group `hi` (exclusive); `next` the
+// atom after it.
+struct Fp8LinearPersistentPiece {
+  uint32_t seg = 0, col = 0, groups = 0, row0 = 0, rows = 0, lo = 0, hi = 0, next = 0;
+};
+
+// The piece that starts at atom `a` of a share ending at `end` (a < end): up to 8 rows of a's column.
+IGNIS_PLAN_HD inline Fp8LinearPersistentPiece fp8_linear_persistent_piece(const Fp8LinearPersistentLayout &l, uint32_t a,
+                                                                          uint32_t end) {
+  Fp8LinearPersistentPiece p;
+  uint32_t s = 0;
+  while (s + 1 < l.count && l.first[s + 1] <= a) ++s;
+  const uint32_t in = a - l.first[s];
+  const uint32_t column_atoms = l.row_units * kFp8LinearPersistentGroups;
+  const uint32_t whole_atoms = l.whole[s] * column_atoms;
+  uint32_t column_first = 0;
+  if (in < whole_atoms) {
+    p.col = in / column_atoms;
+    p.groups = kFp8LinearPersistentGroups;
+    column_first = l.first[s] + p.col * column_atoms;
+  } else {
+    p.col = l.whole[s];
+    p.groups = l.tail[s];
+    column_first = l.first[s] + whole_atoms;
+  }
+  p.seg = s;
+  const uint32_t at = a - column_first;
+  p.row0 = at / p.groups;
+  p.lo = at - p.row0 * p.groups;
+  const uint32_t last_row = p.row0 + kFp8LinearPersistentPieceRows < l.row_units ? p.row0 + kFp8LinearPersistentPieceRows : l.row_units;
+  const uint32_t piece_end = column_first + last_row * p.groups;
+  p.next = piece_end < end ? piece_end : end;
+  const uint32_t last = p.next - 1 - column_first;
+  p.rows = last / p.groups - p.row0 + 1;
+  p.hi = last - (last / p.groups) * p.groups + 1;
+  return p;
+}
+
+// Warp w's groups (w, w + 8, w + 16, w + 24) in [lo, hi): how many, and the first of them as j (w + 8 j).
+IGNIS_PLAN_HD inline uint32_t fp8_linear_persistent_from(uint32_t w, uint32_t lo) { return lo > w ? (lo - w + 7) / 8 : 0; }
+IGNIS_PLAN_HD inline uint32_t fp8_linear_persistent_to(uint32_t w, uint32_t hi) {
+  const uint32_t n = hi > w ? (hi - w + 7) / 8 : 0;
+  return n < 4 ? n : 4;
+}
+
+// A piece's MMAs a k16 step on its busiest sub-partition (warps s and s + 4 share one): each warp's groups
+// in its first row (from lo), its last (to hi; both bounds where the piece is one row) and the rows between.
+inline uint64_t fp8_linear_persistent_step_mmas(const Fp8LinearPersistentPiece &p) {
+  uint64_t busiest = 0;
+  for (uint32_t sp = 0; sp < 4; ++sp) {
+    uint64_t n = 0;
+    for (uint32_t w = sp; w < 8; w += 4) {
+      const uint32_t all = fp8_linear_persistent_to(w, p.groups);
+      const uint32_t from = fp8_linear_persistent_from(w, p.lo), to = fp8_linear_persistent_to(w, p.hi);
+      if (p.rows == 1) {
+        n += to > from ? to - from : 0;
+      } else {
+        n += (all > from ? all - from : 0) + to + static_cast<uint64_t>(p.rows - 2) * all;
+      }
+    }
+    busiest = n > busiest ? n : busiest;
+  }
+  return busiest;
+}
+
+// A piece's stage in clocks, by the model above: its MMAs and fixed clocks, or the loader's floor.
+inline uint64_t fp8_linear_persistent_stage_clocks(const Fp8LinearPersistentPiece &p) {
+  const uint64_t mmas = 2 * kFp8LinearPersistentMmaClocks * fp8_linear_persistent_step_mmas(p) + kFp8LinearPersistentStageClocks;
+  const uint64_t floor = kFp8LinearPersistentFloorClocks + kFp8LinearPersistentFloorRowClocks * p.rows;
+  return mmas > floor ? mmas : floor;
+}
+
+struct Fp8LinearPersistentPlan {
+  int32_t stages = 0;  // the ring's depth (0: no form on the card)
+  int32_t smem = 0;    // its dynamic shared memory
+  uint32_t ctas = 0;   // the grid (0: the form cannot take the call)
+  Fp8LinearPersistentLayout layout;
+  uint32_t begin[kFp8LinearPersistentMaxCtas + 1] = {};  // CTA i's atoms [begin[i], begin[i + 1])
+  uint64_t time = 0;   // the modelled time of its slowest CTA, clocks a stage of the inputs (k_tiles of them)
+};
+
+// The ring's shared memory: its stages, each with a full and an empty barrier, and its alignment to the
+// 1,024 bytes the swizzled boxes need.
+inline constexpr int32_t fp8_linear_persistent_smem(int32_t stages) {
+  return stages * (kFp8LinearPersistentStageBytes + 2 * kFp8LinearPersistentBarrierBytes) + 1024;
+}
+
+// A CTA's modelled time: its pieces' stages, clocks a stage of the inputs.
+inline uint64_t fp8_linear_persistent_share_time(const Fp8LinearPersistentLayout &l, uint32_t begin, uint32_t end) {
+  uint64_t t = 0;
+  for (uint32_t a = begin; a < end;) {
+    const Fp8LinearPersistentPiece p = fp8_linear_persistent_piece(l, a, end);
+    t += fp8_linear_persistent_stage_clocks(p);
+    a = p.next;
+  }
+  return t;
+}
+
+// The form's plan for a call of `count` segments of `rows[i]` outputs (multiples of 16) x `tokens` on the
+// card: one CTA an SM, the ring as deep as an SM's shared memory holds (at most the probe's 5, at least 2),
+// and the shares. `time_equal`: the boundaries equal in modelled time, each column's rows weighted by their
+// stage (its busiest sub-partition's MMAs and the stage's fixed clocks, an eighth of them a row, or an eighth
+// of an 8-row piece's floor where that is more: a narrow column's rows), and each
+// column after the first opening with a one-row piece's floor, the piece more a share crossing into it pays:
+// a share holding a narrow column's rows (the GDN's a and b, 32 outputs each) takes fewer of them, and one
+// crossing a column's edge fewer atoms, so every CTA ends near the call's mean. Otherwise equal in atoms
+// (floor(i x atoms / ctas)), the measurement the time-equal shares are held to.
+inline Fp8LinearPersistentPlan fp8_linear_persistent_plan(const DeviceRecord &d, uint32_t tokens, uint32_t count,
+                                                          const uint32_t *rows, bool time_equal) {
+  Fp8LinearPersistentPlan p;
+  if (count == 0 || count > kFp8LinearPersistentSegments || tokens == 0 || d.sms <= 0) return p;
+  int32_t stages = 0;
+  while (stages < kFp8LinearPersistentMaxStages &&
+         fp8_linear_persistent_smem(stages + 1) + kFp8LinearPersistentReservedSmem <= d.smem_per_sm) {
+    ++stages;
+  }
+  if (stages < 2) return p;
+  Fp8LinearPersistentLayout &l = p.layout;
+  const uint64_t row_units = (static_cast<uint64_t>(tokens) + kFp8LinearPersistentRowTokens - 1) / kFp8LinearPersistentRowTokens;
+  uint64_t atoms = 0;
+  l.row_units = static_cast<uint32_t>(row_units);
+  l.count = count;
+  for (uint32_t s = 0; s < count; ++s) {
+    if (rows[s] == 0 || rows[s] % 16 != 0) return Fp8LinearPersistentPlan{};
+    l.whole[s] = rows[s] / kFp8LinearPersistentColumn;
+    l.tail[s] = rows[s] % kFp8LinearPersistentColumn / 8;
+    l.first[s] = static_cast<uint32_t>(atoms);
+    atoms += row_units * (rows[s] / 8);
+    if (atoms >= (uint64_t{1} << 32)) return Fp8LinearPersistentPlan{};
+  }
+  l.first[count] = static_cast<uint32_t>(atoms);
+  const uint64_t cap = static_cast<uint64_t>(d.sms) < kFp8LinearPersistentMaxCtas ? static_cast<uint64_t>(d.sms) : kFp8LinearPersistentMaxCtas;
+  const uint64_t ctas = atoms < cap ? atoms : cap;
+  p.stages = stages;
+  p.smem = fp8_linear_persistent_smem(stages);
+  p.ctas = static_cast<uint32_t>(ctas);
+  p.begin[0] = 0;
+  p.begin[ctas] = static_cast<uint32_t>(atoms);
+  if (!time_equal) {
+    for (uint64_t i = 1; i < ctas; ++i) p.begin[i] = static_cast<uint32_t>(i * atoms / ctas);
+  } else {
+    // The cost of each column, in quarter clocks a stage: its rows' (2 x 32 clocks x the busiest
+    // sub-partition's MMAs of a whole row, and an eighth of the stage's fixed clocks), after a piece's
+    // fixed clocks where a column follows another.
+    struct Column {
+      uint64_t first, groups, row_cost, open;
+    };
+    auto column_of = [&](uint32_t s, uint32_t c) {
+      Column col;
+      col.groups = c < l.whole[s] ? kFp8LinearPersistentGroups : l.tail[s];
+      col.first = l.first[s] + static_cast<uint64_t>(c) * row_units * kFp8LinearPersistentGroups;
+      Fp8LinearPersistentPiece row;
+      row.rows = 1;
+      row.groups = static_cast<uint32_t>(col.groups);
+      row.lo = 0;
+      row.hi = row.groups;
+      const uint64_t mmas = 4 * 2 * kFp8LinearPersistentMmaClocks * fp8_linear_persistent_step_mmas(row) +
+                            4 * kFp8LinearPersistentStageClocks / kFp8LinearPersistentPieceRows;
+      const uint64_t floor = 4 * (kFp8LinearPersistentFloorClocks + kFp8LinearPersistentFloorRowClocks * kFp8LinearPersistentPieceRows) /
+                             kFp8LinearPersistentPieceRows;
+      col.row_cost = mmas > floor ? mmas : floor;
+      // A share crossing into a column pays a piece more: at least a one-row piece's floor.
+      const uint64_t open = kFp8LinearPersistentFloorClocks + kFp8LinearPersistentFloorRowClocks;
+      col.open = s == 0 && c == 0 ? 0 : 4 * (open > kFp8LinearPersistentStageClocks ? open : kFp8LinearPersistentStageClocks);
+      return col;
+    };
+    uint64_t total = 0;
+    for (uint32_t s = 0; s < count; ++s) {
+      for (uint32_t c = 0; c < l.whole[s] + (l.tail[s] != 0 ? 1u : 0u); ++c) {
+        const Column col = column_of(s, c);
+        total += col.open + row_units * col.row_cost;
+      }
+    }
+    // CTA i begins at the cost i x total / ctas: the columns walked once, the boundaries in order.
+    uint64_t i = 1, before = 0;
+    for (uint32_t s = 0; s < count && i < ctas; ++s) {
+      for (uint32_t c = 0; c < l.whole[s] + (l.tail[s] != 0 ? 1u : 0u) && i < ctas; ++c) {
+        const Column col = column_of(s, c);
+        const uint64_t cost = col.open + row_units * col.row_cost;
+        while (i < ctas && (i * total) / ctas < before + cost) {
+          const uint64_t at = (i * total) / ctas - before;
+          uint64_t atom = col.first;
+          if (at > col.open) {
+            const uint64_t in = at - col.open, row = in / col.row_cost;
+            atom += row * col.groups + (in - row * col.row_cost) * col.groups / col.row_cost;
+          }
+          p.begin[i] = static_cast<uint32_t>(atom);
+          ++i;
+        }
+        before += cost;
+      }
+    }
+    for (; i < ctas; ++i) p.begin[i] = static_cast<uint32_t>(atoms);
+    // Every share holds an atom at least, in order.
+    for (uint64_t k = 1; k < ctas; ++k) {
+      if (p.begin[k] <= p.begin[k - 1]) p.begin[k] = p.begin[k - 1] + 1;
+    }
+    for (uint64_t k = ctas - 1; k >= 1; --k) {
+      if (p.begin[k] >= p.begin[k + 1]) p.begin[k] = p.begin[k + 1] - 1;
+    }
+  }
+  for (uint64_t k = 0; k < ctas; ++k) {
+    const uint64_t t = fp8_linear_persistent_share_time(l, p.begin[k], p.begin[k + 1]);
+    p.time = t > p.time ? t : p.time;
+  }
+  return p;
+}
+
+// Whether a call over `cols` inputs takes the form: where its modelled time, its slowest CTA's stages and
+// one whole stage more (the ring's first fill and the last piece's stores), is no more than round 2's for
+// it (`r2`, the
+// equal-share form's plan for the same call: its form's time where it takes the call or the call is the
+// products of one x in one launch (`one_launch`), which take it at every width, else the tiles'; a call
+// with neither, a narrow call on a smaller tile, keeps its route). Both in clocks of one SM.
+// Round 2's time for the call, 0 where its model has none (no form, or a narrow call's smaller tile): the
+// form is then not weighed, so a caller may skip its plan.
+inline uint64_t fp8_linear_persistent_r2_time(const Fp8SharesPlan &r2, bool one_launch) {
+  if (r2.ctas <= 0) return 0;
+  return one_launch || r2.takes ? r2.form_time : r2.other_time;
+}
+
+inline bool fp8_linear_persistent_takes(const Fp8LinearPersistentPlan &p, const Fp8SharesPlan &r2, uint32_t cols,
+                                        bool one_launch) {
+  const uint64_t r2_time = fp8_linear_persistent_r2_time(r2, one_launch);
+  if (p.ctas == 0 || r2_time == 0) return false;
+  // r2's time: 64ths of a pass's stage over the call's stages; the form's: clocks a stage, times its stages.
+  const uint64_t stages = cols / kFp8LinearPersistentStageInputs > 0 ? cols / kFp8LinearPersistentStageInputs : 1;
+  return (p.time * stages + kFp8LinearPersistentPassStageClocks) * 64 <= r2_time * kFp8LinearPersistentPassStageClocks;
 }
 
 // ---- the dense products' FP8 route (image/fp8_gemm.cu) ---------------------------------------------

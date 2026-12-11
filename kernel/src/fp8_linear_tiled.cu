@@ -33,6 +33,7 @@
 // Deterministic: no atomics, a fixed order per output.
 
 #include "fp8_linear_internal.cuh"
+#include "fp8_linear_persistent.cuh"
 #include "launch_plan.h"
 #include "moe_common.cuh"
 #include "process_environment.h"
@@ -454,6 +455,9 @@ std::atomic<uint64_t> g_launches{0};
 // GitHub #956: per device, the equal-share form's CTAs an SM, as the runtime reports them at the
 // prepare (0 before it): its plan's input beside the device record.
 std::atomic<int> g_shares_ctas[kMaxDevices];
+// GitHub #956, round 3: whether the device's prepare set the persistent form up (its shared memory, and
+// one CTA of it an SM).
+std::atomic<int> g_persistent[kMaxDevices];
 
 // The tiles as fp8_tiled_pick's rule reads them (launch_plan.h's fp8_linear_tile, GitHub #955).
 namespace plan = ignis::launch_plan;
@@ -549,8 +553,21 @@ int32_t fp8_tiled_prepare(int device, bool &here) {
     err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&shares_ctas, fp8_mma_shares_kernel<kYBf16>, Tile128::THREADS,
                                                         Tile128::SMEM);
   }
+  // GitHub #956, round 3: the persistent form, its ring as deep as the card's record allows.
+  plan::DeviceRecord card;
+  (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare first
+  const uint32_t one_row = 16;
+  const plan::Fp8LinearPersistentPlan probe = plan::fp8_linear_persistent_plan(card, 16, 1, &one_row, false);
+  int persistent_ctas = 0;
+  if (err == cudaSuccess && probe.stages > 0) {
+    err = cudaFuncSetAttribute(fp8_mma_persistent_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, probe.smem);
+    if (err == cudaSuccess) {
+      err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&persistent_ctas, fp8_mma_persistent_kernel, kLpThreads, probe.smem);
+    }
+  }
   if (err != cudaSuccess) return fail(std::string("fp8_tiled_prepare: ") + cudaGetErrorString(err));
   g_shares_ctas[device].store(shares_ctas);
+  g_persistent[device].store(persistent_ctas >= 1 ? 1 : 0);
   g_state[device].store(1);
   here = true;
   return 0;
@@ -584,6 +601,57 @@ Fp8SharesPlan fp8_shares_plan(int device, uint32_t b_rows, uint32_t cols, uint32
   plan::DeviceRecord card;
   (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare, before any launch
   return plan::fp8_linear_shares_plan(card, ctas_per_sm, b_rows, cols, tokens, swiglu);
+}
+
+Fp8PersistentSwitch fp8_persistent_switch() {
+  return ignis::named_switch("IGNIS_FP8_LINEAR_PERSISTENT", Fp8PersistentSwitch::kOn,
+                             {{"0", Fp8PersistentSwitch::kOff}, {"1", Fp8PersistentSwitch::kOn}, {"atoms", Fp8PersistentSwitch::kAtoms}});
+}
+
+Fp8LinearPersistentPlan fp8_persistent_plan(int device, uint32_t tokens, uint32_t count, const uint32_t *rows,
+                                            bool time_equal) {
+  if (device < 0 || device >= kMaxDevices || g_persistent[device].load() != 1) return Fp8LinearPersistentPlan{};
+  plan::DeviceRecord card;
+  (void)plan::device_record(device, &card);  // read by ignis_fp8_linear_prepare, before any launch
+  return plan::fp8_linear_persistent_plan(card, tokens, count, rows, time_equal);
+}
+
+const char *fp8_persistent_launch(const Fp8LinearPersistentPlan &plan, const __nv_bfloat16 *x, int tokens, int cols,
+                                  const Fp8Shares &s, cudaStream_t stream) {
+  const auto encode = [](CUtensorMap &map, CUtensorMapDataType type, const void *at, uint64_t inner, uint64_t outer,
+                         uint64_t row_bytes, uint32_t box_inner, uint32_t box_outer, CUtensorMapSwizzle swizzle) {
+    const cuuint64_t dims[2] = {inner, outer}, strides[1] = {row_bytes};
+    const cuuint32_t box[2] = {box_inner, box_outer}, unit[2] = {1, 1};
+    return cuTensorMapEncodeTiled(&map, type, 2, const_cast<void *>(at), dims, strides, box, unit, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                  swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+  };
+  Fp8PersistentMaps maps;
+  Fp8PersistentArgs args{};
+  const uint64_t k = static_cast<uint64_t>(cols);
+  if (!encode(maps.x, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, k, static_cast<uint64_t>(tokens), 2 * k, kLpBK, 16,
+              CU_TENSOR_MAP_SWIZZLE_64B)) {
+    return "a tensor map of x could not be made";
+  }
+  for (int i = 0; i < s.count; ++i) {
+    const uint64_t rows = static_cast<uint64_t>(s.first[i + 1] - s.first[i]);
+    if (!encode(maps.w[i], CU_TENSOR_MAP_DATA_TYPE_UINT8, s.codes[i], k, rows, k, kLpBK, kLpColumn, CU_TENSOR_MAP_SWIZZLE_32B)) {
+      return "a tensor map of a weight could not be made";
+    }
+    args.scales[i] = s.scales[i];
+    args.y[i] = static_cast<__nv_bfloat16 *>(s.y[i]);
+    args.rows[i] = static_cast<uint32_t>(rows);
+  }
+  for (int i = s.count; i < kLpSegments; ++i) maps.w[i] = maps.w[0];
+  args.layout = plan.layout;
+  args.tokens = tokens;
+  args.k_tiles = cols / kLpBK;
+  args.stages = plan.stages;
+  for (uint32_t i = 0; i <= plan.ctas; ++i) args.begin[i] = plan.begin[i];
+  const cudaError_t err = ignis::pdl::launch(fp8_mma_persistent_kernel, dim3(plan.ctas), dim3(kLpThreads),
+                                             static_cast<size_t>(plan.smem), stream, true, args, maps);
+  if (err != cudaSuccess) return cudaGetErrorString(err);
+  g_launches.fetch_add(1, std::memory_order_relaxed);
+  return nullptr;
 }
 
 void fp8_shares_launch(const Fp8SharesPlan &plan, int mode, const __nv_bfloat16 *x, int tokens, int cols,

@@ -509,6 +509,24 @@ the other. They are no configuration fields: `GET /v1/config` and
   now `IGNIS_FN_PROMPT_UNION=2`. A Qwen4-35B-A3B load reads it at each load;
   any other value refuses that load, naming the variable. Flash-Next and the
   27B never read it.
+- `IGNIS_FP8_LINEAR_PERSISTENT=0`, from 0.12.0 (the 0.11 releases do not read
+  it), gives the FP8 matrices' products on BF16 activations past 8 rows (a
+  prompt chunk's dense products on Qwen4-35B-A3B and Flash-Next: the gated
+  delta net's qkv, z, a and b in one launch and its output projection, the
+  attention's query, key and value in one launch and its output projection,
+  the mixes' products) the equal-share form and the tiles back, the
+  comparison a speed measurement of their persistent form needs (GitHub
+  #956). Unset, or `1`, on an RTX 50 or RTX PRO card a product with BF16
+  output whose modelled time is no more there runs in the persistent form:
+  one CTA an SM takes a share of the product's outputs equal in modelled
+  time, eight warps multiplying while one loading thread stages the operands
+  as tensor-memory-accelerator boxes, each weight code widened once. `atoms`
+  runs those products on shares equal in outputs instead, the measurement of
+  the time-equal shares. The outputs are the same bytes whatever it says
+  (`ignis_kernel_fp8_linear_test`), so the tokens are the same. It is read
+  at each call, so a graph keeps what its capture read; any other value
+  fails that product, naming the variable. An RTX 30 or RTX 40 card runs no
+  such form, so there it has nothing to switch.
 - `IGNIS_FP8_W8A8_PERSISTENT=0`, from 0.12.0 (the 0.11 releases do not read
   it), gives Qwen4-35B-A3B's five dense products on FP8 activations (the
   gated delta net's qkv, z and output projections, the attention's query and
