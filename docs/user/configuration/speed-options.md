@@ -68,7 +68,14 @@ prompt: the W8A8 experts 611 ms of expert products instead of 1,233 ms; the
 mixes about 230 ms less (a 2,048-token chunk's 80 mixes 11.1 ms instead of
 18.3 ms); the dense matrices with the shared expert about 423 ms of products
 instead of 1,100 ms (326 ms INT8 by INT8), the shared expert's part a
-2,048-token chunk's 40 in 1.4 ms instead of 4.0 ms.
+2,048-token chunk's 40 in 1.4 ms instead of 4.0 ms. From 0.12.0 the
+kernels that write the dense matrices' activations write their FP8 codes
+too, where that costs less than a pass of their own: the gated delta net's
+gated norm, the attention's output gate, and the mix before each gated delta
+net layer, whose codes its qkv and z both read. That is 100 launches fewer a
+2,048-token chunk, with the same bits; by the kernels alone on the RTX 5090
+it is within the noise at a 2,048-token chunk and 0.57 ms less at a
+4,096-token one, about 9 ms of a 65,536-token prompt.
 
 Served on the RTX 5090 with the MTP head, each file on its default set
 against 0.12.0's code before it, every prompt cold (the 16 GB plan is the
