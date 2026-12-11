@@ -30,10 +30,11 @@
 // its codes and scales in the call's scratch; GitHub #957: the GEMM on the tile the device's SM count
 // picks for the call's shape (ignis_image_gemm_w8a8_sized), the default tile's bytes on every tile;
 // round 2: the persistent form where the device picks it, the same bytes, unless the measurement switch
-// IGNIS_FP8_W8A8_PERSISTENT=0 (fp8_persistent_switch) holds the call to the grid's tiles. Round 3: a
-// six-bit matrix staged per call whose call the pick gives the persistent form has its codes decoded by
-// that GEMM's loading warps instead (ignis_image_gemm_w8a8_f6), the same bytes, unless the measurement
-// switch IGNIS_FP8_W8A8_F6_LOADER=0 (fp8_f6_loader_switch) stages them again.
+// IGNIS_FP8_W8A8_PERSISTENT=0 (fp8_persistent_switch) holds the call to the grid's tiles. Round 3: under
+// the measurement switch IGNIS_FP8_W8A8_F6_LOADER=1 (fp8_f6_loader_switch), a six-bit matrix staged per
+// call whose call the pick gives the persistent form has its codes decoded by that GEMM's loading warps
+// instead (ignis_image_gemm_w8a8_f6), the same bytes; measured 1.4 times slower than staging them
+// (the timed session of 2026-12-11), so off by default.
 // GitHub #942: on a matrix with an INT8 copy (a load
 // whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (scale amax / 127, codes
 // rounded to nearest even) and the dense prefill's integer GEMM on the copy
@@ -263,7 +264,7 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
       return failed(ignis_image_gemm_last_error());
     }
     if (per_call && fp8_f6_loader_switch()) {
-      // Round 3: the persistent form's loaders decode the codes where the pick gives that form.
+      // Round 3, under the switch: the persistent form's loaders decode the codes where the pick gives that form.
       const int32_t rc = ignis_image_gemm_w8a8_f6(w.data, outs, cols, codes, scales, tokens, y, y_f32 ? 1U : 0U, tile, 0,
                                                   stream);
       if (rc == 0) return 0;
@@ -316,7 +317,7 @@ bool fp8_persistent_switch() {
 }
 
 bool fp8_f6_loader_switch() {
-  return ignis::named_switch("IGNIS_FP8_W8A8_F6_LOADER", true, {{"0", false}, {"1", true}});
+  return ignis::named_switch("IGNIS_FP8_W8A8_F6_LOADER", false, {{"0", false}, {"1", true}});
 }
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,

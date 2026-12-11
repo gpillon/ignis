@@ -267,9 +267,10 @@ inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
 bool fp8_persistent_switch();
 
 // GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_F6_LOADER (process_environment.h), read as
-// fp8_persistent_switch is: unset or `1`, a six-bit matrix staged per call (Linear::stage) whose FP8-activation
-// call the device gives the persistent form has its codes decoded by that GEMM's loading warps
-// (ignis_image_gemm_w8a8_f6), no stage written; `0`, staged on every call (ignis_f6_to_fp8) as before. The
+// fp8_persistent_switch is: `1`, a six-bit matrix staged per call (Linear::stage) whose FP8-activation call
+// the device gives the persistent form has its codes decoded by that GEMM's loading warps
+// (ignis_image_gemm_w8a8_f6), no stage written; unset or `0`, staged on every call (ignis_f6_to_fp8) as
+// before, the faster (the timed session of 2026-12-11: the decode 1.4 times the staged chunk's time). The
 // same bytes either way. Throws std::invalid_argument, naming the variable, on any other value.
 bool fp8_f6_loader_switch();
 

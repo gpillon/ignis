@@ -28,11 +28,11 @@
 //               head's) does not take them. GitHub #957: one whose codes the load staged once
 //               (Linear::staged) writes the bytes of the same matrix staged per call, flagged or not,
 //               and writes nothing to a per-call stage. GitHub #957, round 3: one staged per call whose
-//               call the device gives the persistent form has its codes decoded by that GEMM's loaders
-//               (ignis_image_gemm_w8a8_f6), the staged route's bytes with its stage unwritten, at the five
-//               shapes, 1,000 to 4,096 rows and 2,064 outputs, both walks, 36 CTAs, BF16 and fp32, under
-//               IGNIS_FP8_W8A8_F6_LOADER=0 staged again; another tile's call stages; the loaders' FP16
-//               decode writes the staging's codes for every code at every place and shift.
+//               call the device gives the persistent form has, under IGNIS_FP8_W8A8_F6_LOADER=1, its codes
+//               decoded by that GEMM's loaders (ignis_image_gemm_w8a8_f6), the staged route's bytes with
+//               its stage unwritten, at the five shapes, 1,000 to 4,096 rows and 2,064 outputs, both
+//               walks, 36 CTAs, BF16 and fp32; unset or `0` staged; another tile's call stages; the
+//               loaders' FP16 decode writes the staging's codes for every code at every place and shift.
 //   tiles       GitHub #957 (spec #954): the five dense products (GDN qkv and attention q, GDN z, GDN
 //               out and attention o) at 9 to 8,192 rows: the route (on the tile the device picks) and
 //               the product on every tile named (ignis_image_gemm_w8a8_sized) write the bytes of the
@@ -44,7 +44,7 @@
 //               IGNIS_FP8_W8A8_PERSISTENT=0 (the grid's tiles) too; another value fails the call, naming it.
 //               IGNIS_DENSE_FP8_TIMING=1, alone: the timed session (dense_timing; `chunk`, its CHUNK rows
 //               alone; `power`, long arms for the clock and power each runs at, dense_power; round 3: the
-//               six-bit form's arms, the ceilings on the ring filled once, the trimmed stride grids);
+//               ceilings on the ring filled once and the pick's walk, the loaders' extra instructions);
 //               IGNIS_DENSE_FP8_PROFILE=1, alone: each of their kernels once at 2,048 and 4,096
 //               rows, for a profiler (round 2: the persistent form's ceilings among them). With IGNIS_SHARED_FP8_TIMING or _PROFILE beside it, the shared
 //               expert's runs after it in the same invocation.
@@ -1321,21 +1321,6 @@ struct WeightRing {
   const void *at(int i) const { return copies[static_cast<std::size_t>(i) % copies.size()]->p; }
 };
 
-// GitHub #957, round 3: a ring of `count` copies of a payload rewritten to the six-bit form.
-struct FormRing {
-  std::vector<std::unique_ptr<Device>> copies;
-  FormRing(const std::vector<uint8_t> &payload, int32_t rows, int32_t cols, int count) {
-    for (int i = 0; i < count; ++i) {
-      copies.push_back(std::make_unique<Device>(payload.size()));
-      upload(*copies.back(), payload);
-      uint64_t unheld = 0;
-      check(ignis_f6_rewrite(copies.back()->p, static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), &unheld) == 0,
-            "timing: the six-bit form");
-    }
-  }
-  const void *at(int i) const { return copies[static_cast<std::size_t>(i) % copies.size()]->p; }
-};
-
 // GitHub #957, round 3: the persistent tile the device picks for a call (IGNIS_IMAGE_TILE_PERSISTENT or
 // _BALANCED), or IGNIS_IMAGE_TILE_COUNT where it picks another; and the fewest CTAs that walk a stride
 // call's tiles in the plan's round count (0 for a balanced call or another tile).
@@ -1374,9 +1359,9 @@ Spread spread_of(std::vector<double> v) {
 
 // GitHub #957, round 2: the persistent form as this unit builds it (its own instantiations, beside the
 // leaf's) for the measurements the leaf has no call for: its ceilings (PROBE 1 loads nothing, 2 loads and
-// stores nothing; round 3: each after filling the ring once with the call's codes), its grid held to a
-// 36-SM card's CTAs (or to the fewest CTAs a round count needs), and (round 3) the six-bit form's decode
-// in FP16 (F6 2). Their shared memory set as the leaf's prepare sets its own; the CTAs an SM the runtime
+// stores nothing; round 3: each after filling the ring once with the call's codes; 3 the product with
+// ~60 more loader instructions a stage), its grid held to a 36-SM card's CTAs (or to the fewest CTAs a
+// round count needs), and (round 3) the six-bit form's decode in FP16 (F6 2). Their shared memory set as the leaf's prepare sets its own; the CTAs an SM the runtime
 // gives them.
 int32_t persistent_measured_prepare() {
   namespace plan = ignis::launch_plan;
@@ -1386,6 +1371,7 @@ int32_t persistent_measured_prepare() {
   for (const void *kernel : {reinterpret_cast<const void *>(ignis_image::gemm_w8a8_kernel_persistent<ignis_image::kYBf16, 0>),
                              reinterpret_cast<const void *>(ignis_image::gemm_w8a8_kernel_persistent<ignis_image::kYBf16, 1>),
                              reinterpret_cast<const void *>(ignis_image::gemm_w8a8_kernel_persistent<ignis_image::kYBf16, 2>),
+                             reinterpret_cast<const void *>(ignis_image::gemm_w8a8_kernel_persistent<ignis_image::kYBf16, 3>),
                              reinterpret_cast<const void *>(ignis_image::gemm_w8a8_kernel_persistent<ignis_image::kYBf16, 0, 1>),
                              reinterpret_cast<const void *>(ignis_image::gemm_w8a8_kernel_persistent<ignis_image::kYBf16, 0, 2>)}) {
     cuda_ok(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem), "persistent attribute");
@@ -1398,7 +1384,7 @@ int32_t persistent_measured_prepare() {
 }
 
 // The measured arms of the persistent form, BF16 out, `balanced` or in stride: PROBE 0 with `cta_cap` CTAs at
-// most (and `dependent`, a programmatic dependent launch), 1, 2; F6 1 or 2 a weight in the six-bit form.
+// most (and `dependent`, a programmatic dependent launch), 1, 2, 3; F6 1 or 2 a weight in the six-bit form.
 template <int PROBE, int F6 = 0>
 int32_t persistent_measured(const void *weight, uint32_t rows, uint32_t cols, const void *codes, const float *scales,
                             uint32_t tokens, void *y, int32_t ctas_per_sm, bool balanced, uint32_t cta_cap,
@@ -1566,12 +1552,12 @@ void f6_decodes_case() {
 }
 
 // GitHub #957, round 3: a six-bit matrix staged per call (Linear::stage) whose product the device gives the
-// persistent form has its codes decoded by that GEMM's loaders instead (ignis_image_gemm_w8a8_f6): the
-// route writes the bytes of its rounded codes staged and multiplied as the route before does
-// (ignis_f6_to_fp8, then the quantize and the default tile), BF16 and fp32, and leaves its stage unwritten
-// (its poison kept); under IGNIS_FP8_W8A8_F6_LOADER=0 it stages them again (the stage holds the rounded
+// persistent form has, under IGNIS_FP8_W8A8_F6_LOADER=1, its codes decoded by that GEMM's loaders instead
+// (ignis_image_gemm_w8a8_f6): the route writes the bytes of its rounded codes staged and multiplied as the
+// route before does (ignis_f6_to_fp8, then the quantize and the default tile), BF16 and fp32, and leaves its
+// stage unwritten (its poison kept); unset (the default) or `0` it stages them (the stage holds the rounded
 // payload), the same bytes; another value fails the call, naming it. Where the pick is another tile the
-// route stages, the same bytes, and ignis_image_gemm_w8a8_f6 on IGNIS_IMAGE_TILE_PICK returns
+// route stages under `1` too, the same bytes, and ignis_image_gemm_w8a8_f6 on IGNIS_IMAGE_TILE_PICK returns
 // IGNIS_IMAGE_GEMM_F6_NOT_TAKEN, launching nothing. `all_arms`: also each walk named, both decodes on 36
 // CTAs, and the FP16 decode on the pick's walk.
 void six_bit_loader_case(const DenseShape &shape, int32_t tokens, bool all_arms, int32_t ctas_per_sm,
@@ -1619,26 +1605,33 @@ void six_bit_loader_case(const DenseShape &shape, int32_t tokens, bool all_arms,
     };
     fn::Linear six{form.p, rows, cols, fn::WeightFormat::F6RowScale};
     six.stage = stage.p;
-    // The route: the stage keeps its poison where the loaders decode, holds the rounded codes where it staged.
+    const auto stages_the_codes = [&](const std::string &arm) {
+      const auto staged = bytes_of(stage, payload.size());
+      check(std::equal(staged.begin(), staged.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(rows) * cols),
+                       rounded_bytes.begin()),
+            out + ": " + arm + " stages the codes");
+    };
+    // The route as it runs by default stages the codes (the stage holds the rounded codes), and under the
+    // switch's 0.
     cuda_ok(cudaMemset(stage.p, 0xA5, payload.size()), "poison");
     same("the route", [&] { return fn::fn_linear(six, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true); });
-    const auto left = bytes_of(stage, payload.size());
-    if (taken) {
-      check(std::all_of(left.begin(), left.end(), [](uint8_t b) { return b == 0xA5; }),
-            out + ": the route's loaders decode the codes: its stage is not written");
-    } else {
-      check(std::equal(left.begin(), left.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(rows) * cols),
-                       rounded_bytes.begin()),
-            out + ": the route stages the codes where the pick is another tile");
-    }
-    // The switch's 0 stages them (the stage holds the rounded codes), the same bytes.
+    stages_the_codes("the route");
     set_environment("IGNIS_FP8_W8A8_F6_LOADER", "0");
     cuda_ok(cudaMemset(stage.p, 0xA5, payload.size()), "poison");
     same("the route under the switch's 0", [&] { return fn::fn_linear(six, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true); });
-    const auto staged = bytes_of(stage, payload.size());
-    check(std::equal(staged.begin(), staged.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(rows) * cols),
-                     rounded_bytes.begin()),
-          out + ": under the switch's 0 the route stages the codes");
+    stages_the_codes("the route under the switch's 0");
+    // The switch's 1: the stage keeps its poison where the loaders decode, holds the rounded codes where the
+    // pick is another tile.
+    set_environment("IGNIS_FP8_W8A8_F6_LOADER", "1");
+    cuda_ok(cudaMemset(stage.p, 0xA5, payload.size()), "poison");
+    same("the route under the switch's 1", [&] { return fn::fn_linear(six, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true); });
+    if (taken) {
+      const auto left = bytes_of(stage, payload.size());
+      check(std::all_of(left.begin(), left.end(), [](uint8_t b) { return b == 0xA5; }),
+            out + ": under the switch's 1 the route's loaders decode the codes: its stage is not written");
+    } else {
+      stages_the_codes("the route under the switch's 1 where the pick is another tile");
+    }
     if (all_arms && !y_f32) {
       set_environment("IGNIS_FP8_W8A8_F6_LOADER", "2");
       const int32_t refused = fn::fn_linear(six, dx.p, tokens, got.p, y_f32, scratch, nullptr, 0, true);
@@ -1680,7 +1673,8 @@ void six_bit_loader_case(const DenseShape &shape, int32_t tokens, bool all_arms,
       });
     }
   }
-  std::printf("  %s (the pick %s): the route (its stage %s), under the switch's 0, and %s the staged codes' bytes: %s\n",
+  std::printf("  %s (the pick %s): the route (staged), under the switch's 0 and 1 (its stage %s), and %s the staged "
+              "codes' bytes: %s\n",
               label.c_str(), taken ? "the persistent form" : "another tile", taken ? "unwritten" : "written",
               all_arms ? "both walks, both decodes, 36 CTAs:" : "", differing == 0 ? "yes" : "NO");
 }
@@ -1717,9 +1711,6 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
     const auto payload = fp8_payload(shape.rows, shape.cols, 0x957AU, codes, wscale);
     const int ring_count = std::max(2, static_cast<int>((2 * static_cast<std::size_t>(l2)) / payload.size()) + 1);
     const WeightRing ring(payload, ring_count);
-    // GitHub #957, round 3: the same weights in the six-bit form, and the stage a call writes them to.
-    const FormRing forms(payload, shape.rows, shape.cols, ring_count);
-    Device stage(payload.size());
     for (int32_t tokens : {512, 1024, 2048, 4096, 8192, 16384}) {
       const auto t = static_cast<uint32_t>(tokens);
       const auto x = activations(tokens, shape.cols, 0x957BU);
@@ -1731,11 +1722,10 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
       int call = 0;
       const auto rows = static_cast<uint32_t>(shape.rows), cols = static_cast<uint32_t>(shape.cols);
       // Arms: 0 before, 1 route, 2 quantizer, 3.. the tiles, then noload, ceiling (round 3: on the pick's walk,
-      // the ring filled once), cta36 (balanced and in stride); round 3: the six-bit form staged (ignis_f6_to_fp8,
-      // then the GEMM on the pick), decoded by the loaders (fp32, the leaf's; FP16), and the pick's stride grid
-      // trimmed to the fewest CTAs its round count needs (the pick itself where it is no stride call).
+      // the ring filled once), cta36 (balanced and in stride). (Round 3's first session also ran the six-bit
+      // form staged and decoded by the loaders, and the pick's stride grid trimmed: commit 3d66fb12.)
       constexpr int kTileArms = 3 + IGNIS_IMAGE_TILE_COUNT;
-      constexpr int kArms = kTileArms + 8;
+      constexpr int kArms = kTileArms + 4;
       const uint32_t pick = persistent_pick(t, static_cast<uint32_t>(shape.rows), static_cast<uint32_t>(shape.cols),
                                             persistent_ctas);
       const bool pick_balanced = pick == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED;
@@ -1770,38 +1760,12 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
         ms[kTileArms + 3].push_back(graph_ms(stream, t0, t1, [&] {
           return persistent_measured<0>(ring.at(call++), rows, cols, xc.p, scales, t, dy.p, persistent_ctas, false, 36, stream);
         }));
-        ms[kTileArms + 4].push_back(graph_ms(stream, t0, t1, [&] {
-          const void *form = forms.at(call++);
-          int32_t rc = ignis_f6_to_fp8(form, rows, cols, stage.p, stream);
-          return rc | ignis_image_gemm_w8a8_sized(stage.p, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-        }));
-        ms[kTileArms + 5].push_back(graph_ms(stream, t0, t1, [&] {
-          const void *form = forms.at(call++);
-          const int32_t rc = ignis_image_gemm_w8a8_f6(form, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-          if (rc != IGNIS_IMAGE_GEMM_F6_NOT_TAKEN) return rc;
-          return ignis_f6_to_fp8(form, rows, cols, stage.p, stream) |
-                 ignis_image_gemm_w8a8_sized(stage.p, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-        }));
-        ms[kTileArms + 6].push_back(graph_ms(stream, t0, t1, [&] {
-          const void *form = forms.at(call++);
-          if (pick != IGNIS_IMAGE_TILE_COUNT) {
-            return persistent_measured<0, 2>(form, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, pick_balanced, 0, stream);
-          }
-          return ignis_f6_to_fp8(form, rows, cols, stage.p, stream) |
-                 ignis_image_gemm_w8a8_sized(stage.p, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-        }));
-        ms[kTileArms + 7].push_back(graph_ms(stream, t0, t1, [&] {
-          if (trim != 0) {
-            return persistent_measured<0>(ring.at(call++), rows, cols, xc.p, scales, t, dy.p, persistent_ctas, false, trim, stream);
-          }
-          return ignis_image_gemm_w8a8_sized(ring.at(call++), rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-        }));
       }
       std::printf("  DENSE %-16s %6d  picked %-11s walk %s trim %u", shape.name, tokens,
                   tile_name(ignis_image_gemm_pick_tile_long(sms, t, rows)),
                   pick == IGNIS_IMAGE_TILE_COUNT ? "none" : pick_balanced ? "balanced" : "stride", trim);
       const char *arm_names[3] = {"before", "route", "quantize"};
-      const char *probe_names[8] = {"noload", "ceiling", "cta36", "cta36s", "f6stage", "f6load", "f6load16", "trim"};
+      const char *probe_names[4] = {"noload", "ceiling", "cta36", "cta36s"};
       for (int a = 0; a < kArms; ++a) {
         const Spread sp = spread_of(ms[a]);
         std::printf("  [%s] %.4f [%.4f..%.4f]",
@@ -1821,64 +1785,41 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
       std::vector<double> wscale;
       payloads[s] = fp8_payload(kDenseShapes[s].rows, kDenseShapes[s].cols, 0x957CU + static_cast<uint32_t>(s), codes, wscale);
     }
-    // GitHub #957, round 3: the same weights in the six-bit form, each layer's its own, and one stage for
-    // the calls that stage them (as a load's per-call stage).
-    std::vector<std::unique_ptr<Device>> forms;
     for (int layer = 0; layer < 40; ++layer) {
       const bool attention = (layer + 1) % 4 == 0;
       for (int s : attention ? std::vector<int>{0, 2} : std::vector<int>{0, 1, 2}) {
         weights.push_back(std::make_unique<Device>(payloads[s].size()));
         upload(*weights.back(), payloads[s]);
         calls.emplace_back(&kDenseShapes[s], weights.back()->p);
-        forms.push_back(std::make_unique<Device>(payloads[s].size()));
-        upload(*forms.back(), payloads[s]);
-        uint64_t unheld = 0;
-        check(ignis_f6_rewrite(forms.back()->p, static_cast<uint32_t>(kDenseShapes[s].rows),
-                               static_cast<uint32_t>(kDenseShapes[s].cols), &unheld) == 0,
-              "timing: the chunk's six-bit forms");
       }
     }
-    Device chunk_stage(payloads[0].size());
     for (int32_t tokens : {2048, 4096}) {
       Device dx(static_cast<std::size_t>(tokens) * 4096 * 2), xc(static_cast<std::size_t>(tokens) * 4096),
           xs(static_cast<std::size_t>(tokens) * 4), dy(static_cast<std::size_t>(tokens) * 8192 * 2);
       const auto x = activations(tokens, 4096, 0x957DU);
       upload(dx, x);
       cuda_ok(cudaDeviceSynchronize(), "sync");
-      std::vector<double> before, grid, route, stride, now, trimmed, f6stage, f6load, f6load16;
+      std::vector<double> before, grid, route, stride, now, extra;
       // 0 before, 1 the grid's tiles (round 1's route), 2 the persistent form balanced, 3 in stride, 4 the route;
-      // round 3: 5 the route with its stride calls' grids trimmed to the fewest CTAs their round count needs;
-      // six-bit weights: 6 the route staging them (IGNIS_FP8_W8A8_F6_LOADER=0), 7 the route (the loaders
-      // decode, fp32), 8 the loaders' FP16 decode.
+      // round 3: 5 the route with its loaders' ~60 extra instructions a stage (PROBE 3, on the pick's walk).
+      // (Round 3's first session also ran the trimmed stride grids and six-bit weights: commit 3d66fb12.)
       const auto chunk_ms = [&](int arm) {
         cudaGraph_t graph = nullptr;
-        if (arm == 6) set_environment("IGNIS_FP8_W8A8_F6_LOADER", "0");
         cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
         int32_t rc = 0;
         for (std::size_t i = 0; i < calls.size(); ++i) {
           const auto &c = calls[i];
           const auto t = static_cast<uint32_t>(tokens), rows = static_cast<uint32_t>(c.first->rows),
                      cols = static_cast<uint32_t>(c.first->cols);
-          if (arm == 6 || arm == 7) {
-            fn::Linear w{forms[i]->p, c.first->rows, c.first->cols, fn::WeightFormat::F6RowScale};
-            w.stage = chunk_stage.p;
-            rc |= fn::fn_linear(w, dx.p, tokens, dy.p, false, scratch, stream, 0, true);
-          } else if (arm == 8 || arm == 5) {
+          if (arm == 5) {
             rc |= ignis_image_quantize_tokens(dx.p, t, cols, xc.p, static_cast<float *>(xs.p), stream);
             const auto scales = static_cast<const float *>(xs.p);
             const uint32_t pick = persistent_pick(t, rows, cols, persistent_ctas);
-            const uint32_t trim = arm == 5 ? trimmed_ctas(t, rows, cols, persistent_ctas) : 0;
-            if (arm == 5 && trim != 0) {
-              rc |= persistent_measured<0>(c.second, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, false, trim, stream);
-            } else if (arm == 5) {
-              rc |= ignis_image_gemm_w8a8_sized(c.second, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-            } else if (pick != IGNIS_IMAGE_TILE_COUNT) {
-              rc |= persistent_measured<0, 2>(forms[i]->p, rows, cols, xc.p, scales, t, dy.p, persistent_ctas,
-                                              pick == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED, 0, stream);
+            if (pick != IGNIS_IMAGE_TILE_COUNT) {
+              rc |= persistent_measured<3>(c.second, rows, cols, xc.p, scales, t, dy.p, persistent_ctas,
+                                           pick == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED, 0, stream);
             } else {
-              rc |= ignis_f6_to_fp8(forms[i]->p, rows, cols, chunk_stage.p, stream);
-              rc |= ignis_image_gemm_w8a8_sized(chunk_stage.p, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0,
-                                                stream);
+              rc |= ignis_image_gemm_w8a8_sized(c.second, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
             }
           } else if (arm == 4) {
             const fn::Linear w{c.second, c.first->rows, c.first->cols, fn::WeightFormat::Fp8RowScale};
@@ -1897,7 +1838,6 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
           }
         }
         cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
-        if (arm == 6) set_environment("IGNIS_FP8_W8A8_F6_LOADER", nullptr);
         check(rc == 0, "timing: the chunk captures");
         cudaGraphExec_t exec = nullptr;
         cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
@@ -1920,10 +1860,7 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
         route.push_back(chunk_ms(2));
         stride.push_back(chunk_ms(3));
         now.push_back(chunk_ms(4));
-        trimmed.push_back(chunk_ms(5));
-        f6stage.push_back(chunk_ms(6));
-        f6load.push_back(chunk_ms(7));
-        f6load16.push_back(chunk_ms(8));
+        extra.push_back(chunk_ms(5));
       }
       const Spread b = spread_of(before), gr = spread_of(grid), n = spread_of(route), st = spread_of(stride),
                    rt = spread_of(now);
@@ -1931,11 +1868,9 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
                   "[%.3f..%.3f]  balanced %.3f [%.3f..%.3f]  stride %.3f [%.3f..%.3f]  now %.3f [%.3f..%.3f] ms\n",
                   tokens, calls.size(), b.median, b.low, b.high, gr.median, gr.low, gr.high, n.median, n.low, n.high,
                   st.median, st.low, st.high, rt.median, rt.low, rt.high);
-      const Spread tr = spread_of(trimmed), fs = spread_of(f6stage), fl = spread_of(f6load), fh = spread_of(f6load16);
-      std::printf("  CHUNK %5d rows, round 3: trimmed %.3f [%.3f..%.3f]  six-bit staged %.3f [%.3f..%.3f]  six-bit "
-                  "loaders %.3f [%.3f..%.3f]  six-bit loaders FP16 %.3f [%.3f..%.3f] ms\n",
-                  tokens, tr.median, tr.low, tr.high, fs.median, fs.low, fs.high, fl.median, fl.low, fl.high, fh.median,
-                  fh.low, fh.high);
+      const Spread ex = spread_of(extra);
+      std::printf("  CHUNK %5d rows, round 3: the route with its loaders' extra instructions %.3f [%.3f..%.3f] ms\n", tokens,
+                  ex.median, ex.low, ex.high);
     }
   }
   // STAGE: the six-bit staging, one launch of each shape.
@@ -2000,12 +1935,11 @@ std::string local_time_ms() {
 // sweep measured, not run again): a chunk's five products (each layer's own weights, quantize + the GEMM)
 // at 2,048 and 4,096 rows:
 //   route     the GEMM on the device's pick (the persistent form's loaders as this build has them);
+//   extra     that with its loaders' ~60 extra instructions a stage (PROBE 3, the pick's walk);
 //   noload    the pick's walk filling the ring once with the call's codes and then loading nothing (PROBE 1);
 //   ceiling   that, storing nothing either (PROBE 2): the multiplying warps' own rate on real operands, at
-//             the clock the card holds them at, the limit's clock;
-//   f6stage   six-bit weights staged on every call (ignis_f6_to_fp8), then the GEMM on the pick;
-//   f6load    six-bit weights decoded by the loaders (ignis_image_gemm_w8a8_f6: fp32, the leaf's);
-//   f6load16  that with the FP16 decode.
+//             the clock the card holds them at, the limit's clock.
+// (Round 3's first session also ran six-bit weights staged and decoded by the loaders: commit 3d66fb12.)
 void dense_power(ninfer::DeviceArena &scratch) {
   (void)scratch;
   const int32_t persistent_ctas = persistent_measured_prepare();
@@ -2018,8 +1952,8 @@ void dense_power(ninfer::DeviceArena &scratch) {
   Device dx(static_cast<std::size_t>(kMaxTokens) * 4096 * 2), xc(static_cast<std::size_t>(kMaxTokens) * 4096),
       xs(static_cast<std::size_t>(kMaxTokens) * 4), dy(static_cast<std::size_t>(kMaxTokens) * 8192 * 2);
   upload(dx, activations(kMaxTokens, 4096, 0x957DU));
-  // A chunk's weights, each layer's its own, as dense_timing's CHUNK, and the same in the six-bit form.
-  std::vector<std::unique_ptr<Device>> weights, forms;
+  // A chunk's weights, each layer's its own, as dense_timing's CHUNK.
+  std::vector<std::unique_ptr<Device>> weights;
   std::vector<std::pair<const DenseShape *, const void *>> calls;
   std::vector<uint8_t> payloads[3];
   for (int sh = 0; sh < 3; ++sh) {
@@ -2033,15 +1967,8 @@ void dense_power(ninfer::DeviceArena &scratch) {
       weights.push_back(std::make_unique<Device>(payloads[sh].size()));
       upload(*weights.back(), payloads[sh]);
       calls.emplace_back(&kDenseShapes[sh], weights.back()->p);
-      forms.push_back(std::make_unique<Device>(payloads[sh].size()));
-      upload(*forms.back(), payloads[sh]);
-      uint64_t unheld = 0;
-      check(ignis_f6_rewrite(forms.back()->p, static_cast<uint32_t>(kDenseShapes[sh].rows),
-                             static_cast<uint32_t>(kDenseShapes[sh].cols), &unheld) == 0,
-            "power: the six-bit forms");
     }
   }
-  Device stage(payloads[0].size());
   const auto graph_of = [&](const std::function<int32_t()> &capture) {
     cudaGraph_t graph = nullptr;
     cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
@@ -2053,8 +1980,8 @@ void dense_power(ninfer::DeviceArena &scratch) {
     cudaGraphDestroy(graph);
     return exec;
   };
-  enum Arm { kRoute, kNoload, kCeiling, kF6Stage, kF6Load, kF6Load16, kArms };
-  const char *names[kArms] = {"route", "noload", "ceiling", "f6stage", "f6load", "f6load16"};
+  enum Arm { kRoute, kExtra, kNoload, kCeiling, kArms };
+  const char *names[kArms] = {"route", "extra", "noload", "ceiling"};
   const auto chunk_graph = [&](int32_t tokens, int arm) {
     return graph_of([&] {
       int32_t rc = 0;
@@ -2070,21 +1997,14 @@ void dense_power(ninfer::DeviceArena &scratch) {
           case kRoute:
             rc |= ignis_image_gemm_w8a8_sized(c.second, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
             break;
+          case kExtra:
+            rc |= persistent_measured<3>(c.second, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, stream);
+            break;
           case kNoload:
             rc |= persistent_measured<1>(c.second, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, stream);
             break;
-          case kCeiling:
-            rc |= persistent_measured<2>(c.second, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, stream);
-            break;
-          case kF6Stage:
-            rc |= ignis_f6_to_fp8(forms[i]->p, rows, cols, stage.p, stream);
-            rc |= ignis_image_gemm_w8a8_sized(stage.p, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-            break;
-          case kF6Load:
-            rc |= ignis_image_gemm_w8a8_f6(forms[i]->p, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, stream);
-            break;
           default:
-            rc |= persistent_measured<0, 2>(forms[i]->p, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, stream);
+            rc |= persistent_measured<2>(c.second, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, stream);
             break;
         }
       }
@@ -2133,8 +2053,7 @@ void dense_power(ninfer::DeviceArena &scratch) {
 }
 
 // IGNIS_DENSE_FP8_PROFILE=1: at 2,048 and 4,096 rows, each shape's quantizer, its default-tile GEMM
-// and its GEMM on every tile once, ordinary launches, for a profiler (round 3: and the six-bit form's
-// persistent products, its weight rewritten in place after the 8-bit ones).
+// and its GEMM on every tile once, ordinary launches, for a profiler.
 void dense_profile() {
   const int32_t persistent_ctas = persistent_measured_prepare();
   for (int32_t tokens : {2048, 4096}) {
@@ -2155,18 +2074,12 @@ void dense_profile() {
       for (uint32_t tile = 0; tile < IGNIS_IMAGE_TILE_COUNT; ++tile) {
         rc |= ignis_image_gemm_w8a8_sized(dw.p, rows, cols, xc.p, scales, t, dy.p, 0, tile, 0, nullptr);
       }
-      // GitHub #957, round 2: the persistent form's ceilings (round 3: on the pick's walk, the ring filled once),
-      // and round 3's six-bit form decoded by the loaders, fp32 (the leaf's) and FP16.
+      // GitHub #957, round 2: the persistent form's ceilings (round 3: on the pick's walk, the ring filled once;
+      // its first session also captured the six-bit form's products: commit 3d66fb12).
       const uint32_t pick = persistent_pick(t, rows, cols, persistent_ctas);
       const bool balanced = pick == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED;
       rc |= persistent_measured<1>(dw.p, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, nullptr);
       rc |= persistent_measured<2>(dw.p, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, nullptr);
-      uint64_t unheld = 0;
-      rc |= ignis_f6_rewrite(dw.p, rows, cols, &unheld);
-      if (pick != IGNIS_IMAGE_TILE_COUNT) {
-        rc |= ignis_image_gemm_w8a8_f6(dw.p, rows, cols, xc.p, scales, t, dy.p, 0, IGNIS_IMAGE_TILE_PICK, 0, nullptr);
-        rc |= persistent_measured<0, 2>(dw.p, rows, cols, xc.p, scales, t, dy.p, persistent_ctas, balanced, 0, nullptr);
-      }
       check(rc == 0, "profile: every kernel runs");
       cuda_ok(cudaDeviceSynchronize(), "sync");
     }
