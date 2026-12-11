@@ -1718,9 +1718,9 @@ struct ProducerBuffers {
 };
 
 // One 1,024-row wave (or the call's last rows from `first`) of the up product on `w_codes`, with x's codes
-// into `codes` (null: none).
+// into `codes` (null: none), over `groups` CTAs a row tile (0: the device's plan).
 int32_t up_wave(ProducerBuffers &b, const void *w_codes, const HcUp &hc, int32_t first, int32_t rows,
-                const fn::Fp8Activations *codes, cudaStream_t stream) {
+                const fn::Fp8Activations *codes, cudaStream_t stream, int32_t groups = 0) {
   namespace h8 = fn::hc_prompt8;
   h8::Up u;
   u.act = static_cast<const __nv_bfloat16 *>(b.act.p);
@@ -1733,6 +1733,7 @@ int32_t up_wave(ProducerBuffers &b, const void *w_codes, const HcUp &hc, int32_t
   u.inject_part = static_cast<const float *>(b.part.p);
   u.x = static_cast<__nv_bfloat16 *>(b.x.p) + static_cast<std::size_t>(first) * kQwen4Hidden;
   u.inj = static_cast<float *>(b.inj.p) + static_cast<std::size_t>(first) * 4;
+  u.groups = groups;
   if (codes != nullptr) {
     u.x_codes = codes->codes + static_cast<std::size_t>(first) * kQwen4Hidden;
     u.x_scales = codes->scales + first;
@@ -1767,6 +1768,7 @@ int graph_kernels(cudaGraph_t graph) {
 // repeats, each arm a CUDA graph):
 //   UP     one 1,024-row wave of the 8-bit up product (each call's weights the next of a ring twice the
 //          L2): without x's codes, with them, and the pass they replace (ignis_image_quantize_tokens of x);
+//          and both on 4 CTAs a row tile, a 36-SM card's plan at that wave (each CTA's run 16 tiles);
 //   NORM   the GDN's gated norm at a chunk's rows: the norm before (one warp a head, BF16 out), the codes
 //          form (a row a CTA, codes out), the pass on its output;
 //   GATE   the attention's output gate at a chunk's rows: the gate before (in place), the codes form,
@@ -1801,17 +1803,23 @@ void producer_timing() {
   {
     ProducerBuffers b(kWave);
     fn::Fp8Activations xa{static_cast<uint8_t *>(b.x_codes.p), static_cast<float *>(b.x_scales.p), kQwen4Hidden};
+    // The codes kernels' CTAs an SM, as codes_fit reads them: two (340 of 340 fit, 341 do not) or fewer.
+    std::printf("  the up kernels with x's codes: a row tile of 340 CTAs %s, of 341 %s (%u SMs)\n",
+                fn::hc_prompt8::codes_fit(kWave, kQwen4Hidden, 340) ? "fits" : "does not fit",
+                fn::hc_prompt8::codes_fit(kWave, kQwen4Hidden, 341) ? "fits" : "does not fit", device_sms());
     int call = 0;
-    std::vector<double> ms[3];
+    std::vector<double> ms[5];
     for (int r = 0; r < kReps; ++r) {
       ms[0].push_back(graph_ms(stream, t0, t1, [&] { return up_wave(b, up_ring.at(call++), hc, 0, kWave, nullptr, stream); }));
       ms[1].push_back(graph_ms(stream, t0, t1, [&] { return up_wave(b, up_ring.at(call++), hc, 0, kWave, &xa, stream); }));
       ms[2].push_back(graph_ms(stream, t0, t1, [&] {
         return ignis_image_quantize_tokens(b.x.p, kWave, kQwen4Hidden, xa.codes, xa.scales, stream);
       }));
+      ms[3].push_back(graph_ms(stream, t0, t1, [&] { return up_wave(b, up_ring.at(call++), hc, 0, kWave, nullptr, stream, 4); }));
+      ms[4].push_back(graph_ms(stream, t0, t1, [&] { return up_wave(b, up_ring.at(call++), hc, 0, kWave, &xa, stream, 4); }));
     }
-    const char *names[3] = {"up", "up+codes", "pass x"};
-    report("UP", kWave, ms, names, 3);
+    const char *names[5] = {"up", "up+codes", "pass x", "up 4 CTAs", "up+codes 4 CTAs"};
+    report("UP", kWave, ms, names, 5);
   }
   for (int32_t rows : {2048, 4096}) {
     ProducerBuffers b(rows);

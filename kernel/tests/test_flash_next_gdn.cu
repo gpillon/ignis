@@ -1077,8 +1077,14 @@ int main() {
         batch.slots = d_slots.as<int32_t>();
         batch.fp8_activations = true;
         std::size_t peak[3] = {};
+        int kernels[3] = {};
         for (int arm = 0; arm < 3; ++arm) {
           batch.producer_codes = arm != 0;
+          // The arm's launches, captured (not run): its passes counted.
+          kernels[arm] = captured_kernels(stream, [&] {
+            return fn::gdn::run(g, arms[arm].state(), wv, batch, d_x.p, ys[arm].p, fp8_arena, stream, 0,
+                                arm == 1 ? &x_codes : nullptr);
+          });
           MOE_CUDA(cudaMemset(fp8_arena.base(), 0xFF, fp8_arena.capacity()));
           MOE_CUDA(cudaMemset(ys[arm].p, 0xFF, ys[arm].bytes));
           MOE_CUDA(cudaDeviceSynchronize());
@@ -1101,6 +1107,10 @@ int main() {
                 at + what + ": the conv taps and the recurrent state are the route before's, bit for bit");
           check(peak[arm] <= peak[0], at + what + ": the scratch peak " + std::to_string(peak[arm]) + " no higher than " +
                                           std::to_string(peak[0]));
+          // The passes gone (the comparison's power): x's two (qkv's, z's) and the out projection's, or that one.
+          check(kernels[0] > 0 && kernels[0] - kernels[arm] == (arm == 1 ? 3 : 1),
+                at + what + ": " + std::to_string(arm == 1 ? 3 : 1) + " launches fewer (got " + std::to_string(kernels[0]) +
+                    " and " + std::to_string(kernels[arm]) + ")");
         }
       }
     }

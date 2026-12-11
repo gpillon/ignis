@@ -1113,8 +1113,14 @@ int main() {
           const auto before = planes_of(store);
           std::vector<uint16_t> y[3];
           std::vector<std::vector<uint8_t>> after[3];
+          int kernels[3] = {};
           for (int arm = 0; arm < 3; ++arm) {
             batch.producer_codes = arm != 0;
+            // The arm's launches, captured (not run): its passes counted.
+            kernels[arm] = kernels_of([&] {
+              return qsa::run(g, kv, ix_rope, wv, batch, d_x.p, selection, d_y_bf16.p, fp8_arena, stream,
+                              arm == 1 ? &x_codes : nullptr);
+            });
             put_back(store, before);
             MOE_CUDA(cudaMemset(fp8_arena.base(), 0xFF, fp8_arena.capacity()));
             MOE_CUDA(cudaMemset(d_y_bf16.p, 0xFF, d_y_bf16.bytes));
@@ -1133,6 +1139,16 @@ int main() {
             const std::string how = arm == 1 ? ", with its producers' codes" : ", with the gate's codes alone";
             check(y[arm] == y[0], name + how + ": the output is the route before's, bit for bit");
             check(after[arm] == after[0] && after[0] != before, name + how + ": the store is the route before's, bit for bit");
+            // The passes gone (the comparison's power): the query's and the o projection's, or that one; a
+            // call whose split combine takes the gate (qsa.cu's `gated`: a listed call not read as decode
+            // rows) keeps the o projection's pass.
+            const bool as_decode = f == 1 && sparse::prompt_reads_as_decode(g, kv.residual_k != nullptr, batch);
+            const bool gate_writes = selection.dense || as_decode || !fn::fused(fn::Fusion::Qsa) ||
+                                     sparse::splits_for(g, tokens) <= 1;
+            const int fewer = (arm == 1 ? 1 : 0) + (gate_writes ? 1 : 0);
+            check(kernels[0] > 0 && kernels[0] - kernels[arm] == fewer,
+                  name + how + ": " + std::to_string(fewer) + " launches fewer (got " + std::to_string(kernels[0]) +
+                      " and " + std::to_string(kernels[arm]) + ")");
           }
         }
       };
