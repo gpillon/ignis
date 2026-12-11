@@ -799,22 +799,62 @@ void sparse_prompt_case() {
   }
 }
 
-// GitHub #949: the rows the Union form groups, from the card's L2 and capability. Worked by hand from the plan's
-// rule (launch_plan.h sparse_union_rows), a key of a row's list costing the larger of its MMA, U(n) x 8,192 / (500 x
-// share) clocks of an SM (one row: 16,384 / (500 x 0.47) = 69.7; 2 rows 1.41 x 38.1 = 53.7; 4 rows 1.94 x 38.1 = 73.9;
-// 8 rows 2.68 x 28.2 = 75.7), and its gathers, U(n) x 1,024 / (n x rate):
+// GitHub #949: the Rows form's ring and grid. The ring: (shared memory an SM - 1,024 - 3,072) / 16,384 chunks, at
+// most 8: 98,304 / 16,384 = 6 on both cards (100 KiB an SM); a row's warp holds 6 - 3 = 3 of them. The grid: units = 2 x (ceil(rows / group) + 1), one CTA
+// an SM; the units left past whole waves of the SMs (units mod SMs) in the largest power of two of parts, at most 16,
+// whose CTAs one wave holds:
+//   RTX 5090, 2,048 rows of 8: 514 units, 3 x 170 = 510 whole, 4 left x 16 parts (64 <= 170): 510 + 64 = 574 CTAs;
+//   RTX 5090, 16,384 rows of 8: 4,098 units, 24 x 170 = 4,080 whole, 18 left x 8 (144; 288 > 170): 4,224;
+//   36-SM card, 2,048 rows of 8: 514 units, 14 x 36 = 504 whole, 10 left x 2 (20; 40 > 36): 524;
+//   36-SM card, 16,384 rows of 8: 4,098 units, 113 x 36 = 4,068 whole, 30 left whole (60 > 36): 4,098;
+//   RTX 5090, 300 rows of 4: 2 x 76 = 152 units, none whole, 152 left whole (304 > 170): 152.
+void sparse_rows_case() {
+  const struct {
+    int card;
+    int32_t rows, group;
+    uint32_t x;
+    int32_t whole, parts;
+    const char *what;
+  } cases[] = {
+      {0, 2048, 8, 574, 510, 16, "Rows of 8, 2,048 rows: 510 whole, 4 units in 16 parts"},
+      {0, 16384, 8, 4224, 4080, 8, "Rows of 8, 16,384 rows: 4,080 whole, 18 units in 8 parts"},
+      {1, 2048, 8, 524, 504, 2, "Rows of 8, 2,048 rows: 504 whole, 10 units in 2 parts"},
+      {1, 16384, 8, 4098, 4068, 1, "Rows of 8, 16,384 rows: 4,068 whole, 30 units whole"},
+      {0, 300, 4, 152, 0, 1, "Rows of 4, 300 rows: 152 units whole"},
+  };
+  for (const auto &c : cases) {
+    const Card &card = kCards[c.card];
+    const lp::SparsePromptPlan p = lp::sparse_prompt_plan(card.record, lp::SparsePromptForm::Rows, 2, c.rows, c.group);
+    expect(p.ring == 6 && p.hold == 3 && p.grid.x == c.x && p.grid.y == 1 && p.grid.z == 1 && p.whole == c.whole &&
+               p.tail_parts == c.parts && p.group_rows == c.group,
+           at(card, std::string("sparse attend, ") + c.what + ": got a ring of " + std::to_string(p.ring) + ", " +
+                        std::to_string(p.grid.x) + " CTAs, " + std::to_string(p.whole) + " whole, parts of " +
+                        std::to_string(p.tail_parts)));
+  }
+  constexpr lp::DeviceRecord kSmallShared{48, 32ll << 20, 64 * 1024, 12, 0};
+  expect(lp::sparse_rows_ring(kSmallShared) == 3, "64 KiB an SM: (65,536 - 4,096) / 16,384 = 3 chunks");
+  expect(lp::sparse_rows_smem(6) == 101376, "a ring of 6 chunks: 6 x 16,384 + 3,072 bytes");
+}
+
+// GitHub #949: the rows a load's listed prompt calls group, from the card's L2, shared memory and capability. Worked by
+// hand from the plan's rule (launch_plan.h sparse_union_rows), a key of a row's list costing the larger of its MMA in
+// clocks of an SM (one row 2 x 8,192 / (500 x 0.47) = 69.7; the pairs 1.41 x 8,192 / (500 x 0.43) = 53.7; the Rows
+// form of 4 and 8 rows 1.05 x 8,192 / (500 x 0.27) = 63.7) and its gathers, U(n) x 1,024 / (n x rate):
 //   the RTX 5090: the DRAM serves 1.5% of the gathers on its 96 MiB, 4.4 / 0.015 = 293 bytes a clock, so the
-//     L2's 14.9 bind: gathers 68.7 / 48.5 / 33.3 / 23.0 (1, 2, 4, 8 rows): costs 69.7, 53.7, 73.9, 75.7: 2;
+//     L2's 14.9 bind: gathers 68.7 / 48.5 / 33.3 / 23.0 (1, 2, 4, 8 rows): costs 69.7, 53.7, 63.7, 63.7: 2;
 //   the 36-SM card: 32 MiB, 4.5% to the DRAM, 97.8 a clock, the L2's 14.9 bind: the same costs: 2;
 //   a card of 2 MiB of L2: 72% to the DRAM, 4.4 / 0.72 = 6.11 a clock: gathers 167.6 / 118.1 / 81.3 / 56.1,
-//     costs 167.6, 118.1, 81.3, 75.7: 8, the larger group's fewer bytes paying where the DRAM binds;
+//     costs 167.6, 118.1, 81.3, 63.7: 8;
+//   a card of 64 KiB of shared memory an SM: a ring of 3 chunks, fewer than the Rows form's 4: costs 69.7, 53.7: 2;
 //   an RTX 30 or RTX 40 card (8.x): 1.
 void sparse_union_rows_case() {
   constexpr lp::DeviceRecord kSmallL2{24, 2ll << 20, 100 * 1024, 12, 0};
+  constexpr lp::DeviceRecord kSmallShared{48, 32ll << 20, 64 * 1024, 12, 0};
   constexpr lp::DeviceRecord kAmpere{82, 6ll << 20, 100 * 1024, 8, 6};
-  expect(lp::sparse_union_rows(kRtx5090) == 2, at(kCards[0], "the Union form groups 2 rows"));
-  expect(lp::sparse_union_rows(kCard36) == 2, at(kCards[1], "the Union form groups 2 rows"));
-  expect(lp::sparse_union_rows(kSmallL2) == 8, "a card of 2 MiB of L2: the Union form groups 8 rows");
+  expect(lp::sparse_union_rows(kRtx5090) == 2, at(kCards[0], "the pairs, 2 rows"));
+  expect(lp::sparse_union_rows(kCard36) == 2, at(kCards[1], "the pairs, 2 rows"));
+  expect(lp::sparse_union_rows(kSmallL2) == 8, "a card of 2 MiB of L2: the Rows form groups 8 rows");
+  expect(lp::sparse_union_rows(kSmallShared) == 2, "64 KiB of shared memory an SM: the pairs, no Rows form");
   expect(lp::sparse_union_rows(kAmpere) == 1, "compute capability 8.6: one row at a time (the full-rate rule)");
 }
 
@@ -981,6 +1021,7 @@ int main() {
   fp8_gemm_persistent_case();
   experts_w8a8_case();
   sparse_prompt_case();
+  sparse_rows_case();
   sparse_union_rows_case();
   hc8_case();
   hc8_down_plan_case();
