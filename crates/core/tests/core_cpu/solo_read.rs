@@ -66,7 +66,10 @@ impl Speed {
     fn span(&self, start: u32, tokens: u32) -> Duration {
         let middle = f64::from(start) + f64::from(tokens) / 2.0;
         let first = if start == 0 { self.first_per_token_us } else { 0.0 };
-        let us = self.fixed_us + f64::from(tokens) * (self.per_token_us + self.per_token_per_context_us * middle + first);
+        // A call of a few tokens touches few experts: about 0.2 s of copies at
+        // most, a short prompt's first token as served on the NVFP4 file.
+        let fixed_us = if tokens < 256 { self.fixed_us.min(200_000.0) } else { self.fixed_us };
+        let us = fixed_us + f64::from(tokens) * (self.per_token_us + self.per_token_per_context_us * middle + first);
         Duration::from_secs_f64(us / 1e6)
     }
 }
@@ -173,17 +176,20 @@ fn the_width_follows_the_measured_speed_the_context_and_the_bound() {
 /// GitHub #954's review of #946: a compute-bound plan, its time a token near
 /// all of a span's (20 ms fixed, 280 us a token): its chunk takes 593 ms,
 /// within the 1 s bound, and 4,096 tokens 1,167 ms, past it. No span is
-/// planned past the bound, so the read stays at the chunk; at 2 s it takes
-/// 4,096, at the chunk's time a token (1,186 ms), and every span within.
+/// planned past the bound, so the read stays at the chunk, half a chunk timed
+/// once; at 2 s it takes 4,096, at the chunk's time a token (1,186 ms), a
+/// chunk timed once after it, and every span within.
 #[test]
 fn a_compute_bound_read_takes_no_span_past_the_bound() {
     const COMPUTE_BOUND: Speed = Speed { fixed_us: 20_000.0, per_token_us: 280.0, per_token_per_context_us: 0.0, first_per_token_us: 0.0 };
     assert!(COMPUTE_BOUND.span(0, CHUNK) < WAIT && COMPUTE_BOUND.span(CHUNK, 4096) > WAIT);
     let (mut sched, compute) = served(COMPUTE_BOUND, Some(auto(WAIT)));
-    assert_eq!(read_alone(&mut sched, 20_480), [(CHUNK, false); 10]);
+    let mut spans = vec![(CHUNK, false), (1024, false), (1024, false)];
+    spans.extend([(CHUNK, false); 8]);
+    assert_eq!(read_alone(&mut sched, 20_480), spans, "half a chunk timed once a load, then the chunk");
     assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT), "{:?}", compute.calls.lock().unwrap());
     let (mut sched, compute) = served(COMPUTE_BOUND, Some(auto(WAIT_2S)));
-    assert_eq!(read_alone(&mut sched, 20_480), [(CHUNK, false), (4096, true), (4096, true), (4096, true), (4096, true), (2048, true)]);
+    assert_eq!(read_alone(&mut sched, 20_480), [(CHUNK, false), (4096, true), (CHUNK, false), (4096, true), (4096, true), (4096, true)]);
     assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S), "{:?}", compute.calls.lock().unwrap());
 }
 
@@ -196,11 +202,19 @@ struct SpanCompute {
     calls: Mutex<Vec<Duration>>,
     /// GitHub #951: each call's lone job's tokens and the next span it named.
     hints: Mutex<Vec<(u32, u32)>>,
+    /// What the load's first call adds, its experts moved in cold.
+    cold: Duration,
 }
 
 impl Compute for SpanCompute {
     fn prefill_step(&self, jobs: &[PrefillJob]) -> Result<Vec<PrefillOutcome>, ComputeError> {
-        let took: Duration = jobs.iter().map(|job| self.speed.span(job.start_position, job.tokens.len() as u32)).sum();
+        // A shared call moves its experts in once, for all its jobs.
+        let fixed = Speed { per_token_us: 0.0, per_token_per_context_us: 0.0, first_per_token_us: 0.0, ..self.speed };
+        let shared: Duration = jobs.iter().skip(1).map(|job| fixed.span(job.start_position, job.tokens.len() as u32)).sum();
+        let mut took: Duration = jobs.iter().map(|job| self.speed.span(job.start_position, job.tokens.len() as u32)).sum::<Duration>() - shared;
+        if self.calls.lock().unwrap().is_empty() {
+            took += self.cold;
+        }
         self.micros.fetch_add(took.as_micros() as u64, Ordering::SeqCst);
         self.calls.lock().unwrap().push(took);
         self.inner.prefill_step(jobs)
@@ -234,6 +248,12 @@ fn served_reusing(speed: Speed, read: Option<SoloRead>) -> (ConcreteScheduler, A
 
 /// [`served_with`], prompt reuse on with one retained slot when `reuse`.
 fn served_as(speed: Speed, read: Option<SoloRead>, overtake_share: f64, reuse: bool) -> (ConcreteScheduler, Arc<SpanCompute>) {
+    served_cold(speed, read, overtake_share, u32::from(reuse), Duration::ZERO)
+}
+
+/// [`served_as`] with `retained` slots for prompt reuse (none: reuse off),
+/// the load's first call `cold` slower.
+fn served_cold(speed: Speed, read: Option<SoloRead>, overtake_share: f64, retained: u32, cold: Duration) -> (ConcreteScheduler, Arc<SpanCompute>) {
     let micros = Arc::new(AtomicU64::new(0));
     let compute = Arc::new(SpanCompute {
         inner: MockCompute::new(),
@@ -241,6 +261,7 @@ fn served_as(speed: Speed, read: Option<SoloRead>, overtake_share: f64, reuse: b
         micros: micros.clone(),
         calls: Mutex::new(Vec::new()),
         hints: Mutex::new(Vec::new()),
+        cold,
     });
     let base = Instant::now();
     let clock: Clock = Arc::new(move || base + Duration::from_micros(micros.load(Ordering::SeqCst)));
@@ -255,8 +276,8 @@ fn served_as(speed: Speed, read: Option<SoloRead>, overtake_share: f64, reuse: b
             solo_read: read,
             overtake_share,
             // No publish or capture cuts: the spans are the read's alone.
-            prompt_reuse: reuse,
-            retained_slots: u32::from(reuse),
+            prompt_reuse: retained > 0,
+            retained_slots: retained,
             ..SchedulerConfig::default()
         },
         compute.clone(),
@@ -322,12 +343,16 @@ fn a_lone_read_widens_from_its_first_chunk_as_its_spans_are_timed() {
     );
     assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT));
 
-    // A 36-SM card at 1 s: its chunk (559 ms) puts no wider span within the
-    // bound, so the read stays at the chunk, every span within it (at 2 s it
-    // climbs: the_first_span_follows_the_load_s_times_on_both_cards).
+    // A 36-SM card at 1 s: its chunk's time a token (559 ms) puts no wider
+    // span within the bound; half a chunk timed after it, its copies counted
+    // once put 4,096 tokens within, until the context outgrows it.
     let (mut sched, compute) = served(SM_36, Some(auto(WAIT)));
-    assert_eq!(read_alone(&mut sched, 65_536), [(CHUNK, false); 32]);
-    assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT), "{:?}", compute.calls.lock().unwrap());
+    let mut spans = vec![(CHUNK, false), (1024, false), (1024, false)];
+    spans.extend([(4096, true); 8]);
+    spans.extend([(CHUNK, false); 14]);
+    assert_eq!(read_alone(&mut sched, 65_536), spans);
+    // The 4,096-token span that outgrows it crosses by one span's context, 0.4%.
+    assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT.mul_f64(1.01)), "{:?}", compute.calls.lock().unwrap());
 
     // A width the operator named: the chunk first, then the named width, the
     // last span the rest of the prompt.
@@ -414,10 +439,10 @@ fn a_lone_read_s_call_names_the_span_it_takes_next() {
     // timed widths nearest it.
     let mut widths = WidthTimes::default();
     assert_eq!(widths.line(4096), None, "nothing timed");
-    widths.record(CHUNK, 0, Duration::from_millis(300));
+    widths.record(CHUNK, CHUNK, 0, Duration::from_millis(300), true);
     assert_eq!(widths.line(4096), None, "one width timed");
-    widths.record(SOLO, 16_384, Duration::from_millis(1000));
-    widths.record(8192, 2048, Duration::from_millis(600));
+    widths.record(CHUNK, SOLO, 16_384, Duration::from_millis(1000), true);
+    widths.record(CHUNK, 8192, 2048, Duration::from_millis(600), true);
     let ms = |d: Option<Duration>| d.map(|d| (d.as_secs_f64() * 1000.0).round() as u64);
     assert_eq!(ms(widths.line(4096)), Some(400), "between 2,048 and 8,192");
     assert_eq!(ms(widths.line(12_288)), Some(800), "between 8,192 and 16,384");
@@ -500,9 +525,9 @@ fn the_first_span_follows_the_load_s_times_on_both_cards() {
     assert_eq!(read_alone(&mut sched, 65_536), [(SOLO, true); 4]);
 
     let (mut sched, compute) = served(SM_36, Some(on_hq(auto(WAIT_2S))));
-    let mut first = vec![(CHUNK, false), (4096, true)];
-    first.extend([(8192, true); 7]);
-    first.push((CHUNK, true));
+    // At 8,192, no wider width within the bound, it times the chunk once.
+    let mut first = vec![(CHUNK, false), (4096, true), (8192, true), (CHUNK, false)];
+    first.extend([(8192, true); 6]);
     assert_eq!(read_alone(&mut sched, 65_536), first);
     assert_eq!(read_alone(&mut sched, 65_536), [(8192, true); 8]);
     assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S));
@@ -572,5 +597,133 @@ fn requests_that_overtake_together_share_a_wide_call_from_their_first_tokens_on_
             assert_eq!(calls.len(), 1, "{kv}: one call: {calls:?}");
         }
         assert_ne!(sched.request_state(long), Some(RequestState::Done), "{kv}: the long read resumes after them");
+    }
+}
+
+
+/// The RTX 5090 at the 16 GB plan as served, the NVFP4 file (#954's L0c and
+/// L0d runs): a span's experts' copies near a second whatever its width,
+/// 2,048 tokens about 0.98 s, 4,096 1.0 s, 16,384 1.15 s.
+const NVFP4: Speed = Speed { fixed_us: 950_000.0, per_token_us: 12.0, per_token_per_context_us: 0.0208e-3, first_per_token_us: 0.0 };
+
+/// A prompt's calls under `sched` until `ids` are all read, each call's
+/// `(request, tokens)`.
+fn calls_until_read(sched: &mut ConcreteScheduler, ids: &[u64]) -> Vec<Vec<(u64, u32)>> {
+    let mut calls = Vec::new();
+    while ids.iter().any(|&id| sched.request_state(id) != Some(RequestState::Done)) {
+        let call: Vec<(u64, u32)> = sched
+            .advance()
+            .into_iter()
+            .filter_map(|event| match event {
+                SchedEvent::PrefillChunk { request, chunk_tokens, .. } => Some((request, chunk_tokens)),
+                _ => None,
+            })
+            .collect();
+        if !call.is_empty() {
+            calls.push(call);
+        }
+    }
+    calls
+}
+
+/// GitHub #946 at the 16 GB plan as served on the NVFP4 file, a span's copies
+/// near half the 2 s bound: a 4,096-token span's time a token puts 8,192 at
+/// the bound, so every later prompt was read in 4,096-token spans and prompts
+/// that overtake together at the chunk. Two spans of one read, one right
+/// after the other, tell the copies from the work: a later read takes 16,384
+/// from its first token, as main's fixed 16,384 reads.
+#[test]
+fn a_copy_bound_load_reads_at_the_widest_width_the_bound_allows() {
+    let (mut sched, compute) = served_cold(NVFP4, Some(on_hq(auto(WAIT_2S))), 0.25, 16, Duration::ZERO);
+    for k in 0..3 {
+        read_input(&mut sched, salted(80, 100 + k));
+    }
+    let first = read_input(&mut sched, salted(8150, 10));
+    assert_eq!(first, [(CHUNK, false), (4096, true), (1984, true), (22, false)], "the load's first read climbs from its chunk");
+    for k in 1..3 {
+        assert_eq!(read_input(&mut sched, salted(8150, 10 + k)), [(8128, true), (22, false)], "as main reads it");
+    }
+    // The 4x8K case: one read alone, then three that arrive during its first
+    // span, the first two overtaking together in one call of 8,128 each.
+    let lone = sched.submit(salted(8150, 20), RequestClass::Interactive).unwrap();
+    sched.advance();
+    let ids: Vec<u64> = (21..24).map(|k| sched.submit(salted(8150, k), RequestClass::Interactive).unwrap()).collect();
+    let calls = calls_until_read(&mut sched, &[&[lone][..], &ids].concat());
+    assert_eq!(calls, [vec![(ids[0], 8128), (ids[1], 8128)], vec![(ids[0], 22), (ids[1], 22)], vec![(lone, 22)], vec![(ids[2], 8128)], vec![(ids[2], 22)]]);
+    assert_eq!(read_input(&mut sched, salted(65_536, 30)), [(SOLO, true); 4]);
+    assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S), "{:?}", compute.calls.lock().unwrap());
+
+    // Prompts that overtake together from the load's times: four of 8,192 at
+    // 4,096 each (16,384 tokens, 1.15 s), two whole.
+    let mut load = WidthTimes::default();
+    load.record(CHUNK, 4096, CHUNK, NVFP4.span(CHUNK, 4096), true);
+    load.record(CHUNK, 1984, 6144, NVFP4.span(6144, 1984), true);
+    let rule = on_hq(auto(WAIT_2S));
+    assert_eq!(rule.shared_first_width(CHUNK, SOLO, &[8192; 4], &load), 4096);
+    assert_eq!(rule.shared_first_width(CHUNK, SOLO, &[8192; 2], &load), SOLO, "each job its whole prompt");
+
+    // A span's copies past half the bound: the chunk's time a token admits
+    // nothing wider, so the read times half a chunk after its chunk, once a
+    // load, and takes 16,384 from the next grid point.
+    for fixed_us in [1_050_000.0, 1_500_000.0] {
+        let (mut sched, compute) = served(Speed { fixed_us, ..NVFP4 }, Some(on_hq(auto(WAIT_2S))));
+        assert_eq!(
+            read_alone(&mut sched, 65_536),
+            [(CHUNK, false), (1024, false), (1024, false), (SOLO, true), (SOLO, true), (SOLO, true), (12_288, true)],
+            "{fixed_us}"
+        );
+        assert_eq!(read_alone(&mut sched, 65_536), [(SOLO, true); 4], "{fixed_us}: once a load");
+        assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S), "{:?}", compute.calls.lock().unwrap());
+    }
+    // Reads of 7,000 tokens leave no pair: the long read after them times one
+    // at its second span rather than stay at 4,096.
+    let (mut sched, _) = served(Speed { fixed_us: 1_000_000.0 - 30_000.0, ..NVFP4 }, Some(on_hq(auto(WAIT_2S))));
+    for _ in 0..2 {
+        read_alone(&mut sched, 7000);
+    }
+    let long = read_alone(&mut sched, 65_536);
+    assert!(long.len() <= 7 && long.contains(&(SOLO, true)), "{long:?}");
+}
+
+/// GitHub #946: copies counted once stay a bound where a span's work binds,
+/// a cold first chunk included (no pair's second span, so it does not
+/// flatten the time a token adds), and across reads of different depths (a
+/// pair is two spans of one read, one after the other: a deep tail says
+/// nothing of a shallow span of another read). No call is planned past the
+/// bound.
+#[test]
+fn copies_counted_once_stay_a_bound_where_the_work_binds() {
+    let cold = Duration::from_millis(600);
+    let mut load = WidthTimes::default();
+    load.record(CHUNK, CHUNK, 0, SM_36.span(0, CHUNK) + cold, true);
+    load.record(CHUNK, 4096, CHUNK, SM_36.span(CHUNK, 4096), true);
+    assert_eq!(load.copies_once(CHUNK, 0, SOLO), None, "a wider span after a cold chunk is no pair");
+    load.record(CHUNK, CHUNK, 6144, SM_36.span(6144, CHUNK), true);
+    let time = load.copies_once(CHUNK, 0, SOLO).unwrap();
+    assert!(time >= SM_36.span(0, SOLO).mul_f64(0.98) && time <= SM_36.span(6144, SOLO), "{time:?}");
+    assert_eq!(load.copies_once(CHUNK, 6144 + 2 * CHUNK + 1, SOLO), None, "a pair more than a chunk shallower");
+    // No pair: a few tokens' tail (its copies are not a span's), a call that
+    // encoded an image, a span of another read.
+    for (tokens, start, plain) in [(64, 4096, true), (CHUNK, 4096, false), (CHUNK, 0, true), (CHUNK, 251_904, true)] {
+        let mut load = WidthTimes::default();
+        load.record(CHUNK, 4096, 0, SM_36.span(0, 4096), true);
+        load.record(CHUNK, tokens, start, SM_36.span(start, tokens), plain);
+        assert_eq!(load.copies_once(CHUNK, 0, SOLO), None, "{tokens} from {start}");
+    }
+
+    const COMPUTE_BOUND: Speed = Speed { fixed_us: 20_000.0, per_token_us: 280.0, per_token_per_context_us: 0.0, first_per_token_us: 0.0 };
+    for speed in [SM_36, COMPUTE_BOUND] {
+        for lengths in [&[20_480, 80, 8150, 80, 8150, 65_536, 65_536][..], &[253_952, 4096, 65_536], &[8192, 4096, 5000, 7000, 12_000, 65_536, 6144, 30_000]] {
+            for retained in [0, 16] {
+                let (mut sched, compute) = served_cold(speed, Some(on_hq(auto(WAIT_2S))), 0.0, retained, cold);
+                for (k, &tokens) in (0..).zip(lengths) {
+                    read_input(&mut sched, salted(tokens, k));
+                }
+                let calls = compute.calls.lock().unwrap();
+                // A span of the width before it, one span deeper, may cross
+                // the bound by that span's context, as before: under 1%.
+                assert!(calls.iter().all(|&took| took <= WAIT_2S.mul_f64(1.01)), "{speed:?} {lengths:?}: {:?}", calls.iter().max());
+            }
+        }
     }
 }

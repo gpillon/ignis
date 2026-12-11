@@ -164,24 +164,31 @@ of a request that arrives during the read.
   that started no earlier in its prompt, at its time a token where the width
   is wider (the copies counted again for every token, the most it can take);
   or the line through the read's latest spans of two widths, the time a token
-  adds, at most one width past the widest the read has timed. A width is
+  adds, at most one width past the widest the read has timed; or the time
+  with the expert copies counted once, read off two spans of one read, one
+  right after the other, the second at most half as wide: both copy the same
+  experts, so their difference is the time a token adds. A width is
   refused while the read's latest span, no wider, took longer than the bound,
   and from a prompt's first token while a first span no wider did. The
   load's first read has nothing timed: its first span is the prefill chunk,
   and on the RTX 5090 held to a 16 GB card's plan it climbs 2,048, 4,096,
-  12,288, then 16,384, since a narrow span's time a token overstates a wide
-  one's there. A later read takes its widths from the load's times from its
-  first span on: 16,384 from the first token there, as a fixed 16,384 reads.
+  12,288, then 16,384 on the trellis file, since a narrow span's time a token
+  overstates a wide one's there. A read that stops climbing on a load that
+  has no such two spans yet takes one narrower span to time them, once a
+  load: the prefill chunk after a wider span, half of it after the chunk.
+  A later read takes its widths from the load's times from its
+  first span on: 16,384 from the first token there, as a fixed 16,384 reads,
+  and prompts that overtake together share a call of up to 16,384 tokens.
   Every span is timed, so the width follows the card and the context: a card
   that reads slower takes narrower spans, and the width narrows as the
   context grows and the indexer and the attention cost more a token. No
   card's constant is read.
 - **No span on the chunk's time alone.** A read whose prefill chunk takes
-  more than half the bound stays at the chunk until a span's time puts a
-  wider one within it: at 1 s, a 36-SM card whose chunk takes about 0.56 s
-  reads the whole prompt at the chunk, and at the 2 s default it takes
-  4,096 and wider. `--model-prefill-chunk-solo-wait`, which let 0.12.0-beta.1
-  take 4,096 there on the chunk's own time, is read by no load from 0.12.0.
+  more than half the bound takes no wider span until it has timed half a
+  chunk after it: a card whose expert copies bind then takes the width the
+  bound allows, and one whose compute binds stays at the chunk.
+  `--model-prefill-chunk-solo-wait`, which let 0.12.0-beta.1 take 4,096
+  there on the chunk's own time, is read by no load from 0.12.0.
 - **The bits.** A span wider than the prefill chunk starts at the prompt's
   first token on hq-e8-2b KV, or at a multiple of 2,048 tokens past the first
   2,048: the spans the widths were proven on, each giving the bits a read in

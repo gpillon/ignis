@@ -6214,10 +6214,12 @@ impl Scheduler for ConcreteScheduler {
                         }
                         r.prefill_progress += job.tokens.len() as u32;
                         // GitHub #946: a call that carried this request's job
-                        // alone is a span of its read, timed.
+                        // alone is a span of its read, timed; plain where it
+                        // encoded no image and restored nothing.
                         if jobs.len() == 1 {
+                            let plain = outcome.encode_micros == 0 && outcome.restore_micros == 0;
                             r.span_times.record(job.tokens.len() as u32, took);
-                            self.width_times.record(job.tokens.len() as u32, job.start_position, took);
+                            self.width_times.record(narrow, job.tokens.len() as u32, job.start_position, took, plain);
                         }
                         // GitHub #238: a decision's answer, off the one
                         // chunk that asked for it. Held on the request
