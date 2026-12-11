@@ -465,6 +465,60 @@ pub struct Read {
     /// how many ran: copy kernels and host-to-device copies.
     pub copies_ms: f64,
     pub copies: u64,
+    /// GitHub #951: how its prompt chunks ran, by the server's counters
+    /// around it; none from a server without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphs: Option<PromptGraphs>,
+}
+
+/// GitHub #951: how a server ran the prompt chunks of what it read, by its
+/// counters around it (`ignis_prefill_chunks_total`,
+/// `ignis_prefill_graph_*`): as one captured graph or launched kernel by
+/// kernel, the graphs that failed, and the host's time taking the graphs
+/// before their launches, ms: capturing, updating an exec in place,
+/// instantiating one. The card has nothing of the chunk in flight then.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptGraphs {
+    pub graphed: u64,
+    pub eager: u64,
+    pub failed: u64,
+    pub capture_ms: f64,
+    pub update_ms: f64,
+    pub instantiate_ms: f64,
+}
+
+impl PromptGraphs {
+    /// The graphs' host time, every part.
+    pub fn host_ms(&self) -> f64 {
+        self.capture_ms + self.update_ms + self.instantiate_ms
+    }
+
+    /// Two readings together.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            graphed: self.graphed + other.graphed,
+            eager: self.eager + other.eager,
+            failed: self.failed + other.failed,
+            capture_ms: self.capture_ms + other.capture_ms,
+            update_ms: self.update_ms + other.update_ms,
+            instantiate_ms: self.instantiate_ms + other.instantiate_ms,
+        }
+    }
+
+    /// As a table's cell: `4 graphed, 1 eager; 23 ms (18 + 4 + 1)`, the
+    /// failures where there were any.
+    pub fn say(&self) -> String {
+        let failed = if self.failed > 0 { format!(", {} failed", self.failed) } else { String::new() };
+        format!(
+            "{} graphed, {} eager{failed}; {:.0} ms ({:.0} + {:.0} + {:.0})",
+            self.graphed,
+            self.eager,
+            self.host_ms(),
+            self.capture_ms,
+            self.update_ms,
+            self.instantiate_ms
+        )
+    }
 }
 
 impl Read {
@@ -665,6 +719,7 @@ fn read_of(burst: &[TracedKernel], host_copies: &[(u64, u64)], groups: &[&str], 
         idle_ms: ms((idle_all - idle_copies) as f64),
         copies_ms: ms(in_flight.iter().map(|(s, e)| e - s).sum::<u64>() as f64),
         copies,
+        graphs: None,
     })
 }
 
@@ -1145,7 +1200,9 @@ mod tests {
                 "attention: QSA indexer",
                 &[
                     "void ignis::flash_next::indexer::<unnamed>::score_kernel<(int)16, (int)4>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, int, float, float *, int)",
-                    "ignis::flash_next::indexer::<unnamed>::select_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
+                    "ignis::flash_next::indexer::<unnamed>::select_passes_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
+                    // GitHub #950: a prompt chunk's select, one read of each row's scores.
+                    "ignis::flash_next::indexer::<unnamed>::select_once_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
                     "ignis::flash_next::indexer::<unnamed>::queries_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Rope, const __nv_bfloat16 *, const __nv_bfloat16 *, int, int, float)",
                     // GitHub #931: the prompt's scores on the tensor cores.
                     "ignis::flash_next::indexer::<unnamed>::score_mma_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int)",

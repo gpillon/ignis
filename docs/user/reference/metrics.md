@@ -59,6 +59,10 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 | `ignis_ngram_read_bytes_total` | counter | Bytes of the n-gram reads issued to the artifact file. | on a Flash-Next load |
 | `ignis_ngram_reads_total` | counter | Reads issued to the artifact file for n-gram rows the hot-row cache did not hold. | on a Flash-Next load |
 | `ignis_ngram_rows_total` | counter | N-gram embedding rows staged for prefill spans and decode rounds, by source: the RAM hot-row cache or the artifact file. | on a Flash-Next load |
+| `ignis_prefill_chunks_total` | counter | Prompt chunks of a Flash-Next load's prefill, by how their forward ran: as one captured graph, or launched kernel by kernel (a chunk narrower than the load's widest, with an image or a rope shift, on a DFlash2 load, or once a graph failed). | on a Flash-Next load |
+| `ignis_prefill_graph_execs_total` | counter | Prompt chunk graph execs instantiated from a chunk's capture, or updated in place from it (an exec kept per shape). | on a Flash-Next load |
+| `ignis_prefill_graph_failures_total` | counter | Prompt chunks whose graph failed: each ran eagerly, and the load's later chunks run eagerly too (ignis.runtime.prefill_graphs_off). | on a Flash-Next load |
+| `ignis_prefill_graph_host_seconds_total` | counter | Host time a graphed prompt chunk took before its launch, by part: capturing its forward, updating its shape's exec in place, instantiating one. Nothing of the chunk runs on the card meanwhile. | on a Flash-Next load |
 | `ignis_prefix_reused_tokens_total` | counter | Cumulative tokens skipped through sibling-prefix reuse. | always |
 | `ignis_request_duration_seconds` | histogram | Submission-to-completion latency. | always |
 | `ignis_request_ttft_seconds` | histogram | Submission-to-first-token latency. | always |
