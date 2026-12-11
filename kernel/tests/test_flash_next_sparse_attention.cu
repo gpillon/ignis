@@ -520,7 +520,8 @@ int main() {
   // below 2,051 lists every key up to its own (the indexer's selection there). Calls: 300 rows from 5,000; 7 rows
   // from an odd first and from an even one; 1 row; 10 rows from 5,007 (at each end a group of every size with one
   // row in the call); the 300 rows cut at 5,064, a multiple of every group; 100 rows from 2,000 (rows below
-  // union_first).
+  // union_first); 16 rows from 9,000 listing a few keys thousands of positions apart (the union's window of
+  // 4,096 positions cuts a tile short).
   //   coded   every K row zero, every V row one-hot at a dimension coding its position, KV head and copy: every
   //           weight is exactly 1, so each output is exactly the histogram of what its row reads, and a wrong
   //           copy, a missing, an extra or another row's key moves it by 1/count; every form;
@@ -542,8 +543,8 @@ int main() {
                                        {"Union of 4", sp::PromptForm::Union, 4},
                                        {"Union of 8", sp::PromptForm::Union, 8}};
     const int union_first = sp::union_first(g);
-    const std::vector<std::pair<int, int>> calls = {{5000, kMaxRows}, {5001, 7}, {5000, 7},  {5000, 1},
-                                                    {5007, 10},       {5000, 64}, {5064, 236}, {2000, 100}};
+    const std::vector<std::pair<int, int>> calls = {{5000, kMaxRows}, {5001, 7},  {5000, 7},   {5000, 1},  {5007, 10},
+                                                    {5000, 64},       {5064, 236}, {2000, 100}, {9000, 16}};
     constexpr size_t kWhole = 0, kCutHead = 5, kCutTail = 6;  // the 300-row call and its two halves
     // The copy row x reads key pos from: 0 far, 1 window, 2 own.
     const auto copy_of = [&](int pos, int x) { return pos == x ? 2 : pos >= x - kRecent ? 1 : 0; };
@@ -553,6 +554,14 @@ int main() {
     const auto make_group_list = [&](int x, int share) {
       const int q8 = x & ~7, blocks = (x + 1) / 4;
       std::vector<int32_t> list;
+      if (x >= 9000 && x < 9016) {
+        // A few keys thousands of positions apart, every one loaded in the merge's first read: its window of
+        // 4,096 positions ends a tile short of 32 keys.
+        for (const int b : {x & 7, 1100 + (x & 3), 2000})
+          for (int t = 0; t < 4; ++t) list.push_back(4 * b + t);
+        for (int t = blocks * 4; t <= x; ++t) list.push_back(t);
+        return list;
+      }
       if (blocks <= 512) {
         for (int t = 0; t <= x; ++t) list.push_back(t);
         return list;
@@ -574,7 +583,10 @@ int main() {
       for (int t = blocks * 4; t <= x; ++t) list.push_back(t);
       return list;
     };
-    const size_t rows_per_role = sp::prompt_hq_bytes(g, kMaxRows, 5000 + kMaxRows) / 2 / (kKvHeads * kHd);
+    size_t rows_per_role = 0;
+    for (const auto &[first, rows] : calls) {
+      rows_per_role = std::max(rows_per_role, sp::prompt_hq_bytes(g, rows, first + rows) / 2 / (kKvHeads * kHd));
+    }
     DeviceBytes d_far(rows_per_role * kKvHeads * kHd * 2), d_farv(d_far.bytes);
     DeviceBytes d_own(static_cast<size_t>(kMaxRows) * kKvHeads * kHd * 2), d_ownv(d_own.bytes);
     DeviceBytes d_pq(static_cast<size_t>(kMaxRows) * kQHeads * kHd * 2), d_first(4), d_slot(4);

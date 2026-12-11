@@ -206,7 +206,9 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           grid, which every group size divides. A row below union_first(g) (the dense threshold, down to
 //           that grid) takes the form a dense call takes, Dense by default (set_dense_prompt_form): its
 //           list is every key up to its own (indexer.h), and a cut there may make its call dense, so it
-//           keeps those bits in any call. On a card of compute capability 12.0 or more alone, as Pairs.
+//           keeps those bits in any call; which rows those are the host reads from the call's
+//           max_visible less its rows, a prefill call's first position (its max_visible is its end exactly).
+//           On a card of compute capability 12.0 or more alone, as Pairs.
 // The PerRow form serves any selection, the Dense form a dense one, the Pairs and Union forms a listed one.
 enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2, Union = 3 };
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
