@@ -59,7 +59,6 @@
 #include "../f6_rows.cuh"
 #include "../launch_plan.h"
 #include "../process_environment.h"
-#include "../tensor_map_memo.h"
 
 #include <cuda.h>
 
@@ -727,16 +726,10 @@ inline const char *persistent_maps(const GemmArgs &g, PersistentMaps &m) {
   const cuuint32_t a_box[2] = {C::BK, C::BM}, b_box[2] = {C::BK, kTmaBRows};
   const cuuint64_t as_dims[1] = {static_cast<cuuint64_t>(g.tokens)}, bs_dims[1] = {static_cast<cuuint64_t>(g.seg[0].rows)};
   const cuuint32_t as_box[1] = {C::BM}, bs_box[1] = {C::BN};
-  // The review of spec #954: the weight's codes and scales, the same region at every call, kept by what
-  // they encode (tensor_map_memo.h); the activations' encoded at each launch.
-  const ignis::TensorMapKey b_key{g.seg[0].b, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, {b_dims[0], b_dims[1]}, stride[0],
-                                  {b_box[0], b_box[1]}, CU_TENSOR_MAP_SWIZZLE_64B};
-  const ignis::TensorMapKey bs_key{g.seg[0].b_scale, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 1, {bs_dims[0], 0}, stride[0],
-                                   {bs_box[0], 0}, CU_TENSOR_MAP_SWIZZLE_NONE};
   if (encode(m.a, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.a, a_dims, stride, a_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
-      ignis::kept_tensor_map(&m.b, b_key) != CUDA_SUCCESS ||
+      encode(m.b, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, g.seg[0].b, b_dims, stride, b_box, CU_TENSOR_MAP_SWIZZLE_64B) != CUDA_SUCCESS ||
       encode(m.a_scale, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 1, g.a_scale, as_dims, stride, as_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS ||
-      ignis::kept_tensor_map(&m.b_scale, bs_key) != CUDA_SUCCESS) {
+      encode(m.b_scale, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 1, g.seg[0].b_scale, bs_dims, stride, bs_box, CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS) {
     return "a tensor map of the call could not be made";
   }
   return nullptr;

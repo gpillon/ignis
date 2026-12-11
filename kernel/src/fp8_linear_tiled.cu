@@ -37,7 +37,6 @@
 #include "launch_plan.h"
 #include "moe_common.cuh"
 #include "process_environment.h"
-#include "tensor_map_memo.h"
 
 #include <atomic>
 #include <cstring>
@@ -684,10 +683,7 @@ const char *fp8_persistent_launch(const Fp8LinearPersistentPlan &plan, const __n
   }
   for (int i = 0; i < s.count; ++i) {
     const uint64_t rows = static_cast<uint64_t>(s.first[i + 1] - s.first[i]);
-    // The review of spec #954: a weight's map, the same region at every call, kept by what it encodes.
-    const ignis::TensorMapKey key{s.codes[i], CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, {k, rows}, k, {kLpBK, kLpColumn},
-                                  CU_TENSOR_MAP_SWIZZLE_32B};
-    if (ignis::kept_tensor_map(&maps.w[i], key) != CUDA_SUCCESS) {
+    if (!encode(maps.w[i], CU_TENSOR_MAP_DATA_TYPE_UINT8, s.codes[i], k, rows, k, kLpBK, kLpColumn, CU_TENSOR_MAP_SWIZZLE_32B)) {
       return "a tensor map of a weight could not be made";
     }
     args.scales[i] = s.scales[i];
