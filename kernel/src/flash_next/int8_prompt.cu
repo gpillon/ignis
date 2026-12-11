@@ -117,11 +117,12 @@ int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate
     return -1;
   }
   auto *at = static_cast<char *>(base);
-  // A matrix's FP8 codes: its own, or its six-bit form's staged as E4M3 at `stage`.
-  const auto codes_of = [&](const void *data, bool six_bit, void *stage, int32_t rows, int32_t cols,
+  // A matrix's FP8 codes: its own, or its six-bit form's staged as E4M3 at `stage` (GitHub #957: or
+  // where the load staged them once, `staged`).
+  const auto codes_of = [&](const void *data, bool six_bit, void *stage, const void *staged, int32_t rows, int32_t cols,
                             const void **out) -> bool {
-    if (!six_bit) {
-      *out = data;
+    if (!six_bit || staged != nullptr) {
+      *out = six_bit ? staged : data;
       return true;
     }
     if (stage == nullptr ||
@@ -147,7 +148,7 @@ int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate
     each_linear(layer, [&](Linear &l) {
       if (!dense || !ok || !copies(l)) return;
       const void *payload = nullptr;
-      ok = codes_of(l.data, l.format == WeightFormat::F6RowScale, l.stage, l.rows, l.cols, &payload) &&
+      ok = codes_of(l.data, l.format == WeightFormat::F6RowScale, l.stage, l.staged, l.rows, l.cols, &payload) &&
            convert(payload, l.rows, l.cols, at, l.rows, 0);
       l.int8 = at;
       at += copy_bytes(l.rows, l.cols);
@@ -160,17 +161,17 @@ int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate
                                                                  static_cast<uint32_t>(hidden)));
     auto *stage = static_cast<char *>(m.shared_stage);
     const void *gate = nullptr, *up = nullptr, *down = nullptr;
-    if (!codes_of(m.shared_gate, m.shared_f6, stage, shared_intermediate, hidden, &gate) ||
+    if (!codes_of(m.shared_gate, m.shared_f6, stage, m.shared_gate_staged, shared_intermediate, hidden, &gate) ||
         !convert(gate, shared_intermediate, hidden, at, 2 * shared_intermediate, 0) ||
-        !codes_of(m.shared_up, m.shared_f6, stage == nullptr ? nullptr : stage + gate_bytes, shared_intermediate, hidden,
-                  &up) ||
+        !codes_of(m.shared_up, m.shared_f6, stage == nullptr ? nullptr : stage + gate_bytes, m.shared_up_staged,
+                  shared_intermediate, hidden, &up) ||
         !convert(up, shared_intermediate, hidden, at, 2 * shared_intermediate, shared_intermediate)) {
       return -1;
     }
     m.shared_gate_up_int8 = at;
     at += copy_bytes(2 * shared_intermediate, hidden);
-    if (!codes_of(m.shared_down, m.shared_f6, stage == nullptr ? nullptr : stage + 2 * gate_bytes, hidden,
-                  shared_intermediate, &down) ||
+    if (!codes_of(m.shared_down, m.shared_f6, stage == nullptr ? nullptr : stage + 2 * gate_bytes, m.shared_down_staged,
+                  hidden, shared_intermediate, &down) ||
         !convert(down, hidden, shared_intermediate, at, hidden, 0)) {
       return -1;
     }

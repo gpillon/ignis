@@ -2,7 +2,8 @@
 // #319) -- OURS (kernel/include/ignis_image_gemm.h; ADR 0051 tier 1). The kernel is
 // fp8_gemm_kernel.cuh's; this unit instantiates the tile configurations the C ABI runs: the default
 // one, (GitHub #693) the 16-token one of the *_tile16 calls and (GitHub #941) the shared expert's
-// tiles sized to the call. The other configurations exist for the bench's sweep and are built into
+// tiles sized to the call, (GitHub #957) Qwen4-35B-A3B's five dense prompt products' too. The other
+// configurations exist for the bench's sweep and are built into
 // the test and the bench, never into the leaf (kernel/tests/image_gemm_sweep.cu).
 
 #include "fp8_gemm_kernel.cuh"
@@ -33,8 +34,8 @@ std::atomic<uint64_t> g_tile16_launches{0};
 // k32 steps in the same order (BK 64, origins at multiples of 16 tokens and 8 rows), so the same bits.
 // The sweep of 2026-12-10 (the prompt FP8 test's timing, 16 to 8,192 rows): 128 x 128 ran each
 // product at least as fast as the default tile at every width (an SM issues as much of it, two CTAs
-// beside each other, at half the grain), so the rule never picks the default tile, which runs when
-// named; the 16-token tile never ran fastest.
+// beside each other, at half the grain), so the rule never picks the default tile there (GitHub #957:
+// a long plain product's rule does, ignis_image_gemm_pick_tile_long); the 16-token tile never ran fastest.
 using Gemm128x128Config = TileConfig<128, 128, 64, 3, 2, 4, 2>;
 using Gemm64x64Config = TileConfig<64, 64, 64, 4, 2, 2, 3>;
 using Gemm32x64Config = TileConfig<32, 64, 64, 4, 2, 2, 4>;
@@ -66,7 +67,9 @@ static_assert(Gemm128x128Config::BM == plan::kFp8GemmTileTokens[IGNIS_IMAGE_TILE
                   Gemm128x112K128Config::BM == plan::kFp8GemmNarrowTokens &&
                   Gemm128x112K128Config::BN == plan::kFp8GemmNarrowOutputs &&
                   Gemm128x128K128Config::BK == plan::kFp8GemmWideStageInputs &&
-                  Gemm128x112K128Config::BK == plan::kFp8GemmWideStageInputs,
+                  Gemm128x112K128Config::BK == plan::kFp8GemmWideStageInputs &&
+                  GemmDefaultConfig::BM == plan::kFp8GemmDefaultTokens &&
+                  GemmDefaultConfig::BN == plan::kFp8GemmDefaultOutputs,
               "the picked tiles' tokens, outputs and wide stages, as their launch plan reads them");
 
 constexpr int kMaxDevices = 64;
@@ -123,6 +126,7 @@ int32_t tile16_counted(int32_t rc) {
 template <class C> cudaError_t sized_attributes() {
   cudaError_t err = cudaSuccess;
   for (const void *kernel : {reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYF32, false, true>),
+                             reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYBf16, false, true>),
                              reinterpret_cast<const void *>(gemm_w8a8_kernel<C, kYSwiglu, false, true>)}) {
     if (err == cudaSuccess) err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
     if (err == cudaSuccess) {
@@ -134,12 +138,14 @@ template <class C> cudaError_t sized_attributes() {
 
 // GitHub #941: `tile`, or for IGNIS_IMAGE_TILE_PICK the tile the device's record gives a call of
 // `tokens` tokens and `rows` output rows (launch_plan.h's fp8_gemm_tile, GitHub #955), 128 x 128 where
-// that is a 128-byte-stage tile and `cols` is not a multiple of 128.
-uint32_t sized_tile(uint32_t tile, uint32_t tokens, uint32_t rows, uint32_t cols) {
+// that is a 128-byte-stage tile and `cols` is not a multiple of 128. GitHub #957: a plain product (one
+// weight into BF16 or fp32, `plain`) of at least IGNIS_IMAGE_GEMM_LONG_INPUTS inputs takes the long
+// product's rule there.
+uint32_t sized_tile(uint32_t tile, uint32_t tokens, uint32_t rows, uint32_t cols, bool plain) {
   if (tile != IGNIS_IMAGE_TILE_PICK) return tile;
   plan::DeviceRecord card;
   if (plan::current_device_record(&card) != nullptr) return IGNIS_IMAGE_TILE_128X128;
-  return plan::fp8_gemm_tile(card, tokens, rows, cols);
+  return plan::fp8_gemm_tile(card, tokens, rows, cols, plain);
 }
 
 // GitHub #941: one sized product of MODE on tile `tile` (an IGNIS_IMAGE_TILE_*).
@@ -246,14 +252,32 @@ extern "C" uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, ui
   return plan::fp8_gemm_pick(sms, tokens, rows);
 }
 
+extern "C" uint32_t ignis_image_gemm_pick_tile_long(uint32_t sms, uint32_t tokens, uint32_t rows) {
+  // GitHub #957: the long plain product's rule is the launch plan's (launch_plan.h's fp8_gemm_pick_long).
+  return plan::fp8_gemm_pick_long(sms, tokens, rows);
+}
+
 extern "C" int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
                                                const float *scales, uint32_t tokens, float *y, uint32_t tile,
                                                uint32_t dependent, void *stream) {
   const char *op = "ignis_image_gemm_w8a8_tiled";
   if (require_prepared(op) != 0) return -1;
   void *ys[1] = {y};
-  return sized_launch<kYF32>(op, sized_tile(tile, tokens, rows, cols), &weight, &rows, ys, 1, cols, codes, scales,
+  return sized_launch<kYF32>(op, sized_tile(tile, tokens, rows, cols, true), &weight, &rows, ys, 1, cols, codes, scales,
                              tokens, dependent != 0, stream);
+}
+
+extern "C" int32_t ignis_image_gemm_w8a8_sized(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
+                                               const float *scales, uint32_t tokens, void *y, uint32_t y_f32,
+                                               uint32_t tile, uint32_t dependent, void *stream) {
+  const char *op = "ignis_image_gemm_w8a8_sized";
+  if (require_prepared(op) != 0) return -1;
+  void *ys[1] = {y};
+  const uint32_t at = sized_tile(tile, tokens, rows, cols, true);
+  return y_f32 != 0 ? sized_launch<kYF32>(op, at, &weight, &rows, ys, 1, cols, codes, scales, tokens, dependent != 0,
+                                          stream)
+                    : sized_launch<kYBf16>(op, at, &weight, &rows, ys, 1, cols, codes, scales, tokens, dependent != 0,
+                                           stream);
 }
 
 extern "C" int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,
@@ -264,6 +288,6 @@ extern "C" int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up
   const void *weights[2] = {gate, up};
   const uint32_t both[2] = {rows, rows};
   void *ys[2] = {h, h};
-  return sized_launch<kYSwiglu>(op, sized_tile(tile, tokens, 2 * rows, cols), weights, both, ys, 2, cols, codes,
+  return sized_launch<kYSwiglu>(op, sized_tile(tile, tokens, 2 * rows, cols, false), weights, both, ys, 2, cols, codes,
                                 scales, tokens, dependent != 0, stream);
 }
