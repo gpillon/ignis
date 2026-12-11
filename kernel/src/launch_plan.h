@@ -377,12 +377,17 @@ inline constexpr int32_t kExpertsGateUp128Threads = 512;
 inline constexpr int32_t kExpertsTileThreads = 256;
 inline constexpr int32_t kExpertsTileRegisterCtas = 2;  // 65,536 / (256 x 128)
 
-// The tiles a call runs when the switch names none (GitHub #959 round 3): 128 rows in both GEMMs, gate/up's
-// stages handed over by mbarriers with each warp decoding a k-block ahead where the card suspends a warp on
-// an mbarrier (compute capability 9 and up: try_wait); below it, where a wait polls (test_wait and a sleep,
-// 512 threads at once), by a CTA barrier a k-block.
-inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d) {
-  return d.major >= 9 ? ExpertsW8a8Tiles::Rows128Ahead : ExpertsW8a8Tiles::Rows128Barrier;
+// The tiles a call of `rows` sorted rows runs when the switch names none (GitHub #959 round 3). Where the
+// call's mean expert fills a 64-row item (rows >= 64 x experts: from 2,048 tokens on Qwen4-35B-A3B), 128
+// rows in both GEMMs, gate/up's stages handed over by mbarriers where the card suspends a warp on one
+// (compute capability 9 and up: try_wait), below it, where a wait polls (test_wait and a sleep, 512
+// threads at once), by a CTA barrier a k-block; a narrower call, whose experts mostly hold less than an
+// item of 64 rows, the 64-row tiles. Measured on the RTX 5090 on a prompt of the bench's bank (#959's
+// timed sessions): 128 rows 2.8 / 6.5 / 11.9% faster than 64 at 2,048 / 4,096 / 16,384 tokens, 3% slower
+// at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width.
+inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows) {
+  if (static_cast<int64_t>(rows) < 64 * static_cast<int64_t>(set.experts)) return ExpertsW8a8Tiles::Rows64;
+  return d.major >= 9 ? ExpertsW8a8Tiles::Rows128 : ExpertsW8a8Tiles::Rows128Barrier;
 }
 
 // The CTAs an SM the record's shared memory holds of a CTA of `bytes`.
@@ -426,7 +431,7 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a
   p.split = p.split_ctas_per_sm == kExpertsSplitRegisterCtas;
   const bool down128 = experts_ctas_by_shared(d, kExpertsDown128SmemBytes) >= kExpertsTileRegisterCtas;
   const bool gate_up128 = experts_ctas_by_shared(d, kExpertsGateUp128SmemBytes) >= 1;
-  if (tiles == ExpertsW8a8Tiles::Default) tiles = experts_w8a8_default_tiles(d);
+  if (tiles == ExpertsW8a8Tiles::Default) tiles = experts_w8a8_default_tiles(d, set, rows);
   const bool wide = tiles != ExpertsW8a8Tiles::Rows64 && down128;
   p.gate_up_threads = kExpertsTileThreads;
   p.down_threads = kExpertsTileThreads;

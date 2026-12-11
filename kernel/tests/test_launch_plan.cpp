@@ -338,13 +338,13 @@ void fp8_gemm_persistent_case() {
 
 // The trellis experts' 8-bit route (GitHub #825, #940, #959). Qwen4-35B-A3B's set (2,048 hidden, 512
 // intermediate, 256 experts) prepares each sorted row's input first, eight rows a CTA. GitHub #959 round
-// 3: on both cards (102,400 B of shared memory an SM) its default tiles are 128 rows in both GEMMs: the
-// items rewritten to 128 rows, at most rows / 128 + min(rows, 256) of them (16,384 rows: 128 + 256 = 384),
-// gate/up a 512-thread CTA of 100,400 B an item x 128 gate and 128 up outputs, its stages handed over by
-// mbarriers with each warp decoding a k-block ahead (4 x 384; one fits an SM, 101,424 <= 102,400; `128`
-// without the decode ahead, `128-barrier` the same CTA with a CTA barrier a k-block, the default below
-// compute capability 9), down a 256-thread 128 x 128 CTA of 50,176 B (384 x 16; two fit an SM, 2 x 51,200
-// = 102,400).
+// 3: on both cards (102,400 B of shared memory an SM) a call whose mean expert fills a 64-row item (16,384
+// sorted rows = 64 x 256 and up) defaults to 128 rows in both GEMMs: the items rewritten to 128 rows, at
+// most rows / 128 + min(rows, 256) of them (16,384 rows: 128 + 256 = 384), gate/up a 512-thread CTA of
+// 100,400 B an item x 128 gate and 128 up outputs, its stages handed over by mbarriers (4 x 384; one fits
+// an SM, 101,424 <= 102,400; `128-ahead` the same with the decode a k-block ahead, `128-barrier` with a CTA
+// barrier a k-block, the default below compute capability 9), down a 256-thread 128 x 128 CTA of 50,176 B
+// (384 x 16; two fit an SM, 2 x 51,200 = 102,400); a narrower call defaults to the 64-row tiles.
 // IGNIS_MOE_W8A8_TILES's `down` keeps down's and runs gate/up's 64-row CTA on each half of an
 // item (4 x 768, 256 threads); `64` round 2's tiles on the grouping's items: gate/up 4 x items, down items
 // x 8, 256 threads. Flash-Next's (2,560 hidden, 640 intermediate) runs gate/up as items x 5 and down as
@@ -355,18 +355,23 @@ void experts_w8a8_case() {
     const lp::ExpertsW8a8Plan q = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700);
     expect(q.prepare.x == 2048 && q.prepare.y == 1 && q.prepare_threads == 256,
            at(card, "Qwen4-35B-A3B's 16,384 sorted rows: 2,048 prepare CTAs of 256 threads"));
-    expect(q.item_rows == 128 && q.gate_up_rows == 128 && q.gate_up_mbar && q.gate_up_ahead && q.gate_up.x == 4 &&
+    expect(q.item_rows == 128 && q.gate_up_rows == 128 && q.gate_up_mbar && !q.gate_up_ahead && q.gate_up.x == 4 &&
                q.gate_up.y == 384 && q.gate_up_threads == 512,
-           at(card, "Qwen4-35B-A3B's default: 384 items of 128 rows, gate/up 4 x 384 CTAs of 512 threads on mbarriers, a k-block ahead"));
+           at(card, "Qwen4-35B-A3B's default at 16,384 rows: 384 items of 128 rows, gate/up 4 x 384 CTAs of 512 threads on mbarriers"));
+    // 16,383 rows (one short of 64 x 256): the 64-row tiles on the grouping's items.
+    const lp::ExpertsW8a8Plan narrow = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16383, 600);
+    expect(narrow.item_rows == 64 && narrow.gate_up_rows == 64 && narrow.down_rows == 64 && narrow.gate_up.y == 600 &&
+               narrow.down.x == 600 && narrow.down.y == 8,
+           at(card, "Qwen4-35B-A3B's default at 16,383 rows: the 64-row tiles"));
     expect(q.down_rows == 128 && q.down.x == 384 && q.down.y == 16 && q.down_threads == 256,
            at(card, "Qwen4-35B-A3B's default: down 384 x 16 CTAs of 128 x 128, 256 threads"));
     const lp::ExpertsW8a8Plan explicit128 = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128);
     expect(explicit128.gate_up_rows == 128 && explicit128.gate_up_mbar && !explicit128.gate_up_ahead && explicit128.down_rows == 128 &&
                explicit128.gate_up.y == 384,
-           at(card, "IGNIS_MOE_W8A8_TILES=128: the default's tiles, no decode ahead"));
+           at(card, "IGNIS_MOE_W8A8_TILES=128: the default's tiles"));
     const lp::ExpertsW8a8Plan ahead = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128Ahead);
     expect(ahead.gate_up_rows == 128 && ahead.gate_up_mbar && ahead.gate_up_ahead && ahead.gate_up.y == 384,
-           at(card, "IGNIS_MOE_W8A8_TILES=128-ahead: the default's tiles"));
+           at(card, "IGNIS_MOE_W8A8_TILES=128-ahead: the default's tiles, each warp decoding a k-block ahead"));
     const lp::ExpertsW8a8Plan barrier = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128Barrier);
     expect(barrier.gate_up_rows == 128 && !barrier.gate_up_mbar && !barrier.gate_up_ahead && barrier.gate_up_threads == 512 && barrier.gate_up.y == 384 &&
                barrier.down_rows == 128 && barrier.down.x == 384,
@@ -379,9 +384,9 @@ void experts_w8a8_case() {
     expect(r64.item_rows == 64 && r64.gate_up_rows == 64 && r64.gate_up.x == 4 && r64.gate_up.y == 700 && r64.down_rows == 64 &&
                r64.down.x == 700 && r64.down.y == 8 && r64.gate_up_threads == 256 && r64.down_threads == 256,
            at(card, "IGNIS_MOE_W8A8_TILES=64: gate/up 4 x 700, down 700 x 8, 256 threads"));
-    // A call of 3 tokens (24 rows): 24 / 128 + min(24, 256) = 24 items at most.
-    const lp::ExpertsW8a8Plan small = lp::experts_w8a8_plan(card.record, kQwen4Experts, 24, 24);
-    expect(small.gate_up.y == 24 && small.down.x == 24, at(card, "24 sorted rows: at most 24 items of 128 rows"));
+    // A call of 3 tokens (24 rows) on the 128-row tiles: 24 / 128 + min(24, 256) = 24 items at most.
+    const lp::ExpertsW8a8Plan small = lp::experts_w8a8_plan(card.record, kQwen4Experts, 24, 24, T::Rows128);
+    expect(small.item_rows == 128 && small.gate_up.y == 24 && small.down.x == 24, at(card, "24 sorted rows: at most 24 items of 128 rows"));
     // GitHub #959: the split kernels' 320-thread CTA of 41,856 B; 102,400 B an SM on both cards hold two
     // (2 x (41,856 + 1,024) = 85,760), the most their registers allow.
     expect(q.split_threads == 320 && q.split_ctas_per_sm == 2 && q.split,
@@ -409,8 +414,9 @@ void experts_w8a8_case() {
   const lp::DeviceRecord mid_shared{36, 32ll << 20, 76 * 1024, 12, 0};
   const lp::ExpertsW8a8Plan m = lp::experts_w8a8_plan(mid_shared, kQwen4Experts, 16384, 700);
   expect(m.item_rows == 64 && m.down_rows == 64 && m.gate_up_rows == 64, "a card of 76 KiB an SM: the 64-row tiles");
-  // An RTX 30 card (compute capability 8.6, 100 KiB an SM): the 128-row tiles, gate/up on a CTA barrier a k-block by
-  // default (a wait on an mbarrier polls there); a named `128` or `128-ahead` still runs its mbarriers.
+  // An RTX 30 card (compute capability 8.6, 100 KiB an SM) at 16,384 rows: the 128-row tiles, gate/up on a CTA
+  // barrier a k-block by default (a wait on an mbarrier polls there); a named `128` or `128-ahead` still runs its
+  // mbarriers.
   const lp::DeviceRecord rtx30{82, 6ll << 20, 100 * 1024, 8, 6};
   const lp::ExpertsW8a8Plan r = lp::experts_w8a8_plan(rtx30, kQwen4Experts, 16384, 700);
   expect(r.item_rows == 128 && r.gate_up_rows == 128 && !r.gate_up_mbar && !r.gate_up_ahead && r.down_rows == 128,

@@ -419,14 +419,15 @@ the other. They are no configuration fields: `GET /v1/config` and
   above) multiplies its experts in, the comparison a speed measurement of the
   tiles needs. Every value but `64` takes each expert's rows 128 at a time, so
   a decoded weight serves twice the rows it does under `64`, and runs down on
-  128 x 128 tiles. Gate/up then runs on CTAs of 512 threads: `128-ahead`, the
-  value when unset on an RTX 50 or RTX PRO card, has each warp decode the next
-  stage of weights between its multiplies of this one, and its warps hand each
-  stage on without waiting for the whole CTA; `128` hands the stages on the
-  same way without the decode ahead; `128-barrier`, the value when unset on an
-  RTX 30 or RTX 40 card (where such a hand-over polls), has the warps meet at
-  a barrier at each stage. `down` runs gate/up 64 rows at a time; `64` gives
-  both products the 64-row tiles of earlier builds. Every value gives the
+  128 x 128 tiles. Gate/up then runs on CTAs of 512 threads: under `128` its
+  warps hand each stage of weights on without waiting for the whole CTA;
+  `128-barrier` has them meet at a barrier at each stage; `128-ahead` is
+  `128` with each warp decoding the next stage between its multiplies of this
+  one (measured slower, kept for the comparison). `down` runs gate/up 64 rows
+  at a time; `64` gives both products the 64-row tiles of earlier builds.
+  Unset, a prompt chunk of 2,048 tokens or more runs `128` on an RTX 50 or
+  RTX PRO card and `128-barrier` on an RTX 30 or RTX 40 card (where the
+  hand-over would poll), and a narrower chunk runs `64`. Every value gives the
   same bits (`ignis_kernel_moe_experts_test` holds each to the route's
   digests). A card whose SM cannot hold the 128-row tiles runs `64` whatever
   the variable says. A Qwen4-35B-A3B load whose prompt runs `w8a8` reads it at
