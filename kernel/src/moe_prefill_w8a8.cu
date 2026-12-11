@@ -210,39 +210,108 @@ __device__ __forceinline__ int item_rows(const Params &p, int e, int r0) {
 // sum, and the expressions of the input's preparation and of the epilogues are the kernels' above:
 // the bits are theirs (test_moe_experts.cu holds the digests).
 
-// Each sorted row's gate/up input, a warp per row, every k-block in order: x of its token times its
-// expert's suh, rotated and quantized as gate_up_tile does in the CTA, the codes into a8, the block's
-// scale into a8_scale and the row's d-term sum, the same fmaf chain, into a8_term.
+// Each sorted row's gate/up input, a warp per row: x of its token times its expert's suh, rotated and
+// quantized as gate_up_tile does in the CTA, the codes into a8, the block's scale into a8_scale and the
+// row's d-term sum, the same fmaf chain over the blocks in order, into a8_term. GitHub #959: eight of the
+// row's blocks at a time, four lanes a block: lane 4 v + l of block k0 + v holds inputs 16 i + 4 l + j
+// (i < 8, j < 4), so of the 128-wide Hadamard's stages (index bits 0-6, in order) bits 0, 1 and 4-6 pair
+// inputs inside the lane and bits 2, 3 between the block's four lanes: warp_hadamard128's stages in its
+// order, each the same sum and difference of the same pair, so the same bits on 8 shuffles a block
+// instead of 20 (the kernel ran on the shuffles' LSU pipe, 93% busy at 16,384 tokens); the loads still
+// four consecutive inputs a lane, the codes quantize_block's MMA order; the block's amax and code sum, a
+// max and an integer sum, in any order.
 constexpr int kABlocks = kHidden / 128;
 constexpr int kPrepareThreads = 256;
+constexpr int kPrepareBlocks = 8;  // blocks a warp rotates at a time, four lanes each
+static_assert(kABlocks % kPrepareBlocks == 0, "the row's blocks in passes of eight");
 __global__ void __launch_bounds__(kPrepareThreads) prepare_w8a8_gate_up_kernel(Params p, uint32_t rows) {
   const uint32_t row = blockIdx.x * (kPrepareThreads / 32) + (threadIdx.x >> 5);
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
+  const int v = lane >> 2, l = lane & 3;
   const int a = p.sorted[row];
   const ignis_moe_slot slot = load_slot(p.slots, p.ids[a], IGNIS_MOE_PROJ_GATE_UP);
   const __half *suh = record_planes(slot, kHidden, kGateUpOut, slot.k2).suh;
   const __nv_bfloat16 *x = p.x + static_cast<size_t>(a / kTopK) * kHidden;
   int8_t *dst = p.a8 + static_cast<size_t>(row) * kHidden;
-  constexpr int kAhead = 4;  // blocks whose words are loaded before the first of them is rotated
-  static_assert(kABlocks % kAhead == 0, "the row's blocks in groups");
   float term = 0.0f;
-  for (int k0 = 0; k0 < kABlocks; k0 += kAhead) {
-    uint2 xr[kAhead], sr[kAhead];
+#pragma unroll 1
+  for (int k0 = 0; k0 < kABlocks; k0 += kPrepareBlocks) {
+    const int kb = k0 + v;
+    float e[32];  // e[4 i + j]: input 16 i + 4 l + j of block kb
 #pragma unroll
-    for (int i = 0; i < kAhead; ++i) {
-      xr[i] = *reinterpret_cast<const uint2 *>(x + (k0 + i) * 128 + 4 * lane);
-      sr[i] = *reinterpret_cast<const uint2 *>(suh + (k0 + i) * 128 + 4 * lane);
+    for (int i = 0; i < 8; ++i) {  // rotate_words' products
+      const int at = kb * 128 + 16 * i + 4 * l;
+      const uint2 xr = *reinterpret_cast<const uint2 *>(x + at);
+      const uint2 sr = *reinterpret_cast<const uint2 *>(suh + at);
+      const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xr.x));
+      const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xr.y));
+      const float2 s01 = __half22float2(*reinterpret_cast<const __half2 *>(&sr.x));
+      const float2 s23 = __half22float2(*reinterpret_cast<const __half2 *>(&sr.y));
+      e[4 * i + 0] = x01.x * s01.x;
+      e[4 * i + 1] = x01.y * s01.y;
+      e[4 * i + 2] = x23.x * s23.x;
+      e[4 * i + 3] = x23.y * s23.y;
     }
+    // A stage inside the lane: the pair (k, k | h) of e, the lower input's sum and difference with the upper.
+    const auto local_stage = [&](int h) {
 #pragma unroll
-    for (int i = 0; i < kAhead; ++i) {
-      const int kb = k0 + i;
-      float v[4];
-      rotate_words(xr[i], sr[i], v);
-      int sum_q = 0;
-      const float s = quantize_block(v, dst + kb * 128, sum_q);
-      if (lane == 0) p.a8_scale[static_cast<size_t>(row) * kABlocks + kb] = s;
-      term = fmaf(s, static_cast<float>(sum_q), term);
+      for (int k = 0; k < 32; ++k) {
+        if ((k & h) == 0) {
+          const float lo = e[k], hi = e[k | h];
+          e[k] = lo + hi;
+          e[k | h] = lo - hi;
+        }
+      }
+    };
+    local_stage(1);  // index bit 0
+    local_stage(2);  // bit 1
+#pragma unroll
+    for (int m = 1; m < 4; m <<= 1) {  // bits 2 and 3, between the block's lanes, as warp_hadamard128's
+      const bool upper = (l & m) != 0;
+#pragma unroll
+      for (int k = 0; k < 32; ++k) {
+        const float o = __shfl_xor_sync(0xFFFFFFFFu, e[k], m);
+        e[k] = upper ? o - e[k] : e[k] + o;
+      }
+    }
+    local_stage(4);   // bit 4
+    local_stage(8);   // bit 5
+    local_stage(16);  // bit 6
+    bool finite = true;
+    float lane_max = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 32; ++k) {
+      e[k] *= 0.08838834764831845f;  // 1 / sqrt(128)
+      finite = finite && ignis_int8::finite(e[k]);
+      lane_max = fmaxf(lane_max, fabsf(e[k]));
+    }
+    // quantize_block's rule: a block with an input that is not finite traps (here any of the eight).
+    if (!__all_sync(0xFFFFFFFFu, finite)) { __trap(); }
+    float amax = fmaxf(lane_max, __shfl_xor_sync(0xFFFFFFFFu, lane_max, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    const ignis_int8::Scale rs = ignis_int8::row_scale(amax, true);
+    int sum_q = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {  // quantize_block's stores: this lane's pairs 2 l and 2 l + 1 of group i
+      int q[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        q[j] = ignis_int8::code(e[4 * i + j], rs.inverse);
+        sum_q += q[j];
+      }
+      int8_t *group = dst + kb * 128 + 16 * i;
+      *reinterpret_cast<uint16_t *>(group + pair_offset(2 * l)) = static_cast<uint16_t>((q[0] & 0xFF) | ((q[1] & 0xFF) << 8));
+      *reinterpret_cast<uint16_t *>(group + pair_offset(2 * l + 1)) = static_cast<uint16_t>((q[2] & 0xFF) | ((q[3] & 0xFF) << 8));
+    }
+    sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
+    sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
+    if (l == 0) p.a8_scale[static_cast<size_t>(row) * kABlocks + kb] = rs.scale;
+#pragma unroll
+    for (int b = 0; b < kPrepareBlocks; ++b) {  // the term's chain, block by block in order
+      const float sb = __shfl_sync(0xFFFFFFFFu, rs.scale, 4 * b);
+      const int qb = __shfl_sync(0xFFFFFFFFu, sum_q, 4 * b);
+      term = fmaf(sb, static_cast<float>(qb), term);
     }
   }
   if (lane == 0) p.a8_term[row] = term;
