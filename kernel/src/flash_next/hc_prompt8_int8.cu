@@ -63,6 +63,12 @@ std::atomic<int> g_state[2][kMaxDevices];
 std::atomic<int> g_sms[kMaxDevices];
 // Per device and format: the down kernel's clusters it runs at once, read at prepare.
 std::atomic<int> g_clusters[2][kMaxDevices];
+// GitHub #958, round 3, per device and format: the wide down forms' clusters at once (128 rows, 64 rows),
+// and per device its whole record (launch_plan.h), both written at prepare before the state.
+std::atomic<int> g_wide_clusters[2][2][kMaxDevices];
+launch_plan::DeviceRecord g_record[kMaxDevices];
+// set_down_form's form.
+std::atomic<int> g_down_form{static_cast<int>(DownForm::Auto)};
 // set_reference's switch: the frozen kernels for every launch.
 std::atomic<bool> g_reference{false};
 
@@ -111,10 +117,14 @@ bool prepare(PromptEightBit format) {
   if (const int s = state.load(); s != 0) return s == 1;
   // GitHub #955: the SM count of the card's record; one where the card does not say it.
   launch_plan::DeviceRecord card;
-  g_sms[device].store(launch_plan::device_record(device, &card) == nullptr ? card.sms : 1);
-  int32_t clusters = 0;
+  if (launch_plan::device_record(device, &card) != nullptr) card = launch_plan::DeviceRecord{1, 0, 0, 0, 0};
+  g_record[device] = card;
+  g_sms[device].store(card.sms > 0 ? card.sms : 1);
+  launch_plan::Hc8DownClusters clusters;
   const bool ok = format == PromptEightBit::Int8 ? prepare_kernels<true>(clusters) : fp8_unit::prepare(clusters);
-  g_clusters[unit(format)][device].store(clusters);
+  g_clusters[unit(format)][device].store(clusters.square);
+  g_wide_clusters[unit(format)][0][device].store(clusters.wide128);
+  g_wide_clusters[unit(format)][1][device].store(clusters.wide64);
   state.store(ok ? 1 : 2);
   return ok;
 }
@@ -156,6 +166,8 @@ int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
 
 void set_reference(bool on) { g_reference.store(on); }
 
+void set_down_form(DownForm form) { g_down_form.store(static_cast<int>(form)); }
+
 bool reference_on() { return g_reference.load(); }
 
 bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
@@ -165,23 +177,49 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
     return false;
   }
   const int device = current_device();
+  const launch_plan::DeviceRecord &card = g_record[device];
   const int sms = g_sms[device].load();
   const bool reference = g_reference.load();
   const int32_t tiles = down_tiles(p.rows, p.rank);
+  launch_plan::Hc8DownClusters at_once;
+  at_once.square = g_clusters[unit(format)][device].load();
+  at_once.wide128 = g_wide_clusters[unit(format)][0][device].load();
+  at_once.wide64 = g_wide_clusters[unit(format)][1][device].load();
+  // GitHub #958, round 3: the call's form, or set_down_form's, or the device's plan (hc8_down_plan) where the
+  // call leaves its split and partials to it; the frozen kernels are the square form's.
+  const DownForm asked = p.form != DownForm::Auto ? p.form : static_cast<DownForm>(g_down_form.load());
+  const bool by_plan = asked == DownForm::Auto && p.split == 0 && p.partial_sum == PartialSum::Auto && !reference;
   DownPlan plan;
-  plan.split = p.split > 0 ? p.split : launch_plan::hc8_down_split(card_of(sms), p.rows, p.rank);
-  if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;
-  // A split of kSegments sums its partials across clusters where the device runs them: by Auto where
-  // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, #943: its
-  // tail is the last CTA's sum; with two CTAs an SM the global sum timed faster), by Cluster (the
-  // tests) wherever.
-  const int32_t clusters = g_clusters[unit(format)][device].load();
-  const bool cluster_split = !reference && plan.split == kSegments && clusters > 0;
-  if (p.partial_sum == PartialSum::Cluster) {
-    if (!cluster_split) return false;
+  if (asked == DownForm::Wide128 || asked == DownForm::Wide64) {
+    const bool rows128 = asked == DownForm::Wide128;
+    if (reference || (p.split != 0 && p.split != kSegments) || p.partial_sum == PartialSum::Global ||
+        (rows128 ? at_once.wide128 : at_once.wide64) <= 0 || p.rank % launch_plan::kHc8WideOutputs != 0) {
+      return false;
+    }
+    plan.form = rows128 ? launch_plan::Hc8DownForm::Wide128 : launch_plan::Hc8DownForm::Wide64;
+    plan.split = kSegments;
     plan.cluster = true;
+  } else if (by_plan) {
+    const launch_plan::Hc8DownPlan chosen = launch_plan::hc8_down_plan(card, p.rows, p.rank, p.width, at_once);
+    plan.form = chosen.form;
+    plan.split = chosen.split;
+    plan.cluster = chosen.cluster;
+    if (plan.form == launch_plan::Hc8DownForm::Square && tiles > kMaxTiles) return false;
   } else {
-    plan.cluster = p.partial_sum == PartialSum::Auto && cluster_split && tiles <= clusters && tiles * kSegments <= sms;
+    plan.split = p.split > 0 ? p.split : launch_plan::hc8_down_split(card_of(sms), p.rows, p.rank);
+    if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;
+    // A split of kSegments sums its partials across clusters where the device runs them: by Auto where
+    // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, #943: its
+    // tail is the last CTA's sum; with two CTAs an SM the global sum timed faster), by Cluster (the
+    // tests) wherever.
+    const bool cluster_split = !reference && plan.split == kSegments && at_once.square > 0;
+    if (p.partial_sum == PartialSum::Cluster) {
+      if (!cluster_split) return false;
+      plan.cluster = true;
+    } else {
+      plan.cluster =
+          p.partial_sum == PartialSum::Auto && cluster_split && tiles <= at_once.square && tiles * kSegments <= sms;
+    }
   }
   if (plan.split > 1 && !plan.cluster && p.partials == nullptr) return false;
   if (format == PromptEightBit::Int8) {

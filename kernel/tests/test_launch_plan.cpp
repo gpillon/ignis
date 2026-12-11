@@ -2,7 +2,8 @@
 // is a pure function of the device record (kernel/src/launch_plan.h): the QSA indexer's wave and its
 // prompt score's grid, the dense products' 16-bit route (the tiled form's tile, the portable form's
 // grid), their FP8 route's tile, the trellis experts' 8-bit prompt route, the QSA sparse attend's
-// prompt forms, the hyper-connection mixes' 8-bit products and their prompt norm's loop (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
+// prompt forms, the hyper-connection mixes' 8-bit products (their down product's form, #958 round 3), their prompt
+// norm's loop and their prompt wave (#958). Each is held here on two cards, the RTX 5090 (170 SMs, 96 MiB of L2) and a 36-SM card
 // with 32 MiB of L2 (the RTX 5060 Ti's figures, the card spec #954 projects onto), at the shapes the
 // stages run; every expected value is worked out by hand from the rule each plan states, and on the
 // RTX 5090 it is the grid each kernel launched before #955, but the QSA indexer's wave and its score's
@@ -420,6 +421,81 @@ void hc8_case() {
   }
 }
 
+// The down product's form (#958, round 3) at rank 256, width 8,192: the busiest SM's shared-memory bytes,
+// CTAs on it x K bytes a CTA x (5 bm + 3 bn) a byte of K (square 512, wide 128 x 128 1,024, wide 64 x 128
+// 704), a square split's last CTA + 2 x 8 x 64 x 64 x 4 = 262,144; the least wins, wide 128, wide 64, square
+// on a tie. The clusters each form runs at once (the runtime's figure, an input): RTX 5090, 8 GPCs of 16 SMs
+// and 3 of 14, square (two CTAs an SM) 41, wide (one an SM) 2 x 8 + 3 = 19; the 36-SM card, 3 GPCs of 12,
+// square 3 x 3 = 9, wide 3.
+void hc8_down_plan_case() {
+  const lp::Hc8DownClusters k5090{41, 19, 19};
+  const lp::Hc8DownClusters k36{9, 3, 3};
+  using F = lp::Hc8DownForm;
+  const struct {
+    const Card &card;
+    lp::Hc8DownClusters clusters;
+    int32_t rows;
+    F form;
+    int32_t split;
+    bool cluster;
+    const char *what;
+  } cases[] = {
+      {kCards[0], k5090, 1024, F::Wide128, 8, true,
+       "1,024 rows: square 2 CTAs x 2,048 x 512 + 262,144 = 2,359,296; wide 128 16 clusters, 1 x 1,024 x 1,024 = "
+       "1,048,576; wide 64 32 clusters, 2 rounds, 1,441,792"},
+      {kCards[0], k5090, 700, F::Wide128, 8, true,
+       "700 rows: square 44 tiles split 4, 2,359,296; wide 128 12 clusters, 1,048,576; wide 64 22 clusters, 2 rounds, "
+       "1,441,792"},
+      {kCards[0], k5090, 512, F::Wide64, 8, true,
+       "512 rows: square split 8 global (256 CTAs), 2 x 1,024 x 512 + 262,144 = 1,310,720; wide 128 1,048,576; wide "
+       "64 16 clusters, 720,896"},
+      {kCards[0], k5090, 384, F::Wide64, 8, true, "384 rows: square 192 CTAs global, 1,310,720; wide 64 12 clusters, 720,896"},
+      {kCards[0], k5090, 256, F::Square, 8, true,
+       "256 rows: square 16 tiles split 8 on clusters (128 CTAs), 524,288; wide 64 720,896"},
+      {kCards[0], k5090, 16, F::Square, 8, true, "16 rows: square 32 CTAs on clusters, 524,288; wide 64 720,896"},
+      {kCards[1], k36, 1024, F::Wide128, 8, true,
+       "1,024 rows: square split 1, 2 x 8,192 x 512 = 8,388,608; wide 128 16 clusters, 6 rounds, 6,291,456; wide 64 "
+       "11 rounds, 7,929,856"},
+      {kCards[1], k36, 512, F::Wide128, 8, true,
+       "512 rows: square split 2, 2 x 4,096 x 512 + 262,144 = 4,456,448; wide 128 3 rounds, 3,145,728; wide 64 6 "
+       "rounds, 4,325,376"},
+      {kCards[1], k36, 256, F::Wide128, 8, true,
+       "256 rows: square split 4, 2,359,296; wide 128 2 rounds, 2,097,152; wide 64 3 rounds, 2,162,688"},
+      {kCards[1], k36, 16, F::Square, 8, true, "16 rows: square 32 CTAs on clusters, 524,288; wide 64 720,896"},
+      {kCards[1], lp::Hc8DownClusters{}, 1024, F::Square, 1, false, "no clusters (below 9.0): square, split 1"},
+  };
+  for (const auto &c : cases) {
+    const lp::Hc8DownPlan p = lp::hc8_down_plan(c.card.record, c.rows, 256, 8192, c.clusters);
+    expect(p.form == c.form && p.split == c.split && p.cluster == c.cluster,
+           at(c.card, std::string("HC 8-bit down form, ") + c.what + ": got form " +
+                          std::to_string(static_cast<int>(p.form)) + ", split " + std::to_string(p.split) +
+                          (p.cluster ? ", clusters" : ", global")));
+  }
+  constexpr lp::DeviceRecord kAmpere{36, 32ll << 20, 100 * 1024, 8, 6};
+  const lp::Hc8DownPlan p = lp::hc8_down_plan(kAmpere, 1024, 256, 8192, k36);
+  expect(p.form == F::Square && p.split == 1, "compute capability 8.6: no wide form, whatever the clusters say");
+}
+
+// The mix's prompt wave (#958, round 3): the largest power of two up to 1,024, 64 at least, whose rows x 60 KiB
+// (104 KiB after a MoE block) fit the L2. RTX 5090, 100,663,296 bytes: 1,024 x 61,440 = 62,914,560 fits; after a
+// combine 1,024 x 106,496 = 109,051,904 does not, 512 (54,525,952) does. 36-SM card, 33,554,432 bytes: 512 x
+// 61,440 = 31,457,280; after a combine 512 x 106,496 = 54,525,952 does not, 256 (27,262,976) does.
+void hc_mix_wave_case() {
+  const struct {
+    const Card &card;
+    bool combine;
+    int32_t wave;
+  } cases[] = {
+      {kCards[0], false, 1024}, {kCards[0], true, 512}, {kCards[1], false, 512}, {kCards[1], true, 256}};
+  for (const auto &c : cases) {
+    const int32_t wave = lp::hc_mix_wave_rows(c.card.record, c.combine);
+    expect(wave == c.wave, at(c.card, std::string("HC mix wave") + (c.combine ? " after a combine" : "") + ": got " +
+                                          std::to_string(wave) + ", want " + std::to_string(c.wave)));
+  }
+  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{}, true) == 1024, "an unknown L2 keeps 1,024 rows");
+  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{36, 4ll << 20, 100 * 1024, 12, 0}, true) == 64, "a 4 MiB L2: 64 rows");
+}
+
 // The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the
 // kernel's CTAs an SM, ceil(rows / 2)), its two groups a CTA walking the rest of the wave's rows; a row's
 // residual copied ahead (2) with nothing pending, its loads at its top (0) with an inject or a combine
@@ -466,6 +542,8 @@ int main() {
   experts_w8a8_case();
   sparse_prompt_case();
   hc8_case();
+  hc8_down_plan_case();
+  hc_mix_wave_case();
   hc_row_loop_case();
   if (failures != 0) {
     std::fprintf(stderr, "ignis_kernel_launch_plan_test: %d failure(s)\n", failures);

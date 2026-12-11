@@ -435,6 +435,91 @@ inline int32_t hc8_down_split(const DeviceRecord &d, int32_t rows, int32_t rank)
   return split;
 }
 
+// GitHub #958, round 3: the down product's forms. Square: the 64 x 64 tile above, its K split over `split`
+// CTAs (hc8_down_split), their partials summed by the tile's last CTA from global memory or, a split of
+// kHc8Segments on a narrow call, across a cluster. Wide: 128 outputs and 128 or 64 rows a tile, one K
+// sub-segment a CTA, the tile's kHc8Segments CTAs one cluster summing their partials across its shared
+// memory (compute capability 9.0 and up), one CTA an SM (three 128-byte K stages: 96 or 72 KiB).
+enum class Hc8DownForm : int32_t { Square = 0, Wide128 = 1, Wide64 = 2 };
+inline constexpr int32_t kHc8WideOutputs = 128;
+
+// What the runtime reports of the down kernels on the device, read beside the record: how many clusters of
+// kHc8Segments CTAs each form runs at once (cudaOccupancyMaxActiveClusters; 0 below compute capability 9.0
+// or with no image).
+struct Hc8DownClusters {
+  int32_t square = 0, wide128 = 0, wide64 = 0;
+};
+
+struct Hc8DownPlan {
+  Hc8DownForm form = Hc8DownForm::Square;
+  int32_t split = 1;     // CTAs a tile's K is split over (kHc8Segments for a wide form)
+  bool cluster = false;  // the tile's CTAs one cluster, summing their partials in shared memory
+};
+
+// The shared-memory bytes a down CTA of a bm x bn tile moves for each byte of K it runs, its eight warps
+// 2 x 4: the stage written once (bm + bn), each warp's ldmatrix of its rows of A (4 x bm in all) and of B
+// (2 x bn). Square 512, wide 128 x 128 1,024, wide 64 x 128 704, against 4,096, 16,384 and 8,192 MMA
+// products: half the square tile's bytes a product on the 128 x 128 tile.
+constexpr int64_t hc8_down_smem_per_k(int32_t bm, int32_t bn) { return 5 * static_cast<int64_t>(bm) + 3 * static_cast<int64_t>(bn); }
+
+// The down form and split for a call of `rows` rows (rank x width, the codes' bytes a row): the one whose
+// busiest SM moves the fewest bytes through its shared memory -- its CTAs on that SM, from the CTAs (or the
+// clusters a round, `clusters`) the card runs at once, times the bytes each moves; a square split's last CTA
+// adds its copy and read of the tile's kHc8Segments partials -- the wide 128 x 128 tile, then the wide
+// 64 x 128 one, then the square one on a tie. The square form's split and cluster as hc8_down_split and
+// #943 had them: a split of kHc8Segments sums across a cluster where every tile's cluster runs at once and
+// the grid gives no SM two CTAs. A wide form only where its clusters run (and the rank is whole wide tiles).
+inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t rank, int32_t width,
+                                 const Hc8DownClusters &clusters) {
+  const int64_t sms = d.sms > 1 ? d.sms : 1;
+  const auto ceil_div = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
+  Hc8DownPlan square;
+  square.split = hc8_down_split(d, rows, rank);
+  const int64_t tiles = static_cast<int64_t>(rank / kHc8DownOutputs) * ceil_div(rows, kHc8DownRows);
+  const int64_t ctas = tiles * square.split;
+  square.cluster = square.split == kHc8Segments && clusters.square > 0 && tiles <= clusters.square && ctas <= sms;
+  int64_t best = ceil_div(ctas, sms) * (width / square.split) * hc8_down_smem_per_k(kHc8DownRows, kHc8DownOutputs);
+  if (square.split > 1 && !square.cluster) best += 2 * kHc8Segments * kHc8DownRows * kHc8DownOutputs * 4;
+  Hc8DownPlan plan = square;
+  if (d.major < 9 || rank % kHc8WideOutputs != 0) return plan;
+  const struct {
+    Hc8DownForm form;
+    int32_t bm, at_once;
+  } wide[] = {{Hc8DownForm::Wide64, 64, clusters.wide64}, {Hc8DownForm::Wide128, 128, clusters.wide128}};
+  for (const auto &w : wide) {
+    if (w.at_once <= 0) continue;
+    const int64_t needed = static_cast<int64_t>(rank / kHc8WideOutputs) * ceil_div(rows, w.bm);
+    const int64_t round = needed < w.at_once ? needed : w.at_once;
+    const int64_t cost = ceil_div(needed, w.at_once) * ceil_div(round * kHc8Segments, sms) * (width / kHc8Segments) *
+                         hc8_down_smem_per_k(w.bm, kHc8WideOutputs);
+    if (cost <= best) {
+      best = cost;
+      plan.form = w.form;
+      plan.split = kHc8Segments;
+      plan.cluster = true;
+    }
+  }
+  return plan;
+}
+
+// GitHub #958, round 3: the rows of a mix's prompt wave (hc.cu), the scratch the load plans holding
+// kHcMixWaveRows (and the 8-bit kernels taking no more): the largest power of two up to it, 64 at least,
+// whose bytes the wave's norm moves through the L2 -- the residual read and written, y, the codes and the
+// normed rows, 60 KiB a row at Qwen4-35B-A3B's width; after a MoE block (`combine`) its accumulator read and
+// zeroed, the shared expert's output and the MoE's x too, 104 KiB -- fit the card's L2, so that the codes
+// and normed rows it writes are still there when the products read them. A card whose L2 is not known
+// keeps kHcMixWaveRows.
+inline constexpr int32_t kHcMixWaveRows = 1024;
+inline constexpr int64_t kHcWaveRowBytes = 60 * 1024;
+inline constexpr int64_t kHcWaveCombineRowBytes = 104 * 1024;
+inline int32_t hc_mix_wave_rows(const DeviceRecord &d, bool combine) {
+  if (d.l2_bytes <= 0) return kHcMixWaveRows;
+  const int64_t per_row = combine ? kHcWaveCombineRowBytes : kHcWaveRowBytes;
+  int32_t wave = kHcMixWaveRows;
+  while (wave > 64 && wave * per_row > d.l2_bytes) wave /= 2;
+  return wave;
+}
+
 // The up product's CTAs a 64-row tile: as many as fill the card's resident slots (two CTAs an SM), at
 // most hidden / 32, each a contiguous run of the tile's hidden / 16 half tiles (GitHub #958).
 inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden) {

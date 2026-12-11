@@ -149,6 +149,7 @@ cuda     proj_paired_f6_kernel            kernel/src/flash_next/gdn_decode.cu   
 # sm_120a set's): integer MMA, the INT8 copies of their weights made on the CUDA cores.
 mma      hc8_down_kernel                  kernel/src/flash_next/hc_prompt8_kernel.cuh # #943: mix_down and the activation
 mma      hc8_up_kernel                    kernel/src/flash_next/hc_prompt8_kernel.cuh # #943: mix_up and the stream reduce
+cuda     hc8_down_wide_kernel             kernel/src/flash_next/hc_prompt8_kernel.cuh # #958: mix_down's wide tiles on clusters, compute capability 9.0 and up (a trap below it, where the plan keeps hc8_down_kernel)
 mma      hc8_down_reference_kernel        kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_down_kernel
 mma      hc8_up_reference_kernel          kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_up_kernel
 cuda     hc8_int8_weights_kernel          kernel/src/flash_next/hc_prompt8_int8.cu    # #943: the INT8 copy of an FP8 row-scale matrix

@@ -93,6 +93,12 @@ void fn_hc_set_row_norm_rebuild(bool on);
 // the next row's residual copied into shared memory while this one finishes) override its plan, so a
 // test runs any card's. The same bits either way.
 void fn_hc_set_row_norm_loop(bool on, int32_t ctas = 0, int32_t ahead = -1);
+// GitHub #958, round 3: for the tests and benches: a prompt call's waves hold `rows` rows (0, the default:
+// launch_plan.h's hc_mix_wave_rows for the device, the most that keeps the rows' bytes the wave's norm
+// moves within the card's L2: 1,024 on the RTX 5090, 512 after a MoE block; at most 1,024, the scratch
+// the load plans), and with `dependent_down` (the default) an 8-bit wave's down launch is the norm
+// launch's programmatic dependent. The same bits either way.
+void fn_hc_set_wave_plan(int32_t rows = 0, bool dependent_down = true);
 
 // hidden_s += y * inj_s for every stream, in place, in BF16 (each product and
 // each sum rounded, as the reference's bf16 ops do).
