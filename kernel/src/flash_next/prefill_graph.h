@@ -36,6 +36,19 @@
 // node (same_graph), so the hypothesis the readiness rests on -- the forward's capture is a pure
 // function of the Key -- is checked where the tests run.
 //
+// GitHub #951, round 3: the chunk readied is the one the caller names (the scheduler's next span:
+// a solo read's next width, cut where its job is), so a read whose widths change span by span
+// launches a readied exec at each; and the execs take no more of the card than the VRAM plan's
+// line (set_budget). The driver keeps what an instantiation takes for later execs and gives none
+// of it back at a destroy (kernel/tests/bench_prefill_graph_launch.cu, `memory`), so the line holds
+// the execs alive at once: an exec is estimated at its node count times the most a node took of the
+// card at an instantiation, and a readiness whose exec would pass the line beside the one running
+// destroys the others (a destroy beside the card's work does not wait for it, the same probe) and,
+// if that is not room enough, keeps its capture and waits for the room: the next call, the card
+// idle, destroys the exec that ran and instantiates from the capture. A readied exec is uploaded
+// on a stream of its own: an upload on the stream the card works on waits for that work to end
+// (the same probe), which put a new shape's upload after the span before it.
+//
 // What the forward may launch: what a graph may hold. Kernels, device-to-device copies and
 // memsets, event records and waits on streams forked from the chunk's, copies from page-locked
 // host memory written before the launch, or after it behind a host node that waits for the host to
@@ -132,6 +145,17 @@ class PrefillGraphs {
   PrefillGraphs &operator=(const PrefillGraphs &) = delete;
   ~PrefillGraphs();
 
+  // GitHub #951: the VRAM plan's line for the load's execs, in bytes (ignis_model_load_options's
+  // prefill_graph_bytes); 0, none. An exec alone is instantiated whatever its size.
+  void set_budget(uint64_t bytes) { budget_ = bytes; }
+  // GitHub #951: the line taken from the card once, after the load's other graphs, the card idle:
+  // execs of placeholder kernels instantiated until what they took is as much of the line as they
+  // fit, then destroyed. The driver keeps their memory for the execs to come, so no exec within the
+  // line grows it later -- an instantiation that grows it waits for the card's work to end
+  // (bench_prefill_graph_launch.cu `growth`), which put a readied exec after the span before it --
+  // and what a node of them took is the first estimate of an exec. Once a load; none without a line.
+  void reserve();
+
   // Whether the next chunk of a graphed shape runs as a graph: on from the load, off once a graph
   // failed (fail) or when a test turns it off. set_on(true) also forgets a failure. Either drops
   // an exec readied ahead.
@@ -145,6 +169,9 @@ class PrefillGraphs {
   // forward's launches follow the rows by such blocks) and of `dense` attention: a chunk of
   // another shape finds none at its capture, and runs eagerly without one.
   bool keeps(int32_t row_block, int32_t tokens, bool dense) const;
+  // GitHub #951: whether the chunk `key` names was readied ahead (its exec, or its capture waiting
+  // for the room).
+  bool readied(const Key &key) const { return ahead_.ready && ahead_.key == key; }
 
   // The chunk `key` names, its forward `forward` (0, or -1 and its error) on `stream`, as a graph.
   // 0: launched -- the exec readied ahead for `key` (*ahead true; its rows' gate is in it when
@@ -162,9 +189,11 @@ class PrefillGraphs {
   // GitHub #951: while the card runs the chunk just launched, the exec of the chunk `key` names --
   // its forward `forward`, captured now -- readied for the next call: the kept exec of its node
   // count updated from the capture (the running one's next launch takes it), or one instantiated
-  // in a slot that is not running and uploaded. Nothing runs on the card but the upload, ordered
-  // after the stream's work; a capture or an exec that fails leaves nothing readied and the graphs
-  // on. Host time counted apart (ahead_nanos).
+  // in a slot that is not running and uploaded on the graphs' own stream, the other execs not
+  // running destroyed first where the budget needs their room; or, when the exec would not fit
+  // the budget beside the one running, the capture kept for the next call to instantiate. Nothing
+  // runs on the card but the upload; a capture or an exec that fails leaves nothing readied and
+  // the graphs on. Host time counted apart (ahead_nanos).
   void ready_ahead(cudaStream_t stream, ignis_residency *residency, const Key &key,
                    const std::function<int32_t(std::string *)> &forward);
   // Forgets the exec readied ahead (counted missed when one was).
@@ -189,7 +218,6 @@ class PrefillGraphs {
   struct Slot {
     std::size_t nodes = 0;
     cudaGraphExec_t exec = nullptr;
-    uint64_t bytes = 0;      // device memory its instantiation took
     uint64_t last_use = 0;   // the chunk that last launched or readied it
     int32_t tokens = 0;      // the width and the attention of the chunk it was captured from
     bool dense = false;
@@ -199,11 +227,21 @@ class PrefillGraphs {
   // The capture of `forward` on `stream` into *graph, its node count in *nodes; false with *why.
   bool capture(cudaStream_t stream, ignis_residency *residency, const std::function<int32_t(std::string *)> &forward,
                cudaGraph_t *graph, std::size_t *nodes, std::string *why);
-  // `slot`'s exec instantiated from `graph`; false with *why.
-  bool instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes, std::string *why);
-  // `slot` launched on `stream`.
+  // `slot`'s exec instantiated from `graph` and uploaded on `upload` (the chunk's stream at a call,
+  // the graphs' own beside the card's work); false with *why.
+  bool instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes, cudaStream_t upload, std::string *why);
+  // `slot` launched on `stream`, after its upload.
   cudaError_t launch(Slot &slot, cudaStream_t stream, const std::function<void()> &before_fresh_launch);
   void remember(Slot &slot, const Key &key);
+  // GitHub #951: what an exec of `nodes` nodes is estimated to take of the card; the kept execs'
+  // estimates but `except`'s; `slot`'s exec destroyed.
+  uint64_t estimate(std::size_t nodes) const;
+  uint64_t kept_bytes(const Slot *except) const;
+  void retire(Slot &slot);
+  // Room made for an exec of `nodes` in the budget by destroying the kept execs but `keep`'s, the
+  // least recently used first, as few as it needs; `slot` the one to instantiate it in, or null
+  // when even then it would not fit beside `keep`'s.
+  Slot *room_for(std::size_t nodes, const Slot *keep);
 
   Slot slots_[kSlots];
   bool on_ = true;
@@ -215,10 +253,21 @@ class PrefillGraphs {
   struct Ahead {
     bool ready = false;
     Key key;
-    int32_t slot = -1;
-    cudaGraph_t graph = nullptr;  // its capture, kept while checking
+    int32_t slot = -1;            // its exec's; -1 while it waits for the room
+    cudaGraph_t graph = nullptr;  // its capture, kept while checking or waiting for the room
+    std::size_t nodes = 0;
   } ahead_;
   ignis_prefill_graph_stats counted_{};
+  // GitHub #951: the budget (0: none), the most a node took of the card at an instantiation, what
+  // the instantiations took of it in all (the driver keeps it), and the stream readied execs are
+  // uploaded on, with the event a launch waits for.
+  uint64_t budget_ = 0;
+  bool reserved_ = false;
+  double node_bytes_ = 0;
+  uint64_t taken_ = 0;
+  cudaStream_t upload_stream_ = nullptr;
+  cudaEvent_t uploaded_ = nullptr;
+  bool upload_pending_ = false;
 };
 
 // GitHub #951: whether two captures hold the same nodes, in the same order, of the same types and

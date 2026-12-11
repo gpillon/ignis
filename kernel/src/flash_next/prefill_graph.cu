@@ -23,7 +23,69 @@ uint64_t nanos_since(std::chrono::steady_clock::time_point began) {
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
 }
 
+// GitHub #951: the reserve's placeholder kernel, instantiated and never launched; its arguments
+// about a prompt chunk kernel's.
+struct ReserveArgs {
+  uint64_t words[32];
+};
+
+__global__ void reserve_placeholder(ReserveArgs) {}
+
+uint64_t free_bytes() {
+  std::size_t free = 0;
+  std::size_t total = 0;
+  if (cudaMemGetInfo(&free, &total) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  return free;
+}
+
 }  // namespace
+
+void PrefillGraphs::reserve() {
+  if (reserved_ || budget_ == 0) return;
+  reserved_ = true;
+  constexpr int kNodes = 1000;
+  constexpr int kMostExecs = 64;
+  cudaGraph_t graph = nullptr;
+  if (cudaGraphCreate(&graph, 0) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return;
+  }
+  ReserveArgs args{};
+  void *params[] = {&args};
+  cudaKernelNodeParams kernel{};
+  kernel.func = reinterpret_cast<void *>(reserve_placeholder);
+  kernel.gridDim = dim3(1);
+  kernel.blockDim = dim3(32);
+  kernel.kernelParams = params;
+  bool built = true;
+  for (int i = 0; i < kNodes && built; ++i) {
+    cudaGraphNode_t node = nullptr;
+    built = cudaGraphAddKernelNode(&node, graph, nullptr, 0, &kernel) == cudaSuccess;
+  }
+  std::vector<cudaGraphExec_t> execs;
+  uint64_t step = 0;
+  // Each exec's take measured; the next one instantiated while it is predicted to fit the line.
+  while (built && static_cast<int>(execs.size()) < kMostExecs && taken_ + step <= budget_) {
+    const uint64_t before = free_bytes();
+    cudaGraphExec_t exec = nullptr;
+    if (cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) break;
+    execs.push_back(exec);
+    const uint64_t after = free_bytes();
+    const uint64_t took = before > after ? before - after : 0;
+    taken_ += took;
+    step = std::max(step, took);
+  }
+  (void)cudaGetLastError();
+  if (taken_ > 0 && !execs.empty()) {
+    node_bytes_ = static_cast<double>(taken_) / static_cast<double>(execs.size() * kNodes);
+  }
+  for (cudaGraphExec_t exec : execs) cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  counted_.peak_exec_bytes = std::max(counted_.peak_exec_bytes, taken_);
+}
 
 uint64_t LateRowsGate::arm() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -49,6 +111,58 @@ PrefillGraphs::~PrefillGraphs() {
   for (Slot &slot : slots_) {
     if (slot.exec != nullptr) cudaGraphExecDestroy(slot.exec);
   }
+  if (uploaded_ != nullptr) cudaEventDestroy(uploaded_);
+  if (upload_stream_ != nullptr) cudaStreamDestroy(upload_stream_);
+}
+
+uint64_t PrefillGraphs::estimate(std::size_t nodes) const {
+  // In the driver's 2 MiB pages.
+  constexpr uint64_t kPage = 2ull << 20;
+  const auto bytes = static_cast<uint64_t>(node_bytes_ * static_cast<double>(nodes));
+  return (bytes + kPage - 1) / kPage * kPage;
+}
+
+uint64_t PrefillGraphs::kept_bytes(const Slot *except) const {
+  uint64_t bytes = 0;
+  for (const Slot &slot : slots_) {
+    if (slot.exec != nullptr && &slot != except) bytes += estimate(slot.nodes);
+  }
+  return bytes;
+}
+
+void PrefillGraphs::retire(Slot &slot) {
+  if (slot.exec != nullptr) cudaGraphExecDestroy(slot.exec);
+  if (&slot - slots_ == ahead_.slot) drop_ahead();
+  slot = Slot{};
+  counted_.exec_bytes = kept_bytes(nullptr);
+}
+
+PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep) {
+  // The slot: an empty one, else the least recently used, never `keep`.
+  Slot *slot = nullptr;
+  for (Slot &s : slots_) {
+    if (&s == keep) continue;
+    const bool empty = s.exec == nullptr;
+    if (slot == nullptr || (empty && slot->exec != nullptr) ||
+        (empty == (slot->exec == nullptr) && s.last_use < slot->last_use)) {
+      slot = &s;
+    }
+  }
+  if (slot == nullptr || budget_ == 0) return slot;
+  // The others but `keep`'s destroyed, the least recently used first, until it fits.
+  const auto fits = [&] { return kept_bytes(slot) + estimate(nodes) <= budget_; };
+  while (!fits()) {
+    Slot *victim = nullptr;
+    for (Slot &s : slots_) {
+      if (s.exec != nullptr && &s != keep && &s != slot && (victim == nullptr || s.last_use < victim->last_use)) {
+        victim = &s;
+      }
+    }
+    if (victim == nullptr) break;
+    retire(*victim);
+  }
+  // An exec alone is instantiated whatever its estimate: the line is the most there is.
+  return fits() || keep == nullptr || keep->exec == nullptr ? slot : nullptr;
 }
 
 void PrefillGraphs::set_on(bool on) {
@@ -112,13 +226,9 @@ bool PrefillGraphs::capture(cudaStream_t stream, ignis_residency *residency,
   return true;
 }
 
-bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes, std::string *why) {
-  if (slot.exec != nullptr) {
-    cudaGraphExecDestroy(slot.exec);
-    slot.exec = nullptr;
-  }
-  counted_.exec_bytes -= slot.bytes;
-  slot = Slot{};
+bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes, cudaStream_t upload,
+                                std::string *why) {
+  retire(slot);
   std::size_t free_before = 0;
   std::size_t free_after = 0;
   std::size_t total = 0;
@@ -131,16 +241,38 @@ bool PrefillGraphs::instantiate(Slot &slot, cudaGraph_t graph, std::size_t nodes
     return false;
   }
   slot.nodes = nodes;
+  // GitHub #951: what the card gave the driver for it, which the driver keeps: an exec it has room
+  // for already takes nothing, so the most a node took is the estimate.
   if (measured && cudaMemGetInfo(&free_after, &total) == cudaSuccess && free_after < free_before) {
-    slot.bytes = free_before - free_after;
+    // The driver's memory did not hold the execs alive: they take at least all of it.
+    taken_ += free_before - free_after;
+    std::size_t alive = 0;
+    for (const Slot &s : slots_) alive += s.exec != nullptr ? s.nodes : 0;
+    node_bytes_ = std::max(node_bytes_, static_cast<double>(taken_) / static_cast<double>(std::max<std::size_t>(alive, 1)));
   }
   counted_.instantiated += 1;
-  counted_.exec_bytes += slot.bytes;
-  counted_.peak_exec_bytes = std::max(counted_.peak_exec_bytes, counted_.exec_bytes);
+  counted_.exec_bytes = kept_bytes(nullptr);
+  counted_.peak_exec_bytes = std::max({counted_.peak_exec_bytes, counted_.exec_bytes, taken_});
+  // GitHub #951: uploaded before its launch, which then is a warm one and takes its rows after it:
+  // a fresh exec's first launch maps its memory (the CUDA Programming Guide, 4.2.5.4.1), 50-60 ms of
+  // the host's at about 7,100 nodes against 11-19 ms for the upload (bench_prefill_graph_launch.cu).
+  // Its launch waits for the upload's event.
+  if (cudaGraphUpload(slot.exec, upload) == cudaSuccess &&
+      (uploaded_ != nullptr || cudaEventCreateWithFlags(&uploaded_, cudaEventDisableTiming) == cudaSuccess) &&
+      cudaEventRecord(uploaded_, upload) == cudaSuccess) {
+    slot.uploaded = true;
+    upload_pending_ = true;
+  } else {
+    (void)cudaGetLastError();
+  }
   return true;
 }
 
 cudaError_t PrefillGraphs::launch(Slot &slot, cudaStream_t stream, const std::function<void()> &before_fresh_launch) {
+  if (upload_pending_) {
+    if (cudaStreamWaitEvent(stream, uploaded_, 0) != cudaSuccess) return cudaGetLastError();
+    upload_pending_ = false;
+  }
   if (slot.launches == 0 && !slot.uploaded && before_fresh_launch) before_fresh_launch();
   const cudaError_t launched = cudaGraphLaunch(slot.exec, stream);
   if (launched == cudaSuccess) {
@@ -164,10 +296,16 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
   running_ = -1;
   const bool readied = ahead_.ready && ahead_.key == key;
   if (ahead_.ready && !readied) drop_ahead();
+  if (readied && ahead_.slot < 0 && !may_instantiate) {
+    // GitHub #951: a capture that waited for the room, of a width the load instantiates no exec of at
+    // a call: its instantiation now would cost the card more than the chunk's eager launches.
+    drop_ahead();
+    *why = "no room for its exec";
+    return kNoExec;
+  }
   cudaGraph_t graph = nullptr;
   std::size_t nodes = 0;
   if (readied) {
-    Slot &slot = slots_[ahead_.slot];
     bool same = true;
     if (checking_) {
       // The hypothesis the readiness rests on, held where the tests run: the chunk's own capture is
@@ -192,6 +330,24 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
       graph = nullptr;
       // Residency's rule (c): its fork joined before a captured graph launches after eager steps.
       (void)ignis_residency_join(residency, stream);
+      if (ahead_.slot < 0) {
+        // GitHub #951: readied as a capture that waited for the room: the card idle, the execs the
+        // budget needs destroyed, its exec instantiated from it.
+        Slot *room = room_for(ahead_.nodes, nullptr);
+        const auto at = std::chrono::steady_clock::now();
+        if (room == nullptr || !instantiate(*room, ahead_.graph, ahead_.nodes, stream, why)) {
+          if (room == nullptr) *why = "no slot for the chunk's exec readied ahead";
+          ahead_.ready = false;
+          drop_ahead();
+          (void)ignis_residency_join(residency, stream);
+          (void)cudaGetLastError();
+          return -1;
+        }
+        counted_.instantiate_nanos += nanos_since(at);
+        ahead_.slot = static_cast<int32_t>(room - slots_);
+        remember(*room, key);
+      }
+      Slot &slot = slots_[ahead_.slot];
       ahead_.ready = false;
       drop_ahead();
       slot.last_use = ++uses_;
@@ -242,27 +398,17 @@ int32_t PrefillGraphs::run(cudaStream_t stream, ignis_residency *residency, cons
   if (updated) {
     counted_.updated += 1;
   } else {
-    // The least recently used slot's, instantiated from the capture (no exec runs at a call).
-    if (slot == nullptr) {
-      slot = &slots_[0];
-      for (Slot &s : slots_) {
-        if (s.last_use < slot->last_use) slot = &s;
-      }
-    }
+    // Instantiated from the capture in place of the exec whose update was refused, or in the slot
+    // the budget makes room in (no exec runs at a call), and uploaded on the chunk's stream.
+    if (slot != nullptr) retire(*slot);
+    slot = room_for(nodes, nullptr);
     const auto at = std::chrono::steady_clock::now();
-    if (!instantiate(*slot, graph, nodes, why)) {
+    if (slot == nullptr || !instantiate(*slot, graph, nodes, stream, why)) {
+      if (slot == nullptr) *why = "no slot for the chunk's exec";
       cudaGraphDestroy(graph);
       (void)ignis_residency_join(residency, stream);
       (void)cudaGetLastError();
       return -1;
-    }
-    // GitHub #951: uploaded before its launch, which then is a warm one and takes its rows after it:
-    // a fresh exec's first launch maps its memory (the CUDA Programming Guide, 4.2.5.4.1), 50-60 ms of
-    // the host's at about 7,100 nodes against 11-19 ms for the upload (bench_prefill_graph_launch.cu).
-    if (cudaGraphUpload(slot->exec, stream) == cudaSuccess) {
-      slot->uploaded = true;
-    } else {
-      (void)cudaGetLastError();
     }
     counted_.instantiate_nanos += nanos_since(at);
   }
@@ -314,28 +460,38 @@ void PrefillGraphs::ready_ahead(cudaStream_t stream, ignis_residency *residency,
     }
   }
   if (!ready) {
-    // An exec whose update was refused is instantiated in its place, unless it runs.
-    if (slot != nullptr && slot - slots_ == running_) slot = nullptr;
+    // An exec whose update was refused is instantiated in its place, unless it runs; else in the
+    // slot the budget makes room in beside the one running (bench_prefill_graph_launch.cu `memory`:
+    // a destroy beside the card's work does not wait for it).
+    Slot *running = running_ >= 0 ? &slots_[running_] : nullptr;
+    if (slot != nullptr && slot != running) retire(*slot);
+    slot = room_for(nodes, running);
     if (slot == nullptr) {
-      for (Slot &s : slots_) {
-        if (&s - slots_ == running_) continue;
-        if (slot == nullptr || s.last_use < slot->last_use) slot = &s;
-      }
+      // GitHub #951: no room beside the exec running: its capture kept for the next call, which
+      // instantiates it with the card idle once that exec is destroyed.
+      ahead_.ready = true;
+      ahead_.key = key;
+      ahead_.slot = -1;
+      ahead_.graph = graph;
+      ahead_.nodes = nodes;
+      counted_.ahead_nanos += nanos_since(began);
+      return;
     }
     // An upload makes its first launch a warm one: the work a fresh exec's first launch does (tens of
-    // ms of the host's with a host node in it) is done here, beside the card's work.
-    ready = slot != nullptr && instantiate(*slot, graph, nodes, &why) && cudaGraphUpload(slot->exec, stream) == cudaSuccess;
-    if (ready) {
-      slot->uploaded = true;
-    } else {
+    // ms of the host's with a host node in it) is done here, beside the card's work, on a stream of
+    // its own: on the chunk's, it would wait for the card's work to end (the same probe).
+    if (upload_stream_ == nullptr && cudaStreamCreateWithFlags(&upload_stream_, cudaStreamNonBlocking) != cudaSuccess) {
       (void)cudaGetLastError();
+      upload_stream_ = nullptr;
     }
+    ready = instantiate(*slot, graph, nodes, upload_stream_ != nullptr ? upload_stream_ : stream, &why);
   }
   if (ready) {
     remember(*slot, key);
     ahead_.ready = true;
     ahead_.key = key;
     ahead_.slot = static_cast<int32_t>(slot - slots_);
+    ahead_.nodes = nodes;
     if (checking_) {
       ahead_.graph = graph;
       graph = nullptr;

@@ -98,15 +98,17 @@ impl Spans {
     }
 
     /// GitHub #951: one span of `tokens` on `seq` as the server sends a
-    /// prompt's ([`FlashNextEngine::span_served`]): the state after it, and
-    /// its logits when it draws (`next` none).
+    /// prompt's ([`FlashNextEngine::span_served`]), the span after it named
+    /// `next_span` tokens (0: none named): the state after it, and its logits
+    /// when it draws (`next` none).
     #[allow(clippy::too_many_arguments)]
     fn served(
         &mut self, engine: &FlashNextEngine, seq: &mut Seq<'_>, context: &mut NgramContext, tokens: &[u32], next: Option<u32>,
-        deferred: DeferredRows, what: &str,
+        next_span: u32, deferred: DeferredRows, what: &str,
     ) {
         let began = Instant::now();
-        let logits = engine.span_served(seq, context, tokens, next, deferred).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let logits =
+            engine.span_served(seq, context, tokens, next, next_span, deferred).unwrap_or_else(|e| panic!("{what}: {e}"));
         self.times.push(began.elapsed());
         self.logits.extend(logits);
         self.states.push(seq.snapshot().unwrap_or_else(|e| panic!("{what}: snapshot: {e:?}")));
@@ -232,6 +234,25 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     );
     assert!(readied.ahead_time > Duration::ZERO, "{what}: the host's time readying them counted apart: {readied:?}");
 
+    // GitHub #951: a solo read's spans of mixed widths, each naming the span after it as the scheduler
+    // does: every span after the first launches the exec readied for it while the card ran the one
+    // before -- a new shape instantiated beside the card's work, within the plan's line, the ragged
+    // last span's too -- held node for node to its own capture, with the eager cut's bits.
+    let cut = [CHUNK / 2, CHUNK, CHUNK / 2, CHUNK, a.len() - 3 * CHUNK];
+    engine.prefill_graphs(Some(false)).expect("the switch");
+    let eager_cut = served_cut(&engine, &a, &cut, false, &format!("{what}: a in mixed widths, eager"));
+    let before = engine.prefill_graphs(PrefillGraphsSwitch::Checking).expect("the switch");
+    let named = served_cut(&engine, &a, &cut, true, &format!("{what}: a in mixed widths, each naming the next"));
+    same_spans(&named, &eager_cut, &format!("{what}: a in mixed widths, named, against eager"), &engine);
+    let after = graphs(&engine);
+    let later = cut.len() as u64 - 1;
+    assert_eq!(after.ahead - before.ahead, later, "{what}: every span after the first on the exec readied for it: {after:?}");
+    assert_eq!(
+        (after.ahead_checked - before.ahead_checked, after.ahead_mismatched - before.ahead_mismatched),
+        (later, 0),
+        "{what}: each the span's own capture, node for node: {after:?}"
+    );
+
     // Overtakes: two sequences' spans alternating chunk by chunk, so the exec each span readies is the
     // other sequence's chunk's to miss; each full span captures at its call, updating a kept exec of
     // its node count in place or, of the load's widest width, instantiating one.
@@ -243,11 +264,11 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     for i in 0..spans_a.len().max(spans_b.len()) {
         if let Some(span) = spans_a.get(i) {
             let next = a.get((i + 1) * CHUNK).copied();
-            alternated_a.served(&engine, &mut seq_a, &mut context_a, span, next, DeferredRows::default(), &format!("{what}: alternated a, span {i}"));
+            alternated_a.served(&engine, &mut seq_a, &mut context_a, span, next, 0, DeferredRows::default(), &format!("{what}: alternated a, span {i}"));
         }
         if let Some(span) = spans_b.get(i) {
             let next = b.get((i + 1) * CHUNK).copied();
-            alternated_b.served(&engine, &mut seq_b, &mut context_b, span, next, DeferredRows::default(), &format!("{what}: alternated b, span {i}"));
+            alternated_b.served(&engine, &mut seq_b, &mut context_b, span, next, 0, DeferredRows::default(), &format!("{what}: alternated b, span {i}"));
         }
     }
     drop((seq_a, seq_b));
@@ -265,7 +286,7 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     let mut reused = Spans::new();
     for (i, span) in spans_a.iter().enumerate().skip(2) {
         let next = a.get((i + 1) * CHUNK).copied();
-        reused.served(&engine, &mut seq, &mut context, span, next, DeferredRows::default(), &format!("{what}: reused a, span {i}"));
+        reused.served(&engine, &mut seq, &mut context, span, next, 0, DeferredRows::default(), &format!("{what}: reused a, span {i}"));
     }
     drop(seq);
     assert!(reused.logits == eager_a.logits, "{what}: reused a: the last span's logits, graphed against eager");
@@ -326,9 +347,9 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     // the launch its gate lets run on; the graphs serve on.
     let before = graphs(&engine);
     let (mut seq, mut context) = engine.sequence().unwrap();
-    engine.span_served(&mut seq, &mut context, spans_a[0], Some(a[CHUNK]), DeferredRows::default()).expect("a's first span");
+    engine.span_served(&mut seq, &mut context, spans_a[0], Some(a[CHUNK]), 0, DeferredRows::default()).expect("a's first span");
     let failing = DeferredRows { fail_round: Some(0), ..DeferredRows::default() };
-    let err = engine.span_served(&mut seq, &mut context, spans_a[1], Some(a[2 * CHUNK]), failing).map(|_| ()).expect_err("a span with no rows fails");
+    let err = engine.span_served(&mut seq, &mut context, spans_a[1], Some(a[2 * CHUNK]), 0, failing).map(|_| ()).expect_err("a span with no rows fails");
     assert!(err.starts_with("the n-gram rows: round 0 has no rows"), "{what}: the fill's error first: {err}");
     drop(seq);
     let after_failure = graphs(&engine);
@@ -424,7 +445,26 @@ fn served(
     for (i, span) in tokens.chunks(CHUNK).enumerate() {
         between(i);
         let next = tokens.get((i + 1) * CHUNK).copied();
-        spans.served(engine, &mut seq, &mut context, span, next, fills(i), &format!("{what}: span {i}"));
+        spans.served(engine, &mut seq, &mut context, span, next, 0, fills(i), &format!("{what}: span {i}"));
+    }
+    spans
+}
+
+/// GitHub #951: `tokens` on a fresh sequence in spans of `cut`'s widths, as
+/// the server sends a solo read's: each with the prompt's next token but the
+/// last, and, when `named`, the span after it named as the scheduler names it
+/// (`ignis_prefill_options::next_span_tokens`).
+fn served_cut(engine: &FlashNextEngine, tokens: &[u32], cut: &[usize], named: bool, what: &str) -> Spans {
+    assert_eq!(cut.iter().sum::<usize>(), tokens.len(), "{what}: the cut covers the prompt");
+    let (mut seq, mut context) = engine.sequence().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut spans = Spans::new();
+    let mut at = 0;
+    for (i, &width) in cut.iter().enumerate() {
+        let next = tokens.get(at + width).copied();
+        let next_span = if named { cut.get(i + 1).copied().unwrap_or(0) as u32 } else { 0 };
+        let span = &tokens[at..at + width];
+        spans.served(engine, &mut seq, &mut context, span, next, next_span, DeferredRows::default(), &format!("{what}: span {i}"));
+        at += width;
     }
     spans
 }
@@ -505,7 +545,71 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
     let qwen4_last = LastLayer { layer: 39, hidden: 2048 };
     check(&qwen4, Some(14 << 30), qwen4_last);
     check(&qwen4, Some(6 << 30), qwen4_last);
+    a_solo_read_s_spans_launch_the_execs_readied_within_the_line(&qwen4);
     a_dflash2_load_graphs_no_chunk(&qwen4);
+}
+
+/// GitHub #951: a solo read at the 16 GB plan's solo width, cut as the
+/// adaptive width cuts one (#946: the chunk, 4,096, 12,288, 16,384, the
+/// rest), each span naming the next: every span after the first launches the
+/// exec readied for it while the card ran the one before, held node for node
+/// to its own capture, with the eager cut's bits -- one whose exec would not
+/// fit the plan's line beside the exec running waits for the room, its
+/// capture instantiated at its call, a span of the load's widest width -- and
+/// the execs take no more of the card than the line at any time.
+fn a_solo_read_s_spans_launch_the_execs_readied_within_the_line(path: &Path) {
+    const WIDEST: usize = 16_384;
+    let cut = [CHUNK, 4096, 12_288, WIDEST, CHUNK];
+    let what = format!("{} at {WIDEST}", path.display());
+    let options = EngineOptions {
+        prefill_chunk_tokens: WIDEST as u32,
+        max_context_tokens: cut.iter().sum::<usize>() as u32,
+        decode_lanes: 1,
+        expert_cache_bytes: 14 << 30,
+        ..EngineOptions::default()
+    };
+    let engine = match FlashNextEngine::load_artifact(path, options) {
+        Ok(engine) => engine,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
+            return;
+        }
+    };
+    let tokens = prompt(cut.iter().sum(), 4);
+    engine.prefill_graphs(Some(false)).expect("the switch");
+    let eager = served_cut(&engine, &tokens, &cut, false, &format!("{what}: eager"));
+    let before = engine.prefill_graphs(PrefillGraphsSwitch::Checking).expect("the switch");
+    let named = served_cut(&engine, &tokens, &cut, true, &format!("{what}: each span naming the next"));
+    same_spans(&named, &eager, &format!("{what}: named against eager"), &engine);
+    let after = graphs(&engine);
+    let later = cut.len() as u64 - 1;
+    assert_eq!(after.ahead - before.ahead, later, "{what}: every span after the first on the exec readied for it: {after:?}");
+    assert_eq!(
+        (after.ahead_checked - before.ahead_checked, after.ahead_mismatched - before.ahead_mismatched),
+        (later, 0),
+        "{what}: each the span's own capture, node for node: {after:?}"
+    );
+    assert!(after.on && after.failed == 0, "{what}: no graph failed: {after:?}");
+    assert!(
+        after.peak_exec_bytes <= ignis_core::vram::prefill_graph_bytes(),
+        "{what}: the execs took {} bytes, past the plan's line of {}",
+        after.peak_exec_bytes,
+        ignis_core::vram::prefill_graph_bytes()
+    );
+    println!(
+        "{what}: spans {cut:?}: {} on execs readied ahead, {} instantiated ({:?} at calls), {} updated, readying {:?}; \
+         execs' bytes {} now, {} at most (the line {}); spans eager {:?}, graphed {:?}",
+        after.ahead - before.ahead,
+        after.instantiated - before.instantiated,
+        after.instantiate - before.instantiate,
+        after.updated - before.updated,
+        after.ahead_time - before.ahead_time,
+        after.exec_bytes,
+        after.peak_exec_bytes,
+        ignis_core::vram::prefill_graph_bytes(),
+        eager.times,
+        named.times,
+    );
 }
 
 /// Flash-Next's load, apart from Qwen4-35B-A3B's (GitHub #951).

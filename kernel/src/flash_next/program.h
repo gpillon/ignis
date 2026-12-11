@@ -377,6 +377,10 @@ std::vector<SoloBuffer> solo_buffers(FlashNextModel &fn);
 // accumulator are zeroed on `stream` (a carve at the other width wrote over them), the device not
 // prepared again. 0, or -1 and *error when the buffers pass the block's bytes for that width.
 int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error);
+// GitHub #951: carve_solo's addresses alone, with no device work (the memsets): what a forward
+// captured for a call at `width` reads on the host, for a prompt chunk's graph readied ahead across
+// the loan's take. 0, or -1 and *error.
+int32_t carve_buffers(ignis_model &model, FlashNextModel &fn, uint32_t width, std::string *error);
 
 // GitHub #934 (ADR 0113): the solo read's loan taken for a call that needs the program's buffers at
 // the solo width -- a span wider than the chunk, a media encode past the chunk's scratch: its lent

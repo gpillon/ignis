@@ -361,6 +361,15 @@ struct ignis_prefill_options {
    * span's own positions say. Refused NULL there; unread on a span starting
    * at 0, on a text span and on every other load. */
   const int32_t *mrope_previous;
+  /* GitHub #951: the tokens of the sequence's next span, if the caller sends
+   * it next, as it would cut it now (a solo read's next width, the prompt's
+   * publish point), or 0 for none known: a hint, never a promise. A
+   * Flash-Next program whose span has more of its prompt after it readies
+   * that span's prompt chunk graph while the card runs this one
+   * (kernel/src/flash_next/prefill_graph.h); with 0, the span of this one's
+   * width when this one is of the load's widest. Unread on every other load.
+   * Appended at the end: the struct grew by a uint32 and its tail padding. */
+  uint32_t next_span_tokens;
 };
 
 #ifdef __cplusplus
@@ -368,9 +377,11 @@ struct ignis_prefill_options {
  * crates/core/src/step_abi.rs's mirror test, on CPU): GitHub #520's
  * `keeps_draw` filled the tail padding after `next_prompt_token`, so the size
  * alone no longer tells that layout from the one before it; GitHub #287's
- * `keeps_scores` follows it, GitHub #620's `out_span_hidden` them, and
- * GitHub #624's `mrope_previous` that. */
-static_assert(sizeof(struct ignis_prefill_options) == 248 &&
+ * `keeps_scores` follows it, GitHub #620's `out_span_hidden` them,
+ * GitHub #624's `mrope_previous` that, and GitHub #951's `next_span_tokens`
+ * that. */
+static_assert(sizeof(struct ignis_prefill_options) == 256 &&
+                  offsetof(struct ignis_prefill_options, next_span_tokens) == 248 &&
                   offsetof(struct ignis_prefill_options, drafter_floor) == 208 &&
                   offsetof(struct ignis_prefill_options, next_prompt_token) == 216 &&
                   offsetof(struct ignis_prefill_options, keeps_draw) == 220 &&
@@ -1186,8 +1197,10 @@ struct ignis_prefill_graph_stats {
   uint64_t instantiated;      /* execs instantiated */
   uint64_t updated;           /* execs updated in place from a chunk's capture */
   uint64_t failed;            /* chunks whose graph failed and that ran eagerly */
-  uint64_t exec_bytes;        /* device memory the kept execs took at their instantiation */
-  uint64_t peak_exec_bytes;   /* the most exec_bytes held at once */
+  uint64_t exec_bytes;        /* device memory the kept execs take (GitHub #951: their nodes at the most a node
+                                 took at an instantiation) */
+  uint64_t peak_exec_bytes;   /* the most the execs took of the card: what the driver took for them, which it
+                                 keeps for later execs (GitHub #951), or the kept ones' at once if more */
   uint64_t capture_nanos;     /* host time: the captures */
   uint64_t update_nanos;      /* the updates in place */
   uint64_t instantiate_nanos; /* the instantiations */

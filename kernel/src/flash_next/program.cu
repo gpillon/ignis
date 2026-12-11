@@ -1207,6 +1207,8 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->draft_row_budget = options->draft_row_budget;
     fn->expert_format = options->expert_format;
     fn->mtp_expert_format = options->mtp_expert_format;
+    // GitHub #951: the VRAM plan's line for the prompt chunk graphs' execs.
+    fn->prefill_graphs.set_budget(options->prefill_graph_bytes);
     // GitHub #847: the layers' NVFP4 activation scales, copied: every layer's, or none.
     const uint32_t layers = options->nvfp4_activation_scale_layers;
     if (layers != 0 || options->nvfp4_activation_scales != nullptr) {
@@ -1498,7 +1500,7 @@ ignis_model_reservations reserved(const ignis_model &model) {
   return out;
 }
 
-int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error) {
+int32_t carve_buffers(ignis_model &model, FlashNextModel &fn, uint32_t width, std::string *error) {
   fn.prefill_chunk_tokens = width;
   const Sizes s = plan_sizes(fn);
   const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
@@ -1527,6 +1529,11 @@ int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaS
   }
   model.prefill_scratch_bytes = s.prefill_scratch;
   if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
+  return 0;
+}
+
+int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error) {
+  if (carve_buffers(model, fn, width, error) != 0) return -1;
   // The MoE workspace and its accumulator zeroed, as ignis_moe_workspace_init leaves them, with no
   // second ignis_moe_prepare: the load prepared the device once and read its switches then.
   const std::string at = " at " + std::to_string(width) + " tokens";
@@ -2026,7 +2033,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     std::string error;
     int32_t successor = -1;
     std::vector<std::uint16_t> host_logits;
-    const bool ok = [&] {
+    bool ok = [&] {
       auto scope = model->scratch->scope();
       fn.gpu_clock.begin(stream);
       // GitHub #837: a deferred span's first chunk takes its rows in its forward (late_rows).
@@ -2152,7 +2159,8 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       // instantiated at its call where no kept exec has its shape, as every graphed chunk was before.
       const bool widest = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
       const bool graphed = graphable && fn.prefill_graphs.on() &&
-                           (widest || fn.prefill_graphs.keeps(hc_prompt8::kMaxRows, chunk, key.dense));
+                           (widest || fn.prefill_graphs.readied(key) ||
+                            fn.prefill_graphs.keeps(hc_prompt8::kMaxRows, chunk, key.dense));
       if (late) {
         fn.late_rows = FlashNextModel::LateRows{source, late_host, num_tokens * row_bytes, chunk * row_bytes};
         fn.late_rows.after_launch = graphed;
@@ -2318,28 +2326,48 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       return true;
     }();
     // GitHub #951: while the card runs this chunk, the next one's graph readied, when another chunk of
-    // the prompt follows -- this span draws nothing -- and fits: the sequence's next chunk of this
-    // width, as the server sends a long prompt's, its rows deferred as this span's were. Its forward
-    // captured with the scratch arena as the next call's forward finds it (this chunk's scopes
-    // closed) and its late rows gated; the next call launches it only if its Key is this one.
-    // Only after a chunk of the load's widest width: a narrower one is a prompt's cut (its next span
-    // the short one at the page its KV publishes at) or a rung of a width that grows, so the chunk
-    // readied would not come.
+    // the prompt follows -- this span draws nothing -- and fits: the sequence's next span as the
+    // caller names it (options->next_span_tokens: a solo read's next width, cut where its job is),
+    // one chunk at the width its call carves the buffers at, its rows deferred as this span's were.
+    // With none named, the next chunk of this width after a chunk of the load's widest, as the
+    // server sends a long prompt's spans at a fixed width (a narrower chunk is a prompt's cut, or a
+    // rung of a width that grows, whose next span is not its width). Its forward captured with the
+    // buffers and the scratch arena as the next call's forward finds them -- carved at that call's
+    // width (carve_buffers, no device work) where it crosses the solo read's loan, this chunk's
+    // scopes closed -- and its late rows gated; the next call launches it only if its Key is this
+    // one.
     const int32_t next_at = position + chunk;
-    const uint64_t next_end = static_cast<uint64_t>(next_at) + static_cast<uint64_t>(chunk);
     const bool widest_chunk = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
-    if (ok && last && !draws && graphable && widest_chunk && fn.prefill_graphs.on() &&
+    const uint32_t named = options->next_span_tokens;
+    const uint32_t next_tokens = named != 0 ? named : widest_chunk ? static_cast<uint32_t>(chunk) : 0;
+    // The width the next call carves the buffers at: the solo width over the loan for a span wider
+    // than the chunk (program_prefill), else the chunk.
+    const uint32_t next_carve =
+        fn.solo_tokens == 0 ? fn.prefill_chunk_tokens : next_tokens > fn.narrow_tokens ? fn.solo_tokens : fn.narrow_tokens;
+    const uint64_t next_end = static_cast<uint64_t>(next_at) + next_tokens;
+    if (ok && last && !draws && graphable && fn.prefill_graphs.on() && next_tokens != 0 && next_tokens <= next_carve &&
         next_end <= fn.max_context_tokens && next_end <= ignis_seq_token_capacity(*seq)) {
-      const PrefillGraphs::Key next = chunk_key(next_at, chunk, source != nullptr, fn.program_calls + 1);
-      const Batch batch = prompt_batch(next_at, chunk);
-      if (next.late) {
-        fn.late_rows = FlashNextModel::LateRows{source, late_host, num_tokens * row_bytes, chunk * row_bytes};
-        fn.late_rows.after_launch = true;
+      const uint32_t carved = fn.prefill_chunk_tokens;
+      std::string carve_error;
+      if (next_carve == carved || carve_buffers(*model, fn, next_carve, &carve_error) == 0) {
+        const auto tokens = static_cast<int32_t>(next_tokens);
+        const PrefillGraphs::Key next = chunk_key(next_at, tokens, source != nullptr, fn.program_calls + 1);
+        const Batch batch = prompt_batch(next_at, tokens);
+        if (next.late) {
+          fn.late_rows = FlashNextModel::LateRows{source, late_host, next_tokens * row_bytes, next_tokens * row_bytes};
+          fn.late_rows.after_launch = true;
+        }
+        fn.prefill_graphs.ready_ahead(stream, fn.residency, next, [&](std::string *why) {
+          return forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, why, nullptr);
+        });
+        fn.late_rows = FlashNextModel::LateRows{};
       }
-      fn.prefill_graphs.ready_ahead(stream, fn.residency, next, [&](std::string *why) {
-        return forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, why, nullptr);
-      });
-      fn.late_rows = FlashNextModel::LateRows{};
+      // The buffers carved back where this call's are (the same addresses: the carve is a function of
+      // the width). A carve that fails leaves nothing readied; one that cannot come back fails the span.
+      if (next_carve != carved && carve_buffers(*model, fn, carved, &carve_error) != 0) {
+        error = "carving the buffers back after the next chunk's graph: " + carve_error;
+        ok = false;
+      }
     }
     const bool synced = ok && check_cuda(cudaStreamSynchronize(stream), "the chunk's synchronize", &error);
     fn.gpu_clock.add();
@@ -2970,6 +2998,9 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     (void)capture_verify_graphs(model, pool, &failure);
     if (!failure.empty()) *error = "ignis_decode_graph_capture: " + failure;
   }
+  // GitHub #951: the prompt chunk graphs' line taken from the card once, after the rounds' graphs
+  // (prefill_graph.h reserve); a DFlash2 load graphs no chunk.
+  if (fn.dflash2 == nullptr) fn.prefill_graphs.reserve();
   fn.captured_pool = pool;
   return 0;
 }

@@ -109,6 +109,29 @@ impl SpanTimes {
     }
 }
 
+/// GitHub #951: the latest time a lone call of each width took, any read's:
+/// what the hint of a read's next span ([`SoloRead::next_width`]) takes for
+/// the span in flight, whose own time is known only when it ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WidthTimes {
+    latest: Vec<TimedSpan>,
+}
+
+impl WidthTimes {
+    /// A lone call of `tokens` took `took`.
+    pub fn record(&mut self, tokens: u32, took: Duration) {
+        match self.latest.iter_mut().find(|span| span.tokens == tokens) {
+            Some(span) => span.took = took,
+            None => self.latest.push(TimedSpan { tokens, took }),
+        }
+    }
+
+    /// The latest time a lone call of `tokens` took, if one did.
+    pub fn of(&self, tokens: u32) -> Option<Duration> {
+        self.latest.iter().find(|span| span.tokens == tokens).map(|span| span.took)
+    }
+}
+
 impl SoloRead {
     /// The width of a solo read's next span (GitHub #946): at `position`,
     /// `remaining` tokens left, the prefill chunk `chunk`, the solo width
@@ -129,6 +152,35 @@ impl SoloRead {
                 .copied()
                 .find(|&width| width <= solo && adapt.admits(chunk, times, width))
                 .unwrap_or_else(|| self.narrow(chunk, position, remaining)),
+        }
+    }
+
+    /// GitHub #951: the width of a read's span after the one in flight --
+    /// `width` tokens from `position`, `remaining` tokens left from there --
+    /// as [`SoloRead::span_width`] takes it once the span in flight is timed,
+    /// its time taken as `took`: the same rule, the span in flight recorded
+    /// at a time guessed before it ends. A hint (the program readies that
+    /// span's work while the card runs this one), not a width: the next span
+    /// is cut when it comes, from the time the span in flight really took.
+    #[allow(clippy::too_many_arguments)]
+    pub fn next_width(
+        &self, chunk: u32, solo: u32, position: u32, width: u32, remaining: u32, times: &SpanTimes, took: Duration,
+    ) -> u32 {
+        let mut times = *times;
+        times.record(width, took);
+        self.span_width(chunk, solo, position + width, remaining.saturating_sub(width), &times)
+    }
+
+    /// GitHub #951: the time a span of `width` tokens in flight is taken to
+    /// take for [`SoloRead::next_width`]: the latest lone call of its width's
+    /// (`widths`, any read's: a read's spans of a width take about the same at
+    /// the same context), else [`SoloAdapt::predicted`] from the read's own
+    /// spans; for a width the operator named, any time (its widths do not
+    /// follow times). `None` when nothing predicts it.
+    pub fn in_flight(&self, chunk: u32, width: u32, times: &SpanTimes, widths: &WidthTimes) -> Option<Duration> {
+        match &self.adapt {
+            None => Some(Duration::ZERO),
+            Some(adapt) => widths.of(width).or_else(|| adapt.predicted(chunk, times, width)),
         }
     }
 

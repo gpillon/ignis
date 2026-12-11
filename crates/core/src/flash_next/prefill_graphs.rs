@@ -46,6 +46,7 @@ impl FlashNextEngine {
             start,
             None,
             false,
+            0,
             SamplingParams::greedy(),
             &[],
             Redirect::NONE,
@@ -62,8 +63,10 @@ impl FlashNextEngine {
     /// token, drawing nothing (`step::prefill_flash_next_deferred`'s
     /// `next_prompt_token`), or, with `None`, drawing greedily at its last
     /// position, whose logits it returns. Its n-gram rows as
-    /// [`Self::span_at`]'s. Test-only: `tests/flash_next_prefill_graphs_gpu.rs`.
-    /// No serving path calls it.
+    /// [`Self::span_at`]'s; `next_span` the tokens of the span the server
+    /// sends next, or 0 (`step::prefill_flash_next_deferred`'s, a hint the
+    /// program readies that span's graph by). Test-only:
+    /// `tests/flash_next_prefill_graphs_gpu.rs`. No serving path calls it.
     #[doc(hidden)]
     pub fn span_served(
         &self,
@@ -71,6 +74,7 @@ impl FlashNextEngine {
         context: &mut NgramContext,
         tokens: &[u32],
         next: Option<u32>,
+        next_span: u32,
         deferred: DeferredRows,
     ) -> Result<Option<Vec<f32>>, String> {
         if next.is_none() {
@@ -91,6 +95,7 @@ impl FlashNextEngine {
             start,
             next,
             false,
+            next_span,
             SamplingParams::greedy(),
             &[],
             Redirect::NONE,

@@ -790,6 +790,12 @@ struct ignis_model_load_options {
    * Fixed for the life of the load. Appended at the end: the struct grew by one uint32 and its tail
    * padding. */
   uint32_t prefill_hc_activations;
+  /* GitHub #951: on a Flash-Next program's load, the VRAM plan's line for its prompt chunk graphs, in
+   * bytes (crates/core/src/vram.rs prefill_graphs_line): the execs the load keeps of them and the one
+   * it readies ahead take no more of the card at once (kernel/src/flash_next/prefill_graph.h). 0: no
+   * line (a load whose chunks run as graphs with no bound, as before). Read by a Flash-Next program
+   * alone. In the tail padding: the struct's size is unchanged. */
+  uint32_t prefill_graph_bytes;
 };
 
 #ifdef __cplusplus
@@ -841,7 +847,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, nvfp4_activation_scales) == 248 &&
                   offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256 &&
                   offsetof(struct ignis_model_load_options, solo_narrow_tokens) == 260 &&
-                  offsetof(struct ignis_model_load_options, prefill_hc_activations) == 264,
+                  offsetof(struct ignis_model_load_options, prefill_hc_activations) == 264 &&
+                  offsetof(struct ignis_model_load_options, prefill_graph_bytes) == 268,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 
