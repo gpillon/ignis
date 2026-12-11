@@ -543,9 +543,11 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
     // Every Qwen4-35B-A3B expert on the card, as the model is served; and a cache of under half of
     // them, which stages experts through the prompt.
     let qwen4_last = LastLayer { layer: 39, hidden: 2048 };
+    // GitHub #951: first, so the driver's memory for execs the test's process holds is this load's
+    // alone and the line is held against all of it.
+    a_solo_read_s_spans_launch_the_execs_readied_within_the_line(&qwen4);
     check(&qwen4, Some(14 << 30), qwen4_last);
     check(&qwen4, Some(6 << 30), qwen4_last);
-    a_solo_read_s_spans_launch_the_execs_readied_within_the_line(&qwen4);
     a_dflash2_load_graphs_no_chunk(&qwen4);
 }
 
