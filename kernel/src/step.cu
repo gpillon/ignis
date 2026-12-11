@@ -4015,6 +4015,8 @@ extern "C" int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, in
   ignis::flash_next::PrefillGraphs &graphs = model->flash_next->prefill_graphs;
   if (out != nullptr) graphs.stats(out);
   if (on >= 0) graphs.set_on(on != 0);
+  // GitHub #951: 2 checks each exec readied ahead; 0 and 1 do not.
+  if (on >= 0) graphs.set_checking(on == 2);
   return 0;
 }
 

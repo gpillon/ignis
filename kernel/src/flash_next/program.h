@@ -325,6 +325,9 @@ struct FlashNextModel {
   // GitHub #878: a chunk of the full prefill width with no media, no rope delta and no drafter
   // taps runs its forward as one graph captured for it (prefill_graph.h), on from the load.
   PrefillGraphs prefill_graphs;
+  // GitHub #951: the program's calls (prefills and rounds), so a chunk's graph readied ahead serves
+  // the next call alone (PrefillGraphs::Key::calls).
+  uint64_t program_calls = 0;
 
   // The lane-state views of the pool the decode graphs were captured
   // against (a replay reads these addresses): one indexer section per

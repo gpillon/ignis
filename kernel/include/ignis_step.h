@@ -1169,14 +1169,17 @@ int32_t ignis_flash_next_prompt_routes(const struct ignis_model *model, uint32_t
                                        uint32_t *out_hc);
 
 /* GitHub #878: a Flash-Next program load's prompt chunk graphs
- * (kernel/src/flash_next/prefill_graph.h). A chunk of the load's full prefill
- * width with no media, no rope delta and no drafter taps runs its forward as
- * one graph captured for it -- the same kernels on the same arguments, so the
- * same bits -- the exec of its shape updated in place; every other chunk runs
- * eagerly, as before. On from the load. A chunk whose graph fails runs
- * eagerly, and so does every later chunk of the load (`off_reason`). `on` 1
- * turns them on (forgetting a failure), 0 off, -1 leaves them; `out`, when not
- * NULL, receives what they did since the load, before the change. The 27B is
+ * (kernel/src/flash_next/prefill_graph.h). A chunk with no media, no rope
+ * delta and no drafter taps runs its forward as one graph -- the same kernels
+ * on the same arguments, so the same bits -- from a kept exec of its shape:
+ * GitHub #951, the one readied for it while the card ran the chunk before it,
+ * or one updated in place from its own capture; a chunk of a shape no kept
+ * exec has runs eagerly, as before. On from the load. A chunk whose graph
+ * fails runs eagerly, and so does every later chunk of the load
+ * (`off_reason`). `on` 1 turns them on (forgetting a failure), 0 off, -1
+ * leaves them, 2 turns them on checking each exec readied ahead against the
+ * chunk's own capture (a test's: `ahead_checked`); `out`, when not NULL,
+ * receives what they did since the load, before the change. The 27B is
  * refused. */
 struct ignis_prefill_graph_stats {
   uint64_t graphed;           /* chunks whose forward ran as a graph */
@@ -1192,14 +1195,22 @@ struct ignis_prefill_graph_stats {
   uint32_t slots;             /* the shapes kept, one exec each */
   char off_reason[256];       /* why a failed graph turned them off, NUL-terminated; empty while on */
   uint64_t eager;             /* GitHub #951: chunks whose forward ran eagerly, a failed graph's among them */
+  /* GitHub #951: a chunk's exec readied ahead, while the card ran the chunk before it. */
+  uint64_t ahead;             /* chunks launched from it, with no capture of their own */
+  uint64_t ahead_missed;      /* execs readied ahead that the next call did not launch (another chunk came) */
+  uint64_t ahead_nanos;       /* host time readying them (capture, update or instantiation, upload), beside the
+                                 card's work; capture_nanos, update_nanos and instantiate_nanos are the rest's */
+  uint64_t ahead_checked;     /* checking (a test's): chunks whose own capture was held to the exec readied */
+  uint64_t ahead_mismatched;  /* ... and differed from it, the chunk running its own */
 };
 #ifdef __cplusplus
 /* Both sides pin the layout (here, and crates/core/src/step_abi.rs's mirror
  * test, on CPU). */
-static_assert(sizeof(struct ignis_prefill_graph_stats) == 344 &&
+static_assert(sizeof(struct ignis_prefill_graph_stats) == 384 &&
                   offsetof(struct ignis_prefill_graph_stats, on) == 72 &&
                   offsetof(struct ignis_prefill_graph_stats, off_reason) == 80 &&
-                  offsetof(struct ignis_prefill_graph_stats, eager) == 336,
+                  offsetof(struct ignis_prefill_graph_stats, eager) == 336 &&
+                  offsetof(struct ignis_prefill_graph_stats, ahead_mismatched) == 376,
               "ignis_prefill_graph_stats drifted from crates/core/src/step_abi.rs IgnisPrefillGraphStats");
 #endif
 int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, struct ignis_prefill_graph_stats *out);
