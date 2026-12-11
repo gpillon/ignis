@@ -84,8 +84,10 @@ would only cost there, so the load leaves it out.
 A prompt chunk gathers its rows the same way, whatever the table's share in
 RAM: while the card runs the embedding and the first layer, the second layer
 waiting for them on the card, whether the chunk runs as one captured graph or
-kernel by kernel. From 0.12.0 a graphed chunk does too (GitHub #951); before,
-it gathered them before it started, the card idle meanwhile, about 1 µs a
+kernel by kernel. From 0.12.0 a graphed chunk does too (GitHub #951), but the
+first of a new graph shape (a load's first long prompt), whose first launch
+takes tens of milliseconds, which gathers them before it; before, every graphed
+chunk gathered them before it started, the card idle meanwhile, about 1 µs a
 prompt token with the whole table in RAM.
 
 A disk that stops answering for a while (something else saturating it, a
