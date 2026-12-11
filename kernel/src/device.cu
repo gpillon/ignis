@@ -324,10 +324,19 @@ extern "C" int32_t ignis_device_nvml_mem_info(int device_id, uint64_t *free_byte
     return -1;
   }
   nvmlMemory_t memory{};
+  bool supported = true;
   if (on_nvml_device(device_id, "nvmlDeviceGetMemoryInfo", [&](const Nvml *api, nvmlDevice_t device) {
-        return api->memory_info(device, &memory);
+        const nvmlReturn_t rc = api->memory_info(device, &memory);
+        if (rc == NVML_ERROR_NOT_SUPPORTED) {
+          supported = false;  // unified memory: no figure, and not an error
+          return NVML_SUCCESS;
+        }
+        return rc;
       }) != 0) {
     return -1;
+  }
+  if (!supported) {
+    return 1;
   }
   *free_bytes = memory.free;
   *total_bytes = memory.total;

@@ -77,7 +77,8 @@ unsafe extern "C" {
     pub fn ignis_device_runtime_version(version: *mut i32) -> i32;
 
     /// Free / total memory of CUDA device `device_id` as NVML reports it,
-    /// read without creating a CUDA context (GitHub #210).
+    /// read without creating a CUDA context (GitHub #210): 0 with the
+    /// figures, 1 where the device has none (unified memory), -1 on an error.
     pub fn ignis_device_nvml_mem_info(
         device_id: i32,
         free_bytes: *mut u64,

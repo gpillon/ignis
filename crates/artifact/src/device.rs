@@ -508,7 +508,9 @@ impl CudaDevice {
     }
 
     /// NVML's free memory on `device_id`, `None` when it cannot be read (the
-    /// leaf says why on stderr): one reading of a context measurement.
+    /// leaf says why on stderr) or the device has no figure of its own: the
+    /// system's moves with every process, so it measures no context. One
+    /// reading of a context measurement.
     fn nvml_free(device_id: i32) -> Option<u64> {
         let (mut free, mut total) = (0u64, 0u64);
         let rc = unsafe { crate::ffi::ignis_device_nvml_mem_info(device_id, &mut free, &mut total) };
@@ -526,11 +528,21 @@ impl CudaDevice {
     /// before this process holds anything: on Windows `cudaMemGetInfo` does
     /// not count the caller's own context and reads about 400 MiB more free
     /// memory than the adapter has.
+    ///
+    /// A device that shares the host's memory (the DGX Spark) has no NVML
+    /// figure: there both are the system's ([`crate::unified_memory`]).
     pub fn nvml_memory(device_id: i32) -> Result<(u64, u64)> {
         Self::require_driver()?;
         let mut free = 0u64;
         let mut total = 0u64;
         let rc = unsafe { crate::ffi::ignis_device_nvml_mem_info(device_id, &mut free, &mut total) };
+        if rc == 1 {
+            return crate::unified_memory::free_and_total().ok_or_else(|| {
+                fail(format!(
+                    "NVML reports no memory figure for device {device_id}, and the system's (/proc/meminfo) cannot be read"
+                ))
+            });
+        }
         if rc != 0 {
             return Err(fail(format!(
                 "ignis_device_nvml_mem_info({device_id}) failed; is NVML ({NVML_LIBRARY}, shipped with the driver) available?"
