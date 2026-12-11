@@ -51,15 +51,15 @@
 // --stage 1 (GitHub #958) times the stage a prompt chunk's mixes are: at 1,024 rows (one wave), 2,048 and
 // 8,192 (a chunk's call), or --rows, each arm (--arms, a mask: 1 FP8, 2 INT8, 4 BF16) and each call (the mix,
 // after an inject, after a MoE block's combine and inject, and the flush: the combine and the inject on their
-// own) on each of round 3's routes: round 2's (1,024-row waves, the 64 x 64 down tile, the down launch on its
-// own), the 128 x 128 tile with its down launch the norm's programmatic dependent and on its own, the 64 x 128
-// tile so, and the default (the device's waves and tile); alternated `--passes` times, the lower and the
-// higher, and a chunk's stage (40 mixes after an inject, 38 after a combine, 2 plain, 2 flushes). Every
-// operand a call reads (the residual, y, the MoE block's accumulator, shared expert and x) cycles through
-// eight buffers, past the L2. Then each 8-bit arm's down product alone on a wave of 1,024 and of 512 rows,
-// each tile, and its up product alone on a wave in its three forms (#943's, half-tile runs, the normed rows
-// rebuilt). --capture 1 instead runs each arm's three calls once on round 2's route and the two wide tiles,
-// eagerly, for Nsight Compute.
+// own) on each of round 4's routes, the device's waves and down tile on each (hc_prompt8.h's set_up_form):
+// round 3's (the default), inject_weight spread over the up's CTAs, the down's codes on the 64-row up tile and on
+// the device's up tile; alternated `--passes` times, the lower and the higher, and a
+// chunk's stage (40 mixes after an inject, 38 after a combine, 2 plain, 2 flushes). Every operand a call
+// reads (the residual, y, the MoE block's accumulator, shared expert and x) cycles through eight buffers,
+// past the L2. Then each 8-bit arm's down product alone on a wave of 1,024 and of 512 rows, each tile,
+// without and with the up's codes, and its up product alone on a wave in three forms (round 3's, the codes
+// on the 64-row and on the 128-row tile). --capture 1 instead runs each arm's three calls once on round 3's
+// route and the codes on the device's up tile, eagerly, for Nsight Compute.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -455,23 +455,22 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
   // mixes streams its own weights): between two reads of one buffer the seven other calls move 7 x 48 KiB a
   // row of them, 336 MiB at 1,024 rows, 3.5 times the RTX 5090's L2.
   constexpr int kResiduals = 8;
-  // The routes, each its waves, its down tile and its down launch: 0 round 2's (1,024-row waves, the square
-  // tile, the down launch on its own); 1 the 128 x 128 tile, the down launch the norm's dependent; 2 that tile
-  // on its own; 3 the 64 x 128 tile, dependent; 4 the default (the plan's waves and tile, dependent).
-  constexpr int kRoutes = 5;
+  // GitHub #958, round 4: the routes, each the plan's waves and down tile (round 3's), the up product's route
+  // (hc_prompt8.h's set_up_form): 0 the default, round 3's (each up CTA quantizes its rows, inject_weight at the
+  // first run's end); 1 that, inject_weight spread over the row tile's CTAs; 2 the down's codes, the 64-row up
+  // tile; 3 the down's codes, the plan's up tile.
+  constexpr int kRoutes = 4;
   const struct {
-    int32_t wave;
-    h8::DownForm form;
-    bool dependent;
+    h8::UpForm up;
     const char *name;
-  } routes[kRoutes] = {{1024, h8::DownForm::Square, false, "round 2"},
-                       {1024, h8::DownForm::Wide128, true, "128x128 dep"},
-                       {1024, h8::DownForm::Wide128, false, "128x128"},
-                       {1024, h8::DownForm::Wide64, true, "64x128 dep"},
-                       {0, h8::DownForm::Auto, true, "default"}};
+  } routes[kRoutes] = {{h8::UpForm::Auto, "round 3"},
+                       {h8::UpForm::Bf16, "inject spread"},
+                       {h8::UpForm::Codes64, "codes 64"},
+                       {h8::UpForm::Codes, "codes, plan"}};
   const auto set_route = [&](int r) {
-    fn::fn_hc_set_wave_plan(routes[r].wave, routes[r].dependent);
-    h8::set_down_form(routes[r].form);
+    fn::fn_hc_set_wave_plan();
+    h8::set_down_form(h8::DownForm::Auto);
+    h8::set_up_form(routes[r].up);
   };
   for (int rows : widths) {
     const int wave = std::min(rows, h8::kMaxRows);
@@ -519,11 +518,11 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
                        : fn::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream, 0, f) == 0;
     };
     if (capture) {
-      // One eager call of each kind and route, FP8 (and INT8 with --arms), for Nsight Compute: round 2's
-      // route, the 128 x 128 and the 64 x 128 tiles.
+      // One eager call of each kind and route, FP8 (and INT8 with --arms), for Nsight Compute: round 3's
+      // route (the default) and the down's codes on the plan's up tile.
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
-        for (int r : {0, 1, 3}) {
+        for (int r : {0, kRoutes - 1}) {
           set_route(r);
           for (int kind = 0; kind < 3; ++kind) {
             if (!mix_call(kind, arms[a])) {
@@ -534,11 +533,11 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      set_route(4);
+      set_route(0);
       std::printf("captured calls at %d rows\n", rows);
     } else {
-      std::printf("stage at %d rows (GitHub #958, round 3): us a call, the lower and the higher of %d passes, on each "
-                  "route; the change against round 2's\n",
+      std::printf("stage at %d rows (GitHub #958, round 4): us a call, the lower and the higher of %d passes, on each "
+                  "route; the change against round 3's\n",
                   rows, passes);
       std::printf("%6s %6s %9s", "rows", "arm", "call");
       for (const auto &r : routes) std::printf(" %21s", r.name);
@@ -561,7 +560,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           }
         }
       }
-      set_route(4);
+      set_route(0);
       for (int a = 0; a < 3; ++a) {
         if ((arms_mask >> a & 1) == 0) continue;
         for (int kind = 0; kind < 4; ++kind) {
@@ -580,8 +579,8 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
         }
         std::printf("\n");
       }
-      // The down product alone on a wave of 1,024 and of 512 rows, each tile, its codes as warm in the L2
-      // as the norm leaves them, its weights over the sets.
+      // The down product alone on a wave of 1,024 and of 512 rows, each tile, without and with the up's codes
+      // (GitHub #958, round 4), its codes as warm in the L2 as the norm leaves them, its weights over the sets.
       if (eight_here && rows == widths.front()) {
         for (int down_rows : {1024, 512}) {
           void *codes = random_bf16(static_cast<std::size_t>(down_rows) * kWidth / 2, 0.5F, 0xC0DEU);
@@ -591,13 +590,14 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
           CUDA_OK(cudaMalloc(&act_out, static_cast<std::size_t>(down_rows) * kRank * 2));
           CUDA_OK(cudaMalloc(&partials, h8::partial_bytes(down_rows, kRank)));
           const h8::DownForm forms[3] = {h8::DownForm::Square, h8::DownForm::Wide128, h8::DownForm::Wide64};
-          const char *form_names[3] = {"64 x 64", "128 x 128", "64 x 128"};
+          const char *form_names[6] = {"64 x 64",          "128 x 128",          "64 x 128",
+                                       "64 x 64 + codes",  "128 x 128 + codes",  "64 x 128 + codes"};
           for (int a = 0; a < 2; ++a) {
             if ((arms_mask >> a & 1) == 0) continue;
             const bool int8 = arms[a] == PromptEightBit::Int8;
-            double d_lo[3] = {1e30, 1e30, 1e30}, d_hi[3] = {0, 0, 0};
+            double d_lo[6] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30}, d_hi[6] = {0, 0, 0, 0, 0, 0};
             for (int pass = 0; pass < passes; ++pass) {
-              for (int form = 0; form < 3; ++form) {
+              for (int form = 0; form < 6; ++form) {
                 const double us = graph_us_per_call(std::max(calls, 8), replays, stream, [&] {
                   const auto &set = w[static_cast<std::size_t>(call % sets)];
                   ++call;
@@ -613,31 +613,42 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
                                     : scales_of(set.mix_down.data, kRank, kWidth);
                   d.partials = static_cast<float *>(partials);
                   d.act = static_cast<__nv_bfloat16 *>(act_out);
-                  d.form = forms[form];
+                  d.form = forms[form % 3];
+                  d.act_codes = form >= 3;
                   return h8::launch_down(arms[a], d, stream) && cudaGetLastError() == cudaSuccess;
                 });
                 d_lo[form] = std::min(d_lo[form], us);
                 d_hi[form] = std::max(d_hi[form], us);
               }
             }
-            for (int form = 0; form < 3; ++form) {
-              std::printf("%6d %6s down alone on a wave of %d rows, %-10s %6.2f-%-7.2f\n", rows, arm_names[a], down_rows,
+            for (int form = 0; form < 6; ++form) {
+              std::printf("%6d %6s down alone on a wave of %d rows, %-18s %6.2f-%-7.2f\n", rows, arm_names[a], down_rows,
                           form_names[form], d_lo[form], d_hi[form]);
             }
           }
           for (void *p : {codes, static_cast<void *>(code_scales), act_out, partials}) CUDA_OK(cudaFree(p));
         }
       }
-      // The up product alone on one wave, its three forms: #943's (the normed rows, whole-tile runs),
-      // the half-tile runs, and #958's (the normed rows rebuilt from the residual, half-tile runs).
+      // The up product alone on one wave, the normed rows read, half-tile runs, GitHub #958 round 4's forms:
+      // round 3's (each CTA quantizes its rows, inject_weight at the first run's end), the down's codes on the
+      // 64-row tile and on the 128-row one (codes of no NaN, a scale of 0.01 a row).
       if (eight_here) {
         void *act = random_bf16(static_cast<std::size_t>(wave) * kRank, 0.5F, 0x3C0U + rows);
+        std::vector<uint8_t> coded_host(static_cast<std::size_t>(wave) * kRank * 2, 0);
+        uint32_t code_seed = 0xC0DEU + rows;
+        for (int t = 0; t < wave; ++t) {
+          uint8_t *row = coded_host.data() + static_cast<std::size_t>(t) * kRank * 2;
+          for (int k = 0; k < kRank; ++k) row[k] = static_cast<uint8_t>((lcg(code_seed) >> 8) & 0x37U);
+          const float scale = 0.01F;
+          std::memcpy(row + kRank, &scale, sizeof(scale));
+        }
+        void *coded = upload_bytes(coded_host.data(), coded_host.size());
         void *normed = random_bf16(static_cast<std::size_t>(wave) * kWidth, 2.0F, 0x2C0U + rows);
         std::vector<float> inv_host(static_cast<std::size_t>(wave) * kStreams, 0.7F);
         auto *inv_rms = static_cast<float *>(upload_bytes(inv_host.data(), inv_host.size() * 4));
         std::vector<float> part_host(static_cast<std::size_t>(wave) * kStreams * kStreams, 0.5F);
         auto *part = static_cast<float *>(upload_bytes(part_host.data(), part_host.size() * 4));
-        const char *forms[3] = {"normed, whole runs", "normed, half runs", "rebuilt, half runs"};
+        const char *forms[3] = {"round 3", "codes, 64 rows", "codes, 128 rows"};
         for (int a = 0; a < 2; ++a) {
           if ((arms_mask >> a & 1) == 0) continue;
           const PromptEightBit f = arms[a];
@@ -649,7 +660,10 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
                 const auto &set = w[static_cast<std::size_t>(call % sets)];
                 ++call;
                 h8::Up u;
-                u.act = static_cast<const __nv_bfloat16 *>(act);
+                u.act = static_cast<const __nv_bfloat16 *>(form == 0 ? act : coded);
+                u.act_codes = form > 0;
+                u.tile_rows = form == 0 ? 0 : form == 1 ? 64 : 128;
+                u.inject_tail = form == 0;
                 u.rows = wave;
                 u.hidden = kHidden;
                 u.rank = kRank;
@@ -657,15 +671,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
                 u.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(set.mix_up_int8) +
                                                               h8::int8_scales_offset(kWidth, kRank))
                                   : scales_of(set.mix_up.data, kWidth, kRank);
-                if (form == 2) {
-                  // One wave's residual, as warm in the L2 as `normed` is: the norm wrote both just before.
-                  u.residual = static_cast<const __nv_bfloat16 *>(residuals[0]);
-                  u.inv_rms = inv_rms;
-                  u.norm_w = static_cast<const __nv_bfloat16 *>(set.hc_norm);
-                } else {
-                  u.normed = static_cast<const __nv_bfloat16 *>(normed);
-                }
-                u.whole_runs = form == 0;
+                u.normed = static_cast<const __nv_bfloat16 *>(normed);
                 u.inject_part = part;
                 u.x = static_cast<__nv_bfloat16 *>(x);
                 u.inj = inj;
@@ -676,11 +682,11 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
             }
           }
           for (int form = 0; form < 3; ++form) {
-            std::printf("%6d %6s up alone on a wave of %d rows, %-20s %6.2f-%-7.2f\n", rows, arm_names[a], wave,
+            std::printf("%6d %6s up alone on a wave of %d rows, %-16s %6.2f-%-7.2f\n", rows, arm_names[a], wave,
                         forms[form], up_lo[form], up_hi[form]);
           }
         }
-        for (void *p : {act, normed, static_cast<void *>(inv_rms), static_cast<void *>(part)}) CUDA_OK(cudaFree(p));
+        for (void *p : {act, coded, normed, static_cast<void *>(inv_rms), static_cast<void *>(part)}) CUDA_OK(cudaFree(p));
       }
     }
     for (int i = 0; i < kResiduals; ++i) {

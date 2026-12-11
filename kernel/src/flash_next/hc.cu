@@ -2870,6 +2870,10 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
                         : static_cast<const void *>(fp8_scales(w.mix_down));
       d.partials = partials;
       d.act = act;
+      // GitHub #958, round 4: on hc_prompt8.h's Codes routes (not the default: measured slower) the down writes
+      // the up's activation codes over `act`, once, where every up CTA quantizes its rows: the same bytes.
+      const bool act_codes = hc_prompt8::up_codes();
+      d.act_codes = act_codes;
       // GitHub #958, round 3: the norm launch just before it on `stream` lets it start early (the wide form
       // loads its first weight stages during the norm's last CTAs); it waits for that launch before
       // reading the codes.
@@ -2909,6 +2913,15 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
         u.x_partials = inv_rms + static_cast<std::size_t>(wave) * g.streams;
         u.x_partial_bytes = partial_room;
       }
+      // GitHub #958, round 4: the down's codes, on the route's tile (the device's where it names none; a call
+      // that writes x's codes, or runs whole runs, on 64 rows).
+      u.act_codes = act_codes;
+      const hc_prompt8::UpForm up_form = hc_prompt8::up_form();
+      u.tile_rows = !act_codes || x_codes || u.whole_runs ? 0
+                    : up_form == hc_prompt8::UpForm::Codes64 ? 64
+                    : up_form == hc_prompt8::UpForm::Codes128 ? 128
+                                                              : 0;
+      u.inject_tail = up_form == hc_prompt8::UpForm::Auto;
       // The down launch just before it on `stream` lets it start early (its first weights load
       // during the down launch's last CTAs); it waits for that launch before reading act.
       u.dependent = true;

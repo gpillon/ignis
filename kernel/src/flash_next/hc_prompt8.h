@@ -93,6 +93,12 @@ struct Down {
   bool dependent = false;            // a wide tile launched as the programmatic dependent of the norm launch
                                      // just before it on `stream` (pdl_launch.cuh): hc.cu's call; the
                                      // square tile launches on its own (#958: slower so)
+  // GitHub #958, round 4: the up product's activation codes, written once here, in place: each row of `act`
+  // then holds, from its first byte, the row's rank 8-bit codes and, after them, its fp32 scale, by the up
+  // kernel's own rule (hc_prompt8_quant.cuh), the bytes each up CTA computed from the row's BF16 values; the
+  // rest of the row is not defined. The last of the CTAs that write a row's outputs reads the row back from the
+  // L2 and writes them. Not with `raw` or set_reference.
+  bool act_codes = false;
 };
 
 // GitHub #958, round 3: for the benches, every later down call that asks Auto takes `form` (Auto: the
@@ -116,7 +122,7 @@ int32_t down_cluster_tiles(PromptEightBit format);
 // from the norm's per-stream inject partials (hc_prefill.h's launch_up, the same expressions); or,
 // with `raw` (the tests), the product u [rows][4 * hidden] in BF16, x and inj not written.
 struct Up {
-  const __nv_bfloat16 *act = nullptr;  // [rows][rank], 16-byte aligned
+  const __nv_bfloat16 *act = nullptr;  // [rows][rank], 16-byte aligned (with act_codes, the down's codes in place)
   int32_t rows = 0;
   int32_t hidden = 0;
   int32_t rank = 0;
@@ -151,7 +157,29 @@ struct Up {
   float *x_scales = nullptr;           // [rows]
   float *x_partials = nullptr;         // the CTAs' row amax: codes_partial_bytes, x_partial_bytes of room
   std::size_t x_partial_bytes = 0;
+  // GitHub #958, round 4: `act` holds the down's codes in place (Down::act_codes), which the CTAs load as they
+  // are in place of quantizing their rows: the same bytes. Then `tile_rows` picks the tile: 0 by the device
+  // (launch_plan.h's hc8_up_rows), 64 (64 rows x 32 hidden columns a tile), or 128 (128 x 16: the weights read
+  // half as often, the same MMAs and epilogue a warp); a call that writes x's codes takes 64. Without codes, 64.
+  bool act_codes = false;
+  int32_t tile_rows = 0;
+  // GitHub #958, round 4: inject_weight on the CTAs of the first run after their products, as round 3 placed
+  // it (hc.cu's default route, measured faster); false, spread over the row tile's CTAs, beside their first loads.
+  bool inject_tail = false;
 };
+
+// GitHub #958, round 4: the up product's route, which hc.cu's mix sets each call by (the tests and the timing
+// tool name the others). Auto, the default, round 3's: each up CTA quantizes its rows of act, inject_weight at the
+// first run's end; the others measured slower on the RTX 5090 (#958, round 4's timed session: a 2,048-token
+// chunk's stage +1.2-1.6%, +2.5-3.0% and +5.0-5.5% on FP8, each route with the ones before). Bf16:
+// inject_weight spread; Codes: that, and the down writes the up's codes (Down::act_codes), the device picking
+// the up's tile; Codes64 and Codes128 name the tile. The same bytes on every route.
+enum class UpForm : int32_t { Auto, Bf16, Codes, Codes64, Codes128 };
+void set_up_form(UpForm form);
+// The current route (set_up_form's), and whether hc.cu's mix asks the down for the up's codes on it: on Codes,
+// Codes64 and Codes128, not with set_reference.
+UpForm up_form();
+bool up_codes();
 
 // GitHub #960: whether an FP8 up call of `rows` rows at `groups` CTAs a row tile (0: up_groups') can write
 // x's codes: the format's image here, every CTA of the launch on the device at once
@@ -165,6 +193,10 @@ std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups = 0
 // The CTAs an up call of `rows` rows splits each 64-row tile's weight tiles over on a device of `sms`
 // SMs: as many as fill the device's resident slots (two CTAs an SM), at most hidden / 32.
 int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms);
+
+// GitHub #958, round 4: the rows of the tile an up call of `rows` rows on the down's codes takes on the
+// current device (launch_plan.h's hc8_up_rows): 64 or 128.
+int32_t up_tile_rows(int32_t rows, int32_t hidden);
 
 // Tests and the timing tool: every later launch of this process takes the kernels as #943 first
 // shipped them (hc_prompt8_reference.cuh: the up launch with the frozen tiles a CTA, no programmatic
