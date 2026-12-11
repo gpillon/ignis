@@ -10,6 +10,7 @@
 
 #include "heads.h"
 
+#include "ignis_fn_residual_tap.h"
 #include "ignis_seq_internal.h"
 
 namespace ignis::flash_next {
@@ -38,6 +39,16 @@ int32_t keys_then_select(const Geometry &g, const Paged &paged, const Rope &rope
   // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, so its keys and queries
   // are its one-row calls'.
   if (fn_linear(w.qk_proj, x, batch.rows(), qk, false, scratch, stream, verify_launch_rows(g, batch)) != 0) return -1;
+  // Test-only indexer tap (GitHub #950, kernel/include/ignis_fn_residual_tap.h): a prompt chunk's
+  // projection of the armed layer is copied with its norms and rope; one flag load when disarmed.
+  if (batch.lanes == 1 && batch.tokens > 1 && batch.verify == nullptr) {
+    static_assert(sizeof(Rope) == 33 * sizeof(float), "the tap's rope: 32 inverse frequencies, then the factor");
+    if (ignis_fn_indexer_tap_record(attn_ordinal, batch.max_visible - batch.rows(), batch.rows(), qk_cols, qk,
+                                    w.q_norm, w.k_norm, reinterpret_cast<const float *>(&rope), stream) != 0) {
+      fn_set_error(std::string("fn_indexer_select: ") + ignis_fn_residual_tap_last_error());
+      return -1;
+    }
+  }
   // A verify call's raw keys: its tail and pooled blocks advance in place, and the commit rebuilds
   // the tail of the frontier it keeps from these (verify.h).
   if (batch.verify != nullptr) {

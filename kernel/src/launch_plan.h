@@ -9,7 +9,8 @@
 // (flash_next/qsa_sparse.cu), and the hyper-connection mixes' 8-bit prompt products (#958:
 // flash_next/hc_prompt8_int8.cu). A plan reads the card from its record alone, never a constant tuned on
 // one card, so a test with no card holds what it gives any card (kernel/tests/test_launch_plan.cpp).
-// #955 moved each plan here as it was: on every card each gives the grid its kernel launched before.
+// #955 moved each plan here as it was: on every card each gives the grid its kernel launched before, but
+// the QSA indexer's wave and its score's grid, which #950 changed.
 //
 // Host code with no CUDA header, so that test builds linked against nothing. A kernel's shape that a
 // plan reads (a tile's rows and tokens) is a constant here, and the kernel's source asserts its own
@@ -49,14 +50,45 @@ struct Grid {
 
 // ---- the QSA indexer (flash_next/indexer.cu) -------------------------------------------------------
 
-// The rows of a wave: select() prepares, scores and selects a batch's rows in waves of at most this
-// many, its scratch (select_scratch_bytes) holding one wave's queries and scores. 256 on every card
-// (#931's constant; #950 sizes it from the record).
-inline int32_t indexer_wave_rows(const DeviceRecord &) { return 256; }
-
 // The prompt score's tile on the tensor cores: a CTA's rows, and the key blocks of each of its stages.
 inline constexpr int32_t kIndexerScoreRows = 64;
 inline constexpr int32_t kIndexerScoreBlocks = 32;
+
+// The rows of the wave the load's scratch holds (select_scratch_bytes): one wave's queries and scores at
+// the load's bound, #931's 256 rows, kept so that the VRAM plan does not move (GitHub #950).
+inline constexpr int32_t kIndexerScratchWaveRows = 256;
+
+// A wave row's queries: four heads of 128 BF16 values.
+inline constexpr int64_t kIndexerQueryBytes = 4 * 128 * 2;
+
+// GitHub #950: the share of the card's L2, in eighths, that a wave fills. On the RTX 5090 at ~254,000 tokens
+// #950's sweep found the select's knee between 320 rows (81 MB of scores, 97 MB with the keys) and 384 (98 MB
+// of scores): 7/8 with a power of two takes 256 rows there, and 1,024 at 65,536 tokens, the sweep's best.
+inline constexpr int64_t kIndexerWaveL2Eighths = 7;
+
+// The rows of a wave (GitHub #950): select() prepares, scores and selects a lane's `rows` rows, whose
+// blocks number at most `blocks` and whose selections hold `width` tokens, in waves of this many, so that
+// the select reads from L2 the scores the score just wrote. The largest power of two times one score
+// tile whose footprint -- a row's scores (4 bytes a block), queries and selection (4 bytes a token), and
+// the lane's block keys (256 bytes a block) -- fits kIndexerWaveL2Eighths of the L2; one tile where none
+// does; never more than the rows, nor than `room` bytes of scratch hold of a wave's queries and scores
+// (each buffer 256-byte aligned). A power of two, so that a read changes its waves a chunk (and with them
+// its prompt graph's nodes) a few times at most.
+inline int32_t indexer_wave_rows(const DeviceRecord &d, int32_t rows, int32_t blocks, int32_t width, int64_t room) {
+  const auto aligned = [](int64_t bytes) { return (bytes + 255) / 256 * 256; };
+  const auto bytes = [&](int64_t w) {
+    return aligned(w * kIndexerQueryBytes) + aligned(w * 4 * static_cast<int64_t>(blocks));
+  };
+  const int64_t per_row = 4 * static_cast<int64_t>(blocks) + kIndexerQueryBytes + 4 * static_cast<int64_t>(width);
+  const int64_t budget = d.l2_bytes * kIndexerWaveL2Eighths / 8 - 256 * static_cast<int64_t>(blocks);
+  int32_t wave = kIndexerScoreRows;
+  while (wave < rows && 2 * wave * per_row <= budget && bytes(2 * wave < rows ? 2 * wave : rows) <= room) {
+    wave *= 2;
+  }
+  if (wave > rows) wave = rows;
+  while (wave > 1 && bytes(wave) > room) wave /= 2;
+  return wave;
+}
 
 struct IndexerScoreGrid {
   uint32_t x = 1, y = 1;  // stage groups x row tiles
@@ -65,15 +97,18 @@ struct IndexerScoreGrid {
 
 // The prompt score's grid for `rows` rows whose blocks are bounded by `bound_blocks`: one wave of CTAs
 // on the card, `ctas_per_sm` of them an SM (the kernel's occupancy, which the runtime reports), each
-// walking `span` consecutive stages of its row tile.
+// walking `span` consecutive stages of its row tile. Each row tile takes floor(SMs x CTAs an SM / row
+// tiles) CTAs, one at least (GitHub #950: #931's span, ceil(stages x row tiles / that room), could split
+// a tile into one CTA more: 172 CTAs on 170 SMs at ~254,000 tokens, a second wave of two).
 inline IndexerScoreGrid indexer_score_grid(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows,
                                            int32_t bound_blocks) {
   const int32_t stages_raw = (bound_blocks + kIndexerScoreBlocks - 1) / kIndexerScoreBlocks;
   const int32_t stages = stages_raw > 1 ? stages_raw : 1;
   const int32_t row_tiles = (rows + kIndexerScoreRows - 1) / kIndexerScoreRows;
   const int64_t room = static_cast<int64_t>(d.sms) * ctas_per_sm;
+  const int64_t parts = room / row_tiles > 1 ? room / row_tiles : 1;
   IndexerScoreGrid g;
-  g.span = static_cast<int32_t>((static_cast<int64_t>(stages) * row_tiles + room - 1) / room);
+  g.span = static_cast<int32_t>((stages + parts - 1) / parts);
   g.x = static_cast<uint32_t>((stages + g.span - 1) / g.span);
   g.y = static_cast<uint32_t>(row_tiles);
   return g;

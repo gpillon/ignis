@@ -58,6 +58,24 @@ int32_t ignis_fn_attention_input_tap_arm(uint16_t *out_rows, int64_t first_posit
  * null). Disarming an unarmed tap is not an error. */
 int32_t ignis_fn_attention_input_tap_disarm(int64_t *rows_written);
 
+/* GitHub #950: the indexer tap, the same kind of seam for the QSA indexer's
+ * prompt inputs, so its kernel bench reads real text. Armed on one attention
+ * layer (`attn_ordinal`, its place among the model's attention layers), every
+ * prompt chunk's index_qk_proj output of that layer -- BF16 [rows][row_elems],
+ * the query heads then the key -- at positions [first_position,
+ * first_position + max_rows) is copied to
+ * `out_qk + (position - first_position) * row_elems`, the layer's q_norm then
+ * k_norm (BF16 [2][128]) to `out_norms` and its rope (the 32 fp32 inverse
+ * frequencies, then the attention factor) to `out_rope`. Decode and verify
+ * rounds are never copied. 0 on success, -1 (see last_error) on a bad
+ * argument or when already armed. */
+int32_t ignis_fn_indexer_tap_arm(uint16_t *out_qk, int64_t first_position, int64_t max_rows, int32_t attn_ordinal,
+                                 int32_t row_elems, uint16_t *out_norms, float *out_rope);
+
+/* Disarm, and report how many positions were captured (rows_written may be
+ * null). Disarming an unarmed tap is not an error. */
+int32_t ignis_fn_indexer_tap_disarm(int64_t *rows_written);
+
 #ifdef __cplusplus
 }
 
@@ -74,6 +92,15 @@ int32_t ignis_fn_residual_tap_record(int64_t position, int32_t rows, int32_t row
  * when the layer is armed. 0 when disarmed, without touching the stream. */
 int32_t ignis_fn_attention_input_tap_record(int32_t layer, int64_t position, int32_t rows, int32_t hidden,
                                             const void *device_rows, cudaStream_t stream);
+
+/* The hook the indexer calls after attention layer `attn_ordinal`'s
+ * projection of a prompt chunk of `rows` rows at `position` (a lane of
+ * several tokens, not a verify pass): copies the armed overlap on `stream`
+ * when the layer is armed, its norms (device BF16 [128] each) and its rope
+ * (host fp32 [33]) with it. 0 when disarmed, without touching the stream. */
+int32_t ignis_fn_indexer_tap_record(int32_t attn_ordinal, int64_t position, int32_t rows, int32_t row_elems,
+                                    const void *qk, const void *q_norm, const void *k_norm, const float *rope,
+                                    cudaStream_t stream);
 #endif
 
 #endif /* IGNIS_FN_RESIDUAL_TAP_H */
