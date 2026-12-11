@@ -2206,8 +2206,12 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       const PrefillGraphs::Key key =
           graphable ? chunk_key(position, chunk, late, fn.program_calls) : PrefillGraphs::Key{};
       // GitHub #951: the card idle before the chunk's launches: the room a readiness found missing, and
-      // a slot for the span the caller named after this one, on its last chunk.
-      if (graphable) fn.prefill_graphs.make_room(key, last && options->next_span_tokens != 0);
+      // a slot for the next chunk's exec where this one readies it (below: its span's last chunk, a
+      // span that draws nothing, the next span named or this chunk of the load's widest width).
+      if (graphable) {
+        const bool widest_now = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
+        fn.prefill_graphs.make_room(key, last && !draws && (options->next_span_tokens != 0 || widest_now));
+      }
       // GitHub #934: a chunk of the load's widest width, its solo width under the solo read's loan, is
       // instantiated at its call where no kept exec has its shape, as every graphed chunk was before.
       const bool widest = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));

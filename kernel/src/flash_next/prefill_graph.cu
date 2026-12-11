@@ -105,7 +105,7 @@ PrefillGraphs::Slot *PrefillGraphs::room_for(std::size_t nodes, const Slot *keep
   return fits() || keep == nullptr || keep->exec == nullptr ? slot : nullptr;
 }
 
-void PrefillGraphs::make_room(const Key &key, bool next_named) {
+void PrefillGraphs::make_room(const Key &key, bool readies_next) {
   // The exec this chunk launches, readied for it, stays; the others go, the least recently used first.
   const Slot *keep = readied(key) && ahead_.slot >= 0 ? &slots_[ahead_.slot] : nullptr;
   const auto retire_oldest = [&] {
@@ -121,14 +121,15 @@ void PrefillGraphs::make_room(const Key &key, bool next_named) {
     while (kept_bytes(nullptr) + estimate(wanted_) > budget_ && retire_oldest()) {
     }
   }
-  wanted_ = 0;
-  // A slot free for the next span's exec when the caller named it: the oldest exec but this chunk's
-  // destroyed when every slot holds one (the most recent stays for a chunk captured at its call).
-  if (next_named) {
+  // A slot free for the next chunk's exec when this one readies it, or a readiness found none: the
+  // oldest exec but this chunk's destroyed when every slot holds one (the most recent stays, for a
+  // chunk captured at its call).
+  if (readies_next || wanted_ != 0) {
     bool free = false;
     for (const Slot &s : slots_) free = free || (s.exec == nullptr && &s != keep);
     if (!free) (void)retire_oldest();
   }
+  wanted_ = 0;
 }
 
 void PrefillGraphs::set_on(bool on) {
