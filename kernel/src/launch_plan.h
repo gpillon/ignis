@@ -528,7 +528,8 @@ inline constexpr int32_t kExpertsGateUpSplitSmemBytes = 100656;
 // item of 64 rows, the 64-row tiles. Measured on the RTX 5090 on a prompt of the bench's bank (#959's
 // timed sessions): 128 rows 2.8 / 6.5 / 11.9% faster than 64 at 2,048 / 4,096 / 16,384 tokens, 3% slower
 // at 1,024; the decode a k-block ahead (Rows128Ahead) 4-7.5% slower than Rows128 at every width; round
-// 4's split warps 8-22% slower than Rows128 from 1,024 to 16,384 tokens (Rows128Split; Rows128Hybrid 14-22%).
+// 4's split warps 8-16% slower than Rows128 in the call at 2,048-16,384 tokens (Rows128Split, its gate/up 20-29%;
+// Rows128Hybrid 14-16%), and 22% slower than the 64-row tiles at 1,024.
 inline ExpertsW8a8Tiles experts_w8a8_default_tiles(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows) {
   if (static_cast<int64_t>(rows) < 64 * static_cast<int64_t>(set.experts)) return ExpertsW8a8Tiles::Rows64;
   return d.major >= 9 ? ExpertsW8a8Tiles::Rows128 : ExpertsW8a8Tiles::Rows128Barrier;
