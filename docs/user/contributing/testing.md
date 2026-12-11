@@ -476,6 +476,21 @@ the other. They are no configuration fields: `GET /v1/config` and
   capture read, and at each Qwen4-35B-A3B load whose prompt takes FP8
   activations; any other value refuses that load, naming the variable.
   Flash-Next and the 27B never read it.
+- `IGNIS_FP8_W8A8_F6_LOADER=0`, from 0.12.0 (the 0.11 releases do not read
+  it), stages a Qwen4-35B-A3B load's six-bit dense matrices
+  (`--model-dense-six-bit`) back to their 8-bit codes on every prompt chunk
+  again, the comparison a speed measurement of their decode in the product
+  needs (GitHub #957). Unset, or `1`, a chunk's product of a six-bit matrix
+  the load could not stage once, run in the persistent form above, has its
+  loading warps decode the six-bit codes as they fill the product's stages,
+  and no staged copy is written; its outputs are the staged codes' byte for
+  byte (`ignis_kernel_flash_next_prompt_fp8_test`), so the tokens are the
+  same. A product the card's SM count gives another tile, and every product
+  under `IGNIS_FP8_W8A8_PERSISTENT=0`, stages its codes either way. It is read
+  at each call, so a graph keeps what its capture read, and at each
+  Qwen4-35B-A3B load whose prompt takes FP8 activations; any other value
+  refuses that load, naming the variable. Flash-Next and the 27B never read
+  it.
 - `IGNIS_PREFILL_GRAPHS=0`, from 0.12.0, runs every prompt chunk of a
   Flash-Next or Qwen4-35B-A3B load kernel by kernel, where unset, or `1`, a
   chunk of the load's widest width with no image runs as one captured graph

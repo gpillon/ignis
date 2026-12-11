@@ -1245,8 +1245,10 @@ mod tests {
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
                     // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
-                    // GitHub #957, round 2: its persistent form, the five dense products' route.
-                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
+                    // GitHub #957, round 2: its persistent form, the five dense products' route; round 3: its
+                    // six-bit form, the loaders decoding the codes.
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0, (int)1>(ignis_image::<unnamed>::GemmPersistentArgs)",
                 ],
             ),
             (

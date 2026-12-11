@@ -3,12 +3,13 @@
 // fp8_gemm_kernel.cuh's; this unit instantiates the tile configurations the C ABI runs: the default
 // one, (GitHub #693) the 16-token one of the *_tile16 calls and (GitHub #941) the shared expert's
 // tiles sized to the call, (GitHub #957) Qwen4-35B-A3B's five dense prompt products' too, and (GitHub
-// #957, round 2) the persistent form of fp8_gemm_persistent.cuh. The other
+// #957, round 2) the persistent form of fp8_gemm_persistent.cuh (round 3: its six-bit form too). The other
 // configurations exist for the bench's sweep and are built into
 // the test and the bench, never into the leaf (kernel/tests/image_gemm_sweep.cu).
 
 #include "fp8_gemm_kernel.cuh"
 #include "fp8_gemm_persistent.cuh"
+#include "ignis_f6_linear.h"
 #include "ignis_image_gemm.h"
 #include "../launch_plan.h"
 
@@ -79,6 +80,8 @@ std::atomic<bool> g_prepared[kMaxDevices];
 // GitHub #957, round 2: the persistent form's CTAs an SM on each device (the runtime's occupancy with the
 // launch plan's ring, read at prepare), 0 where it does not run.
 std::atomic<int32_t> g_persistent_ctas[kMaxDevices];
+// GitHub #957, round 3: the six-bit form's decode the leaf's persistent GEMM runs (fp8_gemm_persistent.cuh's F6).
+constexpr int kF6Leaf = 1;
 
 // The current device's g_persistent_ctas.
 int32_t persistent_ctas_here() {
@@ -232,7 +235,9 @@ extern "C" int32_t ignis_image_gemm_prepare(void) {
   if (const int32_t stages = plan::fp8_persistent_stages(card); stages > 0) {
     const int smem = plan::fp8_persistent_smem(stages);
     for (const void *kernel : {reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYBf16>),
-                               reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYF32>)}) {
+                               reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYF32>),
+                               reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYBf16, 0, kF6Leaf>),
+                               reinterpret_cast<const void *>(gemm_w8a8_kernel_persistent<kYF32, 0, kF6Leaf>)}) {
       if (err == cudaSuccess) err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     }
     int ctas = 0;
@@ -324,6 +329,32 @@ extern "C" int32_t ignis_image_gemm_w8a8_sized(const void *weight, uint32_t rows
                                           stream)
                     : sized_launch<kYBf16>(op, at, &weight, &rows, ys, 1, cols, codes, scales, tokens, dependent != 0,
                                            stream);
+}
+
+extern "C" int32_t ignis_image_gemm_w8a8_f6(const void *form, uint32_t rows, uint32_t cols, const void *codes,
+                                            const float *scales, uint32_t tokens, void *y, uint32_t y_f32,
+                                            uint32_t tile, uint32_t dependent, void *stream) {
+  const char *op = "ignis_image_gemm_w8a8_f6";
+  if (require_prepared(op) != 0) return -1;
+  if (ignis_f6_admits(rows, cols) == 0) {
+    return fail(std::string(op) + ": [" + std::to_string(rows) + "][" + std::to_string(cols) + "] has no six-bit form");
+  }
+  // GitHub #957, round 3: the persistent form alone decodes the codes; any other tile is the caller's
+  // to stage for.
+  const uint32_t at = sized_tile(tile, tokens, rows, cols, true);
+  if (at != IGNIS_IMAGE_TILE_PERSISTENT && at != IGNIS_IMAGE_TILE_PERSISTENT_BALANCED) {
+    if (tile != IGNIS_IMAGE_TILE_PICK && tile != IGNIS_IMAGE_TILE_PICK_GRID) {
+      return fail(std::string(op) + ": the six-bit form runs on the persistent tiles alone, not tile " + std::to_string(tile));
+    }
+    return IGNIS_IMAGE_GEMM_F6_NOT_TAKEN;
+  }
+  const bool balanced = at == IGNIS_IMAGE_TILE_PERSISTENT_BALANCED;
+  return y_f32 != 0 ? gemm_w8a8_persistent_launch<kYF32, 0, kF6Leaf>(op, form, rows, cols, codes, scales, tokens, y,
+                                                                   persistent_ctas_here(), balanced, dependent != 0, 0,
+                                                                   stream)
+                    : gemm_w8a8_persistent_launch<kYBf16, 0, kF6Leaf>(op, form, rows, cols, codes, scales, tokens, y,
+                                                                    persistent_ctas_here(), balanced, dependent != 0, 0,
+                                                                    stream);
 }
 
 extern "C" int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,

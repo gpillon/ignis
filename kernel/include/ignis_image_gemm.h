@@ -144,6 +144,19 @@ int32_t ignis_image_gemm_w8a8_sized(const void *weight, uint32_t rows, uint32_t 
                                     const float *scales, uint32_t tokens, void *y, uint32_t y_f32, uint32_t tile,
                                     uint32_t dependent, void *stream);
 
+/* GitHub #957, round 3: ignis_image_gemm_w8a8_sized's product (y BF16, or fp32 with `y_f32` nonzero;
+ * `dependent` as there) of a weight in the six-bit form (ignis_f6_linear.h: `form` [rows][cols],
+ * ignis_f6_admits' shapes) on the persistent form, its loading warps decoding each stage's codes as
+ * ignis_f6_to_fp8 writes them: the bytes ignis_image_gemm_w8a8_sized writes from ignis_f6_to_fp8's
+ * payload, with no staged copy of the matrix. `tile`: IGNIS_IMAGE_TILE_PERSISTENT or _BALANCED, or
+ * IGNIS_IMAGE_TILE_PICK (or _PICK_GRID), which take the persistent tile ignis_image_gemm_w8a8_sized's
+ * pick gives the call; where it gives another tile, IGNIS_IMAGE_GEMM_F6_NOT_TAKEN, nothing launched: the
+ * caller stages the codes (ignis_f6_to_fp8) and calls ignis_image_gemm_w8a8_sized. */
+#define IGNIS_IMAGE_GEMM_F6_NOT_TAKEN 1
+int32_t ignis_image_gemm_w8a8_f6(const void *form, uint32_t rows, uint32_t cols, const void *codes,
+                                 const float *scales, uint32_t tokens, void *y, uint32_t y_f32, uint32_t tile,
+                                 uint32_t dependent, void *stream);
+
 /* h BF16 [tokens][rows] = BF16(silu(g) * u), silu(g) = g / (1 + e^-g), g and u the fp32 products
  * ignis_image_gemm_w8a8 computes of the row-scale `gate` and `up` [rows][cols] (the SwiGLU in the
  * epilogue: no fp32 product is written), on tile `tile` (its output rows count gate's and up's),
