@@ -1289,6 +1289,8 @@ mod tests {
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
                     // GitHub #957, round 2: its persistent form, the five dense products' route.
                     "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
+                    // GitHub #956: the 16-bit route's equal-share form, the products of one x in one launch among its calls.
+                    "void ignis_moe::<unnamed>::fp8_mma_shares_kernel<(int)0>(const __nv_bfloat16 *, int, int, ignis_moe::Fp8Shares, int, int, int, int)",
                 ],
             ),
             (
@@ -1299,6 +1301,9 @@ mod tests {
                     // GitHub #959: the integer route's split kernels.
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_split_gate_up_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_split_down_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
+                    // GitHub #959 round 3: its 128-row tiles.
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_gate_up128_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
+                    "ignis_moe::qwen4_35b_a3b::<unnamed>::prefill_w8a8_down128_kernel(ignis_moe::qwen4_35b_a3b::<unnamed>::Params)",
                     "ignis_moe::qwen4_35b_a3b::<unnamed>::group_scan_kernel(int, unsigned int *, unsigned int *, unsigned int *, int2 *)",
                     "void ignis_moe::<unnamed>::combine_kernel<(int)2048>(long long *, const float *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *)",
                 ],

@@ -28,7 +28,8 @@
 //   keys        (GitHub #837) qsa::run_keys leaves every plane of the store as qsa::run does, bit
 //               for bit, in fewer kernels: decode rows of one lane and three, a ragged prefill
 //               chunk, one wider than the ring and a sparse one past dense_threshold(), both
-//               formats, fused and not.
+//               formats, fused and not; GitHub #956: past 8 rows fused, q, k and v in one launch
+//               where the card holds the tiled route (qsa::run's tiled launches two fewer).
 //   one-row     (GitHub #838) a verify call's rows against the one-row calls at their positions,
 //               on two hq-e8-2b stores filled by the same calls: the listed rows each row decodes
 //               and the layer's output, within 8 rows and past them. Qwen4-35B-A3B: bit for bit;
@@ -1013,6 +1014,7 @@ int main() {
         const Store &store = f == 0 ? bf16_store : hq_store;
         const qsa::Kv &kv = f == 0 ? kv_bf16 : kv_hq;
         const auto before = planes_of(store);
+        uint64_t run_tiled[2] = {};  // GitHub #956: qsa::run's tiled launches, unfused and fused
         for (int fused = 0; fused < 2; ++fused) {
           const std::string name = "keys (" + std::string(f == 0 ? "bf16" : "hq-e8-2b") + (fused ? ", fused" : "") +
                                    "), " + what;
@@ -1027,8 +1029,10 @@ int main() {
             put_back(store, before);
             MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
             MOE_CUDA(cudaDeviceSynchronize());
+            const uint64_t tiled_before = ignis_fp8_linear_tiled_launches();
             FN_RC(launch());
             MOE_CUDA(cudaStreamSynchronize(stream));
+            if (only_keys == 0) run_tiled[fused] = ignis_fp8_linear_tiled_launches() - tiled_before;
             after[only_keys] = planes_of(store);
             put_back(store, before);
             kernels[only_keys] = kernels_of(launch);
@@ -1037,6 +1041,13 @@ int main() {
           check(after[1] == after[0], name + ": the store is run's, bit for bit");
           check(kernels[1] > 0 && kernels[1] < kernels[0], name + ": fewer kernels (got " + std::to_string(kernels[1]) +
                                                                " of run's " + std::to_string(kernels[0]) + ")");
+        }
+        if (rows > IGNIS_FP8_GEMV_MAX_TOKENS) {
+          const uint64_t fewer = ignis_fp8_linear_tiled_here() != 0 ? 2 : 0;
+          check(run_tiled[0] - run_tiled[1] == fewer,
+                std::string("keys (") + (f == 0 ? "bf16" : "hq-e8-2b") + "), " + what + ": q, k and v in " +
+                    (fewer != 0 ? "one launch fused" : "their own launches") + " (tiled launches " +
+                    std::to_string(run_tiled[0]) + " and " + std::to_string(run_tiled[1]) + ")");
         }
         fn::set_fused(fn::Fusion::Qsa, true);
         put_back(store, before);

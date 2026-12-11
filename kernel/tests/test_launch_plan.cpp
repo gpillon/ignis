@@ -41,8 +41,8 @@ struct Card {
 constexpr Card kCards[] = {{"RTX 5090", kRtx5090}, {"36-SM card", kCard36}};
 
 // The two MoE sets the 8-bit expert route is compiled for (kernel/include/ignis_moe.h's geometries).
-constexpr lp::ExpertsW8a8Set kQwen4Experts{2048, 512, true};
-constexpr lp::ExpertsW8a8Set kFlashNextExperts{2560, 640, false};
+constexpr lp::ExpertsW8a8Set kQwen4Experts{2048, 512, true, 256};
+constexpr lp::ExpertsW8a8Set kFlashNextExperts{2560, 640, false, 512};
 
 std::string at(const Card &card, const std::string &what) { return std::string(card.name) + ": " + what; }
 
@@ -180,6 +180,78 @@ void fp8_linear_case() {
     expect(swiglu.x == 8 && swiglu.y == 16 && swiglu.z == 1, at(card, "16-bit portable SwiGLU, 512 x 2,048: 8 x 16"));
     const lp::Grid tail = lp::fp8_linear_portable_grid(card.record, false, 2048, 9);
     expect(tail.x == 16 && tail.y == 1 && tail.z == 1, at(card, "16-bit portable, 9 tokens: 16 x 1"));
+  }
+}
+
+// GitHub #956: the 16-bit route's equal-share form. Units of 16 tokens by a column tile of 128 B rows;
+// slots are SMs x the form's CTAs an SM (2 as the runtime reports for its 48 KiB of shared memory:
+// 340 and 72); `full` is floor(units / (slots x 8)) whole waves of a pass (8 units) a CTA, then the
+// units left over min(left, slots) CTAs; the band the most whole passes of 8 groups whose x (32 x
+// cols bytes a group) fits half the L2, at least 8, at most every group; a single product takes the
+// form where `full` is not 0, its 128 x 128 tiles fill less than nine tenths of their waves' slots
+// (tiles x 10 < ceil(tiles / slots) x slots x 9), cols >= 1,024 and the units left are fewer than the
+// slots or 4 x slots or more; a SwiGLU where 2 x units >= slots x 8. Half the L2 is 50,331,648 bytes
+// on the RTX 5090 (768 groups of 2,048 inputs, 384 of 4,096, 608 of 2,560), 16,777,216 on the 36-SM
+// card (256, 128, 200).
+void fp8_linear_shares_case() {
+  const struct {
+    const Card &card;
+    int32_t ctas_per_sm;
+    uint32_t b_rows, cols, tokens;
+    bool swiglu;
+    int32_t ctas, full, band;
+    bool takes;
+    const char *what;
+  } cases[] = {
+      // The GDN's qkv alone: 64 column tiles; at 2,048 tokens 1,024 tiles fill 1,024 of 1,360 slots (0.75),
+      // at 16,384 8,192 of 8,500 (0.96).
+      {kCards[0], 2, 8192, 2048, 2048, false, 1052, 1020, 128, true, "GDN qkv, 2,048: 3 waves of passes, 32 left"},
+      {kCards[0], 2, 8192, 2048, 16384, false, 8416, 8160, 768, false, "GDN qkv, 16,384: the tiles' waves 0.96 full"},
+      // The GDN's z at 2,048 tokens: 4,096 units, a wave of passes, 1,376 left (4.05 a slot); Flash-Next's
+      // (6,144 rows, 2,560 inputs): 6,144 units, 2 waves, 704 left (2.07 a slot), not taken.
+      {kCards[0], 2, 4096, 2048, 2048, false, 680, 340, 128, true, "GDN z, 2,048: 1,376 units left, 4 a slot"},
+      {kCards[0], 2, 6144, 2560, 2048, false, 1020, 680, 128, false, "Flash-Next GDN z, 2,048: 704 left, 2 a slot"},
+      // The 27B's FP8 exception products (its output projection [5120][6144], its q [6144][5120]) at
+      // 2,048 and 4,096 tokens keep the tiles: their tiles' waves 0.94, 0.75 with 2 units a slot left,
+      // 0.94 and 0.90 full.
+      {kCards[0], 2, 5120, 6144, 2048, false, 680, 340, 128, false, "27B output, 2,048: the tiles' waves 0.94 full"},
+      {kCards[0], 2, 6144, 5120, 2048, false, 1020, 680, 128, false, "27B q, 2,048: 704 units left, 2 a slot"},
+      {kCards[0], 2, 5120, 6144, 4096, false, 1360, 1020, 256, false, "27B output, 4,096: the tiles' waves 0.94 full"},
+      {kCards[0], 2, 6144, 5120, 4096, false, 1700, 1360, 256, false, "27B q, 4,096: the tiles' waves 0.90 full"},
+      // The mix's up product (8,192 rows over 256 inputs) at 1,024 tokens: a wave of passes, but 8 stages.
+      {kCards[0], 2, 8192, 256, 1024, false, 680, 340, 64, false, "the mix's up product: 256 inputs, not taken"},
+      // Qwen4-35B-A3B's GDN qkv|z|a|b in one launch: 97 tiles x 128 groups at 2,048 tokens (as a single
+      // product its 1,552 tiles would fill 0.91 of 1,700 slots: one launch takes the form whatever that says).
+      {kCards[0], 2, 12352, 2048, 2048, false, 1700, 1360, 128, false, "GDN qkv|z|a|b, 2,048: 4 waves of passes, 1,536 units left"},
+      {kCards[1], 2, 12352, 2048, 2048, false, 1584, 1512, 128, false, "GDN qkv|z|a|b, 2,048: 21 waves, 320 units left"},
+      // The 16 GB plan's solo span of 16,384 tokens: 1,024 groups.
+      {kCards[0], 2, 12352, 2048, 16384, false, 12580, 12240, 768, false, "GDN qkv|z|a|b, 16,384: 36 waves, 1,408 left"},
+      {kCards[1], 2, 12352, 2048, 16384, false, 12456, 12384, 256, false, "GDN qkv|z|a|b, 16,384: 172 waves, bands of 256"},
+      // The out projection over 4,096 inputs at 4,096 tokens: 16 tiles x 256 groups, 8,388,608 bytes of weights.
+      {kCards[0], 2, 2048, 4096, 4096, false, 680, 340, 256, true, "GDN out, 4,096: a wave of passes, 1,376 left"},
+      {kCards[1], 2, 2048, 4096, 4096, false, 568, 504, 128, true, "GDN out, 4,096: 7 waves, 64 left"},
+      // ... and at 2,048 tokens on the RTX 5090: no wave of passes, so the tiles.
+      {kCards[0], 2, 2048, 4096, 2048, false, 340, 0, 128, false, "GDN out, 2,048: no wave of passes, not taken"},
+      // The shared expert's SwiGLU: 512 gate and 512 up rows, 8 tiles x 128 groups; 2 x 1,024 units against
+      // 2,720 and 576.
+      {kCards[0], 2, 1024, 2048, 2048, true, 340, 0, 128, false, "shared gate|up, 2,048: 1,024 units, not taken"},
+      {kCards[1], 2, 1024, 2048, 2048, true, 144, 72, 128, true, "shared gate|up, 2,048: a wave, 448 left"},
+      {kCards[0], 2, 1024, 2048, 4096, true, 340, 0, 256, true, "shared gate|up, 4,096: 2,048 units"},
+      // Narrow calls: the attention's q|k|v at 17 tokens (72 tiles x 2 groups), a 32-row GDN gate at 9.
+      {kCards[0], 2, 9216, 2048, 17, false, 144, 0, 2, false, "QSA q|k|v, 17 tokens: 144 units, a CTA each"},
+      {kCards[1], 2, 9216, 2048, 17, false, 72, 0, 2, false, "QSA q|k|v, 17 tokens: 144 units on 72"},
+      {kCards[0], 2, 32, 2048, 9, false, 1, 0, 1, false, "a 32-row product at 9 tokens: one unit"},
+      // Flash-Next's GDN in one launch (16,480 rows, 129 tiles), and a card that holds one CTA an SM.
+      {kCards[0], 2, 16480, 2560, 16384, false, 16660, 16320, 608, false, "Flash-Next GDN, 16,384: 48 waves, 1,536 left"},
+      {kCards[1], 2, 16480, 2560, 16384, false, 16560, 16488, 200, false, "Flash-Next GDN, 16,384: bands of 200"},
+      {kCards[1], 1, 16480, 2560, 2048, false, 2088, 2052, 128, false, "Flash-Next GDN, 2,048, a CTA an SM: 57 waves"},
+  };
+  for (const auto &c : cases) {
+    const lp::Fp8SharesPlan p = lp::fp8_linear_shares_plan(c.card.record, c.ctas_per_sm, c.b_rows, c.cols, c.tokens, c.swiglu);
+    expect(p.ctas == c.ctas && p.full == c.full && p.band == c.band && p.takes == c.takes,
+           at(c.card, std::string("16-bit equal shares, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, " +
+                          std::to_string(p.full) + " a pass, bands of " + std::to_string(p.band) +
+                          (p.takes ? ", taken" : ", not taken")));
   }
 }
 
@@ -364,33 +436,93 @@ void fp8_gemm_persistent_case() {
          "RTX 5090: a plain product of 512 inputs keeps the rule above: 128 x 128");
 }
 
-// The trellis experts' 8-bit prompt route (#825, #940): the same CTAs on every card. Qwen4-35B-A3B's
-// set (2,048 hidden, 512 intermediate) prepares each sorted row's input first, eight rows a CTA, then
-// runs gate/up as 4 output blocks x items and down as items x 8 column blocks, 256 threads each;
-// Flash-Next's (2,560 hidden, 640 intermediate) runs gate/up as items x 5 and down as items x 10, 512
-// threads each, with no prepare.
+// The trellis experts' 8-bit route (GitHub #825, #940, #959). Qwen4-35B-A3B's set (2,048 hidden, 512
+// intermediate, 256 experts) prepares each sorted row's input first, eight rows a CTA. GitHub #959 round
+// 3: on both cards (102,400 B of shared memory an SM) a call whose mean expert fills a 64-row item (16,384
+// sorted rows = 64 x 256 and up) defaults to 128 rows in both GEMMs: the items rewritten to 128 rows, at
+// most rows / 128 + min(rows, 256) of them (16,384 rows: 128 + 256 = 384), gate/up a 512-thread CTA of
+// 100,400 B an item x 128 gate and 128 up outputs, its stages handed over by mbarriers (4 x 384; one fits
+// an SM, 101,424 <= 102,400; `128-ahead` the same with the decode a k-block ahead, `128-barrier` with a CTA
+// barrier a k-block, the default below compute capability 9), down a 256-thread 128 x 128 CTA of 50,176 B
+// (384 x 16; two fit an SM, 2 x 51,200 = 102,400); a narrower call defaults to the 64-row tiles.
+// IGNIS_MOE_W8A8_TILES's `down` keeps down's and runs gate/up's 64-row CTA on each half of an
+// item (4 x 768, 256 threads); `64` round 2's tiles on the grouping's items: gate/up 4 x items, down items
+// x 8, 256 threads. Flash-Next's (2,560 hidden, 640 intermediate) runs gate/up as items x 5 and down as
+// items x 10, 512 threads each, with no prepare, whatever the tiles say.
 void experts_w8a8_case() {
+  using T = lp::ExpertsW8a8Tiles;
   for (const Card &card : kCards) {
     const lp::ExpertsW8a8Plan q = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700);
     expect(q.prepare.x == 2048 && q.prepare.y == 1 && q.prepare_threads == 256,
            at(card, "Qwen4-35B-A3B's 16,384 sorted rows: 2,048 prepare CTAs of 256 threads"));
-    expect(q.gate_up.x == 4 && q.gate_up.y == 700 && q.down.x == 700 && q.down.y == 8 && q.threads == 256,
-           at(card, "Qwen4-35B-A3B's 700 items: gate/up 4 x 700, down 700 x 8, 256 threads"));
+    expect(q.item_rows == 128 && q.gate_up_rows == 128 && q.gate_up_mbar && !q.gate_up_ahead && q.gate_up.x == 4 &&
+               q.gate_up.y == 384 && q.gate_up_threads == 512,
+           at(card, "Qwen4-35B-A3B's default at 16,384 rows: 384 items of 128 rows, gate/up 4 x 384 CTAs of 512 threads on mbarriers"));
+    // 16,383 rows (one short of 64 x 256): the 64-row tiles on the grouping's items.
+    const lp::ExpertsW8a8Plan narrow = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16383, 600);
+    expect(narrow.item_rows == 64 && narrow.gate_up_rows == 64 && narrow.down_rows == 64 && narrow.gate_up.y == 600 &&
+               narrow.down.x == 600 && narrow.down.y == 8,
+           at(card, "Qwen4-35B-A3B's default at 16,383 rows: the 64-row tiles"));
+    expect(q.down_rows == 128 && q.down.x == 384 && q.down.y == 16 && q.down_threads == 256,
+           at(card, "Qwen4-35B-A3B's default: down 384 x 16 CTAs of 128 x 128, 256 threads"));
+    const lp::ExpertsW8a8Plan explicit128 = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128);
+    expect(explicit128.gate_up_rows == 128 && explicit128.gate_up_mbar && !explicit128.gate_up_ahead && explicit128.down_rows == 128 &&
+               explicit128.gate_up.y == 384,
+           at(card, "IGNIS_MOE_W8A8_TILES=128: the default's tiles"));
+    const lp::ExpertsW8a8Plan ahead = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128Ahead);
+    expect(ahead.gate_up_rows == 128 && ahead.gate_up_mbar && ahead.gate_up_ahead && ahead.gate_up.y == 384,
+           at(card, "IGNIS_MOE_W8A8_TILES=128-ahead: the default's tiles, each warp decoding a k-block ahead"));
+    const lp::ExpertsW8a8Plan barrier = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows128Barrier);
+    expect(barrier.gate_up_rows == 128 && !barrier.gate_up_mbar && !barrier.gate_up_ahead && barrier.gate_up_threads == 512 && barrier.gate_up.y == 384 &&
+               barrier.down_rows == 128 && barrier.down.x == 384,
+           at(card, "IGNIS_MOE_W8A8_TILES=128-barrier: the same tiles, gate/up on a CTA barrier a k-block"));
+    const lp::ExpertsW8a8Plan d = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Down128);
+    expect(d.item_rows == 128 && d.gate_up_rows == 64 && !d.gate_up_mbar && d.gate_up.x == 4 && d.gate_up.y == 768 && d.gate_up_threads == 256 &&
+               d.down_rows == 128 && d.down.x == 384 && d.down.y == 16 && d.down_threads == 256,
+           at(card, "IGNIS_MOE_W8A8_TILES=down: gate/up 4 x 768 halves of 256 threads, down 384 x 16"));
+    const lp::ExpertsW8a8Plan r64 = lp::experts_w8a8_plan(card.record, kQwen4Experts, 16384, 700, T::Rows64);
+    expect(r64.item_rows == 64 && r64.gate_up_rows == 64 && r64.gate_up.x == 4 && r64.gate_up.y == 700 && r64.down_rows == 64 &&
+               r64.down.x == 700 && r64.down.y == 8 && r64.gate_up_threads == 256 && r64.down_threads == 256,
+           at(card, "IGNIS_MOE_W8A8_TILES=64: gate/up 4 x 700, down 700 x 8, 256 threads"));
+    // A call of 3 tokens (24 rows) on the 128-row tiles: 24 / 128 + min(24, 256) = 24 items at most.
+    const lp::ExpertsW8a8Plan small = lp::experts_w8a8_plan(card.record, kQwen4Experts, 24, 24, T::Rows128);
+    expect(small.item_rows == 128 && small.gate_up.y == 24 && small.down.x == 24, at(card, "24 sorted rows: at most 24 items of 128 rows"));
     // GitHub #959: the split kernels' 320-thread CTA of 41,856 B; 102,400 B an SM on both cards hold two
     // (2 x (41,856 + 1,024) = 85,760), the most their registers allow.
     expect(q.split_threads == 320 && q.split_ctas_per_sm == 2 && q.split,
            at(card, "Qwen4-35B-A3B's split kernels: 320 threads, two CTAs an SM, run"));
-    const lp::ExpertsW8a8Plan f = lp::experts_w8a8_plan(card.record, kFlashNextExperts, 20480, 900);
-    expect(f.prepare.x == 0 && f.gate_up.x == 900 && f.gate_up.y == 5 && f.down.x == 900 && f.down.y == 10 &&
-               f.threads == 512,
-           at(card, "Flash-Next's 900 items: no prepare, gate/up 900 x 5, down 900 x 10, 512 threads"));
-    expect(f.split_threads == 0 && f.split_ctas_per_sm == 0 && !f.split, at(card, "Flash-Next's set: no split kernels"));
+    for (const T tiles : {T::Default, T::Rows64, T::Down128, T::Rows128, T::Rows128Barrier, T::Rows128Ahead}) {
+      const lp::ExpertsW8a8Plan f = lp::experts_w8a8_plan(card.record, kFlashNextExperts, 20480, 900, tiles);
+      expect(f.prepare.x == 0 && f.item_rows == 64 && f.gate_up.x == 900 && f.gate_up.y == 5 && f.down.x == 900 &&
+                 f.down.y == 10 && f.gate_up_threads == 512 && f.down_threads == 512,
+             at(card, "Flash-Next's 900 items: no prepare, gate/up 900 x 5, down 900 x 10, 512 threads, whatever the tiles"));
+      expect(f.split_threads == 0 && f.split_ctas_per_sm == 0 && !f.split, at(card, "Flash-Next's set: no split kernels"));
+    }
   }
   // A card whose SM holds 64 KiB of shared memory (65,536 / 42,880): one split CTA an SM, which would cost
-  // the second CTA, so the route runs today's kernels there.
+  // the second CTA, so the route runs the 64-row tiles there; neither 128-row CTA fits it (down's two
+  // 51,200, gate/up's 101,424), so whatever the tiles say the route runs round 2's 64-row ones.
   const lp::DeviceRecord small_shared{36, 32ll << 20, 64 * 1024, 12, 0};
   const lp::ExpertsW8a8Plan s = lp::experts_w8a8_plan(small_shared, kQwen4Experts, 16384, 700);
   expect(s.split_ctas_per_sm == 1 && !s.split, "a card of 64 KiB of shared memory an SM: one split CTA an SM, not run");
+  for (const T tiles : {T::Default, T::Down128, T::Rows128, T::Rows128Barrier, T::Rows128Ahead}) {
+    const lp::ExpertsW8a8Plan t = lp::experts_w8a8_plan(small_shared, kQwen4Experts, 16384, 700, tiles);
+    expect(t.item_rows == 64 && t.gate_up_rows == 64 && t.down_rows == 64 && t.gate_up.y == 700 && t.down.x == 700 && t.down.y == 8,
+           "a card of 64 KiB of shared memory an SM: the 64-row tiles whatever the tiles say");
+  }
+  // A card of 76 KiB an SM: two 128 x 128 down CTAs do not fit (2 x 51,200 > 77,824), so the 64-row tiles.
+  const lp::DeviceRecord mid_shared{36, 32ll << 20, 76 * 1024, 12, 0};
+  const lp::ExpertsW8a8Plan m = lp::experts_w8a8_plan(mid_shared, kQwen4Experts, 16384, 700);
+  expect(m.item_rows == 64 && m.down_rows == 64 && m.gate_up_rows == 64, "a card of 76 KiB an SM: the 64-row tiles");
+  // An RTX 30 card (compute capability 8.6, 100 KiB an SM) at 16,384 rows: the 128-row tiles, gate/up on a CTA
+  // barrier a k-block by default (a wait on an mbarrier polls there); a named `128` or `128-ahead` still runs its
+  // mbarriers.
+  const lp::DeviceRecord rtx30{82, 6ll << 20, 100 * 1024, 8, 6};
+  const lp::ExpertsW8a8Plan r = lp::experts_w8a8_plan(rtx30, kQwen4Experts, 16384, 700);
+  expect(r.item_rows == 128 && r.gate_up_rows == 128 && !r.gate_up_mbar && !r.gate_up_ahead && r.down_rows == 128,
+         "an RTX 30 card: the 128-row tiles, gate/up on a CTA barrier a k-block by default");
+  const lp::ExpertsW8a8Plan ra = lp::experts_w8a8_plan(rtx30, kQwen4Experts, 16384, 700, T::Rows128Ahead);
+  expect(ra.gate_up_mbar && ra.gate_up_ahead, "an RTX 30 card: a named 128-ahead runs its mbarriers");
 }
 
 // The QSA sparse attend's prompt forms (Qwen4-35B-A3B, 2 KV heads): the per-row form a CTA a row and
@@ -511,6 +643,7 @@ void hc_row_loop_case() {
 int main() {
   indexer_case();
   fp8_linear_case();
+  fp8_linear_shares_case();
   fp8_gemm_case();
   fp8_gemm_long_case();
   fp8_gemm_persistent_case();

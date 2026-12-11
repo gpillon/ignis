@@ -348,6 +348,12 @@ int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int
                           cudaStream_t stream, int32_t launch_rows = 0,
                           WeightFormat format = WeightFormat::Fp8RowScale);
 
+// GitHub #956: FP8 row-scale linears of one x in one tensor-core launch past the GEMV's rows, BF16
+// out (ignis_fp8_linear_segments: each segment's y the bytes its own fn_linear call writes), for
+// the linears prompt_groupable takes. 0, or -1 with fn_set_error. [linear.cu]
+int32_t fn_linear_segments(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
+                           cudaStream_t stream);
+
 // GitHub #881: whether `ls` share one format a grouped launch takes (FP8 row-scale, or the six-bit
 // form), the format then the first's.
 inline bool groupable(std::initializer_list<const Linear *> ls) {
@@ -355,6 +361,21 @@ inline bool groupable(std::initializer_list<const Linear *> ls) {
   if (f != WeightFormat::Fp8RowScale && f != WeightFormat::F6RowScale) return false;
   for (const Linear *l : ls) {
     if (l->format != f) return false;
+  }
+  return true;
+}
+
+// GitHub #956: whether a prompt call's linears of one x run as one tensor-core launch
+// (fn_linear_segments): each FP8 row-scale (a six-bit one's codes are staged where every six-bit
+// matrix of the load stages them, one at a time), past the GEMV's rows, outside a verify call's
+// launches of rows (launch_rows), and none on 8-bit activations (fp8_activations and
+// takes_fp8_activations: such a matrix keeps its own route), so that each one runs on the route its
+// own fn_linear call takes.
+inline bool prompt_groupable(std::initializer_list<const Linear *> ls, int32_t rows, int32_t launch_rows,
+                             bool fp8_activations) {
+  if (rows <= IGNIS_FP8_GEMV_MAX_TOKENS || launch_rows > 0) return false;
+  for (const Linear *l : ls) {
+    if (l->format != WeightFormat::Fp8RowScale || (fp8_activations && takes_fp8_activations(*l, rows))) return false;
   }
   return true;
 }
