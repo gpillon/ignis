@@ -52,9 +52,12 @@ std::string at(const Card &card, const std::string &what) { return std::string(c
 // block) -- fits 7/8 of the L2 (RTX 5090: 88,080,384 bytes; the 36-SM card: 29,360,128), one tile where
 // none does, at most the rows and what the scratch room holds (each of the queries' and the scores'
 // buffers 256-byte aligned). The load's scratch keeps a 256-row wave at the load's bound. The prompt
-// score's grid is one wave of CTAs: each row tile takes floor(SMs x CTAs an SM / row tiles) CTAs (at
-// least one), each walking span = ceil(stages / that) stages of 32 blocks. The score's 80 KiB of shared
-// memory holds one CTA an SM on both cards (the occupancy the runtime reports, an input).
+// score's tile (round 2 of #950) is an overlapped one where the SM's shared memory holds its CTA -- its
+// queries (1 KiB a row), two key stages (256 bytes a block) and the runtime's 1 KiB: the overlapped 64 x 32
+// tile's 82,944 bytes on both cards' 100 KiB -- else the one with the most warps an SM (its warps times
+// the CTAs the SM holds), the more rows on a tie. Its grid is one wave of CTAs: each row tile takes
+// floor(SMs x CTAs an SM / row tiles) CTAs (at least one), each walking span = ceil(stages / that)
+// stages of the tile's blocks. The CTAs an SM are the occupancy the runtime reports, an input.
 void indexer_case() {
   constexpr int64_t kAny = int64_t{1} << 40;  // a scratch that holds any wave
   const struct {
@@ -84,37 +87,62 @@ void indexer_case() {
     const int32_t got = lp::indexer_wave_rows(c.card.record, c.rows, c.blocks, 2051, c.room);
     expect(got == c.wave, at(c.card, std::string("indexer wave, ") + c.what + ": got " + std::to_string(got)));
   }
+  // The tile: the overlapped 64 x 32 on both cards and on one of 228 KiB an SM; on a card of 64 KiB an SM
+  // only the 32-row tile fits (one CTA, 8 warps). Without the overlapped form, the most warps an SM: 16
+  // from the 64 x 64 tile on 100 KiB (the 32 x 32 tile's two CTAs tie, fewer rows).
+  constexpr lp::DeviceRecord kSmall{36, 32ll << 20, 64 * 1024, 12, 0};
+  constexpr lp::DeviceRecord kLarge{148, 126ll << 20, 228 * 1024, 12, 0};
+  expect(lp::indexer_score_tile(kRtx5090) == lp::kIndexerScoreTile64x32Overlapped, "RTX 5090: indexer score tile");
+  expect(lp::indexer_score_tile(kCard36) == lp::kIndexerScoreTile64x32Overlapped, "36-SM card: indexer score tile");
+  expect(lp::indexer_score_tile(kSmall) == lp::kIndexerScoreTile32x32, "64 KiB an SM: indexer score tile");
+  expect(lp::indexer_score_tile(kLarge) == lp::kIndexerScoreTile64x32Overlapped, "228 KiB an SM: indexer score tile");
+  expect(lp::indexer_score_smem(lp::kIndexerScoreTile[lp::kIndexerScoreTile64x32]) == 81920, "64 x 32: 80 KiB");
+  expect(lp::indexer_score_smem(lp::kIndexerScoreTile[lp::kIndexerScoreTile64x64]) == 98304, "64 x 64: 96 KiB");
+  expect(lp::indexer_score_smem(lp::kIndexerScoreTile[lp::kIndexerScoreTile32x32]) == 49152, "32 x 32: 48 KiB");
+  expect(lp::indexer_score_smem(lp::kIndexerScoreTile[lp::kIndexerScoreTile64x32Overlapped]) == 81920,
+         "64 x 32 overlapped: 80 KiB");
+  expect(lp::indexer_score_threads(lp::kIndexerScoreTile[lp::kIndexerScoreTile64x64]) == 512, "64 x 64: 16 warps");
+  expect(lp::indexer_score_threads(lp::kIndexerScoreTile[lp::kIndexerScoreTile32x32]) == 256, "32 x 32: 8 warps");
   const struct {
     const Card &card;
-    int32_t rows, bound_blocks;
+    int32_t tile, ctas, rows, bound_blocks;
     uint32_t x, y;
     int32_t span;
     const char *what;
   } cases[] = {
+      // The 64 x 32 tile (#931's, round 1's), one CTA an SM.
       // A 2,048-token chunk's last 256-row wave at 65,536 tokens: 16,384 blocks, 512 stages, 4 row tiles.
-      {kCards[0], 256, 16384, 40, 4, 13, "65,536 tokens: 42 CTAs a tile, span ceil(512 / 42) = 13, 40 x 4 CTAs"},
-      {kCards[1], 256, 16384, 9, 4, 57, "65,536 tokens: 9 CTAs a tile, span ceil(512 / 9) = 57, 9 x 4 CTAs"},
+      {kCards[0], lp::kIndexerScoreTile64x32, 1, 256, 16384, 40, 4, 13, "65,536 tokens: 42 CTAs a tile, span ceil(512 / 42) = 13, 40 x 4 CTAs"},
+      {kCards[1], lp::kIndexerScoreTile64x32, 1, 256, 16384, 9, 4, 57, "65,536 tokens: 9 CTAs a tile, span ceil(512 / 9) = 57, 9 x 4 CTAs"},
       // About 254,000 tokens: 63,500 blocks, 1,985 stages; #931's span (47) split a tile into 43, 172 CTAs.
-      {kCards[0], 256, 63500, 42, 4, 48, "254,000 tokens: span ceil(1,985 / 42) = 48, 42 x 4 = 168 CTAs"},
-      {kCards[1], 256, 63500, 9, 4, 221, "254,000 tokens: span ceil(1,985 / 9) = 221, 9 x 4 CTAs"},
-      {kCards[1], 64, 63500, 36, 1, 56, "254,000 tokens, one tile: span ceil(1,985 / 36) = 56, 36 CTAs"},
+      {kCards[0], lp::kIndexerScoreTile64x32, 1, 256, 63500, 42, 4, 48, "254,000 tokens: span ceil(1,985 / 42) = 48, 42 x 4 = 168 CTAs"},
+      {kCards[1], lp::kIndexerScoreTile64x32, 1, 256, 63500, 9, 4, 221, "254,000 tokens: span ceil(1,985 / 9) = 221, 9 x 4 CTAs"},
+      {kCards[1], lp::kIndexerScoreTile64x32, 1, 64, 63500, 36, 1, 56, "254,000 tokens, one tile: span ceil(1,985 / 36) = 56, 36 CTAs"},
       // 4,096 tokens: 1,024 blocks, 32 stages.
-      {kCards[0], 256, 1024, 32, 4, 1, "4,096 tokens: span ceil(32 / 42) = 1, 32 x 4 CTAs"},
-      {kCards[1], 256, 1024, 8, 4, 4, "4,096 tokens: span ceil(32 / 9) = 4, 8 x 4 CTAs"},
+      {kCards[0], lp::kIndexerScoreTile64x32, 1, 256, 1024, 32, 4, 1, "4,096 tokens: span ceil(32 / 42) = 1, 32 x 4 CTAs"},
+      {kCards[1], lp::kIndexerScoreTile64x32, 1, 256, 1024, 8, 4, 4, "4,096 tokens: span ceil(32 / 9) = 4, 8 x 4 CTAs"},
       // The plan's waves: 1,024 rows at 65,536 tokens, 2,048 at 16,384 (#931's span gave 176 and 192 CTAs).
-      {kCards[0], 1024, 16384, 10, 16, 52, "1,024 rows at 65,536 tokens: span ceil(512 / 10) = 52, 10 x 16 CTAs"},
-      {kCards[0], 2048, 4096, 5, 32, 26, "2,048 rows at 16,384 tokens: span ceil(128 / 5) = 26, 5 x 32 CTAs"},
-      {kCards[1], 1024, 4096, 2, 16, 64, "1,024 rows at 16,384 tokens: span ceil(128 / 2) = 64, 2 x 16 CTAs"},
+      {kCards[0], lp::kIndexerScoreTile64x32, 1, 1024, 16384, 10, 16, 52, "1,024 rows at 65,536 tokens: span ceil(512 / 10) = 52, 10 x 16 CTAs"},
+      {kCards[0], lp::kIndexerScoreTile64x32, 1, 2048, 4096, 5, 32, 26, "2,048 rows at 16,384 tokens: span ceil(128 / 5) = 26, 5 x 32 CTAs"},
+      {kCards[1], lp::kIndexerScoreTile64x32, 1, 1024, 4096, 2, 16, 64, "1,024 rows at 16,384 tokens: span ceil(128 / 2) = 64, 2 x 16 CTAs"},
       // A wave's tail of 100 rows (2 row tiles) and one row with no block yet (one stage).
-      {kCards[0], 100, 16384, 74, 2, 7, "a 100-row tail: span ceil(512 / 85) = 7, 74 x 2 CTAs"},
-      {kCards[1], 1, 0, 1, 1, 1, "one row, no block: one stage, one CTA"},
+      {kCards[0], lp::kIndexerScoreTile64x32, 1, 100, 16384, 74, 2, 7, "a 100-row tail: span ceil(512 / 85) = 7, 74 x 2 CTAs"},
+      {kCards[1], lp::kIndexerScoreTile64x32, 1, 1, 0, 1, 1, 1, "one row, no block: one stage, one CTA"},
+      // The 64 x 64 tile, one CTA an SM: stages of 64 blocks, 993 at 63,500 blocks, 64 at 4,096.
+      {kCards[0], lp::kIndexerScoreTile64x64, 1, 256, 63500, 42, 4, 24, "64 x 64, 254,000 tokens: span ceil(993 / 42) = 24, 42 x 4"},
+      {kCards[1], lp::kIndexerScoreTile64x64, 1, 256, 63500, 9, 4, 111, "64 x 64, 254,000 tokens: span ceil(993 / 9) = 111, 9 x 4"},
+      {kCards[0], lp::kIndexerScoreTile64x64, 1, 2048, 4096, 5, 32, 13, "64 x 64, 2,048 rows at 16,384: span ceil(64 / 5) = 13, 5 x 32"},
+      // The 32 x 32 tile, two CTAs an SM: 8 row tiles in 256 rows, 340 (72) CTAs a wave.
+      {kCards[0], lp::kIndexerScoreTile32x32, 2, 256, 63500, 42, 8, 48, "32 x 32, 254,000 tokens: 340 / 8 = 42, span ceil(1,985 / 42) = 48, 42 x 8"},
+      {kCards[1], lp::kIndexerScoreTile32x32, 2, 256, 63500, 9, 8, 221, "32 x 32, 254,000 tokens: 72 / 8 = 9, span ceil(1,985 / 9) = 221, 9 x 8"},
   };
   for (const auto &c : cases) {
-    const lp::IndexerScoreGrid g = lp::indexer_score_grid(c.card.record, 1, c.rows, c.bound_blocks);
+    const lp::IndexerScoreGrid g =
+        lp::indexer_score_grid(c.card.record, c.ctas, lp::kIndexerScoreTile[c.tile], c.rows, c.bound_blocks);
     expect(g.x == c.x && g.y == c.y && g.span == c.span,
            at(c.card, std::string("indexer score, ") + c.what + ": got " + std::to_string(g.x) + " x " +
                           std::to_string(g.y) + ", span " + std::to_string(g.span)));
-    expect(static_cast<int64_t>(g.x) * g.y <= std::max<int64_t>(c.card.record.sms, g.y),
+    expect(static_cast<int64_t>(g.x) * g.y <= std::max<int64_t>(static_cast<int64_t>(c.card.record.sms) * c.ctas, g.y),
            at(c.card, std::string("indexer score, ") + c.what + ": more CTAs than one wave"));
   }
 }
