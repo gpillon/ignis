@@ -493,8 +493,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   comparison a speed measurement of their persistent form needs (GitHub
   #957). Unset, or `1`, a prompt chunk's product whose shape the card's SM
   count gives the default tile runs in the persistent form instead: one CTA
-  an SM walks its share of the product's outputs, four warps loading the
-  next stages while eight multiply, and its outputs are the grid's tiles'
+  an SM walks its share of the product's outputs, loading the next stages
+  while eight warps multiply, and its outputs are the grid's tiles'
   byte for byte (`ignis_kernel_flash_next_prompt_fp8_test`), so the tokens
   are the same. A load whose prompt runs BF16 or INT8 activations runs no
   such product. It is read at each call, so a graph keeps the form its
@@ -519,8 +519,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   codes as they fill its stages, and no staged copy is written (GitHub
   #957). Its outputs are the staged codes' byte for byte
   (`ignis_kernel_flash_next_prompt_fp8_test`), so the tokens are the same,
-  but it is slower: on the RTX 5090 a 2,048-token chunk's five products take
-  14.9 ms instead of 10.7. Unset, or `0`, they are staged on every chunk, as
+  but it is slower: on the RTX 5090 a 2,048-token chunk's five products took
+  14.9 ms instead of 10.7 when it was measured (with `IGNIS_FP8_W8A8_TMA=0`'s
+  loads, which a decoding loader keeps). Unset, or `0`, they are staged on every chunk, as
   before. It is read at each call, so a graph keeps what its capture read,
   and at each Qwen4-35B-A3B load whose prompt takes FP8 activations; any
   other value refuses that load, naming the variable. Flash-Next and the 27B
