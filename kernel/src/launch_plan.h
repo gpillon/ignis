@@ -331,12 +331,31 @@ struct ExpertsW8a8Plan {
   Grid gate_up;
   Grid down;
   int32_t threads = 0;      // gate/up's and down's
+  // GitHub #959, the prepared set's split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT): the same grids, a CTA
+  // of 8 consumer warps and 2 producer warps; the CTAs an SM the card's shared memory holds of them
+  // (0 in the other set, which has no split kernels), and whether they run: only where the card holds
+  // the two CTAs an SM their registers allow, since one CTA an SM leaves each CTA's prologue and
+  // epilogue with nothing behind them; elsewhere the route runs today's kernels, its same bits.
+  int32_t split_threads = 0;
+  int32_t split_ctas_per_sm = 0;
+  bool split = false;
 };
+
+// The split kernels' CTA (moe_prefill_w8a8.cu asserts its own against these): 8 consumer warps that hold
+// an item's 64 x 256 accumulators and 2 producer warps, at most 102 registers a thread so that two CTAs
+// fill an SM's 65,536 registers, and the shared memory of its input stages, a slot a consumer, the
+// producers' staged words, the rows' terms and the slots' barriers.
+inline constexpr int32_t kExpertsSplitThreads = 320;
+inline constexpr int32_t kExpertsSplitSmemBytes = 41856;
+inline constexpr int32_t kExpertsSplitRegisterCtas = 2;    // 65,536 / (320 x 102)
+inline constexpr int32_t kSharedReservedPerCta = 1024;    // the runtime's own, a CTA, on 8.x and 12.x
 
 // The launches of a chunk's `rows` sorted rows in `items` items (up to 64 rows of one expert): a CTA an
 // item x 128 gate and 128 up outputs, and an item x 256 down outputs; the prepare a warp a row. 256
-// threads, two CTAs an SM, in the prepared set; 512 in the other.
-inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &, const ExpertsW8a8Set &set, int32_t rows,
+// threads, two CTAs an SM, in the prepared set; 512 in the other. The prepared set's split kernels take
+// the same grids, and the CTAs an SM the card's shared memory holds of their 320-thread CTA, at most the
+// two its registers hold; they run where it holds two.
+inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &d, const ExpertsW8a8Set &set, int32_t rows,
                                          uint32_t items) {
   const uint32_t gate_up_blocks = static_cast<uint32_t>(set.intermediate / 128);
   const uint32_t down_blocks = static_cast<uint32_t>(set.hidden / 256);
@@ -347,6 +366,10 @@ inline ExpertsW8a8Plan experts_w8a8_plan(const DeviceRecord &, const ExpertsW8a8
     p.prepare_threads = kPrepareThreads;
     p.gate_up = Grid{gate_up_blocks, items, 1};
     p.threads = 256;
+    p.split_threads = kExpertsSplitThreads;
+    const int32_t by_shared = d.smem_per_sm / (kExpertsSplitSmemBytes + kSharedReservedPerCta);
+    p.split_ctas_per_sm = by_shared < kExpertsSplitRegisterCtas ? by_shared : kExpertsSplitRegisterCtas;
+    p.split = p.split_ctas_per_sm == kExpertsSplitRegisterCtas;
   } else {
     p.prepare.x = 0;
     p.gate_up = Grid{items, gate_up_blocks, 1};
