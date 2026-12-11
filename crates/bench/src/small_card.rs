@@ -352,6 +352,24 @@ impl Metrics {
         })
     }
 
+    /// GitHub #951: what the load's prompt chunk graphs have done, chunks
+    /// and seconds since the load; `None` from a server that exports none (a
+    /// 27B load, or a build before #951).
+    pub fn prompt_graphs(&self) -> Option<crate::chain_budget::PromptGraphs> {
+        let labelled = |name: &str, key: &str, value: &str| {
+            self.samples.iter().find(|s| s.name == name && s.labels.get(key).is_some_and(|v| v == value)).map(|s| s.value)
+        };
+        let host_ms = |part: &str| labelled("ignis_prefill_graph_host_seconds_total", "part", part).map(|s| s * 1000.0);
+        Some(crate::chain_budget::PromptGraphs {
+            graphed: labelled("ignis_prefill_chunks_total", "way", "graphed")? as u64,
+            eager: labelled("ignis_prefill_chunks_total", "way", "eager")? as u64,
+            failed: self.value("ignis_prefill_graph_failures_total")? as u64,
+            capture_ms: host_ms("capture")?,
+            update_ms: host_ms("update")?,
+            instantiate_ms: host_ms("instantiate")?,
+        })
+    }
+
     /// The verify rounds the server has run; `None` before the first.
     pub fn speculative_rounds(&self) -> Option<f64> {
         self.value("ignis_speculative_rounds_total")
@@ -472,6 +490,21 @@ pub struct ExpertDelta {
     /// What the levers did and hold; `None` when either exposition lacks
     /// their series (a pre-port Flash-Next build).
     pub levers: Option<LeverDelta>,
+}
+
+/// GitHub #951: what the prompt chunk graphs did between two readings;
+/// `None` where either has no such counters.
+pub fn graphs_between(before: Option<&Metrics>, after: Option<&Metrics>) -> Option<crate::chain_budget::PromptGraphs> {
+    let (b, a) = (before?.prompt_graphs()?, after?.prompt_graphs()?);
+    let ms = |after: f64, before: f64| (after - before).max(0.0);
+    Some(crate::chain_budget::PromptGraphs {
+        graphed: a.graphed.saturating_sub(b.graphed),
+        eager: a.eager.saturating_sub(b.eager),
+        failed: a.failed.saturating_sub(b.failed),
+        capture_ms: ms(a.capture_ms, b.capture_ms),
+        update_ms: ms(a.update_ms, b.update_ms),
+        instantiate_ms: ms(a.instantiate_ms, b.instantiate_ms),
+    })
 }
 
 /// The change of the expert counters of `phase` across a cell, read from the

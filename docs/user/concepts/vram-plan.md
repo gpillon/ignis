@@ -114,7 +114,10 @@ include:
 - on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
   (`prefill_graphs`): a prompt chunk of the full prefill width with no image
   runs its layers as one captured graph, the same kernels on the same
-  arguments without a launch between each, so the same tokens sooner. The load
+  arguments without a launch between each, so the same tokens sooner
+  (from 0.12.0, `ignis_prefill_chunks_total` counts the chunks run each way, and
+  `ignis_prefill_graph_host_seconds_total` the host's time capturing them,
+  [Metrics](../reference/metrics.md)). The load
   keeps one graph for a prompt's first chunk and one for its later chunks,
   planned at 12 MiB each, 24 MiB, where the RTX 5090 measured at most 8 MiB
   each at the 2,048-token chunk. 0 on the 27B, and on a load with a DFlash2
