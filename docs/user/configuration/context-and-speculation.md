@@ -13,7 +13,7 @@ sidebar:
 | `--model-default-max-tokens <n\|0>` | `IGNIS_MODEL_DEFAULT_MAX_TOKENS` | `38912` | The `max_tokens` of a request that sends none (see [Chat completions](../api/chat-completions.md)), its reasoning included, on both models. Never more than what the prompt leaves of `--model-max-context`, so a long prompt is never refused for it. An explicit cap always wins. `0` = none: such a request may generate to the end of the context, as before. (`make` knob `DEFAULT_MAX_TOKENS`.) |
 | `--model-prefill-chunk <tokens>` | `IGNIS_MODEL_PREFILL_CHUNK` | `1024`; under the built-in profiles `2048` for the 27B, and for Flash-Next `8192` under `rtx5090` and `rtxpro6000`, `4096` under `rtx-24gb`, `2048` under `rtx-16gb` | The prefill chunk width while a lane decodes, a nonzero multiple of 128. The program's prefill scratch is reserved at load for the wider of it and [the solo width](#the-solo-width), or from 0.12.0 for it alone under [the solo read's loan](vram-and-kv-pool.md#the-solo-reads-loan). The 27B's NVFP4 artifact computes its MLP the same way at every chunk width from 1,024 tokens, its gate and up product and SwiGLU in one kernel, which writes the down product's quantized input directly: in earlier releases a chunk exactly 1,024 tokens wide, the default's every chunk and the last chunk of some prompts, rounded that product once fewer than a wider chunk, so a greedy answer whose prompt had such a chunk can differ from an earlier release's at a near-tie, where two tokens are almost equally likely ([ADR 0007](../../adr/0007-correctness-is-self-checked-not-matched-against-a-reference-engine.md)). The route has no option: the load logs it as `prefill_swiglu` on `ignis.runtime.prefill_routes` (`quant`; `none` on the trellis artifacts and below a 1,024-token chunk, where it never runs), and the measurement switch that selects the earlier route for a comparison is a contributor's ([Testing](../contributing/testing.md#measurement-switches)). |
 | `--model-prefill-chunk-solo <tokens\|auto>` | `IGNIS_MODEL_PREFILL_CHUNK_SOLO` | `auto`; for the 27B `1024` under `rtx-16gb`, its prefill chunk under `rtx-24gb` and `rtx-12gb`; for Qwen4-35B-A3B its prefill chunk under `rtx-12gb` | The prefill chunk width while no lane decodes, [the solo width](#the-solo-width): `auto` is 8192, 4096 or 2048 above the prefill chunk for the 27B on an RTX 30 or RTX 40 card, the widest the VRAM plan holds with nothing else adapted and room for a second request; from 0.12.0, for Qwen4-35B-A3B on any card whose plan leaves part of its experts in host memory, the widest of 16384, 12288, 8192, 4096 and 2048 whose loan the expert cache holds, each span of a read adapting below it within `--model-prefill-solo-wait-ms`; and the prefill chunk everywhere else; a width is a nonzero multiple of 128, at least the prefill chunk, at most `--model-max-context`. (`make` knob `PREFILL_CHUNK_SOLO`.) |
-| `--model-prefill-solo-wait-ms <ms>` | `IGNIS_MODEL_PREFILL_SOLO_WAIT_MS` | `1000` | From 0.12.0, Qwen4-35B-A3B only: the most a request that arrives while a prompt is read with no lane decoding waits for the span in flight to end, 1 to 60,000 ms. Under the `auto` solo width each span after the read's first takes the widest width whose time the read's own timed spans predict within it ([how the width adapts](#qwen4-35b-a3bs-auto)). A named value refuses the other models' starts. |
+| `--model-prefill-solo-wait-ms <ms>` | `IGNIS_MODEL_PREFILL_SOLO_WAIT_MS` | `2000` | From 0.12.0, Qwen4-35B-A3B only: the most a request that arrives while a prompt is read with no lane decoding waits for the span in flight to end, 1 to 60,000 ms. Under the `auto` solo width each span after the read's first takes the widest width whose time the read's own timed spans predict within it ([how the width adapts](#qwen4-35b-a3bs-auto)). A named value refuses the other models' starts. |
 | `--model-prefill-chunk-solo-wait <percent>` | `IGNIS_MODEL_PREFILL_CHUNK_SOLO_WAIT` | `200` | From 0.12.0, Qwen4-35B-A3B only, under the `auto` solo width: the widest span a read takes before it has timed one wider than the prefill chunk, in percent of the prefill chunk, at least 100, while its latest span's time is within `--model-prefill-solo-wait-ms` ([the fallback](#qwen4-35b-a3bs-auto)). `100` allows nothing wider until the spans' times do. A named value refuses the other models' starts. |
 | `--spec-decode-lanes <n>` | `IGNIS_SPEC_DECODE_LANES` | the model's own: `8` on the 27B, `3` on Flash-Next and on Qwen4-35B-A3B | `1..=8`, every text model: the sequences decoded at once. Scoped like any field both models take (`--qwen38-spec-decode-lanes`, `--qwen38flashnext-spec-decode-lanes`); a general value is both models' on a switch. On the 27B each lane reserves its state (~233 MB with DFlash2 under hq-e8-2b, 40 MiB of it DFlash2's window, which the MTP head does not keep) and its share of the round buffers (~35 MB at a 7-token draft window: sampling, the decode and verify rounds, the drafter's), its decode and verify graphs are captured at widths up to the lanes, and the default host retained slots are two per lane: `2` frees ~1.6 GB of VRAM for the KV pool against `8`. On Flash-Next the lanes share the KV pool ([The KV pool](vram-and-kv-pool.md#the-kv-pool)): min(524,288 tokens, lanes × `--model-max-context`), never below one `--model-max-context` sequence and a page per retained slot. At `make`'s 262,144 tokens that is one context at one lane and 524,288 tokens from two lanes on, so one lane leaves the expert cache about 1 GiB more, and further lanes cost only their state; at 131,072 tokens three lanes get 393,216. `make MODEL=flash-next` runs 3 lanes at up to 262,144 tokens each (the checkpoint's trained positions); the `make` knob is `LANES`, passed in the started model's own section. |
 | `--model-decode-share <percent>` | `IGNIS_MODEL_DECODE_SHARE` | `25` on both models | The part of the time decoding lanes keep while a prompt prefills, 0-99: after a chunk that took `t`, the next chunk of the same prompt waits `t * s / (1 - s)` of wall time while they decode, and nothing waits when no lane decodes or after the prompt's last chunk. It trades the prefilling request's TTFT (about x1.33 at 25, x2 at 50, only while lanes decode) for the lanes' rate (15.6-18.3 tok/s on Flash-Next instead of ~1; why 25: [ADR 0018](../../adr/0018-chunk-level-prefill-decode-interleaving.md)). `--model-decode-share 0` restores one decode round per chunk, the pacing before [#92](../../findings/2026-10-07-27b-prefill-chunk-width.md); 50 splits time evenly. A prompt alone is unaffected. |
@@ -143,11 +143,14 @@ of a request that arrives during the read.
   chunk while the short one decodes. Its first token comes up to one span
   later than its own read.
 - **The bound.** `--model-prefill-solo-wait-ms` (`model.prefill_solo_wait_ms`,
-  1000 by default) is the most that wait may be, in milliseconds: no span is
-  planned longer, so the first request to arrive is held to it too. 1 s is
-  about what a 16,384-token span cost on the RTX 5090 held to a 16 GB card's
-  plan before the width adapted (0.87-0.94 s on the trellis file), so no short
-  request waits longer than it did.
+  2000 by default) is the most that wait may be, in milliseconds: no span is
+  planned longer, so the first request to arrive is held to it too. 2 s
+  keeps the 16,384-token span on the RTX 5090 held to a 16 GB card's plan
+  with either file (about 0.94 s on the trellis file and 1.15 s on the NVFP4
+  one, as before the width adapted), so no short request waits longer than it
+  did; at 1 s the NVFP4 file would fall to 4,096-token spans, a 65,536-token
+  read of about 15 s instead of 5.2 s. A slower card, a 36-SM 16 GB one,
+  takes wider spans than it would at 1 s.
 - **The width adapts to the read.** The read's first span is the prefill
   chunk, and the server times it, its wall time with the expert copies in it.
   Each later span takes the widest of 4096, 8192, 12288 and 16384, up to the
@@ -191,11 +194,10 @@ of a request that arrives during the read.
   NVFP4 file, the experts copied falling from 53.1 to 26.3 GB and from 146.9
   to 55.6 GB; a request that arrived during the read waited about 0.94 s and
   1.15 s for the span to end, against a few tenths of a second at 4,096
-  ([the measurement](https://github.com/gpillon/ignis/issues/946)). The trellis
-  file's 16,384-token span fits the 1 s bound there, so its read stays about
-  as fast; the NVFP4 file's does not, so its read takes narrower spans and
-  pays for the bound in read time. What the bound costs on each is not
-  measured yet.
+  ([the measurement](https://github.com/gpillon/ignis/issues/946)). Both files'
+  16,384-token spans fit the default 2 s bound there, so their reads stay as
+  fast; a bound of 1 s would cost the NVFP4 file's read narrower spans and
+  read time.
 - **The 12 GB class.** `rtx-12gb` names its 4,096-token chunk as the solo
   width, until a wider one's wait and loan are measured on that class.
 - **What it measured.** On the RTX 5090 held to a 16 GB card's plan
@@ -211,7 +213,7 @@ of a request that arrives during the read.
   ([finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md)). An RTX 5060 Ti 16 GB is projected at 18.7 s to 16.0 s
   for a 65,536-token read, not measured.
 - **The width it kept** is on the load's `ignis.runtime.prefill_chunk_solo`
-  line (`prefill_chunk_solo auto -> 16384, each span within 1000 ms` under
+  line (`prefill_chunk_solo auto -> 16384, each span within 2000 ms` under
   `rtx-16gb`) and its `ignis.runtime.solo_loan` line; the request log's
   `prefill_chunks_solo` counts a read's spans wider than the chunk. A width you
   name is planned as named; `--model-prefill-chunk-solo` at the prefill

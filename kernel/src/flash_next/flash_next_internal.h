@@ -226,9 +226,13 @@ struct Linear {
 // weight with an INT8 copy (Linear::int8), x quantized per token to INT8 in the same scratch bytes
 // and the dense prefill's integer GEMM on the copy (ignis_dense_rowscale_gemm), every card's route
 // below compute capability 12; every other call, and every call without it, runs the route above.
+// GitHub #960: with `codes` (of w.cols columns), a call that takes FP8 activations reads the codes
+// and scales x's producer wrote, ignis_image_quantize_tokens' bytes of x, and quantizes nothing; the
+// INT8 route and every other call ignore them.
+struct Fp8Activations;
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
-                  bool fp8_activations = false);
+                  bool fp8_activations = false, const Fp8Activations *codes = nullptr);
 
 // GitHub #880: the prompt chunk's FP8 row-scale matrices that run faster on FP8 activations (the W8A8
 // GEMM's tile: 256 outputs by 128 rows), from #880's bench of a chunk's matrices served against the
@@ -282,6 +286,19 @@ inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
          up(static_cast<std::size_t>(rows) * sizeof(float));
 }
 
+// GitHub #960 (spec #954): a prompt chunk's FP8 activations as the kernel that writes the activations
+// wrote them, in place of a pass that reads them back: per token, ignis_image_quantize_tokens' E4M3
+// codes and fp32 scale of the BF16 values the producer writes (or would write), byte for byte. The
+// producers: the hyper-connection mix's 8-bit up product (x, the GDN's qkv and z, the attention's
+// query and the shared expert read it), the GDN's gated norm (its out projection's), the attention's
+// output gate (its o projection's).
+struct Fp8Activations {
+  uint8_t *codes = nullptr;  // [rows][cols], 16-byte aligned
+  float *scales = nullptr;   // [rows]
+  int32_t cols = 0;
+};
+
+
 // GitHub #941 (spec #937): whether a prompt load's FP8 activations run, from the load option's code
 // (ignis_model.h's enum ignis_prefill_dense_activations) and the card's compute capability major.
 // FP8 (1) is named: it runs, and the load refuses a card that has no image of the GEMM. AUTO (2)
@@ -333,10 +350,16 @@ std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate)
 // `shared` fp32 [tokens][hidden], both products on the tile the device's SM count gives the call.
 // Each row's bytes are its own whatever call holds it, and the route's as first built (GitHub #941).
 // Its launches after the first are programmatic dependents of the one before (pdl_launch.cuh).
-// 0, or -1 with fn_set_error. [shared_fp8.cu]
+// GitHub #960: with `x_quantized`, the workspace's x codes and scales (shared_fp8_x) already hold x's,
+// written by x's producer: x is not quantized, and the gate and up launch, the chain's first, is an
+// ordinary one. 0, or -1 with fn_set_error. [shared_fp8.cu]
 int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
                              const void *x, int32_t tokens, void *workspace, void *h, float *shared,
-                             cudaStream_t stream);
+                             cudaStream_t stream, bool x_quantized = false);
+
+// GitHub #960: where fn_shared_expert_fp8's workspace holds x's codes and scales for a call of `tokens`
+// rows, so x's producer writes them there. [shared_fp8.cu]
+Fp8Activations shared_fp8_x(void *workspace, int32_t tokens, int32_t hidden);
 
 // GitHub #941: ignis_image_quantize_tokens' per-token E4M3 codes and scales of x BF16 [tokens][cols],
 // bit for bit, with each thread holding 8 of a row's values and 256 / (cols / 8) rows a CTA (the
@@ -609,6 +632,12 @@ struct Batch {
   // load's choice (FlashNextModel::prompt_hc); Off on every other call (a round, a verify pass, the
   // MTP head's).
   PromptEightBit hc_eight_bit = PromptEightBit::Off;
+  // HOST: GitHub #960, whether the call's products on FP8 activations read the codes their
+  // activations' producer wrote (Fp8Activations: the mix's up product, the GDN's gated norm, the
+  // attention's gate) where it writes them, rather than quantizing in a pass of their own: a prompt
+  // chunk's of the trunk unless the load's IGNIS_PREFILL_PRODUCER_CODES=0 says otherwise
+  // (FlashNextModel::producer_codes); false on every other call. The same bytes either way.
+  bool producer_codes = false;
   int32_t rows() const { return lanes * tokens; }
 };
 
@@ -680,10 +709,12 @@ struct Context {
 
 // [S2] One GDN layer's core: y = out_proj(gated_norm(recurrence(conv(qkv)),
 // sigmoid(z))) for x (the layer's HC mix), updating the lanes' conv taps and
-// recurrent state of GDN layer `gdn_ordinal`. x, y: BF16 [rows][hidden].
+// recurrent state of GDN layer `gdn_ordinal`. x, y: BF16 [rows][hidden]. GitHub #960: `x_codes`, x's
+// FP8 activations as the mix wrote them (or null), which the qkv and z projections read where they
+// take FP8 activations.
 int32_t fn_gdn_layer(const Context &ctx, int32_t gdn_ordinal, const GdnWeights &w,
                      const Batch &batch, const void *x, void *y,
-                     ninfer::DeviceArena &scratch, cudaStream_t stream);
+                     ninfer::DeviceArena &scratch, cudaStream_t stream, const Fp8Activations *x_codes = nullptr);
 std::size_t fn_gdn_layer_scratch_bytes(const Geometry &g, int32_t rows);
 
 // The tokens one query row attends to, written by fn_indexer_select:
@@ -729,10 +760,12 @@ int32_t fn_indexer_keys(const Context &ctx, int32_t attn_ordinal, const IndexerW
 // tokens -- or causally over every visible token when selection.dense
 // (GQA q_heads / kv_heads; hq-e8-2b rows decoded into a BF16 scratch of at
 // most selection_width rows per lane first -- coordinator, 2026-10-05) --
-// times sigmoid(gate), o_proj. x, y: BF16 [rows][hidden].
+// times sigmoid(gate), o_proj. x, y: BF16 [rows][hidden]. GitHub #960: `x_codes`, x's FP8
+// activations as the mix wrote them (or null), which the query projection reads where it takes FP8
+// activations.
 int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w,
                          const Batch &batch, const void *x, const Selection &selection, void *y,
-                         ninfer::DeviceArena &scratch, cudaStream_t stream);
+                         ninfer::DeviceArena &scratch, cudaStream_t stream, const Fp8Activations *x_codes = nullptr);
 // `listed_rows`: the rows a decode or verify call decodes its listed hq rows for (at most `rows`):
 // a decode round's lanes or a verify round's columns, the load's widest. `launch_rows`: a verify
 // round's of `rows` rows (heads.h's verify_launch_rows; GitHub #838), else 0.
