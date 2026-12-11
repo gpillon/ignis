@@ -341,3 +341,121 @@ fn an_adaptive_read_s_mixed_widths_give_the_served_cut_s_bits() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// GitHub #946 (spec #954, decision F): the calls an overtake's members share,
+/// each member's job a first span from its prompt's first token, the call's
+/// widths in all at most the solo width: two of 8,192, one of 12,288 beside
+/// one of 4,096, four of 4,096. The backend runs a call's jobs one after the
+/// other, each on its own sequence (`RuntimeCompute::prefill_step_next`, a
+/// sequence allocated as its job comes), so what a job shares with the others
+/// is the load: the order of its calls, the sequences alive beside it and
+/// what one call leaves the next.
+const SHARED_CALLS: [(&str, &[usize]); 3] =
+    [("two of 8,192", &[8192, 8192]), ("12,288 beside 4,096", &[12_288, 4096]), ("four of 4,096", &[4096, 4096, 4096, 4096])];
+
+/// The tokens each shared job reads after its first span, in a second call shared as the first was.
+const SHARED_TAIL: usize = 320;
+
+/// A job's own prompt of `len` tokens: other tokens than any other job's at the same positions.
+fn job_prompt(len: usize, job: usize) -> Vec<u32> {
+    (0..len as u32).map(|i| 1000 + (i * 7919 + (5 + job as u32) * 104_729) % 60_000).collect()
+}
+
+/// `len` tokens cut in spans of `width` and the rest.
+fn spans_of(len: usize, width: usize) -> Vec<usize> {
+    let mut cut = Vec::new();
+    let mut left = len;
+    while left > 0 {
+        cut.push(width.min(left));
+        left -= width.min(left);
+    }
+    cut
+}
+
+/// `prompts` read as calls shared by their jobs: round by round, each job's next span of `cuts` in turn, a job's
+/// sequence allocated as its first span comes, every sequence alive to the end; what each ended on.
+fn read_shared(engine: &FlashNextEngine, prompts: &[Vec<u32>], cuts: &[Vec<usize>], what: &str) -> Vec<Ended> {
+    let mut jobs = Vec::new();
+    let rounds = cuts.iter().map(Vec::len).max().unwrap_or(0);
+    for round in 0..rounds {
+        for (j, (tokens, cut)) in prompts.iter().zip(cuts).enumerate() {
+            if round == 0 {
+                jobs.push((engine.sequence().unwrap_or_else(|e| panic!("{what}: job {j}: {e}")), Vec::new(), 0usize));
+            }
+            let Some(&width) = cut.get(round) else { continue };
+            let ((seq, context), spans, first) = &mut jobs[j];
+            let logits = engine
+                .span_at(seq, context, &tokens[*first..*first + width], DeferredRows::default())
+                .unwrap_or_else(|e| panic!("{what}: job {j}, the span at {first}: {e}"));
+            *first += width;
+            spans.push((*first, logits));
+        }
+    }
+    jobs.into_iter()
+        .enumerate()
+        .map(|(j, ((seq, _), spans, _))| Ended { spans, state: seq.snapshot().unwrap_or_else(|e| panic!("{what}: job {j}: snapshot: {e:?}")) })
+        .collect()
+}
+
+/// GitHub #946 (spec #954, decision F): jobs sharing a call from their
+/// prompts' first tokens, each a first span of a width proven from the first
+/// token, the call's widths in all at most the solo width, as the overtake's
+/// members' did before #946, end each on the bits of its prompt read alone in
+/// the served cut and in the same spans: the last logits at every span end
+/// and the state, on hq-e8-2b KV under the trellis file's default products
+/// and mixes and under FP8 ones (the NVFP4 file's default). Under
+/// `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` it runs on the NVFP4 file. Every
+/// comparison is printed before any is asserted.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
+fn jobs_sharing_a_wide_call_give_each_its_own_read_s_bits() {
+    let artifact = qwen4_test_artifact();
+    if !artifact.exists() {
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", artifact.display()));
+        return;
+    }
+    println!("jobs sharing a wide call, on {}", artifact.display());
+    let mut failures = Vec::new();
+    for (activations, mixes) in [(PrefillDenseActivations::Bf16, PrefillHcActivations::Auto), (PrefillDenseActivations::Fp8, PrefillHcActivations::Follow)] {
+        let what = format!("Qwen4-35B-A3B at {WIDEST}, {activations:?} activations, {mixes:?} mixes, HqE8_2b KV");
+        let options = qwen4_test_options(EngineOptions {
+            prefill_chunk_tokens: WIDEST as u32,
+            max_context_tokens: 13 * 1024,
+            kv_format: KvFormat::HqE8_2b,
+            decode_lanes: 4,
+            capture_graphs: false,
+            prefill_dense_activations: activations,
+            prefill_hc_activations: mixes,
+            ..EngineOptions::default()
+        });
+        let engine = match FlashNextEngine::load_artifact(&artifact, options) {
+            Ok(engine) => engine,
+            Err(e) => {
+                gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
+                return;
+            }
+        };
+        engine.prefill_graphs(Some(false)).expect("the switch");
+        for (name, firsts) in SHARED_CALLS {
+            let prompts: Vec<Vec<u32>> = firsts.iter().enumerate().map(|(j, &first)| job_prompt(first + SHARED_TAIL, j)).collect();
+            let cuts: Vec<Vec<usize>> = firsts.iter().map(|&first| vec![first, SHARED_TAIL]).collect();
+            // The oracles first, each job alone on a fresh sequence, the last job first.
+            let mut alone = Vec::new();
+            for j in (0..prompts.len()).rev() {
+                let served = read_in_spans(&engine, &prompts[j], &spans_of(prompts[j].len(), CHUNK), &format!("{what}, {name}, job {j} served"));
+                let wide = read_in_spans(&engine, &prompts[j], &cuts[j], &format!("{what}, {name}, job {j} alone"));
+                alone.push((j, served, wide));
+            }
+            alone.reverse();
+            let shared = read_shared(&engine, &prompts, &cuts, &format!("{what}, {name}, shared"));
+            for ((j, served, wide), shared) in alone.iter().zip(&shared) {
+                let (to_served, to_alone, alone_to_served) = (Moved::of(shared, served), Moved::of(shared, wide), Moved::of(wide, served));
+                println!("{what}, {name}, job {j} {:?}: shared against served {to_served}; shared against alone {to_alone}; alone against served {alone_to_served}", cuts[*j]);
+                if !to_served.held() || !to_alone.held() {
+                    failures.push(format!("{what}, {name}, job {j}: shared against served {to_served}; against alone {to_alone}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
