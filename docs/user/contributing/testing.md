@@ -462,6 +462,21 @@ the other. They are no configuration fields: `GET /v1/config` and
   now `IGNIS_FN_PROMPT_UNION=2`. A Qwen4-35B-A3B load reads it at each load;
   any other value refuses that load, naming the variable. Flash-Next and the
   27B never read it.
+- `IGNIS_FP8_W8A8_PERSISTENT=0`, from 0.12.0 (the 0.11 releases do not read
+  it), gives Qwen4-35B-A3B's five dense products on FP8 activations (the
+  gated delta net's qkv, z and output projections, the attention's query and
+  output projections) the tiles of a grid of one CTA a tile back, the
+  comparison a speed measurement of their persistent form needs (GitHub
+  #957). Unset, or `1`, a prompt chunk's product whose shape the card's SM
+  count gives the default tile runs in the persistent form instead: one CTA
+  an SM walks its share of the product's outputs, four warps loading the
+  next stages while eight multiply, and its outputs are the grid's tiles'
+  byte for byte (`ignis_kernel_flash_next_prompt_fp8_test`), so the tokens
+  are the same. A load whose prompt runs BF16 or INT8 activations runs no
+  such product. It is read at each call, so a graph keeps the form its
+  capture read, and at each Qwen4-35B-A3B load whose prompt takes FP8
+  activations; any other value refuses that load, naming the variable.
+  Flash-Next and the 27B never read it.
 - `IGNIS_PREFILL_GRAPHS=0`, from 0.12.0, runs every prompt chunk of a
   Flash-Next or Qwen4-35B-A3B load kernel by kernel, where unset, or `1`, a
   chunk of the load's widest width with no image runs as one captured graph

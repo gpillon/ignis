@@ -669,21 +669,21 @@ pub fn solo_loan_for_load() -> Result<bool, String> {
 /// 2026-10-07-flash-next-prefill-chunk-and-decode-share). None for the 27B
 /// with no card read.
 ///
-/// GitHub #935: 16,384 (GitHub #946), 8,192, 4,096, then 2,048 for
-/// Qwen4-35B-A3B on any card, a card read or none, which no built-in profile
-/// names the width of:
-/// where its experts stream, a chunk copies those it misses once for its
-/// tokens, so a wider solo chunk copies fewer a token, on whatever card and
-/// link. Its load keeps those within the bound on a short request's wait
-/// ([`solo_wait_holds`]), 16,384 on `rtx-16gb`'s 2,048-token chunk alone of
-/// the built-in profiles, and the first whose plan keeps the solo read's loan
+/// GitHub #935: 16,384, 12,288, 8,192, 4,096, then 2,048 for Qwen4-35B-A3B
+/// on any card, a card read or none, which no built-in profile names the
+/// width of, the widths proven to keep the served cut's bits after a first
+/// span at the chunk (`ignis_core::compute::QWEN4_PROVEN_SOLO_WIDTHS`, GitHub
+/// #952): where its experts stream, a chunk copies those it misses once for
+/// its tokens, so a wider solo chunk copies fewer a token, on whatever card
+/// and link. Its load keeps the first whose plan keeps the solo read's loan
 /// (ADR 0113): its experts offloaded and lent beside the staging ring, so the
 /// width costs writing no cache; with every expert on the card, the prefill
-/// chunk.
+/// chunk. Each read then adapts below it within the wait bound (GitHub #946,
+/// [`crate::runtime::EngineShape::solo_read`]).
 pub fn solo_ladder(family: ModelFamily, generation: Option<GpuGeneration>) -> &'static [u32] {
     match (family, generation) {
         (ModelFamily::Qwen38_27b, Some(GpuGeneration::Ampere | GpuGeneration::Ada)) => &[8192, 4096, 2048],
-        (ModelFamily::Qwen4_35bA3b, _) => &[16_384, 8192, 4096, 2048],
+        (ModelFamily::Qwen4_35bA3b, _) => &[16_384, 12_288, 8192, 4096, 2048],
         _ => &[],
     }
 }
@@ -697,7 +697,9 @@ pub fn solo_ladder(family: ModelFamily, generation: Option<GpuGeneration>) -> &'
 /// chunk copies about as many as a narrower one and waits less than its
 /// tokens say, so this is the most the wait grows on any card, read off no
 /// card's rate. Qwen4-35B-A3B's alone: the 27B's ladder is bounded by its
-/// plan's room (GitHub #489), and Flash-Next has none.
+/// plan's room (GitHub #489), and Flash-Next has none. Since GitHub #946 the
+/// widths a Qwen4-35B-A3B read takes before it has timed one wider than the
+/// chunk (`ignis_core::solo_read::SoloAdapt::fallback`).
 pub fn solo_wait_holds(family: ModelFamily, width: u32, chunk: u32, bound: u32) -> bool {
     family != ModelFamily::Qwen4_35bA3b || u64::from(width) * 100 <= u64::from(chunk) * u64::from(bound)
 }
@@ -1120,8 +1122,8 @@ mod tests {
         assert!(solo_ladder(ModelFamily::Qwen38_27b, None).is_empty());
         for generation in [Some(Ampere), Some(Ada), Some(Blackwell), None] {
             // GitHub #935: Qwen4-35B-A3B's on every card, and with no card
-            // read, from 16,384 (GitHub #946).
-            assert_eq!(solo_ladder(ModelFamily::Qwen4_35bA3b, generation), [16_384, 8192, 4096, 2048], "{generation:?}");
+            // read, its proven widths from 16,384 (GitHub #946, #952).
+            assert_eq!(solo_ladder(ModelFamily::Qwen4_35bA3b, generation), [16_384, 12_288, 8192, 4096, 2048], "{generation:?}");
             for family in [ModelFamily::FlashNext, ModelFamily::QwenImage21, ModelFamily::Nemotron3Diarization] {
                 assert!(solo_ladder(family, generation).is_empty(), "{family:?} on {generation:?}");
             }
