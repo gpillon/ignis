@@ -1091,13 +1091,38 @@ inline int32_t hc_mix_wave_rows(const DeviceRecord &d) {
   return wave;
 }
 
-// The up product's CTAs a 64-row tile: as many as fill the card's resident slots (two CTAs an SM), at
-// most hidden / 32, each a contiguous run of the tile's hidden / 16 half tiles (GitHub #958).
-inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden) {
-  const int32_t columns = hidden / kHc8UpColumns;
-  const int32_t row_tiles = (rows + kHc8UpRows - 1) / kHc8UpRows;
+// GitHub #958, round 4: the up product's tile of 128 rows, on the down's activation codes. A tile holds
+// kHc8UpRows x kHc8UpColumns outputs of each stream whatever its rows (64 x 32 or 128 x 16 hidden columns), so
+// each warp runs the same MMAs and epilogue on either, two CTAs an SM; a half tile is 64 x 16 or 128 x 8.
+inline constexpr int32_t kHc8UpWideRows = 128;
+inline constexpr int32_t hc8_up_tile_columns(int32_t tile_rows) { return kHc8UpRows * kHc8UpColumns / tile_rows; }
+
+// The up product's CTAs a row tile of `tile_rows` rows: as many as fill the card's resident slots (two CTAs
+// an SM), at most a whole tile's columns each, each a contiguous run of the row tile's half tiles (GitHub #958).
+inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t tile_rows = kHc8UpRows) {
+  const int32_t columns = hidden / hc8_up_tile_columns(tile_rows);
+  const int32_t row_tiles = (rows + tile_rows - 1) / tile_rows;
   const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
   return slots < 1 ? 1 : slots < columns ? slots : columns;
+}
+
+// GitHub #958, round 4: the half tiles the busiest CTA of an up call runs (each half tile the same work on
+// either tile: 64 rows x 16 columns or 128 x 8).
+inline int32_t hc8_up_busiest(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t tile_rows) {
+  const int32_t halves = 2 * hidden / hc8_up_tile_columns(tile_rows);
+  const int32_t groups = hc8_up_groups(d, rows, hidden, tile_rows);
+  return (halves + groups - 1) / groups;
+}
+
+// GitHub #958, round 4: the rows of an up call's tile on the down's codes: 128 where it reads the weights
+// fewer times than the 64-row tile (past one 64-row tile) and its busiest CTA runs no more half tiles; else
+// 64. Hidden 2,048: 128 at a wave of 1,024 and of 512 rows on the RTX 5090 and on a 36-SM card; the bands
+// alternate where the rows' tiles round the slots differently (RTX 5090: 64 at 257-320 and 385-448 rows).
+inline int32_t hc8_up_rows(const DeviceRecord &d, int32_t rows, int32_t hidden) {
+  return rows > kHc8UpRows &&
+                 hc8_up_busiest(d, rows, hidden, kHc8UpWideRows) <= hc8_up_busiest(d, rows, hidden, kHc8UpRows)
+             ? kHc8UpWideRows
+             : kHc8UpRows;
 }
 
 // GitHub #960: the most CTAs an up launch that writes x's codes takes, CTAs that wait for each other (the

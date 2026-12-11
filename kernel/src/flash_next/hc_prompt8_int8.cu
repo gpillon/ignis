@@ -69,6 +69,8 @@ std::atomic<int> g_wide_clusters[2][2][kMaxDevices];
 launch_plan::DeviceRecord g_record[kMaxDevices];
 // set_down_form's form.
 std::atomic<int> g_down_form{static_cast<int>(DownForm::Auto)};
+// GitHub #958, round 4: set_up_form's route.
+std::atomic<int> g_up_form{static_cast<int>(UpForm::Auto)};
 // GitHub #960, per device: how many CTAs of the FP8 up kernels that write x's codes an SM holds at once,
 // the runtime's figure read at prepare (0: none).
 std::atomic<int> g_codes_ctas_per_sm[kMaxDevices];
@@ -168,6 +170,20 @@ int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
   return launch_plan::hc8_up_groups(card_of(sms), rows, hidden);
 }
 
+int32_t up_tile_rows(int32_t rows, int32_t hidden) {
+  const int device = current_device();
+  return launch_plan::hc8_up_rows(card_of(device >= 0 && g_sms[device].load() > 0 ? g_sms[device].load() : 1), rows, hidden);
+}
+
+void set_up_form(UpForm form) { g_up_form.store(static_cast<int>(form)); }
+
+UpForm up_form() { return static_cast<UpForm>(g_up_form.load()); }
+
+bool up_codes() {
+  const UpForm form = up_form();
+  return form != UpForm::Bf16 && form != UpForm::Round3 && !g_reference.load();
+}
+
 std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups) {
   const int device = current_device();
   const int32_t count = groups > 0 ? groups : up_groups(rows, hidden, device >= 0 ? g_sms[device].load() : 1);
@@ -191,6 +207,11 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   if (!here(format) || p.streams != 4 || p.rank <= 0 || p.rank % DownTile::BN != 0 || p.width % (kSegments * kBK) != 0 ||
       p.rows <= 0 || p.rows > kMaxRows || p.codes == nullptr || p.scales == nullptr || p.w_codes == nullptr ||
       p.w_scales == nullptr || p.act == nullptr) {
+    return false;
+  }
+  // GitHub #958, round 4: the up's codes, rank kUpRank's rows (a warp a row), 16-byte aligned, never raw or on
+  // the frozen kernels.
+  if (p.act_codes && (p.raw || p.rank != kUpRank || g_reference.load() || reinterpret_cast<std::uintptr_t>(p.act) % 16 != 0)) {
     return false;
   }
   const int device = current_device();
@@ -269,17 +290,26 @@ bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
   const int device = current_device();
   const int sms = g_sms[device].load();
   const bool reference = g_reference.load();
-  // The frozen up kernel reads the normed rows.
-  if (reference && rebuild) return false;
-  const int32_t halves = p.hidden / (UpTile::BN / 8);
+  // The frozen up kernel reads the normed rows, and the BF16 activations.
+  if (reference && (rebuild || p.act_codes)) return false;
+  // GitHub #958, round 4: the tile, 128 rows on the down's codes alone, by the device's plan where the call
+  // leaves it (never with x's codes, whose CTAs' slots are a 64-row tile's); whole runs on 64.
+  if (p.tile_rows != 0 && p.tile_rows != UpTile::BM && p.tile_rows != UpWideTile::BM) return false;
+  if (p.tile_rows == UpWideTile::BM && (!p.act_codes || p.x_codes != nullptr || p.whole_runs)) return false;
+  if (p.act_codes && reinterpret_cast<std::uintptr_t>(p.act) % 16 != 0) return false;
+  const int32_t tile_rows = p.tile_rows != 0 ? p.tile_rows
+                            : p.act_codes && p.x_codes == nullptr && !p.whole_runs && !reference
+                                ? launch_plan::hc8_up_rows(card_of(sms), p.rows, p.hidden)
+                                : UpTile::BM;
+  const int32_t halves = 2 * p.hidden / launch_plan::hc8_up_tile_columns(tile_rows);
   const int32_t count = reference ? reference::up_tiles(p.rows, p.hidden, sms)
                         : p.groups > 0 ? p.groups
-                                       : up_groups(p.rows, p.hidden, sms);
+                                       : launch_plan::hc8_up_groups(card_of(sms), p.rows, p.hidden, tile_rows);
   if (count < 1 || count > (p.whole_runs ? halves / 2 : halves)) return false;
   if (format == PromptEightBit::Int8) {
-    launch_up_kernel<true>(p, count, reference, stream);
+    launch_up_kernel<true>(p, count, tile_rows, reference, stream);
   } else {
-    fp8_unit::launch_up(p, count, reference, stream);
+    fp8_unit::launch_up(p, count, tile_rows, reference, stream);
   }
   return true;
 }
