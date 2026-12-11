@@ -27,11 +27,14 @@ counts as unset.
 
 Choose a profile with `--profile <name>`, `IGNIS_PROFILE`, or `profile:` in the
 config file. With none of them the profile is `auto`: the start reads the
-card's total memory from NVML and takes the built-in profile of its class,
+card's total memory from NVML — on the DGX Spark's unified memory, where
+NVML has no figure, from `cudaMemGetInfo` instead — and takes the built-in
+profile of its class,
 `rtx-12gb` under 14 GiB,
 `rtx-16gb` from 14 GiB up to 20 GiB, `rtx-24gb` from
 20 GiB up to 28 GiB, `rtx5090` from
-28 to 40 GiB, `rtxpro6000` from 88 to 104 GiB. The log line
+28 to 40 GiB, `rtxpro6000` from 88 to 104 GiB, `dgx-spark` from
+112 to 144 GiB. The log line
 `ignis.config.source` names the profile chosen and
 the total it was chosen by. To skip the layer entirely and run on the hardcoded
 defaults, name `none`. A name that is not defined is refused with the list of
@@ -84,7 +87,9 @@ derived from them, since no 16 or 12 GB card exists in the project, and from
 class's memory;
 `rtx-24gb` takes the 5090's values for the 27B but its draft window, at a
 context measured on the 5090 held to a 24 GiB budget, and from 0.12.0 the
-5090's values for Qwen4-35B-A3B, provisional, from the plan alone.
+5090's values for Qwen4-35B-A3B, provisional, from the plan alone;
+`dgx-spark` is the DGX Spark's, `rtxpro6000`'s values derived onto it and
+measured on no Spark yet ([below](#dgx-spark)).
 
 ### `rtx5090`
 
@@ -298,6 +303,42 @@ Why each:
   turns them on for the 27B; its eight lanes hold all twelve mixes, the
   plan's line for their graphs 66 MiB, as on `rtx5090`. Neither the window
   past 7 nor the mixed rounds are measured on this card.
+
+### `dgx-spark`
+
+The DGX Spark (GB10 Grace Blackwell): 128 GB of LPDDR5x, one pool shared by
+the CPU and the GPU, 48 SMs at compute capability 12.1. The 128 GB card class,
+112 to 144 GiB of total memory — the Spark's pool reading 120.8 GiB, where
+NVML has no memory figure and the leaf reads the pool with `cudaMemGetInfo`
+instead. Every value below is `rtxpro6000`'s, derived onto the Spark and
+measured on no Spark yet: no round, prefill or plan has run on one. The port
+guide is what a first run reads first, and asks for its measurements on real
+hardware before any of these values is defended
+([the DGX Spark guide](../guides/dgx-spark.md), ADR 0115).
+
+| Field | 27B | Flash-Next | Qwen4-35B-A3B |
+|---|---|---|---|
+| Context | 1,048,576 | 1,048,576 | 1,048,576 |
+| Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled` or after a switch from the 27B serving images, tower and pool in VRAM | on, tower and pool in VRAM |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, 2 draft tokens |
+| Decode lanes | 8 (the default) | 8 | 8 |
+| Prefill chunk | 2,048 | 8,192 | 2,048 |
+| VRAM headroom | default | default | default |
+| N-gram hot rows | not applicable | `auto` | `auto` |
+| Context priority (`vram.context_priority`) | not applicable | 100 | 0 |
+
+Why these, until a Spark is measured:
+
+- **`rtxpro6000`'s values, unchanged.** The plan is the same one that holds a
+  million tokens of context on 96 GB of GDDR; on 128 GB of LPDDR5x it holds
+  them with room past them. Nothing here is tuned for the Spark's 48 SMs or
+  its ~273 GB/s, a decode round at which the guide estimates at ~6.5× the
+  5090's time.
+- **The plan sees two pools where the card has one.** Device memory and host
+  RAM are the same LPDDR5x here, so moving KV pages to RAM frees nothing and
+  costs copies. The unified-memory mode that would plan one pool and switch
+  the host spill tier off is owed with the first measurement, not before it
+  ([the guide's fourth blocker](../guides/dgx-spark.md#the-port-on-real-hardware)).
 
 ### `rtx-16gb`
 

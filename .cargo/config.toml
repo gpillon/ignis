@@ -7,7 +7,9 @@
 # Linux too (GitHub #167). Everything that builds there passes its own target
 # and so overrides it: the Makefile through CARGO_TARGET, the Containerfile
 # and the CI workflow through an explicit --target. A bare `cargo` command on
-# Linux needs `CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu` in the
-# environment, otherwise it asks for a Windows target that is not installed.
+# Linux needs `CARGO_BUILD_TARGET` set to the host's triple (what
+# mk/os/linux.mk detects: x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu)
+# in the environment, otherwise it asks for a Windows target that is not
+# installed.
 [build]
 target = "x86_64-pc-windows-msvc"

@@ -5318,6 +5318,7 @@ fn auto_picks_the_profile_of_the_cards_class() {
         (24.0, "rtx-24gb", profile::CardClass::Gb24),
         (31.8, "rtx5090", profile::CardClass::Gb32),
         (95.5, "rtxpro6000", profile::CardClass::Gb96),
+        (120.8, "dgx-spark", profile::CardClass::Gb128),
     ] {
         let config = on_total(&[], gib).unwrap();
         assert_eq!(config.basis.sources().profile_name, name, "{gib} GiB");
@@ -5371,6 +5372,21 @@ fn auto_picks_rtx_12gb_below_14_gib_and_rtx_16gb_from_it() {
     }
 }
 
+/// The DGX Spark as a start reads it — the GB10's unified pool at 120.8 GiB,
+/// compute capability 12.1, on a build whose kernels were compiled for
+/// `120a;121a`: `auto` resolves `dgx-spark`, the 128 GB class's profile, and
+/// the 27B fits the card's class like every other built-in model's.
+#[test]
+fn auto_picks_dgx_spark_on_a_spark_shaped_card() {
+    let spark = card_of(120.8, "NVIDIA GB10", (12, 1), "120a;121a");
+    let config = on_card(&[], spark.clone()).unwrap();
+    assert_eq!(config.basis.sources().profile_name, "dgx-spark");
+    assert!(config.basis.sources().profile_auto);
+    assert_eq!(config.card_class(), Some(profile::CardClass::Gb128));
+    assert_eq!(config.card_total_bytes(), Some((120.8 * GIB_F) as u64));
+    assert!(config.for_family(ModelFamily::Qwen38_27b).is_ok(), "the 27B fits the 128 GB class");
+}
+
 /// Spec #630 (GitHub #637): `rtx-12gb` gives the 27B the class's values at
 /// configuration resolution, each one the profile's and so each one adapting:
 /// one decode lane and its two host retained slots, the MTP head at the
@@ -5402,7 +5418,7 @@ fn the_rtx_12gb_profile_serves_the_27b_on_one_lane_drafting_with_mtp() {
     let shape = crate::runtime::EngineShape::from(&s27);
     assert_eq!((shape.adapt_ladder.context_step, shape.solo_width()), (16_384, 512), "the load's shape carries them");
     // Every other class keeps the 65,536-token step.
-    for profile in ["rtx-16gb", "rtx-24gb", "rtx5090", "rtxpro6000"] {
+    for profile in ["rtx-16gb", "rtx-24gb", "rtx5090", "rtxpro6000", "dgx-spark"] {
         assert_eq!(config(&["--profile", profile]).adapt_ladder(), Ladder::default(), "{profile}");
     }
     // Flash-Next starts under it with nothing of the 27B's, the step passed
@@ -6164,7 +6180,7 @@ fn rtx_24gb_keeps_the_27b_s_device_retained_slots_and_its_context() {
     }
     let named = on_card(&["--reuse-retained-device", "0"], card_of(24.0, "NVIDIA GeForce RTX 3090", (8, 6), "86;120a")).unwrap();
     assert_eq!(named.for_family(ModelFamily::Qwen38_27b).unwrap().retained_device_slots, 0, "the operator's count wins");
-    for profile in ["rtx-16gb", "rtx50-16gb", "rtx5090", "rtxpro6000", "none"] {
+    for profile in ["rtx-16gb", "rtx50-16gb", "rtx5090", "rtxpro6000", "dgx-spark", "none"] {
         let config = config(&["--profile", profile]);
         for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
             assert_eq!(config.for_family(family).unwrap().retained_device_slots, 0, "{profile}: {family:?}");

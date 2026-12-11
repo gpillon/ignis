@@ -36,8 +36,8 @@ pub const DEFAULT_PROFILE: &str = AUTO_PROFILE;
 /// config` and the Playground show `rtx5090`, never `auto`. It picks the
 /// class's profile by NAME, through the same [`lookup`] a named profile goes
 /// through: a config file's `profiles:` that redefines `rtx-12gb`,
-/// `rtx-16gb`, `rtx-24gb`, `rtx5090` or `rtxpro6000` replaces what `auto`
-/// picks for that class.
+/// `rtx-16gb`, `rtx-24gb`, `rtx5090`, `rtxpro6000` or `dgx-spark` replaces
+/// what `auto` picks for that class.
 pub const AUTO_PROFILE: &str = "auto";
 
 /// What the start could read of the card `--profile auto` chooses by. Injected
@@ -299,6 +299,21 @@ pub const NONE_PROFILE: &str = "none";
 /// on the 5090. Derived from the 5090's values; no card of the class has
 /// measured them.
 ///
+/// `dgx-spark` is the DGX Spark (GB10 Grace Blackwell: 128 GB of unified
+/// LPDDR5x shared by CPU and GPU, sm_121 — the 5090's architecture at 48 of
+/// its 170 SMs and about a sixth of its bandwidth): the card class `--profile
+/// auto` finds from 112 to 144 GiB, the Spark's pool reading 120.8 GiB, where
+/// NVML has no memory figure for the unified pool and `cudaMemGetInfo` stands
+/// in for it (the leaf's fallback, `kernel/src/device.cu`). Derived from
+/// `rtxpro6000`'s values — nothing of them measured on a Spark: the port
+/// guide's estimate puts a decode round at ~6.5x the 5090's and a prefill at
+/// ~3.5x, and it asks for the first measurement on real hardware before any
+/// value here is defended (docs/user/guides/dgx-spark.md). The plan still
+/// treats the device and the host as two pools, though on this card they are
+/// one LPDDR5x: the unified-memory mode that would plan a single pool and
+/// switch the host spill tier off is owed with that measurement (the guide's
+/// fourth blocker).
+///
 /// `rtx-16gb` is the 16 GB class (ADR 0063, ADR 0064; named `rtx50-16gb` until
 /// GitHub #476, a name [`canonical`] still accepts): the RTX 5060 Ti 16 GB,
 /// 5070 Ti and 5080, the RTX 50 cards `--profile auto` finds from 14 GiB up to
@@ -412,9 +427,9 @@ pub const NONE_PROFILE: &str = "none";
 /// (2026-11-06); on that simulation, with an RTX 3090 as the card read, `auto`
 /// would keep 4,096 for 13,312 of those tokens (8,192 does not fit), which
 /// #516's session can weigh on a real card. Flash-Next's `prefill_chunk` 4,096
-/// is a placeholder no card of the class has measured (GitHub #526). No other
-/// card ships a profile; a config file's `profiles:` defines one for any other
-/// card.
+/// is a placeholder no card of the class has measured (GitHub #526). No card
+/// but these ships a profile; a config file's `profiles:` defines one for any
+/// other card.
 ///
 /// Qwen4-35B-A3B runs on `rtx-24gb` (GitHub #862: its trellis file loads
 /// here, its catalog entry stating the 12 GB class and no generation) at the
@@ -520,6 +535,24 @@ const BUILT_IN: &str = r#"{
         },
         "ngram": { "hot_bytes": "auto" }
     },
+    "dgx-spark": {
+        "vram": {
+            "qwen38flashnext": { "context_priority": 100 },
+            "qwen435ba3b": { "context_priority": 0 }
+        },
+        "model": {
+            "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
+            "qwen38flashnext": { "max_context": 1048576, "prefill_chunk": 8192 },
+            "qwen435ba3b": { "max_context": 1048576, "prefill_chunk": 2048 }
+        },
+        "vision": { "residency": "device", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
+        "spec": {
+            "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
+            "qwen38flashnext": { "backend": "mtp", "draft_tokens": 3, "decode_lanes": 8 },
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
+        },
+        "ngram": { "hot_bytes": "auto" }
+    },
     "rtx-16gb": {
         "vram": {
             "qwen38": { "headroom_bytes": "1200M" },
@@ -587,6 +620,7 @@ pub enum CardClass {
     Gb24,
     Gb32,
     Gb96,
+    Gb128,
 }
 
 /// The total memories each [`CardClass`] covers (spec 27b-16gb/04, spec #474,
@@ -596,17 +630,20 @@ pub enum CardClass {
 /// including, 20 GiB the 16 GB class (a 16 GB card reports ~15.9 GiB), from 20
 /// GiB up to, but not including, 28 GiB the 24 GB one (the RTX 3090 and RTX
 /// 4090, 24 GiB), 28-40 GiB the 32 GB one (the 5090 ~31.8 GiB), 88-104 GiB the
-/// 96 GB one (the RTX PRO 6000 ~95.6 GiB). Any other total is no class:
+/// 96 GB one (the RTX PRO 6000 ~95.6 GiB), 112-144 GiB the 128 GB one (the DGX
+/// Spark ~120.8 GiB, on unified memory where NVML has no memory figure and
+/// `cudaMemGetInfo` reports the pool). Any other total is no class:
 /// `--profile auto` refuses it, naming `--profile`.
 pub const CARD_CLASS_12GB_BELOW_BYTES: u64 = 14 << 30;
 pub const CARD_CLASS_16GB_BELOW_BYTES: u64 = 20 << 30;
 pub const CARD_CLASS_24GB_BYTES: std::ops::Range<u64> = CARD_CLASS_16GB_BELOW_BYTES..*CARD_CLASS_32GB_BYTES.start();
 pub const CARD_CLASS_32GB_BYTES: std::ops::RangeInclusive<u64> = (28 << 30)..=(40 << 30);
 pub const CARD_CLASS_96GB_BYTES: std::ops::RangeInclusive<u64> = (88 << 30)..=(104 << 30);
+pub const CARD_CLASS_128GB_BYTES: std::ops::RangeInclusive<u64> = (112 << 30)..=(144 << 30);
 
 impl CardClass {
     /// Every class, smallest first.
-    pub const ALL: [CardClass; 5] = [Self::Gb12, Self::Gb16, Self::Gb24, Self::Gb32, Self::Gb96];
+    pub const ALL: [CardClass; 6] = [Self::Gb12, Self::Gb16, Self::Gb24, Self::Gb32, Self::Gb96, Self::Gb128];
 
     /// The class a card whose total memory is `total_bytes` belongs to, by
     /// the boundaries above; `None` for a total between or past them.
@@ -621,6 +658,8 @@ impl CardClass {
             Some(Self::Gb32)
         } else if CARD_CLASS_96GB_BYTES.contains(&total_bytes) {
             Some(Self::Gb96)
+        } else if CARD_CLASS_128GB_BYTES.contains(&total_bytes) {
+            Some(Self::Gb128)
         } else {
             None
         }
@@ -628,7 +667,8 @@ impl CardClass {
 
     /// The total memories the class covers, spelled from the `CARD_CLASS_*`
     /// constants: "below 14 GiB", "from 14 to under 20 GiB", "from 20 to
-    /// under 28 GiB", "from 28 to 40 GiB", "from 88 to 104 GiB".
+    /// under 28 GiB", "from 28 to 40 GiB", "from 88 to 104 GiB", "from 112
+    /// to 144 GiB".
     pub fn totals(self) -> String {
         let gib = |bytes: u64| bytes >> 30;
         match self {
@@ -637,6 +677,7 @@ impl CardClass {
             Self::Gb24 => format!("from {} to under {} GiB", gib(CARD_CLASS_24GB_BYTES.start), gib(CARD_CLASS_24GB_BYTES.end)),
             Self::Gb32 => format!("from {} to {} GiB", gib(*CARD_CLASS_32GB_BYTES.start()), gib(*CARD_CLASS_32GB_BYTES.end())),
             Self::Gb96 => format!("from {} to {} GiB", gib(*CARD_CLASS_96GB_BYTES.start()), gib(*CARD_CLASS_96GB_BYTES.end())),
+            Self::Gb128 => format!("from {} to {} GiB", gib(*CARD_CLASS_128GB_BYTES.start()), gib(*CARD_CLASS_128GB_BYTES.end())),
         }
     }
 
@@ -648,6 +689,7 @@ impl CardClass {
             Self::Gb24 => 24,
             Self::Gb32 => 32,
             Self::Gb96 => 96,
+            Self::Gb128 => 128,
         }
     }
 
@@ -665,6 +707,7 @@ impl CardClass {
             Self::Gb24 => "rtx-24gb",
             Self::Gb32 => "rtx5090",
             Self::Gb96 => "rtxpro6000",
+            Self::Gb128 => "dgx-spark",
         }
     }
 }
@@ -1215,7 +1258,7 @@ mod tests {
             assert_eq!((spec.backend, spec.draft_tokens), (Some(SpecChoice::Backend(backend)), Some(window)), "{name}");
             held.push(name);
         }
-        assert_eq!(held, ["rtx-12gb", "rtx-16gb", "rtx-24gb", "rtxpro6000"], "the profiles held");
+        assert_eq!(held, ["dgx-spark", "rtx-12gb", "rtx-16gb", "rtx-24gb", "rtxpro6000"], "the profiles held");
     }
 
     /// The owner's call for Qwen4-35B-A3B: its whole n-gram table in RAM where
@@ -1251,6 +1294,33 @@ mod tests {
         assert_eq!(flash.settings.ngram.hot_bytes.map(|b| b.to_string()).as_deref(), Some("auto"));
     }
 
+    /// The DGX Spark's pool — 120.8 GiB of unified memory, the total
+    /// `cudaMemGetInfo` reads where NVML has no memory figure for it — is the
+    /// 128 GB class, and `auto`'s profile for it `dgx-spark`, derived from
+    /// `rtxpro6000`'s values with nothing of them measured on a Spark yet
+    /// (docs/user/guides/dgx-spark.md).
+    #[test]
+    fn the_dgx_sparks_pool_is_the_128gb_class_and_its_profile() {
+        const SPARK_TOTAL_BYTES: u64 = 129_710_649_344;
+        assert_eq!(CardClass::of_total(SPARK_TOTAL_BYTES), Some(CardClass::Gb128));
+        assert_eq!(CardClass::Gb128.profile(), "dgx-spark");
+        assert!(built_in().contains_key("dgx-spark"));
+        assert_eq!(lookup("dgx-spark", &BTreeMap::new()).unwrap(), built_in()["dgx-spark"]);
+        // Derived from rtxpro6000's values: every field the two give, by raw
+        // text (a layer's equality also compares the spellings, which name
+        // the profile they came from). A Spark measurement rewrites both.
+        let values = |profile: &str| {
+            built_in()[profile]
+                .entries()
+                .map(|(meta, family, candidate)| ((meta.group, meta.name, family.map(|f| format!("{f:?}"))), candidate.raw.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            values("dgx-spark"), values("rtxpro6000"),
+            "dgx-spark is derived from rtxpro6000's values; a Spark measurement rewrites both this and the profile"
+        );
+    }
+
     /// Spec 27b-16gb/04, spec #474 and spec #630: the class boundaries by
     /// NVML's total, at the totals the cards report and either side of every
     /// boundary.
@@ -1276,7 +1346,12 @@ mod tests {
         assert_eq!(class(48.0), None, "a 48 GB card");
         assert_eq!(CardClass::of_total(*CARD_CLASS_96GB_BYTES.start()), Some(CardClass::Gb96));
         assert_eq!(CardClass::of_total(*CARD_CLASS_96GB_BYTES.end() + 1), None, "past 104 GiB");
-        assert_eq!(class(141.0), None, "a 141 GB card");
+        assert_eq!(class(111.9), None, "between the 96 GB and 128 GB classes");
+        assert_eq!(CardClass::of_total(*CARD_CLASS_128GB_BYTES.start()), Some(CardClass::Gb128));
+        assert_eq!(class(120.8), Some(CardClass::Gb128), "the DGX Spark's unified pool");
+        assert_eq!(CardClass::of_total(*CARD_CLASS_128GB_BYTES.end()), Some(CardClass::Gb128));
+        assert_eq!(CardClass::of_total(*CARD_CLASS_128GB_BYTES.end() + 1), None, "past 144 GiB");
+        assert_eq!(class(145.0), None, "a 145 GB card");
     }
 
     #[test]
@@ -1286,9 +1361,11 @@ mod tests {
         }
         assert_eq!(CardClass::from_gb(24), Some(CardClass::Gb24));
         assert_eq!(CardClass::from_gb(12), Some(CardClass::Gb12));
+        assert_eq!(CardClass::from_gb(128), Some(CardClass::Gb128));
         assert_eq!(CardClass::from_gb(48), None);
         assert!(CardClass::Gb12 < CardClass::Gb16);
         assert!(CardClass::Gb16 < CardClass::Gb24 && CardClass::Gb24 < CardClass::Gb32 && CardClass::Gb32 < CardClass::Gb96);
+        assert!(CardClass::Gb96 < CardClass::Gb128);
         assert_eq!(CardClass::Gb12.to_string(), "12 GB");
         assert_eq!(CardClass::Gb12.profile(), "rtx-12gb");
         assert_eq!(CardClass::Gb12.totals(), "below 14 GiB");
@@ -1298,6 +1375,9 @@ mod tests {
         assert_eq!(CardClass::Gb24.profile(), "rtx-24gb");
         assert_eq!(CardClass::Gb32.profile(), "rtx5090", "the 5090's class keeps its profile");
         assert_eq!(CardClass::Gb96.profile(), "rtxpro6000");
+        assert_eq!(CardClass::Gb128.to_string(), "128 GB");
+        assert_eq!(CardClass::Gb128.profile(), "dgx-spark");
+        assert_eq!(CardClass::Gb128.totals(), "from 112 to 144 GiB");
     }
 
     #[test]
@@ -1318,6 +1398,6 @@ mod tests {
         assert_eq!(lookup("rtx5090", &from_file).unwrap(), mine);
         assert_eq!(lookup("rtx5090", &BTreeMap::new()).unwrap(), built_in()["rtx5090"]);
         let err = lookup("no-such-card", &from_file).unwrap_err().0;
-        assert!(err.contains("`no-such-card`") && err.contains("a4000, rtx-12gb, rtx-16gb, rtx-24gb, rtx5090"), "{err}");
+        assert!(err.contains("`no-such-card`") && err.contains("a4000, dgx-spark, rtx-12gb, rtx-16gb, rtx-24gb, rtx5090"), "{err}");
     }
 }

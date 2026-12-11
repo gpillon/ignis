@@ -57,17 +57,20 @@ ignis-server config patch --model-max-context 131072   # change the file in plac
 
 **Profiles.** `--profile <name>` / `IGNIS_PROFILE` / the file's `profile:`
 names a bundle of hardware-shaped defaults, below the file and above the
-built-in defaults. Five are built in, and the default, `--profile auto`,
-picks one by the card's total memory as NVML reports it: under 14 GiB
+built-in defaults. Six are built in, and the default, `--profile auto`,
+picks one by the card's total memory as NVML reports it — on the DGX Spark's
+unified memory, where NVML has no figure, through `cudaMemGetInfo`
+([the DGX Spark guide](../guides/dgx-spark.md)): under 14 GiB
 (a 12 GB card) `rtx-12gb`, from 14 GiB up to 20 GiB
 (a 16 GB card) `rtx-16gb`, from 20 GiB up
 to 28 GiB (an RTX 3090 or RTX 4090)
 `rtx-24gb`, 28 to 40 GiB (a 5090) `rtx5090`, 88 to 104 GiB
-(an RTX PRO 6000) `rtxpro6000`. A card of any other size, or a total NVML
-cannot read, is refused, naming `--profile` — at a start, and at `config
+(an RTX PRO 6000) `rtxpro6000`, 112 to 144 GiB (a 128 GB machine, the
+DGX Spark) `dgx-spark`. A card of any other size, or a total no read
+reaches, is refused, naming `--profile` — at a start, and at `config
 generate|print|patch` and `model list|download` too, which resolve exactly as a
 start would, except that the `model` commands need no card: to them a total
-NVML cannot read (no NVIDIA driver) is no card, as on a build without CUDA; a
+no read reaches (no NVIDIA driver) is no card, as on a build without CUDA; a
 profile you name (`--profile`, `IGNIS_PROFILE`, the
 file's `profile:`, `none` included) always wins and the card is not consulted
 for the choice. The start's log line `ignis.config.source` names the profile
@@ -101,6 +104,13 @@ the profile it resolved to. A build without CUDA has no card, so `auto` there is
   it drafts 7 tokens a round where the 5090 drafts 15: no window past
   7 is measured on this card yet. `--profile
   auto` picks it on this card; `--profile rtxpro6000` names it.
+- `dgx-spark` is the DGX Spark (GB10 Grace Blackwell, 128 GB of unified
+  LPDDR5x, compute capability 12.1): `rtxpro6000`'s values derived onto it,
+  nothing of them measured on a Spark yet, and the memory plan still treats
+  the device and the host as two pools where the card has one
+  ([Profiles and defaults](../concepts/profiles.md#dgx-spark),
+  [the DGX Spark guide](../guides/dgx-spark.md)). `--profile
+  auto` picks it on a card of 112 to 144 GiB; `--profile dgx-spark` names it.
 - `rtx-16gb` is the 16 GB class (RTX 5060 Ti 16 GB, 5070 Ti, 5080, and the
   RTX 4060 Ti 16 GB and RTX 4080): derived,
   not measured, since no 16 GB card exists in the project. The 27B at

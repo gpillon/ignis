@@ -17,6 +17,33 @@ A profile is a layer of defaults for one kind of card, between the config file a
 
 A profile follows the card's memory, not its generation, and what a card loads follows from both: [Where each model loads](models.md#where-each-model-loads) gives each built-in model on each card ignis runs on ([What it runs on](../start/index.md#what-it-runs-on)).
 
+## dgx-spark
+
+`--profile auto` picks it on a card of the 128 GB class: a total memory from 112 to 144 GiB.
+
+| Field | Model | Value |
+|---|---|---|
+| [`model.max_context`](configuration.md#modelmax_context) | Qwen3.8-27B | `1048576` |
+| [`model.max_context`](configuration.md#modelmax_context) | Qwen3.8-Flash-Next | `1048576` |
+| [`model.max_context`](configuration.md#modelmax_context) | Qwen4-35B-A3B | `1048576` |
+| [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen3.8-27B | `2048` |
+| [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen3.8-Flash-Next | `8192` |
+| [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen4-35B-A3B | `2048` |
+| [`ngram.hot_bytes`](configuration.md#ngramhot_bytes) | every model | `auto` |
+| [`spec.backend`](configuration.md#specbackend) | Qwen3.8-27B | `dflash2` |
+| [`spec.backend`](configuration.md#specbackend) | Qwen3.8-Flash-Next | `mtp` |
+| [`spec.backend`](configuration.md#specbackend) | Qwen4-35B-A3B | `mtp` |
+| [`spec.decode_lanes`](configuration.md#specdecode_lanes) | Qwen3.8-Flash-Next | `8` |
+| [`spec.decode_lanes`](configuration.md#specdecode_lanes) | Qwen4-35B-A3B | `8` |
+| [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen3.8-27B | `7` |
+| [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen3.8-Flash-Next | `3` |
+| [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen4-35B-A3B | `2` |
+| [`vision.enabled`](configuration.md#visionenabled) | Qwen3.8-27B | `true` |
+| [`vision.enabled`](configuration.md#visionenabled) | Qwen4-35B-A3B | `true` |
+| [`vision.residency`](configuration.md#visionresidency) | every model | `device` |
+| [`vram.context_priority`](configuration.md#vramcontext_priority) | Qwen3.8-Flash-Next | `100` |
+| [`vram.context_priority`](configuration.md#vramcontext_priority) | Qwen4-35B-A3B | `0` |
+
 ## rtx-12gb
 
 `--profile auto` picks it on a card of the 12 GB class: a total memory below 14 GiB.

@@ -21,10 +21,21 @@
 # (cargo has no host-conditional for it), so every cargo call here passes
 # --target explicitly -- the neutral Makefile already does, through
 # CARGO_TARGET. A bare `cargo test` outside make needs
-# CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu in the environment.
+# CARGO_BUILD_TARGET=$(TARGET_TRIPLE) in the environment.
 
 EXE :=
+# The host's own triple unless the environment, local.mk or the command line
+# names another (a cross build): x86_64 and aarch64 -- the DGX Spark's GB10
+# arch -- spelled as cargo wants them; anything else Linux runs takes the
+# usual suffix on its own arch.
+HOST_ARCH := $(shell uname -m)
+ifeq ($(HOST_ARCH),x86_64)
 TARGET_TRIPLE ?= x86_64-unknown-linux-gnu
+else ifneq ($(filter aarch64 arm64,$(HOST_ARCH)),)
+TARGET_TRIPLE ?= aarch64-unknown-linux-gnu
+else
+TARGET_TRIPLE ?= $(HOST_ARCH)-unknown-linux-gnu
+endif
 
 KERNEL_BUILD = bash kernel/build.sh
 KERNEL_TEST = bash kernel/build.sh build --test

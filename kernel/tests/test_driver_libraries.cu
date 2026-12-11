@@ -11,8 +11,12 @@
 // and both forwarders reach the driver. With --expect-no-driver, on a machine
 // without one (the Linux container proof of #329): the version is 0, NVML does
 // not load, and the forwarders fail cleanly. Both ways, an absent library opens
-// as nullptr. It launches and allocates nothing, so it runs while another
-// process holds the card.
+// as nullptr. It runs no kernel and allocates no buffer, so it runs while
+// another process holds the card. One thing it now does allocate on one kind
+// of machine (ADR 0115): on a unified-memory card -- the DGX Spark -- NVML has
+// no memory figure and the leaf reads the pool through cudaMemGetInfo instead,
+// whose first call makes the process's primary context (~170 MiB on the
+// Spark). The read succeeds either way; the context is all it costs.
 
 #include "ignis_device.h"
 #include "shared_library.h"
@@ -86,7 +90,13 @@ int main(int argc, char **argv) {
            "no driver: cuGetErrorName still names why");
   } else {
     expect(version_rc == 0 && version > 0, "the driver's version");
-    expect(nvml_rc == 0 && total_bytes > 0 && free_bytes <= total_bytes, "NVML reads device 0");
+    // A discrete card answers through NVML. On a unified-memory card (the DGX
+    // Spark) NVML answers not supported and this figure came through the
+    // leaf's cudaMemGetInfo fallback instead (ADR 0115): the same pool, its
+    // first call having made the process's primary context, so the free
+    // figure counts the context as used. The assertion holds either way.
+    expect(nvml_rc == 0 && total_bytes > 0 && free_bytes <= total_bytes,
+           "the GPU path reads memory (NVML, or cudaMemGetInfo where NVML has no figure)");
     expect(encoded != CUDA_SUCCESS && encoded != CUDA_ERROR_NOT_FOUND,
            "cuTensorMapEncodeTiled reaches the driver");
     expect(named == CUDA_SUCCESS && name != nullptr &&

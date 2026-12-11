@@ -17,6 +17,19 @@
 //! own memory (native Linux) that figure is printed beside it, a different
 //! reading no run here has held it to. The measurement's CPU tests are
 //! `ignis-runtime`'s, which falls back where it reads nothing.
+//!
+//! One card breaks that order by design (ADR 0115): the DGX Spark (GB10,
+//! compute capability 12.1) has no NVML memory figure for its unified pool,
+//! and the leaf reads it through `cudaMemGetInfo` instead -- whose first call
+//! makes the process's primary context. So there the first free reading makes
+//! the context, and the free figure counts it from that first reading: by the
+//! time `create` measures, no "before the context" figure is left, and the
+//! measurement sees only the residue `create` takes beyond the context -- the
+//! load stream, the sync event, the driver's bookkeeping -- a small figure or
+//! none, never a discrete card's hundreds of MiB (GitHub #604's add-back has
+//! nothing to add). The test holds both: the discrete card's order above, and
+//! on the Spark that the context is counted from the first reading and never
+//! given back.
 
 use std::time::Duration;
 
@@ -130,25 +143,67 @@ fn nvml_free_memory_counts_the_context_and_every_allocation() {
     };
     assert!(free_before > 0 && free_before <= total, "{free_before} of {total}");
 
-    // This binary's one GPU test: nothing has made the context yet.
+    // The DGX Spark (GB10), compute capability 12.1, today's only card of
+    // it: NVML has no memory figure for its unified pool and the leaf reads
+    // it through `cudaMemGetInfo` instead (kernel/src/device.cu, ADR 0115),
+    // whose first call makes the process's primary context. The reading
+    // above, then, made the context already, and the discrete card's order
+    // -- read free, make the context, read free again (GitHub #210, #604)
+    // -- cannot hold: the free figure counts the context from the first
+    // reading, and there is no "before" figure that excludes it.
+    let (_, (major, minor)) = CudaDevice::identity(0).expect("device identity");
+    let unified = (major, minor) == (12, 1);
+    println!(
+        "card: sm_{major}{minor}, {}",
+        if unified {
+            "unified memory (the DGX Spark): the leaf's cudaMemGetInfo fallback reads the pool"
+        } else {
+            "discrete memory: NVML reads it"
+        }
+    );
+
+    // This binary's one GPU test: nothing has made the context yet -- on a
+    // discrete card, literally; on the Spark the driver-level context exists
+    // (the first reading made it) but no device has been made on it, which
+    // is what `context_created` tells a plan.
     assert!(!CudaDevice::context_created(), "a context before the first device");
     let mut device = CudaDevice::create(0).expect("CUDA device");
     assert!(CudaDevice::context_created(), "the first device made the context");
     // GitHub #604: what the plan charges for the context, measured as it was
-    // made, against what the process holds now, before anything else is.
-    let measured = match CudaDevice::context_reading() {
-        Some(ignis_artifact::ContextReading::Measured(bytes)) => bytes,
-        other => panic!("the first device did not measure its context: {other:?}"),
-    };
-    println!("the context measured at {measured} B");
-    #[cfg(windows)]
-    {
-        let dedicated = process_dedicated_bytes();
-        println!("the process's WDDM dedicated usage with the context alone: {dedicated} B");
-        assert!(
-            measured.abs_diff(dedicated) <= CONTEXT_WITHIN,
-            "the context measured at {measured} B against {dedicated} B of WDDM dedicated usage: more than {CONTEXT_WITHIN} B apart"
-        );
+    // made, against what the process holds now, before anything else is. On
+    // the Spark the context was made by the first free reading, above, so no
+    // "before the context" figure is left for the measurement to take a drop
+    // from: it sees only the residue `create` takes beyond the context -- the
+    // load stream, the sync event, the driver's bookkeeping -- a small figure
+    // or none, the consistent reading, since the free figure already counts
+    // the context and the plan adds nothing back for it that the reading does
+    // not (ADR 0115).
+    let reading = CudaDevice::context_reading().expect("the first device measured its context");
+    if unified {
+        match reading {
+            ignis_artifact::ContextReading::Measured(bytes) => assert!(
+                bytes < 64 << 20,
+                "on unified memory the context was counted by the first reading, so what the measurement takes is the residue `create` left beyond it, not a context: {reading} is far too large for one"
+            ),
+            ignis_artifact::ContextReading::NotLower { .. } => {}
+            other => panic!("on unified memory the context reading is a small residue or none, not: {other}"),
+        }
+        println!("the context measured at {reading} -- the residue beyond the context the first reading counted");
+    } else {
+        let measured = match reading {
+            ignis_artifact::ContextReading::Measured(bytes) => bytes,
+            other => panic!("the first device did not measure its context: {other:?}"),
+        };
+        println!("the context measured at {measured} B");
+        #[cfg(windows)]
+        {
+            let dedicated = process_dedicated_bytes();
+            println!("the process's WDDM dedicated usage with the context alone: {dedicated} B");
+            assert!(
+                measured.abs_diff(dedicated) <= CONTEXT_WITHIN,
+                "the context measured at {measured} B against {dedicated} B of WDDM dedicated usage: more than {CONTEXT_WITHIN} B apart"
+            );
+        }
     }
     // NVML's per-process figure is another reading than the free memory
     // (ADR 0092), and no run here has one: printed, not held to the context.
@@ -157,11 +212,22 @@ fn nvml_free_memory_counts_the_context_and_every_allocation() {
         None => println!("NVML reports no per-process figure here: a reload adds back the context and the state its loads left"),
     }
     let (free_with_context, _) = CudaDevice::nvml_memory(0).expect("NVML after the context");
-    // The context holds hundreds of MiB; `cudaMemGetInfo` would not see it.
-    assert!(
-        free_with_context < free_before,
-        "creating the context left NVML free memory at {free_with_context} (was {free_before})"
-    );
+    if unified {
+        // The context was counted by the first reading, above: making the
+        // device left the free figure where it was, less noise. On a
+        // discrete card this is where the context would drop it.
+        assert!(
+            free_before.saturating_sub(free_with_context) < 64 << 20,
+            "on unified memory the context should already be counted by the first reading, but making the device dropped the free figure by {} B (was {free_before}, now {free_with_context})",
+            free_before.saturating_sub(free_with_context)
+        );
+    } else {
+        // The context holds hundreds of MiB; `cudaMemGetInfo` would not see it.
+        assert!(
+            free_with_context < free_before,
+            "creating the context left NVML free memory at {free_with_context} (was {free_before})"
+        );
+    }
 
     let buffer = device.allocate(GIB).expect("1 GiB");
     let free_with_buffer = free_once_counted(
@@ -181,9 +247,19 @@ fn nvml_free_memory_counts_the_context_and_every_allocation() {
     // free reading does not count it -- what `context_created` tells a plan.
     drop(device);
     let (free_after_drop, _) = CudaDevice::nvml_memory(0).expect("NVML after the drop");
-    assert!(
-        free_before.saturating_sub(free_after_drop) >= 256 << 20,
-        "the dropped device gave its context back: NVML free {free_after_drop}, {free_before} before the context"
-    );
+    if unified {
+        // The 1 GiB buffer is back, and the context was never out of the
+        // figure, so the drop moved nothing.
+        assert!(
+            free_with_context.abs_diff(free_after_drop) < 64 << 20,
+            "the drop moved the free figure by {} B on unified memory, where the buffer is back and the context was never out of it (with the context alone {free_with_context}, after the drop {free_after_drop})",
+            free_with_context.abs_diff(free_after_drop)
+        );
+    } else {
+        assert!(
+            free_before.saturating_sub(free_after_drop) >= 256 << 20,
+            "the dropped device gave its context back: NVML free {free_after_drop}, {free_before} before the context"
+        );
+    }
     assert!(CudaDevice::context_created(), "the context outlives the device");
 }

@@ -104,7 +104,7 @@ on a 12 GB card).
 
 The card's total memory is not one the built-in profiles serve (under 20 GiB,
 which is two classes, under 14 and from 14 up to 20; from 20 up to
-28, 28 to 40, 88 to 104), or NVML could not read it. Name the profile that fits the
+28, 28 to 40, 88 to 104, 112 to 144), or no read of the total reached it. Name the profile that fits the
 card, or `none` for the hardcoded defaults
 ([Profiles and defaults](concepts/profiles.md)).
 

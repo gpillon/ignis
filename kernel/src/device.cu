@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <nvml.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -323,14 +324,41 @@ extern "C" int32_t ignis_device_nvml_mem_info(int device_id, uint64_t *free_byte
   if (free_bytes == nullptr || total_bytes == nullptr) {
     return -1;
   }
-  nvmlMemory_t memory{};
-  if (on_nvml_device(device_id, "nvmlDeviceGetMemoryInfo", [&](const Nvml *api, nvmlDevice_t device) {
-        return api->memory_info(device, &memory);
-      }) != 0) {
-    return -1;
+  // NVML's figure first, tried once per process: a unified-memory machine --
+  // the DGX Spark's GB10 -- has no NVML memory figure for its pool
+  // (nvmlDeviceGetMemoryInfo answers not supported; nvidia-smi shows N/A),
+  // so the CUDA runtime's reading of the same pool stands in: cudaMemGetInfo,
+  // the call ignis_device_mem_info makes on a device handle. The latch keeps
+  // every later read -- the context measurement asks every 10 ms -- off
+  // NVML's failing init/shutdown, and says the swap once. Unlike the NVML
+  // figure, this one counts the caller's own context as used, and its first
+  // call creates the process's primary context; the plan's add-back of the
+  // context (#604) then measures nothing to add, or the small residue the
+  // first device's stream and event add beyond it -- either the consistent
+  // reading, the free figure already excluding what the context took.
+  static std::atomic<bool> nvml_memory_unsupported{false};
+  if (!nvml_memory_unsupported.load(std::memory_order_relaxed)) {
+    nvmlMemory_t memory{};
+    if (on_nvml_device(device_id, "nvmlDeviceGetMemoryInfo", [&](const Nvml *api, nvmlDevice_t device) {
+          return api->memory_info(device, &memory);
+        }) == 0) {
+      *free_bytes = memory.free;
+      *total_bytes = memory.total;
+      return 0;
+    }
+    nvml_memory_unsupported.store(true, std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[ignis-device] NVML has no memory figure for device %d; cudaMemGetInfo reads the device's pool instead\n",
+                 device_id);
   }
-  *free_bytes = memory.free;
-  *total_bytes = memory.total;
+  size_t free_sz = 0;
+  size_t total_sz = 0;
+  cudaError_t err = cudaMemGetInfo(&free_sz, &total_sz);
+  if (err != cudaSuccess) {
+    return log_cuda_error(-1, "cudaMemGetInfo", err);
+  }
+  *free_bytes = static_cast<uint64_t>(free_sz);
+  *total_bytes = static_cast<uint64_t>(total_sz);
   return 0;
 }
 

@@ -1887,7 +1887,7 @@ mod tests {
         assert_eq!(catalog.entry(id).unwrap().card_class, Some(Gb24));
         let refusal = catalog.refusal_on(id, Some(&on(Gb16))).expect("above a 16 GB card");
         assert!(refusal.to_string().contains("needs a 24 GB card or larger"), "{refusal}");
-        for card in [Gb24, Gb32, Gb96] {
+        for card in [Gb24, Gb32, Gb96, Gb128] {
             assert_eq!(catalog.refusal_on(id, Some(&on(card))), None, "{card}");
         }
     }

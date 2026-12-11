@@ -2213,8 +2213,10 @@ The device memory a profile is shaped for, by NVML's total: 12 GB, below
 14 GiB (RTX 5070, RTX 4070 family 12 GB, RTX 3060 12 GB, RTX 3080 Ti; no
 lower bound, a smaller card is read as the class and refused by its plan),
 16 GB, 14 up to 20 GiB (RTX 5060 Ti / 5070 Ti / 5080, RTX 4060 Ti 16 GB /
-4080), 24 GB (RTX 3090, RTX 4090), 32 GB (RTX 5090), 96 GB (RTX PRO 6000)
-(ADR 0063, ADR 0098). Memory alone: the **GPU generation** is a separate axis
+4080), 24 GB (RTX 3090, RTX 4090), 32 GB (RTX 5090), 96 GB (RTX PRO 6000),
+128 GB, 112 up to 144 GiB (DGX Spark, ~120.8 GiB of unified memory, where
+NVML has no memory figure and `cudaMemGetInfo` reports the pool)
+(ADR 0063, ADR 0098, ADR 0115). Memory alone: the **GPU generation** is a separate axis
 that decides routes, never the class. It decides which artifact, how many
 lanes, which drafter and what context the profile defaults to.
 _Avoid_: GPU tier.

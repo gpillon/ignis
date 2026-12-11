@@ -289,8 +289,11 @@ add_test(NAME ignis_kernel_paged_kv_budget_test COMMAND ignis_kernel_paged_kv_bu
 # opened by device.cu (kernel/src/shared_library.cu) and the driver probe. On
 # this host it needs the driver; `--expect-no-driver` turns it into the check
 # for a machine without one, which is how the Linux no-GPU proof runs it. It
-# launches and allocates nothing, so it runs while another process holds the
-# card.
+# runs no kernel and allocates no buffer, so it runs while another process
+# holds the card -- one thing it does allocate on a unified-memory card (the
+# DGX Spark, ADR 0115): NVML has no memory figure there and the leaf's
+# cudaMemGetInfo fallback makes the process's primary context on its first
+# call, ~170 MiB on the Spark.
 add_executable(ignis_kernel_driver_libraries_test test_driver_libraries.cu)
 target_include_directories(ignis_kernel_driver_libraries_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_driver_libraries_test PRIVATE ignis_kernel ignis_vendor)
