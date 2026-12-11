@@ -25,6 +25,7 @@
 
 #include "ninfer/ops/gqa_attention.h"
 #include "ops/kernel/hq_codec.cuh"
+#include "../image/fp8_quant.cuh"
 
 #include <cuda_bf16.h>
 
@@ -183,11 +184,9 @@ __global__ void __launch_bounds__(kHqWarps * 32) append_hq_kernel(AppendArgs a) 
 }
 
 // out *= bf16(sigmoid(gate)), rounded once more: torch's attn_output * torch.sigmoid(gate) in
-// BF16. One thread per 8 elements.
-__global__ void gate_kernel(const __nv_bfloat16 *__restrict__ qg, __nv_bfloat16 *__restrict__ out, int64_t chunks) {
-  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= chunks) return;
-  const int64_t element = i * 8;
+// BF16, for the 8 elements of `out` from `element` (a multiple of 8), returned.
+__device__ __forceinline__ uint4 gated_chunk(const __nv_bfloat16 *__restrict__ qg, const __nv_bfloat16 *__restrict__ out,
+                                             int64_t element) {
   const int64_t row_head = element / kHeadDim;
   const int64_t d = element % kHeadDim;
   const uint4 gv = *reinterpret_cast<const uint4 *>(qg + row_head * 2 * kHeadDim + kHeadDim + d);
@@ -199,7 +198,66 @@ __global__ void gate_kernel(const __nv_bfloat16 *__restrict__ qg, __nv_bfloat16 
     const float s = round_bf16(1.0F / (1.0F + expf(-__bfloat162float(gh[j]))));
     oh[j] = __float2bfloat16_rn(__bfloat162float(oh[j]) * s);
   }
-  *reinterpret_cast<uint4 *>(out + element) = ov;
+  return ov;
+}
+
+// The gate, one thread per 8 elements, in place.
+__global__ void gate_kernel(const __nv_bfloat16 *__restrict__ qg, __nv_bfloat16 *__restrict__ out, int64_t chunks) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= chunks) return;
+  *reinterpret_cast<uint4 *>(out + i * 8) = gated_chunk(qg, out, i * 8);
+}
+
+// GitHub #960 (spec #954): the gate of a row on one CTA of kGateThreads, each thread its kChunks chunks
+// of 8 (thread t chunks t, t + kGateThreads, ...) as gate_kernel computes them, then the o projection's
+// FP8 activations of the row's BF16 values: their amax (fmaxf of |v| from 0, then across the warps: a
+// max, any order) and image/fp8_quant.cuh's steps, ignis_image_quantize_tokens' codes and scale byte
+// for byte. The values are written back to `out` only with `keep` (the tests): the o projection reads
+// the codes alone.
+constexpr int kGateThreads = 256;
+template <int kChunks>
+__global__ void __launch_bounds__(kGateThreads) gate_codes_kernel(const __nv_bfloat16 *__restrict__ qg,
+                                                                  __nv_bfloat16 *__restrict__ out, bool keep,
+                                                                  uint8_t *__restrict__ codes,
+                                                                  float *__restrict__ scales) {
+  constexpr int kWidth = kChunks * kGateThreads * 8;
+  __shared__ float partial[kGateThreads / 32];
+  const int64_t row = blockIdx.x;
+  uint4 values[kChunks];
+  float amax = 0.0F;
+#pragma unroll
+  for (int k = 0; k < kChunks; ++k) {
+    const int64_t element = row * kWidth + (static_cast<int64_t>(k) * kGateThreads + threadIdx.x) * 8;
+    values[k] = gated_chunk(qg, out, element);
+    const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&values[k]);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(h[j]);
+      amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  }
+  for (int offset = 16; offset > 0; offset /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, offset));
+  if ((threadIdx.x & 31) == 0) partial[threadIdx.x >> 5] = amax;
+  __syncthreads();
+  amax = 0.0F;
+#pragma unroll
+  for (int w = 0; w < kGateThreads / 32; ++w) amax = fmaxf(amax, partial[w]);
+  const float inverse = ignis_image::e4m3_token_inverse(amax);
+  if (threadIdx.x == 0) scales[row] = ignis_image::e4m3_token_scale(amax);
+#pragma unroll
+  for (int k = 0; k < kChunks; ++k) {
+    const int64_t element = row * kWidth + (static_cast<int64_t>(k) * kGateThreads + threadIdx.x) * 8;
+    const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&values[k]);
+    uint32_t packed[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const float2 lo = __bfloat1622float2(h[2 * j]), hi = __bfloat1622float2(h[2 * j + 1]);
+      packed[j] = static_cast<uint32_t>(ignis_image::e4m3x2_quantize(lo.x, lo.y, inverse)) |
+                  (static_cast<uint32_t>(ignis_image::e4m3x2_quantize(hi.x, hi.y, inverse)) << 16);
+    }
+    *reinterpret_cast<uint2 *>(codes + element) = make_uint2(packed[0], packed[1]);
+    if (keep) *reinterpret_cast<uint4 *>(out + element) = values[k];
+  }
 }
 
 Status launched(const char *what) { return cudaPeekAtLastError() == cudaSuccess ? nullptr : what; }
@@ -294,15 +352,34 @@ Status append(const Geometry &g, const Kv &kv, const Batch &batch, const __nv_bf
   return "qsa append: unknown KV format";
 }
 
-Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream) {
+Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream,
+            const Fp8Activations *codes, bool keep) {
   const int64_t chunks = static_cast<int64_t>(batch.rows()) * out_width(g.q_heads) / 8;
   if (chunks <= 0) return "qsa gate: an empty batch";
-  gate_kernel<<<static_cast<unsigned>((chunks + 255) / 256), 256, 0, stream>>>(qg, out, chunks);
+  if (codes == nullptr) {
+    gate_kernel<<<static_cast<unsigned>((chunks + 255) / 256), 256, 0, stream>>>(qg, out, chunks);
+    return launched("qsa gate: launch failed");
+  }
+  // GitHub #960: a row a CTA, at the widths of both models' query heads.
+  if (codes->codes == nullptr || codes->scales == nullptr || codes->cols != out_width(g.q_heads)) {
+    return "qsa gate: the FP8 activations' codes, scales or width are refused";
+  }
+  const auto rows = static_cast<unsigned>(batch.rows());
+  if (g.q_heads == kQwen4Heads.q_heads) {
+    gate_codes_kernel<out_width(kQwen4Heads.q_heads) / (8 * kGateThreads)>
+        <<<rows, kGateThreads, 0, stream>>>(qg, out, keep, codes->codes, codes->scales);
+  } else if (g.q_heads == kFlashNextHeads.q_heads) {
+    gate_codes_kernel<out_width(kFlashNextHeads.q_heads) / (8 * kGateThreads)>
+        <<<rows, kGateThreads, 0, stream>>>(qg, out, keep, codes->codes, codes->scales);
+  } else {
+    return "qsa gate: FP8 activations at a query width neither model has";
+  }
   return launched("qsa gate: launch failed");
 }
 
 int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const QsaWeights &w, const Batch &batch,
-            const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+            const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream,
+            const Fp8Activations *x_codes) {
   auto fail = [](const std::string &what) {
     fn_set_error("fn_qsa_attention: " + what);
     return -1;
@@ -361,7 +438,7 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
       if (fn_linear_segments(segments, 3, g.hidden, x, rows, stream) != 0) {
         return fail(std::string("the prompt's projections: ") + fn_last_error());
       }
-    } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
+    } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream, launch, batch.fp8_activations, x_codes) != 0 ||
                fn_linear(w.k_proj, x, rows, k, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
                fn_linear(w.v_proj, x, rows, v, false, scratch, stream, launch, batch.fp8_activations) != 0) {
       return -1;
@@ -435,6 +512,18 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
               sparse::attend(g, source, batch, q, selection, out, partial, stream, gated ? qg : nullptr)) {
         return fail(st);
       }
+    }
+    // GitHub #960: where the o projection takes FP8 activations (not an INT8 copy), the gate writes
+    // their codes and scales, in the scratch the projection would have quantized them into, and not
+    // the BF16 rows nobody else reads.
+    if (!gated && batch.fp8_activations && batch.producer_codes && launch == 0 && w.o_proj.int8 == nullptr &&
+        takes_fp8_activations(w.o_proj, rows)) {
+      Fp8Activations codes;
+      codes.codes = static_cast<uint8_t *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * o_width).data);
+      codes.scales = static_cast<float *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(float)).data);
+      codes.cols = o_width;
+      if (const Status st = gate(g, batch, qg, out, stream, &codes)) return fail(st);
+      return fn_linear(w.o_proj, out, rows, y, false, scratch, stream, launch, batch.fp8_activations, &codes);
     }
     if (!gated) {
       if (const Status st = gate(g, batch, qg, out, stream)) return fail(st);
@@ -518,13 +607,13 @@ std::string pool_kv(const Context &ctx, int32_t attn_ordinal, Kv *kv) {
 
 int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch,
                          const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, const Fp8Activations *x_codes) {
   qsa::Kv kv;
   if (const std::string why = qsa::pool_kv(ctx, attn_ordinal, &kv); !why.empty()) {
     fn_set_error("fn_qsa_attention: " + why);
     return -1;
   }
-  return qsa::run(ctx.g, kv, indexer::rope_from(ctx.rope), w, batch, x, selection, y, scratch, stream);
+  return qsa::run(ctx.g, kv, indexer::rope_from(ctx.rope), w, batch, x, selection, y, scratch, stream, x_codes);
 }
 
 int32_t fn_qsa_keys(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch, const void *x,

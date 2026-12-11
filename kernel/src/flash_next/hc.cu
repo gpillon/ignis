@@ -2444,7 +2444,8 @@ bool folds(const Geometry &g, const HcWeights &w, int32_t rows) {
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
             __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows = 0,
-            const WaveInject *wave_inject = nullptr, PromptEightBit eight_bit = PromptEightBit::Off);
+            const WaveInject *wave_inject = nullptr, PromptEightBit eight_bit = PromptEightBit::Off,
+            MixCodes *mix_codes = nullptr);
 
 }  // namespace
 
@@ -2566,7 +2567,8 @@ bool folds_combine_in_prefill(const Geometry &g, const HcWeights &w, const Pendi
 // fn_hc_mix_after; `overlap` and `launch_rows` as mix() takes them.
 int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden, int32_t rows,
                   void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, bool overlap,
-                  int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off) {
+                  int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off, MixCodes *codes = nullptr) {
+  if (codes != nullptr) codes->written = false;
   if (folds_inject_in_prefill(pending, rows, launch_rows)) {
     if (pending.y == nullptr || pending.inj == inj || pending.y == x || pending.y == hidden ||
         (pending.acc != nullptr && (pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr))) {
@@ -2587,7 +2589,7 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
     wave_inject.inj = pending.inj;
     wave_inject.residual = static_cast<__nv_bfloat16 *>(hidden);
     return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap, launch_rows,
-               &wave_inject, eight_bit);
+               &wave_inject, eight_bit, codes);
   }
   if (combines_in_one(g, pending, rows, overlap)) {
     if (combine_inject(g, pending, hidden, rows, stream) != 0) {
@@ -2600,7 +2602,7 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
       return -1;
     }
     return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap, launch_rows,
-               nullptr, eight_bit);
+               nullptr, eight_bit, codes);
   }
   if (pending.y == nullptr || pending.inj == inj || pending.y == x || pending.y == hidden ||
       (pending.acc != nullptr && (pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr ||
@@ -2624,8 +2626,8 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
 
 int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
                         int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream,
-                        int32_t launch_rows, PromptEightBit eight_bit) {
-  return mix_after(g, w, pending, hidden, rows, x, inj, scratch, stream, true, launch_rows, eight_bit);
+                        int32_t launch_rows, PromptEightBit eight_bit, MixCodes *codes) {
+  return mix_after(g, w, pending, hidden, rows, x, inj, scratch, stream, true, launch_rows, eight_bit, codes);
 }
 
 int32_t fn_hc_mix_after_without_overlap(const Geometry &g, const HcWeights &w, const PendingInject &pending,
@@ -2639,7 +2641,7 @@ namespace {
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
             __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows,
-            const WaveInject *wave_inject, PromptEightBit eight_bit) {
+            const WaveInject *wave_inject, PromptEightBit eight_bit, MixCodes *mix_codes) {
   if (hidden == nullptr || x == nullptr || w.hc_norm == nullptr || rows <= 0) {
     fn_set_error("fn_hc_mix: null operand or no rows");
     return -1;
@@ -2685,6 +2687,21 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
   // its prompt was cut; a call of 8 rows or fewer, and a verify call's waves of launch_rows, keep the
   // routes before them.
   const bool eight_bit_call = eight_bit != PromptEightBit::Off && rows > kDecodeRows && launch_rows == 0;
+  // GitHub #960: x's FP8 activations by the up product, on a call whose every wave takes the 8-bit
+  // products in FP8 with them (the full waves' and the last one's rows), the up CTAs' row amax in `down`'s
+  // rows past the code scales and the inverse RMS (the 8-bit route reads `down` for nothing else): 480
+  // bytes a row at Qwen4-35B-A3B's rank, against 256 bytes a CTA, so a call whose wave holds too few
+  // (on the RTX 5090: 9 to 34 rows, and 65 to 68) writes none and its products quantize x.
+  const int32_t last_wave = rows - (rows - 1) / wave * wave;
+  const std::size_t down_bytes = static_cast<std::size_t>(wave) * g.hc_rank * 2;
+  const std::size_t kept_bytes = 2 * static_cast<std::size_t>(wave) * g.streams * sizeof(float);
+  const std::size_t partial_room = down_bytes > kept_bytes ? down_bytes - kept_bytes : 0;
+  const bool x_codes = mix_codes != nullptr && mix_codes->x.codes != nullptr && mix_codes->x.scales != nullptr &&
+                       mix_codes->x.cols == g.hidden && eight_bit_call && eight_bit == PromptEightBit::Fp8 &&
+                       prompt8_products(g, w, wave, eight_bit) && prompt8_products(g, w, last_wave, eight_bit) &&
+                       hc_prompt8::codes_fit(wave, g.hidden) && hc_prompt8::codes_fit(last_wave, g.hidden) &&
+                       hc_prompt8::codes_partial_bytes(wave, g.hidden) <= partial_room &&
+                       hc_prompt8::codes_partial_bytes(last_wave, g.hidden) <= partial_room;
 
   for (int32_t first = 0; first < rows; first += wave) {
     const int32_t n = std::min(wave, rows - first);
@@ -2886,6 +2903,12 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       u.inject_part = with_inject ? inject_part : nullptr;
       u.x = out;
       u.inj = out_inj;
+      if (x_codes) {
+        u.x_codes = mix_codes->x.codes + static_cast<std::int64_t>(first) * g.hidden;
+        u.x_scales = mix_codes->x.scales + first;
+        u.x_partials = inv_rms + static_cast<std::size_t>(wave) * g.streams;
+        u.x_partial_bytes = partial_room;
+      }
       // The down launch just before it on `stream` lets it start early (its first weights load
       // during the down launch's last CTAs); it waits for that launch before reading act.
       u.dependent = true;
@@ -2897,6 +2920,10 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
         return -1;
       }
       continue;
+    }
+    if (x_codes) {
+      fn_set_error("fn_hc_mix: x's FP8 activations on a wave off the 8-bit products");
+      return -1;
     }
     if (prefill_products(g, w, n)) {
       // GitHub #879: the two products with the activation and the reduce in their epilogues.
@@ -2930,6 +2957,7 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       return -1;
     }
   }
+  if (mix_codes != nullptr) mix_codes->written = x_codes;
   return 0;
 }
 

@@ -132,9 +132,18 @@ struct PendingInject {
 // as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
 // else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x. `launch_rows`
 // and `eight_bit`: fn_hc_mix's.
+// GitHub #960 (spec #954): with `codes`, a call whose every wave runs the 8-bit products in FP8 (on the
+// card's image, every wave's up launch fitting the card: hc_prompt8::codes_fit) writes x's FP8
+// activations there too, ignis_image_quantize_tokens' bytes of x (Fp8Activations of hidden columns),
+// for the products that read x, and sets codes->written; any other call leaves it false.
+struct MixCodes {
+  Fp8Activations x;
+  bool written = false;
+};
 int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
                         int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream,
-                        int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off);
+                        int32_t launch_rows = 0, PromptEightBit eight_bit = PromptEightBit::Off,
+                        MixCodes *codes = nullptr);
 
 // `pending` applied on its own (its combine, then fn_hc_inject): before anything else reads the
 // residual. Nothing pending: nothing launched.

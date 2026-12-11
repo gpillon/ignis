@@ -9,6 +9,8 @@ namespace ignis::flash_next::hc_prompt8::fp8_unit {
 
 bool prepare(launch_plan::Hc8DownClusters &clusters) { return prepare_kernels<false>(clusters); }
 
+int32_t codes_ctas_per_sm() { return ignis::flash_next::hc_prompt8::codes_ctas_per_sm<false>(); }
+
 void launch_down(const Down &p, const DownPlan &plan, bool reference, cudaStream_t stream) {
   launch_down_kernel<false>(p, plan, reference, stream);
 }

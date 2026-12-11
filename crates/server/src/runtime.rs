@@ -3485,7 +3485,7 @@ mod tests {
             prefill_chunk_solo_wait: percent,
             ..EngineShape::default()
         };
-        assert_eq!(EngineShape::default().prefill_solo_wait_ms, 1000, "decision D: 1 s");
+        assert_eq!(EngineShape::default().prefill_solo_wait_ms, 2000, "decision D as amended by the owner, 2 s");
         let adapt = |widths: &[u32], wait_ms, fallback| SoloAdapt { widths: widths.to_vec(), wait: Duration::from_millis(wait_ms), fallback };
         assert_eq!(
             kept(16_384, 1000, 200).solo_read(qwen4, true),
