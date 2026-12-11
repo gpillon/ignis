@@ -6,6 +6,7 @@
 
 #include "hc_prompt8_kernel.cuh"
 
+#include "../launch_plan.h"
 #include "../process_environment.h"
 
 #include <cuda_fp16.h>
@@ -108,12 +109,9 @@ bool prepare(PromptEightBit format) {
   }
   std::atomic<int> &state = g_state[unit(format)][device];
   if (const int s = state.load(); s != 0) return s == 1;
-  int sms = 0;
-  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
-    (void)cudaGetLastError();
-    sms = 1;
-  }
-  g_sms[device].store(sms);
+  // GitHub #955: the SM count of the card's record; one where the card does not say it.
+  launch_plan::DeviceRecord card;
+  g_sms[device].store(launch_plan::device_record(device, &card) == nullptr ? card.sms : 1);
   int32_t clusters = 0;
   const bool ok = format == PromptEightBit::Int8 ? prepare_kernels<true>(clusters) : fp8_unit::prepare(clusters);
   g_clusters[unit(format)][device].store(clusters);
