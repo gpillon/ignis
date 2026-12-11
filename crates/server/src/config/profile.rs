@@ -460,17 +460,18 @@ pub const NONE_PROFILE: &str = "none";
 /// 3% of no drafting. On 16 GB: the offloaded KV pool's
 /// default, and a 2,048-token chunk, since 4,096 wrote 2-7% slower alone and
 /// 12% slower four at once for a first token 7-8% sooner; a prompt read alone
-/// at 16,384 tokens, a bound on a short request's wait of 800 percent of the
-/// chunk's (GitHub #946, until the width adapts), since against 4,096 a
-/// 65,536-token prompt's first token came in 3.86 s against 5.51 s on the
-/// trellis file and 5.21 s against 12.64 s on the NVFP4 one, for a short
-/// request that arrives during the read waiting about 0.94 s and 1.15 s for
-/// the span to end. On 12 GB: a KV
+/// by the `auto` solo width, up to 16,384 tokens a span, each span within the
+/// default wait bound of 1 s (GitHub #946, `model.prefill_solo_wait_ms`),
+/// since against 4,096 a 65,536-token prompt's first token came in 3.86 s
+/// against 5.51 s on the trellis file and 5.21 s against 12.64 s on the NVFP4
+/// one, for a short request that arrives during the read waiting about 0.94 s
+/// and 1.15 s for a 16,384-token span to end. On 12 GB: a KV
 /// pool of one full sequence and a page a host
 /// slot (262,656 tokens), since the default's second sequence took 0.92 GB
 /// of cache and wrote 15% slower; a 4,096-token chunk alone or beside
-/// others, which got the first token 14-38% sooner for 3-5% of writing; and
-/// the 27B's 512 MiB of headroom.
+/// others, which got the first token 14-38% sooner for 3-5% of writing, the
+/// solo width named at it until a wider one's wait and loan are measured on
+/// the class (GitHub #935, #946); and the 27B's 512 MiB of headroom.
 ///
 /// Every built-in profile turns vision on for the 27B, in its `qwen38`
 /// section (GitHub #557, ADR 0087), and `rtx5090` for Qwen4-35B-A3B too, in
@@ -528,7 +529,7 @@ const BUILT_IN: &str = r#"{
         "model": {
             "qwen38": { "max_context": 262144, "prefill_chunk_solo": 1024 },
             "qwen38flashnext": { "prefill_chunk": 2048 },
-            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048, "prefill_chunk_solo_wait": 800 }
+            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
@@ -545,7 +546,7 @@ const BUILT_IN: &str = r#"{
         "model": {
             "adapt_context_step": 16384,
             "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 },
-            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo_wait": 100 }
+            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo": 4096 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },

@@ -386,17 +386,26 @@ pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
 /// `--model-prefill-chunk-solo-wait`'s default (GitHub #935): the most a
 /// request arriving while Qwen4-35B-A3B reads a prompt at its solo width waits
 /// for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait
-/// taken as its tokens' (the compute-bound case, the widest it gets): a cap
-/// on the width against the chunk, not a measured time. 200 keeps 4,096 on a
+/// taken as its tokens' (the compute-bound case, the widest it gets). Since
+/// GitHub #946 the fallback of the adaptive solo width: the widest span a
+/// read takes before it has timed one wider than the chunk
+/// (`ignis_core::solo_read::SoloAdapt::fallback`). 200 allows 4,096 on a
 /// 2,048-token chunk, whose chunk took 134-170% of the 2,048-token one's on
 /// the RTX 5090 at a 16 GB card's plan (the mean chunk of a 65,536-token
 /// read, spec #926; a short request's longest wait between tokens with the
 /// prefill chunk itself at each width, finding 2026-12-09), and refuses
 /// 8,192, measured at 231-344% (the same mean chunk; the whole card's wait,
-/// finding 2026-12-08). Provisional until the served measurement of spec
-/// #926's end: the solo read's mean chunk at 4,096 against 2,048's. The
-/// profiles set the others: `rtx-16gb` 800 (GitHub #946), `rtx-12gb` 100.
+/// finding 2026-12-08); held with a served reading at #926's end (finding
+/// 2026-12-10, 0.307 to 0.403 s). `rtx-12gb` sets 100.
 pub const DEFAULT_SOLO_WAIT_PERCENT: u32 = 200;
+
+/// `--model-prefill-solo-wait-ms`'s default (GitHub #946, decision D of spec
+/// #954): the longest a request that arrives while Qwen4-35B-A3B reads a
+/// prompt under the `auto` solo width waits for the span in progress, 1 s,
+/// about what the fixed 16,384-token span of the 16 GB plan cost before it
+/// (0.94 s on the trellis file, #946's table; 869-896 ms a span in #947's
+/// baseline), so no short request waits longer than it did.
+pub const DEFAULT_SOLO_WAIT_MS: u32 = 1000;
 
 /// `--reuse-prompt`'s default (GitHub #186, ADR 0029): on. Cross-request
 /// reuse is the owner's workload — an agent's tool loop re-sends its whole
@@ -509,11 +518,16 @@ pub struct Config {
     /// Below `prefill_chunk` it is refused when both are named, and otherwise
     /// runs as `prefill_chunk` (`runtime::EngineShape::solo_width`).
     pub prefill_chunk_solo: SoloWidth,
-    /// The bound on a short request's wait Qwen4-35B-A3B's `auto` solo width
-    /// is held to (`--model-prefill-chunk-solo-wait`, GitHub #935), in
-    /// percent of a prefill chunk's wait, at least 100
-    /// (`runtime::EngineShape::solo_widths`).
+    /// The widest span a Qwen4-35B-A3B read takes under the `auto` solo
+    /// width before it has timed one wider than the chunk
+    /// (`--model-prefill-chunk-solo-wait`, GitHub #935, #946), in percent of
+    /// the prefill chunk, at least 100 (`runtime::EngineShape::solo_read`).
     pub prefill_chunk_solo_wait: u32,
+    /// The longest a span of a Qwen4-35B-A3B read under the `auto` solo
+    /// width is planned to take, in milliseconds
+    /// (`--model-prefill-solo-wait-ms`, GitHub #946): the most a request that
+    /// arrives during the read waits for it.
+    pub prefill_solo_wait_ms: u32,
     /// The **decode share** (`--model-decode-share`, GitHub #306): the
     /// percent of the model's time decoding lanes keep while a prompt
     /// prefills, 0-99. `None`: the model family's own.
@@ -1693,6 +1707,7 @@ fn derive(
         prefill_chunk: s.model.prefill_chunk,
         prefill_chunk_solo: s.model.prefill_chunk_solo,
         prefill_chunk_solo_wait: s.model.prefill_chunk_solo_wait,
+        prefill_solo_wait_ms: s.model.prefill_solo_wait_ms,
         decode_share_percent: s.model.decode_share,
         overtake_share_percent: s.model.overtake_share,
         overtake_max_passes: s.model.overtake_max_passes,

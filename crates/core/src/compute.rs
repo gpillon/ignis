@@ -72,6 +72,13 @@ pub enum ModelFamily {
 /// otherwise under another load.
 pub const QWEN4_PROVEN_SOLO_WIDTHS: &[u32] = &[4096, 8192, 12_288, 16_384];
 
+/// GitHub #946: the grid [`QWEN4_PROVEN_SOLO_WIDTHS`] are proven on, the
+/// served chunk their prompts' first span was read at: a span wider than the
+/// prefill chunk starts at a positive multiple of it, past the attention's
+/// dense threshold and where the proof's spans start
+/// (`crate::solo_read::SoloRead::grid`).
+pub const QWEN4_PROVEN_SOLO_GRID: u32 = 2048;
+
 /// GitHub #952: those of [`QWEN4_PROVEN_SOLO_WIDTHS`] proven for the
 /// prompt's first span too, a read that starts at the solo width at the
 /// prompt's first token, as a fixed solo width reads it, on hq-e8-2b KV, the
