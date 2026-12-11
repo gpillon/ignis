@@ -206,7 +206,7 @@ pub(crate) mod ffi {
         pub prefill_hc_activations: u32,
         /// GitHub #951: on a Flash-Next program's load, the VRAM plan's line
         /// for its prompt chunk graphs in bytes
-        /// ([`crate::vram::prefill_graphs_line`]), which the execs it keeps
+        /// ([`crate::vram::PrefillGraphBudget::line`]), which the execs it keeps
         /// and readies take no more of at once; 0 on every other load. In
         /// the tail padding.
         pub prefill_graph_bytes: u32,
@@ -1511,6 +1511,13 @@ pub struct FlashNextLoadShape {
     /// GitHub #944: the activations its hyper-connection mixes take
     /// (Qwen4-35B-A3B's program alone; INT8 plans their copies).
     pub prefill_hc_activations: PrefillHcActivations,
+    /// GitHub #949: whether its listed prompt calls attend their rows in
+    /// pairs (Qwen4-35B-A3B's program alone; no byte of the plan).
+    pub prefill_attention_pairs: PrefillAttentionPairs,
+    /// GitHub #951: what its prompt chunk graphs are planned to take, the
+    /// line the leaf holds their execs to (`vram.prefill_graph_slots`,
+    /// `vram.prefill_graph_exec_bytes`).
+    pub prefill_graphs: crate::vram::PrefillGraphBudget,
     /// GitHub #934 (ADR 0113): the solo read's loan -- the prefill chunk,
     /// below `prefill_chunk_tokens` (then the solo width), that the
     /// program's buffers are carved at in the residency's solo block; 0, the
@@ -1520,11 +1527,12 @@ pub struct FlashNextLoadShape {
 }
 
 /// GitHub #951: the VRAM plan's line for a Flash-Next program's prompt chunk
-/// graphs under `speculation` ([`crate::vram::prefill_graphs_line`]), which
-/// the leaf holds its execs to.
-fn prefill_graph_line(speculation: Option<FlashNextSpeculation>) -> u32 {
-    let line = crate::vram::prefill_graphs_line(speculation.map(|s| s.backend()));
-    u32::try_from(line).expect("the prompt chunk graphs' line fits a uint32")
+/// graphs under `speculation` at `budget`
+/// ([`crate::vram::PrefillGraphBudget::line`]), which the leaf holds its
+/// execs to.
+fn prefill_graph_line(budget: crate::vram::PrefillGraphBudget, speculation: Option<FlashNextSpeculation>) -> Result<u32, String> {
+    let line = budget.line(speculation.map(|s| s.backend()));
+    u32::try_from(line).map_err(|_| format!("the prompt chunk graphs' line of {line} bytes does not fit the leaf's uint32"))
 }
 
 /// A Flash-Next load's options: its decode lanes, its borrowed residency
@@ -1596,7 +1604,7 @@ fn flash_next_options(
         // GitHub #934: set from the shape (`with_solo_narrow_tokens`).
         solo_narrow_tokens: 0,
         prefill_hc_activations: 0,
-        // GitHub #951: set from the shape's speculation (`prefill_graphs_line`).
+        // GitHub #951: set from the shape's budget and speculation (`prefill_graph_line`).
         prefill_graph_bytes: 0,
         // GitHub #949: set from the shape.
         prefill_attention_pairs: 0,
@@ -1730,6 +1738,8 @@ pub fn load_flash_next(
         dense_six_bit,
         prefill_dense_activations,
         prefill_hc_activations,
+        prefill_attention_pairs,
+        prefill_graphs,
         solo_narrow_tokens,
     } = shape;
     validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
@@ -1755,7 +1765,9 @@ pub fn load_flash_next(
     // GitHub #934: the chunk its buffers are carved at in the residency's solo block, if any.
     options.solo_narrow_tokens = solo_narrow_tokens;
     // GitHub #951: the plan's line for its prompt chunk graphs, the most their execs take at once.
-    options.prefill_graph_bytes = prefill_graph_line(speculation);
+    options.prefill_graph_bytes = prefill_graph_line(prefill_graphs, speculation)?;
+    // GitHub #949: whether its prompt calls attend their rows in pairs.
+    options.prefill_attention_pairs = prefill_attention_pairs.for_family(family).abi_code();
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
     let mut tensors = tensors;
     if let Some(head) = mtp {
@@ -1882,6 +1894,8 @@ impl FlashNextPlanCall {
             dense_six_bit,
             prefill_dense_activations,
             prefill_hc_activations,
+            prefill_attention_pairs: _,
+            prefill_graphs: _,
             solo_narrow_tokens: _,
         } = shape;
         validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
@@ -2060,6 +2074,8 @@ mod tests {
                 prefill_dense_activations: PrefillDenseActivations::Bf16,
                 prefill_hc_activations: PrefillHcActivations::Follow,
                 solo_narrow_tokens: 0,
+                prefill_attention_pairs: PrefillAttentionPairs::Auto,
+                prefill_graphs: crate::vram::PrefillGraphBudget::default(),
             };
             let err = plan_flash_next_reservations(&fn_plan, &tree.geometry, shape, None, None, None)
                 .expect_err("the fixture's geometry is not one the program runs");
@@ -2091,6 +2107,8 @@ mod tests {
             prefill_dense_activations: PrefillDenseActivations::Bf16,
             prefill_hc_activations: PrefillHcActivations::Follow,
             solo_narrow_tokens: 0,
+            prefill_attention_pairs: PrefillAttentionPairs::Auto,
+            prefill_graphs: crate::vram::PrefillGraphBudget::default(),
         };
         let call = FlashNextPlanCall::new(&fn_plan, &tree.geometry, shape, None, None, None).expect("a plan call");
         let named = call.options.nvfp4_activation_scales;
@@ -2124,6 +2142,8 @@ mod tests {
             prefill_dense_activations: PrefillDenseActivations::Bf16,
             prefill_hc_activations: PrefillHcActivations::Follow,
             solo_narrow_tokens: 0,
+            prefill_attention_pairs: PrefillAttentionPairs::Auto,
+            prefill_graphs: crate::vram::PrefillGraphBudget::default(),
         };
         let call = FlashNextPlanCall::new(&fn_plan, &tree.geometry, shape, None, None, None).expect("a plan call");
         assert_eq!((call.options.prefill_dense_activations, call.options.prefill_hc_activations), (0, 0));

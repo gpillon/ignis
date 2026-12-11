@@ -133,7 +133,11 @@ include:
   at most 8 MiB each at the 2,048-token chunk; the graphs alive at once stay
   within the 24 MiB, so a chunk whose graph would not fit beside the running
   one runs kernel by kernel, and the chunk after it finds its graph ready.
-  0 on the
+  From 0.12.0 both are fields: `vram.prefill_graph_slots`
+  (`--vram-prefill-graph-slots`, 1 or 2, 2 by default) the graphs kept and
+  `vram.prefill_graph_exec_bytes` (`--vram-prefill-graph-exec-bytes`, 12 MiB
+  by default) each one's planned bytes, the line their product in whole
+  2 MiB pages. 0 on the
   27B, and on a load with a DFlash2 drafter, whose window keeps the rows of
   every chunk the server sends: their chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every

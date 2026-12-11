@@ -137,45 +137,72 @@ impl VramMode {
     }
 }
 
-/// GitHub #878: the shapes of a prompt chunk a Flash-Next program's load
-/// keeps an exec of its graph for (`kSlots`,
+/// GitHub #878: the most shapes of a prompt chunk a Flash-Next program's
+/// load keeps an exec of its graph for (`kSlots`,
 /// `kernel/src/flash_next/prefill_graph.h`): GitHub #951, the running one,
 /// which the next chunk of its shape finds updated for it while it runs, and
 /// another (a prompt's first chunk's, or the next chunk's of a new shape).
-pub const PREFILL_GRAPH_SLOTS: u32 = 2;
-/// The device memory one exec of a chunk's graph takes: the RTX 5090
-/// measured an instantiation at 2,048 tokens to take at most 8 MiB (16 MiB for
-/// the two of Qwen4-35B-A3B, 4 MiB for Flash-Next's, in the driver's 2 MiB
-/// pages), planned at half as much again since the reading moves with what
-/// the driver already holds.
-pub const PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
+/// `vram.prefill_graph_slots`' default and its most.
+pub const PREFILL_GRAPH_SLOTS_MAX: u32 = 2;
+/// `vram.prefill_graph_exec_bytes`' default, the device memory one exec of a
+/// chunk's graph is planned to take: the RTX 5090 measured an instantiation
+/// at 2,048 tokens to take at most 8 MiB (16 MiB for the two of
+/// Qwen4-35B-A3B, 4 MiB for Flash-Next's, in the driver's 2 MiB pages),
+/// planned at half as much again since the reading moves with what the
+/// driver already holds.
+pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
 /// The driver's pages the line is counted in.
 pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 
-/// What a Flash-Next program's load whose chunks run as graphs keeps of
-/// them: every shape's exec, in whole pages. GitHub #951: the leaf holds the
-/// execs it keeps and readies within it at once
-/// (`ignis_model_load_options::prefill_graph_bytes`,
-/// `kernel/src/flash_next/prefill_graph.h`): the driver gives back nothing an
-/// exec took, so the line is what the execs ever need at once.
-pub fn prefill_graph_bytes() -> u64 {
-    (u64::from(PREFILL_GRAPH_SLOTS) * PREFILL_GRAPH_EXEC_BYTES).div_ceil(PREFILL_GRAPHS_PAGE_BYTES)
-        * PREFILL_GRAPHS_PAGE_BYTES
+/// What a Flash-Next program's load whose chunks run as graphs plans for
+/// them (GitHub #951, the review of spec #954: config fields, since the leaf
+/// holds its execs to the line): the shapes it keeps an exec of
+/// (`vram.prefill_graph_slots`, at most [`PREFILL_GRAPH_SLOTS_MAX`]) at an
+/// exec's planned bytes (`vram.prefill_graph_exec_bytes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillGraphBudget {
+    pub slots: u32,
+    pub exec_bytes: u64,
 }
 
-/// The plan's `prefill_graphs` line on a Flash-Next program's load of
-/// `backend`: [`prefill_graph_bytes`], or none on a load with a DFlash2
-/// drafter (the review of #866). Its drafter's window keeps the rows of a
-/// span's last chunk, the one each span the server sends is, and the leaf
-/// runs a chunk with taps eagerly; it graphs no chunk on such a load at all
-/// (`kernel/src/flash_next/program.cu`), so the plan and the leaf agree.
-pub fn prefill_graphs_line(backend: Option<crate::speculation::SpeculativeBackend>) -> u64 {
-    match backend {
-        Some(crate::speculation::SpeculativeBackend::Dflash2) => 0,
-        Some(crate::speculation::SpeculativeBackend::Mtp | crate::speculation::SpeculativeBackend::VerifyOnly) | None => {
-            prefill_graph_bytes()
+impl Default for PrefillGraphBudget {
+    fn default() -> Self {
+        Self { slots: PREFILL_GRAPH_SLOTS_MAX, exec_bytes: DEFAULT_PREFILL_GRAPH_EXEC_BYTES }
+    }
+}
+
+impl PrefillGraphBudget {
+    /// Every shape's exec, in whole pages. GitHub #951: the leaf holds the
+    /// execs it keeps and readies within it at once
+    /// (`ignis_model_load_options::prefill_graph_bytes`,
+    /// `kernel/src/flash_next/prefill_graph.h`): the driver gives back
+    /// nothing an exec took, so the line is what the execs ever need at once.
+    pub fn bytes(&self) -> u64 {
+        (u64::from(self.slots.min(PREFILL_GRAPH_SLOTS_MAX)) * self.exec_bytes).div_ceil(PREFILL_GRAPHS_PAGE_BYTES)
+            * PREFILL_GRAPHS_PAGE_BYTES
+    }
+
+    /// The plan's `prefill_graphs` line on a Flash-Next program's load of
+    /// `backend`: [`PrefillGraphBudget::bytes`], or none on a load with a
+    /// DFlash2 drafter (the review of #866). Its drafter's window keeps the
+    /// rows of a span's last chunk, the one each span the server sends is,
+    /// and the leaf runs a chunk with taps eagerly; it graphs no chunk on
+    /// such a load at all (`kernel/src/flash_next/program.cu`), so the plan
+    /// and the leaf agree.
+    pub fn line(&self, backend: Option<crate::speculation::SpeculativeBackend>) -> u64 {
+        match backend {
+            Some(crate::speculation::SpeculativeBackend::Dflash2) => 0,
+            Some(crate::speculation::SpeculativeBackend::Mtp | crate::speculation::SpeculativeBackend::VerifyOnly) | None => {
+                self.bytes()
+            }
         }
     }
+}
+
+/// The line at the fields' defaults, [`PrefillGraphBudget::default`]'s
+/// bytes: what a load that names neither field plans.
+pub fn prefill_graph_bytes() -> u64 {
+    PrefillGraphBudget::default().bytes()
 }
 
 /// Every reservation the plan places before the KV pool, in bytes, in plan
@@ -1220,9 +1247,10 @@ mod tests {
     #[test]
     fn a_dflash2_load_plans_no_prefill_graphs_line() {
         use crate::speculation::SpeculativeBackend;
-        assert_eq!(prefill_graphs_line(Some(SpeculativeBackend::Dflash2)), 0);
+        let budget = PrefillGraphBudget::default();
+        assert_eq!(budget.line(Some(SpeculativeBackend::Dflash2)), 0);
         for backend in [None, Some(SpeculativeBackend::Mtp), Some(SpeculativeBackend::VerifyOnly)] {
-            assert_eq!(prefill_graphs_line(backend), 24 * MIB, "{backend:?}");
+            assert_eq!(budget.line(backend), 24 * MIB, "{backend:?}");
         }
     }
 
@@ -1239,8 +1267,20 @@ mod tests {
             .find(|line| line.contains("static constexpr int32_t kSlots = "))
             .expect("prefill_graph.h declares kSlots");
         let slots: u32 = line.split_once(" = ").unwrap().1.trim_end_matches(';').trim().parse().unwrap();
-        assert_eq!(slots, PREFILL_GRAPH_SLOTS, "the leaf's kSlots");
+        assert_eq!(slots, PREFILL_GRAPH_SLOTS_MAX, "the leaf's kSlots");
         assert_eq!(prefill_graph_bytes(), 24 * MIB);
+    }
+
+    /// The review of spec #954: the line follows its two config fields, an
+    /// exec's planned bytes times the shapes kept, in whole 2 MiB pages, the
+    /// shapes never more than the leaf keeps.
+    #[test]
+    fn the_prefill_graphs_line_follows_its_fields() {
+        let line = |slots, exec_bytes| PrefillGraphBudget { slots, exec_bytes }.line(None);
+        assert_eq!(line(1, 12 * MIB), 12 * MIB);
+        assert_eq!(line(2, 5 * MIB), 10 * MIB);
+        assert_eq!(line(1, 5 * MIB + 1), 6 * MIB, "whole pages");
+        assert_eq!(line(3, 12 * MIB), 24 * MIB, "no more shapes than the leaf keeps");
     }
 
     /// GitHub #329 item 2: a resident load's residency is device-only, which

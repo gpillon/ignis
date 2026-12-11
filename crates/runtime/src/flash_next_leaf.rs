@@ -353,7 +353,7 @@ impl FlashNextLeaf {
     }
 
     /// GitHub #951: what the load's prompt chunk graphs did, stored after
-    /// each span for the metrics (`kernel/src/flash_next/prefill_graph.h`).
+    /// each span for the server's counters (`kernel/src/flash_next/prefill_graph.h`).
     /// GitHub #878: a prompt chunk whose graph failed ran eagerly, and so do
     /// the load's later chunks: said once, after the span it happened in,
     /// with why.

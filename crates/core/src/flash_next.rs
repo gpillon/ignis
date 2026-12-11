@@ -142,6 +142,13 @@ pub struct EngineOptions {
     /// field. Qwen4-35B-A3B's alone: another model's load reads none
     /// ([`EngineOptions::for_model`]).
     pub prefill_hc_activations: crate::prefill_attention::PrefillHcActivations,
+    /// GitHub #949: whether its listed prompt calls attend their rows in
+    /// pairs (`model.prefill_attention_pairs`). Qwen4-35B-A3B's alone:
+    /// another model's load reads none ([`EngineOptions::for_model`]).
+    pub prefill_attention_pairs: crate::prefill_attention::PrefillAttentionPairs,
+    /// GitHub #951: what its prompt chunk graphs are planned to take
+    /// (`vram.prefill_graph_slots`, `vram.prefill_graph_exec_bytes`).
+    pub prefill_graphs: crate::vram::PrefillGraphBudget,
 }
 
 /// GitHub #934 (ADR 0113): the solo read's loan. A load whose solo width is
@@ -215,6 +222,8 @@ impl EngineOptions {
             dense_six_bit: self.dense_six_bit,
             prefill_dense_activations: self.prefill_dense_activations,
             prefill_hc_activations: self.prefill_hc_activations,
+            prefill_attention_pairs: self.prefill_attention_pairs,
+            prefill_graphs: self.prefill_graphs,
             solo_narrow_tokens: self.solo_loan.map_or(0, |loan| loan.narrow_tokens),
         }
     }
@@ -330,6 +339,8 @@ impl Default for EngineOptions {
             dense_six_bit: false,
             prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations::Bf16,
             prefill_hc_activations: crate::prefill_attention::PrefillHcActivations::Follow,
+            prefill_attention_pairs: crate::prefill_attention::PrefillAttentionPairs::Auto,
+            prefill_graphs: crate::vram::PrefillGraphBudget::default(),
         }
     }
 }

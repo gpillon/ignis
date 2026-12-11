@@ -118,7 +118,7 @@ class LateRowsGate {
 
 class PrefillGraphs {
  public:
-  // The shapes kept, one exec each (crates/core/src/vram.rs PREFILL_GRAPH_SLOTS, which plans their
+  // The shapes kept, one exec each (crates/core/src/vram.rs PREFILL_GRAPH_SLOTS_MAX, which plans their
   // memory as a line of the VRAM plan): the running one, updated for the next chunk of its shape,
   // and another (a prompt's first chunk's, or the next chunk's of a new shape).
   static constexpr int32_t kSlots = 2;

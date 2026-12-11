@@ -1209,6 +1209,36 @@ The 27B's adaptation (ADR 0063): at more than one decode lane, a context the loa
 
 Who pays when an expert model's every expert and one full sequence do not fit the VRAM budget together (ADR 0063): of the shortfall, the bytes by which they pass it at the context the profile or the default gave, the context pays 100 less this percent, lowered `model.adapt_context_step` at a time by the fewest steps that save that share, and the experts the rest, offloaded to host memory. 0: the context pays, down to one step, then the experts; 100: the experts pay, the context is never lowered. A context or a KV pool you set is never lowered: beside either the priority is ignored, and the load's plan line says so.
 
+### `vram.prefill_graph_slots`
+
+| | |
+|---|---|
+| Flag | `--vram-prefill-graph-slots` |
+| Env var | `IGNIS_VRAM_PREFILL_GRAPH_SLOTS` |
+| Kind | `slots` |
+| Default | `2` |
+| Rule | 1..=2 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-prefill-graph-slots`, `--qwen435ba3b-vram-prefill-graph-slots` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The prompt chunk graphs' line of the VRAM plan (GitHub #951): the shapes of a prompt chunk the load keeps a graph's exec of, 1 or 2 (the running one, and the next chunk's of a new shape), each planned at `prefill_graph_exec_bytes`. The load holds its execs within the line; one that does not fit runs its chunk eagerly. A load with a DFlash2 drafter graphs no chunk and plans no line.
+
+### `vram.prefill_graph_exec_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-prefill-graph-exec-bytes` |
+| Env var | `IGNIS_VRAM_PREFILL_GRAPH_EXEC_BYTES` |
+| Kind | `bytes` |
+| Default | `12M` |
+| Rule | >= 1 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-prefill-graph-exec-bytes`, `--qwen435ba3b-vram-prefill-graph-exec-bytes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The device memory one exec of a prompt chunk's graph is planned to take on the VRAM plan's line (GitHub #951): 12 MiB, the 8 MiB the RTX 5090 measured an instantiation at 2,048 tokens to take at most, and half as much again, since the reading moves with what the driver already holds. Counted in whole 2 MiB pages.
+
 ## reuse
 
 ### `reuse.prompt`

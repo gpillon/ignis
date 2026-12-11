@@ -211,6 +211,13 @@ pub struct EngineShape {
     /// hyper-connection mixes (`--model-prefill-hc-activations`, GitHub
     /// #944).
     pub prefill_hc_activations: ignis_core::PrefillHcActivations,
+    /// Whether Qwen4-35B-A3B's prompt chunks attend their rows in pairs
+    /// (`--model-prefill-attention-pairs`, GitHub #949).
+    pub prefill_attention_pairs: ignis_core::PrefillAttentionPairs,
+    /// What a Flash-Next program's prompt chunk graphs are planned to take
+    /// (`vram.prefill_graph_slots`, `vram.prefill_graph_exec_bytes`, GitHub
+    /// #951), the line the leaf holds their execs to.
+    pub prefill_graphs: ignis_core::vram::PrefillGraphBudget,
     /// Flash-Next's n-gram hot-row budget (`--ngram-hot-bytes`, GitHub
     /// #306): 1 GiB unless named; `auto` is resolved against the host plan
     /// at load.
@@ -294,6 +301,8 @@ impl Default for EngineShape {
             prefill_dense_activations: ignis_core::PrefillDenseSwitch::default(),
             prefill_dense_format: ignis_core::PrefillDenseFormat::default(),
             prefill_hc_activations: ignis_core::PrefillHcActivations::Auto,
+            prefill_attention_pairs: ignis_core::PrefillAttentionPairs::Auto,
+            prefill_graphs: ignis_core::vram::PrefillGraphBudget::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(
                 ignis_core::ngram_table::DEFAULT_READ_TIMEOUT_SECS,
@@ -365,6 +374,11 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_dense_activations: config.prefill_dense_activations,
             prefill_dense_format: config.prefill_dense_format,
             prefill_hc_activations: config.prefill_hc_activations,
+            prefill_attention_pairs: config.prefill_attention_pairs,
+            prefill_graphs: ignis_core::vram::PrefillGraphBudget {
+                slots: config.settings().vram.prefill_graph_slots,
+                exec_bytes: config.settings().vram.prefill_graph_exec_bytes,
+            },
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(config.ngram_read_timeout_secs)),
             kv_disk_bytes: config.kv_disk_bytes,
@@ -2202,6 +2216,9 @@ fn flash_next_engine_options(
         // (`EngineShape::prompt_activations`; BF16 and none on every other model).
         prefill_dense_activations,
         prefill_hc_activations,
+        // GitHub #949: Qwen4-35B-A3B's alone (`EngineOptions::for_model`); GitHub #951: the graphs' line.
+        prefill_attention_pairs: shape.prefill_attention_pairs,
+        prefill_graphs: shape.prefill_graphs,
         ..ignis_core::flash_next::EngineOptions::default()
     }
 }
@@ -2421,7 +2438,7 @@ pub(crate) fn flash_next_load(
                 draft_length_graphs: speculation.map_or(0, |s| s.draft_length_graph_bytes(lanes)),
                 // GitHub #878: the execs the leaf keeps of a prompt chunk's graph, one a shape; none
                 // under DFlash2, whose loads graph no chunk (the review of #866).
-                prefill_graphs: ignis_core::vram::prefill_graphs_line(backend),
+                prefill_graphs: options.prefill_graphs.line(backend),
                 lane_state: pool_plan.lane_state_bytes + pool_plan.ngram_conv_bytes,
                 retained_slots: pool_plan.retained_state_bytes,
                 hq_residual_window: pool_plan.hq_residual_bytes,
@@ -3666,6 +3683,8 @@ mod tests {
             prefill_dense_activations: ignis_core::PrefillDenseSwitch::default(),
             prefill_dense_format: ignis_core::PrefillDenseFormat::default(),
             prefill_hc_activations: ignis_core::PrefillHcActivations::Auto,
+            prefill_attention_pairs: ignis_core::PrefillAttentionPairs::Auto,
+            prefill_graphs: ignis_core::vram::PrefillGraphBudget::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::Auto,
             ngram_read_timeout: std::time::Duration::from_secs(1),
             kv_disk_bytes: None,

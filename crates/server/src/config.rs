@@ -383,21 +383,23 @@ pub const DEFAULT_ADAPT_SPARE_TOKENS: u32 = 65_536;
 /// the others (`rtx5090` and `rtxpro6000` give Qwen4-35B-A3B 0).
 pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
 
-/// `--model-prefill-chunk-solo-wait`'s default (GitHub #935): the most a
-/// request arriving while Qwen4-35B-A3B reads a prompt at its solo width waits
-/// for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait
-/// taken as its tokens' (the compute-bound case, the widest it gets). Since
-/// GitHub #946 the fallback of the adaptive solo width: the widest span a
-/// read takes before it has timed one wider than the chunk
-/// (`ignis_core::solo_read::SoloAdapt::fallback`). 200 allows 4,096 on a
-/// 2,048-token chunk, whose chunk took 134-170% of the 2,048-token one's on
-/// the RTX 5090 at a 16 GB card's plan (the mean chunk of a 65,536-token
-/// read, spec #926; a short request's longest wait between tokens with the
-/// prefill chunk itself at each width, finding 2026-12-09), and refuses
-/// 8,192, measured at 231-344% (the same mean chunk; the whole card's wait,
-/// finding 2026-12-08); held with a served reading at #926's end (finding
-/// 2026-12-10, 0.307 to 0.403 s). `rtx-12gb` sets 100.
-pub const DEFAULT_SOLO_WAIT_PERCENT: u32 = 200;
+/// `vram.prefill_graph_slots`' default (GitHub #878, #951): the shapes of a
+/// prompt chunk a Flash-Next program's load keeps a graph's exec of, every
+/// one the leaf keeps.
+pub const DEFAULT_PREFILL_GRAPH_SLOTS: u32 = ignis_core::vram::PREFILL_GRAPH_SLOTS_MAX;
+
+/// `vram.prefill_graph_exec_bytes`' default (GitHub #878): the measured
+/// bytes of an exec and half as much again
+/// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES`).
+pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES;
+
+/// `--model-prefill-chunk-solo-wait`'s default (GitHub #935), a field no
+/// load reads since GitHub #954's review of #946: it was the width ratio of a
+/// prefill chunk a Qwen4-35B-A3B read under the `auto` solo width took before
+/// it had timed a span wider than the chunk, which let a compute-bound card's
+/// span run past `prefill_solo_wait_ms`; the spans' times alone set the width
+/// now. Kept so a configuration that names it still starts.
+pub const RETIRED_SOLO_FALLBACK_PERCENT: u32 = 200;
 
 /// `--model-prefill-solo-wait-ms`'s default (GitHub #946, decision D of spec
 /// #954): the longest a request that arrives while Qwen4-35B-A3B reads a

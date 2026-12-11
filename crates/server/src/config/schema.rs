@@ -824,6 +824,21 @@ config_group! {
         /// either the priority is ignored, and the load's plan line says so.
         context_priority: Percent = super::DEFAULT_CONTEXT_PRIORITY, between(0, 100), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
+        /// The prompt chunk graphs' line of the VRAM plan (GitHub #951): the
+        /// shapes of a prompt chunk the load keeps a graph's exec of, 1 or 2
+        /// (the running one, and the next chunk's of a new shape), each
+        /// planned at `prefill_graph_exec_bytes`. The load holds its execs
+        /// within the line; one that does not fit runs its chunk eagerly. A
+        /// load with a DFlash2 drafter graphs no chunk and plans no line.
+        prefill_graph_slots: Slots = super::DEFAULT_PREFILL_GRAPH_SLOTS,
+            between(1, ignis_core::vram::PREFILL_GRAPH_SLOTS_MAX as i64), EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The device memory one exec of a prompt chunk's graph is planned to
+        /// take on the VRAM plan's line (GitHub #951): 12 MiB, the 8 MiB the
+        /// RTX 5090 measured an instantiation at 2,048 tokens to take at most,
+        /// and half as much again, since the reading moves with what the
+        /// driver already holds. Counted in whole 2 MiB pages.
+        prefill_graph_exec_bytes: Bytes = super::DEFAULT_PREFILL_GRAPH_EXEC_BYTES, at_least(1), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
 

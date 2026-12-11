@@ -1001,6 +1001,54 @@ fn the_prefill_hc_activations_are_auto_unless_named_and_win_over_the_dense_switc
     assert!(err.contains("--model-prefill-hc-activations") && err.contains("follow") && err.contains("int8"), "{err}");
 }
 
+/// GitHub #949 (the review of spec #954): the pairs' field is `auto`, the
+/// card's plan, unless named, from its flag, its environment variable or the
+/// file; Qwen4-35B-A3B's alone; one of the speed options, which turns it
+/// `on` where it is not named, its own field winning. It reaches the load's
+/// engine options, and another model's load reads none.
+#[test]
+fn the_prefill_attention_pairs_are_qwen4s_speed_option() {
+    use ignis_core::PrefillAttentionPairs::{Auto, Off, On};
+    let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_attention_pairs;
+    assert_eq!(qwen4(&config(&[])), Auto);
+    assert_eq!(qwen4(&config(&["--model-prefill-attention-pairs", "OFF"])), Off);
+    let env = env_map(&[("IGNIS_MODEL_PREFILL_ATTENTION_PAIRS", "off")]);
+    assert_eq!(qwen4(&expect_config(resolve(&[], env).expect("resolve"))), Off);
+    let files = MemFiles::with(&[("pairs.yaml", "model:\n  qwen435ba3b:\n    prefill_attention_pairs: on\n")]);
+    assert_eq!(qwen4(&with_files(&["--config", "pairs.yaml"], no_env, &files).unwrap()), On, "the file");
+    assert_eq!(qwen4(&config(&["--speed-options", "on"])), On, "the switch");
+    assert_eq!(qwen4(&config(&["--speed-options", "on", "--model-prefill-attention-pairs", "off"])), Off, "its own field wins");
+    let err = refused(&["--model-prefill-attention-pairs", "4"]);
+    assert!(err.contains("--model-prefill-attention-pairs") && err.contains("auto, on, off"), "{err}");
+    let named = config(&["--model-prefill-attention-pairs", "off"]);
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-attention-pairs") && err.contains(name), "{family:?}: {err}");
+    }
+    let shape = crate::runtime::EngineShape::from(&named.for_family(ModelFamily::Qwen4_35bA3b).unwrap());
+    assert_eq!(shape.prefill_attention_pairs, Off, "the load's shape");
+}
+
+/// GitHub #951 (the review of spec #954): the prompt chunk graphs' line is
+/// two config fields, the graphs kept (1 or 2, every one the leaf keeps by
+/// default) and an exec's planned bytes (12 MiB by default), which reach
+/// the load's shape and so its plan's line and the leaf's bound.
+#[test]
+fn the_prefill_graphs_line_is_two_fields_with_the_measured_defaults() {
+    let budget = |config: &Config| crate::runtime::EngineShape::from(&config.for_family(ModelFamily::Qwen4_35bA3b).unwrap()).prefill_graphs;
+    assert_eq!(budget(&config(&[])), ignis_core::vram::PrefillGraphBudget { slots: 2, exec_bytes: 12 << 20 });
+    assert_eq!(budget(&config(&[])).line(None), 24 << 20);
+    let named = config(&["--vram-prefill-graph-slots", "1", "--vram-prefill-graph-exec-bytes", "16M"]);
+    assert_eq!(budget(&named), ignis_core::vram::PrefillGraphBudget { slots: 1, exec_bytes: 16 << 20 });
+    let env = env_map(&[("IGNIS_VRAM_PREFILL_GRAPH_EXEC_BYTES", "8M")]);
+    let from_env = expect_config(resolve(&[], env).expect("resolve"));
+    assert_eq!(budget(&from_env).exec_bytes, 8 << 20);
+    for (flag, value) in [("--vram-prefill-graph-slots", "3"), ("--vram-prefill-graph-slots", "0"), ("--vram-prefill-graph-exec-bytes", "0")] {
+        let err = refused(&[flag, value]);
+        assert!(err.contains(flag), "{flag} {value}: {err}");
+    }
+}
+
 /// GitHub #944: the mixes' field is Qwen4-35B-A3B's alone, as the dense
 /// switch is, and the speed options leave it as it is.
 #[test]
