@@ -196,9 +196,10 @@ class PrefillGraphs {
   void drop_ahead();
 
   // GitHub #951: at a chunk's start, the card idle: the room a readiness found missing made, the kept
-  // execs but the one readied for `key` destroyed as it needs. A destroy waits for the card's work in
-  // the served process, so none is made while the card works.
-  void make_room(const Key &key);
+  // execs but the one readied for `key` destroyed as it needs, and, when the caller named the span
+  // after it (`next_named`), a slot freed for that span's exec. A destroy waits for the card's work
+  // in the served process, so none is made while the card works.
+  void make_room(const Key &key, bool next_named);
 
   // A chunk whose graph failed ran eagerly and did not fail: the load's graphs are off from now on.
   void fail(const std::string &why);
