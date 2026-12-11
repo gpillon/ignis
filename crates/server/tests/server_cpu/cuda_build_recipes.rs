@@ -397,6 +397,20 @@ fn full_rate_list(repo: &Path) -> Vec<Listed> {
     listed
 }
 
+/// Every `.cu`, `.cuh` and `.h` source under a directory.
+fn kernel_sources(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(kernel_sources(&path));
+        } else if path.extension().is_some_and(|ext| ext == "cu" || ext == "cuh" || ext == "h") {
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// The names of the `__global__` functions of a CUDA source: the identifier
 /// before the first `(` once `__launch_bounds__(..)` is cut out of the
 /// declaration, whichever side of `__global__` it stands on.
@@ -464,7 +478,10 @@ fn the_full_rate_list_holds_every_kernel_of_the_files_it_names() {
         assert!(["mma", "cuda", "exempt", "control"].contains(&line.role.as_str()), "{}: unknown role {}", line.name, line.role);
         assert!(seen.insert(line.name.clone()), "{} is listed twice", line.name);
         match line.role.as_str() {
-            "mma" | "cuda" => assert!(line.file.is_some(), "{}: a covered kernel names its source file", line.name),
+            // A covered kernel names its source file, unless that file holds kernels this list does
+            // not name (#948: the check holds every kernel of the build anyway); the test below
+            // then finds the kernel in the sources.
+            "mma" | "cuda" => {}
             _ => assert!(line.file.is_none(), "{}: only a covered kernel names a source file", line.name),
         }
         if line.role == "exempt" {
@@ -482,6 +499,12 @@ fn the_full_rate_list_holds_every_kernel_of_the_files_it_names() {
     files.sort();
     files.dedup();
     assert!(files.len() >= 3, "the dense prefill, the band and the split conv are named: {files:?}");
+    // A covered kernel with no file is declared by some kernel source: a rename leaves the list.
+    let sources = kernel_sources(&repo.join("kernel/src"));
+    let declared_anywhere: Vec<String> = sources.iter().flat_map(|source| kernels_declared(&read(source))).collect();
+    for line in listed.iter().filter(|line| matches!(line.role.as_str(), "mma" | "cuda") && line.file.is_none()) {
+        assert!(declared_anywhere.contains(&line.name), "mk/full-rate-kernels.txt lists {}, which no kernel source declares", line.name);
+    }
     for file in files {
         let declared = kernels_declared(&read(&repo.join(file)));
         assert!(!declared.is_empty(), "{file} declares no kernel");
@@ -495,6 +518,33 @@ fn the_full_rate_list_holds_every_kernel_of_the_files_it_names() {
             assert!(declared.contains(&line.name), "mk/full-rate-kernels.txt lists {} for {file}, which does not declare it", line.name);
         }
     }
+}
+
+/// #948: the check holds every kernel of the `86` cubin, not only the listed files, and the
+/// two prompt routes of spec #926 that a guard in code keeps off 8.x (`kernel/src/full_rate.h`)
+/// are held by the check too: each has its `cuda` line and is a kernel of its source, and
+/// every kernel of `qsa_sparse.cu` that predates them and runs BF16 MMA is an exception
+/// that names #488.
+#[test]
+fn the_check_holds_every_kernel_and_the_guarded_prompt_routes() {
+    let repo = repo();
+    let listed = full_rate_list(&repo);
+    for (name, file) in [("score_mma_kernel", "kernel/src/flash_next/indexer.cu"), ("pair_prompt_attend_kernel", "kernel/src/flash_next/qsa_sparse.cu")] {
+        let line = listed.iter().find(|line| line.name == name).unwrap_or_else(|| panic!("mk/full-rate-kernels.txt does not list {name}"));
+        assert_eq!(line.role, "cuda", "{name}: held as a CUDA-core kernel, its 8.x code a trap");
+        assert!(kernels_declared(&read(&repo.join(file))).iter().any(|kernel| kernel == name), "{name} is no kernel of {file}");
+    }
+    let sparse = kernels_declared(&read(&repo.join("kernel/src/flash_next/qsa_sparse.cu")));
+    for name in ["attend_kernel", "staged_attend_kernel", "staged_prompt_attend_kernel", "dense_prompt_attend_kernel"] {
+        assert!(sparse.iter().any(|kernel| kernel == name), "{name} is no kernel of qsa_sparse.cu");
+        let line = listed.iter().find(|line| line.name == name).unwrap_or_else(|| panic!("mk/full-rate-kernels.txt does not list {name}"));
+        assert_eq!(line.role, "exempt", "{name}");
+        assert!(line.comment.trim_start().starts_with("#488:"), "{name}: {}", line.comment);
+    }
+    let check = read(&repo.join("mk/cuda-build-check.sh"));
+    assert!(check.contains("r = listed ? role[b] : \"unlisted\""), "the check no longer holds a kernel that is in no line of the list");
+    let selftest = read(&repo.join("mk/cuda-build-check-selftest.sh"));
+    assert!(selftest.contains("a new unlisted f32-accumulate HMMA kernel is refused by name"), "the selftest no longer holds an unlisted kernel");
 }
 
 /// GitHub #862: Qwen4-35B-A3B's trellis file loads on cards older than
