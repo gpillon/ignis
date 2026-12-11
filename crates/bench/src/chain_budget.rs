@@ -1143,7 +1143,9 @@ mod tests {
                 "attention: QSA indexer",
                 &[
                     "void ignis::flash_next::indexer::<unnamed>::score_kernel<(int)16, (int)4>(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, int, float, float *, int)",
-                    "ignis::flash_next::indexer::<unnamed>::select_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
+                    "ignis::flash_next::indexer::<unnamed>::select_passes_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
+                    // GitHub #950: a prompt chunk's select, one read of each row's scores.
+                    "ignis::flash_next::indexer::<unnamed>::select_once_kernel(ignis::flash_next::indexer::<unnamed>::SelectArgs)",
                     "ignis::flash_next::indexer::<unnamed>::queries_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Rope, const __nv_bfloat16 *, const __nv_bfloat16 *, int, int, float)",
                     // GitHub #931: the prompt's scores on the tensor cores.
                     "ignis::flash_next::indexer::<unnamed>::score_mma_kernel(ignis::flash_next::indexer::<unnamed>::RowArgs, ignis::flash_next::indexer::Paged, const __nv_bfloat16 *, float, float *, int)",
