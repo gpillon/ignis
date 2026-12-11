@@ -11,7 +11,10 @@
 //!    decode lanes one chunk of latency instead of the whole span (a 32K
 //!    prompt no longer inserts a multi-second gap into every other lane's
 //!    token stream). While no lane is decode-ready the chunk is the wider
-//!    `solo_chunk_tokens` instead (GitHub #489), chosen anew every advance.
+//!    `solo_chunk_tokens` instead (GitHub #489), chosen anew every advance;
+//!    under `solo_read` (GitHub #946) a read's first span is the prefill
+//!    chunk and each later one as wide as its own timed spans predict within
+//!    a wait bound (`crate::solo_read`).
 //!    A lane is decode-ready from the end of its request's prefill until the
 //!    request ends, holding a lane or waiting for one; a suspended one is
 //!    not, and restored onto a lane it is again.
@@ -272,6 +275,15 @@ pub struct SchedulerConfig {
     /// its prefill scratch for, which is the wider of the two. `None`: every
     /// chunk is `serving_chunk_tokens` wide.
     pub solo_chunk_tokens: Option<u32>,
+    /// How a solo read's spans are cut (GitHub #946,
+    /// [`crate::solo_read::SoloRead`]), on a load whose spans wider than
+    /// the prefill chunk keep the served cut's bits only after a first span
+    /// at the chunk and from a grid (Qwen4-35B-A3B): a read's first span at
+    /// the chunk, its wide ones from the grid, under `auto` each as wide as
+    /// its timed spans predict within a wait bound. A fresh request's first
+    /// call, an overtake's among them, is then at most the chunk wide.
+    /// `None`: every solo chunk is `solo_chunk_tokens` wide.
+    pub solo_read: Option<crate::solo_read::SoloRead>,
     /// The **decode share** (GitHub #306): the part of the model's time the
     /// decoding lanes keep while a prompt prefills. After a chunk that took
     /// `t`, the next chunk waits until they have decoded for
@@ -600,6 +612,7 @@ impl Default for SchedulerConfig {
             // A test that narrows the chunk to drive several of them is not
             // widened behind its back.
             solo_chunk_tokens: None,
+            solo_read: None,
             decode_share: 0.0,
             overtake_share: 0.0,
             overtake_max_passes: DEFAULT_OVERTAKE_MAX_PASSES,
@@ -1014,6 +1027,27 @@ impl ConcreteScheduler {
             config.solo_chunk_tokens,
             config.serving_chunk_tokens
         );
+        // GitHub #946: a solo read's grid, and its adaptive widths each above
+        // the prefill chunk and within the solo width, the fallback between.
+        if let Some(read) = &config.solo_read {
+            assert!(read.grid > 0, "a solo read's grid must be non-zero");
+            if let Some(adapt) = &read.adapt {
+                let (chunk, solo) = (config.serving_chunk_tokens, config.solo_chunk_tokens.unwrap_or(0));
+                assert!(
+                    !adapt.widths.is_empty()
+                        && adapt.widths.windows(2).all(|pair| pair[0] < pair[1])
+                        && adapt.widths.iter().all(|&width| width > chunk && width <= solo),
+                    "the adaptive solo widths ({:?}) must ascend above the prefill chunk ({chunk}) to at most the solo width ({solo})",
+                    adapt.widths
+                );
+                assert!(
+                    (chunk..=solo).contains(&adapt.fallback),
+                    "the solo width's fallback ({}) must be between the prefill chunk ({chunk}) and the solo width ({solo})",
+                    adapt.fallback
+                );
+                assert!(!adapt.wait.is_zero(), "the solo read's wait bound must be non-zero");
+            }
+        }
         assert!(
             (0.0..1.0).contains(&config.decode_share),
             "the decode share must be in [0, 1), got {}",
@@ -1198,7 +1232,8 @@ impl ConcreteScheduler {
     /// 0018): the solo width while no lane is decode-ready, the prefill
     /// chunk while one is. Decided once per advance, before the batch is
     /// built, so the cut and the jobs agree even when admission evicts a
-    /// lane in between.
+    /// lane in between. Under [`SchedulerConfig::solo_read`] (GitHub #946)
+    /// the solo width is the most a lone read's span takes.
     fn chunk_width(&self) -> u32 {
         let narrow = self.config.serving_chunk_tokens;
         match self.config.solo_chunk_tokens {
@@ -5677,8 +5712,14 @@ impl Scheduler for ConcreteScheduler {
         // GitHub #306: no chunk at all while the decode share holds it.
         // GitHub #489: this tick's width, the solo width while no lane is
         // decode-ready, decided before anything below can move a lane.
-        let width = self.chunk_width();
-        let solo = width > self.config.serving_chunk_tokens;
+        // GitHub #946: under a solo read's rules a request enters, fresh or
+        // overtaking, at the prefill chunk, and a call that carries one
+        // request's job alone is cut as that read's next span
+        // (`SoloRead::span_width`) once the batch is known.
+        let solo_width = self.chunk_width();
+        let narrow = self.config.serving_chunk_tokens;
+        let solo_read = solo_width > narrow && self.config.solo_read.is_some();
+        let width = if solo_read { narrow } else { solo_width };
         let held = self.prefill_held();
         // GitHub #771: an overtake under way runs its members' remainders
         // first, back to back, once the decode share's hold is out; its
@@ -5689,8 +5730,11 @@ impl Scheduler for ConcreteScheduler {
         let batch: Vec<usize> = match (remainder, active) {
             (Some(members), _) => members,
             // GitHub #769: at the holder's chunk boundary an overtake may run
-            // instead, its call carrying its members alone.
-            (None, Some(idx)) => self.overtake_at(idx, width, &mut events).unwrap_or_else(|| vec![idx]),
+            // instead, its call carrying its members alone. GitHub #946: its
+            // members, up to the solo width in all, read their first span at
+            // the chunk and their remainders back to back as spans of their
+            // own reads (`overtake_remainder`).
+            (None, Some(idx)) => self.overtake_at(idx, solo_width, &mut events).unwrap_or_else(|| vec![idx]),
             (None, None) => {
                 let mut b: Vec<usize> = self
                     .requests
@@ -5706,6 +5750,18 @@ impl Scheduler for ConcreteScheduler {
                 self.claim_and_admit(b, width, EntryRules::FRESH_BATCH, &mut events)
             }
         };
+        // GitHub #946: a lone job's span is its read's: the prefill chunk
+        // first, then as wide as its timed spans allow. A call shared by
+        // several jobs is no read's span alone: each at the prefill chunk.
+        let width = match (self.config.solo_read.as_ref().filter(|_| solo_read), batch.as_slice()) {
+            (Some(read), &[i]) => {
+                let r = &self.requests[i];
+                let left = r.input.tokens.len() as u32 - r.prefill_progress;
+                read.span_width(narrow, solo_width, r.prefill_progress, left, &r.span_times)
+            }
+            _ => width,
+        };
+        let solo = width > narrow;
         // P4-10 (GitHub #126) — one publisher per prompt head per batch.
         //
         // Two requests with the same prompt arriving before either has
@@ -6101,6 +6157,11 @@ impl Scheduler for ConcreteScheduler {
                             r.advance(RequestState::Prefilling);
                         }
                         r.prefill_progress += job.tokens.len() as u32;
+                        // GitHub #946: a call that carried this request's job
+                        // alone is a span of its read, timed.
+                        if jobs.len() == 1 {
+                            r.span_times.record(job.tokens.len() as u32, took);
+                        }
                         // GitHub #238: a decision's answer, off the one
                         // chunk that asked for it. Held on the request
                         // rather than emitted here, because a decision
