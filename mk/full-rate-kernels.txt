@@ -76,6 +76,7 @@ cuda     router_logits_mma_kernel         kernel/src/moe_router_mma.cu  # #930: 
 # the check holds every kernel of every file anyway (#948).
 cuda     score_mma_kernel                 # #931: the QSA indexer's tensor-core scores, Blackwell's route; its 8.x code a trap
 cuda     pair_prompt_attend_kernel        # #932: the sparse attend's Pairs form, Blackwell's route; its 8.x code a trap
+cuda     union_prompt_attend_kernel       # #949: the sparse attend's Union form, Blackwell's route; its 8.x code a trap
 
 # The 27B's MTP head on 8.x (spec #618, #627): its own steps on the CUDA cores,
 # its W8G32 matrices on the vendored SIMT route up to 8 tokens and on our
