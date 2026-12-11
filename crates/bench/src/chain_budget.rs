@@ -1245,6 +1245,8 @@ mod tests {
                     "void <unnamed>::f6_gemv_kernel<(int)0, (int)2, (int)4>(const __nv_bfloat16 *, int, <unnamed>::Segments, <unnamed>::F6Weight, int)",
                     // The shared expert's activations quantized, as the speed options' baseline read of #947 named it.
                     "ignis::flash_next::<unnamed>::quantize_rows(const __nv_bfloat16 *, int, int, unsigned char *, float *)",
+                    // GitHub #957, round 2: its persistent form, the five dense products' route.
+                    "void ignis_image::<unnamed>::gemm_w8a8_kernel_persistent<(int)0, (int)0>(ignis_image::<unnamed>::GemmPersistentArgs)",
                 ],
             ),
             (
@@ -1327,6 +1329,8 @@ mod tests {
         // memory's bandwidth; one "dense matrices in FP8" in the tables either way.
         let dense = families[6].1;
         assert_eq!([3, 4, 5, 6].map(|i| entry_of(dense[i]).1), [Class::Compute, Class::Memory, Class::Memory, Class::Memory]);
+        // GitHub #957, round 2: so is its persistent form.
+        assert_eq!(entry_of(dense[7]).1, Class::Compute);
         assert_eq!(group_names().iter().filter(|g| **g == "dense matrices in FP8").count(), 1);
         // The GDN prefill's group comes before the layers' own kernels it is apart from.
         let names = group_names();
