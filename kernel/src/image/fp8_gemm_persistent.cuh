@@ -15,7 +15,7 @@
 //               An SM sub-partition holds its warps' registers in its own quarter of the file (16,384), so
 //               a loader warp beside two multiplying warps caps all three at 168 registers: the
 //               multiplying warps' 128 accumulators and double-buffered fragments then spill. The loaders
-//               give theirs back (setmaxnreg: 40), the multiplying warps take them (232), as the 12 warps'
+//               give theirs back (setmaxnreg: 56), the multiplying warps take them (224), as the 12 warps'
 //               launch (168 each) and the SM's 65,536 registers allow.
 //   ring        `stages` stages (the plan's: as many as the SM's shared memory holds), each with a full
 //               barrier (the loaders' 128 threads' cp.async.mbarrier.arrive) and an empty one (each
@@ -46,6 +46,8 @@
 
 #include "../launch_plan.h"
 
+#include <type_traits>
+
 namespace ignis_image {
 namespace {
 
@@ -53,7 +55,7 @@ namespace {
 using GemmPersistentConfig = TileConfig<128, 256, 64, 4, 2, 4, 1>;
 constexpr int kLoaderThreads = 128;
 constexpr int kPersistentThreads = GemmPersistentConfig::THREADS + kLoaderThreads;
-constexpr int kLoaderRegisters = 40, kMultiplierRegisters = 232;  // setmaxnreg's, multiples of 8
+constexpr int kLoaderRegisters = 56, kMultiplierRegisters = 224;  // setmaxnreg's, multiples of 8
 static_assert(kLoaderThreads * kLoaderRegisters + GemmPersistentConfig::THREADS * kMultiplierRegisters <= 65536 &&
                   32 * (kLoaderRegisters + 2 * kMultiplierRegisters) <= 16384,
               "the SM's registers and each sub-partition's quarter: one loader and two multiplying warps");
@@ -123,8 +125,9 @@ struct PersistentWalk {
       : balanced(balanced_), slabs(slabs_), rows(rows_), m_tiles(m_tiles_), n_tiles(n_tiles_) {
     const int ctas = static_cast<int>(gridDim.x), i = static_cast<int>(blockIdx.x);
     if (balanced != 0) {
-      at = static_cast<int>(static_cast<int64_t>(i) * work / ctas);
-      end = static_cast<int>(static_cast<int64_t>(i + 1) * work / ctas);
+      // 32-bit: the launch holds ctas x work below 2^31 (a 64-bit division is a call, which spills).
+      at = static_cast<int>(static_cast<uint32_t>(i * work) / static_cast<uint32_t>(ctas));
+      end = static_cast<int>(static_cast<uint32_t>((i + 1) * work) / static_cast<uint32_t>(ctas));
     } else {
       at = i;
       end = work;
@@ -278,16 +281,26 @@ __global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persis
   int slot = 0;
   uint32_t phase = 0;
   for (int local = 0; walk.next(tile); ++local) {
-    // This warp's groups of the tile: the first `mine` of column + 4 j.
-    const int mine = tile.groups > column ? min(kWarpGroups, (tile.groups - column + 3) / 4) : 0;
-    auto load_frags = [&](int at, int ks, uint32_t (&af)[C::MI][4], uint32_t (&bf)[C::NI][2]) {
-      const uint8_t *sa = stage_a(at);
-      const uint8_t *sb = stage_b(at);
+    const int b = local & 1;
+    // The tile's origin, and the ring's slot and phase at its first stage, as values: the bodies below
+    // write nothing through a reference (a written capture would live in local memory).
+    const int m0 = tile.m0, n0 = tile.n0;
+    const int first_slot = slot;
+    const uint32_t first_phase = phase;
+    // The tile on this warp's NJ groups (column + 4 j, j < NJ): a compile-time count, so a narrower tile
+    // issues fewer MMAs (the first build predicated them off, and a narrower tile then took a full one's
+    // time: #957's r2/s1 capture).
+    const auto tile_body = [&](auto groups_constant) {
+      constexpr int NJ = decltype(groups_constant)::value;
+      auto load_frags = [&](int at, int ks, uint32_t (&af)[C::MI][4], uint32_t (&bf)[C::NI][2]) {
+        const uint8_t *sa = stage_a(at);
+        const uint8_t *sb = stage_b(at);
+        if constexpr (NJ > 0) {
 #pragma unroll
-      for (int mi = 0; mi < C::MI; ++mi) ldmatrix_x4(af[mi], sa + swz<C::BK>(a_row + mi * 16, 2 * ks + a_half));
+          for (int mi = 0; mi < C::MI; ++mi) ldmatrix_x4(af[mi], sa + swz<C::BK>(a_row + mi * 16, 2 * ks + a_half));
+        }
 #pragma unroll
-      for (int j = 0; j < kWarpGroups; ++j) {
-        if (j < mine) {
+        for (int j = 0; j < NJ; ++j) {
           uint32_t r[4];
           ldmatrix_x4(r, sb + swz<C::BK>((column + 4 * j) * kGroupOutputs + b_row, 2 * ks + b_half));
           bf[2 * j][0] = r[0];
@@ -295,119 +308,131 @@ __global__ void __launch_bounds__(kPersistentThreads, 1) gemm_w8a8_kernel_persis
           bf[2 * j + 1][0] = r[2];
           bf[2 * j + 1][1] = r[3];
         }
-      }
-    };
-    float acc[C::MI][C::NI][4] = {};
-    uint32_t af[2][C::MI][4];
-    uint32_t bf[2][C::NI][2];
-    mbar_wait(&full[slot], phase);
-    load_frags(slot, 0, af[0], bf[0]);
-    for (int kt = 0; kt < k_tiles; ++kt) {
-      const int at = slot;
+      };
+      float acc[C::MI][C::NI][4] = {};
+      uint32_t af[2][C::MI][4];
+      uint32_t bf[2][C::NI][2];
+      int slot = first_slot;
+      uint32_t phase = first_phase;
+      mbar_wait(&full[slot], phase);
+      load_frags(slot, 0, af[0], bf[0]);
+      for (int kt = 0; kt < k_tiles; ++kt) {
+        const int at = slot;
 #pragma unroll
-      for (int ks = 0; ks < C::KSTEPS; ++ks) {
-        if (ks + 1 < C::KSTEPS) {
-          load_frags(at, ks + 1, af[(ks + 1) & 1], bf[(ks + 1) & 1]);
-        } else {
-          // The stage's last ldmatrix is behind this warp: its slot is free for the loader. The next
-          // stage's first fragments load under this step's MMAs.
-          __syncwarp();
-          if (lane == 0) mbar_arrive(&empty[at]);
-          if (++slot == stages) {
-            slot = 0;
-            phase ^= 1;
+        for (int ks = 0; ks < C::KSTEPS; ++ks) {
+          if (ks + 1 < C::KSTEPS) {
+            load_frags(at, ks + 1, af[(ks + 1) & 1], bf[(ks + 1) & 1]);
+          } else {
+            // The stage's last ldmatrix is behind this warp: its slot is free for the loader. The next
+            // stage's first fragments load under this step's MMAs.
+            __syncwarp();
+            if (lane == 0) mbar_arrive(&empty[at]);
+            if (++slot == stages) {
+              slot = 0;
+              phase ^= 1;
+            }
+            if (kt + 1 < k_tiles) {
+              mbar_wait(&full[slot], phase);
+              load_frags(slot, 0, af[(ks + 1) & 1], bf[(ks + 1) & 1]);
+            }
           }
-          if (kt + 1 < k_tiles) {
-            mbar_wait(&full[slot], phase);
-            load_frags(slot, 0, af[(ks + 1) & 1], bf[(ks + 1) & 1]);
-          }
-        }
 #pragma unroll
-        for (int mi = 0; mi < C::MI; ++mi) {
+          for (int mi = 0; mi < C::MI; ++mi) {
 #pragma unroll
-          for (int j = 0; j < kWarpGroups; ++j) {
-            if (j < mine) {
+            for (int j = 0; j < NJ; ++j) {
               mma_e4m3_mx_unit_f32(acc[mi][2 * j], af[ks & 1][mi], bf[ks & 1][2 * j]);
               mma_e4m3_mx_unit_f32(acc[mi][2 * j + 1], af[ks & 1][mi], bf[ks & 1][2 * j + 1]);
             }
           }
         }
       }
-    }
 
-    // The sized epilogue's operations, its scales from the tile's buffer (loaded with its first stage).
-    const int b = local & 1;
-    if constexpr (PROBE != 2) {
-      const float *as = tile_a_scale(b);
-      const __nv_bfloat16 *bs = tile_b_scale(b);
-      const int gq = lane >> 2, t = lane & 3;
-      float sa[C::MI][2];
-#pragma unroll
-      for (int mi = 0; mi < C::MI; ++mi) {
-#pragma unroll
-        for (int hh = 0; hh < 2; ++hh) sa[mi][hh] = as[half * C::WARP_M + mi * 16 + gq + hh * 8];
-      }
-#pragma unroll
-      for (int j = 0; j < kWarpGroups; ++j) {
-        if (j >= mine) continue;
-        const int group_col = (column + 4 * j) * kGroupOutputs;  // the group's first output in the tile
-        float w[2][2];
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162 *>(bs + group_col + e * 8 + 2 * t);
-          w[e][0] = __low2float(w2);
-          w[e][1] = __high2float(w2);
-        }
+      // The sized epilogue's operations, its scales from the tile's buffer (loaded with its first stage).
+      if constexpr (PROBE != 2 && NJ > 0) {
+        const float *as = tile_a_scale(b);
+        const __nv_bfloat16 *bs = tile_b_scale(b);
+        const int gq = lane >> 2, t = lane & 3;
+        float sa[C::MI][2];
 #pragma unroll
         for (int mi = 0; mi < C::MI; ++mi) {
 #pragma unroll
-          for (int hh = 0; hh < 2; ++hh) {
-            const int row = tile.m0 + half * C::WARP_M + mi * 16 + gq + hh * 8;
-            const float s = sa[mi][hh];
-            float v[2][2];
+          for (int hh = 0; hh < 2; ++hh) sa[mi][hh] = as[half * C::WARP_M + mi * 16 + gq + hh * 8];
+        }
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-              v[e][0] = __fmul_rn(__fmul_rn(acc[mi][2 * j + e][2 * hh], s), w[e][0]);
-              v[e][1] = __fmul_rn(__fmul_rn(acc[mi][2 * j + e][2 * hh + 1], s), w[e][1]);
-            }
-            const std::size_t at = static_cast<std::size_t>(row) * rows + tile.n0 + group_col;
-            if constexpr (MODE == kYF32) {
-              if (row < tokens) {
+        for (int j = 0; j < NJ; ++j) {
+          const int group_col = (column + 4 * j) * kGroupOutputs;  // the group's first output in the tile
+          float w[2][2];
 #pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                  *reinterpret_cast<float2 *>(static_cast<float *>(y) + at + e * 8 + 2 * t) =
-                      make_float2(v[e][0], v[e][1]);
-                }
+          for (int e = 0; e < 2; ++e) {
+            const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162 *>(bs + group_col + e * 8 + 2 * t);
+            w[e][0] = __low2float(w2);
+            w[e][1] = __high2float(w2);
+          }
+#pragma unroll
+          for (int mi = 0; mi < C::MI; ++mi) {
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+              const int row = m0 + half * C::WARP_M + mi * 16 + gq + hh * 8;
+              const float s = sa[mi][hh];
+              float v[2][2];
+#pragma unroll
+              for (int e = 0; e < 2; ++e) {
+                v[e][0] = __fmul_rn(__fmul_rn(acc[mi][2 * j + e][2 * hh], s), w[e][0]);
+                v[e][1] = __fmul_rn(__fmul_rn(acc[mi][2 * j + e][2 * hh + 1], s), w[e][1]);
               }
-            } else {
-              // The row's 16 BF16 outputs of the group as four 8-byte stores, whole 32-byte sectors: lanes t
-              // and t ^ 1 swap a pair, so an even lane holds outputs 2t .. 2t + 3 and an odd one
-              // 8 + 2t - 2 .. 8 + 2t + 1 (the same values, rounded as the sized epilogue rounds them).
-              const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0][0], v[0][1]);
-              const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[1][0], v[1][1]);
-              const uint32_t u0 = *reinterpret_cast<const uint32_t *>(&p0);
-              const uint32_t u1 = *reinterpret_cast<const uint32_t *>(&p1);
-              const bool odd = (t & 1) != 0;
-              const uint32_t got = __shfl_xor_sync(0xFFFFFFFFu, odd ? u0 : u1, 1);
-              const uint2 pair = odd ? make_uint2(got, u1) : make_uint2(u0, got);
-              const int first = odd ? 8 + 2 * t - 2 : 2 * t;
-              if (row < tokens) {
-                *reinterpret_cast<uint2 *>(static_cast<__nv_bfloat16 *>(y) + at + first) = pair;
+              const std::size_t at = static_cast<std::size_t>(row) * rows + n0 + group_col;
+              if constexpr (MODE == kYF32) {
+                if (row < tokens) {
+#pragma unroll
+                  for (int e = 0; e < 2; ++e) {
+                    *reinterpret_cast<float2 *>(static_cast<float *>(y) + at + e * 8 + 2 * t) =
+                        make_float2(v[e][0], v[e][1]);
+                  }
+                }
+              } else {
+                // The row's 16 BF16 outputs of the group as four 8-byte stores, whole 32-byte sectors:
+                // lanes t and t ^ 1 swap a pair, so an even lane holds outputs 2t .. 2t + 3 and an odd one
+                // 8 + 2t - 2 .. 8 + 2t + 1 (the same values, rounded as the sized epilogue rounds them).
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0][0], v[0][1]);
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[1][0], v[1][1]);
+                const uint32_t u0 = *reinterpret_cast<const uint32_t *>(&p0);
+                const uint32_t u1 = *reinterpret_cast<const uint32_t *>(&p1);
+                const bool odd = (t & 1) != 0;
+                const uint32_t got = __shfl_xor_sync(0xFFFFFFFFu, odd ? u0 : u1, 1);
+                const uint2 pair = odd ? make_uint2(got, u1) : make_uint2(u0, got);
+                const int first = odd ? 8 + 2 * t - 2 : 2 * t;
+                if (row < tokens) {
+                  *reinterpret_cast<uint2 *>(static_cast<__nv_bfloat16 *>(y) + at + first) = pair;
+                }
               }
             }
           }
         }
-      }
-    } else {
-      // The ceiling's sink: every accumulator summed, stored where no value reaches, so no MMA is dropped.
-      float sum = 0.0f;
+      } else if constexpr (PROBE == 2 && NJ > 0) {
+        // The ceiling's sink: every accumulator summed, stored where no value reaches, so no MMA is dropped.
+        float sum = 0.0f;
 #pragma unroll
-      for (int mi = 0; mi < C::MI; ++mi) {
+        for (int mi = 0; mi < C::MI; ++mi) {
 #pragma unroll
-        for (int ni = 0; ni < C::NI; ++ni) sum += acc[mi][ni][0] + acc[mi][ni][1] + acc[mi][ni][2] + acc[mi][ni][3];
+          for (int ni = 0; ni < 2 * NJ; ++ni) sum += acc[mi][ni][0] + acc[mi][ni][1] + acc[mi][ni][2] + acc[mi][ni][3];
+        }
+        if (sum == -1.0e-30f) static_cast<float *>(y)[tid] = sum;
       }
-      if (sum == -1.0e-30f) static_cast<float *>(y)[tid] = sum;
+    };
+    // This warp's groups of the tile: the first `mine` of column + 4 j.
+    const int mine = tile.groups > column ? min(kWarpGroups, (tile.groups - column + 3) / 4) : 0;
+    static_assert(kWarpGroups == 4, "one body for each count of a warp's groups");
+    switch (mine) {
+      case 4: tile_body(std::integral_constant<int, 4>{}); break;
+      case 3: tile_body(std::integral_constant<int, 3>{}); break;
+      case 2: tile_body(std::integral_constant<int, 2>{}); break;
+      case 1: tile_body(std::integral_constant<int, 1>{}); break;
+      default: tile_body(std::integral_constant<int, 0>{}); break;
     }
+    // The ring after the tile's k_tiles stages.
+    const int passed = first_slot + k_tiles;
+    slot = passed % stages;
+    phase = first_phase ^ (static_cast<uint32_t>(passed / stages) & 1u);
     __syncwarp();
     if (lane == 0) mbar_arrive(&scales_free[b]);
   }
@@ -430,6 +455,9 @@ int32_t gemm_w8a8_persistent_launch(const char *op, const void *weight, uint32_t
   if (const char *why = plan::current_device_record(&card)) return fail(std::string(op) + ": " + why);
   const plan::Fp8PersistentPlan pl = plan::fp8_persistent_plan(card, ctas_per_sm, tokens, rows, balanced);
   if (pl.ctas == 0) return fail(std::string(op) + ": the persistent form does not run on this card");
+  if (static_cast<uint64_t>(pl.ctas) * pl.work >= 0x80000000ull) {
+    return fail(std::string(op) + ": the shape is too large for the persistent form");
+  }
   p.stages = pl.stages;
   p.balanced = balanced ? 1 : 0;
   p.work = static_cast<int>(pl.work);

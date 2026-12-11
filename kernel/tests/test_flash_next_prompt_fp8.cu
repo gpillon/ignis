@@ -38,7 +38,8 @@
 //               in stride and balanced, and the route under the measurement switch
 //               IGNIS_FP8_W8A8_PERSISTENT=1 (the persistent form) too; another value fails the call, naming it.
 //               IGNIS_DENSE_FP8_TIMING=1, alone: the timed session (dense_timing; `chunk`, its CHUNK rows
-//               alone); IGNIS_DENSE_FP8_PROFILE=1, alone: each of their kernels once at 2,048 and 4,096
+//               alone; round 2's `power`, long arms for the clock and power each runs at, dense_power);
+//               IGNIS_DENSE_FP8_PROFILE=1, alone: each of their kernels once at 2,048 and 4,096
 //               rows, for a profiler (round 2: the persistent form's ceilings among them). With IGNIS_SHARED_FP8_TIMING or _PROFILE beside it, the shared
 //               expert's runs after it in the same invocation.
 //
@@ -84,9 +85,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -1463,8 +1467,9 @@ void persistent_case(ninfer::DeviceArena &scratch) {
 //          round 2: the persistent form's balanced walk loading nothing (`noload`), loading and storing
 //          nothing (`ceiling`), and on 36 CTAs (`cta36`, a 36-SM card's grid on this card's L2 and DRAM);
 //   CHUNK  a chunk's five products in order (30 GDN layers' qkv, z, out and 10 attention layers' q, o,
-//          each its own weights), before, on the grid's tiles (round 1's route: quantize + the tile
-//          IGNIS_IMAGE_TILE_PICK_GRID gives) and now, at 2,048 and 4,096 rows: the stage's time;
+//          each its own weights), at 2,048 and 4,096 rows, the stage's time: before, and quantize + the
+//          GEMM on the grid's tile (IGNIS_IMAGE_TILE_PICK_GRID: round 1's route), on the persistent form in
+//          stride and on the persistent form balanced, each tile named;
 //   STAGE  ignis_f6_to_fp8 on each six-bit shape the prompt stages (one launch), for the six-bit
 //          staging's share before and after GitHub #957's staged-once placement.
 // IGNIS_DENSE_FP8_TIMING=chunk: the CHUNK rows alone (a fix's measurement again).
@@ -1565,22 +1570,20 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
       upload(dx, x);
       cuda_ok(cudaDeviceSynchronize(), "sync");
       std::vector<double> before, grid, route, stride;
-      // 0 before, 1 the grid's tiles (round 1's route), 2 now (the route), 3 the persistent form in stride.
+      // 0 before, 1 the grid's tiles (round 1's route), 2 the persistent form balanced, 3 in stride.
       const auto chunk_ms = [&](int arm) {
         cudaGraph_t graph = nullptr;
         cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
         int32_t rc = 0;
         for (const auto &c : calls) {
-          if (arm == 2) {
-            const fn::Linear w{c.second, c.first->rows, c.first->cols, fn::WeightFormat::Fp8RowScale};
-            rc |= fn::fn_linear(w, dx.p, tokens, dy.p, false, scratch, stream, 0, true);
-          } else if (arm == 1 || arm == 3) {
+          if (arm != 0) {
             const auto t = static_cast<uint32_t>(tokens), cols = static_cast<uint32_t>(c.first->cols);
+            const uint32_t tile = arm == 1   ? IGNIS_IMAGE_TILE_PICK_GRID
+                                  : arm == 2 ? IGNIS_IMAGE_TILE_PERSISTENT_BALANCED
+                                             : IGNIS_IMAGE_TILE_PERSISTENT;
             rc |= ignis_image_quantize_tokens(dx.p, t, cols, xc.p, static_cast<float *>(xs.p), stream);
             rc |= ignis_image_gemm_w8a8_sized(c.second, static_cast<uint32_t>(c.first->rows), cols, xc.p,
-                                              static_cast<const float *>(xs.p), t, dy.p, 0,
-                                              arm == 1 ? IGNIS_IMAGE_TILE_PICK_GRID : IGNIS_IMAGE_TILE_PERSISTENT, 0,
-                                              stream);
+                                              static_cast<const float *>(xs.p), t, dy.p, 0, tile, 0, stream);
           } else {
             rc |= dense_oracle(c.second, c.first->rows, c.first->cols, dx.p, tokens, xc.p, static_cast<float *>(xs.p), dy.p,
                                false, stream);
@@ -1611,7 +1614,7 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
       }
       const Spread b = spread_of(before), gr = spread_of(grid), n = spread_of(route), st = spread_of(stride);
       std::printf("  CHUNK %5d rows, the five products of 40 layers (%zu calls): before %.3f [%.3f..%.3f]  grid %.3f "
-                  "[%.3f..%.3f]  now %.3f [%.3f..%.3f]  stride %.3f [%.3f..%.3f] ms\n",
+                  "[%.3f..%.3f]  balanced %.3f [%.3f..%.3f]  stride %.3f [%.3f..%.3f] ms\n",
                   tokens, calls.size(), b.median, b.low, b.high, gr.median, gr.low, gr.high, n.median, n.low, n.high,
                   st.median, st.low, st.high);
     }
@@ -1647,6 +1650,154 @@ void dense_timing(ninfer::DeviceArena &scratch, bool chunk_only) {
       }
       const Spread sp = spread_of(ms);
       std::printf("  STAGE %-18s [%d,%d] %.4f [%.4f..%.4f] ms\n", sh.name, sh.rows, sh.cols, sp.median, sp.low, sp.high);
+    }
+  }
+  cudaStreamDestroy(stream);
+  cudaEventDestroy(t0);
+  cudaEventDestroy(t1);
+}
+
+// The local time, as nvidia-smi's CSV prints it (2026/12/11 07:05:36.681), to align its samples.
+std::string local_time_ms() {
+  const auto now = std::chrono::system_clock::now();
+  const std::time_t secs = std::chrono::system_clock::to_time_t(now);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+  std::tm tm{};
+#ifdef _WIN32
+  localtime_s(&tm, &secs);
+#else
+  localtime_r(&secs, &tm);
+#endif
+  char text[40];
+  std::strftime(text, sizeof text, "%Y/%m/%d %H:%M:%S", &tm);
+  char out[48];
+  std::snprintf(out, sizeof out, "%s.%03d", text, static_cast<int>(ms));
+  return out;
+}
+
+// IGNIS_DENSE_FP8_TIMING=power: GitHub #957, round 2's long arms, for the SM clock and the board power
+// each arm runs at (nvidia-smi beside it, its samples aligned by the local times printed). Each arm
+// replays its graph for at least 2 s after 1.5 s idle, in the order A B C A B C:
+//   POWER  a 2,048-row chunk's five products (quantize + the GEMM, each tile named): the grid's tile,
+//          the persistent form in stride, balanced;
+//   SWEEP  GDN qkv at 2,048 rows on the persistent form in stride, its grid held to 36, 72, 108, 144 and
+//          170 CTAs (a call of 20, replayed): a busy SM's rate as fewer SMs share the card's power and L2.
+void dense_power(ninfer::DeviceArena &scratch) {
+  (void)scratch;
+  const int32_t persistent_ctas = persistent_measured_prepare();
+  cudaStream_t stream = nullptr;
+  cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
+  cudaEvent_t t0, t1;
+  cuda_ok(cudaEventCreate(&t0), "event");
+  cuda_ok(cudaEventCreate(&t1), "event");
+  const int32_t tokens = 2048;
+  const auto t = static_cast<uint32_t>(tokens);
+  Device dx(static_cast<std::size_t>(tokens) * 4096 * 2), xc(static_cast<std::size_t>(tokens) * 4096),
+      xs(static_cast<std::size_t>(tokens) * 4), dy(static_cast<std::size_t>(tokens) * 8192 * 2);
+  upload(dx, activations(tokens, 4096, 0x957DU));
+  // A chunk's weights, each layer's its own, as dense_timing's CHUNK.
+  std::vector<std::unique_ptr<Device>> weights;
+  std::vector<std::pair<const DenseShape *, const void *>> calls;
+  std::vector<uint8_t> payloads[3];
+  for (int sh = 0; sh < 3; ++sh) {
+    std::vector<uint8_t> codes;
+    std::vector<double> wscale;
+    payloads[sh] = fp8_payload(kDenseShapes[sh].rows, kDenseShapes[sh].cols, 0x957CU + static_cast<uint32_t>(sh), codes, wscale);
+  }
+  for (int layer = 0; layer < 40; ++layer) {
+    const bool attention = (layer + 1) % 4 == 0;
+    for (int sh : attention ? std::vector<int>{0, 2} : std::vector<int>{0, 1, 2}) {
+      weights.push_back(std::make_unique<Device>(payloads[sh].size()));
+      upload(*weights.back(), payloads[sh]);
+      calls.emplace_back(&kDenseShapes[sh], weights.back()->p);
+    }
+  }
+  const auto graph_of = [&](const std::function<int32_t()> &capture) {
+    cudaGraph_t graph = nullptr;
+    cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    const int32_t rc = capture();
+    cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+    check(rc == 0, "power: the arm captures");
+    cudaGraphExec_t exec = nullptr;
+    cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    cudaGraphDestroy(graph);
+    return exec;
+  };
+  const auto chunk_graph = [&](uint32_t tile) {
+    return graph_of([&] {
+      int32_t rc = 0;
+      for (const auto &c : calls) {
+        const auto cols = static_cast<uint32_t>(c.first->cols);
+        rc |= ignis_image_quantize_tokens(dx.p, t, cols, xc.p, static_cast<float *>(xs.p), stream);
+        rc |= ignis_image_gemm_w8a8_sized(c.second, static_cast<uint32_t>(c.first->rows), cols, xc.p,
+                                          static_cast<const float *>(xs.p), t, dy.p, 0, tile, 0, stream);
+      }
+      return rc;
+    });
+  };
+  // One arm: 1.5 s idle, then its graph replayed for at least 2 s; the time per replay.
+  const auto long_arm = [&](const char *kind, const std::string &name, cudaGraphExec_t exec, double per_replay_flop) {
+    cuda_ok(cudaGraphLaunch(exec, stream), "warm-up");
+    cuda_ok(cudaStreamSynchronize(stream), "sync");
+    cuda_ok(cudaEventRecord(t0, stream), "event");
+    cuda_ok(cudaGraphLaunch(exec, stream), "probe");
+    cuda_ok(cudaEventRecord(t1, stream), "event");
+    cuda_ok(cudaEventSynchronize(t1), "sync");
+    float one = 0;
+    cuda_ok(cudaEventElapsedTime(&one, t0, t1), "elapsed");
+    const int replays = std::max(1, static_cast<int>(std::ceil(2000.0 / std::max(one, 0.001F))));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    const std::string start = local_time_ms();
+    cuda_ok(cudaEventRecord(t0, stream), "event");
+    for (int i = 0; i < replays; ++i) cuda_ok(cudaGraphLaunch(exec, stream), "launch");
+    cuda_ok(cudaEventRecord(t1, stream), "event");
+    cuda_ok(cudaEventSynchronize(t1), "sync");
+    const std::string end = local_time_ms();
+    float elapsed = 0;
+    cuda_ok(cudaEventElapsedTime(&elapsed, t0, t1), "elapsed");
+    const double ms = elapsed / replays;
+    std::printf("  %s %-24s start %s end %s replays %d  %.4f ms a replay  %.1f TFLOPS\n", kind, name.c_str(), start.c_str(),
+                end.c_str(), replays, ms, per_replay_flop / (ms * 1e-3) / 1e12);
+    std::fflush(stdout);
+  };
+  double chunk_flop = 0;
+  for (const auto &c : calls) chunk_flop += 2.0 * tokens * c.first->rows * c.first->cols;
+  const struct {
+    const char *name;
+    uint32_t tile;
+  } arms[] = {{"grid", IGNIS_IMAGE_TILE_PICK_GRID}, {"stride", IGNIS_IMAGE_TILE_PERSISTENT},
+              {"balanced", IGNIS_IMAGE_TILE_PERSISTENT_BALANCED}};
+  cudaGraphExec_t execs[3];
+  for (int a = 0; a < 3; ++a) execs[a] = chunk_graph(arms[a].tile);
+  std::printf("dense products, long arms (power), %d rows, %.4f TFLOP a chunk\n", tokens, chunk_flop / 1e12);
+  for (int round = 0; round < 2; ++round) {
+    for (int a = 0; a < 3; ++a) long_arm("POWER", arms[a].name, execs[a], chunk_flop);
+  }
+  for (cudaGraphExec_t exec : execs) cudaGraphExecDestroy(exec);
+  // The sweep: GDN qkv at 2,048 rows, a ring of weights twice the L2 as DENSE's.
+  const DenseShape &qkv = kDenseShapes[0];
+  std::vector<uint8_t> codes;
+  std::vector<double> wscale;
+  const auto payload = fp8_payload(qkv.rows, qkv.cols, 0x957AU, codes, wscale);
+  const int ring_count = std::max(2, static_cast<int>((2 * static_cast<std::size_t>(device_l2_bytes())) / payload.size()) + 1);
+  const WeightRing ring(payload, ring_count);
+  cuda_ok(ignis_image_quantize_tokens(dx.p, t, static_cast<uint32_t>(qkv.cols), xc.p, static_cast<float *>(xs.p), stream) == 0
+              ? cudaSuccess
+              : cudaErrorUnknown,
+          "power: the sweep's codes");
+  const double call_flop = 2.0 * tokens * qkv.rows * qkv.cols;
+  for (int round = 0; round < 2; ++round) {
+    for (uint32_t cap : {36u, 72u, 108u, 144u, 170u}) {
+      cudaGraphExec_t exec = graph_of([&] {
+        int32_t rc = 0;
+        for (int i = 0; i < 20; ++i) {
+          rc |= persistent_measured<0>(ring.at(i), static_cast<uint32_t>(qkv.rows), static_cast<uint32_t>(qkv.cols), xc.p,
+                                       static_cast<const float *>(xs.p), t, dy.p, persistent_ctas, false, cap, stream);
+        }
+        return rc;
+      });
+      long_arm("SWEEP", "stride qkv on " + std::to_string(cap) + " CTAs", exec, 20 * call_flop);
+      cudaGraphExecDestroy(exec);
     }
   }
   cudaStreamDestroy(stream);
@@ -1707,12 +1858,15 @@ int main() {
   const char *dense_profile_mode = std::getenv("IGNIS_DENSE_FP8_PROFILE");
   const char *dense_timing_mode = std::getenv("IGNIS_DENSE_FP8_TIMING");
   const bool dense_chunk = dense_timing_mode != nullptr && std::string(dense_timing_mode) == "chunk";
+  const bool dense_power_mode = dense_timing_mode != nullptr && std::string(dense_timing_mode) == "power";
   const bool dense_measured = (dense_profile_mode != nullptr && dense_profile_mode[0] == '1') ||
-                              (dense_timing_mode != nullptr && dense_timing_mode[0] == '1') || dense_chunk;
+                              (dense_timing_mode != nullptr && dense_timing_mode[0] == '1') || dense_chunk ||
+                              dense_power_mode;
   if (dense_measured) {
     ninfer::DeviceArena wide(fn::fp8_activation_bytes(16384, 4096) + 4096);
     if (dense_profile_mode != nullptr && dense_profile_mode[0] == '1') dense_profile();
     if ((dense_timing_mode != nullptr && dense_timing_mode[0] == '1') || dense_chunk) dense_timing(wide, dense_chunk);
+    if (dense_power_mode) dense_power(wide);
   }
   // With a dense mode, a shared expert's runs in the same invocation (one timed session).
   const char *profile = std::getenv("IGNIS_SHARED_FP8_PROFILE");
