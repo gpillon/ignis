@@ -5,6 +5,8 @@
 #ifndef IGNIS_FP8_LINEAR_INTERNAL_CUH
 #define IGNIS_FP8_LINEAR_INTERNAL_CUH
 
+#include "launch_plan.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -107,18 +109,11 @@ struct Fp8Shares {
   int count;
 };
 
-// How a call is shared out (launch_plan.h's Fp8SharesPlan): `ctas` CTAs, and the units' order. A
-// unit is 16 tokens (one m16 group) by a column tile (128 B rows: 128 outputs, or a SwiGLU's 64 gate
-// and 64 up rows); the units run band by band, a band being `band` groups of tokens, within a band
-// column tile by column tile and within a tile group by group. CTA c < `full` takes units
-// [8 c, 8 c + 8), a pass; the other ctas - full share the R units left equally, CTA full + i taking
-// [8 full + R i / (ctas - full), 8 full + R (i + 1) / (ctas - full)).
-struct Fp8SharesPlan {
-  int ctas;
-  int full;
-  int band;
-  bool takes;  // whether a single product takes the form
-};
+// How a call is shared out: launch_plan.h's Fp8SharesPlan, its `ctas` CTAs and its layout (the
+// units' order, a unit being 16 tokens by a column tile of 128 B rows: 128 outputs, or a SwiGLU's 64
+// gate and 64 up rows; which units each CTA takes, no share holding units of two segments), which
+// the kernel reads through the same functions as the plan's CPU test.
+using Fp8SharesPlan = ignis::launch_plan::Fp8SharesPlan;
 
 // The plan of a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x `tokens`
 // over `cols` inputs on `device`, a SwiGLU's or not: its launch plan's (launch_plan.h's fp8_linear_shares_plan), from the

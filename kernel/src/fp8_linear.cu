@@ -669,7 +669,7 @@ int32_t require_fp8_prepared(const char *op) {
 // offsets into x and its unit count past 32 bits, or a prepare that read no occupancy for it).
 Fp8SharesPlan shares_plan_for(int device, uint64_t b_rows, uint64_t cols, uint64_t tokens, bool swiglu = false) {
   if (tokens * cols > 0x7FFFFFFFull || (b_rows + 127) / 128 * ((tokens + 15) / 16) > 0x7FFFFFFFull) {
-    return Fp8SharesPlan{0, 0, 0, false};
+    return Fp8SharesPlan{};
   }
   return fp8_shares_plan(device, static_cast<uint32_t>(b_rows), static_cast<uint32_t>(cols), static_cast<uint32_t>(tokens),
                          swiglu);
@@ -1084,7 +1084,7 @@ extern "C" int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, 
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   int device = 0;
   const bool here = cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device);
-  const Fp8SharesPlan plan = here ? shares_plan_for(device, total, cols, tokens) : Fp8SharesPlan{0, 0, 0, false};
+  const Fp8SharesPlan plan = here ? shares_plan_for(device, total, cols, tokens) : Fp8SharesPlan{};
   if (plan.ctas <= 0) {
     // No image of the form (or a call past its offsets): each segment on ignis_fp8_linear's route.
     for (uint32_t i = 0; i < count; ++i) {

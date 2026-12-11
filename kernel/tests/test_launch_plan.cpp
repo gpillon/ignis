@@ -16,7 +16,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <string>
+#include <tuple>
+#include <vector>
 
 namespace lp = ignis::launch_plan;
 
@@ -186,73 +189,249 @@ void fp8_linear_case() {
 
 // GitHub #956: the 16-bit route's equal-share form. Units of 16 tokens by a column tile of 128 B rows;
 // slots are SMs x the form's CTAs an SM (2 as the runtime reports for its 48 KiB of shared memory:
-// 340 and 72); `full` is floor(units / (slots x 8)) whole waves of a pass (8 units) a CTA, then the
-// units left over min(left, slots) CTAs; the band the most whole passes of 8 groups whose x (32 x
-// cols bytes a group) fits half the L2, at least 8, at most every group; a single product takes the
-// form where `full` is not 0, its 128 x 128 tiles fill less than nine tenths of their waves' slots
-// (tiles x 10 < ceil(tiles / slots) x slots x 9), cols >= 1,024 and the units left are fewer than the
-// slots or 4 x slots or more; a SwiGLU where 2 x units >= slots x 8. Half the L2 is 50,331,648 bytes
-// on the RTX 5090 (768 groups of 2,048 inputs, 384 of 4,096, 608 of 2,560), 16,777,216 on the 36-SM
-// card (256, 128, 200).
+// 340 and 72). The band is the most whole passes of 8 groups whose x (32 x cols bytes a group) fits
+// half the L2, at least 8, at most every group: half the L2 is 50,331,648 bytes on the RTX 5090 (768
+// groups of 2,048 inputs, 384 of 4,096, 608 of 2,560, 256 of 6,144, 304 of 5,120), 16,777,216 on the
+// 36-SM card (256, 128, 200). Whole passes: each column tile's 8-group passes in each band; `full` the
+// whole waves of them (floor(passes / slots) x slots), then `rest` = units - 8 x full over min(rest,
+// slots) share CTAs. The take rule (a single product), in 64ths of a pass at two CTAs an SM times the
+// stages (cols / 32): the form, floor(passes / slots) x (64 x stages + 64), plus, where units are left,
+// (32 + 4 x the largest share) x stages + 64, that share's 32 + 4 u taken x 41 / 64 (rounded down)
+// where the share CTAs are no more than the SMs; the 128 x 128 tiles (where the tile rule picks them),
+// (floor(tiles / slots) x 64 + the last wave's 64 if it has more tiles than SMs, 41 if fewer, 0 if
+// none) x stages; a SwiGLU's portable form, ceil(its 64-output x 128-token CTAs / SMs) x 41 x stages.
+// It takes the form where the form's is no larger; on a card of one CTA an SM every 41 is 64.
 void fp8_linear_shares_case() {
   const struct {
     const Card &card;
     int32_t ctas_per_sm;
     uint32_t b_rows, cols, tokens;
     bool swiglu;
-    int32_t ctas, full, band;
+    int32_t ctas, full, band, rest_segments;
     bool takes;
     const char *what;
   } cases[] = {
-      // The GDN's qkv alone: 64 column tiles; at 2,048 tokens 1,024 tiles fill 1,024 of 1,360 slots (0.75),
-      // at 16,384 8,192 of 8,500 (0.96).
-      {kCards[0], 2, 8192, 2048, 2048, false, 1052, 1020, 128, true, "GDN qkv, 2,048: 3 waves of passes, 32 left"},
-      {kCards[0], 2, 8192, 2048, 16384, false, 8416, 8160, 768, false, "GDN qkv, 16,384: the tiles' waves 0.96 full"},
-      // The GDN's z at 2,048 tokens: 4,096 units, a wave of passes, 1,376 left (4.05 a slot); Flash-Next's
-      // (6,144 rows, 2,560 inputs): 6,144 units, 2 waves, 704 left (2.07 a slot), not taken.
-      {kCards[0], 2, 4096, 2048, 2048, false, 680, 340, 128, true, "GDN z, 2,048: 1,376 units left, 4 a slot"},
-      {kCards[0], 2, 6144, 2560, 2048, false, 1020, 680, 128, false, "Flash-Next GDN z, 2,048: 704 left, 2 a slot"},
-      // The 27B's FP8 exception products (its output projection [5120][6144], its q [6144][5120]) at
-      // 2,048 and 4,096 tokens keep the tiles: their tiles' waves 0.94, 0.75 with 2 units a slot left,
-      // 0.94 and 0.90 full.
-      {kCards[0], 2, 5120, 6144, 2048, false, 680, 340, 128, false, "27B output, 2,048: the tiles' waves 0.94 full"},
-      {kCards[0], 2, 6144, 5120, 2048, false, 1020, 680, 128, false, "27B q, 2,048: 704 units left, 2 a slot"},
-      {kCards[0], 2, 5120, 6144, 4096, false, 1360, 1020, 256, false, "27B output, 4,096: the tiles' waves 0.94 full"},
-      {kCards[0], 2, 6144, 5120, 4096, false, 1700, 1360, 256, false, "27B q, 4,096: the tiles' waves 0.90 full"},
-      // The mix's up product (8,192 rows over 256 inputs) at 1,024 tokens: a wave of passes, but 8 stages.
-      {kCards[0], 2, 8192, 256, 1024, false, 680, 340, 64, false, "the mix's up product: 256 inputs, not taken"},
-      // Qwen4-35B-A3B's GDN qkv|z|a|b in one launch: 97 tiles x 128 groups at 2,048 tokens (as a single
-      // product its 1,552 tiles would fill 0.91 of 1,700 slots: one launch takes the form whatever that says).
-      {kCards[0], 2, 12352, 2048, 2048, false, 1700, 1360, 128, false, "GDN qkv|z|a|b, 2,048: 4 waves of passes, 1,536 units left"},
-      {kCards[1], 2, 12352, 2048, 2048, false, 1584, 1512, 128, false, "GDN qkv|z|a|b, 2,048: 21 waves, 320 units left"},
-      // The 16 GB plan's solo span of 16,384 tokens: 1,024 groups.
-      {kCards[0], 2, 12352, 2048, 16384, false, 12580, 12240, 768, false, "GDN qkv|z|a|b, 16,384: 36 waves, 1,408 left"},
-      {kCards[1], 2, 12352, 2048, 16384, false, 12456, 12384, 256, false, "GDN qkv|z|a|b, 16,384: 172 waves, bands of 256"},
-      // The out projection over 4,096 inputs at 4,096 tokens: 16 tiles x 256 groups, 8,388,608 bytes of weights.
-      {kCards[0], 2, 2048, 4096, 4096, false, 680, 340, 256, true, "GDN out, 4,096: a wave of passes, 1,376 left"},
-      {kCards[1], 2, 2048, 4096, 4096, false, 568, 504, 128, true, "GDN out, 4,096: 7 waves, 64 left"},
-      // ... and at 2,048 tokens on the RTX 5090: no wave of passes, so the tiles.
-      {kCards[0], 2, 2048, 4096, 2048, false, 340, 0, 128, false, "GDN out, 2,048: no wave of passes, not taken"},
-      // The shared expert's SwiGLU: 512 gate and 512 up rows, 8 tiles x 128 groups; 2 x 1,024 units against
-      // 2,720 and 576.
-      {kCards[0], 2, 1024, 2048, 2048, true, 340, 0, 128, false, "shared gate|up, 2,048: 1,024 units, not taken"},
-      {kCards[1], 2, 1024, 2048, 2048, true, 144, 72, 128, true, "shared gate|up, 2,048: a wave, 448 left"},
-      {kCards[0], 2, 1024, 2048, 4096, true, 340, 0, 256, true, "shared gate|up, 4,096: 2,048 units"},
-      // Narrow calls: the attention's q|k|v at 17 tokens (72 tiles x 2 groups), a 32-row GDN gate at 9.
-      {kCards[0], 2, 9216, 2048, 17, false, 144, 0, 2, false, "QSA q|k|v, 17 tokens: 144 units, a CTA each"},
-      {kCards[1], 2, 9216, 2048, 17, false, 72, 0, 2, false, "QSA q|k|v, 17 tokens: 144 units on 72"},
-      {kCards[0], 2, 32, 2048, 9, false, 1, 0, 1, false, "a 32-row product at 9 tokens: one unit"},
-      // Flash-Next's GDN in one launch (16,480 rows, 129 tiles), and a card that holds one CTA an SM.
-      {kCards[0], 2, 16480, 2560, 16384, false, 16660, 16320, 608, false, "Flash-Next GDN, 16,384: 48 waves, 1,536 left"},
-      {kCards[1], 2, 16480, 2560, 16384, false, 16560, 16488, 200, false, "Flash-Next GDN, 16,384: bands of 200"},
-      {kCards[1], 1, 16480, 2560, 2048, false, 2088, 2052, 128, false, "Flash-Next GDN, 2,048, a CTA an SM: 57 waves"},
+      // The GDN's qkv alone at 2,048 tokens: 64 column tiles x 16 passes = 1,024; 3 waves (1,020), 32 units
+      // left in the last column tile's last 32, a lone CTA each: 3 x 4,160 + (36 x 41 / 64 = 23) x 64 + 64 =
+      // 14,016 against the tiles' 1,024 = 3 waves and 4 lone, (192 + 41) x 64 = 14,912.
+      {kCards[0], 2, 8192, 2048, 2048, false, 1052, 1020, 128, 1, true, "GDN qkv, 2,048: 14,016 < 14,912"},
+      // ... at 16,384: bands of 768 and 256, 8,192 passes, 24 waves (8,160), 256 left, two an SM: 24 x 4,160
+      // + 36 x 64 + 64 = 102,208 against (24 x 64 + 41) x 64 = 100,928.
+      {kCards[0], 2, 8192, 2048, 16384, false, 8416, 8160, 768, 1, false, "GDN qkv, 16,384: 102,208 > 100,928"},
+      // ... on the 36-SM card at 2,048: 14 waves (1,008), 128 left over 72 (2 a share): 14 x 4,160 + 40 x 64
+      // + 64 = 60,864 against 1,024 tiles = 14 waves and 16 lone, (896 + 41) x 64 = 59,968.
+      {kCards[1], 2, 8192, 2048, 2048, false, 1080, 1008, 128, 1, false, "GDN qkv, 2,048: 60,864 > 59,968"},
+      // The GDN's z at 2,048: 512 passes, a wave, 1,376 left from column tile 21's group 32 (11 segments),
+      // 5 a share at most: 4,160 + 52 x 64 + 64 = 7,552 against 512 tiles, a wave and 172 > 170, 8,192.
+      {kCards[0], 2, 4096, 2048, 2048, false, 680, 340, 128, 11, true, "GDN z, 2,048: 7,552 < 8,192"},
+      // ... on the 36-SM card: 7 waves (504), 64 units left a CTA each (64 > 36: two an SM): 7 x 4,160 + 36
+      // x 64 + 64 = 31,488 against 7 waves and 8 lone, (448 + 41) x 64 = 31,296.
+      {kCards[1], 2, 4096, 2048, 2048, false, 568, 504, 128, 1, false, "GDN z, 2,048: 31,488 > 31,296"},
+      // Flash-Next's GDN z (6,144 rows, 2,560 inputs, 80 stages) at 2,048: 768 passes, 2 waves (680), 704
+      // left (3 a share): 2 x 5,184 + 44 x 80 + 64 = 13,952 against 2 waves and 88 lone, 169 x 80 = 13,520.
+      {kCards[0], 2, 6144, 2560, 2048, false, 1020, 680, 128, 6, false, "Flash-Next GDN z, 2,048: 13,952 > 13,520"},
+      // ... on the 36-SM card: 10 waves (720), 384 left (6 a share): 10 x 5,184 + 56 x 80 + 64 = 56,384
+      // against 10 waves and 48 > 36, 704 x 80 = 56,320.
+      {kCards[1], 2, 6144, 2560, 2048, false, 792, 720, 128, 3, false, "Flash-Next GDN z, 2,048: 56,384 > 56,320"},
+      // The out projection (2,048 rows over 4,096 inputs, 128 stages) at 2,048 tokens: on the RTX 5090 no
+      // whole wave, 2,048 units over 340 (7 a share at most): 60 x 128 + 64 = 7,744 against 256 tiles, 256 >
+      // 170, 64 x 128 = 8,192.
+      {kCards[0], 2, 2048, 4096, 2048, false, 340, 0, 128, 16, true, "GDN out, 2,048: 7,744 < 8,192"},
+      // ... on the 36-SM card: 256 passes, 3 waves (216), 320 left (5 a share at most) from column tile 13's
+      // group 64: 3 x 8,256 + 52 x 128 + 64 = 31,488 against 3 waves and 40 > 36, 256 x 128 = 32,768.
+      {kCards[1], 2, 2048, 4096, 2048, false, 288, 216, 128, 3, true, "GDN out, 2,048: 31,488 < 32,768"},
+      // ... at 4,096: a wave (340), 1,376 left: 8,256 + 52 x 128 + 64 = 14,976 against 128 x 128 = 16,384.
+      {kCards[0], 2, 2048, 4096, 4096, false, 680, 340, 256, 6, true, "GDN out, 4,096: 14,976 < 16,384"},
+      // ... on the 36-SM card: bands of 128, 7 waves (504), 64 left two an SM: 7 x 8,256 + 36 x 128 + 64 =
+      // 62,464 against 7 waves and 8 lone, 489 x 128 = 62,592.
+      {kCards[1], 2, 2048, 4096, 4096, false, 568, 504, 128, 1, true, "GDN out, 4,096: 62,464 < 62,592"},
+      // The Flash-Next out projection's shape (2,560 rows over 6,144 inputs, 192 stages) at 2,048: no whole
+      // wave, 2,560 units over 340 (8 a share): 64 x 192 + 64 = 12,352 against 320 > 170, 64 x 192 = 12,288.
+      {kCards[0], 2, 2560, 6144, 2048, false, 340, 0, 128, 20, false, "Flash-Next out, 2,048: 12,352 > 12,288"},
+      // The attention's k (512 rows) at 4,096 tokens: 128 tiles, lone; 1,024 units over 340 (4 a share):
+      // 48 x 64 + 64 = 3,136 against 41 x 64 = 2,624. At 2,048 its 64 tiles are under 0.6 x 170: the 64 x 64
+      // tile's call, not the form's.
+      {kCards[0], 2, 512, 2048, 4096, false, 340, 0, 256, 4, false, "attention k, 4,096: 3,136 > 2,624"},
+      {kCards[0], 2, 512, 2048, 2048, false, 340, 0, 128, 4, false, "attention k, 2,048: the 64 x 64 tile's call"},
+      // The GDN's z at 512 tokens: 128 tiles, lone; 1,024 units (4 a share): 3,136 against 2,624.
+      {kCards[0], 2, 4096, 2048, 512, false, 340, 0, 32, 32, false, "GDN z, 512: 3,136 > 2,624"},
+      // The GDN's qkv at 129 tokens (9 groups: one whole pass and a group after it a column tile): 576 units
+      // over 340 (2 a share): 40 x 64 + 64 = 2,624 against 128 lone tiles, 41 x 64 = 2,624: no larger.
+      {kCards[0], 2, 8192, 2048, 129, false, 340, 0, 9, 128, true, "GDN qkv, 129: 2,624 = 2,624"},
+      // The mix's up product (8,192 rows over 256 inputs, 8 stages) at 129 tokens: the same shares, 40 x 8 +
+      // 64 = 384 against 41 x 8 = 328.
+      {kCards[0], 2, 8192, 256, 129, false, 340, 0, 9, 128, false, "the mix's up product, 129: 384 > 328"},
+      // ... at 1,024 tokens (its waves): a wave, 1,376 left: 576 + 52 x 8 + 64 = 1,056 against 128 x 8 = 1,024.
+      {kCards[0], 2, 8192, 256, 1024, false, 680, 340, 64, 22, false, "the mix's up product, 1,024: 1,056 > 1,024"},
+      // ... on the 36-SM card: 7 waves (504), 64 left: 7 x 576 + 36 x 8 + 64 = 4,384 against 489 x 8 = 3,912.
+      {kCards[1], 2, 8192, 256, 1024, false, 568, 504, 64, 1, false, "the mix's up product, 1,024: 4,384 > 3,912"},
+      // The shared expert's down (2,048 rows over 512 inputs, 16 stages) at 2,048: 2,048 units over 340 (7
+      // a share): 60 x 16 + 64 = 1,024 against 64 x 16 = 1,024; at 8,192: 3 waves, 32 left lone: 3 x 1,088 +
+      // 23 x 16 + 64 = 3,696 against 233 x 16 = 3,728.
+      {kCards[0], 2, 2048, 512, 2048, false, 340, 0, 128, 16, true, "shared down, 2,048: 1,024 = 1,024"},
+      {kCards[0], 2, 2048, 512, 8192, false, 1052, 1020, 512, 1, true, "shared down, 8,192: 3,696 < 3,728"},
+      // The 27B's FP8 exception products (its output projection [5120][6144], 192 stages; its q
+      // [6144][5120], 160) at 2,048 and 4,096 tokens.
+      {kCards[0], 2, 5120, 6144, 2048, false, 680, 340, 128, 19, false, "27B output, 2,048: 24,704 > 24,576"},
+      {kCards[0], 2, 6144, 5120, 2048, false, 1020, 680, 128, 6, false, "27B q, 2,048: 27,712 > 27,040"},
+      {kCards[0], 2, 5120, 6144, 4096, false, 1360, 1020, 256, 9, true, "27B output, 4,096: 48,640 < 49,152"},
+      {kCards[0], 2, 6144, 5120, 4096, false, 1700, 1360, 256, 6, true, "27B q, 4,096: 49,600 < 51,200"},
+      // Qwen4-35B-A3B's GDN qkv|z|a|b in one launch (12,352 rows, 97 column tiles), which takes the form
+      // whatever the rule says: at 2,048 tokens 1,552 passes.
+      {kCards[0], 2, 12352, 2048, 2048, false, 1700, 1360, 128, 12, true, "GDN qkv|z|a|b, 2,048: 4 waves, 1,536 left"},
+      {kCards[1], 2, 12352, 2048, 2048, false, 1584, 1512, 128, 3, false, "GDN qkv|z|a|b, 2,048: 21 waves, 320 left"},
+      // At 16,384: bands of 768 and 256 (RTX 5090), 4 of 256 (36-SM card).
+      {kCards[0], 2, 12352, 2048, 16384, false, 12580, 12240, 768, 6, false, "GDN qkv|z|a|b, 16,384: 36 waves, 1,408 left"},
+      {kCards[1], 2, 12352, 2048, 16384, false, 12456, 12384, 256, 1, false, "GDN qkv|z|a|b, 16,384: 172 waves, 256 left"},
+      // The shared expert's SwiGLU: 512 gate and 512 up rows, 8 column tiles; the portable form's 8 x 16
+      // CTAs at 2,048 tokens (8 x 32 at 4,096, 8 x 1 at 16). RTX 5090, 2,048: 1,024 units over 340 (4 a
+      // share): 48 x 64 + 64 = 3,136 against a wave of lone CTAs, 41 x 64 = 2,624.
+      {kCards[0], 2, 1024, 2048, 2048, true, 340, 0, 128, 8, false, "shared gate|up, 2,048: 3,136 > 2,624"},
+      // 36-SM card: a wave (72), 448 left (7 a share): 4,160 + 60 x 64 + 64 = 8,064 against 4 x 41 x 64 =
+      // 10,496.
+      {kCards[1], 2, 1024, 2048, 2048, true, 144, 72, 128, 4, true, "shared gate|up, 2,048: 8,064 < 10,496"},
+      // RTX 5090, 4,096: 2,048 units over 340 (7 a share): 60 x 64 + 64 = 3,904 against 2 x 41 x 64 = 5,248;
+      // 16 tokens: 8 units, 8 lone CTAs: 23 x 64 + 64 = 1,536 against 2,624.
+      {kCards[0], 2, 1024, 2048, 4096, true, 340, 0, 256, 8, true, "shared gate|up, 4,096: 3,904 < 5,248"},
+      {kCards[0], 2, 1024, 2048, 16, true, 8, 0, 1, 8, true, "shared gate|up, 16: 1,536 < 2,624"},
+      // Narrow calls: the attention's q|k|v at 17 tokens (72 column tiles x 2 groups: no whole pass, a
+      // segment of 2 groups a tile), a 32-row GDN gate at 9.
+      {kCards[0], 2, 9216, 2048, 17, false, 144, 0, 2, 72, false, "QSA q|k|v, 17 tokens: 144 units, a CTA each"},
+      {kCards[1], 2, 9216, 2048, 17, false, 72, 0, 2, 72, false, "QSA q|k|v, 17 tokens: a segment a CTA"},
+      {kCards[0], 2, 32, 2048, 9, false, 1, 0, 1, 1, false, "a 32-row product at 9 tokens: one unit"},
+      // Flash-Next's GDN in one launch (16,480 rows, 129 column tiles), and a card that holds one CTA an SM
+      // (every pass lone: 57 waves of 64 x 80 + 64, 96 left, 3 a share, 44 x 80 + 64; the tiles' 57 waves and
+      // 12 more tiles, 58 x 64 x 80).
+      {kCards[0], 2, 16480, 2560, 16384, false, 16660, 16320, 608, 4, false, "Flash-Next GDN, 16,384: 48 waves, 1,536 left"},
+      {kCards[1], 2, 16480, 2560, 16384, false, 16560, 16488, 200, 8, false, "Flash-Next GDN, 16,384: bands of 200"},
+      {kCards[1], 1, 16480, 2560, 2048, false, 2088, 2052, 128, 1, false,
+       "Flash-Next GDN, 2,048, a CTA an SM: 299,072 > 296,960"},
   };
   for (const auto &c : cases) {
     const lp::Fp8SharesPlan p = lp::fp8_linear_shares_plan(c.card.record, c.ctas_per_sm, c.b_rows, c.cols, c.tokens, c.swiglu);
-    expect(p.ctas == c.ctas && p.full == c.full && p.band == c.band && p.takes == c.takes,
+    expect(p.ctas == c.ctas && static_cast<int32_t>(p.layout.full) == c.full &&
+               static_cast<int32_t>(p.layout.band) == c.band &&
+               static_cast<int32_t>(p.layout.rest_segments) == c.rest_segments && p.takes == c.takes,
            at(c.card, std::string("16-bit equal shares, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, " +
-                          std::to_string(p.full) + " a pass, bands of " + std::to_string(p.band) +
-                          (p.takes ? ", taken" : ", not taken")));
+                          std::to_string(p.layout.full) + " a pass, bands of " + std::to_string(p.layout.band) + ", " +
+                          std::to_string(p.layout.rest_segments) + " segments left" + (p.takes ? ", taken" : ", not taken")));
+  }
+
+  // The shares, worked by hand. The out projection at 2,048 tokens on the 36-SM card: the rest's 320 units
+  // are column tile 13's groups 64..127 (units 1,728..1,791), tile 14's and tile 15's (1,792..2,047); 69
+  // spare CTAs, so the CTAs before the second segment are 1 + floor(64 x 69 / 320) = 14, before the
+  // third 2 + floor(192 x 69 / 320) = 43: shares 216..229 split 64 units over 14 (4 or 5), 230..258 and
+  // 259..287 128 units over 29 (4 or 5).
+  const struct {
+    const Card &card;
+    uint32_t b_rows, cols, tokens, cta, begin, end;
+  } shares[] = {
+      {kCards[1], 2048, 4096, 2048, 215, 1720, 1728},  // the last whole pass
+      {kCards[1], 2048, 4096, 2048, 216, 1728, 1732},  // 64 x 1 / 14 = 4
+      {kCards[1], 2048, 4096, 2048, 229, 1787, 1792},  // 64 x 13 / 14 = 59
+      {kCards[1], 2048, 4096, 2048, 230, 1792, 1796},  // 128 x 1 / 29 = 4
+      {kCards[1], 2048, 4096, 2048, 287, 2043, 2048},  // 1,920 + 128 x 28 / 29 = 2,043
+      // On the RTX 5090 the 2,048 units are 16 segments of 128 over 340 CTAs, 324 spare: segment i's first
+      // CTA is i + floor(128 i x 324 / 2,048), 21 or 22 a segment (6 or 7 units, 5 or 6).
+      {kCards[0], 2048, 4096, 2048, 0, 0, 6},     // 128 x 1 / 21 = 6
+      {kCards[0], 2048, 4096, 2048, 20, 121, 128},  // 128 x 20 / 21 = 121
+      {kCards[0], 2048, 4096, 2048, 21, 128, 134},  // segment 1's 21 CTAs, to 2 + floor(256 x 324 / 2,048) = 42
+      {kCards[0], 2048, 4096, 2048, 339, 2042, 2048},  // segment 15's 22 from 15 + floor(1,920 x 324 / 2,048) = 318
+  };
+  for (const auto &c : shares) {
+    const lp::Fp8SharesPlan p = lp::fp8_linear_shares_plan(c.card.record, 2, c.b_rows, c.cols, c.tokens, false);
+    uint32_t begin = 0, end = 0;
+    lp::fp8_shares_cta(p.layout, c.cta, begin, end);
+    expect(begin == c.begin && end == c.end,
+           at(c.card, "16-bit equal shares, out at 2,048, CTA " + std::to_string(c.cta) + ": got [" + std::to_string(begin) +
+                          ", " + std::to_string(end) + ")"));
+  }
+
+  // Every CTA of every plan, walked: each (column tile, group) taken once (a unit twice would add a
+  // residual twice, one missed would leave its outputs unwritten), a full CTA one whole pass, a pass
+  // within one column tile and one band, never across the last band's whole passes and its groups after
+  // them; where the rest's segments are no more than its CTAs, a share one segment's (its passes on one
+  // column tile, one band and one side of that line, groups in a row), the shares of a segment within a
+  // unit of each other and none past ceil(rest / (shares - segments)) units.
+  const struct {
+    const Card &card;
+    int32_t ctas_per_sm;
+    uint32_t b_rows, cols, tokens;
+    bool swiglu;
+  } walks[] = {
+      {kCards[0], 2, 8192, 2048, 2048, false},   {kCards[1], 2, 8192, 2048, 2048, false},
+      {kCards[0], 2, 4096, 2048, 2048, false},   {kCards[1], 2, 4096, 2048, 4096, false},
+      {kCards[0], 2, 2048, 4096, 2048, false},   {kCards[1], 2, 2048, 4096, 2048, false},
+      {kCards[0], 2, 2048, 4096, 4096, false},   {kCards[1], 2, 2048, 4096, 4096, false},
+      {kCards[0], 2, 12352, 2048, 2048, false},  {kCards[1], 2, 12352, 2048, 2048, false},
+      {kCards[0], 2, 12352, 2048, 16384, false}, {kCards[1], 2, 12352, 2048, 16384, false},
+      {kCards[0], 2, 9216, 2048, 129, false},    {kCards[1], 2, 9216, 2048, 17, false},
+      {kCards[0], 2, 1024, 2048, 2048, true},    {kCards[1], 2, 1024, 2048, 4096, true},
+      {kCards[0], 2, 6144, 2560, 2048, false},   {kCards[1], 1, 16480, 2560, 2048, false},
+      // Tokens that are no whole number of passes: 1,000 (63 groups, 7 past the whole passes), 3,000 on
+      // the 36-SM card's bands of 128 inputs of 4,096 (188 groups: a band of 128, then 56 in whole passes
+      // and 4 after them), a call of 33 rows at 9 tokens, and 97 column tiles of one group on 72 slots
+      // (more segments than CTAs).
+      {kCards[0], 2, 8192, 2048, 1000, false},   {kCards[1], 2, 2048, 4096, 3000, false},
+      {kCards[1], 2, 33, 2048, 9, false},        {kCards[1], 2, 12352, 2048, 16, false},
+      {kCards[0], 1, 5000, 3072, 777, false},
+  };
+  for (const auto &w : walks) {
+    const lp::Fp8SharesPlan p = lp::fp8_linear_shares_plan(w.card.record, w.ctas_per_sm, w.b_rows, w.cols, w.tokens, w.swiglu);
+    const lp::Fp8SharesLayout &l = p.layout;
+    const std::string label = at(w.card, "16-bit equal shares walked, " + std::to_string(w.b_rows) + " B rows x " +
+                                             std::to_string(w.tokens) + " tokens over " + std::to_string(w.ctas_per_sm) +
+                                             " CTA(s) an SM");
+    const uint32_t tiles = (w.b_rows + 127) / 128, groups = (w.tokens + 15) / 16;
+    const uint32_t last_band = (groups - 1) / l.band, last_whole = last_band * l.band + l.last / 8 * 8;
+    std::vector<int> taken(static_cast<size_t>(tiles) * groups, 0);
+    const bool one_segment = l.rest_segments <= l.shares;
+    uint32_t largest = 0;
+    // A segment's shares, by (tile, band, past the last whole pass): their smallest and largest.
+    std::map<std::tuple<uint32_t, uint32_t, bool>, std::pair<uint32_t, uint32_t>> segment_sizes;
+    bool ok = p.ctas > 0 && static_cast<uint32_t>(p.ctas) == l.full + l.shares;
+    for (uint32_t cta = 0; ok && cta < static_cast<uint32_t>(p.ctas); ++cta) {
+      uint32_t begin = 0, end = 0;
+      lp::fp8_shares_cta(l, cta, begin, end);
+      uint32_t passes = 0, tile = 0, band = 0, next = 0;
+      bool past = false;
+      for (uint32_t u = begin; ok && u < end;) {
+        const lp::Fp8SharesPass s = lp::fp8_shares_pass(l, u, end);
+        ok = s.count >= 1 && s.count <= 8 && s.tile < tiles && s.group + s.count <= groups &&
+             s.group / l.band == (s.group + s.count - 1) / l.band &&
+             (s.group >= last_whole || s.group + s.count <= last_whole);
+        for (uint32_t g = 0; ok && g < s.count; ++g) ++taken[static_cast<size_t>(s.tile) * groups + s.group + g];
+        if (passes > 0 && cta >= l.full && one_segment) {
+          ok = ok && s.tile == tile && s.group / l.band == band && (s.group >= last_whole) == past && s.group == next;
+        }
+        tile = s.tile;
+        band = s.group / l.band;
+        past = s.group >= last_whole;
+        next = s.group + s.count;
+        ++passes;
+        u += s.count;
+      }
+      if (cta < l.full) {
+        ok = ok && end - begin == 8 && passes == 1;
+      } else if (ok && end > begin) {
+        largest = std::max(largest, end - begin);
+        if (one_segment) {
+          auto it = segment_sizes.find({tile, band, past});
+          if (it == segment_sizes.end()) {
+            segment_sizes[{tile, band, past}] = {end - begin, end - begin};
+          } else {
+            it->second.first = std::min(it->second.first, end - begin);
+            it->second.second = std::max(it->second.second, end - begin);
+          }
+        }
+      }
+    }
+    for (size_t i = 0; ok && i < taken.size(); ++i) ok = taken[i] == 1;
+    if (ok && one_segment) {
+      for (const auto &s : segment_sizes) ok = ok && s.second.second - s.second.first <= 1;
+      if (l.shares > l.rest_segments) ok = ok && largest <= (l.rest + l.shares - l.rest_segments - 1) / (l.shares - l.rest_segments);
+    }
+    expect(ok, label);
   }
 }
 
