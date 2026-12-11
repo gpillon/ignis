@@ -210,73 +210,242 @@ inline Grid fp8_linear_portable_grid(const DeviceRecord &, bool swiglu, uint32_t
   return g;
 }
 
-// GitHub #956: the tiled form's equal-share form, which takes every call past the GEMV's widths where
-// the card holds the tiled form: the 128 x 128 tile's warps and stages on a grid of resident CTAs, each
-// of which takes an equal share of the call's units, 16 tokens (one m16 group) by a column tile of 128
-// B rows (128 outputs, or a SwiGLU's 64 gate and 64 up rows). A CTA runs its share band by band (a
-// band: consecutive groups of tokens), within a band column tile by column tile, as passes of up to a
-// tile's 8 groups.
+// GitHub #956: the tiled form's equal-share form: the 128 x 128 tile's warps and stages on a grid of
+// resident CTAs. Its unit of work is 16 tokens (one m16 group) by a column tile of 128 B rows (128
+// outputs, or a SwiGLU's 64 gate and 64 up rows); a pass is up to a tile's 8 groups of one column
+// tile over every stage of the inputs, the tile's own loop.
 inline constexpr uint32_t kFp8SharesGroupTokens = 16;
 inline constexpr uint32_t kFp8SharesTileRows = 128;
 inline constexpr uint32_t kFp8SharesPassGroups = 8;
+inline constexpr uint32_t kFp8SharesStageInputs = 32;  // the inputs a stage of the K loop takes
+
+// The form's layout below is one code on the host (its plan, the CPU test) and in its kernel.
+#if defined(__CUDACC__)
+#define IGNIS_PLAN_HD __host__ __device__
+#else
+#define IGNIS_PLAN_HD
+#endif
+
+// How a call's units are ordered and shared over its CTAs. The order: band by band (a band:
+// `band` consecutive groups of tokens, a multiple of 8 or every group, the last band `last` of
+// them), within a band column tile by column tile, each column tile's groups in whole passes of 8
+// (the last band's in as many as it holds: `passes` whole passes in all); then, column tile by
+// column tile, the last band's groups past its whole passes (fewer than 8). A segment is a column
+// tile's whole passes in one band, or its groups after them: the units one pass may take. CTA c <
+// `full` takes the whole pass [8 c, 8 c + 8). The `shares` CTAs after them share the `rest` units
+// left, which begin in segment `rest_first` (perhaps inside it) and span `rest_segments`. Where those
+// segments are no more than the CTAs, each takes one CTA and its part of the others in proportion to
+// its units (the CTAs before the rest's segment i: i + floor(the rest's units before it x (shares -
+// rest_segments) / rest)), its units split evenly over them: no share holds units of two segments,
+// so a share is one pass, never two at a pass's cost each. Where the segments are more (a narrow call
+// on a small card), each CTA takes whole consecutive segments, as evenly as they come. Every count is
+// under 2^31 and rest x shares under 2^32 (the plan gives no CTA otherwise), so 32-bit sums hold.
+struct Fp8SharesLayout {
+  uint32_t tiles = 0, groups = 0;              // column tiles; groups of tokens
+  uint32_t band = 0, bands = 0, last = 0;      // groups a band; bands; the last band's groups
+  uint32_t passes = 0;                         // whole passes
+  uint32_t full = 0, shares = 0;               // CTAs that take a whole pass; CTAs that share the rest
+  uint32_t rest = 0, rest_first = 0, rest_segments = 0;
+};
+
+// The segments of whole passes: a column tile's in each band that holds one.
+IGNIS_PLAN_HD inline uint32_t fp8_shares_pass_segments(const Fp8SharesLayout &l) {
+  return l.tiles * (l.bands - 1) + (l.last >= kFp8SharesPassGroups ? l.tiles : 0);
+}
+
+// Every segment: then a column tile's groups past the last band's whole passes, where it has any.
+IGNIS_PLAN_HD inline uint32_t fp8_shares_segments(const Fp8SharesLayout &l) {
+  return fp8_shares_pass_segments(l) + (l.last % kFp8SharesPassGroups != 0 ? l.tiles : 0);
+}
+
+// The first unit of segment g; the call's unit count for g = fp8_shares_segments.
+IGNIS_PLAN_HD inline uint32_t fp8_shares_segment_start(const Fp8SharesLayout &l, uint32_t g) {
+  const uint32_t whole = fp8_shares_pass_segments(l);
+  if (g >= whole) return kFp8SharesPassGroups * l.passes + (g - whole) * (l.last % kFp8SharesPassGroups);
+  const uint32_t b = g / l.tiles, t = g - b * l.tiles;
+  const uint32_t height = b + 1 < l.bands ? l.band : l.last / kFp8SharesPassGroups * kFp8SharesPassGroups;
+  return b * l.tiles * l.band + t * height;
+}
+
+// A pass: its column tile, its first group of tokens, its groups.
+struct Fp8SharesPass {
+  uint32_t tile = 0, group = 0, count = 0;
+};
+
+// The pass that starts at unit u of a share ending at `end`: up to 8 groups, within u's segment and
+// the share.
+IGNIS_PLAN_HD inline Fp8SharesPass fp8_shares_pass(const Fp8SharesLayout &l, uint32_t u, uint32_t end) {
+  constexpr uint32_t kPass = kFp8SharesPassGroups;
+  const uint32_t whole_units = kPass * l.passes;
+  const uint32_t last_whole = l.last / kPass * kPass;
+  Fp8SharesPass p;
+  uint32_t left = 0;
+  if (u < whole_units) {
+    const uint32_t band_units = l.tiles * l.band;
+    const uint32_t b = u / band_units;
+    const uint32_t height = b + 1 < l.bands ? l.band : last_whole;
+    const uint32_t in = u - b * band_units;
+    p.tile = in / height;
+    const uint32_t at = in - p.tile * height;
+    p.group = b * l.band + at;
+    left = height - at;
+  } else {
+    const uint32_t tail = l.last % kPass, in = u - whole_units;
+    p.tile = in / tail;
+    const uint32_t at = in - p.tile * tail;
+    p.group = (l.bands - 1) * l.band + last_whole + at;
+    left = tail - at;
+  }
+  const uint32_t room = end - u;
+  p.count = left < room ? left : room;
+  if (p.count > kPass) p.count = kPass;
+  return p;
+}
+
+// The units [begin, end) CTA `cta` takes.
+IGNIS_PLAN_HD inline void fp8_shares_cta(const Fp8SharesLayout &l, uint32_t cta, uint32_t &begin, uint32_t &end) {
+  constexpr uint32_t kPass = kFp8SharesPassGroups;
+  if (cta < l.full) {
+    begin = kPass * cta;
+    end = begin + kPass;
+    return;
+  }
+  const uint32_t j = cta - l.full, first = kPass * l.full, n = l.rest_segments;
+  // The rest's units before its segment i.
+  auto before = [&](uint32_t i) -> uint32_t {
+    return i == 0 ? 0u : i >= n ? l.rest : fp8_shares_segment_start(l, l.rest_first + i) - first;
+  };
+  if (n > l.shares) {
+    begin = first + before(j * n / l.shares);
+    end = first + before((j + 1) * n / l.shares);
+    return;
+  }
+  const uint32_t spare = l.shares - n;
+  // The share CTAs before the rest's segment i: one a segment, and the spare ones in proportion.
+  auto ctas_before = [&](uint32_t i) -> uint32_t { return i + before(i) * spare / l.rest; };
+  uint32_t lo = 0, hi = n;  // ctas_before(lo) <= j < ctas_before(hi)
+  while (hi - lo > 1) {
+    const uint32_t mid = (lo + hi) / 2;
+    if (ctas_before(mid) <= j) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const uint32_t k0 = ctas_before(lo), k = ctas_before(lo + 1) - k0;
+  const uint32_t at = before(lo), size = before(lo + 1) - at;
+  begin = first + at + size * (j - k0) / k;
+  end = first + at + size * (j - k0 + 1) / k;
+}
+
+// The take rule's time model, in 64ths of a pass with a second CTA beside it on its SM (P). Ratios of
+// one SM's own times, so the same on any card holding the form's image (the same SM): the card enters
+// the rule through its SMs and slots alone. Measured on the RTX 5090's SMs (#956's Nsight captures and
+// its round 2 timed session, the form's share waves split within a column tile).
+// - A pass with no second CTA on its SM takes 41/64 P: the tensor pipe busy 69% of a lone CTA's active
+//   cycles against 89% with two, 0.89 / (2 x 0.69) = 0.645.
+// - A share of u units (u <= 8) takes (32 + 4 u)/64 P: every stage of its K loop at least at half a
+//   pass's pace (the stages' latency, whatever the share holds), plus u/8 of the other half for its
+//   products; a whole pass's 8 units, P. Measured: shares of 2 units 0.60 P, 4 0.72-0.84, 5 0.75-0.82,
+//   7 0.94-1.0. A share wave of no more CTAs than SMs runs each alone: 41/64 of that.
+// - Each wave of the form's CTAs costs one stage of the K loop more than the tiles' (its plan and its
+//   pass lookups a CTA, a barrier a pass: +0.9% a whole pass at 64 stages), a fixed time, so a larger
+//   share of a short loop: at the same shares of 2 units against lone tiles at 129 tokens the GDN's
+//   qkv (64 stages) ran 7% faster on the form and the mix's up product (8 stages) 12% slower.
+inline constexpr uint64_t kFp8SharesLonePass = 41;
+inline constexpr uint64_t kFp8SharesShareFloor = 32;
+inline constexpr uint64_t kFp8SharesShareUnit = 4;
 
 struct Fp8SharesPlan {
-  int32_t ctas = 0;    // the grid
-  int32_t full = 0;    // its first CTAs, which take a pass of 8 groups each
-  int32_t band = 0;    // groups of tokens a band
+  Fp8SharesLayout layout;
+  int32_t ctas = 0;    // the grid: full + shares; 0 where the form cannot take the call
   bool takes = false;  // whether a single product (one weight, or a SwiGLU) takes the form
 };
 
 // The form's plan for a call of `b_rows` B rows (its outputs; a SwiGLU's gate and up rows together) x
 // `tokens` over `cols` inputs, `ctas_per_sm` of its CTAs an SM (its occupancy, which the runtime
-// reports):
-// - the grid: as many whole waves of the card's resident slots (SMs x CTAs an SM) as the call has
-//   passes of 8 groups for, a CTA a pass (`full`: the 128 x 128 tile's own work, so each runs at the
-//   tile's rate, a whole pass inside one weight running the tile kernel's own body, an SM whose CTA
-//   ends taking the next one), then the units left (less than a wave of
-//   passes) in equal shares, within a unit, over the slots or over a CTA a unit where fewer: the last
-//   wave spread over the card rather than part empty. A CTA holding its share to the call's end ran
-//   its last part alone on its SM, its partner having ended first, and a share of a pass and a bit
-//   ran its bit at a pass's cost: both measured, so the passes are whole and the shares are the last
-//   wave alone;
+// reports), slots = SMs x that:
+// - the CTAs: as many whole waves of the slots as the call has whole passes for, a CTA a pass (the
+//   128 x 128 tile's own work: a whole pass inside one weight runs the tile kernel's own body, and an
+//   SM whose CTA ends takes the next one), then the units left over the slots, or a CTA a unit where
+//   fewer: the last wave spread over the card rather than part empty (the layout above);
 // - the band: the most whole passes of groups whose x (16 tokens x `cols` BF16 a group) fits half the
 //   card's L2, at least one pass and at most every group, so that a band's x stays in the L2 while
-//   each column tile's weights pass through it once a band (measured faster than the tiles' order,
-//   the weights held, at 2,048 and 4,096 tokens: #956's timed sessions A and B);
-// - takes: a single product takes the form where its plan has a wave of passes or more, the 128 x
-//   128 tiles leave a tenth of their waves' slots or more empty, a pass has 1,024 inputs or more (32
-//   stages: a shorter one's fixed cost outweighs the fill) and the units left are fewer than the
-//   slots (a unit a CTA) or 4 groups a slot or more (a share of a group or two costs nearly a pass);
-//   a SwiGLU where its units fill half a wave of passes. Where any of these fails the tiles (a
-//   SwiGLU: the portable form) ran as fast or faster in #956's timed sessions (RTX 5090, us a chunk,
-//   form against tiles): a GDN out projection at 2,048 tokens with no wave of passes, 6,983 against
-//   6,676; a qkv at 16,384 with the tiles' waves 0.96 full, 82,159 against 81,619; the mix's up
-//   product (256 inputs) at 2,048, 5,864 against 5,209; the shared expert's down (512 inputs) at
-//   4,096, 2,446 against 2,366; Flash-Next's GDN z at 2,048 (2 units a slot left), 13,600 against
-//   12,560; the portable SwiGLU at 1,024 units, 2,724 against 3,540, but 5,400 against 4,645 at
-//   2,048. The products of one x in one launch take the form at every width.
+//   each column tile's weights pass through it once a band;
+// - takes: a single product takes the form where the model above gives it no more time than what it
+//   would run otherwise. Both run the same whole waves; the form gains where the other leaves its last
+//   wave's SMs idle. The tiles (where the call's tile is the 128 x 128 one, fp8_linear_tile; a smaller
+//   tile is a narrow call's, which the form does not take): floor(tiles / slots) waves of P, then a
+//   last wave of L tiles, P where an SM holds two (L > SMs) and 41/64 P where none does. A SwiGLU's
+//   portable form (one CTA an SM): ceil(its CTAs / SMs) waves of 41/64 P. The form: its waves of a
+//   pass and a stage, then its share wave, the largest share's time and a stage. A card that holds one
+//   CTA of the form an SM runs every pass alone, its unit then a lone pass. The products of one x in
+//   one launch take the form at every width, whatever this says.
 inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_per_sm, uint32_t b_rows, uint32_t cols,
                                             uint32_t tokens, bool swiglu) {
+  constexpr uint64_t kPass = kFp8SharesPassGroups;
+  Fp8SharesPlan p;
   const uint64_t groups = (static_cast<uint64_t>(tokens) + kFp8SharesGroupTokens - 1) / kFp8SharesGroupTokens;
-  const uint64_t units = (static_cast<uint64_t>(b_rows) + kFp8SharesTileRows - 1) / kFp8SharesTileRows * groups;
-  const uint64_t slots = static_cast<uint64_t>(d.sms > 0 ? d.sms : 1) * static_cast<uint64_t>(ctas_per_sm > 0 ? ctas_per_sm : 1);
+  const uint64_t tiles = (static_cast<uint64_t>(b_rows) + kFp8SharesTileRows - 1) / kFp8SharesTileRows;
+  const uint64_t units = tiles * groups;
+  if (units == 0 || units >= (uint64_t{1} << 31)) return p;
+  const uint64_t sms = static_cast<uint64_t>(d.sms > 0 ? d.sms : 1);
+  const uint64_t per_sm = static_cast<uint64_t>(ctas_per_sm > 0 ? ctas_per_sm : 1);
+  const uint64_t slots = sms * per_sm;
   const uint64_t half_l2 = d.l2_bytes > 0 ? static_cast<uint64_t>(d.l2_bytes) / 2 : 0;
   const uint64_t group_bytes = static_cast<uint64_t>(kFp8SharesGroupTokens) * cols * 2;
-  const uint64_t fits = group_bytes == 0 ? 0 : half_l2 / group_bytes / kFp8SharesPassGroups * kFp8SharesPassGroups;
-  const uint64_t band = fits > kFp8SharesPassGroups ? fits : kFp8SharesPassGroups;
-  const uint64_t pass_units = slots * kFp8SharesPassGroups;
-  const uint64_t full = units / pass_units * slots;
-  const uint64_t rest = units - full * kFp8SharesPassGroups;
-  Fp8SharesPlan p;
-  p.full = static_cast<int32_t>(full);
-  p.ctas = static_cast<int32_t>(full + (rest < slots ? rest : slots));
-  p.band = static_cast<int32_t>(band < groups ? band : groups);
-  const uint64_t tile_m = kFp8LinearTileTokens[kFp8LinearTile128x128], tile_n = kFp8LinearTileOutputs[kFp8LinearTile128x128];
-  const uint64_t tiles = (static_cast<uint64_t>(b_rows) + tile_n - 1) / tile_n * ((static_cast<uint64_t>(tokens) + tile_m - 1) / tile_m);
-  const uint64_t tile_slots = (tiles + slots - 1) / slots * slots;
-  const bool short_left = rest < slots || rest >= 4 * slots;
-  p.takes = swiglu ? 2 * units >= pass_units
-                   : full > 0 && tiles * 10 < tile_slots * 9 && cols >= 1024 && short_left;
+  const uint64_t fits = group_bytes == 0 ? 0 : half_l2 / group_bytes / kPass * kPass;
+  const uint64_t band_fit = fits > kPass ? fits : kPass;
+  const uint64_t band = band_fit < groups ? band_fit : groups;
+  const uint64_t bands = (groups + band - 1) / band;
+  const uint64_t last = groups - (bands - 1) * band;
+  const uint64_t passes = tiles * ((bands - 1) * band / kPass + last / kPass);
+  const uint64_t full = passes / slots * slots;
+  const uint64_t rest = units - kPass * full;
+  const uint64_t shares = rest < slots ? rest : slots;
+  if (rest * shares >= (uint64_t{1} << 32)) return p;
+  Fp8SharesLayout &l = p.layout;
+  l.tiles = static_cast<uint32_t>(tiles);
+  l.groups = static_cast<uint32_t>(groups);
+  l.band = static_cast<uint32_t>(band);
+  l.bands = static_cast<uint32_t>(bands);
+  l.last = static_cast<uint32_t>(last);
+  l.passes = static_cast<uint32_t>(passes);
+  l.full = static_cast<uint32_t>(full);
+  l.shares = static_cast<uint32_t>(shares);
+  l.rest = static_cast<uint32_t>(rest);
+  // The segment the rest begins in: the whole pass after the last full one's, else the first of the
+  // groups past them.
+  uint64_t first = fp8_shares_pass_segments(l);
+  if (full < passes) {
+    const uint64_t b = kPass * full / (tiles * band);
+    const uint64_t height = b + 1 < bands ? band : last / kPass * kPass;
+    first = b * tiles + (kPass * full - b * tiles * band) / height;
+  }
+  l.rest_first = static_cast<uint32_t>(first);
+  l.rest_segments = rest == 0 ? 0 : fp8_shares_segments(l) - l.rest_first;
+  p.ctas = static_cast<int32_t>(full + shares);
+
+  // The take rule, in 64ths of P times the stages (a stage of the K loop: 64).
+  const uint64_t stages = cols / kFp8SharesStageInputs > 0 ? cols / kFp8SharesStageInputs : 1;
+  const uint64_t lone = per_sm >= 2 ? kFp8SharesLonePass : 64;
+  const uint64_t share = shares == 0 ? 0 : (rest + shares - 1) / shares;
+  uint64_t share_time = kFp8SharesShareFloor + kFp8SharesShareUnit * share;
+  if (per_sm >= 2 && shares <= sms) share_time = share_time * kFp8SharesLonePass / 64;
+  const uint64_t form = full / slots * (64 * stages + 64) + (rest == 0 ? 0 : share_time * stages + 64);
+  uint64_t other = 0;
+  if (swiglu) {
+    const uint64_t outputs = kFp8LinearPortableOutputs / 2;
+    const uint64_t ctas = (b_rows / 2 + outputs - 1) / outputs * ((tokens + kFp8LinearPortableTokens - 1) / kFp8LinearPortableTokens);
+    other = (ctas + sms - 1) / sms * lone * stages;
+  } else if (fp8_linear_tile(d, b_rows, tokens) == kFp8LinearTile128x128) {
+    const uint64_t bm = kFp8LinearTileTokens[kFp8LinearTile128x128], bn = kFp8LinearTileOutputs[kFp8LinearTile128x128];
+    const uint64_t tiles128 = (b_rows + bn - 1) / bn * ((tokens + bm - 1) / bm);
+    const uint64_t left = tiles128 % slots;
+    const uint64_t tail = left == 0 ? 0 : left > sms || per_sm < 2 ? 64 : lone;
+    other = (tiles128 / slots * 64 + tail) * stages;
+  }
+  p.takes = other > 0 && form <= other;
   return p;
 }
 
