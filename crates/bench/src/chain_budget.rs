@@ -64,7 +64,9 @@ const GROUPS: [(&str, Class, &[&str]); 20] = [
     ("KV cache: reading", Class::Compute, &["hq_rows"]),
     // GitHub #929: the hyper-connections' norms, reductions and injections read and write rows; their
     // products are tiles.
-    ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
+    // GitHub #958: the prompt waves' norm on one CTA a row (hc_row_norm) reads and writes rows too, and with
+    // it the MoE combine it folds on the 8-bit route.
+    ("hyper-connections", Class::Memory, &["::hc_norm", "::hc_row_norm", "::hc_reduce", "::hc_inject", "::hc_combine_inject", "::hc_down_activation"]),
     ("hyper-connections", Class::Compute, &["::hc_"]),
     // The GDN decode chain's projections and out projection (GitHub #819) are its FP8 GEMVs, the
     // convolution and the gating riding the first one's epilogue. GitHub #947: the W8A8 products on FP8
@@ -1201,6 +1203,7 @@ mod tests {
                     "void ignis::flash_next::hc_prefill::<unnamed>::up_kernel<ignis::flash_next::hc_prefill::<unnamed>::Tile<(int)128, (int)128, (int)2, (int)4, (int)3, (int)2, (int)32>>(const __nv_bfloat16 *, int, int, int)",
                     "void ignis::flash_next::<unnamed>::hc_overlap_up<ignis::flash_next::<unnamed>::OverlapDims<(int)2048, (int)256, (int)3, (int)4>, (int)1, (bool)0, (bool)1>(const unsigned char *, const __nv_bfloat16 *)",
                     "ignis::flash_next::<unnamed>::hc_norm_inject(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, float *, const __nv_bfloat16 *, const float *, int, int, float)",
+                    "void ignis::flash_next::<unnamed>::hc_row_norm<(int)2048, (int)1, (ignis::flash_next::<unnamed>::PendingKind)2, (bool)0>(ignis::flash_next::<unnamed>::RowNormArgs)",
                 ],
             ),
             (
@@ -1251,6 +1254,8 @@ mod tests {
         // The norms of the hyper-connections are carried by the memory's bandwidth, their products by waves.
         assert_eq!(entry_of("ignis::flash_next::<unnamed>::hc_reduce(const __nv_bfloat16 *, int)").1, Class::Memory);
         assert_eq!(entry_of(families[8].1[0]).1, Class::Compute);
+        // GitHub #958: the norm on one CTA a row, the combine folded in, by the memory's bandwidth.
+        assert_eq!(entry_of(families[8].1[3]).1, Class::Memory);
         // GitHub #930: the router's tensor-core product is carried by its waves, the FP32 route's by the
         // memory's bandwidth; one "router" in the tables either way.
         assert_eq!(entry_of(families[0].1[3]).1, Class::Compute);

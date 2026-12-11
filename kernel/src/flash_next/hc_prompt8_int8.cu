@@ -160,6 +160,8 @@ int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
 
 void set_reference(bool on) { g_reference.store(on); }
 
+bool reference_on() { return g_reference.load(); }
+
 bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   if (!here(format) || p.streams != 4 || p.rank <= 0 || p.rank % DownTile::BN != 0 || p.width % (kSegments * kBK) != 0 ||
       p.rows <= 0 || p.rows > kMaxRows || p.codes == nullptr || p.scales == nullptr || p.w_codes == nullptr ||
@@ -195,19 +197,25 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
 }
 
 bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
+  const bool rebuild = p.residual != nullptr;
+  const bool rows_in = rebuild ? p.inv_rms != nullptr && p.norm_w != nullptr &&
+                                     reinterpret_cast<std::uintptr_t>(p.inv_rms) % 16 == 0
+                               : p.normed != nullptr;
   if (!here(format) || !takes(4, p.hidden, p.rank, p.rows) || p.act == nullptr || p.w_codes == nullptr ||
-      p.w_scales == nullptr || (p.raw == nullptr && (p.normed == nullptr || p.x == nullptr)) ||
+      p.w_scales == nullptr || (p.raw == nullptr && (!rows_in || p.x == nullptr)) ||
       (p.inject_part != nullptr && p.inj == nullptr)) {
     return false;
   }
   const int device = current_device();
   const int sms = g_sms[device].load();
   const bool reference = g_reference.load();
-  const int32_t columns = p.hidden / (UpTile::BN / 4);
+  // The frozen up kernel reads the normed rows.
+  if (reference && rebuild) return false;
+  const int32_t halves = p.hidden / (UpTile::BN / 8);
   const int32_t count = reference ? reference::up_tiles(p.rows, p.hidden, sms)
                         : p.groups > 0 ? p.groups
                                        : up_groups(p.rows, p.hidden, sms);
-  if (count < 1 || count > columns) return false;
+  if (count < 1 || count > (p.whole_runs ? halves / 2 : halves)) return false;
   if (format == PromptEightBit::Int8) {
     launch_up_kernel<true>(p, count, reference, stream);
   } else {

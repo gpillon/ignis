@@ -23,8 +23,11 @@
 //          of act per token into shared memory (a warp a row: eight BF16 a lane, the amax by
 //          shuffles; each row's scale divided out once, by one lane), then runs a contiguous run of
 //          the row tile's weight tiles over them, the
-//          next one loading during each epilogue; the runs split hidden / 32 tiles over `groups`
-//          CTAs, sized from the SM count so every CTA of a 1,024-row wave is resident at once.
+//          next one loading during each epilogue; the runs split hidden / 16 half tiles over
+//          `groups` CTAs (two halves a tile, a run of odd length ending on a half tile on every warp;
+//          GitHub #958), sized from the SM count so every CTA of a 1,024-row wave is resident at once.
+//          The reduce reads the normed rows, or (GitHub #958, Up::residual) rebuilds them from the
+//          residual, the rows' inverse RMS and the norm's weights, the norm's own expression.
 //          rank 256: K in one pass. The reduce's gates by hc_prompt8_gate.cuh (no branch a gate).
 // hc_prompt8_reference.cuh holds the kernels as #943 first shipped them, the byte-for-byte oracle.
 #pragma once
@@ -42,6 +45,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::hc_prompt8 {
 
@@ -124,6 +128,8 @@ __device__ __forceinline__ void cp_async16_zfill(void *smem, const void *gmem, b
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(valid ? 16 : 0));
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+// A hint: the 128-byte line of `p` into the SM's L1.
+__device__ __forceinline__ void prefetch_l1(const void *p) { asm volatile("prefetch.global.L1 [%0];\n" ::"l"(p)); }
 template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void *smem) {
@@ -460,11 +466,16 @@ __global__ void __launch_bounds__(DownTile::THREADS, 2) hc8_down_kernel(const Do
   }
 }
 
-template <bool kInt8>
-__global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_kernel(const Up p, int groups) {
+// kRebuild (GitHub #958): the reduce's normed values rebuilt from the residual (Up::residual), each
+// (row, stream)'s inverse RMS and the norm's weights, by hc.cu's norm_stream_of expression; else read
+// from Up::normed.
+template <bool kInt8, bool kRebuild>
+__global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_kernel(const Up p, int groups,
+                                                                                       int granule) {
   using T = UpTile;
   using Acc = typename Fmt<kInt8>::Acc;
   constexpr int kStreams = 4;
+  constexpr int kHalf = T::BN / kStreams / 2;  // hidden columns a half tile
   extern __shared__ __align__(128) unsigned char smem_raw[];
   uint8_t *sa = smem_raw;
   uint8_t *sb = smem_raw + T::A_BYTES;
@@ -472,34 +483,54 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int warp_m = warp / T::WN;
-  const int warp_n = warp % T::WN;
   const int g = lane >> 2;
   const int c = lane & 3;
   const int m0 = blockIdx.y * T::BM;
-  // This CTA's run of the row tile's weight tiles: [first, end) of hidden / 32, one of `groups`
-  // contiguous runs whose lengths differ by at most one.
-  const int columns = p.hidden / (T::BN / kStreams);
-  const int first = static_cast<int>(static_cast<long long>(blockIdx.x) * columns / groups);
-  const int end = static_cast<int>(static_cast<long long>(blockIdx.x + 1) * columns / groups);
+  // This CTA's run of the row tile's half tiles (16 hidden columns of the four streams): [first, end)
+  // of hidden / 16, one of `groups` contiguous runs whose lengths differ by at most one (GitHub #958:
+  // in half tiles, so the runs of a wide call differ by half a tile where they differed by a whole
+  // one, #943's capture: 3.05 tiles a CTA against the longest run's 4). The run is taken two halves
+  // at a time, as one tile of 32 columns; a run of odd length ends on a half tile (`tile` below).
+  // `granule` 2 (Up::whole_runs) splits the runs in whole tiles, as #943 did.
+  const int units = p.hidden / kHalf / granule;
+  const int first = static_cast<int>(static_cast<long long>(blockIdx.x) * units / groups) * granule;
+  const int end = static_cast<int>(static_cast<long long>(blockIdx.x + 1) * units / groups) * granule;
 
-  auto load_b = [&](int nt) {
-    const int h0 = nt * (T::BN / kStreams);
+  // The tile from half tile `u`: 32 columns, or 16 where the run ends after one half.
+  auto load_b = [&](int u) {
+    const int h0 = u * kHalf;
+    const int rows = u + 1 < end ? T::BN : T::BN / 2;
     constexpr int kChunks = T::ROW / 16;
 #pragma unroll
     for (int i = 0; i < T::BN * kChunks / T::THREADS; ++i) {
       const int chunk = tid + i * T::THREADS;
       const int l = chunk / kChunks;
       const int part = chunk % kChunks;
+      if (l >= rows) continue;
       const int row = ((l & 31) >> 3) * p.hidden + h0 + (l >> 5) * 8 + (l & 7);
       cp_async16_zfill(sb + swz(l, part, T::ROW), p.w_codes + static_cast<size_t>(row) * kUpRank + part * 16, true);
     }
   };
   // The weights are the load's: read before the wait. Everything after it reads the down launch's
   // output or the norm's (hc.cu launches this as the down launch's programmatic dependent).
-  load_b(first);
+  if (first < end) load_b(first);
   cp_async_commit();
   ignis::pdl::wait();
+  if constexpr (kRebuild) {
+    // GitHub #958: the epilogues' inverse RMS of the tile's rows and the run's norm weights fetched into
+    // the L1 now, so no epilogue waits on the L2 for them (Nsight Compute, #958: long scoreboard 1.9 ->
+    // 3.0 a issue with them loaded in the epilogues). After the wait: the norm launch wrote the first.
+    const int lane_line = tid - 32;
+    if (tid < T::BM / 8 && m0 + tid * 8 < p.rows) {
+      prefetch_l1(p.inv_rms + static_cast<size_t>(m0 + tid * 8) * kStreams);
+    } else if (lane_line >= 0 && lane_line < kStreams * 4) {
+      // Each stream's run of columns: at most 7 half tiles, 224 bytes, 3 lines from the first one's.
+      const auto *row = reinterpret_cast<const char *>(p.norm_w + static_cast<size_t>(lane_line / 4) * p.hidden);
+      const auto from = reinterpret_cast<std::uintptr_t>(row + first * kHalf * 2) & ~std::uintptr_t{127};
+      const auto line = from + static_cast<std::uintptr_t>(lane_line % 4) * 128;
+      if (line < reinterpret_cast<std::uintptr_t>(row + end * kHalf * 2)) prefetch_l1(reinterpret_cast<const void *>(line));
+    }
+  }
 
   // The rows' activations, quantized per token: a warp a row, eight values a lane, the warp's rows'
   // loads all issued first (Nsight Compute, #943: one row at a time, their latency was a tenth of the
@@ -572,59 +603,103 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
     if (lane == 0) s_scale[r] = t < p.rows ? scale : 0.0F;
   }
 
-  const int a_row = warp_m * T::WARP_M + (lane & 15);
   const int a_half = lane >> 4;
-  const int b_row = warp_n * T::WARP_N + (lane & 7) + ((lane >> 4) << 3);
   const int b_half = (lane >> 3) & 1;
-  for (int nt = first; nt < end; ++nt) {
+  int u = first;  // the run's next half tile: the tile after the current one loads during its epilogue
+  // One tile of the run: kMi 2, 32 columns (128 weight rows), the warps 2 x 4 of 32 x 32; kMi 1, a half
+  // tile of 16 columns (64 weight rows), the warps 4 x 2 of 16 x 32, so its time is half a tile's on
+  // every warp. Either way each warp's four n8 fragments are the four streams of its two columns, and
+  // an output's m16 and n8 positions and k32 steps are those of the full tile: the same bits.
+  const auto tile = [&](auto mi_of, int h0) {
+    constexpr int kMi = decltype(mi_of)::value;
+    constexpr int kWn = kMi == T::MI ? T::WN : 2;
+    constexpr int kWarpM = 16 * kMi;
+    const int wm = warp / kWn;
+    const int wn = warp % kWn;
+    const int a_row = wm * kWarpM + (lane & 15);
+    const int b_row = wn * T::WARP_N + (lane & 7) + ((lane >> 4) << 3);
     // The tile's local weight row l is stream (l % 32) / 8's row of hidden column h0 + (l / 32) * 8 + l % 8,
-    // so warp_n's fragment ni holds stream ni of the columns h, h + 1. Its epilogue's operands -- the
-    // weight scales, the normed values -- are loaded before the products, so their latency hides behind
-    // the MMAs (Nsight Compute, #943: loaded in the epilogue, they were most of the kernel's stalls).
-    const int h = nt * (T::BN / kStreams) + warp_n * 8 + 2 * c;
+    // so warp wn's fragment ni holds stream ni of the columns h, h + 1. Its epilogue's operands -- the
+    // weight scales, the normed values (or the residual they are rebuilt from, read through the L2 alone
+    // so the L1 keeps the inverse RMS and the norm's weights) -- are loaded before the products, so their
+    // latency hides behind the MMAs (Nsight Compute, #943: loaded in the epilogue, they were most of the
+    // kernel's stalls).
+    const int h = h0 + wn * 8 + 2 * c;
     float w0[kStreams], w1[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
       w0[s] = Fmt<kInt8>::w_scale(p.w_scales, s * p.hidden + h);
       w1[s] = Fmt<kInt8>::w_scale(p.w_scales, s * p.hidden + h + 1);
     }
-    __nv_bfloat162 nv[T::MI][2][kStreams];
+    __nv_bfloat162 nv[kMi][2][kStreams];
 #pragma unroll
-    for (int mi = 0; mi < T::MI; ++mi) {
+    for (int mi = 0; mi < kMi; ++mi) {
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
-        const int t = m0 + warp_m * T::WARP_M + mi * 16 + g + hh * 8;
+        const int t = m0 + wm * kWarpM + mi * 16 + g + hh * 8;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-          nv[mi][hh][s] = t < p.rows && p.raw == nullptr
-                              ? *reinterpret_cast<const __nv_bfloat162 *>(
-                                    p.normed + (static_cast<size_t>(t) * kStreams + s) * p.hidden + h)
-                              : __floats2bfloat162_rn(0.0F, 0.0F);
+          const size_t at = (static_cast<size_t>(t) * kStreams + s) * p.hidden + h;
+          if (t >= p.rows || p.raw != nullptr) {
+            nv[mi][hh][s] = __floats2bfloat162_rn(0.0F, 0.0F);
+          } else if constexpr (kRebuild) {
+            nv[mi][hh][s] = __ldcg(reinterpret_cast<const __nv_bfloat162 *>(p.residual + at));
+          } else {
+            nv[mi][hh][s] = *reinterpret_cast<const __nv_bfloat162 *>(p.normed + at);
+          }
         }
       }
     }
     cp_async_wait<0>();
     __syncthreads();
-    Acc acc[T::MI][T::NI][4] = {};
+    Acc acc[kMi][T::NI][4] = {};
 #pragma unroll
     for (int ks = 0; ks < T::KSTEPS; ++ks) {
-      k32_step<kInt8, T::MI, T::NI>(sa, sb, a_row, b_row, 2 * ks + a_half, 2 * ks + b_half, T::ROW, acc);
+      k32_step<kInt8, kMi, T::NI>(sa, sb, a_row, b_row, 2 * ks + a_half, 2 * ks + b_half, T::ROW, acc);
     }
     // Every warp has read the tile's weights: the next tile loads during this one's epilogue.
     __syncthreads();
-    if (nt + 1 < end) {
-      load_b(nt + 1);
+    if (u < end) {
+      load_b(u);
       cp_async_commit();
     }
+    // GitHub #958: the rebuilt normed values' factors for the warp's columns h, h + 1 of each stream:
+    // 1 + w, as norm_stream_of takes it.
+    [[maybe_unused]] float n0[kStreams], n1[kStreams];
+    if constexpr (kRebuild) {
 #pragma unroll
-    for (int mi = 0; mi < T::MI; ++mi) {
+      for (int s = 0; s < kStreams; ++s) {
+        const float2 wv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(p.norm_w + s * p.hidden + h));
+        n0[s] = 1.0F + wv.x;
+        n1[s] = 1.0F + wv.y;
+      }
+    }
+#pragma unroll
+    for (int mi = 0; mi < kMi; ++mi) {
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
         // Every lane runs its rows, those past p.rows too (zero codes and scales), so the warp takes
         // its gates together; only the stores watch p.rows.
-        const int r = warp_m * T::WARP_M + mi * 16 + g + hh * 8;
+        const int r = wm * kWarpM + mi * 16 + g + hh * 8;
         const int t = m0 + r;
         const float a = s_scale[r];
+        // GitHub #958: the row's normed values, bf16(v * inv * (1 + w)) of its residual v as hc.cu's
+        // norm_stream_of rounds them; a row past p.rows has a zero residual and so zero values.
+        if constexpr (kRebuild) {
+          float inv[kStreams] = {};
+          if (t < p.rows) {
+            const float4 q = *reinterpret_cast<const float4 *>(p.inv_rms + static_cast<size_t>(t) * kStreams);
+            inv[0] = q.x;
+            inv[1] = q.y;
+            inv[2] = q.z;
+            inv[3] = q.w;
+          }
+#pragma unroll
+          for (int s = 0; s < kStreams; ++s) {
+            const float2 v = __bfloat1622float2(nv[mi][hh][s]);
+            nv[mi][hh][s] = __floats2bfloat162_rn(v.x * inv[s] * n0[s], v.y * inv[s] * n1[s]);
+          }
+        }
         __nv_bfloat162 up[kStreams];
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
@@ -661,6 +736,16 @@ __global__ void __launch_bounds__(UpTile::THREADS, UpTile::CTAS_PER_SM) hc8_up_k
                                  __float2bfloat16(sum1 / static_cast<float>(kStreams)));
         }
       }
+    }
+  };
+  while (u < end) {
+    const int h0 = u * kHalf;
+    if (u + 1 < end) {
+      u += 2;
+      tile(std::integral_constant<int, T::MI>{}, h0);
+    } else {
+      u += 1;
+      tile(std::integral_constant<int, 1>{}, h0);
     }
   }
   // hc.cu's inject_weight for the tile's rows, by the CTAs of the first columns.
@@ -730,8 +815,9 @@ template <bool kInt8> bool prepare_kernels(int32_t &clusters) {
   clusters = 0;
   cudaFuncAttributes attributes{};
   bool ok = prepare_down<kInt8, false>() && prepare_down<kInt8, true>() &&
-            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8>) == cudaSuccess &&
-            set_attributes(hc8_up_kernel<kInt8>, UpTile::SMEM) == cudaSuccess && reference::prepare_kernels<kInt8>();
+            cudaFuncGetAttributes(&attributes, hc8_up_kernel<kInt8, false>) == cudaSuccess &&
+            set_attributes(hc8_up_kernel<kInt8, false>, UpTile::SMEM) == cudaSuccess &&
+            set_attributes(hc8_up_kernel<kInt8, true>, UpTile::SMEM) == cudaSuccess && reference::prepare_kernels<kInt8>();
   // No image for this device, or no attribute: consumed here, so no later launch check reads it as its own.
   if (!ok) (void)cudaGetLastError();
   int device = 0;
@@ -768,8 +854,9 @@ template <bool kInt8> void launch_up_kernel(const Up &p, int32_t count, bool ref
     return;
   }
   const dim3 grid(static_cast<uint32_t>(count), static_cast<uint32_t>((p.rows + UpTile::BM - 1) / UpTile::BM));
-  (void)ignis::pdl::launch(hc8_up_kernel<kInt8>, grid, dim3(UpTile::THREADS), UpTile::SMEM, stream, p.dependent, p,
-                           static_cast<int>(count));
+  const auto kernel = p.residual != nullptr ? hc8_up_kernel<kInt8, true> : hc8_up_kernel<kInt8, false>;
+  (void)ignis::pdl::launch(kernel, grid, dim3(UpTile::THREADS), UpTile::SMEM, stream, p.dependent, p,
+                           static_cast<int>(count), p.whole_runs ? 2 : 1);
 }
 
 }  // namespace

@@ -26,7 +26,9 @@
 //   route's rows that names an 8-bit format (Batch::hc_eight_bit), every wave of the call, its last
 //   one of 1..8 rows too, at Qwen4-35B-A3B's geometry takes the products on 8-bit activations
 //   (hc_prompt8.h), its norm writing each stream-row's codes and scale beside its BF16 values: moves
-//   bits, the same in any wave; a call of 8 rows or fewer keeps the routes above.
+//   bits, the same in any wave; a call of 8 rows or fewer keeps the routes above. Since GitHub #958
+//   a prompt wave's norm runs on one CTA a row (hc_row_norm: y, or the combine's operands, loaded
+//   once a row) and on the 8-bit route takes a pending combine inside its load; the same bits.
 // Both routes round to BF16 at the module's points (hc.h); they differ only in
 // fp32 summation order. Partials are combined in a fixed order: no atomics,
 // every replay agrees.
@@ -1270,6 +1272,292 @@ __global__ void __launch_bounds__(kThreads)
 static_assert(kFlashNextHidden % kThreads == 0 && kQwen4Hidden % kThreads == 0,
               "hc_combine_inject's CTA takes 256 columns of a row");
 
+// ---- a prompt wave's norm on one CTA a row (GitHub #958) ------------------------------------------
+//
+// hc_norm and hc_norm_inject run one CTA a (row, stream): each of a row's four CTAs loads the whole
+// sublayer output y of the row, and the 8-bit route's norm writes each stream-row's normed values
+// (16 KiB a token), which only its up product reads back. hc_row_norm runs one CTA a row and all its
+// streams: y (or, after a MoE block, the combine's operands, which it combines itself as
+// ignis_moe_combine would, zeroing the accumulator once read: the combined y is not written) is loaded
+// once a row; on the 8-bit route (kCodes) it can also leave out the normed values and write each (row,
+// stream)'s inverse RMS instead, from which the up product rebuilds them (hc_prompt8.h's Up::residual;
+// fn_hc_set_row_norm_rebuild, off by default: #958's timed session found the rebuild cost the up
+// product's epilogue more than the norm's stores it saved). Thread t holds
+// elements t, t + 256, ... of every stream, so each stream's squares, amax, codes and inject partials are
+// hc_norm's chains in hc_norm's order (norm_stream_of, quantize_stream, inject_partials): the same bits.
+// Its shared memory is one stream's normed values, so the L1 keeps the weights every row reads (the
+// norm's and block_inject's, 80 KiB at Qwen4-35B-A3B's hidden; Nsight Compute, #958: with the whole
+// row's 16 KiB of normed values in shared memory the carveout took 100 KB of the SM's 128, the L1 hit
+// 6-9% and the weights were two thirds of the kernel's L2 traffic).
+
+struct RowNormArgs {
+  __nv_bfloat16 *hidden = nullptr;        // [rows][4][hidden]: the residual, rewritten in place with a pending inject
+  const __nv_bfloat16 *w = nullptr;       // [4][hidden]: the norm's weights
+  const __nv_bfloat16 *inject = nullptr;  // block_inject [4][4 * hidden], or null (the final mixer)
+  float *part = nullptr;                  // [rows][4][4]: the inject partials
+  __nv_bfloat16 *normed = nullptr;        // kNormed: [rows][4][hidden]
+  uint8_t *codes = nullptr;               // kCodes: [rows][4][hidden]
+  float *code_scales = nullptr;           // kCodes: [rows][4]
+  float *inv_rms = nullptr;               // kCodes: [rows][4]
+  const __nv_bfloat16 *y = nullptr;       // kInject: [rows][hidden]
+  const float *inj = nullptr;             // kInject, kCombine: [rows][4]
+  long long *acc = nullptr;               // kCombine: [rows][hidden], zeroed once read
+  const float *shared = nullptr;          // kCombine: [rows][hidden]
+  const __nv_bfloat16 *x = nullptr;       // kCombine: [rows][hidden]: the MoE block's input
+  const __nv_bfloat16 *w_gate = nullptr;  // kCombine: [hidden]
+  float eps = 0.0F;
+};
+
+// Its 64-80 registers a thread hold three or four CTAs an SM; held to four (64), the 8-bit forms spilled
+// (16-80 bytes a thread on sm_120a, #958's ptxas reports), so the compiler's count stands.
+template <int32_t kHidden, int32_t kCodes, PendingKind kPending, bool kNormed>
+__global__ void __launch_bounds__(kThreads) hc_row_norm(const RowNormArgs a) {
+  constexpr int32_t kStreams = kDecodeStreams;
+  constexpr int32_t kSpan = kHidden / kThreads;
+  constexpr int32_t kVectors = kHidden / 8;  // a stream's 16-byte vectors
+  constexpr bool kInt8 = kCodes == 2;
+  static_assert(kSpan * kThreads == kHidden && kSpan <= kNormSpan, "a thread's elements of a stream are whole");
+  static_assert(kThreads == ignis_moe::kCombineThreads, "the combine's gate is written for this CTA");
+  // One stream's normed values at a time (4 KiB at Qwen4-35B-A3B's hidden): a CTA's shared memory stays
+  // small enough for the SM's L1 to hold the weights every row reads (fn_hc_prepare's carveout).
+  __shared__ __align__(16) __nv_bfloat16 row_normed[kHidden];
+  __shared__ float partial[kStreams][kWarps];
+  __shared__ float maxima[kStreams][kWarps];
+  __shared__ int finite_warps[kStreams][kWarps];
+  __shared__ float inject_partial[kStreams][kStreams][kWarps];
+  __shared__ float gate_partial[kWarps];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid / 32;
+  const int32_t lane = tid % 32;
+  const std::int64_t row = blockIdx.x;
+  __nv_bfloat16 *residual = a.hidden + row * kStreams * kHidden;
+
+  // 1. The row's loads, all issued before any reduction: its streams (through the L2 only: the up
+  //    product reads them again), the pending operands, and with a combine its gate's dot product
+  //    (combine_gate's chain, the warp butterfly, the warps in order).
+  float v[kStreams][kSpan];
+#pragma unroll
+  for (int32_t s = 0; s < kStreams; ++s) {
+#pragma unroll
+    for (int32_t j = 0; j < kSpan; ++j) {
+      v[s][j] = __bfloat162float(__ldcg(residual + s * kHidden + tid + j * kThreads));
+    }
+  }
+  if constexpr (kPending != kNothing) {
+    float injection[kStreams];
+#pragma unroll
+    for (int32_t s = 0; s < kStreams; ++s) {
+      injection[s] = __ldg(a.inj + row * kStreams + s);
+    }
+    float y[kSpan];
+    if constexpr (kPending == kInject) {
+#pragma unroll
+      for (int32_t j = 0; j < kSpan; ++j) {
+        y[j] = __bfloat162float(__ldcg(a.y + row * kHidden + tid + j * kThreads));
+      }
+    } else {
+      float shared_v[kSpan];
+      long long routed[kSpan];
+      float dot = 0.0F;
+#pragma unroll
+      for (int32_t j = 0; j < kSpan; ++j) {
+        const std::int64_t i = row * kHidden + tid + j * kThreads;
+        shared_v[j] = __ldcg(a.shared + i);
+        routed[j] = __ldcg(a.acc + i);
+        dot = fmaf(__bfloat162float(__ldcg(a.x + i)), __bfloat162float(__ldg(a.w_gate + tid + j * kThreads)), dot);
+      }
+      dot = ignis_moe::warp_sum(dot);
+      if (lane == 0) {
+        gate_partial[warp] = dot;
+      }
+      __syncthreads();
+      float sum = 0.0f;
+#pragma unroll
+      for (int32_t w = 0; w < kWarps; ++w) {
+        sum += gate_partial[w];
+      }
+      const float gate = 1.0f / (1.0f + expf(-sum));
+#pragma unroll
+      for (int32_t j = 0; j < kSpan; ++j) {
+        // ignis_moe_combine's BF16 row; its accumulator zeroed for the next MoE op, as it does.
+        y[j] = __bfloat162float(ignis_moe::combine_value(gate, shared_v[j], routed[j]));
+        a.acc[row * kHidden + tid + j * kThreads] = 0;
+      }
+    }
+    // hc_inject_kernel's bf16(hidden + bf16(y * inj_s)), stored back in place.
+#pragma unroll
+    for (int32_t s = 0; s < kStreams; ++s) {
+#pragma unroll
+      for (int32_t j = 0; j < kSpan; ++j) {
+        v[s][j] = bf(v[s][j] + bf(y[j] * injection[s]));
+        residual[s * kHidden + tid + j * kThreads] = __float2bfloat16(v[s][j]);
+      }
+    }
+  }
+
+  // 2. Each stream's squares in block_sum's order, one barrier for the four; its inverse RMS.
+#pragma unroll
+  for (int32_t s = 0; s < kStreams; ++s) {
+    float squares = 0.0F;
+#pragma unroll
+    for (int32_t j = 0; j < kSpan; ++j) {
+      squares = fmaf(v[s][j], v[s][j], squares);
+    }
+    squares = warp_sum(squares);
+    if (lane == 0) {
+      partial[s][warp] = squares;
+    }
+  }
+  __syncthreads();
+  float inv[kStreams];
+#pragma unroll
+  for (int32_t s = 0; s < kStreams; ++s) {
+    float total = 0.0F;
+#pragma unroll
+    for (int32_t w = 0; w < kWarps; ++w) {
+      total += partial[s][w];
+    }
+    inv[s] = rsqrtf(total / static_cast<float>(kHidden) + a.eps);
+  }
+
+  // 3. The normed values, norm_stream_of's bf16(v * inv * (1 + w)), kept in v (as fp32) and, on the
+  //    16-bit route, written to `normed`.
+#pragma unroll
+  for (int32_t s = 0; s < kStreams; ++s) {
+#pragma unroll
+    for (int32_t j = 0; j < kSpan; ++j) {
+      const int32_t i = s * kHidden + tid + j * kThreads;
+      const __nv_bfloat16 n = __float2bfloat16(v[s][j] * inv[s] * (1.0F + __bfloat162float(__ldg(a.w + i))));
+      if constexpr (kNormed) {
+        a.normed[row * kStreams * kHidden + i] = n;
+      }
+      v[s][j] = __bfloat162float(n);
+    }
+  }
+
+  // 4. The 8-bit route: each stream-row's codes and scale (quantize_stream's rule: the amax and the
+  //    finiteness over the stream, its scale, each value's code), and its inverse RMS for the up product.
+  if constexpr (kCodes != 0) {
+#pragma unroll
+    for (int32_t s = 0; s < kStreams; ++s) {
+      float amax = 0.0F;
+      bool finite = true;
+#pragma unroll
+      for (int32_t j = 0; j < kSpan; ++j) {
+        amax = fmaxf(amax, fabsf(v[s][j]));
+        finite = finite && hc_prompt8::finite_value(v[s][j]);
+      }
+      for (int32_t offset = 16; offset > 0; offset /= 2) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, offset));
+      }
+      finite = __all_sync(0xffffffffU, finite);
+      if (lane == 0) {
+        maxima[s][warp] = amax;
+        finite_warps[s][warp] = finite ? 1 : 0;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int32_t s = 0; s < kStreams; ++s) {
+      float row_max = 0.0F;
+      bool finite = true;
+#pragma unroll
+      for (int32_t w = 0; w < kWarps; ++w) {
+        row_max = fmaxf(row_max, maxima[s][w]);
+        finite = finite && finite_warps[s][w] != 0;
+      }
+      const hc_prompt8::RowScale rs = hc_prompt8::row_scale<kInt8>(row_max, finite);
+      uint8_t *codes = a.codes + row * kStreams * kHidden + s * kHidden;
+#pragma unroll
+      for (int32_t j = 0; j < kSpan; ++j) {
+        codes[tid + j * kThreads] = hc_prompt8::code_of<kInt8>(v[s][j], rs.inverse);
+      }
+      if (tid == 0) {
+        a.code_scales[row * kStreams + s] = rs.scale;
+        a.inv_rms[row * kStreams + s] = inv[s];
+      }
+    }
+  }
+
+  // 5. The inject partials of every stream, inject_partials' chains and order, each stream's normed
+  //    values through shared memory in turn (the chains read them as 16-byte vectors).
+  if (a.inject != nullptr) {
+    float dots[kStreams][kStreams] = {};
+#pragma unroll
+    for (int32_t s = 0; s < kStreams; ++s) {
+      if (s > 0) {
+        __syncthreads();  // every warp has read the stream before
+      }
+#pragma unroll
+      for (int32_t j = 0; j < kSpan; ++j) {
+        row_normed[tid + j * kThreads] = __float2bfloat16(v[s][j]);
+      }
+      __syncthreads();
+#pragma unroll 2
+      for (int32_t c = tid; c < kVectors; c += kThreads) {
+        const uint4 nv = reinterpret_cast<const uint4 *>(row_normed)[c];
+#pragma unroll
+        for (int32_t j = 0; j < kStreams; ++j) {
+          const auto *wr = reinterpret_cast<const uint4 *>(a.inject + static_cast<std::int64_t>(j) * kStreams * kHidden +
+                                                           s * kHidden);
+          dots[s][j] = dot8(__ldg(wr + c), nv, dots[s][j]);
+        }
+      }
+    }
+#pragma unroll
+    for (int32_t s = 0; s < kStreams; ++s) {
+#pragma unroll
+      for (int32_t j = 0; j < kStreams; ++j) {
+        const float d = warp_sum(dots[s][j]);
+        if (lane == 0) {
+          inject_partial[s][j][warp] = d;
+        }
+      }
+    }
+    __syncthreads();
+    if (tid < kStreams * kStreams) {
+      const int32_t s = tid / kStreams;
+      const int32_t j = tid % kStreams;
+      float total = 0.0F;
+      for (int32_t k = 0; k < kWarps; ++k) {
+        total += inject_partial[s][j][k];
+      }
+      a.part[(row * kStreams + s) * kStreams + j] = total;
+    }
+  }
+}
+
+using RowNormKernel = void (*)(RowNormArgs);
+
+// The hc_row_norm form of a wave: the 8-bit route's (kCodes 1 FP8, 2 INT8) at Qwen4-35B-A3B's hidden,
+// any pending kind, with or without the normed rows (`normed`: fn_hc_set_row_norm_rebuild off); the 16-bit
+// route's (the normed rows written) at either model's hidden, nothing or an inject pending. Null where
+// none is compiled.
+template <int32_t kHidden, int32_t kCodes, bool kNormed> RowNormKernel row_norm_kernel_of(PendingKind kind) {
+  return kind == kNothing ? hc_row_norm<kHidden, kCodes, kNothing, kNormed>
+         : kind == kInject ? hc_row_norm<kHidden, kCodes, kInject, kNormed>
+                           : hc_row_norm<kHidden, kCodes, kCombine, kNormed>;
+}
+
+template <int32_t kHidden> RowNormKernel row_norm_kernel_at(int32_t codes, PendingKind kind, bool normed) {
+  if (codes == 0) {
+    if (kind == kNothing) return hc_row_norm<kHidden, 0, kNothing, true>;
+    if (kind == kInject) return hc_row_norm<kHidden, 0, kInject, true>;
+    return nullptr;
+  }
+  if constexpr (kHidden == kQwen4Hidden) {
+    if (codes == 1) return normed ? row_norm_kernel_of<kHidden, 1, true>(kind) : row_norm_kernel_of<kHidden, 1, false>(kind);
+    return normed ? row_norm_kernel_of<kHidden, 2, true>(kind) : row_norm_kernel_of<kHidden, 2, false>(kind);
+  }
+  return nullptr;
+}
+
+RowNormKernel row_norm_kernel(int32_t hidden, int32_t codes, PendingKind kind, bool normed) {
+  if (hidden == kQwen4Hidden) return row_norm_kernel_at<kQwen4Hidden>(codes, kind, normed);
+  if (hidden == kFlashNextHidden) return row_norm_kernel_at<kFlashNextHidden>(codes, kind, normed);
+  return nullptr;
+}
+
 std::size_t aligned(std::size_t bytes) {
   return (bytes + 255) / 256 * 256;
 }
@@ -1326,6 +1614,29 @@ std::atomic<bool> g_prefill_fused{true};
 // rows, 4 of 16), whose graphs keep the route of before, launch for launch.
 constexpr int32_t kPrefillFusedRows = 65;
 
+// GitHub #958: whether a prompt wave's norm runs on one CTA a row (hc_row_norm, fn_hc_set_row_norm), and
+// whether on the 8-bit route it leaves the normed rows to the up product to rebuild
+// (fn_hc_set_row_norm_rebuild, off: see fn_hc_set_row_norm_rebuild in hc.h).
+std::atomic<bool> g_row_norm{true};
+std::atomic<bool> g_row_norm_rebuild{false};
+
+// GitHub #958: a wave whose norm runs on hc_row_norm, at four streams of a hidden it is compiled for,
+// while fn_hc_set_row_norm is on: every wave of an 8-bit call (`eight`) at Qwen4-35B-A3B's hidden
+// (unless the frozen 8-bit kernels run, whose up product reads the normed rows of #943's norm:
+// hc_prompt8::reference_on(), the norm then as #943 ran it); a 16-bit wave of kPrefillFusedRows rows or
+// more while the prefill route's fusions are on (the route of before keeps hc_norm). Narrower 16-bit
+// waves, verify rounds' among them, keep hc_norm launch for launch.
+bool row_norm_wave(const Geometry &g, bool eight, int32_t rows) {
+  if (!g_row_norm.load(std::memory_order_relaxed) || g.streams != kDecodeStreams) {
+    return false;
+  }
+  if (eight) {
+    return g.hidden == kQwen4Hidden && !hc_prompt8::reference_on();
+  }
+  return (g.hidden == kQwen4Hidden || g.hidden == kFlashNextHidden) && rows >= kPrefillFusedRows &&
+         g_prefill_fused.load(std::memory_order_relaxed);
+}
+
 // A wave of `rows` rows (kPrefillFusedRows or more) runs its products on hc_prefill.h's kernels: at a
 // geometry they are written for (four streams; Flash-Next's or Qwen4-35B-A3B's hidden and rank: their
 // tiles divide both), FP8 row-scale projections, on a device whose image fn_hc_prepare found. Any other
@@ -1364,6 +1675,11 @@ struct WaveInject {
   const __nv_bfloat16 *y = nullptr;
   const float *inj = nullptr;
   __nv_bfloat16 *residual = nullptr;
+  // GitHub #958: a pending combine taken inside the waves' norms (hc_row_norm), y then not written.
+  long long *acc = nullptr;
+  const float *shared = nullptr;
+  const __nv_bfloat16 *x = nullptr;
+  const __nv_bfloat16 *w_gate = nullptr;
 };
 
 // The overlap route's two launches for `kRows` rows at the geometry D; `kind` kInject at any of its
@@ -1452,11 +1768,39 @@ void fn_hc_set_decode_fused(bool on) { set_fused(Fusion::HcNorm, on); }
 
 void fn_hc_set_overlap_dependent(bool on) { g_overlap_dependent.store(on, std::memory_order_relaxed); }
 
-void fn_hc_prepare() { (void)hc_prefill::prepare(); }
+namespace {
+
+// GitHub #958: hc_row_norm's carveout: the least shared memory its CTAs take (a quarter of the most), so
+// the rest of the SM's L1 holds the weights every row reads. Every compiled form, on the current device.
+void prepare_row_norm() {
+  for (const int32_t hidden : {kQwen4Hidden, kFlashNextHidden}) {
+    for (int32_t codes = 0; codes <= 2; ++codes) {
+      for (const PendingKind kind : {kNothing, kInject, kCombine}) {
+        for (const bool normed : {false, true}) {
+          if (const RowNormKernel kernel = row_norm_kernel(hidden, codes, kind, normed); kernel != nullptr) {
+            (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 25);
+          }
+        }
+      }
+    }
+  }
+  (void)cudaGetLastError();
+}
+
+}  // namespace
+
+void fn_hc_prepare() {
+  (void)hc_prefill::prepare();
+  prepare_row_norm();
+}
 
 bool fn_hc_prepare_eight_bit(PromptEightBit format) { return hc_prompt8::prepare(format); }
 
 void fn_hc_set_prefill_fused(bool on) { g_prefill_fused.store(on, std::memory_order_relaxed); }
+
+void fn_hc_set_row_norm(bool on) { g_row_norm.store(on, std::memory_order_relaxed); }
+
+void fn_hc_set_row_norm_rebuild(bool on) { g_row_norm_rebuild.store(on, std::memory_order_relaxed); }
 
 std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows) {
   const auto wave = static_cast<std::size_t>(std::min(rows, kWaveRows));
@@ -1598,6 +1942,22 @@ bool folds_inject_in_prefill(const PendingInject &pending, int32_t rows, int32_t
   return pending.pending() && wave >= kPrefillFusedRows && g_prefill_fused.load(std::memory_order_relaxed);
 }
 
+// GitHub #958: a call (that folds its inject into its waves' norms) whose every wave takes the 8-bit
+// products with their norm on hc_row_norm (mix()'s eight_bit_call, prompt8_products, row_norm_wave)
+// takes a pending combine inside those norms too, where it ran on its own and wrote y for them: the
+// norm combines each row from the combine's operands once, as ignis_moe_combine does, and zeroes the
+// accumulator; y is not written.
+bool folds_combine_in_prefill(const Geometry &g, const HcWeights &w, const PendingInject &pending, int32_t rows,
+                              int32_t launch_rows, PromptEightBit eight_bit) {
+  if (pending.acc == nullptr || eight_bit == PromptEightBit::Off || rows <= kDecodeRows || launch_rows != 0) {
+    return false;
+  }
+  const int32_t wave = std::min(rows, kWaveRows);
+  const int32_t last = rows - (rows - 1) / wave * wave;
+  return prompt8_products(g, w, wave, eight_bit) && prompt8_products(g, w, last, eight_bit) &&
+         row_norm_wave(g, true, wave);
+}
+
 // fn_hc_mix_after; `overlap` and `launch_rows` as mix() takes them.
 int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden, int32_t rows,
                   void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, bool overlap,
@@ -1609,10 +1969,15 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
                    "and y apart from the mix's outputs");
       return -1;
     }
-    if (combine(g, pending, rows, stream) != 0) {
+    WaveInject wave_inject;
+    if (folds_combine_in_prefill(g, w, pending, rows, launch_rows, eight_bit)) {
+      wave_inject.acc = reinterpret_cast<long long *>(pending.acc);
+      wave_inject.shared = pending.shared;
+      wave_inject.x = static_cast<const __nv_bfloat16 *>(pending.x);
+      wave_inject.w_gate = static_cast<const __nv_bfloat16 *>(pending.w_gate);
+    } else if (combine(g, pending, rows, stream) != 0) {
       return -1;
     }
-    WaveInject wave_inject;
     wave_inject.y = static_cast<const __nv_bfloat16 *>(pending.y);
     wave_inject.inj = pending.inj;
     wave_inject.residual = static_cast<__nv_bfloat16 *>(hidden);
@@ -1753,8 +2118,53 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
     auto *codes = reinterpret_cast<uint8_t *>(up);
     auto *code_scales = reinterpret_cast<float *>(down);
     auto *partials = reinterpret_cast<float *>(codes + static_cast<std::size_t>(n) * width);
+    // GitHub #958: the rows' inverse RMS after their code scales, in `down`'s rows too.
+    float *inv_rms = code_scales + static_cast<std::size_t>(wave) * g.streams;
     const dim3 norm_grid(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(n));
-    if (!fused && wave_inject != nullptr && !decode) {
+    const bool by_row = !fused && !decode && row_norm_wave(g, eight, n);
+    // GitHub #958: with fn_hc_set_row_norm_rebuild on, the 8-bit route's up product rebuilds the normed
+    // rows the norm does not write.
+    const bool rebuild = by_row && eight && g_row_norm_rebuild.load(std::memory_order_relaxed);
+    if (wave_inject != nullptr && wave_inject->acc != nullptr && !by_row) {
+      fn_set_error("fn_hc_mix: a folded combine outside the waves' norms on one CTA a row");
+      return -1;
+    }
+    if (by_row) {
+      // GitHub #958: one CTA a row; on the 8-bit route with the rebuild on, no normed rows but their
+      // inverse RMS.
+      const PendingKind kind = wave_inject == nullptr ? kNothing : wave_inject->acc == nullptr ? kInject : kCombine;
+      const RowNormKernel kernel = row_norm_kernel(g.hidden, codes_kind, kind, !rebuild);
+      if (kernel == nullptr) {
+        fn_set_error("fn_hc_mix: no norm on one CTA a row for this wave");
+        return -1;
+      }
+      RowNormArgs a;
+      a.hidden = wave_inject != nullptr ? wave_inject->residual + static_cast<std::int64_t>(first) * width
+                                        : const_cast<__nv_bfloat16 *>(in);
+      a.w = static_cast<const __nv_bfloat16 *>(w.hc_norm);
+      a.inject = block_inject;
+      a.part = inject_part;
+      a.normed = normed;
+      a.codes = codes;
+      a.code_scales = code_scales;
+      a.inv_rms = inv_rms;
+      a.eps = g.rms_norm_eps;
+      if (wave_inject != nullptr) {
+        const std::int64_t at = static_cast<std::int64_t>(first) * g.hidden;
+        a.y = wave_inject->y + at;
+        a.inj = wave_inject->inj + static_cast<std::int64_t>(first) * g.streams;
+        if (wave_inject->acc != nullptr) {
+          a.acc = wave_inject->acc + at;
+          a.shared = wave_inject->shared + at;
+          a.x = wave_inject->x + at;
+          a.w_gate = wave_inject->w_gate;
+        }
+      }
+      kernel<<<static_cast<uint32_t>(n), kThreads, 0, stream>>>(a);
+      if (!launched("fn_hc_mix: norm on one CTA a row")) {
+        return -1;
+      }
+    } else if (!fused && wave_inject != nullptr && !decode) {
       const auto kernel = codes_kind == 2 ? hc_norm_inject<2> : codes_kind == 1 ? hc_norm_inject<1> : hc_norm_inject<0>;
       kernel<<<norm_grid, kThreads, 0, stream>>>(
           wave_inject->residual + static_cast<std::int64_t>(first) * width, static_cast<const __nv_bfloat16 *>(w.hc_norm),
@@ -1848,7 +2258,16 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       u.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(w.mix_up_int8) +
                                                     hc_prompt8::int8_scales_offset(width, g.hc_rank))
                         : static_cast<const void *>(fp8_scales(w.mix_up));
-      u.normed = normed;
+      if (rebuild) {
+        // GitHub #958: the normed rows rebuilt from the residual as the norm left it.
+        u.residual = wave_inject != nullptr ? wave_inject->residual + static_cast<std::int64_t>(first) * width : in;
+        u.inv_rms = inv_rms;
+        u.norm_w = static_cast<const __nv_bfloat16 *>(w.hc_norm);
+      } else {
+        u.normed = normed;
+        // The route before GitHub #958 (fn_hc_set_row_norm off): its runs of whole tiles too.
+        u.whole_runs = !g_row_norm.load(std::memory_order_relaxed);
+      }
       u.inject_part = with_inject ? inject_part : nullptr;
       u.x = out;
       u.inj = out_inj;
