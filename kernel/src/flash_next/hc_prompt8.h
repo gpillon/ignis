@@ -164,7 +164,7 @@ struct Up {
   bool act_codes = false;
   int32_t tile_rows = 0;
   // GitHub #958, round 4: inject_weight on the CTAs of the first run after their products, as round 3 placed
-  // it (hc.cu's default route); else spread over the row tile's CTAs, beside their first loads.
+  // it (hc.cu's default route, measured faster); false, spread over the row tile's CTAs, beside their first loads.
   bool inject_tail = false;
 };
 

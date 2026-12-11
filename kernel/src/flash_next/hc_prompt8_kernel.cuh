@@ -46,8 +46,10 @@
 //          row of act once (act_codes_tail: the last of the CTAs that write a group of rows reads them back),
 //          and the up CTAs load them (cp.async) where each quantized its rows of act itself; on them the
 //          up may take a tile of 128 rows x 16 hidden columns (warps 4 x 2 of 32 x 32, the weights read
-//          half as often), launch_plan.h's hc8_up_rows deciding. inject_weight is spread over a row tile's
-//          CTAs, beside their first loads (Up::inject_tail: round 3's, at the first run's end).
+//          half as often), launch_plan.h's hc8_up_rows deciding; without Up::inject_tail inject_weight is
+//          spread over a row tile's CTAs, beside their first loads, with it at the first run's end (round 3's).
+//          hc.cu's default route is round 3's (no codes, the tail): the others timed slower on the RTX 5090
+//          (hc_prompt8.h's UpForm).
 // hc_prompt8_reference.cuh holds the kernels as #943 first shipped them, the byte-for-byte oracle.
 #pragma once
 
