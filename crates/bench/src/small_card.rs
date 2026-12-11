@@ -814,8 +814,19 @@ impl PromptTemplate for ServerTemplate {
             .ok_or_else(|| format!("POST {}/v1/tokenize: no token_ids in the answer", self.ep.base_url))
     }
 
-    fn decode(&self, _ids: &[u32]) -> Result<String, String> {
-        Err("the small-card preset builds its prompts by filler growth, never from a corpus".to_string())
+    /// GitHub #947: `POST /v1/detokenize`, the server's own tokenizer.
+    fn decode(&self, ids: &[u32]) -> Result<String, String> {
+        let value = self.ep.post_json("/v1/detokenize", &json!({ "token_ids": ids }))?;
+        value["text"].as_str().map(str::to_string).ok_or_else(|| format!("POST {}/v1/detokenize: no text in the answer", self.ep.base_url))
+    }
+
+    /// GitHub #947: `POST /v1/tokenize` with a raw prompt, no template applied.
+    fn encode_text(&self, text: &str) -> Result<Vec<u32>, String> {
+        let value = self.ep.post_json("/v1/tokenize", &json!({ "prompt": text, "return_token_ids": true }))?;
+        value["token_ids"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(|id| id.as_u64().map(|v| v as u32)).collect())
+            .ok_or_else(|| format!("POST {}/v1/tokenize: no token_ids in the answer", self.ep.base_url))
     }
 }
 

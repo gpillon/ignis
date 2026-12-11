@@ -29,6 +29,15 @@ pub fn render(record: &Record) -> String {
         Ok(sent) => out.push_str(&format!("{sent} recorded agent requests.\n")),
         Err(e) => out.push_str(&format!("{e}: they were not measured.\n")),
     }
+    out.push_str(&match record.prompts {
+        Prompts::Bank => format!(
+            "The long prompts are windows of the text bank, {} files of ignis's source and docs at {}, {} tokens (each prompt's sha256 is in the record).\n",
+            crate::bank::MANIFEST.lines().count(),
+            &crate::bank::COMMIT[..8],
+            grouped(crate::bank::TOKENS as u64)
+        ),
+        Prompts::Synthetic => "The long prompts are the filler generator's words.\n".to_string(),
+    });
     let void = voids(record);
     if !void.is_empty() {
         out.push_str(&format!("\nVOID, the figures are no measurement:\n{}\n", void.iter().map(|v| format!("- {v}\n")).collect::<String>()));
@@ -69,6 +78,7 @@ pub fn render(record: &Record) -> String {
         }
     }
     out.push_str(&stages_section(record));
+    out.push_str(&moved_section(record));
     for (i, build) in record.builds.iter().enumerate() {
         if let Some(e) = record.starts.iter().filter(|s| s.build == i).find_map(|s| s.no_budget.as_ref()) {
             out.push_str(&format!("\n{} does not say where its time goes: {e}\n", build.name));
@@ -158,6 +168,7 @@ the work.\n\n| stage | class |",
         out.push_str(&row("**the read**", "", &|r| format!(" **{}** | **{}** |", ms(r.span_ms), projected(r.projected_ms()))));
         out.push_str(&row("its first token at the client, under the profiler", "", &|r| format!(" {} | - |", r.first_token_ms.map_or("-".to_string(), ms))));
         out.push_str(&row("its prompt tokens as the server counted them", "", &|r| format!(" {} | - |", r.prompt_tokens.map_or("-".to_string(), |t| grouped(u64::from(t))))));
+        out.push_str(&row("the expert bytes moved per prompt token", "", &|r| format!(" {} | - |", read_moved(r).map_or("-".to_string(), |(bytes, tokens)| per_token(bytes, tokens)))));
         for (name, read) in &reads {
             if let Some(cached) = read.cached_tokens.filter(|&c| c > 0) {
                 out.push_str(&format!("{name}: {} of its tokens were read before, so the read is not cold.\n", grouped(u64::from(cached))));
@@ -168,6 +179,65 @@ the work.\n\n| stage | class |",
         if let Some(e) = &build.no_reads {
             out.push_str(&format!("\n{}: no prompt read stage by stage: {e}\n", build.name));
         }
+    }
+    out
+}
+
+/// GitHub #947: the expert bytes a read under the profiler copied, by the
+/// server's counters, and the prompt tokens it read.
+fn read_moved(read: &Read) -> Option<(u64, u64)> {
+    let tokens = read.prompt_tokens.unwrap_or(read.tokens).saturating_sub(read.cached_tokens.unwrap_or(0));
+    Some((read.expert_bytes?, u64::from(tokens)))
+}
+
+/// Bytes over tokens, to the byte.
+fn per_token(bytes: u64, tokens: u64) -> String {
+    match tokens {
+        0 => "-".to_string(),
+        _ => format!("{} B", grouped((bytes as f64 / tokens as f64).round() as u64)),
+    }
+}
+
+/// GitHub #947: the expert bytes each build's server moved per prompt token
+/// it read, its starts together: the long prompts sent alone and the
+/// recorded agent requests at temperature 0, then each cold prompt its start
+/// under the profiler read alone. A text that routes to fewer distinct
+/// experts than a user's moves fewer. Empty where no server counted any.
+fn moved_section(record: &Record) -> String {
+    let mut kinds: Vec<&str> = Vec::new();
+    for moved in record.starts.iter().flat_map(|s| &s.moved) {
+        if !kinds.contains(&moved.what.as_str()) {
+            kinds.push(&moved.what);
+        }
+    }
+    let read_of = |build: &Build, tokens: u32| build.kernels.as_ref().and_then(|k| k.reads.iter().find(|r| r.tokens == tokens)).and_then(read_moved);
+    let lengths: BTreeSet<u32> = record.builds.iter().flat_map(|b| b.kernels.iter().flat_map(|k| k.reads.iter().filter(|r| read_moved(r).is_some()).map(|r| r.tokens))).collect();
+    if kinds.is_empty() && lengths.is_empty() {
+        return String::new();
+    }
+    let mut out = "\n## Expert bytes moved per prompt token\n\nThe expert bytes each server copied host to device while it read, by its prefill counters, over the prompt \
+tokens it read (those it served from prompts read before left out), a build's starts together.\n\n| prompts read |"
+        .to_string();
+    record.builds.iter().for_each(|b| out.push_str(&format!(" {} |", b.name)));
+    out.push_str(&format!("\n|---|{}\n", "--:|".repeat(record.builds.len())));
+    for kind in kinds {
+        out.push_str(&format!("| {kind} |"));
+        for build in 0..record.builds.len() {
+            let of: Vec<&Moved> = record.starts.iter().filter(|s| s.build == build).flat_map(|s| &s.moved).filter(|m| m.what == kind).collect();
+            let cell = match of.is_empty() {
+                true => "-".to_string(),
+                false => per_token(of.iter().map(|m| m.expert_bytes).sum(), of.iter().map(|m| m.tokens).sum()),
+            };
+            out.push_str(&format!(" {cell} |"));
+        }
+        out.push('\n');
+    }
+    for tokens in lengths {
+        out.push_str(&format!("| the cold {}-token prompt read alone under the profiler |", grouped(u64::from(tokens))));
+        for build in &record.builds {
+            out.push_str(&format!(" {} |", read_of(build, tokens).map_or("-".to_string(), |(bytes, read)| per_token(bytes, read))));
+        }
+        out.push('\n');
     }
     out
 }
@@ -319,7 +389,7 @@ fn each_or_one<T: PartialEq>(values: &[T], show: impl Fn(&T) -> String) -> Strin
 }
 
 /// `n` with its thousands apart: 1,003,520.
-fn grouped(n: u64) -> String {
+pub(super) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {

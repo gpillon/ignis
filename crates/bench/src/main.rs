@@ -230,7 +230,7 @@
 //!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
 //!             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
 //!             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>] [--read-tokens 16384,65536]
-//!             [--solo-widths 2048,4096,8192]`
+//!             [--solo-widths 2048,4096,8192] [--prompts bank|synthetic]`
 //!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
 //!       `make bench-qwen4-compare`): each build started `--starts` times for
 //!       each way of drafting, in mirrored order, one table of which writes
@@ -267,7 +267,12 @@
 //!       profile at 262,144 tokens, 4 lanes and its 4,096-token chunk, which
 //!       both builds' solo width is pinned to as `--16gb` pins 2,048; a build
 //!       runs its own solo width with `--candidate-arg
-//!       --model-prefill-chunk-solo --candidate-arg auto`.
+//!       --model-prefill-chunk-solo --candidate-arg auto`. GitHub #947: the
+//!       long prompts are windows of the text bank, ignis's own source and
+//!       docs at one commit (`ignis_bench::bank`), cut once a run, and
+//!       `--prompts synthetic` takes the filler generator's instead; the
+//!       tables give the expert bytes each read moved per prompt token, the
+//!       recorded agent requests' beside them.
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!   `step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]`
@@ -390,7 +395,7 @@ fn usage() -> String {
                             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
                             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
                             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>] [--read-tokens 16384,65536]
-                            [--solo-widths 2048,4096,8192]
+                            [--solo-widths 2048,4096,8192] [--prompts bank|synthetic]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
@@ -1676,6 +1681,10 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     if let Some(raw) = opt(args, "read-tokens") {
         let lengths = raw.split(',').map(|n| n.trim().parse::<u32>().map_err(|_| format!("--read-tokens {raw}: whole numbers, `,` between, 0 for none")));
         opts.read_tokens = lengths.collect::<Result<Vec<u32>, String>>()?.into_iter().filter(|&n| n > 0).collect();
+    }
+    // GitHub #947: the long prompts from the text bank, or the filler generator's.
+    if let Some(raw) = opt(args, "prompts") {
+        opts.prompts = compare::Prompts::parse(&raw)?;
     }
     let ready = opt(args, "ready-timeout").map_or(Ok(900), |v| v.parse::<u64>().map_err(|_| format!("--ready-timeout {v}: not a number of seconds")))?;
     let users = qwen4::card_users()?;
