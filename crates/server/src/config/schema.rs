@@ -442,9 +442,11 @@ config_group! {
         /// beside every class's widest decode step, each of its reads then
         /// adapting below it within `prefill_solo_wait_ms`; otherwise
         /// `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`,
-        /// and refused when both are named. On Qwen4-35B-A3B a read's first
-        /// span is `prefill_chunk` and a wider one starts on the 2048-token
-        /// grid, named or `auto`.
+        /// and refused when both are named. On Qwen4-35B-A3B a span wider than
+        /// `prefill_chunk` starts at the prompt's first token on hq-e8-2b KV
+        /// (under `auto` once the load has timed a span) or on the 2048-token
+        /// grid, named or `auto`; on BF16 KV a read's first span is
+        /// `prefill_chunk`.
         prefill_chunk_solo: SoloTokens = super::SoloWidth::Auto, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
         /// The longest, in milliseconds, a request that arrives while
