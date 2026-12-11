@@ -1324,6 +1324,8 @@ CodesRun run_up_codes(const void *w_codes, const void *w_scales, const CodesInpu
   cuda_ok(cudaMemset(d_inj, 0xFF, rows * kStreams * 4), "poison");
   cuda_ok(cudaMemset(d_codes, 0x5A, rows * hidden), "poison");
   cuda_ok(cudaMemset(d_scales, 0xFF, rows * 4), "poison");
+  // The memsets run on the legacy stream, which a captured launch's non-blocking stream does not wait for.
+  cuda_ok(cudaDeviceSynchronize(), "poison sync");
   h8::Up u;
   u.act = reinterpret_cast<const __nv_bfloat16 *>(d_act);
   u.rows = in.rows;
@@ -1533,6 +1535,8 @@ void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
     cuda_ok(cudaMemset(d_x, 0xFF, static_cast<std::size_t>(kRows) * kHidden * 2), "poison x");
     cuda_ok(cudaMemset(d_codes, 0x5A, static_cast<std::size_t>(kRows) * kHidden), "poison codes");
     cuda_ok(cudaMemset(d_scales, 0xFF, static_cast<std::size_t>(kRows) * 4), "poison scales");
+    // The memsets run on the legacy stream, which a captured call's non-blocking stream does not wait for.
+    cuda_ok(cudaDeviceSynchronize(), "poison sync");
     fn::MixCodes mc;
     mc.x.codes = d_codes;
     mc.x.scales = d_scales;
