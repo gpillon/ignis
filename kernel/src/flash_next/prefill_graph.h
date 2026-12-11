@@ -185,11 +185,11 @@ class PrefillGraphs {
   // GitHub #951: while the card runs the chunk just launched, the exec of the chunk `key` names --
   // its forward `forward`, captured now -- readied for the next call: the kept exec of its node
   // count updated from the capture (the running one's next launch takes it), or one instantiated
-  // in a slot that is not running and uploaded on the graphs' own stream, the other execs not
-  // running destroyed first where the budget needs their room; or, when the exec would not fit
-  // the budget beside the one running, none, the chunk marked to run eagerly at the next call
-  // (run's kNoExec). Nothing runs on the card but the upload; a capture or an exec that fails
-  // leaves nothing readied and the graphs on. Host time counted apart (ahead_nanos).
+  // in an empty slot and uploaded on the graphs' own stream, where it fits the budget beside the
+  // kept execs; or, when it does not, none, the chunk marked to run eagerly at the next call (run's
+  // kNoExec), whose start makes the room (make_room). Nothing is destroyed and nothing runs on the
+  // card but the upload; a capture or an exec that fails leaves nothing readied and the graphs on.
+  // Host time counted apart (ahead_nanos).
   void ready_ahead(cudaStream_t stream, ignis_residency *residency, const Key &key,
                    const std::function<int32_t(std::string *)> &forward);
   // Forgets the exec readied ahead (counted missed when one was).
