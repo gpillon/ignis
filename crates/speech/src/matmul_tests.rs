@@ -13,7 +13,7 @@ fn avx2() -> Option<Isa> {
     match select(Features::detect()) {
         Ok(isa) => Some(isa),
         Err(_) => {
-            eprintln!("SKIP: this CPU lacks AVX2; only the scalar kernels are checked");
+            eprintln!("SKIP: this CPU lacks the AVX2 or NEON kernels; only the scalar kernels are checked");
             None
         }
     }
@@ -67,9 +67,12 @@ fn weight(ty: WType, n: usize, k: usize, seed: u64) -> Weight {
 
 /// Every tile shape the driver can pick for `ty`, for m = 1 and m > 1.
 fn tile_sweep(ty: WType, m: usize) -> Vec<Tiles> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
         let shapes: &[(usize, usize)] = if ty == WType::Q4Kx8 { &crate::avx2::TILES_X8 } else { &crate::avx2::TILES };
+        #[cfg(target_arch = "aarch64")]
+        let shapes: &[(usize, usize)] = if ty == WType::Q4Kx8 { &crate::neon::TILES_X8 } else { &crate::neon::TILES };
         let d = Tiles::default_for(ty);
         if m == 1 {
             shapes.iter().filter(|s| s.0 == 1).map(|&s| Tiles { gemv: s, gemm: d.gemm }).collect()
@@ -77,7 +80,7 @@ fn tile_sweep(ty: WType, m: usize) -> Vec<Tiles> {
             shapes.iter().map(|&s| Tiles { gemv: d.gemv, gemm: s }).collect()
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         vec![Tiles::default_for(ty)]
     }
@@ -215,6 +218,71 @@ fn quantizers_are_bit_identical_on_both_paths() {
             quantize(&pool, Isa::scalar(), at, x, 1, k, s.as_mut_slice());
             quantize(&pool, isa, at, x, 1, k, v.as_mut_slice());
             assert!(s.as_slice() == v.as_slice(), "{at:?} input {t}: the scalar and AVX2 blocks differ");
+        }
+    }
+}
+
+/// ADR 0068: on aarch64 a product has the scalar reference's bits, whatever tile computes it.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_products_have_the_scalar_references_bits() {
+    let isa = select(Features::detect()).unwrap();
+    let pool = Pool::new(4);
+    // k = 100 leaves the F16 and F32 kernels a tail under their 8 lanes.
+    for (ty, n, k) in [
+        (WType::Q4K, 70, 512),
+        (WType::Q4Kx8, 72, 512),
+        (WType::Q6K, 70, 512),
+        (WType::Q80, 70, 512),
+        (WType::F16, 70, 100),
+        (WType::F32, 70, 100),
+    ] {
+        let w = weight(ty, n, k, 0xb175);
+        for m in [1, 7, 104] {
+            let x = Rng::new(23).activations(m * k);
+            let mut s = vec![0f32; m * n];
+            matmul(&pool, Isa::scalar(), &w, &x, m, &mut s);
+            for tiles in tile_sweep(ty, m) {
+                let mut v = vec![f32::NAN; m * n];
+                matmul_tiled(&pool, isa, &w, &x, m, &mut v, tiles);
+                let first = s.iter().zip(&v).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(first, None, "{ty:?} m={m} {tiles:?}: the first element whose bits differ");
+            }
+        }
+    }
+}
+
+/// ADR 0068: the NEON quantizers take NaN, infinities and signed zeros as the scalar ones do.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_quantizers_match_the_scalar_ones_on_nan_and_infinities() {
+    let isa = select(Features::detect()).unwrap();
+    let pool = Pool::new(1);
+    let k = 512;
+    let base = Rng::new(31).activations(k);
+    let with = |at: &[(usize, f32)]| {
+        let mut x = base.clone();
+        for &(i, v) in at {
+            x[i] = v;
+        }
+        x
+    };
+    let inputs = [
+        with(&[(0, f32::NAN), (37, f32::NAN), (300, -f32::NAN)]),
+        with(&[(5, f32::INFINITY)]),
+        with(&[(6, f32::NEG_INFINITY), (9, f32::INFINITY), (10, f32::NAN)]),
+        vec![f32::NAN; k],
+        vec![-0.0; k],
+        with(&[(1, -0.0), (2, 0.0), (3, f32::MAX), (4, f32::MIN)]),
+    ];
+    for at in [AType::Q8K, AType::Q80] {
+        for (t, x) in inputs.iter().enumerate() {
+            let rb = at.row_bytes(k);
+            let mut s = aligned(&vec![0u8; rb]);
+            let mut v = aligned(&vec![0xAAu8; rb]);
+            quantize(&pool, Isa::scalar(), at, x, 1, k, s.as_mut_slice());
+            quantize(&pool, isa, at, x, 1, k, v.as_mut_slice());
+            assert!(s.as_slice() == v.as_slice(), "{at:?} input {t}: the scalar and NEON blocks differ");
         }
     }
 }

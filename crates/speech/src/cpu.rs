@@ -1,5 +1,6 @@
-//! Which kernels run: AVX2, FMA and F16C detected at run time (spec
-//! speech/01 §1, Q28, Q35, Q60).
+//! Which kernels run: on x86-64, AVX2, FMA and F16C detected at run time
+//! (spec speech/01 §1, Q28, Q35, Q60); on aarch64, NEON — the A64 baseline,
+//! so there is nothing to detect and nothing to refuse.
 //!
 //! An [`Isa`] that names the AVX2 kernels exists only when [`select`] built
 //! it from features that report all three, so no AVX2 instruction runs
@@ -70,6 +71,8 @@ enum Kind {
     Scalar,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
 }
 
 /// The kernel family a computation dispatches to.
@@ -80,6 +83,10 @@ pub struct Isa(Kind);
 /// inside pool tasks would put every worker on one cache line in a served build.
 #[cfg(debug_assertions)]
 static AVX2_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// The NEON counterpart of [`AVX2_DISPATCHES`], on aarch64.
+#[cfg(all(target_arch = "aarch64", debug_assertions))]
+static NEON_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 impl Isa {
     /// The scalar reference. The executor never serves it (Q64); the tests compare against it.
@@ -92,12 +99,27 @@ impl Isa {
     }
 
     /// Answers whether to take an AVX2 kernel, counting the dispatch in a test build.
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     pub(crate) fn avx2(self) -> bool {
         let yes = self.is_avx2();
         #[cfg(debug_assertions)]
         if yes {
             AVX2_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        yes
+    }
+
+    /// The aarch64 counterpart of the x86-64 `avx2` accessor: answers whether to take a
+    /// NEON kernel, counting the dispatch in a test build. On A64 every non-scalar Isa
+    /// is NEON.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(crate) fn neon(self) -> bool {
+        let yes = self.is_avx2();
+        #[cfg(debug_assertions)]
+        if yes {
+            NEON_DISPATCHES.fetch_add(1, Ordering::Relaxed);
         }
         yes
     }
@@ -112,8 +134,21 @@ pub fn avx2_dispatches() -> u64 {
     0
 }
 
-/// The kernels to serve with: AVX2 when the features report AVX2, FMA and
-/// F16C, otherwise the executor is unavailable with [`NO_AVX2`].
+/// How many times this process dispatched to a NEON kernel, on aarch64: the
+/// counterpart of [`avx2_dispatches`]. Counted with debug assertions only, as
+/// `cargo test` builds; 0 in a release build.
+#[cfg(target_arch = "aarch64")]
+pub fn neon_dispatches() -> u64 {
+    #[cfg(debug_assertions)]
+    return NEON_DISPATCHES.load(Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    0
+}
+
+/// The kernels to serve with: on x86-64, AVX2 when the features report AVX2,
+/// FMA and F16C, otherwise the executor is unavailable with [`NO_AVX2`]; on
+/// aarch64, NEON for every features, because NEON is the baseline and there
+/// is nothing to detect and nothing to refuse.
 pub fn select(f: Features) -> Result<Isa, &'static str> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -122,7 +157,12 @@ pub fn select(f: Features) -> Result<Isa, &'static str> {
         }
         Err(NO_AVX2)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = f;
+        Ok(Isa(Kind::Neon))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = f;
         Err("the CPU executor has no kernels for this architecture")
@@ -137,17 +177,25 @@ mod tests {
     fn avx2_is_selected_only_with_all_three_features() {
         let all = Features { avx2: true, fma: true, f16c: true };
         #[cfg(target_arch = "x86_64")]
-        assert!(select(all).unwrap().is_avx2());
-        for missing in 0..3 {
-            let mut f = all;
-            match missing {
-                0 => f.avx2 = false,
-                1 => f.fma = false,
-                _ => f.f16c = false,
+        {
+            assert!(select(all).unwrap().is_avx2());
+            for missing in 0..3 {
+                let mut f = all;
+                match missing {
+                    0 => f.avx2 = false,
+                    1 => f.fma = false,
+                    _ => f.f16c = false,
+                }
+                assert_eq!(select(f), Err(NO_AVX2));
             }
-            assert_eq!(select(f), Err(NO_AVX2));
+            assert_eq!(select(Features::default()), Err(NO_AVX2));
         }
-        assert_eq!(select(Features::default()), Err(NO_AVX2));
+        // On aarch64 there is no unavailable state: NEON is the baseline, so every
+        // features — all, none, or detected — selects the NEON kernels.
+        #[cfg(target_arch = "aarch64")]
+        for f in [all, Features::detect(), Features::none()] {
+            assert!(select(f).unwrap().is_avx2(), "{f:?}");
+        }
         assert!(!Isa::scalar().is_avx2());
     }
 
@@ -160,7 +208,10 @@ mod tests {
             assert!(!f.avx2 || detected.avx2);
             assert!(!f.fma || detected.fma);
             assert!(!f.f16c || detected.f16c);
+            #[cfg(target_arch = "x86_64")]
             assert_eq!(select(f), Err(NO_AVX2), "{f:?}");
+            #[cfg(target_arch = "aarch64")]
+            assert!(select(f).unwrap().is_avx2(), "{f:?}");
         }
         assert_eq!(select(detected.without_avx2().without_fma().without_f16c()), select(Features::none()));
     }

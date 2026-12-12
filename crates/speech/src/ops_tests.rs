@@ -1,6 +1,6 @@
 //! Acceptance 9: every op within a threshold of an fp64 reference at the
-//! model's real geometry, scalar and AVX2, each with a negative control (a
-//! plausible wrong variant) that the same check rejects.
+//! model's real geometry, scalar and the AVX2 or NEON path, each with a
+//! negative control (a plausible wrong variant) that the same check rejects.
 
 use super::*;
 use crate::cpu::{select, Features};
@@ -15,7 +15,7 @@ fn isas() -> Vec<Isa> {
     let mut v = vec![Isa::scalar()];
     match select(Features::detect()) {
         Ok(isa) => v.push(isa),
-        Err(_) => eprintln!("SKIP: this CPU lacks AVX2; only the scalar ops are checked"),
+        Err(_) => eprintln!("SKIP: this CPU lacks the AVX2 or NEON kernels; only the scalar ops are checked"),
     }
     v
 }
@@ -282,6 +282,42 @@ fn encoder_attention_matches_fp64() {
         let bad: Vec<f32> = attention_ref(shape, &q, m, &kf, &vf, t, Mask::Full, 1.0).iter().map(|&v| v as f32).collect();
         fail("encoder attention", &bad, &r, 64);
     }
+}
+
+/// ADR 0068: on aarch64 an attention row has the scalar reference's bits, over the decoder's f16
+/// cache and the encoder's f32 keys.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_attention_has_the_scalar_references_bits() {
+    let neon = select(Features::detect()).unwrap();
+    let pool = Pool::new(4);
+    let mut rng = Rng::new(12);
+    let same = |name: &str, run: &dyn Fn(Isa) -> Vec<f32>| {
+        let (s, v) = (run(Isa::scalar()), run(neon));
+        let first = s.iter().zip(&v).position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(first, None, "{name}: the first element whose bits differ");
+    };
+
+    let (shape, m, past) = (AttnShape { hq: 16, hkv: 8, hd: 128 }, 7, 150);
+    let t = past + m;
+    let q = rng.activations(m * 16 * 128);
+    let k: Vec<u16> = rng.activations(t * 8 * 128).iter().map(|&v| f32_to_f16(v)).collect();
+    let v: Vec<u16> = rng.activations(t * 8 * 128).iter().map(|&v| f32_to_f16(v)).collect();
+    same("decoder attention", &|isa| {
+        let mut y = vec![0f32; m * 16 * 128];
+        attention(&pool, isa, shape, &q, m, Kv::F16 { k: &k, v: &v }, t, Mask::Causal { past }, &mut y);
+        y
+    });
+
+    let (shape, t) = (AttnShape { hq: 14, hkv: 14, hd: 64 }, 104);
+    let q = rng.activations(t * 14 * 64);
+    let k = rng.activations(t * 14 * 64);
+    let v = rng.activations(t * 14 * 64);
+    same("encoder attention", &|isa| {
+        let mut y = vec![0f32; t * 14 * 64];
+        attention(&pool, isa, shape, &q, t, Kv::F32 { k: &k, v: &v }, t, Mask::Full, &mut y);
+        y
+    });
 }
 
 fn conv_ref(w: &[f64], bias: &[f32], x: &[f32], c_in: usize, c_out: usize, h: usize, wd: usize, flip: bool) -> Vec<f64> {
