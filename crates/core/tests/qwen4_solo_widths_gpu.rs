@@ -270,12 +270,15 @@ fn each_proven_solo_width_gives_the_served_cut_s_bits() {
 /// may be wider or narrower than the one before it: its first span at the
 /// chunk, or a narrow span cut to end on the 2,048-token grid (after a reused
 /// prefix of 1,408 tokens), then spans of proven widths from the grid, the
-/// rest last.
-const ADAPTIVE_CUTS: [(&str, &[usize]); 4] = [
+/// narrow span a read that does not climb times once a load among them
+/// (`WidthTimes::copies_once`), the rest last.
+const ADAPTIVE_CUTS: [(&str, &[usize]); 6] = [
     ("widening", &[CHUNK, 4096, 12_288, 320]),
     ("widening, then narrowing", &[CHUNK, 8192, 4096, 4096, 320]),
     ("narrowed back to the chunk", &[CHUNK, 12_288, CHUNK, CHUNK, 320]),
     ("after a reused prefix, to the grid", &[1408, 640, WIDEST, 320]),
+    ("half a chunk timed after the chunk, then wide", &[CHUNK, 1024, 1024, 12_288, CHUNK, 320]),
+    ("the chunk timed after a wider span, then wide", &[CHUNK, 4096, CHUNK, 8192, CHUNK, 320]),
 ];
 
 /// GitHub #946, the owner's option (b): on hq-e8-2b KV a later read's first
