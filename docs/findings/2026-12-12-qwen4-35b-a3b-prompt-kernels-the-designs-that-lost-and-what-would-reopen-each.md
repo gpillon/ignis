@@ -58,6 +58,12 @@ load, or is a function the tests and benches call, as each section says.
 - **Code.** Commits 2ab8faedb and f33488691, switch `fn_hc_set_row_norm_loop(on, ctas, ahead)` with `ahead = 1`, or
   `ahead = 2` with an inject or a combine pending. The rest of `ahead = 2`, and the first round's norm (the tests'
   oracle and Flash-Next's route), stay. Planned: the losing variants deleted after 0.12.0's release.
+- **The route they are measured against changed at `46a05386e`.** Beside the expert copies the norm launches 128 CTAs
+  where it launched 170, and the up product 304 where it launched 336: the same busiest share of rows, the copy's 8
+  SMs left free. The numbers above are the loop's own, from before that commit; the 65,536-token read gained 0.8% in
+  both orders of the runs, inside their 1.5-1.7% spread. A cap of 112 registers on the loop's CTA lost: at 8,192 rows the
+  hyper-connection stage took 2.2% more time alone and 3.5% less beside the copies, where the grids that shipped took
+  0.1% less alone and 14.4% less beside them (bench, FP8).
 
 ### 3. Hyper-connection up product: three levers (#958, round 4)
 
@@ -70,10 +76,16 @@ load, or is a function the tests and benches call, as each section says.
   same bits.
 - **Why it lost.** Not isolated; see the hypothesis below.
 - **Reopens if** the up product's epilogue latency chains are isolated and shortened. That is a hypothesis, not
-  a measurement: long-scoreboard stalls are 23-32% of the stall samples, and about 2.1 ms a chunk of the stage's
-  1.83x distance from its limit stays there.
+  a measurement: long-scoreboard stalls are 23-32% of the stall samples, and about 2.1 ms a 2,048-token chunk of the
+  stage's 1.83x distance from its limit stays there (353.6 against 193.2 ms in a cold 65,536-token read in the bench;
+  about 67 ms of the 65,536-token read, about 2.4% of a whole-card read by estimate). The rest of the stage's distance
+  is the down product, about 1.6 ms a chunk (128 CTAs on 170 SMs; the work run once a CTA is 41.5% of its samples), and
+  the norm, about 0.7 ms.
 - **Code.** Commits 6d8b44435 (the levers) and 185d8daf1 (round 3's route default again). The seam is
-  `hc_prompt8::set_up_form`; there is no environment switch, since no bits move.
+  `hc_prompt8::set_up_form`; there is no environment switch, since no bits move. Planned: the three variants deleted
+  after 0.12.0's release, with `UpForm` and its cases in the tests and the bench; a ticket after it opens the up
+  product with a probe that isolates the cause and measures the most the direction can recover, and a round of code
+  only if that most is above the served spread.
 
 ### 4. Trellis experts: the warp-specialised split on 64-row items (#959, round 1)
 
@@ -111,12 +123,15 @@ load, or is a function the tests and benches call, as each section says.
   The portable kernel holds four producers at most (96 registers x 640
   threads).
 - **Code.** Commits 8eef08c68 (the split forms), cc843d172 (`128-ahead`) and e3d3e9235 (the probe), switch
-  `IGNIS_MOE_W8A8_TILES=128-split|128-hybrid|128-ahead`.
+  `IGNIS_MOE_W8A8_TILES=128-split|128-hybrid|128-ahead`. Planned: the three values, their kernels and their lines in
+  the guide deleted after 0.12.0's release; `64`, `down`, `128` and `128-barrier` stay. If this is tried on an RTX 30 or
+  40 card, it starts from the commits above and the probe's premise.
 - **Also here: the down product's token waves** (commit 0dbcae238, switch `IGNIS_MOE_W8A8_DOWN_WAVE=<tokens>`). Sized
   by the card's L2, they cut DRAM from 721 to 562 MB at 16,384 tokens, yet on the RTX 5090 two waves equal one (1,106
   against 1,112 us) and four are slower (1,160 us); two at 4,096 tokens are 5% slower. The plan's default is on for a
   card under about 85 MiB of L2, with no measured gain on any card (a projection for a 36-SM card:
-  -0.5 to +0.5 ms).
+  -0.5 to +0.5 ms a layer at 16,384 tokens, never measured). Planned: it is measured on a real 16 GB card, and taken
+  out if it wins nothing there; the switch stays until then, for that measurement.
 
 ### 6. Dense FP8 products: six-bit codes decoded in the persistent GEMM's loader (#957, round 3)
 
@@ -130,8 +145,12 @@ load, or is a function the tests and benches call, as each section says.
   use the TMA copies that won (their +74 loader instructions cost +2-4%). Round 1's 0.94 ms of staging does not hold in the chunk.
 - **Reopens if** the loader gets registers beyond the multipliers' (a different warp split), or the staging's cost
   in the chunk grows beyond the 0.17 ms.
+- **What staging costs, and what it would take to avoid it.** The 101 matrices that are staged for each chunk hold
+  1.19 GB. Keeping them staged would take that from the KV pool (whole card) or from the expert cache (16 GB plan), to
+  save about 0.17 ms a 2,048-token chunk (about 5 ms of a 65,536-token read) and nothing at 4,096. Nothing is
+  preallocated for them, and the tensor-map descriptors the host prepares are left as they are.
 - **Code.** Commits 3d66fb12f and d84a88b47, switch `IGNIS_FP8_W8A8_F6_LOADER=1` (off by default; the six-bit matrices
-  without free bytes stay staged per call).
+  without free bytes stay staged per call). Planned: the loader and its switch deleted after 0.12.0's release.
 
 ### 7. Producer-written FP8 codes of the up product (#960)
 
@@ -180,7 +199,8 @@ load, or is a function the tests and benches call, as each section says.
   pairs. The net is at most about 1% of a 65,536-token read, inside the served spread.
 - **Code.** Commits 5d3298b74 and 04e697e8a (the form), db8af7398 and c56ba8528 (the probe, with
   `kernel/tests/flash_next_rows_ideal.cuh`), switch `IGNIS_FN_PROMPT_UNION=4|8` (the Rows form; `2` is the pairs and
-  `0` the per-row oracle).
+  `0` the per-row oracle). Planned: the Rows code and the values `4` and `8` deleted after 0.12.0's release, `0` and
+  `2` kept; the direction stays open on the premise above, with no round now.
 
 ### 10. Indexer: the two levers not built (#950)
 
@@ -219,4 +239,4 @@ beats the served bench's spread on at least one class of cards.
 
 ## Follow-ups
 
-None open.
+After 0.12.0's release: the deletions marked Planned above, in one cleanup; a probe of the hyper-connection up product (section 3); the down product's token waves measured on a real 16 GB card (section 5).
