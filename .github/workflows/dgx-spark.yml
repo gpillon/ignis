@@ -119,12 +119,12 @@ jobs:
             ./ignis-server --model-id qwen4-35b-a3b
 
           The server recognizes the Spark by its memory and takes the
-          dgx-spark profile, which leaves 48 GiB to the system; the start's
-          log line ignis.config.source names it. To give the model less, add
+          dgx-spark profile, which leaves 48 GiB to the system; the log line
+          ignis.config.source names it. To give the model less, add
           --vram-budget-bytes 32G.
 
-          One model has run on a Spark so far, Qwen4-35B-A3B's trellis file,
-          which the name above answers with. What was measured and what is
+          One model has run on a Spark so far, the trellis file of
+          Qwen4-35B-A3B, which the name above answers with. What was measured and what is
           missing: https://github.com/gpillon/ignis/issues/965
           EOF
             tar -czf "$NAME.tar.gz" "$NAME"
