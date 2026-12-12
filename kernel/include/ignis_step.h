@@ -1065,8 +1065,9 @@ static_assert(sizeof(struct ignis_decode_options) == 160 &&
  * them on the device for as long as the fill takes; any other round asks
  * before its staging copies. A fill that fails fails the round: after the
  * launch its lanes are not usable past it, as any failed round's. `fill` is
- * called once, on the calling thread, and must not call back into the
- * leaf. */
+ * called once, on the calling thread, or for a prompt chunk that runs as a
+ * graph on a CUDA driver thread while the calling thread launches it (GitHub
+ * #961), and must make no CUDA call nor call back into the leaf. */
 struct ignis_ngram_rows_source {
   uint32_t size;     /* sizeof(struct ignis_ngram_rows_source) */
   uint32_t reserved; /* 0 */
@@ -1189,7 +1190,9 @@ int32_t ignis_flash_next_prompt_routes(const struct ignis_model *model, uint32_t
  * fails runs eagerly, and so does every later chunk of the load
  * (`off_reason`). `on` 1 turns them on (forgetting a failure), 0 off, -1
  * leaves them, 2 turns them on checking each exec readied ahead against the
- * chunk's own capture (a test's: `ahead_checked`); `out`, when not NULL,
+ * chunk's own capture (a test's: `ahead_checked`), 3 turns them on with each
+ * launch returning only once the card has run its graph (a test's, GitHub
+ * #961: a launch may wait, as one under a profiler does); `out`, when not NULL,
  * receives what they did since the load, before the change. The 27B is
  * refused. */
 struct ignis_prefill_graph_stats {

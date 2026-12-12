@@ -512,7 +512,7 @@ std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
 // block, so the graph's n-gram layer waits for them and the launches before it run meanwhile. Left
 // to fill (fn.late_rows.gated); an empty string, or what failed.
 std::string gate_late_rows(FlashNextModel &fn, cudaStream_t stream) {
-  cudaError_t err = cudaLaunchHostFunc(stream, LateRowsGate::wait, &fn.late_gate);
+  cudaError_t err = cudaLaunchHostFunc(stream, LateRowsGate::node, &fn.late_gate);
   if (err == cudaSuccess) {
     err = cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), fn.late_rows.chunk_bytes,
                           cudaMemcpyHostToDevice, stream);
@@ -2242,26 +2242,17 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
         return forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, why, &media);
       };
       std::string graph_error;
-      // GitHub #951: the ticket the graph's gate waits for, armed before its launch. The rows are
-      // filled after the launch, while the card runs the launches before the n-gram layer; but the
-      // first launch of an exec never uploaded takes tens of ms while the card starts on it, so its
-      // gate would wait: its rows are filled first (an exec readied ahead is uploaded there).
-      // Delivered whatever the fill did, so the graph runs on and the chunk fails after it.
-      const uint64_t ticket = graphed && late ? fn.late_gate.arm() : 0;
+      // GitHub #951: the fill the graph's gate runs if its node comes to it first (LateRowsGate),
+      // armed before the launch. The rows are filled after the launch, while the card runs the
+      // launches before the n-gram layer; but the first launch of an exec never uploaded takes tens
+      // of ms while the card starts on it, so its gate would wait: its rows are filled first (an
+      // exec readied ahead is uploaded there). A fill that fails is kept (fill_error): the graph runs
+      // on and the chunk fails after it.
+      if (graphed && late) fn.late_gate.arm([&fn] { (void)fill_late_rows(fn); });
       // An exec readied ahead holds the gate its forward put there when it was captured.
       bool readied = false;
-      const auto fill_and_deliver = [&] {
-        const std::string why =
-            fn.late_rows.gated || readied ? fill_late_rows(fn) : std::string("its graph never asked for them");
-        fn.late_gate.deliver(ticket);
-        return why;
-      };
-      std::string late_error;
-      bool delivered = false;
       const auto before_fresh_launch = [&] {
-        if (!late) return;
-        late_error = fill_and_deliver();
-        delivered = true;
+        if (late) fn.late_gate.settle();
       };
       const int32_t graph_ran =
           graphed ? fn.prefill_graphs.run(stream, fn.residency, key, widest, readies_next, eager, before_fresh_launch,
@@ -2269,7 +2260,9 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
                   : PrefillGraphs::kNoExec;
       const bool ran_graph = graph_ran == 0;
       if (ran_graph && late) {
-        if (!delivered) late_error = fill_and_deliver();
+        fn.late_gate.settle();
+        const std::string late_error =
+            fn.late_rows.gated || readied ? fn.late_rows.fill_error : std::string("its graph never asked for them");
         fn.late_rows = FlashNextModel::LateRows{};
         if (!late_error.empty()) {
           error = "layer " + std::to_string(g.ngram_layer) + " n-gram rows: " + late_error;
@@ -2278,6 +2271,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       }
       // A chunk that did not run as a graph takes its rows in line; before its launches, the card idle,
       // the room the next chunk's readiness needs (GitHub #951).
+      fn.late_gate.arm(nullptr);
       fn.late_rows.after_launch = fn.late_rows.gated = false;
       if (!ran_graph && graphable) fn.prefill_graphs.before_eager(readies_next);
       const int32_t forwarded = ran_graph ? 0 : eager(&error);

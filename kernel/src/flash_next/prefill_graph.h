@@ -55,8 +55,8 @@
 //
 // What the forward may launch: what a graph may hold. Kernels, device-to-device copies and
 // memsets, event records and waits on streams forked from the chunk's, copies from page-locked
-// host memory written before the launch, or after it behind a host node that waits for the host to
-// write it (LateRowsGate, GitHub #951: the deferred n-gram rows). Not a host synchronize, a copy
+// host memory written before the launch, or after it behind a host node that returns once it is
+// written (LateRowsGate, GitHub #951: the deferred n-gram rows). Not a host synchronize, a copy
 // to or from pageable host memory, or an allocation: a forward that makes one fails its capture (a
 // test's armed tap, which copies to the host, refuses one by name, residual_tap.cu). Such a chunk
 // launched nothing; the caller runs it eagerly and turns
@@ -76,7 +76,6 @@
 
 #include <cuda_runtime.h>
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -90,30 +89,31 @@ struct ignis_residency;
 namespace ignis::flash_next {
 
 // GitHub #951: a graphed chunk's deferred n-gram rows, filled by the host after the graph's launch.
-// The chunk's capture holds, at the n-gram layer, a host node running wait() and then the rows'
+// The chunk's capture holds, at the n-gram layer, a host node running node() and then the rows'
 // copy from the page-locked block, so the card runs the embedding and the layers before it while
-// the host gathers, as an eager chunk's launches let it (#837). Before the launch the host arms a
-// ticket; wait() holds the node's driver thread until that ticket is delivered, which the host does
-// once the rows are in the block -- and also when their fill fails, so the graph runs on and the
-// chunk fails after it: every launched graph's ticket is delivered.
+// the host gathers, as an eager chunk's launches let it (#837). Before the launch the host arms the
+// fill; after it, it settles. Whichever comes first, the host's settle or the node, runs the fill,
+// and the other waits for that run alone. So the node never waits for the launch to return: a
+// launch may itself wait for the card, as one under a profiler's trace of the graph's nodes does
+// (GitHub #961), and the card would then stand at the node for good. A fill that fails lets the
+// graph run on, and the chunk fails after it.
 class LateRowsGate {
  public:
   LateRowsGate() = default;
   LateRowsGate(const LateRowsGate &) = delete;
   LateRowsGate &operator=(const LateRowsGate &) = delete;
 
-  // Before the launch: the next ticket, the one the graph's node waits for.
-  uint64_t arm();
-  // The rows of `ticket` are in the block, or will never be: the node returns.
-  void deliver(uint64_t ticket);
-  // The host node's function, `gate` a LateRowsGate: returns once the armed ticket is delivered.
-  static void CUDART_CB wait(void *gate);
+  // Before the launch: what fills the rows, making no CUDA call, since the node may run it on the
+  // driver's thread. Null, for a launch that was not made: forgets it.
+  void arm(std::function<void()> fill);
+  // Runs the armed fill, once; returns when it has run, here or at the node.
+  void settle();
+  // The host node's function, `gate` a LateRowsGate: settle().
+  static void CUDART_CB node(void *gate);
 
  private:
-  std::mutex mutex_;
-  std::condition_variable delivered_cv_;
-  uint64_t armed_ = 0;
-  uint64_t delivered_ = 0;
+  std::mutex mutex_;  // held while the fill runs
+  std::function<void()> fill_;
 };
 
 class PrefillGraphs {
@@ -161,6 +161,8 @@ class PrefillGraphs {
   // A test's: the chunk an exec was readied for captures at the call as well, and the two graphs
   // are held to each other node for node (ignis_prefill_graph_stats.ahead_checked).
   void set_checking(bool checking) { checking_ = checking; }
+  // A test's: each launch returns only once the card has run the graph, as a launch may (GitHub #961).
+  void set_launch_waits(bool waits) { launch_waits_ = waits; }
 
   // Whether a kept exec was captured from a chunk of `tokens`' rows in blocks of `row_block` (the
   // forward's launches follow the rows by such blocks) and of `dense` attention: a chunk of
@@ -256,6 +258,7 @@ class PrefillGraphs {
   Slot slots_[kSlots];
   bool on_ = true;
   bool checking_ = false;
+  bool launch_waits_ = false;
   std::string off_reason_;
   uint64_t uses_ = 0;
   // The slot this call launched, which a readying updates but never replaces; -1 between calls.
