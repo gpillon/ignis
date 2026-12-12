@@ -248,8 +248,8 @@ rule above is read on the whole set a route serves, and holds on both files.
 
 - The guide's first-token figures for Qwen4-35B-A3B come from the two tables above: whole card and 16 GB plan, both files,
   labelled as the RTX 5090 at the plan.
-- `model.prefill_solo_wait_ms` = 2,000 keeps a short request's longest wait between tokens where main has it (
-  0.892 to 0.892 s NVFP4, 0.384 to 0.381 s trellis at 16 GB).
+- `model.prefill_solo_wait_ms` = 2,000 keeps a short request's longest wait between tokens where main has it
+  (0.892 to 0.892 s NVFP4, 0.384 to 0.381 s trellis at 16 GB).
 - Where a card reads from host RAM (the 16 GB plan on the NVFP4 file) the prompt is bound by the copies, which this spec
   did not shorten: the first reads after a load pay a climb to the wide span.
 - Each row of the limits table is the next ticket's start, with its limit first.
