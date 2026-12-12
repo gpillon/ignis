@@ -522,6 +522,18 @@ inline constexpr CopyLaunch copy_launch(const DeviceRecord &d, uint32_t blocks) 
   return {ctas, ctas, 2};
 }
 
+// GitHub #958: the SMs a kernel of equal shares that streams from memory launches on beside the copies, so that
+// none of its CTAs waits for an SM a copy CTA holds: all but the copy's, where the card has more than twice as
+// many. The hyper-connection mixes' norm and up product take these and not a smaller CTA beside the copy's: on
+// the RTX 5090 fewer CTAs run them in the time of one on every SM, while CTAs cut to fit (112 registers a thread
+// for 128) were slower on their own and slower again on an SM they shared with a copy CTA. Below compute
+// capability 9.0, where the copy's 16 CTAs are no cluster, the same 8 SMs.
+inline constexpr int32_t sms_beside_copy(const DeviceRecord &d) {
+  constexpr int32_t kCopySms = static_cast<int32_t>(kCopyClusterCtas);
+  const int32_t sms = d.sms > 1 ? d.sms : 1;
+  return sms > 2 * kCopySms ? sms - kCopySms : sms;
+}
+
 // Whether a persistent CTA of `smem` dynamic shared memory and a copy CTA fit an SM of `d`: in shared memory,
 // each with CUDA's reserve (their registers fit any SM: the constants above).
 inline constexpr bool persistent_beside_copy(const DeviceRecord &d, int32_t smem) {
@@ -1471,20 +1483,32 @@ inline int32_t hc_mix_wave_rows(const DeviceRecord &d) {
 inline constexpr int32_t kHc8UpWideRows = 128;
 inline constexpr int32_t hc8_up_tile_columns(int32_t tile_rows) { return kHc8UpRows * kHc8UpColumns / tile_rows; }
 
-// The up product's CTAs a row tile of `tile_rows` rows: as many as fill the card's resident slots (two CTAs
-// an SM), at most a whole tile's columns each, each a contiguous run of the row tile's half tiles (GitHub #958).
-inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t tile_rows = kHc8UpRows) {
+// The up product's CTAs a row tile of `tile_rows` rows, each a contiguous run of the row tile's half tiles
+// (GitHub #958): as many as fill the card's resident slots (two CTAs an SM, whose registers they fill), at most
+// the row tile's columns. On a load whose prompts run `beside_copies` (the expert residency's) the fewest whose
+// busiest runs no more half tiles than so, where those leave each copy CTA half its SM; where they do not, as
+// many as before: a longer busiest CTA would cost every call made while no copy is in flight. A 1,024-row wave on
+// the RTX 5090: 21 a row tile, 7 half tiles the busiest, and 19 do as well: 304 CTAs of the 332 slots beside a
+// copy. The 336 took 24.7 us beside the copies against 18.5 alone, 4 of them in a second round.
+inline int32_t hc8_up_groups(const DeviceRecord &d, int32_t rows, int32_t hidden, bool beside_copies,
+                             int32_t tile_rows = kHc8UpRows) {
   const int32_t columns = hidden / hc8_up_tile_columns(tile_rows);
   const int32_t row_tiles = (rows + tile_rows - 1) / tile_rows;
-  const int32_t slots = kHc8UpCtasPerSm * (d.sms > 1 ? d.sms : 1) / row_tiles;
-  return slots < 1 ? 1 : slots < columns ? slots : columns;
+  const int32_t sms = d.sms > 1 ? d.sms : 1;
+  const int32_t slots = kHc8UpCtasPerSm * sms / row_tiles;
+  const int32_t most = slots < 1 ? 1 : slots < columns ? slots : columns;
+  if (!beside_copies) return most;
+  const int32_t halves = 2 * columns;
+  const int32_t busiest = (halves + most - 1) / most;
+  const int32_t fewest = (halves + busiest - 1) / busiest;
+  return fewest * row_tiles <= (kHc8UpCtasPerSm - 1) * sms + sms_beside_copy(d) ? fewest : most;
 }
 
 // GitHub #958, round 4: the half tiles the busiest CTA of an up call runs (each half tile the same work on
-// either tile: 64 rows x 16 columns or 128 x 8).
+// either tile: 64 rows x 16 columns or 128 x 8), beside the copies or not.
 inline int32_t hc8_up_busiest(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t tile_rows) {
   const int32_t halves = 2 * hidden / hc8_up_tile_columns(tile_rows);
-  const int32_t groups = hc8_up_groups(d, rows, hidden, tile_rows);
+  const int32_t groups = hc8_up_groups(d, rows, hidden, false, tile_rows);
   return (halves + groups - 1) / groups;
 }
 
@@ -1508,8 +1532,9 @@ inline constexpr int32_t kHc8UpMaxCodesCtas = 1024;
 // must be on the card at once, no more than `ctas_per_sm` (the kernel's occupancy, the runtime's figure)
 // times its SMs, and no more than kHc8UpMaxCodesCtas. The plan's own grid always fits where two CTAs
 // share an SM (at most two an SM over the row tiles, or one CTA a tile).
-inline bool hc8_up_codes_fit(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t groups, int32_t ctas_per_sm) {
-  const int32_t count = groups > 0 ? groups : hc8_up_groups(d, rows, hidden);
+inline bool hc8_up_codes_fit(const DeviceRecord &d, int32_t rows, int32_t hidden, int32_t groups, int32_t ctas_per_sm,
+                             bool beside_copies) {
+  const int32_t count = groups > 0 ? groups : hc8_up_groups(d, rows, hidden, beside_copies);
   const int32_t grid = count * ((rows + kHc8UpRows - 1) / kHc8UpRows);
   return count >= 1 && grid <= ctas_per_sm * (d.sms > 1 ? d.sms : 1) && grid <= kHc8UpMaxCodesCtas;
 }
@@ -1529,19 +1554,33 @@ struct HcRowLoopPlan {
 
 // The loop's plan for a wave of `rows` rows, with an inject (or a combine) `pending` or not: as many CTAs as
 // the card holds at once (`ctas_per_sm`, the kernel's occupancy the runtime reports, 0 where its shared
-// memory does not fit), no more than the rows' groups. A row's residual copied ahead (2) with nothing
-// pending, its loads at its top (0) with something pending. One row ahead a group is 16 KiB of residual in
+// memory does not fit), no more than the rows' groups. On a load whose prompts run `beside_copies` (the expert
+// residency's, where it does not hold every expert) the fewest whose busiest group walks no more rows than so,
+// where the SMs the copies leave hold those (sms_beside_copy): the loop's CTA fills an SM's registers, so with
+// one on every SM 8 of them waited for the copies' SMs and the wave took a second round, on the RTX 5090 a
+// 1,024-row wave's mix after a combine 98 us beside the copies against 81 alone. 128 CTAs of 8 rows each take the
+// mixes 8% less time there than 170 of 6 to 8, and 0.3% more with no copies. Where they do not fit (a 512-row
+// wave on a 36-SM card: 8 rows the busiest on 36 CTAs, 10 on 28) it keeps every SM: the longer walk would cost
+// every wave launched while no copy is in flight. A row's residual copied ahead (2) with nothing pending, its
+// loads at its top (0) with something pending. One row ahead a group is 16 KiB of residual in
 // flight, past the ~10 KB an SM's share of DRAM bandwidth times its latency asks on the RTX 5090 (10.5 GB/s
 // an SM) and a 36-SM card at 448 GB/s (12.4 GB/s an SM) alike; with something pending the row's other operands
 // must come ahead into registers, which the reductions' latency is hidden with: #958's timed session (RTX
 // 5090), against the loads at the top, had the copy 1-9% faster on a plain mix and 1-5% slower after an
 // inject or a combine, the registers ahead (1) slower on every 8-bit form.
-inline HcRowLoopPlan hc_row_loop_plan(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows, bool pending) {
+inline HcRowLoopPlan hc_row_loop_plan(const DeviceRecord &d, int32_t ctas_per_sm, int32_t rows, bool pending,
+                                      bool beside_copies) {
   HcRowLoopPlan p;
   if (ctas_per_sm <= 0 || rows <= 0) return p;
-  const int64_t room = static_cast<int64_t>(d.sms > 1 ? d.sms : 1) * ctas_per_sm;
-  const int64_t need = (static_cast<int64_t>(rows) + kHcRowLoopGroups - 1) / kHcRowLoopGroups;
-  p.ctas = static_cast<uint32_t>(need < room ? need : room);
+  const int64_t per_sm = static_cast<int64_t>(ctas_per_sm) * kHcRowLoopGroups;
+  const int64_t room = (d.sms > 1 ? d.sms : 1) * per_sm;
+  int64_t groups = rows < room ? rows : room;
+  if (beside_copies) {
+    const int64_t busiest = (rows + groups - 1) / groups;
+    const int64_t fewest = (rows + busiest - 1) / busiest;
+    if (fewest <= sms_beside_copy(d) * per_sm) groups = fewest;
+  }
+  p.ctas = static_cast<uint32_t>((groups + kHcRowLoopGroups - 1) / kHcRowLoopGroups);
   p.ahead = pending ? 0 : 2;
   return p;
 }

@@ -1700,7 +1700,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   }
   // After ignis_moe_prepare, which refused an IGNIS_SM120A_ROUTES other than `0` or `1`: the mix's
   // prepare reads the switch again and takes any other value as `0`, refusing nothing (hc_prefill.cu).
-  fn_hc_prepare();
+  // GitHub #958: a residency that does not hold every expert copies them beside the prompt's kernels.
+  fn_hc_prepare(ignis_residency_slots_fixed(fn.residency) != 1);
   // GitHub #880: so does the W8A8 GEMM a chunk's FP8 activations run on, whose image only a card of
   // compute capability 12.0 holds.
   if (fn.prompt_fp8 && ignis_image_gemm_prepare() != 0) {

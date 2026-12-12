@@ -74,6 +74,8 @@ std::atomic<int> g_up_form{static_cast<int>(UpForm::Auto)};
 // GitHub #960, per device: how many CTAs of the FP8 up kernels that write x's codes an SM holds at once,
 // the runtime's figure read at prepare (0: none).
 std::atomic<int> g_codes_ctas_per_sm[kMaxDevices];
+// GitHub #958: whether the prompts run beside the expert residency's copies (set_beside_copies).
+std::atomic<bool> g_beside_copies[kMaxDevices];
 // set_reference's switch: the frozen kernels for every launch.
 std::atomic<bool> g_reference{false};
 
@@ -135,6 +137,15 @@ bool prepare(PromptEightBit format) {
   return ok;
 }
 
+void set_beside_copies(bool on) {
+  if (const int device = current_device(); device >= 0) g_beside_copies[device].store(on);
+}
+
+bool beside_copies() {
+  const int device = current_device();
+  return device >= 0 && g_beside_copies[device].load();
+}
+
 bool here(PromptEightBit format) {
   if (format == PromptEightBit::Off) return false;
   if (format == PromptEightBit::Fp8) {
@@ -167,7 +178,7 @@ int32_t down_cluster_tiles(PromptEightBit format) {
 }
 
 int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
-  return launch_plan::hc8_up_groups(card_of(sms), rows, hidden);
+  return launch_plan::hc8_up_groups(card_of(sms), rows, hidden, beside_copies());
 }
 
 int32_t up_tile_rows(int32_t rows, int32_t hidden) {
@@ -194,7 +205,7 @@ bool codes_fit(int32_t rows, int32_t hidden, int32_t groups) {
   if (!here(PromptEightBit::Fp8) || g_reference.load() || rows <= 0 || rows > kMaxRows) return false;
   const int device = current_device();
   return launch_plan::hc8_up_codes_fit(card_of(g_sms[device].load()), rows, hidden, groups,
-                                       g_codes_ctas_per_sm[device].load());
+                                       g_codes_ctas_per_sm[device].load(), beside_copies());
 }
 
 void set_reference(bool on) { g_reference.store(on); }
@@ -304,7 +315,7 @@ bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
   const int32_t halves = 2 * p.hidden / launch_plan::hc8_up_tile_columns(tile_rows);
   const int32_t count = reference ? reference::up_tiles(p.rows, p.hidden, sms)
                         : p.groups > 0 ? p.groups
-                                       : launch_plan::hc8_up_groups(card_of(sms), p.rows, p.hidden, tile_rows);
+                                       : launch_plan::hc8_up_groups(card_of(sms), p.rows, p.hidden, beside_copies(), tile_rows);
   if (count < 1 || count > (p.whole_runs ? halves / 2 : halves)) return false;
   if (format == PromptEightBit::Int8) {
     launch_up_kernel<true>(p, count, tile_rows, reference, stream);

@@ -2172,7 +2172,7 @@ RowLoopLaunch row_loop_launch(const Geometry &g, int32_t codes, PendingKind kind
   for (const int32_t ahead : {kAheadRegisters, kAheadCopy}) {
     per_sm = std::min(per_sm, g_loop_ctas_per_sm[device][loop_form(codes, kind, ahead)].load());
   }
-  launch_plan::HcRowLoopPlan plan = launch_plan::hc_row_loop_plan(card, per_sm, a.rows, kind != kNothing);
+  launch_plan::HcRowLoopPlan plan = launch_plan::hc_row_loop_plan(card, per_sm, a.rows, kind != kNothing, hc_prompt8::beside_copies());
   if (plan.ctas == 0) {
     return l;
   }
@@ -2387,10 +2387,11 @@ void prepare_row_loop() {
 
 }  // namespace
 
-void fn_hc_prepare() {
+void fn_hc_prepare(bool beside_copies) {
   (void)hc_prefill::prepare();
   prepare_row_norm();
   prepare_row_loop();
+  hc_prompt8::set_beside_copies(beside_copies);
 }
 
 bool fn_hc_prepare_eight_bit(PromptEightBit format) { return hc_prompt8::prepare(format); }

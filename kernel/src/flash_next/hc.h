@@ -53,8 +53,10 @@ void fn_hc_set_overlap_dependent(bool on);
 // reduce in their epilogues, two launches where there were four; elsewhere, or unprepared, through
 // fn_linear as before. The same bits either way. GitHub #958: and the prompt waves' norm on one CTA a
 // row (fn_hc_set_row_norm) takes the least shared memory, so the L1 keeps its weights; unprepared it
-// runs at the device's default carveout, the same bits.
-void fn_hc_prepare();
+// runs at the device's default carveout, the same bits. `beside_copies`: the load's prompts run beside the expert
+// residency's copies (it does not hold every expert), so the norm's loop and the 8-bit up product may leave
+// them their SMs (hc_prompt8.h's beside_copies); the device's last prepare holds, the same bits either way.
+void fn_hc_prepare(bool beside_copies = false);
 
 // GitHub #943: configures the device for the 8-bit prompt products in `format` (hc_prompt8.h), once
 // per device and format, at load and outside any capture: true when the device holds the format's

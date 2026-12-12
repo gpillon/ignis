@@ -14,7 +14,7 @@
 //   ignis_kernel_flash_next_hc_bench [--calls 48] [--replays 20] [--sets 24] [--rows N] [--fused 0|1]
 //                                    [--fold 0|1] [--before KB] [--release 0|1] [--prefill 0|1]
 //                                    [--gemv 1 [--join 1] [--passes 2]] [--prompt8 1 [--passes 3]]
-//                                    [--stage 1 [--arms 7] [--passes 3] [--capture 1]]
+//                                    [--stage 1 [--arms 7] [--passes 3] [--capture 1]] [--copies 0|1]
 //
 // --rows times one row count only, any (for a per-kernel profile of one shape). --fused 0 times the
 // decode route with its norm in a launch of its own (fn_hc_set_decode_fused; GitHub #306).
@@ -60,7 +60,12 @@
 // without and with the up's codes, and its up product alone on a wave in three forms (round 3's, the codes
 // on the 64-row and on the 128-row tile). --capture 1 instead runs each arm's three calls once on round 3's
 // route and the codes on the device's up tile, eagerly, for Nsight Compute.
+//
+// --copies 1 runs every call beside the expert residency's prefetch copy (copies_beside.h), as a prompt read
+// does on a card that does not hold every expert (GitHub #958): a kernel whose CTAs fill an SM's registers or
+// shared memory waits there for a second round.
 
+#include "copies_beside.h"
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
 #include "flash_next/hc_prefill.h"
@@ -78,6 +83,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -713,6 +719,7 @@ int main(int argc, char **argv) {
   bool prompt8 = false;
   bool stage = false;
   bool capture = false;
+  bool beside = false;
   int arms_mask = 7;
   for (int i = 1; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--calls") == 0) {
@@ -745,6 +752,8 @@ int main(int argc, char **argv) {
       stage = std::atoi(argv[i + 1]) != 0;
     } else if (std::strcmp(argv[i], "--capture") == 0) {
       capture = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--copies") == 0) {
+      beside = std::atoi(argv[i + 1]) != 0;
     } else if (std::strcmp(argv[i], "--arms") == 0) {
       arms_mask = std::atoi(argv[i + 1]) & 7;
     }
@@ -754,7 +763,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }
-  ignis::flash_next::fn_hc_prepare();
+  ignis::flash_next::fn_hc_prepare(beside);
   ignis::flash_next::Geometry g;
   g.streams = kStreams;
   g.hidden = kHidden;
@@ -774,6 +783,8 @@ int main(int argc, char **argv) {
   CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   std::printf("HC mix, 4 x %d streams, rank %d, FP8 mix_down/mix_up; %d calls per graph over %d weight sets\n", kHidden,
               kRank, calls, sets);
+  const std::unique_ptr<CopiesBeside> copies = beside ? std::make_unique<CopiesBeside>() : nullptr;
+  if (beside) std::printf("beside the expert residency's copies\n");
   if (prompt8) {
     const int rc = prompt8_bench(g, w, calls, replays, passes, only_rows, stream);
     CUDA_OK(cudaStreamDestroy(stream));
