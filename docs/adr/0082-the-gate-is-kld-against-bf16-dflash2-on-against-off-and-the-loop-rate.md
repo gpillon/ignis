@@ -45,8 +45,7 @@ instead.
 
 **The KLD rule is read on the whole set a route serves**, the set every default so far was judged on, never set by
 set: a route passes when its KLD over the whole set is within the limit, and a part of that set (the long texts
-alone, say) is reported beside it, not held to the limit. A spec holds out no set to choose among variants by their
-KLD; the spec's own measurements choose them, and the rule judges the one that is built.
+alone, say) is reported beside it, not held to the limit.
 
 A change with no registered limit gets one in its spec before the run, approved by the owner. A failing leg stops the
 work, and the owner decides. The gate runs once at a phase's end, over the phase's changes together, and for a new
