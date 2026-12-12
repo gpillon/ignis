@@ -43,6 +43,11 @@ instead.
 - **The release's sm_86 gate**: a top-64 KLD at most 1.05× the RTX 5090's on the same route and dump, and top-1 at
   most 0.5 points under it (`docs/agents/testing.md`, "The sm_86 gate").
 
+**The KLD rule is read on the whole set a route serves**, the set every default so far was judged on, never set by
+set: a route passes when its KLD over the whole set is within the limit, and a part of that set (the long texts
+alone, say) is reported beside it, not held to the limit. A spec holds out no set to choose among variants by their
+KLD; the spec's own measurements choose them, and the rule judges the one that is built.
+
 A change with no registered limit gets one in its spec before the run, approved by the owner. A failing leg stops the
 work, and the owner decides. The gate runs once at a phase's end, over the phase's changes together, and for a new
 artifact at its admission; a replacement held to its oracle's bytes re-runs none (ADR 0093). What a spec measures besides, MMLU-Pro or a refusal A/B, is that spec's, not the gate.
