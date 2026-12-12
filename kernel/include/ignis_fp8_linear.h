@@ -151,7 +151,7 @@ int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, uint32_t co
  * share in modelled time of the call's atoms (16 tokens by 8 outputs), its 8 multiplying warps fed by a
  * ring of TMA stages and widening each code in registers, launched as a programmatic dependent of the
  * launch before it on the stream. ignis_fp8_linear (BF16 out) and ignis_fp8_linear_segments take it where
- * its plan's modelled time is no more than the equal-share form's or the tiles' (launch_plan.h's
+ * its plan's modelled time is at most 17 sixteenths of the equal-share form's or the tiles' (launch_plan.h's
  * fp8_linear_persistent_takes); its launches count in ignis_fp8_linear_tiled_launches. The switch
  * IGNIS_FP8_LINEAR_PERSISTENT, read at each call: unset or `1`, as above; `0`, no call takes it (the
  * comparison a measurement of the form needs); `atoms`, the calls it takes run on shares equal in atoms

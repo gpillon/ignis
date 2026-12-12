@@ -31,6 +31,7 @@
 #include "moe_common.cuh"
 #include "moe_router_select.cuh"
 #include "pdl_launch.cuh"
+#include "residency_copy.cuh"
 
 #include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
@@ -82,12 +83,6 @@ constexpr uint32_t kLists = IGNIS_RESIDENCY_LISTS;
 constexpr uint32_t kRingGroup = 0;
 constexpr uint32_t kSoloGroup = 1;
 enum List : uint32_t { kHits = 0, kPrefetchHits, kMisses, kEvictions, kPrefetches, kDropped };
-
-struct Job {
-  const uint4 *src;
-  uint4 *dst;
-  unsigned long long vectors;  // 16-byte units
-};
 
 struct Counters {
   unsigned long long hits[kClasses][2];
@@ -1284,19 +1279,6 @@ __device__ __forceinline__ unsigned long long globaltimer() {
   return t;
 }
 
-// All blocks walk the `n` jobs in order and share each one.
-__device__ void copy_all(const Job *jobs, uint32_t n) {
-  const unsigned long long tid = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const unsigned long long threads = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
-  for (uint32_t j = 0; j < n; ++j) {
-    const Job job = jobs[j];
-    for (unsigned long long v = tid; v < job.vectors; v += threads) job.dst[v] = job.src[v];
-  }
-}
-
-// Copies every queued job (the prefetch copy).
-__global__ void copy_jobs(const Job *jobs, const uint32_t *n_jobs) { copy_all(jobs, *n_jobs); }
-
 // The demand copy, what the expert op waits for: copies every queued job, then adds its device
 // time -- the earliest block's start to the last block's end -- to `*stall` and stores the new
 // total in `*mirror` too, when there is one. A copy with no job takes no time.
@@ -1627,6 +1609,7 @@ struct ignis_residency {
   Carve layout{};
   Dev dev{};
   cudaStream_t prefetch_stream = nullptr;
+  ignis::launch_plan::CopyLaunch copy;  // the prefetch copy's launch on the card (GitHub #956)
   // fork: the demand resolve (split) or copy (whole) is done; demanded: the demand copy is (a
   // split step's prefetch copy waits on it, so the two never share the link); join: the
   // prefetch branch is; placed (GitHub #860): a split step's prefetch placement is, which is all
@@ -1847,7 +1830,11 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
     return rc;
   };
 
-  cudaError_t e = cudaSuccess;
+  ignis::launch_plan::DeviceRecord card;
+  if (const char *why = ignis::launch_plan::current_device_record(&card)) return cleanup(fail(std::string("residency: ") + why));
+  r->copy = ignis::launch_plan::copy_launch(card, r->desc.copy_blocks);
+  cudaError_t e = copy_jobs_prepare();
+  if (e != cudaSuccess) return cleanup(fail(std::string("residency: the copy's attribute: ") + cudaGetErrorString(e)));
   if (!r->device_only) {
     e = cudaHostAlloc(reinterpret_cast<void **>(&r->host), d.host_pool_bytes,
                       cudaHostAllocMapped | cudaHostAllocPortable);
@@ -2293,8 +2280,7 @@ int32_t ignis_residency_step_ranked(ignis_residency *r, uint32_t layer, uint32_t
   if (look) {
     RESIDENCY_CUDA(cudaEventRecord(r->fork, s));
     RESIDENCY_CUDA(cudaStreamWaitEvent(r->prefetch_stream, r->fork, 0));
-    copy_jobs<<<d.copy_blocks, 256, 0, r->prefetch_stream>>>(r->dev.prefetch, &r->dev.st->n_prefetch);
-    RESIDENCY_CUDA(cudaGetLastError());
+    RESIDENCY_CUDA(launch_copy_jobs(r->copy, r->dev.prefetch, &r->dev.st->n_prefetch, r->prefetch_stream));
     RESIDENCY_CUDA(cudaEventRecord(r->join, r->prefetch_stream));
     r->forked = true;
     r->join_recorded = true;
@@ -2422,8 +2408,7 @@ int32_t ignis_residency_step_prefetch_ranked(ignis_residency *r, const int32_t *
   RESIDENCY_CUDA(cudaEventRecord(r->placed, p));
   r->placed_recorded = true;
   RESIDENCY_CUDA(cudaStreamWaitEvent(p, r->demanded, 0));
-  copy_jobs<<<d.copy_blocks, 256, 0, p>>>(r->dev.prefetch, &r->dev.st->n_prefetch);
-  RESIDENCY_CUDA(cudaGetLastError());
+  RESIDENCY_CUDA(launch_copy_jobs(r->copy, r->dev.prefetch, &r->dev.st->n_prefetch, p));
   RESIDENCY_CUDA(cudaEventRecord(r->join, p));
   r->join_recorded = true;
   return 0;

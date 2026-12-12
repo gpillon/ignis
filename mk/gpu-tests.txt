@@ -73,7 +73,7 @@ area trellis kernel/src/trellis_* kernel/include/ignis_trellis_linear.h kernel/t
 
 # --- areas: the engine's subsystems -----------------------------------------
 area moe kernel/src/moe_* kernel/include/ignis_moe.h kernel/tests/test_moe_* kernel/tests/moe_* crates/core/src/moe.rs
-area residency kernel/src/residency.cu kernel/include/ignis_residency.h kernel/tests/test_residency_* crates/core/src/residency/**
+area residency kernel/src/residency.cu kernel/src/residency_copy.cuh kernel/include/ignis_residency.h kernel/tests/test_residency_* crates/core/src/residency/**
 area vision kernel/src/vision_encode.cu kernel/tests/test_media_encode.cu kernel/tests/test_vision_workspace.cpp crates/core/src/vision.rs crates/artifact/src/vision/** crates/server/src/media.rs
 area dflash2 kernel/src/dflash2_* kernel/src/draft_window.h kernel/src/drafter.h kernel/src/sampled_draft* kernel/include/ignis_dflash2*.h kernel/include/ignis_sampled_draft.h kernel/tests/test_dflash2_* kernel/tests/dflash2_test_geometry.h kernel/tests/test_sampled_draft.cu crates/core/src/dflash2_*.rs crates/core/src/sampled_draft.rs crates/core/src/sampled_draft/** crates/core/src/speculation.rs crates/core/src/draft_length.rs
 area mtp kernel/src/mtp_* kernel/include/ignis_mtp_readout.h kernel/tests/test_mtp_* kernel/tests/test_seq_mtp_sections.cpp crates/core/src/mtp_*.rs

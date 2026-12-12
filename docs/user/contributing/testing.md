@@ -519,10 +519,13 @@ the other. They are no configuration fields: `GET /v1/config` and
   the mixes' products) the equal-share form and the tiles back, the
   comparison a speed measurement of their persistent form needs (GitHub
   #956). Unset, or `1`, on an RTX 50 or RTX PRO card a product with BF16
-  output whose modelled time is no more there runs in the persistent form:
-  one CTA an SM takes a share of the product's outputs equal in modelled
-  time, eight warps multiplying while one loading thread stages the operands
-  as tensor-memory-accelerator boxes, each weight code widened once. `atoms`
+  output whose modelled time is at most a sixteenth more there (where the two
+  models are that close, the card runs it 6 to 10% faster) runs in the
+  persistent form: one CTA an SM takes a share of the product's outputs
+  equal in modelled time, eight warps multiplying while one loading thread
+  stages the operands as tensor-memory-accelerator boxes, each weight code
+  widened once, in registers and shared memory that leave the SM room for a
+  CTA of the expert copies a prompt runs beside. `atoms`
   runs those products on shares equal in outputs instead, the measurement of
   the time-equal shares. The outputs are the same bytes whatever it says
   (`ignis_kernel_fp8_linear_test`), so the tokens are the same. It is read

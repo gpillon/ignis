@@ -20,6 +20,8 @@
 // prefill (kernel/src/fp8_exception.h): each call's activations quantized per token to E4M3, then the
 // W8A8 GEMM on the block-scaled FP8 tensor cores (ignis_image_gemm.h), the SwiGLU's gate and up as
 // two segments of one launch with no SwiGLU: a measurement of the card's FP8 rate at these shapes.
+// `w8a8-sized` (GitHub #956) the same on the tile a prompt's dense products take (ignis_image_gemm_w8a8_sized's
+// own pick, the persistent form where it runs), `w8a8-grid` on the pick without the persistent form.
 // `int8` (GitHub #942) measures the INT8 by INT8 route of the dense prompt products
 // (ignis_dense_prefill.h's row-scale matrices): each matrix's INT8 copy converted once before the
 // timing, as a load does, then in every call the activations quantized per token to INT8 and the
@@ -32,21 +34,31 @@
 // before and after; `int8-split` the split wherever the stages alone favour it (its fixed cost
 // taken as nothing), what calibrates that cost.
 //   ignis_kernel_fp8_prefill_bench [qwen4-35b-a3b|flash-next] [tokens a chunk] [replays]
-//                                  [served|portable|tile0|tile1|tile2|shares|w8a8|int8|int8-whole|int8-split]
+//                                  [served|portable|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|
+//                                   int8|int8-whole|int8-split]
+//                                  [alone|copies]
+// The last word: `copies`, every call beside the expert residency's copy kernel (residency_copy.cuh), as a prompt
+// read runs them on a card that does not hold every expert (GitHub #956); `alone` (the default), by itself.
 
 #include "dense_prefill_internal.cuh"
 #include "fp8_test_common.h"
 #include "ignis_dense_prefill.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_image_gemm.h"
+#include "residency_copy.cuh"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace moe_test;
@@ -66,6 +78,56 @@ struct Model {
 constexpr Model kModels[] = {
     {"qwen4-35b-a3b", 2048, 30, 10, 4096, 8192, 32, 8192, 512, 4096, 640, 512, 81, 248320},
     {"flash-next", 2560, 36, 12, 6144, 10240, 48, 12288, 512, 6144, 640, 640, 97, 248320},
+};
+
+// The expert residency's prefetch copy (launched as residency.cu does) on a stream of its own for as long as
+// it lives, one launch after another, two on the way: about 10 ms of copies from the mapped host memory each,
+// as a prompt read on a card that does not hold every expert runs them beside its dense products.
+class CopiesBeside {
+ public:
+  CopiesBeside() : to_(kBytes), jobs_(sizeof(Job)), count_(sizeof(uint32_t)) {
+    MOE_CUDA(cudaHostAlloc(&from_, kBytes, cudaHostAllocMapped));
+    std::memset(from_, 1, kBytes);
+    const Job job{static_cast<const uint4 *>(from_), static_cast<uint4 *>(to_.p), kBytes / sizeof(uint4)};
+    const uint32_t one = 1;
+    MOE_CUDA(cudaMemcpy(jobs_.p, &job, sizeof(job), cudaMemcpyHostToDevice));
+    MOE_CUDA(cudaMemcpy(count_.p, &one, sizeof(one), cudaMemcpyHostToDevice));
+    thread_ = std::thread([this] { run(); });
+    while (launched_.load() < 2) std::this_thread::yield();
+  }
+  ~CopiesBeside() {
+    stop_.store(true);
+    thread_.join();
+    (void)cudaFreeHost(from_);
+  }
+
+ private:
+  static constexpr size_t kBytes = size_t{128} << 20;
+  void run() {
+    MOE_CUDA(cudaSetDevice(0));
+    MOE_CUDA(copy_jobs_prepare());
+    ignis::launch_plan::DeviceRecord card;
+    if (const char *why = ignis::launch_plan::current_device_record(&card)) throw std::runtime_error(why);
+    const ignis::launch_plan::CopyLaunch plan = ignis::launch_plan::copy_launch(card, 16);
+    cudaStream_t stream;
+    MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cudaEvent_t done[2];
+    for (cudaEvent_t &e : done) MOE_CUDA(cudaEventCreateWithFlags(&e, cudaEventBlockingSync));
+    for (int i = 0; !stop_.load(); ++i) {
+      MOE_CUDA(cudaEventSynchronize(done[i & 1]));
+      MOE_CUDA(launch_copy_jobs(plan, static_cast<const Job *>(jobs_.p), static_cast<const uint32_t *>(count_.p), stream));
+      MOE_CUDA(cudaEventRecord(done[i & 1], stream));
+      launched_.fetch_add(1);
+    }
+    MOE_CUDA(cudaStreamSynchronize(stream));
+    for (cudaEvent_t &e : done) MOE_CUDA(cudaEventDestroy(e));
+    MOE_CUDA(cudaStreamDestroy(stream));
+  }
+  void *from_ = nullptr;
+  DeviceBytes to_, jobs_, count_;
+  std::atomic<bool> stop_{false};
+  std::atomic<int> launched_{0};
+  std::thread thread_;
 };
 
 double median(std::vector<double> v) {
@@ -219,18 +281,20 @@ int main(int argc, char **argv) {
   const int tokens = argc > 2 ? std::atoi(argv[2]) : 2048;
   const int replays = argc > 3 ? std::atoi(argv[3]) : 10;
   const std::string route = argc > 4 ? argv[4] : "served";
-  const bool w8a8 = route == "w8a8", portable = route == "portable", shares = route == "shares", whole = route == "int8-whole",
+  const std::string beside = argc > 5 ? argv[5] : "alone";
+  const bool sized = route == "w8a8-sized" || route == "w8a8-grid", w8a8 = route == "w8a8" || sized, portable = route == "portable", shares = route == "shares", whole = route == "int8-whole",
              forced = route == "int8-split", int8 = route == "int8" || whole || forced, persistent = route == "persistent";
   const int tile = route.size() == 5 && route.rfind("tile", 0) == 0 ? route[4] - '0' : -1;
   const Model *m = nullptr;
   for (const Model &c : kModels) {
     if (want == c.name) m = &c;
   }
-  if (m == nullptr || tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 ||
+  if (m == nullptr || tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 || (beside != "alone" && beside != "copies") ||
       (route != "served" && !w8a8 && !portable && !shares && !int8 && !persistent && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
     std::fprintf(stderr,
                  "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] "
-                 "[served|portable|tile0|tile1|tile2|shares|persistent|w8a8|int8|int8-whole|int8-split]\n",
+                 "[served|portable|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|int8|int8-whole|int8-split] "
+                 "[alone|copies]\n",
                  argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
   }
@@ -281,7 +345,9 @@ int main(int argc, char **argv) {
   MOE_CUDA(cudaGetLastError());
   MOE_CUDA(cudaDeviceSynchronize());
 
-  std::printf("%s, %d tokens a chunk, %d replays, route %s\n", m->name, tokens, replays, route.c_str());
+  std::printf("%s, %d tokens a chunk, %d replays, route %s, %s\n", m->name, tokens, replays, route.c_str(), beside.c_str());
+  std::unique_ptr<CopiesBeside> copies;
+  if (beside == "copies") copies = std::make_unique<CopiesBeside>();
   // y = W x for `n` tokens on the route.
   auto product = [&](const Weights &w, int l, int n, int y_f32, const char *name) {
     if (int8) {
@@ -312,6 +378,11 @@ int main(int argc, char **argv) {
     }
     auto *sc = static_cast<float *>(scales.p);
     check_image(ignis_image_quantize_tokens(x.p, n, w.cols, codes.p, sc, stream), name);
+    if (sized) {
+      const uint32_t pick = route == "w8a8-grid" ? IGNIS_IMAGE_TILE_PICK_GRID : IGNIS_IMAGE_TILE_PICK;
+      check_image(ignis_image_gemm_w8a8_sized(w.layer[l].p, w.rows, w.cols, codes.p, sc, n, y.p, y_f32, pick, 1, stream), name);
+      return;
+    }
     check_image(ignis_image_gemm_w8a8(w.layer[l].p, w.rows, w.cols, codes.p, sc, n, y.p, y_f32, stream), name);
   };
   // One kind's calls of y = W x at the chunk's width, a layer's weight each.
@@ -410,6 +481,7 @@ int main(int argc, char **argv) {
     report("lm head, 16 tokens (aside)", head.rows, head.cols, 1, 16,
            graph_us(1, replays, stream, [&](int) { product(head, 0, 16, 0, "head"); }));
   }
+  copies.reset();
   MOE_CUDA(cudaStreamDestroy(stream));
   return 0;
 }

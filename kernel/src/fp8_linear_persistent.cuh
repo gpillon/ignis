@@ -11,22 +11,30 @@
 //             call's atoms of 16 tokens x 8 outputs, walking down 256-output columns in pieces of up to 8
 //             rows (128 tokens); the shares' edges equal in modelled time, so a share that holds a narrow
 //             column's rows or crosses a column's edge holds fewer atoms. No K split.
-//   warps     8 multiplying warps at 232 registers: warp w holds a piece's every row x the groups w, w + 8,
+//   warps     8 multiplying warps at 200 registers: warp w holds a piece's every row x the groups w, w + 8,
 //             w + 16 and w + 24 of its column (128 fp32 accumulators). A warpgroup loads: it gives its
-//             registers back (setmaxnreg 40), one elected thread of one warp issuing the TMA boxes.
+//             registers back (setmaxnreg 32), one elected thread of one warp issuing the TMA boxes. The
+//             launch's registers, 144 a thread, leave the SM room for a CTA of the expert residency's copy
+//             (launch_plan.h's kPersistentLaunchRegisters): with the whole file (168) the CTAs whose SMs held
+//             a copy waited for another to end, and a call beside the copies took twice as long.
 //   ring      `stages` stages of 32 inputs (the plan's: as many as an SM's shared memory holds, at most
 //             5), each the piece's rows of x (a 16-token x 64-byte box a row, swizzled by 64 bytes) and its
 //             column's codes (one 256 x 32-byte box, swizzled by 32 bytes, rows past the weight zero), a
 //             full mbarrier (the loader's expect_tx) and an empty one (each multiplying warp's arrive after
-//             its last read of the stage has landed). No CTA-wide barrier; a CTA's stages are one sequence
+//             its reads of the stage have landed). No CTA-wide barrier; a CTA's stages are one sequence
 //             across its pieces, the ring's slot and phase never restart.
-//   release   an arrive is not held behind a load still in flight: the warp's last ldmatrix of a stage
-//             (its last row's second half) is consumed by an MMA after the arrive, so the arrive could land
-//             first and the loader's next boxes overwrite the slot under the read (one warp's 16 tokens x
-//             32 outputs wrong, a few times in 7,000 calls of GDN's qkv|z|a|b at 8,192 tokens: GitHub
-//             #956). Each lane stores that fragment's first word to the warp's word past the barriers
-//             before the arrive, a store of the loaded value, which the arrive's release orders: the read
-//             has landed when the slot goes back.
+//   release   an arrive is not held behind a load still in flight: a fragment of the stage may be consumed by
+//             an MMA after the arrive, so the arrive could land first and the loader's next boxes overwrite
+//             the slot under the read (one warp's 16 tokens x 32 outputs wrong, a few times in 7,000 calls of
+//             GDN's qkv|z|a|b at 8,192 tokens: GitHub #956). Each lane stores to the warp's word past the
+//             barriers, before the arrive, a word that every load of the stage an MMA uses went into, which the
+//             arrive's release orders: the reads have landed when the slot goes back. (The stage's last
+//             fragment alone was not enough: at 200 registers the compiler issues the row before's after it.)
+//             That word is an XOR of registers the warp holds at that point: the last two rows' fragments, and
+//             of the rows before them, whose MMAs are done, the accumulators, which every fragment and code
+//             of the stage has gone into (a word kept aside for the row whose second MMAs are still in flight).
+//             XORing the loaded words as they come held them in registers the warp has no room for, 3-13%
+//             slower; a piece of 1 to 3 rows, which has the room and no such row, does that.
 //   widening  in the multiplying warps' registers, each code once: two 32-bit loads of the codes' natural
 //             layout, a PRMT gathering k = 2q, 2q + 1 (and 2q + 8, 2q + 9) with each byte's sign above it,
 //             a shift and mask into BF16's field, and a bf16x2 multiply by 2^120, the exponent biases' gap:
@@ -67,12 +75,9 @@ constexpr int kLpStageBytes = kLpAStage + kLpWStage;
 static_assert(kLpStageBytes == lp::kFp8LinearPersistentStageBytes, "the stage as the plan reads it");
 constexpr int kLpMmaWarps = 8;
 static_assert(lp::kFp8LinearPersistentReleasedBytes == kLpMmaWarps * 4, "a release word each multiplying warp");
-constexpr int kLpThreads = kLpMmaWarps * 32 + 128;
-constexpr int kLpLoaderRegisters = 40, kLpMmaRegisters = 232;  // setmaxnreg's, multiples of 8
-constexpr int kLpLaunchRegisters = 65536 / kLpThreads / 8 * 8;  // 168
-static_assert(128 * kLpLoaderRegisters + kLpMmaWarps * 32 * kLpMmaRegisters <= kLpThreads * kLpLaunchRegisters &&
-                  32 * (kLpLoaderRegisters + 2 * kLpMmaRegisters) <= 16384,
-              "the launch's registers, and a sub-partition's quarter: one loader and two multiplying warps");
+constexpr int kLpThreads = lp::kPersistentThreads;
+static_assert(kLpMmaWarps * 32 == lp::kPersistentMmaThreads, "the plan's multiplying threads");
+constexpr int kLpLoaderRegisters = lp::kPersistentLoaderRegisters, kLpMmaRegisters = lp::kPersistentMmaRegisters;  // setmaxnreg's
 constexpr uint32_t kLpTwoTo120 = 0x7B807B80u;  // BF16 2^120, twice
 constexpr int kLpSegments = static_cast<int>(lp::kFp8LinearPersistentSegments);
 
@@ -174,7 +179,7 @@ __device__ __forceinline__ void lp_mma_ragged(float (&acc)[4][4], const uint32_t
   }
 }
 
-__global__ void __launch_bounds__(kLpThreads, 1)
+__global__ void __maxnreg__(lp::kPersistentLaunchRegisters)
     fp8_mma_persistent_kernel(const __grid_constant__ Fp8PersistentArgs p, const __grid_constant__ Fp8PersistentMaps maps) {
   extern __shared__ unsigned char smem_raw[];
   const uint32_t base = (lp_smem(smem_raw) + 1023u) & ~1023u;  // the swizzled boxes' 1,024-byte alignment
@@ -263,6 +268,10 @@ __global__ void __launch_bounds__(kLpThreads, 1)
       int s = first_slot;
       uint32_t ph = first_phase;
       uint32_t sa = base + s * kLpStageBytes;
+      // What the stage's release waits for (the header's): where the piece has rows between its first and last
+      // ones to spare (R >= 4), words the warp holds anyway; below that, a word of each of the stage's loads.
+      constexpr bool kHeld = R >= 4;
+      uint32_t landed = 0;
       lp_mbar_wait(full + 8 * s, ph);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -273,6 +282,7 @@ __global__ void __launch_bounds__(kLpThreads, 1)
       for (int j = 0; j < 4; ++j) {
         b[j][0] = lp_widen(raw[j][0], raw[j][1], sel_lo);
         b[j][1] = lp_widen(raw[j][0], raw[j][1], sel_hi);
+        if constexpr (!kHeld) landed ^= raw[j][0] ^ raw[j][1];
       }
       lp_ldsm_x4(a[0], sa + x_off0);
       for (int kt = 0; kt < k_tiles; ++kt) {
@@ -305,14 +315,28 @@ __global__ void __launch_bounds__(kLpThreads, 1)
 #pragma unroll
           for (int mi = 0; mi < R; ++mi) {
             const int buf = (ks * R + mi) & 1;
+            if constexpr (kHeld) {
+              if (ks == 0 && mi == R - 2) landed = a[buf][0];
+            } else {
+              landed ^= a[buf][0];
+            }
             if (mi + 1 < R) {
               lp_ldsm_x4(a[buf ^ 1], sa + (mi + 1) * kLpRowBox + x_off);
             } else if (ks == 0) {
               lp_ldsm_x4(a[buf ^ 1], sa + x_off1);
             } else {
-              // The stage's last read is behind this warp: its slot goes back to the loader once that read
-              // has landed (the header's release: the store waits for the fragment, the arrive for the store).
-              asm volatile("st.shared.b32 [%0], %1;\n" ::"r"(released + 4 * w), "r"(a[buf][0]) : "memory");
+              // The stage's last read is behind this warp: its slot goes back to the loader once its reads
+              // have landed (the header's release: the store waits for them, the arrive for the store).
+              if constexpr (kHeld) {
+                const auto held = [&](int row, int j) { return __float_as_uint(acc[row][j][0]); };
+                landed ^= a[buf][0] ^ a[buf ^ 1][0] ^ held(R - 1, 0);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) landed ^= held(0, j) ^ held(R - 3, j);
+#pragma unroll
+                for (int row = 1; row < R - 3; ++row) landed ^= held(row, 0);
+              }
+              asm volatile("st.shared.b32 [%0], %1;\n" ::"r"(released + 4 * w), "r"(landed) : "memory");
+              landed = 0;
               __syncwarp();
               if (lane == 0) lp_mbar_arrive(empty + 8 * s);
               if (more) lp_ldsm_x4(a[buf ^ 1], sa_next + x_off0);
@@ -328,6 +352,7 @@ __global__ void __launch_bounds__(kLpThreads, 1)
             for (int j = 0; j < 4; ++j) {
               b[j][0] = lp_widen(raw[j][0], raw[j][1], sel_lo);
               b[j][1] = lp_widen(raw[j][0], raw[j][1], sel_hi);
+              if constexpr (!kHeld) landed ^= raw[j][0] ^ raw[j][1];  // the stage's second step's, or the next one's first
             }
           }
         }

@@ -528,11 +528,11 @@ void fp8_gemm_long_case() {
 
 // GitHub #957, round 2: the FP8 GEMM's persistent form. Its ring holds as many 64-byte stages of 128 A
 // rows and 256 B rows (24,576 bytes, a full and an empty barrier of 8 bytes each) as an SM's shared
-// memory holds beside two tiles' scales (2 x (128 x 4 + 256 x 2) = 2,048 bytes, a barrier each), the
-// multiplying warps' release words (8 x 4 bytes, spec #954) and the 1,024 bytes CUDA reserves a CTA, at
-// most 8, none below 2: on 100 KiB (102,400 bytes) 4 x 24,592 + 2,064 + 32 = 100,464 bytes, and a fifth
-// stage would take 125,056. Its grid is a CTA for each SM (the
-// occupancy the runtime reports for 100,464 bytes: one), no more than the call's work: its tiles of 128
+// memory holds beside a tile's scales (128 x 4 + 256 x 2 = 1,024 bytes), the multiplying warps' release
+// words (8 x 4 bytes, spec #954) and the 1,024 bytes CUDA reserves a CTA, its own and a copy CTA's beside
+// it (GitHub #956), at most 8, none below 2: on 100 KiB (102,400 bytes) 4 x 24,592 + 1,024 + 32 = 99,424
+// bytes, and a fifth stage would take 124,016. Its grid is a CTA for each SM (the
+// occupancy the runtime reports for 99,424 bytes: one), no more than the call's work: its tiles of 128
 // tokens x 256 outputs in stride, its 32-output slabs of each 128-token tile balanced. Where the long
 // product's own rule takes a call (above), the persistent form, on a card whose ring holds two stages and
 // where the kernel runs: balanced where a CTA's share of the slabs is at least 16 (two default tiles), in
@@ -540,12 +540,12 @@ void fp8_gemm_long_case() {
 void fp8_gemm_persistent_case() {
   for (const Card &card : kCards) {
     expect(lp::fp8_persistent_stages(card.record) == 4, at(card, "the persistent ring holds 4 stages"));
-    expect(lp::fp8_persistent_smem(4) == 100464, at(card, "4 stages, the scales and the release words take 100,464 bytes"));
+    expect(lp::fp8_persistent_smem(4) == 99424, at(card, "4 stages, the scales and the release words take 99,424 bytes"));
   }
   constexpr lp::DeviceRecord kSmem228{170, 96ll << 20, 228 * 1024, 12, 0};
   constexpr lp::DeviceRecord kSmem48{170, 96ll << 20, 48 * 1024, 12, 0};
-  expect(lp::fp8_persistent_stages(kSmem228) == 8, "228 KiB an SM: 9 stages would fit (224,448 bytes), 8 at most");
-  expect(lp::fp8_persistent_stages(kSmem48) == 0, "48 KiB an SM: one stage (27,712 bytes with the reserve), none");
+  expect(lp::fp8_persistent_stages(kSmem228) == 8, "228 KiB an SM: 9 stages would fit (224,432 bytes), 8 at most");
+  expect(lp::fp8_persistent_stages(kSmem48) == 0, "48 KiB an SM: one stage (27,696 bytes with the reserves), none");
   const struct {
     const Card &card;
     uint32_t tokens, rows;
@@ -566,7 +566,7 @@ void fp8_gemm_persistent_case() {
   };
   for (const auto &c : cases) {
     const lp::Fp8PersistentPlan p = lp::fp8_persistent_plan(c.card.record, 1, c.tokens, c.rows, c.balanced);
-    expect(p.stages == 4 && p.smem == 100464 && p.work == c.work && p.ctas == c.ctas,
+    expect(p.stages == 4 && p.smem == 99424 && p.work == c.work && p.ctas == c.ctas,
            at(c.card, std::string("persistent ") + (c.balanced ? "balanced" : "in stride") + " at " +
                           std::to_string(c.tokens) + " x " + std::to_string(c.rows) + ": work " + std::to_string(c.work) +
                           ", " + std::to_string(c.ctas) + " CTAs; got " + std::to_string(p.work) + ", " +
@@ -1039,6 +1039,44 @@ void hc_row_loop_case() {
 
 }  // namespace
 
+// GitHub #956: the persistent forms beside the expert residency's copies. A persistent CTA (8 multiplying
+// warps and 4 that load, one CTA an SM) and a copy CTA (256 threads of up to 32 registers, no shared memory of
+// its own) fit an SM together, whatever its card's SM count: their registers in the SM's 65,536 and in a
+// sub-partition's quarter of them (three of the form's warps and two of the copy's), and both forms' rings, as
+// deep as the plan picks them, in the shared memory beside the two CTAs' 1,024-byte reserves. The launch's
+// registers are the most that do (a step of 8 more does not fit), and hold what setmaxnreg deals out.
+void persistent_beside_copy_case() {
+  const int32_t launch = lp::kPersistentLaunchRegisters;
+  const auto quarter = [](int32_t registers) { return 3 * 32 * registers + lp::kCopyThreads / 4 * lp::kCopyRegisters; };
+  expect(launch == 144 && launch % 8 == 0, "144 registers a thread at the launch");
+  expect(lp::kPersistentThreads == 384 && lp::kPersistentThreads * launch + lp::kCopyThreads * lp::kCopyRegisters <= lp::kSmRegisters,
+         "a persistent CTA and a copy CTA in an SM's registers");
+  expect(quarter(launch) <= lp::kSmRegisters / 4 && quarter(launch + 8) > lp::kSmRegisters / 4,
+         "and in a sub-partition's quarter, which 8 registers more would not leave");
+  expect(32 * (2 * lp::kPersistentMmaRegisters + lp::kPersistentLoaderRegisters) <= 3 * 32 * launch,
+         "a quarter's two multiplying warps and its loading one within its launch registers");
+  for (const Card &card : kCards) {
+    const uint32_t rows[1] = {8192};
+    const lp::Fp8LinearPersistentPlan wide = lp::fp8_linear_persistent_plan(card.record, 2048, 1, rows, true);
+    const lp::Fp8PersistentPlan fp8 = lp::fp8_persistent_plan(card.record, 1, 2048, 8192, true);
+    const uint32_t sms = static_cast<uint32_t>(card.record.sms);
+    expect(wide.ctas == sms && fp8.ctas == sms, at(card, "both forms on every SM, the copies' too"));
+    expect(wide.smem + 2048 <= card.record.smem_per_sm && fp8.smem + 2048 <= card.record.smem_per_sm,
+           at(card, "both rings leave a copy CTA its shared memory"));
+  }
+  // The copy: one cluster of 8 where the card has clusters, with the 16 CTAs' loads in flight, and the CTAs
+  // asked for where it has none.
+  for (const Card &card : kCards) {
+    const lp::CopyLaunch copy = lp::copy_launch(card.record, 16);
+    expect(copy.ctas == 8 && copy.cluster == 8 && copy.ctas * copy.loads == 16, at(card, "the copy is one cluster of 8, two loads a thread"));
+    expect(lp::copy_launch(card.record, 4).ctas == 4 && lp::copy_launch(card.record, 4).cluster == 4, at(card, "4 CTAs asked for: a cluster of 4"));
+  }
+  constexpr lp::CopyLaunch kAmpere = lp::copy_launch(lp::DeviceRecord{82, 6ll << 20, 100 << 10, 8, 6}, 16);
+  expect(kAmpere.ctas == 16 && kAmpere.cluster == 0 && kAmpere.loads == 1, "no clusters before compute capability 9.0: the 16 CTAs");
+  constexpr lp::DeviceRecord kTight{170, 96ll << 20, 99424 + 2047, 12, 0};
+  expect(lp::fp8_persistent_stages(kTight) == 3, "a byte short of a copy CTA's reserve beside 4 stages: 3");
+}
+
 // GitHub #956, round 3: the 16-bit route's persistent form (fp8_linear_persistent_plan). On both cards: its
 // ring (5 stages of 16 KB, their barriers and the warps' release words: 83,056 bytes with the alignment's
 // 1,024); one CTA an SM; every
@@ -1050,7 +1088,8 @@ void hc_row_loop_case() {
 // or more, a piece of them at the loader's floor, and the out projection's shares that cross a column's
 // edge fewer atoms
 // than those that do not; and the take rule: every product a 2,048- or 4,096-token chunk runs on this
-// route takes the form (but Flash-Next's GDN one launch on the 36-SM card), a narrow call on a smaller
+// route takes the form, and the GDN's one launch at every width a chunk is served at (2,048 to 16,384 tokens,
+// its two modelled times within 6%), a narrow call on a smaller
 // tile keeps its route.
 void fp8_linear_persistent_case() {
   struct Call {
@@ -1063,6 +1102,8 @@ void fp8_linear_persistent_case() {
       {{8192, 4096, 32, 32}, 2048, 2048, true, true, "GDN qkv|z|a|b"},
       {{8192, 4096, 32, 32}, 2048, 4096, true, true, "GDN qkv|z|a|b"},
       {{8192, 4096, 32, 32}, 2048, 8192, true, true, "GDN qkv|z|a|b"},
+      {{8192, 4096, 32, 32}, 2048, 12288, true, true, "GDN qkv|z|a|b"},
+      {{8192, 4096, 32, 32}, 2048, 16384, true, true, "GDN qkv|z|a|b"},
       {{8192, 4096, 32, 32}, 2048, 129, true, false, "GDN qkv|z|a|b"},
       {{8192, 4096, 32, 32}, 2048, 9, true, false, "GDN qkv|z|a|b"},
       {{8192, 512, 512}, 2048, 2048, true, true, "QSA q|k|v"},
@@ -1110,12 +1151,7 @@ void fp8_linear_persistent_case() {
         expect(spread(p) <= 1.04, name + ": the time-equal shares' slowest CTA within 4% of their mean (" + std::to_string(spread(p)) + ")");
         const lp::Fp8SharesPlan r2 = lp::fp8_linear_shares_plan(c.record, 2, p.layout.first[count] / p.layout.row_units * 8,
                                                                 call.cols, call.tokens, false);
-        // On the 36-SM card round 2's form fills the card in Flash-Next's GDN one launch (28.7 waves of its
-        // passes, its share wave small), where the two forms' stages are equal (the bridge), so the a and b
-        // columns' floor tips the near-tie (1.3% by the models) to round 2's form.
-        const bool want = !(&c == &kCards[1] && count == 4 && call.rows[0] == 10240);
-        expect(lp::fp8_linear_persistent_takes(p, r2, call.cols, call.one_launch) == want,
-               name + (want ? ": the chunk's product takes the form" : ": the chunk's product keeps round 2's form"));
+        expect(lp::fp8_linear_persistent_takes(p, r2, call.cols, call.one_launch), name + ": the chunk's product takes the form");
       }
       if (&c == &kCards[0] && call.chunk && count == 4 && call.rows[2] == 32) {
         expect(spread(q) >= 1.15, name + ": shares equal in atoms leave a CTA 15% past the mean (" + std::to_string(spread(q)) + ")");
@@ -1123,7 +1159,7 @@ void fp8_linear_persistent_case() {
     }
   }
   // The RTX 5090 at 2,048 tokens: the a|b columns' 1,024 atoms (2 x 128 rows x 4 groups, at the walk's end)
-  // spread over at least three shares, each piece of them at the loader's floor (600 + 275 x 8 clocks a
+  // spread over at least three shares, each piece of them at the loader's floor (1,000 + 275 x 8 clocks a
   // stage of 8 rows, against 922 by its MMAs).
   {
     const uint32_t rows[4] = {8192, 4096, 32, 32};
@@ -1133,8 +1169,8 @@ void fp8_linear_persistent_case() {
     for (uint32_t i = 0; i < p.ctas; ++i) holders += p.begin[i + 1] > ab ? 1u : 0u;
     expect(holders >= 3, "RTX 5090 GDN qkv|z|a|b x 2048: the a|b columns spread over " + std::to_string(holders) + " shares");
     const lp::Fp8LinearPersistentPiece narrow = lp::fp8_linear_persistent_piece(p.layout, ab, ab + 8 * 4);
-    expect(narrow.groups == 4 && narrow.rows == 8 && lp::fp8_linear_persistent_stage_clocks(narrow) == 2800,
-           "RTX 5090 GDN qkv|z|a|b x 2048: a piece of the a column, 8 rows of 4 groups, at the floor's 2,800 clocks a stage");
+    expect(narrow.groups == 4 && narrow.rows == 8 && lp::fp8_linear_persistent_stage_clocks(narrow) == 3200,
+           "RTX 5090 GDN qkv|z|a|b x 2048: a piece of the a column, 8 rows of 4 groups, at the floor's 3,200 clocks a stage");
   }
   // The out projection at 2,048 tokens on the RTX 5090: 8 columns of 128 rows; a share crossing a column's
   // edge holds fewer atoms than the median share.
@@ -1184,6 +1220,7 @@ int main() {
   paired_gemv_case();
   fp8_linear_case();
   fp8_linear_shares_case();
+  persistent_beside_copy_case();
   fp8_linear_persistent_case();
   fp8_gemm_case();
   fp8_gemm_long_case();

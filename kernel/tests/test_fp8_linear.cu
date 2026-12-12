@@ -596,6 +596,12 @@ void tiled_shapes() {
   for (int tokens : {9, 48, 600, 2048, 4100, 6000}) swiglu_tiled_arm(shared, h, tokens);
   for (int tokens : {9, 70, 600, 2048, 4100}) segments_arm({conv, value, ab, ab}, h, tokens, "GDN qkv|z|a|b");
   for (int tokens : {17, 2048}) segments_arm({q, 512, 512}, h, tokens, "QSA q|k|v");
+  if (qwen4) {
+    // The widest chunks a prompt is served at.
+    for (int tokens : {12288, 16384}) segments_arm({conv, value, ab, ab}, h, tokens, "GDN qkv|z|a|b");
+    segments_arm({q, 512, 512}, h, 16384, "QSA q|k|v");
+    tiled_arm(h, value, 16384, IGNIS_FP8_Y_BF16, "GDN out");
+  }
   segments_arm({208, 48, 16, 240}, h, 300, "ragged [208|48|16|240]");
   segments_refusal();
 }

@@ -468,6 +468,66 @@ inline Fp8SharesPlan fp8_linear_shares_plan(const DeviceRecord &d, int32_t ctas_
   return p;
 }
 
+// ---- the persistent forms beside the expert residency's copies (GitHub #956) --------------------------
+//
+// Where the card does not hold every expert, a prompt's kernels run beside the residency's prefetch copy
+// (residency_copy.cuh), whose CTAs stay on their SMs for a batch of copies from host memory, some 10 ms. A
+// persistent form (the 16-bit route's below, the FP8 GEMM's further down) is one CTA an SM, each an equal
+// share of its call: where one does not fit beside a copy CTA it waits for another to end, and the call takes
+// two rounds. On Qwen4-35B-A3B's trellis file at a 16 GB budget a 65,536-token read's launches took 1.8-2.2
+// times as long under the copies, at every chunk width, with a CTA of the SM's whole register file (168 a
+// thread). So a persistent CTA leaves a copy CTA's room: its registers, in the SM and in each sub-partition's
+// quarter of the file, and the shared memory CUDA reserves for it. Sizes of one SM, so the rule holds on any
+// card; leaving the copies their SMs instead would cost a 36-SM card 8 of its 36. And the copy keeps to one
+// CTA an SM (copy_launch below).
+inline constexpr int32_t kSmRegisters = 65536;  // an SM's register file, four sub-partitions' quarters
+// The shared memory CUDA reserves for each CTA on an SM (compute capability 8.0 and up).
+inline constexpr int32_t kSmemReservedPerCta = 1024;
+inline constexpr int32_t kCopyThreads = 256;   // the copy kernel's CTA
+inline constexpr int32_t kCopyRegisters = 32;  // at most, a thread (its __maxnreg__)
+// The forms' CTA: 8 multiplying warps and 4 that load. The launch gives every thread the same registers, in
+// steps of 8: the most that leave a quarter (two multiplying warps and one that loads) a copy CTA's two warps.
+// setmaxnreg then moves them within the launch's: the loaders' 32 hold their addresses, and the multiplying
+// warps' 200 their 128 accumulators and fragments.
+inline constexpr int32_t kPersistentMmaThreads = 256;
+inline constexpr int32_t kPersistentLoaderThreads = 128;
+inline constexpr int32_t kPersistentThreads = kPersistentMmaThreads + kPersistentLoaderThreads;
+inline constexpr int32_t kPersistentLaunchRegisters =
+    (kSmRegisters - kCopyThreads * kCopyRegisters) / kPersistentThreads / 8 * 8;  // 144
+inline constexpr int32_t kPersistentMmaRegisters = 200;
+inline constexpr int32_t kPersistentLoaderRegisters = 32;
+static_assert(kPersistentMmaThreads * kPersistentMmaRegisters + kPersistentLoaderThreads * kPersistentLoaderRegisters <=
+                  kPersistentThreads * kPersistentLaunchRegisters,
+              "setmaxnreg's registers within the launch's");
+
+// The prefetch copy's launch: its CTAs, the cluster they are launched in (0: none) and the loads of 16 bytes
+// a thread keeps in flight.
+struct CopyLaunch {
+  uint32_t ctas = 0;
+  uint32_t cluster = 0;
+  uint32_t loads = 1;
+};
+
+// The launch for `blocks` CTAs asked for. A batch starts while the model's kernels fill the SMs, and its CTAs
+// go where one has just ended: of 16 on their own, up to 6 landed on one SM (3 SMs held them all), no
+// persistent CTA fitted there, and half the trellis read's launches under the copies still took two rounds. A
+// cluster's CTAs are resident together, and the spread policy gives each an SM of its GPC: one cluster of at
+// most 8 (the most every card with clusters runs, compute capability 9.0 and up), each thread with two loads
+// in flight and not one, so as many of the link's bytes in flight as the 16 have (64 KB). On an RTX 5090
+// behind PCIe Gen 3 x16 they copied some 10% faster than the 16. Two clusters would share a GPC's SMs.
+inline constexpr uint32_t kCopyClusterCtas = 8;
+inline constexpr CopyLaunch copy_launch(const DeviceRecord &d, uint32_t blocks) {
+  if (d.major < 9) return {blocks, 0, 1};
+  const uint32_t ctas = blocks < kCopyClusterCtas ? blocks : kCopyClusterCtas;
+  return {ctas, ctas, 2};
+}
+
+// Whether a persistent CTA of `smem` dynamic shared memory and a copy CTA fit an SM of `d`: in shared memory,
+// each with CUDA's reserve (their registers fit any SM: the constants above).
+inline constexpr bool persistent_beside_copy(const DeviceRecord &d, int32_t smem) {
+  return smem + 2 * kSmemReservedPerCta <= d.smem_per_sm;
+}
+
 // ---- GitHub #956, round 3: the 16-bit route's persistent form (fp8_linear_persistent.cuh) -------------
 //
 // One CTA an SM (no more than kFp8LinearPersistentMaxCtas, nor than the call's atoms): 8 warps multiply and
@@ -490,7 +550,6 @@ inline constexpr uint32_t kFp8LinearPersistentMaxCtas = 256;
 inline constexpr uint32_t kFp8LinearPersistentSegments = 4;     // ignis_fp8_linear.h's IGNIS_FP8_MAX_SEGMENTS
 inline constexpr int32_t kFp8LinearPersistentBarrierBytes = 8;  // an mbarrier
 inline constexpr int32_t kFp8LinearPersistentReleasedBytes = 32;  // a word each multiplying warp stores before its arrive
-inline constexpr int32_t kFp8LinearPersistentReservedSmem = 1024;  // CUDA's a CTA (kSmemReservedPerCta below)
 // The time model, fitted to round 3's probe (its CTAs' K-loop times, mean and slowest, at the GDN qkv's
 // and out projection's shapes at 2,048 and 4,096 tokens on the RTX 5090: rms 3%): a stage of a piece takes
 // its busiest SM sub-partition's MMAs (its two multiplying warps', kFp8LinearPersistentMmaClocks each, two
@@ -503,10 +562,13 @@ inline constexpr uint64_t kFp8LinearPersistentStageClocks = 410;
 // kFp8LinearPersistentFloorRowClocks for each row's x box, fitted to round 3's first timed session (every
 // one-launch line of Qwen4-35B-A3B at 16 to 8,192 tokens, its shares equal in atoms, Flash-Next's, and the
 // single products at 2,048 to 8,192: rms 7.4%, within 2% on the one launches of a 2,048- to 8,192-token
-// chunk): 2,800 clocks a stage of 8 rows, which a whole stage's MMAs (4,096) hide, and which binds a piece
+// chunk): 2,800 clocks a stage of 8 rows there, which a whole stage's MMAs (4,096) hide, and which binds a piece
 // with few MMAs a stage (the GDN's a and b, 4 groups a column: 2,600 clocks a stage measured, 922 without
-// the floor).
-inline constexpr uint64_t kFp8LinearPersistentFloorClocks = 600;
+// the floor). Since the form leaves a copy CTA's registers (kPersistentLaunchRegisters) its loader's stages
+// take longer: 1,000 and not 600 of them, the timed sweep of 600 to 1,200 on Qwen4-35B-A3B's products at
+// 2,048 to 16,384 tokens (a chunk's at 1,000 took 0.95-0.97 of their time at the whole file's registers and
+// 600; at 600, 1.00-1.02).
+inline constexpr uint64_t kFp8LinearPersistentFloorClocks = 1000;
 inline constexpr uint64_t kFp8LinearPersistentFloorRowClocks = 275;
 // Round 2's take rule counts in a pass's stage (P a stage, a 128 x 128 pass with a second CTA beside it):
 // one SM's 128 x 256 of a stage, a whole stage of this form, 4,096 + 410 clocks (round 2's tiles at 2,048
@@ -637,7 +699,7 @@ inline Fp8LinearPersistentPlan fp8_linear_persistent_plan(const DeviceRecord &d,
   if (count == 0 || count > kFp8LinearPersistentSegments || tokens == 0 || d.sms <= 0) return p;
   int32_t stages = 0;
   while (stages < kFp8LinearPersistentMaxStages &&
-         fp8_linear_persistent_smem(stages + 1) + kFp8LinearPersistentReservedSmem <= d.smem_per_sm) {
+         persistent_beside_copy(d, fp8_linear_persistent_smem(stages + 1))) {
     ++stages;
   }
   if (stages < 2) return p;
@@ -733,11 +795,15 @@ inline Fp8LinearPersistentPlan fp8_linear_persistent_plan(const DeviceRecord &d,
 }
 
 // Whether a call over `cols` inputs takes the form: where its modelled time, its slowest CTA's stages and
-// one whole stage more (the ring's first fill and the last piece's stores), is no more than round 2's for
-// it (`r2`, the
+// one whole stage more (the ring's first fill and the last piece's stores), is no more than
+// kFp8LinearPersistentTakeSixteenths sixteenths of round 2's for it (`r2`, the
 // equal-share form's plan for the same call: its form's time where it takes the call or the call is the
 // products of one x in one launch (`one_launch`), which take it at every width, else the tiles'; a call
 // with neither, a narrow call on a smaller tile, keeps its route). Both in clocks of one SM.
+// (Seventeen sixteenths: the two models' ties are not the card's. The GDN's one launch, whose modelled times
+// are within 6% of each other from 768 to 16,384 tokens on the RTX 5090, ran 0.90-0.94 of round 2's time on
+// this form at every one of those widths.)
+inline constexpr uint64_t kFp8LinearPersistentTakeSixteenths = 17;
 // Round 2's time for the call, 0 where its model has none (no form, or a narrow call's smaller tile): the
 // form is then not weighed, so a caller may skip its plan.
 inline uint64_t fp8_linear_persistent_r2_time(const Fp8SharesPlan &r2, bool one_launch) {
@@ -751,7 +817,8 @@ inline bool fp8_linear_persistent_takes(const Fp8LinearPersistentPlan &p, const 
   if (p.ctas == 0 || r2_time == 0) return false;
   // r2's time: 64ths of a pass's stage over the call's stages; the form's: clocks a stage, times its stages.
   const uint64_t stages = cols / kFp8LinearPersistentStageInputs > 0 ? cols / kFp8LinearPersistentStageInputs : 1;
-  return (p.time * stages + kFp8LinearPersistentPassStageClocks) * 64 <= r2_time * kFp8LinearPersistentPassStageClocks;
+  return (p.time * stages + kFp8LinearPersistentPassStageClocks) * 64 * 16 <=
+         r2_time * kFp8LinearPersistentPassStageClocks * kFp8LinearPersistentTakeSixteenths;
 }
 
 // ---- the dense products' FP8 route (image/fp8_gemm.cu) ---------------------------------------------
@@ -836,25 +903,22 @@ inline constexpr uint32_t kFp8PersistentTokens = 128;
 inline constexpr uint32_t kFp8PersistentOutputs = 256;
 inline constexpr uint32_t kFp8PersistentSlabOutputs = 32;
 inline constexpr int32_t kFp8PersistentStageBytes = (128 + 256) * 64;     // A's 128 and B's 256 rows of 64 bytes
-inline constexpr int32_t kFp8PersistentScaleBytes = 2 * (128 * 4 + 256 * 2);  // two tiles' fp32 and BF16 scales
+inline constexpr int32_t kFp8PersistentScaleBytes = 128 * 4 + 256 * 2;     // a tile's fp32 and BF16 scales
 inline constexpr int32_t kMbarrierBytes = 8;
 inline constexpr int32_t kFp8PersistentReleasedBytes = 32;  // a word each multiplying warp stores before its arrive
 inline constexpr int32_t kFp8PersistentMaxStages = 8;
-// The shared memory CUDA reserves for each CTA on an SM (compute capability 8.0 and up).
-inline constexpr int32_t kSmemReservedPerCta = 1024;
 
-// A ring of `stages` stages' shared memory: the stages, each with its full and empty barrier, two
-// tiles' scales with a barrier each, and the multiplying warps' release words.
+// A ring of `stages` stages' shared memory: the stages, each with its full and empty barrier, a tile's
+// scales, and the multiplying warps' release words.
 inline constexpr int32_t fp8_persistent_smem(int32_t stages) {
-  return stages * (kFp8PersistentStageBytes + 2 * kMbarrierBytes) + kFp8PersistentScaleBytes + 2 * kMbarrierBytes +
-         kFp8PersistentReleasedBytes;
+  return stages * (kFp8PersistentStageBytes + 2 * kMbarrierBytes) + kFp8PersistentScaleBytes + kFp8PersistentReleasedBytes;
 }
 
-// The ring's depth on the card: the most stages (at most kFp8PersistentMaxStages) whose shared memory
-// and the CTA's reserved share fit in an SM's; below 2, no persistent form.
+// The ring's depth on the card: the most stages (at most kFp8PersistentMaxStages) whose shared memory fits an
+// SM's beside a copy CTA (persistent_beside_copy); below 2, no persistent form.
 inline int32_t fp8_persistent_stages(const DeviceRecord &d) {
   int32_t stages = 0;
-  while (stages < kFp8PersistentMaxStages && fp8_persistent_smem(stages + 1) + kSmemReservedPerCta <= d.smem_per_sm) {
+  while (stages < kFp8PersistentMaxStages && persistent_beside_copy(d, fp8_persistent_smem(stages + 1))) {
     ++stages;
   }
   return stages >= 2 ? stages : 0;

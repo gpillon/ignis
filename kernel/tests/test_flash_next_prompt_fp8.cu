@@ -1608,12 +1608,13 @@ int main() {
   six_bit_once_case(scratch);
 
   // GitHub #957: the five dense products on the tile the device picks, and on every tile, at the
-  // widths a prompt's calls take (the chunks of 2,048 and 4,096, the solo 8,192, and cuts between).
+  // widths a prompt's calls take (the chunks of 2,048 and 4,096, the solo 8,192 to 16,384, and cuts
+  // between).
   std::printf("The dense products on every tile (GitHub #957)\n");
   {
-    ninfer::DeviceArena wide(fn::fp8_activation_bytes(8192, 4096) + 4096);
+    ninfer::DeviceArena wide(fn::fp8_activation_bytes(16384, 4096) + 4096);
     for (const DenseShape &shape : kDenseShapes) {
-      for (int32_t tokens : {9, 15, 16, 17, 100, 127, 128, 129, 255, 512, 700, 1272, 2047, 2048, 4096, 8192}) {
+      for (int32_t tokens : {9, 15, 16, 17, 100, 127, 128, 129, 255, 512, 700, 1272, 2047, 2048, 4096, 8192, 16384}) {
         dense_bits_case(shape, tokens, wide);
       }
     }
