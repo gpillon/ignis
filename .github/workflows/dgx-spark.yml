@@ -138,9 +138,10 @@ jobs:
           if-no-files-found: error
 
       # Last, so a red test does not cost the binaries: the artifact crate's
-      # CPU suite on arm64, the NVML fallback's /proc/meminfo reading in it.
-      - name: Test the artifact crate on arm64
+      # CPU suite on arm64, the NVML fallback's /proc/meminfo reading in it,
+      # and the speech crate's, whose NEON kernels no x86-64 runner executes.
+      - name: Test the artifact and speech crates on arm64
         run: |
           docker exec spark bash -euo pipefail -c '
             export PATH=/root/.cargo/bin:$PATH
-            cargo test --locked -p ignis-artifact'
+            cargo test --locked -p ignis-artifact -p ignis-speech'
