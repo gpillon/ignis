@@ -3,7 +3,8 @@
 //!
 //! Qwen3-ASR on the CPU: our GGUF reader, the activation quantizers and the
 //! Q4_K / Q6_K / Q8_0 / F16 / F32 matmul kernels (a scalar reference
-//! everywhere, AVX2 kernels picked at run time on x86-64), our interleaved
+//! everywhere, AVX2 kernels picked at run time on x86-64, NEON kernels on
+//! aarch64), our interleaved
 //! Q4_K layout and thread pool, the AuT encoder and Qwen3 decoder graphs, the
 //! log-mel front end, and the incremental API the server drives:
 //!
@@ -34,6 +35,8 @@
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
+#[cfg(target_arch = "aarch64")]
+pub mod neon;
 pub mod cpu;
 pub mod decoder;
 pub mod diarizer;
@@ -56,6 +59,8 @@ pub mod vad;
 pub(crate) mod testutil;
 
 pub use cpu::{avx2_dispatches, Features, Isa, NO_AVX2};
+#[cfg(target_arch = "aarch64")]
+pub use cpu::neon_dispatches;
 pub use executor::{Availability, ExecError, Executor, Loaded, ModelFiles, SessionTuning, Settings, Threads};
 pub use model::{LoadError, LoadReport, Model};
 pub use session::{Commit, Partial, Session, SessionError, Stats, Transcript};

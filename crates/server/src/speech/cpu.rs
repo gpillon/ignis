@@ -380,11 +380,25 @@ mod tests {
     fn a_cpu_without_avx2_is_unavailable_with_the_reason_the_guide_shows() {
         let e = CpuExecutor::with_features(Features::none());
         assert_eq!(e.name(), "cpu");
-        assert_eq!(e.availability(), Err(NO_AVX2_REASON.to_owned()));
-        let r = e.load(&files(&std::env::temp_dir(), true), LoadSettings::default());
-        assert_eq!(r, Err(SpeechError(NO_AVX2_REASON.to_owned())));
-        assert!(!e.is_loaded());
-        assert!(e.open(SessionOpen::default()).is_err());
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(e.availability(), Err(NO_AVX2_REASON.to_owned()));
+            let r = e.load(&files(&std::env::temp_dir(), true), LoadSettings::default());
+            assert_eq!(r, Err(SpeechError(NO_AVX2_REASON.to_owned())));
+            assert!(!e.is_loaded());
+            assert!(e.open(SessionOpen::default()).is_err());
+        }
+        // On aarch64 there is no unavailable state: NEON is the baseline, so every
+        // features is available. The load is reached and fails on the missing files
+        // under the temp dir — on the files, never on an instruction set.
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(e.availability(), Ok(()));
+            let r = e.load(&files(&std::env::temp_dir(), true), LoadSettings::default());
+            assert!(matches!(&r, Err(SpeechError(m)) if m.contains("Qwen3-ASR-1.7B-Q4_K_M.gguf") && !m.contains("AVX2")), "{r:?}");
+            assert!(!e.is_loaded());
+            assert!(e.open(SessionOpen::default()).is_err());
+        }
     }
 
     #[test]
@@ -427,7 +441,12 @@ mod tests {
     fn the_diarizer_is_unavailable_without_avx2_or_its_weights() {
         let weights = std::env::temp_dir().join(format!("ignis-no-diarizer-{}.gguf", std::process::id()));
         let none = CpuDiarizer::new(weights.clone(), false, Arc::new(CpuExecutor::with_features(Features::none())));
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(none.availability(), Err(NO_AVX2_REASON.to_owned()));
+        // On aarch64 the speech executor is never unavailable, so the diarizer's own
+        // missing-weights reason is what a person reads.
+        #[cfg(target_arch = "aarch64")]
+        assert!(none.availability().unwrap_err().contains("no diarizer weights"));
         let speech = CpuExecutor::new();
         if speech.availability().is_err() {
             eprintln!("SKIP: this CPU lacks AVX2; the weights are not looked for");

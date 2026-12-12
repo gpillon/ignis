@@ -16,10 +16,14 @@ every one with no C ([finding](../findings/2026-10-24-rust-quantized-matmul-matc
   cargo feature, and it adds no `cc` or `cmake` build dependency the workspace does not already have. A bare
   `cargo build` carries the speech model on every target ignis builds, and ADR 0032's default build, pure Rust,
   needs no new toolchain.
-- **Kernels are picked at run time**, a scalar reference everywhere and AVX2/FMA/F16C kernels on x86-64, with no
-  global `target-cpu`: one binary serves every x86-64 CPU, and no AVX2 instruction runs outside a function selected
-  after detection, so no CPUID check has to guard against an illegal instruction. AVX2 stays the minimum, with FMA
-  and F16C beside it: on a CPU without the three the CPU executor is unavailable, with ADR 0067's reason.
+- **Kernels are picked at run time**, a scalar reference everywhere, AVX2/FMA/F16C kernels on x86-64 and NEON
+  kernels on aarch64, with no global `target-cpu`: one binary serves every x86-64 CPU, and no AVX2 instruction runs
+  outside a function selected after detection, so no CPUID check has to guard against an illegal instruction. AVX2
+  stays the minimum on x86-64, with FMA and F16C beside it: on a CPU without the three the CPU executor is
+  unavailable, with ADR 0067's reason. On aarch64 NEON is the architecture's baseline: there is nothing to detect
+  and nothing to refuse, every CPU serves the NEON kernels, and the executor is never unavailable on account of the
+  instruction set. The NEON kernels are bit-identical to the scalar reference: exact i32 integer dots, and each f32
+  epilogue in the reference's own order.
 - **Q4_K is repacked at load into our interleaved layout**, the only copy of those tensors kept. ADR 0067's load at
   first use is this repack.
 - **Our own thread pool**, spin then park, at `speech.threads`: rayon failed the spike's decode criterion on 4
