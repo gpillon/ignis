@@ -25,24 +25,17 @@ uint64_t nanos_since(std::chrono::steady_clock::time_point began) {
 
 }  // namespace
 
-uint64_t LateRowsGate::arm() {
+void LateRowsGate::arm(std::function<void()> fill) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return ++armed_;
+  fill_ = std::move(fill);
 }
 
-void LateRowsGate::deliver(uint64_t ticket) {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    delivered_ = std::max(delivered_, ticket);
-  }
-  delivered_cv_.notify_all();
+void LateRowsGate::settle() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (const std::function<void()> fill = std::exchange(fill_, nullptr)) fill();
 }
 
-void CUDART_CB LateRowsGate::wait(void *gate) {
-  auto &self = *static_cast<LateRowsGate *>(gate);
-  std::unique_lock<std::mutex> lock(self.mutex_);
-  self.delivered_cv_.wait(lock, [&] { return self.delivered_ >= self.armed_; });
-}
+void CUDART_CB LateRowsGate::node(void *gate) { static_cast<LateRowsGate *>(gate)->settle(); }
 
 PrefillGraphs::~PrefillGraphs() {
   if (ahead_.graph != nullptr) cudaGraphDestroy(ahead_.graph);
@@ -249,6 +242,8 @@ cudaError_t PrefillGraphs::launch(Slot &slot, cudaStream_t stream, const std::fu
   if (slot.launches == 0 && !slot.uploaded && before_fresh_launch) before_fresh_launch();
   const cudaError_t launched = cudaGraphLaunch(slot.exec, stream);
   if (launched == cudaSuccess) {
+    // A test's: the launch returns once the card has run the graph, as one may (LateRowsGate).
+    if (launch_waits_) (void)cudaStreamSynchronize(stream);
     slot.launches += 1;
     running_ = static_cast<int32_t>(&slot - slots_);
   }

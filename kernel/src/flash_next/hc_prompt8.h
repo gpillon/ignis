@@ -51,6 +51,12 @@ inline constexpr int32_t kSegments = 8;
 // (the route is not taken). Thread-safe; later calls return the first answer.
 bool prepare(PromptEightBit format);
 
+// GitHub #958: whether the load's prompts run beside the expert residency's copies, on the current device
+// (fn_hc_prepare's argument, the last load's): the mixes' up product and norm loop then leave the copies their
+// SMs where that lengthens no CTA (launch_plan.h's hc8_up_groups, hc_row_loop_plan). False until set; the same bits either way.
+void set_beside_copies(bool on);
+bool beside_copies();
+
 // Whether prepare() found the format's image on the current device (false before it ran).
 bool here(PromptEightBit format);
 
@@ -202,7 +208,7 @@ bool codes_fit(int32_t rows, int32_t hidden, int32_t groups = 0);
 std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups = 0);
 
 // The CTAs an up call of `rows` rows splits each 64-row tile's weight tiles over on a device of `sms`
-// SMs: as many as fill the device's resident slots (two CTAs an SM), at most hidden / 32.
+// SMs, the load's prompts beside_copies() or not (launch_plan.h's hc8_up_groups).
 int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms);
 
 // GitHub #958, round 4: the rows of the tile an up call of `rows` rows on the down's codes takes on the

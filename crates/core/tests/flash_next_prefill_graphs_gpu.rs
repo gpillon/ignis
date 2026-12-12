@@ -24,7 +24,8 @@
 //! - **A graphed chunk's n-gram rows come after its launch** (GitHub #951):
 //!   the graph waits for them at its n-gram layer, so a fill slower than the
 //!   launches before that layer (the fill sleeping first) still gives the
-//!   eager chunk's bits.
+//!   eager chunk's bits; and a launch that returns only once the card has run
+//!   its graph (GitHub #961) ends, the graph's node running the fill itself.
 //! - **The execs' memory is within the plan's line**
 //!   (`ignis_core::vram::prefill_graph_bytes`); a load with a DFlash2 drafter,
 //!   whose plan has none, graphs no chunk.
@@ -342,6 +343,17 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     let late = served(&engine, &a, slow, |_| {}, &format!("{what}: a, its rows late"));
     same_spans(&late, &eager_a, &format!("{what}: a, its rows late, against eager"), &engine);
     assert_eq!(graphs(&engine).ahead - before.ahead, full(&a) - 1, "{what}: its later full spans on the execs readied ahead");
+
+    // GitHub #961: a launch may wait for the card, as one whose graph's nodes a profiler traces does.
+    // The graph's node at the n-gram layer then runs the fill itself, the launch still out: the spans
+    // end (before, the node waited for rows the host would fill after the launch, for good), with the
+    // eager chunk's bits.
+    engine.prefill_graphs(PrefillGraphsSwitch::LaunchWaits).expect("the switch");
+    let before = graphs(&engine);
+    let waited = served(&engine, &a, quiet, |_| {}, &format!("{what}: a, its launches waiting"));
+    same_spans(&waited, &eager_a, &format!("{what}: a, its launches waiting, against eager"), &engine);
+    assert_eq!(graphs(&engine).ahead - before.ahead, full(&a) - 1, "{what}: its later full spans on the execs readied ahead");
+    engine.prefill_graphs(PrefillGraphsSwitch::Checking).expect("the switch");
 
     // A fill that fails, on the span the exec readied ahead runs: the span fails with its error, after
     // the launch its gate lets run on; the graphs serve on.

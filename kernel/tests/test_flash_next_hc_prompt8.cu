@@ -48,7 +48,8 @@
 //               them (fn_hc_set_row_norm_rebuild on), against the route before it (fn_hc_set_row_norm
 //               off) and against fn_hc_flush then fn_hc_mix, byte for byte: x, the
 //               injection weights, the residual, the accumulator, at 16, 1,029 and 2,048 rows with
-//               nothing, an inject or a combine pending; a folded combine leaves y unwritten.
+//               nothing, an inject or a combine pending, on the CTAs the waves take alone and on those they
+//               take beside the expert residency's copies; a folded combine leaves y unwritten.
 //   tiles       GitHub #958, round 3: the down product's wide tiles (128 and 64 rows x 128 outputs, a
 //               cluster a tile) and the square one by name against the frozen kernels, byte for byte, raw
 //               and fused, at every width a wave takes; a prompt call in waves of 1,024, 512 and 256 rows,
@@ -1480,12 +1481,14 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
       // and read, the default: since round 2 the norm's loop over rows, its plan for this card); 4: round
       // 1's norm, a CTA a row (fn_hc_set_row_norm_loop off); 5, 6, 7: the loop on a 36-SM card's CTAs with
       // its next row loaded into registers ahead, at the row's top, and copied into the row copy ahead; 8:
-      // the loop on this card's CTAs, its rows loaded at their tops.
-      constexpr int kArms = 9;
+      // the loop on this card's CTAs, its rows loaded at their tops; 9: the norm's loop and the up product on
+      // the CTAs they take beside the expert residency's copies.
+      constexpr int kArms = 10;
       Out out[kArms];
       for (int arm = 0; arm < kArms; ++arm) {
         fn::fn_hc_set_row_norm(arm != 1);
         fn::fn_hc_set_row_norm_rebuild(arm < 3);
+        h8::set_beside_copies(arm == 9);
         fn::fn_hc_set_row_norm_loop(arm != 4, arm >= 5 && arm <= 7 ? 36 : 0,
                                     arm == 5 ? 1 : arm == 6 ? 0 : arm == 7 ? 2 : arm == 8 ? 0 : -1);
         cuda_ok(cudaMemcpy(d_h, hidden.data(), hidden.size() * 2, cudaMemcpyHostToDevice), "reset hidden");
@@ -1515,6 +1518,7 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
       fn::fn_hc_set_row_norm(true);
       fn::fn_hc_set_row_norm_rebuild(false);
       fn::fn_hc_set_row_norm_loop(true);
+      h8::set_beside_copies(false);
       const bool moved = out[1].x != std::vector<uint16_t>(out[1].x.size(), 0xFFFF);
       check(moved, label + "the route before it wrote x (the comparison has power)");
       for (int arm = 1; arm < kArms; ++arm) {
@@ -1526,7 +1530,8 @@ void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scra
                                   : arm == 5 ? "the loop's on 36 CTAs, a row ahead in registers,"
                                   : arm == 6 ? "the loop's on 36 CTAs, its rows loaded at their tops,"
                                   : arm == 7 ? "the loop's on 36 CTAs, a row ahead in its copy,"
-                                             : "the loop's on this card's CTAs, its rows loaded at their tops,";
+                                  : arm == 8 ? "the loop's on this card's CTAs, its rows loaded at their tops,"
+                                             : "the CTAs' beside the expert residency's copies";
         check(out[0].x == out[arm].x, label + "x is " + other + ", bit for bit");
         check(std::memcmp(out[0].inj.data(), out[arm].inj.data(), out[0].inj.size() * 4) == 0,
               label + "the injection weights are " + other + ", bit for bit");

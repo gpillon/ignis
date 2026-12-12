@@ -879,7 +879,7 @@ void hc8_case() {
   };
   for (const auto &c : cases) {
     const int32_t split = lp::hc8_down_split(c.card.record, c.rows, 256);
-    const int32_t groups = lp::hc8_up_groups(c.card.record, c.rows, 2048);
+    const int32_t groups = lp::hc8_up_groups(c.card.record, c.rows, 2048, false);
     expect(split == c.split && groups == c.groups,
            at(c.card, std::string("HC 8-bit products, ") + c.what + ": got split " + std::to_string(split) + ", " +
                           std::to_string(groups) + " up CTAs a row tile"));
@@ -908,7 +908,7 @@ void hc8_case() {
       {big, 1024, 64, 2, true, "1,024 rows, 64 x 16 = 1,024, the kernel's most"},
   };
   for (const auto &c : codes) {
-    expect(lp::hc8_up_codes_fit(c.card.record, c.rows, 2048, c.groups, c.ctas_per_sm) == c.fits,
+    expect(lp::hc8_up_codes_fit(c.card.record, c.rows, 2048, c.groups, c.ctas_per_sm, false) == c.fits,
            at(c.card, std::string("HC up product's x codes, ") + c.what + (c.fits ? ": fit" : ": do not fit")));
   }
   // GitHub #958, round 4: the up tile on the down's codes, hidden 2,048. A half tile is 64 rows x 16 columns
@@ -930,7 +930,7 @@ void hc8_case() {
       {kCards[1], 150, 36, 64, "150 rows: 72 / 2 = 36, ceil(256 / 36) = 8 against ceil(128 / 24) = 6"},
   };
   for (const auto &c : tiles) {
-    const int32_t groups = lp::hc8_up_groups(c.card.record, c.rows, 2048, lp::kHc8UpWideRows);
+    const int32_t groups = lp::hc8_up_groups(c.card.record, c.rows, 2048, false, lp::kHc8UpWideRows);
     const int32_t rows = lp::hc8_up_rows(c.card.record, c.rows, 2048);
     expect(groups == c.groups128 && rows == c.tile_rows,
            at(c.card, std::string("HC up tile, ") + c.what + ": got " + std::to_string(groups) +
@@ -1003,37 +1003,109 @@ void hc_mix_wave_case() {
 }
 
 // The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the
-// kernel's CTAs an SM, ceil(rows / 2)), its two groups a CTA walking the rest of the wave's rows; a row's
-// residual copied ahead (2) with nothing pending, its loads at its top (0) with an inject or a combine
-// pending, whatever the card. Its 98,304 bytes of shared memory hold one CTA an SM on both cards (the
-// occupancy the runtime reports, an input); 0 where they do not fit: no loop.
+// kernel's CTAs an SM, ceil(rows / 2)), its two groups a CTA walking the rest of the wave's rows; on a load whose
+// prompts run beside the expert copies (`copies`), the fewest CTAs whose busiest group walks no more rows than so,
+// where all the SMs but the copy's 8 hold them, else as many as alone; a row's residual copied ahead (2) with nothing pending, its loads at its top (0)
+// with an inject or a combine pending, whatever the card. Its 98,304 bytes of shared memory hold one CTA an SM on
+// both cards (the occupancy the runtime reports, an input); 0 where they do not fit: no loop.
 void hc_row_loop_case() {
   const struct {
     const Card &card;
     int32_t ctas_per_sm, rows;
-    bool pending;
+    bool pending, copies;
     uint32_t ctas;
     int32_t ahead;
     const char *what;
   } cases[] = {
-      {kCards[0], 1, 1024, true, 170, 0, "a 1,024-row wave after an inject: 512 groups' worth > 170 CTAs, 3 or 4 rows a group"},
-      {kCards[0], 1, 1024, false, 170, 2, "a 1,024-row wave, nothing pending: its residual copied ahead"},
-      {kCards[0], 1, 340, true, 170, 0, "340 rows: 170 CTAs, a row a group"},
-      {kCards[0], 1, 341, false, 170, 2, "341 rows: 171 > 170, one group walks two"},
-      {kCards[0], 1, 16, true, 8, 0, "16 rows: 8 CTAs"},
-      {kCards[0], 1, 5, false, 3, 2, "5 rows: 3 CTAs, a group idle"},
-      {kCards[0], 0, 1024, true, 0, 0, "the kernel does not fit: no loop"},
-      {kCards[1], 1, 1024, true, 36, 0, "a 1,024-row wave after an inject: 36 CTAs, 14 or 15 rows a group"},
-      {kCards[1], 1, 1024, false, 36, 2, "a 1,024-row wave, nothing pending"},
-      {kCards[1], 1, 72, true, 36, 0, "72 rows: 36 CTAs, a row a group"},
-      {kCards[1], 1, 73, false, 36, 2, "73 rows: 37 > 36"},
-      {kCards[1], 1, 16, true, 8, 0, "16 rows: 8 CTAs"},
+      {kCards[0], 1, 1024, true, false, 170, 0, "a 1,024-row wave after an inject: 512 groups' worth > 170 CTAs, 3 or 4 rows a group"},
+      {kCards[0], 1, 1024, false, false, 170, 2, "a 1,024-row wave, nothing pending: its residual copied ahead"},
+      {kCards[0], 1, 340, true, false, 170, 0, "340 rows: 170 CTAs, a row a group"},
+      {kCards[0], 1, 341, false, false, 170, 2, "341 rows: 171 > 170, one group walks two"},
+      {kCards[0], 1, 16, true, false, 8, 0, "16 rows: 8 CTAs"},
+      {kCards[0], 1, 5, false, false, 3, 2, "5 rows: 3 CTAs, a group idle"},
+      {kCards[0], 0, 1024, true, false, 0, 0, "the kernel does not fit: no loop"},
+      {kCards[1], 1, 1024, true, false, 36, 0, "a 1,024-row wave after an inject: 36 CTAs, 14 or 15 rows a group"},
+      {kCards[1], 1, 1024, false, false, 36, 2, "a 1,024-row wave, nothing pending"},
+      {kCards[1], 1, 72, true, false, 36, 0, "72 rows: 36 CTAs, a row a group"},
+      {kCards[1], 1, 73, false, false, 36, 2, "73 rows: 37 > 36"},
+      {kCards[1], 1, 16, true, false, 8, 0, "16 rows: 8 CTAs"},
+      {kCards[0], 1, 1024, true, true, 128, 0, "beside copies, 1,024 rows: 4 rows the busiest of 340 groups: 256 groups of 4, 128 of 162 SMs"},
+      {kCards[0], 1, 1024, false, true, 128, 2, "beside copies, 1,024 rows, nothing pending"},
+      {kCards[0], 1, 324, true, true, 162, 0, "beside copies, 324 rows: a row a group"},
+      {kCards[0], 1, 325, false, true, 163, 2, "beside copies, 325 rows: a row a group takes 163 > 162 SMs: as alone"},
+      {kCards[0], 1, 341, false, true, 86, 2, "beside copies, 341 rows: two rows the busiest: 171 groups"},
+      {kCards[0], 1, 5, false, true, 3, 2, "beside copies, 5 rows: 3 CTAs"},
+      {kCards[0], 0, 1024, true, true, 0, 0, "beside copies, the kernel does not fit: no loop"},
+      {kCards[1], 1, 1024, true, true, 36, 0, "beside copies, 1,024 rows: 15 the busiest takes 69 groups, 35 > 28 SMs: as alone"},
+      {kCards[1], 1, 512, true, true, 36, 0, "beside copies, 512 rows, the card's wave: 8 the busiest takes 64, 32 > 28: as alone"},
+      {kCards[1], 1, 100, false, true, 25, 2, "beside copies, 100 rows: two rows the busiest: 50 groups, 25 of 28 SMs"},
   };
   for (const auto &c : cases) {
-    const lp::HcRowLoopPlan p = lp::hc_row_loop_plan(c.card.record, c.ctas_per_sm, c.rows, c.pending);
+    const lp::HcRowLoopPlan p = lp::hc_row_loop_plan(c.card.record, c.ctas_per_sm, c.rows, c.pending, c.copies);
     expect(p.ctas == c.ctas && p.ahead == c.ahead,
            at(c.card, std::string("HC norm loop, ") + c.what + ": got " + std::to_string(p.ctas) + " CTAs, ahead " +
                           std::to_string(p.ahead)));
+  }
+}
+
+// GitHub #958: the mixes' kernels of equal shares beside the expert residency's copies: at every wave of either
+// card no busiest share grows, and each norm CTA (the whole register file) and each up CTA (half of it) has a
+// place of its own while the copy's 8 CTAs hold 8 SMs, or the launch is the one it makes alone. On the RTX 5090
+// the waves of 1,024 and of 512 rows have that place.
+void hc_beside_copy_case() {
+  expect(lp::sms_beside_copy(kRtx5090) == 162 && lp::sms_beside_copy(kCard36) == 28, "the copy's 8 SMs out of 170 and of 36");
+  expect(lp::sms_beside_copy(lp::DeviceRecord{16, 8ll << 20, 100 * 1024, 12, 0}) == 16, "a card of 16 SMs keeps them all");
+  // The up product: the fewest CTAs a row tile whose busiest runs no more half tiles (128 a 64-row tile, 256 a
+  // 128-row one) than alone, where two CTAs an SM less one on each of the copy's 8 (340 - 8 = 332, 72 - 8 = 64)
+  // hold them over the row tiles, else as many as alone.
+  const struct {
+    const Card &card;
+    int32_t rows, groups64, groups128, tile_rows;
+    const char *what;
+  } ups[] = {
+      {kCards[0], 1024, 19, 37, 128, "1,024 rows: 21 alone, 7 the busiest, as 19's, 304 <= 332; 42, 7, as 37's, 296"},
+      {kCards[0], 512, 32, 64, 128, "512 rows: 42 alone, 4 the busiest, as 32's, 256; 85, 4, as 64's, 256"},
+      {kCards[0], 300, 64, 86, 64, "300 rows: 64 alone, the most, 320; 113, 3 the busiest, as 86's, 258"},
+      {kCards[0], 16, 64, 128, 64, "16 rows: every column its CTA"},
+      {kCards[1], 1024, 4, 9, 128, "1,024 rows: 4 alone, 64 <= 64; 9, 29 the busiest, as no fewer: 72 > 64, as alone"},
+      {kCards[1], 512, 9, 18, 128, "512 rows, the card's wave: 9, 15 the busiest, 72 > 64; 18, 15, 72: as alone"},
+      {kCards[1], 150, 24, 32, 64, "150 rows: 24, 6 the busiest, as 22's, 66 > 64: as alone; 36, 8, as 32's, 64"},
+  };
+  for (const auto &c : ups) {
+    const int32_t groups64 = lp::hc8_up_groups(c.card.record, c.rows, 2048, true);
+    const int32_t groups128 = lp::hc8_up_groups(c.card.record, c.rows, 2048, true, lp::kHc8UpWideRows);
+    const int32_t tile_rows = lp::hc8_up_rows(c.card.record, c.rows, 2048);
+    expect(groups64 == c.groups64 && groups128 == c.groups128 && tile_rows == c.tile_rows &&
+               lp::hc8_up_codes_fit(c.card.record, c.rows, 2048, 0, 2, true),
+           at(c.card, std::string("HC up product beside copies, ") + c.what + ": got " + std::to_string(groups64) + " and " +
+                          std::to_string(groups128) + " CTAs a row tile, a tile of " + std::to_string(tile_rows) + " rows"));
+  }
+  const auto ceil_of = [](int32_t a, int32_t b) { return (a + b - 1) / b; };
+  const int32_t copies = static_cast<int32_t>(lp::kCopyClusterCtas);
+  for (const Card &card : kCards) {
+    const int32_t sms = card.record.sms;
+    for (int32_t rows = 1; rows <= 1024; ++rows) {
+      const int32_t alone = static_cast<int32_t>(lp::hc_row_loop_plan(card.record, 1, rows, true, false).ctas);
+      const int32_t ctas = static_cast<int32_t>(lp::hc_row_loop_plan(card.record, 1, rows, true, true).ctas);
+      const int32_t row_tiles = ceil_of(rows, lp::kHc8UpRows);
+      const int32_t up_alone = lp::hc8_up_groups(card.record, rows, 2048, false);
+      const int32_t up = lp::hc8_up_groups(card.record, rows, 2048, true);
+      const bool norm_ok = ctas >= 1 && ceil_of(rows, 2 * ctas) == ceil_of(rows, 2 * alone) &&
+                           (ctas == alone || ctas <= sms - copies);
+      const bool up_ok = up >= 1 && ceil_of(128, up) == ceil_of(128, up_alone) &&
+                         (up == up_alone || up * row_tiles <= 2 * sms - copies);
+      if (!norm_ok || !up_ok) {
+        expect(false, at(card, "the mixes' CTAs beside a copy at " + std::to_string(rows) + " rows: " + std::to_string(ctas) +
+                                   " norm, " + std::to_string(up) + " up a row tile, alone " + std::to_string(alone) +
+                                   " and " + std::to_string(up_alone)));
+        break;
+      }
+    }
+  }
+  for (const int32_t rows : {512, 1024}) {
+    expect(static_cast<int32_t>(lp::hc_row_loop_plan(kRtx5090, 1, rows, true, true).ctas) <= 170 - copies &&
+               lp::hc8_up_groups(kRtx5090, rows, 2048, true) * ceil_of(rows, lp::kHc8UpRows) <= 2 * 170 - copies,
+           "RTX 5090, " + std::to_string(rows) + " rows: the norm and the up product leave the copies their SMs");
   }
 }
 
@@ -1233,6 +1305,7 @@ int main() {
   hc8_down_plan_case();
   hc_mix_wave_case();
   hc_row_loop_case();
+  hc_beside_copy_case();
   if (failures != 0) {
     std::fprintf(stderr, "ignis_kernel_launch_plan_test: %d failure(s)\n", failures);
     return 1;

@@ -865,6 +865,9 @@ pub enum PrefillGraphsSwitch {
     /// GitHub #951, a test's: on, each exec readied ahead held to the
     /// chunk's own capture, node for node.
     Checking,
+    /// GitHub #961, a test's: on, each graph's launch returning only once
+    /// the card has run it, as a launch under a profiler may wait.
+    LaunchWaits,
 }
 
 impl From<Option<bool>> for PrefillGraphsSwitch {
@@ -883,6 +886,7 @@ pub fn flash_next_prefill_graphs(model: &Model, on: impl Into<PrefillGraphsSwitc
         PrefillGraphsSwitch::Leave => -1,
         PrefillGraphsSwitch::On(on) => i32::from(on),
         PrefillGraphsSwitch::Checking => 2,
+        PrefillGraphsSwitch::LaunchWaits => 3,
     };
     let rc = unsafe { ffi::ignis_flash_next_prefill_graphs(model.handle(), switch, &mut out) };
     if rc != 0 {
@@ -1519,7 +1523,8 @@ pub fn prefill_flash_next(
 /// the card runs the embedding and the layers before that layer. A fill that
 /// fails fails the span, its error first; the layers before the n-gram layer
 /// have run, so the sequence is not usable past it, as after any failed
-/// chunk.
+/// chunk. `fill` is `Send`: a chunk that runs as a graph may have it run on
+/// the driver's thread, while this one launches the graph (GitHub #961).
 ///
 /// `next_span` (GitHub #951) is the tokens of the sequence's next span if
 /// the caller sends it next, or 0 (`ignis_prefill_options::next_span_tokens`):
@@ -1537,7 +1542,7 @@ pub fn prefill_flash_next_deferred(
     sampling: SamplingParams,
     permitted: &[i32],
     redirect: Redirect<'_>,
-    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    fill: &mut (dyn FnMut(&mut [u8]) -> Result<(), String> + Send),
     span: Option<MultimodalPrefill<'_>>,
     out_span_logits: Option<&mut [u16]>,
     out_logits: Option<&mut [f32]>,
