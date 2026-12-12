@@ -94,13 +94,40 @@ the 16 GB plan, where the expert copies from host RAM bound the read.
 Writing runs the same kernels either way: its spread is that of other texts,
 the prompt's bits having moved.
 
+From 0.12.0, after the prompt path's remaining kernels (the hyper-connection
+mixes, the dense products, the trellis experts, the attention in pairs, the
+indexer and the prompt graphs), measured the same way on the RTX 5090 with the
+MTP head, each file on its default set, a cold prompt, against the build
+before them ([the finding](../../findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md)):
+
+| File, plan | First token, 8,192 tokens | 65,536 tokens | Agent requests | Writing, one request, temperature 0 |
+|---|--:|--:|--:|--:|
+| Trellis, whole card | 0.44 s to 0.36 s, 17.5% sooner | 3.35 s to 2.74 s, 18% sooner | 1.42 s to 1.16 s, 18% sooner | -0.1% to +0.6% |
+| Trellis, 16 GB plan | 0.65 s to 0.64 s, 1.6% sooner | 3.57 s to 3.22 s, 10% sooner | 1.77 s to 1.64 s, 7% sooner | -0.7% to +0.1% |
+| NVFP4, whole card | 0.35 s to 0.29 s, 17.6% sooner | 2.58 s to 2.13 s, 17% sooner | 1.10 s to 0.91 s, 18% sooner | -0.8% to 0% |
+| NVFP4 by its path, 16 GB plan | 1.17 s, the same | 4.92 s to 4.86 s, 1% sooner | 2.78 s to 2.83 s, 1.6% later | -1.0% to -1.7% |
+
+A prompt of about 254,000 tokens, timed under the profiler: 14.5 s to 11.4 s
+on the trellis file on the whole card, 14.4 s to 12.0 s at the 16 GB plan,
+11.7 s to 9.2 s on the NVFP4 file on the whole card and 19.8 s to 18.8 s at
+the 16 GB plan. The 16 GB plan on the NVFP4 file reads its experts from host
+RAM, and the copies over the bus bind the read, so the kernels gain little
+there. On that file at that plan a load's first long reads climb to the wide
+span before they settle: the first 8,192-token read after a load took 1.22 s
+before and 2.24 s now, the 65,536-token read after it 4.94 s before and 6.89 s
+now (both timed under the profiler), reading 76 GB of experts for 52; later reads match the build before
+(4.92 s to 4.86 s). The trellis file does not pay this. At the 16 GB plan the
+NVFP4 file's agent requests write 2% faster and its single requests 1.0% to
+1.7% slower than the build before, within the 2-3% by which that build's own
+runs differ.
+
 ## The options
 
 | Option | Models | What it changes | Gain | Quality price | Owner's decision | Release |
 |---|---|---|---|---|---|---|
 | `--model-prefill-dense-activations fp8` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | A prompt chunk's dense FP8 matrices take FP8 activations instead of BF16, on any chunk of more than 8 tokens: the gated delta net's qkv, z and output projections and the attention's query and output projections, and the shared expert's gate, up and down. From 0.12.0 the hyper-connection mixes take their own field, [in the default set](#the-default-set). Writing is unchanged. The format of the 8-bit products is its own field, [`--model-prefill-dense-format`](context-and-speculation.md) (`auto`: FP8 on compute capability 12.0, INT8 below it). | Kernels: 20.8 ms less on a 2,048-token chunk on the RTX 5090; from 0.12.0, with the shared expert, a 65,536-token prompt's dense products about 423 ms instead of 1,100 ms, and a 2,048-token chunk's 40 shared experts 1.4 ms instead of 4.0 ms. Served on the RTX 5090, against the same build with it off and no drafting: the first token of an 8,192-token prompt 11.3% sooner (12.7% with four requests at once), of a 65,536-token prompt 12.3% sooner (4.60 s to 4.04 s), of the agent requests 12.2% sooner; writing unchanged. | At 0.11.3, without the shared expert: the prompt's KLD against the original model 1.047x on `hq-e8-2b` KV (top-1 -0.22 points), within the 1.05x limit; 1.053x on `bf16` KV, past it. From 0.12.0, with the shared expert, on `hq-e8-2b` KV: 1.050x alone (-0.23 points; 8,192-token prompts 1.063x), and beside the trellis file's default W8A8 experts 1.052x (-0.22), past the limit; after the prompt 1.003x. [The default set](#the-default-set) has the rest. | From 0.12.0 `auto` by default: on for the NVFP4 file, where with the shared expert and the mixes it costs 1.041x, within the rule, and off for the trellis file; 0.11.3's default is off. On through the switch or its own field. The switch turns it on only on a card of compute capability 12.0 (RTX 50, RTX PRO), where it runs FP8. Named with its own field, it runs on an RTX 30 or RTX 40 card too, INT8 by INT8 under `--model-prefill-dense-format` `auto` or `int8`, whose copies of the matrices take 1.39 GB of VRAM; its quality there is not measured yet. | 0.11.3 |
 | `--model-dense-six-bit true` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | The dense FP8 matrices are held in six bits: the load rewrites the gated delta net's, the attention's and the indexer's projections, the shared expert's, the n-gram embedding's and the output head from 8 bits to 6 in place, each 16 values sharing one shift, the small values of a group rounded to its step. Decode and verify rounds and the drafters' head scoring read a quarter fewer bytes of them; a prompt chunk reads the same rounded values. The VRAM the load holds is unchanged. | Kernels: the dense matrices' decode chains take 7.2-13.5% less at 1 to 7 rows on the RTX 5090, about the same at 8; the output head 10-21% less. Served: with the switch, [below](#both-on-served). | The KLD against the original model, relative to the 8-bit load's: 1.020x on `hq-e8-2b` KV both for a prompt and for writing on 4 lanes (top-1 -0.13 and -0.11 points), 1.024x and 1.022x on `bf16` KV (-0.18 and -0.12 points), within the 1.05x limit. No domain goes past 1.10x (the most, 1.056x: 2,048-token math writing on `bf16` KV); three lose more than 0.5 top-1 points: 2,048-token English (-0.71) and Chinese (-0.62) prompts, and 2,048-token prose writing on `bf16` KV (-0.66). | Off by default, the owner's call with both measured; on through the switch or its own field. Runs on every card. | 0.11.3 |
-| `--model-prefill-attention-pairs on` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | A prompt chunk's selected rows are attended in pairs past the first 2,048 tokens on `hq-e8-2b` KV: the keys either row of a pair lists are read once for both, the two rows multiplied together on the tensor cores. Writing is unchanged. | Measured with spec #954's whole prompt path at its end. | Measured with spec #954's whole prompt path at its end; the rows' softmax steps over the other row's keys too, so the logits move in their last bits. | `auto` by default from 0.12.0, the card's plan: on for an RTX 50 or RTX PRO card until the spec's KLD verdict sets that default; `off` attends one row at a time, as 0.12.0-beta.1 did unless named. Runs on compute capability 12.0 alone: below it one row at a time, whatever it says. | 0.12.0 |
+| `--model-prefill-attention-pairs on` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | A prompt chunk's selected rows are attended in pairs past the first 2,048 tokens on `hq-e8-2b` KV: the keys either row of a pair lists are read once for both, the two rows multiplied together on the tensor cores. Writing is unchanged. | A cold 65,536-token read's sparse attention takes 18-24% less on the RTX 5090: 457 to 374 ms on the trellis file's whole card, 437 to 333 ms on the NVFP4 file at the 16 GB plan; by the kernel alone on real selection lists 16-26% under one row at a time ([the finding](../../findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md)). | The rows' softmax steps over the other row's keys too, so the logits move in their last bits. The prompt's KLD against the original model on `hq-e8-2b` KV, pairs against one row at a time beside [the default set](#the-default-set): 0.999x on the trellis file (top-1 +0.09 points) and 0.998x on the NVFP4 file (+0.02), what is written after it 0.999x and 1.003x; alone 1.000x and 0.998x. Within the rule. | `auto` by default from 0.12.0, the card's plan: on for an RTX 50 or RTX PRO card, its price being within the rule; `off` attends one row at a time, as 0.12.0-beta.1 did unless named. Runs on compute capability 12.0 alone: below it one row at a time, whatever it says. | 0.12.0 |
 
 An option comes on by default only where its quality price, measured,
 stays within the rule and the owner has seen its served gain next to it:
@@ -131,16 +158,18 @@ widens only the largest again (101 of 322 matrices on Qwen4-35B-A3B); the
 figures here were measured before.
 
 From 0.12.0, measured the same way beside [the default set](#the-default-set)
-with the MTP head ([the finding](../../findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md)):
+with the MTP head, on the build of spec #954 ([the finding](../../findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md)):
 on the trellis file the switch adds the dense matrices with the shared expert
 and the six-bit form. On the whole card the first token of an 8,192-token
-prompt comes 14.5% sooner, of a 65,536-token prompt 16.4% sooner (3.30 s to
-2.76 s), of the agent requests 15.7% sooner and of a short prompt 24% later;
+prompt comes 13.8% sooner, of a 65,536-token prompt 15.4% sooner (2.74 s to
+2.32 s), of the agent requests 15.1% sooner and of a short prompt 27% later;
 writing alone is 2% to 8% faster, four requests at once 1-2% slower. At the
-16 GB plan, 8.5% and 14.4% sooner (3.56 s to 3.05 s). On the NVFP4 file, which
-runs the dense matrices on FP8 by default, the switch adds the six-bit form
-alone: on the whole card a long prompt's first token 2-3% later and a short
-prompt's 35% later, for writing alone 4-5% faster.
+16 GB plan a 65,536-token prompt comes 8.1% sooner (3.22 s to 2.96 s). On the
+NVFP4 file, which runs the dense matrices on FP8 by default, the switch adds
+the six-bit form alone: on the whole card a long prompt's first token 1.5% to
+2.4% later, for writing alone 4.7% to 5.3% faster and four requests at once
+1.5% to 2.3% slower; at the 16 GB plan its agent requests write 2.6% to 3.7%
+slower.
 
 Their quality price together, measured the same way on `hq-e8-2b` KV: the
 prompt's KLD against the original model is 1.064x the default build's (top-1
