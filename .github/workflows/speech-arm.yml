@@ -1,0 +1,58 @@
+# An experiment, on its own branch and never merged as it is: the speech
+# model's suite on an arm64 runner, where its NEON kernels are compiled and
+# run (GitHub #358), and on x86-64 beside it, since the change touches the
+# dispatch both share. The release workflow's tests run on x86-64 alone. It
+# needs no GPU and publishes nothing.
+
+name: speech-arm
+
+on:
+  push:
+    branches: ["exp/neon-speech"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: speech-arm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    name: speech (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: The machine
+        run: |
+          uname -m
+          lscpu | grep -iE "model name|flags|features" | head -3
+          rustc -vV
+
+      - name: The speech crate
+        run: cargo test --locked -p ignis-speech --no-fail-fast
+
+      # What ships is the release profile's code: the same bits are asked of it.
+      - name: The speech crate, release profile
+        run: cargo test --release --locked -p ignis-speech --no-fail-fast
+
+      - name: The server's speech adapter
+        run: cargo test --locked -p ignis-server --lib --no-fail-fast -- speech
