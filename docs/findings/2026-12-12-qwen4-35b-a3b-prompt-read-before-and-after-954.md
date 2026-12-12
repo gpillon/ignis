@@ -1,0 +1,266 @@
+# Qwen4-35B-A3B's prompt read after spec #954: the trellis file's whole card -18% (3.354 to 2.737 s at 65,536 tokens), the NVFP4 file's -17%, a 16 GB plan -10% and -1%, every stage's limit named
+
+- Kind: experiment
+- Status: current
+- Observed: 2026-12-12
+- Last verified: 2026-12-12
+- Scope: Qwen4-35B-A3B, both files (`qwen4_35b_a3b.ignis` trellis, `qwen4_35b_a3b_nvfp4.ignis`, MTP head, hq-e8-2b) served on the RTX 5090 alone, main (`9dd6d52d`) against spec #954's tip (`834eba4e0`, see Evidence for four arms); the 16 GB plan is a VRAM budget; RTX 5060 Ti figures are projections
+- Topic: prefill
+- Related: https://github.com/gpillon/ignis/issues/954, https://github.com/gpillon/ignis/issues/961,
+  [ADR 0082](../adr/0082-the-gate-is-kld-against-bf16-dflash2-on-against-off-and-the-loop-rate.md),
+  [the read after spec #926](2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md),
+  [the designs that lost](2026-12-12-qwen4-35b-a3b-prompt-kernels-the-designs-that-lost-and-what-would-reopen-each.md)
+- Superseded by: none
+- Summary: RTX 5090, Qwen4-35B-A3B served, main vs spec #954's tip: cold 65,536-token first token, whole card 18% sooner (trellis) and 17% (NVFP4); 16 GB plan 10% and 1%; writing equal on the whole card; KLD inside ADR 0082's rule.
+
+## Question
+
+What does spec #954's work on the prompt path (the hyper-connection mixes, the dense FP8 products, the trellis
+experts, the sparse attend in pairs, the indexer, the prompt graphs and the solo width) change in a served
+Qwen4-35B-A3B, on both files, the whole card and a 16 GB card's plan, stage by stage? How far is each stage from its
+limit now, what does the spec cost where it costs, and does it hold the quality rule?
+
+## Evidence
+
+Everything is the RTX 5090 alone (170 SMs, sm_120, PCIe Gen 3 x16 host), both files of Qwen4-35B-A3B, `ignis-bench
+qwen4-compare` under the GPU lock on real text (the bench's bank: 260 files of ignis's source and documentation at
+`9dd6d52d`, 821,595 tokens), the 6 recorded agent requests, MTP at 2 drafts, each build started twice in mirrored
+order. "Main" is `9dd6d52d`; "tip" is spec #954's integration. The **16 GB plan** is the RTX 5090 held to a VRAM budget
+(the RTX 5060 Ti 16 GB's under Linux less its CUDA context plus this host's, `rtx-16gb`, 262,144 tokens, 4 lanes),
+not that card. Both builds ran `--model-prefill-chunk-solo auto` (A arms); F arms pin the tip at a fixed 16,384-token
+solo width; S arms run both builds with `--speed-options on`. The four `A` and `F` arms at the 16 GB plan ran at
+`46a05386e`, the other six at `834eba4e0`: the commit between them changes when the host fills a chunk's n-gram rows
+(host code, no kernel). Raw tables, the exact commands and the logs are in the clone's untracked `.scratch/954/961/`
+(`L2/tables.md` the served arms, `L1/tables.md` the KLD, `L3/` Flash-Next, `COMMANDS.md`).
+
+**Served first tokens, untraced** (seconds, main to tip; the tip with `--speed-options on` last; each cell's spread of starts is in the
+bench's tables):
+
+| plan | 8,192 tokens | 65,536 tokens | agent requests |
+|---|--:|--:|--:|
+| trellis, whole card | 0.441 to 0.364 (-17.5%), 0.314 | 3.354 to 2.737 (-18.4%), 2.317 | 1.416 to 1.156 (-18.3%), 0.982 |
+| NVFP4, whole card | 0.347 to 0.286 (-17.6%), 0.291 | 2.576 to 2.133 (-17.2%), 2.166 | 1.103 to 0.908 (-17.7%), 0.929 |
+| trellis, 16 GB plan | 0.650 to 0.639 (-1.6%), 0.636 | 3.571 to 3.219 (-9.9%), 2.958 | 1.767 to 1.644 (-7.0%), 1.602 |
+| NVFP4, 16 GB plan | 1.166 to 1.171 (+0.4%, same), 1.168 | 4.915 to 4.859 (-1.1%), 4.880 | 2.784 to 2.830 (+1.6%), 2.833 |
+
+A short request's first token while a 65,536-token read runs (whole card 0.118 to 0.073 s NVFP4 and 0.132 to 0.102 s
+trellis, starts 3-14% apart; 16 GB 0.859 to 0.885 s NVFP4, 1.045 to 0.954 s trellis) and its longest wait between
+tokens (0.115 to 0.091 and 0.131 to 0.108 s whole card; 0.892 to 0.892 and 0.384 to 0.381 s at 16 GB) did not grow
+except the NVFP4 16 GB first token (+3.0%, starts 1.0-1.6% apart). Agent requests sent again with their prompts
+reused: unchanged or sooner (0.117-0.141 s whole card, 0.382-0.657 s at 16 GB); the one cell that grew, the trellis
+whole card's +10.4% (0.128 to 0.141 s), is inside its 18% spread.
+
+**Fixed solo width** (F arms: the tip at 16,384 from the first span, main at its own `auto` of 16,384 at this plan).
+Trellis: 8,192 tokens 0.653 to 0.623 s (-4.6%), 65,536 tokens 3.557 to 3.155 s (-11.3%), agent requests 1.767 to
+1.642 s (-7.1%). NVFP4: 8,192 tokens 1.189 to 1.165 s, 65,536 tokens 5.021 to 5.210 s (+3.8%, inside starts 4.7% and
+10.6% apart), agent requests 2.841 to 2.874 s (+1.2%). Writing in these arms equals main's (all cells inside the
+spread but the trellis JSON cell, -0.7%).
+
+**Writing, main to tip, tokens a second, in percent** (one request: code, JSON, conversation, prose; four at once at
+temperature 0 and 1; agent requests at temperature 0 and 1):
+
+| plan | one request | four at once | agent requests |
+|---|---|---|---|
+| trellis, whole card | +0.6, 0.0, -0.1, +0.3 | +0.8, +0.8 | +0.8, +4.2 |
+| NVFP4, whole card | -0.8, 0.0, -0.1, 0.0 | -0.1, +0.5 | +0.2, +2.5 |
+| trellis, 16 GB plan | -0.7, -0.2, -0.7, +0.1 | 0.0, -1.6 | +3.5, +1.3 |
+| NVFP4, 16 GB plan | -1.0, -1.1, -1.1, -1.7 | +0.2, -0.5 | +2.0, +2.3 |
+
+On the whole card the kernels leave writing alone: at temperature 0 every cell is within -0.8% to +0.8%, the agent
+requests +0.2% (NVFP4) and +0.8% (trellis). The agent requests' +2.5% and +4.2% at temperature 1 come with different
+texts, not isolated.
+
+**Stage tables, 65,536 tokens, cold, traced** (Nsight Systems; the read's ms, each instant split among the kernels at
+work in it; the traced read is longer than the served one). Main to tip:
+
+| stage | trellis, whole | trellis, 16 GB | NVFP4, whole | NVFP4, 16 GB (see Costs) |
+|---|--:|--:|--:|--:|
+| hyper-connections | 394 to 361 | 455 to 398 | 401 to 351 | 469 to 435 |
+| dense matrices in FP8 | 1,155 to 902 | 1,011 to 891 | 543 to 422 | 472 to 398 |
+| experts | 643 to 584 | 609 to 445 | 553 to 511 | 610 to 516 |
+| QSA sparse attend | 457 to 374 | 443 to 335 | 456 to 373 | 437 to 333 |
+| QSA indexer | 86 to 50 | 114 to 57 | 87 to 49 | 114 to 59 |
+| router | 43 to 43 | 33 to 38 | 28 to 31 | 41 to 41 |
+| GDN prefill | 122 to 121 | 124 to 123 | 121 to 122 | 123 to 123 |
+| GDN layers | 55 to 61 | 79 to 78 | 59 to 62 | 78 to 70 |
+| n-gram embedding | 33 to 33 | 35 to 35 | 33 to 33 | 38 to 39 |
+| expert management | none | 60 to 60 | none | 69 to 98 |
+| idle, waiting on the expert copies | 6 to 6 | 188 to 311 | 6 to 6 | not compared |
+| idle, nothing in flight | 354 to 131 | 256 to 152 | 367 to 128 | 279 to 139 |
+| **the read** | **3,365 to 2,684** | **3,427 to 2,943** | **2,672 to 2,106** | not compared |
+| first token at the client, traced | 3,472 to 2,786 (-19.8%) | 3,522 to 3,040 (-13.7%) | 2,775 to 2,210 (-20.4%) | not compared |
+
+Read the hyper-connections and the experts rows together: from #958 on the bench puts the experts' combine on the
+hyper-connections row (the two rows sum to 1,037 to 945 ms on the trellis whole card, 1,064 to 843 at its 16 GB plan,
+954 to 862 on the NVFP4 whole card, 1,079 to 951 at its 16 GB plan). The remaining stages (drafting, KV encoding,
+sampling, the card's own copies in flight) sum to 17-20 ms in every column, the same on both builds. The tip with `--speed-options on` takes the trellis dense stage to 451 ms (whole
+card) and 392 ms (16 GB), the 8-bit form the NVFP4 file already runs. At the trellis 16 GB plan the idle wait on
+copies grows from 188 to 311 ms while the expert copies stay at 26.3 GB.
+
+The same stages **projected onto the RTX 5060 Ti 16 GB (36 SMs)**, main to tip, ms. The bench projects each stage by
+its class: a compute stage by its grid's waves over the card's SMs at its clock, a memory stage at its memory's
+bandwidth, a fixed stage as it is, and the expert copies at the card's link. No such card ran this: it is a model of the
+5090's captures, with no L2 term, and its whole-card columns scale a plan a 16 GB card could not hold.
+
+| stage | trellis, whole | trellis, 16 GB | NVFP4, whole | NVFP4, 16 GB |
+|---|--:|--:|--:|--:|
+| hyper-connections (compute and memory) | 1,742 to 1,585 | 2,004 to 1,719 | 1,765 to 1,546 | 2,067 to 1,878 |
+| dense matrices in FP8 (trellis: compute) | 4,391 to 4,437 | 4,405 to 4,400 | 2,007 to 1,779 | 1,970 to 1,900 |
+| experts (compute) | 2,671 to 2,544 | 2,824 to 2,081 | 2,403 to 2,250 | 2,875 to 2,433 |
+| QSA sparse attend (compute) | 2,031 to 1,578 | 2,113 to 1,578 | 2,027 to 1,576 | 2,085 to 1,554 |
+| QSA indexer (compute) | 320 to 230 | 422 to 256 | 322 to 227 | 412 to 264 |
+| router (compute and memory) | 114 to 116 | 126 to 142 | 82 to 94 | 155 to 156 |
+| GDN prefill (compute) | 302 to 302 | 345 to 339 | 302 to 302 | 340 to 335 |
+| idle, nothing in flight (fixed) | 354 to 131 | 256 to 152 | 367 to 128 | 279 to 139 |
+| **the read, projected** | **12,280 to 11,299 (-8.0%)** | **13,110 to 11,279 (-14.0%)** | **9,644 to 8,268 (-14.3%)** | not compared |
+
+The trellis file's dense stage does not move in this projection (4,391 to 4,437 ms) though it falls 22% on the 5090's
+whole card; the tip with `--speed-options on` (the 8-bit form) is where its projected time falls.
+
+**A prompt of 254,000 tokens, cold, first token at the client under the profiler** (main to tip; tip with speed
+options in brackets): trellis whole card 14.521 to 11.442 s (-21.2%; 9.753 s), NVFP4 whole card 11.679 to 9.217 s
+(-21.1%; 9.359 s), trellis 16 GB plan 14.410 to 12.044 s (-16.4%; 11.486 s), NVFP4 16 GB plan 19.837 to 18.840 s
+(-5.0%; 18.959 s). At 8,192 tokens traced: 596 to 394 ms and 391 to 340 ms on the whole card; 674 to 637 ms at the
+trellis 16 GB plan.
+
+**Each stage's limit and the distance left.** A limit is on paper, for the right way on this card (the tensor pipe's
+measured rate, memory or link bandwidth, whichever binds), read from the tickets' last round; where it is per layer or
+per chunk it is given in that unit, not as a 65,536-token figure. Router, GDN prefill, GDN layers and the n-gram
+embedding did not change in this spec; their limits are in [the 926 finding](2026-12-10-qwen4-35b-a3b-prompt-read-before-and-after-926.md).
+
+| stage (ticket) | limit | now | ratio | what binds the distance left |
+|---|---|---|--:|---|
+| sparse attend, pairs (#949) | per layer of a 16,384-row call ending at 65,536: 3.82 ms (gathers at the L2's rate; MMA 2.80; each byte once 2.69) | 8.09 ms | 2.1x (3.0x of the read-once floor) | the pairs' gathers at the L2's rate (Nsight L2 84%); the Rows form that gathers less ran 1.27x slower, groups of 4 and 8 1.21-1.62x |
+| indexer (#950) | 10 layers at 65,536 tokens: score 21.8 ms, select 5.0 ms | stage 52 ms (score 32.6-33.2, select 14.7-14.9), from 88 | 1.9x (score 1.5x, select 3.0x) | score: one 80 KiB CTA an SM, about 840 cycles per 32-block stage unattributed; select: serial phases are 68% of its time, the read is at its floor. At about 254,000 tokens 594 ms against 392 |
+| dense matrices, 16-bit form (#956) | per 2,048-token chunk 21.8 ms, 4,096 45.6 (at the capped clock) | 25.17 and 49.51 ms | 1.15-1.19x and 1.13x (the ticket's, limit re-read at each clock) | not split by Nsight; at 16 GB the copies cost the forms 1-5% |
+| dense matrices, 8-bit form (#957) | per 2,048-token chunk 5.88 ms, 4,096 12.06 (an upper bound: MMAs on real operands under the power cap) | 10.02 and 20.54 ms | 1.7x | the 575 W cap holds the clock at 2,520 MHz; fill 1.29x, stores 1.06x and loads 1.19x are outside our code |
+| hyper-connections (#958) | 193.2 ms at 65,536 tokens (the bytes) | 353.6 ms (FP8, bench) | 1.83x | up product about 2.1 ms a 2,048-token chunk (epilogue latency chains, a hypothesis), down about 1.6 (128 CTAs on 170 SMs), norm about 0.7 |
+| trellis experts (#959) | per layer at 2,048 / 4,096 / 16,384 tokens: 175 / 207 / 829 us | 451 / 747 / 2,739 us | 2.6x / 3.6x / 3.3x | gate/up: decode and IMMA share issue slots, the trellis decode is at its format's instruction floor; down's 64-bit L2 reductions at 58% of peak (set by the bits) |
+| producer-written FP8 codes (#960) | 1.335 ms less quantizing a 2,048-token chunk | 0.11 ms less (16.18 to 16.07); 4,096 tokens 32.38 to 32.00 | 8% of the limit | the up codes cost 2.7-3.4 us a wave against 2.8-3.3 us for the pass they remove |
+| idle, nothing in flight (#951) | about 1-41 ms at 65,536 tokens | 128-152 ms (the table above), from 256-367 | not a ratio | the shape changes of a read (about 25 ms each), the first span captured at its call, the 64-token eager tail, the loan |
+
+Where the distance is not our code: the 8-bit dense form's three outside items and the experts' down reductions, as
+the tickets' evidence reads. The experts' and the dense forms' limits assume the 5090's clock; the 36-SM figures of the
+experts (about 3.0x) and of the dense forms are on paper.
+
+**Quality** (`qwen4_kld --kv hq-e8-2b`, whole set pooled; the old path also has #937's default set off, so the third
+column holds that set's price too; KLD new over base and top-1 points; rule: 1.05x and -0.5
+points, [ADR 0082](../adr/0082-the-gate-is-kld-against-bf16-dflash2-on-against-off-and-the-loop-rate.md) read on the
+whole set a route serves). The only piece of the spec that moves bits is the attention pairs (past 2,048 tokens on
+hq-e8-2b KV):
+
+| leg | pairs alone | pairs beside the default set | the whole change against the old path |
+|---|--:|--:|--:|
+| trellis, prompt | 1.0001x, +0.009 | 0.9989x, +0.093 | 1.0122x, -0.023 |
+| trellis, after the prompt | 0.9962x, +0.028 | 0.9985x, +0.002 | 1.0038x, -0.084 |
+| NVFP4, prompt | 0.9982x, +0.047 | 0.9977x, +0.021 | 1.0386x, -0.133 |
+| NVFP4, after the prompt | 0.9950x, +0.007 | 1.0029x, -0.024 | 1.0002x, -0.103 |
+
+Every pair passes; the trellis prompt at chunk 8,192 reads 0.9989x, +0.093 as at 2,048. With the speed options on, the
+pairs read 1.0010x (prompt) and 0.9981x (after) on the trellis file. Beside the old path the NVFP4 prompt's 8,192-token windows pool to 1.0532x, and its 2,048-token German reads 1.1005x
+(-1.01 points), prose 1.0856x and Italian 1.0527x (-0.78); the rule is read on the whole set, 1.0386x.
+
+**Writing under the speed options on in both builds** (S arms): the cells in Costs.
+
+**The prompt graphs' deadlock** (#951, commit `834eba4e0`). A prompt chunk's graph holds a host node that waits for
+the n-gram rows the launching thread delivers after `cudaGraphLaunch` returns. A launch can itself wait for the card,
+as one does under a profiler's trace of the graph's nodes, and then the card waits for the node and the host waits for
+the launch: a deadlock, seen on a 254,000-token read of the whole-card load. The rule that replaced it: whoever comes
+first does the work, the host after the launch or the node, and nobody waits for the launcher.
+
+**Flash-Next** (Qwen3.8-Flash-Next, `rtx5090` profile, the legs ran at `46a05386e`). First token, cold, 3 samples, two
+passes (ms): 8,192 tokens v0.11.3 2,027 and 2,011, main 1,989 and 1,998, tip 1,922 and 1,909, tip with ignis's own GDN
+prefill 1,886 and 1,878; 65,536 tokens v0.11.3 16,187 and 16,131, main 15,766 and 15,764, tip 15,001 and 15,053, tip
+with ignis's GDN 14,719 and 14,713. The tip is 5.1-5.2% under v0.11.3 at 8,192 and 6.7-7.3% at 65,536. Quality
+(`flash_next_acceptance_gpu`): G1 102 of 102 on all three arms; the 2,048- and 8,192-token KLD windows pass on all
+three; the MMLU-Pro proxy (281 questions, floor 71%): default routes 72.24% (against BF16 73.67%: lost 14, gained 10,
+p 0.54), the old routes named (`IGNIS_FN_INDEXER_MMA=0 IGNIS_ROUTER_MMA=0 IGNIS_GDN_PREFILL=vendored`) 70.82% (p
+0.17), ignis's own GDN prefill 69.75% (lost 17, gained 6, p 0.035, significantly below BF16). With the old routes named
+the tip gives the logits recorded before #926 bit for bit (0 of 2,560 rows differ), so the routes of #926 move
+Flash-Next's bits, not this spec. The graph oracle and the rope-capture tests pass.
+
+TODO-L5: the full GPU profile's result goes here.
+
+## Finding
+
+Observed: on the whole card the cold 65,536-token first token is 18.4% sooner on the trellis file (3.354 to 2.737 s)
+and 17.2% on the NVFP4 file (2.576 to 2.133 s), the agent requests 18.3% and 17.7%, the 8,192-token one 17.5% and
+17.6%, and a 254,000-token read 21% sooner on both; at the 16 GB plan the trellis file reads 9.9% sooner (3.571 to
+3.219 s) and 16.4% at 254,000 tokens, the NVFP4 file 1.1% (4.915 to 4.859 s) and 5.0%. Writing on the whole card is
+within -0.8% to +0.8% at temperature 0. Of the traced 65,536-token read's saving on the trellis whole card (681 ms)
+the dense products are 253 ms, the sparse attend 83, the idle with nothing in flight 223, the hyper-connection mixes
+and the experts together 92 and the indexer 36. The attention pairs are inside ADR 0082's rule on both files and both routes.
+
+Observed: each stage with a ratio in the limits table is 1.1x to 3.6x from its limit, and the tickets assign the cause
+to our code for all but the 8-bit dense form's three items and the experts' down reductions.
+
+Inferred: the 5060 Ti figures follow from the stage-class model; the trellis dense stage's flat projection and the
+whole-card gains on a 36-SM card are not measured.
+
+### Costs, in full
+
+No configuration is slower than main except the cells below; none is hidden.
+
+- **NVFP4 at the 16 GB plan, adaptive width.** Writing one request -1.0% to -1.7% (code, JSON, conversation, prose),
+  agent requests' first token +1.6% (2.784 to 2.830 s), a short request's first token during the 65,536-token read +3.0%
+  (0.859 to 0.885 s), four at once at temperature 1 -0.5%. At the fixed width (F) writing equals main's. Main's own
+  starts differ by 2-3% between runs there. The prompt gain is 1.1% (4.915 to 4.859 s) because the expert copies over
+  PCIe bind the read.
+- **NVFP4 at the 16 GB plan, the first long reads after a load climb to the wide span.** The first 8,192-token read
+  after a load took 1.22 s on main and 2.24 s on the tip, the 65,536-token read after it 4.94 and 6.89 s (both traced; the tip made
+  7 prefill calls for main's 4 and copied 76.4 GB of experts for 51.6). Later reads are level with main (4.915 to 4.859
+  s). The trellis file does not pay this. That is why the traced 65,536-token read and the stage rows that hold the
+  copies are not compared for this column.
+- **Speed options on in both builds (S arms), 16 GB plan.** NVFP4: agent requests' writing -4.2% and -5.4% at
+  temperature 0 and 1, a short request's first token during the 65,536-token read +5.2% (0.868 to 0.912 s, starts 0.9% and
+  3.0%), agents' first token +1.5%, 8,192 tokens +0.8% and four at once +0.4%, JSON, conversation and prose -0.3% to
+  -0.4%. Trellis: agent requests at temperature 1 -3.3%, code -0.6%. The two builds answer these requests with different
+  texts (the attention pairs move bits), so the experts read differ; the cells are not isolated. Whole card: NVFP4 code,
+  conversation, prose -0.5%, -0.6%, -0.4%; trellis prose -0.2% and agent requests at temperature 1 -2.0%.
+- **Speed options on against off, tip (the A arms' third build).** On the NVFP4 whole card they make the prompt 1.5% to
+  2.4% slower (8,192 tokens +2.0%, 65,536 tokens +1.5%, agent requests +2.4%) while writing runs +4.7% to +5.3% faster;
+  on both files, four requests at once write 1.3% to 2.3% slower (trellis whole -1.8% and -1.3%, NVFP4 whole -1.5% and
+  -2.3%; NVFP4 16 GB -3.3% at temperature 0, trellis 16 GB -0.7% at temperature 1). The other cells marked slower: NVFP4 at
+  the 16 GB plan agent requests' writing -2.6% and -3.7%, a short prompt's first token +3.1% (0.213 to 0.219 s), the
+  65,536-token first token +0.4% and a short request's longest wait +0.8%; trellis at the 16 GB plan agent requests'
+  writing at temperature 1 -3.3%; trellis whole card a short prompt's first token +27.4% (0.027 to 0.034 s, starts 4.7%
+  apart, 7 ms). On the trellis file the same switch makes the prompt 15.4% sooner on the whole card (2.737 to 2.317 s) and
+  8.1% at the 16 GB plan (3.219 to 2.958 s).
+- **Small cells beside main.** Trellis 16 GB: code -0.7% (A), JSON -0.7% (F); NVFP4 whole code -0.8%; trellis 16 GB
+  writing four at once at temperature 1 -1.6% (inside its 2.3% spread). All sit at or below 1% but that one, and
+  below the start-to-start spread of main's own runs.
+
+### Why the answers differ from main's
+
+Past 2,048 tokens on hq-e8-2b KV the attention pairs read two rows' keys together and move the logits in their last
+places, so a served text can differ from main's after enough tokens (the bench says so before every timing). The KLD
+rule above is read on the whole set a route serves, and holds on both files.
+
+## Implications
+
+- The guide's first-token figures for Qwen4-35B-A3B come from the two tables above: whole card and 16 GB plan, both files,
+  labelled as the RTX 5090 at the plan.
+- `model.prefill_solo_wait_ms` = 2,000 holds: no short request waits longer than on main (longest wait between tokens
+  0.892 to 0.892 s NVFP4, 0.384 to 0.381 s trellis at 16 GB).
+- Where a card reads from host RAM (the 16 GB plan on the NVFP4 file) the prompt is bound by the copies, which this spec
+  did not shorten: the first reads after a load pay a climb to the wide span.
+- Each row of the limits table is the next ticket's start, with its limit first.
+- The Flash-Next GDN default stays the vendored kernels. ignis's own prefill is 2% sooner (8,192 tokens 1.88 against 1.92
+  s, 65,536 tokens 14.72 against 15.03 s) at the same KLD, but it is the one arm whose MMLU-Pro proxy reads significantly
+  below BF16 (69.75%, p 0.035; the default 72.24%, p 0.54). That is one test of 281 questions: a larger question set could
+  overturn it, either way.
+
+## Limits and unknowns
+
+- Every number is the RTX 5090's on a PCIe Gen 3 host; the 16 GB plan is a budget on it. The RTX 5060 Ti column is a
+  projection by stage class with no L2 term, never a measurement.
+- Main's own starts differ by 2-3% between runs on the NVFP4 16 GB cells; spreads are in the bench's tables.
+- The speed-options cells with both builds on are not isolated (different texts).
+- The ticket reports' limits for the 36-SM card are on paper.
+
+## Follow-ups
+
+- The levers in the limits table, one ticket per stage, each with its limit first; the up product after 0.12.0 starts with a
+  probe that isolates its cause.
+- The NVFP4 file's climb after a load at the 16 GB plan (first reads), and a scheduler hint of the next width.
+- A question set larger than 281 for the Flash-Next GDN choice.
