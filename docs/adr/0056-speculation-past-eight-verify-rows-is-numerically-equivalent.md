@@ -24,7 +24,8 @@ class of drift, about 1.5 times wider at the widest, not a new one
 So past 8 rows a budget's rounds are held teacher-forced, offered spec-off's own greedy text as drafts: each row
 within a tolerance in BF16 ulps of spec-off's row at the same text index, a pick moved only at a near tie, a bound of
 its own and tighter than the tolerance; the text's mean log-probability within a bound of spec-off's, either way; the
-head's first-draft acceptance above a floor and within a band of the same prompts' at 8 rows, either way. What stays
+head's first-draft acceptance above a floor and, over the budget's cells together, within a band of the same prompts'
+at 8 rows, either way (one cell's 50-180 first drafts are too few to judge a band once its texts part). What stays
 exact at every width: the commit (a round commits its own rows' picks), the state after it (a rejected draft is a
 draft never made), and the run itself (deterministic per budget). The rules and their constants, each with its
 measurement and its reason, are `crates/core/tests/support/logit_drift.rs`'s, which the tests of
