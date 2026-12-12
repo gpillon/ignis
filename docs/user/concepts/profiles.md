@@ -362,7 +362,7 @@ Why each:
   keeps the 2,048-token chunk's cache
   ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
   On the RTX 5090 held to this plan, a cold 65,536-token prompt's first token
-  came in 3.86 s against 5.51 s at 4,096 on the trellis file (3.16 s at 16,384 after spec #954's kernels) and in 5.21 s
+  came in 3.86 s against 5.51 s at 4,096 on the trellis file (3.16 s at 16,384 from 0.12.0) and in 5.21 s
   against 12.64 s on the NVFP4 file, for a request that arrives during the
   read waiting about 0.94 s and 1.15 s for the span to end
   ([the measurement](https://github.com/gpillon/ignis/issues/946)).

@@ -177,9 +177,17 @@ three; the MMLU-Pro proxy (281 questions, floor 71%): default routes 72.24% (aga
 p 0.54), the old routes named (`IGNIS_FN_INDEXER_MMA=0 IGNIS_ROUTER_MMA=0 IGNIS_GDN_PREFILL=vendored`) 70.82% (p
 0.17), ignis's own GDN prefill 69.75% (lost 17, gained 6, p 0.035, significantly below BF16). With the old routes named
 the tip gives the logits recorded before #926 bit for bit (0 of 2,560 rows differ), so the routes of #926 move
-Flash-Next's bits, not this spec. The graph oracle and the rope-capture tests pass.
+Flash-Next's bits, not this spec. With the MTP head, 72 varied prompts served one at a time at temperature 0 (200 tokens each,
+`834eba4e0`) get main's answers, 72 of 72. The router's tensor-core route of #926 does not cost the head its drafts: the first
+draft is accepted 78.7% of the time with it and 78.1% without (5,896 and 5,964 drafts; the difference -1.0 to +2.2 points,
+95% bootstrap over the prompts). The graph oracle and the rope-capture tests pass.
 
-TODO-L5: the full GPU profile's result goes here.
+**The full GPU profile** ran once at `834eba4e0` (375 tests, 4.7 hours): three failed, none by a kernel. Two replay
+recorded routing on the CPU and were pointed at a smaller proxy of the traces their figures come from; on those traces both
+pass. The third, Flash-Next at a budget of 16 verify rows, judged the head's first drafts cell by cell: one cell of six, 87
+drafts against 65, sat 15.6 points from its 8-row reading, past ADR 0056's 10. It is the first run of that test since #926's
+router route; the served reading above, on 70 times the drafts, shows no loss. The band is now read over a budget's cells
+together, where every budget of that run sits within 5.1 points.
 
 ## Finding
 
@@ -240,7 +248,7 @@ rule above is read on the whole set a route serves, and holds on both files.
 
 - The guide's first-token figures for Qwen4-35B-A3B come from the two tables above: whole card and 16 GB plan, both files,
   labelled as the RTX 5090 at the plan.
-- `model.prefill_solo_wait_ms` = 2,000 holds: no short request waits longer than on main (longest wait between tokens
+- `model.prefill_solo_wait_ms` = 2,000 keeps a short request's longest wait between tokens where main has it (
   0.892 to 0.892 s NVFP4, 0.384 to 0.381 s trellis at 16 GB).
 - Where a card reads from host RAM (the 16 GB plan on the NVFP4 file) the prompt is bound by the copies, which this spec
   did not shorten: the first reads after a load pay a climb to the wide span.

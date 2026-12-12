@@ -211,7 +211,7 @@ of a request that arrives during the read.
   prefill chunk: one width, as before.
 - **On a 16 GB card.** On the RTX 5090 held to a 16 GB card's plan, a cold
   65,536-token prompt's first token came in 3.86 s at a fixed 16,384 against
-  5.51 s at 4,096 on the trellis file (3.16 s at 16,384 after spec #954's kernels), and in 5.21 s against 12.64 s on the
+  5.51 s at 4,096 on the trellis file (3.16 s at 16,384 from 0.12.0), and in 5.21 s against 12.64 s on the
   NVFP4 file, the experts copied falling from 53.1 to 26.3 GB and from 146.9
   to 55.6 GB; a request that arrived during the read waited about 0.94 s and
   1.15 s for the span to end, against a few tenths of a second at 4,096
@@ -244,9 +244,10 @@ of a request that arrives during the read.
   reads climb to the wide span before they settle (the first 8,192-token read
   after a load took 2.24 s against 1.22 s, the 65,536-token read after it
   6.89 s against 4.94 s, timed under the profiler); later reads are level
-  with the build before. A request that arrives during a read waits no longer
-  than before (at the 16 GB plan a short request's longest wait between tokens
-  0.38 s on the trellis file, 0.89 s on the NVFP4 file, both as before)
+  with the build before. A short request that arrives during a read at the
+  16 GB plan waits about as long as before: its first token in 0.95 s on the
+  trellis file (1.05 s before) and 0.89 s on the NVFP4 file (0.86 s before),
+  its longest wait between tokens 0.38 s and 0.89 s, both as before
   ([finding](../../findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md)).
 - **The width it kept** is on the load's `ignis.runtime.prefill_chunk_solo`
   line (`prefill_chunk_solo auto -> 16384, each span within 2000 ms` under
