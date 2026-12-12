@@ -132,7 +132,7 @@ You can add models of your own with an
   A release is built
   for compute capabilities 8.6 and 12.0 (`86;120a`). Other cards, including
   the DGX Spark, are not
-  supported; [why not DGX Spark?](../guides/dgx-spark.md) gives the reasoning.
+  supported; [DGX Spark](../guides/dgx-spark.md) says what exists for it.
   A start on one is refused before anything loads, naming the card, its
   compute capability and the ones the build supports
   ([Troubleshooting](../troubleshooting.md#this-builds-kernels-run-on-compute-capability-120-rtx-50-rtx-pro-built-for-120a-the-card-is--89-which-they-were-not-built-for)).

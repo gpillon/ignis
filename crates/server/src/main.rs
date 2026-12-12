@@ -67,9 +67,10 @@ fn card_probe() -> config::profile::Card {
     use config::{arch, profile};
     let read = || -> Result<profile::CardReading, String> {
         let (_, total) = ignis_artifact::CudaDevice::nvml_memory(0).map_err(|error| error.to_string())?;
+        let unified_memory = ignis_artifact::CudaDevice::shares_host_memory(0).map_err(|error| error.to_string())?;
         let (name, (major, minor)) = ignis_artifact::CudaDevice::identity(0).map_err(|error| error.to_string())?;
         let built_for = arch::BuiltArchitectures::parse(&ignis_artifact::built_cuda_architectures())?;
-        Ok(profile::CardReading { total, name, capability: arch::ComputeCapability::new(major, minor), built_for })
+        Ok(profile::CardReading { total, unified_memory, name, capability: arch::ComputeCapability::new(major, minor), built_for })
     };
     match read() {
         Ok(reading) => profile::Card::Read(reading),

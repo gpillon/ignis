@@ -16,7 +16,8 @@ with a family's id, whose entry may not fit a small card. So the catalog (ADR 00
   its own entry fits; else the entry of its family that lists it and fits answers, the largest class where several
   do (ADR 0098), never the catalog's order; else it is refused, naming what the entry needs and the card.
 - **A family's name**, a family's own id no entry has, is answered on every card by the entries listing it: the
-  largest class that fits and, within it, the **class default**, the one stating `default: true`. So a model takes
+  largest class that fits (the smallest on shared memory) and, within it, the **class
+  default**, the one stating `default: true`. So a model takes
   any number of files, one entry each, named by format (ADR 0108). A request naming it is served by the loaded
   model when that model is one of its entries, so a file started by its id stays.
 - **Refused before anything moves.** An entry the card cannot load, with none answering for it, is refused before

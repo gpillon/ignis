@@ -59,7 +59,7 @@ within one class the *class default*. See
 `--profile auto` picks one by the card's memory. See [profiles](../concepts/profiles.md).
 
 **Card class.** The cards one built-in profile serves, named by their memory
-(12, 16, 24, 32 or 96 GB; 12 GB, a total below 14 GiB), and the smallest
+(12, 16, 24, 32 or 96 GB, or 128 GB the CPU shares; 12 GB, a total below 14 GiB), and the smallest
 one a catalog entry loads on. An entry above the card is refused before anything
 is unloaded or fetched. See [models and artifacts](../concepts/models-and-artifacts.md)
 and [profiles](../concepts/profiles.md).
@@ -340,7 +340,7 @@ read, by resuming from retained state that matches by content. See
 
 **Profile.** A named bundle of hardware-shaped defaults, below the config file and
 above the built-in defaults: `rtx-12gb`, `rtx-16gb`, `rtx-24gb`,
-`rtx5090` and `rtxpro6000` are built in, one for each card class, and `auto`
+`rtx5090`, `rtxpro6000` and `dgx-spark` are built in, one for each card class, and `auto`
 picks the card's. See [profiles](../concepts/profiles.md).
 
 **Prompt checkpoint.** The whole state of a request at its generation opener, kept

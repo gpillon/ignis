@@ -1177,6 +1177,7 @@ async fn under_auto_a_24gb_card_runs_rtx_24gb_and_the_config_says_so() {
 
     let rtx3090 = Card::Read(CardReading {
         total: 24 << 30,
+        unified_memory: false,
         name: "NVIDIA GeForce RTX 3090".to_owned(),
         capability: ComputeCapability::new(8, 6),
         built_for: BuiltArchitectures::parse("86;120a").unwrap(),

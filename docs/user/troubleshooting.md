@@ -104,7 +104,7 @@ on a 12 GB card).
 
 The card's total memory is not one the built-in profiles serve (under 20 GiB,
 which is two classes, under 14 and from 14 up to 20; from 20 up to
-28, 28 to 40, 88 to 104), or NVML could not read it. Name the profile that fits the
+28, 28 to 40, 88 to 104, and 112 to 144 where the CPU shares the memory), or it could not be read. Name the profile that fits the
 card, or `none` for the hardcoded defaults
 ([Profiles and defaults](concepts/profiles.md)).
 
@@ -147,8 +147,9 @@ with a model: [Quick start](start/quick-start.md).
 
 The server reads the card's free memory before it creates the CUDA context and
 refuses to start when that fails. Check that `nvidia-smi` runs and shows the
-card on this machine. The Spark's unified memory is one reason this cannot work
-([Why not DGX Spark?](guides/dgx-spark.md)).
+card on this machine. On a DGX Spark, whose memory NVML has no figure for, the
+server reads the system's from `/proc/meminfo` instead
+([DGX Spark](guides/dgx-spark.md)).
 
 ### `the VRAM budget of … bytes (--vram-budget-bytes) is more than the … bytes free at start`
 

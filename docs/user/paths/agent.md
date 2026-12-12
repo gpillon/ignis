@@ -44,7 +44,7 @@ In one paragraph, for "what is github.com/gpillon/ignis?":
 > weights are for non-commercial use only.
 
 What it is not, by choice: an engine for other model families or other GPUs
-(nothing older than the RTX 30, no DGX Spark, no AMD or Apple), nor one with
+(nothing older than the RTX 30, no AMD or Apple; a DGX Spark not yet), nor one with
 embeddings, `/v1/completions`, audio out, LoRA adapters, or a second model on
 the card ([What it is not](../start/index.md#what-it-is-not)). Speech is
 transcribed, by a speech model that runs on the CPU beside the model on the
@@ -69,7 +69,7 @@ A card or a driver that fails means ignis will not run on this machine. Tell
 the user so, with the reason, rather than building it from source: a
 release's kernels are compiled for compute capabilities 8.6 and 12.0 and
 nothing else
-([Why not DGX Spark?](../guides/dgx-spark.md) explains it for the closest case).
+([DGX Spark](../guides/dgx-spark.md) is the closest case, and no release runs on it yet).
 
 ## What the user decides
 

@@ -835,7 +835,7 @@ mod tests {
     }
 
     fn card(name: &str, capability: ComputeCapability, built_for: &str) -> CardReading {
-        CardReading { total: 24 << 30, name: name.to_owned(), capability, built_for: BuiltArchitectures::parse(built_for).unwrap() }
+        CardReading { total: 24 << 30, unified_memory: false, name: name.to_owned(), capability, built_for: BuiltArchitectures::parse(built_for).unwrap() }
     }
 
     fn ampere() -> CardReading {

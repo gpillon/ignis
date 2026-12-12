@@ -380,7 +380,8 @@ pub const DEFAULT_ADAPT_SPARE_TOKENS: u32 = 65_536;
 /// `--vram-context-priority`'s default (#861, ADR 0063): 100, the experts
 /// pay the whole shortfall and the context is never lowered, so that a start
 /// without a profile plans an expert model as before #843. The profiles set
-/// the others (`rtx5090` and `rtxpro6000` give Qwen4-35B-A3B 0).
+/// the others (`rtx5090` and `rtxpro6000` give Qwen4-35B-A3B 0, `dgx-spark`
+/// both expert models).
 pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
 
 /// `--model-prefill-chunk-solo-wait`'s default (GitHub #935): the most a
@@ -1241,11 +1242,11 @@ impl Config {
         self.basis.sources().card.as_ref()
     }
 
-    /// The [`profile::CardClass`] of [`Config::card_total_bytes`]: what the
-    /// catalog fits an entry to (ADR 0064). `None` when no total was read or
-    /// the total is no class (a named profile may run on any card).
+    /// The [`profile::CardClass`] of [`Config::card`]: what the
+    /// catalog fits an entry to (ADR 0064). `None` when no card was read or
+    /// it is of no class (a named profile may run on any card).
     pub fn card_class(&self) -> Option<profile::CardClass> {
-        self.card_total_bytes().and_then(profile::CardClass::of_total)
+        self.card().and_then(profile::CardReading::class)
     }
 
     /// The adaptation's ladder (ADR 0063): its context step

@@ -7,10 +7,10 @@ sidebar:
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
-| `--vision-enabled` | `IGNIS_VISION_ENABLED` | off; on for the 27B under the `rtx5090`, `rtxpro6000`, `rtx-16gb` and `rtx-24gb` profiles and for Qwen4-35B-A3B under `rtx5090`, off for Flash-Next under every one (`--vision-enabled` turns it on for every model, `--qwen38flashnext-vision-enabled` for Flash-Next alone and `--qwen435ba3b-vision-enabled` for Qwen4-35B-A3B alone; `--vision-enabled false` turns it off for every model; a switch carries the vision of the model it replaces, [Flash-Next](#flash-next)) | Load the vision tower and reserve its workspace. Flash-Next's and Qwen4-35B-A3B's towers are their vision companions', beside the artifact or a part of its `.ignis` file ([Flash-Next](#flash-next), [Qwen4-35B-A3B](#qwen4-35b-a3b)). Without it every `image_url` part is refused with `vision_disabled`, whatever the artifact holds. |
+| `--vision-enabled` | `IGNIS_VISION_ENABLED` | off; on for the 27B under the `rtx5090`, `rtxpro6000`, `dgx-spark`, `rtx-16gb` and `rtx-24gb` profiles and for Qwen4-35B-A3B under `rtx5090`, `rtxpro6000` and `dgx-spark`, off for Flash-Next under every one (`--vision-enabled` turns it on for every model, `--qwen38flashnext-vision-enabled` for Flash-Next alone and `--qwen435ba3b-vision-enabled` for Qwen4-35B-A3B alone; `--vision-enabled false` turns it off for every model; a switch carries the vision of the model it replaces, [Flash-Next](#flash-next)) | Load the vision tower and reserve its workspace. Flash-Next's and Qwen4-35B-A3B's towers are their vision companions', beside the artifact or a part of its `.ignis` file ([Flash-Next](#flash-next), [Qwen4-35B-A3B](#qwen4-35b-a3b)). Without it every `image_url` part is refused with `vision_disabled`, whatever the artifact holds. |
 | `--vision-max-tokens <n>` | `IGNIS_VISION_MAX_TOKENS` | `32768` with `--vision-enabled` (`4096` under the `rtx-16gb` profile) | Merged vision tokens per request, 1..1,048,576. An image whose natural size is past the cap is downscaled to fit (aspect ratio kept, one token = 32 x 32 pixels), not refused, unless its aspect ratio is too extreme for the cap (a side cannot go below 32 pixels); the request log reports both sizes, `media.vision_tokens` (admitted) and `media.natural_vision_tokens` ([telemetry](../guides/telemetry.md)). Several images whose total is past the cap, or past the 256 MiB media byte budget, are not refused: the oldest are dropped, a block of images holding half the cap at a time, and the model reads `[image omitted: past this request's vision budget]` where each was, so a harness that resends an agent's whole image history every turn keeps its session and its prefix reuse ([ADR 0102](../../adr/0102-a-request-whose-images-pass-the-vision-budget-together-drops-its-oldest-a-block-at-a-time-as-text.md)); the request log counts them, `media.dropped_items` ([telemetry](../guides/telemetry.md)). |
 | `--vision-embedding-pool-mib <n>` | `IGNIS_VISION_EMBEDDING_POOL_MIB` | one envelope-wide embedding | Encoded images kept for reuse across requests, 1..65536, counted where `--vision-residency` puts the pool ([below](#where-the-vision-tower-and-the-embedding-pool-live)). |
-| `--vision-residency <host\|device>` | `IGNIS_VISION_RESIDENCY` | `host`; `device` under `rtxpro6000` | Needs `--vision-enabled`. Where the vision tower's weights and the embedding pool live: `device` in VRAM, `host` in pinned host RAM, the weights copied to the GPU for each image ([below](#where-the-vision-tower-and-the-embedding-pool-live)). Read at load: a change takes effect at the next one. |
+| `--vision-residency <host\|device>` | `IGNIS_VISION_RESIDENCY` | `host`; `device` under `rtxpro6000` and `dgx-spark` | Needs `--vision-enabled`. Where the vision tower's weights and the embedding pool live: `device` in VRAM, `host` in pinned host RAM, the weights copied to the GPU for each image ([below](#where-the-vision-tower-and-the-embedding-pool-live)). Read at load: a change takes effect at the next one. |
 | `--media-cache-mib <n>` | `IGNIS_MEDIA_CACHE_MIB` | `1024` with `--vision-enabled` | Prepared images kept for reuse; `0` disables, max 65536. |
 | `--media-allow-private-network` | `IGNIS_MEDIA_ALLOW_PRIVATE_NETWORK` | off | Needs `--vision-enabled`. Fetch image URLs on private, loopback and link-local addresses. |
 
@@ -52,7 +52,7 @@ settings, unless vision is named off for Flash-Next itself
 (`--qwen38flashnext-vision-enabled false`, its env var or its section of the
 config file), which wins ([Model switching](../api/model-switching.md)).
 The profile's residency is every model's: `host` under `rtx5090`,
-`device` under `rtxpro6000`. Every vision and media field also has a form for
+`device` under `rtxpro6000` and `dgx-spark`. Every vision and media field also has a form for
 one model alone, which needs that model's vision on:
 `--qwen38flashnext-vision-enabled --qwen38flashnext-vision-residency device`,
 or `vision: { qwen38flashnext: { enabled: true, residency: device } }` in a
@@ -185,7 +185,7 @@ envelope-wide image unless named: 10 MiB at a 1,024-token envelope, 40 MiB at
 (`--vision-residency`, `vision.residency`, `IGNIS_VISION_RESIDENCY`) says where
 a vision load keeps both:
 
-- **`device`** (the `rtxpro6000` profile's): in VRAM for the life of the load,
+- **`device`** (the `rtxpro6000` and `dgx-spark` profiles'): in VRAM for the life of the load,
   as every vision load before it. An image encodes at full speed, and the tower and the
   pool come out of the KV pool whether or not an image ever arrives. It is the
   choice for a card with VRAM to spare on a host short of RAM, and for the

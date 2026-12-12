@@ -2213,19 +2213,20 @@ The device memory a profile is shaped for, by NVML's total: 12 GB, below
 14 GiB (RTX 5070, RTX 4070 family 12 GB, RTX 3060 12 GB, RTX 3080 Ti; no
 lower bound, a smaller card is read as the class and refused by its plan),
 16 GB, 14 up to 20 GiB (RTX 5060 Ti / 5070 Ti / 5080, RTX 4060 Ti 16 GB /
-4080), 24 GB (RTX 3090, RTX 4090), 32 GB (RTX 5090), 96 GB (RTX PRO 6000)
-(ADR 0063, ADR 0098). Memory alone: the **GPU generation** is a separate axis
+4080), 24 GB (RTX 3090, RTX 4090), 32 GB (RTX 5090), 96 GB (RTX PRO 6000),
+and 128 GB, 112 to 144 GiB the CPU shares (DGX Spark, where the total is the
+system's) (ADR 0063, ADR 0098). Memory alone: the **GPU generation** is a separate axis
 that decides routes, never the class. It decides which artifact, how many
 lanes, which drafter and what context the profile defaults to.
 _Avoid_: GPU tier.
 
 **Profile**:
 A named bundle of hardware-shaped field defaults (`--profile`, built-in
-`rtx-12gb`, `rtx-16gb` (also accepted as `rtx50-16gb`), `rtx-24gb`, `rtx5090`
-or `rtxpro6000`, or a config file's `profiles:`):
+`rtx-12gb`, `rtx-16gb` (also accepted as `rtx50-16gb`), `rtx-24gb`, `rtx5090`,
+`rtxpro6000` or `dgx-spark`, or a config file's `profiles:`):
 below the config file, above the hardcoded defaults — a default, never an
 override. `auto`, the default, picks the built-in profile of the card's **card
-class** from NVML's total memory (ADR 0063); a named profile always wins. A
+class** from its total memory (ADR 0063); a named profile always wins. A
 profile may set the ladder's step too: `rtx-12gb` steps 16,384 (ADR 0098).
 
 **Adaptation**:

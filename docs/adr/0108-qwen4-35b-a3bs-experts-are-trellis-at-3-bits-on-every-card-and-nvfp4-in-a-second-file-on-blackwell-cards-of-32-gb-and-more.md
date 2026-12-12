@@ -32,6 +32,8 @@ the two files is the same bytes, the DFlash2 drafter apart.
   (#864): on an RTX 5080 and an RTX 5060 Ti, the 16 GB class's two ends, it wrote 23-27% slower alone and 31-32%
   slower four at once, its first token between 9% sooner and 3% later
   ([measured](../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
+  Where the CPU shares the card's memory (the DGX Spark, #965) it answers with the trellis file, which reads fewer
+  bytes a token: interim, the NVFP4 file not measured there.
   Each file stays loadable by its id where it loads.
 
 ## Considered Options

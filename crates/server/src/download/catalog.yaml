@@ -11,7 +11,7 @@
 # would.
 #
 # `card_class` is the smallest card class an entry loads on, in GB (12, 16,
-# 24, 32 or 96; ADR 0064, ADR 0098): a switch, a request, a start or a
+# 24, 32, 96 or 128; ADR 0064, ADR 0098): a switch, a request, a start or a
 # download naming an entry above the card's class is refused before anything
 # is torn down or fetched. `generation` (optional; ADR 0079) is the oldest GPU
 # generation an entry loads on, `ampere`, `ada` or `blackwell`, refused the

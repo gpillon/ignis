@@ -249,6 +249,7 @@ const CARDS: [(&str, GpuGeneration, CardClass); 9] = [
 fn card_of(generation: GpuGeneration, class: CardClass) -> CardReading {
     CardReading {
         total: u64::from(class.gb()) << 30,
+        unified_memory: class == CardClass::Gb128,
         name: format!("NVIDIA RTX ({generation}, {class})"),
         capability: generation.capability(),
         built_for: BuiltArchitectures::parse("86;120a").expect("the release's list parses"),
@@ -748,6 +749,7 @@ mod tests {
         assert!(page.contains("## rtx-16gb\n\n`--profile auto` picks it on a card of the 16 GB class: a total memory from 14 to under 20 GiB.\n"), "{page}");
         assert!(page.contains("## rtx5090\n\n`--profile auto` picks it on a card of the 32 GB class: a total memory from 28 to 40 GiB.\n"), "{page}");
         assert!(page.contains("## rtxpro6000\n\n`--profile auto` picks it on a card of the 96 GB class: a total memory from 88 to 104 GiB.\n"), "{page}");
+        assert!(page.contains("## dgx-spark\n\n`--profile auto` picks it on a card of the 128 GB class: a total memory from 112 to 144 GiB shared with the CPU.\n"), "{page}");
     }
 
     #[test]

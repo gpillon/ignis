@@ -57,14 +57,15 @@ ignis-server config patch --model-max-context 131072   # change the file in plac
 
 **Profiles.** `--profile <name>` / `IGNIS_PROFILE` / the file's `profile:`
 names a bundle of hardware-shaped defaults, below the file and above the
-built-in defaults. Five are built in, and the default, `--profile auto`,
+built-in defaults. Six are built in, and the default, `--profile auto`,
 picks one by the card's total memory as NVML reports it: under 14 GiB
 (a 12 GB card) `rtx-12gb`, from 14 GiB up to 20 GiB
 (a 16 GB card) `rtx-16gb`, from 20 GiB up
 to 28 GiB (an RTX 3090 or RTX 4090)
 `rtx-24gb`, 28 to 40 GiB (a 5090) `rtx5090`, 88 to 104 GiB
-(an RTX PRO 6000) `rtxpro6000`. A card of any other size, or a total NVML
-cannot read, is refused, naming `--profile` — at a start, and at `config
+(an RTX PRO 6000) `rtxpro6000`, and 112 to 144 GiB of memory the CPU shares (a
+DGX Spark, whose total is the system's, NVML having none) `dgx-spark`. A card of
+any other size, or a total that cannot be read, is refused, naming `--profile` — at a start, and at `config
 generate|print|patch` and `model list|download` too, which resolve exactly as a
 start would, except that the `model` commands need no card: to them a total
 NVML cannot read (no NVIDIA driver) is no card, as on a build without CUDA; a
@@ -101,6 +102,10 @@ the profile it resolved to. A build without CUDA has no card, so `auto` there is
   it drafts 7 tokens a round where the 5090 drafts 15: no window past
   7 is measured on this card yet. `--profile
   auto` picks it on this card; `--profile rtxpro6000` names it.
+- `dgx-spark` is the DGX Spark, whose 128 GB the CPU and the GPU share. 48 GiB of
+  headroom leave the host its part, the context pays before any expert leaves
+  the GPU, and every model gets 1,048,576 tokens
+  ([Profiles and defaults](../concepts/profiles.md#dgx-spark)).
 - `rtx-16gb` is the 16 GB class (RTX 5060 Ti 16 GB, 5070 Ti, 5080, and the
   RTX 4060 Ti 16 GB and RTX 4080): derived,
   not measured, since no 16 GB card exists in the project. The 27B at
@@ -203,7 +208,7 @@ Qwen4-35B-A3B's context to the profile; Flash-Next's make default names
 A file's `profiles: { <name>: { <group>: { … } } }` defines one for any other
 card. `auto` picks the class's profile by name, the lookup a named profile
 goes through, so a file whose `profiles:` redefines `rtx-16gb`, `rtx-24gb`,
-`rtx5090` or `rtxpro6000` replaces what `auto` picks for that class. A profile
+`rtx5090`, `rtxpro6000` or `dgx-spark` replaces what `auto` picks for that class. A profile
 called `none` or `auto` is refused when the file is read: both words mean
 something to `--profile`, so such a profile could never be reached.
 

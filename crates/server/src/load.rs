@@ -1118,6 +1118,7 @@ pub(crate) mod tests {
         let on = |major: u32, minor: u32| {
             let card = profile::Card::Read(profile::CardReading {
                 total: 24 << 30,
+                unified_memory: false,
                 name: "a test card".to_owned(),
                 capability: arch::ComputeCapability::new(major, minor),
                 built_for: arch::BuiltArchitectures::parse("86;120a").unwrap(),
@@ -1166,6 +1167,7 @@ pub(crate) mod tests {
         std::fs::write(&sidecar, "{}").expect("sidecar");
         let card = profile::Card::Read(profile::CardReading {
             total: 32 << 30,
+            unified_memory: false,
             name: "a test card".to_owned(),
             capability: arch::ComputeCapability::new(12, 0),
             built_for: arch::BuiltArchitectures::parse("86;120a").unwrap(),

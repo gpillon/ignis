@@ -551,6 +551,21 @@ impl CudaDevice {
         Ok((free, total))
     }
 
+    /// Whether device `device_id` shares the host's memory, one pool for
+    /// both (the DGX Spark), as NVML tells it: it supports no memory figure
+    /// for such a device. Read without creating a CUDA context.
+    pub fn shares_host_memory(device_id: i32) -> Result<bool> {
+        Self::require_driver()?;
+        let (mut free, mut total) = (0u64, 0u64);
+        match unsafe { crate::ffi::ignis_device_nvml_mem_info(device_id, &mut free, &mut total) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(fail(format!(
+                "ignis_device_nvml_mem_info({device_id}) failed; is NVML ({NVML_LIBRARY}, shipped with the driver) available?"
+            ))),
+        }
+    }
+
     /// The name (NVML's) and compute capability (the CUDA runtime's, as
     /// `(major, minor)`) of device `device_id`, read without creating a CUDA
     /// context (GitHub #457): what the start checks against

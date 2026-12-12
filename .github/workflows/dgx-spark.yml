@@ -112,17 +112,20 @@ jobs:
             cp LICENSE NOTICE "$NAME/"
             cp kernel/NOTICE "$NAME/NOTICE-kernel"
             cat > "$NAME/README.txt" <<EOF
-          ignis for the DGX Spark: an experimental build, never run on one.
-
-          Name a budget, always: the Spark has one memory for the CPU and the
-          GPU, and without --vram-budget-bytes the server plans on nearly all
-          of it and can leave the system none.
+          ignis for the DGX Spark: an experimental build, not a release.
 
             export LD_LIBRARY_PATH=\$PWD
-            ./ignis-server --profile rtx-24gb --vram-budget-bytes 24G --model-id qwen3.8-27b-16g
+            ./ignis-server model download qwen4-35b-a3b
+            ./ignis-server --model-id qwen4-35b-a3b
 
-          --profile auto is refused: the memory is no card class it knows.
-          Speech to text is not available on this CPU.
+          The server recognizes the Spark by its memory and takes the
+          dgx-spark profile, which leaves 48 GiB to the system; the start's
+          log line ignis.config.source names it. To give the model less, add
+          --vram-budget-bytes 32G.
+
+          One model has run on a Spark so far, Qwen4-35B-A3B's trellis file,
+          which the name above answers with. What was measured and what is
+          missing: https://github.com/gpillon/ignis/issues/965
           EOF
             tar -czf "$NAME.tar.gz" "$NAME"
             sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"

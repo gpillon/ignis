@@ -719,6 +719,7 @@ fn the_solo_width_is_auto_unless_named_or_pinned_by_the_8x_class_profiles() {
     for (profile, qwen) in [
         ("rtx5090", SoloWidth::Auto),
         ("rtxpro6000", SoloWidth::Auto),
+        ("dgx-spark", SoloWidth::Auto),
         ("rtx-12gb", SoloWidth::Tokens(512)),
         ("rtx-16gb", SoloWidth::Tokens(1024)),
         ("rtx-24gb", SoloWidth::Tokens(2048)),
@@ -2691,7 +2692,7 @@ fn the_draft_round_costs_are_the_column_costs_unless_the_rtx5090_profile_or_the_
     let costs = |flags: &[&str]| config(flags).for_family(qwen4).unwrap().draft_round_costs;
     assert_eq!(costs(&["--profile", "rtx5090"]), Rtx5090);
     assert_eq!(config(&["--profile", "rtx5090"]).draft_round_costs, Linear, "the profile names them for Qwen4-35B-A3B");
-    for profile in ["none", "rtx-16gb", "rtx-24gb", "rtxpro6000"] {
+    for profile in ["none", "rtx-16gb", "rtx-24gb", "rtxpro6000", "dgx-spark"] {
         assert_eq!(costs(&["--profile", profile]), Linear, "{profile}");
     }
     assert_eq!(costs(&["--profile", "rtx5090", "--qwen435ba3b-spec-draft-round-costs", "linear"]), Linear);
@@ -5329,6 +5330,25 @@ fn auto_picks_the_profile_of_the_cards_class() {
     }
 }
 
+/// GitHub #965: a start on a DGX Spark with no profile and no budget named
+/// resolves `dgx-spark`, by its size and its shared memory: every model fits,
+/// and a load's budget is the memory free at start less 48 GiB. Without the
+/// shared memory the same total names no class and the start is refused.
+#[test]
+fn auto_picks_dgx_spark_on_a_spark_and_leaves_the_host_48_gib() {
+    let spark = profile::testing::dgx_spark();
+    let config = on_card(&[], profile::Card::Read(spark.clone())).unwrap();
+    assert_eq!(config.basis.sources().profile_name, "dgx-spark");
+    assert!(config.basis.sources().profile_auto);
+    assert_eq!((config.card_class(), config.card_total_bytes()), (Some(profile::CardClass::Gb128), Some(spark.total)));
+    for family in field::FAMILIES {
+        let fitted = config.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}"));
+        assert_eq!(fitted.vram, VramMode::Derived { headroom_bytes: 48 << 30 }, "{family:?}");
+    }
+    let refused = on_card(&[], profile::Card::Read(profile::CardReading { unified_memory: false, ..spark })).unwrap_err().0;
+    assert!(refused.contains("is no card class") && refused.contains("--profile"), "{refused}");
+}
+
 /// GitHub #480: the 24 GB class covers 20 GiB up to, but not including, 28
 /// GiB of total memory, at a start's config resolution on either side of
 /// both its boundaries.
@@ -5402,7 +5422,7 @@ fn the_rtx_12gb_profile_serves_the_27b_on_one_lane_drafting_with_mtp() {
     let shape = crate::runtime::EngineShape::from(&s27);
     assert_eq!((shape.adapt_ladder.context_step, shape.solo_width()), (16_384, 512), "the load's shape carries them");
     // Every other class keeps the 65,536-token step.
-    for profile in ["rtx-16gb", "rtx-24gb", "rtx5090", "rtxpro6000"] {
+    for profile in ["rtx-16gb", "rtx-24gb", "rtx5090", "rtxpro6000", "dgx-spark"] {
         assert_eq!(config(&["--profile", profile]).adapt_ladder(), Ladder::default(), "{profile}");
     }
     // Flash-Next starts under it with nothing of the 27B's, the step passed
@@ -5551,6 +5571,7 @@ fn auto_on_a_5090_resolves_exactly_as_rtx5090_does() {
 fn card_of(gib: f64, name: &str, (major, minor): (u32, u32), built_for: &str) -> profile::Card {
     profile::Card::Read(profile::CardReading {
         total: (gib * GIB_F) as u64,
+        unified_memory: false,
         name: name.to_owned(),
         capability: arch::ComputeCapability::new(major, minor),
         built_for: arch::BuiltArchitectures::parse(built_for).unwrap(),
@@ -6323,6 +6344,7 @@ fn the_refusal_of_a_card_of_no_class_spells_every_boundary() {
         "24 GB from 20 to under 28 GiB",
         "32 GB from 28 to 40 GiB",
         "96 GB from 88 to 104 GiB",
+        "128 GB from 112 to 144 GiB shared with the CPU",
     ] {
         assert!(err.contains(bounds), "{bounds}: {err}");
     }

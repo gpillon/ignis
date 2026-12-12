@@ -103,6 +103,7 @@ with, under `--profile auto`:
 | 24 GB | `rtx-24gb` | DFlash2, 7 draft tokens |
 | 32 GB | `rtx5090` | DFlash2, 15 draft tokens |
 | 96 GB | `rtxpro6000` | DFlash2, 7 draft tokens |
+| 128 GB, shared with the CPU | `dgx-spark` | DFlash2, 7 draft tokens |
 
 Either drafter can be named on any class: `--spec-backend mtp` on the larger
 ones, and on `rtx-12gb` `--qwen38-spec-backend dflash2` (at the profile's 7)

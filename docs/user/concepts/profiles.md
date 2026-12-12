@@ -27,18 +27,19 @@ counts as unset.
 
 Choose a profile with `--profile <name>`, `IGNIS_PROFILE`, or `profile:` in the
 config file. With none of them the profile is `auto`: the start reads the
-card's total memory from NVML and takes the built-in profile of its class,
+card's total memory and takes the built-in profile of its class,
 `rtx-12gb` under 14 GiB,
 `rtx-16gb` from 14 GiB up to 20 GiB, `rtx-24gb` from
 20 GiB up to 28 GiB, `rtx5090` from
-28 to 40 GiB, `rtxpro6000` from 88 to 104 GiB. The log line
+28 to 40 GiB, `rtxpro6000` from 88 to 104 GiB, and `dgx-spark` from 112 to
+144 GiB where the CPU shares the card's memory. The log line
 `ignis.config.source` names the profile chosen and
 the total it was chosen by. To skip the layer entirely and run on the hardcoded
 defaults, name `none`. A name that is not defined is refused with the list of
 the ones that are.
 
 :::caution
-Under `auto`, a card of any other size, or a total NVML cannot read, is
+Under `auto`, a card of any other size, or a total that cannot be read, is
 refused, naming `--profile`: name the profile that fits the card, or `none`. A
 build without CUDA has no card, so `auto` there is `none`.
 :::
@@ -85,6 +86,8 @@ class's memory;
 `rtx-24gb` takes the 5090's values for the 27B but its draft window, at a
 context measured on the 5090 held to a 24 GiB budget, and from 0.12.0 the
 5090's values for Qwen4-35B-A3B, provisional, from the plan alone.
+`dgx-spark`'s memory values follow from the machine, and its speeds' are
+starting points: one model has run there.
 
 ### `rtx5090`
 
@@ -298,6 +301,49 @@ Why each:
   turns them on for the 27B; its eight lanes hold all twelve mixes, the
   plan's line for their graphs 66 MiB, as on `rtx5090`. Neither the window
   past 7 nor the mixed rounds are measured on this card.
+
+### `dgx-spark`
+
+The DGX Spark and the other machines of its chip (GB10: compute capability
+12.1, 48 SMs), whose 128 GB of memory the CPU and the GPU share. `auto` picks
+it by both, the size and the shared memory, never by the card's name; a card of
+that size with a memory of its own is no class. No release runs there yet
+([DGX Spark](../guides/dgx-spark.md)).
+
+| Field | 27B | Flash-Next | Qwen4-35B-A3B |
+|---|---|---|---|
+| Context | 1,048,576 | 1,048,576 | 1,048,576 |
+| Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled`, tower and pool in VRAM | on, tower and pool in VRAM |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, 2 draft tokens |
+| Decode lanes | 8 (the default) | 8 | 8 |
+| Prefill chunk | 2,048 | 2,048 | 2,048 |
+| VRAM headroom | 48 GiB | 48 GiB | 48 GiB |
+| N-gram hot rows | not applicable | `auto` | `auto` |
+| Context priority (`vram.context_priority`) | not applicable | 0 | 0 |
+
+Why each:
+
+- **48 GiB of headroom.** The VRAM plan and the host plan each count the memory
+  free at start as theirs, and here it is the same memory. What the budget
+  leaves out is therefore the host's part of the load, the system's and your
+  other programs'. Flash-Next sizes it: its n-gram table (28.8 GB), its other
+  host lines and the margin take about 36 GB. A `--vram-budget-bytes` you name
+  replaces it.
+- **The context pays before the experts.** An expert kept in host RAM takes its
+  bytes twice in the one memory and frees none, so a Spark short of memory
+  shortens the context first, Flash-Next's too.
+- **Vision in VRAM.** A host copy of the tower is in the same memory, and is
+  copied again for each image.
+- **`auto` n-gram hot rows.** The headroom has room for either model's whole
+  table. `--qwen38flashnext-ngram-hot-bytes 2G` gives back 27 GB of
+  Flash-Next's and reads the other rows from the disk.
+- **Chunks, drafters and lanes** are starting points. Qwen4-35B-A3B's trellis
+  file has run with these values, the one model that has; a 2,048-token chunk
+  is shorter than Flash-Next's on the 5090, so that a lane that writes waits
+  less for it on 48 SMs.
+- **The trellis file for `qwen4-35b-a3b`.** It reads fewer bytes a token than
+  the NVFP4 file, which loads by its id
+  ([its two files](models-and-artifacts.md#its-two-files)).
 
 ### `rtx-16gb`
 

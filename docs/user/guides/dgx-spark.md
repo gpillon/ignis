@@ -1,137 +1,95 @@
 ---
-title: "Why not DGX Spark?"
-description: "Why ignis does not target the DGX Spark (GB10, SM121)."
+title: "DGX Spark"
+description: "Ignis on the DGX Spark (GB10): what has run, how to start it, how its one memory is planned, and what is missing."
 sidebar:
   order: 30
 ---
 
-Ignis targets NVIDIA RTX cards: every model on an **RTX 5090** or an **RTX PRO
-6000**, both compute capability 12.0, and the 27B on the 16 GB RTX 50 cards and
-the RTX 3090 too ([What it runs on](../start/index.md#what-it-runs-on)). The DGX
-Spark is the obvious question — a Blackwell GPU with native NVFP4, 128 GB of
-memory, on a desk. Why is it not on the list?
-
-## The goal is speed, for coding
-
-Ignis was built for one job: to be a **very fast** local engine for coding
-agents. An agent does not read one long answer. It works in loops: read a file,
-call a tool, wait for the result, think, call the next tool, and one main agent
-often has a handful of subagents doing the same thing on the same card. Every
-turn waits on the model, and the waits add up. For this workload the numbers
-that matter are how fast each lane decodes and how fast a long prompt is
-prefilled. How big a model fits comes second.
-
-Those numbers come from memory bandwidth, and that is where the Spark falls
-short of the target:
+The DGX Spark is becoming a card ignis supports
+([#965](https://github.com/gpillon/ignis/issues/965)). **No release runs on it
+yet**: a release is built for x86-64 and compute capabilities 8.6 and 12.0, and
+the Spark is `aarch64` and 12.1. What exists is an experimental build, and one
+model measured on one Spark.
 
 |                    | RTX 5090      | DGX Spark (GB10)          |
 |--------------------|---------------|---------------------------|
 | Memory bandwidth   | ~1,792 GB/s   | ~273 GB/s                 |
 | Streaming multiprocessors | 170    | 48                        |
-| Memory             | 32 GB GDDR7   | 128 GB LPDDR5x, unified   |
+| Memory             | 32 GB GDDR7   | 128 GB LPDDR5x, shared with the CPU |
 
-Ignis's decode round is weight streaming at the card's bandwidth: on a 5090 it
-is 15.81 ms of device time with the backbone GEMM at roofline (see the
-[decode round](../why-ignis/decode-round.md)). A round that is bound by
-bandwidth gets slower in step with the bandwidth, so the same round on a Spark
-would take roughly **6.5× longer, around 100 ms instead of 16**. Prefill leans
-on compute, and with a bit more than a quarter of the SMs it would likely be
-**around 3.5× slower**. For an interactive coding loop, that is probably not
-enough. It would be a different product, not a slower version of this one.
+Writing is bound by how fast the weights are read, and reading a long prompt
+mostly by compute, so a Spark is slower than an RTX 5090 at both. What it has
+is room: models and conversations that a 32 GB card cannot hold.
 
-## But the road is not closed
+## Start it
 
-That is an estimate, not a measurement. Nobody has run Ignis on a Spark, and a
-few things argue against dismissing it too quickly:
+```sh
+./ignis-server --model-id qwen4-35b-a3b
+```
 
-- **128 GB changes the budget.** On a 5090 the KV cache, the retained
-  conversations and the vision workspace all fight over 32 GB. On a Spark they
-  would have about four times the room: longer contexts, more retained state,
-  and no need for a host-RAM spill tier.
-- **Speculation earns more where bandwidth is scarce.** DFlash2 turns one pass
-  over the weights into several accepted tokens. The fewer bytes per second a
-  machine has, the more each accepted draft token is worth. How much of the
-  gap it would close is unknown.
-- **Throughput can matter more than latency.** A quiet, always-on box running
-  background agents cares more about total tokens across all lanes than about
-  how fast any single lane answers.
+With no profile and no budget named, the server recognizes the machine by its
+128 GB and by the memory being the CPU's too, takes the
+[`dgx-spark` profile](../concepts/profiles.md#dgx-spark), and loads the trellis
+file of Qwen4-35B-A3B. The model must be on disk, or the server asks to fetch
+it ([Get a model](models.md)).
 
-So the Spark is not a target today, and the argument above says it probably
-should not be the main one. Still, it is worth exploring, and the first
-measurement on real hardware would settle more than any further reasoning.
+## One memory, planned as two
 
-## Preventive technical exploration
+On a card with a memory of its own, the [VRAM plan](../concepts/vram-plan.md)
+and the [host plan](../configuration/host-ram.md) share nothing. On a Spark they
+divide the same 128 GB, and each would count what is free at start as its own.
+So the profile leaves 48 GiB out of the GPU's budget (`vram.headroom_bytes`),
+for the host's part of a load, the system and your other programs:
 
-What follows is a reading of the code at v0.3.1, done without a Spark and
-without running anything. It lists what would stop Ignis on a Spark and
-roughly what fixing each thing would take. Nothing here has been verified on
-hardware.
+| With 123 GB free at start | GPU budget | Host's part | Left |
+|---|--:|--:|--:|
+| Qwen4-35B-A3B | 72 GB | 14 GB | 37 GB |
+| Qwen3.8-27B | 72 GB | 7 GB | 44 GB |
+| Flash-Next | 72 GB | 33 GB | 18 GB |
 
-### What blocks it today
+These are the plans' own figures, not measurements on a Spark. What a model
+does not need of its budget holds conversations.
 
-1. **GPU architecture.** The kernel leaf is compiled for `120a` unless
-   `IGNIS_CUDA_ARCHITECTURES` names more
-   ([`kernel/CMakeLists.txt`](../../../kernel/CMakeLists.txt),
-   [building](../contributing/building.md#other-card-architectures)). GB10 is
-   compute capability 12.1. Code built for an `a` target, whether machine code
-   or PTX, runs only on that exact capability, so a default build would fail to
-   load any kernel on a Spark. The build steps are the same two scripts,
-   [`kernel/build.sh`](../../../kernel/build.sh) and `kernel/build.ps1`, with
-   the knob set to `121a`, or to `120a;121a` for one binary that covers both
-   the RTX 50 cards and the Spark:
+- **Free memory is read from the system** (`MemAvailable` in `/proc/meminfo`),
+  because NVML has no figure for this memory. It counts the page cache the
+  system can give back.
+- **To use less**, name a budget: `--vram-budget-bytes 32G`. It replaces the
+  headroom.
+- **Flash-Next needs about 104 GB free at start** for every expert in the GPU's
+  part and a whole 1,048,576-token conversation. With less, its context is
+  shortened; below about 100 GB some of its experts are kept twice in the one
+  memory, which is slow and frees nothing. `--qwen38flashnext-ngram-hot-bytes 2G`
+  with `--qwen38flashnext-vram-headroom-bytes 24G` asks for about 78 GB, and
+  reads the rest of its n-gram table from the disk.
 
-   ```bash
-   IGNIS_CUDA_ARCHITECTURES='121a' bash kernel/build.sh
-   IGNIS_CUDA_ARCHITECTURES='120a;121a' bash kernel/build.sh
-   ```
+## What was measured
 
-   On Windows, set `$env:IGNIS_CUDA_ARCHITECTURES` before running
-   `kernel\build.ps1`. The knob needs an arch-specific Blackwell entry (`120a`
-   or `121a`): without one, the configure step stops with an error that names
-   it. Both values pass CMake's configure step today (checked with CUDA 13.1,
-   configure only, nothing compiled), so the build files need no edit. No Spark
-   has run the result. The architecture-specific instructions the kernels use are the block-scaled
-   FP4 MMA (`mma.sync…kind::mxf4nvf4.block_scale`,
-   [`common/mma.cuh`](../../../kernel/vendor/src/ops/common/mma.cuh)), TMA bulk
-   tensor copies and `setmaxnreg`
-   ([`nvfp4_w4a4_tma.cuh`](../../../kernel/vendor/src/ops/linear/nvfp4/nvfp4_w4a4_tma.cuh)).
-   All of them are expected to exist on `121a`, but only a compile can confirm
-   `setmaxnreg`.
-2. **CPU architecture.** The Spark is ARM (`aarch64`). The release workflow,
-   the [`Containerfile`](../../../Containerfile) and
-   [`mk/os/linux.mk`](../../../mk/os/linux.mk) all name
-   `x86_64-unknown-linux-gnu`. In the Makefile the triple can be overridden
-   (`TARGET_TRIPLE ?=`). The Rust code uses no x86 intrinsics, and the build
-   script links from `$CUDA_HOME/lib64`, which ARM installs of CUDA also
-   provide, so a native build on the Spark looks plausible. There is no ARM
-   release archive or container image.
+Qwen4-35B-A3B's trellis file, MTP with 2 drafts, one request at a time, on one
+Spark, 2026-12-11, with `ignis-bench small-card`, one run:
 
-### What would likely stop it at startup
+| | |
+|---|--:|
+| Writing code, long replies, median | 121 tok/s |
+| Short replies, median | 98 tok/s |
+| First token, 8,192-token prompt | 2.8 s |
+| First token, 65,536-token prompt | 12.8 s |
 
-3. **NVML memory query.** At load time the server reads the free memory
-   through `nvmlDeviceGetMemoryInfo` before it creates the CUDA context
-   (GitHub #210), and it refuses to start if that call fails
-   (`VRAM budget: free memory is unreadable`,
-   [`crates/server/src/runtime.rs`](../../../crates/server/src/runtime.rs)). On
-   the Spark's unified memory, NVML reportedly does not report memory at all,
-   and `nvidia-smi` shows it as "Not Supported". A fallback is needed there.
-   `cudaMemGetInfo` is the obvious candidate, but on unified memory it is
-   imprecise too, because it does not count page cache the OS could reclaim.
+Nothing else has run there: not the 27B, Flash-Next, the NVFP4 file, the image
+model, nor several requests at once.
 
-### What works but means the wrong thing
+## What is missing
 
-4. **The memory plan assumes a discrete card.** The VRAM budget (#210) and the
-   KV arena in pinned host RAM (#213) treat device memory and host memory as
-   two separate pools. On a Spark they are the same LPDDR5x: moving KV pages
-   "to RAM" frees nothing and costs copies. A unified-memory mode would plan
-   one pool and switch the spill tier off.
-5. **Launch shapes tuned on 170 SMs.** Two vendored launchers read the SM count
-   at runtime (the GDN gating projection plan and GQA prefill attention). Other
-   grid shapes were tuned on a 5090. On 48 SMs that affects speed, not
-   correctness.
+- An arm64 release archive and container image.
+- The drafters, the lanes and the prefill chunks measured on a Spark: the
+  profile's are starting points.
+- One plan for the one memory: today experts and KV pages that do not fit are
+  still moved "to RAM", which frees nothing here.
 
-### The smallest port
+[#965](https://github.com/gpillon/ignis/issues/965) tracks each. To build it
+yourself, compile the kernels for the Spark's architecture, on the machine or
+on any arm64 Linux with CUDA 13.1
+([building](../contributing/building.md#other-card-architectures)):
 
-Four pieces: a `121a` build target (the knob above), an `aarch64` build, an NVML fallback, and a
-unified-memory mode in the memory plan. None of them is large, but none of them
-can be checked without a Spark to run on.
+```bash
+IGNIS_CUDA_ARCHITECTURES='121a' bash kernel/build.sh
+```

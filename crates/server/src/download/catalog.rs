@@ -380,15 +380,20 @@ impl Catalog {
     pub fn answering(&self, requested: &str, card: Option<&CardReading>) -> Result<Option<&CatalogEntry>, CardRefusal> {
         if self.is_family_name(requested) {
             // A family's name has no entry of its own: the entries answering to
-            // it that the card loads, the largest class first and in it the
-            // declared default (spec #842), else the refusal of the one that
-            // asks least.
+            // it that the card loads, the largest class first (the smallest
+            // where the CPU shares the memory, below) and in it the declared
+            // default (spec #842), else the refusal of the one that asks least.
             let fits = |entry: &&CatalogEntry| card.and_then(|card| entry.refusal_on(card)).is_none();
             // On a card whose generation is unknown no entry is refused by generation (ADR 0079), yet an
             // entry that states one needs it: the entries that state none come first, and the others
             // answer only where none of those fits (#919).
             let unknown = card.is_some_and(|card| card.generation().is_none());
-            let chosen = self.answering_family_name(requested).filter(fits).max_by_key(|entry| (unknown && entry.generation.is_none(), entry.card_class, entry.default));
+            // Where the CPU shares the card's memory (the DGX Spark), the smallest class comes first: its
+            // file reads the fewest bytes a token, and that memory's bandwidth is what bounds writing
+            // there, not the room a larger class's file needs (GitHub #965).
+            let shared = card.is_some_and(|card| card.unified_memory);
+            let rank = |class: Option<CardClass>| class.map_or(0, |class| i64::from(class.gb())) * if shared { -1 } else { 1 };
+            let chosen = self.answering_family_name(requested).filter(fits).max_by_key(|entry| (unknown && entry.generation.is_none(), rank(entry.card_class), entry.default));
             return match chosen {
                 Some(entry) => Ok(Some(entry)),
                 None => Err(card.and_then(|card| self.family_refusal(requested, card)).expect("a card refused every entry answering to the name")),
@@ -1094,7 +1099,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{sixteen_over_thirty_two, thirty_two, SIXTEEN};
     use super::*;
-    use crate::config::profile::testing::{on, reading, rtx_3090, rtx_4090, rtx_5090, twelve_gb_cards};
+    use crate::config::profile::testing::{dgx_spark, on, reading, rtx_3090, rtx_4090, rtx_5090, twelve_gb_cards};
 
     /// The revision Qwen4-35B-A3B's NVFP4 file is pinned at (GitHub #851),
     /// written once for the tests that pin it: its entry's and its license
@@ -2383,6 +2388,24 @@ mod tests {
         let stated = Catalog { entries };
         let named = stated.answering("qwen4-35b-a3b", Some(&card)).map(|found| found.map(|entry| entry.id.as_str()));
         assert_eq!(named, Ok(Some("qwen4-35b-a3b-nvfp4")), "every entry states a generation: today's choice");
+    }
+
+    /// GitHub #965: where the CPU shares the card's memory the family's name
+    /// answers with the trellis file, the smaller class's, which reads fewer
+    /// bytes a token; the NVFP4 file still loads by its own id. The same
+    /// card with a memory of its own answers with the NVFP4 file, as an RTX
+    /// PRO 6000 does.
+    #[test]
+    fn qwen4_35b_a3bs_name_answers_with_the_trellis_file_where_the_cpu_shares_the_memory() {
+        let catalog = Catalog::built_in();
+        let spark = dgx_spark();
+        let named = |card: &CardReading| catalog.answering("qwen4-35b-a3b", Some(card)).map(|found| found.map(|entry| entry.id.as_str()));
+        assert_eq!(named(&spark), Ok(Some("qwen4-35b-a3b-trellis-3bpw")));
+        for id in ["qwen4-35b-a3b-trellis-3bpw", "qwen4-35b-a3b-nvfp4", "qwen3.8-flash-next", "qwen3.8-27b"] {
+            assert_eq!(catalog.unavailable(id, Some(&spark)), None, "{id}");
+            assert_eq!(catalog.answering(id, Some(&spark)), Ok(None), "{id}: by its own id");
+        }
+        assert_eq!(named(&CardReading { unified_memory: false, ..spark }), Ok(Some("qwen4-35b-a3b-nvfp4")));
     }
 
     /// Spec #842: a family's name answers with the card class's declared
