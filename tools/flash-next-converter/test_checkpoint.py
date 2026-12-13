@@ -77,6 +77,9 @@ def test_the_abliterated_checkpoint_is_qwen4_35b_a3bs_family_read_from_its_own_r
     checkpoint.write_frontend(str(tmp_path), derived, read)
     assert sorted(asked) == sorted(checkpoint.FRONTEND)          # every frontend file sits at its root
     assert not [p for p in asked if p.startswith("abliterated-patch-all")]
+    # a config of other dimensions is refused as the published model's is, by the ones that differ
+    assert "experts 512, not 256" in derived.geometry.differences(checkpoint.Geometry.of(config("qwen3_8_flash_next.json")))
+    assert derived.geometry.differences(checkpoint.Geometry.of(config("qwen4_35b_a3b.json"))) == ""
 
 
 def test_a_variant_has_no_directory_of_its_own(monkeypatch):

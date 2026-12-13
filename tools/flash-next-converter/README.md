@@ -133,15 +133,24 @@ F:/ai/ngram-venv/Scripts/python.exe tools/flash-next-converter/source_diff.py --
   place of the download once it is whole; `--only <file>` compares one file's tensors, so that its two copies can be
   deleted before the next pair is downloaded.
 
+On this checkpoint it exits 3. Of its 1,466 tensors 118 are not the base's: 87 of the four kinds, all in layers 3 to
+31 (the attention output in the 8 layers that have one, the GDN output in the other 21, both down projections in all
+29), and the 31 `mtp.*` tensors. Those 31 are not the abliteration's: they are, byte for byte, the MTP head
+`Qwen/Qwen4-35B-A3B` holds from `c93e56b88723044caa5fb44d752795e41f7a0cc8`, a later revision than the one the
+published file is converted from. The pass reads no `mtp.*` tensor, and the file holds the published file's MTP head
+(below), so the pass went on from there.
+
 The container is packed under a weights id of its own, which is what tells its weights from the published model's:
 
 ```
 ignis-artifact-pack --family qwen4-35b-a3b --work <out>/work --weights-id trellis-3p0-fp8rows-q4g32-abliterated-ab982bc
 ```
 
-The MTP head, the vision tower and the DFlash2 drafter are not converted again: their source tensors are the
-published model's, and `ignis-artifact-file repack --main <container> --parts-of <the published model's .ignis>`
-carries them into the new file as they are.
+The MTP head, the vision tower and the DFlash2 drafter are not converted again:
+`ignis-artifact-file repack --main <container> --parts-of <the published model's .ignis>` carries the published
+file's into the new file as they are. The vision tower's source tensors are the published model's. The MTP head's
+are not (above): the file holds the head the published file holds, not the one this checkpoint stores. The head and
+the drafter were made for the published weights, and neither was measured on the abliterated ones.
 
 ## Departures from the study
 

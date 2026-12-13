@@ -19,7 +19,8 @@
 //! the parts loaded on their own of a `.ignis` model of the same family and
 //! other weights, each as it is with what its conversion recorded: an
 //! abliteration's file holds the published model's MTP head, vision tower and
-//! drafter (GitHub #962). `join` writes a model's files
+//! drafter (GitHub #962), whatever the abliterated checkpoint stores for
+//! them: nothing checks those parts against it. `join` writes a model's files
 //! as one and `split` as several: `--parts` puts each part in a file of its
 //! own, `--piece-mib` cuts pieces of at most that size. ignis loads a model
 //! from any of these, so neither is ever needed to load one. `add` writes a

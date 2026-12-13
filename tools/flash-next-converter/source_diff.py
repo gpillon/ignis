@@ -81,6 +81,7 @@ def main():
     ap.add_argument("--tensors", type=int, default=3, help="tensors compared at once")
     a = ap.parse_args()
     derived, base = checkpoint.CHECKPOINTS[a.derived], checkpoint.CHECKPOINTS[a.base]
+    os.makedirs(a.state, exist_ok=True)
     theirs = fetch.Source(os.path.join(a.state, "derived"), derived.repo, derived.revision, weights_dir=a.derived_dir)
     ours = fetch.Source(os.path.join(a.state, "base"), base.repo, base.revision, weights_dir=a.base_dir)
     if theirs.index != ours.index:
