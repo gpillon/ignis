@@ -28,6 +28,7 @@
 #include "hc_prefill.h"
 
 #include "../fp8_linear_internal.cuh"
+#include "../launch_plan.h"
 #include "../moe_common.cuh"
 #include "../process_environment.h"
 
@@ -60,6 +61,8 @@ template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int MIN_CTAS_, int BK
 
 // mix_down's tile and mix_up's (the sweep above).
 using DownTile = Tile<32, 64, 2, 4, 4, 2, 128>;
+static_assert(DownTile::BM == launch_plan::kHcPrefillDownRows && DownTile::BN == launch_plan::kHcPrefillDownOutputs,
+              "launch_plan.h's hc_down_ctas counts this tile's CTAs");
 using UpTile = Tile<128, 128, 2, 4, 3, 2, 32>;
 // mix_up's tile: a warp's 32 columns are 8 hidden columns of each of the four streams.
 static_assert(UpTile::WARP_N == 32 && UpTile::NI == 4, "a thread's four n8 fragments are the four streams");

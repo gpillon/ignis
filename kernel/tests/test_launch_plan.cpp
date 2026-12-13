@@ -43,7 +43,7 @@ struct Card {
   lp::DeviceRecord record;
 };
 constexpr Card kCards[] = {{"RTX 5090", kRtx5090}, {"36-SM card", kCard36}};
-// Two cards below compute capability 9.0, whose prompt waves keep the rows they had before spec #954.
+// Two cards below compute capability 9.0: an L2 that holds almost no wave, and the 36-SM card's L2.
 constexpr Card kRtx3090{"RTX 3090", lp::DeviceRecord{82, 6ll << 20, 100 * 1024, 8, 6}};
 constexpr Card kRtx4060Ti{"RTX 4060 Ti", lp::DeviceRecord{34, 32ll << 20, 100 * 1024, 8, 9}};
 
@@ -57,7 +57,8 @@ std::string at(const Card &card, const std::string &what) { return std::string(c
 // times one 64-row score tile whose footprint -- a row's scores (4 bytes a block), queries (1 KiB) and
 // selection (2,051 tokens of 4 bytes), 4 x blocks + 9,228 bytes, and the lane's block keys (256 bytes a
 // block) -- fits 7/8 of the L2 (RTX 5090: 88,080,384 bytes; the 36-SM card: 29,360,128), one tile where
-// none does, at most the rows and what the scratch room holds (each of the queries' and the scores'
+// none does but one tile fits the whole L2, and the scratch's 256 rows where not even that fits (no wave then
+// spares a read of DRAM: GitHub #954), at most the rows and what the scratch room holds (each of the queries' and the scores'
 // buffers 256-byte aligned). The load's scratch keeps a 256-row wave at the load's bound. The prompt
 // score's tile (round 2 of #950) is an overlapped one where the SM's shared memory holds its CTA -- its
 // queries (1 KiB a row), two key stages (256 bytes a block) and the runtime's 1 KiB: the overlapped 64 x 32
@@ -89,12 +90,16 @@ void indexer_case() {
       {kCards[0], 16, 63488, kAny, 16, "a verify pass's 16 rows: all of them"},
       {kCards[1], 4, 63488, kAny, 4, "a round's 4 rows: all of them"},
       {kCards[0], 100, 16384, kAny, 100, "a chunk's last 100 rows: all of them"},
-      // Below compute capability 9.0: 256 rows at least, though a 6 MiB L2 holds one tile's or none's.
-      {kRtx3090, 2048, 4096, kAny, 256, "16,384 tokens, 6 MiB of L2: the 256 rows of before"},
-      {kRtx3090, 2048, 63488, kAny, 256, "253,952 tokens, the keys alone past the L2: 256"},
-      {kRtx3090, 2048, 16384, 17039360, 256, "65,536 tokens in a scratch of one 256-row wave: 256"},
+      // 6 MiB of L2, 6,291,456 bytes, 7/8 of it 5,505,024.
+      {kRtx3090, 2048, 4096, kAny, 128, "16,384 tokens: 4,456,448 left; 128 rows take 3,278,336, 256 do not"},
+      {kRtx3090, 2048, 8192, kAny, 64, "32,768 tokens: 3,407,872 left; 64 rows take 2,687,744, 128 do not"},
+      {kRtx3090, 2048, 16384, kAny, 256, "65,536 tokens: a tile and the keys, 8,979,200 bytes, pass the L2: the scratch's 256"},
+      {kRtx3090, 2048, 63488, kAny, 256, "253,952 tokens, the keys alone past the L2: the scratch's 256"},
+      {kRtx3090, 2048, 63488, 34000000, 128, "253,952 tokens in a scratch of 34,000,000 bytes: 128 of the 256"},
       {kRtx3090, 16, 63488, kAny, 16, "a verify pass's 16 rows: all of them"},
-      {kRtx4060Ti, 2048, 63488, kAny, 256, "253,952 tokens: 256, where the 36-SM card of 12.0 takes one tile"},
+      // The L2 decides, not the compute capability: the 36-SM card's wave on the same 32 MiB.
+      {kRtx4060Ti, 2048, 63488, kAny, 64, "253,952 tokens: one tile, as on the 36-SM card"},
+      {kRtx4060Ti, 2048, 16384, kAny, 256, "65,536 tokens: 256, as on the 36-SM card"},
   };
   for (const auto &c : waves) {
     const int32_t got = lp::indexer_wave_rows(c.card.record, c.rows, c.blocks, 2051, c.room);
@@ -1001,17 +1006,49 @@ void hc8_down_plan_case() {
   expect(p.form == F::Square && p.split == 1, "compute capability 8.6: no wide form, whatever the clusters say");
 }
 
-// The mix's prompt wave (#958, round 3): the largest power of two up to 1,024, 64 at least, whose rows x 60 KiB fit
-// the L2. RTX 5090, 100,663,296 bytes: 1,024 x 61,440 = 62,914,560 fits. 36-SM card, 33,554,432 bytes: 1,024 rows
-// do not, 512 x 61,440 = 31,457,280 do.
+// The mix's prompt wave (#958, round 3; GitHub #954): the largest power of two from 1,024 down to 64 whose rows x
+// 60 KiB fit the L2, where the call's down product then puts at least 0.6 CTA on every SM; else 1,024. The L2:
+// 96 MiB holds 1,024 rows (62,914,560 bytes), 48 and 32 MiB 512 (31,457,280), 6 MiB 64 (3,932,160), 3 MiB none.
+// The down's CTAs at rank 256: the portable product 2 x rows / 128, the prefill kernels 4 x rows / 32, the 8-bit
+// ones 4 x rows / 64, split up to 8 until every SM has one.
 void hc_mix_wave_case() {
-  expect(lp::hc_mix_wave_rows(kRtx5090) == 1024, at(kCards[0], "HC mix wave: 1,024 rows"));
-  expect(lp::hc_mix_wave_rows(kCard36) == 512, at(kCards[1], "HC mix wave: 512 rows"));
-  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{}) == 1024, "an unknown L2 keeps 1,024 rows");
-  expect(lp::hc_mix_wave_rows(lp::DeviceRecord{36, 4ll << 20, 100 * 1024, 12, 0}) == 64, "a 4 MiB L2: 64 rows");
-  // Below compute capability 9.0, 1,024 rows whatever the L2 holds (an RTX 3090's took 64: 16 launches for one).
-  expect(lp::hc_mix_wave_rows(kRtx3090.record) == 1024, at(kRtx3090, "HC mix wave: 1,024 rows"));
-  expect(lp::hc_mix_wave_rows(kRtx4060Ti.record) == 1024, at(kRtx4060Ti, "HC mix wave: 1,024 rows"));
+  using P = lp::HcProducts;
+  constexpr int32_t kRank = 256;
+  constexpr Card kRtx5070Ti{"RTX 5070 Ti", lp::DeviceRecord{70, 48ll << 20, 100 * 1024, 12, 0}};
+  constexpr Card kSmallL2{"36 SMs, 3 MiB", lp::DeviceRecord{36, 3ll << 20, 100 * 1024, 12, 0}};
+  constexpr Card kUnknown{"a card that did not say", lp::DeviceRecord{}};
+  const struct {
+    const Card &card;
+    P products;
+    int32_t wave;
+    const char *what;
+  } cases[] = {
+      {kCards[0], P::EightBit, 1024, "8-bit: 1,024 rows fit"},
+      {kCards[0], P::Prefill, 1024, "BF16: 1,024 rows fit"},
+      {kCards[0], P::Portable, 1024, "portable: 1,024 rows fit, and no wave is longer"},
+      {kRtx5070Ti, P::EightBit, 512, "8-bit: 512 rows, 32 tiles x 4 = 128 CTAs"},
+      {kRtx5070Ti, P::Prefill, 512, "BF16: 512 rows, 64 CTAs on 70 SMs"},
+      {kCards[1], P::EightBit, 512, "8-bit: 512 rows, 32 tiles x 2 = 64 CTAs"},
+      {kCards[1], P::Prefill, 512, "BF16: 512 rows, 64 CTAs on 36 SMs"},
+      {kCards[1], P::Portable, 1024, "portable: 512 rows are 8 CTAs on 36 SMs"},
+      // 64 rows of the portable product are 2 CTAs on 82 SMs: 16 launches, each as long as one of 1,024 rows.
+      {kRtx3090, P::Portable, 1024, "portable: 64 rows are 2 CTAs on 82 SMs"},
+      {kRtx3090, P::EightBit, 1024, "INT8: 64 rows are 4 tiles x 8 = 32 CTAs on 82 SMs"},
+      {kRtx4060Ti, P::Portable, 1024, "portable: 512 rows are 8 CTAs on 34 SMs"},
+      {kRtx4060Ti, P::EightBit, 512, "INT8: 512 rows, 32 tiles x 2 = 64 CTAs, as on the 36-SM card"},
+      {kSmallL2, P::EightBit, 1024, "8-bit: not even 64 rows fit"},
+      {kUnknown, P::EightBit, 1024, "8-bit: an unknown L2"},
+      {kUnknown, P::Portable, 1024, "portable: an unknown L2"},
+  };
+  for (const auto &c : cases) {
+    const int32_t got = lp::hc_mix_wave_rows(c.card.record, c.products, kRank);
+    expect(got == c.wave, at(c.card, std::string("HC mix wave, ") + c.what + ": got " + std::to_string(got)));
+  }
+  // The CTAs the rule reads are the launches' own.
+  expect(lp::hc_down_ctas(kRtx3090.record, P::Portable, 1024, kRank) == 16, "portable down, 1,024 rows: 16 CTAs");
+  expect(lp::hc_down_ctas(kRtx5090, P::Prefill, 1024, kRank) == 128, "BF16 down, 1,024 rows: 128 CTAs");
+  expect(lp::hc_down_ctas(kRtx5090, P::Prefill, 1024, 320) == 160, "BF16 down at rank 320, 1,024 rows: 160 CTAs");
+  expect(lp::hc_down_ctas(kRtx5090, P::EightBit, 1024, kRank) == 256, "8-bit down, 1,024 rows: 64 tiles x 4");
 }
 
 // The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the

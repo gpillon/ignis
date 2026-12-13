@@ -3,8 +3,8 @@
 - Kind: experiment
 - Status: current
 - Observed: 2026-12-12
-- Last verified: 2026-12-12
-- Scope: Qwen4-35B-A3B, both files (`qwen4_35b_a3b.ignis` trellis, `qwen4_35b_a3b_nvfp4.ignis`, MTP head, hq-e8-2b) served on the RTX 5090 alone, main (`9dd6d52d`) against spec #954's tip (`834eba4e0`, see Evidence for four arms); the 16 GB plan is a VRAM budget; RTX 5060 Ti figures are projections
+- Last verified: 2026-12-13
+- Scope: Qwen4-35B-A3B, both files (`qwen4_35b_a3b.ignis` trellis, `qwen4_35b_a3b_nvfp4.ignis`, MTP head, hq-e8-2b) served on the RTX 5090 alone, main (`9dd6d52d`) against spec #954's tip (`834eba4e0`, see Evidence for four arms); the 16 GB plan is a VRAM budget; RTX 5060 Ti figures are projections; the trellis file on one RTX 3090 (`078ac060d`)
 - Topic: prefill
 - Related: https://github.com/gpillon/ignis/issues/954, https://github.com/gpillon/ignis/issues/961,
   [ADR 0082](../adr/0082-the-gate-is-kld-against-bf16-dflash2-on-against-off-and-the-loop-rate.md),
@@ -193,6 +193,37 @@ drafts against 65, sat 15.6 points from its 8-row reading, past ADR 0056's 10. I
 router route; the served reading above, on 70 times the drafts, shows no loss. The band is now read over a budget's cells
 together, where every budget of that run sits within 5.1 points.
 
+**An RTX 3090** (82 SMs, 6 MiB of L2, compute capability 8.6, 350 W, PCIe 4.0 x16, rented, 2026-12-13), the trellis
+file under `rtx-24gb`, the bench's bank texts, one request at a time, each build one start; with the defaults every
+expert is on the card. 0.12.0-beta.1 holds #926 and #937 and none of this spec. `512447238` holds the spec with the wave rule of
+#958's round 3, which read the L2 alone: 64-row waves there, 16 launches for one, each of 2 CTAs in the down product.
+`078ac060d` shortens a wave only where it fits the L2 and its down product still fills the card: 1,024 rows there.
+
+| seconds to the first token | 0.12.0-beta.1 | `512447238` | `078ac060d` |
+|---|--:|--:|--:|
+| 16,395 tokens, two texts | 4.050, 4.027 | 15.608 | 3.981, 3.971 |
+| 65,547 tokens | 16.841 | - | 16.576 |
+| 262,155 tokens | 87.593 | - | 82.058 |
+
+Writing 512 tokens, conversation, code and JSON: 129.2, 154.0 and 153.6 tokens a second on 0.12.0-beta.1, 130.7, 154.1
+and 153.6 on `078ac060d`. The levers a load already has, on `078ac060d`, one start each (the INT8
+copies and the wider spans' scratch take VRAM from the experts, so part of them comes from host memory there):
+
+| the load | 16,395 tokens | 65,547 tokens |
+|---|--:|--:|
+| the defaults (2,048-token spans) | 3.981 s | 16.576 s |
+| `--model-prefill-chunk-solo` 4096, 8192, 16384 | 3.980, 4.068, 4.237 s | 17.858, 16.560, 16.678 s |
+| the dense matrices and the shared expert on INT8 | 3.153 s | 13.084 s |
+| the same and the mixes on INT8 | 2.250 s | 9.564 s |
+| the same at 8,192-token spans | 2.217 s | 9.083 s |
+| the experts on their f16 kernels (`IGNIS_MOE_PREFILL=f16`) | 4.220 s | 17.211 s |
+| the vendored gated delta net (`IGNIS_GDN_PREFILL=vendored`) | 4.174 s | 17.199 s |
+| `--speed-options on` (there the six-bit dense matrices alone) | 4.461 s | 18.376 s |
+
+With the speed options on it writes 206.0, 247.2 and 248.1 tokens a second. Traced on the 16,395 tokens, the kernels
+sum to 4,060 ms: the portable FP8-by-BF16 product (`fp8_mma_kernel`) is 2,550 of them, the experts' two products
+572, the sparse attend 253. The heaviest of its grids is the mixes' down product, 16 CTAs on 82 SMs.
+
 ## Finding
 
 Observed: on the whole card the cold 65,536-token first token is 18.4% sooner on the trellis file (3.354 to 2.737 s)
@@ -266,6 +297,11 @@ rule above is read on the whole set a route serves, and holds on both files.
 
 ## Implications
 
+- A rule that reads one property of a card (its L2) is checked on a record that has little of it: the plan test holds
+  the wave on an RTX 3090's and an RTX 4060 Ti's records beside the RTX 5090's.
+- On an RTX 30 card the prompt's time is in one kernel, not in the width of a span: wider spans gain nothing there. INT8
+  products take 42-44% off it, at a quality measured only with every piece on INT8 (1.130x the prompt's KLD, past the
+  rule: [the products at 8 bits](2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md)).
 - The guide's first-token figures for Qwen4-35B-A3B come from the two tables above: whole card and 16 GB plan, both files,
   labelled as the RTX 5090 at the plan.
 - `model.prefill_solo_wait_ms` = 2,000 keeps a short request's longest wait between tokens where main has it
@@ -283,7 +319,8 @@ rule above is read on the whole set a route serves, and holds on both files.
 
 ## Limits and unknowns
 
-- Every number is the RTX 5090's on a PCIe Gen 3 host; the 16 GB plan is a budget on it. The RTX 5060 Ti column is a
+- Every number but the RTX 3090's is the RTX 5090's on a PCIe Gen 3 host; the 16 GB plan is a budget on it. The RTX 3090's
+  cells are one start each, and no RTX 40 card was read. The RTX 5060 Ti column is a
   projection by stage class with no L2 term, never a measurement.
 - Main's own starts differ by 2-3% between runs on the NVFP4 16 GB cells; spreads are in the bench's tables.
 - The speed-options cells with both builds on are not isolated (different texts).
@@ -295,3 +332,6 @@ rule above is read on the whole set a route serves, and holds on both files.
   probe that isolates its cause.
 - Done in #969: the NVFP4 file's climb after a load at the 16 GB plan, its next-span hint naming the first read's widths.
 - A question set larger than 281 for Flash-Next's GDN kernels.
+- [#971](https://github.com/gpillon/ignis/issues/971), on an RTX 30 card: the mixes' down product on tiles that give every SM
+  work, the same bits; and the KLD of each INT8 piece
+  alone, which the RTX 5090 can measure.

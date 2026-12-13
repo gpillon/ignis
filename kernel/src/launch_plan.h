@@ -48,6 +48,12 @@ struct Grid {
   uint32_t x = 1, y = 1, z = 1;
 };
 
+// Whether a launch of `ctas` CTAs puts the card to work: at least 0.6 CTA an SM, the share that picked the
+// fastest tile of each dense FP8 call of #822's sweep. Below it a launch of more CTAs takes about as long.
+inline bool fills_card(const DeviceRecord &d, uint64_t ctas) {
+  return ctas * 10 >= static_cast<uint64_t>(d.sms) * 6;
+}
+
 // ---- the QSA indexer (flash_next/indexer.cu) -------------------------------------------------------
 
 // The prompt score's tiles on the tensor cores (GitHub #950, round 2): a CTA's rows, the key blocks of each
@@ -87,20 +93,22 @@ inline constexpr int64_t kIndexerWaveL2Eighths = 7;
 // blocks number at most `blocks` and whose selections hold `width` tokens, in waves of this many, so that
 // the select reads from L2 the scores the score just wrote. The largest power of two times one score
 // tile whose footprint -- a row's scores (4 bytes a block), queries and selection (4 bytes a token), and
-// the lane's block keys (256 bytes a block) -- fits kIndexerWaveL2Eighths of the L2; one tile where none
-// does; never more than the rows, nor than `room` bytes of scratch hold of a wave's queries and scores
+// the lane's block keys (256 bytes a block) -- fits kIndexerWaveL2Eighths of the L2; where none does, one tile
+// if the whole L2 holds it, else the scratch's kIndexerScratchWaveRows: past the L2 a short wave reads its
+// scores from DRAM as a long one does, and only adds launches (GitHub #954: an RTX 3090's 6 MiB from ~45,000
+// tokens). Never more than the rows, nor than `room` bytes of scratch hold of a wave's queries and scores
 // (each buffer 256-byte aligned). A power of two, so that a read changes its waves a chunk (and with them
-// its prompt graph's nodes) a few times at most. Below compute capability 9.0 the wave is at least #931's 256
-// rows, where the L2 holds fewer: the rule is measured on the RTX 5090 alone, and an RTX 30 card's 6 MiB
-// would take one tile, four times the launches (GitHub #954).
+// its prompt graph's nodes) a few times at most. The score puts every SM to work at any wave: its grid spreads a
+// row tile's stages over the card (indexer_score_grid).
 inline int32_t indexer_wave_rows(const DeviceRecord &d, int32_t rows, int32_t blocks, int32_t width, int64_t room) {
   const auto aligned = [](int64_t bytes) { return (bytes + 255) / 256 * 256; };
   const auto bytes = [&](int64_t w) {
     return aligned(w * kIndexerQueryBytes) + aligned(w * 4 * static_cast<int64_t>(blocks));
   };
   const int64_t per_row = 4 * static_cast<int64_t>(blocks) + kIndexerQueryBytes + 4 * static_cast<int64_t>(width);
-  const int64_t budget = d.l2_bytes * kIndexerWaveL2Eighths / 8 - 256 * static_cast<int64_t>(blocks);
-  int32_t wave = d.major < 9 ? kIndexerScratchWaveRows : kIndexerScoreRows;
+  const int64_t keys = 256 * static_cast<int64_t>(blocks);
+  const int64_t budget = d.l2_bytes * kIndexerWaveL2Eighths / 8 - keys;
+  int32_t wave = kIndexerScoreRows * per_row + keys <= d.l2_bytes ? kIndexerScoreRows : kIndexerScratchWaveRows;
   while (wave < rows && 2 * wave * per_row <= budget && bytes(2 * wave < rows ? 2 * wave : rows) <= room) {
     wave *= 2;
   }
@@ -202,12 +210,10 @@ inline constexpr uint32_t kFp8LinearTileOutputs[kFp8LinearTiles] = {128, 64, 64}
 // the fastest tile of each dense FP8 call of #822's sweep, within noise.
 inline int32_t fp8_linear_tile(const DeviceRecord &d, uint32_t rows, uint32_t tokens) {
   constexpr uint32_t kTallest = 2;
-  constexpr uint64_t kFillTenths = 6;
-  const uint64_t sms = static_cast<uint64_t>(d.sms);
   for (int32_t t = 0; t < kFp8LinearTiles - 1; ++t) {
     const uint32_t bm = kFp8LinearTileTokens[t], bn = kFp8LinearTileOutputs[t];
     const uint64_t tiles = static_cast<uint64_t>((rows + bn - 1) / bn) * ((tokens + bm - 1) / bm);
-    if (bm <= kTallest * tokens && tiles * 10 >= sms * kFillTenths) return t;
+    if (bm <= kTallest * tokens && fills_card(d, tiles)) return t;
   }
   return kFp8LinearTile32x64;
 }
@@ -1461,25 +1467,47 @@ inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t ra
   return plan;
 }
 
+// The kernels a prompt call's two products run on (flash_next/hc.cu picks them): fn_linear's, counted on its
+// widest tile, the portable form's (fp8_linear_portable_grid), all that a card below compute capability 12.0
+// holds; hc_prefill.h's, whose down tile is below; hc_prompt8.h's 8-bit ones.
+enum class HcProducts : int32_t { Portable = 0, Prefill = 1, EightBit = 2 };
+inline constexpr int32_t kHcPrefillDownRows = 32;
+inline constexpr int32_t kHcPrefillDownOutputs = 64;
+
+// The CTAs of the down product's launch on a wave of `rows` rows; the up product's has more. The 8-bit ones' on
+// the square form: hc8_down_plan takes a wide one only where it leaves the busiest SM less work.
+inline int64_t hc_down_ctas(const DeviceRecord &d, HcProducts products, int32_t rows, int32_t rank) {
+  const auto ceil_div = [](int32_t a, int32_t b) { return static_cast<int64_t>((a + b - 1) / b); };
+  switch (products) {
+    case HcProducts::EightBit:
+      return ceil_div(rank, kHc8DownOutputs) * ceil_div(rows, kHc8DownRows) * hc8_down_split(d, rows, rank);
+    case HcProducts::Prefill:
+      return ceil_div(rank, kHcPrefillDownOutputs) * ceil_div(rows, kHcPrefillDownRows);
+    case HcProducts::Portable: break;
+  }
+  const Grid g = fp8_linear_portable_grid(d, false, static_cast<uint32_t>(rank), static_cast<uint32_t>(rows));
+  return static_cast<int64_t>(g.x) * g.y;
+}
+
 // GitHub #958, round 3: the rows of a mix's prompt wave (hc.cu), the scratch the load plans holding
 // kHcMixWaveRows (and the 8-bit kernels taking no more): the largest power of two up to it, 64 at least,
 // whose bytes the wave's norm moves through the L2 -- the residual read and written, y, the codes and the
 // normed rows, 60 KiB a row at Qwen4-35B-A3B's width -- fit the card's L2, so that the codes and normed rows
 // it writes are still there when the products read them. A MoE block's combine operands, read and zeroed
 // once, are not counted: on the RTX 5090, where with them a 1,024-row wave's 104 MiB pass its 96 MiB, #958's
-// timed session had 512-row waves 15% slower after a combine than 1,024-row ones. A card whose L2 is not
-// known keeps kHcMixWaveRows, and so does one below compute capability 9.0: its mixes run the BF16 or INT8
-// products of before #958, whose launch of 64 rows (2 CTAs of the down product) takes about as long as one of
-// 1,024, and an RTX 3090's 6 MiB gave 16 times the launches: its prompts read at a third of the speed
-// (GitHub #954).
+// timed session had 512-row waves 15% slower after a combine than 1,024-row ones. GitHub #954: only where the
+// down product of so short a wave still fills the card (fills_card), else kHcMixWaveRows, as where no wave
+// fits or the L2 is not known: a launch that leaves SMs idle takes as long as one of more rows, so shorter waves
+// only add launches. The RTX 3090's 6 MiB hold 64 rows, 2 CTAs of the portable down product on 82 SMs: 16
+// launches for one, and its prompts read at a third of the speed.
 inline constexpr int32_t kHcMixWaveRows = 1024;
+inline constexpr int32_t kHcMixWaveLeastRows = 64;
 inline constexpr int64_t kHcWaveRowBytes = 60 * 1024;
-inline int32_t hc_mix_wave_rows(const DeviceRecord &d) {
-  if (d.l2_bytes <= 0 || d.major < 9) return kHcMixWaveRows;
-  const int64_t per_row = kHcWaveRowBytes;
+inline int32_t hc_mix_wave_rows(const DeviceRecord &d, HcProducts products, int32_t rank) {
   int32_t wave = kHcMixWaveRows;
-  while (wave > 64 && wave * per_row > d.l2_bytes) wave /= 2;
-  return wave;
+  while (wave > kHcMixWaveLeastRows && wave * kHcWaveRowBytes > d.l2_bytes) wave /= 2;
+  const bool fits = wave * kHcWaveRowBytes <= d.l2_bytes;
+  return fits && fills_card(d, static_cast<uint64_t>(hc_down_ctas(d, products, wave, rank))) ? wave : kHcMixWaveRows;
 }
 
 // GitHub #958, round 4: the up product's tile of 128 rows, on the down's activation codes. A tile holds

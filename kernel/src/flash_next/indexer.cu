@@ -1577,7 +1577,7 @@ std::size_t select_scratch_bytes(const Geometry &g, int32_t rows, int32_t max_vi
 int32_t prompt_wave_rows(const Geometry &g, int32_t rows, int32_t max_blocks, std::size_t room) {
   static_assert(launch_plan::kIndexerQueryBytes == kMmaHeads * kHeadDim * sizeof(__nv_bfloat16),
                 "the plan's query row is the score's four heads of 128 BF16");
-  // With no current device the record stays empty: its L2 holds no wave beyond one tile.
+  // With no current device the record stays empty: its L2 holds no wave, and the plan gives the scratch's.
   launch_plan::DeviceRecord card;
   (void)launch_plan::current_device_record(&card);
   const int64_t room_bytes = room > static_cast<std::size_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(room);
