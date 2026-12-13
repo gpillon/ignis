@@ -41,15 +41,6 @@ inline int32_t verify_launch_rows(const Geometry &g, const Batch &batch) {
   return batch.verify != nullptr ? verify_launch_rows(g, batch.rows()) : 0;
 }
 
-// GitHub #933: whether a load of `g` runs ignis's own GDN prefill (kernel/src/gdn_prefill.h) where
-// its card's generation does, as the 27B's does (gdn_prefill::route_for_load's `model_takes_ours`):
-// Qwen4-35B-A3B's, whose prompt KLD decides it at the end of spec #926; not Flash-Next's, which
-// keeps the vendored chunked kernels until its own KLD and first token can run (GitHub #539).
-// IGNIS_GDN_PREFILL names either route on both.
-inline bool gdn_prefill_ours_by_default(const Geometry &g) {
-  return g.gdn_value_heads == kQwen4Heads.gdn_value_heads;
-}
-
 // GitHub #949: whether a load of `g` reads IGNIS_FN_PROMPT_UNION (program.h prompt_union_switch):
 // Qwen4-35B-A3B's, the one model whose prompt chunks attend over PromptRows (qsa_sparse.h); a
 // Flash-Next load never runs the Union form, so it never reads the switch or refuses its value.

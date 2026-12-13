@@ -37,8 +37,8 @@ balance per SM.
   within each regime of its legs (the finding says why its registered rule's second part failed there); and the
   full-vocabulary KLD against BF16
   stayed within its interval on both. The vendored kernels stay the leaf test's oracle and the other route of
-  `IGNIS_GDN_PREFILL=vendored|ours`, a switch for a measurement on every card, not a setting. Flash-Next keeps its
-  own vendored GDN layers.
+  `IGNIS_GDN_PREFILL=vendored|ours`, a switch for a measurement on every card, not a setting. Flash-Next took ignis's own kernels as its default
+  in 0.12.0 (GitHub #539).
 - **On 8.x these routes are the default, and the routes they replace stay one option away**:
   `--model-prefill-linear fp16` for the fused prefill, `--model-prefill-attention fp16` for the FP16 band. On sm_120
   the fused prefill and the FP8 band stay the routes, and the dense prefill and the integer band run there only when

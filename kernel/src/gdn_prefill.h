@@ -59,16 +59,14 @@ constexpr bool runs_by_default(int compute_capability_major) {
   return compute_capability_major == 8 || compute_capability_major == 12;
 }
 
-// The route a load takes (true: ours): `runs_by_default` for a model that takes ours where its
-// card's generation does (`model_takes_ours`: the 27B's and Qwen4-35B-A3B's GDN layers, GitHub
-// #933), the vendored kernels for one that does not (Flash-Next's, until its own KLD and first
-// token decide), unless the process environment's IGNIS_GDN_PREFILL names one, `ours` or
-// `vendored` -- a measurement switch (timing and KLD of both routes on one card), not an operator
-// setting, which names the route of all three models. Read from the operating system's environment
+// The route a load takes (true: ours): `runs_by_default` for every model (the 27B's, Qwen4-35B-A3B's
+// and Flash-Next's GDN layers, GitHub #933 and #539), unless the process environment's
+// IGNIS_GDN_PREFILL names one, `ours` or `vendored` -- a measurement switch (timing and KLD of both
+// routes on one card), not an operator setting, which names the route of all three models. Read from the operating system's environment
 // at each call (kernel/src/model.cu calls it once per load): on Windows the C runtime's getenv
 // holds a copy taken at start, which a later SetEnvironmentVariable (Rust's std::env::set_var)
 // does not reach. Throws std::invalid_argument, naming the variable, on any other value.
-bool route_for_load(int compute_capability_major, bool model_takes_ours = true);
+bool route_for_load(int compute_capability_major);
 
 // The prepare's products K K^T and Q K^T, over the same f16 normalized keys and queries: in fp32 on
 // the CUDA cores, the 27B's form, which its route keeps bit for bit; or on the tensor cores, f16 x

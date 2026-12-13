@@ -719,13 +719,13 @@ void require(bool ok, const std::string &what) {
 
 } // namespace
 
-bool route_for_load(int compute_capability_major, bool model_takes_ours) {
+bool route_for_load(int compute_capability_major) {
   switch (ignis::route_switch("IGNIS_GDN_PREFILL")) {
   case ignis::RouteSwitch::Ours: return true;
   case ignis::RouteSwitch::Vendored: return false;
   case ignis::RouteSwitch::Unset: break;
   }
-  return model_takes_ours && runs_by_default(compute_capability_major);
+  return runs_by_default(compute_capability_major);
 }
 
 std::size_t workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads, std::int32_t tokens) {
