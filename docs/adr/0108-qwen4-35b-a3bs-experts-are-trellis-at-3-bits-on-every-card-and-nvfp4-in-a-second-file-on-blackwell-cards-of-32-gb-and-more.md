@@ -24,6 +24,12 @@ the two files is the same bytes, the DFlash2 drafter apart.
     shortfall paid as the context priority says (ADR 0063); the cache's floor is the family's, a warning below it
     (ADR 0045).
   - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
+  - The uncensored file (`qwen4-35b-a3b-abliterated-nvfp4`, #963) keeps that checkpoint's experts but the down
+    projections its abliteration changed, of which no NVFP4 checkpoint is published. ignis encodes those from the
+    abliterated weights, weight-only, by the checkpoint's own export rule: on the published record's scales where
+    they fit the changed weights no worse than the weights' own maxima, on the maxima otherwise, and under the
+    published activation scales (`docs/formats/flash-next-layout.md` §15.2). It measures no activation: still no
+    calibration of our own.
 - **Each card's file, the owner's choice.** The family name `qwen4-35b-a3b` answers with the NVFP4 file on a
   Blackwell card of 32 GB or more, measured on the RTX 5090: a prompt's first token 15-18% sooner from 8,192 tokens
   up in every drafting arm, writing within -3 to +4%, the written tokens nearer BF16 and the prompt's further, and

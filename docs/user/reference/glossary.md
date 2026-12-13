@@ -64,8 +64,8 @@ one a catalog entry loads on. An entry above the card is refused before anything
 is unloaded or fetched. See [models and artifacts](../concepts/models-and-artifacts.md)
 and [profiles](../concepts/profiles.md).
 
-**Catalog.** The models the server knows how to fetch: seventeen entries built
-into the binary from 0.12.0, thirteen text and image models, three speech
+**Catalog.** The models the server knows how to fetch: eighteen entries built
+into the binary from 0.12.0, fourteen text and image models, three speech
 models and a diarizer,
 pinned file by file, plus any an operator adds. See
 [models and artifacts](../concepts/models-and-artifacts.md) and

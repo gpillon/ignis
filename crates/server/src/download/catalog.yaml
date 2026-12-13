@@ -274,7 +274,8 @@ models:
   # (ADR 0082). Its id names the format, as the standard files' do, and the
   # variant's name, `qwen4-35b-a3b-abliterated`, no entry's id, answers with
   # the default of the largest card class that fits (ADR 0064): this entry
-  # for the 12 GB class, so on every card the standard trellis file loads on.
+  # for the 12 GB class, so on every card but a Blackwell card of 32 GB or
+  # more, where the uncensored NVFP4 entry below answers.
   # It states its family, which neither its id nor the variant's name is.
   # Apache 2.0, the original's and the abliteration's. Pinned to the upload's
   # hub commit.
@@ -289,6 +290,27 @@ models:
     license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis/blob/dc82b60a046a81174329186aacb3ed767bd53683/LICENSE" }
     files:
       - { name: qwen4_35b_a3b_abliterated.ignis, bytes: 27644688971, sha256: "6eaeaac3fd38b57d8b6a560916f612ad8afc310a388c6c8dfe0090e79c8810d2" }
+
+  # Qwen4-35B-A3B's uncensored NVFP4 file (GitHub #963): the uncensored
+  # trellis file with the published NVFP4 checkpoint's routed experts, but the
+  # down projections of layers 3 to 31, which the abliteration changed and
+  # ignis encodes from the abliterated weights (ADR 0108). An experiment
+  # admitted by a smoke check (ADR 0082). On a Blackwell card of 32 GB or more
+  # the variant's name, `qwen4-35b-a3b-abliterated`, answers with it, as the
+  # family's name does with the standard NVFP4 file; the uncensored trellis
+  # file answers on every other card. Pinned to the upload's hub commit.
+  - id: qwen4-35b-a3b-abliterated-nvfp4
+    repo: gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis
+    revision: "85ddd8b247c0246f9bca5812a34c703b8490565c"
+    artifact: qwen4_35b_a3b_abliterated_nvfp4.ignis
+    card_class: 32
+    generation: blackwell
+    family: qwen4-35b-a3b
+    aliases: [qwen4-35b-a3b-abliterated]
+    default: true
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis/blob/85ddd8b247c0246f9bca5812a34c703b8490565c/LICENSE" }
+    files:
+      - { name: qwen4_35b_a3b_abliterated_nvfp4.ignis, bytes: 33639776918, sha256: "f2b3574e0bbe93c79beb89b10775522b6c8ae71215533162bf55be21d14387e5" }
 
   # The speech models (ADR 0067, spec speech/01 §6, GitHub #351): the
   # Qwen3-ASR decoder and its audio encoder as GGUFs, converted by the owner

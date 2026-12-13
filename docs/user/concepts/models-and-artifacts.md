@@ -455,19 +455,21 @@ reports. It tells artifacts of one family apart: `qwen3.8-27b` and
 operator's `--model-id`, or the family's default when none is named.
 
 The **catalog** is the set of models the server knows how to fetch
-([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Seventeen entries
+([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Eighteen entries
 are built into the binary (fifteen in 0.11.3), each pinned file by file at a fixed revision of its
-Hugging Face repository: thirteen text and image models, `qwen3.8-27b`,
+Hugging Face repository: fourteen text and image models, `qwen3.8-27b`,
 `qwen3.8-27b-16g`, `qwen3.8-27b-12g`, `qwen3.8-27b-abliterated`,
 `qwen3.8-27b-abliterated-16g`, `qwen3.8-27b-abliterated-12g`,
 `swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next`,
 `ignis-image-2.1-turbo`, `qwen4-35b-a3b-trellis-3bpw` and
 `qwen4-35b-a3b-nvfp4` (from 0.12.0 both answering to the family's name
 `qwen4-35b-a3b`, the trellis file's own id in 0.11.3) and, from 0.12.0,
-`qwen4-35b-a3b-abliterated-trellis-3bpw`, Qwen4-35B-A3B's
-[uncensored file](../guides/uncensored.md#qwen4-35b-a3b), plus three speech
+`qwen4-35b-a3b-abliterated-trellis-3bpw` and
+`qwen4-35b-a3b-abliterated-nvfp4`, Qwen4-35B-A3B's
+[uncensored files](../guides/uncensored.md#qwen4-35b-a3b), both answering to
+`qwen4-35b-a3b-abliterated`, plus three speech
 models and a diarizer. Each of the
-thirteen states the smallest **card class** it loads on: 32 GB for all but the
+fourteen states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
 `qwen3.8-27b-abliterated` and to `swift-1.5-27b` on a 16 or 24 GB card, the
 two `-12g` entries, which load on 12 GB and answer to `qwen3.8-27b` and to
