@@ -78,9 +78,9 @@
 //! such a pair where its tail is that wide; a read that does not climb, on a
 //! load with none yet, times one: the chunk after a wider span, half the
 //! chunk after the chunk, once a load, at the cost of one span's copies.
-//! That narrow span is for the reads that start narrow: every read on
-//! BF16 KV, and on hq-e8-2b one that resumes deeper than anything timed, where
-//! the NVFP4 file's chunk takes half the 2 s bound (0.98 s).
+//! That narrow span is for the reads that start narrow, BF16 KV's, where the
+//! NVFP4 file's chunk takes half the 2 s bound (0.98 s): after a wide start
+//! its pair is the 16,384-token span's, which predicts no width below it.
 //! Every span is timed, so the width follows the read: it narrows as the
 //! context grows and the indexer and the attention cost more a token. No
 //! width is admitted on less: #935's ratio of the chunk, once admitted before

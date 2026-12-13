@@ -223,11 +223,16 @@ No configuration is slower than main except the cells below; none is hidden.
   it 6.89 s for 4.94 (both traced; 7 prefill calls for main's 4, 76.4 GB of experts copied for 51.6). Since #969 a load's
   first read starts at the widest span untimed: read again with main in one run (RTX 5090, PCIe Gen 3), main to #969's
   build, 1.32 to 1.35 s and 5.40 to 5.38 s, 51.6 GB of experts for the second in both; the trellis file 0.75 to 0.72 s and 3.85 to 3.31 s. One traced
-  start a build; the host copied about 10% slower than on 2026-12-12, main's own reads included. Served beside them
-  (two starts a build, spread in brackets): 65,536 tokens 5.33 (0.3%) to 5.45 s (1.3%), agent requests' first token
-  3.10 (4.1%) to 3.09 s (0.5%), a short request's during the 65,536-token read 1.02 (2.0%) to 1.09 s (2.1%), writing one
-  request -3.4% to -4.6% inside main's 8-10%. Both builds cut the short prompts and the 65,536-token read into the same
-  calls, so the adaptive width does not explain what is left of those cells.
+  start a build a run; over three runs the first was 1.32-1.39 s on main and 1.22-1.35 s since, the second 5.40-5.53
+  and 4.85-5.48 s. The host copied about 10% slower than on 2026-12-12, main's own reads included. **The other NVFP4
+  cells of this plan did not come back level.** In the last run (two starts a build, spread in brackets) 65,536 tokens
+  read 5.33 (0.3%) to 5.45 s (1.3%), and a short request's first token during that read 1.02 (2.0%) to 1.09 s (2.1%), +6.8%
+  (+5.3% the run before), from the same calls and the same bytes: cause not found. Writing one request: -1.2% to -1.6% in the run before, whose
+  starts were 0.1-0.6% apart (one of main's void by its budget check; the last run's main starts were 8-10% apart and say
+  nothing); a short prompt is the same calls in both builds, so the width is not the cause, and the traced expert copies
+  a token are 4.85 to 5.04 ms. Agent requests' first token: 3.10 (4.1%) to 3.09 s (0.5%), the run before +1.2%; they copy
+  246 GB for main's 227, two of the six taking one more call, the narrow span that brings a read back to the 2,048-token
+  grid after a cut (inferred from the calls' counts).
   The tables above are the tip's of 2026-12-12. That is why the traced 65,536-token read and the stage rows that hold the
   copies are not compared for this column.
 - **Speed options on in both builds (S arms), 16 GB plan.** NVFP4: agent requests' writing -4.2% and -5.4% at

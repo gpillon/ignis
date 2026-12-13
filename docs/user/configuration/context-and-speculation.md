@@ -186,7 +186,8 @@ of a request that arrives during the read.
   it to the first read that can. On a slow card that one span may pass the
   bound, once a load: a 36-SM 16 GB card would take about 3.4 s for it,
   projected, not measured. The first call several prompts share may pass it
-  once too. The read then takes one prefill chunk, and the two
+  once too, and the width is tried again only when the spans timed since put
+  it within the bound. The read then takes one prefill chunk, and the two
   times give the widths that fit. Where the span was late only because the
   card was cold, the next spans' times bring the width back, for that read
   and the later ones.
@@ -196,8 +197,7 @@ of a request that arrives during the read.
   span's time a token overstates a wide one's. A read that stops climbing on
   a load that has no two spans to tell its copies by takes one narrower span
   to time them, once a load: the prefill chunk after a wider span, half of it
-  after the chunk. A read on hq-e8-2b that resumes deeper than any the load
-  has timed does the same.
+  after the chunk.
 - **No wider span on the chunk's time alone.** A read whose prefill chunk
   takes more than half the bound takes no wider span on that time until it
   has timed half a chunk after it: a card whose expert copies bind then takes
