@@ -93,10 +93,10 @@ the other. They are no configuration fields: `GET /v1/config` and
 - `IGNIS_GDN_PREFILL=ours|vendored` picks the gated delta net prefill at
   each model load, on any card: ignis's own full-rate kernels, or the vendored
   chunked kernels they replaced ([ADR 0080](../../adr/0080-on-sm8x-the-trellis-prefill-decodes-each-matrix-once-per-chunk-and-multiplies-on-the-integer-mma.md)).
-  Unset, the 27B runs ignis's own on every card, and from 0.12.0 so does
-  Qwen4-35B-A3B, while Flash-Next runs the vendored kernels: from 0.12.0 the
-  variable names Flash-Next's and Qwen4-35B-A3B's route too, where the 0.11
-  releases ignore it. On ignis's own kernels, Qwen4-35B-A3B's and
+  Unset, the 27B runs ignis's own on every card, and from 0.12.0 so do
+  Qwen4-35B-A3B and Flash-Next: from 0.12.0 the variable names Flash-Next's
+  and Qwen4-35B-A3B's route too, where the 0.11 releases ignore it, and
+  `vendored` keeps the vendored kernels on all three. On ignis's own kernels, Qwen4-35B-A3B's and
   Flash-Next's chunk preparation multiplies on the tensor cores with an fp32
   accumulator on an RTX 50 or RTX PRO card, and on the CUDA cores, as the
   27B's does, on an RTX 30 or RTX 40 card (the full-rate rule). Any other value

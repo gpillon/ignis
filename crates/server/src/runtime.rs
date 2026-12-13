@@ -568,8 +568,9 @@ impl EngineShape {
     /// a width proven from the prompt's first token, and a wider one on the
     /// grid its widths are proven on (decision F of spec #954); under
     /// `auto` (`adaptive`, the setting before the load resolved it) each
-    /// later one the widest proven width up to the solo width whose time the
-    /// read's timed spans predict within `prefill_solo_wait_ms`. `None`
+    /// one the widest proven width up to the solo width whose time the timed
+    /// spans predict within `prefill_solo_wait_ms`, the load's first wide one
+    /// on hq-e8-2b untimed (GitHub #969). `None`
     /// elsewhere: the 27B, Flash-Next, a load at one width.
     pub fn solo_read(&self, family: ignis_core::compute::ModelFamily, adaptive: bool) -> Option<ignis_core::solo_read::SoloRead> {
         use ignis_core::compute::{QWEN4_PROVEN_FIRST_SOLO_WIDTHS_HQ_E8_2B, QWEN4_PROVEN_SOLO_GRID, QWEN4_PROVEN_SOLO_WIDTHS};

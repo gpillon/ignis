@@ -43,6 +43,9 @@ struct Card {
   lp::DeviceRecord record;
 };
 constexpr Card kCards[] = {{"RTX 5090", kRtx5090}, {"36-SM card", kCard36}};
+// Two cards below compute capability 9.0, whose prompt waves keep the rows they had before spec #954.
+constexpr Card kRtx3090{"RTX 3090", lp::DeviceRecord{82, 6ll << 20, 100 * 1024, 8, 6}};
+constexpr Card kRtx4060Ti{"RTX 4060 Ti", lp::DeviceRecord{34, 32ll << 20, 100 * 1024, 8, 9}};
 
 // The two MoE sets the 8-bit expert route is compiled for (kernel/include/ignis_moe.h's geometries).
 constexpr lp::ExpertsW8a8Set kQwen4Experts{2048, 512, true, 256, 8};
@@ -86,6 +89,12 @@ void indexer_case() {
       {kCards[0], 16, 63488, kAny, 16, "a verify pass's 16 rows: all of them"},
       {kCards[1], 4, 63488, kAny, 4, "a round's 4 rows: all of them"},
       {kCards[0], 100, 16384, kAny, 100, "a chunk's last 100 rows: all of them"},
+      // Below compute capability 9.0: 256 rows at least, though a 6 MiB L2 holds one tile's or none's.
+      {kRtx3090, 2048, 4096, kAny, 256, "16,384 tokens, 6 MiB of L2: the 256 rows of before"},
+      {kRtx3090, 2048, 63488, kAny, 256, "253,952 tokens, the keys alone past the L2: 256"},
+      {kRtx3090, 2048, 16384, 17039360, 256, "65,536 tokens in a scratch of one 256-row wave: 256"},
+      {kRtx3090, 16, 63488, kAny, 16, "a verify pass's 16 rows: all of them"},
+      {kRtx4060Ti, 2048, 63488, kAny, 256, "253,952 tokens: 256, where the 36-SM card of 12.0 takes one tile"},
   };
   for (const auto &c : waves) {
     const int32_t got = lp::indexer_wave_rows(c.card.record, c.rows, c.blocks, 2051, c.room);
@@ -1000,6 +1009,9 @@ void hc_mix_wave_case() {
   expect(lp::hc_mix_wave_rows(kCard36) == 512, at(kCards[1], "HC mix wave: 512 rows"));
   expect(lp::hc_mix_wave_rows(lp::DeviceRecord{}) == 1024, "an unknown L2 keeps 1,024 rows");
   expect(lp::hc_mix_wave_rows(lp::DeviceRecord{36, 4ll << 20, 100 * 1024, 12, 0}) == 64, "a 4 MiB L2: 64 rows");
+  // Below compute capability 9.0, 1,024 rows whatever the L2 holds (an RTX 3090's took 64: 16 launches for one).
+  expect(lp::hc_mix_wave_rows(kRtx3090.record) == 1024, at(kRtx3090, "HC mix wave: 1,024 rows"));
+  expect(lp::hc_mix_wave_rows(kRtx4060Ti.record) == 1024, at(kRtx4060Ti, "HC mix wave: 1,024 rows"));
 }
 
 // The hyper-connection mixes' prompt norm in a loop over rows (#958, round 2): CTAs = min(SMs x the

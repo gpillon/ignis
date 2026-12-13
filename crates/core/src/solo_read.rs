@@ -18,8 +18,24 @@
 //! ([`WidthTimes`], every read's, kept across reads) put within the wait
 //! bound: a request that arrives during the read waits for the span in
 //! flight, so no span is planned longer than the bound, the first request to
-//! arrive's wait included. A load's first read has nothing timed: its first
-//! span is the chunk.
+//! arrive's wait included.
+//!
+//! GitHub #969, the one span taken untimed ([`SoloRead::untimed`]): on a KV
+//! format with widths proven from the first token a load's first read starts at
+//! the widest of them, as a fixed solo width reads it, since who tries a model
+//! starts it once and times it once. It stays so until a span that wide is
+//! timed (a warm-up, a chat or an 8,192-token prompt cannot fill it, and leaves
+//! it to the read that can, from its first grid point where it reuses a
+//! prefix), or until a lone call wider than the chunk took longer than the
+//! bound: so a load's reads pass it untimed once at most, and its calls shared
+//! by several prompts, whose time is no lone span's, once at most. From that span on the read
+//! follows its times: the same width where it came within the bound; where it
+//! did not, the chunk, whose line with it gives the next width. The call that
+//! came in over the bound may only have been cold, the load's first wide one:
+//! it does not count among the first spans a later read is refused for, so the
+//! width comes back as soon as the spans timed after it put it within the
+//! bound, and on a card it is too slow for they never do. On BF16 KV, where no
+//! first span is wide, the first span is the chunk and the read climbs.
 //!
 //! The prediction ([`SoloAdapt::admits`]): a span's time is the wall time of
 //! its prefill call, the copies of the experts it misses included. A span
@@ -49,8 +65,9 @@
 //! (the 16 GB plan: most of a span's time the experts it copies, the same
 //! for a span of 4,096 tokens or 16,384) the time-a-token bound overstates a
 //! wide span's time from a narrow one's, which is what makes it safe and
-//! what slows a load's first read's climb: 2,048, 4,096, 12,288, then
-//! 16,384 at the RTX 5090's speed on the trellis file. It cannot tell copies
+//! what slows a climb from the chunk, the load's first read's on BF16 KV:
+//! 2,048, 4,096, 12,288, then 16,384 at the RTX 5090's speed on the trellis
+//! file. It cannot tell copies
 //! from work, and where a span's copies take near half the bound (the NVFP4
 //! file there) it admits nothing past 4,096, or past the chunk. Two spans of
 //! one read, one right after the other, the second at most half as wide, do
@@ -61,6 +78,9 @@
 //! such a pair where its tail is that wide; a read that does not climb, on a
 //! load with none yet, times one: the chunk after a wider span, half the
 //! chunk after the chunk, once a load, at the cost of one span's copies.
+//! That narrow span is for the reads that start narrow, BF16 KV's, where the
+//! NVFP4 file's chunk takes half the 2 s bound (0.98 s): after a wide start
+//! its pair is the 16,384-token span's, which predicts no width below it.
 //! Every span is timed, so the width follows the read: it narrows as the
 //! context grows and the indexer and the attention cost more a token. No
 //! width is admitted on less: #935's ratio of the chunk, once admitted before
@@ -155,11 +175,29 @@ impl SpanTimes {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WidthTimes {
     latest: Vec<(TimedSpan, u32)>,
-    first: Vec<(TimedSpan, bool)>,
+    first: Vec<FirstSpan>,
+    /// GitHub #969: the widest lone call timed, and the longest a call wider
+    /// than the prefill chunk took, of one job and shared by several
+    /// ([`WidthTimes::record_call`]): what ends the load's untimed wide span
+    /// ([`SoloRead::untimed`]).
+    widest: u32,
+    longest_lone: Duration,
+    longest_shared: Duration,
     /// GitHub #946: the plain call recorded last and where it started, and
     /// the latest [`Halved`] of each wide width.
     last: Option<(TimedSpan, u32)>,
     halved: Vec<Halved>,
+}
+
+/// The latest call of a width that started at its prompt's first token.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FirstSpan {
+    span: TimedSpan,
+    /// It encoded no image and restored nothing.
+    plain: bool,
+    /// GitHub #969: the load's first call wider than the prefill chunk, which
+    /// a cold card makes slower than the same span later.
+    cold: bool,
 }
 
 /// GitHub #946: two spans of one read, one right after the other, the second
@@ -183,16 +221,19 @@ impl WidthTimes {
             return;
         }
         let span = TimedSpan { tokens, took };
+        let cold = tokens > chunk && self.widest <= chunk;
         match self.latest.iter_mut().find(|(each, _)| each.tokens == tokens) {
             Some(each) => *each = (span, start),
             None => self.latest.push((span, start)),
         }
         if start == 0 {
-            match self.first.iter_mut().find(|(each, _)| each.tokens == tokens) {
-                Some(each) => *each = (span, plain),
-                None => self.first.push((span, plain)),
+            let first = FirstSpan { span, plain, cold };
+            match self.first.iter_mut().find(|each| each.span.tokens == tokens) {
+                Some(each) => *each = first,
+                None => self.first.push(first),
             }
         }
+        self.widest = self.widest.max(tokens);
         if let Some((wide, at)) = self.last
             && plain
             && start == at + wide.tokens
@@ -207,6 +248,17 @@ impl WidthTimes {
             }
         }
         self.last = plain.then_some((span, start));
+    }
+
+    /// GitHub #969: a call of one job, or `shared` by several, the widest of
+    /// `tokens` tokens, took `took` without what it encoded and restored:
+    /// where it is wider than the prefill chunk `chunk` it may have passed the
+    /// bound.
+    pub fn record_call(&mut self, chunk: u32, tokens: u32, shared: bool, took: Duration) {
+        if tokens > chunk {
+            let longest = if shared { &mut self.longest_shared } else { &mut self.longest_lone };
+            *longest = (*longest).max(took);
+        }
     }
 
     /// GitHub #946: the time a span of `tokens` from `position` is predicted
@@ -260,13 +312,34 @@ impl WidthTimes {
 }
 
 impl SoloRead {
+    /// GitHub #969: whether the load's one untimed wide span is still to be
+    /// taken: under `auto`, on a KV format with widths proven from the
+    /// prompt's first token ([`SoloRead::first`]), until the load timed a lone
+    /// call as wide as the widest of them or one wider than the prefill chunk
+    /// took longer than the bound. Every width is then taken to fit it. For a
+    /// call `shared` by several jobs, until a shared one took longer too; that
+    /// one does not end it for a lone read, whose span it does not time: its
+    /// jobs run one after the other, each copying experts of its own (on the
+    /// NVFP4 file at the 16 GB plan two of 8,192 tokens take near 2 s, one of
+    /// 16,384 about 1.2 s).
+    fn untimed(&self, widths: &WidthTimes, shared: bool) -> bool {
+        match (&self.adapt, self.first.last()) {
+            (Some(adapt), Some(&widest)) => {
+                widths.widest < widest && widths.longest_lone <= adapt.wait && (!shared || widths.longest_shared <= adapt.wait)
+            }
+            _ => false,
+        }
+    }
+
     /// The width of a solo read's next span (GitHub #946): at `position`,
     /// `remaining` tokens left, the prefill chunk `chunk`, the solo width
     /// `solo`, the read's spans timed so far `times`, the load's lone calls
     /// `widths`. The widths a span may take: at the prompt's first token
     /// [`SoloRead::first`], on the grid the proven ones; at a named width
     /// that width where it is among them, under `auto` the widest of them
-    /// [`SoloAdapt::admits`]; else the prefill chunk, cut to end on the grid
+    /// [`SoloAdapt::admits`], or the widest there is where the load has timed
+    /// none that wide and the read goes on past the chunk (GitHub #969,
+    /// [`SoloRead::untimed`]); else the prefill chunk, cut to end on the grid
     /// where the read goes on past it; once a load, where the read does not
     /// climb, the narrow span that tells copies from work. The one rule: the hint of a read's
     /// next span ([`SoloRead::next_width`]) is this, with the span in flight
@@ -278,12 +351,13 @@ impl SoloRead {
             None if (position == 0 && self.first.contains(&solo)) || on_grid => solo,
             None => narrow(),
             Some(adapt) => {
+                let untimed = remaining > chunk && self.untimed(widths, false);
                 let proven: &[u32] = if position == 0 { &self.first } else if on_grid { &adapt.widths } else { &[] };
                 let width = proven
                     .iter()
                     .rev()
                     .copied()
-                    .find(|&width| width <= solo && adapt.admits(chunk, position, times, widths, width))
+                    .find(|&width| width <= solo && (untimed || adapt.admits(chunk, position, times, widths, width)))
                     .unwrap_or_else(narrow);
                 let widest = proven.iter().rev().copied().find(|&each| each <= solo).unwrap_or(width);
                 if width < widest { widths.probe(chunk, position, width, remaining).unwrap_or(width) } else { width }
@@ -299,12 +373,14 @@ impl SoloRead {
     /// sequence), the widest of them at most `solo` whose spans in all are
     /// at most `solo` and, under `auto`, within the bound as a lone first
     /// span of their tokens from the load's times `widths`
-    /// ([`SoloAdapt::admits`]); else the prefill chunk `chunk`, as where
+    /// ([`SoloAdapt::admits`]), or untimed as a load's first read's span is
+    /// (GitHub #969, [`SoloRead::untimed`]); else the prefill chunk `chunk`, as where
     /// every job ends within it.
     pub fn shared_first_width(&self, chunk: u32, solo: u32, remaining: &[u32], widths: &WidthTimes) -> u32 {
         if remaining.iter().all(|&left| left <= chunk) {
             return chunk;
         }
+        let untimed = self.untimed(widths, true);
         self.first
             .iter()
             .rev()
@@ -313,7 +389,7 @@ impl SoloRead {
                 let tokens: u32 = remaining.iter().map(|&left| left.min(width)).sum();
                 width <= solo
                     && tokens <= solo
-                    && self.adapt.as_ref().is_none_or(|adapt| adapt.admits(chunk, 0, &SpanTimes::default(), widths, tokens))
+                    && self.adapt.as_ref().is_none_or(|adapt| untimed || adapt.admits(chunk, 0, &SpanTimes::default(), widths, tokens))
             })
             .unwrap_or(chunk)
     }
@@ -337,7 +413,9 @@ impl SoloRead {
     }
 
     /// GitHub #951: the time a span of `width` tokens in flight is taken to
-    /// take for [`SoloRead::next_width`]: the latest lone call of its width's
+    /// take for [`SoloRead::next_width`]: the bound itself while the load's
+    /// untimed wide span is to be taken (GitHub #969: it is taken as within the
+    /// bound, so the span after it is as wide); else the latest lone call of its width's
     /// (`widths`, any read's: a read's spans of a width take about the same at
     /// the same context), else on the line through the two timed widths
     /// nearest it ([`WidthTimes::line`]: a read's first chunk, which moves its
@@ -348,6 +426,7 @@ impl SoloRead {
     pub fn in_flight(&self, chunk: u32, width: u32, times: &SpanTimes, widths: &WidthTimes) -> Option<Duration> {
         match &self.adapt {
             None => Some(Duration::ZERO),
+            Some(adapt) if self.untimed(widths, false) => Some(adapt.wait),
             Some(adapt) => widths.of(width).or_else(|| widths.line(width)).or_else(|| adapt.predicted(chunk, times, width)),
         }
     }
@@ -367,8 +446,10 @@ impl SoloAdapt {
     /// the latest span's, plus the time a token adds over the width between
     /// them -- read off the line through the latest span and the latest of
     /// another width where both are widths of the ladder (the prefill chunk
-    /// or [`SoloAdapt::widths`]), else the latest span's time a token.
-    /// `None` before any span is timed.
+    /// or [`SoloAdapt::widths`]), else the latest span's time a token, and for
+    /// a narrower width all its time (GitHub #969: its copies may be most of
+    /// it, so a span over the bound says nothing of a narrower one until the
+    /// chunk is timed beside it). `None` before any span is timed.
     pub fn predicted(&self, chunk: u32, times: &SpanTimes, width: u32) -> Option<Duration> {
         let latest = times.latest?;
         let ladder = |tokens: u32| tokens == chunk || self.widths.contains(&tokens);
@@ -377,6 +458,7 @@ impl SoloAdapt {
             Some(other) if ladder(other.tokens) && ladder(latest.tokens) => {
                 ((took - other.took.as_secs_f64()) / (tokens - f64::from(other.tokens))).max(0.0)
             }
+            _ if width < latest.tokens => 0.0,
             _ => took / tokens,
         };
         Some(Duration::from_secs_f64((took + per_token * (f64::from(width) - tokens)).max(0.0)))
@@ -388,7 +470,9 @@ impl SoloAdapt {
     /// longer than the bound, or, at the prompt's first token, a plain first
     /// span no wider did (one that encoded an image or restored a prefix
     /// only at a width of the ladder: the chunk `chunk` or
-    /// [`SoloAdapt::widths`]). Otherwise admitted when a span of any
+    /// [`SoloAdapt::widths`]), the load's first wide call excepted, which may
+    /// only have been cold, and any narrower than the chunk, a warm-up's or a
+    /// chat's (GitHub #969). Otherwise admitted when a span of any
     /// width the load timed from no earlier in its prompt, or the read's
     /// latest span, puts it within the bound at its time a token where
     /// `width` is wider, its own time where not; or its copies counted
@@ -400,12 +484,12 @@ impl SoloAdapt {
         let ladder = |span: &TimedSpan| span.tokens == chunk || self.widths.contains(&span.tokens);
         let bounds = |span: &TimedSpan| within(span.took.mul_f64((f64::from(width) / f64::from(span.tokens)).max(1.0)));
         let over = |span: &TimedSpan| span.tokens <= width && !within(span.took);
-        let first_over = widths.first.iter().any(|(span, plain)| (*plain || ladder(span)) && over(span));
+        let first_over = widths.first.iter().any(|first| !first.cold && ((first.plain && first.span.tokens > chunk) || ladder(&first.span)) && over(&first.span));
         if times.latest.as_ref().is_some_and(over) || (position == 0 && first_over) {
             return false;
         }
         let load = widths.latest.iter().any(|(span, start)| *start >= position && bounds(span))
-            || (position == 0 && widths.first.iter().any(|(span, _)| bounds(span)))
+            || (position == 0 && widths.first.iter().any(|first| bounds(&first.span)))
             || widths.copies_once(chunk, position, width).is_some_and(within);
         let Some(latest) = times.latest else { return load };
         let next = self.widths.iter().copied().find(|&each| each > times.widest).unwrap_or(times.widest);

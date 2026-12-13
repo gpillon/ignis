@@ -112,11 +112,11 @@ on the trellis file on the whole card, 14.4 s to 12.0 s at the 16 GB plan,
 11.7 s to 9.2 s on the NVFP4 file on the whole card and 19.8 s to 18.8 s at
 the 16 GB plan. The 16 GB plan on the NVFP4 file reads its experts from host
 RAM, and the copies over the bus bind the read, so the kernels gain little
-there. On that file at that plan a load's first long reads climb to the wide
-span before they settle: the first 8,192-token read after a load took 1.22 s
-before and 2.24 s now, the 65,536-token read after it 4.94 s before and 6.89 s
-now (both timed under the profiler), reading 76 GB of experts for 52; later reads match the build before
-(4.92 s to 4.86 s). The trellis file does not pay this. At the 16 GB plan the
+there. On that file at that plan a load's first long reads are level with the
+build before: the first 8,192-token read after a load took 1.32 s before and
+1.35 s now, the 65,536-token read after it 5.40 s before and 5.38 s now
+(both timed under the profiler), since a load's first read
+[starts at the widest span](context-and-speculation.md#qwen4-35b-a3bs-auto). At the 16 GB plan the
 NVFP4 file's agent requests write 2% faster and its single requests 1.0% to
 1.7% slower than the build before, within the 2-3% by which that build's own
 runs differ.

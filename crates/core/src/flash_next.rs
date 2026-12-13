@@ -1076,8 +1076,8 @@ impl FlashNextEngine {
     }
 
     /// GitHub #933: the GDN prefill route this load's prompt chunks run, as
-    /// the leaf decided it at load (Qwen4-35B-A3B's ignis's own by default,
-    /// Flash-Next's the vendored kernels, either under `IGNIS_GDN_PREFILL`).
+    /// the leaf decided it at load (every model's ignis's own by default, the
+    /// vendored kernels under `IGNIS_GDN_PREFILL=vendored`).
     pub fn gdn_prefill(&self) -> crate::GdnPrefill {
         self.model.gdn_prefill()
     }

@@ -175,7 +175,11 @@ with ignis's GDN 14,719 and 14,713. The tip is 5.1-5.2% under v0.11.3 at 8,192 a
 (`flash_next_acceptance_gpu`): G1 102 of 102 on all three arms; the 2,048- and 8,192-token KLD windows pass on all
 three; the MMLU-Pro proxy (281 questions, floor 71%): default routes 72.24% (against BF16 73.67%: lost 14, gained 10,
 p 0.54), the old routes named (`IGNIS_FN_INDEXER_MMA=0 IGNIS_ROUTER_MMA=0 IGNIS_GDN_PREFILL=vendored`) 70.82% (p
-0.17), ignis's own GDN prefill 69.75% (lost 17, gained 6, p 0.035, significantly below BF16). With the old routes named
+0.17), ignis's own GDN prefill 69.75% (lost 17, gained 6, p 0.035 against BF16, the one arm of the three past 0.05; against the
+quantized reference, 70.11%, it lost 6 and gained 5, p 1.0; 7 of the 281 questions separate it from the vendored kernels,
+within the noise of one test). The 2,048-token
+KLD windows average 0.09774 with ignis's GDN prefill and 0.09769 without, 7 of 15 rows better, 7 worse and 1 level, all under
+the limit; the quiz's texts 0.1152 and 0.1146. With the old routes named
 the tip gives the logits recorded before #926 bit for bit (0 of 2,560 rows differ), so the routes of #926 move
 Flash-Next's bits, not this spec. With the MTP head, 72 varied prompts served one at a time at temperature 0 (200 tokens each,
 `834eba4e0`) get main's answers, 72 of 72. The router's tensor-core route of #926 does not cost the head its drafts: the first
@@ -214,10 +218,26 @@ No configuration is slower than main except the cells below; none is hidden.
   (0.859 to 0.885 s), four at once at temperature 1 -0.5%. At the fixed width (F) writing equals main's. Main's own
   starts differ by 2-3% between runs there. The prompt gain is 1.1% (4.915 to 4.859 s) because the expert copies over
   PCIe bind the read.
-- **NVFP4 at the 16 GB plan, the first long reads after a load climb to the wide span.** The first 8,192-token read
-  after a load took 1.22 s on main and 2.24 s on the tip, the 65,536-token read after it 4.94 and 6.89 s (both traced; the tip made
-  7 prefill calls for main's 4 and copied 76.4 GB of experts for 51.6). Later reads are level with main (4.915 to 4.859
-  s). The trellis file does not pay this. That is why the traced 65,536-token read and the stage rows that hold the
+- **NVFP4 at the 16 GB plan, the first long reads after a load climbed to the wide span; #969 ended it.** On the tip these
+  tables were read on, the first 8,192-token read after a load took 2.24 s for main's 1.22 s, the 65,536-token read after
+  it 6.89 s for 4.94 (both traced; 7 prefill calls for main's 4, 76.4 GB of experts copied for 51.6). Since #969 a load's
+  first read starts at the widest span untimed: read again with main in one run (RTX 5090, PCIe Gen 3), main to #969's
+  build, 1.32 to 1.35 s and 5.40 to 5.38 s, 51.6 GB of experts for the second in both; the trellis file 0.75 to 0.72 s and 3.85 to 3.31 s. One traced
+  start a build a run; over three runs the first was 1.32-1.39 s on main and 1.22-1.35 s since, the second 5.40-5.53
+  and 4.85-5.48 s. The host copied about 10% slower than on 2026-12-12, main's own reads included. **The other NVFP4
+  cells of this plan, read again.** In the last run (two starts a build, spread in brackets) 65,536 tokens
+  read 5.33 (0.3%) to 5.45 s (1.3%), and a short request sent one second into that read got its first token in 1.02 (2.0%) to
+  1.09 s (2.1%), +6.8%. That one moment says little: the wait is a sawtooth, what is left of the span in flight. Over twelve
+  arrivals spread along the read (0.25 to 4.4 s, two starts a build) the short request's first token is 1.42 s on main and
+  1.34 s since (difference -0.08 s, standard error 0.11), at worst 1.97 and 1.93 s; its longest wait between tokens 0.886 and
+  0.887 s on average; 65,536 tokens alone 5.74 and 5.75 s. With the width fixed at 16,384 it is 1.40 s: the adaptive width is
+  not what moves it. Writing one request: -1.2% to -1.6% in the run before, whose
+  starts were 0.1-0.6% apart (one of main's void by its budget check; the last run's main starts were 8-10% apart and say
+  nothing); a short prompt is the same calls in both builds, so the width is not the cause, and the traced expert copies
+  a token are 4.85 to 5.04 ms. Agent requests' first token: 3.10 (4.1%) to 3.09 s (0.5%), the run before +1.2%; they copy
+  246 GB for main's 227, two of the six taking one more call, the narrow span that brings a read back to the 2,048-token
+  grid after a cut (inferred from the calls' counts).
+  The tables above are the tip's of 2026-12-12. That is why the traced 65,536-token read and the stage rows that hold the
   copies are not compared for this column.
 - **Speed options on in both builds (S arms), 16 GB plan.** NVFP4: agent requests' writing -4.2% and -5.4% at
   temperature 0 and 1, a short request's first token during the 65,536-token read +5.2% (0.868 to 0.912 s, starts 0.9% and
@@ -251,12 +271,15 @@ rule above is read on the whole set a route serves, and holds on both files.
 - `model.prefill_solo_wait_ms` = 2,000 keeps a short request's longest wait between tokens where main has it
   (0.892 to 0.892 s NVFP4, 0.384 to 0.381 s trellis at 16 GB).
 - Where a card reads from host RAM (the 16 GB plan on the NVFP4 file) the prompt is bound by the copies, which this spec
-  did not shorten: the first reads after a load pay a climb to the wide span.
+  did not shorten. A load's first read starts at the widest span untimed (#969), so on a slow card one span a load may
+  pass the wait bound.
 - Each row of the limits table is the next ticket's start, with its limit first.
-- The Flash-Next GDN default stays the vendored kernels. ignis's own prefill is 2% sooner (8,192 tokens 1.88 against 1.92
-  s, 65,536 tokens 14.72 against 15.03 s) at the same KLD, but it is the one arm whose MMLU-Pro proxy reads significantly
-  below BF16 (69.75%, p 0.035; the default 72.24%, p 0.54). That is one test of 281 questions: a larger question set could
-  overturn it, either way.
+- Flash-Next's GDN default is ignis's own kernels (#539); the vendored ones stay selectable with
+  `IGNIS_GDN_PREFILL=vendored`. They pass every check and are about 2% sooner (8,192 tokens 1.88 against 1.92 s, 65,536
+  tokens 14.72 against 15.03 s), at a KLD that is the same (0.09774 against 0.09769 on the 2,048-token windows, 7 rows
+  better, 7 worse, 1 level). The MMLU-Pro proxy reads 69.75% against 72.24%, 7 questions of 281, within noise, and 69.75%
+  is the quantized reference's level (70.11%; lost 6, gained 5, p 1.0). Against BF16 it reads p 0.035: one test of
+  281 questions, which a larger set could move either way.
 
 ## Limits and unknowns
 
@@ -270,5 +293,5 @@ rule above is read on the whole set a route serves, and holds on both files.
 
 - The levers in the limits table, one ticket per stage, each with its limit first; the up product after 0.12.0 starts with a
   probe that isolates its cause.
-- The NVFP4 file's climb after a load at the 16 GB plan (first reads), and a scheduler hint of the next width.
-- A question set larger than 281 for the Flash-Next GDN choice.
+- Done in #969: the NVFP4 file's climb after a load at the 16 GB plan, its next-span hint naming the first read's widths.
+- A question set larger than 281 for Flash-Next's GDN kernels.

@@ -56,7 +56,10 @@ measurement and its reason, are `crates/core/tests/support/logit_drift.rs`'s, wh
   the wide budgets' widest drift, a margin of only 1.1 times, kept that tight because the discriminator is close: a
   row read on another context, what a row from the wrong lane or position looks like, mostly sits past it and much
   less often past a looser bound. A change of the wide routes (a new GEMM tiling, the wider GEMV kernels above) or
-  another card re-measures them, the RTX PRO 6000 first, before a profile takes a budget past 8.
+  another card re-measures them, the RTX PRO 6000 first, before a profile takes a budget past 8. So does the band's
+  reading over a budget's cells together: before a profile or a default takes a budget past 8 rows, the wide budgets are
+  measured on many more drafts, since no profile uses more than 8 today and one cell's 50 to 180 drafts are too few for a
+  band of 0.1 (two cells differ by about 0.07 of standard error).
 - The owner decided the equivalence and asked that acceptance stay within a band. The moved pick's own bound and the
   band's width were set afterwards by the review, from the measured data: the owner's text allowed a moved pick at a
   near tie within the logit tolerance, and the review's bound is stricter.

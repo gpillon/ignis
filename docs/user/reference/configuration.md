@@ -392,7 +392,7 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The longest, in milliseconds, a request that arrives while Qwen4-35B-A3B reads a prompt under the `auto` solo width waits for the span in progress: the read times its spans, the first at `prefill_chunk`, and each later one takes the widest width up to the solo width whose time they predict within this bound, so the width narrows as the context grows.
+The longest, in milliseconds, a request that arrives while Qwen4-35B-A3B reads a prompt under the `auto` solo width waits for the span in progress: each span takes the widest width up to the solo width whose time the spans timed so far predict within this bound, so the width narrows as the context grows. On hq-e8-2b KV the first wide span after a load has nothing timed and takes the solo width: on a slow card it may pass the bound, once a load. On BF16 KV a read's first span is `prefill_chunk`.
 
 ### `model.prefill_chunk_solo_wait`
 

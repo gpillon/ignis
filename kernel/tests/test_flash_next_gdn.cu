@@ -439,8 +439,8 @@ int main() {
   }
 
   // GitHub #933: a prompt chunk on ignis's own GDN prefill (kernel/src/gdn_prefill.h, Batch::
-  // gdn_prefill_ours), Qwen4-35B-A3B's route by default and Flash-Next's under IGNIS_GDN_PREFILL=ours,
-  // held to the vendored route, its oracle. A lane in a fresh slot prefills 40, 130 and 70 tokens
+  // gdn_prefill_ours), every model's route by default (GitHub #539; IGNIS_GDN_PREFILL=vendored names the
+  // vendored kernels), held to the vendored route, its oracle. A lane in a fresh slot prefills 40, 130 and 70 tokens
   // (under gdn_prefill::kMinTokens, then four and two of the recurrence's 32-token chunks with
   // ragged tails, the state carried) three ways: the vendored route; ours with the lane's slot named
   // (Batch::prompt_slot: its state read and written in place); ours without (through the state
@@ -453,9 +453,6 @@ int main() {
   {
     const bool tensor_cores = ignis::full_rate::f32_accumulate_here();
     std::printf("  #933: ours' prepare on the %s\n", tensor_cores ? "tensor cores" : "CUDA cores");
-    check(fn::gdn_prefill_ours_by_default(g) == (VH == fn::kQwen4Heads.gdn_value_heads),
-          std::string(test_geometry::kModel) + (VH == fn::kQwen4Heads.gdn_value_heads ? " takes" : " does not take") +
-              " ignis's own GDN prefill by default");
     constexpr int kSlot = 6;
     constexpr int kCalls[3] = {40, 130, 70};
     constexpr int kWidest = 130;

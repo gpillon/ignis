@@ -15,7 +15,8 @@
 //!    under `solo_read` (GitHub #946) a read's first span is the prefill
 //!    chunk, or a proven width on a KV format whose first span may be wide,
 //!    and each span as wide as its own timed spans or the load's predict
-//!    within a wait bound (`crate::solo_read`).
+//!    within a wait bound, a load's first one the widest there, untimed
+//!    (GitHub #969, `crate::solo_read`).
 //!    A lane is decode-ready from the end of its request's prefill until the
 //!    request ends, holding a lane or waiting for one; a suspended one is
 //!    not, and restored onto a lane it is again.
@@ -280,9 +281,10 @@ pub struct SchedulerConfig {
     /// [`crate::solo_read::SoloRead`]), on a load whose spans wider than
     /// the prefill chunk keep the served cut's bits only after a first span
     /// at the chunk and from a grid (Qwen4-35B-A3B): a read's first span at
-    /// the chunk, its wide ones from the grid, under `auto` each as wide as
-    /// its timed spans predict within a wait bound. A fresh request's first
-    /// call, an overtake's among them, is then at most the chunk wide.
+    /// the chunk, or at a width proven from the prompt's first token, its
+    /// wide ones from the grid, under `auto` each as wide as the timed spans
+    /// predict within a wait bound, the load's first wide one untimed (GitHub
+    /// #969).
     /// `None`: every solo chunk is `solo_chunk_tokens` wide.
     pub solo_read: Option<crate::solo_read::SoloRead>,
     /// The **decode share** (GitHub #306): the part of the model's time the
@@ -6179,6 +6181,11 @@ impl Scheduler for ConcreteScheduler {
             self.overtake_spent(took);
             match result {
                 Ok(outcomes) => {
+                    // GitHub #969: whether a wide call, a shared one among
+                    // them, passed the bound for its tokens' own work.
+                    let aside = outcomes.iter().map(|o| o.encode_micros + o.restore_micros).sum();
+                    let widest = jobs.iter().map(|job| job.tokens.len() as u32).max().unwrap_or(0);
+                    self.width_times.record_call(narrow, widest, jobs.len() > 1, took.saturating_sub(Duration::from_micros(aside)));
                     // One outcome per job, in order (GitHub #192). A backend
                     // that returns fewer would have its chunks misattributed
                     // by the zip below rather than caught.

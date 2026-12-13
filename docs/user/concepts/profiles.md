@@ -402,7 +402,7 @@ Why each:
   From 0.12.0 a prompt read with no lane decoding takes spans up to 16,384
   tokens: the solo width's `auto`, each span as wide as the spans the load
   has timed allow within the default 2 s wait bound, a load's first read
-  starting at the chunk;
+  starting at the widest;
   a narrower top width where a card leaves the expert cache too small for its loan. Its
   scratch is borrowed from the expert cache for the read alone, so writing
   keeps the 2,048-token chunk's cache

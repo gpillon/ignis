@@ -459,8 +459,8 @@ impl fmt::Display for PrefillAttentionPairs {
 
 /// The gated delta net prefill route (GitHub #514), which no load option
 /// names: the leaf decides it once per load from the card's generation and the
-/// model (GitHub #933: the 27B's and Qwen4-35B-A3B's ours where the generation
-/// runs it, Flash-Next's the vendored kernels), or from the measurement switch
+/// model (GitHub #933 and #539: all three models' ours where the generation
+/// runs it), or from the measurement switch
 /// `IGNIS_GDN_PREFILL`, and reports it
 /// ([`crate::model_load::Model::gdn_prefill`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -13,7 +13,7 @@ sidebar:
 | `--model-default-max-tokens <n\|0>` | `IGNIS_MODEL_DEFAULT_MAX_TOKENS` | `38912` | The `max_tokens` of a request that sends none (see [Chat completions](../api/chat-completions.md)), its reasoning included, on both models. Never more than what the prompt leaves of `--model-max-context`, so a long prompt is never refused for it. An explicit cap always wins. `0` = none: such a request may generate to the end of the context, as before. (`make` knob `DEFAULT_MAX_TOKENS`.) |
 | `--model-prefill-chunk <tokens>` | `IGNIS_MODEL_PREFILL_CHUNK` | `1024`; under the built-in profiles `2048` for the 27B, and for Flash-Next `8192` under `rtx5090` and `rtxpro6000`, `4096` under `rtx-24gb`, `2048` under `rtx-16gb` and `dgx-spark` | The prefill chunk width while a lane decodes, a nonzero multiple of 128. The program's prefill scratch is reserved at load for the wider of it and [the solo width](#the-solo-width), or from 0.12.0 for it alone under [the solo read's loan](vram-and-kv-pool.md#the-solo-reads-loan). The 27B's NVFP4 artifact computes its MLP the same way at every chunk width from 1,024 tokens, its gate and up product and SwiGLU in one kernel, which writes the down product's quantized input directly: in earlier releases a chunk exactly 1,024 tokens wide, the default's every chunk and the last chunk of some prompts, rounded that product once fewer than a wider chunk, so a greedy answer whose prompt had such a chunk can differ from an earlier release's at a near-tie, where two tokens are almost equally likely ([ADR 0007](../../adr/0007-correctness-is-self-checked-not-matched-against-a-reference-engine.md)). The route has no option: the load logs it as `prefill_swiglu` on `ignis.runtime.prefill_routes` (`quant`; `none` on the trellis artifacts and below a 1,024-token chunk, where it never runs), and the measurement switch that selects the earlier route for a comparison is a contributor's ([Testing](../contributing/testing.md#measurement-switches)). |
 | `--model-prefill-chunk-solo <tokens\|auto>` | `IGNIS_MODEL_PREFILL_CHUNK_SOLO` | `auto`; for the 27B `1024` under `rtx-16gb`, its prefill chunk under `rtx-24gb` and `rtx-12gb`; for Qwen4-35B-A3B its prefill chunk under `rtx-12gb` | The prefill chunk width while no lane decodes, [the solo width](#the-solo-width): `auto` is 8192, 4096 or 2048 above the prefill chunk for the 27B on an RTX 30 or RTX 40 card, the widest the VRAM plan holds with nothing else adapted and room for a second request; from 0.12.0, for Qwen4-35B-A3B on any card whose plan leaves part of its experts in host memory, the widest of 16384, 12288, 8192, 4096 and 2048 whose loan the expert cache holds, each span of a read adapting below it within `--model-prefill-solo-wait-ms`; and the prefill chunk everywhere else; a width is a nonzero multiple of 128, at least the prefill chunk, at most `--model-max-context`. (`make` knob `PREFILL_CHUNK_SOLO`.) |
-| `--model-prefill-solo-wait-ms <ms>` | `IGNIS_MODEL_PREFILL_SOLO_WAIT_MS` | `2000` | From 0.12.0, Qwen4-35B-A3B only: the most a request that arrives while a prompt is read with no lane decoding waits for the span in flight to end, 1 to 60,000 ms. Under the `auto` solo width each span after the read's first takes the widest width whose time the read's own timed spans predict within it ([how the width adapts](#qwen4-35b-a3bs-auto)). A named value refuses the other models' starts. |
+| `--model-prefill-solo-wait-ms <ms>` | `IGNIS_MODEL_PREFILL_SOLO_WAIT_MS` | `2000` | From 0.12.0, Qwen4-35B-A3B only: the most a request that arrives while a prompt is read with no lane decoding waits for the span in flight to end, 1 to 60,000 ms. Under the `auto` solo width each span takes the widest width whose time the spans timed so far predict within it; on hq-e8-2b KV the first wide span after a load has nothing timed and may pass it, once a load ([how the width adapts](#qwen4-35b-a3bs-auto)). A named value refuses the other models' starts. |
 | `--model-prefill-chunk-solo-wait <percent>` | `IGNIS_MODEL_PREFILL_CHUNK_SOLO_WAIT` | `200` | Read by no load from 0.12.0: in 0.12.0-beta.1 it let a Qwen4-35B-A3B read under the `auto` solo width take a span wider than the prefill chunk on the chunk's own time, which could run past `--model-prefill-solo-wait-ms` on a card whose compute binds. The spans' times alone set the width now ([the bound](#qwen4-35b-a3bs-auto)). Still accepted, at least 100, so a configuration that names it starts; a named value refuses the other models' starts. |
 | `--spec-decode-lanes <n>` | `IGNIS_SPEC_DECODE_LANES` | the model's own: `8` on the 27B, `3` on Flash-Next and on Qwen4-35B-A3B | `1..=8`, every text model: the sequences decoded at once. Scoped like any field both models take (`--qwen38-spec-decode-lanes`, `--qwen38flashnext-spec-decode-lanes`); a general value is both models' on a switch. On the 27B each lane reserves its state (~233 MB with DFlash2 under hq-e8-2b, 40 MiB of it DFlash2's window, which the MTP head does not keep) and its share of the round buffers (~35 MB at a 7-token draft window: sampling, the decode and verify rounds, the drafter's), its decode and verify graphs are captured at widths up to the lanes, and the default host retained slots are two per lane: `2` frees ~1.6 GB of VRAM for the KV pool against `8`. On Flash-Next the lanes share the KV pool ([The KV pool](vram-and-kv-pool.md#the-kv-pool)): min(524,288 tokens, lanes × `--model-max-context`), never below one `--model-max-context` sequence and a page per retained slot. At `make`'s 262,144 tokens that is one context at one lane and 524,288 tokens from two lanes on, so one lane leaves the expert cache about 1 GiB more, and further lanes cost only their state; at 131,072 tokens three lanes get 393,216. `make MODEL=flash-next` runs 3 lanes at up to 262,144 tokens each (the checkpoint's trained positions); the `make` knob is `LANES`, passed in the started model's own section. |
 | `--model-decode-share <percent>` | `IGNIS_MODEL_DECODE_SHARE` | `25` on both models | The part of the time decoding lanes keep while a prompt prefills, 0-99: after a chunk that took `t`, the next chunk of the same prompt waits `t * s / (1 - s)` of wall time while they decode, and nothing waits when no lane decodes or after the prompt's last chunk. It trades the prefilling request's TTFT (about x1.33 at 25, x2 at 50, only while lanes decode) for the lanes' rate (15.6-18.3 tok/s on Flash-Next instead of ~1; why 25: [ADR 0018](../../adr/0018-chunk-level-prefill-decode-interleaving.md)). `--model-decode-share 0` restores one decode round per chunk, the pacing before [#92](../../findings/2026-10-07-27b-prefill-chunk-width.md); 50 splits time evenly. A prompt alone is unaffected. |
@@ -149,7 +149,8 @@ of a request that arrives during the read.
   prefill chunk.
 - **The bound.** `--model-prefill-solo-wait-ms` (`model.prefill_solo_wait_ms`,
   2000 by default) is the most that wait may be, in milliseconds: no span is
-  planned longer, so the first request to arrive is held to it too. 2 s
+  planned longer, so the first request to arrive is held to it too, but for
+  the load's first wide span, which nothing has timed yet (below). 2 s
   keeps the 16,384-token span on the RTX 5090 held to a 16 GB card's plan
   with either file (about 0.94 s on the trellis file and 1.15 s on the NVFP4
   one, as before the width adapted), so no short request waits longer than it
@@ -169,24 +170,38 @@ of a request that arrives during the read.
   right after the other, the second at most half as wide: both copy the same
   experts, so their difference is the time a token adds. A width is
   refused while the read's latest span, no wider, took longer than the bound,
-  and from a prompt's first token while a first span no wider did. The
-  load's first read has nothing timed: its first span is the prefill chunk,
-  and on the RTX 5090 held to a 16 GB card's plan it climbs 2,048, 4,096,
-  12,288, then 16,384 on the trellis file, since a narrow span's time a token
-  overstates a wide one's there. A read that stops climbing on a load that
-  has no such two spans yet takes one narrower span to time them, once a
-  load: the prefill chunk after a wider span, half of it after the chunk.
-  A later read takes its widths from the load's times from its
-  first span on: 16,384 from the first token there, as a fixed 16,384 reads,
-  and prompts that overtake together share a call of up to 16,384 tokens.
+  and from a prompt's first token while a first span no wider did. A later
+  read takes its widths from the load's times from its first span on, on
+  hq-e8-2b KV from the prompt's first token, as a fixed 16,384 reads, and
+  prompts that overtake together share a call of up to 16,384 tokens.
   Every span is timed, so the width follows the card and the context: a card
   that reads slower takes narrower spans, and the width narrows as the
   context grows and the indexer and the attention cost more a token. No
   card's constant is read.
-- **No span on the chunk's time alone.** A read whose prefill chunk takes
-  more than half the bound takes no wider span until it has timed half a
-  chunk after it: a card whose expert copies bind then takes the width the
-  bound allows, and one whose compute binds stays at the chunk.
+- **A load's first read starts wide.** On hq-e8-2b KV, the default, a load's
+  first read has nothing timed and takes the widest width the load kept from
+  its first token, or from its first multiple of 2,048 tokens after a reused
+  prefix, so the first prompt you time after a start is read as the later
+  ones are. A warm-up, a chat or a prompt too short to fill that width leaves
+  it to the first read that can. On a slow card that one span may pass the
+  bound, once a load: a 36-SM 16 GB card would take about 3.4 s for it,
+  projected, not measured. The first call several prompts share may pass it
+  once too, and the width is tried again only when the spans timed since put
+  it within the bound. The read then takes one prefill chunk, and the two
+  times give the widths that fit. Where the span was late only because the
+  card was cold, the next spans' times bring the width back, for that read
+  and the later ones.
+- **On BF16 KV the first read climbs.** A read's first span is the prefill
+  chunk there, and on the RTX 5090 held to a 16 GB card's plan it climbs
+  2,048, 4,096, 12,288, then 16,384 on the trellis file, since a narrow
+  span's time a token overstates a wide one's. A read that stops climbing on
+  a load that has no two spans to tell its copies by takes one narrower span
+  to time them, once a load: the prefill chunk after a wider span, half of it
+  after the chunk.
+- **No wider span on the chunk's time alone.** A read whose prefill chunk
+  takes more than half the bound takes no wider span on that time until it
+  has timed half a chunk after it: a card whose expert copies bind then takes
+  the width the bound allows, and one whose compute binds stays at the chunk.
   `--model-prefill-chunk-solo-wait`, which let 0.12.0-beta.1 take 4,096
   there on the chunk's own time, is read by no load from 0.12.0.
 - **The bits.** A span wider than the prefill chunk starts at the prompt's
@@ -241,10 +256,9 @@ of a request that arrives during the read.
   the NVFP4 file (1% sooner, the expert copies over the bus binding it); on
   the whole card, where `auto` is the prefill chunk, 3.35 s to 2.74 s and
   2.58 s to 2.13 s. On the NVFP4 file at the 16 GB plan a load's first long
-  reads climb to the wide span before they settle (the first 8,192-token read
-  after a load took 2.24 s against 1.22 s, the 65,536-token read after it
-  6.89 s against 4.94 s, timed under the profiler); later reads are level
-  with the build before. A short request that arrives during a read at the
+  reads are level with the build before: the first 8,192-token read
+  after a load 1.35 s against 1.32 s, the 65,536-token read after it
+  5.38 s against 5.40 s, timed under the profiler. A short request that arrives during a read at the
   16 GB plan waits about as long as before: its first token in 0.95 s on the
   trellis file (1.05 s before) and 0.89 s on the NVFP4 file (0.86 s before),
   its longest wait between tokens 0.38 s and 0.89 s, both as before

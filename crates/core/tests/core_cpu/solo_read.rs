@@ -1,8 +1,9 @@
 //! GitHub #946 (spec #954, decisions D and F): Qwen4-35B-A3B's solo read. A
-//! read's first span is the prefill chunk, a span wider than the chunk starts
-//! on the 2,048-token grid its widths are proven on, and under `auto` each
-//! span after the first takes the widest proven width whose time, predicted
-//! from the read's own timed spans, fits the wait bound
+//! read's first span is the prefill chunk on BF16 KV and a proven width on
+//! hq-e8-2b, the widest on a load that has timed none (GitHub #969), a span
+//! wider than the chunk starts on the 2,048-token grid its widths are proven
+//! on, and under `auto` each span takes the widest proven width whose time,
+//! predicted from the timed spans, fits the wait bound
 //! (`ignis_core::solo_read`).
 //!
 //! The speeds are the measured ones of a Qwen4-35B-A3B read at the 16 GB
@@ -286,6 +287,11 @@ fn served_cold(speed: Speed, read: Option<SoloRead>, overtake_share: f64, retain
     (sched, compute)
 }
 
+/// The calls `compute` ran that took longer than the 2 s bound, in order.
+fn over_the_bound(compute: &SpanCompute) -> Vec<Duration> {
+    compute.calls.lock().unwrap().iter().copied().filter(|&took| took > WAIT_2S).collect()
+}
+
 fn prompt(tokens: u32) -> RequestInput {
     salted(tokens, 0)
 }
@@ -468,25 +474,28 @@ fn a_lone_read_s_call_names_the_span_it_takes_next() {
 }
 
 /// GitHub #946, the owner's option (b), at the 16 GB plan as served (copy-bound,
-/// 2 s): a load's first read has nothing timed, its first span is the chunk,
-/// and from the chunk's time alone it climbs (the case the tip left at the
-/// chunk); a later read on the same load takes its first span at the widest
-/// width proven from the prompt's first token that the load's timed spans
-/// put within the bound, so a 65,536-token read is four spans, as a fixed
-/// 16,384 reads it. On BF16 KV the first span stays the chunk and the read
-/// widens from the next, at the load's times.
+/// 2 s): on hq-e8-2b a read's first span is the widest width proven from the
+/// prompt's first token, on the load's first read untimed (GitHub #969) and on
+/// a later one by the load's timed spans, so a 65,536-token read is four spans,
+/// as a fixed 16,384 reads it. On BF16 KV the first span stays the chunk: the
+/// load's first read climbs from its time, a later one widens from its second
+/// span, at the load's times.
 #[test]
-fn a_later_read_on_the_same_load_starts_at_a_proven_width_on_hq_e8_2b() {
+fn a_read_starts_at_a_proven_width_on_hq_e8_2b_and_at_the_chunk_on_bf16() {
     for (kv, rule) in [("hq-e8-2b", on_hq(auto(WAIT_2S))), ("BF16", auto(WAIT_2S))] {
         let (mut sched, compute) = served(COPY_BOUND, Some(rule));
         // A short call first, as a client's hello: no width of the ladder.
         assert_eq!(read_alone(&mut sched, 20), [(20, false)], "{kv}");
         let first = read_alone(&mut sched, 65_536);
-        assert_eq!(
-            first,
-            [(CHUNK, false), (4096, true), (12_288, true), (SOLO, true), (SOLO, true), (14_336, true)],
-            "{kv}: the load's first read, from its chunk's time a token"
-        );
+        if kv == "hq-e8-2b" {
+            assert_eq!(first, [(SOLO, true); 4], "{kv}: the load's first read");
+        } else {
+            assert_eq!(
+                first,
+                [(CHUNK, false), (4096, true), (12_288, true), (SOLO, true), (SOLO, true), (14_336, true)],
+                "{kv}: the load's first read, from its chunk's time a token"
+            );
+        }
         let later = read_alone(&mut sched, 65_536);
         let short = read_alone(&mut sched, 8192);
         if kv == "hq-e8-2b" {
@@ -514,23 +523,26 @@ fn a_later_read_on_the_same_load_starts_at_a_proven_width_on_hq_e8_2b() {
 }
 
 /// GitHub #946 at 2 s on the RTX 5090 (its whole-card speed) and a 36-SM
-/// card: the first read climbs from its chunk, a later one starts at the
-/// width the first read's spans held; on the 36-SM card a long read's deep
+/// card: the load's first read starts at 16,384 on both (GitHub #969), which
+/// the RTX 5090 keeps. On the 36-SM card that span takes 3.4 s, the one call
+/// of the load past the bound: the read times the chunk after it, the two
+/// tell 8,192 fits, and every later read starts there; a long read's deep
 /// spans over the bound at 8,192 do not hold a later short read's first span
 /// below the width a first span took within it.
 #[test]
 fn the_first_span_follows_the_load_s_times_on_both_cards() {
     let (mut sched, _) = served(RTX_5090, Some(on_hq(auto(WAIT_2S))));
-    assert_eq!(read_alone(&mut sched, 65_536), [(CHUNK, false), (SOLO, true), (SOLO, true), (SOLO, true), (14_336, true)]);
+    assert_eq!(read_alone(&mut sched, 65_536), [(SOLO, true); 4]);
     assert_eq!(read_alone(&mut sched, 65_536), [(SOLO, true); 4]);
 
     let (mut sched, compute) = served(SM_36, Some(on_hq(auto(WAIT_2S))));
-    // At 8,192, no wider width within the bound, it times the chunk once.
-    let mut first = vec![(CHUNK, false), (4096, true), (8192, true), (CHUNK, false)];
-    first.extend([(8192, true); 6]);
+    let mut first = vec![(SOLO, true), (CHUNK, false)];
+    first.extend([(8192, true); 5]);
+    first.push((6144, true));
     assert_eq!(read_alone(&mut sched, 65_536), first);
     assert_eq!(read_alone(&mut sched, 65_536), [(8192, true); 8]);
-    assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S));
+    let over = over_the_bound(&compute);
+    assert_eq!(over, [SM_36.span(0, SOLO)], "once a load");
     // 254,000 tokens: 8,192 until its context outgrows the bound, narrower after.
     let long = read_alone(&mut sched, 254_000);
     assert_eq!(long[0], (8192, true));
@@ -538,17 +550,19 @@ fn the_first_span_follows_the_load_s_times_on_both_cards() {
     assert_eq!(read_alone(&mut sched, 8192), [(8192, true)], "{long:?}");
 }
 
-/// GitHub #946: a wide first span that came in over the bound (here a first
-/// span slower than the warm spans of its width) is not tried again from the
-/// prompt's first token: the next reads start one width narrower, within it.
+/// GitHub #946: a wide first span that came in over the bound (here every
+/// first span slower than the warm spans of its width) is not tried again
+/// from the prompt's first token: the next reads start one width narrower,
+/// within it. The load's first wide call alone does not count (GitHub #969):
+/// a cold card is slower there, so its width is tried once more where the
+/// warm spans put it within the bound.
 #[test]
 fn a_first_span_over_the_bound_is_not_tried_again() {
     let cold_first = Speed { first_per_token_us: 80.0, ..COPY_BOUND };
     let (mut sched, compute) = served(cold_first, Some(on_hq(auto(WAIT_2S))));
-    read_alone(&mut sched, 65_536);
-    let over = read_alone(&mut sched, 65_536);
-    assert_eq!(over[0], (SOLO, true));
-    assert!(*compute.calls.lock().unwrap().iter().find(|&&took| took > WAIT_2S).expect("the wide first span over the bound") > WAIT_2S);
+    assert_eq!(read_alone(&mut sched, 65_536)[0], (SOLO, true), "the load's first, untimed");
+    assert_eq!(read_alone(&mut sched, 65_536)[0], (SOLO, true), "once more, by the warm spans");
+    assert_eq!(over_the_bound(&compute).len(), 2);
     compute.calls.lock().unwrap().clear();
     for _ in 0..2 {
         let spans = read_alone(&mut sched, 65_536);
@@ -628,18 +642,22 @@ fn calls_until_read(sched: &mut ConcreteScheduler, ids: &[u64]) -> Vec<Vec<(u64,
 
 /// GitHub #946 at the 16 GB plan as served on the NVFP4 file, a span's copies
 /// near half the 2 s bound: a 4,096-token span's time a token puts 8,192 at
-/// the bound, so every later prompt was read in 4,096-token spans and prompts
-/// that overtake together at the chunk. Two spans of one read, one right
-/// after the other, tell the copies from the work: a later read takes 16,384
-/// from its first token, as main's fixed 16,384 reads.
+/// the bound, and an 8,128-token one's 16,384 past it. On hq-e8-2b every read
+/// takes the widest width from its first token, the load's first and the first
+/// one long enough to fill it among them (GitHub #969), as main's fixed 16,384
+/// reads; a warm-up, two chats and an 8,192-token prompt before it, as the
+/// bench's profiled start reads them, leave it that. On BF16 KV, whose first
+/// span is the chunk, two spans of one read, one right after the other, tell
+/// the copies from the work.
 #[test]
 fn a_copy_bound_load_reads_at_the_widest_width_the_bound_allows() {
-    let (mut sched, compute) = served_cold(NVFP4, Some(on_hq(auto(WAIT_2S))), 0.25, 16, Duration::ZERO);
-    for k in 0..3 {
+    let (mut sched, compute) = served_cold(NVFP4, Some(on_hq(auto(WAIT_2S))), 0.25, 16, Duration::from_millis(2500));
+    assert_eq!(read_input(&mut sched, salted(1, 99)), [(1, false)], "a warm-up, over the bound on a cold card");
+    for k in 0..2 {
         read_input(&mut sched, salted(80, 100 + k));
     }
-    let first = read_input(&mut sched, salted(8150, 10));
-    assert_eq!(first, [(CHUNK, false), (4096, true), (1984, true), (22, false)], "the load's first read climbs from its chunk");
+    assert_eq!(read_input(&mut sched, salted(8150, 10)), [(8128, true), (22, false)], "the load's first 8,192-token read");
+    assert_eq!(read_input(&mut sched, salted(65_536, 31)), [(SOLO, true); 4], "the load's first long read");
     for k in 1..3 {
         assert_eq!(read_input(&mut sched, salted(8150, 10 + k)), [(8128, true), (22, false)], "as main reads it");
     }
@@ -651,7 +669,7 @@ fn a_copy_bound_load_reads_at_the_widest_width_the_bound_allows() {
     let calls = calls_until_read(&mut sched, &[&[lone][..], &ids].concat());
     assert_eq!(calls, [vec![(ids[0], 8128), (ids[1], 8128)], vec![(ids[0], 22), (ids[1], 22)], vec![(lone, 22)], vec![(ids[2], 8128)], vec![(ids[2], 22)]]);
     assert_eq!(read_input(&mut sched, salted(65_536, 30)), [(SOLO, true); 4]);
-    assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S), "{:?}", compute.calls.lock().unwrap());
+    assert!(compute.calls.lock().unwrap().iter().skip(1).all(|&took| took <= WAIT_2S), "{:?}", compute.calls.lock().unwrap());
 
     // Prompts that overtake together from the load's times: four of 8,192 at
     // 4,096 each (16,384 tokens, 1.15 s), two whole.
@@ -662,22 +680,26 @@ fn a_copy_bound_load_reads_at_the_widest_width_the_bound_allows() {
     assert_eq!(rule.shared_first_width(CHUNK, SOLO, &[8192; 4], &load), 4096);
     assert_eq!(rule.shared_first_width(CHUNK, SOLO, &[8192; 2], &load), SOLO, "each job its whole prompt");
 
-    // A span's copies past half the bound: the chunk's time a token admits
-    // nothing wider, so the read times half a chunk after its chunk, once a
-    // load, and takes 16,384 from the next grid point.
+    // A span's copies past half the bound on BF16 KV: the chunk's time a
+    // token admits nothing wider, so the read times half a chunk after its
+    // chunk, once a load, and takes 16,384 from the next grid point.
     for fixed_us in [1_050_000.0, 1_500_000.0] {
-        let (mut sched, compute) = served(Speed { fixed_us, ..NVFP4 }, Some(on_hq(auto(WAIT_2S))));
+        let (mut sched, compute) = served(Speed { fixed_us, ..NVFP4 }, Some(auto(WAIT_2S)));
         assert_eq!(
             read_alone(&mut sched, 65_536),
             [(CHUNK, false), (1024, false), (1024, false), (SOLO, true), (SOLO, true), (SOLO, true), (12_288, true)],
             "{fixed_us}"
         );
-        assert_eq!(read_alone(&mut sched, 65_536), [(SOLO, true); 4], "{fixed_us}: once a load");
+        assert_eq!(
+            read_alone(&mut sched, 65_536),
+            [(CHUNK, false), (SOLO, true), (SOLO, true), (SOLO, true), (14_336, true)],
+            "{fixed_us}: once a load"
+        );
         assert!(compute.calls.lock().unwrap().iter().all(|&took| took <= WAIT_2S), "{:?}", compute.calls.lock().unwrap());
     }
     // Reads of 7,000 tokens leave no pair: the long read after them times one
     // at its second span rather than stay at 4,096.
-    let (mut sched, _) = served(Speed { fixed_us: 1_000_000.0 - 30_000.0, ..NVFP4 }, Some(on_hq(auto(WAIT_2S))));
+    let (mut sched, _) = served(Speed { fixed_us: 1_000_000.0 - 30_000.0, ..NVFP4 }, Some(auto(WAIT_2S)));
     for _ in 0..2 {
         read_alone(&mut sched, 7000);
     }
@@ -690,7 +712,7 @@ fn a_copy_bound_load_reads_at_the_widest_width_the_bound_allows() {
 /// flatten the time a token adds), and across reads of different depths (a
 /// pair is two spans of one read, one after the other: a deep tail says
 /// nothing of a shallow span of another read). No call is planned past the
-/// bound.
+/// bound but the load's first wide one, untimed (GitHub #969).
 #[test]
 fn copies_counted_once_stay_a_bound_where_the_work_binds() {
     let cold = Duration::from_millis(600);
@@ -719,11 +741,122 @@ fn copies_counted_once_stay_a_bound_where_the_work_binds() {
                 for (k, &tokens) in (0..).zip(lengths) {
                     read_input(&mut sched, salted(tokens, k));
                 }
-                let calls = compute.calls.lock().unwrap();
                 // A span of the width before it, one span deeper, may cross
-                // the bound by that span's context, as before: under 1%.
-                assert!(calls.iter().all(|&took| took <= WAIT_2S.mul_f64(1.01)), "{speed:?} {lengths:?}: {:?}", calls.iter().max());
+                // the bound by that span's context, as before: 26 ms at
+                // 8,192 tokens on the 36-SM card, 1.3%.
+                let past: Vec<Duration> = over_the_bound(&compute).into_iter().filter(|&took| took > WAIT_2S.mul_f64(1.013)).collect();
+                assert!(past.len() <= 1, "{speed:?} {lengths:?} {retained}: {past:?} of {:?}", compute.calls.lock().unwrap());
             }
         }
     }
+}
+
+/// GitHub #969: a load's first read starts wide with nothing timed, and its
+/// calls name the spans it takes next (#951) from the first: the width is
+/// held to be within the bound until its span has been timed.
+#[test]
+fn a_load_s_first_read_names_the_spans_it_takes() {
+    for speed in [RTX_5090, COPY_BOUND, NVFP4] {
+        let (mut sched, compute) = served(speed, Some(on_hq(auto(WAIT_2S))));
+        // Two short prompts first: the line through their calls says nothing of a wide span.
+        read_alone(&mut sched, 1);
+        read_alone(&mut sched, 22);
+        compute.hints.lock().unwrap().clear();
+        assert_eq!(read_alone(&mut sched, 65_536), [(SOLO, true); 4], "{speed:?}");
+        assert_eq!(*compute.hints.lock().unwrap(), [(SOLO, SOLO), (SOLO, SOLO), (SOLO, SOLO), (SOLO, 0)], "{speed:?}");
+    }
+}
+
+/// GitHub #969: a load's first wide span over the bound because the card was
+/// cold holds no later read narrow. The chunk right after it, warm, bounds the
+/// next one; the next read starts at the widest width again, by the warm spans'
+/// times. At a 36-SM card's speed it starts at 8,192, the widest within the
+/// bound there, cold first span or not. The bound is passed once a load.
+#[test]
+fn a_cold_first_span_over_the_bound_holds_no_later_read_narrow() {
+    let cold = |speed, added| served_cold(speed, Some(on_hq(auto(WAIT_2S))), 0.0, 0, Duration::from_millis(added));
+    let (mut sched, compute) = cold(NVFP4, 1000);
+    assert_eq!(
+        read_alone(&mut sched, 65_536),
+        [(SOLO, true), (CHUNK, false), (12_288, true), (SOLO, true), (SOLO, true), (2048, true)]
+    );
+    for _ in 0..2 {
+        assert_eq!(read_alone(&mut sched, 65_536), [(SOLO, true); 4]);
+    }
+    assert_eq!(over_the_bound(&compute).len(), 1);
+
+    // An 8,192-token prompt first, then only such prompts: the second read climbs, and those after it are one span.
+    let (mut sched, compute) = cold(NVFP4, 1000);
+    assert_eq!(read_alone(&mut sched, 8192), [(8192, true)]);
+    read_alone(&mut sched, 8192);
+    for _ in 0..2 {
+        assert_eq!(read_alone(&mut sched, 8192), [(8192, true)]);
+    }
+    assert_eq!(over_the_bound(&compute).len(), 1);
+
+    let (mut sched, compute) = cold(SM_36, 600);
+    assert_eq!(read_alone(&mut sched, 65_536)[..2], [(SOLO, true), (CHUNK, false)]);
+    for _ in 0..2 {
+        assert_eq!(read_alone(&mut sched, 65_536), [(8192, true); 8]);
+    }
+    assert_eq!(over_the_bound(&compute).len(), 1);
+}
+
+/// GitHub #969: the load's first long read may follow a short one whose prefix
+/// it reuses: its narrow span to the grid, then the widest width, as the first
+/// span that may be wide; on BF16 KV it climbs, as before.
+#[test]
+fn a_load_s_first_long_read_after_a_reused_prefix_is_wide_from_the_grid_on_hq_e8_2b() {
+    for (kv, rule) in [("hq-e8-2b", on_hq(auto(WAIT_2S))), ("BF16", auto(WAIT_2S))] {
+        let (mut sched, _) = served_reusing(NVFP4, Some(rule));
+        // One system block of 1,500 tokens, published at its last page boundary.
+        let shares = |tokens| RequestInput { system_block_tokens: Some(1500), ..salted(tokens, 1) };
+        assert_eq!(read_input(&mut sched, shares(1600))[0], (1472, false), "{kv}");
+        let long = read_input(&mut sched, shares(51_200));
+        assert_eq!(long[0], (576, false), "{kv}: to the grid: {long:?}");
+        assert_eq!(long[1], if kv == "BF16" { (CHUNK, false) } else { (SOLO, true) }, "{kv}: {long:?}");
+    }
+}
+
+/// GitHub #969: a fresh load's first call may be one several prompts share, a
+/// short one and a long one that arrived together: as wide as a first read's
+/// span, its tokens in all. It times no lone span, so the load's first long
+/// read alone is still wide. On a 36-SM card the shared call passes the bound
+/// and so does the load's first wide span alone (the second pair's long
+/// prompt, past the chunk they share), and no later call does.
+#[test]
+fn a_fresh_load_s_shared_call_is_wide_and_leaves_its_first_long_read_wide() {
+    for (speed, over) in [(NVFP4, 0), (SM_36, 2)] {
+        let (mut sched, compute) = served(speed, Some(on_hq(auto(WAIT_2S))));
+        let pair = |sched: &mut ConcreteScheduler, salt: u32| {
+            let ids = [(1000, salt), (15_000, salt + 1)].map(|(tokens, k)| sched.submit(salted(tokens, k), RequestClass::Agent).unwrap());
+            calls_until_read(sched, &ids).into_iter().map(|call| call.into_iter().map(|(_, tokens)| tokens).collect()).collect::<Vec<Vec<u32>>>()
+        };
+        assert_eq!(pair(&mut sched, 1), [[1000, 15_000]], "{speed:?}");
+        pair(&mut sched, 3);
+        let alone = read_alone(&mut sched, 65_536);
+        assert!(over > 0 || alone[0] == (SOLO, true), "{speed:?}: {alone:?}");
+        pair(&mut sched, 5);
+        assert_eq!(over_the_bound(&compute).len(), over, "{speed:?}: {:?}", compute.calls.lock().unwrap());
+    }
+}
+
+/// GitHub #969, as served on the NVFP4 file at the 16 GB plan where the host
+/// copies slowly: an 8,192-token prompt in 1.31 s, two that share a call in
+/// 2.1 s, over the bound. The load's first long read after them is wide all
+/// the same; a later shared call is held to the bound by the lone spans' times.
+#[test]
+fn a_shared_call_over_the_bound_leaves_the_first_long_read_wide() {
+    let rule = on_hq(auto(WAIT_2S));
+    let none = SpanTimes::default();
+    let mut load = WidthTimes::default();
+    load.record(CHUNK, 8128, 0, Duration::from_millis(1310), true);
+    load.record_call(CHUNK, 8128, false, Duration::from_millis(1310));
+    assert_eq!(rule.shared_first_width(CHUNK, SOLO, &[8192; 2], &load), SOLO);
+    load.record_call(CHUNK, 8128, true, Duration::from_millis(2100));
+    assert_eq!(rule.span_width(CHUNK, SOLO, 0, 65_536, &none, &load), SOLO);
+    assert_eq!(rule.shared_first_width(CHUNK, SOLO, &[8192; 2], &load), 4096);
+    // A lone wide call over the bound ends it for both.
+    load.record_call(CHUNK, 8128, false, Duration::from_millis(2100));
+    assert_ne!(rule.span_width(CHUNK, SOLO, 0, 65_536, &none, &load), SOLO);
 }
