@@ -960,3 +960,53 @@ refused by its name, and beside the NVFP4 file the trellis file's drafter is ano
 From GitHub #912 the catalog's trellis file holds the drafter as a part of its own, which `pack` carries as it carries
 every part of the trellis file, with no `--added-part`; named for a part the trellis file holds, `--added-part` is
 refused.
+
+### 15.2 An abliteration's routed experts in NVFP4 (GitHub #963)
+
+huihui-ai's abliteration of Qwen4-35B-A3B (`huihui-ai/Huihui-Qwen4-35B-A3B-abliterated` at
+`ab982bc91941d8fb1404683ba9e8d3baef3ebe39`) changed the routed experts' down projection in layers 3 to 31 and no other
+routed expert tensor (#962's CPU check). No NVFP4 checkpoint of it exists. Its NVFP4 file is §15.1's with the
+abliteration's trellis file as the base, and a work tree that keeps the standard NVFP4 file's records but those.
+
+**The encoder** (`ignis_artifact::flash_next::nvfp4::quantize`) writes a BF16 matrix as §15.1's words, weight-only, by
+the rule Model Optimizer exports a weight with, in the FP32 arithmetic of its GPU export, where every division is a
+multiplication by the divisor's FP32 reciprocal:
+
+| | Rule |
+|---|---|
+| Weight scale | `fp32(amax · fp32(1/2688))`, `amax` the plane's largest magnitude; gate and up are one plane |
+| Block scale, per 16 along a row | `e4m3(fp32(fp32(bamax · fp32(1/6)) · fp32(1/scale)))`, rounded to nearest even; 1.0 (0x38) for a group of zeros |
+| Code | `x = fp32(w · fp32(1/fp32(e4m3 · scale)))` to the nearest E2M1 magnitude; a tie at 0.75, 1.75 or 3.5 rounds up, at 0.25, 1.25, 2.5 or 5 down; past 5 is 6 |
+| Sign | bit 3 is `x < 0`: a negative that rounds to zero is code 8, a negative zero code 0 |
+| Divisor | the weight scale's reciprocal, as §15.1 |
+
+**What the published records hold.** Held to the BF16 weights the abliteration did not change (every `gate_up_proj`,
+and `down_proj` in layers 0-2 and 32-39: 13,056 records), all 13,056 have the rule's weight scale and divisor, and
+under their own block scales the rule's codes, bit for bit: none of their 24,427,626,496 elements differs. The
+reciprocals decide the elements whose quotient sits on a bound; an exact division would round some of them the other
+way. Their block scales are not the maxima's: 439,188,814 of 1,526,726,656 (28.8%) are, and no record is the rule's
+byte for byte. The checkpoint's model card says it was calibrated with `local_hessian`, which picks each block scale
+against the calibration's activations; those are not published. ignis's encoding of a changed projection uses the
+maxima, as Model Optimizer does without that calibration, so its block scales are the only part of the rule the
+published records do not hold: their arithmetic follows the weight scale's, and no published record can check it.
+
+**The work tree** is §15.1's, written by `ignis-artifact-experts reencode`. Each layer's records are the standard
+NVFP4 file's, byte for byte, but the down records of the layers `--layers` names, which are the rule's encoding of the
+abliterated checkpoint's `down_proj`. Each layer's `input_scales.bin` holds the standard file's four scalars, so the
+activation scales are RadixArk's, not measured again. A layer's `reencode.json` says whether its down records are
+re-encoded, with the oracle's counts; `DONE` lists it. `converter.json` names the file the records come from (its
+name, `model_id`, `weights_id`, hash and its own `record/experts.json`), the BF16 checkpoint's source record, the
+layers, the rule, the geometry `pack` reads, and the oracle's totals. With `--layers 3-31` it holds 7,424 re-encoded
+records and 13,056 of the standard file's, the same 18,124,636,160 bytes of records as §15.1's.
+
+**The oracle** (`--oracle`) holds every record the abliteration did not change, whose BF16 weights are on disk, to
+them: the weight scale is the rule's, and so are the codes encoded under the record's own block scales. It counts the
+block scales that are the maxima's, the records the rule gives back byte for byte, and the records whose shard is not
+on disk, and names the first code that is not the rule's.
+
+**The commands.** `ignis-artifact-experts reencode --nvfp4 qwen4_35b_a3b_nvfp4.ignis --checkpoint <dir> --source
+<record> --layers 3-31 --work <work> --oracle` (at most 4 threads); the source record lists each shard's bytes and
+SHA-256, as `ignis-source.json` does, and the shards read must be its size. Then §15.1's `pack` with the abliteration's
+trellis file as `--base`. `ignis-artifact-file compare <a.ignis> <b.ignis>` reads both models whole and says, object
+by object, which are the same bytes under the same description in the same part, which differ and how, and which one
+side alone holds, grouped by name with its numbers as `N`, with each group's count and first numbers (the layers).

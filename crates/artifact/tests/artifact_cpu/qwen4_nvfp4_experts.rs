@@ -4,11 +4,14 @@
 //! layout is converted, packed into its place through the command, and the
 //! file binds with its experts in NVFP4 and its head's in trellis. The
 //! reduced DFlash2 drafter of `qwen4_dflash2`, added beside the trellis file,
-//! is carried into the NVFP4 file as its own part (GitHub #851).
+//! is carried into the NVFP4 file as its own part (GitHub #851). An
+//! abliteration's tree keeps the NVFP4 file's records but the changed down
+//! projections, which ignis encodes from BF16 weights (GitHub #963).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ignis_artifact::flash_next::nvfp4::quantize::{quantize, quantize_with};
 use ignis_artifact::flash_next::nvfp4::{self, fixture as checkpoint};
 use ignis_artifact::flash_next::{self, dflash2, mtp, ExpertFormat, FlashNextGeometry, Projection, QWEN4_35B_A3B_MODEL_ID};
 use ignis_artifact::ignis::pack::{add, repack, Add, Layout, Repack};
@@ -343,4 +346,242 @@ fn an_expert_in_an_unknown_format_is_refused_by_name() {
         .experts(&["pack", "--base", &s(&trellis.base), "--work", &s(&work), "--weights-id", "x", "--date", "2026-12-08", "--out", &s(&trellis.path("x.ignis"))])
         .unwrap_err();
     assert!(err.contains("experts.idx entry 5: expert format tag 0x06 is not NVFP4's, 0x80"), "{err}");
+}
+
+/// GitHub #963: the layers of the reduced abliteration whose down
+/// projections change.
+const CHANGED: [usize; 2] = [1, 2];
+
+/// The reduced model's NVFP4 file made as the published one is, its records
+/// Model Optimizer's encoding of BF16 weights, beside the BF16 checkpoint of
+/// an abliteration of it: the same weights but for the down projections of
+/// [`CHANGED`].
+struct Abliterated {
+    trellis: Trellis,
+    geometry: FlashNextGeometry,
+    standard: PathBuf,
+}
+
+impl Abliterated {
+    fn new(name: &str) -> Self {
+        let trellis = Trellis::new(name);
+        let geometry = FlashNextGeometry::of(&Reader::open(&trellis.base).unwrap()).unwrap();
+        let words = |layer: usize, expert: u64| {
+            Projection::ALL.map(|projection| {
+                let [rows, columns] = geometry.projection_shape(projection);
+                quantize(&Self::expert(&geometry, layer, projection, expert, false), rows, columns).unwrap()
+            })
+        };
+        checkpoint::write_with(&trellis.path("rule-checkpoint"), &geometry, &serde_json::json!({}), &words).unwrap();
+        let s = |path: &Path| path.to_str().unwrap().to_owned();
+        let (base, standard) = (s(&trellis.base), trellis.path("qwen4_35b_a3b_nvfp4.ignis"));
+        let (rule_checkpoint, rule_work) = (s(&trellis.path("rule-checkpoint")), s(&trellis.path("rule-work")));
+        trellis.experts(&["convert", "--checkpoint", &rule_checkpoint, "--base", &base, "--work", &rule_work]).unwrap();
+        let pack = ["pack", "--base", &base, "--work", &rule_work, "--weights-id", "nvfp4-fixture", "--date", "2026-12-08", "--smallest-card", "32"];
+        trellis.experts(&[&pack[..], &["--out", &s(&standard)]].concat()).unwrap();
+        checkpoint::write_bf16(&trellis.path("abliterated"), &geometry, &|layer, projection| {
+            checkpoint::bf16_weights(&geometry, layer, projection, u64::from(CHANGED.contains(&layer) && projection == Projection::Down))
+        })
+        .unwrap();
+        Self { trellis, geometry, standard }
+    }
+
+    /// Expert `expert`'s BF16 weights of `layer`'s `projection`, the
+    /// abliteration's when `abliterated`.
+    fn expert(geometry: &FlashNextGeometry, layer: usize, projection: Projection, expert: u64, abliterated: bool) -> Vec<u16> {
+        let [rows, columns] = geometry.projection_shape(projection);
+        let changed = abliterated && CHANGED.contains(&layer) && projection == Projection::Down;
+        let all = checkpoint::bf16_weights(geometry, layer, projection, u64::from(changed));
+        let each = (rows * columns) as usize;
+        all[expert as usize * each..(expert as usize + 1) * each].to_vec()
+    }
+
+    /// `reencode` of the abliteration with `more` arguments into `work`.
+    fn reencode(&self, work: &str, more: &[&str]) -> Result<String, String> {
+        let s = |path: &Path| path.to_str().unwrap().to_owned();
+        let (standard, checkpoint, work) = (s(&self.standard), s(&self.trellis.path("abliterated")), s(&self.trellis.path(work)));
+        let args = ["reencode", "--nvfp4", &standard, "--checkpoint", &checkpoint, "--work", &work];
+        self.trellis.experts(&[&args[..], more].concat())
+    }
+}
+
+/// The work tree holds the NVFP4 file's records and scalars byte for byte,
+/// but the down records of the changed layers, which are the rule's encoding
+/// of the abliterated weights; the oracle finds every other record the rule's
+/// encoding of the weights it was made from; `pack` and `check` take the
+/// tree, and the comparison of the packed file with the NVFP4 file finds only
+/// the re-encoded records and the converter's record differ.
+#[test]
+fn the_reencoded_tree_is_the_nvfp4_files_but_the_changed_down_records() {
+    let abliterated = Abliterated::new("nvfp4-reencode");
+    let (trellis, geometry) = (&abliterated.trellis, &abliterated.geometry);
+    let said = abliterated.reencode("reencoded", &["--layers", "1-2", "--oracle", "--threads", "3"]).unwrap();
+    assert!(said.contains("re-encoded 8 records, kept 24 as the NVFP4 file's"), "{said}");
+
+    let standard = Reader::open(&abliterated.standard).unwrap();
+    let work = trellis.path("reencoded");
+    for layer in 0..geometry.layers {
+        let dir = nvfp4::convert::layer_dir(&work, layer);
+        let bin = std::fs::read(dir.join("experts.bin")).unwrap();
+        let mut at = 0;
+        for expert in 0..geometry.experts {
+            for projection in Projection::ALL {
+                let theirs = standard.payload(&flash_next::expert_name(layer, expert, projection)).unwrap().data;
+                let ours = &bin[at..at + theirs.len()];
+                at += theirs.len();
+                if CHANGED.contains(&layer) && projection == Projection::Down {
+                    let [rows, columns] = geometry.projection_shape(projection);
+                    let weights = Abliterated::expert(geometry, layer, projection, expert, true);
+                    assert_eq!(ours, &nvfp4::encode(&quantize(&weights, rows, columns).unwrap()).unwrap()[..], "layer {layer} expert {expert}");
+                    assert_ne!(ours, theirs, "layer {layer} expert {expert}: the abliteration changed it");
+                } else {
+                    assert!(ours == theirs, "layer {layer} expert {expert} {projection:?} is the NVFP4 file's");
+                }
+            }
+        }
+        assert_eq!(at, bin.len());
+        let scalars: Vec<u8> = Projection::ALL
+            .iter()
+            .flat_map(|&p| [nvfp4::divisor_name(layer, p), nvfp4::scale_name(layer, p)])
+            .flat_map(|name| standard.payload(&name).unwrap().data.to_vec())
+            .collect();
+        assert_eq!(std::fs::read(dir.join("input_scales.bin")).unwrap(), scalars, "layer {layer}'s activation scalars are the NVFP4 file's");
+    }
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(work.join("converter.json")).unwrap()).unwrap();
+    assert_eq!(record["reencoded"]["layers"], serde_json::json!(CHANGED));
+    assert_eq!(record["reencoded"]["records"], 8);
+    assert_eq!(record["records_from"]["weights_id"], "nvfp4-fixture");
+    assert_eq!(record["records_from"]["hash"], standard.model().unwrap().name().hash.as_str());
+    assert_eq!(record["records_from"]["converter"]["source"]["revision"], "fixture");
+    assert_eq!(record["source"]["repository"], "fixture");
+    let oracle = &record["oracle"];
+    let blocks = 4 * 4 * 256 * 128 / 16 + 2 * 4 * 128 * 128 / 16;
+    let expected = serde_json::json!({
+        "records": 24, "weight_scales_rule": 24, "codes_rule_under_own_block_scales": 24,
+        "code_elements": 16 * blocks, "code_elements_differing": 0, "blocks": blocks, "blocks_max_rule": blocks,
+        "records_identical": 24, "records_not_on_disk": 0, "first_difference": null,
+    });
+    assert_eq!(*oracle, expected);
+    assert_eq!(record["geometry"]["layers"], 4);
+
+    // The tree packs onto the abliteration's trellis file (here the reduced
+    // trellis file itself), and the check holds the file to it.
+    let s = |path: &Path| path.to_str().unwrap().to_owned();
+    let out = trellis.path("abliterated_nvfp4.ignis");
+    let args = ["pack", "--base", &s(&trellis.base), "--work", &s(&work), "--weights-id", "nvfp4-abliterated-fixture", "--date", "2026-12-13"];
+    let packed = trellis.experts(&[&args[..], &["--smallest-card", "32", "--out", &s(&out)]].concat()).unwrap();
+    assert!(packed.contains("32 NVFP4 records; 16 activation divisors and scales"), "{packed}");
+    let file = Reader::open(&out).unwrap();
+    assert_eq!(file.part("record").unwrap().payload("record/experts.json").unwrap().data, &std::fs::read(work.join("converter.json")).unwrap()[..]);
+
+    let compared = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-file")).arg("compare").arg(&abliterated.standard).arg(&out).output().unwrap();
+    let report = String::from_utf8_lossy(&compared.stdout);
+    assert!(compared.status.success(), "{report}{}", String::from_utf8_lossy(&compared.stderr));
+    let groups: Vec<&str> = report.lines().filter(|line| line.starts_with("  ")).collect();
+    let expected = ["  8 other bytes: layers.N.mlp.experts.N.down_proj [1-2]", "  1 another description: record/experts.json"];
+    assert_eq!(groups, expected, "the converter's record is of another size: {report}");
+    assert!(report.contains("part text: another recorded hash") && report.contains("part mtp: the same recorded hash"), "{report}");
+}
+
+/// What the command refuses: a layer the model does not have, a changed
+/// layer whose weights are not on disk, a source record that does not list
+/// the shard; the oracle counts the records whose weights are not there, and
+/// a record that is not the rule's is counted and told where.
+#[test]
+fn the_reencode_refuses_by_name_and_the_oracle_counts_what_it_cannot_hold() {
+    let abliterated = Abliterated::new("nvfp4-reencode-refused");
+    let err = abliterated.reencode("a", &["--layers", "4"]).unwrap_err();
+    assert!(err.contains("layer 4 is not one of the model's 4"), "{err}");
+    let err = abliterated.reencode("a", &["--layers", "2-x"]).unwrap_err();
+    assert!(err.contains("--layers takes numbers and ranges"), "{err}");
+
+    // A record of the NVFP4 file that is not the rule's: the oracle finds it.
+    let changed = abliterated.trellis.path("changed.ignis");
+    std::fs::copy(&abliterated.standard, &changed).unwrap();
+    let reader = Reader::open(&changed).unwrap();
+    let at = reader.payload(&flash_next::expert_name(3, 1, Projection::Down)).unwrap().absolute_offset as usize;
+    drop(reader);
+    let mut bytes = std::fs::read(&changed).unwrap();
+    bytes[at + 100] ^= 0x01;
+    std::fs::write(&changed, bytes).unwrap();
+    let s = |path: &Path| path.to_str().unwrap().to_owned();
+    let (checkpoint_dir, work) = (abliterated.trellis.path("abliterated"), abliterated.trellis.path("b"));
+    let args = ["reencode", "--nvfp4", &s(&changed), "--checkpoint", &s(&checkpoint_dir), "--work", &s(&work), "--layers", "1-2", "--oracle"];
+    abliterated.trellis.experts(&args).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(work.join("converter.json")).unwrap()).unwrap();
+    let oracle = &record["oracle"];
+    assert_eq!((oracle["records"].as_u64(), oracle["codes_rule_under_own_block_scales"].as_u64(), oracle["records_identical"].as_u64()), (Some(24), Some(23), Some(23)));
+    assert_eq!(oracle["code_elements_differing"], 1);
+    let first = oracle["first_difference"].as_str().unwrap();
+    assert!(first.starts_with("layers.3.mlp.experts.1.down_proj: element (1, 72)"), "{first}");
+
+    // The second shard (layers 2 and 3) gone: layer 2's down is needed, and
+    // the oracle counts the eight records whose weights it held.
+    std::fs::remove_file(checkpoint_dir.join("model-00002-of-00002.safetensors")).unwrap();
+    let err = abliterated.reencode("c", &["--layers", "1-2"]).unwrap_err();
+    assert!(err.contains("layers.2.mlp.experts.down_proj is in model-00002-of-00002.safetensors, which is not in"), "{err}");
+    abliterated.reencode("c", &["--layers", "1", "--oracle"]).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(abliterated.trellis.path("c").join("converter.json")).unwrap()).unwrap();
+    assert_eq!((record["oracle"]["records"].as_u64(), record["oracle"]["records_not_on_disk"].as_u64()), (Some(12), Some(16)));
+    assert_eq!(record["source"]["shards"].as_object().unwrap().keys().collect::<Vec<_>>(), ["model-00001-of-00002.safetensors"]);
+
+    // A source record that does not list the shard read.
+    let source = abliterated.trellis.path("source.json");
+    std::fs::write(&source, r#"{"repository": "r", "revision": "v", "files": {}}"#).unwrap();
+    let err = abliterated.reencode("d", &["--layers", "1", "--source", &s(&source)]).unwrap_err();
+    assert!(err.contains("source.json does not list model-00001-of-00002.safetensors"), "{err}");
+}
+
+/// GitHub #963's criterion on the layout: encoding the dequantized values of
+/// a record in the published checkpoint's layout, under its own block scales
+/// and weight scale, gives back its codes, but for two cases: a negative code
+/// of zero (code 8) dequantizes to -0.0, which is not below zero, so it comes
+/// back code 0; and a group whose block scale is zero dequantizes to zeros,
+/// whose codes are 0 whatever the record's were. A record the rule made from
+/// BF16 weights comes back whole from its dequantized values, scales and all,
+/// but for its codes 8.
+#[test]
+fn encoding_a_records_dequantized_values_gives_it_back_but_its_negative_zeros() {
+    let dir = Scratch(std::env::temp_dir().join(format!("ignis-nvfp4-dequantized-{}", std::process::id())));
+    let geometry = checkpoint::reduced_geometry();
+    checkpoint::write(&dir.0, &geometry, &serde_json::json!({})).unwrap();
+    let mut published = nvfp4::checkpoint::Checkpoint::open(&dir.0, &geometry).unwrap();
+    let dequantized = |words: &nvfp4::Words| -> Vec<u16> {
+        (0..words.rows).flat_map(|r| (0..words.columns).map(move |c| (r, c))).map(|(r, c)| words.dequantized(r, c)).collect()
+    };
+    let nibbles = |codes: &[u8]| codes.iter().flat_map(|b| [b & 15, b >> 4]).collect::<Vec<u8>>();
+    let (mut eights, mut unscaled, mut records) = (0usize, 0usize, 0usize);
+    for layer in 0..geometry.layers {
+        for expert in 0..geometry.experts {
+            for words in published.expert(layer, expert).unwrap() {
+                let again = quantize_with(&dequantized(&words), words.rows, words.columns, &words.scales, words.scale).unwrap();
+                let pairs = nibbles(&again.codes).into_iter().zip(nibbles(&words.codes));
+                for (at, (ours, theirs)) in pairs.enumerate() {
+                    if words.scales[at / 16] == 0 {
+                        assert_eq!(ours, 0, "element {at}: its group's block scale is zero");
+                        unscaled += 1;
+                    } else if theirs == 8 {
+                        assert_eq!(ours, 0, "element {at}: a negative zero");
+                        eights += 1;
+                    } else {
+                        assert_eq!(ours, theirs, "element {at}");
+                    }
+                }
+                records += 1;
+            }
+        }
+    }
+    assert_eq!(records, 32);
+    assert!(eights > 1000 && unscaled > 100, "{eights} {unscaled}");
+
+    for projection in Projection::ALL {
+        let [rows, columns] = geometry.projection_shape(projection);
+        let weights = Abliterated::expert(&geometry, 1, projection, 2, false);
+        let words = quantize(&weights, rows, columns).unwrap();
+        let again = quantize(&dequantized(&words), rows, columns).unwrap();
+        assert_eq!((again.scale, again.divisor, &again.scales), (words.scale, words.divisor, &words.scales), "{projection:?}");
+        let fixed: Vec<u8> = words.codes.iter().map(|&b| (if b & 15 == 8 { 0 } else { b & 15 }) | (if b >> 4 == 8 { 0 } else { b & 0xF0 })).collect();
+        assert_eq!(again.codes, fixed, "{projection:?}");
+        assert!(words.codes != fixed, "{projection:?}: the weights have negatives that round to zero");
+    }
 }

@@ -17,6 +17,10 @@
 //! binary32 reciprocal of any binary32, so its divisor's reciprocal is one
 //! unit in the last place from it: the record keeps the scale too, and with
 //! it decodes to the checkpoint's own values exactly ([`Words::dequantized`]).
+//!
+//! GitHub #963: [`quantize`] writes the words of a BF16 matrix by Model
+//! Optimizer's weight rule, and [`reencode`] the work tree of an abliteration,
+//! the published records but those whose weights it changed.
 
 use super::{FlashNextGeometry, Projection};
 use crate::{block_scale_geometry, fail, tensor_encoded_size, NumericFormat, Result, StorageLayout};
@@ -26,6 +30,7 @@ pub mod convert;
 pub mod fixture;
 pub mod pack;
 pub mod quantize;
+pub mod reencode;
 
 /// An NVFP4 record's format code.
 pub const FORMAT: NumericFormat = NumericFormat::Nvfp4;

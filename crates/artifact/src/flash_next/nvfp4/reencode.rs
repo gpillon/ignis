@@ -1,0 +1,557 @@
+//! An abliteration's NVFP4 work tree (GitHub #963, flash-next-layout.md
+//! §15.2): every record and activation scalar of a standard NVFP4 file, byte
+//! for byte, but the down projections of the layers the abliteration changed,
+//! which ignis encodes from the abliterated BF16 checkpoint ([`quantize`]).
+//! `pack` takes the tree as it takes the converter's.
+//!
+//! ```text
+//! work/
+//!   layers/LNN/experts.bin       the layer's records, expert 0..E, gate/up before down
+//!   layers/LNN/experts.idx       as the converter's
+//!   layers/LNN/input_scales.bin  the standard file's four scalars of the layer
+//!   layers/LNN/reencode.json     whether the layer's down records are re-encoded, and the oracle's counts
+//!   layers/LNN/DONE              every other file's bytes and SHA-256, written last
+//!   converter.json               the file the records come from, the checkpoint, the layers, the rule
+//! ```
+//!
+//! **The oracle** (`--oracle`): every record the abliteration did not change
+//! whose BF16 weights are on disk is held to them. The weight scale must be
+//! the rule's, and so must the codes encoded under the record's own block
+//! scales. How many block scales are the maxima's, and how many records the
+//! rule gives back byte for byte, is counted: the published checkpoint chose
+//! its block scales with `local_hessian` (its model card), against its
+//! calibration's activations, which are not here.
+//!
+//! [`quantize`]: super::quantize
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::checkpoint::{plain, read_header};
+use super::convert::{hex, layer_dir, source_at, write_file, MAX_THREADS, SOURCE};
+use super::fixture::PREFIX;
+use super::quantize::{quantize, quantize_with, RULE};
+use super::{decode, divisor_name, encode, record_bytes, scale_name, FORMAT, LAYOUT, TAG};
+use crate::flash_next::{expert_name, FlashNextGeometry, Projection};
+use crate::{fail, Object, Reader, Result};
+
+/// What to write, from what.
+#[derive(Debug, Clone)]
+pub struct Reencode {
+    /// The standard NVFP4 file, whose records and scalars the tree keeps.
+    pub nvfp4: PathBuf,
+    /// The abliterated BF16 checkpoint: its `model.safetensors.index.json` and
+    /// shards.
+    pub checkpoint: PathBuf,
+    /// Its source record (repository, revision, each shard's bytes and
+    /// SHA-256); `None` is `<checkpoint>/ignis-source.json`.
+    pub source: Option<PathBuf>,
+    /// The layers whose down projections the abliteration changed.
+    pub layers: Vec<usize>,
+    pub work: PathBuf,
+    /// Layers written at a time, at most [`MAX_THREADS`].
+    pub threads: usize,
+    /// Hold every record the abliteration did not change to its BF16 weights.
+    pub oracle: bool,
+}
+
+/// What the oracle counted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Oracle {
+    /// The records held to their BF16 weights.
+    pub records: u64,
+    /// Whose weight scale and divisor are the rule's.
+    pub weight_scales: u64,
+    /// Whose codes, encoded under the record's own block scales and weight
+    /// scale, are the record's.
+    pub codes: u64,
+    pub code_elements: u64,
+    pub code_elements_differing: u64,
+    /// The block scales, and those the maxima give.
+    pub blocks: u64,
+    pub blocks_max_rule: u64,
+    /// The records the rule gives back byte for byte.
+    pub identical: u64,
+    /// The records whose BF16 weights are in a shard not on disk.
+    pub not_on_disk: u64,
+    /// Where the first code that is not the rule's is, and what it is.
+    pub first_difference: Option<String>,
+}
+
+impl Oracle {
+    fn add(&mut self, other: &Oracle) {
+        self.records += other.records;
+        self.weight_scales += other.weight_scales;
+        self.codes += other.codes;
+        self.code_elements += other.code_elements;
+        self.code_elements_differing += other.code_elements_differing;
+        self.blocks += other.blocks;
+        self.blocks_max_rule += other.blocks_max_rule;
+        self.identical += other.identical;
+        self.not_on_disk += other.not_on_disk;
+        if self.first_difference.is_none() {
+            self.first_difference.clone_from(&other.first_difference);
+        }
+    }
+
+    fn value(&self) -> Value {
+        json!({
+            "records": self.records, "weight_scales_rule": self.weight_scales,
+            "codes_rule_under_own_block_scales": self.codes,
+            "code_elements": self.code_elements, "code_elements_differing": self.code_elements_differing,
+            "blocks": self.blocks, "blocks_max_rule": self.blocks_max_rule,
+            "records_identical": self.identical, "records_not_on_disk": self.not_on_disk,
+            "first_difference": self.first_difference,
+        })
+    }
+
+    fn read(value: &Value) -> Option<Self> {
+        let n = |key: &str| value.get(key).and_then(Value::as_u64);
+        Some(Self {
+            records: n("records")?,
+            weight_scales: n("weight_scales_rule")?,
+            codes: n("codes_rule_under_own_block_scales")?,
+            code_elements: n("code_elements")?,
+            code_elements_differing: n("code_elements_differing")?,
+            blocks: n("blocks")?,
+            blocks_max_rule: n("blocks_max_rule")?,
+            identical: n("records_identical")?,
+            not_on_disk: n("records_not_on_disk")?,
+            first_difference: value.get("first_difference")?.as_str().map(str::to_owned),
+        })
+    }
+
+    /// Hold the record `record` of `shape` to the BF16 `weights` it was made
+    /// from; `at` names it.
+    fn hold(&mut self, weights: &[u16], record: &[u8], shape: [u64; 2], at: &str) -> Result<()> {
+        let [rows, columns] = shape;
+        let theirs = decode(record, shape)?;
+        let ours = quantize(weights, rows, columns)?;
+        let under = quantize_with(weights, rows, columns, &theirs.scales, theirs.scale)?;
+        self.records += 1;
+        if ours.scale.to_bits() == theirs.scale.to_bits() && ours.divisor.to_bits() == theirs.divisor.to_bits() {
+            self.weight_scales += 1;
+        }
+        let mut differing = 0u64;
+        for (at_byte, (a, b)) in under.codes.iter().zip(&theirs.codes).enumerate() {
+            if a == b {
+                continue;
+            }
+            for nibble in 0..2 {
+                let (x, y) = ((a >> (4 * nibble)) & 15, (b >> (4 * nibble)) & 15);
+                if x != y {
+                    differing += 1;
+                    if self.first_difference.is_none() {
+                        let element = 2 * at_byte as u64 + nibble;
+                        let (row, column) = (element / columns, element % columns);
+                        let block = theirs.scales[(element / 16) as usize];
+                        self.first_difference = Some(format!(
+                            "{at}: element ({row}, {column}), BF16 {:#06x} under block scale {block:#04x} and weight scale {:#010x}, is code {x} by the rule, {y} in the record",
+                            weights[element as usize],
+                            theirs.scale.to_bits()
+                        ));
+                    }
+                }
+            }
+        }
+        self.code_elements += rows * columns;
+        self.code_elements_differing += differing;
+        self.codes += u64::from(differing == 0);
+        self.blocks += theirs.scales.len() as u64;
+        self.blocks_max_rule += ours.scales.iter().zip(&theirs.scales).filter(|(a, b)| a == b).count() as u64;
+        self.identical += u64::from(encode(&ours)? == record);
+        Ok(())
+    }
+}
+
+/// What [`reencode`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reencoded {
+    /// The records encoded by ignis, and those kept as the standard file's.
+    pub encoded: u64,
+    pub kept: u64,
+    /// The oracle's totals, when it ran.
+    pub oracle: Option<Oracle>,
+}
+
+/// Where an expert's BF16 weights are in a shard.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    shard: usize,
+    start: u64,
+    /// One expert's bytes: the tensor is `[experts, rows, columns]`.
+    expert_bytes: u64,
+}
+
+/// The routed experts of a BF16 checkpoint, fused per layer as
+/// `gate_up_proj` `[experts, 2 · intermediate, hidden]` (gate's rows, then
+/// up's) and `down_proj` `[experts, hidden, intermediate]`, read one expert at
+/// a time.
+#[derive(Debug)]
+struct Weights {
+    dir: PathBuf,
+    shards: Arc<Vec<String>>,
+    /// The tensors whose shard is on disk.
+    places: Arc<HashMap<(usize, u8), Place>>,
+    /// Of the others, the shard the index puts each in.
+    absent: Arc<HashMap<(usize, u8), String>>,
+    open: Option<(usize, File)>,
+}
+
+/// The checkpoint's name of layer `layer`'s fused `projection`.
+fn fused_name(layer: usize, projection: Projection) -> String {
+    format!("{PREFIX}{layer}.mlp.experts.{}", projection.suffix())
+}
+
+impl Weights {
+    /// The checkpoint in `dir`: its index names every layer's two fused
+    /// tensors, and each shard of them that is on disk holds them as BF16 of
+    /// `geometry`'s shapes.
+    fn open(dir: &Path, geometry: &FlashNextGeometry) -> Result<Self> {
+        let index_path = dir.join("model.safetensors.index.json");
+        let index: Value = serde_json::from_slice(&std::fs::read(&index_path).map_err(|e| fail(format!("read {}: {e}", index_path.display())))?)
+            .map_err(|e| fail(format!("{}: {e}", index_path.display())))?;
+        let map = index.get("weight_map").and_then(Value::as_object).ok_or_else(|| fail("the checkpoint's index has no weight_map"))?;
+        let mut shards: Vec<String> = Vec::new();
+        let mut wanted: Vec<((usize, u8), String, usize)> = Vec::new();
+        for layer in 0..geometry.layers {
+            for projection in Projection::ALL {
+                let name = fused_name(layer, projection);
+                let shard = map.get(&name).ok_or_else(|| fail(format!("the checkpoint's index has no {name}")))?;
+                let shard = shard.as_str().filter(|s| plain(s)).ok_or_else(|| fail(format!("the checkpoint's index puts {name} in {shard}: not a shard of its own directory")))?;
+                let at = shards.iter().position(|s| s == shard).unwrap_or_else(|| {
+                    shards.push(shard.to_owned());
+                    shards.len() - 1
+                });
+                wanted.push(((layer, projection.code()), name, at));
+            }
+        }
+        let (mut places, mut absent) = (HashMap::new(), HashMap::new());
+        for (at, shard) in shards.iter().enumerate() {
+            let path = dir.join(shard);
+            if !path.exists() {
+                for (key, _, _) in wanted.iter().filter(|(_, _, s)| *s == at) {
+                    absent.insert(*key, shard.clone());
+                }
+                continue;
+            }
+            let (base, header, size) = read_header(&path)?;
+            for ((layer, code), name, _) in wanted.iter().filter(|(_, _, s)| *s == at) {
+                let projection = Projection::ALL[usize::from(*code)];
+                let [rows, columns] = geometry.projection_shape(projection);
+                let shape = [geometry.experts, rows, columns];
+                let entry = header.get(name).ok_or_else(|| fail(format!("{shard} has no {name}, which the index puts there")))?;
+                let dtype = entry.get("dtype").and_then(Value::as_str);
+                let found: Option<Vec<u64>> = entry.get("shape").and_then(Value::as_array).and_then(|s| s.iter().map(Value::as_u64).collect());
+                if dtype != Some("BF16") || found.as_deref() != Some(&shape[..]) {
+                    return Err(fail(format!("{shard}: {name} is {dtype:?} {found:?}, not BF16 {shape:?}")));
+                }
+                let expert_bytes = rows * columns * 2;
+                let offsets: Option<Vec<u64>> = entry.get("data_offsets").and_then(Value::as_array).and_then(|o| o.iter().map(Value::as_u64).collect());
+                let place = match offsets.as_deref() {
+                    Some(&[a, b]) if b >= a && b - a == geometry.experts * expert_bytes && base + b <= size => Place { shard: at, start: base + a, expert_bytes },
+                    _ => return Err(fail(format!("{shard}: {name}'s data_offsets are not its bytes inside the file"))),
+                };
+                places.insert((*layer, *code), place);
+            }
+        }
+        Ok(Self { dir: dir.to_path_buf(), shards: Arc::new(shards), places: Arc::new(places), absent: Arc::new(absent), open: None })
+    }
+
+    /// The same checkpoint, with no shard open: one for another thread.
+    fn handle(&self) -> Self {
+        Self { dir: self.dir.clone(), shards: self.shards.clone(), places: self.places.clone(), absent: self.absent.clone(), open: None }
+    }
+
+    /// The shard that holds layer `layer`'s `projection`, which must be on
+    /// disk.
+    fn require(&self, layer: usize, projection: Projection) -> Result<&str> {
+        match self.places.get(&(layer, projection.code())) {
+            Some(place) => Ok(&self.shards[place.shard]),
+            None => Err(fail(format!(
+                "{} is in {}, which is not in {}",
+                fused_name(layer, projection),
+                self.absent.get(&(layer, projection.code())).map_or("no shard", String::as_str),
+                self.dir.display()
+            ))),
+        }
+    }
+
+    /// The shards on disk that hold the fused tensors, by file name.
+    fn present(&self) -> Vec<String> {
+        let mut used: Vec<usize> = self.places.values().map(|place| place.shard).collect();
+        used.sort_unstable();
+        used.dedup();
+        used.into_iter().map(|at| self.shards[at].clone()).collect()
+    }
+
+    /// Expert `expert`'s BF16 words of layer `layer`'s `projection`, or
+    /// `None` when its shard is not on disk.
+    fn expert(&mut self, layer: usize, projection: Projection, expert: u64) -> Result<Option<Vec<u16>>> {
+        let Some(&place) = self.places.get(&(layer, projection.code())) else { return Ok(None) };
+        if self.open.as_ref().map(|(at, _)| *at) != Some(place.shard) {
+            self.open = None;
+            let path = self.dir.join(&self.shards[place.shard]);
+            self.open = Some((place.shard, File::open(&path).map_err(|e| fail(format!("open {}: {e}", path.display())))?));
+        }
+        let (_, file) = self.open.as_mut().expect("opened above");
+        let mut bytes = vec![0u8; place.expert_bytes as usize];
+        file.seek(SeekFrom::Start(place.start + expert * place.expert_bytes))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|e| fail(format!("read {} expert {expert}: {e}", fused_name(layer, projection))))?;
+        Ok(Some(bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect()))
+    }
+}
+
+/// What a layer's `reencode.json` says: whether its down records are
+/// re-encoded, and the oracle's counts when it ran.
+fn layer_record(changed: bool, oracle: Option<&Oracle>) -> Value {
+    json!({"reencoded": if changed { vec![Projection::Down.suffix()] } else { vec![] }, "oracle": oracle.map(Oracle::value)})
+}
+
+/// The layer `dir` holds as asked, if it is done: its record, read back.
+fn done_as_asked(dir: &Path, changed: bool, oracle: bool) -> Option<Option<Oracle>> {
+    if !dir.join("DONE").exists() {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&std::fs::read(dir.join("reencode.json")).ok()?).ok()?;
+    let asked = layer_record(changed, None)["reencoded"].clone();
+    if value["reencoded"] != asked {
+        return None;
+    }
+    match (oracle, value.get("oracle")) {
+        (false, Some(Value::Null)) => Some(None),
+        (true, Some(counted)) if !counted.is_null() => Oracle::read(counted).map(Some),
+        _ => None,
+    }
+}
+
+/// Write the work tree of `options`: the layers already done there as asked
+/// are left as they are; `converter.json` is written once every layer is.
+pub fn reencode(options: &Reencode, progress: &(dyn Fn(&str) + Sync)) -> Result<Reencoded> {
+    let reader = Reader::open(&options.nvfp4)?;
+    let model = reader.model().ok_or_else(|| fail(format!("{} is not a .ignis file", options.nvfp4.display())))?;
+    let geometry = FlashNextGeometry::of(&reader)?;
+    let mut layers = options.layers.clone();
+    layers.sort_unstable();
+    layers.dedup();
+    match layers.iter().find(|&&layer| layer >= geometry.layers) {
+        Some(layer) => return Err(fail(format!("layer {layer} is not one of the model's {}", geometry.layers))),
+        None if layers.is_empty() => return Err(fail("no layer is named to re-encode")),
+        None => {}
+    }
+    for layer in 0..geometry.layers {
+        for expert in 0..geometry.experts {
+            for projection in Projection::ALL {
+                let name = expert_name(layer, expert, projection);
+                let nvfp4 = matches!(reader.find(&name), Some(Object::Tensor(t)) if t.format == FORMAT && t.layout == LAYOUT && t.shape == geometry.projection_shape(projection));
+                if !nvfp4 {
+                    return Err(fail(format!("{}'s {name} is not an NVFP4 record of its shape", options.nvfp4.display())));
+                }
+            }
+        }
+    }
+    let weights = Weights::open(&options.checkpoint, &geometry)?;
+    let mut used: Vec<String> = Vec::new();
+    for &layer in &layers {
+        used.push(weights.require(layer, Projection::Down)?.to_owned());
+    }
+    if options.oracle {
+        used.extend(weights.present());
+    }
+    used.sort();
+    used.dedup();
+    let source_path = options.source.clone().unwrap_or_else(|| options.checkpoint.join(SOURCE));
+    let source = source_at(&source_path, &options.checkpoint, &used)?;
+
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(None);
+    let threads = options.threads.clamp(1, MAX_THREADS).min(geometry.layers.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let mut handle = weights.handle();
+            let (next, failed, geometry, layers) = (&next, &failed, &geometry, &layers);
+            scope.spawn(move || {
+                // A reader is no thread's but the one that opened it.
+                let reader = match Reader::open(&options.nvfp4) {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        failed.lock().expect("lock").get_or_insert(e);
+                        return;
+                    }
+                };
+                loop {
+                    let layer = next.fetch_add(1, Ordering::Relaxed);
+                    if layer >= geometry.layers || failed.lock().expect("lock").is_some() {
+                        return;
+                    }
+                    let dir = layer_dir(&options.work, layer);
+                    let changed = layers.contains(&layer);
+                    if done_as_asked(&dir, changed, options.oracle).is_some() {
+                        continue;
+                    }
+                    match write_layer(&reader, &mut handle, geometry, layer, changed, options.oracle, &dir) {
+                        Ok(counted) => progress(&said(layer, changed, counted.as_ref())),
+                        Err(e) => {
+                            failed.lock().expect("lock").get_or_insert(e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = failed.into_inner().expect("lock") {
+        return Err(e);
+    }
+    let mut total = options.oracle.then(Oracle::default);
+    for layer in 0..geometry.layers {
+        let dir = layer_dir(&options.work, layer);
+        let counted = done_as_asked(&dir, layers.contains(&layer), options.oracle)
+            .ok_or_else(|| fail(format!("{} is not the layer as asked", dir.display())))?;
+        if let (Some(total), Some(counted)) = (total.as_mut(), counted) {
+            total.add(&counted);
+        }
+    }
+    let encoded = layers.len() as u64 * geometry.experts;
+    let kept = geometry.layers as u64 * geometry.experts * 2 - encoded;
+    let name = model.name();
+    let converter = match reader.part("record").and_then(|record| Ok(record.payload(super::pack::RECORD)?.data.to_vec())) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+    let record = json!({
+        "converter": "ignis-artifact-experts reencode",
+        "record_layout": LAYOUT.name(),
+        "expert_format_tag": TAG,
+        "divisor_rule": "the reciprocal of the FP32 weight scale, rounded to nearest",
+        "records_from": {
+            "file": reader.file_name(), "model_id": name.model_id, "weights_id": name.weights_id, "hash": name.hash,
+            "converter": converter,
+        },
+        "source": source,
+        "reencoded": {"layers": layers, "projection": Projection::Down.suffix(), "records": encoded, "rule": RULE},
+        "kept": {"records": kept, "activation_scales": "every layer's, as the records_from file holds them"},
+        "geometry": {"layers": geometry.layers, "experts": geometry.experts, "hidden": geometry.hidden, "expert_intermediate": geometry.expert_intermediate},
+        "oracle": total.as_ref().map(Oracle::value),
+    });
+    write_file(&options.work.join("converter.json"), record.to_string().as_bytes())?;
+    Ok(Reencoded { encoded, kept, oracle: total })
+}
+
+/// What is said of layer `layer` once it is written.
+fn said(layer: usize, changed: bool, counted: Option<&Oracle>) -> String {
+    let what = if changed { "down re-encoded" } else { "as the NVFP4 file" };
+    match counted {
+        Some(o) => format!(
+            "layer {layer}, {what}: oracle {} records, weight scales {}, codes {} ({} of {} elements differ), block scales of the maxima {} of {}, identical {}, not on disk {}",
+            o.records, o.weight_scales, o.codes, o.code_elements_differing, o.code_elements, o.blocks_max_rule, o.blocks, o.identical, o.not_on_disk
+        ),
+        None => format!("layer {layer}, {what}"),
+    }
+}
+
+/// Write layer `layer` into `dir`; the oracle's counts when it ran.
+fn write_layer(reader: &Reader, weights: &mut Weights, geometry: &FlashNextGeometry, layer: usize, changed: bool, oracle: bool, dir: &Path) -> Result<Option<Oracle>> {
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).map_err(|e| fail(format!("remove {}: {e}", dir.display())))?;
+    }
+    std::fs::create_dir_all(dir).map_err(|e| fail(format!("create {}: {e}", dir.display())))?;
+    let bin = dir.join("experts.bin");
+    let io = |e: std::io::Error| fail(format!("write {}: {e}", bin.display()));
+    let mut out = BufWriter::with_capacity(8 << 20, File::create(&bin).map_err(io)?);
+    let (mut hash, mut index, mut offset) = (Sha256::new(), Vec::new(), 0u64);
+    let mut counted = Oracle::default();
+    for expert in 0..geometry.experts {
+        for projection in Projection::ALL {
+            let name = expert_name(layer, expert, projection);
+            let theirs = reader.payload(&name)?.data;
+            let [rows, columns] = geometry.projection_shape(projection);
+            let encoded;
+            let record = if changed && projection == Projection::Down {
+                let words = weights.expert(layer, projection, expert)?.ok_or_else(|| fail(format!("{} is not on disk", fused_name(layer, projection))))?;
+                encoded = encode(&quantize(&words, rows, columns).map_err(|e| fail(format!("layer {layer} expert {expert} down_proj: {e}")))?)?;
+                &encoded[..]
+            } else {
+                if oracle {
+                    match weights.expert(layer, projection, expert)? {
+                        Some(words) => counted.hold(&words, theirs, [rows, columns], &name)?,
+                        None => counted.not_on_disk += 1,
+                    }
+                }
+                theirs
+            };
+            if record.len() as u64 != record_bytes(geometry, projection)? {
+                return Err(fail(format!("{name} is {} bytes, not an NVFP4 record of its shape", record.len())));
+            }
+            out.write_all(record).map_err(io)?;
+            hash.update(record);
+            index.extend_from_slice(&(expert as u16).to_le_bytes());
+            index.extend_from_slice(&[projection.code(), TAG]);
+            index.extend_from_slice(&(record.len() as u32).to_le_bytes());
+            index.extend_from_slice(&offset.to_le_bytes());
+            offset += record.len() as u64;
+        }
+    }
+    out.into_inner().map_err(|e| io(e.into_error()))?.sync_all().map_err(io)?;
+    let mut scales = Vec::with_capacity(16);
+    for projection in Projection::ALL {
+        for name in [divisor_name(layer, projection), scale_name(layer, projection)] {
+            let data = reader.payload(&name)?.data;
+            if data.len() != 4 {
+                return Err(fail(format!("{name} is {} bytes, not an FP32", data.len())));
+            }
+            scales.extend_from_slice(data);
+        }
+    }
+    write_file(&dir.join("input_scales.bin"), &scales)?;
+    let counted = oracle.then_some(counted);
+    let layer_json = layer_record(changed, counted.as_ref()).to_string();
+    write_file(&dir.join("reencode.json"), layer_json.as_bytes())?;
+    write_file(&dir.join("experts.idx"), &index)?;
+    let digest = |bytes: &[u8]| hex(&Sha256::digest(bytes));
+    let done = json!({"files": {
+        "experts.bin": {"bytes": offset, "sha256": hex(&hash.finalize())},
+        "experts.idx": {"bytes": index.len(), "sha256": digest(&index)},
+        "input_scales.bin": {"bytes": scales.len(), "sha256": digest(&scales)},
+        "reencode.json": {"bytes": layer_json.len(), "sha256": digest(layer_json.as_bytes())},
+    }});
+    write_file(&dir.join("DONE"), done.to_string().as_bytes())?;
+    Ok(counted)
+}
+
+/// The layers `text` names: numbers and ranges, `3-31` or `0,3-5`.
+pub fn parse_layers(text: &str) -> Option<Vec<usize>> {
+    let mut layers = BTreeMap::new();
+    for piece in text.split(',') {
+        let (a, b) = piece.split_once('-').unwrap_or((piece, piece));
+        let (a, b) = (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?);
+        if a > b {
+            return None;
+        }
+        for layer in a..=b {
+            layers.insert(layer, ());
+        }
+    }
+    Some(layers.into_keys().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_are_numbers_and_ranges() {
+        assert_eq!(parse_layers("3-31").unwrap(), (3..=31).collect::<Vec<_>>());
+        assert_eq!(parse_layers("5,0,2-3,3").unwrap(), [0, 2, 3, 5]);
+        for wrong in ["", "3-", "a", "4-2", "1,,2"] {
+            assert_eq!(parse_layers(wrong), None, "{wrong}");
+        }
+    }
+}
