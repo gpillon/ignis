@@ -267,6 +267,29 @@ models:
     files:
       - { name: qwen4_35b_a3b_nvfp4.ignis, bytes: 33640189339, sha256: "881541f0d5adc76e68960352f8dca161134829512fc14e3be223e0a21ca9863d" }
 
+  # Qwen4-35B-A3B's uncensored trellis file (GitHub #962): the trellis file's
+  # conversion run on huihui-ai's abliteration of the model, with the
+  # published trellis file's MTP head, vision tower and DFlash2 drafter byte
+  # for byte. An experiment admitted by a smoke check, not by the gate
+  # (ADR 0082). Its id names the format, as the standard files' do, and the
+  # variant's name, `qwen4-35b-a3b-abliterated`, no entry's id, answers with
+  # the default of the largest card class that fits (ADR 0064): this entry
+  # for the 12 GB class, so on every card the standard trellis file loads on.
+  # It states its family, which neither its id nor the variant's name is.
+  # Apache 2.0, the original's and the abliteration's. Pinned to the upload's
+  # hub commit.
+  - id: qwen4-35b-a3b-abliterated-trellis-3bpw
+    repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis
+    revision: "dc82b60a046a81174329186aacb3ed767bd53683"
+    artifact: qwen4_35b_a3b_abliterated.ignis
+    card_class: 12
+    family: qwen4-35b-a3b
+    aliases: [qwen4-35b-a3b-abliterated]
+    default: true
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis/blob/dc82b60a046a81174329186aacb3ed767bd53683/LICENSE" }
+    files:
+      - { name: qwen4_35b_a3b_abliterated.ignis, bytes: 27644688971, sha256: "6eaeaac3fd38b57d8b6a560916f612ad8afc310a388c6c8dfe0090e79c8810d2" }
+
   # The speech models (ADR 0067, spec speech/01 §6, GitHub #351): the
   # Qwen3-ASR decoder and its audio encoder as GGUFs, converted by the owner
   # (tools/speech-gguf/convert.sh) and run on the CPU beside the active model.

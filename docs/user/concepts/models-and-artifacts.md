@@ -94,6 +94,7 @@ never converts the weights again:
 | Command | What it does |
 |---|---|
 | `repack --main model.ninfer --part mtp=head.ninfer --smallest-card 32 --date 2026-12-04 --out model.ignis` | makes a `.ignis` of a `.ninfer` model and its companions |
+| `repack --main other.ninfer --parts-of model.ignis --smallest-card 16 --date 2026-12-13 --out other.ignis` | from 0.12.0, makes a `.ignis` of a `.ninfer` model of the same family and other weights, such as an abliteration, with the parts of `model.ignis` that load on their own (its MTP head, vision tower and drafter) carried in as they are, byte for byte; it refuses a file of another model, one with the same weights id, and a part also given with `--part` |
 | `split model.ignis --out cut.ignis --piece-mib 4096` | writes it in pieces of at most 4 GiB; `--parts` writes a file for each part |
 | `join cut-00001-of-00003.ignis --out model.ignis` | writes one file again |
 | `add model.ignis --part dflash2=drafter.ninfer --main model.ninfer --date 2026-12-06` | writes a part the model's file lacks in a file of its own beside it, `model.dflash2.ignis`, from the companion and the `.ninfer` it is pinned to, which must be the model's |
@@ -454,22 +455,25 @@ reports. It tells artifacts of one family apart: `qwen3.8-27b` and
 operator's `--model-id`, or the family's default when none is named.
 
 The **catalog** is the set of models the server knows how to fetch
-([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Sixteen entries
+([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Seventeen entries
 are built into the binary (fifteen in 0.11.3), each pinned file by file at a fixed revision of its
-Hugging Face repository: twelve text and image models, `qwen3.8-27b`,
+Hugging Face repository: thirteen text and image models, `qwen3.8-27b`,
 `qwen3.8-27b-16g`, `qwen3.8-27b-12g`, `qwen3.8-27b-abliterated`,
 `qwen3.8-27b-abliterated-16g`, `qwen3.8-27b-abliterated-12g`,
 `swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next`,
 `ignis-image-2.1-turbo`, `qwen4-35b-a3b-trellis-3bpw` and
 `qwen4-35b-a3b-nvfp4` (from 0.12.0 both answering to the family's name
-`qwen4-35b-a3b`, the trellis file's own id in 0.11.3), plus three speech
+`qwen4-35b-a3b`, the trellis file's own id in 0.11.3) and, from 0.12.0,
+`qwen4-35b-a3b-abliterated-trellis-3bpw`, Qwen4-35B-A3B's
+[uncensored file](../guides/uncensored.md#qwen4-35b-a3b), plus three speech
 models and a diarizer. Each of the
-twelve states the smallest **card class** it loads on: 32 GB for all but the
+thirteen states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
 `qwen3.8-27b-abliterated` and to `swift-1.5-27b` on a 16 or 24 GB card, the
 two `-12g` entries, which load on 12 GB and answer to `qwen3.8-27b` and to
 `qwen3.8-27b-abliterated` on a 12 GB card, and, from 0.12.0,
-`qwen4-35b-a3b-trellis-3bpw`, which loads on 12 GB
+`qwen4-35b-a3b-trellis-3bpw` and `qwen4-35b-a3b-abliterated-trellis-3bpw`,
+which load on 12 GB
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md),
 [ADR 0098](../../adr/0098-the-12-gb-card-class-serves-the-27b-from-a-recipe-of-our-own-under-a-byte-ceiling-on-one-lane-drafting-with-mtp.md))
 ([the catalog](../guides/models.md#the-catalog)). All but the trellis

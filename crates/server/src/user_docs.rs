@@ -729,6 +729,11 @@ mod tests {
             "| `qwen4-35b-a3b-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |",
             "GitHub #862, #863"
         );
+        assert_eq!(
+            row("qwen4-35b-a3b-abliterated-trellis-3bpw"),
+            "| `qwen4-35b-a3b-abliterated-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |",
+            "GitHub #962: wherever the standard trellis file loads"
+        );
         assert!(!page.contains("| *Status* |"), "how far a card is verified stays on What it runs on: {page}");
         assert!(
             page.contains("| *Generation, class* | Blackwell (12.0), 96 GB | Blackwell (12.0), 32 GB | Blackwell (12.0), 16 GB | Blackwell (12.0), 12 GB | Ampere (8.6), 24 GB | Ampere (8.6), 12 GB | Ada (8.9), 24 GB | Ada (8.9), 16 GB | Ada (8.9), 12 GB |"),

@@ -611,7 +611,7 @@ mod tests {
             path.ends_with(&entry.artifact).then_some(ModelFamily::Qwen38_27b)
         };
         let rows = list_rows(&catalog, Path::new("m"), &sizes(&on), &family_of);
-        assert_eq!(rows.len(), 17);
+        assert_eq!(rows.len(), 18);
         assert_eq!(
             rows.iter().map(|row| (row.entry.id.as_str(), row.on_disk, row.family)).collect::<Vec<_>>(),
             [
@@ -627,6 +627,7 @@ mod tests {
                 ("qwen3.8-27b-abliterated-12g", OnDisk::Absent, None),
                 ("qwen4-35b-a3b-trellis-3bpw", OnDisk::Absent, None),
                 ("qwen4-35b-a3b-nvfp4", OnDisk::Absent, None),
+                ("qwen4-35b-a3b-abliterated-trellis-3bpw", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b-q8", OnDisk::Absent, None),
                 ("qwen3-asr-0.6b", OnDisk::Absent, None),
@@ -702,7 +703,7 @@ mod tests {
         assert_eq!(fetched(&catalog, &["QWEN3.8-27B", "qwen3.8-27b-16g"], false, sixteen), Ok(vec!["qwen3.8-27b-16g".to_owned()]));
         for card in [Some(&on(CardClass::Gb32)), None] {
             assert_eq!(fetched(&catalog, &["qwen3.8-27b"], false, card), Ok(vec!["qwen3.8-27b".to_owned()]), "{card:?}: nothing changes");
-            assert_eq!(fetched(&catalog, &[], true, card).unwrap().len(), 16, "{card:?}");
+            assert_eq!(fetched(&catalog, &[], true, card).unwrap().len(), 17, "{card:?}");
         }
     }
 
@@ -809,6 +810,22 @@ mod tests {
         for card in [Some(&ampere), Some(&ada), Some(&blackwell_24), Some(&blackwell_16), Some(&blackwell_12)] {
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b"], false, card), Ok(vec![trellis.clone()]), "{card:?}");
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &trellis], false, card), Ok(vec![trellis.clone()]), "once: {card:?}");
+        }
+    }
+
+    /// GitHub #962: `model download qwen4-35b-a3b-abliterated`, the uncensored
+    /// variant's name, fetches its trellis file on every card the standard
+    /// trellis file loads on and with no card read, the same file as naming
+    /// its id does, and never a standard file.
+    #[test]
+    fn a_download_naming_the_uncensored_qwen4_fetches_its_trellis_file() {
+        let catalog = super::super::catalog::testing::built_in();
+        let id = "qwen4-35b-a3b-abliterated-trellis-3bpw".to_owned();
+        let (blackwell_32, pro, ampere, ada) = (crate::config::profile::testing::rtx_5090(), on(CardClass::Gb96), rtx_3090(), crate::config::profile::testing::rtx_4090());
+        let (blackwell_24, blackwell_16, blackwell_12) = (on(CardClass::Gb24), on(CardClass::Gb16), on(CardClass::Gb12));
+        for card in [Some(&blackwell_32), Some(&pro), Some(&ampere), Some(&ada), Some(&blackwell_24), Some(&blackwell_16), Some(&blackwell_12), None] {
+            assert_eq!(fetched(&catalog, &["qwen4-35b-a3b-abliterated"], false, card), Ok(vec![id.clone()]), "{card:?}");
+            assert_eq!(fetched(&catalog, &["qwen4-35b-a3b-abliterated", &id], false, card), Ok(vec![id.clone()]), "once: {card:?}");
         }
     }
 

@@ -29,6 +29,7 @@ The models the server knows how to fetch without an operator catalog. Each is pi
 | [`qwen3.8-27b-abliterated-12g`](#qwen38-27b-abliterated-12g) | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis) | 11.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis/blob/e8c856577476cedd7a0b762e8a13512bb4a2c089/LICENSE) | `qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer` |
 | [`qwen4-35b-a3b-trellis-3bpw`](#qwen4-35b-a3b-trellis-3bpw) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.7 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE) | `qwen4_35b_a3b.ignis` |
 | [`qwen4-35b-a3b-nvfp4`](#qwen4-35b-a3b-nvfp4) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | 31.3 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/ec6749e56b78af1eaa837d87a7e05d4fb2566c8f/LICENSE) | `qwen4_35b_a3b_nvfp4.ignis` |
+| [`qwen4-35b-a3b-abliterated-trellis-3bpw`](#qwen4-35b-a3b-abliterated-trellis-3bpw) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis) | 25.7 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis/blob/dc82b60a046a81174329186aacb3ed767bd53683/LICENSE) | `qwen4_35b_a3b_abliterated.ignis` |
 | [`qwen3-asr-1.7b`](#qwen3-asr-17b) | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 1.5 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE) | `Qwen3-ASR-1.7B-Q4_K_M.gguf` |
 | [`qwen3-asr-1.7b-q8`](#qwen3-asr-17b-q8) | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 2.3 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE) | `Qwen3-ASR-1.7B-Q8_0.gguf` |
 | [`qwen3-asr-0.6b`](#qwen3-asr-06b) | [`gpillon/Qwen3-ASR-0.6B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis) | 0.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis/blob/af02916ea7a532a667a907c2a163b16a8c04b433/LICENSE) | `Qwen3-ASR-0.6B-Q8_0.gguf` |
@@ -53,6 +54,7 @@ Each built-in model on each card ignis runs on, as the server decides it from th
 | `qwen3.8-27b-abliterated-12g` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 | `qwen4-35b-a3b-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 | `qwen4-35b-a3b-nvfp4` | loads | loads | refused (class) | refused (class) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) |
+| `qwen4-35b-a3b-abliterated-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 
 The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen3-asr-0.6b`, `nemotron-3-diarization`) run on the CPU, beside whichever model the card holds, on every card.
 
@@ -165,6 +167,14 @@ The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen
 | File | Bytes | SHA-256 |
 |---|---|---|
 | `qwen4_35b_a3b_nvfp4.ignis` | 33,640,189,339 | `881541f0d5adc76e68960352f8dca161134829512fc14e3be223e0a21ca9863d` |
+
+## qwen4-35b-a3b-abliterated-trellis-3bpw
+
+[`gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis) at revision `dc82b60a046a81174329186aacb3ed767bd53683`, 27,644,688,971 bytes in 1 file.
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `qwen4_35b_a3b_abliterated.ignis` | 27,644,688,971 | `6eaeaac3fd38b57d8b6a560916f612ad8afc310a388c6c8dfe0090e79c8810d2` |
 
 ## qwen3-asr-1.7b
 
