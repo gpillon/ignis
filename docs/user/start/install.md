@@ -214,10 +214,11 @@ podman run --rm --device nvidia.com/gpu=all -p 8000:8000 \
 ```
 
 To smoke-test the image with no GPU and no model — the deterministic CPU mock
-([ADR 0006](../../adr/0006-exclusive-gpu-testing.md)) — say so:
+([ADR 0006](../../adr/0006-exclusive-gpu-testing.md)) — say so, and name no
+profile, since there is no card to choose one by:
 
 ```
-podman run --rm -p 8000:8000 ghcr.io/gpillon/ignis:latest --download-enabled false
+podman run --rm -p 8000:8000 ghcr.io/gpillon/ignis:latest --download-enabled false --profile none
 ```
 
 `Containerfile` builds the same thing locally (`podman build -t ignis:dev .`).

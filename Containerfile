@@ -15,7 +15,8 @@
 # load reads it -- so the image also runs where there is no driver at all:
 # `ignis-server model download` on a CPU node, or the CPU mock below (with
 # `--download-enabled false`, or the start fetches the configured model
-# first). A GPU load there is refused naming the missing driver.
+# first, and `--profile none`, since no card says which profile to take). A
+# GPU load there is refused naming the missing driver.
 #
 # The kernel leaf is compiled for 120a (RTX 50 and RTX PRO, Blackwell),
 # kernel/CMakeLists.txt's default; CUDA_ARCHITECTURES below names others: the
@@ -218,9 +219,9 @@ ENV IGNIS_SERVER_BIND=0.0.0.0:8000
 # GB, so it is mounted rather than baked in -- and a default pointing at a path
 # that is usually absent would turn "no model given" into a load failure.
 # Left unset, the server downloads its default model first (`--download-enabled`
-# is on); with `--download-enabled false` it starts on the deterministic CPU
-# mock (ADR 0006), which needs no GPU and no driver, so that is the image's
-# smoke test. Set IGNIS_MODEL_ARTIFACT to the mounted artifact to serve the real
+# is on); with `--download-enabled false --profile none` it starts on the
+# deterministic CPU mock (ADR 0006), which needs no GPU and no driver, so that
+# is the image's smoke test. Set IGNIS_MODEL_ARTIFACT to the mounted artifact to serve the real
 # model on the GPU.
 
 # The OpenAI-compatible API + the Playground, and the Prometheus listener

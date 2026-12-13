@@ -266,11 +266,11 @@ fn the_check_finds_a_build_that_publishes() {
     assert!(!publishes(&job("permissions:\n  contents: read\nsteps:\n  - uses: docker/build-push-action@v6\n    with:\n      push: false\n")));
 }
 
-/// The value of a `${{ matrix.<key> }}`-free list in the test job's matrix.
+/// The value of a `${{ matrix.<key> }}`-free list in a job's matrix.
 fn matrix_list<'a>(job: &'a Mapping, key: &str) -> Vec<&'a Value> {
-    let strategy = get(job, "strategy").and_then(Value::as_mapping).expect("the test job has a strategy");
-    let matrix = get(strategy, "matrix").and_then(Value::as_mapping).expect("the test job has a matrix");
-    get(matrix, key).and_then(Value::as_sequence).unwrap_or_else(|| panic!("the test matrix lists `{key}`")).iter().collect()
+    let strategy = get(job, "strategy").and_then(Value::as_mapping).expect("the job has a strategy");
+    let matrix = get(strategy, "matrix").and_then(Value::as_mapping).expect("the job has a matrix");
+    get(matrix, key).and_then(Value::as_sequence).unwrap_or_else(|| panic!("the job's matrix lists `{key}`")).iter().collect()
 }
 
 #[test]

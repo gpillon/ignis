@@ -47,7 +47,7 @@ Spark's), each on a runner of that architecture and at the same time.
   downloaded: `IGNIS_MODEL_ARTIFACT` is not defaulted, and unset the server downloads its default model (ADR 0033).
   The driver is injected by the container runtime, and no binary links an NVIDIA driver library: the driver and NVML
   are opened at run time, so the image runs its no-GPU commands (`model download`, `--help`) on a machine without a
-  driver, and with `--download-enabled false` it starts on the CPU mock, the image's smoke test.
+  driver, and with `--download-enabled false --profile none` it starts on the CPU mock, the image's smoke test.
 - **The release builds compile the kernel leaf for every architecture the release supports**: on x86-64, both hosts
   alike, the cards' (`IGNIS_CUDA_ARCHITECTURES`), on arm64 the Spark's alone (`IGNIS_CUDA_ARCHITECTURES_ARM64`). A
   build from a checkout compiles the default alone. Every packaged binary first passes `mk/cuda-build-check.sh`.
