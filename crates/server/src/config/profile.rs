@@ -500,7 +500,10 @@ pub const NONE_PROFILE: &str = "none";
 /// is resident, its host copy being the same memory. The contexts are the
 /// models' whole ones. The prefill chunks, the drafters and the lanes are
 /// starting points: 2,048-token chunks, so that a lane waits less for a chunk
-/// on 48 SMs, and the 96 GB profile's drafters. On a Spark only
+/// on 48 SMs, and the 96 GB profile's drafters (the owner's call of
+/// 2026-12-13, until a Spark's numbers): Qwen4-35B-A3B's MTP head at 2, which
+/// verifies the drafts that pay, and Flash-Next's at 3, whose head states no
+/// chance to choose by. On a Spark only
 /// Qwen4-35B-A3B's trellis file has run, at this chunk, context, drafter and
 /// lanes (121 tokens a second on code, 2026-12-11). No built-in profile's
 /// name is a card's alone: the class is what `auto` reads
@@ -1409,6 +1412,32 @@ mod tests {
         }
         let profiles = built_in();
         assert_eq!(profiles["dgx-spark"].get(field("vision", "residency").unwrap(), None).unwrap().raw, "device");
+    }
+
+    /// GitHub #965, the owner's call of 2026-12-13 until a Spark's numbers:
+    /// under `dgx-spark` both expert models draft with their MTP heads on 8
+    /// lanes, Qwen4-35B-A3B at most 2 tokens a round and Flash-Next 3.
+    /// Qwen4-35B-A3B's rounds choose how many of them to verify: its draft
+    /// vocabulary is on, which states each draft's chance, and a column and a
+    /// chain step keep the costs that chance is weighed against.
+    #[test]
+    fn the_dgx_spark_profile_drafts_with_the_expert_models_mtp_heads() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use super::super::SpecChoice;
+        use ignis_core::compute::ModelFamily::{FlashNext, Qwen4_35bA3b};
+        use ignis_core::speculation::{DraftLength, MTP_CHAIN_STEP_COST_MILLI};
+        use ignis_core::SpeculativeBackend;
+
+        let sources = Sources { profile: built_in()["dgx-spark"].clone(), ..Sources::default() };
+        let spec = |family| resolve_settings(&sources, Some(family), Fit::Start).unwrap().settings.spec;
+        let mtp = Some(SpecChoice::Backend(SpeculativeBackend::Mtp));
+        let flash = spec(FlashNext);
+        assert_eq!((flash.backend, flash.draft_tokens, flash.decode_lanes), (mtp, Some(3), Some(8)));
+        let qwen4 = spec(Qwen4_35bA3b);
+        assert_eq!((qwen4.backend, qwen4.draft_tokens, qwen4.decode_lanes), (mtp, Some(2), Some(8)));
+        assert!(qwen4.draft_vocab, "the head states a chance for each draft");
+        assert!(DraftLength::new(qwen4.draft_column_cost).chooses(), "a column costs, so a round verifies the drafts that pay");
+        assert_eq!(qwen4.draft_step_cost, MTP_CHAIN_STEP_COST_MILLI);
     }
 
     #[test]

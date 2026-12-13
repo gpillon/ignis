@@ -314,7 +314,7 @@ that size with a memory of its own is no class. No release runs there yet
 |---|---|---|---|
 | Context | 1,048,576 | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled`, tower and pool in VRAM | on, tower and pool in VRAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, 2 draft tokens |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, at most 2 draft tokens, [those that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters) |
 | Decode lanes | 8 (the default) | 8 | 8 |
 | Prefill chunk | 2,048 | 2,048 | 2,048 |
 | VRAM headroom | 48 GiB | 48 GiB | 48 GiB |
