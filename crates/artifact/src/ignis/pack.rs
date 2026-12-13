@@ -120,6 +120,48 @@ impl<'a> Content<'a> {
 /// `layout`, every object as it is. What the model's sidecars record goes with
 /// it. Returns the first file.
 pub fn repack(options: &Repack, out: &Path, layout: Layout, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+    repack_with(options, None, out, layout, progress)
+}
+
+/// [`repack`], with the parts loaded on their own of the `.ignis` model that
+/// the file at `carried` is one of: each as it is, its bytes held to its
+/// SHA-256, its version and date its own, pinned to the new model's hash, and
+/// what its conversion recorded in the record part (GitHub #962). The new
+/// model is that one's family with other weights, an abliteration's, whose
+/// MTP head, vision tower and drafter are the published model's: another
+/// model's parts, the same weights' and a part `options` names a companion
+/// for are refused.
+pub fn repack_carrying(options: &Repack, carried: &Path, out: &Path, layout: Layout, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+    repack_with(options, Some(carried), out, layout, progress)
+}
+
+/// The parts loaded on their own of the model at `path`, for a model of
+/// `main`'s family to carry: each part as its file lists it and its objects,
+/// and the reader that holds them and the records.
+fn carried_parts<'a>(reader: &'a Reader, path: &Path, main: &Reader, companions: &[(String, PathBuf)]) -> Result<Vec<(&'a Part, Vec<&'a Object>)>> {
+    let model = reader.model().ok_or_else(|| fail(format!("{} is not a .ignis file", path.display())))?;
+    if let Some(missing) = model.missing().iter().flatten().next() {
+        return Err(fail(missing));
+    }
+    let (theirs, ours) = (model.name(), main.identity());
+    if theirs.model_id != ours.model_id {
+        return Err(fail(format!("{} is another model, {theirs}: its parts are not {}'s", file_name(path), ours.model_id)));
+    }
+    if theirs.weights_id == ours.weights_id {
+        return Err(fail(format!("{} has the weights id {} too: a model that carries another's parts needs one of its own", file_name(path), ours.weights_id)));
+    }
+    let mut carried = Vec::new();
+    for (at, part) in model.parts().iter().enumerate().filter(|(_, part)| part.identity.is_some() && part.name != RECORD_PART) {
+        if companions.iter().any(|(name, _)| *name == part.name) {
+            return Err(fail(format!("the {} part is named twice: a companion, and {}'s", part.name, file_name(path))));
+        }
+        let objects = model.objects().iter().filter(|(of, _)| *of == at).map(|(_, object)| object).collect();
+        carried.push((part, objects));
+    }
+    Ok(carried)
+}
+
+fn repack_with(options: &Repack, carried: Option<&Path>, out: &Path, layout: Layout, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     check_date(&options.date)?;
     let of = (options.version, options.date.as_str());
     let main = open_ninfer(&options.main)?;
@@ -137,6 +179,12 @@ pub fn repack(options: &Repack, out: &Path, layout: Layout, progress: &mut dyn F
         check_companion_pair(&record, &main, name)?;
         companions.push((name.clone(), reader, read(&sidecar)?));
     }
+
+    let carried_reader = carried.map(Reader::open).transpose()?;
+    let carried = match (&carried_reader, carried) {
+        (Some(reader), Some(path)) => carried_parts(reader, path, &main, &options.companions)?,
+        _ => Vec::new(),
+    };
 
     let record = read(&sidecar)?;
     let counts = expert_counts(&record, &sidecar)?;
@@ -159,6 +207,21 @@ pub fn repack(options: &Repack, out: &Path, layout: Layout, progress: &mut dyn F
             content.add(part, object.clone(), reader.payload_at(object)?.data);
         }
     }
+    // A carried part keeps its SHA-256, which the write holds its bytes to.
+    let mut carried_records = Vec::new();
+    for (theirs, objects) in &carried {
+        let reader = carried_reader.as_ref().expect("the reader the parts were read from");
+        content.parts.push(Part { bytes: 0, ..(*theirs).clone() });
+        let part = content.parts.len() - 1;
+        for object in objects {
+            content.add(part, (*object).clone(), reader.payload_at(object)?.data);
+        }
+        let name = format!("{RECORD_PART}/{}.json", theirs.name);
+        let model = reader.model().expect("a .ignis file");
+        if let Some((_, object)) = model.objects().iter().find(|(of, object)| model.parts()[*of].name == RECORD_PART && object.name() == name) {
+            carried_records.push((name, reader.payload_at(object)?.data));
+        }
+    }
     let of_record = ArtifactIdentity { model_id: format!("{}-record", main.identity().model_id), weights_id: main.identity().weights_id.clone() };
     let part = content.part(RECORD_PART, of, Some(of_record));
     if let Some((shape, bytes)) = &counted {
@@ -167,6 +230,9 @@ pub fn repack(options: &Repack, out: &Path, layout: Layout, progress: &mut dyn F
     content.add(part, resource("record/model.json", &record), &record);
     for (name, _, record) in &companions {
         content.add(part, resource(&format!("record/{name}.json"), record), record);
+    }
+    for (name, data) in &carried_records {
+        content.add(part, resource(name, data), data);
     }
     write(content, out, layout, progress)
 }

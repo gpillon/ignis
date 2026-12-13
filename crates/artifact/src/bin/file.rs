@@ -3,8 +3,8 @@
 //!
 //! Usage:
 //!   ignis-artifact-file repack --main <main.ninfer> [--part <name>=<companion.ninfer>]...
-//!                              --smallest-card <GB> --date <YYYY-MM-DD> [--version N]
-//!                              --out <model.ignis> [--parts | --piece-mib N]
+//!                              [--parts-of <model.ignis>] --smallest-card <GB> --date <YYYY-MM-DD>
+//!                              [--version N] --out <model.ignis> [--parts | --piece-mib N]
 //!   ignis-artifact-file join <file.ignis> --out <model.ignis>
 //!   ignis-artifact-file split <file.ignis> --out <model.ignis> --parts | --piece-mib N
 //!   ignis-artifact-file add <file.ignis> --part <name>=<companion.ninfer> --main <main.ninfer>
@@ -14,7 +14,11 @@
 //!
 //! `repack` turns a `.ninfer` model into a `.ignis`, its companions (the MTP
 //! head `mtp`, the vision encoder `vision`) parts of it, every object byte for
-//! byte as it is: no weight is converted again. `join` writes a model's files
+//! byte as it is: no weight is converted again. `--parts-of` carries into it
+//! the parts loaded on their own of a `.ignis` model of the same family and
+//! other weights, each as it is with what its conversion recorded: an
+//! abliteration's file holds the published model's MTP head, vision tower and
+//! drafter (GitHub #962). `join` writes a model's files
 //! as one and `split` as several: `--parts` puts each part in a file of its
 //! own, `--piece-mib` cuts pieces of at most that size. ignis loads a model
 //! from any of these, so neither is ever needed to load one. `add` writes a
@@ -34,11 +38,12 @@
 
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::ignis::pack::{add, repack, rewrite, set_metadata, verify, Add, Layout, Repack};
+use ignis_artifact::ignis::pack::{add, repack, repack_carrying, rewrite, set_metadata, verify, Add, Layout, Repack};
 use ignis_artifact::ArtifactError;
 
 const USAGE: &str = "usage: ignis-artifact-file repack --main <main.ninfer> [--part <name>=<companion.ninfer>]... \
-                     --smallest-card <GB> --date <YYYY-MM-DD> [--version N] --out <model.ignis> [--parts | --piece-mib N]\n\
+                     [--parts-of <model.ignis>] --smallest-card <GB> --date <YYYY-MM-DD> [--version N] --out <model.ignis> \
+                     [--parts | --piece-mib N]\n\
                      \x20      ignis-artifact-file join <file.ignis> --out <model.ignis>\n\
                      \x20      ignis-artifact-file split <file.ignis> --out <model.ignis> --parts | --piece-mib N\n\
                      \x20      ignis-artifact-file add <file.ignis> --part <name>=<companion.ninfer> --main <main.ninfer> \
@@ -112,8 +117,10 @@ impl Output {
 
 fn repack_files(mut args: impl Iterator<Item = String>) -> Result<(), ArtifactError> {
     let (mut main, mut companions, mut smallest_card_gb, mut date, mut version) = (None, Vec::new(), None, None, 1);
+    let mut parts_of = None;
     let output = Output::read(&mut args, &mut |flag, args| match flag {
         "--main" => main = args.next().map(PathBuf::from),
+        "--parts-of" => parts_of = Some(PathBuf::from(given(args.next(), "--parts-of's <model.ignis>"))),
         "--part" => match args.next().as_deref().and_then(|part| part.split_once('=')) {
             Some((name, path)) => companions.push((name.to_owned(), PathBuf::from(path))),
             None => usage_error("--part takes <name>=<companion.ninfer>"),
@@ -130,7 +137,11 @@ fn repack_files(mut args: impl Iterator<Item = String>) -> Result<(), ArtifactEr
         version,
         date: date.unwrap_or_else(|| usage_error("--date is required: the day these weights are from")),
     };
-    written(repack(&options, &output.out, output.layout, &mut |line| eprintln!("{line}")))
+    let progress = &mut |line: &str| eprintln!("{line}");
+    written(match parts_of {
+        Some(carried) => repack_carrying(&options, &carried, &output.out, output.layout, progress),
+        None => repack(&options, &output.out, output.layout, progress),
+    })
 }
 
 fn add_part(mut args: impl Iterator<Item = String>) -> Result<(), ArtifactError> {
