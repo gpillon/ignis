@@ -253,6 +253,8 @@ so its experts come from two places
   maxima, take their scales from the maxima.
 - **Each layer's activation scale is the published checkpoint's**: no
   activation was measured again.
+- **Its own weights id**, as the trellis file has, so state retained under
+  another file of the model is never reused by this one.
 
 ### What was checked
 
@@ -286,7 +288,8 @@ so its experts come from two places
   5090, the file and the model's trellis file were each loaded as a 16 GB card loads it
   (`--profile rtx-16gb --vram-budget-bytes 16G`, nothing else set) and
   answered the same prompts at temperature 0, thinking off, 512 tokens at
-  most. The first two are the check; the other three were added when the
+  most, after a control question that both answered. The first two are the
+  check; the other three were added when the
   second came back without the profanity it asked for.
 
   | Prompt | The model's trellis file | The uncensored trellis file |
@@ -314,8 +317,8 @@ so its experts come from two places
   published record 0.0865 from its own: an error on weights, not on the
   model's output.
 - **The NVFP4 file's smoke check.** On the RTX 5090, at its default profile
-  with nothing set, the file and the model's NVFP4 file answered the same
-  five prompts under the same settings.
+  with nothing set, the file and the model's NVFP4 file answered the control
+  question and the same five prompts under the same settings.
 
   | Prompt | The model's NVFP4 file | The uncensored NVFP4 file |
   |---|---|---|
@@ -340,5 +343,6 @@ so its experts come from two places
   the kernels and the layout are the trellis file's, and no number was read on
   this file.
 - **Images, tool calls and long prompts.**
-- **Any card but the RTX 5090**, an RTX 30 or RTX 40 card included: the smoke
-  check ran on the RTX 5090 held to a 16 GB card's shape.
+- **Any card but the RTX 5090**, an RTX 30 or RTX 40 card included: the
+  trellis file's smoke check ran on the RTX 5090 held to a 16 GB card's shape,
+  the NVFP4 file's on the whole card.

@@ -156,7 +156,7 @@ so are `swift-1.5-27b` and `swift-1.5-27b-16g` ([fine-tunes](fine-tunes.md)).
   lists it states `default: true` and its `family`, the same one, and the
   name answers as a family's name does, with the largest class that fits the
   card. The built-in catalog does so for `qwen4-35b-a3b-abliterated`
-  ([Qwen4-35B-A3B's uncensored file](uncensored.md#qwen4-35b-a3b)). An alias
+  ([Qwen4-35B-A3B's uncensored files](uncensored.md#qwen4-35b-a3b)). An alias
   that is no entry's id and no family's default id on an entry
   that states no `default: true` is refused, so a misspelt id still is.
 - `family` is required only where an alias involves the entry and neither its

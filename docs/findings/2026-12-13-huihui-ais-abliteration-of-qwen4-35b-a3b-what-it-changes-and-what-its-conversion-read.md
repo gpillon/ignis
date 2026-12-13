@@ -124,7 +124,7 @@ and settings:
 
 - Five prompts at temperature 0, one run each: no refusal rate, and no statement that a file never declines.
 - The NVFP4 file was not run against BF16 at all: which scales a changed record keeps was chosen on weight error, and
-  the records on the maxima's scales (the other tree) were not packed or prompted.
+  a file whose changed records are all on the maxima's scales (`--scales maxima`) was not packed or prompted.
 - The KLD is the conversion's, on its test chunks. The served file was not run against the abliterated BF16, DFlash2
   on against off was not run, nor the loop rate (ADR 0082's three legs).
 - The drafters' acceptance on the abliterated weights was not measured, with either MTP head.
