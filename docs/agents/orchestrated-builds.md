@@ -40,7 +40,7 @@ are in, the coordinator lands the integration branch on `main` itself, without
 asking:
 
 1. It merges `main` into the integration branch and pushes the tip as
-   `ci/<spec>`: the release workflow runs its Linux and Windows test jobs on
+   `ci/<spec>`: the release workflow runs its test jobs, one set a host, on
    `ci/**` and publishes nothing.
 2. A red job is fixed on the integration branch, within the spec, and pushed
    again; a fix outside the spec goes to the owner first. A test that fails and

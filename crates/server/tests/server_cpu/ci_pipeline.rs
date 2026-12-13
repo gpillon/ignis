@@ -163,7 +163,7 @@ fn the_test_job_runs_every_shard_of_the_count_it_gives_the_script() {
     let jobs = jobs(&workflow);
     let test = job(jobs, "test");
     let hosts: Vec<&str> = matrix_list(test, "host").into_iter().map(|host| host.as_str().expect("a host")).collect();
-    assert_eq!(hosts, ["linux", "windows"], "the suite runs on both hosts");
+    assert_eq!(hosts, ["linux", "linux-arm64", "windows"], "the suite runs on both hosts and on arm64 Linux");
     let shards: Vec<u64> = matrix_list(test, "shard").into_iter().map(|shard| shard.as_u64().expect("a shard number")).collect();
     let count = shards.len() as u64;
     assert!(count >= 1);
@@ -223,7 +223,35 @@ fn a_test_builds_backtrace_names_its_file_and_line() {
     assert!(named, "a backtrace names this file and a line:\n{backtrace}");
 }
 
-/// Spec #287 (the owner's call of 2026-11-13): every shard of both hosts
+/// GitHub #965: the suite runs on arm64 as on the other hosts, on a runner of
+/// that architecture, since no x86-64 one compiles or runs the speech model's
+/// NEON kernels (GitHub #358): each host's target is its runner's own, and no
+/// leg's failure is let through.
+#[test]
+fn each_host_of_the_test_job_runs_its_own_architecture_and_gates() {
+    let workflow = workflow();
+    let test = job(jobs(&workflow), "test");
+    let hosts: Vec<(&str, &str, &str)> = matrix_list(test, "include")
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.as_mapping().expect("a host is a mapping");
+            let value = |key: &str| text(entry, key).unwrap_or_else(|| panic!("a host names its `{key}`: {entry:?}"));
+            (value("host"), value("os"), value("target"))
+        })
+        .collect();
+    assert_eq!(
+        hosts,
+        [
+            ("linux", "ubuntu-latest", "x86_64-unknown-linux-gnu"),
+            ("linux-arm64", "ubuntu-24.04-arm", "aarch64-unknown-linux-gnu"),
+            ("windows", "windows-2022", "x86_64-pc-windows-msvc"),
+        ]
+    );
+    assert!(get(test, "continue-on-error").is_none(), "a red leg fails the test job");
+    assert!(steps(test).iter().all(|step| get(step, "continue-on-error").is_none()), "a red step fails its leg");
+}
+
+/// Spec #287 (the owner's call of 2026-11-13): every shard of every host
 /// installs the independent validator structured output's served answers are
 /// checked with, before the suite, and hands its Python to the tests, which
 /// fail on CI without it.
@@ -240,7 +268,7 @@ fn every_test_shard_installs_the_grammar_validator_before_the_suite() {
     let python = at(&|step| text(step, "uses").is_some_and(|uses| uses.starts_with("actions/setup-python@")), "a Python");
     assert!(python < install && install < suite, "Python, then the validator, then the suite: {python} {install} {suite}");
     for step in [steps[python], steps[install]] {
-        assert!(get(step, "if").is_none(), "on every shard of both hosts: {step:?}");
+        assert!(get(step, "if").is_none(), "on every shard of every host: {step:?}");
     }
     let run = text(steps[install], "run").unwrap();
     assert!(run.contains("IGNIS_GRAMMAR_CHECK_PYTHON=") && run.contains("GITHUB_ENV"), "the tests are handed its Python: {run}");
