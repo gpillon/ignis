@@ -21,7 +21,9 @@
 //! [`super::reencode`]). Its block scales are not the maxima's: its model card
 //! says the checkpoint was calibrated with `local_hessian`, which picks each
 //! block scale against the calibration's activations. [`quantize_with`]
-//! encodes under given block scales, which is how the oracle holds the codes.
+//! encodes under given block scales, which is how the oracle holds the codes;
+//! [`quantize_on`] keeps a published record's scales and divisor and rounds
+//! other weights' codes on them (`reencode --scales published`).
 
 use super::{divisor_of, Words};
 use crate::fp8::{e4m3_from_f32, e4m3_to_f32};
@@ -41,6 +43,9 @@ const UP: [bool; 7] = [false, true, false, true, false, true, false];
 pub const RULE: &str = "Model Optimizer's NVFP4 weight export, weight-only from the matrix's maxima: \
      scale = fp32(amax * fp32(1/2688)); block = e4m3_rne(fp32(fp32(bamax * fp32(1/6)) * fp32(1/scale))), 1.0 for a zero group; \
      code = e2m1(fp32(w * fp32(1/fp32(e4m3(block) * scale)))), ties at 0.75/1.75/3.5 up and at 0.25/1.25/2.5/5 down, sign bit x < 0";
+
+/// How a code is rounded under its scales, the end of [`RULE`].
+pub const CODE_RULE: &str = "code = e2m1(fp32(w * fp32(1/fp32(e4m3(block) * scale)))), ties at 0.75/1.75/3.5 up and at 0.25/1.25/2.5/5 down, sign bit x < 0";
 
 /// The weight scale of a matrix whose largest magnitude is `amax`.
 pub fn weight_scale(amax: f32) -> f32 {
@@ -133,6 +138,32 @@ pub fn quantize_with(weights: &[u16], rows: u64, columns: u64, scales: &[u8], sc
     }
     let codes = codes(weights, scales, scale);
     Ok(Words { rows, columns, codes, scales: scales.to_vec(), scale, divisor: divisor_of(scale)? })
+}
+
+/// The squared weight error of `words` against the BF16 matrix `weights` it
+/// encodes: the sum, in f64 and in row-major order, of `(w - v)²`, `v` each
+/// element's value `e2m1 · fp32(e4m3(block) · scale)` in FP32.
+pub fn squared_error(weights: &[u16], words: &Words) -> f64 {
+    let mut sum = 0.0f64;
+    for ((group, codes), &block) in weights.chunks_exact(GROUP as usize).zip(words.codes.chunks_exact(GROUP as usize / 2)).zip(&words.scales) {
+        let step = e4m3_to_f32(block) * words.scale;
+        for (pair, &byte) in group.chunks_exact(2).zip(codes) {
+            for (w, code) in [(pair[0], byte & 15), (pair[1], byte >> 4)] {
+                let error = f64::from(widen(w)) - f64::from(super::E2M1[usize::from(code)] * step);
+                sum += error * error;
+            }
+        }
+    }
+    sum
+}
+
+/// The NVFP4 words of the BF16 matrix `weights` on the scales of the record
+/// `published` of its shape: its weight scale, divisor and block scales kept,
+/// the codes the rule's under them.
+pub fn quantize_on(weights: &[u16], published: &Words) -> Result<Words> {
+    let mut words = quantize_with(weights, published.rows, published.columns, &published.scales, published.scale)?;
+    words.divisor = published.divisor;
+    Ok(words)
 }
 
 #[cfg(test)]
@@ -230,5 +261,41 @@ mod tests {
         assert_eq!(zero.codes[..8], expected[..]);
         assert!(expected.iter().any(|&b| b & 15 == 0 || b >> 4 == 0) && expected.iter().any(|&b| b & 7 == 7));
         assert!(quantize_with(&w, 128, 64, &scales[1..], words.scale).is_err());
+    }
+
+    /// On a record's own scales the weights it was made from give it back,
+    /// its divisor as it is; other weights keep its scales and take their own
+    /// codes.
+    #[test]
+    fn codes_on_a_records_scales() {
+        let w: Vec<u16> = (0..128u64 * 64).map(|i| bf16_bits(((i * 13 % 29) as f32 - 14.0) * 0.01)).collect();
+        let words = quantize(&w, 128, 64).unwrap();
+        assert_eq!(quantize_on(&w, &words).unwrap(), words);
+        let odd = Words { divisor: f32::from_bits(words.divisor.to_bits() + 1), ..words.clone() };
+        assert_eq!(quantize_on(&w, &odd).unwrap().divisor, odd.divisor, "the divisor is kept, not made again");
+        let other: Vec<u16> = (0..128u64 * 64).map(|i| bf16_bits(((i * 7 % 31) as f32 - 15.0) * 0.01)).collect();
+        let on = quantize_on(&other, &words).unwrap();
+        assert_eq!((on.scale, &on.scales), (words.scale, &words.scales));
+        assert_eq!(on.codes, quantize_with(&other, 128, 64, &words.scales, words.scale).unwrap().codes);
+        assert_ne!(on.codes, words.codes);
+        assert!(RULE.ends_with(CODE_RULE));
+    }
+
+    /// The squared error sums each element's distance to its value: a matrix
+    /// of 0.5 is code 7 (6.0) under the largest block scale, almost exactly;
+    /// one element's code made 6 (4.0) adds its distance to 4.0 · step and
+    /// takes away its distance to 6.0 · step.
+    #[test]
+    fn the_squared_error_is_the_sum_over_the_elements() {
+        let w = vec![bf16_bits(0.5); 128 * 16];
+        let words = quantize(&w, 128, 16).unwrap();
+        assert!(words.codes.iter().all(|&b| b == 0x77) && words.scales.iter().all(|&s| s == 0x7E));
+        let step = f64::from(e4m3_to_f32(0x7E) * words.scale);
+        let at = (0.5 - f64::from(6.0 * (e4m3_to_f32(0x7E) * words.scale))).powi(2);
+        assert!((squared_error(&w, &words) - at * 2048.0).abs() <= at * 1e-9, "{} {}", squared_error(&w, &words), at * 2048.0);
+        let mut bumped = words.clone();
+        bumped.codes[0] = 0x76;
+        let expected = squared_error(&w, &words) - at + (0.5 - 4.0 * step).powi(2);
+        assert!((squared_error(&w, &bumped) - expected).abs() < 1e-15, "{} {expected}", squared_error(&w, &bumped));
     }
 }

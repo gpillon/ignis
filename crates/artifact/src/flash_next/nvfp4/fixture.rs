@@ -155,6 +155,33 @@ pub fn write_bf16(dir: &Path, geometry: &FlashNextGeometry, weights: &dyn Fn(usi
     finish(dir, &shards, &tensors, &json!({}))
 }
 
+/// The NVFP4 words of the BF16 matrix `weights` on block scales unlike the
+/// maxima's, as a stand-in for a calibrated checkpoint's: the rule's weight
+/// scale, and each group's block scale the E4M3FN code of least squared
+/// weight error under the rule's codes (the maxima's unless another is
+/// strictly better; a group of zeros keeps 1.0).
+pub fn swept(weights: &[u16], rows: u64, columns: u64) -> Result<Words> {
+    use super::quantize::{code, quantize, quantize_with, reciprocal};
+    let maxima = quantize(weights, rows, columns)?;
+    let widen = |w: u16| f32::from_bits(u32::from(w) << 16);
+    let error = |group: &[u16], block: u8| -> f64 {
+        let (r, step) = (reciprocal(block, maxima.scale), crate::fp8::e4m3_to_f32(block) * maxima.scale);
+        group.iter().map(|&w| (f64::from(widen(w)) - f64::from(super::E2M1[usize::from(code(widen(w) * r))] * step)).powi(2)).sum()
+    };
+    let scales: Vec<u8> = weights
+        .chunks_exact(16)
+        .zip(&maxima.scales)
+        .map(|(group, &own)| match group.iter().all(|&w| widen(w) == 0.0) {
+            true => own,
+            false => (1u8..0x7F).fold((own, error(group, own)), |best, block| match error(group, block) {
+                e if e < best.1 => (block, e),
+                _ => best,
+            }).0,
+        })
+        .collect();
+    quantize_with(weights, rows, columns, &scales, maxima.scale)
+}
+
 /// BF16 weights of layer `layer`'s fused `projection`, `[experts, rows,
 /// columns]` row-major, a fixed function of their place and `seed`: up to
 /// about 0.06 in magnitude, a larger one in every 97th group, and in each

@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ignis_artifact::flash_next::nvfp4::quantize::{quantize, quantize_with};
+use ignis_artifact::flash_next::nvfp4::quantize::{quantize, quantize_on, quantize_with, squared_error};
 use ignis_artifact::flash_next::nvfp4::{self, fixture as checkpoint};
 use ignis_artifact::flash_next::{self, dflash2, mtp, ExpertFormat, FlashNextGeometry, Projection, QWEN4_35B_A3B_MODEL_ID};
 use ignis_artifact::ignis::pack::{add, repack, Add, Layout, Repack};
@@ -353,9 +353,13 @@ fn an_expert_in_an_unknown_format_is_refused_by_name() {
 const CHANGED: [usize; 2] = [1, 2];
 
 /// The reduced model's NVFP4 file made as the published one is, its records
-/// Model Optimizer's encoding of BF16 weights, beside the BF16 checkpoint of
-/// an abliteration of it: the same weights but for the down projections of
-/// [`CHANGED`].
+/// Model Optimizer's encoding of BF16 weights (on the maxima's block scales, or
+/// on `swept` ones of least weight error, a stand-in for a calibration's),
+/// beside the BF16 checkpoint of an abliteration of it: the same weights but
+/// for the down projections of [`CHANGED`]. There expert 0's weights take a
+/// small rank-one change, expert 1's a group grown past the record's range
+/// (to ±1.0, where the largest weight is about 0.4), and experts 2 and 3 are
+/// weights of another draw.
 struct Abliterated {
     trellis: Trellis,
     geometry: FlashNextGeometry,
@@ -364,12 +368,22 @@ struct Abliterated {
 
 impl Abliterated {
     fn new(name: &str) -> Self {
+        Self::made(name, false)
+    }
+
+    /// The NVFP4 file's block scales those of least weight error.
+    fn swept(name: &str) -> Self {
+        Self::made(name, true)
+    }
+
+    fn made(name: &str, swept: bool) -> Self {
         let trellis = Trellis::new(name);
         let geometry = FlashNextGeometry::of(&Reader::open(&trellis.base).unwrap()).unwrap();
         let words = |layer: usize, expert: u64| {
             Projection::ALL.map(|projection| {
                 let [rows, columns] = geometry.projection_shape(projection);
-                quantize(&Self::expert(&geometry, layer, projection, expert, false), rows, columns).unwrap()
+                let weights = Self::expert(&geometry, layer, projection, expert, false);
+                if swept { checkpoint::swept(&weights, rows, columns) } else { quantize(&weights, rows, columns) }.unwrap()
             })
         };
         checkpoint::write_with(&trellis.path("rule-checkpoint"), &geometry, &serde_json::json!({}), &words).unwrap();
@@ -380,7 +394,7 @@ impl Abliterated {
         let pack = ["pack", "--base", &base, "--work", &rule_work, "--weights-id", "nvfp4-fixture", "--date", "2026-12-08", "--smallest-card", "32"];
         trellis.experts(&[&pack[..], &["--out", &s(&standard)]].concat()).unwrap();
         checkpoint::write_bf16(&trellis.path("abliterated"), &geometry, &|layer, projection| {
-            checkpoint::bf16_weights(&geometry, layer, projection, u64::from(CHANGED.contains(&layer) && projection == Projection::Down))
+            (0..geometry.experts).flat_map(|expert| Self::expert(&geometry, layer, projection, expert, true)).collect()
         })
         .unwrap();
         Self { trellis, geometry, standard }
@@ -391,9 +405,22 @@ impl Abliterated {
     fn expert(geometry: &FlashNextGeometry, layer: usize, projection: Projection, expert: u64, abliterated: bool) -> Vec<u16> {
         let [rows, columns] = geometry.projection_shape(projection);
         let changed = abliterated && CHANGED.contains(&layer) && projection == Projection::Down;
-        let all = checkpoint::bf16_weights(geometry, layer, projection, u64::from(changed));
         let each = (rows * columns) as usize;
-        all[expert as usize * each..(expert as usize + 1) * each].to_vec()
+        let of = |seed: u64| checkpoint::bf16_weights(geometry, layer, projection, seed)[expert as usize * each..(expert as usize + 1) * each].to_vec();
+        let widen = |w: u16| f32::from_bits(u32::from(w) << 16);
+        let sign = |x: usize| if (x / 3) % 2 == 0 { 1.0f32 } else { -1.0 };
+        match (changed, expert) {
+            (false, _) => of(0),
+            (true, 0) => of(0).iter().enumerate().map(|(at, &w)| nvfp4::bf16_bits(widen(w) + 0.003 * sign(at / columns as usize) * sign(at % columns as usize))).collect(),
+            (true, 1) => {
+                let mut grown = of(0);
+                for (at, w) in grown[3 * columns as usize + 32..3 * columns as usize + 48].iter_mut().enumerate() {
+                    *w = nvfp4::bf16_bits(if at % 2 == 0 { 1.0 } else { -1.0 });
+                }
+                grown
+            }
+            (true, _) => of(1),
+        }
     }
 
     /// `reencode` of the abliteration with `more` arguments into `work`.
@@ -416,7 +443,7 @@ fn the_reencoded_tree_is_the_nvfp4_files_but_the_changed_down_records() {
     let abliterated = Abliterated::new("nvfp4-reencode");
     let (trellis, geometry) = (&abliterated.trellis, &abliterated.geometry);
     let said = abliterated.reencode("reencoded", &["--layers", "1-2", "--oracle", "--threads", "3"]).unwrap();
-    assert!(said.contains("re-encoded 8 records, kept 24 as the NVFP4 file's"), "{said}");
+    assert!(said.contains("re-encoded 8 records (0 on the published scales, 8 by the maxima), kept 24 as the NVFP4 file's"), "{said}");
 
     let standard = Reader::open(&abliterated.standard).unwrap();
     let work = trellis.path("reencoded");
@@ -450,6 +477,7 @@ fn the_reencoded_tree_is_the_nvfp4_files_but_the_changed_down_records() {
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(work.join("converter.json")).unwrap()).unwrap();
     assert_eq!(record["reencoded"]["layers"], serde_json::json!(CHANGED));
     assert_eq!(record["reencoded"]["records"], 8);
+    assert_eq!(record["reencoded"]["scales"], "maxima", "the maxima are the default");
     assert_eq!(record["records_from"]["weights_id"], "nvfp4-fixture");
     assert_eq!(record["records_from"]["hash"], standard.model().unwrap().name().hash.as_str());
     assert_eq!(record["records_from"]["converter"]["source"]["revision"], "fixture");
@@ -459,7 +487,7 @@ fn the_reencoded_tree_is_the_nvfp4_files_but_the_changed_down_records() {
     let expected = serde_json::json!({
         "records": 24, "weight_scales_rule": 24, "codes_rule_under_own_block_scales": 24,
         "code_elements": 16 * blocks, "code_elements_differing": 0, "blocks": blocks, "blocks_max_rule": blocks,
-        "records_identical": 24, "records_not_on_disk": 0, "first_difference": null,
+        "records_identical": 24, "records_identical_on_published_scales": 24, "records_not_on_disk": 0, "first_difference": null,
     });
     assert_eq!(*oracle, expected);
     assert_eq!(record["geometry"]["layers"], 4);
@@ -511,6 +539,7 @@ fn the_reencode_refuses_by_name_and_the_oracle_counts_what_it_cannot_hold() {
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(work.join("converter.json")).unwrap()).unwrap();
     let oracle = &record["oracle"];
     assert_eq!((oracle["records"].as_u64(), oracle["codes_rule_under_own_block_scales"].as_u64(), oracle["records_identical"].as_u64()), (Some(24), Some(23), Some(23)));
+    assert_eq!(oracle["records_identical_on_published_scales"], 23);
     assert_eq!(oracle["code_elements_differing"], 1);
     let first = oracle["first_difference"].as_str().unwrap();
     assert!(first.starts_with("layers.3.mlp.experts.1.down_proj: element (1, 72)"), "{first}");
@@ -530,6 +559,88 @@ fn the_reencode_refuses_by_name_and_the_oracle_counts_what_it_cannot_hold() {
     std::fs::write(&source, r#"{"repository": "r", "revision": "v", "files": {}}"#).unwrap();
     let err = abliterated.reencode("d", &["--layers", "1", "--source", &s(&source)]).unwrap_err();
     assert!(err.contains("source.json does not list model-00001-of-00002.safetensors"), "{err}");
+}
+
+/// `--scales published`, record by record, on a file whose block scales are
+/// not the maxima's: a changed record keeps the published record's weight
+/// scale, divisor and block scales, its codes rounded again from the
+/// abliterated weights, where that gives no larger squared weight error than
+/// the maxima rule, and is the maxima rule's otherwise. Expert 0's small
+/// change keeps the published scales; expert 1's group grown past the record's
+/// range (its weight scale caps it at the base's largest weight) falls to the
+/// maxima. On weights the abliteration did not change (layers 0 and 3) the
+/// record is the published one byte for byte. converter.json and each layer
+/// count the ways; a layer done on the other scales is written again.
+#[test]
+fn the_published_scales_are_kept_where_they_fit_the_changed_weights_no_worse_than_the_maxima() {
+    let abliterated = Abliterated::swept("nvfp4-reencode-published");
+    let geometry = &abliterated.geometry;
+    let said = abliterated.reencode("kept", &["--layers", "0-3", "--scales", "published", "--oracle"]).unwrap();
+    let standard = Reader::open(&abliterated.standard).unwrap();
+    let work = abliterated.trellis.path("kept");
+    let [gate_up, down] = Projection::ALL.map(|p| nvfp4::record_bytes(geometry, p).unwrap() as usize);
+    let record_of = |layer: usize, expert: u64| {
+        let bin = std::fs::read(nvfp4::convert::layer_dir(&work, layer).join("experts.bin")).unwrap();
+        let at = expert as usize * (gate_up + down) + gate_up;
+        bin[at..at + down].to_vec()
+    };
+    let [rows, columns] = geometry.projection_shape(Projection::Down);
+    let mut kept_count = 0;
+    for layer in 0..geometry.layers {
+        for expert in 0..geometry.experts {
+            let theirs = standard.payload(&flash_next::expert_name(layer, expert, Projection::Down)).unwrap().data;
+            let ours = record_of(layer, expert);
+            let weights = Abliterated::expert(geometry, layer, Projection::Down, expert, true);
+            let maxima = quantize(&weights, rows, columns).unwrap();
+            if !CHANGED.contains(&layer) {
+                assert!(ours == theirs, "layer {layer} expert {expert}: unchanged weights on the published scales are the published record");
+                assert_ne!(ours, nvfp4::encode(&maxima).unwrap(), "layer {layer} expert {expert}: the published block scales are not the maxima's");
+                kept_count += 1;
+                continue;
+            }
+            let published = nvfp4::decode(theirs, [rows, columns]).unwrap();
+            let kept = quantize_on(&weights, &published).unwrap();
+            assert_eq!(kept.codes, quantize_with(&weights, rows, columns, &published.scales, published.scale).unwrap().codes);
+            assert_eq!((kept.scale.to_bits(), kept.divisor.to_bits(), &kept.scales), (published.scale.to_bits(), published.divisor.to_bits(), &published.scales));
+            let (on_kept, on_maxima) = (squared_error(&weights, &kept), squared_error(&weights, &maxima));
+            let chosen = if on_kept <= on_maxima { &kept } else { &maxima };
+            assert_eq!(ours, nvfp4::encode(chosen).unwrap(), "layer {layer} expert {expert}");
+            kept_count += usize::from(on_kept <= on_maxima);
+            match expert {
+                0 => assert!(on_kept < on_maxima, "layer {layer}: a small change keeps the published scales: {on_kept} {on_maxima}"),
+                1 => {
+                    let range = 6.0 * 448.0 * published.scale;
+                    assert!(weights.iter().any(|&w| f32::from_bits(u32::from(w) << 16).abs() > range), "the group grew past the record's range");
+                    assert!(on_kept > on_maxima, "layer {layer}: a group past the record's range falls to the maxima: {on_kept} {on_maxima}");
+                }
+                _ => {}
+            }
+        }
+    }
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(work.join("converter.json")).unwrap()).unwrap();
+    let reencoded = &record["reencoded"];
+    assert_eq!((reencoded["scales"].as_str(), reencoded["records"].as_u64()), (Some("published"), Some(16)));
+    let ways = (reencoded["ways"]["on_published_scales"].as_u64().unwrap(), reencoded["ways"]["on_maxima"].as_u64().unwrap());
+    assert_eq!(ways, (kept_count as u64, 16 - kept_count as u64));
+    assert!(said.contains(&format!("re-encoded 16 records ({} on the published scales, {} by the maxima)", ways.0, ways.1)), "{said}");
+    assert_eq!(reencoded["criterion"], nvfp4::reencode::CRITERION);
+    assert!(reencoded["rule"].as_str().unwrap().starts_with("on the published record's scales, code = "));
+    assert_eq!((record["oracle"]["records"].as_u64(), record["oracle"]["records_identical_on_published_scales"].as_u64()), (Some(16), Some(16)));
+    let layer: serde_json::Value = serde_json::from_slice(&std::fs::read(nvfp4::convert::layer_dir(&work, 1).join("reencode.json")).unwrap()).unwrap();
+    assert_eq!(layer["scales"], "published");
+    let in_layer = layer["ways"]["on_published_scales"].as_u64().unwrap() + layer["ways"]["on_maxima"].as_u64().unwrap();
+    assert_eq!(in_layer, 4);
+
+    // The same tree asked on the maxima: the re-encoded layers are written
+    // again, every record the maxima's.
+    abliterated.reencode("kept", &["--layers", "0-3", "--oracle"]).unwrap();
+    let weights = Abliterated::expert(geometry, 1, Projection::Down, 0, true);
+    assert_eq!(record_of(1, 0), nvfp4::encode(&quantize(&weights, rows, columns).unwrap()).unwrap());
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(work.join("converter.json")).unwrap()).unwrap();
+    assert_eq!(record["reencoded"]["ways"], serde_json::json!({"on_published_scales": 0, "on_maxima": 16}));
+    assert!(record["reencoded"]["criterion"].is_null());
+    let err = abliterated.reencode("kept", &["--layers", "1", "--scales", "kept"]).unwrap_err();
+    assert!(err.contains("--scales takes maxima or published: kept"), "{err}");
 }
 
 /// GitHub #963's criterion on the layout: encoding the dequantized values of

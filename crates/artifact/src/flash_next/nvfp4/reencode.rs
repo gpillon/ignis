@@ -1,8 +1,9 @@
 //! An abliteration's NVFP4 work tree (GitHub #963, flash-next-layout.md
 //! §15.2): every record and activation scalar of a standard NVFP4 file, byte
 //! for byte, but the down projections of the layers the abliteration changed,
-//! which ignis encodes from the abliterated BF16 checkpoint ([`quantize`]).
-//! `pack` takes the tree as it takes the converter's.
+//! which ignis encodes from the abliterated BF16 checkpoint ([`quantize`]),
+//! on scales of the weights' maxima or on the published record's own
+//! ([`Scales`]). `pack` takes the tree as it takes the converter's.
 //!
 //! ```text
 //! work/
@@ -17,8 +18,9 @@
 //! **The oracle** (`--oracle`): every record the abliteration did not change
 //! whose BF16 weights are on disk is held to them. The weight scale must be
 //! the rule's, and so must the codes encoded under the record's own block
-//! scales. How many block scales are the maxima's, and how many records the
-//! rule gives back byte for byte, is counted: the published checkpoint chose
+//! scales. How many block scales are the maxima's, how many records the rule
+//! gives back byte for byte, and how many it gives back on the record's own
+//! scales ([`Scales::Published`]), is counted: the published checkpoint chose
 //! its block scales with `local_hessian` (its model card), against its
 //! calibration's activations, which are not here.
 //!
@@ -37,7 +39,7 @@ use sha2::{Digest, Sha256};
 use super::checkpoint::{plain, read_header};
 use super::convert::{hex, layer_dir, source_at, write_file, MAX_THREADS, SOURCE};
 use super::fixture::PREFIX;
-use super::quantize::{quantize, quantize_with, RULE};
+use super::quantize::{quantize, quantize_on, squared_error, CODE_RULE, RULE};
 use super::{decode, divisor_name, encode, record_bytes, scale_name, FORMAT, LAYOUT, TAG};
 use crate::flash_next::{expert_name, FlashNextGeometry, Projection};
 use crate::{fail, Object, Reader, Result};
@@ -60,6 +62,74 @@ pub struct Reencode {
     pub threads: usize,
     /// Hold every record the abliteration did not change to its BF16 weights.
     pub oracle: bool,
+    /// Which scales a changed record is encoded on.
+    pub scales: Scales,
+}
+
+/// Which scales a changed record is encoded on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scales {
+    /// The rule's from the abliterated weights' maxima: weight scale, divisor
+    /// and block scales made again.
+    #[default]
+    Maxima,
+    /// Per record, the published record's weight scale, divisor and block
+    /// scales, kept, with the codes the rule's from the abliterated weights on
+    /// them, when that record's squared weight error
+    /// ([`squared_error`](super::quantize::squared_error)) is at most the
+    /// maxima rule's; else the maxima rule's record. The published block
+    /// scales come from a calibration on activations nobody published, so no
+    /// rule makes them from the weights; on weights the abliteration did not
+    /// change they give the published record back byte for byte.
+    Published,
+}
+
+/// The criterion of [`Scales::Published`], in one sentence.
+pub const CRITERION: &str = "each changed record keeps the published record's weight scale, divisor and block scales, \
+     its codes rounded again from the abliterated weights, when the sum over its elements of the squared distance \
+     between each BF16 weight and its value (f64, row-major) is at most that of the maxima rule's record, \
+     and is the maxima rule's record otherwise";
+
+impl Scales {
+    /// Its name on the command line and in the records.
+    pub fn name(self) -> &'static str {
+        match self {
+            Scales::Maxima => "maxima",
+            Scales::Published => "published",
+        }
+    }
+
+    /// The scales `name` names.
+    pub fn named(name: &str) -> Option<Self> {
+        [Scales::Maxima, Scales::Published].into_iter().find(|scales| scales.name() == name)
+    }
+
+    /// The rule a changed record is encoded by, in words.
+    fn rule(self) -> String {
+        match self {
+            Scales::Maxima => RULE.to_owned(),
+            Scales::Published => format!("on the published record's scales, {CODE_RULE}; or by the maxima: {RULE}"),
+        }
+    }
+}
+
+/// How many changed records took each way: kept the published record's
+/// scales, or the maxima rule's.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ways {
+    pub on_published_scales: u64,
+    pub on_maxima: u64,
+}
+
+impl Ways {
+    fn value(&self) -> Value {
+        json!({"on_published_scales": self.on_published_scales, "on_maxima": self.on_maxima})
+    }
+
+    fn read(value: &Value) -> Option<Self> {
+        let n = |key: &str| value.get(key).and_then(Value::as_u64);
+        Some(Self { on_published_scales: n("on_published_scales")?, on_maxima: n("on_maxima")? })
+    }
 }
 
 /// What the oracle counted.
@@ -79,6 +149,9 @@ pub struct Oracle {
     pub blocks_max_rule: u64,
     /// The records the rule gives back byte for byte.
     pub identical: u64,
+    /// The records the rule gives back byte for byte on their own scales
+    /// ([`Scales::Published`]).
+    pub identical_on_published_scales: u64,
     /// The records whose BF16 weights are in a shard not on disk.
     pub not_on_disk: u64,
     /// Where the first code that is not the rule's is, and what it is.
@@ -95,6 +168,7 @@ impl Oracle {
         self.blocks += other.blocks;
         self.blocks_max_rule += other.blocks_max_rule;
         self.identical += other.identical;
+        self.identical_on_published_scales += other.identical_on_published_scales;
         self.not_on_disk += other.not_on_disk;
         if self.first_difference.is_none() {
             self.first_difference.clone_from(&other.first_difference);
@@ -107,8 +181,8 @@ impl Oracle {
             "codes_rule_under_own_block_scales": self.codes,
             "code_elements": self.code_elements, "code_elements_differing": self.code_elements_differing,
             "blocks": self.blocks, "blocks_max_rule": self.blocks_max_rule,
-            "records_identical": self.identical, "records_not_on_disk": self.not_on_disk,
-            "first_difference": self.first_difference,
+            "records_identical": self.identical, "records_identical_on_published_scales": self.identical_on_published_scales,
+            "records_not_on_disk": self.not_on_disk, "first_difference": self.first_difference,
         })
     }
 
@@ -123,6 +197,7 @@ impl Oracle {
             blocks: n("blocks")?,
             blocks_max_rule: n("blocks_max_rule")?,
             identical: n("records_identical")?,
+            identical_on_published_scales: n("records_identical_on_published_scales")?,
             not_on_disk: n("records_not_on_disk")?,
             first_difference: value.get("first_difference")?.as_str().map(str::to_owned),
         })
@@ -134,13 +209,13 @@ impl Oracle {
         let [rows, columns] = shape;
         let theirs = decode(record, shape)?;
         let ours = quantize(weights, rows, columns)?;
-        let under = quantize_with(weights, rows, columns, &theirs.scales, theirs.scale)?;
+        let on = quantize_on(weights, &theirs)?;
         self.records += 1;
         if ours.scale.to_bits() == theirs.scale.to_bits() && ours.divisor.to_bits() == theirs.divisor.to_bits() {
             self.weight_scales += 1;
         }
         let mut differing = 0u64;
-        for (at_byte, (a, b)) in under.codes.iter().zip(&theirs.codes).enumerate() {
+        for (at_byte, (a, b)) in on.codes.iter().zip(&theirs.codes).enumerate() {
             if a == b {
                 continue;
             }
@@ -167,6 +242,7 @@ impl Oracle {
         self.blocks += theirs.scales.len() as u64;
         self.blocks_max_rule += ours.scales.iter().zip(&theirs.scales).filter(|(a, b)| a == b).count() as u64;
         self.identical += u64::from(encode(&ours)? == record);
+        self.identical_on_published_scales += u64::from(encode(&on)? == record);
         Ok(())
     }
 }
@@ -177,6 +253,8 @@ pub struct Reencoded {
     /// The records encoded by ignis, and those kept as the standard file's.
     pub encoded: u64,
     pub kept: u64,
+    /// How the encoded records were made.
+    pub ways: Ways,
     /// The oracle's totals, when it ran.
     pub oracle: Option<Oracle>,
 }
@@ -311,24 +389,32 @@ impl Weights {
 }
 
 /// What a layer's `reencode.json` says: whether its down records are
-/// re-encoded, and the oracle's counts when it ran.
-fn layer_record(changed: bool, oracle: Option<&Oracle>) -> Value {
-    json!({"reencoded": if changed { vec![Projection::Down.suffix()] } else { vec![] }, "oracle": oracle.map(Oracle::value)})
+/// re-encoded and on which scales (`changed`), and the oracle's counts when it
+/// ran.
+fn layer_record(changed: Option<Scales>, ways: Ways, oracle: Option<&Oracle>) -> Value {
+    json!({
+        "reencoded": if changed.is_some() { vec![Projection::Down.suffix()] } else { vec![] },
+        "scales": changed.map(Scales::name),
+        "ways": ways.value(),
+        "oracle": oracle.map(Oracle::value),
+    })
 }
 
-/// The layer `dir` holds as asked, if it is done: its record, read back.
-fn done_as_asked(dir: &Path, changed: bool, oracle: bool) -> Option<Option<Oracle>> {
+/// The layer `dir` holds as asked, if it is done: how its records were
+/// made and the oracle's counts, read back.
+fn done_as_asked(dir: &Path, changed: Option<Scales>, oracle: bool) -> Option<(Ways, Option<Oracle>)> {
     if !dir.join("DONE").exists() {
         return None;
     }
     let value: Value = serde_json::from_slice(&std::fs::read(dir.join("reencode.json")).ok()?).ok()?;
-    let asked = layer_record(changed, None)["reencoded"].clone();
-    if value["reencoded"] != asked {
+    let asked = layer_record(changed, Ways::default(), None);
+    if value["reencoded"] != asked["reencoded"] || value["scales"] != asked["scales"] {
         return None;
     }
+    let ways = Ways::read(value.get("ways")?)?;
     match (oracle, value.get("oracle")) {
-        (false, Some(Value::Null)) => Some(None),
-        (true, Some(counted)) if !counted.is_null() => Oracle::read(counted).map(Some),
+        (false, Some(Value::Null)) => Some((ways, None)),
+        (true, Some(counted)) if !counted.is_null() => Oracle::read(counted).map(|counted| (ways, Some(counted))),
         _ => None,
     }
 }
@@ -393,12 +479,12 @@ pub fn reencode(options: &Reencode, progress: &(dyn Fn(&str) + Sync)) -> Result<
                         return;
                     }
                     let dir = layer_dir(&options.work, layer);
-                    let changed = layers.contains(&layer);
+                    let changed = layers.contains(&layer).then_some(options.scales);
                     if done_as_asked(&dir, changed, options.oracle).is_some() {
                         continue;
                     }
                     match write_layer(&reader, &mut handle, geometry, layer, changed, options.oracle, &dir) {
-                        Ok(counted) => progress(&said(layer, changed, counted.as_ref())),
+                        Ok((ways, counted)) => progress(&said(layer, changed, ways, counted.as_ref())),
                         Err(e) => {
                             failed.lock().expect("lock").get_or_insert(e);
                         }
@@ -410,11 +496,13 @@ pub fn reencode(options: &Reencode, progress: &(dyn Fn(&str) + Sync)) -> Result<
     if let Some(e) = failed.into_inner().expect("lock") {
         return Err(e);
     }
-    let mut total = options.oracle.then(Oracle::default);
+    let (mut total, mut ways) = (options.oracle.then(Oracle::default), Ways::default());
     for layer in 0..geometry.layers {
         let dir = layer_dir(&options.work, layer);
-        let counted = done_as_asked(&dir, layers.contains(&layer), options.oracle)
+        let (made, counted) = done_as_asked(&dir, layers.contains(&layer).then_some(options.scales), options.oracle)
             .ok_or_else(|| fail(format!("{} is not the layer as asked", dir.display())))?;
+        ways.on_published_scales += made.on_published_scales;
+        ways.on_maxima += made.on_maxima;
         if let (Some(total), Some(counted)) = (total.as_mut(), counted) {
             total.add(&counted);
         }
@@ -436,29 +524,57 @@ pub fn reencode(options: &Reencode, progress: &(dyn Fn(&str) + Sync)) -> Result<
             "converter": converter,
         },
         "source": source,
-        "reencoded": {"layers": layers, "projection": Projection::Down.suffix(), "records": encoded, "rule": RULE},
+        "reencoded": {
+            "layers": layers, "projection": Projection::Down.suffix(), "records": encoded,
+            "scales": options.scales.name(), "ways": ways.value(),
+            "criterion": (options.scales == Scales::Published).then_some(CRITERION), "rule": options.scales.rule(),
+        },
         "kept": {"records": kept, "activation_scales": "every layer's, as the records_from file holds them"},
         "geometry": {"layers": geometry.layers, "experts": geometry.experts, "hidden": geometry.hidden, "expert_intermediate": geometry.expert_intermediate},
         "oracle": total.as_ref().map(Oracle::value),
     });
     write_file(&options.work.join("converter.json"), record.to_string().as_bytes())?;
-    Ok(Reencoded { encoded, kept, oracle: total })
+    Ok(Reencoded { encoded, kept, ways, oracle: total })
 }
 
 /// What is said of layer `layer` once it is written.
-fn said(layer: usize, changed: bool, counted: Option<&Oracle>) -> String {
-    let what = if changed { "down re-encoded" } else { "as the NVFP4 file" };
+fn said(layer: usize, changed: Option<Scales>, ways: Ways, counted: Option<&Oracle>) -> String {
+    let what = match changed {
+        Some(scales) => format!(
+            "down re-encoded ({}): {} on the published scales, {} by the maxima",
+            scales.name(),
+            ways.on_published_scales,
+            ways.on_maxima
+        ),
+        None => "as the NVFP4 file".to_owned(),
+    };
     match counted {
         Some(o) => format!(
-            "layer {layer}, {what}: oracle {} records, weight scales {}, codes {} ({} of {} elements differ), block scales of the maxima {} of {}, identical {}, not on disk {}",
-            o.records, o.weight_scales, o.codes, o.code_elements_differing, o.code_elements, o.blocks_max_rule, o.blocks, o.identical, o.not_on_disk
+            "layer {layer}, {what}: oracle {} records, weight scales {}, codes {} ({} of {} elements differ), block scales of the maxima {} of {}, identical {}, identical on their own scales {}, not on disk {}",
+            o.records, o.weight_scales, o.codes, o.code_elements_differing, o.code_elements, o.blocks_max_rule, o.blocks, o.identical, o.identical_on_published_scales, o.not_on_disk
         ),
         None => format!("layer {layer}, {what}"),
     }
 }
 
-/// Write layer `layer` into `dir`; the oracle's counts when it ran.
-fn write_layer(reader: &Reader, weights: &mut Weights, geometry: &FlashNextGeometry, layer: usize, changed: bool, oracle: bool, dir: &Path) -> Result<Option<Oracle>> {
+/// The record of the changed BF16 matrix `weights` whose published record is
+/// `published`, made as `scales` says, and the way it took.
+fn changed_record(weights: &[u16], published: &[u8], shape: [u64; 2], scales: Scales) -> Result<(Vec<u8>, bool)> {
+    let maxima = quantize(weights, shape[0], shape[1])?;
+    if scales == Scales::Maxima {
+        return Ok((encode(&maxima)?, false));
+    }
+    let kept = quantize_on(weights, &decode(published, shape)?)?;
+    match squared_error(weights, &kept) <= squared_error(weights, &maxima) {
+        true => Ok((encode(&kept)?, true)),
+        false => Ok((encode(&maxima)?, false)),
+    }
+}
+
+/// Write layer `layer` into `dir`, its down records re-encoded as `changed`
+/// says when it says any; how they were made, and the oracle's counts when it
+/// ran.
+fn write_layer(reader: &Reader, weights: &mut Weights, geometry: &FlashNextGeometry, layer: usize, changed: Option<Scales>, oracle: bool, dir: &Path) -> Result<(Ways, Option<Oracle>)> {
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|e| fail(format!("remove {}: {e}", dir.display())))?;
     }
@@ -467,16 +583,21 @@ fn write_layer(reader: &Reader, weights: &mut Weights, geometry: &FlashNextGeome
     let io = |e: std::io::Error| fail(format!("write {}: {e}", bin.display()));
     let mut out = BufWriter::with_capacity(8 << 20, File::create(&bin).map_err(io)?);
     let (mut hash, mut index, mut offset) = (Sha256::new(), Vec::new(), 0u64);
-    let mut counted = Oracle::default();
+    let (mut counted, mut ways) = (Oracle::default(), Ways::default());
     for expert in 0..geometry.experts {
         for projection in Projection::ALL {
             let name = expert_name(layer, expert, projection);
             let theirs = reader.payload(&name)?.data;
             let [rows, columns] = geometry.projection_shape(projection);
             let encoded;
-            let record = if changed && projection == Projection::Down {
+            let record = if let Some(scales) = changed.filter(|_| projection == Projection::Down) {
                 let words = weights.expert(layer, projection, expert)?.ok_or_else(|| fail(format!("{} is not on disk", fused_name(layer, projection))))?;
-                encoded = encode(&quantize(&words, rows, columns).map_err(|e| fail(format!("layer {layer} expert {expert} down_proj: {e}")))?)?;
+                let (made, on_published) = changed_record(&words, theirs, [rows, columns], scales).map_err(|e| fail(format!("{name}: {e}")))?;
+                match on_published {
+                    true => ways.on_published_scales += 1,
+                    false => ways.on_maxima += 1,
+                }
+                encoded = made;
                 &encoded[..]
             } else {
                 if oracle {
@@ -512,7 +633,7 @@ fn write_layer(reader: &Reader, weights: &mut Weights, geometry: &FlashNextGeome
     }
     write_file(&dir.join("input_scales.bin"), &scales)?;
     let counted = oracle.then_some(counted);
-    let layer_json = layer_record(changed, counted.as_ref()).to_string();
+    let layer_json = layer_record(changed, ways, counted.as_ref()).to_string();
     write_file(&dir.join("reencode.json"), layer_json.as_bytes())?;
     write_file(&dir.join("experts.idx"), &index)?;
     let digest = |bytes: &[u8]| hex(&Sha256::digest(bytes));
@@ -523,7 +644,7 @@ fn write_layer(reader: &Reader, weights: &mut Weights, geometry: &FlashNextGeome
         "reencode.json": {"bytes": layer_json.len(), "sha256": digest(layer_json.as_bytes())},
     }});
     write_file(&dir.join("DONE"), done.to_string().as_bytes())?;
-    Ok(counted)
+    Ok((ways, counted))
 }
 
 /// The layers `text` names: numbers and ranges, `3-31` or `0,3-5`.

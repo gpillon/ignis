@@ -986,27 +986,59 @@ under their own block scales the rule's codes, bit for bit: none of their 24,427
 reciprocals decide the elements whose quotient sits on a bound; an exact division would round some of them the other
 way. Their block scales are not the maxima's: 439,188,814 of 1,526,726,656 (28.8%) are, and no record is the rule's
 byte for byte. The checkpoint's model card says it was calibrated with `local_hessian`, which picks each block scale
-against the calibration's activations; those are not published. ignis's encoding of a changed projection uses the
-maxima, as Model Optimizer does without that calibration, so its block scales are the only part of the rule the
-published records do not hold: their arithmetic follows the weight scale's, and no published record can check it.
+against the calibration's activations; those are not published, so no rule derives those block scales from the
+weights. The maxima's block scales, which Model Optimizer makes without that calibration, are the only part of the rule
+the published records do not hold: their arithmetic follows the weight scale's, and no published record can check it.
 
 **The work tree** is §15.1's, written by `ignis-artifact-experts reencode`. Each layer's records are the standard
-NVFP4 file's, byte for byte, but the down records of the layers `--layers` names, which are the rule's encoding of the
-abliterated checkpoint's `down_proj`. Each layer's `input_scales.bin` holds the standard file's four scalars, so the
-activation scales are RadixArk's, not measured again. A layer's `reencode.json` says whether its down records are
-re-encoded, with the oracle's counts; `DONE` lists it. `converter.json` names the file the records come from (its
-name, `model_id`, `weights_id`, hash and its own `record/experts.json`), the BF16 checkpoint's source record, the
-layers, the rule, the geometry `pack` reads, and the oracle's totals. With `--layers 3-31` it holds 7,424 re-encoded
-records and 13,056 of the standard file's, the same 18,124,636,160 bytes of records as §15.1's.
+NVFP4 file's, byte for byte, but the down records of the layers `--layers` names, which ignis encodes from the
+abliterated checkpoint's `down_proj` on the scales `--scales` names. Each layer's `input_scales.bin` holds the standard
+file's four scalars, so the activation scales are RadixArk's, not measured again. A layer's `reencode.json` says
+whether its down records are re-encoded, on which scales (`scales`) and how many took each way (`ways`), with the
+oracle's counts; `DONE` lists it. `converter.json` names the file the records come from (its name, `model_id`,
+`weights_id`, hash and its own `record/experts.json`), the BF16 checkpoint's source record, the layers, the scales,
+the ways, the criterion and the rule, the geometry `pack` reads, and the oracle's totals. With `--layers 3-31` it
+holds 7,424 re-encoded records and 13,056 of the standard file's, the same 18,124,636,160 bytes of records as §15.1's.
+
+**The scales of a re-encoded record** (`--scales`, in `converter.json` as `reencoded.scales`):
+
+| `--scales` | A changed record |
+|---|---|
+| `maxima`, the default | the rule's encoding of the abliterated weights: weight scale, divisor and block scales from their maxima, the codes on those |
+| `published` | per record, the published record's weight scale, divisor and block scales, kept, with the rule's codes of the abliterated weights on them, when its squared weight error is at most that of the maxima's record; the maxima's record otherwise |
+
+The squared weight error is the sum over the record's elements of `(w - v)²` in f64, `w` the BF16 weight and `v` its
+value `e2m1 · fp32(e4m3(block) · scale)`; a tie keeps the published scales. The published block scales come from the
+calibration, so no rule makes them from the abliterated weights; `published` keeps them where they fit those weights
+no worse than the maxima. On weights the abliteration did not change, the kept scales give the published record back
+byte for byte: it is the oracle's result on the weight scale and the codes, restated, and the oracle counts it as
+`records_identical_on_published_scales`. `converter.json`'s `reencoded.ways` counts the records each way took
+(`on_published_scales`, `on_maxima`); `reencoded.criterion` states the criterion under `published` and is null under
+`maxima`; `reencoded.rule` is the rule of each way. A layer done on other scales than those asked is written again.
+
+**Measured** on the published NVFP4 checkpoint's down records, the relative weight error `‖W − deq‖ / ‖W‖` of each
+record, mean (largest):
+
+| Down records | Held to | Published record | Maxima's record | Published scales, codes again | `--scales published` |
+|---|---|---|---|---|---|
+| layers 3-31, changed (7,424) | the abliterated weights | 0.0925 (0.284) | 0.0948 (0.0953) | 0.0869 (0.282) | 0.0869 (0.0952) |
+| layers 0-2 and 32-39 (2,816) | their own weights | 0.0865 (0.131) | 0.0947 (0.0953) | 0.0865 (0.131) | |
+
+Under `published`, 7,363 changed records keep the published scales and 61 take the maxima. The 61 are the records the
+abliteration moved most: 51 of them are among the 75 (1%) whose published record is farthest from the abliterated
+weights, and none is among the half nearest. A weight grown past the record's range (`6 · 448 · scale`) does not
+explain them: 2 of the 61 have one. On their own weights, 110 of the 2,816 unchanged published records have a larger
+weight error than the maxima's. The table is weight error, not the error of the layer's output that the calibration
+minimised on its activations: it does not rank the two ways on the model's output.
 
 **The oracle** (`--oracle`) holds every record the abliteration did not change, whose BF16 weights are on disk, to
 them: the weight scale is the rule's, and so are the codes encoded under the record's own block scales. It counts the
-block scales that are the maxima's, the records the rule gives back byte for byte, and the records whose shard is not
-on disk, and names the first code that is not the rule's.
+block scales that are the maxima's, the records the rule gives back byte for byte, those it gives back on their own
+scales, and the records whose shard is not on disk, and names the first code that is not the rule's.
 
 **The commands.** `ignis-artifact-experts reencode --nvfp4 qwen4_35b_a3b_nvfp4.ignis --checkpoint <dir> --source
-<record> --layers 3-31 --work <work> --oracle` (at most 4 threads); the source record lists each shard's bytes and
-SHA-256, as `ignis-source.json` does, and the shards read must be its size. Then §15.1's `pack` with the abliteration's
-trellis file as `--base`. `ignis-artifact-file compare <a.ignis> <b.ignis>` reads both models whole and says, object
+<record> --layers 3-31 [--scales published] --work <work> --oracle` (at most 4 threads); the source record lists each
+shard's bytes and SHA-256, as `ignis-source.json` does, and the shards read must be its size. Then §15.1's `pack` with
+the abliteration's trellis file as `--base`. `ignis-artifact-file compare <a.ignis> <b.ignis>` reads both models whole and says, object
 by object, which are the same bytes under the same description in the same part, which differ and how, and which one
 side alone holds, grouped by name with its numbers as `N`, with each group's count and first numbers (the layers).
