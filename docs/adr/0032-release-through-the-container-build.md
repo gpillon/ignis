@@ -12,7 +12,8 @@ out of the same `build` stage, so two jobs, let alone two workflows, bought noth
 keep the kernel from being compiled twice.
 
 - **The builds run beside the tests, and nothing is published before the tests pass.** The CPU-only suite runs on
-  both hosts, `cargo test --workspace` plus the Playground's typecheck and vitest run: `cargo test` never touches
+  both hosts and on arm64 Linux, the DGX Spark's CPU, whose NEON code no x86-64 runner executes:
+  `cargo test --workspace`, plus, once, the Playground's typecheck and vitest run: `cargo test` never touches
   the GPU on its own, and the default build is pure Rust and needs no CUDA toolkit, which is what makes it runnable
   on a runner with no card. The suite may run as shards, which together run every target `cargo test --workspace`
   runs, exactly once. The builds wait for no test; whatever publishes waits for the tests: the release, which also

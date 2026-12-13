@@ -8,7 +8,7 @@ sidebar:
 Every change ships with a test, and a task is not complete until the test
 suite is green. While a change is worked on only its own tests run; the whole
 suite runs once, at the end, on CI, with the branch pushed as `ci/<n>`, and
-the task is done when that run is green on Linux and on Windows. A change that
+the task is done when that run is green on Linux, x86-64 and arm64, and on Windows. A change that
 touches the GPU, by the rule in "Done means" of
 [`docs/agents/testing.md`](../../agents/testing.md), also needs
 [the GPU profile](#the-gpu-profile) green on the commit `main` moves to. The full
@@ -23,8 +23,8 @@ cargo test          # workspace-wide; make test is the same
 ```
 
 It is CPU-only and never touches the GPU, which is what lets CI run it on
-Linux and on Windows runners with no card; the release builds run beside it,
-and nothing is published until both legs are green
+Linux, arm64 Linux and Windows runners with no card; the release builds run beside it,
+and nothing is published until every leg is green
 ([ADR 0032](../../adr/0032-release-through-the-container-build.md)).
 A machine-local smoke test whose fixture is absent skips, and a skip counts as
 green — except for compute work: a test on the forward pass that skips on a

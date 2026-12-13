@@ -29,7 +29,7 @@
 # run at all (ADR 0032). Tags are never path-filtered.
 #
 # Nothing is published before the tests pass (ADR 0032; GitHub #552). The
-# `test` job runs the CPU-only suite on both hosts --
+# `test` job runs the CPU-only suite on both hosts and on arm64 Linux --
 # `cargo test` never touches the GPU on its own (docs/agents/testing.md),
 # which is exactly what makes it runnable on a runner with no card in it --
 # and the `network` job runs the one `#[ignore]`d test that needs only the
@@ -161,6 +161,14 @@ jobs:
   # `make test-all` without the Makefile: the workspace suite, plus the
   # Playground's typecheck and vitest run.
   #
+  # And on arm64 Linux (`linux-arm64`, GitHub #965), which no release is built
+  # for yet: it is the DGX Spark's CPU, and the speech model's NEON kernels
+  # (GitHub #358) compile and run on no x86-64 runner. A host like the others:
+  # the whole suite, and what publishes waits for it. The steps that ask for
+  # `matrix.host == 'linux'` run on x86-64 alone: the Playground's checks have
+  # no host in them, and the scripts tested there are `make`'s, whose Linux
+  # target is x86-64 (mk/os/linux.mk).
+  #
   # The suite runs as four shards per host (GitHub #552): almost all of a
   # leg's time was compiling, not running (on the Linux runner ~10 of ~12.5
   # minutes, on Windows ~21 of ~25), because every workspace crate and every
@@ -196,12 +204,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [linux, windows]
+        host: [linux, linux-arm64, windows]
         shard: [1, 2, 3, 4]
         include:
           - host: linux
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - host: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - host: windows
             os: windows-2022
             target: x86_64-pc-windows-msvc
@@ -263,7 +274,7 @@ jobs:
         run: bash mk/test-shard.sh ${{ matrix.shard }} 4 ${{ matrix.target }}
 
       # The check that decides whether a build below is packaged (GitHub
-      # #408), tested on both hosts because both run it.
+      # #408), tested on every host: both builds run it.
       - name: CUDA build check selftest
         if: matrix.shard == 1
         shell: bash
