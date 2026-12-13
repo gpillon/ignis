@@ -28,7 +28,8 @@ n-gram cache and the coverage sample's parquet files are passed by command-line 
 | `fetch.py` | HTTP range fetcher at the pinned revision (the study's, ported). |
 | `trellis.py` | The only exllamav3 user: batch quantizer, the decode oracle, the reconstruct checksum. |
 | `preflight.py` | GPU lock owner, GPU workloads by name, VRAM in use (the Makefile's gpu-guard rules), VRAM cap, disk. |
-| `checkpoint.py` | The checkpoints it takes (Flash-Next, Qwen4-35B-A3B): where each is published, its dimensions, its frontend files. Every dimension the pass reads comes from here, and a config that states another is refused. |
+| `checkpoint.py` | The checkpoints it takes (Flash-Next, Qwen4-35B-A3B and its abliteration): where each is published, its dimensions, its frontend files. Every dimension the pass reads comes from here, and a config that states another is refused. |
+| `source_diff.py` | The CPU check of a derived checkpoint against the one it was derived from: every tensor's bytes compared, the changed ones counted by kind and layer, and a change outside the stated ones refused (GitHub #962). |
 | `fixture.py` | The reduced work trees (Flash-Next's 2 layers and 8 experts, Qwen4-35B-A3B's one block; the tests' `crates/artifact/tests/fixtures/`). |
 | `launch.ps1` | Detached launch: hidden process, streams to files, exit-code sentinels, GPU lock held for the whole chain (pass, packer, verify) and released at its end, then the expert hash on the CPU. |
 | `test_*.py` | Unit tests (CPU only). |
@@ -107,6 +108,40 @@ make gpu-run GPU_LOCK_WAIT=86400 CMD='F:/ai/ngram-venv/Scripts/python.exe tools/
 - It is judged on its rates and the re-decode alone: the MoE error, the KLD and the MMLU-Pro proxy are in the report, with no
   baseline, and the owner decides on them. A `FAIL` (exit 3) is a verdict on the numbers: the work files are complete.
 - The container is packed by `ignis-artifact-pack --family qwen4-35b-a3b --work <out>/work`.
+
+### Its abliteration
+
+`--model qwen4-35b-a3b-abliterated` converts `huihui-ai/Huihui-Qwen4-35B-A3B-abliterated` at its pinned revision
+(GitHub #962) by the same pass: the family's dimensions, rate and file names, read from the repository's full shards
+(`model-000NN-of-00033.safetensors`), its tokenizer and chat template at the repository's root. Its
+`abliterated-patch-all/` directory, XOR-obfuscated patches and the script that decodes them, is never read and the
+script is never run. The run names its own `--out`: this checkpoint has no directory of its own, so it never writes
+into the published model's.
+
+Before the GPU pass, the check on the CPU that the abliteration changed what it states and nothing else:
+
+```
+F:/ai/ngram-venv/Scripts/python.exe tools/flash-next-converter/source_diff.py --derived qwen4-35b-a3b-abliterated --base qwen4-35b-a3b --layers 3-31 --state <dir>
+```
+
+- It compares every tensor of the two checkpoints byte for byte and counts the changed ones by kind and layer. The
+  kinds an abliteration may change are the four projections that write to the residual stream: the attention output,
+  the GDN output, the shared expert's down projection and the routed experts' down projection.
+- It exits 3, naming them, when a tensor outside those kinds and `--layers` changed, or a frontend file differs:
+  the work stops there.
+- Each checkpoint is 114 GB. A file of either that somebody downloaded (`--derived-dir`, `--base-dir`) is read in
+  place of the download once it is whole; `--only <file>` compares one file's tensors, so that its two copies can be
+  deleted before the next pair is downloaded.
+
+The container is packed under a weights id of its own, which is what tells its weights from the published model's:
+
+```
+ignis-artifact-pack --family qwen4-35b-a3b --work <out>/work --weights-id trellis-3p0-fp8rows-q4g32-abliterated-ab982bc
+```
+
+The MTP head, the vision tower and the DFlash2 drafter are not converted again: their source tensors are the
+published model's, and `ignis-artifact-file repack --main <container> --parts-of <the published model's .ignis>`
+carries them into the new file as they are.
 
 ## Departures from the study
 
