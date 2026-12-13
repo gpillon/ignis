@@ -25,6 +25,7 @@ pub mod checkpoint;
 pub mod convert;
 pub mod fixture;
 pub mod pack;
+pub mod quantize;
 
 /// An NVFP4 record's format code.
 pub const FORMAT: NumericFormat = NumericFormat::Nvfp4;
