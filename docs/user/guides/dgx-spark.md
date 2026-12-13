@@ -6,10 +6,10 @@ sidebar:
 ---
 
 The DGX Spark is becoming a card ignis supports
-([#965](https://github.com/gpillon/ignis/issues/965)). **No release runs on it
-yet**: a release is built for x86-64 and compute capabilities 8.6 and 12.0, and
-the Spark is `aarch64` and 12.1. What exists is an experimental build, and one
-model measured on one Spark.
+([#965](https://github.com/gpillon/ignis/issues/965)). From 0.12.0 a release
+carries a build for it, **experimental**: one model has been measured on one
+Spark. The 0.11 releases do not run there: they are built for x86-64 and compute
+capabilities 8.6 and 12.0, and the Spark is `aarch64` and 12.1.
 
 |                    | RTX 5090      | DGX Spark (GB10)          |
 |--------------------|---------------|---------------------------|
@@ -22,6 +22,23 @@ mostly by compute, so a Spark is slower than an RTX 5090 at both. What it has
 is room: models and conversations that a 32 GB card cannot hold.
 
 ## Start it
+
+From 0.12.0 each release, and the `develop` build of every push to `main`, has
+two builds for the Spark, from one compile. Neither runs on another arm64
+machine.
+
+**The container image** is the same `ghcr.io/gpillon/ignis` as everywhere: a
+pull on a Spark takes its `linux/arm64` side, which carries the CUDA runtime.
+
+```sh
+mkdir -p models && sudo chown 10001 models
+docker run --rm --gpus all -p 8000:8000 -v "$PWD/models:/models" \
+  ghcr.io/gpillon/ignis:latest --model-id qwen4-35b-a3b --download-path /models
+```
+
+**The archive**, `ignis-v<version>-aarch64-unknown-linux-gnu.tar.gz`, takes the
+CUDA 13 runtime (`libcudart.so.13`) from the system
+([Install](../start/install.md#on-linux) says how to check it):
 
 ```sh
 ./ignis-server --model-id qwen4-35b-a3b
@@ -79,17 +96,18 @@ model, nor several requests at once.
 
 ## What is missing
 
-- An arm64 release archive and container image.
+- A start of the container image on a Spark: only the archive's binaries have
+  run there.
 - The drafters, the lanes and the prefill chunks measured on a Spark: the
   profile's are starting points.
 - One plan for the one memory: today experts and KV pages that do not fit are
   still moved "to RAM", which frees nothing here.
 
 [#965](https://github.com/gpillon/ignis/issues/965) tracks each. To build it
-yourself, compile the kernels for the Spark's architecture, on the machine or
-on any arm64 Linux with CUDA 13.1
+yourself, on the Spark or any arm64 Linux, the `Containerfile` needs no CUDA
+toolkit on the machine, only the Spark's architecture named
 ([building](../contributing/building.md#other-card-architectures)):
 
 ```bash
-IGNIS_CUDA_ARCHITECTURES='121a' bash kernel/build.sh
+docker build -t ignis:dev -f Containerfile --build-arg CUDA_ARCHITECTURES=121a .
 ```

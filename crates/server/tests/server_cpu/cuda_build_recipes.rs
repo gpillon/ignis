@@ -283,32 +283,51 @@ fn workflow_env(workflow: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Every release artifact carries machine code for RTX 30 and RTX 40 cards
-/// (8.6) as well as for Blackwell (12.0) (#482). The list is set once, in the
+/// What the `linux` job's leg for `arch` gives each docker build as `key`: the
+/// workflow environment's entry that the leg names.
+fn linux_leg_list<'a>(workflow: &'a str, arch: &str, key: &str) -> &'a str {
+    let leg = workflow.split_once(&format!("          - arch: {arch}\n")).unwrap_or_else(|| panic!("the linux job has a leg for {arch}")).1;
+    let leg = leg.split("\n          - ").next().unwrap();
+    let name = leg
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("            {key}: ")))
+        .unwrap_or_else(|| panic!("the {arch} leg names its `{key}`"));
+    workflow_env(workflow)
+        .into_iter()
+        .find_map(|line| line.strip_prefix(&format!("  {name}: ")))
+        .unwrap_or_else(|| panic!("release.yml's top-level env sets {name}"))
+}
+
+/// Every x86-64 release artifact carries machine code for RTX 30 and RTX 40
+/// cards (8.6) as well as for Blackwell (12.0) (#482), and the arm64 ones for
+/// the DGX Spark (12.1) alone (#965). Each list is set once, in the
 /// release workflow's own environment, where the Windows build and the check
-/// after it read it; the Linux build and its check read it inside the
+/// after it read it; the Linux builds and their checks read it inside the
 /// Containerfile, from the build argument. Both docker builds pass it: they
 /// are one compile only while their build arguments are the same (ADR 0032),
 /// and the runtime image would otherwise be a second, `120a`-only, build.
 #[test]
-fn the_release_builds_every_artifact_for_86_and_120a() {
+fn the_release_builds_every_artifact_for_86_and_120a_and_the_arm64_ones_for_121a() {
     let workflow = read(&repo().join(".github/workflows/release.yml"));
     assert!(
         workflow_env(&workflow).contains(&"  IGNIS_CUDA_ARCHITECTURES: \"86;120a\""),
         "release.yml's top-level env no longer sets IGNIS_CUDA_ARCHITECTURES: \"86;120a\""
     );
     let docker_builds = workflow.matches("uses: docker/build-push-action@").count();
-    let passing = workflow.matches("CUDA_ARCHITECTURES=${{ env.IGNIS_CUDA_ARCHITECTURES }}").count();
+    let passing = workflow.matches(" CUDA_ARCHITECTURES=${{ env[matrix.architectures] }}\n").count();
     assert!(docker_builds >= 2, "release.yml builds the Linux binaries and the image with docker/build-push-action");
     assert_eq!(passing, docker_builds, "every docker build in release.yml passes CUDA_ARCHITECTURES from the workflow's list");
+    assert_eq!(linux_leg_list(&workflow, "amd64", "architectures"), "\"86;120a\"");
+    assert_eq!(linux_leg_list(&workflow, "arm64", "architectures"), "\"121a\"");
     // The Windows leaf cache: a build directory for another list restored
     // under an exact key would be compiled again on every run, and never saved.
     let key = workflow.lines().find(|line| line.trim_start().starts_with("key: kernel-")).expect("release.yml caches kernel/build");
     assert!(key.contains("${{ env.IGNIS_CUDA_ARCHITECTURES }}"), "the kernel cache key does not name the list: {key}");
 }
 
-/// The release requires machine code for 8.6 and for 12.0 of every binary it
-/// packages, whatever list its builds were given (spec #474, #482). The
+/// The release requires machine code for 8.6 and for 12.0 of every x86-64
+/// binary it packages, and for 12.1 of every arm64 one (#965), whatever list
+/// its builds were given (spec #474, #482). The
 /// requirement is its own entry of the workflow's environment, never read
 /// from IGNIS_CUDA_ARCHITECTURES: a change to the build's list that drops an
 /// architecture is refused by the check, not checked against itself. Each
@@ -317,7 +336,7 @@ fn the_release_builds_every_artifact_for_86_and_120a() {
 /// build argument both docker builds pass, whose empty default leaves a
 /// container build from a checkout checking its own list.
 #[test]
-fn the_release_check_requires_86_and_120a_whatever_the_build_list() {
+fn the_release_check_requires_its_architectures_whatever_the_build_list() {
     let repo = repo();
     let workflow = read(&repo.join(".github/workflows/release.yml"));
     assert!(
@@ -325,8 +344,15 @@ fn the_release_check_requires_86_and_120a_whatever_the_build_list() {
         "release.yml's top-level env no longer sets IGNIS_CUDA_REQUIRED_ARCHITECTURES: \"86;120a\""
     );
     let docker_builds = workflow.matches("uses: docker/build-push-action@").count();
-    let passing = workflow.matches("CUDA_REQUIRED_ARCHITECTURES=${{ env.IGNIS_CUDA_REQUIRED_ARCHITECTURES }}").count();
+    let passing = workflow.matches(" CUDA_REQUIRED_ARCHITECTURES=${{ env[matrix.required] }}\n").count();
     assert_eq!(passing, docker_builds, "every docker build in release.yml passes the release's requirement to the Containerfile");
+    for (arch, entry, list) in [
+        ("amd64", "IGNIS_CUDA_REQUIRED_ARCHITECTURES", "\"86;120a\""),
+        ("arm64", "IGNIS_CUDA_REQUIRED_ARCHITECTURES_ARM64", "\"121a\""),
+    ] {
+        assert!(workflow.contains(&format!("            required: {entry}\n")), "the {arch} leg is held to {entry}, not to its build's list");
+        assert_eq!(linux_leg_list(&workflow, arch, "required"), list);
+    }
     let containerfile = read(&repo.join("Containerfile"));
     assert!(containerfile.lines().any(|line| line == "ARG CUDA_REQUIRED_ARCHITECTURES="), "the Containerfile's requirement has an empty default");
     for (recipe, text, required) in [

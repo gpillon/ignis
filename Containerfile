@@ -1,5 +1,6 @@
-# ignis as a linux/amd64 container image: the GPU server (`--features cuda`,
-# the real kernel leaf) with the Playground embedded.
+# ignis as a container image, linux/amd64 or linux/arm64, whichever the machine
+# that builds it is: the GPU server (`--features cuda`, the real kernel leaf)
+# with the Playground embedded.
 #
 #   podman build -t ignis:dev -f Containerfile .
 #   podman run --rm --device nvidia.com/gpu=all -p 8000:8000 \
@@ -17,10 +18,13 @@
 # first). A GPU load there is refused naming the missing driver.
 #
 # The kernel leaf is compiled for 120a (RTX 50 and RTX PRO, Blackwell),
-# kernel/CMakeLists.txt's default; CUDA_ARCHITECTURES below adds others, and
-# the release image is built with `86;120a`, which adds RTX 30 and RTX 40
-# (Ampere, Ada). On a card the build does not cover the server refuses to
-# start, naming the card.
+# kernel/CMakeLists.txt's default; CUDA_ARCHITECTURES below names others: the
+# release's amd64 image is built with `86;120a`, which adds RTX 30 and RTX 40
+# (Ampere, Ada), and its arm64 one with `121a`, the DGX Spark's. On a card the
+# build does not cover the server refuses to start, naming the card.
+#
+# The Rust target is the machine's own, `$(uname -m)-unknown-linux-gnu`: every
+# base image here exists for both architectures and nothing is cross-compiled.
 
 # --- the Playground frontend (ADR 0026) ------------------------------------
 #
@@ -45,8 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ARG RUST_VERSION=1.98.0
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal \
-        --target x86_64-unknown-linux-gnu
+    | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal
 ENV PATH=/root/.cargo/bin:$PATH
 ENV CUDA_HOME=/usr/local/cuda
 
@@ -122,7 +125,7 @@ RUN bash kernel/build.sh --archives-only
 # come in with the recipe, so the cook compiles it too.
 COPY vendor/ vendor/
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --target x86_64-unknown-linux-gnu --recipe-path recipe.json
+RUN cargo chef cook --release --locked --target "$(uname -m)-unknown-linux-gnu" --recipe-path recipe.json
 
 COPY . .
 COPY --from=web /src/web/dist ./web/dist
@@ -160,19 +163,14 @@ ARG CUDA_REQUIRED_ARCHITECTURES=
 # every commit), and kept in the layer it was written to the repository's
 # 10 GB Actions cache on every push, crowding out the layers that are reused,
 # the leaf's among them (#552).
-RUN find kernel -path kernel/build -prune -o -type f -exec touch -d @1 {} + \
-    && cargo build --release --locked --target x86_64-unknown-linux-gnu \
+RUN target="$(uname -m)-unknown-linux-gnu" && out="target/$target/release" \
+    && find kernel -path kernel/build -prune -o -type f -exec touch -d @1 {} + \
+    && cargo build --release --locked --target "$target" \
         --workspace --features cuda \
-    && bash mk/cuda-build-check.sh --require "$CUDA_REQUIRED_ARCHITECTURES" target/x86_64-unknown-linux-gnu/release/ignis-server \
-             target/x86_64-unknown-linux-gnu/release/ignis-bench \
-             target/x86_64-unknown-linux-gnu/release/ignis-artifact-inspect \
-    && strip target/x86_64-unknown-linux-gnu/release/ignis-server \
-             target/x86_64-unknown-linux-gnu/release/ignis-bench \
-             target/x86_64-unknown-linux-gnu/release/ignis-artifact-inspect \
+    && bash mk/cuda-build-check.sh --require "$CUDA_REQUIRED_ARCHITECTURES" "$out/ignis-server" "$out/ignis-bench" "$out/ignis-artifact-inspect" \
+    && strip "$out/ignis-server" "$out/ignis-bench" "$out/ignis-artifact-inspect" \
     && mkdir /out \
-    && mv target/x86_64-unknown-linux-gnu/release/ignis-server \
-          target/x86_64-unknown-linux-gnu/release/ignis-bench \
-          target/x86_64-unknown-linux-gnu/release/ignis-artifact-inspect /out/ \
+    && mv "$out/ignis-server" "$out/ignis-bench" "$out/ignis-artifact-inspect" /out/ \
     && rm -rf target
 
 # --- the release payload ----------------------------------------------------
@@ -242,8 +240,8 @@ ENTRYPOINT ["/usr/local/bin/ignis-server"]
 # anyone passes after the image name, which is how `--server-ui` used to disappear
 # the moment someone added a flag.
 
-# The release workflow's metadata step replaces the description on the image
-# it publishes, built for `86;120a`; this one is a local build's.
+# The release workflow's metadata step replaces the description on the images
+# it publishes with one naming each one's cards; this one is a local build's.
 LABEL org.opencontainers.image.title="ignis" \
       org.opencontainers.image.description="ignis: OpenAI-compatible inference server for Qwen3.8 with the Playground UI, on NVIDIA RTX 50 and RTX PRO (Blackwell) cards, and on RTX 30 and RTX 40 (Ampere, Ada) built for 86;120a as the release image is" \
       org.opencontainers.image.source="https://github.com/gpillon/ignis" \

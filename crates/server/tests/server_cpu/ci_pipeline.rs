@@ -2,7 +2,8 @@
 //! run beside the tests, and nothing is published
 //! before the tests pass; the CPU-only suite runs as shards whose count the
 //! matrix and the shard script agree on; the Linux build compiles the kernel
-//! leaf in a layer of its own; a tag with a prerelease part is published as a
+//! leaf in a layer of its own, once per architecture on that architecture's
+//! own runner (GitHub #965); a tag with a prerelease part is published as a
 //! GitHub prerelease, never `latest` (GitHub #808); a tag's release notes name
 //! every format the catalog's models ship in (GitHub #841).
 //!
@@ -118,7 +119,7 @@ fn the_builds_run_beside_the_tests_and_whatever_publishes_waits_for_them() {
             assert!(needs(job(jobs, name)).iter().any(|need| need == tests_job), "job `{name}` publishes without waiting for the `{tests_job}` job");
         }
     }
-    // The image pushed is the one the `linux` job built, from its archive.
+    // The image pushed is the one the `linux` job built, from its archives.
     let image = job(jobs, "image");
     assert!(needs(image).iter().any(|need| need == "linux"), "the image job needs the linux build it pushes");
     assert!(
@@ -136,6 +137,121 @@ fn the_builds_run_beside_the_tests_and_whatever_publishes_waits_for_them() {
         })
         .expect("the linux job writes the image to an OCI archive");
     assert!(get(archive, "tags").is_none(), "the OCI archive is given tags, and would hold one image per tag");
+}
+
+/// GitHub #965: the Linux binaries and image are built once per architecture,
+/// each leg on a runner of its own architecture, so that the two compile at
+/// the same time: never one build step asked for both platforms, which builds
+/// one after the other, the foreign one emulated. Neither leg waits for the
+/// other or lets its failure through, and only one keeps its layers in the
+/// Actions cache, which has no room for two (the workflow's comment).
+#[test]
+fn each_architecture_of_the_linux_build_compiles_beside_the_other_on_its_own_runner() {
+    let workflow = workflow();
+    let linux = job(jobs(&workflow), "linux");
+    let legs: Vec<&Mapping> = matrix_list(linux, "include").into_iter().map(|leg| leg.as_mapping().expect("a leg is a mapping")).collect();
+    let value = |leg: &Mapping, key: &str| text(leg, key).unwrap_or_else(|| panic!("a leg names its `{key}`: {leg:?}")).to_owned();
+    let built: Vec<[String; 4]> = legs.iter().map(|leg| ["arch", "runner", "target", "archive"].map(|key| value(leg, key))).collect();
+    assert_eq!(
+        built,
+        [
+            ["amd64", "ubuntu-latest", "x86_64-unknown-linux-gnu", "linux-x86_64"],
+            ["arm64", "ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "linux-aarch64"],
+        ]
+    );
+    assert_eq!(text(linux, "runs-on"), Some("${{ matrix.runner }}"));
+    assert_eq!(needs(linux), ["version"], "a build waits for nothing but its name");
+    assert!(get(linux, "continue-on-error").is_none(), "a red leg fails the build");
+    let strategy = get(linux, "strategy").and_then(Value::as_mapping).unwrap();
+    assert!(get(strategy, "max-parallel").is_none(), "the legs run at the same time");
+    assert_eq!(legs.iter().filter(|leg| !value(leg, "cache").is_empty()).count(), 1, "one architecture's layers are in the Actions cache");
+
+    let builds: Vec<&Mapping> = steps(linux)
+        .into_iter()
+        .filter(|step| text(step, "uses").is_some_and(|uses| uses.starts_with("docker/build-push-action@")))
+        .filter_map(|step| get(step, "with").and_then(Value::as_mapping))
+        .collect();
+    assert_eq!(builds.len(), 2, "the binaries and the image");
+    for build in builds {
+        assert_eq!(text(build, "platforms"), Some("linux/${{ matrix.arch }}"), "each leg builds its own platform alone");
+    }
+    assert!(
+        !steps(linux).iter().any(|step| text(step, "uses").is_some_and(|uses| uses.starts_with("docker/setup-qemu-action@"))),
+        "no architecture is emulated"
+    );
+}
+
+/// Whether `name` matches `pattern`, of the forms the workflow's artifact
+/// downloads use: a `*` at its end or its start, after one `{a,b}` of
+/// alternatives at most.
+fn matches(pattern: &str, name: &str) -> bool {
+    if let Some((alternatives, rest)) = pattern.strip_prefix('{').and_then(|rest| rest.split_once('}')) {
+        return alternatives.split(',').any(|first| matches(&format!("{first}{rest}"), name));
+    }
+    match (pattern.strip_prefix('*'), pattern.strip_suffix('*')) {
+        (Some(end), _) => name.ends_with(end),
+        (_, Some(start)) => name.starts_with(start),
+        _ => name == pattern,
+    }
+}
+
+/// The archives of every build are in the release and in the `develop`
+/// prerelease, and the images' archives are not: each downloads by a pattern
+/// that matches the first alone. The `image` job downloads the images' and
+/// joins every architecture the `linux` job builds. A run that does not
+/// publish joins them too, without the login or the push (GitHub #965).
+#[test]
+fn what_every_build_uploads_is_published() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+    let inputs = |name: &str, action: &str| -> Vec<&Mapping> {
+        steps(job(jobs, name))
+            .into_iter()
+            .filter(|step| text(step, "uses").is_some_and(|uses| uses.starts_with(action)))
+            .filter_map(|step| get(step, "with").and_then(Value::as_mapping))
+            .collect()
+    };
+    let legs: Vec<&Mapping> = matrix_list(job(jobs, "linux"), "include").into_iter().filter_map(Value::as_mapping).collect();
+    let (mut archives, mut images) = (Vec::new(), Vec::new());
+    for upload in ["linux", "windows"].into_iter().flat_map(|name| inputs(name, "actions/upload-artifact@")) {
+        match text(upload, "name").expect("an upload is named") {
+            "${{ matrix.archive }}" => archives.extend(legs.iter().map(|leg| text(leg, "archive").unwrap().to_owned())),
+            "image-oci-${{ matrix.arch }}" => images.extend(legs.iter().map(|leg| format!("image-oci-{}", text(leg, "arch").unwrap()))),
+            name => archives.push(name.to_owned()),
+        }
+    }
+    assert_eq!(archives, ["linux-x86_64", "linux-aarch64", "windows-x86_64"]);
+    assert_eq!(images, ["image-oci-amd64", "image-oci-arm64"]);
+    let downloads = |name: &str| -> String {
+        let [download] = inputs(name, "actions/download-artifact@")[..] else { panic!("the {name} job downloads once") };
+        text(download, "pattern").unwrap_or_else(|| panic!("the {name} job downloads by pattern")).to_owned()
+    };
+    for publishing in ["release", "prerelease"] {
+        let pattern = downloads(publishing);
+        for archive in &archives {
+            assert!(matches(&pattern, archive), "the {publishing} job's `{pattern}` leaves out {archive}");
+        }
+        for image in &images {
+            assert!(!matches(&pattern, image), "the {publishing} job's `{pattern}` takes {image} too");
+        }
+        for build in ["linux", "windows"] {
+            assert!(needs(job(jobs, publishing)).iter().any(|need| need == build), "the {publishing} job waits for the {build} build");
+        }
+    }
+    let pattern = downloads("image");
+    assert!(images.iter().all(|image| matches(&pattern, image)), "the image job's `{pattern}` leaves an image out: {images:?}");
+
+    let image = job(jobs, "image");
+    assert!(get(image, "if").is_none(), "a run that does not publish joins the images too");
+    let join = steps(image)
+        .into_iter()
+        .find(|step| text(step, "name") == Some("Join the images of both architectures"))
+        .expect("the image job joins the images");
+    assert!(get(join, "if").is_none(), "on every run");
+    let script = text(join, "run").unwrap();
+    let architectures: Vec<&str> = legs.iter().map(|leg| text(leg, "arch").unwrap()).collect();
+    let every = format!("for arch in {}; do\n", architectures.join(" "));
+    assert_eq!(script.matches(&every).count(), 2, "joined and read back for each of {architectures:?}: {script}");
 }
 
 /// The publishing check reads what it must: a job that pushes from its own
@@ -411,7 +527,7 @@ fn the_container_build_compiles_the_leaf_in_a_layer_only_kernel_invalidates() {
     // sources, which then never invalidate them; the recipe comes from a stage
     // of its own, and cargo-chef is a pinned version.
     let recipe = at("\nCOPY --from=planner /src/recipe.json recipe.json\n");
-    let cook = at("\nRUN cargo chef cook --release --locked --target x86_64-unknown-linux-gnu --recipe-path recipe.json\n");
+    let cook = at("\nRUN cargo chef cook --release --locked --target \"$(uname -m)-unknown-linux-gnu\" --recipe-path recipe.json\n");
     assert!(build_leaf < recipe && recipe < cook && cook < copy_all, "the dependencies are cooked from the recipe, after the leaf and before `COPY . .`");
     // The patched crate in vendor/ is no workspace member, so the recipe does
     // not carry it: without its sources the cook fails to read its manifest.
@@ -433,6 +549,11 @@ fn the_container_build_compiles_the_leaf_in_a_layer_only_kernel_invalidates() {
     // The sources `COPY . .` rewrote are dated back before cargo runs ninja.
     let dated = at("find kernel -path kernel/build -prune -o -type f -exec touch -d @1 {} +");
     assert!(copy_all < dated && dated < cargo, "the kernel sources are dated back between `COPY . .` and the cargo build");
+    // Built for the machine's own architecture, x86-64 or arm64 (GitHub
+    // #965): an instruction that names one builds for it on the other too.
+    for line in containerfile.lines().filter(|line| !line.starts_with('#')) {
+        assert!(!line.contains("x86_64") && !line.contains("aarch64"), "the Containerfile names an architecture: {line}");
+    }
     // Only the shipped binaries leave the build step.
     assert!(stage.contains("&& rm -rf target"), "the cargo build step keeps its target directory in the layer");
     for binary in ["ignis-server", "ignis-bench", "ignis-artifact-inspect"] {

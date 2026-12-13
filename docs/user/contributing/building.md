@@ -94,7 +94,8 @@ translation unit.
 
 **Releases are built for `86;120a`**, on Windows and on Linux, the container
 image included: `.github/workflows/release.yml` sets the variable for both
-builds. Before packaging, `mk/cuda-build-check.sh` reads each binary
+builds. From 0.12.0 the arm64 Linux archive and image are built for `121a`, the
+DGX Spark's, and held to it in the same way. Before packaging, `mk/cuda-build-check.sh` reads each binary
 (`ignis-server`, `ignis-bench`, `ignis-artifact-inspect`) and refuses one that
 carries no machine code for an architecture of the list, or for 8.6 or 12.0,
 which the workflow requires apart from the list (`--require`): a release

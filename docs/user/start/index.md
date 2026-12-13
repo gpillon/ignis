@@ -130,15 +130,17 @@ You can add models of your own with an
   [Where each model loads](../reference/models.md#where-each-model-loads) is
   the table, every built-in model on every card above.
   A release is built
-  for compute capabilities 8.6 and 12.0 (`86;120a`). Other cards, including
-  the DGX Spark, are not
-  supported; [DGX Spark](../guides/dgx-spark.md) says what exists for it.
+  for compute capabilities 8.6 and 12.0 (`86;120a`). Other cards are not
+  supported. From 0.12.0 a release also carries an experimental build for the
+  DGX Spark (compute capability 12.1):
+  [DGX Spark](../guides/dgx-spark.md) says what has run on it.
   A start on one is refused before anything loads, naming the card, its
   compute capability and the ones the build supports
   ([Troubleshooting](../troubleshooting.md#this-builds-kernels-run-on-compute-capability-120-rtx-50-rtx-pro-built-for-120a-the-card-is--89-which-they-were-not-built-for)).
 - **Operating systems.** Windows and Linux on x86-64. A `v*` release publishes
   a Windows `.zip`, a Linux `.tar.gz` and a `linux/amd64` container image
-  ([Install](install.md)). There is no ARM build.
+  ([Install](install.md)). From 0.12.0 the archive and the image exist for
+  arm64 Linux too, for the DGX Spark alone.
 - **Driver.** The host's NVIDIA driver must support the CUDA major version the
   build was compiled with (the Linux tarball needs the CUDA 13 runtime). The
   container image carries no driver; the container runtime injects the

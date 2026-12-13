@@ -72,7 +72,7 @@ https://github.com/user-attachments/assets/ed4eab53-6a9e-4f5b-b37c-226fcc0784a7
 Ignis is a deliberately specialized engine: **one model family, NVIDIA RTX
 cards**. It gives up generality and takes back speed. It loads an NVFP4
 Qwen3.8-27B onto a single Blackwell card — an **RTX 5090** or an **RTX PRO
-6000**, both compute capability 12.0 ([the DGX Spark](docs/user/guides/dgx-spark.md) is not supported yet) — serves streaming and non-streaming
+6000**, both compute capability 12.0 ([the DGX Spark](docs/user/guides/dgx-spark.md) has an experimental build from 0.12.0) — serves streaming and non-streaming
 completions over the OpenAI v1 API, and is shaped around the workload a
 developer actually produces — *one main agent plus a handful of subagents
 hitting the same card at once*. Eight resident decode lanes run as one
@@ -566,7 +566,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 - **`--server-api-key` and `--server-expose`** — a keyed public URL through a quick Cloudflare
   tunnel, key always required.
 - **Linux and Windows**, a `linux/amd64` container image on `ghcr.io`, and
-  release archives cut from the same build.
+  release archives cut from the same build; from 0.12.0 an experimental arm64
+  archive and image for the DGX Spark.
 
 ## The Playground
 
