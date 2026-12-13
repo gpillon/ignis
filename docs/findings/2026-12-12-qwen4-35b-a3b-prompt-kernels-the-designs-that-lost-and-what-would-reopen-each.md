@@ -216,6 +216,19 @@ load, or is a function the tests and benches call, as each section says.
 - **Reopens if** contexts of 256K tokens change the weights of the stages in a read.
 - **Code.** None; the commit that attributes the score stage's cycles is 05be6d8b1 (the bench's pipe ladder).
 
+### 11. Persistent FP8 GEMM: the narrower store of the stage release (#957), not built
+
+- **The lever.** The persistent GEMM frees a stage only after its last `ldmatrix`; the race that order allowed in the
+  twin kernel of #956 was fixed there by a one-word store, and the same form here would be narrower than the safe
+  form that was kept.
+- **Its price.** The safe form costs about 2% of the product (9.83 to 10.02 ms at 2,048 rows), about 6 ms of a 65K
+  NVFP4 read (0.3%), and the stage stays under main's (472 to 398 ms at the 16 GB plan). The narrower store would
+  win that back, and would need the bit tests of the NVFP4 widths run again.
+- **Why not built.** 0 errors in 21,000 iterations of the unsafe order is no guarantee, since the PTX memory model does
+  not order it, so the safe form stays; the gain is under the cut line.
+- **Reopens if** the 2% is worth a rerun of the NVFP4 width bit tests, under the round criterion.
+- **Code.** None beyond the kept safe form.
+
 ## Finding
 
 The designs above lost for causes the measurements name: issue slots shared by decode and IMMA (sections 4 and 5),
@@ -234,9 +247,20 @@ beats the served bench's spread on at least one class of cards.
 - Every number is the RTX 5090's; projections for a 36-SM card are named as projections.
 - The sources gave no number for: the on-card build time of section 9's union and lists, and the speed of an sm_120a
   form with per-role registers in section 5 beyond its estimate.
+- The expert prefetch copy as a cluster of 8 CTAs (#956, `copy_blocks` in `ResidencyDesc`, a launch-plan constant) was
+  never measured behind a PCIe Gen 5 host, which none of these runs had; it is measured when one is available.
 - Section 8's groups are slower than the pairs by 1.21 to 1.62 times; the percentages the build's reports gave
   (+5 to +22%) are against the per-row form, not the pairs.
 
 ## Follow-ups
 
-After 0.12.0's release: the deletions marked Planned above, in one cleanup; a probe of the hyper-connection up product (section 3); the down product's token waves measured on a real 16 GB card (section 5).
+After 0.12.0's release, three issues carry them:
+
+- [#966](https://github.com/gpillon/ignis/issues/966), the cleanup: the deletions marked Planned above, in one pass. Deleted:
+  the code and switches marked Planned in sections 1 to 9, the `atoms` value of `IGNIS_FP8_LINEAR_PERSISTENT` (`0` and `1` stay),
+  and the probe tools `bench_moe_split_producer.cu`, `bench_bf16_persistent_probe.cu` and `flash_next_rows_ideal.cuh` with
+  its Ideal arms of `bench_flash_next_sparse.cu`. Kept: `bench_prefill_graph_launch.cu`, which measures how the driver
+  treats CUDA graphs, on which rules of the code in use rest, and `fp8_gemm_persistent_probe.cuh`, which a test and a
+  bench in use take.
+- [#967](https://github.com/gpillon/ignis/issues/967), the up product: a probe of the hyper-connection up product (section 3).
+- [#968](https://github.com/gpillon/ignis/issues/968), the loan and the down waves: measured on a real 16 GB card (section 5).
