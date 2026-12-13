@@ -1245,10 +1245,11 @@ reservation" (nothing is reserved for it beside the cache).
 **Solo wait bound**:
 The most a request that arrives while Qwen4-35B-A3B reads a prompt with no
 lane decode-ready waits for the span in flight to end, in milliseconds
-(`model.prefill_solo_wait_ms`, 2000 by default): under `auto` the read's
-first span is the **prefill chunk**, timed, and each later one the widest
-proven width, up to the **solo width** the load kept, whose time the read's
-own timed spans predict within it; no span is planned past it.
+(`model.prefill_solo_wait_ms`, 2000 by default): under `auto` each span of
+the read is the widest proven width, up to the **solo width** the load kept,
+whose time the spans timed so far predict within it; no span is planned past
+it but the load's first wide one on hq-e8-2b KV, which nothing has timed. On
+BF16 KV a read's first span is the **prefill chunk**.
 `model.prefill_chunk_solo_wait`, a width ratio of the prefill chunk that
 0.12.0-beta.1 admitted on the chunk's own time, is read by no load from 0.12.0.
 _Avoid_: "solo latency budget", "solo wait" for the ratio.

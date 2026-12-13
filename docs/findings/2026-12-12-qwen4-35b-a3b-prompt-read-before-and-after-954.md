@@ -214,10 +214,17 @@ No configuration is slower than main except the cells below; none is hidden.
   (0.859 to 0.885 s), four at once at temperature 1 -0.5%. At the fixed width (F) writing equals main's. Main's own
   starts differ by 2-3% between runs there. The prompt gain is 1.1% (4.915 to 4.859 s) because the expert copies over
   PCIe bind the read.
-- **NVFP4 at the 16 GB plan, the first long reads after a load climb to the wide span.** The first 8,192-token read
-  after a load took 1.22 s on main and 2.24 s on the tip, the 65,536-token read after it 4.94 and 6.89 s (both traced; the tip made
-  7 prefill calls for main's 4 and copied 76.4 GB of experts for 51.6). Later reads are level with main (4.915 to 4.859
-  s). The trellis file does not pay this. That is why the traced 65,536-token read and the stage rows that hold the
+- **NVFP4 at the 16 GB plan, the first long reads after a load climbed to the wide span; #969 ended it.** On the tip these
+  tables were read on, the first 8,192-token read after a load took 2.24 s for main's 1.22 s, the 65,536-token read after
+  it 6.89 s for 4.94 (both traced; 7 prefill calls for main's 4, 76.4 GB of experts copied for 51.6). Since #969 a load's
+  first read starts at the widest span untimed: read again with main in one run (RTX 5090, PCIe Gen 3), main to #969's
+  build, 1.32 to 1.35 s and 5.40 to 5.38 s, 51.6 GB of experts for the second in both; the trellis file 0.75 to 0.72 s and 3.85 to 3.31 s. One traced
+  start a build; the host copied about 10% slower than on 2026-12-12, main's own reads included. Served beside them
+  (two starts a build, spread in brackets): 65,536 tokens 5.33 (0.3%) to 5.45 s (1.3%), agent requests' first token
+  3.10 (4.1%) to 3.09 s (0.5%), a short request's during the 65,536-token read 1.02 (2.0%) to 1.09 s (2.1%), writing one
+  request -3.4% to -4.6% inside main's 8-10%. Both builds cut the short prompts and the 65,536-token read into the same
+  calls, so the adaptive width does not explain what is left of those cells.
+  The tables above are the tip's of 2026-12-12. That is why the traced 65,536-token read and the stage rows that hold the
   copies are not compared for this column.
 - **Speed options on in both builds (S arms), 16 GB plan.** NVFP4: agent requests' writing -4.2% and -5.4% at
   temperature 0 and 1, a short request's first token during the 65,536-token read +5.2% (0.868 to 0.912 s, starts 0.9% and
@@ -251,7 +258,8 @@ rule above is read on the whole set a route serves, and holds on both files.
 - `model.prefill_solo_wait_ms` = 2,000 keeps a short request's longest wait between tokens where main has it
   (0.892 to 0.892 s NVFP4, 0.384 to 0.381 s trellis at 16 GB).
 - Where a card reads from host RAM (the 16 GB plan on the NVFP4 file) the prompt is bound by the copies, which this spec
-  did not shorten: the first reads after a load pay a climb to the wide span.
+  did not shorten. A load's first read starts at the widest span untimed (#969), so on a slow card one span a load may
+  pass the wait bound.
 - Each row of the limits table is the next ticket's start, with its limit first.
 - The Flash-Next GDN default stays the vendored kernels. ignis's own prefill is 2% sooner (8,192 tokens 1.88 against 1.92
   s, 65,536 tokens 14.72 against 15.03 s) at the same KLD, but it is the one arm whose MMLU-Pro proxy reads significantly
@@ -270,5 +278,5 @@ rule above is read on the whole set a route serves, and holds on both files.
 
 - The levers in the limits table, one ticket per stage, each with its limit first; the up product after 0.12.0 starts with a
   probe that isolates its cause.
-- The NVFP4 file's climb after a load at the 16 GB plan (first reads), and a scheduler hint of the next width.
+- Done in #969: the NVFP4 file's climb after a load at the 16 GB plan, its next-span hint naming the first read's widths.
 - A question set larger than 281 for the Flash-Next GDN choice.
