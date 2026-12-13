@@ -225,9 +225,13 @@ No configuration is slower than main except the cells below; none is hidden.
   build, 1.32 to 1.35 s and 5.40 to 5.38 s, 51.6 GB of experts for the second in both; the trellis file 0.75 to 0.72 s and 3.85 to 3.31 s. One traced
   start a build a run; over three runs the first was 1.32-1.39 s on main and 1.22-1.35 s since, the second 5.40-5.53
   and 4.85-5.48 s. The host copied about 10% slower than on 2026-12-12, main's own reads included. **The other NVFP4
-  cells of this plan did not come back level.** In the last run (two starts a build, spread in brackets) 65,536 tokens
-  read 5.33 (0.3%) to 5.45 s (1.3%), and a short request's first token during that read 1.02 (2.0%) to 1.09 s (2.1%), +6.8%
-  (+5.3% the run before), from the same calls and the same bytes: cause not found. Writing one request: -1.2% to -1.6% in the run before, whose
+  cells of this plan, read again.** In the last run (two starts a build, spread in brackets) 65,536 tokens
+  read 5.33 (0.3%) to 5.45 s (1.3%), and a short request sent one second into that read got its first token in 1.02 (2.0%) to
+  1.09 s (2.1%), +6.8%. That one moment says little: the wait is a sawtooth, what is left of the span in flight. Over twelve
+  arrivals spread along the read (0.25 to 4.4 s, two starts a build) the short request's first token is 1.42 s on main and
+  1.34 s since (difference -0.08 s, standard error 0.11), at worst 1.97 and 1.93 s; its longest wait between tokens 0.886 and
+  0.887 s on average; 65,536 tokens alone 5.74 and 5.75 s. With the width fixed at 16,384 it is 1.40 s: the adaptive width is
+  not what moves it. Writing one request: -1.2% to -1.6% in the run before, whose
   starts were 0.1-0.6% apart (one of main's void by its budget check; the last run's main starts were 8-10% apart and say
   nothing); a short prompt is the same calls in both builds, so the width is not the cause, and the traced expert copies
   a token are 4.85 to 5.04 ms. Agent requests' first token: 3.10 (4.1%) to 3.09 s (0.5%), the run before +1.2%; they copy
