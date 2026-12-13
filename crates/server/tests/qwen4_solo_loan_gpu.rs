@@ -344,8 +344,9 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_and_log
 
     // GitHub #935, #946: `auto` here is the widest proven width whose plan
     // keeps the loan, on the loan, the cache and the ring the chunk's but for
-    // its tables; a prompt read under it alone starts at the chunk and widens
-    // from the 2,048-token grid, each span within the wait bound.
+    // its tables; a load's first prompt read under it alone starts at that
+    // width, untimed (GitHub #969), and stays on the 2,048-token grid, each
+    // later span within the wait bound.
     let Some(Ran { plan: auto, loan: widened, spans, .. }) = run(&path, eos, shape(SoloWidth::Auto), "", &[prompt(40_000, 4)], &[], vocab)
     else {
         return;
@@ -361,11 +362,10 @@ fn a_solo_read_on_the_loan_keeps_the_chunk_s_expert_cache_and_the_tokens_and_log
         "the cache and the ring of `auto` ({at_auto}) are those at {CHUNK} ({at_chunk}) less {tables} bytes of tables"
     );
     eprintln!("`auto` kept {kept}; a 40,000-token prompt alone read in spans (start, tokens): {spans:?}");
-    assert_eq!(spans.first(), Some(&(0, CHUNK)), "the read's first span is the chunk");
-    assert!(spans.iter().any(|&(_, tokens)| tokens > CHUNK), "the read widens: {spans:?}");
+    assert_eq!(spans.first(), Some(&(0, kept)), "the load's first read starts at the width kept");
     for &(start, tokens) in spans {
         assert!(tokens <= kept, "no span past the width kept: {spans:?}");
-        assert!(tokens <= CHUNK || (start >= CHUNK && start % CHUNK == 0), "a wide span starts on the grid: {spans:?}");
+        assert!(tokens <= CHUNK || start % CHUNK == 0, "a wide span starts on the grid: {spans:?}");
     }
 
     // GitHub #952: at the 16 GB class's width, a prompt and a decision past it.
