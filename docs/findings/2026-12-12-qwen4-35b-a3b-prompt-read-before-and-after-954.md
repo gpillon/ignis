@@ -332,5 +332,6 @@ rule above is read on the whole set a route serves, and holds on both files.
   probe that isolates its cause.
 - Done in #969: the NVFP4 file's climb after a load at the 16 GB plan, its next-span hint naming the first read's widths.
 - A question set larger than 281 for Flash-Next's GDN kernels.
-- On an RTX 30 card: the mixes' down product on tiles that give every SM work, the same bits; and the KLD of each INT8 piece
+- [#971](https://github.com/gpillon/ignis/issues/971), on an RTX 30 card: the mixes' down product on tiles that give every SM
+  work, the same bits; and the KLD of each INT8 piece
   alone, which the RTX 5090 can measure.
