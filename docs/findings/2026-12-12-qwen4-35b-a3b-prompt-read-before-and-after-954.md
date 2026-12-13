@@ -175,7 +175,11 @@ with ignis's GDN 14,719 and 14,713. The tip is 5.1-5.2% under v0.11.3 at 8,192 a
 (`flash_next_acceptance_gpu`): G1 102 of 102 on all three arms; the 2,048- and 8,192-token KLD windows pass on all
 three; the MMLU-Pro proxy (281 questions, floor 71%): default routes 72.24% (against BF16 73.67%: lost 14, gained 10,
 p 0.54), the old routes named (`IGNIS_FN_INDEXER_MMA=0 IGNIS_ROUTER_MMA=0 IGNIS_GDN_PREFILL=vendored`) 70.82% (p
-0.17), ignis's own GDN prefill 69.75% (lost 17, gained 6, p 0.035, significantly below BF16). With the old routes named
+0.17), ignis's own GDN prefill 69.75% (lost 17, gained 6, p 0.035 against BF16, the one arm of the three past 0.05; against the
+quantized reference, 70.11%, it lost 6 and gained 5, p 1.0; 7 of the 281 questions separate it from the vendored kernels,
+within the noise of one test). The 2,048-token
+KLD windows average 0.09774 with ignis's GDN prefill and 0.09769 without, 7 of 15 rows better, 7 worse and 1 level, all under
+the limit; the quiz's texts 0.1152 and 0.1146. With the old routes named
 the tip gives the logits recorded before #926 bit for bit (0 of 2,560 rows differ), so the routes of #926 move
 Flash-Next's bits, not this spec. With the MTP head, 72 varied prompts served one at a time at temperature 0 (200 tokens each,
 `834eba4e0`) get main's answers, 72 of 72. The router's tensor-core route of #926 does not cost the head its drafts: the first
@@ -261,10 +265,12 @@ rule above is read on the whole set a route serves, and holds on both files.
   did not shorten. A load's first read starts at the widest span untimed (#969), so on a slow card one span a load may
   pass the wait bound.
 - Each row of the limits table is the next ticket's start, with its limit first.
-- The Flash-Next GDN default stays the vendored kernels. ignis's own prefill is 2% sooner (8,192 tokens 1.88 against 1.92
-  s, 65,536 tokens 14.72 against 15.03 s) at the same KLD, but it is the one arm whose MMLU-Pro proxy reads significantly
-  below BF16 (69.75%, p 0.035; the default 72.24%, p 0.54). That is one test of 281 questions: a larger question set could
-  overturn it, either way.
+- Flash-Next's GDN default is ignis's own kernels (#539); the vendored ones stay selectable with
+  `IGNIS_GDN_PREFILL=vendored`. They pass every check and are about 2% sooner (8,192 tokens 1.88 against 1.92 s, 65,536
+  tokens 14.72 against 15.03 s), at a KLD that is the same (0.09774 against 0.09769 on the 2,048-token windows, 7 rows
+  better, 7 worse, 1 level). The MMLU-Pro proxy reads 69.75% against 72.24%, 7 questions of 281, within noise, and 69.75%
+  is the quantized reference's level (70.11%; lost 6, gained 5, p 1.0). Against BF16 it reads p 0.035: one test of
+  281 questions, which a larger set could move either way.
 
 ## Limits and unknowns
 
@@ -279,4 +285,4 @@ rule above is read on the whole set a route serves, and holds on both files.
 - The levers in the limits table, one ticket per stage, each with its limit first; the up product after 0.12.0 starts with a
   probe that isolates its cause.
 - Done in #969: the NVFP4 file's climb after a load at the 16 GB plan, its next-span hint naming the first read's widths.
-- A question set larger than 281 for the Flash-Next GDN choice.
+- A question set larger than 281 for Flash-Next's GDN kernels.

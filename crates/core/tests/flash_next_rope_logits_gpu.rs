@@ -30,8 +30,9 @@
 //! driver -- another card's split decisions reorder the sums -- so on any
 //! other, or with no capture, the test goes through `skip_or_fail` (ADR
 //! 0006) before it loads anything; and since a later kernel change may move
-//! these bits legitimately (#926's prompt routes did, and the capture was
-//! taken again: its provenance says how the one before it was held), it is
+//! these bits legitimately (#926's prompt routes and #539's GDN default did,
+//! and the capture was taken again each time: its provenance says how the
+//! one before it was held), it is
 //! behind the non-default `logits-capture`
 //! feature, which the GPU profile never builds:
 //!

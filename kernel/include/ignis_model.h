@@ -401,16 +401,15 @@ enum ignis_prefill_hc_activations {
 
 /* GitHub #514: the gated delta net prefill route, which no load option
  * names: decided once per load from the card's generation and the model
- * (GitHub #933: the 27B's and Qwen4-35B-A3B's take ours where the generation
- * does, Flash-Next's the vendored kernels), unless the measurement switch
+ * (GitHub #933 and #539: all three models take ours where the generation
+ * does), unless the measurement switch
  * IGNIS_GDN_PREFILL (`ours` or `vendored`) does (kernel/src/gdn_prefill.h).
  * `ignis_model_gdn_prefill` reports it. */
 enum ignis_gdn_prefill {
   /* The vendored chunked kernels: what IGNIS_GDN_PREFILL=vendored names. */
   IGNIS_GDN_PREFILL_VENDORED = 0,
   /* ignis's own kernels in full-rate forms: what an 8.x and a Blackwell
-   * card run unless the switch names the other (Flash-Next: only when the
-   * switch names them). */
+   * card run unless the switch names the other, on every model. */
   IGNIS_GDN_PREFILL_OURS = 1,
 };
 
