@@ -60,6 +60,18 @@ tells the two apart. A difference from the reference it causes is a declared
 departure, not a regression (ADR 0037).
 _Avoid_: fork, divergence.
 
+**Device record**:
+What a kernel's launch may read of a card: its SM count, L2 size, shared
+memory per SM and compute capability, read once per device by the **kernel
+leaf** (`kernel/src/launch_plan.h`, #955). A kernel takes them from the record
+and asks the device for none of them itself.
+
+**Launch plan**:
+A kernel's launch geometry (its grid, tile, wave, group size or CTA shape) as a
+pure function of the **device record** and the call's shape, never a constant
+tuned on one card. A CPU test holds each plan on the RTX 5090 and on a 36-SM
+card (#955; `docs/agents/testing.md`, "A launch plan and its CPU test").
+
 **Lane**:
 A concurrent decode slot. Requests hold a lane while decoding.
 
@@ -1231,12 +1243,15 @@ KV page. _Avoid_: "solo scratch
 reservation" (nothing is reserved for it beside the cache).
 
 **Solo wait bound**:
-The most a request that arrives while a prompt is read at the **solo width**
-waits for the chunk in flight to end, in percent of a **prefill chunk**'s
-wait, a chunk's wait counted as its tokens' (`model.prefill_chunk_solo_wait`,
-200 by default): Qwen4-35B-A3B's `auto` solo width is the widest within it
-whose plan keeps the **solo read's loan**. _Avoid_: "solo latency budget" (it
-bounds a ratio, not seconds).
+The most a request that arrives while Qwen4-35B-A3B reads a prompt with no
+lane decode-ready waits for the span in flight to end, in milliseconds
+(`model.prefill_solo_wait_ms`, 2000 by default): under `auto` the read's
+first span is the **prefill chunk**, timed, and each later one the widest
+proven width, up to the **solo width** the load kept, whose time the read's
+own timed spans predict within it; no span is planned past it.
+`model.prefill_chunk_solo_wait`, a width ratio of the prefill chunk that
+0.12.0-beta.1 admitted on the chunk's own time, is read by no load from 0.12.0.
+_Avoid_: "solo latency budget", "solo wait" for the ratio.
 
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
@@ -2430,6 +2445,14 @@ warmup included) gets its own prompt, distinct from the first content token,
 so no prefix cache or host KV tier on either engine can serve it; the engine's
 own computed-prefill-token count must equal the prompt length or the sample is
 void.
+
+**Text bank**:
+The real text `ignis-bench qwen4-compare` cuts its long prompts from (GitHub
+#947): ignis's own source and docs at one commit, committed with the bench as
+a snapshot, longer than its longest read, so that a prompt routes to as many
+distinct experts as a user's does where a synthetic prompt routes to fewer.
+Each long prompt is a window of it.
+_Avoid_: corpus (the `--corpus` path's pre-tokenized ids), fixture.
 
 **ITL measurement window**:
 The stretch of a G3 ITL cell in which *every* decode lane was alive: it opens

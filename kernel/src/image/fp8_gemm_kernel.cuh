@@ -28,6 +28,8 @@
 //             and every scale an output takes is loaded before the first output is stored (the
 //             pointers may alias y, so a scale loaded after a store waited out its own round trip,
 //             one store after another). The same values in the same operations: the same bits.
+//             (GitHub #957) Qwen4-35B-A3B's five dense prompt products too, their output BF16 as
+//             the plain epilogue rounds it.
 //   segments  (GitHub #341) up to kMaxSegments weights of one input in one launch, their output-row
 //             tiles one sequence: a segment's outputs are the instructions a launch of it alone runs.
 //   paired    (GitHub #941, kYSwiglu) a gate and an up weight of the same rows, each tile's 16-row
@@ -50,6 +52,7 @@
 #include <cuda_runtime.h>
 
 #include <string>
+#include <type_traits>
 
 namespace ignis_image {
 namespace {
@@ -130,7 +133,13 @@ struct GemmArgs {
   int segments;
   int tokens, cols;
   int m_tiles, n_tiles;          // n_tiles: every segment's, in order
+  // The 4 bytes the pointers' alignment leaves after n_tiles, written: a graph node's copy of the argument
+  // holds every byte, and the prefill graphs' readiness check compares them all (padding would carry the
+  // launching frame's stack: GitHub #956's Fp8PersistentArgs).
+  int unused = 0;
 };
+static_assert(std::has_unique_object_representations_v<GemmSegment> && std::has_unique_object_representations_v<GemmArgs>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // MODE (a YMode) and SEGMENTED are template parameters, not branches: the one-segment BF16 or fp32
 // instantiation is the kernel as it was before GitHub #341, instruction for instruction. SIZED
@@ -138,7 +147,8 @@ struct GemmArgs {
 // unchanged without it.
 template <class C, int MODE, bool SEGMENTED, bool SIZED = false>
 __global__ void __launch_bounds__(C::THREADS, C::CTAS) gemm_w8a8_kernel(GemmArgs p) {
-  static_assert(!SIZED || ((MODE == kYF32 || MODE == kYSwiglu) && !SEGMENTED), "the sized products: fp32 or SwiGLU");
+  static_assert(!SIZED || ((MODE == kYF32 || MODE == kYBf16 || MODE == kYSwiglu) && !SEGMENTED),
+                "the sized products: fp32, BF16 or SwiGLU");
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -346,7 +356,13 @@ __global__ void __launch_bounds__(C::THREADS, C::CTAS) gemm_w8a8_kernel(GemmArgs
             const float v0 = __fmul_rn(__fmul_rn(acc[mi][ni][2 * hh], sa[mi][hh]), w0);
             const float v1 = __fmul_rn(__fmul_rn(acc[mi][ni][2 * hh + 1], sa[mi][hh]), w1);
             const std::size_t at = static_cast<std::size_t>(row) * seg.rows + col;
-            *reinterpret_cast<float2 *>(static_cast<float *>(seg.y) + at) = make_float2(v0, v1);
+            if constexpr (MODE == kYF32) {
+              *reinterpret_cast<float2 *>(static_cast<float *>(seg.y) + at) = make_float2(v0, v1);
+            } else {
+              // GitHub #957: the plain epilogue's BF16 output, the same rounding of the same values.
+              *reinterpret_cast<__nv_bfloat162 *>(static_cast<__nv_bfloat16 *>(seg.y) + at) =
+                  __floats2bfloat162_rn(v0, v1);
+            }
           }
         }
       }
@@ -503,14 +519,16 @@ int32_t gemm_w8a8_launch_segments(const char *op, const void *const *weights, co
 
 // GitHub #941: the checks and launch of one product on configuration C (the caller has prepared
 // its kernel), that kernel alone instantiated, in its sized form: kYF32 of one weight into fp32
-// `y`, or kYSwiglu of a gate (`weights[0]`) and an up (`weights[1]`) of the same rows into BF16 h
-// `ys[0]` [tokens][rows], their rows paired (paired_row), so its output-row tiles are 2 rows / BN.
-// With `dependent`, a programmatic dependent of the launch before it on `stream` (pdl_launch.cuh).
+// `y`, (GitHub #957) kYBf16 into BF16 `y`, or kYSwiglu of a gate (`weights[0]`) and an up
+// (`weights[1]`) of the same rows into BF16 h `ys[0]` [tokens][rows], their rows paired
+// (paired_row), so its output-row tiles are 2 rows / BN. With `dependent`, a programmatic dependent
+// of the launch before it on `stream` (pdl_launch.cuh).
 template <class C, int MODE>
 int32_t gemm_w8a8_launch_one(const char *op, const void *const *weights, const uint32_t *rows, void *const *ys,
                              uint32_t count, uint32_t cols, const void *codes, const float *scales, uint32_t tokens,
                              bool dependent, void *stream) {
-  static_assert(MODE == kYF32 || MODE == kYSwiglu, "one weight into fp32, or the paired SwiGLU");
+  static_assert(MODE == kYF32 || MODE == kYBf16 || MODE == kYSwiglu,
+                "one weight into fp32 or BF16, or the paired SwiGLU");
   if (count != (MODE == kYSwiglu ? 2u : 1u)) {
     return fail(std::string(op) + (MODE == kYSwiglu ? ": the SwiGLU takes a gate and an up" : ": one weight"));
   }

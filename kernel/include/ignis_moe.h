@@ -204,12 +204,17 @@ int32_t ignis_moe_prepare(const struct ignis_moe_geometry *geometry);
  *                              scale per row and 128 inputs, a CTA an item's rows x 256 columns
  *                              that decodes each weight tile once. Its own bits, held to its own
  *                              fp64 bound.
+ *   IGNIS_MOE_PREFILL_W8A8_SPLIT (2) W8A8's bits, each CTA's warps split (GitHub #959): producer
+ *                              warps decode the weight tiles into shared memory while consumer
+ *                              warps run the MMAs. Qwen4-35B-A3B's set alone (its prepared input);
+ *                              a Flash-Next workspace naming it is refused.
  * On both a row's result depends on that row only, so where a prompt is cut into calls moves no
  * bit. Qwen4-35B-A3B's trellis experts load W8A8 (GitHub #940), Flash-Next F16 (its bits, until it
  * has passed its own quality checks again); the MTP head's own expert layer takes F16 on both.
  * The column entry, ignis_moe_experts_prefill_columns, is F16 whatever the workspace names. */
 #define IGNIS_MOE_PREFILL_F16 0
 #define IGNIS_MOE_PREFILL_W8A8 1
+#define IGNIS_MOE_PREFILL_W8A8_SPLIT 2
 struct ignis_moe_workspace {
   void *base;
   uint32_t decode_tokens;

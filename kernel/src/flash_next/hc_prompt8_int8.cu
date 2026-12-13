@@ -6,6 +6,7 @@
 
 #include "hc_prompt8_kernel.cuh"
 
+#include "../launch_plan.h"
 #include "../process_environment.h"
 
 #include <cuda_fp16.h>
@@ -62,6 +63,19 @@ std::atomic<int> g_state[2][kMaxDevices];
 std::atomic<int> g_sms[kMaxDevices];
 // Per device and format: the down kernel's clusters it runs at once, read at prepare.
 std::atomic<int> g_clusters[2][kMaxDevices];
+// GitHub #958, round 3, per device and format: the wide down forms' clusters at once (128 rows, 64 rows),
+// and per device its whole record (launch_plan.h), both written at prepare before the state.
+std::atomic<int> g_wide_clusters[2][2][kMaxDevices];
+launch_plan::DeviceRecord g_record[kMaxDevices];
+// set_down_form's form.
+std::atomic<int> g_down_form{static_cast<int>(DownForm::Auto)};
+// GitHub #958, round 4: set_up_form's route.
+std::atomic<int> g_up_form{static_cast<int>(UpForm::Auto)};
+// GitHub #960, per device: how many CTAs of the FP8 up kernels that write x's codes an SM holds at once,
+// the runtime's figure read at prepare (0: none).
+std::atomic<int> g_codes_ctas_per_sm[kMaxDevices];
+// GitHub #958: whether the prompts run beside the expert residency's copies (set_beside_copies).
+std::atomic<bool> g_beside_copies[kMaxDevices];
 // set_reference's switch: the frozen kernels for every launch.
 std::atomic<bool> g_reference{false};
 
@@ -82,11 +96,11 @@ int32_t down_tiles(int32_t rows, int32_t rank) {
   return (rank / DownTile::BN) * ((rows + DownTile::BM - 1) / DownTile::BM);
 }
 
-// The fewest CTAs per tile, a power of two up to kSegments, whose grid of `tiles` gives every SM a CTA.
-int32_t split_for(int32_t tiles, int32_t sms) {
-  int32_t split = 1;
-  while (split < kSegments && tiles * split < sms) split *= 2;
-  return split;
+// The card's record as the plans read it (GitHub #958: launch_plan.h's hc8_* plans): its SM count.
+launch_plan::DeviceRecord card_of(int32_t sms) {
+  launch_plan::DeviceRecord card;
+  card.sms = sms;
+  return card;
 }
 
 }  // namespace
@@ -108,17 +122,28 @@ bool prepare(PromptEightBit format) {
   }
   std::atomic<int> &state = g_state[unit(format)][device];
   if (const int s = state.load(); s != 0) return s == 1;
-  int sms = 0;
-  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
-    (void)cudaGetLastError();
-    sms = 1;
-  }
-  g_sms[device].store(sms);
-  int32_t clusters = 0;
+  // GitHub #955: the SM count of the card's record; one where the card does not say it.
+  launch_plan::DeviceRecord card;
+  if (launch_plan::device_record(device, &card) != nullptr) card = launch_plan::DeviceRecord{1, 0, 0, 0, 0};
+  g_record[device] = card;
+  g_sms[device].store(card.sms > 0 ? card.sms : 1);
+  launch_plan::Hc8DownClusters clusters;
   const bool ok = format == PromptEightBit::Int8 ? prepare_kernels<true>(clusters) : fp8_unit::prepare(clusters);
-  g_clusters[unit(format)][device].store(clusters);
+  g_clusters[unit(format)][device].store(clusters.square);
+  g_wide_clusters[unit(format)][0][device].store(clusters.wide128);
+  g_wide_clusters[unit(format)][1][device].store(clusters.wide64);
+  if (ok && format == PromptEightBit::Fp8) g_codes_ctas_per_sm[device].store(fp8_unit::codes_ctas_per_sm());
   state.store(ok ? 1 : 2);
   return ok;
+}
+
+void set_beside_copies(bool on) {
+  if (const int device = current_device(); device >= 0) g_beside_copies[device].store(on);
+}
+
+bool beside_copies() {
+  const int device = current_device();
+  return device >= 0 && g_beside_copies[device].load();
 }
 
 bool here(PromptEightBit format) {
@@ -145,7 +170,7 @@ std::size_t partial_bytes(int32_t rows, int32_t rank) {
   return aligned256(static_cast<std::size_t>(kSegments) * rows * rank * sizeof(float));
 }
 
-int32_t down_split(int32_t rows, int32_t rank, int32_t sms) { return split_for(down_tiles(rows, rank), sms); }
+int32_t down_split(int32_t rows, int32_t rank, int32_t sms) { return launch_plan::hc8_down_split(card_of(sms), rows, rank); }
 
 int32_t down_cluster_tiles(PromptEightBit format) {
   const int device = current_device();
@@ -153,12 +178,41 @@ int32_t down_cluster_tiles(PromptEightBit format) {
 }
 
 int32_t up_groups(int32_t rows, int32_t hidden, int32_t sms) {
-  const int32_t columns = hidden / (UpTile::BN / 4);
-  const int32_t row_tiles = (rows + UpTile::BM - 1) / UpTile::BM;
-  return std::max(1, std::min(columns, UpTile::CTAS_PER_SM * std::max(sms, 1) / row_tiles));
+  return launch_plan::hc8_up_groups(card_of(sms), rows, hidden, beside_copies());
+}
+
+int32_t up_tile_rows(int32_t rows, int32_t hidden) {
+  const int device = current_device();
+  return launch_plan::hc8_up_rows(card_of(device >= 0 && g_sms[device].load() > 0 ? g_sms[device].load() : 1), rows, hidden);
+}
+
+void set_up_form(UpForm form) { g_up_form.store(static_cast<int>(form)); }
+
+UpForm up_form() { return static_cast<UpForm>(g_up_form.load()); }
+
+bool up_codes() {
+  const UpForm form = up_form();
+  return (form == UpForm::Codes || form == UpForm::Codes64 || form == UpForm::Codes128) && !g_reference.load();
+}
+
+std::size_t codes_partial_bytes(int32_t rows, int32_t hidden, int32_t groups) {
+  const int device = current_device();
+  const int32_t count = groups > 0 ? groups : up_groups(rows, hidden, device >= 0 ? g_sms[device].load() : 1);
+  return static_cast<std::size_t>(count) * ((rows + UpTile::BM - 1) / UpTile::BM) * UpTile::BM * sizeof(float);
+}
+
+bool codes_fit(int32_t rows, int32_t hidden, int32_t groups) {
+  if (!here(PromptEightBit::Fp8) || g_reference.load() || rows <= 0 || rows > kMaxRows) return false;
+  const int device = current_device();
+  return launch_plan::hc8_up_codes_fit(card_of(g_sms[device].load()), rows, hidden, groups,
+                                       g_codes_ctas_per_sm[device].load(), beside_copies());
 }
 
 void set_reference(bool on) { g_reference.store(on); }
+
+void set_down_form(DownForm form) { g_down_form.store(static_cast<int>(form)); }
+
+bool reference_on() { return g_reference.load(); }
 
 bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
   if (!here(format) || p.streams != 4 || p.rank <= 0 || p.rank % DownTile::BN != 0 || p.width % (kSegments * kBK) != 0 ||
@@ -166,24 +220,57 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
       p.w_scales == nullptr || p.act == nullptr) {
     return false;
   }
+  // GitHub #958, round 4: the up's codes, rank kUpRank's rows (a warp a row), 16-byte aligned, never raw or on
+  // the frozen kernels.
+  if (p.act_codes && (p.raw || p.rank != kUpRank || g_reference.load() || reinterpret_cast<std::uintptr_t>(p.act) % 16 != 0)) {
+    return false;
+  }
   const int device = current_device();
+  const launch_plan::DeviceRecord &card = g_record[device];
   const int sms = g_sms[device].load();
   const bool reference = g_reference.load();
   const int32_t tiles = down_tiles(p.rows, p.rank);
+  launch_plan::Hc8DownClusters at_once;
+  at_once.square = g_clusters[unit(format)][device].load();
+  at_once.wide128 = g_wide_clusters[unit(format)][0][device].load();
+  at_once.wide64 = g_wide_clusters[unit(format)][1][device].load();
+  // GitHub #958, round 3: the call's form, or set_down_form's, or the device's plan (hc8_down_plan) where the
+  // call leaves its split and partials to it; the frozen kernels are the square form's.
+  const DownForm asked = p.form != DownForm::Auto ? p.form : static_cast<DownForm>(g_down_form.load());
+  const bool by_plan = asked == DownForm::Auto && p.split == 0 && p.partial_sum == PartialSum::Auto && !reference;
   DownPlan plan;
-  plan.split = p.split > 0 ? p.split : split_for(tiles, sms);
-  if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;
-  // A split of kSegments sums its partials across clusters where the device runs them: by Auto where
-  // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, #943: its
-  // tail is the last CTA's sum; with two CTAs an SM the global sum timed faster), by Cluster (the
-  // tests) wherever.
-  const int32_t clusters = g_clusters[unit(format)][device].load();
-  const bool cluster_split = !reference && plan.split == kSegments && clusters > 0;
-  if (p.partial_sum == PartialSum::Cluster) {
-    if (!cluster_split) return false;
+  if (asked == DownForm::Wide128 || asked == DownForm::Wide64) {
+    const bool rows128 = asked == DownForm::Wide128;
+    if (reference || (p.split != 0 && p.split != kSegments) || p.partial_sum == PartialSum::Global ||
+        (rows128 ? at_once.wide128 : at_once.wide64) <= 0 || p.rank % launch_plan::kHc8WideOutputs != 0 ||
+        p.partials == nullptr) {
+      return false;
+    }
+    plan.form = rows128 ? launch_plan::Hc8DownForm::Wide128 : launch_plan::Hc8DownForm::Wide64;
+    plan.split = kSegments;
     plan.cluster = true;
+  } else if (by_plan) {
+    const launch_plan::Hc8DownPlan chosen = launch_plan::hc8_down_plan(card, p.rows, p.rank, p.width, at_once);
+    plan.form = chosen.form;
+    plan.split = chosen.split;
+    plan.cluster = chosen.cluster;
+    if (plan.form == launch_plan::Hc8DownForm::Square && tiles > kMaxTiles) return false;
+    if (plan.form != launch_plan::Hc8DownForm::Square && p.partials == nullptr) return false;
   } else {
-    plan.cluster = p.partial_sum == PartialSum::Auto && cluster_split && tiles <= clusters && tiles * kSegments <= sms;
+    plan.split = p.split > 0 ? p.split : launch_plan::hc8_down_split(card_of(sms), p.rows, p.rank);
+    if ((plan.split & (plan.split - 1)) != 0 || plan.split > kSegments || tiles > kMaxTiles) return false;
+    // A split of kSegments sums its partials across clusters where the device runs them: by Auto where
+    // the grid gives no SM two CTAs and every cluster runs at once (a narrow call, #943: its
+    // tail is the last CTA's sum; with two CTAs an SM the global sum timed faster), by Cluster (the
+    // tests) wherever.
+    const bool cluster_split = !reference && plan.split == kSegments && at_once.square > 0;
+    if (p.partial_sum == PartialSum::Cluster) {
+      if (!cluster_split) return false;
+      plan.cluster = true;
+    } else {
+      plan.cluster =
+          p.partial_sum == PartialSum::Auto && cluster_split && tiles <= at_once.square && tiles * kSegments <= sms;
+    }
   }
   if (plan.split > 1 && !plan.cluster && p.partials == nullptr) return false;
   if (format == PromptEightBit::Int8) {
@@ -195,23 +282,45 @@ bool launch_down(PromptEightBit format, const Down &p, cudaStream_t stream) {
 }
 
 bool launch_up(PromptEightBit format, const Up &p, cudaStream_t stream) {
+  const bool rebuild = p.residual != nullptr;
+  const bool rows_in = rebuild ? p.inv_rms != nullptr && p.norm_w != nullptr &&
+                                     reinterpret_cast<std::uintptr_t>(p.inv_rms) % 16 == 0
+                               : p.normed != nullptr;
   if (!here(format) || !takes(4, p.hidden, p.rank, p.rows) || p.act == nullptr || p.w_codes == nullptr ||
-      p.w_scales == nullptr || (p.raw == nullptr && (p.normed == nullptr || p.x == nullptr)) ||
+      p.w_scales == nullptr || (p.raw == nullptr && (!rows_in || p.x == nullptr)) ||
       (p.inject_part != nullptr && p.inj == nullptr)) {
+    return false;
+  }
+  // GitHub #960: x's codes, FP8 alone, beside x (16-byte rows both), every CTA of a row tile resident at once.
+  if (p.x_codes != nullptr &&
+      (format != PromptEightBit::Fp8 || p.raw != nullptr || p.x_scales == nullptr || !codes_fit(p.rows, p.hidden, p.groups) ||
+       p.x_partials == nullptr || p.x_partial_bytes < codes_partial_bytes(p.rows, p.hidden, p.groups) ||
+       reinterpret_cast<std::uintptr_t>(p.x_codes) % 16 != 0 || reinterpret_cast<std::uintptr_t>(p.x) % 16 != 0)) {
     return false;
   }
   const int device = current_device();
   const int sms = g_sms[device].load();
   const bool reference = g_reference.load();
-  const int32_t columns = p.hidden / (UpTile::BN / 4);
+  // The frozen up kernel reads the normed rows, and the BF16 activations.
+  if (reference && (rebuild || p.act_codes)) return false;
+  // GitHub #958, round 4: the tile, 128 rows on the down's codes alone, by the device's plan where the call
+  // leaves it (never with x's codes, whose CTAs' slots are a 64-row tile's); whole runs on 64.
+  if (p.tile_rows != 0 && p.tile_rows != UpTile::BM && p.tile_rows != UpWideTile::BM) return false;
+  if (p.tile_rows == UpWideTile::BM && (!p.act_codes || p.x_codes != nullptr || p.whole_runs)) return false;
+  if (p.act_codes && reinterpret_cast<std::uintptr_t>(p.act) % 16 != 0) return false;
+  const int32_t tile_rows = p.tile_rows != 0 ? p.tile_rows
+                            : p.act_codes && p.x_codes == nullptr && !p.whole_runs && !reference
+                                ? launch_plan::hc8_up_rows(card_of(sms), p.rows, p.hidden)
+                                : UpTile::BM;
+  const int32_t halves = 2 * p.hidden / launch_plan::hc8_up_tile_columns(tile_rows);
   const int32_t count = reference ? reference::up_tiles(p.rows, p.hidden, sms)
                         : p.groups > 0 ? p.groups
-                                       : up_groups(p.rows, p.hidden, sms);
-  if (count < 1 || count > columns) return false;
+                                       : launch_plan::hc8_up_groups(card_of(sms), p.rows, p.hidden, beside_copies(), tile_rows);
+  if (count < 1 || count > (p.whole_runs ? halves / 2 : halves)) return false;
   if (format == PromptEightBit::Int8) {
-    launch_up_kernel<true>(p, count, reference, stream);
+    launch_up_kernel<true>(p, count, tile_rows, reference, stream);
   } else {
-    fp8_unit::launch_up(p, count, reference, stream);
+    fp8_unit::launch_up(p, count, tile_rows, reference, stream);
   }
   return true;
 }

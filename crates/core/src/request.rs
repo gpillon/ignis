@@ -312,6 +312,11 @@ pub struct Request {
     /// starts (GitHub #770): the wait runs from here to that call, and is
     /// taken once.
     pub submitted_at: Option<std::time::Instant>,
+    /// The prefill calls of this request's read it ran alone, timed (GitHub
+    /// #946): what its solo spans' widths are chosen from
+    /// ([`crate::solo_read::SoloRead::span_width`]). A re-prefill starts a
+    /// new read with none.
+    pub span_times: crate::solo_read::SpanTimes,
 }
 
 /// A request's progress through its grammar before its first token (GitHub
@@ -381,6 +386,7 @@ impl Request {
             prefill_first_error: None,
             queue: PrefillQueue::default(),
             submitted_at: None,
+            span_times: crate::solo_read::SpanTimes::default(),
         }
     }
 
@@ -475,6 +481,13 @@ impl Request {
         // The next boundary is the lowest one past what the request shares:
         // the prefill reaches it first.
         self.publish_boundaries(page_tokens).min().unwrap_or(0)
+    }
+
+    /// GitHub #951: the lowest boundary [`Request::publish_point`] walks
+    /// that lies past `at`, or 0: where the request's job from `at` is cut,
+    /// once the job before it has published at the boundary it lands on.
+    pub fn publish_point_past(&self, page_tokens: u32, at: u32) -> u32 {
+        self.publish_boundaries(page_tokens).filter(|&boundary| boundary > at).min().unwrap_or(0)
     }
 
     /// Every boundary past what the request shares that it may still publish
@@ -901,6 +914,8 @@ impl Request {
         self.prefill_progress = 0;
         self.prefill_failures = 0;
         self.prefill_first_error = None;
+        // GitHub #946: a new read, timed afresh.
+        self.span_times = crate::solo_read::SpanTimes::default();
         // GitHub #286: and so do its thinking budget and its forced literal
         // — the re-prefill draws its first token again, and a block it
         // closed before is open again. A budget left at its old close

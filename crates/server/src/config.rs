@@ -228,8 +228,8 @@ pub const DEFAULT_IMAGE_SIZES: [ImageSize; 8] = [
 pub use ignis_runtime::{DEFAULT_MAX_CONTEXT, DEFAULT_PREFILL_CHUNK, PREFILL_CHUNK_ALIGNMENT};
 
 pub use ignis_core::{
-    ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillDenseFormat, PrefillDenseSwitch,
-    PrefillHcActivations, PrefillLinear, VramMode,
+    ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillAttentionPairs, PrefillDenseActivations, PrefillDenseFormat,
+    PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, VramMode,
 };
 use ignis_core::compute::ModelFamily;
 
@@ -384,20 +384,35 @@ pub const DEFAULT_ADAPT_SPARE_TOKENS: u32 = 65_536;
 /// both expert models).
 pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
 
-/// `--model-prefill-chunk-solo-wait`'s default (GitHub #935): the most a
-/// request arriving while Qwen4-35B-A3B reads a prompt at its solo width waits
-/// for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait
-/// taken as its tokens' (the compute-bound case, the widest it gets): a cap
-/// on the width against the chunk, not a measured time. 200 keeps 4,096 on a
-/// 2,048-token chunk, whose chunk took 134-170% of the 2,048-token one's on
-/// the RTX 5090 at a 16 GB card's plan (the mean chunk of a 65,536-token
-/// read, spec #926; a short request's longest wait between tokens with the
-/// prefill chunk itself at each width, finding 2026-12-09), and refuses
-/// 8,192, measured at 231-344% (the same mean chunk; the whole card's wait,
-/// finding 2026-12-08). Provisional until the served measurement of spec
-/// #926's end: the solo read's mean chunk at 4,096 against 2,048's. The
-/// profiles set the others: `rtx-16gb` 800 (GitHub #946), `rtx-12gb` 100.
-pub const DEFAULT_SOLO_WAIT_PERCENT: u32 = 200;
+/// `vram.prefill_graph_slots`' default (GitHub #878, #951): the shapes of a
+/// prompt chunk a Flash-Next program's load keeps a graph's exec of, every
+/// one the leaf keeps.
+pub const DEFAULT_PREFILL_GRAPH_SLOTS: u32 = ignis_core::vram::PREFILL_GRAPH_SLOTS_MAX;
+
+/// `vram.prefill_graph_exec_bytes`' default (GitHub #878): the measured
+/// bytes of an exec and half as much again
+/// (`ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES`).
+pub const DEFAULT_PREFILL_GRAPH_EXEC_BYTES: u64 = ignis_core::vram::DEFAULT_PREFILL_GRAPH_EXEC_BYTES;
+
+/// `--model-prefill-chunk-solo-wait`'s default (GitHub #935), a field no
+/// load reads since GitHub #954's review of #946: it was the width ratio of a
+/// prefill chunk a Qwen4-35B-A3B read under the `auto` solo width took before
+/// it had timed a span wider than the chunk, which let a compute-bound card's
+/// span run past `prefill_solo_wait_ms`; the spans' times alone set the width
+/// now. Kept so a configuration that names it still starts.
+pub const RETIRED_SOLO_FALLBACK_PERCENT: u32 = 200;
+
+/// `--model-prefill-solo-wait-ms`'s default (GitHub #946, decision D of spec
+/// #954): the longest a request that arrives while Qwen4-35B-A3B reads a
+/// prompt under the `auto` solo width waits for the span in progress, 2 s
+/// (the owner's amendment of decision D, 2026-12-11). At 1 s the NVFP4 file
+/// at the 16 GB plan, whose 16,384-token span takes about 1.15 s, would fall
+/// to 4,096-token spans (a 65,536-token read about 15 s instead of 5.2 s); at
+/// 2 s both files keep the 16,384-token spans on the RTX 5090, so a request
+/// waits about 0.94 s and 1.15 s, as before (#946's table; 869-896 ms a span
+/// in #947's baseline), and a slower card, a 36-SM 16 GB one, takes wider
+/// spans than at 1 s.
+pub const DEFAULT_SOLO_WAIT_MS: u32 = 2000;
 
 /// `--reuse-prompt`'s default (GitHub #186, ADR 0029): on. Cross-request
 /// reuse is the owner's workload — an agent's tool loop re-sends its whole
@@ -510,11 +525,14 @@ pub struct Config {
     /// Below `prefill_chunk` it is refused when both are named, and otherwise
     /// runs as `prefill_chunk` (`runtime::EngineShape::solo_width`).
     pub prefill_chunk_solo: SoloWidth,
-    /// The bound on a short request's wait Qwen4-35B-A3B's `auto` solo width
-    /// is held to (`--model-prefill-chunk-solo-wait`, GitHub #935), in
-    /// percent of a prefill chunk's wait, at least 100
-    /// (`runtime::EngineShape::solo_widths`).
+    /// `--model-prefill-chunk-solo-wait` (GitHub #935), read by no load
+    /// since GitHub #954's review of #946 ([`RETIRED_SOLO_FALLBACK_PERCENT`]).
     pub prefill_chunk_solo_wait: u32,
+    /// The longest a span of a Qwen4-35B-A3B read under the `auto` solo
+    /// width is planned to take, in milliseconds
+    /// (`--model-prefill-solo-wait-ms`, GitHub #946): the most a request that
+    /// arrives during the read waits for it.
+    pub prefill_solo_wait_ms: u32,
     /// The **decode share** (`--model-decode-share`, GitHub #306): the
     /// percent of the model's time decoding lanes keep while a prompt
     /// prefills, 0-99. `None`: the model family's own.
@@ -700,6 +718,11 @@ pub struct Config {
     /// 12 and BF16 below it), whatever `prefill_dense_activations` says.
     /// Fixed for the life of the load; Qwen4-35B-A3B's alone.
     pub prefill_hc_activations: PrefillHcActivations,
+    /// Whether Qwen4-35B-A3B's prompt chunks attend their rows in pairs
+    /// (`--model-prefill-attention-pairs`, GitHub #949): `auto` by default,
+    /// the card's plan. Fixed for the life of the load; Qwen4-35B-A3B's
+    /// alone; one of the speed options.
+    pub prefill_attention_pairs: PrefillAttentionPairs,
     /// Media acquisition (`--media-allow-private-network`,
     /// `--media-cache-mib`, GitHub #179). Only nameable with vision on.
     pub media: MediaOptions,
@@ -1694,6 +1717,7 @@ fn derive(
         prefill_chunk: s.model.prefill_chunk,
         prefill_chunk_solo: s.model.prefill_chunk_solo,
         prefill_chunk_solo_wait: s.model.prefill_chunk_solo_wait,
+        prefill_solo_wait_ms: s.model.prefill_solo_wait_ms,
         decode_share_percent: s.model.decode_share,
         overtake_share_percent: s.model.overtake_share,
         overtake_max_passes: s.model.overtake_max_passes,
@@ -1766,6 +1790,7 @@ fn derive(
         prefill_dense_activations: s.model.prefill_dense_activations,
         prefill_dense_format: s.model.prefill_dense_format,
         prefill_hc_activations: s.model.prefill_hc_activations,
+        prefill_attention_pairs: s.model.prefill_attention_pairs,
         media,
         request_timeout_secs: s.server.request_timeout,
         stream_timeout_secs: s.server.stream_timeout,

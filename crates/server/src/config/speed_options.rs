@@ -64,6 +64,17 @@ pub const MEMBERS: &[Member] = &[
         runs_on: |_| true,
         changes: "the dense FP8 matrices are held in six bits",
     },
+    // GitHub #949: a prompt chunk's selected rows attended in pairs; `auto`,
+    // its default, already runs them on compute capability 12.0, until the
+    // spec's KLD verdict sets that default.
+    Member {
+        group: "model",
+        name: "prefill_attention_pairs",
+        families: &[ModelFamily::Qwen4_35bA3b],
+        on: "on",
+        runs_on: super::arch::runs_sm120a,
+        changes: "a prompt chunk's selected rows are attended in pairs",
+    },
 ];
 
 /// The switch's own field, `speed.options`.
@@ -170,6 +181,19 @@ impl SpeedOptions {
         self
     }
 
+    /// GitHub #949: the group as a load reports it, once the card's choice of the pairs is made (`runs`, what the
+    /// load runs, from the one place the choice is made): the pairs option, left `auto` by every source, says
+    /// `on` where the card's plan runs them and `off` where it does not, with the card's plan as its source. A
+    /// value any source wrote stays as it is.
+    pub fn resolved_pairs(mut self, runs: bool) -> Self {
+        for option in self.options.iter_mut().filter(|option| option.key == "model.prefill_attention_pairs" && option.value == "auto") {
+            option.value = if runs { "on" } else { "off" }.to_owned();
+            option.on = runs;
+            option.spelling = Some("the card's plan".to_owned());
+        }
+        self
+    }
+
     /// The load's `ignis.config.speed_options` line: the switch, how many of
     /// the options the model takes are on, each by name with its value and
     /// where it came from, and, while some are off, the switch that turns
@@ -262,5 +286,25 @@ mod tests {
         assert!(!trellis.options[0].on && trellis.options[0].value == "bf16");
         let named = SpeedOptions { options: vec![OptionState { value: "bf16".into(), ..auto("flag").options[0].clone() }], ..auto("flag") };
         assert_eq!(named.clone().resolved_dense(Fp8), named, "a value the operator wrote stays");
+    }
+
+    /// GitHub #949: a pairs option `auto` left to the card is said as what the card's plan runs, from the one
+    /// value the leaf resolved: on where the pairs run, off where not; an operator's own value is left as it is.
+    #[test]
+    fn an_auto_pairs_option_is_said_as_what_the_card_runs() {
+        let auto = |value: &str, source: &'static str| SpeedOptions {
+            family: Some(ModelFamily::Qwen4_35bA3b),
+            switch: false,
+            options: vec![OptionState { key: "model.prefill_attention_pairs".into(), value: value.into(), on: false, source, spelling: None }],
+        };
+        let blackwell = auto("auto", "default").resolved_pairs(true);
+        let option = &blackwell.options[0];
+        assert_eq!((option.value.as_str(), option.on, option.source), ("on", true, "default"));
+        assert!(blackwell.line().contains("on: model.prefill_attention_pairs on (the card's plan)"), "{}", blackwell.line());
+        let ampere = auto("auto", "default").resolved_pairs(false);
+        assert!(!ampere.options[0].on && ampere.options[0].value == "off");
+        assert!(ampere.line().contains("off: model.prefill_attention_pairs off (the card's plan)"), "{}", ampere.line());
+        let named = auto("off", "flag");
+        assert_eq!(named.clone().resolved_pairs(true), named, "a value the operator wrote stays");
     }
 }

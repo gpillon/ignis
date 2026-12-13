@@ -40,7 +40,7 @@ use ignis_artifact::{Device, Reader};
 use ignis_core::chain_timing::{self, Part};
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next::{build_residency, DeviceWeights, EngineOptions};
-use ignis_core::flash_next_counters::FlashNextCounterSource;
+use ignis_core::flash_next_counters::{FlashNextCounterSource, PrefillGraphCounters};
 use ignis_core::model_load::{self, Model as CoreModel};
 use ignis_core::ngram::NgramContext;
 use ignis_core::ngram_table::{GatherGate, NgramTable, PendingRows};
@@ -119,6 +119,10 @@ pub struct FlashNextSequence {
     /// drafts it would have; an MTP load's do not, and that round runs at
     /// extent 0.
     drafts: Vec<u32>,
+    /// GitHub #951: the tokens of this sequence's next span as the scheduler
+    /// named it for its next prefill ([`StepLeaf::next_span`]), taken by that
+    /// prefill; 0 for none.
+    next_span: u32,
 }
 
 impl FlashNextSequence {
@@ -348,16 +352,31 @@ impl FlashNextLeaf {
         Ok(())
     }
 
+    /// GitHub #951: what the load's prompt chunk graphs did, stored after
+    /// each span for the server's counters (`kernel/src/flash_next/prefill_graph.h`).
     /// GitHub #878: a prompt chunk whose graph failed ran eagerly, and so do
-    /// the load's later chunks (`kernel/src/flash_next/prefill_graph.h`): said
-    /// once, after the span it happened in, with why.
-    fn say_if_prefill_graphs_went_off(model: &FlashNextModel) {
+    /// the load's later chunks: said once, after the span it happened in,
+    /// with why.
+    fn note_prefill_graphs(&self, model: &FlashNextModel) {
         use std::sync::atomic::Ordering;
-        if model.prefill_graphs_off_said.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(graphs) = step::flash_next_prefill_graphs(&model.model, None) else { return };
-        if graphs.failed == 0 {
+        let Ok(graphs) = step::flash_next_prefill_graphs(&model.model, step::PrefillGraphsSwitch::Leave) else { return };
+        let nanos = |took: std::time::Duration| u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        self.counters.prefill_graphs().store(&PrefillGraphCounters {
+            graphed: graphs.graphed,
+            eager: graphs.eager,
+            failed: graphs.failed,
+            instantiated: graphs.instantiated,
+            updated: graphs.updated,
+            capture_nanos: nanos(graphs.capture),
+            update_nanos: nanos(graphs.update),
+            instantiate_nanos: nanos(graphs.instantiate),
+            ahead: graphs.ahead,
+            ahead_missed: graphs.ahead_missed,
+            ahead_nanos: nanos(graphs.ahead_time),
+            exec_bytes: graphs.exec_bytes,
+            peak_exec_bytes: graphs.peak_exec_bytes,
+        });
+        if graphs.failed == 0 || model.prefill_graphs_off_said.load(Ordering::Relaxed) {
             return;
         }
         model.prefill_graphs_off_said.store(true, Ordering::Relaxed);
@@ -625,6 +644,8 @@ impl FlashNextLeaf {
         out_logits: Option<&mut [f32]>,
     ) -> Result<f32, (&'static str, String)> {
         let mut context = sequence.context.clone();
+        // GitHub #951: the next span the scheduler named for this prefill, taken.
+        let next_span = std::mem::take(&mut sequence.next_span);
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let permitted: Vec<i32> = permitted.iter().map(|&t| t as i32).collect();
         let stop_ids = redirect_stop_ids(redirect.as_deref());
@@ -650,6 +671,7 @@ impl FlashNextLeaf {
             // the next prompt token.
             next_prompt_token,
             keeps_draw,
+            next_span,
             sampling_params(params),
             &permitted,
             step_redirect(redirect.as_deref(), &stop_ids),
@@ -660,7 +682,7 @@ impl FlashNextLeaf {
         )
         .map_err(|e| ("prefill", e))?;
         Self::ran_on_the_gpu(model);
-        Self::say_if_prefill_graphs_went_off(model);
+        self.note_prefill_graphs(model);
         sequence.context = context;
         sequence.drafts.clear();
         if let Some(redirect) = redirect.as_deref_mut() {
@@ -881,7 +903,12 @@ impl StepLeaf for FlashNextLeaf {
         let seq = model.pool.alloc(context_tokens).map_err(|e| leaf_error("seq alloc", e))?;
         // Safety: as CudaLeaf's -- `RuntimeCompute` releases every live
         // sequence before its `Arc<Model<L>>` (and so the pool) can drop.
-        Ok(FlashNextSequence { seq: unsafe { seq.into_static() }, context: self.table.new_context(), drafts: Vec::new() })
+        Ok(FlashNextSequence {
+            seq: unsafe { seq.into_static() },
+            context: self.table.new_context(),
+            drafts: Vec::new(),
+            next_span: 0,
+        })
     }
 
     fn release_sequence(&self, _model: &Self::Model, _sequence: Self::Sequence) {}
@@ -897,7 +924,12 @@ impl StepLeaf for FlashNextLeaf {
             .alloc_shared(context_tokens, &prefix.prefix)
             .map_err(|e| leaf_error("shared sequence alloc", e))?;
         // Safety: as `allocate_sequence`'s.
-        Ok(FlashNextSequence { seq: unsafe { seq.into_static() }, context: prefix.context.clone(), drafts: Vec::new() })
+        Ok(FlashNextSequence {
+            seq: unsafe { seq.into_static() },
+            context: prefix.context.clone(),
+            drafts: Vec::new(),
+            next_span: 0,
+        })
     }
 
     fn publish_prefix(
@@ -953,6 +985,7 @@ impl StepLeaf for FlashNextLeaf {
             seq: unsafe { seq.into_static() },
             context: checkpoint.context.clone(),
             drafts: Vec::new(),
+            next_span: 0,
         };
         Ok((sequence, micros.round().max(0.0) as u64))
     }
@@ -1003,6 +1036,10 @@ impl StepLeaf for FlashNextLeaf {
             self.dflash2_hash,
             self.layout_version.get().copied().unwrap_or(0),
         )
+    }
+
+    fn next_span(&self, sequence: &mut Self::Sequence, tokens: u32) {
+        sequence.next_span = tokens;
     }
 
     fn prefill(

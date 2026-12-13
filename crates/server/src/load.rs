@@ -815,13 +815,20 @@ fn cuda_scheduler_for(
         );
     }
     // GitHub #489: the solo width as configured and as the load resolved it.
+    // GitHub #946: and the bound Qwen4-35B-A3B's `auto` adapts each span within.
+    let solo_wait_ms = shape
+        .solo_read(family, config.prefill_chunk_solo == crate::config::SoloWidth::Auto)
+        .and_then(|read| read.adapt)
+        .map(|adapt| adapt.wait.as_millis() as u64);
+    let solo_text = shape.solo_text(config.prefill_chunk_solo);
     tracing::info!(
         name: "ignis.runtime.prefill_chunk_solo",
         prefill_chunk_solo = %config.prefill_chunk_solo,
         width = shape.solo_width(),
         prefill_chunk = shape.prefill_chunk,
+        solo_wait_ms,
         "{}",
-        shape.solo_text(config.prefill_chunk_solo)
+        solo_wait_ms.map_or(solo_text.clone(), |ms| format!("{solo_text}, each span within {ms} ms"))
     );
     tracing::info!(
         name: "ignis.model.loaded",

@@ -202,6 +202,12 @@ struct Linear {
   // the FP8 route (the head's spare bytes, program.cu); null for the head itself, whose calls past
   // them run the form's GEMV in launches of its rows.
   void *stage = nullptr;
+  // GitHub #957, F6RowScale only: the form's E4M3 codes staged once at load (an FP8 row-scale payload,
+  // the rounded codes ignis_f6_to_fp8 writes) in bytes no weight reads, a six-bit payload's unread tail
+  // or the head's past the stages (bind.cu's place_f6_stages), which every call past the GEMV's rows
+  // reads instead of staging the codes at `stage`; null where none fits, the call staging them as
+  // before.
+  const void *staged = nullptr;
   // GitHub #942: on a load whose prompt runs INT8 by INT8, the matrix's INT8 copy (ignis_dense_
   // prefill.h's row-scale matrices, converted once at load from the FP8 or six-bit codes), which a
   // prompt call that takes 8-bit activations runs on in place of the FP8 route; null otherwise.
@@ -220,9 +226,13 @@ struct Linear {
 // weight with an INT8 copy (Linear::int8), x quantized per token to INT8 in the same scratch bytes
 // and the dense prefill's integer GEMM on the copy (ignis_dense_rowscale_gemm), every card's route
 // below compute capability 12; every other call, and every call without it, runs the route above.
+// GitHub #960: with `codes` (of w.cols columns), a call that takes FP8 activations reads the codes
+// and scales x's producer wrote, ignis_image_quantize_tokens' bytes of x, and quantizes nothing; the
+// INT8 route and every other call ignore them.
+struct Fp8Activations;
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
-                  bool fp8_activations = false);
+                  bool fp8_activations = false, const Fp8Activations *codes = nullptr);
 
 // GitHub #880: the prompt chunk's FP8 row-scale matrices that run faster on FP8 activations (the W8A8
 // GEMM's tile: 256 outputs by 128 rows), from #880's bench of a chunk's matrices served against the
@@ -244,11 +254,34 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 inline constexpr int32_t kFp8ActivationsMinOutputs = 1024;
 
 // GitHub #880: whether a call of `rows` rows of `w` takes FP8 activations where its call asks for
-// them (above); GitHub #881: a six-bit matrix with a stage too, its codes staged first.
+// them (above); GitHub #881: a six-bit matrix with a stage too, its codes staged first (GitHub #957:
+// or staged once at load).
 inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
-  return (w.format == WeightFormat::Fp8RowScale || (w.format == WeightFormat::F6RowScale && w.stage != nullptr)) &&
+  return (w.format == WeightFormat::Fp8RowScale ||
+          (w.format == WeightFormat::F6RowScale && (w.stage != nullptr || w.staged != nullptr))) &&
          w.rows >= kFp8ActivationsMinOutputs && rows > IGNIS_FP8_GEMV_MAX_TOKENS;
 }
+
+// GitHub #957, round 2: the measurement switch IGNIS_FP8_W8A8_PERSISTENT (process_environment.h), read at
+// each Qwen4-35B-A3B load whose prompt runs FP8 activations (read_fp8_route_switches) and kept for its
+// calls (the review of spec #954: no call reads the environment): unset or `1`, a call runs the W8A8
+// GEMM's persistent form where the device
+// picks it (ignis_image_gemm.h's IGNIS_IMAGE_TILE_PICK); `0`, the tile of a grid of one CTA a tile that
+// picked before (IGNIS_IMAGE_TILE_PICK_GRID). The same bytes either way. Throws std::invalid_argument,
+// naming the variable, on any other value: the load's read refuses it.
+bool fp8_persistent_switch();
+
+// GitHub #957, round 3: the measurement switch IGNIS_FP8_W8A8_F6_LOADER (process_environment.h), read and
+// kept as fp8_persistent_switch is: `1`, a six-bit matrix staged per call (Linear::stage) whose FP8-activation call
+// the device gives the persistent form has its codes decoded by that GEMM's loading warps
+// (ignis_image_gemm_w8a8_f6), no stage written; unset or `0`, staged on every call (ignis_f6_to_fp8) as
+// before, the faster (the timed session of 2026-12-11: the decode 1.4 times the staged chunk's time). The
+// same bytes either way. Throws std::invalid_argument, naming the variable, on any other value.
+bool fp8_f6_loader_switch();
+
+// Reads both switches again and keeps them (a load; a test that changes one between calls). Throws
+// std::invalid_argument, naming the variable, on a value neither knows; what each kept before stays.
+void read_fp8_route_switches();
 
 // GitHub #880: the scratch a call of `rows` rows of `cols` inputs takes on FP8 activations: the E4M3
 // codes [rows][cols] and the fp32 scales [rows], each in a 256-byte allocation of the arena.
@@ -257,6 +290,19 @@ inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
   return up(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols)) +
          up(static_cast<std::size_t>(rows) * sizeof(float));
 }
+
+// GitHub #960 (spec #954): a prompt chunk's FP8 activations as the kernel that writes the activations
+// wrote them, in place of a pass that reads them back: per token, ignis_image_quantize_tokens' E4M3
+// codes and fp32 scale of the BF16 values the producer writes (or would write), byte for byte. The
+// producers: the hyper-connection mix's 8-bit up product (x, the GDN's qkv and z, the attention's
+// query and the shared expert read it), the GDN's gated norm (its out projection's), the attention's
+// output gate (its o projection's).
+struct Fp8Activations {
+  uint8_t *codes = nullptr;  // [rows][cols], 16-byte aligned
+  float *scales = nullptr;   // [rows]
+  int32_t cols = 0;
+};
+
 
 // GitHub #941 (spec #937): whether a prompt load's FP8 activations run, from the load option's code
 // (ignis_model.h's enum ignis_prefill_dense_activations) and the card's compute capability major.
@@ -309,10 +355,16 @@ std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate)
 // `shared` fp32 [tokens][hidden], both products on the tile the device's SM count gives the call.
 // Each row's bytes are its own whatever call holds it, and the route's as first built (GitHub #941).
 // Its launches after the first are programmatic dependents of the one before (pdl_launch.cuh).
-// 0, or -1 with fn_set_error. [shared_fp8.cu]
+// GitHub #960: with `x_quantized`, the workspace's x codes and scales (shared_fp8_x) already hold x's,
+// written by x's producer: x is not quantized, and the gate and up launch, the chain's first, is an
+// ordinary one. 0, or -1 with fn_set_error. [shared_fp8.cu]
 int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
                              const void *x, int32_t tokens, void *workspace, void *h, float *shared,
-                             cudaStream_t stream);
+                             cudaStream_t stream, bool x_quantized = false);
+
+// GitHub #960: where fn_shared_expert_fp8's workspace holds x's codes and scales for a call of `tokens`
+// rows, so x's producer writes them there. [shared_fp8.cu]
+Fp8Activations shared_fp8_x(void *workspace, int32_t tokens, int32_t hidden);
 
 // GitHub #941: ignis_image_quantize_tokens' per-token E4M3 codes and scales of x BF16 [tokens][cols],
 // bit for bit, with each thread holding 8 of a row's values and 256 / (cols / 8) rows a CTA (the
@@ -332,6 +384,12 @@ int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int
                           cudaStream_t stream, int32_t launch_rows = 0,
                           WeightFormat format = WeightFormat::Fp8RowScale);
 
+// GitHub #956: FP8 row-scale linears of one x in one tensor-core launch past the GEMV's rows, BF16
+// out (ignis_fp8_linear_segments: each segment's y the bytes its own fn_linear call writes), for
+// the linears prompt_groupable takes. 0, or -1 with fn_set_error. [linear.cu]
+int32_t fn_linear_segments(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
+                           cudaStream_t stream);
+
 // GitHub #881: whether `ls` share one format a grouped launch takes (FP8 row-scale, or the six-bit
 // form), the format then the first's.
 inline bool groupable(std::initializer_list<const Linear *> ls) {
@@ -339,6 +397,21 @@ inline bool groupable(std::initializer_list<const Linear *> ls) {
   if (f != WeightFormat::Fp8RowScale && f != WeightFormat::F6RowScale) return false;
   for (const Linear *l : ls) {
     if (l->format != f) return false;
+  }
+  return true;
+}
+
+// GitHub #956: whether a prompt call's linears of one x run as one tensor-core launch
+// (fn_linear_segments): each FP8 row-scale (a six-bit one's codes are staged where every six-bit
+// matrix of the load stages them, one at a time), past the GEMV's rows, outside a verify call's
+// launches of rows (launch_rows), and none on 8-bit activations (fp8_activations and
+// takes_fp8_activations: such a matrix keeps its own route), so that each one runs on the route its
+// own fn_linear call takes.
+inline bool prompt_groupable(std::initializer_list<const Linear *> ls, int32_t rows, int32_t launch_rows,
+                             bool fp8_activations) {
+  if (rows <= IGNIS_FP8_GEMV_MAX_TOKENS || launch_rows > 0) return false;
+  for (const Linear *l : ls) {
+    if (l->format != WeightFormat::Fp8RowScale || (fp8_activations && takes_fp8_activations(*l, rows))) return false;
   }
   return true;
 }
@@ -435,6 +508,12 @@ struct MoeWeights {
   // E4M3 codes (the head's spare bytes past the linears' stage, program.cu): gate, up, then down.
   bool shared_f6 = false;
   void *shared_stage = nullptr;
+  // GitHub #957: the three's E4M3 codes staged once at load where bytes no weight reads hold them
+  // (Linear::staged's), each null where none fits: gate, up, down. With all three, a call past the
+  // GEMV's rows reads them and stages nothing; otherwise it stages the three at `shared_stage`.
+  const void *shared_gate_staged = nullptr;
+  const void *shared_up_staged = nullptr;
+  const void *shared_down_staged = nullptr;
   // GitHub #942: on a load whose prompt runs INT8 by INT8, the INT8 copies (int8_prompt.h) of gate
   // above up [2 shared_intermediate, hidden] and of down; null otherwise.
   const void *shared_gate_up_int8 = nullptr;
@@ -532,10 +611,11 @@ struct Batch {
   // capability 12.0 or more (FlashNextModel::prompt_indexer_mma, kernel/src/full_rate.h); false on
   // every other call (a round, a verify pass, the MTP head's), whose scores keep the CUDA cores' route.
   bool indexer_mma = false;
-  // HOST: GitHub #932, whether a listed prompt call's sparse attention attends its rows in pairs
-  // (qsa_sparse.h attend_prompt, PromptForm::Pairs): a Qwen4-35B-A3B prompt chunk's of the trunk
-  // under the load's IGNIS_FN_PROMPT_PAIRS (FlashNextModel::prompt_pairs); false on every other call.
-  bool prompt_pairs = false;
+  // HOST: GitHub #949, the rows a listed prompt call's sparse attention groups to gather each listed key
+  // once for them (qsa_sparse.h attend_prompt: PromptForm::Union for 2, Rows for 4 and 8): 2, 4 or 8 on a Qwen4-35B-A3B prompt
+  // chunk of the trunk under the load's choice (FlashNextModel::prompt_union_rows); 1 or 0, one row at a
+  // time, on every other call.
+  int32_t prompt_union_rows = 0;
   // HOST: GitHub #933, whether the call's GDN layers run ignis's own GDN prefill
   // (kernel/src/gdn_prefill.h) where it takes the call, one lane of gdn_prefill::kMinTokens tokens
   // or more: a prompt chunk's under the load's route (ignis_model::gdn_prefill_ours); false on
@@ -557,6 +637,12 @@ struct Batch {
   // load's choice (FlashNextModel::prompt_hc); Off on every other call (a round, a verify pass, the
   // MTP head's).
   PromptEightBit hc_eight_bit = PromptEightBit::Off;
+  // HOST: GitHub #960, whether the call's products on FP8 activations read the codes their
+  // activations' producer wrote (Fp8Activations: the mix's up product, the GDN's gated norm, the
+  // attention's gate) where it writes them, rather than quantizing in a pass of their own: a prompt
+  // chunk's of the trunk unless the load's IGNIS_PREFILL_PRODUCER_CODES=0 says otherwise
+  // (FlashNextModel::producer_codes); false on every other call. The same bytes either way.
+  bool producer_codes = false;
   int32_t rows() const { return lanes * tokens; }
 };
 
@@ -628,10 +714,12 @@ struct Context {
 
 // [S2] One GDN layer's core: y = out_proj(gated_norm(recurrence(conv(qkv)),
 // sigmoid(z))) for x (the layer's HC mix), updating the lanes' conv taps and
-// recurrent state of GDN layer `gdn_ordinal`. x, y: BF16 [rows][hidden].
+// recurrent state of GDN layer `gdn_ordinal`. x, y: BF16 [rows][hidden]. GitHub #960: `x_codes`, x's
+// FP8 activations as the mix wrote them (or null), which the qkv and z projections read where they
+// take FP8 activations.
 int32_t fn_gdn_layer(const Context &ctx, int32_t gdn_ordinal, const GdnWeights &w,
                      const Batch &batch, const void *x, void *y,
-                     ninfer::DeviceArena &scratch, cudaStream_t stream);
+                     ninfer::DeviceArena &scratch, cudaStream_t stream, const Fp8Activations *x_codes = nullptr);
 std::size_t fn_gdn_layer_scratch_bytes(const Geometry &g, int32_t rows);
 
 // The tokens one query row attends to, written by fn_indexer_select:
@@ -677,10 +765,12 @@ int32_t fn_indexer_keys(const Context &ctx, int32_t attn_ordinal, const IndexerW
 // tokens -- or causally over every visible token when selection.dense
 // (GQA q_heads / kv_heads; hq-e8-2b rows decoded into a BF16 scratch of at
 // most selection_width rows per lane first -- coordinator, 2026-10-05) --
-// times sigmoid(gate), o_proj. x, y: BF16 [rows][hidden].
+// times sigmoid(gate), o_proj. x, y: BF16 [rows][hidden]. GitHub #960: `x_codes`, x's FP8
+// activations as the mix wrote them (or null), which the query projection reads where it takes FP8
+// activations.
 int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w,
                          const Batch &batch, const void *x, const Selection &selection, void *y,
-                         ninfer::DeviceArena &scratch, cudaStream_t stream);
+                         ninfer::DeviceArena &scratch, cudaStream_t stream, const Fp8Activations *x_codes = nullptr);
 // `listed_rows`: the rows a decode or verify call decodes its listed hq rows for (at most `rows`):
 // a decode round's lanes or a verify round's columns, the load's widest. `launch_rows`: a verify
 // round's of `rows` rows (heads.h's verify_launch_rows; GitHub #838), else 0.

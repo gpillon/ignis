@@ -6,6 +6,7 @@
 // under both routes does) does not reach.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <initializer_list>
 #include <stdexcept>
@@ -38,6 +39,33 @@ Value named_switch(const char *name, Value unset,
   }
   throw std::invalid_argument(std::string(name) + " is " + expected + ", not `" + named + "`");
 }
+
+// The review of spec #954: a measurement switch read at a load and kept, so no launch reads the
+// environment. `get` the value the last read kept (an atomic load; a first get before any read reads
+// it then); `read` parses the environment again (`parse`, a named_switch) and keeps its value, throwing
+// as it does, the value kept before left as it was. A model load reads its switches, and so does a test
+// that changes one between its calls.
+template <class Value>
+class KeptSwitch {
+ public:
+  using Parse = Value (*)();
+  explicit KeptSwitch(Parse parse) : parse_(parse) {}
+  Value get() {
+    if (!kept_.load(std::memory_order_acquire)) return read();
+    return value_.load(std::memory_order_relaxed);
+  }
+  Value read() {
+    const Value value = parse_();
+    value_.store(value, std::memory_order_relaxed);
+    kept_.store(true, std::memory_order_release);
+    return value;
+  }
+
+ private:
+  Parse parse_;
+  std::atomic<Value> value_{};
+  std::atomic<bool> kept_{false};
+};
 
 // What a measurement switch of the leaf names at a load: unset (or empty), `ours` or `vendored`.
 enum class RouteSwitch { Unset, Ours, Vendored };

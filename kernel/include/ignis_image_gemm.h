@@ -88,12 +88,24 @@ uint64_t ignis_image_gemm_tile16_launches(void);
 #define IGNIS_IMAGE_TILE_128X128 0u /* 8 warps, 48 KiB, two CTAs an SM */
 #define IGNIS_IMAGE_TILE_64X64 1u   /* 4 warps, 32 KiB, three */
 #define IGNIS_IMAGE_TILE_32X64 2u   /* 4 warps, 24 KiB, four */
-#define IGNIS_IMAGE_TILE_128X256 3u /* the default tile, 8 warps, 96 KiB, one: run when named, never picked */
+#define IGNIS_IMAGE_TILE_128X256 3u /* the default tile, 8 warps, 96 KiB, one: a long plain product's (below) */
 /* GitHub #941, round 2: 128-byte stages, for a CTA alone on its SM. */
 #define IGNIS_IMAGE_TILE_128X128_K128 4u /* 8 warps, 96 KiB, one */
 #define IGNIS_IMAGE_TILE_128X112_K128 5u /* 8 warps, 90 KiB, one */
-#define IGNIS_IMAGE_TILE_COUNT 6u
+/* GitHub #957, round 2: a plain product (one weight, BF16 or fp32 out; not the SwiGLU) in the persistent
+ * form: one CTA an SM walks the call's tiles of 128 tokens x up to 256 outputs, 8 warps multiplying
+ * and the loads of 64-byte stages into a ring as deep as the SM's shared memory holds (4 stages, 98 KiB,
+ * on an RTX 50 card), the next tile's loads under this one's stores (GitHub #957, round 3: TMA boxes one
+ * thread issues; 4 warps' 16-byte copies under the measurement switch IGNIS_FP8_W8A8_TMA=0). In stride: the tiles of the
+ * default tile's grid, a CTA every grid-th; balanced: each CTA an equal share of the call's 32-output
+ * slabs. The same bits as every other tile. */
+#define IGNIS_IMAGE_TILE_PERSISTENT 6u
+#define IGNIS_IMAGE_TILE_PERSISTENT_BALANCED 7u
+#define IGNIS_IMAGE_TILE_COUNT 8u
 #define IGNIS_IMAGE_TILE_PICK 0xFFFFFFFFu /* the tile ignis_image_gemm_pick_tile gives the device */
+/* GitHub #957, round 2: the tile IGNIS_IMAGE_TILE_PICK gives the device among those a grid of one CTA a
+ * tile launches (never a persistent one): the measurement switch IGNIS_FP8_W8A8_PERSISTENT=0's. */
+#define IGNIS_IMAGE_TILE_PICK_GRID 0xFFFFFFFEu
 
 /* The tile of a call of `tokens` tokens and `rows` output rows on a card of `sms` SMs: the largest
  * of 128 x 128, 64 x 64 and 32 x 64 no taller than twice the tokens whose grid gives the SMs at
@@ -101,6 +113,16 @@ uint64_t ignis_image_gemm_tile16_launches(void);
  * that is 128 x 128 and its grid no more CTAs than SMs, 128-byte stages: 128 x 112 where its grid
  * is no more CTAs than SMs either, else 128 x 128. */
 uint32_t ignis_image_gemm_pick_tile(uint32_t sms, uint32_t tokens, uint32_t rows);
+
+/* GitHub #957 (spec #954): the tile IGNIS_IMAGE_TILE_PICK gives a plain product (one weight, BF16 or
+ * fp32 out: ignis_image_gemm_w8a8_sized, ignis_image_gemm_w8a8_tiled) of at least
+ * IGNIS_IMAGE_GEMM_LONG_INPUTS inputs, `tokens` tokens and `rows` output rows on `sms` SMs: the
+ * default tile, no taller than twice the tokens, where its grid gives the SMs at least 0.6 CTA each;
+ * there 128 x 128 on 128-byte stages instead where its grid's last round fills the SMs at least 1.1
+ * times as well (a round's fill: its tiles over the rounds' slots); else ignis_image_gemm_pick_tile's.
+ * A shorter product, and the SwiGLU, take ignis_image_gemm_pick_tile's. */
+#define IGNIS_IMAGE_GEMM_LONG_INPUTS 2048u
+uint32_t ignis_image_gemm_pick_tile_long(uint32_t sms, uint32_t tokens, uint32_t rows);
 
 /* y fp32 [tokens][rows] = ignis_image_gemm_w8a8's product of one row-scale weight, on tile `tile`
  * (an IGNIS_IMAGE_TILE_* or IGNIS_IMAGE_TILE_PICK), its shape and alignment rules; a 128-byte-stage
@@ -112,10 +134,34 @@ int32_t ignis_image_gemm_w8a8_tiled(const void *weight, uint32_t rows, uint32_t 
                                     const float *scales, uint32_t tokens, float *y, uint32_t tile, uint32_t dependent,
                                     void *stream);
 
+/* GitHub #957 (spec #954): ignis_image_gemm_w8a8 (y BF16, or fp32 with `y_f32` nonzero, its shape and
+ * alignment rules) on tile `tile` as ignis_image_gemm_w8a8_tiled takes it, `dependent` as there: the
+ * same bytes as ignis_image_gemm_w8a8 on every tile. Qwen4-35B-A3B's five dense prompt products.
+ * GitHub #957, round 2: IGNIS_IMAGE_TILE_PICK gives a product of at least IGNIS_IMAGE_GEMM_LONG_INPUTS
+ * inputs, where ignis_image_gemm_pick_tile_long's own rule takes it, the persistent form on a card whose
+ * shared memory holds its ring: balanced where each CTA's share is at least 16 slabs, else in stride;
+ * IGNIS_IMAGE_TILE_PICK_GRID ignis_image_gemm_pick_tile_long's tile there. */
+int32_t ignis_image_gemm_w8a8_sized(const void *weight, uint32_t rows, uint32_t cols, const void *codes,
+                                    const float *scales, uint32_t tokens, void *y, uint32_t y_f32, uint32_t tile,
+                                    uint32_t dependent, void *stream);
+
+/* GitHub #957, round 3: ignis_image_gemm_w8a8_sized's product (y BF16, or fp32 with `y_f32` nonzero;
+ * `dependent` as there) of a weight in the six-bit form (ignis_f6_linear.h: `form` [rows][cols],
+ * ignis_f6_admits' shapes) on the persistent form, its loading warps decoding each stage's codes as
+ * ignis_f6_to_fp8 writes them: the bytes ignis_image_gemm_w8a8_sized writes from ignis_f6_to_fp8's
+ * payload, with no staged copy of the matrix. `tile`: IGNIS_IMAGE_TILE_PERSISTENT or _BALANCED, or
+ * IGNIS_IMAGE_TILE_PICK (or _PICK_GRID), which take the persistent tile ignis_image_gemm_w8a8_sized's
+ * pick gives the call; where it gives another tile, IGNIS_IMAGE_GEMM_F6_NOT_TAKEN, nothing launched: the
+ * caller stages the codes (ignis_f6_to_fp8) and calls ignis_image_gemm_w8a8_sized. */
+#define IGNIS_IMAGE_GEMM_F6_NOT_TAKEN 1
+int32_t ignis_image_gemm_w8a8_f6(const void *form, uint32_t rows, uint32_t cols, const void *codes,
+                                 const float *scales, uint32_t tokens, void *y, uint32_t y_f32, uint32_t tile,
+                                 uint32_t dependent, void *stream);
+
 /* h BF16 [tokens][rows] = BF16(silu(g) * u), silu(g) = g / (1 + e^-g), g and u the fp32 products
  * ignis_image_gemm_w8a8 computes of the row-scale `gate` and `up` [rows][cols] (the SwiGLU in the
  * epilogue: no fp32 product is written), on tile `tile` (its output rows count gate's and up's),
- * `dependent` as ignis_image_gemm_w8a8_tiled's. */
+ * `dependent` as ignis_image_gemm_w8a8_tiled's. A persistent tile named is refused (GitHub #957). */
 int32_t ignis_image_gemm_w8a8_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols,
                                      const void *codes, const float *scales, uint32_t tokens, void *h, uint32_t tile,
                                      uint32_t dependent, void *stream);

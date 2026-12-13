@@ -343,6 +343,15 @@ add_executable(ignis_kernel_verify_return_test test_verify_return.cpp)
 target_include_directories(ignis_kernel_verify_return_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 add_test(NAME ignis_kernel_verify_return_test COMMAND ignis_kernel_verify_return_test)
 
+# GitHub #955 (spec #954): OURS -- the launch plans of the prompt kernels spec #954 changes
+# (kernel/src/launch_plan.h), each a pure function of the device record, held on the RTX 5090 and on a
+# 36-SM card with 32 MiB of L2. Header-only and linked against nothing, like the verify return's test
+# above, so it runs while another process holds the card, and on a host with none.
+add_executable(ignis_kernel_launch_plan_test test_launch_plan.cpp)
+target_include_directories(ignis_kernel_launch_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME ignis_kernel_launch_plan_test COMMAND ignis_kernel_launch_plan_test)
+
 # P4-03 (GitHub #119): the hq-e8-2b row codec's own op-level oracle. It was
 # FOUND in the reference at `tools/test_kv/`, not `tests/ops/` — that is why
 # no hq arm existed in the vendored `test_gqa_attention.cpp` (P1-15, GitHub
@@ -1021,6 +1030,10 @@ foreach(mode IN ITEMS decode prefill decode-id prefill-id decode-nan prefill-nan
   add_test(NAME ignis_kernel_moe_slot_trap_${mode}_test COMMAND ignis_kernel_moe_slot_trap_test ${mode})
   add_test(NAME ignis_kernel_moe_slot_trap_qwen4_${mode}_test COMMAND ignis_kernel_moe_slot_trap_qwen4_test ${mode})
 endforeach()
+# GitHub #959: the W8A8 route's split kernels, Qwen4-35B-A3B's set alone.
+foreach(mode IN ITEMS prefill-w8a8split prefill-id-w8a8split prefill-nan-w8a8split)
+  add_test(NAME ignis_kernel_moe_slot_trap_qwen4_${mode}_test COMMAND ignis_kernel_moe_slot_trap_qwen4_test ${mode})
+endforeach()
 # The decode route's other implementations (IGNIS_MOE_DECODE_CLUSTERS, one thread-block cluster
 # per expert; IGNIS_MOE_DECODE_REGISTERS, the ticket kernel before #306; IGNIS_MOE_DECODE_SELECTED,
 # its units on each expert's selecting tokens only, GitHub #824) held to the same tests as
@@ -1104,6 +1117,12 @@ target_link_libraries(ignis_kernel_moe_bench PRIVATE ignis_kernel ignis_vendor)
 add_executable(ignis_kernel_moe_bench_qwen4 bench_moe.cu)
 target_compile_definitions(ignis_kernel_moe_bench_qwen4 PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_link_libraries(ignis_kernel_moe_bench_qwen4 PRIVATE ignis_kernel ignis_vendor)
+# GitHub #959: the split gate/up's producer-rate probe, the split tile's producer loop with the
+# kernel's conditions added one at a time. A tool and NOT a CTest; timing wants the card to itself.
+add_executable(ignis_kernel_moe_split_producer_bench bench_moe_split_producer.cu)
+target_include_directories(ignis_kernel_moe_split_producer_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_moe_split_producer_bench PRIVATE CUDA::cudart)
+set_target_properties(ignis_kernel_moe_split_producer_bench PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 # GitHub #849: Qwen4-35B-A3B's NVFP4 decode kernel against the trellis one on one layer's real
 # records of each file and real routing, per call, from the DRAM and from the L2. A tool and NOT a
 # CTest; timing wants the card to itself.
@@ -1189,6 +1208,14 @@ target_link_libraries(ignis_kernel_flash_next_prompt_fp8_test PRIVATE ignis_kern
 add_test(NAME ignis_kernel_flash_next_prompt_fp8_test COMMAND ignis_kernel_flash_next_prompt_fp8_test)
 set_target_properties(ignis_kernel_flash_next_prompt_fp8_test PROPERTIES CUDA_ARCHITECTURES
                       "${IGNIS_SM120A_ARCHITECTURES}")
+# Their timed sessions and profiler runs (GitHub #941, #957, #960), each named by its environment
+# variable: a tool, NOT a CTest (the review of spec #954 moved them out of the test above).
+add_executable(ignis_kernel_flash_next_prompt_fp8_bench bench_flash_next_prompt_fp8.cu)
+target_include_directories(ignis_kernel_flash_next_prompt_fp8_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_prompt_fp8_bench PRIVATE ignis_kernel ignis_vendor)
+set_target_properties(ignis_kernel_flash_next_prompt_fp8_bench PROPERTIES CUDA_ARCHITECTURES
+                      "${IGNIS_SM120A_ARCHITECTURES}")
 # The hyper-connection mix and inject (kernel/src/flash_next/hc.cu) against a
 # BF16-rounding fp64 reference of the checkpoint's module. GPU.
 add_executable(ignis_kernel_flash_next_hc_test test_flash_next_hc.cu)
@@ -1236,6 +1263,10 @@ add_executable(ignis_kernel_flash_next_indexer_prompt_bench bench_flash_next_ind
 target_include_directories(ignis_kernel_flash_next_indexer_prompt_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_indexer_prompt_bench PRIVATE ignis_kernel ignis_vendor)
+# A prompt chunk graph's first launch with the n-gram gate's host node in it, uploaded or not, against
+# its second and one without the node (GitHub #951): a tool, NOT a CTest.
+add_executable(ignis_kernel_prefill_graph_launch_bench bench_prefill_graph_launch.cu)
+target_link_libraries(ignis_kernel_prefill_graph_launch_bench PRIVATE CUDA::cudart)
 # The GDN and the QSA attention layer at one model's geometry, timed, with a digest of their bits
 # (GitHub #799): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_layers_bench bench_flash_next_layers.cu)
@@ -1261,6 +1292,11 @@ add_executable(ignis_kernel_fp8_prefill_bench bench_fp8_prefill.cu)
 # GitHub #942's lever: int8-split plans through the dense prefill's internal seam.
 target_include_directories(ignis_kernel_fp8_prefill_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_fp8_prefill_bench PRIVATE ignis_kernel ignis_vendor)
+# GitHub #956, round 3: the probe of the persistent, warp-specialised 16-bit dense GEMM's K loop on the
+# dense products' shapes (setmaxnreg, TMA: the sm_120a set's): a tool, NOT a CTest.
+add_executable(ignis_bf16_persistent_probe bench_bf16_persistent_probe.cu)
+target_link_libraries(ignis_bf16_persistent_probe PRIVATE ignis_kernel ignis_vendor)
+set_target_properties(ignis_bf16_persistent_probe PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 # The token embedding and the head (kernel/src/flash_next/embed_head.cu). GPU.
 add_executable(ignis_kernel_flash_next_embed_head_test test_flash_next_embed_head.cu)
 target_include_directories(ignis_kernel_flash_next_embed_head_test

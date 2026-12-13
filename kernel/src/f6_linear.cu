@@ -18,6 +18,7 @@
 #include "ignis_f6_linear.h"
 
 #include "f6_rows.cuh"
+#include "launch_plan.h"
 #include "moe_common.cuh"
 #include "pdl_launch.cuh"
 
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 
 namespace {
 
@@ -150,16 +152,7 @@ __global__ void to_fp8_kernel(const uint8_t *__restrict__ form, int rows, int co
     v.nib = *reinterpret_cast<const uint2 *>(rec + 8 * j);
     v.crumb = *reinterpret_cast<const uint32_t *>(rec + cols / 2 + 4 * j);
     v.shift = rec[cols / 4 * 3 + j / 2];
-    float2 w[8];
-    f6::decode(v, j, w);
-    uint32_t out[4];
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      const uint32_t lo = __nv_cvt_float2_to_fp8x2(w[2 * p], __NV_SATFINITE, __NV_E4M3);
-      const uint32_t hi = __nv_cvt_float2_to_fp8x2(w[2 * p + 1], __NV_SATFINITE, __NV_E4M3);
-      out[p] = (lo & 0xFFFFu) | (hi << 16);
-    }
-    *reinterpret_cast<uint4 *>(codes + r * cols + 16 * j) = make_uint4(out[0], out[1], out[2], out[3]);
+    *reinterpret_cast<uint4 *>(codes + r * cols + 16 * j) = f6::to_e4m3(v, j);
   }
 }
 
@@ -181,9 +174,14 @@ F6Weight f6_weight(const void *payload, uint32_t rows, uint32_t cols) {
 struct Segments {
   F6Weight w[IGNIS_FP8_MAX_SEGMENTS];
   int first[IGNIS_FP8_MAX_SEGMENTS + 1];
+  int unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   void *y[IGNIS_FP8_MAX_SEGMENTS];
   int count;
+  int unused1 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<F6Weight> &&
+                  std::has_unique_object_representations_v<Segments>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // fp8_gemv_paired_sized_kernel on the form: CHUNKS (1, 2, 4 or 8) bounds a lane's chunks
 // (cols <= CHUNKS * 512).
@@ -269,18 +267,7 @@ int chunks_for(uint32_t cols) {
   return need <= 1 ? 1 : need <= 2 ? 2 : need <= 4 ? 4 : 8;
 }
 
-constexpr int kSmDevices = 64;
-std::atomic<int> g_sms[kSmDevices];
-
-int sm_count() {
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kSmDevices) return 0;
-  int sms = g_sms[device].load(std::memory_order_relaxed);
-  if (sms == 0 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess) {
-    g_sms[device].store(sms, std::memory_order_relaxed);
-  }
-  return sms;
-}
+static_assert(kPairWarps == ignis::launch_plan::kPairedGemvWarps, "launch_plan.h kPairedGemvWarps");
 
 template <int MODE, int TOK>
 cudaError_t launch_tok(int chunks, dim3 grid, dim3 block, cudaStream_t st, const __nv_bfloat16 *x, int cols,
@@ -293,12 +280,14 @@ cudaError_t launch_tok(int chunks, dim3 grid, dim3 block, cudaStream_t st, const
   }
 }
 
-// Two warps a CTA where that leaves no SM idle, else one (fp8_linear.cu's launch_sized).
+// The warps a CTA by the card's plan (launch_plan.h paired_gemv_warps_per_cta, as fp8_linear.cu's launch_sized).
 template <int MODE>
 int32_t launch(const char *op, int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
                F6Weight up, int y_f32) {
   const int warps = s.first[s.count] / kPairRows;
-  const int per_cta = (warps + kPairWarps - 1) / kPairWarps >= sm_count() ? kPairWarps : 1;
+  ignis::launch_plan::DeviceRecord card;
+  (void)ignis::launch_plan::current_device_record(&card);
+  const int per_cta = ignis::launch_plan::paired_gemv_warps_per_cta(card, warps);
   const dim3 grid(static_cast<unsigned>((warps + per_cta - 1) / per_cta)), block(static_cast<unsigned>(per_cta * 32));
   const int chunks = chunks_for(static_cast<uint32_t>(cols));
   cudaError_t err = cudaSuccess;

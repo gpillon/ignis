@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::indexer {
 
@@ -50,6 +51,8 @@ struct RotationSource {
   int32_t tokens = 0;
   int32_t rows = 0;  // the batch's rows, the axes' stride
 };
+static_assert(std::has_unique_object_representations_v<RotationSource>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 __device__ __forceinline__ void rotation_axes(const RotationSource &s, int32_t row, int32_t (&axes)[3]) {
   if (s.rope_positions != nullptr) {

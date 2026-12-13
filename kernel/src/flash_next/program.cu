@@ -34,6 +34,7 @@
 #include "gdn.h"
 #include "heads.h"
 #include "hc.h"
+#include "hc_prompt8.h"
 #include "indexer.h"
 #include "int8_prompt.h"
 #include "qsa.h"
@@ -50,6 +51,7 @@
 #include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
+#include "../experts_w8a8_tiles.h"
 #include "../full_rate.h"
 #include "../gdn_prefill.h"
 #include "../moe_common.cuh"
@@ -103,22 +105,33 @@ uint32_t moe_decode_route() {
 // The measurement switch IGNIS_MOE_PREFILL, read at each load (process_environment.h), names one:
 // `f16` on either model; `w8a8` on Qwen4-35B-A3B's trellis experts alone, the integer route being
 // theirs, so Flash-Next's load refuses it by name (an NVFP4 file's experts run their own entry
-// whatever it names). Throws std::invalid_argument, naming the variable, on that and on any other value.
-enum class MoePrefill { Unset, F16, W8a8 };
+// whatever it names); `w8a8-split` (GitHub #959) the same route's bits on its split kernels, on
+// Qwen4-35B-A3B's trellis experts alone as well. Throws std::invalid_argument, naming the variable,
+// on that and on any other value; on the `w8a8` route, also on a value of IGNIS_MOE_W8A8_TILES or
+// IGNIS_MOE_W8A8_DOWN_WAVE (experts_w8a8_tiles.h, GitHub #959) it does not know.
+enum class MoePrefill { Unset, F16, W8a8, W8a8Split };
 
 uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format) {
-  const MoePrefill named =
-      ignis::named_switch("IGNIS_MOE_PREFILL", MoePrefill::Unset, {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}});
+  const MoePrefill named = ignis::named_switch(
+      "IGNIS_MOE_PREFILL", MoePrefill::Unset,
+      {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}, {"w8a8-split", MoePrefill::W8a8Split}});
   if (expert_format != IGNIS_MOE_FORMAT_TRELLIS) return IGNIS_MOE_PREFILL_F16;
   const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
   const bool is_qwen4 = moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
                         moe.intermediate == qwen4.intermediate;
-  if (named == MoePrefill::W8a8 && !is_qwen4) {
-    throw std::invalid_argument("IGNIS_MOE_PREFILL=w8a8 names the integer prefill route, which Qwen4-35B-A3B's trellis "
-                                "experts alone take; this load's are Qwen3.8-Flash-Next's: unset it, or name f16");
+  if ((named == MoePrefill::W8a8 || named == MoePrefill::W8a8Split) && !is_qwen4) {
+    throw std::invalid_argument(std::string("IGNIS_MOE_PREFILL=") + (named == MoePrefill::W8a8 ? "w8a8" : "w8a8-split") +
+                                " names the integer prefill route, which Qwen4-35B-A3B's trellis experts alone take; this "
+                                "load's are Qwen3.8-Flash-Next's: unset it, or name f16");
   }
   if (named == MoePrefill::F16) return IGNIS_MOE_PREFILL_F16;
-  return named == MoePrefill::W8a8 || is_qwen4 ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
+  if (named == MoePrefill::W8a8Split) return IGNIS_MOE_PREFILL_W8A8_SPLIT;
+  if (named != MoePrefill::W8a8 && !is_qwen4) return IGNIS_MOE_PREFILL_F16;
+  // GitHub #959 round 3: IGNIS_MOE_W8A8_TILES, read again at each call of the route, refuses the load here;
+  // round 4: so does IGNIS_MOE_W8A8_DOWN_WAVE.
+  (void)ignis::launch_plan::experts_w8a8_tiles_switch();
+  (void)ignis::launch_plan::experts_w8a8_down_wave_switch();
+  return IGNIS_MOE_PREFILL_W8A8;
 }
 
 // The rows of a span-logits block (the measurement readout): the head over this many rows at a
@@ -466,16 +479,47 @@ bool copy_feature_tap(const FeatureTaps &taps, int32_t layer, const void *x, int
 namespace {
 
 // GitHub #837: the deferred prefill's rows: its source's fill writes the span's into the host block,
-// then the chunk's go to the card through the page-locked block, queued after the launches before
-// the n-gram layer. An empty string, or what failed.
+// then the chunk's into the page-locked block they go to the card from; once (GitHub #951: a fresh
+// exec's are filled before its launch, which may still fail). An empty string, or what failed.
+std::string fill_late_rows(FlashNextModel &fn) {
+  FlashNextModel::LateRows &late = fn.late_rows;
+  if (!late.filled) {
+    late.filled = true;
+    if (late.source->fill(late.source->context, late.host, late.span_bytes) != 0) {
+      late.fill_error = "the source's fill failed";
+    } else {
+      std::memcpy(fn.late_rows_pinned->data(), late.host, late.chunk_bytes);
+    }
+  }
+  return late.fill_error;
+}
+
+// GitHub #837: an eager chunk's rows, filled in line and queued after the launches before the
+// n-gram layer, so the host gathers while the card runs those. Taken (cleared); an empty string, or
+// what failed.
 std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
-  const FlashNextModel::LateRows late = fn.late_rows;
+  const std::size_t bytes = fn.late_rows.chunk_bytes;
+  const std::string filled = fill_late_rows(fn);
   fn.late_rows = FlashNextModel::LateRows{};
-  if (late.source->fill(late.source->context, late.host, late.span_bytes) != 0) return "the source's fill failed";
-  std::memcpy(fn.late_rows_pinned->data(), late.host, late.chunk_bytes);
+  if (!filled.empty()) return filled;
   const cudaError_t err =
-      cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), late.chunk_bytes, cudaMemcpyHostToDevice, stream);
+      cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), bytes, cudaMemcpyHostToDevice, stream);
   return err == cudaSuccess ? std::string{} : std::string("staging them: ") + cudaGetErrorString(err);
+}
+
+// GitHub #951: a graphed chunk's rows, which the host fills after the graph's launch: under the
+// capture, the late-rows gate's host node (prefill_graph.h), then their copy from the page-locked
+// block, so the graph's n-gram layer waits for them and the launches before it run meanwhile. Left
+// to fill (fn.late_rows.gated); an empty string, or what failed.
+std::string gate_late_rows(FlashNextModel &fn, cudaStream_t stream) {
+  cudaError_t err = cudaLaunchHostFunc(stream, LateRowsGate::node, &fn.late_gate);
+  if (err == cudaSuccess) {
+    err = cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), fn.late_rows.chunk_bytes,
+                          cudaMemcpyHostToDevice, stream);
+  }
+  if (err != cudaSuccess) return std::string("gating them: ") + cudaGetErrorString(err);
+  fn.late_rows.gated = true;
+  return {};
 }
 
 // GitHub #881: ignis_moe_shared_expert on the six-bit form: up to its GEMV's rows that GEMV's SwiGLU
@@ -484,7 +528,8 @@ std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
 // shared expert on FP8 activations), that FP8 shared expert runs on FP8 activations, on the codes the
 // staging wrote, as the FP8 matrix of the rounded codes would. An empty string, or what failed.
 std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w, const void *x, uint32_t tokens,
-                             void *h, float *shared, cudaStream_t side, void *fp8_workspace = nullptr) {
+                             void *h, float *shared, cudaStream_t side, void *fp8_workspace = nullptr,
+                             bool x_quantized = false) {
   const uint32_t inter = moe.intermediate, hidden = moe.hidden;
   if (tokens <= IGNIS_F6_MAX_TOKENS) {
     const ignis_fp8_segment down{w.shared_down, hidden, shared};
@@ -494,18 +539,23 @@ std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w,
     }
     return {};
   }
-  auto *gate = static_cast<uint8_t *>(w.shared_stage);
-  const std::size_t gate_bytes = (ignis_fp8_payload_bytes(inter, hidden) + 255) / 256 * 256;
-  uint8_t *up = gate + gate_bytes;
-  uint8_t *down = up + gate_bytes;
-  if (ignis_f6_to_fp8(w.shared_gate, inter, hidden, gate, side) != 0 ||
-      ignis_f6_to_fp8(w.shared_up, inter, hidden, up, side) != 0 ||
-      ignis_f6_to_fp8(w.shared_down, hidden, inter, down, side) != 0) {
-    return ignis_f6_linear_last_error();
+  // GitHub #957: the three's codes where the load staged them once, else staged now.
+  const void *gate = w.shared_gate_staged, *up = w.shared_up_staged, *down = w.shared_down_staged;
+  if (gate == nullptr || up == nullptr || down == nullptr) {
+    auto *stage = static_cast<uint8_t *>(w.shared_stage);
+    const std::size_t gate_bytes = (ignis_fp8_payload_bytes(inter, hidden) + 255) / 256 * 256;
+    gate = stage;
+    up = stage + gate_bytes;
+    down = stage + 2 * gate_bytes;
+    if (ignis_f6_to_fp8(w.shared_gate, inter, hidden, stage, side) != 0 ||
+        ignis_f6_to_fp8(w.shared_up, inter, hidden, stage + gate_bytes, side) != 0 ||
+        ignis_f6_to_fp8(w.shared_down, hidden, inter, stage + 2 * gate_bytes, side) != 0) {
+      return ignis_f6_linear_last_error();
+    }
   }
   if (fp8_workspace != nullptr) {
     if (fn_shared_expert_fp8(gate, up, down, static_cast<int32_t>(hidden), static_cast<int32_t>(inter), x,
-                             static_cast<int32_t>(tokens), fp8_workspace, h, shared, side) != 0) {
+                             static_cast<int32_t>(tokens), fp8_workspace, h, shared, side, x_quantized) != 0) {
       return fn_last_error();
     }
     return {};
@@ -566,6 +616,19 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
       }
     }
   }
+  // GitHub #960: on a prompt chunk of the FP8 route, a mix that can writes x's FP8 activations beside x
+  // (fn_hc_mix_after's `codes`), into the shared expert's workspace: they are its x codes on the MoE
+  // sublayer, and nothing reads that workspace between a mix and the products that read x (the shared
+  // expert's branch is joined before the next mix). The GDN's qkv and z, the attention's query and the
+  // shared expert read them and quantize nothing; a mix that writes none leaves them to quantize x. The
+  // mixes write them only under IGNIS_PREFILL_PRODUCER_CODES=gdn (the GDN layers' mixes, two passes saved
+  // a mix, qkv's and z's) or `all` (every mix): #960's timed session (RTX 5090) measured the up product's
+  // codes at +3.3-3.6 us a 1,024-row wave, and a chunk with them from the GDN mixes no faster than one
+  // with the gated norm's and the gate's codes alone.
+  const bool x_codes_on = batch.fp8_activations && batch.producer_codes && fn.prompt_fp8 && fn.shared_fp8 &&
+                          fn.shared_fp8_workspace && launch == 0;
+  MixCodes x_codes;
+  if (x_codes_on) x_codes.x = shared_fp8_x(fn.shared_fp8_workspace->p, rows, g.hidden);
   int32_t attention_ordinal = 0;
   int32_t gdn_ordinal = 0;
   for (int32_t l = 0; l < g.layers; ++l) {
@@ -577,9 +640,11 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
       }
       pending = PendingInject{};
       // GitHub #837: a deferred prefill's first chunk takes its rows here, the host gathering them
-      // while the card runs the launches before this layer.
+      // while the card runs the launches before this layer; GitHub #951: a graphed one's wait here
+      // for the host's fill after the graph's launch.
       if (fn.late_rows.source != nullptr) {
-        if (const std::string why = take_late_rows(fn, stream); !why.empty()) return fail(where + " n-gram rows", why.c_str());
+        const std::string why = fn.late_rows.after_launch ? gate_late_rows(fn, stream) : take_late_rows(fn, stream);
+        if (!why.empty()) return fail(where + " n-gram rows", why.c_str());
       }
       // GitHub #820: a round's graph captured with the n-gram gate takes its rows here, after its
       // launch (ngram_gate.h).
@@ -591,11 +656,15 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The attention sublayer.
     float *inj = injections[next_injections];
     next_injections ^= 1;
+    x_codes.written = false;  // a mix that is not asked for them writes none (fn_hc_mix_after sets it)
     if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream, launch,
-                        batch.hc_eight_bit) != 0) {
+                        batch.hc_eight_bit,
+                        x_codes_on && ((fn.gdn_mix_codes && !layer.attention) || fn.every_mix_codes) ? &x_codes
+                                                                                                      : nullptr) != 0) {
       return fail_pending(where + " attention mix", fn_last_error());
     }
     pending = PendingInject{};
+    const Fp8Activations *attention_x_codes = x_codes_on && x_codes.written ? &x_codes.x : nullptr;
     // Test-only attention-input tap (GitHub #813, kernel/include/ignis_fn_residual_tap.h): a prefill
     // chunk's (one lane, at max_visible - rows) is copied for the armed layers; one flag load when
     // disarmed, none in a decode or verify round.
@@ -624,12 +693,13 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
         }
       } else if (fn_indexer_select(ctx, attention_ordinal, layer.qsa.indexer, batch, x, selection, scratch, stream) != 0) {
         return fail(where + " indexer", fn_last_error());
-      } else if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream) != 0) {
+      } else if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream,
+                                  attention_x_codes) != 0) {
         return fail(where + " attention", fn_last_error());
       }
       ++attention_ordinal;
     } else {
-      if (fn_gdn_layer(ctx, gdn_ordinal, layer.gdn, batch, x, y, scratch, stream) != 0) {
+      if (fn_gdn_layer(ctx, gdn_ordinal, layer.gdn, batch, x, y, scratch, stream, attention_x_codes) != 0) {
         return fail(where + " GDN", fn_last_error());
       }
       ++gdn_ordinal;
@@ -640,11 +710,14 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The MoE sublayer.
     float *mlp_inj = injections[next_injections];
     next_injections ^= 1;
+    x_codes.written = false;
     if (fn_hc_mix_after(g, layer.mlp_hc, pending, residual, rows, x, mlp_inj, scratch, stream, launch,
-                        batch.hc_eight_bit) != 0) {
+                        batch.hc_eight_bit, x_codes_on && fn.every_mix_codes ? &x_codes : nullptr) != 0) {
       return fail(where + " MoE mix", fn_last_error());
     }
     pending = PendingInject{};
+    // GitHub #960: the shared expert's x codes, where the mix wrote them in its workspace.
+    const bool shared_x_quantized = x_codes_on && x_codes.written;
     // The shared expert reads only `x`: it runs on a branch of its own (side_branch.h) beside the
     // router, residency and the routed experts, joined before the combine. Every failure after
     // the fork joins that branch and residency's lookahead branch first, so no return leaves
@@ -674,7 +747,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
                                               static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
                                               shared + at * g.hidden, side,
                                               batch.fp8_activations && fn.shared_fp8 ? fn.shared_fp8_workspace->p
-                                                                                     : nullptr);
+                                                                                     : nullptr,
+                                              shared_x_quantized);
               if (!branch_error.empty()) return -1;
             } else if (shared_expert_takes_fp8(batch.fp8_activations, fn.shared_fp8, std::min(step, rows - first))) {
               // GitHub #941: a prompt chunk's shared expert on FP8 activations.
@@ -682,7 +756,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
                                        g.shared_intermediate, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                        std::min(step, rows - first), fn.shared_fp8_workspace->p,
                                        static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
-                                       shared + at * g.hidden, side) != 0) {
+                                       shared + at * g.hidden, side, shared_x_quantized) != 0) {
                 branch_error = fn_last_error();
                 return -1;
               }
@@ -1078,7 +1152,25 @@ Nvfp4Prompt nvfp4_prompt_switches() {
   return p;
 }
 
-bool prompt_pairs_switch() { return ignis::named_switch("IGNIS_FN_PROMPT_PAIRS", false, {{"0", false}, {"1", true}}); }
+int32_t prompt_union_switch() {
+  return ignis::named_switch("IGNIS_FN_PROMPT_UNION", -1, {{"0", 0}, {"2", 2}, {"4", 4}, {"8", 8}});
+}
+
+// GitHub #949: the rows a load's listed prompt calls attend together, from the load option (`option`, enum
+// ignis_prefill_attention_pairs: off, one row at a time; on, the pairs; auto, the card's plan), the measurement
+// switch (`union_switch`, -1 unset) and the full-rate rule (`full_rate`, off a card outside it): the one place the
+// choice is made, which finish_load and ignis_model_prefill_attention_pairs_here both read.
+int32_t prompt_union_rows_for(uint32_t option, int32_t union_switch, bool full_rate) {
+  const int32_t by_option = option == IGNIS_PREFILL_ATTENTION_PAIRS_OFF  ? 0
+                            : option == IGNIS_PREFILL_ATTENTION_PAIRS_ON ? 2
+                                                                         : sparse::union_rows_here();
+  return !full_rate ? 0 : union_switch < 0 ? by_option : union_switch;
+}
+
+// GitHub #951: the measurement switch IGNIS_PREFILL_GRAPHS=0 runs every prompt chunk eagerly
+// (prefill_graph.h), the same kernels on the same arguments, for a comparison graphed against
+// eager; unset or 1, the chunks of a graphed shape run as graphs.
+bool prefill_graphs_switch() { return ignis::named_switch("IGNIS_PREFILL_GRAPHS", true, {{"0", false}, {"1", true}}); }
 
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
@@ -1156,6 +1248,15 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->draft_row_budget = options->draft_row_budget;
     fn->expert_format = options->expert_format;
     fn->mtp_expert_format = options->mtp_expert_format;
+    // GitHub #951: the VRAM plan's line for the prompt chunk graphs' execs.
+    fn->prefill_graphs.set_budget(options->prefill_graph_bytes);
+    // GitHub #949: whether the prompt calls attend their rows in pairs, read by finish_load.
+    if (options->prefill_attention_pairs > IGNIS_PREFILL_ATTENTION_PAIRS_ON) {
+      *error = "prefill_attention_pairs " + std::to_string(options->prefill_attention_pairs) +
+               " is none of auto (0), off (1) or on (2)";
+      return nullptr;
+    }
+    fn->prompt_pairs_option = options->prefill_attention_pairs;
     // GitHub #847: the layers' NVFP4 activation scales, copied: every layer's, or none.
     const uint32_t layers = options->nvfp4_activation_scale_layers;
     if (layers != 0 || options->nvfp4_activation_scales != nullptr) {
@@ -1340,12 +1441,29 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     bool shared_on = true;
     try {
       shared_on = ignis::named_switch("IGNIS_PREFILL_SHARED_FP8", true, {{"0", false}, {"1", true}});
+      // GitHub #957, round 2: IGNIS_FP8_W8A8_PERSISTENT, read here and kept for the load's calls, refuses
+      // the load here; round 3: IGNIS_FP8_W8A8_F6_LOADER too.
+      if (fn->prompt_fp8) read_fp8_route_switches();
     } catch (const std::invalid_argument &e) {
       *error = e.what();
       return nullptr;
     }
     fn->shared_fp8 = fn->prompt_fp8 && shared_on;
     fn->shared_int8 = fn->prompt_int8 && shared_on;
+    // GitHub #960: the products read their producers' codes unless the measurement switch
+    // IGNIS_PREFILL_PRODUCER_CODES, read at each such load, keeps the passes of before: `0`; unset or
+    // `1`, they read the gated norm's and the gate's; `gdn`, x's from the GDN layers' mixes too; `all`, x's
+    // from every mix too. The same bytes whatever it says.
+    try {
+      const int codes =
+          ignis::named_switch("IGNIS_PREFILL_PRODUCER_CODES", 1, {{"0", 0}, {"1", 1}, {"gdn", 2}, {"all", 3}});
+      fn->producer_codes = codes != 0;
+      fn->gdn_mix_codes = codes == 2;
+      fn->every_mix_codes = codes == 3;
+    } catch (const std::invalid_argument &e) {
+      *error = e.what();
+      return nullptr;
+    }
   }
   // GitHub #943, #944: the hyper-connection mixes' prompt products, Qwen4-35B-A3B's alone: the load
   // option prefill_hc_activations, which wins over the dense option (its zeroed FOLLOW takes the dense
@@ -1445,7 +1563,7 @@ ignis_model_reservations reserved(const ignis_model &model) {
   return out;
 }
 
-int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error) {
+int32_t carve_buffers(ignis_model &model, FlashNextModel &fn, uint32_t width, std::string *error) {
   fn.prefill_chunk_tokens = width;
   const Sizes s = plan_sizes(fn);
   const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
@@ -1474,6 +1592,11 @@ int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaS
   }
   model.prefill_scratch_bytes = s.prefill_scratch;
   if (fn.vision()) fn.rope_deltas = static_cast<int32_t *>(fn.positions->p) + lanes;
+  return 0;
+}
+
+int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaStream_t stream, std::string *error) {
+  if (carve_buffers(model, fn, width, error) != 0) return -1;
   // The MoE workspace and its accumulator zeroed, as ignis_moe_workspace_init leaves them, with no
   // second ignis_moe_prepare: the load prepared the device once and read its switches then.
   const std::string at = " at " + std::to_string(width) + " tokens";
@@ -1498,7 +1621,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     return -1;
   }
   // GitHub #926, the full-rate rule (full_rate.h): the prompt routes whose tensor-core products
-  // accumulate in fp32 -- the indexer's scores, the Pairs form, the GDN prefill's prepare -- run on a
+  // accumulate in fp32 -- the indexer's scores, the Union form, the GDN prefill's prepare -- run on a
   // card outside the rule, compute capability 12.0 and up; an RTX 30 or RTX 40
   // card keeps the routes of before, whatever their switches say (each switch is still read, so a
   // value it does not know refuses the load there too).
@@ -1509,8 +1632,12 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
     // GitHub #931: read beside it, so a value the switch does not know refuses the load by name.
     fn.prompt_indexer_mma = indexer_mma_switch() && full_rate;
-    // GitHub #932: so is IGNIS_FN_PROMPT_PAIRS, on a load whose prompt chunks run the Pairs form.
-    fn.prompt_pairs = reads_prompt_pairs(g) && prompt_pairs_switch() && full_rate;
+    // GitHub #949: so is IGNIS_FN_PROMPT_UNION, on a load whose prompt chunks run the Union form; unset,
+    // the load option prefill_attention_pairs: off, one row at a time; on, the pairs; auto, the card's
+    // plan (qsa_sparse.h union_rows_here).
+    fn.prompt_union_rows = prompt_union_rows_for(fn.prompt_pairs_option, reads_prompt_union(g) ? prompt_union_switch() : 0, full_rate);
+    // GitHub #951: and IGNIS_PREFILL_GRAPHS, on every load.
+    fn.prefill_graphs.set_on(prefill_graphs_switch());
   } catch (const std::invalid_argument &e) {
     *error = e.what();
     return -1;
@@ -1573,7 +1700,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   }
   // After ignis_moe_prepare, which refused an IGNIS_SM120A_ROUTES other than `0` or `1`: the mix's
   // prepare reads the switch again and takes any other value as `0`, refusing nothing (hc_prefill.cu).
-  fn_hc_prepare();
+  // GitHub #958: a residency that does not hold every expert copies them beside the prompt's kernels.
+  fn_hc_prepare(ignis_residency_slots_fixed(fn.residency) != 1);
   // GitHub #880: so does the W8A8 GEMM a chunk's FP8 activations run on, whose image only a card of
   // compute capability 12.0 holds.
   if (fn.prompt_fp8 && ignis_image_gemm_prepare() != 0) {
@@ -1676,6 +1804,16 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     // loan would not hold it), at the widest chunk the load runs.
     if (fn.shared_fp8) {
       fn.shared_fp8_workspace = buffer(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
+    }
+    // GitHub #957: the six-bit matrices the binder staged once in bytes no weight reads, their codes
+    // written here before any chunk (or the INT8 copies below) reads them.
+    {
+      std::string why;
+      if (stage_f6_once(*fn.weights, g.hidden, g.shared_intermediate, nullptr, &why) != 0 ||
+          !check_cuda(cudaDeviceSynchronize(), "the six-bit matrices staged once", &why)) {
+        *error = "the six-bit matrices staged once: " + why;
+        return -1;
+      }
     }
     // GitHub #942: on INT8 activations its own workspace there, and the INT8 copies, converted once
     // here from the placed weights (a six-bit matrix's staged back as E4M3 first) before any chunk runs.
@@ -1869,21 +2007,30 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
   Views views = views_of(fn, pool);
   const std::size_t row_bytes = static_cast<std::size_t>(g.ngram_heads) * g.ngram_row_bytes();
   // GitHub #837: a deferred span's rows, which its first chunk asks its source for; the later
-  // chunks stage theirs from here as a staged span's do.
-  std::vector<uint8_t> late_host;
+  // chunks stage theirs from here as a staged span's do. GitHub #951: a span of one chunk (every
+  // span the server sends) fills the load's own block, made once at the widest chunk, so it neither
+  // allocates nor zeroes them first; a wider span takes a block of its own, as before.
+  std::vector<uint8_t> late_wider;
+  uint8_t *late_host = nullptr;
   const uint8_t *span_rows = options->ngram_rows;
   if (source != nullptr) {
     try {
-      late_host.resize(num_tokens * row_bytes);
+      // GitHub #934: at the widest chunk the load runs, its solo width under the loan.
+      const std::size_t widest = std::max(fn.prefill_chunk_tokens, fn.solo_tokens) * row_bytes;
       if (fn.late_rows_pinned == nullptr) {
-        // GitHub #934: at the widest chunk the load runs, its solo width under the loan.
-        const uint32_t widest = std::max(fn.prefill_chunk_tokens, fn.solo_tokens);
-        fn.late_rows_pinned = std::make_unique<ninfer::PinnedHostBuffer>(static_cast<std::size_t>(widest) * row_bytes);
+        fn.late_rows_pinned = std::make_unique<ninfer::PinnedHostBuffer>(widest);
+        fn.late_rows_host = std::make_unique<uint8_t[]>(widest);
+      }
+      if (num_tokens * row_bytes <= widest) {
+        late_host = fn.late_rows_host.get();
+      } else {
+        late_wider.resize(num_tokens * row_bytes);
+        late_host = late_wider.data();
       }
     } catch (const std::exception &e) {
       return refuse(std::string("the deferred rows' blocks: ") + e.what());
     }
-    span_rows = late_host.data();
+    span_rows = late_host;
   }
   std::uint16_t *span_logits = options->out_span_logits;
   const auto vocab = static_cast<std::size_t>(g.vocab);
@@ -1892,6 +2039,58 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
   if (fn.draft_vocab != nullptr && draft_vocab::note_prompt(*fn.draft_vocab, token_ids, num_tokens, stream) != 0) {
     return refuse(std::string("the draft vocabulary's context rows: ") + fn_last_error());
   }
+  // A text chunk's batch of `tokens` rows at `position` on the sequence's lane: the chunk's own, and
+  // (GitHub #951) the next chunk's whose graph is readied ahead.
+  const auto prompt_batch = [&](int32_t position, int32_t tokens) {
+    Batch batch;
+    batch.lanes = 1;
+    batch.tokens = tokens;
+    batch.slots = static_cast<const int32_t *>(fn.slots->p);
+    batch.positions = static_cast<const int32_t *>(fn.positions->p);
+    batch.max_visible = position + tokens;
+    // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
+    // head's entries (below) keep BF16.
+    batch.fp8_activations = fn.prompt_fp8 || fn.prompt_int8;
+    // GitHub #943: and the hyper-connection mixes' products in the load's format.
+    batch.hc_eight_bit = fn.prompt_hc;
+    // GitHub #960: those products on their producers' codes, under the load's switch.
+    batch.producer_codes = fn.producer_codes;
+    // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
+    // `0`; the MTP head's entries (below) append their keys and score nothing.
+    batch.indexer_mma = fn.prompt_indexer_mma;
+    // GitHub #949: a listed attention call attends its rows in the load's groups.
+    batch.prompt_union_rows = fn.prompt_union_rows;
+    // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place, its
+    // prepare's products on the tensor cores where the card runs them at full rate.
+    batch.gdn_prefill_ours = model->gdn_prefill_ours;
+    batch.gdn_prefill_tensor_cores = fn.prompt_gdn_tensor_cores;
+    batch.prompt_slot = seq->slot;
+    return batch;
+  };
+  // GitHub #951: a text chunk of `tokens` rows at `position` as a graph's Key (prefill_graph.h): what
+  // its forward's capture reads on the host. The scratch arena as it stands at the forward.
+  const auto chunk_key = [&](int32_t position, int32_t tokens, bool late, uint64_t calls) {
+    PrefillGraphs::Key key;
+    key.slot = seq->slot;
+    key.position = position;
+    key.tokens = tokens;
+    key.dense = position + tokens <= g.dense_threshold();
+    key.late = late;
+    key.carve = fn.prefill_chunk_tokens;
+    key.pool = pool;
+    key.scratch = model->scratch->base();
+    key.scratch_capacity = model->scratch->capacity();
+    key.scratch_used = model->scratch->used();
+    key.taps = ignis_fn_taps_generation();
+    key.calls = calls;
+    return key;
+  };
+  // GitHub #878: a chunk with no media and no rope delta, on a load with no DFlash2 drafter, may run
+  // its forward as one graph (prefill_graph.h). A DFlash2 load taps the last chunk of each span, and
+  // each span the server sends is one chunk, so it graphs none and its plan has no line for them
+  // (crates/core/src/vram.rs prefill_graphs_line; the review of #866).
+  const bool graphable = fn.prefill_graphs.on() && options->media == nullptr && !multimodal && !shifted &&
+                         fn.dflash2 == nullptr;
   uint64_t offset = 0;
   while (offset < num_tokens) {
     const auto chunk = static_cast<int32_t>(std::min<uint64_t>(fn.prefill_chunk_tokens, num_tokens - offset));
@@ -1900,7 +2099,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     std::string error;
     int32_t successor = -1;
     std::vector<std::uint16_t> host_logits;
-    const bool ok = [&] {
+    bool ok = [&] {
       auto scope = model->scratch->scope();
       fn.gpu_clock.begin(stream);
       // GitHub #837: a deferred span's first chunk takes its rows in its forward (late_rows).
@@ -1917,27 +2116,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
                       "staging the position", &error)) {
         return false;
       }
-      Batch batch;
-      batch.lanes = 1;
-      batch.tokens = chunk;
-      batch.slots = static_cast<const int32_t *>(fn.slots->p);
-      batch.positions = static_cast<const int32_t *>(fn.positions->p);
-      batch.max_visible = position + chunk;
-      // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
-      // head's entries (below) keep BF16.
-      batch.fp8_activations = fn.prompt_fp8 || fn.prompt_int8;
-      // GitHub #943: and the hyper-connection mixes' products in the load's format.
-      batch.hc_eight_bit = fn.prompt_hc;
-      // GitHub #931: the indexer scores the chunk's blocks on the tensor cores unless the switch says
-      // `0`; the MTP head's entries (below) append their keys and score nothing.
-      batch.indexer_mma = fn.prompt_indexer_mma;
-      // GitHub #932: a listed attention call attends its rows in pairs under the load's switch.
-      batch.prompt_pairs = fn.prompt_pairs;
-      // GitHub #933: the GDN layers' prefill on the load's route, the lane's state in place, its
-      // prepare's products on the tensor cores where the card runs them at full rate.
-      batch.gdn_prefill_ours = model->gdn_prefill_ours;
-      batch.gdn_prefill_tensor_cores = fn.prompt_gdn_tensor_cores;
-      batch.prompt_slot = seq->slot;
+      Batch batch = prompt_batch(position, chunk);
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are
@@ -2034,39 +2213,75 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
           batch.taps = &taps;
         }
       }
-      // GitHub #878: a chunk of the full prefill width with no media and no rope delta, on a load
-      // with no DFlash2 drafter, runs its forward as one graph captured for it (prefill_graph.h).
-      // A DFlash2 load taps the last chunk of each span, and each span the server sends is one
-      // chunk, so it graphs none and its plan has no line for them (crates/core/src/vram.rs
-      // prefill_graphs_line; the review of #866). Its late rows are taken before the capture, as
-      // the forward would take them: the card runs nothing while a capture is taken, so the host's
-      // gather overlaps nothing there, and the fill runs outside it.
-      // GitHub #934: the full width is the load's widest, its solo width under the solo read's loan,
-      // as on a load without it: a chunk at the loan's narrower width runs eagerly, as it did there.
-      const bool graphed = fn.prefill_graphs.on() &&
-                           chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens)) &&
-                           options->media == nullptr && !multimodal && !shifted && fn.dflash2 == nullptr;
+      // GitHub #951: a graphable chunk runs as a graph when a kept exec has its shape: the one readied
+      // for it while the card ran the chunk before it, or one its capture updates in place (a chunk
+      // of the same attention whose rows fill as many of the hyper-connection products' row blocks,
+      // which the forward's launches follow); any other runs eagerly. Its late rows are filled after
+      // the launch, the graph waiting for them at the n-gram layer, so the host's gather overlaps the
+      // launches before it as an eager chunk's does (#837).
+      const PrefillGraphs::Key key =
+          graphable ? chunk_key(position, chunk, late, fn.program_calls) : PrefillGraphs::Key{};
+      // GitHub #951: whether this chunk readies the next one's exec (below: its span's last chunk, a span
+      // that draws nothing, the next span named or this chunk of the load's widest width), for which
+      // the room is made before its launch, the card idle.
+      const bool readies_next =
+          graphable && last && !draws &&
+          (options->next_span_tokens != 0 ||
+           chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens)));
+      // GitHub #934: a chunk of the load's widest width, its solo width under the solo read's loan, is
+      // instantiated at its call where no kept exec has its shape, as every graphed chunk was before.
+      const bool widest = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
+      const bool graphed = graphable && fn.prefill_graphs.on() &&
+                           (widest || fn.prefill_graphs.readied(key) ||
+                            fn.prefill_graphs.keeps(hc_prompt8::kMaxRows, chunk, key.dense));
       if (late) {
-        fn.late_rows = FlashNextModel::LateRows{source, late_host.data(), num_tokens * row_bytes, chunk * row_bytes};
-        if (graphed) {
-          if (const std::string why = take_late_rows(fn, stream); !why.empty()) {
-            error = "layer " + std::to_string(g.ngram_layer) + " n-gram rows: " + why;
-            return false;
-          }
-        }
+        fn.late_rows = FlashNextModel::LateRows{source, late_host, num_tokens * row_bytes, chunk * row_bytes};
+        fn.late_rows.after_launch = graphed;
       }
       const auto eager = [&](std::string *why) {
         return forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, why, &media);
       };
       std::string graph_error;
-      const bool ran_graph = graphed && fn.prefill_graphs.run(stream, fn.residency, eager, &graph_error) == 0;
+      // GitHub #951: the fill the graph's gate runs if its node comes to it first (LateRowsGate),
+      // armed before the launch. The rows are filled after the launch, while the card runs the
+      // launches before the n-gram layer; but the first launch of an exec never uploaded takes tens
+      // of ms while the card starts on it, so its gate would wait: its rows are filled first (an
+      // exec readied ahead is uploaded there). A fill that fails is kept (fill_error): the graph runs
+      // on and the chunk fails after it.
+      if (graphed && late) fn.late_gate.arm([&fn] { (void)fill_late_rows(fn); });
+      // An exec readied ahead holds the gate its forward put there when it was captured.
+      bool readied = false;
+      const auto before_fresh_launch = [&] {
+        if (late) fn.late_gate.settle();
+      };
+      const int32_t graph_ran =
+          graphed ? fn.prefill_graphs.run(stream, fn.residency, key, widest, readies_next, eager, before_fresh_launch,
+                                          &readied, &graph_error)
+                  : PrefillGraphs::kNoExec;
+      const bool ran_graph = graph_ran == 0;
+      if (ran_graph && late) {
+        fn.late_gate.settle();
+        const std::string late_error =
+            fn.late_rows.gated || readied ? fn.late_rows.fill_error : std::string("its graph never asked for them");
+        fn.late_rows = FlashNextModel::LateRows{};
+        if (!late_error.empty()) {
+          error = "layer " + std::to_string(g.ngram_layer) + " n-gram rows: " + late_error;
+          return false;
+        }
+      }
+      // A chunk that did not run as a graph takes its rows in line; before its launches, the card idle,
+      // the room the next chunk's readiness needs (GitHub #951).
+      fn.late_gate.arm(nullptr);
+      fn.late_rows.after_launch = fn.late_rows.gated = false;
+      if (!ran_graph && graphable) fn.prefill_graphs.before_eager(readies_next);
       const int32_t forwarded = ran_graph ? 0 : eager(&error);
       const bool asked = fn.late_rows.source == nullptr;
       fn.late_rows = FlashNextModel::LateRows{};
       if (forwarded != 0) return false;
       // A graph that failed where its chunk then ran eagerly was the graph's: the load's later chunks
-      // run eagerly.
-      if (graphed && !ran_graph) fn.prefill_graphs.fail(graph_error);
+      // run eagerly. A chunk whose shape no kept exec had is no failure.
+      if (graph_ran == -1) fn.prefill_graphs.fail(graph_error);
+      if (!ran_graph) fn.prefill_graphs.ran_eagerly();
       if (!asked) {
         error = "the forward never asked for the deferred n-gram rows";
         return false;
@@ -2177,10 +2392,55 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
         }
       }
       fn.gpu_clock.end(stream);
-      return check_cuda(cudaStreamSynchronize(stream), "the chunk's synchronize", &error);
+      return true;
     }();
+    // GitHub #951: while the card runs this chunk, the next one's graph readied, when another chunk of
+    // the prompt follows -- this span draws nothing -- and fits: the sequence's next span as the
+    // caller names it (options->next_span_tokens: a solo read's next width, cut where its job is),
+    // one chunk at the width its call carves the buffers at, its rows deferred as this span's were.
+    // With none named, the next chunk of this width after a chunk of the load's widest, as the
+    // server sends a long prompt's spans at a fixed width (a narrower chunk is a prompt's cut, or a
+    // rung of a width that grows, whose next span is not its width). Its forward captured with the
+    // buffers and the scratch arena as the next call's forward finds them -- carved at that call's
+    // width (carve_buffers, no device work) where it crosses the solo read's loan, this chunk's
+    // scopes closed -- and its late rows gated; the next call launches it only if its Key is this
+    // one.
+    const int32_t next_at = position + chunk;
+    const bool widest_chunk = chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens));
+    const uint32_t named = options->next_span_tokens;
+    const uint32_t next_tokens = named != 0 ? named : widest_chunk ? static_cast<uint32_t>(chunk) : 0;
+    // The width the next call carves the buffers at: the solo width over the loan for a span wider
+    // than the chunk (program_prefill), else the chunk.
+    const uint32_t next_carve =
+        fn.solo_tokens == 0 ? fn.prefill_chunk_tokens : next_tokens > fn.narrow_tokens ? fn.solo_tokens : fn.narrow_tokens;
+    const uint64_t next_end = static_cast<uint64_t>(next_at) + next_tokens;
+    if (ok && last && !draws && graphable && fn.prefill_graphs.on() && next_tokens != 0 && next_tokens <= next_carve &&
+        next_end <= fn.max_context_tokens && next_end <= ignis_seq_token_capacity(*seq)) {
+      const uint32_t carved = fn.prefill_chunk_tokens;
+      std::string carve_error;
+      if (next_carve == carved || carve_buffers(*model, fn, next_carve, &carve_error) == 0) {
+        const auto tokens = static_cast<int32_t>(next_tokens);
+        const PrefillGraphs::Key next = chunk_key(next_at, tokens, source != nullptr, fn.program_calls + 1);
+        const Batch batch = prompt_batch(next_at, tokens);
+        if (next.late) {
+          fn.late_rows = FlashNextModel::LateRows{source, late_host, next_tokens * row_bytes, next_tokens * row_bytes};
+          fn.late_rows.after_launch = true;
+        }
+        fn.prefill_graphs.ready_ahead(stream, fn.residency, next, [&](std::string *why) {
+          return forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, why, nullptr);
+        });
+        fn.late_rows = FlashNextModel::LateRows{};
+      }
+      // The buffers carved back where this call's are (the same addresses: the carve is a function of
+      // the width). A carve that fails leaves nothing readied; one that cannot come back fails the span.
+      if (next_carve != carved && carve_buffers(*model, fn, carved, &carve_error) != 0) {
+        error = "carving the buffers back after the next chunk's graph: " + carve_error;
+        ok = false;
+      }
+    }
+    const bool synced = ok && check_cuda(cudaStreamSynchronize(stream), "the chunk's synchronize", &error);
     fn.gpu_clock.add();
-    if (!ok) {
+    if (!synced) {
       // A chunk that stops inside a layer may leave residency's prefetch forked.
       (void)ignis_residency_join(fn.residency, stream);
       (void)cudaStreamSynchronize(stream);
@@ -2255,6 +2515,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
     step::set_error("ignis_program_prefill: no Flash-Next program");
     return -1;
   }
+  // GitHub #951: each program call counted, so a prompt chunk's graph readied ahead serves only the
+  // call right after the one that readied it (prefill_graph.h's Key).
+  model->flash_next->program_calls += 1;
   // GitHub #934 (ADR 0113): a span wider than the prefill chunk on a load with the solo read's loan
   // runs at the solo width, its buffers carved over the loan, which it takes from the expert cache's
   // LRU for the span alone; when the span ends, however it ends, they are carved back at the chunk
@@ -2372,6 +2635,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     return refuse("null argument or empty batch");
   }
   FlashNextModel &fn = *model->flash_next;
+  // GitHub #951: a round between two prompt chunks drops the second's graph readied ahead.
+  fn.program_calls += 1;
   const Geometry &g = fn.g;
   if (batch_size > fn.decode_lanes) {
     return refuse("a round of " + std::to_string(batch_size) + " lanes on a load of " +
@@ -2815,4 +3080,16 @@ uint32_t verify_ready_mask(const ignis_model &model) {
 
 void ignis::flash_next::FlashNextModelDeleter::operator()(FlashNextModel *model) const {
   delete model;
+}
+
+// GitHub #949: whether a Qwen4-35B-A3B load of `option` on the current device attends its listed prompt calls in
+// pairs (declared in ignis_model.h), for the load's configuration line before the load runs.
+extern "C" int32_t ignis_model_prefill_attention_pairs_here(uint32_t option) {
+  int32_t union_switch = -1;
+  try {
+    union_switch = ignis::flash_next::prompt_union_switch();
+  } catch (const std::invalid_argument &) {
+    // the load refuses a value the switch does not know, by name
+  }
+  return ignis::flash_next::prompt_union_rows_for(option, union_switch, ignis::full_rate::f32_accumulate_here()) > 1 ? 1 : 0;
 }

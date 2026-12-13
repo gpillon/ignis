@@ -811,17 +811,20 @@ pub fn flash_next_prompt_routes(model: &Model) -> Result<[&'static str; 3], Stri
 }
 
 /// What a Flash-Next program load's prompt chunk graphs did since the load
-/// (GitHub #878, `kernel/src/flash_next/prefill_graph.h`): a chunk of the
-/// load's full prefill width with no media, no rope delta and no drafter taps
-/// runs its forward as one captured graph, the exec of its shape kept.
+/// (GitHub #878, `kernel/src/flash_next/prefill_graph.h`): a chunk with no
+/// media, no rope delta and no drafter taps runs its forward as one graph
+/// from a kept exec of its shape, the one readied for it while the card ran
+/// the chunk before it (GitHub #951) or one its capture updates in place.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrefillGraphs {
     /// Whether the load's chunks of those shapes run as graphs.
     pub on: bool,
     /// The shapes kept, one exec each.
     pub slots: u32,
-    /// Chunks whose forward ran as a graph.
+    /// Chunks whose forward ran as a graph, and (GitHub #951) eagerly: not
+    /// of a graphed shape, their graph failed, or the graphs are off.
     pub graphed: u64,
+    pub eager: u64,
     /// Execs instantiated, and updated in place from a chunk's capture.
     pub instantiated: u64,
     pub updated: u64,
@@ -829,22 +832,62 @@ pub struct PrefillGraphs {
     /// load's chunks run eagerly; and why the first one failed.
     pub failed: u64,
     pub off_reason: String,
-    /// The device memory the kept execs took at their instantiation, now
-    /// and at most.
+    /// The device memory the kept execs take (GitHub #951: estimated, their
+    /// nodes at the most a node took), and the most the execs took of the
+    /// card: what the driver took for them, which it keeps for later execs,
+    /// or the kept ones' at once if more.
     pub exec_bytes: u64,
     pub peak_exec_bytes: u64,
-    /// The host's time capturing, updating and instantiating.
+    /// The host's time capturing, updating and instantiating, before a
+    /// chunk's launch.
     pub capture: std::time::Duration,
     pub update: std::time::Duration,
     pub instantiate: std::time::Duration,
+    /// GitHub #951: chunks launched from an exec readied ahead, with no
+    /// capture of their own; execs readied that the next call did not
+    /// launch; and the host's time readying them, beside the card's work.
+    pub ahead: u64,
+    pub ahead_missed: u64,
+    pub ahead_time: std::time::Duration,
+    /// Checking: chunks whose own capture was held to the exec readied for
+    /// them, and those that differed from it.
+    pub ahead_checked: u64,
+    pub ahead_mismatched: u64,
+}
+
+/// How [`flash_next_prefill_graphs`] leaves the graphs after reading them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillGraphsSwitch {
+    /// As they are.
+    Leave,
+    /// On (forgetting a failure), or off.
+    On(bool),
+    /// GitHub #951, a test's: on, each exec readied ahead held to the
+    /// chunk's own capture, node for node.
+    Checking,
+    /// GitHub #961, a test's: on, each graph's launch returning only once
+    /// the card has run it, as a launch under a profiler may wait.
+    LaunchWaits,
+}
+
+impl From<Option<bool>> for PrefillGraphsSwitch {
+    fn from(on: Option<bool>) -> Self {
+        on.map_or(Self::Leave, Self::On)
+    }
 }
 
 /// [`PrefillGraphs`] of `model`, then the switch: `Some(true)` turns the
-/// graphs on (forgetting a failure), `Some(false)` off, `None` leaves them.
-/// The 27B is refused.
-pub fn flash_next_prefill_graphs(model: &Model, on: Option<bool>) -> Result<PrefillGraphs, String> {
+/// graphs on (forgetting a failure), `Some(false)` off, `None` leaves them,
+/// [`PrefillGraphsSwitch::Checking`] turns them on checking. The 27B is
+/// refused.
+pub fn flash_next_prefill_graphs(model: &Model, on: impl Into<PrefillGraphsSwitch>) -> Result<PrefillGraphs, String> {
     let mut out = ffi::IgnisPrefillGraphStats::default();
-    let switch = on.map_or(-1, i32::from);
+    let switch = match on.into() {
+        PrefillGraphsSwitch::Leave => -1,
+        PrefillGraphsSwitch::On(on) => i32::from(on),
+        PrefillGraphsSwitch::Checking => 2,
+        PrefillGraphsSwitch::LaunchWaits => 3,
+    };
     let rc = unsafe { ffi::ignis_flash_next_prefill_graphs(model.handle(), switch, &mut out) };
     if rc != 0 {
         return Err(last_error());
@@ -855,6 +898,7 @@ pub fn flash_next_prefill_graphs(model: &Model, on: Option<bool>) -> Result<Pref
         on: out.on != 0,
         slots: out.slots,
         graphed: out.graphed,
+        eager: out.eager,
         instantiated: out.instantiated,
         updated: out.updated,
         failed: out.failed,
@@ -864,6 +908,11 @@ pub fn flash_next_prefill_graphs(model: &Model, on: Option<bool>) -> Result<Pref
         capture: ns(out.capture_nanos),
         update: ns(out.update_nanos),
         instantiate: ns(out.instantiate_nanos),
+        ahead: out.ahead,
+        ahead_missed: out.ahead_missed,
+        ahead_time: ns(out.ahead_nanos),
+        ahead_checked: out.ahead_checked,
+        ahead_mismatched: out.ahead_mismatched,
     })
 }
 
@@ -1014,6 +1063,7 @@ impl PrefillRoute {
             keeps_scores: 0,
             out_span_hidden: std::ptr::null_mut(),
             mrope_previous: std::ptr::null(),
+            next_span_tokens: 0,
         }
     }
 }
@@ -1455,6 +1505,7 @@ pub fn prefill_flash_next(
         start_position,
         next_prompt_token,
         keeps_draw,
+        0,
         sampling,
         permitted,
         redirect,
@@ -1472,7 +1523,12 @@ pub fn prefill_flash_next(
 /// the card runs the embedding and the layers before that layer. A fill that
 /// fails fails the span, its error first; the layers before the n-gram layer
 /// have run, so the sequence is not usable past it, as after any failed
-/// chunk.
+/// chunk. `fill` is `Send`: a chunk that runs as a graph may have it run on
+/// the driver's thread, while this one launches the graph (GitHub #961).
+///
+/// `next_span` (GitHub #951) is the tokens of the sequence's next span if
+/// the caller sends it next, or 0 (`ignis_prefill_options::next_span_tokens`):
+/// a hint the program readies that span's prompt chunk graph by.
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_flash_next_deferred(
     model: &Model,
@@ -1482,10 +1538,11 @@ pub fn prefill_flash_next_deferred(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    next_span: u32,
     sampling: SamplingParams,
     permitted: &[i32],
     redirect: Redirect<'_>,
-    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    fill: &mut (dyn FnMut(&mut [u8]) -> Result<(), String> + Send),
     span: Option<MultimodalPrefill<'_>>,
     out_span_logits: Option<&mut [u16]>,
     out_logits: Option<&mut [f32]>,
@@ -1500,6 +1557,7 @@ pub fn prefill_flash_next_deferred(
         start_position,
         next_prompt_token,
         keeps_draw,
+        next_span,
         sampling,
         permitted,
         redirect,
@@ -1528,6 +1586,7 @@ fn prefill_span_call(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    next_span: u32,
     sampling: SamplingParams,
     permitted: &[i32],
     redirect: Redirect<'_>,
@@ -1573,6 +1632,7 @@ fn prefill_span_call(
         out_reasoning_redirected: &mut redirected,
         next_prompt_token: next_prompt_token_field("prefill_flash_next", next_prompt_token)?,
         keeps_draw: i32::from(keeps_draw),
+        next_span_tokens: next_span,
         ..PrefillRoute::Chunked.to_options(ComputePolicy::EngineDefault)
     };
     if let Some(span) = span {

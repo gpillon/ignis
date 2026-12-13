@@ -360,7 +360,7 @@ that entry ([Get a model](../guides/models.md)).
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same, from 0.12.0 |
 | Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, 2 draft tokens, a row budget of 5 |
 | Decode lanes | 2 | from 0.12.0, 4 |
-| Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; from 0.12.0, 16,384 with no lane decoding: the solo width `auto` held to it by a wait bound of 800 ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
+| Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; from 0.12.0, up to 16,384 with no lane decoding: the solo width `auto`, each span within a wait of 1 s ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 1,200 MiB | the default, 1,536 MiB |
 | KV pool | the plan's | the plan's: 524,800 tokens, one full sequence and a page a host slot |
 | Expert cache | | all of it the LRU, its experts in pinned host RAM |
@@ -399,16 +399,16 @@ Why each:
   65,536 were read was 0.20 s against 0.34 s; 4,096 got a long prompt's first
   token 7-8% sooner
   ([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)).
-  From 0.12.0 a prompt read with no lane decoding takes 16,384: the solo
-  width's `auto` within the class's bound on a short request's wait, 800
-  percent of the chunk's, a fixed width for now, until
-  [#946](https://github.com/gpillon/ignis/issues/946) makes it adapt; a
-  narrower one where a card leaves the expert cache too small for its loan. Its
+  From 0.12.0 a prompt read with no lane decoding takes spans up to 16,384
+  tokens: the solo width's `auto`, each span as wide as the spans the load
+  has timed allow within the default 2 s wait bound, a load's first read
+  starting at the chunk;
+  a narrower top width where a card leaves the expert cache too small for its loan. Its
   scratch is borrowed from the expert cache for the read alone, so writing
   keeps the 2,048-token chunk's cache
   ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
   On the RTX 5090 held to this plan, a cold 65,536-token prompt's first token
-  came in 3.86 s against 5.51 s at 4,096 on the trellis file and in 5.21 s
+  came in 3.86 s against 5.51 s at 4,096 on the trellis file (3.16 s at 16,384 from 0.12.0) and in 5.21 s
   against 12.64 s on the NVFP4 file, for a request that arrives during the
   read waiting about 0.94 s and 1.15 s for the span to end
   ([the measurement](https://github.com/gpillon/ignis/issues/946)).
@@ -489,7 +489,7 @@ measured it.
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same |
 | Speculation | MTP, the 27B's own head, 7 draft tokens | its MTP head, 2 draft tokens, a row budget of 5 |
 | Decode lanes | 1 | 4 |
-| Prefill chunk | 512, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 4,096, with no lane decoding too: the solo width `auto` held to it by a wait bound of 100 ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
+| Prefill chunk | 512, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 4,096, with no lane decoding too: the solo width named at it ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 512 MiB | 512 MiB |
 | KV pool | the plan's | 262,656 tokens: one full sequence and a page a host slot; a pool the profile sizes, so `--vram-context-priority` does nothing here |
 | Expert cache | | all of it the LRU, its experts in pinned host RAM |
@@ -589,9 +589,9 @@ Why each:
     3-5% slower, its scratch taking 0.3 GB of the expert cache, and a short
     request's longest wait between tokens while 65,536 were read went from
     0.22 s to 0.36 s. A card that holds every expert keeps 2,048. From 0.12.0
-    a prompt read with no lane decoding keeps it too: the class holds the
-    solo width's bound on a short request's wait at 100, since 8,192's wait
-    on this class is not measured
+    a prompt read with no lane decoding keeps it too: the class names the
+    solo width at its chunk, since a wider one's wait and loan on this class
+    are not measured
     ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
   - **512 MiB of headroom**, as for the 27B.
 - **A card of 10 or 11 GB** is read as the class too: its VRAM plan refuses

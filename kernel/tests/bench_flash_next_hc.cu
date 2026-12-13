@@ -14,6 +14,7 @@
 //   ignis_kernel_flash_next_hc_bench [--calls 48] [--replays 20] [--sets 24] [--rows N] [--fused 0|1]
 //                                    [--fold 0|1] [--before KB] [--release 0|1] [--prefill 0|1]
 //                                    [--gemv 1 [--join 1] [--passes 2]] [--prompt8 1 [--passes 3]]
+//                                    [--stage 1 [--arms 7] [--passes 3] [--capture 1]] [--copies 0|1]
 //
 // --rows times one row count only, any (for a per-kernel profile of one shape). --fused 0 times the
 // decode route with its norm in a launch of its own (fn_hc_set_decode_fused; GitHub #306).
@@ -46,7 +47,25 @@
 // "ref" columns, and the mix after a pending inject on them: a lever's before and after in one session);
 // then a line per 8-bit format with its down call's split tiles' partials summed from global memory
 // and across clusters.
+//
+// --stage 1 (GitHub #958) times the stage a prompt chunk's mixes are: at 1,024 rows (one wave), 2,048 and
+// 8,192 (a chunk's call), or --rows, each arm (--arms, a mask: 1 FP8, 2 INT8, 4 BF16) and each call (the mix,
+// after an inject, after a MoE block's combine and inject, and the flush: the combine and the inject on their
+// own) on each of round 4's routes, the device's waves and down tile on each (hc_prompt8.h's set_up_form):
+// round 3's (the default), inject_weight spread over the up's CTAs, the down's codes on the 64-row up tile and on
+// the device's up tile; alternated `--passes` times, the lower and the higher, and a
+// chunk's stage (40 mixes after an inject, 38 after a combine, 2 plain, 2 flushes). Every operand a call
+// reads (the residual, y, the MoE block's accumulator, shared expert and x) cycles through eight buffers,
+// past the L2. Then each 8-bit arm's down product alone on a wave of 1,024 and of 512 rows, each tile,
+// without and with the up's codes, and its up product alone on a wave in three forms (round 3's, the codes
+// on the 64-row and on the 128-row tile). --capture 1 instead runs each arm's three calls once on round 3's
+// route and the codes on the device's up tile, eagerly, for Nsight Compute.
+//
+// --copies 1 runs every call beside the expert residency's prefetch copy (copies_beside.h), as a prompt read
+// does on a card that does not hold every expert (GitHub #958): a kernel whose CTAs fill an SM's registers or
+// shared memory waits there for a second round.
 
+#include "copies_beside.h"
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
 #include "flash_next/hc_prefill.h"
@@ -64,6 +83,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -395,6 +415,295 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
   return 0;
 }
 
+// GitHub #958: the --stage table (above).
+int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_next::HcWeights> &w, int calls,
+                int replays, int passes, int only_rows, int arms_mask, bool capture, cudaStream_t stream) {
+  namespace fn = ignis::flash_next;
+  namespace h8 = ignis::flash_next::hc_prompt8;
+  using fn::PromptEightBit;
+  const int sets = static_cast<int>(w.size());
+  // The 8-bit products take Qwen4-35B-A3B's rank alone; at Flash-Next's an 8-bit arm is its BF16 route.
+  const bool eight_here = kRank == 256;
+  if (eight_here) {
+    for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+      if (!fn::fn_hc_prepare_eight_bit(f)) {
+        std::fprintf(stderr, "the %s prompt products have no image on this device\n",
+                     f == PromptEightBit::Int8 ? "INT8" : "FP8");
+        return 1;
+      }
+    }
+    for (auto &set : w) {
+      void *down = nullptr, *up = nullptr;
+      CUDA_OK(cudaMalloc(&down, h8::int8_bytes(kRank, kWidth)));
+      CUDA_OK(cudaMalloc(&up, h8::int8_bytes(kWidth, kRank)));
+      if (!h8::int8_weights(set.mix_down.data, kRank, kWidth, down, stream) ||
+          !h8::int8_weights(set.mix_up.data, kWidth, kRank, up, stream)) {
+        std::fprintf(stderr, "int8_weights refused the mix's shapes\n");
+        return 1;
+      }
+      set.mix_down_int8 = down;
+      set.mix_up_int8 = up;
+    }
+    CUDA_OK(cudaStreamSynchronize(stream));
+  }
+  const auto scales_of = [](const void *payload, int rows, int cols) {
+    return static_cast<const void *>(static_cast<const uint8_t *>(payload) +
+                                     (static_cast<std::size_t>(rows) * cols + 255) / 256 * 256);
+  };
+  const PromptEightBit arms[3] = {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off};
+  const char *arm_names[3] = {"fp8", "int8", "bf16"};
+  const char *kinds[4] = {"mix", "+inject", "+combine", "flush"};
+  std::vector<int> widths = {1024, 2048, 8192};
+  if (only_rows > 0) widths = {only_rows};
+  // GitHub #958, round 3: every operand a call reads cycles through kResiduals buffers (a graph holds as
+  // many calls) -- the residual, and the pending inject's y and the MoE block's accumulator, shared-expert
+  // output and x -- past the L2 as a chunk's are when its mix comes round again (the sublayer between two
+  // mixes streams its own weights): between two reads of one buffer the seven other calls move 7 x 48 KiB a
+  // row of them, 336 MiB at 1,024 rows, 3.5 times the RTX 5090's L2.
+  constexpr int kResiduals = 8;
+  // GitHub #958, round 4: the routes, each the plan's waves and down tile (round 3's), the up product's route
+  // (hc_prompt8.h's set_up_form): 0 the default, round 3's (each up CTA quantizes its rows, inject_weight at the
+  // first run's end); 1 that, inject_weight spread over the row tile's CTAs; 2 the down's codes, the 64-row up
+  // tile; 3 the down's codes, the plan's up tile.
+  constexpr int kRoutes = 4;
+  const struct {
+    h8::UpForm up;
+    const char *name;
+  } routes[kRoutes] = {{h8::UpForm::Auto, "round 3"},
+                       {h8::UpForm::Bf16, "inject spread"},
+                       {h8::UpForm::Codes64, "codes 64"},
+                       {h8::UpForm::Codes, "codes, plan"}};
+  const auto set_route = [&](int r) {
+    fn::fn_hc_set_wave_plan();
+    h8::set_down_form(h8::DownForm::Auto);
+    h8::set_up_form(routes[r].up);
+  };
+  for (int rows : widths) {
+    const int wave = std::min(rows, h8::kMaxRows);
+    ninfer::DeviceArena scratch(fn::fn_hc_mix_scratch_bytes(g, rows) + (1u << 20));
+    std::vector<void *> residuals(kResiduals), ys(kResiduals), cxs(kResiduals), accs(kResiduals);
+    std::vector<float *> shareds(kResiduals);
+    std::vector<float> shared_host(static_cast<std::size_t>(rows) * kHidden);
+    for (int i = 0; i < kResiduals; ++i) {
+      const auto at = static_cast<std::size_t>(i);
+      residuals[at] = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0F, 0x958U + 16 * i);
+      ys[at] = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0F, 0x1E7U + rows + 16 * i);
+      cxs[at] = random_bf16(static_cast<std::size_t>(rows) * kHidden, 1.0F, 0x2E7U + rows + 16 * i);
+      uint32_t seed = 0x4E7U + 16 * i;
+      for (auto &v : shared_host) v = static_cast<float>(lcg(seed) >> 8) / 16777216.0F * 2.0F - 1.0F;
+      shareds[at] = static_cast<float *>(upload_bytes(shared_host.data(), shared_host.size() * 4));
+      CUDA_OK(cudaMalloc(&accs[at], static_cast<std::size_t>(rows) * kHidden * 8));
+      CUDA_OK(cudaMemset(accs[at], 0, static_cast<std::size_t>(rows) * kHidden * 8));
+    }
+    void *w_gate = random_bf16(kHidden, 0.05F, 0x3E7U);
+    void *x = nullptr;
+    float *inj = nullptr;
+    CUDA_OK(cudaMalloc(&x, static_cast<std::size_t>(rows) * kHidden * 2));
+    CUDA_OK(cudaMalloc(&inj, static_cast<std::size_t>(rows) * kStreams * 4));
+    std::vector<float> ones(static_cast<std::size_t>(rows) * kStreams, 1.0F);
+    auto *inj_prev = static_cast<float *>(upload_bytes(ones.data(), ones.size() * 4));
+    int call = 0;
+    const auto mix_call = [&](int kind, PromptEightBit f) {
+      const auto &set = w[static_cast<std::size_t>(call % sets)];
+      const auto at = static_cast<std::size_t>(call % kResiduals);
+      void *hidden = residuals[at];
+      ++call;
+      fn::PendingInject pending;
+      if (kind > 0) {
+        pending.y = ys[at];
+        pending.inj = inj_prev;
+      }
+      if (kind >= 2) {
+        pending.acc = static_cast<int64_t *>(accs[at]);
+        pending.shared = shareds[at];
+        pending.x = cxs[at];
+        pending.w_gate = w_gate;
+      }
+      if (kind == 3) return fn::fn_hc_flush(g, pending, hidden, rows, stream) == 0;
+      return kind == 0 ? fn::fn_hc_mix(g, set, hidden, rows, x, inj, scratch, stream, 0, f) == 0
+                       : fn::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream, 0, f) == 0;
+    };
+    if (capture) {
+      // One eager call of each kind and route, FP8 (and INT8 with --arms), for Nsight Compute: round 3's
+      // route (the default) and the down's codes on the plan's up tile.
+      for (int a = 0; a < 3; ++a) {
+        if ((arms_mask >> a & 1) == 0) continue;
+        for (int r : {0, kRoutes - 1}) {
+          set_route(r);
+          for (int kind = 0; kind < 3; ++kind) {
+            if (!mix_call(kind, arms[a])) {
+              std::fprintf(stderr, "a call failed: %s\n", fn::fn_last_error());
+              return 1;
+            }
+            CUDA_OK(cudaStreamSynchronize(stream));
+          }
+        }
+      }
+      set_route(0);
+      std::printf("captured calls at %d rows\n", rows);
+    } else {
+      std::printf("stage at %d rows (GitHub #958, round 4): us a call, the lower and the higher of %d passes, on each "
+                  "route; the change against round 3's\n",
+                  rows, passes);
+      std::printf("%6s %6s %9s", "rows", "arm", "call");
+      for (const auto &r : routes) std::printf(" %21s", r.name);
+      std::printf("\n");
+      const int n = std::max(kResiduals, calls * 256 / std::max(rows, 256) / 8);
+      double lo[3][4][kRoutes], hi[3][4][kRoutes];
+      for (auto &a : lo) for (auto &b : a) for (double &v : b) v = 1e30;
+      for (auto &a : hi) for (auto &b : a) for (double &v : b) v = 0.0;
+      for (int pass = 0; pass < passes; ++pass) {
+        for (int a = 0; a < 3; ++a) {
+          if ((arms_mask >> a & 1) == 0) continue;
+          for (int kind = 0; kind < 4; ++kind) {
+            // The flush (the combine and the inject on their own) is the same on every route.
+            for (int r = 0; r < (kind == 3 ? 1 : kRoutes); ++r) {
+              set_route(r);
+              const double us = graph_us_per_call(n, replays, stream, [&] { return mix_call(kind, arms[a]); });
+              lo[a][kind][r] = std::min(lo[a][kind][r], us);
+              hi[a][kind][r] = std::max(hi[a][kind][r], us);
+            }
+          }
+        }
+      }
+      set_route(0);
+      for (int a = 0; a < 3; ++a) {
+        if ((arms_mask >> a & 1) == 0) continue;
+        for (int kind = 0; kind < 4; ++kind) {
+          std::printf("%6d %6s %9s", rows, arm_names[a], kinds[kind]);
+          for (int r = 0; r < (kind == 3 ? 1 : kRoutes); ++r) {
+            std::printf(" %6.2f-%-7.2f %+6.1f%%", lo[a][kind][r], hi[a][kind][r], 100.0 * (lo[a][kind][r] / lo[a][kind][0] - 1.0));
+          }
+          std::printf("\n");
+        }
+        // A chunk's stage: 40 mixes after an inject, 38 after a combine, 2 plain, 2 flushes.
+        std::printf("%6d %6s %9s", rows, arm_names[a], "chunk ms");
+        for (int r = 0; r < kRoutes; ++r) {
+          const double ms = (40 * lo[a][1][r] + 38 * lo[a][2][r] + 2 * lo[a][0][r] + 2 * lo[a][3][0]) / 1000.0;
+          std::printf(" %14.3f %+6.1f%%", ms,
+                      100.0 * (ms / ((40 * lo[a][1][0] + 38 * lo[a][2][0] + 2 * lo[a][0][0] + 2 * lo[a][3][0]) / 1000.0) - 1.0));
+        }
+        std::printf("\n");
+      }
+      // The down product alone on a wave of 1,024 and of 512 rows, each tile, without and with the up's codes
+      // (GitHub #958, round 4), its codes as warm in the L2 as the norm leaves them, its weights over the sets.
+      if (eight_here && rows == widths.front()) {
+        for (int down_rows : {1024, 512}) {
+          void *codes = random_bf16(static_cast<std::size_t>(down_rows) * kWidth / 2, 0.5F, 0xC0DEU);
+          std::vector<float> scale_host(static_cast<std::size_t>(down_rows) * kStreams, 0.01F);
+          auto *code_scales = static_cast<float *>(upload_bytes(scale_host.data(), scale_host.size() * 4));
+          void *act_out = nullptr, *partials = nullptr;
+          CUDA_OK(cudaMalloc(&act_out, static_cast<std::size_t>(down_rows) * kRank * 2));
+          CUDA_OK(cudaMalloc(&partials, h8::partial_bytes(down_rows, kRank)));
+          const h8::DownForm forms[3] = {h8::DownForm::Square, h8::DownForm::Wide128, h8::DownForm::Wide64};
+          const char *form_names[6] = {"64 x 64",          "128 x 128",          "64 x 128",
+                                       "64 x 64 + codes",  "128 x 128 + codes",  "64 x 128 + codes"};
+          for (int a = 0; a < 2; ++a) {
+            if ((arms_mask >> a & 1) == 0) continue;
+            const bool int8 = arms[a] == PromptEightBit::Int8;
+            double d_lo[6] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30}, d_hi[6] = {0, 0, 0, 0, 0, 0};
+            for (int pass = 0; pass < passes; ++pass) {
+              for (int form = 0; form < 6; ++form) {
+                const double us = graph_us_per_call(std::max(calls, 8), replays, stream, [&] {
+                  const auto &set = w[static_cast<std::size_t>(call % sets)];
+                  ++call;
+                  h8::Down d;
+                  d.codes = static_cast<const uint8_t *>(codes);
+                  d.scales = code_scales;
+                  d.rows = down_rows;
+                  d.rank = kRank;
+                  d.width = kWidth;
+                  d.w_codes = static_cast<const uint8_t *>(int8 ? set.mix_down_int8 : set.mix_down.data);
+                  d.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(set.mix_down_int8) +
+                                                                h8::int8_scales_offset(kRank, kWidth))
+                                    : scales_of(set.mix_down.data, kRank, kWidth);
+                  d.partials = static_cast<float *>(partials);
+                  d.act = static_cast<__nv_bfloat16 *>(act_out);
+                  d.form = forms[form % 3];
+                  d.act_codes = form >= 3;
+                  return h8::launch_down(arms[a], d, stream) && cudaGetLastError() == cudaSuccess;
+                });
+                d_lo[form] = std::min(d_lo[form], us);
+                d_hi[form] = std::max(d_hi[form], us);
+              }
+            }
+            for (int form = 0; form < 6; ++form) {
+              std::printf("%6d %6s down alone on a wave of %d rows, %-18s %6.2f-%-7.2f\n", rows, arm_names[a], down_rows,
+                          form_names[form], d_lo[form], d_hi[form]);
+            }
+          }
+          for (void *p : {codes, static_cast<void *>(code_scales), act_out, partials}) CUDA_OK(cudaFree(p));
+        }
+      }
+      // The up product alone on one wave, the normed rows read, half-tile runs, GitHub #958 round 4's forms:
+      // round 3's (each CTA quantizes its rows, inject_weight at the first run's end), the down's codes on the
+      // 64-row tile and on the 128-row one (codes of no NaN, a scale of 0.01 a row).
+      if (eight_here) {
+        void *act = random_bf16(static_cast<std::size_t>(wave) * kRank, 0.5F, 0x3C0U + rows);
+        std::vector<uint8_t> coded_host(static_cast<std::size_t>(wave) * kRank * 2, 0);
+        uint32_t code_seed = 0xC0DEU + rows;
+        for (int t = 0; t < wave; ++t) {
+          uint8_t *row = coded_host.data() + static_cast<std::size_t>(t) * kRank * 2;
+          for (int k = 0; k < kRank; ++k) row[k] = static_cast<uint8_t>((lcg(code_seed) >> 8) & 0x37U);
+          const float scale = 0.01F;
+          std::memcpy(row + kRank, &scale, sizeof(scale));
+        }
+        void *coded = upload_bytes(coded_host.data(), coded_host.size());
+        void *normed = random_bf16(static_cast<std::size_t>(wave) * kWidth, 2.0F, 0x2C0U + rows);
+        std::vector<float> inv_host(static_cast<std::size_t>(wave) * kStreams, 0.7F);
+        auto *inv_rms = static_cast<float *>(upload_bytes(inv_host.data(), inv_host.size() * 4));
+        std::vector<float> part_host(static_cast<std::size_t>(wave) * kStreams * kStreams, 0.5F);
+        auto *part = static_cast<float *>(upload_bytes(part_host.data(), part_host.size() * 4));
+        const char *forms[3] = {"round 3", "codes, 64 rows", "codes, 128 rows"};
+        for (int a = 0; a < 2; ++a) {
+          if ((arms_mask >> a & 1) == 0) continue;
+          const PromptEightBit f = arms[a];
+          const bool int8 = f == PromptEightBit::Int8;
+          double up_lo[3] = {1e30, 1e30, 1e30}, up_hi[3] = {0, 0, 0};
+          for (int pass = 0; pass < passes; ++pass) {
+            for (int form = 0; form < 3; ++form) {
+              const double us = graph_us_per_call(std::max(calls, 8), replays, stream, [&] {
+                const auto &set = w[static_cast<std::size_t>(call % sets)];
+                ++call;
+                h8::Up u;
+                u.act = static_cast<const __nv_bfloat16 *>(form == 0 ? act : coded);
+                u.act_codes = form > 0;
+                u.tile_rows = form == 0 ? 0 : form == 1 ? 64 : 128;
+                u.inject_tail = form == 0;
+                u.rows = wave;
+                u.hidden = kHidden;
+                u.rank = kRank;
+                u.w_codes = static_cast<const uint8_t *>(int8 ? set.mix_up_int8 : set.mix_up.data);
+                u.w_scales = int8 ? static_cast<const void *>(static_cast<const uint8_t *>(set.mix_up_int8) +
+                                                              h8::int8_scales_offset(kWidth, kRank))
+                                  : scales_of(set.mix_up.data, kWidth, kRank);
+                u.normed = static_cast<const __nv_bfloat16 *>(normed);
+                u.inject_part = part;
+                u.x = static_cast<__nv_bfloat16 *>(x);
+                u.inj = inj;
+                return h8::launch_up(f, u, stream) && cudaGetLastError() == cudaSuccess;
+              });
+              up_lo[form] = std::min(up_lo[form], us);
+              up_hi[form] = std::max(up_hi[form], us);
+            }
+          }
+          for (int form = 0; form < 3; ++form) {
+            std::printf("%6d %6s up alone on a wave of %d rows, %-16s %6.2f-%-7.2f\n", rows, arm_names[a], wave,
+                        forms[form], up_lo[form], up_hi[form]);
+          }
+        }
+        for (void *p : {act, coded, normed, static_cast<void *>(inv_rms), static_cast<void *>(part)}) CUDA_OK(cudaFree(p));
+      }
+    }
+    for (int i = 0; i < kResiduals; ++i) {
+      const auto at = static_cast<std::size_t>(i);
+      for (void *p : {residuals[at], ys[at], cxs[at], static_cast<void *>(shareds[at]), accs[at]}) CUDA_OK(cudaFree(p));
+    }
+    for (void *p : {w_gate, x, static_cast<void *>(inj), static_cast<void *>(inj_prev)}) CUDA_OK(cudaFree(p));
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -408,6 +717,10 @@ int main(int argc, char **argv) {
   bool join = false;
   int passes = 2;
   bool prompt8 = false;
+  bool stage = false;
+  bool capture = false;
+  bool beside = false;
+  int arms_mask = 7;
   for (int i = 1; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--calls") == 0) {
       calls = std::max(1, std::atoi(argv[i + 1]));
@@ -435,6 +748,14 @@ int main(int argc, char **argv) {
       passes = std::max(1, std::atoi(argv[i + 1]));
     } else if (std::strcmp(argv[i], "--prompt8") == 0) {
       prompt8 = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--stage") == 0) {
+      stage = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--capture") == 0) {
+      capture = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--copies") == 0) {
+      beside = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--arms") == 0) {
+      arms_mask = std::atoi(argv[i + 1]) & 7;
     }
   }
   // ignis_moe_prepare prepares the FP8 linear too; the unfolded combine needs the MoE ops'.
@@ -442,7 +763,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }
-  ignis::flash_next::fn_hc_prepare();
+  ignis::flash_next::fn_hc_prepare(beside);
   ignis::flash_next::Geometry g;
   g.streams = kStreams;
   g.hidden = kHidden;
@@ -462,8 +783,15 @@ int main(int argc, char **argv) {
   CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   std::printf("HC mix, 4 x %d streams, rank %d, FP8 mix_down/mix_up; %d calls per graph over %d weight sets\n", kHidden,
               kRank, calls, sets);
+  const std::unique_ptr<CopiesBeside> copies = beside ? std::make_unique<CopiesBeside>() : nullptr;
+  if (beside) std::printf("beside the expert residency's copies\n");
   if (prompt8) {
     const int rc = prompt8_bench(g, w, calls, replays, passes, only_rows, stream);
+    CUDA_OK(cudaStreamDestroy(stream));
+    return rc;
+  }
+  if (stage) {
+    const int rc = stage_bench(g, w, calls, replays, passes, only_rows, arms_mask, capture, stream);
     CUDA_OK(cudaStreamDestroy(stream));
     return rc;
   }

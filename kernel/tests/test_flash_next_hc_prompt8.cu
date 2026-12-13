@@ -43,6 +43,39 @@
 //               and 1,029 rows; a captured call replays its eager bytes; Off is the route before it, bit
 //               for bit, and so is an 8-bit call of 1 to 8 rows (the decode route).
 //   price       the 8-bit products' error against the BF16 activations' (reported only).
+//   row norm    GitHub #958: the waves' norm on one CTA a row (a pending combine inside the norm's load),
+//               with the normed rows written and read (the default) and with the up product rebuilding
+//               them (fn_hc_set_row_norm_rebuild on), against the route before it (fn_hc_set_row_norm
+//               off) and against fn_hc_flush then fn_hc_mix, byte for byte: x, the
+//               injection weights, the residual, the accumulator, at 16, 1,029 and 2,048 rows with
+//               nothing, an inject or a combine pending, on the CTAs the waves take alone and on those they
+//               take beside the expert residency's copies; a folded combine leaves y unwritten.
+//   tiles       GitHub #958, round 3: the down product's wide tiles (128 and 64 rows x 128 outputs, a
+//               cluster a tile) and the square one by name against the frozen kernels, byte for byte, raw
+//               and fused, at every width a wave takes; a prompt call in waves of 1,024, 512 and 256 rows,
+//               on each tile, its down launch the norm's programmatic dependent or not, against round 2's
+//               route, byte for byte, at 1,029 and 2,048 rows with nothing, an inject or a combine pending.
+//   up codes    GitHub #958, round 4: the down's codes for the up (Down::act_codes) on every form and sum
+//               against the format's rule on the activations the call writes without them, byte for byte,
+//               at 1 to 1,024 rows; the up on them, on the 64-row and the 128-row tile at 1 to 1,024 rows
+//               and 1 to the most CTAs a row tile, and inject_weight spread, against round 3's kernel: the
+//               product, x and the injection weights byte for byte; the mix's waves on each up route
+//               (round 3's, the default; spread; the codes on either tile, on the square and the wide down
+//               tiles) against round 2's route, byte for byte (the tiles' case above); the norm's and x
+//               codes' cases on the default route and on the codes.
+//   x codes     GitHub #960 (spec #954): the FP8 up product with x's FP8 activations (Up::x_codes)
+//               against ignis_image_quantize_tokens run on the x it writes, codes and scales byte for
+//               byte, x and the inject weights as the launch without them writes them: at 1 to 1,024
+//               rows, the row tiles split over 1 to 64 CTAs (every grid the card holds at once, as
+//               codes_fit asks; a larger one refused) and the device's, the normed rows read and
+//               rebuilt, a zero row, rows below the smallest amax, with an Inf and with a NaN; launches
+//               back to back as programmatic dependents and a captured launch replayed (the state the
+//               launch's CTAs share reset by each); at Flash-Next's hidden (2,560) too; INT8 and a raw
+//               call refused. fn_hc_mix_after with MixCodes: every wave's codes the pass's and x
+//               unchanged at 9, 16, 1,029 and 2,048 rows with an inject or a combine pending, written
+//               set at 1,029 and 2,048 rows; a call of 9 or 16 rows (too few slots in the mix's scratch for
+//               its up CTAs' row amax), of 8 rows, the INT8 format, Off and the frozen kernels write none; a
+//               captured call replays its eager codes.
 //
 // sm_120a for FP8 (its image is the sm_120a set's). GPU test (ADR 0006): no SKIP_RETURN_CODE, a
 // missing device fails.
@@ -52,6 +85,7 @@
 #include "flash_next/hc_prompt8_gate.cuh"
 
 #include "ignis_fp8_linear.h"
+#include "ignis_image_gemm.h"
 #include "ignis_moe.h"
 
 #include <cuda_bf16.h>
@@ -96,7 +130,9 @@ constexpr int kRank = 256;
 constexpr double kEps = 1e-6;
 constexpr int kSegments = h8::kSegments;
 
-const char *name(PromptEightBit f) { return f == PromptEightBit::Int8 ? "INT8" : "FP8"; }
+const char *name(PromptEightBit f) {
+  return f == PromptEightBit::Int8 ? "INT8" : f == PromptEightBit::Fp8 ? "FP8" : "BF16";
+}
 
 uint32_t lcg(uint32_t &state) {
   state = state * 1664525U + 1013904223U;
@@ -453,9 +489,10 @@ struct Reference {
   Reference &operator=(const Reference &) = delete;
 };
 
-// `sum`: where a split tile's partials meet (hc_prompt8.h's Down).
+// `sum`: where a split tile's partials meet, `form` the tile (hc_prompt8.h's Down).
 DownRun run_down(const Weights &w, PromptEightBit f, const DownInput &in, int rows, bool raw, int split,
-                 bool reference = false, h8::PartialSum sum = h8::PartialSum::Auto) {
+                 bool reference = false, h8::PartialSum sum = h8::PartialSum::Auto,
+                 h8::DownForm form = h8::DownForm::Auto, bool act_codes = false) {
   const Reference frozen(reference);
   auto *d_codes = upload(in.codes);
   auto *d_scales = upload(in.scales);
@@ -476,6 +513,8 @@ DownRun run_down(const Weights &w, PromptEightBit f, const DownInput &in, int ro
   d.raw = raw;
   d.split = split;
   d.partial_sum = sum;
+  d.form = form;
+  d.act_codes = act_codes;
   check(h8::launch_down(f, d, nullptr), std::string(name(f)) + " down takes " + std::to_string(rows) + " rows");
   cuda_ok(cudaGetLastError(), "down launch");
   cuda_ok(cudaDeviceSynchronize(), "down sync");
@@ -523,10 +562,13 @@ struct UpRun {
   std::vector<float> inj;
 };
 
+// GitHub #958, round 4: `coded`, the rows' codes and scales in place of `act` (hc_prompt8.h's Down::act_codes
+// layout), on a tile of `tile_rows` (0: the device's); `inject_tail`, inject_weight at the first run's end.
 UpRun run_up(const Weights &w, PromptEightBit f, const std::vector<uint16_t> &act, const std::vector<uint16_t> &normed,
-             const std::vector<float> &inject_part, int rows, bool raw, int groups, bool reference = false) {
+             const std::vector<float> &inject_part, int rows, bool raw, int groups, bool reference = false,
+             const std::vector<uint8_t> *coded = nullptr, int tile_rows = 0, bool inject_tail = false) {
   const Reference frozen(reference);
-  auto *d_act = upload(act);
+  void *d_act = coded != nullptr ? static_cast<void *>(upload(*coded)) : static_cast<void *>(upload(act));
   auto *d_normed = upload(normed);
   auto *d_part = upload(inject_part);
   const std::size_t out_n = static_cast<std::size_t>(rows) * (raw ? kWidth : kHidden);
@@ -547,6 +589,9 @@ UpRun run_up(const Weights &w, PromptEightBit f, const std::vector<uint16_t> &ac
   u.inj = d_inj;
   u.raw = raw ? static_cast<__nv_bfloat16 *>(d_out) : nullptr;
   u.groups = groups;
+  u.act_codes = coded != nullptr;
+  u.tile_rows = tile_rows;
+  u.inject_tail = inject_tail;
   check(h8::launch_up(f, u, nullptr), std::string(name(f)) + " up takes " + std::to_string(rows) + " rows");
   cuda_ok(cudaGetLastError(), "up launch");
   cuda_ok(cudaDeviceSynchronize(), "up sync");
@@ -1070,6 +1115,847 @@ void mix_route_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scr
   }
 }
 
+// GitHub #958: an 8-bit call's waves with their norm on one CTA a row (a pending combine inside the
+// norm's load; with fn_hc_set_row_norm_rebuild on, no normed rows: the up product rebuilds them from the
+// residual and the rows' inverse RMS)
+// against the same call on the route before it (fn_hc_set_row_norm off: the normed rows written and
+// read, the combine on its own) and, with an inject or a combine pending, against fn_hc_flush (the MoE
+// combine's own kernel, the inject's) then fn_hc_mix: x, the injection weights, the residual and the
+// accumulator (zeroed) byte for byte, nothing, an inject or a combine pending, at 16 rows (one narrow
+// wave; its pending flushed first), 1,029 (a wave and a tail of 5) and 2,048; a folded combine leaves y
+// unwritten.
+// GitHub #958, round 3: the down product's wide tiles (128 and 64 rows x 128 outputs, a K sub-segment a CTA,
+// the tile's CTAs one cluster) and the square one asked by name, against the frozen kernels byte for byte,
+// raw and fused, at every width a load's waves take (a wave is at most 1,024 rows, its last one any of 1 to
+// 1,024; a wide tile's rows past the call's among them); the 36-SM card's plan picks the wide 128 one at
+// 1,024, 512 and 256 rows (launch_plan.h), which run here as they would there.
+void down_form_case(const Weights &w, PromptEightBit f) {
+  const std::string label = std::string(name(f)) + " down, ";
+  const struct {
+    h8::DownForm form;
+    const char *name;
+  } forms[] = {{h8::DownForm::Wide128, "the 128 x 128 tile"}, {h8::DownForm::Wide64, "the 64 x 128 tile"},
+               {h8::DownForm::Square, "the 64 x 64 tile asked by name"}};
+  for (int rows : {1, 2, 3, 5, 8, 9, 16, 64, 65, 127, 128, 129, 256, 384, 511, 512, 700, 1000, 1024}) {
+    const std::string at = " at " + std::to_string(rows) + " rows";
+    const DownInput din = down_input(rows, f, 0x958AU + rows);
+    for (bool raw : {true, false}) {
+      const DownRun frozen = run_down(w, f, din, rows, raw, 0, true);
+      for (const auto &form : forms) {
+        check(run_down(w, f, din, rows, raw, 0, false, h8::PartialSum::Auto, form.form).out == frozen.out,
+              label + form.name + (raw ? ", the product," : ", and the activation,") + " is the frozen kernel's" + at);
+      }
+    }
+  }
+  // A wide tile is a split of kSegments across clusters: asked with another split or the global sum, refused.
+  const DownInput din = down_input(64, f, 0x958BU);
+  h8::Down d;
+  d.rows = 64;
+  d.rank = kRank;
+  d.width = kWidth;
+  d.form = h8::DownForm::Wide128;
+  d.split = 4;
+  auto *codes = upload(din.codes);
+  auto *scales = upload(din.scales);
+  d.codes = codes;
+  d.scales = scales;
+  d.w_codes = w.down_codes(f);
+  d.w_scales = w.down_scales(f);
+  d.act = static_cast<__nv_bfloat16 *>(device_bytes(64 * kRank * 2));
+  d.partials = static_cast<float *>(device_bytes(h8::partial_bytes(64, kRank)));
+  check(!h8::launch_down(f, d, nullptr), label + "a wide tile refuses a split of 4");
+  d.split = 0;
+  d.partial_sum = h8::PartialSum::Global;
+  check(!h8::launch_down(f, d, nullptr), label + "a wide tile refuses the global sum");
+  d.partial_sum = h8::PartialSum::Auto;
+  float *partials = d.partials;
+  d.partials = nullptr;
+  check(!h8::launch_down(f, d, nullptr), label + "a wide tile refuses a call with no partials");
+  cudaFree(codes);
+  cudaFree(scales);
+  cudaFree(d.act);
+  cudaFree(partials);
+}
+
+// GitHub #958, round 4: rows laid out as the down writes the up's codes over `act` (Down::act_codes): each row's
+// rank codes, then its fp32 scale, of the row's BF16 values by quantize_row (the format's rule restated on the
+// host); the rest of the row zero.
+std::vector<uint8_t> coded_rows(const std::vector<uint16_t> &act, int rows, PromptEightBit f) {
+  std::vector<uint8_t> out(static_cast<std::size_t>(rows) * kRank * 2, 0);
+  std::vector<float> v(kRank);
+  for (int t = 0; t < rows; ++t) {
+    for (int k = 0; k < kRank; ++k) v[k] = bf16_value(act[static_cast<std::size_t>(t) * kRank + k]);
+    uint8_t *row = out.data() + static_cast<std::size_t>(t) * kRank * 2;
+    float scale = 0.0F;
+    quantize_row(v.data(), kRank, f, row, scale);
+    std::memcpy(row + kRank, &scale, sizeof(scale));
+  }
+  return out;
+}
+
+// GitHub #958, round 4: the down product's codes for the up (Down::act_codes), on every form and sum (the
+// device's, a split of 1, of kSegments across clusters and from global memory, both wide tiles), at widths
+// from 1 to 1,024 rows: each row's codes and scale those of the row's activations the same call writes
+// without them, byte for byte (the scale's bits too); a raw call asking for them refused.
+void act_codes_case(const Weights &w, PromptEightBit f) {
+  const std::string label = std::string(name(f)) + " down's codes for the up, ";
+  const struct {
+    h8::DownForm form;
+    int split;
+    h8::PartialSum sum;
+    const char *name;
+  } forms[] = {{h8::DownForm::Auto, 0, h8::PartialSum::Auto, "the device's form"},
+               {h8::DownForm::Square, 1, h8::PartialSum::Auto, "the 64 x 64 tile unsplit"},
+               {h8::DownForm::Square, kSegments, h8::PartialSum::Cluster, "the 64 x 64 tile summed across clusters"},
+               {h8::DownForm::Square, kSegments, h8::PartialSum::Global, "the 64 x 64 tile summed by its last CTA"},
+               {h8::DownForm::Wide128, 0, h8::PartialSum::Auto, "the 128 x 128 tile"},
+               {h8::DownForm::Wide64, 0, h8::PartialSum::Auto, "the 64 x 128 tile"}};
+  for (int rows : {1, 8, 9, 63, 64, 65, 127, 129, 200, 384, 511, 700, 1000, 1024}) {
+    const std::string at = " at " + std::to_string(rows) + " rows";
+    const DownInput din = down_input(rows, f, 0x958CU + rows);
+    for (const auto &form : forms) {
+      const DownRun plain = run_down(w, f, din, rows, false, form.split, false, form.sum, form.form);
+      const DownRun coded = run_down(w, f, din, rows, false, form.split, false, form.sum, form.form, true);
+      const std::vector<uint8_t> want = coded_rows(plain.out, rows, f);
+      const auto *got = reinterpret_cast<const uint8_t *>(coded.out.data());
+      int bad = 0;
+      for (int t = 0; t < rows; ++t) {
+        const std::size_t row = static_cast<std::size_t>(t) * kRank * 2;
+        bad += std::memcmp(got + row, want.data() + row, kRank + sizeof(float)) != 0 ? 1 : 0;
+      }
+      check(bad == 0, label + form.name + at + ": every row's codes and scale its activations' (" + std::to_string(bad) +
+                          " rows differ)");
+    }
+  }
+  const DownInput din = down_input(64, f, 0x958DU);
+  h8::Down d;
+  d.rows = 64;
+  d.rank = kRank;
+  d.width = kWidth;
+  auto *codes = upload(din.codes);
+  auto *scales = upload(din.scales);
+  d.codes = codes;
+  d.scales = scales;
+  d.w_codes = w.down_codes(f);
+  d.w_scales = w.down_scales(f);
+  d.act = static_cast<__nv_bfloat16 *>(device_bytes(64 * kRank * 2));
+  d.partials = static_cast<float *>(device_bytes(h8::partial_bytes(64, kRank)));
+  d.raw = true;
+  d.act_codes = true;
+  check(!h8::launch_down(f, d, nullptr), label + "a raw call refuses them");
+  cudaFree(codes);
+  cudaFree(scales);
+  cudaFree(d.act);
+  cudaFree(d.partials);
+}
+
+// GitHub #958, round 4: the up product on the down's codes (Up::act_codes), on the 64-row tile and the 128-row
+// one, inject_weight spread over the row tile's CTAs, against round 3's kernel (each CTA quantizes its rows,
+// inject_weight at the first run's end): the product, x and the injection weights the same bytes, at widths
+// from 1 to 1,024 rows and the device's, one, seven and the most CTAs a row tile; and round 3's kernel with
+// inject_weight spread so too. The 128-row tile refused without the codes.
+void up_codes_case(const Weights &w, PromptEightBit f) {
+  const std::string label = std::string(name(f)) + " up on the down's codes, ";
+  for (int rows : {1, 5, 64, 65, 100, 128, 129, 300, 512, 700, 1024}) {
+    const UpInput in = up_input(rows, 0x958EU + rows);
+    const std::vector<uint8_t> coded = coded_rows(in.act, rows, f);
+    for (bool raw : {true, false}) {
+      const std::string at = std::string(raw ? "the product" : "x and the injection weights") + " at " +
+                             std::to_string(rows) + " rows";
+      const UpRun round3 = run_up(w, f, in.act, in.normed, in.part, rows, raw, 0, false, nullptr, 0, true);
+      check(round3.out != std::vector<uint16_t>(round3.out.size(), 0xFFFF), label + "round 3's kernel wrote " + at);
+      const auto same = [&](const UpRun &run) {
+        return run.out == round3.out &&
+               (raw || std::memcmp(run.inj.data(), round3.inj.data(), run.inj.size() * sizeof(float)) == 0);
+      };
+      check(same(run_up(w, f, in.act, in.normed, in.part, rows, raw, 0)),
+            label + "round 3's kernel with inject_weight spread, " + at);
+      for (int tile : {64, 128}) {
+        const int most = 2 * kHidden / (tile == 64 ? 32 : 16);
+        for (int groups : {0, 1, 7, most}) {
+          check(same(run_up(w, f, in.act, in.normed, in.part, rows, raw, groups, false, &coded, tile)),
+                label + "the " + std::to_string(tile) + "-row tile, " + (groups == 0 ? std::string("the device's") : std::to_string(groups)) +
+                    " CTAs a row tile, " + at);
+        }
+      }
+    }
+  }
+  {
+    const UpInput in = up_input(64, 0x958FU);
+    auto *d_act = upload(in.act);
+    auto *d_normed = upload(in.normed);
+    void *d_x = device_bytes(static_cast<std::size_t>(64) * kHidden * 2);
+    h8::Up u;
+    u.act = reinterpret_cast<const __nv_bfloat16 *>(d_act);
+    u.rows = 64;
+    u.hidden = kHidden;
+    u.rank = kRank;
+    u.w_codes = w.up_codes(f);
+    u.w_scales = w.up_scales(f);
+    u.normed = reinterpret_cast<const __nv_bfloat16 *>(d_normed);
+    u.x = static_cast<__nv_bfloat16 *>(d_x);
+    u.tile_rows = 128;
+    check(!h8::launch_up(f, u, nullptr), label + "the 128-row tile refused without the codes");
+    u.tile_rows = 96;
+    u.act_codes = true;
+    check(!h8::launch_up(f, u, nullptr), label + "a tile of 96 rows refused");
+    cudaFree(d_act);
+    cudaFree(d_normed);
+    cudaFree(d_x);
+  }
+}
+
+// GitHub #958, round 3: a prompt call's waves of 1,024 (the RTX 5090's plan), 512 (a 36-SM card's) and 256
+// rows, each down form, and the down launch the norm launch's programmatic dependent or not: x, the injection weights, the
+// residual and the accumulator the same bytes, at 1,029 and 2,048 rows, nothing, an inject or a combine
+// pending.
+void wave_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch) {
+  static const char *const kKind[] = {"nothing", "an inject", "a combine"};
+  const fn::HcWeights dw = device_weights(w);
+  constexpr int kMaxRows = 2048;
+  const auto hidden = random_bf16(static_cast<std::size_t>(kMaxRows) * kWidth, 2.0, 0x95DU);
+  const auto y_in = random_bf16(static_cast<std::size_t>(kMaxRows) * kHidden, 1.0, 0x95EU);
+  std::vector<float> pinj(static_cast<std::size_t>(kMaxRows) * kStreams);
+  uint32_t seed = 0x95FU;
+  for (auto &v : pinj) v = static_cast<float>(bf(1.0 + 0.5 * uniform(seed)));
+  std::vector<long long> acc(static_cast<std::size_t>(kMaxRows) * kHidden);
+  std::vector<float> shared(acc.size());
+  for (std::size_t i = 0; i < acc.size(); ++i) {
+    acc[i] = static_cast<long long>(std::llround(uniform(seed) * 2.0 * 4294967296.0));
+    shared[i] = static_cast<float>(uniform(seed));
+  }
+  const auto combine_x = random_bf16(acc.size(), 1.0, 0x960U);
+  const auto w_gate = random_bf16(kHidden, 0.05, 0x961U);
+  auto *d_y = upload(y_in);
+  auto *d_pinj = upload(pinj);
+  auto *d_shared = upload(shared);
+  auto *d_cx = upload(combine_x);
+  auto *d_gate = upload(w_gate);
+  auto *d_acc = static_cast<long long *>(device_bytes(acc.size() * 8));
+  void *d_h = device_bytes(hidden.size() * 2);
+  void *d_x = device_bytes(static_cast<std::size_t>(kMaxRows) * kHidden * 2);
+  float *d_i = static_cast<float *>(device_bytes(static_cast<std::size_t>(kMaxRows) * kStreams * 4));
+  struct Out {
+    std::vector<uint16_t> x, h;
+    std::vector<float> inj;
+    std::vector<long long> acc;
+  };
+  // 0: round 2's route (1,024-row waves, the square tile, the down launch on its own, the up quantizing its
+  // rows, inject_weight at its first run's end); 1: the plan's waves and tile, the down launch dependent, the
+  // down's codes on the plan's up tile (GitHub #958, round 4, as arms 2 to 4); 2: 512-row waves, the 128 x 128
+  // tile; 3: 256-row waves, the 64 x 128 tile; 4: 1,024-row waves, the 128 x 128 tile, the down launch on its
+  // own. GitHub #958, round 4: 5 the default (the plan's waves and tile, round 3's up); 6 the up quantizing its
+  // rows, inject_weight spread; 7 the down's codes on the 64-row up tile; 8 1,024-row waves on the square
+  // tile, its codes on the 128-row up tile; 9 256-row waves on the square tile, its codes on the 64-row up tile.
+  constexpr int kArms = 10;
+  const struct {
+    int32_t wave;
+    h8::DownForm form;
+    bool dependent;
+    h8::UpForm up;
+  } arms[kArms] = {{1024, h8::DownForm::Square, false, h8::UpForm::Auto},
+                   {0, h8::DownForm::Auto, true, h8::UpForm::Codes},
+                   {512, h8::DownForm::Wide128, true, h8::UpForm::Codes},
+                   {256, h8::DownForm::Wide64, true, h8::UpForm::Codes},
+                   {1024, h8::DownForm::Wide128, false, h8::UpForm::Codes},
+                   {0, h8::DownForm::Auto, true, h8::UpForm::Auto},
+                   {0, h8::DownForm::Auto, true, h8::UpForm::Bf16},
+                   {0, h8::DownForm::Auto, true, h8::UpForm::Codes64},
+                   {1024, h8::DownForm::Square, false, h8::UpForm::Codes128},
+                   {256, h8::DownForm::Square, false, h8::UpForm::Codes64}};
+  for (int kind = 0; kind < 3; ++kind) {
+    for (int rows : {1029, kMaxRows}) {
+      const std::string label = std::string(name(f)) + " mix in waves, " + kKind[kind] + " pending, " +
+                                std::to_string(rows) + " rows: ";
+      fn::PendingInject pending;
+      if (kind > 0) {
+        pending.y = d_y;
+        pending.inj = d_pinj;
+      }
+      if (kind == 2) {
+        pending.acc = reinterpret_cast<int64_t *>(d_acc);
+        pending.shared = d_shared;
+        pending.x = d_cx;
+        pending.w_gate = d_gate;
+      }
+      Out out[kArms];
+      for (int arm = 0; arm < kArms; ++arm) {
+        fn::fn_hc_set_wave_plan(arms[arm].wave, arms[arm].dependent);
+        h8::set_down_form(arms[arm].form);
+        h8::set_up_form(arms[arm].up);
+        cuda_ok(cudaMemcpy(d_h, hidden.data(), hidden.size() * 2, cudaMemcpyHostToDevice), "reset hidden");
+        cuda_ok(cudaMemcpy(d_acc, acc.data(), acc.size() * 8, cudaMemcpyHostToDevice), "reset acc");
+        cuda_ok(cudaMemcpy(d_y, y_in.data(), y_in.size() * 2, cudaMemcpyHostToDevice), "reset y");
+        cuda_ok(cudaMemset(static_cast<char *>(scratch.base()) + scratch.used(), 0xFF, scratch.capacity() - scratch.used()),
+                "poison the scratch");
+        cuda_ok(cudaMemset(d_x, 0xFF, static_cast<std::size_t>(kMaxRows) * kHidden * 2), "poison x");
+        cuda_ok(cudaMemset(d_i, 0xFF, static_cast<std::size_t>(kMaxRows) * kStreams * 4), "poison inj");
+        const int32_t rc = kind == 0 ? fn::fn_hc_mix(geometry(), dw, d_h, rows, d_x, d_i, scratch, nullptr, 0, f)
+                                     : fn::fn_hc_mix_after(geometry(), dw, pending, d_h, rows, d_x, d_i, scratch, nullptr, 0, f);
+        check(rc == 0, label + "arm " + std::to_string(arm) + " runs: " + fn::fn_last_error());
+        cuda_ok(cudaDeviceSynchronize(), "wave sync");
+        out[arm].x = download<uint16_t>(d_x, static_cast<std::size_t>(rows) * kHidden);
+        out[arm].h = download<uint16_t>(d_h, static_cast<std::size_t>(rows) * kWidth);
+        out[arm].inj = download<float>(d_i, static_cast<std::size_t>(rows) * kStreams);
+        out[arm].acc = download<long long>(d_acc, static_cast<std::size_t>(rows) * kHidden);
+      }
+      fn::fn_hc_set_wave_plan();
+      h8::set_down_form(h8::DownForm::Auto);
+      h8::set_up_form(h8::UpForm::Auto);
+      check(out[0].x != std::vector<uint16_t>(out[0].x.size(), 0xFFFF), label + "round 2's route wrote x (the comparison has power)");
+      static const char *const kArm[] = {"",
+                                         "the plan's down and its codes on the plan's up tile",
+                                         "512-row waves' on the 128 x 128 tile",
+                                         "256-row waves' on the 64 x 128 tile",
+                                         "the down launch's on its own",
+                                         "the default's (round 3's up)",
+                                         "the up's with inject_weight spread",
+                                         "the down's codes' on the 64-row up tile",
+                                         "the square down tile's codes' on the 128-row up tile",
+                                         "256-row waves' square tile's codes on the 64-row up tile"};
+      for (int arm = 1; arm < kArms; ++arm) {
+        const std::string other = std::string(kArm[arm]) + " against round 2's route";
+        check(out[0].x == out[arm].x, label + "x, " + other);
+        check(std::memcmp(out[0].inj.data(), out[arm].inj.data(), out[0].inj.size() * 4) == 0,
+              label + "the injection weights, " + other);
+        check(out[0].h == out[arm].h, label + "the residual, " + other);
+        check(out[0].acc == out[arm].acc, label + "the accumulator, " + other);
+      }
+    }
+  }
+  for (void *p : {static_cast<void *>(d_y), static_cast<void *>(d_pinj), static_cast<void *>(d_shared),
+                  static_cast<void *>(d_cx), static_cast<void *>(d_gate), static_cast<void *>(d_acc), d_h, d_x,
+                  static_cast<void *>(d_i)}) {
+    cudaFree(p);
+  }
+}
+
+void row_norm_case(const Weights &w, PromptEightBit f, ninfer::DeviceArena &scratch) {
+  static const char *const kKind[] = {"nothing", "an inject", "a combine"};
+  const fn::HcWeights dw = device_weights(w);
+  constexpr int kMaxRows = 2048;
+  const auto hidden = random_bf16(static_cast<std::size_t>(kMaxRows) * kWidth, 2.0, 0x958U);
+  const auto y_in = random_bf16(static_cast<std::size_t>(kMaxRows) * kHidden, 1.0, 0x959U);
+  std::vector<float> pinj(static_cast<std::size_t>(kMaxRows) * kStreams);
+  uint32_t seed = 0x95AU;
+  for (auto &v : pinj) v = static_cast<float>(bf(1.0 + 0.5 * uniform(seed)));
+  std::vector<long long> acc(static_cast<std::size_t>(kMaxRows) * kHidden);
+  std::vector<float> shared(acc.size());
+  for (std::size_t i = 0; i < acc.size(); ++i) {
+    acc[i] = static_cast<long long>(std::llround(uniform(seed) * 2.0 * 4294967296.0));
+    shared[i] = static_cast<float>(uniform(seed));
+  }
+  const auto combine_x = random_bf16(acc.size(), 1.0, 0x95BU);
+  const auto w_gate = random_bf16(kHidden, 0.05, 0x95CU);
+  auto *d_y = upload(y_in);
+  auto *d_pinj = upload(pinj);
+  auto *d_shared = upload(shared);
+  auto *d_cx = upload(combine_x);
+  auto *d_gate = upload(w_gate);
+  auto *d_acc = static_cast<long long *>(device_bytes(acc.size() * 8));
+  void *d_h = device_bytes(hidden.size() * 2);
+  void *d_x = device_bytes(static_cast<std::size_t>(kMaxRows) * kHidden * 2);
+  float *d_i = static_cast<float *>(device_bytes(static_cast<std::size_t>(kMaxRows) * kStreams * 4));
+  struct Out {
+    std::vector<uint16_t> x, h, y;
+    std::vector<float> inj;
+    std::vector<long long> acc;
+  };
+  for (int kind = 0; kind < 3; ++kind) {
+    for (int rows : {16, 1029, kMaxRows}) {
+      const std::string label = std::string(name(f)) + " mix on one CTA a row, " + kKind[kind] + " pending, " +
+                                std::to_string(rows) + " rows: ";
+      fn::PendingInject pending;
+      if (kind > 0) {
+        pending.y = d_y;
+        pending.inj = d_pinj;
+      }
+      if (kind == 2) {
+        pending.acc = reinterpret_cast<int64_t *>(d_acc);
+        pending.shared = d_shared;
+        pending.x = d_cx;
+        pending.w_gate = d_gate;
+      }
+      // 0: the route of this ticket with the rebuild (fn_hc_set_row_norm_rebuild on); 1: the route before
+      // it; 2: the pending applied on its own first; 3: the route of this ticket (the normed rows written
+      // and read, the default: since round 2 the norm's loop over rows, its plan for this card); 4: round
+      // 1's norm, a CTA a row (fn_hc_set_row_norm_loop off); 5, 6, 7: the loop on a 36-SM card's CTAs with
+      // its next row loaded into registers ahead, at the row's top, and copied into the row copy ahead; 8:
+      // the loop on this card's CTAs, its rows loaded at their tops; 9: the norm's loop and the up product on
+      // the CTAs they take beside the expert residency's copies.
+      constexpr int kArms = 10;
+      Out out[kArms];
+      for (int arm = 0; arm < kArms; ++arm) {
+        fn::fn_hc_set_row_norm(arm != 1);
+        fn::fn_hc_set_row_norm_rebuild(arm < 3);
+        h8::set_beside_copies(arm == 9);
+        fn::fn_hc_set_row_norm_loop(arm != 4, arm >= 5 && arm <= 7 ? 36 : 0,
+                                    arm == 5 ? 1 : arm == 6 ? 0 : arm == 7 ? 2 : arm == 8 ? 0 : -1);
+        cuda_ok(cudaMemcpy(d_h, hidden.data(), hidden.size() * 2, cudaMemcpyHostToDevice), "reset hidden");
+        cuda_ok(cudaMemcpy(d_acc, acc.data(), acc.size() * 8, cudaMemcpyHostToDevice), "reset acc");
+        cuda_ok(cudaMemcpy(d_y, y_in.data(), y_in.size() * 2, cudaMemcpyHostToDevice), "reset y");
+        cuda_ok(cudaMemset(static_cast<char *>(scratch.base()) + scratch.used(), 0xFF, scratch.capacity() - scratch.used()),
+                "poison the scratch");
+        cuda_ok(cudaMemset(d_x, 0xFF, static_cast<std::size_t>(kMaxRows) * kHidden * 2), "poison x");
+        cuda_ok(cudaMemset(d_i, 0xFF, static_cast<std::size_t>(kMaxRows) * kStreams * 4), "poison inj");
+        int32_t rc = 0;
+        if (kind == 0) {
+          rc = fn::fn_hc_mix(geometry(), dw, d_h, rows, d_x, d_i, scratch, nullptr, 0, f);
+        } else if (arm != 2) {
+          rc = fn::fn_hc_mix_after(geometry(), dw, pending, d_h, rows, d_x, d_i, scratch, nullptr, 0, f);
+        } else {
+          rc = fn::fn_hc_flush(geometry(), pending, d_h, rows, nullptr);
+          if (rc == 0) rc = fn::fn_hc_mix(geometry(), dw, d_h, rows, d_x, d_i, scratch, nullptr, 0, f);
+        }
+        check(rc == 0, label + "arm " + std::to_string(arm) + " runs: " + fn::fn_last_error());
+        cuda_ok(cudaDeviceSynchronize(), "row norm sync");
+        out[arm].x = download<uint16_t>(d_x, static_cast<std::size_t>(rows) * kHidden);
+        out[arm].h = download<uint16_t>(d_h, static_cast<std::size_t>(rows) * kWidth);
+        out[arm].y = download<uint16_t>(d_y, static_cast<std::size_t>(rows) * kHidden);
+        out[arm].inj = download<float>(d_i, static_cast<std::size_t>(rows) * kStreams);
+        out[arm].acc = download<long long>(d_acc, static_cast<std::size_t>(rows) * kHidden);
+      }
+      fn::fn_hc_set_row_norm(true);
+      fn::fn_hc_set_row_norm_rebuild(false);
+      fn::fn_hc_set_row_norm_loop(true);
+      h8::set_beside_copies(false);
+      const bool moved = out[1].x != std::vector<uint16_t>(out[1].x.size(), 0xFFFF);
+      check(moved, label + "the route before it wrote x (the comparison has power)");
+      for (int arm = 1; arm < kArms; ++arm) {
+        if (kind == 0 && arm == 2) continue;
+        const std::string other = arm == 1   ? "the route before it's"
+                                  : arm == 2 ? "fn_hc_flush then fn_hc_mix's"
+                                  : arm == 3 ? "the default's (the normed rows written and read)"
+                                  : arm == 4 ? "round 1's norm's (a CTA a row)"
+                                  : arm == 5 ? "the loop's on 36 CTAs, a row ahead in registers,"
+                                  : arm == 6 ? "the loop's on 36 CTAs, its rows loaded at their tops,"
+                                  : arm == 7 ? "the loop's on 36 CTAs, a row ahead in its copy,"
+                                  : arm == 8 ? "the loop's on this card's CTAs, its rows loaded at their tops,"
+                                             : "the CTAs' beside the expert residency's copies";
+        check(out[0].x == out[arm].x, label + "x is " + other + ", bit for bit");
+        check(std::memcmp(out[0].inj.data(), out[arm].inj.data(), out[0].inj.size() * 4) == 0,
+              label + "the injection weights are " + other + ", bit for bit");
+        check(out[0].h == out[arm].h, label + "the residual is " + other + ", bit for bit");
+        check(out[0].acc == out[arm].acc, label + "the accumulator is " + other);
+      }
+      if (kind == 2) {
+        check(out[0].acc == std::vector<long long>(out[0].acc.size(), 0), label + "the accumulator is zeroed");
+        // A prompt call past the narrow wave's rows takes the combine inside its norms on the 8-bit route:
+        // y stays as it was.
+        if (rows >= 65 && f != PromptEightBit::Off) {
+          check(out[0].y == std::vector<uint16_t>(y_in.begin(), y_in.begin() + out[0].y.size()),
+                label + "the folded combine leaves y unwritten");
+        }
+      }
+    }
+  }
+  for (void *p : {static_cast<void *>(d_y), static_cast<void *>(d_pinj), static_cast<void *>(d_shared),
+                  static_cast<void *>(d_cx), static_cast<void *>(d_gate), static_cast<void *>(d_acc), d_h, d_x,
+                  static_cast<void *>(d_i)}) {
+    cudaFree(p);
+  }
+}
+
+// GitHub #960: the pass's codes and scales of x BF16 [rows][cols] on the device (ignis_image_quantize_tokens).
+struct Codes {
+  std::vector<uint8_t> codes;
+  std::vector<float> scales;
+  bool operator==(const Codes &o) const {
+    return codes == o.codes && scales.size() == o.scales.size() &&
+           std::memcmp(scales.data(), o.scales.data(), scales.size() * 4) == 0;
+  }
+};
+
+Codes pass_codes(const void *d_x, int rows, int cols) {
+  void *d_codes = device_bytes(static_cast<std::size_t>(rows) * cols);
+  float *d_scales = static_cast<float *>(device_bytes(static_cast<std::size_t>(rows) * 4));
+  check(ignis_image_quantize_tokens(d_x, static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), d_codes, d_scales,
+                                    nullptr) == 0,
+        "ignis_image_quantize_tokens runs");
+  cuda_ok(cudaDeviceSynchronize(), "pass sync");
+  Codes c{download<uint8_t>(d_codes, static_cast<std::size_t>(rows) * cols), download<float>(d_scales, rows)};
+  cudaFree(d_codes);
+  cudaFree(d_scales);
+  return c;
+}
+
+// The up kernel's operands for x codes, at `hidden` (Qwen4-35B-A3B's or Flash-Next's): act, the normed
+// rows (with the edge rows), and the rebuild's residual, inverse RMS and norm weights.
+struct CodesInput {
+  int hidden = 0, rows = 0;
+  std::vector<uint16_t> act, normed, residual, norm_w;
+  std::vector<float> part, inv_rms;
+};
+
+// Row 0 all zero (x zero), rows 1 and 2 below the smallest amax (448 * 2^-126: x of magnitude ~2^-128),
+// row 3 an Inf among them, row 4 a NaN, as normed values and as residual ones.
+CodesInput codes_input(int hidden, int rows, uint32_t seed) {
+  CodesInput in;
+  in.hidden = hidden;
+  in.rows = rows;
+  const std::size_t width = static_cast<std::size_t>(kStreams) * hidden;
+  in.act = random_bf16(static_cast<std::size_t>(rows) * kRank, 0.6, seed);
+  in.normed = random_bf16(static_cast<std::size_t>(rows) * width, 2.0, seed + 1);
+  in.residual = random_bf16(static_cast<std::size_t>(rows) * width, 3.0, seed + 2);
+  in.norm_w = random_bf16(width, 0.2, seed + 3);
+  in.part.resize(static_cast<std::size_t>(rows) * kStreams * kStreams);
+  for (auto &v : in.part) v = static_cast<float>(uniform(seed) * 3.0);
+  in.inv_rms.resize(static_cast<std::size_t>(rows) * kStreams);
+  for (auto &v : in.inv_rms) v = static_cast<float>(0.3 + 0.4 * (uniform(seed) + 1.0));
+  const uint16_t inf = 0x7F80, nan = 0x7FC0;
+  for (int t = 0; t < std::min(rows, 5); ++t) {
+    for (std::size_t i = 0; i < width; ++i) {
+      const std::size_t at = static_cast<std::size_t>(t) * width + i;
+      if (t == 0) {
+        in.normed[at] = 0;
+        in.residual[at] = 0;
+      } else if (t <= 2) {
+        const uint16_t tiny = bf16_bits(std::ldexp(static_cast<float>(uniform(seed)), -128 - t));
+        in.normed[at] = tiny;
+        in.residual[at] = tiny;
+      }
+    }
+    if (t == 3) {
+      in.normed[static_cast<std::size_t>(t) * width + 37] = inf;
+      in.residual[static_cast<std::size_t>(t) * width + 37] = inf;
+    }
+    if (t == 4) {
+      in.normed[static_cast<std::size_t>(t) * width + hidden + 501] = nan;
+      in.residual[static_cast<std::size_t>(t) * width + hidden + 501] = nan;
+    }
+  }
+  return in;
+}
+
+struct CodesRun {
+  std::vector<uint16_t> x;
+  std::vector<float> inj;
+  Codes codes;
+  bool launched = false;
+};
+
+// One FP8 up launch of `in` (the normed rows read, or with `rebuild` rebuilt), with x's codes or not, on
+// `stream`; `times` launches back to back as programmatic dependents, or one captured and replayed
+// `times` times with `capture`.
+CodesRun run_up_codes(const void *w_codes, const void *w_scales, const CodesInput &in, int groups, bool rebuild,
+                      bool codes, int times = 1, bool capture = false, cudaStream_t stream = nullptr) {
+  const std::size_t rows = static_cast<std::size_t>(in.rows), hidden = static_cast<std::size_t>(in.hidden);
+  auto *d_act = upload(in.act);
+  auto *d_normed = upload(in.normed);
+  auto *d_residual = upload(in.residual);
+  auto *d_norm_w = upload(in.norm_w);
+  auto *d_part = upload(in.part);
+  auto *d_inv = upload(in.inv_rms);
+  void *d_x = device_bytes(rows * hidden * 2);
+  float *d_inj = static_cast<float *>(device_bytes(rows * kStreams * 4));
+  void *d_codes = device_bytes(rows * hidden);
+  float *d_scales = static_cast<float *>(device_bytes(rows * 4));
+  const std::size_t partial_bytes = h8::codes_partial_bytes(in.rows, in.hidden, groups);
+  float *d_partials = static_cast<float *>(device_bytes(partial_bytes));
+  cuda_ok(cudaMemset(d_partials, 0xFF, partial_bytes), "poison");
+  cuda_ok(cudaMemset(d_x, 0xFF, rows * hidden * 2), "poison");
+  cuda_ok(cudaMemset(d_inj, 0xFF, rows * kStreams * 4), "poison");
+  cuda_ok(cudaMemset(d_codes, 0x5A, rows * hidden), "poison");
+  cuda_ok(cudaMemset(d_scales, 0xFF, rows * 4), "poison");
+  // The memsets run on the legacy stream, which a captured launch's non-blocking stream does not wait for.
+  cuda_ok(cudaDeviceSynchronize(), "poison sync");
+  h8::Up u;
+  u.act = reinterpret_cast<const __nv_bfloat16 *>(d_act);
+  u.rows = in.rows;
+  u.hidden = in.hidden;
+  u.rank = kRank;
+  u.w_codes = static_cast<const uint8_t *>(w_codes);
+  u.w_scales = w_scales;
+  if (rebuild) {
+    u.residual = reinterpret_cast<const __nv_bfloat16 *>(d_residual);
+    u.inv_rms = d_inv;
+    u.norm_w = reinterpret_cast<const __nv_bfloat16 *>(d_norm_w);
+  } else {
+    u.normed = reinterpret_cast<const __nv_bfloat16 *>(d_normed);
+  }
+  u.inject_part = d_part;
+  u.x = static_cast<__nv_bfloat16 *>(d_x);
+  u.inj = d_inj;
+  u.groups = groups;
+  if (codes) {
+    u.x_codes = static_cast<uint8_t *>(d_codes);
+    u.x_scales = d_scales;
+    u.x_partials = d_partials;
+    u.x_partial_bytes = partial_bytes;
+  }
+  CodesRun run;
+  if (capture) {
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    run.launched = h8::launch_up(PromptEightBit::Fp8, u, stream);
+    cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+    cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    for (int i = 0; i < times; ++i) cuda_ok(cudaGraphLaunch(exec, stream), "replay");
+    cuda_ok(cudaStreamSynchronize(stream), "replay sync");
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+  } else {
+    run.launched = true;
+    for (int i = 0; i < times; ++i) {
+      u.dependent = i > 0;
+      run.launched = run.launched && h8::launch_up(PromptEightBit::Fp8, u, stream);
+    }
+    cuda_ok(cudaGetLastError(), "up launch");
+    cuda_ok(cudaDeviceSynchronize(), "up sync");
+  }
+  run.x = download<uint16_t>(d_x, rows * hidden);
+  run.inj = download<float>(d_inj, rows * kStreams);
+  if (codes) run.codes = Codes{download<uint8_t>(d_codes, rows * hidden), download<float>(d_scales, rows)};
+  for (void *p : {static_cast<void *>(d_act), static_cast<void *>(d_normed), static_cast<void *>(d_residual),
+                  static_cast<void *>(d_norm_w), static_cast<void *>(d_part), static_cast<void *>(d_inv), d_x,
+                  static_cast<void *>(d_inj), d_codes, static_cast<void *>(d_scales), static_cast<void *>(d_partials)}) {
+    cudaFree(p);
+  }
+  return run;
+}
+
+// x's codes against the pass over the x the launch writes; x and the inject weights against the launch
+// without codes.
+void check_codes_run(const CodesRun &with, const CodesRun &without, const CodesInput &in, const std::string &label) {
+  check(with.launched, label + ": the launch with x's codes is taken");
+  check(with.x == without.x, label + ": x is the launch without codes' bytes");
+  check(std::memcmp(with.inj.data(), without.inj.data(), with.inj.size() * 4) == 0,
+        label + ": the inject weights are the launch without codes'");
+  auto *d_x = upload(with.x);
+  const Codes want = pass_codes(d_x, in.rows, in.hidden);
+  cudaFree(d_x);
+  check(with.codes == want, label + ": x's codes and scales are ignis_image_quantize_tokens' of x, byte for byte");
+}
+
+void x_codes_case(const Weights &w, ninfer::DeviceArena &scratch) {
+  const PromptEightBit f = PromptEightBit::Fp8;
+  std::printf("  x codes: the up product's (GitHub #960)\n");
+  // The up kernel alone, Qwen4-35B-A3B's hidden.
+  for (int rows : {1, 5, 8, 9, 64, 65, 127, 511, 700, 1000, 1024}) {
+    const CodesInput in = codes_input(kHidden, rows, 0x960U + rows);
+    for (bool rebuild : {false, true}) {
+      const std::string at = "x codes, " + std::to_string(rows) + " rows" + (rebuild ? ", rebuilt rows" : "");
+      const CodesRun without = run_up_codes(w.up_codes(f), w.up_scales(f), in, 0, rebuild, false);
+      // Explicit splits whose whole grid fits the card at once (codes_fit), as the plan's does.
+      const std::vector<int> groups = rows == 1024 ? std::vector<int>{0, 1, 3, 16, 21}
+                                      : rows <= 320 ? std::vector<int>{0, 1, 7, 64}
+                                                    : std::vector<int>{0, 1, 7};
+      for (int gr : groups) {
+        check_codes_run(run_up_codes(w.up_codes(f), w.up_scales(f), in, gr, rebuild, true), without, in,
+                        at + ", " + (gr == 0 ? std::string("the device's") : std::to_string(gr)) + " CTAs a row tile");
+      }
+    }
+  }
+  {
+    // Back to back as programmatic dependents, and a captured launch replayed: each reads the state the
+    // one before reset.
+    const CodesInput in = codes_input(kHidden, 1024, 0x961U);
+    const CodesRun without = run_up_codes(w.up_codes(f), w.up_scales(f), in, 0, false, false);
+    check_codes_run(run_up_codes(w.up_codes(f), w.up_scales(f), in, 0, false, true, 4), without, in,
+                    "x codes, four launches back to back");
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    check_codes_run(run_up_codes(w.up_codes(f), w.up_scales(f), in, 0, false, true, 3, true, stream), without, in,
+                    "x codes, a captured launch replayed three times");
+    cudaStreamDestroy(stream);
+  }
+  {
+    // Refused: the INT8 format, a raw call.
+    const CodesInput in = codes_input(kHidden, 64, 0x962U);
+    auto *d_act = upload(in.act);
+    auto *d_normed = upload(in.normed);
+    void *d_x = device_bytes(static_cast<std::size_t>(64) * kHidden * 2);
+    void *d_codes = device_bytes(static_cast<std::size_t>(64) * kHidden);
+    float *d_scales = static_cast<float *>(device_bytes(64 * 4));
+    h8::Up u;
+    u.act = reinterpret_cast<const __nv_bfloat16 *>(d_act);
+    u.rows = 64;
+    u.hidden = kHidden;
+    u.rank = kRank;
+    u.w_codes = w.up_codes(PromptEightBit::Int8);
+    u.w_scales = w.up_scales(PromptEightBit::Int8);
+    u.normed = reinterpret_cast<const __nv_bfloat16 *>(d_normed);
+    u.x = static_cast<__nv_bfloat16 *>(d_x);
+    u.x_codes = static_cast<uint8_t *>(d_codes);
+    u.x_scales = d_scales;
+    u.x_partials = d_scales;
+    u.x_partial_bytes = h8::codes_partial_bytes(64, kHidden);
+    check(!h8::launch_up(PromptEightBit::Int8, u, nullptr), "x codes: the INT8 up product refuses them");
+    u.w_codes = w.up_codes(f);
+    u.w_scales = w.up_scales(f);
+    u.raw = static_cast<__nv_bfloat16 *>(d_x);
+    check(!h8::launch_up(f, u, nullptr), "x codes: a raw call refuses them");
+    u.raw = nullptr;
+    u.x_partial_bytes = h8::codes_partial_bytes(64, kHidden) - 4;
+    check(!h8::launch_up(f, u, nullptr), "x codes: slots too small for the CTAs' row amax refuse them");
+    check(h8::codes_fit(1024, kHidden) && !h8::codes_fit(1025, kHidden), "x codes: codes_fit takes a wave of 1,024 rows");
+    check(!h8::codes_fit(1024, kHidden, 64), "x codes: codes_fit refuses a grid the card cannot hold at once (64 x 16)");
+    for (void *p : {static_cast<void *>(d_act), static_cast<void *>(d_normed), d_x, d_codes, static_cast<void *>(d_scales)}) {
+      cudaFree(p);
+    }
+  }
+  {
+    // Flash-Next's hidden, 2,560: its mix_up [4 x 2,560][256].
+    constexpr int kFnHidden = 2560;
+    const auto payload = fp8_payload(kStreams * kFnHidden, kRank, 0.15, 0x963U);
+    auto *d_w = upload(payload);
+    const void *d_ws = static_cast<const uint8_t *>(static_cast<void *>(d_w)) +
+                       align256(static_cast<std::size_t>(kStreams) * kFnHidden * kRank);
+    for (int rows : {9, 700, 1024}) {
+      const CodesInput in = codes_input(kFnHidden, rows, 0x964U + rows);
+      const CodesRun without = run_up_codes(d_w, d_ws, in, 0, false, false);
+      for (int gr : {0, 5}) {
+        check_codes_run(run_up_codes(d_w, d_ws, in, gr, false, true), without, in,
+                        "x codes at Flash-Next's hidden, " + std::to_string(rows) + " rows, " +
+                            (gr == 0 ? std::string("the device's") : std::to_string(gr)) + " CTAs a row tile");
+      }
+    }
+    cudaFree(d_w);
+  }
+
+  // fn_hc_mix_after with MixCodes.
+  const fn::HcWeights dw = device_weights(w);
+  constexpr int kRows = 2048;
+  const auto hidden = random_bf16(static_cast<std::size_t>(kRows) * kWidth, 2.0, 0x965U);
+  const auto y = random_bf16(static_cast<std::size_t>(kRows) * kHidden, 1.0, 0x966U);
+  std::vector<float> pinj(static_cast<std::size_t>(kRows) * kStreams);
+  uint32_t seed = 0x967U;
+  for (auto &v : pinj) v = static_cast<float>(bf(1.0 + 0.5 * uniform(seed)));
+  std::vector<long long> acc(static_cast<std::size_t>(kRows) * kHidden);
+  std::vector<float> shared(acc.size());
+  for (std::size_t i = 0; i < acc.size(); ++i) {
+    acc[i] = static_cast<long long>(std::llround(uniform(seed) * 2.0 * 4294967296.0));
+    shared[i] = static_cast<float>(uniform(seed));
+  }
+  const auto combine_x = random_bf16(acc.size(), 1.0, 0x968U);
+  const auto w_gate = random_bf16(kHidden, 0.05, 0x969U);
+  auto *d_y = upload(y);
+  auto *d_pinj = upload(pinj);
+  auto *d_shared = upload(shared);
+  auto *d_cx = upload(combine_x);
+  auto *d_gate = upload(w_gate);
+  auto *d_acc = static_cast<long long *>(device_bytes(acc.size() * 8));
+  void *d_h = device_bytes(hidden.size() * 2);
+  void *d_x = device_bytes(static_cast<std::size_t>(kRows) * kHidden * 2);
+  float *d_i = static_cast<float *>(device_bytes(static_cast<std::size_t>(kRows) * kStreams * 4));
+  auto *d_codes = static_cast<uint8_t *>(device_bytes(static_cast<std::size_t>(kRows) * kHidden));
+  auto *d_scales = static_cast<float *>(device_bytes(static_cast<std::size_t>(kRows) * 4));
+  struct Out {
+    std::vector<uint16_t> x, h;
+    std::vector<float> inj;
+    std::vector<long long> acc;
+    Codes codes;
+    bool written = false;
+  };
+  // One call: the residual, the accumulator and y reset, the outputs poisoned; `pending` an inject (1)
+  // or a combine (2); with codes or not, captured and replayed with `stream`.
+  const auto mix_call = [&](PromptEightBit format, int rows, int kind, bool codes, cudaStream_t stream = nullptr) {
+    fn::PendingInject pending;
+    if (kind > 0) {
+      pending.y = d_y;
+      pending.inj = d_pinj;
+    }
+    if (kind == 2) {
+      pending.acc = reinterpret_cast<int64_t *>(d_acc);
+      pending.shared = d_shared;
+      pending.x = d_cx;
+      pending.w_gate = d_gate;
+    }
+    cuda_ok(cudaMemcpy(d_h, hidden.data(), hidden.size() * 2, cudaMemcpyHostToDevice), "reset hidden");
+    cuda_ok(cudaMemcpy(d_acc, acc.data(), acc.size() * 8, cudaMemcpyHostToDevice), "reset acc");
+    cuda_ok(cudaMemcpy(d_y, y.data(), y.size() * 2, cudaMemcpyHostToDevice), "reset y");
+    cuda_ok(cudaMemset(d_x, 0xFF, static_cast<std::size_t>(kRows) * kHidden * 2), "poison x");
+    cuda_ok(cudaMemset(d_codes, 0x5A, static_cast<std::size_t>(kRows) * kHidden), "poison codes");
+    cuda_ok(cudaMemset(d_scales, 0xFF, static_cast<std::size_t>(kRows) * 4), "poison scales");
+    // The memsets run on the legacy stream, which a captured call's non-blocking stream does not wait for.
+    cuda_ok(cudaDeviceSynchronize(), "poison sync");
+    fn::MixCodes mc;
+    mc.x.codes = d_codes;
+    mc.x.scales = d_scales;
+    mc.x.cols = kHidden;
+    int32_t rc = 0;
+    if (stream != nullptr) {
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+      rc = fn::fn_hc_mix_after(geometry(), dw, pending, d_h, rows, d_x, d_i, scratch, stream, 0, format,
+                               codes ? &mc : nullptr);
+      cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+      cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+      cuda_ok(cudaGraphLaunch(exec, stream), "replay");
+      cuda_ok(cudaStreamSynchronize(stream), "replay sync");
+      cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+    } else {
+      rc = fn::fn_hc_mix_after(geometry(), dw, pending, d_h, rows, d_x, d_i, scratch, nullptr, 0, format,
+                               codes ? &mc : nullptr);
+    }
+    check(rc == 0, std::string("x codes: fn_hc_mix_after runs: ") + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "mix sync");
+    Out out;
+    out.x = download<uint16_t>(d_x, static_cast<std::size_t>(rows) * kHidden);
+    out.h = download<uint16_t>(d_h, static_cast<std::size_t>(rows) * kWidth);
+    out.inj = download<float>(d_i, static_cast<std::size_t>(rows) * kStreams);
+    out.acc = download<long long>(d_acc, static_cast<std::size_t>(rows) * kHidden);
+    out.codes = Codes{download<uint8_t>(d_codes, static_cast<std::size_t>(rows) * kHidden), download<float>(d_scales, rows)};
+    out.written = mc.written;
+    return out;
+  };
+  for (int kind : {1, 2}) {
+    for (int rows : {9, 16, 1029, kRows}) {
+      const std::string label = std::string("x codes: fn_hc_mix_after, ") + (kind == 1 ? "an inject" : "a combine") +
+                                " pending, " + std::to_string(rows) + " rows";
+      const Out without = mix_call(f, rows, kind, false);
+      const Out with = mix_call(f, rows, kind, true);
+      // A call of 9 or 16 rows writes none: its mix's scratch (`down`'s 480 bytes a row past the code scales
+      // and the inverse RMS) holds too few slots for its up CTAs' row amax (256 bytes a CTA; the RTX 5090's
+      // plan gives a one-tile call 64 CTAs, so 9 to 34 rows write none there, and 65 to 68); its products
+      // then quantize x, the same bytes.
+      const bool expect = rows > 16;
+      check(with.written == expect, label + (expect ? ": the codes are written" : ": no codes are written"));
+      check(with.x == without.x && with.h == without.h && with.acc == without.acc &&
+                std::memcmp(with.inj.data(), without.inj.data(), with.inj.size() * 4) == 0,
+            label + ": x, the residual, the accumulator and the inject weights are the call without codes'");
+      if (expect) {
+        auto *d_xw = upload(with.x);
+        check(with.codes == pass_codes(d_xw, rows, kHidden),
+              label + ": x's codes and scales are ignis_image_quantize_tokens' of x, byte for byte");
+        cudaFree(d_xw);
+      }
+    }
+  }
+  {
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    const Out eager = mix_call(f, kRows, 2, true);
+    const Out replayed = mix_call(f, kRows, 2, true, stream);
+    check(replayed.written, "x codes: a captured fn_hc_mix_after writes the codes");
+    check(replayed.x == eager.x, "x codes: a captured fn_hc_mix_after replays its eager x");
+    check(replayed.codes == eager.codes, "x codes: a captured fn_hc_mix_after replays its eager codes and scales");
+    {
+      auto *d_xr = upload(replayed.x);
+      check(replayed.codes == pass_codes(d_xr, kRows, kHidden),
+            "x codes: a captured fn_hc_mix_after's codes are ignis_image_quantize_tokens' of its x");
+      cudaFree(d_xr);
+    }
+    cudaStreamDestroy(stream);
+  }
+  // None written: a call of 8 rows (the decode route), the INT8 format, Off, the frozen kernels.
+  check(!mix_call(f, 8, 1, true).written, "x codes: a call of 8 rows writes none");
+  check(!mix_call(PromptEightBit::Int8, kRows, 1, true).written, "x codes: an INT8 call writes none");
+  check(!mix_call(PromptEightBit::Off, kRows, 1, true).written, "x codes: a BF16 call writes none");
+  {
+    const Reference frozen(true);
+    check(!mix_call(f, kRows, 1, true).written, "x codes: a call on the frozen kernels writes none");
+  }
+  for (void *p : {static_cast<void *>(d_y), static_cast<void *>(d_pinj), static_cast<void *>(d_shared),
+                  static_cast<void *>(d_cx), static_cast<void *>(d_gate), static_cast<void *>(d_acc), d_h, d_x,
+                  static_cast<void *>(d_i), static_cast<void *>(d_codes), static_cast<void *>(d_scales)}) {
+    cudaFree(p);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1134,6 +2020,13 @@ int main() {
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) geometry_case(w, f);
   std::printf("against the kernels as #943 first shipped them\n");
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) reference_case(w, f);
+  std::printf("the down product's tiles (GitHub #958, round 3)\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) down_form_case(w, f);
+  std::printf("the up product's codes written once by the down, its 128-row tile (GitHub #958, round 4)\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
+    act_codes_case(w, f);
+    up_codes_case(w, f);
+  }
   std::printf("the mix's 8-bit route\n");
   ninfer::DeviceArena scratch(64u << 20);
   for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8}) {
@@ -1141,6 +2034,35 @@ int main() {
     mix_route_case(w, f, scratch);
     reference_mix_case(w, f, scratch);
   }
+  // GitHub #958: the MoE combine's own kernel (a pending combine flushed, the route before it) needs
+  // the MoE ops prepared.
+  const ignis_moe_geometry moe = IGNIS_MOE_QWEN4_35B_A3B;
+  if (ignis_moe_prepare(&moe) != 0) {
+    std::fprintf(stderr, "FATAL: ignis_moe_prepare: %s\n", ignis_moe_last_error());
+    return 1;
+  }
+  // GitHub #958, round 4: the norm's routes (the rows rebuilt among them) and x's codes on the default up route
+  // and on the down's codes, the plan's up tile.
+  for (h8::UpForm up : {h8::UpForm::Auto, h8::UpForm::Codes}) {
+    h8::set_up_form(up);
+    std::printf("the norm on one CTA a row and in a loop over rows (GitHub #958), the up %s\n",
+                up == h8::UpForm::Auto ? "on round 3's route" : "on the down's codes");
+    for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off}) {
+      row_norm_case(w, f, scratch);
+    }
+  }
+  h8::set_up_form(h8::UpForm::Auto);
+  std::printf("a prompt call's waves and its down launch (GitHub #958, round 3)\n");
+  for (PromptEightBit f : {PromptEightBit::Fp8, PromptEightBit::Int8, PromptEightBit::Off}) {
+    wave_case(w, f, scratch);
+  }
+  for (h8::UpForm up : {h8::UpForm::Auto, h8::UpForm::Codes}) {
+    h8::set_up_form(up);
+    std::printf("x's FP8 activations by the up product (GitHub #960), the up %s\n",
+                up == h8::UpForm::Auto ? "on round 3's route" : "on the down's codes");
+    x_codes_case(w, scratch);
+  }
+  h8::set_up_form(h8::UpForm::Auto);
   if (g_failed != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failed);
     return 1;

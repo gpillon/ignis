@@ -24,7 +24,14 @@
 //            own programmatic dependent, which the GEMV releases before it is done (the copy reads
 //            after its wait); and a test kernel launched as the producer's dependent
 //            that reads x before any wait sees the poison in the graph (the window the arm checks
-//            is open; eagerly the card may not open it, which the arm prints).
+//            is open; eagerly the card may not open it, which the arm prints). GitHub #956, round 3:
+//            the persistent form behind a late producer of x and of its weights (as a six-bit matrix's
+//            staging writes them), eager and graph, read back by its dependent, the portable form's bytes.
+//            GitHub #956 (the review of spec #954): its call captured twice over other stack bytes, the
+//            same graph to prefill_graph.cu's graph_difference (every argument byte the call's); and
+//            GDN's qkv|z|a|b, q|k|v and out at 8,192 tokens, 7,000 times behind a copy of x from one of
+//            two inputs, every output the portable form's bytes (a warp once gave its stage back under its
+//            last read of it: a race, which a run may miss).
 //   add      (GitHub #341) the residual add on both routes against BF16(residual + the fp32
 //            linear), bit for bit.
 //   quantize (GitHub #341) a BF16 weight to the row-scale-v1 payload, every code and scale
@@ -32,8 +39,16 @@
 //   tiled    (GitHub #822) the tensor-core route's tiled form against its portable form, byte for
 //            byte, at this model's dense prefill shapes (the GDN, attention, indexer, shared expert
 //            and hyper-connection products) and the 27B's, widths 9..4100, every output form, at
-//            the route the call picks and at each tile; the tiled launches counted; on a card with
-//            no image of the tiled form, the portable form taken and the tiled entry refused.
+//            the route the call picks, at each tile and on the equal-share form (GitHub #956); the
+//            tiled launches counted; on a card with no image of the tiled form, the portable form
+//            taken and the tiled entries refused. GitHub #956: the shared expert's SwiGLU, as the
+//            call picks and on the equal-share form, against its portable form, byte for byte,
+//            9..6000 tokens; ignis_fp8_linear_segments (the products of one x in one launch: the
+//            GDN's qkv|z|a|b, the attention's q|k|v, a ragged set whose segments end inside a
+//            column tile) against the portable form on each weight, byte for byte, one launch where
+//            the card holds the form; its refusals. GitHub #956, round 3: the persistent form
+//            (ignis_fp8_linear_persistent) on every BF16 call and every set of segments above, byte for
+//            byte, one launch; refused on a card with no image of it.
 //   routes   (GitHub #862) IGNIS_SM120A_ROUTES at a prepare: `0` keeps every call on the portable
 //            form, as on a card with no image of the tiled form; `1` gives the card its own; any
 //            other value refuses the prepare, naming the variable.
@@ -48,6 +63,14 @@
 
 #include "fp8_test_common.h"
 #include "ignis_fp8_linear.h"
+
+#include <string>
+
+// prefill_graph.h's (the leaf's kernel/src/flash_next): the prefill graphs' readiness check, held here to
+// the persistent form's captures.
+namespace ignis::flash_next {
+std::string graph_difference(cudaGraph_t a, cudaGraph_t b);
+}
 #include "ignis_moe.h"
 #include "moe_fixture.h"
 
@@ -402,7 +425,144 @@ void tiled_arm(int rows, int cols, int tokens, uint32_t y_mode, const std::strin
     check(rc == 0, name + ": tile " + std::to_string(tile) + " runs (" + (rc == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
     check(download<uint8_t>(dy.p, bytes) == reference, name + ": tile " + std::to_string(tile) + "'s bytes are the portable form's");
   }
-  std::printf("  %s: %s\n", name.c_str(), here ? "the call and every tile against the portable form, byte for byte" : "portable form kept");
+  // GitHub #956: the equal-share form.
+  fresh(dy);
+  const int32_t shares = ignis_fp8_linear_shares(dw.p, rows, cols, dx.p, tokens, dy.p, y_mode, nullptr);
+  MOE_CUDA(cudaDeviceSynchronize());
+  if (!here) {
+    check(shares != 0, name + ": the equal-share form refused where the device holds no tiled image");
+  } else {
+    check(shares == 0, name + ": the equal-share form runs (" + (shares == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
+    check(download<uint8_t>(dy.p, bytes) == reference, name + ": the equal-share form's bytes are the portable form's");
+  }
+  // GitHub #956, round 3: the persistent form (BF16 out), one launch.
+  if (y_mode == IGNIS_FP8_Y_BF16) {
+    fresh(dy);
+    const ignis_fp8_segment seg{dw.p, static_cast<uint32_t>(rows), dy.p};
+    const uint64_t at = ignis_fp8_linear_tiled_launches();
+    const int32_t rc = ignis_fp8_linear_persistent(&seg, 1, cols, dx.p, tokens, nullptr);
+    MOE_CUDA(cudaDeviceSynchronize());
+    if (!here) {
+      check(rc != 0, name + ": the persistent form refused where the device holds no tiled image");
+    } else {
+      check(rc == 0 && ignis_fp8_linear_tiled_launches() - at == 1U,
+            name + ": the persistent form runs, one launch (" + (rc == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
+      check(download<uint8_t>(dy.p, bytes) == reference, name + ": the persistent form's bytes are the portable form's");
+    }
+  }
+  std::printf("  %s: %s\n", name.c_str(),
+              here ? "the call, every tile, the equal shares and the persistent form against the portable form, byte for byte"
+                   : "portable form kept");
+}
+
+// GitHub #956: ignis_fp8_linear_swiglu over the shared expert's gate and up at `tokens`, and
+// ignis_fp8_linear_swiglu_shares (the equal-share form whatever the plan picks), against
+// ignis_fp8_linear_swiglu_portable, byte for byte, every output poisoned first; the call launches at
+// most one tiled kernel, the form exactly one where the device holds it, and is refused elsewhere.
+void swiglu_tiled_arm(int rows, int cols, int tokens) {
+  DeviceBytes dg(ignis_fp8_payload_bytes(rows, cols)), du(ignis_fp8_payload_bytes(rows, cols)),
+      dx(static_cast<size_t>(tokens) * cols * 2);
+  device_hash(dg, static_cast<size_t>(rows) * cols, static_cast<uint32_t>(rows * 37 + cols), false);
+  device_hash(du, static_cast<size_t>(rows) * cols, static_cast<uint32_t>(rows * 41 + cols), false);
+  device_hash(dx, 0, static_cast<uint32_t>(tokens * 19 + cols), true);
+  const size_t bytes = static_cast<size_t>(tokens) * rows * 2;
+  const std::string name = "fp8 tiled swiglu [" + std::to_string(rows) + "][" + std::to_string(cols) + "] x " +
+                           std::to_string(tokens);
+  DeviceBytes dref(bytes), dh(bytes);
+  MOE_CUDA(cudaMemset(dref.p, 0xFF, bytes));
+  MOE_CUDA(cudaMemset(dh.p, 0xFF, bytes));
+  const uint64_t before_ref = ignis_fp8_linear_tiled_launches();
+  MOE_RC(ignis_fp8_linear_swiglu_portable(dg.p, du.p, rows, cols, dx.p, tokens, dref.p, nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  check(ignis_fp8_linear_tiled_launches() == before_ref, name + ": the portable reference launches no tiled kernel");
+  const std::vector<uint8_t> reference = download<uint8_t>(dref.p, bytes);
+  const bool here = ignis_fp8_linear_tiled_here() != 0;
+  uint64_t before = ignis_fp8_linear_tiled_launches();
+  MOE_RC(ignis_fp8_linear_swiglu(dg.p, du.p, rows, cols, dx.p, tokens, dh.p, nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  const uint64_t launches = ignis_fp8_linear_tiled_launches() - before;
+  check(launches <= (here ? 1U : 0U), name + ": the call launches " + std::to_string(launches) + " tiled kernels");
+  check(download<uint8_t>(dh.p, bytes) == reference, name + ": the call's bytes are the portable form's");
+  MOE_CUDA(cudaMemset(dh.p, 0xFF, bytes));
+  before = ignis_fp8_linear_tiled_launches();
+  const int32_t rc = ignis_fp8_linear_swiglu_shares(dg.p, du.p, rows, cols, dx.p, tokens, dh.p, nullptr);
+  MOE_CUDA(cudaDeviceSynchronize());
+  if (!here) {
+    check(rc != 0, name + ": the equal-share form refused where the device holds no tiled image");
+  } else {
+    check(rc == 0 && ignis_fp8_linear_tiled_launches() - before == 1U, name + ": the equal-share form runs, one launch");
+    check(download<uint8_t>(dh.p, bytes) == reference, name + ": the equal-share form's bytes are the portable form's");
+  }
+  std::printf("  %s: %s (%s)\n", name.c_str(),
+              here ? "the call and the equal shares against the portable form, byte for byte" : "portable form kept",
+              launches != 0 ? "the call on the equal shares" : "the call on the portable form");
+}
+
+// GitHub #956: ignis_fp8_linear_segments over `rows` (the weights side by side) at `tokens` against
+// ignis_fp8_linear_portable on each, byte for byte, every output poisoned first; one tiled launch
+// where the device holds the form, else one launch each on ignis_fp8_linear's route.
+void segments_arm(const std::vector<int> &rows, int cols, int tokens, const std::string &what) {
+  const int count = static_cast<int>(rows.size());
+  std::vector<DeviceBytes> dw, dref, dy;
+  DeviceBytes dx(static_cast<size_t>(tokens) * cols * 2);
+  device_hash(dx, 0, static_cast<uint32_t>(tokens * 23 + cols), true);
+  std::vector<ignis_fp8_segment> segments;
+  for (int i = 0; i < count; ++i) {
+    dw.emplace_back(ignis_fp8_payload_bytes(rows[i], cols));
+    device_hash(dw.back(), static_cast<size_t>(rows[i]) * cols, static_cast<uint32_t>(rows[i] * 43 + cols + i), false);
+    dref.emplace_back(static_cast<size_t>(tokens) * rows[i] * 2);
+    dy.emplace_back(static_cast<size_t>(tokens) * rows[i] * 2);
+    MOE_CUDA(cudaMemset(dref.back().p, 0xFF, dref.back().bytes));
+    MOE_CUDA(cudaMemset(dy.back().p, 0xFF, dy.back().bytes));
+  }
+  for (int i = 0; i < count; ++i) {
+    MOE_RC(ignis_fp8_linear_portable(dw[i].p, rows[i], cols, dx.p, tokens, dref[i].p, IGNIS_FP8_Y_BF16, nullptr));
+    segments.push_back({dw[i].p, static_cast<uint32_t>(rows[i]), dy[i].p});
+  }
+  MOE_CUDA(cudaDeviceSynchronize());
+  const std::string name = "fp8 segments " + what + " x " + std::to_string(tokens);
+  const bool here = ignis_fp8_linear_tiled_here() != 0;
+  const uint64_t before = ignis_fp8_linear_tiled_launches();
+  MOE_RC(ignis_fp8_linear_segments(segments.data(), count, cols, dx.p, tokens, nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  const uint64_t launches = ignis_fp8_linear_tiled_launches() - before;
+  check(!here || launches == 1U, name + ": one tiled launch for every segment (" + std::to_string(launches) + ")");
+  for (int i = 0; i < count; ++i) {
+    check(download<uint8_t>(dy[i].p, dy[i].bytes) == download<uint8_t>(dref[i].p, dref[i].bytes),
+          name + ": segment " + std::to_string(i) + "'s bytes are the portable form's");
+  }
+  // GitHub #956, round 3: the persistent form on the same segments, one launch.
+  for (int i = 0; i < count; ++i) MOE_CUDA(cudaMemset(dy[i].p, 0xFF, dy[i].bytes));
+  const uint64_t at = ignis_fp8_linear_tiled_launches();
+  const int32_t rc = ignis_fp8_linear_persistent(segments.data(), count, cols, dx.p, tokens, nullptr);
+  MOE_CUDA(cudaDeviceSynchronize());
+  if (!here) {
+    check(rc != 0, name + ": the persistent form refused where the device holds no tiled image");
+  } else {
+    check(rc == 0 && ignis_fp8_linear_tiled_launches() - at == 1U,
+          name + ": the persistent form runs, one launch (" + (rc == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
+    for (int i = 0; i < count; ++i) {
+      check(download<uint8_t>(dy[i].p, dy[i].bytes) == download<uint8_t>(dref[i].p, dref[i].bytes),
+            name + ": segment " + std::to_string(i) + "'s bytes on the persistent form are the portable form's");
+    }
+  }
+  std::printf("  %s: every segment, and on the persistent form, against the portable form, byte for byte (%s)\n", name.c_str(),
+              here ? "one launch" : "a launch each");
+}
+
+// GitHub #956: what ignis_fp8_linear_segments refuses.
+void segments_refusal() {
+  const int cols = kGeometry.hidden, rows = 64, tokens = 9;
+  DeviceBytes dw(ignis_fp8_payload_bytes(rows, cols)), dx(static_cast<size_t>(tokens) * cols * 2),
+      dy(static_cast<size_t>(tokens) * rows * 2);
+  const ignis_fp8_segment seg{dw.p, static_cast<uint32_t>(rows), dy.p};
+  const ignis_fp8_segment five[5] = {seg, seg, seg, seg, seg};
+  check(ignis_fp8_linear_segments(&seg, 0, cols, dx.p, tokens, nullptr) != 0, "fp8 segments: no segment is refused");
+  check(ignis_fp8_linear_segments(five, 5, cols, dx.p, tokens, nullptr) != 0, "fp8 segments: five segments are refused");
+  check(ignis_fp8_linear_segments(&seg, 1, cols, dx.p, IGNIS_FP8_GEMV_MAX_TOKENS, nullptr) != 0,
+        "fp8 segments: the GEMV route's widths are refused");
+  const ignis_fp8_segment odd{dw.p, 24, dy.p};
+  check(ignis_fp8_linear_segments(&odd, 1, cols, dx.p, tokens, nullptr) != 0, "fp8 segments: rows off 16 are refused");
 }
 
 // GitHub #822: this model's dense prefill shapes (GDN's in and out projections, attention's q, k, v
@@ -431,6 +591,19 @@ void tiled_shapes() {
   tiled_arm(5120, 6144, 200, IGNIS_FP8_Y_ADD, "27B output");
   tiled_arm(5120, 6144, 2048, IGNIS_FP8_Y_ADD, "27B output");
   tiled_arm(6144, 5120, 128, IGNIS_FP8_Y_BF16, "27B q");
+  // GitHub #956: the shared expert's gate and up; the products of one x in one launch -- the GDN's
+  // four and the attention's three -- and a ragged set whose segments end inside a column tile.
+  for (int tokens : {9, 48, 600, 2048, 4100, 6000}) swiglu_tiled_arm(shared, h, tokens);
+  for (int tokens : {9, 70, 600, 2048, 4100}) segments_arm({conv, value, ab, ab}, h, tokens, "GDN qkv|z|a|b");
+  for (int tokens : {17, 2048}) segments_arm({q, 512, 512}, h, tokens, "QSA q|k|v");
+  if (qwen4) {
+    // The widest chunks a prompt is served at.
+    for (int tokens : {12288, 16384}) segments_arm({conv, value, ab, ab}, h, tokens, "GDN qkv|z|a|b");
+    segments_arm({q, 512, 512}, h, 16384, "QSA q|k|v");
+    tiled_arm(h, value, 16384, IGNIS_FP8_Y_BF16, "GDN out");
+  }
+  segments_arm({208, 48, 16, 240}, h, 300, "ragged [208|48|16|240]");
+  segments_refusal();
 }
 
 // GitHub #862: the prepare under IGNIS_SM120A_ROUTES, a 200-token call (the tiled form's, where the
@@ -760,6 +933,240 @@ void dependent_window() {
   MOE_CUDA(cudaStreamDestroy(st));
 }
 
+// GitHub #956, round 3: up to 4 copies of `n[i]` BF16 words of `src[i]` into `dst[i]`, late_producer's way:
+// its dependent let launch at entry, the copies after `wait_ns`.
+struct LateCopies {
+  const uint16_t *src[5];
+  uint16_t *dst[5];
+  size_t n[5];
+  int count;
+};
+__global__ void late_copies(LateCopies c, unsigned long long wait_ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+  unsigned long long start = 0, now = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  } while (now - start < wait_ns);
+  for (int k = 0; k < c.count; ++k) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < c.n[k]; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+      c.dst[k][i] = c.src[k][i];
+    }
+  }
+}
+
+// GitHub #956, round 3: the persistent form as a programmatic dependent of a late producer that writes
+// both x and every segment's weight (as a six-bit matrix's staging writes its 8-bit codes) over the poison
+// the stream wrote first; each output read back by dependent_copy; eagerly and replaying a captured graph,
+// against the portable form, byte for byte. Where the device has no image of the form, nothing to run.
+void persistent_dependent(const std::vector<int> &rows, int cols, int tokens, const std::string &what) {
+  if (ignis_fp8_linear_tiled_here() == 0) {
+    std::printf("  persistent dependent %s: no image of the form\n", what.c_str());
+    return;
+  }
+  const int count = static_cast<int>(rows.size());
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DeviceBytes srcx(static_cast<size_t>(tokens) * cols * 2), dx(srcx.bytes);
+  device_hash(srcx, 0, static_cast<uint32_t>(tokens * 29 + cols), true);
+  std::vector<DeviceBytes> srcw, dw, dref, dy, got;
+  std::vector<ignis_fp8_segment> segments;
+  LateCopies copies{};
+  copies.src[0] = srcx.as<uint16_t>();
+  copies.dst[0] = dx.as<uint16_t>();
+  copies.n[0] = srcx.bytes / 2;
+  for (int i = 0; i < count; ++i) {
+    srcw.emplace_back(ignis_fp8_payload_bytes(rows[i], cols));
+    dw.emplace_back(srcw.back().bytes);
+    device_hash(srcw.back(), static_cast<size_t>(rows[i]) * cols, static_cast<uint32_t>(rows[i] * 47 + cols + i), false);
+    dref.emplace_back(static_cast<size_t>(tokens) * rows[i] * 2);
+    dy.emplace_back(dref.back().bytes);
+    got.emplace_back(dref.back().bytes);
+  }
+  for (int i = 0; i < count; ++i) {
+    MOE_RC(ignis_fp8_linear_portable(srcw[i].p, rows[i], cols, srcx.p, tokens, dref[i].p, IGNIS_FP8_Y_BF16, nullptr));
+    segments.push_back({dw[i].p, static_cast<uint32_t>(rows[i]), dy[i].p});
+    copies.src[i + 1] = srcw[i].as<uint16_t>();
+    copies.dst[i + 1] = dw[i].as<uint16_t>();
+    copies.n[i + 1] = srcw[i].bytes / 2;
+  }
+  copies.count = count + 1;
+  MOE_CUDA(cudaDeviceSynchronize());
+  for (const bool graph : {false, true}) {
+    for (int i = 0; i < count; ++i) MOE_CUDA(cudaMemset(got[i].p, 0xFF, got[i].bytes));
+    MOE_CUDA(cudaDeviceSynchronize());
+    if (graph) MOE_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    MOE_CUDA(cudaMemsetAsync(dx.p, 0xFF, dx.bytes, st));
+    for (int i = 0; i < count; ++i) {
+      MOE_CUDA(cudaMemsetAsync(dw[i].p, 0xFF, dw[i].bytes, st));
+      MOE_CUDA(cudaMemsetAsync(dy[i].p, 0xFF, dy[i].bytes, st));
+    }
+    late_copies<<<8, 256, 0, st>>>(copies, kLateNs);
+    MOE_CUDA(cudaGetLastError());
+    MOE_RC(ignis_fp8_linear_persistent(segments.data(), count, cols, dx.p, tokens, st));
+    for (int i = 0; i < count; ++i) launch_dependent_copy(dy[i].p, got[i].p, got[i].bytes, st, true);
+    if (graph) {
+      cudaGraph_t captured = nullptr;
+      MOE_CUDA(cudaStreamEndCapture(st, &captured));
+      cudaGraphExec_t exec = nullptr;
+      MOE_CUDA(cudaGraphInstantiate(&exec, captured, 0));
+      MOE_CUDA(cudaGraphLaunch(exec, st));
+      MOE_CUDA(cudaStreamSynchronize(st));
+      MOE_CUDA(cudaGraphExecDestroy(exec));
+      MOE_CUDA(cudaGraphDestroy(captured));
+    }
+    MOE_CUDA(cudaStreamSynchronize(st));
+    for (int i = 0; i < count; ++i) {
+      check(download<uint8_t>(got[i].p, got[i].bytes) == download<uint8_t>(dref[i].p, dref[i].bytes),
+            "fp8 persistent dependent " + what + " x " + std::to_string(tokens) + (graph ? " (graph)" : " (eager)") +
+                ": segment " + std::to_string(i) + " behind a late producer of x and its weight, the portable form's bytes");
+    }
+  }
+  MOE_CUDA(cudaStreamDestroy(st));
+  std::printf("  persistent dependent %s x %d: behind a late producer of x and the weights, eager and graph, read back by "
+              "its dependent, against the portable form byte for byte\n", what.c_str(), tokens);
+}
+
+// GitHub #956 (the review of spec #954): the bytes of `pattern` over the stack below the caller, so a
+// frame the next call builds there reads them wherever it writes nothing (a struct's padding).
+__noinline__ void poison_stack(unsigned char pattern) {
+  volatile unsigned char block[64 * 1024];
+  for (std::size_t i = 0; i < sizeof(block); ++i) block[i] = pattern;
+}
+
+// GitHub #956 (the review of spec #954): the persistent form's call captured twice, the stack below it
+// holding other bytes each time, gives two graphs prefill_graph.cu's graph_difference finds the same:
+// every argument byte of its launch is the call's, as the prefill graphs' readiness check (a chunk's exec
+// readied ahead held to the chunk's own capture) needs. Its argument once held four bytes of padding,
+// which the launch's copy carried from whatever the stack held.
+void persistent_captures_alike(const std::vector<int> &rows, int cols, int tokens, const std::string &what) {
+  if (ignis_fp8_linear_tiled_here() == 0) {
+    std::printf("  persistent captures %s: no image of the form\n", what.c_str());
+    return;
+  }
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DeviceBytes dx(static_cast<size_t>(tokens) * cols * 2);
+  std::vector<DeviceBytes> dw, dy;
+  std::vector<ignis_fp8_segment> segments;
+  for (const int r : rows) {
+    dw.emplace_back(ignis_fp8_payload_bytes(r, cols));
+    dy.emplace_back(static_cast<size_t>(tokens) * r * 2);
+  }
+  for (std::size_t i = 0; i < rows.size(); ++i) segments.push_back({dw[i].p, static_cast<uint32_t>(rows[i]), dy[i].p});
+  cudaGraph_t graphs[2] = {nullptr, nullptr};
+  const unsigned char patterns[2] = {0x00, 0xFF};
+  for (int i = 0; i < 2; ++i) {
+    MOE_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    poison_stack(patterns[i]);
+    const int32_t rc = ignis_fp8_linear_persistent(segments.data(), static_cast<uint32_t>(rows.size()), cols, dx.p, tokens, st);
+    MOE_CUDA(cudaStreamEndCapture(st, &graphs[i]));
+    MOE_RC(rc);
+  }
+  const std::string difference = ignis::flash_next::graph_difference(graphs[0], graphs[1]);
+  check(difference.empty(), "fp8 persistent captures " + what + ": the same call captured twice differs: " + difference);
+  for (cudaGraph_t g : graphs) MOE_CUDA(cudaGraphDestroy(g));
+  MOE_CUDA(cudaStreamDestroy(st));
+  if (difference.empty()) {
+    std::printf("  persistent captures %s x %d: the call captured twice over other stack bytes, the same graph\n",
+                what.c_str(), tokens);
+  }
+}
+
+// Words of `a` and `b` that differ, added to *count.
+__global__ void count_differing_words(const uint32_t *a, const uint32_t *b, size_t words, unsigned long long *count) {
+  unsigned long long n = 0;
+  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < words; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+    n += a[i] != b[i] ? 1 : 0;
+  }
+  if (n != 0) atomicAdd(count, n);
+}
+
+// GitHub #956 (the review of spec #954): a prefill's persistent products `iterations` times on one
+// stream (GDN's qkv|z|a|b and the attention's q|k|v on one x, the out projection on another), each
+// iteration's x written first by a copy that waits 0, 20 or 40 us, from one of two inputs in turn; every
+// output compared on the card with the portable form's on that input. A multiplying warp once gave its
+// stage back before its last ldmatrix of it had landed, and the loader's next boxes overwrote the rows
+// under the read: one warp's 16 tokens x 32 outputs wrong, about 2 to 9 times in 7,000 iterations, in
+// all 6 runs of that kernel (as a dependent, plainly, with PDL off), almost all in qkv|z|a|b. A race:
+// this arm, red on that kernel in every run seen, cannot promise to be red in every one.
+void persistent_back_to_back(const std::vector<int> &qkvzab, const std::vector<int> &qkv, int out_rows, int cols, int out_cols,
+                             int tokens, int iterations) {
+  if (ignis_fp8_linear_tiled_here() == 0) {
+    std::printf("  persistent back to back: no image of the form\n");
+    return;
+  }
+  struct Call {
+    std::vector<int> rows;
+    int cols;
+  };
+  const std::vector<Call> calls = {{qkvzab, cols}, {qkv, cols}, {{out_rows}, out_cols}};
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  // Each width's x and its two inputs.
+  DeviceBytes xa_in(static_cast<size_t>(tokens) * cols * 2), xb_in(xa_in.bytes), xa(xa_in.bytes);
+  DeviceBytes oa_in(static_cast<size_t>(tokens) * out_cols * 2), ob_in(oa_in.bytes), xo(oa_in.bytes);
+  device_hash(xa_in, 0, 9561, true);
+  device_hash(xb_in, 0, 9562, true);
+  device_hash(oa_in, 0, 9563, true);
+  device_hash(ob_in, 0, 9564, true);
+  std::vector<std::vector<DeviceBytes>> w(calls.size()), y(calls.size()), ref[2] = {decltype(y)(calls.size()), decltype(y)(calls.size())};
+  std::vector<std::vector<ignis_fp8_segment>> segments(calls.size());
+  for (std::size_t c = 0; c < calls.size(); ++c) {
+    const int k = calls[c].cols;
+    const void *in[2] = {k == cols ? xa_in.p : oa_in.p, k == cols ? xb_in.p : ob_in.p};
+    for (std::size_t i = 0; i < calls[c].rows.size(); ++i) {
+      const int r = calls[c].rows[i];
+      w[c].emplace_back(ignis_fp8_payload_bytes(r, k));
+      device_hash(w[c].back(), static_cast<size_t>(r) * k, static_cast<uint32_t>(9570 + 16 * c + i), false);
+      y[c].emplace_back(static_cast<size_t>(tokens) * r * 2);
+      for (int h = 0; h < 2; ++h) {
+        ref[h][c].emplace_back(y[c].back().bytes);
+        MOE_RC(ignis_fp8_linear_portable(w[c][i].p, r, k, in[h], tokens, ref[h][c][i].p, IGNIS_FP8_Y_BF16, nullptr));
+      }
+      segments[c].push_back({w[c][i].p, static_cast<uint32_t>(r), y[c][i].p});
+    }
+  }
+  DeviceBytes count(sizeof(unsigned long long));
+  MOE_CUDA(cudaMemset(count.p, 0, count.bytes));
+  MOE_CUDA(cudaDeviceSynchronize());
+  for (int it = 0; it < iterations; ++it) {
+    const int h = it & 1;
+    LateCopies copies{};
+    copies.src[0] = (h == 0 ? xa_in : xb_in).as<uint16_t>();
+    copies.dst[0] = xa.as<uint16_t>();
+    copies.n[0] = xa.bytes / 2;
+    copies.src[1] = (h == 0 ? oa_in : ob_in).as<uint16_t>();
+    copies.dst[1] = xo.as<uint16_t>();
+    copies.n[1] = xo.bytes / 2;
+    copies.count = 2;
+    late_copies<<<170, 256, 0, st>>>(copies, (it % 3) * 20000ull);
+    MOE_CUDA(cudaGetLastError());
+    for (std::size_t c = 0; c < calls.size(); ++c) {
+      MOE_RC(ignis_fp8_linear_persistent(segments[c].data(), static_cast<uint32_t>(segments[c].size()), calls[c].cols,
+                                         calls[c].cols == cols ? xa.p : xo.p, tokens, st));
+    }
+    for (std::size_t c = 0; c < calls.size(); ++c) {
+      for (std::size_t i = 0; i < segments[c].size(); ++i) {
+        count_differing_words<<<340, 256, 0, st>>>(y[c][i].as<uint32_t>(), ref[h][c][i].as<uint32_t>(), y[c][i].bytes / 4,
+                                                    static_cast<unsigned long long *>(count.p));
+      }
+    }
+  }
+  MOE_CUDA(cudaStreamSynchronize(st));
+  MOE_CUDA(cudaGetLastError());
+  const unsigned long long differing = download<unsigned long long>(count.p, 1)[0];
+  check(differing == 0, "fp8 persistent back to back: " + std::to_string(differing) + " words of " +
+                            std::to_string(iterations) + " iterations differ from the portable form");
+  MOE_CUDA(cudaStreamDestroy(st));
+  if (differing == 0) {
+    std::printf("  persistent back to back x %d: %d iterations of GDN qkv|z|a|b, q|k|v and out behind a copy of x, "
+                "every output the portable form's bytes\n", tokens, iterations);
+  }
+}
+
 // This model's decode GEMVs, each behind a late producer.
 void dependent_shapes() {
   const int h = kGeometry.hidden, inter = kGeometry.intermediate;
@@ -767,6 +1174,12 @@ void dependent_shapes() {
   const int q = qwen4 ? 8192 : 12288, o_cols = qwen4 ? 4096 : 6144;
   const int conv = qwen4 ? 8192 : 10240, value = qwen4 ? 4096 : 6144, heads = qwen4 ? 32 : 48;
   dependent_window();
+  // GitHub #956, round 3: the persistent form behind a late producer of x and its weights.
+  persistent_dependent({conv, value, heads, heads}, h, 300, "GDN qkv|z|a|b");
+  persistent_dependent({h}, o_cols, 2048, "GDN out");
+  persistent_captures_alike({conv, value, heads, heads}, h, 2048, "GDN qkv|z|a|b");
+  persistent_captures_alike({h}, o_cols, 8192, "GDN out");
+  if (qwen4) persistent_back_to_back({conv, value, heads, heads}, {q, 512, 512}, h, h, o_cols, 8192, 7000);  // where it raced
   // One linear of [rows][cols] into BF16 (or fp32) y.
   const auto linear_case = [&](const std::string &what, int rows, int cols, uint32_t f32) {
     const Fp8Matrix m = make_fp8(static_cast<uint32_t>(7100 + rows + cols), rows, cols, 0.004f);

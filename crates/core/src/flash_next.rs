@@ -142,6 +142,13 @@ pub struct EngineOptions {
     /// field. Qwen4-35B-A3B's alone: another model's load reads none
     /// ([`EngineOptions::for_model`]).
     pub prefill_hc_activations: crate::prefill_attention::PrefillHcActivations,
+    /// GitHub #949: whether its listed prompt calls attend their rows in
+    /// pairs (`model.prefill_attention_pairs`). Qwen4-35B-A3B's alone:
+    /// another model's load reads none ([`EngineOptions::for_model`]).
+    pub prefill_attention_pairs: crate::prefill_attention::PrefillAttentionPairs,
+    /// GitHub #951: what its prompt chunk graphs are planned to take
+    /// (`vram.prefill_graph_slots`, `vram.prefill_graph_exec_bytes`).
+    pub prefill_graphs: crate::vram::PrefillGraphBudget,
 }
 
 /// GitHub #934 (ADR 0113): the solo read's loan. A load whose solo width is
@@ -197,6 +204,7 @@ impl EngineOptions {
         }
         self.dense_six_bit &= crate::dense_six_bit::applies(config.family);
         self.prefill_hc_activations = self.prefill_hc_activations.for_family(config.family);
+        self.prefill_attention_pairs = self.prefill_attention_pairs.for_family(config.family);
         self
     }
 
@@ -214,6 +222,8 @@ impl EngineOptions {
             dense_six_bit: self.dense_six_bit,
             prefill_dense_activations: self.prefill_dense_activations,
             prefill_hc_activations: self.prefill_hc_activations,
+            prefill_attention_pairs: self.prefill_attention_pairs,
+            prefill_graphs: self.prefill_graphs,
             solo_narrow_tokens: self.solo_loan.map_or(0, |loan| loan.narrow_tokens),
         }
     }
@@ -329,6 +339,8 @@ impl Default for EngineOptions {
             dense_six_bit: false,
             prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations::Bf16,
             prefill_hc_activations: crate::prefill_attention::PrefillHcActivations::Follow,
+            prefill_attention_pairs: crate::prefill_attention::PrefillAttentionPairs::Auto,
+            prefill_graphs: crate::vram::PrefillGraphBudget::default(),
         }
     }
 }
@@ -1325,6 +1337,7 @@ impl FlashNextEngine {
             0,
             None,
             false,
+            0,
             SamplingParams::greedy(),
             &[],
             Redirect::NONE,
@@ -1414,6 +1427,37 @@ impl FlashNextEngine {
             return Err(format!("the tap wrote {written} positions and the span {} picks for {} tokens", argmax.len(), tokens.len()));
         }
         Ok(TappedInputs { width: layers.len() * hidden, rows, argmax })
+    }
+
+    /// GitHub #950: `tokens` prefilled from position 0 on a fresh sequence
+    /// with the indexer tap armed on attention layer `attn_ordinal` (its place
+    /// among the model's attention layers), Qwen4-35B-A3B only: every
+    /// position's `index_qk_proj` output and the layer's norms and rope, the
+    /// QSA indexer's own inputs from real text, for its kernel bench. The
+    /// indexer's geometry is the one its kernels hold (4 query heads and one
+    /// key of 128).
+    #[cfg(feature = "residual-tap")]
+    pub fn tapped_indexer_inputs(
+        &mut self,
+        tokens: &[u32],
+        attn_ordinal: usize,
+    ) -> Result<crate::residual_tap::IndexerInputs, String> {
+        if self.config.family != ModelFamily::Qwen4_35bA3b {
+            return Err(format!("the indexer tap is Qwen4-35B-A3B's alone, not {}'s", self.config.family.name()));
+        }
+        let attention = self.config.layer_kinds.iter().filter(|kind| matches!(kind, crate::compute::LayerKind::Gqa)).count();
+        if attn_ordinal >= attention {
+            return Err(format!("attention layer {attn_ordinal} is not one of the model's {attention}"));
+        }
+        const ROW_ELEMS: usize = (4 + 1) * 128;
+        let prompt = vec![tokens.to_vec()];
+        let (result, inputs) =
+            crate::residual_tap::with_indexer_tap(0, tokens.len(), ROW_ELEMS, attn_ordinal, || self.prefilled(&prompt).map(|_| ()))?;
+        result?;
+        if inputs.rows_written != tokens.len() {
+            return Err(format!("the indexer tap wrote {} rows for {} tokens", inputs.rows_written, tokens.len()));
+        }
+        Ok(inputs)
     }
 
     /// Greedy generation of `count` tokens after `prompt`, on lanes of one

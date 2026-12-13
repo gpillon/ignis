@@ -59,8 +59,15 @@ pub const HEAD_ACCEPTANCE_FLOOR: f64 = 0.5;
 /// The band a wide budget's first-draft acceptance keeps around the same
 /// prompts' at the default's 8 rows (the head run on them two lanes at a
 /// time, rounds of 8 rows): the owner's "acceptance within a band" (ADR
-/// 0056), either way.
+/// 0056), either way, over a budget's cells together
+/// ([`budget_acceptance_within_band`]). One cell's texts part after a moved
+/// pick, and its 50-180 first drafts then differ by the texts alone: at 87
+/// against 65 drafts the difference's standard error is 0.07.
 pub const ACCEPTANCE_BAND: f64 = 0.1;
+
+/// A cell's first drafts, `(accepted, offered)`: at the wide budget, and on
+/// the same prompts at 8 rows.
+pub type CellAcceptance = ((u32, u32), (u32, u32));
 
 /// The route whose logits ADR 0056's near-tie rule reads at a divergence
 /// ([`near_tie_route`]).
@@ -285,6 +292,21 @@ pub fn acceptance_within_band(wide: (u32, u32), narrow: (u32, u32), band: f64) -
         ));
     }
     Ok(())
+}
+
+/// [`acceptance_within_band`] over a budget's cells in one KV format, their
+/// first drafts summed on either side, the same prompts on both. Every cell
+/// must have offered a first draft.
+pub fn budget_acceptance_within_band(cells: &[CellAcceptance], band: f64) -> Result<(), String> {
+    let mut total: CellAcceptance = ((0, 0), (0, 0));
+    for &(wide, narrow) in cells {
+        if wide.1 == 0 || narrow.1 == 0 {
+            return acceptance_within_band(wide, narrow, band);
+        }
+        total.0 = (total.0 .0 + wide.0, total.0 .1 + wide.1);
+        total.1 = (total.1 .0 + narrow.0, total.1 .1 + narrow.1);
+    }
+    acceptance_within_band(total.0, total.1, band)
 }
 
 /// One lane's share of a verify round: its anchor, the drafts it verified

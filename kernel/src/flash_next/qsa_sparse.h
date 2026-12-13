@@ -37,6 +37,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::sparse {
 
@@ -69,7 +70,10 @@ struct KvSource {
   int32_t logical_pages = 0;              // Paged only
   int32_t kv_heads = 0;
   Mode mode = Mode::Paged;
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<KvSource>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // hq-e8-2b K/V of one attention layer (ADR 0022), and where its rows are read EXACTLY instead of
 // decoded -- the 27B's rules (vendored gqa_attention_*_hq), so the sparse route reads the same
@@ -103,6 +107,8 @@ struct HqSource {
   const __nv_bfloat16 *residual_k = nullptr, *residual_v = nullptr;
   const uint32_t *ring_valid = nullptr;
 };
+static_assert(std::has_unique_object_representations_v<HqSource>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // Decode lanes: every listed token of every row into k/v [rows][selection_width][kv_heads][head_dim]
 // (listed_hq_bytes each); `out` becomes the ByIndex source over them. Graph-safe.
@@ -137,7 +143,10 @@ struct PromptRows {
   const __nv_bfloat16 *own_k = nullptr, *own_v = nullptr;
   const int32_t *positions = nullptr;  // DEVICE: the lane's first position
   int32_t window_row = 0;              // max(0, the call's max_visible - kGqaHqRecentKeys)
+  int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<PromptRows>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // Whether a call's rows read as PromptRows: a Qwen4-35B-A3B prefill call (one lane of several tokens,
 // no verify records) on hq-e8-2b with the residual window, which every load's pool keeps; and, for
@@ -160,14 +169,12 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 // with a dense selection, every key up to the row's own. The Staged walk, one split a row at any
 // width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
 // GEMV's projections, other K/V bits); the output gate is gate()'s. A dense selection takes the Dense
-// form (PromptForm), a listed one the PerRow form, or the Pairs form where `batch.prompt_pairs` names
-// it (GitHub #932: the load's IGNIS_FN_PROMPT_PAIRS, read once at load, program.h prompt_pairs_switch).
-// The Pairs form is off by default: with the gathers through L1 its gain at a real prompt's overlap
-// (~60% of a pair's blocks shared) is ~4% of the attention at 2,048 and 4,096 rows and none at 8,192,
-// and it moves bits.
+// form (PromptForm), a listed one, by `batch.prompt_union_rows` (GitHub #949: the load's, program.h
+// prompt_union_switch, the card's plan unless the switch names a size), the Rows form of 4 or 8 rows where it
+// names 4 or 8, the Union form of 2 (the pair walk) where it names 2, else the PerRow form.
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
-// attend_prompt's two forms on a dense selection, the same bits on any call (GitHub #891's follow-up: a
+// attend_prompt's forms, the two of a dense selection the same bits on any call (GitHub #891's follow-up: a
 // prompt of up to 2,048 tokens shares its K/V tiles between rows again, as on S2's dense kernel, its
 // reads #891's):
 //   PerRow  a CTA of the Staged walk a (row, KV head), as on a listed selection (#891's route);
@@ -181,23 +188,57 @@ Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &bat
 //           the first row (the window's for it, the far rows' for the second) -- the warp runs those 8
 //           keys' scores, or their 16 keys' P V step, once on each row's copies and keeps each row's
 //           half.
-//   Pairs   GitHub #932, a listed selection: a CTA of the Staged walk a KV head's pair of positions
-//           (2k, 2k + 1), whose two rows' 8 query heads fill the MMA's 16 rows, walking the union of their
-//           lists, so a key both rows list is gathered once for both. A key one row lists only, and a
-//           key the rows read from different copies (the Dense form's two), is scored -inf for the other
-//           row. Each row's softmax steps over the union's 32-key tiles, not its list's: the same
-//           attention, other bits than the PerRow form's, but a row whose pair's other row is outside
-//           the call walks its own list's tiles and has the PerRow form's bits. A pair's bits depend on
-//           its other row's list, so a call cut at an odd position moves the bits of the pair it cuts.
-//           On a card of compute capability 12.0 or more alone (kernel/src/full_rate.h): elsewhere
-//           attend_prompt_form refuses it by name, and a load never names it.
-// The PerRow form serves any selection, the Dense form a dense one, the Pairs form a listed one.
-enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Pairs = 2 };
+//   Union   GitHub #949, a listed selection: a CTA a KV head's group of `group_rows` consecutive positions
+//           (2, 4 or 8, from a multiple of it), whose rows' 8 query heads each fill 8 of the MMA's rows,
+//           walking the union of their lists in 32-key tiles, so a key the group's rows list is gathered
+//           once for all of them, and scored -inf for a row that does not list it. Each row's softmax
+//           steps over the union's tiles: the same attention, other bits than the PerRow form's, but a
+//           group with one row in the call walks that row's list's tiles and has the PerRow form's bits. A
+//           group's bits depend on its rows' lists, so a call cut off a multiple of `group_rows` moves the
+//           bits of the group it cuts; served cuts are on the 64-token grid, which every group size
+//           divides. Groups of 2 are #932's pair walk: a merge of the two lists a tile ahead, a key the
+//           rows read from different copies (the Dense form's two) an entry of its own. Groups of 4 and 8
+//           merge their rows' lists by a bitmap of positions a tile ahead; a key the rows read from
+//           different copies -- [lo - kGqaHqRecentKeys, hi - kGqaHqRecentKeys) (the window's for some, the
+//           far rows' for others) and [lo, hi] (a row's own, the window's for the rows after it), lo and hi
+//           the group's first and last rows in the call -- is walked last, an entry for each copy. A row
+//           below union_first(g) (the dense threshold, down to that grid) takes the form a dense call
+//           takes, Dense by default (set_dense_prompt_form): its list is every key up to its own
+//           (indexer.h), and a cut there may make its call dense, so it keeps those bits in any call; which
+//           rows those are the host reads from the call's max_visible less its rows, a prefill call's first
+//           position (its max_visible is its end exactly). On a card of compute capability 12.0 or more
+//           alone (kernel/src/full_rate.h: its MMA accumulates in fp32): elsewhere attend_prompt_form refuses
+//           it by name, and a load never names it. A load's groups of 4 and 8 take the Rows form: the Union form
+//           of 4 and 8 rows multiplies every union key for every row and measured slower than the pairs
+//           (GitHub #949's no-go, kept for the benches and the tests).
+//   Rows    GitHub #949, round 2, a listed selection: the Union form's groups of `group_rows` (2, 4 or 8) rows, a
+//           group's union of keys gathered once into a ring of shared memory, but each row multiplies its own
+//           keys alone, sixteen at a time on the MMA's M with its 8 query heads on the N, so no product falls on
+//           a key the row does not list. Each row's softmax steps over its own keys in sixteens, which its
+//           group's lists cut short where its keys sit too far apart in the ring: other bits than the PerRow
+//           form's for every row, the same on any call that holds its group whole, so a cut on the 64-token grid
+//           keeps them. The rows below union_first and the compute capability as the Union form.
+// The PerRow form serves any selection, the Dense form a dense one, the Union and Rows forms a listed one.
+enum class PromptForm : int32_t { PerRow = 0, Dense = 1, Union = 2, Rows = 3 };
 Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
                           const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
-                          cudaStream_t stream);
+                          cudaStream_t stream, int32_t group_rows = 0);
+// GitHub #949: the first position whose rows the Union form groups (qsa_sparse.h, PromptForm): the dense
+// threshold down to the 64-token grid served cuts are on, 2,048 on Qwen4-35B-A3B.
+int32_t union_first(const Geometry &g);
+// GitHub #949: the rows a load's listed prompt calls group on the current card, its launch plan's (launch_plan.h
+// sparse_union_rows: 2 the Union form's pair walk; never the Rows form, which a switch alone names); 1, one row at
+// a time, below compute capability 12.0 (the full-rate rule).
+int32_t union_rows_here();
 // For the benches: the form attend_prompt takes on a dense selection (Dense, the default).
 void set_dense_prompt_form(PromptForm form);
+// For the tests (GitHub #949): the Rows form's units of the last wave in at most `parts` parts of the output
+// dimensions (a power of two; 1, every unit whole; 0, the plan's, the default), so a test holds the parts to the
+// whole units' bits.
+void set_rows_tail_parts_cap(int32_t parts);
+// For the benches (GitHub #949): the chunks of the Rows form's ring a row's warp holds at most (1 to the ring's
+// chunks; 0, the plan's, the default).
+void set_rows_hold(int32_t chunks);
 
 // Everything a QSA layer call of `rows` rows (`tokens` per lane) needs from the arena for the
 // sparse route and the hq decode, at the load's kv_format (enum ignis_kv_format): decode splits'
