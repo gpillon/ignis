@@ -44,6 +44,13 @@
 //! entries of one card class claim within a layer with no class default or
 //! two; an operator entry claims none a built-in entry claims, whatever its
 //! class (`claimed_once`).
+//!
+//! A **variant's name** (GitHub #962: `qwen4-35b-a3b-abliterated`) is the one
+//! other alias: an id no entry has and no family's own, which the entries of
+//! one family's variant share. It is answered as a family's name is, by the
+//! entry of the largest class that fits the card and, within it, the class
+//! default. Every entry listing it states `default: true`, so that a misspelt
+//! alias is still refused, and they are of one family.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -324,14 +331,16 @@ impl Catalog {
     }
 
     /// The entries that answer to `id` as a family's name, an id no entry has
-    /// (`qwen4-35b-a3b`, spec #842): each lists it among its aliases.
+    /// (`qwen4-35b-a3b`, spec #842), or as a variant's
+    /// (`qwen4-35b-a3b-abliterated`, GitHub #962): each lists it among its
+    /// aliases.
     fn answering_family_name<'a, 'b>(&'a self, id: &'b str) -> impl Iterator<Item = &'a CatalogEntry> + use<'a, 'b> {
         let named = self.entries.iter().all(|entry| entry.id != id);
         self.entries.iter().filter(move |entry| named && entry.aliases.iter().any(|alias| alias == id))
     }
 
-    /// Whether `id` is a family's name: no entry has it as its id, and an
-    /// entry answers to it.
+    /// Whether `id` is a family's name, or a variant's: no entry has it as
+    /// its id, and an entry answers to it.
     pub fn is_family_name(&self, id: &str) -> bool {
         self.answering_family_name(id).next().is_some()
     }
@@ -431,7 +440,9 @@ impl Catalog {
     fn family_of(&self, id: &str) -> Option<ModelFamily> {
         match self.entries.iter().find(|entry| entry.id == id) {
             Some(entry) => entry.family(),
-            None => self.answering_family_name(id).find_map(|entry| entry.family()).filter(|family| family.model_id() == id),
+            // A family's name is the family's own id; a variant's is of the family its entries are of,
+            // one family over the whole catalog ([`aliases_within_families`]).
+            None => self.answering_family_name(id).find_map(|entry| entry.family()),
         }
     }
 
@@ -729,8 +740,11 @@ fn claimed_once(entries: &[CatalogEntry]) -> Result<(), String> {
 /// entry's id. An alias that is an entry's served id, matched exactly as a
 /// request's `model` is, names an entry of a family the catalog tells, and
 /// of the aliasing entry's own: so an entry another entry's alias names
-/// states `family` when its id and aliases name none. Any other alias is a
-/// family's own id, which [`aliases`] held to the entry's family already.
+/// states `family` when its id and aliases name none. An alias that is a
+/// family's own id [`aliases`] held to the entry's family already. Any other
+/// is a variant's name (GitHub #962), which no entry has as its id: every
+/// entry listing it states `default: true`, the mark that it is meant, so
+/// that a misspelt served id is still refused, and they are of one family.
 fn aliases_within_families(entries: &[CatalogEntry]) -> Result<(), String> {
     for entry in entries {
         for alias in &entry.aliases {
@@ -738,11 +752,23 @@ fn aliases_within_families(entries: &[CatalogEntry]) -> Result<(), String> {
                 if ModelFamily::of_model_id(alias).is_some() {
                     continue;
                 }
-                return Err(format!(
-                    "entry `{}`: alias `{alias}` is no model family's own id ({}) and no entry's served id (ids match exactly): an alias answers for an id on a smaller card",
-                    entry.id,
-                    family_ids()
-                ));
+                if !entry.default {
+                    return Err(format!(
+                        "entry `{}`: alias `{alias}` is no model family's own id ({}) and no entry's served id (ids match exactly): an alias answers for an id on a smaller card, and a name no entry has is one that each entry listing it states `default: true` for",
+                        entry.id,
+                        family_ids()
+                    ));
+                }
+                if let Some(other) = entries.iter().find(|other| other.aliases.contains(alias) && other.family() != entry.family()) {
+                    return Err(format!(
+                        "entry `{}`: alias `{alias}` is `{}`'s too, an entry of {} while this one is of {}: a name no entry has is answered within one model family",
+                        entry.id,
+                        other.id,
+                        other.family().map_or("no family the catalog tells", ModelFamily::name),
+                        entry.family().map_or("no family the catalog tells", ModelFamily::name)
+                    ));
+                }
+                continue;
             };
             match (named.family(), entry.family()) {
                 (None, _) => {
@@ -2363,6 +2389,88 @@ mod tests {
             assert!(unavailable.to_string().starts_with("qwen4-35b-a3b-nvfp4 ") && unavailable.to_string().contains(says), "{}: {unavailable}", card.name);
             // The family's name falls to the trellis file, which loads there.
             assert_eq!(named(Some(&card)), Ok(Some("qwen4-35b-a3b-trellis-3bpw")), "{}", card.name);
+        }
+    }
+
+    /// An operator's two files of one fine-tune of Qwen4-35B-A3B, a trellis
+    /// one for every card and an NVFP4 one for Blackwell cards of 32 GB, which
+    /// share the name `acme-qwen4-ft`, no entry's id and no family's own.
+    const VARIANT: &str = "models:
+  - id: acme-qwen4-ft-trellis
+    repo: acme/qwen4-ft-ignis
+    revision: v1
+    artifact: acme_qwen4_ft.ignis
+    card_class: 12
+    family: qwen4-35b-a3b
+    aliases: [acme-qwen4-ft]
+    default: true
+    files:
+      - { name: acme_qwen4_ft.ignis, bytes: 27645565444, sha256: 9c1e000000000000000000000000000000000000000000000000000000000003 }
+  - id: acme-qwen4-ft-nvfp4
+    repo: acme/qwen4-ft-nvfp4-ignis
+    revision: v1
+    artifact: acme_qwen4_ft_nvfp4.ignis
+    card_class: 32
+    generation: blackwell
+    family: qwen4-35b-a3b
+    aliases: [acme-qwen4-ft]
+    default: true
+    files:
+      - { name: acme_qwen4_ft_nvfp4.ignis, bytes: 33640189339, sha256: abb1000000000000000000000000000000000000000000000000000000000004 }
+";
+
+    /// GitHub #962, #963 (ADR 0064): a variant's name, an id no entry has and
+    /// no family's own, is answered as a family's name is. The entries of one
+    /// family that list it, each its class's default, answer to it: the one of
+    /// the largest class the card loads, and on a card of unknown generation
+    /// the one that states none (#919). The answering entry's artifact is held
+    /// to their family, as an alias's is.
+    #[test]
+    fn a_variants_name_is_answered_as_a_familys_name_is() {
+        let catalog = operator(VARIANT).expect("two files of one variant");
+        assert!(catalog.entry("acme-qwen4-ft").is_none() && catalog.is_family_name("acme-qwen4-ft"), "no entry's id, and a name entries answer to");
+        let named = |card: Option<&CardReading>| catalog.answering("acme-qwen4-ft", card).map(|found| found.map(|entry| entry.id.as_str()));
+        for card in [rtx_5090(), on(CardClass::Gb96)] {
+            assert_eq!(named(Some(&card)), Ok(Some("acme-qwen4-ft-nvfp4")), "{}", card.name);
+        }
+        assert_eq!(named(None), Ok(Some("acme-qwen4-ft-nvfp4")), "no card read: the largest class");
+        for (card, ..) in qwen4_refusing_cards() {
+            assert_eq!(named(Some(&card)), Ok(Some("acme-qwen4-ft-trellis")), "{}", card.name);
+        }
+        let unknown = reading(32 << 30, "NVIDIA unknown generation", 10, 0);
+        assert_eq!(named(Some(&unknown)), Ok(Some("acme-qwen4-ft-trellis")), "a card of unknown generation: the entry that states none");
+        // A request naming it is served by whichever of its entries is loaded, and the family's own name
+        // stays the built-in entries'.
+        assert!(catalog.answers_to_family_name("acme-qwen4-ft-trellis", "acme-qwen4-ft") && catalog.answers_to_family_name("acme-qwen4-ft-nvfp4", "acme-qwen4-ft"));
+        assert!(!catalog.answers_to_family_name("acme-qwen4-ft-trellis", "qwen4-35b-a3b") && !catalog.answers_to_family_name("qwen4-35b-a3b-nvfp4", "acme-qwen4-ft"));
+        assert_eq!(catalog.answering("qwen4-35b-a3b", Some(&rtx_5090())).map(|found| found.map(|entry| entry.id.as_str())), Ok(Some("qwen4-35b-a3b-nvfp4")));
+        // The artifact's header is the authority (ADR 0047): the name is of its entries' family.
+        let trellis = catalog.entry("acme-qwen4-ft-trellis").unwrap();
+        let sixteen = on(CardClass::Gb16);
+        assert_eq!(catalog.alias_holds("acme-qwen4-ft", trellis, Some(ModelFamily::Qwen4_35bA3b), Some(&sixteen)), Ok(()));
+        let refusal = catalog.alias_holds("acme-qwen4-ft", trellis, Some(ModelFamily::FlashNext), Some(&sixteen)).unwrap_err().to_string();
+        assert!(refusal.contains("its artifact is Qwen3.8-Flash-Next and acme-qwen4-ft is Qwen4-35B-A3B"), "{refusal}");
+        // A card that loads neither: refused under the name, by what the entry that asks least needs.
+        let from_sixteen = operator(&VARIANT.replacen("card_class: 12", "card_class: 16", 1)).expect("a trellis file for 16 GB");
+        let refused = from_sixteen.answering("acme-qwen4-ft", Some(&on(CardClass::Gb12))).unwrap_err().to_string();
+        assert!(refused.starts_with("acme-qwen4-ft needs a 16 GB card"), "{refused}");
+    }
+
+    /// GitHub #962: a name no entry has is one its entries mean. An alias that
+    /// is no family's own id and no entry's served id is refused unless its
+    /// entry states `default: true`, so a misspelt served id still is; and
+    /// the entries sharing such a name are of one family.
+    #[test]
+    fn a_variants_name_needs_its_entries_default_and_one_family() {
+        let undeclared = VARIANT.replacen("    default: true\n", "", 1);
+        let err = operator(&undeclared).unwrap_err().0;
+        for said in ["acme.catalog.yaml", "`acme-qwen4-ft-trellis`", "alias `acme-qwen4-ft`", "no entry's served id", "`default: true`"] {
+            assert!(err.contains(said), "`{said}` missing from: {err}");
+        }
+        let two_families = VARIANT.replacen("generation: blackwell\n    family: qwen4-35b-a3b", "generation: blackwell\n    family: qwen3.8-flash-next", 1);
+        let err = operator(&two_families).unwrap_err().0;
+        for said in ["acme.catalog.yaml", "alias `acme-qwen4-ft`", "`acme-qwen4-ft-nvfp4`", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B", "one model family"] {
+            assert!(err.contains(said), "`{said}` missing from: {err}");
         }
     }
 

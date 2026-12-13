@@ -151,6 +151,12 @@ so are `swift-1.5-27b` and `swift-1.5-27b-16g` ([fine-tunes](fine-tunes.md)).
   the card and in it the default. A request
   naming it is served by the loaded model when that model is one of the
   entries that list it.
+- From 0.12.0 the files of one variant may share a name of their own the same
+  way, one that is no entry's id and no family's default id: every entry that
+  lists it states `default: true` and its `family`, the same one, and the
+  name answers as a family's name does, with the largest class that fits the
+  card. An alias that is no entry's id and no family's default id on an entry
+  that states no `default: true` is refused, so a misspelt id still is.
 - `family` is required only where an alias involves the entry and neither its
   id nor its aliases is a family's default id. An entry no alias involves
   needs none, so a catalog written before `family` existed loads unchanged.
