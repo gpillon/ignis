@@ -90,7 +90,9 @@ inline constexpr int64_t kIndexerWaveL2Eighths = 7;
 // the lane's block keys (256 bytes a block) -- fits kIndexerWaveL2Eighths of the L2; one tile where none
 // does; never more than the rows, nor than `room` bytes of scratch hold of a wave's queries and scores
 // (each buffer 256-byte aligned). A power of two, so that a read changes its waves a chunk (and with them
-// its prompt graph's nodes) a few times at most.
+// its prompt graph's nodes) a few times at most. Below compute capability 9.0 the wave is at least #931's 256
+// rows, where the L2 holds fewer: the rule is measured on the RTX 5090 alone, and an RTX 30 card's 6 MiB
+// would take one tile, four times the launches (GitHub #954).
 inline int32_t indexer_wave_rows(const DeviceRecord &d, int32_t rows, int32_t blocks, int32_t width, int64_t room) {
   const auto aligned = [](int64_t bytes) { return (bytes + 255) / 256 * 256; };
   const auto bytes = [&](int64_t w) {
@@ -98,7 +100,7 @@ inline int32_t indexer_wave_rows(const DeviceRecord &d, int32_t rows, int32_t bl
   };
   const int64_t per_row = 4 * static_cast<int64_t>(blocks) + kIndexerQueryBytes + 4 * static_cast<int64_t>(width);
   const int64_t budget = d.l2_bytes * kIndexerWaveL2Eighths / 8 - 256 * static_cast<int64_t>(blocks);
-  int32_t wave = kIndexerScoreRows;
+  int32_t wave = d.major < 9 ? kIndexerScratchWaveRows : kIndexerScoreRows;
   while (wave < rows && 2 * wave * per_row <= budget && bytes(2 * wave < rows ? 2 * wave : rows) <= room) {
     wave *= 2;
   }
@@ -1466,11 +1468,14 @@ inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t ra
 // it writes are still there when the products read them. A MoE block's combine operands, read and zeroed
 // once, are not counted: on the RTX 5090, where with them a 1,024-row wave's 104 MiB pass its 96 MiB, #958's
 // timed session had 512-row waves 15% slower after a combine than 1,024-row ones. A card whose L2 is not
-// known keeps kHcMixWaveRows.
+// known keeps kHcMixWaveRows, and so does one below compute capability 9.0: its mixes run the BF16 or INT8
+// products of before #958, whose launch of 64 rows (2 CTAs of the down product) takes about as long as one of
+// 1,024, and an RTX 3090's 6 MiB gave 16 times the launches: its prompts read at a third of the speed
+// (GitHub #954).
 inline constexpr int32_t kHcMixWaveRows = 1024;
 inline constexpr int64_t kHcWaveRowBytes = 60 * 1024;
 inline int32_t hc_mix_wave_rows(const DeviceRecord &d) {
-  if (d.l2_bytes <= 0) return kHcMixWaveRows;
+  if (d.l2_bytes <= 0 || d.major < 9) return kHcMixWaveRows;
   const int64_t per_row = kHcWaveRowBytes;
   int32_t wave = kHcMixWaveRows;
   while (wave > 64 && wave * per_row > d.l2_bytes) wave /= 2;
