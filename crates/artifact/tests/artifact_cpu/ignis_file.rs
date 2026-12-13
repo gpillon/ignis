@@ -578,3 +578,50 @@ fn the_command_repacks_splits_joins_adds_and_checks_a_model() {
     let (code, said) = run(&[&repack[..], &["--out", "model.ignis"]].concat());
     assert!(code == 1 && said.contains("there already"), "{said}");
 }
+
+/// GitHub #963: two models compared object by object. The model without its
+/// vision part, one byte of its MTP head changed: the head's object is told
+/// as other bytes, the vision objects and their record as one side's alone,
+/// grouped by name with their numbers as N; the parts' hashes are compared; it
+/// exits 0.
+#[test]
+fn the_command_compares_two_models_object_by_object() {
+    let model = Model::new("ignis-compare");
+    let (a, b) = (model.repacked("a.ignis", Layout::One), model.repacked_with("b.ignis", Layout::One, &["mtp"]));
+    let head = open(&b).part("mtp").unwrap();
+    let flipped = head.objects()[3].clone();
+    let at = head.payload_at(&flipped).unwrap().absolute_offset as usize;
+    drop(head);
+    let mut bytes = std::fs::read(&b).unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&b, bytes).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-file")).arg("compare").arg(&a).arg(&b).output().unwrap();
+    let said = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{said}{}", String::from_utf8_lossy(&output.stderr));
+    let vision = open(&a).part("vision").unwrap();
+    let total = |reader: &Reader| reader.objects().len() + ["ngram", "mtp", "record"].iter().filter_map(|p| reader.part(p).ok()).map(|p| p.objects().len()).sum::<usize>();
+    let (in_a, in_b) = (total(&open(&a)) + vision.objects().len(), total(&open(&b)));
+    let groups: Vec<&str> = said.lines().filter(|line| line.starts_with("  ")).collect();
+    let (mut pattern, mut digits) = (String::new(), false);
+    for c in flipped.name().chars() {
+        if !c.is_ascii_digit() {
+            pattern.push(c);
+        } else if !digits {
+            pattern.push('N');
+        }
+        digits = c.is_ascii_digit();
+    }
+    assert!(groups.iter().any(|g| g.starts_with(&format!("  1 other bytes: {pattern}"))), "{pattern}\n{said}");
+    let alone: usize = groups.iter().filter(|g| g.contains("only in a: ")).map(|g| g.trim().split(' ').next().unwrap().parse::<usize>().unwrap()).sum();
+    assert_eq!(alone, vision.objects().len() + 1, "the vision part's objects and its record: {said}");
+    assert!(groups.contains(&"  1 only in a: record/vision.json") && groups.contains(&"  27 only in a: vision/layers/N/attention/qkv [0-26]"), "{said}");
+    assert!(!said.contains("only in b"), "{said}");
+    assert!(said.contains(&format!("objects: {in_a} in a, {in_b} in b; {} the same", in_b - 1)), "{said}");
+    // The parts are compared by the hashes their indexes record: the byte
+    // changed after the write leaves the head's as it was.
+    assert!(said.contains("part vision: on one side only") && said.contains("part mtp: the same recorded hash"), "{said}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-file")).args(["compare", "x.ignis"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}

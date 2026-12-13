@@ -11,6 +11,7 @@
 //!                           --date <YYYY-MM-DD> [--version N]
 //!   ignis-artifact-file check <file.ignis>
 //!   ignis-artifact-file set <file.ignis> <key> <JSON value | --remove>
+//!   ignis-artifact-file compare <a.ignis> <b.ignis>
 //!
 //! `repack` turns a `.ninfer` model into a `.ignis`, its companions (the MTP
 //! head `mtp`, the vision encoder `vision`) parts of it, every object byte for
@@ -31,13 +32,19 @@
 //! the hashes the index holds, of a model or of an added file; a start reads
 //! the index and the files' sizes alone. `set` changes the metadata in place,
 //! as the memory of the smallest card the model is for:
-//! `set model.ignis smallest_card_gb 16`.
+//! `set model.ignis smallest_card_gb 16`. `compare` reads every byte of two
+//! models and says, object by object, which are the same bytes under the same
+//! description in the same part, which differ and how, and which one side
+//! alone holds, grouped by name with its numbers as `N` (GitHub #963:
+//! `layers.N.mlp.experts.N.down_proj`, with its count and its layers); it
+//! exits 0 when it ran, whatever it found.
 //!
 //! `<file.ignis>` is any file of the model. Exit status: 0 when done, 1 on an
 //! error or damaged bytes, 2 on a wrong command line.
 
 use std::path::{Path, PathBuf};
 
+use ignis_artifact::ignis::compare::compare;
 use ignis_artifact::ignis::pack::{add, repack, repack_carrying, rewrite, set_metadata, verify, Add, Layout, Repack};
 use ignis_artifact::ArtifactError;
 
@@ -49,7 +56,8 @@ const USAGE: &str = "usage: ignis-artifact-file repack --main <main.ninfer> [--p
                      \x20      ignis-artifact-file add <file.ignis> --part <name>=<companion.ninfer> --main <main.ninfer> \
                      --date <YYYY-MM-DD> [--version N]\n\
                      \x20      ignis-artifact-file check <file.ignis>\n\
-                     \x20      ignis-artifact-file set <file.ignis> <key> <JSON value | --remove>";
+                     \x20      ignis-artifact-file set <file.ignis> <key> <JSON value | --remove>\n\
+                     \x20      ignis-artifact-file compare <a.ignis> <b.ignis>";
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -83,6 +91,14 @@ fn main() {
                 word => Some(serde_json::from_str(word).unwrap_or_else(|_| word.into())),
             };
             set_metadata(Path::new(&file), &key, value)
+        }
+        "compare" => {
+            let a = given(args.next(), "<a.ignis>");
+            let b = given(args.next(), "<b.ignis>");
+            if let Some(more) = args.next() {
+                usage_error(&format!("unknown argument: {more}"));
+            }
+            compare(Path::new(&a), Path::new(&b), &mut |line| eprintln!("{line}")).map(|found| print!("{found}"))
         }
         other => usage_error(&format!("unknown command: {other}")),
     };

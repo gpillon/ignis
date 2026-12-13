@@ -15,7 +15,8 @@
 //!
 //! [`Reader::open`] comes here for a file with this module's magic, and what
 //! it returns is the reader a `.ninfer` gives. [`pack`] writes, joins, splits
-//! and checks the files.
+//! and checks the files; [`compare`] holds two models to each other object by
+//! object.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -32,6 +33,7 @@ use crate::{
     Reader, Result, PAYLOAD_ALIGNMENT,
 };
 
+pub mod compare;
 pub mod pack;
 
 pub(crate) const MAGIC: [u8; 8] = *b"IGNISMDL";
