@@ -234,17 +234,19 @@ models:
   # class, so on every card the NVFP4 file below does not load on, below
   # 32 GB or below Blackwell. Its file is the one the family name has always
   # fetched, and it loads by its id wherever it did. Apache 2.0, the
-  # original's. Pinned to the upload's hub commit.
+  # original's. From GitHub #972 its MTP head is the one Qwen published at
+  # `c93e56b8`, after the trunk's revision, every other part as before.
+  # Pinned to the upload's hub commit.
   - id: qwen4-35b-a3b-trellis-3bpw
     repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis
-    revision: "59fecd8826976b7a88173226a415eccaf77d738f"
+    revision: "db0157b1a88a36a4bc84d2d5c32aa1e3060798b7"
     artifact: qwen4_35b_a3b.ignis
     card_class: 12
     aliases: [qwen4-35b-a3b]
     default: true
-    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE" }
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/db0157b1a88a36a4bc84d2d5c32aa1e3060798b7/LICENSE" }
     files:
-      - { name: qwen4_35b_a3b.ignis, bytes: 27645565444, sha256: "5f9baa0e20bfc2099c9556cfd2969b6655720fb9af45fa0c9529462f481be527" }
+      - { name: qwen4_35b_a3b.ignis, bytes: 27645635093, sha256: "b303d16bea7a5229afbd9ab37683a3647882c2961644cc5f5f78eedf6213096e" }
 
   # Qwen4-35B-A3B's NVFP4 file (spec #842, GitHub #851): the trellis file's
   # parts byte for byte, its DFlash2 drafter a part of it, but for the routed
@@ -253,43 +255,45 @@ models:
   # 32 GB class, whose default it is for the family's name, the owner's
   # choice from the measured numbers (ADR 0108): the name answers with it on
   # a Blackwell card of 32 GB or more, and with the trellis file above on
-  # every other card. Apache 2.0, the original's. Pinned to the upload's hub
-  # commit.
+  # every other card. Apache 2.0, the original's. From GitHub #972 its MTP
+  # head is the one Qwen published at `c93e56b8`, as the trellis file's.
+  # Pinned to the upload's hub commit.
   - id: qwen4-35b-a3b-nvfp4
     repo: gpillon/Qwen4-35B-A3B-NVFP4-ignis
-    revision: "ec6749e56b78af1eaa837d87a7e05d4fb2566c8f"
+    revision: "f2dfec6fd548213555425d99d6e0ab1ca94df0f2"
     artifact: qwen4_35b_a3b_nvfp4.ignis
     card_class: 32
     generation: blackwell
     aliases: [qwen4-35b-a3b]
     default: true
-    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/ec6749e56b78af1eaa837d87a7e05d4fb2566c8f/LICENSE" }
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/f2dfec6fd548213555425d99d6e0ab1ca94df0f2/LICENSE" }
     files:
-      - { name: qwen4_35b_a3b_nvfp4.ignis, bytes: 33640189339, sha256: "881541f0d5adc76e68960352f8dca161134829512fc14e3be223e0a21ca9863d" }
+      - { name: qwen4_35b_a3b_nvfp4.ignis, bytes: 33640254875, sha256: "9b7f88c97926d6b680deeccf4b263a756153154238dfa7af6c0c736ba1091e62" }
 
   # Qwen4-35B-A3B's uncensored trellis file (GitHub #962): the trellis file's
   # conversion run on huihui-ai's abliteration of the model, with the
   # published trellis file's MTP head, vision tower and DFlash2 drafter byte
-  # for byte. An experiment admitted by a smoke check, not by the gate
-  # (ADR 0082). Its id names the format, as the standard files' do, and the
-  # variant's name, `qwen4-35b-a3b-abliterated`, no entry's id, answers with
-  # the default of the largest card class that fits (ADR 0064): this entry
-  # for the 12 GB class, so on every card but a Blackwell card of 32 GB or
-  # more, where the uncensored NVFP4 entry below answers.
+  # for byte; from GitHub #972 the head is Qwen's of `c93e56b8`, the one the
+  # abliterated checkpoint stores. An experiment admitted by a smoke check,
+  # not by the gate (ADR 0082). Its id names the format, as the standard
+  # files' do, and the variant's name, `qwen4-35b-a3b-abliterated`, no entry's
+  # id, answers with the default of the largest card class that fits (ADR
+  # 0064): this entry for the 12 GB class, so on every card but a Blackwell
+  # card of 32 GB or more, where the uncensored NVFP4 entry below answers.
   # It states its family, which neither its id nor the variant's name is.
   # Apache 2.0, the original's and the abliteration's. Pinned to the upload's
   # hub commit.
   - id: qwen4-35b-a3b-abliterated-trellis-3bpw
     repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis
-    revision: "dc82b60a046a81174329186aacb3ed767bd53683"
+    revision: "6ca12966ad56f420b9f085d38011a48d1cc2e64f"
     artifact: qwen4_35b_a3b_abliterated.ignis
     card_class: 12
     family: qwen4-35b-a3b
     aliases: [qwen4-35b-a3b-abliterated]
     default: true
-    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis/blob/dc82b60a046a81174329186aacb3ed767bd53683/LICENSE" }
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis/blob/6ca12966ad56f420b9f085d38011a48d1cc2e64f/LICENSE" }
     files:
-      - { name: qwen4_35b_a3b_abliterated.ignis, bytes: 27644688971, sha256: "6eaeaac3fd38b57d8b6a560916f612ad8afc310a388c6c8dfe0090e79c8810d2" }
+      - { name: qwen4_35b_a3b_abliterated.ignis, bytes: 27644758620, sha256: "73997d7fc5769540e9594518c75ab5935965d6d6506e2feca5fb46508069e8d3" }
 
   # Qwen4-35B-A3B's uncensored NVFP4 file (GitHub #963): the uncensored
   # trellis file with the published NVFP4 checkpoint's routed experts, but the
@@ -298,19 +302,20 @@ models:
   # admitted by a smoke check (ADR 0082). On a Blackwell card of 32 GB or more
   # the variant's name, `qwen4-35b-a3b-abliterated`, answers with it, as the
   # family's name does with the standard NVFP4 file; the uncensored trellis
-  # file answers on every other card. Pinned to the upload's hub commit.
+  # file answers on every other card. From GitHub #972 its MTP head is Qwen's
+  # of `c93e56b8`, as the other files'. Pinned to the upload's hub commit.
   - id: qwen4-35b-a3b-abliterated-nvfp4
     repo: gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis
-    revision: "85ddd8b247c0246f9bca5812a34c703b8490565c"
+    revision: "7f2d6b9481165fa9cda6949411a606c175641b57"
     artifact: qwen4_35b_a3b_abliterated_nvfp4.ignis
     card_class: 32
     generation: blackwell
     family: qwen4-35b-a3b
     aliases: [qwen4-35b-a3b-abliterated]
     default: true
-    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis/blob/85ddd8b247c0246f9bca5812a34c703b8490565c/LICENSE" }
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis/blob/7f2d6b9481165fa9cda6949411a606c175641b57/LICENSE" }
     files:
-      - { name: qwen4_35b_a3b_abliterated_nvfp4.ignis, bytes: 33639776918, sha256: "f2b3574e0bbe93c79beb89b10775522b6c8ae71215533162bf55be21d14387e5" }
+      - { name: qwen4_35b_a3b_abliterated_nvfp4.ignis, bytes: 33639842471, sha256: "2e2687829a5e19b68448655b0735fe497d6517840dc9c6e1ed1f6dfd36150717" }
 
   # The speech models (ADR 0067, spec speech/01 §6, GitHub #351): the
   # Qwen3-ASR decoder and its audio encoder as GGUFs, converted by the owner

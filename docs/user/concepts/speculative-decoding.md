@@ -483,7 +483,18 @@ alone writes 1.23 (prose) to 1.69 (code) times as fast as with speculation off,
 about 370 to 505 tokens a second against 300. Recorded agent requests write 1.45
 to 1.56 times as fast, and four requests at once 1.08 to 1.12 times
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)).
-With all eight lanes busy it drafts nothing. `rtxpro6000` and `rtx-24gb` turn
+With all eight lanes busy it drafts nothing.
+
+From 0.12.0 the catalog's four Qwen4-35B-A3B files hold the head Qwen
+published later (its revision `c93e56b8`), the rest of each file as it was
+([GitHub #972](https://github.com/gpillon/ignis/issues/972)). It is taken
+about as often at its fourth draft as at its second, where the earlier head's
+later drafts were seldom taken. At the same 2 drafts on the RTX 5090, a request
+alone writes prose at about 372 tokens a second and code at 553, and recorded
+agent requests at 450 to 490
+([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+A file downloaded before keeps loading, with the earlier head; to get the new
+one, download the model again. `rtxpro6000` and `rtx-24gb` turn
 it on as `rtx5090` does, and the `rtx-16gb` and `rtx-12gb` profiles at 2 draft
 tokens and a row budget of 5, so that it drafts for one or two requests and
 steps aside from three ([profiles](profiles.md#rtx-16gb)). With no profile it is

@@ -173,11 +173,8 @@ fn repack_with(options: &Repack, carried: Option<&Path>, out: &Path, layout: Lay
     }
     let mut companions = Vec::new();
     for (name, path) in &options.companions {
-        let reader = open_ninfer(path)?;
-        let sidecar = sidecar_of(path)?;
-        let record: Value = serde_json::from_slice(&read(&sidecar)?).map_err(|e| fail(format!("{}: {e}", sidecar.display())))?;
-        check_companion_pair(&record, &main, name)?;
-        companions.push((name.clone(), reader, read(&sidecar)?));
+        let (reader, record) = pinned_companion(path, &main, name)?;
+        companions.push((name.clone(), reader, record));
     }
 
     let carried_reader = carried.map(Reader::open).transpose()?;
@@ -261,6 +258,130 @@ pub fn rewrite(path: &Path, out: &Path, layout: Layout, progress: &mut dyn FnMut
     write(content, out, layout, progress)
 }
 
+/// A part loaded on its own of a `.ignis` model to write again from a later
+/// conversion of it, such as an MTP head its publisher updated after the
+/// trunk (GitHub #972).
+#[derive(Debug, Clone)]
+pub struct Replace {
+    /// Any file of the model.
+    pub model: PathBuf,
+    /// The `.ninfer` main container the companion is pinned to: one of the
+    /// model's family, its own weights or the ones it carries the parts of.
+    pub main: PathBuf,
+    /// The part's name, and the companion that holds its new conversion.
+    pub part: String,
+    pub companion: PathBuf,
+    /// The new part's version, the one it replaces' next when `None`, and the
+    /// day it is from (`YYYY-MM-DD`).
+    pub version: Option<u64>,
+    pub date: String,
+}
+
+/// The companion `.ninfer` at `path` for the part `name`, and its sidecar's
+/// bytes, held to the main container `main` its sidecar pins it to.
+fn pinned_companion(path: &Path, main: &Reader, name: &str) -> Result<(Reader, Vec<u8>)> {
+    let companion = open_ninfer(path)?;
+    let record = read(&sidecar_of(path)?)?;
+    let pin: Value = serde_json::from_slice(&record).map_err(|e| fail(format!("{}'s sidecar: {e}", file_name(path))))?;
+    check_companion_pair(&pin, main, name)?;
+    Ok((companion, record))
+}
+
+/// Write the model that the `.ignis` file at `options.model` is one of again,
+/// as `out` in `layout`, with its part `options.part` the companion's: every
+/// other part as it is, its bytes held to its SHA-256, and its record the
+/// conversion's in the record part. A part loaded on its own does not enter
+/// the model's hash, so the model keeps its name and every pin to it. The
+/// companion is held to the main container it is pinned to, which must be of
+/// the model's family, and must be another conversion of the same part: a
+/// part the model does not hold as one loaded on its own, a companion of
+/// another kind and the conversion it holds already are refused. Returns the
+/// first file.
+pub fn replace(options: &Replace, out: &Path, layout: Layout, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+    check_date(&options.date)?;
+    let reader = Reader::open(&options.model)?;
+    let of = file_name(&options.model);
+    let model = reader.model().ok_or_else(|| fail(format!("{of} is not a .ignis file")))?;
+    if model.is_added() {
+        return Err(fail(format!("{of} holds added parts: give a file of the model")));
+    }
+    if let Some(missing) = model.missing().iter().flatten().next() {
+        return Err(fail(missing));
+    }
+    let name = options.part.as_str();
+    let at = model
+        .parts()
+        .iter()
+        .position(|part| part.name == name && part.identity.is_some() && part.name != RECORD_PART)
+        .ok_or_else(|| fail(format!("{of} holds no {name} part loaded on its own")))?;
+    let held = model.parts()[at].identity.clone().expect("a part loaded on its own");
+
+    let main = open_ninfer(&options.main)?;
+    if main.identity().model_id != model.name().model_id {
+        return Err(fail(format!(
+            "{} is {}: not the family of {of}, {}",
+            file_name(&options.main),
+            main.identity().model_id,
+            model.name().model_id
+        )));
+    }
+    let (companion, record) = pinned_companion(&options.companion, &main, name)?;
+    let theirs = companion.identity();
+    if theirs.model_id != held.model_id {
+        return Err(fail(format!(
+            "{} is no {name} part: it is {}/{}, and the {name} part of {of} is {}/{}",
+            file_name(&options.companion),
+            theirs.model_id,
+            theirs.weights_id,
+            held.model_id,
+            held.weights_id
+        )));
+    }
+    if *theirs == held {
+        return Err(fail(format!("{of} holds that {name} already: {}/{}", held.model_id, held.weights_id)));
+    }
+
+    let old = &model.parts()[at];
+    let version = options.version.unwrap_or(old.version + 1);
+    let mut parts = model.parts().to_vec();
+    parts[at] = Part { version, date: options.date.clone(), identity: Some(theirs.clone()), bytes: 0, sha256: String::new(), ..old.clone() };
+    let record_name = format!("{RECORD_PART}/{name}.json");
+    let record_at = parts.iter().position(|part| part.name == RECORD_PART);
+    // The record part's bytes change with the conversion's record: its hash is the write's.
+    if let Some(record_at) = record_at {
+        parts[record_at].sha256.clear();
+    }
+    for part in &mut parts {
+        part.bytes = 0;
+    }
+    let mut content = Content { identity: reader.identity().clone(), metadata: model.metadata().clone(), parts, objects: Vec::new(), added_to: None };
+    let (mut placed, mut recorded) = (false, false);
+    for (part, object) in model.objects() {
+        if *part == at {
+            if !placed {
+                for object in companion.objects() {
+                    content.add(at, object.clone(), companion.payload_at(object)?.data);
+                }
+                placed = true;
+            }
+            continue;
+        }
+        if Some(*part) == record_at && object.name() == record_name {
+            content.add(*part, resource(&record_name, &record), &record);
+            recorded = true;
+            continue;
+        }
+        content.add(*part, object.clone(), reader.payload_at(object)?.data);
+    }
+    if !recorded {
+        let record_at = record_at.ok_or_else(|| fail(format!("{of} has no record part to hold {record_name}")))?;
+        content.add(record_at, resource(&record_name, &record), &record);
+    }
+    // Every other part keeps its SHA-256, which the write holds its bytes to: the model's own parts, and so
+    // its name, are the same.
+    write(content, out, layout, progress)
+}
+
 /// Add the companion of `options` to the `.ignis` model whose file has no such
 /// part, in a file of its own beside the model's first file, under the name a
 /// load looks for it by (`<model>.<part>.ignis`), with what the companion's
@@ -289,10 +410,7 @@ pub fn add(options: &Add, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     }
 
     let main = open_ninfer(&options.main)?;
-    let companion = open_ninfer(&options.companion)?;
-    let record = read(&sidecar_of(&options.companion)?)?;
-    let pin: Value = serde_json::from_slice(&record).map_err(|e| fail(format!("{}'s sidecar: {e}", file_name(&options.companion))))?;
-    check_companion_pair(&pin, &main, name)?;
+    let (companion, record) = pinned_companion(&options.companion, &main, name)?;
     let repacked = repacked_name(&main, progress)?;
     if repacked != *model.name() {
         return Err(fail(format!(

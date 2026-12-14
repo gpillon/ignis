@@ -142,4 +142,15 @@ is missing.
 as a file of added parts), `check` and `set` (the metadata). `add` holds the
 companion to the `.ninfer` main container its sidecar pins it to, and that
 container to the model, by the hashes of the parts it repacks into, which
-reads every byte of it. Its flags are in its usage text.
+reads every byte of it. `replace` (GitHub #972) writes a model again with one
+part loaded on its own from a later conversion of it: the other parts keep
+their bytes and `sha256`, which the write holds them to, so the model keeps
+its `hash` and every pin to it; the part takes the companion's objects and
+`identity`, the next `version` unless one is given, and the day given; the
+`record` part's `record/<part>.json` is the companion's sidecar. It holds the
+companion to the `.ninfer` main container its sidecar pins it to, which must be
+of the model's family (its `model_id`), not of its weights: an abliteration's
+file carries the published model's head, and takes the published model's next
+one. It refuses a part the model does not hold as one loaded on its own, a
+companion whose `model_id` is not the part's, and the `identity` the part has
+already. Its flags are in its usage text.

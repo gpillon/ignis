@@ -1,7 +1,7 @@
 # huihui-ai's abliteration of Qwen4-35B-A3B changes 87 tensors, four projections in layers 3 to 31, and stores Qwen's later MTP head; its trellis conversion keeps the standard file's layers 0 to 2 byte for byte and answers the smoke check's prompts
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-13
 - Last verified: 2026-12-13
 - Scope: `huihui-ai/Huihui-Qwen4-35B-A3B-abliterated@ab982bc9` against `Qwen/Qwen4-35B-A3B@849378c8` on the CPU; its trellis conversion (`qwen4_35b_a3b_abliterated.ignis`) on the RTX 5090, held to 16 GB for the prompts; its NVFP4 file (`qwen4_35b_a3b_abliterated_nvfp4.ignis`) on the whole card
@@ -11,7 +11,8 @@
   [ADR 0108](../adr/0108-qwen4-35b-a3bs-experts-are-trellis-at-3-bits-on-every-card-and-nvfp4-in-a-second-file-on-blackwell-cards-of-32-gb-and-more.md),
   [the format](../formats/flash-next-layout.md)
 - Superseded by: none
-- Summary: The abliteration differs from the original in 87 tensors (layers 3-31, four projections) plus the MTP head, which is Qwen's later one; the trellis conversion reads 0.018-0.232 KLD against it and answers 5 of 5 prompts at 16 GB.
+- Corrected by: [the updated MTP head](2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md), https://github.com/gpillon/ignis/issues/972
+- Summary: The abliteration differs from the original in 87 tensors (layers 3-31, four projections) plus the MTP head, Qwen's later one, which every file holds from #972; its trellis conversion reads 0.018-0.232 KLD, answers 5 of 5 prompts at 16 GB.
 
 ## Question
 
@@ -116,6 +117,8 @@ and settings:
   abliteration's.
 - The standard files hold the MTP head of revision `849378c8`. Qwen's later head is a change to weigh for them, not
   for the uncensored files alone.
+  *2026-12-14: from [GitHub #972](https://github.com/gpillon/ignis/issues/972) all four files hold the head of
+  `c93e56b8` ([finding](2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).*
 - An NVFP4 file of the abliteration needs new records only for the routed experts' down projection of layers 3 to 31
   (`docs/formats/flash-next-layout.md` §15.2): the published NVFP4 records are of the original weights, which the gate
   and up projections still are.

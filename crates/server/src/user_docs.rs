@@ -671,7 +671,7 @@ mod tests {
         assert!(page.contains("[`qwen-community-1.0`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis/blob/6457921d4e2d4869452b373053b0374381046ba2/LICENSE)"));
         assert!(page.contains("[`openmdw-1.1`]"));
         // An entry of one file says so in the singular (GitHub #808).
-        assert!(page.contains("`59fecd8826976b7a88173226a415eccaf77d738f`, 27,645,565,444 bytes in 1 file.\n"), "{page}");
+        assert!(page.contains("`db0157b1a88a36a4bc84d2d5c32aa1e3060798b7`, 27,645,635,093 bytes in 1 file.\n"), "{page}");
         assert!(page.contains("19,406,949,449 bytes in 2 files.\n"), "{page}");
     }
 

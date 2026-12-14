@@ -193,11 +193,14 @@ pub fn mtp_identity() -> ArtifactIdentity {
     }
 }
 
-/// Qwen4-35B-A3B's, beside its own main container ([`qwen4_35b_a3b_identity`]).
+/// Qwen4-35B-A3B's, beside its own main container ([`qwen4_35b_a3b_identity`]):
+/// the head Qwen published at `c93e56b8`, after the trunk's revision (GitHub
+/// #972). A load holds the head to its `model_id` alone, so a file with the
+/// head of `849378c8` (`mtp-trellis-3p0-fp8rows-849378c`) loads as before.
 pub fn qwen4_35b_a3b_mtp_identity() -> ArtifactIdentity {
     ArtifactIdentity {
         model_id: "qwen4-35b-a3b-mtp".into(),
-        weights_id: "mtp-trellis-3p0-fp8rows-849378c".into(),
+        weights_id: "mtp-trellis-3p0-fp8rows-c93e56b".into(),
     }
 }
 

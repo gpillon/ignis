@@ -829,9 +829,17 @@ container's `frontend/config.json`. What differs from Flash-Next's:
 - **The MTP companion (§13, GitHub #806)** is made the same way, from this checkpoint's own 31 `mtp.*` tensors
   (1.72 GB BF16): `convert_head.py run --model qwen4-35b-a3b`, then `--family mtp`, which takes the identity and
   the sizes from the `--pair-main` container. What differs from Flash-Next's: `model_id` `qwen4-35b-a3b-mtp`,
-  `weights_id` `mtp-trellis-3p0-fp8rows-849378c`, file `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, 541 objects (29 tensors
+  `weights_id` `mtp-trellis-3p0-fp8rows-c93e56b`, file `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, 541 objects (29 tensors
   and the projections of 256 experts), seeds at layer index 40. The load opens only the companion of the main
-  container's model, and refuses another model's by name.
+  container's model, and refuses another model's by name; it holds the head to its `model_id`, not its weights.
+  **The head's revision** (GitHub #972): Qwen updated the 31 `mtp.*` tensors after the trunk's revision ("Update
+  MTP weights (1207)", `e45bb952` and `c93e56b8`, files 31 to 33, the same headers; of their other tensors 1,012
+  hashed whole and 10 sampled are the same bytes, 185 large ones not compared). The head is read at `c93e56b88723044caa5fb44d752795e41f7a0cc8` (`checkpoint.py`'s `head_revision`, its
+  header cache `work/state/hub-c93e56b`) and the trunk stays converted from `849378c8`; the head's `converter.json`
+  records the revision it was read at. Files packed before #972 hold the head of `849378c8`, `weights_id`
+  `mtp-trellis-3p0-fp8rows-849378c`, and still load. `ignis-artifact-file replace` put the new head into the four
+  catalog files (`ignis-file.md`, "The command"), every other part as it was but the record part, whose
+  `record/mtp.json` is the new conversion's.
 - **The DFlash2 drafter (GitHub #813)** is a container of its own beside the main one, as the MTP head's is, made from
   the published drafter alone (`config.json` and `model.safetensors` at a pinned revision): `tools/27b-nvfp4-converter`'s
   `convert.py drafter --model qwen4-35b-a3b` writes the one unit `dflash2/` with the 27B drafter's objects and encoder

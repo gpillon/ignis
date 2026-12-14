@@ -1132,7 +1132,7 @@ mod tests {
     /// link's.
     macro_rules! qwen4_nvfp4_revision {
         () => {
-            "ec6749e56b78af1eaa837d87a7e05d4fb2566c8f"
+            "f2dfec6fd548213555425d99d6e0ab1ca94df0f2"
         };
     }
 
@@ -1140,7 +1140,7 @@ mod tests {
     /// (GitHub #962), written once for the tests that pin it.
     macro_rules! qwen4_abliterated_revision {
         () => {
-            "dc82b60a046a81174329186aacb3ed767bd53683"
+            "6ca12966ad56f420b9f085d38011a48d1cc2e64f"
         };
     }
 
@@ -1148,7 +1148,7 @@ mod tests {
     /// (GitHub #963), written once for the tests that pin it.
     macro_rules! qwen4_abliterated_nvfp4_revision {
         () => {
-            "85ddd8b247c0246f9bca5812a34c703b8490565c"
+            "7f2d6b9481165fa9cda6949411a606c175641b57"
         };
     }
 
@@ -1385,13 +1385,13 @@ mod tests {
         (
             "qwen4-35b-a3b-trellis-3bpw",
             "gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis",
-            "59fecd8826976b7a88173226a415eccaf77d738f",
+            "db0157b1a88a36a4bc84d2d5c32aa1e3060798b7",
             "qwen4_35b_a3b.ignis",
             12,
             None,
             ModelFamily::Qwen4_35bA3b,
             &["qwen4-35b-a3b"],
-            &[("qwen4_35b_a3b.ignis", 27_645_565_444, "5f9baa0e20bfc2099c9556cfd2969b6655720fb9af45fa0c9529462f481be527")],
+            &[("qwen4_35b_a3b.ignis", 27_645_635_093, "b303d16bea7a5229afbd9ab37683a3647882c2961644cc5f5f78eedf6213096e")],
         ),
         // Its NVFP4 file (spec #842, GitHub #851): one `.ignis` file, the
         // DFlash2 drafter a part of it, the upload's hub commit.
@@ -1404,7 +1404,7 @@ mod tests {
             Some(GpuGeneration::Blackwell),
             ModelFamily::Qwen4_35bA3b,
             &["qwen4-35b-a3b"],
-            &[("qwen4_35b_a3b_nvfp4.ignis", 33_640_189_339, "881541f0d5adc76e68960352f8dca161134829512fc14e3be223e0a21ca9863d")],
+            &[("qwen4_35b_a3b_nvfp4.ignis", 33_640_254_875, "9b7f88c97926d6b680deeccf4b263a756153154238dfa7af6c0c736ba1091e62")],
         ),
         // Its uncensored trellis file (GitHub #962): one `.ignis` file, the
         // upload's hub commit. It states its family, which neither its id nor
@@ -1418,7 +1418,7 @@ mod tests {
             None,
             ModelFamily::Qwen4_35bA3b,
             &["qwen4-35b-a3b-abliterated"],
-            &[("qwen4_35b_a3b_abliterated.ignis", 27_644_688_971, "6eaeaac3fd38b57d8b6a560916f612ad8afc310a388c6c8dfe0090e79c8810d2")],
+            &[("qwen4_35b_a3b_abliterated.ignis", 27_644_758_620, "73997d7fc5769540e9594518c75ab5935965d6d6506e2feca5fb46508069e8d3")],
         ),
         // Its uncensored NVFP4 file (GitHub #963): one `.ignis` file, the
         // upload's hub commit; the variant's name answers with it on a
@@ -1432,7 +1432,7 @@ mod tests {
             Some(GpuGeneration::Blackwell),
             ModelFamily::Qwen4_35bA3b,
             &["qwen4-35b-a3b-abliterated"],
-            &[("qwen4_35b_a3b_abliterated_nvfp4.ignis", 33_639_776_918, "f2b3574e0bbe93c79beb89b10775522b6c8ae71215533162bf55be21d14387e5")],
+            &[("qwen4_35b_a3b_abliterated_nvfp4.ignis", 33_639_842_471, "2e2687829a5e19b68448655b0735fe497d6517840dc9c6e1ed1f6dfd36150717")],
         ),
     ];
 
@@ -1885,7 +1885,7 @@ mod tests {
             ("swift-1.5-27b-16g", "swift-open-license-1.0", "https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis/blob/3fe94555a30b3df89a283bf61338281243642166/LICENSE"),
             ("qwen3.8-27b-12g", "apache-2.0", "https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis/blob/15333a0829f055e7ee25d6d5ef84fd8d521518c6/LICENSE"),
             ("qwen3.8-27b-abliterated-12g", "apache-2.0", "https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis/blob/e8c856577476cedd7a0b762e8a13512bb4a2c089/LICENSE"),
-            ("qwen4-35b-a3b-trellis-3bpw", "apache-2.0", "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE"),
+            ("qwen4-35b-a3b-trellis-3bpw", "apache-2.0", "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/db0157b1a88a36a4bc84d2d5c32aa1e3060798b7/LICENSE"),
             ("qwen4-35b-a3b-nvfp4", "apache-2.0", concat!("https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/", qwen4_nvfp4_revision!(), "/LICENSE")),
             (
                 "qwen4-35b-a3b-abliterated-trellis-3bpw",
@@ -2366,7 +2366,7 @@ mod tests {
         assert_eq!((entry.family(), entry.kind, entry.aliases.as_slice(), entry.default), (Some(ModelFamily::Qwen4_35bA3b), None, &["qwen4-35b-a3b".to_owned()][..], true));
         assert!(catalog.entry("qwen4-35b-a3b").is_none() && catalog.is_family_name("qwen4-35b-a3b"), "the family's name is no entry's id");
         let license = entry.license.as_ref().map(|license| (license.id.as_str(), license.url.as_str()));
-        let url = "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE";
+        let url = "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/db0157b1a88a36a4bc84d2d5c32aa1e3060798b7/LICENSE";
         assert_eq!(license, Some(("apache-2.0", url)), "the LICENSE in its repo at the pinned revision");
         assert_eq!(format!("{:.1}", entry.gib()), "25.7", "27.6 GB, the guide's size");
         assert_eq!((entry.card_class, entry.generation), (Some(CardClass::Gb12), None), "the 12 GB class, no generation");

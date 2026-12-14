@@ -7,7 +7,7 @@ use std::process::Command;
 
 use ignis_artifact::flash_next::fixture::{self, FixtureArtifact};
 use ignis_artifact::ignis::expert_traffic;
-use ignis_artifact::ignis::pack::{add, repack, repack_carrying, rewrite, set_metadata, verify, Add, Layout, Repack};
+use ignis_artifact::ignis::pack::{add, repack, repack_carrying, replace, rewrite, set_metadata, verify, Add, Layout, Repack, Replace};
 use ignis_artifact::{Object, Reader};
 use serde_json::{json, Value};
 
@@ -531,6 +531,104 @@ fn a_model_of_other_weights_carries_the_parts_loaded_on_their_own_of_its_familys
     assert_eq!(files_in(&model.out).iter().filter(|name| !name.starts_with("model")).collect::<Vec<_>>(), ["other.ignis"]);
 }
 
+/// A later conversion of the fixture's MTP head: one byte of a tensor of it
+/// changed and its identity another, pinned to the model's main container as
+/// the first head is. Returns the companion.
+fn newer_head(model: &Model, weights_id: &str) -> PathBuf {
+    let tree = &model.main.tree;
+    tree.write_mtp(&model.main.path).unwrap();
+    let unit = tree.mtp_work_dir().join("mtp");
+    let tensor = files_in(&unit).into_iter().find(|name| name.starts_with("mtp.") && name.ends_with(".bin")).unwrap();
+    let mut bytes = std::fs::read(unit.join(&tensor)).unwrap();
+    bytes[0] ^= 0x5a;
+    std::fs::write(unit.join(&tensor), bytes).unwrap();
+    tree.mark_mtp_done().unwrap();
+    let mut options = tree.mtp_pack_options(model.main.path.clone());
+    options.identity.weights_id = weights_id.into();
+    options.artifact = model.out.join(format!("{weights_id}.ninfer"));
+    ignis_artifact::packer::pack(&options, &mut |_| {}).unwrap();
+    options.artifact
+}
+
+/// GitHub #972: a part loaded on its own of a `.ignis` model, its MTP head,
+/// is written again from a later conversion: every other part as it is, byte
+/// for byte, the model's name the same, the head and what its conversion
+/// recorded the new companion's. A file that carries the family's head, an
+/// abliteration's, takes it the same way.
+#[test]
+fn a_part_loaded_on_its_own_is_replaced_by_a_later_conversion_of_it() {
+    let model = Model::new("ignis-replace");
+    let published = model.repacked("model.ignis", Layout::Parts);
+    let newer = newer_head(&model, "mtp-newer");
+    let options = Replace {
+        model: published.clone(),
+        main: model.main.path.clone(),
+        part: "mtp".into(),
+        companion: newer.clone(),
+        version: None,
+        date: "2026-12-14".into(),
+    };
+    let file = replace(&options, &model.out.join("newer.ignis"), Layout::One, &mut |_| {}).unwrap();
+
+    let (reader, before) = (open(&file), open(&published));
+    let (described, old) = (reader.model().unwrap(), before.model().unwrap());
+    assert_eq!(described.name(), old.name(), "the model's own parts, and so its name, are the same");
+    assert_eq!(described.metadata(), old.metadata());
+    let names = |model: &ignis_artifact::ignis::Model| model.parts().iter().map(|part| part.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(described), names(old));
+    let part = |model: &ignis_artifact::ignis::Model, name: &str| model.parts().iter().find(|part| part.name == name).unwrap().clone();
+    for name in ["text", "ngram", "vision"] {
+        let (new, was) = (part(described, name), part(old, name));
+        assert_eq!((&new.identity, &new.sha256, new.bytes, new.version, &new.date), (&was.identity, &was.sha256, was.bytes, was.version, &was.date), "{name}");
+    }
+    assert_eq!(contents(&reader), contents(&before), "the model's own parts are the same objects");
+    assert_eq!(contents(&reader.part("vision").unwrap()), contents(&before.part("vision").unwrap()));
+    let head = part(described, "mtp");
+    assert_eq!((head.identity.as_ref(), head.version, head.date.as_str()), (Some(open(&newer).identity()), 2, "2026-12-14"));
+    assert_ne!(head.sha256, part(old, "mtp").sha256);
+    assert_eq!(contents(&reader.part("mtp").unwrap()), contents(&open(&newer)), "the head is the new companion's");
+    let (record, was) = (reader.part("record").unwrap(), before.part("record").unwrap());
+    let sidecar = std::fs::read(newer.with_file_name("mtp-newer.ninfer.conversion.json")).unwrap();
+    assert!(record.payload("record/mtp.json").unwrap().data == &sidecar[..], "the head's record is the new conversion's");
+    for kept in ["record/model.json", "record/vision.json"] {
+        assert!(record.payload(kept).unwrap().data == was.payload(kept).unwrap().data, "{kept}");
+    }
+    drop((record, was, reader, before));
+    assert_eq!(verify(&file, &mut |_| {}).unwrap(), Vec::<String>::new());
+
+    // An abliteration's file, which carries the published model's head, takes the new one too.
+    let other = ignis_artifact::ArtifactIdentity { weights_id: "other-weights".into(), ..open(&model.main.path).identity().clone() };
+    let (_tree, other_main) = main_under("ignis-replace-other", other);
+    let carrying = Repack { main: other_main, companions: Vec::new(), smallest_card_gb: 16, version: 1, date: "2026-12-13".into() };
+    let carried = repack_carrying(&carrying, &published, &model.out.join("other.ignis"), Layout::One, &mut |_| {}).unwrap();
+    let replaced = replace(&Replace { model: carried.clone(), ..options.clone() }, &model.out.join("other-newer.ignis"), Layout::One, &mut |_| {}).unwrap();
+    let (new, was) = (open(&replaced), open(&carried));
+    assert_eq!(new.model().unwrap().name(), was.model().unwrap().name());
+    assert_eq!(contents(&new.part("mtp").unwrap()), contents(&open(&newer)));
+    assert_eq!(contents(&new), contents(&was));
+    drop((new, was));
+
+    // A part the model does not hold, its own part, the head it holds already, another model's
+    // companion and a companion pinned to another main container are refused by name.
+    let refused = |options: &Replace, name: &str| replace(options, &model.out.join(name), Layout::One, &mut |_| {}).unwrap_err().to_string();
+    let error = refused(&Replace { part: "dflash2".into(), ..options.clone() }, "none.ignis");
+    assert!(error.contains("model.ignis holds no dflash2 part loaded on its own"), "{error}");
+    let error = refused(&Replace { part: "text".into(), ..options.clone() }, "own.ignis");
+    assert!(error.contains("model.ignis holds no text part loaded on its own"), "{error}");
+    let error = refused(&Replace { model: file.clone(), ..options.clone() }, "again.ignis");
+    assert!(error.contains("newer.ignis holds that mtp already") && error.contains("mtp-newer"), "{error}");
+    let error = refused(&Replace { part: "vision".into(), ..options.clone() }, "vision.ignis");
+    assert!(error.contains("is no vision part"), "{error}");
+    let error = refused(&Replace { main: carrying.main.clone(), ..options.clone() }, "unpinned.ignis");
+    assert!(error.contains("pinned to another main container"), "{error}");
+    let stranger = ignis_artifact::ArtifactIdentity { model_id: "another-model".into(), weights_id: "x".into() };
+    let (_tree, foreign) = main_under("ignis-replace-foreign", stranger);
+    let error = refused(&Replace { main: foreign, ..options.clone() }, "foreign.ignis");
+    assert!(error.contains("another-model") && error.contains("not the family of model.ignis"), "{error}");
+    let left: Vec<String> = files_in(&model.out).into_iter().filter(|name| name.ends_with(".ignis")).collect();
+    assert_eq!(left, ["model.ignis", "model.mtp.ignis", "model.ngram.ignis", "model.vision.ignis", "newer.ignis", "other-newer.ignis", "other.ignis"]);
+}
+
 #[test]
 fn the_command_repacks_splits_joins_adds_and_checks_a_model() {
     let model = Model::new("ignis-command");
@@ -573,6 +671,15 @@ fn the_command_repacks_splits_joins_adds_and_checks_a_model() {
     let (code, said) = run(&["check", "other.ignis"]);
     assert!(code == 0 && said.contains("mtp: ") && said.contains("vision: "), "{said}");
     assert_eq!(run(&["repack", "--main", other.to_str().unwrap(), "--parts-of"]).0, 2, "no file");
+
+    // A later head replaces the one the model's file holds (GitHub #972).
+    let newer = of("mtp", &newer_head(&model, "mtp-newer"));
+    let replaced = ["replace", "model.ignis", "--part", &newer, "--main", main, "--date", "2026-12-14", "--out", "newer.ignis"];
+    let (code, said) = run(&replaced);
+    assert!(code == 0 && said.contains("finished newer.ignis"), "{said}");
+    let (code, said) = run(&["check", "newer.ignis"]);
+    assert!(code == 0 && said.contains("mtp: ") && said.contains("intact"), "{said}");
+    assert_eq!(run(&["replace", "model.ignis", "--part", &newer, "--date", "2026-12-14", "--out", "x.ignis"]).0, 2, "no --main");
 
     assert_eq!(run(&["split", "model.ignis", "--out", "cut2.ignis"]).0, 2, "no layout");
     let (code, said) = run(&[&repack[..], &["--out", "model.ignis"]].concat());

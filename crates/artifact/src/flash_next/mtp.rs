@@ -180,4 +180,25 @@ mod tests {
         let err = bind(&main_reader, &own, g).err().expect("the main container is no companion").to_string();
         assert!(err.contains("not qwen3.8-flash-next's MTP companion"), "{err}");
     }
+
+    /// GitHub #972: Qwen4-35B-A3B's head is the one of `c93e56b8`, and a load
+    /// holds a head to its `model_id` alone, so a head of other weights, as a
+    /// file packed before holds, binds as its own.
+    #[test]
+    fn a_head_of_other_weights_binds_by_its_model_id() {
+        let qwen4 = Companion::of(super::super::QWEN4_35B_A3B_MODEL_ID).expect("Qwen4-35B-A3B has a head");
+        assert_eq!(qwen4.identity.model_id, "qwen4-35b-a3b-mtp");
+        assert_eq!(qwen4.identity.weights_id, "mtp-trellis-3p0-fp8rows-c93e56b");
+
+        let main = super::super::fixture::build("mtp-earlier").expect("the main fixture");
+        main.tree.write_mtp(&main.path).expect("the head's work tree");
+        let mut options = main.tree.mtp_pack_options(main.path.clone());
+        options.identity.weights_id = "mtp-earlier-weights".into();
+        let outcome = pack(&options, &mut |_| {}).expect("pack the head");
+        assert!(matches!(outcome, PackOutcome::Finished { .. }), "{outcome:?}");
+        let companion = Reader::open(&main.tree.mtp_artifact_path()).expect("open the companion");
+        let own = Companion::of(&Reader::open(&main.path).expect("open the main container").identity().model_id).expect("a head");
+        assert_ne!(companion.identity().weights_id, own.identity.weights_id);
+        bind(&companion, &own, &main.tree.geometry).expect("a head of other weights binds");
+    }
 }

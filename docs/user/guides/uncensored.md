@@ -230,7 +230,9 @@ load, its profiles, its memory and its limits are the trellis file's.
   weights; the model verifies every draft, so a mismatch can only lower how
   many drafts it accepts, which was not measured. The abliterated checkpoint
   carries the original's newer MTP head (its revision `c93e56b8`, byte for
-  byte); the file keeps the one ignis ships.
+  byte), and from 0.12.0 every Qwen4-35B-A3B file holds that head
+  ([GitHub #972](https://github.com/gpillon/ignis/issues/972)): a file
+  downloaded before keeps loading, with the head of `849378c8`.
 - **Its own weights id** gives it its own content hash, so state retained
   under the standard file is never reused by this one.
 

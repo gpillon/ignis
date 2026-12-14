@@ -152,6 +152,11 @@ file's into the new file as they are. The vision tower's source tensors are the 
 are not (above): the file holds the head the published file holds, not the one this checkpoint stores. The head and
 the drafter were made for the published weights, and neither was measured on the abliterated ones.
 
+GitHub #972 converted the head of `c93e56b8` (`convert_head.py run --model qwen4-35b-a3b`, which reads the head at the
+checkpoint's `head_revision`) and put it into the published files and the abliterated ones with
+`ignis-artifact-file replace --part mtp=<head> --main <the published model's .ninfer>`, every other part as it was:
+from then the abliterated files hold the head their checkpoint stores, converted on the published trunk's states.
+
 ## Departures from the study
 
 - **An expert with no calibration token** is quantized with the layer's Hessian (gate/up: the
