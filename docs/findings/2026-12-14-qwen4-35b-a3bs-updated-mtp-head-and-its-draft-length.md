@@ -1,17 +1,17 @@
-# Qwen's updated MTP head of Qwen4-35B-A3B keeps its chance past the first draft, and at a window of 7 under draft costs of 0.2 writes code and JSON about a third faster on the RTX 5090 than the 2-draft default
+# Qwen's updated MTP head of Qwen4-35B-A3B keeps its chance past the first draft, and at a window of 7 under draft costs of 0.2 writes code and JSON about a third faster on the RTX 5090 than the 2-draft default, and a fifth faster on a rented RTX 5070 Ti and RTX 3060 at 8 rows
 
 - Kind: experiment
 - Status: current
 - Observed: 2026-12-14
 - Last verified: 2026-12-14
-- Scope: the MTP head of `Qwen/Qwen4-35B-A3B@c93e56b8` against that of `849378c8`, in BF16 and converted (`qwen4_35b_a3b_mtp_3p0-v2.ninfer`); the four catalog files it went into; its draft length on the RTX 5090, whole and held to 16 GB
+- Scope: the MTP head of `Qwen/Qwen4-35B-A3B@c93e56b8` against that of `849378c8`, in BF16 and converted (`qwen4_35b_a3b_mtp_3p0-v2.ninfer`); the four catalog files it went into; its draft length on the RTX 5090, whole and held to 16 GB, and on a rented RTX 5070 Ti (16 GB class's plan) and RTX 3060 12 GB (12 GB class's plan) under Linux, ignis `develop` at `837d0ff`
 - Topic: flash-next
 - Related: https://github.com/gpillon/ignis/issues/972,
   [the abliteration's finding](2026-12-13-huihui-ais-abliteration-of-qwen4-35b-a3b-what-it-changes-and-what-its-conversion-read.md),
   [the speed at the end of #810](2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md),
   [the format](../formats/flash-next-layout.md)
 - Superseded by: none
-- Summary: The c93e56b8 head is taken at 0.82 past the first draft against 0.53-0.29; converted, it loses nothing. At 7 drafts and costs of 0.2 it writes code, JSON and agent requests 18-35% faster on the RTX 5090 than 2 drafts.
+- Summary: The c93e56b8 head is taken at 0.82 past the first draft against 0.53-0.29. At 7 drafts and costs of 0.2 it writes code and JSON 36-38% faster than 2 drafts on the RTX 5090, and 21-30% on a rented 5070 Ti and 3060.
 
 ## Question
 
@@ -77,6 +77,33 @@ starts 0% to 6% apart): at 2 drafts, costs of 0.2 against the default wrote one 
 four at once the same; 4 drafts and 7 drafts at 8 rows wrote JSON 483 and 528 tok/s against 439 at 2 but prose 296
 and 291 against 315, and two requests at once 313 and 304 against 332.
 
+**On rented cards** (`ignis-bench qwen4-compare --16gb` on an RTX 5070 Ti, `--12gb` on an RTX 3060 12 GB: each
+class's profile, budget, 262,144 tokens and 4 lanes; the trellis file; `--exact-only --no-kernels --read-tokens 0
+--longest-tokens 0 --long-tokens 2048 --samples 3 --at-once 2,4`; no agent requests, the recorded trace being
+private; two starts a build and arm, mirrored; every run valid, its starts within 0% to 3% and nearly all under
+0.5%, every answer identical to the baseline's). The 5070 Ti: a Ryzen 5 5600 host, 64 GB of RAM, PCIe 4.0 x16,
+driver 595.99.02, Spain. The 3060: a Threadripper PRO 3945WX host, 251 GB of RAM, PCIe 4.0 x16, driver 615.71.09,
+Utah. Both held the whole n-gram table in RAM. tok/s, at the profile's costs (0.075 / 0.05) and then at 0.2 / 0.2;
+"at once" at temperature 0:
+
+| card, arm | code | JSON | conversation | prose | 2 at once | 4 at once |
+|---|--:|--:|--:|--:|--:|--:|
+| 5070 Ti, no drafting | 191 | 199 | 198 | 200 | 301 | 366 |
+| 5070 Ti, 2 drafts, 5 rows | 322 / 322 | 349 / 349 | 286 / 287 | 240 / 245 | 347 / 348 | 340 / 341 |
+| 5070 Ti, 4 drafts, 5 rows | 371 / 374 | 402 / 410 | 290 / 303 | 226 / 243 | 345 / 346 | 340 / 340 |
+| 5070 Ti, 7 drafts, 8 rows | 370 / 391 | 428 / 453 | 281 / 305 | 221 / 241 | 348 / 360 | 373 / 374 |
+| 3060, no drafting | 42.0 | 43.0 | 42.7 | 43.1 | 69.5 | 91.6 |
+| 3060, 2 drafts, 5 rows | 78.7 / 78.4 | 77.3 / 77.7 | 62.0 / 63.9 | 55.0 / 57.5 | 83.8 / 83.9 | 87.0 / 87.0 |
+| 3060, 4 drafts, 5 rows | 89.6 / 90.6 | 87.8 / 89.0 | 61.8 / 66.5 | 52.3 / 57.1 | 83.4 / 83.8 | 86.9 / 86.6 |
+| 3060, 7 drafts, 8 rows | 93.9 / 96.0 | 94.1 / 97.5 | 59.8 / 67.8 | 51.3 / 56.8 | 82.7 / 86.4 | 98.3 / 98.2 |
+
+Costs of 0.3 against 0.2, in a second run: on the 5070 Ti at 4 drafts, 7 drafts at 5 rows and 7 at 8 rows, code
+2.4-2.5% slower, JSON 0.5-0.9% slower, conversation 0.2-0.8% slower, prose 1.3-1.4% faster, at once within 1.5%; on
+the 3060 at 7 drafts and 8 rows, -0.8% to +1.9%. 7 drafts at 5 rows wrote what 4 drafts write (5070 Ti, 0.2: 373,
+410, 303, 243). The expert cache in VRAM: 8.32 GB with no drafting on the 5070 Ti, 7.77 GB at 2 drafts and 5 rows,
+7.72 GB at 7 drafts and 8 rows; on the 3060 5.75, 5.28 and 5.23 GB; the KV pool the same on every arm (524,288 and
+262,656 tokens). The 3060 read a cold 2,048-token prompt's first token in 1.20 s.
+
 ## Finding
 
 - Observed: the new head is taken about as often at its 4th draft as at its 2nd (0.82), where the old one fell to
@@ -87,12 +114,19 @@ and 291 against 315, and two requests at once 313 and 304 against 332.
 - Inferred: the head states a higher chance for its later drafts than they are taken at on prose, so the stop rule,
   priced at the measured costs, drafts past where it pays; raising the costs makes up for it. The step from 0.3 to 0.4
   is the rule's own: at a stated chance of 0.95 it continues past the first draft only below a cost of about 0.30.
-- Inferred: on a 16 GB card a longer window costs expert misses, so it gains less there, and loses on prose.
+- Observed: on a rented RTX 5070 Ti and RTX 3060 under their classes' plans, 7 drafts at 8 rows and costs of 0.2
+  is the fastest arm on every measure of one request and of 2 and 4 at once, and the only drafting arm faster
+  than no drafting four at once (+2% and +7%, where 2 drafts are 7% and 5% slower). At the profile's costs the
+  wider windows lose prose and conversation against 2 drafts; 0.2 gives that back. 0.3 moves nothing by more
+  than 2.5%.
+- Observed: the 5090's simulated 16 GB run, where windows of 4 and 7 lost with two requests at once, was not
+  borne out by the real 16 GB card: there they do not lose.
 
 ## Implications
 
-- The `rtx5090`, `rtxpro6000` and `rtx-24gb` profiles' head can draft 7 at costs of 0.2; the 16 and 12 GB profiles
-  keep 2 drafts, at costs of 0.2. The choice is the owner's after a run on rented cards, and ships as its own change.
+- Every built-in profile's head drafts up to 7 at costs of 0.2 (`draft_column_cost`, `draft_step_cost`), and the
+  16 and 12 GB profiles write their row budget as 8 (the owner's call of 2026-12-14, with `dgx-spark` beside the
+  96 GB profile as its drafters were).
 - 0.2 rather than 0.25 keeps the rule further from the step at 0.3, for cards whose rounds cost otherwise.
 
 ## Limits and unknowns
@@ -102,9 +136,11 @@ and 291 against 315, and two requests at once 313 and 304 against 332.
   run on part of the card's SMs.
 - The 16 GB run is VOID by the bench's own checks; its direction, not its numbers, is the result.
 - Column and step costs were moved together; apart, they were not measured.
-- The 12 GB shape, the RTX 3090 and the DGX Spark were not measured.
+- The rented cards ran no agent requests, no prompt past 2,048 tokens and no window between 4 and 7 or past 7.
+- The RTX 3090 (`rtx-24gb`), the RTX 5060 Ti, the RTX PRO 6000 and the DGX Spark were not measured at these values;
+  neither was a host with a narrow PCIe link or too little RAM for the whole n-gram table.
 
 ## Follow-ups
 
-- A run of the candidate profiles on rented RTX 5070 Ti, 5060 Ti and 3090 cards before the profiles change, tracked on
-  [GitHub #972](https://github.com/gpillon/ignis/issues/972) until it has an issue of its own.
+- The values on a DGX Spark and a 24 GB card, with the Spark's other values
+  ([GitHub #965](https://github.com/gpillon/ignis/issues/965)).

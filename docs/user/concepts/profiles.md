@@ -105,7 +105,9 @@ The default: a 32 GB RTX 5090.
 | Context priority (`vram.context_priority`) | not applicable | 100 |
 
 Qwen4-35B-A3B runs here at a context of 1,048,576 tokens, with 8
-lanes, 2,048 tokens a prefill chunk and MTP at 2 draft tokens, as measured on the
+lanes, 2,048 tokens a prefill chunk and MTP at up to 7 draft tokens, a
+verified column and a step of the head each priced at 0.2 of a round (from
+0.12.0; 2 drafts at the measured 0.075 and 0.05 before), as measured on the
 card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), its
 DFlash2, where you name it, pricing its rounds at the times measured on the card
 (`spec.draft_round_costs: rtx5090`,
@@ -237,6 +239,10 @@ Why each:
   writes recorded agent requests faster than the model's DFlash2 drafter, which
   is the faster one for code and JSON alone
   ([how to choose](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
+  From 0.12.0, with the head Qwen published at `c93e56b8`, it drafts up to 7
+  tokens at costs of 0.2: code 752 tokens a second against 553 at 2 drafts,
+  JSON 748 against 544, prose 375 against 372, recorded agent requests 597
+  against 490 ([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
 - **Context or experts.** Qwen4-35B-A3B's context gives way to its experts
   (priority 0): with every expert on the card nothing crosses PCIe, and
   1,048,576 tokens is more than most conversations need. Flash-Next's context
@@ -265,7 +271,7 @@ Linux ([finding](../../findings/2026-10-18-rtxpro6000-profile-measured.md)).
 |---|---|---|---|
 | Context | 1,048,576 | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled` or after a switch from the 27B serving images, tower and pool in VRAM | on, tower and pool in VRAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, 2 draft tokens |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, up to 7 draft tokens at costs of 0.2, as on `rtx5090` |
 | Decode lanes | 8 (the default) | 8 | 8 |
 | Prefill chunk | 2,048 | 8,192 | 2,048 |
 | VRAM headroom | default | default | default |
@@ -314,7 +320,7 @@ that size with a memory of its own is no class. No release runs there yet
 |---|---|---|---|
 | Context | 1,048,576 | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled`, tower and pool in VRAM | on, tower and pool in VRAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, at most 2 draft tokens, [those that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters) |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, at most 7 draft tokens at costs of 0.2, [those that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters) |
 | Decode lanes | 8 (the default) | 8 | 8 |
 | Prefill chunk | 2,048 | 2,048 | 2,048 |
 | VRAM headroom | 48 GiB | 48 GiB | 48 GiB |
@@ -358,7 +364,7 @@ that entry ([Get a model](../guides/models.md)).
 |---|---|---|
 | Context | 262,144, the positions it was trained on | from 0.12.0, 524,288, never lowered for its experts |
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same, from 0.12.0 |
-| Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, 2 draft tokens, a row budget of 5 |
+| Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, up to 7 draft tokens, a row budget of 8, costs of 0.2 |
 | Decode lanes | 2 | from 0.12.0, 4 |
 | Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; from 0.12.0, up to 16,384 with no lane decoding: the solo width `auto`, each span within a wait of 1 s ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 1,200 MiB | the default, 1,536 MiB |
@@ -376,17 +382,18 @@ Why each:
   `--vision-max-tokens` sets your own envelope. The pinned host RAM it needs is
   [host RAM for the 27B](../configuration/host-ram.md#host-ram-for-the-27b).
 - **Two lanes.** Eight would leave no room for the context.
-- **Qwen4-35B-A3B's MTP head, at a row budget of 5.** Chosen on the RTX 5090
-  held to a 16 GB budget, on recorded agent requests: one request alone drafts
-  2 tokens a round and writes them faster than no drafting, by about a fifth;
-  two at once draft 1 each and stay faster than none; from three the head steps
-  aside. Its memory comes out of the expert cache here, so at three requests at
-  once the load is still slower than one with no drafting, which
-  `--qwen435ba3b-spec-backend off` gives. DFlash2 was slower there, alone and
-  at once
+- **Qwen4-35B-A3B's MTP head, up to 7 drafts at a row budget of 8 and costs
+  of 0.2**, from 0.12.0. Measured on a rented RTX 5070 Ti held to this class's
+  plan, with the head Qwen published at `c93e56b8`, against the 2 drafts, 5
+  rows and default costs (0.075 and 0.05) before: code 391 tokens a second
+  against 322, JSON 453 against 349, conversation 305 against 286, prose 241
+  against 240, four requests at once 374 against 340, where no drafting writes
+  366. At 5 rows, 7 drafts wrote what 4 write; the 8 rows take about 50 MB more
+  of the expert cache, the head about 0.6 GB of it in all
+  ([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+  `--qwen435ba3b-spec-backend off` turns it off. DFlash2 was the slower
+  drafter on this class's budget, alone and at once
   ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).
-  On an RTX 5080 the head wrote code 53% faster alone than no drafting and four
-  requests at once 8% slower, on an RTX 5060 Ti 44% faster and 10% slower ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
 - **Qwen4-35B-A3B at 524,288 tokens on four lanes**, from 0.12.0
   (`vram.context_priority` 100): the context is never lowered for its experts,
   and the expert cache takes what the plan leaves, 9.1 GB of its 12.1 GB of
@@ -487,7 +494,7 @@ measured it.
 |---|---|---|
 | Context | 131,072, adapting 16,384 tokens at a time (`model.adapt_context_step`) | 262,144, never lowered for its experts |
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same |
-| Speculation | MTP, the 27B's own head, 7 draft tokens | its MTP head, 2 draft tokens, a row budget of 5 |
+| Speculation | MTP, the 27B's own head, 7 draft tokens | its MTP head, up to 7 draft tokens, a row budget of 8, costs of 0.2 |
 | Decode lanes | 1 | 4 |
 | Prefill chunk | 512, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 4,096, with no lane decoding too: the solo width named at it ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 512 MiB | 512 MiB |
@@ -565,13 +572,17 @@ Why each:
     card's desktop, the headroom and a CUDA context larger than the RTX
     5090's. A larger `--model-max-context` needs a `--vram-kv-pool-bytes` that
     holds it.
-  - **Its MTP head, at 2 drafts and a row budget of 5**, as on `rtx-16gb`. On
-    an RTX 5070 it wrote code 41% faster alone than no drafting and four
-    requests at once 6% slower, the first token within 1%, for 0.47 GB of the
-    expert cache ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
-    On the RTX 5090 held to 12 GiB, at one lane, it had written the recorded
-    agent requests within 3% of no drafting. `--qwen435ba3b-spec-backend off`
-    turns it off.
+  - **Its MTP head, up to 7 drafts at a row budget of 8 and costs of 0.2**,
+    as on `rtx-16gb`, from 0.12.0. On a rented RTX 3060 12 GB, with the head
+    Qwen published at `c93e56b8`, against the 2 drafts, 5 rows and default
+    costs before: code 96 tokens a second against 79, JSON 98 against 77,
+    conversation 68 against 62, prose 57 against 55, four requests at once 98
+    against 87, where no drafting writes 43 alone and 92 four at once; the head
+    takes about 0.5 GB of the expert cache
+    ([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+    Before it, on an RTX 5070, 2 drafts had written code 41% faster alone than
+    no drafting ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
+    `--qwen435ba3b-spec-backend off` turns it off.
   - **Four lanes.** At one, three of four requests sent at once were answered
     that every lane was in use; the three more lanes cost the expert cache
     about 0.25 GB. They cost a recorded agent request sent again more: its
@@ -626,7 +637,7 @@ measured on an RTX 3090
 |---|---|---|
 | Context | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in host RAM (`vision.residency: host`) | on, in host RAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, 2 draft tokens |
+| Speculation | DFlash2, 7 draft tokens | MTP, up to 7 draft tokens at costs of 0.2 |
 | Decode lanes | 8 (the default) | 8 |
 | Prefill chunk | 2,048, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048 |
 | VRAM headroom | 1,200 MiB | default |
@@ -694,8 +705,9 @@ Why each:
   In the same 24 GiB simulation `auto` would have taken 4,096 for 13,312 of
   them (8,192 does not fit); `--model-prefill-chunk-solo auto` asks for it.
 - **Qwen4-35B-A3B at the 5090's values, provisional.** Its column is what
-  `rtx5090` gives it, but the round costs measured on that card: its MTP head
-  drafts at the default cost of a column. They come from the plan, not from a
+  `rtx5090` gives it, but DFlash2's round costs measured on that card: its MTP
+  head drafts up to 7 tokens at costs of 0.2, from 0.12.0, measured on the RTX
+  5090 and on 16 and 12 GB cards, not on a 24 GB one. They come from the plan, not from a
   measurement: what a load of these values planned on the RTX 5090 at
   1,048,576 tokens holds every expert and one full sequence from about 23.05
   GB, so a 24 GiB budget leaves a KV pool of about 1,750,000 tokens, some

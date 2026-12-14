@@ -3277,7 +3277,8 @@ mod tests {
     /// the `rtx5090` profile's: under a row budget of 16, two and four requests sure of every draft verify the
     /// widest window measured (7 and 3 drafts, past 8 rows), where the column cost keeps them within 8 rows
     /// (3 and 1), as it does under `--profile none`; under the default budget the window the budget hands back
-    /// (3 and 1). The MTP head keeps the column cost whatever the config names.
+    /// (3 and 1). The MTP head keeps the column cost whatever the config names, the profile's 0.2 since GitHub #972,
+    /// which DFlash2 prices its columns at too where no measured round holds its lanes.
     #[test]
     fn a_dflash2_load_prices_its_rounds_at_the_measured_rounds_its_config_names() {
         use ignis_core::compute::ModelFamily::Qwen4_35bA3b;
@@ -3305,8 +3306,9 @@ mod tests {
             flags.extend(rows.map(|rows| ["--qwen435ba3b-spec-draft-rows", rows]).into_iter().flatten());
             served(&flags)
         };
+        let profiles = DraftLength::new(200);
         let measured = with("rtx5090", Some("16"));
-        assert_eq!(measured.draft_length(), DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090)));
+        assert_eq!(measured.draft_length(), profiles.with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090)));
         assert_eq!((sure(measured, 2), sure(measured, 4)), (7, 3), "the widest windows measured");
         let linear = with("none", Some("16"));
         assert_eq!(linear.draft_length(), DraftLength::default());
@@ -3314,7 +3316,7 @@ mod tests {
         let budget8 = with("rtx5090", None);
         assert_eq!((sure(budget8, 2), sure(budget8, 4)), (3, 1), "the window the default budget hands back");
         let head = served(&["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-rows", "16"]);
-        assert_eq!(head.draft_length(), DraftLength::default(), "the MTP head at the column cost");
+        assert_eq!(head.draft_length(), profiles, "the MTP head at the profile's column cost");
         let named = EngineShape {
             speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::Mtp, 2).unwrap()),
             draft_round_costs: DraftRoundCosts::Rtx5090,
@@ -5003,7 +5005,8 @@ mod tests {
         };
         let shape = EngineShape::from(&config.for_family(Qwen4).expect("Qwen4-35B-A3B")).for_family(Qwen4);
         assert_eq!((shape.max_context, shape.prefill_chunk, shape.decode_lanes_for(Qwen4)), (1_048_576, 2048, 8));
-        assert_eq!(shape.speculation.map(|s| (s.backend(), s.draft_tokens())), Some((ignis_core::SpeculativeBackend::Mtp, 2)));
+        // GitHub #972: 7 drafts, the profile's since Qwen's updated head.
+        assert_eq!(shape.speculation.map(|s| (s.backend(), s.draft_tokens())), Some((ignis_core::SpeculativeBackend::Mtp, 7)));
         assert_eq!(shape.vision.map(|v| v.residency()), Some(ignis_core::VisionResidency::Host));
         assert_eq!(shape.vram, ignis_core::VramMode::Explicit { budget_bytes: 24 << 30, allow_oversubscription: false });
         assert_eq!((shape.kv_pool, shape.retained_slots()), (None, 8), "the pool the plan sizes; 8 host slots");
@@ -5153,7 +5156,7 @@ mod tests {
             };
             let shape = EngineShape::from(&config.for_family(Qwen4).expect("Qwen4-35B-A3B")).for_family(Qwen4);
             assert_eq!((shape.max_context, shape.prefill_chunk, shape.decode_lanes_for(Qwen4)), (class.context, class.chunk, 4), "{name}");
-            let mtp = Some((ignis_core::SpeculativeBackend::Mtp, 2));
+            let mtp = Some((ignis_core::SpeculativeBackend::Mtp, 7));
             assert_eq!(shape.speculation.map(|s| (s.backend(), s.draft_tokens())), mtp.filter(|_| class.drafter), "{name}");
             assert_eq!(shape.vision.map(|v| v.residency()), Some(ignis_core::VisionResidency::Host), "{name}");
             assert_eq!(shape.vram, ignis_core::VramMode::Explicit { budget_bytes: class.budget, allow_oversubscription: false }, "{name}");

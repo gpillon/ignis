@@ -447,14 +447,14 @@ fn a_drafter_at_a_row_budget_of_its_own_is_started_with_it_and_reported_apart() 
 }
 
 /// GitHub #882: the MTP head at a window of its own (`mtp:drafts=3`) is
-/// started with it, where the plain arm keeps the profile's 2, and reported
-/// apart, so that one run sets a window of 3 against 2.
+/// started with it, where the plain arm keeps the profiles' 7 (GitHub #972),
+/// and reported apart, so that one run sets a window of 3 against 7.
 #[test]
 fn an_mtp_head_at_a_window_of_its_own_is_started_with_it_and_reported_apart() {
     let three = Arm::parse("mtp:drafts=3").unwrap();
     let ran = run(&Options { drafting: vec![Drafting::Mtp.into(), three], kernels: false, ..options("drafts") }, |_| {});
     let windows: Vec<Option<&str>> = ran.started.iter().map(|(_, args)| flag(args, "--spec-draft-tokens")).collect();
-    assert_eq!(windows, [Some("2"), Some("2"), Some("2"), Some("2"), Some("3"), Some("3"), Some("3"), Some("3")]);
+    assert_eq!(windows, [Some("7"), Some("7"), Some("7"), Some("7"), Some("3"), Some("3"), Some("3"), Some("3")]);
     assert!(ran.text.contains("## Drafting: the MTP head\n"), "{}", ran.text);
     assert!(ran.text.contains("## Drafting: the MTP head, 3 drafts\n"), "{}", ran.text);
     assert_eq!(ran.record.starts.iter().filter(|s| s.drafts == Some(3)).count(), 4);
@@ -644,7 +644,7 @@ fn at_16gb_each_start_plans_the_cards_budget_for_the_cuda_context_its_load_measu
     assert_eq!(started, [(0, guessed), (0, measured.clone()), (1, measured.clone()), (1, measured.clone()), (0, measured.clone())]);
     assert_eq!(ran.traced.len(), 2);
     for (build, args) in ran.started.iter().chain(&ran.traced) {
-        let pairs = [("--profile", "rtx-16gb"), ("--model-max-context", "262144"), ("--spec-decode-lanes", "4"), ("--spec-draft-tokens", "2")];
+        let pairs = [("--profile", "rtx-16gb"), ("--model-max-context", "262144"), ("--spec-decode-lanes", "4"), ("--spec-draft-tokens", "7")];
         let pairs = [pairs.as_slice(), &[("--ngram-hot-bytes", "auto")]].concat();
         for (name, value) in pairs {
             assert_eq!(flag(args, name), Some(value), "build {build}: {args:?}");
@@ -695,7 +695,7 @@ fn at_12gb_each_start_plans_a_12_gb_cards_budget_at_its_lanes_and_chunk() {
             ("--profile", "rtx-12gb"),
             ("--model-max-context", "262144"),
             ("--spec-decode-lanes", "4"),
-            ("--spec-draft-tokens", "2"),
+            ("--spec-draft-tokens", "7"),
             ("--model-prefill-chunk", "4096"),
             ("--model-prefill-chunk-solo", "4096"),
         ];

@@ -747,7 +747,8 @@ pub fn launch_args(opts: &Options, arm: Arm, context: u64) -> Vec<String> {
     }
     let window = match drafting {
         Drafting::Off => None,
-        Drafting::Mtp => Some(arm.drafts.unwrap_or(2)),
+        // GitHub #972: the profiles' window since Qwen's updated head.
+        Drafting::Mtp => Some(arm.drafts.unwrap_or(7)),
         Drafting::Dflash2 => Some(arm.drafts.unwrap_or(7)),
     };
     if let Some(window) = window {
@@ -1463,6 +1464,22 @@ mod tests {
         assert!(table.contains("| writing code, tok/s | 105.0 (9.5%) | 105.0 (1.9%) | +0.0%, the same within 9.5% |"), "{table}");
         let one = figures(&record(vec![start(0, 100.0, 1.0), start(1, 120.0, 1.0)]), Drafting::Mtp.into());
         assert!(one.contains("| 100.0 (one start) | 120.0 (one start) | +20.0%, too few starts to say |"), "{one}");
+    }
+
+    /// GitHub #972: the MTP head's arm drafts the profiles' window unless it
+    /// names its own, and the round costs stay the profile's.
+    #[test]
+    fn the_mtp_arm_drafts_the_profiles_window_unless_it_names_its_own() {
+        let opts = Options::new(PathBuf::from("out"), "a.ignis".into(), Vec::new(), PathBuf::from("trace.jsonl"));
+        let window = |arm: &str| {
+            let args = launch_args(&opts, Arm::parse(arm).unwrap(), 0);
+            let at = args.iter().position(|a| a == "--spec-draft-tokens");
+            assert!(!args.iter().any(|a| a.contains("cost")), "{args:?}");
+            at.map(|i| args[i + 1].clone())
+        };
+        assert_eq!(window("mtp").as_deref(), Some("7"));
+        assert_eq!(window("mtp:drafts=2").as_deref(), Some("2"));
+        assert_eq!(window("off"), None);
     }
 
     #[test]

@@ -299,7 +299,9 @@ was trained for, 8 decode lanes and [MTP](speculative-decoding.md#mtp-for-qwen4-
 From 0.12.0 `rtx-24gb` gives a 24 GB card the same values, which an RTX 3090
 loaded with nothing adapted ([profiles](profiles.md#rtx-24gb)).
 From 0.12.0 `rtx-16gb` gives a 16 GB card a context of 524,288 tokens, 4
-decode lanes and its MTP head at 2 drafts and a row budget of 5, so its
+decode lanes and its MTP head, from 0.12.0 at up to 7 drafts, a row budget
+of 8 and costs of 0.2 as on every profile
+([MTP](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), so its
 companion is needed there as under `rtx5090`, and `rtx-12gb` gives a 12 GB card
 262,144 tokens on 4 lanes and the same head: each keeps its context whatever the
 experts cost ([profiles](profiles.md#rtx-16gb),
@@ -347,9 +349,14 @@ writing code (up to 1,024 tokens, thinking off), four short answers at once
 The MTP head pays alone on both small classes: against no drafting, the RTX
 5070 wrote 41% faster alone and 6% slower four at once, the RTX 5080 53%
 faster and 8% slower, the RTX 5060 Ti 44% faster and 10% slower, the first
-token within 2%. A load that mostly serves
-several requests at once can turn it off with
-`--qwen435ba3b-spec-backend off`. On the RTX 5090 held to 12 GiB, writing
+token within 2%, at the 2 drafts the profiles gave it then. From 0.12.0
+they give it up to 7 drafts at a row budget of 8 and costs of 0.2, with the
+head Qwen published at `c93e56b8`: on a rented RTX 5070 Ti held to the 16 GB
+class's plan and an RTX 3060 12 GB, four requests at once write 2% and 7%
+faster than no drafting where 2 drafts wrote 7% and 5% slower, and code alone
+21% and 22% faster than 2 drafts
+([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+`--qwen435ba3b-spec-backend off` turns it off. On the RTX 5090 held to 12 GiB, writing
 alone fell by about 27 tokens a second for each GB of expert cache a desktop
 on the card takes.
 

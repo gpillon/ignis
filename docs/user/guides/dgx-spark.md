@@ -81,8 +81,10 @@ does not need of its budget holds conversations.
 
 ## What was measured
 
-Qwen4-35B-A3B's trellis file, MTP with 2 drafts, one request at a time, on one
-Spark, 2026-12-11, with `ignis-bench small-card`, one run:
+Qwen4-35B-A3B's trellis file, MTP with 2 drafts (the profile's then; from
+0.12.0 it drafts up to 7 at costs of 0.2, as the 96 GB profile does, not yet
+measured on a Spark), one request at a time, on one Spark, 2026-12-11, with
+`ignis-bench small-card`, one run:
 
 | | |
 |---|--:|
