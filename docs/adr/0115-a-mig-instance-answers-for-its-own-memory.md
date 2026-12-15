@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # A MIG instance answers for its own memory
