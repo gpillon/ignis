@@ -54,9 +54,9 @@ prompt:
 | the dense matrices and the shared expert on FP8 (experts on f16) | trellis | 1.050x, -0.23 | 1.005x, -0.02 | yes, 8,192-token prompts 1.063x |
 | W8A8 experts and the dense matrices on FP8 | trellis | 1.052x, -0.22 | 1.003x, -0.05 | no |
 | W8A8 experts, the dense matrices and the mixes on FP8 | trellis | 1.053x, -0.23 | 1.002x, -0.07 | no |
-| W8A8 experts and the dense matrices INT8 by INT8 | trellis | 1.041x, -0.15 | 0.994x, +0.04 | yes |
-| W8A8 experts, the dense matrices and the shared expert INT8 by INT8 | trellis | 1.049x, -0.19 | 1.003x, -0.02 | yes |
-| W8A8 experts and the mixes INT8 by INT8 | trellis | 1.090x, -0.40 | 0.998x, +0.01 | no |
+| W8A8 experts and the dense matrices INT8 by INT8 | trellis | 1.041x, -0.16 | 0.998x, +0.01 | yes |
+| W8A8 experts, the dense matrices and the shared expert INT8 by INT8 | trellis | 1.049x, -0.20 | 1.007x, -0.05 | yes |
+| W8A8 experts and the mixes INT8 by INT8 | trellis | 1.090x, -0.40 | 1.002x, -0.02 | no |
 | every piece INT8 by INT8 | trellis | 1.130x, -0.59 | 1.010x, -0.15 | no |
 | the dense matrices, the shared expert and the mixes on FP8: **the default** | NVFP4 | 1.041x, -0.15 | 0.997x, -0.08 | yes |
 
