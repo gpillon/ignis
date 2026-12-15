@@ -16,6 +16,15 @@ use std::path::{Path, PathBuf};
 mod skill_pack;
 
 fn main() {
+    // The Linux archive carries the CUDA runtime beside the binaries (GitHub
+    // #965). The loader takes a runtime named in LD_LIBRARY_PATH first, then
+    // the one in the binary's own directory, then the system's: a run path
+    // (DT_RUNPATH, `--enable-new-dtags`), since the older DT_RPATH would come
+    // before LD_LIBRARY_PATH.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bins=-Wl,--enable-new-dtags,-rpath,$ORIGIN");
+    }
+
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let web = manifest.join("../../web");
     let dist = web.join("dist");

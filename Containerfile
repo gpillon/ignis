@@ -174,6 +174,17 @@ RUN target="$(uname -m)-unknown-linux-gnu" && out="target/$target/release" \
     && mv "$out/ignis-server" "$out/ignis-bench" "$out/ignis-artifact-inspect" /out/ \
     && rm -rf target
 
+# The archive carries the CUDA runtime beside the binaries (GitHub #965), as the
+# Windows zip carries cudart64_*.dll: NVIDIA lists libcudart.so among the files
+# an application may ship, unmodified. The binaries look in their own
+# directory after LD_LIBRARY_PATH and before the system's libraries (the
+# `$ORIGIN` run path their packages' build scripts give them on Linux), so the
+# archive needs the NVIDIA driver and nothing of CUDA.
+# `-L`: lib64's libcudart.so.13 is a link to the versioned file. A base image
+# of another CUDA major has no libcudart.so.13, and the copy fails here. The
+# runtime image does not take it: its base image has its own.
+RUN cp -L /usr/local/cuda/lib64/libcudart.so.13 /out/
+
 # --- the release payload ----------------------------------------------------
 #
 # A stage with nothing but the shipped files, so CI can export the exact same
@@ -183,6 +194,7 @@ FROM scratch AS artifacts
 COPY --from=build /out/ignis-server /
 COPY --from=build /out/ignis-bench /
 COPY --from=build /out/ignis-artifact-inspect /
+COPY --from=build /out/libcudart.so.13 /
 # Apache-2.0 asks that a redistribution carry LICENSE and NOTICE; kernel/NOTICE
 # is the provenance of the vendored reference ops (ADR 0010), and travels with
 # every binary that carries them.

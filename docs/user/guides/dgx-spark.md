@@ -36,9 +36,10 @@ docker run --rm --gpus all -p 8000:8000 -v "$PWD/models:/models" \
   ghcr.io/gpillon/ignis:latest --model-id qwen4-35b-a3b --download-path /models
 ```
 
-**The archive**, `ignis-v<version>-aarch64-unknown-linux-gnu.tar.gz`, takes the
-CUDA 13 runtime (`libcudart.so.13`) from the system
-([Install](../start/install.md#on-linux) says how to check it):
+**The archive**, `ignis-v<version>-aarch64-unknown-linux-gnu.tar.gz`, carries
+the CUDA 13 runtime (`libcudart.so.13`) beside its binaries, which load it
+from there: nothing of CUDA needs installing
+([Install](../start/install.md#on-linux) says how to check the libraries):
 
 ```sh
 ./ignis-server --model-id qwen4-35b-a3b

@@ -3,7 +3,9 @@
 //! before the tests pass; the CPU-only suite runs as shards whose count the
 //! matrix and the shard script agree on; the Linux build compiles the kernel
 //! leaf in a layer of its own, once per architecture on that architecture's
-//! own runner (GitHub #965); a tag with a prerelease part is published as a
+//! own runner (GitHub #965), and its tarball carries the CUDA runtime, its
+//! binaries started from it on a runner with no CUDA before it is uploaded
+//! (#965); a tag with a prerelease part is published as a
 //! GitHub prerelease, never `latest` (GitHub #808); a tag's release notes name
 //! every format the catalog's models ship in (GitHub #841).
 //!
@@ -559,6 +561,54 @@ fn the_container_build_compiles_the_leaf_in_a_layer_only_kernel_invalidates() {
     for binary in ["ignis-server", "ignis-bench", "ignis-artifact-inspect"] {
         let copies = containerfile.matches(&format!("COPY --from=build /out/{binary} ")).count();
         assert_eq!(copies, 2, "the artifacts and runtime stages copy {binary} from /out");
+    }
+}
+
+/// GitHub #965: the Linux tarball carries the CUDA runtime, as the Windows zip
+/// carries its DLL, so the host needs the NVIDIA driver alone. The build stage
+/// puts the runtime in /out beside the binaries and the `artifacts` stage
+/// ships it; the image does not, its base image has its own. Before a
+/// tarball is uploaded its binaries are unpacked from it on a runner with no
+/// CUDA, where the loader must find the runtime in their own folder, with no
+/// LD_LIBRARY_PATH, and the server must start; a runtime LD_LIBRARY_PATH names
+/// must still come first, and with none beside the binaries the system's must
+/// still be found.
+#[test]
+fn the_linux_tarball_carries_the_cuda_runtime_and_starts_from_it_where_no_cuda_is_installed() {
+    let containerfile = read("Containerfile");
+    let stage = build_stage(&containerfile);
+    let at = |needle: &str| stage.find(needle).unwrap_or_else(|| panic!("the build stage holds `{needle}`"));
+    assert!(at("cargo build --release") < at("\nRUN cp -L /usr/local/cuda/lib64/libcudart.so.13 /out/\n"), "the runtime joins the binaries in /out");
+    let artifacts = containerfile.split(" AS artifacts\n").nth(1).and_then(|rest| rest.split("\nFROM ").next()).expect("an artifacts stage");
+    assert!(artifacts.contains("\nCOPY --from=build /out/libcudart.so.13 /\n"), "{artifacts}");
+    let runtime = containerfile.split(" AS runtime\n").nth(1).expect("a runtime stage");
+    assert!(!runtime.contains("libcudart"), "the image's base image carries its own runtime");
+
+    let workflow = workflow();
+    let linux = steps(job(jobs(&workflow), "linux"));
+    let position = |name: &str| {
+        linux.iter().position(|step| text(step, "name") == Some(name)).unwrap_or_else(|| panic!("the linux job has a `{name}` step"))
+    };
+    let check = position("Start the tarball's binaries where no CUDA is installed");
+    let upload = linux
+        .iter()
+        .position(|step| {
+            text(step, "uses").is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+                && get(step, "with").and_then(Value::as_mapping).and_then(|with| text(with, "name")) == Some("${{ matrix.archive }}")
+        })
+        .expect("the linux job uploads its tarball");
+    assert!(position("Package") < check && check < upload, "the tarball is started once packed, before it is uploaded");
+    let run = text(linux[check], "run").expect("the check runs a script");
+    for needle in [
+        "tar -xzf \"$name.tar.gz\"",
+        "unset LD_LIBRARY_PATH",
+        "for binary in ignis-server ignis-bench ignis-artifact-inspect; do\n  finds \"$binary\" libcudart.so.13 ",
+        "$(realpath \"$found\")\" != \"$(realpath \"$2\")\"",
+        "./ignis-server --version",
+        "export LD_LIBRARY_PATH=\"$other\"\nfinds ignis-server \"$other/libcudart.so.13\" ",
+        "rm libcudart.so.13\nfinds ignis-server /usr/local/lib/libcudart.so.13 ",
+    ] {
+        assert!(run.contains(needle), "the check holds `{needle}`: {run}");
     }
 }
 

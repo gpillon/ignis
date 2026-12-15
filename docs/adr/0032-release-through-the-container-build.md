@@ -66,8 +66,9 @@ Spark's), each on a runner of that architecture and at the same time.
   after the other, and emulates the foreign one's compilers; arm64 runners cost a public repository nothing.
 - **A CPU-mock image**, which would build anywhere: rejected. An inference engine that cannot infer is not a
   release.
-- **`cudart_static` on Linux**, so the tarball needs no CUDA runtime: deferred. It diverges from the Windows link,
-  which ships the redistributable runtime library instead; the image is the self-contained option.
+- **`cudart_static` on Linux**, so the tarball needs no CUDA runtime: rejected. It diverges from the Windows link;
+  the tarball carries the redistributable runtime library beside the binaries instead, as the zip does, and their
+  run path is their own folder (#965).
 - **Nothing built before the tests pass**, the earlier order: rejected. A push to `main` took 46 to 64 minutes, most
   of it one wait after another, the test legs and only then the two builds.
 
