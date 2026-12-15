@@ -3,11 +3,13 @@
 // dense prompt products INT8 by INT8, on every shape the route runs, at chunk widths 16, 512,
 // 2,048 and 8,192.
 //
-//   W8       the load's conversion of an FP8 row-scale payload against a host restatement of the
-//            header's arithmetic, every code and every scale bit for bit: a payload of every E4M3
-//            code (subnormals, 448, a zero row, a NaN row), and the realistic payloads below.
-//   A8       the quantize launch's codes and scales against the host restatement, bit for bit, at
-//            every width (a zero row and an Inf row among them).
+//   W8       the conversion of an FP8 row-scale payload against a host restatement of the
+//            header's arithmetic (GitHub #971: each row's 128-input groups rotated first, the
+//            kernel's Hadamard restated operation for operation), every code and every scale bit
+//            for bit: a payload of every E4M3 code (subnormals, 448, a zero row, a NaN row), and
+//            the realistic payloads below.
+//   A8       the quantize launch's codes and scales against the host restatement, rotated the same
+//            way, bit for bit, at every width (a zero row and an Inf row among them).
 //   int32    the GEMM's accumulators against an exact integer reference on the CUDA cores (dp4a,
 //            no tensor core, on row-major copies of the host's codes, so the blocked layouts are
 //            checked too), at every tile height, depth and raster, every width.
@@ -23,9 +25,10 @@
 //            the plans the card's, 84 and 36 SMs pick and at splits no plan picks (1, 3, 37 and the
 //            card's SMs of CTAs, after no, half or all but a wave of the tiles run whole, both tile
 //            heights, both rasters).
-//   fn_linear  the Flash-Next program's linear (kernel/src/flash_next/linear.cu) on a weight with an
-//            INT8 copy: a call that takes 8-bit activations (the flag, past the GEMV's 8 rows, a
-//            matrix of 1,024 outputs or more) writes the ops' bytes, at 2,048 and at 9 rows, the 9
+//   fn_linear  the Flash-Next program's linear (kernel/src/flash_next/linear.cu) on a weight marked
+//            for INT8, whose copy the call converts into its scratch (GitHub #971): a call that
+//            takes 8-bit activations (the flag, past the GEMV's 8 rows, a matrix of 1,024 outputs
+//            or more) writes the bytes of the ops on a copy converted once, at 2,048 and at 9 rows, the 9
 //            the 2,048-row call's first 9; one of 8 rows, one without the flag and a matrix the
 //            rule does not take write ignis_fp8_linear's bytes; a flagged call captured into a
 //            graph and replayed writes its eager bytes.
@@ -44,6 +47,7 @@
 #include "dense_prefill_internal.cuh"
 #include "flash_next/flash_next_internal.h"
 #include "fp8_test_common.h"
+#include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
 
 #include <cuda_runtime.h>
@@ -99,6 +103,37 @@ int8_t code_of(float v, float to_q) {
   return static_cast<int8_t>(r);
 }
 
+// The kernels' 128-wide Hadamard (moe_common.cuh's warp_hadamard128), its fp32 operations in its
+// order: lane l holds entries 4 l .. 4 l + 3; then each entry times 1 / sqrt(128).
+void host_hadamard128(float *v) {
+  float l[32][4];
+  for (int lane = 0; lane < 32; ++lane) {
+    const float *p = v + 4 * lane;
+    const float a = p[0] + p[1], b = p[0] - p[1], c = p[2] + p[3], d = p[2] - p[3];
+    l[lane][0] = a + c;
+    l[lane][1] = b + d;
+    l[lane][2] = a - c;
+    l[lane][3] = b - d;
+  }
+  for (int m = 1; m < 32; m <<= 1) {
+    float n[32][4];
+    for (int lane = 0; lane < 32; ++lane) {
+      for (int i = 0; i < 4; ++i) {
+        const float o = l[lane ^ m][i];
+        n[lane][i] = (lane & m) != 0 ? o - l[lane][i] : l[lane][i] + o;
+      }
+    }
+    std::memcpy(l, n, sizeof(l));
+  }
+  for (int lane = 0; lane < 32; ++lane)
+    for (int i = 0; i < 4; ++i) v[4 * lane + i] = l[lane][i] * 0.08838834764831845f;
+}
+
+// A row of `in` values, each 128-input group rotated (GitHub #971).
+void rotate_row(std::vector<float> &row) {
+  for (size_t b = 0; b + 128 <= row.size(); b += 128) host_hadamard128(row.data() + b);
+}
+
 struct W8 {
   std::vector<int8_t> q;  // [out][in], row-major
   std::vector<float> scale;
@@ -110,14 +145,16 @@ W8 host_w8(const std::vector<uint8_t> &payload, uint32_t rows, uint32_t in) {
   w.q.assign(static_cast<size_t>(rows) * in, 0);
   w.scale.assign(rows, 0.0f);
   const size_t scale_at = align256(static_cast<uint64_t>(rows) * in);
+  std::vector<float> row(in);
   for (uint32_t n = 0; n < rows; ++n) {
     float amax = 0.0f;
     bool nan = false;
     for (uint32_t k = 0; k < in; ++k) {
-      const float v = e4m3_to_f32(payload[static_cast<size_t>(n) * in + k]);
-      if (std::isnan(v)) nan = true;
-      else amax = std::fmax(amax, std::fabs(v));
+      row[k] = e4m3_to_f32(payload[static_cast<size_t>(n) * in + k]);
+      if (std::isnan(row[k])) nan = true;
     }
+    rotate_row(row);
+    for (uint32_t k = 0; k < in && !nan; ++k) amax = std::fmax(amax, std::fabs(row[k]));
     uint16_t sb;
     std::memcpy(&sb, &payload[scale_at + 2 * static_cast<size_t>(n)], 2);
     const bool live = !nan && amax > 0.0f;
@@ -127,9 +164,7 @@ W8 host_w8(const std::vector<uint8_t> &payload, uint32_t rows, uint32_t in) {
     }
     const float to_q = 127.0f / amax;
     w.scale[n] = (amax / 127.0f) * bf16_to_f32(sb);
-    for (uint32_t k = 0; k < in; ++k) {
-      w.q[static_cast<size_t>(n) * in + k] = code_of(e4m3_to_f32(payload[static_cast<size_t>(n) * in + k]), to_q);
-    }
+    for (uint32_t k = 0; k < in; ++k) w.q[static_cast<size_t>(n) * in + k] = code_of(row[k], to_q);
   }
   return w;
 }
@@ -143,21 +178,23 @@ A8 host_a8(const std::vector<uint16_t> &x, uint32_t tokens, uint32_t in) {
   A8 a;
   a.q.assign(static_cast<size_t>(tokens) * in, 0);
   a.scale.assign(tokens, 0.0f);
+  std::vector<float> row(in);
   for (uint32_t t = 0; t < tokens; ++t) {
     float amax = 0.0f;
     bool bad = false;
     for (uint32_t k = 0; k < in; ++k) {
-      const float v = bf16_to_f32(x[static_cast<size_t>(t) * in + k]);
-      if (!(std::fabs(v) <= 3.402823466e38f)) bad = true;
-      else amax = std::fmax(amax, std::fabs(v));
+      row[k] = bf16_to_f32(x[static_cast<size_t>(t) * in + k]);
+      if (!(std::fabs(row[k]) <= 3.402823466e38f)) bad = true;
     }
+    rotate_row(row);
+    for (uint32_t k = 0; k < in && !bad; ++k) amax = std::fmax(amax, std::fabs(row[k]));
     if (bad || amax == 0.0f) {
       a.scale[t] = bad ? NAN : 0.0f;
       continue;
     }
     const float to_q = 127.0f / amax;
     a.scale[t] = amax / 127.0f;
-    for (uint32_t k = 0; k < in; ++k) a.q[static_cast<size_t>(t) * in + k] = code_of(bf16_to_f32(x[static_cast<size_t>(t) * in + k]), to_q);
+    for (uint32_t k = 0; k < in; ++k) a.q[static_cast<size_t>(t) * in + k] = code_of(row[k], to_q);
   }
   return a;
 }
@@ -600,28 +637,29 @@ std::vector<uint8_t> bytes_of(const void *p, size_t n) { return download<uint8_t
 
 void fn_linear_arm() {
   namespace fn = ignis::flash_next;
-  std::printf("fn_linear on a weight with an INT8 copy\n");
+  std::printf("fn_linear on a weight marked for INT8\n");
   if (ignis_fp8_linear_prepare() != 0) {
     std::fprintf(stderr, "FATAL: ignis_fp8_linear_prepare: %s\n", ignis_fp8_linear_last_error());
     std::exit(EXIT_FAILURE);
   }
-  ninfer::DeviceArena scratch(ignis_dense_rowscale_activation_bytes(2048, 2048) + ignis_dense_rowscale_split_bytes() + 4096);
+  // The call's scratch: its activations, the split's workspace and its INT8 copy of the matrix.
+  ninfer::DeviceArena scratch(ignis_dense_rowscale_activation_bytes(2048, 2048) + ignis_dense_rowscale_split_bytes() +
+                              ignis_dense_rowscale_weight_bytes(2048, 4096) + 4096);
   // The GDN's z [4096 x 2048], taken; the attention's k [512 x 2048], not taken.
   DeviceBytes payload, narrow_payload;
   realistic_payload(0xF1u, 4096, 2048, payload);
   realistic_payload(0xF2u, 512, 2048, narrow_payload);
-  DeviceBytes dense(ignis_dense_rowscale_weight_bytes(2048, 4096)), narrow_dense(ignis_dense_rowscale_weight_bytes(2048, 512));
+  DeviceBytes dense(ignis_dense_rowscale_weight_bytes(2048, 4096));
   rc(ignis_dense_rowscale_convert(payload.p, 4096, 2048, dense.p, 4096, 0, nullptr), "convert");
-  rc(ignis_dense_rowscale_convert(narrow_payload.p, 512, 2048, narrow_dense.p, 512, 0, nullptr), "convert");
   const std::vector<uint16_t> x = activations(0xF3u, 2048, 2048);
   DeviceBytes dx(x.size() * 2), act(ignis_dense_rowscale_activation_bytes(2048, 2048));
   upload(dx, x);
   const size_t full = 2048ULL * 4096 * 2;
   DeviceBytes dy(full), dref(full);
   fn::Linear w{payload.p, 4096, 2048, fn::WeightFormat::Fp8RowScale};
-  w.int8 = dense.p;
+  w.int8 = true;
   fn::Linear k{narrow_payload.p, 512, 2048, fn::WeightFormat::Fp8RowScale};
-  k.int8 = narrow_dense.p;
+  k.int8 = true;
   const auto ops = [&](int32_t tokens) {
     const ignis_dense_rowscale_output o{dref.p, 4096, 0, 0, 0, nullptr};
     rc(ignis_dense_rowscale_quantize(dx.p, tokens, 2048, act.p, nullptr), "quantize");
@@ -662,6 +700,37 @@ void fn_linear_arm() {
   fp8(k, 2048);
   MOE_CUDA(cudaDeviceSynchronize());
   check(bytes_of(dy.p, 2048ULL * 512 * 2) == bytes_of(dref.p, 2048ULL * 512 * 2), "a 512-output matrix, flagged: ignis_fp8_linear's bytes");
+  // GitHub #971: a six-bit matrix marked for INT8. The call converts its copy from the form's E4M3
+  // codes: the ones it stages (Linear::stage), or the ones staged once (Linear::staged), the same
+  // bytes, those of the ops on a copy converted once from them.
+  {
+    DeviceBytes form;
+    realistic_payload(0xF4u, 4096, 2048, form);
+    uint64_t unheld = 1;
+    check(ignis_f6_rewrite(form.p, 4096, 2048, &unheld) == 0 && unheld == 0,
+          std::string("a six-bit matrix: the form: ") + ignis_f6_linear_last_error());
+    DeviceBytes stage(ignis_fp8_payload_bytes(4096, 2048)), staged(ignis_fp8_payload_bytes(4096, 2048));
+    check(ignis_f6_to_fp8(form.p, 4096, 2048, staged.p, nullptr) == 0,
+          std::string("a six-bit matrix: its E4M3 codes: ") + ignis_f6_linear_last_error());
+    DeviceBytes dense6(ignis_dense_rowscale_weight_bytes(2048, 4096));
+    rc(ignis_dense_rowscale_convert(staged.p, 4096, 2048, dense6.p, 4096, 0, nullptr), "convert");
+    fn::Linear f{form.p, 4096, 2048, fn::WeightFormat::F6RowScale};
+    f.int8 = true;
+    f.stage = stage.p;
+    run(f, 2048, true, "a six-bit matrix, staged by the call");
+    const ignis_dense_rowscale_output o{dref.p, 4096, 0, 0, 0, nullptr};
+    rc(ignis_dense_rowscale_quantize(dx.p, 2048, 2048, act.p, nullptr), "quantize");
+    rc(ignis_dense_rowscale_gemm(dense6.p, 2048, 4096, act.p, 2048, &o, nullptr), "gemm");
+    MOE_CUDA(cudaDeviceSynchronize());
+    const std::vector<uint8_t> want = bytes_of(dref.p, full);
+    check(bytes_of(dy.p, full) == want, "a six-bit matrix, staged by the call: the ops' bytes on its rounded codes");
+    check(want != chunk, "a six-bit matrix: another matrix's bytes are not its own");
+    f.stage = nullptr;
+    f.staged = staged.p;
+    run(f, 2048, true, "a six-bit matrix, staged once");
+    MOE_CUDA(cudaDeviceSynchronize());
+    check(bytes_of(dy.p, full) == want, "a six-bit matrix, staged once: the same bytes");
+  }
   // Captured on a non-blocking stream and replayed, against its eager bytes.
   const int32_t tokens = 700;
   const size_t bytes = static_cast<size_t>(tokens) * 4096 * 2;

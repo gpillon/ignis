@@ -148,8 +148,10 @@ pub enum PrefillDenseActivations {
     Auto,
     /// The INT8 route (spec #937's #942): each call's activations
     /// quantized per token to INT8, then the dense prefill's integer GEMM
-    /// on INT8 copies of the matrices made once at load. Moves bits. Runs on
-    /// every card, the RTX 5090 included.
+    /// on an INT8 copy of the matrix the call converts first (GitHub #971:
+    /// a load held every copy before, 1.39 GB; both operands coded after a
+    /// 128-wide Hadamard). Moves bits. Runs on every card, the RTX 5090
+    /// included.
     Int8,
 }
 
@@ -165,7 +167,8 @@ pub enum PrefillDenseFormat {
     /// FP8 by FP8: the file's FP8 weights as they are. Refused by the load
     /// on a card below compute capability 12.
     Fp8,
-    /// INT8 by INT8, the weights converted once at load.
+    /// INT8 by INT8, each matrix's INT8 copy converted by the call that
+    /// multiplies by it (GitHub #971).
     Int8,
 }
 

@@ -35,12 +35,14 @@
 // call whose call the pick gives the persistent form has its codes decoded by that GEMM's loading warps
 // instead (ignis_image_gemm_w8a8_f6), the same bytes; measured 1.4 times slower than staging them
 // (the timed session of 2026-12-11), so off by default.
-// GitHub #942: on a matrix with an INT8 copy (a load
-// whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (scale amax / 127, codes
-// rounded to nearest even) and the dense prefill's integer GEMM on the copy
-// (ignis_dense_rowscale_gemm), the activations in the same scratch bytes; GitHub #942's lever: the
-// two as ignis_dense_rowscale_linear, its last wave split over every SM through the split's
-// workspace in the scratch too (ignis_dense_rowscale_split_bytes), the same bits.
+// GitHub #942: on a matrix a load marked for INT8 (one
+// whose prompt runs INT8 by INT8), x quantized per token to INT8 instead (ignis_dense_prefill.h's A8)
+// and the dense prefill's integer GEMM on the matrix's INT8 copy (ignis_dense_rowscale_gemm), the
+// activations in the same scratch bytes; GitHub #942's lever: the two as
+// ignis_dense_rowscale_linear, its last wave split over every SM through the split's workspace in
+// the scratch too (ignis_dense_rowscale_split_bytes), the same bits. GitHub #971: the copy is the
+// call's own, converted into the scratch before the product (ignis_dense_rowscale_convert), so a
+// load holds none of them: the conversion's time a call for 1.39 GB of the card.
 //
 // GitHub #956: a prompt chunk's FP8 row-scale matrices of one x on the 16-bit route
 // (prompt_groupable) run as one launch of the tensor cores' equal-share form (fn_linear_segments,
@@ -296,21 +298,35 @@ int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void
   }
 }
 
-// GitHub #942: y = W x on INT8 activations, on the weight's INT8 copy (Linear::int8).
+// GitHub #942: y = W x on INT8 activations, on the weight's INT8 copy; GitHub #971: the copy converted
+// here from the matrix's FP8 codes (a six-bit matrix's staged once at load, or staged now), into the
+// call's scratch, before the product on the same stream.
 int32_t int8_activation_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                                ninfer::DeviceArena &scratch, cudaStream_t stream) {
   const auto tokens = static_cast<uint32_t>(rows), cols = static_cast<uint32_t>(w.cols),
              outs = static_cast<uint32_t>(w.rows);
+  const auto failed = [&](const std::string &detail) {
+    fn_set_error("fn_linear (" + std::string(w.format == WeightFormat::F6RowScale ? "six-bit [" : "FP8 [") +
+                 std::to_string(w.rows) + "," + std::to_string(w.cols) + "], INT8 activations): " + detail);
+    return -1;
+  };
   try {
     auto scope = scratch.scope();
     void *activations = scratch.alloc_bytes(ignis_dense_rowscale_activation_bytes(cols, tokens)).data;
     const std::size_t split_bytes = ignis_dense_rowscale_split_bytes();
     void *split = split_bytes != 0 ? scratch.alloc_bytes(split_bytes).data : nullptr;
+    void *dense = scratch.alloc_bytes(ignis_dense_rowscale_weight_bytes(cols, outs)).data;
+    const void *codes = w.format == WeightFormat::F6RowScale ? w.staged : w.data;
+    if (codes == nullptr) {
+      if (ignis_f6_to_fp8(w.data, outs, cols, w.stage, stream) != 0) return failed(ignis_f6_linear_last_error());
+      codes = w.stage;
+    }
+    if (ignis_dense_rowscale_convert(codes, outs, cols, dense, outs, 0, stream) != 0) {
+      return failed(std::string("the INT8 copy: ") + ignis_trellis_last_error());
+    }
     const ignis_dense_rowscale_output out{y, outs, y_f32 ? 1U : 0U, 0, 0, nullptr};
-    if (ignis_dense_rowscale_linear(x, tokens, w.int8, cols, outs, activations, split, &out, stream) != 0) {
-      fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
-                   "], INT8 activations): " + ignis_trellis_last_error());
-      return -1;
+    if (ignis_dense_rowscale_linear(x, tokens, dense, cols, outs, activations, split, &out, stream) != 0) {
+      return failed(ignis_trellis_last_error());
     }
     return 0;
   } catch (const std::exception &e) {
@@ -367,7 +383,7 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
     return 0;
   }
   if (fp8_activations && takes_fp8_activations(w, rows)) {
-    if (w.int8 != nullptr) return int8_activation_linear(w, x, rows, y, y_f32, scratch, stream);
+    if (w.int8) return int8_activation_linear(w, x, rows, y, y_f32, scratch, stream);
     // GitHub #960: the producer's codes where they are this matrix's input's.
     const bool given = codes != nullptr && codes->codes != nullptr && codes->scales != nullptr && codes->cols == w.cols;
     return fp8_activation_linear(w, x, rows, y, y_f32, scratch, stream, given ? codes : nullptr);

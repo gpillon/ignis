@@ -881,7 +881,7 @@ impl StepLeaf for FlashNextLeaf {
             free_vram_bytes: self.weights.device().free_bytes().unwrap_or(0),
             reserved: ReservedBytes {
                 workspace: reserved.workspace_bytes + reserved.activation_bytes,
-                // GitHub #942: the INT8 copies of Qwen4-35B-A3B's dense prompt matrices, as planned.
+                // GitHub #943: the INT8 copies of Qwen4-35B-A3B's hyper-connection mixes, as planned.
                 trellis_dense: reserved.trellis_dense_bytes,
                 sampling: reserved.sampling_bytes,
                 decode_graph: reserved.decode_graph_bytes,

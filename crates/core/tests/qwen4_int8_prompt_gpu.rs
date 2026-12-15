@@ -1,13 +1,13 @@
 //! GitHub #942 (spec #937): Qwen4-35B-A3B's dense prompt products INT8 by
 //! INT8 on a real load. A load whose prompt runs INT8
-//! (`--model-prefill-dense-format int8`) converts the five dense matrices of
+//! (`--model-prefill-dense-format int8`) reads the five dense matrices of
 //! #880 (each GDN layer's qkv, z and out projections, each attention layer's
-//! q and o), every layer's shared expert and (#943) its two hyper-connection
-//! mixes to INT8 once, and holds what its plan laid out, the copies on the
-//! plan's `trellis_dense` line: 1,724,989,440 bytes, the five's codes
-//! 1,258,291,200 and fp32 row scales 2,129,920, the shared experts'
-//! 125,829,120 and 491,520, the 80 mixes' 338,247,680 (every copy a multiple
-//! of 256 bytes already). A prompt of two chunks and a last one of
+//! q and o) and every layer's shared expert on INT8 copies each call
+//! converts into its own workspace (GitHub #971: a load held them before,
+//! 1,386,741,760 bytes), and converts (#943) its two hyper-connection mixes
+//! to INT8 once: it holds what its plan laid out, the mixes' copies on the
+//! plan's `trellis_dense` line, 338,247,680 bytes. A prompt of two chunks
+//! and a last one of
 //! 320 tokens, prefilled on INT8 activations, ends on finite last logits. So
 //! does a load with the dense matrices in six bits (`--model-dense-six-bit`,
 //! what `--speed-options on` loads), whose copies are made from the six-bit
@@ -28,8 +28,9 @@ use ignis_core::prefill_attention::PrefillDenseActivations;
 
 /// The served chunk.
 const CHUNK: usize = 2048;
-/// The INT8 copies' bytes, from the model's shapes (the notes of #942).
-const INT8_COPIES: u64 = 1_724_989_440;
+/// The mixes' INT8 copies' bytes, from the model's shapes (the notes of
+/// #943): the copies a load holds.
+const INT8_COPIES: u64 = 338_247_680;
 
 fn load(activations: PrefillDenseActivations, dense_six_bit: bool) -> Option<FlashNextEngine> {
     let options = EngineOptions {
@@ -62,7 +63,7 @@ fn an_int8_prompt_load_holds_its_planned_copies_and_reads_a_prompt() {
         let Some(engine) = load(PrefillDenseActivations::Int8, six_bit) else { return };
         let planned = engine.planned();
         assert_eq!(planned, engine.reserved(), "six-bit {six_bit}: the INT8 load holds what its plan laid out");
-        assert_eq!(planned.trellis_dense_bytes, INT8_COPIES, "six-bit {six_bit}: the INT8 copies on the plan's line");
+        assert_eq!(planned.trellis_dense_bytes, INT8_COPIES, "six-bit {six_bit}: the mixes' INT8 copies alone on the plan's line");
         let tokens: Vec<u32> = (0..(2 * CHUNK + 320) as u32).map(|i| 1000 + (i * 7919 + 3 * 104_729) % 60_000).collect();
         let (mut seq, mut context) = engine.sequence().expect("a sequence");
         let mut logits = Vec::new();

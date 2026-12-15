@@ -208,10 +208,11 @@ struct Linear {
   // reads instead of staging the codes at `stage`; null where none fits, the call staging them as
   // before.
   const void *staged = nullptr;
-  // GitHub #942: on a load whose prompt runs INT8 by INT8, the matrix's INT8 copy (ignis_dense_
-  // prefill.h's row-scale matrices, converted once at load from the FP8 or six-bit codes), which a
-  // prompt call that takes 8-bit activations runs on in place of the FP8 route; null otherwise.
-  const void *int8 = nullptr;
+  // GitHub #942: on a load whose prompt runs INT8 by INT8, whether a prompt call that takes 8-bit
+  // activations runs INT8 by INT8 in place of the FP8 route (int8_prompt.h's mark_int8). GitHub #971:
+  // on an INT8 copy of the matrix (ignis_dense_prefill.h's row-scale matrices) the call converts from
+  // the FP8 or six-bit codes into its own scratch, where a load held one for every matrix before.
+  bool int8 = false;
 };
 
 // y[r][o] = sum_c W[o][c] * x[r][c] for `rows` rows of BF16 x, fp32
@@ -223,9 +224,11 @@ struct Linear {
 // `fp8_activations` (GitHub #880, a prompt chunk's Batch::fp8_activations), a weight
 // takes_fp8_activations takes runs on FP8 activations instead: x quantized per token to E4M3 in
 // `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); GitHub #942: or, on a
-// weight with an INT8 copy (Linear::int8), x quantized per token to INT8 in the same scratch bytes
-// and the dense prefill's integer GEMM on the copy (ignis_dense_rowscale_gemm), every card's route
-// below compute capability 12; every other call, and every call without it, runs the route above.
+// weight a load marked for INT8 (Linear::int8), x quantized per token to INT8 in the same scratch bytes
+// and the dense prefill's integer GEMM (ignis_dense_rowscale_linear) on the matrix's INT8 copy, which
+// the call converts first into the scratch too (GitHub #971; int8_prompt.h's int8_call_copy_bytes),
+// every card's route below compute capability 12; every other call, and every call without it, runs
+// the route above.
 // GitHub #960: with `codes` (of w.cols columns), a call that takes FP8 activations reads the codes
 // and scales x's producer wrote, ignis_image_quantize_tokens' bytes of x, and quantizes nothing; the
 // INT8 route and every other call ignore them.
@@ -518,10 +521,6 @@ struct MoeWeights {
   const void *shared_gate_staged = nullptr;
   const void *shared_up_staged = nullptr;
   const void *shared_down_staged = nullptr;
-  // GitHub #942: on a load whose prompt runs INT8 by INT8, the INT8 copies (int8_prompt.h) of gate
-  // above up [2 shared_intermediate, hidden] and of down; null otherwise.
-  const void *shared_gate_up_int8 = nullptr;
-  const void *shared_down_int8 = nullptr;
 };
 
 // The n-gram embedding's device weights (decoder layer `ngram_layer` only).

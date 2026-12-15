@@ -53,7 +53,9 @@ include:
   a chunk's activations in FP8 at its widest input: 8.4 MB at 2,048 tokens, and when
   they run INT8 by INT8 the integer GEMM's split workspace beside them, 128 KiB an SM:
   22.3 MB on the RTX 5090, 4.7 MB on a 36-SM card, which the shared expert's own
-  workspace holds once more); with vision on, the image encoder's workspace shares it and the line is the larger
+  workspace holds once more, and from 0.12.0 the INT8 copy of the matrix a call
+  multiplies by, converted by the call itself: 16.8 MB, the largest matrix's, and
+  3.2 MB for the shared expert's three); with vision on, the image encoder's workspace shares it and the line is the larger
   of the two (under `--vision-residency host` the encoder's share includes the
   slots its weights are copied through,
   [Vision](../configuration/vision.md#where-the-vision-tower-and-the-embedding-pool-live));
@@ -62,20 +64,22 @@ include:
   int8`, the default on an RTX 30 or RTX 40 card), the **dense prefill buffer** (`trellis_dense`): the largest matrix
   decoded to INT8, 89 MB, which every matrix of a prefill chunk is decoded into
   in turn, so it costs the KV pool about that much and no more;
-- on Qwen4-35B-A3B, when its prompt runs INT8 by INT8
-  ([`--model-prefill-dense-format int8`](../configuration/context-and-speculation.md),
-  or `auto` on an RTX 30 or RTX 40 card, with 8-bit prompt activations on), the
-  same line, `trellis_dense`, holds the **INT8 copies** of its dense prompt
-  matrices and shared experts, converted once at load: 1.39 GB. From
-  0.12.0 the hyper-connection mixes' copies, 0.34 GB, are on it too where the
-  mixes run INT8 by INT8: by default on an RTX 30 or RTX 40 card, whatever the
+- on Qwen4-35B-A3B, from 0.12.0, where the hyper-connection mixes read the
+  prompt INT8 by INT8 (by default on an RTX 30 or RTX 40 card, whatever the
   dense products take, and under
   [`--model-prefill-hc-activations int8`](../configuration/context-and-speculation.md)
-  on any card (`bf16` there gives the 0.34 GB back). They are held
-  beside the
+  on any card), the same line, `trellis_dense`, holds the **INT8 copies** of
+  the mixes, converted once at load: 0.34 GB (`bf16` there gives it back).
+  They are held beside the
   8-bit weights the decode and verify rounds keep reading, so the KV pool and
   the expert cache have that much less (the start's
-  `ignis.runtime.flash_next_plan` line gives them as `trellis_dense_bytes`);
+  `ignis.runtime.flash_next_plan` line gives them as `trellis_dense_bytes`).
+  The dense prompt matrices and the shared experts, when they run INT8 by INT8
+  ([`--model-prefill-dense-format int8`](../configuration/context-and-speculation.md),
+  or `auto` on an RTX 30 or RTX 40 card, with 8-bit prompt activations on),
+  take nothing on this line: each call converts the copy it multiplies by
+  into the workspaces above (0.12.0-beta.1 held every copy here from load,
+  1.39 GB);
 - on Windows, on the 27B's NVFP4 entries on an RTX 50 or RTX PRO
   card, the **TMA descriptor slots** (`tma_descriptors`): 512 bytes for each of a prompt
   chunk's matrix products (247 on the 27B) at every chunk width from 1,024

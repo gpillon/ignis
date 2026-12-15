@@ -550,11 +550,11 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
     }
 
     // GitHub #960: where the out projection takes FP8 activations (an FP8 row-scale or staged six-bit
-    // matrix, not an INT8 copy), the gated norm writes their codes and scales, in the scratch the
+    // matrix, not one a load marked for INT8), the gated norm writes their codes and scales, in the scratch the
     // projection would have quantized them into, and not the BF16 rows nobody else reads.
     Fp8Activations codes;
     const bool norm_codes = batch.fp8_activations && batch.producer_codes && launch == 0 &&
-                            w.out_proj.int8 == nullptr && takes_fp8_activations(w.out_proj, rows);
+                            !w.out_proj.int8 && takes_fp8_activations(w.out_proj, rows);
     if (norm_codes) {
       codes.codes = static_cast<uint8_t *>(scratch.alloc_bytes(r * kValueWidth).data);
       codes.scales = static_cast<float *>(scratch.alloc_bytes(r * sizeof(float)).data);

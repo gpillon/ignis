@@ -358,8 +358,10 @@ enum ignis_prefill_dense_activations {
   IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO = 2,
   /* GitHub #942: INT8 by INT8, on every card: each call's activations quantized per token to INT8
    * (scale amax / 127), then the dense prefill's integer GEMM (ignis_dense_prefill.h's row-scale
-   * matrices) on INT8 copies of the same matrices and the shared expert's, made once at load from
-   * their FP8 codes and held on the reservations' trellis_dense_bytes; moves bits. */
+   * matrices) on INT8 copies of the same matrices and the shared expert's; moves bits. GitHub #971:
+   * both operands' codes are taken after a 128-wide Hadamard of each 128 inputs, and each call
+   * converts its matrix's copy from the FP8 codes into its own workspace (workspace_bytes; the
+   * shared expert's on activation_bytes), where a load held every copy on trellis_dense_bytes. */
   IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8 = 3,
 };
 

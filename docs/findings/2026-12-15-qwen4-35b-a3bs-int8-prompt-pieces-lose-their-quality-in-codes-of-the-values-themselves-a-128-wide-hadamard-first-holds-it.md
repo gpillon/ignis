@@ -154,5 +154,6 @@ spreads over 128 inputs with no pattern. The routed experts' W8A8 inputs have be
 
 - [#971](https://github.com/gpillon/ignis/issues/971): the rotated mixes timed on an RTX 30 card, on the default
   route and on the one where the down product writes the up's codes; the dense matrices' and the shared expert's
-  rotation in their kernels; their copies made when a chunk needs them
-  ([timed on the RTX 5090](2026-12-15-qwen4-35b-a3bs-dense-int8-copies-made-when-a-call-needs-them-the-same-bits-7-ms-a-chunk-on-the-rtx-5090-for-1-39-gb.md)).
+  rotation in their kernels, on copies made when a chunk needs them
+  ([timed on the RTX 5090](2026-12-15-qwen4-35b-a3bs-dense-int8-copies-made-when-a-call-needs-them-the-same-bits-7-ms-a-chunk-on-the-rtx-5090-for-1-39-gb.md),
+  then [built](2026-12-15-qwen4-35b-a3bs-dense-int8-prompt-products-rotated-on-copies-each-call-converts-every-piece-on-int8-inside-the-rule-no-copy-held.md): every piece on INT8 reads 1.038x on the kernels).

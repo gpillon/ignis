@@ -907,18 +907,27 @@ int main() {
       ignis_model_reservations int8{}, automatic{};
       const std::string int8_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, &int8);
       check(int8_plan == "(planned)", "Qwen4-35B-A3B plans INT8 prompt activations: \"" + int8_plan + "\"");
-      check(int8.trellis_dense_bytes == 1724989440ULL,
-            "INT8 prompt activations plan the INT8 copies on the dense prefill's line: " +
+      // GitHub #971: the dense matrices' and the shared expert's INT8 copies are their calls' own, so
+      // the dense prefill's line holds the 80 mixes' alone (the mixes follow the dense products),
+      // 338,247,680 bytes where it held 1,724,989,440.
+      check(int8.trellis_dense_bytes == 338247680ULL,
+            "INT8 prompt activations plan the mixes' INT8 copies alone on the dense prefill's line: " +
                 std::to_string(int8.trellis_dense_bytes) + " bytes");
       // GitHub #942's lever: each beside the split's workspace on this card (the prefill scratch's for
       // the dense products, the shared expert's for its two); the shared expert's own INT8 workspace
       // keeps gate and up in fp32, 54,591,488 bytes, where the FP8 route's folds them (#941's lever).
+      // GitHub #971: and each beside its calls' INT8 copies: the prefill scratch the largest matrix's
+      // (8,192 rows of 2,048 inputs, 16,809,984 bytes), the shared expert's workspace its gate above
+      // up and its down (2,101,248 and 1,056,768).
       const uint64_t split = ignis_dense_rowscale_split_bytes();
-      check(split > 0 && int8.workspace_bytes == fp8.workspace_bytes + split &&
-                int8.activation_bytes == bf16.activation_bytes + 54591488ULL + split &&
+      const uint64_t call_copy = ignis_dense_rowscale_weight_bytes(2048, 8192);
+      const uint64_t shared_copies = ignis_dense_rowscale_weight_bytes(2048, 1024) + ignis_dense_rowscale_weight_bytes(512, 2048);
+      check(split > 0 && call_copy == 16809984ULL && shared_copies == 3158016ULL &&
+                int8.workspace_bytes == fp8.workspace_bytes + split + call_copy &&
+                int8.activation_bytes == bf16.activation_bytes + 54591488ULL + shared_copies + split &&
                 int8.decode_graph_bytes == bf16.decode_graph_bytes && int8.sampling_bytes == bf16.sampling_bytes,
             "INT8 prompt activations plan the FP8 route's scratch and their own shared workspace, each with the "
-            "split's " + std::to_string(split) + " bytes, and no other line: " +
+            "split's " + std::to_string(split) + " bytes and its calls' INT8 copies, and no other line: " +
                 std::to_string(int8.workspace_bytes - fp8.workspace_bytes) + " and " +
                 std::to_string(int8.activation_bytes - bf16.activation_bytes));
       int device = 0, major = 0;
@@ -963,7 +972,8 @@ int main() {
       // GitHub #943: so is IGNIS_PREFILL_HC_ACTIVATIONS; `fp8` and `bf16` plan what the switch unset does
       // (the 8-bit route's codes ride the mix's own scratch); GitHub #942: `int8` plans the 80 mixes'
       // INT8 copies on the dense prefill's line, 338,247,680 bytes, and nothing else, and `bf16` under
-      // INT8 dense products leaves the copies of the dense matrices and shared experts alone.
+      // INT8 dense products leaves that line empty (GitHub #971: the dense matrices' and the shared
+      // experts' copies are their calls').
       set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", "fp16");
       const std::string unknown_hc = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
       const std::string the_27b_hc_plan = plan_27b();
@@ -986,9 +996,11 @@ int main() {
                 hc_int8.workspace_bytes == bf16.workspace_bytes && hc_int8.activation_bytes == bf16.activation_bytes,
             "IGNIS_PREFILL_HC_ACTIVATIONS=int8 plans the mixes' INT8 copies and nothing else: \"" + int8_hc + "\", " +
                 std::to_string(hc_int8.trellis_dense_bytes) + " bytes");
-      check(int8_dense_bf16_hc == "(planned)" && dense_int8_hc_bf16.trellis_dense_bytes == 1386741760ULL,
-            "IGNIS_PREFILL_HC_ACTIVATIONS=bf16 under INT8 dense products plans their copies alone: " +
-                std::to_string(dense_int8_hc_bf16.trellis_dense_bytes) + " bytes");
+      check(int8_dense_bf16_hc == "(planned)" && dense_int8_hc_bf16.trellis_dense_bytes == 0 &&
+                dense_int8_hc_bf16.workspace_bytes == int8.workspace_bytes &&
+                dense_int8_hc_bf16.activation_bytes == int8.activation_bytes,
+            "IGNIS_PREFILL_HC_ACTIVATIONS=bf16 under INT8 dense products plans no copy a load holds, and the INT8 "
+            "products' scratch: " + std::to_string(dense_int8_hc_bf16.trellis_dense_bytes) + " bytes");
       check(fp8_hc == "(planned)" && bf16_hc == "(planned)",
             "Qwen4-35B-A3B plans IGNIS_PREFILL_HC_ACTIVATIONS=fp8 and =bf16: \"" + fp8_hc + "\", \"" + bf16_hc + "\"");
       check(hc_fp8.workspace_bytes == bf16.workspace_bytes && hc_fp8.activation_bytes == bf16.activation_bytes &&
@@ -1034,18 +1046,18 @@ int main() {
           (void)cudaDeviceGetAttribute(&hc_major, cudaDevAttrComputeCapabilityMajor, hc_device);
         }
       }
-      const uint64_t auto_bytes = hc_major >= 8 && hc_major < 12 ? 1724989440ULL : 1386741760ULL;
+      const uint64_t auto_bytes = hc_major >= 8 && hc_major < 12 ? 338247680ULL : 0ULL;
       check(auto_field == "(planned)" && field_auto.trellis_dense_bytes == auto_bytes &&
-                bf16_field == "(planned)" && field_bf16.trellis_dense_bytes == 1386741760ULL,
-            "prefill_hc_activations bf16 under INT8 dense products plans their copies alone, and auto the card's: \"" + auto_field +
+                bf16_field == "(planned)" && field_bf16.trellis_dense_bytes == 0,
+            "prefill_hc_activations bf16 under INT8 dense products plans no copy a load holds, and auto the card's: \"" + auto_field +
                 "\", " + std::to_string(field_auto.trellis_dense_bytes) + " and " +
                 std::to_string(field_bf16.trellis_dense_bytes) + " bytes");
       check(int8_field == "(planned)" && field_int8.trellis_dense_bytes == 338247680ULL &&
                 field_int8.workspace_bytes == bf16.workspace_bytes && field_int8.activation_bytes == bf16.activation_bytes,
             "prefill_hc_activations int8 plans the mixes' INT8 copies and nothing else: \"" + int8_field + "\", " +
                 std::to_string(field_int8.trellis_dense_bytes) + " bytes");
-      check(follow_field == "(planned)" && field_follow.trellis_dense_bytes == 1724989440ULL,
-            "prefill_hc_activations follow under INT8 dense products plans every copy, as before the option: " +
+      check(follow_field == "(planned)" && field_follow.trellis_dense_bytes == 338247680ULL,
+            "prefill_hc_activations follow under INT8 dense products plans the mixes' copies, as before the option: " +
                 std::to_string(field_follow.trellis_dense_bytes) + " bytes");
       check(switch_field == "(planned)" && by_switch.trellis_dense_bytes == 338247680ULL,
             "IGNIS_PREFILL_HC_ACTIVATIONS=int8 wins over prefill_hc_activations bf16: " +

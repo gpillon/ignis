@@ -288,21 +288,24 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   // the widest input a matrix that takes them reads (the GDN's and the attention's output
   // projections'). GitHub #942: INT8 activations take the same bytes (ignis_dense_rowscale_
   // activation_bytes: codes, then the scales, each 256-byte aligned), and its lever the split's
-  // workspace beside them (ignis_dense_rowscale_split_bytes: the card's SMs' partial sums).
+  // workspace beside them (ignis_dense_rowscale_split_bytes: the card's SMs' partial sums). GitHub
+  // #971: and the call's INT8 copy of its matrix, the largest of them (int8_call_copy_bytes).
   if (fn.prompt_fp8 || fn.prompt_int8) {
     const int32_t widest = std::max({g.hidden, g.gdn_value_heads * g.gdn_head_dim, g.q_heads * g.head_dim});
     s.prefill_scratch += fp8_activation_bytes(chunk, widest);
-    if (fn.prompt_int8) s.prefill_scratch += aligned(ignis_dense_rowscale_split_bytes());
+    if (fn.prompt_int8) {
+      s.prefill_scratch += aligned(ignis_dense_rowscale_split_bytes()) + aligned(int8_call_copy_bytes(*fn.weights));
+    }
   }
   // GitHub #941: the shared expert's own workspace, on the MoE line (its branch runs beside the
   // router and the experts, which take the prefill scratch). GitHub #942: on INT8 activations its
-  // own workspace's.
+  // own workspace's, which holds the call's INT8 copies of its three matrices too (GitHub #971).
   if (fn.shared_fp8) s.moe += aligned(shared_fp8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
   if (fn.shared_int8) s.moe += aligned(shared_int8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
-  // GitHub #942: the INT8 copies of the matrices whose prompt calls take INT8 activations, read off
-  // their shapes (a plan's descriptors give the load's figure); GitHub #943: the mixes' on INT8 too.
-  s.int8_copies = int8_copy_bytes(*fn.weights, g.hidden, g.shared_intermediate, fn.prompt_int8, fn.shared_int8,
-                                  fn.prompt_hc == PromptEightBit::Int8);
+  // GitHub #943: the INT8 copies of the mixes on INT8, read off their shapes (a plan's descriptors
+  // give the load's figure). GitHub #971: the dense matrices' and the shared expert's are their
+  // calls' own, in the scratch above, where a load held them here (GitHub #942).
+  s.int8_copies = fn.prompt_hc == PromptEightBit::Int8 ? int8_copy_bytes(*fn.weights) : 0;
   // GitHub #558 (ADR 0087): a vision load's prefill chunk inputs ride in the decode graph scratch,
   // which already holds them at any chunk a card serves (a round's scratch is megabytes, the
   // inputs 160 KiB at an 8,192-token chunk with MTP), so the line is a text load's; past that it
@@ -731,8 +734,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
           for (int32_t first = 0; first < rows; first += step) {
             const auto at = static_cast<std::size_t>(first);
             if (batch.fp8_activations && fn.shared_int8 && std::min(step, rows - first) > IGNIS_FP8_GEMV_MAX_TOKENS) {
-              // GitHub #942: a prompt chunk's shared expert on INT8 activations, on the load's copies
-              // (a six-bit expert's made from its rounded codes), past the GEMV's rows as on FP8.
+              // GitHub #942: a prompt chunk's shared expert on INT8 activations, on copies the call
+              // makes (GitHub #971; a six-bit expert's from its rounded codes), past the GEMV's rows as on FP8.
               if (fn_shared_expert_int8(layer.moe, g.hidden, g.shared_intermediate,
                                         static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                         std::min(step, rows - first), fn.shared_fp8_workspace->p,
@@ -1523,7 +1526,7 @@ ignis_model_reservations reservations(const FlashNextModel &fn) {
   out.activation_bytes = fn.sizes.activations + fn.sizes.moe;
   out.verify_round_bytes = fn.sizes.verify;
   out.drafter_round_bytes = fn.sizes.drafter;
-  // GitHub #942: the INT8 copies, on the dense prefill's line.
+  // GitHub #943: the mixes' INT8 copies, on the dense prefill's line.
   out.trellis_dense_bytes = fn.sizes.int8_copies;
   // GitHub #557: the embedding pool where it takes VRAM; a host-resident one is not in the plan.
   out.media_embedding_bytes = fn.vision_pool_host ? 0 : fn.vision_pool_bytes;
@@ -1815,16 +1818,17 @@ int32_t finish_load(ignis_model &model, std::string *error) {
         return -1;
       }
     }
-    // GitHub #942: on INT8 activations its own workspace there, and the INT8 copies, converted once
-    // here from the placed weights (a six-bit matrix's staged back as E4M3 first) before any chunk runs.
+    // GitHub #942: on INT8 activations its own workspace there, and the matrices whose prompt calls
+    // run INT8 by INT8 marked (GitHub #971: each call converts its own copy). GitHub #943: the mixes'
+    // INT8 copies, converted once here from the placed weights before any chunk runs.
     if (fn.shared_int8) {
       fn.shared_fp8_workspace = buffer(shared_int8_bytes(shared_fp8_rows(fn), g.hidden, g.shared_intermediate));
     }
+    if (fn.prompt_int8) mark_int8(*fn.weights);
     if (s.int8_copies != 0) {
       fn.int8_copies = buffer(s.int8_copies);
       std::string why;
-      if (make_int8_copies(*fn.weights, g.hidden, g.shared_intermediate, fn.prompt_int8, fn.shared_int8,
-                           fn.prompt_hc == PromptEightBit::Int8, fn.int8_copies->p, s.int8_copies, nullptr, &why) != 0 ||
+      if (make_int8_copies(*fn.weights, fn.int8_copies->p, s.int8_copies, nullptr, &why) != 0 ||
           !check_cuda(cudaDeviceSynchronize(), "the INT8 copies", &why)) {
         *error = "the INT8 prompt route's copies: " + why;
         return -1;

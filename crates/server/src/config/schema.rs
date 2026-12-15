@@ -392,8 +392,10 @@ config_group! {
         /// `prefill_dense_format` picks the 8-bit format: by default FP8 on
         /// a card of compute capability 12.0 (the RTX 50 and RTX PRO cards)
         /// and INT8 by INT8 below it (the RTX 30 and RTX 40 cards, where on
-        /// the trellis file it is inside the quality rule and, on an RTX
-        /// 3090, wrote 5% slower for a first token 25 to 28% sooner). 8-bit
+        /// the trellis file it is inside the quality rule beside the INT8
+        /// mixes, both operands coded after a rotation; on an RTX 3090,
+        /// with the copies a load held before each call made its own, it
+        /// wrote 5% slower for a first token 25 to 28% sooner). 8-bit
         /// moves the
         /// prompt's bits, and with them the answer's; the decode and verify
         /// rounds and the MTP head keep BF16 either way.
@@ -434,8 +436,10 @@ config_group! {
         /// 8-bit prompt activations on: `auto`, the default, picks by the
         /// card's capability, FP8 on compute capability 12.0 (the RTX 50 and
         /// RTX PRO cards) and INT8 below it; `fp8` and `int8` force one.
-        /// INT8 runs on every card, its copies of the matrices made once at
-        /// load (the VRAM plan's `trellis_dense` line); `fp8` is refused by
+        /// INT8 runs on every card, each call on an INT8 copy of its matrix
+        /// it converts first, in the prefill workspace (0.12.0-beta.1 held
+        /// every copy from load, 1.39 GB on the VRAM plan's `trellis_dense`
+        /// line); `fp8` is refused by
         /// the load on a card below compute capability 12.0, by name. With
         /// 8-bit dense activations off the field changes nothing; the
         /// hyper-connection mixes take their own, `prefill_hc_activations`.

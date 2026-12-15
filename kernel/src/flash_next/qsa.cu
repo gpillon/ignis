@@ -520,10 +520,10 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
         return fail(st);
       }
     }
-    // GitHub #960: where the o projection takes FP8 activations (not an INT8 copy), the gate writes
+    // GitHub #960: where the o projection takes FP8 activations (not INT8 ones), the gate writes
     // their codes and scales, in the scratch the projection would have quantized them into, and not
     // the BF16 rows nobody else reads.
-    if (!gated && batch.fp8_activations && batch.producer_codes && launch == 0 && w.o_proj.int8 == nullptr &&
+    if (!gated && batch.fp8_activations && batch.producer_codes && launch == 0 && !w.o_proj.int8 &&
         takes_fp8_activations(w.o_proj, rows)) {
       Fp8Activations codes;
       codes.codes = static_cast<uint8_t *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * o_width).data);

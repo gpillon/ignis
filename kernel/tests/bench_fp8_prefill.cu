@@ -25,19 +25,22 @@
 // `w8a8-sized` (GitHub #956) the same on the tile a prompt's dense products take (ignis_image_gemm_w8a8_sized's
 // own pick, the persistent form where it runs), `w8a8-grid` on the pick without the persistent form.
 // `int8` (GitHub #942) measures the INT8 by INT8 route of the dense prompt products
-// (ignis_dense_prefill.h's row-scale matrices): each matrix's INT8 copy converted once before the
-// timing, as a load does, then in every call the activations quantized per token to INT8 and the
-// dense prefill's integer GEMM, BF16 out (fp32 for the shared expert, whose gate and up are one copy
-// written through the split into two outputs, as served, with no SwiGLU). A kind whose outputs are
-// not a multiple of 128 (the GDN's a and b) has no such copy and prints a line saying so. GitHub
-// #942's lever: `int8` runs each call as served, ignis_dense_rowscale_linear with the split's
-// workspace (its last wave split where the plan splits it); `int8-whole` the two ops before it,
-// quantize then ignis_dense_rowscale_gemm, the GEMM never split: the same bits, the lever's
-// before and after; `int8-split` the split wherever the stages alone favour it (its fixed cost
-// taken as nothing), what calibrates that cost.
+// (ignis_dense_prefill.h's row-scale matrices): in every call the matrix's INT8 copy converted from
+// its FP8 codes into one scratch copy, as a prompt call does from GitHub #971, the activations
+// quantized per token to INT8 and the dense prefill's integer GEMM, BF16 out (fp32 for the shared
+// expert, whose gate and up are one copy written through the split into two outputs, as served, with
+// no SwiGLU). A kind whose outputs are not a multiple of 128 (the GDN's a and b) has no such copy and
+// prints a line saying so; the head, aside, runs on a copy converted before the timing. `int8-held`
+// the same on copies converted once before the timing, as a load held them before #971: the
+// conversion's cost is the difference. GitHub #942's lever: `int8` and `int8-held` run each call as
+// served, ignis_dense_rowscale_linear with the split's workspace (its last wave split where the plan
+// splits it); `int8-whole` the two ops before it on held copies, quantize then
+// ignis_dense_rowscale_gemm, the GEMM never split: the same bits, the lever's before and after;
+// `int8-split` the split wherever the stages alone favour it (its fixed cost taken as nothing), what
+// calibrates that cost.
 //   ignis_kernel_fp8_prefill_bench [qwen4-35b-a3b|flash-next] [tokens a chunk] [replays]
 //                                  [served|portable|portable0..2|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|
-//                                   int8|int8-whole|int8-split]
+//                                   int8|int8-held|int8-whole|int8-split]
 //                                  [alone|copies]
 // The last word: `copies`, every call beside the expert residency's copy kernel (residency_copy.cuh), as a prompt
 // read runs them on a card that does not hold every expert (GitHub #956); `alone` (the default), by itself.
@@ -189,7 +192,8 @@ void check_dense(int rc, const char *what) {
 bool int8_shape(int rows, int cols) { return ignis_dense_rowscale_weight_bytes(cols, rows) != 0; }
 
 // Each layer's INT8 copy of `w` (one, or with `up` gate above up in one copy), converted before the
-// timing as a load does.
+// timing: what `int8-held`, `int8-whole` and `int8-split` multiply by, and what tells `int8` a kind
+// has a copy.
 void make_int8(Weights &w, const Weights *up) {
   const int rows = up != nullptr ? 2 * w.rows : w.rows;
   if (!int8_shape(rows, w.cols)) return;
@@ -232,7 +236,8 @@ int main(int argc, char **argv) {
   const std::string route = argc > 4 ? argv[4] : "served";
   const std::string beside = argc > 5 ? argv[5] : "alone";
   const bool sized = route == "w8a8-sized" || route == "w8a8-grid", w8a8 = route == "w8a8" || sized, portable = route == "portable", shares = route == "shares", whole = route == "int8-whole",
-             forced = route == "int8-split", int8 = route == "int8" || whole || forced, persistent = route == "persistent";
+             forced = route == "int8-split", per_call = route == "int8",
+             int8 = per_call || route == "int8-held" || whole || forced, persistent = route == "persistent";
   const int tile = route.size() == 5 && route.rfind("tile", 0) == 0 ? route[4] - '0' : -1;
   const int portable_tile = route.size() == 9 && route.rfind("portable", 0) == 0 ? route[8] - '0' : -1;
   const bool portable_at = portable_tile >= 0 && portable_tile < IGNIS_FP8_TILES;
@@ -245,7 +250,7 @@ int main(int argc, char **argv) {
        (tile < 0 || tile >= IGNIS_FP8_TILES))) {
     std::fprintf(stderr,
                  "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] "
-                 "[served|portable|portable0..2|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|int8|int8-whole|"
+                 "[served|portable|portable0..2|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|int8|int8-held|int8-whole|"
                  "int8-split] "
                  "[alone|copies]\n",
                  argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
@@ -280,8 +285,19 @@ int main(int argc, char **argv) {
   DeviceBytes codes(static_cast<size_t>(tokens) * widest_in), scales(static_cast<size_t>(tokens) * 4);
   DeviceBytes act(int8 ? ignis_dense_rowscale_activation_bytes(widest_in, tokens) : 0);
   DeviceBytes split(int8 && !whole ? ignis_dense_rowscale_split_bytes() : 0);
-  // An INT8 call: as served (the split's workspace), or under int8-whole the ops unsplit.
-  auto int8_call = [&](const void *dense, int cols, int rows, int n, const ignis_dense_rowscale_output &out, const char *name) {
+  // GitHub #971: under `int8`, the one copy every call converts its matrix into.
+  DeviceBytes copy(per_call ? ignis_dense_rowscale_weight_bytes(widest_in, widest_out) : 0);
+  // An INT8 call: as served (the split's workspace), or under int8-whole the ops unsplit. Under `int8`
+  // with `payload`, on the copy converted here from it (`payload_rows` rows; `payload_up`'s above them).
+  auto int8_call = [&](const void *dense, int cols, int rows, int n, const ignis_dense_rowscale_output &out, const char *name,
+                       const void *payload = nullptr, const void *payload_up = nullptr, int payload_rows = 0) {
+    if (per_call && payload != nullptr) {
+      check_dense(ignis_dense_rowscale_convert(payload, payload_rows, cols, copy.p, rows, 0, stream), name);
+      if (payload_up != nullptr) {
+        check_dense(ignis_dense_rowscale_convert(payload_up, payload_rows, cols, copy.p, rows, payload_rows, stream), name);
+      }
+      dense = copy.p;
+    }
     if (whole) {
       check_dense(ignis_dense_rowscale_quantize(x.p, n, cols, act.p, stream), name);
       check_dense(ignis_dense_rowscale_gemm(dense, cols, rows, act.p, n, &out, stream), name);
@@ -305,7 +321,9 @@ int main(int argc, char **argv) {
   auto product = [&](const Weights &w, int l, int n, int y_f32, const char *name) {
     if (int8) {
       const ignis_dense_rowscale_output out{y.p, static_cast<uint32_t>(w.rows), static_cast<uint32_t>(y_f32), 0, 0, nullptr};
-      int8_call(w.int8[l].p, w.cols, w.rows, n, out, name);
+      // The head's copy stays the held one: the program never runs it INT8, and it is past the scratch copy.
+      const bool fits = ignis_dense_rowscale_weight_bytes(w.cols, w.rows) <= copy.bytes;
+      int8_call(w.int8[l].p, w.cols, w.rows, n, out, name, fits ? w.layer[l].p : nullptr, nullptr, w.rows);
       return;
     }
     if (portable) {
@@ -391,7 +409,7 @@ int main(int argc, char **argv) {
            if (int8) {
              auto *y1 = static_cast<char *>(y.p) + static_cast<size_t>(tokens) * m->shared * 4;
              const ignis_dense_rowscale_output out{y.p, static_cast<uint32_t>(m->shared), 1, static_cast<uint32_t>(m->shared), 0, y1};
-             int8_call(sg.int8[l].p, H, 2 * m->shared, tokens, out, "swiglu");
+             int8_call(sg.int8[l].p, H, 2 * m->shared, tokens, out, "swiglu", sg.layer[l].p, su.layer[l].p, m->shared);
              return;
            }
            if (portable || portable_at) {

@@ -1386,9 +1386,9 @@ pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::
 /// GitHub #857: the expert cache's fixed part and LRU and the expert pool
 /// beside them, the context's `expert_split` ([`ExpertSplitLine`]). GitHub
 /// #923: whether the cache is below its floor, `expert_cache_below_floor`.
-/// GitHub #942: the INT8 copies of Qwen4-35B-A3B's dense prompt matrices,
-/// `trellis_dense_bytes` (the plan's `trellis_dense` line; 0 unless its
-/// prompt runs INT8 by INT8).
+/// GitHub #943: the INT8 copies of Qwen4-35B-A3B's hyper-connection mixes,
+/// `trellis_dense_bytes` (the plan's `trellis_dense` line; 0 unless they
+/// read the prompt INT8 by INT8).
 #[allow(clippy::too_many_arguments)]
 pub fn log_flash_next_plan(
     family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str,
@@ -2429,8 +2429,8 @@ pub(crate) fn flash_next_load(
                     + dflash2.as_ref().map_or(0, |(opened, _)| opened.device_bytes()),
                 cuda_context: start.context.bytes,
                 workspace: reserved.workspace_bytes + reserved.activation_bytes,
-                // GitHub #942: Qwen4-35B-A3B's INT8 copies of its dense prompt matrices, where its prompt
-                // runs INT8 by INT8; 0 on every other load.
+                // GitHub #943: Qwen4-35B-A3B's INT8 copies of its hyper-connection mixes, where they read the
+                // prompt INT8 by INT8; 0 on every other load.
                 trellis_dense: reserved.trellis_dense_bytes,
                 sampling: reserved.sampling_bytes,
                 decode_graph: reserved.decode_graph_bytes,
@@ -4699,7 +4699,7 @@ mod tests {
         assert_eq!(field("lanes"), 3);
         assert_eq!(field("oversubscribed"), false);
         assert_eq!(field("process_held_bytes"), CONTEXT);
-        // GitHub #942: no INT8 copies on a load whose prompt does not run INT8.
+        // GitHub #943: no INT8 copies on a load whose mixes do not read the prompt INT8 by INT8.
         assert_eq!(field("trellis_dense_bytes"), 0);
         assert_eq!(field("process_held_source"), "per_process");
         assert_eq!(field("cuda_context_bytes"), CONTEXT);

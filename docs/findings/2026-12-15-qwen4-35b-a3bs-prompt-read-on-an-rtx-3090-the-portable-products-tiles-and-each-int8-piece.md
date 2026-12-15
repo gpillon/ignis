@@ -170,4 +170,7 @@ mixes read inside the rule.
 - [#971](https://github.com/gpillon/ignis/issues/971): which of the mixes' two products loses the quality on INT8,
   weights or activations, and whether scales over groups of inputs bring them inside the rule: answered by
   [the experiment](2026-12-15-qwen4-35b-a3bs-int8-prompt-pieces-lose-their-quality-in-codes-of-the-values-themselves-a-128-wide-hadamard-first-holds-it.md). Open: the rotated mixes timed on a card of this capability.
+- The dense matrices' and the shared expert's copies, held from load here, are each call's own since
+  ([the route as built](2026-12-15-qwen4-35b-a3bs-dense-int8-prompt-products-rotated-on-copies-each-call-converts-every-piece-on-int8-inside-the-rule-no-copy-held.md)),
+  and both operands rotated: open, that route timed on a card of this capability.
 - A tile for the down product that widens a weight for more tokens, if a card of that capability can time it.

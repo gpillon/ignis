@@ -1,11 +1,12 @@
 //! GitHub #942 (spec #937): the server's VRAM plan holds Qwen4-35B-A3B's INT8
-//! copies. A load whose prompt runs its dense products INT8 by INT8
-//! (`--model-prefill-dense-format int8` with 8-bit prompt activations on)
-//! keeps INT8 copies of the five dense matrices, the shared experts and (#943)
-//! the hyper-connection mixes (GitHub #944: `--model-prefill-hc-activations
-//! int8`), 1,724,989,440 bytes beside the 8-bit weights:
-//! the plan the server builds for it (`runtime::flash_next_scheduler`)
-//! charges them on its
+//! copies. A load whose prompt runs its dense products and hyper-connection
+//! mixes INT8 by INT8 (`--model-prefill-dense-format int8` with 8-bit prompt
+//! activations on; GitHub #944: `--model-prefill-hc-activations int8`) keeps
+//! INT8 copies of the mixes (#943), 338,247,680 bytes beside the 8-bit
+//! weights; GitHub #971: the five dense matrices' and the shared experts'
+//! copies, 1,386,741,760 bytes it kept beside them before, are each call's
+//! own, in its workspace. The plan the server builds for it
+//! (`runtime::flash_next_scheduler`) charges the mixes' on its
 //! `trellis_dense` line, which the start's `ignis.runtime.flash_next_plan`
 //! line gives as `trellis_dense_bytes`, and under a 16 GB card's budget the
 //! expert cache has at least that much less than a load of BF16 activations.
@@ -31,8 +32,9 @@ use tracing_subscriber::layer::SubscriberExt;
 const MODEL: &str = "qwen4-35b-a3b";
 /// A 16 GB card's budget, simulated on the RTX 5090.
 const BUDGET: u64 = 15 << 30;
-/// The INT8 copies' bytes, from the model's shapes (the notes of #942).
-const INT8_COPIES: u64 = 1_724_989_440;
+/// The mixes' INT8 copies' bytes, from the model's shapes (the notes of
+/// #943): the copies a load holds.
+const INT8_COPIES: u64 = 338_247_680;
 
 /// Qwen4-35B-A3B's shape under `--profile rtx5090` at 65,536 tokens under
 /// [`BUDGET`], its prompt's dense products and hyper-connection mixes INT8 by
@@ -94,7 +96,7 @@ fn the_plan_charges_the_int8_copies_and_the_expert_cache_gives_them_up() {
     let Some(bf16) = planned(&path, eos, shape(false)) else { return };
     let Some(int8) = planned(&path, eos, shape(true)) else { return };
     assert_eq!(bytes(&bf16, "trellis_dense_bytes"), 0, "BF16 activations hold no INT8 copy: {bf16}");
-    assert_eq!(bytes(&int8, "trellis_dense_bytes"), INT8_COPIES, "the INT8 copies on the plan's line: {int8}");
+    assert_eq!(bytes(&int8, "trellis_dense_bytes"), INT8_COPIES, "the mixes' INT8 copies alone on the plan's line: {int8}");
     let (cache_bf16, cache_int8) = (bytes(&bf16, "expert_cache_bytes"), bytes(&int8, "expert_cache_bytes"));
     println!("expert cache under {BUDGET} bytes: BF16 activations {cache_bf16}, INT8 {cache_int8}");
     assert!(

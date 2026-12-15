@@ -1,8 +1,9 @@
 // ignis kernel leaf -- Qwen4-35B-A3B's dense prompt products INT8 by INT8 (GitHub #942, spec #937;
-// OURS; int8_prompt.h): the load's INT8 copies of the matrices whose prompt calls take 8-bit
-// activations, and the shared expert's products on them. The products are the dense prefill's
-// row-scale ops (ignis_dense_prefill.h): the 27B's integer GEMM on RTX 30 and RTX 40 (ADR 0080),
-// its main loop and tile plan, with a per-row weight scale and a per-token activation scale.
+// OURS; int8_prompt.h): which matrices' prompt calls take INT8 activations, the shared expert's
+// products on them, and the load's INT8 copies of the hyper-connection mixes. The products are the
+// dense prefill's row-scale ops (ignis_dense_prefill.h): the 27B's integer GEMM on RTX 30 and RTX 40
+// (ADR 0080), its main loop and tile plan, with a per-row weight scale and a per-token activation
+// scale, on a copy each call converts first (GitHub #971).
 
 #include "int8_prompt.h"
 
@@ -13,6 +14,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <string>
 
 namespace ignis::flash_next {
@@ -33,7 +35,7 @@ template <class L, class F> void each_linear(L &layer, F &&f) {
   }
 }
 
-// Whether a matrix takes a copy: an FP8 row-scale one, or its six-bit form, that
+// Whether a matrix's prompt calls run INT8 by INT8: an FP8 row-scale one, or its six-bit form, that
 // takes_fp8_activations takes past the GEMV's rows (its outputs), at a shape the GEMM runs.
 bool copies(const Linear &l) {
   return (l.format == WeightFormat::Fp8RowScale || l.format == WeightFormat::F6RowScale) &&
@@ -60,10 +62,11 @@ bool mix_copies(const HcWeights &m) {
 
 std::size_t mix_bytes(const Linear &l) { return up256(hc_prompt8::int8_bytes(l.rows, l.cols)); }
 
-// The workspace's regions, in order; GitHub #942's lever: last, the split's workspace both GEMMs
-// use in turn (ignis_dense_rowscale_split_bytes).
+// The workspace's regions, in order; GitHub #971: the call's INT8 copies of gate above up and of
+// down; GitHub #942's lever: last, the split's workspace both GEMMs use in turn
+// (ignis_dense_rowscale_split_bytes).
 struct SharedRegions {
-  std::size_t x, gate, up, h, split, total;
+  std::size_t x, gate, up, h, gate_up_copy, down_copy, split, total;
 };
 
 SharedRegions shared_regions(int32_t rows, int32_t hidden, int32_t intermediate) {
@@ -73,7 +76,9 @@ SharedRegions shared_regions(int32_t rows, int32_t hidden, int32_t intermediate)
   out.gate = out.x + ignis_dense_rowscale_activation_bytes(static_cast<uint32_t>(hidden), r);
   out.up = out.gate + up256(static_cast<std::size_t>(rows) * static_cast<std::size_t>(intermediate) * sizeof(float));
   out.h = out.up + up256(static_cast<std::size_t>(rows) * static_cast<std::size_t>(intermediate) * sizeof(float));
-  out.split = out.h + ignis_dense_rowscale_activation_bytes(static_cast<uint32_t>(intermediate), r);
+  out.gate_up_copy = out.h + ignis_dense_rowscale_activation_bytes(static_cast<uint32_t>(intermediate), r);
+  out.down_copy = out.gate_up_copy + copy_bytes(2 * intermediate, hidden);
+  out.split = out.down_copy + copy_bytes(hidden, intermediate);
   out.total = out.split + ignis_dense_rowscale_split_bytes();
   return out;
 }
@@ -90,95 +95,37 @@ __global__ void swiglu_int8_kernel(const float *__restrict__ gate, const float *
 
 }  // namespace
 
-std::size_t int8_copy_bytes(const Weights &w, int32_t hidden, int32_t shared_intermediate, bool dense, bool shared,
-                            bool mixes) {
-  std::size_t total = 0;
-  for (const LayerWeights &layer : w.layers) {
-    if (dense) {
-      each_linear(layer, [&](const Linear &l) {
-        if (copies(l)) total += copy_bytes(l.rows, l.cols);
-      });
-    }
-    if (shared) total += copy_bytes(2 * shared_intermediate, hidden) + copy_bytes(hidden, shared_intermediate);
+void mark_int8(Weights &w) {
+  for (LayerWeights &layer : w.layers) {
+    each_linear(layer, [](Linear &l) { l.int8 = copies(l); });
   }
-  if (mixes) {
-    each_mix(w, [&](const HcWeights &m) {
-      if (mix_copies(m)) total += mix_bytes(m.mix_down) + mix_bytes(m.mix_up);
+}
+
+std::size_t int8_call_copy_bytes(const Weights &w) {
+  std::size_t largest = 0;
+  for (const LayerWeights &layer : w.layers) {
+    each_linear(layer, [&](const Linear &l) {
+      if (copies(l)) largest = std::max(largest, copy_bytes(l.rows, l.cols));
     });
   }
+  return largest;
+}
+
+std::size_t int8_copy_bytes(const Weights &w) {
+  std::size_t total = 0;
+  each_mix(w, [&](const HcWeights &m) {
+    if (mix_copies(m)) total += mix_bytes(m.mix_down) + mix_bytes(m.mix_up);
+  });
   return total;
 }
 
-int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate, bool dense, bool shared, bool mixes,
-                         void *base, std::size_t bytes, cudaStream_t stream, std::string *error) {
-  const std::size_t want = int8_copy_bytes(w, hidden, shared_intermediate, dense, shared, mixes);
+int32_t make_int8_copies(Weights &w, void *base, std::size_t bytes, cudaStream_t stream, std::string *error) {
+  const std::size_t want = int8_copy_bytes(w);
   if (bytes != want || base == nullptr) {
-    *error = "the INT8 copies take " + std::to_string(want) + " bytes, " + std::to_string(bytes) + " given";
+    *error = "the mixes' INT8 copies take " + std::to_string(want) + " bytes, " + std::to_string(bytes) + " given";
     return -1;
   }
   auto *at = static_cast<char *>(base);
-  // A matrix's FP8 codes: its own, or its six-bit form's staged as E4M3 at `stage` (GitHub #957: or
-  // where the load staged them once, `staged`).
-  const auto codes_of = [&](const void *data, bool six_bit, void *stage, const void *staged, int32_t rows, int32_t cols,
-                            const void **out) -> bool {
-    if (!six_bit || staged != nullptr) {
-      *out = six_bit ? staged : data;
-      return true;
-    }
-    if (stage == nullptr ||
-        ignis_f6_to_fp8(data, static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), stage, stream) != 0) {
-      *error = std::string("a six-bit matrix's E4M3 codes for its INT8 copy: ") +
-               (stage == nullptr ? "it has no stage" : ignis_f6_linear_last_error());
-      return false;
-    }
-    *out = stage;
-    return true;
-  };
-  const auto convert = [&](const void *payload, int32_t rows, int32_t cols, void *dense, int32_t out, int32_t row0) {
-    if (ignis_dense_rowscale_convert(payload, static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), dense,
-                                     static_cast<uint32_t>(out), static_cast<uint32_t>(row0), stream) != 0) {
-      *error = std::string("the INT8 copy of a [") + std::to_string(rows) + "," + std::to_string(cols) +
-               "] matrix: " + ignis_trellis_last_error();
-      return false;
-    }
-    return true;
-  };
-  for (LayerWeights &layer : w.layers) {
-    bool ok = true;
-    each_linear(layer, [&](Linear &l) {
-      if (!dense || !ok || !copies(l)) return;
-      const void *payload = nullptr;
-      ok = codes_of(l.data, l.format == WeightFormat::F6RowScale, l.stage, l.staged, l.rows, l.cols, &payload) &&
-           convert(payload, l.rows, l.cols, at, l.rows, 0);
-      l.int8 = at;
-      at += copy_bytes(l.rows, l.cols);
-    });
-    if (!ok) return -1;
-    if (!shared) continue;
-    MoeWeights &m = layer.moe;
-    // A six-bit expert's three staged where its prompt calls stage them: gate, up, then down.
-    const std::size_t gate_bytes = up256(ignis_fp8_payload_bytes(static_cast<uint32_t>(shared_intermediate),
-                                                                 static_cast<uint32_t>(hidden)));
-    auto *stage = static_cast<char *>(m.shared_stage);
-    const void *gate = nullptr, *up = nullptr, *down = nullptr;
-    if (!codes_of(m.shared_gate, m.shared_f6, stage, m.shared_gate_staged, shared_intermediate, hidden, &gate) ||
-        !convert(gate, shared_intermediate, hidden, at, 2 * shared_intermediate, 0) ||
-        !codes_of(m.shared_up, m.shared_f6, stage == nullptr ? nullptr : stage + gate_bytes, m.shared_up_staged,
-                  shared_intermediate, hidden, &up) ||
-        !convert(up, shared_intermediate, hidden, at, 2 * shared_intermediate, shared_intermediate)) {
-      return -1;
-    }
-    m.shared_gate_up_int8 = at;
-    at += copy_bytes(2 * shared_intermediate, hidden);
-    if (!codes_of(m.shared_down, m.shared_f6, stage == nullptr ? nullptr : stage + 2 * gate_bytes, m.shared_down_staged,
-                  hidden, shared_intermediate, &down) ||
-        !convert(down, hidden, shared_intermediate, at, hidden, 0)) {
-      return -1;
-    }
-    m.shared_down_int8 = at;
-    at += copy_bytes(hidden, shared_intermediate);
-  }
-  if (!mixes) return 0;
   bool ok = true;
   each_mix(w, [&](HcWeights &m) {
     if (!ok || !mix_copies(m)) return;
@@ -207,8 +154,8 @@ int32_t fn_shared_expert_int8(const MoeWeights &w, int32_t hidden, int32_t inter
     fn_set_error("fn_shared_expert_int8: " + what);
     return -1;
   };
-  if (w.shared_gate_up_int8 == nullptr || w.shared_down_int8 == nullptr || x == nullptr || workspace == nullptr ||
-      h == nullptr || shared == nullptr || hidden <= 0 || intermediate <= 0) {
+  if (w.shared_gate == nullptr || w.shared_up == nullptr || w.shared_down == nullptr || x == nullptr ||
+      workspace == nullptr || h == nullptr || shared == nullptr || hidden <= 0 || intermediate <= 0) {
     return fail("null operand or empty shape");
   }
   if (tokens <= IGNIS_FP8_GEMV_MAX_TOKENS) {
@@ -220,9 +167,40 @@ int32_t fn_shared_expert_int8(const MoeWeights &w, int32_t hidden, int32_t inter
   auto *up = reinterpret_cast<float *>(base + r.up);
   const auto t = static_cast<uint32_t>(tokens), hid = static_cast<uint32_t>(hidden),
              inter = static_cast<uint32_t>(intermediate);
+  // GitHub #971: the call's INT8 copies, converted here from the three's FP8 codes: a six-bit
+  // expert's staged once at load where they are, else staged now where its prompt calls stage them
+  // (gate, up, then down at MoeWeights::shared_stage).
+  const std::size_t gate_bytes = up256(ignis_fp8_payload_bytes(inter, hid));
+  auto *stage = static_cast<char *>(w.shared_stage);
+  const auto copy = [&](const void *data, const void *staged, void *stage_at, uint32_t rows, uint32_t cols, void *dense,
+                        uint32_t out, uint32_t row0) {
+    const void *codes = w.shared_f6 ? staged : data;
+    if (codes == nullptr) {
+      if (stage == nullptr || ignis_f6_to_fp8(data, rows, cols, stage_at, stream) != 0) {
+        fn_set_error(std::string("fn_shared_expert_int8: a six-bit matrix's E4M3 codes for its INT8 copy: ") +
+                     (stage == nullptr ? "it has no stage" : ignis_f6_linear_last_error()));
+        return false;
+      }
+      codes = stage_at;
+    }
+    if (ignis_dense_rowscale_convert(codes, rows, cols, dense, out, row0, stream) != 0) {
+      fn_set_error(std::string("fn_shared_expert_int8: the INT8 copy of a [") + std::to_string(rows) + "," +
+                   std::to_string(cols) + "] matrix: " + ignis_trellis_last_error());
+      return false;
+    }
+    return true;
+  };
+  void *gate_up_copy = base + r.gate_up_copy, *down_copy = base + r.down_copy;
+  if (!copy(w.shared_gate, w.shared_gate_staged, stage, inter, hid, gate_up_copy, 2 * inter, 0) ||
+      !copy(w.shared_up, w.shared_up_staged, stage == nullptr ? nullptr : stage + gate_bytes, inter, hid, gate_up_copy,
+            2 * inter, inter) ||
+      !copy(w.shared_down, w.shared_down_staged, stage == nullptr ? nullptr : stage + 2 * gate_bytes, hid, inter,
+            down_copy, hid, 0)) {
+    return -1;
+  }
   const ignis_dense_rowscale_output gate_up{gate, inter, 1, inter, 0, up};
   void *split = r.total > r.split ? base + r.split : nullptr;
-  if (ignis_dense_rowscale_linear(x, t, w.shared_gate_up_int8, hid, 2 * inter, base + r.x, split, &gate_up, stream) != 0) {
+  if (ignis_dense_rowscale_linear(x, t, gate_up_copy, hid, 2 * inter, base + r.x, split, &gate_up, stream) != 0) {
     return fail(std::string("gate and up: ") + ignis_trellis_last_error());
   }
   const std::size_t count = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(intermediate);
@@ -233,7 +211,7 @@ int32_t fn_shared_expert_int8(const MoeWeights &w, int32_t hidden, int32_t inter
     return fail(std::string("the SwiGLU launch failed: ") + cudaGetErrorString(err));
   }
   const ignis_dense_rowscale_output down{shared, hid, 1, 0, 0, nullptr};
-  if (ignis_dense_rowscale_linear(h, t, w.shared_down_int8, inter, hid, base + r.h, split, &down, stream) != 0) {
+  if (ignis_dense_rowscale_linear(h, t, down_copy, inter, hid, base + r.h, split, &down, stream) != 0) {
     return fail(std::string("down: ") + ignis_trellis_last_error());
   }
   return 0;

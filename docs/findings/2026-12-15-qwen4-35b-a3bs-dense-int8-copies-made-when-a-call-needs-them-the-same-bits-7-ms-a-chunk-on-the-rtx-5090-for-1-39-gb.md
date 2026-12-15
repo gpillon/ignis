@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's dense INT8 copies made when a call needs them: the same bits, 7 ms a 2,048-token chunk on the RTX 5090 in place of 1.39 GB of VRAM
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-15
 - Last verified: 2026-12-15
 - Scope: Qwen4-35B-A3B's trellis file (hub `db0157b1`, hq-e8-2b, 2,048-token chunks) on the RTX 5090, every prompt
@@ -12,7 +12,8 @@
   [the rented RTX 3090's read](2026-12-15-qwen4-35b-a3bs-prompt-read-on-an-rtx-3090-the-portable-products-tiles-and-each-int8-piece.md),
   [the INT8 pieces' quality](2026-12-15-qwen4-35b-a3bs-int8-prompt-pieces-lose-their-quality-in-codes-of-the-values-themselves-a-128-wide-hadamard-first-holds-it.md)
 - Superseded by: none
-- Summary: Converting each dense matrix to INT8 before its product gives the same KLD line and costs 7.0 ms a 2,048-token chunk on the RTX 5090 beside 16.5 ms of products; the copies' 1.39 GB become 20 MB of scratch.
+- Corrected by: [the route as built](2026-12-15-qwen4-35b-a3bs-dense-int8-prompt-products-rotated-on-copies-each-call-converts-every-piece-on-int8-inside-the-rule-no-copy-held.md)
+- Summary: A dense INT8 copy converted before its product gives the load's bits; between syncs it timed 7.0 ms a 2,048-token chunk on the RTX 5090, by graph replay 2.6 ms with the rotation; 1.39 GB of copies become 20 MB of scratch.
 
 ## Question
 
@@ -51,6 +52,10 @@ Observed: a copy made before its product gives the load's copy's bits: the KLD l
 Observed: on the RTX 5090 the conversions are 7.0 ms of a 2,048-token chunk, 42% of what the products they feed take
 timed the same way. Knowing the rows' scales saves a tenth of it: the conversion is not bound by its second read.
 
+Note of 2026-12-15: built into the route and timed by replaying a chunk's calls as one graph, with no sync between
+them, the conversions are 2.65 ms of a 2,048-token chunk, a quarter of their products, with each row's rotation in
+them ([the route as built](2026-12-15-qwen4-35b-a3bs-dense-int8-prompt-products-rotated-on-copies-each-call-converts-every-piece-on-int8-inside-the-rule-no-copy-held.md)): the 7.0 ms here are mostly the two syncs a call.
+
 Observed: the buffers are the largest copy's 16.8 MB and the shared expert's 3.2 MB, where the load holds 1.39 GB.
 
 Inferred: on the RTX 3090 the conversion leaves most of the dense set's gain. That set saved 1.09 s of a 16,395-token
@@ -82,4 +87,4 @@ of copies, and writing does not pay for the prompt.
 ## Follow-ups
 
 - [#971](https://github.com/gpillon/ignis/issues/971): the conversion as the INT8 route's own, with the plan's line
-  and the rotation, and its read and writing timed on an RTX 30 card.
+  and the rotation ([built](2026-12-15-qwen4-35b-a3bs-dense-int8-prompt-products-rotated-on-copies-each-call-converts-every-piece-on-int8-inside-the-rule-no-copy-held.md)), and its read and writing timed on an RTX 30 card.

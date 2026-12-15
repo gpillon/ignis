@@ -183,18 +183,27 @@ uint64_t ignis_dense_prefill_fused_norm_launches(void);
 
 /* ---- Row-scale matrices (GitHub #942, spec #937) -------------------------------------------------
  * The same GEMM (its main loop, tile plan and layouts, ignis_dense_prefill_prepare's state) on a
- * matrix with one scale per output row and activations with no rotation: Qwen4-35B-A3B's dense
- * FP8 row-scale matrices in a prompt chunk, INT8 by INT8, their INT8 copy converted once at load.
+ * matrix with one scale per output row and activations with one scale per token: Qwen4-35B-A3B's
+ * dense FP8 row-scale matrices in a prompt chunk, INT8 by INT8, on an INT8 copy of the matrix
+ * (GitHub #971: converted by the call that multiplies by it, a load's whole set before).
+ * GitHub #971: both operands are coded rotated. R(v) is a row of `in` values with each group of
+ * 128 inputs (128 g .. 128 g + 127) times H128 / sqrt(128), the Sylvester Hadamard matrix in
+ * natural order, in fp32 by moe_common.cuh's warp_hadamard128 (its seven stages of sums and
+ * differences from the nearest pairs out, then each entry times fl(1 / sqrt(128))). R is the same
+ * orthogonal map on a matrix row and on a token's row, so the product of the rotated operands is
+ * the product of the operands; codes of the values themselves cost the prompt's KLD over twice
+ * what the rotated ones do (docs/findings, 2026-12-15).
  * The numerics, each step one fp32 operation rounded to nearest even:
  *   W8   per output row n of an FP8 row-scale payload (ignis_fp8_linear.h's row-scale-v1: E4M3FN
- *        codes [rows][in], zero padding to 256 bytes, BF16 scales [rows]): w = e4m3(code[n][k])
- *        (exact), amax = max_k |w|, q_w = clamp(rn(w * (127 / amax)), -127, 127) and
- *        w_scale[n] = (amax / 127) * bf16_scale[n]. A row of zeros: codes 0, scale 0; a row
+ *        codes [rows][in], zero padding to 256 bytes, BF16 scales [rows]): w = R(e4m3(code[n]))
+ *        (the E4M3 values exact), amax = max_k |w[k]|, q_w = clamp(rn(w * (127 / amax)), -127, 127)
+ *        and w_scale[n] = (amax / 127) * bf16_scale[n]. A row of zeros: codes 0, scale 0; a row
  *        holding a NaN code: codes 0, scale NaN.
- *   A8   per token t of BF16 x [tokens][in]: amax = max_k |x[t][k]|, q_a = clamp(rn(x * (127 /
- *        amax)), -127, 127), a_scale[t] = amax / 127: the FP8 prompt route's per-token rule
- *        (ignis_image_quantize_tokens) at 127 for 448. A row of zeros: codes 0, scale 0; a row
- *        holding an Inf or a NaN: codes 0, scale NaN, so its outputs are NaN, never finite.
+ *   A8   per token t of BF16 x [tokens][in]: r = R(x[t]), amax = max_k |r[k]|, q_a = clamp(rn(r *
+ *        (127 / amax)), -127, 127), a_scale[t] = amax / 127: the FP8 prompt route's per-token rule
+ *        (ignis_image_quantize_tokens) at 127 for 448, of the rotated row. A row of zeros: codes
+ *        0, scale 0; a row holding an Inf or a NaN: codes 0, scale NaN, so its outputs are NaN,
+ *        never finite.
  *   acc  acc[t][n] = sum_k q_a[t][k] q_w[n][k], int32, exact (|acc| < 127^2 in < 2^31 for every
  *        in up to 2^17).
  *   y    y[t][n] = (a_scale[t] * fl(acc)) * w_scale[n] in fp32, then BF16 (round to nearest even)
@@ -219,7 +228,9 @@ uint64_t ignis_dense_rowscale_activation_bytes(uint32_t in, uint32_t tokens);
 
 /* W8 of the FP8 row-scale `payload` [rows][in] (4-byte aligned) into rows [row0, row0 + rows) of
  * the INT8 copy `dense` of a matrix of `out` rows, so two payloads of one input fill one copy
- * (the shared expert's gate above its up). row0 + rows <= out. Run once at load; deterministic. */
+ * (the shared expert's gate above its up). row0 + rows <= out. Deterministic: the same payload
+ * gives the same copy on every call (GitHub #971: a prompt call converts its matrix before its
+ * product, on the same stream). */
 int32_t ignis_dense_rowscale_convert(const void *payload, uint32_t rows, uint32_t in, void *dense, uint32_t out,
                                      uint32_t row0, void *stream);
 
