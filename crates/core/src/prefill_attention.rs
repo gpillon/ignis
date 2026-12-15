@@ -153,6 +153,12 @@ pub enum PrefillDenseActivations {
     /// 128-wide Hadamard). Moves bits. Runs on every card, the RTX 5090
     /// included.
     Int8,
+    /// A trellis file's default (GitHub #971): [`Self::Int8`] on a card of
+    /// compute capability 8 to 11 (the RTX 30 and RTX 40 cards), where it
+    /// stays within #866's quality rule beside the W8A8 experts and the
+    /// INT8 mixes and costs the writing nothing; [`Self::Bf16`] on any
+    /// other. The leaf decides from the card. Never refused on a card.
+    Int8Below12,
 }
 
 /// `model.prefill_dense_format` (GitHub #941, spec #937): the format of the
@@ -206,13 +212,15 @@ impl PrefillDenseActivations {
     pub const NAMES: [&'static str; 2] = ["bf16", "fp8"];
 
     /// `struct ignis_model_load_options::prefill_dense_activations`: 0 =
-    /// BF16, 1 = FP8, 2 = by capability, 3 = INT8.
+    /// BF16, 1 = FP8, 2 = by capability, 3 = INT8, 4 = INT8 on compute
+    /// capability 8 to 11.
     pub const fn abi_code(self) -> u32 {
         match self {
             Self::Bf16 => 0,
             Self::Fp8 => 1,
             Self::Auto => 2,
             Self::Int8 => 3,
+            Self::Int8Below12 => 4,
         }
     }
 
@@ -222,6 +230,7 @@ impl PrefillDenseActivations {
             Self::Fp8 => "fp8",
             Self::Auto => "auto",
             Self::Int8 => "int8",
+            Self::Int8Below12 => "int8-below-12",
         }
     }
 
@@ -260,8 +269,12 @@ impl fmt::Display for PrefillDenseActivations {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrefillDenseSwitch {
     /// On for an NVFP4 file, whose prompt with them on stayed within #866's
-    /// quality rule (1.041x KLD), and off for a trellis file, where beside
-    /// its W8A8 experts it did not (1.052x).
+    /// quality rule (1.041x KLD). For a trellis file, off on compute
+    /// capability 12, where on FP8 beside its W8A8 experts it did not
+    /// (1.052x), and, from GitHub #971, on on 8 to 11 (the RTX 30 and RTX
+    /// 40 cards), INT8 by INT8: within the rule beside the experts and the
+    /// INT8 mixes (1.038x), the first token a third sooner on an RTX 3090
+    /// and the writing held.
     #[default]
     Auto,
     /// Off: BF16 activations, on any file.
@@ -294,18 +307,22 @@ impl PrefillDenseSwitch {
 
     /// The route a load of `family` from a file whose routed experts are
     /// `experts` reads: on, the route `format` makes
-    /// ([`PrefillDenseActivations::in_format`]); off, BF16. Every model but
-    /// Qwen4-35B-A3B keeps BF16, which the leaf alone takes there.
+    /// ([`PrefillDenseActivations::in_format`]); off, BF16. `auto` on a
+    /// trellis file is [`PrefillDenseActivations::Int8Below12`], which the
+    /// leaf runs INT8 on compute capability 8 to 11 and BF16 elsewhere,
+    /// unless the format names FP8, which no such card runs: BF16 then.
+    /// Every model but Qwen4-35B-A3B keeps BF16, which the leaf alone takes
+    /// there.
     pub fn route(self, format: PrefillDenseFormat, family: ModelFamily, experts: ClassSet) -> PrefillDenseActivations {
-        let on = match self {
-            Self::Auto => experts == ClassSet::Nvfp4,
-            Self::Bf16 => false,
-            Self::Fp8 => true,
-        };
-        if !on || family != ModelFamily::Qwen4_35bA3b {
+        if family != ModelFamily::Qwen4_35bA3b {
             return PrefillDenseActivations::Bf16;
         }
-        PrefillDenseActivations::Fp8.in_format(format)
+        match (self, experts) {
+            (Self::Bf16, _) => PrefillDenseActivations::Bf16,
+            (Self::Auto, ClassSet::Trellis) if format == PrefillDenseFormat::Fp8 => PrefillDenseActivations::Bf16,
+            (Self::Auto, ClassSet::Trellis) => PrefillDenseActivations::Int8Below12,
+            (Self::Auto, ClassSet::Nvfp4) | (Self::Fp8, _) => PrefillDenseActivations::Fp8.in_format(format),
+        }
     }
 }
 
@@ -627,17 +644,19 @@ mod tests {
         assert_eq!(Fp8.in_format(PrefillDenseFormat::Auto), Auto);
         assert_eq!(Fp8.in_format(PrefillDenseFormat::Fp8), Fp8);
         assert_eq!(Fp8.in_format(PrefillDenseFormat::Int8), Int8);
-        assert_eq!([Bf16, Fp8, Auto, Int8].map(PrefillDenseActivations::abi_code), [0, 1, 2, 3]);
+        assert_eq!([Bf16, Fp8, Auto, Int8, PrefillDenseActivations::Int8Below12].map(PrefillDenseActivations::abi_code), [0, 1, 2, 3, 4]);
         // The default pair is today's default: BF16 prompt activations.
         assert_eq!(PrefillDenseActivations::default().in_format(PrefillDenseFormat::default()), Bf16);
     }
 
     /// GitHub #944: the switch's `auto`, its default, turns 8-bit dense prompt products on for an
-    /// NVFP4 file and leaves a trellis file's at BF16; `bf16` and `fp8` are the file's whatever it
-    /// holds; the format picks the route once on, and every model but Qwen4-35B-A3B keeps BF16.
+    /// NVFP4 file; GitHub #971: and gives a trellis file the route the leaf runs INT8 on compute
+    /// capability 8 to 11 and BF16 elsewhere, unless the format names FP8, which stays BF16;
+    /// `bf16` and `fp8` are the file's whatever it holds; the format picks the route once on, and
+    /// every model but Qwen4-35B-A3B keeps BF16.
     #[test]
-    fn the_dense_switchs_auto_is_on_for_an_nvfp4_file_alone() {
-        use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};
+    fn the_dense_switchs_auto_is_on_for_an_nvfp4_file_and_by_the_card_for_a_trellis_one() {
+        use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8, Int8Below12};
         use PrefillDenseSwitch as Switch;
         let qwen4 = ModelFamily::Qwen4_35bA3b;
         assert_eq!(Switch::default(), Switch::Auto);
@@ -648,7 +667,11 @@ mod tests {
         let auto = PrefillDenseFormat::Auto;
         assert_eq!(Switch::Auto.route(auto, qwen4, ClassSet::Nvfp4), Auto, "on, the card's format");
         assert_eq!(Switch::Auto.route(PrefillDenseFormat::Int8, qwen4, ClassSet::Nvfp4), Int8);
-        assert_eq!(Switch::Auto.route(auto, qwen4, ClassSet::Trellis), Bf16, "off on a trellis file");
+        assert_eq!(Switch::Auto.route(auto, qwen4, ClassSet::Trellis), Int8Below12, "a trellis file: by the card");
+        assert_eq!(Switch::Auto.route(PrefillDenseFormat::Int8, qwen4, ClassSet::Trellis), Int8Below12, "INT8 named changes nothing");
+        assert_eq!(Switch::Auto.route(PrefillDenseFormat::Fp8, qwen4, ClassSet::Trellis), Bf16, "FP8 is not the default's");
+        assert_eq!(Switch::Bf16.route(auto, qwen4, ClassSet::Trellis), Bf16, "named off");
+        assert_eq!((Int8Below12.abi_code(), Int8Below12.as_str()), (4, "int8-below-12"));
         assert_eq!(Switch::Bf16.route(auto, qwen4, ClassSet::Nvfp4), Bf16);
         assert_eq!(Switch::Fp8.route(auto, qwen4, ClassSet::Trellis), Auto);
         assert_eq!(Switch::Fp8.route(PrefillDenseFormat::Fp8, qwen4, ClassSet::Trellis), Fp8);

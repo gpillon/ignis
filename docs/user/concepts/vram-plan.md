@@ -50,6 +50,7 @@ include:
   inputs, an FP16 row for each of a chunk's tokens' 8 experts: 64 MiB at its
   2,048-token chunk, and under
   [`--model-prefill-dense-activations fp8`](../configuration/context-and-speculation.md)
+  (the trellis file's default on an RTX 30 or RTX 40 card, from 0.12.0)
   a chunk's activations in FP8 at its widest input: 8.4 MB at 2,048 tokens, and when
   they run INT8 by INT8 the integer GEMM's split workspace beside them, 128 KiB an SM:
   22.3 MB on the RTX 5090, 4.7 MB on a 36-SM card, which the shared expert's own

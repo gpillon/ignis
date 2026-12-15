@@ -162,17 +162,18 @@ impl SpeedOptions {
     }
 
     /// GitHub #944: the group as a load of a file reports it, once the file's
-    /// dense route is resolved (`resolved`, the one value the load runs):
-    /// the dense option, left `auto` by every source, says that route, with
-    /// the file's default as its source and 8-bit as on. A value any source
-    /// wrote stays as it is.
+    /// dense route is resolved (`resolved`, the one value the load runs, as
+    /// the card runs it: `ignis_core::model_load::prefill_dense_route_run`,
+    /// GitHub #971): the dense option, left `auto` by every source, says
+    /// that route, with the file's default as its source and 8-bit as on. A
+    /// value any source wrote stays as it is.
     pub fn resolved_dense(mut self, resolved: ignis_core::PrefillDenseActivations) -> Self {
         use ignis_core::PrefillDenseActivations as Route;
         for option in self.options.iter_mut().filter(|option| option.key == "model.prefill_dense_activations" && option.value == "auto") {
             option.value = match resolved {
                 Route::Bf16 => "bf16",
                 Route::Fp8 | Route::Auto => "fp8",
-                Route::Int8 => "int8",
+                Route::Int8 | Route::Int8Below12 => "int8",
             }
             .to_owned();
             option.on = resolved != Route::Bf16;

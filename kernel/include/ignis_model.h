@@ -363,6 +363,11 @@ enum ignis_prefill_dense_activations {
    * converts its matrix's copy from the FP8 codes into its own workspace (workspace_bytes; the
    * shared expert's on activation_bytes), where a load held every copy on trellis_dense_bytes. */
   IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8 = 3,
+  /* GitHub #971: INT8 (3) on a card of compute capability 8 to 11 (the RTX 30 and RTX 40 cards, where
+   * it is the one full-rate form and holds the prompt's KLD inside the quality rule beside the W8A8
+   * experts and the INT8 mixes), BF16 (0) on any other: a trellis file's default. Never refused for
+   * the card. */
+  IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12 = 4,
 };
 
 /* GitHub #949 (the review of spec #954): whether a Qwen4-35B-A3B load's listed prompt calls attend
@@ -1110,6 +1115,12 @@ uint32_t ignis_model_gdn_prefill(const struct ignis_model *model);
  * card's launch plan, the measurement switch IGNIS_FN_PROMPT_UNION winning where set, a card below compute
  * capability 12.0 one row at a time), asked before the load for its configuration line. */
 int32_t ignis_model_prefill_attention_pairs_here(uint32_t option);
+
+/* GitHub #971: the route a Qwen4-35B-A3B load of `option` (enum ignis_prefill_dense_activations) runs
+ * its dense prompt products on, on the current device: IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, _FP8 or
+ * _INT8, the load's own choice (AUTO and INT8_BELOW_12 by the card's compute capability), asked before
+ * the load for its configuration line. BF16 for a code the load refuses. */
+uint32_t ignis_model_prefill_dense_route_here(uint32_t option);
 
 /* The attention route a loaded 27B's decode and verify rounds run (enum
  * ignis_hq_decode_attention; GitHub #572): what the load decided, which every

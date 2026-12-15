@@ -69,9 +69,10 @@ Qwen4-35B-A3B was started with `--model-prefill-dense-activations fp8` and
 `--model-prefill-dense-format fp8` on a
 card other than an RTX 50 or RTX PRO card (compute capability 12.0), whose FP8
 tensor cores the option's GEMM runs on. The load is refused before it serves.
-Unset the option, or name `bf16`: the prompt then runs as it does by default.
-With the format left at `auto` the load starts on such a card, and the prompt
-runs INT8 by INT8 instead, the card's full-rate form.
+Unset the format: the load then starts on such a card, and the prompt runs
+INT8 by INT8 instead, the card's full-rate form (from 0.12.0 the trellis
+file's default there, with neither field named).
+`--model-prefill-dense-activations bf16` keeps BF16 activations.
 On the 27B and Flash-Next a named value is refused before the load instead,
 naming the option and the model, whatever the card: the option is
 Qwen4-35B-A3B's alone.

@@ -957,19 +957,20 @@ fn qwen4_routes(config: &Config, experts: ClassSet) -> (PrefillDenseActivations,
 }
 
 /// GitHub #944 (spec #937's default set): with nothing named, a trellis
-/// file's prompt reads its dense products on BF16 activations and an NVFP4
+/// file's prompt reads its dense products on the route the leaf runs INT8 on
+/// compute capability 8 to 11 and BF16 elsewhere (GitHub #971) and an NVFP4
 /// file's on 8-bit ones (the card's format), and both hand the
 /// hyper-connection mixes `auto`, which the leaf runs FP8 on compute
 /// capability 12 and, from GitHub #971, INT8 on 8 to 11; the codes are the
 /// ones the leaf reads.
 #[test]
-fn the_default_set_is_hc_auto_on_both_files_and_dense_8_bit_on_nvfp4_alone() {
+fn the_default_set_is_hc_auto_on_both_files_and_dense_8_bit_on_nvfp4_and_by_the_card_on_trellis() {
     let defaults = config(&[]);
     let trellis = qwen4_routes(&defaults, ClassSet::Trellis);
     let nvfp4 = qwen4_routes(&defaults, ClassSet::Nvfp4);
-    assert_eq!(trellis, (PrefillDenseActivations::Bf16, PrefillHcActivations::Auto));
+    assert_eq!(trellis, (PrefillDenseActivations::Int8Below12, PrefillHcActivations::Auto));
     assert_eq!(nvfp4, (PrefillDenseActivations::Auto, PrefillHcActivations::Auto));
-    assert_eq!((trellis.0.abi_code(), trellis.1.abi_code()), (0, 4), "the trellis file's codes");
+    assert_eq!((trellis.0.abi_code(), trellis.1.abi_code()), (4, 4), "the trellis file's codes");
     assert_eq!((nvfp4.0.abi_code(), nvfp4.1.abi_code()), (2, 4), "the NVFP4 file's codes");
     let named = config(&["--model-prefill-dense-activations", "bf16", "--model-prefill-hc-activations", "bf16"]);
     assert_eq!(qwen4_routes(&named, ClassSet::Nvfp4), (PrefillDenseActivations::Bf16, PrefillHcActivations::Bf16), "named off");
@@ -1088,12 +1089,21 @@ fn the_prefill_dense_activations_are_qwen4s_and_refuse_the_other_models() {
 fn the_prefill_dense_format_picks_the_route_the_switch_turns_on() {
     use PrefillDenseActivations::{Auto, Bf16, Fp8, Int8};
     assert_eq!(config(&[]).prefill_dense_format, PrefillDenseFormat::Auto);
-    assert_eq!(qwen4_routes(&config(&[]), ClassSet::Trellis).0, Bf16, "nothing named: a trellis file's BF16 prompt");
+    assert_eq!(
+        qwen4_routes(&config(&[]), ClassSet::Trellis).0,
+        PrefillDenseActivations::Int8Below12,
+        "nothing named: a trellis file's INT8 on compute capability 8 to 11, BF16 elsewhere"
+    );
     let route = |args: &[&str]| qwen4_routes(&config(args), ClassSet::Trellis).0;
     assert_eq!(route(&["--model-prefill-dense-activations", "fp8"]), Auto, "on, the format unnamed");
     assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "fp8"]), Fp8);
     assert_eq!(route(&["--model-prefill-dense-activations", "fp8", "--model-prefill-dense-format", "INT8"]), Int8);
-    assert_eq!(route(&["--model-prefill-dense-format", "int8"]), Bf16, "the format alone does not turn 8-bit on");
+    assert_eq!(
+        route(&["--model-prefill-dense-format", "int8"]),
+        PrefillDenseActivations::Int8Below12,
+        "the format alone does not turn 8-bit on: the file's default stays"
+    );
+    assert_eq!(route(&["--model-prefill-dense-format", "fp8"]), Bf16, "nor does FP8, which the file's default is not");
     let env = env_map(&[("IGNIS_MODEL_PREFILL_DENSE_FORMAT", "fp8")]);
     let from_env = expect_config(resolve(&[], env).expect("resolve"));
     assert_eq!(from_env.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_format, PrefillDenseFormat::Fp8);
@@ -1305,7 +1315,9 @@ fn the_switch_off_loads_every_model_as_before() {
         let before = crate::runtime::EngineShape::from(&config(&[]).for_family(family).unwrap());
         let off = crate::runtime::EngineShape::from(&config(&["--speed-options", "off"]).for_family(family).unwrap());
         assert_eq!(off, before, "{family:?}");
-        assert_eq!(before.prompt_activations(family, ClassSet::Trellis).0, PrefillDenseActivations::Bf16, "{family:?}");
+        // GitHub #971: Qwen4-35B-A3B's trellis file takes the route the card decides, the others BF16.
+        let dense = if family == ModelFamily::Qwen4_35bA3b { PrefillDenseActivations::Int8Below12 } else { PrefillDenseActivations::Bf16 };
+        assert_eq!(before.prompt_activations(family, ClassSet::Trellis).0, dense, "{family:?}");
     }
 }
 

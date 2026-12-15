@@ -387,16 +387,16 @@ config_group! {
         /// projections and the attention's q and o) and the shared expert's
         /// gate, up and down; `bf16`, the FP8 weights times BF16
         /// activations; `auto`, the default (GitHub #944), `fp8` on the
-        /// NVFP4 file and `bf16` on the trellis file, whose prompt with them
-        /// beside its W8A8 experts goes past the quality rule.
+        /// NVFP4 file; on the trellis file `bf16` on a card of compute
+        /// capability 12.0 (the RTX 50 and RTX PRO cards), where on FP8
+        /// beside its W8A8 experts the prompt goes past the quality rule,
+        /// and 8-bit on one of 8.0 to 11 (the RTX 30 and RTX 40 cards,
+        /// GitHub #971), INT8 by INT8, inside the rule beside the INT8
+        /// mixes with both operands coded after a rotation: on an RTX 3090
+        /// the first token of a 16K prompt 35% sooner, the writing held.
         /// `prefill_dense_format` picks the 8-bit format: by default FP8 on
-        /// a card of compute capability 12.0 (the RTX 50 and RTX PRO cards)
-        /// and INT8 by INT8 below it (the RTX 30 and RTX 40 cards, where on
-        /// the trellis file it is inside the quality rule beside the INT8
-        /// mixes, both operands coded after a rotation; on an RTX 3090,
-        /// with the copies a load held before each call made its own, it
-        /// wrote 5% slower for a first token 25 to 28% sooner). 8-bit
-        /// moves the
+        /// a card of compute capability 12.0 and INT8 by INT8 below it.
+        /// 8-bit moves the
         /// prompt's bits, and with them the answer's; the decode and verify
         /// rounds and the MTP head keep BF16 either way.
         /// `--speed-options on` turns `fp8` on on compute capability 12.0

@@ -760,7 +760,8 @@ void fn_linear_arm() {
 }
 
 // Which loads run INT8 (flash_next_internal.h's prompt_route_is_int8): INT8 named on any card, auto
-// below compute capability 12; never a load that runs FP8.
+// below compute capability 12, a trellis file's default (GitHub #971) on 8 to 11 alone; never a load
+// that runs FP8. And ignis_model_prefill_dense_route_here says this card's route of each code.
 void route_arm() {
   namespace fn = ignis::flash_next;
   std::printf("the INT8 route's selection\n");
@@ -772,12 +773,30 @@ void route_arm() {
                 {IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, 8, false},  {IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, 12, false},
                 {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 8, true},  {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 9, true},
                 {IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO, 12, false}, {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, 8, true},
-                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, 12, true}};
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8, 12, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, 8, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, 9, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, 11, true},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, 12, false},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, 13, false},
+                {IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, 0, false}};
   for (const auto &r : routes) {
     const std::string label = "route code " + std::to_string(r.code) + " on compute capability " + std::to_string(r.major);
     check(fn::prompt_route_is_int8(r.code, r.major) == r.int8, label + (r.int8 ? " runs INT8" : " does not run INT8"));
     check(!(fn::prompt_route_is_int8(r.code, r.major) && fn::prompt_route_is_fp8(r.code, r.major)),
           label + ": INT8 and FP8 are never both on");
+  }
+  check(!fn::prompt_route_is_fp8(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, 12),
+        "a trellis file's default runs no FP8 on compute capability 12");
+  int device = 0, major = 0;
+  if (cudaGetDevice(&device) == cudaSuccess) (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+  for (uint32_t code = 0; code <= IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12 + 1; ++code) {
+    const uint32_t want = fn::prompt_route_is_fp8(code, major)    ? IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8
+                          : fn::prompt_route_is_int8(code, major) ? IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8
+                                                                  : IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16;
+    check(ignis_model_prefill_dense_route_here(code) == want,
+          "this card (compute capability " + std::to_string(major) + ") is told route " + std::to_string(want) + " for code " +
+              std::to_string(code) + ": got " + std::to_string(ignis_model_prefill_dense_route_here(code)));
   }
 }
 

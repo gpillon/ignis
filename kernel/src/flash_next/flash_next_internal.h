@@ -326,13 +326,17 @@ inline bool prompt_route_is_fp8(uint32_t code, int compute_major) {
 // GitHub #942: whether a prompt load's 8-bit activations run INT8 by INT8 (int8_prompt.h, the dense
 // prefill's integer GEMM, which every card from compute capability 8.6 runs at full rate): INT8 (3)
 // named, on any card, the RTX 5090 included, and AUTO (2) below compute capability 12 (the RTX 30
-// and RTX 40 cards, where FP8 has no full-rate form).
+// and RTX 40 cards, where FP8 has no full-rate form). GitHub #971: INT8_BELOW_12 (4), a trellis
+// file's default, on compute capability 8 to 11 alone; on any other card, and on one whose capability
+// is not read, it runs neither route: BF16.
 inline bool prompt_route_is_int8(uint32_t code, int compute_major) {
   switch (code) {
     case IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8:
       return true;
     case IGNIS_PREFILL_DENSE_ACTIVATIONS_AUTO:
       return compute_major != 12;
+    case IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12:
+      return compute_major >= 8 && compute_major < 12;
     default:
       return false;
   }

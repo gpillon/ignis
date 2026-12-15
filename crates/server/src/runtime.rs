@@ -458,8 +458,9 @@ impl EngineShape {
     /// leaf, from a file whose routed experts are `experts` (GitHub #944,
     /// spec #937's default set): its dense products' route
     /// ([`ignis_core::PrefillDenseSwitch::route`]: `auto` turns 8-bit on for
-    /// an NVFP4 file alone) and the hyper-connection mixes' field, which the
-    /// leaf resolves by the card. A model without them crosses BF16 and
+    /// an NVFP4 file and, from GitHub #971, gives a trellis file the route
+    /// the leaf runs INT8 on compute capability 8 to 11) and the
+    /// hyper-connection mixes' field, which the leaf resolves by the card. A model without them crosses BF16 and
     /// [`ignis_core::PrefillHcActivations::Follow`], the codes it reads as
     /// none.
     pub fn prompt_activations(
@@ -2354,10 +2355,12 @@ pub(crate) fn flash_next_load(
     };
     let cat = catalog(&plan.experts)?;
     // GitHub #944: the prompt routes the plan and the load both cross, made once from the file's
-    // experts (`auto` turns the dense products' 8-bit activations on for an NVFP4 file alone).
+    // experts (`auto` turns the dense products' 8-bit activations on for an NVFP4 file, and from
+    // GitHub #971 for a trellis file on a card of compute capability 8 to 11).
     let prompt_activations = shape.prompt_activations(family, cat.class_set());
-    // The start line, the metric and the Monitor say that same route, not the field's `auto`.
-    let speed_options = speed_options.resolved_dense(prompt_activations.0);
+    // The start line, the metric and the Monitor say that same route as this card runs it (the
+    // leaf's own choice, asked once), not the field's `auto`.
+    let speed_options = speed_options.resolved_dense(ignis_core::model_load::prefill_dense_route_run(prompt_activations.0));
     // GitHub #949: and the pairs, as the card's plan makes them (the leaf's own choice, asked once).
     let speed_options = speed_options.resolved_pairs(ignis_core::model_load::prefill_attention_pairs_run(shape.prefill_attention_pairs));
     speed_options.log();

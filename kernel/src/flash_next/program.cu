@@ -1170,6 +1170,17 @@ int32_t prompt_union_rows_for(uint32_t option, int32_t union_switch, bool full_r
   return !full_rate ? 0 : union_switch < 0 ? by_option : union_switch;
 }
 
+// The current device's compute capability major, 0 where it is not read: what the prompt routes that
+// follow the card are decided by (prompt_route_is_fp8, prompt_route_is_int8), at a load and for
+// ignis_model_prefill_dense_route_here.
+int compute_major_here() {
+  int device = 0, major = 0;
+  if (cudaGetDevice(&device) == cudaSuccess) {
+    (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+  }
+  return major;
+}
+
 // GitHub #951: the measurement switch IGNIS_PREFILL_GRAPHS=0 runs every prompt chunk eagerly
 // (prefill_graph.h), the same kernels on the same arguments, for a comparison graphed against
 // eager; unset or 1, the chunks of a graphed shape run as graphs.
@@ -1420,9 +1431,9 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
   // GitHub #880: FP8 activations for a prompt chunk's dense matrices, Qwen4-35B-A3B's alone: they move
   // bits, and Flash-Next keeps its bits until its quality checks run on them.
   if (options != nullptr && options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16) {
-    if (options->prefill_dense_activations > IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8) {
+    if (options->prefill_dense_activations > IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12) {
       *error = "prefill_dense_activations " + std::to_string(options->prefill_dense_activations) +
-               " is none of BF16 (0), FP8 (1), auto (2) or INT8 (3)";
+               " is none of BF16 (0), FP8 (1), auto (2), INT8 (3) or INT8 below compute capability 12 (4)";
       return nullptr;
     }
     if (fn->g.hidden != kQwen4Heads.hidden || fn->g.q_heads != kQwen4Heads.q_heads) {
@@ -1432,12 +1443,10 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     }
     // GitHub #941: the route by the card's capability (flash_next_internal.h's prompt_route_is_fp8):
     // FP8 named runs, and a card with no image of the GEMM refuses it by name at the prepare below.
-    int device = 0, compute_major = 0;
-    if (cudaGetDevice(&device) == cudaSuccess) {
-      (void)cudaDeviceGetAttribute(&compute_major, cudaDevAttrComputeCapabilityMajor, device);
-    }
+    const int compute_major = compute_major_here();
     fn->prompt_fp8 = prompt_route_is_fp8(options->prefill_dense_activations, compute_major);
-    // GitHub #942: INT8 named, or auto below compute capability 12 (prompt_route_is_int8).
+    // GitHub #942: INT8 named, or auto below compute capability 12 (prompt_route_is_int8); GitHub
+    // #971: or a trellis file's default on compute capability 8 to 11.
     fn->prompt_int8 = prompt_route_is_int8(options->prefill_dense_activations, compute_major);
     // The shared expert joins the matrices unless the measurement switch IGNIS_PREFILL_SHARED_FP8, read
     // at each such load (process_environment.h), holds it at BF16: `0`; unset or `1`, it joins them.
@@ -3096,4 +3105,13 @@ extern "C" int32_t ignis_model_prefill_attention_pairs_here(uint32_t option) {
     // the load refuses a value the switch does not know, by name
   }
   return ignis::flash_next::prompt_union_rows_for(option, union_switch, ignis::full_rate::f32_accumulate_here()) > 1 ? 1 : 0;
+}
+
+// GitHub #971: the route a Qwen4-35B-A3B load of `option` runs its dense prompt products on, on the
+// current device (declared in ignis_model.h), from the resolvers the load reads.
+extern "C" uint32_t ignis_model_prefill_dense_route_here(uint32_t option) {
+  const int major = ignis::flash_next::compute_major_here();
+  return ignis::flash_next::prompt_route_is_fp8(option, major)    ? IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8
+         : ignis::flash_next::prompt_route_is_int8(option, major) ? IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8
+                                                                   : IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16;
 }

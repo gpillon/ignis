@@ -334,6 +334,8 @@ pub(crate) mod ffi {
 
         pub fn ignis_model_prefill_attention_pairs_here(option: u32) -> i32;
 
+        pub fn ignis_model_prefill_dense_route_here(option: u32) -> u32;
+
         pub fn ignis_model_hq_decode_attention(model: *const IgnisModel) -> u32;
 
         pub fn ignis_model_extended_attention(model: *const IgnisModel) -> u32;
@@ -372,6 +374,17 @@ pub struct Model {
 /// in pairs, as the leaf will decide it at load (the card's plan for `auto`), asked before the load.
 pub fn prefill_attention_pairs_run(option: PrefillAttentionPairs) -> bool {
     unsafe { ffi::ignis_model_prefill_attention_pairs_here(option.abi_code()) == 1 }
+}
+
+/// GitHub #971: the route a Qwen4-35B-A3B load of `route` runs its dense prompt products on, on the current
+/// device, as the leaf will decide it at load: BF16, FP8 or INT8, the two routes that follow the card
+/// ([`PrefillDenseActivations::Auto`], [`PrefillDenseActivations::Int8Below12`]) resolved. Asked before the load.
+pub fn prefill_dense_route_run(route: PrefillDenseActivations) -> PrefillDenseActivations {
+    match unsafe { ffi::ignis_model_prefill_dense_route_here(route.abi_code()) } {
+        1 => PrefillDenseActivations::Fp8,
+        3 => PrefillDenseActivations::Int8,
+        _ => PrefillDenseActivations::Bf16,
+    }
 }
 
 impl Model {

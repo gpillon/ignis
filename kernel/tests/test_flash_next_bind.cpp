@@ -940,9 +940,17 @@ int main() {
                 automatic.workspace_bytes == by_card.workspace_bytes,
             "auto prompt activations plan " + std::string(major == 12 ? "FP8's" : "INT8's") + " lines on compute capability " +
                 std::to_string(major) + ": \"" + auto_plan + "\"");
-      const std::string four = activations(4, &odd);
-      check(four.find("prefill_dense_activations 4") != std::string::npos,
-            "a prompt activation value past INT8 is refused by name: got \"" + four + "\"");
+      // GitHub #971: a trellis file's default, INT8 on compute capability 8 to 11 and BF16 on any other.
+      ignis_model_reservations below{};
+      const std::string below_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_INT8_BELOW_12, &below);
+      const ignis_model_reservations &below_card = major >= 8 && major < 12 ? int8 : bf16;
+      check(below_plan == "(planned)" && below.trellis_dense_bytes == below_card.trellis_dense_bytes &&
+                below.workspace_bytes == below_card.workspace_bytes && below.activation_bytes == below_card.activation_bytes,
+            "INT8 below compute capability 12 plans " + std::string(major >= 8 && major < 12 ? "INT8's" : "BF16's") +
+                " lines on compute capability " + std::to_string(major) + ": \"" + below_plan + "\"");
+      const std::string past_dense = activations(5, &odd);
+      check(past_dense.find("prefill_dense_activations 5") != std::string::npos,
+            "a prompt activation value past the last is refused by name: got \"" + past_dense + "\"");
       // GitHub #856: the measurement switch IGNIS_FN_FIXED_SLOTS is a Flash-Next program's: a value
       // it does not know refuses Qwen4-35B-A3B's plan by name, and the 27B, which never reads it,
       // plans as if it were unset.

@@ -117,4 +117,5 @@ no rotation, so the kernels' own share is below 2.65 ms.
 
 - [#971](https://github.com/gpillon/ignis/issues/971): the dense matrices and the shared expert on INT8 timed on an
   RTX 30 card as they are now, a long prompt's first token, a short turn's after a reused prefix, and the writing with
-  every expert in its place; then whether they join such a card's default.
+  every expert in its place: [timed on a rented RTX 3090](2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md), and
+  the default there since.
