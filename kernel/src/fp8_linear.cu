@@ -435,19 +435,41 @@ Segments one_segment(Fp8Weight w, uint32_t rows, void *y) {
 
 // ---- MMA route ------------------------------------------------------------------------------
 
-constexpr int kBM = 128;     // tokens per CTA
-constexpr int kBN = 128;     // output columns per CTA (MODE 1: 64 gate + 64 up)
-static_assert(kBM == ignis::launch_plan::kFp8LinearPortableTokens && kBN == ignis::launch_plan::kFp8LinearPortableOutputs,
-              "the portable form's CTA, as its launch plan reads it (launch_plan.h)");
+// GitHub #971: the portable form's tiles, the tiled form's three (launch_plan.h's kFp8LinearTile*): tokens
+// (BM) x outputs (BN) a CTA on WM x WN warps. Every output is the same chain on each -- acc = 0, then for k =
+// 0, 32, ..: the two mma.m16n8k16 of the stage, its A fragment from ldmatrix and its B pair widened from the
+// codes as below, then acc * scale and the output's rounding -- so the same bits; only which warp of which
+// CTA runs it differs. The 128 x 128 tile is the form of before, one CTA an SM (the SwiGLU epilogue's tile
+// sizes its shared memory), and the SwiGLU form's only tile; the smaller ones run single products.
+template <int BM_, int BN_, int WM_, int WN_, int STAGES_> struct MmaTile {
+  static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_;
+  static constexpr int THREADS = WM * WN * 32;
+  static constexpr int WARP_M = BM / WM, WARP_N = BN / WN;
+  static constexpr int MI = WARP_M / 16, NI = WARP_N / 8;
+  static_assert(WARP_M % 16 == 0 && WARP_N % 8 == 0 && MI >= 1 && NI >= 1, "a warp tile is m16 x n8 tiles");
+};
+using MmaTile128 = MmaTile<128, 128, 2, 4, 3>;
+using MmaTile64 = MmaTile<64, 64, 2, 2, 4>;
+using MmaTile32 = MmaTile<32, 64, 2, 2, 4>;
+static_assert(MmaTile128::BM == ignis::launch_plan::kFp8LinearPortableTokens &&
+                  MmaTile128::BN == ignis::launch_plan::kFp8LinearPortableOutputs,
+              "the portable form's widest CTA, as its launch plan reads it (launch_plan.h)");
+static_assert(MmaTile128::BM == ignis::launch_plan::kFp8LinearTileTokens[ignis::launch_plan::kFp8LinearTile128x128] &&
+                  MmaTile128::BN == ignis::launch_plan::kFp8LinearTileOutputs[ignis::launch_plan::kFp8LinearTile128x128] &&
+                  MmaTile64::BM == ignis::launch_plan::kFp8LinearTileTokens[ignis::launch_plan::kFp8LinearTile64x64] &&
+                  MmaTile64::BN == ignis::launch_plan::kFp8LinearTileOutputs[ignis::launch_plan::kFp8LinearTile64x64] &&
+                  MmaTile32::BM == ignis::launch_plan::kFp8LinearTileTokens[ignis::launch_plan::kFp8LinearTile32x64] &&
+                  MmaTile32::BN == ignis::launch_plan::kFp8LinearTileOutputs[ignis::launch_plan::kFp8LinearTile32x64],
+              "the portable form's tiles, as its launch plan picks them (launch_plan.h's fp8_linear_portable_tile)");
+static_assert(MmaTile128::THREADS == 256, "the 128 x 128 tile's eight warps, as before #971");
 constexpr int kBK = 32;      // inputs per stage
-constexpr int kStages = 3;
 constexpr int kAPad = kBK + 8;   // BF16 per A row in shared memory
 constexpr int kBPad = kBK + 16;  // code bytes per B row in shared memory
 
-struct MmaSmem {
-  __nv_bfloat16 a[kStages][kBM][kAPad];
-  uint8_t b[kStages][kBN][kBPad];
-};
+// A tile's stage in shared memory: its A rows (BF16) then its B rows (codes).
+template <class T> __host__ __device__ constexpr size_t mma_stage_bytes() {
+  return static_cast<size_t>(T::BM) * kAPad * sizeof(__nv_bfloat16) + static_cast<size_t>(T::BN) * kBPad;
+}
 
 __device__ __forceinline__ void cp_async16_zfill(void *smem, const void *gmem, bool valid) {
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -462,18 +484,28 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void *smem) 
                : "r"(s));
 }
 
-template <int MODE>
-__global__ void __launch_bounds__(256) fp8_mma_kernel(const __nv_bfloat16 *__restrict__ x, int tokens, int rows,
-                                                      int cols, Fp8Weight w0, Fp8Weight w1, void *y, int y_f32) {
+template <int MODE, class T = MmaTile128>
+__global__ void __launch_bounds__(T::THREADS) fp8_mma_kernel(const __nv_bfloat16 *__restrict__ x, int tokens, int rows,
+                                                             int cols, Fp8Weight w0, Fp8Weight w1, void *y, int y_f32) {
+  static_assert(MODE == 0 || (T::BM == 128 && T::BN == 128 && T::THREADS == 256),
+                "the SwiGLU form runs on the 128 x 128 tile alone: its epilogue meets gate and up in its shared memory");
+  constexpr int kBM = T::BM, kBN = T::BN, kStages = T::STAGES, kThreads = T::THREADS;
+  static_assert(kBM * 4 % kThreads == 0 && kBN * 2 % kThreads == 0, "a stage's chunks spread evenly over the threads");
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  MmaSmem &sm = *reinterpret_cast<MmaSmem *>(smem_raw);
+  auto a_at = [&](int stage, int row, int col) {
+    return reinterpret_cast<__nv_bfloat16 *>(smem_raw + stage * mma_stage_bytes<T>()) + row * kAPad + col;
+  };
+  auto b_at = [&](int stage, int row, int col) {
+    return smem_raw + stage * mma_stage_bytes<T>() + static_cast<size_t>(kBM) * kAPad * sizeof(__nv_bfloat16) + row * kBPad +
+           col;
+  };
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int warp_m = warp >> 2;  // 0..1: 64 tokens each
-  const int warp_n = warp & 3;   // 0..3: 32 columns each
+  const int warp_m = warp / T::WN;  // T::WARP_M tokens each
+  const int warp_n = warp % T::WN;  // T::WARP_N columns each
   const int m0 = blockIdx.y * kBM;
-  // Output column block: MODE 0 covers weight rows [n0, n0 + 128); MODE 1 covers gate rows
+  // Output column block: MODE 0 covers weight rows [n0, n0 + kBN); MODE 1 covers gate rows
   // [n0, n0 + 64) as tile columns 0..63 and up rows [n0, n0 + 64) as 64..127.
   const int n0 = blockIdx.x * (MODE == 0 ? kBN : kBN / 2);
 
@@ -491,26 +523,28 @@ __global__ void __launch_bounds__(256) fp8_mma_kernel(const __nv_bfloat16 *__res
   };
 
   auto load_stage = [&](int stage, int k0) {
-    // A: 128 rows x 64 bytes = 512 chunks of 16 bytes, two per thread.
+    // A: kBM rows x 64 bytes, 16-byte chunks, every thread the same number of them.
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const int chunk = tid + i * 256;
+    for (int i = 0; i < kBM * 4 / kThreads; ++i) {
+      const int chunk = tid + i * kThreads;
       const int row = chunk >> 2;
       const int part = chunk & 3;
       const bool valid = m0 + row < tokens;
       const __nv_bfloat16 *src = x + static_cast<size_t>(valid ? m0 + row : 0) * cols + k0 + part * 8;
-      cp_async16_zfill(&sm.a[stage][row][part * 8], src, valid);
+      cp_async16_zfill(a_at(stage, row, part * 8), src, valid);
     }
-    // B: 128 rows x 32 code bytes = 256 chunks of 16 bytes, one per thread.
-    {
-      const int row = tid >> 1;
-      const int part = tid & 1;
+    // B: kBN rows x 32 code bytes.
+#pragma unroll
+    for (int i = 0; i < kBN * 2 / kThreads; ++i) {
+      const int chunk = tid + i * kThreads;
+      const int row = chunk >> 1;
+      const int part = chunk & 1;
       const uint8_t *r = b_row_ptr(row);
-      cp_async16_zfill(&sm.b[stage][row][part * 16], r != nullptr ? r + k0 + part * 16 : w0.codes, r != nullptr);
+      cp_async16_zfill(b_at(stage, row, part * 16), r != nullptr ? r + k0 + part * 16 : w0.codes, r != nullptr);
     }
   };
 
-  float acc[4][4][4] = {};
+  float acc[T::MI][T::NI][4] = {};
   const int k_steps = cols / kBK;
 #pragma unroll
   for (int s = 0; s < kStages - 1; ++s) {
@@ -526,21 +560,21 @@ __global__ void __launch_bounds__(256) fp8_mma_kernel(const __nv_bfloat16 *__res
     const int st = ks % kStages;
 #pragma unroll
     for (int kk = 0; kk < kBK; kk += 16) {
-      uint32_t af[4][4];
+      uint32_t af[T::MI][4];
 #pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        const int r = warp_m * 64 + mi * 16 + (lane & 15);
+      for (int mi = 0; mi < T::MI; ++mi) {
+        const int r = warp_m * T::WARP_M + mi * 16 + (lane & 15);
         const int c = kk + (lane >> 4) * 8;
-        ldmatrix_x4(af[mi], &sm.a[st][r][c]);
+        ldmatrix_x4(af[mi], a_at(st, r, c));
       }
 #pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const int n = warp_n * 32 + ni * 8 + (lane >> 2);
+      for (int ni = 0; ni < T::NI; ++ni) {
+        const int n = warp_n * T::WARP_N + ni * 8 + (lane >> 2);
         const int k = kk + 2 * (lane & 3);
-        const uint32_t b0 = e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t *>(&sm.b[st][n][k]));
-        const uint32_t b1 = e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t *>(&sm.b[st][n][k + 8]));
+        const uint32_t b0 = e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t *>(b_at(st, n, k)));
+        const uint32_t b1 = e4m3x2_to_bf16x2(*reinterpret_cast<const uint16_t *>(b_at(st, n, k + 8)));
 #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) mma_bf16(acc[mi][ni], af[mi], b0, b1);
+        for (int mi = 0; mi < T::MI; ++mi) mma_bf16(acc[mi][ni], af[mi], b0, b1);
       }
     }
   }
@@ -551,16 +585,16 @@ __global__ void __launch_bounds__(256) fp8_mma_kernel(const __nv_bfloat16 *__res
   const int c = lane & 3;
   if (MODE == 0) {
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      const int col = n0 + warp_n * 32 + ni * 8 + 2 * c;
+    for (int ni = 0; ni < T::NI; ++ni) {
+      const int col = n0 + warp_n * T::WARP_N + ni * 8 + 2 * c;
       if (col >= rows) continue;
       const float s0 = __bfloat162float(w0.scales[col]);
       const float s1 = __bfloat162float(w0.scales[col + 1]);
 #pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
+      for (int mi = 0; mi < T::MI; ++mi) {
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
-          const int t = m0 + warp_m * 64 + mi * 16 + g + hh * 8;
+          const int t = m0 + warp_m * T::WARP_M + mi * 16 + g + hh * 8;
           if (t >= tokens) continue;
           const float v0 = acc[mi][ni][2 * hh] * s0;
           const float v1 = acc[mi][ni][2 * hh + 1] * s1;
@@ -581,24 +615,24 @@ __global__ void __launch_bounds__(256) fp8_mma_kernel(const __nv_bfloat16 *__res
     // Gate and up of one output sit in different warps: meet in shared memory.
     float *tile = reinterpret_cast<float *>(smem_raw);  // [128][129]
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      const int j = warp_n * 32 + ni * 8 + 2 * c;
+    for (int ni = 0; ni < T::NI; ++ni) {
+      const int j = warp_n * T::WARP_N + ni * 8 + 2 * c;
       const int row = n0 + (j & 63);
       const Fp8Weight &w = j < 64 ? w0 : w1;
       const float s0 = row < rows ? __bfloat162float(w.scales[row]) : 0.0f;
       const float s1 = row + 1 < rows ? __bfloat162float(w.scales[row + 1]) : 0.0f;
 #pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
+      for (int mi = 0; mi < T::MI; ++mi) {
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
-          const int t = warp_m * 64 + mi * 16 + g + hh * 8;
+          const int t = warp_m * T::WARP_M + mi * 16 + g + hh * 8;
           tile[t * 129 + j] = acc[mi][ni][2 * hh] * s0;
           tile[t * 129 + j + 1] = acc[mi][ni][2 * hh + 1] * s1;
         }
       }
     }
     __syncthreads();
-    for (int i = tid; i < kBM * 64; i += 256) {
+    for (int i = tid; i < kBM * 64; i += kThreads) {
       const int t = i >> 6;
       const int j = i & 63;
       if (m0 + t >= tokens || n0 + j >= rows) continue;
@@ -608,7 +642,35 @@ __global__ void __launch_bounds__(256) fp8_mma_kernel(const __nv_bfloat16 *__res
   }
 }
 
-constexpr size_t kMmaSmem = sizeof(MmaSmem) > sizeof(float) * kBM * 129 ? sizeof(MmaSmem) : sizeof(float) * kBM * 129;
+// The 128 x 128 tile's shared memory: its stages, or the SwiGLU epilogue's [128][129] fp32 tile, the larger
+// (one CTA an SM); a smaller tile's, its stages.
+constexpr size_t kMmaSmem = MmaTile128::STAGES * mma_stage_bytes<MmaTile128>() > sizeof(float) * 128 * 129
+                                ? MmaTile128::STAGES * mma_stage_bytes<MmaTile128>()
+                                : sizeof(float) * 128 * 129;
+template <class T> constexpr size_t mma_smem() {
+  return T::BM == 128 && T::BN == 128 ? kMmaSmem : T::STAGES * mma_stage_bytes<T>();
+}
+static_assert(mma_smem<MmaTile64>() <= 48 * 1024 && mma_smem<MmaTile32>() <= 48 * 1024,
+              "the smaller tiles launch with no shared-memory attribute set");
+
+// GitHub #971: the portable form of a call on `tile` (launch_plan.h's kFp8LinearTile*): a single product's on any
+// of the three, the SwiGLU's on 128 x 128 alone (the caller's plan never names another for it).
+template <int MODE>
+void launch_portable(int32_t tile, const __nv_bfloat16 *x, uint32_t tokens, uint32_t rows, uint32_t cols, Fp8Weight w0,
+                     Fp8Weight w1, void *y, uint32_t y_f32, cudaStream_t s) {
+  namespace lp = ignis::launch_plan;
+  if (MODE != 0) tile = lp::kFp8LinearTile128x128;
+  const lp::Grid g = lp::fp8_linear_portable_tile_grid(tile, MODE != 0, rows, tokens);
+  const dim3 grid(g.x, g.y);
+  const int t = static_cast<int>(tokens), r = static_cast<int>(rows), c = static_cast<int>(cols), f = static_cast<int>(y_f32);
+  if (MODE == 0 && tile == lp::kFp8LinearTile64x64) {
+    fp8_mma_kernel<0, MmaTile64><<<grid, MmaTile64::THREADS, mma_smem<MmaTile64>(), s>>>(x, t, r, c, w0, w1, y, f);
+  } else if (MODE == 0 && tile == lp::kFp8LinearTile32x64) {
+    fp8_mma_kernel<0, MmaTile32><<<grid, MmaTile32::THREADS, mma_smem<MmaTile32>(), s>>>(x, t, r, c, w0, w1, y, f);
+  } else {
+    fp8_mma_kernel<MODE, MmaTile128><<<grid, MmaTile128::THREADS, kMmaSmem, s>>>(x, t, r, c, w0, w1, y, f);
+  }
+}
 
 // ---- the row quantizer (GitHub #341) ---------------------------------------------------------
 
@@ -773,13 +835,12 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
                        static_cast<int>(cols), w0.codes, w0.scales, y, s);
     }
   } else {
-    // GitHub #955: the portable form's grid, its launch plan's (launch_plan.h).
+    // GitHub #955: the portable form's grid, its launch plan's (launch_plan.h); GitHub #971: on the tile it
+    // picks, the same bits on each.
     ignis::launch_plan::DeviceRecord card;
     if (const char *why = ignis::launch_plan::current_device_record(&card)) return fail(std::string(op) + ": " + why);
-    const ignis::launch_plan::Grid g = ignis::launch_plan::fp8_linear_portable_grid(card, MODE != 0, rows, tokens);
-    const dim3 grid(g.x, g.y);
-    fp8_mma_kernel<MODE><<<grid, 256, kMmaSmem, s>>>(xb, static_cast<int>(tokens), static_cast<int>(rows), static_cast<int>(cols),
-                                                     w0, w1, y, static_cast<int>(y_f32));
+    launch_portable<MODE>(ignis::launch_plan::fp8_linear_portable_tile(card, MODE != 0, rows, tokens), xb, tokens, rows,
+                          cols, w0, w1, y, y_f32, s);
   }
   return check_launch(op);
 }
@@ -1001,6 +1062,24 @@ extern "C" int32_t ignis_fp8_linear_portable(const void *weight, uint32_t rows, 
     }
     const uint32_t y_f32 = y_mode == IGNIS_FP8_Y_ADD ? static_cast<uint32_t>(kGemvAdd) : y_mode;
     return launch<0>(op, w, w, rows, cols, x, tokens, y, y_f32, static_cast<cudaStream_t>(stream), false, true);
+  });
+}
+
+extern "C" int32_t ignis_fp8_linear_portable_at(const void *weight, uint32_t rows, uint32_t cols, const void *x,
+                                                uint32_t tokens, void *y, uint32_t y_mode, uint32_t tile, void *stream) {
+  const char *op = "ignis_fp8_linear_portable_at";
+  return checked(op, weight, rows, cols, x, tokens, y, y_mode, [&](Fp8Weight w) {
+    if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+      return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+    }
+    if (tile >= IGNIS_FP8_TILES) {
+      return fail(std::string(op) + ": tile " + std::to_string(tile) + " is none of the " + std::to_string(IGNIS_FP8_TILES));
+    }
+    if (require_fp8_prepared(op) != 0) return -1;
+    const uint32_t y_f32 = y_mode == IGNIS_FP8_Y_ADD ? static_cast<uint32_t>(kGemvAdd) : y_mode;
+    launch_portable<0>(static_cast<int32_t>(tile), static_cast<const __nv_bfloat16 *>(x), tokens, rows, cols, w, w, y, y_f32,
+                       static_cast<cudaStream_t>(stream));
+    return check_launch(op);
   });
 }
 

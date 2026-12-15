@@ -93,7 +93,9 @@ int32_t ignis_fp8_linear_add(const void *weight, uint32_t rows, uint32_t cols, c
                              uint32_t tokens, void *residual, void *stream);
 
 /* GitHub #822: the tensor-core route's two forms, past IGNIS_FP8_GEMV_MAX_TOKENS tokens. The portable
- * form runs every output on 128 tokens x 128 outputs a CTA, one CTA an SM, on any card. The tiled form
+ * form runs every output on 128 tokens x 128 outputs a CTA, one CTA an SM, on any card (below compute
+ * capability 12.0 a single product on 64 x 64 or 32 x 64 where 128 x 128 would leave an SM without a CTA,
+ * GitHub #971). The tiled form
  * (the sm_120a set's image alone, so cards of compute capability 12.0) runs each output's
  * instructions in the portable form's order, so the same bits, on a tile sized to the call: 128 x
  * 128 two CTAs an SM, 64 x 64 or 32 x 64 where fewer tiles would leave SMs idle. ignis_fp8_linear and
@@ -116,6 +118,12 @@ int32_t ignis_fp8_linear_portable(const void *weight, uint32_t rows, uint32_t co
                                   uint32_t tokens, void *y, uint32_t y_mode, void *stream);
 int32_t ignis_fp8_linear_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *x,
                                uint32_t tokens, void *y, uint32_t y_mode, uint32_t tile, void *stream);
+/* GitHub #971: the portable form on the named tile (one of IGNIS_FP8_TILES, the tiled form's three) on any
+ * device: below compute capability 12.0 ignis_fp8_linear and ignis_fp8_linear_add run a call past the GEMV
+ * route on the tile its plan picks among them, the same bits on each; ignis_fp8_linear_portable runs that
+ * pick too, 128 x 128 from 12.0. The tests' handle on each tile; nothing in the program calls it. */
+int32_t ignis_fp8_linear_portable_at(const void *weight, uint32_t rows, uint32_t cols, const void *x,
+                                     uint32_t tokens, void *y, uint32_t y_mode, uint32_t tile, void *stream);
 int32_t ignis_fp8_linear_tiled_here(void);
 uint64_t ignis_fp8_linear_tiled_launches(void);
 

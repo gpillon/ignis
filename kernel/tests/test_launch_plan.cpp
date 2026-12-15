@@ -168,7 +168,9 @@ void indexer_case() {
 // The dense products' 16-bit route. Its tiled form (#822) takes the largest tile no taller than twice
 // the call's tokens whose grid gives the SMs at least 0.6 CTA each, else the smallest; tiles are
 // tokens x outputs, 128 x 128, 64 x 64, 32 x 64. Its portable form runs 128 tokens x 128 outputs a
-// CTA, 64 gate and 64 up outputs in the SwiGLU form, on every card.
+// CTA, 64 gate and 64 up outputs in the SwiGLU form, from compute capability 12.0; below it (GitHub #971) a
+// single product takes the largest tile no taller than twice its tokens whose grid gives every SM a CTA, else
+// the smallest, the SwiGLU form 128 x 128 still.
 void fp8_linear_case() {
   const struct {
     const Card &card;
@@ -198,6 +200,41 @@ void fp8_linear_case() {
     expect(swiglu.x == 8 && swiglu.y == 16 && swiglu.z == 1, at(card, "16-bit portable SwiGLU, 512 x 2,048: 8 x 16"));
     const lp::Grid tail = lp::fp8_linear_portable_grid(card.record, false, 2048, 9);
     expect(tail.x == 16 && tail.y == 1 && tail.z == 1, at(card, "16-bit portable, 9 tokens: 16 x 1"));
+  }
+  // GitHub #971: below compute capability 12.0 the portable form's single products take the largest tile whose
+  // grid gives every SM a CTA (82 on the RTX 3090, 34 on the RTX 4060 Ti). The mix's down product, 256 outputs:
+  // over 1,024 rows 16 tiles of 128 x 128, 64 of 64 x 64, 128 of 32 x 64; over 512 rows 8, 32 and 64.
+  const struct {
+    const Card &card;
+    bool swiglu;
+    uint32_t rows, tokens;
+    int32_t tile;
+    uint32_t x, y;
+    const char *what;
+  } portable[] = {
+      {kRtx3090, false, 256, 1024, lp::kFp8LinearTile32x64, 4, 32, "the mix's down product: 16, 64 < 82 <= 128 tiles"},
+      {kRtx4060Ti, false, 256, 1024, lp::kFp8LinearTile64x64, 4, 16, "the mix's down product: 16 < 34 <= 64 tiles"},
+      {kRtx4060Ti, false, 256, 512, lp::kFp8LinearTile32x64, 4, 16, "the down product over 512 rows: 8, 32 < 34 <= 64"},
+      {kRtx3090, false, 256, 512, lp::kFp8LinearTile32x64, 4, 16, "the down product over 512 rows: 64 tiles, the smallest"},
+      {kRtx3090, false, 2048, 2048, lp::kFp8LinearTile128x128, 16, 16, "2,048 x 2,048: 256 tiles >= 82"},
+      {kRtx3090, false, 512, 2048, lp::kFp8LinearTile64x64, 8, 32, "512 x 2,048: 64 < 82 <= 256 tiles"},
+      {kRtx3090, false, 8192, 1024, lp::kFp8LinearTile128x128, 64, 8, "the mix's up product: 512 tiles >= 82"},
+      {kRtx3090, false, 2048, 9, lp::kFp8LinearTile32x64, 32, 1, "9 tokens: both larger tiles taller than 18"},
+      {kRtx3090, true, 512, 2048, lp::kFp8LinearTile128x128, 8, 16, "SwiGLU, 512 x 2,048: 128 x 128 always"},
+      {kRtx3090, true, 64, 1024, lp::kFp8LinearTile128x128, 1, 8, "SwiGLU, 64 x 1,024: 128 x 128 always"},
+      {kCards[0], false, 256, 1024, lp::kFp8LinearTile128x128, 2, 8, "compute capability 12.0: 128 x 128 as before"},
+  };
+  for (const auto &c : portable) {
+    const int32_t tile = lp::fp8_linear_portable_tile(c.card.record, c.swiglu, c.rows, c.tokens);
+    const lp::Grid g = lp::fp8_linear_portable_grid(c.card.record, c.swiglu, c.rows, c.tokens);
+    expect(tile == c.tile && g.x == c.x && g.y == c.y && g.z == 1,
+           at(c.card, std::string("16-bit portable, ") + c.what + ": got tile " + std::to_string(tile) + ", " +
+                          std::to_string(g.x) + " x " + std::to_string(g.y)));
+  }
+  // The acceptance of #971: on both cards below compute capability 9.0 the down product's grid fills the card.
+  for (const Card &card : {kRtx3090, kRtx4060Ti}) {
+    const lp::Grid g = lp::fp8_linear_portable_grid(card.record, false, 256, 1024);
+    expect(lp::fills_card(card.record, static_cast<uint64_t>(g.x) * g.y), at(card, "the mix's down product fills the card"));
   }
 }
 
@@ -1009,8 +1046,9 @@ void hc8_down_plan_case() {
 // The mix's prompt wave (#958, round 3; GitHub #954): the largest power of two from 1,024 down to 64 whose rows x
 // 60 KiB fit the L2, where the call's down product then puts at least 0.6 CTA on every SM; else 1,024. The L2:
 // 96 MiB holds 1,024 rows (62,914,560 bytes), 48 and 32 MiB 512 (31,457,280), 6 MiB 64 (3,932,160), 3 MiB none.
-// The down's CTAs at rank 256: the portable product 2 x rows / 128, the prefill kernels 4 x rows / 32, the 8-bit
-// ones 4 x rows / 64, split up to 8 until every SM has one.
+// The down's CTAs at rank 256: the portable product 2 x rows / 128 (its widest tile, whatever tile its plan picks:
+// GitHub #971), the prefill kernels 4 x rows / 32, the 8-bit ones 4 x rows / 64, split up to 8 until every SM has
+// one.
 void hc_mix_wave_case() {
   using P = lp::HcProducts;
   constexpr int32_t kRank = 256;
@@ -1034,6 +1072,8 @@ void hc_mix_wave_case() {
       // 64 rows of the portable product are 2 CTAs on 82 SMs: 16 launches, each as long as one of 1,024 rows.
       {kRtx3090, P::Portable, 1024, "portable: 64 rows are 2 CTAs on 82 SMs"},
       {kRtx3090, P::EightBit, 1024, "INT8: 64 rows are 4 tiles x 8 = 32 CTAs on 82 SMs"},
+      // GitHub #971: counted on 128 x 128, whose 8 CTAs at 512 rows do not fill it, though the product itself runs
+      // 64 CTAs of 32 x 64 there: a 512-row wave would cost its down more a row.
       {kRtx4060Ti, P::Portable, 1024, "portable: 512 rows are 8 CTAs on 34 SMs"},
       {kRtx4060Ti, P::EightBit, 512, "INT8: 512 rows, 32 tiles x 2 = 64 CTAs, as on the 36-SM card"},
       {kSmallL2, P::EightBit, 1024, "8-bit: not even 64 rows fit"},
@@ -1044,8 +1084,10 @@ void hc_mix_wave_case() {
     const int32_t got = lp::hc_mix_wave_rows(c.card.record, c.products, kRank);
     expect(got == c.wave, at(c.card, std::string("HC mix wave, ") + c.what + ": got " + std::to_string(got)));
   }
-  // The CTAs the rule reads are the launches' own.
+  // The CTAs the rule reads are the launches' own, but the portable product's below compute capability 12.0: the
+  // rule counts its 128 x 128 tile (16 here) where the launch runs 128 CTAs of 32 x 64 (GitHub #971).
   expect(lp::hc_down_ctas(kRtx3090.record, P::Portable, 1024, kRank) == 16, "portable down, 1,024 rows: 16 CTAs");
+  expect(lp::hc_down_ctas(kRtx5090, P::Portable, 1024, kRank) == 16, "portable down at 12.0, 1,024 rows: 16 CTAs");
   expect(lp::hc_down_ctas(kRtx5090, P::Prefill, 1024, kRank) == 128, "BF16 down, 1,024 rows: 128 CTAs");
   expect(lp::hc_down_ctas(kRtx5090, P::Prefill, 1024, 320) == 160, "BF16 down at rank 320, 1,024 rows: 160 CTAs");
   expect(lp::hc_down_ctas(kRtx5090, P::EightBit, 1024, kRank) == 256, "8-bit down, 1,024 rows: 64 tiles x 4");

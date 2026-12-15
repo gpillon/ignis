@@ -8,7 +8,9 @@
 // once, for a profiler. The route: `served`, the entry points as the program calls them (the tiled
 // tensor-core form wherever the card holds it); `portable`, the portable form at every call
 // (ignis_fp8_linear_portable, the SwiGLU's ignis_fp8_linear_swiglu_portable); `tile0`..`tile2`, the
-// tiled form at that tile (ignis_fp8_linear_tiled), the SwiGLU as served; `shares` (GitHub #956), the
+// tiled form at that tile (ignis_fp8_linear_tiled), the SwiGLU as served; `portable0`..`portable2` (GitHub
+// #971), the portable form at that tile (ignis_fp8_linear_portable_at, the tiles a card below compute
+// capability 12.0 picks among), the SwiGLU on the portable form; `shares` (GitHub #956), the
 // tiled route's equal-share form at every call (ignis_fp8_linear_shares, the SwiGLU's
 // ignis_fp8_linear_swiglu_shares).
 // GitHub #956, round 3: `persistent`, the tiled route's persistent form at every BF16-out call and the
@@ -34,7 +36,7 @@
 // before and after; `int8-split` the split wherever the stages alone favour it (its fixed cost
 // taken as nothing), what calibrates that cost.
 //   ignis_kernel_fp8_prefill_bench [qwen4-35b-a3b|flash-next] [tokens a chunk] [replays]
-//                                  [served|portable|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|
+//                                  [served|portable|portable0..2|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|
 //                                   int8|int8-whole|int8-split]
 //                                  [alone|copies]
 // The last word: `copies`, every call beside the expert residency's copy kernel (residency_copy.cuh), as a prompt
@@ -232,15 +234,19 @@ int main(int argc, char **argv) {
   const bool sized = route == "w8a8-sized" || route == "w8a8-grid", w8a8 = route == "w8a8" || sized, portable = route == "portable", shares = route == "shares", whole = route == "int8-whole",
              forced = route == "int8-split", int8 = route == "int8" || whole || forced, persistent = route == "persistent";
   const int tile = route.size() == 5 && route.rfind("tile", 0) == 0 ? route[4] - '0' : -1;
+  const int portable_tile = route.size() == 9 && route.rfind("portable", 0) == 0 ? route[8] - '0' : -1;
+  const bool portable_at = portable_tile >= 0 && portable_tile < IGNIS_FP8_TILES;
   const Model *m = nullptr;
   for (const Model &c : kModels) {
     if (want == c.name) m = &c;
   }
   if (m == nullptr || tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 || (beside != "alone" && beside != "copies") ||
-      (route != "served" && !w8a8 && !portable && !shares && !int8 && !persistent && (tile < 0 || tile >= IGNIS_FP8_TILES))) {
+      (route != "served" && !w8a8 && !portable && !portable_at && !shares && !int8 && !persistent &&
+       (tile < 0 || tile >= IGNIS_FP8_TILES))) {
     std::fprintf(stderr,
                  "usage: %s [qwen4-35b-a3b|flash-next] [tokens > %d] [replays] "
-                 "[served|portable|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|int8|int8-whole|int8-split] "
+                 "[served|portable|portable0..2|tile0|tile1|tile2|shares|persistent|w8a8|w8a8-sized|w8a8-grid|int8|int8-whole|"
+                 "int8-split] "
                  "[alone|copies]\n",
                  argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
@@ -304,6 +310,12 @@ int main(int argc, char **argv) {
     }
     if (portable) {
       check(ignis_fp8_linear_portable(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, stream), name);
+      return;
+    }
+    if (portable_at) {
+      check(ignis_fp8_linear_portable_at(w.layer[l].p, w.rows, w.cols, x.p, n, y.p, y_f32, static_cast<uint32_t>(portable_tile),
+                                         stream),
+            name);
       return;
     }
     if (tile >= 0) {
@@ -382,7 +394,7 @@ int main(int argc, char **argv) {
              int8_call(sg.int8[l].p, H, 2 * m->shared, tokens, out, "swiglu");
              return;
            }
-           if (portable) {
+           if (portable || portable_at) {
              check(ignis_fp8_linear_swiglu_portable(sg.layer[l].p, su.layer[l].p, m->shared, H, x.p, tokens, y.p, stream),
                    "swiglu");
              return;

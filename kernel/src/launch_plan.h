@@ -218,18 +218,50 @@ inline int32_t fp8_linear_tile(const DeviceRecord &d, uint32_t rows, uint32_t to
   return kFp8LinearTile32x64;
 }
 
-// The portable form's CTA (fp8_mma_kernel): 128 tokens x 128 outputs, 64 gate and 64 up outputs in the
-// SwiGLU form, one CTA an SM (its SwiGLU epilogue's tile sizes the shared memory of both).
+// The portable form's CTA (fp8_mma_kernel) on its widest tile: 128 tokens x 128 outputs, 64 gate and 64 up
+// outputs in the SwiGLU form, one CTA an SM (its SwiGLU epilogue's tile sizes the shared memory of both).
 inline constexpr uint32_t kFp8LinearPortableTokens = 128;
 inline constexpr uint32_t kFp8LinearPortableOutputs = 128;
 
-// The portable form's grid for `rows` outputs (of each of gate and up in the SwiGLU form) x `tokens`.
-inline Grid fp8_linear_portable_grid(const DeviceRecord &, bool swiglu, uint32_t rows, uint32_t tokens) {
-  const uint32_t outputs = swiglu ? kFp8LinearPortableOutputs / 2 : kFp8LinearPortableOutputs;
+// GitHub #971: the portable form's tile, of the tiled form's three (the same chain for every output on each,
+// so the same bits). Below compute capability 12.0, where the portable form runs every call past the GEMV
+// route, a single product takes the largest tile no taller than twice the call's tokens whose grid gives
+// every SM a CTA, else the smallest: the hyper-connection mix's down product, 256 outputs over a wave of 1,024
+// rows, ran 16 CTAs of 128 x 128 on an RTX 3090's 82 SMs. #971's probe timed that product's 81 calls on the
+// RTX 5090 with all but 82 or 34 of its SMs held: 82 SMs, 1,024 rows 19.8 ms on 128 x 128, 7.4 on 64 x 64,
+// 6.2 on 32 x 64 (512 rows 7.1 and 4.7); 34 SMs, 1,024 rows 9.3 on 64 x 64 and 9.9 on 32 x 64, 512 rows 7.8 and
+// 7.2: this rule's pick each time, where the tiled form's (fp8_linear_tile, 0.6 CTA an SM) took 64 x 64 at 82
+// SMs. Where 128 x 128 falls just short of a CTA an SM the rule's 64 x 64 is the slower by 4-6% there (82 SMs,
+// 2,048 outputs by 600 tokens, 80 tiles: 68.8 us a call against 71.7; 1,152 by 1,024, 72 tiles: 66.7 against
+// 70.9), and where its last wave is short the faster though the rule keeps 128 x 128 (2,048 by 1,300 tokens,
+// 176 tiles: 183.2 us against 127.2): a prompt chunk's tail, left as it is until a card of that capability has
+// timed them. From 12.0 the tiled form takes those calls and the portable form, the references' and the route of
+// IGNIS_SM120A_ROUTES=0, keeps 128 x 128; so does the SwiGLU form everywhere, its epilogue meeting gate and up
+// in the 128 x 128 tile's shared memory.
+inline int32_t fp8_linear_portable_tile(const DeviceRecord &d, bool swiglu, uint32_t rows, uint32_t tokens) {
+  if (swiglu || d.major >= 12) return kFp8LinearTile128x128;
+  constexpr uint32_t kTallest = 2;
+  for (int32_t t = 0; t < kFp8LinearTiles - 1; ++t) {
+    const uint32_t bm = kFp8LinearTileTokens[t], bn = kFp8LinearTileOutputs[t];
+    const uint64_t tiles = static_cast<uint64_t>((rows + bn - 1) / bn) * ((tokens + bm - 1) / bm);
+    if (bm <= kTallest * tokens && tiles >= static_cast<uint64_t>(d.sms)) return t;
+  }
+  return kFp8LinearTile32x64;
+}
+
+// The portable form's grid on `tile` for `rows` outputs (of each of gate and up in the SwiGLU form) x `tokens`.
+inline Grid fp8_linear_portable_tile_grid(int32_t tile, bool swiglu, uint32_t rows, uint32_t tokens) {
+  const uint32_t outputs = swiglu ? kFp8LinearTileOutputs[tile] / 2 : kFp8LinearTileOutputs[tile];
+  const uint32_t bm = kFp8LinearTileTokens[tile];
   Grid g;
   g.x = (rows + outputs - 1) / outputs;
-  g.y = (tokens + kFp8LinearPortableTokens - 1) / kFp8LinearPortableTokens;
+  g.y = (tokens + bm - 1) / bm;
   return g;
+}
+
+// The portable form's grid for a call, on the tile its plan picks (fp8_linear_portable_tile).
+inline Grid fp8_linear_portable_grid(const DeviceRecord &d, bool swiglu, uint32_t rows, uint32_t tokens) {
+  return fp8_linear_portable_tile_grid(fp8_linear_portable_tile(d, swiglu, rows, tokens), swiglu, rows, tokens);
 }
 
 // GitHub #956: the tiled form's equal-share form: the 128 x 128 tile's warps and stages on a grid of
@@ -1468,8 +1500,10 @@ inline Hc8DownPlan hc8_down_plan(const DeviceRecord &d, int32_t rows, int32_t ra
 }
 
 // The kernels a prompt call's two products run on (flash_next/hc.cu picks them): fn_linear's, counted on its
-// widest tile, the portable form's (fp8_linear_portable_grid), all that a card below compute capability 12.0
-// holds; hc_prefill.h's, whose down tile is below; hc_prompt8.h's 8-bit ones.
+// widest tile, the portable form's 128 x 128 (fp8_linear_portable_tile_grid), all that a card below compute
+// capability 12.0 holds; hc_prefill.h's, whose down tile is below; hc_prompt8.h's 8-bit ones. GitHub #971: not
+// on the tile the portable form picks, which would shorten a wave where its down then costs more a row: on 34
+// SMs (#971's probe) 512 rows took 7.2 ms of 81 calls against 9.3 for 1,024.
 enum class HcProducts : int32_t { Portable = 0, Prefill = 1, EightBit = 2 };
 inline constexpr int32_t kHcPrefillDownRows = 32;
 inline constexpr int32_t kHcPrefillDownOutputs = 64;
@@ -1485,7 +1519,8 @@ inline int64_t hc_down_ctas(const DeviceRecord &d, HcProducts products, int32_t 
       return ceil_div(rank, kHcPrefillDownOutputs) * ceil_div(rows, kHcPrefillDownRows);
     case HcProducts::Portable: break;
   }
-  const Grid g = fp8_linear_portable_grid(d, false, static_cast<uint32_t>(rank), static_cast<uint32_t>(rows));
+  const Grid g =
+      fp8_linear_portable_tile_grid(kFp8LinearTile128x128, false, static_cast<uint32_t>(rank), static_cast<uint32_t>(rows));
   return static_cast<int64_t>(g.x) * g.y;
 }
 
@@ -1498,8 +1533,9 @@ inline int64_t hc_down_ctas(const DeviceRecord &d, HcProducts products, int32_t 
 // timed session had 512-row waves 15% slower after a combine than 1,024-row ones. GitHub #954: only where the
 // down product of so short a wave still fills the card (fills_card), else kHcMixWaveRows, as where no wave
 // fits or the L2 is not known: a launch that leaves SMs idle takes as long as one of more rows, so shorter waves
-// only add launches. The RTX 3090's 6 MiB hold 64 rows, 2 CTAs of the portable down product on 82 SMs: 16
-// launches for one, and its prompts read at a third of the speed.
+// only add launches. The RTX 3090's 6 MiB hold 64 rows, 2 CTAs of the portable down product's 128 x 128 tile on
+// 82 SMs (hc_down_ctas counts that tile below compute capability 12.0 too, GitHub #971): 16 launches for one,
+// and its prompts read at a third of the speed.
 inline constexpr int32_t kHcMixWaveRows = 1024;
 inline constexpr int32_t kHcMixWaveLeastRows = 64;
 inline constexpr int64_t kHcWaveRowBytes = 60 * 1024;

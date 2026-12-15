@@ -48,7 +48,9 @@
 //            column tile) against the portable form on each weight, byte for byte, one launch where
 //            the card holds the form; its refusals. GitHub #956, round 3: the persistent form
 //            (ignis_fp8_linear_persistent) on every BF16 call and every set of segments above, byte for
-//            byte, one launch; refused on a card with no image of it.
+//            byte, one launch; refused on a card with no image of it. GitHub #971: the portable form
+//            itself on each of the three tiles and at its plan's pick, against its 128 x 128 tile (the
+//            reference of every form above), byte for byte, on any card.
 //   routes   (GitHub #862) IGNIS_SM120A_ROUTES at a prepare: `0` keeps every call on the portable
 //            form, as on a card with no image of the tiled form; `1` gives the card its own; any
 //            other value refuses the prepare, naming the variable.
@@ -377,10 +379,11 @@ void device_hash(DeviceBytes &d, size_t codes, uint32_t seed, bool bf16) {
 }
 
 // GitHub #822: ignis_fp8_linear (`y_mode` BF16 or fp32) or ignis_fp8_linear_add (the residual add)
-// over [rows][cols] at `tokens`, and ignis_fp8_linear_tiled at each tile, against
-// ignis_fp8_linear_portable, byte for byte, every output poisoned first (the add's residual the
+// over [rows][cols] at `tokens`, and ignis_fp8_linear_tiled at each tile, against the portable
+// form on its 128 x 128 tile, byte for byte, every output poisoned first (the add's residual the
 // same hash in each). Where the device holds the tiled form the call takes it, one tiled launch;
-// elsewhere none, and the tiled entry refuses.
+// elsewhere none, and the tiled entry refuses. GitHub #971: ignis_fp8_linear_portable (on the tile
+// its plan picks) and the portable form on each tile (ignis_fp8_linear_portable_at), on any card.
 void tiled_arm(int rows, int cols, int tokens, uint32_t y_mode, const std::string &what) {
   DeviceBytes dw(ignis_fp8_payload_bytes(rows, cols)), dx(static_cast<size_t>(tokens) * cols * 2);
   device_hash(dw, static_cast<size_t>(rows) * cols, static_cast<uint32_t>(rows * 31 + cols), false);
@@ -399,10 +402,24 @@ void tiled_arm(int rows, int cols, int tokens, uint32_t y_mode, const std::strin
   DeviceBytes dref(bytes), dy(bytes);
   fresh(dref);
   const uint64_t before_ref = ignis_fp8_linear_tiled_launches();
-  MOE_RC(ignis_fp8_linear_portable(dw.p, rows, cols, dx.p, tokens, dref.p, y_mode, nullptr));
+  MOE_RC(ignis_fp8_linear_portable_at(dw.p, rows, cols, dx.p, tokens, dref.p, y_mode, 0, nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
   check(ignis_fp8_linear_tiled_launches() == before_ref, name + ": the portable reference launches no tiled kernel");
   const std::vector<uint8_t> reference = download<uint8_t>(dref.p, bytes);
+  // GitHub #971: the portable form at its plan's tile and at each tile, the 128 x 128 tile's bytes.
+  fresh(dy);
+  MOE_RC(ignis_fp8_linear_portable(dw.p, rows, cols, dx.p, tokens, dy.p, y_mode, nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  check(download<uint8_t>(dy.p, bytes) == reference, name + ": the portable call's bytes (its plan's tile) are the 128 x 128 tile's");
+  for (uint32_t tile = 1; tile < IGNIS_FP8_TILES; ++tile) {
+    fresh(dy);
+    const int32_t rc = ignis_fp8_linear_portable_at(dw.p, rows, cols, dx.p, tokens, dy.p, y_mode, tile, nullptr);
+    MOE_CUDA(cudaDeviceSynchronize());
+    check(rc == 0, name + ": the portable form on tile " + std::to_string(tile) + " runs (" +
+                       (rc == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
+    check(download<uint8_t>(dy.p, bytes) == reference,
+          name + ": the portable form on tile " + std::to_string(tile) + " gives the 128 x 128 tile's bytes");
+  }
 
   const bool here = ignis_fp8_linear_tiled_here() != 0;
   fresh(dy);
@@ -451,8 +468,9 @@ void tiled_arm(int rows, int cols, int tokens, uint32_t y_mode, const std::strin
     }
   }
   std::printf("  %s: %s\n", name.c_str(),
-              here ? "the call, every tile, the equal shares and the persistent form against the portable form, byte for byte"
-                   : "portable form kept");
+              here ? "the portable form on every tile, the call, every tiled tile, the equal shares and the persistent form "
+                     "against the portable form's 128 x 128 tile, byte for byte"
+                   : "the portable form on every tile against its 128 x 128 tile, byte for byte; portable form kept");
 }
 
 // GitHub #956: ignis_fp8_linear_swiglu over the shared expert's gate and up at `tokens`, and
@@ -565,6 +583,18 @@ void segments_refusal() {
   check(ignis_fp8_linear_segments(&odd, 1, cols, dx.p, tokens, nullptr) != 0, "fp8 segments: rows off 16 are refused");
 }
 
+// GitHub #971: what ignis_fp8_linear_portable_at refuses: a tile that is none of the three, and the GEMV
+// route's widths.
+void portable_at_refusal() {
+  const int cols = kGeometry.hidden, rows = 64, tokens = 9;
+  DeviceBytes dw(ignis_fp8_payload_bytes(rows, cols)), dx(static_cast<size_t>(tokens) * cols * 2),
+      dy(static_cast<size_t>(tokens) * rows * 2);
+  check(ignis_fp8_linear_portable_at(dw.p, rows, cols, dx.p, tokens, dy.p, IGNIS_FP8_Y_BF16, IGNIS_FP8_TILES, nullptr) != 0,
+        "fp8 portable at a tile: a fourth tile is refused");
+  check(ignis_fp8_linear_portable_at(dw.p, rows, cols, dx.p, IGNIS_FP8_GEMV_MAX_TOKENS, dy.p, IGNIS_FP8_Y_BF16, 2, nullptr) != 0,
+        "fp8 portable at a tile: the GEMV route's widths are refused");
+}
+
 // GitHub #822: this model's dense prefill shapes (GDN's in and out projections, attention's q, k, v
 // and o, the indexer's, the shared expert's down, the hyper-connection mix's down and up products of
 // rank hidden / 8 over four streams) and the 27B's FP8 exception shapes, through tiled_arm.
@@ -591,6 +621,12 @@ void tiled_shapes() {
   tiled_arm(5120, 6144, 200, IGNIS_FP8_Y_ADD, "27B output");
   tiled_arm(5120, 6144, 2048, IGNIS_FP8_Y_ADD, "27B output");
   tiled_arm(6144, 5120, 128, IGNIS_FP8_Y_BF16, "27B q");
+  // GitHub #971: fewer steps over the columns than a tile's pipeline has stages (2 and 4 steps of 32, 3 and 4
+  // stages), 6 steps, and outputs that end inside a tile in the fp32 and the adding forms.
+  tiled_arm(rank, 64, 300, IGNIS_FP8_Y_BF16, "2 steps");
+  tiled_arm(ab, 128, 100, IGNIS_FP8_Y_F32, "4 steps, ragged outputs");
+  tiled_arm(112, 192, 77, IGNIS_FP8_Y_ADD, "6 steps, ragged outputs");
+  portable_at_refusal();
   // GitHub #956: the shared expert's gate and up; the products of one x in one launch -- the GDN's
   // four and the attention's three -- and a ragged set whose segments end inside a column tile.
   for (int tokens : {9, 48, 600, 2048, 4100, 6000}) swiglu_tiled_arm(shared, h, tokens);

@@ -168,7 +168,7 @@ exempt   bf16_gdn_gating_proj_gemm_mma_kernel       # #488: the GDN gating proje
 exempt   output_kernel                              # #488: the GDN chunked delta rule, output
 exempt   prepare_wy_wu_kernel                       # #488: the GDN chunked delta rule, WY/WU preparation
 exempt   state_passing_kernel                       # #488: the GDN chunked delta rule, state passing
-exempt   fp8_mma_kernel                             # #488: the FP8 linear's portable MMA route (Qwen4-35B-A3B's dense matrices in a prompt chunk), BF16 MMA
+exempt   fp8_mma_kernel                             # #488: the FP8 linear's portable MMA route (Qwen4-35B-A3B's dense matrices in a prompt chunk), BF16 MMA; #971: its tile a template argument (128 x 128, 64 x 64, 32 x 64), the same chain an output, by the owner's decision
 
 # The attention, image and dense kernels that predate the rule and keep BF16 MMA with an f32
 # accumulator on 8.x (#488, parked; the check reports them, and holds every other kernel of the
