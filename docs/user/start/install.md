@@ -20,6 +20,16 @@ need on the host what the x86-64 ones need. The rest of this page is about the
 x86-64 builds; [DGX Spark](../guides/dgx-spark.md#start-it) says what differs
 there.
 
+From 0.12.0 the Linux tarball and the image exist a second time on x86-64,
+compiled for compute capabilities 8.0 and 12.0 (`80;120a`), **for a card of
+compute capability 8.0**, which the builds below refuse to start on: the
+archive `x86_64-unknown-linux-gnu-archs-80-120a` and the image's tags with
+`-archs-80-120a` after them (`<version>-archs-80-120a`,
+`latest-archs-80-120a`). They are separate builds, not a wider one: the
+compiler writes the same kernels in more instructions for 8.0 than for 8.6, so
+an RTX 30 or RTX 40 card takes the builds below, whose 8.6 code is the one
+measured on it. There is no Windows build for 8.0.
+
 All three are compiled for compute capabilities 8.6 and 12.0
 (`86;120a`): the
 RTX 5090, the RTX PRO 6000 and the 16 GB RTX 50 class, and the RTX 3090 and
@@ -148,7 +158,9 @@ release**: it is replaced by the next push and never carries a version.
 
 A `v*` tag publishes a `linux/amd64` image to `ghcr.io/gpillon/ignis`, tagged
 with the version and `latest`; from 0.12.0 the same tags hold a `linux/arm64`
-image for the DGX Spark, and a pull takes the machine's own. The image carries the CUDA runtime but no
+image for the DGX Spark, and a pull takes the machine's own. From 0.12.0 each
+tag has a second one with `-archs-80-120a` after it, the `linux/amd64` image
+compiled for compute capabilities 8.0 and 12.0. The image carries the CUDA runtime but no
 driver: the host's NVIDIA driver is injected by the container runtime, and the
 model is mounted, never baked in.
 

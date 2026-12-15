@@ -1,7 +1,8 @@
 # The container image for a list of CUDA architectures the release does not
-# build (#953): `80;120a` adds compute capability 8.0, or any list
+# build, or for a branch before it is merged (#953): any list
 # kernel/CMakeLists.txt accepts (it must keep an arch-specific Blackwell entry
-# such as `120a`).
+# such as `120a`). The release builds `86;120a` and, apart from it, `80;120a`,
+# which adds compute capability 8.0 (release.yml).
 #
 #   workflow_dispatch   the list and the ref chosen by hand
 #   push to image/**    the branch's head, with the default list
