@@ -110,15 +110,17 @@ def paired(ok_bf16, ok_q):
 
 
 def hub_cache(ckpt):
-    """Where the checkpoint's conversion keeps its header cache (convert.py's default --out)."""
-    return f"{ckpt.out_dir()}/work/state/hub"
+    """Where the checkpoint's conversion keeps its header cache (convert.py's default --out); a head read at
+    another revision than the trunk's has a cache of its own, which names it."""
+    hub = f"{ckpt.out_dir()}/work/state/hub"
+    return hub if ckpt.head_at == ckpt.revision else f"{hub}-{ckpt.head_at[:7]}"
 
 
 def source(ckpt, hub=None, weights_dir=None):
     """The published weights, from the conversion's header cache and, for the files somebody downloaded, from
     `weights_dir` (the trunk converter's --weights-dir)."""
     import fetch
-    return fetch.Source(hub or hub_cache(ckpt), ckpt.repo, ckpt.revision, weights_dir=weights_dir)
+    return fetch.Source(hub or hub_cache(ckpt), ckpt.repo, ckpt.head_at, weights_dir=weights_dir)
 
 
 def text_config(src, ckpt):
@@ -358,7 +360,7 @@ def cmd_run(a):
         "schema": SCHEMA,
         "status": "complete",
         "verdict": "PASS" if budget_ok else "FAIL",
-        "source": {"repo": ckpt.repo, "revision": ckpt.revision, "tensors": 31, "prefix": PREFIX},
+        "source": {"repo": ckpt.repo, "revision": ckpt.head_at, "tensors": 31, "prefix": PREFIX},
         "pair": {"main": {"file": os.path.basename(a.main), "file_sha256": main_sha["sha"]}},
         "head": HEAD,
         "converter": {"commit": _git("rev-parse", "HEAD"),

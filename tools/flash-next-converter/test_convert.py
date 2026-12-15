@@ -59,3 +59,17 @@ def test_the_table_cache_is_flash_nexts_alone():
     for model, cache in (("qwen4-35b-a3b", "t"), ("qwen3.8-flash-next", None)):
         with pytest.raises(SystemExit, match="--table-cache"):
             convert.resolve_model(argparse.Namespace(model=model, table_cache=cache))
+
+
+def test_the_abliterated_checkpoints_run_names_its_own_output(monkeypatch):
+    import argparse
+    monkeypatch.setenv("IGNIS_QWEN4_DIR", "models/q4")
+    asked = dict(model="qwen4-35b-a3b-abliterated", layers=None, table_shards=None, budget=None, table_cache=None)
+    with pytest.raises(SystemExit, match="--out"):            # never the standard model's directory
+        convert.resolve_model(argparse.Namespace(out=None, **asked))
+    a = argparse.Namespace(out="models/q4-abliterated", **asked)
+    convert.resolve_model(a)
+    assert (a.out, a.layers, a.table_shards, a.budget) == ("models/q4-abliterated", 40, 128, 3.0)
+    assert a.ckpt.repo == "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated"
+    with pytest.raises(SystemExit):                           # a model the converter does not take
+        convert.main(["run", "--model", "qwen4-35b-a3b-other", "--ood-dir", "o", "--windows-dir", "w", "--ckpt-dir", "c"])

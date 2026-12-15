@@ -83,8 +83,11 @@ int32_t ignis_device_runtime_version(int32_t *version);
  * calling process's own context and reads about 400 MiB more free memory
  * than the adapter has. NVML (libnvidia-ml.so.1, nvml.dll) is opened on the
  * first call, not linked (GitHub #329). Needs no ignis_device. Returns 0 on
- * success, -1 on a CUDA or NVML error (logged to stderr), on NVML that does
- * not load, or on a bad argument. */
+ * success; 1, both figures untouched, where NVML supports no memory figure
+ * for the device (NVML_ERROR_NOT_SUPPORTED: the DGX Spark's, which shares the
+ * host's memory and has no framebuffer of its own); -1 on a CUDA or NVML
+ * error (logged to stderr), on NVML that does not load, or on a bad
+ * argument. */
 int32_t ignis_device_nvml_mem_info(int device_id, uint64_t *free_bytes, uint64_t *total_bytes);
 
 /* The device memory NVML's per-process accounting reports for process `pid`

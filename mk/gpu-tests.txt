@@ -73,7 +73,7 @@ area trellis kernel/src/trellis_* kernel/include/ignis_trellis_linear.h kernel/t
 
 # --- areas: the engine's subsystems -----------------------------------------
 area moe kernel/src/moe_* kernel/include/ignis_moe.h kernel/tests/test_moe_* kernel/tests/moe_* crates/core/src/moe.rs
-area residency kernel/src/residency.cu kernel/include/ignis_residency.h kernel/tests/test_residency_* crates/core/src/residency/**
+area residency kernel/src/residency.cu kernel/src/residency_copy.cuh kernel/include/ignis_residency.h kernel/tests/test_residency_* crates/core/src/residency/**
 area vision kernel/src/vision_encode.cu kernel/tests/test_media_encode.cu kernel/tests/test_vision_workspace.cpp crates/core/src/vision.rs crates/artifact/src/vision/** crates/server/src/media.rs
 area dflash2 kernel/src/dflash2_* kernel/src/draft_window.h kernel/src/drafter.h kernel/src/sampled_draft* kernel/include/ignis_dflash2*.h kernel/include/ignis_sampled_draft.h kernel/tests/test_dflash2_* kernel/tests/dflash2_test_geometry.h kernel/tests/test_sampled_draft.cu crates/core/src/dflash2_*.rs crates/core/src/sampled_draft.rs crates/core/src/sampled_draft/** crates/core/src/speculation.rs crates/core/src/draft_length.rs
 area mtp kernel/src/mtp_* kernel/include/ignis_mtp_readout.h kernel/tests/test_mtp_* kernel/tests/test_seq_mtp_sections.cpp crates/core/src/mtp_*.rs
@@ -236,6 +236,7 @@ measured crates/core/tests/qwen4_fixed_slots_gpu.rs              46s
 measured crates/core/tests/qwen4_int8_prompt_gpu.rs              41s
 measured crates/core/tests/qwen4_launch_wait_gpu.rs              53s
 measured crates/core/tests/qwen4_prompt_cuts_gpu.rs              86s
+measured crates/core/tests/qwen4_solo_widths_gpu.rs              520s
 measured crates/core/tests/repair_gpu.rs                         11s
 measured crates/core/tests/retained_prefix_gpu.rs                12s
 measured crates/core/tests/retained_slots_gpu.rs                 12s
@@ -289,6 +290,7 @@ measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
+measured crates/server/tests/qwen4_solo_loan_gpu.rs              131s
 measured crates/server/tests/vision_residency_gpu.rs             18s
 
 # --- what the tests ask of the machine beside the card (#904) -----------------
@@ -415,6 +417,7 @@ quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_routing_trace_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_launch_wait_gpu.rs fn qwen4 rounds
 quick crates/core/tests/qwen4_prompt_cuts_gpu.rs fn qwen4 prefill reuse
+full crates/core/tests/qwen4_solo_widths_gpu.rs fn qwen4 prefill
 quick crates/core/tests/repair_gpu.rs seq rounds
 quick crates/core/tests/retained_prefix_gpu.rs reuse seq
 quick crates/core/tests/retained_slots_gpu.rs reuse seq

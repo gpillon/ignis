@@ -1174,6 +1174,13 @@ pub trait StepLeaf: Send + Sync + 'static {
     /// `keeps_scores` (GitHub #287) is the job's [`PrefillJob::checked`]: the
     /// span's draw keeps its scores for [`StepLeaf::repair`]. Without it the
     /// leaf keeps none and does no device work for them.
+    /// GitHub #951: the tokens of `sequence`'s next span, as the scheduler
+    /// names it for the prefill that follows ([`Compute::prefill_step_next`]):
+    /// a hint that prefill takes, a leaf readying that span's work while the
+    /// card runs its own (Flash-Next's prompt chunk graphs). 0 is none. By
+    /// default unread.
+    fn next_span(&self, _sequence: &mut Self::Sequence, _tokens: u32) {}
+
     #[allow(clippy::too_many_arguments)]
     fn prefill(
         &self,
@@ -2109,6 +2116,10 @@ impl<L: StepLeaf> RuntimeCompute<L> {
 
 impl<L: StepLeaf> Compute for RuntimeCompute<L> {
     fn prefill_step(&self, jobs: &[PrefillJob]) -> Result<Vec<PrefillOutcome>, ComputeError> {
+        self.prefill_step_next(jobs, &[])
+    }
+
+    fn prefill_step_next(&self, jobs: &[PrefillJob], next_spans: &[u32]) -> Result<Vec<PrefillOutcome>, ComputeError> {
         let mut outcomes = PrefillOutcome::nothing_encoded(jobs.len());
         let mut sequences = self.sequences.lock().unwrap();
         let mut prefixes = self.prefixes.lock().unwrap();
@@ -2305,6 +2316,8 @@ impl<L: StepLeaf> Compute for RuntimeCompute<L> {
                 // retained job still gets its next prompt token, which
                 // Flash-Next's MTP entry at its last position is built from.
                 let keeps_draw = job.keeps_draw();
+                // GitHub #951: the span the scheduler names after this one.
+                self.model.leaf.next_span(&mut sequence.handle, next_spans.get(index).copied().unwrap_or(0));
                 let warmed = match &job.multimodal {
                     None => self
                         .model

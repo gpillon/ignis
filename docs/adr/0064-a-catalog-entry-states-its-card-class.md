@@ -16,9 +16,12 @@ with a family's id, whose entry may not fit a small card. So the catalog (ADR 00
   its own entry fits; else the entry of its family that lists it and fits answers, the largest class where several
   do (ADR 0098), never the catalog's order; else it is refused, naming what the entry needs and the card.
 - **A family's name**, a family's own id no entry has, is answered on every card by the entries listing it: the
-  largest class that fits and, within it, the **class default**, the one stating `default: true`. So a model takes
+  largest class that fits (the smallest on shared memory) and, within it, the **class
+  default**, the one stating `default: true`. So a model takes
   any number of files, one entry each, named by format (ADR 0108). A request naming it is served by the loaded
   model when that model is one of its entries, so a file started by its id stays.
+- **A variant's name** (`qwen4-35b-a3b-abliterated`), an id no entry has that the files of one variant of a family
+  share, is answered as a family's name is, so a client names the variant and each card loads its file.
 - **Refused before anything moves.** An entry the card cannot load, with none answering for it, is refused before
   anything is prepared, torn down or fetched: `409 model_above_card_class` (or ADR 0079's code), `422` on
   `/v1/decide`. The lists keep it as unavailable, the reason naming the entry answering here, if any. The loaded
@@ -30,7 +33,8 @@ with a family's id, whose entry may not fit a small card. So the catalog (ADR 00
   hold an artifact of the alias's family, checked before anything stops; else the id is refused, naming both.
 - **Who may claim an alias.** The catalog is refused for an alias of another family, and for entries of one class
   sharing an alias within a layer unless exactly one is the class default. An operator entry claims no alias a
-  built-in one claims.
+  built-in one claims. A name no entry has, a family's own id apart, is its entries' on purpose: each states
+  `default: true`, so a misspelt served id is still refused, and they are of one family.
 - **An alias rewrites the request's `model`** to the serving entry's id, which the answer and a start name.
 
 ## Considered Options

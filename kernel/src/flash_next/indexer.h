@@ -45,6 +45,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ignis::flash_next::indexer {
 
@@ -59,6 +60,7 @@ inline constexpr int32_t kBlocksPerPage = kPageTokens / kCompress;
 struct Paged {
   const int32_t *block_tables = nullptr;  // DEVICE [table rows][logical_pages]: physical KV page ids
   int32_t logical_pages = 0;              // a block-table row's length
+  int32_t unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   __nv_bfloat16 *block_keys = nullptr;    // [physical page][kBlocksPerPage][kHeadDim]
   __nv_bfloat16 *tail_keys = nullptr;     // [slot][kCompress - 1][kHeadDim]
   // GitHub #558: a vision load's section. An incomplete block's key slot holds its first token's
@@ -67,7 +69,10 @@ struct Paged {
   // rotates at that token's three axes. Off (a text load): nothing is written there, and every
   // block rotates at its first token's KV position, as before.
   bool axis_records = false;
+  uint8_t unused1[7] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
 };
+static_assert(std::has_unique_object_representations_v<Paged>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // GitHub #558: what an incomplete block's key slot holds on a vision load, in its first bytes,
 // until the block completes. Nothing reads a key slot before its block completes (a row's scores
@@ -93,6 +98,8 @@ struct Rope {
   float inv_freq[kRotaryDim / 2] = {};
   float scale = 1.0F;
 };
+static_assert(sizeof(Rope) == (kRotaryDim / 2 + 1) * sizeof(float),
+              "no padding in a launch argument (its floats rule out the unique-representation check): every byte of a captured node is the call's");
 
 // The checkpoint's fp32 table from the load's double table: 1.0f / (float)(1 / inv_frequency[i]),
 // and its attention_factor as the scale.
@@ -125,7 +132,10 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
 //          token a lane, or one lane) scores on the tensor cores, its grid sized from the current
 //          device's SM count, on a device of compute capability 12.0 or more (kernel/src/
 //          full_rate.h; elsewhere the call is refused by name, and a load leaves indexer_mma off);
-//          every other call keeps the CUDA cores' route, decode's bits;
+//          every other call keeps the CUDA cores' route, decode's bits. GitHub #950: the prompt
+//          route's tile is the plan's for the card (launch_plan.h indexer_score_tile), or `tile`, an
+//          index of launch_plan.h's kIndexerScoreTile (the bench's and the tests' arms): every tile
+//          gives the same bits;
 //   select_blocks: the row's token list into tokens[row][selection_width] / counts[row]: every
 //          visible token when it has at most budget / compress blocks, else the selected blocks'
 //          tokens then its incomplete block's, ascending; -1 past counts[row].
@@ -133,21 +143,68 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
 Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, const Batch &batch,
                        int32_t row_begin, int32_t rows, const void *qk, __nv_bfloat16 *q,
                        cudaStream_t stream);
+inline constexpr int32_t kScoreTilePlan = -1;
 Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t row_begin, int32_t rows,
              const __nv_bfloat16 *q, int32_t max_blocks, float *scores, int32_t score_stride,
-             cudaStream_t stream);
+             cudaStream_t stream, int32_t tile = kScoreTilePlan);
+//          GitHub #950: a prompt chunk's rows (a lane's several tokens, not a verify pass) read their
+//          scores once (the ways below); a round's and a verify pass's in today's five passes.
+//          `paths`, when not null, counts the one-read rows by SelectPath (the benches' and tests').
 Status select_blocks(const Geometry &g, const Batch &batch, int32_t row_begin, int32_t rows,
                      const float *scores, int32_t score_stride, int32_t *tokens, int32_t *counts,
-                     cudaStream_t stream);
+                     cudaStream_t stream, int32_t *paths = nullptr);
+// The five passes on any call: four radix passes over a row's scores for its k-th largest, then one
+// writing the selected blocks. The one read's oracle (the same tokens and counts) and the bench's
+// reference.
+Status select_blocks_passes(const Geometry &g, const Batch &batch, int32_t row_begin, int32_t rows,
+                            const float *scores, int32_t score_stride, int32_t *tokens, int32_t *counts,
+                            cudaStream_t stream);
 
-// Prepare, score and select every row of the batch, in waves of at most kWaveRows rows through
-// scratch; out.tokens / out.counts are written at the batch's global rows. A call whose
+// GitHub #950: the one-read select's shape. A row of at most kResidentBlocks blocks holds its keys in
+// shared memory. A longer one samples select_sample_pieces runs of kSamplePiece consecutive blocks,
+// run i at select_sample_block, for the threshold that about 1,024 of its keys reach, and lists the
+// keys at or above it (kListCap at most) in its one read. A row the sample misjudges -- fewer than the
+// budget's blocks listed (underflow) or more than kListCap (overflow) -- goes on from the counts that
+// read took: a k-th largest of zero writes the tokens in one more read; else each further level of
+// the counts reads the row once more until its candidates fit the list (listed at level 1 or 2) or
+// the k-th largest is known in full (k-th at level 3). At most four reads and the sample. Round 2: a
+// listed row's selection is written in block order from a bitmap of its blocks in shared memory, which
+// holds kSelectBitmapBlocks (524,288 tokens); a longer row sorts its selection instead.
+inline constexpr int32_t kResidentBlocks = 8192;
+inline constexpr int32_t kListCap = 2048;
+inline constexpr int32_t kSelectBitmapBlocks = (kResidentBlocks - 2 * kListCap) * 32;
+inline constexpr int32_t kSamplePiece = 8;  // one 32-byte sector of scores
+inline constexpr int32_t kSamplePieces = 256;
+__host__ __device__ inline int32_t select_sample_pieces(int32_t blocks) {
+  return blocks / 64 < kSamplePieces ? blocks / 64 : kSamplePieces;
+}
+__host__ __device__ inline int32_t select_sample_block(int32_t piece, int32_t pieces, int32_t blocks) {
+  return static_cast<int32_t>(static_cast<int64_t>(piece) * (blocks / kSamplePiece) / pieces) * kSamplePiece;
+}
+enum SelectPath : int32_t {
+  kSelectResident,    // held in shared memory
+  kSelectListed,      // listed above the sample's threshold
+  kSelectUnderflow,   // the sample misjudged its row: these also count one of the four below
+  kSelectOverflow,
+  kSelectZeroKth,
+  kSelectListLevel1,
+  kSelectListLevel2,
+  kSelectKthLevel3,
+  kSelectPaths
+};
+
+// Prepare, score and select every row of the batch, in waves of prompt_wave_rows (launch_plan.h's
+// indexer_wave_rows: a lane's rows as the card's L2 holds their scores, GitHub #950) through scratch,
+// within the scratch select_scratch_bytes reserves (a 256-row wave at the bound) or what the caller's
+// arena has free beyond it; out.tokens / out.counts are written at the batch's global rows. A call whose
 // batch.max_visible is at most dense_threshold() (prefill only) sets out.dense and launches nothing.
-inline constexpr int32_t kWaveRows = 256;
 Status select(const Geometry &g, const Paged &paged, const Rope &rope, const void *q_norm,
               const Batch &batch, const void *qk, Selection &out, ninfer::DeviceArena &scratch,
               cudaStream_t stream);
 std::size_t select_scratch_bytes(const Geometry &g, int32_t rows, int32_t max_visible);
+// GitHub #950: the rows of select()'s waves for a lane of `rows` rows whose blocks number at most
+// `max_blocks`, on the current card, within `room` bytes of scratch for a wave's queries and scores.
+int32_t prompt_wave_rows(const Geometry &g, int32_t rows, int32_t max_blocks, std::size_t room = SIZE_MAX);
 
 // [indexer_entry.cu] fn_indexer_select's body on the section `paged`: the projection of x, a verify
 // call's raw keys to its records (attention layer `attn_ordinal`'s), append_keys, then select. 0, or

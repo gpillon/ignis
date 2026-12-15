@@ -36,6 +36,7 @@ without a restart.
 | Swift 1.5 for 16 GB cards | `swift-1.5-27b-16g` | Swift 1.5 with a 3-bit trellis body; it answers to `swift-1.5-27b` on a 16 GB card. | 12.5 GiB |
 | Qwen3.8-Flash-Next | `qwen3.8-flash-next` | A 125B mixture-of-experts model with 6B active parameters, its experts re-quantized to 2.5 bits per weight on average. A VRAM cache holds the hot experts and the rest stream from host RAM. Optional image input. | 68.2 GiB with its MTP and vision companions |
 | Qwen4-35B-A3B (an experiment) | `qwen4-35b-a3b` (from 0.12.0 the family's name: its files are `qwen4-35b-a3b-nvfp4`, the default on a Blackwell card of 32 GB or more, and `qwen4-35b-a3b-trellis-3bpw`, the default on every other card that loads it) | The first experiment of 0.11.3, which may change in later releases; the 27B and Flash-Next are the stable models. A mixture-of-experts model with 3B active parameters, every expert in VRAM on a 32 GB Blackwell card: from 0.12.0 in NVFP4, as its published checkpoint stores them, or at 3 bits per weight on average in the trellis file, 0.11.3's, which from 0.12.0 also loads on a card of 12 GB or more of every generation, part of its experts in host RAM below 24 GB (measured on an RTX 3090 and on RTX 50 cards of 16 and 12 GB). Images, its own reasoning efforts and a context of 1,048,576 tokens on the RTX 5090; [its two files and what it does not do yet](../concepts/models-and-artifacts.md#qwen4-35b-a3b). | 31.3 GiB for the NVFP4 file, 25.7 GiB for the trellis file, each one `.ignis` file with its MTP head, vision tower and, from 0.12.0, DFlash2 drafter |
+| Qwen4-35B-A3B, uncensored (an experiment) | `qwen4-35b-a3b-abliterated` (from 0.12.0 the variant's name: its file is `qwen4-35b-a3b-abliterated-nvfp4` on a Blackwell card of 32 GB or more and `qwen4-35b-a3b-abliterated-trellis-3bpw` on the others) | Qwen4-35B-A3B converted from an abliteration of it, with the same MTP head, vision tower and DFlash2 drafter. Admitted on a smoke check, not on the 27B's gate: [read its page](../guides/uncensored.md#qwen4-35b-a3b) before exposing it. | 31.3 GiB with NVFP4 experts, 25.7 GiB with trellis ones |
 | Qwen-Image-2.1-Turbo | `ignis-image-2.1-turbo` | The [image model](../api/images.md): generation and edits from up to ten input images. Its weights are for non-commercial use only. | 15.6 GiB |
 
 You can add models of your own with an
@@ -130,17 +131,20 @@ You can add models of your own with an
   [Where each model loads](../reference/models.md#where-each-model-loads) is
   the table, every built-in model on every card above.
   A release is built
-  for compute capabilities 8.6 and 12.0 (`86;120a`). Other cards, including
-  the DGX Spark, are not
-  supported; [why not DGX Spark?](../guides/dgx-spark.md) gives the reasoning.
+  for compute capabilities 8.6 and 12.0 (`86;120a`). Other cards are not
+  supported. From 0.12.0 a release also carries an experimental build for the
+  DGX Spark (compute capability 12.1):
+  [DGX Spark](../guides/dgx-spark.md) says what has run on it.
   A start on one is refused before anything loads, naming the card, its
   compute capability and the ones the build supports
   ([Troubleshooting](../troubleshooting.md#this-builds-kernels-run-on-compute-capability-120-rtx-50-rtx-pro-built-for-120a-the-card-is--89-which-they-were-not-built-for)).
 - **Operating systems.** Windows and Linux on x86-64. A `v*` release publishes
   a Windows `.zip`, a Linux `.tar.gz` and a `linux/amd64` container image
-  ([Install](install.md)). There is no ARM build.
+  ([Install](install.md)). From 0.12.0 the archive and the image exist for
+  arm64 Linux too, for the DGX Spark alone.
 - **Driver.** The host's NVIDIA driver must support the CUDA major version the
-  build was compiled with (the Linux tarball needs the CUDA 13 runtime). The
+  build was compiled with (a Linux tarball before 0.12.0 also needs the CUDA
+  13 runtime). The
   container image carries no driver; the container runtime injects the
   host's.
 - **Host RAM.** Flash-Next needs about 46-47 GB of available RAM on a 32 GB

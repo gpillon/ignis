@@ -815,13 +815,20 @@ fn cuda_scheduler_for(
         );
     }
     // GitHub #489: the solo width as configured and as the load resolved it.
+    // GitHub #946: and the bound Qwen4-35B-A3B's `auto` adapts each span within.
+    let solo_wait_ms = shape
+        .solo_read(family, config.prefill_chunk_solo == crate::config::SoloWidth::Auto)
+        .and_then(|read| read.adapt)
+        .map(|adapt| adapt.wait.as_millis() as u64);
+    let solo_text = shape.solo_text(config.prefill_chunk_solo);
     tracing::info!(
         name: "ignis.runtime.prefill_chunk_solo",
         prefill_chunk_solo = %config.prefill_chunk_solo,
         width = shape.solo_width(),
         prefill_chunk = shape.prefill_chunk,
+        solo_wait_ms,
         "{}",
-        shape.solo_text(config.prefill_chunk_solo)
+        solo_wait_ms.map_or(solo_text.clone(), |ms| format!("{solo_text}, each span within {ms} ms"))
     );
     tracing::info!(
         name: "ignis.model.loaded",
@@ -1118,6 +1125,7 @@ pub(crate) mod tests {
         let on = |major: u32, minor: u32| {
             let card = profile::Card::Read(profile::CardReading {
                 total: 24 << 30,
+                unified_memory: false,
                 name: "a test card".to_owned(),
                 capability: arch::ComputeCapability::new(major, minor),
                 built_for: arch::BuiltArchitectures::parse("86;120a").unwrap(),
@@ -1166,6 +1174,7 @@ pub(crate) mod tests {
         std::fs::write(&sidecar, "{}").expect("sidecar");
         let card = profile::Card::Read(profile::CardReading {
             total: 32 << 30,
+            unified_memory: false,
             name: "a test card".to_owned(),
             capability: arch::ComputeCapability::new(12, 0),
             built_for: arch::BuiltArchitectures::parse("86;120a").unwrap(),

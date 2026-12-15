@@ -10,9 +10,9 @@ lowers those values until the plan fits, the **adaptation**, in place of a refus
 
 **The class and its profile**
 
-- A class is total memory alone, with one built-in profile each; the GPU generation is a second axis (ADR 0079),
-  and the 12 GB class has no lower bound (ADR 0098). A total of no class is refused, naming `--profile`; a named
-  profile always wins, `none` included. `rtx50-16gb`, the 16 GB profile's first name, stays an alias.
+- A class is total memory, with one built-in profile each; the GPU generation is a second axis (ADR 0079),
+  and the 12 GB class has no lower bound (ADR 0098). The 128 GB one is also memory the CPU shares (DGX Spark,
+  #965). A card of no class is refused, naming `--profile`; a named profile always wins, `none` included.
 - What each profile sets is the code's, and every value of it a default: the operator overrides it, the load adapts
   it.
 

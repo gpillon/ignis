@@ -60,6 +60,18 @@ tells the two apart. A difference from the reference it causes is a declared
 departure, not a regression (ADR 0037).
 _Avoid_: fork, divergence.
 
+**Device record**:
+What a kernel's launch may read of a card: its SM count, L2 size, shared
+memory per SM and compute capability, read once per device by the **kernel
+leaf** (`kernel/src/launch_plan.h`, #955). A kernel takes them from the record
+and asks the device for none of them itself.
+
+**Launch plan**:
+A kernel's launch geometry (its grid, tile, wave, group size or CTA shape) as a
+pure function of the **device record** and the call's shape, never a constant
+tuned on one card. A CPU test holds each plan on the RTX 5090 and on a 36-SM
+card (#955; `docs/agents/testing.md`, "A launch plan and its CPU test").
+
 **Lane**:
 A concurrent decode slot. Requests hold a lane while decoding.
 
@@ -1231,12 +1243,16 @@ KV page. _Avoid_: "solo scratch
 reservation" (nothing is reserved for it beside the cache).
 
 **Solo wait bound**:
-The most a request that arrives while a prompt is read at the **solo width**
-waits for the chunk in flight to end, in percent of a **prefill chunk**'s
-wait, a chunk's wait counted as its tokens' (`model.prefill_chunk_solo_wait`,
-200 by default): Qwen4-35B-A3B's `auto` solo width is the widest within it
-whose plan keeps the **solo read's loan**. _Avoid_: "solo latency budget" (it
-bounds a ratio, not seconds).
+The most a request that arrives while Qwen4-35B-A3B reads a prompt with no
+lane decode-ready waits for the span in flight to end, in milliseconds
+(`model.prefill_solo_wait_ms`, 2000 by default): under `auto` each span of
+the read is the widest proven width, up to the **solo width** the load kept,
+whose time the spans timed so far predict within it; no span is planned past
+it but the load's first wide one on hq-e8-2b KV, which nothing has timed. On
+BF16 KV a read's first span is the **prefill chunk**.
+`model.prefill_chunk_solo_wait`, a width ratio of the prefill chunk that
+0.12.0-beta.1 admitted on the chunk's own time, is read by no load from 0.12.0.
+_Avoid_: "solo latency budget", "solo wait" for the ratio.
 
 **Prefill scratch**:
 The load's one device region for a step's transient buffers, sized at load for
@@ -2214,19 +2230,20 @@ The device memory a profile is shaped for, by NVML's total: 12 GB, below
 14 GiB (RTX 5070, RTX 4070 family 12 GB, RTX 3060 12 GB, RTX 3080 Ti; no
 lower bound, a smaller card is read as the class and refused by its plan),
 16 GB, 14 up to 20 GiB (RTX 5060 Ti / 5070 Ti / 5080, RTX 4060 Ti 16 GB /
-4080), 24 GB (RTX 3090, RTX 4090), 32 GB (RTX 5090), 96 GB (RTX PRO 6000)
-(ADR 0063, ADR 0098). Memory alone: the **GPU generation** is a separate axis
+4080), 24 GB (RTX 3090, RTX 4090), 32 GB (RTX 5090), 96 GB (RTX PRO 6000),
+and 128 GB, 112 to 144 GiB the CPU shares (DGX Spark, where the total is the
+system's) (ADR 0063, ADR 0098). Memory alone: the **GPU generation** is a separate axis
 that decides routes, never the class. It decides which artifact, how many
 lanes, which drafter and what context the profile defaults to.
 _Avoid_: GPU tier.
 
 **Profile**:
 A named bundle of hardware-shaped field defaults (`--profile`, built-in
-`rtx-12gb`, `rtx-16gb` (also accepted as `rtx50-16gb`), `rtx-24gb`, `rtx5090`
-or `rtxpro6000`, or a config file's `profiles:`):
+`rtx-12gb`, `rtx-16gb` (also accepted as `rtx50-16gb`), `rtx-24gb`, `rtx5090`,
+`rtxpro6000` or `dgx-spark`, or a config file's `profiles:`):
 below the config file, above the hardcoded defaults — a default, never an
 override. `auto`, the default, picks the built-in profile of the card's **card
-class** from NVML's total memory (ADR 0063); a named profile always wins. A
+class** from its total memory (ADR 0063); a named profile always wins. A
 profile may set the ladder's step too: `rtx-12gb` steps 16,384 (ADR 0098).
 
 **Adaptation**:
@@ -2430,6 +2447,14 @@ warmup included) gets its own prompt, distinct from the first content token,
 so no prefix cache or host KV tier on either engine can serve it; the engine's
 own computed-prefill-token count must equal the prompt length or the sample is
 void.
+
+**Text bank**:
+The real text `ignis-bench qwen4-compare` cuts its long prompts from (GitHub
+#947): ignis's own source and docs at one commit, committed with the bench as
+a snapshot, longer than its longest read, so that a prompt routes to as many
+distinct experts as a user's does where a synthetic prompt routes to fewer.
+Each long prompt is a window of it.
+_Avoid_: corpus (the `--corpus` path's pre-tokenized ids), fixture.
 
 **ITL measurement window**:
 The stretch of a G3 ITL cell in which *every* decode lane was alive: it opens

@@ -79,6 +79,12 @@ const ABLITERATED_12G: &str = "qwen3.8-27b-abliterated-12g";
 const QWEN4: &str = "qwen4-35b-a3b-trellis-3bpw";
 /// Its NVFP4 file, the family name's default on a 32 GB Blackwell card (spec #842).
 const QWEN4_NVFP4: &str = "qwen4-35b-a3b-nvfp4";
+/// Its uncensored trellis file (GitHub #962), which the variant's name,
+/// `qwen4-35b-a3b-abliterated`, no entry's id, answers with.
+const QWEN4_UNCENSORED: &str = "qwen4-35b-a3b-abliterated-trellis-3bpw";
+/// Its uncensored NVFP4 file (GitHub #963), which the variant's name answers
+/// with on a Blackwell card of 32 GB or more.
+const QWEN4_UNCENSORED_NVFP4: &str = "qwen4-35b-a3b-abliterated-nvfp4";
 /// The catalog's CPU models: the three speech entries and the diarizer.
 const CPU_MODELS: [&str; 4] = ["qwen3-asr-1.7b", "qwen3-asr-1.7b-q8", "qwen3-asr-0.6b", "nemotron-3-diarization"];
 
@@ -495,6 +501,72 @@ async fn a_family_name_is_served_by_the_loaded_model_when_it_is_one_of_the_famil
     assert_eq!(loader.loads(), [QWEN4_NVFP4]);
 }
 
+/// GitHub #962, #963: a request naming the uncensored variant's name,
+/// `qwen4-35b-a3b-abliterated`, is served by Qwen4-35B-A3B's uncensored NVFP4
+/// file on an RTX 5090 and by its uncensored trellis file on a 16 GB card: by
+/// the loaded model with no switch when that file is loaded, the answer
+/// naming it, and by a switch to it from another model. The family's own name
+/// stays the standard files': from the uncensored file it switches to the
+/// card's default. `GET /v1/models` lists each file under its own id, never
+/// the name; the NVFP4 file's own id is refused, by name, on the 16 GB card.
+#[tokio::test]
+async fn the_uncensored_qwen4s_name_is_served_by_the_file_its_card_loads() {
+    let name = "qwen4-35b-a3b-abliterated";
+    let qwen4_loader = || {
+        let loader = MockLoader::new();
+        for id in [QWEN4, QWEN4_NVFP4, QWEN4_UNCENSORED, QWEN4_UNCENSORED_NVFP4] {
+            loader.header(id, ModelFamily::Qwen4_35bA3b);
+        }
+        loader
+    };
+    for (card, tag, uncensored, standard) in [
+        (rtx_5090(), "5090", QWEN4_UNCENSORED_NVFP4, QWEN4_NVFP4),
+        (card(16, "NVIDIA GeForce RTX 5080", 12, 0), "16gb", QWEN4_UNCENSORED, QWEN4),
+    ] {
+        let loader = qwen4_loader();
+        let server = server_on(&loader, uncensored, Some(card.clone()), &format!("variant-name-loaded-{tag}"));
+        let app = server.app();
+        for model in [name, "qwen4-35b-a3b-abliterated@agent", uncensored] {
+            let (status, completion) = send(&app, Method::POST, "/v1/chat/completions", Some(chat(model))).await;
+            assert_eq!((status, completion["model"].as_str()), (StatusCode::OK, Some(uncensored)), "{tag}, {model}: {completion}");
+        }
+        let (status, answered) = send(&app, Method::POST, "/v1/responses", Some(response_body(name))).await;
+        assert_eq!((status, answered["model"].as_str()), (StatusCode::OK, Some(uncensored)), "{tag}: {answered}");
+        assert!(loader.loads().is_empty(), "{tag}: served by the loaded model, no switch: {:?}", loader.loads());
+        let (_, models) = send(&app, Method::GET, "/v1/models", None).await;
+        let data = models["data"].as_array().unwrap();
+        let listed = data.iter().find(|entry| entry["id"] == uncensored).unwrap_or_else(|| panic!("{tag}: listed: {models}"));
+        assert_eq!((&listed["available"], &listed["active"]), (&json!(true), &json!(true)), "{tag}: {listed}");
+        assert!(data.iter().all(|entry| entry["id"] != name), "{tag}: the name is no entry: {models}");
+        let other = data.iter().find(|entry| entry["id"] == QWEN4_UNCENSORED_NVFP4).unwrap();
+        if tag == "5090" {
+            assert_eq!(other["available"], true, "{tag}: {other}");
+        } else {
+            assert_eq!(other["available"], false, "{tag}: {other}");
+            let reason = other["reason"].as_str().unwrap();
+            assert!(reason.starts_with(QWEN4_UNCENSORED_NVFP4) && !reason.contains("served by"), "{tag}: {reason}");
+        }
+        // The family's own name is the standard files'.
+        let (status, completion) = send(&app, Method::POST, "/v1/chat/completions", Some(chat("qwen4-35b-a3b"))).await;
+        assert_eq!((status, completion["model"].as_str()), (StatusCode::OK, Some(standard)), "{tag}: {completion}");
+        assert_eq!(loader.loads(), [standard], "{tag}");
+
+        let loader = qwen4_loader();
+        let server = server_on(&loader, QWEN4, Some(card.clone()), &format!("variant-name-switch-{tag}"));
+        let app = server.app();
+        let (status, completion) = send(&app, Method::POST, "/v1/chat/completions", Some(chat(name))).await;
+        assert_eq!((status, completion["model"].as_str()), (StatusCode::OK, Some(uncensored)), "{tag}: {completion}");
+        assert_eq!(loader.loads(), [uncensored], "{tag}: a switch to the uncensored file");
+    }
+    // The NVFP4 file's own id is refused by name where it does not load, and nothing is loaded.
+    let loader = qwen4_loader();
+    let server = server_on(&loader, QWEN4_UNCENSORED, Some(card(16, "NVIDIA GeForce RTX 5080", 12, 0)), "variant-nvfp4-refused");
+    let app = server.app();
+    let (status, body) = send(&app, Method::POST, "/v1/chat/completions", Some(chat(QWEN4_UNCENSORED_NVFP4))).await;
+    refused_needing(status, &body, QWEN4_UNCENSORED_NVFP4, CardClass::Gb32, CardClass::Gb16);
+    assert!(loader.loads().is_empty(), "{:?}", loader.loads());
+}
+
 #[tokio::test]
 async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_reason() {
     let loader = MockLoader::new();
@@ -506,14 +578,14 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
         models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
     assert_eq!(
         listed,
-        [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false)],
+        [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false), (QWEN4_UNCENSORED, true), (QWEN4_UNCENSORED_NVFP4, false)],
         "the entries it lists today, each marked: {models}"
     );
     let reason = |id: &str| -> String {
         let entry = models["data"].as_array().unwrap().iter().find(|entry| entry["id"] == id).unwrap();
         entry["reason"].as_str().unwrap_or_default().to_owned()
     };
-    for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4_NVFP4] {
+    for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4_NVFP4, QWEN4_UNCENSORED_NVFP4] {
         let reason = reason(id);
         assert!(reason.contains(id) && reason.contains("32 GB") && reason.contains("16 GB"), "{id}: {reason}");
     }
@@ -522,6 +594,7 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
     assert!(reason(ABLITERATED).contains(&format!("served by {ABLITERATED_16G}")), "{}", reason(ABLITERATED));
     assert!(!reason(FLASH_NEXT).contains("served by"), "{}", reason(FLASH_NEXT));
     assert!(!reason(QWEN4_NVFP4).contains("served by"), "{}", reason(QWEN4_NVFP4));
+    assert!(!reason(QWEN4_UNCENSORED_NVFP4).contains("served by"), "{}", reason(QWEN4_UNCENSORED_NVFP4));
     assert!(models["data"][0].get("reason").is_none(), "{models}");
 
     let (status, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
@@ -530,7 +603,7 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
         let id = row["id"].as_str().unwrap();
         // A speech model and the diarizer run on the CPU: no class, so no card refuses them.
         // GitHub #863: Qwen4-35B-A3B's trellis file loads on the 12 GB class and up.
-        let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || CPU_MODELS.contains(&id);
+        let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || id == QWEN4_UNCENSORED || CPU_MODELS.contains(&id);
         assert_eq!(row["available"], fits, "{row}");
         assert_eq!(row.get("reason").is_some(), !fits, "{row}");
         if !fits {
@@ -1000,14 +1073,14 @@ async fn on_an_rtx_3090_or_4090_the_27bs_ids_are_served_by_their_16gb_builds_and
             models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
         assert_eq!(
             listed,
-            [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false)],
+            [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false), (QWEN4_UNCENSORED, true), (QWEN4_UNCENSORED_NVFP4, false)],
             "{tag}: {models}"
         );
         let reason = |id: &str| -> String {
             let entry = models["data"].as_array().unwrap().iter().find(|entry| entry["id"] == id).unwrap();
             entry["reason"].as_str().unwrap_or_default().to_owned()
         };
-        for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4_NVFP4] {
+        for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4_NVFP4, QWEN4_UNCENSORED_NVFP4] {
             let reason = reason(id);
             assert!(reason.contains(id) && reason.contains("Blackwell generation") && reason.contains(&format!("of the {generation} generation")), "{id}: {reason}");
         }
@@ -1020,7 +1093,7 @@ async fn on_an_rtx_3090_or_4090_the_27bs_ids_are_served_by_their_16gb_builds_and
         let (_, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
         for row in catalog["data"].as_array().unwrap() {
             let id = row["id"].as_str().unwrap();
-            let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || CPU_MODELS.contains(&id);
+            let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || id == QWEN4_UNCENSORED || CPU_MODELS.contains(&id);
             assert_eq!((row["available"].as_bool(), row.get("reason").is_some()), (Some(fits), !fits), "{tag}: {row}");
             if !fits {
                 assert_eq!(row["switchable"], false, "{row}");
@@ -1164,7 +1237,7 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
             models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
         assert_eq!(
             listed,
-            [(TWELVE, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (SIXTEEN, false), (ABLITERATED_16G, false), (SWIFT, false), (SWIFT_16G, false), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false)],
+            [(TWELVE, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (SIXTEEN, false), (ABLITERATED_16G, false), (SWIFT, false), (SWIFT_16G, false), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false), (QWEN4_UNCENSORED, true), (QWEN4_UNCENSORED_NVFP4, false)],
             "{tag}: {models}"
         );
         let reason = |id: &str| -> String {
@@ -1181,11 +1254,18 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
             "{tag}: {}",
             reason(QWEN4_NVFP4)
         );
+        assert!(
+            reason(QWEN4_UNCENSORED_NVFP4).starts_with(QWEN4_UNCENSORED_NVFP4)
+                && reason(QWEN4_UNCENSORED_NVFP4).contains("a 32 GB card or larger")
+                && !reason(QWEN4_UNCENSORED_NVFP4).contains("served by"),
+            "{tag}: {}",
+            reason(QWEN4_UNCENSORED_NVFP4)
+        );
 
         let (_, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
         for row in catalog["data"].as_array().unwrap() {
             let id = row["id"].as_str().unwrap();
-            let fits = id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || CPU_MODELS.contains(&id);
+            let fits = id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || id == QWEN4_UNCENSORED || CPU_MODELS.contains(&id);
             assert_eq!((row["available"].as_bool(), row.get("reason").is_some()), (Some(fits), !fits), "{tag}: {row}");
             if !fits {
                 assert_eq!(row["switchable"], false, "{row}");

@@ -27,8 +27,10 @@ The models the server knows how to fetch without an operator catalog. Each is pi
 | [`swift-1.5-27b-16g`](#swift-15-27b-16g) | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | 12.5 GiB | [`swift-open-license-1.0`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis/blob/3fe94555a30b3df89a283bf61338281243642166/LICENSE) | `qwen3_8_27b_trellis_sc30-v2-ukisai-swift-1.5.ninfer` |
 | [`qwen3.8-27b-12g`](#qwen38-27b-12g) | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis) | 11.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis/blob/15333a0829f055e7ee25d6d5ef84fd8d521518c6/LICENSE) | `qwen3_8_27b_trellis_ig28-v2.ninfer` |
 | [`qwen3.8-27b-abliterated-12g`](#qwen38-27b-abliterated-12g) | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis) | 11.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis/blob/e8c856577476cedd7a0b762e8a13512bb4a2c089/LICENSE) | `qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer` |
-| [`qwen4-35b-a3b-trellis-3bpw`](#qwen4-35b-a3b-trellis-3bpw) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.7 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/59fecd8826976b7a88173226a415eccaf77d738f/LICENSE) | `qwen4_35b_a3b.ignis` |
-| [`qwen4-35b-a3b-nvfp4`](#qwen4-35b-a3b-nvfp4) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | 31.3 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/ec6749e56b78af1eaa837d87a7e05d4fb2566c8f/LICENSE) | `qwen4_35b_a3b_nvfp4.ignis` |
+| [`qwen4-35b-a3b-trellis-3bpw`](#qwen4-35b-a3b-trellis-3bpw) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.7 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/db0157b1a88a36a4bc84d2d5c32aa1e3060798b7/LICENSE) | `qwen4_35b_a3b.ignis` |
+| [`qwen4-35b-a3b-nvfp4`](#qwen4-35b-a3b-nvfp4) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | 31.3 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/f2dfec6fd548213555425d99d6e0ab1ca94df0f2/LICENSE) | `qwen4_35b_a3b_nvfp4.ignis` |
+| [`qwen4-35b-a3b-abliterated-trellis-3bpw`](#qwen4-35b-a3b-abliterated-trellis-3bpw) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis) | 25.7 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis/blob/6ca12966ad56f420b9f085d38011a48d1cc2e64f/LICENSE) | `qwen4_35b_a3b_abliterated.ignis` |
+| [`qwen4-35b-a3b-abliterated-nvfp4`](#qwen4-35b-a3b-abliterated-nvfp4) | [`gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis) | 31.3 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis/blob/7f2d6b9481165fa9cda6949411a606c175641b57/LICENSE) | `qwen4_35b_a3b_abliterated_nvfp4.ignis` |
 | [`qwen3-asr-1.7b`](#qwen3-asr-17b) | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 1.5 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE) | `Qwen3-ASR-1.7B-Q4_K_M.gguf` |
 | [`qwen3-asr-1.7b-q8`](#qwen3-asr-17b-q8) | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 2.3 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE) | `Qwen3-ASR-1.7B-Q8_0.gguf` |
 | [`qwen3-asr-0.6b`](#qwen3-asr-06b) | [`gpillon/Qwen3-ASR-0.6B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis) | 0.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis/blob/af02916ea7a532a667a907c2a163b16a8c04b433/LICENSE) | `Qwen3-ASR-0.6B-Q8_0.gguf` |
@@ -53,6 +55,8 @@ Each built-in model on each card ignis runs on, as the server decides it from th
 | `qwen3.8-27b-abliterated-12g` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 | `qwen4-35b-a3b-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 | `qwen4-35b-a3b-nvfp4` | loads | loads | refused (class) | refused (class) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) |
+| `qwen4-35b-a3b-abliterated-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
+| `qwen4-35b-a3b-abliterated-nvfp4` | loads | loads | refused (class) | refused (class) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) |
 
 The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen3-asr-0.6b`, `nemotron-3-diarization`) run on the CPU, beside whichever model the card holds, on every card.
 
@@ -152,19 +156,35 @@ The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen
 
 ## qwen4-35b-a3b-trellis-3bpw
 
-[`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) at revision `59fecd8826976b7a88173226a415eccaf77d738f`, 27,645,565,444 bytes in 1 file.
+[`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) at revision `db0157b1a88a36a4bc84d2d5c32aa1e3060798b7`, 27,645,635,093 bytes in 1 file.
 
 | File | Bytes | SHA-256 |
 |---|---|---|
-| `qwen4_35b_a3b.ignis` | 27,645,565,444 | `5f9baa0e20bfc2099c9556cfd2969b6655720fb9af45fa0c9529462f481be527` |
+| `qwen4_35b_a3b.ignis` | 27,645,635,093 | `b303d16bea7a5229afbd9ab37683a3647882c2961644cc5f5f78eedf6213096e` |
 
 ## qwen4-35b-a3b-nvfp4
 
-[`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) at revision `ec6749e56b78af1eaa837d87a7e05d4fb2566c8f`, 33,640,189,339 bytes in 1 file.
+[`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) at revision `f2dfec6fd548213555425d99d6e0ab1ca94df0f2`, 33,640,254,875 bytes in 1 file.
 
 | File | Bytes | SHA-256 |
 |---|---|---|
-| `qwen4_35b_a3b_nvfp4.ignis` | 33,640,189,339 | `881541f0d5adc76e68960352f8dca161134829512fc14e3be223e0a21ca9863d` |
+| `qwen4_35b_a3b_nvfp4.ignis` | 33,640,254,875 | `9b7f88c97926d6b680deeccf4b263a756153154238dfa7af6c0c736ba1091e62` |
+
+## qwen4-35b-a3b-abliterated-trellis-3bpw
+
+[`gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis) at revision `6ca12966ad56f420b9f085d38011a48d1cc2e64f`, 27,644,758,620 bytes in 1 file.
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `qwen4_35b_a3b_abliterated.ignis` | 27,644,758,620 | `73997d7fc5769540e9594518c75ab5935965d6d6506e2feca5fb46508069e8d3` |
+
+## qwen4-35b-a3b-abliterated-nvfp4
+
+[`gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis) at revision `7f2d6b9481165fa9cda6949411a606c175641b57`, 33,639,842,471 bytes in 1 file.
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `qwen4_35b_a3b_abliterated_nvfp4.ignis` | 33,639,842,471 | `2e2687829a5e19b68448655b0735fe497d6517840dc9c6e1ed1f6dfd36150717` |
 
 ## qwen3-asr-1.7b
 

@@ -180,8 +180,13 @@ pub fn convert(options: &Convert, geometry: &FlashNextGeometry, progress: &(dyn 
 /// The checkpoint's source record, with the shards that hold experts there
 /// at the size it lists.
 fn source(dir: &Path, shards: &[String]) -> Result<Value> {
-    let path = dir.join(SOURCE);
-    let value: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|e| fail(format!("read {}: {e}", path.display())))?)
+    source_at(&dir.join(SOURCE), dir, shards)
+}
+
+/// The source record at `path` of the checkpoint in `dir`, with `shards`
+/// there at the size it lists.
+pub(super) fn source_at(path: &Path, dir: &Path, shards: &[String]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| fail(format!("read {}: {e}", path.display())))?)
         .map_err(|e| fail(format!("{}: {e}", path.display())))?;
     let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| fail(format!("{} has no {key}", path.display())));
     let (repository, revision) = (text("repository")?, text("revision")?);
@@ -316,14 +321,14 @@ fn oracle(checkpoint: &mut Checkpoint, geometry: &FlashNextGeometry, layer: usiz
     Ok(oracle)
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let partial = path.with_extension("partial");
     std::fs::write(&partial, bytes)
         .and_then(|_| std::fs::rename(&partial, path))
         .map_err(|e| fail(format!("write {}: {e}", path.display())))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

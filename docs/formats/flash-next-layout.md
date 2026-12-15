@@ -829,9 +829,17 @@ container's `frontend/config.json`. What differs from Flash-Next's:
 - **The MTP companion (§13, GitHub #806)** is made the same way, from this checkpoint's own 31 `mtp.*` tensors
   (1.72 GB BF16): `convert_head.py run --model qwen4-35b-a3b`, then `--family mtp`, which takes the identity and
   the sizes from the `--pair-main` container. What differs from Flash-Next's: `model_id` `qwen4-35b-a3b-mtp`,
-  `weights_id` `mtp-trellis-3p0-fp8rows-849378c`, file `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, 541 objects (29 tensors
+  `weights_id` `mtp-trellis-3p0-fp8rows-c93e56b`, file `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, 541 objects (29 tensors
   and the projections of 256 experts), seeds at layer index 40. The load opens only the companion of the main
-  container's model, and refuses another model's by name.
+  container's model, and refuses another model's by name; it holds the head to its `model_id`, not its weights.
+  **The head's revision** (GitHub #972): Qwen updated the 31 `mtp.*` tensors after the trunk's revision ("Update
+  MTP weights (1207)", `e45bb952` and `c93e56b8`, files 31 to 33, the same headers; of their other tensors 1,012
+  hashed whole and 10 sampled are the same bytes, 185 large ones not compared). The head is read at `c93e56b88723044caa5fb44d752795e41f7a0cc8` (`checkpoint.py`'s `head_revision`, its
+  header cache `work/state/hub-c93e56b`) and the trunk stays converted from `849378c8`; the head's `converter.json`
+  records the revision it was read at. Files packed before #972 hold the head of `849378c8`, `weights_id`
+  `mtp-trellis-3p0-fp8rows-849378c`, and still load. `ignis-artifact-file replace` put the new head into the four
+  catalog files (`ignis-file.md`, "The command"), every other part as it was but the record part, whose
+  `record/mtp.json` is the new conversion's.
 - **The DFlash2 drafter (GitHub #813)** is a container of its own beside the main one, as the MTP head's is, made from
   the published drafter alone (`config.json` and `model.safetensors` at a pinned revision): `tools/27b-nvfp4-converter`'s
   `convert.py drafter --model qwen4-35b-a3b` writes the one unit `dflash2/` with the 27B drafter's objects and encoder
@@ -960,3 +968,85 @@ refused by its name, and beside the NVFP4 file the trellis file's drafter is ano
 From GitHub #912 the catalog's trellis file holds the drafter as a part of its own, which `pack` carries as it carries
 every part of the trellis file, with no `--added-part`; named for a part the trellis file holds, `--added-part` is
 refused.
+
+### 15.2 An abliteration's routed experts in NVFP4 (GitHub #963)
+
+huihui-ai's abliteration of Qwen4-35B-A3B (`huihui-ai/Huihui-Qwen4-35B-A3B-abliterated` at
+`ab982bc91941d8fb1404683ba9e8d3baef3ebe39`) changed the routed experts' down projection in layers 3 to 31 and no other
+routed expert tensor (#962's CPU check). No NVFP4 checkpoint of it exists. Its NVFP4 file is §15.1's with the
+abliteration's trellis file as the base, and a work tree that keeps the standard NVFP4 file's records but those.
+
+**The encoder** (`ignis_artifact::flash_next::nvfp4::quantize`) writes a BF16 matrix as §15.1's words, weight-only, by
+the rule Model Optimizer exports a weight with, in the FP32 arithmetic of its GPU export, where every division is a
+multiplication by the divisor's FP32 reciprocal:
+
+| | Rule |
+|---|---|
+| Weight scale | `fp32(amax · fp32(1/2688))`, `amax` the plane's largest magnitude; gate and up are one plane |
+| Block scale, per 16 along a row | `e4m3(fp32(fp32(bamax · fp32(1/6)) · fp32(1/scale)))`, rounded to nearest even; 1.0 (0x38) for a group of zeros |
+| Code | `x = fp32(w · fp32(1/fp32(e4m3 · scale)))` to the nearest E2M1 magnitude; a tie at 0.75, 1.75 or 3.5 rounds up, at 0.25, 1.25, 2.5 or 5 down; past 5 is 6 |
+| Sign | bit 3 is `x < 0`: a negative that rounds to zero is code 8, a negative zero code 0 |
+| Divisor | the weight scale's reciprocal, as §15.1 |
+
+**What the published records hold.** Held to the BF16 weights the abliteration did not change (every `gate_up_proj`,
+and `down_proj` in layers 0-2 and 32-39: 13,056 records), all 13,056 have the rule's weight scale and divisor, and
+under their own block scales the rule's codes, bit for bit: none of their 24,427,626,496 elements differs. The
+reciprocals decide the elements whose quotient sits on a bound; an exact division would round some of them the other
+way. Their block scales are not the maxima's: 439,188,814 of 1,526,726,656 (28.8%) are, and no record is the rule's
+byte for byte. The checkpoint's model card says it was calibrated with `local_hessian`, which picks each block scale
+against the calibration's activations; those are not published, so no rule derives those block scales from the
+weights. The maxima's block scales, which Model Optimizer makes without that calibration, are the only part of the rule
+the published records do not hold: their arithmetic follows the weight scale's, and no published record can check it.
+
+**The work tree** is §15.1's, written by `ignis-artifact-experts reencode`. Each layer's records are the standard
+NVFP4 file's, byte for byte, but the down records of the layers `--layers` names, which ignis encodes from the
+abliterated checkpoint's `down_proj` on the scales `--scales` names. Each layer's `input_scales.bin` holds the standard
+file's four scalars, so the activation scales are RadixArk's, not measured again. A layer's `reencode.json` says
+whether its down records are re-encoded, on which scales (`scales`) and how many took each way (`ways`), with the
+oracle's counts; `DONE` lists it. `converter.json` names the file the records come from (its name, `model_id`,
+`weights_id`, hash and its own `record/experts.json`), the BF16 checkpoint's source record, the layers, the scales,
+the ways, the criterion and the rule, the geometry `pack` reads, and the oracle's totals. With `--layers 3-31` it
+holds 7,424 re-encoded records and 13,056 of the standard file's, the same 18,124,636,160 bytes of records as §15.1's.
+
+**The scales of a re-encoded record** (`--scales`, in `converter.json` as `reencoded.scales`):
+
+| `--scales` | A changed record |
+|---|---|
+| `maxima`, the default | the rule's encoding of the abliterated weights: weight scale, divisor and block scales from their maxima, the codes on those |
+| `published` | per record, the published record's weight scale, divisor and block scales, kept, with the rule's codes of the abliterated weights on them, when its squared weight error is at most that of the maxima's record; the maxima's record otherwise |
+
+The squared weight error is the sum over the record's elements of `(w - v)²` in f64, `w` the BF16 weight and `v` its
+value `e2m1 · fp32(e4m3(block) · scale)`; a tie keeps the published scales. The published block scales come from the
+calibration, so no rule makes them from the abliterated weights; `published` keeps them where they fit those weights
+no worse than the maxima. On weights the abliteration did not change, the kept scales give the published record back
+byte for byte: it is the oracle's result on the weight scale and the codes, restated, and the oracle counts it as
+`records_identical_on_published_scales`. `converter.json`'s `reencoded.ways` counts the records each way took
+(`on_published_scales`, `on_maxima`); `reencoded.criterion` states the criterion under `published` and is null under
+`maxima`; `reencoded.rule` is the rule of each way. A layer done on other scales than those asked is written again.
+
+**Measured** on the published NVFP4 checkpoint's down records, the relative weight error `‖W − deq‖ / ‖W‖` of each
+record, mean (largest):
+
+| Down records | Held to | Published record | Maxima's record | Published scales, codes again | `--scales published` |
+|---|---|---|---|---|---|
+| layers 3-31, changed (7,424) | the abliterated weights | 0.0925 (0.284) | 0.0948 (0.0953) | 0.0869 (0.282) | 0.0869 (0.0952) |
+| layers 0-2 and 32-39 (2,816) | their own weights | 0.0865 (0.131) | 0.0947 (0.0953) | 0.0865 (0.131) | |
+
+Under `published`, 7,363 changed records keep the published scales and 61 take the maxima. The 61 are the records the
+abliteration moved most: 51 of them are among the 75 (1%) whose published record is farthest from the abliterated
+weights, and none is among the half nearest. A weight grown past the record's range (`6 · 448 · scale`) does not
+explain them: 2 of the 61 have one. On their own weights, 110 of the 2,816 unchanged published records have a larger
+weight error than the maxima's. The table is weight error, not the error of the layer's output that the calibration
+minimised on its activations: it does not rank the two ways on the model's output.
+
+**The oracle** (`--oracle`) holds every record the abliteration did not change, whose BF16 weights are on disk, to
+them: the weight scale is the rule's, and so are the codes encoded under the record's own block scales. It counts the
+block scales that are the maxima's, the records the rule gives back byte for byte, those it gives back on their own
+scales, and the records whose shard is not on disk, and names the first code that is not the rule's.
+
+**The commands.** `ignis-artifact-experts reencode --nvfp4 qwen4_35b_a3b_nvfp4.ignis --checkpoint <dir> --source
+<record> --layers 3-31 [--scales published] --work <work> --oracle` (at most 4 threads); the source record lists each
+shard's bytes and SHA-256, as `ignis-source.json` does, and the shards read must be its size. Then §15.1's `pack` with
+the abliteration's trellis file as `--base`. `ignis-artifact-file compare <a.ignis> <b.ignis>` reads both models whole and says, object
+by object, which are the same bytes under the same description in the same part, which differ and how, and which one
+side alone holds, grouped by name with its numbers as `N`, with each group's count and first numbers (the layers).

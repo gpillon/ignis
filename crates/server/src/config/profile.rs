@@ -9,9 +9,9 @@
 //! one code path, and a built-in profile is only the default contents of it.
 //!
 //! With no profile named, `auto` picks the built-in profile of the card's
-//! [`CardClass`], which is the card's total memory alone (ADR 0063): a total
-//! of no class is refused, naming `--profile`, and a named profile always
-//! wins, `none` included. Every value a profile gives is a default twice
+//! [`CardClass`], which is the card's total memory and whether the CPU shares
+//! it (ADR 0063): a card of no class is refused, naming `--profile`, and a
+//! named profile always wins, `none` included. Every value a profile gives is a default twice
 //! over: the operator overrides it, and a 27B load whose VRAM plan refuses it
 //! lowers it ([`crate::adaptation`]), where a value the operator named is
 //! refused instead.
@@ -36,8 +36,8 @@ pub const DEFAULT_PROFILE: &str = AUTO_PROFILE;
 /// config` and the Playground show `rtx5090`, never `auto`. It picks the
 /// class's profile by NAME, through the same [`lookup`] a named profile goes
 /// through: a config file's `profiles:` that redefines `rtx-12gb`,
-/// `rtx-16gb`, `rtx-24gb`, `rtx5090` or `rtxpro6000` replaces what `auto`
-/// picks for that class.
+/// `rtx-16gb`, `rtx-24gb`, `rtx5090`, `rtxpro6000` or `dgx-spark` replaces
+/// what `auto` picks for that class.
 pub const AUTO_PROFILE: &str = "auto";
 
 /// What the start could read of the card `--profile auto` chooses by. Injected
@@ -64,8 +64,12 @@ pub enum Card {
 /// build's kernels run on it at all ([`super::arch`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardReading {
-    /// The card's total memory in bytes, as NVML reports it.
+    /// The card's total memory in bytes, as NVML reports it, or the system's
+    /// where the two share it ([`CardReading::unified_memory`]).
     pub total: u64,
+    /// Whether that memory is the CPU's too, one pool for both (the DGX
+    /// Spark, GitHub #965): NVML has no memory figure of such a device.
+    pub unified_memory: bool,
     /// Its name, as NVML reports it ("NVIDIA GeForce RTX 5090").
     pub name: String,
     /// Its compute capability, as the CUDA runtime reports it.
@@ -75,10 +79,17 @@ pub struct CardReading {
 }
 
 impl CardReading {
-    /// The card's class, by its total ([`CardClass::of_total`]); `None` for a
-    /// total of no class.
+    /// The card's class: by its total where its memory is its own
+    /// ([`CardClass::of_total`]), and the 128 GB class where the CPU shares it
+    /// and the total is within [`CARD_CLASS_128GB_BYTES`], since that class's
+    /// profile leaves the host its part of the one memory. `None` for any
+    /// other.
     pub fn class(&self) -> Option<CardClass> {
-        CardClass::of_total(self.total)
+        if self.unified_memory {
+            CARD_CLASS_128GB_BYTES.contains(&self.total).then_some(CardClass::Gb128)
+        } else {
+            CardClass::of_total(self.total)
+        }
     }
 
     /// The card's GPU generation, by its compute capability
@@ -108,6 +119,7 @@ impl Card {
     pub fn blackwell(total: u64) -> Card {
         Card::Read(CardReading {
             total,
+            unified_memory: false,
             name: "NVIDIA RTX (Blackwell)".to_owned(),
             capability: ComputeCapability::new(12, 0),
             built_for: BuiltArchitectures::default_build(),
@@ -138,10 +150,11 @@ pub fn auto(card: Card) -> Result<Option<&'static str>, ConfigError> {
             "`--profile auto` could not read the card's total memory ({why}): name a profile with `--profile` or IGNIS_PROFILE ({}, or `none`)",
             built_in_names()
         ))),
-        Card::Read(CardReading { total, .. }) => CardClass::of_total(total).map(|class| Some(class.profile())).ok_or_else(|| {
+        Card::Read(card) => card.class().map(|class| Some(class.profile())).ok_or_else(|| {
             ConfigError(format!(
-                "`--profile auto`: a card of {:.1} GiB is no card class ({}): name a profile with `--profile` or IGNIS_PROFILE ({}, or `none`)",
-                total as f64 / (1u64 << 30) as f64,
+                "`--profile auto`: a card of {:.1} GiB{} is no card class ({}): name a profile with `--profile` or IGNIS_PROFILE ({}, or `none`)",
+                card.total as f64 / (1u64 << 30) as f64,
+                if card.unified_memory { " shared with the CPU" } else { "" },
                 class_bounds(),
                 built_in_names()
             ))
@@ -151,7 +164,8 @@ pub fn auto(card: Card) -> Result<Option<&'static str>, ConfigError> {
 
 /// The boundaries of every class, spelled from the `CARD_CLASS_*` constants:
 /// "12 GB below 14 GiB, 16 GB from 14 to under 20 GiB, 24 GB from 20 to under
-/// 28 GiB, 32 GB from 28 to 40 GiB, 96 GB from 88 to 104 GiB".
+/// 28 GiB, 32 GB from 28 to 40 GiB, 96 GB from 88 to 104 GiB, 128 GB from 112
+/// to 144 GiB shared with the CPU".
 fn class_bounds() -> String {
     CardClass::ALL.into_iter().map(|class| format!("{class} {}", class.totals())).collect::<Vec<_>>().join(", ")
 }
@@ -252,12 +266,23 @@ pub const NONE_PROFILE: &str = "none";
 /// that a long prompt would otherwise wait for.
 /// Qwen4-35B-A3B's values are measured on this card (`make bench-qwen4`, GitHub
 /// #807): 8 lanes, its whole trained context, 2,048 tokens a chunk. Its MTP head
-/// drafts 2 tokens, 1.65x speculation off at one lane, 1.44x at two and 1.22x at
-/// four; at eight lanes, which draft nothing, it costs 4-5%. It writes the
-/// recorded agent requests faster than the model's DFlash2 drafter (GitHub #817),
-/// so it stays the drafter, at the default row budget of 8. DFlash2, where named,
+/// writes the recorded agent requests faster than the model's DFlash2 drafter
+/// (GitHub #817), so it stays the drafter, at the default row budget of 8.
+/// Since the head Qwen published at `c93e56b8` (GitHub #972) it drafts up to 7
+/// tokens a round, a column and a chain step each costing 0.2 of a round
+/// (`draft_column_cost`, `draft_step_cost`): at 0.2 it wrote code 752 tok/s,
+/// JSON 748, conversation 487, prose 375 and the recorded agent requests 597
+/// at temperature 0, where 2 drafts at the costs' defaults wrote 553, 544,
+/// 450, 372 and 490, and at 0.25 two and four requests at once the same or
+/// faster. At the defaults the window of 7 drafted past what is taken on prose
+/// and conversation, and at 0.4 its chain stops at its first draft on code;
+/// 0.25 wrote within 3% of 0.2 either way, and 0.2 stays further from the
+/// rule's step near 0.3 (`docs/findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md`).
+/// DFlash2, where named,
 /// prices its rounds at those this build measured on the card (GitHub #890,
-/// `draft_round_costs: rtx5090`); the head keeps its column cost.
+/// `draft_round_costs: rtx5090`); the head keeps its column cost. Under every
+/// other profile a DFlash2 named for Qwen4-35B-A3B prices its columns at the
+/// same 0.2, a cost measured for the head alone.
 /// Where every expert and one full sequence do not fit together, the context
 /// pays (`vram.context_priority` 0, #861, ADR 0063): Qwen4-35B-A3B's
 /// context goes down until its experts fit, so it runs at the speed of
@@ -292,7 +317,8 @@ pub const NONE_PROFILE: &str = "none";
 /// make. The VRAM plan sizes the rest, the KV pool among it.
 ///
 /// Qwen4-35B-A3B runs on `rtxpro6000` (spec #842) at the context it was
-/// trained to, 1,048,576 tokens, 8 decode lanes, its MTP head at 2 drafts, a
+/// trained to, 1,048,576 tokens, 8 decode lanes, its MTP head at 7 drafts and
+/// costs of 0.2 as on the 5090 (GitHub #972), a
 /// 2,048-token prompt chunk as on the 5090, and its vision tower on the device
 /// as every model's is there, and the context pays where its experts do not
 /// fit beside it (`vram.context_priority` 0), Flash-Next's experts (100), as
@@ -339,13 +365,8 @@ pub const NONE_PROFILE: &str = "none";
 /// 2,048 (4,096 leaves less than the spare reservation past the context), its
 /// pool 352,768 tokens against 386,048. Flash-Next's `prefill_chunk` 2,048 is
 /// a placeholder no card of the class has measured (GitHub #526).
-/// Qwen4-35B-A3B drafts with its MTP head at 2 tokens and a row budget of 5,
-/// chosen on the RTX 5090 under a 16 GB budget (GitHub #817): one request
-/// drafts 2 a round and writes the recorded agent requests about a fifth
-/// faster than no drafting, two draft 1 each and stay faster than none, and
-/// from three the head steps aside, where its memory, taken from the expert
-/// cache, still leaves it slower than no drafting. DFlash2 was the slower
-/// drafter there, alone and at once.
+/// Qwen4-35B-A3B's drafter on this class is in the paragraph on `rtx-16gb`
+/// and `rtx-12gb` below.
 ///
 /// `rtx-12gb` is the 12 GB class (spec #630, ADR 0098): the RTX 5070, the
 /// 12 GB RTX 4070 family, the RTX 3060 12 GB and the RTX 3080 Ti, the cards
@@ -420,8 +441,9 @@ pub const NONE_PROFILE: &str = "none";
 /// here, its catalog entry stating the 12 GB class and no generation) at the
 /// context it was trained to, 1,048,576 tokens, with every expert in VRAM,
 /// and with the RTX 5090 profile's other Qwen4 values: 8 decode lanes, a
-/// 2,048-token prompt chunk, its MTP head at 2 drafts at the default row
-/// budget (the 5090's measured round costs are that card's alone), and vision
+/// 2,048-token prompt chunk, its MTP head at 7 drafts and costs of 0.2 at the
+/// default row budget (GitHub #972; the 5090's measured DFlash2 round costs
+/// are that card's alone), and vision
 /// on in host RAM, which takes no VRAM. They are provisional, from the
 /// plan's arithmetic under
 /// [`RTX_24GB_SIMULATED_BUDGET_BYTES`] (`runtime`'s test of it): the lines a
@@ -450,27 +472,53 @@ pub const NONE_PROFILE: &str = "none";
 /// [`RTX_12GB_SIMULATED_BUDGET_BYTES`]; the CI build of 5acd2dd5,
 /// 2026-12-08), recorded in
 /// `docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`.
-/// On both, the MTP head at 2 drafts and a row budget of 5 (GitHub #817),
-/// which on rented cards (GitHub #865,
-/// `docs/findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md`)
-/// wrote code 41% faster alone than no drafting on an RTX 5070, and 44% and
-/// 53% on an RTX 5060 Ti and an RTX 5080, the 16 GB class's two ends, and
-/// four requests at once 6%, 10% and 8% slower; on 12 GB it takes 0.47 GB of
-/// the cache, where the RTX 5090 under 12 GiB at one lane had found it within
-/// 3% of no drafting. On 16 GB: the offloaded KV pool's
+/// On both, the MTP head at 7 drafts, a row budget of 8 and costs of 0.2
+/// (GitHub #972), measured on a rented RTX 5070 Ti under the 16 GB class's
+/// plan and a rented RTX 3060 12 GB under the 12 GB class's
+/// (`docs/findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md`):
+/// against the 2 drafts, 5 rows and default costs before it, code 21% and 22%
+/// faster alone, JSON 30% and 26%, conversation 7% and 9%, prose 0.5% and 3%,
+/// and four requests at once 10% and 13%, where 2 drafts had written them
+/// 7% and 5% slower than no drafting and 7 drafts 2% and 7% faster. 7
+/// drafts on 5 rows wrote what 4 drafts write; 8 rows take about 50 MB of the
+/// expert cache past 5, the KV pool the same. The drafter takes 0.5-0.6 GB of
+/// the cache in all. On 16 GB: the offloaded KV pool's
 /// default, and a 2,048-token chunk, since 4,096 wrote 2-7% slower alone and
 /// 12% slower four at once for a first token 7-8% sooner; a prompt read alone
-/// at 16,384 tokens, a bound on a short request's wait of 800 percent of the
-/// chunk's (GitHub #946, until the width adapts), since against 4,096 a
-/// 65,536-token prompt's first token came in 3.86 s against 5.51 s on the
-/// trellis file and 5.21 s against 12.64 s on the NVFP4 one, for a short
-/// request that arrives during the read waiting about 0.94 s and 1.15 s for
-/// the span to end. On 12 GB: a KV
+/// by the `auto` solo width, up to 16,384 tokens a span, each span within the
+/// default wait bound of 2 s (GitHub #946, `model.prefill_solo_wait_ms`),
+/// since against 4,096 a 65,536-token prompt's first token came in 3.86 s
+/// against 5.51 s on the trellis file and 5.21 s against 12.64 s on the NVFP4
+/// one, for a short request that arrives during the read waiting about 0.94 s
+/// and 1.15 s for a 16,384-token span to end. On 12 GB: a KV
 /// pool of one full sequence and a page a host
 /// slot (262,656 tokens), since the default's second sequence took 0.92 GB
 /// of cache and wrote 15% slower; a 4,096-token chunk alone or beside
-/// others, which got the first token 14-38% sooner for 3-5% of writing; and
-/// the 27B's 512 MiB of headroom.
+/// others, which got the first token 14-38% sooner for 3-5% of writing, the
+/// solo width named at it until a wider one's wait and loan are measured on
+/// the class (GitHub #935, #946); and the 27B's 512 MiB of headroom.
+///
+/// `dgx-spark` is the DGX Spark and the other machines of its chip (GB10:
+/// sm_121, 48 SMs, 128 GB of LPDDR5x the CPU and the GPU share; GitHub #965).
+/// Its memory values follow from that one memory. 48 GiB of headroom, for
+/// every model, is what the GPU's budget leaves to the host's side of a load
+/// and to the system, since the VRAM plan and the host plan each count the
+/// memory free at start as theirs: Flash-Next sizes it, whose whole n-gram
+/// table (28.8 GB, `ngram.hot_bytes: auto`), other host lines and margin take
+/// 36.4 GB. The context pays where the experts do not fit beside it
+/// (`vram.context_priority` 0, Flash-Next's too), because an expert kept in
+/// host RAM there takes its bytes twice and frees none, and the vision tower
+/// is resident, its host copy being the same memory. The contexts are the
+/// models' whole ones. The prefill chunks, the drafters and the lanes are
+/// starting points: 2,048-token chunks, so that a lane waits less for a chunk
+/// on 48 SMs, and the 96 GB profile's drafters (the owner's call of
+/// 2026-12-13, until a Spark's numbers): Qwen4-35B-A3B's MTP head at 7 and
+/// costs of 0.2 (GitHub #972), which verifies the drafts that pay, and Flash-Next's at 3, whose head states no
+/// chance to choose by. On a Spark only
+/// Qwen4-35B-A3B's trellis file has run, at this chunk, context, drafter and
+/// lanes (121 tokens a second on code, 2026-12-11). No built-in profile's
+/// name is a card's alone: the class is what `auto` reads
+/// ([`CardReading::class`]).
 ///
 /// Every built-in profile turns vision on for the 27B, in its `qwen38`
 /// section (GitHub #557, ADR 0087), and `rtx5090` for Qwen4-35B-A3B too, in
@@ -499,7 +547,7 @@ const BUILT_IN: &str = r#"{
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 15, "shape_policy": "mixed" },
             "qwen38flashnext": { "decode_lanes": 3 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8, "draft_round_costs": "rtx5090" }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2, "draft_round_costs": "rtx5090" }
         }
     },
     "rtxpro6000": {
@@ -516,7 +564,26 @@ const BUILT_IN: &str = r#"{
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
             "qwen38flashnext": { "backend": "mtp", "draft_tokens": 3, "decode_lanes": 8 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
+        },
+        "ngram": { "hot_bytes": "auto" }
+    },
+    "dgx-spark": {
+        "vram": {
+            "headroom_bytes": "48G",
+            "qwen38flashnext": { "context_priority": 0 },
+            "qwen435ba3b": { "context_priority": 0 }
+        },
+        "model": {
+            "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
+            "qwen38flashnext": { "max_context": 1048576, "prefill_chunk": 2048 },
+            "qwen435ba3b": { "max_context": 1048576, "prefill_chunk": 2048 }
+        },
+        "vision": { "residency": "device", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
+        "spec": {
+            "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
+            "qwen38flashnext": { "backend": "mtp", "draft_tokens": 3, "decode_lanes": 8 },
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
         },
         "ngram": { "hot_bytes": "auto" }
     },
@@ -528,13 +595,13 @@ const BUILT_IN: &str = r#"{
         "model": {
             "qwen38": { "max_context": 262144, "prefill_chunk_solo": 1024 },
             "qwen38flashnext": { "prefill_chunk": 2048 },
-            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048, "prefill_chunk_solo_wait": 800 }
+            "qwen435ba3b": { "max_context": 524288, "prefill_chunk": 2048 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7, "decode_lanes": 2, "draft_head": "auto" },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5, "decode_lanes": 4 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "draft_rows": 8, "decode_lanes": 4, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
         }
     },
     "rtx-12gb": {
@@ -545,13 +612,13 @@ const BUILT_IN: &str = r#"{
         "model": {
             "adapt_context_step": 16384,
             "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 },
-            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo_wait": 100 }
+            "qwen435ba3b": { "max_context": 262144, "prefill_chunk": 4096, "prefill_chunk_solo": 4096 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5, "decode_lanes": 4 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "draft_rows": 8, "decode_lanes": 4, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
         }
     },
     "rtx-24gb": {
@@ -571,7 +638,7 @@ const BUILT_IN: &str = r#"{
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
         }
     }
 }"#;
@@ -587,6 +654,8 @@ pub enum CardClass {
     Gb24,
     Gb32,
     Gb96,
+    /// Of memory the CPU shares, alone: the DGX Spark.
+    Gb128,
 }
 
 /// The total memories each [`CardClass`] covers (spec 27b-16gb/04, spec #474,
@@ -596,20 +665,25 @@ pub enum CardClass {
 /// including, 20 GiB the 16 GB class (a 16 GB card reports ~15.9 GiB), from 20
 /// GiB up to, but not including, 28 GiB the 24 GB one (the RTX 3090 and RTX
 /// 4090, 24 GiB), 28-40 GiB the 32 GB one (the 5090 ~31.8 GiB), 88-104 GiB the
-/// 96 GB one (the RTX PRO 6000 ~95.6 GiB). Any other total is no class:
-/// `--profile auto` refuses it, naming `--profile`.
+/// 96 GB one (the RTX PRO 6000 ~95.6 GiB). 112-144 GiB is the 128 GB one, only
+/// where the CPU shares the memory (the DGX Spark, ~120 GiB of the system's
+/// total, GitHub #965): a card of that size with a memory of its own is no
+/// class. Any other total is none either: `--profile auto` refuses it, naming
+/// `--profile`.
 pub const CARD_CLASS_12GB_BELOW_BYTES: u64 = 14 << 30;
 pub const CARD_CLASS_16GB_BELOW_BYTES: u64 = 20 << 30;
 pub const CARD_CLASS_24GB_BYTES: std::ops::Range<u64> = CARD_CLASS_16GB_BELOW_BYTES..*CARD_CLASS_32GB_BYTES.start();
 pub const CARD_CLASS_32GB_BYTES: std::ops::RangeInclusive<u64> = (28 << 30)..=(40 << 30);
 pub const CARD_CLASS_96GB_BYTES: std::ops::RangeInclusive<u64> = (88 << 30)..=(104 << 30);
+pub const CARD_CLASS_128GB_BYTES: std::ops::RangeInclusive<u64> = (112 << 30)..=(144 << 30);
 
 impl CardClass {
     /// Every class, smallest first.
-    pub const ALL: [CardClass; 5] = [Self::Gb12, Self::Gb16, Self::Gb24, Self::Gb32, Self::Gb96];
+    pub const ALL: [CardClass; 6] = [Self::Gb12, Self::Gb16, Self::Gb24, Self::Gb32, Self::Gb96, Self::Gb128];
 
-    /// The class a card whose total memory is `total_bytes` belongs to, by
-    /// the boundaries above; `None` for a total between or past them.
+    /// The class a card of `total_bytes` of its own memory belongs to, by
+    /// the boundaries above; `None` for a total between or past them. Never
+    /// the 128 GB one, whose memory is the CPU's too ([`CardReading::class`]).
     pub fn of_total(total_bytes: u64) -> Option<Self> {
         if total_bytes < CARD_CLASS_12GB_BELOW_BYTES {
             Some(Self::Gb12)
@@ -628,7 +702,8 @@ impl CardClass {
 
     /// The total memories the class covers, spelled from the `CARD_CLASS_*`
     /// constants: "below 14 GiB", "from 14 to under 20 GiB", "from 20 to
-    /// under 28 GiB", "from 28 to 40 GiB", "from 88 to 104 GiB".
+    /// under 28 GiB", "from 28 to 40 GiB", "from 88 to 104 GiB", "from 112 to
+    /// 144 GiB shared with the CPU".
     pub fn totals(self) -> String {
         let gib = |bytes: u64| bytes >> 30;
         match self {
@@ -637,6 +712,7 @@ impl CardClass {
             Self::Gb24 => format!("from {} to under {} GiB", gib(CARD_CLASS_24GB_BYTES.start), gib(CARD_CLASS_24GB_BYTES.end)),
             Self::Gb32 => format!("from {} to {} GiB", gib(*CARD_CLASS_32GB_BYTES.start()), gib(*CARD_CLASS_32GB_BYTES.end())),
             Self::Gb96 => format!("from {} to {} GiB", gib(*CARD_CLASS_96GB_BYTES.start()), gib(*CARD_CLASS_96GB_BYTES.end())),
+            Self::Gb128 => format!("from {} to {} GiB shared with the CPU", gib(*CARD_CLASS_128GB_BYTES.start()), gib(*CARD_CLASS_128GB_BYTES.end())),
         }
     }
 
@@ -648,6 +724,7 @@ impl CardClass {
             Self::Gb24 => 24,
             Self::Gb32 => 32,
             Self::Gb96 => 96,
+            Self::Gb128 => 128,
         }
     }
 
@@ -665,6 +742,7 @@ impl CardClass {
             Self::Gb24 => "rtx-24gb",
             Self::Gb32 => "rtx5090",
             Self::Gb96 => "rtxpro6000",
+            Self::Gb128 => "dgx-spark",
         }
     }
 }
@@ -764,16 +842,34 @@ pub(crate) mod testing {
     pub(crate) fn reading(total: u64, name: &str, major: u32, minor: u32) -> CardReading {
         CardReading {
             total,
+            unified_memory: false,
             name: name.to_owned(),
             capability: ComputeCapability::new(major, minor),
             built_for: BuiltArchitectures::parse("86;120a").expect("the release's list parses"),
         }
     }
 
+    /// A DGX Spark as a start reads it (GitHub #965): the system's total, of
+    /// memory the CPU shares, compute capability 12.1, under a build whose
+    /// kernels were compiled for `121a`.
+    pub(crate) fn dgx_spark() -> CardReading {
+        CardReading {
+            total: 125_513_988 * 1024,
+            unified_memory: true,
+            name: "NVIDIA GB10".to_owned(),
+            capability: ComputeCapability::new(12, 1),
+            built_for: BuiltArchitectures::parse("121a").expect("the Spark build's list parses"),
+        }
+    }
+
     /// A Blackwell card (compute capability 12.0) of `class`: the card the
     /// class rule's tests are written for, whose generation every entry fits.
+    /// The 128 GB one's memory is the CPU's too, which its class is.
     pub(crate) fn on(class: CardClass) -> CardReading {
-        reading(u64::from(class.gb()) << 30, "NVIDIA RTX (Blackwell)", 12, 0)
+        CardReading {
+            unified_memory: class == CardClass::Gb128,
+            ..reading(u64::from(class.gb()) << 30, "NVIDIA RTX (Blackwell)", 12, 0)
+        }
     }
 
     /// The cards spec #474 is written for, by total memory and compute
@@ -941,7 +1037,7 @@ mod tests {
         use super::super::source::{resolve_settings, Fit, Sources};
         use ignis_core::compute::ModelFamily;
 
-        for profile in ["rtx5090", "rtxpro6000", "rtx-24gb", "rtx-16gb", "rtx-12gb", "no profile"] {
+        for profile in ["rtx5090", "rtxpro6000", "dgx-spark", "rtx-24gb", "rtx-16gb", "rtx-12gb", "no profile"] {
             let sources = Sources { profile: built_in().get(profile).cloned().unwrap_or_default(), ..Sources::default() };
             for (family, measured_context) in [(ModelFamily::FlashNext, None), (ModelFamily::Qwen4_35bA3b, Some(40_960))] {
                 let settings = resolve_settings(&sources, Some(family), Fit::Start).unwrap().settings;
@@ -1034,8 +1130,9 @@ mod tests {
     }
 
     /// Spec #842: the 96 GB class runs Qwen4-35B-A3B at its whole context, 8
-    /// lanes, the MTP head at 2 drafts, a 2,048-token chunk and the vision
-    /// tower on the device, resolved with no GPU.
+    /// lanes, the MTP head at 7 drafts and costs of 0.2 (GitHub #972), a
+    /// 2,048-token chunk and the vision tower on the device, resolved with no
+    /// GPU.
     #[test]
     fn the_rtxpro6000_profile_runs_qwen4_35b_a3b_at_its_whole_context_on_8_lanes_with_vision_on_the_device() {
         use ignis_core::compute::ModelFamily::Qwen4_35bA3b as Qwen4;
@@ -1046,7 +1143,8 @@ mod tests {
         assert_eq!(get("model", "prefill_chunk"), "2048");
         assert_eq!(get("spec", "decode_lanes"), "8");
         assert_eq!(get("spec", "backend"), "mtp");
-        assert_eq!(get("spec", "draft_tokens"), "2");
+        assert_eq!(get("spec", "draft_tokens"), "7");
+        assert_eq!((get("spec", "draft_column_cost"), get("spec", "draft_step_cost")), ("0.2".to_string(), "0.2".to_string()));
         assert_eq!(get("vision", "enabled"), "true");
         assert_eq!(pro.get(field("vision", "residency").unwrap(), None).unwrap().raw, "device", "every model's, ADR 0075");
     }
@@ -1215,7 +1313,7 @@ mod tests {
             assert_eq!((spec.backend, spec.draft_tokens), (Some(SpecChoice::Backend(backend)), Some(window)), "{name}");
             held.push(name);
         }
-        assert_eq!(held, ["rtx-12gb", "rtx-16gb", "rtx-24gb", "rtxpro6000"], "the profiles held");
+        assert_eq!(held, ["dgx-spark", "rtx-12gb", "rtx-16gb", "rtx-24gb", "rtxpro6000"], "the profiles held");
     }
 
     /// The owner's call for Qwen4-35B-A3B: its whole n-gram table in RAM where
@@ -1279,6 +1377,84 @@ mod tests {
         assert_eq!(class(141.0), None, "a 141 GB card");
     }
 
+    /// GitHub #965: the 128 GB class is a size and a shared memory, both. A
+    /// Spark is it, at either end of the range too; a card of the same total
+    /// with its own memory is no class, and neither is a shared memory of
+    /// another class's size, whose profile would leave the host nothing.
+    #[test]
+    fn the_128gb_class_is_memory_the_cpu_shares() {
+        let spark = testing::dgx_spark();
+        assert_eq!(spark.class(), Some(CardClass::Gb128));
+        assert_eq!(auto(Card::Read(spark.clone())), Ok(Some("dgx-spark")));
+        let shared = |total: u64, unified_memory: bool| CardReading { total, unified_memory, ..testing::dgx_spark() };
+        let (least, most) = (*CARD_CLASS_128GB_BYTES.start(), *CARD_CLASS_128GB_BYTES.end());
+        for total in [least, most] {
+            assert_eq!(shared(total, true).class(), Some(CardClass::Gb128), "{total} bytes");
+            assert_eq!(shared(total, false).class(), None, "{total} bytes of its own");
+        }
+        for total in [16 << 30, 32 << 30, 96 << 30, least - 1, most + 1] {
+            assert_eq!(shared(total, true).class(), None, "{total} bytes shared");
+        }
+        let refused = auto(Card::Read(shared(64 << 30, true))).unwrap_err().0;
+        assert!(refused.contains("a card of 64.0 GiB shared with the CPU is no card class"), "{refused}");
+        assert!(refused.contains("128 GB from 112 to 144 GiB shared with the CPU") && refused.contains("dgx-spark"), "{refused}");
+        let own = auto(Card::Read(shared(least, false))).unwrap_err().0;
+        assert!(own.contains("a card of 112.0 GiB is no card class"), "{own}");
+    }
+
+    /// GitHub #965: what `dgx-spark` gives because its memory is one: 48 GiB
+    /// left out of the GPU's budget for every model, no expert kept in host
+    /// RAM before the context has paid, the vision tower resident and the
+    /// whole n-gram table in memory. Each model at its whole context.
+    #[test]
+    fn the_dgx_spark_profile_leaves_the_host_its_part_of_the_one_memory() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use ignis_core::compute::ModelFamily::{FlashNext, Qwen38_27b, Qwen4_35bA3b};
+
+        let sources = Sources { profile: built_in()["dgx-spark"].clone(), ..Sources::default() };
+        for family in [Qwen38_27b, FlashNext, Qwen4_35bA3b] {
+            let resolution = resolve_settings(&sources, Some(family), Fit::Start).unwrap();
+            assert!(resolution.dropped.is_empty(), "{family:?}: {:?}", resolution.dropped);
+            let settings = resolution.settings;
+            assert_eq!(settings.vram.headroom_bytes, 48 << 30, "{family:?}");
+            assert_eq!((settings.model.max_context, settings.model.prefill_chunk), (1_048_576, 2048), "{family:?}");
+            if family != Qwen38_27b {
+                assert_eq!(settings.vram.context_priority, 0, "{family:?}");
+                assert_eq!(settings.ngram.hot_bytes.map(|bytes| bytes.to_string()).as_deref(), Some("auto"), "{family:?}");
+            }
+        }
+        let profiles = built_in();
+        assert_eq!(profiles["dgx-spark"].get(field("vision", "residency").unwrap(), None).unwrap().raw, "device");
+    }
+
+    /// GitHub #965, the owner's call of 2026-12-13 until a Spark's numbers:
+    /// under `dgx-spark` both expert models draft with their MTP heads on 8
+    /// lanes, as the 96 GB profile's do: Qwen4-35B-A3B at most 7 tokens a
+    /// round (GitHub #972, the owner's call of 2026-12-14) and Flash-Next 3.
+    /// Qwen4-35B-A3B's rounds choose how many of them to verify: its draft
+    /// vocabulary is on, which states each draft's chance, and a column and a
+    /// chain step cost 0.2 of a round each, which that chance is weighed
+    /// against.
+    #[test]
+    fn the_dgx_spark_profile_drafts_with_the_expert_models_mtp_heads() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use super::super::SpecChoice;
+        use ignis_core::compute::ModelFamily::{FlashNext, Qwen4_35bA3b};
+        use ignis_core::speculation::DraftLength;
+        use ignis_core::SpeculativeBackend;
+
+        let sources = Sources { profile: built_in()["dgx-spark"].clone(), ..Sources::default() };
+        let spec = |family| resolve_settings(&sources, Some(family), Fit::Start).unwrap().settings.spec;
+        let mtp = Some(SpecChoice::Backend(SpeculativeBackend::Mtp));
+        let flash = spec(FlashNext);
+        assert_eq!((flash.backend, flash.draft_tokens, flash.decode_lanes), (mtp, Some(3), Some(8)));
+        let qwen4 = spec(Qwen4_35bA3b);
+        assert_eq!((qwen4.backend, qwen4.draft_tokens, qwen4.decode_lanes), (mtp, Some(7), Some(8)));
+        assert!(qwen4.draft_vocab, "the head states a chance for each draft");
+        assert!(DraftLength::new(qwen4.draft_column_cost).chooses(), "a column costs, so a round verifies the drafts that pay");
+        assert_eq!((qwen4.draft_column_cost, qwen4.draft_step_cost), (200, 200));
+    }
+
     #[test]
     fn a_card_class_is_named_by_its_gb_and_orders_by_size() {
         for class in CardClass::ALL {
@@ -1289,6 +1465,7 @@ mod tests {
         assert_eq!(CardClass::from_gb(48), None);
         assert!(CardClass::Gb12 < CardClass::Gb16);
         assert!(CardClass::Gb16 < CardClass::Gb24 && CardClass::Gb24 < CardClass::Gb32 && CardClass::Gb32 < CardClass::Gb96);
+        assert!(CardClass::Gb96 < CardClass::Gb128);
         assert_eq!(CardClass::Gb12.to_string(), "12 GB");
         assert_eq!(CardClass::Gb12.profile(), "rtx-12gb");
         assert_eq!(CardClass::Gb12.totals(), "below 14 GiB");
@@ -1298,6 +1475,8 @@ mod tests {
         assert_eq!(CardClass::Gb24.profile(), "rtx-24gb");
         assert_eq!(CardClass::Gb32.profile(), "rtx5090", "the 5090's class keeps its profile");
         assert_eq!(CardClass::Gb96.profile(), "rtxpro6000");
+        assert_eq!(CardClass::Gb128.profile(), "dgx-spark");
+        assert_eq!(CardClass::Gb128.totals(), "from 112 to 144 GiB shared with the CPU");
     }
 
     #[test]
@@ -1318,6 +1497,6 @@ mod tests {
         assert_eq!(lookup("rtx5090", &from_file).unwrap(), mine);
         assert_eq!(lookup("rtx5090", &BTreeMap::new()).unwrap(), built_in()["rtx5090"]);
         let err = lookup("no-such-card", &from_file).unwrap_err().0;
-        assert!(err.contains("`no-such-card`") && err.contains("a4000, rtx-12gb, rtx-16gb, rtx-24gb, rtx5090"), "{err}");
+        assert!(err.contains("`no-such-card`") && err.contains("a4000, dgx-spark, rtx-12gb, rtx-16gb, rtx-24gb, rtx5090"), "{err}");
     }
 }

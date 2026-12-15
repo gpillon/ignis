@@ -13,7 +13,9 @@
 // other call the routes these switches choose between. A call the GDN chain or the QSA half takes
 // runs their own grouped projections whatever Gdn or Qsa say: IGNIS_FN_GDN_FUSED=0 and
 // IGNIS_FN_QSA_FUSED=0 change only the calls those routes leave to gdn::run and qsa::run (prefill
-// chunks of several tokens, verify calls outside their shapes, BF16 K/V, other geometries). The
+// chunks of several tokens, verify calls outside their shapes, BF16 K/V, other geometries). GitHub
+// #956: in a prompt chunk the same two put the projections of x on the 16-bit route in one
+// tensor-core launch (prompt_groupable, fn_linear_segments), the same bits as one launch each. The
 // overlap route carries the norm in its down launch, so IGNIS_FN_HC_FUSED=0 (or IGNIS_FN_FUSION=0)
 // turns it off too.
 

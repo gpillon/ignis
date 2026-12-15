@@ -505,12 +505,12 @@ int main() {
     };
     const std::string bound = plan(nullptr);
     check(bound == "(planned)", "the load ABI plans a complete Flash-Next set: got \"" + bound + "\"");
-    // GitHub #932: Flash-Next runs no Pairs form, so it plans whatever IGNIS_FN_PROMPT_PAIRS says.
-    set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
-    const std::string pairs_switch = plan(nullptr);
-    set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
-    check(pairs_switch == "(planned)",
-          "Flash-Next plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + pairs_switch + "\"");
+    // GitHub #949: Flash-Next runs no Union form, so it plans whatever IGNIS_FN_PROMPT_UNION says.
+    set_environment("IGNIS_FN_PROMPT_UNION", "3");
+    const std::string union_switch = plan(nullptr);
+    set_environment("IGNIS_FN_PROMPT_UNION", nullptr);
+    check(union_switch == "(planned)",
+          "Flash-Next plans whatever IGNIS_FN_PROMPT_UNION says: got \"" + union_switch + "\"");
     check(out.workspace_bytes > 0 && out.decode_graph_bytes > 0 && out.sampling_bytes > 0 &&
               out.activation_bytes > 0 && out.verify_round_bytes == 0 && out.drafter_round_bytes == 0 &&
               out.media_embedding_bytes == 0,
@@ -527,6 +527,8 @@ int main() {
     // switch does not know is refused by name.
     set_environment("IGNIS_MOE_PREFILL", "w8a8");
     const std::string fn_w8a8 = plan(nullptr);
+    set_environment("IGNIS_MOE_PREFILL", "w8a8-split");  // GitHub #959: the same route on its split kernels
+    const std::string fn_split = plan(nullptr);
     set_environment("IGNIS_MOE_PREFILL", "f16");
     const std::string fn_f16 = plan(nullptr);
     set_environment("IGNIS_MOE_PREFILL", "int8");
@@ -535,9 +537,17 @@ int main() {
     check(fn_w8a8.find("IGNIS_MOE_PREFILL=w8a8") != std::string::npos &&
               fn_w8a8.find("Qwen4-35B-A3B") != std::string::npos,
           "IGNIS_MOE_PREFILL=w8a8 refuses Flash-Next's plan by name: got \"" + fn_w8a8 + "\"");
+    check(fn_split.find("IGNIS_MOE_PREFILL=w8a8-split") != std::string::npos &&
+              fn_split.find("Qwen4-35B-A3B") != std::string::npos,
+          "IGNIS_MOE_PREFILL=w8a8-split refuses Flash-Next's plan by name: got \"" + fn_split + "\"");
     check(fn_f16 == "(planned)", "Flash-Next plans under IGNIS_MOE_PREFILL=f16: got \"" + fn_f16 + "\"");
     check(fn_unknown.find("IGNIS_MOE_PREFILL") != std::string::npos && fn_unknown.find("int8") != std::string::npos,
           "an IGNIS_MOE_PREFILL the switch does not know refuses Flash-Next's plan by name: got \"" + fn_unknown + "\"");
+    // GitHub #959 round 3: Flash-Next's experts run no integer route, so its load never reads IGNIS_MOE_W8A8_TILES.
+    set_environment("IGNIS_MOE_W8A8_TILES", "256");
+    const std::string fn_tiles = plan(nullptr);
+    set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+    check(fn_tiles == "(planned)", "Flash-Next plans whatever IGNIS_MOE_W8A8_TILES says: got \"" + fn_tiles + "\"");
     // GitHub #846: a slot table in an expert format whose kernel entries this build does not have
     // is refused at load by name, before any launch: the routed experts' and the MTP head's. NVFP4's
     // (GitHub #847) are Qwen4-35B-A3B's routed experts' only.
@@ -803,8 +813,9 @@ int main() {
           check(trellis == "(planned)", std::string("a trellis load plans whatever ") + name + " says: got \"" + trellis + "\"");
         }
         // GitHub #940: an NVFP4 file's experts have their own prompt entry, which reads no route, so its
-        // load plans under IGNIS_MOE_PREFILL=w8a8 as under f16; a trellis load plans both, w8a8 its default.
-        for (const char *route : {"w8a8", "f16"}) {
+        // load plans under IGNIS_MOE_PREFILL=w8a8 (and w8a8-split, GitHub #959) as under f16; a trellis load
+        // plans each, w8a8 its default.
+        for (const char *route : {"w8a8", "w8a8-split", "f16"}) {
           set_environment("IGNIS_MOE_PREFILL", route);
           const std::string nvfp4 = with("static", nullptr, IGNIS_MOE_FORMAT_NVFP4);
           const std::string trellis = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
@@ -819,6 +830,40 @@ int main() {
         check(unknown_route.find("IGNIS_MOE_PREFILL") != std::string::npos,
               "an IGNIS_MOE_PREFILL the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" + unknown_route +
                   "\"");
+        // GitHub #959 round 3: IGNIS_MOE_W8A8_TILES, read at a load whose prompt runs the integer route: the
+        // trellis load plans under each of its values and refuses one it does not know by name; the NVFP4
+        // load, whose experts run their own entry, and a trellis load on f16 plan whatever it says.
+        for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead", "128-split", "128-hybrid"}) {
+          set_environment("IGNIS_MOE_W8A8_TILES", tiles);
+          const std::string trellis = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+          set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+          check(trellis == "(planned)",
+                std::string("Qwen4-35B-A3B's trellis load plans under IGNIS_MOE_W8A8_TILES=") + tiles + ": got \"" + trellis + "\"");
+        }
+        set_environment("IGNIS_MOE_W8A8_TILES", "256");
+        const std::string unknown_tiles = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        const std::string nvfp4_tiles = with("static", nullptr, IGNIS_MOE_FORMAT_NVFP4);
+        set_environment("IGNIS_MOE_PREFILL", "f16");
+        const std::string f16_tiles = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        set_environment("IGNIS_MOE_PREFILL", nullptr);
+        set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+        check(unknown_tiles.find("IGNIS_MOE_W8A8_TILES") != std::string::npos && unknown_tiles.find("256") != std::string::npos,
+              "an IGNIS_MOE_W8A8_TILES the switch does not know refuses Qwen4-35B-A3B's trellis plan by name: got \"" +
+                  unknown_tiles + "\"");
+        check(nvfp4_tiles == "(planned)" && f16_tiles == "(planned)",
+              "the NVFP4 load and the trellis load on f16 plan whatever IGNIS_MOE_W8A8_TILES says: got \"" + nvfp4_tiles + "\", \"" +
+                  f16_tiles + "\"");
+        // Round 4: IGNIS_MOE_W8A8_DOWN_WAVE, a wave's tokens (a multiple of 64): the trellis load plans under one
+        // and refuses a value that is not, by name.
+        set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "128");
+        const std::string wave = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "100");
+        const std::string bad_wave = with("static", nullptr, IGNIS_MOE_FORMAT_TRELLIS);
+        set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
+        check(wave == "(planned)", "Qwen4-35B-A3B's trellis load plans under IGNIS_MOE_W8A8_DOWN_WAVE=128: got \"" + wave + "\"");
+        check(bad_wave.find("IGNIS_MOE_W8A8_DOWN_WAVE") != std::string::npos && bad_wave.find("100") != std::string::npos,
+              "an IGNIS_MOE_W8A8_DOWN_WAVE that is not a multiple of 64 refuses Qwen4-35B-A3B's trellis plan by name: got \"" +
+                  bad_wave + "\"");
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
@@ -1060,20 +1105,25 @@ int main() {
                 unknown_shared + "\"");
       check(bf16_shared == "(planned)",
             "BF16 prompt activations plan whatever IGNIS_PREFILL_SHARED_FP8 says: got \"" + bf16_shared + "\"");
-      // GitHub #932: and IGNIS_FN_PROMPT_PAIRS, read at the load and not at each attention call: a value it
-      // does not know refuses Qwen4-35B-A3B's plan by name, `1` plans, and the 27B plans whatever it says.
-      set_environment("IGNIS_FN_PROMPT_PAIRS", "2");
-      const std::string unknown_pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
-      const std::string the_27b_pairs_plan = plan_27b();
-      set_environment("IGNIS_FN_PROMPT_PAIRS", "1");
-      const std::string pairs = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
-      set_environment("IGNIS_FN_PROMPT_PAIRS", nullptr);
-      check(unknown_pairs.find("IGNIS_FN_PROMPT_PAIRS") != std::string::npos,
-            "an IGNIS_FN_PROMPT_PAIRS the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
-                unknown_pairs + "\"");
-      check(pairs == "(planned)", "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_PAIRS=1: got \"" + pairs + "\"");
-      check(the_27b_pairs_plan == "(planned)",
-            "the 27B plans whatever IGNIS_FN_PROMPT_PAIRS says: got \"" + the_27b_pairs_plan + "\"");
+      // GitHub #949: and IGNIS_FN_PROMPT_UNION, read at the load and not at each attention call: a value it
+      // does not know (`3`) refuses Qwen4-35B-A3B's plan by name, `0`, `2`, `4` and `8` plan, and the 27B plans
+      // whatever it says.
+      set_environment("IGNIS_FN_PROMPT_UNION", "3");
+      const std::string unknown_union = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_union_plan = plan_27b();
+      std::string unions;
+      for (const char *named : {"0", "2", "4", "8"}) {
+        set_environment("IGNIS_FN_PROMPT_UNION", named);
+        unions += activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      }
+      set_environment("IGNIS_FN_PROMPT_UNION", nullptr);
+      check(unknown_union.find("IGNIS_FN_PROMPT_UNION") != std::string::npos,
+            "an IGNIS_FN_PROMPT_UNION the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" +
+                unknown_union + "\"");
+      check(unions == "(planned)(planned)(planned)(planned)",
+            "Qwen4-35B-A3B plans with IGNIS_FN_PROMPT_UNION=0, 2, 4 and 8: got \"" + unions + "\"");
+      check(the_27b_union_plan == "(planned)",
+            "the 27B plans whatever IGNIS_FN_PROMPT_UNION says: got \"" + the_27b_union_plan + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.
@@ -1481,24 +1531,44 @@ int main() {
     };
     std::string error;
     const std::vector<ignis_bound_tensor> set = set_of(six_bit);
-    const auto w = bound(set, &error);
+    // GitHub #957: the same set with each plane at an address of its own, its payload's length apart,
+    // so a staged region's place is a real range: which payload holds it and what it overlaps.
+    std::vector<ignis_bound_tensor> spaced = set;
+    std::vector<std::pair<uintptr_t, std::size_t>> planes;  // base, payload bytes
+    {
+      uintptr_t at = 1 << 20;
+      for (std::size_t i = 0; i < trunk.size(); ++i) {
+        std::size_t bytes = 2;
+        for (int32_t d : trunk[i].shape) bytes *= static_cast<std::size_t>(d);
+        if (trunk[i].linear) {
+          bytes = ignis_fp8_payload_bytes(static_cast<uint32_t>(trunk[i].shape[0]), static_cast<uint32_t>(trunk[i].shape[1]));
+        }
+        spaced[i].qdata = reinterpret_cast<const void *>(at);
+        planes.emplace_back(at, bytes);
+        at += (bytes + 4095) / 4096 * 4096;
+      }
+    }
+    const auto w = bound(spaced, &error);
     check(w != nullptr, "Qwen4-35B-A3B's six-bit set binds: " + error);
     if (w != nullptr) {
-      std::size_t stage = 0, rewritten = 0;
-      for (std::size_t i = 0; i < trunk.size(); ++i) {
-        if (!trunk[i].linear || !six_bit(trunk[i].name) || trunk[i].name == "lm_head.weight" ||
-            trunk[i].name.find("shared_expert.") != std::string::npos) {
-          continue;
-        }
-        ++rewritten;
-        const auto rows = static_cast<uint32_t>(trunk[i].shape[0]), cols = static_cast<uint32_t>(trunk[i].shape[1]);
-        stage = std::max<std::size_t>(stage, (ignis_fp8_payload_bytes(rows, cols) + 255) / 256 * 256);
-      }
+      const auto up256 = [](std::size_t b) { return (b + 255) / 256 * 256; };
+      const auto payload = [&](int64_t rows, int64_t cols) {
+        return up256(ignis_fp8_payload_bytes(static_cast<uint32_t>(rows), static_cast<uint32_t>(cols)));
+      };
+      // ignis_f6_linear.h's layout: the form's rows take rows * cols * 25 / 32 bytes from the payload's
+      // start; the rest of the codes' rows * cols is read by no call.
+      const auto form_end = [&](int64_t rows, int64_t cols) {
+        return up256(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32 * 25));
+      };
+      const auto codes_end = [](int64_t rows, int64_t cols) {
+        return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) / 256 * 256;
+      };
       const auto *head = static_cast<const uint8_t *>(w->head.data);
-      const std::size_t form = (static_cast<std::size_t>(V) * 2048 / 32 * 25 + 255) / 256 * 256;
+      const std::size_t form = form_end(V, 2048);
       const auto &gdn = w->layers[0].attention ? w->layers[1] : w->layers[0];
       const auto &qsa = w->layers[3].attention ? w->layers[3] : w->layers[7];
-      check(w->head.format == WeightFormat::F6RowScale && w->head.stage == nullptr, "the head six-bit, staging nothing");
+      check(w->head.format == WeightFormat::F6RowScale && w->head.stage == nullptr && w->head.staged == nullptr,
+            "the head six-bit, staging nothing");
       check(gdn.gdn.in_proj_qkv.format == WeightFormat::F6RowScale && gdn.gdn.in_proj_b.format == WeightFormat::F6RowScale &&
                 gdn.gdn.out_proj.format == WeightFormat::F6RowScale && qsa.qsa.q_proj.format == WeightFormat::F6RowScale &&
                 qsa.qsa.o_proj.format == WeightFormat::F6RowScale &&
@@ -1508,14 +1578,93 @@ int main() {
       check(w->embed.format == WeightFormat::Fp8RowScale && gdn.attn_hc.mix_down.format == WeightFormat::Fp8RowScale &&
                 w->final_mixer.mix_up.format == WeightFormat::Fp8RowScale,
             "the embedding and the hyper-connection mixes FP8");
-      check(gdn.gdn.in_proj_qkv.stage == head + form && qsa.qsa.q_proj.stage == head + form &&
-                w->ngram.value_proj.stage == head + form,
-            "every six-bit linear stages past the head's form");
-      check(gdn.moe.shared_f6 && qsa.moe.shared_f6 && gdn.moe.shared_stage == head + form + stage,
-            "the shared expert six-bit, staging past the linears' " + std::to_string(stage) + " bytes");
-      std::printf("flash-next bind: Qwen4-35B-A3B six-bit, %zu linears and the shared expert stage in the head's "
-                  "%zu spare bytes from %zu\n",
-                  rewritten, static_cast<std::size_t>(V) * 2048 / 256 * 256 - form, form);
+      // Every six-bit matrix: staged once (its region) or staged per call (the per-call stages).
+      struct Matrix {
+        std::string name;
+        const void *data, *staged, *stage;
+        int64_t rows, cols;
+      };
+      std::vector<Matrix> matrices;
+      for (std::size_t l = 0; l < w->layers.size(); ++l) {
+        const auto &layer = w->layers[l];
+        const std::string p = "layers." + std::to_string(l) + ".";
+        const auto linear = [&](const char *name, const ignis::flash_next::Linear &x) {
+          matrices.push_back({p + name, x.data, x.staged, x.stage, x.rows, x.cols});
+        };
+        if (layer.attention) {
+          linear("q", layer.qsa.q_proj), linear("k", layer.qsa.k_proj), linear("v", layer.qsa.v_proj);
+          linear("o", layer.qsa.o_proj), linear("indexer qk", layer.qsa.indexer.qk_proj);
+        } else {
+          linear("qkv", layer.gdn.in_proj_qkv), linear("z", layer.gdn.in_proj_z), linear("a", layer.gdn.in_proj_a);
+          linear("b", layer.gdn.in_proj_b), linear("out", layer.gdn.out_proj);
+        }
+        const auto &m = layer.moe;
+        check(m.shared_f6 && m.shared_stage == nullptr, p + "shared expert: six-bit, with no per-call stage");
+        matrices.push_back({p + "shared gate", m.shared_gate, m.shared_gate_staged, nullptr, 512, 2048});
+        matrices.push_back({p + "shared up", m.shared_up, m.shared_up_staged, nullptr, 512, 2048});
+        matrices.push_back({p + "shared down", m.shared_down, m.shared_down_staged, nullptr, 2048, 512});
+      }
+      matrices.push_back({"n-gram key", w->ngram.key_proj.data, w->ngram.key_proj.staged, w->ngram.key_proj.stage, 8192, 2048});
+      matrices.push_back(
+          {"n-gram value", w->ngram.value_proj.data, w->ngram.value_proj.staged, w->ngram.value_proj.stage, 2048, 2048});
+      // The per-call stage: the largest a matrix staged per call takes, the GDN qkv's.
+      const std::size_t linear_stage = payload(8192, 2048);
+      std::vector<std::pair<uintptr_t, uintptr_t>> regions{
+          {reinterpret_cast<uintptr_t>(head + form), reinterpret_cast<uintptr_t>(head + form + linear_stage)}};
+      std::size_t once = 0, once_bytes = 0, per_call = 0, misplaced = 0;
+      std::vector<std::string> per_call_names;
+      for (const Matrix &m : matrices) {
+        if (m.staged == nullptr) {
+          ++per_call;
+          per_call_names.push_back(m.name);
+          check(m.stage == head + form, m.name + ": staged per call at the head's stage");
+          continue;
+        }
+        check(m.stage == nullptr, m.name + ": staged once, no per-call stage");
+        ++once;
+        const auto from = reinterpret_cast<uintptr_t>(m.staged), to = from + payload(m.rows, m.cols);
+        once_bytes += to - from;
+        regions.emplace_back(from, to);
+        // The plane that holds it, and whether the region is in that plane's unread bytes.
+        bool held = false;
+        for (std::size_t i = 0; i < trunk.size() && !held; ++i) {
+          if (from < planes[i].first || from >= planes[i].first + planes[i].second) continue;
+          held = true;
+          const bool six = set[i].qtype == IGNIS_QTYPE_F6B16_ROW_BF16S;
+          const int64_t rows = trunk[i].shape[0], cols = trunk[i].shape[1];
+          const uintptr_t unread = planes[i].first + (trunk[i].name == "lm_head.weight" ? form + linear_stage : form_end(rows, cols));
+          if (!six || from < unread || to > planes[i].first + codes_end(rows, cols)) ++misplaced;
+        }
+        if (!held) ++misplaced;
+      }
+      check(misplaced == 0, std::to_string(misplaced) + " staged regions outside a six-bit payload's unread bytes");
+      std::sort(regions.begin(), regions.end());
+      std::size_t overlapping = 0;
+      for (std::size_t i = 1; i < regions.size(); ++i) overlapping += regions[i].first < regions[i - 1].second ? 1 : 0;
+      check(overlapping == 0, std::to_string(overlapping) + " staged regions overlap another or the per-call stage");
+      // A worked example of the rule: layer 0's a, b and shared expert's three in its qkv's tail, from its
+      // form's end (8192 x 1600 bytes), each at the next 256-byte offset; the head's tail past the
+      // stage holds the n-gram value (4,198,400 bytes) and then the first ten out and o projections.
+      const auto &l0 = w->layers[0];
+      const auto *qkv0 = static_cast<const uint8_t *>(l0.gdn.in_proj_qkv.data);
+      check(!l0.attention && l0.gdn.in_proj_a.staged == qkv0 + 13107200 && l0.gdn.in_proj_b.staged == qkv0 + 13172992 &&
+                l0.moe.shared_gate_staged == qkv0 + 13238784 && l0.moe.shared_up_staged == qkv0 + 14288384 &&
+                l0.moe.shared_down_staged == qkv0 + 15337984,
+            "layer 0's a, b, shared gate, up and down staged once in its qkv's tail, in that order");
+      check(w->ngram.value_proj.staged == head + form + linear_stage &&
+                l0.gdn.out_proj.staged == head + form + linear_stage + 4198400 &&
+                w->layers[3].qsa.o_proj.staged == head + form + linear_stage + 4198400 + 3 * 8392704 &&
+                w->layers[9].gdn.out_proj.staged == head + form + linear_stage + 4198400 + 9 * 8392704 &&
+                w->layers[10].gdn.out_proj.staged == nullptr,
+            "the head's tail past the stage: the n-gram value, then layers 0 to 9's out and o projections");
+      // Staged per call: every qkv, z and q, the n-gram key, and the out and o projections from layer 10.
+      std::size_t expected = 1;
+      for (std::size_t l = 0; l < w->layers.size(); ++l) expected += w->layers[l].attention ? (l >= 10 ? 2 : 1) : (l >= 10 ? 3 : 2);
+      check(per_call == expected, std::to_string(per_call) + " matrices staged per call, " + std::to_string(expected) +
+                                      " expected (qkv, z, q, the n-gram key, out and o from layer 10)");
+      std::printf("flash-next bind: Qwen4-35B-A3B six-bit, %zu of %zu matrices staged once (%zu bytes) in unread "
+                  "bytes, %zu per call at the head's %zu-byte stage\n",
+                  once, matrices.size(), once_bytes, per_call, linear_stage);
     }
     // The plan: the six-bit load's lines are the FP8 load's.
     const auto plan = [&](const std::vector<ignis_bound_tensor> &tensors, ignis_model_reservations *r) {

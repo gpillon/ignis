@@ -214,13 +214,13 @@ fn expected(rest: &str, layers: usize, experts: u64, shapes: &[(&str, [u64; 2]);
 
 /// Whether `name` is a safetensors file's name in the checkpoint's own
 /// directory: the index is the download's, and is not trusted further.
-fn plain(name: &str) -> bool {
+pub(super) fn plain(name: &str) -> bool {
     name.ends_with(".safetensors") && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 /// The JSON header of the safetensors file at `path`: where its data starts,
 /// the header, and the file's size.
-fn read_header(path: &Path) -> Result<(u64, serde_json::Map<String, Value>, u64)> {
+pub(super) fn read_header(path: &Path) -> Result<(u64, serde_json::Map<String, Value>, u64)> {
     let io = |e: std::io::Error| fail(format!("read {}: {e}", path.display()));
     let mut file = File::open(path).map_err(io)?;
     let size = file.metadata().map_err(io)?.len();

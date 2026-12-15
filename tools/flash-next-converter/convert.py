@@ -250,9 +250,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="convert (resumes by itself)")
-    r.add_argument("--model", default="qwen3.8-flash-next", choices=("qwen3.8-flash-next", "qwen4-35b-a3b"))
+    r.add_argument("--model", default="qwen3.8-flash-next",
+                   choices=("qwen3.8-flash-next", "qwen4-35b-a3b", "qwen4-35b-a3b-abliterated"))
     r.add_argument("--out", default=None,
-                   help="default: the directory IGNIS_FLASH_NEXT_DIR or IGNIS_QWEN4_DIR names, the model's")
+                   help="default: the directory IGNIS_FLASH_NEXT_DIR or IGNIS_QWEN4_DIR names, the model's; "
+                        "qwen4-35b-a3b-abliterated has none and needs it")
     r.add_argument("--ood-dir", required=True, help="the study's real/ood (corpus files, pinned by sha256)")
     r.add_argument("--windows-dir", required=True, help="the 27B KLD study's windows directory")
     r.add_argument("--table-cache", default=None,

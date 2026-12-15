@@ -118,7 +118,7 @@ good_dump() {
     local name role rest
     # The covered kernels come from the list itself, so a kernel joining it
     # needs no edit here; #488's exempt kernels and the control are explicit.
-    for name in $(covered_kernels "${list:-$list_file}")         fa_int8_kernel nvfp4_a16_mma_kernel output_kernel fa_kernel not_in_the_list_kernel; do
+    for name in $(covered_kernels "${list:-$list_file}")         fa_int8_kernel nvfp4_a16_mma_kernel output_kernel attend_kernel fa_kernel not_in_the_list_kernel; do
         [ "${drop-}" = "$name" ] && continue
         local ops
         case $name in
@@ -131,8 +131,10 @@ good_dump() {
             output_kernel) ops="HMMA.1688.F32.TF32" ;;
             # The control: the window's BF16 form accumulates in f32.
             fa_kernel) ops="HMMA.16816.F32.BF16 IMMA.16832.S8.S8" ;;
-            # Not in the list: no rule of this check.
-            not_in_the_list_kernel) ops="HMMA.16816.F32.BF16" ;;
+            # #488's older sparse attend: BF16 MMA with an f32 accumulator.
+            attend_kernel) ops="HMMA.16816.F32.BF16" ;;
+            # Not in the list: held as a CUDA-core kernel (#948), and this one passes.
+            not_in_the_list_kernel) ops="" ;;
             *) ops=""; [ "$(role_of "${list:-$list_file}" "$name")" = mma ] && ops="IMMA.16832.S8.S8 IMMA.16832.S8.S8" ;;
         esac
         [ "${swap-}" = "$name" ] && ops=$swap_ops
@@ -224,12 +226,13 @@ rule() {
 
 # A passing build: every covered kernel as the rule wants it, the exceptions
 # and the control as they are in the build, a kernel outside the list that
-# breaks the rule without being refused.
+# keeps the rule.
 good_dump > "$dir/case.sass"
 rule 0 'sm_86 mma fa_int8_kernel: IMMA' "a passing build is read and its kernels reported"
 rule 0 'sm_86 exempt nvfp4_a16_mma_kernel: HMMA.16816.F32.BF16' "#488's drafter keeps its BF16 form and is reported"
 rule 0 'sm_86 exempt output_kernel: HMMA.1688.F32.TF32' "#488's chunked delta rule keeps its TF32 form"
 rule 0 'sm_86 control fa_kernel' "the negative control is read in a passing build"
+rule 0 'sm_86 exempt attend_kernel: HMMA.16816.F32.BF16' "#488's older sparse attend keeps its BF16 form and is reported"
 
 # A forbidden form in a covered kernel is refused, and the refusal names the
 # kernel and the opcode.
@@ -260,6 +263,35 @@ mma   brand_new_gemm_kernel
 '; } > "$dir/extended.list"
 list="$dir/extended.list" good_dump > "$dir/case.sass"
 FAKE_SASS="$dir/case.sass" IGNIS_FULL_RATE_LIST="$dir/extended.list" says 0 'sm_86 mma brand_new_gemm_kernel: IMMA' "a list with an extra covered kernel still gives a passing build" "$dir/both"
+
+# Every kernel of the sm_86 code is held, listed or not (#948): an unlisted kernel with a
+# refused form fails by name, one with a full-rate form passes and is reported.
+unlisted() { # unlisted <opcodes>
+    more=$(plain a_brand_new_kernel "$@") good_dump > "$dir/case.sass"
+}
+unlisted HMMA.16816.F32
+rule 1 'kernel a_brand_new_kernel \(.*\) holds HMMA.16816.F32, which is not a full-rate form.*in no line of mk/full-rate-kernels.txt' "a new unlisted f32-accumulate HMMA kernel is refused by name"
+unlisted IMMA.16832.S8.S8 HMMA.16816.F32.BF16
+rule 1 'kernel a_brand_new_kernel \(.*\) holds HMMA.16816.F32.BF16' "an unlisted kernel with any BF16 form is refused by name"
+unlisted HMMA.1688.F32.TF32
+rule 1 'kernel a_brand_new_kernel \(.*\) holds HMMA.1688.F32.TF32' "an unlisted kernel with a TF32 form is refused by name"
+unlisted QMMA.16832.F32.E4M3.E4M3
+rule 1 'kernel a_brand_new_kernel \(.*\) holds QMMA' "an unlisted kernel with an FP8 form is refused by name"
+more=$(templ a_brand_new_kernel HMMA.16816.F32) good_dump > "$dir/case.sass"
+rule 1 'kernel a_brand_new_kernel \(.*\) holds HMMA.16816.F32' "an unlisted template is refused by name, whichever instantiation"
+unlisted IMMA.16832.S8.S8 HMMA.16816
+rule 0 'sm_86 unlisted a_brand_new_kernel: IMMA.16832.S8.S8 x1 HMMA.16816 x1' "an unlisted kernel with full-rate forms passes and is reported"
+rule 0 'a_brand_new_kernel holds HMMA.16816 \(f16 accumulate, allowed\)' "an unlisted f16 accumulate is allowed and said"
+unlisted
+rule 0 'CUDA build' "an unlisted kernel with no MMA passes"
+# The prompt routes kept off 8.x by a guard in code (full_rate.h, #926) hold no MMA there; the
+# check holds them to it: a form in either is refused, and a dump without them is refused.
+forbid score_mma_kernel "HMMA.16816.F32.BF16" "HMMA.16816.F32.BF16"
+forbid pair_prompt_attend_kernel "HMMA.16816.F32.BF16" "HMMA.16816.F32.BF16"
+drop=score_mma_kernel good_dump > "$dir/case.sass"
+rule 1 'kernel score_mma_kernel, which .*full-rate-kernels.txt .*none of the binaries' "the indexer's tensor-core score kernel missing from the build is refused"
+drop=pair_prompt_attend_kernel good_dump > "$dir/case.sass"
+rule 1 'kernel pair_prompt_attend_kernel, which .*full-rate-kernels.txt .*none of the binaries' "the sparse attend's Pairs kernel missing from the build is refused"
 
 # A GEMM or band kernel holds integer MMA; a CUDA-core kernel needs none.
 swap=dense_prefill_gemm_kernel swap_ops="" good_dump > "$dir/case.sass"

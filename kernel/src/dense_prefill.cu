@@ -57,6 +57,7 @@
 #include "dense_prefill_internal.cuh"
 
 #include "int8_quant.cuh"
+#include "launch_plan.h"
 #include "moe_common.cuh"
 #include "trellis_decode.cuh"
 #include "trellis_linear_internal.cuh"
@@ -75,6 +76,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <type_traits>
 
 namespace ignis_dense {
 namespace {
@@ -168,6 +170,7 @@ struct A8Target {
 struct A8Group {
   A8Target m[IGNIS_DENSE_PREFILL_MAX_GROUP];
   int count;
+  int unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
 
 // One 128-block's four entries of a lane, x o suh then the Hadamard. Each product is rounded on
@@ -432,12 +435,14 @@ struct GemmParams {
   int nt;       // output tiles
   int raster;   // kTokensFastest or kOutputsFastest
   int epilogue; // ignis_tl::kStore, kAdd or kSwiGluUp
+  int unused0 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
   __nv_bfloat16 *y;
   __nv_bfloat16 *y2;  // the split's second half, else unused
   int ldy;
   int split;          // 0, or the split's half width
   int32_t *acc;       // non-null: the int32 accumulators [tokens][ldacc] instead of y
   int ldacc;
+  int unused1 = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
 
 template <int BM> struct Tile {
@@ -815,6 +820,7 @@ struct RowScaleParams {
   GemmParams g;
   const float *w_scale;  // [out]
   int y_f32;
+  int unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
 };
 
 // The row-scale epilogue from the tile's full-K accumulators: with g.acc the int32 accumulators,
@@ -935,6 +941,12 @@ struct SplitParams {
   uint32_t *started;  // [2 sms] a split tile's CTAs but its first that have begun their stages of it
   int4 *slots;        // [sms][kSlotBytes / 16]
 };
+static_assert(std::has_unique_object_representations_v<A8Target> &&
+                  std::has_unique_object_representations_v<A8Group> &&
+                  std::has_unique_object_representations_v<GemmParams> &&
+                  std::has_unique_object_representations_v<RowScaleParams> &&
+                  std::has_unique_object_representations_v<SplitParams>,
+              "no padding in a launch argument: every byte of a captured node is the call's");
 
 // The tile at raster index `tile`.
 __device__ __forceinline__ void tile_at(const GemmParams &p, int tile, int &tm, int &tn) {
@@ -1514,8 +1526,12 @@ extern "C" int32_t ignis_dense_prefill_prepare(void) {
   if (err != cudaSuccess) return fail(std::string("ignis_dense_prefill_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_dense_prefill_prepare: device index out of range");
   State st;
-  err = cudaDeviceGetAttribute(&st.sms, cudaDevAttrMultiProcessorCount, device);
-  if (err != cudaSuccess || st.sms <= 0) return fail("ignis_dense_prefill_prepare: no multiprocessor count");
+  // GitHub #955: the SM count of the card's record.
+  ignis::launch_plan::DeviceRecord card;
+  if (const char *why = ignis::launch_plan::device_record(device, &card)) {
+    return fail(std::string("ignis_dense_prefill_prepare: ") + why);
+  }
+  st.sms = card.sms;
   if (prepare_one<256, 3>(st) != 0 || prepare_one<256, 4>(st) != 0 || prepare_one<128, 3>(st) != 0 ||
       prepare_one<128, 4>(st) != 0) {
     return -1;
@@ -1750,12 +1766,9 @@ extern "C" int32_t ignis_dense_rowscale_gemm(const void *dense, uint32_t in, uin
 }
 
 extern "C" uint64_t ignis_dense_rowscale_split_bytes(void) {
-  int device = 0, sms = 0;
-  if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0) {
-    return 0;
-  }
-  return split_counter_bytes(sms) + static_cast<uint64_t>(sms) * kSlotBytes;
+  ignis::launch_plan::DeviceRecord card;  // GitHub #955: the SM count of the card's record
+  if (ignis::launch_plan::current_device_record(&card) != nullptr) return 0;
+  return split_counter_bytes(card.sms) + static_cast<uint64_t>(card.sms) * kSlotBytes;
 }
 
 extern "C" int32_t ignis_dense_rowscale_linear(const void *x, uint32_t tokens, const void *dense, uint32_t in, uint32_t out,

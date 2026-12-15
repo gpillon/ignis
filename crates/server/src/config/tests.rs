@@ -719,6 +719,7 @@ fn the_solo_width_is_auto_unless_named_or_pinned_by_the_8x_class_profiles() {
     for (profile, qwen) in [
         ("rtx5090", SoloWidth::Auto),
         ("rtxpro6000", SoloWidth::Auto),
+        ("dgx-spark", SoloWidth::Auto),
         ("rtx-12gb", SoloWidth::Tokens(512)),
         ("rtx-16gb", SoloWidth::Tokens(1024)),
         ("rtx-24gb", SoloWidth::Tokens(2048)),
@@ -771,12 +772,12 @@ fn a_solo_width_wider_than_the_context_is_refused() {
     assert!(err.contains("--model-prefill-chunk-solo 16384") && err.contains("--model-max-context 8192"), "{err}");
 }
 
-/// GitHub #935: the bound on a short request's wait Qwen4-35B-A3B's `auto`
-/// solo width is held to is 200 percent of a prefill chunk's wait unless
-/// named, from its flag or its environment variable (a profile's, its
-/// section: `qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation`);
-/// below 100 is refused by name, and a named value refuses the 27B's and
-/// Flash-Next's starts, whose `auto` it does not bound.
+/// GitHub #935: `model.prefill_chunk_solo_wait`, read by no load since
+/// GitHub #954's review of #946 but accepted so a configuration that names
+/// it still starts, is 200 unless named, from its flag or its environment
+/// variable; below 100 is
+/// refused by name, and a named value refuses the 27B's and Flash-Next's
+/// starts, whose `auto` it does not bound.
 #[test]
 fn the_solo_wait_bound_is_two_prefill_chunks_unless_named_and_qwen4s_alone() {
     let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_chunk_solo_wait;
@@ -791,6 +792,32 @@ fn the_solo_wait_bound_is_two_prefill_chunks_unless_named_and_qwen4s_alone() {
         let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
         assert!(err.contains("--model-prefill-chunk-solo-wait") && err.contains(name), "{family:?}: {err}");
         assert!(served_model_for(&config(&[]), family).is_ok(), "{family:?}: unnamed");
+    }
+}
+
+/// GitHub #946 (decision D of spec #954): the wait bound Qwen4-35B-A3B's
+/// adaptive solo width holds a span to is 2,000 ms unless named (decision D as amended by the owner), from its
+/// flag or its environment variable, on every built-in profile; 0 and more
+/// than a minute are refused by name, and a named value refuses the 27B's and
+/// Flash-Next's starts, whose solo width it does not bound.
+#[test]
+fn the_solo_read_s_wait_bound_is_two_seconds_unless_named_and_qwen4s_alone() {
+    let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_solo_wait_ms;
+    assert_eq!(qwen4(&config(&[])), 2000);
+    for profile in ["rtx5090", "rtx-24gb", "rtx-16gb", "rtx-12gb"] {
+        assert_eq!(qwen4(&config(&["--profile", profile])), 2000, "{profile}");
+    }
+    assert_eq!(qwen4(&config(&["--model-prefill-solo-wait-ms", "600"])), 600);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_PREFILL_SOLO_WAIT_MS", "1500")])).expect("resolve"));
+    assert_eq!(qwen4(&env), 1500);
+    for refused_value in ["0", "60001"] {
+        let err = refused(&["--model-prefill-solo-wait-ms", refused_value]);
+        assert!(err.contains("--model-prefill-solo-wait-ms"), "{refused_value}: {err}");
+    }
+    let named = config(&["--model-prefill-solo-wait-ms", "600"]);
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-solo-wait-ms") && err.contains(name), "{family:?}: {err}");
     }
 }
 
@@ -975,6 +1002,54 @@ fn the_prefill_hc_activations_are_auto_unless_named_and_win_over_the_dense_switc
     assert!(err.contains("--model-prefill-hc-activations") && err.contains("follow") && err.contains("int8"), "{err}");
 }
 
+/// GitHub #949 (the review of spec #954): the pairs' field is `auto`, the
+/// card's plan, unless named, from its flag, its environment variable or the
+/// file; Qwen4-35B-A3B's alone; one of the speed options, which turns it
+/// `on` where it is not named, its own field winning. It reaches the load's
+/// engine options, and another model's load reads none.
+#[test]
+fn the_prefill_attention_pairs_are_qwen4s_speed_option() {
+    use ignis_core::PrefillAttentionPairs::{Auto, Off, On};
+    let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_attention_pairs;
+    assert_eq!(qwen4(&config(&[])), Auto);
+    assert_eq!(qwen4(&config(&["--model-prefill-attention-pairs", "OFF"])), Off);
+    let env = env_map(&[("IGNIS_MODEL_PREFILL_ATTENTION_PAIRS", "off")]);
+    assert_eq!(qwen4(&expect_config(resolve(&[], env).expect("resolve"))), Off);
+    let files = MemFiles::with(&[("pairs.yaml", "model:\n  qwen435ba3b:\n    prefill_attention_pairs: on\n")]);
+    assert_eq!(qwen4(&with_files(&["--config", "pairs.yaml"], no_env, &files).unwrap()), On, "the file");
+    assert_eq!(qwen4(&config(&["--speed-options", "on"])), On, "the switch");
+    assert_eq!(qwen4(&config(&["--speed-options", "on", "--model-prefill-attention-pairs", "off"])), Off, "its own field wins");
+    let err = refused(&["--model-prefill-attention-pairs", "4"]);
+    assert!(err.contains("--model-prefill-attention-pairs") && err.contains("auto, on, off"), "{err}");
+    let named = config(&["--model-prefill-attention-pairs", "off"]);
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&named, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-attention-pairs") && err.contains(name), "{family:?}: {err}");
+    }
+    let shape = crate::runtime::EngineShape::from(&named.for_family(ModelFamily::Qwen4_35bA3b).unwrap());
+    assert_eq!(shape.prefill_attention_pairs, Off, "the load's shape");
+}
+
+/// GitHub #951 (the review of spec #954): the prompt chunk graphs' line is
+/// two config fields, the graphs kept (1 or 2, every one the leaf keeps by
+/// default) and an exec's planned bytes (12 MiB by default), which reach
+/// the load's shape and so its plan's line and the leaf's bound.
+#[test]
+fn the_prefill_graphs_line_is_two_fields_with_the_measured_defaults() {
+    let budget = |config: &Config| crate::runtime::EngineShape::from(&config.for_family(ModelFamily::Qwen4_35bA3b).unwrap()).prefill_graphs;
+    assert_eq!(budget(&config(&[])), ignis_core::vram::PrefillGraphBudget { slots: 2, exec_bytes: 12 << 20 });
+    assert_eq!(budget(&config(&[])).line(None), 24 << 20);
+    let named = config(&["--vram-prefill-graph-slots", "1", "--vram-prefill-graph-exec-bytes", "16M"]);
+    assert_eq!(budget(&named), ignis_core::vram::PrefillGraphBudget { slots: 1, exec_bytes: 16 << 20 });
+    let env = env_map(&[("IGNIS_VRAM_PREFILL_GRAPH_EXEC_BYTES", "8M")]);
+    let from_env = expect_config(resolve(&[], env).expect("resolve"));
+    assert_eq!(budget(&from_env).exec_bytes, 8 << 20);
+    for (flag, value) in [("--vram-prefill-graph-slots", "3"), ("--vram-prefill-graph-slots", "0"), ("--vram-prefill-graph-exec-bytes", "0")] {
+        let err = refused(&[flag, value]);
+        assert!(err.contains(flag), "{flag} {value}: {err}");
+    }
+}
+
 /// GitHub #944: the mixes' field is Qwen4-35B-A3B's alone, as the dense
 /// switch is, and the speed options leave it as it is.
 #[test]
@@ -1127,19 +1202,19 @@ fn the_load_line_names_the_switch_and_each_options_state() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
     assert_eq!(
         speed_line(&config(&[]), qwen4),
-        "speed options off: 0 of 2 on for Qwen4-35B-A3B; off: model.prefill_dense_activations auto (default), model.dense_six_bit false (default); --speed-options on turns them on"
+        "speed options off: 0 of 3 on for Qwen4-35B-A3B; off: model.prefill_dense_activations auto (default), model.dense_six_bit false (default), model.prefill_attention_pairs auto (default); --speed-options on turns them on"
     );
     assert_eq!(
         speed_line(&config(&["--speed-options", "on"]), qwen4),
-        "speed options on: 2 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options)"
+        "speed options on: 3 of 3 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options), model.prefill_attention_pairs on (--speed-options)"
     );
     assert_eq!(
         speed_line(&config(&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"]), qwen4),
-        "speed options on: 1 of 2 on for Qwen4-35B-A3B; on: model.dense_six_bit true (--speed-options); off: model.prefill_dense_activations bf16 (--model-prefill-dense-activations)"
+        "speed options on: 2 of 3 on for Qwen4-35B-A3B; on: model.dense_six_bit true (--speed-options), model.prefill_attention_pairs on (--speed-options); off: model.prefill_dense_activations bf16 (--model-prefill-dense-activations)"
     );
     assert_eq!(
         speed_line(&config(&["--model-prefill-dense-activations", "fp8"]), qwen4),
-        "speed options off: 1 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--model-prefill-dense-activations); off: model.dense_six_bit false (default); --speed-options on turns them on"
+        "speed options off: 1 of 3 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--model-prefill-dense-activations); off: model.dense_six_bit false (default), model.prefill_attention_pairs auto (default); --speed-options on turns them on"
     );
     assert_eq!(speed_line(&config(&["--speed-options", "on"]), ModelFamily::Qwen38_27b), "speed options on: none for Qwen3.8-27B");
     assert_eq!(speed_line(&config(&[]), ModelFamily::FlashNext), "speed options off: none for Qwen3.8-Flash-Next");
@@ -1210,8 +1285,9 @@ fn the_switch_turns_on_no_option_some_cards_cannot_run_on_a_card_it_did_not_read
         let fitted = switched.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B");
         assert!(fitted.dense_six_bit, "{label}: GitHub #881's form runs on every card");
         assert!(
-            line.starts_with("speed options on: 1 of 2")
+            line.starts_with("speed options on: 1 of 3")
                 && line.contains("model.prefill_dense_activations auto (default)")
+                && line.contains("model.prefill_attention_pairs auto (default)")
                 && line.contains("model.dense_six_bit true (--speed-options)"),
             "{label}: {line}"
         );
@@ -2691,7 +2767,7 @@ fn the_draft_round_costs_are_the_column_costs_unless_the_rtx5090_profile_or_the_
     let costs = |flags: &[&str]| config(flags).for_family(qwen4).unwrap().draft_round_costs;
     assert_eq!(costs(&["--profile", "rtx5090"]), Rtx5090);
     assert_eq!(config(&["--profile", "rtx5090"]).draft_round_costs, Linear, "the profile names them for Qwen4-35B-A3B");
-    for profile in ["none", "rtx-16gb", "rtx-24gb", "rtxpro6000"] {
+    for profile in ["none", "rtx-16gb", "rtx-24gb", "rtxpro6000", "dgx-spark"] {
         assert_eq!(costs(&["--profile", profile]), Linear, "{profile}");
     }
     assert_eq!(costs(&["--profile", "rtx5090", "--qwen435ba3b-spec-draft-round-costs", "linear"]), Linear);
@@ -3483,7 +3559,7 @@ fn a_draft_setting_named_with_no_backend_is_taken_where_a_backend_runs_and_ignor
 /// drops it, and a start for that model refuses it by name.
 #[test]
 fn a_window_for_the_27b_leaves_a_profiles_mtp_head_its_own() {
-    for (profile, family, section, own) in [("rtx5090", ModelFamily::Qwen4_35bA3b, "qwen435ba3b", 2), ("rtxpro6000", ModelFamily::FlashNext, "qwen38flashnext", 3)] {
+    for (profile, family, section, own) in [("rtx5090", ModelFamily::Qwen4_35bA3b, "qwen435ba3b", 7), ("rtxpro6000", ModelFamily::FlashNext, "qwen38flashnext", 3)] {
         let started = config(&["--profile", profile, "--spec-draft-tokens", "10"]);
         assert_eq!(started.for_family(ModelFamily::Qwen38_27b).unwrap().speculation.unwrap().draft_tokens(), 10, "{profile}");
         let (switched, dropped) = fit_to_family(&started, family).unwrap_or_else(|e| panic!("{profile}: {e}"));
@@ -5329,6 +5405,25 @@ fn auto_picks_the_profile_of_the_cards_class() {
     }
 }
 
+/// GitHub #965: a start on a DGX Spark with no profile and no budget named
+/// resolves `dgx-spark`, by its size and its shared memory: every model fits,
+/// and a load's budget is the memory free at start less 48 GiB. Without the
+/// shared memory the same total names no class and the start is refused.
+#[test]
+fn auto_picks_dgx_spark_on_a_spark_and_leaves_the_host_48_gib() {
+    let spark = profile::testing::dgx_spark();
+    let config = on_card(&[], profile::Card::Read(spark.clone())).unwrap();
+    assert_eq!(config.basis.sources().profile_name, "dgx-spark");
+    assert!(config.basis.sources().profile_auto);
+    assert_eq!((config.card_class(), config.card_total_bytes()), (Some(profile::CardClass::Gb128), Some(spark.total)));
+    for family in field::FAMILIES {
+        let fitted = config.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}"));
+        assert_eq!(fitted.vram, VramMode::Derived { headroom_bytes: 48 << 30 }, "{family:?}");
+    }
+    let refused = on_card(&[], profile::Card::Read(profile::CardReading { unified_memory: false, ..spark })).unwrap_err().0;
+    assert!(refused.contains("is no card class") && refused.contains("--profile"), "{refused}");
+}
+
 /// GitHub #480: the 24 GB class covers 20 GiB up to, but not including, 28
 /// GiB of total memory, at a start's config resolution on either side of
 /// both its boundaries.
@@ -5402,7 +5497,7 @@ fn the_rtx_12gb_profile_serves_the_27b_on_one_lane_drafting_with_mtp() {
     let shape = crate::runtime::EngineShape::from(&s27);
     assert_eq!((shape.adapt_ladder.context_step, shape.solo_width()), (16_384, 512), "the load's shape carries them");
     // Every other class keeps the 65,536-token step.
-    for profile in ["rtx-16gb", "rtx-24gb", "rtx5090", "rtxpro6000"] {
+    for profile in ["rtx-16gb", "rtx-24gb", "rtx5090", "rtxpro6000", "dgx-spark"] {
         assert_eq!(config(&["--profile", profile]).adapt_ladder(), Ladder::default(), "{profile}");
     }
     // Flash-Next starts under it with nothing of the 27B's, the step passed
@@ -5551,6 +5646,7 @@ fn auto_on_a_5090_resolves_exactly_as_rtx5090_does() {
 fn card_of(gib: f64, name: &str, (major, minor): (u32, u32), built_for: &str) -> profile::Card {
     profile::Card::Read(profile::CardReading {
         total: (gib * GIB_F) as u64,
+        unified_memory: false,
         name: name.to_owned(),
         capability: arch::ComputeCapability::new(major, minor),
         built_for: arch::BuiltArchitectures::parse(built_for).unwrap(),
@@ -5970,9 +6066,10 @@ fn the_rtx_24gb_profile_serves_the_27b_with_the_5090s_values_at_the_measured_con
 /// (an RTX 3090, an RTX 4090 on the `86` build, a 24 GB Blackwell card),
 /// `--profile auto` starts Qwen4-35B-A3B on `rtx-24gb` at 1,048,576 tokens
 /// with the RTX 5090 profile's other Qwen4 values (8 lanes, a 2,048-token
-/// chunk, its MTP head at 2 drafts, vision on in host RAM, no pinned
-/// experts, the whole n-gram table), its round costs apart: the 5090's are
-/// that card's alone, so the class drafts at the default. And the start
+/// chunk, its MTP head at 7 drafts at costs of 0.2 (GitHub #972), vision on
+/// in host RAM, no pinned experts, the whole n-gram table), its DFlash2 round
+/// costs apart: the 5090's are that card's alone, so the class prices them
+/// linearly. And the start
 /// #811's command makes of the simulation (its own flags, then the words
 /// that name the class) is that load under the 24 GiB budget, the
 /// comparison's vision off.
@@ -5980,7 +6077,7 @@ fn the_rtx_24gb_profile_serves_the_27b_with_the_5090s_values_at_the_measured_con
 fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
     use ignis_core::speculation::DraftRoundCosts;
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 2).unwrap());
+    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 7).unwrap());
     let rtx5090 = config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap();
     assert_eq!(rtx5090.draft_round_costs, DraftRoundCosts::Rtx5090);
     for card in [
@@ -5993,6 +6090,7 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
         let fitted = started.for_family(qwen4).unwrap_or_else(|e| panic!("{card:?}: {e}"));
         assert_eq!((fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.draft_rows), (1_048_576, 2048, Some(8), None), "{card:?}");
         assert_eq!((fitted.speculation, fitted.draft_round_costs), (head, DraftRoundCosts::Linear), "{card:?}");
+        assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 200), "{card:?}: GitHub #972's costs");
         assert_eq!(fitted.vision.map(|v| v.residency()), Some(VisionResidency::Host), "{card:?}");
         assert_eq!(fitted.vram, VramMode::Derived { headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES }, "{card:?}");
         assert_eq!(
@@ -6012,7 +6110,7 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
     let simulated = config(&[
         "--profile", "rtx5090", "--model-max-context", "262144", "--model-kv-format", "hq-e8-2b", "--model-prefill-chunk", "2048",
         "--model-prefill-chunk-solo", "2048", "--spec-decode-lanes", "8", "--spec-backend", "mtp", "--vision-enabled", "false",
-        "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0", "--spec-draft-tokens", "2",
+        "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0", "--spec-draft-tokens", "7",
         "--profile", "rtx-24gb", "--vram-budget-bytes", "25769803776", "--model-max-context", "1048576",
     ]);
     assert_eq!(simulated.basis.sources().profile_name, "rtx-24gb", "the last profile named");
@@ -6026,17 +6124,16 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
 /// for (an Ampere, an Ada and a Blackwell card of each), `--profile auto`
 /// starts Qwen4-35B-A3B on its class's profile at the class's context,
 /// 524,288 or 262,144 tokens, kept whatever its experts cost
-/// (`vram.context_priority` 100), on 4 lanes, its MTP head at 2 drafts and a
-/// row budget of 5 (on 12 GB since a real RTX 5070 wrote 41% faster alone with
-/// it, #865), vision on in host RAM at the class's 4,096-token envelope and
+/// (`vram.context_priority` 100), on 4 lanes, its MTP head at 7 drafts, a row
+/// budget of 8 and costs of 0.2 (GitHub #972, measured on a rented RTX 5070 Ti
+/// and RTX 3060), vision on in host RAM at the class's 4,096-token envelope and
 /// the LRU past every expert: on 16 GB a 2,048-token prompt chunk and the pool
 /// the plan sizes; on 12 GB a 4,096-token chunk alone or beside others, a KV
 /// pool of one full sequence and a page a host slot, and 512 MiB of headroom.
-/// GitHub #935: on both the solo width is `auto`, held to a short request's
-/// wait: on 16 GB a bound of 800 percent of a chunk's (GitHub #946, until the
-/// width adapts), so its widths are 16,384, 8,192 and 4,096; on 12 GB a bound
-/// of 100, so its 4,096-token chunk alone, until 8,192's wait there is
-/// measured.
+/// GitHub #935, #946: on 16 GB the solo width is `auto`, its widths 16,384,
+/// 12,288, 8,192 and 4,096, each read adapting within the default 2 s wait
+/// bound, #935's 200 percent its fallback; on 12 GB it is named at the
+/// 4,096-token chunk, until a wider one's wait and loan there are measured.
 /// And the start #811's command makes of each simulation (its own flags, then
 /// the words that name the class) is that load under the class's whole memory.
 #[test]
@@ -6044,14 +6141,30 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     use crate::adaptation::SoloCandidates;
     use ignis_core::residency::ExpertSplit;
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 2).unwrap());
+    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 7).unwrap());
     let one_sequence = Some(ignis_core::KvPoolSize::Tokens(262_144 + 8 * 64));
-    // The chunk, the solo width, its wait bound and the widths `auto` plans.
+    // The chunk, the solo width, its fallback, its wait bound and the widths the load tries.
     let classes = [
-        ("rtx-16gb", 16.0, 524_288, (2048, SoloWidth::Auto, 800, vec![16_384, 8192, 4096]), None, DEFAULT_VRAM_HEADROOM_BYTES, profile::RTX_16GB_SIMULATED_BUDGET_BYTES),
-        ("rtx-12gb", 12.0, 262_144, (4096, SoloWidth::Auto, 100, vec![]), one_sequence, 512 << 20, profile::RTX_12GB_SIMULATED_BUDGET_BYTES),
+        (
+            "rtx-16gb",
+            16.0,
+            524_288,
+            (2048, SoloWidth::Auto, 200, 2000, SoloCandidates::Auto(vec![16_384, 12_288, 8192, 4096])),
+            None,
+            DEFAULT_VRAM_HEADROOM_BYTES,
+            profile::RTX_16GB_SIMULATED_BUDGET_BYTES,
+        ),
+        (
+            "rtx-12gb",
+            12.0,
+            262_144,
+            (4096, SoloWidth::Tokens(4096), 200, 2000, SoloCandidates::Named(4096)),
+            one_sequence,
+            512 << 20,
+            profile::RTX_12GB_SIMULATED_BUDGET_BYTES,
+        ),
     ];
-    for (name, gib, context, (chunk, solo, wait, widths), kv_pool, headroom_bytes, budget) in classes {
+    for (name, gib, context, (chunk, solo, fallback, wait_ms, widths), kv_pool, headroom_bytes, budget) in classes {
         for card in [
             card_of(gib, "NVIDIA RTX (Ampere)", (8, 6), "86;120a"),
             card_of(gib, "NVIDIA GeForce RTX (Ada)", (8, 9), "86;120a"),
@@ -6062,12 +6175,13 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
             let fitted = started.for_family(qwen4).unwrap_or_else(|e| panic!("{card:?}: {e}"));
             assert_eq!(
                 (fitted.max_context, (fitted.prefill_chunk, fitted.prefill_chunk_solo), fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
-                (context, (chunk, solo), Some(4), Some(5), head),
+                (context, (chunk, solo), Some(4), Some(8), head),
                 "{card:?}"
             );
-            assert_eq!(fitted.prefill_chunk_solo_wait, wait, "{card:?}");
+            assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 200), "{card:?}: GitHub #972's costs");
+            assert_eq!((fitted.prefill_chunk_solo_wait, fitted.prefill_solo_wait_ms), (fallback, wait_ms), "{card:?}");
             let shape = crate::runtime::EngineShape::from(&fitted).for_family(qwen4);
-            assert_eq!(shape.solo_widths(qwen4), SoloCandidates::Auto(widths.clone()), "{card:?}: `auto`'s widths");
+            assert_eq!(shape.solo_widths(qwen4), widths, "{card:?}: the widths the load tries");
             // Flash-Next's `auto` stays its prefill chunk on the class (#526 parked).
             let flash = started.for_family(ModelFamily::FlashNext).expect("Flash-Next resolves under the class's profile");
             let flash_shape = crate::runtime::EngineShape::from(&flash).for_family(ModelFamily::FlashNext);
@@ -6081,14 +6195,14 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
         }
 
         // #811's start of the class's arm (`ignis_bench::qwen4_compare::launch_args`:
-        // `mtp:rows=5`, each class's drafter), then the words the run adds to
+        // `mtp:rows=8`, each class's drafter), then the words the run adds to
         // each build of the simulation.
         let (budget_word, context_word) = (budget.to_string(), context.to_string());
         let mut flags = vec![
             "--profile", "rtx5090", "--model-max-context", "262144", "--model-kv-format", "hq-e8-2b", "--model-prefill-chunk", "2048",
             "--model-prefill-chunk-solo", "2048", "--spec-decode-lanes", "8", "--spec-backend", "mtp", "--vision-enabled", "false",
-            "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0", "--spec-draft-tokens", "2",
-            "--spec-draft-rows", "5",
+            "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0", "--spec-draft-tokens", "7",
+            "--spec-draft-rows", "8",
         ];
         flags.extend([
             "--profile", name, "--vram-budget-bytes", &budget_word, "--model-max-context", &context_word, "--spec-decode-lanes", "4",
@@ -6107,7 +6221,7 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
         assert_eq!(fitted.vram, VramMode::Explicit { budget_bytes: budget, allow_oversubscription: false }, "{name}");
         assert_eq!(
             (fitted.max_context, (fitted.prefill_chunk, fitted.prefill_chunk_solo), fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
-            (context, (chunk, SoloWidth::Tokens(chunk)), Some(4), Some(5), head),
+            (context, (chunk, SoloWidth::Tokens(chunk)), Some(4), Some(8), head),
             "{name}"
         );
         assert_eq!(fitted.kv_pool, kv_pool, "{name}");
@@ -6117,27 +6231,31 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     }
 }
 
-/// GitHub #946: until the solo width adapts, Qwen4-35B-A3B's `auto` reads a
-/// prompt alone at 16,384 tokens on the 16 GB class, its plan lending the
-/// scratch (its experts offloaded), and at its 2,048-token chunk where the
-/// plan lends none. The 12 GB class keeps its 4,096-token chunk, and the
-/// whole card, whose plan holds every expert and lends nothing, its
-/// 2,048-token chunk, as `auto` gave them before.
+/// GitHub #946: Qwen4-35B-A3B's `auto` keeps the widest proven width, up to
+/// 16,384, whose loan its plan lends (its experts offloaded), on the 16 GB
+/// class and the whole card's profile alike, no class's constant but the
+/// loan's, each read then adapting within the 2 s wait bound; where the plan
+/// lends none (the whole card, whose plan holds every expert), its
+/// 2,048-token chunk, the whole card's own width as before. The 12 GB class
+/// names its 4,096-token chunk.
 #[test]
-fn qwen4_s_auto_solo_width_is_16384_on_the_16gb_class_alone() {
+fn qwen4_s_auto_solo_width_is_the_widest_its_loan_holds_and_adapts_below_it() {
     use crate::adaptation::{widest_lent_solo, SoloCandidates};
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    // The class's bound, its widths, and the width `auto` keeps where its plan lends and where it does not.
-    for (gib, wait, widths, lent, unlent) in [
-        (16.0, 800, vec![16_384, 8192, 4096], 16_384, 2048),
-        (12.0, 100, vec![], 4096, 4096),
-        (32.0, 200, vec![4096], 4096, 2048),
+    let auto = vec![16_384, 12_288, 8192, 4096];
+    // The class's widths, and the width the load keeps where its plan lends and where it does not.
+    for (gib, solo, widths, lent, unlent) in [
+        (16.0, SoloWidth::Auto, auto.clone(), 16_384, 2048),
+        (12.0, SoloWidth::Tokens(4096), vec![], 4096, 4096),
+        (32.0, SoloWidth::Auto, auto, 16_384, 2048),
     ] {
         let fitted = on_total(&[], gib).unwrap().for_family(qwen4).unwrap_or_else(|e| panic!("{gib} GiB: {e}"));
-        assert_eq!(fitted.prefill_chunk_solo, SoloWidth::Auto, "{gib} GiB");
-        assert_eq!(fitted.prefill_chunk_solo_wait, wait, "{gib} GiB");
+        assert_eq!(fitted.prefill_chunk_solo, solo, "{gib} GiB");
+        assert_eq!((fitted.prefill_chunk_solo_wait, fitted.prefill_solo_wait_ms), (200, 2000), "{gib} GiB");
         let shape = crate::runtime::EngineShape::from(&fitted).for_family(qwen4);
-        assert_eq!(shape.solo_widths(qwen4), SoloCandidates::Auto(widths.clone()), "{gib} GiB: `auto`'s widths");
+        if solo == SoloWidth::Auto {
+            assert_eq!(shape.solo_widths(qwen4), SoloCandidates::Auto(widths.clone()), "{gib} GiB: `auto`'s widths");
+        }
         let kept = |lends: bool| {
             widest_lent_solo(&widths, |width| Ok::<_, ()>(width.unwrap_or(fitted.prefill_chunk)), |_| lends).unwrap()
         };
@@ -6323,6 +6441,7 @@ fn the_refusal_of_a_card_of_no_class_spells_every_boundary() {
         "24 GB from 20 to under 28 GiB",
         "32 GB from 28 to 40 GiB",
         "96 GB from 88 to 104 GiB",
+        "128 GB from 112 to 144 GiB shared with the CPU",
     ] {
         assert!(err.contains(bounds), "{bounds}: {err}");
     }
@@ -6474,12 +6593,12 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 
 /// GitHub #806: Qwen4-35B-A3B drafts with its own MTP head when one is named,
 /// for it or for every model, at the window and the row budget given for it.
-/// The `rtx5090` profile turns it on at 2 drafts and 8 lanes, as measured
-/// (GitHub #807), `rtxpro6000` and `rtx-24gb` (GitHub #862, provisional) as
-/// it does (spec #842), and `rtx-16gb` and `rtx-12gb` at 2 drafts and a row
-/// budget of 5, which steps it aside from three lanes (GitHub #817; on
-/// `rtx-12gb` since a real RTX 5070 wrote 41% faster alone with it, #865):
-/// every built-in profile, and none with no profile.
+/// The `rtx5090` profile turns it on at 8 lanes (GitHub #807), `rtxpro6000`,
+/// `dgx-spark` and `rtx-24gb` as it does, and `rtx-16gb` and `rtx-12gb` at 4
+/// lanes and a row budget of 8 written out: every built-in profile at 7
+/// drafts and costs of 0.2 since Qwen's updated head (GitHub #972, measured
+/// on the RTX 5090 and on rented RTX 5070 Ti and RTX 3060 cards), and none
+/// with no profile.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
@@ -6490,9 +6609,11 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
             all.extend_from_slice(flags);
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
-        assert_eq!(started(&[]).speculation, head(2), "{name}");
-        assert_eq!(started(&[]).draft_rows, matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(5), "{name}");
-        assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");
+        assert_eq!(started(&[]).speculation, head(7), "{name}");
+        assert_eq!(started(&[]).draft_rows, matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(8), "{name}");
+        assert_eq!((started(&[]).draft_column_cost, started(&[]).draft_step_cost), (200, 200), "{name}");
+        // A backend named for every model keeps the profile's window for the head.
+        assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(7), "{name}");
         let own = started(&["--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-tokens", "3", "--qwen435ba3b-spec-draft-rows", "6"]);
         assert_eq!((own.speculation, own.draft_rows), (head(3), Some(6)), "{name}");
     }
@@ -6527,7 +6648,7 @@ fn qwen4_35b_a3b_drafts_with_dflash2_when_named_and_flash_next_refuses_it() {
             let mut all = vec!["--profile", name.as_str()];
             all.extend_from_slice(&flags);
             // A profile's row budget is the model's, whichever drafter runs.
-            let rows = matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(5);
+            let rows = matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(8);
             assert_eq!(on(&all, qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}")), (dflash2(5), rows), "{all:?}");
         }
         let rows = ["--profile", name.as_str(), "--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7", "--qwen435ba3b-spec-draft-rows", "16"];

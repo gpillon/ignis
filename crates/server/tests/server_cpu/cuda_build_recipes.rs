@@ -283,32 +283,51 @@ fn workflow_env(workflow: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Every release artifact carries machine code for RTX 30 and RTX 40 cards
-/// (8.6) as well as for Blackwell (12.0) (#482). The list is set once, in the
+/// What the `linux` job's leg for `arch` gives each docker build as `key`: the
+/// workflow environment's entry that the leg names.
+fn linux_leg_list<'a>(workflow: &'a str, arch: &str, key: &str) -> &'a str {
+    let leg = workflow.split_once(&format!("          - arch: {arch}\n")).unwrap_or_else(|| panic!("the linux job has a leg for {arch}")).1;
+    let leg = leg.split("\n          - ").next().unwrap();
+    let name = leg
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("            {key}: ")))
+        .unwrap_or_else(|| panic!("the {arch} leg names its `{key}`"));
+    workflow_env(workflow)
+        .into_iter()
+        .find_map(|line| line.strip_prefix(&format!("  {name}: ")))
+        .unwrap_or_else(|| panic!("release.yml's top-level env sets {name}"))
+}
+
+/// Every x86-64 release artifact carries machine code for RTX 30 and RTX 40
+/// cards (8.6) as well as for Blackwell (12.0) (#482), and the arm64 ones for
+/// the DGX Spark (12.1) alone (#965). Each list is set once, in the
 /// release workflow's own environment, where the Windows build and the check
-/// after it read it; the Linux build and its check read it inside the
+/// after it read it; the Linux builds and their checks read it inside the
 /// Containerfile, from the build argument. Both docker builds pass it: they
 /// are one compile only while their build arguments are the same (ADR 0032),
 /// and the runtime image would otherwise be a second, `120a`-only, build.
 #[test]
-fn the_release_builds_every_artifact_for_86_and_120a() {
+fn the_release_builds_every_artifact_for_86_and_120a_and_the_arm64_ones_for_121a() {
     let workflow = read(&repo().join(".github/workflows/release.yml"));
     assert!(
         workflow_env(&workflow).contains(&"  IGNIS_CUDA_ARCHITECTURES: \"86;120a\""),
         "release.yml's top-level env no longer sets IGNIS_CUDA_ARCHITECTURES: \"86;120a\""
     );
     let docker_builds = workflow.matches("uses: docker/build-push-action@").count();
-    let passing = workflow.matches("CUDA_ARCHITECTURES=${{ env.IGNIS_CUDA_ARCHITECTURES }}").count();
+    let passing = workflow.matches(" CUDA_ARCHITECTURES=${{ env[matrix.architectures] }}\n").count();
     assert!(docker_builds >= 2, "release.yml builds the Linux binaries and the image with docker/build-push-action");
     assert_eq!(passing, docker_builds, "every docker build in release.yml passes CUDA_ARCHITECTURES from the workflow's list");
+    assert_eq!(linux_leg_list(&workflow, "amd64", "architectures"), "\"86;120a\"");
+    assert_eq!(linux_leg_list(&workflow, "arm64", "architectures"), "\"121a\"");
     // The Windows leaf cache: a build directory for another list restored
     // under an exact key would be compiled again on every run, and never saved.
     let key = workflow.lines().find(|line| line.trim_start().starts_with("key: kernel-")).expect("release.yml caches kernel/build");
     assert!(key.contains("${{ env.IGNIS_CUDA_ARCHITECTURES }}"), "the kernel cache key does not name the list: {key}");
 }
 
-/// The release requires machine code for 8.6 and for 12.0 of every binary it
-/// packages, whatever list its builds were given (spec #474, #482). The
+/// The release requires machine code for 8.6 and for 12.0 of every x86-64
+/// binary it packages, and for 12.1 of every arm64 one (#965), whatever list
+/// its builds were given (spec #474, #482). The
 /// requirement is its own entry of the workflow's environment, never read
 /// from IGNIS_CUDA_ARCHITECTURES: a change to the build's list that drops an
 /// architecture is refused by the check, not checked against itself. Each
@@ -317,7 +336,7 @@ fn the_release_builds_every_artifact_for_86_and_120a() {
 /// build argument both docker builds pass, whose empty default leaves a
 /// container build from a checkout checking its own list.
 #[test]
-fn the_release_check_requires_86_and_120a_whatever_the_build_list() {
+fn the_release_check_requires_its_architectures_whatever_the_build_list() {
     let repo = repo();
     let workflow = read(&repo.join(".github/workflows/release.yml"));
     assert!(
@@ -325,8 +344,15 @@ fn the_release_check_requires_86_and_120a_whatever_the_build_list() {
         "release.yml's top-level env no longer sets IGNIS_CUDA_REQUIRED_ARCHITECTURES: \"86;120a\""
     );
     let docker_builds = workflow.matches("uses: docker/build-push-action@").count();
-    let passing = workflow.matches("CUDA_REQUIRED_ARCHITECTURES=${{ env.IGNIS_CUDA_REQUIRED_ARCHITECTURES }}").count();
+    let passing = workflow.matches(" CUDA_REQUIRED_ARCHITECTURES=${{ env[matrix.required] }}\n").count();
     assert_eq!(passing, docker_builds, "every docker build in release.yml passes the release's requirement to the Containerfile");
+    for (arch, entry, list) in [
+        ("amd64", "IGNIS_CUDA_REQUIRED_ARCHITECTURES", "\"86;120a\""),
+        ("arm64", "IGNIS_CUDA_REQUIRED_ARCHITECTURES_ARM64", "\"121a\""),
+    ] {
+        assert!(workflow.contains(&format!("            required: {entry}\n")), "the {arch} leg is held to {entry}, not to its build's list");
+        assert_eq!(linux_leg_list(&workflow, arch, "required"), list);
+    }
     let containerfile = read(&repo.join("Containerfile"));
     assert!(containerfile.lines().any(|line| line == "ARG CUDA_REQUIRED_ARCHITECTURES="), "the Containerfile's requirement has an empty default");
     for (recipe, text, required) in [
@@ -397,6 +423,20 @@ fn full_rate_list(repo: &Path) -> Vec<Listed> {
     listed
 }
 
+/// Every `.cu`, `.cuh` and `.h` source under a directory.
+fn kernel_sources(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(kernel_sources(&path));
+        } else if path.extension().is_some_and(|ext| ext == "cu" || ext == "cuh" || ext == "h") {
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// The names of the `__global__` functions of a CUDA source: the identifier
 /// before the first `(` once `__launch_bounds__(..)` is cut out of the
 /// declaration, whichever side of `__global__` it stands on.
@@ -464,7 +504,10 @@ fn the_full_rate_list_holds_every_kernel_of_the_files_it_names() {
         assert!(["mma", "cuda", "exempt", "control"].contains(&line.role.as_str()), "{}: unknown role {}", line.name, line.role);
         assert!(seen.insert(line.name.clone()), "{} is listed twice", line.name);
         match line.role.as_str() {
-            "mma" | "cuda" => assert!(line.file.is_some(), "{}: a covered kernel names its source file", line.name),
+            // A covered kernel names its source file, unless that file holds kernels this list does
+            // not name (#948: the check holds every kernel of the build anyway); the test below
+            // then finds the kernel in the sources.
+            "mma" | "cuda" => {}
             _ => assert!(line.file.is_none(), "{}: only a covered kernel names a source file", line.name),
         }
         if line.role == "exempt" {
@@ -482,6 +525,12 @@ fn the_full_rate_list_holds_every_kernel_of_the_files_it_names() {
     files.sort();
     files.dedup();
     assert!(files.len() >= 3, "the dense prefill, the band and the split conv are named: {files:?}");
+    // A covered kernel with no file is declared by some kernel source: a rename leaves the list.
+    let sources = kernel_sources(&repo.join("kernel/src"));
+    let declared_anywhere: Vec<String> = sources.iter().flat_map(|source| kernels_declared(&read(source))).collect();
+    for line in listed.iter().filter(|line| matches!(line.role.as_str(), "mma" | "cuda") && line.file.is_none()) {
+        assert!(declared_anywhere.contains(&line.name), "mk/full-rate-kernels.txt lists {}, which no kernel source declares", line.name);
+    }
     for file in files {
         let declared = kernels_declared(&read(&repo.join(file)));
         assert!(!declared.is_empty(), "{file} declares no kernel");
@@ -495,6 +544,33 @@ fn the_full_rate_list_holds_every_kernel_of_the_files_it_names() {
             assert!(declared.contains(&line.name), "mk/full-rate-kernels.txt lists {} for {file}, which does not declare it", line.name);
         }
     }
+}
+
+/// #948: the check holds every kernel of the `86` cubin, not only the listed files, and the
+/// two prompt routes of spec #926 that a guard in code keeps off 8.x (`kernel/src/full_rate.h`)
+/// are held by the check too: each has its `cuda` line and is a kernel of its source, and
+/// every kernel of `qsa_sparse.cu` that predates them and runs BF16 MMA is an exception
+/// that names #488.
+#[test]
+fn the_check_holds_every_kernel_and_the_guarded_prompt_routes() {
+    let repo = repo();
+    let listed = full_rate_list(&repo);
+    for (name, file) in [("score_mma_kernel", "kernel/src/flash_next/indexer.cu"), ("pair_prompt_attend_kernel", "kernel/src/flash_next/qsa_sparse.cu")] {
+        let line = listed.iter().find(|line| line.name == name).unwrap_or_else(|| panic!("mk/full-rate-kernels.txt does not list {name}"));
+        assert_eq!(line.role, "cuda", "{name}: held as a CUDA-core kernel, its 8.x code a trap");
+        assert!(kernels_declared(&read(&repo.join(file))).iter().any(|kernel| kernel == name), "{name} is no kernel of {file}");
+    }
+    let sparse = kernels_declared(&read(&repo.join("kernel/src/flash_next/qsa_sparse.cu")));
+    for name in ["attend_kernel", "staged_attend_kernel", "staged_prompt_attend_kernel", "dense_prompt_attend_kernel"] {
+        assert!(sparse.iter().any(|kernel| kernel == name), "{name} is no kernel of qsa_sparse.cu");
+        let line = listed.iter().find(|line| line.name == name).unwrap_or_else(|| panic!("mk/full-rate-kernels.txt does not list {name}"));
+        assert_eq!(line.role, "exempt", "{name}");
+        assert!(line.comment.trim_start().starts_with("#488:"), "{name}: {}", line.comment);
+    }
+    let check = read(&repo.join("mk/cuda-build-check.sh"));
+    assert!(check.contains("r = listed ? role[b] : \"unlisted\""), "the check no longer holds a kernel that is in no line of the list");
+    let selftest = read(&repo.join("mk/cuda-build-check-selftest.sh"));
+    assert!(selftest.contains("a new unlisted f32-accumulate HMMA kernel is refused by name"), "the selftest no longer holds an unlisted kernel");
 }
 
 /// GitHub #862: Qwen4-35B-A3B's trellis file loads on cards older than

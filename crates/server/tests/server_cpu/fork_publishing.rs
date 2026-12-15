@@ -27,8 +27,8 @@ const GUARD: &str = "github.repository == 'gpillon/ignis'";
 const PUBLISHING_ACTIONS: [&str; 4] =
     ["docker/login-action", "softprops/action-gh-release", "actions/deploy-pages", "actions/upload-pages-artifact"];
 
-/// Commands whose step publishes. `skopeo copy` pushes the image the `linux`
-/// job built, from its OCI archive (#552).
+/// Commands whose step publishes. `skopeo copy` pushes the images the `linux`
+/// job built, from the index the `image` job joins them under (#552, #965).
 const PUBLISHING_COMMANDS: [&str; 5] = ["gh release ", "git push", "docker push", "podman push", "skopeo copy"];
 
 /// Permissions whose job publishes.

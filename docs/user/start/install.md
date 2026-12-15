@@ -10,8 +10,15 @@ Every `v*` release publishes ignis three ways, all from the same compile:
 | Build | Runs on | The host needs |
 |---|---|---|
 | **Windows `.zip`** | Windows on x86-64 | an NVIDIA driver new enough for CUDA 13; the zip carries the CUDA runtime itself |
-| **Linux `.tar.gz`** | Linux on x86-64, glibc 2.39 or newer (Ubuntu 24.04 or a distribution of its age) | an NVIDIA driver new enough for CUDA 13, and the CUDA 13 runtime (`libcudart.so.13`) |
+| **Linux `.tar.gz`** | Linux on x86-64, glibc 2.39 or newer (Ubuntu 24.04 or a distribution of its age) | an NVIDIA driver new enough for CUDA 13; from 0.12.0 the tarball carries the CUDA runtime itself, before it the host needs the CUDA 13 runtime (`libcudart.so.13`) |
 | **Container image** `ghcr.io/gpillon/ignis` | `linux/amd64`, under podman or docker with the NVIDIA container toolkit | the NVIDIA driver; the image carries the CUDA runtime |
+
+From 0.12.0 the last two exist for arm64 Linux as well, **for the DGX Spark
+alone** and still experimental: the archive `aarch64-unknown-linux-gnu` and the
+image's `linux/arm64` side, compiled for compute capability 12.1 (`121a`). They
+need on the host what the x86-64 ones need. The rest of this page is about the
+x86-64 builds; [DGX Spark](../guides/dgx-spark.md#start-it) says what differs
+there.
 
 All three are compiled for compute capabilities 8.6 and 12.0
 (`86;120a`): the
@@ -50,7 +57,7 @@ Each unpacks into one folder of the same name, holding:
 | `ignis-server` (`.exe` on Windows) | The server: the OpenAI-compatible API, the Playground at `/ui/` and the metrics |
 | `ignis-bench` | The measuring tools: the canary suite, trace replay, and `small-card`, the report a 16 GB card owner sends ([measure a 16 GB card](../guides/measure-a-16gb-card.md)) |
 | `ignis-artifact-inspect` | Prints a `.ninfer` artifact's identity, its content hash and its contents: `ignis-artifact-inspect <file>.ninfer` |
-| `cudart64_*.dll` (Windows only) | The CUDA 13 runtime, which NVIDIA lets a program ship |
+| `cudart64_*.dll` on Windows, `libcudart.so.13` on Linux (from 0.12.0) | The CUDA 13 runtime, which NVIDIA lets a program ship |
 | `README.md`, `LICENSE`, `NOTICE`, `NOTICE-kernel` | The licence (Apache-2.0) and the vendored kernels' own terms |
 
 ### On Windows
@@ -79,11 +86,17 @@ start with a shorter context rather than slow down
 
 ### On Linux
 
-The binaries are built on Ubuntu 24.04 and load the CUDA 13 runtime
-(`libcudart.so.13`) from the host, which the driver does not provide. Install
-it from NVIDIA's CUDA repository for your distribution, or with a CUDA 13
-toolkit, and make sure the loader finds it (its `lib64` on `LD_LIBRARY_PATH`
-if it is not in a system path). Then, again from the latest release's tag:
+The binaries are built on Ubuntu 24.04. From 0.12.0 the tarball carries the
+CUDA 13 runtime (`libcudart.so.13`) beside them, and the host needs the NVIDIA
+driver and nothing of CUDA. They look for the runtime in their own folder
+after the folders `LD_LIBRARY_PATH` names and before the system's, so a runtime
+you name there is the one they load.
+
+An earlier tarball loads the runtime from the host, which the driver does not
+provide. Install it from NVIDIA's CUDA repository for your distribution, or
+with a CUDA 13 toolkit, and make sure the loader finds it (its `lib64` on
+`LD_LIBRARY_PATH` if it is not in a system path). Then, again from the latest
+release's tag:
 
 ```sh
 v=$(gh release view --repo gpillon/ignis --json tagName --jq .tagName)   # the latest release
@@ -96,8 +109,8 @@ ldd ./ignis-server | grep 'not found'    # prints nothing when every library is 
 ./ignis-server
 ```
 
-`ldd` names any library the loader cannot find; `libcudart.so.13` is the one
-a fresh machine is usually missing.
+`ldd` names any library the loader cannot find; before 0.12.0,
+`libcudart.so.13` is the one a fresh machine is usually missing.
 
 ### The first start
 
@@ -134,7 +147,8 @@ release**: it is replaced by the next push and never carries a version.
 ## The container image
 
 A `v*` tag publishes a `linux/amd64` image to `ghcr.io/gpillon/ignis`, tagged
-with the version and `latest`. The image carries the CUDA runtime but no
+with the version and `latest`; from 0.12.0 the same tags hold a `linux/arm64`
+image for the DGX Spark, and a pull takes the machine's own. The image carries the CUDA runtime but no
 driver: the host's NVIDIA driver is injected by the container runtime, and the
 model is mounted, never baked in.
 
@@ -206,10 +220,11 @@ podman run --rm --device nvidia.com/gpu=all -p 8000:8000 \
 ```
 
 To smoke-test the image with no GPU and no model — the deterministic CPU mock
-([ADR 0006](../../adr/0006-exclusive-gpu-testing.md)) — say so:
+([ADR 0006](../../adr/0006-exclusive-gpu-testing.md)) — say so, and name no
+profile, since there is no card to choose one by:
 
 ```
-podman run --rm -p 8000:8000 ghcr.io/gpillon/ignis:latest --download-enabled false
+podman run --rm -p 8000:8000 ghcr.io/gpillon/ignis:latest --download-enabled false --profile none
 ```
 
 `Containerfile` builds the same thing locally (`podman build -t ignis:dev .`).

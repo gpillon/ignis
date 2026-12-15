@@ -22,8 +22,9 @@ speech model on the host. ADR 0050's "one model at a time" still holds between t
 - The load repacks weights into private memory (ADR 0068), so the model is loaded at the first signal, prefetched
   like the loan, and unloaded after a period with no transcription, a config field. Nothing is held while it is
   unused.
-- The CPU executor is the baseline: it runs every transcription the GPU does not. Its minimum is AVX2. It is one
-  compute worker: Realtime sessions go first, batch requests fill the gaps, and past a limit of open sessions or of
+- The CPU executor is the baseline: it runs every transcription the GPU does not. Its minimum is AVX2 on x86-64; on
+  aarch64 NEON is the baseline and nothing can be missing (ADR 0068). It is one compute worker: Realtime sessions go
+  first, batch requests fill the gaps, and past a limit of open sessions or of
   waiting requests (config fields) a request gets `503` with `Retry-After`.
 
 **The GPU is borrowed, and only from the KV pool's free pages.** The loan is decided, not built: phase 3, #356,

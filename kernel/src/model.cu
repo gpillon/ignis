@@ -1379,17 +1379,16 @@ template <class Read, class Value> bool load_switch(Read read, Value &named) {
 // decides (ours on 8.x and on Blackwell, `ignis::gdn_prefill::runs_by_default`)
 // unless the measurement switch IGNIS_GDN_PREFILL names a route
 // (`ignis::gdn_prefill::route_for_load`);
-// any other value is refused by name. GitHub #933: Flash-Next's program reads
-// it too, its default the model's (`model_takes_ours`:
-// ignis::flash_next::gdn_prefill_ours_by_default). False (error set) on a
+// any other value is refused by name. GitHub #933 and #539: Flash-Next's
+// program reads it too, its default the same as the other models'. False (error set) on a
 // refusal or when the device cannot say its generation.
-bool gdn_prefill_route(bool &ours, bool model_takes_ours) {
+bool gdn_prefill_route(bool &ours) {
   int major = 0;
   if (!device_major("the GDN prefill", major)) {
     return false;
   }
   try {
-    ours = ignis::gdn_prefill::route_for_load(major, model_takes_ours);
+    ours = ignis::gdn_prefill::route_for_load(major);
   } catch (const std::invalid_argument &e) {
     set_error(std::string("ignis_model_load: ") + e.what());
     return false;
@@ -1892,8 +1891,9 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   // IGNIS_PREFILL_HC_ACTIVATIONS (GitHub #943: unset, `bf16`, `fp8` or `int8`; read again when
   // Qwen4-35B-A3B's program binds, where unset leaves the load option prefill_hc_activations to
   // decide, GitHub #944, flash_next/program.h);
-  // IGNIS_FN_PROMPT_PAIRS (GitHub #932: unset or `0`, `1`; read as those are by a load whose prompt
-  // chunks run the Pairs form, Qwen4-35B-A3B's, flash_next/heads.h reads_prompt_pairs).
+  // IGNIS_FN_PROMPT_UNION (GitHub #949: unset, `0`, `2`, `4` or `8`; read as those are by a load whose
+  // prompt chunks run the Union form, Qwen4-35B-A3B's, flash_next/heads.h reads_prompt_union, where unset
+  // leaves the load option prefill_attention_pairs to decide).
   bool fp8_gemv_paired = true;
   bool fp8_w8a8_tile16 = true;
   bool dflash2_append_kv_only = true;
@@ -1901,10 +1901,8 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   bool fn_fixed_slots = true;
   bool fn_indexer_mma = true;
   ignis::flash_next::HcActivations fn_hc_activations = ignis::flash_next::HcActivations::Follow;
-  bool fn_prompt_pairs = false;
-  if (!gdn_prefill_route(out.gdn_prefill_ours,
-                         !flash_next || ignis::flash_next::gdn_prefill_ours_by_default(
-                                            ignis::flash_next::Geometry::from(*topology))) ||
+  int32_t fn_prompt_union = -1;
+  if (!gdn_prefill_route(out.gdn_prefill_ours) ||
       !load_switch(ignis::hq_decode_attention::switch_for_load, out.hq_decode_attention) ||
       !mtp_head_linear_route(out.mtp_head_linear_ours) ||
       !tma_descriptor_cache_route(out.tma_descriptor_cache) ||
@@ -1917,8 +1915,8 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
       (flash_next && !load_switch(ignis::flash_next::fixed_slots_switch, fn_fixed_slots)) ||
       (flash_next && !load_switch(ignis::flash_next::indexer_mma_switch, fn_indexer_mma)) ||
       (flash_next && !load_switch(ignis::flash_next::hc_activations_switch, fn_hc_activations)) ||
-      (flash_next && ignis::flash_next::reads_prompt_pairs(ignis::flash_next::Geometry::from(*topology)) &&
-       !load_switch(ignis::flash_next::prompt_pairs_switch, fn_prompt_pairs)) ||
+      (flash_next && ignis::flash_next::reads_prompt_union(ignis::flash_next::Geometry::from(*topology)) &&
+       !load_switch(ignis::flash_next::prompt_union_switch, fn_prompt_union)) ||
       // GitHub #715: unset, the shape policy asks, where it is `mixed`.
       !load_switch(
           [&out] { return ignis::mixed_graphs::asked(out.shape_policy.policy == ignis::round_shape::Policy::kMixed); },

@@ -428,5 +428,22 @@ def test_the_published_weights_come_from_the_folder_of_downloaded_files_when_one
     monkeypatch.setattr(fetch, "Source", lambda *a, **k: asked.append((a, k)))
     ch.source(ckpt, weights_dir="X")
     ch.source(ckpt, hub="H")
-    assert asked == [((ch.hub_cache(ckpt), ckpt.repo, ckpt.revision), {"weights_dir": "X"}),
-                     (("H", ckpt.repo, ckpt.revision), {"weights_dir": None})]
+    assert asked == [((ch.hub_cache(ckpt), ckpt.repo, ckpt.head_at), {"weights_dir": "X"}),
+                     (("H", ckpt.repo, ckpt.head_at), {"weights_dir": None})]
+
+
+def test_qwen4s_head_is_fetched_at_the_revision_that_updated_it_into_a_header_cache_of_its_own():
+    # Qwen updated the MTP head after the revision the trunk is converted from (GitHub #972): the head is
+    # read at that later revision, and its headers are not the trunk conversion's cache.
+    ckpt = checkpoint.QWEN4_35B_A3B
+    assert ckpt.revision == "849378c8db0d4537b7c6731738147378729d8920"
+    assert ckpt.head_at == "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+    assert ch.hub_cache(ckpt) == f"{ckpt.out_dir()}/work/state/hub-c93e56b"
+    flash_next = checkpoint.FLASH_NEXT
+    assert flash_next.head_at == flash_next.revision
+    assert ch.hub_cache(flash_next) == f"{flash_next.out_dir()}/work/state/hub"
+
+
+def test_the_abliterated_checkpoints_head_is_its_own_repositorys_at_its_own_revision():
+    ckpt = checkpoint.QWEN4_35B_A3B_ABLITERATED
+    assert ckpt.head_at == ckpt.revision == "ab982bc91941d8fb1404683ba9e8d3baef3ebe39"

@@ -103,6 +103,7 @@ with, under `--profile auto`:
 | 24 GB | `rtx-24gb` | DFlash2, 7 draft tokens |
 | 32 GB | `rtx5090` | DFlash2, 15 draft tokens |
 | 96 GB | `rtxpro6000` | DFlash2, 7 draft tokens |
+| 128 GB, shared with the CPU | `dgx-spark` | DFlash2, 7 draft tokens |
 
 Either drafter can be named on any class: `--spec-backend mtp` on the larger
 ones, and on `rtx-12gb` `--qwen38-spec-backend dflash2` (at the profile's 7)
@@ -477,15 +478,43 @@ model's `.ignis` file, so the catalog's download brings it with the model; a
 `.ninfer` artifact of the model takes it from a companion container beside it,
 `qwen4_35b_a3b_mtp_3p0-v2.ninfer`.
 
-The `rtx5090` profile turns it on, at 2 draft tokens. On that card a request
+Until 0.12.0 the `rtx5090` profile turned it on at 2 draft tokens. On that card a request
 alone writes 1.23 (prose) to 1.69 (code) times as fast as with speculation off,
 about 370 to 505 tokens a second against 300. Recorded agent requests write 1.45
 to 1.56 times as fast, and four requests at once 1.08 to 1.12 times
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)).
-With all eight lanes busy it drafts nothing. `rtxpro6000` and `rtx-24gb` turn
-it on as `rtx5090` does, and the `rtx-16gb` and `rtx-12gb` profiles at 2 draft
-tokens and a row budget of 5, so that it drafts for one or two requests and
-steps aside from three ([profiles](profiles.md#rtx-16gb)). With no profile it is
+With all eight lanes busy it drafts nothing.
+
+From 0.12.0 the catalog's four Qwen4-35B-A3B files hold the head Qwen
+published later (its revision `c93e56b8`), the rest of each file as it was
+([GitHub #972](https://github.com/gpillon/ignis/issues/972)). It is taken
+about as often at its fourth draft as at its second, where the earlier head's
+later drafts were seldom taken. At the same 2 drafts on the RTX 5090, a request
+alone writes prose at about 372 tokens a second and code at 553, and recorded
+agent requests at 450 to 490
+([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+A file downloaded before keeps loading, with the earlier head; to get the new
+one, download the model again.
+
+From 0.12.0 every built-in profile lets the head draft up to 7 tokens a round,
+and prices a verified column and a step of its chain at 0.2 of a round each
+(`spec.draft_column_cost` and `spec.draft_step_cost`, below): at the measured
+0.075 and 0.05 a window of 7 drafted past what is taken on prose and
+conversation, and prose wrote slower than at 2 drafts. At 0.2 the RTX 5090
+writes code at 752 tokens a second, JSON at 748, conversation at 487, prose at
+375 and recorded agent requests at 597, and two and four requests at once as
+fast as at 2 drafts or faster. On a rented RTX 5070 Ti held to the 16 GB class's
+plan and a rented RTX 3060 12 GB, against the 2 drafts before, code writes 21%
+and 22% faster, JSON 30% and 26%, conversation 7% and 9%, prose 0.5% and 3%,
+and four requests at once 10% and 13%, where 2 drafts had written them 5 to 7%
+slower than no drafting
+([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+`rtxpro6000`, `dgx-spark` and `rtx-24gb` turn it on as `rtx5090` does, at 8
+lanes, and `rtx-16gb` and `rtx-12gb` at 4 lanes and a row budget of 8 written
+out, which a window of 7 needs: at 5 rows it wrote what 4 drafts write
+([profiles](profiles.md#rtx-16gb)). `--qwen435ba3b-spec-draft-tokens 2` with
+`--spec-draft-column-cost 0.075 --spec-draft-step-cost 0.05` gives back the
+earlier values. With no profile it is
 **off until you turn it on** with `--spec-backend mtp`, and `--spec-backend off`
 turns it off. A load without speculation never opens the
 companion. A load with it refuses, by name, a companion that is
@@ -625,12 +654,16 @@ only while the head's drafts so far are likely enough to be taken to pay for the
 time another draft adds, its verified column and one more step of the head
 (`--spec-draft-step-cost`, `0.05` of a round with one draft measured on the
 RTX 5090), up to its window, and verifies the drafts that pay as DFlash2 does.
-The head's first draft is taken about 80% of the time and its second about half
+The earlier head's first draft is taken about 80% of the time and its second about half
 as often after it, so most rounds draft and verify two, and a round whose first
 draft is unsure stops at one. Replayed on the head's own drafts at the costs
 measured on the RTX 5090, that writes about 1.4% more tokens a second than two
 drafts every round, where a third draft every round is slower than two (a
-3-draft window drafts it only where it pays). Two requests or more at once
+3-draft window drafts it only where it pays). The head published at
+`c93e56b8` is taken more often past its first draft, but states its later
+drafts as surer than they turn out on prose, so the profiles price both costs
+at 0.2 ([above](#mtp-for-qwen4-35b-a3b)); from 0.4 a round stops at its first
+draft. Two requests or more at once
 draft the window and verify the drafts that pay over all of theirs, as
 DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
 window every round.
@@ -659,7 +692,7 @@ four requests up to 4 and 3 drafts each, where those pay; served, it was slower
 than the default 8 at two to four requests. A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
 DFlash2 aside from three requests, at the price of at most 4 drafts a round for
 one request and 1 each for two, where 8 rows leave one request 7 and two
-requests 1 to 3. The head at its 2 drafts is faster than no drafting from one to
+requests 1 to 3. The earlier head at 2 drafts was faster than no drafting from one to
 four, and steps aside from five. On a 16 GB card, where a drafter's memory comes out
 of the expert cache, DFlash2 verifying all its drafts was slower than no drafting
 on agent requests, and the head, `rtx-16gb`'s, writes them about a fifth faster than none

@@ -104,7 +104,7 @@ on a 12 GB card).
 
 The card's total memory is not one the built-in profiles serve (under 20 GiB,
 which is two classes, under 14 and from 14 up to 20; from 20 up to
-28, 28 to 40, 88 to 104), or NVML could not read it. Name the profile that fits the
+28, 28 to 40, 88 to 104, and 112 to 144 where the CPU shares the memory), or it could not be read. Name the profile that fits the
 card, or `none` for the hardcoded defaults
 ([Profiles and defaults](concepts/profiles.md)).
 
@@ -129,8 +129,8 @@ can still fetch models: `ignis-server model download <id>`
 
 The driver's CUDA major version is lower than the build's runtime. A lower
 minor version is fine; a lower major is refused. Update the NVIDIA driver on
-the host. The Linux tarball also needs the CUDA 13 runtime installed
-([Install](start/install.md#release-archives)).
+the host. A Linux tarball before 0.12.0 also needs the CUDA 13 runtime
+installed ([Install](start/install.md#release-archives)).
 
 ### The server starts but the text is placeholder and every reply ends with `finish_reason: "length"`
 
@@ -147,8 +147,9 @@ with a model: [Quick start](start/quick-start.md).
 
 The server reads the card's free memory before it creates the CUDA context and
 refuses to start when that fails. Check that `nvidia-smi` runs and shows the
-card on this machine. The Spark's unified memory is one reason this cannot work
-([Why not DGX Spark?](guides/dgx-spark.md)).
+card on this machine. On a DGX Spark, whose memory NVML has no figure for, the
+server reads the system's from `/proc/meminfo` instead
+([DGX Spark](guides/dgx-spark.md)).
 
 ### `the VRAM budget of … bytes (--vram-budget-bytes) is more than the … bytes free at start`
 
@@ -490,14 +491,17 @@ server with the card quiet, or with more `--vram-headroom-bytes`.
 
 "a prompt chunk's graph failed and the chunk ran eagerly; the load's later
 chunks run eagerly too", with the `reason`. A Flash-Next or
-Qwen4-35B-A3B load without a DFlash2 drafter runs each prompt chunk of the
-full prefill width as one captured graph, inside its
+Qwen4-35B-A3B load without a DFlash2 drafter runs a prompt chunk as one
+captured graph where it keeps a graph of the chunk's shape, inside its
 [VRAM plan](concepts/vram-plan.md#what-the-plan-counts) (`prefill_graphs`). A
-chunk whose graph could not be captured, instantiated or launched still
+chunk whose graph could not be captured, updated or launched still
 prefills: it runs eagerly, the same tokens without the graph's speed, and so
 does every later chunk of the load, which goes on. The `reason` names what
 failed; when it is the card's memory, restart the server with the card quiet,
-or with more `--vram-headroom-bytes`.
+or with more `--vram-headroom-bytes`. From 0.12.0 the metrics count it
+(`ignis_prefill_graph_failures_total`), and `ignis_prefill_chunks_total`
+says how the load's chunks ran, graphed or eager
+([Metrics](reference/metrics.md)).
 
 ### WARN `ignis.runtime.mixed_graph_capture_incomplete`
 

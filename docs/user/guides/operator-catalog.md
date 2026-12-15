@@ -16,7 +16,7 @@ models:
     revision: v1                       # commit, tag or branch; required
     artifact: acme_ft.ninfer           # the file the server loads
     # kind: speech                     # optional: "speech" or "diarizer" (see below); a text or image model states none
-    card_class: 32                     # optional: the smallest card class it loads on, in GB: 12, 16, 24, 32 or 96
+    card_class: 32                     # optional: the smallest card class it loads on, in GB: 12, 16, 24, 32, 96 or 128
     # generation: blackwell            # optional: the oldest GPU generation it loads on: ampere, ada or blackwell
     # family: qwen3.8-27b              # optional: its model family, by the family's own id (see below)
     # aliases: [acme-27b-ft]           # optional: the ids it answers to on a smaller card: another entry's of its family, or its family's default id where no built-in entry answers to it
@@ -36,7 +36,7 @@ the form `<owner>/<name>`, an empty `revision`, an `artifact` not among its
 [`.ignis` model](../concepts/models-and-artifacts.md#a-ignis-model), takes
 none: its index records what a sidecar would), a `sha256` that is not 64 lowercase hex digits, a `bytes`
 of 0, a file name that is not a plain name (a path separator, `..`, an
-absolute path), a `card_class` that is not 12, 16, 24, 32 or 96, a `generation`
+absolute path), a `card_class` that is not 12, 16, 24, 32, 96 or 128, a `generation`
 that is not `ampere`, `ada` or `blackwell` (lowercase), a `family` that is
 not a model family's default id (`qwen3.8-27b`, `qwen3.8-flash-next`,
 `ignis-image-2.1-turbo`, `nemotron-3-diarization`, `qwen4-35b-a3b`) or that contradicts what
@@ -151,6 +151,14 @@ so are `swift-1.5-27b` and `swift-1.5-27b-16g` ([fine-tunes](fine-tunes.md)).
   the card and in it the default. A request
   naming it is served by the loaded model when that model is one of the
   entries that list it.
+- From 0.12.0 the files of one variant may share a name of their own the same
+  way, one that is no entry's id and no family's default id: every entry that
+  lists it states `default: true` and its `family`, the same one, and the
+  name answers as a family's name does, with the largest class that fits the
+  card. The built-in catalog does so for `qwen4-35b-a3b-abliterated`
+  ([Qwen4-35B-A3B's uncensored files](uncensored.md#qwen4-35b-a3b)). An alias
+  that is no entry's id and no family's default id on an entry
+  that states no `default: true` is refused, so a misspelt id still is.
 - `family` is required only where an alias involves the entry and neither its
   id nor its aliases is a family's default id. An entry no alias involves
   needs none, so a catalog written before `family` existed loads unchanged.

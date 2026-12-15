@@ -249,6 +249,7 @@ const CARDS: [(&str, GpuGeneration, CardClass); 9] = [
 fn card_of(generation: GpuGeneration, class: CardClass) -> CardReading {
     CardReading {
         total: u64::from(class.gb()) << 30,
+        unified_memory: class == CardClass::Gb128,
         name: format!("NVIDIA RTX ({generation}, {class})"),
         capability: generation.capability(),
         built_for: BuiltArchitectures::parse("86;120a").expect("the release's list parses"),
@@ -670,7 +671,7 @@ mod tests {
         assert!(page.contains("[`qwen-community-1.0`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis/blob/6457921d4e2d4869452b373053b0374381046ba2/LICENSE)"));
         assert!(page.contains("[`openmdw-1.1`]"));
         // An entry of one file says so in the singular (GitHub #808).
-        assert!(page.contains("`59fecd8826976b7a88173226a415eccaf77d738f`, 27,645,565,444 bytes in 1 file.\n"), "{page}");
+        assert!(page.contains("`db0157b1a88a36a4bc84d2d5c32aa1e3060798b7`, 27,645,635,093 bytes in 1 file.\n"), "{page}");
         assert!(page.contains("19,406,949,449 bytes in 2 files.\n"), "{page}");
     }
 
@@ -720,13 +721,18 @@ mod tests {
         let swift = "served by `swift-1.5-27b-16g`";
         assert_eq!(row("swift-1.5-27b"), format!("| `swift-1.5-27b` | loads | loads | {swift} | {class} | {swift} | {both} | {swift} | {swift} | {both} |"));
         assert_eq!(row("swift-1.5-27b-16g"), format!("| `swift-1.5-27b-16g` | loads | loads | loads | {class} | loads | {class} | loads | loads | {class} |"), "GitHub #529");
-        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b-nvfp4"] {
+        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b-nvfp4", "qwen4-35b-a3b-abliterated-nvfp4"] {
             assert_eq!(row(id), format!("| `{id}` | loads | loads | {class} | {class} | {both} | {both} | {both} | {both} | {both} |"));
         }
         assert_eq!(
             row("qwen4-35b-a3b-trellis-3bpw"),
             "| `qwen4-35b-a3b-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |",
             "GitHub #862, #863"
+        );
+        assert_eq!(
+            row("qwen4-35b-a3b-abliterated-trellis-3bpw"),
+            "| `qwen4-35b-a3b-abliterated-trellis-3bpw` | loads | loads | loads | loads | loads | loads | loads | loads | loads |",
+            "GitHub #962: wherever the standard trellis file loads"
         );
         assert!(!page.contains("| *Status* |"), "how far a card is verified stays on What it runs on: {page}");
         assert!(
@@ -748,6 +754,7 @@ mod tests {
         assert!(page.contains("## rtx-16gb\n\n`--profile auto` picks it on a card of the 16 GB class: a total memory from 14 to under 20 GiB.\n"), "{page}");
         assert!(page.contains("## rtx5090\n\n`--profile auto` picks it on a card of the 32 GB class: a total memory from 28 to 40 GiB.\n"), "{page}");
         assert!(page.contains("## rtxpro6000\n\n`--profile auto` picks it on a card of the 96 GB class: a total memory from 88 to 104 GiB.\n"), "{page}");
+        assert!(page.contains("## dgx-spark\n\n`--profile auto` picks it on a card of the 128 GB class: a total memory from 112 to 144 GiB shared with the CPU.\n"), "{page}");
     }
 
     #[test]

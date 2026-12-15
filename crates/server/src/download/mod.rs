@@ -822,6 +822,44 @@ mod tests {
         }
     }
 
+    /// GitHub #962, #963, `main`'s start path: a start naming the uncensored
+    /// variant's name, `qwen4-35b-a3b-abliterated`, and no artifact serves
+    /// Qwen4-35B-A3B's uncensored NVFP4 file under its own id on an RTX 5090
+    /// and its uncensored trellis file on an RTX 3090, finds the one `.ignis`
+    /// file under `--download-path` and fetches it when it is not there. The
+    /// file's header is held to the model's family: one of another family
+    /// refuses the start before the load, naming both. The NVFP4 file's id on
+    /// an RTX 3090 is refused by name.
+    #[test]
+    fn a_start_naming_the_uncensored_qwen4_serves_the_file_its_card_loads_under_its_own_id() {
+        use crate::config::profile::Card;
+        let catalog = catalog::testing::built_in();
+        let (name, trellis, nvfp4) = ("qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-abliterated-trellis-3bpw", "qwen4-35b-a3b-abliterated-nvfp4");
+        for (card, id, file) in [
+            (crate::config::profile::testing::rtx_5090(), nvfp4, "qwen4_35b_a3b_abliterated_nvfp4.ignis"),
+            (rtx_3090(), trellis, "qwen4_35b_a3b_abliterated.ignis"),
+        ] {
+            let options = start_config_reading(&["--model-id", name], Card::Read(card.clone()));
+            let served = start_model(&catalog, &options.model, options.card()).unwrap();
+            assert_eq!(served, id, "{}", card.name);
+            let dir = PathBuf::from(DIR);
+            let mut named = settings(&served, &dir);
+            named.catalog = &catalog;
+            let ArtifactSource::Use(path) = artifact_source(&named, |_| true, never_asked) else { panic!("on disk") };
+            assert_eq!(path, dir.join(file));
+            let ArtifactSource::Download { entry, .. } = artifact_source(&named, |_| false, |_, _| None) else { panic!("fetched") };
+            assert_eq!((entry.id.as_str(), entry.artifact.as_str()), (id, file));
+            let serving = served_start_options(options.clone(), &served, Some(&path), &catalog, options.card(), &|_| Some(ModelFamily::Qwen4_35bA3b)).unwrap();
+            assert_eq!(serving.model, id, "{}", card.name);
+        }
+        let by_id = start_config_reading(&["--model-id", trellis], Card::Read(rtx_3090()));
+        assert_eq!(start_model(&catalog, &by_id.model, by_id.card()).unwrap(), trellis, "by its own id");
+        let refused = start_config_reading(&["--model-id", nvfp4], Card::Read(rtx_3090()));
+        let refusal = start_model(&catalog, &refused.model, refused.card()).unwrap_err();
+        assert_eq!(refusal.code(), "model_above_gpu_generation");
+        assert!(refusal.to_string().starts_with("qwen4-35b-a3b-abliterated-nvfp4 "), "{refusal}");
+    }
+
     /// GitHub #808, `main`'s start path on an RTX 5090: a start naming
     /// `qwen4-35b-a3b-trellis-3bpw` and no artifact finds the catalog entry's
     /// one `.ignis` file under `--download-path`, asks nothing, and prepares

@@ -361,6 +361,15 @@ struct ignis_prefill_options {
    * span's own positions say. Refused NULL there; unread on a span starting
    * at 0, on a text span and on every other load. */
   const int32_t *mrope_previous;
+  /* GitHub #951: the tokens of the sequence's next span, if the caller sends
+   * it next, as it would cut it now (a solo read's next width, the prompt's
+   * publish point), or 0 for none known: a hint, never a promise. A
+   * Flash-Next program whose span has more of its prompt after it readies
+   * that span's prompt chunk graph while the card runs this one
+   * (kernel/src/flash_next/prefill_graph.h); with 0, the span of this one's
+   * width when this one is of the load's widest. Unread on every other load.
+   * Appended at the end: the struct grew by a uint32 and its tail padding. */
+  uint32_t next_span_tokens;
 };
 
 #ifdef __cplusplus
@@ -368,9 +377,11 @@ struct ignis_prefill_options {
  * crates/core/src/step_abi.rs's mirror test, on CPU): GitHub #520's
  * `keeps_draw` filled the tail padding after `next_prompt_token`, so the size
  * alone no longer tells that layout from the one before it; GitHub #287's
- * `keeps_scores` follows it, GitHub #620's `out_span_hidden` them, and
- * GitHub #624's `mrope_previous` that. */
-static_assert(sizeof(struct ignis_prefill_options) == 248 &&
+ * `keeps_scores` follows it, GitHub #620's `out_span_hidden` them,
+ * GitHub #624's `mrope_previous` that, and GitHub #951's `next_span_tokens`
+ * that. */
+static_assert(sizeof(struct ignis_prefill_options) == 256 &&
+                  offsetof(struct ignis_prefill_options, next_span_tokens) == 248 &&
                   offsetof(struct ignis_prefill_options, drafter_floor) == 208 &&
                   offsetof(struct ignis_prefill_options, next_prompt_token) == 216 &&
                   offsetof(struct ignis_prefill_options, keeps_draw) == 220 &&
@@ -1054,8 +1065,9 @@ static_assert(sizeof(struct ignis_decode_options) == 160 &&
  * them on the device for as long as the fill takes; any other round asks
  * before its staging copies. A fill that fails fails the round: after the
  * launch its lanes are not usable past it, as any failed round's. `fill` is
- * called once, on the calling thread, and must not call back into the
- * leaf. */
+ * called once, on the calling thread, or for a prompt chunk that runs as a
+ * graph on a CUDA driver thread while the calling thread launches it (GitHub
+ * #961), and must make no CUDA call nor call back into the leaf. */
 struct ignis_ngram_rows_source {
   uint32_t size;     /* sizeof(struct ignis_ngram_rows_source) */
   uint32_t reserved; /* 0 */
@@ -1169,35 +1181,52 @@ int32_t ignis_flash_next_prompt_routes(const struct ignis_model *model, uint32_t
                                        uint32_t *out_hc);
 
 /* GitHub #878: a Flash-Next program load's prompt chunk graphs
- * (kernel/src/flash_next/prefill_graph.h). A chunk of the load's full prefill
- * width with no media, no rope delta and no drafter taps runs its forward as
- * one graph captured for it -- the same kernels on the same arguments, so the
- * same bits -- the exec of its shape updated in place; every other chunk runs
- * eagerly, as before. On from the load. A chunk whose graph fails runs
- * eagerly, and so does every later chunk of the load (`off_reason`). `on` 1
- * turns them on (forgetting a failure), 0 off, -1 leaves them; `out`, when not
- * NULL, receives what they did since the load, before the change. The 27B is
+ * (kernel/src/flash_next/prefill_graph.h). A chunk with no media, no rope
+ * delta and no drafter taps runs its forward as one graph -- the same kernels
+ * on the same arguments, so the same bits -- from a kept exec of its shape:
+ * GitHub #951, the one readied for it while the card ran the chunk before it,
+ * or one updated in place from its own capture; a chunk of a shape no kept
+ * exec has runs eagerly, as before. On from the load. A chunk whose graph
+ * fails runs eagerly, and so does every later chunk of the load
+ * (`off_reason`). `on` 1 turns them on (forgetting a failure), 0 off, -1
+ * leaves them, 2 turns them on checking each exec readied ahead against the
+ * chunk's own capture (a test's: `ahead_checked`), 3 turns them on with each
+ * launch returning only once the card has run its graph (a test's, GitHub
+ * #961: a launch may wait, as one under a profiler does); `out`, when not NULL,
+ * receives what they did since the load, before the change. The 27B is
  * refused. */
 struct ignis_prefill_graph_stats {
   uint64_t graphed;           /* chunks whose forward ran as a graph */
   uint64_t instantiated;      /* execs instantiated */
   uint64_t updated;           /* execs updated in place from a chunk's capture */
   uint64_t failed;            /* chunks whose graph failed and that ran eagerly */
-  uint64_t exec_bytes;        /* device memory the kept execs took at their instantiation */
-  uint64_t peak_exec_bytes;   /* the most exec_bytes held at once */
+  uint64_t exec_bytes;        /* device memory the kept execs take (GitHub #951: their nodes at the most a node
+                                 took at an instantiation) */
+  uint64_t peak_exec_bytes;   /* the most the execs took of the card: what the driver took for them, which it
+                                 keeps for later execs (GitHub #951), or the kept ones' at once if more */
   uint64_t capture_nanos;     /* host time: the captures */
   uint64_t update_nanos;      /* the updates in place */
   uint64_t instantiate_nanos; /* the instantiations */
   uint32_t on;                /* 1 while the load's chunks run as graphs */
   uint32_t slots;             /* the shapes kept, one exec each */
   char off_reason[256];       /* why a failed graph turned them off, NUL-terminated; empty while on */
+  uint64_t eager;             /* GitHub #951: chunks whose forward ran eagerly, a failed graph's among them */
+  /* GitHub #951: a chunk's exec readied ahead, while the card ran the chunk before it. */
+  uint64_t ahead;             /* chunks launched from it, with no capture of their own */
+  uint64_t ahead_missed;      /* execs readied ahead that the next call did not launch (another chunk came) */
+  uint64_t ahead_nanos;       /* host time readying them (capture, update or instantiation, upload), beside the
+                                 card's work; capture_nanos, update_nanos and instantiate_nanos are the rest's */
+  uint64_t ahead_checked;     /* checking (a test's): chunks whose own capture was held to the exec readied */
+  uint64_t ahead_mismatched;  /* ... and differed from it, the chunk running its own */
 };
 #ifdef __cplusplus
 /* Both sides pin the layout (here, and crates/core/src/step_abi.rs's mirror
  * test, on CPU). */
-static_assert(sizeof(struct ignis_prefill_graph_stats) == 336 &&
+static_assert(sizeof(struct ignis_prefill_graph_stats) == 384 &&
                   offsetof(struct ignis_prefill_graph_stats, on) == 72 &&
-                  offsetof(struct ignis_prefill_graph_stats, off_reason) == 80,
+                  offsetof(struct ignis_prefill_graph_stats, off_reason) == 80 &&
+                  offsetof(struct ignis_prefill_graph_stats, eager) == 336 &&
+                  offsetof(struct ignis_prefill_graph_stats, ahead_mismatched) == 376,
               "ignis_prefill_graph_stats drifted from crates/core/src/step_abi.rs IgnisPrefillGraphStats");
 #endif
 int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, struct ignis_prefill_graph_stats *out);

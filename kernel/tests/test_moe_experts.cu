@@ -19,7 +19,18 @@
 //               digest at each width equal to the one #825's kernels wrote (GitHub #940: a change
 //               to its schedule keeps every bit); the same tokens in one call and cut into calls
 //               of 1, 63 and the rest: each token's accumulator bit for bit the same; and the
-//               determinism arm's three checks.
+//               determinism arm's three checks. In Qwen4-35B-A3B's build all of it again on the
+//               split kernels (IGNIS_MOE_PREFILL_W8A8_SPLIT, GitHub #959), against the same
+//               digests: the route's bits; Flash-Next's build refuses that route by name. And
+//               (GitHub #959 round 3) on each of the tiles IGNIS_MOE_W8A8_TILES names (`64`,
+//               `down`, `128`, `128-barrier`, `128-ahead`, and round 4's `128-split` and
+//               `128-hybrid`: 128-row items of one to eight m16 blocks, each expert's last
+//               partial, in one call with the 64-row items of gate/up's halves), the same
+//               digests, cuts and determinism; a value it does not know fails the call by name.
+//               Round 4: down's token waves pinned by IGNIS_MOE_W8A8_DOWN_WAVE=128 (two grouping
+//               chunks a wave: 257 tokens three waves, the last of one token; 4,096 tokens 32;
+//               experts with no rows in a wave) on the 128-row tiles, the same digests, cuts and
+//               determinism; a wave that is not a multiple of 64 tokens fails the call by name.
 //
 // The W8A8 route's bound. It moves two roundings far past fp16's: each weight w = c (1024 + s) + b
 // becomes 4c round(s / 4) + d, an error of at most 2c = 0.0135 (uniform: RMS 4c / sqrt(12) = 0.0078)
@@ -44,16 +55,42 @@
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
 
+#include "../src/launch_plan.h"
+
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <set>
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 using namespace moe_test;
 
 namespace {
+
+// The process environment the leaf's switches read (process_environment.h), not the C runtime's copy.
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
 
 constexpr double kRelL2 = 2e-3;
 constexpr double kRelMax = 1e-2;
@@ -239,10 +276,15 @@ void prefill_arm(Buffers &b, const ExpertSet &set) {
   }
 }
 
-// The W8A8 route: against fp64 within its bound at every width, a token's bits independent of the
-// call it is in, and the determinism arm's checks (GitHub #825).
-void w8a8_arm(Buffers &b, ExpertSet &set) {
-  b.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+// The W8A8 route on `route`'s kernels (IGNIS_MOE_PREFILL_W8A8, or its split kernels), on the tiles
+// IGNIS_MOE_W8A8_TILES names (`tiles`, set by the caller; nullptr: unset, the plan's): against fp64
+// within its bound at every width, the accumulator's digest #825's, and a token's bits independent
+// of the call it is in (GitHub #825, #959).
+void w8a8_arm(Buffers &b, ExpertSet &set, uint32_t route, const char *tiles = nullptr, const char *wave = nullptr) {
+  const std::string label = std::string(route == IGNIS_MOE_PREFILL_W8A8_SPLIT ? "W8A8 split prefill" : "W8A8 prefill") +
+                            (tiles != nullptr ? std::string(" (tiles ") + tiles + ")" : "") +
+                            (wave != nullptr ? std::string(" (down waves of ") + wave + " tokens)" : "");
+  b.ws.prefill_route = route;
   for (const W8A8Digest &want : kW8A8Digests) {
     const int tokens = want.tokens;
     const Call c(tokens, 1200 + tokens, true);
@@ -251,11 +293,11 @@ void w8a8_arm(Buffers &b, ExpertSet &set) {
     const int step = tokens > 24 ? tokens / 23 : 1;
     for (int t = 0; t < tokens; t += step) sample.push_back(t);
     if (sample.back() != tokens - 1) sample.push_back(tokens - 1);
-    const std::string name = "W8A8 prefill, " + std::to_string(tokens) + " token(s)";
+    const std::string name = label + ", " + std::to_string(tokens) + " token(s)";
     check_against_f64(name.c_str(), set, c, acc, sample, kW8A8RelL2, kW8A8RelMax);
     uint64_t digest = 1469598103934665603ull;
     for (int64_t v : acc) digest = (digest ^ static_cast<uint64_t>(v)) * 1099511628211ull;
-    std::printf("  W8A8 prefill, %d token(s): accumulator digest %016llx\n", tokens, static_cast<unsigned long long>(digest));
+    std::printf("  %s, %d token(s): accumulator digest %016llx\n", label.c_str(), tokens, static_cast<unsigned long long>(digest));
     check(digest == want.digest, name + ": the accumulator's digest is not #825's");
   }
   // The same 257 tokens in one call, then in calls of 1, 63 and 193 tokens (each its own grouping,
@@ -283,8 +325,8 @@ void w8a8_arm(Buffers &b, ExpertSet &set) {
       cut.insert(cut.end(), part.begin(), part.end());
       at += n;
     }
-    check(cut == whole, "W8A8 prefill: 257 tokens cut into calls of 1, 63 and 193 differ from one call");
-    std::printf("  W8A8 prefill: 257 tokens in one call and in calls of 1, 63 and 193, bit for bit\n");
+    check(cut == whole, label + ": 257 tokens cut into calls of 1, 63 and 193 differ from one call");
+    std::printf("  %s: 257 tokens in one call and in calls of 1, 63 and 193, bit for bit\n", label.c_str());
   }
   b.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
 }
@@ -294,9 +336,22 @@ void determinism_arm(Buffers &b, ExpertSet &set) {
     const char *name;
     int tokens;
     bool prefill;
+    const char *tiles = nullptr;  // IGNIS_MOE_W8A8_TILES (GitHub #959 round 3), unset when nullptr
+    const char *wave = nullptr;   // IGNIS_MOE_W8A8_DOWN_WAVE (round 4), unset when nullptr
   };
-  for (const Route &route : {Route{"decode", 3, false}, Route{"prefill", 257, true}, Route{"W8A8 prefill", 257, true}}) {
-    b.ws.prefill_route = std::string(route.name) == "W8A8 prefill" ? IGNIS_MOE_PREFILL_W8A8 : IGNIS_MOE_PREFILL_F16;
+  std::vector<Route> routes = {Route{"decode", 3, false}, Route{"prefill", 257, true}, Route{"W8A8 prefill", 257, true}};
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+  routes.push_back(Route{"W8A8 split prefill", 257, true});
+  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead", "128-split", "128-hybrid"}) {
+    routes.push_back(Route{"W8A8 prefill", 1029, true, tiles});
+  }
+  routes.push_back(Route{"W8A8 prefill", 1029, true, "128", "128"});  // 17 chunks: nine waves, the last of one chunk
+#endif
+  for (const Route &route : routes) {
+    const std::string n = route.name;
+    set_environment("IGNIS_MOE_W8A8_TILES", route.tiles);
+    set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", route.wave);
+    b.ws.prefill_route = n == "W8A8 prefill" ? IGNIS_MOE_PREFILL_W8A8 : n == "W8A8 split prefill" ? IGNIS_MOE_PREFILL_W8A8_SPLIT : IGNIS_MOE_PREFILL_F16;
     const Call c(route.tokens, route.prefill ? 901 : 900, route.prefill);
     const int tokens = route.tokens;
     auto enqueue = [&](cudaStream_t stream) {
@@ -345,9 +400,85 @@ void determinism_arm(Buffers &b, ExpertSet &set) {
     std::vector<int> identity(2 * kRecords);
     std::iota(identity.begin(), identity.end(), 0);
     set.place(identity);
-    std::printf("  determinism (%s, %d tokens): rerun, other slots and two graph replays compared bit for bit\n", route.name, tokens);
+    std::printf("  determinism (%s%s%s%s%s, %d tokens): rerun, other slots and two graph replays compared bit for bit\n", route.name,
+                route.tiles != nullptr ? ", tiles " : "", route.tiles != nullptr ? route.tiles : "",
+                route.wave != nullptr ? ", down waves of " : "", route.wave != nullptr ? route.wave : "", tokens);
   }
+  set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+  set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
 }
+
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+// The words of `a` and `b` (`n` each) that differ, added to `*count`.
+__global__ void differing_words(const uint32_t *a, const uint32_t *b, std::size_t n, unsigned long long *count) {
+  unsigned long long d = 0;
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += gridDim.x * static_cast<std::size_t>(blockDim.x)) {
+    d += a[i] != b[i] ? 1 : 0;
+  }
+  if (d != 0) atomicAdd(count, d);
+}
+
+// Spec #954's race sweep (GitHub #959): the 128-row gate/up tiles on the stage ring (QGateUpM, the
+// default on a 9.x or newer card from 64 rows an expert) gave each stage back (a warp's arrive on its
+// empty barrier) before the warp's last loads of the stage, its scales, had landed, as fp8_linear's
+// persistent form did with its ldmatrix (#956), so the producers' next copies could overwrite them under
+// the read. `tokens` tokens' W8A8 prefill `iterations` times back to back on one stream, on one of two
+// calls (alternating: other tokens, other routing), each accumulator compared on the device with the
+// 128-row barrier tiles' bits on the same call. On the kernel without the release store none of 4,000
+// iterations differed in the run that added this arm (the copies are generic-proxy writes, which the
+// arrive's release orders in the PTX memory model; the store makes the SASS keep that order too); a race,
+// so a green run promises nothing.
+void w8a8_stage_ring_arm(Buffers &b, ExpertSet &set, int tokens, int iterations) {
+  namespace plan = ignis::launch_plan;
+  plan::DeviceRecord card;
+  if (const char *why = plan::current_device_record(&card)) {
+    check(false, std::string("the device record: ") + why);
+    return;
+  }
+  const plan::ExpertsW8a8Plan taken = plan::experts_w8a8_plan(card, {kH, kI, true, kE, kTop}, tokens * kTop, 1);
+  if (card.major < 9) {
+    std::printf("  W8A8 prefill back to back: the 128-row barrier tiles are this card's default, no stage ring\n");
+    return;
+  }
+  check(taken.gate_up_rows == 128 && taken.gate_up_mbar && !taken.gate_up_ahead && taken.gate_up_fed == 0,
+        "W8A8 prefill back to back: the default gate/up is the 128-row tiles on the stage ring");
+  const std::size_t bytes = static_cast<std::size_t>(tokens) * kH * 8;
+  const Call calls[2] = {Call(tokens, 9540, true), Call(tokens, 9541, true)};
+  b.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+  DeviceBytes want[2] = {DeviceBytes(bytes), DeviceBytes(bytes)};
+  set_environment("IGNIS_MOE_W8A8_TILES", "128-barrier");
+  for (int h = 0; h < 2; ++h) {
+    b.clear_acc(tokens);
+    MOE_RC(ignis_moe_experts_prefill(calls[h].dx.p, tokens, calls[h].dids.as<int32_t>(), calls[h].dw.as<float>(),
+                                     set.d_slots.as<ignis_moe_slot>(), &b.ws, b.acc.as<int64_t>(), nullptr));
+    MOE_CUDA(cudaMemcpy(want[h].p, b.acc.p, bytes, cudaMemcpyDeviceToDevice));
+  }
+  MOE_CUDA(cudaDeviceSynchronize());  // the references' calls done before the stream below takes the workspace
+  set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+  DeviceBytes count(sizeof(unsigned long long));
+  MOE_CUDA(cudaMemset(count.p, 0, count.bytes));
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  for (int it = 0; it < iterations; ++it) {
+    const Call &c = calls[it & 1];
+    MOE_CUDA(cudaMemsetAsync(b.acc.p, 0, bytes, st));
+    MOE_RC(ignis_moe_experts_prefill(c.dx.p, tokens, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                     &b.ws, b.acc.as<int64_t>(), st));
+    differing_words<<<340, 256, 0, st>>>(b.acc.as<uint32_t>(), want[it & 1].as<uint32_t>(), bytes / 4,
+                                         count.as<unsigned long long>());
+  }
+  MOE_CUDA(cudaStreamSynchronize(st));
+  MOE_CUDA(cudaGetLastError());
+  MOE_CUDA(cudaStreamDestroy(st));
+  b.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+  const unsigned long long differing = download<unsigned long long>(count.p, 1)[0];
+  check(differing == 0, "W8A8 prefill back to back: " + std::to_string(differing) + " words in " + std::to_string(iterations) +
+                            " iterations differ from the 128-row barrier tiles'");
+  std::printf("  W8A8 prefill back to back x %d tokens: %d iterations on the stage ring, %llu words differ from the 128-row "
+              "barrier tiles'\n", tokens, iterations, differing);
+}
+#endif
 
 }  // namespace
 
@@ -366,7 +497,60 @@ int main(int argc, char **argv) {
   decode_arm(buffers, set);
   accumulator_arm(buffers, set);
   prefill_arm(buffers, set);
-  w8a8_arm(buffers, set);
+  w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8);
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+  // GitHub #959 round 3: each tile IGNIS_MOE_W8A8_TILES names, the same digests; a value it does not know
+  // fails the call by name.
+  for (const char *tiles : {"64", "down", "128", "128-barrier", "128-ahead", "128-split", "128-hybrid"}) {
+    set_environment("IGNIS_MOE_W8A8_TILES", tiles);
+    w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8, tiles);
+  }
+  // Round 4: down's token waves pinned at two grouping chunks, on the 128-row tiles at every width.
+  set_environment("IGNIS_MOE_W8A8_TILES", "128");
+  set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "128");
+  w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8, "128", "128");
+  set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
+  set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+  {
+    set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", "100");
+    const Call c(3, 77, true);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+    const int32_t rc = ignis_moe_experts_prefill(c.dx.p, 3, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                                 &buffers.ws, buffers.acc.as<int64_t>(), nullptr);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+    set_environment("IGNIS_MOE_W8A8_DOWN_WAVE", nullptr);
+    const std::string why = rc != 0 && ignis_moe_last_error() != nullptr ? ignis_moe_last_error() : "";
+    check(rc != 0 && why.find("IGNIS_MOE_W8A8_DOWN_WAVE") != std::string::npos,
+          "an IGNIS_MOE_W8A8_DOWN_WAVE that is not a multiple of 64 fails the call by name: got \"" + why + "\"");
+    std::printf("  W8A8 prefill, IGNIS_MOE_W8A8_DOWN_WAVE=100: refused (%s)\n", why.c_str());
+  }
+  {
+    set_environment("IGNIS_MOE_W8A8_TILES", "256");
+    const Call c(3, 77, true);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8;
+    const int32_t rc = ignis_moe_experts_prefill(c.dx.p, 3, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                                 &buffers.ws, buffers.acc.as<int64_t>(), nullptr);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+    set_environment("IGNIS_MOE_W8A8_TILES", nullptr);
+    const std::string why = rc != 0 && ignis_moe_last_error() != nullptr ? ignis_moe_last_error() : "";
+    check(rc != 0 && why.find("IGNIS_MOE_W8A8_TILES") != std::string::npos,
+          "an IGNIS_MOE_W8A8_TILES the switch does not know fails the call by name: got \"" + why + "\"");
+    std::printf("  W8A8 prefill, IGNIS_MOE_W8A8_TILES=256: refused (%s)\n", why.c_str());
+  }
+  w8a8_arm(buffers, set, IGNIS_MOE_PREFILL_W8A8_SPLIT);
+  if (argc < 2) w8a8_stage_ring_arm(buffers, set, 4096, 4000);  // the default decode route's run alone
+#else
+  {  // GitHub #959: the split kernels are Qwen4-35B-A3B's set alone; Flash-Next's workspace naming them is refused.
+    const Call c(3, 77, true);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_W8A8_SPLIT;
+    const int32_t rc = ignis_moe_experts_prefill(c.dx.p, 3, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                                 &buffers.ws, buffers.acc.as<int64_t>(), nullptr);
+    buffers.ws.prefill_route = IGNIS_MOE_PREFILL_F16;
+    const std::string why = rc != 0 && ignis_moe_last_error() != nullptr ? ignis_moe_last_error() : "";
+    check(rc != 0 && why.find("split") != std::string::npos, "Flash-Next's set refuses the W8A8 split route by name: got \"" + why + "\"");
+    std::printf("  W8A8 split prefill: refused by Flash-Next's set (%s)\n", why.c_str());
+  }
+#endif
   determinism_arm(buffers, set);
   if (g_failed != 0) {
     std::fprintf(stderr, "test_moe_experts: %d failure(s)\n", g_failed);

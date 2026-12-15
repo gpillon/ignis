@@ -11,6 +11,10 @@
 //! Gate's and up's `weight_scale_2` are one value, and a layer's
 //! `input_scale`s are one value per projection kind (gate and up share one),
 //! as the published checkpoint's are.
+//!
+//! GitHub #963 adds a BF16 checkpoint in an abliteration's layout
+//! ([`write_bf16`]), with weights that are a fixed function of their place
+//! ([`bf16_weights`]), and the NVFP4 one of given words ([`write_with`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,7 +22,8 @@ use std::path::Path;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::super::FlashNextGeometry;
+use super::super::{FlashNextGeometry, Projection};
+use super::Words;
 use crate::{fail, Result};
 
 /// The prefix of every routed expert tensor's name.
@@ -74,6 +79,32 @@ pub fn reduced_geometry() -> FlashNextGeometry {
 /// ([`SOURCE`](super::convert::SOURCE)), of repository and revision
 /// `fixture`.
 pub fn write(dir: &Path, geometry: &FlashNextGeometry, config: &Value) -> Result<()> {
+    let [(_, [i, h]), _, (_, [h2, i2])] = projections(geometry);
+    write_with(dir, geometry, config, &|layer, expert| {
+        let gate_up = Words {
+            rows: 2 * i,
+            columns: h,
+            codes: [codes(layer, expert, 0, i, h), codes(layer, expert, 1, i, h)].concat(),
+            scales: [block_scales(layer, expert, 0, i, h), block_scales(layer, expert, 1, i, h)].concat(),
+            scale: weight_scale(layer, expert, "gate_proj"),
+            divisor: 0.0,
+        };
+        let down = Words {
+            rows: h2,
+            columns: i2,
+            codes: codes(layer, expert, 2, h2, i2),
+            scales: block_scales(layer, expert, 2, h2, i2),
+            scale: weight_scale(layer, expert, "down_proj"),
+            divisor: 0.0,
+        };
+        [gate_up, down]
+    })
+}
+
+/// [`write`] with each expert's words `words` gives, gate/up's (gate's rows,
+/// then up's) and down's, as the published checkpoint stores them: gate's and
+/// up's halves each under the plane's weight scale.
+pub fn write_with(dir: &Path, geometry: &FlashNextGeometry, config: &Value, words: &dyn Fn(usize, u64) -> [Words; 2]) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| fail(format!("create {}: {e}", dir.display())))?;
     let shards = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
     let mut tensors: [Vec<(String, &str, Vec<u64>, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
@@ -81,23 +112,108 @@ pub fn write(dir: &Path, geometry: &FlashNextGeometry, config: &Value) -> Result
     for layer in 0..geometry.layers {
         let shard = usize::from(layer >= geometry.layers / 2);
         for expert in 0..geometry.experts {
+            let [gate_up, down] = words(layer, expert);
             for (at, (projection, [rows, columns])) in projections(geometry).into_iter().enumerate() {
                 let name = |what: &str| format!("{PREFIX}{layer}.mlp.experts.{expert}.{projection}.{what}");
-                let scale = weight_scale(layer, expert, if projection == "up_proj" { "gate_proj" } else { projection });
+                let (plane, half) = if at == 2 { (&down, 0) } else { (&gate_up, at as u64) };
+                let (code_bytes, scale_bytes) = ((rows * columns / 2) as usize, (rows * columns / 16) as usize);
+                let (half_codes, half_scales) = (half as usize * code_bytes, half as usize * scale_bytes);
                 let input = input_scales(layer)[usize::from(projection == "down_proj")];
                 let list = &mut tensors[shard];
-                list.push((name("weight"), "U8", vec![rows, columns / 2], codes(layer, expert, at, rows, columns)));
-                list.push((name("weight_scale"), "F8_E4M3", vec![rows, columns / 16], block_scales(layer, expert, at, rows, columns)));
-                list.push((name("weight_scale_2"), "F32", vec![], scale.to_le_bytes().to_vec()));
+                list.push((name("weight"), "U8", vec![rows, columns / 2], plane.codes[half_codes..half_codes + code_bytes].to_vec()));
+                list.push((name("weight_scale"), "F8_E4M3", vec![rows, columns / 16], plane.scales[half_scales..half_scales + scale_bytes].to_vec()));
+                list.push((name("weight_scale_2"), "F32", vec![], plane.scale.to_le_bytes().to_vec()));
                 list.push((name("input_scale"), "F32", vec![], input.to_le_bytes().to_vec()));
             }
         }
     }
     let (rows, columns) = (2 * geometry.expert_intermediate, geometry.hidden);
     tensors[1].push(("mtp.layers.0.mlp.experts.gate_up_proj".into(), "BF16", vec![geometry.experts, rows, columns], vec![0; (2 * geometry.experts * rows * columns) as usize]));
+    finish(dir, &shards, &tensors, config)
+}
+
+/// A BF16 checkpoint of `geometry`'s routed experts in the abliterated
+/// checkpoint's layout (GitHub #963): per layer, `gate_up_proj`
+/// `[experts, 2 · intermediate, hidden]` and `down_proj`
+/// `[experts, hidden, intermediate]`, each `weights` gives row-major, layers
+/// `0..layers / 2` in the first shard and the rest in the second, with a
+/// dense tensor beside them, the index and the source record.
+pub fn write_bf16(dir: &Path, geometry: &FlashNextGeometry, weights: &dyn Fn(usize, Projection) -> Vec<u16>) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| fail(format!("create {}: {e}", dir.display())))?;
+    let shards = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
+    let mut tensors: [Vec<(String, &str, Vec<u64>, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
+    tensors[0].push(("model.language_model.embed_tokens.weight".into(), "BF16", vec![4, geometry.hidden], vec![0x3F; 8 * geometry.hidden as usize]));
+    for layer in 0..geometry.layers {
+        for projection in Projection::ALL {
+            let [rows, columns] = geometry.projection_shape(projection);
+            let words = weights(layer, projection);
+            let name = format!("{PREFIX}{layer}.mlp.experts.{}", projection.suffix());
+            let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            tensors[usize::from(layer >= geometry.layers / 2)].push((name, "BF16", vec![geometry.experts, rows, columns], bytes));
+        }
+    }
+    finish(dir, &shards, &tensors, &json!({}))
+}
+
+/// The NVFP4 words of the BF16 matrix `weights` on block scales unlike the
+/// maxima's, as a stand-in for a calibrated checkpoint's: the rule's weight
+/// scale, and each group's block scale the E4M3FN code of least squared
+/// weight error under the rule's codes (the maxima's unless another is
+/// strictly better; a group of zeros keeps 1.0).
+pub fn swept(weights: &[u16], rows: u64, columns: u64) -> Result<Words> {
+    use super::quantize::{code, quantize, quantize_with, reciprocal};
+    let maxima = quantize(weights, rows, columns)?;
+    let widen = |w: u16| f32::from_bits(u32::from(w) << 16);
+    let error = |group: &[u16], block: u8| -> f64 {
+        let (r, step) = (reciprocal(block, maxima.scale), crate::fp8::e4m3_to_f32(block) * maxima.scale);
+        group.iter().map(|&w| (f64::from(widen(w)) - f64::from(super::E2M1[usize::from(code(widen(w) * r))] * step)).powi(2)).sum()
+    };
+    let scales: Vec<u8> = weights
+        .chunks_exact(16)
+        .zip(&maxima.scales)
+        .map(|(group, &own)| match group.iter().all(|&w| widen(w) == 0.0) {
+            true => own,
+            false => (1u8..0x7F).fold((own, error(group, own)), |best, block| match error(group, block) {
+                e if e < best.1 => (block, e),
+                _ => best,
+            }).0,
+        })
+        .collect();
+    quantize_with(weights, rows, columns, &scales, maxima.scale)
+}
+
+/// BF16 weights of layer `layer`'s fused `projection`, `[experts, rows,
+/// columns]` row-major, a fixed function of their place and `seed`: up to
+/// about 0.06 in magnitude, a larger one in every 97th group, and in each
+/// expert a group of zeros and one of negative zeros.
+pub fn bf16_weights(geometry: &FlashNextGeometry, layer: usize, projection: Projection, seed: u64) -> Vec<u16> {
+    let [rows, columns] = geometry.projection_shape(projection);
+    let each = rows * columns;
+    (0..geometry.experts * each)
+        .map(|at| {
+            let (expert, element) = (at / each, at % each);
+            match element / 16 {
+                3 => return 0,
+                5 => return 0x8000,
+                _ => {}
+            }
+            let mut x = (at ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((layer as u64) << 40) ^ (u64::from(projection.code()) << 50)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            let unit = (x >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+            let size = if (element / 16 + expert) % 97 == 7 { 0.4 } else { 0.06 };
+            super::bf16_bits(unit * size)
+        })
+        .collect()
+}
+
+/// Write the shards, their index, `config` as `config.json` and the source
+/// record of repository and revision `fixture`.
+fn finish(dir: &Path, shards: &[&str; 2], tensors: &[Vec<(String, &str, Vec<u64>, Vec<u8>)>; 2], config: &Value) -> Result<()> {
     let mut weight_map = BTreeMap::new();
     let mut files = serde_json::Map::new();
-    for (shard, list) in shards.iter().zip(&tensors) {
+    for (shard, list) in shards.iter().zip(tensors) {
         let bytes = write_safetensors(&dir.join(shard), list)?;
         let sha256: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         files.insert(shard.to_string(), json!({"bytes": bytes.len(), "sha256": sha256}));

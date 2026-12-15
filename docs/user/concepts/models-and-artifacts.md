@@ -94,6 +94,8 @@ never converts the weights again:
 | Command | What it does |
 |---|---|
 | `repack --main model.ninfer --part mtp=head.ninfer --smallest-card 32 --date 2026-12-04 --out model.ignis` | makes a `.ignis` of a `.ninfer` model and its companions |
+| `repack --main other.ninfer --parts-of model.ignis --smallest-card 16 --date 2026-12-13 --out other.ignis` | from 0.12.0, makes a `.ignis` of a `.ninfer` model of the same family and other weights, such as an abliteration, with the parts of `model.ignis` that load on their own (its MTP head, vision tower and drafter) carried in as they are, byte for byte; it refuses a file of another model, one with the same weights id, and a part also given with `--part` |
+| `replace model.ignis --part mtp=head.ninfer --main model.ninfer --date 2026-12-14 --out new.ignis` | from 0.12.0, writes the model again with a part that loads on its own, such as its MTP head, from a later conversion of it, every other part as it is, byte for byte, so the model keeps its name; the companion must be pinned to a `.ninfer` of the model's family, and the part's version is the next one unless `--version` says; it refuses a part the model does not hold, a companion of another kind and the conversion the file holds already |
 | `split model.ignis --out cut.ignis --piece-mib 4096` | writes it in pieces of at most 4 GiB; `--parts` writes a file for each part |
 | `join cut-00001-of-00003.ignis --out model.ignis` | writes one file again |
 | `add model.ignis --part dflash2=drafter.ninfer --main model.ninfer --date 2026-12-06` | writes a part the model's file lacks in a file of its own beside it, `model.dflash2.ignis`, from the companion and the `.ninfer` it is pinned to, which must be the model's |
@@ -297,7 +299,9 @@ was trained for, 8 decode lanes and [MTP](speculative-decoding.md#mtp-for-qwen4-
 From 0.12.0 `rtx-24gb` gives a 24 GB card the same values, which an RTX 3090
 loaded with nothing adapted ([profiles](profiles.md#rtx-24gb)).
 From 0.12.0 `rtx-16gb` gives a 16 GB card a context of 524,288 tokens, 4
-decode lanes and its MTP head at 2 drafts and a row budget of 5, so its
+decode lanes and its MTP head, from 0.12.0 at up to 7 drafts, a row budget
+of 8 and costs of 0.2 as on every profile
+([MTP](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), so its
 companion is needed there as under `rtx5090`, and `rtx-12gb` gives a 12 GB card
 262,144 tokens on 4 lanes and the same head: each keeps its context whatever the
 experts cost ([profiles](profiles.md#rtx-16gb),
@@ -345,9 +349,14 @@ writing code (up to 1,024 tokens, thinking off), four short answers at once
 The MTP head pays alone on both small classes: against no drafting, the RTX
 5070 wrote 41% faster alone and 6% slower four at once, the RTX 5080 53%
 faster and 8% slower, the RTX 5060 Ti 44% faster and 10% slower, the first
-token within 2%. A load that mostly serves
-several requests at once can turn it off with
-`--qwen435ba3b-spec-backend off`. On the RTX 5090 held to 12 GiB, writing
+token within 2%, at the 2 drafts the profiles gave it then. From 0.12.0
+they give it up to 7 drafts at a row budget of 8 and costs of 0.2, with the
+head Qwen published at `c93e56b8`: on a rented RTX 5070 Ti held to the 16 GB
+class's plan and an RTX 3060 12 GB, four requests at once write 2% and 7%
+faster than no drafting where 2 drafts wrote 7% and 5% slower, and code alone
+21% and 22% faster than 2 drafts
+([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+`--qwen435ba3b-spec-backend off` turns it off. On the RTX 5090 held to 12 GiB, writing
 alone fell by about 27 tokens a second for each GB of expert cache a desktop
 on the card takes.
 
@@ -420,6 +429,7 @@ Qwen4-35B-A3B loads on:
 | Card | `qwen4-35b-a3b` loads | Host RAM | The other file |
 |---|---|---|---|
 | Blackwell, 32 GB or more: the RTX 5090, the RTX PRO 6000 | The NVFP4 file, 34 GB | None of its experts where the card holds them, as at the context the profile adapts to (at a `--vram-context-priority` above 0, a context you name or past the last step, the rest stream from it): its n-gram table, up to 11.5 GB, and 0.6 GB more with images | The trellis file, by its id: `--model-id qwen4-35b-a3b-trellis-3bpw`, or `model download qwen4-35b-a3b-trellis-3bpw`; 0.11.3's file under `--download-path` is loaded as it is, with no DFlash2 drafter, and `model download` refuses it, naming its size: move it aside to fetch the one that holds the drafter |
+| A DGX Spark, whose memory the CPU shares | The trellis file, 28 GB: it reads fewer bytes a token, and that memory's bandwidth is what bounds writing there | None of its experts; about 14.4 GB of the same memory beside the GPU's, its n-gram table most of it | The NVFP4 file, by its id; not measured there |
 | Blackwell, below 32 GB | The trellis file, 28 GB | 26.98 GB pinned on a 12 or 16 GB card, measured on an RTX 5070, an RTX 5060 Ti and an RTX 5080: all 12.1 GB of its experts, its n-gram table whole and the rest ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | The NVFP4 file, by its path (`--model-artifact`): its id is refused below the 32 GB class, `409 model_above_card_class`, and `model download` refuses it there too; the file is in [its repository](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) |
 | RTX 30 or RTX 40 | The trellis file, 28 GB | The same 27.0 GB on a 12 or 16 GB card, as planned on the RTX 5090; on a 24 GB card none of its experts, about 14.4 GB ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)) | None: NVFP4 experts run on a Blackwell card only, so the NVFP4 file is refused by its id with `409 model_above_gpu_generation`, and by its path at the load |
 
@@ -453,22 +463,27 @@ reports. It tells artifacts of one family apart: `qwen3.8-27b` and
 operator's `--model-id`, or the family's default when none is named.
 
 The **catalog** is the set of models the server knows how to fetch
-([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Sixteen entries
+([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Eighteen entries
 are built into the binary (fifteen in 0.11.3), each pinned file by file at a fixed revision of its
-Hugging Face repository: twelve text and image models, `qwen3.8-27b`,
+Hugging Face repository: fourteen text and image models, `qwen3.8-27b`,
 `qwen3.8-27b-16g`, `qwen3.8-27b-12g`, `qwen3.8-27b-abliterated`,
 `qwen3.8-27b-abliterated-16g`, `qwen3.8-27b-abliterated-12g`,
 `swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next`,
 `ignis-image-2.1-turbo`, `qwen4-35b-a3b-trellis-3bpw` and
 `qwen4-35b-a3b-nvfp4` (from 0.12.0 both answering to the family's name
-`qwen4-35b-a3b`, the trellis file's own id in 0.11.3), plus three speech
+`qwen4-35b-a3b`, the trellis file's own id in 0.11.3) and, from 0.12.0,
+`qwen4-35b-a3b-abliterated-trellis-3bpw` and
+`qwen4-35b-a3b-abliterated-nvfp4`, Qwen4-35B-A3B's
+[uncensored files](../guides/uncensored.md#qwen4-35b-a3b), both answering to
+`qwen4-35b-a3b-abliterated`, plus three speech
 models and a diarizer. Each of the
-twelve states the smallest **card class** it loads on: 32 GB for all but the
+fourteen states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
 `qwen3.8-27b-abliterated` and to `swift-1.5-27b` on a 16 or 24 GB card, the
 two `-12g` entries, which load on 12 GB and answer to `qwen3.8-27b` and to
 `qwen3.8-27b-abliterated` on a 12 GB card, and, from 0.12.0,
-`qwen4-35b-a3b-trellis-3bpw`, which loads on 12 GB
+`qwen4-35b-a3b-trellis-3bpw` and `qwen4-35b-a3b-abliterated-trellis-3bpw`,
+which load on 12 GB
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md),
 [ADR 0098](../../adr/0098-the-12-gb-card-class-serves-the-27b-from-a-recipe-of-our-own-under-a-byte-ceiling-on-one-lane-drafting-with-mtp.md))
 ([the catalog](../guides/models.md#the-catalog)). All but the trellis

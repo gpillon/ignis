@@ -8,7 +8,7 @@ sidebar:
 Every change ships with a test, and a task is not complete until the test
 suite is green. While a change is worked on only its own tests run; the whole
 suite runs once, at the end, on CI, with the branch pushed as `ci/<n>`, and
-the task is done when that run is green on Linux and on Windows. A change that
+the task is done when that run is green on Linux, x86-64 and arm64, and on Windows. A change that
 touches the GPU, by the rule in "Done means" of
 [`docs/agents/testing.md`](../../agents/testing.md), also needs
 [the GPU profile](#the-gpu-profile) green on the commit `main` moves to. The full
@@ -23,8 +23,8 @@ cargo test          # workspace-wide; make test is the same
 ```
 
 It is CPU-only and never touches the GPU, which is what lets CI run it on
-Linux and on Windows runners with no card; the release builds run beside it,
-and nothing is published until both legs are green
+Linux, arm64 Linux and Windows runners with no card; the release builds run beside it,
+and nothing is published until every leg is green
 ([ADR 0032](../../adr/0032-release-through-the-container-build.md)).
 A machine-local smoke test whose fixture is absent skips, and a skip counts as
 green — except for compute work: a test on the forward pass that skips on a
@@ -93,10 +93,10 @@ the other. They are no configuration fields: `GET /v1/config` and
 - `IGNIS_GDN_PREFILL=ours|vendored` picks the gated delta net prefill at
   each model load, on any card: ignis's own full-rate kernels, or the vendored
   chunked kernels they replaced ([ADR 0080](../../adr/0080-on-sm8x-the-trellis-prefill-decodes-each-matrix-once-per-chunk-and-multiplies-on-the-integer-mma.md)).
-  Unset, the 27B runs ignis's own on every card, and from 0.12.0 so does
-  Qwen4-35B-A3B, while Flash-Next runs the vendored kernels: from 0.12.0 the
-  variable names Flash-Next's and Qwen4-35B-A3B's route too, where the 0.11
-  releases ignore it. On ignis's own kernels, Qwen4-35B-A3B's and
+  Unset, the 27B runs ignis's own on every card, and from 0.12.0 so do
+  Qwen4-35B-A3B and Flash-Next: from 0.12.0 the variable names Flash-Next's
+  and Qwen4-35B-A3B's route too, where the 0.11 releases ignore it, and
+  `vendored` keeps the vendored kernels on all three. On ignis's own kernels, Qwen4-35B-A3B's and
   Flash-Next's chunk preparation multiplies on the tensor cores with an fp32
   accumulator on an RTX 50 or RTX PRO card, and on the CUDA cores, as the
   27B's does, on an RTX 30 or RTX 40 card (the full-rate rule). Any other value
@@ -395,20 +395,65 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
-- `IGNIS_MOE_PREFILL=w8a8|f16` picks, at each Qwen4-35B-A3B or Flash-Next
+- `IGNIS_MOE_PREFILL=w8a8|w8a8-split|f16` picks, at each Qwen4-35B-A3B or Flash-Next
   load, the kernels its routed experts read a prompt with: on the integer MMA,
   each trellis weight and each rotated input rounded to 8 bits (`w8a8`, the
   value when unset on Qwen4-35B-A3B's trellis file, from 0.12.0), or the f16
   kernels of earlier releases (`f16`, the value when unset on Flash-Next): the
-  comparison a speed or quality measurement of the two needs. `w8a8` is
-  Qwen4-35B-A3B's alone: a Flash-Next load refuses it, naming the variable.
+  comparison a speed or quality measurement of the two needs. `w8a8-split`
+  (from 0.12.0, GitHub #959) gives `w8a8`'s bits on kernels whose warps split the
+  work, some decoding the weights while the others multiply, for a speed
+  comparison of the two schedules; on a card whose SM cannot hold two of their
+  CTAs it runs `w8a8`'s kernels. `w8a8` and `w8a8-split` are
+  Qwen4-35B-A3B's alone: a Flash-Next load refuses them, naming the variable.
   The MTP head's own expert layer takes `f16`, and the NVFP4 file's experts
   their own prompt kernels, whatever the variable says. Any other value
   refuses the load, naming the variable. The integer route is held to its own fp64 bound, and to
   the same bits wherever a prompt is cut into chunks, by
   `ignis_kernel_moe_experts_test` at both models' sizes, which also holds its
   accumulator at each width to the digest the route's first kernels wrote: a
-  faster schedule of the route keeps every bit (GitHub #940).
+  faster schedule of the route keeps every bit (GitHub #940), the split kernels
+  included.
+- `IGNIS_MOE_W8A8_TILES=64|down|128|128-barrier|128-ahead|128-split|128-hybrid`,
+  from 0.12.0 (GitHub #959), picks the tiles Qwen4-35B-A3B's integer prompt route (`w8a8`
+  above) multiplies its experts in, the comparison a speed measurement of the
+  tiles needs. Every value but `64` takes each expert's rows 128 at a time, so
+  a decoded weight serves twice the rows it does under `64`, and runs down on
+  128 x 128 tiles. Gate/up then runs on CTAs of 512 threads: under `128` its
+  warps hand each stage of weights on without waiting for the whole CTA;
+  `128-barrier` has them meet at a barrier at each stage; `128-ahead` is
+  `128` with each warp decoding the next stage between its multiplies of this
+  one (measured slower, kept for the comparison). `128-split` runs gate/up on
+  CTAs of 640 threads, four warps decoding the weights that the other sixteen
+  multiply; `128-hybrid` has those four decode half of them and the
+  multiplying warps the other half themselves (both measured slower, kept for
+  the comparison); a card whose SM cannot hold their CTA runs `128`. `down` runs gate/up 64 rows
+  at a time; `64` gives both products the 64-row tiles of earlier builds.
+  Unset, a prompt chunk of 2,048 tokens or more runs `128` on an RTX 50 or
+  RTX PRO card and `128-barrier` on an RTX 30 or RTX 40 card (where the
+  hand-over would poll), and a narrower chunk runs `64`. Every value gives the
+  same bits (`ignis_kernel_moe_experts_test` holds each to the route's
+  digests). A card whose SM cannot hold the 128-row tiles runs `64` whatever
+  the variable says. A Qwen4-35B-A3B load whose prompt runs `w8a8` reads it at
+  each load and each prompt call; any other value refuses that load, naming the
+  variable. Other loads and routes never read it.
+- `IGNIS_MOE_W8A8_DOWN_WAVE=<tokens>`, from 0.12.0 (GitHub #959), sets the
+  token waves Qwen4-35B-A3B's integer prompt route runs down's 128 x 128 tiles
+  in: a prompt chunk's tokens taken that many at a time (a positive multiple of
+  64; a value of at least the chunk's tokens runs it as one wave), each wave's
+  rows through all of down's output columns before the next wave's, so a
+  wave's input is read from VRAM once and the part of the sums it adds into
+  stays in the card's L2 cache, while each wave past the first reads down's
+  weights again. Unset, the route sizes the waves from the card's L2: the
+  fewest whose input and sums fit in it, where they spare more bytes than
+  they add (an RTX 5090 runs every chunk up to 16,384 tokens as one wave, a
+  card of 32 MB of L2 a chunk of 16,384 tokens in three, one with a few MB
+  in one). On the RTX 5090 two waves at 16,384 tokens measured as fast as
+  one, and four slower. The comparison a
+  speed measurement of the waves needs; every value gives the same bits
+  (`ignis_kernel_moe_experts_test` holds waves of 128 tokens to the route's
+  digests). Read with `IGNIS_MOE_W8A8_TILES`, at the same loads and calls; any
+  other value refuses that load, naming the variable.
 - `IGNIS_ROUTER_MMA=0`, from 0.12.0, gives a Qwen4-35B-A3B or Flash-Next
   load's prompt chunks the router of earlier releases back, the comparison a
   speed or KLD measurement of the router needs (GitHub #930); the 0.11
@@ -439,23 +484,103 @@ the other. They are no configuration fields: `GET /v1/config` and
   whatever the variable says (the full-rate rule): there it has nothing to
   switch. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any other
   value refuses that load, naming the variable. A 27B load never reads it.
-- `IGNIS_FN_PROMPT_PAIRS=1`, from 0.12.0 (the 0.11 releases do not read
-  it), gives Qwen4-35B-A3B's prompt chunks on
-  hq-e8-2b KV past the first 2,051 tokens a sparse attention that attends
-  two neighbouring rows together, the keys both rows list read once for both
-  (GitHub #932), the comparison a speed or quality measurement of the pairs
-  needs. Unset, or `0`, a chunk attends one query row at a time, as before.
-  The two compute the same attention, but under `1` each row's softmax steps
-  over other groups of keys, so the logits move in their last bits. A row
-  whose neighbour is outside the chunk keeps the one-row form's bits
-  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`), so under `1` a
-  chunk cut between two neighbours moves both rows' bits, as a cut off the
-  gated delta net's 64-token steps moves a prompt's anyway. The pairs run on
-  an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40 card attends one row
-  at a time whatever the variable says (the full-rate rule), so there it has
-  nothing to switch. A Qwen4-35B-A3B load reads it at each load; any other
-  value refuses that load, naming the variable. Flash-Next and the 27B never
-  read it.
+- `IGNIS_FN_PROMPT_UNION=0`, from 0.12.0, gives Qwen4-35B-A3B's prompt chunks
+  on hq-e8-2b KV past the first 2,048 tokens back the sparse attention that
+  attends one query row at a time, the comparison a speed or quality
+  measurement of the groups needs (GitHub #949). Unset,
+  [`--model-prefill-attention-pairs`](../configuration/speed-options.md)
+  decides: under its `auto` default a chunk attends its rows in pairs of
+  neighbouring rows on an RTX 50 or RTX PRO card, the keys either row lists
+  read once for the pair, the two rows multiplying together every key either
+  lists (#932's form). `2` names the pairs and `4` or `8` groups of that size
+  whatever the field and the card, so one card measures the size another card
+  would take; in groups of `4` or `8` each row multiplies only its own keys.
+  No card's plan takes groups of `4` or `8` by itself: they are #949's no-go,
+  kept for the owner's review, measurable through this variable alone. The groups compute the same attention as one row at a time, but each
+  row's softmax steps over other groups of keys, so the logits move in their
+  last bits. A group's rows start at a multiple of its size, which divides the
+  64-token steps prompt chunks are cut on, so a cut on those steps keeps every
+  row's bits; a cut off them moves the bits of the group it splits, as it
+  moves the gated delta net's anyway. Every row of the first 2,048 tokens
+  keeps the one-row form's bits, and under `2` so does a row whose pair has no
+  other row in the chunk
+  (`ignis_kernel_flash_next_sparse_attention_qwen4_test`). The groups run on
+  an RTX 50 or RTX PRO card alone: an RTX 30 or RTX 40 card attends one row at
+  a time whatever the variable says (the full-rate rule), so there it has
+  nothing to switch. It replaces 0.12.0-beta.1's `IGNIS_FN_PROMPT_PAIRS=1`,
+  now `IGNIS_FN_PROMPT_UNION=2`. A Qwen4-35B-A3B load reads it at each load;
+  any other value refuses that load, naming the variable. Flash-Next and the
+  27B never read it.
+- `IGNIS_FP8_LINEAR_PERSISTENT=0`, from 0.12.0 (the 0.11 releases do not read
+  it), gives the FP8 matrices' products on BF16 activations past 8 rows (a
+  prompt chunk's dense products on Qwen4-35B-A3B and Flash-Next: the gated
+  delta net's qkv, z, a and b in one launch and its output projection, the
+  attention's query, key and value in one launch and its output projection,
+  the mixes' products) the equal-share form and the tiles back, the
+  comparison a speed measurement of their persistent form needs (GitHub
+  #956). Unset, or `1`, on an RTX 50 or RTX PRO card a product with BF16
+  output whose modelled time is at most a sixteenth more there (where the two
+  models are that close, the card runs it 6 to 10% faster) runs in the
+  persistent form: one CTA an SM takes a share of the product's outputs
+  equal in modelled time, eight warps multiplying while one loading thread
+  stages the operands as tensor-memory-accelerator boxes, each weight code
+  widened once, in registers and shared memory that leave the SM room for a
+  CTA of the expert copies a prompt runs beside. `atoms`
+  runs those products on shares equal in outputs instead, the measurement of
+  the time-equal shares. The outputs are the same bytes whatever it says
+  (`ignis_kernel_fp8_linear_test`), so the tokens are the same. It is read
+  at each model load and kept for that load's products; any other value
+  refuses the load, naming the variable. An RTX 30 or RTX 40 card runs no
+  such form, so there it has nothing to switch.
+- `IGNIS_FP8_W8A8_PERSISTENT=0`, from 0.12.0 (the 0.11 releases do not read
+  it), gives Qwen4-35B-A3B's five dense products on FP8 activations (the
+  gated delta net's qkv, z and output projections, the attention's query and
+  output projections) the tiles of a grid of one CTA a tile back, the
+  comparison a speed measurement of their persistent form needs (GitHub
+  #957). Unset, or `1`, a prompt chunk's product whose shape the card's SM
+  count gives the default tile runs in the persistent form instead: one CTA
+  an SM walks its share of the product's outputs, loading the next stages
+  while eight warps multiply, and its outputs are the grid's tiles'
+  byte for byte (`ignis_kernel_flash_next_prompt_fp8_test`), so the tokens
+  are the same. A load whose prompt runs BF16 or INT8 activations runs no
+  such product. It is read at each Qwen4-35B-A3B load whose prompt takes FP8
+  activations and kept for that load's products; any other value refuses
+  that load, naming the variable.
+  Flash-Next and the 27B never read it.
+- `IGNIS_FP8_W8A8_TMA=0`, from 0.12.0 (the 0.11 releases do not read it),
+  has the persistent form above load its operands with its four loading
+  warps' 16-byte copies, the comparison a speed measurement of its default
+  needs (GitHub #957). Unset, or `1`, one thread of one loading warp issues
+  each stage's operands as tensor-memory-accelerator boxes, the card's copy
+  engine laying them out where the copies would. The outputs are the same
+  bytes either way (`ignis_kernel_flash_next_prompt_fp8_test`), so the
+  tokens are the same. It is read at each model load and kept for that
+  load's products; any other value refuses the load, naming the variable.
+  Flash-Next and the 27B never run the persistent form.
+- `IGNIS_FP8_W8A8_F6_LOADER=1`, from 0.12.0 (the 0.11 releases do not read
+  it), has a Qwen4-35B-A3B load's six-bit dense matrices
+  (`--model-dense-six-bit`) that are staged back to their 8-bit codes on
+  every prompt chunk decoded instead by the product that reads them, where
+  it runs in the persistent form above: its loading warps decode the six-bit
+  codes as they fill its stages, and no staged copy is written (GitHub
+  #957). Its outputs are the staged codes' byte for byte
+  (`ignis_kernel_flash_next_prompt_fp8_test`), so the tokens are the same,
+  but it is slower: on the RTX 5090 a 2,048-token chunk's five products took
+  14.9 ms instead of 10.7 when it was measured (with `IGNIS_FP8_W8A8_TMA=0`'s
+  loads, which a decoding loader keeps). Unset, or `0`, they are staged on every chunk, as
+  before. It is read at each Qwen4-35B-A3B load whose prompt takes FP8
+  activations and kept for that load's products; any other value refuses
+  that load, naming the variable. Flash-Next and the 27B
+  never read it.
+- `IGNIS_PREFILL_GRAPHS=0`, from 0.12.0, runs every prompt chunk of a
+  Flash-Next or Qwen4-35B-A3B load kernel by kernel, where unset, or `1`, a
+  chunk with no image runs as one captured graph where a kept graph has its
+  shape, the next chunk's readied while the card runs the one before it
+  ([the VRAM plan](../concepts/vram-plan.md#what-the-plan-counts)): the same
+  kernels on the same arguments, so the same output, the comparison a
+  measurement of the graphs needs (GitHub #951). The metrics count the chunks
+  each way (`ignis_prefill_chunks_total`). Read at each model load; any other
+  value refuses the load, naming the variable. The 27B never reads it.
 - `IGNIS_NVFP4_PROMPT_SCALES=token|static` picks, at each load of
   Qwen4-35B-A3B's NVFP4 file, the scale its routed experts quantize a prompt
   row's activations by, the gate and up input and the down input alike:
@@ -498,9 +623,30 @@ the other. They are no configuration fields: `GET /v1/config` and
   head keeps BF16. A Qwen4-35B-A3B or Flash-Next load reads it at each load,
   and any other value refuses that load, naming the variable; Flash-Next
   keeps BF16 whatever it says, and a 27B load never reads it.
+- `IGNIS_PREFILL_PRODUCER_CODES=0|1|gdn|all`, from 0.12.0, picks, at each
+  load of Qwen4-35B-A3B whose prompt chunks take FP8 activations, which
+  kernels write the activations' FP8 codes and scales (GitHub #960), the
+  comparison a speed measurement of the producers' codes needs. `0` gives
+  back the passes that quantize them before each product. Unset, or `1`, the
+  gated delta net's gated norm writes its output projection's codes and the
+  attention's output gate its own, in place of their 16-bit output, and those
+  products read them. `gdn` has the hyper-connection mix before each gated
+  delta net layer (on the mixes' FP8 format) write x's codes too, for its qkv
+  and z; `all` has every mix write them, for the attention's query and the
+  shared expert as well. On the RTX 5090 the mixes' codes measured no faster
+  than the passes they replace, so they are off by default. The codes are the
+  passes' byte for byte, so every value gives the same bits
+  (`crates/core/tests/qwen4_prompt_cuts_gpu.rs`,
+  `ignis_kernel_flash_next_hc_prompt8_test`,
+  `ignis_kernel_flash_next_prompt_fp8_test`). The INT8 route keeps its passes
+  whatever it says. A Qwen4-35B-A3B load whose dense activations are not
+  `bf16` reads it at each load, and any other value refuses that load, naming
+  the variable; Flash-Next and the 27B never read it.
 - `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
   card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
-  linear's portable form where it took the tiled one, the hyper-connection
+  linear's portable form where it took the tiled one (from 0.12.0 its
+  equal-share form, the shared expert's gate and up and a prompt's products
+  of one input in one launch among them), the hyper-connection
   mix's prompt products through it (on BF16 activations where the 8-bit
   option would give them FP8, from 0.12.0), and the MoE decode without its staged
   kernel or its clusters. It is how Qwen4-35B-A3B's identity and near-tie

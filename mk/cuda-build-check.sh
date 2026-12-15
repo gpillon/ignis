@@ -31,10 +31,12 @@
 # A binary that carries machine code for 8.6 is also held to the full-rate rule
 # (spec #503, #512): the RTX 30 and RTX 40 cards run some tensor-core forms at
 # half the rate of others, and the kernels the sm_8x prefill work added use only
-# the full-rate ones. The kernels the rule covers are listed in
-# mk/full-rate-kernels.txt, one place, with its exceptions (#488, #642); the
-# check dumps the sm_86 SASS with cuobjdump (IGNIS_CUOBJDUMP, else PATH, else
-# $CUDA_PATH/bin or $CUDA_HOME/bin) and refuses a covered kernel that holds
+# the full-rate ones. The kernels the rule names are listed in
+# mk/full-rate-kernels.txt, one place, with its exceptions (#488, #642, #884); every
+# other kernel of the sm_86 code is held to the CUDA-core form of the rule too (#948),
+# so a new f32-accumulate kernel in any source fails by name, and only an `exempt` line
+# leaves a kernel as it is. The check dumps the sm_86 SASS with cuobjdump (IGNIS_CUOBJDUMP,
+# else PATH, else $CUDA_PATH/bin or $CUDA_HOME/bin) and refuses a kernel that holds
 # HMMA with an f32 accumulator, any BF16, TF32 or FP8/FP6/FP4 form, any
 # warpgroup or tensor-memory MMA, or an MMA form it does not know, or that holds
 # no integer MMA where the list requires it. A refusal names the kernel and the
@@ -183,8 +185,8 @@ full_rate_scan() {
     }
     /Function : / {
         fn = $3
-        cur = (base(fn) in role) ? fn : ""
-        if (cur != "" && !(cur in known)) { known[cur] = 1; order[++nfn] = cur }
+        cur = fn
+        if (!(cur in known)) { known[cur] = 1; order[++nfn] = cur }
         next
     }
     cur != "" {
@@ -199,8 +201,8 @@ full_rate_scan() {
     END {
         if (aborted) exit 2
         for (i = 1; i <= nfn; i++) {
-            fn = order[i]; b = base(fn); r = role[b]
-            seen[b] = 1
+            fn = order[i]; b = base(fn); listed = (b in role); r = listed ? role[b] : "unlisted"
+            if (listed) seen[b] = 1
             nops = split(ops[fn], oplist, " "); shown = ""; ints = 0; bad = 0
             for (j = 1; j <= nops; j++) {
                 op = oplist[j]
@@ -208,14 +210,17 @@ full_rate_scan() {
                 k = kind(op)
                 if (k == "int") ints++
                 if (k == "bad") bad++
-                if (k == "bad" && (r == "mma" || r == "cuda"))
-                    print "FAIL kernel " b " (" fn ") holds " op ", which is not a full-rate form on an RTX 30 or RTX 40 card"
-                if (k == "f16" && (r == "mma" || r == "cuda"))
+                if (k == "bad" && (r == "mma" || r == "cuda" || r == "unlisted"))
+                    print "FAIL kernel " b " (" fn ") holds " op ", which is not a full-rate form on an RTX 30 or RTX 40 card" (r == "unlisted" ? "; it is in no line of mk/full-rate-kernels.txt, and every kernel of the sm_86 code is held to the rule: fix it, or run it from compute capability 12.0 alone (kernel/src/full_rate.h)" : "")
+                if (k == "f16" && (r == "mma" || r == "cuda" || r == "unlisted") && !((b, op) in noted)) {
+                    noted[b, op] = 1
                     print "NOTE kernel " b " holds " op " (f16 accumulate, allowed)"
+                }
             }
             if (r == "mma" && ints == 0)
                 print "FAIL kernel " b " (" fn ") holds no integer MMA (IMMA), which a GEMM or band kernel must"
             if (r == "control" && bad > 0) hit[b] = 1
+            if (r == "unlisted" && shown == "") continue
             key = r " " b ":" (shown == "" ? " (no MMA)" : shown)
             if (!(key in times)) infos[++ninfo] = key
             times[key]++

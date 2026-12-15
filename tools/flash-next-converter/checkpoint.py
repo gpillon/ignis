@@ -4,7 +4,7 @@ its files are the container's frontend, and the dimensions its config states.
 Nothing here falls back on another checkpoint's value: a field the config lacks is refused by its name.
 """
 import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 import layout
 
@@ -67,10 +67,26 @@ class Checkpoint:
     budget: float             # the mean bits per weight its experts are allocated
     directory: str            # the environment variable that names its converted model's directory
     compat: str = ""          # the folder the tokenizer and the chat template are published in
+    variant: str = ""         # what tells a checkpoint derived from the family's published one from it
+    head_revision: str = ""   # the revision the MTP head is read at, where the head changed after `revision`
+
+    @property
+    def head_at(self):
+        """The revision the MTP head's `mtp.*` tensors are read at: `revision`, but where the repository updated
+        the head alone after it (GitHub #972)."""
+        return self.head_revision or self.revision
+
+    @property
+    def key(self):
+        """The name a run asks for it by: the family's, and the variant's after it."""
+        return f"{self.name}-{self.variant}" if self.variant else self.name
 
     def out_dir(self):
         """The converted model's directory: the one `directory` names (local.mk.example, GitHub #894),
-        or a path that names the variable and holds nothing."""
+        or a path that names the variable and holds nothing. A variant has none: its run names its own, so
+        that it never writes into the directory of the model it derives from."""
+        if not self.directory:
+            raise SystemExit(f"{self.key} has no directory of its own: name one with --out")
         return os.environ.get(self.directory) or f"<{self.directory} unset>"
 
     def source(self, name):
@@ -90,9 +106,20 @@ QWEN4_35B_A3B = Checkpoint(
     slug="qwen4_35b_a3b", name="qwen4-35b-a3b", repo="Qwen/Qwen4-35B-A3B", revision="849378c8db0d4537b7c6731738147378729d8920",
     geometry=Geometry(layers=40, hidden=2048, streams=4, experts=256, experts_per_token=8, expert_width=512,
                       ngram_layer=1, row_dim=128, table_shards=128),
-    shard_rows=1_250_028, budget=3.0, directory="IGNIS_QWEN4_DIR", compat="tokenizer-compat/")
+    shard_rows=1_250_028, budget=3.0, directory="IGNIS_QWEN4_DIR", compat="tokenizer-compat/",
+    # "Update MTP weights (1207)": the 31 `mtp.*` tensors changed, the trunk's and every other file did not
+    # (GitHub #972), so the trunk stays converted from `revision` and the head is read here.
+    head_revision="c93e56b88723044caa5fb44d752795e41f7a0cc8")
 
-CHECKPOINTS = {c.name: c for c in (FLASH_NEXT, QWEN4_35B_A3B)}
+# huihui-ai's abliteration of it (GitHub #962): the same config, shard index and frontend bytes, with the
+# tokenizer and the chat template at the root. Its full shards are read, never its `abliterated-patch-all/`.
+# The container is the family's (`name`, `slug`): what tells its weights from the published model's is the
+# weights id it is packed under.
+QWEN4_35B_A3B_ABLITERATED = replace(
+    QWEN4_35B_A3B, repo="huihui-ai/Huihui-Qwen4-35B-A3B-abliterated", revision="ab982bc91941d8fb1404683ba9e8d3baef3ebe39",
+    directory="", compat="", variant="abliterated", head_revision="")
+
+CHECKPOINTS = {c.key: c for c in (FLASH_NEXT, QWEN4_35B_A3B, QWEN4_35B_A3B_ABLITERATED)}
 
 
 def write_frontend(directory, checkpoint, read):

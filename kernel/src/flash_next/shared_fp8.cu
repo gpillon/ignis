@@ -17,7 +17,8 @@
 // kernel), the prompt FP8 test's oracle. Round 2 (the same bits): the launches after x's
 // quantization are programmatic dependents of the one before (pdl_launch.cuh), each product loading
 // its weight's first stages before it waits, and the products' epilogues load their scales before
-// their first store.
+// their first store. GitHub #960 (spec #954): on a prompt chunk whose mix wrote x's codes into the
+// workspace (shared_fp8_x), x is not quantized here: four launches, the same bytes.
 
 #include "flash_next_internal.h"
 
@@ -147,6 +148,16 @@ std::size_t shared_fp8_bytes(int32_t rows, int32_t hidden, int32_t intermediate)
   return regions(rows, hidden, intermediate).total;
 }
 
+Fp8Activations shared_fp8_x(void *workspace, int32_t tokens, int32_t hidden) {
+  // The regions of x come first and do not depend on the intermediate width.
+  const Regions r = regions(tokens, hidden, 0);
+  Fp8Activations x;
+  x.codes = static_cast<uint8_t *>(workspace) + r.x_codes;
+  x.scales = reinterpret_cast<float *>(static_cast<char *>(workspace) + r.x_scales);
+  x.cols = hidden;
+  return x;
+}
+
 int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *codes, float *scales,
                          cudaStream_t stream, bool dependent) {
   if (!rows_fit(x, static_cast<int32_t>(cols))) {
@@ -163,7 +174,7 @@ int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *co
 
 int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down, int32_t hidden, int32_t intermediate,
                              const void *x, int32_t tokens, void *workspace, void *h, float *shared,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, bool x_quantized) {
   const auto fail = [](const std::string &what) {
     fn_set_error("fn_shared_expert_fp8: " + what);
     return -1;
@@ -186,10 +197,11 @@ int32_t fn_shared_expert_fp8(const void *gate, const void *up, const void *down,
 
   std::string error;
   // x's quantization follows whatever the stream ordered before the call (the fork of the side
-  // branch): an ordinary launch. Each launch after it depends on the one before alone.
-  if (quantize(x, t, hid, x_codes, x_scales, kRowsX, stream, error) != 0) return fail("x: " + error);
-  if (ignis_image_gemm_w8a8_swiglu(gate, up, inter, hid, x_codes, x_scales, t, h, IGNIS_IMAGE_TILE_PICK, kDependent,
-                                   stream) != 0) {
+  // branch): an ordinary launch. Each launch after it depends on the one before alone. GitHub #960:
+  // with x's codes written by its producer, the gate and up launch follows that fork instead.
+  if (!x_quantized && quantize(x, t, hid, x_codes, x_scales, kRowsX, stream, error) != 0) return fail("x: " + error);
+  if (ignis_image_gemm_w8a8_swiglu(gate, up, inter, hid, x_codes, x_scales, t, h, IGNIS_IMAGE_TILE_PICK,
+                                   kDependent && !x_quantized, stream) != 0) {
     return fail(std::string("gate and up: ") + ignis_image_gemm_last_error());
   }
   if (quantize(h, t, inter, h_codes, h_scales, kRowsH, stream, error, kDependent) != 0) return fail("h: " + error);

@@ -95,7 +95,7 @@ pages under `docs/user/reference/` are generated: change the code, then run
 - Work happens on a branch per issue, merged into `main` with a merge commit
   that names the issue. While working only the change's own tests run; the
   whole suite runs once, at the end, on CI: the branch is pushed as `ci/<n>`,
-  which needs no OK, and the work is done when that run is green on both hosts
+  which needs no OK, and the work is done when that run is green on every host
   ([Testing](testing.md)) and, for a change that touches the GPU, its tier of
   the GPU profile ([Working with make](make.md): minimal for a small change,
   quick for a spec, the whole profile for a minor release) is green on the

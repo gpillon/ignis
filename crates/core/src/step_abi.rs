@@ -238,6 +238,10 @@ pub struct IgnisPrefillOptions {
     /// MTP head needs them on a multimodal span that continues a sequence: the
     /// head's row there rotates where the target's hidden did.
     pub mrope_previous: *const i32,
+    /// GitHub #951: the tokens of the sequence's next span if the caller
+    /// sends it next, as it would cut it now, or 0 for none known: a hint a
+    /// Flash-Next program readies that span's prompt chunk graph by.
+    pub next_span_tokens: u32,
 }
 
 /// Opaque `struct ignis_media_embedding` (GitHub #178).
@@ -380,6 +384,17 @@ pub struct IgnisPrefillGraphStats {
     pub on: u32,
     pub slots: u32,
     pub off_reason: [u8; 256],
+    /// GitHub #951: chunks whose forward ran eagerly.
+    pub eager: u64,
+    /// GitHub #951: chunks launched from an exec readied ahead, execs
+    /// readied that the next call did not launch, the host's time readying
+    /// them, and (checking) the chunks held to the exec readied and those
+    /// that differed.
+    pub ahead: u64,
+    pub ahead_missed: u64,
+    pub ahead_nanos: u64,
+    pub ahead_checked: u64,
+    pub ahead_mismatched: u64,
 }
 
 impl Default for IgnisPrefillGraphStats {
@@ -397,6 +412,12 @@ impl Default for IgnisPrefillGraphStats {
             on: 0,
             slots: 0,
             off_reason: [0; 256],
+            eager: 0,
+            ahead: 0,
+            ahead_missed: 0,
+            ahead_nanos: 0,
+            ahead_checked: 0,
+            ahead_mismatched: 0,
         }
     }
 }
@@ -456,11 +477,13 @@ mod tests {
     /// `next_prompt_token`, so `size` alone no longer tells the layout before
     /// it from the layout after; GitHub #287's `keeps_scores` follows it,
     /// GitHub #620's `out_span_hidden` them and GitHub #624's
-    /// `mrope_previous` that. The leaf pins the same numbers
-    /// (kernel/include/ignis_step.h), as for the decode options.
+    /// `mrope_previous` that, GitHub #951's `next_span_tokens` that. The
+    /// leaf pins the same numbers (kernel/include/ignis_step.h), as for the
+    /// decode options.
     #[test]
     fn the_prefill_options_mirror_is_the_leaf_structs_layout() {
-        assert_eq!(std::mem::size_of::<IgnisPrefillOptions>(), 248);
+        assert_eq!(std::mem::size_of::<IgnisPrefillOptions>(), 256);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, next_span_tokens), 248);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, mrope_previous), 240);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, out_reasoning_redirected), 200);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, drafter_floor), 208);
@@ -471,12 +494,16 @@ mod tests {
     }
 
     /// GitHub #878: `ignis_prefill_graph_stats`, nine u64, two u32 and the
-    /// 256-byte reason; the leaf pins the same numbers.
+    /// 256-byte reason, then GitHub #951's u64; the leaf pins the same
+    /// numbers.
     #[test]
     fn the_prefill_graph_stats_mirror_is_the_leaf_structs_layout() {
-        assert_eq!(std::mem::size_of::<IgnisPrefillGraphStats>(), 336);
+        assert_eq!(std::mem::size_of::<IgnisPrefillGraphStats>(), 384);
         assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, on), 72);
         assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, off_reason), 80);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, eager), 336);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, ahead), 344);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, ahead_mismatched), 376);
     }
 
     /// GitHub #836: `ignis_launch_wait`, seven arrays of three u64 (the last

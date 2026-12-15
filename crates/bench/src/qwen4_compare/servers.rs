@@ -14,6 +14,8 @@ pub struct IgnisServers {
     pub nsys: Option<PathBuf>,
     /// GitHub #854: each build's own `IGNIS_` variables ([`Self::with_env`]).
     env: Vec<Vec<(String, String)>>,
+    /// GitHub #951: whether a start under the profiler keeps its capture.
+    keep_captures: bool,
     running: Option<usize>,
     watch: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<Vec<String>>)>,
 }
@@ -23,7 +25,17 @@ const CLOCK: (&str, &str) = ("IGNIS_ROUND_TIMING", "1");
 
 impl IgnisServers {
     pub fn new(launchers: Vec<crate::expert_cache::ServerLauncher>, nsys: Option<PathBuf>) -> Self {
-        Self { launchers, nsys, env: Vec::new(), running: None, watch: None }
+        Self { launchers, nsys, env: Vec::new(), keep_captures: false, running: None, watch: None }
+    }
+
+    /// GitHub #951: each start under the profiler keeps its capture beside
+    /// its log (`capture.nsys-rep`, its `.sqlite` and the kernels' CSV), for
+    /// a reading the tables do not make, such as the host's calls in the
+    /// card's idle time. A capture holds the profiled process's environment,
+    /// which is [`PROFILED_ENV`] and the build's own `IGNIS_` variables.
+    pub fn keeping_captures(mut self, keep: bool) -> Self {
+        self.keep_captures = keep;
+        self
     }
 
     /// GitHub #854: each build's own `IGNIS_` variables, in [`Self::launchers`]' order.
@@ -93,7 +105,7 @@ impl Servers for IgnisServers {
         let launcher = &mut self.launchers[build];
         launcher.load_args = args.to_vec();
         launcher.env = env;
-        traced(&nsys, launcher, dir, drive)
+        traced(&nsys, launcher, dir, self.keep_captures, drive)
     }
 }
 
@@ -123,14 +135,32 @@ const PROFILED_ENV: [&str; 16] = [
     "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "CUDA_PATH",
 ];
 
-/// A capture's files, gone however the run ends.
-struct Capture(PathBuf);
+/// A capture's files, gone however the run ends unless kept (GitHub #951),
+/// the profiler's interim file always.
+struct Capture(PathBuf, bool);
+
+/// What a capture at `path` leaves.
+const CAPTURE_FILES: [&str; 4] = [".nsys-rep", ".qdstrm", ".sqlite", "_cuda_gpu_trace.csv"];
+
+impl Capture {
+    /// A capture at `path`, the files a kept one of an earlier start there
+    /// left removed first: the profiler's report would not overwrite them.
+    fn at(path: PathBuf, keep: bool) -> Self {
+        let capture = Self(path, keep);
+        capture.remove(&CAPTURE_FILES);
+        capture
+    }
+
+    fn remove(&self, ends: &[&str]) {
+        for end in ends {
+            let _ = std::fs::remove_file(format!("{}{end}", self.0.display()));
+        }
+    }
+}
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        for end in [".nsys-rep", ".qdstrm", ".sqlite", "_cuda_gpu_trace.csv"] {
-            let _ = std::fs::remove_file(format!("{}{end}", self.0.display()));
-        }
+        self.remove(if self.1 { &[".qdstrm"] } else { &CAPTURE_FILES });
     }
 }
 
@@ -165,15 +195,15 @@ pub fn listener_of(netstat: &str, port: u16) -> Option<u32> {
 
 /// `launcher`'s load under the profiler while `drive` asks: its CUDA trace,
 /// flushed twice a second, so that the server can be stopped hard; the
-/// kernels' shares read off it, and the capture deleted.
-fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Path, drive: &mut dyn FnMut(&Launched) -> usize) -> Result<KernelShares, String> {
+/// kernels' shares read off it, and the capture deleted unless `keep`.
+fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Path, keep: bool, drive: &mut dyn FnMut(&Launched) -> usize) -> Result<KernelShares, String> {
     use std::process::{Command, Stdio};
     let others = crate::round_arms::gpu_processes(&crate::round_arms::tasklist());
     if !others.is_empty() {
         return Err(format!("another GPU process runs ({}): nothing started", others.join(", ")));
     }
     std::fs::write(&launcher.config, "").map_err(|e| format!("{}: {e}", launcher.config.display()))?;
-    let capture = Capture(dir.join("capture"));
+    let capture = Capture::at(dir.join("capture"), keep);
     let mut command = Command::new(nsys);
     command
         .args(["profile", "--trace=cuda", "--cuda-graph-trace=node", "--sample=none", "--cpuctxsw=none", "--cuda-flush-interval=500"])
@@ -244,3 +274,33 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
     Ok(shares)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GitHub #951: a capture starts with none of an earlier start's files
+    /// in its directory (a kept capture of a load the bench started again,
+    /// which the profiler's report would not overwrite), and a kept one
+    /// leaves all but the profiler's interim file.
+    #[test]
+    fn a_capture_clears_an_earlier_starts_files_and_a_kept_one_stays() {
+        let dir = std::env::temp_dir().join(format!("ignis-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture");
+        let file = |end: &str| PathBuf::from(format!("{}{end}", path.display()));
+        let write_all = || CAPTURE_FILES.iter().for_each(|end| std::fs::write(file(end), b"earlier").unwrap());
+        write_all();
+        let capture = Capture::at(path.clone(), true);
+        assert!(CAPTURE_FILES.iter().all(|end| !file(end).exists()), "an earlier start's files are gone");
+        write_all();
+        drop(capture);
+        let kept: Vec<bool> = CAPTURE_FILES.iter().map(|end| file(end).exists()).collect();
+        assert_eq!(kept, [true, false, true, true], "kept: all but the interim .qdstrm");
+        drop(Capture::at(path.clone(), false));
+        write_all();
+        drop(Capture(path.clone(), false));
+        assert!(CAPTURE_FILES.iter().all(|end| !file(end).exists()), "not kept: none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

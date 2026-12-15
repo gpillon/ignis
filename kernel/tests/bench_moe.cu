@@ -8,7 +8,7 @@
 //
 //   kernel/build/tests/ignis_kernel_moe_bench.exe [--check-floor] [--decode-only] [--trace]
 //       [--route registers|selected|tickets|clusters] [--pool <file>] [--tokens 1,2,3] [--shared <fraction>]
-//       [--router-prefill] [--prefill-only] [--chunks 2048] [--skew <sigma>] [--prefill-route f16|w8a8]
+//       [--router-prefill] [--prefill-only] [--chunks 2048] [--skew <sigma>] [--prefill-route f16|w8a8|w8a8split]
 //
 // ignis_kernel_moe_bench_qwen4 is the same tool at Qwen4-35B-A3B's sizes (moe_geometry.h).
 //
@@ -32,7 +32,8 @@
 // real layer's do (s = 0.8 gives a coefficient of variation near 0.7). Each line gives the call's
 // time, its TFLOP/s against the FP16 tensor peak with an fp32 accumulator, the weight bytes it reads
 // (every expert with rows, once) at DRAM speed, and the experts' rows, for each prefill route
-// (--prefill-route keeps one).
+// (--prefill-route keeps one; w8a8split, GitHub #959, is W8A8's bits on its split kernels, in
+// ignis_kernel_moe_bench_qwen4 alone).
 //
 // The roofline is the device's theoretical DRAM bandwidth (memory clock x bus width x 2, from
 // the device attributes); a sustained read measured by a plain streaming kernel is printed beside
@@ -846,7 +847,12 @@ int main(int argc, char **argv) {
       const struct {
         const char *name;
         uint32_t route;
-      } prefill_routes[] = {{"f16", IGNIS_MOE_PREFILL_F16}, {"w8a8", IGNIS_MOE_PREFILL_W8A8}};
+      } prefill_routes[] = {{"f16", IGNIS_MOE_PREFILL_F16},
+                            {"w8a8", IGNIS_MOE_PREFILL_W8A8},
+#if defined(IGNIS_TEST_QWEN4_35B_A3B)
+                            {"w8a8split", IGNIS_MOE_PREFILL_W8A8_SPLIT},  // GitHub #959: W8A8's bits, its split kernels
+#endif
+      };
       for (const auto &pr : prefill_routes) {
         if (!only_prefill_route.empty() && only_prefill_route != pr.name) continue;
         ignis_moe_workspace prd = pdesc;

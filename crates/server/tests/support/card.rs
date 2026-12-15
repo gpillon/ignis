@@ -14,6 +14,7 @@ use ignis_server::config::profile::{CardReading, RTX_5090_TOTAL_BYTES};
 pub fn reading(total: u64, name: &str, major: u32, minor: u32) -> CardReading {
     CardReading {
         total,
+        unified_memory: false,
         name: name.to_owned(),
         capability: ComputeCapability::new(major, minor),
         built_for: BuiltArchitectures::parse("86;120a").expect("the release's list parses"),

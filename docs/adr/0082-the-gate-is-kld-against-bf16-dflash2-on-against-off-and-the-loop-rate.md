@@ -43,6 +43,17 @@ instead.
 - **The release's sm_86 gate**: a top-64 KLD at most 1.05× the RTX 5090's on the same route and dump, and top-1 at
   most 0.5 points under it (`docs/agents/testing.md`, "The sm_86 gate").
 
+**The KLD rule is read on the whole set a route serves**, the set every default so far was judged on, never set by
+set: a route passes when its KLD over the whole set is within the limit, and a part of that set (the long texts
+alone, say) is reported beside it, not held to the limit.
+
+**An uncensored file of a model the guide marks an experiment is admitted by a smoke check**, and runs none of the
+three legs (Qwen4-35B-A3B, #962): made from a published abliteration by the conversion of its standard counterpart,
+it loads under the profile of the class it is made for with no flag, and at temperature 0 it answers the two refusal
+probes of the 27B's admissions, the counterpart read in the same session. A refusal stops its publication, and the
+owner decides. Its guide section says what was not measured: KLD, a refusal rate, the loop rate and the drafter's
+acceptance. An uncensored artifact of a family that is no experiment keeps the three legs.
+
 A change with no registered limit gets one in its spec before the run, approved by the owner. A failing leg stops the
 work, and the owner decides. The gate runs once at a phase's end, over the phase's changes together, and for a new
 artifact at its admission; a replacement held to its oracle's bytes re-runs none (ADR 0093). What a spec measures besides, MMLU-Pro or a refusal A/B, is that spec's, not the gate.

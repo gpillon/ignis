@@ -53,9 +53,12 @@ pub const DECODE_SELECTED: u32 = 3;
 
 /// The prefill route of a workspace (`MoeWorkspace::prefill_route`, `IGNIS_MOE_PREFILL_*`): fp16
 /// operands on the f16 MMA with an fp32 accumulator, or the integer MMA with each trellis weight
-/// and each rotated input in 8 bits (GitHub #825), which has its own bits.
+/// and each rotated input in 8 bits (GitHub #825), which has its own bits; or the same integer route's
+/// bits on kernels whose warps split into decoding producers and multiplying consumers (GitHub #959,
+/// Qwen4-35B-A3B's set alone).
 pub const PREFILL_F16: u32 = 0;
 pub const PREFILL_W8A8: u32 = 1;
+pub const PREFILL_W8A8_SPLIT: u32 = 2;
 
 /// One slot-table entry, 1:1 with `struct ignis_moe_slot`: the device address of an expert
 /// projection's record (flash-next-layout.md §3) and its bit width as `k2 = 2 K`. A layer's table is

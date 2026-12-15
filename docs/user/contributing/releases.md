@@ -44,27 +44,32 @@ removed in it, and the commits that name no issue, and prints Markdown for the v
 commit and the GitHub release body. It is a draft: the headings are sorted by
 what the range can prove, not by what matters most.
 
-`.github/workflows/release.yml` runs the CPU-only test suite on Linux and
-Windows, split into four shards per host that together run every test once,
+`.github/workflows/release.yml` runs the CPU-only test suite on Linux, on
+arm64 Linux and on Windows, split into four shards per host that together run every test once,
 and, beside them, the one ignored test a runner can run, which downloads the
 speech catalog's smallest entry from Hugging Face and checks it against its
-pins; it builds the GPU engine for both hosts beside them — on every push to `main`
+pins; it builds the GPU engine for x86-64 Linux, arm64 Linux and Windows beside
+them and at the same time, each on a runner of its own — on every push to `main`
 or a `ci/**` branch. Nothing is published until the tests pass: a push to
 `main` then moves the `develop` image and prerelease, and a `ci/**` branch
 publishes nothing. A `v*` tag — which must match
 `workspace.package.version`, or the job refuses it — turns the same run into a
 GitHub Release and pushes the container image. The image is built by the same
 job as the Linux tarball, out of the same compile, so the two can never carry
-different binaries; a later job pushes it once the tests have passed (ADR
-0032). Both hosts build the kernel for `86;120a`, so
+different binaries. That job runs once per architecture, and a later one, once
+the tests have passed, joins the two images under one tag and pushes it (ADR
+0032); on a `ci/**` branch it joins them and stops there, so the run's summary
+says the joined image holds both. Both x86-64 hosts build the kernel for `86;120a`, so
 every artifact runs on RTX 30 and RTX 40 cards as well as on Blackwell
-([Building from source](building.md#other-card-architectures)). Neither host
+([Building from source](building.md#other-card-architectures)); the arm64
+build is for `121a`, the DGX Spark alone. No build
 packages a server that is not a CUDA build: `mk/cuda-build-check.sh` reads the
 binaries and refuses a server that would fall back to the CPU mock, which
 v0.9.0 and v0.9.1 shipped (#408), or any binary that carries no machine code
-for 8.6, or none for 12.0, which the workflow requires apart from the list the
-build is given (#482). It also reads the 8.6 code of the kernels added for the
-RTX 30 and RTX 40 prefill and for the 27B's MTP head on those cards, and refuses
+for 8.6, or none for 12.0 (on arm64, none for 12.1), which the workflow requires apart from the list the
+build is given (#482). It also reads the 8.6 code of every kernel of the build, those added for the
+RTX 30 and RTX 40 prefill and for the 27B's MTP head on those cards and any other
+(one no line of the list names is held too), and refuses
 one that uses a tensor-core form those cards run at half rate (HMMA with an f32
 accumulator, BF16, TF32, FP8), naming the kernel
 and the opcode (`mk/full-rate-kernels.txt`, #512); `cuobjdump`, which comes with

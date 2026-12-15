@@ -5,8 +5,8 @@
 use crate::logit_drift;
 
 use logit_drift::{
-    acceptance_within_band, argmax, bf16, bf16_ulp, commit_follows_argmax, log_prob, near_tie_route, row_drift, within,
-    Divergence, LaneCommit, NearTieRoute, PromptExperts, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS,
+    acceptance_within_band, argmax, bf16, bf16_ulp, budget_acceptance_within_band, commit_follows_argmax, log_prob,
+    near_tie_route, row_drift, within, Divergence, LaneCommit, NearTieRoute, PromptExperts, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS,
     PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
@@ -155,6 +155,23 @@ fn the_wide_budgets_acceptance_stays_in_the_band_around_the_defaults() {
     assert!(acceptance_within_band((99, 100), (85, 100), ACCEPTANCE_BAND).is_err(), "two-sided");
     assert!(acceptance_within_band((0, 0), (85, 100), ACCEPTANCE_BAND).unwrap_err().contains("no first draft"));
     assert!(acceptance_within_band((80, 100), (0, 0), ACCEPTANCE_BAND).unwrap_err().contains("no first draft"));
+}
+
+/// The band is read over a budget's cells together: a cell whose texts parted
+/// may sit past it on its own (the 16-row budget's on hq-e8-2b, 2026-12-12),
+/// and cells that all lose as much may not.
+#[test]
+fn the_band_is_read_over_a_budgets_cells_together() {
+    let parted = [((41, 48), (43, 50)), ((60, 87), (55, 65)), ((131, 178), (88, 120))];
+    assert!(acceptance_within_band(parted[1].0, parted[1].1, ACCEPTANCE_BAND).is_err());
+    assert_eq!(budget_acceptance_within_band(&parted, ACCEPTANCE_BAND), Ok(()));
+
+    let lost = [((35, 48), (43, 50)), ((60, 87), (55, 65)), ((105, 178), (88, 120))];
+    let err = budget_acceptance_within_band(&lost, ACCEPTANCE_BAND).unwrap_err();
+    assert!(err.contains("0.639") && err.contains("0.791"), "{err}");
+    let idle = [((41, 48), (43, 50)), ((0, 0), (55, 65))];
+    assert!(budget_acceptance_within_band(&idle, ACCEPTANCE_BAND).unwrap_err().contains("no first draft"));
+    assert!(budget_acceptance_within_band(&[], ACCEPTANCE_BAND).unwrap_err().contains("no first draft"));
 }
 
 /// A log-softmax: uniform rows give -ln n, and the probabilities sum to one.

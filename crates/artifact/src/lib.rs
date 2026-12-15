@@ -40,6 +40,7 @@ pub mod qwen4_chat;
 pub mod qwen_image;
 pub mod f64_reference;
 mod files;
+mod unified_memory;
 pub mod ignis;
 pub mod vision;
 pub mod writer;

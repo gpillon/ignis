@@ -322,6 +322,20 @@ The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices (Git
 
 The activations Qwen4-35B-A3B's prompt chunks feed the hyper-connection mixes' two products (GitHub #943, #944), on any chunk of more than 8 tokens, whatever `prefill_dense_activations` says: `auto`, the default, FP8 on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), where its quality was measured within the rule, and BF16 below it, where INT8's is not measured; `bf16`; `fp8`, refused by the load on a card below compute capability 12.0, by name; `int8`, INT8 by INT8 on every card, on copies of the mixes made once at load (0.34 GB on the VRAM plan's `trellis_dense` line). 8-bit moves the prompt's bits; the decode and verify rounds and the MTP head keep BF16 either way. The 27B and Flash-Next refuse a named value.
 
+### `model.prefill_attention_pairs`
+
+| | |
+|---|---|
+| Flag | `--model-prefill-attention-pairs` |
+| Env var | `IGNIS_MODEL_PREFILL_ATTENTION_PAIRS` |
+| Kind | `prefill attention pairs` |
+| Default | `auto` |
+| Rule | one of auto, on, off |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Whether Qwen4-35B-A3B's prompt chunks attend their selected rows in pairs past the attention's dense threshold (GitHub #949): each pair reads the keys of both rows' lists once, so a long prompt's attention gathers fewer bytes a row. `auto`, the default, the card's plan: the pairs on compute capability 12.0 (the RTX 50 and RTX PRO cards); `on`, the pairs there; `off`, one row at a time, as before. Below compute capability 12.0 one row at a time, whatever it says. The pairs move the prompt's bits; the decode and verify rounds attend one row either way. One of the speed options. The 27B and Flash-Next refuse a named value.
+
 ### `model.prefill_dense_format`
 
 | | |
@@ -364,7 +378,21 @@ The prefill chunk width, in tokens, while a lane is decoding.
 | Per model | `--qwen38-model-prefill-chunk-solo`, `--qwen38flashnext-model-prefill-chunk-solo`, `--qwen435ba3b-model-prefill-chunk-solo` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the widest of 16384, 8192, 4096 and 2048 above `prefill_chunk` within `prefill_chunk_solo_wait` whose plan leaves part of the experts in host memory and lends the expert cache the scratch the width adds, which the cache holds beside every class's widest decode step; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named.
+The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the widest of 16384, 12288, 8192, 4096 and 2048 above `prefill_chunk` whose plan leaves part of the experts in host memory and lends the expert cache the scratch the width adds, which the cache holds beside every class's widest decode step, each of its reads then adapting below it within `prefill_solo_wait_ms`; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named. On Qwen4-35B-A3B a span wider than `prefill_chunk` starts at the prompt's first token on hq-e8-2b KV (under `auto` once the load has timed a span) or on the 2048-token grid, named or `auto`; on BF16 KV a read's first span is `prefill_chunk`.
+
+### `model.prefill_solo_wait_ms`
+
+| | |
+|---|---|
+| Flag | `--model-prefill-solo-wait-ms` |
+| Env var | `IGNIS_MODEL_PREFILL_SOLO_WAIT_MS` |
+| Kind | `ms` |
+| Default | `2000` |
+| Rule | 1..=60000 |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The longest, in milliseconds, a request that arrives while Qwen4-35B-A3B reads a prompt under the `auto` solo width waits for the span in progress: each span takes the widest width up to the solo width whose time the spans timed so far predict within this bound, so the width narrows as the context grows. On hq-e8-2b KV the first wide span after a load has nothing timed and takes the solo width: on a slow card it may pass the bound, once a load. On BF16 KV a read's first span is `prefill_chunk`.
 
 ### `model.prefill_chunk_solo_wait`
 
@@ -378,7 +406,7 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The most a request that arrives while Qwen4-35B-A3B reads a prompt at its solo width waits for that chunk to end, in percent of a prefill chunk's wait, a chunk's wait counted as its tokens': `auto` keeps no solo width wider than this percent of `prefill_chunk`. 200 keeps 4096 on a 2048-token chunk, 800 (`rtx-16gb`'s) 16384; 100 keeps `prefill_chunk`.
+Read by no load from 0.12.0: in 0.12.0-beta.1, under the `auto` solo width on Qwen4-35B-A3B, the widest span a read took before it had timed one wider than `prefill_chunk`, in percent of `prefill_chunk`, which let a span run past `prefill_solo_wait_ms` on a card whose compute binds. The spans' times alone set the width now; the field is accepted so a configuration that names it still starts.
 
 ### `model.decode_share`
 
@@ -1180,6 +1208,36 @@ The 27B's adaptation (ADR 0063): at more than one decode lane, a context the loa
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Who pays when an expert model's every expert and one full sequence do not fit the VRAM budget together (ADR 0063): of the shortfall, the bytes by which they pass it at the context the profile or the default gave, the context pays 100 less this percent, lowered `model.adapt_context_step` at a time by the fewest steps that save that share, and the experts the rest, offloaded to host memory. 0: the context pays, down to one step, then the experts; 100: the experts pay, the context is never lowered. A context or a KV pool you set is never lowered: beside either the priority is ignored, and the load's plan line says so.
+
+### `vram.prefill_graph_slots`
+
+| | |
+|---|---|
+| Flag | `--vram-prefill-graph-slots` |
+| Env var | `IGNIS_VRAM_PREFILL_GRAPH_SLOTS` |
+| Kind | `slots` |
+| Default | `2` |
+| Rule | 1..=2 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-prefill-graph-slots`, `--qwen435ba3b-vram-prefill-graph-slots` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The prompt chunk graphs' line of the VRAM plan (GitHub #951): the shapes of a prompt chunk the load keeps a graph's exec of, 1 or 2 (the running one, and the next chunk's of a new shape), each planned at `prefill_graph_exec_bytes`. The load holds its execs within the line; one that does not fit runs its chunk eagerly. A load with a DFlash2 drafter graphs no chunk and plans no line.
+
+### `vram.prefill_graph_exec_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-prefill-graph-exec-bytes` |
+| Env var | `IGNIS_VRAM_PREFILL_GRAPH_EXEC_BYTES` |
+| Kind | `bytes` |
+| Default | `12M` |
+| Rule | >= 1 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-prefill-graph-exec-bytes`, `--qwen435ba3b-vram-prefill-graph-exec-bytes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The device memory one exec of a prompt chunk's graph is planned to take on the VRAM plan's line (GitHub #951): 12 MiB, the 8 MiB the RTX 5090 measured an instantiation at 2,048 tokens to take at most, and half as much again, since the reading moves with what the driver already holds. Counted in whole 2 MiB pages.
 
 ## reuse
 

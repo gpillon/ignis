@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 use ignis_core::compute::ModelFamily;
 use ignis_core::ngram_cache::CacheLocation;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, RopeSetting};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillAttentionPairs, PrefillDenseFormat, PrefillDenseSwitch, PrefillHcActivations, PrefillLinear, RopeSetting};
 use serde_json::{Map, Value};
 
 use super::field::{Applicability, Attr, FieldMeta, Validator};
@@ -414,6 +414,18 @@ config_group! {
         /// named value.
         prefill_hc_activations: PrefillHcActivationsKind = PrefillHcActivations::Auto,
             Validator::OneOf(&PrefillHcActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Whether Qwen4-35B-A3B's prompt chunks attend their selected rows
+        /// in pairs past the attention's dense threshold (GitHub #949): each
+        /// pair reads the keys of both rows' lists once, so a long prompt's
+        /// attention gathers fewer bytes a row. `auto`, the default, the
+        /// card's plan: the pairs on compute capability 12.0 (the RTX 50 and
+        /// RTX PRO cards); `on`, the pairs there; `off`, one row at a time,
+        /// as before. Below compute capability 12.0 one row at a time,
+        /// whatever it says. The pairs move the prompt's bits; the decode
+        /// and verify rounds attend one row either way. One of the speed
+        /// options. The 27B and Flash-Next refuse a named value.
+        prefill_attention_pairs: PrefillAttentionPairsKind = PrefillAttentionPairs::Auto,
+            Validator::OneOf(&PrefillAttentionPairs::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
         /// The format of Qwen4-35B-A3B's 8-bit dense prompt products
         /// (GitHub #941), read where `prefill_dense_activations` turns
         /// 8-bit prompt activations on: `auto`, the default, picks by the
@@ -436,21 +448,37 @@ config_group! {
         /// plan holds with nothing else adapted and, at more than one lane,
         /// `vram.adapt_spare_tokens` left beside the context, for the 27B on
         /// an RTX 30 or RTX 40 card; for Qwen4-35B-A3B on any card, the
-        /// widest of 16384, 8192, 4096 and 2048 above `prefill_chunk` within
-        /// `prefill_chunk_solo_wait` whose plan leaves part of the experts in
-        /// host memory and lends the expert cache the scratch the width adds,
-        /// which the cache holds beside every class's widest decode step;
-        /// otherwise `prefill_chunk`. A width below
-        /// `prefill_chunk` is `prefill_chunk`, and refused when both are named.
+        /// widest of 16384, 12288, 8192, 4096 and 2048 above `prefill_chunk`
+        /// whose plan leaves part of the experts in host memory and lends the
+        /// expert cache the scratch the width adds, which the cache holds
+        /// beside every class's widest decode step, each of its reads then
+        /// adapting below it within `prefill_solo_wait_ms`; otherwise
+        /// `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`,
+        /// and refused when both are named. On Qwen4-35B-A3B a span wider than
+        /// `prefill_chunk` starts at the prompt's first token on hq-e8-2b KV
+        /// (under `auto` once the load has timed a span) or on the 2048-token
+        /// grid, named or `auto`; on BF16 KV a read's first span is
+        /// `prefill_chunk`.
         prefill_chunk_solo: SoloTokens = super::SoloWidth::Auto, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
-        /// The most a request that arrives while Qwen4-35B-A3B reads a prompt
-        /// at its solo width waits for that chunk to end, in percent of a
-        /// prefill chunk's wait, a chunk's wait counted as its tokens': `auto`
-        /// keeps no solo width wider than this percent of `prefill_chunk`.
-        /// 200 keeps 4096 on a 2048-token chunk, 800 (`rtx-16gb`'s) 16384;
-        /// 100 keeps `prefill_chunk`.
-        prefill_chunk_solo_wait: Percent = super::DEFAULT_SOLO_WAIT_PERCENT, at_least(100), QWEN4_ONLY,
+        /// The longest, in milliseconds, a request that arrives while
+        /// Qwen4-35B-A3B reads a prompt under the `auto` solo width waits for
+        /// the span in progress: each span takes the widest width up to the
+        /// solo width whose time the spans timed so far predict within this
+        /// bound, so the width narrows as the context grows. On hq-e8-2b KV
+        /// the first wide span after a load has nothing timed and takes the
+        /// solo width: on a slow card it may pass the bound, once a load. On
+        /// BF16 KV a read's first span is `prefill_chunk`.
+        prefill_solo_wait_ms: Millis = super::DEFAULT_SOLO_WAIT_MS, between(1, 60_000), QWEN4_ONLY,
+            [Visible, Patchable, ReloadRequired];
+        /// Read by no load from 0.12.0: in 0.12.0-beta.1, under the `auto`
+        /// solo width on Qwen4-35B-A3B, the widest span a read took before
+        /// it had timed one wider than `prefill_chunk`, in percent of
+        /// `prefill_chunk`, which let a span run past
+        /// `prefill_solo_wait_ms` on a card whose compute binds. The spans'
+        /// times alone set the width now; the field is accepted so a
+        /// configuration that names it still starts.
+        prefill_chunk_solo_wait: Percent = super::RETIRED_SOLO_FALLBACK_PERCENT, at_least(100), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt
         /// prefills. Unset, the model's own: 25 on both. 0 is one decode
@@ -797,6 +825,21 @@ config_group! {
         /// lowered. A context or a KV pool you set is never lowered: beside
         /// either the priority is ignored, and the load's plan line says so.
         context_priority: Percent = super::DEFAULT_CONTEXT_PRIORITY, between(0, 100), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
+        /// The prompt chunk graphs' line of the VRAM plan (GitHub #951): the
+        /// shapes of a prompt chunk the load keeps a graph's exec of, 1 or 2
+        /// (the running one, and the next chunk's of a new shape), each
+        /// planned at `prefill_graph_exec_bytes`. The load holds its execs
+        /// within the line; one that does not fit runs its chunk eagerly. A
+        /// load with a DFlash2 drafter graphs no chunk and plans no line.
+        prefill_graph_slots: Slots = super::DEFAULT_PREFILL_GRAPH_SLOTS,
+            between(1, ignis_core::vram::PREFILL_GRAPH_SLOTS_MAX as i64), EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The device memory one exec of a prompt chunk's graph is planned to
+        /// take on the VRAM plan's line (GitHub #951): 12 MiB, the 8 MiB the
+        /// RTX 5090 measured an instantiation at 2,048 tokens to take at most,
+        /// and half as much again, since the reading moves with what the
+        /// driver already holds. Counted in whole 2 MiB pages.
+        prefill_graph_exec_bytes: Bytes = super::DEFAULT_PREFILL_GRAPH_EXEC_BYTES, at_least(1), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
@@ -1772,9 +1815,9 @@ mod tests {
         assert_eq!(solo.scoped_flag(ModelFamily::FlashNext), "--qwen38flashnext-model-prefill-chunk-solo");
     }
 
-    /// GitHub #935: the bound on a short request's wait is a percent of at
-    /// least 100, Qwen4-35B-A3B's alone, which lives in its section, as its
-    /// other fields of its own do.
+    /// GitHub #935: `prefill_chunk_solo_wait`, read by no load since GitHub
+    /// #954's review of #946, is a percent of at least 100, Qwen4-35B-A3B's
+    /// alone, which lives in its section, as its other fields of its own do.
     #[test]
     fn the_solo_wait_bound_is_qwen4s_percent_of_a_prefill_chunks_wait() {
         let chunk = field("model", "prefill_chunk").unwrap();
@@ -1785,6 +1828,22 @@ mod tests {
         assert_eq!(wait.homes(), [ModelFamily::Qwen4_35bA3b]);
         assert_eq!(wait.flag(), "--model-prefill-chunk-solo-wait");
         assert_eq!(wait.env(), "IGNIS_MODEL_PREFILL_CHUNK_SOLO_WAIT");
+    }
+
+    /// GitHub #946 (decision D of spec #954): the wait bound the adaptive
+    /// solo width holds a span to is Qwen4-35B-A3B's own, in milliseconds,
+    /// 2 s by default, reloaded as the width it bounds is.
+    #[test]
+    fn the_solo_read_s_wait_bound_is_qwen4s_milliseconds() {
+        let chunk = field("model", "prefill_chunk").unwrap();
+        let wait = field("model", "prefill_solo_wait_ms").unwrap();
+        assert_eq!(wait.validator, between(1, 60_000));
+        assert_eq!(wait.applies, QWEN4_ONLY);
+        assert_eq!((wait.visible, wait.patchable, wait.reload_required), (chunk.visible, chunk.patchable, chunk.reload_required));
+        assert_eq!(wait.homes(), [ModelFamily::Qwen4_35bA3b]);
+        assert_eq!(wait.flag(), "--model-prefill-solo-wait-ms");
+        assert_eq!(wait.env(), "IGNIS_MODEL_PREFILL_SOLO_WAIT_MS");
+        assert_eq!(super::super::DEFAULT_SOLO_WAIT_MS, 2000);
     }
 
     /// The `OneOf` lists are literal (a `const` cannot call `as_str`); each

@@ -24,6 +24,12 @@ the two files is the same bytes, the DFlash2 drafter apart.
     shortfall paid as the context priority says (ADR 0063); the cache's floor is the family's, a warning below it
     (ADR 0045).
   - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
+  - The uncensored file (`qwen4-35b-a3b-abliterated-nvfp4`, #963) keeps that checkpoint's experts but the down
+    projections its abliteration changed, of which no NVFP4 checkpoint is published. ignis encodes those from the
+    abliterated weights, weight-only, by the checkpoint's own export rule: on the published record's scales where
+    they fit the changed weights no worse than the weights' own maxima, on the maxima otherwise, and under the
+    published activation scales (`docs/formats/flash-next-layout.md` §15.2). It measures no activation: still no
+    calibration of our own.
 - **Each card's file, the owner's choice.** The family name `qwen4-35b-a3b` answers with the NVFP4 file on a
   Blackwell card of 32 GB or more, measured on the RTX 5090: a prompt's first token 15-18% sooner from 8,192 tokens
   up in every drafting arm, writing within -3 to +4%, the written tokens nearer BF16 and the prompt's further, and
@@ -32,6 +38,8 @@ the two files is the same bytes, the DFlash2 drafter apart.
   (#864): on an RTX 5080 and an RTX 5060 Ti, the 16 GB class's two ends, it wrote 23-27% slower alone and 31-32%
   slower four at once, its first token between 9% sooner and 3% later
   ([measured](../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
+  Where the CPU shares the card's memory (the DGX Spark, #965) it answers with the trellis file, which reads fewer
+  bytes a token: interim, the NVFP4 file not measured there.
   Each file stays loadable by its id where it loads.
 
 ## Considered Options

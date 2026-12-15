@@ -153,8 +153,9 @@ use ignis_core::step::SamplingParams;
 mod logit_drift;
 
 use logit_drift::{
-    acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, prompt_experts, row_drift, Divergence,
-    LaneCommit, RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    budget_acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, prompt_experts,
+    row_drift, CellAcceptance, Divergence, LaneCommit, RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR,
+    MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
 const DRAFT_TOKENS: u32 = 3;
@@ -1419,8 +1420,14 @@ fn band_run(engine: &FlashNextEngine, kv_format: KvFormat, pair: &[Vec<u32>]) ->
 
 /// One cell of a budget: `set` on the load's lanes, every check of ADR
 /// 0056's policy. Panics on an exact check; returns a line per row or lane
-/// outside a tolerance, or per commit that is not its rows' picks.
-fn budget_cell(engine: &mut FlashNextEngine, kv_format: KvFormat, set: &[Vec<u32>], what: &str) -> Vec<String> {
+/// outside a tolerance, or per commit that is not its rows' picks, and the
+/// head's first drafts, which the budget reads over its cells together.
+fn budget_cell(
+    engine: &mut FlashNextEngine,
+    kv_format: KvFormat,
+    set: &[Vec<u32>],
+    what: &str,
+) -> (Vec<String>, CellAcceptance) {
     let vocab = engine.vocab();
     let lanes = set.len();
     let mut refused = Vec::new();
@@ -1600,9 +1607,6 @@ fn budget_cell(engine: &mut FlashNextEngine, kv_format: KvFormat, set: &[Vec<u32
         let (accepted, offered) = band_run(engine, kv_format, pair);
         narrow = (narrow.0 + accepted, narrow.1 + offered);
     }
-    if let Err(e) = acceptance_within_band(alpha[0], narrow, ACCEPTANCE_BAND) {
-        refused.push(format!("{what}: {e}"));
-    }
 
     println!(
         "{what}: teacher-forced {} rows ({left} lane(s) left at a moved pick), drift ulps max {} (lane {}@{}: {} \
@@ -1621,7 +1625,7 @@ fn budget_cell(engine: &mut FlashNextEngine, kv_format: KvFormat, set: &[Vec<u32
         head.rounds.len(),
         f64::from(narrow.0) / f64::from(narrow.1.max(1))
     );
-    refused
+    (refused, (alpha[0], narrow))
 }
 
 /// GitHub #329 item 5: a round's logits copy cannot ride a permitted set
@@ -1665,11 +1669,17 @@ fn budget(rows: u32, lane_sets: &[usize]) {
             engine.graph_error()
         );
         a_permitted_set_refuses_the_logits_copy(&engine, &prompts[0]);
+        let mut first_drafts = Vec::new();
         for &lanes in lane_sets {
             let window = speculation.window(lanes as u32) as usize;
             assert!(window > 0 && lanes * (window + 1) <= rows as usize, "{lanes} lanes draft within {rows} rows");
             let what = format!("{kv_format:?} {lanes} lanes x {} columns at a budget of {rows} rows", window + 1);
-            refused.extend(budget_cell(&mut engine, kv_format, &prompts[..lanes], &what));
+            let (cell, drafts) = budget_cell(&mut engine, kv_format, &prompts[..lanes], &what);
+            refused.extend(cell);
+            first_drafts.push(drafts);
+        }
+        if let Err(e) = budget_acceptance_within_band(&first_drafts, ACCEPTANCE_BAND) {
+            refused.push(format!("{kv_format:?} at a budget of {rows} rows, lanes {lane_sets:?} together: {e}"));
         }
         drop(engine);
     }

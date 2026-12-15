@@ -166,7 +166,8 @@ struct ignis_residency_desc {
                                  * projections outside the pinned hot set, GitHub #858; a
                                  * multiple of 16); a device-only desc may name 0 */
   uint64_t host_pool_bytes;     /* the pinned expert pool; 0: device-only (above) */
-  uint32_t copy_blocks;         /* the copy kernel's grid; 0 = 16 */
+  uint32_t copy_blocks;         /* the copy kernel's CTAs; 0 = 16. A prefetch copy on a card with clusters is one
+                                 * cluster of at most 8 (launch_plan.h's copy_launch, GitHub #956) */
   uint32_t report;              /* 1: keep each step's outcome for ignis_residency_last_report */
   uint32_t pinned[IGNIS_RESIDENCY_CLASSES]; /* pinned slots per class, past its `capacity` LRU
                                              * slots (above); 0 with no host pool */

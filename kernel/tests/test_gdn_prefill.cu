@@ -245,15 +245,6 @@ void check_route() {
   set_environment(kSwitch, "ours");
   check(ignis::gdn_prefill::route_for_load(8), "IGNIS_GDN_PREFILL=ours runs ours on 8.x");
   check(ignis::gdn_prefill::route_for_load(12), "IGNIS_GDN_PREFILL=ours runs ours on Blackwell");
-  // GitHub #933: a model that does not take ours by default (Flash-Next's) runs the vendored kernels
-  // on every generation, ours only when the switch names it.
-  set_environment(kSwitch, nullptr);
-  check(!ignis::gdn_prefill::route_for_load(8, false), "a model that does not take ours runs the vendored kernels on 8.x");
-  check(!ignis::gdn_prefill::route_for_load(12, false), "a model that does not take ours runs the vendored kernels on Blackwell");
-  set_environment(kSwitch, "ours");
-  check(ignis::gdn_prefill::route_for_load(12, false), "IGNIS_GDN_PREFILL=ours runs ours on a model that does not take it");
-  set_environment(kSwitch, "vendored");
-  check(!ignis::gdn_prefill::route_for_load(12, true), "IGNIS_GDN_PREFILL=vendored runs the vendored kernels on a model that takes ours");
   set_environment(kSwitch, "fp16");
   bool refused = false;
   try {
