@@ -391,8 +391,10 @@ config_group! {
         /// beside its W8A8 experts goes past the quality rule.
         /// `prefill_dense_format` picks the 8-bit format: by default FP8 on
         /// a card of compute capability 12.0 (the RTX 50 and RTX PRO cards)
-        /// and INT8 by INT8 below it (the RTX 30 and RTX 40 cards, where
-        /// that route's quality is not measured yet). 8-bit moves the
+        /// and INT8 by INT8 below it (the RTX 30 and RTX 40 cards, where on
+        /// the trellis file it is inside the quality rule and, on an RTX
+        /// 3090, wrote 5% slower for a first token 25 to 28% sooner). 8-bit
+        /// moves the
         /// prompt's bits, and with them the answer's; the decode and verify
         /// rounds and the MTP head keep BF16 either way.
         /// `--speed-options on` turns `fp8` on on compute capability 12.0

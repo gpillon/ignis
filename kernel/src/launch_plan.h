@@ -227,11 +227,15 @@ inline constexpr uint32_t kFp8LinearPortableOutputs = 128;
 // so the same bits). Below compute capability 12.0, where the portable form runs every call past the GEMV
 // route, a single product takes the largest tile no taller than twice the call's tokens whose grid gives
 // every SM a CTA, else the smallest: the hyper-connection mix's down product, 256 outputs over a wave of 1,024
-// rows, ran 16 CTAs of 128 x 128 on an RTX 3090's 82 SMs. #971's probe timed that product's 81 calls on the
-// RTX 5090 with all but 82 or 34 of its SMs held: 82 SMs, 1,024 rows 19.8 ms on 128 x 128, 7.4 on 64 x 64,
-// 6.2 on 32 x 64 (512 rows 7.1 and 4.7); 34 SMs, 1,024 rows 9.3 on 64 x 64 and 9.9 on 32 x 64, 512 rows 7.8 and
-// 7.2: this rule's pick each time, where the tiled form's (fp8_linear_tile, 0.6 CTA an SM) took 64 x 64 at 82
-// SMs. Where 128 x 128 falls just short of a CTA an SM the rule's 64 x 64 is the slower by 4-6% there (82 SMs,
+// rows, ran 16 CTAs of 128 x 128 on an RTX 3090's 82 SMs. On a rented RTX 3090 (2026-12-15, a 16,395-token read
+// traced) that product's 1,296 launches took 861 ms on 128 x 128 and 680 on 32 x 64, and the read's first token
+// came 3.3% sooner, the same text: a small tile widens each weight for fewer tokens and loads more a product
+// for the work it does, and the card's 6 MiB of L2 do not hold a wave's input. #971's probe had timed the
+// product's 81 calls on the RTX 5090 with all but 82 or 34 of its SMs held, its 96 MiB of L2 whole: 82 SMs,
+// 1,024 rows 19.8 ms on 128 x 128, 7.4 on 64 x 64, 6.2 on 32 x 64 (512 rows 7.1 and 4.7); 34 SMs, 1,024 rows 9.3
+// on 64 x 64 and 9.9 on 32 x 64, 512 rows 7.8 and 7.2: this rule's pick each time, where the tiled form's
+// (fp8_linear_tile, 0.6 CTA an SM) took 64 x 64 at 82 SMs, and three times the gain the RTX 3090 then showed.
+// There too, where 128 x 128 falls just short of a CTA an SM the rule's 64 x 64 is the slower by 4-6% (82 SMs,
 // 2,048 outputs by 600 tokens, 80 tiles: 68.8 us a call against 71.7; 1,152 by 1,024, 72 tiles: 66.7 against
 // 70.9), and where its last wave is short the faster though the rule keeps 128 x 128 (2,048 by 1,300 tokens,
 // 176 tiles: 183.2 us against 127.2): a prompt chunk's tail, left as it is until a card of that capability has

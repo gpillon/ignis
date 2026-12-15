@@ -334,4 +334,5 @@ rule above is read on the whole set a route serves, and holds on both files.
 - A question set larger than 281 for Flash-Next's GDN kernels.
 - [#971](https://github.com/gpillon/ignis/issues/971), on an RTX 30 card: the mixes' down product on tiles that give every SM
   work, the same bits; and the KLD of each INT8 piece
-  alone, which the RTX 5090 can measure.
+  alone, which the RTX 5090 can measure:
+  [measured on 2026-12-15](2026-12-15-qwen4-35b-a3bs-prompt-read-on-an-rtx-3090-the-portable-products-tiles-and-each-int8-piece.md).

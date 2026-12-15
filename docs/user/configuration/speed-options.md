@@ -54,14 +54,19 @@ prompt:
 | the dense matrices and the shared expert on FP8 (experts on f16) | trellis | 1.050x, -0.23 | 1.005x, -0.02 | yes, 8,192-token prompts 1.063x |
 | W8A8 experts and the dense matrices on FP8 | trellis | 1.052x, -0.22 | 1.003x, -0.05 | no |
 | W8A8 experts, the dense matrices and the mixes on FP8 | trellis | 1.053x, -0.23 | 1.002x, -0.07 | no |
+| W8A8 experts and the dense matrices INT8 by INT8 | trellis | 1.041x, -0.15 | 0.994x, +0.04 | yes |
+| W8A8 experts, the dense matrices and the shared expert INT8 by INT8 | trellis | 1.049x, -0.19 | 1.003x, -0.02 | yes |
+| W8A8 experts and the mixes INT8 by INT8 | trellis | 1.090x, -0.40 | 0.998x, +0.01 | no |
 | every piece INT8 by INT8 | trellis | 1.130x, -0.59 | 1.010x, -0.15 | no |
 | the dense matrices, the shared expert and the mixes on FP8: **the default** | NVFP4 | 1.041x, -0.15 | 0.997x, -0.08 | yes |
 
 So on the trellis file the dense matrices stay a speed option: alone they
 are within the rule, but not beside the experts that are on by default. On an
-RTX 30 or RTX 40 card the mixes keep BF16 and the dense matrices are off:
-their INT8 form's quality, measured only with every piece on INT8, is past the
-rule.
+RTX 30 or RTX 40 card the mixes keep BF16 and the dense matrices are off: on
+INT8 the mixes are past the rule alone, and the dense matrices with the shared
+expert, inside it, wrote 5% slower on a rented RTX 3090 for a first token 25
+to 28% sooner, their copies taking the experts' fixed places
+([the measure](../../findings/2026-12-15-qwen4-35b-a3bs-prompt-read-on-an-rtx-3090-the-portable-products-tiles-and-each-int8-piece.md)).
 
 What they gain, by the kernels alone on the RTX 5090 at a 65,536-token
 prompt: the W8A8 experts 611 ms of expert products instead of 1,233 ms; the
