@@ -82,15 +82,18 @@ and 510), its busy samples at 1,845 MHz for main's 1,890. The products the chang
 product aside, took 246 ms in tile and about 260 ms in main (by subtraction, its up product taken at tile's time).
 
 **The probe that came first** (RTX 5090, `.scratch/971/sm82/probe.cu`): a spinner kernel holds all but 82 or 34 SMs,
-with a handshake that confirms it is resident, and the down product's 81 calls of a wave are timed.
+with a handshake that confirms it is resident, and the down product's 81 calls of a wave are timed (the median of 5
+passes, as run again on 2026-12-15, `.scratch/971/sm82/probe-2026-12-15.log`; the run the launch plan's comment
+quotes, of 3 passes, read 6.2 ms for 32 x 64 at 82 SMs and 7.2 at 34 SMs and 512 rows).
 
 | free SMs, rows of the wave | 128 x 128 | 64 x 64 | 32 x 64 |
 |---|--:|--:|--:|
-| 170, 1,024 | 19.7 ms | 7.1 | 5.0 |
-| 82, 1,024 | 19.8 | 7.4 | 6.2 |
-| 82, 512 | 20.5 | 7.1 | 4.7 |
-| 34, 1,024 | 19.7 | 9.3 | 9.9 |
-| 34, 512 | 20.5 | 7.8 | 7.2 |
+| 170, 1,024 | 19.7 ms | 7.4 | 5.1 |
+| 170, 512 | 19.7 | 7.5 | 4.6 |
+| 82, 1,024 | 19.7 | 7.3 | 5.9 |
+| 82, 512 | 19.8 | 7.3 | 4.8 |
+| 34, 1,024 | 19.7 | 9.4 | 9.8 |
+| 34, 512 | 19.7 | 7.5 | 5.8 |
 
 At 82 free SMs, other shapes, microseconds a call: 2,048 outputs by 2,048 inputs at 600 tokens (80 tiles of 128 x 128)
 68.8, 71.7 and 74.1; 1,152 outputs at 1,024 tokens (72 tiles) 66.7, 70.9 and 68.7; 2,048 outputs at 1,300 tokens (176
@@ -98,7 +101,7 @@ tiles, a short last wave) 183.2, 127.2 and 135.5.
 
 **SM time for each tensor-core instruction of the down product** (a launch is 1.05 million of them; CTAs or SMs busy
 times the launch's time): the RTX 3090 10.1 ns on 128 x 128 (16 SMs, 664 us) and 41 ns on 32 x 64 (82 SMs, 525 us); the
-RTX 5090 with 82 SMs free 3.7 ns and 6.0 ns (244 and 76.5 us).
+RTX 5090 with 82 SMs free 3.7 ns and 5.7 ns (244 and 73 us).
 
 **The KLD of each INT8 piece** (RTX 5090, `c2fa8d082`, `qwen4_kld` on hq-e8-2b, 2,048-token chunks, the routes an RTX 30
 card takes named; each leg against #926's baseline by ADR 0082's rule, 1.05x and -0.5 points of top-1;
@@ -121,7 +124,7 @@ read 0.9999x of #937's own measure of that set. The mixes on FP8 read 1.010x on 
 
 Observed: on the RTX 3090 the smaller tiles bring a 16,395-token prompt's first token 3.3% sooner and a 65,547-token
 one's 2.2-2.5%, with the same text and the same writing speed. The down product is 21% shorter (861 to 680 ms), where the probe measured
-3.2 times on the RTX 5090 with 82 SMs free.
+3.3 times on the RTX 5090 with 82 SMs free.
 
 Observed: the mixes on INT8 alone bring the first token 21% sooner (4.42 to 3.47 s), keep every expert fixed on the
 card and cost 0.34 GB; their prompt KLD, 1.0899x, is past the rule. The dense matrices and the shared expert on INT8
@@ -133,7 +136,7 @@ Observed: after the tile change the mixes' two BF16 products are still 911 ms of
 Inferred: the RTX 3090 pays for a small tile what the RTX 5090 with SMs held does not. On 32 x 64 a warp widens each
 pair of FP8 weights for one tensor-core instruction where on 128 x 128 it serves four, and a CTA loads and synchronizes
 once for an eighth of the instructions; and a wave's input, 16.8 MB, does not fit the card's 6 MiB of L2 where the RTX
-5090's 96 MiB hold it whole. The SM time for each instruction quadruples there and grows by 60% on the RTX 5090. Which of
+5090's 96 MiB hold it whole. The SM time for each instruction quadruples there and grows by half on the RTX 5090. Which of
 the two binds was not separated.
 
 Inferred: the mixes' loss on INT8 comes from the INT8 rule, one linear scale for a token's stream of 2,048 values from
