@@ -639,7 +639,10 @@ which takes 1.9 tokens a round of them, at 266 tokens a second, against 339 at
 2 drafts a round. `--spec-draft-column-cost` is that
 cost of a column, as a share of a round that verifies none (`0.075` measured
 there, and again on 0.11.3's faster rounds); `0` verifies the whole window
-every round, as before. The text is the
+every round, as before. From 0.12.0 the built-in profiles set `0.2`, the MTP
+head's ([above](#mtp-for-qwen4-35b-a3b)), and DFlash2 wrote no slower
+at it on the RTX 5090, whole or held to 16 GB, verifying fewer drafts a round
+([finding](../../findings/2026-12-15-qwen4-35b-a3bs-dflash2-at-the-mtp-heads-column-cost.md)). The text is the
 model's at any length, every token the target's choice: a row's result has the
 same bits whatever the width and the rows of its round, so greedy output is the
 same as with drafting off, and the same on every run
@@ -669,11 +672,14 @@ DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
 window every round.
 
 **How to choose.** On the RTX 5090 the head writes recorded agent requests
-faster than DFlash2, 443 tokens a second against 387, so it is the default
-([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)):
-an agent's answers are mostly tool calls and their arguments, where DFlash2's
-long drafts are seldom taken (about 2.5 tokens a round at 7 drafts, against 5 to
-6 on code) while each of its rounds costs more than the head's. Verifying only
+faster than DFlash2, from 0.12.0 585 tokens a second against 396 at the
+profiles' costs ([finding](../../findings/2026-12-15-qwen4-35b-a3bs-dflash2-at-the-mtp-heads-column-cost.md)), 443 against 387 with the earlier head
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)),
+so it is the default: an agent's answers are mostly tool calls and their
+arguments, where DFlash2's long drafts are seldom taken (about 2.5 tokens a
+round at 7 drafts, against the head's 3.9 and DFlash2's own 5 to 6 on code)
+while each of its rounds costs more than the head's. On code DFlash2 writes 4
+to 8% faster than the head at 7 drafts. Verifying only
 the drafts that pay, DFlash2 writes conversation, prose and agent requests faster
 than no drafting: prose at 357 tokens a second against 302 with none, where
 verifying all 7 every round wrote it no faster than none
