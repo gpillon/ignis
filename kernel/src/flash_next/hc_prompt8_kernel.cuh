@@ -287,10 +287,11 @@ __device__ __forceinline__ void act_codes_tail(const Down &p, int r0) {
     float amax = 0.0F;
     bool finite = true;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      amax = fmaxf(amax, fabsf(v[j]));
-      finite = finite && finite_value(v[j]);
-    }
+    for (int j = 0; j < 8; ++j) finite = finite && finite_value(v[j]);
+    // GitHub #971: INT8's codes are the rotated values' (hc_prompt8_quant.cuh).
+    if constexpr (kInt8) hadamard128_warp(v);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, m));
     finite = __all_sync(0xFFFFFFFFU, finite);
@@ -935,10 +936,11 @@ __global__ void __launch_bounds__(UpTileOf<kRows>::THREADS, UpTileOf<kRows>::CTA
       float amax = 0.0F;
       bool finite = true;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        amax = fmaxf(amax, fabsf(v[i]));
-        finite = finite && finite_value(v[i]);
-      }
+      for (int i = 0; i < 8; ++i) finite = finite && finite_value(v[i]);
+      // GitHub #971: INT8's codes are the rotated values' (hc_prompt8_quant.cuh), a row's finiteness its own.
+      if constexpr (kInt8) hadamard128_warp(v);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
 #pragma unroll
       for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, m));
       finite = __all_sync(0xFFFFFFFFU, finite);
@@ -957,6 +959,7 @@ __global__ void __launch_bounds__(UpTileOf<kRows>::THREADS, UpTileOf<kRows>::CTA
       const float scale = __shfl_sync(0xFFFFFFFFU, mine.scale, wr);
       float v[8];
       values(wr, v);
+      if constexpr (kInt8) hadamard128_warp(v);
       uint32_t packed[2] = {0, 0};
       if (t < p.rows) {
         if constexpr (kInt8) {

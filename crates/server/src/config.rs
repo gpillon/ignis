@@ -715,7 +715,8 @@ pub struct Config {
     /// The activations Qwen4-35B-A3B's prompt chunks feed the
     /// hyper-connection mixes (`--model-prefill-hc-activations`, GitHub
     /// #944): `auto` by default (the leaf runs it FP8 on compute capability
-    /// 12 and BF16 below it), whatever `prefill_dense_activations` says.
+    /// 12 and, from GitHub #971, INT8 on 8 to 11), whatever
+    /// `prefill_dense_activations` says.
     /// Fixed for the life of the load; Qwen4-35B-A3B's alone.
     pub prefill_hc_activations: PrefillHcActivations,
     /// Whether Qwen4-35B-A3B's prompt chunks attend their rows in pairs

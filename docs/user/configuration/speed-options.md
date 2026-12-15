@@ -33,12 +33,12 @@ by its file and the card. Writing (the decode and verify rounds, the MTP head)
 keeps its precision either way. The load's `ignis.runtime.prompt_routes` line
 names what a load runs: `prompt activations: dense matrices bf16, shared
 expert bf16, hyper-connection mixes fp8` on the trellis file on an RTX 50
-card.
+card, and `hyper-connection mixes int8` on an RTX 30 or RTX 40 card.
 
 | Piece | Its field | Trellis file, RTX 50 or RTX PRO | Trellis file, RTX 30 or RTX 40 | NVFP4 file (RTX 50 or RTX PRO) |
 |---|---|---|---|---|
 | The routed experts' prompt products, weights and inputs in 8 bits on the integer tensor cores (W8A8) | none: `IGNIS_MOE_PREFILL=f16` [for a measurement](../contributing/testing.md) | on | on | their own NVFP4 kernels |
-| The hyper-connection mixes' two products | [`--model-prefill-hc-activations`](context-and-speculation.md) `auto` | FP8 | BF16 | FP8 |
+| The hyper-connection mixes' two products | [`--model-prefill-hc-activations`](context-and-speculation.md) `auto` | FP8 | INT8 by INT8, on copies of the mixes made at load (0.34 GB) | FP8 |
 | The dense FP8 matrices and the shared expert | [`--model-prefill-dense-activations`](context-and-speculation.md) `auto` | BF16: a speed option | BF16: INT8 by INT8 only where its own field names `fp8`, which the switch does not | FP8 |
 
 Their quality price, measured on the RTX 5090 on 0.12.0's code against the
@@ -56,17 +56,21 @@ prompt:
 | W8A8 experts, the dense matrices and the mixes on FP8 | trellis | 1.053x, -0.23 | 1.002x, -0.07 | no |
 | W8A8 experts and the dense matrices INT8 by INT8 | trellis | 1.041x, -0.16 | 0.998x, +0.01 | yes |
 | W8A8 experts, the dense matrices and the shared expert INT8 by INT8 | trellis | 1.049x, -0.20 | 1.007x, -0.05 | yes |
-| W8A8 experts and the mixes INT8 by INT8 | trellis | 1.090x, -0.40 | 1.002x, -0.02 | no |
-| every piece INT8 by INT8 | trellis | 1.130x, -0.59 | 1.010x, -0.15 | no |
+| W8A8 experts and the mixes INT8 by INT8: **the default on an RTX 30 or RTX 40 card** | trellis | 1.018x, -0.01 | 1.011x, -0.02 | yes |
+| W8A8 experts, the mixes and the dense matrices INT8 by INT8 | trellis | 1.049x, -0.14 | 1.004x, -0.08 | yes |
+| every piece INT8 by INT8 | trellis | 1.055x, -0.20 | 1.004x, -0.13 | no |
 | the dense matrices, the shared expert and the mixes on FP8: **the default** | NVFP4 | 1.041x, -0.15 | 0.997x, -0.08 | yes |
 
 So on the trellis file the dense matrices stay a speed option: alone they
 are within the rule, but not beside the experts that are on by default. On an
-RTX 30 or RTX 40 card the mixes keep BF16 and the dense matrices are off: on
-INT8 the mixes are past the rule alone, and the dense matrices with the shared
-expert, inside it, wrote 5% slower on a rented RTX 3090 for a first token 25
-to 28% sooner, their copies taking the experts' fixed places
-([the measure](../../findings/2026-12-15-qwen4-35b-a3bs-prompt-read-on-an-rtx-3090-the-portable-products-tiles-and-each-int8-piece.md)).
+RTX 30 or RTX 40 card the mixes run INT8 by INT8 from 0.12.0, their up
+product's activations coded after a rotation that holds them inside the rule
+([the experiment](../../findings/2026-12-15-qwen4-35b-a3bs-int8-prompt-pieces-lose-their-quality-in-codes-of-the-values-themselves-a-128-wide-hadamard-first-holds-it.md)),
+and the dense matrices are off: with the shared expert they wrote 5% slower on
+a rented RTX 3090 for a first token 25 to 28% sooner, their copies taking the
+experts' fixed places
+([the measure](../../findings/2026-12-15-qwen4-35b-a3bs-prompt-read-on-an-rtx-3090-the-portable-products-tiles-and-each-int8-piece.md)),
+and beside the INT8 mixes the prompt reads 1.055x, past the rule: their own codes are not rotated.
 
 What they gain, by the kernels alone on the RTX 5090 at a 65,536-token
 prompt: the W8A8 experts 611 ms of expert products instead of 1,233 ms; the

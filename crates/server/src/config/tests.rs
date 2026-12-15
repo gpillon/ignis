@@ -960,7 +960,8 @@ fn qwen4_routes(config: &Config, experts: ClassSet) -> (PrefillDenseActivations,
 /// file's prompt reads its dense products on BF16 activations and an NVFP4
 /// file's on 8-bit ones (the card's format), and both hand the
 /// hyper-connection mixes `auto`, which the leaf runs FP8 on compute
-/// capability 12 and BF16 below it; the codes are the ones the leaf reads.
+/// capability 12 and, from GitHub #971, INT8 on 8 to 11; the codes are the
+/// ones the leaf reads.
 #[test]
 fn the_default_set_is_hc_auto_on_both_files_and_dense_8_bit_on_nvfp4_alone() {
     let defaults = config(&[]);

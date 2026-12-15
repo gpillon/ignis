@@ -235,26 +235,48 @@ Matrix fp8_matrix(const std::vector<uint8_t> &payload, int rows, int cols) {
 }
 
 // #942's W8 rule, restated.
-Matrix int8_matrix(const std::vector<uint8_t> &payload, int rows, int cols) {
+// GitHub #971, the rotation of hc_prompt8_quant.cuh restated: `n` values in blocks of 128, each block times
+// the 128-wide Hadamard matrix by the in-place transform, every sum and difference one fp32 operation.
+void hadamard128(float *v, int n) {
+  for (int block = 0; block + 128 <= n; block += 128) {
+    float *p = v + block;
+    for (int len = 1; len < 128; len <<= 1) {
+      for (int i = 0; i < 128; i += 2 * len) {
+        for (int j = i; j < i + len; ++j) {
+          const float a = p[j], b = p[j + len];
+          p[j] = a + b;
+          p[j + len] = a - b;
+        }
+      }
+    }
+  }
+}
+
+// `rotated` (GitHub #971, mix_up's copy): W8's rule on each row rotated, its scale over 128; a row holding a
+// NaN code is the rule's NaN row whatever its rotated values.
+Matrix int8_matrix(const std::vector<uint8_t> &payload, int rows, int cols, bool rotated = false) {
   const Matrix f = fp8_matrix(payload, rows, cols);
   Matrix m;
   m.rows = rows;
   m.cols = cols;
   m.codes.resize(static_cast<std::size_t>(rows) * cols);
   m.scale.resize(rows);
+  std::vector<float> row(cols);
   for (int r = 0; r < rows; ++r) {
     float amax = 0.0F;
     bool nan = false;
     for (int c = 0; c < cols; ++c) {
-      const float v = static_cast<float>(e4m3_value(f.codes[static_cast<std::size_t>(r) * cols + c]));
-      nan = nan || v != v;
-      amax = std::max(amax, std::fabs(v));
+      row[c] = static_cast<float>(e4m3_value(f.codes[static_cast<std::size_t>(r) * cols + c]));
+      nan = nan || row[c] != row[c];
     }
+    if (rotated) hadamard128(row.data(), cols);
+    for (int c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(row[c]));
     const bool live = !nan && amax > 0.0F;
     const float to_q = live ? 127.0F / amax : 0.0F;
     m.scale[r] = live ? (amax / 127.0F) * f.scale[r] : nan ? std::nanf("") : 0.0F;
+    if (rotated) m.scale[r] *= 1.0F / 128.0F;
     for (int c = 0; c < cols; ++c) {
-      const float v = static_cast<float>(e4m3_value(f.codes[static_cast<std::size_t>(r) * cols + c]));
+      const float v = row[c];
       const long q = live ? std::lrint(v * to_q) : 0;
       m.codes[static_cast<std::size_t>(r) * cols + c] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(q, -127L, 127L)));
     }
@@ -283,6 +305,22 @@ void quantize_row(const float *x, int n, PromptEightBit f, uint8_t *codes, float
     const float inverse = amax >= min_amax ? 448.0F / amax : 0.0F;
     for (int i = 0; i < n; ++i) codes[i] = __nv_cvt_float_to_fp8(x[i] * inverse, __NV_SATFINITE, __NV_E4M3);
   }
+}
+
+// The up product's activations: INT8's codes are of the row rotated (GitHub #971), FP8's of the row itself.
+void quantize_act(const float *x, int n, PromptEightBit f, uint8_t *codes, float &scale) {
+  if (f != PromptEightBit::Int8) return quantize_row(x, n, f, codes, scale);
+  bool finite = true;
+  for (int i = 0; i < n; ++i) finite = finite && std::fabs(x[i]) <= 3.402823466e38F;
+  std::vector<float> rotated(x, x + n);
+  hadamard128(rotated.data(), n);
+  if (!finite) {
+    // The rule's row of an Inf or a NaN: codes 0, scale NaN, whatever its rotated values.
+    std::fill(codes, codes + n, static_cast<uint8_t>(0));
+    scale = std::nanf("");
+    return;
+  }
+  quantize_row(rotated.data(), n, f, codes, scale);
 }
 
 double code_value(uint8_t q, PromptEightBit f) {
@@ -433,6 +471,17 @@ void weights_case(const Weights &w) {
   check(codes == want.codes, "edge rows' INT8 codes are the W8 rule's (zero codes for the zero and the NaN row)");
   check(scales[0] == 0.0F && std::isnan(scales[1]) && scales[2] == want.scale[2],
         "edge rows' INT8 scales: 0 for a zero row, NaN for a NaN row");
+  // GitHub #971: the same rows rotated (mix_up's copy), and a width the rotation refuses.
+  check(h8::int8_weights(d_payload, rows, cols, out, nullptr, true), "int8_weights rotates a 3 x 256 matrix");
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const Matrix turned = int8_matrix(payload, rows, cols, true);
+  const auto turned_codes = download<uint8_t>(out, static_cast<std::size_t>(rows) * cols);
+  const auto turned_scales = download<float>(static_cast<uint8_t *>(out) + h8::int8_scales_offset(rows, cols), rows);
+  check(turned_codes == turned.codes && turned.codes != want.codes,
+        "edge rows' rotated INT8 codes are the rule's on the rotated rows, and not the plain copy's");
+  check(turned_scales[0] == 0.0F && std::isnan(turned_scales[1]) && turned_scales[2] == turned.scale[2],
+        "edge rows' rotated INT8 scales: 0 for a zero row, NaN for a NaN row, a 128th of the rotated row's");
+  check(!h8::int8_weights(d_payload, rows * 2, cols / 2, out, nullptr, true), "int8_weights rotates no matrix of 128 inputs");
   cudaFree(d_payload);
   cudaFree(out);
 }
@@ -633,7 +682,7 @@ void up_oracle(const Weights &w, PromptEightBit f, int rows) {
     for (int k = 0; k < kRank; ++k) a[k] = bf16_value(in.act[static_cast<std::size_t>(t) * kRank + k]);
     std::vector<uint8_t> codes(kRank);
     float a_scale = 0.0F;
-    quantize_row(a.data(), kRank, f, codes.data(), a_scale);
+    quantize_act(a.data(), kRank, f, codes.data(), a_scale);
     for (int n : sample(kWidth, 256)) {
       const Ref ref = chain_ref(
           kRank, 1, [&](int k) { return code_value(codes[k], f); }, [&](int k) { return m.value(n, k, f); },
@@ -846,7 +895,7 @@ void reference_mix(const Weights &w, PromptEightBit f, const std::vector<uint16_
   }
   std::vector<uint8_t> act_codes(kRank);
   float act_scale = 0.0F;
-  quantize_row(act.data(), kRank, f, act_codes.data(), act_scale);
+  quantize_act(act.data(), kRank, f, act_codes.data(), act_scale);
   x.assign(kHidden, 0.0);
   terms.assign(kHidden, 0.0);
   for (int h = 0; h < kHidden; ++h) {
@@ -1187,7 +1236,7 @@ std::vector<uint8_t> coded_rows(const std::vector<uint16_t> &act, int rows, Prom
     for (int k = 0; k < kRank; ++k) v[k] = bf16_value(act[static_cast<std::size_t>(t) * kRank + k]);
     uint8_t *row = out.data() + static_cast<std::size_t>(t) * kRank * 2;
     float scale = 0.0F;
-    quantize_row(v.data(), kRank, f, row, scale);
+    quantize_act(v.data(), kRank, f, row, scale);
     std::memcpy(row + kRank, &scale, sizeof(scale));
   }
   return out;
@@ -1984,13 +2033,13 @@ int main() {
   w.down8 = fp8_matrix(w.down_payload, kRank, kWidth);
   w.up8 = fp8_matrix(w.up_payload, kWidth, kRank);
   w.down_i8 = int8_matrix(w.down_payload, kRank, kWidth);
-  w.up_i8 = int8_matrix(w.up_payload, kWidth, kRank);
+  w.up_i8 = int8_matrix(w.up_payload, kWidth, kRank, true);
   w.d_down = upload(w.down_payload);
   w.d_up = upload(w.up_payload);
   w.d_down_i8 = device_bytes(h8::int8_bytes(kRank, kWidth));
   w.d_up_i8 = device_bytes(h8::int8_bytes(kWidth, kRank));
   check(h8::int8_weights(w.d_down, kRank, kWidth, w.d_down_i8, nullptr) &&
-            h8::int8_weights(w.d_up, kWidth, kRank, w.d_up_i8, nullptr),
+            h8::int8_weights(w.d_up, kWidth, kRank, w.d_up_i8, nullptr, true),
         "int8_weights takes both mixes' shapes");
   cuda_ok(cudaDeviceSynchronize(), "int8 weights");
   w.norm = random_bf16(kWidth, 0.2, 1);

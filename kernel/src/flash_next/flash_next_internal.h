@@ -472,9 +472,11 @@ enum class PromptEightBit : int32_t { Off = 0, Fp8 = 1, Int8 = 2 };
 // ignis_prefill_hc_activations: the load option's, or the one the measurement switch
 // IGNIS_PREFILL_HC_ACTIVATIONS names where it is set), the dense products' route (`dense_fp8`,
 // `dense_int8`: prompt_route_is_fp8, prompt_route_is_int8) and the card's compute capability major.
-// FOLLOW takes the dense products' format; AUTO FP8 on compute capability 12 and BF16 below it,
-// whatever the dense products take; BF16, FP8 and INT8 are named (hc_prompt_format_named). Off past
-// AUTO, a code the load refuses first.
+// FOLLOW takes the dense products' format; AUTO FP8 on compute capability 12 and, from GitHub #971, INT8
+// on 8 to 11 (the RTX 30 and RTX 40 cards, where the FP8 MMA is not: the up product's activations coded
+// rotated, hc_prompt8_quant.cuh, hold the prompt's KLD inside the quality rule), whatever the dense products
+// take, and BF16 on a card whose capability it cannot read or does not know; BF16, FP8 and INT8 are named
+// (hc_prompt_format_named). Off past AUTO, a code the load refuses first.
 inline PromptEightBit hc_prompt_format(uint32_t code, bool dense_fp8, bool dense_int8, int compute_major) {
   switch (code) {
     case IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW:
@@ -484,7 +486,9 @@ inline PromptEightBit hc_prompt_format(uint32_t code, bool dense_fp8, bool dense
     case IGNIS_PREFILL_HC_ACTIVATIONS_INT8:
       return PromptEightBit::Int8;
     case IGNIS_PREFILL_HC_ACTIVATIONS_AUTO:
-      return compute_major == 12 ? PromptEightBit::Fp8 : PromptEightBit::Off;
+      return compute_major == 12                         ? PromptEightBit::Fp8
+             : compute_major >= 8 && compute_major < 12 ? PromptEightBit::Int8
+                                                        : PromptEightBit::Off;
     default:
       return PromptEightBit::Off;
   }

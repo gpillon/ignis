@@ -82,8 +82,9 @@ From 0.12.0: Qwen4-35B-A3B was started with
 `--model-prefill-hc-activations fp8` on a card other than an RTX 50 or RTX PRO
 card (compute capability 12.0), or on one under `IGNIS_SM120A_ROUTES=0`,
 whose FP8 tensor cores the hyper-connection mixes' 8-bit products run on. The
-load is refused before it serves. Unset the option, or name `auto` or `bf16`:
-the mixes then take BF16 on such a card. The same refusal starting
+load is refused before it serves. Unset the option or name `auto`, which on
+an RTX 30 or RTX 40 card multiplies INT8 by INT8, or name `bf16`. The same
+refusal starting
 `IGNIS_PREFILL_HC_ACTIVATIONS=fp8` names the measurement switch instead
 ([the switch](contributing/testing.md)). On the 27B and Flash-Next a named
 value is refused before the load, naming the option and the model.

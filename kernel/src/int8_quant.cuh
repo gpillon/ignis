@@ -7,9 +7,10 @@
 //        the row's BF16 scale; a row of zeros codes 0 and scale 0, a row holding a NaN code codes 0
 //        and scale NaN.
 // The dense prefill's row-scale matrices (dense_prefill.cu), the hyper-connection mixes' INT8
-// products (flash_next/hc_prompt8_quant.cuh, flash_next/hc_prompt8_int8.cu) and the routed experts'
-// W8A8 prefill (moe_prefill_w8a8.cu: a row's 128-input groups, every input finite) take it; the tests
-// restate it on the host.
+// products (flash_next/hc_prompt8_quant.cuh, flash_next/hc_prompt8_int8.cu; from GitHub #971 the up
+// product's rows of activations and of weights are rotated first, a 128-wide Hadamard) and the routed
+// experts' W8A8 prefill (moe_prefill_w8a8.cu: a row's 128-input groups, rotated too, every input finite)
+// take it; the tests restate it on the host.
 #pragma once
 
 namespace ignis_int8 {

@@ -12,7 +12,10 @@
 //          block scales: the 838-class rate with fp32 accumulation). The sm_120a set alone.
 //   INT8   INT8 activations (scale amax / 127, #942's A8 rule) by INT8 weights converted from the
 //          FP8 payload per row (int8_weights: #942's W8 rule), on the s8 x s8 -> s32 MMA, full rate on
-//          RTX 30, RTX 40 and RTX 50 cards: every architecture the build holds.
+//          RTX 30, RTX 40 and RTX 50 cards: every architecture the build holds. GitHub #971: mix_up's
+//          activations are coded rotated, each half of a row's rank values times the 128-wide Hadamard
+//          matrix, and its copy is of its rows rotated the same way, its scales over 128 (quant.cuh's
+//          hadamard128_warp, int8_weights' `rotated`): the same sum, the product's chain below as it was.
 //
 // The chain of an output, whatever the call's rows, tiles, split or the device's SM count:
 //   down   K in kSegments fixed sub-segments of width / kSegments (each stream's halves); acc_j the
@@ -235,6 +238,11 @@ std::size_t int8_scales_offset(int32_t rows, int32_t cols);
 std::size_t int8_bytes(int32_t rows, int32_t cols);
 // Converts `payload` (the FP8 row-scale layout: codes, BF16 scales at the next 256 bytes) into `out`
 // (int8_bytes, 16-byte aligned) on `stream`. False (nothing launched) on a shape it refuses.
-bool int8_weights(const void *payload, int32_t rows, int32_t cols, void *out, cudaStream_t stream);
+// GitHub #971, `rotated` (mix_up's copy, a matrix of the up product's rank inputs alone): W8's rule on each
+// row rotated as the up product's INT8 activations are (hc_prompt8_quant.cuh: its 256 values in halves of
+// 128, each half times the 128-wide Hadamard matrix, every stage's sums and differences one fp32
+// operation), amax and codes of the rotated values, w_scale = ((amax / 127) * bf16_scale) / 128.
+bool int8_weights(const void *payload, int32_t rows, int32_t cols, void *out, cudaStream_t stream,
+                  bool rotated = false);
 
 }  // namespace ignis::flash_next::hc_prompt8

@@ -374,10 +374,11 @@ __global__ void __launch_bounds__(UpTile::THREADS, 1) hc8_up_reference_kernel(co
     float amax = 0.0F;
     bool finite = true;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      amax = fmaxf(amax, fabsf(v[i]));
-      finite = finite && finite_value(v[i]);
-    }
+    for (int i = 0; i < 8; ++i) finite = finite && finite_value(v[i]);
+    // GitHub #971: INT8's codes are the rotated values' (hc_prompt8_quant.cuh).
+    if constexpr (kInt8) hadamard128_warp(v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, m));
     finite = __all_sync(0xFFFFFFFFU, finite);

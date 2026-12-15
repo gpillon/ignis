@@ -158,6 +158,7 @@ cuda     hc8_down_wide_kernel             kernel/src/flash_next/hc_prompt8_kerne
 mma      hc8_down_reference_kernel        kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_down_kernel
 mma      hc8_up_reference_kernel          kernel/src/flash_next/hc_prompt8_reference.cuh # #943: the frozen oracle of hc8_up_kernel
 cuda     hc8_int8_weights_kernel          kernel/src/flash_next/hc_prompt8_int8.cu    # #943: the INT8 copy of an FP8 row-scale matrix
+cuda     hc8_int8_weights_rotated_kernel  kernel/src/flash_next/hc_prompt8_int8.cu    # #971: mix_up's INT8 copy, of its rows rotated
 cuda     out_paired_f6_kernel             kernel/src/flash_next/gdn_decode.cu   # #881: the GDN output projection on the form
 cuda     score_f6_kernel                  kernel/src/flash_next/draft_vocab.cu  # #881: the draft vocabulary's head rows on the form
 

@@ -224,7 +224,7 @@ fn each_proven_solo_width_gives_the_served_cut_s_bits() {
         (PrefillDenseActivations::Bf16, follow, KvFormat::Bf16),
         // The served KV under each route of the dense products and the mixes: the trellis file's default, BF16
         // products with the mixes' own default (FP8 on compute capability 12, the RTX 5090's and the 16 GB
-        // class's; BF16 below it, as they follow BF16 products); FP8 products and mixes (the NVFP4 file's
+        // class's; INT8 on 8 to 11, from GitHub #971; `follow` is their BF16); FP8 products and mixes (the NVFP4 file's
         // default, the trellis file's speed option); INT8 (the products' 8-bit route below compute capability 12).
         (PrefillDenseActivations::Bf16, auto, KvFormat::HqE8_2b),
         (PrefillDenseActivations::Bf16, follow, KvFormat::HqE8_2b),

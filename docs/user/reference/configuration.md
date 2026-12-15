@@ -320,7 +320,7 @@ The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices (Git
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The activations Qwen4-35B-A3B's prompt chunks feed the hyper-connection mixes' two products (GitHub #943, #944), on any chunk of more than 8 tokens, whatever `prefill_dense_activations` says: `auto`, the default, FP8 on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), where its quality was measured within the rule, and BF16 below it, where INT8's is not measured; `bf16`; `fp8`, refused by the load on a card below compute capability 12.0, by name; `int8`, INT8 by INT8 on every card, on copies of the mixes made once at load (0.34 GB on the VRAM plan's `trellis_dense` line). 8-bit moves the prompt's bits; the decode and verify rounds and the MTP head keep BF16 either way. The 27B and Flash-Next refuse a named value.
+The activations Qwen4-35B-A3B's prompt chunks feed the hyper-connection mixes' two products (GitHub #943, #944), on any chunk of more than 8 tokens, whatever `prefill_dense_activations` says: `auto`, the default, FP8 on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards) and INT8 by INT8 on one of 8.0 to 11 (the RTX 30 and RTX 40 cards, GitHub #971), each where its quality was measured within the rule; `bf16`; `fp8`, refused by the load on a card below compute capability 12.0, by name; `int8`, INT8 by INT8 on every card, on copies of the mixes made once at load (0.34 GB on the VRAM plan's `trellis_dense` line). 8-bit moves the prompt's bits; the decode and verify rounds and the MTP head keep BF16 either way. The 27B and Flash-Next refuse a named value.
 
 ### `model.prefill_attention_pairs`
 

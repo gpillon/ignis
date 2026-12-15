@@ -607,8 +607,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   products (GitHub #943, from 0.12.0), the comparison a speed or quality
   measurement of that piece alone needs. Set, it wins over the mixes' own
   field, `--model-prefill-hc-activations` (GitHub #944), which decides where
-  it is unset (`auto` by default: FP8 on compute capability 12.0, BF16 below
-  it). `bf16` holds them at BF16 whatever the field says; `fp8` takes FP8, on
+  it is unset (`auto` by default: FP8 on compute capability 12.0, INT8 on 8.0
+  to 11). `bf16` holds them at BF16 whatever the field says; `fp8` takes FP8, on
   a card that holds the FP8 kernels (compute capability 12.0, and not under
   `IGNIS_SM120A_ROUTES=0`; elsewhere the load is refused, naming the
   variable); `int8` takes INT8, on every card, on the INT8 copies of the

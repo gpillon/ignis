@@ -333,9 +333,11 @@ pub enum PrefillHcActivations {
     /// card.
     Int8,
     /// The field's default: FP8 on compute capability 12, where the prompt
-    /// stayed within #866's rule with it on (1.010x KLD alone), and BF16
-    /// below it, where INT8 is unmeasured. The leaf decides from the card,
-    /// and keeps BF16 on one without the FP8 MMA's image.
+    /// stayed within #866's rule with it on (1.010x KLD alone), and, from
+    /// GitHub #971, INT8 on 8 to 11 (the RTX 30 and RTX 40 cards), within
+    /// the rule since the up product's activations are coded rotated. The
+    /// leaf decides from the card, and keeps BF16 on one without the
+    /// format's image.
     Auto,
 }
 

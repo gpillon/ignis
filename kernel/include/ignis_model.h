@@ -394,8 +394,9 @@ enum ignis_prefill_hc_activations {
   /* INT8 by INT8 on INT8 copies of the mixes the load makes (the reservations'
    * trellis_dense_bytes), on every card. */
   IGNIS_PREFILL_HC_ACTIVATIONS_INT8 = 3,
-  /* By the card: FP8 on compute capability 12, BF16 below it; BF16 on a card with no image of the
-   * FP8 MMA, refusing nothing. */
+  /* By the card: FP8 on compute capability 12; from GitHub #971 INT8 by INT8 on 8 to 11 (the RTX 30
+   * and RTX 40 cards), on the INT8 copies INT8 names, BF16 before it; BF16 on a card with no image
+   * of the format's kernels, refusing nothing. */
   IGNIS_PREFILL_HC_ACTIVATIONS_AUTO = 4,
 };
 

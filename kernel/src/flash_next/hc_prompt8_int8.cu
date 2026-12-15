@@ -56,6 +56,47 @@ __global__ void __launch_bounds__(kConvertThreads) hc8_int8_weights_kernel(const
   }
 }
 
+// GitHub #971: the same of mix_up, whose product's activations are coded rotated (hc_prompt8_quant.cuh's
+// hadamard128_warp): each row's kUpRank E4M3 values in halves of 128, each half rotated by the same
+// transform (thread i holds input i: the stages of len 1 to 16 between a warp's lanes, 32 and 64 through
+// shared memory, every pair (a, b), a the lower input, to (a + b, a - b)), then W8's rule on the rotated
+// values, the row's scale over 128 (H H = 128 I). A row holding a NaN code codes 0 and scale NaN as before.
+__global__ void __launch_bounds__(kConvertThreads) hc8_int8_weights_rotated_kernel(
+    const uint8_t *__restrict__ codes, const __nv_bfloat16 *__restrict__ scales, int8_t *__restrict__ q,
+    float *__restrict__ w_scale) {
+  static_assert(kConvertThreads == kUpRank, "a thread an input");
+  __shared__ float s_stage[2][kConvertThreads];
+  __shared__ float s_max[kConvertThreads / 32];
+  const int i = static_cast<int>(threadIdx.x);
+  const size_t at = static_cast<size_t>(blockIdx.x) * kUpRank + i;
+  float v = e4m3_value(codes[at]);
+  bool nan = v != v;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const float other = __shfl_xor_sync(0xFFFFFFFFU, v, d);
+    v = (i & d) != 0 ? other - v : v + other;
+  }
+#pragma unroll
+  for (int stage = 0; stage < 2; ++stage) {
+    const int d = 32 << stage;
+    s_stage[stage][i] = v;
+    __syncthreads();
+    const float other = s_stage[stage][i ^ d];
+    v = (i & d) != 0 ? other - v : v + other;
+  }
+  float mx = fabsf(v);
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFU, mx, m));
+  if ((i & 31) == 0) s_max[i >> 5] = mx;
+  nan = __syncthreads_or(nan) != 0;
+  float amax = 0.0F;
+#pragma unroll
+  for (int k = 0; k < kConvertThreads / 32; ++k) amax = fmaxf(amax, s_max[k]);
+  const ignis_int8::WeightRow wr = ignis_int8::weight_row(amax, nan, __bfloat162float(scales[blockIdx.x]));
+  if (i == 0) w_scale[blockIdx.x] = __fmul_rn(wr.w_scale, 1.0F / 128.0F);
+  q[at] = static_cast<int8_t>(ignis_int8::code(v, wr.inverse));
+}
+
 constexpr int kMaxDevices = 64;
 // Per device and format (0 FP8, 1 INT8): 0 not prepared, 1 the image is here, 2 it is not.
 std::atomic<int> g_state[2][kMaxDevices];
@@ -333,13 +374,18 @@ std::size_t int8_bytes(int32_t rows, int32_t cols) {
   return int8_scales_offset(rows, cols) + aligned256(static_cast<std::size_t>(rows) * sizeof(float));
 }
 
-bool int8_weights(const void *payload, int32_t rows, int32_t cols, void *out, cudaStream_t stream) {
+bool int8_weights(const void *payload, int32_t rows, int32_t cols, void *out, cudaStream_t stream, bool rotated) {
   if (payload == nullptr || out == nullptr || rows <= 0 || cols <= 0 || cols % 16 != 0) return false;
+  if (rotated && cols != kUpRank) return false;
   const auto *codes = static_cast<const uint8_t *>(payload);
   const auto *scales = reinterpret_cast<const __nv_bfloat16 *>(codes + aligned256(static_cast<std::size_t>(rows) * cols));
   auto *q = static_cast<int8_t *>(out);
   auto *w_scale = reinterpret_cast<float *>(static_cast<uint8_t *>(out) + int8_scales_offset(rows, cols));
-  hc8_int8_weights_kernel<<<static_cast<uint32_t>(rows), kConvertThreads, 0, stream>>>(codes, scales, cols, q, w_scale);
+  if (rotated) {
+    hc8_int8_weights_rotated_kernel<<<static_cast<uint32_t>(rows), kConvertThreads, 0, stream>>>(codes, scales, q, w_scale);
+  } else {
+    hc8_int8_weights_kernel<<<static_cast<uint32_t>(rows), kConvertThreads, 0, stream>>>(codes, scales, cols, q, w_scale);
+  }
   return true;
 }
 

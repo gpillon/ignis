@@ -239,7 +239,7 @@ int prompt8_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash
     CUDA_OK(cudaMalloc(&down, h8::int8_bytes(kRank, kWidth)));
     CUDA_OK(cudaMalloc(&up, h8::int8_bytes(kWidth, kRank)));
     if (!h8::int8_weights(set.mix_down.data, kRank, kWidth, down, stream) ||
-        !h8::int8_weights(set.mix_up.data, kWidth, kRank, up, stream)) {
+        !h8::int8_weights(set.mix_up.data, kWidth, kRank, up, stream, true)) {
       std::fprintf(stderr, "int8_weights refused the mix's shapes\n");
       return 1;
     }
@@ -437,7 +437,7 @@ int stage_bench(const ignis::flash_next::Geometry &g, std::vector<ignis::flash_n
       CUDA_OK(cudaMalloc(&down, h8::int8_bytes(kRank, kWidth)));
       CUDA_OK(cudaMalloc(&up, h8::int8_bytes(kWidth, kRank)));
       if (!h8::int8_weights(set.mix_down.data, kRank, kWidth, down, stream) ||
-          !h8::int8_weights(set.mix_up.data, kWidth, kRank, up, stream)) {
+          !h8::int8_weights(set.mix_up.data, kWidth, kRank, up, stream, true)) {
         std::fprintf(stderr, "int8_weights refused the mix's shapes\n");
         return 1;
       }

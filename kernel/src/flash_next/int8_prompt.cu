@@ -185,7 +185,8 @@ int32_t make_int8_copies(Weights &w, int32_t hidden, int32_t shared_intermediate
     if (!hc_prompt8::int8_weights(m.mix_down.data, m.mix_down.rows, m.mix_down.cols, at, stream)) ok = false;
     m.mix_down_int8 = at;
     at += mix_bytes(m.mix_down);
-    if (!ok || !hc_prompt8::int8_weights(m.mix_up.data, m.mix_up.rows, m.mix_up.cols, at, stream)) ok = false;
+    // GitHub #971: mix_up's copy is of its rows rotated, as its product's activations are coded.
+    if (!ok || !hc_prompt8::int8_weights(m.mix_up.data, m.mix_up.rows, m.mix_up.cols, at, stream, true)) ok = false;
     m.mix_up_int8 = at;
     at += mix_bytes(m.mix_up);
   });

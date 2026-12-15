@@ -139,9 +139,10 @@ once for an eighth of the instructions; and a wave's input, 16.8 MB, does not fi
 5090's 96 MiB hold it whole. The SM time for each instruction quadruples there and grows by half on the RTX 5090. Which of
 the two binds was not separated.
 
-Inferred: the mixes' loss on INT8 comes from the INT8 rule, one linear scale for a token's stream of 2,048 values from
-its largest, and not from 8 bits: the same products on FP8 read 1.010x, and the experts on INT8, a scale for every 128
-inputs, 1.0068x.
+Observed, the same day ([the experiment](2026-12-15-qwen4-35b-a3bs-int8-prompt-pieces-lose-their-quality-in-codes-of-the-values-themselves-a-128-wide-hadamard-first-holds-it.md)): the mixes' loss on INT8 is not 8 bits, the same products on FP8
+reading 1.010x, and not the down product's scale for a token's stream of 2,048 values, which costs nothing: it is the
+up product's 256 activations coded linearly, and coded after a 128-wide Hadamard, as the experts' INT8 inputs are, the
+mixes read inside the rule.
 
 ## Implications
 
@@ -150,7 +151,8 @@ inputs, 1.0068x.
 - The tile change stays: the same bytes, no VRAM, 3.3%.
 - No INT8 piece becomes a default on an RTX 30 or RTX 40 card from this evidence: the mixes are past the rule, and the
   dense set trades 5% of the writing and the experts' fixed places for the prompt.
-- The mixes on INT8 are the lever worth a quality fix: 21% alone, 0.34 GB, every expert in its place.
+- The mixes on INT8 are the lever worth a quality fix: 21% alone, 0.34 GB, every expert in its place. The experiment
+  above found it, and they are those cards' default from it; the times here are the kernels' before it.
 
 ## Limits and unknowns
 
@@ -166,5 +168,6 @@ inputs, 1.0068x.
 ## Follow-ups
 
 - [#971](https://github.com/gpillon/ignis/issues/971): which of the mixes' two products loses the quality on INT8,
-  weights or activations, and whether scales over groups of inputs bring them inside the rule.
+  weights or activations, and whether scales over groups of inputs bring them inside the rule: answered by
+  [the experiment](2026-12-15-qwen4-35b-a3bs-int8-prompt-pieces-lose-their-quality-in-codes-of-the-values-themselves-a-128-wide-hadamard-first-holds-it.md). Open: the rotated mixes timed on a card of this capability.
 - A tile for the down product that widens a weight for more tokens, if a card of that capability can time it.

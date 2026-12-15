@@ -66,9 +66,12 @@ include:
   ([`--model-prefill-dense-format int8`](../configuration/context-and-speculation.md),
   or `auto` on an RTX 30 or RTX 40 card, with 8-bit prompt activations on), the
   same line, `trellis_dense`, holds the **INT8 copies** of its dense prompt
-  matrices and shared experts, converted once at load: 1.39 GB, and from
-  0.12.0 0.34 GB more for the hyper-connection mixes' under
-  [`--model-prefill-hc-activations int8`](../configuration/context-and-speculation.md),
+  matrices and shared experts, converted once at load: 1.39 GB. From
+  0.12.0 the hyper-connection mixes' copies, 0.34 GB, are on it too where the
+  mixes run INT8 by INT8: by default on an RTX 30 or RTX 40 card, whatever the
+  dense products take, and under
+  [`--model-prefill-hc-activations int8`](../configuration/context-and-speculation.md)
+  on any card (`bf16` there gives the 0.34 GB back). They are held
   beside the
   8-bit weights the decode and verify rounds keep reading, so the KV pool and
   the expert cache have that much less (the start's

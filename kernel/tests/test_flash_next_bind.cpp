@@ -996,8 +996,9 @@ int main() {
             "the hyper-connections' 8-bit products move no line of the plan");
       // GitHub #944: the mixes' own option, prefill_hc_activations, wins over the dense option: under
       // INT8 dense products its `auto` plans the copies of the dense matrices and shared experts alone,
-      // 1,386,741,760 bytes (the mixes take FP8 on compute capability 12 and BF16 below it, neither on
-      // copies), as `bf16` does; `int8` plans the mixes' 338,247,680 under BF16 dense products and
+      // 1,386,741,760 bytes, on compute capability 12 (the mixes take FP8, on no copy), as `bf16` does on
+      // every card, and from GitHub #971 the mixes' copies with them on 8 to 11, where it takes INT8, all
+      // 1,724,989,440; `int8` plans the mixes' 338,247,680 under BF16 dense products and
       // nothing else; FOLLOW, a zeroed option's, plans all 1,724,989,440 as before; the switch, set,
       // wins over the option; a code past AUTO is refused by name.
       const auto mixes = [&](uint32_t dense, uint32_t hc, ignis_model_reservations *r) {
@@ -1026,9 +1027,17 @@ int main() {
           mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, IGNIS_PREFILL_HC_ACTIVATIONS_BF16, &by_switch);
       set_environment("IGNIS_PREFILL_HC_ACTIVATIONS", nullptr);
       const std::string five = mixes(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, 5, &odd);
-      check(auto_field == "(planned)" && field_auto.trellis_dense_bytes == 1386741760ULL &&
+      int hc_major = 0;
+      {
+        int hc_device = 0;
+        if (cudaGetDevice(&hc_device) == cudaSuccess) {
+          (void)cudaDeviceGetAttribute(&hc_major, cudaDevAttrComputeCapabilityMajor, hc_device);
+        }
+      }
+      const uint64_t auto_bytes = hc_major >= 8 && hc_major < 12 ? 1724989440ULL : 1386741760ULL;
+      check(auto_field == "(planned)" && field_auto.trellis_dense_bytes == auto_bytes &&
                 bf16_field == "(planned)" && field_bf16.trellis_dense_bytes == 1386741760ULL,
-            "prefill_hc_activations auto and bf16 under INT8 dense products plan their copies alone: \"" + auto_field +
+            "prefill_hc_activations bf16 under INT8 dense products plans their copies alone, and auto the card's: \"" + auto_field +
                 "\", " + std::to_string(field_auto.trellis_dense_bytes) + " and " +
                 std::to_string(field_bf16.trellis_dense_bytes) + " bytes");
       check(int8_field == "(planned)" && field_int8.trellis_dense_bytes == 338247680ULL &&
@@ -1044,8 +1053,9 @@ int main() {
       check(five.find("prefill_hc_activations 5") != std::string::npos,
             "a prefill_hc_activations code past auto is refused by name: got \"" + five + "\"");
       // And the format each code takes, by the dense route and the card (flash_next_internal.h's
-      // hc_prompt_format), on the cards the RTX 5090 is not: auto is FP8 on compute capability 12 alone,
-      // whatever the dense products take; the named codes refuse a card without their image.
+      // hc_prompt_format), on the cards the RTX 5090 is not: auto is FP8 on compute capability 12 and,
+      // from GitHub #971, INT8 on 8 to 11, whatever the dense products take, BF16 on a capability it
+      // cannot read (0) or does not know; the named codes refuse a card without their image.
       {
         namespace fnx = ignis::flash_next;
         using fnx::PromptEightBit;
@@ -1059,8 +1069,13 @@ int main() {
         const Row rows[] = {
             {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 12, PromptEightBit::Fp8, false},
             {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, true, 12, PromptEightBit::Fp8, false},
-            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, true, 8, PromptEightBit::Off, false},
-            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 9, PromptEightBit::Off, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, true, 8, PromptEightBit::Int8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 8, PromptEightBit::Int8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, true, false, 9, PromptEightBit::Int8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 11, PromptEightBit::Int8, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 7, PromptEightBit::Off, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 0, PromptEightBit::Off, false},
+            {IGNIS_PREFILL_HC_ACTIVATIONS_AUTO, false, false, 13, PromptEightBit::Off, false},
             {IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW, true, false, 12, PromptEightBit::Fp8, false},
             {IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW, false, true, 8, PromptEightBit::Int8, false},
             {IGNIS_PREFILL_HC_ACTIVATIONS_FOLLOW, false, false, 12, PromptEightBit::Off, false},
