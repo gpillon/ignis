@@ -286,8 +286,20 @@ fn workflow_env(workflow: &str) -> Vec<&str> {
 /// What the `linux` job's leg for `arch` gives each docker build as `key`: the
 /// workflow environment's entry that the leg names.
 fn linux_leg_list<'a>(workflow: &'a str, arch: &str, key: &str) -> &'a str {
-    let leg = workflow.split_once(&format!("          - arch: {arch}\n")).unwrap_or_else(|| panic!("the linux job has a leg for {arch}")).1;
-    let leg = leg.split("\n          - ").next().unwrap();
+    linux_named_leg_list(workflow, arch, "\"\"", key)
+}
+
+/// The same for the leg of `arch` whose `suffix` is `suffix`, as the matrix
+/// writes it: `""` for an architecture's first build, `-archs-80-120a` for
+/// the x86-64 build for another list (GitHub #953).
+fn linux_named_leg_list<'a>(workflow: &'a str, arch: &str, suffix: &str, key: &str) -> &'a str {
+    let leg = workflow
+        .split(&format!("          - arch: {arch}\n"))
+        .skip(1)
+        .map(|leg| leg.split("\n          - ").next().unwrap())
+        .map(|leg| leg.split("\n    name: ").next().unwrap())
+        .find(|leg| leg.lines().any(|line| line.strip_prefix("            suffix: ") == Some(suffix)))
+        .unwrap_or_else(|| panic!("the linux job has a leg for {arch} with the suffix {suffix}"));
     let name = leg
         .lines()
         .find_map(|line| line.strip_prefix(&format!("            {key}: ")))
@@ -306,6 +318,8 @@ fn linux_leg_list<'a>(workflow: &'a str, arch: &str, key: &str) -> &'a str {
 /// Containerfile, from the build argument. Both docker builds pass it: they
 /// are one compile only while their build arguments are the same (ADR 0032),
 /// and the runtime image would otherwise be a second, `120a`-only, build.
+/// The x86-64 Linux build is made a second time for 8.0 and 12.0 (#953), from
+/// a list of its own: the first build's stays `86;120a`.
 #[test]
 fn the_release_builds_every_artifact_for_86_and_120a_and_the_arm64_ones_for_121a() {
     let workflow = read(&repo().join(".github/workflows/release.yml"));
@@ -319,6 +333,7 @@ fn the_release_builds_every_artifact_for_86_and_120a_and_the_arm64_ones_for_121a
     assert_eq!(passing, docker_builds, "every docker build in release.yml passes CUDA_ARCHITECTURES from the workflow's list");
     assert_eq!(linux_leg_list(&workflow, "amd64", "architectures"), "\"86;120a\"");
     assert_eq!(linux_leg_list(&workflow, "arm64", "architectures"), "\"121a\"");
+    assert_eq!(linux_named_leg_list(&workflow, "amd64", "-archs-80-120a", "architectures"), "\"80;120a\"");
     // The Windows leaf cache: a build directory for another list restored
     // under an exact key would be compiled again on every run, and never saved.
     let key = workflow.lines().find(|line| line.trim_start().starts_with("key: kernel-")).expect("release.yml caches kernel/build");
@@ -353,6 +368,11 @@ fn the_release_check_requires_its_architectures_whatever_the_build_list() {
         assert!(workflow.contains(&format!("            required: {entry}\n")), "the {arch} leg is held to {entry}, not to its build's list");
         assert_eq!(linux_leg_list(&workflow, arch, "required"), list);
     }
+    assert!(
+        workflow.contains("            required: IGNIS_CUDA_REQUIRED_ARCHITECTURES_80\n"),
+        "the 80;120a leg is held to IGNIS_CUDA_REQUIRED_ARCHITECTURES_80, not to its build's list"
+    );
+    assert_eq!(linux_named_leg_list(&workflow, "amd64", "-archs-80-120a", "required"), "\"80;120a\"");
     let containerfile = read(&repo.join("Containerfile"));
     assert!(containerfile.lines().any(|line| line == "ARG CUDA_REQUIRED_ARCHITECTURES="), "the Containerfile's requirement has an empty default");
     for (recipe, text, required) in [

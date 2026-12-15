@@ -143,7 +143,8 @@ You can add models of your own with an
   ([Install](install.md)). From 0.12.0 the archive and the image exist for
   arm64 Linux too, for the DGX Spark alone.
 - **Driver.** The host's NVIDIA driver must support the CUDA major version the
-  build was compiled with (the Linux tarball needs the CUDA 13 runtime). The
+  build was compiled with (a Linux tarball before 0.12.0 also needs the CUDA
+  13 runtime). The
   container image carries no driver; the container runtime injects the
   host's.
 - **Host RAM.** Flash-Next needs about 46-47 GB of available RAM on a 32 GB

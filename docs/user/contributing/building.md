@@ -79,7 +79,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File kernel\build.ps1
 ```
 
 `86;120a` adds Ampere (RTX 30). The sm_86 machine code also runs on Ada
-(RTX 40), and `89;120a` adds Ada alone. Each list keeps an arch-specific
+(RTX 40), and `89;120a` adds Ada alone. `80;120a` adds compute capability
+8.0, which from 0.12.0 the catalog reads as Ampere; its sm_80 code also runs on
+the RTX 30 and RTX 40, outside the full-rate rule below, which reads sm_86
+code alone. From 0.12.0 the release builds the Linux tarball and the image
+for `80;120a` too, beside the `86;120a` ones and apart from them
+([Install](../start/install.md)): nvcc compiles the same kernels to more
+instructions for sm_80 than for sm_86, so the two lists are not one build. From 0.12.0 `.github/workflows/image-architectures.yml` builds
+and publishes the container image for a list the release does not build, or
+for a branch before it is merged, as
+`ghcr.io/gpillon/ignis:archs-<list>` (the list's `;` as `-`): run by hand with
+the list, or by a push to a branch under `image/`, which builds `80;120a`. Each list keeps an arch-specific
 Blackwell entry such as `120a`: the NVFP4 W4A4 prefill GEMMs, the block-scaled
 FP8 kernels and Flash-Next's decode clusters and staged kernel compile for that
 entry alone, and so do three vendored kernels that declare more than 48 KiB of

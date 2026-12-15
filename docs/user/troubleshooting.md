@@ -131,8 +131,8 @@ can still fetch models: `ignis-server model download <id>`
 
 The driver's CUDA major version is lower than the build's runtime. A lower
 minor version is fine; a lower major is refused. Update the NVIDIA driver on
-the host. The Linux tarball also needs the CUDA 13 runtime installed
-([Install](start/install.md#release-archives)).
+the host. A Linux tarball before 0.12.0 also needs the CUDA 13 runtime
+installed ([Install](start/install.md#release-archives)).
 
 ### The server starts but the text is placeholder and every reply ends with `finish_reason: "length"`
 

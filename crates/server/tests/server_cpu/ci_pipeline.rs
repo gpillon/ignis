@@ -3,7 +3,9 @@
 //! before the tests pass; the CPU-only suite runs as shards whose count the
 //! matrix and the shard script agree on; the Linux build compiles the kernel
 //! leaf in a layer of its own, once per architecture on that architecture's
-//! own runner (GitHub #965); a tag with a prerelease part is published as a
+//! own runner (GitHub #965), and its tarball carries the CUDA runtime, its
+//! binaries started from it on a runner with no CUDA before it is uploaded
+//! (#965); a tag with a prerelease part is published as a
 //! GitHub prerelease, never `latest` (GitHub #808); a tag's release notes name
 //! every format the catalog's models ship in (GitHub #841).
 //!
@@ -143,28 +145,42 @@ fn the_builds_run_beside_the_tests_and_whatever_publishes_waits_for_them() {
 /// each leg on a runner of its own architecture, so that the two compile at
 /// the same time: never one build step asked for both platforms, which builds
 /// one after the other, the foreign one emulated. Neither leg waits for the
-/// other or lets its failure through, and only one keeps its layers in the
-/// Actions cache, which has no room for two (the workflow's comment).
+/// other or lets its failure through, and arm64 keeps no layers in the
+/// Actions cache, which has no room for a second architecture's (the
+/// workflow's comment). GitHub #953: x86-64 is built a second time, for
+/// `80;120a`, as a leg named apart by its `suffix`, with a cache scope of its
+/// own.
 #[test]
 fn each_architecture_of_the_linux_build_compiles_beside_the_other_on_its_own_runner() {
     let workflow = workflow();
     let linux = job(jobs(&workflow), "linux");
     let legs: Vec<&Mapping> = matrix_list(linux, "include").into_iter().map(|leg| leg.as_mapping().expect("a leg is a mapping")).collect();
     let value = |leg: &Mapping, key: &str| text(leg, key).unwrap_or_else(|| panic!("a leg names its `{key}`: {leg:?}")).to_owned();
-    let built: Vec<[String; 4]> = legs.iter().map(|leg| ["arch", "runner", "target", "archive"].map(|key| value(leg, key))).collect();
+    let built: Vec<[String; 5]> = legs.iter().map(|leg| ["arch", "suffix", "runner", "target", "archive"].map(|key| value(leg, key))).collect();
     assert_eq!(
         built,
         [
-            ["amd64", "ubuntu-latest", "x86_64-unknown-linux-gnu", "linux-x86_64"],
-            ["arm64", "ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "linux-aarch64"],
+            ["amd64", "", "ubuntu-latest", "x86_64-unknown-linux-gnu", "linux-x86_64"],
+            ["arm64", "", "ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "linux-aarch64"],
+            ["amd64", "-archs-80-120a", "ubuntu-latest", "x86_64-unknown-linux-gnu", "linux-x86_64-archs-80-120a"],
         ]
     );
+    assert_eq!(text(linux, "name"), Some("linux (${{ matrix.arch }}${{ matrix.suffix }})"), "each leg's job has a name of its own");
     assert_eq!(text(linux, "runs-on"), Some("${{ matrix.runner }}"));
     assert_eq!(needs(linux), ["version"], "a build waits for nothing but its name");
     assert!(get(linux, "continue-on-error").is_none(), "a red leg fails the build");
     let strategy = get(linux, "strategy").and_then(Value::as_mapping).unwrap();
     assert!(get(strategy, "max-parallel").is_none(), "the legs run at the same time");
-    assert_eq!(legs.iter().filter(|leg| !value(leg, "cache").is_empty()).count(), 1, "one architecture's layers are in the Actions cache");
+    let caches: Vec<[String; 2]> = legs.iter().map(|leg| ["arch", "cache"].map(|key| value(leg, key))).collect();
+    assert_eq!(
+        caches,
+        [
+            ["amd64", "type=gha,scope=linux-cuda"],
+            ["arm64", ""],
+            ["amd64", "type=gha,scope=linux-cuda-archs-80-120a"],
+        ],
+        "one architecture's layers are in the Actions cache, each x86-64 build's under its own scope"
+    );
 
     let builds: Vec<&Mapping> = steps(linux)
         .into_iter()
@@ -199,7 +215,10 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// prerelease, and the images' archives are not: each downloads by a pattern
 /// that matches the first alone. The `image` job downloads the images' and
 /// joins every architecture the `linux` job builds. A run that does not
-/// publish joins them too, without the login or the push (GitHub #965).
+/// publish joins them too, without the login or the push (GitHub #965). The
+/// `80;120a` build's archive is published with the others, and its image is
+/// in no index: read back on every run, and pushed in the step that pushes
+/// the index, to each of its tags with the build's suffix (GitHub #953).
 #[test]
 fn what_every_build_uploads_is_published() {
     let workflow = workflow();
@@ -216,12 +235,14 @@ fn what_every_build_uploads_is_published() {
     for upload in ["linux", "windows"].into_iter().flat_map(|name| inputs(name, "actions/upload-artifact@")) {
         match text(upload, "name").expect("an upload is named") {
             "${{ matrix.archive }}" => archives.extend(legs.iter().map(|leg| text(leg, "archive").unwrap().to_owned())),
-            "image-oci-${{ matrix.arch }}" => images.extend(legs.iter().map(|leg| format!("image-oci-{}", text(leg, "arch").unwrap()))),
+            "image-oci-${{ matrix.arch }}${{ matrix.suffix }}" => {
+                images.extend(legs.iter().map(|leg| format!("image-oci-{}{}", text(leg, "arch").unwrap(), text(leg, "suffix").unwrap())))
+            }
             name => archives.push(name.to_owned()),
         }
     }
-    assert_eq!(archives, ["linux-x86_64", "linux-aarch64", "windows-x86_64"]);
-    assert_eq!(images, ["image-oci-amd64", "image-oci-arm64"]);
+    assert_eq!(archives, ["linux-x86_64", "linux-aarch64", "linux-x86_64-archs-80-120a", "windows-x86_64"]);
+    assert_eq!(images, ["image-oci-amd64", "image-oci-arm64", "image-oci-amd64-archs-80-120a"]);
     let downloads = |name: &str| -> String {
         let [download] = inputs(name, "actions/download-artifact@")[..] else { panic!("the {name} job downloads once") };
         text(download, "pattern").unwrap_or_else(|| panic!("the {name} job downloads by pattern")).to_owned()
@@ -249,9 +270,24 @@ fn what_every_build_uploads_is_published() {
         .expect("the image job joins the images");
     assert!(get(join, "if").is_none(), "on every run");
     let script = text(join, "run").unwrap();
-    let architectures: Vec<&str> = legs.iter().map(|leg| text(leg, "arch").unwrap()).collect();
+    let architectures: Vec<&str> = legs.iter().filter(|leg| text(leg, "suffix") == Some("")).map(|leg| text(leg, "arch").unwrap()).collect();
     let every = format!("for arch in {}; do\n", architectures.join(" "));
     assert_eq!(script.matches(&every).count(), 2, "joined and read back for each of {architectures:?}: {script}");
+
+    let named: Vec<&str> = legs.iter().filter_map(|leg| text(leg, "suffix")).filter(|suffix| !suffix.is_empty()).collect();
+    assert_eq!(named, ["-archs-80-120a"], "one build is named apart");
+    let read = steps(image)
+        .into_iter()
+        .find(|step| text(step, "name") == Some("Read the image built for 80;120a"))
+        .expect("the image job reads the 80;120a image back");
+    assert!(get(read, "if").is_none(), "on every run");
+    let script = text(read, "run").unwrap();
+    assert!(script.contains("tar -xf image-oci-amd64-archs-80-120a/ignis-image.tar -C archs-80-120a\n"), "the 80;120a image is unpacked from its own artifact: {script}");
+    assert!(!text(join, "run").unwrap().contains("archs-80-120a"), "the 80;120a image is in no index with the other x86-64 one");
+    let push = steps(image).into_iter().find(|step| text(step, "name") == Some("Push the image")).expect("the image job pushes");
+    let script = text(push, "run").unwrap();
+    assert!(script.contains("oci:joined \"docker://$tag\"\n"), "the index goes to each tag: {script}");
+    assert!(script.contains("oci:archs-80-120a \"docker://$tag-archs-80-120a\"\n"), "the 80;120a image goes to each tag with its suffix: {script}");
 }
 
 /// The publishing check reads what it must: a job that pushes from its own
@@ -559,6 +595,54 @@ fn the_container_build_compiles_the_leaf_in_a_layer_only_kernel_invalidates() {
     for binary in ["ignis-server", "ignis-bench", "ignis-artifact-inspect"] {
         let copies = containerfile.matches(&format!("COPY --from=build /out/{binary} ")).count();
         assert_eq!(copies, 2, "the artifacts and runtime stages copy {binary} from /out");
+    }
+}
+
+/// GitHub #965: the Linux tarball carries the CUDA runtime, as the Windows zip
+/// carries its DLL, so the host needs the NVIDIA driver alone. The build stage
+/// puts the runtime in /out beside the binaries and the `artifacts` stage
+/// ships it; the image does not, its base image has its own. Before a
+/// tarball is uploaded its binaries are unpacked from it on a runner with no
+/// CUDA, where the loader must find the runtime in their own folder, with no
+/// LD_LIBRARY_PATH, and the server must start; a runtime LD_LIBRARY_PATH names
+/// must still come first, and with none beside the binaries the system's must
+/// still be found.
+#[test]
+fn the_linux_tarball_carries_the_cuda_runtime_and_starts_from_it_where_no_cuda_is_installed() {
+    let containerfile = read("Containerfile");
+    let stage = build_stage(&containerfile);
+    let at = |needle: &str| stage.find(needle).unwrap_or_else(|| panic!("the build stage holds `{needle}`"));
+    assert!(at("cargo build --release") < at("\nRUN cp -L /usr/local/cuda/lib64/libcudart.so.13 /out/\n"), "the runtime joins the binaries in /out");
+    let artifacts = containerfile.split(" AS artifacts\n").nth(1).and_then(|rest| rest.split("\nFROM ").next()).expect("an artifacts stage");
+    assert!(artifacts.contains("\nCOPY --from=build /out/libcudart.so.13 /\n"), "{artifacts}");
+    let runtime = containerfile.split(" AS runtime\n").nth(1).expect("a runtime stage");
+    assert!(!runtime.contains("libcudart"), "the image's base image carries its own runtime");
+
+    let workflow = workflow();
+    let linux = steps(job(jobs(&workflow), "linux"));
+    let position = |name: &str| {
+        linux.iter().position(|step| text(step, "name") == Some(name)).unwrap_or_else(|| panic!("the linux job has a `{name}` step"))
+    };
+    let check = position("Start the tarball's binaries where no CUDA is installed");
+    let upload = linux
+        .iter()
+        .position(|step| {
+            text(step, "uses").is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+                && get(step, "with").and_then(Value::as_mapping).and_then(|with| text(with, "name")) == Some("${{ matrix.archive }}")
+        })
+        .expect("the linux job uploads its tarball");
+    assert!(position("Package") < check && check < upload, "the tarball is started once packed, before it is uploaded");
+    let run = text(linux[check], "run").expect("the check runs a script");
+    for needle in [
+        "tar -xzf \"$name.tar.gz\"",
+        "unset LD_LIBRARY_PATH",
+        "for binary in ignis-server ignis-bench ignis-artifact-inspect; do\n  finds \"$binary\" libcudart.so.13 ",
+        "$(realpath \"$found\")\" != \"$(realpath \"$2\")\"",
+        "./ignis-server --version",
+        "export LD_LIBRARY_PATH=\"$other\"\nfinds ignis-server \"$other/libcudart.so.13\" ",
+        "rm libcudart.so.13\nfinds ignis-server /usr/local/lib/libcudart.so.13 ",
+    ] {
+        assert!(run.contains(needle), "the check holds `{needle}`: {run}");
     }
 }
 

@@ -3,6 +3,10 @@
 # image for linux/amd64 and linux/arm64, and publish all of it: a release on a
 # v* tag, a development build on a push to main.
 #
+# The x86-64 Linux build is made a second time for compute capability 8.0 and
+# 12.0 (`80;120a`, GitHub #953): an archive and an image of their own, named
+# after the list (`-archs-80-120a`), never joined with the other images.
+#
 #   v*.*.* tag   the release: image tagged <version> + <major>.<minor> +
 #                latest, and a GitHub release with the archives.
 #   v*.*.*-<pre> a release with a prerelease part (v0.11.3-alpha.1,
@@ -49,7 +53,8 @@
 #
 # Every build is of the real GPU engine (`--features cuda`). No runner has an
 # NVIDIA GPU, so nothing here is *run* -- the kernel leaf is compiled for
-# `86;120a`, or `121a` on arm64 (the lists below), and links the CUDA runtime only:
+# `86;120a`, `80;120a` for the second x86-64 Linux build, or `121a` on arm64
+# (the lists below), and links the CUDA runtime only:
 # the driver (libcuda/nvcuda) and NVML are opened at run time
 # (kernel/src/cuda_driver_shim.cu, shared_library.cu; crates/artifact/build.rs),
 # so no driver stub is needed at link time.
@@ -58,7 +63,8 @@
 # mk/cuda-build-check.sh on it first. v0.9.0 and v0.9.1 shipped the CPU mock
 # under a release name, and nothing here noticed (GitHub #408). The same check
 # refuses any packaged binary that carries no machine code for 8.6, or none
-# for 12.0 (on arm64, none for 12.1), whatever list the build was given (#482), and holds the 8.6 code
+# for 12.0 (in the `80;120a` build, none for 8.0 or for 12.0; on arm64, none
+# for 12.1), whatever list the build was given (#482), and holds the 8.6 code
 # of the kernels listed in mk/full-rate-kernels.txt to the full-rate rule, read
 # with cuobjdump from the CUDA toolkit (#512).
 
@@ -118,6 +124,14 @@ env:
   # sm_121a code runs on no other card.
   IGNIS_CUDA_ARCHITECTURES_ARM64: "121a"
   IGNIS_CUDA_REQUIRED_ARCHITECTURES_ARM64: "121a"
+  # The same two lists for the second x86-64 Linux build (GitHub #953): sm_80
+  # machine code, which every card of compute capability 8.x runs, 8.0
+  # included, beside sm_120a. A build of its own and not a third entry of the
+  # list above: nvcc compiles the same kernels to more instructions for 8.0
+  # than for 8.6, so the RTX 30 and RTX 40 cards keep the 8.6 code they were
+  # measured on. Linux alone: no Windows archive is built for it.
+  IGNIS_CUDA_ARCHITECTURES_80: "80;120a"
+  IGNIS_CUDA_REQUIRED_ARCHITECTURES_80: "80;120a"
 
 jobs:
   # The version the artifacts are named after. On a tag it must be the version
@@ -469,6 +483,14 @@ jobs:
   # push that changes the kernel. It compiles four units at a time, where
   # amd64, whose every unit is compiled for two architectures, has room for
   # three.
+  #
+  # The third leg is x86-64 again, for `80;120a` (GitHub #953). `suffix` names
+  # what it builds apart from the first leg's: its job, its archive and its
+  # image's artifact, and the `image` job puts it after each tag. It keeps its
+  # layers under a scope of its own. A layer is stored once whatever scope
+  # lists it (its cache key is `buildkit-blob-1-<digest>`, with no scope in
+  # it), so this leg adds only the layers from its leaf on, not the CUDA
+  # devel image's again, which is what arm64 has no room for.
   linux:
     needs: [version]
     strategy:
@@ -483,6 +505,7 @@ jobs:
             required: IGNIS_CUDA_REQUIRED_ARCHITECTURES
             kernel-jobs: 3
             cache: type=gha,scope=linux-cuda
+            suffix: ""
             cards: NVIDIA RTX 30 and RTX 40 (Ampere, Ada) and RTX 50 and RTX PRO (Blackwell) cards
           - arch: arm64
             runner: ubuntu-24.04-arm
@@ -492,8 +515,19 @@ jobs:
             required: IGNIS_CUDA_REQUIRED_ARCHITECTURES_ARM64
             kernel-jobs: 4
             cache: ""
+            suffix: ""
             cards: the NVIDIA DGX Spark (GB10)
-    name: linux (${{ matrix.arch }})
+          - arch: amd64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: linux-x86_64-archs-80-120a
+            architectures: IGNIS_CUDA_ARCHITECTURES_80
+            required: IGNIS_CUDA_REQUIRED_ARCHITECTURES_80
+            kernel-jobs: 3
+            cache: type=gha,scope=linux-cuda-archs-80-120a
+            suffix: -archs-80-120a
+            cards: NVIDIA cards of compute capability 8.0 and up within 8.x and RTX 50 and RTX PRO (Blackwell) cards
+    name: linux (${{ matrix.arch }}${{ matrix.suffix }})
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -523,8 +557,9 @@ jobs:
 
       # The labels it generates take the image's description from the
       # repository's, in place of the Containerfile's; the one below names the
-      # cards this image's build runs on (#482). The tags are the same on both
-      # architectures, so either leg's output is the job's.
+      # cards this image's build runs on (#482). The tags are the same on every
+      # leg, so any leg's output is the job's: the `80;120a` image's tags are
+      # these with its suffix, which the `image` job adds.
       #
       # A prerelease (GitHub #808) is tagged <version> alone: for a version
       # with a prerelease part, metadata-action's `{{major}}.{{minor}}`
@@ -621,7 +656,7 @@ jobs:
       # compressed already.
       - uses: actions/upload-artifact@v4
         with:
-          name: image-oci-${{ matrix.arch }}
+          name: image-oci-${{ matrix.arch }}${{ matrix.suffix }}
           path: ${{ runner.temp }}/ignis-image.tar
           if-no-files-found: error
           compression-level: 0
@@ -631,17 +666,63 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="ignis-${{ needs.version.outputs.label }}-${{ matrix.target }}"
+          name="ignis-${{ needs.version.outputs.label }}-${{ matrix.target }}${{ matrix.suffix }}"
           mv out/linux "$name"
           chmod +x "$name"/ignis-server "$name"/ignis-bench "$name"/ignis-artifact-inspect
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256"
           ls -l "$name"
 
+      # The tarball needs nothing of CUDA on the host (GitHub #965): it
+      # carries libcudart.so.13, and its binaries look for it in their own
+      # folder after LD_LIBRARY_PATH and before the system's libraries. This
+      # runner has no CUDA installed, so here, unpacked from the tarball
+      # itself, the loader must find the archive's runtime for each binary
+      # and the server must start (no GPU: `--version` reads nothing of the
+      # card); a runtime named in LD_LIBRARY_PATH must still come first, and
+      # with none beside the binary the system's must still be found.
+      - name: Start the tarball's binaries where no CUDA is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="ignis-${{ needs.version.outputs.label }}-${{ matrix.target }}${{ matrix.suffix }}"
+          unpacked="$RUNNER_TEMP/unpacked"
+          mkdir "$unpacked"
+          tar -xzf "$name.tar.gz" -C "$unpacked"
+          cd "$unpacked/$name"
+          unset LD_LIBRARY_PATH
+          # finds BINARY FILE WHY: the loader takes FILE as BINARY's runtime.
+          finds() {
+            local found
+            found=$(ldd "./$1" | awk '$1 == "libcudart.so.13" { print $3 }') || true
+            if [ -z "$found" ] || [ "$(realpath "$found")" != "$(realpath "$2")" ]; then
+              echo "::error::$1 finds libcudart.so.13 at '${found:-nowhere}', not $2 ($3)"
+              ldd "./$1"
+              exit 1
+            fi
+            echo "$1, $3: libcudart.so.13 => $found"
+          }
+          for binary in ignis-server ignis-bench ignis-artifact-inspect; do
+            finds "$binary" libcudart.so.13 "the archive's"
+          done
+          ./ignis-server --version
+
+          other="$RUNNER_TEMP/other-cuda"
+          mkdir "$other"
+          cp libcudart.so.13 "$other/"
+          export LD_LIBRARY_PATH="$other"
+          finds ignis-server "$other/libcudart.so.13" "LD_LIBRARY_PATH's"
+          unset LD_LIBRARY_PATH
+
+          sudo cp libcudart.so.13 /usr/local/lib/
+          sudo ldconfig
+          rm libcudart.so.13
+          finds ignis-server /usr/local/lib/libcudart.so.13 "the system's, with none beside it"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.archive }}
-          path: ignis-*-${{ matrix.target }}.tar.gz*
+          path: ignis-*-${{ matrix.target }}${{ matrix.suffix }}.tar.gz*
           if-no-files-found: error
 
   # Beside the tests, like `linux`: it publishes nothing, and what does
@@ -865,6 +946,11 @@ jobs:
   # `v*` tag pushes <version>, <major>.<minor> and latest, one with a
   # prerelease part <version> alone, main pushes `develop`.
   #
+  # The `80;120a` image (GitHub #953) is x86-64 as the first one is, so it is
+  # in no index with it: it is pushed alone, to each of the same tags with
+  # `-archs-80-120a` after it (`<version>-archs-80-120a`,
+  # `latest-archs-80-120a`, `develop-archs-80-120a`).
+  #
   # The job runs on every push, so that a `ci/**` dry run joins the images and
   # reads them back too; the login and the push alone are for the runs that
   # publish.
@@ -924,6 +1010,31 @@ jobs:
             echo "One index, \`sha256:$digest\`, for $images."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # The archive of the `80;120a` build, unpacked to a layout of its own
+      # and read back as the joined one is: one image, for linux/amd64.
+      - name: Read the image built for 80;120a
+        shell: bash
+        working-directory: ${{ runner.temp }}/image
+        run: |
+          set -euo pipefail
+          mkdir archs-80-120a
+          tar -xf image-oci-amd64-archs-80-120a/ignis-image.tar -C archs-80-120a
+          skopeo inspect --raw oci:archs-80-120a | jq .
+          images=$(skopeo inspect --raw oci:archs-80-120a | jq -r '.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"' | xargs)
+          if [ "$images" != "linux/amd64" ]; then
+            echo "::error::the image built for 80;120a holds \`$images\`, not linux/amd64"
+            exit 1
+          fi
+          found=$(skopeo --override-os linux --override-arch amd64 inspect --format '{{.Architecture}}' oci:archs-80-120a)
+          if [ "$found" != amd64 ]; then
+            echo "::error::the image built for 80;120a is built for $found"
+            exit 1
+          fi
+          {
+            echo "### Container image for 80;120a"
+            echo "One image, for $images."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Log in to GHCR
         if: github.repository == 'gpillon/ignis' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
         uses: docker/login-action@v3
@@ -945,6 +1056,8 @@ jobs:
             [ -n "$tag" ] || continue
             skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
               oci:joined "docker://$tag"
+            skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
+              oci:archs-80-120a "docker://$tag-archs-80-120a"
             pushed=$((pushed + 1))
           done <<< "$TAGS"
           if [ "$pushed" = 0 ]; then
@@ -956,6 +1069,7 @@ jobs:
             echo '```'
             echo "$TAGS"
             echo '```'
+            echo "and the image built for 80;120a at each of them with \`-archs-80-120a\` after it."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Every build, or no release; and the tests (ADR 0032).
@@ -1021,6 +1135,10 @@ jobs:
             compile as the Linux tarballs below, so the two always carry the
             same binaries. The arm64 image is for the DGX Spark alone.
 
+            For a card of compute capability 8.0, the tag
+            `${{ needs.version.outputs.version }}-archs-80-120a` is the same
+            image built for 8.0 and 12.0 (`80;120a`), linux/amd64 alone.
+
             ### Binaries
 
             On x86-64 the kernel is compiled for compute capability 8.6 and
@@ -1035,9 +1153,15 @@ jobs:
             The NVFP4 27B, Flash-Next, Qwen4-35B-A3B and the image model load
             on Blackwell alone. The engine needs a model artifact, a `.ninfer`
             or Qwen4-35B-A3B's `.ignis`, which is not part of this release:
-            the server downloads one from its catalog. The Linux tarballs need the CUDA 13
-            runtime on the host; the Windows zip carries `cudart64_*.dll`.
-            All need an NVIDIA driver new enough for CUDA 13.
+            the server downloads one from its catalog. Each archive carries
+            the CUDA 13 runtime: the Linux tarballs `libcudart.so.13`, the
+            Windows zip `cudart64_*.dll`. All need an NVIDIA driver new
+            enough for CUDA 13.
+
+            The `x86_64-unknown-linux-gnu-archs-80-120a` tarball is the Linux
+            build compiled for compute capability 8.0 and 12.0 (`80;120a`),
+            for a card of compute capability 8.0. RTX 30 and RTX 40 cards
+            take the other one, whose 8.6 code is the one measured on them.
 
             The `aarch64` tarball is for the DGX Spark (compute capability
             12.1, `121a`) and runs on no other machine. It is experimental:
@@ -1106,6 +1230,9 @@ jobs:
           come from the same build, compiled for RTX 30 and RTX 40 (Ampere,
           Ada) and RTX 50 and RTX PRO (Blackwell) cards. The arm64 image and
           the `aarch64` archive are for the DGX Spark alone, and experimental.
+          The `-archs-80-120a` archive and the image tagged
+          `develop-archs-80-120a` are the x86-64 Linux build compiled for
+          compute capability 8.0 and 12.0, for a card of compute capability 8.0.
           EOF
           sed -i "s|__SHA__|${GITHUB_SHA}|; s|__REPO__|${GITHUB_REPOSITORY}|" notes.md
           gh release delete develop --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
