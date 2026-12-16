@@ -1378,9 +1378,34 @@ void paired_gemv_case() {
   expect(lp::paired_gemv_warps_per_cta(lp::DeviceRecord{}, 64) == 2, "no SM count: two a CTA");
 }
 
+// GitHub #980: fp8_linear.cu's sized form, a call's tokens a warp, warps a CTA and CTAs, `pairs` of two rows:
+//   the RTX 5090, 170 SMs, splits up to 170 x 64 = 10,880 pairs: Qwen4-35B-A3B's GDN in-projection (12,352
+//   rows, 6,176 pairs), o_proj (1,024) and shared gate|up (256), not the head (124,160); never under 4 tokens;
+//   the 36-SM card splits up to 2,304 pairs: o_proj, not the in-projection.
+void split_gemv_case() {
+  const auto is = [](const lp::PairedGemvShape &g, int32_t tokens, int32_t warps, int32_t ctas) {
+    return g.warp_tokens == tokens && g.warps_per_cta == warps && g.ctas == ctas;
+  };
+  expect(is(lp::paired_gemv_shape(kRtx5090, 6176, 2048, 8), 4, 4, 3088), at(kCards[0], "6,176 pairs x 8: split"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 1024, 2048, 5), 3, 4, 512), at(kCards[0], "1,024 pairs x 5: 3 tokens a warp"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 256, 2048, 4), 2, 4, 128), at(kCards[0], "256 pairs x 4: split"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 256, 2048, 3), 3, 1, 256), at(kCards[0], "256 pairs x 3: one warp a pair"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 124160, 2048, 8), 8, 2, 62080), at(kCards[0], "the head x 8: one warp a pair"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 10880, 2048, 8), 4, 4, 5440), at(kCards[0], "10,880 pairs: the last split"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 10881, 2048, 8), 8, 2, 5441), at(kCards[0], "10,881 pairs: not split"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 1024, 512, 7), 7, 2, 512), at(kCards[0], "Qwen4 shared down x 7: not split"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 1024, 512, 8), 4, 4, 512), at(kCards[0], "Qwen4 shared down x 8: split"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 6656, 2560, 5), 5, 2, 3328), at(kCards[0], "Flash-Next q|k|v x 5: not split"));
+  expect(is(lp::paired_gemv_shape(kRtx5090, 6656, 2560, 7), 4, 4, 3328), at(kCards[0], "Flash-Next q|k|v x 7: split"));
+  expect(is(lp::paired_gemv_shape(kCard36, 1024, 2048, 8), 4, 4, 512), at(kCards[1], "1,024 pairs x 8: split"));
+  expect(is(lp::paired_gemv_shape(kCard36, 6176, 2048, 8), 8, 2, 3088), at(kCards[1], "6,176 pairs x 8: not split"));
+  expect(is(lp::paired_gemv_shape(lp::DeviceRecord{}, 256, 2048, 8), 8, 2, 128), "no SM count: not split");
+}
+
 int main() {
   indexer_case();
   paired_gemv_case();
+  split_gemv_case();
   fp8_linear_case();
   fp8_linear_shares_case();
   persistent_beside_copy_case();

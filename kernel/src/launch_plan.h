@@ -194,6 +194,31 @@ inline int32_t paired_gemv_warps_per_cta(const DeviceRecord &d, int32_t warps) {
   return (warps + kPairedGemvWarps - 1) / kPairedGemvWarps >= d.sms ? kPairedGemvWarps : 1;
 }
 
+// fp8_linear.cu's sized form (GitHub #980): the tokens each warp sums and the grid of a call of `pairs` warps'
+// rows of `cols` columns x `tokens`. From kSplitGemvTokens tokens a pair of rows takes two warps of half the tokens each
+// (rounded up), kSplitGemvWarps warps a CTA, where the call holds at most kSplitGemvPairsPerSm pairs an SM: one
+// warp's multiply-adds run one after another, and a call of few warps an SM waited for them. Past that bound
+// (the head: 730 pairs an SM on an RTX 5090, slower split, where the next largest call, 36, gains) the warps in flight
+// already fill the SMs. A card that did not say its SMs does not split. Two calls were slower split, pass after
+// pass, and keep one warp a pair: Qwen4-35B-A3B's shared down at 7 tokens and Flash-Next's q|k|v at 5.
+inline constexpr int32_t kSplitGemvTokens = 4;
+inline constexpr int32_t kSplitGemvWarps = 4;
+inline constexpr int32_t kSplitGemvPairsPerSm = 64;
+struct PairedGemvShape {
+  int32_t warp_tokens = 0, warps_per_cta = 0, ctas = 0;
+};
+inline PairedGemvShape paired_gemv_shape(const DeviceRecord &d, int32_t pairs, int32_t cols, int32_t tokens) {
+  const bool slower = (cols == 512 && pairs == 1024 && tokens == 7) || (cols == 2560 && pairs == 6656 && tokens == 5);
+  const bool split =
+      !slower && tokens >= kSplitGemvTokens &&
+      static_cast<int64_t>(pairs) <= static_cast<int64_t>(d.sms) * kSplitGemvPairsPerSm;
+  PairedGemvShape g;
+  g.warp_tokens = split ? (tokens + 1) / 2 : tokens;
+  g.warps_per_cta = split ? kSplitGemvWarps : paired_gemv_warps_per_cta(d, pairs);
+  g.ctas = ((split ? 2 * pairs : pairs) + g.warps_per_cta - 1) / g.warps_per_cta;
+  return g;
+}
+
 // ---- the dense products' 16-bit route (fp8_linear.cu, fp8_linear_tiled.cu) -------------------------
 
 // The tiled form's tiles (GitHub #822), largest first: tokens (BM) x outputs (BN) a CTA. The indices

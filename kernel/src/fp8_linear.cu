@@ -275,13 +275,22 @@ void launch_paired(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols
 // that one reads this launch's output only after its own wait, which returns once this launch is
 // done. After the wait, so that nothing the launch before writes is read early by the launch after.
 // Either way each output's instructions are the ones above, in the same order.
-template <int MODE, int TOK, int CHUNKS>
-__global__ void __launch_bounds__(kPairWarps * 32)
+// GitHub #980: TOK is a warp's tokens, TOKS the call's. At 4 to 8 tokens a pair of rows may take two warps
+// side by side in a CTA, each summing half of the tokens (launch_plan.h paired_gemv_shape): the tokens' sums
+// are independent, so a row's chain of multiply-adds, one warp's alone before, halves, and both warps ask for
+// the same codes. With an odd TOKS the second warp sums the middle token again and does not store it.
+template <int MODE, int TOKS, int CHUNKS, int TOK>
+__global__ void __launch_bounds__((TOK == TOKS ? kPairWarps : ignis::launch_plan::kSplitGemvWarps) * 32)
     fp8_gemv_paired_sized_kernel(const __nv_bfloat16 *__restrict__ x, int cols, const __grid_constant__ Segments s,
                                  Fp8Weight up, int y_f32) {
   namespace fr = ignis::fp8_rows;
   const int lane = threadIdx.x & 31;
-  const int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * kPairRows;
+  static_assert(TOK == TOKS || (TOK < TOKS && 2 * TOK >= TOKS), "one warp or two hold the call's tokens");
+  constexpr int kShare = TOK == TOKS ? 1 : 2;
+  const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int row = warp / kShare * kPairRows;
+  const bool second = warp % kShare != 0;
+  const int t0 = second ? TOKS - TOK : 0;  // the warp's first token
   if (row >= s.first[s.count]) return;
   // The rows' segment, by constant indices only (kPairRows divides every segment's rows).
   Fp8Weight w = s.w[0];
@@ -316,20 +325,21 @@ __global__ void __launch_bounds__(kPairWarps * 32)
   fr::hold();
   ignis::pdl::wait();
   if constexpr (kBatch >= CHUNKS) ignis::pdl::launch_dependents();
+  const __nv_bfloat16 *xs = x + static_cast<size_t>(t0) * cols;
   float acc[kRows][TOK];
   fr::start(acc);
-  fr::accumulate<false>(codes, x, cols, lane, 0, acc);
+  fr::accumulate<false>(codes, xs, cols, lane, 0, acc);
 #pragma unroll
   for (int j0 = kBatch; j0 < CHUNKS; j0 += kBatch) {
     fr::load_batch(rows_at, cols, lane, j0, codes);
     if (j0 + kBatch >= CHUNKS) ignis::pdl::launch_dependents();
     fr::hold();
-    fr::accumulate<false>(codes, x, cols, lane, j0, acc);
+    fr::accumulate<false>(codes, xs, cols, lane, j0, acc);
   }
   fr::finish(acc);
   // Lane l stores row l / TOK's sum against token l % TOK, scaled and rounded as the one-row form does.
-  if (!holds) return;
-  const size_t at = static_cast<size_t>(t) * rows + r;
+  if (!holds || (second && t0 + t < TOK)) return;
+  const size_t at = static_cast<size_t>(t0 + t) * rows + r;
   if constexpr (MODE == 0) {
     const float v = fr::pick(acc, lane) * scale;
     if (y_f32) {
@@ -366,47 +376,62 @@ int sized_chunks(uint32_t cols, int mode) {
 // the device's SM count (launch_plan.h paired_gemv_warps_per_cta).
 std::atomic<bool> g_sized_dependent{true};
 
-template <int MODE, int TOK>
+template <int MODE, int TOK, int WARP_TOK = TOK>
 cudaError_t launch_sized_tok(int chunks, dim3 grid, dim3 block, bool dependent, cudaStream_t st,
                              const __nv_bfloat16 *x, int cols, const Segments &s, Fp8Weight up, int y_f32) {
   if constexpr (MODE == 1) {
-    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<1, TOK, 5>, grid, block, 0, st, dependent, x, cols, s, up,
-                              y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<1, TOK, 5, WARP_TOK>, grid, block, 0, st, dependent, x,
+                              cols, s, up, y_f32);
   } else if (chunks == 2) {
-    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 2>, grid, block, 0, st, dependent, x, cols, s, up,
-                              y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 2, WARP_TOK>, grid, block, 0, st, dependent, x,
+                              cols, s, up, y_f32);
   } else if (chunks == 5) {
-    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 5>, grid, block, 0, st, dependent, x, cols, s, up,
-                              y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 5, WARP_TOK>, grid, block, 0, st, dependent, x,
+                              cols, s, up, y_f32);
   } else {
-    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 8>, grid, block, 0, st, dependent, x, cols, s, up,
-                              y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 8, WARP_TOK>, grid, block, 0, st, dependent, x,
+                              cols, s, up, y_f32);
   }
 }
 
 // The sized form for a call sized_chunks takes: `s` the segments (one for a single linear or
-// SwiGLU's gate), `up` SwiGLU's up weight. Two warps a CTA where that leaves no SM of the device
-// idle, else one (GitHub #874: a call of 512 or 640 rows, the shared expert's gate and up or the
-// indexer's projection, on 256 or 320 CTAs rather than 128 or 160).
+// SwiGLU's gate), `up` SwiGLU's up weight. Its tokens a warp and its warps a CTA are the launch plan's
+// (launch_plan.h paired_gemv_shape).
 template <int MODE>
 cudaError_t launch_sized(int tokens, int chunks, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
                          Fp8Weight up, int y_f32) {
-  const int warps = s.first[s.count] / kPairRows;
   ignis::launch_plan::DeviceRecord card;
   (void)ignis::launch_plan::current_device_record(&card);
-  const int per_cta = ignis::launch_plan::paired_gemv_warps_per_cta(card, warps);
-  const dim3 grid(static_cast<unsigned>((warps + per_cta - 1) / per_cta)), block(static_cast<unsigned>(per_cta * 32));
+  const ignis::launch_plan::PairedGemvShape shape =
+      ignis::launch_plan::paired_gemv_shape(card, s.first[s.count] / kPairRows, cols, tokens);
+  const dim3 grid(static_cast<unsigned>(shape.ctas)), block(static_cast<unsigned>(shape.warps_per_cta * 32));
+  const bool split = shape.warp_tokens < tokens;
   const bool dependent = g_sized_dependent.load(std::memory_order_relaxed);
   cudaError_t err = cudaSuccess;
   switch (tokens) {
   case 1: err = launch_sized_tok<MODE, 1>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
   case 2: err = launch_sized_tok<MODE, 2>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
   case 3: err = launch_sized_tok<MODE, 3>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
-  case 4: err = launch_sized_tok<MODE, 4>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
-  case 5: err = launch_sized_tok<MODE, 5>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
-  case 6: err = launch_sized_tok<MODE, 6>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
-  case 7: err = launch_sized_tok<MODE, 7>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
-  default: err = launch_sized_tok<MODE, 8>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  case 4:
+    err = split ? launch_sized_tok<MODE, 4, 2>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32)
+                : launch_sized_tok<MODE, 4>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32);
+    break;
+  case 5:
+    err = split ? launch_sized_tok<MODE, 5, 3>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32)
+                : launch_sized_tok<MODE, 5>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32);
+    break;
+  case 6:
+    err = split ? launch_sized_tok<MODE, 6, 3>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32)
+                : launch_sized_tok<MODE, 6>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32);
+    break;
+  case 7:
+    err = split ? launch_sized_tok<MODE, 7, 4>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32)
+                : launch_sized_tok<MODE, 7>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32);
+    break;
+  default:
+    err = split ? launch_sized_tok<MODE, 8, 4>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32)
+                : launch_sized_tok<MODE, 8>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32);
+    break;
   }
   g_paired_launches.fetch_add(1, std::memory_order_relaxed);
   return err;

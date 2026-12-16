@@ -62,6 +62,12 @@ __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t v) {
   return __half22float2(*reinterpret_cast<const __half2 *>(&h));
 }
 
+// Two BF16 activations to fp32 (exact), an instruction each: a BF16 value is its fp32's upper half.
+// __bfloat1622float2 takes three a pair, moving the upper value down and up again.
+__device__ __forceinline__ float2 bf16x2_to_float2(uint32_t v) {
+  return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xFFFF0000u));
+}
+
 template <int R, int TOK>
 __device__ __forceinline__ void start(float (&acc)[R][TOK]) {
 #pragma unroll
@@ -104,7 +110,7 @@ __device__ __forceinline__ void accumulate(const uint4 (&v)[R][U], const __nv_bf
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
           const uint32_t xw = word(p < 4 ? x0 : x1, p & 3);
-          const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xw));
+          const float2 a = bf16x2_to_float2(xw);
 #pragma unroll
           for (int r = 0; r < R; ++r) {
             acc[r][t] = fmaf(w[r][p].x, a.x, acc[r][t]);
