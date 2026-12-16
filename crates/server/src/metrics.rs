@@ -2491,7 +2491,7 @@ pub fn render_prefill_graphs(out: &mut String, graphs: &PrefillGraphCounters) {
         out,
         "ignis_prefill_chunks_total",
         "counter",
-        "Prompt chunks of a Flash-Next load's prefill, by how their forward ran: as one captured graph, or launched kernel by kernel (a chunk of a shape no kept exec has, with an image or a rope shift, on a DFlash2 load, or once a graph failed).",
+        "Prompt chunks of a Flash-Next load's prefill, by how their forward ran: as one captured graph, or launched kernel by kernel (a chunk of a shape no kept exec has, with an image or a rope shift, one a DFlash2 drafter's window keeps rows of, or once a graph failed).",
     );
     for (way, chunks) in [("graphed", graphs.graphed), ("eager", graphs.eager)] {
         let _ = writeln!(out, "ignis_prefill_chunks_total{{way=\"{way}\"}} {chunks}");

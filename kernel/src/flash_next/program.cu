@@ -73,6 +73,7 @@
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -2098,17 +2099,31 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     key.calls = calls;
     return key;
   };
-  // GitHub #878: a chunk with no media and no rope delta, on a load with no DFlash2 drafter, may run
-  // its forward as one graph (prefill_graph.h). A DFlash2 load taps the last chunk of each span, and
-  // each span the server sends is one chunk, so it graphs none and its plan has no line for them
-  // (crates/core/src/vram.rs prefill_graphs_line; the review of #866).
-  const bool graphable = fn.prefill_graphs.on() && options->media == nullptr && !multimodal && !shifted &&
-                         fn.dflash2 == nullptr;
+  // GitHub #878: a chunk with no media and no rope delta may run its forward as one graph
+  // (prefill_graph.h).
+  const bool span_graphable = fn.prefill_graphs.on() && options->media == nullptr && !multimodal && !shifted;
+  // GitHub #814: on a DFlash2 load, the first position of the span its drafter's window keeps -- the
+  // span's last window_tokens positions, none below the drafter floor (dflash2.h); none without one.
+  const uint64_t tap_from = fn.dflash2 == nullptr
+                                ? std::numeric_limits<uint64_t>::max()
+                                : dflash2::tap_from(start_position, num_tokens, options->drafter_floor,
+                                                    fn.dflash2->geometry.window_tokens);
+  // GitHub #974: whether the sequence's next span, from `next_at` (named by the caller, else as wide as
+  // this `chunk`), keeps nothing for the drafter, so its exec may be readied. Its own floor is the
+  // next job's to say and never below this one's (the scheduler's images only lie further on), so a
+  // span that ends at or below this floor is untapped; one past it is left to its own call.
+  const auto next_untapped = [&](int32_t next_at, int32_t chunk) {
+    const uint64_t tokens = options->next_span_tokens != 0 ? options->next_span_tokens : static_cast<uint64_t>(chunk);
+    return fn.dflash2 == nullptr || options->drafter_floor >= static_cast<uint64_t>(next_at) + tokens;
+  };
   uint64_t offset = 0;
   while (offset < num_tokens) {
     const auto chunk = static_cast<int32_t>(std::min<uint64_t>(fn.prefill_chunk_tokens, num_tokens - offset));
     const bool last = offset + static_cast<uint64_t>(chunk) == num_tokens;
     const auto position = static_cast<int32_t>(seq->position);
+    // GitHub #974: a chunk whose rows the drafter's window keeps is tapped, and runs eagerly: its taps
+    // are no part of a graph's Key. One wholly below them is the chunk of a load without the drafter.
+    const bool graphable = span_graphable && tap_from >= static_cast<uint64_t>(position) + static_cast<uint64_t>(chunk);
     std::string error;
     int32_t successor = -1;
     std::vector<std::uint16_t> host_logits;
@@ -2206,17 +2221,14 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
         head_media = media_runs(model->vision_pool, g, *options->media, column_of(head_first),
                                 static_cast<int32_t>(head_rows.size()), head_at);
       }
-      // GitHub #814: on a DFlash2 load, the chunk's rows its drafter's window keeps -- the span's last
-      // window_tokens positions, none below the drafter floor -- are tapped, then appended (dflash2.h).
+      // GitHub #814: on a DFlash2 load, the chunk's rows from tap_from are tapped, then appended.
       FeatureTaps taps;
       void *tapped = nullptr;
       int32_t tap_first = chunk;
       if (fn.dflash2 != nullptr) {
-        const uint64_t from = dflash2::tap_from(start_position, num_tokens, options->drafter_floor,
-                                                fn.dflash2->geometry.window_tokens);
-        tap_first = from <= static_cast<uint64_t>(position)
+        tap_first = tap_from <= static_cast<uint64_t>(position)
                         ? 0
-                        : static_cast<int32_t>(std::min<uint64_t>(from - static_cast<uint64_t>(position), chunk));
+                        : static_cast<int32_t>(std::min<uint64_t>(tap_from - static_cast<uint64_t>(position), chunk));
         if (tap_first < chunk) {
           tapped = model->scratch
                        ->alloc_bytes(static_cast<std::size_t>(chunk - tap_first) * fn.dflash2->tap_width() *
@@ -2238,7 +2250,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
       // that draws nothing, the next span named or this chunk of the load's widest width), for which
       // the room is made before its launch, the card idle.
       const bool readies_next =
-          graphable && last && !draws &&
+          graphable && last && !draws && next_untapped(position + chunk, chunk) &&
           (options->next_span_tokens != 0 ||
            chunk == static_cast<int32_t>(std::max(fn.prefill_chunk_tokens, fn.solo_tokens)));
       // GitHub #934: a chunk of the load's widest width, its solo width under the solo read's loan, is
@@ -2427,7 +2439,8 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     const uint32_t next_carve =
         fn.solo_tokens == 0 ? fn.prefill_chunk_tokens : next_tokens > fn.narrow_tokens ? fn.solo_tokens : fn.narrow_tokens;
     const uint64_t next_end = static_cast<uint64_t>(next_at) + next_tokens;
-    if (ok && last && !draws && graphable && fn.prefill_graphs.on() && next_tokens != 0 && next_tokens <= next_carve &&
+    if (ok && last && !draws && graphable && next_untapped(next_at, chunk) && fn.prefill_graphs.on() &&
+        next_tokens != 0 && next_tokens <= next_carve &&
         next_end <= fn.max_context_tokens && next_end <= ignis_seq_token_capacity(*seq)) {
       const uint32_t carved = fn.prefill_chunk_tokens;
       std::string carve_error;

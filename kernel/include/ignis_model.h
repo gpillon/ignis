@@ -813,7 +813,7 @@ struct ignis_model_load_options {
    * padding. */
   uint32_t prefill_hc_activations;
   /* GitHub #951: on a Flash-Next program's load, the VRAM plan's line for its prompt chunk graphs, in
-   * bytes (crates/core/src/vram.rs prefill_graphs_line): the execs the load keeps of them and the one
+   * bytes (crates/core/src/vram.rs PrefillGraphBudget): the execs the load keeps of them and the one
    * it readies ahead take no more of the card at once (kernel/src/flash_next/prefill_graph.h). 0: no
    * line (a load whose chunks run as graphs with no bound, as before). Read by a Flash-Next program
    * alone. In the tail padding: the struct's size is unchanged. */

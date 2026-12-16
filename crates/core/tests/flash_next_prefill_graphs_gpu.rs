@@ -27,8 +27,10 @@
 //!   eager chunk's bits; and a launch that returns only once the card has run
 //!   its graph (GitHub #961) ends, the graph's node running the fill itself.
 //! - **The execs' memory is within the plan's line**
-//!   (`ignis_core::vram::prefill_graph_bytes`); a load with a DFlash2 drafter,
-//!   whose plan has none, graphs no chunk.
+//!   (`ignis_core::vram::prefill_graph_bytes`).
+//! - **A load with a DFlash2 drafter** (GitHub #974) runs as graphs the chunks
+//!   its drafter's window keeps nothing of, by the floor each span carries, and
+//!   the tapped ones eagerly, with the eager read's state and window.
 //! - **A fill that fails fails its span with its error**, after its graph's
 //!   launch, which its gate lets run on, and the graphs serve on.
 //! - **A chunk whose capture fails runs eagerly, its host side once**: a
@@ -56,7 +58,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ignis_artifact::machine_path;
-use ignis_core::flash_next::{artifact_in, qwen4_dir, DeferredRows, EngineOptions, FlashNextEngine};
+use ignis_core::flash_next::{artifact_in, qwen4_dir, qwen4_test_artifact, qwen4_test_options, DeferredRows, EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 use ignis_core::ngram::NgramContext;
 use ignis_core::seq::Seq;
@@ -109,7 +111,7 @@ impl Spans {
     ) {
         let began = Instant::now();
         let logits =
-            engine.span_served(seq, context, tokens, next, next_span, deferred).unwrap_or_else(|e| panic!("{what}: {e}"));
+            engine.span_served(seq, context, tokens, next, next_span, 0, deferred).unwrap_or_else(|e| panic!("{what}: {e}"));
         self.times.push(began.elapsed());
         self.logits.extend(logits);
         self.states.push(seq.snapshot().unwrap_or_else(|e| panic!("{what}: snapshot: {e:?}")));
@@ -359,9 +361,9 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     // the launch its gate lets run on; the graphs serve on.
     let before = graphs(&engine);
     let (mut seq, mut context) = engine.sequence().unwrap();
-    engine.span_served(&mut seq, &mut context, spans_a[0], Some(a[CHUNK]), 0, DeferredRows::default()).expect("a's first span");
+    engine.span_served(&mut seq, &mut context, spans_a[0], Some(a[CHUNK]), 0, 0, DeferredRows::default()).expect("a's first span");
     let failing = DeferredRows { fail_round: Some(0), ..DeferredRows::default() };
-    let err = engine.span_served(&mut seq, &mut context, spans_a[1], Some(a[2 * CHUNK]), 0, failing).map(|_| ()).expect_err("a span with no rows fails");
+    let err = engine.span_served(&mut seq, &mut context, spans_a[1], Some(a[2 * CHUNK]), 0, 0, failing).map(|_| ()).expect_err("a span with no rows fails");
     assert!(err.starts_with("the n-gram rows: round 0 has no rows"), "{what}: the fill's error first: {err}");
     drop(seq);
     let after_failure = graphs(&engine);
@@ -514,11 +516,20 @@ unsafe extern "C" {
     fn ignis_fn_attention_input_tap_disarm(rows_written: *mut i64) -> i32;
 }
 
-/// The review of #866: a load with a DFlash2 drafter graphs no chunk, a span
-/// of several full chunks (whose earlier chunks its window does not keep)
-/// among them, so the plan's line for the graphs is none there
-/// (`ignis_core::vram::prefill_graphs_line`).
-fn a_dflash2_load_graphs_no_chunk(path: &Path) {
+/// GitHub #974: a load with a DFlash2 drafter runs as a graph each chunk its
+/// drafter's window keeps nothing of, and the others eagerly. A prompt of five
+/// chunks and a ragged one, sent as the server sends it: each span with the
+/// floor the scheduler gives it, the prompt's end less the window. The first
+/// four lie below the floor: the first captures at its call, each of the
+/// others launches the exec readied for it, held node for node to its own
+/// capture. The fifth holds the floor and the ragged one lies past it: both
+/// are tapped and run eagerly, no exec readied for either. The state after
+/// every span, the drafter's window in it, and the last logits are the eager
+/// read's at the same floors; the state at the prompt's end, where decode
+/// reads the window, is also that of the read without floors, which taps
+/// every chunk and graphs none.
+fn a_dflash2_load_graphs_the_chunks_its_window_keeps_nothing_of(path: &Path) {
+    const BELOW: u64 = 4;
     let what = format!("{} with DFlash2", path.display());
     let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).expect("a DFlash2 speculation");
     let options = EngineOptions {
@@ -528,20 +539,76 @@ fn a_dflash2_load_graphs_no_chunk(path: &Path) {
         speculation: Some(speculation),
         ..EngineOptions::default()
     };
-    let engine = match FlashNextEngine::load_artifact(path, options) {
+    let engine = match FlashNextEngine::load_artifact(path, qwen4_test_options(options)) {
         Ok(engine) => engine,
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
             return;
         }
     };
-    let tokens = prompt(3 * CHUNK + 11 * 64, 3);
-    let (mut seq, mut context) = engine.sequence().unwrap();
-    engine.span_at(&mut seq, &mut context, &tokens, DeferredRows::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
-    drop(seq);
-    let _ = chunked(&engine, &tokens, &what);
-    let end = graphs(&engine);
-    assert_eq!((end.graphed, end.instantiated, end.failed), (0, 0, 0), "{what}: no chunk ran as a graph: {end:?}");
+    let tokens = prompt(5 * CHUNK + 11 * 64 + 37, 3);
+    let cut: Vec<&[u32]> = tokens.chunks(CHUNK).collect();
+    let end = tokens.len() as u64;
+    let floor = end - ignis_core::speculation::DFLASH2_WINDOW_TOKENS as u64;
+    let read = |floor: u64, named: bool, what: &str| {
+        let (mut seq, mut context) = engine.sequence().unwrap_or_else(|e| panic!("{what}: {e}"));
+        let mut spans = Spans::new();
+        for (i, span) in cut.iter().enumerate() {
+            let next = cut.get(i + 1).map(|next| next[0]);
+            let next_span = if named { cut.get(i + 1).map_or(0, |next| next.len() as u32) } else { 0 };
+            let began = Instant::now();
+            let logits = engine
+                .span_served(&mut seq, &mut context, span, next, next_span, floor, DeferredRows::default())
+                .unwrap_or_else(|e| panic!("{what}: span {i}: {e}"));
+            spans.times.push(began.elapsed());
+            spans.logits.extend(logits);
+            spans.states.push(seq.snapshot().unwrap_or_else(|e| panic!("{what}: snapshot: {e:?}")));
+        }
+        spans
+    };
+
+    engine.prefill_graphs(Some(false)).expect("the switch");
+    let every_chunk = read(0, false, &format!("{what}: eager, every chunk tapped"));
+    let eager = read(floor, false, &format!("{what}: eager, at the floor"));
+    let (x, y) = (eager.states.last().unwrap(), every_chunk.states.last().unwrap());
+    assert!(x == y, "{what}: the state at the prompt's end, at the floor against every chunk tapped: {:?}", first_difference(x, y));
+    assert!(eager.logits == every_chunk.logits, "{what}: the last span's logits, at the floor against every chunk tapped");
+
+    for named in [false, true] {
+        let what = format!("{what}, the next span {}", if named { "named" } else { "not named" });
+        let before = engine.prefill_graphs(PrefillGraphsSwitch::Checking).expect("the switch");
+        let graphed = read(floor, named, &format!("{what}: graphed"));
+        same_spans(&graphed, &eager, &format!("{what}: graphed against eager"), &engine);
+        let after = graphs(&engine);
+        assert_eq!(after.graphed - before.graphed, BELOW, "{what}: each chunk below the floor a graph: {after:?}");
+        assert_eq!(after.eager - before.eager, cut.len() as u64 - BELOW, "{what}: each tapped chunk eager: {after:?}");
+        assert_eq!(after.ahead - before.ahead, BELOW - 1, "{what}: each but the first on the exec readied for it: {after:?}");
+        assert_eq!(after.ahead_missed, before.ahead_missed, "{what}: none readied for a tapped chunk: {after:?}");
+        assert_eq!(
+            (after.ahead_checked - before.ahead_checked, after.ahead_mismatched - before.ahead_mismatched),
+            (BELOW - 1, 0),
+            "{what}: each the chunk's own capture, node for node: {after:?}"
+        );
+        assert!(after.on && after.failed == 0, "{what}: no graph failed: {after:?}");
+        println!(
+            "{what}: a later chunk below the floor: eager {:?}, graphed {:?}, tapped {:?}",
+            median(eager.times[1..BELOW as usize].to_vec()),
+            median(graphed.times[1..BELOW as usize].to_vec()),
+            median(every_chunk.times[1..BELOW as usize].to_vec()),
+        );
+    }
+
+    let before = graphs(&engine);
+    let tapped = read(0, false, &format!("{what}: every chunk tapped, the graphs on"));
+    same_spans(&tapped, &every_chunk, &format!("{what}: every chunk tapped, the graphs on against off"), &engine);
+    let after = graphs(&engine);
+    assert_eq!(after.graphed, before.graphed, "{what}: no tapped chunk runs as a graph: {after:?}");
+    assert!(
+        after.peak_exec_bytes <= ignis_core::vram::prefill_graph_bytes(),
+        "{what}: the execs took {} bytes, past the plan's line of {}",
+        after.peak_exec_bytes,
+        ignis_core::vram::prefill_graph_bytes()
+    );
 }
 
 #[test]
@@ -560,7 +627,6 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
     a_solo_read_s_spans_launch_the_execs_readied_within_the_line(&qwen4);
     check(&qwen4, Some(14 << 30), qwen4_last);
     check(&qwen4, Some(6 << 30), qwen4_last);
-    a_dflash2_load_graphs_no_chunk(&qwen4);
 }
 
 /// GitHub #951: a solo read at the 16 GB plan's solo width, cut as the
@@ -638,4 +704,17 @@ fn a_graphed_flash_next_chunk_prefills_as_an_eager_one() {
         return;
     }
     check(&flash_next, None, LastLayer { layer: 47, hidden: 2560 });
+}
+
+/// GitHub #974: on the file `IGNIS_TEST_QWEN4_EXPERTS` names, the trellis file
+/// by default.
+#[test]
+#[ignore = "GPU profile only: the real artifacts"]
+fn a_dflash2_load_graphs_the_chunks_below_its_drafter_floor() {
+    let path = qwen4_test_artifact();
+    if !path.exists() {
+        gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
+        return;
+    }
+    a_dflash2_load_graphs_the_chunks_its_window_keeps_nothing_of(&path);
 }

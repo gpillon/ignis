@@ -309,7 +309,8 @@ struct ignis_prefill_options {
    * a span wholly below it taps nothing, and the drafter window's frontier
    * still moves to the span's end, so every check on that frontier holds. 0
    * is the span rule alone, and what a NULL options pointer means. Unread on a
-   * load without the drafter, on the per-token route and on Flash-Next. */
+   * load without the drafter and on the per-token route. GitHub #974: a
+   * Flash-Next program's chunk that taps nothing may run as a graph. */
   uint64_t drafter_floor;
   /* GitHub #519: the next prompt token -- the prompt's token right after this
    * span, or -1 on the prompt's last span, whose draw is the sequence's

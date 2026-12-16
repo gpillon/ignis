@@ -172,30 +172,17 @@ impl Default for PrefillGraphBudget {
 }
 
 impl PrefillGraphBudget {
-    /// Every shape's exec, in whole pages. GitHub #951: the leaf holds the
-    /// execs it keeps and readies within it at once
+    /// The plan's `prefill_graphs` line on a Flash-Next program's load, with
+    /// either drafter or none: every shape's exec, in whole pages. GitHub
+    /// #951: the leaf holds the execs it keeps and readies within it at once
     /// (`ignis_model_load_options::prefill_graph_bytes`,
     /// `kernel/src/flash_next/prefill_graph.h`): the driver gives back
     /// nothing an exec took, so the line is what the execs ever need at once.
+    /// GitHub #974: a DFlash2 load's too, whose chunks below the drafter
+    /// floor run as graphs.
     pub fn bytes(&self) -> u64 {
         (u64::from(self.slots.min(PREFILL_GRAPH_SLOTS_MAX)) * self.exec_bytes).div_ceil(PREFILL_GRAPHS_PAGE_BYTES)
             * PREFILL_GRAPHS_PAGE_BYTES
-    }
-
-    /// The plan's `prefill_graphs` line on a Flash-Next program's load of
-    /// `backend`: [`PrefillGraphBudget::bytes`], or none on a load with a
-    /// DFlash2 drafter (the review of #866). Its drafter's window keeps the
-    /// rows of a span's last chunk, the one each span the server sends is,
-    /// and the leaf runs a chunk with taps eagerly; it graphs no chunk on
-    /// such a load at all (`kernel/src/flash_next/program.cu`), so the plan
-    /// and the leaf agree.
-    pub fn line(&self, backend: Option<crate::speculation::SpeculativeBackend>) -> u64 {
-        match backend {
-            Some(crate::speculation::SpeculativeBackend::Dflash2) => 0,
-            Some(crate::speculation::SpeculativeBackend::Mtp | crate::speculation::SpeculativeBackend::VerifyOnly) | None => {
-                self.bytes()
-            }
-        }
     }
 }
 
@@ -1241,21 +1228,6 @@ mod tests {
         assert_eq!(offloaded.expert_cache_bytes - with.expert_cache_bytes, prefill_graph_bytes());
     }
 
-    /// The review of #866: a load with a DFlash2 drafter runs no prompt
-    /// chunk as a graph (its taps keep every chunk eager, and the leaf graphs
-    /// none on such a load), so its plan has no `prefill_graphs` line; every
-    /// other Flash-Next program's load, the MTP head's and one with no
-    /// drafter, has the whole line.
-    #[test]
-    fn a_dflash2_load_plans_no_prefill_graphs_line() {
-        use crate::speculation::SpeculativeBackend;
-        let budget = PrefillGraphBudget::default();
-        assert_eq!(budget.line(Some(SpeculativeBackend::Dflash2)), 0);
-        for backend in [None, Some(SpeculativeBackend::Mtp), Some(SpeculativeBackend::VerifyOnly)] {
-            assert_eq!(budget.line(backend), 24 * MIB, "{backend:?}");
-        }
-    }
-
     /// GitHub #878: the line holds the execs a load keeps, one a shape the
     /// leaf keeps (`kSlots`, `kernel/src/flash_next/prefill_graph.h`, read
     /// here as text: a count changed on one side alone goes red), at an
@@ -1278,7 +1250,7 @@ mod tests {
     /// shapes never more than the leaf keeps.
     #[test]
     fn the_prefill_graphs_line_follows_its_fields() {
-        let line = |slots, exec_bytes| PrefillGraphBudget { slots, exec_bytes }.line(None);
+        let line = |slots, exec_bytes| PrefillGraphBudget { slots, exec_bytes }.bytes();
         assert_eq!(line(1, 12 * MIB), 12 * MIB);
         assert_eq!(line(2, 5 * MIB), 10 * MIB);
         assert_eq!(line(1, 5 * MIB + 1), 6 * MIB, "whole pages");

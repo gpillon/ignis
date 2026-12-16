@@ -22,6 +22,9 @@
 //!   after it: the claimant drafts what the conversation that captured it
 //!   drafts, so no part of the prompt is read again to rebuild the window.
 //!
+//! A long prompt read at the drafter floors the scheduler gives its jobs drafts
+//! as one read without them, the chunks below the floor run as graphs (#974).
+//!
 //! The load's blob identity names its drafter, so a blob of a load with
 //! another drafter, or none, is never read as this one's.
 //!
@@ -131,8 +134,14 @@ impl Run<'_> {
     }
 
     fn prefill(&self, seq: &mut FlashNextSequence, tokens: &[u32], start: usize) {
+        self.prefill_job(seq, tokens, start, 0, None);
+    }
+
+    /// A prompt's span as the scheduler's job gives it: its drafter floor and
+    /// the prompt's token after it, with which it draws nothing.
+    fn prefill_job(&self, seq: &mut FlashNextSequence, tokens: &[u32], start: usize, floor: u32, next: Option<u32>) {
         self.leaf
-            .prefill(self.model, seq, tokens, start as u32, 0, None, false, false, DecodeParams::default(), &[], None, None, None)
+            .prefill(self.model, seq, tokens, start as u32, floor, next, false, false, DecodeParams::default(), &[], None, None, None)
             .unwrap_or_else(|code| panic!("prefill of {} at {start}: leaf code {code}", tokens.len()));
     }
 
@@ -190,6 +199,34 @@ fn assert_same_rounds(got: &[Round], want: &[Round], what: &str) {
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         assert_eq!(g, w, "{what}: round {i} is not the never-moved conversation's");
     }
+}
+
+/// GitHub #974: the leaf hands each span's drafter floor to the program. A
+/// prompt of three 2,048-token chunks and the rest, read at the floor the
+/// scheduler gives its jobs (its end less the window), runs the chunks below
+/// the floor as graphs, where the same read without floors runs none, and
+/// decodes the same rounds, drafts included.
+fn a_floored_prompt_drafts_as_a_tapped_one(run: &Run<'_>, text: &[u32], label: &str) {
+    const CHUNK: usize = 2048;
+    let prompt: Vec<u32> = text.iter().copied().cycle().take(3 * CHUNK + 741).collect();
+    let floor = prompt.len() as u32 - ignis_core::speculation::DFLASH2_WINDOW_TOKENS as u32;
+    let graphed = || run.leaf.counter_source().read().prefill_graphs.graphed;
+    let read = |floor: u32| {
+        let before = graphed();
+        let mut seq = run.fresh();
+        for (i, span) in prompt.chunks(CHUNK).enumerate() {
+            run.prefill_job(&mut seq, span, i * CHUNK, floor, prompt.get((i + 1) * CHUNK).copied());
+        }
+        let graphs = graphed() - before;
+        let rounds = run.decode(&mut seq, ROUNDS);
+        run.leaf.release_sequence(run.model, seq);
+        (graphs, rounds)
+    };
+    let (none, tapped) = read(0);
+    let (below, floored) = read(floor);
+    assert_eq!((none, below), (0, 2), "{label}: the chunks run as graphs with no floor, and at the prompt's");
+    assert!(tapped.iter().any(|r| r.spec.is_some_and(|s| s.accepted > 0)), "{label}: the long prompt's drafts land");
+    assert_same_rounds(&floored, &tapped, &format!("{label}, a prompt read at its drafter floor"));
 }
 
 fn moves_draft_as_never_moved(kv_format: KvFormat) {
@@ -315,6 +352,8 @@ fn moves_draft_as_never_moved(kv_format: KvFormat) {
     leaf.release_prefix(&model, prefix);
     run.prefill(&mut seq, &tokens[whole..], whole);
     assert_same_rounds(&run.finish(seq, new, 2 * ROUNDS), &reference, &format!("{label}, the prefix back from KV-RAM"));
+
+    a_floored_prompt_drafts_as_a_tapped_one(&run, &text, &label);
 
     let (capacity, used) = leaf.kv_ram_arena_stats();
     assert_eq!(used, 0, "{label}: every blob went back to the {capacity}-byte arena");

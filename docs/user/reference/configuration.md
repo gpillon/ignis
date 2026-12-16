@@ -1222,7 +1222,7 @@ Who pays when an expert model's every expert and one full sequence do not fit th
 | Per model | `--qwen38flashnext-vram-prefill-graph-slots`, `--qwen435ba3b-vram-prefill-graph-slots` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The prompt chunk graphs' line of the VRAM plan (GitHub #951): the shapes of a prompt chunk the load keeps a graph's exec of, 1 or 2 (the running one, and the next chunk's of a new shape), each planned at `prefill_graph_exec_bytes`. The load holds its execs within the line; one that does not fit runs its chunk eagerly. A load with a DFlash2 drafter graphs no chunk and plans no line.
+The prompt chunk graphs' line of the VRAM plan (GitHub #951): the shapes of a prompt chunk the load keeps a graph's exec of, 1 or 2 (the running one, and the next chunk's of a new shape), each planned at `prefill_graph_exec_bytes`. The load holds its execs within the line; one that does not fit runs its chunk eagerly. A load with a DFlash2 drafter runs the chunks its drafter's window keeps nothing of as graphs, and the others eagerly.
 
 ### `vram.prefill_graph_exec_bytes`
 

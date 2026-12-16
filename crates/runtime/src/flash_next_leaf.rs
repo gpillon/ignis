@@ -412,7 +412,7 @@ impl FlashNextLeaf {
         tokens: &[TokenId],
     ) -> Result<(), String> {
         let start = sequence.seq.stats().position as u32;
-        self.run_prefill_span(model, sequence, tokens, start, None, false, DecodeParams::default(), &[], None, None, None)
+        self.run_prefill_span(model, sequence, tokens, start, 0, None, false, DecodeParams::default(), &[], None, None, None)
             .map(|_| ())
             .map_err(|(_, e)| e)
     }
@@ -601,6 +601,7 @@ impl FlashNextLeaf {
         sequence: &mut FlashNextSequence,
         tokens: &[TokenId],
         start_position: u32,
+        drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
         params: DecodeParams,
@@ -615,6 +616,7 @@ impl FlashNextLeaf {
             sequence,
             tokens,
             start_position,
+            drafter_floor,
             next_prompt_token,
             keeps_draw,
             params,
@@ -635,6 +637,7 @@ impl FlashNextLeaf {
         sequence: &mut FlashNextSequence,
         tokens: &[TokenId],
         start_position: u32,
+        drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
         params: DecodeParams,
@@ -672,6 +675,9 @@ impl FlashNextLeaf {
             next_prompt_token,
             keeps_draw,
             next_span,
+            // GitHub #974: a chunk below the floor keeps nothing for a DFlash2
+            // drafter, so the program may run it as a graph.
+            u64::from(drafter_floor),
             sampling_params(params),
             &permitted,
             step_redirect(redirect.as_deref(), &stop_ids),
@@ -1048,8 +1054,7 @@ impl StepLeaf for FlashNextLeaf {
         sequence: &mut Self::Sequence,
         tokens: &[TokenId],
         start_position: u32,
-        // GitHub #506: Flash-Next carries no DFlash2 drafter to tap.
-        _drafter_floor: u32,
+        drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
         // #581: Flash-Next repairs nothing, so its draws keep no scores.
@@ -1068,6 +1073,7 @@ impl StepLeaf for FlashNextLeaf {
             sequence,
             tokens,
             start_position,
+            drafter_floor,
             next_prompt_token,
             keeps_draw,
             params,
@@ -1081,15 +1087,14 @@ impl StepLeaf for FlashNextLeaf {
     /// GitHub #557: a span of a multimodal prompt, on a load with vision --
     /// its three-axis positions, its rope delta and the media columns over
     /// its placeholders (the n-gram rows hash the placeholders' ids, as the
-    /// checkpoint's own does). The drafter floor is the 27B's, the readouts
-    /// stay the 27B's.
+    /// checkpoint's own does). The readouts stay the 27B's.
     fn prefill_multimodal(
         &self,
         model: &Self::Model,
         sequence: &mut Self::Sequence,
         tokens: &[TokenId],
         start_position: u32,
-        _drafter_floor: u32,
+        drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
         // #581: Flash-Next repairs nothing, so its draws keep no scores.
@@ -1121,6 +1126,7 @@ impl StepLeaf for FlashNextLeaf {
             sequence,
             tokens,
             start_position,
+            drafter_floor,
             next_prompt_token,
             keeps_draw,
             params,

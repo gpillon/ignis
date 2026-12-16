@@ -1506,6 +1506,7 @@ pub fn prefill_flash_next(
         next_prompt_token,
         keeps_draw,
         0,
+        0,
         sampling,
         permitted,
         redirect,
@@ -1529,6 +1530,11 @@ pub fn prefill_flash_next(
 /// `next_span` (GitHub #951) is the tokens of the sequence's next span if
 /// the caller sends it next, or 0 (`ignis_prefill_options::next_span_tokens`):
 /// a hint the program readies that span's prompt chunk graph by.
+///
+/// `drafter_floor` is [`prefill_program_draw`]'s (GitHub #506): on a load with
+/// a DFlash2 drafter the first position a later window of it reads, 0 the
+/// span rule alone. A chunk below it keeps nothing for the drafter, so it may
+/// run as a graph (GitHub #974).
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_flash_next_deferred(
     model: &Model,
@@ -1539,6 +1545,7 @@ pub fn prefill_flash_next_deferred(
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
     next_span: u32,
+    drafter_floor: u64,
     sampling: SamplingParams,
     permitted: &[i32],
     redirect: Redirect<'_>,
@@ -1558,6 +1565,7 @@ pub fn prefill_flash_next_deferred(
         next_prompt_token,
         keeps_draw,
         next_span,
+        drafter_floor,
         sampling,
         permitted,
         redirect,
@@ -1587,6 +1595,7 @@ fn prefill_span_call(
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
     next_span: u32,
+    drafter_floor: u64,
     sampling: SamplingParams,
     permitted: &[i32],
     redirect: Redirect<'_>,
@@ -1633,6 +1642,7 @@ fn prefill_span_call(
         next_prompt_token: next_prompt_token_field("prefill_flash_next", next_prompt_token)?,
         keeps_draw: i32::from(keeps_draw),
         next_span_tokens: next_span,
+        drafter_floor,
         ..PrefillRoute::Chunked.to_options(ComputePolicy::EngineDefault)
     };
     if let Some(span) = span {

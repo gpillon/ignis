@@ -837,8 +837,9 @@ config_group! {
         /// shapes of a prompt chunk the load keeps a graph's exec of, 1 or 2
         /// (the running one, and the next chunk's of a new shape), each
         /// planned at `prefill_graph_exec_bytes`. The load holds its execs
-        /// within the line; one that does not fit runs its chunk eagerly. A
-        /// load with a DFlash2 drafter graphs no chunk and plans no line.
+        /// within the line; one that does not fit runs its chunk eagerly.
+        /// A load with a DFlash2 drafter runs the chunks its drafter's window
+        /// keeps nothing of as graphs, and the others eagerly.
         prefill_graph_slots: Slots = super::DEFAULT_PREFILL_GRAPH_SLOTS,
             between(1, ignis_core::vram::PREFILL_GRAPH_SLOTS_MAX as i64), EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The device memory one exec of a prompt chunk's graph is planned to

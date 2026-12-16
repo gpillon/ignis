@@ -47,6 +47,7 @@ impl FlashNextEngine {
             None,
             false,
             0,
+            0,
             SamplingParams::greedy(),
             &[],
             Redirect::NONE,
@@ -65,7 +66,8 @@ impl FlashNextEngine {
     /// position, whose logits it returns. Its n-gram rows as
     /// [`Self::span_at`]'s; `next_span` the tokens of the span the server
     /// sends next, or 0 (`step::prefill_flash_next_deferred`'s, a hint the
-    /// program readies that span's graph by). Test-only:
+    /// program readies that span's graph by); `drafter_floor` the first
+    /// position a later DFlash2 window reads, or 0. Test-only:
     /// `tests/flash_next_prefill_graphs_gpu.rs`. No serving path calls it.
     #[doc(hidden)]
     pub fn span_served(
@@ -75,6 +77,7 @@ impl FlashNextEngine {
         tokens: &[u32],
         next: Option<u32>,
         next_span: u32,
+        drafter_floor: u64,
         deferred: DeferredRows,
     ) -> Result<Option<Vec<f32>>, String> {
         if next.is_none() {
@@ -96,6 +99,7 @@ impl FlashNextEngine {
             next,
             false,
             next_span,
+            drafter_floor,
             SamplingParams::greedy(),
             &[],
             Redirect::NONE,

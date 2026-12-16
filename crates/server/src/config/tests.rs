@@ -1040,7 +1040,7 @@ fn the_prefill_attention_pairs_are_qwen4s_speed_option() {
 fn the_prefill_graphs_line_is_two_fields_with_the_measured_defaults() {
     let budget = |config: &Config| crate::runtime::EngineShape::from(&config.for_family(ModelFamily::Qwen4_35bA3b).unwrap()).prefill_graphs;
     assert_eq!(budget(&config(&[])), ignis_core::vram::PrefillGraphBudget { slots: 2, exec_bytes: 12 << 20 });
-    assert_eq!(budget(&config(&[])).line(None), 24 << 20);
+    assert_eq!(budget(&config(&[])).bytes(), 24 << 20);
     let named = config(&["--vram-prefill-graph-slots", "1", "--vram-prefill-graph-exec-bytes", "16M"]);
     assert_eq!(budget(&named), ignis_core::vram::PrefillGraphBudget { slots: 1, exec_bytes: 16 << 20 });
     let env = env_map(&[("IGNIS_VRAM_PREFILL_GRAPH_EXEC_BYTES", "8M")]);
