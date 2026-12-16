@@ -94,6 +94,21 @@ So the mix releases at Qwen4-35B-A3B's geometry alone; built that way, Flash-Nex
 every row. Flash-Next's decode router, whose logits are now a dependent too (`ignis_kernel_moe_bench`, calls back to back,
 two passes): 3.4 to 3.2 us at 1 row, 4.1 to 3.9 and 4.1 at 3.
 
+**Served with the other** of the two changes to the round's launches (#978 and #981 together, not apart), one request at a
+time, the two builds alternated A B B A, medians: 8 runs of each fixture a build (the
+structured text at temperature 0, conversation and prose at 0.6) and recorded agent requests (temperature 0, and
+temperature 1 at top-p 0.95 and top-k 20):
+
+| text | before both, tok/s | after | a round, ms | after |
+|---|--:|--:|--:|--:|
+| structured | 979 | 1,025 | 7.78 | 7.43 |
+| conversation | 537 | 563 | 5.30 | 5.05 |
+| prose | 409 | 433 | 4.85 | 4.58 |
+| agent requests, temperature 0 | 747 | 832 | 5.04 | 4.52 |
+| agent requests, temperature 1 | 690 | 763 | 5.23 | 4.73 |
+
+The fixtures' texts are the same by hash, and the first token of prompts of 8,192 to 250,000 tokens comes as before.
+
 ## Finding
 
 Observed:
@@ -127,7 +142,7 @@ an h that nobody makes. Run one at few rows and under a timeout.
 
 ## Limits and unknowns
 
-- Not measured served: no round's time, no written tokens a second.
+- Served, it was measured only together with #978.
 - One layer's records and routing, and synthetic dense weights, on one card.
 - At eight rows of eight different texts the gain is 1.9%, one pass.
 - The lone one-row call above.

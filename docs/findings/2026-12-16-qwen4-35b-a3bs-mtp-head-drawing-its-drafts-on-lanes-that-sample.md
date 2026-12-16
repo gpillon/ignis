@@ -91,6 +91,26 @@ not measured again.
 the distribution its round's logits give, their count of first choices and their surprise within 2.2 standard deviations
 of what that distribution says; a greedy lane's tokens, drafts and chances are the fixed draft's.
 
+### Served
+
+One request at a time, the two builds alternated A B B A, medians: 8 runs of each fixture a build (the
+structured text at temperature 0, conversation and prose at 0.6) and recorded agent requests (temperature 0, and
+temperature 1 at top-p 0.95 and top-k 20), the latter over three seeds: #977's build before and this change after:
+
+| text | before, tok/s | after | a round, ms | after |
+|---|--:|--:|--:|--:|
+| agent requests, temperature 1 | 624 | 692 | 4.97 | 5.21 |
+| agent requests, temperature 0 | 749 | 755 | 5.02 | 4.98 |
+| structured | 979 | 977 | 7.78 | 7.79 |
+| conversation | 527 | 533 | 4.93 | 5.34 |
+| prose | 420 | 404 | 4.56 | 4.91 |
+
+At temperature 1 the agent requests commit 3.61 tokens a round where they committed 3.10. Conversation and prose are one
+text a build here. On nine prompts (three each of prose, chat and code, one prose and one chat in Italian) by three
+seeds, up to 500 tokens, `fixed` to `sampled` on this build: prose 431 to 437 tok/s at temperature 0.6 and 428 to 435 at
+1, chat 476 to 466 and 456 to 465, code 527 to 537 and 491 to 537; two requests at once at temperature 1, 648 to 664
+together, four 870 to 883.
+
 ## Finding
 
 - Observed: drawing the head's drafts commits 16 to 20% more tokens a round on agent requests and writes them about 8%
@@ -110,8 +130,7 @@ of what that distribution says; a greedy lane's tokens, drafts and chances are t
 
 ## Limits and unknowns
 
-- The speeds are the engine's, one or two requests on the RTX 5090, not a server's; the served comparison is the
-  coordinator's of #975.
+- The speeds are the engine's, one or two requests on the RTX 5090, but for the served section's.
 - The modelled gain of the square root over the share to the 0.7 (+6.5% against +6.2%) is inside the noise, and on the
   three other texts priced (code, chat) neither was resolved from the plain share.
 - The costs of 0.2 were tuned at temperature 0 for the fixed draft; they were not tuned again for drawn drafts.

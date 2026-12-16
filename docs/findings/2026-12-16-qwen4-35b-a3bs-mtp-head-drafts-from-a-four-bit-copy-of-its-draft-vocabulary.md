@@ -79,6 +79,21 @@ same drafts.
   against 100, the decode's two more shifts and merges a weight, and twice the distance in chance.
 - Two rows a warp: 112.6 us against 77.5 for the copy's rows at eight tokens. Fewer, more or wider blocks: none faster.
 
+**Served**, one request at a time, the two builds alternated A B B A, medians: 8 runs of each fixture a build (the
+structured text at temperature 0, conversation and prose at 0.6) and recorded agent requests (temperature 0, and
+temperature 1 at top-p 0.95 and top-k 20), #980's build before and this change after, while other
+builds ran on the host:
+
+| text | before, tok/s | after | a round, ms | after |
+|---|--:|--:|--:|--:|
+| structured | 930 | 981 | 8.19 | 7.76 |
+| conversation | 510 | 530 | 5.10 | 4.91 |
+| prose | 408 | 420 | 4.70 | 4.56 |
+| agent requests, temperature 0 | 723 | 758 | 5.20 | 4.96 |
+| agent requests, temperature 1 | 584 | 595 | 5.04 | 4.89 |
+
+The fixtures' texts are the same by hash.
+
 ## Finding
 
 Observed: four bits with a scale a row rank the list well enough that the FP8 rows' best was in the copy's 16 best on
@@ -95,7 +110,7 @@ the ticket's aim of 50 us a step for the whole head is not met, and four bits ca
 
 ## Limits and unknowns
 
-- The served speed is not measured here, nor the step inside its graph.
+- The step was not timed inside its graph.
 - A head in the six-bit form (#881) takes no copy: it drafts from its own rows, as before.
 - Japanese, which the list holds least, was not among the texts of the gate. In the drafting suite's test
   (`on_the_draft_vocabulary_both_drafters_keep_the_text`, 2 drafts) its request takes 1.78 tokens a round on the copy and

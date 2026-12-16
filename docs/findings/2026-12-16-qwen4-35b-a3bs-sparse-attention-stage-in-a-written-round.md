@@ -130,7 +130,20 @@ Dropped:
 
 ## Served
 
-Not measured here: the coordinator's pair measures it.
+**Served with the other** of the two changes to the round's launches (#978 and #981 together, not apart), one request at a
+time, the two builds alternated A B B A, medians: 8 runs of each fixture a build (the
+structured text at temperature 0, conversation and prose at 0.6) and recorded agent requests (temperature 0, and
+temperature 1 at top-p 0.95 and top-k 20):
+
+| text | before both, tok/s | after | a round, ms | after |
+|---|--:|--:|--:|--:|
+| structured | 979 | 1,025 | 7.78 | 7.43 |
+| conversation | 537 | 563 | 5.30 | 5.05 |
+| prose | 409 | 433 | 4.85 | 4.58 |
+| agent requests, temperature 0 | 747 | 832 | 5.04 | 4.52 |
+| agent requests, temperature 1 | 690 | 763 | 5.23 | 4.73 |
+
+The fixtures' texts are the same by hash, and the first token of prompts of 8,192 to 250,000 tokens comes as before.
 
 ## Limits and unknowns
 
