@@ -13,13 +13,15 @@
 
 #include "draft_vocab.h"
 
+#include "draft_copy.h"
+#include "draft_select.cuh"
+
 #include "../f6_rows.cuh"
 #include "../fp8_gemv_rows.cuh"
 
 #include <cuda_bf16.h>
 
 #include <algorithm>
-#include <climits>
 #include <cmath>
 #include <exception>
 #include <string>
@@ -30,8 +32,6 @@ namespace {
 
 constexpr int kRows = 2;           // head rows a warp holds
 constexpr int kWarps = 4;          // warps a score block
-constexpr int kTopThreads = 128;   // threads a top block
-constexpr int32_t kSlice = 2048;   // entries a top block selects from
 constexpr int kMaxTokens = IGNIS_FP8_GEMV_MAX_TOKENS;
 
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
@@ -153,72 +153,6 @@ __global__ void __launch_bounds__(kWarps * 32)
   }
 }
 
-struct Entry {
-  float value;
-  int32_t id;
-};
-
-__device__ __forceinline__ bool better(const Entry &a, const Entry &b) {
-  return a.value > b.value || (a.value == b.value && a.id < b.id);
-}
-
-__device__ __forceinline__ Entry sentinel() { return Entry{-__int_as_float(0x7f800000), INT_MAX}; }
-
-template <int K>
-__device__ __forceinline__ void insert(Entry (&list)[K], Entry e) {
-  if (!better(e, list[K - 1])) return;
-#pragma unroll
-  for (int i = K - 1; i > 0; --i) {
-    // Shift down while the one above is worse than e.
-    const bool shift = better(e, list[i - 1]);
-    list[i] = shift ? list[i - 1] : (better(e, list[i]) ? e : list[i]);
-  }
-  if (better(e, list[0])) list[0] = e;
-}
-
-// The block's k best of its threads' sorted lists, best first, into out[0..K) (thread 0's view
-// after the call; every thread calls it).
-template <int K>
-__device__ void drain(Entry (&list)[K], Entry *out) {
-  __shared__ Entry heads[kTopThreads / 32];
-  __shared__ int winner_lane[kTopThreads / 32];
-  __shared__ int winner_thread;
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  int cursor = 0;
-  for (int round = 0; round < K; ++round) {
-    Entry head = sentinel();
-#pragma unroll
-    for (int i = 0; i < K; ++i) head = i == cursor ? list[i] : head;
-    Entry best = head;
-    int from = lane;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      Entry other{__shfl_xor_sync(0xffffffffU, best.value, offset), __shfl_xor_sync(0xffffffffU, best.id, offset)};
-      const int other_from = __shfl_xor_sync(0xffffffffU, from, offset);
-      if (better(other, best) || (!better(best, other) && other_from < from)) {
-        best = other;
-        from = other_from;
-      }
-    }
-    if (lane == 0) {
-      heads[warp] = best;
-      winner_lane[warp] = from;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      int w = 0;
-      for (int i = 1; i < kTopThreads / 32; ++i) {
-        if (better(heads[i], heads[w])) w = i;
-      }
-      out[round] = heads[w];
-      winner_thread = w * 32 + winner_lane[w];
-    }
-    __syncthreads();
-    if (static_cast<int>(threadIdx.x) == winner_thread) ++cursor;
-    __syncthreads();
-  }
-}
-
 // Block (s, t): slice s's k best of row t into partial[t][s][0..k).
 template <int K>
 __global__ void __launch_bounds__(kTopThreads)
@@ -244,21 +178,6 @@ __global__ void __launch_bounds__(kTopThreads)
   if (threadIdx.x < K) {
     partial[(static_cast<std::size_t>(t) * gridDim.x + s) * K + threadIdx.x] = out[threadIdx.x];
   }
-}
-
-// GitHub #833: the softmax mass of entries against their best, (max, sum of exp(value - max)); an
-// empty one is (-inf, 0). Two masses join as one whatever their order: max, a rounded multiply and
-// a rounded add (no contraction) are commutative, and the reductions below run in a fixed order,
-// so a row's chance has the same bits on every run.
-struct Mass {
-  float max;
-  float sum;
-};
-
-__device__ __forceinline__ Mass join(const Mass &a, const Mass &b) {
-  const float m = fmaxf(a.max, b.max);
-  if (m == -__int_as_float(0x7f800000)) return Mass{m, 0.0F};
-  return Mass{m, __fadd_rn(__fmul_rn(a.sum, expf(a.max - m)), __fmul_rn(b.sum, expf(b.max - m)))};
 }
 
 // Block (s, t): the mass of slice s of row t's scored entries into mass[t][s] (top's slices): its
@@ -458,7 +377,17 @@ std::size_t device_bytes(uint32_t listed, int32_t vocab, int32_t max_rows, bool 
 std::size_t held_bytes(const Vocab &v) {
   const auto bytes = [](const ninfer::DeviceBuffer *b) -> std::size_t { return b != nullptr ? b->bytes : 0; };
   return bytes(v.ids.get()) + bytes(v.member.get()) + bytes(v.control.get()) + bytes(v.partial.get()) +
-         bytes(v.staged.get());
+         bytes(v.staged.get()) + (v.copy != nullptr ? held_bytes(*v.copy) : 0);
+}
+
+int32_t add_copy(Vocab &v, const Linear &head, cudaStream_t stream, std::string *error) {
+  if (v.context || head.rows != v.vocab || select_bytes(v.listed, v.max_rows) > v.partial->bytes) {
+    *error = "the draft vocabulary's four-bit copy is of a list without context rows, of a head of its " +
+             std::to_string(v.vocab) + " rows";
+    return -1;
+  }
+  v.copy = make_copy(head, static_cast<const int32_t *>(v.ids->p), v.listed, stream, error);
+  return v.copy != nullptr ? 0 : -1;
 }
 
 std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab, int32_t max_rows, bool context,
@@ -524,6 +453,10 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
   if (chances != nullptr && k != 1) {
     fn_set_error("draft vocabulary: a chance is stated for a draft step's best alone (k 1), not k " + std::to_string(k));
     return -1;
+  }
+  if (v.copy != nullptr && chances != nullptr) {
+    return copy_best(*v.copy, head, static_cast<const int32_t *>(v.ids->p), x, rows, logits, v.partial->p, ids, values,
+                     chances, stream);
   }
   const auto *codes = static_cast<const uint8_t *>(head.data);
   const std::size_t codes_bytes = static_cast<std::size_t>(head.rows) * head.cols;

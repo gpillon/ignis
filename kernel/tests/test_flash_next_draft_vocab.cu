@@ -15,6 +15,8 @@
 // - A list is refused by name: no id, too few, one outside the vocabulary, one twice.
 // - GitHub #881: on a head in the six-bit form (ignis_f6_linear.h) a list's k best are, ids and
 //   values bit for bit, those of the FP8 head holding the form's rounded codes, from one row to eight.
+// - GitHub #977: a draft step on the list's four-bit copy picks the head's best of the rows the copy
+//   ranks first, and states its chance, as a host computes both from the copy and the head.
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
@@ -690,6 +692,179 @@ void chance_case(int32_t cols) {
   }
 }
 
+// GitHub #977: a draft step on the four-bit copy (draft_copy.h). Against a host reference made from the
+// whole head's logits and the copy as it was made:
+//   - the copy: each code is the nearest of its 16 values to the FP8 weight at the row's scale, and the
+//     row's squared error is at most that of a step of 0.3 of its root mean square;
+//   - the pick is the best, by the head's own BF16 logit and then the smaller id, of the rows the copy
+//     ranks first (16 at most, draft_copy.cu's cut), its logit the head's bit for bit;
+//   - its chance is its share of those rows' head logits and the others' from the copy;
+//   - one row gives at eight what it gives alone, bit for bit, and a graph what the eager call gives.
+// 2,500 ids span five slices; 16, the fewest a list holds, are all candidates.
+void copy_case(int32_t count) {
+  constexpr int32_t cols = dv::kCopyCols;
+  constexpr int32_t kRows = 8;
+  const std::string at = " (four-bit copy, " + std::to_string(count) + " ids)";
+  const Head h = make_head(cols, 700U);
+  const std::vector<int32_t> ids = list_of(count, {}, 31U);
+  const auto v = make(ids, false);
+  std::string error;
+  check(dv::add_copy(*v, h.linear(), nullptr, &error) == 0, "the copy is made: " + error + at);
+  if (v->copy == nullptr) return;
+  check(dv::held_bytes(*v->copy) == dv::copy_bytes(static_cast<uint32_t>(count)) &&
+            dv::held_bytes(*v) == dv::device_bytes(static_cast<uint32_t>(count), kVocab, kRows, false) +
+                                      dv::copy_bytes(static_cast<uint32_t>(count)),
+        "the copy holds the bytes the plan counts" + at);
+  const auto codes = download(static_cast<const uint8_t *>(v->copy->codes->p), static_cast<std::size_t>(count) * cols / 2);
+  const auto scales = download(static_cast<const float *>(v->copy->scales->p), static_cast<std::size_t>(count));
+  const auto code = [&](int32_t j, int32_t c) {
+    return (codes[static_cast<std::size_t>(j) * cols / 2 + c / 2] >> (4 * (c & 1))) & 15;
+  };
+  const std::size_t scales_at = (static_cast<std::size_t>(kVocab) * cols + 255) / 256 * 256;
+  const auto weight = [&](int32_t id, int32_t c) {  // E4M3, without the row's scale
+    const uint8_t b = h.payload[static_cast<std::size_t>(id) * cols + c];
+    const int e = (b >> 3) & 15, m = b & 7;
+    const double a = e == 0 ? std::ldexp(m / 8.0, -6) : std::ldexp(1.0 + m / 8.0, e - 7);
+    return (b & 0x80) != 0 ? -a : a;
+  };
+  int wrong = 0, coarse = 0;
+  for (int32_t j = 0; j < count; ++j) {
+    uint16_t s16;
+    std::memcpy(&s16, &h.payload[scales_at + static_cast<std::size_t>(ids[j]) * 2], 2);
+    const double s = scales[j] / static_cast<double>(bf16_value(s16));  // the step on the E4M3 values
+    double square = 0.0, left = 0.0, plain = 0.0;
+    for (int32_t c = 0; c < cols; ++c) square += weight(ids[j], c) * weight(ids[j], c);
+    const double step = 0.3 * std::sqrt(square / cols);
+    const auto on = [](double w, double q) { return std::min(std::max(std::floor(w / q), -8.0), 7.0) + 0.5; };
+    for (int32_t c = 0; c < cols; ++c) {
+      const double w = weight(ids[j], c);
+      const double e = w - (code(j, c) - 7.5) * s;
+      left += e * e;
+      const double p = w - on(w, step) * step;
+      plain += p * p;
+      // The scale is refit after the codes are chosen, so a code may miss the nearest by a little.
+      wrong += std::fabs(on(w, s) - (code(j, c) - 7.5)) > 1.0;
+    }
+    coarse += left > plain * 1.001;
+  }
+  check(wrong == 0, std::to_string(wrong) + " codes are not their weight's" + at);
+  check(coarse == 0, std::to_string(coarse) + " rows are coarser than a fixed step's" + at);
+
+  const auto x = random_x(kRows, cols, 77U);
+  auto *x_dev = upload(x);
+  const auto logits = whole_logits(h, x_dev, kRows);
+  void *scratch = nullptr;
+  int32_t *picks = nullptr;
+  uint16_t *values = nullptr;
+  float *chances = nullptr;
+  cuda_ok(cudaMalloc(&scratch, static_cast<std::size_t>(kRows) * kVocab * 2), "cudaMalloc logits");
+  cuda_ok(cudaMalloc(&picks, kRows * 4), "cudaMalloc picks");
+  cuda_ok(cudaMalloc(&values, kRows * 2), "cudaMalloc values");
+  cuda_ok(cudaMalloc(&chances, kRows * 4), "cudaMalloc chances");
+  struct Out {
+    std::vector<int32_t> ids;
+    std::vector<uint16_t> values;
+    std::vector<float> chances;
+    bool operator==(const Out &o) const {
+      return ids == o.ids && values == o.values && std::memcmp(chances.data(), o.chances.data(), chances.size() * 4) == 0;
+    }
+  };
+  const auto clear = [&] {
+    cuda_ok(cudaMemset(picks, 0xFF, kRows * 4), "clear");
+    cuda_ok(cudaMemset(values, 0xFF, kRows * 2), "clear");
+    cuda_ok(cudaMemset(chances, 0xFF, kRows * 4), "clear");
+  };
+  const auto read = [&](int32_t rows) {
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    return Out{download(picks, rows), download(values, rows), download(chances, rows)};
+  };
+  const auto run = [&](const uint16_t *from, int32_t rows) {
+    clear();
+    check(dv::top(*v, h.linear(), from, rows, 1, scratch, picks, values, nullptr, chances) == 0,
+          std::string("a step on the copy runs: ") + ignis::flash_next::fn_last_error() + at);
+    return read(rows);
+  };
+  const Out all = run(x_dev, kRows);
+  for (int32_t t = 0; t < kRows; ++t) {
+    const std::string r = "row " + std::to_string(t) + "'s ";
+    std::vector<std::pair<double, int32_t>> screen;
+    for (int32_t j = 0; j < count; ++j) {
+      double sum = 0.0;
+      for (int32_t c = 0; c < cols; ++c) sum += (code(j, c) - 7.5) * static_cast<double>(bf16_value(x[static_cast<std::size_t>(t) * cols + c]));
+      screen.push_back({-sum * scales[j], j});
+    }
+    std::sort(screen.begin(), screen.end());
+    const auto head_logit = [&](int32_t j) { return logits[static_cast<std::size_t>(t) * kVocab + ids[j]]; };
+    // The candidates: of every slice's 4 best (slice s the list's rows s, s + slices, ...), those within
+    // the widest of 12 halvings of a reach of 32 that takes at most 16.
+    const int32_t slices = (count + 511) / 512;
+    std::vector<int32_t> taken(static_cast<std::size_t>(slices), 0);
+    std::vector<int32_t> kept;  // places in `screen`
+    for (int32_t i = 0; i < count; ++i) {
+      if (taken[static_cast<std::size_t>(screen[i].second % slices)]++ < 4) kept.push_back(i);
+    }
+    const auto within = [&](double reach) {
+      return std::count_if(kept.begin(), kept.end(), [&](int32_t i) { return -screen[i].first >= -screen[0].first - reach; });
+    };
+    double reach = 0.0;
+    for (double half = 16.0; half >= 32.0 / 4096.0; half *= 0.5) {
+      if (within(reach + half) <= dv::kCandidates) reach += half;
+    }
+    std::vector<int32_t> candidates;
+    std::vector<bool> exact(static_cast<std::size_t>(count), false);
+    for (int32_t i : kept) {
+      if (-screen[i].first < -screen[0].first - reach) continue;
+      exact[static_cast<std::size_t>(i)] = true;
+      candidates.push_back(ids[screen[i].second]);
+    }
+    const Pick want = best(logits, t, candidates, 1)[0];
+    check(all.ids[t] == want.id && all.values[t] == want.value, r + "pick is the head's best of the copy's candidates" + at);
+    const double top = bf16_value(want.value);
+    double mass = 0.0;
+    for (int32_t i = 0; i < count; ++i) {
+      mass += std::exp((exact[static_cast<std::size_t>(i)] ? static_cast<double>(bf16_value(head_logit(screen[i].second))) : -screen[i].first) - top);
+    }
+    check(std::fabs(all.chances[t] * mass - 1.0) <= 2e-4,
+          r + "chance " + std::to_string(all.chances[t]) + " is the host's " + std::to_string(1.0 / mass) + at);
+    const Out alone = run(x_dev + static_cast<std::size_t>(t) * cols, 1);
+    check(alone == Out{{all.ids[t]}, {all.values[t]}, {all.chances[t]}}, r + "step alone is its step at eight rows" + at);
+  }
+  cudaStream_t stream = nullptr;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  cuda_ok(cudaStreamCreate(&stream), "cudaStreamCreate");
+  cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+  check(dv::top(*v, h.linear(), x_dev, kRows, 1, scratch, picks, values, stream, chances) == 0, "the step captures" + at);
+  cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+  cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+  clear();
+  cuda_ok(cudaGraphLaunch(exec, stream), "launch");
+  cuda_ok(cudaStreamSynchronize(stream), "sync");
+  check(read(kRows) == all, "a graph gives what the eager call gives" + at);
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(stream);
+  for (void *p : {scratch, static_cast<void *>(picks), static_cast<void *>(values), static_cast<void *>(chances),
+                  static_cast<void *>(x_dev), h.device}) {
+    cudaFree(p);
+  }
+}
+
+// GitHub #977: a list with context rows, and a head of another width, take no copy.
+void copy_refusal_case() {
+  const std::vector<int32_t> ids = list_of(2500, {}, 3U);
+  const Head h = make_head(dv::kCopyCols, 701U), wide = make_head(2560, 702U);
+  std::string error;
+  check(dv::add_copy(*make(ids), h.linear(), nullptr, &error) != 0 && error.find("context") != std::string::npos,
+        "a list with context rows takes no copy: " + error);
+  check(dv::add_copy(*make(ids, false), wide.linear(), nullptr, &error) != 0 && error.find("2048") != std::string::npos,
+        "a head of 2,560 columns takes no copy: " + error);
+  check(!dv::copy_fits(wide.linear(), 2500) && !dv::copy_fits(h.linear(), kVocab / 2 + 1) && dv::copy_fits(h.linear(), 2500),
+        "the copy is for a 2,048-column head and at most half its rows");
+  cudaFree(h.device);
+  cudaFree(wide.device);
+}
+
 int main() {
   int device_count = 0;
   if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -712,6 +887,9 @@ int main() {
   graph_case();
   chance_case(2048);  // Qwen4-35B-A3B
   chance_case(2560);  // Flash-Next's width (its head scores no list; the op is the same)
+  copy_case(2500);  // GitHub #977
+  copy_case(dv::kMaxTop);
+  copy_refusal_case();
   if (g_failed != 0) {
     std::fprintf(stderr, "flash_next draft_vocab: %d check(s) failed\n", g_failed);
     return EXIT_FAILURE;

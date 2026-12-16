@@ -242,6 +242,14 @@ int32_t shared_fp8_rows(const FlashNextModel &fn) {
   return std::max({fn.rows(), static_cast<int32_t>(fn.prefill_chunk_tokens), static_cast<int32_t>(fn.solo_tokens)});
 }
 
+// GitHub #977: whether the drafter's chain steps score their draft vocabulary on a four-bit copy of its
+// rows (draft_copy.h): the MTP head's, on a list without context rows and a head the copy is made for.
+// DFlash2's one head pass a round reads its 16 best from the FP8 rows.
+bool drafts_on_copy(const FlashNextModel &fn) {
+  return fn.speculative_backend == IGNIS_SPECULATIVE_MTP && !fn.draft_vocab_ids.empty() && !fn.draft_vocab_context &&
+         draft_vocab::copy_fits(fn.weights->head, static_cast<uint32_t>(fn.draft_vocab_ids.size()));
+}
+
 Sizes plan_sizes(const FlashNextModel &fn) {
   const Geometry &g = fn.g;
   const ignis_moe_geometry moe = g.moe();
@@ -322,6 +330,8 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   if (!fn.draft_vocab_ids.empty()) {
     s.drafter += draft_vocab::device_bytes(static_cast<uint32_t>(fn.draft_vocab_ids.size()), g.vocab,
                                            static_cast<int32_t>(fn.decode_rows), fn.draft_vocab_context);
+    // GitHub #977: and the MTP head's four-bit copy of its rows.
+    if (drafts_on_copy(fn)) s.drafter += draft_vocab::copy_bytes(static_cast<uint32_t>(fn.draft_vocab_ids.size()));
   }
   return s;
 }
@@ -1919,6 +1929,10 @@ int32_t finish_load(ignis_model &model, std::string *error) {
                                          g.vocab, static_cast<int32_t>(fn.decode_rows), fn.draft_vocab_context, error);
     if (fn.draft_vocab == nullptr) {
       *error = "Flash-Next's program's draft vocabulary: " + *error;
+      return -1;
+    }
+    if (drafts_on_copy(fn) && draft_vocab::add_copy(*fn.draft_vocab, fn.weights->head, nullptr, error) != 0) {
+      *error = "Flash-Next's program: " + *error;
       return -1;
     }
   }

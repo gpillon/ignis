@@ -29,6 +29,7 @@
 
 #pragma once
 
+#include "draft_copy.h"
 #include "flash_next_internal.h"
 
 #include "core/arena.h"
@@ -74,6 +75,7 @@ struct Vocab {
   std::unique_ptr<ninfer::DeviceBuffer> staged;       // I32 [kPromptRows]: a prompt's tokens
   std::unique_ptr<ninfer::PinnedHostBuffer> staging;  // the host side of `staged`
   cudaEvent_t staged_copy = nullptr;                  // the last copy out of `staging`
+  std::unique_ptr<Copy> copy;                         // GitHub #977: the four-bit copy, or none
   ~Vocab();
   int32_t rows() const { return listed + (context ? kContextRows : 0); }
 };
@@ -87,6 +89,11 @@ std::string refusal(const int32_t *ids, uint32_t count, int32_t vocab);
 // the same).
 std::size_t device_bytes(uint32_t listed, int32_t vocab, int32_t max_rows, bool context);
 std::size_t held_bytes(const Vocab &v);
+
+// GitHub #977: gives `v` its list's four-bit copy of `head`'s rows (draft_copy.h), made on `stream`,
+// which it synchronizes; its copy_bytes are beside `device_bytes`, and in `held_bytes`. Refused with
+// `context`, whose rows are no list's. 0, or -1 and *error.
+int32_t add_copy(Vocab &v, const Linear &head, cudaStream_t stream, std::string *error);
 
 // The state of a list `refusal` accepted, with its context rows (empty) and the mode (off) when
 // `context`; null and *error on a refusal or an allocation's failure.
@@ -102,6 +109,10 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
 // softmax share of the rows the call scored: 1 / sum_j exp(logit_j - best), over the list (and the
 // filled context rows, or every row in the whole mode), in a fixed order, so the same logits state
 // the same chance on every run. The MTP head states it for each draft; the ids are top's either way.
+//
+// GitHub #977: such a call on a Vocab with a four-bit copy ranks the list on the copy and scores its best
+// rows on the head: the best of those, and its chance with the other rows' share from the copy
+// (draft_copy.h). Every other call reads the head's rows alone.
 int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int32_t k, void *logits, int32_t *ids,
             void *values, cudaStream_t stream, float *chances = nullptr);
 

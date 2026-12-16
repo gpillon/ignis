@@ -19,9 +19,11 @@ ADR 0056 on both drafters.
 - **A draft reads the list and its own lane alone.** Nothing a draft step scores is shared state another
   conversation writes, so a conversation drafts the same whatever runs beside it and wherever it was moved
   (ADR 0110).
-- **The rows are read in place and scored exactly.** Each row's logit is the whole head's at that id, bit for bit
-  up to eight rows a call, and ties go to the smaller id, so where the list holds the whole head's best the draft
-  is the whole head's.
+- **A draft is named by the head's own logits.** DFlash2's pass scores the list's rows in place, each logit the
+  whole head's bit for bit up to eight rows a call, ties to the smaller id. The MTP head's steps rank the list on a
+  four-bit copy of its rows, made at load and counted on the plan's drafter line, and score its best rows, 16 at
+  most, on the FP8 ones, which name the draft and carry its chance (#977): the copy alone moves one pick in twelve
+  and skews the chance the draft length reads (ADR 0112). The copy has no field: it follows the list.
 
 ## Considered Options
 
@@ -35,5 +37,6 @@ ADR 0056 on both drafters.
   Per conversation they would be a state section of the pool, or rows the server stages a round.
 - **The conversion corpus's ids alone** (a list of 15% of the head): about a tenth of the tokens the model writes
   fall outside it, and its drafts lost more tokens a round than the head it saves was worth.
-- **A screen of the whole head through a low-bit copy, rescoring its best rows**: cheaper again, but not exact, and
-  a copy of the head besides the list.
+- **A screen of the whole head through a low-bit copy, rescoring its best rows**: not exact, and a copy of the whole
+  head besides the list. The MTP head's steps do it on the list alone
+  ([finding](../findings/2026-12-16-qwen4-35b-a3bs-mtp-head-drafts-from-a-four-bit-copy-of-its-draft-vocabulary.md)).

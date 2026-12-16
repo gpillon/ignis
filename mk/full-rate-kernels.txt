@@ -121,6 +121,9 @@ cuda     note_prompt_kernel               kernel/src/flash_next/draft_vocab.cu #
 cuda     draft_chances_kernel             kernel/src/flash_next/draft_chance.cu # #829: a DFlash2 draft's stated chance from the selector's scores
 cuda     mass_partial_kernel              kernel/src/flash_next/draft_vocab.cu # #833: a slice's softmax mass against its best
 cuda     chance_kernel                    kernel/src/flash_next/draft_vocab.cu # #833: a row's masses joined, its best's chance
+cuda     screen_kernel                    kernel/src/flash_next/draft_copy.cu  # #977: the list's four-bit copy against a draft step's rows
+cuda     select_kernel                    kernel/src/flash_next/draft_copy.cu  # #977: a slice's best of the copy's logits and its others' mass
+cuda     finish_kernel                    kernel/src/flash_next/draft_copy.cu  # #977: the candidates scored on the FP8 head, the best and its chance
 # The MTP head's step and its chain (#833 lists the file, its kernels on CUDA cores): the norms and the
 # projections' sum of its entries, the drafts handed over, the last committed entries gathered and the
 # chain's stop decided on the device.

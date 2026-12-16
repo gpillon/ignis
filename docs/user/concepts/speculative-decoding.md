@@ -741,6 +741,16 @@ DFlash2's, with the drafts within a few percent of the whole head's
 in its `speculation` attribute), and its ids, under a megabyte, are part of the
 drafter's line of the VRAM plan.
 
+The MTP head reads its list up to seven times a round, so its load also keeps a
+**four-bit copy** of the list's rows, made on the card as the model loads: 84 MB,
+on the same line of the plan. A draft step ranks the list on the copy, then
+scores the best rows, 16 at most, on the model's own 8-bit head: the draft and
+how sure the head says it is come from there. On the texts measured the drafts
+are those of the 8-bit rows, at about 0.06 ms less a step on the RTX 5090
+([finding](../../findings/2026-12-16-qwen4-35b-a3bs-mtp-head-drafts-from-a-four-bit-copy-of-its-draft-vocabulary.md)).
+There is nothing to set: the copy comes and goes with the list. DFlash2, which
+reads its list once a round, keeps to the 8-bit rows and holds no copy.
+
 It can be turned off, to measure what it costs on text it holds
 least: `--qwen435ba3b-spec-draft-vocab false` (or `--spec-draft-vocab false`,
 which Flash-Next ignores) makes both drafters score the whole head,
