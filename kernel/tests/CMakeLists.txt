@@ -1322,6 +1322,12 @@ target_include_directories(ignis_kernel_flash_next_draft_chance_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_draft_chance_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_draft_chance_test COMMAND ignis_kernel_flash_next_draft_chance_test)
+# The sampled draft on the MTP head's chain (kernel/src/flash_next/sampled_chain.cu, GitHub #976). GPU.
+add_executable(ignis_kernel_flash_next_sampled_chain_test test_flash_next_sampled_chain.cu)
+target_include_directories(ignis_kernel_flash_next_sampled_chain_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_sampled_chain_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_sampled_chain_test COMMAND ignis_kernel_flash_next_sampled_chain_test)
 # Slice S2 (kern): the GDN layer core (kernel/src/flash_next/gdn.cu) at the real geometry against
 # an fp64 restatement of the checkpoint's Qwen4ExpTextGatedDeltaNet: prefill chunks, decode lanes
 # eager and as a replayed graph, state carry and slot isolation. GPU.

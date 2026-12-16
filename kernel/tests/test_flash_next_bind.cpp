@@ -1246,10 +1246,11 @@ int main() {
       const std::string undrafted = listed(IGNIS_SPECULATIVE_NONE, list, &none);
       check(undrafted.find("a drafter's") != std::string::npos,
             "a draft vocabulary without a drafter is refused by name: got \"" + undrafted + "\"");
-      // The context rows (a measurement's arm) plan beside the list, and are refused without one.
+      // The context rows (a measurement's arm) plan beside the list, and are refused without one. Counted on
+      // DFlash2: they cost the MTP head's list its four-bit copy (GitHub #977), which is larger than they are.
       ignis_model_reservations with_context{};
-      const std::string context = listed(IGNIS_SPECULATIVE_MTP, list, &with_context, 1);
-      check(context == "(planned)" && with_context.drafter_round_bytes > head_listed.drafter_round_bytes,
+      const std::string context = listed(IGNIS_SPECULATIVE_DFLASH2, list, &with_context, 1);
+      check(context == "(planned)" && with_context.drafter_round_bytes > drafter_listed.drafter_round_bytes,
             "the context rows plan beside the list: got \"" + context + "\"");
       const std::string bare = listed(IGNIS_SPECULATIVE_MTP, {}, &none, 1);
       check(bare.find("draft_vocab_context without") != std::string::npos,
@@ -1360,7 +1361,7 @@ int main() {
     const std::string flash_next_fp8 = plan(&fp8_activations);
     check(flash_next_fp8.find("FP8 prefill dense activations are Qwen4-35B-A3B's") != std::string::npos,
           "FP8 prompt activations on a Flash-Next load are refused by name: got \"" + flash_next_fp8 + "\"");
-    // GitHub #576 (ADR 0090): the sampled draft is the 27B's; Flash-Next's MTP keeps its own rule.
+    // GitHub #976 (ADR 0090): the MTP head draws its drafts from a draft vocabulary; Flash-Next has none.
     ignis_model_load_options sampled{};
     sampled.size = sizeof(sampled);
     sampled.speculative_backend = IGNIS_SPECULATIVE_MTP;
@@ -1369,8 +1370,8 @@ int main() {
     sampled.drafter_temperature_factor = 0.9f;
     sampled.drafter_top_p = 0.95f;
     const std::string rule = plan(&sampled);
-    check(rule.find("draft_rule is the 27B's") != std::string::npos,
-          "the sampled draft on a Flash-Next load is refused by name: got \"" + rule + "\"");
+    check(rule.find("draws the MTP head's drafts from a draft vocabulary") != std::string::npos,
+          "the sampled draft on a load with no draft vocabulary is refused by name: got \"" + rule + "\"");
     // GitHub #307 (spec flash-next/07): Flash-Next drafts with its MTP head; GitHub #814: a DFlash2
     // load names its drafter's dimensions, and Qwen4-35B-A3B's is refused on Flash-Next by its hidden
     // size; so is a row budget no verify round fits.

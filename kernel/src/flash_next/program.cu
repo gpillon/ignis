@@ -283,7 +283,7 @@ Sizes plan_sizes(const FlashNextModel &fn) {
     // GitHub #558: a vision load's commit also restores its blocks' axis records, whose room the
     // prefill scratch lends (finish_load): the line is a text load's.
     s.verify = verify::plan(g, fn.kv_format, fn.decode_lanes, fn.draft_tokens, fn.draft_row_budget,
-                            attention_sections(fn), gdn_layers(fn), fn.mtp != nullptr, fn.vision())
+                            attention_sections(fn), gdn_layers(fn), fn.mtp != nullptr, fn.vision(), fn.draft_rule.sampled)
                    .total();
   }
   if (fn.mtp != nullptr) {
@@ -1438,6 +1438,10 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       return nullptr;
     }
     fn->mtp_chain = chain;
+    // GitHub #976: the load refused the sampled draft but on the MTP head's draft vocabulary (model.cu).
+    if (options->draft_rule == IGNIS_DRAFT_RULE_SAMPLED) {
+      fn->draft_rule = {true, options->drafter_temperature_factor, options->drafter_top_p};
+    }
   }
   // GitHub #880: FP8 activations for a prompt chunk's dense matrices, Qwen4-35B-A3B's alone: they move
   // bits, and Flash-Next keeps its bits until its quality checks run on them.
@@ -1912,7 +1916,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     // while a round does (program_verify checks it is free).
     fn.verify = verify::create(g, fn.kv_format, fn.decode_lanes, fn.draft_tokens, fn.draft_row_budget,
                                attention_sections(fn), gdn_layers(fn), fn.mtp != nullptr, error, fn.vision(),
-                               fn.vision() ? model.scratch->base() : nullptr, model.scratch->capacity());
+                               fn.vision() ? model.scratch->base() : nullptr, model.scratch->capacity(), fn.draft_rule);
     if (fn.verify == nullptr) {
       *error = "Flash-Next's verify round: " + *error;
       return -1;

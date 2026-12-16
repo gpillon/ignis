@@ -23,6 +23,7 @@
 #pragma once
 
 #include "flash_next_internal.h"
+#include "sampled_chain.h"
 
 #include "core/arena.h"
 
@@ -65,7 +66,11 @@ std::size_t select_bytes(int32_t listed, int32_t rows);
 // The best of each of `rows` rows of `x` (BF16 [rows][kCopyCols]): its token id into `out` (I32 [rows]),
 // its logit into `values` (BF16 [rows], or null), its chance into `chances` (FP32 [rows]). `logits` is
 // scratch of FP32 [rows][listed], `partial` of select_bytes. Graph-safe. 0, or -1 with fn_set_error.
+// GitHub #976: with `draw`, a row of a lane that samples gives in place of its best the draft drawn from
+// the candidates' FP8 logits, and the chance a drawn draft states, its q over them kept for the accept
+// (sampled_chain.h); a greedy lane's row gives what it gives without.
 int32_t copy_best(const Copy &c, const Linear &head, const int32_t *ids, const void *x, int32_t rows, void *logits,
-                  void *partial, int32_t *out, void *values, float *chances, cudaStream_t stream);
+                  void *partial, int32_t *out, void *values, float *chances, cudaStream_t stream,
+                  const sampled_chain::Draw *draw = nullptr);
 
 }  // namespace ignis::flash_next::draft_vocab

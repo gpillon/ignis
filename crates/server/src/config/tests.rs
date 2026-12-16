@@ -2939,6 +2939,19 @@ fn the_draft_rule_is_sampled_unless_fixed_is_named_and_rides_the_speculation() {
     assert_eq!(rule(&expect_config(resolve(&[], env).expect("resolve"))), Some((DraftRule::Fixed, drafter(900, 950))));
     let mtp = config(&["--spec-backend", "mtp"]);
     assert_eq!(rule(&mtp).map(|r| r.0), Some(DraftRule::Fixed));
+    // GitHub #976: Qwen4-35B-A3B's MTP head reads them too, on the draft vocabulary it draws from; its
+    // DFlash2 and Flash-Next's head do not.
+    let of = |flags: &[&str], family| rule(&config(flags).for_family(family).expect("starts the model"));
+    let qwen4 = |flags: &[&str]| of(flags, ModelFamily::Qwen4_35bA3b);
+    assert_eq!(qwen4(&["--spec-backend", "mtp"]), Some((DraftRule::Sampled, drafter(900, 950))));
+    let named = ["--spec-backend", "mtp", "--spec-drafter-temperature-factor", "0.8", "--spec-drafter-top-p", "1"];
+    assert_eq!(qwen4(&named), Some((DraftRule::Sampled, drafter(800, 1000))));
+    let fixed_there = ["--spec-backend", "mtp", "--spec-draft-rule", "fixed"];
+    assert_eq!(qwen4(&fixed_there).map(|r| r.0), Some(DraftRule::Fixed));
+    let whole_head = ["--spec-backend", "mtp", "--spec-draft-vocab", "off"];
+    assert_eq!(qwen4(&whole_head).map(|r| r.0), Some(DraftRule::Fixed), "the whole head draws no draft");
+    assert_eq!(qwen4(&["--spec-backend", "dflash2", "--spec-draft-tokens", "7"]).map(|r| r.0), Some(DraftRule::Fixed));
+    assert_eq!(of(&["--spec-backend", "mtp"], ModelFamily::FlashNext).map(|r| r.0), Some(DraftRule::Fixed));
     let flags = [
         "--spec-backend", "dflash2", "--spec-draft-tokens", "7", "--spec-draft-rule", "sampled",
         "--spec-drafter-temperature-factor", "0.8", "--spec-drafter-top-p", "1",
@@ -3252,6 +3265,11 @@ fn the_27b_mtp(flags: &[&str]) -> Result<Config, ConfigError> {
 
 fn mtp(window: u32) -> Speculation {
     Speculation::new(SpeculativeBackend::Mtp, window).unwrap().with_draft_rule(DraftRule::Fixed, DrafterSampling::default())
+}
+
+/// GitHub #976: Qwen4-35B-A3B's MTP head, whose lanes that sample draw their drafts by default.
+fn drawn_mtp(window: u32) -> Speculation {
+    mtp(window).with_draft_rule(DraftRule::Sampled, DrafterSampling::default())
 }
 
 /// AC 1, 2: the 27B takes `mtp` at a window of 0 to 7, 7 when none is named
@@ -3576,7 +3594,8 @@ fn a_window_for_the_27b_leaves_a_profiles_mtp_head_its_own() {
         let started = config(&["--profile", profile, "--spec-draft-tokens", "10"]);
         assert_eq!(started.for_family(ModelFamily::Qwen38_27b).unwrap().speculation.unwrap().draft_tokens(), 10, "{profile}");
         let (switched, dropped) = fit_to_family(&started, family).unwrap_or_else(|e| panic!("{profile}: {e}"));
-        assert_eq!(switched.speculation, Some(mtp(own)), "{profile}: the profile's window");
+        let head = if family == ModelFamily::Qwen4_35bA3b { drawn_mtp(own) } else { mtp(own) };
+        assert_eq!(switched.speculation, Some(head), "{profile}: the profile's window");
         assert!(dropped.contains(&"--spec-draft-tokens".to_string()), "{profile}: {dropped:?}");
         let refused = started.for_family(family).expect_err("named for this load").0;
         assert!(refused.contains("--spec-draft-tokens 10") && refused.contains("1..=7"), "{refused}");
@@ -6090,7 +6109,7 @@ fn the_rtx_24gb_profile_serves_the_27b_with_the_5090s_values_at_the_measured_con
 fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
     use ignis_core::speculation::DraftRoundCosts;
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 7).unwrap());
+    let head = Some(drawn_mtp(7));
     let rtx5090 = config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap();
     assert_eq!(rtx5090.draft_round_costs, DraftRoundCosts::Rtx5090);
     for card in [
@@ -6154,7 +6173,7 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
     use crate::adaptation::SoloCandidates;
     use ignis_core::residency::ExpertSplit;
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 7).unwrap());
+    let head = Some(drawn_mtp(7));
     let one_sequence = Some(ignis_core::KvPoolSize::Tokens(262_144 + 8 * 64));
     // The chunk, the solo width, its fallback, its wait bound and the widths the load tries.
     let classes = [
@@ -6615,7 +6634,7 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
-    let head = |tokens| Some(Speculation::new(SpeculativeBackend::Mtp, tokens).unwrap());
+    let head = |tokens| Some(drawn_mtp(tokens));
     for name in profile::built_in().keys() {
         let started = |flags: &[&str]| {
             let mut all = vec!["--profile", name.as_str()];

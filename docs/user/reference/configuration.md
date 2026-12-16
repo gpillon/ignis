@@ -1513,10 +1513,10 @@ The drafter's proposal head: `full` (the target's output head), `shortlist` (the
 | Kind | `draft rule` |
 | Default | `sampled` |
 | Rule | one of fixed, sampled |
-| Models | Qwen3.8-27B |
+| Models | Qwen3.8-27B, Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-How the 27B's DFlash2 rounds draft and accept for a request that samples (ADR 0090): `fixed`, the fixed draft, the drafter's single best draft taken with the target's probability of it, or `sampled`, the sampled draft, a draft drawn from the drafter's own distribution and taken by the ratio of the two distributions. Both keep the text distributed as the model's sampler draws it; a seed's text differs between them. Greedy requests draft and accept the same way under either. The default is `sampled` (GitHub #578); `fixed`, the rule of earlier releases, stays for a comparison or a way back. Read by `dflash2` alone: with no backend, under `off`, beside an MTP head (which drafts the fixed draft) and on Flash-Next, it and the two settings below are ignored.
+How the 27B's DFlash2 rounds and Qwen4-35B-A3B's MTP head's draft and accept for a request that samples (ADR 0090): `fixed`, the fixed draft, the drafter's single best draft taken with the target's probability of it, or `sampled`, the sampled draft, a draft drawn from the drafter's own distribution and taken by the ratio of the two distributions. Both keep the text distributed as the model's sampler draws it; a seed's text differs between them. Greedy requests draft and accept the same way under either. The default is `sampled` (GitHub #578); `fixed`, the rule of earlier releases, stays for a comparison or a way back. Read by the 27B's `dflash2` and by Qwen4-35B-A3B's `mtp` on its draft vocabulary (GitHub #976): beside any other drafter, with `draft_vocab` off, with no backend and under `off`, it and the two settings below are ignored.
 
 ### `spec.drafter_temperature_factor`
 
@@ -1527,7 +1527,7 @@ How the 27B's DFlash2 rounds draft and accept for a request that samples (ADR 00
 | Kind | `number` |
 | Default | `0.9` |
 | Rule | 0..=4 |
-| Models | Qwen3.8-27B |
+| Models | Qwen3.8-27B, Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Under `sampled`, the drafter's temperature as a factor of the request's: a request at temperature T drafts at this times T, so the draft sharpens as the request does. A speed setting only.
@@ -1541,7 +1541,7 @@ Under `sampled`, the drafter's temperature as a factor of the request's: a reque
 | Kind | `number` |
 | Default | `0.95` |
 | Rule | 0..=1 |
-| Models | Qwen3.8-27B |
+| Models | Qwen3.8-27B, Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Under `sampled`, the drafter's top-p over its candidates: the smallest set of them holding this share of its probability. A speed setting only.

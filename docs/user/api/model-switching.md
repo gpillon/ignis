@@ -22,7 +22,7 @@ still running then ends with an `engine_error`. The new model loads on the
 flags the server started with, except the ones it cannot take, which are left
 off for it and named in the log (the 27B's `--spec-backend dflash2` on
 Flash-Next; Flash-Next's own knobs on the 27B). A draft setting
-only the other model's drafter reads (the 27B's `--spec-draft-rule` on
+only the other model's drafter reads (the 27B's `--spec-shape-policy` on
 Flash-Next, Flash-Next's `--spec-draft-rows` on the 27B) is ignored instead,
 and not named
 ([speculative decoding](../concepts/speculative-decoding.md#where-a-draft-setting-counts)). `--spec-backend mtp`

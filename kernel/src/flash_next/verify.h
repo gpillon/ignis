@@ -41,6 +41,7 @@
 #pragma once
 
 #include "flash_next_internal.h"
+#include "sampled_chain.h"
 
 #include "core/arena.h"
 
@@ -51,6 +52,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 struct ignis_seq_pool;
 
@@ -107,7 +109,7 @@ struct Plan {
 // the load lends the round, not in a line of its own (ADR 0087: a vision load reserves nothing a
 // text load does not), so `total()` is a text load's.
 Plan plan(const Geometry &g, int32_t kv_format, uint32_t lanes, uint32_t draft_tokens, uint32_t row_budget,
-          int32_t attention_layers, int32_t gdn_layers, bool mtp, bool axis_records = false);
+          int32_t attention_layers, int32_t gdn_layers, bool mtp, bool axis_records = false, bool sampled = false);
 
 // The round's buffers, at stable addresses (a captured graph replays them). Allocated once at load.
 struct State {
@@ -158,6 +160,19 @@ struct State {
   std::unique_ptr<ninfer::DeviceBuffer> chain_go;
   cudaStream_t chain_stream = nullptr;
 
+  // GitHub #976: the sampled draft on the head's chain (sampled_chain.h): its rule, its buffers (an MTP
+  // load's under `rule.sampled`; none otherwise), and what row l of the kept q's was drawn for, so the
+  // next round's host can name it: the lane's sequence, its frontier, and the drafts handed out. Any
+  // round of drafts replaces every entry.
+  sampled_chain::Rule rule;
+  sampled_chain::Draws draws;
+  struct Drawn {
+    const void *sequence = nullptr;
+    uint64_t position = 0;
+    std::vector<int32_t> drafts;
+  };
+  std::array<Drawn, kMaxLanes> drawn;
+
   // The records the ops write (flash_next_internal.h VerifyRecords) and what the pass saves.
   std::unique_ptr<ninfer::DeviceBuffer> gdn_records;
   std::unique_ptr<ninfer::DeviceBuffer> indexer_records;
@@ -202,7 +217,7 @@ std::string refusal(const Geometry &g, uint32_t lanes, uint32_t draft_tokens, ui
 std::unique_ptr<State> create(const Geometry &g, int32_t kv_format, uint32_t lanes, uint32_t draft_tokens,
                               uint32_t row_budget, int32_t attention_layers, int32_t gdn_layers, bool mtp,
                               std::string *error, bool axis_records = false, void *axis_record_room = nullptr,
-                              std::size_t axis_record_room_bytes = 0);
+                              std::size_t axis_record_room_bytes = 0, const sampled_chain::Rule &rule = {});
 
 // The lane-state addresses the save, restore and fold kernels read and write: one pool's sections.
 struct Sections {
@@ -239,8 +254,13 @@ bool sections_of(const ignis_seq_pool &pool, const Geometry &g, int32_t gdn_laye
 int32_t save(const State &state, const Sections &sections, const Geometry &g, uint32_t lanes, uint32_t window,
              const int32_t *slots, const int32_t *positions, cudaStream_t stream, std::string *error);
 
+// GitHub #976: the row of the last drafting round's q that `drafts` (`count` of them) of `sequence` at
+// `position` were drawn from, or -1: none drawn, or not those drafts.
+int32_t drawn_row(const State &state, const void *sequence, uint64_t position, const int32_t *drafts, uint32_t count);
+
 // The pass's last step: the target argmax over `logits` (BF16 [lanes * (window + 1)][vocab]) and the
-// vendored accept. `configs`: the round's device SamplingConfig [lanes]. Graph-safe.
+// vendored accept, or under the sampled draft ours (GitHub #976, sampled_draft.h: a greedy lane's
+// verdict is the vendored one's). `configs`: the round's device SamplingConfig [lanes]. Graph-safe.
 int32_t accept(State &state, const Geometry &g, uint32_t lanes, uint32_t window, const void *logits,
                const void *configs, cudaStream_t stream, std::string *error);
 

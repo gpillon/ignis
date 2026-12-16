@@ -2051,8 +2051,8 @@ fn derive_diarizer(resolution: &Resolution, spelled: &impl Fn(&str, &str) -> Str
 /// guess — while `mtp` has a measured one. The MTP head proposes from its
 /// own logits: there is no second head to choose. GitHub #576 (ADR 0090):
 /// `--spec-draft-rule` and the drafter's two settings ride the speculation
-/// the same way; Flash-Next ignores them by their scope (the 27B's alone)
-/// before this runs ([`field::FieldMeta::is_draft_setting`]).
+/// the same way; Flash-Next ignores them by their scope before this runs,
+/// and Qwen4-35B-A3B's MTP head reads them on its draft vocabulary (#976) ([`field::FieldMeta::is_draft_setting`]).
 ///
 /// GitHub #623: `mtp` on the 27B (`family`) takes its own default window,
 /// and a window of 0 there is a load with no speculation, the one `off`
@@ -2225,16 +2225,21 @@ fn derive_speculation(
     // any value, and the head drafts the fixed draft from its own logits.
     // GitHub #815: so does Qwen4-35B-A3B's DFlash2 drafter, those settings
     // being the 27B's alone: a lane that samples verifies its fixed draft.
+    // GitHub #976: Qwen4-35B-A3B's head reads the draft rule and the drafter's
+    // sampling, on the draft vocabulary it draws from.
+    let drafter = DrafterSampling {
+        temperature_factor_milli: s.drafter_temperature_factor,
+        top_p_milli: s.drafter_top_p,
+    };
+    if backend == SpeculativeBackend::Mtp && family == Some(ModelFamily::Qwen4_35bA3b) && s.draft_vocab {
+        return Ok((Some(speculation.with_draft_rule(s.draft_rule, drafter)), false));
+    }
     if backend == SpeculativeBackend::Mtp || family.is_some_and(ModelFamily::runs_flash_next) {
         return Ok((Some(speculation.with_draft_rule(DraftRule::Fixed, DrafterSampling::default())), false));
     }
     // ADR 0063: `auto` resolves here, where the load's speculation is
     // built, as `auto` rope scaling does: to the full head.
     let head = s.draft_head.map_or(ProposalHead::Full, |setting| setting.resolve());
-    let drafter = DrafterSampling {
-        temperature_factor_milli: s.drafter_temperature_factor,
-        top_p_milli: s.drafter_top_p,
-    };
     // GitHub #689: the shape rule's thresholds, each in its field's range. On
     // a load of two round shapes a stay threshold past the window could never
     // keep a lane at the extended shape, refused naming the field and the

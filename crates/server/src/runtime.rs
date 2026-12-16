@@ -433,7 +433,9 @@ pub fn flash_next_speculation(
         .with_rows(shape.draft_length_rows)
         .with_round_costs(round_costs);
     FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows)
-        .map(|s| Some(s.with_draft_length(draft_length).with_chain_step_cost(shape.draft_step_cost)))
+        .map(|s| s.with_draft_length(draft_length).with_chain_step_cost(shape.draft_step_cost))
+        // GitHub #976: read by the MTP head on a draft vocabulary alone.
+        .map(|s| Some(s.with_draft_rule(speculation.draft_rule(), speculation.drafter_sampling())))
 }
 
 /// GitHub #829: a load's speculation with its drafter's head on the draft
@@ -3241,6 +3243,15 @@ mod tests {
         assert_eq!(head.with_draft_vocab(list).draft_length(), DraftLength::default());
         let chain = ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0 };
         assert_eq!(head.with_draft_vocab(list).mtp_chain(), chain, "its chain stops at the column's and the step's costs");
+        // GitHub #976: its lanes that sample draw their drafts unless the load names the fixed draft.
+        let drafter = ignis_core::DrafterSampling::default();
+        let with_rule = |rule| {
+            let speculation = named.speculation.map(|s| s.with_draft_rule(rule, drafter));
+            flash_next_speculation(&EngineShape { speculation, ..named }, present).unwrap().unwrap()
+        };
+        assert_eq!(with_rule(ignis_core::DraftRule::Sampled).with_draft_vocab(list).sampled_draft(), Some(drafter));
+        let fixed = with_rule(ignis_core::DraftRule::Fixed);
+        assert_eq!(fixed.with_draft_vocab(list).sampled_draft(), None);
         let stepless = flash_next_speculation(&EngineShape { draft_step_cost: 0, ..named }, present).unwrap().unwrap();
         assert_eq!(stepless.with_draft_vocab(list).mtp_chain().step_cost, 0.0);
         let listed_whole = flash_next_speculation(&EngineShape { draft_column_cost: 0, ..named }, present).unwrap().unwrap();
@@ -3263,11 +3274,14 @@ mod tests {
             flash_next_draft_vocab(speculation, shape, model, 248_320).unwrap()
         };
         for (backend, drafts) in [(Mtp, 2), (Dflash2, 7)] {
-            let on = EngineShape { speculation: Some(ignis_core::Speculation::new(backend, drafts).unwrap()), ..EngineShape::default() };
+            let on = EngineShape { speculation: Some(ignis_core::Speculation::new(backend, drafts).unwrap().with_draft_rule(ignis_core::DraftRule::Sampled, ignis_core::DrafterSampling::default())), ..EngineShape::default() };
             let off = EngineShape { draft_vocab: false, ..on };
             assert_eq!(served(&on, "qwen4-35b-a3b").draft_vocab().map(|list| list.len()), Some(81_878), "{backend:?}: on by default");
             let whole = served(&off, "qwen4-35b-a3b");
-            assert_eq!(whole, FlashNextSpeculation::new(backend, drafts, 0).unwrap(), "{backend:?}: the suite's whole-head engine");
+            // GitHub #976: the draft rule rides along unread, the head having no draft vocabulary to draw from.
+            let suites = FlashNextSpeculation::new(backend, drafts, 0).unwrap().with_draft_rule(ignis_core::DraftRule::Sampled, ignis_core::DrafterSampling::default());
+            assert_eq!(whole, suites, "{backend:?}: the suite's whole-head engine");
+            assert_eq!(whole.sampled_draft(), None, "{backend:?}: the whole head draws no draft");
             assert_eq!(whole.draft_length().chooses(), backend == Dflash2, "{backend:?}: only DFlash2 states a chance on the whole head");
             assert_eq!(served(&on, "qwen3.8-flash-next").draft_vocab(), None, "{backend:?}: Flash-Next has no list");
             let wider = served(&EngineShape { draft_length_rows: 16, ..on }, "qwen4-35b-a3b");

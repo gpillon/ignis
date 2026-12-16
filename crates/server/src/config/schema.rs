@@ -223,6 +223,9 @@ pub fn field(group: &str, name: &str) -> Option<&'static FieldMeta> {
 
 const ALL: Applicability = Applicability::AllFamilies;
 const QWEN38_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen38_27b]);
+/// The models whose lanes that sample may draw their drafts (ADR 0090): the 27B with its DFlash2,
+/// Qwen4-35B-A3B with its MTP head (GitHub #976).
+const DRAWN_DRAFT_MODELS: Applicability = Applicability::Only(&[ModelFamily::Qwen38_27b, ModelFamily::Qwen4_35bA3b]);
 const QWEN4_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen4_35bA3b]);
 /// The models with routed experts and an n-gram table ([`ModelFamily::WITH_EXPERTS`]).
 const EXPERT_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_EXPERTS);
@@ -1030,8 +1033,8 @@ config_group! {
         /// ignored with no backend, under `off` and beside `mtp`, whose one
         /// head is `full`, on either model. Unset, `full`.
         draft_head: Opt<DraftHead> = None, Validator::OneOf(&["full", "shortlist", "auto"]), ALL, [Visible, Patchable, ReloadRequired, Scoped];
-        /// How the 27B's DFlash2 rounds draft and accept for a request that
-        /// samples (ADR 0090): `fixed`, the fixed draft, the drafter's single
+        /// How the 27B's DFlash2 rounds and Qwen4-35B-A3B's MTP head's draft
+        /// and accept for a request that samples (ADR 0090): `fixed`, the fixed draft, the drafter's single
         /// best draft taken with the target's probability of it, or
         /// `sampled`, the sampled draft, a draft drawn from the drafter's own
         /// distribution and taken by the ratio of the two distributions. Both
@@ -1039,19 +1042,20 @@ config_group! {
         /// seed's text differs between them. Greedy requests draft and accept
         /// the same way under either. The default is `sampled` (GitHub #578);
         /// `fixed`, the rule of earlier releases, stays for a comparison or a
-        /// way back. Read by `dflash2` alone: with no backend, under `off`,
-        /// beside an MTP head (which drafts the fixed draft) and on
-        /// Flash-Next, it and the two settings below are ignored.
-        draft_rule: DraftRuleKind = DraftRule::Sampled, Validator::OneOf(&DraftRule::NAMES), QWEN38_ONLY,
+        /// way back. Read by the 27B's `dflash2` and by Qwen4-35B-A3B's `mtp`
+        /// on its draft vocabulary (GitHub #976): beside any other drafter,
+        /// with `draft_vocab` off, with no backend and under `off`, it and
+        /// the two settings below are ignored.
+        draft_rule: DraftRuleKind = DraftRule::Sampled, Validator::OneOf(&DraftRule::NAMES), DRAWN_DRAFT_MODELS,
             [Visible, Patchable, ReloadRequired];
         /// Under `sampled`, the drafter's temperature as a factor of the
         /// request's: a request at temperature T drafts at this times T, so
         /// the draft sharpens as the request does. A speed setting only.
-        drafter_temperature_factor: Decimal = 900, decimal(0.0, 4.0), QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+        drafter_temperature_factor: Decimal = 900, decimal(0.0, 4.0), DRAWN_DRAFT_MODELS, [Visible, Patchable, ReloadRequired];
         /// Under `sampled`, the drafter's top-p over its candidates: the
         /// smallest set of them holding this share of its probability. A
         /// speed setting only.
-        drafter_top_p: Decimal = 950, decimal(0.0, 1.0), QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+        drafter_top_p: Decimal = 950, decimal(0.0, 1.0), DRAWN_DRAFT_MODELS, [Visible, Patchable, ReloadRequired];
         /// The shape rule's entry: past 7 drafts, where each of the 27B's
         /// DFlash2 verify rounds runs at the base shape (8 columns a lane) or
         /// the extended one (the window + 1), the drafts of a base round's

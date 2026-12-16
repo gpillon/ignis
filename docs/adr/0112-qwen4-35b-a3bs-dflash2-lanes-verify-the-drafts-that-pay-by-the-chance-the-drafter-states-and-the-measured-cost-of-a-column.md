@@ -29,7 +29,8 @@ where the card's profile names them, the rounds measured on it at each width and
   time a round goes past them only where its drafts pay for the step, so the cap holds the column cost alone.
   Widths and windows not measured, and the MTP head, keep the column cost.
 - **The MTP head chooses too, on its draft vocabulary** (#833): its chance is its pick's share of the rows the list
-  scored. A lane alone also stops its chain where one more draft would not pay for its column and its step
+  scored, and on a lane that samples, whose drafts are drawn, the square root of the best row's share, whatever was
+  drawn (#976, ADR 0090). A lane alone also stops its chain where one more draft would not pay for its column and its step
   (`spec.draft_step_cost`), on the device; two lanes or more draft the window. On the whole head (Flash-Next, or
   Qwen4-35B-A3B with its list off) it states no chance and keeps its window.
 

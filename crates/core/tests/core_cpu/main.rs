@@ -95,6 +95,7 @@ mod retained_slots;
 mod reuse_boundaries;
 mod round_identity_narrowing;
 mod routing_recorder;
+mod sampled_chain_length;
 mod sampled_draft_forced_oracle;
 mod sampled_draft_oracle;
 mod sampled_draft_price;

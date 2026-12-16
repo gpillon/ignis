@@ -1660,7 +1660,7 @@ alone. `ModelFamily::drafters` lists a model's, its default first (#623).
 
 **Draft rule**:
 How a **verify round**'s sampling lanes draft and accept (`--spec-draft-rule`,
-the 27B's, ADR 0090): the **fixed draft**, the selector walk's one draft per
+the 27B's DFlash2 and Qwen4-35B-A3B's MTP head, ADR 0090): the **fixed draft**, the selector walk's one draft per
 column taken with the target's probability of it (the vendored accept), or
 the **sampled draft**. Greedy lanes draft and accept the same way under both.
 
@@ -1671,12 +1671,13 @@ target's probability of it and, on a refusal, replaced by a draw from the
 target's distribution without it: the vendored accept's rule, the rule of
 speculative sampling for a drafter whose distribution is one-hot. Every round
 of the releases before 0.11.0 drafted by it, Flash-Next's MTP rounds draft by
-it, and `--spec-draft-rule fixed` selects it on the 27B.
+it, and `--spec-draft-rule fixed` selects it on the 27B and Qwen4-35B-A3B.
 
 **Sampled draft**:
 The **draft rule** under which a sampling lane draws each draft from the
 drafter's distribution q over the column's 16 candidates (the selector's
-transition scores at the lane's temperature times a factor, cut by a top-p),
+transition scores, or for Qwen4-35B-A3B's MTP head its best rows of the
+**draft vocabulary**, 16 at most, at the lane's temperature times a factor, cut by a top-p),
 and the accept takes it with probability min(1, p/q), drawing from
 max(p − q, 0) on a refusal: the rule of speculative sampling, so the text keeps
 the target's distribution whatever q is. Its host reference is

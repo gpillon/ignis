@@ -31,6 +31,7 @@
 
 #include "draft_copy.h"
 #include "flash_next_internal.h"
+#include "sampled_chain.h"
 
 #include "core/arena.h"
 
@@ -110,11 +111,20 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
 // filled context rows, or every row in the whole mode), in a fixed order, so the same logits state
 // the same chance on every run. The MTP head states it for each draft; the ids are top's either way.
 //
+// GitHub #976: with `draw` too (k 1, `chances` and no `values`), a row of a lane that samples gives
+// the draft drawn from its kMaxTop best and the chance a drawn draft states (sampled_chain.h), in the
+// same launches; a greedy lane's row gives what it gives without.
+//
 // GitHub #977: such a call on a Vocab with a four-bit copy ranks the list on the copy and scores its best
 // rows on the head: the best of those, and its chance with the other rows' share from the copy
 // (draft_copy.h). Every other call reads the head's rows alone.
 int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int32_t k, void *logits, int32_t *ids,
-            void *values, cudaStream_t stream, float *chances = nullptr);
+            void *values, cudaStream_t stream, float *chances = nullptr, const sampled_chain::Draw *draw = nullptr);
+
+// `top`'s selection alone, over `logits` as it scored them, for rows whose lanes draw their drafts.
+// Graph-safe.
+int32_t top_drawn(const Vocab &v, const void *logits, int32_t rows, const sampled_chain::Draw &draw, int32_t *picks,
+                  float *chances, cudaStream_t stream);
 
 // A round's committed tokens into the context rows and the mode: lane l's `commit[l]` leading
 // tokens of `licensed` (I32 [lanes][columns], DEVICE, as the verify round leaves them). Graph-safe;

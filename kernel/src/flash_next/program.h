@@ -22,6 +22,7 @@
 #include "flash_next_internal.h"
 #include "gpu_clock.h"
 #include "mtp.h"
+#include "sampled_chain.h"
 #include "ngram_gate.h"
 #include "prefill_graph.h"
 #include "round_inputs.h"
@@ -192,6 +193,8 @@ struct FlashNextModel {
   // GitHub #833: how an MTP load on a draft vocabulary stops its head's chain (ignis_model.h's
   // mtp_chain_*), all 0 drafting the whole window every round.
   mtp::MtpChain mtp_chain;
+  // GitHub #976: the sampled draft on that chain (ignis_model.h's draft_rule and drafter_*).
+  sampled_chain::Rule draft_rule;
   // GitHub #880: a Qwen4-35B-A3B load's prompt chunks take FP8 activations in their dense FP8
   // matrices (ignis_model.h's prefill_dense_activations; Batch::fp8_activations).
   bool prompt_fp8 = false;

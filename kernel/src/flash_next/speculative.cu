@@ -155,14 +155,23 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   auto *pick_chances = stated ? static_cast<float *>(state.pick_chances->p) : nullptr;
   auto *chain_chances = stated ? static_cast<float *>(state.chain_chances->p) : nullptr;
   auto *chances = stated ? static_cast<float *>(state.chances_out->p) : nullptr;
-  const auto head_on = [&](int32_t rows, int32_t *out, float *out_chances, cudaStream_t on) {
+  const auto *configs = static_cast<const ninfer::ops::SamplingConfig *>(model->sampling_decode_configs->p);
+  const auto head_on = [&](int32_t rows, int32_t step, int32_t *out, float *out_chances, cudaStream_t on) {
     // GitHub #829: on a draft vocabulary, the head's best of its rows (the mixer's rows, then the
     // list's and the context rows' logits); the whole head's argmax otherwise.
     if (fn.draft_vocab != nullptr) {
       auto mixed = scratch.scope();
       void *x = scratch.alloc_bytes(static_cast<std::size_t>(rows) * fn.g.hidden * 2).data;
+      // GitHub #976: under the sampled draft a sampling lane's draft is drawn from the head's
+      // distribution, kept for the next round's accept, in place of the head's best.
+      sampled_chain::Draw drawn{};
+      if (state.rule.sampled) {
+        drawn = sampled_chain::draw(state.draws, state.rule, configs, batch.positions,
+                                    static_cast<const int32_t *>(state.commit->p), lanes, columns, rows != lanes, step);
+      }
       if (fn_hc_mix(fn.g, fn.mtp->mixer, fn.residual->p, rows, x, nullptr, scratch, on) != 0 ||
-          draft_vocab::top(*fn.draft_vocab, fn.weights->head, x, rows, 1, logits, out, nullptr, on, out_chances) != 0) {
+          draft_vocab::top(*fn.draft_vocab, fn.weights->head, x, rows, 1, logits, out, nullptr, on, out_chances,
+                           state.rule.sampled ? &drawn : nullptr) != 0) {
         *error = std::string("the MTP head's draft vocabulary: ") + fn_last_error();
         return -1;
       }
@@ -178,7 +187,6 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
     }
     return 0;
   };
-  const auto head = [&](int32_t rows, int32_t *out, float *out_chances) { return head_on(rows, out, out_chances, stream); };
   // GitHub #833: every column's entry writes the head's section, and only each lane's last committed
   // one runs on past the attention, into the head and its first draft (mtp::layer's `last`), where
   // the alignment's rows are the decode routes' (verify::kDefaultRows): every op past the attention
@@ -188,7 +196,7 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   const bool gathered = static_cast<uint32_t>(lanes * columns) <= verify::kDefaultRows;
   if (mtp_entries(fn, ctx, batch, static_cast<const int32_t *>(state.licensed->p), scratch, stream, error, nullptr,
                   gathered ? commit : nullptr) != 0 ||
-      head(gathered ? lanes : lanes * columns, picks, pick_chances) != 0) {
+      head_on(gathered ? lanes : lanes * columns, 0, picks, pick_chances, stream) != 0) {
     return -1;
   }
   if (mtp::first_drafts(fn.g, picks, fn.residual->p, gathered ? nullptr : commit, lanes, columns, k, drafts,
@@ -223,7 +231,7 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
       return -1;
     }
     if (mtp_entries(fn, ctx, chain, chain_tokens, scratch, on, error) != 0 ||
-        head_on(lanes, chain_tokens, chain_chances, on) != 0) {
+        head_on(lanes, step, chain_tokens, chain_chances, on) != 0) {
       return -1;
     }
     if (step + 1 < k && cudaMemcpyAsync(state.chain_stack->p, fn.residual->p, stack_bytes, cudaMemcpyDeviceToDevice,
@@ -375,7 +383,7 @@ bool capture(cudaStream_t stream, FlashNextModel &fn, cudaGraphExec_t *exec, std
 // 64-byte aligned.
 struct VerifyInputs {
   std::size_t configs = 0, ids = 0, slots = 0, positions = 0, rope_deltas = 0, ngram = 0, valid = 0, extents = 0,
-              anchors = 0, drafts = 0;
+              anchors = 0, drafts = 0, drawn_from = 0;
   std::size_t commit = 0, append_positions = 0, next_anchors = 0, next_bases = 0, next_valid = 0, chain = 0;
   std::size_t total = 0;
 };
@@ -401,6 +409,7 @@ VerifyInputs verify_inputs_layout(const FlashNextModel &fn) {
   at.extents = take(lane_bytes);
   at.anchors = take(lane_bytes);
   at.drafts = take(lanes * verify::kMaxWindow * sizeof(int32_t));
+  at.drawn_from = take(lane_bytes);
   at.commit = take(lane_bytes);
   at.append_positions = take(lanes * (verify::kMaxWindow + 1) * sizeof(int32_t));
   at.next_anchors = take(lane_bytes);
@@ -430,7 +439,8 @@ bool pass_inputs(const ignis_model &model, const FlashNextModel &fn, uint32_t wi
                   c.add(state.valid_columns->p, at.valid, lane_bytes) && c.add(state.extents->p, at.extents, lane_bytes) &&
                   // The accept RNG's position base is the frontier, as program_verify stages it.
                   c.add(state.lengths->p, at.positions, lane_bytes) && c.add(state.anchors->p, at.anchors, lane_bytes) &&
-                  c.add(state.drafts->p, at.drafts, static_cast<std::size_t>(width) * k * sizeof(int32_t));
+                  c.add(state.drafts->p, at.drafts, static_cast<std::size_t>(width) * k * sizeof(int32_t)) &&
+                  (state.draws.from == nullptr || c.add(state.draws.from->p, at.drawn_from, lane_bytes));
   *out = c;
   return ok;
 }
@@ -652,6 +662,18 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     }
   }
 
+  // GitHub #976: under the sampled draft, the row each lane's drafts were drawn into by the last round
+  // that drafted, or -1 (none drawn there, or drafts a caller made): one-hot on the draft.
+  std::vector<int32_t> drawn_from(batch_size, -1);
+  for (uint64_t i = 0; state.rule.sampled && i < batch_size; ++i) {
+    drawn_from[i] = verify::drawn_row(state, sequences[i], sequences[i]->position, drafts.data() + i * k,
+                                      static_cast<uint32_t>(extents[i]));
+  }
+  // This round's draws overwrite those rows, whether it ends well or not.
+  if (state.rule.sampled) {
+    for (verify::State::Drawn &d : state.drawn) d = {};
+  }
+
   const auto began = std::chrono::steady_clock::now();
   cudaStream_t stream = model->stream;
   const std::size_t row_bytes = static_cast<std::size_t>(g.ngram_heads) * g.ngram_row_bytes();
@@ -711,6 +733,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     std::memcpy(block + in.extents, extents.data(), lane_bytes);
     std::memcpy(block + in.anchors, anchors.data(), lane_bytes);
     std::memcpy(block + in.drafts, drafts.data(), drafts.size() * sizeof(int32_t));
+    std::memcpy(block + in.drawn_from, drawn_from.data(), lane_bytes);
     std::atomic_thread_fence(std::memory_order_seq_cst);
   }
   fn.gpu_clock.begin(stream);
@@ -726,7 +749,9 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
             // The accept RNG's position base is the frontier, as a one-token round keys its draw.
             stage(state.lengths->p, positions.data(), lane_bytes, "the accept lengths") &&
             stage(state.anchors->p, anchors.data(), lane_bytes, "the anchors") &&
-            (k == 0 || stage(state.drafts->p, drafts.data(), drafts.size() * sizeof(int32_t), "the drafts")));
+            (k == 0 || stage(state.drafts->p, drafts.data(), drafts.size() * sizeof(int32_t), "the drafts")) &&
+            (state.draws.from == nullptr ||
+             stage(state.draws.from->p, drawn_from.data(), lane_bytes, "the drawn drafts' rows")));
   if (!ok) return refuse(error);
 
   Views views = views_of(fn, pool);
@@ -934,6 +959,12 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   for (uint64_t i = 0; i < batch_size; ++i) {
     sequences[i]->pending_token = pending[i];
     advance_frontiers(sequences[i], static_cast<uint32_t>(committed[i]));
+    // GitHub #976: lane i's q is row i's until the next round that drafts.
+    if (state.rule.sampled && configs[i].temperature > 0.0F) {
+      state.drawn[i] = {sequences[i], sequences[i]->position,
+                        std::vector<int32_t>(next_drafts.begin() + static_cast<std::ptrdiff_t>(i * drafted),
+                                             next_drafts.begin() + static_cast<std::ptrdiff_t>((i + 1) * drafted))};
+    }
     if (fn.dflash2 != nullptr) sequences[i]->dflash2_position = sequences[i]->position;
     // GitHub #829: the next round's drafts are the width's window's, whatever this round's.
     if (options->out_drafts != nullptr) {

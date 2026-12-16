@@ -191,9 +191,10 @@ served id, published under its own license. The abliterated variant and Swift
 [fine-tunes](../guides/fine-tunes.md).
 
 **Fixed draft.** The way the releases before 0.11.0 drafted for a request that
-samples, and Flash-Next's and Qwen4-35B-A3B's drafters always do: the drafter proposes its single
-best draft and the round takes it with the model's probability of it. On the 27B
-`--spec-draft-rule fixed` selects it. See
+samples, and Flash-Next's MTP head, the 27B's and Qwen4-35B-A3B's DFlash2
+always do: the drafter proposes its single best draft and the round takes it
+with the model's probability of it. `--spec-draft-rule fixed` selects it for
+the other two. See
 [speculative decoding](../concepts/speculative-decoding.md#acceptance-under-sampling).
 
 **Fixed part.** The part of an expert cache whose experts never move, kept for
@@ -390,8 +391,8 @@ one shape. See
 lanes (`--spec-draft-rows`, 8 by default). See
 [speculative decoding](../concepts/speculative-decoding.md).
 
-**Sampled draft.** A way for the 27B's DFlash2 to draft for a request that
-samples (`--spec-draft-rule sampled`): the drafter draws each draft
+**Sampled draft.** A way for the 27B's DFlash2 and Qwen4-35B-A3B's MTP head to
+draft for a request that samples (`--spec-draft-rule sampled`): the drafter draws each draft
 from its own distribution and the round takes it by the ratio of the model's
 probability to the drafter's, so the text keeps the model's distribution. See
 [speculative decoding](../concepts/speculative-decoding.md#acceptance-under-sampling).

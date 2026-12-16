@@ -1589,10 +1589,10 @@ fn flash_next_options(
         prefill_attention: PrefillAttention::default().abi_code(),
         vision_residency: vision.map_or(0, |v| v.residency().abi_code()),
         prefill_linear: PrefillLinear::default().abi_code(),
-        // GitHub #576: Flash-Next's MTP keeps its own rule.
-        draft_rule: 0,
-        drafter_temperature_factor: 0.0,
-        drafter_top_p: 1.0,
+        // GitHub #976: the sampled draft on the MTP head's draft vocabulary (ADR 0090).
+        draft_rule: speculation.and_then(|s| s.sampled_draft()).map_or(0, |_| crate::speculation::DraftRule::Sampled.abi_code()),
+        drafter_temperature_factor: speculation.and_then(|s| s.sampled_draft()).map_or(0.0, |d| d.temperature_factor()),
+        drafter_top_p: speculation.and_then(|s| s.sampled_draft()).map_or(1.0, |d| d.top_p()),
         // GitHub #689, #690: no round shapes of its own.
         shape_enter_accepted: 0,
         shape_stay_accepted: 0,

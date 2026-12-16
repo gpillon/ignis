@@ -416,6 +416,7 @@ quick crates/core/tests/qwen4_int8_prompt_gpu.rs fn qwen4 prefill
 quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_routing_trace_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_launch_wait_gpu.rs fn qwen4 rounds
+quick crates/core/tests/qwen4_sampled_draft_gpu.rs fn qwen4 sampling
 quick crates/core/tests/qwen4_prompt_cuts_gpu.rs fn qwen4 prefill reuse
 full crates/core/tests/qwen4_solo_widths_gpu.rs fn qwen4 prefill
 quick crates/core/tests/repair_gpu.rs seq rounds

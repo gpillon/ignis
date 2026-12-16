@@ -21,6 +21,10 @@
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/draft_vocab.h"
+#include "flash_next/sampled_chain.h"
+#include "sampled_draft.cuh"
+
+#include "ops/kernel/sampling_device.cuh"
 
 #include "ignis_dflash2_topk.h"
 #include "ignis_f6_linear.h"
@@ -692,6 +696,68 @@ void chance_case(int32_t cols) {
   }
 }
 
+__global__ void uniform_kernel(const ninfer::ops::SamplingConfig *c, int32_t position, int32_t n, float *out) {
+  for (int32_t i = 0; i < n; ++i) out[i] = ninfer::ops::sampling_uniform(c[i].seed, position, kIgnisSamplePurposeDraft, 0u);
+}
+
+// GitHub #976: the same step where every other lane samples. A greedy lane's pick and chance are the
+// step's bit for bit; a sampling lane's q is the host's, over the copy's candidates at their FP8 logits,
+// every one of them and no other, its draft the host's draw from that q, its chance the step's square root.
+void drawn_case(const dv::Vocab &v, const Head &h, const uint16_t *x_dev, const std::vector<uint16_t> &logits,
+                const std::vector<std::vector<int32_t>> &candidates, const std::vector<int32_t> &best_ids,
+                const std::vector<float> &shares, void *scratch, int32_t *picks, float *chances, const std::string &at) {
+  namespace sc = ignis::flash_next::sampled_chain;
+  constexpr int kC = sc::kCandidates;
+  constexpr int32_t kRows = 8, kStep = 2, kPosition = 40;
+  std::vector<ninfer::ops::SamplingConfig> configs(kRows);
+  for (int32_t t = 0; t < kRows; ++t) {
+    configs[t].temperature = t % 2 == 0 ? 1.5F : 0.0F;
+    configs[t].seed = 976 + t;
+  }
+  ninfer::DeviceBuffer d_configs(kRows * sizeof(configs[0])), d_uniform(kRows * 4);
+  d_configs.copy_from_host(configs.data(), kRows * sizeof(configs[0]));
+  auto *positions = upload(std::vector<int32_t>(kRows, kPosition));
+  auto *commit = upload(std::vector<int32_t>(kRows, 1));
+  const auto *on_device = static_cast<const ninfer::ops::SamplingConfig *>(d_configs.p);
+  uniform_kernel<<<1, 1>>>(on_device, kPosition + 1 + kStep + 1, kRows, static_cast<float *>(d_uniform.p));
+  const sc::Draws draws = sc::create(kRows, kRows);
+  const sc::Rule rule{true, 0.9F, 0.95F};
+  const sc::Draw draw = sc::draw(draws, rule, on_device, positions, commit, kRows, 1, false, kStep);
+  check(dv::top(v, h.linear(), x_dev, kRows, 1, scratch, picks, nullptr, nullptr, chances, &draw) == 0, "a drawn step runs" + at);
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const auto got = download(picks, kRows);
+  const auto stated = download(chances, kRows);
+  const auto u = download(static_cast<const float *>(d_uniform.p), kRows);
+  const auto q_ids = download(static_cast<const int32_t *>(draws.q_ids->p), static_cast<std::size_t>(kRows) * sc::kWindow * kC);
+  const auto q_probs = download(static_cast<const float *>(draws.q_probs->p), static_cast<std::size_t>(kRows) * sc::kWindow * kC);
+  for (int32_t t = 0; t < kRows; ++t) {
+    const std::string r = "drawn row " + std::to_string(t) + "'s ";
+    if (t % 2 != 0) {
+      check(got[t] == best_ids[t] && stated[t] == shares[t], r + "greedy lane has the step's pick and chance" + at);
+      continue;
+    }
+    const std::size_t row = (static_cast<std::size_t>(t) * sc::kWindow + kStep) * kC;
+    std::vector<int32_t> held;
+    float scores[kC], q[kC], off = 0.0F;
+    for (int i = 0; i < kC; ++i) {
+      const int32_t id = q_ids[row + i];
+      if (id >= 0) held.push_back(id);
+      scores[i] = id < 0 ? -INFINITY : static_cast<float>(bf16_value(logits[static_cast<std::size_t>(t) * kVocab + id]));
+    }
+    auto want = candidates[t];
+    std::sort(want.begin(), want.end());
+    std::sort(held.begin(), held.end());
+    check(held == want, r + "candidates are the copy's" + at);
+    ignis_drafter_distribution(scores, kC, 1.5F * rule.temperature_factor, rule.top_p, q);
+    for (int i = 0; i < kC; ++i) off = std::max(off, std::fabs(q[i] - q_probs[row + i]));
+    check(off < 1e-6F, r + "q is the host's" + at);
+    check(got[t] == q_ids[row + ignis_draw_draft(q, kC, u[t])], r + "draft is the host's draw" + at);
+    check(stated[t] == std::sqrt(shares[t]), r + "chance is the step's square root" + at);
+  }
+  cudaFree(positions);
+  cudaFree(commit);
+}
+
 // GitHub #977: a draft step on the four-bit copy (draft_copy.h). Against a host reference made from the
 // whole head's logits and the copy as it was made:
 //   - the copy: each code is the nearest of its 16 values to the FP8 weight at the row's scale, and the
@@ -785,6 +851,7 @@ void copy_case(int32_t count) {
     return read(rows);
   };
   const Out all = run(x_dev, kRows);
+  std::vector<std::vector<int32_t>> candidates_of;
   for (int32_t t = 0; t < kRows; ++t) {
     const std::string r = "row " + std::to_string(t) + "'s ";
     std::vector<std::pair<double, int32_t>> screen;
@@ -818,6 +885,7 @@ void copy_case(int32_t count) {
       candidates.push_back(ids[screen[i].second]);
     }
     const Pick want = best(logits, t, candidates, 1)[0];
+    candidates_of.push_back(candidates);
     check(all.ids[t] == want.id && all.values[t] == want.value, r + "pick is the head's best of the copy's candidates" + at);
     const double top = bf16_value(want.value);
     double mass = 0.0;
@@ -829,6 +897,7 @@ void copy_case(int32_t count) {
     const Out alone = run(x_dev + static_cast<std::size_t>(t) * cols, 1);
     check(alone == Out{{all.ids[t]}, {all.values[t]}, {all.chances[t]}}, r + "step alone is its step at eight rows" + at);
   }
+  drawn_case(*v, h, x_dev, logits, candidates_of, all.ids, all.chances, scratch, picks, chances, at);
   cudaStream_t stream = nullptr;
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t exec = nullptr;

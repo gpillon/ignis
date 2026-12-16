@@ -291,6 +291,8 @@ pub struct FlashNextSpeculation {
     draft_length: DraftLength,
     chain_step_cost_milli: u32,
     chain_threshold_milli: u32,
+    draft_rule: DraftRule,
+    drafter_sampling: DrafterSampling,
 }
 
 /// The device memory the draft length's graphs take (the review of #810,
@@ -362,7 +364,29 @@ impl FlashNextSpeculation {
             draft_length: DraftLength::default(),
             chain_step_cost_milli: MTP_CHAIN_STEP_COST_MILLI,
             chain_threshold_milli: 0,
+            draft_rule: DraftRule::Fixed,
+            drafter_sampling: DrafterSampling {
+                temperature_factor_milli: DrafterSampling::DEFAULT_TEMPERATURE_FACTOR_MILLI,
+                top_p_milli: DrafterSampling::DEFAULT_TOP_P_MILLI,
+            },
         })
+    }
+
+    /// GitHub #976: this speculation with its rounds under `rule`, the
+    /// sampled draft drawing at `drafter`.
+    pub fn with_draft_rule(self, rule: DraftRule, drafter: DrafterSampling) -> Self {
+        Self { draft_rule: rule, drafter_sampling: drafter, ..self }
+    }
+
+    /// GitHub #976: how a lane that samples draws its drafts, or `None` where
+    /// it verifies the fixed draft: the sampled draft (ADR 0090) is the MTP
+    /// head's on a draft vocabulary, whose rows it draws from. Under any
+    /// other drafter, or on the whole head, the rule is ignored.
+    pub fn sampled_draft(&self) -> Option<DrafterSampling> {
+        let draws = self.draft_rule == DraftRule::Sampled
+            && self.backend == SpeculativeBackend::Mtp
+            && self.draft_vocab.is_some();
+        draws.then_some(self.drafter_sampling)
     }
 
     /// This speculation with its MTP head's chain step at `milli` thousandths
@@ -670,13 +694,16 @@ impl Default for DrafterSampling {
     /// top-p 0.95.
     fn default() -> Self {
         Self {
-            temperature_factor_milli: 900,
-            top_p_milli: 950,
+            temperature_factor_milli: Self::DEFAULT_TEMPERATURE_FACTOR_MILLI,
+            top_p_milli: Self::DEFAULT_TOP_P_MILLI,
         }
     }
 }
 
 impl DrafterSampling {
+    pub const DEFAULT_TEMPERATURE_FACTOR_MILLI: u32 = 900;
+    pub const DEFAULT_TOP_P_MILLI: u32 = 950;
+
     /// The temperature factor as the leaf takes it.
     pub fn temperature_factor(&self) -> f32 {
         self.temperature_factor_milli as f32 / 1000.0
@@ -1476,6 +1503,20 @@ mod tests {
         assert_eq!(mtp.with_chain_threshold(350).mtp_chain(), MtpChain::default(), "no list, no cut");
         let dflash2 = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).unwrap().with_draft_vocab(Some(list));
         assert_eq!(dflash2.mtp_chain(), MtpChain::default(), "DFlash2 proposes its whole block");
+    }
+
+    /// GitHub #976: the sampled draft is the MTP head's on a draft vocabulary; every other load ignores it.
+    #[test]
+    fn a_flash_next_lane_draws_its_drafts_on_the_mtp_heads_draft_vocabulary_alone() {
+        let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
+        let drafter = DrafterSampling { temperature_factor_milli: 800, top_p_milli: 1000 };
+        let named = |backend| FlashNextSpeculation::new(backend, 7, 0).unwrap().with_draft_rule(DraftRule::Sampled, drafter);
+        let head = named(SpeculativeBackend::Mtp);
+        assert_eq!(head.with_draft_vocab(Some(list)).sampled_draft(), Some(drafter));
+        assert_eq!(head.sampled_draft(), None, "the whole head");
+        assert_eq!(named(SpeculativeBackend::Dflash2).with_draft_vocab(Some(list)).sampled_draft(), None);
+        let fixed = head.with_draft_vocab(Some(list)).with_draft_rule(DraftRule::Fixed, drafter);
+        assert_eq!(fixed.sampled_draft(), None);
     }
 
     /// GitHub #833: an MTP round at a window narrower than the width's

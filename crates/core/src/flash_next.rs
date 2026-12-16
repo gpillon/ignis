@@ -1677,6 +1677,22 @@ impl FlashNextEngine {
         self.generate_speculative_under(prompts, count, sampling, drafter, None)
     }
 
+    /// GitHub #976: [`generate_speculative_sampling`](Self::generate_speculative_sampling)
+    /// on the load's own drafts, every round's logits handed to `on_round`.
+    ///
+    /// Test-only: its caller, `tests/qwen4_sampled_draft_gpu.rs`, is an
+    /// integration test outside the crate. No serving path calls it.
+    #[doc(hidden)]
+    pub fn generate_speculative_sampling_with_logits(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        sampling: SamplingParams,
+        on_round: &mut dyn FnMut(RoundLogits<'_>),
+    ) -> Result<SpeculativeRun<'_>, String> {
+        self.generate_speculative_under(prompts, count, sampling, None, Some(on_round))
+    }
+
     /// GitHub #834: [`generate_speculative`](Self::generate_speculative)
     /// whose every round runs at the window `shape` names for it, given each
     /// running lane's tokens so far (at most the width's; on a DFlash2 load

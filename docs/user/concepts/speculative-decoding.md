@@ -60,8 +60,9 @@ as the sampler would have drawn it, whatever the drafter proposed.
   always proposed the model's most likely token would see it refused whenever
   the sampler picks another one: on recorded agent turns at temperature 1, 18
   percent of first drafts.
-- **The sampled draft** (`--spec-draft-rule sampled`, the default,
-  the 27B only). The drafter draws d from its own distribution q over its 16
+- **The sampled draft** (`--spec-draft-rule sampled`, the default, the
+  27B's DFlash2 and, from 0.12.0, Qwen4-35B-A3B's MTP head on its
+  [draft vocabulary](#the-draft-vocabulary)). The drafter draws d from its own distribution q over its 16
   candidates, at 0.9 times the request's temperature and top-p 0.95, and the
   round takes it with probability min(1, p(d)/q(d)). When it refuses, the
   lane's token is drawn from what the model's distribution has left over the
@@ -558,7 +559,7 @@ another model's, before the model's checksum is read and anything loads
 | Weights | 0.36 GB, in its companion | about 0.22 GB, NVFP4, a part of the model's file |
 | State per lane and retained slot | one more attention section in the pool | a drafter window of 10 MiB |
 | Draft tokens | 1 to 7, 2 when you name none | 1 to 7, always named for it |
-| Draft rule | the fixed draft | the fixed draft |
+| Draft rule | the sampled draft (default, on its draft vocabulary) or the fixed draft | the fixed draft |
 | Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | those of 2 that pay, each round, up to 2, 2, 1, 1; 0 (at 2) | those of 7 that pay, each round, up to 7, 3, 1, 1; 0 (at 7) |
 
 **Name its window.** A window a profile gives the head is the head's: under
@@ -650,6 +651,19 @@ same as with drafting off, and the same on every run
 The length goes with the drafts a conversation carries, so one that comes back
 verifies what it would have.
 
+**A request that samples draws the head's drafts.** From 0.12.0, at a
+temperature above 0, each draft is drawn from the head's own distribution over
+its best tokens of the draft vocabulary, 16 at most, and taken by the ratio of the
+model's probability to the head's
+([the sampled draft](#acceptance-under-sampling)), where before the head's best
+token was taken with the model's probability of it. On
+recorded agent requests at temperature 1, top-p 0.95 and top-k 20 it commits about
+16% more tokens a round and writes about 8% faster on the RTX 5090
+([finding](../../findings/2026-12-16-qwen4-35b-a3bs-mtp-head-drawing-its-drafts-on-lanes-that-sample.md)).
+The text keeps the model's distribution; a seed's text is not the one it gave
+before, and a greedy request's is unchanged. `--spec-draft-rule fixed` goes
+back to the earlier rule.
+
 **The head drafts as many as pay.** The MTP head, which makes its
 drafts one after another, says how sure it is of each too: the share its pick
 holds of the draft vocabulary's rows. A request alone then drafts one more token
@@ -708,9 +722,9 @@ about 0.45 GB at the `rtx5090` profile's eight lanes (its
 weights, a 10 MiB window a lane, its round, its scratch and its narrower
 rounds' graphs), 3.8% of the KV
 pool's tokens on a 28 GiB budget, where the head costs about 12% of them, its
-attention section being in every page. A request that samples verifies either
-drafter's fixed draft; DFlash2's sampled draft, the 27B's, was priced on this
-model at under 5% more tokens a round and is not built. Both are verified by the same
+attention section being in every page. A request that samples verifies DFlash2's
+fixed draft, or the head's [sampled draft](#acceptance-under-sampling): DFlash2's
+own was priced on this model at under 5% more tokens a round and is not built. Both are verified by the same
 rounds, so neither changes the text: greedy output is the spec-off text up to
 near-ties, and sampling keeps its distribution. The start's
 `ignis.runtime.flash_next_plan` line names the drafter and what it takes, and
@@ -841,12 +855,12 @@ logged for it.
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
-  only DFlash2 reads are ignored: the shortlist head, the draft rule, the
-  drafter's two settings, the shape options and the draft length's round
-  costs, and the column cost, the step cost, the draft length's rows and the
-  draft vocabulary but on Qwen4-35B-A3B, whose head reads them all (the costs
-  and the rows on its draft vocabulary alone: with it off, the head ignores
-  them); its rounds keep the cost of a column on every profile. The head's own window counts,
+  only DFlash2 reads are ignored: the shortlist head, the shape options and
+  the draft length's round costs, and the draft rule, the drafter's two
+  settings, the column cost, the step cost, the draft length's rows and the
+  draft vocabulary but on Qwen4-35B-A3B, whose head reads them all (the rule,
+  its settings, the costs and the rows on its draft vocabulary alone: with it
+  off, the head ignores them); its rounds keep the cost of a column on every profile. The head's own window counts,
   and a window past its range is still refused, except on a switch where a
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.

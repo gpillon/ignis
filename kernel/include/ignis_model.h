@@ -683,8 +683,8 @@ struct ignis_model_load_options {
    * Appended at the end: the struct grew by one padded word. */
   uint32_t prefill_linear;
   /* enum ignis_draft_rule (GitHub #576, ADR 0090); anything else is refused,
-   * SAMPLED without a draft window, and SAMPLED on Flash-Next, whose MTP
-   * speculation keeps its own rule. In the padding after `prefill_linear`.
+   * SAMPLED without a draft window, and SAMPLED on Flash-Next's program
+   * but on an MTP load with a draft vocabulary (GitHub #976). In the padding after `prefill_linear`.
    * Fixed for the life of the load: it decides what the verify graphs
    * record. */
   uint32_t draft_rule;

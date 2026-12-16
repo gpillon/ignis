@@ -33,8 +33,8 @@ too. The head is the default where a profile drafts (#817).
   KV-disk and live moves carry it, and the drafts the next round takes ride the sequence's blob: a conversation
   moved and brought back drafts and writes as one never moved. The blob identity names DFlash2, so no state of a
   load with the head or with no drafter is read as its own, nor the reverse.
-- **A lane that samples verifies the fixed draft.** The 27B's DFlash2 settings (the sampled draft, the shortlist
-  head, the round shapes) are the 27B's alone.
+- **A lane that samples verifies DFlash2's fixed draft, or the head's sampled draft** (#976, ADR 0090). The shortlist
+  head and the round shapes are the 27B's DFlash2's alone.
 - **The text is the model's.** Greedy output is the spec-off text under ADR 0056's near-tie rule, and the state a
   verify round leaves is the one a round with no drafts leaves.
 - **Flash-Next has no DFlash2 drafter** and refuses one by name, at start and in the program's load.

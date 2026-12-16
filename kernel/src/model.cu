@@ -1943,8 +1943,12 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
       set_error("ignis_model_load: prefill_linear is the 27B's; Qwen3.8-Flash-Next has its own prefill");
       return nullptr;
     }
-    if (draft_rule != IGNIS_DRAFT_RULE_FIXED) {
-      set_error("ignis_model_load: draft_rule is the 27B's; Qwen3.8-Flash-Next's MTP speculation keeps its own rule");
+    // GitHub #976: the sampled draft draws from the head's rows of a draft vocabulary, where it states
+    // the chances the draft length reads.
+    if (draft_rule == IGNIS_DRAFT_RULE_SAMPLED &&
+        (options->speculative_backend != IGNIS_SPECULATIVE_MTP || options->draft_vocab_count == 0)) {
+      set_error("ignis_model_load: on this model draft_rule 1 (sampled) draws the MTP head's drafts from a draft "
+                "vocabulary: it needs the MTP head on one");
       return nullptr;
     }
     if (attention_text_max_keys != 0) {

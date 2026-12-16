@@ -2,6 +2,7 @@
 // ADR 0043). See draft_copy.h.
 
 #include "draft_copy.h"
+#include "sampled_chain.cuh"
 
 #include "../fp8_gemv_rows.cuh"
 #include "draft_select.cuh"
@@ -222,12 +223,14 @@ __global__ void __launch_bounds__(kTopThreads)
 // its chance. The candidates are the rows within a distance of the copy's best, the widest of kCuts
 // halvings of kReach that takes at most kCandidates of them: a count a halving, where draining sorted
 // lists to the kCandidates best took sixteen rounds of the block. Rows tied past kCandidates at
-// distance 0 stay the copy's, the later in the list.
+// distance 0 stay the copy's, the later in the list. GitHub #976: where lanes draw (`kDraws`), the
+// candidates and those logits are what a sampling lane's draft is drawn from.
+template <bool kDraws>
 __global__ void __launch_bounds__(kFinishWarps * 32)
     finish_kernel(const Slice *__restrict__ slices_in, int32_t parts, const uint8_t *__restrict__ head,
                   const __nv_bfloat16 *__restrict__ scales, const int32_t *__restrict__ ids,
                   const __nv_bfloat16 *__restrict__ x, int32_t *__restrict__ out_ids, __nv_bfloat16 *__restrict__ values,
-                  float *__restrict__ chances) {
+                  float *__restrict__ chances, const sampled_chain::Draw draw) {
   namespace fr = ignis::fp8_rows;
   constexpr int kThreads = kFinishWarps * 32;
   constexpr int kMine = kMaxSlices * kKept / kThreads;
@@ -343,6 +346,11 @@ __global__ void __launch_bounds__(kFinishWarps * 32)
     out_ids[t] = best.id;
     chances[t] = 1.0F / sum;
     if (values != nullptr) values[t] = __float2bfloat16_rn(best.value);
+    if constexpr (kDraws) {
+      int32_t tokens[kCandidates];
+      for (int i = 0; i < kCandidates; ++i) tokens[i] = picked[i] < 0 ? -1 : ids[picked[i]];
+      sampled_chain::draw_row(draw, t, 1.0F / sum, tokens, exact, out_ids, chances);
+    }
   }
 }
 
@@ -413,7 +421,8 @@ std::unique_ptr<Copy> make_copy(const Linear &head, const int32_t *ids, int32_t 
 }
 
 int32_t copy_best(const Copy &c, const Linear &head, const int32_t *ids, const void *x, int32_t rows, void *logits,
-                  void *partial, int32_t *out, void *values, float *chances, cudaStream_t stream) {
+                  void *partial, int32_t *out, void *values, float *chances, cudaStream_t stream,
+                  const sampled_chain::Draw *draw) {
   auto *l = static_cast<float *>(logits);
   const unsigned blocks = screen_blocks(c.listed);
   for (int32_t t0 = 0; t0 < rows; t0 += kMaxTokens) {
@@ -436,8 +445,10 @@ int32_t copy_best(const Copy &c, const Linear &head, const int32_t *ids, const v
   select_kernel<<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)), kTopThreads, 0, stream>>>(l, c.listed, lists);
   const auto *codes = static_cast<const uint8_t *>(head.data);
   const auto *scales = reinterpret_cast<const __nv_bfloat16 *>(codes + aligned(static_cast<std::size_t>(head.rows) * head.cols));
-  finish_kernel<<<static_cast<unsigned>(rows), kFinishWarps * 32, 0, stream>>>(
-      lists, parts, codes, scales, ids, static_cast<const __nv_bfloat16 *>(x), out, static_cast<__nv_bfloat16 *>(values), chances);
+  const auto finish = draw != nullptr ? finish_kernel<true> : finish_kernel<false>;
+  finish<<<static_cast<unsigned>(rows), kFinishWarps * 32, 0, stream>>>(
+      lists, parts, codes, scales, ids, static_cast<const __nv_bfloat16 *>(x), out, static_cast<__nv_bfloat16 *>(values),
+      chances, draw != nullptr ? *draw : sampled_chain::Draw{});
   return launched("selection");
 }
 

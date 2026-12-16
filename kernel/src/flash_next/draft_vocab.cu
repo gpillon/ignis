@@ -12,6 +12,7 @@
 //   note     one thread, in order: what a list of notes leaves does not depend on a race.
 
 #include "draft_vocab.h"
+#include "sampled_chain.cuh"
 
 #include "draft_copy.h"
 #include "draft_select.cuh"
@@ -38,8 +39,9 @@ std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 int32_t slices(int32_t vocab) { return (vocab + kSlice - 1) / kSlice; }
 
+// A slice's kMaxTop entries and, past every list, its mass (top_drawn).
 std::size_t partial_bytes(int32_t vocab, int32_t max_rows) {
-  return static_cast<std::size_t>(std::max(max_rows, 1)) * slices(vocab) * kMaxTop * (sizeof(float) + sizeof(int32_t));
+  return static_cast<std::size_t>(std::max(max_rows, 1)) * slices(vocab) * (kMaxTop + 1) * (sizeof(float) + sizeof(int32_t));
 }
 
 int32_t launched(const char *what) {
@@ -153,21 +155,15 @@ __global__ void __launch_bounds__(kWarps * 32)
   }
 }
 
-// Block (s, t): slice s's k best of row t into partial[t][s][0..k).
+// The K best of slice `s` of a row's scored entries into at[0..K), by the block's threads.
 template <int K>
-__global__ void __launch_bounds__(kTopThreads)
-    top_partial_kernel(const __nv_bfloat16 *__restrict__ logits, const int32_t *__restrict__ ids, int32_t listed_rows,
-                       int32_t vocab, const Control *__restrict__ control, Entry *__restrict__ partial) {
-  const bool whole = control->whole != 0;
-  const int32_t n = whole ? vocab : listed_rows;
-  const int32_t s = static_cast<int32_t>(blockIdx.x);
-  const int32_t t = static_cast<int32_t>(blockIdx.y);
+__device__ __forceinline__ void slice_best(const __nv_bfloat16 *__restrict__ row, const int32_t *__restrict__ ids,
+                                           bool whole, int32_t n, int32_t s, Entry *at) {
   Entry list[K];
 #pragma unroll
   for (int i = 0; i < K; ++i) list[i] = sentinel();
   const int32_t first = s * kSlice;
   const int32_t last = min(first + kSlice, n);
-  const __nv_bfloat16 *row = logits + static_cast<std::size_t>(t) * vocab;
   for (int32_t j = first + static_cast<int32_t>(threadIdx.x); j < last; j += kTopThreads) {
     const int32_t id = whole ? j : ids[j];
     if (id < 0) continue;  // an empty context row
@@ -175,8 +171,36 @@ __global__ void __launch_bounds__(kTopThreads)
   }
   __shared__ Entry out[K];
   drain(list, out);
-  if (threadIdx.x < K) {
-    partial[(static_cast<std::size_t>(t) * gridDim.x + s) * K + threadIdx.x] = out[threadIdx.x];
+  if (threadIdx.x < K) at[threadIdx.x] = out[threadIdx.x];
+}
+
+// Block (s, t): slice s's k best of row t into partial[t][s][0..k).
+template <int K>
+__global__ void __launch_bounds__(kTopThreads)
+    top_partial_kernel(const __nv_bfloat16 *__restrict__ logits, const int32_t *__restrict__ ids, int32_t listed_rows,
+                       int32_t vocab, const Control *__restrict__ control, Entry *__restrict__ partial) {
+  const bool whole = control->whole != 0;
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  const std::size_t t = blockIdx.y;
+  slice_best<K>(logits + t * vocab, ids, whole, whole ? vocab : listed_rows, s, partial + (t * gridDim.x + s) * K);
+}
+
+// GitHub #976: top_partial_kernel for rows whose lanes draw: a row of a lane that samples keeps its
+// kMaxTop best, a greedy lane's its best, either at [t][s][kMaxTop].
+__global__ void __launch_bounds__(kTopThreads)
+    drawn_partial_kernel(const __nv_bfloat16 *__restrict__ logits, const int32_t *__restrict__ ids,
+                         int32_t listed_rows, int32_t vocab, const Control *__restrict__ control,
+                         const ninfer::ops::SamplingConfig *__restrict__ configs, int32_t rows_per_lane,
+                         Entry *__restrict__ partial) {
+  const bool whole = control->whole != 0;
+  const int32_t n = whole ? vocab : listed_rows;
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  const std::size_t t = blockIdx.y;
+  Entry *at = partial + (t * gridDim.x + s) * kMaxTop;
+  if (configs[blockIdx.y / rows_per_lane].temperature > 0.0F) {
+    slice_best<kMaxTop>(logits + t * vocab, ids, whole, n, s, at);
+  } else {
+    slice_best<1>(logits + t * vocab, ids, whole, n, s, at);
   }
 }
 
@@ -224,16 +248,47 @@ __global__ void __launch_bounds__(kTopThreads)
 }
 
 // One warp a row: its slices' masses joined, a lane over every 32nd slice and the lanes in a fixed
-// tree, and the chance of its best, exp(best - max) / sum = 1 / sum, into chances[t].
-__global__ void chance_kernel(const Mass *__restrict__ mass, int32_t parts, float *__restrict__ chances) {
-  const int32_t t = static_cast<int32_t>(blockIdx.x);
-  const int lane = static_cast<int>(threadIdx.x);
+// tree; lane 0 returns the chance of its best, exp(best - max) / sum = 1 / sum.
+__device__ __forceinline__ float best_chance(const Mass *__restrict__ row, int32_t parts) {
   Mass all{-__int_as_float(0x7f800000), 0.0F};
-  for (int32_t s = lane; s < parts; s += 32) all = join(all, mass[static_cast<std::size_t>(t) * parts + s]);
+  for (int32_t s = static_cast<int32_t>(threadIdx.x); s < parts; s += 32) all = join(all, row[s]);
   for (int offset = 16; offset > 0; offset >>= 1) {
     all = join(all, Mass{__shfl_down_sync(0xffffffffU, all.max, offset), __shfl_down_sync(0xffffffffU, all.sum, offset)});
   }
-  if (lane == 0) chances[t] = all.sum > 0.0F ? 1.0F / all.sum : 0.0F;
+  return all.sum > 0.0F ? 1.0F / all.sum : 0.0F;
+}
+
+// Row t's chance into chances[t].
+__global__ void chance_kernel(const Mass *__restrict__ mass, int32_t parts, float *__restrict__ chances) {
+  const std::size_t t = blockIdx.x;
+  const float chance = best_chance(mass + t * parts, parts);
+  if (threadIdx.x == 0) chances[t] = chance;
+}
+
+// GitHub #976: chance_kernel, then the draft of a lane that samples, drawn from its row's candidates.
+__global__ void drawn_chance_kernel(const Mass *__restrict__ mass, int32_t parts, const sampled_chain::Draw draw,
+                                    int32_t *__restrict__ picks, float *__restrict__ chances) {
+  const int32_t t = static_cast<int32_t>(blockIdx.x);
+  const float chance = best_chance(mass + static_cast<std::size_t>(t) * parts, parts);
+  if (threadIdx.x != 0) return;
+  const std::size_t at = static_cast<std::size_t>(t) * kMaxTop;
+  const auto *logits = static_cast<const __nv_bfloat16 *>(draw.candidate_logits) + at;
+  float scores[kMaxTop];
+  for (int i = 0; i < kMaxTop; ++i) scores[i] = __bfloat162float(logits[i]);
+  sampled_chain::draw_row(draw, t, chance, draw.candidate_ids + at, scores, picks, chances);
+}
+
+// The K best of a row's `parts` slice lists, `stride` entries apart, into out[0..K) (thread 0..K-1's
+// view after the call).
+template <int K>
+__device__ __forceinline__ void row_best(const Entry *__restrict__ row, int32_t parts, int32_t stride, Entry *out) {
+  Entry list[K];
+#pragma unroll
+  for (int i = 0; i < K; ++i) list[i] = sentinel();
+  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < parts * K; j += kTopThreads) {
+    insert(list, row[j / K * stride + j % K]);
+  }
+  drain(list, out);
 }
 
 // One block a row: the slices' lists down to the row's k best, ids and values out.
@@ -241,20 +296,33 @@ template <int K>
 __global__ void __launch_bounds__(kTopThreads)
     top_merge_kernel(const Entry *__restrict__ partial, int32_t parts, int32_t k, int32_t *__restrict__ ids_out,
                      __nv_bfloat16 *__restrict__ values_out) {
-  const int32_t t = static_cast<int32_t>(blockIdx.x);
-  Entry list[K];
-#pragma unroll
-  for (int i = 0; i < K; ++i) list[i] = sentinel();
-  const Entry *row = partial + static_cast<std::size_t>(t) * parts * K;
-  for (int32_t j = static_cast<int32_t>(threadIdx.x); j < parts * K; j += kTopThreads) insert(list, row[j]);
+  const std::size_t t = blockIdx.x;
   __shared__ Entry out[K];
-  drain(list, out);
+  row_best<K>(partial + t * parts * K, parts, K, out);
   if (static_cast<int32_t>(threadIdx.x) < k) {
-    ids_out[static_cast<std::size_t>(t) * k + threadIdx.x] = out[threadIdx.x].id;
-    if (values_out != nullptr) {
-      values_out[static_cast<std::size_t>(t) * k + threadIdx.x] = __float2bfloat16_rn(out[threadIdx.x].value);
-    }
+    ids_out[t * k + threadIdx.x] = out[threadIdx.x].id;
+    if (values_out != nullptr) values_out[t * k + threadIdx.x] = __float2bfloat16_rn(out[threadIdx.x].value);
   }
+}
+
+// GitHub #976: top_merge_kernel for rows whose lanes draw: every row's best into picks[t], and a
+// sampling lane's kMaxTop best into the draw's candidates.
+__global__ void __launch_bounds__(kTopThreads)
+    drawn_merge_kernel(const Entry *__restrict__ partial, int32_t parts, const sampled_chain::Draw draw,
+                       int32_t *__restrict__ picks) {
+  const std::size_t t = blockIdx.x;
+  const Entry *row = partial + t * parts * kMaxTop;
+  __shared__ Entry out[kMaxTop];
+  if (sampled_chain::samples(draw, static_cast<int32_t>(t))) {
+    row_best<kMaxTop>(row, parts, kMaxTop, out);
+    if (threadIdx.x < kMaxTop) {
+      draw.candidate_ids[t * kMaxTop + threadIdx.x] = out[threadIdx.x].id;
+      static_cast<__nv_bfloat16 *>(draw.candidate_logits)[t * kMaxTop + threadIdx.x] = __float2bfloat16_rn(out[threadIdx.x].value);
+    }
+  } else {
+    row_best<1>(row, parts, kMaxTop, out);
+  }
+  if (threadIdx.x == 0) picks[t] = out[0].id;
 }
 
 __device__ void note_one(int32_t token, int32_t *ids, int32_t listed, uint8_t *member, int32_t vocab, Control *c) {
@@ -433,7 +501,7 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
 }
 
 int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int32_t k, void *logits, int32_t *ids,
-            void *values, cudaStream_t stream, float *chances) {
+            void *values, cudaStream_t stream, float *chances, const sampled_chain::Draw *draw) {
   const bool f6 = head.format == WeightFormat::F6RowScale;  // GitHub #881
   if ((head.format != WeightFormat::Fp8RowScale && !f6) || head.rows != v.vocab || head.data == nullptr) {
     fn_set_error("draft vocabulary: the head is not an FP8 row-scale head of " + std::to_string(v.vocab) + " rows");
@@ -456,7 +524,7 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
   }
   if (v.copy != nullptr && chances != nullptr) {
     return copy_best(*v.copy, head, static_cast<const int32_t *>(v.ids->p), x, rows, logits, v.partial->p, ids, values,
-                     chances, stream);
+                     chances, stream, draw);
   }
   const auto *codes = static_cast<const uint8_t *>(head.data);
   const std::size_t codes_bytes = static_cast<std::size_t>(head.rows) * head.cols;
@@ -493,6 +561,7 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
     }
     if (launched("score") != 0) return -1;
   }
+  if (draw != nullptr) return top_drawn(v, logits, rows, *draw, ids, chances, stream);
   const dim3 grid(static_cast<unsigned>(slices(v.vocab)), static_cast<unsigned>(rows));
   const auto *row_ids = static_cast<const int32_t *>(v.ids->p);
   const auto *control = static_cast<const Control *>(v.control->p);
@@ -514,6 +583,29 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
     top_merge_kernel<kMaxTop><<<rows, kTopThreads, 0, stream>>>(partial, slices(v.vocab), k, ids, vals);
   }
   return launched("top");
+}
+
+int32_t top_drawn(const Vocab &v, const void *logits, int32_t rows, const sampled_chain::Draw &draw, int32_t *picks,
+                  float *chances, cudaStream_t stream) {
+  if (logits == nullptr || picks == nullptr || chances == nullptr || rows <= 0 || rows > v.max_rows ||
+      draw.lanes < 1 || rows % draw.lanes != 0) {
+    fn_set_error("draft vocabulary: the drawn drafts of " + std::to_string(rows) + " rows, " +
+                 std::to_string(draw.lanes) + " lanes, or a null operand");
+    return -1;
+  }
+  const int32_t parts = slices(v.vocab);
+  const dim3 grid(static_cast<unsigned>(parts), static_cast<unsigned>(rows));
+  const auto *l = static_cast<const __nv_bfloat16 *>(logits);
+  const auto *ids = static_cast<const int32_t *>(v.ids->p);
+  const auto *control = static_cast<const Control *>(v.control->p);
+  auto *partial = static_cast<Entry *>(v.partial->p);
+  auto *mass = reinterpret_cast<Mass *>(partial + static_cast<std::size_t>(rows) * parts * kMaxTop);
+  drawn_partial_kernel<<<grid, kTopThreads, 0, stream>>>(l, ids, v.rows(), v.vocab, control, draw.configs,
+                                                         rows / draw.lanes, partial);
+  drawn_merge_kernel<<<static_cast<unsigned>(rows), kTopThreads, 0, stream>>>(partial, parts, draw, picks);
+  mass_partial_kernel<<<grid, kTopThreads, 0, stream>>>(l, ids, v.rows(), v.vocab, control, mass);
+  drawn_chance_kernel<<<static_cast<unsigned>(rows), 32, 0, stream>>>(mass, parts, draw, picks, chances);
+  return launched("drawn drafts");
 }
 
 int32_t note_committed(const Vocab &v, const int32_t *licensed, const int32_t *commit, int32_t lanes,

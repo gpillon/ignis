@@ -22,7 +22,7 @@ round than the fixed draft
 **This is ignis's own implementation of a different rule, not a patch of a vendored one.** The vendored accept is not
 wrong for the rule it states (ADR 0037 admits a patch for a demonstrated bug, and there is none), and no registry
 lacks a case (ADR 0088). Its file stays byte for byte as vendored (ADR 0010), and it stays in use for every round
-under the fixed draft and for Flash-Next's MTP rounds. The draft's draw and the accept are kernels of the leaf's own
+under the fixed draft. The draft's draw and the accept are kernels of the leaf's own
 (`kernel/src/sampled_draft.cuh`): the arithmetic exists once as a host reference, `ignis_core::sampled_draft`, held
 on every push to a double-precision oracle that sweeps the random numbers over a grid instead of sampling them, and a
 GPU test holds the device kernels to the same oracle. The accept builds each column's target distribution with the
@@ -31,11 +31,19 @@ verdict is ours.
 
 ## Consequences
 
-- **The rule is a setting of the 27B's DFlash2 alone** (`spec.draft_rule`): `sampled` is the default since the
+- **Qwen4-35B-A3B's MTP head draws its drafts too** (#976), on its draft vocabulary: q is the softmax of the
+  head's best rows of it, 16 at most (where its four-bit copy ranks them, #977, the ones scored again on the head). Its draft length (ADR 0112) leaves drafts out of a round, and the column of one left out draws
+  its token from p, so the chance that decides may read q and never the draft drawn: read the draft, and the
+  likelier drafts are verified and the others redrawn, which is another distribution than p. A drawn draft states the
+  square root of its head's best share, a function of q alone
+  ([finding](../findings/2026-12-16-qwen4-35b-a3bs-mtp-head-drawing-its-drafts-on-lanes-that-sample.md)). Its q stays on
+  the device between the round that draws and the next, which names each lane's row; a draft with no row there (a
+  caller's) is taken by the fixed draft's rule, the same accept at a one-hot q.
+- **The rule is a setting of those two drafters** (`spec.draft_rule`): `sampled` is the default since the
   rule's gate on the RTX 5090 passed, and `fixed`, the fixed draft, the rule of earlier releases, is one option
-  away. The drafter's temperature factor and top-p are settings beside it. Where no round drafts with DFlash2
-  (Flash-Next, whose MTP rounds draft the fixed draft, and the 27B with no backend, `off` or its MTP head) any value
-  is ignored, as every draft setting is where its speculation does not run.
+  away. The drafter's temperature factor and top-p are settings beside it. Where neither drafts
+  (Flash-Next's and the 27B's MTP heads, Qwen4-35B-A3B's DFlash2 or its head with the list off, no backend, `off`)
+  any value is ignored, as every draft setting is where its speculation does not run.
 - **A round under the sampled draft runs our accept for every lane.** A sampling lane takes the ratio; a greedy lane
   drafts the selector walk's draft and takes the longest prefix the target's argmax agrees with, the vendored greedy
   branch's rule, so its text does not change.

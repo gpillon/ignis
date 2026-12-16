@@ -15,6 +15,8 @@
 #include "ignis_seq_internal.h"
 #include "rope.cuh"
 
+#include "../sampled_draft.h"
+
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/gqa_attention.h"
 #include "ninfer/ops/sampling.h"
@@ -521,7 +523,7 @@ uint32_t decode_rows(uint32_t decode_lanes, uint32_t draft_tokens, uint32_t row_
 }
 
 Plan plan(const Geometry &g, int32_t kv_format, uint32_t lanes, uint32_t draft_tokens, uint32_t row_budget,
-          int32_t attention_layers, int32_t gdn_layers, bool mtp, bool axis_records) {
+          int32_t attention_layers, int32_t gdn_layers, bool mtp, bool axis_records, bool sampled) {
   Plan p;
   const uint32_t rows = max_rows_of(lanes, draft_tokens, row_budget);
   const uint32_t ring_columns = max_ring_columns_of(lanes, draft_tokens, row_budget, mtp);
@@ -537,6 +539,7 @@ Plan plan(const Geometry &g, int32_t kv_format, uint32_t lanes, uint32_t draft_t
                  drafts;
     p.staging += aligned(static_cast<std::size_t>(rows) * sizeof(float)) + 2 * lane_i32 + drafts;
   }
+  if (mtp && sampled) p.staging += sampled_chain::device_bytes(static_cast<int32_t>(rows), static_cast<int32_t>(lanes));
   p.accept = aligned(ninfer::ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
                  g.vocab, 1, static_cast<int32_t>(draft_tokens), 1, static_cast<int32_t>(lanes))) +
              256;
@@ -558,7 +561,7 @@ std::size_t State::device_bytes() const {
                              &chain_chances, &chances_out, &chain_go}) {
     bytes += *buffer != nullptr ? (*buffer)->bytes : 0;
   }
-  return bytes;
+  return bytes + draws.bytes();
 }
 
 uint32_t State::ready_mask() const {
@@ -623,7 +626,7 @@ std::string refusal(const Geometry &g, uint32_t lanes, uint32_t draft_tokens, ui
 std::unique_ptr<State> create(const Geometry &g, int32_t kv_format, uint32_t lanes, uint32_t draft_tokens,
                               uint32_t row_budget, int32_t attention_layers, int32_t gdn_layers, bool mtp,
                               std::string *error, bool axis_records, void *axis_record_room,
-                              std::size_t axis_record_room_bytes) {
+                              std::size_t axis_record_room_bytes, const sampled_chain::Rule &rule) {
   if (std::string why = refusal(g, lanes, draft_tokens, row_budget, attention_layers, gdn_layers);
       !why.empty()) {
     *error = why;
@@ -642,7 +645,9 @@ std::unique_ptr<State> create(const Geometry &g, int32_t kv_format, uint32_t lan
   st->gdn_layers = gdn_layers;
   st->gdn_value_heads = g.gdn_value_heads;
   st->mtp = mtp;
-  st->sizes = plan(g, kv_format, lanes, draft_tokens, row_budget, attention_layers, gdn_layers, mtp, axis_records);
+  st->rule = rule;
+  st->sizes = plan(g, kv_format, lanes, draft_tokens, row_budget, attention_layers, gdn_layers, mtp, axis_records,
+                   rule.sampled);
   // GitHub #558 (ADR 0087): the records' room is lent, never a line of the plan.
   if (axis_records) {
     if (axis_record_room == nullptr || axis_record_room_bytes < st->sizes.axis_records ||
@@ -682,6 +687,7 @@ std::unique_ptr<State> create(const Geometry &g, int32_t kv_format, uint32_t lan
       st->chain_chances = buffer(static_cast<std::size_t>(lanes) * sizeof(float));
       st->chances_out = buffer(static_cast<std::size_t>(lanes) * draft_tokens * sizeof(float));
       st->chain_go = buffer(lane_i32);
+      if (rule.sampled) st->draws = sampled_chain::create(static_cast<int32_t>(rows), static_cast<int32_t>(lanes));
     }
   } catch (const std::exception &e) {
     *error = std::string("the verify round's reservations: ") + e.what();
@@ -790,6 +796,15 @@ int32_t save(const State &state, const Sections &sections, const Geometry &g, ui
   return 0;
 }
 
+int32_t drawn_row(const State &state, const void *sequence, uint64_t position, const int32_t *drafts, uint32_t count) {
+  for (uint32_t row = 0; row < kMaxLanes; ++row) {
+    const State::Drawn &d = state.drawn[row];
+    if (d.sequence != sequence || d.sequence == nullptr || d.position != position) continue;
+    return count <= d.drafts.size() && std::equal(drafts, drafts + count, d.drafts.begin()) ? static_cast<int32_t>(row) : -1;
+  }
+  return -1;
+}
+
 int32_t accept(State &state, const Geometry &g, uint32_t lanes, uint32_t window, const void *logits,
                const void *configs, cudaStream_t stream, std::string *error) {
   if (!fits(state, lanes, window, "verify accept", error)) return -1;
@@ -811,6 +826,18 @@ int32_t accept(State &state, const Geometry &g, uint32_t lanes, uint32_t window,
     ninfer::Tensor counts(state.licensed_counts->p, ninfer::DType::I32, {b, 1, 1, 1});
     ninfer::Tensor accepted(state.accepted->p, ninfer::DType::I32, {b, 1, 1, 1});
     ninfer::DeviceArena::Scope scope = state.accept_workspace->scope();
+    if (state.rule.sampled && state.mtp) {
+      // GitHub #976: each lane's q beside its drafts, then the accept that reads it.
+      if (sampled_chain::gather(state.draws, static_cast<const int32_t *>(state.drafts->p), b, k, stream) != 0) {
+        *error = fn_last_error();
+        return -1;
+      }
+      ignis_sampled_accept(targets_rows, logits_rows, drafts, extents, lengths, anchors, licensed, counts, accepted,
+                           g.vocab, static_cast<const ninfer::ops::SamplingConfig *>(configs),
+                           static_cast<const int32_t *>(state.draws.accept_ids->p),
+                           static_cast<const float *>(state.draws.accept_probs->p), *state.accept_workspace, stream);
+      return 0;
+    }
     ninfer::ops::speculative_accept_greedy_drafts(targets_rows, logits_rows, drafts, extents, lengths, anchors,
                                                   licensed, counts, accepted, g.vocab,
                                                   static_cast<const ninfer::ops::SamplingConfig *>(configs),
