@@ -48,6 +48,16 @@ namespace qsa {
 struct DecodeRoute {
   bool fork = true;
   bool post = true;
+  // GitHub #978: the indexer's key appends, a verify call's raw keys and the queries in one launch
+  // (indexer::round_keys), and every stage after a kernel of its own stream launched as that kernel's
+  // programmatic dependent (kernel/src/pdl_launch.cuh).
+  bool chain = true;
+  // GitHub #978: calls of up to this many rows decode their listed rows inside the attention
+  // (sparse::attend_listed_hq), where it admits them. One row is 2 to 8% faster so; from two rows on the
+  // CTAs no longer fit the card at once, and the two launches win.
+  int32_t listed_rows = 1;
+  // GitHub #978: the selection by the prompt's one read (#950) instead of the five passes: the same tokens.
+  bool select_once = true;
 };
 
 // Whether run_decode takes the call: one token per lane, 1..kMaxDecodeLanes lanes, no verify

@@ -122,6 +122,16 @@ Status check_geometry(const Geometry &g);
 Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, const void *k_norm,
                    const Batch &batch, const void *qk, cudaStream_t stream);
 
+// GitHub #978: a round's (a decode or verify call of 1 to 15 tokens a lane) append_keys, the raw keys a verify
+// call records (`record`, [rows][kHeadDim] BF16, or null) and prepare_queries for every row (q at the batch's
+// global rows), in one launch: their writes, word for word. `dependent`, here and on the stages below: launched as
+// a programmatic dependent of the kernel before it on the stream (kernel/src/pdl_launch.cuh); the stage's kernel
+// reads nothing before its wait.
+bool round_keys_admits(const Batch &batch);
+Status round_keys(const Geometry &g, const Paged &paged, const Rope &rope, const void *q_norm, const void *k_norm,
+                  const Batch &batch, const void *qk, __nv_bfloat16 *q, void *record, cudaStream_t stream,
+                  bool dependent = false);
+
 // The row-local parts of selection for rows [row_begin, row_begin + rows) of the batch, each
 // written at its local row index (0 .. rows):
 //   prepare_queries: q [rows][heads][kHeadDim] BF16, normed and roped at the row's rotation (the
@@ -146,13 +156,14 @@ Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, 
 inline constexpr int32_t kScoreTilePlan = -1;
 Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t row_begin, int32_t rows,
              const __nv_bfloat16 *q, int32_t max_blocks, float *scores, int32_t score_stride,
-             cudaStream_t stream, int32_t tile = kScoreTilePlan);
+             cudaStream_t stream, int32_t tile = kScoreTilePlan, bool dependent = false);
 //          GitHub #950: a prompt chunk's rows (a lane's several tokens, not a verify pass) read their
-//          scores once (the ways below); a round's and a verify pass's in today's five passes.
+//          scores once (the ways below), and with `round_once` (GitHub #978, the decode half's) a round's and a
+//          verify pass's too; else theirs go in the five passes, for the same tokens and counts.
 //          `paths`, when not null, counts the one-read rows by SelectPath (the benches' and tests').
 Status select_blocks(const Geometry &g, const Batch &batch, int32_t row_begin, int32_t rows,
                      const float *scores, int32_t score_stride, int32_t *tokens, int32_t *counts,
-                     cudaStream_t stream, int32_t *paths = nullptr);
+                     cudaStream_t stream, int32_t *paths = nullptr, bool dependent = false, bool round_once = false);
 // The five passes on any call: four radix passes over a row's scores for its k-th largest, then one
 // writing the selected blocks. The one read's oracle (the same tokens and counts) and the bench's
 // reference.

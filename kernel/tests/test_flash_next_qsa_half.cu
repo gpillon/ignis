@@ -20,6 +20,8 @@
 //            round, and the whole store after the last (K/V codes and metadata, block and tail
 //            keys, residual window, ring), word for word. At 1, 2, 3, 4 and 8 lanes, and at 3 lanes
 //            with rope deltas (a decode after an image).
+//            GitHub #978: the routes' stages chained (round_keys, programmatic dependents), and once
+//            apart, against the reference's launches and its 4-byte score kernels.
 //   verify   the same for verify calls (verify_half_admits: k + 1 columns a lane, each
 //            column attending to its lane's earlier columns as fresh rows): indexer::run then
 //            qsa::run with the call's records against run_decode's routes, every round's output,
@@ -34,6 +36,7 @@
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
+#include "flash_next/fusion.h"
 #include "flash_next/indexer.h"
 #include "flash_next/qsa.h"
 #include "flash_next/qsa_decode.h"
@@ -452,8 +455,8 @@ int main() {
   // ---- bits -----------------------------------------------------------------------------------
   // A path's rounds from the saved store: every (round, layer)'s output and selection, and the
   // store after the last round, eagerly or replaying one captured round per path.
-  enum class Path { Today, Fork, Post, Both };
-  const char *path_names[] = {"today", "fork", "post", "fork+post"};
+  enum class Path { Today, Fork, Post, Both, Apart };
+  const char *path_names[] = {"today", "fork", "post", "fork+post", "both, its stages apart"};
   // A verify call's records: both layers' raw indexer keys, [layer][kMaxLanes rows][IXD] BF16.
   constexpr std::size_t kRecordLayerBytes = static_cast<std::size_t>(kMaxLanes) * IXD * 2;
   auto *records_keys = static_cast<uint8_t *>(device_alloc(kRecordLayerBytes * kLayers));
@@ -543,7 +546,8 @@ int main() {
           if (rc == 0) rc = qsa::run(g, store.kv(l), rope, w[static_cast<std::size_t>(l)], batch, x, selection, yl, scratch,
                                      g_stream);
         } else {
-          const qsa::DecodeRoute route{p != Path::Post, p != Path::Fork};
+          const qsa::DecodeRoute route{p != Path::Post, p != Path::Fork, p != Path::Apart, p == Path::Apart ? 0 : p == Path::Post ? 1 : 8,
+                                       p != Path::Apart};
           rc = qsa::run_decode(g, store.kv(l), store.paged(l), rope, w[static_cast<std::size_t>(l)], batch, x, selection,
                                yl, scratch, g_stream, side, route, l);
         }
@@ -633,10 +637,24 @@ int main() {
     const auto same = [](const Diff &d) { return d.out == 0 && d.sel == 0 && d.store == 0 && d.keys == 0; };
 
     // The reference's GEMVs launched plainly (GitHub #874), every other run's as dependents.
+    // Its score is the 4-byte kernels' (GitHub #306, #978), every other run's the staged ones'.
     Run today = make_run(rows);
     ignis_fp8_linear_set_dependent(0);
+    fn::set_fused(fn::Fusion::Score, false);
     rounds(Path::Today, false, today, xs);
+    fn::set_fused(fn::Fusion::Score, true);
     ignis_fp8_linear_set_dependent(1);
+    // What the reference wrote, to hold two builds to the same bits by their logs (GitHub #978: the stage's
+    // shared kernels, which both sides of the comparison below run).
+    {
+      uint64_t digest = 1469598103934665603ULL;
+      std::vector<uint8_t> bytes(x_bytes);
+      for (uint8_t *p : today.y) {
+        CUDA_OK(cudaMemcpy(bytes.data(), p, x_bytes, cudaMemcpyDeviceToHost));
+        for (const uint8_t b : bytes) digest = (digest ^ b) * 1099511628211ULL;
+      }
+      std::printf("digest %s: %016llx\n", label.c_str(), static_cast<unsigned long long>(digest));
+    }
     // The reference's own power: finite outputs, a store that moved, lists that choose (a token
     // older than the newest 2,051) on the lanes past the threshold.
     {
@@ -687,7 +705,7 @@ int main() {
             label + ": power: another input shows in every part (" + text(d) + ")");
       free_run(other);
     }
-    for (const Path p : {Path::Fork, Path::Post, Path::Both}) {
+    for (const Path p : {Path::Fork, Path::Post, Path::Both, Path::Apart}) {
       for (const bool graph : {false, true}) {
         Run got = make_run(rows);
         rounds(p, graph, got, xs);

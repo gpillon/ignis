@@ -16,6 +16,8 @@
 
 #include "qsa.h"
 
+#include "../pdl_launch.cuh"
+
 #include "fusion.h"
 #include "heads.h"
 #include "rope.cuh"
@@ -83,6 +85,7 @@ __device__ __forceinline__ int32_t rotation_position(const PrepareArgs &a, int32
 // l + 32 s, so rope pair (i, i + 32) is lane i's x[0], x[1].
 template <int32_t kQHeads>
 __global__ void __launch_bounds__((kQHeads + kKvHeads) * 32) prepare_kernel(PrepareArgs a) {
+  pdl::wait();
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int warp = static_cast<int>(threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x & 31);
@@ -294,7 +297,7 @@ Status check_geometry(const Geometry &g) {
 
 Status prepare(const Geometry &g, const indexer::Rope &rope, const void *q_norm, const void *k_norm,
                const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *q, __nv_bfloat16 *k,
-               cudaStream_t stream) {
+               cudaStream_t stream, bool dependent) {
   if (batch.rows() <= 0 || batch.positions == nullptr) return "qsa prepare: an empty batch or no positions";
   if (batch.rope_positions != nullptr && batch.rope_deltas != nullptr) {
     return "qsa prepare: a batch rotates at a span's three axes or at a rope delta, not both";
@@ -303,14 +306,15 @@ Status prepare(const Geometry &g, const indexer::Rope &rope, const void *q_norm,
                 batch.positions, batch.rope_positions, batch.rope_deltas, batch.rows(), batch.tokens,
                 g.rms_norm_eps, 0, qg, q, k};
   const int32_t threads = (g.q_heads + kKvHeads) * 32;
+  cudaError_t launch = cudaSuccess;
   if (g.q_heads == kFlashNextHeads.q_heads) {
-    prepare_kernel<kFlashNextHeads.q_heads><<<batch.rows(), threads, 0, stream>>>(a);
+    launch = pdl::launch(prepare_kernel<kFlashNextHeads.q_heads>, dim3(batch.rows()), dim3(threads), 0, stream, dependent, a);
   } else if (g.q_heads == kQwen4Heads.q_heads) {
-    prepare_kernel<kQwen4Heads.q_heads><<<batch.rows(), threads, 0, stream>>>(a);
+    launch = pdl::launch(prepare_kernel<kQwen4Heads.q_heads>, dim3(batch.rows()), dim3(threads), 0, stream, dependent, a);
   } else {
     return "qsa prepare: written for 24 or 16 query heads";
   }
-  return launched("qsa prepare: launch failed");
+  return launch == cudaSuccess ? nullptr : "qsa prepare: launch failed";
 }
 
 namespace {

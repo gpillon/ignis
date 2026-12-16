@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include "side_branch.h"
 #include "bind.h"
 #include "embed_head.h"
 #include "flash_next_internal.h"
@@ -77,9 +78,11 @@ int32_t combine(const Geometry &g, const MtpWeights &w, const Linear &embed, con
 // sublayer, gathered first into the residual's row `lane`: S' is left in rows 0 .. lanes - 1. The
 // other entries' S' is read by nothing, and every op past the attention is row for row the same at
 // any width up to the decode rows, so a lane's S' has the bits it had among all the entries.
+// GitHub #978: with `side`, a branch idle for the call, a chain step's attention runs as the decode half
+// (qsa_decode.h) where the half admits it: the same bits, the indexer beside q, k and v.
 int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w, const ignis_moe_slot *experts,
               const Batch &batch, const Buffers &b, ninfer::DeviceArena &scratch, cudaStream_t stream,
-              const int32_t *last = nullptr);
+              const int32_t *last = nullptr, const SideBranch *side = nullptr);
 
 // GitHub #837: the part of `layer` that writes the head's section, for entries whose S' nothing
 // reads (a prompt's): the attention mix, then the indexer's and the attention's state updates

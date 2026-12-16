@@ -83,10 +83,10 @@ Status check_geometry(const Geometry &g);
 // [256], normed and roped in place; q: BF16 [rows][q_heads][256], the normed, roped queries.
 // Roped at the batch's rotation source (GitHub #557): its rope_positions' three axes, its
 // positions plus its rope_deltas, or its positions; a batch naming both sources is refused.
-// Graph-safe.
+// Graph-safe. `dependent` (GitHub #978): launched as a programmatic dependent of the kernel before it.
 Status prepare(const Geometry &g, const indexer::Rope &rope, const void *q_norm, const void *k_norm,
                const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *q, __nv_bfloat16 *k,
-               cudaStream_t stream);
+               cudaStream_t stream, bool dependent = false);
 
 // The call's K/V rows (BF16 [rows][kKvHeads][256], k roped) into the lanes' pages at their
 // positions; under hq-e8-2b encoded with the vendored codec, and the rows the residual window

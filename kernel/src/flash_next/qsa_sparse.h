@@ -279,15 +279,25 @@ Walk walk_for(const Batch &batch);
 // (partial_bytes; a verify call's at its verify_launch_rows), else may be null. With `gate` (QSA's qg, [rows][q_heads][2][head_dim], the gate
 // its second half) a split call's combine also applies the attention's output gate, as qsa's gate
 // op does (out = bf16(out * bf16(sigmoid(gate)))) -- GitHub #306, step 6; a call of one split
-// refuses it.
+// refuses it. With `dependent` (GitHub #978) the PerTile walk is launched as a programmatic dependent of the
+// kernel before it on the stream, which may write the K/V source's rows and nothing else this call reads, and
+// the combine as the walk's.
 Status attend(const Geometry &g, const KvSource &kv, const Batch &batch, const __nv_bfloat16 *q,
               const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
-              const __nv_bfloat16 *gate = nullptr);
+              const __nv_bfloat16 *gate = nullptr, bool dependent = false);
 // attend() on a named walk instead of walk_for(batch)'s: the tests that hold the two walks to the
 // same bits call both on one call.
 Status attend_walk(Walk walk, const Geometry &g, const KvSource &kv, const Batch &batch, const __nv_bfloat16 *q,
                    const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
-                   const __nv_bfloat16 *gate = nullptr);
+                   const __nv_bfloat16 *gate = nullptr, bool dependent = false);
 std::size_t partial_bytes(const Geometry &g, int32_t rows, int32_t launch_rows = 0);
+
+// GitHub #978: decode_listed_hq and attend in one launch before the combine, the rows decoded in the CTA that
+// reads them: their bits. Before the call's append, as decode_listed_hq. Where every split is one tile
+// (listed_hq_admits: Qwen4-35B-A3B's one-row split).
+bool listed_hq_admits(const Geometry &g, const Batch &batch);
+Status attend_listed_hq(const Geometry &g, const HqSource &hq, const Batch &batch, const __nv_bfloat16 *q,
+                        const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
+                        const __nv_bfloat16 *gate);
 
 }  // namespace ignis::flash_next::sparse

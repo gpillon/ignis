@@ -13,6 +13,7 @@
 #include "flash_next/qsa.h"
 #include "flash_next/qsa_decode.h"
 #include "flash_next/qsa_sparse.h"
+#include "flash_next/fusion.h"
 #include "flash_next/side_branch.h"
 
 #include "flash_next_s2_test_common.h"
@@ -312,7 +313,15 @@ void qsa_layer(const Model &m, int32_t format, int replays, cudaStream_t stream)
 // passes.
 constexpr int kHalfPasses = 5;
 
-void qsa_half(const Model &m, int replays, cudaStream_t stream, int32_t context) {
+// Reads a buffer past the card's L2, so the call after it finds its operands in DRAM.
+constexpr std::size_t kFlushBytes = 256u << 20;
+__global__ void flush_kernel(const uint4 *p, std::size_t n, uint32_t *sink) {
+  uint32_t v = 0;
+  for (std::size_t i = blockIdx.x * 256u + threadIdx.x; i < n; i += static_cast<std::size_t>(gridDim.x) * 256u) v ^= p[i].x;
+  if (v == 0x12345678u) *sink = v;
+}
+
+void qsa_half(const Model &m, int replays, cudaStream_t stream, int32_t context, bool stage) {
   fn::Geometry g = geometry(m);
   g.indexer_heads = 4;
   g.indexer_head_dim = fn::indexer::kHeadDim;
@@ -389,6 +398,89 @@ void qsa_half(const Model &m, int replays, cudaStream_t stream, int32_t context)
   if (!side.create(&error)) {
     std::fprintf(stderr, "FATAL: %s\n", error.c_str());
     std::exit(EXIT_FAILURE);
+  }
+  if (stage) {
+    // GitHub #978: the whole stage of a decode call, of a verify round's and of the MTP chain's one-row step
+    // (its route before: indexer::run then qsa::run), warm and after an L2 flush, on keys that choose their
+    // blocks and pages the codec wrote.
+    constexpr int kChunk = 512;
+    upload(block_keys, bf16_vector(4001, block_keys.bytes / 2, -1.0, 1.0));
+    DeviceBytes ck(static_cast<std::size_t>(kChunk) * KVH * HD * 2), cv(ck.bytes);
+    upload(ck, bf16_vector(4003, ck.bytes / 2, -1.0, 1.0));
+    upload(cv, bf16_vector(4005, cv.bytes / 2, -1.0, 1.0));
+    fn::Batch fill;
+    fill.lanes = 1;
+    fill.tokens = kChunk;
+    fill.slots = slots.as<int32_t>();
+    fill.positions = positions.as<int32_t>();
+    for (int slot = 0; slot < kSlots; ++slot) {
+      for (int at = 0; at < context; at += kChunk) {
+        upload(slots, std::vector<int32_t>{slot});
+        upload(positions, std::vector<int32_t>{at});
+        fill.max_visible = at + kChunk;
+        if (qsa::append(g, kv, fill, ck.as<__nv_bfloat16>(), cv.as<__nv_bfloat16>(), stream) != nullptr) std::exit(EXIT_FAILURE);
+        MOE_CUDA(cudaStreamSynchronize(stream));
+      }
+    }
+    DeviceBytes flush(kFlushBytes), sink(4), record(8 * fn::indexer::kHeadDim * 2);
+    MOE_CUDA(cudaMemset(flush.p, 0, flush.bytes));
+    fn::VerifyRecords records;
+    records.rows = 8;
+    records.indexer_keys = record.p;
+    records.indexer_layer_bytes = record.bytes;
+    const auto flushed = [&] { flush_kernel<<<2048, 256, 0, stream>>>(static_cast<const uint4 *>(flush.p), flush.bytes / 16, sink.as<uint32_t>()); };
+    const double flush_us = graph_us(replays / 4 + 1, stream, flushed);
+    // The stage with its launches apart (the route before #978 but for the kernels it shares), the program's,
+    // and the program's with one choice taken back.
+    enum Arm { kApart, kProgram, kListedAll, kPasses, kArms };
+    const char *kArmNames[] = {"its launches apart", "the program's", "keys decoded in the attention",
+                               "five selection passes"};
+    struct Shape {
+      int lanes, columns;
+      bool run;  // the chain's route before #978
+    };
+    for (const Shape &shape : {Shape{1, 1, true}, Shape{1, 1, false}, Shape{2, 1, false}, Shape{3, 1, false}, Shape{1, 2, false}, Shape{1, 3, false}, Shape{1, 4, false},
+                               Shape{1, 8, false}}) {
+      const int rows = shape.lanes * shape.columns;
+      upload(slots, std::vector<int32_t>{1, 0, 2});
+      upload(positions, std::vector<int32_t>{context - shape.columns, context - 38, context - 102});
+      MOE_CUDA(cudaDeviceSynchronize());
+      batch.lanes = shape.lanes;
+      batch.tokens = shape.columns;
+      batch.max_visible = context;
+      batch.verify = shape.columns > 1 ? &records : nullptr;
+      std::vector<double> us[kArms][2];
+      for (int pass = 0; pass < 3; ++pass) {
+        for (int arm = 0; arm < (shape.run ? 1 : kArms); ++arm) {
+          qsa::DecodeRoute route;
+          if (arm == kApart) route = qsa::DecodeRoute{true, true, false, 0, false};
+          if (arm == kListedAll) route.listed_rows = qsa::kMaxDecodeLanes;
+          if (arm == kPasses) route.select_once = false;
+          fn::set_fused(fn::Fusion::Score, arm != kApart || shape.columns == 1);
+          const auto call = [&] {
+            if (shape.run) {
+              FN_RC(fn::indexer::run(g, paged, rope, 0, w.indexer, batch, x.p, selection, arena, stream));
+              FN_RC(qsa::run(g, kv, rope, w, batch, x.p, selection, y.p, arena, stream));
+            } else {
+              FN_RC(qsa::run_decode(g, kv, paged, rope, w, batch, x.p, selection, y.p, arena, stream, side, route));
+            }
+          };
+          us[arm][0].push_back(graph_us(replays, stream, call));
+          us[arm][1].push_back(graph_us(replays / 4 + 1, stream, [&] {
+            flushed();
+            call();
+          }) - flush_us);
+        }
+      }
+      for (int arm = 0; arm < (shape.run ? 1 : kArms); ++arm) {
+        std::printf("  stage %6d tokens, %d lane(s) x %d, %-34s warm %8.2f  cold %8.2f us\n", context, shape.lanes,
+                    shape.columns, shape.run ? "indexer::run then qsa::run" : kArmNames[arm], median(us[arm][0]), median(us[arm][1]));
+      }
+    }
+    fn::set_fused(fn::Fusion::Score, true);
+    batch.verify = nullptr;
+    side.destroy();
+    return;
   }
   for (int lanes : {1, 3}) {
     const std::vector<int32_t> lane_slots = lanes == 1 ? std::vector<int32_t>{1} : std::vector<int32_t>{1, 0, 2};
@@ -632,7 +724,7 @@ int main(int argc, char **argv) {
   const Model *model = nullptr;
   for (const Model &m : kModels) model = name == m.name ? &m : model;
   if (model == nullptr || replays <= 0) {
-    std::fprintf(stderr, "usage: %s [flash-next|qwen4-35b-a3b] [replays]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [flash-next|qwen4-35b-a3b] [replays] [stage]\n", argv[0]);
     return 1;
   }
   MOE_CUDA(cudaSetDevice(0));
@@ -644,10 +736,15 @@ int main(int argc, char **argv) {
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   std::printf("%s: hidden %d, %d query heads, %d GDN value heads; medians of %d replays\n", model->name, model->hidden,
               model->q_heads, model->value_heads, replays);
+  if (argc > 3 && std::string(argv[3]) == "stage") {
+    for (const int32_t context : {4096, 65536}) qsa_half(*model, replays, stream, context, true);
+    MOE_CUDA(cudaStreamDestroy(stream));
+    return 0;
+  }
   gdn_layer(*model, replays, stream);
   qsa_layer(*model, IGNIS_KV_FORMAT_BF16, replays, stream);
   qsa_layer(*model, IGNIS_KV_FORMAT_HQ_E8_2B, replays, stream);
-  for (const int32_t context : {4096, 65536}) qsa_half(*model, replays * 4, stream, context);
+  for (const int32_t context : {4096, 65536}) qsa_half(*model, replays * 4, stream, context, false);
   if (model->q_heads == 16) qsa_prompt(*model, std::max(replays / 5, 9), stream);
   MOE_CUDA(cudaStreamDestroy(stream));
   return 0;

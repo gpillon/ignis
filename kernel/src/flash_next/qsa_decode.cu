@@ -145,27 +145,37 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
     if (fn_linear(w.indexer.qk_proj, x, rows, qk, false, scratch, ix_stream) != 0) return fail(fn_last_error());
     // A verify call's raw keys, copied out as indexer::run copies them (the commit rebuilds the tail
     // of the frontier it keeps from these, verify.h).
-    if (batch.verify != nullptr) {
+    const std::size_t head = static_cast<std::size_t>(g.indexer_heads) * g.indexer_head_dim;
+    void *record = batch.verify == nullptr ? nullptr
+                                           : static_cast<unsigned char *>(batch.verify->indexer_keys) +
+                                                 static_cast<std::size_t>(attn_ordinal) * batch.verify->indexer_layer_bytes;
+    const bool chain = route.chain && ix::round_keys_admits(batch);
+    if (record != nullptr && !chain) {
       const std::size_t head_bytes = static_cast<std::size_t>(g.indexer_head_dim) * 2;
       const std::size_t key_bytes = static_cast<std::size_t>(g.indexer_kv_heads) * head_bytes;
       const std::size_t qk_pitch = static_cast<std::size_t>(g.indexer_heads + g.indexer_kv_heads) * head_bytes;
       const auto *keys = static_cast<const unsigned char *>(qk) + static_cast<std::size_t>(g.indexer_heads) * head_bytes;
-      void *record = static_cast<unsigned char *>(batch.verify->indexer_keys) +
-                     static_cast<std::size_t>(attn_ordinal) * batch.verify->indexer_layer_bytes;
       if (cudaMemcpy2DAsync(record, key_bytes, keys, qk_pitch, key_bytes, r, cudaMemcpyDeviceToDevice, ix_stream) !=
           cudaSuccess) {
         return fail(std::string("recording the verify keys: ") + last_cuda_error());
       }
     }
-    ix::Status ist = ix::append_keys(g, paged, rope, w.indexer.k_norm, batch, qk, ix_stream);
+    ix::Status ist = chain ? ix::round_keys(g, paged, rope, w.indexer.q_norm, w.indexer.k_norm, batch, qk, iq, record,
+                                            ix_stream, true)
+                           : ix::append_keys(g, paged, rope, w.indexer.k_norm, batch, qk, ix_stream);
     // The selection: a decode call's rows in one wave, a verify call's lane by lane, as
     // indexer::select waves them (a score tile shares one lane's keys).
     const int32_t span = batch.tokens == 1 ? rows : batch.tokens;
     for (int32_t first = 0; ist == nullptr && first < rows; first += span) {
-      ist = ix::prepare_queries(g, rope, w.indexer.q_norm, batch, first, span, qk, iq, ix_stream);
-      if (ist == nullptr) ist = ix::score(g, paged, batch, first, span, iq, max_blocks, scores, max_blocks, ix_stream);
+      if (!chain) ist = ix::prepare_queries(g, rope, w.indexer.q_norm, batch, first, span, qk, iq, ix_stream);
+      const __nv_bfloat16 *wave_q = chain ? iq + static_cast<std::size_t>(first) * head : iq;
       if (ist == nullptr) {
-        ist = ix::select_blocks(g, batch, first, span, scores, max_blocks, selection.tokens, selection.counts, ix_stream);
+        ist = ix::score(g, paged, batch, first, span, wave_q, max_blocks, scores, max_blocks, ix_stream, ix::kScoreTilePlan,
+                        chain);
+      }
+      if (ist == nullptr) {
+        ist = ix::select_blocks(g, batch, first, span, scores, max_blocks, selection.tokens, selection.counts, ix_stream,
+                                nullptr, chain, route.select_once);
       }
     }
     if (ist != nullptr) return fail(ist);
@@ -181,7 +191,7 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
     if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream, 0, w.q_proj.format) != 0) {
       return fail(std::string("the grouped projections: ") + fn_last_error());
     }
-    if (const Status st = prepare(g, rope, w.q_norm, w.k_norm, batch, qg, q, k, stream)) return fail(st);
+    if (const Status st = prepare(g, rope, w.q_norm, w.k_norm, batch, qg, q, k, stream, route.chain)) return fail(st);
     if (route.fork) {
       if (cudaStreamWaitEvent(stream, side.join, 0) != cudaSuccess) {
         return fail(std::string("the selection's join: ") + last_cuda_error());
@@ -204,7 +214,13 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
     src.residual_v = kv.residual_v;
     src.ring_valid = kv.ring;
     sparse::KvSource source;
-    if (const sparse::Status st = sparse::decode_listed_hq(g, src, batch, selection, kd, vd, &source, stream)) {
+    const bool gated = sparse::splits_for(g, rows) > 1;
+    const bool listed_in_attend = rows <= route.listed_rows && gated && sparse::listed_hq_admits(g, batch);
+    if (listed_in_attend) {
+      if (const sparse::Status st = sparse::attend_listed_hq(g, src, batch, q, selection, out, partial, stream, qg)) {
+        return fail(st);
+      }
+    } else if (const sparse::Status st = sparse::decode_listed_hq(g, src, batch, selection, kd, vd, &source, stream)) {
       return fail(st);
     }
     // The append: after the rows, beside the attention with post.
@@ -215,9 +231,11 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
       return fail(st);
     }
     // The attention, the gate in its split combine (qsa::run's fused route), o_proj.
-    const bool gated = sparse::splits_for(g, rows) > 1;
-    if (const sparse::Status st =
-            sparse::attend(g, source, batch, q, selection, out, partial, stream, gated ? qg : nullptr)) {
+    if (listed_in_attend) {
+      // Done above, before the append, which then runs beside o_proj.
+    } else if (const sparse::Status st =
+            sparse::attend(g, source, batch, q, selection, out, partial, stream, gated ? qg : nullptr,
+                           route.chain && route.post)) {
       return fail(st);
     }
     if (!gated) {

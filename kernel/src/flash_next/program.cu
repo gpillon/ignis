@@ -1021,7 +1021,7 @@ int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, 
   const mtp::Buffers b = mtp_buffers(fn);
   if (mtp::combine(fn.g, *fn.mtp, fn.weights->embed, tokens, batch, b, scratch, stream, media) != 0 ||
       mtp::layer(ctx, attention_layers(fn), *fn.mtp, static_cast<const ignis_moe_slot *>(fn.mtp_slots->p), batch, b,
-                 scratch, stream, last) != 0) {
+                 scratch, stream, last, &fn.shared_branch) != 0) {
     *error = std::string("the MTP head: ") + fn_last_error();
     return -1;
   }

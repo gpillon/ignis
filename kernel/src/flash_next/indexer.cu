@@ -32,6 +32,7 @@
 
 #include "../full_rate.h"
 #include "../launch_plan.h"
+#include "../pdl_launch.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -88,10 +89,9 @@ struct KeysArgs {
 static_assert(sizeof(KeysArgs) == sizeof(Paged) + sizeof(Rope) + sizeof(int32_t) + 3 * sizeof(void *) + sizeof(RotationSource) + 3 * sizeof(int32_t) + sizeof(float),
               "no padding in a launch argument (its floats rule out the unique-representation check): every byte of a captured node is the call's");
 
-__global__ void append_blocks_kernel(KeysArgs a) {
-  const int seq = blockIdx.y;
+// Lane `seq`'s j-th block completed by this call, one warp a block.
+__device__ __forceinline__ void append_block(const KeysArgs &a, int seq, int j) {
   const int lane = threadIdx.x & 31;
-  const int j = blockIdx.x * kKeysWarps + static_cast<int>(threadIdx.x >> 5);
   const int32_t p0 = a.source.positions[seq];
   const int32_t end = p0 + a.tokens;
   const int32_t b = p0 / kCompress + j;  // blocks completed by this call: [p0 / 4, end / 4)
@@ -130,8 +130,12 @@ __global__ void append_blocks_kernel(KeysArgs a) {
   for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = __float2bfloat16_rn(x[i]);
 }
 
-__global__ void append_tail_kernel(KeysArgs a) {
-  const int seq = blockIdx.x;
+__global__ void append_blocks_kernel(KeysArgs a) {
+  append_block(a, static_cast<int>(blockIdx.y), blockIdx.x * kKeysWarps + static_cast<int>(threadIdx.x >> 5));
+}
+
+// Lane `seq`'s incomplete last block: its raw keys, thread t dimension t, and its first token's record.
+__device__ __forceinline__ void append_tail(const KeysArgs &a, int seq) {
   const int32_t p0 = a.source.positions[seq];
   const int32_t end = p0 + a.tokens;
   const int32_t first = end / kCompress * kCompress;  // the incomplete last block's first position
@@ -152,6 +156,8 @@ __global__ void append_tail_kernel(KeysArgs a) {
   }
 }
 
+__global__ void append_tail_kernel(KeysArgs a) { append_tail(a, static_cast<int>(blockIdx.x)); }
+
 struct RowArgs {
   const int32_t *slots;
   const int32_t *positions;
@@ -171,9 +177,10 @@ __device__ __forceinline__ int32_t row_position(const RowArgs &r, int32_t local)
   return r.positions[row / r.tokens] + row % r.tokens;
 }
 
-__global__ void queries_kernel(RowArgs r, Rope rope, const __nv_bfloat16 *q_norm, const __nv_bfloat16 *qk,
-                               int32_t qk_stride, int32_t heads, float eps, __nv_bfloat16 *q) {
-  const int32_t local = blockIdx.x;
+// The queries of the call's row row_begin + local, one warp a head.
+__device__ __forceinline__ void row_queries(const RowArgs &r, const Rope &rope, const __nv_bfloat16 *q_norm,
+                                            const __nv_bfloat16 *qk, int32_t qk_stride, int32_t heads, float eps,
+                                            __nv_bfloat16 *q, int32_t local) {
   const int h = static_cast<int>(threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const __nv_bfloat16 *src = qk + static_cast<size_t>(r.row_begin + local) * qk_stride + h * kHeadDim;
@@ -187,6 +194,37 @@ __global__ void queries_kernel(RowArgs r, Rope rope, const __nv_bfloat16 *q_norm
   __nv_bfloat16 *dst = q + (static_cast<size_t>(local) * heads + h) * kHeadDim;
 #pragma unroll
   for (int i = 0; i < 4; ++i) dst[lane + 32 * i] = __float2bfloat16_rn(x[i]);
+}
+
+__global__ void queries_kernel(RowArgs r, Rope rope, const __nv_bfloat16 *q_norm, const __nv_bfloat16 *qk,
+                               int32_t qk_stride, int32_t heads, float eps, __nv_bfloat16 *q) {
+  row_queries(r, rope, q_norm, qk, qk_stride, heads, eps, q, static_cast<int32_t>(blockIdx.x));
+}
+
+// GitHub #978: a round's key appends and queries in one launch (round_keys, indexer.h). CTA i < lanes is lane
+// i's: its completed blocks (a warp each, kKeysWarps at most), then, once every warp has read the tail, the new
+// tail, and a verify call's raw keys into `record` ([rows][kHeadDim], null for a decode call); CTA lanes + i is
+// row i's queries. The steps are append_blocks_kernel's, append_tail_kernel's and queries_kernel's own.
+__global__ void __launch_bounds__(kKeysWarps * 32)
+    round_keys_kernel(KeysArgs a, int32_t lanes, int32_t heads, const __nv_bfloat16 *q_norm, __nv_bfloat16 *q,
+                      __nv_bfloat16 *record) {
+  pdl::wait();
+  pdl::launch_dependents();
+  const int32_t cta = static_cast<int32_t>(blockIdx.x);
+  if (cta >= lanes) {
+    const RowArgs r{a.slots, a.source.positions, a.tokens, 0, lanes * a.tokens, 0, a.source};
+    row_queries(r, a.rope, q_norm, a.qk, a.qk_stride, heads, a.eps, q, cta - lanes);
+    return;
+  }
+  append_block(a, cta, static_cast<int>(threadIdx.x >> 5));
+  __syncthreads();
+  append_tail(a, cta);
+  if (record != nullptr) {
+    for (int32_t t = 0; t < a.tokens; ++t) {
+      const size_t row = static_cast<size_t>(cta) * a.tokens + t;
+      record[row * kHeadDim + threadIdx.x] = a.qk[row * a.qk_stride + a.key_col + threadIdx.x];
+    }
+  }
 }
 
 // Shared-memory row pitch in 32-bit words: one pad word makes consecutive rows start in
@@ -305,6 +343,8 @@ __global__ void __launch_bounds__(kBlocksPerScoreCta)
   uint32_t *keys = smem;                                    // [64][kKeyPitchWords]
   uint32_t *qs = smem + kBlocksPerScoreCta * kKeyPitchWords;  // [heads][64]
   constexpr int32_t kKeyVectors = kHeadDim * 2 / 16;          // 16-byte loads per key
+  pdl::wait();
+  pdl::launch_dependents();
   const int32_t local = static_cast<int32_t>(blockIdx.y);
   // A row's scores end at the stride, whatever its position says.
   const int32_t blocks = min((row_position(r, local) + 1) / kCompress, score_stride);
@@ -343,6 +383,95 @@ __global__ void __launch_bounds__(kBlocksPerScoreCta)
       out[b] = block_score(acc[0], scale);
     }
     __syncthreads();  // the next tile's keys overwrite these
+  }
+}
+
+// GitHub #978: a verify round's score, up to kRoundScoreRows rows of one lane a tile. score_kernel<16, 4>
+// stages a tile a 4-byte word at a time, each behind its own page lookup: 16 dependent loads of keys and as many
+// of queries a thread, which held an eight-row round's score 12 us whatever its context. This one looks each
+// key's page up once and has every 16-byte load of keys and queries in flight together, as the decode score
+// does, then runs the same per-block dot (block_dots, block_score): the same bits.
+constexpr int32_t kRoundScoreRows = 8;
+constexpr int32_t kRoundScoreThreads = 256;
+
+__global__ void __launch_bounds__(kRoundScoreThreads)
+    score_round_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride) {
+  constexpr int kHeads = 4;  // check_geometry's
+  constexpr int kBlocksPerThread = kRoundScoreRows * kBlocksPerScoreCta / kRoundScoreThreads;
+  constexpr int kGroups = kBlocksPerScoreCta / kBlocksPerThread;
+  constexpr int kKeyChunks16 = kHeadDim * 2 / 16;            // 16-byte loads per key
+  constexpr int kRowChunks16 = kHeads * kHeadDim * 2 / 16;   // ... and per row of queries
+  constexpr int kKeyLoads = kBlocksPerScoreCta * kKeyChunks16 / kRoundScoreThreads;
+  constexpr int kQueryLoads = kRoundScoreRows * kRowChunks16 / kRoundScoreThreads;
+  constexpr int kQueryPitch = kHeads * (kHeadDim / 2) + 1;
+  __shared__ const uint4 *key_rows[kBlocksPerScoreCta];
+  __shared__ uint32_t keys[kBlocksPerScoreCta * kKeyPitchWords];
+  __shared__ uint32_t qs[kRoundScoreRows * kQueryPitch];
+  pdl::wait();
+  pdl::launch_dependents();
+  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * kRoundScoreRows;
+  const int32_t tile_rows = min(kRoundScoreRows, r.rows - row0);
+  // Rows of a tile are one lane's consecutive tokens, so the last has the most blocks.
+  const int32_t tile_blocks = (row_position(r, row0 + tile_rows - 1) + 1) / kCompress;
+  const int32_t b0 = static_cast<int32_t>(blockIdx.x) * kBlocksPerScoreCta;
+  if (b0 >= tile_blocks) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  uint4 qv[kQueryLoads];
+#pragma unroll
+  for (int i = 0; i < kQueryLoads; ++i) {
+    const int c = tid + i * kRoundScoreThreads;
+    qv[i] = c / kRowChunks16 < tile_rows
+                ? reinterpret_cast<const uint4 *>(q + static_cast<size_t>(row0) * kHeads * kHeadDim)[c]
+                : make_uint4(0, 0, 0, 0);
+  }
+  if (tid < kBlocksPerScoreCta) {
+    const int32_t b = b0 + tid;
+    const uint4 *at = nullptr;
+    if (b < tile_blocks) {
+      const int32_t first = b * kCompress;
+      const int32_t slot = r.slots[row_seq(r, row0)];
+      const int32_t page = paged.block_tables[static_cast<size_t>(slot) * paged.logical_pages + first / kPageTokens];
+      at = reinterpret_cast<const uint4 *>(
+          paged.block_keys + (static_cast<size_t>(page) * kBlocksPerPage + (first % kPageTokens) / kCompress) * kHeadDim);
+    }
+    key_rows[tid] = at;
+  }
+  __syncthreads();
+  uint4 kv[kKeyLoads];
+#pragma unroll
+  for (int i = 0; i < kKeyLoads; ++i) {
+    const int c = tid + i * kRoundScoreThreads;
+    const uint4 *row = key_rows[c / kKeyChunks16];
+    kv[i] = row != nullptr ? row[c % kKeyChunks16] : make_uint4(0, 0, 0, 0);
+  }
+  const auto put = [](uint32_t *dst, const uint4 &v) {
+    dst[0] = v.x;
+    dst[1] = v.y;
+    dst[2] = v.z;
+    dst[3] = v.w;
+  };
+#pragma unroll
+  for (int i = 0; i < kQueryLoads; ++i) {
+    const int c = tid + i * kRoundScoreThreads;
+    put(qs + c / kRowChunks16 * kQueryPitch + c % kRowChunks16 * 4, qv[i]);
+  }
+#pragma unroll
+  for (int i = 0; i < kKeyLoads; ++i) {
+    const int c = tid + i * kRoundScoreThreads;
+    put(keys + c / kKeyChunks16 * kKeyPitchWords + c % kKeyChunks16 * 4, kv[i]);
+  }
+  __syncthreads();
+
+  const int rr = tid % kRoundScoreRows, group = tid / kRoundScoreRows;
+  if (rr >= tile_rows) return;
+  float acc[kBlocksPerThread][4];
+  block_dots<kBlocksPerThread, kGroups>(qs + rr * kQueryPitch, keys, group, acc);
+  const int32_t blocks = (row_position(r, row0 + rr) + 1) / kCompress;
+  float *out = scores + static_cast<size_t>(row0 + rr) * score_stride;
+#pragma unroll
+  for (int k = 0; k < kBlocksPerThread; ++k) {
+    const int32_t b = b0 + group + k * kGroups;
+    if (b < blocks) out[b] = block_score(acc[k], scale);
   }
 }
 
@@ -799,6 +928,7 @@ __global__ void __launch_bounds__(kSelectThreads) select_passes_kernel(SelectArg
   __shared__ uint32_t s_prefix;
   __shared__ int s_remaining;
 
+  pdl::wait();
   const int32_t local = blockIdx.x;
   const int32_t row = a.r.row_begin + local;
   const int32_t visible = row_position(a.r, local) + 1;
@@ -1268,6 +1398,7 @@ __device__ void write_listed(int listed, int k, int32_t blocks, int32_t *out, On
 }
 
 __global__ void __launch_bounds__(kSelectThreads, 2) select_once_kernel(SelectArgs a) {
+  pdl::wait();
   __shared__ OneReadShared sh;
   const int32_t local = blockIdx.x;
   const int32_t row = a.r.row_begin + local;
@@ -1482,6 +1613,36 @@ Status append_keys(const Geometry &g, const Paged &paged, const Rope &rope, cons
   return launched("indexer: append_tail launch failed");
 }
 
+bool round_keys_admits(const Batch &batch) {
+  return batch.tokens > 0 && batch.tokens / kCompress + 1 <= kKeysWarps;
+}
+
+Status round_keys(const Geometry &g, const Paged &paged, const Rope &rope, const void *q_norm, const void *k_norm,
+                  const Batch &batch, const void *qk, __nv_bfloat16 *q, void *record, cudaStream_t stream,
+                  bool dependent) {
+  if (const Status st = check_geometry(g)) return st;
+  if (batch.lanes <= 0 || !round_keys_admits(batch)) return "indexer: a round's keys are of 1 to 15 tokens a lane";
+  if (const Status st = source_refusal(batch)) return st;
+  const KeysArgs a{paged,
+                   rope,
+                   0,
+                   static_cast<const __nv_bfloat16 *>(k_norm),
+                   batch.slots,
+                   source_of(batch),
+                   static_cast<const __nv_bfloat16 *>(qk),
+                   (g.indexer_heads + g.indexer_kv_heads) * kHeadDim,
+                   g.indexer_heads * kHeadDim,
+                   batch.tokens,
+                   g.rms_norm_eps};
+  static_assert(kKeysWarps * 32 == kHeadDim, "a thread a dimension of the tail and the record");
+  if (g.indexer_heads != kKeysWarps) return "indexer: a round's queries are a warp a head";
+  return pdl::launch(round_keys_kernel, dim3(batch.lanes + batch.rows()), dim3(kKeysWarps * 32), 0, stream, dependent, a,
+                     batch.lanes, g.indexer_heads, static_cast<const __nv_bfloat16 *>(q_norm), q,
+                     static_cast<__nv_bfloat16 *>(record)) == cudaSuccess
+             ? nullptr
+             : "indexer: round keys launch failed";
+}
+
 Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, const Batch &batch,
                        int32_t row_begin, int32_t rows, const void *qk, __nv_bfloat16 *q,
                        cudaStream_t stream) {
@@ -1497,7 +1658,7 @@ Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, 
 
 Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t row_begin, int32_t rows,
              const __nv_bfloat16 *q, int32_t max_blocks, float *scores, int32_t score_stride,
-             cudaStream_t stream, int32_t tile) {
+             cudaStream_t stream, int32_t tile, bool dependent) {
   if (const Status st = check_geometry(g)) return st;
   if (rows <= 0 || max_blocks <= 0) return nullptr;
   if (score_stride < max_blocks) return "indexer: score stride below the block bound";
@@ -1525,11 +1686,18 @@ Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t 
                      stream>>>(r, paged, q, scale, scores, score_stride, sg.span);
   } else if (batch.tokens == 1 && fused(Fusion::Score)) {
     const unsigned grid = std::min(bx, static_cast<unsigned>(kDecodeScoreCtas));
-    score_decode_kernel<<<dim3(grid, rows), kBlocksPerScoreCta, key_bytes + q_bytes_per_row, stream>>>(
-        r, paged, q, heads, scale, scores, score_stride);
+    if (pdl::launch(score_decode_kernel, dim3(grid, rows), dim3(kBlocksPerScoreCta), key_bytes + q_bytes_per_row, stream,
+                    dependent, r, paged, q, heads, scale, scores, score_stride) != cudaSuccess) {
+      return "indexer: score launch failed";
+    }
   } else if (batch.tokens == 1) {
     score_kernel<1, 1><<<dim3(bx, rows), 64, key_bytes + q_bytes_per_row, stream>>>(r, paged, q, heads, scale,
                                                                                      scores, score_stride);
+  } else if (rows <= 2 * kRoundScoreRows && fused(Fusion::Score)) {
+    if (pdl::launch(score_round_kernel, dim3(bx, (rows + kRoundScoreRows - 1) / kRoundScoreRows), dim3(kRoundScoreThreads),
+                    0, stream, dependent, r, paged, q, scale, scores, score_stride) != cudaSuccess) {
+      return "indexer: score launch failed";
+    }
   } else {
     constexpr int kRows = 16;
     score_kernel<kRows, 4><<<dim3(bx, (rows + kRows - 1) / kRows), kRows * 16, key_bytes + kRows * q_bytes_per_row,
@@ -1540,17 +1708,19 @@ Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t 
 
 Status select_blocks(const Geometry &g, const Batch &batch, int32_t row_begin, int32_t rows,
                      const float *scores, int32_t score_stride, int32_t *tokens, int32_t *counts,
-                     cudaStream_t stream, int32_t *paths) {
+                     cudaStream_t stream, int32_t *paths, bool dependent, bool round_once) {
   if (const Status st = check_geometry(g)) return st;
   if (rows <= 0) return nullptr;
   SelectArgs a{row_args(batch, row_begin, rows), scores, score_stride, g.indexer_budget / kCompress,
                g.selection_width(), 0, tokens, counts, paths};
   // GitHub #950: a prompt chunk's rows (a lane's several tokens, not a verify pass) read their scores
   // once; a round's and a verify pass's keep the five passes.
-  if (batch.tokens > 1 && batch.verify == nullptr && a.block_topk <= kMaxTopk && 2 * a.block_topk <= kListCap) {
-    select_once_kernel<<<rows, kSelectThreads, 0, stream>>>(a);
-  } else {
-    select_passes_kernel<<<rows, kSelectThreads, 0, stream>>>(a);
+  if (((batch.tokens > 1 && batch.verify == nullptr) || round_once) && a.block_topk <= kMaxTopk && 2 * a.block_topk <= kListCap) {
+    if (pdl::launch(select_once_kernel, dim3(rows), dim3(kSelectThreads), 0, stream, dependent, a) != cudaSuccess) {
+      return "indexer: select launch failed";
+    }
+  } else if (pdl::launch(select_passes_kernel, dim3(rows), dim3(kSelectThreads), 0, stream, dependent, a) != cudaSuccess) {
+    return "indexer: select launch failed";
   }
   return launched("indexer: select launch failed");
 }

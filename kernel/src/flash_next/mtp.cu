@@ -4,6 +4,8 @@
 
 #include "mtp.h"
 
+#include "qsa_decode.h"
+
 #include "embed_head.h"
 #include "hc.h"
 
@@ -211,7 +213,7 @@ int32_t combine(const Geometry &g, const MtpWeights &w, const Linear &embed, con
 
 int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w, const ignis_moe_slot *experts,
               const Batch &batch, const Buffers &b, ninfer::DeviceArena &scratch, cudaStream_t stream,
-              const int32_t *last) {
+              const int32_t *last, const SideBranch *side) {
   const Geometry &g = ctx.g;
   const LayerWeights &l = w.layer;
   int32_t rows = batch.rows();
@@ -233,10 +235,13 @@ int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w
     } catch (const std::exception &e) {
       return fail("selection", e.what());
     }
-    if (fn_indexer_select(ctx, attention_ordinal, l.qsa.indexer, batch, b.x, selection, scratch, stream) != 0) {
+    if (side != nullptr && fn_qsa_decode_half_admits(ctx, attention_ordinal, l.qsa, batch)) {
+      if (fn_qsa_decode_half(ctx, attention_ordinal, l.qsa, batch, b.x, selection, b.y, scratch, stream, *side) != 0) {
+        return fail("the attention's decode half", fn_last_error());
+      }
+    } else if (fn_indexer_select(ctx, attention_ordinal, l.qsa.indexer, batch, b.x, selection, scratch, stream) != 0) {
       return fail("indexer", fn_last_error());
-    }
-    if (fn_qsa_attention(ctx, attention_ordinal, l.qsa, batch, b.x, selection, b.y, scratch, stream) != 0) {
+    } else if (fn_qsa_attention(ctx, attention_ordinal, l.qsa, batch, b.x, selection, b.y, scratch, stream) != 0) {
       return fail("attention", fn_last_error());
     }
   }
