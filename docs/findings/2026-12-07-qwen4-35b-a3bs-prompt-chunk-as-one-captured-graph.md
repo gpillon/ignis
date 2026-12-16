@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's and Flash-Next's prompt chunk as one captured graph
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-07
 - Last verified: 2026-12-07
 - Scope: the Flash-Next program's prefill (`kernel/src/flash_next/prefill_graph.h`,
@@ -10,7 +10,8 @@
 - Related: https://github.com/gpillon/ignis/issues/878, https://github.com/gpillon/ignis/issues/866,
   https://github.com/gpillon/ignis/issues/811
 - Superseded by: none
-- Summary: On the RTX 5090 a 2,048-token prompt chunk run as one captured graph is the eager chunk bit for bit on Qwen4-35B-A3B and Flash-Next, two execs per load, at most 16 MiB; speed in a test process only, the served pair pending
+- Corrected by: [DFlash2 loads run them too](2026-12-16-qwen4-35b-a3bs-nvfp4-file-drafting-with-dflash2-the-prompt-as-graphs-a-solo-chunk-of-8-192-and-faster-experts.md)
+- Summary: On the RTX 5090 a 2,048-token prompt chunk run as one captured graph is the eager chunk bit for bit on Qwen4-35B-A3B and Flash-Next, two execs per load, at most 16 MiB; from #974 a DFlash2 load runs them too, below its drafter's floor
 
 ## Question
 
@@ -84,6 +85,9 @@ state compared equal.
   load every chunk of a prompt sent a chunk at a time is tapped and runs
   eagerly, while its plan still holds the line; the default drafter, the MTP
   head, runs after the forward and leaves every full chunk graphed.
+  **Corrected 2026-12-16** by [#974's finding](2026-12-16-qwen4-35b-a3bs-nvfp4-file-drafting-with-dflash2-the-prompt-as-graphs-a-solo-chunk-of-8-192-and-faster-experts.md): the leaf passes the
+  drafter floor, and a DFlash2 load runs every full chunk wholly below it as a
+  graph, 122 of a 254,053-token prompt's 126.
 - A graph that fails runs its chunk eagerly and turns the load's graphs off
   (`ignis.runtime.prefill_graphs_off`); no test makes one fail, and the
   forward's host side then runs twice for that chunk.

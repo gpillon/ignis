@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's NVFP4 experts on the decode route: the A16 tensor-core kernel against the trellis kernel, per layer at one to eight rows, on the RTX 5090
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-08
 - Last verified: 2026-12-08
 - Scope: kernel / routed experts' decode and verify rows: `ignis_moe_nvfp4_experts_decode_mma` on the NVFP4 file's
@@ -12,7 +12,8 @@
   [the written token by stage](2026-12-07-qwen4-35b-a3bs-written-token-and-prompt-by-stage-on-the-0-11-3-beta.md),
   [NVFP4 experts against BF16](2026-12-08-qwen4-35b-a3bs-nvfp4-experts-against-bf16-on-the-reference-kernels.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B layer 20, real routing: the NVFP4 A16 decode kernel reads 1.29x the trellis bytes yet takes 7-10 µs less a layer at 1-4 rows and 4 µs less at 8 rows from 8 texts; served saving bound 0.26 ms a token (1 request)
+- Corrected by: [the kernel made faster](2026-12-16-qwen4-35b-a3bs-nvfp4-file-drafting-with-dflash2-the-prompt-as-graphs-a-solo-chunk-of-8-192-and-faster-experts.md)
+- Summary: RTX 5090, Qwen4-35B-A3B layer 20, real routing: the NVFP4 A16 decode kernel reads 1.29x the trellis bytes yet takes 7-10 µs less a layer at 1-4 rows; from #974 it takes 2-6 µs less still
 
 ## Question
 
@@ -51,6 +52,9 @@ window, the card alone, under `make gpu-run CMD='bash .scratch/run-bench.sh'`, w
 
     kernel/build/tests/ignis_kernel_moe_nvfp4_decode_bench.exe --trellis <trellis-l20.pool> --nvfp4 <nvfp4-l20.pool>
         --traces <the trellis file's traces directory> --tokens 1,2,3,4,8
+
+**Corrected 2026-12-16** by [#974's finding](2026-12-16-qwen4-35b-a3bs-nvfp4-file-drafting-with-dflash2-the-prompt-as-graphs-a-solo-chunk-of-8-192-and-faster-experts.md): the NVFP4 kernel has since been made 2 to 6 µs a layer faster
+(16.4 µs at one row, 32.5 at 8 consecutive, 65.4 at 8 spread, cold); its columns below are the kernel of `30ae343a`.
 
 Medians of the three runs (each run's medians within 2 µs of these), µs a layer:
 
