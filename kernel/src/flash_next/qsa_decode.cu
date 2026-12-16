@@ -275,8 +275,10 @@ int32_t fn_qsa_decode_half(const Context &ctx, int32_t attn_ordinal, const QsaWe
     fn_set_error("fn_qsa_decode_half: " + why);
     return -1;
   }
+  qsa::DecodeRoute route;
+  route.fork = route.post = side.stream != nullptr;
   return qsa::run_decode(ctx.g, kv, indexer::paged_of(ctx, attn_ordinal), indexer::rope_from(ctx.rope), w, batch, x,
-                         selection, y, scratch, stream, side, qsa::DecodeRoute{}, attn_ordinal);
+                         selection, y, scratch, stream, side, route, attn_ordinal);
 }
 
 }  // namespace ignis::flash_next

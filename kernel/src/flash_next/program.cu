@@ -1019,9 +1019,13 @@ int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, 
                     ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
                     const std::vector<MediaRun> *media, const int32_t *last) {
   const mtp::Buffers b = mtp_buffers(fn);
+  // GitHub #978: the chain's conditional step forks nothing. Its body is captured on the chain's own stream, and
+  // after a branch forked and joined inside it the driver (610.88) faults at the end of the next capture.
+  static const SideBranch kNoBranch{};
+  const bool conditional = fn.verify != nullptr && stream != nullptr && stream == fn.verify->chain_stream;
   if (mtp::combine(fn.g, *fn.mtp, fn.weights->embed, tokens, batch, b, scratch, stream, media) != 0 ||
       mtp::layer(ctx, attention_layers(fn), *fn.mtp, static_cast<const ignis_moe_slot *>(fn.mtp_slots->p), batch, b,
-                 scratch, stream, last, &fn.shared_branch) != 0) {
+                 scratch, stream, last, conditional ? &kNoBranch : &fn.shared_branch) != 0) {
     *error = std::string("the MTP head: ") + fn_last_error();
     return -1;
   }

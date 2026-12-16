@@ -134,6 +134,11 @@ Not measured here: the coordinator's pair measures it.
 
 ## Limits and unknowns
 
+- The chain's step was timed with the indexer and the append on a side branch. A lane alone drafts in conditional nodes,
+  and a branch forked and joined inside a conditional node's body made the driver (610.88) fault at the end of the next
+  graph's capture, so a server of more than one lane did not start. That step runs every stage on the chain's own stream
+  since, and its time without the branch was not measured apart. `qwen4_sampled_draft_gpu`, whose load captures the
+  graphs of two lanes, dies with the branch and passes without.
 - The bench's block keys are random, so its rows list other keys than a text's; the overlap of a served round's lists
   was not measured.
 - Two-lane and two-column shapes have no base figure: the base build's bench did not hold them.

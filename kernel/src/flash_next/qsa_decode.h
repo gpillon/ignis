@@ -87,6 +87,7 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
 // indexer section in the load's seq pool, decode_half_admits or verify_half_admits), and the half
 // itself (run_decode, fork and post, on the forward's side branch).
 bool fn_qsa_decode_half_admits(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch);
+// With a `side` of no stream it forks nothing: every stage on `stream`.
 int32_t fn_qsa_decode_half(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch,
                            const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch,
                            cudaStream_t stream, const SideBranch &side);
