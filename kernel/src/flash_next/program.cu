@@ -2012,6 +2012,7 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
   if (!ignis_seq_belongs_to(*pool, *seq)) return refuse("the sequence was not drawn from this pool");
   if (const char *why = ignis_seq_restore_refusal(*seq)) return refuse(why);
   if (seq->position != start_position) return refuse("start_position does not match the sequence frontier");
+  seq->draws_id = ignis_next_draws_id();
   if (num_tokens > ignis_seq_token_capacity(*seq) - seq->position) {
     return refuse("span exceeds the sequence KV capacity");
   }

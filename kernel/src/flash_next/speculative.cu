@@ -666,7 +666,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // that drafted, or -1 (none drawn there, or drafts a caller made): one-hot on the draft.
   std::vector<int32_t> drawn_from(batch_size, -1);
   for (uint64_t i = 0; state.rule.sampled && i < batch_size; ++i) {
-    drawn_from[i] = verify::drawn_row(state, sequences[i], sequences[i]->position, drafts.data() + i * k,
+    drawn_from[i] = verify::drawn_row(state, sequences[i]->draws_id, sequences[i]->position, drafts.data() + i * k,
                                       static_cast<uint32_t>(extents[i]));
   }
   // This round's draws overwrite those rows, whether it ends well or not.
@@ -961,7 +961,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     advance_frontiers(sequences[i], static_cast<uint32_t>(committed[i]));
     // GitHub #976: lane i's q is row i's until the next round that drafts.
     if (state.rule.sampled && configs[i].temperature > 0.0F) {
-      state.drawn[i] = {sequences[i], sequences[i]->position,
+      state.drawn[i] = {sequences[i]->draws_id, sequences[i]->position,
                         std::vector<int32_t>(next_drafts.begin() + static_cast<std::ptrdiff_t>(i * drafted),
                                              next_drafts.begin() + static_cast<std::ptrdiff_t>((i + 1) * drafted))};
     }

@@ -2409,6 +2409,10 @@ __global__ void __launch_bounds__(kFusedThreads) attend_hq_kernel(AttendArgs a, 
   __shared__ FusedSmem sm;
   const int split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, u = tid >> 3, lane8 = tid & 7;
+  // A programmatic dependent of the select's launch: the signs alone are the kernel's own, everything read below
+  // is an earlier launch's (the queries, the fresh rows, the list), visible after the wait.
+  hq_engine_signs_fill(sm.signs);
+  pdl::wait();
   const __nv_bfloat16 *qsrc = a.q + (static_cast<size_t>(row) * a.q_heads + kvh * kGroup) * kHeadDim;
 #pragma unroll
   for (int c = tid; c < kRowsM * (kHeadDim / 8); c += kFusedThreads) {
@@ -2424,7 +2428,6 @@ __global__ void __launch_bounds__(kFusedThreads) attend_hq_kernel(AttendArgs a, 
   const int32_t begin = split * a.chunk;
   const int32_t end = min(a.counts[row], begin + a.chunk);
   if (tid < kTileTokens) sm.pos[tid] = begin + tid < end ? a.list[static_cast<size_t>(row) * a.width + begin + tid] : -1;
-  hq_engine_signs_fill(sm.signs);
   __syncthreads();
   float o[8][4];
 #pragma unroll

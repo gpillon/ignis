@@ -167,7 +167,7 @@ struct State {
   sampled_chain::Rule rule;
   sampled_chain::Draws draws;
   struct Drawn {
-    const void *sequence = nullptr;
+    uint64_t sequence = 0;  // its draws_id; 0: none
     uint64_t position = 0;
     std::vector<int32_t> drafts;
   };
@@ -254,9 +254,9 @@ bool sections_of(const ignis_seq_pool &pool, const Geometry &g, int32_t gdn_laye
 int32_t save(const State &state, const Sections &sections, const Geometry &g, uint32_t lanes, uint32_t window,
              const int32_t *slots, const int32_t *positions, cudaStream_t stream, std::string *error);
 
-// GitHub #976: the row of the last drafting round's q that `drafts` (`count` of them) of `sequence` at
-// `position` were drawn from, or -1: none drawn, or not those drafts.
-int32_t drawn_row(const State &state, const void *sequence, uint64_t position, const int32_t *drafts, uint32_t count);
+// GitHub #976: the row of the last drafting round's q that `drafts` (`count` of them) of the sequence of
+// draws_id `sequence` at `position` were drawn from, or -1: none drawn, or not those drafts.
+int32_t drawn_row(const State &state, uint64_t sequence, uint64_t position, const int32_t *drafts, uint32_t count);
 
 // The pass's last step: the target argmax over `logits` (BF16 [lanes * (window + 1)][vocab]) and the
 // vendored accept, or under the sampled draft ours (GitHub #976, sampled_draft.h: a greedy lane's

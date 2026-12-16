@@ -21,6 +21,7 @@
 #include "core/paged_kv_cache.h"
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -499,7 +500,16 @@ struct ignis_kept_scores {
   IgnisKeptSource source = IgnisKeptSource::kDecodeLogits; /* the buffer `column` indexes */
 };
 
+// GitHub #976: an id no two sequences share, nor one sequence before and after its state was rewritten.
+inline uint64_t ignis_next_draws_id() {
+  static std::atomic<uint64_t> next{0};
+  return next.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 struct ignis_seq {
+  // GitHub #976: what the drawn drafts' q are kept under (flash_next/verify.h `drawn`). A sequence's address
+  // does not do: a freed one's is given again. Renewed by a prefill and a restore.
+  uint64_t draws_id = ignis_next_draws_id();
   /* This sequence's OWN KV pages: the tail it writes itself. A sequence
    * holding a shared prefix does not own its leading pages, so this
    * allocation is not its whole history -- `ignis_seq_logical_page_count`

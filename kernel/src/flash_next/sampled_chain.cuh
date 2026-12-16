@@ -31,6 +31,14 @@ __device__ __forceinline__ void draw_row(const Draw &d, int32_t t, float share, 
   if (d.every_column && t % d.columns != d.commit[lane] - 1) return;
   const ninfer::ops::SamplingConfig cfg = d.configs[lane];
   float q[kCandidates];
+  if (!(share > 0.0F)) {  // no distribution to draw from (a NaN logit): the head's best, one-hot
+    const std::size_t at = static_cast<std::size_t>(lane * kWindow + d.step) * kCandidates;
+    for (int i = 0; i < kCandidates; ++i) {
+      d.q_ids[at + i] = i == 0 ? picks[t] : -1;
+      d.q_probs[at + i] = i == 0 ? 1.0F : 0.0F;
+    }
+    return;
+  }
   ignis_drafter_distribution(scores, kCandidates, cfg.temperature * d.temperature_factor, d.top_p, q);
   const float u = ninfer::ops::sampling_uniform(cfg.seed, d.positions[lane] + d.commit[lane] + d.step + 1,
                                                 kIgnisSamplePurposeDraft, 0u);

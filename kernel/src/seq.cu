@@ -2144,6 +2144,7 @@ extern "C" int32_t ignis_seq_restore(struct ignis_seq_pool *pool, struct ignis_s
     set_error("ignis_seq_restore: the sequence was not drawn from this pool");
     return -1;
   }
+  seq->draws_id = ignis_next_draws_id();
   if (const char *refusal = ignis_seq_clone_refusal(*pool)) {
     set_error(std::string("ignis_seq_restore: ") + refusal);
     return -1;

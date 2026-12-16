@@ -796,10 +796,10 @@ int32_t save(const State &state, const Sections &sections, const Geometry &g, ui
   return 0;
 }
 
-int32_t drawn_row(const State &state, const void *sequence, uint64_t position, const int32_t *drafts, uint32_t count) {
+int32_t drawn_row(const State &state, uint64_t sequence, uint64_t position, const int32_t *drafts, uint32_t count) {
   for (uint32_t row = 0; row < kMaxLanes; ++row) {
     const State::Drawn &d = state.drawn[row];
-    if (d.sequence != sequence || d.sequence == nullptr || d.position != position) continue;
+    if (d.sequence != sequence || d.sequence == 0 || d.position != position) continue;
     return count <= d.drafts.size() && std::equal(drafts, drafts + count, d.drafts.begin()) ? static_cast<int32_t>(row) : -1;
   }
   return -1;

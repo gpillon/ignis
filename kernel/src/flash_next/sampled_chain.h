@@ -17,7 +17,9 @@
 // square root of the head's best row's share, for a draft drawn and not picked is taken far more
 // often than that share where the head hesitates (the finding of #976). It is a function of q, NEVER
 // of the draft drawn: the length decides whether a draft's column is verified, and a column left out
-// emits a draw from p, so a length that read q(d) would emit the drafts it keeps too often.
+// emits a draw from p, so a length that read q(d) would emit the drafts it keeps too often. This holds where a round's
+// cost is a line in its columns, which the head's lanes are priced on: a measured table of round costs
+// need not be, and the window at column j could then read a later draft's chance.
 #pragma once
 
 #include "core/arena.h"

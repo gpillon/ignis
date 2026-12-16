@@ -15,6 +15,8 @@
 
 #include "flash_next/draft_vocab.h"
 #include "flash_next/sampled_chain.h"
+#include "flash_next/verify.h"
+#include "ignis_seq_internal.h"
 #include "sampled_draft.cuh"
 
 #include "ops/kernel/sampling_device.cuh"
@@ -231,6 +233,20 @@ int main() {
     }
     check(same, "the accept is handed each lane's q, one-hot where none is named");
     check(sc::gather(draws, ddrafts.p(), kLanes, sc::kWindow + 1, nullptr) != 0, "a window past the kept one is refused");
+  }
+
+  {
+    namespace vf = ignis::flash_next::verify;
+    const uint64_t one = ignis_next_draws_id(), other = ignis_next_draws_id();
+    vf::State state;
+    state.drawn[1] = {one, 40, {5, 6, 7}};
+    const int32_t same[3] = {5, 6, 7}, changed[3] = {5, 9, 7};
+    check(one != other && one != 0, "a sequence's draws id is its own");
+    check(vf::drawn_row(state, one, 40, same, 2) == 1, "a lane's drafts name the row they were drawn into");
+    check(vf::drawn_row(state, other, 40, same, 2) == -1 && vf::drawn_row(state, 0, 40, same, 2) == -1,
+          "another sequence's equal drafts at the same position name none");
+    check(vf::drawn_row(state, one, 41, same, 2) == -1 && vf::drawn_row(state, one, 40, changed, 2) == -1,
+          "nor do another position's, nor other drafts");
   }
 
   std::printf(failures == 0 ? "PASS\n" : "%d failures\n", failures);

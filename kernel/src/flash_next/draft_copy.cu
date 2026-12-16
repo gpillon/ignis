@@ -330,6 +330,8 @@ __global__ void __launch_bounds__(kFinishWarps * 32)
     const Entry e{exact[i], ids[picked[i]]};
     if (better(e, best)) best = e;
   }
+  // Every logit of the row a NaN: the list's first token at chance 0, for the next step embeds the id.
+  if (best.id == INT_MAX) best = Entry{none, ids[0]};
   // The mass against the best: the candidates', the kept rows that are none, and every slice's rest.
   float sum = 0.0F;
   if (thread < kCandidates) sum = __expf(exact[thread] - best.value);
@@ -344,12 +346,13 @@ __global__ void __launch_bounds__(kFinishWarps * 32)
   sum = block_sum(sum, warps, kFinishWarps);
   if (thread == 0) {
     out_ids[t] = best.id;
-    chances[t] = 1.0F / sum;
+    const float chance = sum > 0.0F && sum < __int_as_float(0x7f800000) ? 1.0F / sum : 0.0F;
+    chances[t] = chance;
     if (values != nullptr) values[t] = __float2bfloat16_rn(best.value);
     if constexpr (kDraws) {
       int32_t tokens[kCandidates];
       for (int i = 0; i < kCandidates; ++i) tokens[i] = picked[i] < 0 ? -1 : ids[picked[i]];
-      sampled_chain::draw_row(draw, t, 1.0F / sum, tokens, exact, out_ids, chances);
+      sampled_chain::draw_row(draw, t, chance, tokens, exact, out_ids, chances);
     }
   }
 }
