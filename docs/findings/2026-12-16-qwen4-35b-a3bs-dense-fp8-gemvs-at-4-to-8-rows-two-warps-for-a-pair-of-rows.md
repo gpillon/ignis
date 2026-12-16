@@ -67,6 +67,22 @@ pair: 92.2 to 92.8 and 276.9 to 273.8, the totals 1,813.6 to 1,610.9 and 2,828.3
 one-row form's bytes; the GDN and QSA half tests at both models' dimensions and the draft vocabulary's test, whose kernels
 share the conversion, pass.
 
+**Served**, the server at `bd303c932` (the kernels of `main`) against this change's, alternated A B B A on a quiet host,
+the MTP head drafting, one request at a time, medians. The fixtures are 8 runs of each text a build at temperature 0, the
+same text by hash; the agent requests are 12 of the recorded ones (the two that write a few tokens left out), twice a
+build:
+
+| text | before, tok/s | after | a round before, ms | after |
+|---|--:|--:|--:|--:|
+| structured (7.6 tokens a round) | 905.8 | 939.8 | 8.41 | 8.10 |
+| conversation | 507.9 | 515.2 | 5.12 | 5.04 |
+| prose | 405.9 | 410.1 | 4.72 | 4.67 |
+| agent requests, temperature 0 | 710.4 | 727.7 | 5.29 | 5.17 |
+| agent requests, temperature 1 | 569.2 | 588.5 | 5.11 | 5.01 |
+
+At temperature 1 the tokens a round moved too, 2.91 to 2.95, which is the draws; the round is 2% shorter. The 27B's NVFP4
+file wrote three texts of 1,024 tokens at 251.5 to 301.6 tok/s before and 252.9 to 301.5 after, with the same text.
+
 ## Finding
 
 - Observed: the split and the conversion take 11.9% off Qwen4-35B-A3B's chains of dense GEMVs at 8 rows, 7 to 11% at 4
@@ -87,9 +103,9 @@ share the conversion, pass.
 
 ## Limits and unknowns
 
-- A chain of equal calls overlaps its ramps and tails as the round does not; no served time is given here.
+- A chain of equal calls overlaps its ramps and tails as the round does not: served, the round is 1 to 4% shorter.
 - The two exceptions are measured cells, named by their shape; why they lose is not known.
-- The 27B was not timed, its shared kernel only through Flash-Next's o_proj.
+- Flash-Next was not timed served, only on the bench.
 - One card. The 4-row row before the change was noisy in this table's run (a pass 22% slower); the sweeps' pairs read
   -7.1% there.
 - Another form of the E4M3 conversion was not tried: at 8 rows it is 240 of the 2,928 instructions.
