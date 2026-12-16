@@ -68,9 +68,9 @@ one-row form's bytes; the GDN and QSA half tests at both models' dimensions and 
 share the conversion, pass.
 
 **Served**, the server at `bd303c932` (the kernels of `main`) against this change's, alternated A B B A on a quiet host,
-the MTP head drafting, one request at a time, medians. The fixtures are 8 runs of each text a build at temperature 0, the
-same text by hash; the agent requests are 12 of the recorded ones (the two that write a few tokens left out), twice a
-build:
+the MTP head drafting, one request at a time, medians. The fixtures are 8 runs of each text a build, the structured one at
+temperature 0, conversation and prose at 0.6, the same text by hash; the agent requests are 12 of the recorded ones (the
+two that write a few tokens left out), twice a build:
 
 | text | before, tok/s | after | a round before, ms | after |
 |---|--:|--:|--:|--:|
