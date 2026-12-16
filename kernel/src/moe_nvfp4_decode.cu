@@ -25,7 +25,12 @@
 // (c = lane % 4), is taken from the physical columns 32c + 4s .. 32c + 4s + 3 of a 128-column chunk
 // at step s (0..7): a lane loads 16 contiguous code bytes of its two rows a chunk, and the B operand
 // follows the same permutation, staged in shared memory once a CTA (x) or once a down unit (h). The
-// permutation is the same at every width, so a row's sums have one order.
+// permutation is the same at every width, so a row's sums have one order. The lane makes its codes'
+// BF16 values with byte permutes in its registers (codes_bf16), not from a table in shared memory,
+// where 32 lanes' lookups fall on the same banks and wait for each other.
+//
+// A CTA asks for its x at its first instruction and lists the call's experts while those loads are
+// in flight: asked for after a unit's weights, x would wait behind every CTA's.
 //
 // The launch is a persistent grid that takes work units by ticket (moe_decode.cu's scheme: the
 // next ticket fetched one unit ahead, every gate/up ticket before every down ticket, so a down
@@ -39,8 +44,8 @@
 //       scaled by s_w, and SwiGLU gives entries 16b .. 16b + 15 of h for every row of the call
 //       (BF16, into the workspace), then h_ready[u] is bumped.
 //   down unit (expert u, block b in 0..15)
-//       rows 128b .. 128b + 127, one 16-row tile a warp over h's 512 entries: the weights are
-//       loaded before the unit waits for h_ready[u] == 32; each output, times s_w and the routing
+//       rows 128b .. 128b + 127, one 16-row tile a warp over h's 512 entries: half of the weights
+//       are asked for before the unit waits for h_ready[u] == 32, half after; each output, times s_w and the routing
 //       weight of a row that selected u, goes into the accumulator.
 //
 // A row's result is therefore the same bits at every width 1..8 and at every position in its call,
@@ -82,15 +87,18 @@ static_assert(kHidden % kChunkK == 0 && kWarpK % kChunkK == 0 && kInter % kGuRow
               "the units tile both projections");
 static_assert(kDecodeMaxTokens == 8, "the call's rows are the eight columns of an m16n8k16 B operand");
 
+constexpr int kSelections = kDecodeMaxTokens * kTopK;  // the widest call's
+constexpr int kFirstWords = (kSelections + 31) / 32;
+static_assert(kExperts <= kThreads && kSelections <= kThreads, "list_experts gives a thread one of each at most");
+
 struct Shared {
   int n_unique;
   int ticket;
   int unique_id[kDecodeMaxUnique];
   uint32_t unique_sel[kDecodeMaxUnique];
   float unique_w[kDecodeMaxUnique][kDecodeMaxTokens];
-  int slot_of[kDecodeMaxTokens * kTopK];
-  int first[kDecodeMaxTokens * kTopK];
-  uint32_t codes[256];   // a code byte's two E2M1 values as BF16x2, the even column low
+  int first_of[kExperts];       // the first of the call's selections that names an expert
+  uint32_t firsts[kFirstWords];  // a bit a selection: it is its expert's first
   uint32_t scales[256];  // an E4M3FN block scale as BF16x2, both halves
   uint2 x[kHidden / kChunkK][kSteps][kDecodeMaxTokens][4];  // the call's x as B fragments
   union {
@@ -119,12 +127,12 @@ struct Loads {
   float s_w;
 };
 
-// Rows `row` and `row + 8` of an `R` record over the chunks chunk0 .. chunk0 + 3: of each chunk, a
+// Rows `row` and `row + 8` of an `R` record over the chunks chunk0 + kFrom .. chunk0 + kTo - 1: of each, a
 // lane's 16 code bytes and its two block scales, groups 2c and 2c + 1, one 16-bit word. The scales'
 // byte is moe_nvfp4.cuh's scale_byte(at, 8 chunk + 2c, R::kColsIn), its row's part taken once and
 // its group's, (2 chunk + c / 2) x 512, added per chunk, in 32-bit arithmetic: scale_byte's 64-bit
 // one, called here, changes this kernel's code.
-template <typename R>
+template <typename R, int kFrom = 0, int kTo = kWarpChunks>
 __device__ __forceinline__ void load_rows(const uint8_t *record, int row, int chunk0, Loads &l) {
   constexpr uint32_t kScaleTilesRow = R::kColsIn / 64;
   const int c = threadIdx.x & 3;
@@ -135,7 +143,7 @@ __device__ __forceinline__ void load_rows(const uint8_t *record, int row, int ch
     const uint8_t *scales = record + R::kScaleOffset + (at / 128) * kScaleTilesRow * 512 + (at % 32) * 16 +
                             ((at % 128) / 32) * 4 + 2 * (c & 1);
 #pragma unroll
-    for (int ch = 0; ch < kWarpChunks; ++ch) {
+    for (int ch = kFrom; ch < kTo; ++ch) {
       const int chunk = chunk0 + ch;
       l.codes[ch][r] = __ldg(reinterpret_cast<const uint4 *>(codes + chunk * (kChunkK / 2)));
       l.scales[ch][r] = __ldg(reinterpret_cast<const unsigned short *>(scales + (2 * chunk + (c >> 1)) * 512));
@@ -148,6 +156,25 @@ __device__ __forceinline__ uint32_t mul_bf16x2(uint32_t a, uint32_t b) {
   uint32_t d;
   asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(d) : "r"(a), "r"(b));
   return d;
+}
+
+__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t selectors) {
+  uint32_t d;
+  asm("prmt.b32 %0, %1, %2, %3;\n" : "=r"(d) : "r"(a), "r"(b), "r"(selectors));
+  return d;
+}
+
+// The four E2M1 codes in the low 16 bits of `w` as BF16, codes 0 and 1 in `lo`, 2 and 3 in `hi`. The
+// magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 are the BF16 0000, 3F00, 3F80, 3FC0, 4000, 4040, 4080, 40C0:
+// a code's low three bits pick its high and its low byte out of eight. A selector's fourth bit
+// spreads the picked byte's sign, so over bytes 0x80 a code's sign bit makes 0xFF of 0x80.
+__device__ __forceinline__ void codes_bf16(uint32_t w, uint32_t &lo, uint32_t &hi) {
+  const uint32_t magnitude = w & 0x7777u;
+  const uint32_t high = prmt(0x3F3F3F00u, 0x40404040u, magnitude);
+  const uint32_t low = prmt(0xC0800000u, 0xC0804000u, magnitude);
+  const uint32_t sign = prmt(0x80808080u, 0x80808080u, w) << 7 & 0x80808080u;
+  lo = prmt(low, high | sign, 0x5140u);
+  hi = prmt(low, high | sign, 0x7362u);
 }
 
 __device__ __forceinline__ uint32_t word_of(const uint4 &v, int i) {
@@ -172,37 +199,116 @@ __device__ __forceinline__ void mma_rows(const Shared &s, const Loads &l, const 
       const int sh = 16 * (st & 1);
       const int grp = st / 4;  // group 2c (steps 0..3) or 2c + 1 (4..7) of the chunk
       uint32_t a[4];
-      a[0] = mul_bf16x2(s.codes[w0 >> sh & 0xFFu], s0[grp]);
-      a[1] = mul_bf16x2(s.codes[w1 >> sh & 0xFFu], s1[grp]);
-      a[2] = mul_bf16x2(s.codes[w0 >> (sh + 8) & 0xFFu], s0[grp]);
-      a[3] = mul_bf16x2(s.codes[w1 >> (sh + 8) & 0xFFu], s1[grp]);
+      codes_bf16(w0 >> sh, a[0], a[2]);
+      codes_bf16(w1 >> sh, a[1], a[3]);
+      a[0] = mul_bf16x2(a[0], s0[grp]);
+      a[1] = mul_bf16x2(a[1], s1[grp]);
+      a[2] = mul_bf16x2(a[2], s0[grp]);
+      a[3] = mul_bf16x2(a[3], s1[grp]);
       const uint2 x = b[ch][st][g][c];
       mma_bf16(acc, a, x.x, x.y);
     }
   }
 }
 
-// `rows` rows of `width` BF16 at `src` (row stride `stride`) into B fragments: physical columns
-// 32c + 4s .. 32c + 4s + 3 of chunk C go to dst[C][s][row][c]. `coherent` reads through the L2
-// (h, written by this launch); else through the read-only path (x).
-template <int kWidth>
-__device__ void stage_rows(uint2 (*dst)[kSteps][kDecodeMaxTokens][4], const __nv_bfloat16 *src, int rows, int stride,
-                           bool coherent) {
-  constexpr int pieces = kWidth / 8;
-  for (int i = threadIdx.x; i < rows * pieces; i += blockDim.x) {
-    const int t = i / pieces;
-    const int k0 = (i % pieces) * 8;
-    const uint4 *at = reinterpret_cast<const uint4 *>(src + static_cast<size_t>(t) * stride + k0);
-    const uint4 v = coherent ? __ldcg(at) : __ldg(at);
-    const int chunk = k0 / kChunkK;
-    const int c = (k0 % kChunkK) / 32;
-    const int st = (k0 % 32) / 4;
-    dst[chunk][st][t][c] = make_uint2(v.x, v.y);
-    dst[chunk][st + 1][t][c] = make_uint2(v.z, v.w);
+// Eight BF16 of row t from column k0 on, as B fragments: physical columns 32c + 4s .. 32c + 4s + 3
+// of chunk C are dst[C][s][t][c].
+__device__ __forceinline__ void stage_eight(uint2 (*dst)[kSteps][kDecodeMaxTokens][4], int t, int k0, const uint4 &v) {
+  const int chunk = k0 / kChunkK;
+  const int c = (k0 % kChunkK) / 32;
+  const int st = (k0 % 32) / 4;
+  dst[chunk][st][t][c] = make_uint2(v.x, v.y);
+  dst[chunk][st + 1][t][c] = make_uint2(v.z, v.w);
+}
+
+// A thread's share of the call's x: the pieces of eight BF16, row-major, at its index and every
+// kThreads after it.
+constexpr int kXPieces = kHidden / 8;                                // a row's
+constexpr int kXLoads = kXPieces * kDecodeMaxTokens / kThreads;      // a thread's of the widest call
+static_assert(kXPieces * kDecodeMaxTokens % kThreads == 0, "the threads share the widest call's x evenly");
+struct XLoads {
+  uint4 v[kXLoads];
+};
+
+__device__ __forceinline__ void load_x(const Params &p, XLoads &x) {
+#pragma unroll
+  for (int j = 0; j < kXLoads; ++j) {
+    const int i = threadIdx.x + j * kThreads;
+    if (i < p.tokens * kXPieces) x.v[j] = __ldg(reinterpret_cast<const uint4 *>(p.x) + i);
   }
 }
 
-__device__ void gate_up_unit(Shared &s, const Params &p, int u, int b, bool &x_staged) {
+__device__ __forceinline__ void stage_x(Shared &s, const Params &p, const XLoads &x) {
+#pragma unroll
+  for (int j = 0; j < kXLoads; ++j) {
+    const int i = threadIdx.x + j * kThreads;
+    if (i < p.tokens * kXPieces) stage_eight(s.x, i / kXPieces, i % kXPieces * 8, x.v[j]);
+  }
+}
+
+// Expert slot u's h for the call's rows, read through the L2: this launch wrote it.
+__device__ __forceinline__ void stage_h(Shared &s, const Params &p, int u) {
+  constexpr int kPieces = kInter / 8;
+  const __nv_bfloat16 *h = p.h + static_cast<size_t>(u) * p.cap * kInter;
+  for (int i = threadIdx.x; i < p.tokens * kPieces; i += kThreads) {
+    const int t = i / kPieces;
+    const int k0 = i % kPieces * 8;
+    stage_eight(s.u.h, t, k0, __ldcg(reinterpret_cast<const uint4 *>(h + static_cast<size_t>(t) * kInter + k0)));
+  }
+}
+
+// The BF16 bits of an E4M3FN byte (0x7F and 0xFF: NaN).
+__device__ __forceinline__ uint32_t e4m3_bf16(uint32_t byte) {
+  constexpr uint16_t subnormal[8] = {0x0000, 0x3B00, 0x3B80, 0x3BC0, 0x3C00, 0x3C20, 0x3C40, 0x3C60};  // m x 2^-9
+  const uint32_t e = byte >> 3 & 15u;
+  const uint32_t m = byte & 7u;
+  if (e == 15u && m == 7u) return 0x7FC0u;
+  return (e == 0u ? subnormal[m] : (e + 120u) << 7 | m << 4) | (byte & 0x80u) << 8;
+}
+
+// What build_unique (moe_decode_common.cuh) leaves, the distinct experts in order of first
+// appearance with each row's weight for them and the mask of rows that selected them, in a fixed
+// number of steps: a selection reads its id and its weight once, and finds its expert's first by an
+// atomic minimum over the experts where build_unique reads every id before it. Every thread takes
+// part, between two barriers of its caller's.
+__device__ __forceinline__ void list_experts(Shared &s, const Params &p) {
+  const int i = threadIdx.x;
+  const bool selects = i < p.tokens * kTopK;
+  int expert = 0;
+  float weight = 0.0f;
+  if (selects) {
+    expert = p.ids[i];
+    weight = p.weights[i];
+    check_expert(expert);
+  }
+  if (i < kExperts) s.first_of[i] = kSelections;
+  if (i < kFirstWords) s.firsts[i] = 0u;
+  if (i < kDecodeMaxUnique) s.unique_sel[i] = 0u;
+  for (int j = i; j < kDecodeMaxUnique * kDecodeMaxTokens; j += kThreads) (&s.unique_w[0][0])[j] = 0.0f;
+  __syncthreads();
+  if (selects) atomicMin(&s.first_of[expert], i);
+  __syncthreads();
+  const int first = selects ? s.first_of[expert] : kSelections;
+  if (first == i) atomicOr(&s.firsts[i / 32], 1u << (i % 32));
+  __syncthreads();
+  // The firsts before `first`, which is its expert's place in the list; all of them, for the count.
+  int before = 0;
+  int count = 0;
+#pragma unroll
+  for (int w = 0; w < kFirstWords; ++w) {
+    const uint32_t bits = s.firsts[w];
+    count += __popc(bits);
+    before += w < first / 32 ? __popc(bits) : w == first / 32 ? __popc(bits & ((1u << (first % 32)) - 1u)) : 0;
+  }
+  if (selects) {
+    if (first == i) s.unique_id[before] = expert;
+    s.unique_w[before][i / kTopK] = weight;
+    atomicOr(&s.unique_sel[before], 1u << (i / kTopK));
+  }
+  if (i == 0) s.n_unique = count;
+}
+
+__device__ void gate_up_unit(Shared &s, const Params &p, int u, int b) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int plane = warp & 1;
@@ -210,11 +316,6 @@ __device__ void gate_up_unit(Shared &s, const Params &p, int u, int b, bool &x_s
   Loads l;
   const uint8_t *record = nvfp4::record_of(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_GATE_UP);
   load_rows<GateUpRecord>(record, plane * kInter + b * kGuRows + (lane >> 2), quarter * kWarpChunks, l);
-  if (!x_staged) {
-    stage_rows<kHidden>(s.x, p.x, p.tokens, kHidden, false);
-    x_staged = true;
-    __syncthreads();
-  }
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   mma_rows(s, l, s.x + quarter * kWarpChunks, acc);
   const int g = lane >> 2;
@@ -250,13 +351,16 @@ __device__ void down_unit(Shared &s, const Params &p, int u, int b) {
   const int warp = threadIdx.x >> 5;
   const int row = b * kDnRows + warp * 16 + (lane >> 2);
   Loads l;
-  // The weights do not depend on h: their loads are in flight while the unit waits for it.
-  load_rows<DownRecord>(nvfp4::record_of(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_DOWN), row, 0, l);
+  // The weights do not depend on h: half of their loads are in flight while the unit waits for it, and
+  // half leave after, so they take less of the memory's time from the gate/up units it waits for.
+  const uint8_t *record = nvfp4::record_of(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_DOWN);
+  load_rows<DownRecord, 0, kWarpChunks / 2>(record, row, 0, l);
   if (threadIdx.x == 0) {
     while (ld_acquire(&p.counters->h_ready[u]) < static_cast<uint32_t>(kGuUnits)) __nanosleep(64);
   }
   __syncthreads();
-  stage_rows<kInter>(s.u.h, p.h + static_cast<size_t>(u) * p.cap * kInter, p.tokens, kInter, true);
+  stage_h(s, p, u);
+  load_rows<DownRecord, kWarpChunks / 2, kWarpChunks>(record, row, 0, l);
   __syncthreads();
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   mma_rows(s, l, s.u.h, acc);
@@ -274,28 +378,16 @@ __device__ void down_unit(Shared &s, const Params &p, int u, int b) {
   __syncthreads();  // every warp is done reading s.u.h before the next unit stages its own
 }
 
-// The BF16 bits of an E2M1 code (bit 3 the sign) and of an E4M3FN byte (0x7F and 0xFF: NaN).
-__device__ uint32_t e2m1_bf16(uint32_t code) {
-  constexpr uint16_t magnitude[8] = {0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0};
-  return magnitude[code & 7u] | (code & 8u) << 12;
-}
-
-__device__ uint32_t e4m3_bf16(uint32_t byte) {
-  const uint32_t e = byte >> 3 & 15u;
-  const uint32_t m = byte & 7u;
-  if (e == 15u && m == 7u) return 0x7FC0u;
-  const float v = e == 0 ? ldexpf(static_cast<float>(m), -9) : ldexpf(static_cast<float>(8u + m), static_cast<int>(e) - 10);
-  return __bfloat16_as_ushort(__float2bfloat16_rn(byte & 0x80u ? -v : v));
-}
-
 __global__ void __launch_bounds__(kThreads, 2) nvfp4_decode_kernel(Params p) {
   __shared__ Shared s;
-  for (int i = threadIdx.x; i < 256; i += blockDim.x) {
-    s.codes[i] = e2m1_bf16(static_cast<uint32_t>(i) & 15u) | e2m1_bf16(static_cast<uint32_t>(i) >> 4) << 16;
-    const uint32_t scale = e4m3_bf16(static_cast<uint32_t>(i));
-    s.scales[i] = scale | scale << 16;
-  }
-  build_unique(s, p.ids, p.weights, p.tokens);
+  XLoads x;
+  load_x(p, x);
+  static_assert(kThreads == 256, "a thread an E4M3 byte");
+  const uint32_t scale = e4m3_bf16(threadIdx.x);
+  s.scales[threadIdx.x] = scale | scale << 16;
+  list_experts(s, p);
+  stage_x(s, p, x);
+  __syncthreads();
   const int n_unique = s.n_unique;
   const int n_gate_up = n_unique * kGuUnits;
   const int n_total = n_gate_up + n_unique * kDnUnits;
@@ -303,13 +395,12 @@ __global__ void __launch_bounds__(kThreads, 2) nvfp4_decode_kernel(Params p) {
   __syncthreads();
   int ticket = s.ticket;
   __syncthreads();
-  bool x_staged = false;
   while (ticket < n_total) {
     // The next ticket is taken now and read after this unit (moe_decode.cu: still deadlock-free).
     uint32_t next = 0;
     if (threadIdx.x == 0) next = atomicAdd(&p.counters->ticket, 1u);
     if (ticket < n_gate_up) {
-      gate_up_unit(s, p, ticket / kGuUnits, ticket % kGuUnits, x_staged);
+      gate_up_unit(s, p, ticket / kGuUnits, ticket % kGuUnits);
     } else {
       const int d = ticket - n_gate_up;
       down_unit(s, p, d / kDnUnits, d % kDnUnits);

@@ -20,6 +20,10 @@
 //               its call, with the workspace sized for eight rows and for the call's own width, is
 //               bit for bit the eight-row call's. This is what ADR 0056's near-tie rule needs of a
 //               verify round.
+//   lists       the longest and the shortest list of distinct experts an eight-row call makes: 64,
+//               every row its own eight, and eight, every row the same in an order of its own. Each
+//               row is within the reference tolerance of fp64, and its bits are those of the row
+//               called alone.
 //   determinism the same call twice, the records placed in another order (other slot addresses),
 //               and the call captured in a CUDA graph and replayed twice: the same bits.
 //   refusals    another model's geometry, 0 rows, more rows than the workspace holds, an x that is
@@ -392,6 +396,32 @@ void widths_arm(const Fixture &f, const Rows &rows, Buffers &eight, const std::v
   std::printf("  widths: %d rows at widths 1..8, every position, two workspace sizes: bit for bit the eight-row call\n", compared);
 }
 
+// Eight rows that select 64 distinct experts, and eight rows that select the same eight, row t's in
+// the order rotated by t.
+void lists_arm(const Fixture &f, Buffers &b, const Rows &rows) {
+  static_assert(kRows * kTop <= kE, "eight rows can select distinct experts");
+  std::vector<int> order(kRows);
+  std::iota(order.begin(), order.end(), 0);
+  for (bool distinct : {true, false}) {
+    const char *what = distinct ? "64 distinct experts" : "the same eight experts";
+    Rows listed = rows;
+    for (int t = 0; t < kRows; ++t) {
+      for (int k = 0; k < kTop; ++k) {
+        // 37 is prime to the model's 256 experts, so distinct places are distinct experts.
+        listed.ids[static_cast<std::size_t>(t) * kTop + k] = (distinct ? t * kTop + k : (t + k) % kTop) * 37 % kE;
+      }
+    }
+    const std::vector<int64_t> all = run(b, f, listed, order);
+    reference_arm(f, listed, all, what);
+    for (int t = 0; t < kRows; ++t) {
+      const std::vector<int64_t> alone = run(b, f, listed, {t});
+      check(std::equal(alone.begin(), alone.end(), all.begin() + static_cast<std::ptrdiff_t>(t) * kH),
+            std::string(what) + ": row " + std::to_string(t) + " has the bits of the row called alone");
+    }
+  }
+  std::printf("  lists: 64 distinct experts and the same eight: each row bit for bit the row called alone\n");
+}
+
 void determinism_arm(Fixture &f, const Rows &rows, Buffers &b, const std::vector<int64_t> &all) {
   std::vector<int> order(kRows);
   std::iota(order.begin(), order.end(), 0);
@@ -509,6 +539,7 @@ int main(int argc, char **argv) {
   reference_arm(f, rows, all, "eight rows");
   oracle_arm(f, eight, all);
   widths_arm(f, rows, eight, all);
+  lists_arm(f, eight, rows);
   determinism_arm(f, rows, eight, all);
   refusals_arm(f, eight);
   if (g_failed != 0) {
