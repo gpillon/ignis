@@ -1112,6 +1112,13 @@ __global__ void __launch_bounds__(kThreads)
   if constexpr (kDependent) {
     ignis::pdl::wait();
   }
+  // GitHub #981: what reads x next (the GDN's or the attention's first GEMV, the shared expert's, the
+  // router's logits) may start now and load its weights; it reads x after its own wait. After this
+  // launch's wait, so that nothing the down launch writes is read early either. Not at Flash-Next's
+  // geometry, whose mix and product behind it took 1 to 2% longer with it at three to eight rows.
+  if constexpr (D::kHidden == kQwen4Hidden) {
+    ignis::pdl::launch_dependents();
+  }
 
   float dp[kIters][kDecodeStreams];
 #pragma unroll

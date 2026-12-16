@@ -26,6 +26,11 @@
 //               called alone.
 //   determinism the same call twice, the records placed in another order (other slot addresses),
 //               and the call captured in a CUDA graph and replayed twice: the same bits.
+//   chain       GitHub #981: the router's two launches and the experts behind a launch that writes x
+//               and has let its dependents start long before it writes: six calls of other rows one
+//               after another in a replayed graph, at 1, 3 and 8 rows, each with the bits of the same
+//               launches run one at a time. The router reads x, and the experts x and the selection,
+//               before the launches ahead are done unless each waits where it must.
 //   refusals    another model's geometry, 0 rows, more rows than the workspace holds, an x that is
 //               not 16-byte aligned: -1 with the reason, nothing launched.
 //   traps       (argv[1], one process each, as test_moe_slot_trap) trap-tag: a selected expert's
@@ -49,6 +54,8 @@
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
 #include "moe_nvfp4_host.h"
+
+#include "../src/pdl_launch.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -455,6 +462,75 @@ void determinism_arm(Fixture &f, const Rows &rows, Buffers &b, const std::vector
   std::printf("  determinism: rerun, other slots and two graph replays compared bit for bit\n");
 }
 
+// Writes a call's x late: its dependents may start at once, and it waits 20 us before it writes.
+__global__ void late_x_kernel(const uint4 *src, uint4 *dst, int n) {
+  ignis::pdl::launch_dependents();
+  for (int i = 0; i < 20; ++i) __nanosleep(1000);
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+
+void chain_arm(const Fixture &f, Buffers &b) {
+  constexpr int kCalls = 6;
+  std::vector<uint16_t> router(static_cast<std::size_t>(kE) * kH);
+  for (std::size_t i = 0; i < router.size(); ++i) router[i] = f32_to_bf16(hash_uniform(5200, i, 0.05f));
+  DeviceBytes drouter(router.size() * 2);
+  upload(drouter, router);
+  cudaStream_t stream;
+  MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  for (int rows : {1, 3, kRows}) {
+    const std::size_t entries = static_cast<std::size_t>(rows) * kH;
+    const std::vector<uint16_t> xs = make_tokens(kCalls * rows, 5300 + static_cast<uint32_t>(rows), 2.0f);
+    DeviceBytes dxs(xs.size() * 2), logits(static_cast<std::size_t>(rows) * kE * 4), out(kCalls * entries * 8);
+    upload(dxs, xs);
+    // An upload may return before its last bytes are on the device, and a non-blocking stream waits for none.
+    MOE_CUDA(cudaDeviceSynchronize());
+    const auto chain = [&](bool alone) {
+      const auto step = [&] {
+        if (alone) MOE_CUDA(cudaStreamSynchronize(stream));
+      };
+      for (int c = 0; c < kCalls; ++c) {
+        MOE_CUDA(cudaMemsetAsync(b.acc.p, 0, entries * 8, stream));
+        step();
+        late_x_kernel<<<32, 128, 0, stream>>>(dxs.as<uint4>() + c * entries / 8, b.dx.as<uint4>(), static_cast<int>(entries / 8));
+        step();
+        MOE_RC(ignis_moe_router(&kGeometry, b.dx.p, rows, drouter.p, b.dids.as<int32_t>(), b.dw.as<float>(),
+                                logits.as<float>(), stream));
+        step();
+        MOE_RC(ignis_moe_nvfp4_experts_decode_mma(b.dx.p, rows, b.dids.as<int32_t>(), b.dw.as<float>(),
+                                                  f.d_slots.as<ignis_moe_slot>(), &b.ws, b.acc.as<int64_t>(), stream));
+        step();
+        MOE_CUDA(cudaMemcpyAsync(out.as<int64_t>() + c * entries, b.acc.p, entries * 8, cudaMemcpyDeviceToDevice, stream));
+        step();
+      }
+    };
+    chain(true);
+    MOE_CUDA(cudaStreamSynchronize(stream));
+    const std::vector<int64_t> alone = download<int64_t>(out.p, kCalls * entries);
+    for (int c = 1; c < kCalls; ++c) {
+      check(!std::equal(alone.begin() + c * entries, alone.begin() + (c + 1) * entries, alone.begin() + (c - 1) * entries),
+            "call " + std::to_string(c) + " differs from the one before it, so a stale read would show");
+    }
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    MOE_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    chain(false);
+    MOE_CUDA(cudaStreamEndCapture(stream, &graph));
+    MOE_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    for (int replay = 0; replay < 3; ++replay) {
+      MOE_CUDA(cudaMemsetAsync(out.p, 0, kCalls * entries * 8, stream));
+      MOE_CUDA(cudaGraphLaunch(exec, stream));
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      check(download<int64_t>(out.p, kCalls * entries) == alone,
+            "replay " + std::to_string(replay + 1) + " of six calls of " + std::to_string(rows) +
+                " rows behind a late x has the bits of its launches one at a time");
+    }
+    MOE_CUDA(cudaGraphExecDestroy(exec));
+    MOE_CUDA(cudaGraphDestroy(graph));
+  }
+  MOE_CUDA(cudaStreamDestroy(stream));
+  std::printf("  chain: x written late, the router and the experts behind it: bit for bit the launches one at a time\n");
+}
+
 void refusals_arm(const Fixture &f, Buffers &b) {
   auto refused = [&](const char *what, const void *x, uint32_t tokens, const ignis_moe_workspace &ws, const char *reason) {
     const int32_t rc = ignis_moe_nvfp4_experts_decode_mma(x, tokens, b.dids.as<int32_t>(), b.dw.as<float>(),
@@ -541,6 +617,7 @@ int main(int argc, char **argv) {
   widths_arm(f, rows, eight, all);
   lists_arm(f, eight, rows);
   determinism_arm(f, rows, eight, all);
+  chain_arm(f, eight);
   refusals_arm(f, eight);
   if (g_failed != 0) {
     std::fprintf(stderr, "test_moe_nvfp4_decode: %d failure(s)\n", g_failed);

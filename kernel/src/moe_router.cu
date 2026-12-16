@@ -20,6 +20,10 @@
 //            nothing downstream indexes with a garbage id. It is a programmatic dependent launch:
 //            its CTAs are scheduled while the logits run and wait for them on the device.
 //
+// GitHub #981: a decode call's logits are a programmatic dependent too, of the launch that writes x: the
+// weights are in flight while that one drains, and the selection may be scheduled only once the logits'
+// wait is over, so a launch behind the selection may read x before its own wait (the NVFP4 experts').
+//
 // At decode the weight (2.6 MB) is the whole cost; groups of 4 experts give 128 CTAs so the read
 // spreads over the card, and each warp's weight loads are issued before the tokens are staged.
 // GitHub #837: a wide call (more tokens than a tile, a prompt chunk) is FMA-bound instead. Its
@@ -59,12 +63,10 @@ __device__ __forceinline__ void fma_chunk(float &acc, const uint4 &x, const uint
   }
 }
 
-__global__ void router_logits_kernel(const __nv_bfloat16 *__restrict__ x, int tokens,
+__global__ void router_logits_kernel(const __nv_bfloat16 *x, int tokens,
                                      const __nv_bfloat16 *__restrict__ w, int experts_per_cta,
                                      float *__restrict__ logits) {
   extern __shared__ uint4 xs[];  // [rows][kHidden / 8]
-  // The select launch may be scheduled now; it waits for this grid on the device.
-  ignis::pdl::launch_dependents();
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int warps = blockDim.x >> 5;
@@ -79,11 +81,17 @@ __global__ void router_logits_kernel(const __nv_bfloat16 *__restrict__ x, int to
   };
   if (e_first < e_end) load_row(e_first);
 
+  // A programmatic dependent of the launch before it, which may write x: x is read after the wait, with
+  // coherent loads. The select launch may be scheduled only past it: the launch after the select reads
+  // x before its own wait (moe_nvfp4_decode.cu).
+  ignis::pdl::wait();
+  ignis::pdl::launch_dependents();
+
   const int t0 = blockIdx.x * kTokenTile;
   const int rows = min(kTokenTile, tokens - t0);
   const uint4 *xg = reinterpret_cast<const uint4 *>(x + static_cast<size_t>(t0) * kHidden);
 #pragma unroll 4
-  for (int i = threadIdx.x; i < rows * (kHidden / 8); i += blockDim.x) xs[i] = __ldg(xg + i);
+  for (int i = threadIdx.x; i < rows * (kHidden / 8); i += blockDim.x) xs[i] = __ldcg(xg + i);
   __syncthreads();
 
   for (int e = e_first; e < e_end; e += warps) {
@@ -181,6 +189,8 @@ __global__ void __launch_bounds__(kWideWarps * 32) router_logits_wide_kernel(con
 // __restrict__, for select_token's coherent loads.
 __global__ void router_select_kernel(const float *logits, int tokens, int32_t *__restrict__ ids,
                                      float *__restrict__ weights) {
+  // The experts' launch may be scheduled now (moe_nvfp4_decode.cu); it waits for this grid on the device.
+  ignis::pdl::launch_dependents();
   // Launched as a programmatic dependent of the logits kernel: wait for its results here.
   ignis::pdl::wait();
   const int lane = threadIdx.x & 31;
@@ -230,8 +240,10 @@ int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void
   const int experts_per_cta = 4;
   const dim3 grid(1, kExperts / experts_per_cta);
   const size_t smem = static_cast<size_t>(tokens) * kHidden * 2;
-  router_logits_kernel<<<grid, 128, smem, s>>>(static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens),
-                                               static_cast<const __nv_bfloat16 *>(w_router), experts_per_cta, logits);
+  const cudaError_t err = ignis::pdl::launch(router_logits_kernel, grid, dim3(128), smem, s, true,
+                                             static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens),
+                                             static_cast<const __nv_bfloat16 *>(w_router), experts_per_cta, logits);
+  if (err != cudaSuccess) return fail(std::string(op) + " (logits): " + cudaGetErrorString(err));
   return check_launch((std::string(op) + " (logits)").c_str());
 }
 

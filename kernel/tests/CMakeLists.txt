@@ -1135,6 +1135,7 @@ set_target_properties(ignis_kernel_moe_split_producer_bench PROPERTIES CUDA_ARCH
 # CTest; timing wants the card to itself.
 add_executable(ignis_kernel_moe_nvfp4_decode_bench bench_moe_nvfp4_decode.cu)
 target_compile_definitions(ignis_kernel_moe_nvfp4_decode_bench PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_include_directories(ignis_kernel_moe_nvfp4_decode_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_moe_nvfp4_decode_bench PRIVATE ignis_kernel ignis_vendor)
 # Qwen4-35B-A3B's routed experts for one prompt chunk of one layer of the real files: the NVFP4
 # records on the FP4 tensor cores against the trellis prompt route (GitHub #848). A tool too.

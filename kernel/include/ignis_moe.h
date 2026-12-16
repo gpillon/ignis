@@ -306,7 +306,12 @@ int32_t ignis_moe_decode_staged_grid(const struct ignis_moe_geometry *geometry);
  * and at any position among them (ADR 0056's near-tie rule needs it of the verify rows). Every slot
  * a row selects must hold an NVFP4 record (tag IGNIS_MOE_SLOT_NVFP4): another tag or a NULL record
  * traps. The arguments are ignis_moe_experts_decode's; the workspace's geometry must be
- * IGNIS_MOE_QWEN4_35B_A3B and x 16-byte aligned. It uses the workspace's decode regions, holding no
+ * IGNIS_MOE_QWEN4_35B_A3B and x 16-byte aligned. GitHub #981: the launch is a programmatic dependent of
+ * the launch before it on `stream` (the router's selection): it reads x before that one is done, and
+ * ids, weights and the slot table after. So x must be complete before the launch just before this call
+ * starts, or be written by one that does not let its dependents start early (no
+ * griddepcontrol.launch_dependents); ignis_moe_router's launches keep that for an x written by the
+ * launch before them. It uses the workspace's decode regions, holding no
  * state between calls (the decode_route is not read), so the MTP head's trellis experts share it.
  * Built for the sm_120a set alone: on another device it refuses, by name. */
 int32_t ignis_moe_nvfp4_experts_decode_mma(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,

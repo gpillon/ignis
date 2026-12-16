@@ -4,8 +4,8 @@
 // real routing -- OURS (GitHub #849, spec #842). A tool and NOT a CTest: timing wants the card to
 // itself.
 //
-//   kernel/build/tests/ignis_kernel_moe_nvfp4_decode_bench.exe --trellis <pool> --nvfp4 <pool>
-//       --traces <dir> [--calls N] [--tokens 1,2,4,8]
+//   kernel/build/tests/ignis_kernel_moe_nvfp4_decode_bench.exe [--trellis <pool>] --nvfp4 <pool>
+//       --traces <dir> [--calls N] [--tokens 1,2,4,8] [--bits] [--stage] [--kind consecutive|spread]
 //
 // The pools are crates/artifact/examples/dump_expert_pool.rs's files of the same layer, one from
 // each file; the traces directory holds the converter's routing traces (<domain>/experts.i16 and
@@ -22,12 +22,29 @@
 // trellis kernel's, and that difference over the 40 layers of a written token. The first call of
 // each width is also checked against an fp64 reference from the NVFP4 records (the kernel's
 // reading of the real file) and printed beside its distance from the trellis kernel's output (the
-// two quantizations of the same weights).
+// two quantizations of the same weights). Without --trellis its columns are 0.
+//
+// --bits prints a digest of every call's accumulator a cell instead, for two builds to compare.
+// --stage (GitHub #981) times the MoE sublayer the way program.cu's forward lays it out, cold, between
+// two events: a stand-in for the mix writes x, the shared expert runs on the side branch, the router,
+// the experts and the combine on the stream. The routing is the traces': x's first columns are the
+// logits and the router's matrix is the identity there. Besides the served order it times the shared
+// expert queued after the router (forked before it), forked after the router, and left out, and prints
+// a digest of the combines' outputs, the same in the orders that run it. --mix puts the real mix
+// (fn_hc_mix) in the stand-in's place and the next sublayer's mix, with the combine and the inject
+// pending, in the combine's: x is then the mix's, so the experts read the traces' ids and weights and
+// the router's go unread, and the digest is of the next mix's x.
 
 #include "ignis_moe.h"
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
+#include "flash_next_s2_test_common.h"
+#include "fp8_test_common.h"
 #include "moe_nvfp4_host.h"
+
+#include "../src/flash_next/hc.h"
+#include "../src/flash_next/side_branch.h"
+#include "../src/pdl_launch.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -41,6 +58,7 @@
 #include <vector>
 
 using namespace moe_test;
+using s2_test::bf16_vector, s2_test::device_copy, s2_test::linear, s2_test::make_proj, s2_test::Proj;
 
 namespace {
 
@@ -59,6 +77,17 @@ __global__ void l2_evict_kernel(const uint4 *p, std::size_t n, uint4 *sink) {
     acc.w ^= v.w;
   }
   if ((acc.x & acc.y & acc.z & acc.w) == 0xFFFFFFFFu) sink[0] = acc;
+}
+
+// The stage's stand-in for the mix: a call's x, written on the device just before the router reads it.
+__global__ void write_x_kernel(const uint4 *src, uint4 *dst, int n) {
+  ignis::pdl::launch_dependents();
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+
+uint64_t digest_of(const void *p, std::size_t bytes, uint64_t digest = 1469598103934665603ull) {
+  for (std::size_t i = 0; i < bytes; ++i) digest = (digest ^ static_cast<const uint8_t *>(p)[i]) * 1099511628211ull;
+  return digest;
 }
 
 struct Pool {
@@ -235,6 +264,8 @@ struct Timing {
 int main(int argc, char **argv) {
   std::string trellis_path, nvfp4_path, traces_dir;
   int calls = 96;
+  bool bits = false, stage = false, mix = false;
+  std::vector<bool> kinds = {false, true};
   std::vector<int> widths = {1, 2, 4, 8};
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -242,6 +273,10 @@ int main(int argc, char **argv) {
     else if (a == "--nvfp4" && i + 1 < argc) nvfp4_path = argv[++i];
     else if (a == "--traces" && i + 1 < argc) traces_dir = argv[++i];
     else if (a == "--calls" && i + 1 < argc) calls = std::atoi(argv[++i]);
+    else if (a == "--bits") bits = true;
+    else if (a == "--stage") stage = true;
+    else if (a == "--mix") stage = mix = true;
+    else if (a == "--kind" && i + 1 < argc) kinds = {std::string(argv[++i]) == "spread"};
     else if (a == "--tokens" && i + 1 < argc) {
       widths.clear();
       for (const char *p = argv[++i]; *p != '\0';) {
@@ -255,12 +290,13 @@ int main(int argc, char **argv) {
         p = *end == ',' ? end + 1 : end;
       }
     } else {
-      std::fprintf(stderr, "usage: %s --trellis <pool> --nvfp4 <pool> --traces <dir> [--calls N] [--tokens 1,2,4,8]\n", argv[0]);
+      std::fprintf(stderr, "usage: %s [--trellis <pool>] --nvfp4 <pool> --traces <dir> [--calls N] [--tokens 1,2,4,8] [--bits] [--stage] [--mix] "
+                   "[--kind consecutive|spread]\n", argv[0]);
       return 2;
     }
   }
-  if (trellis_path.empty() || nvfp4_path.empty() || traces_dir.empty() || calls < 8) {
-    std::fprintf(stderr, "FATAL: --trellis, --nvfp4 and --traces are required (and --calls >= 8)\n");
+  if (nvfp4_path.empty() || traces_dir.empty() || calls < 8) {
+    std::fprintf(stderr, "FATAL: --nvfp4 and --traces are required (and --calls >= 8)\n");
     return 2;
   }
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -268,9 +304,10 @@ int main(int argc, char **argv) {
   MOE_CUDA(cudaGetDeviceCount(&devices));
   cudaDeviceProp prop{};
   MOE_CUDA(cudaGetDeviceProperties(&prop, 0));
-  const Pool trellis = load_pool(trellis_path, false);
+  const bool with_trellis = !trellis_path.empty();
+  const Pool trellis = with_trellis ? load_pool(trellis_path, false) : Pool{};
   const Pool nvfp4 = load_pool(nvfp4_path, true);
-  if (trellis.layer != nvfp4.layer) {
+  if (with_trellis && trellis.layer != nvfp4.layer) {
     std::fprintf(stderr, "FATAL: the pools are layers %d and %d\n", trellis.layer, nvfp4.layer);
     return 2;
   }
@@ -280,8 +317,8 @@ int main(int argc, char **argv) {
   std::printf("NVFP4 A16 against trellis (selected route), layer %d, L2 %d MB; %d calls a cell\n", layer,
               prop.l2CacheSize >> 20, calls);
 
-  DeviceBytes d_trellis(trellis.slots.size() * sizeof(ignis_moe_slot)), d_nvfp4(nvfp4.slots.size() * sizeof(ignis_moe_slot));
-  upload(d_trellis, trellis.slots);
+  DeviceBytes d_trellis((trellis.slots.size() + 1) * sizeof(ignis_moe_slot)), d_nvfp4(nvfp4.slots.size() * sizeof(ignis_moe_slot));
+  if (with_trellis) upload(d_trellis, trellis.slots);
   upload(d_nvfp4, nvfp4.slots);
   const int max_rows = IGNIS_MOE_DECODE_MAX_TOKENS;
   DeviceBytes workspace(ignis_moe_workspace_bytes(&kGeometry, max_rows, 64)), acc(static_cast<std::size_t>(64) * kH * 8);
@@ -298,7 +335,7 @@ int main(int argc, char **argv) {
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   using Op = std::function<void(int, cudaStream_t)>;
   // Each call alone between two event nodes: cold after the eviction read, warm after itself.
-  auto time_calls = [&](int n, bool cold, const Op &op) {
+  auto time_calls = [&](int n, bool cold, const Op &op, int launches = 1) {
     std::vector<cudaEvent_t> a(n), b(n);
     for (int c = 0; c < n; ++c) {
       MOE_CUDA(cudaEventCreate(&a[c]));
@@ -323,16 +360,21 @@ int main(int argc, char **argv) {
     MOE_CUDA(cudaStreamEndCapture(stream, &graph));
     MOE_CUDA(cudaGraphInstantiate(&exec, graph, 0));
     MOE_CUDA(cudaGraphLaunch(exec, stream));  // warm-up
-    MOE_CUDA(cudaGraphLaunch(exec, stream));
-    MOE_CUDA(cudaStreamSynchronize(stream));
-    std::vector<double> us(n);
+    std::vector<double> us;
+    for (int l = 0; l < launches; ++l) {
+      MOE_CUDA(cudaGraphLaunch(exec, stream));
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      for (int c = 0; c < n; ++c) {
+        float ms = 0.0f;
+        MOE_CUDA(cudaEventElapsedTime(&ms, a[c], b[c]));
+        us.push_back(1e3 * ms);
+      }
+    }
     for (int c = 0; c < n; ++c) {
-      float ms = 0.0f;
-      MOE_CUDA(cudaEventElapsedTime(&ms, a[c], b[c]));
-      us[c] = 1e3 * ms;
       MOE_CUDA(cudaEventDestroy(a[c]));
       MOE_CUDA(cudaEventDestroy(b[c]));
     }
+    n *= launches;
     MOE_CUDA(cudaGraphExecDestroy(exec));
     MOE_CUDA(cudaGraphDestroy(graph));
     Timing t;
@@ -342,7 +384,190 @@ int main(int argc, char **argv) {
     return t;
   };
 
-  for (bool spread : {false, true}) {
+  // The mean of a graph's `n` calls one after another, each after the eviction read, less the same graph
+  // without the calls. An event node of its own around each call, as above, holds a graph that forks back
+  // by tens of microseconds a call, so a chain is timed whole.
+  auto time_chain = [&](int n, int launches, const Op &op) {
+    double low[2], high[2];
+    for (bool with : {true, false}) {
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      cudaEvent_t a, b;
+      MOE_CUDA(cudaEventCreate(&a));
+      MOE_CUDA(cudaEventCreate(&b));
+      MOE_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+      for (int c = 0; c < n; ++c) {
+        l2_evict_kernel<<<2048, 256, 0, stream>>>(evict.as<uint4>(), evict_bytes / 16, sink.as<uint4>());
+        if (with) op(c, stream);
+      }
+      MOE_CUDA(cudaStreamEndCapture(stream, &graph));
+      MOE_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+      std::vector<double> all;
+      for (int l = 0; l < launches + 1; ++l) {
+        MOE_CUDA(cudaEventRecord(a, stream));
+        MOE_CUDA(cudaGraphLaunch(exec, stream));
+        MOE_CUDA(cudaEventRecord(b, stream));
+        MOE_CUDA(cudaStreamSynchronize(stream));
+        float ms = 0.0f;
+        MOE_CUDA(cudaEventElapsedTime(&ms, a, b));
+        if (l > 0) all.push_back(1e3 * ms / n);
+      }
+      std::sort(all.begin(), all.end());
+      low[with ? 0 : 1] = all.front();
+      high[with ? 0 : 1] = all.back();
+      MOE_CUDA(cudaEventDestroy(a));
+      MOE_CUDA(cudaEventDestroy(b));
+      MOE_CUDA(cudaGraphExecDestroy(exec));
+      MOE_CUDA(cudaGraphDestroy(graph));
+    }
+    // The least of each: other work on the card lengthens a chain, the eviction's too, whose median then
+    // reads as a faster call. Both ranges are printed.
+    std::printf(" [%.1f..%.1f less %.1f..%.1f]", low[0], high[0], low[1], high[1]);
+    return low[0] - low[1];
+  };
+
+  if (stage) {
+    // The shared expert's three matrices, the router's identity, the combine's gate.
+    const int shared_inter = kI;  // the shared expert is as wide as a routed one
+    const Fp8Matrix gate = make_fp8(51, shared_inter, kH, 1e-3f), up = make_fp8(53, shared_inter, kH, 1e-3f),
+                    down = make_fp8(55, kH, shared_inter, 1e-3f);
+    DeviceBytes dgate(gate.payload.size()), dup(up.payload.size()), ddown(down.payload.size());
+    upload(dgate, gate.payload);
+    upload(dup, up.payload);
+    upload(ddown, down.payload);
+    std::vector<uint16_t> router(static_cast<std::size_t>(kE) * kH, 0), w_gate(kH);
+    for (int e = 0; e < kE; ++e) router[static_cast<std::size_t>(e) * kH + e] = f32_to_bf16(1.0f);
+    for (int k = 0; k < kH; ++k) w_gate[k] = f32_to_bf16(hash_uniform(57, k, 0.01f));
+    DeviceBytes drouter(router.size() * 2), dw_gate(w_gate.size() * 2);
+    upload(drouter, router);
+    upload(dw_gate, w_gate);
+    DeviceBytes live_x(static_cast<std::size_t>(max_rows) * kH * 2), logits(static_cast<std::size_t>(max_rows) * kE * 4),
+        live_ids(static_cast<std::size_t>(max_rows) * kTop * 4), live_w(static_cast<std::size_t>(max_rows) * kTop * 4),
+        shared_h(static_cast<std::size_t>(max_rows) * shared_inter * 2), shared(static_cast<std::size_t>(max_rows) * kH * 4);
+    ignis::flash_next::SideBranch side;
+    std::string error;
+    if (!side.create(&error)) {
+      std::fprintf(stderr, "FATAL: %s\n", error.c_str());
+      return 1;
+    }
+    enum Order { kServed, kAfterRouter, kJoinedBefore, kForkAfterRouter, kNoShared };
+    const char *const names[] = {"served", "after the router", "and joined before the experts", "forked after the router", "no shared expert"};
+    std::printf("  the MoE sublayer%s, cold, us a call\n", mix ? " after the real mix" : "");
+    namespace fn = ignis::flash_next;
+    fn::Geometry g;
+    g.streams = 4;
+    g.hidden = kH;
+    g.hc_rank = kH / 8;
+    g.rms_norm_eps = 1e-6F;
+    fn::HcWeights hcs[2];  // this sublayer's mix and the next one's
+    Proj mix_down[2], mix_up[2];
+    std::unique_ptr<DeviceBytes> hc_norm[2], block_inject[2], residual;
+    DeviceBytes inj(static_cast<std::size_t>(max_rows) * g.streams * 4), next_inj(static_cast<std::size_t>(max_rows) * g.streams * 4),
+        y(static_cast<std::size_t>(max_rows) * kH * 2), live_residual(static_cast<std::size_t>(max_rows) * g.streams * kH * 2);
+    ninfer::DeviceArena scratch(fn::fn_hc_mix_scratch_bytes(g, max_rows) + (1u << 20));
+    if (mix) {
+      fn::fn_hc_prepare(false);
+      const int wide = g.streams * kH;
+      for (int i = 0; i < 2; ++i) {
+        const uint32_t seed = 61 + 10 * static_cast<uint32_t>(i);
+        make_proj(mix_down[i], seed, g.hc_rank, wide, 1.0, 1.0);
+        make_proj(mix_up[i], seed + 2, wide, g.hc_rank, 1.0, 1.0);
+        hc_norm[i] = device_copy(bf16_vector(seed + 4, wide, -0.2, 0.2));
+        block_inject[i] = device_copy(bf16_vector(seed + 5, static_cast<std::size_t>(g.streams) * wide, -0.02, 0.02));
+        hcs[i].hc_norm = hc_norm[i]->p;
+        hcs[i].mix_down = linear(mix_down[i]);
+        hcs[i].mix_up = linear(mix_up[i]);
+        hcs[i].block_inject = block_inject[i]->p;
+      }
+      residual = device_copy(bf16_vector(67, static_cast<std::size_t>(max_rows) * wide, -2.0, 2.0));
+    }
+    for (bool spread : kinds) {
+      for (int width : widths) {
+        std::vector<int32_t> ids;
+        std::vector<float> w;
+        make_calls(traces, layer, width, spread, calls, ids, w);
+        std::vector<uint16_t> xs(static_cast<std::size_t>(calls) * width * kH);
+        for (std::size_t i = 0; i < xs.size(); ++i) xs[i] = f32_to_bf16(hash_uniform(59, i, 2.0f));
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+          xs[i / kTop * kH + ids[i]] = f32_to_bf16(8.0f - 0.5f * static_cast<float>(i % kTop));
+        }
+        DeviceBytes dxs(xs.size() * 2), out(xs.size() * 2);
+        upload(dxs, xs);
+        DeviceBytes dids(ids.size() * 4), dw(w.size() * 4);
+        upload(dids, ids);
+        upload(dw, w);
+        std::printf("  %-11s %d rows |", spread ? "spread" : "consecutive", width);
+        std::string digests;
+        const auto op_of = [&](Order order) {
+          return Op([&, order](int c, cudaStream_t st) {
+            const std::size_t at = static_cast<std::size_t>(c) * width * kH;
+            if (mix) {
+              if (fn::fn_hc_mix(g, hcs[0], live_residual.p, width, live_x.p, inj.as<float>(), scratch, st) != 0) std::exit(1);
+            } else {
+              write_x_kernel<<<128, 128, 0, st>>>(dxs.as<uint4>() + at / 8, live_x.as<uint4>(), width * kH / 8);
+            }
+            const auto route = [&] {
+              MOE_RC(ignis_moe_router(&kGeometry, live_x.p, width, drouter.p, live_ids.as<int32_t>(), live_w.as<float>(),
+                                      logits.as<float>(), st));
+            };
+            const auto run_shared = [&] {
+              MOE_RC(ignis_moe_shared_expert(&kGeometry, dgate.p, dup.p, ddown.p, live_x.p, width, shared_h.p,
+                                             shared.as<float>(), side.stream));
+              MOE_CUDA(cudaEventRecord(side.join, side.stream));
+            };
+            if (order == kForkAfterRouter) route();
+            if (order != kNoShared) {
+              MOE_CUDA(cudaEventRecord(side.fork, st));
+              MOE_CUDA(cudaStreamWaitEvent(side.stream, side.fork, 0));
+            }
+            if (order == kServed || order == kForkAfterRouter) run_shared();
+            if (order != kForkAfterRouter) route();
+            if (order == kAfterRouter || order == kJoinedBefore) run_shared();
+            if (order == kJoinedBefore) MOE_CUDA(cudaStreamWaitEvent(st, side.join, 0));
+            MOE_RC(ignis_moe_nvfp4_experts_decode_mma(live_x.p, width, mix ? dids.as<int32_t>() + at / kH * kTop : live_ids.as<int32_t>(),
+                                                      mix ? dw.as<float>() + at / kH * kTop : live_w.as<float>(),
+                                                      d_nvfp4.as<ignis_moe_slot>(), &ws, acc.as<int64_t>(), st));
+            if (order != kNoShared && order != kJoinedBefore) MOE_CUDA(cudaStreamWaitEvent(st, side.join, 0));
+            if (mix) {
+              // The next sublayer's mix, this one's combine and inject pending, as the forward leaves them.
+              fn::PendingInject pending;
+              pending.y = y.p;
+              pending.inj = inj.as<float>();
+              pending.acc = acc.as<int64_t>();
+              pending.shared = shared.as<float>();
+              pending.x = live_x.p;
+              pending.w_gate = dw_gate.p;
+              if (fn::fn_hc_mix_after(g, hcs[1], pending, live_residual.p, width, out.as<uint16_t>() + at, next_inj.as<float>(),
+                                      scratch, st) != 0) {
+                std::exit(1);
+              }
+            } else {
+              MOE_RC(ignis_moe_combine(kH, acc.as<int64_t>(), shared.as<float>(), live_x.p, dw_gate.p, width,
+                                       out.as<uint16_t>() + at, st));
+            }
+          });
+        };
+        for (Order order : {kServed, kAfterRouter, kJoinedBefore, kForkAfterRouter, kNoShared}) {
+
+          // Cleared first, or an order that wrote nothing would show the digest of the one before it.
+          MOE_CUDA(cudaMemset(out.p, 0, xs.size() * 2));
+          if (mix) MOE_CUDA(cudaMemcpy(live_residual.p, residual->p, live_residual.bytes, cudaMemcpyDeviceToDevice));
+          MOE_CUDA(cudaDeviceSynchronize());  // the calls run on a stream that does not wait for these
+          const double us = time_chain(calls, 7, op_of(order));
+          const std::vector<uint16_t> got = download<uint16_t>(out.p, xs.size());
+          char digest[32];
+          std::snprintf(digest, sizeof digest, " %016llx", static_cast<unsigned long long>(digest_of(got.data(), got.size() * 2)));
+          if (order != kNoShared) digests += digest;
+          std::printf(" %s %.2f |", names[order], us);
+        }
+        std::printf("%s\n", digests.c_str());
+      }
+    }
+    side.destroy();
+    return 0;
+  }
+
+  for (bool spread : kinds) {
     std::printf("\n  %s rows\n", spread ? "spread (one text each: w requests)" : "consecutive (one text: a verify round)");
     std::printf("  rows  experts   MB nvfp4/trellis | cold us: trellis  nvfp4  ratio  x40 ms | warm us: trellis  nvfp4 | nvfp4 GB/s cold"
                 " | first call: nvfp4 vs fp64, vs trellis\n");
@@ -362,7 +587,7 @@ int main(int argc, char **argv) {
         distinct += u.size();
         for (int32_t e : u) {
           mb_nvfp4 += nvfp4.data_bytes[e] / 1e6;
-          mb_trellis += trellis.data_bytes[e] / 1e6;
+          if (with_trellis) mb_trellis += trellis.data_bytes[e] / 1e6;
         }
       }
       distinct /= calls;
@@ -378,6 +603,18 @@ int main(int argc, char **argv) {
                                                   dw.as<float>() + static_cast<std::size_t>(c) * width * kTop,
                                                   d_nvfp4.as<ignis_moe_slot>(), &ws, acc.as<int64_t>(), st));
       };
+      if (bits) {
+        uint64_t digest = digest_of(nullptr, 0);
+        for (int c = 0; c < calls; ++c) {
+          MOE_CUDA(cudaMemset(acc.p, 0, static_cast<std::size_t>(max_rows) * kH * 8));
+          run_nvfp4(c, nullptr);
+          MOE_CUDA(cudaDeviceSynchronize());
+          const std::vector<int64_t> got = download<int64_t>(acc.p, static_cast<std::size_t>(width) * kH);
+          digest = digest_of(got.data(), got.size() * 8, digest);
+        }
+        std::printf("BITS spread %d width %d %016llx\n", spread, width, static_cast<unsigned long long>(digest));
+        continue;
+      }
       // The first call's rows, once each, against the fp64 of the NVFP4 records and the trellis output.
       auto first_call = [&](const Op &op) {
         MOE_CUDA(cudaMemset(acc.p, 0, static_cast<std::size_t>(max_rows) * kH * 8));
@@ -385,7 +622,7 @@ int main(int argc, char **argv) {
         MOE_CUDA(cudaDeviceSynchronize());
         return download<int64_t>(acc.p, static_cast<std::size_t>(width) * kH);
       };
-      const std::vector<int64_t> got_nvfp4 = first_call(run_nvfp4), got_trellis = first_call(run_trellis);
+      const std::vector<int64_t> got_nvfp4 = first_call(run_nvfp4), got_trellis = first_call(with_trellis ? run_trellis : run_nvfp4);
       double worst_ref = 0.0, worst_trellis = 0.0;
       for (int t = 0; t < width; ++t) {
         const std::vector<double> ref = nvfp4_row_f64(nvfp4, &ids[static_cast<std::size_t>(t) * kTop],
@@ -396,10 +633,10 @@ int main(int argc, char **argv) {
         rel_errors(fixed_to_f64(got_nvfp4, t), fixed_to_f64(got_trellis, t), &l2, &mx);
         worst_trellis = std::max(worst_trellis, l2);
       }
-      const Timing tc = time_calls(calls, true, run_trellis), nc = time_calls(calls, true, run_nvfp4);
-      const Timing tw = time_calls(calls, false, run_trellis), nw = time_calls(calls, false, run_nvfp4);
+      const Timing tc = with_trellis ? time_calls(calls, true, run_trellis) : Timing{}, nc = time_calls(calls, true, run_nvfp4, 3);
+      const Timing tw = with_trellis ? time_calls(calls, false, run_trellis) : Timing{}, nw = time_calls(calls, false, run_nvfp4);
       std::printf("  %4d  %7.1f  %5.1f / %5.1f | %16.1f %6.1f %6.2f %+7.3f | %16.1f %6.1f | %15.0f | %.1e, %.3f\n", width,
-                  distinct, mb_nvfp4, mb_trellis, tc.median, nc.median, nc.median / tc.median,
+                  distinct, mb_nvfp4, mb_trellis, tc.median, nc.median, with_trellis ? nc.median / tc.median : 0.0,
                   kLayers * (nc.median - tc.median) / 1e3, tw.median, nw.median, mb_nvfp4 * 1e6 / (nc.median * 1e-6) / 1e9,
                   worst_ref, worst_trellis);
       std::printf("        (means: cold trellis %.1f, nvfp4 %.1f; warm trellis %.1f, nvfp4 %.1f)\n", tc.mean, nc.mean, tw.mean,

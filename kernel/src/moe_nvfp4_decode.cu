@@ -29,8 +29,12 @@
 // BF16 values with byte permutes in its registers (codes_bf16), not from a table in shared memory,
 // where 32 lanes' lookups fall on the same banks and wait for each other.
 //
-// A CTA asks for its x at its first instruction and lists the call's experts while those loads are
-// in flight: asked for after a unit's weights, x would wait behind every CTA's.
+// GitHub #981: the launch is a programmatic dependent of the one before it, the router's selection. What
+// does not depend on the selection comes before the wait: a CTA asks for its x at its first instruction
+// (asked for after a unit's weights, x would wait behind every CTA's), stages it, clears its list and
+// takes its first ticket while the router runs. The ids, the weights and the slot table are read after
+// the wait. x must be complete before the launch ahead starts: the router's logits let the selection
+// start only after their own wait for x's writer (moe_router.cu).
 //
 // The launch is a persistent grid that takes work units by ticket (moe_decode.cu's scheme: the
 // next ticket fetched one unit ahead, every gate/up ticket before every down ticket, so a down
@@ -57,6 +61,7 @@
 
 #include "moe_decode_common.cuh"
 #include "moe_nvfp4.cuh"
+#include "pdl_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -271,22 +276,25 @@ __device__ __forceinline__ uint32_t e4m3_bf16(uint32_t byte) {
 // number of steps: a selection reads its id and its weight once, and finds its expert's first by an
 // atomic minimum over the experts where build_unique reads every id before it. Every thread takes
 // part, and the caller's next barrier comes before the first read of what it leaves.
+__device__ __forceinline__ void clear_list(Shared &s) {
+  const int i = threadIdx.x;
+  if (i < kExperts) s.first_of[i] = kSelections;
+  if (i < kFirstWords) s.firsts[i] = 0u;
+  if (i < kDecodeMaxUnique) s.unique_sel[i] = 0u;
+  for (int j = i; j < kDecodeMaxUnique * kDecodeMaxTokens; j += kThreads) (&s.unique_w[0][0])[j] = 0.0f;
+}
+
 __device__ __forceinline__ void list_experts(Shared &s, const Params &p) {
   const int i = threadIdx.x;
   const bool selects = i < p.tokens * kTopK;
   int expert = 0;
   float weight = 0.0f;
   if (selects) {
-    expert = p.ids[i];
-    weight = p.weights[i];
+    expert = __ldcg(p.ids + i);
+    weight = __ldcg(p.weights + i);
     check_expert(expert);
+    atomicMin(&s.first_of[expert], i);
   }
-  if (i < kExperts) s.first_of[i] = kSelections;
-  if (i < kFirstWords) s.firsts[i] = 0u;
-  if (i < kDecodeMaxUnique) s.unique_sel[i] = 0u;
-  for (int j = i; j < kDecodeMaxUnique * kDecodeMaxTokens; j += kThreads) (&s.unique_w[0][0])[j] = 0.0f;
-  __syncthreads();
-  if (selects) atomicMin(&s.first_of[expert], i);
   __syncthreads();
   const int first = selects ? s.first_of[expert] : kSelections;
   if (first == i) atomicOr(&s.firsts[i / 32], 1u << (i % 32));
@@ -385,14 +393,16 @@ __global__ void __launch_bounds__(kThreads, 2) nvfp4_decode_kernel(Params p) {
   static_assert(kThreads == 256, "a thread an E4M3 byte");
   const uint32_t scale = e4m3_bf16(threadIdx.x);
   s.scales[threadIdx.x] = scale | scale << 16;
-  list_experts(s, p);
+  clear_list(s);
+  if (threadIdx.x == 0) s.ticket = static_cast<int>(atomicAdd(&p.counters->ticket, 1u));
   stage_x(s, p, x);
+  __syncthreads();
+  ignis::pdl::wait();
+  list_experts(s, p);
   __syncthreads();
   const int n_unique = s.n_unique;
   const int n_gate_up = n_unique * kGuUnits;
   const int n_total = n_gate_up + n_unique * kDnUnits;
-  if (threadIdx.x == 0) s.ticket = static_cast<int>(atomicAdd(&p.counters->ticket, 1u));
-  __syncthreads();
   int ticket = s.ticket;
   __syncthreads();
   while (ticket < n_total) {
@@ -456,7 +466,9 @@ int32_t nvfp4_experts_decode(const char *op, const void *x, uint32_t tokens, con
   p.cap = static_cast<int>(workspace->decode_tokens);
   p.h = reinterpret_cast<__nv_bfloat16 *>(ws + l.decode_h);
   p.acc = reinterpret_cast<long long *>(acc);
-  nvfp4_decode_kernel<<<launch.nvfp4_grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(p);
+  const cudaError_t err = ignis::pdl::launch(nvfp4_decode_kernel, dim3(static_cast<unsigned>(launch.nvfp4_grid)), dim3(kThreads),
+                                             0, static_cast<cudaStream_t>(stream), true, p);
+  if (err != cudaSuccess) return fail(std::string(op) + ": " + cudaGetErrorString(err));
   return check_launch(op);
 }
 

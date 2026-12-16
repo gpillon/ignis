@@ -39,6 +39,10 @@
 // plain launch, as a card below compute capability 9.0 runs it (overlap_case);
 // its old switch IGNIS_FN_HC_OVERLAP_FUSED=0, set at the start, turns it off
 // nowhere.
+// GitHub #981: the overlap route lets the launch behind the mix start before x
+// is written: an FP8 product of x behind each of six mixes in a replayed graph,
+// at 1..8 rows, against the same launches run one at a time, bit for bit
+// (released_case).
 // GitHub #879: from 65 rows, a pending inject inside each wave's norm and, with
 // FP8 projections, the two products with the activation and the reduce in
 // their epilogues, against the route of before (fn_hc_set_prefill_fused off)
@@ -819,6 +823,73 @@ void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ni
 // the captured graph against the eager run; and the launches: per wave of kPrefillFusedRows rows or
 // more three with FP8 projections (the norm, the two products), the inject gone from before the
 // mix, a last wave the decode route takes taking it on its own; below them the route of before.
+// GitHub #981: the mix lets the launch after it start before it has written x. Six mixes of other rows
+// into one x, each followed by a product of x (which loads its weights before its wait), chained in a
+// replayed graph: every product has the bits it has with each launch run on its own.
+void released_case(const ignis::flash_next::HcWeights &dw, int rows, ninfer::DeviceArena &scratch) {
+  constexpr int kCalls = 6;
+  constexpr int kOut = 512;
+  const std::string label = "a product behind the mix, " + std::to_string(rows) + " rows: ";
+  ignis::flash_next::Geometry g;
+  g.streams = kStreams;
+  g.hidden = kHidden;
+  g.hc_rank = kRank;
+  g.rms_norm_eps = static_cast<float>(kEps);
+  std::vector<double> ignored;
+  void *d_w = upload(fp8_payload(kOut, kHidden, 0.1, 90, ignored));
+  const std::size_t entries = static_cast<std::size_t>(rows) * kOut;
+  const std::size_t residual = static_cast<std::size_t>(rows) * kWidth;
+  void *d_hidden = upload(random_bf16(kCalls * residual, 2.0, 91 + static_cast<uint32_t>(rows)));
+  void *d_x = nullptr;
+  float *d_inj = nullptr, *d_out = nullptr;
+  cudaStream_t stream = nullptr;
+  cuda_ok(cudaMalloc(&d_x, static_cast<std::size_t>(rows) * kHidden * 2), "x");
+  cuda_ok(cudaMalloc(&d_inj, static_cast<std::size_t>(rows) * kStreams * 4), "inj");
+  cuda_ok(cudaMalloc(&d_out, kCalls * entries * 4), "out");
+  cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  const auto chain = [&](bool alone) {
+    bool ok = true;
+    for (int c = 0; c < kCalls; ++c) {
+      ok = ok && ignis::flash_next::fn_hc_mix(g, dw, static_cast<uint16_t *>(d_hidden) + c * residual, rows, d_x, d_inj,
+                                              scratch, stream) == 0;
+      if (alone) cuda_ok(cudaStreamSynchronize(stream), "the mix alone");
+      ok = ok && ignis_fp8_linear(d_w, kOut, kHidden, d_x, static_cast<uint32_t>(rows), d_out + c * entries, 1, stream) == 0;
+      if (alone) cuda_ok(cudaStreamSynchronize(stream), "the product alone");
+    }
+    return ok;
+  };
+  const auto read = [&] {
+    std::vector<float> v(kCalls * entries);
+    cuda_ok(cudaMemcpy(v.data(), d_out, v.size() * 4, cudaMemcpyDeviceToHost), "read");
+    return v;
+  };
+  // An upload may return before its last bytes are on the device, and a non-blocking stream waits for none.
+  cuda_ok(cudaDeviceSynchronize(), "the uploads");
+  check(chain(true), label + "one at a time");
+  const std::vector<float> alone = read();
+  for (int c = 1; c < kCalls; ++c) {
+    check(std::memcmp(&alone[c * entries], &alone[(c - 1) * entries], entries * 4) != 0,
+          label + "call " + std::to_string(c) + " differs from the one before it");
+  }
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+  const bool captured = chain(false);
+  cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+  check(captured, label + "captured");
+  cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+  for (int replay = 0; replay < 3; ++replay) {
+    cuda_ok(cudaMemsetAsync(d_out, 0, kCalls * entries * 4, stream), "clear");
+    cuda_ok(cudaGraphLaunch(exec, stream), "launch");
+    cuda_ok(cudaStreamSynchronize(stream), "replay");
+    check(std::memcmp(read().data(), alone.data(), alone.size() * 4) == 0, label + "replay bit for bit");
+  }
+  cuda_ok(cudaGraphExecDestroy(exec), "exec");
+  cuda_ok(cudaGraphDestroy(graph), "graph");
+  cuda_ok(cudaStreamDestroy(stream), "stream");
+  for (void *p : {d_w, d_hidden, d_x, static_cast<void *>(d_inj), static_cast<void *>(d_out)}) cuda_ok(cudaFree(p), "free");
+}
+
 void prefill_case(const ignis::flash_next::HcWeights &dw, const char *format, int rows, int kind,
                   ninfer::DeviceArena &scratch) {
   namespace fn = ignis::flash_next;
@@ -1179,6 +1250,8 @@ int main() {
       overlap_case(dw8, rows, kind, scratch);
     }
   }
+  // What reads x starts under the mix (GitHub #981).
+  for (int rows = 1; rows <= 8; ++rows) released_case(dw8, rows, scratch);
   // GitHub #879: the prefill route's fusions, every kind of call: past the decode route's rows and
   // up to the widest verify round's (the route of before), the first row count that takes them, one
   // wave, a wave and a last wave the decode route takes, one below the fusions' rows, one of them,
