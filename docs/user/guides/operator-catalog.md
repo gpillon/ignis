@@ -139,11 +139,10 @@ and the 16 GB one answers to the other's id, as
 so are `swift-1.5-27b` and `swift-1.5-27b-16g` ([fine-tunes](fine-tunes.md)).
 
 - Two entries of one card class never answer to one id on their catalog's
-  order. From 0.12.0 any number of entries of one class may list the same
+  order. Any number of entries of one class may list the same
   alias where exactly one of them states `default: true`, the class's
   default; the catalog is refused otherwise, naming the entry and the alias,
-  as it is for a `default` on an entry that lists no alias. In 0.11.3 one
-  entry of each class at most listed an alias, and no entry stated `default`.
+  as it is for a `default` on an entry that lists no alias.
   The built-in catalog does so for Qwen4-35B-A3B: its files are listed by
   expert format (`qwen4-35b-a3b-trellis-3bpw`, the 12 GB class's default,
   and `qwen4-35b-a3b-nvfp4`, the 32 GB class's), and the family's name,
@@ -151,7 +150,7 @@ so are `swift-1.5-27b` and `swift-1.5-27b-16g` ([fine-tunes](fine-tunes.md)).
   the card and in it the default. A request
   naming it is served by the loaded model when that model is one of the
   entries that list it.
-- From 0.12.0 the files of one variant may share a name of their own the same
+- The files of one variant may share a name of their own the same
   way, one that is no entry's id and no family's default id: every entry that
   lists it states `default: true` and its `family`, the same one, and the
   name answers as a family's name does, with the largest class that fits the

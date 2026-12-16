@@ -40,7 +40,7 @@ include:
 - **workspaces**: the prefill scratch, sized for the wider of
   `--model-prefill-chunk` and
   [the solo width](../configuration/context-and-speculation.md#the-solo-width),
-  or from 0.12.0 for the prefill chunk alone on an expert model under
+  or for the prefill chunk alone on an expert model under
   [the solo read's loan](../configuration/vram-and-kv-pool.md#the-solo-reads-loan),
   whose expert cache holds what the solo width adds and lends it to each read
   that needs it, and
@@ -50,11 +50,11 @@ include:
   inputs, an FP16 row for each of a chunk's tokens' 8 experts: 64 MiB at its
   2,048-token chunk, and under
   [`--model-prefill-dense-activations fp8`](../configuration/context-and-speculation.md)
-  (the trellis file's default on an RTX 30 or RTX 40 card, from 0.12.0)
+  (the trellis file's default on an RTX 30 or RTX 40 card)
   a chunk's activations in FP8 at its widest input: 8.4 MB at 2,048 tokens, and when
   they run INT8 by INT8 the integer GEMM's split workspace beside them, 128 KiB an SM:
   22.3 MB on the RTX 5090, 4.7 MB on a 36-SM card, which the shared expert's own
-  workspace holds once more, and from 0.12.0 the INT8 copy of the matrix a call
+  workspace holds once more, and the INT8 copy of the matrix a call
   multiplies by, converted by the call itself: 16.8 MB, the largest matrix's, and
   3.2 MB for the shared expert's three); with vision on, the image encoder's workspace shares it and the line is the larger
   of the two (under `--vision-residency host` the encoder's share includes the
@@ -65,7 +65,7 @@ include:
   int8`, the default on an RTX 30 or RTX 40 card), the **dense prefill buffer** (`trellis_dense`): the largest matrix
   decoded to INT8, 89 MB, which every matrix of a prefill chunk is decoded into
   in turn, so it costs the KV pool about that much and no more;
-- on Qwen4-35B-A3B, from 0.12.0, where the hyper-connection mixes read the
+- on Qwen4-35B-A3B where the hyper-connection mixes read the
   prompt INT8 by INT8 (by default on an RTX 30 or RTX 40 card, whatever the
   dense products take, and under
   [`--model-prefill-hc-activations int8`](../configuration/context-and-speculation.md)
@@ -79,8 +79,7 @@ include:
   ([`--model-prefill-dense-format int8`](../configuration/context-and-speculation.md),
   or `auto` on an RTX 30 or RTX 40 card, with 8-bit prompt activations on),
   take nothing on this line: each call converts the copy it multiplies by
-  into the workspaces above (0.12.0-beta.1 held every copy here from load,
-  1.39 GB);
+  into the workspaces above;
 - on Windows, on the 27B's NVFP4 entries on an RTX 50 or RTX PRO
   card, the **TMA descriptor slots** (`tma_descriptors`): 512 bytes for each of a prompt
   chunk's matrix products (247 on the 27B) at every chunk width from 1,024
@@ -122,7 +121,7 @@ include:
 - on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
   (`prefill_graphs`): a prompt chunk with no image runs its layers as one
   captured graph, the same kernels on the same arguments without a launch
-  between each, so the same tokens sooner. From 0.12.0, while the card runs
+  between each, so the same tokens sooner. While the card runs
   one chunk of a long prompt, the host readies the next chunk's graph, so the
   card goes from one chunk to the next without waiting for it. The chunk
   readied is the one the scheduler sends next: under the adaptive solo width
@@ -141,17 +140,14 @@ include:
   at most 8 MiB each at the 2,048-token chunk; the graphs alive at once stay
   within the 24 MiB, so a chunk whose graph would not fit beside the running
   one runs kernel by kernel, and the chunk after it finds its graph ready.
-  From 0.12.0 both are fields: `vram.prefill_graph_slots`
+  Both are fields: `vram.prefill_graph_slots`
   (`--vram-prefill-graph-slots`, 1 or 2, 2 by default) the graphs kept and
   `vram.prefill_graph_exec_bytes` (`--vram-prefill-graph-exec-bytes`, 12 MiB
   by default) each one's planned bytes, the line their product in whole
-  2 MiB pages. From 0.12.0 a load of Qwen4-35B-A3B that drafts with DFlash2
+  2 MiB pages. A load of Qwen4-35B-A3B that drafts with DFlash2
   has the line too: the chunks its drafter's window keeps nothing of, all but the last ones
   before the prompt's end and before each point its state is kept at for reuse,
-  run as graphs, and those last ones kernel by kernel. Up to
-  0.12.0-beta.1, the 0.11 releases included, such a load runs every chunk
-  kernel by kernel and plans no line. 0 on the 27B,
-  whose chunks run as before;
+  run as graphs, and those last ones kernel by kernel. 0 on the 27B;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every
   lane and retained slot (40 MiB each) and its round, or the 27B's MTP head's
   weights (0.45 GB), one call over the widest round in the decode graph's line,
@@ -182,7 +178,7 @@ a larger fixed part leaves the cache the ring's difference. The ring's
 bytes serve the expert cache too while no prefill runs, and go back before the
 next prefill or image encode: one line, used twice
 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
-Qwen4-35B-A3B has the same lines. From 0.12.0 the start's
+Qwen4-35B-A3B has the same lines. The start's
 `ignis.runtime.flash_next_plan` line also names the experts' format,
 `expert_format` (`trellis` or `nvfp4`, as the file stores them), and the bytes
 they all take in it, `expert_bytes`, beside `expert_cache_bytes`, what of them
@@ -207,7 +203,7 @@ every expert and the context the profile or the default gave do not fit
 together, `vram.context_priority` decides which gives way
 ([context or experts](#context-or-experts)); a context you name is planned as
 given.
-From 0.12.0 a file whose routed experts are NVFP4 plans them as a trellis
+A file whose routed experts are NVFP4 plans them as a trellis
 file plans its own: those the card cannot hold stay in host memory, a fixed
 part and an LRU in the cache, the ring two layers of the NVFP4 records outside
 the fixed part, and they pay their share of the shortfall as the priority
@@ -246,7 +242,7 @@ Where the budget holds both only at a shorter context than the profile or the
 default gave, the bytes missing, the shortfall, are paid by the context, by
 the experts or by both, as
 [`vram.context_priority`](../reference/configuration.md#vramcontext_priority),
-0 to 100, says (from 0.12.0):
+0 to 100, says:
 
 - the context pays 100 less the priority, in percent of the shortfall: the
   load lowers it by `model.adapt_context_step` (65,536 tokens), by the fewest

@@ -62,7 +62,7 @@ the tests have passed, joins the two images under one tag and pushes it (ADR
 says the joined image holds both. Both x86-64 hosts build the kernel for `86;120a`, so
 every artifact runs on RTX 30 and RTX 40 cards as well as on Blackwell
 ([Building from source](building.md#other-card-architectures)); the arm64
-build is for `121a`, the DGX Spark alone. From 0.12.0 a third leg of the
+build is for `121a`, the DGX Spark alone. A third leg of the
 Linux job builds x86-64 again for `80;120a`, for cards of compute capability
 8.0: its tarball is named `-archs-80-120a` and published with the others, and
 its image is joined with no other, pushed to each tag with `-archs-80-120a`
@@ -237,8 +237,7 @@ for each part, and the small image's patch count. It records no speed and no
 description of the machine.
 
 The user guide follows the release. `.github/workflows/docs.yml` builds the
-site from the tag and publishes it once the release run has ended, and,
-from 0.12.0, again whenever the release is edited. The edit's run is on the
+site from the tag and publishes it once the release run has ended, and again whenever the release is edited. The edit's run is on the
 tag, and a deployment from a run on a tag of a commit already deployed left
 the guide as it was (#902), so that run builds and starts a run on `main`
 that deploys the tag. 0.11.3's tag holds the earlier workflow: its edited

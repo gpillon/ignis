@@ -83,8 +83,7 @@ stream.
   for the split between the hot set and the LRU,
   [`vram.expert_cache_floor_bytes`](../reference/configuration.md#vramexpert_cache_floor_bytes) and
   [`vram.allow_expert_cache_below_floor`](../reference/configuration.md#vramallow_expert_cache_below_floor)
-  for the 12 GiB floor, not measured, below which a start warns (from 0.12.0;
-  [the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool)), or with the
+  for the 12 GiB floor, not measured, below which a start warns ([the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool)), or with the
   latter off is refused, and [`vram.expert_rebalance`](../reference/configuration.md#vramexpert_rebalance) and its
   settings for the pools' split, and
   [`vram.expert_lend`](../reference/configuration.md#vramexpert_lend) for the
@@ -103,7 +102,7 @@ stream.
   default there and helps only one user or one agent at a time.
 - The load needs about 46-47 GB of available RAM, plus the n-gram table's
   read path ([n-gram cache](../configuration/ngram-cache.md)).
-- Below a 12 GiB expert cache the start warns, from 0.12.0: writing slows
+- Below a 12 GiB expert cache the start warns: writing slows
   roughly in proportion to the bytes the cache lacks. That floor is not
   measured; at a 7.38 GB cache Flash-Next wrote at about half the speed of a
   15.6 GB one, with no collapse

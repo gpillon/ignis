@@ -6,10 +6,9 @@ sidebar:
 ---
 
 The DGX Spark is becoming a card ignis supports
-([#965](https://github.com/gpillon/ignis/issues/965)). From 0.12.0 a release
+([#965](https://github.com/gpillon/ignis/issues/965)). A release
 carries a build for it, **experimental**: one model has been measured on one
-Spark. The 0.11 releases do not run there: they are built for x86-64 and compute
-capabilities 8.6 and 12.0, and the Spark is `aarch64` and 12.1.
+Spark.
 
 |                    | RTX 5090      | DGX Spark (GB10)          |
 |--------------------|---------------|---------------------------|
@@ -23,7 +22,7 @@ is room: models and conversations that a 32 GB card cannot hold.
 
 ## Start it
 
-From 0.12.0 each release, and the `develop` build of every push to `main`, has
+Each release, and the `develop` build of every push to `main`, has
 two builds for the Spark, from one compile. Neither runs on another arm64
 machine.
 
@@ -82,8 +81,8 @@ does not need of its budget holds conversations.
 
 ## What was measured
 
-Qwen4-35B-A3B's trellis file, MTP with 2 drafts (the profile's then; from
-0.12.0 it drafts up to 7 at costs of 0.2, as the 96 GB profile does, not yet
+Qwen4-35B-A3B's trellis file, MTP with 2 drafts (the profile's then; it
+now drafts up to 7 at costs of 0.2, as the 96 GB profile does, not yet
 measured on a Spark), one request at a time, on one Spark, 2026-12-11, with
 `ignis-bench small-card`, one run:
 

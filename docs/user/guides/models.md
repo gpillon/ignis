@@ -15,7 +15,7 @@ needs no sidecar.
 
 The models the server knows how to fetch are its **catalog**
 ([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Eighteen entries
-are built into the binary (fifteen in 0.11.3), fourteen text and image models, three speech models and a
+are built into the binary, fourteen text and image models, three speech models and a
 diarizer, each pinned file by file — byte count and SHA-256 — at a fixed
 revision of its Hugging Face repository:
 
@@ -31,10 +31,10 @@ revision of its Hugging Face repository:
 | `swift-1.5-27b-16g` | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | 12.5 GiB (Swift 1.5 for 16 GB cards) |
 | `qwen3.8-27b-12g` | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis) | 11.9 GiB (the 27B for 12 GB cards, about 2.8 bits per weight) |
 | `qwen3.8-27b-abliterated-12g` | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis) | 11.9 GiB (the [uncensored variant](uncensored.md) for 12 GB cards) |
-| `qwen4-35b-a3b-trellis-3bpw` (an experiment; its id from 0.12.0, `qwen4-35b-a3b` in 0.11.3, now the family's name, which answers with the card's default file) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.7 GiB ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b), one `.ignis` file with its MTP head, vision tower and, from 0.12.0, DFlash2 drafter) |
-| `qwen4-35b-a3b-nvfp4` (from 0.12.0; the default file `qwen4-35b-a3b` answers with on a Blackwell card of 32 GB or more, a DGX Spark aside) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | 31.3 GiB (Qwen4-35B-A3B's [NVFP4 file](../concepts/models-and-artifacts.md#its-two-files), one `.ignis` file with its MTP head, vision tower and DFlash2 drafter) |
-| `qwen4-35b-a3b-abliterated-trellis-3bpw` (from 0.12.0, an experiment; the file `qwen4-35b-a3b-abliterated` answers with on every card but a Blackwell one of 32 GB or more) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis) | 25.7 GiB (Qwen4-35B-A3B's [uncensored file](uncensored.md#qwen4-35b-a3b), one `.ignis` file with the trellis file's MTP head, vision tower and DFlash2 drafter) |
-| `qwen4-35b-a3b-abliterated-nvfp4` (from 0.12.0, an experiment; the file `qwen4-35b-a3b-abliterated` answers with on a Blackwell card of 32 GB or more) | [`gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis) | 31.3 GiB (Qwen4-35B-A3B's [uncensored file](uncensored.md#qwen4-35b-a3b) with NVFP4 experts, one `.ignis` file with the same three parts) |
+| `qwen4-35b-a3b-trellis-3bpw` (an experiment; `qwen4-35b-a3b` is the family's name, which answers with the card's default file) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.7 GiB ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b), one `.ignis` file with its MTP head, vision tower and DFlash2 drafter) |
+| `qwen4-35b-a3b-nvfp4` (the default file `qwen4-35b-a3b` answers with on a Blackwell card of 32 GB or more, a DGX Spark aside) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | 31.3 GiB (Qwen4-35B-A3B's [NVFP4 file](../concepts/models-and-artifacts.md#its-two-files), one `.ignis` file with its MTP head, vision tower and DFlash2 drafter) |
+| `qwen4-35b-a3b-abliterated-trellis-3bpw` (an experiment; the file `qwen4-35b-a3b-abliterated` answers with on every card but a Blackwell one of 32 GB or more) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-abliterated-ignis) | 25.7 GiB (Qwen4-35B-A3B's [uncensored file](uncensored.md#qwen4-35b-a3b), one `.ignis` file with the trellis file's MTP head, vision tower and DFlash2 drafter) |
+| `qwen4-35b-a3b-abliterated-nvfp4` (an experiment; the file `qwen4-35b-a3b-abliterated` answers with on a Blackwell card of 32 GB or more) | [`gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-abliterated-ignis) | 31.3 GiB (Qwen4-35B-A3B's [uncensored file](uncensored.md#qwen4-35b-a3b) with NVFP4 experts, one `.ignis` file with the same three parts) |
 | `qwen3-asr-1.7b` | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 1.5 GiB (the [speech model](../api/transcriptions.md), `speech.model: auto`: a Q4_K_M decoder and a Q8_0 audio encoder) |
 | `qwen3-asr-1.7b-q8` | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 2.3 GiB (the same with a Q8_0 decoder) |
 | `qwen3-asr-0.6b` | [`gpillon/Qwen3-ASR-0.6B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis) | 0.9 GiB (the smaller speech model, for a weak CPU) |
@@ -73,7 +73,7 @@ another, and `ignis-server model download <id>` fetches it like any entry.
 Each entry states the smallest **card class** it loads on
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md)): 32 GB,
 the RTX 5090's class, 16 GB, or, for
-`qwen3.8-27b-12g`, `qwen3.8-27b-abliterated-12g` and from 0.12.0
+`qwen3.8-27b-12g`, `qwen3.8-27b-abliterated-12g` and
 `qwen4-35b-a3b-trellis-3bpw` (checked on an sm_86 card, correctness only,
 not yet verified on a card below 24 GB), 12 GB
 for a built-in text or image model, none for the speech models and the
@@ -82,7 +82,7 @@ diarizer;
 each entry on every card, by its class and generation.
 On a card of a smaller class (16 or 24 GB, and the 12 GB class,
 below 14 GiB, where every built-in entry but the two `-12g` entries is above
-it; from 0.12.0 every card of these classes loads the Qwen4-35B-A3B trellis
+it; every card of these classes loads the Qwen4-35B-A3B trellis
 file),
 the server refuses an entry above it before unloading or fetching
 anything: a switch to it and a request naming it are answered
@@ -126,7 +126,7 @@ RTX 3090 or RTX 4090, `qwen3.8-27b`, `qwen3.8-27b-abliterated` and
 `swift-1.5-27b` are served by their 16 GB entries through their aliases (on a
 12 GB RTX 30 or 40 card, `qwen3.8-27b` and
 `qwen3.8-27b-abliterated` by their 12 GB entries, which state no generation
-either), from 0.12.0 `qwen4-35b-a3b` loads its trellis file, which states
+either), `qwen4-35b-a3b` loads its trellis file, which states
 none (checked on an sm_86 card, correctness only), and an entry no alias serves is
 refused as for the class, with
 `409 model_above_gpu_generation`: a switch to it, a request naming it, a start

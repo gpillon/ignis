@@ -13,8 +13,7 @@ defaults are the ones measured on the owner's own cards.
    systems it runs on, and what it deliberately does not do; then
    **[Why ignis](../why-ignis/index.mdx)**, what sets it apart, with its numbers.
 2. **[Install](../start/install.md)** — the container image or a release
-   archive, and what each needs from the host: the NVIDIA driver, and for a
-   Linux archive before 0.12.0 the CUDA runtime. Or let the coding agent you already use do it:
+   archive, and what each needs from the host: the NVIDIA driver. Or let the coding agent you already use do it:
    [Install with a coding agent](../start/install-with-an-agent.md).
 3. **[Quick start](../start/quick-start.md)** — one command to a running
    server, the Playground in the browser, one request with curl.

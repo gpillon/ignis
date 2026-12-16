@@ -26,14 +26,14 @@ Git for Windows' `usr\bin` on `PATH`). `make` alone lists every target.
 | `make test-machine-local` | The test targets `mk/machine-local-tests.txt` lists, which read a fixture only the owner's machine holds and skip on CI, run for real; once per release, before the tag ([Cutting a release](releases.md)). CPU only, no GPU lock; it ends with the skip lines the tests printed. |
 | `make grammar-venv` | The Python venv at `.scratch/grammar-venv` with the independent JSON Schema validator the structured-output tests check every served answer with. Without it those checks are skipped, saying so; CI installs it, and there a missing one fails them. |
 | `make gpu-status` / `gpu-guard` / `gpu-profile` | Who holds the card, the GPU lock's holder among it / refuse when it is held / the explicit GPU test profile, whole or only the tests it is given. |
-| `make gpu-profile-quick` | The GPU test profile's quick tier (from 0.12.0): the GPU tests a change's areas need, against `GPU_QUICK_BASE` (`main`), and one served canary per model family; `DRY_RUN=1` prints what it would run. |
-| `make gpu-profile-minimal` | The GPU test profile's minimal tier (from 0.12.0): the canaries, one representative test file per area the change touches and, within a 15-minute budget, the test files it changes: measured, about 30 minutes at most (40 for a change to every area's kernel files), unmeasured files and start-up on top; the same variables. |
-| `make target-sweep` | From 0.12.0: the stale copies of the test and bin executables in the worktree's target (`deps/` under `CARGO_TARGET_DIR` and the triple), deleted: of each unit, every copy but the newest, with its `.pdb` and its other files, and the incremental directories of the units a later compile replaced; one line says the files and directories removed and the GB freed. `DRY_RUN=1` names them and deletes nothing. CPU only, no lock. |
+| `make gpu-profile-quick` | The GPU test profile's quick tier: the GPU tests a change's areas need, against `GPU_QUICK_BASE` (`main`), and one served canary per model family; `DRY_RUN=1` prints what it would run. |
+| `make gpu-profile-minimal` | The GPU test profile's minimal tier: the canaries, one representative test file per area the change touches and, within a 15-minute budget, the test files it changes: measured, about 30 minutes at most (40 for a change to every area's kernel files), unmeasured files and start-up on top; the same variables. |
+| `make target-sweep` | The stale copies of the test and bin executables in the worktree's target (`deps/` under `CARGO_TARGET_DIR` and the triple), deleted: of each unit, every copy but the newest, with its `.pdb` and its other files, and the incremental directories of the units a later compile replaced; one line says the files and directories removed and the GB freed. `DRY_RUN=1` names them and deletes nothing. CPU only, no lock. |
 | `make gpu-run CMD="…"` | One sh line under the GPU lock, for GPU work no other target runs (an example run in process, a server started by hand for a bench): waits for the lock up to `GPU_LOCK_WAIT` seconds, runs the guard, then the command as written (`$HOME` reaches sh, not make). |
 | `make bench-round-arms ROUND_ARMS_BASELINE=…` | The 27B's decode rounds served, a baseline release `ignis-server` against this tree's, under the GPU lock: the bench starts each leg's server itself, legs mirrored, and prints a table that flags a slower round or a text that differs (`ROUND_ARMS_BATCH`: `drafts15`, `drafts7` or `plain`; [`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-rounds-served-executable-against-executable-github-778)). |
 | `make bench-overtake` | The overtake share's scenario against the server `make start` runs: a ~120K-token prompt with an image, a short conversation with one tool call the bench plays itself, two neighbours (one too big to overtake, one short), at share 0 and at the configured one (`OVERTAKE_SHARE=…` names another; changed through `/v1/config` with a reload, then put back as the config file held it, a key it did not hold removed). It prints the times and flags a long prompt slowed beyond the share or a short conversation that did not improve. A request refused `503 engine_full` is resent after its `Retry-After`, as a client resends it, and its time holds the wait (`*` in the table). The server holds the GPU lock, so the bench takes none; for a 16 GB run start the server under the profile (`make start ARGS='--profile rtx-16gb'`) and run the same target ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-overtake-share-scripted-github-776)). |
 | `make bench-expert-cache MODEL=flash-next` | Flash-Next's expert cache levers off and on at `EXPERT_CACHE_LOAD=16gb` (a 16 GB card's budget) or `32gb` (the `rtx5090` profile, MTP at two drafts; `EXPERT_CACHE_CORPUS=<bank.ids>` names the token bank `g3` cuts its prompts from, which `32gb` requires), under the GPU lock: the bench launches the load itself once a pass, switches each arm through `/v1/config` with a reload and reads it back, runs `small-card` (on `32gb` `g3` too) and a greedy capture an arm, and prints a table that flags what misses the spec's thresholds. `EXPERT_CACHE_ARGS=--off-only` runs the off arm alone, on a build with or without the levers, for `ignis-bench expert-cache compare`. Needs about 41 GiB of free host RAM ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-expert-cache-levers-scripted-github-787)). |
-| `make bench-qwen4-compare MODEL=qwen4-35b-a3b ARTIFACT=… QWEN4_BASELINE=…` | Two builds of the server compared on Qwen4-35B-A3B, under the GPU lock: each started twice for each way of drafting, in mirrored order, with requests of code, JSON, conversation and prose, long prompts, and recorded agent requests at temperature 0 and 1. It prints which build writes faster and answers sooner, with how far apart each build's starts were, where the time of each goes, from the server's own clock and a start under Nsight Systems, the room each load planned for conversations, its KV pool, the host RAM each load pinned, its expert pool among it, and what a short request waits while a 65,536-token prompt is read. `QWEN4_COMPARE_ARGS='--candidate-artifact …'` gives a build an artifact of its own, two files of one model on one server. Without `QWEN4_BASELINE` it measures this tree's build alone. The last build is also started with `--speed-options on`, as a build of its own, and `QWEN4_COMPARE_ARGS=--exact-only` leaves that out; `QWEN4_COMPARE_ARGS=--16gb` runs a 16 GB card's plan (the RTX 5060 Ti 16 GB's budget less its CUDA context plus this host's, at 262,144 tokens on 4 lanes), `--12gb` a 12 GB card's (the RTX 5070's budget, at 262,144 tokens on 4 lanes and a 4,096-token chunk), `--candidate-arg --model-prefill-chunk-solo --candidate-arg auto` runs the candidate at its own solo width where every start pins it to the chunk, `--solo-widths 2048,4096,8192` starts each build at each solo width as a build of its own, the start under Nsight Systems reads a cold 16,384- and 65,536-token prompt alone (`--read-tokens`) and the tables give each read stage by stage (the router, expert management, the expert copies, the QSA indexer and sparse attend, the GDN layers, and the card idle on copies apart from idle with nothing in flight), projected onto the RTX 5060 Ti 16 GB, `--baseline-env IGNIS_<KEY>=<value>` gives one build a measurement switch, and (from 0.12.0) the long prompts are windows of a bank of ignis's own source and docs at one commit, committed with the bench, `QWEN4_COMPARE_ARGS='--prompts synthetic'` taking the filler generator's words instead, with the expert bytes each read moved per prompt token beside the recorded agent requests' ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#two-builds-compared-on-qwen4-35b-a3b-scripted-github-811)). |
+| `make bench-qwen4-compare MODEL=qwen4-35b-a3b ARTIFACT=… QWEN4_BASELINE=…` | Two builds of the server compared on Qwen4-35B-A3B, under the GPU lock: each started twice for each way of drafting, in mirrored order, with requests of code, JSON, conversation and prose, long prompts, and recorded agent requests at temperature 0 and 1. It prints which build writes faster and answers sooner, with how far apart each build's starts were, where the time of each goes, from the server's own clock and a start under Nsight Systems, the room each load planned for conversations, its KV pool, the host RAM each load pinned, its expert pool among it, and what a short request waits while a 65,536-token prompt is read. `QWEN4_COMPARE_ARGS='--candidate-artifact …'` gives a build an artifact of its own, two files of one model on one server. Without `QWEN4_BASELINE` it measures this tree's build alone. The last build is also started with `--speed-options on`, as a build of its own, and `QWEN4_COMPARE_ARGS=--exact-only` leaves that out; `QWEN4_COMPARE_ARGS=--16gb` runs a 16 GB card's plan (the RTX 5060 Ti 16 GB's budget less its CUDA context plus this host's, at 262,144 tokens on 4 lanes), `--12gb` a 12 GB card's (the RTX 5070's budget, at 262,144 tokens on 4 lanes and a 4,096-token chunk), `--candidate-arg --model-prefill-chunk-solo --candidate-arg auto` runs the candidate at its own solo width where every start pins it to the chunk, `--solo-widths 2048,4096,8192` starts each build at each solo width as a build of its own, the start under Nsight Systems reads a cold 16,384- and 65,536-token prompt alone (`--read-tokens`) and the tables give each read stage by stage (the router, expert management, the expert copies, the QSA indexer and sparse attend, the GDN layers, and the card idle on copies apart from idle with nothing in flight), projected onto the RTX 5060 Ti 16 GB, `--baseline-env IGNIS_<KEY>=<value>` gives one build a measurement switch, and the long prompts are windows of a bank of ignis's own source and docs at one commit, committed with the bench, `QWEN4_COMPARE_ARGS='--prompts synthetic'` taking the filler generator's words instead, with the expert bytes each read moved per prompt token beside the recorded agent requests' ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#two-builds-compared-on-qwen4-35b-a3b-scripted-github-811)). |
 | `make bench-qwen4 MODEL=qwen4-35b-a3b ARTIFACT=…` | Qwen4-35B-A3B measured on the card, under the GPU lock: decode and time to first token with speculation off and on, at one lane and at several; a request near its 1,048,576-token context, or the longest the card holds; and a simulated 16 GB card. The bench launches each load itself, with the MTP companion beside the artifact, prints one table and names the profile defaults that follow from it. It starts nothing while another process uses the card, and names that process ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#qwen4-35b-a3b-measured-scripted-github-807)). |
 | `make watch CUDA=0` | Rebuild + restart on every Rust change (cargo-watch); `CUDA=1` runs it under the GPU lock. |
 | `make clean` / `distclean` | This profile's binary / everything. |
@@ -42,7 +42,7 @@ Knobs go on the command line (`make dev CUDA=0 PROFILE=dev`,
 `make dev-ui SPEC=off MAX_CONTEXT=40960`) or in an untracked `local.mk`
 (`local.mk.example`). `make config` prints what is in force.
 
-From 0.12.0 one `local.mk` serves the whole clone: the main checkout's, which
+One `local.mk` serves the whole clone: the main checkout's, which
 `make` in any worktree of it reads too (found through git's common
 directory). A worktree's own `local.mk` is read first, and the environment and
 the command line win over both, as long as each knob is set with `?=`, as
@@ -68,7 +68,7 @@ on a source that names one machine's path (`crates/server/tests/server_cpu/machi
 (`mk/gpu-profile-paths.txt`) are set, and otherwise ends naming them, before
 it builds or takes the GPU lock.
 
-From 0.12.0, the GPU profile (`gpu-profile`, `gpu-profile-quick`,
+The GPU profile (`gpu-profile`, `gpu-profile-quick`,
 `gpu-profile-minimal`) also checks the machine just before it takes the GPU
 lock: tests that load Flash-Next through the server need its experts and the
 rest of its load in available RAM, about 37 to 41 GiB with the 4 GiB the load
@@ -80,7 +80,7 @@ much: close what holds the memory or free the disk, and run again.
 `RUN_SHORT=1` runs it anyway, and those files fail. `DRY_RUN=1` prints the
 same verdict.
 
-From 0.12.0 the GPU profile also deletes the stale copies of the test
+The GPU profile also deletes the stale copies of the test
 executables its builds relinked: cargo never deletes an old artifact, so after
 `main` moves under a warm worktree each test executable's old copy stays in
 the target's `deps/` beside the new one, with its `.pdb`, and the target
@@ -96,7 +96,7 @@ does it by hand (`DRY_RUN=1` first, to see what would go). A copy of the same
 test under another hash counts as stale whatever built it: it relinks at the
 next run that needs it.
 
-From 0.12.0 the GPU profile builds with `CARGO_INCREMENTAL=0`, unless your
+The GPU profile builds with `CARGO_INCREMENTAL=0`, unless your
 environment sets `CARGO_INCREMENTAL`, whose value it keeps: a profile's build
 is one-shot, so cargo's incremental state buys it nothing, and a GPU
 worktree's grew to about 180 GB and filled the disk.
@@ -202,7 +202,7 @@ files that define the named tests, and the run ends with each test binary's
 time and model loads beside the stages'. The Linux script has had no run on a real
 card yet, only its selftest on stand-ins (`mk/linux/gpu-profile-selftest.sh`).
 
-From 0.12.0, `make gpu-profile-quick` runs the profile's quick tier: the GPU
+`make gpu-profile-quick` runs the profile's quick tier: the GPU
 test files `mk/gpu-tests.txt` lists as `quick` whose areas the diff touches,
 the diff taken against the merge base of `GPU_QUICK_BASE` (`main`) and `HEAD`
 with the working tree's changes and untracked files, one served canary per
@@ -226,7 +226,7 @@ the preflight and the marker, the switches of `GPU_PROFILE_ARGS` included. On
 Linux the script's `--quick` runs the same plan, building under the lock as the
 whole profile does there.
 
-From 0.12.0, `make gpu-profile-minimal` runs the minimal tier, with the same
+`make gpu-profile-minimal` runs the minimal tier, with the same
 variables and dry run: the canaries, the one representative file the manifest
 names for each area the diff touches (every area's, for a change to the
 engine's shared core), the test files the diff changes, and of the op tests

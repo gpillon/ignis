@@ -61,7 +61,7 @@ as the sampler would have drawn it, whatever the drafter proposed.
   the sampler picks another one: on recorded agent turns at temperature 1, 18
   percent of first drafts.
 - **The sampled draft** (`--spec-draft-rule sampled`, the default, the
-  27B's DFlash2 and, from 0.12.0, Qwen4-35B-A3B's MTP head on its
+  27B's DFlash2 and Qwen4-35B-A3B's MTP head on its
   [draft vocabulary](#the-draft-vocabulary)). The drafter draws d from its own distribution q over its 16
   candidates, at 0.9 times the request's temperature and top-p 0.95, and the
   round takes it with probability min(1, p(d)/q(d)). When it refuses, the
@@ -479,14 +479,14 @@ model's `.ignis` file, so the catalog's download brings it with the model; a
 `.ninfer` artifact of the model takes it from a companion container beside it,
 `qwen4_35b_a3b_mtp_3p0-v2.ninfer`.
 
-Until 0.12.0 the `rtx5090` profile turned it on at 2 draft tokens. On that card a request
+At 2 draft tokens, on the RTX 5090, a request
 alone writes 1.23 (prose) to 1.69 (code) times as fast as with speculation off,
 about 370 to 505 tokens a second against 300. Recorded agent requests write 1.45
 to 1.56 times as fast, and four requests at once 1.08 to 1.12 times
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)).
 With all eight lanes busy it drafts nothing.
 
-From 0.12.0 the catalog's four Qwen4-35B-A3B files hold the head Qwen
+The catalog's four Qwen4-35B-A3B files hold the head Qwen
 published later (its revision `c93e56b8`), the rest of each file as it was
 ([GitHub #972](https://github.com/gpillon/ignis/issues/972)). It is taken
 about as often at its fourth draft as at its second, where the earlier head's
@@ -497,7 +497,7 @@ agent requests at 450 to 490
 A file downloaded before keeps loading, with the earlier head; to get the new
 one, download the model again.
 
-From 0.12.0 every built-in profile lets the head draft up to 7 tokens a round,
+Every built-in profile lets the head draft up to 7 tokens a round,
 and prices a verified column and a step of its chain at 0.2 of a round each
 (`spec.draft_column_cost` and `spec.draft_step_cost`, below): at the measured
 0.075 and 0.05 a window of 7 drafted past what is taken on prose and
@@ -539,8 +539,8 @@ DFlash2 here is the model publisher's drafter, converted to NVFP4 by ignis, in a
 file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`,
 the `dflash2` part of a `.ignis` file that holds it, or, beside a `.ignis` file
 that does not, `qwen4_35b_a3b.dflash2.ignis`, which adds the part to it
-([a part that comes later](models-and-artifacts.md#a-ignis-model)). From
-0.12.0 both of the catalog's files, `qwen4-35b-a3b-nvfp4` and
+([a part that comes later](models-and-artifacts.md#a-ignis-model)). Both of
+the catalog's files, `qwen4-35b-a3b-nvfp4` and
 `qwen4-35b-a3b-trellis-3bpw`, hold it as their `dflash2` part, so a download
 brings the drafter and DFlash2 drafts with nothing beside it
 ([its two files](models-and-artifacts.md#its-two-files)). 0.11.3's trellis file
@@ -640,7 +640,7 @@ which takes 1.9 tokens a round of them, at 266 tokens a second, against 339 at
 2 drafts a round. `--spec-draft-column-cost` is that
 cost of a column, as a share of a round that verifies none (`0.075` measured
 there, and again on 0.11.3's faster rounds); `0` verifies the whole window
-every round, as before. From 0.12.0 the built-in profiles set `0.2`, the MTP
+every round, as before. The built-in profiles set `0.2`, the MTP
 head's ([above](#mtp-for-qwen4-35b-a3b)), and DFlash2 wrote no slower
 at it on the RTX 5090, whole or held to 16 GB, verifying fewer drafts a round
 ([finding](../../findings/2026-12-15-qwen4-35b-a3bs-dflash2-at-the-mtp-heads-column-cost.md)). The text is the
@@ -651,7 +651,7 @@ same as with drafting off, and the same on every run
 The length goes with the drafts a conversation carries, so one that comes back
 verifies what it would have.
 
-**A request that samples draws the head's drafts.** From 0.12.0, at a
+**A request that samples draws the head's drafts.** At a
 temperature above 0, each draft is drawn from the head's own distribution over
 its best tokens of the draft vocabulary, 16 at most, and taken by the ratio of the
 model's probability to the head's
@@ -686,7 +686,7 @@ DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
 window every round.
 
 **How to choose.** On the RTX 5090 the head writes recorded agent requests
-faster than DFlash2, from 0.12.0 585 tokens a second against 396 at the
+faster than DFlash2, 585 tokens a second against 396 at the
 profiles' costs ([finding](../../findings/2026-12-15-qwen4-35b-a3bs-dflash2-at-the-mtp-heads-column-cost.md)), 443 against 387 with the earlier head
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)),
 so it is the default: an agent's answers are mostly tool calls and their

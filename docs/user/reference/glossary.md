@@ -65,7 +65,7 @@ is unloaded or fetched. See [models and artifacts](../concepts/models-and-artifa
 and [profiles](../concepts/profiles.md).
 
 **Catalog.** The models the server knows how to fetch: eighteen entries built
-into the binary from 0.12.0, fourteen text and image models, three speech
+into the binary, fourteen text and image models, three speech
 models and a diarizer,
 pinned file by file, plus any an operator adds. See
 [models and artifacts](../concepts/models-and-artifacts.md) and
@@ -78,7 +78,7 @@ pinned file by file, plus any an operator adds. See
 rounds run between chunks. See
 [how ignis serves a request](../concepts/how-ignis-serves.md).
 
-**Class default.** From 0.12.0, the one catalog entry of a card class that
+**Class default.** The one catalog entry of a card class that
 states `default: true` among the entries of that class answering to one id:
 the file a *family name* loads on a card of the class. See
 [operator catalog](../guides/operator-catalog.md).
@@ -174,7 +174,7 @@ shape of a DFlash2 load past 7 drafts, on the *base shape*'s buffers. See
 Qwen-Image-2.1), read from the artifact's header. Several artifacts can share one
 family. See [models and artifacts](../concepts/models-and-artifacts.md).
 
-**Family name.** From 0.12.0, a model's own id that no catalog entry has, which
+**Family name.** A model's own id that no catalog entry has, which
 each of its files answers to: `qwen4-35b-a3b` loads the card's *class
 default*, the NVFP4 file on a Blackwell card of 32 GB or more and the trellis
 file on any other card of 12 GB or more, and a request naming it is served by whichever of

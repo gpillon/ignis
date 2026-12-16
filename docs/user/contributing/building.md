@@ -42,8 +42,8 @@ which `crates/*/build.rs` link. The PowerShell script imports the MSVC
 environment itself, so no developer prompt is needed. In a shell that already
 has one (`cl.exe` on `PATH`) it uses that environment as it is, so a toolchain
 the Visual Studio installer does not list builds too. It finds `ninja.exe` on
-`PATH`, or, from 0.12.0, in the directory `IGNIS_NINJA_DIR` names (`make`
-exports it from `local.mk`). From 0.12.0 the environment it imports ends with
+`PATH`, or in the directory `IGNIS_NINJA_DIR` names (`make`
+exports it from `local.mk`). The environment it imports ends with
 it: a session that runs it, as the GPU profile does, gets its own back, so a
 cargo run after it sees the `VCINSTALLDIR` and `VSCMD_ARG_TGT_ARCH` one before
 it saw (two variables in the build fingerprints of the C dependencies,
@@ -80,12 +80,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File kernel\build.ps1
 
 `86;120a` adds Ampere (RTX 30). The sm_86 machine code also runs on Ada
 (RTX 40), and `89;120a` adds Ada alone. `80;120a` adds compute capability
-8.0, which from 0.12.0 the catalog reads as Ampere; its sm_80 code also runs on
+8.0, which the catalog reads as Ampere; its sm_80 code also runs on
 the RTX 30 and RTX 40, outside the full-rate rule below, which reads sm_86
-code alone. From 0.12.0 the release builds the Linux tarball and the image
+code alone. The release builds the Linux tarball and the image
 for `80;120a` too, beside the `86;120a` ones and apart from them
 ([Install](../start/install.md)): nvcc compiles the same kernels to more
-instructions for sm_80 than for sm_86, so the two lists are not one build. From 0.12.0 `.github/workflows/image-architectures.yml` builds
+instructions for sm_80 than for sm_86, so the two lists are not one build. `.github/workflows/image-architectures.yml` builds
 and publishes the container image for a list the release does not build, or
 for a branch before it is merged, as
 `ghcr.io/gpillon/ignis:archs-<list>` (the list's `;` as `-`): run by hand with
@@ -104,7 +104,7 @@ translation unit.
 
 **Releases are built for `86;120a`**, on Windows and on Linux, the container
 image included: `.github/workflows/release.yml` sets the variable for both
-builds. From 0.12.0 the arm64 Linux archive and image are built for `121a`, the
+builds. The arm64 Linux archive and image are built for `121a`, the
 DGX Spark's, and held to it in the same way. Before packaging, `mk/cuda-build-check.sh` reads each binary
 (`ignis-server`, `ignis-bench`, `ignis-artifact-inspect`) and refuses one that
 carries no machine code for an architecture of the list, or for 8.6 or 12.0,
@@ -180,7 +180,7 @@ bare `cargo build` or `cargo test` on Linux needs
 `CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu` in the environment; `make` passes
 `--target` itself and needs nothing.
 
-From 0.12.0 the `dev` and `test` profiles, which `cargo test`, the GPU profile
+The `dev` and `test` profiles, which `cargo test`, the GPU profile
 and `make build PROFILE=dev` build with, keep line tables only
 (`debug = "line-tables-only"` in the root `Cargo.toml`) in place of full
 debuginfo; the release profile is unchanged. A panic and a backtrace still

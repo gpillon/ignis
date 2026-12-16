@@ -440,9 +440,7 @@ config_group! {
         /// card's capability, FP8 on compute capability 12.0 (the RTX 50 and
         /// RTX PRO cards) and INT8 below it; `fp8` and `int8` force one.
         /// INT8 runs on every card, each call on an INT8 copy of its matrix
-        /// it converts first, in the prefill workspace (0.12.0-beta.1 held
-        /// every copy from load, 1.39 GB on the VRAM plan's `trellis_dense`
-        /// line); `fp8` is refused by
+        /// it converts first, in the prefill workspace; `fp8` is refused by
         /// the load on a card below compute capability 12.0, by name. With
         /// 8-bit dense activations off the field changes nothing; the
         /// hyper-connection mixes take their own, `prefill_hc_activations`.
@@ -481,13 +479,9 @@ config_group! {
         /// BF16 KV a read's first span is `prefill_chunk`.
         prefill_solo_wait_ms: Millis = super::DEFAULT_SOLO_WAIT_MS, between(1, 60_000), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
-        /// Read by no load from 0.12.0: in 0.12.0-beta.1, under the `auto`
-        /// solo width on Qwen4-35B-A3B, the widest span a read took before
-        /// it had timed one wider than `prefill_chunk`, in percent of
-        /// `prefill_chunk`, which let a span run past
-        /// `prefill_solo_wait_ms` on a card whose compute binds. The spans'
-        /// times alone set the width now; the field is accepted so a
-        /// configuration that names it still starts.
+        /// Read by no load: the spans' times alone set Qwen4-35B-A3B's
+        /// `auto` solo width. The field is accepted so a configuration that
+        /// names it still starts.
         prefill_chunk_solo_wait: Percent = super::RETIRED_SOLO_FALLBACK_PERCENT, at_least(100), QWEN4_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// The percent of the model's time decoding lanes keep while a prompt

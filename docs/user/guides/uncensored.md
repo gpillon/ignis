@@ -8,7 +8,7 @@ sidebar:
 `qwen3.8-27b-abliterated` is the 27B with the
 [huihui-ai abliteration](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated)
 applied. **It does not refuse**, so put the guardrails in the tool layer.
-From 0.12.0 Qwen4-35B-A3B has uncensored files too, an experiment admitted
+Qwen4-35B-A3B has uncensored files too, an experiment admitted
 on a smaller check: [Qwen4-35B-A3B](#qwen4-35b-a3b), below.
 
 It comes as three artifacts, one for each card class, and a client names the
@@ -175,7 +175,7 @@ detail:
 
 ## Qwen4-35B-A3B
 
-From 0.12.0. `qwen4-35b-a3b-abliterated` is
+`qwen4-35b-a3b-abliterated` is
 [Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) converted
 from the
 [huihui-ai abliteration](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated)
@@ -230,7 +230,7 @@ load, its profiles, its memory and its limits are the trellis file's.
   weights; the model verifies every draft, so a mismatch can only lower how
   many drafts it accepts, which was not measured. The abliterated checkpoint
   carries the original's newer MTP head (its revision `c93e56b8`, byte for
-  byte), and from 0.12.0 every Qwen4-35B-A3B file holds that head
+  byte), and every Qwen4-35B-A3B file holds that head
   ([GitHub #972](https://github.com/gpillon/ignis/issues/972)): a file
   downloaded before keeps loading, with the head of `849378c8`.
 - **Its own weights id** gives it its own content hash, so state retained

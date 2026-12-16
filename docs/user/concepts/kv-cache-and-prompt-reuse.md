@@ -119,15 +119,14 @@ or refuses an admission, and in KV-RAM it is discarded before any evicted live
 sequence. It goes only for a request it can let in: one that has to wait
 anyway, behind work ranked above it or for a sequence that cannot move yet,
 leaves it on the device for the requests that reuse it, and so does a prompt
-head that has no room to come back from KV-RAM. From 0.12.0 it goes only for
+head that has no room to come back from KV-RAM. It goes only for
 pages, too, since it holds no place for a sequence: when the device already
 holds as many sequences as it can, a request that needs a place for its own
 takes one from a lower-ranked request reading its state back from KV-disk
 where that and retained state make all its room, and otherwise moves a
 lower-ranked sequence first, giving up retained state only for the pages it
-still lacks after that move (0.11.3 gave the retained state up before the
-move). A move that starts and then fails can still cost it. From 0.12.0
-retained state the device gives up for a request moves into KV-RAM only
+still lacks after that move. A move that starts and then fails can still cost
+it. Retained state the device gives up for a request moves into KV-RAM only
 beside the room of a sequence that request moves there, and is dropped where
 that leaves it none ([KV-disk](../configuration/kv-disk.md) has the cost). On
 the device, prompt checkpoints go before retained prefixes, the

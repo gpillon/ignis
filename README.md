@@ -72,7 +72,7 @@ https://github.com/user-attachments/assets/ed4eab53-6a9e-4f5b-b37c-226fcc0784a7
 Ignis is a deliberately specialized engine: **one model family, NVIDIA RTX
 cards**. It gives up generality and takes back speed. It loads an NVFP4
 Qwen3.8-27B onto a single Blackwell card — an **RTX 5090** or an **RTX PRO
-6000**, both compute capability 12.0 ([the DGX Spark](docs/user/guides/dgx-spark.md) has an experimental build from 0.12.0) — serves streaming and non-streaming
+6000**, both compute capability 12.0 ([the DGX Spark](docs/user/guides/dgx-spark.md) has an experimental build) — serves streaming and non-streaming
 completions over the OpenAI v1 API, and is shaped around the workload a
 developer actually produces — *one main agent plus a handful of subagents
 hitting the same card at once*. Eight resident decode lanes run as one
@@ -110,7 +110,7 @@ Lovelace card (sm_89)
 12 GB, the RTX 3080 Ti) runs the 27B from its 12 GB entry, on one lane. The releases
 are built for compute capabilities 8.6 and 12.0, so RTX 30 and RTX 40 cards run
 them. The NVFP4 builds, Flash-Next and the image model load on Blackwell
-alone, on a card of 32 GB or more; Qwen4-35B-A3B loads from 0.12.0 on a card
+alone, on a card of 32 GB or more; Qwen4-35B-A3B loads on a card
 of 12 GB or more of every generation the release builds for, part of its
 experts in host RAM below 24 GB, checked on an sm_86 card (correctness only)
 and not yet verified on a card below 24 GB
@@ -464,8 +464,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
   last seconds to decode. Up to four sessions (`speech.max_sessions`), served
   ahead of the queued clips. See
   [live transcription](docs/user/api/realtime-transcription.md).
-- **Requirements.** A CPU with AVX2 (Haswell, 2013, or later) on x86-64 — from
-  0.12.0 an aarch64 host too, on NEON kernels of its own — and 1.4 to 3.1 GB of
+- **Requirements.** A CPU with AVX2 (Haswell, 2013, or later) on x86-64 —
+  an aarch64 host too, on NEON kernels of its own — and 1.4 to 3.1 GB of
   RAM while the model is in use. WAV, FLAC, MP3 and AAC are decoded,
   and the Ogg and Matroska/WebM containers when they carry FLAC; Opus is not
   decoded yet. A clip may be 20 minutes long, and is never split: the wait is
@@ -566,7 +566,7 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 - **`--server-api-key` and `--server-expose`** — a keyed public URL through a quick Cloudflare
   tunnel, key always required.
 - **Linux and Windows**, a `linux/amd64` container image on `ghcr.io`, and
-  release archives cut from the same build; from 0.12.0 an experimental arm64
+  release archives cut from the same build; an experimental arm64
   archive and image for the DGX Spark.
 
 ## The Playground
@@ -624,8 +624,7 @@ box says what sending will do first:
 
 Twelve artifacts on Hugging Face: eight of the 27B, all carrying the DFlash2
 drafter (the three NVFP4 ones 18.07-18.08 GiB, the three for 16 GB cards 12.46 GiB,
-the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B's two (its NVFP4
-file from 0.12.0), and the image model:
+the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B's two, and the image model:
 
 | | Hugging Face | file |
 |---|---|---|
@@ -638,8 +637,8 @@ file from 0.12.0), and the image model:
 | **Swift 1.5** (a fine-tune of the 27B; **commercial use above the license's US$1M revenue threshold is not licensed**) | [`gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis) | `qwen3_8_27b_nvfp4full-v2-ukisai-swift-1.5.ninfer` |
 | **Swift 1.5, 16 GB card** | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | `qwen3_8_27b_trellis_sc30-v2-ukisai-swift-1.5.ninfer` |
 | **Flash-Next** (125B MoE, 68.2 GiB with its MTP and vision companions) | [`gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis) | `qwen3_8_flash_next_trellis_a25-v2.ninfer` |
-| **Qwen4-35B-A3B** (an experiment; 35B MoE with 3B active, 25.7 GiB, one `.ignis` file with its MTP head, vision tower and, from 0.12.0, DFlash2 drafter) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
-| **Qwen4-35B-A3B, NVFP4 experts** (from 0.12.0, the file `qwen4-35b-a3b` fetches on a 32 GB Blackwell card; 31.3 GiB, its MTP head, vision tower and DFlash2 drafter inside) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | `qwen4_35b_a3b_nvfp4.ignis` |
+| **Qwen4-35B-A3B** (an experiment; 35B MoE with 3B active, 25.7 GiB, one `.ignis` file with its MTP head, vision tower and DFlash2 drafter) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
+| **Qwen4-35B-A3B, NVFP4 experts** (the file `qwen4-35b-a3b` fetches on a 32 GB Blackwell card; 31.3 GiB, its MTP head, vision tower and DFlash2 drafter inside) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | `qwen4_35b_a3b_nvfp4.ignis` |
 | **Image** (Qwen-Image-2.1-Turbo, 15.57 GiB, **non-commercial use only**) | [`gpillon/ignis-image-2.1-turbo`](https://huggingface.co/gpillon/ignis-image-2.1-turbo) | `ignis_image_2_1_turbo-v2.ninfer` |
 
 The server fetches the standard one by itself the first time it starts without

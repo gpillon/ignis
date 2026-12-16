@@ -348,7 +348,7 @@ Whether Qwen4-35B-A3B's prompt chunks attend their selected rows in pairs past t
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The format of Qwen4-35B-A3B's 8-bit dense prompt products (GitHub #941), read where `prefill_dense_activations` turns 8-bit prompt activations on: `auto`, the default, picks by the card's capability, FP8 on compute capability 12.0 (the RTX 50 and RTX PRO cards) and INT8 below it; `fp8` and `int8` force one. INT8 runs on every card, each call on an INT8 copy of its matrix it converts first, in the prefill workspace (0.12.0-beta.1 held every copy from load, 1.39 GB on the VRAM plan's `trellis_dense` line); `fp8` is refused by the load on a card below compute capability 12.0, by name. With 8-bit dense activations off the field changes nothing; the hyper-connection mixes take their own, `prefill_hc_activations`. The 27B and Flash-Next refuse a named value.
+The format of Qwen4-35B-A3B's 8-bit dense prompt products (GitHub #941), read where `prefill_dense_activations` turns 8-bit prompt activations on: `auto`, the default, picks by the card's capability, FP8 on compute capability 12.0 (the RTX 50 and RTX PRO cards) and INT8 below it; `fp8` and `int8` force one. INT8 runs on every card, each call on an INT8 copy of its matrix it converts first, in the prefill workspace; `fp8` is refused by the load on a card below compute capability 12.0, by name. With 8-bit dense activations off the field changes nothing; the hyper-connection mixes take their own, `prefill_hc_activations`. The 27B and Flash-Next refuse a named value.
 
 ### `model.prefill_chunk`
 
@@ -406,7 +406,7 @@ The longest, in milliseconds, a request that arrives while Qwen4-35B-A3B reads a
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Read by no load from 0.12.0: in 0.12.0-beta.1, under the `auto` solo width on Qwen4-35B-A3B, the widest span a read took before it had timed one wider than `prefill_chunk`, in percent of `prefill_chunk`, which let a span run past `prefill_solo_wait_ms` on a card whose compute binds. The spans' times alone set the width now; the field is accepted so a configuration that names it still starts.
+Read by no load: the spans' times alone set Qwen4-35B-A3B's `auto` solo width. The field is accepted so a configuration that names it still starts.
 
 ### `model.decode_share`
 

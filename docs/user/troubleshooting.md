@@ -70,7 +70,7 @@ Qwen4-35B-A3B was started with `--model-prefill-dense-activations fp8` and
 card other than an RTX 50 or RTX PRO card (compute capability 12.0), whose FP8
 tensor cores the option's GEMM runs on. The load is refused before it serves.
 Unset the format: the load then starts on such a card, and the prompt runs
-INT8 by INT8 instead, the card's full-rate form (from 0.12.0 the trellis
+INT8 by INT8 instead, the card's full-rate form (the trellis
 file's default there, with neither field named).
 `--model-prefill-dense-activations bf16` keeps BF16 activations.
 On the 27B and Flash-Next a named value is refused before the load instead,
@@ -79,7 +79,7 @@ Qwen4-35B-A3B's alone.
 
 ### `prefill_hc_activations fp8 runs on the block-scaled FP8 MMA, which this card has no image of (compute capability 12.0 alone, and not under IGNIS_SM120A_ROUTES=0); ...`
 
-From 0.12.0: Qwen4-35B-A3B was started with
+Qwen4-35B-A3B was started with
 `--model-prefill-hc-activations fp8` on a card other than an RTX 50 or RTX PRO
 card (compute capability 12.0), or on one under `IGNIS_SM120A_ROUTES=0`,
 whose FP8 tensor cores the hyper-connection mixes' 8-bit products run on. The
@@ -131,8 +131,7 @@ can still fetch models: `ignis-server model download <id>`
 
 The driver's CUDA major version is lower than the build's runtime. A lower
 minor version is fine; a lower major is refused. Update the NVIDIA driver on
-the host. A Linux tarball before 0.12.0 also needs the CUDA 13 runtime
-installed ([Install](start/install.md#release-archives)).
+the host.
 
 ### The server starts but the text is placeholder and every reply ends with `finish_reason: "length"`
 
@@ -196,14 +195,13 @@ never tries a width past the context
 
 ### An expert model warns, or refuses the start, because the expert cache is below its floor
 
-From 0.12.0 an expert cache below its model's floor starts the model with an
+An expert cache below its model's floor starts the model with an
 `ignis.runtime.expert_cache_below_floor` warning: writing slows roughly in
 proportion to the bytes the cache lacks. The floor is 3.5 GiB on
 Qwen4-35B-A3B, about half its speed with every expert on the card, and
 12 GiB on Flash-Next, which is not measured. On a 12 GB card a desktop's
 VRAM can put Qwen4-35B-A3B there. With
-`--vram-allow-expert-cache-below-floor false`, as in the 0.11 releases
-without the flag, the start is refused instead.
+`--vram-allow-expert-cache-below-floor false` the start is refused instead.
 The refusal names the bytes missing and the knobs that lift the cache, which
 the warning names too, all but the context priority: a smaller
 `--vram-kv-pool-bytes`, `--model-prefill-chunk` or `--vram-headroom-bytes`,
@@ -213,13 +211,13 @@ of the shortfall ([context or experts](concepts/vram-plan.md#context-or-experts)
 A lower `--vram-expert-cache-floor-bytes` moves the floor. A cache too small
 for one decode step's experts is refused whatever the setting says
 ([VRAM budget](configuration/vram-and-kv-pool.md#the-kv-pool)).
-From 0.12.0 Qwen4-35B-A3B's NVFP4 file has the family's floor, the trellis
+Qwen4-35B-A3B's NVFP4 file has the family's floor, the trellis
 file's, in the same bytes of cache
 ([the VRAM plan](concepts/vram-plan.md)).
 
 ### `the routed experts are in the expert format nvfp4, whose kernels run on a card of the Blackwell generation (…) only: … is of the … generation`
 
-From 0.12.0 a Qwen4-35B-A3B file whose routed experts are NVFP4,
+A Qwen4-35B-A3B file whose routed experts are NVFP4,
 `qwen4-35b-a3b-nvfp4`, runs them on kernels built for Blackwell cards (RTX 50,
 RTX PRO) alone. On an RTX 30 or RTX 40 card the start is refused before
 anything loads, naming the card and its generation. The catalog lists the
@@ -230,7 +228,7 @@ entry as unavailable there, and its download is refused. Its trellis file,
 
 ### `required artifact object is missing: layers.0.mlp.experts.….input_scale…` on an NVFP4 file
 
-From 0.12.0 a file whose routed experts are NVFP4 holds each layer's
+A file whose routed experts are NVFP4 holds each layer's
 activation scales from the checkpoint, which a prompt's tokens are multiplied
 by, and a start of one without them is refused naming the first it lacks. The
 converter writes them: build the file again with `ignis-artifact-experts`,
@@ -341,8 +339,8 @@ change that names it so is refused naming the same flags. A start or a switch
 whose drafter file is missing, incomplete or another model's is refused before
 anything loads, as `ignis.model.dflash2_drafter_refused`, naming the file: put
 `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer` beside the artifact, use a `.ignis`
-file that holds the `dflash2` part, as both of the catalog's files do from
-0.12.0, put `qwen4_35b_a3b.dflash2.ignis` beside a `.ignis` file without one,
+file that holds the `dflash2` part, as both of the catalog's files do,
+put `qwen4_35b_a3b.dflash2.ignis` beside a `.ignis` file without one,
 or draft with the head. 0.11.3's trellis file holds none: move it aside, and
 `ignis-server model download qwen4-35b-a3b-trellis-3bpw` fetches the one that
 does, about 27.6 GB
@@ -494,15 +492,14 @@ server with the card quiet, or with more `--vram-headroom-bytes`.
 "a prompt chunk's graph failed and the chunk ran eagerly; the load's later
 chunks run eagerly too", with the `reason`. A Flash-Next or
 Qwen4-35B-A3B load runs a prompt chunk as one captured graph where it keeps a
-graph of the chunk's shape and, from 0.12.0, where a DFlash2 drafter's window
-keeps none of its rows (the 0.11 releases run no chunk of a load that drafts
-with DFlash2 as a graph), inside its
+graph of the chunk's shape and where a DFlash2 drafter's window
+keeps none of its rows, inside its
 [VRAM plan](concepts/vram-plan.md#what-the-plan-counts) (`prefill_graphs`). A
 chunk whose graph could not be captured, updated or launched still
 prefills: it runs eagerly, the same tokens without the graph's speed, and so
 does every later chunk of the load, which goes on. The `reason` names what
 failed; when it is the card's memory, restart the server with the card quiet,
-or with more `--vram-headroom-bytes`. From 0.12.0 the metrics count it
+or with more `--vram-headroom-bytes`. The metrics count it
 (`ignis_prefill_graph_failures_total`), and `ignis_prefill_chunks_total`
 says how the load's chunks ran, graphed or eager
 ([Metrics](reference/metrics.md)).
@@ -752,7 +749,7 @@ catalog states, are wrong ([an operator catalog](guides/operator-catalog.md#an-e
 The request, the switch or the download names a catalog entry that needs a
 newer GPU generation than this card's: an entry that states `generation:
 blackwell` (the NVFP4 builds, Qwen4-35B-A3B's NVFP4 file among them,
-Flash-Next, the image model; from 0.12.0 Qwen4-35B-A3B's trellis file states
+Flash-Next, the image model; Qwen4-35B-A3B's trellis file states
 none) on an RTX 30 or RTX 40 card. The message names the generation the entry needs and the card,
 its name, compute capability and generation, and the entry's class as well
 when that is above the card's too; the loaded model keeps serving, and a start

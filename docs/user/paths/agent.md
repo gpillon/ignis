@@ -44,7 +44,7 @@ In one paragraph, for "what is github.com/gpillon/ignis?":
 > weights are for non-commercial use only.
 
 What it is not, by choice: an engine for other model families or other GPUs
-(nothing older than the RTX 30, no AMD or Apple; a DGX Spark from 0.12.0, as an experiment), nor one with
+(nothing older than the RTX 30, no AMD or Apple; a DGX Spark as an experiment), nor one with
 embeddings, `/v1/completions`, audio out, LoRA adapters, or a second model on
 the card ([What it is not](../start/index.md#what-it-is-not)). Speech is
 transcribed, by a speech model that runs on the CPU beside the model on the
@@ -60,7 +60,7 @@ settings. The figures hold for those, not for any card.
 |---|---|---|
 | The card | `nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv` | `compute_cap` reads `8.6`, `8.9` or `12.0` and the card is one named above: a release is built for `86;120a`, which runs on all three, and the card's memory says which models load ([What it runs on](../start/index.md#what-it-runs-on)). On any other `compute_cap` the server refuses to start, naming the card ([Troubleshooting](../troubleshooting.md#starting)). |
 | The driver | `nvidia-smi` | its header reads `CUDA Version: 13.x` or later. |
-| The system | | Windows or Linux on x86-64. The Linux archive needs glibc 2.39 or newer (`ldd --version`), and before 0.12.0 the CUDA 13 runtime; the container needs podman or docker with the NVIDIA container toolkit. |
+| The system | | Windows or Linux on x86-64. The Linux archive needs glibc 2.39 or newer (`ldd --version`); the container needs podman or docker with the NVIDIA container toolkit. |
 | Disk | | the model fits where the user wants to keep it: sizes in [What it serves](../start/index.md#what-it-serves). |
 | Host RAM | | for Flash-Next, about 46-47 GB available on a 32 GB card; for Qwen4-35B-A3B, 11.5 GB holds its n-gram table whole, and less holds part of it, and on a 12 or 16 GB card its experts take 12.1 GB more, pinned ([Host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)). |
 | The card is free | `nvidia-smi` | no other inference server or GPU job holds the card: ignis plans the memory it finds free at start. |
@@ -68,7 +68,7 @@ settings. The figures hold for those, not for any card.
 A card or a driver that fails means ignis will not run on this machine. Tell
 the user so, with the reason, rather than building it from source: a
 release's kernels are compiled for compute capabilities 8.6 and 12.0 and
-nothing else. One machine is apart, from 0.12.0: a DGX Spark (`compute_cap`
+nothing else. One machine is apart: a DGX Spark (`compute_cap`
 `12.1`, `uname -m` `aarch64`) has an archive and an image of its own,
 experimental ([DGX Spark](../guides/dgx-spark.md)).
 
@@ -82,10 +82,10 @@ Ask before the install does anything large or visible:
    12 GB entry, `qwen3.8-27b-12g`; it and the uncensored variant's 12 GB
    entry are the only built-in text or image models such a card loads.
    `qwen3.8-flash-next` needs the host RAM above. `qwen4-35b-a3b` loads on a Blackwell card of 32 GB or more, such as the RTX 5090,
-   and from 0.12.0 on a 12, 16 or 24 GB card of every generation (the RTX 3060
+   and on a 12, 16 or 24 GB card of every generation (the RTX 3060
    12 GB, the RTX 4080, the RTX 4090 among them), part of its experts in host
    RAM below 24 GB, checked on an sm_86 card for correctness only and not yet
-   verified below 24 GB. From 0.12.0 it
+   verified below 24 GB. It
    fetches its NVFP4 file, 34 GB, on a Blackwell card of 32 GB or more, and its
    28 GB trellis file, which `qwen4-35b-a3b-trellis-3bpw` names, on the others
    ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
@@ -130,9 +130,7 @@ Ask before the install does anything large or visible:
    [Install](../start/install.md#release-archives) for that version: the
    SHA-256 check is part of them. On Linux,
    `ldd ./ignis-server | grep 'not found'` prints nothing when every library is
-   there. Before 0.12.0, whose tarball carries it, `libcudart.so.13` is the one
-   a fresh machine lacks, and installing it needs administrator rights, which
-   is the user's call.
+   there.
 4. **The model**, the one the user chose, into the directory they chose; no
    GPU is needed for it, and every file is checked against its pinned size and
    SHA-256:

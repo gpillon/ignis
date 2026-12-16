@@ -34,10 +34,9 @@ card's total memory and takes the built-in profile of its class,
 28 to 40 GiB, `rtxpro6000` from 88 to 104 GiB, and `dgx-spark` from 112 to
 144 GiB where the CPU shares the card's memory. The log line
 `ignis.config.source` names the profile chosen and
-the total it was chosen by. From 0.12.0, on a card split into MIG instances the
+the total it was chosen by. On a card split into MIG instances the
 total is the instance's own, the one the server runs on, so an instance takes
-the profile of its own class; 0.11.3 read the whole card's total there, where
-it could read one
+the profile of its own class
 ([ADR 0115](../../adr/0115-a-mig-instance-answers-for-its-own-memory.md)).
 To skip the layer entirely and run on the hardcoded
 defaults, name `none`. A name that is not defined is refused with the list of
@@ -85,11 +84,11 @@ what their graphs cost at its lanes.
 
 `rtx5090` and `rtxpro6000` carry numbers measured on the card they name,
 with the finding for each choice linked below; `rtx-16gb` and `rtx-12gb` are
-derived from them, since no 16 or 12 GB card exists in the project, and from
-0.12.0 their Qwen4-35B-A3B values are tuned on the RTX 5090 held to each
+derived from them, since no 16 or 12 GB card exists in the project, and
+their Qwen4-35B-A3B values are tuned on the RTX 5090 held to each
 class's memory;
 `rtx-24gb` takes the 5090's values for the 27B but its draft window, at a
-context measured on the 5090 held to a 24 GiB budget, and from 0.12.0 the
+context measured on the 5090 held to a 24 GiB budget, and the
 5090's values for Qwen4-35B-A3B, provisional, from the plan alone.
 `dgx-spark`'s memory values follow from the machine, and its speeds' are
 starting points: one model has run there.
@@ -111,8 +110,7 @@ The default: a 32 GB RTX 5090.
 
 Qwen4-35B-A3B runs here at a context of 1,048,576 tokens, with 8
 lanes, 2,048 tokens a prefill chunk and MTP at up to 7 draft tokens, a
-verified column and a step of the head each priced at 0.2 of a round (from
-0.12.0; 2 drafts at the measured 0.075 and 0.05 before), as measured on the
+verified column and a step of the head each priced at 0.2 of a round, as measured on the
 card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), its
 DFlash2, where you name it, pricing its rounds at the times measured on the card
 (`spec.draft_round_costs: rtx5090`,
@@ -244,7 +242,7 @@ Why each:
   writes recorded agent requests faster than the model's DFlash2 drafter, which
   is the faster one for code and JSON alone
   ([how to choose](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
-  From 0.12.0, with the head Qwen published at `c93e56b8`, it drafts up to 7
+  With the head Qwen published at `c93e56b8`, it drafts up to 7
   tokens at costs of 0.2: code 752 tokens a second against 553 at 2 drafts,
   JSON 748 against 544, prose 375 against 372, recorded agent requests 597
   against 490 ([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
@@ -283,8 +281,8 @@ Linux ([finding](../../findings/2026-10-18-rtxpro6000-profile-measured.md)).
 | N-gram hot rows | not applicable | `auto` | `auto` |
 | Context priority (`vram.context_priority`) | not applicable | 100 | 0 |
 
-Qwen4-35B-A3B's column, from 0.12.0, takes the 5090's values, derived and not
-measured on this card; in 0.11.3 the profile did not size it.
+Qwen4-35B-A3B's column takes the 5090's values, derived and not
+measured on this card.
 
 Why each:
 
@@ -367,11 +365,11 @@ that entry ([Get a model](../guides/models.md)).
 
 | Field | 27B | Qwen4-35B-A3B |
 |---|---|---|
-| Context | 262,144, the positions it was trained on | from 0.12.0, 524,288, never lowered for its experts |
-| Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same, from 0.12.0 |
+| Context | 262,144, the positions it was trained on | 524,288, never lowered for its experts |
+| Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same |
 | Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, up to 7 draft tokens, a row budget of 8, costs of 0.2 |
-| Decode lanes | 2 | from 0.12.0, 4 |
-| Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; from 0.12.0, up to 16,384 with no lane decoding: the solo width `auto`, each span within a wait of 1 s ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
+| Decode lanes | 2 | 4 |
+| Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; up to 16,384 with no lane decoding: the solo width `auto`, each span within a wait of 1 s ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 1,200 MiB | the default, 1,536 MiB |
 | KV pool | the plan's | the plan's: 524,800 tokens, one full sequence and a page a host slot |
 | Expert cache | | all of it the LRU, its experts in pinned host RAM |
@@ -388,7 +386,7 @@ Why each:
   [host RAM for the 27B](../configuration/host-ram.md#host-ram-for-the-27b).
 - **Two lanes.** Eight would leave no room for the context.
 - **Qwen4-35B-A3B's MTP head, up to 7 drafts at a row budget of 8 and costs
-  of 0.2**, from 0.12.0. Measured on a rented RTX 5070 Ti held to this class's
+  of 0.2**. Measured on a rented RTX 5070 Ti held to this class's
   plan, with the head Qwen published at `c93e56b8`, against the 2 drafts, 5
   rows and default costs (0.075 and 0.05) before: code 391 tokens a second
   against 322, JSON 453 against 349, conversation 305 against 286, prose 241
@@ -399,7 +397,7 @@ Why each:
   `--qwen435ba3b-spec-backend off` turns it off. DFlash2 was the slower
   drafter on this class's budget, alone and at once
   ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).
-- **Qwen4-35B-A3B at 524,288 tokens on four lanes**, from 0.12.0
+- **Qwen4-35B-A3B at 524,288 tokens on four lanes**
   (`vram.context_priority` 100): the context is never lowered for its experts,
   and the expert cache takes what the plan leaves, 9.1 GB of its 12.1 GB of
   experts on the RTX 5090 held to 16 GiB; below its floor, 3.5 GiB, the start
@@ -411,7 +409,7 @@ Why each:
   65,536 were read was 0.20 s against 0.34 s; 4,096 got a long prompt's first
   token 7-8% sooner
   ([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)).
-  From 0.12.0 a prompt read with no lane decoding takes spans up to 16,384
+  A prompt read with no lane decoding takes spans up to 16,384
   tokens: the solo width's `auto`, each span as wide as the spans the load
   has timed allow within the default 2 s wait bound, a load's first read
   starting at the widest;
@@ -420,7 +418,7 @@ Why each:
   keeps the 2,048-token chunk's cache
   ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
   On the RTX 5090 held to this plan, a cold 65,536-token prompt's first token
-  came in 3.86 s against 5.51 s at 4,096 on the trellis file (3.16 s at 16,384 from 0.12.0) and in 5.21 s
+  came in 3.86 s against 5.51 s at 4,096 on the trellis file (3.16 s at 16,384 after spec #954's prompt work) and in 5.21 s
   against 12.64 s on the NVFP4 file, for a request that arrives during the
   read waiting about 0.94 s and 1.15 s for the span to end
   ([the measurement](https://github.com/gpillon/ignis/issues/946)).
@@ -495,7 +493,7 @@ set and shape) and decodes 294, 251 and 228 tokens a second at 8,192, 65,536
 and 130,560 tokens of context under MTP; no card but the RTX 5090 has
 measured it.
 
-| Field | 27B | Qwen4-35B-A3B (from 0.12.0) |
+| Field | 27B | Qwen4-35B-A3B |
 |---|---|---|
 | Context | 131,072, adapting 16,384 tokens at a time (`model.adapt_context_step`) | 262,144, never lowered for its experts |
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same |
@@ -565,7 +563,7 @@ Why each:
   width the profile pins at 512 sizes the scratch otherwise.
 - **Vision on**, as on `rtx-16gb`: 4,096 tokens an image, tower and pool in
   host RAM, so with no image in flight vision costs no context.
-- **Qwen4-35B-A3B, from 0.12.0**, keeps its context and offloads the experts
+- **Qwen4-35B-A3B** keeps its context and offloads the experts
   the card cannot hold, each value tuned on the RTX 5090 held to 12 GiB
   ([finding](../../findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md)):
   - **262,144 tokens, kept** (`vram.context_priority` 100): the expert cache
@@ -578,7 +576,7 @@ Why each:
     5090's. A larger `--model-max-context` needs a `--vram-kv-pool-bytes` that
     holds it.
   - **Its MTP head, up to 7 drafts at a row budget of 8 and costs of 0.2**,
-    as on `rtx-16gb`, from 0.12.0. On a rented RTX 3060 12 GB, with the head
+    as on `rtx-16gb`. On a rented RTX 3060 12 GB, with the head
     Qwen published at `c93e56b8`, against the 2 drafts, 5 rows and default
     costs before: code 96 tokens a second against 79, JSON 98 against 77,
     conversation 68 against 62, prose 57 against 55, four requests at once 98
@@ -604,8 +602,7 @@ Why each:
     the experts it misses from host RAM once for twice the tokens; it wrote
     3-5% slower, its scratch taking 0.3 GB of the expert cache, and a short
     request's longest wait between tokens while 65,536 were read went from
-    0.22 s to 0.36 s. A card that holds every expert keeps 2,048. From 0.12.0
-    a prompt read with no lane decoding keeps it too: the class names the
+    0.22 s to 0.36 s. A card that holds every expert keeps 2,048. A prompt read with no lane decoding keeps it too: the class names the
     solo width at its chunk, since a wider one's wait and loan on this class
     are not measured
     ([Qwen4-35B-A3B's `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)).
@@ -633,12 +630,12 @@ total memory. No 27B entry states this class: the 32 GB entries stay above
 it and the 16 GB entries fit it, so it serves the 27B from `qwen3.8-27b-16g`,
 as `rtx-16gb` does. The profile names no model, and a start with no artifact
 resolves the default id `qwen3.8-27b` to that entry
-([Get a model](../guides/models.md)). From 0.12.0 Qwen4-35B-A3B's trellis file
+([Get a model](../guides/models.md)). Qwen4-35B-A3B's trellis file
 loads here, its entry stating the 12 GB class, on a card of every generation,
 measured on an RTX 3090
 ([Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b)).
 
-| Field | 27B | Qwen4-35B-A3B (from 0.12.0, provisional) |
+| Field | 27B | Qwen4-35B-A3B (provisional) |
 |---|---|---|
 | Context | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in host RAM (`vision.residency: host`) | on, in host RAM |
@@ -711,7 +708,7 @@ Why each:
   them (8,192 does not fit); `--model-prefill-chunk-solo auto` asks for it.
 - **Qwen4-35B-A3B at the 5090's values, provisional.** Its column is what
   `rtx5090` gives it, but DFlash2's round costs measured on that card: its MTP
-  head drafts up to 7 tokens at costs of 0.2, from 0.12.0, measured on the RTX
+  head drafts up to 7 tokens at costs of 0.2 measured on the RTX
   5090 and on 16 and 12 GB cards, not on a 24 GB one. They come from the plan, not from a
   measurement: what a load of these values planned on the RTX 5090 at
   1,048,576 tokens holds every expert and one full sequence from about 23.05
@@ -738,7 +735,7 @@ has to give, and one you named drops to the prefill chunk first. A value you
 name yourself never adapts, and the `ignis.runtime.vram_plan` log event lists
 every step taken ([Configuration](../configuration/index.md)); so does
 `GET /v1/models`, in `adapted`, beside the context and the decode lanes the
-load runs ([the API](../api/index.md)). From 0.12.0 an expert model (Qwen4-35B-A3B,
+load runs ([the API](../api/index.md)). An expert model (Qwen4-35B-A3B,
 Flash-Next) lowers a context the profile gave too, by the same steps, as far
 as its context priority says, and its `ignis.runtime.flash_next_plan` event
 says so in `adapted`
