@@ -2405,6 +2405,7 @@ struct FusedSmem {
 
 template <int32_t kGroup>
 __global__ void __launch_bounds__(kFusedThreads) attend_hq_kernel(AttendArgs a, HqArgs h) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
   using namespace ninfer::ops;
   __shared__ FusedSmem sm;
   const int split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z;
@@ -2475,6 +2476,9 @@ __global__ void __launch_bounds__(kFusedThreads) attend_hq_kernel(AttendArgs a, 
     if (warp < 4) tile_pv(sm.t, o, warp, lane);
   }
   if (warp < 4) write_out<kGroup>(sm.t, a, o, row, kvh, split, warp, lane);
+#else
+  __trap();  // 62 KB of static shared memory, more than an sm_8x block takes: listed_hq_admits refuses there
+#endif
 }
 
 // GitHub #891: PromptRows (qsa_sparse.h) of a prefill call of one lane, hq_rows_kernel's eight lanes a
@@ -2703,6 +2707,7 @@ Status attend_walk(Walk walk, const Geometry &g, const KvSource &kv, const Batch
 }
 
 bool listed_hq_admits(const Geometry &g, const Batch &batch) {
+  if (!pdl::available()) return false;  // attend_hq_kernel is compiled from compute capability 9.0
   const int32_t tiles = (g.selection_width() + kTileTokens - 1) / kTileTokens;
   return g.q_heads == kQwen4Heads.q_heads && batch.rows() > 0 && splits_for(g, batch.rows(), verify_launch_rows(g, batch)) == tiles;
 }
