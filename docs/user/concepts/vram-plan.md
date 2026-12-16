@@ -145,11 +145,12 @@ include:
   (`--vram-prefill-graph-slots`, 1 or 2, 2 by default) the graphs kept and
   `vram.prefill_graph_exec_bytes` (`--vram-prefill-graph-exec-bytes`, 12 MiB
   by default) each one's planned bytes, the line their product in whole
-  2 MiB pages. A load of Qwen4-35B-A3B that drafts with DFlash2 has the line
-  too: the chunks its drafter's window keeps nothing of, all but the last ones
+  2 MiB pages. From 0.12.0 a load of Qwen4-35B-A3B that drafts with DFlash2
+  has the line too: the chunks its drafter's window keeps nothing of, all but the last ones
   before the prompt's end and before each point its state is kept at for reuse,
-  run as graphs, and those last ones kernel by kernel. In 0.12.0-beta.1 such a
-  load ran every chunk kernel by kernel and planned no line. 0 on the 27B,
+  run as graphs, and those last ones kernel by kernel. Up to
+  0.12.0-beta.1, the 0.11 releases included, such a load runs every chunk
+  kernel by kernel and plans no line. 0 on the 27B,
   whose chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every
   lane and retained slot (40 MiB each) and its round, or the 27B's MTP head's

@@ -86,8 +86,8 @@ state compared equal.
   eagerly, while its plan still holds the line; the default drafter, the MTP
   head, runs after the forward and leaves every full chunk graphed.
   **Corrected 2026-12-16** by [#974's finding](2026-12-16-qwen4-35b-a3bs-nvfp4-file-drafting-with-dflash2-the-prompt-as-graphs-a-solo-chunk-of-8-192-and-faster-experts.md): the leaf passes the
-  drafter floor, and a DFlash2 load runs every full chunk wholly below it as a
-  graph, 122 of a 254,053-token prompt's 126.
+  drafter floor, and a DFlash2 load runs the full chunks wholly below it as
+  graphs, 119 to 123 of a 254,053-token prompt's 126.
 - A graph that fails runs its chunk eagerly and turns the load's graphs off
   (`ignis.runtime.prefill_graphs_off`); no test makes one fail, and the
   forward's host side then runs twice for that chunk.

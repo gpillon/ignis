@@ -45,6 +45,7 @@ impl Dflash2Load {
         placement: impl Fn(ignis_artifact::ObjectHandle) -> Result<(u64, *const c_void, *const c_void), String>,
     ) -> Result<Self, String> {
         let geometry = Dflash2Geometry::of_file(&opened.geometry)?;
+        geometry.check_window()?;
         let attention_inputs = opened
             .companion
             .tapped_layers(&opened.geometry)

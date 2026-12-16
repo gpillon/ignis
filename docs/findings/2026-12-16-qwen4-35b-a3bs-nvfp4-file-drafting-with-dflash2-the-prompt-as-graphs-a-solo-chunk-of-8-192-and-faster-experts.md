@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B's NVFP4 file drafting with DFlash2 on the RTX 5090: the prompt's chunks as graphs bring the first token 21% sooner, a solo chunk of 8,192 1 to 4% more for 17% of the KV pool, and faster experts write 2.5 to 6% faster
+# Qwen4-35B-A3B's NVFP4 file drafting with DFlash2 on the RTX 5090: the prompt's chunks as graphs bring the first token 21% sooner, a solo chunk of 8,192 up to 4% more for 17% of the KV pool, and faster experts write 2.5 to 4% faster
 
 - Kind: experiment
 - Status: current
@@ -13,7 +13,7 @@
   [the NVFP4 decode experts per layer](2026-12-08-qwen4-35b-a3bs-nvfp4-decode-experts-a16-against-trellis-per-layer.md),
   [the prompt chunk of 2,048 against 4,096 and 8,192](2026-12-08-qwen4-35b-a3bs-prompt-chunk-of-2-048-against-4-096-and-8-192-on-the-nvfp4-file.md)
 - Superseded by: none
-- Summary: RTX 5090, NVFP4 file, DFlash2: prompt chunks as graphs below the drafter's floor bring a 65K prompt's first token from 2.79 to 2.21 s; a solo chunk of 8,192 takes 17% of the KV pool for 1-4% more; faster experts write 2.5-6% faster
+- Summary: RTX 5090, NVFP4 file, DFlash2: prompt chunks as graphs below the drafter's floor bring a 65K prompt's first token from 2.79 to 2.21 s; a solo chunk of 8,192 takes 17% of the KV pool for up to 4% more; faster experts write 2.5-4% faster
 
 ## Question
 
@@ -37,8 +37,10 @@ time at temperature 0. Every prompt is read cold. Driver 610.88. The results are
 | 133,216 | 5.637 (5.55-5.85) | 4.528 (4.47-4.54) | -20% |
 | 254,053 | 11.322 (11.03-11.74) | 8.975 (8.88-9.16) | -21% |
 
-Of the 254,053-token prompt's 126 chunks 122 ran as graphs (`ignis_prefill_chunks_total`), of the 66,628-token one's 34,
-31. The MTP head's load on the same build read 66,628 tokens in 2.21 to 2.32 s and 254,053 in 9.0 to 9.4 s. The state after
+Of the 254,053-token prompt's 126 chunks 119 to 123 ran as graphs (`ignis_prefill_chunks_total`, 119 in four of the five
+starts), of the 66,628-token one's 34, 29 to 31. Three of a prompt's chunks keep rows for the drafter or are its short
+last one; the others that ran eagerly did not find their graph ready, as on the MTP head's loads (5 or 6 of 126 eager).
+The MTP head's load on the same build read 66,628 tokens in 2.21 to 2.32 s and 254,053 in 9.0 to 9.4 s. The state after
 every span, the drafter's window and the drafts taken afterwards are those of the eager read, bit for bit
 (`a_dflash2_load_graphs_the_chunks_below_its_drafter_floor`, `qwen4_dflash2_moves_gpu.rs`).
 
@@ -46,6 +48,8 @@ every span, the drafter's window and the drafts taken afterwards are those of th
 
 | | 2,048 (the default) | 8,192 | |
 |---|--:|--:|--:|
+| 8,364 tokens | 0.346 / 0.372 s | 0.361 / 0.320 s | -5%, inside the starts' spread |
+| 33,334 tokens | 1.135 / 1.113 s | 1.127 / 1.151 s | +1% |
 | 66,628 tokens | 2.27 / 2.20 s | 2.21 / 2.16 s | -2% |
 | 133,216 tokens | 4.54 / 4.47 s | 4.36 / 4.31 s | -4% |
 | 254,053 tokens | 9.04 / 8.88 s | 8.69 / 8.96 s | -2% |
@@ -84,15 +88,16 @@ after, before, after, four answers a start (the median, the range):
 | prose | 378 (366-380) | 394 (392-395) | +4.2% | 377 (365-387) | 399 (398-401) | +5.8% |
 
 Every answer is the same text on both builds. The first start before was slower than the second, most with the MTP head;
-against the second alone the gains are 2.8 to 4.2% with DFlash2 and 2.5 to 3.6% with the head.
+against the second alone the gains are 2.8 to 4.2% with DFlash2 and 2.5 to 3.6% with the head, the figures this finding
+keeps.
 
 ## Finding
 
 Observed:
 
 - The graphs bring a DFlash2 load's first token 20 to 24% sooner from 32K tokens on, to the MTP head's.
-- A solo chunk of 8,192 brings it 2 to 4% sooner still, inside what the starts move at 254,053 tokens, and takes 17% of the
-  KV pool for the whole load.
+- A solo chunk of 8,192 brings it 2 to 4% sooner still from 66,628 tokens on, inside what the starts move at 254,053, and
+  no sooner at 33,334; it takes 17% of the KV pool for the whole load.
 - The experts' kernel takes 2 to 6 µs less a layer cold, with the same bits, and one request writes at least 2.5% faster
   with either drafter.
 

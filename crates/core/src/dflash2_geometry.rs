@@ -8,6 +8,8 @@
 //! artifact read of it ([`Dflash2Geometry::of_file`]), each value from that
 //! one source.
 
+use crate::speculation::DFLASH2_WINDOW_TOKENS;
+
 /// What a drafter's file says of it; in comments, the field of the published
 /// config it is.
 #[repr(C)]
@@ -132,6 +134,21 @@ impl Dflash2Geometry {
             rope_theta: file.rope_theta as f32,
         })
     }
+
+    /// Refuses a window other than the one the scheduler counts a prompt's
+    /// drafter floor with ([`DFLASH2_WINDOW_TOKENS`]). The leaf runs 1,024,
+    /// 2,048 and 4,096 positions, and a prompt chunk below the floor keeps
+    /// nothing for the drafter (GitHub #506, #974): with a wider window its
+    /// earliest rows would be missing, and only the acceptance would show it.
+    pub fn check_window(&self) -> Result<(), String> {
+        if u64::from(self.window_tokens) == DFLASH2_WINDOW_TOKENS {
+            return Ok(());
+        }
+        Err(format!(
+            "the DFlash2 drafter's sliding_window is {} positions; this build schedules a prompt for {DFLASH2_WINDOW_TOKENS}",
+            self.window_tokens
+        ))
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -226,6 +243,18 @@ mod tests {
         six["dflash_config"]["target_layer_ids"] = serde_json::json!([3, 7, 11, 19, 27, 35]);
         let refused = Dflash2Geometry::of_file(&File::from_config(&six).unwrap()).unwrap_err();
         assert!(refused.contains("reads 6 target layers") && refused.contains("at most 5"), "{refused}");
+    }
+
+    /// GitHub #974: the floor is counted for one window, so a file with
+    /// another is refused at load, not drafted from with rows missing.
+    #[test]
+    fn a_window_the_scheduler_does_not_count_with_is_refused() {
+        assert_eq!(Dflash2Geometry::QWEN38_27B.check_window(), Ok(()));
+        assert_eq!(QWEN4_35B_A3B.check_window(), Ok(()));
+        for window_tokens in [1024, 4096] {
+            let refused = Dflash2Geometry { window_tokens, ..QWEN4_35B_A3B }.check_window().unwrap_err();
+            assert!(refused.contains(&format!("sliding_window is {window_tokens}")) && refused.contains("2048"), "{refused}");
+        }
     }
 
     #[cfg(feature = "cuda")]

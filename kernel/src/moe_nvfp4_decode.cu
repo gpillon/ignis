@@ -270,7 +270,7 @@ __device__ __forceinline__ uint32_t e4m3_bf16(uint32_t byte) {
 // appearance with each row's weight for them and the mask of rows that selected them, in a fixed
 // number of steps: a selection reads its id and its weight once, and finds its expert's first by an
 // atomic minimum over the experts where build_unique reads every id before it. Every thread takes
-// part, between two barriers of its caller's.
+// part, and the caller's next barrier comes before the first read of what it leaves.
 __device__ __forceinline__ void list_experts(Shared &s, const Params &p) {
   const int i = threadIdx.x;
   const bool selects = i < p.tokens * kTopK;
