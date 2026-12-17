@@ -2737,6 +2737,33 @@ fn the_draft_step_cost_parses_from_zero_to_one() {
     }
 }
 
+/// GitHub #986: Qwen4-35B-A3B's MTP head prices a round past 8 rows at a
+/// base and a cost a row, the measured ones unless named, the base 0 to 10
+/// and the row 0 to 1 in thousandths, draft settings the other models'
+/// drafters ignore; the help names the defaults.
+#[test]
+fn the_wide_round_costs_parse_and_default_to_the_measured_ones() {
+    use ignis_core::speculation::{MTP_WIDE_ROUND_COST_MILLI, MTP_WIDE_ROW_COST_MILLI};
+    let costs = |flags: &[&str]| {
+        let config = config(flags).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        (config.draft_wide_round_cost, config.draft_wide_row_cost)
+    };
+    assert_eq!(costs(&[]), (MTP_WIDE_ROUND_COST_MILLI, MTP_WIDE_ROW_COST_MILLI));
+    assert_eq!(costs(&[]), (2300, 70));
+    assert_eq!(costs(&["--spec-draft-wide-round-cost", "4.5", "--spec-draft-wide-row-cost", "0.1"]), (4500, 100));
+    assert_eq!(costs(&["--qwen435ba3b-spec-draft-wide-round-cost", "0"]), (0, 70));
+    for (flag, raw) in [("--spec-draft-wide-round-cost", "10.5"), ("--spec-draft-wide-round-cost", "-1"), ("--spec-draft-wide-row-cost", "1.5"), ("--spec-draft-wide-row-cost", "dear")] {
+        let err = refused(&["--spec-backend", "mtp", "--spec-draft-tokens", "3", flag, raw]);
+        assert!(err.contains(flag) && err.contains(raw), "{err}");
+    }
+    let round = help_block("--spec-draft-wide-round-cost");
+    assert!(round.contains("IGNIS_SPEC_DRAFT_WIDE_ROUND_COST") && round.contains("default: 2.3"), "{round}");
+    let row = help_block("--spec-draft-wide-row-cost");
+    assert!(row.contains("IGNIS_SPEC_DRAFT_WIDE_ROW_COST") && row.contains("default: 0.07"), "{row}");
+    assert!(schema::field("spec", "draft_wide_round_cost").unwrap().is_draft_setting());
+    assert!(schema::field("spec", "draft_wide_row_cost").unwrap().is_draft_setting());
+}
+
 /// GitHub #869: the rows Qwen4-35B-A3B's draft length allots a round within
 /// read 2 to the widest row budget, 8 unless named, a value outside refused
 /// naming the flag; the help names the default.
@@ -6122,7 +6149,7 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
         let fitted = started.for_family(qwen4).unwrap_or_else(|e| panic!("{card:?}: {e}"));
         assert_eq!((fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.draft_rows), (1_048_576, 2048, Some(8), None), "{card:?}");
         assert_eq!((fitted.speculation, fitted.draft_round_costs), (head, DraftRoundCosts::Linear), "{card:?}");
-        assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 200), "{card:?}: GitHub #972's costs");
+        assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 73), "{card:?}: GitHub #972's column cost, #986's step");
         assert_eq!(fitted.vision.map(|v| v.residency()), Some(VisionResidency::Host), "{card:?}");
         assert_eq!(fitted.vram, VramMode::Derived { headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES }, "{card:?}");
         assert_eq!(
@@ -6210,7 +6237,7 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
                 (context, (chunk, solo), Some(4), Some(8), head),
                 "{card:?}"
             );
-            assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 200), "{card:?}: GitHub #972's costs");
+            assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 73), "{card:?}: GitHub #972's column cost, #986's step");
             assert_eq!((fitted.prefill_chunk_solo_wait, fitted.prefill_solo_wait_ms), (fallback, wait_ms), "{card:?}");
             let shape = crate::runtime::EngineShape::from(&fitted).for_family(qwen4);
             assert_eq!(shape.solo_widths(qwen4), widths, "{card:?}: the widths the load tries");
@@ -6629,8 +6656,8 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 /// `dgx-spark` and `rtx-24gb` as it does, and `rtx-16gb` and `rtx-12gb` at 4
 /// lanes and a row budget of 8 written out: every built-in profile at 7
 /// drafts and costs of 0.2 since Qwen's updated head (GitHub #972, measured
-/// on the RTX 5090 and on rented RTX 5070 Ti and RTX 3060 cards), and none
-/// with no profile.
+/// on the RTX 5090 and on rented RTX 5070 Ti and RTX 3060 cards), a chain
+/// step 0.073 since GitHub #986, and none with no profile.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
@@ -6643,7 +6670,7 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
         };
         assert_eq!(started(&[]).speculation, head(7), "{name}");
         assert_eq!(started(&[]).draft_rows, matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(8), "{name}");
-        assert_eq!((started(&[]).draft_column_cost, started(&[]).draft_step_cost), (200, 200), "{name}");
+        assert_eq!((started(&[]).draft_column_cost, started(&[]).draft_step_cost), (200, 73), "{name}");
         // A backend named for every model keeps the profile's window for the head.
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(7), "{name}");
         let own = started(&["--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-tokens", "3", "--qwen435ba3b-spec-draft-rows", "6"]);

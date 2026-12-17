@@ -273,6 +273,8 @@ async fn main() {
         draft_rows: _,
         draft_column_cost: _,
         draft_step_cost: _,
+        draft_wide_round_cost: _,
+        draft_wide_row_cost: _,
         draft_length_rows: _,
         draft_round_costs: _,
         draft_vocab: _,

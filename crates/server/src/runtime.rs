@@ -145,6 +145,11 @@ pub struct EngineShape {
     /// Qwen4-35B-A3B's MTP head's chain step (`--spec-draft-step-cost`,
     /// GitHub #833), in thousandths of a round with one draft.
     pub draft_step_cost: u32,
+    /// Qwen4-35B-A3B's MTP head's rounds past 8 rows
+    /// (`--spec-draft-wide-round-cost`, `--spec-draft-wide-row-cost`, GitHub
+    /// #986): a base and each row, in thousandths of a round of one row.
+    pub draft_wide_round_cost: u32,
+    pub draft_wide_row_cost: u32,
     /// The rows Qwen4-35B-A3B's draft length allots a round within
     /// (`--spec-draft-length-rows`, GitHub #869).
     pub draft_length_rows: u32,
@@ -282,6 +287,8 @@ impl Default for EngineShape {
             draft_rows: 0,
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
+            draft_wide_round_cost: ignis_core::speculation::MTP_WIDE_ROUND_COST_MILLI,
+            draft_wide_row_cost: ignis_core::speculation::MTP_WIDE_ROW_COST_MILLI,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
             draft_round_costs: ignis_core::speculation::DraftRoundCosts::Linear,
             draft_vocab: true,
@@ -357,6 +364,8 @@ impl From<&crate::config::Config> for EngineShape {
             draft_rows: config.draft_rows.unwrap_or(0),
             draft_column_cost: config.draft_column_cost,
             draft_step_cost: config.draft_step_cost,
+            draft_wide_round_cost: config.draft_wide_round_cost,
+            draft_wide_row_cost: config.draft_wide_row_cost,
             draft_length_rows: config.draft_length_rows,
             draft_round_costs: config.draft_round_costs,
             draft_vocab: config.draft_vocab,
@@ -427,13 +436,17 @@ pub fn flash_next_speculation(
     // GitHub #829: a DFlash2 lane verifies the drafts that pay at the load's column cost; GitHub #833: so does
     // the MTP head on Qwen4-35B-A3B's draft vocabulary, whose chain stops at that cost and its step's. GitHub
     // #869: within the load's rows. GitHub #890: DFlash2's at the measured rounds the load names, where it
-    // names some; the head's rounds were not measured so, and keep the column cost.
+    // names some; GitHub #986: the head's priced by their rows, past 8 rows at its wide costs.
     let round_costs = if backend == SpeculativeBackend::Dflash2 { shape.draft_round_costs.table() } else { None };
     let draft_length = ignis_core::speculation::DraftLength::new(shape.draft_column_cost)
         .with_rows(shape.draft_length_rows)
         .with_round_costs(round_costs);
     FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows)
-        .map(|s| s.with_draft_length(draft_length).with_chain_step_cost(shape.draft_step_cost))
+        .map(|s| {
+            s.with_draft_length(draft_length)
+                .with_chain_step_cost(shape.draft_step_cost)
+                .with_wide_costs(shape.draft_wide_round_cost, shape.draft_wide_row_cost)
+        })
         // GitHub #976: read by the MTP head on a draft vocabulary alone.
         .map(|s| Some(s.with_draft_rule(speculation.draft_rule(), speculation.drafter_sampling())))
 }
@@ -3240,9 +3253,14 @@ mod tests {
         // GitHub #833: on the model's draft vocabulary (the load attaches Qwen4-35B-A3B's) the head states a
         // chance for each draft, and its rounds verify the drafts that pay at the same column cost.
         let list = ignis_core::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap();
-        assert_eq!(head.with_draft_vocab(list).draft_length(), DraftLength::default());
-        let chain = ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0 };
-        assert_eq!(head.with_draft_vocab(list).mtp_chain(), chain, "its chain stops at the column's and the step's costs");
+        // GitHub #986: priced by their rows, past 8 rows at the load's wide costs.
+        let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 50 };
+        assert_eq!(head.with_draft_vocab(list).draft_length(), DraftLength::default().with_row_costs(Some(by_rows)));
+        let chain =
+            ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0, wide_cost: 2.3, wide_row_cost: 0.07, rows: 8 };
+        assert_eq!(head.with_draft_vocab(list).mtp_chain(), chain, "its chain stops at the price of its rows and steps");
+        let wide = flash_next_speculation(&EngineShape { draft_wide_round_cost: 2000, draft_wide_row_cost: 100, ..named }, present).unwrap().unwrap();
+        assert_eq!((wide.with_draft_vocab(list).mtp_chain().wide_cost, wide.with_draft_vocab(list).mtp_chain().wide_row_cost), (2.0, 0.1));
         // GitHub #976: its lanes that sample draw their drafts unless the load names the fixed draft.
         let drafter = ignis_core::DrafterSampling::default();
         let with_rule = |rule| {
@@ -3284,9 +3302,12 @@ mod tests {
             assert_eq!(whole.sampled_draft(), None, "{backend:?}: the whole head draws no draft");
             assert_eq!(whole.draft_length().chooses(), backend == Dflash2, "{backend:?}: only DFlash2 states a chance on the whole head");
             assert_eq!(served(&on, "qwen3.8-flash-next").draft_vocab(), None, "{backend:?}: Flash-Next has no list");
+            // GitHub #986: the head's rounds priced by their rows.
+            let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 50 };
+            let priced = |length: DraftLength| if backend == Mtp { length.with_row_costs(Some(by_rows)) } else { length };
             let wider = served(&EngineShape { draft_length_rows: 16, ..on }, "qwen4-35b-a3b");
-            assert_eq!(wider.draft_length(), DraftLength::default().with_rows(16), "{backend:?}");
-            assert_eq!(served(&on, "qwen4-35b-a3b").draft_length(), DraftLength::default(), "{backend:?}: 8 rows by default");
+            assert_eq!(wider.draft_length(), priced(DraftLength::default().with_rows(16)), "{backend:?}");
+            assert_eq!(served(&on, "qwen4-35b-a3b").draft_length(), priced(DraftLength::default()), "{backend:?}: 8 rows by default");
         }
     }
 
@@ -3333,7 +3354,9 @@ mod tests {
         let budget8 = with("rtx5090", None);
         assert_eq!((sure(budget8, 2), sure(budget8, 4)), (3, 1), "the window the default budget hands back");
         let head = served(&["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-rows", "16"]);
-        assert_eq!(head.draft_length(), profiles, "the MTP head at the profile's column cost");
+        // GitHub #986: beside its own costs past 8 rows and of a chain step.
+        let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 73 };
+        assert_eq!(head.draft_length(), profiles.with_row_costs(Some(by_rows)), "the MTP head at the profile's column cost");
         let named = EngineShape {
             speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::Mtp, 2).unwrap()),
             draft_round_costs: DraftRoundCosts::Rtx5090,
@@ -3688,6 +3711,8 @@ mod tests {
             draft_rows: 0,
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
+            draft_wide_round_cost: ignis_core::speculation::MTP_WIDE_ROUND_COST_MILLI,
+            draft_wide_row_cost: ignis_core::speculation::MTP_WIDE_ROW_COST_MILLI,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
             draft_round_costs: ignis_core::speculation::DraftRoundCosts::Linear,
             draft_vocab: true,

@@ -766,12 +766,12 @@ struct ignis_model_load_options {
    * share of the rows it scored), how a verify round's commit stops the head's chain: each step
    * drafts one more token for the lanes whose drafts so far pay for another, the step skipped
    * where no lane's do, on the device (the commit graph's conditional nodes). With
-   * `mtp_chain_threshold` 0, a lane drafts one more while p * q * C > (column + step) * E, the
-   * drafts so far all taken with chance p (the product of their chances), q the latest draft's
-   * chance, E the tokens they commit and C their round's time in rounds of one draft (1 + column
-   * * j + step * (j - 1) after j drafts): `mtp_chain_column_cost` is what a verified draft column
-   * adds to a round and `mtp_chain_step_cost` what a chain step adds, as shares of a round with
-   * one draft. A positive `mtp_chain_threshold` is a measurement's arm: one more while the product
+   * `mtp_chain_threshold` 0 (GitHub #986), the round's lanes draft one more together while a longer
+   * window, each lane's later drafts taken as often as its last, would commit more tokens a unit of
+   * round time than the best window they hold, the time priced by the round's rows and the chain's
+   * steps (`mtp_chain_wide_*`, below): `mtp_chain_column_cost` is what a row adds to a round up to 8
+   * rows and `mtp_chain_step_cost` what a chain step adds, as shares of a round of one row. A
+   * positive `mtp_chain_threshold` is a measurement's arm: a lane drafts one more while the product
    * of the drafts' chances (a threshold rule) stays at or above it. All
    * three 0 drafts the whole window every round, as before; anything nonzero without a draft
    * vocabulary under MTP is refused by name, as is a negative or non-finite value. Appended at the
@@ -823,6 +823,15 @@ struct ignis_model_load_options {
    * load reads none. Fixed for the life of the load. Appended at the end: the struct grew by one
    * uint32 and its tail padding. */
   uint32_t prefill_attention_pairs;
+  /* GitHub #986: beside the mtp_chain_* costs, how they price a round of r rows, as shares of a round
+   * of one row (kernel/src/flash_next/mtp_length.h): 1 + column * (r - 1) up to 8 rows,
+   * `mtp_chain_wide_cost` + `mtp_chain_wide_row_cost` * r past them, plus step for each chain step
+   * drafted; and the rows a round is allotted within, `mtp_chain_rows` (0: every window of the width,
+   * else at most 32). Read with the other mtp_chain_* fields, the costs refused as they are when
+   * negative or non-finite. Appended at the end, in the padding and on: the struct grew by two words. */
+  float mtp_chain_wide_cost;
+  float mtp_chain_wide_row_cost;
+  uint32_t mtp_chain_rows;
 };
 
 #ifdef __cplusplus
@@ -830,7 +839,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 280,
+static_assert(sizeof(struct ignis_model_load_options) == 288,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -876,7 +885,10 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, solo_narrow_tokens) == 260 &&
                   offsetof(struct ignis_model_load_options, prefill_hc_activations) == 264 &&
                   offsetof(struct ignis_model_load_options, prefill_graph_bytes) == 268 &&
-                  offsetof(struct ignis_model_load_options, prefill_attention_pairs) == 272,
+                  offsetof(struct ignis_model_load_options, prefill_attention_pairs) == 272 &&
+                  offsetof(struct ignis_model_load_options, mtp_chain_wide_cost) == 276 &&
+                  offsetof(struct ignis_model_load_options, mtp_chain_wide_row_cost) == 280 &&
+                  offsetof(struct ignis_model_load_options, mtp_chain_rows) == 284,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

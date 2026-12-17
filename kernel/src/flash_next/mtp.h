@@ -24,6 +24,7 @@
 #include "bind.h"
 #include "embed_head.h"
 #include "flash_next_internal.h"
+#include "mtp_length.h"
 
 #include "ignis_moe.h"
 
@@ -116,21 +117,29 @@ int32_t append_drafts(const int32_t *chain_tokens, int32_t lanes, int32_t width,
 
 // GitHub #833: how a verify round's commit stops the head's chain (ignis_model.h's mtp_chain_*): the
 // costs' rule, or a threshold rule on the drafts' joint chance (a measurement's arm); all 0 drafts the
-// whole window.
+// whole window. GitHub #986: the costs price a round by its rows (mtp_length.h), within `rows` rows
+// (0: the width's window).
 struct MtpChain {
   float column_cost = 0.0F;
   float step_cost = 0.0F;
   float threshold = 0.0F;
+  float wide_cost = 0.0F;
+  float wide_row_cost = 0.0F;
+  int32_t rows = 0;
   bool stops() const { return column_cost > 0.0F || step_cost > 0.0F || threshold > 0.0F; }
+  IGNIS_MTP_LENGTH_HD mtp_length::Price price() const { return {column_cost, wide_cost, wide_row_cost, step_cost}; }
 };
 
-// GitHub #833: after `drafted` drafts (1 <= drafted < width), whether each lane drafts one more, by
-// `rule` on its chances so far (`chances` FP32 [lanes][width]): go[l] (I32 [lanes]) is its previous
-// value (1 at drafted 1) and the rule's answer. A lane that stops has drafts[l][drafted..width) set
-// to -1 and their chances to 0, so it hands on the drafts it made. With `handle` set (`conditional`),
-// a commit graph's conditional is set to whether any lane goes on, which runs the next chain step
-// or skips it; eagerly the step runs and a stopped lane's draft is not appended (append_drafts'
-// `go`), so both hand on the same drafts. Graph-safe.
+// GitHub #833: after `drafted` drafts (1 <= drafted < width), whether the lanes draft one more, by
+// `rule` on their chances so far (`chances` FP32 [lanes][width]): go[l] (I32 [lanes]) is its previous
+// value (1 at drafted 1) and the rule's answer. GitHub #986: under the costs the round's lanes go on
+// together while a longer window, each lane's later drafts taken as often as its last, would commit
+// more tokens a unit of round time (mtp_length.h's price, the chain's steps counted) than the best
+// window they hold, within the rule's rows; the threshold arm decides a lane at a time. A lane that
+// stops has drafts[l][drafted..width) set to -1 and their chances to 0, so it hands on the drafts it
+// made. With `handle` set (`conditional`), a commit graph's conditional is set to whether any lane
+// goes on, which runs the next chain step or skips it; eagerly the step runs and a stopped lane's
+// draft is not appended (append_drafts' `go`), so both hand on the same drafts. Graph-safe.
 int32_t chain_decide(const MtpChain &rule, const float *chances, int32_t lanes, int32_t width, int32_t drafted,
                      int32_t *go, int32_t *drafts, float *chances_out, cudaGraphConditionalHandle handle,
                      bool conditional, cudaStream_t stream);

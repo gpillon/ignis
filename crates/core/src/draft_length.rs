@@ -41,6 +41,14 @@
 //! width at its measured time in place of the column cost: `sum_i E_i(k)`
 //! over `T(lanes, k)`, among the windows measured.
 //!
+//! GitHub #986: the MTP head's rounds are priced by their rows ([`RowPrice`]):
+//! a cost a row up to 8 rows, past them a base and a smaller cost a row, as
+//! one launch a product takes them on a card of compute capability 12.0 and
+//! up, and the steps its chain took, `sum_i E_i(k)` over
+//! `P(lanes * (k + 1), steps)`. The head's chances come corrected to the share
+//! of drafts a round takes (`kernel/src/flash_next/mtp_length.h`), so neither
+//! this rule nor the chain's stop corrects them again.
+//!
 //! Only what is verified changes: every draft is still the drafter's, and every
 //! committed token the target's. A round's width was ADR 0056's numerical
 //! class until GitHub #838 (its logits moved in their last bits with it);
@@ -69,6 +77,47 @@ pub struct DraftLength {
     column_cost_milli: u32,
     rows: u32,
     round_costs: Option<&'static RoundCosts>,
+    row_costs: Option<RowCosts>,
+}
+
+/// GitHub #986: what the MTP head's rounds cost beside the column cost, in
+/// thousandths of a round of one row: a round past 8 rows' base and each of
+/// its rows (`spec.draft_wide_round_cost`, `spec.draft_wide_row_cost`), and a
+/// step of the head's chain (`spec.draft_step_cost`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowCosts {
+    pub wide_milli: u32,
+    pub wide_row_milli: u32,
+    pub step_milli: u32,
+}
+
+/// GitHub #986: what a verify round of `rows` rows after `steps` steps of
+/// the MTP head's chain costs, as shares of a round of one row: `1 + row *
+/// (rows - 1)` up to 8 rows, `wide + wide_row * rows` past them, plus `step`
+/// a step. The twin of `kernel/src/flash_next/mtp_length.h`'s `round_price`,
+/// which the chain's stop prices a round with: the same f32 fused
+/// multiply-adds on the same floats ([`DraftLength::price`]), so the same
+/// bits, which the tests here and `kernel/tests/test_flash_next_mtp.cu` hold
+/// to the same worked values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowPrice {
+    pub row: f32,
+    pub wide: f32,
+    pub wide_row: f32,
+    pub step: f32,
+}
+
+impl RowPrice {
+    pub fn round(&self, rows: u32, steps: u32) -> f32 {
+        let r = rows as f32;
+        let round = if rows <= FLASH_NEXT_DEFAULT_VERIFY_ROWS { self.row.mul_add(r - 1.0, 1.0) } else { self.wide_row.mul_add(r, self.wide) };
+        self.step.mul_add(steps as f32, round)
+    }
+}
+
+/// A cost in thousandths as the leaf takes it.
+fn share(milli: u32) -> f32 {
+    milli as f32 / 1000.0
 }
 
 /// GitHub #890: what a DFlash2 verify round of Qwen4-35B-A3B costs, measured
@@ -169,7 +218,7 @@ impl DraftLength {
     /// round that verifies none; 0 verifies every draft. Allotted within
     /// [`Self::DEFAULT_ROWS`].
     pub const fn new(column_cost_milli: u32) -> Self {
-        Self { column_cost_milli, rows: Self::DEFAULT_ROWS, round_costs: None }
+        Self { column_cost_milli, rows: Self::DEFAULT_ROWS, round_costs: None, row_costs: None }
     }
 
     /// This rule with a round's window allotted within `rows` rows
@@ -183,6 +232,24 @@ impl DraftLength {
     /// column cost with `None`.
     pub const fn with_round_costs(self, round_costs: Option<&'static RoundCosts>) -> Self {
         Self { round_costs, ..self }
+    }
+
+    /// GitHub #986: this rule with its rounds priced by their rows
+    /// ([`RowPrice`]) at the column cost and `row_costs`, or at the column
+    /// cost alone with `None`.
+    pub const fn with_row_costs(self, row_costs: Option<RowCosts>) -> Self {
+        Self { row_costs, ..self }
+    }
+
+    /// GitHub #986: the price of a round by its rows, where the rule names
+    /// one: the column cost a row up to 8 rows and its [`RowCosts`].
+    pub fn price(&self) -> Option<RowPrice> {
+        self.row_costs.map(|c| RowPrice {
+            row: share(self.column_cost_milli),
+            wide: share(c.wide_milli),
+            wide_row: share(c.wide_row_milli),
+            step: share(c.step_milli),
+        })
     }
 
     pub fn column_cost_milli(&self) -> u32 {
@@ -266,6 +333,11 @@ impl DraftLength {
     /// windows measured: past 8 rows where the drafts pay for the step in a
     /// round's time there, whatever [`DraftLength::rows`] says (the cap
     /// stood for that step, which the column cost cannot see).
+    ///
+    /// GitHub #986: a rule that prices its rounds by their rows (the MTP
+    /// head's, [`DraftLength::price`]) divides by `P(lanes * (k + 1), longest
+    /// - 1)`, the steps its chain took to draft the longest lane's drafts
+    /// counted in every window, within [`DraftLength::rows`].
     pub fn allot(&self, lanes: &[Proposed<'_>]) -> Vec<usize> {
         let every: Vec<usize> = lanes.iter().map(|lane| lane.drafts).collect();
         let longest = every.iter().copied().max().unwrap_or(0);
@@ -297,7 +369,13 @@ impl DraftLength {
         } else {
             measured.len().min(longest)
         };
-        let time = |k: usize| if measured.is_empty() { 1.0 + per_row * k as f64 } else { f64::from(measured[k - 1]) };
+        let price = self.price();
+        let steps = longest.saturating_sub(1) as u32;
+        let time = |k: usize| match price {
+            Some(price) => f64::from(price.round((lanes.len() * (k + 1)) as u32, steps)),
+            None if measured.is_empty() => 1.0 + per_row * k as f64,
+            None => f64::from(measured[k - 1]),
+        };
         let (mut best, mut best_rate) = (1, 0.0);
         for k in 1..=widest {
             let rate = tokens.iter().map(|at| at[k]).sum::<f64>() / time(k);
@@ -339,6 +417,8 @@ impl Default for DraftLength {
 /// The share of drafts a greedy target accepts after every draft before them,
 /// by the chance the drafter stated: the chance itself, which the RTX 5090's
 /// measurement found within about 0.1 of the share over 1,254 rounds (#829).
+/// GitHub #986: the MTP head's chances arrive as that share already, corrected
+/// where the leaf makes them.
 pub fn accepted(chance: f32) -> f64 {
     f64::from(chance.clamp(0.0, 1.0))
 }
@@ -566,6 +646,55 @@ mod tests {
             assert!(lanes as usize * (row.len() + 1) <= 16);
         }
         assert_eq!(DraftLength::default().round_costs(), None, "the column cost unless a load names a table");
+    }
+
+    /// GitHub #986: the price of a round by its rows is the leaf's
+    /// (`kernel/src/flash_next/mtp_length.h`), held bit for bit to the worked
+    /// values `kernel/tests/test_flash_next_mtp.cu` holds that one to, at the
+    /// prototype's costs, which a rule's thousandths give as the leaf takes
+    /// them.
+    #[test]
+    fn a_rounds_price_by_its_rows_is_the_leafs() {
+        let price = RowPrice { row: 0.2, wide: 2.3, wide_row: 0.07, step: 0.073 };
+        let worked = [(1, 0, 1.0f32), (2, 0, 1.2), (8, 0, 2.4), (9, 0, 2.93), (4, 2, 1.746), (12, 1, 3.2129998), (16, 6, 3.858), (32, 6, 4.978)];
+        for (rows, steps, want) in worked {
+            assert_eq!(price.round(rows, steps).to_bits(), want.to_bits(), "{rows} rows after {steps} steps");
+        }
+        assert_eq!(MTP_HEAD.price(), Some(price));
+        assert_eq!(DraftLength::new(200).price(), None, "the column cost alone unless the rule names its row costs");
+    }
+
+    /// The prototype's costs (GitHub #986): a row 0.2, past 8 rows 2.3 and
+    /// 0.07 a row, a chain step 0.073.
+    const MTP_HEAD: DraftLength =
+        DraftLength::new(200).with_row_costs(Some(RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 73 }));
+
+    /// GitHub #986: priced by their rows, lanes sure of their drafts go past 8
+    /// rows where a round there costs less a row (two lanes to 7 drafts, 16
+    /// rows; eight to 3, 32 rows), less sure ones stop where the step past 8
+    /// rows outweighs what they commit (two lanes at 0.7: 2 drafts), and
+    /// within 8 rows the same lanes keep 3, 1 and 1. A lane alone counts the
+    /// steps its chain took: on even chances of 0.65 after 7 drafts it verifies
+    /// 3, where the column cost alone gives 2.
+    #[test]
+    fn rounds_priced_by_their_rows_go_past_8_rows_where_they_pay() {
+        let wide = MTP_HEAD.with_rows(32);
+        assert_eq!(wide.allot(&every(1, &SURE)), [7]);
+        assert_eq!(wide.allot(&every(1, &UNSURE)), [1]);
+        assert_eq!(wide.allot(&every(1, &[0.65; 7])), [3]);
+        assert_eq!(DraftLength::new(200).allot(&every(1, &[0.65; 7])), [2], "the column cost alone");
+        assert_eq!(wide.allot(&every(2, &SURE)), [7; 2]);
+        assert_eq!(wide.allot(&every(2, &[0.85; 7])), [7; 2]);
+        assert_eq!(wide.allot(&every(2, &[0.7; 7])), [2; 2]);
+        assert_eq!(wide.allot(&every(3, &[0.7; 7])), [5; 3]);
+        assert_eq!(wide.allot(&every(4, &[0.8; 7])), [6; 4]);
+        assert_eq!(wide.allot(&every(8, &SURE)), [3; 8], "8 lanes: 32 rows");
+        assert_eq!(wide.allot(&every(8, &[0.5; 7])), [2; 8]);
+        assert_eq!(MTP_HEAD.allot(&every(2, &SURE)), [3; 2], "within 8 rows");
+        assert_eq!(MTP_HEAD.allot(&every(3, &SURE)), [1; 3]);
+        assert_eq!(MTP_HEAD.with_rows(16).allot(&every(8, &SURE)), [1; 8]);
+        let off = DraftLength::new(0).with_row_costs(MTP_HEAD.row_costs);
+        assert_eq!(off.allot(&every(2, &UNSURE)), [7; 2], "a column cost of 0 verifies every draft");
     }
 
     /// With the rule off, or a lane whose drafter stated no chance for its

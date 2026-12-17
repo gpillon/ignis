@@ -513,7 +513,10 @@ slower than no drafting
 `rtxpro6000`, `dgx-spark` and `rtx-24gb` turn it on as `rtx5090` does, at 8
 lanes, and `rtx-16gb` and `rtx-12gb` at 4 lanes and a row budget of 8 written
 out, which a window of 7 needs: at 5 rows it wrote what 4 drafts write
-([profiles](profiles.md#rtx-16gb)). `--qwen435ba3b-spec-draft-tokens 2` with
+([profiles](profiles.md#rtx-16gb)). Since then the profiles price a step of
+the chain at 0.073 of a round of one row, its rounds being priced by their rows
+([the head drafts as many as pay](#qwen4-35b-a3bs-two-drafters)).
+`--qwen435ba3b-spec-draft-tokens 2` with
 `--spec-draft-column-cost 0.075 --spec-draft-step-cost 0.05` gives back the
 earlier values. With no profile it is
 **off until you turn it on** with `--spec-backend mtp`, and `--spec-backend off`
@@ -672,24 +675,22 @@ back to the earlier rule.
 
 **The head drafts as many as pay.** The MTP head, which makes its
 drafts one after another, says how sure it is of each too: the share its pick
-holds of the draft vocabulary's rows. A request alone then drafts one more token
-only while the head's drafts so far are likely enough to be taken to pay for the
-time another draft adds, its verified column and one more step of the head
-(`--spec-draft-step-cost`, `0.05` of a round with one draft measured on the
-RTX 5090), up to its window, and verifies the drafts that pay as DFlash2 does.
-The earlier head's first draft is taken about 80% of the time and its second about half
-as often after it, so most rounds draft and verify two, and a round whose first
-draft is unsure stops at one. Replayed on the head's own drafts at the costs
-measured on the RTX 5090, that writes about 1.4% more tokens a second than two
-drafts every round, where a third draft every round is slower than two (a
-3-draft window drafts it only where it pays). The head published at
-`c93e56b8` is taken more often past its first draft, but states its later
-drafts as surer than they turn out on prose, so the profiles price both costs
-at 0.2 ([above](#mtp-for-qwen4-35b-a3b)); from 0.4 a round stops at its first
-draft. Two requests or more at once
-draft the window and verify the drafts that pay over all of theirs, as
-DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
-window every round.
+holds of the draft vocabulary's rows, and on a request that samples its square
+root. It states them surer than they turn out, so the chance it hands on is
+corrected to the share of such drafts a round takes: one it is 95% sure of,
+about 63%. The requests of a round, one alone or several, then draft one more
+token together only while a longer window, each request's later drafts taken
+as often as its last, would write more tokens for the round's time than the
+best window their drafts already make, up to the window, and verify the drafts
+that pay over all of theirs. The round's time is priced by its rows, as shares
+of a round of one row: up to 8 rows `--spec-draft-column-cost` a row, past
+them, on a card where such a round reads its dense matrices once
+([the row budget](#the-row-budget)), a base and a smaller cost a row
+(`--spec-draft-wide-round-cost`, `--spec-draft-wide-row-cost`), and each step
+of the head's chain (`--spec-draft-step-cost`). No clock is read and nothing is
+timed at start: the same text gives the same lengths on every run. A
+`--spec-draft-column-cost` of `0` drafts and verifies the whole window every
+round.
 
 **How to choose.** On the RTX 5090 the head writes recorded agent requests
 faster than DFlash2, 585 tokens a second against 396 at the
@@ -889,26 +890,28 @@ logged for it.
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
   two settings, the shape options, the row budget and Qwen4-35B-A3B's column
-  and step costs, the draft length's rows and round costs and the draft
-  vocabulary. A config file
+  and step costs and costs past 8 rows, the draft length's rows and round
+  costs and the draft vocabulary. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the shape options and
   the draft length's round costs, and the draft rule, the drafter's two
-  settings, the column cost, the step cost, the draft length's rows and the
-  draft vocabulary but on Qwen4-35B-A3B, whose head reads them all (the rule,
-  its settings, the costs and the rows on its draft vocabulary alone: with it
-  off, the head ignores them); its rounds keep the cost of a column on every profile. The head's own window counts,
+  settings, the column cost, the step cost, the costs past 8 rows, the draft
+  length's rows and the draft vocabulary but on Qwen4-35B-A3B, whose head
+  reads them all (the rule, its settings, the costs and the rows on its draft
+  vocabulary alone: with it off, the head ignores them); its rounds are priced
+  by their rows on every profile, never at measured round times. The head's own window counts,
   and a window past its range is still refused, except on a switch where a
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
   ignored on a Flash-Next or Qwen4-35B-A3B load, Qwen4-35B-A3B's DFlash2 among
   them, and on a switch to one, the row budget is ignored on the 27B, and
-  the column cost, the step cost, the draft length's rows and round costs and
-  the draft vocabulary on Flash-Next, whose head states no chance and has no
-  list.
+  the column cost, the step cost, the costs past 8 rows, the draft length's
+  rows and round costs and the draft vocabulary on Flash-Next, whose head
+  states no chance and has no list. DFlash2 ignores the step cost and the
+  costs past 8 rows, the MTP head's alone.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

@@ -1390,19 +1390,23 @@ chances, a column costing each lane's row, within 8 rows by default
 (`spec.draft_length_rows`, #869), and each lane verifies its drafts up
 to it (#834). DFlash2 on a card whose profile names its measured rounds
 (`spec.draft_round_costs`, the `rtx5090` profile's) prices a round of one to
-four lanes at its measured time instead, past 8 rows where it pays (#890). It is chosen when the drafts are handed back, so a moved
+four lanes at its measured time instead, past 8 rows where it pays (#890). The
+MTP head prices a round by its rows (#986): the column cost a row up to 8 rows,
+past them a base and a cost a row (`spec.draft_wide_round_cost`,
+`spec.draft_wide_row_cost`), and its chain's steps (`spec.draft_step_cost`).
+It is chosen when the drafts are handed back, so a moved
 conversation carries it as the drafts it keeps; the round runs at its lanes'
-longest. DFlash2 still proposes its whole block every round; the MTP head, a
-lane alone, drafts one more only while its drafts so far pay for another's
-column and chain step (`spec.draft_step_cost`), the commit's chain steps
-conditional on the device (#833).
+longest. DFlash2 still proposes its whole block every round; the MTP head's
+lanes draft one more together only while a longer window would pay at that
+price, the commit's chain steps conditional on the device (#833, #986).
 
 **Stated chance**:
 The chance a drafter states for a draft, in (0, 1]: a **DFlash2** drafter's,
 the share its candidate holds of the selector's scores of the column's 16
 candidates, after the draft before it; an **MTP head**'s on its draft
-vocabulary (#833), its pick's softmax share of the rows it scored. On
-Qwen4-35B-A3B it decides the **draft length** (#829).
+vocabulary (#833), its pick's softmax share of the rows it scored (on a lane
+that samples, its square root, #976), corrected to the share of such drafts a
+round takes (#986). On Qwen4-35B-A3B it decides the **draft length** (#829).
 
 **Draft setting**:
 A `spec` field only a drafter reads: the **draft window**, the proposal head,
@@ -1411,7 +1415,8 @@ the **draft rule** and the drafter's temperature factor and top-p, the
 cost table, Flash-Next's and Qwen4-35B-A3B's row budget (`spec.draft_rows`) and
 Qwen4-35B-A3B's **draft length**'s column cost (`spec.draft_column_cost`), rows
 (`spec.draft_length_rows`) and round costs (`spec.draft_round_costs`), its **MTP head**'s chain step cost
-(`spec.draft_step_cost`) and its draft vocabulary's switch (`spec.draft_vocab`). It counts only
+(`spec.draft_step_cost`) and costs of a round past 8 rows (`spec.draft_wide_round_cost`,
+`spec.draft_wide_row_cost`), and its draft vocabulary's switch (`spec.draft_vocab`). It counts only
 where the speculation that reads it runs: under `off`, with no backend, beside
 an **MTP head** (DFlash2's own; the costs but on Qwen4-35B-A3B) and on the model
 whose drafter does not read it, it is ignored, neither refused nor dropped (#729).

@@ -110,8 +110,9 @@ The default: a 32 GB RTX 5090.
 
 Qwen4-35B-A3B runs here at a context of 1,048,576 tokens, with 8
 lanes, 2,048 tokens a prefill chunk and MTP at up to 7 draft tokens, a
-verified column and a step of the head each priced at 0.2 of a round, as measured on the
-card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), its
+verified column priced at 0.2 of a round, as measured on the
+card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), and a
+step of the head at 0.073, its
 DFlash2, where you name it, pricing its rounds at the times measured on the card
 (`spec.draft_round_costs: rtx5090`,
 [it verifies the drafts that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)), and
@@ -274,7 +275,7 @@ Linux ([finding](../../findings/2026-10-18-rtxpro6000-profile-measured.md)).
 |---|---|---|---|
 | Context | 1,048,576 | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled` or after a switch from the 27B serving images, tower and pool in VRAM | on, tower and pool in VRAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, up to 7 draft tokens at costs of 0.2, as on `rtx5090` |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, up to 7 draft tokens at a column cost of 0.2, as on `rtx5090` |
 | Decode lanes | 8 (the default) | 8 | 8 |
 | Prefill chunk | 2,048 | 8,192 | 2,048 |
 | VRAM headroom | default | default | default |
@@ -323,7 +324,7 @@ that size with a memory of its own is no class. No release runs there yet
 |---|---|---|---|
 | Context | 1,048,576 | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled`, tower and pool in VRAM | on, tower and pool in VRAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, at most 7 draft tokens at costs of 0.2, [those that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters) |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, at most 7 draft tokens at a column cost of 0.2, [those that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters) |
 | Decode lanes | 8 (the default) | 8 | 8 |
 | Prefill chunk | 2,048 | 2,048 | 2,048 |
 | VRAM headroom | 48 GiB | 48 GiB | 48 GiB |
@@ -367,7 +368,7 @@ that entry ([Get a model](../guides/models.md)).
 |---|---|---|
 | Context | 262,144, the positions it was trained on | 524,288, never lowered for its experts |
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same |
-| Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, up to 7 draft tokens, a row budget of 8, costs of 0.2 |
+| Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, up to 7 draft tokens, a row budget of 8, a column cost of 0.2 |
 | Decode lanes | 2 | 4 |
 | Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048; up to 16,384 with no lane decoding: the solo width `auto`, each span within a wait of 1 s ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 1,200 MiB | the default, 1,536 MiB |
@@ -497,7 +498,7 @@ measured it.
 |---|---|---|
 | Context | 131,072, adapting 16,384 tokens at a time (`model.adapt_context_step`) | 262,144, never lowered for its experts |
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | the same |
-| Speculation | MTP, the 27B's own head, 7 draft tokens | its MTP head, up to 7 draft tokens, a row budget of 8, costs of 0.2 |
+| Speculation | MTP, the 27B's own head, 7 draft tokens | its MTP head, up to 7 draft tokens, a row budget of 8, a column cost of 0.2 |
 | Decode lanes | 1 | 4 |
 | Prefill chunk | 512, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 4,096, with no lane decoding too: the solo width named at it ([its `auto`](../configuration/context-and-speculation.md#qwen4-35b-a3bs-auto)) |
 | VRAM headroom | 512 MiB | 512 MiB |
@@ -639,7 +640,7 @@ measured on an RTX 3090
 |---|---|---|
 | Context | 1,048,576 | 1,048,576 |
 | Vision | on, tower and pool in host RAM (`vision.residency: host`) | on, in host RAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, up to 7 draft tokens at costs of 0.2 |
+| Speculation | DFlash2, 7 draft tokens | MTP, up to 7 draft tokens at a column cost of 0.2 |
 | Decode lanes | 8 (the default) | 8 |
 | Prefill chunk | 2,048, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048 |
 | VRAM headroom | 1,200 MiB | default |

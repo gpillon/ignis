@@ -16,6 +16,8 @@
 //
 // GitHub #833: the chain's stop (mtp::chain_decide, append_drafts' `go`): the rule's answers worked by
 // hand, a stopped lane's hand-back, and a commit graph's conditional step run only where a lane goes on.
+// GitHub #986: one lane and several, a round priced by its rows (mtp_length.h, whose price and corrected
+// chance hold worked values).
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
@@ -26,6 +28,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -224,13 +228,20 @@ void media_case(bool mapped) {
   cudaFree(d_rows);
 }
 
-// GitHub #833: the chain's stop. chain_decide's answers are the rule's, worked by hand below: at a
-// column of 0.109 and a step of 0.066, one more after drafts of chance 0.9 (p q C = 0.898 against
-// (column + step) E = 0.3325) and not after 0.3 (0.0998 against 0.2275); after 0.9 and 0.5 not
-// (0.2889 against 0.411), after 0.95 and 0.9 yes (0.988 against 0.491); the arm's threshold rule at
-// 0.35 goes on after 0.6 and stops after 0.3. A lane that stops hands -1 and 0 past
-// its drafts, keeps stopping, and appends nothing; a commit graph's conditional runs its body only
-// where a lane goes on, and the eager calls hand on what the graph does.
+// GitHub #833, #986: the chain's stop. chain_decide's answers are the rule's, worked by hand in float
+// below at the prototype's costs (a row 0.2, past 8 rows 2.3 and 0.07 a row, a step 0.073): the lanes go
+// on together while a longer window, each lane's later drafts taken as often as its last, commits more
+// tokens a unit of the round's price than the best window they hold. One lane after 0.9: 1.9 / 1.2 =
+// 1.583 held, 2.71 / 1.473 = 1.840 at two drafts, on; after 0.3: 1.083 held, falling, stops; after 0.9
+// and 0.3: windows 1 and 2 held at 1.493 and 1.473, three at 1.289, stops; within 2 rows, stops. Two
+// lanes after 0.9 and 0.3: 3.2 / 1.6 = 2.0 held, 1.978 at two drafts, and past 8 rows 1.715 to 1.847,
+// both stop; after 0.95 each, 2.438 held, 2.752 at two, both on. Two lanes after three drafts of 0.9: 2.702
+// held at 8 rows, 2.544 at 10, 2.731 at 12 rows, on, and within 8 rows they stop. Four lanes after 0.85:
+// 3.083 held at 8 rows, 3.203 at 12, on, and within 8 rows they stop. The arm's threshold rule at 0.35
+// goes on after 0.6 and stops after 0.3, a lane at a time. A lane that stops hands -1 and 0 past its
+// drafts, keeps stopping, and appends nothing; a commit graph's conditional runs its body only where a
+// lane goes on, and the eager calls hand on what the graph does. The price and the corrected chance
+// hold the worked values crates/core/src/draft_length.rs holds their twins to.
 std::vector<int32_t> decided(const fnx::mtp::MtpChain &rule, const std::vector<float> &chances, int32_t lanes,
                              int32_t width, int32_t drafted, std::vector<int32_t> &drafts, std::vector<float> &out,
                              int32_t *d_go) {
@@ -255,28 +266,78 @@ std::vector<int32_t> decided(const fnx::mtp::MtpChain &rule, const std::vector<f
 
 __global__ void mark_kernel(int32_t *flag) { *flag += 1; }
 
+void price_case() {
+  namespace ml = fnx::mtp_length;
+  const ml::Price price{0.2F, 2.3F, 0.07F, 0.073F};
+  const struct {
+    int32_t rows, steps;
+    float want;
+  } rounds[] = {{1, 0, 1.0F},   {2, 0, 1.2F},        {8, 0, 2.4F},   {9, 0, 2.93F},
+                {4, 2, 1.746F}, {12, 1, 3.2129998F}, {16, 6, 3.858F}, {32, 6, 4.978F}};
+  for (const auto &r : rounds) {
+    check(ml::round_price(price, r.rows, r.steps) == r.want,
+          "a round of " + std::to_string(r.rows) + " rows after " + std::to_string(r.steps) + " steps costs " +
+              std::to_string(r.want) + ": " + std::to_string(ml::round_price(price, r.rows, r.steps)));
+  }
+  const auto taken = [](double c) {
+    const double x = std::min(std::max(c, static_cast<double>(1e-4F)), static_cast<double>(0.9995F));
+    return 1.0 / (1.0 + std::exp(1.1 - 0.55 * std::log(x / (1.0 - x))));
+  };
+  for (const float c : {1e-6F, 1e-4F, 0.02F, 0.5F, 0.95F, 0.9995F, 1.0F}) {
+    check(std::fabs(ml::taken(c) - taken(c)) <= 1e-6, "a chance of " + std::to_string(c) + " states " +
+                                                            std::to_string(ml::taken(c)));
+  }
+  check(std::fabs(ml::taken(0.95F) - 0.62701) < 1e-4 && std::fabs(ml::taken(0.5F) - 0.24974) < 1e-4 &&
+            std::fabs(ml::taken(1.0F) - 0.95607) < 1e-4 && ml::taken(0.0F) == 0.0F,
+        "taken: 0.95 states 0.627, 0.5 0.250, 1 0.956, 0 none");
+}
+
 void chain_case() {
-  const fnx::mtp::MtpChain costs{0.109F, 0.066F, 0.0F};
+  const fnx::mtp::MtpChain costs{0.2F, 0.073F, 0.0F, 2.3F, 0.07F, 0};
   int32_t *d_go = nullptr;
   cuda_ok(cudaMalloc(&d_go, 4 * 4), "cudaMalloc go");
-  // Two lanes after one draft of a window of 3: lane 0 sure (0.9), lane 1 not (0.3).
-  std::vector<int32_t> drafts{11, 12, 13, 21, 22, 23};
   std::vector<float> out;
-  auto go = decided(costs, {0.9F, 0.8F, 0.7F, 0.3F, 0.8F, 0.7F}, 2, 3, 1, drafts, out, d_go);
-  check(go == std::vector<int32_t>{1, 0}, "after one draft: 0.9 goes on, 0.3 stops");
-  check(drafts == std::vector<int32_t>{11, 12, 13, 21, -1, -1}, "a stopped lane hands -1 past its draft");
-  check(out[4] == 0.0F && out[5] == 0.0F && out[0] == 0.9F && out[3] == 0.3F, "and chance 0 past it, the rest kept");
-  // After two drafts: 0.9 then 0.5 stops, 0.95 then 0.9 goes on; a lane already stopped stays so.
-  drafts = {11, 12, 13, 21, 22, 23};
+  const auto one = [&](const fnx::mtp::MtpChain &rule, std::vector<float> chances, int32_t drafted, int32_t before) {
+    std::vector<int32_t> drafts{1, 2, 3, 4, 5, 6, 7};
+    cuda_ok(cudaMemcpy(d_go, &before, 4, cudaMemcpyHostToDevice), "go");
+    chances.resize(7, 0.0F);
+    const auto go = decided(rule, chances, 1, 7, drafted, drafts, out, d_go);
+    return std::make_pair(go[0], drafts);
+  };
+  check(one(costs, {0.9F}, 1, 1).first == 1, "one lane after 0.9 goes on");
+  check(one(costs, {0.3F}, 1, 1).first == 0, "one lane after 0.3 stops");
+  const auto [stopped, kept] = one(costs, {0.9F, 0.3F}, 2, 1);
+  check(stopped == 0 && kept == std::vector<int32_t>{1, 2, -1, -1, -1, -1, -1}, "after 0.9 and 0.3 it stops, its two drafts kept");
+  check(out[1] == 0.3F && out[2] == 0.0F && out[6] == 0.0F, "and chance 0 past them, the rest kept");
+  check(one(costs, {0.99F, 0.99F}, 2, 0).first == 0, "a lane stopped before stays stopped, however sure its drafts");
+  fnx::mtp::MtpChain two_rows = costs;
+  two_rows.rows = 2;
+  check(one(two_rows, {0.9F}, 1, 1).first == 0, "within 2 rows a lane after one draft stops");
+  // Lanes together.
+  cuda_ok(cudaMemcpy(d_go, std::vector<int32_t>{1, 1, 1, 1}.data(), 16, cudaMemcpyHostToDevice), "go");
+  std::vector<int32_t> drafts{11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24, 25, 26, 27};
+  auto go = decided(costs, {0.9F, 0, 0, 0, 0, 0, 0, 0.3F, 0, 0, 0, 0, 0, 0}, 2, 7, 1, drafts, out, d_go);
+  check(go == std::vector<int32_t>{0, 0}, "two lanes after 0.9 and 0.3 stop together");
+  check(drafts == std::vector<int32_t>{11, -1, -1, -1, -1, -1, -1, 21, -1, -1, -1, -1, -1, -1}, "each hands its draft");
+  drafts = {11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24, 25, 26, 27};
+  go = decided(costs, {0.95F, 0, 0, 0, 0, 0, 0, 0.95F, 0, 0, 0, 0, 0, 0}, 2, 7, 1, drafts, out, d_go);
+  check(go == std::vector<int32_t>{1, 1}, "two lanes after 0.95 each go on together");
+  const std::vector<float> sure{0.9F, 0.9F, 0.9F, 0, 0, 0, 0, 0.9F, 0.9F, 0.9F, 0, 0, 0, 0};
+  go = decided(costs, sure, 2, 7, 3, drafts, out, d_go);
+  check(go == std::vector<int32_t>{1, 1}, "two lanes after three drafts of 0.9 go on past 8 rows, priced there");
+  fnx::mtp::MtpChain eight = costs;
+  eight.rows = 8;
   cuda_ok(cudaMemcpy(d_go, std::vector<int32_t>{1, 1}.data(), 8, cudaMemcpyHostToDevice), "go");
-  go = decided(costs, {0.9F, 0.5F, 0.0F, 0.95F, 0.9F, 0.0F}, 2, 3, 2, drafts, out, d_go);
-  check(go == std::vector<int32_t>{0, 1}, "after two drafts: 0.9, 0.5 stops and 0.95, 0.9 goes on");
-  check(drafts == std::vector<int32_t>{11, 12, -1, 21, 22, 23}, "the stopped lane keeps its two drafts");
-  cuda_ok(cudaMemcpy(d_go, std::vector<int32_t>{0, 1}.data(), 8, cudaMemcpyHostToDevice), "go");
-  drafts = {11, 12, 13, 21, 22, 23};
-  go = decided(costs, {0.99F, 0.99F, 0.0F, 0.95F, 0.9F, 0.0F}, 2, 3, 2, drafts, out, d_go);
-  check(go == std::vector<int32_t>{0, 1}, "a lane stopped before stays stopped, however sure its drafts");
-  // The arm: a threshold rule on the joint chance, at 0.35.
+  go = decided(eight, sure, 2, 7, 3, drafts, out, d_go);
+  check(go == std::vector<int32_t>{0, 0}, "within 8 rows they stop");
+  std::vector<int32_t> four(28, 9);
+  std::vector<float> sure4(28, 0.0F);
+  for (int32_t l = 0; l < 4; ++l) sure4[static_cast<std::size_t>(l) * 7] = 0.85F;
+  cuda_ok(cudaMemcpy(d_go, std::vector<int32_t>{1, 1, 1, 1}.data(), 16, cudaMemcpyHostToDevice), "go");
+  check(decided(costs, sure4, 4, 7, 1, four, out, d_go) == std::vector<int32_t>{1, 1, 1, 1},
+        "four lanes after 0.85 go on past 8 rows");
+  check(decided(eight, sure4, 4, 7, 1, four, out, d_go) == std::vector<int32_t>{0, 0, 0, 0}, "within 8 rows they stop");
+  // The arm: a threshold rule on the joint chance, at 0.35, a lane at a time.
   const fnx::mtp::MtpChain cut{0.0F, 0.0F, 0.35F};
   drafts = {11, 12, 21, 22};
   go = decided(cut, {0.6F, 0.0F, 0.3F, 0.0F}, 2, 2, 1, drafts, out, d_go);
@@ -374,6 +435,7 @@ int main() {
   }
   media_case(false);
   media_case(true);
+  price_case();
   chain_case();
   if (g_failed != 0) {
     std::fprintf(stderr, "flash-next MTP combine test: %d check(s) failed\n", g_failed);

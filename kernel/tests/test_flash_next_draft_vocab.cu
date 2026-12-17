@@ -21,6 +21,7 @@
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/draft_vocab.h"
+#include "flash_next/mtp_length.h"
 #include "flash_next/sampled_chain.h"
 #include "sampled_draft.cuh"
 
@@ -607,8 +608,9 @@ void refusal_case() {
 
 // GitHub #833: with k 1 the chance of each row's best is its softmax share of the rows the call
 // scored -- the list's, and the context rows filled, never an empty one -- as a host computes it
-// from the whole head's logits, within float rounding; the same on every run, bit for bit; and the
-// ids are the call's without a chance. A chance beside k 16 is refused by name.
+// from the whole head's logits, within float rounding, stated as the share of such drafts a round
+// takes (GitHub #986, mtp_length::taken); the same on every run, bit for bit; and the ids are the
+// call's without a chance. A chance beside k 16 is refused by name.
 void chance_case(int32_t cols) {
   const std::string at = " (hidden " + std::to_string(cols) + ")";
   const Head h = make_head(cols, 300U + static_cast<uint32_t>(cols));
@@ -642,17 +644,17 @@ void chance_case(int32_t cols) {
       for (int32_t id : ids) top = std::max(top, static_cast<double>(bf16_value(logits[static_cast<std::size_t>(t) * kVocab + id])));
       double sum = 0.0;
       for (int32_t id : ids) sum += std::exp(static_cast<double>(bf16_value(logits[static_cast<std::size_t>(t) * kVocab + id])) - top);
-      const double want = 1.0 / sum;
+      const double want = ignis::flash_next::mtp_length::taken(static_cast<float>(1.0 / sum));
       const double got = first.second[static_cast<std::size_t>(t)];
       check(std::fabs(got - want) <= 1e-4 * want + 1e-7,
-            "row " + std::to_string(t) + "'s chance " + std::to_string(got) + " is the host's share " + std::to_string(want) + r);
+            "row " + std::to_string(t) + "'s chance " + std::to_string(got) + " is the host's share's " + std::to_string(want) + r);
     }
     cudaFree(scratch);
     cudaFree(picks);
     cudaFree(chances);
     cudaFree(x_dev);
   }
-  // A dominant row: one listed logit far above the rest states a chance near 1. Row `winner` is
+  // A dominant row: one listed logit far above the rest states the chance of a share near 1. Row `winner` is
   // every code 1.0 at a large scale against an x of 0.5s, thousands above any other row.
   {
     const int32_t winner = 4242;
@@ -677,8 +679,9 @@ void chance_case(int32_t cols) {
     check(dv::top(*v, h.linear(), x_dev, 1, 1, scratch, pick, nullptr, nullptr, chance) == 0, "top with a chance runs");
     cuda_ok(cudaDeviceSynchronize(), "sync");
     const float c = download(chance, 1)[0];
-    check(download(pick, 1)[0] == winner && c > 0.99F && c <= 1.0F,
-          "a pick far above its rivals states a chance near 1, not past it: " + std::to_string(c) + at);
+    namespace ml = ignis::flash_next::mtp_length;
+    check(download(pick, 1)[0] == winner && c >= ml::taken(0.99F) && c <= ml::taken(1.0F),
+          "a pick far above its rivals states the chance of a share near 1, not past it: " + std::to_string(c) + at);
     // k 16 states no chance: refused by name.
     int32_t *sixteen = nullptr;
     float *chances16 = nullptr;
@@ -702,10 +705,12 @@ __global__ void uniform_kernel(const ninfer::ops::SamplingConfig *c, int32_t pos
 
 // GitHub #976: the same step where every other lane samples. A greedy lane's pick and chance are the
 // step's bit for bit; a sampling lane's q is the host's, over the copy's candidates at their FP8 logits,
-// every one of them and no other, its draft the host's draw from that q, its chance the step's square root.
+// every one of them and no other, its draft the host's draw from that q, its chance stated from the
+// square root of the host's share `raw` (GitHub #986, mtp_length::taken).
 void drawn_case(const dv::Vocab &v, const Head &h, const uint16_t *x_dev, const std::vector<uint16_t> &logits,
                 const std::vector<std::vector<int32_t>> &candidates, const std::vector<int32_t> &best_ids,
-                const std::vector<float> &shares, void *scratch, int32_t *picks, float *chances, const std::string &at) {
+                const std::vector<float> &shares, const std::vector<double> &raw, void *scratch, int32_t *picks,
+                float *chances, const std::string &at) {
   namespace sc = ignis::flash_next::sampled_chain;
   constexpr int kC = sc::kCandidates;
   constexpr int32_t kRows = 8, kStep = 2, kPosition = 40;
@@ -752,7 +757,8 @@ void drawn_case(const dv::Vocab &v, const Head &h, const uint16_t *x_dev, const 
     for (int i = 0; i < kC; ++i) off = std::max(off, std::fabs(q[i] - q_probs[row + i]));
     check(off < 1e-6F, r + "q is the host's" + at);
     check(got[t] == q_ids[row + ignis_draw_draft(q, kC, u[t])], r + "draft is the host's draw" + at);
-    check(stated[t] == std::sqrt(shares[t]), r + "chance is the step's square root" + at);
+    const double root = ignis::flash_next::mtp_length::taken(static_cast<float>(std::sqrt(raw[t])));
+    check(std::fabs(stated[t] - root) <= 2e-4 * root, r + "chance is stated from the step's square root" + at);
   }
   cudaFree(positions);
   cudaFree(commit);
@@ -852,6 +858,7 @@ void copy_case(int32_t count) {
   };
   const Out all = run(x_dev, kRows);
   std::vector<std::vector<int32_t>> candidates_of;
+  std::vector<double> raw;
   for (int32_t t = 0; t < kRows; ++t) {
     const std::string r = "row " + std::to_string(t) + "'s ";
     std::vector<std::pair<double, int32_t>> screen;
@@ -892,12 +899,14 @@ void copy_case(int32_t count) {
     for (int32_t i = 0; i < count; ++i) {
       mass += std::exp((exact[static_cast<std::size_t>(i)] ? static_cast<double>(bf16_value(head_logit(screen[i].second))) : -screen[i].first) - top);
     }
-    check(std::fabs(all.chances[t] * mass - 1.0) <= 2e-4,
-          r + "chance " + std::to_string(all.chances[t]) + " is the host's " + std::to_string(1.0 / mass) + at);
+    raw.push_back(1.0 / mass);
+    const double stated = ignis::flash_next::mtp_length::taken(static_cast<float>(1.0 / mass));
+    check(std::fabs(all.chances[t] - stated) <= 2e-4 * stated,
+          r + "chance " + std::to_string(all.chances[t]) + " is the host's share's " + std::to_string(stated) + at);
     const Out alone = run(x_dev + static_cast<std::size_t>(t) * cols, 1);
     check(alone == Out{{all.ids[t]}, {all.values[t]}, {all.chances[t]}}, r + "step alone is its step at eight rows" + at);
   }
-  drawn_case(*v, h, x_dev, logits, candidates_of, all.ids, all.chances, scratch, picks, chances, at);
+  drawn_case(*v, h, x_dev, logits, candidates_of, all.ids, all.chances, raw, scratch, picks, chances, at);
   cudaStream_t stream = nullptr;
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t exec = nullptr;

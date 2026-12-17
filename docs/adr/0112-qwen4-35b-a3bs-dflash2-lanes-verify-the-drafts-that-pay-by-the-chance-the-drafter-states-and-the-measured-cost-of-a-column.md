@@ -31,16 +31,21 @@ where the card's profile names them, the rounds measured on it at each width and
   Widths and windows not measured, and the MTP head, keep the column cost.
 - **The MTP head chooses too, on its draft vocabulary** (#833): its chance is its pick's share of the rows the list
   scored, and on a lane that samples, whose drafts are drawn, the square root of the best row's share, whatever was
-  drawn (#976, ADR 0090). A lane alone also stops its chain where one more draft would not pay for its column and its step
-  (`spec.draft_step_cost`), on the device; two lanes or more draft the window. On the whole head (Flash-Next, or
-  Qwen4-35B-A3B with its list off) it states no chance and keeps its window.
+  drawn (#976, ADR 0090), corrected where the leaf makes it to the share of such drafts taken (#986: the head states
+  them too sure). Its rounds are priced by their rows, a cost a row up to 8 rows and past them a base and a smaller
+  cost a row (`spec.draft_wide_round_cost`, `spec.draft_wide_row_cost`), plus its chain's steps
+  (`spec.draft_step_cost`): one header function on the device, its twin on the host. The round's lanes stop their chain
+  together, on the device, where a longer window would not pay. On the whole head (Flash-Next, or Qwen4-35B-A3B
+  with its list off) it states no chance and keeps its window.
 
 ## Considered Options
 
 - **A threshold on the joint chance**: it reads no cost, so it cuts code and prose alike. For the MTP head it stays
   a measurement's arm (`ignis_model_load_options::mtp_chain_threshold`), slower than the cost rule (#833's finding).
 - **The lane's recent acceptance**: one figure where the chance moves draft by draft.
-- **Round times learned online**: the lengths, and so the rounds, would depend on timing.
+- **Round times learned online**, or timed at start: the lengths, and so the rounds, would depend on timing.
+- **A table of round times per card** for the MTP head (#986): a price by rows, with settings for its costs, fits the
+  one-launch rounds of every card that runs them, where a table holds only the card it was timed on.
 - **A column cost for each lane count**: still linear in the window, blind to the step past 8 rows.
 - **Lanes together at the width's window** (#829's first rule): unlikely drafts paid for the whole window every
   round.

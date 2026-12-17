@@ -658,6 +658,11 @@ pub struct Config {
     /// a chain step adds to a round's time, in thousandths of a round with
     /// one draft.
     pub draft_step_cost: u32,
+    /// Qwen4-35B-A3B's MTP head (`--spec-draft-wide-round-cost`,
+    /// `--spec-draft-wide-row-cost`, GitHub #986): a round past 8 rows' base
+    /// and each of its rows, in thousandths of a round of one row.
+    pub draft_wide_round_cost: u32,
+    pub draft_wide_row_cost: u32,
     /// Qwen4-35B-A3B's draft length (`--spec-draft-length-rows`, GitHub
     /// #869): the rows a round is allotted within, 2..=32.
     pub draft_length_rows: u32,
@@ -1778,6 +1783,8 @@ fn derive(
         draft_rows: s.spec.draft_rows,
         draft_column_cost: s.spec.draft_column_cost,
         draft_step_cost: s.spec.draft_step_cost,
+        draft_wide_round_cost: s.spec.draft_wide_round_cost,
+        draft_wide_row_cost: s.spec.draft_wide_row_cost,
         draft_length_rows: s.spec.draft_length_rows,
         draft_round_costs: s.spec.draft_round_costs,
         draft_vocab: s.spec.draft_vocab,

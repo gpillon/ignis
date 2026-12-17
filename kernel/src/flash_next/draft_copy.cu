@@ -347,7 +347,7 @@ __global__ void __launch_bounds__(kFinishWarps * 32)
   if (thread == 0) {
     out_ids[t] = best.id;
     const float chance = sum > 0.0F && sum < __int_as_float(0x7f800000) ? 1.0F / sum : 0.0F;
-    chances[t] = chance;
+    chances[t] = sampled_chain::stated(chance, false);
     if (values != nullptr) values[t] = __float2bfloat16_rn(best.value);
     if constexpr (kDraws) {
       int32_t tokens[kCandidates];

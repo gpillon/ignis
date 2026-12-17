@@ -217,6 +217,13 @@ pub(crate) mod ffi {
         /// Appended at the end: the struct grew by one uint32 and its tail
         /// padding.
         pub prefill_attention_pairs: u32,
+        /// GitHub #986: the MTP head's rounds past 8 rows, a base and a cost
+        /// a row, and the rows a round is allotted within
+        /// ([`crate::speculation::MtpChain`]). Appended at the end, in the
+        /// padding and on: the struct grew by two words.
+        pub mtp_chain_wide_cost: f32,
+        pub mtp_chain_wide_row_cost: f32,
+        pub mtp_chain_rows: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -725,6 +732,9 @@ fn load_options(
             mtp_chain_column_cost: 0.0,
             mtp_chain_step_cost: 0.0,
             mtp_chain_threshold: 0.0,
+            mtp_chain_wide_cost: 0.0,
+            mtp_chain_wide_row_cost: 0.0,
+            mtp_chain_rows: 0,
             // GitHub #880: FP8 prompt activations are Qwen4-35B-A3B's.
             prefill_dense_activations: 0,
             // GitHub #944: and so are the hyper-connection mixes'.
@@ -1613,6 +1623,10 @@ fn flash_next_options(
         mtp_chain_column_cost: speculation.map_or(0.0, |s| s.mtp_chain().column_cost),
         mtp_chain_step_cost: speculation.map_or(0.0, |s| s.mtp_chain().step_cost),
         mtp_chain_threshold: speculation.map_or(0.0, |s| s.mtp_chain().threshold),
+        // GitHub #986: and how it prices a round past 8 rows, within its rows.
+        mtp_chain_wide_cost: speculation.map_or(0.0, |s| s.mtp_chain().wide_cost),
+        mtp_chain_wide_row_cost: speculation.map_or(0.0, |s| s.mtp_chain().wide_row_cost),
+        mtp_chain_rows: speculation.map_or(0, |s| s.mtp_chain().rows),
         // GitHub #880, #944: set from the shape (`with_prompt_activations`).
         prefill_dense_activations: 0,
         // GitHub #846: set from the records (`with_expert_formats`).
@@ -2637,8 +2651,13 @@ mod tests {
         // uint32 appended at the end, padded to the pointer's alignment.
         // GitHub #949: then the prompt rows' pairs, a uint32 appended at the
         // end, padded to the pointer's alignment.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 280);
+        // GitHub #986: then the MTP chain's two floats past 8 rows and its rows,
+        // in the padding and on.
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 288);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_attention_pairs), 272);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_wide_cost), 276);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_wide_row_cost), 280);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_rows), 284);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_hc_activations), 264);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scales), 248);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scale_layers), 256);
