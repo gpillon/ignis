@@ -1,6 +1,5 @@
 // ignis kernel leaf: a Qwen4-35B-A3B verify call's hyper-connection mix of 9 to 64 rows on the BF16 tensor
-// cores -- OURS (hc_verify.h; GitHub #986). In the sm_120a set alone, as fp8_linear_verify.cu: its
-// accumulator is fp32 (full_rate.h).
+// cores -- OURS (hc_verify.h; GitHub #986). On every card, as fp8_linear_verify.cu.
 //
 // The decode route takes such a call in launches of 8 rows, each reading the mix's 4 MB of FP8 weights again.
 // Here every row of the call takes each product in one launch, in fp8_linear_verify.cu's steps: a lane quad's
@@ -49,7 +48,8 @@ __device__ __forceinline__ float sigmoid(float v) { return 1.0F / (1.0F + __expf
 __device__ __forceinline__ uint32_t widen(uint32_t codes) {
   const uint32_t small = (codes & 0x007F007Fu) << 4 | (codes & 0x00800080u) << 8;
   uint32_t d;
-  asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(d) : "r"(small), "r"(0x7B807B80u));  // 2^120 in both halves
+  // Times 2^120 plus -0, in both halves: the product alone, as an fma since a BF16 mul starts at sm_90.
+  asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(small), "r"(0x7B807B80u), "r"(0x80008000u));
   return d;
 }
 
@@ -101,7 +101,7 @@ __device__ __forceinline__ void products(float (&acc)[kTiles][4], const uint4 &c
 constexpr int kDownWarps = 8, kDownCols = kWidth / kDownWarps, kDownChunks = kDownCols / kChunk;
 static_assert(kDownChunks % kBatch == 0, "a warp's columns are whole batches");
 
-__global__ void __launch_bounds__(kDownWarps * 32) down_kernel(const Mix m) {
+__global__ void __launch_bounds__(kDownWarps * 32) verify_down_kernel(const Mix m) {
   ignis::pdl::launch_dependents();  // the up launch asks for its codes while this one runs
   __shared__ float part[kDownWarps][kTokens][16];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(kDownWarps * 32) down_kernel(const Mix m) {
 constexpr int kUpChunks = kRank / kChunk, kUpCols = 4;
 constexpr int32_t kUpRows = kStreams * kUpCols;  // mix_up's rows a warp
 
-__global__ void __launch_bounds__(launch_plan::kVerifyWarpsPerCta * 32) up_kernel(const Mix m) {
+__global__ void __launch_bounds__(launch_plan::kVerifyWarpsPerCta * 32) verify_up_kernel(const Mix m) {
   ignis::pdl::launch_dependents();
   const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
   if (blockIdx.x == gridDim.x - 1) {
@@ -247,10 +247,10 @@ const char *launch(const Mix &m, cudaStream_t stream) {
   launch_plan::DeviceRecord card;
   if (const char *why = launch_plan::current_device_record(&card)) return why;
   const launch_plan::VerifyShape up = launch_plan::verify_shape(card, kWidth, kUpRows, m.rows);
-  cudaError_t err = ignis::pdl::launch(down_kernel, dim3(kRank / 16, static_cast<unsigned>(up.token_groups)),
+  cudaError_t err = ignis::pdl::launch(verify_down_kernel, dim3(kRank / 16, static_cast<unsigned>(up.token_groups)),
                                        dim3(kDownWarps * 32), 0, stream, true, m);
   if (err == cudaSuccess) {
-    err = ignis::pdl::launch(up_kernel, dim3(static_cast<unsigned>(up.ctas + 1)), dim3(32 * up.warps_per_cta), 0, stream,
+    err = ignis::pdl::launch(verify_up_kernel, dim3(static_cast<unsigned>(up.ctas + 1)), dim3(32 * up.warps_per_cta), 0, stream,
                              true, m);
   }
   if (err != cudaSuccess) return cudaGetErrorString(err);

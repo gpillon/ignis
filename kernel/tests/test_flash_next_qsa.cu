@@ -1621,12 +1621,12 @@ int main() {
                     " rows and " + std::to_string(rows - kSlots));
         }
         restore();
-        set_environment("IGNIS_SM120A_ROUTES", "0");
+        set_environment("IGNIS_FP8_VERIFY", "0");
         FN_RC(ignis_fp8_linear_prepare());
       }
       run_on(ka, lanes, firsts, T, false, true, d_y_bf16.p);
       if (one_launch) {
-        set_environment("IGNIS_SM120A_ROUTES", nullptr);
+        set_environment("IGNIS_FP8_VERIFY", nullptr);
         FN_RC(ignis_fp8_linear_prepare());
       }
       const std::vector<uint16_t> wide = download<uint16_t>(d_y_bf16.p, static_cast<std::size_t>(rows) * H);

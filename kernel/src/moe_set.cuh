@@ -51,6 +51,7 @@ struct DecodeLaunch {
   int cluster_size = 0;
   int nvfp4_grid = 0;
   int nvfp4_verify_grid = 0;
+  int verify_grid = 0;
 };
 int32_t require_prepared(const char *op, DecodeLaunch *decode);
 // Each translation unit's share of ignis_moe_prepare: its kernels' attributes.
@@ -82,6 +83,8 @@ int32_t decode_clusters(int cluster_size, const __nv_bfloat16 *x, int tokens, co
 void prepare_nvfp4_decode(int *grid);
 // The same for verify calls past 8 rows (moe_nvfp4_verify.cu, GitHub #983).
 void prepare_nvfp4_verify(int *grid);
+// The trellis experts' for such calls (moe_decode_verify.cu, GitHub #986), on every device.
+int32_t prepare_verify(int *grid);
 // The NVFP4 entries' shared refusals (moe_nvfp4.cu), each naming `op`: a workspace not of this
 // set's geometry, with no decode row or no prompt row, or on a device nobody prepared; a NULL
 // pointer among the call's, or `tokens` outside 1..`most` (the workspace's `capacity`); a layer's

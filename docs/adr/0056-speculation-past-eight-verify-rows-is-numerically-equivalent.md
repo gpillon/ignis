@@ -5,8 +5,8 @@ status: accepted
 # Speculation past 8 verify rows is numerically equivalent, not bit-exact
 
 A Flash-Next verify round carries lanes x (drafts + 1) rows, within a budget (`spec.draft_rows`) that is 8 unless a
-load names a wider one, and 32 for Qwen4-35B-A3B's MTP head where a round past 8 rows reads its weights once (GitHub
-#986). Up to 8 rows every linear, mix and grouped GEMV takes its decode-phase GEMV route; past 8 they
+load names a wider one, and the widest (`spec.draft_rows`) for Qwen4-35B-A3B's MTP head where a round past 8 rows
+reads its weights once (GitHub #986). Up to 8 rows every linear, mix and grouped GEMV takes its decode-phase GEMV route; past 8 they
 take their tensor-core routes, whose reduction order differs, and the MoE runs its decode route in launches of 8 rows.
 **A verify round past 8 rows is held numerically equivalent to speculation off, not to its text, on Flash-Next and on
 Qwen4-35B-A3B. On Qwen4-35B-A3B a round of up to 8 rows has speculation off's bits, row for row; past them its dense
@@ -29,7 +29,7 @@ rows pick, so every row is compared: each row
 within a tolerance in BF16 ulps of spec-off's row at the same text index, a pick moved only at a near tie, a bound of
 its own and tighter than the tolerance; the mean log-probability within a bound of spec-off's, either way, over spec-off's
 text and the rounds' own together, since a greedy text is its own route's likeliest, and over the budget's cells
-together, one cell's rows being too few (GitHub #986); the
+together, one cell's rows being too few, with what each route loses on the other's text bounded too (GitHub #986); the
 head's first-draft acceptance above a floor and, over the budget's cells together, within a band of the same prompts'
 at 8 rows, either way (one cell's 50-180 first drafts are too few to judge a band once its texts part). What stays
 exact at every width: the commit (a round commits its own rows' picks), the state after it (a rejected draft is a
@@ -65,7 +65,7 @@ their constants, each with its measurement and its reason, are `crates/core/test
   set.
 - The near-tie rule stays the oracle up to 8 rows. Flash-Next keeps 8 rows by default and in every profile: on the RTX
   PRO 6000, whose measurement was to decide it, every budget past 8 loses to 8
-  ([finding](../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)). Qwen4-35B-A3B's MTP head takes 32 by default
+  ([finding](../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)). Qwen4-35B-A3B's MTP head takes the widest by default
   where its wide rounds run in one launch a product, on the served gain and the KL divergence
   ([finding](../findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md)).
 - The constants are measured on the RTX 5090 with the tests' prompts. The tolerance is the next power of two above

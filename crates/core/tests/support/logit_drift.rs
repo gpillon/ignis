@@ -75,6 +75,14 @@ pub fn past_isolated_rows(refused: Vec<String>, compared: usize, share: f64) -> 
 /// KL divergence is their reference's.
 pub const MEAN_LOG_PROB_NATS: f64 = 0.02;
 
+/// GitHub #986: how far apart two routes may read each other's greedy text, in
+/// nats a token: half of what each loses on the other's text, summed. Half
+/// the sum over both texts ([`MEAN_LOG_PROB_NATS`]) does not see a route made
+/// worse by noise alone, which reads both texts alike; this does. Measured on
+/// Qwen4-35B-A3B on the RTX 5090, from 0.003 to 0.028 a cell, as wide for the
+/// launches of 8 as for the one-launch rounds: the bound is 1.8 times the widest.
+pub const ROUTES_APART_NATS: f64 = 0.05;
+
 /// The mean of `wide - plain` over a text's (plain, wide) log-probabilities.
 pub fn mean_gain(log_probs: &[(f64, f64)]) -> f64 {
     log_probs.iter().map(|(plain, wide)| wide - plain).sum::<f64>() / log_probs.len() as f64

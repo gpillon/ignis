@@ -165,7 +165,7 @@ mod logit_drift;
 use logit_drift::{
     budget_acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, prompt_experts,
     row_drift, CellAcceptance, Divergence, LaneCommit, RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR,
-    MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, QWEN4_ISOLATED_ROWS, TOLERANCE_ULPS,
+    MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, QWEN4_ISOLATED_ROWS, ROUTES_APART_NATS, TOLERANCE_ULPS,
 };
 
 const DRAFT_TOKENS: u32 = 3;
@@ -1379,8 +1379,8 @@ fn the_heads_drafts_never_read_a_rejected_column() {
     }
 }
 
-/// A load of eight decode lanes with the MTP head at a verify budget of
-/// `rows`, or None with a skip.
+/// A load of eight decode lanes with `backend`, the MTP head or the verify
+/// substrate alone, at a verify budget of `rows`, or None with a skip.
 fn budget_engine(kv_format: KvFormat, backend: SpeculativeBackend, rows: u32) -> Option<FlashNextEngine> {
     let path = artifact(backend == SpeculativeBackend::Mtp)?;
     let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, rows).expect("valid");
@@ -1505,19 +1505,22 @@ impl Taught {
 /// The mean log-probability of the wide rounds against speculation off's, over
 /// `cells` together, within [`MEAN_LOG_PROB_NATS`] (ADR 0056). A greedy text
 /// is the likeliest of the route that wrote it, so any other route reads it
-/// less likely: half the sum over both routes' texts says which reads worse.
+/// less likely: half the sum over both routes' texts says which reads worse,
+/// and half the difference how far apart they read, within
+/// [`ROUTES_APART_NATS`], which a route worse by noise alone moves too.
 /// One cell's 156 to 312 rows are too few, as one isolated row moves them.
 fn mean_refusal(cells: &[Taught], what: &str) -> Option<String> {
     let off: Vec<(f64, f64)> = cells.iter().flat_map(Taught::on_spec_offs).collect();
     let own: Vec<(f64, f64)> = cells.iter().flat_map(|cell| cell.own.iter().copied()).collect();
     let (on_off, on_own) = (logit_drift::mean_gain(&off), logit_drift::mean_gain(&own));
-    let gain = (on_off + on_own) / 2.0;
+    let (gain, apart) = ((on_off + on_own) / 2.0, (on_own - on_off) / 2.0);
     let line = format!(
-        "{what}: mean log-probability {gain:.3e} from spec-off's over both texts ({on_off:.3e} on spec-off's, {on_own:.3e} \
-         on the rounds' own)"
+        "{what}: mean log-probability {gain:.3e} from spec-off's over both texts, the routes {apart:.3e} apart ({on_off:.3e} \
+         on spec-off's, {on_own:.3e} on the rounds' own)"
     );
     println!("{line}");
-    (gain.abs() > MEAN_LOG_PROB_NATS).then(|| format!("{line}, past {MEAN_LOG_PROB_NATS}"))
+    let past = gain.abs() > MEAN_LOG_PROB_NATS || apart > ROUTES_APART_NATS;
+    past.then(|| format!("{line}, past {MEAN_LOG_PROB_NATS} or {ROUTES_APART_NATS}"))
 }
 
 /// Speculation off's rows on its own text, then the same text forced through
@@ -1688,10 +1691,11 @@ fn band_run(engine: &FlashNextEngine, kv_format: KvFormat, pair: &[Vec<u32>]) ->
     alpha
 }
 
-/// One cell of a budget: `set` on the load's lanes, every check of ADR
-/// 0056's policy. Panics on an exact check; returns a line per row or lane
-/// outside a tolerance, or per commit that is not its rows' picks, and the
-/// head's first drafts, which the budget reads over its cells together.
+/// One cell of a budget: `set` on the load's lanes, the checks of ADR 0056's
+/// policy that the head's own rounds carry (the rows against speculation
+/// off's are [`teacher_forced`]'s). Panics on an exact check; returns a line
+/// per lane outside a tolerance, or per commit that is not its rows' picks,
+/// and the head's first drafts, which the budget reads over its cells together.
 fn budget_cell(
     engine: &mut FlashNextEngine,
     kv_format: KvFormat,

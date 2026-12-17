@@ -817,7 +817,8 @@ std::size_t fn_ngram_add_scratch_bytes(const Geometry &g, int32_t rows);
 // The routed experts of a decode-phase call of any `rows` -- a round's lanes, or a verify round's
 // columns past the decode route's one launch (GitHub #329 item 5) -- on kern's decode route, in
 // launches of at most workspace.decode_tokens rows, each adding its rows into `acc` (int64
-// [rows][hidden]). A row's sums do not depend on the rows sharing its launch (a unit's fp32 chain
+// [rows][hidden]); GitHub #986: past 8 rows Qwen4-35B-A3B's on the selected route in one
+// (ignis_moe_experts_verify). A row's sums do not depend on the rows sharing its launch (a unit's fp32 chain
 // runs per token, the cross-unit sums are exact fixed point: ignis_moe.h), so a wide call adds
 // exactly what its rows' own launches would. 0, or -1 with ignis_moe_last_error().
 int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, const float *weights,

@@ -654,6 +654,13 @@ the other. They are no configuration fields: `GET /v1/config` and
   `IGNIS_PREFILL_SWIGLU`). Read at each load (`ignis_kernel_fp8_linear_test`,
   and `ignis_kernel_flash_next_hc_test` for the mix's products and the MoE
   decode clusters); any other value refuses the load, naming the variable.
+- `IGNIS_FP8_VERIFY=0` has a Qwen4-35B-A3B verify round past 8 rows take its
+  dense FP8 matrices and its hyper-connection mixes in launches of 8 rows, as
+  before GitHub #983 and #986, on any card: the comparison arm of their one
+  launch a product, which has other last bits. Unset, or `1`, the one launch.
+  Read at each load (`ignis_kernel_fp8_linear_test`,
+  `ignis_kernel_flash_next_hc_test`); any other value refuses the load, naming
+  the variable.
 - `IGNIS_ROUTING_TRACE=<dir>` records the routing of every plain decode round
   of a Qwen4-35B-A3B or Flash-Next load, the input the expert cache's replay
   studies are made of: each lane's selected experts at every MoE layer and

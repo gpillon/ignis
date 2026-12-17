@@ -62,8 +62,8 @@ namespace ignis::flash_next::verify {
 // decode route's one launch (IGNIS_MOE_DECODE_MAX_TOKENS), the GEMV width of the linears.
 inline constexpr uint32_t kDefaultRows = 8;
 // The widest row budget a load takes (GitHub #329 item 5). Past kDefaultRows a round's MoE runs the
-// decode route in launches of IGNIS_MOE_DECODE_MAX_TOKENS rows (fn_moe_experts_decode; NVFP4 experts
-// in one launch, GitHub #983) and its
+// decode route in launches of IGNIS_MOE_DECODE_MAX_TOKENS rows (fn_moe_experts_decode; Qwen4-35B-A3B's
+// in one launch, GitHub #983, #986) and its
 // linears and mixes their tensor-core routes, each row-independent at the round's shape (on
 // Qwen4-35B-A3B as heads.h's verify_launch_rows says, GitHub #838, #983); the GDN
 // replay record bounds lanes (kMaxLanes) and columns (kMaxWindow + 1), not rows; the QSA listed hq

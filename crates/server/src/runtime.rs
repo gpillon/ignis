@@ -143,7 +143,7 @@ pub struct EngineShape {
     /// #829, #833), in thousandths: 0 verifies the whole window every round.
     pub draft_column_cost: u32,
     /// Qwen4-35B-A3B's MTP head's chain step (`--spec-draft-step-cost`,
-    /// GitHub #833), in thousandths of a round with one draft.
+    /// GitHub #833), in thousandths of a round of one row.
     pub draft_step_cost: u32,
     /// Qwen4-35B-A3B's MTP head's rounds past 8 rows
     /// (`--spec-draft-wide-round-cost`, `--spec-draft-wide-row-cost`, GitHub
@@ -3254,10 +3254,10 @@ mod tests {
         // chance for each draft, and its rounds verify the drafts that pay at the same column cost.
         let list = ignis_core::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap();
         // GitHub #986: priced by their rows, past 8 rows at the load's wide costs.
-        let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 50 };
+        let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 73 };
         assert_eq!(head.with_draft_vocab(list).draft_length(), DraftLength::default().with_row_costs(Some(by_rows)));
         let chain =
-            ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0, wide_cost: 2.3, wide_row_cost: 0.07, rows: 8 };
+            ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.073, threshold: 0.0, wide_cost: 2.3, wide_row_cost: 0.07, rows: 8 };
         assert_eq!(head.with_draft_vocab(list).mtp_chain(), chain, "its chain stops at the price of its rows and steps");
         let wide = flash_next_speculation(&EngineShape { draft_wide_round_cost: 2000, draft_wide_row_cost: 100, ..named }, present).unwrap().unwrap();
         assert_eq!((wide.with_draft_vocab(list).mtp_chain().wide_cost, wide.with_draft_vocab(list).mtp_chain().wide_row_cost), (2.0, 0.1));
@@ -3303,7 +3303,7 @@ mod tests {
             assert_eq!(whole.draft_length().chooses(), backend == Dflash2, "{backend:?}: only DFlash2 states a chance on the whole head");
             assert_eq!(served(&on, "qwen3.8-flash-next").draft_vocab(), None, "{backend:?}: Flash-Next has no list");
             // GitHub #986: the head's rounds priced by their rows.
-            let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 50 };
+            let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 73 };
             let priced = |length: DraftLength| if backend == Mtp { length.with_row_costs(Some(by_rows)) } else { length };
             let wider = served(&EngineShape { draft_length_rows: 16, ..on }, "qwen4-35b-a3b");
             assert_eq!(wider.draft_length(), priced(DraftLength::default().with_rows(16)), "{backend:?}");
@@ -3315,8 +3315,8 @@ mod tests {
     /// the `rtx5090` profile's: under a row budget of 16, two and four requests sure of every draft verify the
     /// widest window measured (7 and 3 drafts, past 8 rows), where the column cost keeps them within 8 rows
     /// (3 and 1), as it does under `--profile none`; under the default budget the window the budget hands back
-    /// (3 and 1). The MTP head keeps the column cost whatever the config names, the profile's 0.2 since GitHub #972,
-    /// which DFlash2 prices its columns at too where no measured round holds its lanes.
+    /// (3 and 1). The MTP head prices its rounds by their rows whatever the config names (GitHub #986), a row at the
+    /// profile's 0.2 since GitHub #972, which DFlash2 prices its columns at too where no measured round holds its lanes.
     #[test]
     fn a_dflash2_load_prices_its_rounds_at_the_measured_rounds_its_config_names() {
         use ignis_core::compute::ModelFamily::Qwen4_35bA3b;

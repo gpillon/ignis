@@ -88,7 +88,7 @@ uint64_t fp8_tiled_launches();
 // ---- the verify route (GitHub #983, fp8_linear_verify.cu) --------------------------------------
 //
 // Records whether the device runs ignis_fp8_linear_verify: 0 either way, or -1 with the error on a value
-// of IGNIS_SM120A_ROUTES nobody knows. `device` within kMaxDevices; once per device at load.
+// of IGNIS_FP8_VERIFY nobody knows. `device` within kMaxDevices; once per device at load.
 int32_t fp8_verify_prepare(int device);
 
 // ---- the equal-share form (GitHub #956, fp8_linear_tiled.cu) ----------------------------------

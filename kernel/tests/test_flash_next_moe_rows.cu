@@ -2,7 +2,8 @@
 // OURS (kernel/src/flash_next/program.cu's fn_moe_experts_decode).
 //
 // Past IGNIS_MOE_DECODE_MAX_TOKENS rows a decode-phase call runs kern's decode route in launches of
-// the workspace's decode tokens, each adding its rows into the routed accumulator. That is exact
+// the workspace's decode tokens, each adding its rows into the routed accumulator; GitHub #986:
+// Qwen4-35B-A3B's on the selected route in one (ignis_moe_experts_verify). That is exact
 // only if a row's sums do not depend on the rows sharing its launch: the register kernel's units
 // run one fp32 chain per token (the tokens are MMA rows, each scaled by its own power of two) and
 // the cross-unit sums are exact fixed point (ignis_moe.h); the selected route carries only each
@@ -10,11 +11,14 @@
 // (IGNIS_MOE_DECODE_SELECTED, GitHub #824), and with the argument "registers" on the register
 // kernel's route:
 //
-//   per row      9, 16, 24 and 32 rows through fn_moe_experts_decode, routed as a verify round's
+//   per row      9, 16, 24, 32 and 64 rows through fn_moe_experts_decode, routed as a verify round's
 //                columns are (each row sharing experts with the one before): every accumulator
 //                row is the bits of that row's own one-token launch;
 //   one launch   8 rows: fn_moe_experts_decode is the one launch ignis_moe_experts_decode makes,
 //                bit for bit, and a call of no rows is refused as that op refuses it;
+//   verify       Qwen4-35B-A3B, selected route: 64 rows on one selection, so eight items an expert, and
+//                64 rows that share none: the register kernel's launches of 8, bit for bit; then the
+//                calls ignis_moe_experts_verify refuses;
 //   graph        a 24-row call captured in a CUDA graph and replayed twice: the eager bits.
 //
 // Every call runs on one workspace in sequence, so each also proves the launches before it left
@@ -39,7 +43,7 @@ namespace fn = ignis::flash_next;
 
 namespace {
 
-constexpr uint32_t kWidest = 32;
+constexpr uint32_t kWidest = 64;
 constexpr uint32_t kPrefillTokens = 64;
 
 struct Workspace {
@@ -58,10 +62,10 @@ struct Call {
   std::vector<int32_t> ids;
   std::vector<float> weights;
   DeviceBytes dx, dids, dw;
-  Call(int tokens, uint32_t stream)
+  Call(int tokens, uint32_t stream, int shared = 3)
       : x(make_tokens(tokens, stream, 2.0f)), dx(x.size() * 2), dids(static_cast<std::size_t>(tokens) * kTop * 4),
         dw(static_cast<std::size_t>(tokens) * kTop * 4) {
-    make_routing(tokens, stream + 1, 3, ids, weights);
+    make_routing(tokens, stream + 1, shared, ids, weights);
     upload(dx, x);
     upload(dids, ids);
     upload(dw, weights);
@@ -88,7 +92,7 @@ std::vector<int64_t> alone(Workspace &w, const ExpertSet &set, const Call &c, ui
 }
 
 void per_row_arm(Workspace &w, const ExpertSet &set) {
-  for (uint32_t rows : {9u, 16u, 24u, kWidest}) {
+  for (uint32_t rows : {9u, 16u, 24u, 32u, kWidest}) {
     const Call c(static_cast<int>(rows), 1200 + rows);
     const std::vector<int64_t> got = wide(w, set, c, rows);
     int differing = 0;
@@ -98,7 +102,7 @@ void per_row_arm(Workspace &w, const ExpertSet &set) {
     }
     check(differing == 0, std::to_string(rows) + " rows: " + std::to_string(differing) +
                               " row(s) differ from their own one-token launch");
-    std::printf("  %u rows in launches of %u: every row the bits of its own launch\n", rows, IGNIS_MOE_DECODE_MAX_TOKENS);
+    std::printf("  %u rows: every row the bits of its own launch\n", rows);
   }
 }
 
@@ -118,6 +122,40 @@ void one_launch_arm(Workspace &w, const ExpertSet &set) {
         "a call of no rows is refused as ignis_moe_experts_decode refuses it");
   std::printf("  8 rows: one launch, ignis_moe_experts_decode's bits; no rows refused\n");
 }
+
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+void verify_arm(Workspace &w, const ExpertSet &set) {
+  for (int shared : {kTop, 0}) {
+    const Call c(static_cast<int>(kWidest), 1500, shared);
+    const std::vector<int64_t> got = wide(w, set, c, kWidest);
+    w.ws.decode_route = IGNIS_MOE_DECODE_REGISTERS;
+    const std::vector<int64_t> launches = wide(w, set, c, kWidest);
+    w.ws.decode_route = IGNIS_MOE_DECODE_SELECTED;
+    check(got == launches, "64 rows, " + std::to_string(shared) + " experts shared: the register kernel's launches of 8, bit for bit");
+  }
+  const Call c(16, 1600);
+  const auto refused = [&](const char *what, const void *x, uint32_t rows, const ignis_moe_workspace &ws, const char *reason) {
+    const int32_t rc = ignis_moe_experts_verify(x, rows, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                                &ws, w.acc.as<int64_t>(), nullptr);
+    const std::string message = ignis_moe_last_error();
+    check(rc == -1 && message.find(reason) != std::string::npos,
+          std::string("verify: ") + what + " is refused naming \"" + reason + "\", got " + std::to_string(rc) + ": " + message);
+  };
+  ignis_moe_workspace other = w.ws;
+  other.geometry = IGNIS_MOE_FLASH_NEXT;
+  refused("Flash-Next's geometry", c.dx.p, 16, other, "Qwen4-35B-A3B");
+  refused("no x", nullptr, 16, w.ws, "NULL pointer");
+  refused("no rows", c.dx.p, 0, w.ws, "tokens must be 1..64");
+  refused("65 rows", c.dx.p, 65, w.ws, "tokens must be 1..64");
+  ignis_moe_workspace narrow = w.ws;
+  narrow.decode_tokens = 3;
+  refused("10 rows over decode regions of 3 tokens", c.dx.p, 10, narrow, "the square of the workspace's decode_tokens");
+  ignis_moe_workspace small = w.ws;
+  small.prefill_tokens = 0;
+  refused("prefill regions that do not hold the list", c.dx.p, 16, small, "do not hold the call's list");
+  std::printf("  verify: 64 rows on one selection and on their own, the bits of launches of 8; six refusals\n");
+}
+#endif
 
 void graph_arm(Workspace &w, const ExpertSet &set) {
   const uint32_t rows = 24;
@@ -160,6 +198,9 @@ int main(int argc, char **argv) {
   Workspace w(registers ? IGNIS_MOE_DECODE_REGISTERS : IGNIS_MOE_DECODE_SELECTED);
   per_row_arm(w, set);
   one_launch_arm(w, set);
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  if (!registers) verify_arm(w, set);
+#endif
   graph_arm(w, set);
   if (g_failed != 0) {
     std::fprintf(stderr, "flash_next moe rows test: %d check(s) FAILED\n", g_failed);

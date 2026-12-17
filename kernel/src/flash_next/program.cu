@@ -99,6 +99,13 @@ uint32_t moe_decode_route() {
   return route;
 }
 
+// Whether routed experts are of Qwen4-35B-A3B's sizes, which some of their kernels are built for alone.
+bool qwen4_experts(const ignis_moe_geometry &moe) {
+  const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
+  return moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
+         moe.intermediate == qwen4.intermediate;
+}
+
 // The routed experts' prefill kernels (GitHub #825, #940): Qwen4-35B-A3B's trellis experts take
 // the integer route (W8A8), which moves their prompt's bits within the quality rule; Flash-Next
 // the F16 route, its bits until it has passed its own quality checks again; an NVFP4 file's
@@ -117,9 +124,7 @@ uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format
       "IGNIS_MOE_PREFILL", MoePrefill::Unset,
       {{"f16", MoePrefill::F16}, {"w8a8", MoePrefill::W8a8}, {"w8a8-split", MoePrefill::W8a8Split}});
   if (expert_format != IGNIS_MOE_FORMAT_TRELLIS) return IGNIS_MOE_PREFILL_F16;
-  const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
-  const bool is_qwen4 = moe.hidden == qwen4.hidden && moe.experts == qwen4.experts && moe.top_k == qwen4.top_k &&
-                        moe.intermediate == qwen4.intermediate;
+  const bool is_qwen4 = qwen4_experts(moe);
   if ((named == MoePrefill::W8a8 || named == MoePrefill::W8a8Split) && !is_qwen4) {
     throw std::invalid_argument(std::string("IGNIS_MOE_PREFILL=") + (named == MoePrefill::W8a8 ? "w8a8" : "w8a8-split") +
                                 " names the integer prefill route, which Qwen4-35B-A3B's trellis experts alone take; this "
@@ -140,8 +145,9 @@ uint32_t moe_prefill_route(const ignis_moe_geometry &moe, uint32_t expert_format
 constexpr int32_t kSpanLogitRows = 32;
 
 // The MoE workspace's decode regions: the decode route's one launch at the load's widest decode
-// call. A verify round past it runs that route in launches of this many rows
-// (fn_moe_experts_decode), or its NVFP4 experts on a route that takes none of them (GitHub #983), so the regions (quadratic in it) stay the default's.
+// call. A verify round past it runs in launches of this many rows, or on a verify route whose rows
+// those regions hold already or that takes none of them (fn_moe_experts; GitHub #983, #986), so the
+// regions (quadratic in it) stay the default's.
 uint32_t moe_decode_tokens(const FlashNextModel &fn) {
   return std::min<uint32_t>(fn.decode_rows, IGNIS_MOE_DECODE_MAX_TOKENS);
 }
@@ -965,6 +971,12 @@ int32_t decode_in_launches(DecodeEntry entry, const void *x, uint32_t rows, cons
 int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, const float *weights,
                               const ignis_moe_slot *slots, const ignis_moe_workspace &workspace, int64_t *acc,
                               cudaStream_t stream) {
+  // GitHub #986: Qwen4-35B-A3B's rows past the decode kernel's 8 in one launch, the same bits.
+  const uint32_t held = std::min<uint32_t>(workspace.decode_tokens * workspace.decode_tokens, IGNIS_MOE_VERIFY_MAX_TOKENS);
+  if (rows > IGNIS_MOE_DECODE_MAX_TOKENS && rows <= held && workspace.decode_route == IGNIS_MOE_DECODE_SELECTED &&
+      qwen4_experts(workspace.geometry)) {
+    return ignis_moe_experts_verify(x, rows, ids, weights, slots, &workspace, acc, stream);
+  }
   return decode_in_launches(ignis_moe_experts_decode, x, rows, ids, weights, slots, workspace, acc, stream);
 }
 

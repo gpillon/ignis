@@ -8,7 +8,7 @@
 //
 //   kernel/build/tests/ignis_kernel_moe_bench.exe [--check-floor] [--decode-only] [--trace]
 //       [--route registers|selected|tickets|clusters] [--pool <file>] [--tokens 1,2,3] [--shared <fraction>]
-//       [--router-prefill] [--prefill-only] [--chunks 2048] [--skew <sigma>] [--prefill-route f16|w8a8|w8a8split]
+//       [--verify] [--router-prefill] [--prefill-only] [--chunks 2048] [--skew <sigma>] [--prefill-route f16|w8a8|w8a8split]
 //
 // ignis_kernel_moe_bench_qwen4 is the same tool at Qwen4-35B-A3B's sizes (moe_geometry.h).
 //
@@ -23,7 +23,9 @@
 // prompt chunk's widths, each call on another layer's weight as a prompt's layers run it, and exits;
 // GitHub #930: both routes, the prompt route's tensor cores (ignis_moe_router_prefill) and the FP32
 // chain the decode rounds keep (ignis_moe_router, the prompt's route before #930), at widths up to a
-// solo read of 8,192 tokens, against each unit's floor.
+// solo read of 8,192 tokens, against each unit's floor. --verify (GitHub #986,
+// ignis_kernel_moe_bench_qwen4 alone) times only a verify call of 8 to 64 rows, in launches of 8 of
+// the selected route and in ignis_moe_experts_verify's one, rows sharing experts as --shared says.
 //
 // --prefill-only times the routed experts' prefill alone, at each width of --chunks (tokens a call,
 // default 2048), over the pool. Its routing: with --skew 0 (the default) the uniform pattern below;
@@ -449,7 +451,7 @@ void print_trace(const char *what, int tokens, std::vector<CallTrace> calls) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  bool check_floor = false, decode_only = false, traced = false, router_prefill = false, prefill_only = false;
+  bool check_floor = false, decode_only = false, traced = false, router_prefill = false, prefill_only = false, verify = false;
   std::vector<int> chunks = {2048};  // --chunks: the prefill leg's tokens a call
   double skew = 0.0;                 // --skew: the prefill routing's popularity spread
   std::string only_prefill_route;    // --prefill-route f16|w8a8: that prefill route alone
@@ -479,6 +481,7 @@ int main(int argc, char **argv) {
     }
     traced = traced || a == "--trace";
     router_prefill = router_prefill || a == "--router-prefill";
+    verify = verify || a == "--verify";
     if (a == "--route" && i + 1 < argc) only_route = argv[++i];
     if (a == "--pool" && i + 1 < argc) pool_path = argv[++i];
     if (a == "--shared" && i + 1 < argc) shared = std::atof(argv[++i]);
@@ -602,6 +605,40 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  if (verify) {
+    const int most = IGNIS_MOE_VERIFY_MAX_TOKENS, calls = 64;
+    const std::vector<uint16_t> rx = make_tokens(most, 35, 2.0f);
+    DeviceBytes drx(rx.size() * 2);
+    upload(drx, rx);
+    ignis_moe_workspace wsv = ws;
+    wsv.decode_route = IGNIS_MOE_DECODE_SELECTED;
+    for (int rows : {8, 12, 16, 24, 32, 48, 64}) {
+      if (distinct_of(rows, shared) > pool_size) continue;
+      const std::vector<int32_t> ids = make_calls(calls, rows, pool_size, 0, shared);
+      const std::vector<float> w(ids.size(), 0.1f);
+      DeviceBytes dids(ids.size() * 4), dw(w.size() * 4);
+      upload(dids, ids);
+      upload(dw, w);
+      const auto at = [&](int c, int row) { return (static_cast<std::size_t>(c) * rows + row) * kTop; };
+      const double launches = time_us(calls, [&](int c, cudaStream_t st) {
+        for (int row = 0; row < rows; row += 8) {
+          MOE_RC(ignis_moe_experts_decode(drx.as<uint16_t>() + static_cast<std::size_t>(row) * kH, std::min(8, rows - row),
+                                          dids.as<int32_t>() + at(c, row), dw.as<float>() + at(c, row),
+                                          d_slots.as<ignis_moe_slot>(), &wsv, acc.as<int64_t>() + static_cast<std::size_t>(row) * kH, st));
+        }
+      });
+      const double one = time_us(calls, [&](int c, cudaStream_t st) {
+        MOE_RC(ignis_moe_experts_verify(drx.p, rows, dids.as<int32_t>() + at(c, 0), dw.as<float>() + at(c, 0),
+                                        d_slots.as<ignis_moe_slot>(), &wsv, acc.as<int64_t>(), st));
+      });
+      std::printf("  verify, %d rows, %d distinct experts: launches of 8 %.1f us, one launch %.1f us, %.2fx\n", rows,
+                  distinct_of(rows, shared), launches, one, launches / one);
+    }
+    return 0;
+  }
+#endif
 
   // Every decode route (the workspace's decode_route), in one process so they compare; the floor
   // counts as met if one meets it.

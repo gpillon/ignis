@@ -124,7 +124,7 @@ fn goes_on(rule: DraftLength, lanes: &[&[f32]], width: usize) -> bool {
         }
         let rate = tokens / price.round((n * (w + 1)) as u32, w.max(drafted) as u32 - 1);
         if w <= drafted {
-            best = best.max(rate);
+            best = if w == 1 || w <= widest { best.max(rate) } else { best };
         } else if rate > best {
             return true;
         }

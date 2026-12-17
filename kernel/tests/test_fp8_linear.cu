@@ -666,7 +666,7 @@ void routes_switch() {
   MOE_RC(ignis_fp8_linear_prepare());
   check(ignis_fp8_linear_tiled_here() == 0, "IGNIS_SM120A_ROUTES=0: the tiled form is not here");
   check(tiled_launches() == 0, "IGNIS_SM120A_ROUTES=0: a 200-token call keeps the portable form");
-  check(ignis_fp8_linear_verify_here() == 0, "IGNIS_SM120A_ROUTES=0: the verify route is not here");
+  check(ignis_fp8_linear_verify_here() != 0, "IGNIS_SM120A_ROUTES=0: the verify route, every card's, stays");
   set_environment("IGNIS_SM120A_ROUTES", "2");
   const int32_t refused = ignis_fp8_linear_prepare();
   check(refused != 0 && std::string(ignis_fp8_linear_last_error()).find("IGNIS_SM120A_ROUTES") != std::string::npos,
@@ -676,6 +676,14 @@ void routes_switch() {
   check((ignis_fp8_linear_tiled_here() != 0) == image, "IGNIS_SM120A_ROUTES=1: the card's own form");
   check(tiled_launches() == (image ? 1U : 0U), "IGNIS_SM120A_ROUTES=1: a 200-token call takes the card's own form");
   set_environment("IGNIS_SM120A_ROUTES", nullptr);
+  // GitHub #986: the verify route's own switch.
+  set_environment("IGNIS_FP8_VERIFY", "0");
+  MOE_RC(ignis_fp8_linear_prepare());
+  check(ignis_fp8_linear_verify_here() == 0, "IGNIS_FP8_VERIFY=0: the verify route is not here");
+  set_environment("IGNIS_FP8_VERIFY", "2");
+  check(ignis_fp8_linear_prepare() != 0 && std::string(ignis_fp8_linear_last_error()).find("IGNIS_FP8_VERIFY") != std::string::npos,
+        "IGNIS_FP8_VERIFY=2: the prepare is refused, naming the variable");
+  set_environment("IGNIS_FP8_VERIFY", nullptr);
   MOE_RC(ignis_fp8_linear_prepare());
 }
 

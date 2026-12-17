@@ -183,8 +183,8 @@ int32_t ignis_fp8_linear_persistent(const ignis_fp8_segment *segments, uint32_t 
  * before it writes, y among them, and write nothing.
  *
  * ignis_fp8_linear_verify_swiglu is ignis_fp8_linear_swiglu on the route. ignis_fp8_linear_verify_here
- * says whether the current device runs it (an image in the sm_120a set alone, and IGNIS_SM120A_ROUTES
- * not `0`); elsewhere both refuse. ignis_fp8_linear_verify_launches counts its launches since the process
+ * says whether the current device was prepared for it (every card, but under IGNIS_FP8_VERIFY=0); else
+ * both refuse. ignis_fp8_linear_verify_launches counts its launches since the process
  * started: how a test tells which route a caller ran. */
 #define IGNIS_FP8_VERIFY_MAX_TOKENS 64
 #define IGNIS_FP8_VERIFY_COLUMNS 512

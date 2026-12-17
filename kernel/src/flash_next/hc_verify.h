@@ -35,8 +35,7 @@ static_assert(std::has_unique_object_representations_v<Mix>,
               "no padding in a launch argument: every byte of a captured node is the call's");
 
 // Whether the current device runs the route: where the dense matrices' verify route runs
-// (ignis_fp8_linear_verify_here). hc_verify.cu is in the sm_120a set beside fp8_linear_verify.cu
-// (kernel/CMakeLists.txt), so a device holds both images or neither.
+// (ignis_fp8_linear_verify_here).
 bool here();
 
 // `m`'s two launches on `stream`, each a programmatic dependent of the launch before it: mix_down and the

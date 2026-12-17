@@ -990,7 +990,7 @@ void verify_bound(const Weights &w, const std::vector<double> &normed, const Sum
 //     from the call's captured graph, of three launches;
 //   - a pending combine and its inject in one launch, against the two launches before it, bit for bit;
 //   - where the route does not run -- verify_launch off (a six-bit load's mixes), another geometry, BF16
-//     projections, IGNIS_SM120A_ROUTES=0 -- the decode route's launches of 8: each row its one-row call's bits.
+//     projections, IGNIS_FP8_VERIFY=0 -- the decode route's launches of 8: each row its one-row call's bits.
 void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, const ignis::flash_next::HcWeights &dw,
                  ninfer::DeviceArena &scratch) {
   namespace fn = ignis::flash_next;
@@ -1044,6 +1044,73 @@ void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, con
                        b.inj.data() + static_cast<std::ptrdiff_t>(at) * kStreams,
                        static_cast<std::size_t>(rows) * kStreams * 4) == 0;
   };
+  // A pending combine and its inject in one launch past 8 rows, against the combine and the inject apart, on
+  // whichever route the mix takes (`mix_launches` of it, 0: not counted).
+  const auto after_a_combine = [&](const std::string &route, int mix_launches) {
+    constexpr int kAfter = 24;
+    const std::size_t row_n = static_cast<std::size_t>(kAfter) * kHidden, residual_n = static_cast<std::size_t>(kAfter) * kWidth;
+    std::vector<float> inj_prev(static_cast<std::size_t>(kAfter) * kStreams), shared(row_n);
+    std::vector<long long> acc(row_n);
+    for (auto &v : inj_prev) v = static_cast<float>(bf(2.0 * static_cast<double>(lcg(seed) >> 8) / 16777216.0));
+    for (std::size_t i = 0; i < row_n; ++i) {
+      acc[i] = static_cast<long long>(std::llround((static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 4.0 - 2.0) * 4294967296.0));
+      shared[i] = static_cast<float>(static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 2.0 - 1.0);
+    }
+    auto *d_inj_prev = upload(inj_prev);
+    auto *d_acc = upload(acc);
+    auto *d_shared = upload(shared);
+    auto *d_cx = upload(random_bf16(row_n, 1.0, 0x986AU));
+    auto *d_gate = upload(random_bf16(kHidden, 0.05, 0x986BU));
+    auto *d_residual = upload(std::vector<uint16_t>(residual_n));
+    void *d_y = nullptr;
+    cuda_ok(cudaMalloc(&d_y, row_n * 2), "cudaMalloc y");
+    fn::PendingInject pending;
+    pending.y = d_y;
+    pending.inj = d_inj_prev;
+    pending.acc = reinterpret_cast<int64_t *>(d_acc);
+    pending.shared = d_shared;
+    pending.x = d_cx;
+    pending.w_gate = d_gate;
+    const auto reset = [&] {
+      cuda_ok(cudaMemcpy(d_residual, d_hidden, residual_n * 2, cudaMemcpyDeviceToDevice), "reset residual");
+      cuda_ok(cudaMemcpy(d_acc, acc.data(), row_n * 8, cudaMemcpyHostToDevice), "reset acc");
+      cuda_ok(cudaMemset(d_y, 0xFF, row_n * 2), "poison y");
+      cuda_ok(cudaMemset(d_x, 0xFF, x_bytes), "poison x");
+    };
+    std::vector<uint16_t> x[2], residual[2], y[2];
+    std::vector<long long> acc_after[2];
+    int nodes[2] = {};
+    for (int one = 0; one < 2; ++one) {
+      fn::set_fused(fn::Fusion::Inject, one == 1);
+      reset();
+      check(fn::fn_hc_mix_after(g, on, pending, d_residual, kAfter, d_x, d_inj, scratch, nullptr, kLaunch) == 0,
+            label + route + "after a combine: runs: " + fn::fn_last_error());
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+      x[one].resize(row_n);
+      residual[one].resize(residual_n);
+      y[one].resize(row_n);
+      acc_after[one].resize(row_n);
+      cuda_ok(cudaMemcpy(x[one].data(), d_x, row_n * 2, cudaMemcpyDeviceToHost), "download x");
+      cuda_ok(cudaMemcpy(residual[one].data(), d_residual, residual_n * 2, cudaMemcpyDeviceToHost), "download residual");
+      cuda_ok(cudaMemcpy(y[one].data(), d_y, row_n * 2, cudaMemcpyDeviceToHost), "download y");
+      cuda_ok(cudaMemcpy(acc_after[one].data(), d_acc, row_n * 8, cudaMemcpyDeviceToHost), "download acc");
+      reset();
+      nodes[one] = captured_kernels([&](cudaStream_t stream) {
+        return fn::fn_hc_mix_after(g, on, pending, d_residual, kAfter, d_x, d_inj, scratch, stream, kLaunch);
+      });
+    }
+    fn::set_fused(fn::Fusion::Inject, true);
+    check(x[1] == x[0] && residual[1] == residual[0] && y[1] == y[0] && acc_after[1] == acc_after[0] &&
+              std::all_of(acc_after[1].begin(), acc_after[1].end(), [](long long v) { return v == 0; }),
+          label + route + "after a combine, 24 rows: x, the residual, y and the zeroed accumulator in one launch as in two");
+    check(nodes[0] == nodes[1] + 1 && (mix_launches == 0 || nodes[1] == 1 + mix_launches),
+          label + route + "after a combine, 24 rows: one launch fewer than apart (got " + std::to_string(nodes[0]) + ", " +
+              std::to_string(nodes[1]) + ")");
+    for (void *p : {static_cast<void *>(d_inj_prev), static_cast<void *>(d_acc), static_cast<void *>(d_shared),
+                    static_cast<void *>(d_cx), static_cast<void *>(d_gate), static_cast<void *>(d_residual), d_y}) {
+      cudaFree(p);
+    }
+  };
   const uint64_t before = hv::launches();
   const Out decode = run(off, g, 0, kRows, kLaunch);
   check(hv::launches() == before, label + "verify_launch off (a six-bit load's mixes) takes the decode route");
@@ -1058,6 +1125,7 @@ void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, con
           label + "where the route does not run, verify_launch on keeps the decode route's bits");
     std::printf("  verify route: not on this %s; the decode route's launches of 8 kept\n",
                 kHidden != hv::kHidden ? "geometry" : "card");
+    if (kHidden == hv::kHidden) after_a_combine("off the route: ", 0);
     cudaFree(const_cast<void *>(on.hc_norm));
     cudaFree(d_hidden);
     cudaFree(d_x);
@@ -1073,11 +1141,12 @@ void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, con
     bf16_off.verify_launch = false;
     check(same_rows(run(bf16, g, 0, 24, kLaunch), 0, run(bf16_off, g, 0, 24, kLaunch), 0, 24) && hv::launches() == before,
           label + "BF16 projections keep the decode route");
-    set_environment("IGNIS_SM120A_ROUTES", "0");
-    check(ignis_fp8_linear_prepare() == 0, label + "IGNIS_SM120A_ROUTES=0: the prepare runs");
+    set_environment("IGNIS_FP8_VERIFY", "0");
+    check(ignis_fp8_linear_prepare() == 0, label + "IGNIS_FP8_VERIFY=0: the prepare runs");
     check(!hv::here() && same_rows(run(on, g, 0, kRows, kLaunch), 0, decode, 0, kRows) && hv::launches() == before,
-          label + "IGNIS_SM120A_ROUTES=0 keeps the decode route");
-    set_environment("IGNIS_SM120A_ROUTES", nullptr);
+          label + "IGNIS_FP8_VERIFY=0 keeps the decode route");
+    after_a_combine("off the route: ", 0);
+    set_environment("IGNIS_FP8_VERIFY", nullptr);
     check(ignis_fp8_linear_prepare() == 0 && hv::here(), label + "unset: the route is the card's again");
   }
   const Out verify = run(on, g, 0, kRows, kLaunch);
@@ -1153,72 +1222,7 @@ void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, con
     cuda_ok(cudaGraphDestroy(graph), "graph");
     cuda_ok(cudaStreamDestroy(stream), "stream");
   }
-  // A pending combine and its inject in one launch past 8 rows, against the combine and the inject apart.
-  {
-    constexpr int kAfter = 24;
-    const std::size_t row_n = static_cast<std::size_t>(kAfter) * kHidden, residual_n = static_cast<std::size_t>(kAfter) * kWidth;
-    std::vector<float> inj_prev(static_cast<std::size_t>(kAfter) * kStreams), shared(row_n);
-    std::vector<long long> acc(row_n);
-    for (auto &v : inj_prev) v = static_cast<float>(bf(2.0 * static_cast<double>(lcg(seed) >> 8) / 16777216.0));
-    for (std::size_t i = 0; i < row_n; ++i) {
-      acc[i] = static_cast<long long>(std::llround((static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 4.0 - 2.0) * 4294967296.0));
-      shared[i] = static_cast<float>(static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 2.0 - 1.0);
-    }
-    auto *d_inj_prev = upload(inj_prev);
-    auto *d_acc = upload(acc);
-    auto *d_shared = upload(shared);
-    auto *d_cx = upload(random_bf16(row_n, 1.0, 0x986AU));
-    auto *d_gate = upload(random_bf16(kHidden, 0.05, 0x986BU));
-    auto *d_residual = upload(std::vector<uint16_t>(residual_n));
-    void *d_y = nullptr;
-    cuda_ok(cudaMalloc(&d_y, row_n * 2), "cudaMalloc y");
-    fn::PendingInject pending;
-    pending.y = d_y;
-    pending.inj = d_inj_prev;
-    pending.acc = reinterpret_cast<int64_t *>(d_acc);
-    pending.shared = d_shared;
-    pending.x = d_cx;
-    pending.w_gate = d_gate;
-    const auto reset = [&] {
-      cuda_ok(cudaMemcpy(d_residual, d_hidden, residual_n * 2, cudaMemcpyDeviceToDevice), "reset residual");
-      cuda_ok(cudaMemcpy(d_acc, acc.data(), row_n * 8, cudaMemcpyHostToDevice), "reset acc");
-      cuda_ok(cudaMemset(d_y, 0xFF, row_n * 2), "poison y");
-      cuda_ok(cudaMemset(d_x, 0xFF, x_bytes), "poison x");
-    };
-    std::vector<uint16_t> x[2], residual[2], y[2];
-    std::vector<long long> acc_after[2];
-    int nodes[2] = {};
-    for (int one = 0; one < 2; ++one) {
-      fn::set_fused(fn::Fusion::Inject, one == 1);
-      reset();
-      check(fn::fn_hc_mix_after(g, on, pending, d_residual, kAfter, d_x, d_inj, scratch, nullptr, kLaunch) == 0,
-            label + "after a combine: runs: " + fn::fn_last_error());
-      cuda_ok(cudaDeviceSynchronize(), "sync");
-      x[one].resize(row_n);
-      residual[one].resize(residual_n);
-      y[one].resize(row_n);
-      acc_after[one].resize(row_n);
-      cuda_ok(cudaMemcpy(x[one].data(), d_x, row_n * 2, cudaMemcpyDeviceToHost), "download x");
-      cuda_ok(cudaMemcpy(residual[one].data(), d_residual, residual_n * 2, cudaMemcpyDeviceToHost), "download residual");
-      cuda_ok(cudaMemcpy(y[one].data(), d_y, row_n * 2, cudaMemcpyDeviceToHost), "download y");
-      cuda_ok(cudaMemcpy(acc_after[one].data(), d_acc, row_n * 8, cudaMemcpyDeviceToHost), "download acc");
-      reset();
-      nodes[one] = captured_kernels([&](cudaStream_t stream) {
-        return fn::fn_hc_mix_after(g, on, pending, d_residual, kAfter, d_x, d_inj, scratch, stream, kLaunch);
-      });
-    }
-    fn::set_fused(fn::Fusion::Inject, true);
-    check(x[1] == x[0] && residual[1] == residual[0] && y[1] == y[0] && acc_after[1] == acc_after[0] &&
-              std::all_of(acc_after[1].begin(), acc_after[1].end(), [](long long v) { return v == 0; }),
-          label + "after a combine, 24 rows: x, the residual, y and the zeroed accumulator in one launch as in two");
-    check(nodes[0] == 2 + 3 && nodes[1] == 1 + 3,
-          label + "after a combine, 24 rows: 5 launches apart, 4 in one (got " + std::to_string(nodes[0]) + ", " +
-              std::to_string(nodes[1]) + ")");
-    for (void *p : {static_cast<void *>(d_inj_prev), static_cast<void *>(d_acc), static_cast<void *>(d_shared),
-                    static_cast<void *>(d_cx), static_cast<void *>(d_gate), static_cast<void *>(d_residual), d_y}) {
-      cudaFree(p);
-    }
-  }
+  after_a_combine("on the route: ", 3);
   cudaFree(const_cast<void *>(on.hc_norm));
   cudaFree(d_hidden);
   cudaFree(d_x);

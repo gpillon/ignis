@@ -283,6 +283,19 @@ int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, const int32_t 
  * route then refuses to run). */
 int32_t ignis_moe_decode_cluster_size(const struct ignis_moe_geometry *geometry);
 
+/* GitHub #986: Qwen4-35B-A3B's trellis experts for a verify call of 1..IGNIS_MOE_VERIFY_MAX_TOKENS
+ * rows, two launches whatever its rows: one lists the selected experts, each with up to eight of the
+ * rows that selected it, and one multiplies those items on the decode route's units, so an expert is
+ * read once for every eight of its own rows. A row's bits are IGNIS_MOE_DECODE_SELECTED's. The arguments
+ * are ignis_moe_experts_decode's (the decode_route is not read) and the workspace's geometry must be
+ * IGNIS_MOE_QWEN4_35B_A3B; `tokens` is held to the square of decode_tokens, the rows whose sums its
+ * decode regions hold. The list is in the workspace's prefill regions, so no prompt chunk may run beside
+ * the call, and a workspace whose regions do not hold it is refused. */
+#define IGNIS_MOE_VERIFY_MAX_TOKENS 64
+int32_t ignis_moe_experts_verify(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                 const struct ignis_moe_slot *slots, const struct ignis_moe_workspace *workspace,
+                                 int64_t *acc, void *stream);
+
 /* The CTAs of the staged decode kernel's grid on the current device, set by ignis_moe_prepare; 0 if
  * it was not prepared or runs the register kernel at every width instead: a device the staged kernel
  * does not fit, a build with no image of it (the sm_120a set alone holds one) or, GitHub #862, a

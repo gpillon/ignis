@@ -372,16 +372,13 @@ file(GLOB_RECURSE IGNIS_KERNEL_SRCS CONFIGURE_DEPENDS
 # products on its prefill route (GitHub #879: the same BF16 tensor-core code,
 # with the activation and the stream reduce in their epilogues), and those two
 # products on FP8 activations (GitHub #943: the block-scaled FP8 MMA; their INT8
-# form, hc_prompt8_int8.cu, compiles for every architecture), and on a verify
-# call past 8 rows (GitHub #986: BF16 tensor-core code). On another card
+# form, hc_prompt8_int8.cu, compiles for every architecture). On another card
 # the prepare step finds no staged or cluster kernel and Flash-Next keeps its
 # register kernel, a 27B load finds no image of the route and keeps the
 # vendored one, the FP8 linear's prepare finds no tiled route and keeps the
 # portable one, the mix's prepare finds no prefill products and keeps the
 # FP8 linear's, and its FP8 prompt products' prepare finds no image and keeps
-# BF16 activations, and a verify call's mixes keep their launches of 8 where the
-# FP8 linear's verify route is not here; a launch fails with "no kernel image is
-# available".
+# BF16 activations; a launch fails with "no kernel image is available".
 set(IGNIS_KERNEL_SM120A_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_cluster.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_staged.cu
@@ -391,8 +388,6 @@ set(IGNIS_KERNEL_SM120A_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hq_decode_onepass_ws.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill_swiglu.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/fp8_linear_tiled.cu
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/fp8_linear_verify.cu
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/flash_next/hc_verify.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/flash_next/hc_prefill.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/flash_next/hc_prompt8_fp8.cu
 )
@@ -400,8 +395,8 @@ list(LENGTH IGNIS_KERNEL_SRCS kernel_sources)
 list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${IGNIS_KERNEL_SM120A_SRCS})
 list(LENGTH IGNIS_KERNEL_SRCS kernel_sources_left)
 math(EXPR kernel_sources_moved "${kernel_sources} - ${kernel_sources_left}")
-if(NOT kernel_sources_moved EQUAL 12)
-  message(FATAL_ERROR "the sm_120a set's twelve sources are not all under kernel/src (${kernel_sources_moved} found)")
+if(NOT kernel_sources_moved EQUAL 10)
+  message(FATAL_ERROR "the sm_120a set's ten sources are not all under kernel/src (${kernel_sources_moved} found)")
 endif()
 add_library(ignis_kernel_sm120a OBJECT ${IGNIS_KERNEL_SM120A_SRCS})
 set_target_properties(ignis_kernel_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
@@ -415,6 +410,7 @@ target_link_libraries(ignis_kernel_sm120a PRIVATE CUDA::cudart)
 add_library(ignis_kernel_moe_qwen4 OBJECT
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_set.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_verify.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_prefill.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_prefill_w8a8.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_router.cu
@@ -422,8 +418,9 @@ add_library(ignis_kernel_moe_qwen4 OBJECT
 # The two of them only the sm_120a set holds (GitHub #456), and the routed experts in NVFP4: the
 # reference kernels (GitHub #847), the prompt route on the FP4 tensor cores (GitHub #848) and the
 # decode and verify routes on the BF16 ones (GitHub #849, #983): Qwen4-35B-A3B's alone, on Blackwell alone, so never
-# in Flash-Next's set above.
-list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
+# in Flash-Next's set above. Nor are the trellis experts of a verify call past 8 rows (GitHub #986),
+# Qwen4-35B-A3B's alone too.
+list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_verify.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_mma.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_verify.cu)
 add_library(ignis_kernel_moe_qwen4_sm120a OBJECT

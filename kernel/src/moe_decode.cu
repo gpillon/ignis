@@ -52,9 +52,7 @@
 // (ignis_moe_experts_decode_trace, moe_trace.h) for the microbenchmark; production launches the
 // other one.
 
-#include "moe_decode_common.cuh"
-#include "moe_trace.h"
-#include "trellis_decode.cuh"
+#include "moe_decode_units.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -63,27 +61,16 @@
 namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
 
-constexpr int kThreads = 256;
-constexpr int kWarps = kThreads / 32;
-constexpr int kSplitK = kHidden / kDecodeSplits;  // the k range of every unit, both kinds (640 on Flash-Next)
-static_assert(kSplitK == kInter, "gate/up and down units are one shape");
-constexpr int kKTiles = kSplitK / 16;              // 40 on Flash-Next
-constexpr int kAStride = kSplitK + 8;              // fp16 per A row, padded off the bank stride
-constexpr int kSelectedMinTokens = 3;              // the selected route's narrowest call on <kSelected>
+constexpr int kSelectedMinTokens = 3; // the selected route's narrowest call on <kSelected>
 
-struct Shared {
+struct Shared : UnitScratch {
   int n_unique;
   int ticket;
-  int is_last;
   int unique_id[kDecodeMaxUnique];
   uint32_t unique_sel[kDecodeMaxUnique];
   float unique_w[kDecodeMaxUnique][kDecodeMaxTokens];
   int slot_of[kDecodeMaxTokens * kTopK];
   int first[kDecodeMaxTokens * kTopK];
-  float scale[kDecodeMaxTokens];
-  float blockmax[kDecodeMaxTokens][kSplitK / 128];
-  float xh[kDecodeMaxTokens][kSplitK];  // rotated rows; the epilogues' scratch afterwards
-  __half a[kDecodeMaxTokens][kAStride];
 };
 
 // The selected route's row i of a unit of the expert whose selecting tokens are the set bits of
@@ -93,80 +80,7 @@ __device__ __forceinline__ int row_token(uint32_t sel, int i) {
   return __ffs(static_cast<int>(sel)) - 1;
 }
 
-// Rotate `tokens` rows of 640 inputs (input `in(t, k)` times suh[k]) into s.a as fp16, each
-// row scaled by its own power of two (s.scale) so its largest entry sits in [2^13, 2^14).
-template <typename In>
-__device__ void prepare_a(Shared &s, int tokens, const __half *suh, In in) {
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  for (int p = warp; p < tokens * (kSplitK / 128); p += kWarps) {
-    const int t = p / (kSplitK / 128);
-    const int blk = p % (kSplitK / 128);
-    float v[4];
-    float m = 0.0f;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int k = blk * 128 + 4 * lane + q;
-      v[q] = in(t, k) * __half2float(suh[k]);
-    }
-    warp_hadamard128(v);
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      s.xh[t][blk * 128 + 4 * lane + q] = v[q];
-      m = fmaxf(m, fabsf(v[q]));
-    }
-    m = warp_max(m);
-    if (lane == 0) s.blockmax[t][blk] = m;
-  }
-  __syncthreads();
-  if (threadIdx.x < tokens) {
-    float m = 0.0f;
-    for (int blk = 0; blk < kSplitK / 128; ++blk) m = fmaxf(m, s.blockmax[threadIdx.x][blk]);
-    s.scale[threadIdx.x] = fp16_operand_scale(m);
-  }
-  __syncthreads();
-  for (int i = threadIdx.x; i < tokens * kSplitK; i += blockDim.x) {
-    const int t = i / kSplitK;
-    const int k = i % kSplitK;
-    s.a[t][k] = __float2half_rn(s.xh[t][k] * s.scale[t]);
-  }
-  __syncthreads();
-}
-
-// The lane's word of each of the warp's 40 tiles, tile kt at base + kt * stride u32 words.
-template <int K2>
-__device__ __forceinline__ void load_tiles(const uint32_t *base, int stride, uint32_t (&words)[kKTiles]) {
-  constexpr int tile_words = ignis_trellis::tile_words(K2);
-  const int lane = threadIdx.x & 31;
-#pragma unroll
-  for (int kt = 0; kt < kKTiles; ++kt) words[kt] = lane < tile_words ? __ldg(base + kt * stride + lane) : 0u;
-}
-
-// acc += A(tokens x 640) . W(640 x 16) for the warp's tile, from the words load_tiles fetched.
-template <int K2>
-__device__ __forceinline__ void mma_tiles(const Shared &s, int tokens, const uint32_t (&words)[kKTiles],
-                                          float (&acc)[2][4]) {
-  const int lane = threadIdx.x & 31;
-  const int g = lane >> 2;
-  const int c = lane & 3;
-  const bool row = g < tokens;
-  const ignis_trellis::LanePlan plan = ignis_trellis::lane_plan(K2, lane);
-#pragma unroll
-  for (int kt = 0; kt < kKTiles; ++kt) {
-    const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, words[kt], plan.w0);
-    const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, words[kt], plan.w1);
-    uint32_t frag[4];
-    ignis_trellis::decode_fragment<K2>(w0, w1, plan, frag);
-    const int k = kt * 16 + 2 * c;
-    uint32_t a[4] = {0u, 0u, 0u, 0u};
-    if (row) {
-      a[0] = *reinterpret_cast<const uint32_t *>(&s.a[g][k]);
-      a[2] = *reinterpret_cast<const uint32_t *>(&s.a[g][k + 8]);
-    }
-    mma_f16(acc[0], a, frag[0], frag[1]);
-    mma_f16(acc[1], a, frag[2], frag[3]);
-  }
-}
+__device__ __forceinline__ int row_count(uint32_t sel) { return __popc(sel); }
 
 struct Params {
   const __nv_bfloat16 *x;
@@ -182,174 +96,26 @@ struct Params {
   unsigned long long *trace;  // kTrace only (moe_trace.h)
 };
 
-template <int K2, bool kTrace, bool kSelected>
-__device__ void gate_up_unit(Shared &s, const Params &p, int ticket, int u, int cb, int split, const ignis_moe_slot &slot) {
-  UnitStamps st;
-  if constexpr (kTrace) st.begin = global_ns();
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  // The unit's rows: every token, or on the selected route u's selecting tokens.
-  const uint32_t sel = s.unique_sel[u];
-  const int tokens = kSelected ? __popc(sel) : p.tokens;
-  const RecordPlanes planes = record_planes(slot, kHidden, kGateUpOut, K2);
-  const uint32_t *trellis = planes.trellis;
-  const __half *suh = planes.suh;
-  const __half *svh = planes.svh;
-  const int k0 = split * kSplitK;
-  constexpr int words = ignis_trellis::tile_words(K2);
-  constexpr int tiles_n = kGateUpOut / 16;
+// Expert u's rows of a unit (moe_decode_units.cuh): every token of the call, or on the selected route
+// u's selecting tokens.
+template <bool kSelected> struct CallRows {
+  const Shared &s;
+  const Params &p;
+  int u;
+  uint32_t sel;
+  int count;
 
-  // Every weight load of the unit first; the rotation overlaps them.
-  uint32_t w[kKTiles];
-  load_tiles<K2>(trellis + (static_cast<size_t>(k0 / 16) * tiles_n + 8 * cb + warp) * words, tiles_n * words, w);
-  prepare_a(s, tokens, suh + k0, [&](int t, int k) {
-    const int token = kSelected ? row_token(sel, t) : t;
-    return __bfloat162float(p.x[static_cast<size_t>(token) * kHidden + k0 + k]);
-  });
-  if constexpr (kTrace) st.ready = global_ns();
-  float acc[2][4] = {};
-  mma_tiles<K2>(s, tokens, w, acc);
-  if constexpr (kTrace) st.mma = global_ns();
-
-  const int g = lane >> 2;
-  const int c = lane & 3;
-  if (g < tokens) {
-    const float inv = 1.0f / s.scale[g];
-    long long *dst = p.gate_up + (static_cast<size_t>(u) * p.cap + g) * kGateUpOut + 128 * cb + warp * 16 + 2 * c;
-#pragma unroll
-    for (int hf = 0; hf < 2; ++hf) {
-      add_fixed(dst + hf * 8, acc[hf][0] * inv);
-      add_fixed(dst + hf * 8 + 1, acc[hf][1] * inv);
-    }
-  }
-  __threadfence();
-  __syncthreads();
-  const int b = cb % kGateUpBlocks;
-  if (threadIdx.x == 0) {
-    const uint32_t before = atomicAdd(&p.counters->gate_up_arrivals[u * kGateUpBlocks + b], 1u);
-    s.is_last = before == 2 * kDecodeSplits - 1;
-  }
-  __syncthreads();
-  if (!s.is_last) {
-    if constexpr (kTrace) {
-      st.end = global_ns();
-      trace_unit(p.trace, ticket, 0, u, cb, split, st);
-    }
-    return;
-  }
-
-  // Eighth arrival for (u, b): read gate and up back, rotate, scale, SwiGLU; zero what was read.
-  __threadfence();
-  float(*y)[256] = reinterpret_cast<float(*)[256]>(&s.xh[0][0]);
-  long long *row = p.gate_up + static_cast<size_t>(u) * p.cap * kGateUpOut;
-  for (int i = threadIdx.x; i < tokens * 256; i += blockDim.x) {
-    const int t = i / 256;
-    const int col = i % 256;
-    long long *at = row + static_cast<size_t>(t) * kGateUpOut + (col < 128 ? 0 : kInter) + 128 * b + (col & 127);
-    y[t][col] = from_fixed(__ldcg(at));
-    *at = 0;
-  }
-  __syncthreads();
-  for (int q2 = warp; q2 < 2 * tokens; q2 += kWarps) {
-    const int t = q2 >> 1;
-    const int half = q2 & 1;
-    float v[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) v[q] = y[t][half * 128 + 4 * lane + q];
-    warp_hadamard128(v);
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int col = (half ? kInter : 0) + 128 * b + 4 * lane + q;
-      y[t][half * 128 + 4 * lane + q] = v[q] * __half2float(svh[col]);
-    }
-  }
-  __syncthreads();
-  for (int i = threadIdx.x; i < tokens * 128; i += blockDim.x) {
-    const int t = i / 128;
-    const int j = i % 128;
-    p.h[(static_cast<size_t>(u) * p.cap + t) * kInter + 128 * b + j] = silu(y[t][j]) * y[t][128 + j];
-  }
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    p.counters->gate_up_arrivals[u * kGateUpBlocks + b] = 0;
-    __threadfence();
-    atomicAdd(&p.counters->h_ready[u], 1u);
-  }
-  if constexpr (kTrace) {
-    st.end = global_ns();
-    st.extra = 1;
-    trace_unit(p.trace, ticket, 0, u, cb, split, st);
-  }
-}
-
-template <int K2, bool kTrace, bool kSelected>
-__device__ void down_unit(Shared &s, const Params &p, int ticket, int u, int cb, const ignis_moe_slot &slot) {
-  UnitStamps st;
-  if constexpr (kTrace) st.begin = global_ns();
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  const uint32_t sel = s.unique_sel[u];
-  const int tokens = kSelected ? __popc(sel) : p.tokens;
-  const RecordPlanes planes = record_planes(slot, kInter, kHidden, K2);
-  const uint32_t *trellis = planes.trellis;
-  const __half *suh = planes.suh;
-  const __half *svh = planes.svh;
-  constexpr int words = ignis_trellis::tile_words(K2);
-  constexpr int tiles_n = kHidden / 16;
-
-  // The weights do not depend on h: their loads are in flight while the unit waits for it.
-  uint32_t w[kKTiles];
-  load_tiles<K2>(trellis + static_cast<size_t>(8 * cb + warp) * words, tiles_n * words, w);
-  if (threadIdx.x == 0) {
-    unsigned long long w0 = 0;
-    if constexpr (kTrace) w0 = global_ns();
-    while (ld_acquire(&p.counters->h_ready[u]) < static_cast<uint32_t>(kGateUpBlocks)) __nanosleep(64);
-    if constexpr (kTrace) st.extra = global_ns() - w0;
-  }
-  __syncthreads();
-  const float *h = p.h + static_cast<size_t>(u) * p.cap * kInter;
-  prepare_a(s, tokens, suh, [&](int t, int k) { return __ldcg(h + static_cast<size_t>(t) * kInter + k); });
-  if constexpr (kTrace) st.ready = global_ns();
-  float acc[2][4] = {};
-  mma_tiles<K2>(s, tokens, w, acc);
-  if constexpr (kTrace) st.mma = global_ns();
-
-  float(*y)[128] = reinterpret_cast<float(*)[128]>(&s.xh[0][0]);
-  const int g = lane >> 2;
-  const int c = lane & 3;
-  __syncthreads();  // every warp is done reading s.xh's rotated rows before y reuses them
-  if (g < tokens) {
-    const float inv = 1.0f / s.scale[g];
-#pragma unroll
-    for (int hf = 0; hf < 2; ++hf) {
-      const int col = warp * 16 + hf * 8 + 2 * c;
-      y[g][col] = acc[hf][0] * inv;
-      y[g][col + 1] = acc[hf][1] * inv;
-    }
-  }
-  __syncthreads();
-  // Row `warp` of the unit is token t: on the selected route every row selected u, else the token
-  // whose selection holds u.
-  if (warp < tokens && (kSelected || (sel >> warp & 1u))) {
-    const int t = kSelected ? row_token(sel, warp) : warp;
-    float v[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) v[q] = y[warp][4 * lane + q];
-    warp_hadamard128(v);
-    const float wt = s.unique_w[u][t];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int col = 128 * cb + 4 * lane + q;
-      add_fixed(p.acc + static_cast<size_t>(t) * kHidden + col, wt * (v[q] * __half2float(svh[col])));
-    }
-  }
-  __syncthreads();
-  if constexpr (kTrace) {
-    st.end = global_ns();
-    trace_unit(p.trace, ticket, 1, u, cb, 0, st);
-  }
-}
+  __device__ __forceinline__ CallRows(const Shared &shared, const Params &params, int expert)
+      : s(shared), p(params), u(expert), sel(shared.unique_sel[expert]), count(kSelected ? row_count(sel) : params.tokens) {}
+  __device__ __forceinline__ int token(int i) const { return kSelected ? row_token(sel, i) : i; }
+  __device__ __forceinline__ bool keeps(int i) const { return kSelected || (sel >> i & 1u); }
+  __device__ __forceinline__ float weight(int i) const { return s.unique_w[u][token(i)]; }
+  __device__ __forceinline__ long long *gate_up() const { return p.gate_up + static_cast<size_t>(u) * p.cap * kGateUpOut; }
+  __device__ __forceinline__ float *h() const { return p.h + static_cast<size_t>(u) * p.cap * kInter; }
+  __device__ __forceinline__ uint32_t *arrivals() const { return &p.counters->gate_up_arrivals[u * kGateUpBlocks]; }
+  __device__ __forceinline__ uint32_t *ready() const { return &p.counters->h_ready[u]; }
+  __device__ __forceinline__ int index() const { return u; }
+};
 
 template <bool kTrace, bool kSelected>
 __global__ void __launch_bounds__(kThreads, 2) experts_decode_kernel(Params p) {
@@ -381,14 +147,16 @@ __global__ void __launch_bounds__(kThreads, 2) experts_decode_kernel(Params p) {
       const int split = ticket % kDecodeSplits;
       const ignis_moe_slot slot = load_slot(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_GATE_UP);
       dispatch_k2(slot.k2, [&](auto k2) {
-        gate_up_unit<decltype(k2)::value, kTrace, kSelected>(s, p, ticket, u, cb, split, slot);
+        gate_up_unit<decltype(k2)::value, kTrace>(s, CallRows<kSelected>(s, p, u), p.x, p.trace, ticket, cb, split, slot);
       });
     } else {
       const int d = ticket - n_gate_up;
       const int u = d / kDownBlocks;
       const int cb = d % kDownBlocks;
       const ignis_moe_slot slot = load_slot(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_DOWN);
-      dispatch_k2(slot.k2, [&](auto k2) { down_unit<decltype(k2)::value, kTrace, kSelected>(s, p, ticket, u, cb, slot); });
+      dispatch_k2(slot.k2, [&](auto k2) {
+        down_unit<decltype(k2)::value, kTrace>(s, CallRows<kSelected>(s, p, u), p.acc, p.trace, ticket, cb, slot);
+      });
     }
     __syncthreads();
     if (threadIdx.x == 0) s.ticket = static_cast<int>(next);

@@ -1,6 +1,7 @@
 // ignis kernel leaf: the FP8 row-scale linear for a verify call past the GEMV route's 8 tokens, on the
 // BF16 tensor cores -- OURS (kernel/include/ignis_fp8_linear.h, ignis_fp8_linear_verify; GitHub #983).
-// In the sm_120a set alone, as fp8_linear_tiled.cu: its accumulator is fp32 (full_rate.h).
+// Every card runs it, an RTX 30 or RTX 40 too, where its fp32 accumulator is half rate: an exception to the
+// full-rate rule (mk/full-rate-kernels.txt), since its time is the weights'.
 //
 // A call of 9 to 64 tokens is bound by how fast its weights arrive, not by its products. The GEMV reads
 // every weight again for each 8 tokens; the tiled tensor-core route cuts tiles for a prompt chunk's
@@ -59,7 +60,8 @@ static_assert(sizeof(VerifySegments) == IGNIS_FP8_MAX_SEGMENTS * (sizeof(Fp8Weig
 __device__ __forceinline__ uint32_t widen(uint32_t codes) {
   const uint32_t small = (codes & 0x007F007Fu) << 4 | (codes & 0x00800080u) << 8;
   uint32_t d;
-  asm("mul.rn.bf16x2 %0, %1, %2;\n" : "=r"(d) : "r"(small), "r"(0x7B807B80u));  // 2^120 in both halves
+  // Times 2^120 plus -0, in both halves: the product alone, as an fma since a BF16 mul starts at sm_90.
+  asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(d) : "r"(small), "r"(0x7B807B80u), "r"(0x80008000u));
   return d;
 }
 
@@ -208,7 +210,7 @@ int32_t launch(const char *op, const ignis_fp8_segment *segments, uint32_t count
     return fail(std::string(op) + ": cols must be a positive multiple of " + std::to_string(IGNIS_FP8_VERIFY_COLUMNS));
   }
   if (reinterpret_cast<uintptr_t>(x) & 15) return fail(std::string(op) + ": x must be 16-byte aligned");
-  if (!verify_here()) return fail(std::string(op) + ": this device runs no verify route (ignis_fp8_linear_verify_here)");
+  if (!verify_here()) return fail(std::string(op) + ": this load runs no verify route (ignis_fp8_linear_verify_here)");
   VerifySegments s{};
   for (uint32_t i = 0; i < count; ++i) {
     const ignis_fp8_segment &seg = segments[i];
@@ -240,15 +242,9 @@ int32_t launch(const char *op, const ignis_fp8_segment *segments, uint32_t count
 int32_t fp8_verify_prepare(int device) {
   bool here = false;
   try {
-    here = ignis::sm120a_routes();
+    here = ignis::fp8_verify_route();
   } catch (const std::invalid_argument &e) {
     return fail(std::string("fp8_verify_prepare: ") + e.what());
-  }
-  cudaFuncAttributes attributes{};
-  if (here && (cudaFuncGetAttributes(&attributes, fp8_verify_kernel<false>) != cudaSuccess ||
-               cudaFuncGetAttributes(&attributes, fp8_verify_kernel<true>) != cudaSuccess)) {
-    (void)cudaGetLastError();  // no image of the kernel here is an answer, not an error to keep
-    here = false;
   }
   g_here[device].store(here);
   return 0;

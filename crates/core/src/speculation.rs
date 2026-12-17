@@ -323,12 +323,10 @@ pub const DRAFT_LENGTH_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 pub const MTP_DRAFT_LENGTH_GRAPH_WINDOW_BYTES: u64 = 3 << 20;
 
 /// GitHub #833: what a chain step of Qwen4-35B-A3B's MTP head adds to a
-/// verify round, in thousandths of a round with one draft, measured on the
-/// RTX 5090. GitHub #882 measured it again on 0.11.3's writing route
-/// (`qwen4_dflash2_round_costs --mtp`, one lane, the rounds of loads at 1 to
-/// 3 drafts timed by window): a round of one draft about 4.8 ms, a step
-/// about 0.24 ms (#833's profiler spans had 4.2 and 0.28).
-pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 50;
+/// verify round, in thousandths of a round of one row, measured on the RTX
+/// 5090 with [`MTP_WIDE_ROUND_COST_MILLI`] (GitHub #986): a round of one row
+/// 3.0 ms, a step 0.22 (0.24 on 0.11.3's writing route, GitHub #882).
+pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 73;
 
 /// GitHub #986: what a verify round of Qwen4-35B-A3B's MTP head past 8 rows
 /// costs, in thousandths of a round of one row: a base and each of its rows
@@ -411,8 +409,8 @@ impl FlashNextSpeculation {
     }
 
     /// This speculation with its MTP head's chain step at `milli` thousandths
-    /// of a round with one draft (GitHub #833); 0 stops the chain at the
-    /// column cost alone.
+    /// of a round of one row (GitHub #833); 0 stops the chain at the rows'
+    /// price alone.
     pub fn with_chain_step_cost(self, milli: u32) -> Self {
         Self { chain_step_cost_milli: milli, ..self }
     }
@@ -1541,7 +1539,7 @@ mod tests {
         let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
         let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).unwrap();
         let listed = mtp.with_draft_vocab(Some(list));
-        let chain = MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0, wide_cost: 2.3, wide_row_cost: 0.07, rows: 8 };
+        let chain = MtpChain { column_cost: 0.075, step_cost: 0.073, threshold: 0.0, wide_cost: 2.3, wide_row_cost: 0.07, rows: 8 };
         assert_eq!(listed.mtp_chain(), chain);
         assert_eq!(listed.with_chain_step_cost(0).mtp_chain(), MtpChain { step_cost: 0.0, ..chain });
         assert_eq!(listed.with_wide_costs(2000, 100).mtp_chain(), MtpChain { wide_cost: 2.0, wide_row_cost: 0.1, ..chain });

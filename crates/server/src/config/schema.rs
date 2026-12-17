@@ -940,7 +940,7 @@ config_group! {
         /// lanes verify the number of their drafters' drafts that pays for
         /// its columns at this cost over all of them, by the chance the
         /// drafter states for each, a lane alone its own, up to four lanes
-        /// within `draft_length_rows` (8) rows a round (past 8 a round cost the RTX 5090 about
+        /// within `draft_length_rows` rows a round (past 8 a round cost the RTX 5090 about
         /// 1.6 times a round of 8 in the launches of 8 rows measured before
         /// GitHub #983; from five lanes, one draft each where the
         /// row budget leaves it); `0` verifies the whole window every round. The default is the RTX 5090's measurement.
@@ -970,7 +970,7 @@ config_group! {
         /// `draft_length_rows`: its rows at `draft_column_cost`, past 8 rows
         /// at `draft_wide_round_cost` and `draft_wide_row_cost`, and this
         /// cost for each step the chain drafted. The default is the RTX
-        /// 5090's measurement on 0.11.3; `0` counts the rows alone, and a
+        /// 5090's measurement: 0.22 ms against 3.0 for a round of one row; `0` counts the rows alone, and a
         /// `draft_column_cost` of `0` drafts and verifies the whole window
         /// every round. A speed setting only. Read by the MTP head on
         /// Qwen4-35B-A3B alone: DFlash2 proposes its whole block, and on
@@ -1041,8 +1041,8 @@ config_group! {
         /// those of the round's one-launch FP8 products (GitHub #983, ADR
         /// 0056). Read by DFlash2
         /// alone, where it states a chance for its drafts: with a
-        /// `draft_column_cost` of `0`, beside the MTP head, whose rounds keep
-        /// the column cost, and on Flash-Next, it is ignored.
+        /// `draft_column_cost` of `0`, beside the MTP head, whose rounds are
+        /// priced by their rows, and on Flash-Next, it is ignored.
         draft_round_costs: DraftRoundCostsKind = ignis_core::speculation::DraftRoundCosts::Linear,
             Validator::OneOf(&ignis_core::speculation::DraftRoundCosts::NAMES), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];

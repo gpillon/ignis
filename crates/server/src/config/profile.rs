@@ -285,7 +285,7 @@ pub const NONE_PROFILE: &str = "none";
 /// corrected chances were fitted at.
 /// DFlash2, where named,
 /// prices its rounds at those this build measured on the card (GitHub #890,
-/// `draft_round_costs: rtx5090`); the head keeps its column cost. Under every
+/// `draft_round_costs: rtx5090`), which the head never reads. Under every
 /// other profile, and here from five lanes, a DFlash2 named for Qwen4-35B-A3B
 /// prices its columns at the same 0.2, at which it wrote no slower than at the
 /// 0.075 measured for it before, on this card whole and held to 16 GB (GitHub

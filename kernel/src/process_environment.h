@@ -82,4 +82,9 @@ RouteSwitch route_switch(const char *name);
 // other value.
 bool sm120a_routes();
 
+// GitHub #986: whether a verify call past 8 rows takes the dense FP8 matrices and the mixes in one launch a
+// product, by the switch IGNIS_FP8_VERIFY: unset (or empty) or `1`, yes; `0`, in launches of 8 rows. Throws
+// std::invalid_argument, naming the variable, on any other value.
+bool fp8_verify_route();
+
 } // namespace ignis

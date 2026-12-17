@@ -1087,8 +1087,9 @@ source file. A test in `crates/server/tests/server_cpu/cuda_build_recipes.rs` fa
 file the list names declares a kernel it does not list, and when a listed kernel
 is not in its file. A kernel that predates the rule and stays as it is takes an
 `exempt` line whose comment names the issue that decided it, never a reason of
-its own: #488's, #642's, and #884's, Qwen4-35B-A3B's expert GEMMs, which #862
-left as they are when it opened the model to these cards. A form the rule refuses is fixed in the
+its own: #488's, #642's, #884's, Qwen4-35B-A3B's expert GEMMs, which #862
+left as they are when it opened the model to these cards, and #986's, that model's
+verify rounds past 8 rows, new kernels bound by their weights' arrival. A form the rule refuses is fixed in the
 kernel, not excused in the list; the line is only for a kernel that must be present (`cuda`, `mma`), and the check refuses an unlisted one that holds a refused form with no line at all. A route that needs a refused form, such as the tensor cores' fp32
 accumulator, runs where the card's capability puts it outside the rule (`kernel/src/full_rate.h`, compute
 capability 12.0 and up, where that accumulator measured half rate too; spec #926's prompt routes), keeps the route of before on 8.x, and compiles its

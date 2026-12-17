@@ -655,8 +655,8 @@ pub struct Config {
     /// thousandths of a round that verifies none; 0 verifies the whole window.
     pub draft_column_cost: u32,
     /// Qwen4-35B-A3B's MTP head (`--spec-draft-step-cost`, GitHub #833): what
-    /// a chain step adds to a round's time, in thousandths of a round with
-    /// one draft.
+    /// a chain step adds to a round's time, in thousandths of a round of one
+    /// row.
     pub draft_step_cost: u32,
     /// Qwen4-35B-A3B's MTP head (`--spec-draft-wide-round-cost`,
     /// `--spec-draft-wide-row-cost`, GitHub #986): a round past 8 rows' base
