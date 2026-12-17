@@ -2138,8 +2138,8 @@ fn at_a_narrower_window_the_mtp_head_drafts_as_a_round_of_that_window() {
 /// verifies every draft (costs 0), and spec-off's, in BF16 KV and under
 /// hq-e8-2b; the same text and state on a second run (no clock is read). At
 /// one lane it verifies fewer drafts a round, and every draft handed on
-/// carries a chance in (0, 1]. Two and three lanes draft and verify the
-/// width's window (3 and 1 drafts at 3 drafts and 8 rows).
+/// carries a chance in (0, 1]. Two lanes stop their chain together (GitHub
+/// #986), within the width's window (3 drafts; 1 at three lanes, 8 rows).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP companion"]
 fn the_mtp_heads_draft_length_verifies_the_drafts_that_pay_and_keeps_the_text() {
