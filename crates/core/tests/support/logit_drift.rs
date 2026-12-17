@@ -63,12 +63,20 @@ pub fn past_isolated_rows(refused: Vec<String>, compared: usize, share: f64) -> 
 }
 
 /// The teacher-forced mean log-probability's tolerance, in nats a token: the
-/// wide route's mean over a cell's compared rows against the plain route's,
-/// either way. Measured from -0.0117 to +0.0077 (wide minus spec-off): the
-/// verify rows read spec-off's own greedy text both less and more likely
-/// than spec-off's rows do, so the check is two-sided; 0.02 is 1.7x the
-/// widest.
+/// wide route's mean against the plain route's, either way. On spec-off's
+/// greedy text alone it measured from -0.0117 to +0.0077 over the rows up to
+/// each lane's first moved pick, 0.02 being 1.7x the widest. Over every row
+/// the text itself pulls it down, as a greedy text is its own route's
+/// likeliest (GitHub #986, RTX 5090, 8 lanes at 32 rows: -0.025 and -0.018 on
+/// spec-off's text and +0.015 and +0.006 on the wide rounds' own, with a KL
+/// divergence against BF16 equal to the launches of 8's), so a Flash-Next
+/// program's budget is read over both texts, half the sum of the two.
 pub const MEAN_LOG_PROB_NATS: f64 = 0.02;
+
+/// The mean of `wide - plain` over a text's (plain, wide) log-probabilities.
+pub fn mean_gain(log_probs: &[(f64, f64)]) -> f64 {
+    log_probs.iter().map(|(plain, wide)| wide - plain).sum::<f64>() / log_probs.len() as f64
+}
 
 /// The head's first-position acceptance under which a budget's cell is
 /// refused: a wide round's rows or the head's entries gone wrong show as

@@ -5,11 +5,13 @@ status: accepted
 # Speculation past 8 verify rows is numerically equivalent, not bit-exact
 
 A Flash-Next verify round carries lanes x (drafts + 1) rows, within a budget (`spec.draft_rows`) that is 8 unless a
-load names a wider one. Up to 8 rows every linear, mix and grouped GEMV takes its decode-phase GEMV route; past 8 they
+load names a wider one, and 32 for Qwen4-35B-A3B's MTP head where a round past 8 rows reads its weights once (GitHub
+#986). Up to 8 rows every linear, mix and grouped GEMV takes its decode-phase GEMV route; past 8 they
 take their tensor-core routes, whose reduction order differs, and the MoE runs its decode route in launches of 8 rows.
 **A verify round past 8 rows is held numerically equivalent to speculation off, not to its text, on Flash-Next and on
 Qwen4-35B-A3B. On Qwen4-35B-A3B a round of up to 8 rows has speculation off's bits, row for row; past them its dense
-FP8 matrices take all the round's rows in one launch on a card of compute capability 12.0 and up (GitHub #983), and
+FP8 matrices and its mixes take all the round's rows in one launch on a card of compute capability 12.0 and up (GitHub
+#983, #986), and
 the change is also held to the quality rule, the KL divergence against the BF16 reference.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a
@@ -22,9 +24,11 @@ default's own 8-row round already moves its logits from spec-off's one-token rou
 class of drift, about 1.5 times wider at the widest, not a new one
 ([finding](../findings/2026-10-18-flash-next-verify-rows-past-8.md)).
 
-So past 8 rows a budget's rounds are held teacher-forced, offered spec-off's own greedy text as drafts: each row
+So past 8 rows a budget's rounds are held teacher-forced, spec-off's own greedy text forced through each whatever its
+rows pick, so every row is compared: each row
 within a tolerance in BF16 ulps of spec-off's row at the same text index, a pick moved only at a near tie, a bound of
-its own and tighter than the tolerance; the text's mean log-probability within a bound of spec-off's, either way; the
+its own and tighter than the tolerance; the mean log-probability within a bound of spec-off's, either way, over spec-off's
+text and the rounds' own together, since a greedy text is its own route's likeliest (GitHub #986); the
 head's first-draft acceptance above a floor and, over the budget's cells together, within a band of the same prompts'
 at 8 rows, either way (one cell's 50-180 first drafts are too few to judge a band once its texts part). What stays
 exact at every width: the commit (a round commits its own rows' picks), the state after it (a rejected draft is a
@@ -41,8 +45,8 @@ their constants, each with its measurement and its reason, are `crates/core/test
   weights are read once per 8 rows: rejected there until #826, it pays bandwidth for a seam that is a tolerance
   anyway. On Qwen4-35B-A3B, where a round of 8 rows is spec-off's row for row (below), they make a wider round exact
   too (`kVerifyLaunchRows`, GitHub #838), and they stay what runs where no kernel takes the rows at once: a card
-  below compute capability 12.0, whose tensor cores sum in fp32 at half rate, a six-bit load's dense matrices, the
-  trellis experts and every card's hyper-connection mixes. As the rule for every product they lose: at 8 requests and
+  below compute capability 12.0, whose tensor cores sum in fp32 at half rate, a six-bit load's dense matrices and
+  mixes, and the trellis experts. As the rule for every product they lose: at 8 requests and
   32 rows the weights read again for every 8 rows cost more than the drafts gain
   ([finding](../findings/2026-12-17-qwen4-35b-a3bs-verify-rounds-past-8-rows-in-one-launch-a-product.md)).
 - **Kernels wider than 8 tokens in the 8-token kernel's order**, the weights read once a round: bit-identical per row
@@ -53,14 +57,16 @@ their constants, each with its measurement and its reason, are `crates/core/test
 ## Consequences
 
 - At a budget past 8, greedy output may differ from speculation off where two tokens are within the drift of each
-  other; the guide says so beside `--spec-draft-rows`.
+  other, so by default on Qwen4-35B-A3B from two requests at once (one request's round stays within 8 rows); the guide
+  says so beside `--spec-draft-rows`, where 8 keeps speculation off's text.
 - A change of the bits of a Qwen4-35B-A3B round past 8 rows re-reads the KL divergence on the verify route
   (`qwen4_kld --route verify`, 8 lanes of 4 columns at 32 rows): within ADR 0082's bound of the launches of 8, over the whole
   set.
-- The near-tie rule stays the oracle up to 8 rows. The default budget and every profile are unchanged, and a load
-  that names no budget plans and runs as before. No profile takes a wider budget: on the RTX PRO 6000, whose
-  measurement was to decide it, every budget past 8 loses to 8
-  ([finding](../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)).
+- The near-tie rule stays the oracle up to 8 rows. Flash-Next keeps 8 rows by default and in every profile: on the RTX
+  PRO 6000, whose measurement was to decide it, every budget past 8 loses to 8
+  ([finding](../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)). Qwen4-35B-A3B's MTP head takes 32 by default
+  where its wide rounds run in one launch a product, on the served gain and the KL divergence
+  ([finding](../findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md)).
 - The constants are measured on the RTX 5090 with the tests' prompts. The tolerance is the next power of two above
   the wide budgets' widest drift, a margin of only 1.1 times, kept that tight because the discriminator is close: a
   row read on another context, what a row from the wrong lane or position looks like, mostly sits past it and much

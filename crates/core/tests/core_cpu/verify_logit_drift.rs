@@ -6,7 +6,7 @@ use crate::logit_drift;
 
 use logit_drift::{
     acceptance_within_band, argmax, bf16, bf16_ulp, budget_acceptance_within_band, commit_follows_argmax, log_prob,
-    near_tie_route, past_isolated_rows, row_drift, within, Divergence, LaneCommit, NearTieRoute, PromptExperts, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS,
+    mean_gain, near_tie_route, past_isolated_rows, row_drift, within, Divergence, LaneCommit, NearTieRoute, PromptExperts, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS,
     PICK_GAP_ULPS, QWEN4_ISOLATED_ROWS, TOLERANCE_ULPS,
 };
 
@@ -220,6 +220,17 @@ fn a_round_commits_its_own_picks_and_nothing_else() {
     // Fewer rows than columns.
     let short = LaneCommit { anchor: 10, drafts: &[11, 12, 99, 14], committed: &[10], next: None, picks: &picks };
     assert!(commit_follows_argmax(&short).unwrap_err().contains("4 rows for 4 drafts"));
+}
+
+/// GitHub #986: a greedy text is its own route's likeliest, so two routes of
+/// the same quality each read the other's text as less likely: one text alone
+/// shows that as a loss, half the sum over both texts does not.
+#[test]
+fn the_mean_gain_of_two_equal_routes_cancels_over_both_their_texts() {
+    let on_spec_offs = mean_gain(&[(-0.10, -0.14), (-0.20, -0.20)]);
+    let on_the_rounds_own = mean_gain(&[(-0.14, -0.10), (-0.20, -0.20)]);
+    assert!((on_spec_offs + 0.02).abs() < 1e-12 && (on_the_rounds_own - 0.02).abs() < 1e-12);
+    assert!(((on_spec_offs + on_the_rounds_own) / 2.0).abs() < 1e-12);
 }
 
 /// The policy's tolerance admits a row moved by exactly it and refuses one

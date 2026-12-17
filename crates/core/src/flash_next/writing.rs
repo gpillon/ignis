@@ -167,6 +167,16 @@ impl ForcedWalk<'_> {
     /// unless each lane's pending token was its anchor and is its run's last
     /// token after the round: the forcing held.
     pub fn round(&mut self, steps: &[ForcedStep<'_>], rows: &mut [u16]) -> Result<(), String> {
+        self.round_at(self.engine.forced_window(steps.len()), steps, rows)
+    }
+
+    /// [`ForcedWalk::round`] as a plain round, speculation off's, whatever
+    /// the load's window at this width: each run is one token (GitHub #986).
+    pub fn plain_round(&mut self, steps: &[ForcedStep<'_>], rows: &mut [u16]) -> Result<(), String> {
+        self.round_at(0, steps, rows)
+    }
+
+    fn round_at(&mut self, window: usize, steps: &[ForcedStep<'_>], rows: &mut [u16]) -> Result<(), String> {
         let engine = self.engine;
         let vocab = engine.vocab();
         let width = steps.len();
@@ -176,7 +186,6 @@ impl ForcedWalk<'_> {
         if steps[width - 1].lane >= self.sequences.len() {
             return Err(format!("lane {} of a walk of {}", steps[width - 1].lane, self.sequences.len()));
         }
-        let window = engine.forced_window(width);
         let columns = window + 1;
         if rows.len() != width * columns * vocab {
             return Err(format!("{} logits for {width} lanes of {columns} columns of {vocab}", rows.len()));

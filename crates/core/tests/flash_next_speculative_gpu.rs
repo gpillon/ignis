@@ -41,8 +41,8 @@
 //! Past the default's 8 verify rows (GitHub #329 item 5, ADR 0056) the
 //! linears and mixes take their tensor-core routes and the text is no longer
 //! held to spec-off's: a budget's rounds are held instead to spec-off's
-//! logits row by row on spec-off's own text (teacher-forced, a tolerance in
-//! BF16 ulps), to their own rows' picks (the commit, exact), to none's state
+//! logits row by row on spec-off's own text (forced through every round, a
+//! tolerance in BF16 ulps), to their own rows' picks (the commit, exact), to none's state
 //! (exact), to themselves run to run, and to spec-off's mean log-probability
 //! and a floor of the head's acceptance (`support/logit_drift.rs`).
 //!
@@ -1487,9 +1487,11 @@ impl Forced {
 /// A set's lanes walked along speculation off's own greedy text through the
 /// verify rounds of `engine`, a verify-only load: every round's rows, its
 /// lanes x its columns, and a digest of speculation off's rows, which no
-/// change of a verify round may move.
+/// change of a verify round may move. `own`: the log-probabilities (plain,
+/// wide) of the text the verify rounds write themselves.
 struct Taught {
     rows: Vec<Forced>,
+    own: Vec<(f64, f64)>,
     round_rows: usize,
     off_digest: u64,
 }
@@ -1553,15 +1555,53 @@ fn teacher_forced(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &str) ->
             }
         }
     }
-    Taught { rows, round_rows: lanes * columns, off_digest }
+    drop(walk);
+    let own = on_the_rounds_own_text(engine, set, what);
+    Taught { rows, own, round_rows: lanes * columns, off_digest }
+}
+
+/// GitHub #986: the greedy text `engine`'s verify rounds write with no drafts
+/// to verify, then forced through its plain rounds: each token's
+/// log-probability on the (plain, wide) row before it.
+fn on_the_rounds_own_text(engine: &FlashNextEngine, set: &[Vec<u32>], what: &str) -> Vec<(f64, f64)> {
+    let vocab = engine.vocab();
+    let mut wide: Vec<Vec<Vec<u16>>> = vec![Vec::new(); set.len()];
+    let texts = run_with(
+        engine,
+        set,
+        Some(&mut |_, _, _| Vec::new()),
+        Some(&mut |round| {
+            for (lane_rows, &lane) in round.rows.chunks_exact(round.columns * vocab).zip(round.lanes) {
+                wide[lane].push(lane_rows[..vocab].to_vec());
+            }
+        }),
+    )
+    .tokens;
+    let openings: Vec<(&[u32], u32)> = set.iter().zip(&texts).map(|(p, t)| (&p[..], t[0])).collect();
+    let mut rows = vec![0u16; set.len() * vocab];
+    let mut walk = engine.forced_walk(&openings, &mut rows).unwrap_or_else(|e| panic!("{what}: open the plain walk: {e}"));
+    let mut read = Vec::with_capacity(set.len() * (TOKENS - 1));
+    for at in 0..TOKENS - 1 {
+        let steps: Vec<ForcedStep<'_>> = texts
+            .iter()
+            .enumerate()
+            .map(|(lane, text)| ForcedStep { lane, anchor: text[at], run: &text[at + 1..at + 2] })
+            .collect();
+        walk.plain_round(&steps, &mut rows).unwrap_or_else(|e| panic!("{what}: plain round {at}: {e}"));
+        for (lane, plain) in rows.chunks_exact(vocab).enumerate() {
+            let next = texts[lane][at + 1];
+            read.push((log_prob(plain, next), log_prob(&wide[lane][at], next)));
+        }
+    }
+    read
 }
 
 /// Every row of `taught` under ADR 0056's rule of a round past 8 rows: each
 /// logit within [`TOLERANCE_ULPS`] of speculation off's row, a moved pick
 /// within [`PICK_GAP_ULPS`], a cell's isolated rows apart on Qwen4-35B-A3B
 /// ([`QWEN4_ISOLATED_ROWS`], GitHub #983; Flash-Next takes none), and the
-/// text's mean log-probability within [`MEAN_LOG_PROB_NATS`]. A line for
-/// each refusal; prints the drift.
+/// mean log-probability over both routes' own texts within
+/// [`MEAN_LOG_PROB_NATS`]. A line for each refusal; prints the drift.
 fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
     let rows = &taught.rows;
     let outside: Vec<String> = rows
@@ -1575,10 +1615,16 @@ fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
     let past = outside.len();
     let share = if qwen4() { QWEN4_ISOLATED_ROWS } else { 0.0 };
     let mut refused = logit_drift::past_isolated_rows(outside, rows.len(), share);
-    let mean = |pick: fn(&(f64, f64)) -> f64| rows.iter().map(|f| pick(&f.log_probs)).sum::<f64>() / rows.len() as f64;
-    let (plain, wide) = (mean(|p| p.0), mean(|p| p.1));
-    if (wide - plain).abs() > MEAN_LOG_PROB_NATS {
-        refused.push(format!("{what}: mean log-probability {wide} against spec-off's {plain}, past {MEAN_LOG_PROB_NATS}"));
+    // A greedy text is the likeliest of the route that wrote it, so any other route reads it less
+    // likely: one text alone measures that, both together which route reads worse.
+    let off: Vec<(f64, f64)> = rows.iter().map(|f| f.log_probs).collect();
+    let (on_off, on_own) = (logit_drift::mean_gain(&off), logit_drift::mean_gain(&taught.own));
+    let gain = (on_off + on_own) / 2.0;
+    if gain.abs() > MEAN_LOG_PROB_NATS {
+        refused.push(format!(
+            "{what}: mean log-probability {gain} from spec-off's over both texts ({on_off} on spec-off's, {on_own} on \
+             the rounds' own), past {MEAN_LOG_PROB_NATS}"
+        ));
     }
     let mut ulps: Vec<f32> = rows.iter().map(|f| f.drift.ulps).collect();
     ulps.sort_by(f32::total_cmp);
@@ -1590,7 +1636,8 @@ fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
         .collect();
     println!(
         "{what}: {} teacher-forced rows in rounds of {}, {past} outside, drift ulps max {} (lane {}@{}: {}) p99 {} median {}, \
-         picks moved [{}], mean log-prob spec-off {plain:.6} wide {wide:.6} (diff {:.3e}); spec-off rows digest {:016x}",
+         picks moved [{}], mean log-prob wide minus spec-off {on_off:.3e} on spec-off's text, {on_own:.3e} on the rounds' own, \
+         {gain:.3e} over both; spec-off rows digest {:016x}",
         rows.len(),
         taught.round_rows,
         widest.drift.ulps,
@@ -1600,7 +1647,6 @@ fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
         ulps[ulps.len() * 99 / 100],
         ulps[ulps.len() / 2],
         moved.join(", "),
-        wide - plain,
         taught.off_digest
     );
     refused
