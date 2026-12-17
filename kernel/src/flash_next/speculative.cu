@@ -188,18 +188,16 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
     return 0;
   };
   // GitHub #833: every column's entry writes the head's section, and only each lane's last committed
-  // one runs on past the attention, into the head and its first draft (mtp::layer's `last`), where
-  // the alignment's rows are the decode routes' (verify::kDefaultRows): every op past the attention
-  // takes the same route at the lanes' rows then, so a lane's S' and pick keep their bits. A wider
-  // alignment (a row budget past 8) runs every entry through, as before.
+  // one runs on past the attention, into the head and its first draft (mtp::layer's `last`): every op
+  // past the attention takes the decode routes at the lanes' rows, so a lane's S' and pick keep their
+  // bits whatever the round's rows (GitHub #986: a row budget past 8 too).
   const auto *commit = static_cast<const int32_t *>(state.commit->p);
-  const bool gathered = static_cast<uint32_t>(lanes * columns) <= verify::kDefaultRows;
   if (mtp_entries(fn, ctx, batch, static_cast<const int32_t *>(state.licensed->p), scratch, stream, error, nullptr,
-                  gathered ? commit : nullptr) != 0 ||
-      head_on(gathered ? lanes : lanes * columns, 0, picks, pick_chances, stream) != 0) {
+                  commit) != 0 ||
+      head_on(lanes, 0, picks, pick_chances, stream) != 0) {
     return -1;
   }
-  if (mtp::first_drafts(fn.g, picks, fn.residual->p, gathered ? nullptr : commit, lanes, columns, k, drafts,
+  if (mtp::first_drafts(fn.g, picks, fn.residual->p, nullptr, lanes, columns, k, drafts,
                         chain_tokens, state.chain_stack->p, stream, pick_chances, chances) != 0) {
     *error = fn_last_error();
     return -1;
