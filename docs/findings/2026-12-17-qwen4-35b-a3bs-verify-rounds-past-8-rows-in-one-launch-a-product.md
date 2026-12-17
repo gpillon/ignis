@@ -103,8 +103,9 @@ beside any segments. At the attention's output the largest change of a row is 0.
 ## Limits and unknowns
 
 - One card. The route runs on every card of compute capability 12.0 and up; an RTX 50 of fewer SMs has more warps an
-  SM and proportionally less bandwidth, and was not timed. RTX 30 and RTX 40 cards keep the launches of 8: their
-  tensor cores sum in fp32 at half rate.
+  SM and proportionally less bandwidth, and was not timed. RTX 30 and RTX 40 cards kept the launches of 8 here, their
+  tensor cores summing in fp32 at half rate; #986 timed the one launch on both and they take it too
+  ([finding](2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md)).
 - One kind of text, written code documentation.
 - The shared gate and up and the two 4,096-column projections are slower in one launch at 9 to 16 rows than in
   launches of 8, about 0.27 ms of a round; every product takes one launch all the same, so that a row's bits do not

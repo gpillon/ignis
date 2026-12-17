@@ -186,8 +186,8 @@ mod qwen4_compare {
         let rows5 = Arm::parse("mtp:rows=5").unwrap();
         for (sim, arm, window, lanes, context, rows) in [
             (false, Arm::from(Drafting::Off), None, 8, 262_144, None),
-            // GitHub #972: the profiles' window of 7.
-            (false, Drafting::Mtp.into(), Some(7), 8, 262_144, None),
+            // GitHub #972: the profiles' window of 7; GitHub #986: the head's 32 rows on the card assumed.
+            (false, Drafting::Mtp.into(), Some(7), 8, 262_144, Some(32)),
             // The card's profile's own row budget of 8, and one of the arm's own.
             (true, Drafting::Mtp.into(), Some(7), 4, 262_144, Some(8)),
             (true, rows5, Some(7), 4, 262_144, Some(5)),

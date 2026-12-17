@@ -1323,8 +1323,8 @@ async fn the_origins_say_where_each_value_comes_from() {
     assert_eq!(origins_of(&origins, "switch.drain_timeout")[0], row(&shared, "env", false, some("IGNIS_SWITCH_DRAIN_TIMEOUT")));
     assert_eq!(
         origins_of(&origins, "spec.draft_rows"),
-        [row(&shared, "default", false, None), row(&flash, "default", false, None), row(&qwen4, "default", false, None)],
-        "a field only the models with experts take has no 27B row"
+        [row(&shared, "default", false, None), row(&flash, "default", false, None), row(&qwen4, "card", false, some("NVIDIA RTX (Blackwell) (12.0)"))],
+        "a field only the models with experts take has no 27B row, and the card decides Qwen4-35B-A3B's (GitHub #986)"
     );
     // GitHub #336: the decode lanes are every text model's, and the profile's
     // 3 is Flash-Next's own and its 8 Qwen4-35B-A3B's; the 27B's is its default.

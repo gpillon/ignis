@@ -226,6 +226,7 @@ exempt   prefill_down_kernel                        # #884: a prompt's down proj
 exempt   fp8_verify_kernel                          # #986: kernel/src/fp8_linear_verify.cu, the dense FP8 matrices, BF16 MMA
 exempt   verify_down_kernel                         # #986: kernel/src/flash_next/hc_verify.cu, mix_down, BF16 MMA
 exempt   verify_up_kernel                           # #986: kernel/src/flash_next/hc_verify.cu, mix_up, BF16 MMA
+cuda     verify_list_kernel                         # #986: kernel/src/moe_decode_verify.cu, the list of the experts a verify round multiplies, CUDA cores
 exempt   experts_verify_kernel                      # #986: kernel/src/moe_decode_verify.cu, the routed experts on experts_decode_kernel's units, HMMA f16 x f16 + f32
 
 # The negative control: the prompt attention's existing window kernel, whose

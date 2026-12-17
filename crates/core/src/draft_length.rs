@@ -29,7 +29,7 @@
 //! until GitHub #831 (#838 under hq-e8-2b) moved a lane's attention in its
 //! last bits: the state a lane's rounds leave is the one draft-free rounds of
 //! the same shapes leave, and since #838 of any shape on the same side of 8
-//! rows (GitHub #983: past them, on a card of compute capability 12.0 and up,
+//! rows (GitHub #983: past them
 //! a round's FP8 dense products take all its rows in one launch, whose sums
 //! give a row other last bits than a round within 8 does).
 //!
@@ -43,8 +43,7 @@
 //!
 //! GitHub #986: the MTP head's rounds are priced by their rows ([`RowPrice`]):
 //! a cost a row up to 8 rows, past them a base and a smaller cost a row, as
-//! one launch a product takes them on a card of compute capability 12.0 and
-//! up, and the steps its chain took, `sum_i E_i(k)` over
+//! one launch a product takes them, and the steps its chain took, `sum_i E_i(k)` over
 //! `P(lanes * (k + 1), steps)`. The head's chances come corrected to the share
 //! of drafts a round takes (`kernel/src/flash_next/mtp_length.h`), so neither
 //! this rule nor the chain's stop corrects them again.

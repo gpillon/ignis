@@ -2764,12 +2764,39 @@ fn the_wide_round_costs_parse_and_default_to_the_measured_ones() {
     assert!(schema::field("spec", "draft_wide_row_cost").unwrap().is_draft_setting());
 }
 
+/// GitHub #986: an 8.x card prices a round past 8 rows at the costs measured
+/// on one, the card their origin; a cost the operator names is kept, and a
+/// Blackwell card has the field's defaults, as a load with no card read.
+#[test]
+fn an_8x_card_prices_a_wide_round_at_its_own_costs() {
+    use ignis_core::speculation::{MTP_WIDE_ROUND_COST_8X_MILLI, MTP_WIDE_ROUND_COST_MILLI, MTP_WIDE_ROW_COST_8X_MILLI, MTP_WIDE_ROW_COST_MILLI};
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let costs = |flags: &[&str], card: profile::Card| {
+        let fitted = on_card(flags, card).unwrap().for_family(qwen4).unwrap();
+        (fitted.draft_wide_round_cost, fitted.draft_wide_row_cost)
+    };
+    let measured = (MTP_WIDE_ROUND_COST_8X_MILLI, MTP_WIDE_ROW_COST_8X_MILLI);
+    for (name, capability) in [("NVIDIA GeForce RTX 3090", (8, 6)), ("NVIDIA GeForce RTX 4090", (8, 9))] {
+        let card = card_of(24.0, name, capability, "86;120a");
+        assert_eq!(costs(&[], card.clone()), measured, "{name}");
+        assert_eq!(costs(&["--spec-draft-wide-round-cost", "1.5"], card.clone()), (1500, measured.1), "{name}");
+        let started = on_card(&[], card).unwrap();
+        let resolution = source::resolve_settings(started.basis.sources(), Some(qwen4), source::Fit::Start).unwrap();
+        for field in ["draft_wide_round_cost", "draft_wide_row_cost"] {
+            assert_eq!(resolution.origin("spec", field).map(|origin| origin.source), Some(source::Source::Card), "{name} {field}");
+        }
+    }
+    let defaults = (MTP_WIDE_ROUND_COST_MILLI, MTP_WIDE_ROW_COST_MILLI);
+    assert_eq!(costs(&[], profile::Card::blackwell(32 << 30)), defaults);
+    assert_eq!(costs(&["--profile", "rtx5090"], profile::Card::Absent), defaults);
+}
+
 /// GitHub #986: where a round past 8 rows takes its dense matrices in one
-/// launch a product -- a card that runs the sm_120a set, the matrices in FP8
+/// launch a product -- every card, the matrices in FP8
 /// -- Qwen4-35B-A3B's MTP head with no row budget named takes 32 rows, its
 /// draft length allotting within them, the card the origin of both; a budget
 /// a profile or the operator names is kept, and so are the rows the operator
-/// names for the draft length. On an RTX 30 or RTX 40 card, with the matrices
+/// names for the draft length. With the matrices
 /// in six bits (by its field or the speed options' switch), under DFlash2 and
 /// on Flash-Next, nothing changes: 8 rows. With no card read, nothing either.
 /// And the budget reaches the load's speculation, which sizes its rounds.
@@ -2798,10 +2825,10 @@ fn qwen4s_mtp_head_takes_32_rows_where_a_wide_round_runs_in_one_launch_a_product
     assert_eq!(rows(&["--spec-draft-rows", "0"], &blackwell, qwen4), (Some(0), 8));
     assert_eq!(rows(&["--spec-draft-length-rows", "8"], &blackwell, qwen4), (Some(32), 8));
     assert_eq!(rows(&[], &profile::Card::blackwell(16 << 30), qwen4), (Some(8), 8), "rtx-16gb names 8");
-    // Elsewhere, 8.
     for card in [card_of(24.0, "NVIDIA GeForce RTX 3090", (8, 6), "86;120a"), card_of(24.0, "NVIDIA GeForce RTX 4090", (8, 9), "86;120a")] {
-        assert_eq!(rows(&[], &card, qwen4), (None, 8), "{card:?}");
+        assert_eq!(rows(&[], &card, qwen4), (Some(32), 32), "{card:?}");
     }
+    // Elsewhere, 8.
     assert_eq!(rows(&["--model-dense-six-bit", "true"], &blackwell, qwen4), (None, 8), "six bits");
     assert_eq!(rows(&["--speed-options", "on"], &blackwell, qwen4), (None, 8), "six bits by the switch");
     let dflash2 = ["--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7"];

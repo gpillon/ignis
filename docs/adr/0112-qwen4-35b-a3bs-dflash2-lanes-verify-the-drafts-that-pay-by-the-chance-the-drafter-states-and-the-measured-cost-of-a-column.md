@@ -33,12 +33,13 @@ where the card's profile names them, the rounds measured on it at each width and
   scored, and on a lane that samples, whose drafts are drawn, the square root of the best row's share, whatever was
   drawn (#976, ADR 0090), corrected where the leaf makes it to the share of such drafts taken (#986: the head states
   them too sure). Its rounds are priced by their rows, a cost a row up to 8 rows and past them a base and a smaller
-  cost a row (`spec.draft_wide_round_cost`, `spec.draft_wide_row_cost`), plus its chain's steps
+  cost a row (`spec.draft_wide_round_cost`, `spec.draft_wide_row_cost`; where no one names them, measured on the
+  RTX 5090 and, for compute capability 8.x, on an RTX 3090 and an RTX 4090), plus its chain's steps
   (`spec.draft_step_cost`). The round's lanes stop their chain
   together, on the device, where a longer window would not pay. Beside a lane that samples, the host then
   leaves out the last draft or none: past 8 rows the best window can turn on a chance an earlier draft's draw moved,
   which would keep that draft for what was drawn and take the text off the target's distribution. Where a round past 8 rows runs in one launch a
-  product (compute capability 12.0 and up, the dense matrices in FP8), a load naming no row budget takes the widest
+  product (the dense matrices in FP8), a load naming no row budget takes the widest
   (`spec.draft_rows`) and allots within it; elsewhere the narrow one. On the whole head (Flash-Next, or Qwen4-35B-A3B with its list off) it states no
   chance and keeps its window.
 

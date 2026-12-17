@@ -331,14 +331,20 @@ pub(super) fn runs_sm120a(card: Option<&CardReading>) -> bool {
     card.is_some_and(|card| card.built_for.sm120a_kernels_run_on(card.capability))
 }
 
-/// GitHub #986: whether a Qwen4-35B-A3B verify round past 8 rows takes its
-/// dense matrices in one launch a product on `card` (GitHub #983: the FP8
-/// verify route, in the sm_120a set alone), which the matrices held in six
-/// bits (`dense_six_bit`) do not take. A file whose experts are trellis counts
-/// too: they still take 8 rows a launch, so its wide rounds gain less, 48% in
-/// place of 72% at eight requests writing code. A card not read takes none.
+/// GitHub #986: whether a Qwen4-35B-A3B verify round past 8 rows reads each of
+/// its weights once on `card`: every card's does, its dense matrices and its
+/// experts in one launch a product, but for the matrices held in six bits
+/// (`dense_six_bit`), which take 8 rows a launch. A card not read takes none.
 pub fn wide_rounds(card: Option<&CardReading>, dense_six_bit: bool) -> bool {
-    runs_sm120a(card) && !dense_six_bit
+    card.is_some() && !dense_six_bit
+}
+
+/// GitHub #986: what a round past 8 rows costs `card`, its base and each of
+/// its rows in thousandths of a round of one row, where it is not the field's
+/// default, the measurement at compute capability 12.0: on an 8.x card.
+pub fn wide_round_costs(card: Option<&CardReading>) -> Option<(u32, u32)> {
+    use ignis_core::speculation::{MTP_WIDE_ROUND_COST_8X_MILLI, MTP_WIDE_ROW_COST_8X_MILLI};
+    is_8x(card).then_some((MTP_WIDE_ROUND_COST_8X_MILLI, MTP_WIDE_ROW_COST_8X_MILLI))
 }
 
 /// The refusal of `route` on `card`, naming both; `None` on a card that runs it.

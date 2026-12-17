@@ -926,9 +926,9 @@ config_group! {
         /// Flash-Next's and Qwen4-35B-A3B's draft row budget: the rows a
         /// verify round takes across lanes, 0 (= 8) or 2..=32, either drafter;
         /// past 8, five to eight lanes draft too, where at 8 they run
-        /// one-token rounds. Unset, 8, but for Qwen4-35B-A3B's MTP head on a
-        /// card where a round past 8 rows takes its dense matrices in one
-        /// launch a product (compute capability 12.0 and up, the matrices in
+        /// one-token rounds. Unset, 8, but for Qwen4-35B-A3B's MTP head
+        /// where a round past 8 rows takes its dense matrices in one
+        /// launch a product (the matrices in
         /// FP8, not `model.dense_six_bit`): 32 there, its draft length
         /// allotting within them (`draft_length_rows`, GitHub #986).
         draft_rows: Opt<DraftRows> = None, between(0, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), EXPERT_MODELS,
@@ -951,8 +951,7 @@ config_group! {
         /// first up to 8 rows, as a share of a round of one row, and past
         /// them `draft_wide_round_cost` and `draft_wide_row_cost`. A speed
         /// setting: every length commits the target's text, a round's
-        /// width within 8 rows moving no bit of a row; past them, on a card
-        /// of compute capability 12.0 and up, a row's last bits are those of
+        /// width within 8 rows moving no bit of a row; past them a row's last bits are those of
         /// the round's one-launch FP8 products (GitHub #983, ADR 0056). Read by both of
         /// Qwen4-35B-A3B's drafters, DFlash2 and the MTP head (which also
         /// stops its chain at it, beside `draft_step_cost`); on Flash-Next,
@@ -980,11 +979,12 @@ config_group! {
         /// Qwen4-35B-A3B's MTP head (GitHub #986): what a verify round past
         /// 8 rows costs before its rows, as a share of the time of a round
         /// of one row, 0 to 10. Such a round takes its dense matrices in one
-        /// launch a product on a card of compute capability 12.0 and up, so
+        /// launch a product, so
         /// its time is this base and `draft_wide_row_cost` a row, where up to
         /// 8 rows it is `draft_column_cost` a row. The default is the RTX
         /// 5090's measurement with the NVFP4 file: 6.9 ms against 3.0 for a
-        /// round of one row. A speed setting only. Read by the MTP head on
+        /// round of one row. An RTX 30 or RTX 40 card takes 0.96 where no one
+        /// names it, measured on both. A speed setting only. Read by the MTP head on
         /// its draft vocabulary alone: with a `draft_column_cost` of `0`,
         /// beside DFlash2 and on Flash-Next it is ignored.
         draft_wide_round_cost: Decimal = ignis_core::speculation::MTP_WIDE_ROUND_COST_MILLI, decimal(0.0, 10.0),
@@ -993,8 +993,9 @@ config_group! {
         /// round past 8 rows adds to its time, beside
         /// `draft_wide_round_cost`, as a share of the time of a round of one
         /// row, 0 to 1. The default is the RTX 5090's measurement with the
-        /// NVFP4 file: 0.21 ms a row against 3.0 for a round of one row. A
-        /// speed setting only. Read by the MTP head on its draft vocabulary
+        /// NVFP4 file: 0.21 ms a row against 3.0 for a round of one row. An
+        /// RTX 30 or RTX 40 card takes 0.058 where no one names it, measured
+        /// on both. A speed setting only. Read by the MTP head on its draft vocabulary
         /// alone: with a `draft_column_cost` of `0`, beside DFlash2 and on
         /// Flash-Next it is ignored.
         draft_wide_row_cost: Decimal = ignis_core::speculation::MTP_WIDE_ROW_COST_MILLI, decimal(0.0, 1.0),
@@ -1007,16 +1008,15 @@ config_group! {
         /// route's 8 rows: past them a round cost the RTX 5090 about 1.6
         /// times a round of 8 in the launches of 8 rows measured before
         /// GitHub #983, so up to four lanes stay within them whatever
-        /// the row budget. Unset, the MTP head on a card where a round past 8
-        /// rows takes its dense matrices in one launch a product (compute
-        /// capability 12.0 and up, the matrices in FP8) takes the row budget
+        /// the row budget. Unset, the MTP head where a round past 8
+        /// rows takes its dense matrices in one launch a product (the
+        /// matrices in FP8) takes the row budget
         /// (`draft_rows`, 32 unset), its rounds priced by their rows (GitHub
         /// #986); elsewhere it keeps 8. A round stays within the row budget
         /// (`draft_rows`) too. Rounds of one to four lanes priced at measured
         /// times (`draft_round_costs`) choose among the windows measured
         /// instead, past 8 rows where they pay. A speed setting: within 8 rows a round's width moves no
-        /// bit of a row; past them, on a card of compute capability 12.0 and
-        /// up, a row's last bits are those of the round's one-launch FP8
+        /// bit of a row; past them a row's last bits are those of the round's one-launch FP8
         /// products (GitHub #983, ADR 0056). Read by both of Qwen4-35B-A3B's drafters where they
         /// state a chance for their drafts (DFlash2, and the MTP head on its
         /// draft vocabulary); with a `draft_column_cost` of `0`, and on
@@ -1036,8 +1036,7 @@ config_group! {
         /// `draft_length_rows`, and within 8 where they do not; a round stays
         /// within the row budget (`draft_rows`), so past 8 rows only beside a
         /// wider one (`16`). From five lanes, the column cost. A speed setting:
-        /// within 8 rows a round's width moves no bit of a row; past them, on
-        /// a card of compute capability 12.0 and up, a row's last bits are
+        /// within 8 rows a round's width moves no bit of a row; past them a row's last bits are
         /// those of the round's one-launch FP8 products (GitHub #983, ADR
         /// 0056). Read by DFlash2
         /// alone, where it states a chance for its drafts: with a

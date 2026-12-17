@@ -21,13 +21,18 @@
 // Both launches are programmatic dependents where the card has them, and read what the launches before
 // wrote only past their own wait. The list writes every counter the items read, so the launches replay
 // from a CUDA graph.
+#include "launch_plan.h"
 #include "moe_decode_units.cuh"
 #include "pdl_launch.cuh"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
+
 namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
+
+std::atomic<uint64_t> g_launches{0};
 
 constexpr int kRows = IGNIS_MOE_VERIFY_MAX_TOKENS;
 constexpr int kItemRows = kDecodeMaxTokens;
@@ -246,21 +251,26 @@ int32_t experts_verify(const char *op, const void *x, uint32_t tokens, const int
                              true, p);
   }
   if (err != cudaSuccess) return fail(std::string(op) + ": " + cudaGetErrorString(err));
+  g_launches.fetch_add(1, std::memory_order_relaxed);
   return check_launch(op);
 }
 
 }  // namespace
 
 int32_t prepare_verify(int *grid) {
-  int device = 0, sms = 0, per_sm = 0;
-  cudaError_t err = cudaGetDevice(&device);
-  if (err == cudaSuccess) err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-  if (err == cudaSuccess) err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, experts_verify_kernel, kThreads, 0);
+  ignis::launch_plan::DeviceRecord card;
+  if (const char *why = ignis::launch_plan::current_device_record(&card)) {
+    return fail(std::string("ignis_moe_prepare (verify): ") + why);
+  }
+  int per_sm = 0;
+  const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, experts_verify_kernel, kThreads, 0);
   if (err != cudaSuccess) return fail(std::string("ignis_moe_prepare (verify): ") + cudaGetErrorString(err));
-  if (per_sm <= 0) return fail("ignis_moe_prepare (verify): the verify kernel fits no CTA on an SM");
-  *grid = sms * per_sm;
+  *grid = ignis::launch_plan::drawn_work_ctas(card, per_sm);
+  if (*grid == 0) return fail("ignis_moe_prepare (verify): the verify kernel fits no CTA on an SM");
   return 0;
 }
+
+uint64_t verify_launches() { return g_launches.load(std::memory_order_relaxed); }
 
 }  // namespace ignis_moe::IGNIS_MOE_SET
 
@@ -270,3 +280,5 @@ extern "C" int32_t ignis_moe_experts_verify(const void *x, uint32_t tokens, cons
   return ignis_moe::IGNIS_MOE_SET::experts_verify("ignis_moe_experts_verify", x, tokens, ids, weights, slots, workspace,
                                                   acc, stream);
 }
+
+extern "C" uint64_t ignis_moe_verify_launches(void) { return ignis_moe::IGNIS_MOE_SET::verify_launches(); }

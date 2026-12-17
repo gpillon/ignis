@@ -10,8 +10,7 @@ reads its weights once (GitHub #986). Up to 8 rows every linear, mix and grouped
 take their tensor-core routes, whose reduction order differs, and the MoE runs its decode route in launches of 8 rows.
 **A verify round past 8 rows is held numerically equivalent to speculation off, not to its text, on Flash-Next and on
 Qwen4-35B-A3B. On Qwen4-35B-A3B a round of up to 8 rows has speculation off's bits, row for row; past them its dense
-FP8 matrices and its mixes take all the round's rows in one launch on a card of compute capability 12.0 and up (GitHub
-#983, #986), and
+FP8 matrices and its mixes take all the round's rows in one launch (GitHub #983, #986), and
 the change is also held to the quality rule, the KL divergence against the BF16 reference.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a
@@ -45,13 +44,13 @@ their constants, each with its measurement and its reason, are `crates/core/test
   round of 8 is itself not bit-exact against spec-off, so the seam would still be the near-tie rule, and the dense
   weights are read once per 8 rows: rejected there until #826, it pays bandwidth for a seam that is a tolerance
   anyway. On Qwen4-35B-A3B, where a round of 8 rows is spec-off's row for row (below), they make a wider round exact
-  too (`kVerifyLaunchRows`, GitHub #838), and they stay what runs where no kernel takes the rows at once: a card
-  below compute capability 12.0, whose tensor cores sum in fp32 at half rate, a six-bit load's dense matrices and
-  mixes, and the trellis experts. As the rule for every product they lose: at 8 requests and
+  too (`kVerifyLaunchRows`, GitHub #838), and they stay what runs where no kernel takes the rows at once: a six-bit
+  load's dense matrices and mixes. As the rule for every product they lose: at 8 requests and
   32 rows the weights read again for every 8 rows cost more than the drafts gain
   ([finding](../findings/2026-12-17-qwen4-35b-a3bs-verify-rounds-past-8-rows-in-one-launch-a-product.md)).
 - **Kernels wider than 8 tokens in the 8-token kernel's order**, the weights read once a round: bit-identical per row
-  to a round of 8. Taken for Qwen4-35B-A3B's NVFP4 experts (`moe_nvfp4_verify.cu`), whose order the tensor cores keep.
+  to a round of 8. Taken for Qwen4-35B-A3B's experts (`moe_nvfp4_verify.cu`, `moe_decode_verify.cu`), whose order the
+  tensor cores keep.
   Rejected for the dense matrices: the 8-token kernel's order is its lanes' scalar sums, which no tensor-core product
   reproduces, so it would pay scalar arithmetic for a seam that is a tolerance on Flash-Next already.
 

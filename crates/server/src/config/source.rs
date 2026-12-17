@@ -496,7 +496,9 @@ fn resolve_once(sources: &Sources, family: Option<ModelFamily>, fit: Fit) -> Res
 /// where a round past 8 rows takes its dense matrices in one launch a
 /// product ([`super::arch::wide_rounds`]), takes the widest row budget where
 /// no one named one, and its draft length allots within the budget where no
-/// one named its rows; elsewhere both keep 8. The origin of a value so decided is the
+/// one named its rows; elsewhere both keep 8. An 8.x card prices such a round
+/// at its own costs ([`super::arch::wide_round_costs`]) where no one named them.
+/// The origin of a value so decided is the
 /// card, unless the operator named it. A named value the load cannot run is
 /// refused where the config is built.
 fn decide_by_card(
@@ -524,6 +526,13 @@ fn decide_by_card(
         decided_by(origins, ("spec", "draft_length_rows"), length, &spelling, |value, given| {
             Ok(if given == GivenBy::Default { rows } else { value })
         });
+        if let Some((round, row)) = arch::wide_round_costs(card) {
+            for (name, cost, measured) in
+                [("draft_wide_round_cost", &mut settings.spec.draft_wide_round_cost, round), ("draft_wide_row_cost", &mut settings.spec.draft_wide_row_cost, row)]
+            {
+                decided_by(origins, ("spec", name), cost, &spelling, |value, given| Ok(if given == GivenBy::Default { measured } else { value }));
+            }
+        }
     }
 
     /// `value`, at `key`, replaced by what `decide` makes of it for its giver;

@@ -17,8 +17,8 @@
 //   one launch   8 rows: fn_moe_experts_decode is the one launch ignis_moe_experts_decode makes,
 //                bit for bit, and a call of no rows is refused as that op refuses it;
 //   verify       Qwen4-35B-A3B, selected route: 64 rows on one selection, so eight items an expert, and
-//                64 rows that share none: the register kernel's launches of 8, bit for bit; then the
-//                calls ignis_moe_experts_verify refuses;
+//                64 rows that share none: one launch, with the bits of the register kernel's launches of 8;
+//                then the calls ignis_moe_experts_verify refuses;
 //   graph        a 24-row call captured in a CUDA graph and replayed twice: the eager bits.
 //
 // Every call runs on one workspace in sequence, so each also proves the launches before it left
@@ -127,10 +127,13 @@ void one_launch_arm(Workspace &w, const ExpertSet &set) {
 void verify_arm(Workspace &w, const ExpertSet &set) {
   for (int shared : {kTop, 0}) {
     const Call c(static_cast<int>(kWidest), 1500, shared);
+    const uint64_t before = ignis_moe_verify_launches();
     const std::vector<int64_t> got = wide(w, set, c, kWidest);
+    check(ignis_moe_verify_launches() == before + 1, "64 rows take the one launch");
     w.ws.decode_route = IGNIS_MOE_DECODE_REGISTERS;
     const std::vector<int64_t> launches = wide(w, set, c, kWidest);
     w.ws.decode_route = IGNIS_MOE_DECODE_SELECTED;
+    check(ignis_moe_verify_launches() == before + 1, "the register route takes launches of 8");
     check(got == launches, "64 rows, " + std::to_string(shared) + " experts shared: the register kernel's launches of 8, bit for bit");
   }
   const Call c(16, 1600);

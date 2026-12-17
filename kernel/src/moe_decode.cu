@@ -61,7 +61,7 @@
 namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
 
-constexpr int kSelectedMinTokens = 3; // the selected route's narrowest call on <kSelected>
+constexpr int kSelectedMinTokens = 3;              // the selected route's narrowest call on <kSelected>
 
 struct Shared : UnitScratch {
   int n_unique;

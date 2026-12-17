@@ -20,7 +20,9 @@
 //   trace        the traced launch (ignis_moe_experts_decode_trace) adds the untraced launch's bits
 //                and stamps every work unit once (the register kernel's units: 48 per distinct
 //                expert on Qwen4-35B-A3B, 60 on Flash-Next);
-//   alignment    an x off 16-byte alignment is taken, with the register kernel's bits.
+//   alignment    an x off 16-byte alignment is taken, with the register kernel's bits;
+//   verify       Qwen4-35B-A3B (GitHub #986): ignis_moe_experts_verify's one launch at 1 to 64 rows, three
+//                routings each: the register kernel's bits, launched 8 rows at a time.
 //
 // Compiled at Flash-Next's and at Qwen4-35B-A3B's sizes (moe_geometry.h). ADR 0006 /
 // docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
@@ -31,6 +33,7 @@
 
 #include "../src/moe_trace.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <numeric>
@@ -212,6 +215,36 @@ void trace_and_alignment_arm(Workspace &w, const ExpertSet &set) {
               "register kernel's bits\n");
 }
 
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+void verify_arm(Workspace &w, const ExpertSet &set) {
+  for (int rows : {1, 8, 9, 16, 31, 32, 64}) {
+    for (int shared : {0, 3, kTop}) {
+      const Call c(rows, 1900 + 40 * rows + shared, shared);
+      const std::size_t bytes = static_cast<std::size_t>(rows) * kH * 8;
+      MOE_CUDA(cudaMemset(w.acc.p, 0, bytes));
+      MOE_RC(ignis_moe_experts_verify(c.dx.p, rows, c.dids.as<int32_t>(), c.dw.as<float>(), set.d_slots.as<ignis_moe_slot>(),
+                                      &w.ws, w.acc.as<int64_t>(), nullptr));
+      MOE_CUDA(cudaDeviceSynchronize());
+      const std::vector<int64_t> one = download<int64_t>(w.acc.p, bytes / 8);
+      ignis_moe_workspace ws = w.ws;
+      ws.decode_route = IGNIS_MOE_DECODE_REGISTERS;
+      MOE_CUDA(cudaMemset(w.acc.p, 0, bytes));
+      for (int t = 0; t < rows; t += IGNIS_MOE_DECODE_MAX_TOKENS) {
+        const auto *x = static_cast<const __nv_bfloat16 *>(c.dx.p) + static_cast<std::size_t>(t) * kH;
+        MOE_RC(ignis_moe_experts_decode(x, std::min(rows - t, IGNIS_MOE_DECODE_MAX_TOKENS), c.dids.as<int32_t>() + t * kTop,
+                                        c.dw.as<float>() + t * kTop, set.d_slots.as<ignis_moe_slot>(), &ws,
+                                        w.acc.as<int64_t>() + static_cast<std::size_t>(t) * kH, nullptr));
+      }
+      MOE_CUDA(cudaDeviceSynchronize());
+      check(download<int64_t>(w.acc.p, bytes / 8) == one, std::to_string(rows) + " rows sharing " + std::to_string(shared) +
+                                                              " experts: one launch has the bits of launches of 8");
+      check(std::any_of(one.begin(), one.end(), [](int64_t v) { return v != 0; }), "the one launch wrote its outputs");
+    }
+  }
+  std::printf("  verify: 1 to 64 rows in one launch, three routings each, the register kernel's bits\n");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -227,6 +260,9 @@ int main() {
   one_expert_arm(w, set);
   determinism_arm(w, set);
   trace_and_alignment_arm(w, set);
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  verify_arm(w, set);
+#endif
   if (g_failed != 0) {
     std::fprintf(stderr, "test_moe_decode_selected: %d failure(s)\n", g_failed);
     return 1;

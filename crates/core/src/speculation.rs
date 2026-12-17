@@ -200,9 +200,9 @@ pub const FLASH_NEXT_MAX_DRAFT_TOKENS: u32 = 7;
 /// The widest row budget a Flash-Next load takes (`verify::kMaxRows`): past
 /// the default's 8 rows a round's MoE runs the decode route in launches of
 /// 8 and its linears on tensor cores (GitHub #329 item 5); Qwen4-35B-A3B's
-/// round runs in launches of 8 (GitHub #838) but, on a card of compute
-/// capability 12.0 and up, for its FP8 dense products and NVFP4 experts,
-/// which take all its rows in one launch (GitHub #983).
+/// round runs in launches of 8 (GitHub #838) but for its FP8 dense products,
+/// its mixes and its experts, which take all its rows in one launch (GitHub
+/// #983, #986).
 pub const FLASH_NEXT_MAX_VERIFY_ROWS: u32 = 32;
 
 /// The draft tokens a Flash-Next MTP load verifies per lane at most when
@@ -337,6 +337,13 @@ pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 73;
 pub const MTP_WIDE_ROUND_COST_MILLI: u32 = 2300;
 /// See [`MTP_WIDE_ROUND_COST_MILLI`]: each row of such a round.
 pub const MTP_WIDE_ROW_COST_MILLI: u32 = 70;
+/// GitHub #986: [`MTP_WIDE_ROUND_COST_MILLI`] on a card of compute capability
+/// 8.x, whose rounds within 8 rows cost it far more beside one past them: on
+/// an RTX 3090 with the trellis file a round of 1, 8, 12 and 32 rows takes
+/// 12.3, 26.4, 20.3 and 34.5 ms.
+pub const MTP_WIDE_ROUND_COST_8X_MILLI: u32 = 960;
+/// See [`MTP_WIDE_ROUND_COST_8X_MILLI`]: each row of such a round.
+pub const MTP_WIDE_ROW_COST_8X_MILLI: u32 = 58;
 
 /// GitHub #833: how a verify round's commit stops the MTP head's chain, as
 /// the leaf takes it (`ignis_model_load_options::mtp_chain_*`): the lanes

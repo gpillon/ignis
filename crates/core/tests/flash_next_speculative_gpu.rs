@@ -58,7 +58,7 @@
 //! one-row call at its position, and its attention splits as one-row calls.
 //! Teacher-forced, each compared row of the default's budget is held to
 //! spec-off's bit for bit (short prompts and past the dense threshold).
-//! GitHub #983: past 8 rows, on a card of compute capability 12.0 and up with
+//! GitHub #983: past 8 rows, with
 //! the dense matrices in FP8, a round's dense products take all its rows in
 //! one tensor-core launch, so there a row's bits are that route's: the same
 //! at any column and any width past 8 rows, its one-row call's up to
@@ -469,10 +469,7 @@ fn qwen4() -> bool {
 
 /// GitHub #983: whether a Qwen4-35B-A3B round past 8 rows on `engine` may
 /// give a row other bits than a round within 8: its dense matrices in FP8,
-/// whose products past 8 rows take all the round's rows in one launch on a
-/// card of compute capability 12.0 and up (on another card they keep the
-/// launches of 8, and the rules held where this is true still hold, with no
-/// drift). In six bits (GitHub #881) they keep the launches of 8 on every
+/// whose products past 8 rows take all the round's rows in one launch. In six bits (GitHub #881) they keep the launches of 8 on every
 /// card, and every row has spec-off's bits at any width.
 fn wide_rounds_move_bits(engine: &FlashNextEngine) -> bool {
     !engine.options().dense_six_bit
@@ -1034,8 +1031,7 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
 /// shapes, and the same text up to the near-tie rule under hq-e8-2b;
 /// spec-off's up to the near-tie rule on both. The width's window there is 7
 /// drafts a lane (two lanes of 8 rows), the rule's up to it: rounds past the
-/// decode route's 8 rows, whose rows have, on a card of compute capability
-/// 12.0 and up, the bits of GitHub #983's one-launch dense products, not a
+/// decode route's 8 rows, whose rows have the bits of GitHub #983's one-launch dense products, not a
 /// round's within 8, so the draft-free rounds take the rule's windows
 /// (`generate_speculative_shaped`), each token written at its round's, the
 /// two lanes one prompt so that they keep together. Prints the rounds, the
@@ -1859,8 +1855,7 @@ fn the_default_budgets_rounds_keep_the_wide_budgets_rules() {
 
 /// GitHub #329 item 5, ADR 0056: past 8 rows a Flash-Next verify round's
 /// linears, mixes and shared expert take their tensor-core routes and its MoE
-/// runs in launches of 8 (on Qwen4-35B-A3B, on a card of compute capability
-/// 12.0 and up, its FP8 dense products take its rows in one launch, GitHub
+/// runs in launches of 8 (on Qwen4-35B-A3B its FP8 dense products take its rows in one launch, GitHub
 /// #983, and the rest of its round keeps the bits of a round within 8, GitHub
 /// #838), so its logits are spec-off's up to summation order: held
 /// row by row to spec-off's within `TOLERANCE_ULPS` on spec-off's own text,
@@ -2249,8 +2244,7 @@ fn not_spec_offs(taught: &Taught, what: &str) -> Vec<String> {
     moved.map(|f| format!("{} is not spec-off's row: {} ulps; {}", f.named(what), f.drift.ulps, f.worst)).collect()
 }
 
-/// GitHub #983, #986: on Qwen4-35B-A3B a verify round past 8 rows, on a card
-/// of compute capability 12.0 and up with the dense matrices in FP8, takes
+/// GitHub #983, #986: on Qwen4-35B-A3B a verify round past 8 rows, with the dense matrices in FP8, takes
 /// all its rows in one tensor-core launch a dense product and a mix, so its
 /// rows are spec-off's up to summation order, and so is the state it commits.
 /// Forced along spec-off's text ([`teacher_forced`]), every row is held to

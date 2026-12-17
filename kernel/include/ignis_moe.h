@@ -290,11 +290,13 @@ int32_t ignis_moe_decode_cluster_size(const struct ignis_moe_geometry *geometry)
  * are ignis_moe_experts_decode's (the decode_route is not read) and the workspace's geometry must be
  * IGNIS_MOE_QWEN4_35B_A3B; `tokens` is held to the square of decode_tokens, the rows whose sums its
  * decode regions hold. The list is in the workspace's prefill regions, so no prompt chunk may run beside
- * the call, and a workspace whose regions do not hold it is refused. */
+ * the call, and a workspace whose regions do not hold it is refused. ignis_moe_verify_launches counts
+ * the calls launched since the process started: how a test tells which route a caller ran. */
 #define IGNIS_MOE_VERIFY_MAX_TOKENS 64
 int32_t ignis_moe_experts_verify(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                                  const struct ignis_moe_slot *slots, const struct ignis_moe_workspace *workspace,
                                  int64_t *acc, void *stream);
+uint64_t ignis_moe_verify_launches(void);
 
 /* The CTAs of the staged decode kernel's grid on the current device, set by ignis_moe_prepare; 0 if
  * it was not prepared or runs the register kernel at every width instead: a device the staged kernel
