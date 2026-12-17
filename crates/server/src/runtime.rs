@@ -3356,7 +3356,7 @@ mod tests {
         let head = served(&["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-rows", "16"]);
         // GitHub #986: beside its own costs past 8 rows and of a chain step.
         let by_rows = ignis_core::speculation::RowCosts { wide_milli: 2300, wide_row_milli: 70, step_milli: 73 };
-        assert_eq!(head.draft_length(), profiles.with_row_costs(Some(by_rows)), "the MTP head at the profile's column cost");
+        assert_eq!(head.draft_length(), profiles.with_rows(16).with_row_costs(Some(by_rows)), "the MTP head at the profile's column cost, within its budget");
         let named = EngineShape {
             speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::Mtp, 2).unwrap()),
             draft_round_costs: DraftRoundCosts::Rtx5090,

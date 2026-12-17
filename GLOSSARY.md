@@ -1393,8 +1393,9 @@ to it (#834). DFlash2 on a card whose profile names its measured rounds
 four lanes at its measured time instead, past 8 rows where it pays (#890). The
 MTP head prices a round by its rows (#986): the column cost a row up to 8 rows,
 past them a base and a cost a row (`spec.draft_wide_round_cost`,
-`spec.draft_wide_row_cost`), and its chain's steps (`spec.draft_step_cost`).
-It is chosen when the drafts are handed back, so a moved
+`spec.draft_wide_row_cost`), and its chain's steps (`spec.draft_step_cost`),
+within the row budget where a round past 8 rows runs in one launch a product
+(32 rows unless one is named). It is chosen when the drafts are handed back, so a moved
 conversation carries it as the drafts it keeps; the round runs at its lanes'
 longest. DFlash2 still proposes its whole block every round; the MTP head's
 lanes draft one more together only while a longer window would pay at that

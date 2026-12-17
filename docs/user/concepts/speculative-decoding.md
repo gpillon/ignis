@@ -515,8 +515,9 @@ lanes, and `rtx-16gb` and `rtx-12gb` at 4 lanes and a row budget of 8 written
 out, which a window of 7 needs: at 5 rows it wrote what 4 drafts write
 ([profiles](profiles.md#rtx-16gb)). Since then the profiles price a step of
 the chain at 0.073 of a round of one row, its rounds being priced by their rows
-([the head drafts as many as pay](#qwen4-35b-a3bs-two-drafters)).
-`--qwen435ba3b-spec-draft-tokens 2` with
+([the head drafts as many as pay](#qwen4-35b-a3bs-two-drafters)), and on an
+RTX 50 or RTX PRO card the head takes up to 32 rows a round
+([the row budget](#the-row-budget)). `--qwen435ba3b-spec-draft-tokens 2` with
 `--spec-draft-column-cost 0.075 --spec-draft-step-cost 0.05` gives back the
 earlier values. With no profile it is
 **off until you turn it on** with `--spec-backend mtp`, and `--spec-backend off`
@@ -835,9 +836,20 @@ past 8 (`--spec-draft-column-cost 0`), tokens a second for each request
 | 8 | DFlash2 | – | – | 157 |
 | 4 | DFlash2 | – | – | 207 |
 
-So where eight requests or so write at once most of the time, `--spec-draft-rows
-32 --spec-draft-column-cost 0` is worth trying; for one request the budget of 8
-already holds every draft.
+For one request the budget of 8 already holds every draft.
+
+**Qwen4-35B-A3B's MTP head takes 32 rows** where such rounds read their dense
+matrices once: on an RTX 50 or RTX PRO card, unless the matrices are in six
+bits. Named by no one, its row budget is 32 there, and its draft length allots
+within them, past 8 rows only where the drafts pay for the round's price
+([the head drafts as many as pay](#qwen4-35b-a3bs-two-drafters)); elsewhere,
+and for DFlash2, it stays 8. A budget a profile names is kept (`rtx-16gb` and
+`rtx-12gb` name 8). One request never goes past 8 rows, its 7 drafts and the
+token it writes; with two requests or more, a round past 8 rows can make the
+greedy text differ from speculation off's where two tokens are nearly tied
+([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
+`spec.draft_rows: 8` (`--qwen435ba3b-spec-draft-rows 8`) keeps it the same,
+every round within 8 rows.
 
 A budget past 8 also reserves the wider rounds' VRAM, taken from the expert
 cache.

@@ -926,7 +926,11 @@ config_group! {
         /// Flash-Next's and Qwen4-35B-A3B's draft row budget: the rows a
         /// verify round takes across lanes, 0 (= 8) or 2..=32, either drafter;
         /// past 8, five to eight lanes draft too, where at 8 they run
-        /// one-token rounds.
+        /// one-token rounds. Unset, 8, but for Qwen4-35B-A3B's MTP head on a
+        /// card where a round past 8 rows takes its dense matrices in one
+        /// launch a product (compute capability 12.0 and up, the matrices in
+        /// FP8, not `model.dense_six_bit`): 32 there, its draft length
+        /// allotting within them (`draft_length_rows`, GitHub #986).
         draft_rows: Opt<DraftRows> = None, between(0, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
         /// Qwen4-35B-A3B's draft length (GitHub #829, #833): what one
@@ -1003,7 +1007,11 @@ config_group! {
         /// route's 8 rows: past them a round cost the RTX 5090 about 1.6
         /// times a round of 8 in the launches of 8 rows measured before
         /// GitHub #983, so up to four lanes stay within them whatever
-        /// the row budget. A round stays within the row budget
+        /// the row budget. Unset, the MTP head on a card where a round past 8
+        /// rows takes its dense matrices in one launch a product (compute
+        /// capability 12.0 and up, the matrices in FP8) takes the row budget
+        /// (`draft_rows`, 32 unset), its rounds priced by their rows (GitHub
+        /// #986); elsewhere it keeps 8. A round stays within the row budget
         /// (`draft_rows`) too. Rounds of one to four lanes priced at measured
         /// times (`draft_round_costs`) choose among the windows measured
         /// instead, past 8 rows where they pay. A speed setting: within 8 rows a round's width moves no

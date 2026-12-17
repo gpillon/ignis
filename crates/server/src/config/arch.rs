@@ -331,6 +331,14 @@ pub(super) fn runs_sm120a(card: Option<&CardReading>) -> bool {
     card.is_some_and(|card| card.built_for.sm120a_kernels_run_on(card.capability))
 }
 
+/// GitHub #986: whether a Qwen4-35B-A3B verify round past 8 rows takes its
+/// dense matrices in one launch a product on `card` (GitHub #983: the FP8
+/// verify route, in the sm_120a set alone), which the matrices held in six
+/// bits (`dense_six_bit`) do not take. A card not read takes none.
+pub fn wide_rounds(card: Option<&CardReading>, dense_six_bit: bool) -> bool {
+    runs_sm120a(card) && !dense_six_bit
+}
+
 /// The refusal of `route` on `card`, naming both; `None` on a card that runs it.
 pub fn refuse(card: Option<&CardReading>, route: Sm120aRoute) -> Option<String> {
     let card = card?;

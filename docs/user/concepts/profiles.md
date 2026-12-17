@@ -112,7 +112,8 @@ Qwen4-35B-A3B runs here at a context of 1,048,576 tokens, with 8
 lanes, 2,048 tokens a prefill chunk and MTP at up to 7 draft tokens, a
 verified column priced at 0.2 of a round, as measured on the
 card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), and a
-step of the head at 0.073, its
+step of the head at 0.073, up to 32 rows a round, as on every RTX 50 or RTX PRO card
+([the row budget](speculative-decoding.md#the-row-budget)), its
 DFlash2, where you name it, pricing its rounds at the times measured on the card
 (`spec.draft_round_costs: rtx5090`,
 [it verifies the drafts that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)), and

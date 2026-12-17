@@ -267,7 +267,9 @@ pub const NONE_PROFILE: &str = "none";
 /// Qwen4-35B-A3B's values are measured on this card (`make bench-qwen4`, GitHub
 /// #807): 8 lanes, its whole trained context, 2,048 tokens a chunk. Its MTP head
 /// writes the recorded agent requests faster than the model's DFlash2 drafter
-/// (GitHub #817), so it stays the drafter, at the default row budget of 8.
+/// (GitHub #817), so it stays the drafter, at the default row budget (32 on
+/// this card since GitHub #986, where a round past 8 rows takes its dense
+/// matrices in one launch a product).
 /// Since the head Qwen published at `c93e56b8` (GitHub #972) it drafts up to 7
 /// tokens a round, a column and a chain step each costing 0.2 of a round
 /// (`draft_column_cost`, `draft_step_cost`): at 0.2 it wrote code 752 tok/s,
