@@ -10,7 +10,8 @@ reads its weights once (GitHub #986). Up to 8 rows every linear, mix and grouped
 take their tensor-core routes, whose reduction order differs, and the MoE runs its decode route in launches of 8 rows.
 **A verify round past 8 rows is held numerically equivalent to speculation off, not to its text, on Flash-Next and on
 Qwen4-35B-A3B. On Qwen4-35B-A3B a round of up to 8 rows has speculation off's bits, row for row; past them its dense
-FP8 matrices and its mixes take all the round's rows in one launch (GitHub #983, #986), and
+FP8 matrices and its mixes take all the round's rows in one launch (GitHub #983, #986), on RTX 30 and RTX 40 cards too, whose tensor cores sum in
+fp32 at half rate: timed on both, the one launch still wins. And
 the change is also held to the quality rule, the KL divergence against the BF16 reference.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a

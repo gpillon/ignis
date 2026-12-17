@@ -13,7 +13,8 @@
 #            accumulator (reported). Required: IMMA in each instantiation.
 #   cuda     a kernel that runs on the CUDA cores: the same refusals, and no
 #            MMA required.
-#   exempt   a kernel that predates the rule and is left as it is. Never
+#   exempt   a kernel that predates the rule and is left as it is, or one the
+#            owner decided to run at half rate (#986). Never
 #            refused, its MMA forms are reported. Each one names the issue that
 #            decided it; a kernel leaves the list when that issue converts it.
 #   control  the check's negative control: a kernel that does carry a forbidden

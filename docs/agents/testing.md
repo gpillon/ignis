@@ -1090,7 +1090,7 @@ is not in its file. A kernel that predates the rule and stays as it is takes an
 its own: #488's, #642's, #884's, Qwen4-35B-A3B's expert GEMMs, which #862
 left as they are when it opened the model to these cards, and #986's, that model's
 verify rounds past 8 rows, new kernels bound by their weights' arrival. A form the rule refuses is fixed in the
-kernel, not excused in the list; the line is only for a kernel that must be present (`cuda`, `mma`), and the check refuses an unlisted one that holds a refused form with no line at all. A route that needs a refused form, such as the tensor cores' fp32
+kernel, not excused in the list; the line is only for a kernel that must be present (`cuda`, `mma`), and the check refuses an unlisted one that holds a refused form with no line at all. A new route that needs a refused form and has no such decision, such as the tensor cores' fp32
 accumulator, runs where the card's capability puts it outside the rule (`kernel/src/full_rate.h`, compute
 capability 12.0 and up, where that accumulator measured half rate too; spec #926's prompt routes), keeps the route of before on 8.x, and compiles its
 kernel's body for 12.0 and up alone, a trap in the 8.x code; the

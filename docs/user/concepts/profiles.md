@@ -710,18 +710,23 @@ Why each:
   them (8,192 does not fit); `--model-prefill-chunk-solo auto` asks for it.
 - **Qwen4-35B-A3B at the 5090's values, provisional.** Its column is what
   `rtx5090` gives it, but DFlash2's round costs measured on that card: its MTP
-  head drafts up to 7 tokens at costs of 0.2 measured on the RTX
-  5090 and on 16 and 12 GB cards, not on a 24 GB one. They come from the plan, not from a
+  head drafts up to 7 tokens at a column cost of 0.2 measured on the RTX
+  5090 and on 16 and 12 GB cards. From 0.12.1 its rounds go up to 32 rows,
+  and an RTX 30 or RTX 40 card prices those at costs measured on an RTX 3090
+  ([the row budget](speculative-decoding.md#the-row-budget)): eight requests
+  write code twice as fast there, for 284 MiB more than at 8 rows. The other
+  values come from the plan, not from a
   measurement: what a load of these values planned on the RTX 5090 at
   1,048,576 tokens holds every expert and one full sequence from about 23.05
   GB, so a 24 GiB budget leaves a KV pool of about 1,750,000 tokens, some
   702,000 (about 2.7 GB) past the context, for the desktop and the headroom
   of a real card before its experts start streaming from host RAM (priority
   100 keeps the context;
-  [when a profile does not fit](#when-a-profile-does-not-fit)). An RTX 3090
+  [when a profile does not fit](#when-a-profile-does-not-fit)). That plan was
+  read at 8 rows. An RTX 3090
   loaded them with nothing adapted, a KV pool of 1,246,336 tokens, and wrote
   code at 158 tokens a second alone, the first token of a 65,536-token prompt
-  in 20.0 s ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)); four requests at once and an RTX 4090 are
+  in 20.0 s ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)); the profile itself on an RTX 4090 is
   still to be measured.
 
 ## When a profile does not fit

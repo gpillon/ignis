@@ -1443,7 +1443,7 @@ Qwen4-35B-A3B's MTP head (GitHub #833): what one more step of its chain adds to 
 | Per model | `--qwen38flashnext-spec-draft-wide-round-cost`, `--qwen435ba3b-spec-draft-wide-round-cost` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Qwen4-35B-A3B's MTP head (GitHub #986): what a verify round past 8 rows costs before its rows, as a share of the time of a round of one row, 0 to 10. Such a round takes its dense matrices in one launch a product, so its time is this base and `draft_wide_row_cost` a row, where up to 8 rows it is `draft_column_cost` a row. The default is the RTX 5090's measurement with the NVFP4 file: 6.9 ms against 3.0 for a round of one row. An RTX 30 or RTX 40 card takes 0.96 where no one names it, measured on both. A speed setting only. Read by the MTP head on its draft vocabulary alone: with a `draft_column_cost` of `0`, beside DFlash2 and on Flash-Next it is ignored.
+Qwen4-35B-A3B's MTP head (GitHub #986): what a verify round past 8 rows costs before its rows, as a share of the time of a round of one row, 0 to 10. Such a round takes its dense matrices in one launch a product, so its time is this base and `draft_wide_row_cost` a row, where up to 8 rows it is `draft_column_cost` a row. The default is the RTX 5090's measurement with the NVFP4 file: 6.9 ms against 3.0 for a round of one row. An RTX 30 or RTX 40 card takes 0.96 where no one names it, the RTX 3090's measurement with the trellis file. A speed setting only. Read by the MTP head on its draft vocabulary alone: with a `draft_column_cost` of `0`, beside DFlash2 and on Flash-Next it is ignored.
 
 ### `spec.draft_wide_row_cost`
 
@@ -1458,7 +1458,7 @@ Qwen4-35B-A3B's MTP head (GitHub #986): what a verify round past 8 rows costs be
 | Per model | `--qwen38flashnext-spec-draft-wide-row-cost`, `--qwen435ba3b-spec-draft-wide-row-cost` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Qwen4-35B-A3B's MTP head (GitHub #986): what each row of a verify round past 8 rows adds to its time, beside `draft_wide_round_cost`, as a share of the time of a round of one row, 0 to 1. The default is the RTX 5090's measurement with the NVFP4 file: 0.21 ms a row against 3.0 for a round of one row. An RTX 30 or RTX 40 card takes 0.058 where no one names it, measured on both. A speed setting only. Read by the MTP head on its draft vocabulary alone: with a `draft_column_cost` of `0`, beside DFlash2 and on Flash-Next it is ignored.
+Qwen4-35B-A3B's MTP head (GitHub #986): what each row of a verify round past 8 rows adds to its time, beside `draft_wide_round_cost`, as a share of the time of a round of one row, 0 to 1. The default is the RTX 5090's measurement with the NVFP4 file: 0.21 ms a row against 3.0 for a round of one row. An RTX 30 or RTX 40 card takes 0.058 where no one names it, the RTX 3090's measurement with the trellis file. A speed setting only. Read by the MTP head on its draft vocabulary alone: with a `draft_column_cost` of `0`, beside DFlash2 and on Flash-Next it is ignored.
 
 ### `spec.draft_length_rows`
 

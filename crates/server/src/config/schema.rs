@@ -984,7 +984,8 @@ config_group! {
         /// 8 rows it is `draft_column_cost` a row. The default is the RTX
         /// 5090's measurement with the NVFP4 file: 6.9 ms against 3.0 for a
         /// round of one row. An RTX 30 or RTX 40 card takes 0.96 where no one
-        /// names it, measured on both. A speed setting only. Read by the MTP head on
+        /// names it, the RTX 3090's measurement with the trellis file. A
+        /// speed setting only. Read by the MTP head on
         /// its draft vocabulary alone: with a `draft_column_cost` of `0`,
         /// beside DFlash2 and on Flash-Next it is ignored.
         draft_wide_round_cost: Decimal = ignis_core::speculation::MTP_WIDE_ROUND_COST_MILLI, decimal(0.0, 10.0),
@@ -994,8 +995,8 @@ config_group! {
         /// `draft_wide_round_cost`, as a share of the time of a round of one
         /// row, 0 to 1. The default is the RTX 5090's measurement with the
         /// NVFP4 file: 0.21 ms a row against 3.0 for a round of one row. An
-        /// RTX 30 or RTX 40 card takes 0.058 where no one names it, measured
-        /// on both. A speed setting only. Read by the MTP head on its draft vocabulary
+        /// RTX 30 or RTX 40 card takes 0.058 where no one names it, the RTX
+        /// 3090's measurement with the trellis file. A speed setting only. Read by the MTP head on its draft vocabulary
         /// alone: with a `draft_column_cost` of `0`, beside DFlash2 and on
         /// Flash-Next it is ignored.
         draft_wide_row_cost: Decimal = ignis_core::speculation::MTP_WIDE_ROW_COST_MILLI, decimal(0.0, 1.0),

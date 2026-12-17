@@ -34,7 +34,7 @@ where the card's profile names them, the rounds measured on it at each width and
   drawn (#976, ADR 0090), corrected where the leaf makes it to the share of such drafts taken (#986: the head states
   them too sure). Its rounds are priced by their rows, a cost a row up to 8 rows and past them a base and a smaller
   cost a row (`spec.draft_wide_round_cost`, `spec.draft_wide_row_cost`; where no one names them, measured on the
-  RTX 5090 and, for compute capability 8.x, on an RTX 3090 and an RTX 4090), plus its chain's steps
+  RTX 5090 and, for compute capability 8.x, on an RTX 3090), plus its chain's steps
   (`spec.draft_step_cost`). The round's lanes stop their chain
   together, on the device, where a longer window would not pay. Beside a lane that samples, the host then
   leaves out the last draft or none: past 8 rows the best window can turn on a chance an earlier draft's draw moved,

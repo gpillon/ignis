@@ -340,7 +340,9 @@ pub const MTP_WIDE_ROW_COST_MILLI: u32 = 70;
 /// GitHub #986: [`MTP_WIDE_ROUND_COST_MILLI`] on a card of compute capability
 /// 8.x, whose rounds within 8 rows cost it far more beside one past them: on
 /// an RTX 3090 with the trellis file a round of 1, 8, 12 and 32 rows takes
-/// 12.3, 26.4, 20.3 and 34.5 ms.
+/// 12.3, 26.4, 20.3 and 34.5 ms, the chain's three steps of 0.35 ms taken
+/// off the last two. An RTX 4090, whose own line is 1.31 and 0.048, writes
+/// within 4% of the same at this one.
 pub const MTP_WIDE_ROUND_COST_8X_MILLI: u32 = 960;
 /// See [`MTP_WIDE_ROUND_COST_8X_MILLI`]: each row of such a round.
 pub const MTP_WIDE_ROW_COST_8X_MILLI: u32 = 58;

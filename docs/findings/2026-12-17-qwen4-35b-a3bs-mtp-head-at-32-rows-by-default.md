@@ -12,7 +12,7 @@
   [ADR 0112](../adr/0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md),
   [the dense products and the experts in one launch](2026-12-17-qwen4-35b-a3bs-verify-rounds-past-8-rows-in-one-launch-a-product.md)
 - Superseded by: none
-- Summary: MTP head, 8 to 32 rows by default, 8 requests on code: RTX 5090 1,149 to 1,981 tok/s (trellis 1,152 to 1,928), RTX 3090 301 to 604, RTX 4090 454 to 870 at their own price of a round; sampled +29 to +87%; KLD 1.004 times (NVFP4), 0.996
+- Summary: MTP head, 8 to 32 rows by default, 8 requests on code: RTX 5090 1,149 to 1,981 tok/s (trellis 1,152 to 1,928), RTX 3090 301 to 604, RTX 4090 454 to 870 at the 8.x price of a round; sampled +29 to +87%; KLD 1.004 times (NVFP4), 0.996
 
 ## Question
 
@@ -90,9 +90,10 @@ steps in it:
 | RTX 3090 | 12.3 | 14.1 | 18.3 | 26.4 | 21.3 | 24.6 | 30.3 | 35.5 |
 | RTX 4090 | 7.7 | 9.0 | 11.6 | 17.2 | 15.3 | 17.0 | 19.9 | 22.7 |
 
-0.96 and 0.058 are the 3090's line. The 4090's own is 1.31 and 0.048, and it writes within 4% of the same at it: 901,
-618 and 366 on code, 793 and 507 on sampled text. A step of the chain at 0.03 in place of 0.073 moves nothing on the
-3090.
+0.96 and 0.058 are the 3090's line from 12 to 32 rows, the chain's three steps taken off it at the 0.35 ms, 0.03 of a
+round of one row, each takes there. The 4090's own is 1.31 and 0.048, and it writes within 4% of the same at it: 901,
+618 and 366 on code, 793 and 507 on sampled text. A load still prices a step at 0.073, so a round of 32 rows 5% over its
+time; at 0.03 nothing moves on the 3090.
 
 **The trellis experts**, `ignis_kernel_moe_bench_qwen4 --verify`, a layer's call in launches of 8 and in one, the rows
 sharing experts so that 32 of them select 95 distinct ones; a row's bits are the same (`test_flash_next_moe_rows`, up
@@ -120,7 +121,8 @@ window under the price above takes a sampled text up to 0.0012 (total variation 
 distribution; leaving out the last draft or none, 0 (`sampled_chain_length.rs`).
 
 **Memory**, the WDDM dedicated counter of a started server, two starts each: 28,504 and 28,504 MiB at 32 rows, 28,468
-and 28,480 at 8: 24 to 36 MiB more, where the plan's line for the narrower rounds' graphs grows by 82.
+and 28,480 at 8: 24 to 36 MiB more, where the plan's line for the narrower rounds' graphs grows by 82. On the RTX 3090,
+the driver's count after the load, one or two starts each: 23,050 MiB at 32 rows, 22,766 at 8, 284 more.
 
 ## Finding
 
@@ -152,7 +154,7 @@ and 28,480 at 8: 24 to 36 MiB more, where the plan's line for the narrower round
 - Three cards. The other cards take the default and their capability's costs untimed; the 12 and 16 GB profiles keep
   8 rows.
 - The KL divergence was read on the RTX 5090 alone. The 8.x builds run the same products in the same order on their own
-  tensor cores, whose rounding was not read; the NVFP4 file was not timed on them.
+  tensor cores, whose rounding was not read. The NVFP4 file does not load on them.
 - The head's correction and the costs past 8 rows were fitted on the NVFP4 file's rounds; the trellis file's cost about
   0.7 ms more at 32 rows. The KL divergence of the trellis file was read before its experts took one launch, which moves
   no bit.
