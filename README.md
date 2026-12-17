@@ -5,7 +5,7 @@
 <h1 align="center">Ignis</h1>
 
 <p align="center">
-  <b>A single-GPU inference engine for Qwen3.8 (the 27B and the 125B Flash-Next MoE) and Qwen-Image-2.1, built for the load an agent makes.</b>
+  <b>A single-GPU inference engine for Qwen4 (the 35B-A3B MoE), Qwen3.8 (the 27B and the 125B Flash-Next MoE) and Qwen-Image-2.1, built for the load an agent makes.</b>
 </p>
 
 <p align="center">
@@ -15,32 +15,34 @@
 <p align="center">
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-d94b1f?style=flat-square">
   <img alt="cards NVIDIA RTX from the RTX 30 series on, of 12 GB or more" src="https://img.shields.io/badge/cards-RTX%2030%20series%20on%20%7C%2012%20GB%20or%20more-d94b1f?style=flat-square">
-  <img alt="models Qwen3.8-27B NVFP4 and trellis, Qwen3.8-Flash-Next and Qwen-Image-2.1-Turbo" src="https://img.shields.io/badge/models-Qwen3.8--27B%20NVFP4%20%2F%20trellis%20%7C%20Flash--Next%20125B%20MoE%20%7C%20Qwen--Image--2.1-d94b1f?style=flat-square">
+  <img alt="models Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen-Image-2.1-Turbo" src="https://img.shields.io/badge/models-Qwen4--35B--A3B%20%7C%20Qwen3.8--27B%20%7C%20Flash--Next%20125B%20MoE%20%7C%20Qwen--Image--2.1-d94b1f?style=flat-square">
   <img alt="API OpenAI-compatible" src="https://img.shields.io/badge/API-OpenAI--compatible-d94b1f?style=flat-square">
   <br>
+  <a href="https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis"><img alt="Qwen4-35B-A3B NVFP4 weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen4--35B--A3B%20NVFP4-ffb000?style=flat-square"></a>
+  <a href="https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis"><img alt="Qwen4-35B-A3B weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen4--35B--A3B%20trellis%203%20bpw-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/Qwen3.8-27B-nvfp4full-dflash2-NInfer"><img alt="weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen3.8--27B%20NVFP4%20%2B%20DFlash2-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/Qwen3.8-27B-nvfp4full-dflash2-abliterated-NInfer"><img alt="uncensored weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-uncensored%20(abliterated)-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/Qwen3.8-27B-trellis-3bpw-ignis"><img alt="16 GB card weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen3.8--27B%2016%20GB%20trellis%203%20bpw-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis"><img alt="Flash-Next weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen3.8--Flash--Next%20trellis%202.5%20bpw-ffb000?style=flat-square"></a>
-  <a href="https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis"><img alt="Qwen4-35B-A3B weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen4--35B--A3B%20trellis%203%20bpw-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/ignis-image-2.1-turbo"><img alt="image model weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen--Image--2.1--Turbo%20(non--commercial)-ffb000?style=flat-square"></a>
 </p>
 
 <table align="center">
   <tr>
-    <td align="center"><b>~190-800 tok/s</b><br><sub>one lane, free prose up to JSON</sub></td>
-    <td align="center"><b>2,160 tok/s</b><br><sub>eight lanes, aggregate peak</sub></td>
-    <td align="center"><b>~11,300 tok/s</b><br><sub>cold prefill, 46K prompt</sub></td>
-    <td align="center"><b>~100 tok/s</b><br><sub>Flash-Next 125B MoE, one lane</sub></td>
-    <td align="center"><b>7.11x</b><br><sub>KV capacity of BF16</sub></td>
-    <td align="center"><b>0.05382</b><br><sub>KLD, Qwen3.8-27B NVFP4</sub></td>
-    <td align="center"><b>~36 ms</b><br><sub>a decision, zero tokens decoded</sub></td>
-    <td align="center"><b>1M</b><br><sub>context, YaRN x4, with vision and DFlash2</sub></td>
-    <td align="center"><b>~7.9 s</b><br><sub>a 2048² image, end to end</sub></td>
+    <td align="center"><b>~430-1,025 tok/s</b><br><sub>one request, free prose up to structured text</sub></td>
+    <td align="center"><b>832 tok/s</b><br><sub>recorded agent requests, one at a time</sub></td>
+    <td align="center"><b>~30,700 tok/s</b><br><sub>cold prefill, 65K prompt</sub></td>
+    <td align="center"><b>~0.12 s</b><br><sub>first token of an agent request, its prompt reused</sub></td>
+    <td align="center"><b>1M</b><br><sub>context, as trained, with vision and MTP</sub></td>
+    <td align="center"><b>12 GB</b><br><sub>the smallest card it runs on</sub></td>
+    <td align="center"><b>311 tok/s</b><br><sub>writing code on a 16 GB RTX 5080</sub></td>
+    <td align="center"><b>0.054</b><br><sub>KLD from BF16, written tokens, NVFP4</sub></td>
   </tr>
 </table>
 
-<p align="center"><sub>Measured on one RTX 5090, 64 GB DDR4-3200 MT/s, PCIe 3.0. How, and against what: <a href="#how-fast">How fast</a>.</sub></p>
+<p align="center"><sub><b>Qwen4-35B-A3B</b>, measured on one RTX 5090, 64 GB DDR4-3200 MT/s, PCIe 3.0, unless a tile names another card. How, and against what: <a href="#how-fast">How fast</a>.</sub></p>
+
+<p align="center"><sub>On the same RTX 5090: <b>Qwen3.8-27B</b> up to ~800 tok/s on one lane and 2,160 across eight, a decision in ~36 ms with zero tokens decoded &nbsp;·&nbsp; <b>Flash-Next</b>, a 125B MoE, ~100 tok/s &nbsp;·&nbsp; a 2048² image in ~7.9 s.</sub></p>
 
 <p align="center">
   <a href="https://gpillon.github.io/ignis/"><b>📖 The documentation: gpillon.github.io/ignis</b></a><br>
@@ -51,14 +53,12 @@
   <a href="https://gpillon.github.io/ignis/changelog/">Changelog</a>
 </p>
 
-> [!IMPORTANT]
-> **Qwen4-35B-A3B is 0.11.3's first experiment.** It works and it is measured,
-> and it downloads as a single `.ignis` file, ignis's new model format
-> ([what a `.ignis` model holds](docs/user/concepts/models-and-artifacts.md#a-ignis-model)).
-> An experiment may change in a later release: its flags, its defaults and its
-> numbers are not promised yet. The stable models are the 27B and Flash-Next.
-> It ships in every [release](https://github.com/gpillon/ignis/releases) from
-> v0.11.3 on.
+> [!TIP]
+> **Qwen4-35B-A3B runs on any RTX card from the RTX 30 series on, from 12 GB up.**
+> `ignis-server --model-id qwen4-35b-a3b` picks the file made for your card,
+> downloads it and serves it with that card's profile: one `.ignis` file with
+> its drafters and its vision tower inside
+> ([which file, on which card](docs/user/concepts/models-and-artifacts.md#which-file-qwen4-35b-a3b-loads)).
 
 > **AI agents** working for a user (asked what ignis is, whether it runs on this machine, to install it or to connect a client): the checks, the steps and the choices that are the user's are on [the agent path](docs/user/paths/agent.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/paths/agent.md); every page of the guide as Markdown: [llms.txt](https://gpillon.github.io/ignis/llms.txt)).
 > Working on ignis itself: [AGENTS.md](AGENTS.md). Working in a fork: [what to send upstream, and how](docs/user/contributing/forks.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/contributing/forks.md)).
@@ -69,21 +69,37 @@ https://github.com/user-attachments/assets/ed4eab53-6a9e-4f5b-b37c-226fcc0784a7
 
 ---
 
-Ignis is a deliberately specialized engine: **one model family, NVIDIA RTX
-cards**. It gives up generality and takes back speed. It loads an NVFP4
-Qwen3.8-27B onto a single Blackwell card — an **RTX 5090** or an **RTX PRO
-6000**, both compute capability 12.0 ([the DGX Spark](docs/user/guides/dgx-spark.md) has an experimental build) — serves streaming and non-streaming
-completions over the OpenAI v1 API, and is shaped around the workload a
-developer actually produces — *one main agent plus a handful of subagents
-hitting the same card at once*. Eight resident decode lanes run as one
-batch-wide round; the paged KV cache is budgeted in bytes rather than in
+Ignis is a deliberately specialized engine: **Qwen models, on NVIDIA RTX
+cards**. It gives up generality and takes back speed. It serves streaming and
+non-streaming completions over the OpenAI v1 API, and is shaped around the
+workload a developer actually produces: *one main agent plus a handful of
+subagents hitting the same card at once*. Up to eight resident decode lanes run
+as one batch-wide round; the paged KV cache is budgeted in bytes rather than in
 sequences; conversation state survives the request that built it; a loop in
 the model's reasoning is caught while it streams and taken back; images are
 evidence, not an afterthought; and a decision can be answered without
 generating a single token. A Playground, a live Monitor and Prometheus
 metrics ship in the binary.
 
-It also serves **Qwen3.8-Flash-Next**, the 125B MoE with 6B active, on the
+**Qwen4-35B-A3B is the fast one.** A 35B mixture of experts with 3B active,
+trained for a 1,048,576-token context, that reads images and calls tools. On an
+RTX 5090 every expert sits in VRAM and the model's own MTP head drafts up to
+seven tokens a round: one request writes structured text at **1,025 tok/s**,
+recorded agent requests at **832**, conversation at 563 and prose at 433. A
+cold 65,536-token prompt gives its first token in **2.13 s**, and an agent
+request whose prompt is still held in about 0.12 s. It comes in two files, and the server
+picks yours: NVFP4 experts for a Blackwell card of 32 GB or more, and a trellis
+code at 3 bits per weight for every other card from 12 GB up, where the
+experts that do not fit in VRAM stream from host RAM
+([speed, card by card](#qwen4-35b-a3b-card-by-card)).
+
+**Qwen3.8-27B is the dense one**, and the one with every feature today:
+structured output, strict tools and `/v1/decide` run on it, and are work in
+progress on Qwen4-35B-A3B. Its NVFP4 loads on a single Blackwell card, an
+**RTX 5090** or an **RTX PRO 6000**, and on the 5090 writes a JSON answer at
+794 tok/s on one lane and eight of them at once at 2,144.
+
+**Qwen3.8-Flash-Next is the big one**: a 125B MoE with 6B active, on the
 same 32 GB card. Its 48 × 512 experts are re-quantized to a trellis code at 2.5
 bits per weight on average (2 to 4 bits per expert, from calibration error); a
 VRAM cache holds the hot ones and the rest stream from pinned host RAM, about
@@ -101,21 +117,23 @@ the prompt optionally rewritten first by the 27B
 non-commercial use only.
 
 **What it runs on.** The RTX 5090 and the RTX PRO 6000 run every model, and
-the 16 GB RTX 50 cards the 16 GB entries. The **RTX 3090 and 3090 Ti** are
-supported, on the 27B's 16 GB entries; the **RTX 4090** and the 16 GB RTX 40
-cards are verified for correctness: the release's sm_86 gate passed on an Ada
-Lovelace card (sm_89)
+the 16 GB RTX 50 cards the 27B's 16 GB entries and Qwen4-35B-A3B. The **RTX
+3090 and 3090 Ti** are supported, on the same two; the **RTX 4090** and the
+16 GB RTX 40 cards are verified for correctness: the release's sm_86 gate passed
+on an Ada Lovelace card (sm_89)
 ([the finding](docs/findings/2026-11-08-sm86-gate-on-the-release-range.md)). A
 **12 GB card** (the RTX 5070, the 12 GB RTX 4070 family, the RTX 3060
-12 GB, the RTX 3080 Ti) runs the 27B from its 12 GB entry, on one lane. The releases
+12 GB, the RTX 3080 Ti) runs Qwen4-35B-A3B on four lanes, or the 27B from its
+12 GB entry on one. The releases
 are built for compute capabilities 8.6 and 12.0, so RTX 30 and RTX 40 cards run
-them. The NVFP4 builds, Flash-Next and the image model load on Blackwell
-alone, on a card of 32 GB or more; Qwen4-35B-A3B loads on a card
-of 12 GB or more of every generation the release builds for, part of its
-experts in host RAM below 24 GB, checked on an sm_86 card (correctness only)
-and not yet verified on a card below 24 GB
-([every model on every card](docs/user/reference/models.md#where-each-model-loads)). The
-figures here are measured on an RTX 5090
+them. The NVFP4 files, Flash-Next and the image model load on Blackwell
+alone, on a card of 32 GB or more; Qwen4-35B-A3B's trellis file loads on a card
+of 12 GB or more of every generation the release builds for. Below 24 GB part
+of its experts sits in host RAM: a host with about 31 GB available holds
+everything, and one below about 19.8 GB is refused at start
+([every model on every card](docs/user/reference/models.md#where-each-model-loads)).
+[The DGX Spark](docs/user/guides/dgx-spark.md) has an experimental build. The
+figures here are measured on an RTX 5090 unless they name another card
 ([the guide's list](https://gpillon.github.io/ignis/start/#what-it-runs-on)).
 
 The 27B also fits a **16 GB card** (RTX 5060 Ti 16 GB, 5070 Ti, 5080), from a
@@ -151,6 +169,14 @@ changes code also publishes a rolling development build, **not a release**: the 
 `ghcr.io/gpillon/ignis:develop` and the `develop` prerelease.)
 
 ```
+ignis-server --model-id qwen4-35b-a3b
+```
+
+That is Qwen4-35B-A3B, fetched first if it is not on disk (34 GB on a 32 GB
+Blackwell card, 28 GB on any other), with MTP drafting, image input and the
+context your card's profile gives it. For the 27B:
+
+```
 ignis-server --model-max-context 524288 \
   --spec-backend dflash2 --vision-enabled
 ```
@@ -172,15 +198,54 @@ naming it switches the running server to it.
 
 Then the OpenAI API is on <http://127.0.0.1:8000/v1>, the Playground and its
 Monitor on <http://127.0.0.1:8000/ui/>, and Prometheus on
-<http://127.0.0.1:9464/metrics>. The weights are on Hugging Face: the 27B in three
-flavours, the standard one, an uncensored one and the 16 GB card's, and Flash-Next:
+<http://127.0.0.1:9464/metrics>. The weights are on Hugging Face:
+Qwen4-35B-A3B's two files, the 27B in three flavours, the standard one, an
+uncensored one and the 16 GB card's, and Flash-Next:
 [The weights](#the-weights). Everything
 else — the container, building from a checkout, every flag — is
 [Quick start](#quick-start) and the [user guide](https://gpillon.github.io/ignis/).
 
 ## How fast
 
-**Ignis on one RTX 5090** — Qwen3.8-27B NVFP4, hq-e8-2b KV, DFlash2 speculative
+### Qwen4-35B-A3B
+
+**On one RTX 5090**: the NVFP4 file, hq-e8-2b KV, the MTP head. Structured text
+is greedy, conversation and prose sampled at temperature 0.6; every prompt is
+real text.
+
+| load | result | source |
+|---|---:|---|
+| one request, structured text / conversation / free prose | **1,025** / **563** / **433 tok/s** | [the round's launches overlapped](docs/findings/2026-12-16-qwen4-35b-a3bs-nvfp4-experts-start-under-the-router-programmatic-dependents-from-the-mix-on.md) |
+| recorded agent requests, one at a time, temperature 0 / 1 | **832** / **763 tok/s** | same |
+| first token of a cold prompt, 8,192 / 65,536 tokens | **0.29** / **2.13 s** (28,600 / 30,700 tok/s) | [the prompt read in 0.12.0](docs/findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md) |
+| first token of a cold 254,000-token prompt, under the profiler | **9.2 s** | same |
+| first token of an agent request, cold / its prompt reused | **0.91** / **0.12 s** | same |
+| KL divergence from BF16, written tokens / a prompt's | **0.054** / **0.075** | [the prompt's products at 8 bits](docs/findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md) |
+
+#### Qwen4-35B-A3B, card by card
+
+The trellis file, each card under the profile the server picks for it:
+
+| card | writing code, one request | four requests at once | first token, 8,192-token prompt |
+|---|---:|---:|---:|
+| RTX 5080, 16 GB | **311 tok/s** | 405 tok/s | 1.0 s |
+| RTX 5070, 12 GB | **205 tok/s** | 246 tok/s | 1.5 s |
+| RTX 5060 Ti, 16 GB, PCIe 4.0 x8 | **161 tok/s** | 188 tok/s | 2.2 s |
+| RTX 3090, 24 GB, PCIe 3.0 | **158 tok/s** | not measured | 2.3 s |
+
+These come from before the last two improvements
+([the cards' finding](docs/findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
+Drafting up to seven tokens where they drafted two, code went from 322 to
+**391 tok/s** on an RTX 5070 Ti held to the 16 GB plan and from 79 to
+**96 tok/s** on an RTX 3060 12 GB
+([the new head](docs/findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+With every piece of the prompt on INT8, an RTX 3090 gives a 16K prompt's first
+token in **2.60 s**, where it took 4.90 with the mixes at BF16
+([the RTX 3090's finding](docs/findings/2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md)).
+
+### Qwen3.8-27B
+
+**On one RTX 5090** — Qwen3.8-27B NVFP4, hq-e8-2b KV, DFlash2 speculative
 decoding with 15 draft tokens (the `rtx5090` profile's), FP8 exception weights;
 JSON answers greedy, conversations and prose sampled at temperature 0.6. The
 served context is **512K tokens**: the checkpoint's native 262,144 stretched by
@@ -195,7 +260,7 @@ maximum; the 2026-11-30 figures are means over four runs:
 | one lane, the answer to a 253,440-token prompt | **288 tok/s** | same |
 | one lane, eight coding prompts (write, edit, explain), geometric mean, 7 draft tokens, September 2026 | **367 tok/s** | [upstream quick wins](docs/findings/2026-09-24-upstream-quick-wins-ab.md) |
 
-**Other engines, same card, same model** — single-stream decode as their
+**Other engines, same card, the 27B too** — single-stream decode as their
 authors published it:
 
 | engine | weights and speculation | single-stream decode | source |
@@ -236,7 +301,8 @@ four**, and 3% behind it on inter-token latency p95
 
 ## What sets it apart
 
-Every number below is a measurement on a 5090. Each topic is told in full,
+Every number below is a measurement on a 5090, the 27B's unless a line names
+another model. Each topic is told in full,
 with how it works, how to see it and where its numbers come from, in the
 guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 
@@ -483,7 +549,7 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 ### Models that come and go
 
 - **One card, one model at a time, no restart.** `POST /v1/models/switch`
-  moves the server between the 27B, Flash-Next and the image model; a request
+  moves the server between Qwen4-35B-A3B, the 27B, Flash-Next and the image model; a request
   whose `model` names another known model triggers the same switch and is
   held until that model serves — no retry loop in the client. On the 5090 the
   27B to the image model is 10.0 s, and back 11.3 s.
@@ -535,7 +601,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 
 ### A context you can rescale
 
-- **`auto` by default**: both models are trained to **262,144 positions**, and
+- **`auto` by default**: the 27B and Flash-Next are trained to **262,144
+  positions** (Qwen4-35B-A3B to 1,048,576, so it needs no scaling), and
   rope scaling follows each model's context — no scaling up to 262,144, then
   YaRN at `max_context / 262,144` (4 for the 27B's **1,048,576** on the 5090,
   the most its attention serves; factor up to 64).
@@ -637,7 +704,7 @@ the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B's two, and the ima
 | **Swift 1.5** (a fine-tune of the 27B; **commercial use above the license's US$1M revenue threshold is not licensed**) | [`gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis) | `qwen3_8_27b_nvfp4full-v2-ukisai-swift-1.5.ninfer` |
 | **Swift 1.5, 16 GB card** | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | `qwen3_8_27b_trellis_sc30-v2-ukisai-swift-1.5.ninfer` |
 | **Flash-Next** (125B MoE, 68.2 GiB with its MTP and vision companions) | [`gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis) | `qwen3_8_flash_next_trellis_a25-v2.ninfer` |
-| **Qwen4-35B-A3B** (an experiment; 35B MoE with 3B active, 25.7 GiB, one `.ignis` file with its MTP head, vision tower and DFlash2 drafter) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
+| **Qwen4-35B-A3B** (35B MoE with 3B active, 25.7 GiB, one `.ignis` file with its MTP head, vision tower and DFlash2 drafter) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
 | **Qwen4-35B-A3B, NVFP4 experts** (the file `qwen4-35b-a3b` fetches on a 32 GB Blackwell card; 31.3 GiB, its MTP head, vision tower and DFlash2 drafter inside) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | `qwen4_35b_a3b_nvfp4.ignis` |
 | **Image** (Qwen-Image-2.1-Turbo, 15.57 GiB, **non-commercial use only**) | [`gpillon/ignis-image-2.1-turbo`](https://huggingface.co/gpillon/ignis-image-2.1-turbo) | `ignis_image_2_1_turbo-v2.ninfer` |
 

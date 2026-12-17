@@ -179,8 +179,7 @@ detail:
 [Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) converted
 from the
 [huihui-ai abliteration](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated)
-of it, in two files as the model is. It is **an experiment**, as the model
-itself is: it may change in a
+of it, in two files as the model is. It is **an experiment**: it may change in a
 later release, and it was admitted on a smoke check, not on the gate the 27B's
 uncensored artifacts passed
 ([ADR 0082](../../adr/0082-the-gate-is-kld-against-bf16-dflash2-on-against-off-and-the-loop-rate.md)).
