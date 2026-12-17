@@ -71,6 +71,9 @@ struct KvSource {
   int32_t kv_heads = 0;
   Mode mode = Mode::Paged;
   int32_t unused = 0;  // padding, written: every byte of a captured node is the call's (spec #954)
+  // GitHub #986, ByIndex only: row r's i-th listed key's K and V rows are at index[r * selection_width + i] in
+  // place of r * selection_width + i (decode_listed_hq's `index`), or null. The PerTile walk alone reads one.
+  const int32_t *index = nullptr;
 };
 static_assert(std::has_unique_object_representations_v<KvSource>,
               "no padding in a launch argument: every byte of a captured node is the call's");
@@ -111,10 +114,20 @@ static_assert(std::has_unique_object_representations_v<HqSource>,
               "no padding in a launch argument: every byte of a captured node is the call's");
 
 // Decode lanes: every listed token of every row into k/v [rows][selection_width][kv_heads][head_dim]
-// (listed_hq_bytes each); `out` becomes the ByIndex source over them. Graph-safe.
+// (listed_hq_bytes each); `out` becomes the ByIndex source over them. Graph-safe. GitHub #986: with `index`
+// (listed_index_bytes) on a call that shares_listed_rows, a lane's later column decodes no key its first
+// column decodes the same way (the same source, read the same way): index[r][i] names the row of k/v that
+// holds row r's i-th key, its own or its first column's, and `out` reads through it. The same bits a row
+// reads; elsewhere `index` is not written.
 Status decode_listed_hq(const Geometry &g, const HqSource &hq, const Batch &batch, const Selection &selection,
-                        __nv_bfloat16 *k, __nv_bfloat16 *v, KvSource *out, cudaStream_t stream);
+                        __nv_bfloat16 *k, __nv_bfloat16 *v, KvSource *out, cudaStream_t stream,
+                        int32_t *index = nullptr);
 std::size_t listed_hq_bytes(const Geometry &g, int32_t rows);
+// GitHub #986: whether a call's later columns share the rows their lane's first column decodes: a
+// Qwen4-35B-A3B verify call of several columns a lane. The index's bytes: 4 a listed key a row, on
+// Qwen4-35B-A3B's geometry; none on Flash-Next's.
+bool shares_listed_rows(const Geometry &g, const Batch &batch);
+std::size_t listed_index_bytes(const Geometry &g, int32_t rows);
 
 // Prefill (one lane, batch.max_visible exact): positions [0, batch.max_visible) into k/v
 // [max_visible][kv_heads][head_dim] (visible_hq_bytes each: 1 KiB per position and role at

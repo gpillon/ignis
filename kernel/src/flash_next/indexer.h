@@ -149,7 +149,8 @@ Status round_keys(const Geometry &g, const Paged &paged, const Rope &rope, const
 //   select_blocks: the row's token list into tokens[row][selection_width] / counts[row]: every
 //          visible token when it has at most budget / compress blocks, else the selected blocks'
 //          tokens then its incomplete block's, ascending; -1 past counts[row].
-// Rows of one score call must not straddle lanes unless batch.tokens == 1.
+// Rows of one score call must not straddle lanes unless batch.tokens == 1, or (GitHub #986) they are every
+// lane of a verify call of up to 8 columns a lane, scored a lane a tile.
 Status prepare_queries(const Geometry &g, const Rope &rope, const void *q_norm, const Batch &batch,
                        int32_t row_begin, int32_t rows, const void *qk, __nv_bfloat16 *q,
                        cudaStream_t stream);
@@ -209,6 +210,8 @@ enum SelectPath : int32_t {
 // within the scratch select_scratch_bytes reserves (a 256-row wave at the bound) or what the caller's
 // arena has free beyond it; out.tokens / out.counts are written at the batch's global rows. A call whose
 // batch.max_visible is at most dense_threshold() (prefill only) sets out.dense and launches nothing.
+// GitHub #986: a verify call of several lanes of up to 8 columns, every lane in one wave where the scratch
+// holds them, one launch a stage; else a lane a wave. The same tokens and counts either way.
 Status select(const Geometry &g, const Paged &paged, const Rope &rope, const void *q_norm,
               const Batch &batch, const void *qk, Selection &out, ninfer::DeviceArena &scratch,
               cudaStream_t stream);

@@ -496,7 +496,11 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
         const std::size_t bytes = sparse::listed_hq_bytes(g, rows);
         auto *kd = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(bytes).data);
         auto *vd = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(bytes).data);
-        st = sparse::decode_listed_hq(g, src, batch, selection, kd, vd, &source, stream);
+        // GitHub #986: a lane's later columns read the rows its first column decodes.
+        auto *index = sparse::shares_listed_rows(g, batch)
+                          ? static_cast<int32_t *>(scratch.alloc_bytes(sparse::listed_index_bytes(g, rows)).data)
+                          : nullptr;
+        st = sparse::decode_listed_hq(g, src, batch, selection, kd, vd, &source, stream, index);
       } else {
         const std::size_t bytes = sparse::visible_hq_bytes(g, batch.max_visible);
         auto *kd = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(bytes).data);
@@ -645,7 +649,8 @@ int32_t fn_qsa_keys(const Context &ctx, int32_t attn_ordinal, const QsaWeights &
 // split into more partials than a wider one (Qwen4-35B-A3B's rows split as one-row calls), so a
 // wider call's line is at least that call's; GitHub #838: a verify call in launches of
 // `launch_rows` (heads.h's verify_launch_rows) splits every row as a one-row call. GitHub #891: a
-// Qwen4-35B-A3B dense call decodes its prompt rows (sparse::prompt_hq_bytes), the S3 line too.
+// Qwen4-35B-A3B dense call decodes its prompt rows (sparse::prompt_hq_bytes), the S3 line too. GitHub
+// #986: and a verify call's listed rows their index (sparse::listed_index_bytes).
 std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows, int32_t launch_rows) {
   if (rows <= 0) return 0;
   const auto line = [&](int32_t r, int32_t launch) {
@@ -653,6 +658,7 @@ std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int3
     const std::size_t decoded = std::max(sparse::listed_hq_bytes(g, std::min(r, listed_rows)),
                                          sparse::prompt_hq_bytes(g, std::min(r, dense), dense));
     return qsa::activation_bytes(g.q_heads, r) + 2 * qsa::aligned(decoded) +
+           qsa::aligned(sparse::listed_index_bytes(g, std::min(r, listed_rows))) +
            qsa::aligned(sparse::partial_bytes(g, r, launch));
   };
   return std::max({line(rows, 0), line(rows, launch_rows), line(std::min(rows, sparse::kOneRowSplitRows), 0)});

@@ -30,6 +30,8 @@
 // - the wave driver (select) writes what the staged calls wrote; a dense call (max_visible <=
 //   2051) sets Selection::dense and writes nothing;
 // - a decode call captured in a CUDA graph and replayed equals its eager run;
+// - GitHub #986: a verify call of several lanes, every lane in one launch a stage (score's tile a lane), against
+//   a lane at a time: every score row, token and count bit for bit, the wave driver in three launches;
 // - the checks bite: a block key roped one block late (positions shifted by 4 into a spare slot)
 //   and a query roped one position late (a shifted batch) each fail the element check;
 // - fn_indexer_select, the program's entry point, on a real seq pool with indexer sections
@@ -901,6 +903,89 @@ void select_one_read(const fn::Geometry &g, cudaStream_t stream) {
   check(missing.empty(), "one-read select: no row went the way(s):" + missing);
 }
 
+// GitHub #986: a verify call of several lanes on the stores the fixture's calls filled (slots 0 and 1 to position
+// 4099), its rows' qk the projection of `x`'s: every lane in one launch a stage against a lane at a time, as select
+// ran it before (prepare_queries, score and select_blocks on each lane's rows, its five passes). score's rows of
+// every lane in one launch, a tile a lane, every score row the same bits; select's tokens and counts the same, in
+// the driver's three launches. Four lanes of 8 columns (two on each slot) and two of 7.
+void every_lane_case(Device &d, const fn::Geometry &g, const ix::Rope &rope, ninfer::DeviceArena &arena,
+                     const std::vector<uint16_t> &x) {
+  struct Call {
+    std::vector<int32_t> slots, positions;
+    int tokens;
+  };
+  const ix::Paged paged = paged_of(d);
+  for (const Call &c : {Call{{0, 1, 0, 1}, {4092, 4092, 4088, 4090}, 8}, Call{{1, 0}, {4093, 4089}, 7}}) {
+    const int lanes = static_cast<int>(c.slots.size()), rows = lanes * c.tokens;
+    const std::string what = "every lane, " + std::to_string(lanes) + " lanes of " + std::to_string(c.tokens) + ": ";
+    fn::VerifyRecords records;
+    records.rows = rows;
+    fn::Batch b;
+    b.lanes = lanes;
+    b.tokens = c.tokens;
+    b.slots = d.slots.as<int32_t>();
+    b.positions = d.positions.as<int32_t>();
+    b.max_visible = 8192;
+    b.verify = &records;
+    MOE_CUDA(cudaMemcpyAsync(d.slots.p, c.slots.data(), c.slots.size() * 4, cudaMemcpyHostToDevice, d.stream));
+    MOE_CUDA(cudaMemcpyAsync(d.positions.p, c.positions.data(), c.positions.size() * 4, cudaMemcpyHostToDevice, d.stream));
+    MOE_CUDA(cudaMemcpyAsync(d.xin.p, &x[static_cast<std::size_t>(4060) * kHidden], static_cast<std::size_t>(rows) * kHidden * 2,
+                             cudaMemcpyHostToDevice, d.stream));
+    if (ignis_fp8_linear(d.w.p, kQk, kHidden, d.xin.p, rows, d.qk.p, 0, d.stream) != 0) {
+      std::fprintf(stderr, "FATAL: ignis_fp8_linear: %s\n", ignis_fp8_linear_last_error());
+      std::exit(EXIT_FAILURE);
+    }
+    const int32_t max_blocks = b.max_visible / 4;
+    const std::size_t q_row = static_cast<std::size_t>(kHeads) * kHd, score_n = static_cast<std::size_t>(rows) * d.score_stride;
+    auto *q = d.q.as<__nv_bfloat16>();
+    auto *scores = d.scores.as<float>();
+    // The scores: every lane in one call, then a lane a call.
+    IX_OK(ix::prepare_queries(g, rope, d.q_norm.p, b, 0, rows, d.qk.p, q, d.stream));
+    MOE_CUDA(cudaMemsetAsync(d.scores.p, 0xFF, score_n * 4, d.stream));
+    IX_OK(ix::score(g, paged, b, 0, rows, q, max_blocks, scores, d.score_stride, d.stream));
+    MOE_CUDA(cudaStreamSynchronize(d.stream));
+    const auto together = download<uint32_t>(d.scores.p, score_n);
+    MOE_CUDA(cudaMemsetAsync(d.scores.p, 0xFF, score_n * 4, d.stream));
+    for (int l = 0; l < lanes; ++l) {
+      const int32_t first = l * c.tokens;
+      IX_OK(ix::score(g, paged, b, first, c.tokens, q + first * q_row, max_blocks, scores + static_cast<std::size_t>(first) * d.score_stride,
+                      d.score_stride, d.stream));
+    }
+    MOE_CUDA(cudaStreamSynchronize(d.stream));
+    check(download<uint32_t>(d.scores.p, score_n) == together, what + "every score row a lane's call's, bit for bit");
+    // The selection: the driver, then a lane at a time.
+    MOE_CUDA(cudaMemsetAsync(d.tok_b.p, 0x7F, static_cast<std::size_t>(rows) * kWidth * 4, d.stream));
+    fn::Selection sel{d.tok_b.as<int32_t>(), d.cnt_b.as<int32_t>()};
+    IX_OK(ix::select(g, paged, rope, d.q_norm.p, b, d.qk.p, sel, arena, d.stream));
+    MOE_CUDA(cudaMemsetAsync(d.tok_a.p, 0x7F, static_cast<std::size_t>(rows) * kWidth * 4, d.stream));
+    for (int l = 0; l < lanes; ++l) {
+      const int32_t first = l * c.tokens;
+      IX_OK(ix::prepare_queries(g, rope, d.q_norm.p, b, first, c.tokens, d.qk.p, q, d.stream));
+      IX_OK(ix::score(g, paged, b, first, c.tokens, q, max_blocks, scores, d.score_stride, d.stream));
+      IX_OK(ix::select_blocks(g, b, first, c.tokens, scores, d.score_stride, d.tok_a.as<int32_t>(), d.cnt_a.as<int32_t>(),
+                              d.stream));
+    }
+    MOE_CUDA(cudaStreamSynchronize(d.stream));
+    const auto tb = download<int32_t>(d.tok_b.p, static_cast<std::size_t>(rows) * kWidth);
+    const auto cb = download<int32_t>(d.cnt_b.p, rows);
+    check(!sel.dense && tb == download<int32_t>(d.tok_a.p, tb.size()) && cb == download<int32_t>(d.cnt_a.p, rows),
+          what + "the driver's tokens and counts a lane at a time's, bit for bit");
+    check(std::all_of(cb.begin(), cb.end(), [](int32_t n) { return n >= kBlockTopk * 4 && n <= kWidth; }),
+          what + "every row lists its selected blocks, past every visible token");
+    // The driver's launches: the queries, the score and the selection, once.
+    cudaGraph_t graph = nullptr;
+    MOE_CUDA(cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeThreadLocal));
+    const ix::Status st = ix::select(g, paged, rope, d.q_norm.p, b, d.qk.p, sel, arena, d.stream);
+    MOE_CUDA(cudaStreamEndCapture(d.stream, &graph));
+    IX_OK(st);
+    std::size_t nodes = 0;
+    MOE_CUDA(cudaGraphGetNodes(graph, nullptr, &nodes));
+    MOE_CUDA(cudaGraphDestroy(graph));
+    check(nodes == 3, what + "the driver takes three launches (got " + std::to_string(nodes) + ")");
+    std::printf("  %sscores and selection a lane at a time's, bit for bit, in three launches\n", what.c_str());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1062,6 +1147,9 @@ int main() {
     MOE_CUDA(cudaGraphExecDestroy(exec));
     MOE_CUDA(cudaGraphDestroy(graph));
   }
+
+  // GitHub #986: a verify call of every lane in one launch a stage.
+  every_lane_case(d, g, rope, arena, x0);
 
   // Both lanes' block keys against the module's, all 1025 blocks.
   for (int lane = 0; lane < 2; ++lane) {

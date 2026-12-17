@@ -19,6 +19,7 @@
 #include "qsa_sparse.h"
 
 #include "heads.h"
+#include "indexer.h"
 
 #include "../hq_decode_lean.cuh"
 #include "../pdl_launch.cuh"
@@ -294,7 +295,8 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(AttendArgs a) {
   for (int nt = 0; nt < 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0F;
 
   const int32_t slot = a.slots[row / a.tokens];
-  const int32_t *list = a.list + static_cast<size_t>(row) * a.width;
+  // GitHub #986: an indexed source lists where each key's K and V rows are in place of the key.
+  const int32_t *list = (a.kv.index != nullptr ? a.kv.index : a.list) + static_cast<size_t>(row) * a.width;
   const float scale = kLog2e / sqrtf(static_cast<float>(kHeadDim));
   pdl::wait();
   pdl::launch_dependents();
@@ -310,7 +312,8 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(AttendArgs a) {
       if (pos >= 0) {
         size_t at;
         if (a.kv.mode == KvSource::Mode::ByIndex) {
-          at = ((static_cast<size_t>(row) * a.width + (t0 + t)) * kv_heads + kvh) * kHeadDim;
+          const size_t listed = a.kv.index != nullptr ? static_cast<size_t>(pos) : static_cast<size_t>(row) * a.width + (t0 + t);
+          at = (listed * kv_heads + kvh) * kHeadDim;
         } else if (a.kv.mode == KvSource::Mode::ByPosition) {
           at = (static_cast<size_t>(pos) * kv_heads + kvh) * kHeadDim;
         } else {
@@ -2226,11 +2229,19 @@ struct HqArgs {
   // to the one-row call at its own position, and ends its residual window there.
   bool as_one_row;
   uint8_t unused1[7] = {};  // padding, written: every byte of a captured node is the call's (spec #954)
+  // listed, kShared (GitHub #986): [rows][width], which row of k / v holds row r's i-th key (decode_listed_hq).
+  int32_t *index = nullptr;
 };
 static_assert(std::has_unique_object_representations_v<HqArgs>,
               "no padding in a launch argument: every byte of a captured node is the call's");
 
-template <bool kListed>
+struct HqUnit;
+__device__ __forceinline__ HqUnit listed_unit(const HqArgs &a, int32_t row, int32_t pos, int32_t head, bool role_v);
+__device__ __forceinline__ bool same_unit(const HqArgs &a, int32_t row, int32_t other, int32_t pos);
+
+// kShared (GitHub #986, listed): a lane's later column decodes no key its first column decodes the same way, and
+// writes `index`.
+template <bool kListed, bool kShared = false>
 __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
   using namespace ninfer::ops;
   __shared__ __align__(512) __nv_bfloat16 staged[kHqUnits][kHqHeadDim];  // the lean decoder's alignment
@@ -2257,6 +2268,31 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
     if (i < a.width && i < a.counts[row]) pos = a.list[static_cast<size_t>(row) * a.width + i];
   } else if (i < a.visible) {
     pos = i;
+  }
+  if constexpr (kShared) {
+    // A warp's four units are one listed key's. A later column looks for it in its lane's first column's list,
+    // which ascends in blocks of the indexer's compress: at 32 places, then where the key's place in its block
+    // puts it in the 32 blocks from the last place at or below it. Found, and read the same way, the first
+    // column's row is the key's (pos -1: nothing decoded here).
+    static_assert(kKvHeads * 2 * 8 == 32, "a warp a listed key: two KV heads, two roles, eight lanes each");
+    const int32_t column = row % a.tokens, lead = row - column;
+    if (pos >= 0) {
+      int32_t at = row * a.width + i;
+      if (column != 0) {
+        constexpr int32_t kBlock = indexer::kCompress;
+        const int32_t *list = a.list + static_cast<size_t>(lead) * a.width;
+        const int32_t listed = a.counts[lead], reach = ((a.width + 31) / 32 + kBlock - 1) / kBlock * kBlock;
+        const bool below = lane * reach < listed && list[lane * reach] <= pos;
+        const int32_t base = (__popc(__ballot_sync(0xffffffffU, below)) - 1) * reach;
+        const int32_t j = base + lane * kBlock + (pos & (kBlock - 1));
+        const uint32_t hits = __ballot_sync(0xffffffffU, base >= 0 && j < listed && list[j] == pos);
+        if (hits != 0 && same_unit(a, row, lead, pos)) {
+          at = lead * a.width + base + (__ffs(hits) - 1) * kBlock + (pos & (kBlock - 1));
+          pos = -1;
+        }
+      }
+      if (lane == 0) a.index[static_cast<size_t>(row) * a.width + i] = at;
+    }
   }
   bool rotated_row = false;  // a rotated row waits in staged[u] for the warp's un-rotation
   bool ring_row = false;     // ... after the ring's rotation and rounding (GitHub #838)
@@ -2386,6 +2422,13 @@ __device__ __forceinline__ HqUnit listed_unit(const HqArgs &a, int32_t row, int3
   r.codes = (role_v ? a.hq.v_codes : a.hq.k_codes) + row_at * kHqRowBudgetBytes;
   r.meta = (role_v ? a.hq.v_meta : a.hq.k_meta) + row_at * kHqMetaBytes;
   return r;
+}
+
+// GitHub #986: whether rows `row` and `other` of one lane read key `pos` from the same place the same way, so
+// their decoded rows are the same bits (every KV head and role alike).
+__device__ __forceinline__ bool same_unit(const HqArgs &a, int32_t row, int32_t other, int32_t pos) {
+  const HqUnit x = listed_unit(a, row, pos, 0, false), y = listed_unit(a, other, pos, 0, false);
+  return x.src == y.src && x.codes == y.codes && x.rotated == y.rotated;
 }
 
 // GitHub #978: the listed rows decoded inside the attention. A CTA is attend_kernel's of a one-tile split: its
@@ -2638,6 +2681,9 @@ Status attend_launch(Walk walk, const Geometry &g, const KvSource &kv, const Bat
   if (kv.mode == KvSource::Mode::ByPosition && batch.lanes != 1) {
     return "sparse attention: a by-position source serves one lane";
   }
+  if (kv.index != nullptr && (kv.mode != KvSource::Mode::ByIndex || walk != Walk::PerTile || listed != nullptr)) {
+    return "sparse attention: an indexed source is a ByIndex one on the PerTile walk";
+  }
   const int32_t rows = batch.rows();
   if (rows <= 0) return nullptr;
   const int32_t splits = splits_for(g, rows, verify_launch_rows(g, batch));
@@ -2758,8 +2804,16 @@ std::size_t scratch_bytes(const Geometry &g, int32_t kv_format, int32_t rows, in
   return bytes;
 }
 
+bool shares_listed_rows(const Geometry &g, const Batch &batch) {
+  return g.q_heads == kQwen4Heads.q_heads && batch.verify != nullptr && batch.tokens > 1;
+}
+
+std::size_t listed_index_bytes(const Geometry &g, int32_t rows) {
+  return g.q_heads == kQwen4Heads.q_heads ? static_cast<size_t>(rows) * g.selection_width() * sizeof(int32_t) : 0;
+}
+
 Status decode_listed_hq(const Geometry &g, const HqSource &hq, const Batch &batch, const Selection &selection,
-                        __nv_bfloat16 *k, __nv_bfloat16 *v, KvSource *out, cudaStream_t stream) {
+                        __nv_bfloat16 *k, __nv_bfloat16 *v, KvSource *out, cudaStream_t stream, int32_t *index) {
   if (const Status st = check_hq(g, hq)) return st;
   if (selection.dense) return "sparse attention: the selection is dense";
   const int32_t rows = batch.rows();
@@ -2772,9 +2826,16 @@ Status decode_listed_hq(const Geometry &g, const HqSource &hq, const Batch &batc
   // is kept (every load's pool); Flash-Next's keep the call's plain rows until #826.
   a.as_one_row = g.q_heads == kQwen4Heads.q_heads && hq.residual_k != nullptr;
   const int32_t units = a.width * g.kv_heads * 2;
-  hq_rows_kernel<true><<<dim3((units + kHqUnits - 1) / kHqUnits, rows), kHqThreads, 0, stream>>>(a);
+  const dim3 grid((units + kHqUnits - 1) / kHqUnits, rows);
+  if (index != nullptr && shares_listed_rows(g, batch)) {
+    a.index = index;
+    hq_rows_kernel<true, true><<<grid, kHqThreads, 0, stream>>>(a);
+  } else {
+    hq_rows_kernel<true><<<grid, kHqThreads, 0, stream>>>(a);
+  }
   if (const Status st = launched("sparse attention: hq listed rows launch failed")) return st;
   *out = KvSource{k, v, nullptr, 0, g.kv_heads, KvSource::Mode::ByIndex};
+  out->index = a.index;
   return nullptr;
 }
 

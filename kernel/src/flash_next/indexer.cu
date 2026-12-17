@@ -386,7 +386,8 @@ __global__ void __launch_bounds__(kBlocksPerScoreCta)
   }
 }
 
-// GitHub #978: a verify round's score, up to kRoundScoreRows rows of one lane a tile. score_kernel<16, 4>
+// GitHub #978: a verify round's score, up to kRoundScoreRows rows of one lane a tile (`lane_rows` a tile: GitHub
+// #986, a call of every lane takes each lane's columns a tile, every_lane). score_kernel<16, 4>
 // stages a tile a 4-byte word at a time, each behind its own page lookup: 16 dependent loads of keys and as many
 // of queries a thread, which held an eight-row round's score 12 us whatever its context. This one looks each
 // key's page up once and has every 16-byte load of keys and queries in flight together, as the decode score
@@ -395,7 +396,8 @@ constexpr int32_t kRoundScoreRows = 8;
 constexpr int32_t kRoundScoreThreads = 256;
 
 __global__ void __launch_bounds__(kRoundScoreThreads)
-    score_round_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride) {
+    score_round_kernel(RowArgs r, Paged paged, const __nv_bfloat16 *q, float scale, float *scores, int32_t score_stride,
+                       int32_t lane_rows) {
   constexpr int kHeads = 4;  // check_geometry's
   constexpr int kBlocksPerThread = kRoundScoreRows * kBlocksPerScoreCta / kRoundScoreThreads;
   constexpr int kGroups = kBlocksPerScoreCta / kBlocksPerThread;
@@ -409,8 +411,8 @@ __global__ void __launch_bounds__(kRoundScoreThreads)
   __shared__ uint32_t qs[kRoundScoreRows * kQueryPitch];
   pdl::wait();
   pdl::launch_dependents();
-  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * kRoundScoreRows;
-  const int32_t tile_rows = min(kRoundScoreRows, r.rows - row0);
+  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * lane_rows;
+  const int32_t tile_rows = min(lane_rows, r.rows - row0);
   // Rows of a tile are one lane's consecutive tokens, so the last has the most blocks.
   const int32_t tile_blocks = (row_position(r, row0 + tile_rows - 1) + 1) / kCompress;
   const int32_t b0 = static_cast<int32_t>(blockIdx.x) * kBlocksPerScoreCta;
@@ -883,6 +885,14 @@ Status mma_plan(MmaPlan *out) {
 // The prompt route takes a call whose rows stay in one lane: a prompt chunk's (any width), never a
 // decode call's rows across lanes.
 bool mma_route(const Batch &batch) { return batch.indexer_mma && (batch.tokens > 1 || batch.lanes == 1); }
+
+// GitHub #986: whether rows row_begin .. row_begin + rows - 1 are every lane of a verify call of several lanes,
+// each of at most the round score's tile of columns: select() scores and selects them in one launch a stage, a
+// score tile a lane, where it took a launch a stage for each lane. The same scores and tokens.
+bool every_lane(const Batch &batch, int32_t row_begin, int32_t rows) {
+  return batch.verify != nullptr && batch.lanes > 1 && batch.tokens > 1 && batch.tokens <= kRoundScoreRows &&
+         !mma_route(batch) && row_begin == 0 && rows == batch.rows();
+}
 
 // A score's radix key: scores are >= 0, so their bits order like their values; -0 and NaN count
 // as 0.
@@ -1693,9 +1703,11 @@ Status score(const Geometry &g, const Paged &paged, const Batch &batch, int32_t 
   } else if (batch.tokens == 1) {
     score_kernel<1, 1><<<dim3(bx, rows), 64, key_bytes + q_bytes_per_row, stream>>>(r, paged, q, heads, scale,
                                                                                      scores, score_stride);
-  } else if (rows <= 2 * kRoundScoreRows && fused(Fusion::Score)) {
-    if (pdl::launch(score_round_kernel, dim3(bx, (rows + kRoundScoreRows - 1) / kRoundScoreRows), dim3(kRoundScoreThreads),
-                    0, stream, dependent, r, paged, q, scale, scores, score_stride) != cudaSuccess) {
+  } else if ((rows <= 2 * kRoundScoreRows || every_lane(batch, row_begin, rows)) && fused(Fusion::Score)) {
+    // A tile is of one lane's rows: a call of every lane takes a tile a lane.
+    const int32_t lane_rows = every_lane(batch, row_begin, rows) ? batch.tokens : kRoundScoreRows;
+    if (pdl::launch(score_round_kernel, dim3(bx, (rows + lane_rows - 1) / lane_rows), dim3(kRoundScoreThreads), 0, stream,
+                    dependent, r, paged, q, scale, scores, score_stride, lane_rows) != cudaSuccess) {
       return "indexer: score launch failed";
     }
   } else {
@@ -1763,12 +1775,16 @@ Status select(const Geometry &g, const Paged &paged, const Rope &rope, const voi
   const int32_t rows = batch.rows();
   const int32_t max_blocks = batch.max_visible / kCompress;
   auto scope = scratch.scope();
-  // Waves never straddle lanes while a lane has several tokens (a score tile shares one lane's keys).
-  const int32_t span = batch.tokens == 1 ? rows : batch.tokens;
   // GitHub #950: a wave's rows follow the card's L2, within the scratch the load reserved (its queries'
   // buffer starts at the next 256-byte boundary).
   const std::size_t used = align256(scratch.used());
-  const int32_t wave = prompt_wave_rows(g, span, max_blocks, scratch.capacity() > used ? scratch.capacity() - used : 0);
+  const std::size_t room = scratch.capacity() > used ? scratch.capacity() - used : 0;
+  // GitHub #986: a verify call's lanes in one wave where it holds them all (every_lane), a score tile a lane, each
+  // stage a programmatic dependent of the one before and the selection in one read (select_blocks' round_once).
+  // Else waves never straddle lanes while a lane has several tokens (a score tile shares one lane's keys).
+  const bool together = every_lane(batch, 0, rows) && fused(Fusion::Score) && prompt_wave_rows(g, rows, max_blocks, room) >= rows;
+  const int32_t span = batch.tokens == 1 || together ? rows : batch.tokens;
+  const int32_t wave = prompt_wave_rows(g, span, max_blocks, room);
   auto *q = static_cast<__nv_bfloat16 *>(
       scratch.alloc_bytes(static_cast<size_t>(wave) * g.indexer_heads * kHeadDim * sizeof(__nv_bfloat16)).data);
   auto *scores = static_cast<float *>(scratch.alloc_bytes(static_cast<size_t>(wave) * max_blocks * sizeof(float)).data);
@@ -1777,8 +1793,12 @@ Status select(const Geometry &g, const Paged &paged, const Rope &rope, const voi
       const int32_t begin = lane_first + t0;
       const int32_t n = span - t0 < wave ? span - t0 : wave;
       if (const Status st = prepare_queries(g, rope, q_norm, batch, begin, n, qk, q, stream)) return st;
-      if (const Status st = score(g, paged, batch, begin, n, q, max_blocks, scores, max_blocks, stream)) return st;
-      if (const Status st = select_blocks(g, batch, begin, n, scores, max_blocks, out.tokens, out.counts, stream)) {
+      if (const Status st =
+              score(g, paged, batch, begin, n, q, max_blocks, scores, max_blocks, stream, kScoreTilePlan, together)) {
+        return st;
+      }
+      if (const Status st = select_blocks(g, batch, begin, n, scores, max_blocks, out.tokens, out.counts, stream, nullptr,
+                                          together, together)) {
         return st;
       }
     }

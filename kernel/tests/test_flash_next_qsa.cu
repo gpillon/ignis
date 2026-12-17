@@ -36,7 +36,9 @@
 //               8 rows with the projections in launches of 8; with them in one launch, where the card
 //               runs the verify route (GitHub #983), within the tolerance, a row's bits the same at
 //               12 rows and at 15. Flash-Next keeps its rule until #826 (a later column reads its round's earlier
-//               columns as the call's plain rows).
+//               columns as the call's plain rows). GitHub #986: Qwen4-35B-A3B's later columns read the keys
+//               their first column decodes the same way from its rows (decode_listed_hq's index): the rows
+//               each listed key is read from, through the index, the one-row call's bit for bit.
 //   producers   (GitHub #960) prompt chunks on FP8 activations (Batch::fp8_activations) with their
 //               producers' codes -- x's given as the mix writes them, the o projection's written by the
 //               gate -- against the chunks quantizing them themselves (Batch::producer_codes off): a
@@ -1509,13 +1511,28 @@ int main() {
       src.fresh_k = d_fk->as<__nv_bfloat16>();
       src.fresh_v = d_fv->as<__nv_bfloat16>();
       sparse::KvSource out;
+      // GitHub #986: with the call's index, a lane's later columns read the rows its first column decodes.
+      DeviceBytes d_index(sparse::listed_index_bytes(g, rows) + 4);
       check(sparse::decode_listed_hq(g, src, batch, selection, d_dec_k.as<__nv_bfloat16>(), d_dec_v.as<__nv_bfloat16>(),
-                                     &out, stream) == nullptr,
+                                     &out, stream, d_index.as<int32_t>()) == nullptr,
             "one-row: the verify call's listed rows decode");
       MOE_CUDA(cudaStreamSynchronize(stream));
       const std::size_t per_row = static_cast<std::size_t>(kWidth) * qsa::kKvWidth;
       const std::vector<uint16_t> vk = download<uint16_t>(d_dec_k.p, rows * per_row);
       const std::vector<uint16_t> vv = download<uint16_t>(d_dec_v.p, rows * per_row);
+      // Where row r's i-th key's K and V rows are: its own place, or the place the index names.
+      std::vector<int32_t> where(static_cast<std::size_t>(rows) * kWidth);
+      for (std::size_t i = 0; i < where.size(); ++i) where[i] = static_cast<int32_t>(i);
+      int shared = 0;
+      if (out.index != nullptr) {
+        where = download<int32_t>(d_index.p, where.size());
+        for (int row = 0; row < rows; ++row) {
+          for (int i = 0; i < counts[row]; ++i) shared += where[static_cast<std::size_t>(row) * kWidth + i] != row * kWidth + i;
+        }
+      }
+      // Qwen4-35B-A3B's verify calls share the rows (shares_listed_rows); Flash-Next's decode every row.
+      check((out.index != nullptr) == kOneRowBits && (shared > 0) == kOneRowBits,
+            "one-row: a Qwen4-35B-A3B verify call's later columns share their first column's rows, Flash-Next's none");
       check(qsa::append(g, ka, batch, d_fk->as<__nv_bfloat16>(), d_fv->as<__nv_bfloat16>(), stream) == nullptr,
             "one-row: the verify call's rows append");
       int moved_first = 0, moved_later = 0;
@@ -1544,14 +1561,20 @@ int main() {
           MOE_CUDA(cudaStreamSynchronize(stream));
           const std::size_t n = static_cast<std::size_t>(counts[row]) * qsa::kKvWidth;
           const std::vector<uint16_t> ok = download<uint16_t>(d_dec_k.p, n), ov = download<uint16_t>(d_dec_v.p, n);
-          const bool same = std::equal(ok.begin(), ok.end(), vk.begin() + row * per_row) &&
-                            std::equal(ov.begin(), ov.end(), vv.begin() + row * per_row);
+          // Each listed key's rows as the verify call's attention reads them.
+          bool same = true;
+          for (int i = 0; i < counts[row] && same; ++i) {
+            const auto mine = static_cast<std::ptrdiff_t>(i) * qsa::kKvWidth;
+            const auto at = static_cast<std::ptrdiff_t>(where[static_cast<std::size_t>(row) * kWidth + i]) * qsa::kKvWidth;
+            same = std::equal(ok.begin() + mine, ok.begin() + mine + qsa::kKvWidth, vk.begin() + at) &&
+                   std::equal(ov.begin() + mine, ov.begin() + mine + qsa::kKvWidth, vv.begin() + at);
+          }
           (t == 0 ? moved_first : moved_later) += same ? 0 : 1;
         }
       }
       std::printf("  one-row: listed rows of a verify call of 3 lanes x %d columns: %d first-column and %d later rows "
-                  "not the one-row call's\n",
-                  T, moved_first, moved_later);
+                  "not the one-row call's; %d keys read from a first column's rows\n",
+                  T, moved_first, moved_later, shared);
       check(moved_first == 0, "one-row: a round's first column decodes its one-row call's rows");
       if (kOneRowBits) {
         check(moved_later == 0, "one-row: every later column decodes its one-row call's rows, bit for bit");
