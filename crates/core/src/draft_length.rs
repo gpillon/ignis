@@ -337,7 +337,13 @@ impl DraftLength {
     /// GitHub #986: a rule that prices its rounds by their rows (the MTP
     /// head's, [`DraftLength::price`]) divides by `P(lanes * (k + 1), longest
     /// - 1)`, the steps its chain took to draft the longest lane's drafts
-    /// counted in every window, within [`DraftLength::rows`].
+    /// counted in every window, within [`DraftLength::rows`]. Beside a lane
+    /// whose drafts are drawn ([`Proposed::drawn`]) it leaves out the longest
+    /// lane's last draft or none. That price steps up past 8 rows, so the best
+    /// window can read a later draft's chance to keep or leave out an earlier
+    /// one, which the earlier draft's own draw moved: a draft kept for what
+    /// was drawn is emitted too often. The chain went on past every draft but
+    /// the last on the chances up to it, none of which its draw moves.
     pub fn allot(&self, lanes: &[Proposed<'_>]) -> Vec<usize> {
         let every: Vec<usize> = lanes.iter().map(|lane| lane.drafts).collect();
         let longest = every.iter().copied().max().unwrap_or(0);
@@ -376,8 +382,9 @@ impl DraftLength {
             None if measured.is_empty() => 1.0 + per_row * k as f64,
             None => f64::from(measured[k - 1]),
         };
-        let (mut best, mut best_rate) = (1, 0.0);
-        for k in 1..=widest {
+        let shortest = if price.is_some() && lanes.iter().any(|lane| lane.drawn) { widest.min(longest - 1).max(1) } else { 1 };
+        let (mut best, mut best_rate) = (shortest, 0.0);
+        for k in shortest..=widest {
             let rate = tokens.iter().map(|at| at[k]).sum::<f64>() / time(k);
             if rate > best_rate {
                 (best, best_rate) = (k, rate);
@@ -401,11 +408,13 @@ impl DraftLength {
 
 /// GitHub #834: what a lane's drafter handed back for its next round, as the
 /// draft length reads it: how many drafts it proposed, and the chance it
-/// stated for each (empty where it stated none).
+/// stated for each (empty where it stated none). `drawn`: the lane samples,
+/// so the MTP head drew its drafts from its distribution (GitHub #976).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Proposed<'a> {
     pub drafts: usize,
     pub chances: &'a [f32],
+    pub drawn: bool,
 }
 
 impl Default for DraftLength {
@@ -479,7 +488,7 @@ mod tests {
     }
 
     fn lane(chances: &[f32]) -> Proposed<'_> {
-        Proposed { drafts: chances.len(), chances }
+        Proposed { drafts: chances.len(), chances, drawn: false }
     }
 
     /// A lane alone is allotted what #829's rule gives it.
@@ -490,7 +499,7 @@ mod tests {
         assert_eq!(rule.allot(&[lane(&[0.02; 7])]), [1]);
         assert_eq!(rule.allot(&[lane(&[1.0, 1.0, 1.0, 0.02, 1.0, 1.0, 1.0])]), [3]);
         assert_eq!(rule.allot(&[lane(&[0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3])]), [4]);
-        assert_eq!(rule.allot(&[Proposed { drafts: 0, chances: &[] }]), [0], "nothing proposed, nothing verified");
+        assert_eq!(rule.allot(&[Proposed { drafts: 0, chances: &[], drawn: false }]), [0], "nothing proposed, nothing verified");
     }
 
     /// Lanes together run one window, the one that commits the most tokens a
@@ -516,7 +525,7 @@ mod tests {
         let even = [0.65; 7];
         assert_eq!(rule.allot(&[lane(&even)]), [4]);
         assert_eq!(rule.allot(&[lane(&even), lane(&even)]), [3, 3]);
-        assert_eq!(rule.allot(&[Proposed { drafts: 0, chances: &[] }, lane(&even)]), [0, 2]);
+        assert_eq!(rule.allot(&[Proposed { drafts: 0, chances: &[], drawn: false }, lane(&even)]), [0, 2]);
     }
 
     /// A round past the decode route's 8 rows cost the RTX 5090 about twice a
@@ -557,7 +566,7 @@ mod tests {
 
     /// `lanes` lanes, each with these chances for its 7 drafts.
     fn every(lanes: usize, chances: &'static [f32]) -> Vec<Proposed<'static>> {
-        vec![Proposed { drafts: chances.len(), chances }; lanes]
+        vec![Proposed { drafts: chances.len(), chances, drawn: false }; lanes]
     }
 
     const SURE: [f32; 7] = [1.0; 7];
@@ -702,7 +711,7 @@ mod tests {
     #[test]
     fn at_no_cost_or_with_a_chance_unstated_lanes_verify_every_draft() {
         assert_eq!(DraftLength::new(0).allot(&[lane(&[0.02; 3]), lane(&[0.02; 2])]), [3, 2]);
-        let unstated = Proposed { drafts: 3, chances: &[] };
+        let unstated = Proposed { drafts: 3, chances: &[], drawn: false };
         assert_eq!(DraftLength::default().allot(&[unstated, lane(&[0.02; 3])]), [3, 3]);
     }
 }

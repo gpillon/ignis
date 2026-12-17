@@ -18,10 +18,10 @@
 // often than that share where the head hesitates (the finding of #976), corrected as every chance the
 // head states is (GitHub #986, mtp_length::taken). It is a function of q, NEVER
 // of the draft drawn: the length decides whether a draft's column is verified, and a column left out
-// emits a draw from p, so a length that read q(d) would emit the drafts it keeps too often. This holds where a round's
-// cost is a line in its columns and nothing else: GitHub #986 prices the head's rounds past 8 rows at
-// a base and a smaller cost a row and counts the steps the chain took, so the window at column j may
-// read a later draft's chance there.
+// emits a draw from p, so a length that read q(d) would emit the drafts it keeps too often. Nor may it
+// read a later draft's chance, which d moves: the chain goes on past draft j on the chances up to j's, and
+// the host then leaves out the last draft or none (GitHub #986, DraftLength::allot), since a price that
+// steps up past 8 rows could otherwise keep or drop column j for what came after it.
 #pragma once
 
 #include "core/arena.h"

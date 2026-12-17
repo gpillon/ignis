@@ -1974,7 +1974,15 @@ impl FlashNextEngine {
                 // GitHub #829, #834: the drafts that pay, of each lane's block, allotted
                 // across the round's lanes.
                 let keeps = draft_length.allot(
-                    &runs.iter().map(|run| Proposed { drafts: run.next_drafts.len(), chances: &run.next_chances }).collect::<Vec<_>>(),
+                    &runs
+                        .iter()
+                        .zip(&lanes)
+                        .map(|(run, lane)| Proposed {
+                            drafts: run.next_drafts.len(),
+                            chances: &run.next_chances,
+                            drawn: lane.sampling.temperature > 0.0,
+                        })
+                        .collect::<Vec<_>>(),
                 );
                 for ((&lane, run), keep) in active.iter().zip(runs).zip(keeps) {
                     let committed: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();

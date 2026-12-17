@@ -526,8 +526,17 @@ impl FlashNextLeaf {
         let draft_length = self.options.speculation.map(|s| s.draft_length()).unwrap_or(DraftLength::new(0));
         // GitHub #829, #834: the drafts that pay, of each lane's block, allotted across the
         // round's lanes: the lane's next round verifies them, and a moved lane carries them.
-        let keeps = draft_length
-            .allot(&runs.iter().map(|run| Proposed { drafts: run.next_drafts.len(), chances: &run.next_chances }).collect::<Vec<_>>());
+        let proposed: Vec<Proposed<'_>> = runs
+            .iter()
+            .zip(&verify)
+            .map(|(run, lane)| Proposed {
+                drafts: run.next_drafts.len(),
+                chances: &run.next_chances,
+                drawn: lane.sampling.temperature > 0.0,
+            })
+            .collect();
+        let keeps = draft_length.allot(&proposed);
+        drop(proposed);
         let mut out = Vec::with_capacity(runs.len());
         for ((sequence, run), keep) in sequences.iter_mut().zip(runs).zip(keeps) {
             let committed: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();

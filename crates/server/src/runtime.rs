@@ -3334,7 +3334,7 @@ mod tests {
         // The drafts a round of `lanes` hands back, the width's window, each sure: the window allotted.
         let sure = |speculation: ignis_core::speculation::FlashNextSpeculation, lanes: u32| {
             let chances = vec![1.0f32; speculation.window(lanes) as usize];
-            let proposed = vec![Proposed { drafts: chances.len(), chances: &chances }; lanes as usize];
+            let proposed = vec![Proposed { drafts: chances.len(), chances: &chances, drawn: false }; lanes as usize];
             speculation.draft_length().allot(&proposed)[0]
         };
         let dflash2 = ["--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7"];

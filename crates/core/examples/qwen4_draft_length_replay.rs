@@ -153,7 +153,7 @@ fn main() -> Result<(), String> {
                 let (mut tokens, mut micros) = (0.0f64, 0.0f64);
                 for group in &sets[kind] {
                     let proposed: Vec<Proposed<'_>> =
-                        group.iter().map(|round| Proposed { drafts: handed, chances: &round.chances[..handed] }).collect();
+                        group.iter().map(|round| Proposed { drafts: handed, chances: &round.chances[..handed], drawn: false }).collect();
                     let k = rule.allot(&proposed).into_iter().max().unwrap_or(0);
                     let window = rule.round_window(handed as u32, k, lanes as u32) as usize;
                     tokens += group.iter().map(|round| 1 + round.accepted.min(window)).sum::<usize>() as f64;

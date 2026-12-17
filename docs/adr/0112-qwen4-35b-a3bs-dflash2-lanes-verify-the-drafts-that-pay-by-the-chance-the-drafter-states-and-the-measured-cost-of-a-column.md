@@ -35,7 +35,9 @@ where the card's profile names them, the rounds measured on it at each width and
   them too sure). Its rounds are priced by their rows, a cost a row up to 8 rows and past them a base and a smaller
   cost a row (`spec.draft_wide_round_cost`, `spec.draft_wide_row_cost`), plus its chain's steps
   (`spec.draft_step_cost`): one header function on the device, its twin on the host. The round's lanes stop their chain
-  together, on the device, where a longer window would not pay. Where a round past 8 rows runs in one launch a
+  together, on the device, where a longer window would not pay. Beside a lane that samples, the host then
+  leaves out the last draft or none: past 8 rows the best window can turn on a chance an earlier draft's draw moved,
+  which would keep that draft for what was drawn and take the text off the target's distribution. Where a round past 8 rows runs in one launch a
   product (compute capability 12.0 and up, the dense matrices in FP8), a load naming no row budget takes 32 rows and
   allots within them; elsewhere 8. On the whole head (Flash-Next, or Qwen4-35B-A3B with its list off) it states no
   chance and keeps its window.
