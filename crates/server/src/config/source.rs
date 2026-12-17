@@ -482,7 +482,7 @@ fn resolve_once(sources: &Sources, family: Option<ModelFamily>, fit: Fit) -> Res
     resolver.speed_options = resolver.speed_options_switch()?;
     let mut settings = Settings::resolve(&resolver)?;
     let mut origins = resolver.origins.into_inner();
-    decide_by_card(sources, &mut settings, &mut origins);
+    decide_by_card(sources, family, &mut settings, &mut origins);
     Ok(Resolution { settings, origins, dropped: resolver.dropped.into_inner() })
 }
 
@@ -492,17 +492,39 @@ fn resolve_once(sources: &Sources, family: Option<ModelFamily>, fit: Fit) -> Res
 /// trellis prefill the dense prefill when the field is left to its default;
 /// on any card a value the build cannot run, from a default or a profile,
 /// falls back ([`super::arch::prefill_attention`],
-/// [`super::arch::prefill_linear`]). The origin of a value so decided is the
+/// [`super::arch::prefill_linear`]). GitHub #986: Qwen4-35B-A3B's MTP head,
+/// where a round past 8 rows takes its dense matrices in one launch a
+/// product ([`super::arch::wide_rounds`]), takes the widest row budget where
+/// no one named one, and its draft length allots within the budget where no
+/// one named its rows; elsewhere both keep 8. The origin of a value so decided is the
 /// card, unless the operator named it. A named value the load cannot run is
 /// refused where the config is built.
-fn decide_by_card(sources: &Sources, settings: &mut Settings, origins: &mut BTreeMap<(&'static str, &'static str), Origin>) {
+fn decide_by_card(
+    sources: &Sources,
+    family: Option<ModelFamily>,
+    settings: &mut Settings,
+    origins: &mut BTreeMap<(&'static str, &'static str), Origin>,
+) {
     use super::arch::{self, GivenBy};
+    use ignis_core::speculation::{FLASH_NEXT_DEFAULT_VERIFY_ROWS, FLASH_NEXT_MAX_VERIFY_ROWS};
     let card = sources.card.as_ref();
     let spelling = card.map_or_else(|| "this build".to_owned(), |card| format!("{} ({})", card.name, card.capability));
     let attention = &mut settings.model.prefill_attention;
     decided_by(origins, ("model", "prefill_attention"), attention, &spelling, |value, given| arch::prefill_attention(value, given, card, ""));
     let linear = &mut settings.model.prefill_linear;
     decided_by(origins, ("model", "prefill_linear"), linear, &spelling, |value, given| arch::prefill_linear(value, given, card, ""));
+    let head = settings.spec.backend.and_then(SpecChoice::backend) == Some(ignis_core::SpeculativeBackend::Mtp);
+    if family == Some(ModelFamily::Qwen4_35bA3b) && head && arch::wide_rounds(card, settings.model.dense_six_bit) {
+        let budget = &mut settings.spec.draft_rows;
+        decided_by(origins, ("spec", "draft_rows"), budget, &spelling, |value, given| {
+            Ok(if given == GivenBy::Default { Some(FLASH_NEXT_MAX_VERIFY_ROWS) } else { value })
+        });
+        let rows = settings.spec.draft_rows.filter(|&rows| rows != 0).unwrap_or(FLASH_NEXT_DEFAULT_VERIFY_ROWS);
+        let length = &mut settings.spec.draft_length_rows;
+        decided_by(origins, ("spec", "draft_length_rows"), length, &spelling, |value, given| {
+            Ok(if given == GivenBy::Default { rows } else { value })
+        });
+    }
 
     /// `value`, at `key`, replaced by what `decide` makes of it for its giver;
     /// a value the operator did not name then has the card as its origin. A

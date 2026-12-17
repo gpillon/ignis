@@ -111,33 +111,50 @@ __global__ void append_drafts_kernel(const int32_t *__restrict__ chain_tokens, i
   }
 }
 
-// One thread a lane, in a fixed order: the same chances give the same answer on every run.
-__global__ void chain_decide_kernel(MtpChain rule, const float *__restrict__ chances, int32_t lanes, int32_t width,
-                                    int32_t drafted, int32_t *__restrict__ go, int32_t *__restrict__ drafts,
-                                    float *__restrict__ chances_out, cudaGraphConditionalHandle handle,
-                                    int32_t conditional) {
-  const int32_t lane = static_cast<int32_t>(threadIdx.x);
-  bool on = false;
-  if (lane < lanes) {
-    const float *c = chances + lane * width;
-    if (drafted == 1 || go[lane] != 0) {
-      if (rule.threshold > 0.0F) {
-        float joint = 1.0F;
-        for (int32_t i = 0; i < drafted; ++i) joint = __fmul_rn(joint, c[i]);
-        on = joint >= rule.threshold;
-      } else {
-        // All `drafted` drafts taken with chance p; they commit e tokens a round of cost 1 + column *
-        // drafted + step * (drafted - 1) rounds of one draft; one more, taken with about the latest's
-        // chance, pays where p * q * cost > (column + step) * e.
-        float p = 1.0F, e = 1.0F;
-        for (int32_t i = 0; i < drafted; ++i) {
-          p = __fmul_rn(p, c[i]);
-          e = __fadd_rn(e, p);
-        }
-        const float cost = __fadd_rn(__fadd_rn(1.0F, __fmul_rn(rule.column_cost, static_cast<float>(drafted))),
-                                     __fmul_rn(rule.step_cost, static_cast<float>(drafted - 1)));
-        on = __fmul_rn(__fmul_rn(p, c[drafted - 1]), cost) > __fmul_rn(__fadd_rn(rule.column_cost, rule.step_cost), e);
-      }
+// GitHub #986: whether the round's lanes draft one more after `drafted`: whether a longer window, each
+// lane's later drafts taken as often as its last, commits more tokens a unit of round time than the
+// best window they hold. Window w carries lanes * (w + 1) rows, within the rule's; the windows held
+// cost the drafted - 1 steps the chain took, a longer one its w - 1. The lanes in order.
+__device__ bool goes_on(const MtpChain &rule, const float *chances, int32_t lanes, int32_t width, int32_t drafted) {
+  float joint[32], last[32];
+  const mtp_length::Price price = rule.price();
+  const int32_t widest = rule.rows > 0 ? min(width, rule.rows / lanes - 1) : width;
+  float tokens = static_cast<float>(lanes), best = 0.0F;
+  for (int32_t l = 0; l < lanes; ++l) joint[l] = 1.0F;
+  for (int32_t w = 1; w <= drafted; ++w) {
+    for (int32_t l = 0; l < lanes; ++l) {
+      last[l] = chances[l * width + w - 1];
+      joint[l] = __fmul_rn(joint[l], last[l]);
+      tokens = __fadd_rn(tokens, joint[l]);
+    }
+    if (w == 1 || w <= widest) {
+      best = fmaxf(best, __fdiv_rn(tokens, mtp_length::round_price(price, lanes * (w + 1), drafted - 1)));
+    }
+  }
+  for (int32_t w = drafted + 1; w <= widest; ++w) {
+    for (int32_t l = 0; l < lanes; ++l) {
+      joint[l] = __fmul_rn(joint[l], last[l]);
+      tokens = __fadd_rn(tokens, joint[l]);
+    }
+    if (__fdiv_rn(tokens, mtp_length::round_price(price, lanes * (w + 1), w - 1)) > best) return true;
+  }
+  return false;
+}
+
+// One thread, the lanes in a fixed order: the same chances give the same answer on every run. The costs'
+// rule decides for the round's lanes together, the threshold arm for each lane on its joint chance.
+__global__ void chain_decide_kernel(MtpChain rule, const float *chances, int32_t lanes, int32_t width, int32_t drafted,
+                                    int32_t *__restrict__ go, int32_t *__restrict__ drafts, float *chances_out,
+                                    cudaGraphConditionalHandle handle, int32_t conditional) {
+  const bool arm = rule.threshold > 0.0F;
+  const bool together = !arm && (drafted == 1 || go[0] != 0) && goes_on(rule, chances, lanes, width, drafted);
+  bool any = false;
+  for (int32_t lane = 0; lane < lanes; ++lane) {
+    bool on = together;
+    if (arm && (drafted == 1 || go[lane] != 0)) {
+      float joint = 1.0F;
+      for (int32_t i = 0; i < drafted; ++i) joint = __fmul_rn(joint, chances[lane * width + i]);
+      on = joint >= rule.threshold;
     }
     go[lane] = on ? 1 : 0;
     if (!on) {
@@ -146,9 +163,9 @@ __global__ void chain_decide_kernel(MtpChain rule, const float *__restrict__ cha
         chances_out[lane * width + j] = 0.0F;
       }
     }
+    any = any || on;
   }
-  const int any = __syncthreads_or(on ? 1 : 0);
-  if (conditional != 0 && threadIdx.x == 0) cudaGraphSetConditional(handle, any != 0 ? 1U : 0U);
+  if (conditional != 0) cudaGraphSetConditional(handle, any ? 1U : 0U);
 }
 
 int32_t launched(const char *what) {
@@ -362,8 +379,8 @@ int32_t chain_decide(const MtpChain &rule, const float *chances, int32_t lanes, 
                  std::to_string(width) + " drafts, or a null operand");
     return -1;
   }
-  chain_decide_kernel<<<1, 32, 0, stream>>>(rule, chances, lanes, width, drafted, go, drafts, chances_out, handle,
-                                            conditional ? 1 : 0);
+  chain_decide_kernel<<<1, 1, 0, stream>>>(rule, chances, lanes, width, drafted, go, drafts, chances_out, handle,
+                                           conditional ? 1 : 0);
   return launched("chain decide");
 }
 

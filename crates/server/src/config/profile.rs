@@ -267,7 +267,9 @@ pub const NONE_PROFILE: &str = "none";
 /// Qwen4-35B-A3B's values are measured on this card (`make bench-qwen4`, GitHub
 /// #807): 8 lanes, its whole trained context, 2,048 tokens a chunk. Its MTP head
 /// writes the recorded agent requests faster than the model's DFlash2 drafter
-/// (GitHub #817), so it stays the drafter, at the default row budget of 8.
+/// (GitHub #817), so it stays the drafter, at the default row budget (32 on
+/// this card since GitHub #986, where a round past 8 rows takes its dense
+/// matrices in one launch a product).
 /// Since the head Qwen published at `c93e56b8` (GitHub #972) it drafts up to 7
 /// tokens a round, a column and a chain step each costing 0.2 of a round
 /// (`draft_column_cost`, `draft_step_cost`): at 0.2 it wrote code 752 tok/s,
@@ -278,6 +280,9 @@ pub const NONE_PROFILE: &str = "none";
 /// and conversation, and at 0.4 its chain stops at its first draft on code;
 /// 0.25 wrote within 3% of 0.2 either way, and 0.2 stays further from the
 /// rule's step near 0.3 (`docs/findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md`).
+/// GitHub #986 prices its rounds by their rows, a row 0.2 of a round of one row,
+/// and a chain step at 0.073, the share its prototype measured and its
+/// corrected chances were fitted at.
 /// DFlash2, where named,
 /// prices its rounds at those this build measured on the card (GitHub #890,
 /// `draft_round_costs: rtx5090`); the head keeps its column cost. Under every
@@ -320,7 +325,7 @@ pub const NONE_PROFILE: &str = "none";
 ///
 /// Qwen4-35B-A3B runs on `rtxpro6000` (spec #842) at the context it was
 /// trained to, 1,048,576 tokens, 8 decode lanes, its MTP head at 7 drafts and
-/// costs of 0.2 as on the 5090 (GitHub #972), a
+/// costs of 0.2 as on the 5090 (GitHub #972; a chain step 0.073 since GitHub #986), a
 /// 2,048-token prompt chunk as on the 5090, and its vision tower on the device
 /// as every model's is there, and the context pays where its experts do not
 /// fit beside it (`vram.context_priority` 0), Flash-Next's experts (100), as
@@ -443,7 +448,8 @@ pub const NONE_PROFILE: &str = "none";
 /// here, its catalog entry stating the 12 GB class and no generation) at the
 /// context it was trained to, 1,048,576 tokens, with every expert in VRAM,
 /// and with the RTX 5090 profile's other Qwen4 values: 8 decode lanes, a
-/// 2,048-token prompt chunk, its MTP head at 7 drafts and costs of 0.2 at the
+/// 2,048-token prompt chunk, its MTP head at 7 drafts and costs of 0.2 (a
+/// chain step 0.073 since GitHub #986) at the
 /// default row budget (GitHub #972; the 5090's measured DFlash2 round costs
 /// are that card's alone), and vision
 /// on in host RAM, which takes no VRAM. They are provisional, from the
@@ -475,7 +481,7 @@ pub const NONE_PROFILE: &str = "none";
 /// 2026-12-08), recorded in
 /// `docs/findings/2026-12-09-qwen4-35b-a3b-on-12-and-16-gb-budgets-on-the-rtx-5090.md`.
 /// On both, the MTP head at 7 drafts, a row budget of 8 and costs of 0.2
-/// (GitHub #972), measured on a rented RTX 5070 Ti under the 16 GB class's
+/// (GitHub #972; a chain step 0.073 since GitHub #986), measured on a rented RTX 5070 Ti under the 16 GB class's
 /// plan and a rented RTX 3060 12 GB under the 12 GB class's
 /// (`docs/findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md`):
 /// against the 2 drafts, 5 rows and default costs before it, code 21% and 22%
@@ -515,7 +521,7 @@ pub const NONE_PROFILE: &str = "none";
 /// starting points: 2,048-token chunks, so that a lane waits less for a chunk
 /// on 48 SMs, and the 96 GB profile's drafters (the owner's call of
 /// 2026-12-13, until a Spark's numbers): Qwen4-35B-A3B's MTP head at 7 and
-/// costs of 0.2 (GitHub #972), which verifies the drafts that pay, and Flash-Next's at 3, whose head states no
+/// costs of 0.2 (GitHub #972; a chain step 0.073 since GitHub #986), which verifies the drafts that pay, and Flash-Next's at 3, whose head states no
 /// chance to choose by. On a Spark only
 /// Qwen4-35B-A3B's trellis file has run, at this chunk, context, drafter and
 /// lanes (121 tokens a second on code, 2026-12-11). No built-in profile's
@@ -549,7 +555,7 @@ const BUILT_IN: &str = r#"{
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 15, "shape_policy": "mixed" },
             "qwen38flashnext": { "decode_lanes": 3 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2, "draft_round_costs": "rtx5090" }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.073, "draft_round_costs": "rtx5090" }
         }
     },
     "rtxpro6000": {
@@ -566,7 +572,7 @@ const BUILT_IN: &str = r#"{
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
             "qwen38flashnext": { "backend": "mtp", "draft_tokens": 3, "decode_lanes": 8 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.073 }
         },
         "ngram": { "hot_bytes": "auto" }
     },
@@ -585,7 +591,7 @@ const BUILT_IN: &str = r#"{
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
             "qwen38flashnext": { "backend": "mtp", "draft_tokens": 3, "decode_lanes": 8 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.073 }
         },
         "ngram": { "hot_bytes": "auto" }
     },
@@ -603,7 +609,7 @@ const BUILT_IN: &str = r#"{
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7, "decode_lanes": 2, "draft_head": "auto" },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "draft_rows": 8, "decode_lanes": 4, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "draft_rows": 8, "decode_lanes": 4, "draft_column_cost": 0.2, "draft_step_cost": 0.073 }
         }
     },
     "rtx-12gb": {
@@ -620,7 +626,7 @@ const BUILT_IN: &str = r#"{
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "draft_rows": 8, "decode_lanes": 4, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "draft_rows": 8, "decode_lanes": 4, "draft_column_cost": 0.2, "draft_step_cost": 0.073 }
         }
     },
     "rtx-24gb": {
@@ -640,7 +646,7 @@ const BUILT_IN: &str = r#"{
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.2 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 7, "decode_lanes": 8, "draft_column_cost": 0.2, "draft_step_cost": 0.073 }
         }
     }
 }"#;
@@ -1132,7 +1138,7 @@ mod tests {
     }
 
     /// Spec #842: the 96 GB class runs Qwen4-35B-A3B at its whole context, 8
-    /// lanes, the MTP head at 7 drafts and costs of 0.2 (GitHub #972), a
+    /// lanes, the MTP head at 7 drafts and costs of 0.2 (GitHub #972; a chain step 0.073 since GitHub #986), a
     /// 2,048-token chunk and the vision tower on the device, resolved with no
     /// GPU.
     #[test]
@@ -1146,7 +1152,7 @@ mod tests {
         assert_eq!(get("spec", "decode_lanes"), "8");
         assert_eq!(get("spec", "backend"), "mtp");
         assert_eq!(get("spec", "draft_tokens"), "7");
-        assert_eq!((get("spec", "draft_column_cost"), get("spec", "draft_step_cost")), ("0.2".to_string(), "0.2".to_string()));
+        assert_eq!((get("spec", "draft_column_cost"), get("spec", "draft_step_cost")), ("0.2".to_string(), "0.073".to_string()));
         assert_eq!(get("vision", "enabled"), "true");
         assert_eq!(pro.get(field("vision", "residency").unwrap(), None).unwrap().raw, "device", "every model's, ADR 0075");
     }
@@ -1434,9 +1440,9 @@ mod tests {
     /// lanes, as the 96 GB profile's do: Qwen4-35B-A3B at most 7 tokens a
     /// round (GitHub #972, the owner's call of 2026-12-14) and Flash-Next 3.
     /// Qwen4-35B-A3B's rounds choose how many of them to verify: its draft
-    /// vocabulary is on, which states each draft's chance, and a column and a
-    /// chain step cost 0.2 of a round each, which that chance is weighed
-    /// against.
+    /// vocabulary is on, which states each draft's chance, and a column costs
+    /// 0.2 of a round and a chain step 0.073 (GitHub #986), which that chance
+    /// is weighed against.
     #[test]
     fn the_dgx_spark_profile_drafts_with_the_expert_models_mtp_heads() {
         use super::super::source::{resolve_settings, Fit, Sources};
@@ -1454,7 +1460,7 @@ mod tests {
         assert_eq!((qwen4.backend, qwen4.draft_tokens, qwen4.decode_lanes), (mtp, Some(7), Some(8)));
         assert!(qwen4.draft_vocab, "the head states a chance for each draft");
         assert!(DraftLength::new(qwen4.draft_column_cost).chooses(), "a column costs, so a round verifies the drafts that pay");
-        assert_eq!((qwen4.draft_column_cost, qwen4.draft_step_cost), (200, 200));
+        assert_eq!((qwen4.draft_column_cost, qwen4.draft_step_cost), (200, 73));
     }
 
     #[test]

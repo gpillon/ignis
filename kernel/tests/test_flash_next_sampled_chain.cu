@@ -5,8 +5,9 @@
 //   draft is the host's walk of the same functions (kernel/src/sampled_draft.cuh), which the CPU
 //   suite's reference and oracle hold: the pick and the kept q, at every step, whether the call's rows
 //   are every column's or each lane's one.
-// - Its stated chance is the square root of the head's, whatever was drawn.
-// - A greedy lane's picks and chances are the head's best and its share, bit for bit what the head's
+// - Its stated chance is stated from the square root of the head's, whatever was drawn (GitHub #986:
+//   as the share of such drafts a round takes, mtp_length::taken).
+// - A greedy lane's picks and chances are the head's best and its share's, bit for bit what the head's
 //   own selection of the same row states for a lane beside it.
 // - Over many positions the drafts fall as q says.
 // - The accept is handed each lane's own row of q, or one-hot on its draft where the host names none.
@@ -14,6 +15,7 @@
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/draft_vocab.h"
+#include "flash_next/mtp_length.h"
 #include "flash_next/sampled_chain.h"
 #include "flash_next/verify.h"
 #include "ignis_seq_internal.h"
@@ -161,7 +163,7 @@ int main() {
         const int32_t l = every_column ? row / kColumns : row;
         const std::string name = "row " + std::to_string(row) + " of " + std::to_string(n) + " draft " + std::to_string(step);
         const bool greedy = !(configs[l].temperature > 0.0F);
-        const float chance = greedy ? share[row] : std::sqrt(share[row]);
+        const float chance = ignis::flash_next::mtp_length::taken(greedy ? share[row] : std::sqrt(share[row]));
         check(std::fabs(stated[row] - chance) < 1e-4F * chance, name + ": its chance, " + std::to_string(stated[row]));
         if (greedy) {
           check(got[row] == best[row][0], name + ": a greedy lane's pick is the head's best");

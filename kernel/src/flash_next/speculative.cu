@@ -209,11 +209,11 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
     return -1;
   }
   const std::size_t stack_bytes = static_cast<std::size_t>(lanes) * fn.g.residual_width() * 2;
-  // GitHub #833: a lane alone stops its chain where its drafts stop paying (fn.mtp_chain): before
-  // each step the decision, on the device, and the step a conditional node of the commit graph,
-  // captured on the chain's own stream; eagerly the step runs and a stopped lane appends nothing.
-  // Two lanes or more draft the width's window every round, as before.
-  const bool stops = stated && fn.mtp_chain.stops() && lanes == 1;
+  // GitHub #833: the chain stops where its drafts stop paying (fn.mtp_chain): before each step the
+  // decision, on the device, and the step a conditional node of the commit graph, captured on the
+  // chain's own stream; eagerly the step runs and a stopped lane appends nothing. GitHub #986: the
+  // round's lanes together, as a lane alone.
+  const bool stops = stated && fn.mtp_chain.stops();
   auto *go = stops ? static_cast<int32_t *>(state.chain_go->p) : nullptr;
   const auto chain_step = [&](int32_t step, cudaStream_t on) {
     Batch chain;

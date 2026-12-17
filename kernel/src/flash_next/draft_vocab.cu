@@ -258,11 +258,11 @@ __device__ __forceinline__ float best_chance(const Mass *__restrict__ row, int32
   return all.sum > 0.0F ? 1.0F / all.sum : 0.0F;
 }
 
-// Row t's chance into chances[t].
+// Row t's chance into chances[t] (GitHub #986: as sampled_chain::stated states it).
 __global__ void chance_kernel(const Mass *__restrict__ mass, int32_t parts, float *__restrict__ chances) {
   const std::size_t t = blockIdx.x;
   const float chance = best_chance(mass + t * parts, parts);
-  if (threadIdx.x == 0) chances[t] = chance;
+  if (threadIdx.x == 0) chances[t] = sampled_chain::stated(chance, false);
 }
 
 // GitHub #976: chance_kernel, then the draft of a lane that samples, drawn from its row's candidates.

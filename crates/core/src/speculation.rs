@@ -271,7 +271,7 @@ pub fn flash_next_window_within(window: u32, drafted: u32, mtp: bool, room: u64)
     }
 }
 
-pub use crate::draft_length::{DraftLength, DraftRoundCosts, Proposed, RoundCosts};
+pub use crate::draft_length::{DraftLength, DraftRoundCosts, Proposed, RoundCosts, RowCosts, RowPrice};
 
 /// A Flash-Next load's speculation (spec flash-next/07): its backend
 /// ([`SpeculativeBackend::Mtp`], [`SpeculativeBackend::VerifyOnly`] for a
@@ -292,6 +292,8 @@ pub struct FlashNextSpeculation {
     draft_context: bool,
     draft_length: DraftLength,
     chain_step_cost_milli: u32,
+    wide_round_cost_milli: u32,
+    wide_row_cost_milli: u32,
     chain_threshold_milli: u32,
     draft_rule: DraftRule,
     drafter_sampling: DrafterSampling,
@@ -328,17 +330,32 @@ pub const MTP_DRAFT_LENGTH_GRAPH_WINDOW_BYTES: u64 = 3 << 20;
 /// about 0.24 ms (#833's profiler spans had 4.2 and 0.28).
 pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 50;
 
+/// GitHub #986: what a verify round of Qwen4-35B-A3B's MTP head past 8 rows
+/// costs, in thousandths of a round of one row: a base and each of its rows
+/// ([`crate::draft_length::RowPrice`]). Measured on the prototype on the RTX
+/// 5090 with the NVFP4 file, rounds of one to eight lanes timed by their rows
+/// with every product past 8 rows in one launch: 2.4 + 0.6 ms a row up to 8
+/// rows, 6.9 + 0.21 ms a row past them, of a one-row round's 3.0 ms.
+pub const MTP_WIDE_ROUND_COST_MILLI: u32 = 2300;
+/// See [`MTP_WIDE_ROUND_COST_MILLI`]: each row of such a round.
+pub const MTP_WIDE_ROW_COST_MILLI: u32 = 70;
+
 /// GitHub #833: how a verify round's commit stops the MTP head's chain, as
-/// the leaf takes it (`ignis_model_load_options::mtp_chain_*`): a lane alone
-/// drafts one more token while the drafts it made so far pay for another's
-/// column and chain step, at these shares of a round with one draft; a
-/// positive `threshold` is a measurement's arm, a threshold rule on the
+/// the leaf takes it (`ignis_model_load_options::mtp_chain_*`): the lanes
+/// draft one more token together while a longer window would commit more
+/// tokens a unit of round time than the best they hold (GitHub #986), the
+/// round priced by its rows at these shares of a round of one row
+/// ([`crate::draft_length::RowPrice`]), within `rows` rows; a positive
+/// `threshold` is a measurement's arm, a threshold rule on each lane's
 /// drafts' joint chance. All 0 drafts the whole window.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MtpChain {
     pub column_cost: f32,
     pub step_cost: f32,
     pub threshold: f32,
+    pub wide_cost: f32,
+    pub wide_row_cost: f32,
+    pub rows: u32,
 }
 
 impl FlashNextSpeculation {
@@ -365,6 +382,8 @@ impl FlashNextSpeculation {
             draft_context: false,
             draft_length: DraftLength::default(),
             chain_step_cost_milli: MTP_CHAIN_STEP_COST_MILLI,
+            wide_round_cost_milli: MTP_WIDE_ROUND_COST_MILLI,
+            wide_row_cost_milli: MTP_WIDE_ROW_COST_MILLI,
             chain_threshold_milli: 0,
             draft_rule: DraftRule::Fixed,
             drafter_sampling: DrafterSampling {
@@ -398,6 +417,13 @@ impl FlashNextSpeculation {
         Self { chain_step_cost_milli: milli, ..self }
     }
 
+    /// GitHub #986: this speculation with its MTP head's rounds past 8 rows
+    /// at `round_milli` thousandths of a round of one row and `row_milli` a
+    /// row ([`MTP_WIDE_ROUND_COST_MILLI`], [`MTP_WIDE_ROW_COST_MILLI`]).
+    pub fn with_wide_costs(self, round_milli: u32, row_milli: u32) -> Self {
+        Self { wide_round_cost_milli: round_milli, wide_row_cost_milli: row_milli, ..self }
+    }
+
     /// GitHub #833: a measurement's arm, which the server never names: the
     /// head's chain cut where its drafts' chances multiply below `milli`
     /// thousandths (a threshold rule), in place of the costs. 0 is the costs'
@@ -408,9 +434,10 @@ impl FlashNextSpeculation {
 
     /// GitHub #833: how this load's commit stops the MTP head's chain: on a
     /// draft vocabulary, whose head states each draft's chance, at the draft
-    /// length's column cost and the chain step's (or the arm's cut); drafting
-    /// the whole window ([`MtpChain::default`]) on the whole head, under any
-    /// other backend and with the draft length off.
+    /// length's price, the very floats its allotment prices a round at
+    /// (GitHub #986), within its rows (or the arm's cut); drafting the whole
+    /// window ([`MtpChain::default`]) on the whole head, under any other
+    /// backend and with the draft length off.
     pub fn mtp_chain(&self) -> MtpChain {
         if self.backend != SpeculativeBackend::Mtp || self.draft_vocab.is_none() {
             return MtpChain::default();
@@ -419,13 +446,16 @@ impl FlashNextSpeculation {
             return MtpChain { threshold: self.chain_threshold_milli as f32 / 1000.0, ..MtpChain::default() };
         }
         let length = self.draft_length();
-        if !length.chooses() {
+        let Some(price) = length.price().filter(|_| length.chooses()) else {
             return MtpChain::default();
-        }
+        };
         MtpChain {
-            column_cost: length.column_cost_milli() as f32 / 1000.0,
-            step_cost: self.chain_step_cost_milli as f32 / 1000.0,
+            column_cost: price.row,
+            step_cost: price.step,
             threshold: 0.0,
+            wide_cost: price.wide,
+            wide_row_cost: price.wide_row,
+            rows: length.rows(),
         }
     }
 
@@ -440,9 +470,18 @@ impl FlashNextSpeculation {
     /// The draft length rule this load's rounds run: [`DraftLength`]'s off
     /// (every round at the width's window) but where the drafter states a
     /// chance for each draft: a DFlash2 drafter's selector, and GitHub #833
-    /// an MTP head scoring a draft vocabulary, its pick's share of the rows.
+    /// an MTP head scoring a draft vocabulary, its pick's share of the rows,
+    /// whose rounds are priced by their rows (GitHub #986).
     pub fn draft_length(&self) -> DraftLength {
-        if self.narrow_rounds() { self.draft_length } else { DraftLength::new(0) }
+        match self.backend {
+            _ if !self.narrow_rounds() => DraftLength::new(0),
+            SpeculativeBackend::Mtp => self.draft_length.with_row_costs(Some(RowCosts {
+                wide_milli: self.wide_round_cost_milli,
+                wide_row_milli: self.wide_row_cost_milli,
+                step_milli: self.chain_step_cost_milli,
+            })),
+            SpeculativeBackend::Dflash2 | SpeculativeBackend::VerifyOnly => self.draft_length,
+        }
     }
 
     /// Whether this load's drafter states a chance for each draft, so that
@@ -1445,7 +1484,13 @@ mod tests {
     fn an_mtp_head_on_a_draft_vocabulary_chooses_its_draft_length() {
         let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
         let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).unwrap();
-        assert_eq!(mtp.with_draft_vocab(Some(list)).draft_length(), DraftLength::default());
+        // GitHub #986: its rounds priced by their rows, at the measured costs past 8 rows and its chain's step.
+        let by_rows = RowCosts { wide_milli: MTP_WIDE_ROUND_COST_MILLI, wide_row_milli: MTP_WIDE_ROW_COST_MILLI, step_milli: MTP_CHAIN_STEP_COST_MILLI };
+        assert_eq!(mtp.with_draft_vocab(Some(list)).draft_length(), DraftLength::default().with_row_costs(Some(by_rows)));
+        assert_eq!(mtp.with_draft_vocab(Some(list)).with_wide_costs(2000, 50).with_chain_step_cost(73).draft_length().price(),
+            Some(RowPrice { row: 0.075, wide: 2.0, wide_row: 0.05, step: 0.073 }));
+        let dflash2 = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).unwrap().with_draft_vocab(Some(list));
+        assert_eq!(dflash2.draft_length(), DraftLength::default(), "DFlash2 keeps the column cost");
         assert!(!mtp.draft_length().chooses(), "the whole head keeps its window");
         assert!(!mtp.with_draft_vocab(Some(list)).with_draft_length(DraftLength::new(0)).draft_length().chooses());
         let fake = FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, 3, 0).unwrap().with_draft_vocab(Some(list));
@@ -1485,23 +1530,28 @@ mod tests {
     }
 
     /// GitHub #833: an MTP head on a draft vocabulary stops its chain where
-    /// its drafts stop paying, at the draft length's column cost and the
-    /// measured cost of a chain step; at a column cost of 0 (every draft
-    /// verified, as before) and on the whole head it drafts the window every
-    /// round. A threshold rule on the joint chance is a measurement's arm
-    /// beside it, on the same list alone.
+    /// its drafts stop paying, at the draft length's price (GitHub #986: its
+    /// column cost, the measured costs past 8 rows and of a chain step, the
+    /// floats its allotment prices a round at) within its rows; at a column
+    /// cost of 0 (every draft verified, as before) and on the whole head it
+    /// drafts the window every round. A threshold rule on the joint chance is
+    /// a measurement's arm beside it, on the same list alone.
     #[test]
     fn an_mtp_head_on_a_draft_vocabulary_stops_its_chain_where_its_drafts_stop_paying() {
         let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
         let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).unwrap();
         let listed = mtp.with_draft_vocab(Some(list));
-        assert_eq!(listed.mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0 });
-        assert_eq!(listed.with_chain_step_cost(0).mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.0, threshold: 0.0 });
+        let chain = MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0, wide_cost: 2.3, wide_row_cost: 0.07, rows: 8 };
+        assert_eq!(listed.mtp_chain(), chain);
+        assert_eq!(listed.with_chain_step_cost(0).mtp_chain(), MtpChain { step_cost: 0.0, ..chain });
+        assert_eq!(listed.with_wide_costs(2000, 100).mtp_chain(), MtpChain { wide_cost: 2.0, wide_row_cost: 0.1, ..chain });
         assert_eq!(listed.with_draft_length(DraftLength::new(0)).mtp_chain(), MtpChain::default(), "every draft verified");
-        // GitHub #869: the rows a round is allotted within are the host's; the chain's stop reads the costs alone.
-        assert_eq!(listed.with_draft_length(DraftLength::default().with_rows(16)).mtp_chain(), listed.mtp_chain());
+        // GitHub #869, #986: within the rows a round is allotted within, as the host's allotment.
+        assert_eq!(listed.with_draft_length(DraftLength::default().with_rows(32)).mtp_chain(), MtpChain { rows: 32, ..chain });
+        let price = listed.draft_length().price().unwrap();
+        assert_eq!((chain.column_cost, chain.wide_cost, chain.wide_row_cost, chain.step_cost), (price.row, price.wide, price.wide_row, price.step));
         assert_eq!(mtp.mtp_chain(), MtpChain::default(), "the whole head states no chance");
-        assert_eq!(listed.with_chain_threshold(350).mtp_chain(), MtpChain { column_cost: 0.0, step_cost: 0.0, threshold: 0.35 });
+        assert_eq!(listed.with_chain_threshold(350).mtp_chain(), MtpChain { threshold: 0.35, ..MtpChain::default() });
         assert_eq!(mtp.with_chain_threshold(350).mtp_chain(), MtpChain::default(), "no list, no cut");
         let dflash2 = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).unwrap().with_draft_vocab(Some(list));
         assert_eq!(dflash2.mtp_chain(), MtpChain::default(), "DFlash2 proposes its whole block");

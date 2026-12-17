@@ -110,6 +110,7 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
 // softmax share of the rows the call scored: 1 / sum_j exp(logit_j - best), over the list (and the
 // filled context rows, or every row in the whole mode), in a fixed order, so the same logits state
 // the same chance on every run. The MTP head states it for each draft; the ids are top's either way.
+// GitHub #986: stated as the share of such drafts a round takes (sampled_chain.cuh's `stated`).
 //
 // GitHub #976: with `draw` too (k 1, `chances` and no `values`), a row of a lane that samples gives
 // the draft drawn from its kMaxTop best and the chance a drawn draft states (sampled_chain.h), in the

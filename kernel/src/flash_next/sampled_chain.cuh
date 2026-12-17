@@ -3,6 +3,7 @@
 // is kernel/src/sampled_draft.cuh's.
 #pragma once
 
+#include "mtp_length.h"
 #include "sampled_chain.h"
 
 #include "../sampled_draft.cuh"
@@ -16,6 +17,13 @@ __device__ __forceinline__ bool samples(const Draw &d, int32_t t) {
   return d.configs[d.every_column ? t / d.columns : t].temperature > 0.0F;
 }
 
+// GitHub #986: the chance a draft states, `share` its head's best's: on a lane that samples its square
+// root, then the share of such drafts a round takes (mtp_length::taken). The one place the head's
+// chances are made, so the chain's stop and the host's allotment read them as they are.
+__device__ __forceinline__ float stated(float share, bool sampled) {
+  return mtp_length::taken(sampled ? sqrtf(share) : share);
+}
+
 // One thread a row: the chance row `t` states, `share` the head's best's, and, in the row a sampling
 // lane drafts from, its draft into picks[t] and its q kept for the accept. `ids` and `scores`: the row's
 // kCandidates candidates and their logits in any order that is the same on every run, an absent one -1
@@ -23,10 +31,10 @@ __device__ __forceinline__ bool samples(const Draw &d, int32_t t) {
 __device__ __forceinline__ void draw_row(const Draw &d, int32_t t, float share, const int32_t *ids, const float *scores,
                                          int32_t *picks, float *chances) {
   if (!samples(d, t)) {
-    chances[t] = share;
+    chances[t] = stated(share, false);
     return;
   }
-  chances[t] = sqrtf(share);
+  chances[t] = stated(share, true);
   const int32_t lane = d.every_column ? t / d.columns : t;
   if (d.every_column && t % d.columns != d.commit[lane] - 1) return;
   const ninfer::ops::SamplingConfig cfg = d.configs[lane];

@@ -2737,6 +2737,80 @@ fn the_draft_step_cost_parses_from_zero_to_one() {
     }
 }
 
+/// GitHub #986: Qwen4-35B-A3B's MTP head prices a round past 8 rows at a
+/// base and a cost a row, the measured ones unless named, the base 0 to 10
+/// and the row 0 to 1 in thousandths, draft settings the other models'
+/// drafters ignore; the help names the defaults.
+#[test]
+fn the_wide_round_costs_parse_and_default_to_the_measured_ones() {
+    use ignis_core::speculation::{MTP_WIDE_ROUND_COST_MILLI, MTP_WIDE_ROW_COST_MILLI};
+    let costs = |flags: &[&str]| {
+        let config = config(flags).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        (config.draft_wide_round_cost, config.draft_wide_row_cost)
+    };
+    assert_eq!(costs(&[]), (MTP_WIDE_ROUND_COST_MILLI, MTP_WIDE_ROW_COST_MILLI));
+    assert_eq!(costs(&[]), (2300, 70));
+    assert_eq!(costs(&["--spec-draft-wide-round-cost", "4.5", "--spec-draft-wide-row-cost", "0.1"]), (4500, 100));
+    assert_eq!(costs(&["--qwen435ba3b-spec-draft-wide-round-cost", "0"]), (0, 70));
+    for (flag, raw) in [("--spec-draft-wide-round-cost", "10.5"), ("--spec-draft-wide-round-cost", "-1"), ("--spec-draft-wide-row-cost", "1.5"), ("--spec-draft-wide-row-cost", "dear")] {
+        let err = refused(&["--spec-backend", "mtp", "--spec-draft-tokens", "3", flag, raw]);
+        assert!(err.contains(flag) && err.contains(raw), "{err}");
+    }
+    let round = help_block("--spec-draft-wide-round-cost");
+    assert!(round.contains("IGNIS_SPEC_DRAFT_WIDE_ROUND_COST") && round.contains("default: 2.3"), "{round}");
+    let row = help_block("--spec-draft-wide-row-cost");
+    assert!(row.contains("IGNIS_SPEC_DRAFT_WIDE_ROW_COST") && row.contains("default: 0.07"), "{row}");
+    assert!(schema::field("spec", "draft_wide_round_cost").unwrap().is_draft_setting());
+    assert!(schema::field("spec", "draft_wide_row_cost").unwrap().is_draft_setting());
+}
+
+/// GitHub #986: where a round past 8 rows takes its dense matrices in one
+/// launch a product -- a card that runs the sm_120a set, the matrices in FP8
+/// -- Qwen4-35B-A3B's MTP head with no row budget named takes 32 rows, its
+/// draft length allotting within them, the card the origin of both; a budget
+/// a profile or the operator names is kept, and so are the rows the operator
+/// names for the draft length. On an RTX 30 or RTX 40 card, with the matrices
+/// in six bits (by its field or the speed options' switch), under DFlash2 and
+/// on Flash-Next, nothing changes: 8 rows. With no card read, nothing either.
+/// And the budget reaches the load's speculation, which sizes its rounds.
+#[test]
+fn qwen4s_mtp_head_takes_32_rows_where_a_wide_round_runs_in_one_launch_a_product() {
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let blackwell = profile::Card::blackwell(32 << 30);
+    let rows = |flags: &[&str], card: &profile::Card, family| {
+        let fitted = on_card(flags, card.clone()).unwrap().for_family(family).unwrap();
+        (fitted.draft_rows, fitted.draft_length_rows)
+    };
+    assert_eq!(rows(&[], &blackwell, qwen4), (Some(32), 32));
+    let fitted = on_card(&[], blackwell.clone()).unwrap();
+    let resolution = source::resolve_settings(fitted.basis.sources(), Some(qwen4), source::Fit::Start).unwrap();
+    for name in ["draft_rows", "draft_length_rows"] {
+        assert_eq!(resolution.origin("spec", name).map(|origin| origin.source), Some(source::Source::Card), "{name}");
+    }
+    let shape = crate::runtime::EngineShape::from(&fitted.for_family(qwen4).unwrap()).for_family(qwen4);
+    let present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let speculation = crate::runtime::flash_next_speculation(&shape, present).unwrap().unwrap();
+    let speculation = crate::runtime::flash_next_draft_vocab(speculation, &shape, "qwen4-35b-a3b", 248_320).unwrap();
+    assert_eq!((speculation.row_budget(), speculation.window(4), speculation.window(8), speculation.decode_rows(8)), (32, 7, 3, 32));
+    assert_eq!(speculation.draft_length().rows(), 32);
+    // Named budgets and rows are kept.
+    assert_eq!(rows(&["--qwen435ba3b-spec-draft-rows", "16"], &blackwell, qwen4), (Some(16), 16));
+    assert_eq!(rows(&["--spec-draft-rows", "0"], &blackwell, qwen4), (Some(0), 8));
+    assert_eq!(rows(&["--spec-draft-length-rows", "8"], &blackwell, qwen4), (Some(32), 8));
+    assert_eq!(rows(&[], &profile::Card::blackwell(16 << 30), qwen4), (Some(8), 8), "rtx-16gb names 8");
+    // Elsewhere, 8.
+    for card in [card_of(24.0, "NVIDIA GeForce RTX 3090", (8, 6), "86;120a"), card_of(24.0, "NVIDIA GeForce RTX 4090", (8, 9), "86;120a")] {
+        assert_eq!(rows(&[], &card, qwen4), (None, 8), "{card:?}");
+    }
+    assert_eq!(rows(&["--model-dense-six-bit", "true"], &blackwell, qwen4), (None, 8), "six bits");
+    assert_eq!(rows(&["--speed-options", "on"], &blackwell, qwen4), (None, 8), "six bits by the switch");
+    let dflash2 = ["--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7"];
+    assert_eq!(rows(&dflash2, &blackwell, qwen4), (None, 8), "DFlash2");
+    assert_eq!(rows(&[], &blackwell, ModelFamily::FlashNext).1, 8, "Flash-Next");
+    let unread = on_card(&["--profile", "rtx5090"], profile::Card::Absent).unwrap();
+    assert_eq!(unread.for_family(qwen4).unwrap().draft_rows, None, "no card read");
+}
+
 /// GitHub #869: the rows Qwen4-35B-A3B's draft length allots a round within
 /// read 2 to the widest row budget, 8 unless named, a value outside refused
 /// naming the flag; the help names the default.
@@ -6120,14 +6194,17 @@ fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
         let started = on_card(&[], card.clone()).unwrap();
         assert_eq!(started.basis.sources().profile_name, "rtx-24gb", "{card:?}");
         let fitted = started.for_family(qwen4).unwrap_or_else(|e| panic!("{card:?}: {e}"));
-        assert_eq!((fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.draft_rows), (1_048_576, 2048, Some(8), None), "{card:?}");
+        // GitHub #986: a row budget of 32 where a round past 8 rows runs in one launch a product.
+        let wide = arch::wide_rounds(card.reading(), false);
+        let rows = wide.then_some(32);
+        assert_eq!((fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.draft_rows), (1_048_576, 2048, Some(8), rows), "{card:?}");
         assert_eq!((fitted.speculation, fitted.draft_round_costs), (head, DraftRoundCosts::Linear), "{card:?}");
-        assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 200), "{card:?}: GitHub #972's costs");
+        assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 73), "{card:?}: GitHub #972's column cost, #986's step");
         assert_eq!(fitted.vision.map(|v| v.residency()), Some(VisionResidency::Host), "{card:?}");
         assert_eq!(fitted.vram, VramMode::Derived { headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES }, "{card:?}");
         assert_eq!(
-            (fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
-            (rtx5090.max_context, rtx5090.prefill_chunk, rtx5090.decode_lanes, rtx5090.draft_rows, rtx5090.speculation),
+            (fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.speculation),
+            (rtx5090.max_context, rtx5090.prefill_chunk, rtx5090.decode_lanes, rtx5090.speculation),
             "the 5090's: {card:?}"
         );
         assert_eq!(
@@ -6210,7 +6287,7 @@ fn qwen4_35b_a3b_runs_offloaded_on_16_and_12gb_cards_of_every_generation() {
                 (context, (chunk, solo), Some(4), Some(8), head),
                 "{card:?}"
             );
-            assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 200), "{card:?}: GitHub #972's costs");
+            assert_eq!((fitted.draft_column_cost, fitted.draft_step_cost), (200, 73), "{card:?}: GitHub #972's column cost, #986's step");
             assert_eq!((fitted.prefill_chunk_solo_wait, fitted.prefill_solo_wait_ms), (fallback, wait_ms), "{card:?}");
             let shape = crate::runtime::EngineShape::from(&fitted).for_family(qwen4);
             assert_eq!(shape.solo_widths(qwen4), widths, "{card:?}: the widths the load tries");
@@ -6629,8 +6706,8 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 /// `dgx-spark` and `rtx-24gb` as it does, and `rtx-16gb` and `rtx-12gb` at 4
 /// lanes and a row budget of 8 written out: every built-in profile at 7
 /// drafts and costs of 0.2 since Qwen's updated head (GitHub #972, measured
-/// on the RTX 5090 and on rented RTX 5070 Ti and RTX 3060 cards), and none
-/// with no profile.
+/// on the RTX 5090 and on rented RTX 5070 Ti and RTX 3060 cards), a chain
+/// step 0.073 since GitHub #986, and none with no profile.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
@@ -6642,8 +6719,9 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
         assert_eq!(started(&[]).speculation, head(7), "{name}");
-        assert_eq!(started(&[]).draft_rows, matches!(name.as_str(), "rtx-16gb" | "rtx-12gb").then_some(8), "{name}");
-        assert_eq!((started(&[]).draft_column_cost, started(&[]).draft_step_cost), (200, 200), "{name}");
+        // GitHub #986: the RTX 5090 these tests read takes 32 rows where no profile names a budget.
+        assert_eq!(started(&[]).draft_rows, Some(if matches!(name.as_str(), "rtx-16gb" | "rtx-12gb") { 8 } else { 32 }), "{name}");
+        assert_eq!((started(&[]).draft_column_cost, started(&[]).draft_step_cost), (200, 73), "{name}");
         // A backend named for every model keeps the profile's window for the head.
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(7), "{name}");
         let own = started(&["--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-tokens", "3", "--qwen435ba3b-spec-draft-rows", "6"]);
@@ -6654,7 +6732,7 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
     assert_eq!((measured.max_context, measured.prefill_chunk), (1_048_576, 2048));
     assert!(config(&["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "off"]).for_family(qwen4).unwrap().speculation_off);
     let flash_nexts = config(&["--profile", "rtx5090", "--qwen38flashnext-spec-draft-rows", "6"]);
-    assert_eq!(flash_nexts.for_family(qwen4).unwrap().draft_rows, None, "Flash-Next's rows are its own");
+    assert_eq!(flash_nexts.for_family(qwen4).unwrap().draft_rows, Some(32), "Flash-Next's rows are its own");
     let err = config(&["--spec-backend", "mtp", "--spec-draft-tokens", "0"]).for_family(qwen4).expect_err("the head drafts 1..=7").0;
     assert!(err.contains("--spec-draft-tokens 0") && err.contains("Qwen4-35B-A3B's MTP head drafts 1..=7"), "{err}");
 }

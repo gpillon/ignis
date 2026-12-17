@@ -1458,13 +1458,23 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
   }
   // GitHub #833: the head's chain stops where its drafts stop paying, read from the chances its
   // draft vocabulary states: a rule without them is refused.
+  // GitHub #986: priced by its rows, within the rule's.
+  static_assert(mtp_length::kNarrowRows == static_cast<int32_t>(verify::kDefaultRows), "a round's one-launch rows");
   if (options != nullptr) {
-    const mtp::MtpChain chain{options->mtp_chain_column_cost, options->mtp_chain_step_cost, options->mtp_chain_threshold};
-    for (const float v : {chain.column_cost, chain.step_cost, chain.threshold}) {
+    const mtp::MtpChain chain{options->mtp_chain_column_cost,   options->mtp_chain_step_cost,
+                              options->mtp_chain_threshold,     options->mtp_chain_wide_cost,
+                              options->mtp_chain_wide_row_cost, static_cast<int32_t>(options->mtp_chain_rows)};
+    for (const float v : {chain.column_cost, chain.step_cost, chain.threshold, chain.wide_cost, chain.wide_row_cost}) {
       if (!std::isfinite(v) || v < 0.0F) {
-        *error = "mtp_chain_column_cost, mtp_chain_step_cost and mtp_chain_threshold are finite and not negative";
+        *error = "mtp_chain_column_cost, mtp_chain_step_cost, mtp_chain_threshold, mtp_chain_wide_cost and "
+                 "mtp_chain_wide_row_cost are finite and not negative";
         return nullptr;
       }
+    }
+    if (options->mtp_chain_rows > verify::kMaxRows) {
+      *error = "mtp_chain_rows " + std::to_string(options->mtp_chain_rows) + ": 0 or at most " +
+               std::to_string(verify::kMaxRows);
+      return nullptr;
     }
     if (chain.stops() && (fn->speculative_backend != IGNIS_SPECULATIVE_MTP || fn->draft_vocab_ids.empty())) {
       *error = "an MTP chain's stop reads the chances a draft vocabulary's head states: it needs the MTP head on one";

@@ -11,8 +11,9 @@
 //! after its prompt, `--lanes` texts at a time. `--cost` is the draft length's
 //! column cost (`spec.draft_column_cost`; 0, the default, verifies every
 //! draft the head made, as before the rule); `--step` the chain step's cost
-//! (`spec.draft_step_cost`, the measured one by default), at which a lane
-//! alone stops the head's chain; `--threshold` the measurement's arm in its
+//! (`spec.draft_step_cost`, the measured one by default), at which the
+//! round's lanes stop the head's chain (GitHub #986: together, its rounds
+//! priced by their rows); `--threshold` the measurement's arm in its
 //! place, a threshold rule on the drafts' joint chance. Each lane's round goes to
 //! `<out>/rounds.csv`: the drafts it verified, how many it committed, the
 //! drafts the head handed its next round and their stated chances (with
