@@ -76,6 +76,9 @@ namespace {
 namespace gd = ninfer::ops::detail::gated_delta_net;
 
 constexpr int32_t kMaxTokens = IGNIS_FP8_GEMV_MAX_TOKENS;
+// PROTOTYPE: the verify form past a GEMV's 8 tokens, at 14 and 16 (7 and 8 lanes of 2 columns):
+// 2 rows x 16 tokens are a warp's 32 lanes.
+constexpr bool wide_rows(int32_t rows) { return rows == 14 || rows == 16; }
 constexpr int32_t kThreads = 256;
 constexpr int64_t kStateFloats = static_cast<int64_t>(kHeadDim) * kHeadDim;
 
@@ -767,6 +770,10 @@ ProjKernel proj_paired(bool fused, int32_t rows, bool f6) {
 template <class M>
 ProjKernel proj_paired_verify(int32_t rows, bool f6) {
   if constexpr (kSixBit<M>) {
+    if (rows == 14) return proj_paired_kernel<M, true, 14, true>;
+    if (rows == 16) return proj_paired_kernel<M, true, 16, true>;
+  }
+  if constexpr (kSixBit<M>) {
     if (f6) {
     switch (rows) {
     case 2: return proj_paired_f6_kernel<M, true, 2, true>;
@@ -792,6 +799,10 @@ ProjKernel proj_paired_verify(int32_t rows, bool f6) {
 
 template <class M>
 OutKernel out_paired(int32_t rows, bool f6) {
+  if constexpr (kSixBit<M>) {
+    if (rows == 14) return out_paired_kernel<M, 14>;
+    if (rows == 16) return out_paired_kernel<M, 16>;
+  }
   if constexpr (kSixBit<M>) {
     if (f6) {
     switch (rows) {
@@ -1086,7 +1097,9 @@ bool verify_chain_admits(const Geometry &g, const GdnWeights &w, const Batch &ba
          record != nullptr && record->valid_columns != nullptr && record->gdn_key != nullptr &&
          record->gdn_value != nullptr && record->gdn_gate != nullptr && record->gdn_conv != nullptr &&
          batch.tokens >= kMinRecordColumns && batch.lanes >= 1 && batch.lanes <= kMaxLanes &&
-         batch.rows() <= kMaxTokens && batch.rows() <= record->rows && batch.slots != nullptr && w.conv != nullptr &&
+         (batch.rows() <= kMaxTokens || (wide_rows(batch.rows()) && batch.tokens <= kMaxTokens && model_shaped<Qwen4Dims>(g, w) &&
+                                         w.in_proj_qkv.format == WeightFormat::Fp8RowScale)) &&
+         batch.rows() <= record->rows && batch.slots != nullptr && w.conv != nullptr &&
          w.a_log != nullptr && w.dt_bias != nullptr && w.norm != nullptr;
 }
 

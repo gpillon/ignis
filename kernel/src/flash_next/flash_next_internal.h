@@ -387,6 +387,11 @@ int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *co
 // past them, the same bits either way; with `launch_rows`, any rows in launches of at most that
 // many (GitHub #838). GitHub #881: `format` F6RowScale, segments in the six-bit form
 // (ignis_f6_linear_grouped). 0, or -1 with fn_set_error. [linear.cu]
+// PROTOTYPE, throwaway: IGNIS_PROTO_WIDE, bit 0 the verify rows past 8 of the dense matrices in one launch
+// on the BF16 tensor cores, bit 1 those of the NVFP4 experts in one. [linear.cu]
+int32_t proto_wide_mode();
+extern "C" int32_t ignis_fp8_proto_verify(const ignis_fp8_segment *segments, uint32_t count, const void *up, uint32_t cols,
+                                          const void *x, uint32_t tokens, uint32_t tok, uint32_t y_f32, void *stream);
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
                           cudaStream_t stream, int32_t launch_rows = 0,
                           WeightFormat format = WeightFormat::Fp8RowScale);

@@ -64,6 +64,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <string>
 
@@ -362,6 +364,16 @@ void read_fp8_route_switches() {
   (void)g_fp8_f6_loader.read();
 }
 
+int32_t proto_wide_mode() {
+  static const int32_t mode = [] {
+    const std::string v = process_environment("IGNIS_PROTO_WIDE");
+    const int32_t m = v.empty() ? 0 : std::atoi(v.c_str());
+    std::fprintf(stderr, "PROTOTYPE: IGNIS_PROTO_WIDE=%d\n", m);
+    return m;
+  }();
+  return mode;
+}
+
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows, bool fp8_activations,
                   const Fp8Activations *codes) {
@@ -369,6 +381,14 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
   if (w.data == nullptr || x == nullptr || y == nullptr || rows <= 0 || w.rows <= 0 || w.cols <= 0) {
     fn_set_error("fn_linear: null operand or empty shape");
     return -1;
+  }
+  if (launch_rows > 0 && rows > launch_rows && (proto_wide_mode() & 1) != 0 && w.format == WeightFormat::Fp8RowScale) {
+    const ignis_fp8_segment s{w.data, static_cast<uint32_t>(w.rows), y};
+    if (ignis_fp8_proto_verify(&s, 1, nullptr, static_cast<uint32_t>(w.cols), x, static_cast<uint32_t>(rows), 16, y_f32 ? 1U : 0U, stream) != 0) {
+      fn_set_error("proto verify [" + std::to_string(w.rows) + "," + std::to_string(w.cols) + "]");
+      return -1;
+    }
+    return 0;
   }
   if (launch_rows > 0 && rows > launch_rows) {
     const auto x_row = static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16);
@@ -427,6 +447,13 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
                           cudaStream_t stream, int32_t launch_rows, WeightFormat format) {
+  if (launch_rows > 0 && rows > launch_rows && (proto_wide_mode() & 1) != 0 && format == WeightFormat::Fp8RowScale) {
+    if (ignis_fp8_proto_verify(segments, count, nullptr, static_cast<uint32_t>(cols), x, static_cast<uint32_t>(rows), 16, 0, stream) != 0) {
+      fn_set_error("proto verify, " + std::to_string(count) + " segments of " + std::to_string(cols));
+      return -1;
+    }
+    return 0;
+  }
   if (launch_rows > 0 && rows > launch_rows) {
     constexpr uint32_t kMaxSegments = 8;
     if (count > kMaxSegments) {

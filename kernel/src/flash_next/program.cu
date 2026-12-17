@@ -741,6 +741,17 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     const int32_t shared_rc = run_beside(
         fn.shared_branch, stream,
         [&](cudaStream_t side) {
+          // PROTOTYPE: a verify call's rows past 8 in one launch a product.
+          if (launch > 0 && (proto_wide_mode() & 1) != 0 && !layer.moe.shared_f6) {
+            const auto inter = static_cast<uint32_t>(g.shared_intermediate), hidden = static_cast<uint32_t>(g.hidden);
+            const ignis_fp8_segment gate{layer.moe.shared_gate, inter, fn.shared_h->p}, down{layer.moe.shared_down, hidden, shared};
+            if (ignis_fp8_proto_verify(&gate, 1, layer.moe.shared_up, hidden, x, static_cast<uint32_t>(rows), 16, 0, side) != 0 ||
+                ignis_fp8_proto_verify(&down, 1, nullptr, inter, fn.shared_h->p, static_cast<uint32_t>(rows), 16, 1, side) != 0) {
+              branch_error = "proto verify, the shared expert";
+              return -1;
+            }
+            return 0;
+          }
           const int32_t step = launch > 0 ? launch : rows;
           for (int32_t first = 0; first < rows; first += step) {
             const auto at = static_cast<std::size_t>(first);
@@ -912,6 +923,20 @@ void advance_frontiers(ignis_seq *seq, uint32_t tokens) {
 
 namespace {
 
+// PROTOTYPE: the wide experts' list, zeroed once outside any capture (proto_prepare, at the load).
+extern "C" size_t ignis_moe_proto_wide_scratch(void);
+extern "C" int32_t ignis_moe_proto_wide(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                        const struct ignis_moe_slot *slots, void *scratch, int64_t *acc, int32_t blocks,
+                                        void *stream);
+void *g_proto_scratch = nullptr;
+void proto_prepare() {
+  if ((proto_wide_mode() & 2) == 0 || g_proto_scratch != nullptr) return;
+  if (cudaMalloc(&g_proto_scratch, ignis_moe_proto_wide_scratch()) != cudaSuccess ||
+      cudaMemset(g_proto_scratch, 0, ignis_moe_proto_wide_scratch()) != cudaSuccess) {
+    throw std::runtime_error("PROTOTYPE: no memory for the wide experts' list");
+  }
+}
+
 // A decode route's entry (ignis_moe_experts_decode's arguments), trellis's or NVFP4's.
 using DecodeEntry = int32_t (*)(const void *, uint32_t, const int32_t *, const float *, const ignis_moe_slot *,
                                 const ignis_moe_workspace *, int64_t *, void *);
@@ -954,6 +979,9 @@ int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t row
     case IGNIS_MOE_FORMAT_NVFP4:
       // Decode and verify rows on the tensor-core kernel (GitHub #849), held to #847's reference
       // ignis_moe_nvfp4_experts_decode by test_moe_nvfp4_decode.
+      if (decode && rows > workspace.decode_tokens && rows <= 64 && (proto_wide_mode() & 2) != 0 && g_proto_scratch != nullptr) {
+        return ignis_moe_proto_wide(x, rows, ids, weights, slots, g_proto_scratch, acc, 4, stream);
+      }
       if (decode) {
         return decode_in_launches(ignis_moe_nvfp4_experts_decode_mma, x, rows, ids, weights, slots, workspace, acc,
                                   stream);
@@ -1640,6 +1668,7 @@ int32_t carve_solo(ignis_model &model, FlashNextModel &fn, uint32_t width, cudaS
 }
 
 int32_t finish_load(ignis_model &model, std::string *error) {
+  proto_prepare();  // PROTOTYPE
   FlashNextModel &fn = *model.flash_next;
   const Geometry &g = fn.g;
   const ignis_moe_geometry moe = g.moe();

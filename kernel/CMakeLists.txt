@@ -387,7 +387,7 @@ set(IGNIS_KERNEL_SM120A_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hq_decode_attention_ws.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hq_decode_onepass_ws.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill_swiglu.cu
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/fp8_linear_tiled.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/fp8_linear_tiled.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/fp8_verify_proto.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/flash_next/hc_prefill.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/flash_next/hc_prompt8_fp8.cu
 )
@@ -395,7 +395,7 @@ list(LENGTH IGNIS_KERNEL_SRCS kernel_sources)
 list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${IGNIS_KERNEL_SM120A_SRCS})
 list(LENGTH IGNIS_KERNEL_SRCS kernel_sources_left)
 math(EXPR kernel_sources_moved "${kernel_sources} - ${kernel_sources_left}")
-if(NOT kernel_sources_moved EQUAL 10)
+if(NOT kernel_sources_moved EQUAL 11)
   message(FATAL_ERROR "the sm_120a set's ten sources are not all under kernel/src (${kernel_sources_moved} found)")
 endif()
 add_library(ignis_kernel_sm120a OBJECT ${IGNIS_KERNEL_SM120A_SRCS})
@@ -419,13 +419,13 @@ add_library(ignis_kernel_moe_qwen4 OBJECT
 # decode route on the BF16 ones (GitHub #849): Qwen4-35B-A3B's alone, on Blackwell alone, so never
 # in Flash-Next's set above.
 list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_mma.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_mma.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_wide_proto.cu)
 add_library(ignis_kernel_moe_qwen4_sm120a OBJECT
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_cluster.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_staged.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_mma.cu
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_wide_proto.cu)
 set_target_properties(ignis_kernel_moe_qwen4_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 foreach(lib IN ITEMS ignis_kernel_moe_qwen4 ignis_kernel_moe_qwen4_sm120a)
   target_compile_definitions(${lib} PRIVATE IGNIS_MOE_SET_QWEN4_35B_A3B)

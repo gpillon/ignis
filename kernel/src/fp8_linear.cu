@@ -375,6 +375,9 @@ int sized_chunks(uint32_t cols, int mode) {
 // (ignis_fp8_linear_set_dependent: the tests' and the bench's other form). The form's grid is held to
 // the device's SM count (launch_plan.h paired_gemv_warps_per_cta).
 std::atomic<bool> g_sized_dependent{true};
+// PROTOTYPE: calls of 14 and 16 tokens on the sized form (ignis_fp8_proto_wide).
+std::atomic<int> g_proto_wide{0};
+bool proto_wide(uint32_t tokens) { return g_proto_wide.load(std::memory_order_relaxed) != 0 && (tokens == 14 || tokens == 16); }
 
 template <int MODE, int TOK, int WARP_TOK = TOK>
 cudaError_t launch_sized_tok(int chunks, dim3 grid, dim3 block, bool dependent, cudaStream_t st,
@@ -406,6 +409,20 @@ cudaError_t launch_sized(int tokens, int chunks, cudaStream_t st, const __nv_bfl
       ignis::launch_plan::paired_gemv_shape(card, s.first[s.count] / kPairRows, cols, tokens);
   const dim3 grid(static_cast<unsigned>(shape.ctas)), block(static_cast<unsigned>(shape.warps_per_cta * 32));
   const bool split = shape.warp_tokens < tokens;
+  // PROTOTYPE: mode 2 takes one warp a pair at every call, 1 the launch plan's shape.
+  if (tokens > kGemvMaxTokens) {
+    const bool one = !split || g_proto_wide.load(std::memory_order_relaxed) == 2;
+    const int pairs = s.first[s.count] / kPairRows;
+    const int warps = one ? ignis::launch_plan::paired_gemv_warps_per_cta(card, pairs) : shape.warps_per_cta;
+    const dim3 g(static_cast<unsigned>(one ? (pairs + warps - 1) / warps : shape.ctas)), b(static_cast<unsigned>(warps * 32));
+    const bool dep = g_sized_dependent.load(std::memory_order_relaxed);
+    if (tokens == 14) {
+      return one ? launch_sized_tok<MODE, 14>(chunks, g, b, dep, st, x, cols, s, up, y_f32)
+                 : launch_sized_tok<MODE, 14, 7>(chunks, g, b, dep, st, x, cols, s, up, y_f32);
+    }
+    return one ? launch_sized_tok<MODE, 16>(chunks, g, b, dep, st, x, cols, s, up, y_f32)
+               : launch_sized_tok<MODE, 16, 8>(chunks, g, b, dep, st, x, cols, s, up, y_f32);
+  }
   const bool dependent = g_sized_dependent.load(std::memory_order_relaxed);
   cudaError_t err = cudaSuccess;
   switch (tokens) {
@@ -819,7 +836,7 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
                uint32_t tokens, void *y, uint32_t y_f32, cudaStream_t s, bool one_row = false, bool portable = false) {
   if (require_fp8_prepared(op) != 0) return -1;
   const __nv_bfloat16 *xb = static_cast<const __nv_bfloat16 *>(x);
-  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens) && y_f32 != static_cast<uint32_t>(kGemvAdd) && !one_row) {
+  if ((tokens <= static_cast<uint32_t>(kGemvMaxTokens) || proto_wide(tokens)) && y_f32 != static_cast<uint32_t>(kGemvAdd) && !one_row) {
     // GitHub #819: the paired form wherever it takes the columns; the residual add keeps the
     // one-row form, which measured faster there (GitHub #678).
     const int chunks = sized_chunks(cols, MODE);
@@ -886,7 +903,7 @@ int32_t grouped_segments(const char *op, const ignis_fp8_segment *segments, uint
   if (count == 0 || count > IGNIS_FP8_MAX_SEGMENTS) {
     return fail(std::string(op) + ": 1.." + std::to_string(IGNIS_FP8_MAX_SEGMENTS) + " segments");
   }
-  if (tokens == 0 || tokens > static_cast<uint32_t>(kGemvMaxTokens)) {
+  if (tokens == 0 || (tokens > static_cast<uint32_t>(kGemvMaxTokens) && !proto_wide(tokens))) {
     return fail(std::string(op) + ": the GEMV route's 1.." + std::to_string(kGemvMaxTokens) + " tokens");
   }
   if (reinterpret_cast<uintptr_t>(x) & 15) return fail(std::string(op) + ": x must be 16-byte aligned");
@@ -986,6 +1003,8 @@ extern "C" int32_t ignis_fp8_linear_grouped_paired(const ignis_fp8_segment *segm
 }
 
 extern "C" uint64_t ignis_fp8_linear_paired_launches(void) { return g_paired_launches.load(std::memory_order_relaxed); }
+
+extern "C" void ignis_fp8_proto_wide(int32_t mode) { g_proto_wide.store(mode, std::memory_order_relaxed); }
 
 extern "C" void ignis_fp8_linear_set_dependent(int32_t on) {
   g_sized_dependent.store(on != 0, std::memory_order_relaxed);

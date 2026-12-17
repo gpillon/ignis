@@ -18,7 +18,12 @@
 
 #include <cuda_runtime.h>
 
+extern "C" void ignis_fp8_proto_wide(int32_t mode);  // PROTOTYPE
+extern "C" int32_t ignis_fp8_proto_verify(const ignis_fp8_segment *segments, uint32_t count, const void *up, uint32_t cols,
+                                          const void *x, uint32_t tokens, uint32_t tok, uint32_t y_f32, void *stream);
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -82,6 +87,8 @@ Weights make(int count, int rows, int cols, uint32_t seed) {
   return w;
 }
 
+std::function<void(int)> g_call;  // the kind's call, for the comparison
+int g_layers = 0;
 bool g_f6 = false;  // GitHub #881: the payloads rewritten to the six-bit form
 
 // The bytes a call reads: the codes (the form's 25 of every 32 under `f6`) and the scales.
@@ -96,6 +103,8 @@ double round_us(const Weights &w, double graph) { return graph * w.count / stati
 // `call(l)` for every layer, captured in one graph and replayed: the median time of one pass, us.
 // Replays 0: layer 0's call once, eagerly, untimed (a profiler's run: one launch a kind).
 double graph_us(int layers, int replays, cudaStream_t stream, const std::function<void(int)> &call) {
+  g_call = call;
+  g_layers = layers;
   if (replays == 0) {
     call(0);
     MOE_CUDA(cudaStreamSynchronize(stream));
@@ -139,24 +148,84 @@ void rewrite(Weights &w) {
   for (DeviceBytes &d : w.layer) check(ignis_f6_rewrite(d.p, w.rows, w.cols, nullptr), "rewrite");
 }
 
+// PROTOTYPE: a call past 8 tokens in launches of 8, as the served round's (#838).
+uint32_t g_piece = 0;   // the rows a launch, 0: all
+uint32_t g_new = 0;     // the verify prototype, its tokens a warp
+bool g_mma = false;     // the prompt route's 16-bit tensor-core forms
+template <class Call>
+int32_t pieces(uint32_t tokens, Call call) {
+  if (g_piece == 0) return call(0u, tokens);
+  for (uint32_t t = 0; t < tokens; t += g_piece) {
+    if (const int32_t rc = call(t, std::min(g_piece, tokens - t)); rc != 0) return rc;
+  }
+  return 0;
+}
+const void *off(const void *p, size_t bytes) { return static_cast<const uint8_t *>(p) + bytes; }
+void *off(void *p, size_t bytes) { return static_cast<uint8_t *>(p) + bytes; }
+
 // One linear of the kind, on the form under `f6`.
 int32_t linear(const void *weight, uint32_t rows, uint32_t cols, const void *x, uint32_t tokens, void *y, uint32_t y_f32,
                cudaStream_t stream) {
-  if (!g_f6) return ignis_fp8_linear(weight, rows, cols, x, tokens, y, y_f32, stream);
+  if (g_new != 0) {
+    const ignis_fp8_segment s{weight, rows, y};
+    return ignis_fp8_proto_verify(&s, 1, nullptr, cols, x, tokens, g_new, y_f32, stream);
+  }
+  if (!g_f6) {
+    return pieces(tokens, [&](uint32_t t, uint32_t n) {
+      return ignis_fp8_linear(weight, rows, cols, off(x, size_t{t} * cols * 2), n, off(y, size_t{t} * rows * (y_f32 ? 4 : 2)), y_f32, stream);
+    });
+  }
   const ignis_fp8_segment s{weight, rows, y};
   return ignis_f6_linear_grouped(&s, 1, cols, x, tokens, y_f32, stream);
 }
 
 int32_t grouped(const ignis_fp8_segment *s, uint32_t count, uint32_t cols, const void *x, uint32_t tokens,
                 cudaStream_t stream) {
-  return g_f6 ? ignis_f6_linear_grouped(s, count, cols, x, tokens, 0, stream)
-              : ignis_fp8_linear_grouped_paired(s, count, cols, x, tokens, 0, stream);
+  if (g_new != 0) return ignis_fp8_proto_verify(s, count, nullptr, cols, x, tokens, g_new, 0, stream);
+  if (g_f6) return ignis_f6_linear_grouped(s, count, cols, x, tokens, 0, stream);
+  return pieces(tokens, [&](uint32_t t, uint32_t n) {
+    ignis_fp8_segment at[4];
+    for (uint32_t i = 0; i < count; ++i) at[i] = ignis_fp8_segment{s[i].weight, s[i].rows, off(s[i].y, size_t{t} * s[i].rows * 2)};
+    if (g_mma) return ignis_fp8_linear_segments(at, count, cols, off(x, size_t{t} * cols * 2), n, stream);
+    return ignis_fp8_linear_grouped_paired(at, count, cols, off(x, size_t{t} * cols * 2), n, 0, stream);
+  });
 }
 
 double g_total_us = 0, g_total_bytes = 0;
 bool g_timed = true;  // false: the profiler's run, nothing timed
 
+std::vector<const DeviceBytes *> g_outs;  // PROTOTYPE: digested after every kind
 void report(const char *name, double us, double bytes) {
+  // PROTOTYPE: this form's last output against the served launches of 8 on the same weights, as the rms of
+  // the difference over the output's, in parts a million.
+  const bool f32 = std::string(name) == "shared down";
+  const auto read = [&] {
+    std::vector<float> v;
+    for (const DeviceBytes *o : g_outs) {
+      if (f32) {
+        for (const float f : download<float>(o->p, o->bytes / 4)) v.push_back(f);
+      } else {
+        for (const uint16_t b : download<uint16_t>(o->p, o->bytes / 2)) v.push_back(bf16_to_f32(b));
+      }
+      MOE_CUDA(cudaMemset(o->p, 0, o->bytes));
+    }
+    MOE_CUDA(cudaDeviceSynchronize());
+    return v;
+  };
+  const std::vector<float> got = read();
+  const uint32_t piece = g_piece, was_new = g_new;
+  const bool mma = g_mma;
+  g_piece = 8, g_new = 0, g_mma = false;
+  g_call(g_layers - 1);
+  MOE_CUDA(cudaDeviceSynchronize());
+  const std::vector<float> want = read();
+  g_piece = piece, g_new = was_new, g_mma = mma;
+  double diff = 0, sum = 0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    diff += (double(got[i]) - want[i]) * (double(got[i]) - want[i]);
+    sum += double(want[i]) * want[i];
+  }
+  std::printf("  %16.3f", 1e6 * std::sqrt(diff / sum));
   if (!g_timed) {
     std::printf("  %-28s launched once, not timed\n", name);
     return;
@@ -175,11 +244,18 @@ int main(int argc, char **argv) {
   const int replays = argc > 3 ? std::atoi(argv[3]) : 20;
   const bool plain = argc > 4 && std::string(argv[4]) == "plain";
   g_f6 = argc > 4 && std::string(argv[4]) == "f6";
+  // PROTOTYPE: 14 or 16 rows: `split` (launches of 8), `wide` (the plan's shape), `wide1` (one warp a pair).
+  const std::string form = argc > 4 ? argv[4] : "";
+  const bool proto = form == "split" || form == "wide" || form == "wide1" || form == "mma" || form == "new16" || form == "new32";
+  g_new = form == "new16" ? 16 : form == "new32" ? 32 : 0;
+  g_piece = form == "split" ? 8 : form == "mma" || g_new != 0 ? 0 : proto ? 16 : 0;
+  g_mma = form == "mma";
+  ignis_fp8_proto_wide(form == "wide" ? 1 : form == "wide1" ? 2 : 0);
   const Model *m = nullptr;
   for (const Model &c : kModels) {
     if (want == c.name) m = &c;
   }
-  if (m == nullptr || rows < 1 || rows > IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 || (argc > 4 && !plain && !g_f6)) {
+  if (m == nullptr || rows < 1 || rows > (proto ? 64 : IGNIS_FP8_GEMV_MAX_TOKENS) || replays < 0 || (argc > 4 && !plain && !g_f6 && !proto)) {
     std::fprintf(stderr, "usage: %s [qwen4-35b-a3b|flash-next] [rows 1..%d] [replays] [plain|f6]\n", argv[0],
                  IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
@@ -206,8 +282,20 @@ int main(int argc, char **argv) {
   const int widest = std::max({m->conv_channels, m->q_width, m->vocab});
   DeviceBytes x(static_cast<size_t>(rows) * std::max(H, m->value_width) * 2);
   DeviceBytes y0(static_cast<size_t>(rows) * widest * 4), y1(y0.bytes), y2(y0.bytes), y3(y0.bytes);
-  MOE_CUDA(cudaMemset(x.p, 0x3C, x.bytes));
+  {
+    std::vector<uint16_t> host(x.bytes / 2);
+    uint32_t h = 12345;
+    for (uint16_t &v : host) {
+      h = h * 1664525u + 1013904223u;
+      v = static_cast<uint16_t>(((h >> 16) & 0x807F) | (0x3F80 - ((h >> 7 & 7u) + (h >> 11 & 7u)) * 0x80));  // +-[2^-14, 2)
+    }
+    MOE_CUDA(cudaMemcpy(x.p, host.data(), x.bytes, cudaMemcpyHostToDevice));
+  }
 
+  for (const DeviceBytes *o : {&y0, &y1, &y2, &y3}) {
+    MOE_CUDA(cudaMemset(o->p, 0, o->bytes));
+    g_outs.push_back(o);
+  }
   std::printf("%s, %d row(s) a call, %d replays, the sized GEMV %s%s\n", m->name, rows, replays,
               plain ? "launched plainly" : "a dependent", g_f6 ? ", the six-bit form" : "");
   auto seg = [&](const Weights &w, int l, DeviceBytes &y) {
@@ -232,7 +320,14 @@ int main(int argc, char **argv) {
          })), bytes_of(ix));
   report("shared gate|up (SwiGLU)", round_us(sg, graph_us(static_cast<int>(sg.layer.size()), replays, stream, [&](int l) {
            check(g_f6 ? ignis_f6_linear_swiglu(sg.layer[l].p, su.layer[l].p, m->shared, H, x.p, rows, y0.p, stream)
-                      : ignis_fp8_linear_swiglu(sg.layer[l].p, su.layer[l].p, m->shared, H, x.p, rows, y0.p, stream),
+                : g_new != 0 ? [&] {
+                    const ignis_fp8_segment sw{sg.layer[l].p, static_cast<uint32_t>(m->shared), y0.p};
+                    return ignis_fp8_proto_verify(&sw, 1, su.layer[l].p, H, x.p, rows, g_new, 0, stream);
+                  }()
+                      : pieces(rows, [&](uint32_t t, uint32_t n) {
+                          return ignis_fp8_linear_swiglu(sg.layer[l].p, su.layer[l].p, m->shared, H, off(x.p, size_t{t} * H * 2), n,
+                                                         off(y0.p, size_t{t} * m->shared * 2), stream);
+                        }),
                  "swiglu");
          })), bytes_of(sg) + bytes_of(su));
   report("shared down", round_us(sd, graph_us(static_cast<int>(sd.layer.size()), replays, stream, [&](int l) {

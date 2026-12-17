@@ -1133,6 +1133,10 @@ set_target_properties(ignis_kernel_moe_split_producer_bench PROPERTIES CUDA_ARCH
 # GitHub #849: Qwen4-35B-A3B's NVFP4 decode kernel against the trellis one on one layer's real
 # records of each file and real routing, per call, from the DRAM and from the L2. A tool and NOT a
 # CTest; timing wants the card to itself.
+add_executable(ignis_kernel_proto_wide_moe_bench bench_proto_wide_moe.cu)
+target_compile_definitions(ignis_kernel_proto_wide_moe_bench PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_include_directories(ignis_kernel_proto_wide_moe_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_proto_wide_moe_bench PRIVATE ignis_kernel ignis_vendor)
 add_executable(ignis_kernel_moe_nvfp4_decode_bench bench_moe_nvfp4_decode.cu)
 target_compile_definitions(ignis_kernel_moe_nvfp4_decode_bench PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_include_directories(ignis_kernel_moe_nvfp4_decode_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
@@ -1277,6 +1281,10 @@ add_executable(ignis_kernel_prefill_graph_launch_bench bench_prefill_graph_launc
 target_link_libraries(ignis_kernel_prefill_graph_launch_bench PRIVATE CUDA::cudart)
 # The GDN and the QSA attention layer at one model's geometry, timed, with a digest of their bits
 # (GitHub #799): a tool, NOT a CTest.
+add_executable(ignis_kernel_proto_wide_gdn_bench bench_proto_wide_gdn.cu)
+target_include_directories(ignis_kernel_proto_wide_gdn_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_proto_wide_gdn_bench PRIVATE ignis_kernel ignis_vendor)
 add_executable(ignis_kernel_flash_next_layers_bench bench_flash_next_layers.cu)
 target_include_directories(ignis_kernel_flash_next_layers_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
