@@ -13,7 +13,7 @@
 //            FP8 GEMV's (ignis_fp8_linear_grouped_paired, ignis_fp8_linear_swiglu) on the payload
 //            ignis_f6_to_fp8 writes, the kernel the form's replaces; within the fp32 accumulation
 //            bound of the fp64 product of the host oracle's values; and each token's output at
-//            every call width that token's alone (ADR 0056: a round's width moves no bit).
+//            every call width that token's alone (ADR 0056: up to 8 rows a round's width moves no bit).
 //   refusals columns the form does not take, an odd row count, 9 tokens.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.

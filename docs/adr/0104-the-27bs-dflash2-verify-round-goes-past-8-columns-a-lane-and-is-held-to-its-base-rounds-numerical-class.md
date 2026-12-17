@@ -65,7 +65,7 @@ rows' widest gap, the one ratio measured above its margin.
 - **A rule a replay proposed** (enter after two full rounds, leave after two short ones): served and refuted. It kept
   the JSON answer's gain and lost greedy code's and the agent turn's.
 - **Bit-exactness to the base round**: 16-column kernels in the 8-column round's reduction order everywhere a route
-  switches at 8, the wider kernels ADR 0056 rejects, a kernel redesign for a seam that is a tolerance on the base
+  switches at 8, as ADR 0056 rejects them for the dense matrices, a kernel redesign for a seam that is a tolerance on the base
   round already.
 - **The extended round held to a plain decode by a bound of its own**: the base round fails ADR 0056's bounds on this
   model, so any such bound would be set by the base round and say nothing the class comparison does not.

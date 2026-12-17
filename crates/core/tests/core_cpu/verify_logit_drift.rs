@@ -6,9 +6,21 @@ use crate::logit_drift;
 
 use logit_drift::{
     acceptance_within_band, argmax, bf16, bf16_ulp, budget_acceptance_within_band, commit_follows_argmax, log_prob,
-    near_tie_route, row_drift, within, Divergence, LaneCommit, NearTieRoute, PromptExperts, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS,
-    PICK_GAP_ULPS, TOLERANCE_ULPS,
+    near_tie_route, past_isolated_rows, row_drift, within, Divergence, LaneCommit, NearTieRoute, PromptExperts, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS,
+    PICK_GAP_ULPS, QWEN4_ISOLATED_ROWS, TOLERANCE_ULPS,
 };
+
+/// GitHub #983: rows outside the drift rule pass while they are a small share
+/// of the cell's, and stand together, every one named, past it.
+#[test]
+fn isolated_rows_pass_and_more_of_them_stand() {
+    let rows = |n: usize| (0..n).map(|i| format!("row {i}")).collect::<Vec<_>>();
+    assert_eq!(past_isolated_rows(rows(3), 120, QWEN4_ISOLATED_ROWS), Vec::<String>::new(), "3 of 120 is the share");
+    assert_eq!(past_isolated_rows(rows(4), 120, QWEN4_ISOLATED_ROWS), rows(4), "4 of 120 is past it");
+    assert_eq!(past_isolated_rows(rows(1), 120, 0.0), rows(1), "no share, no isolated row");
+    assert_eq!(past_isolated_rows(rows(0), 120, 0.0), Vec::<String>::new());
+    assert!(QWEN4_ISOLATED_ROWS < 0.1 * 0.89, "far under the 89 in 100 a row on another context fails at");
+}
 
 /// GitHub #847, #940: the near-tie rule judges a divergence on the route that
 /// computed the two picks, by how each route reads the routed experts. Where

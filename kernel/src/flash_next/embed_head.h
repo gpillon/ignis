@@ -45,8 +45,8 @@ struct MediaRun {
 
 // logits (BF16 [rows][vocab]) = lm_head(final_mix(residual)) for `rows`
 // residual rows (prefill passes each lane's last token only); with `launch_rows`
-// (GitHub #838, heads.h's verify_launch_rows) the mix and the linear in launches of
-// at most that many rows.
+// (GitHub #838, heads.h's verify_launch_rows) the mix in launches of at most that many
+// rows, and the linear as fn_linear takes them.
 int32_t fn_head(const Geometry &g, const HcWeights &final_mixer, const Linear &head,
                 const void *residual, int32_t rows, void *logits, ninfer::DeviceArena &scratch,
                 cudaStream_t stream, int32_t launch_rows = 0);

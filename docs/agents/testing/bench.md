@@ -911,9 +911,10 @@ records a baseline.
   kind and number, never by text, and a request one of the two did not answer
   is "answered by one alone". Any difference is listed under `ANSWERS DIFFER`
   above the first table, before any timing: on Qwen4-35B-A3B a drafted round
-  commits the text of a load that does not draft bit for bit (ADR 0056), and
-  a served text carries no logits to show a near tie, so every difference is
-  past it. It does not change the exit code. A record saved before #867 holds
+  of up to 8 rows commits the text of a load that does not draft bit for bit
+  (ADR 0056), and a served text carries no logits to show a near tie, so at
+  that budget every difference is past it. Past 8 rows a difference may be a
+  near tie's. It does not change the exit code. A record saved before #867 holds
   no answers and prints no such line.
 - **The room for conversations** (GitHub #850). Each start keeps what its
   load's plan line (`ignis.runtime.flash_next_plan`) says: the KV pool's tokens

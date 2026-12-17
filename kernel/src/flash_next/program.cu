@@ -141,7 +141,7 @@ constexpr int32_t kSpanLogitRows = 32;
 
 // The MoE workspace's decode regions: the decode route's one launch at the load's widest decode
 // call. A verify round past it runs that route in launches of this many rows
-// (fn_moe_experts_decode), so the regions (quadratic in it) stay the default's.
+// (fn_moe_experts_decode), or its NVFP4 experts on a route that takes none of them (GitHub #983), so the regions (quadratic in it) stay the default's.
 uint32_t moe_decode_tokens(const FlashNextModel &fn) {
   return std::min<uint32_t>(fn.decode_rows, IGNIS_MOE_DECODE_MAX_TOKENS);
 }
@@ -159,7 +159,8 @@ static_assert(qsa::kMaxDecodeLanes <= sparse::kOneRowSplitRows &&
                   static_cast<int32_t>(verify::kDefaultRows) <= sparse::kOneRowSplitRows,
               "a decode round, and a verify round of the default budget, split as one-row calls");
 // GitHub #838: a Qwen4-35B-A3B verify call's launches are calls the decode routes take: the
-// attention's one-row split and the linears' GEMV.
+// attention's one-row split, and the GEMV of the linears that do not take the verify launch
+// (takes_verify_launch, GitHub #983).
 static_assert(kVerifyLaunchRows == sparse::kOneRowSplitRows && kVerifyLaunchRows <= IGNIS_FP8_GEMV_MAX_TOKENS,
               "a verify call's launches split as one-row calls and take the GEMV");
 
@@ -536,6 +537,25 @@ std::string gate_late_rows(FlashNextModel &fn, cudaStream_t stream) {
   return {};
 }
 
+// GitHub #983: whether a verify call's `rows` past 8 take the shared expert in one launch a product
+// (takes_verify_launch on its three matrices), and that shared expert: ignis_moe_shared_expert's, summed
+// in the verify route's order. An empty string, or what failed.
+bool shared_expert_takes_verify(const ignis_moe_geometry &moe, const MoeWeights &w, int32_t rows) {
+  const WeightFormat format = w.shared_f6 ? WeightFormat::F6RowScale : WeightFormat::Fp8RowScale;
+  return takes_verify_launch(format, static_cast<int32_t>(moe.hidden), rows) &&
+         takes_verify_launch(format, static_cast<int32_t>(moe.intermediate), rows);
+}
+
+std::string shared_expert_verify(const ignis_moe_geometry &moe, const MoeWeights &w, const void *x, uint32_t tokens, void *h,
+                                 float *shared, cudaStream_t side) {
+  const ignis_fp8_segment down{w.shared_down, moe.hidden, shared};
+  if (ignis_fp8_linear_verify_swiglu(w.shared_gate, w.shared_up, moe.intermediate, moe.hidden, x, tokens, h, side) != 0 ||
+      ignis_fp8_linear_verify(&down, 1, moe.intermediate, h, tokens, 1, side) != 0) {
+    return ignis_fp8_linear_last_error();
+  }
+  return {};
+}
+
 // GitHub #881: ignis_moe_shared_expert on the six-bit form: up to its GEMV's rows that GEMV's SwiGLU
 // and down projection, past them the three's E4M3 codes staged (MoeWeights::shared_stage) and the
 // FP8 shared expert on them. GitHub #941: with `fp8_workspace` (a prompt chunk of a load that runs the
@@ -589,8 +609,9 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
   const ignis_moe_geometry moe = g.moe();
   const Weights &w = *fn.weights;
   const int32_t rows = batch.rows();
-  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its mixes and shared expert (and its
-  // layers their linears) in launches of 8, every row its one-row call's bits.
+  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its mixes in launches of 8. GitHub #983: its
+  // shared expert and its layers' linears too where they do not take the verify launch
+  // (takes_verify_launch).
   const int32_t launch = verify_launch_rows(g, batch);
   auto *residual = fn.residual->p;
   auto *x = fn.x->p;
@@ -741,6 +762,10 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     const int32_t shared_rc = run_beside(
         fn.shared_branch, stream,
         [&](cudaStream_t side) {
+          if (launch > 0 && shared_expert_takes_verify(moe, layer.moe, rows)) {
+            branch_error = shared_expert_verify(moe, layer.moe, x, static_cast<uint32_t>(rows), fn.shared_h->p, shared, side);
+            return branch_error.empty() ? 0 : -1;
+          }
           const int32_t step = launch > 0 ? launch : rows;
           for (int32_t first = 0; first < rows; first += step) {
             const auto at = static_cast<std::size_t>(first);
@@ -952,6 +977,10 @@ int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t row
       return decode ? fn_moe_experts_decode(x, rows, ids, weights, slots, workspace, acc, stream)
                     : ignis_moe_experts_prefill(x, rows, ids, weights, slots, &workspace, acc, stream);
     case IGNIS_MOE_FORMAT_NVFP4:
+      // GitHub #983: a verify call's rows past the decode kernel's 8 in one launch, the same bits.
+      if (decode && rows > IGNIS_MOE_DECODE_MAX_TOKENS && rows <= IGNIS_MOE_NVFP4_VERIFY_MAX_TOKENS) {
+        return ignis_moe_nvfp4_experts_verify_mma(x, rows, ids, weights, slots, &workspace, acc, stream);
+      }
       // Decode and verify rows on the tensor-core kernel (GitHub #849), held to #847's reference
       // ignis_moe_nvfp4_experts_decode by test_moe_nvfp4_decode.
       if (decode) {

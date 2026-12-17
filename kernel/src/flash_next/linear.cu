@@ -3,7 +3,8 @@
 //
 // fn_linear routes a Linear by its stored format (flash-next-layout.md section 6.1):
 // - FP8 row-scale: kern's ignis_fp8_linear (GEMV up to 8 tokens, its paired form
-//   wherever it takes the columns; tensor cores beyond).
+//   wherever it takes the columns; tensor cores beyond). GitHub #983: a Qwen4-35B-A3B verify
+//   call past 8 tokens on kern's verify route (ignis_fp8_linear_verify) where the card runs it.
 // - BF16: the route below. The vendored BF16 linear only admits its own
 //   registered 27B problems, and any Flash-Next linear may be re-converted to
 //   BF16 (the coordinator's decision of 2026-10-05: a part whose FP8 cost the
@@ -362,6 +363,25 @@ void read_fp8_route_switches() {
   (void)g_fp8_f6_loader.read();
 }
 
+bool takes_verify_launch(WeightFormat format, int32_t cols, int32_t rows) {
+  return format == WeightFormat::Fp8RowScale && rows > IGNIS_FP8_GEMV_MAX_TOKENS && rows <= IGNIS_FP8_VERIFY_MAX_TOKENS &&
+         cols % IGNIS_FP8_VERIFY_COLUMNS == 0 && ignis_fp8_linear_verify_here() != 0;
+}
+
+namespace {
+
+int32_t verify_linears(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
+                       bool y_f32, cudaStream_t stream) {
+  if (ignis_fp8_linear_verify(segments, count, static_cast<uint32_t>(cols), x, static_cast<uint32_t>(rows), y_f32 ? 1U : 0U,
+                              stream) != 0) {
+    fn_set_error(std::string("fn_linear (a verify call): ") + ignis_fp8_linear_last_error());
+    return -1;
+  }
+  return 0;
+}
+
+}  // namespace
+
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows, bool fp8_activations,
                   const Fp8Activations *codes) {
@@ -369,6 +389,10 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
   if (w.data == nullptr || x == nullptr || y == nullptr || rows <= 0 || w.rows <= 0 || w.cols <= 0) {
     fn_set_error("fn_linear: null operand or empty shape");
     return -1;
+  }
+  if (launch_rows > 0 && rows > launch_rows && takes_verify_launch(w.format, w.cols, rows)) {
+    const ignis_fp8_segment s{w.data, static_cast<uint32_t>(w.rows), y};
+    return verify_linears(&s, 1, w.cols, x, rows, y_f32, stream);
   }
   if (launch_rows > 0 && rows > launch_rows) {
     const auto x_row = static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16);
@@ -427,6 +451,9 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
                           cudaStream_t stream, int32_t launch_rows, WeightFormat format) {
+  if (launch_rows > 0 && rows > launch_rows && count <= IGNIS_FP8_MAX_SEGMENTS && takes_verify_launch(format, cols, rows)) {
+    return verify_linears(segments, count, cols, x, rows, false, stream);
+  }
   if (launch_rows > 0 && rows > launch_rows) {
     constexpr uint32_t kMaxSegments = 8;
     if (count > kMaxSegments) {

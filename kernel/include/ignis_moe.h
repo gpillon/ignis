@@ -318,6 +318,19 @@ int32_t ignis_moe_nvfp4_experts_decode_mma(const void *x, uint32_t tokens, const
                                            const struct ignis_moe_slot *slots,
                                            const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
 
+/* GitHub #983: the same experts for a verify call of 1..IGNIS_MOE_NVFP4_VERIFY_MAX_TOKENS rows, two
+ * launches whatever its rows: one lists the selected experts, each with up to eight of the rows that
+ * selected it, and one multiplies those items, so an expert is read once for every eight of its own rows
+ * and multiplies no row that did not select it. A row's bits are ignis_moe_nvfp4_experts_decode_mma's.
+ * Its arguments are that op's, except that x may be written by any launch before this call, and its
+ * refusals; `tokens` is not held to decode_tokens. The list is in the workspace's prefill regions, so no
+ * prompt chunk may run beside the call, and those regions must hold it: from 128 prefill tokens on they
+ * do, and a smaller workspace that does not is refused. */
+#define IGNIS_MOE_NVFP4_VERIFY_MAX_TOKENS 64
+int32_t ignis_moe_nvfp4_experts_verify_mma(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                           const struct ignis_moe_slot *slots,
+                                           const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
+
 /* ---- shared expert and combine ---------------------------------------------------------------
  * The shared expert's SwiGLU on the FP8 row-scale linear (ignis_fp8_linear.h; gate_proj and
  * up_proj [640][2560], down_proj [2560][640]) into `shared` (fp32 [tokens][2560]); `h` is BF16

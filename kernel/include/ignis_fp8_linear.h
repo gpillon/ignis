@@ -171,6 +171,30 @@ int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, uint32_t co
 int32_t ignis_fp8_linear_persistent(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
                                     const void *x, uint32_t tokens, void *stream);
 
+/* GitHub #983: a verify call past IGNIS_FP8_GEMV_MAX_TOKENS tokens, up to IGNIS_FP8_VERIFY_MAX_TOKENS,
+ * on the BF16 tensor cores: several linears of one x in one launch (ignis_fp8_linear_grouped's
+ * segments), each weight read once for all the tokens where launches of 8 read it once each. y as
+ * ignis_fp8_linear defines it, summed in an order of its own: not the GEMV's bits, but within the same
+ * fp32 accumulation error of the product, and a token's are the same in any call of this route, whatever
+ * its other tokens, its place among them and its segments. `cols` a positive multiple of
+ * IGNIS_FP8_VERIFY_COLUMNS, every `rows` a positive multiple of 16; the other limits are ignis_fp8_linear_grouped's. A programmatic
+ * dependent of the launch before it on `stream`: it reads the weights before that one is done, and x
+ * after. It lets the next launch start at once: before its own wait that one may read nothing a launch
+ * before it writes, y among them, and write nothing.
+ *
+ * ignis_fp8_linear_verify_swiglu is ignis_fp8_linear_swiglu on the route. ignis_fp8_linear_verify_here
+ * says whether the current device runs it (an image in the sm_120a set alone, and IGNIS_SM120A_ROUTES
+ * not `0`); elsewhere both refuse. ignis_fp8_linear_verify_launches counts its launches since the process
+ * started: how a test tells which route a caller ran. */
+#define IGNIS_FP8_VERIFY_MAX_TOKENS 64
+#define IGNIS_FP8_VERIFY_COLUMNS 512
+int32_t ignis_fp8_linear_verify(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols, const void *x,
+                                uint32_t tokens, uint32_t y_f32, void *stream);
+int32_t ignis_fp8_linear_verify_swiglu(const void *gate, const void *up, uint32_t rows, uint32_t cols, const void *x,
+                                       uint32_t tokens, void *h, void *stream);
+int32_t ignis_fp8_linear_verify_here(void);
+uint64_t ignis_fp8_linear_verify_launches(void);
+
 /* GitHub #341: the bytes of a row-scale-v1 payload [rows][cols] -- the codes, zero padding to a
  * multiple of 256, the BF16 scales. */
 uint64_t ignis_fp8_payload_bytes(uint32_t rows, uint32_t cols);

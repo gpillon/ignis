@@ -416,9 +416,9 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
                 std::to_string(batch.verify->rows));
   }
   const bool hq = kv.kv_format == IGNIS_KV_FORMAT_HQ_E8_2B;
-  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its projections in launches of 8 and
-  // splits its attention as one-row calls (sparse::attend reads the same), every row its one-row
-  // call's bits.
+  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its projections in launches of 8, or
+  // (GitHub #983) in the one launch of takes_verify_launch, and splits its attention as one-row calls
+  // (sparse::attend reads the same), every row its one-row call's bits on the same projections.
   const int32_t launch = verify_launch_rows(g, batch);
 
   try {

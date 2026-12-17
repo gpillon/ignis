@@ -31,6 +31,13 @@
 //               after another in a replayed graph, at 1, 3 and 8 rows, each with the bits of the same
 //               launches run one at a time. The router reads x, and the experts x and the selection,
 //               before the launches ahead are done unless each waits where it must.
+//   verify      GitHub #983: the verify route (ignis_moe_nvfp4_experts_verify_mma) at 1 to 64 rows, held
+//               to this kernel's bits in launches of 8, row by row: rows that share experts as a
+//               round's do, every row the same eight (an expert's rows fill eight items), and every
+//               expert selected (the longest list); over a workspace whose prefill regions hold another
+//               call's bytes, at the smallest prefill chunk a load takes, twice, and replayed from a
+//               graph behind a late x and the router's selection. Its refusals: 0 and 65 rows, an
+//               unaligned x, another geometry.
 //   refusals    another model's geometry, 0 rows, more rows than the workspace holds, an x that is
 //               not 16-byte aligned: -1 with the reason, nothing launched.
 //   traps       (argv[1], one process each, as test_moe_slot_trap) trap-tag: a selected expert's
@@ -531,6 +538,157 @@ void chain_arm(const Fixture &f, Buffers &b) {
   std::printf("  chain: x written late, the router and the experts behind it: bit for bit the launches one at a time\n");
 }
 
+// The verify route's calls: 64 rows of make_rows' sharing, eight at a time, two of the eight sets on one
+// stream so that rows far apart share every expert; `kind` 1, every row the same eight experts in an
+// order of its own; 2, the rows' selections over all the experts.
+Rows verify_rows(int kind) {
+  Rows all;
+  for (int set = 0; set < IGNIS_MOE_NVFP4_VERIFY_MAX_TOKENS / kRows; ++set) {
+    const Rows r = make_rows(6100 + 10 * static_cast<uint32_t>(set == 5 ? 0 : set));
+    all.x.insert(all.x.end(), r.x.begin(), r.x.end());
+    all.ids.insert(all.ids.end(), r.ids.begin(), r.ids.end());
+    all.weights.insert(all.weights.end(), r.weights.begin(), r.weights.end());
+  }
+  // The shared set's x is its own: the same experts, other activations.
+  for (std::size_t i = 0; i < static_cast<std::size_t>(kRows) * kH; ++i) {
+    all.x[static_cast<std::size_t>(5) * kRows * kH + i] = f32_to_bf16(hash_uniform(6190, i, 1.5f));
+  }
+  if (kind != 0) {
+    for (std::size_t i = 0; i < all.ids.size(); ++i) {
+      const int t = static_cast<int>(i) / kTop, k = static_cast<int>(i) % kTop;
+      all.ids[i] = (kind == 1 ? (t + k) % kTop : static_cast<int>(i)) * 37 % kE;
+    }
+  }
+  return all;
+}
+
+void verify_arm(const Fixture &f) {
+  constexpr int kMost = IGNIS_MOE_NVFP4_VERIFY_MAX_TOKENS;
+  constexpr uint32_t kPrefill = 128;  // the smallest chunk a load takes
+  DeviceBytes workspace(ignis_moe_workspace_bytes(&kGeometry, kRows, kPrefill));
+  DeviceBytes acc(static_cast<std::size_t>(kPrefill) * kH * 8), dx(static_cast<std::size_t>(kMost) * kH * 2 + 16);
+  DeviceBytes dids(static_cast<std::size_t>(kMost) * kTop * 4), dw(static_cast<std::size_t>(kMost) * kTop * 4);
+  const ignis_moe_workspace ws{workspace.p, kRows, kPrefill, IGNIS_MOE_DECODE_SELECTED, kGeometry};
+  MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  // The workspace's prefill regions are its last bytes; a one-row workspace's decode regions come with them.
+  const std::size_t decode_bytes =
+      ignis_moe_workspace_bytes(&kGeometry, kRows, kPrefill) - ignis_moe_workspace_bytes(&kGeometry, 1, kPrefill);
+  const auto zero = [&](cudaStream_t s) { MOE_CUDA(cudaMemsetAsync(acc.p, 0, static_cast<std::size_t>(kMost) * kH * 8, s)); };
+  const auto verify = [&](int rows, cudaStream_t s) {
+    MOE_RC(ignis_moe_nvfp4_experts_verify_mma(dx.p, rows, dids.as<int32_t>(), dw.as<float>(), f.d_slots.as<ignis_moe_slot>(),
+                                              &ws, acc.as<int64_t>(), s));
+  };
+  int compared = 0;
+  for (int kind = 0; kind < 3; ++kind) {
+    const char *what = kind == 0 ? "shared experts" : kind == 1 ? "the same eight experts" : "every expert";
+    const Rows rows = verify_rows(kind);
+    upload(dx, rows.x);
+    upload(dids, rows.ids);
+    upload(dw, rows.weights);
+    zero(nullptr);
+    for (int t = 0; t < kMost; t += kRows) {
+      MOE_RC(ignis_moe_nvfp4_experts_decode_mma(dx.as<uint16_t>() + static_cast<std::size_t>(t) * kH, kRows,
+                                                dids.as<int32_t>() + t * kTop, dw.as<float>() + t * kTop,
+                                                f.d_slots.as<ignis_moe_slot>(), &ws,
+                                                acc.as<int64_t>() + static_cast<std::size_t>(t) * kH, nullptr));
+    }
+    MOE_CUDA(cudaDeviceSynchronize());
+    const std::vector<int64_t> want = download<int64_t>(acc.p, static_cast<std::size_t>(kMost) * kH);
+    for (int n : {1, 8, 9, 15, 16, 17, 24, 32, 47, 64}) {
+      for (int again = 0; again < 2; ++again) {
+        // A prompt chunk's bytes, whatever they are: the route reads none it did not write.
+        MOE_CUDA(cudaMemset(static_cast<char *>(workspace.p) + decode_bytes, 0xA5, workspace.bytes - decode_bytes));
+        zero(nullptr);
+        verify(n, nullptr);
+        MOE_CUDA(cudaDeviceSynchronize());
+        const std::vector<int64_t> got = download<int64_t>(acc.p, static_cast<std::size_t>(kMost) * kH);
+        const auto end = static_cast<std::ptrdiff_t>(n) * kH;
+        check(std::equal(got.begin(), got.begin() + end, want.begin()),
+              std::string("verify: ") + std::to_string(n) + " rows of " + what + ", the bits of launches of 8");
+        check(std::all_of(got.begin() + end, got.end(), [](int64_t v) { return v == 0; }),
+              std::string("verify: ") + std::to_string(n) + " rows of " + what + " write no row past them");
+        compared += n;
+      }
+    }
+  }
+  // Six calls of 32 rows in a replayed graph, each behind a late writer of x and the router.
+  constexpr int kCalls = 6, kWide = 32;
+  constexpr std::size_t kEntries = static_cast<std::size_t>(kWide) * kH;
+  std::vector<uint16_t> router(static_cast<std::size_t>(kE) * kH);
+  for (std::size_t i = 0; i < router.size(); ++i) router[i] = f32_to_bf16(hash_uniform(5200, i, 0.05f));
+  const std::vector<uint16_t> xs = make_tokens(kCalls * kWide, 6300, 2.0f);
+  DeviceBytes drouter(router.size() * 2), dxs(xs.size() * 2), logits(static_cast<std::size_t>(kWide) * kE * 4), out(kCalls * kEntries * 8);
+  upload(drouter, router);
+  upload(dxs, xs);
+  MOE_CUDA(cudaDeviceSynchronize());
+  cudaStream_t stream;
+  MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  const auto chain = [&](bool alone) {
+    const auto step = [&] {
+      if (alone) MOE_CUDA(cudaStreamSynchronize(stream));
+    };
+    for (int c = 0; c < kCalls; ++c) {
+      zero(stream);
+      step();
+      late_x_kernel<<<32, 128, 0, stream>>>(dxs.as<uint4>() + c * kEntries / 8, dx.as<uint4>(), static_cast<int>(kEntries / 8));
+      step();
+      MOE_RC(ignis_moe_router(&kGeometry, dx.p, kWide, drouter.p, dids.as<int32_t>(), dw.as<float>(), logits.as<float>(), stream));
+      step();
+      if (alone) {
+        for (int t = 0; t < kWide; t += kRows) {
+          MOE_RC(ignis_moe_nvfp4_experts_decode_mma(dx.as<uint16_t>() + static_cast<std::size_t>(t) * kH, kRows,
+                                                    dids.as<int32_t>() + t * kTop, dw.as<float>() + t * kTop,
+                                                    f.d_slots.as<ignis_moe_slot>(), &ws,
+                                                    acc.as<int64_t>() + static_cast<std::size_t>(t) * kH, stream));
+          step();
+        }
+      } else {
+        verify(kWide, stream);
+      }
+      MOE_CUDA(cudaMemcpyAsync(out.as<int64_t>() + c * kEntries, acc.p, kEntries * 8, cudaMemcpyDeviceToDevice, stream));
+      step();
+    }
+  };
+  chain(true);
+  MOE_CUDA(cudaStreamSynchronize(stream));
+  const std::vector<int64_t> alone = download<int64_t>(out.p, kCalls * kEntries);
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  MOE_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  chain(false);
+  MOE_CUDA(cudaStreamEndCapture(stream, &graph));
+  MOE_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+  for (int replay = 0; replay < 3; ++replay) {
+    MOE_CUDA(cudaMemsetAsync(out.p, 0, kCalls * kEntries * 8, stream));
+    MOE_CUDA(cudaGraphLaunch(exec, stream));
+    MOE_CUDA(cudaStreamSynchronize(stream));
+    check(download<int64_t>(out.p, kCalls * kEntries) == alone,
+          "verify: replay " + std::to_string(replay + 1) + " of six calls of 32 rows behind a late x, the bits of launches of 8");
+  }
+  MOE_CUDA(cudaGraphExecDestroy(exec));
+  MOE_CUDA(cudaGraphDestroy(graph));
+  MOE_CUDA(cudaStreamDestroy(stream));
+  auto refused = [&](const char *what, const void *x, uint32_t tokens, const ignis_moe_workspace &w, const char *reason) {
+    const int32_t rc = ignis_moe_nvfp4_experts_verify_mma(x, tokens, dids.as<int32_t>(), dw.as<float>(),
+                                                          f.d_slots.as<ignis_moe_slot>(), &w, acc.as<int64_t>(), nullptr);
+    const std::string message = ignis_moe_last_error();
+    check(rc == -1 && message.find(reason) != std::string::npos,
+          std::string("verify: ") + what + " is refused naming \"" + reason + "\", got " + std::to_string(rc) + ": " + message);
+  };
+  ignis_moe_workspace other = ws;
+  other.geometry = IGNIS_MOE_FLASH_NEXT;
+  refused("Flash-Next's geometry", dx.p, 16, other, "Qwen4-35B-A3B");
+  refused("0 rows", dx.p, 0, ws, "tokens must be 1..64");
+  refused("65 rows", dx.p, 65, ws, "tokens must be 1..64");
+  refused("an unaligned x", static_cast<const char *>(dx.p) + 2, 16, ws, "16-byte aligned");
+  ignis_moe_workspace small = ws;
+  small.prefill_tokens = 16;
+  refused("a workspace whose prefill regions do not hold the list", dx.p, 16, small, "do not hold the call's list");
+  MOE_CUDA(cudaDeviceSynchronize());
+  std::printf("  verify: %d rows at 1 to 64 a call and three graph replays, bit for bit the launches of 8; five refusals\n", compared);
+}
+
 void refusals_arm(const Fixture &f, Buffers &b) {
   auto refused = [&](const char *what, const void *x, uint32_t tokens, const ignis_moe_workspace &ws, const char *reason) {
     const int32_t rc = ignis_moe_nvfp4_experts_decode_mma(x, tokens, b.dids.as<int32_t>(), b.dw.as<float>(),
@@ -618,6 +776,7 @@ int main(int argc, char **argv) {
   lists_arm(f, eight, rows);
   determinism_arm(f, rows, eight, all);
   chain_arm(f, eight);
+  verify_arm(f);
   refusals_arm(f, eight);
   if (g_failed != 0) {
     std::fprintf(stderr, "test_moe_nvfp4_decode: %d failure(s)\n", g_failed);

@@ -42,7 +42,7 @@ constexpr bool kPreparedPrefill = IGNIS_MOE_SET_PREPARED_PREFILL != 0;
 
 // What ignis_moe_prepare records for a device: the register ticket kernel's grid (0: not
 // prepared), the staged kernel's grid, the cluster decode route's CTAs per cluster (0: the
-// device runs none) and, in Qwen4-35B-A3B's set, the NVFP4 decode kernel's grid (0: the device
+// device runs none) and, in Qwen4-35B-A3B's set, the NVFP4 decode and verify kernels' grids (0: the device
 // runs none). require_prepared fails the op, naming it, on a device nobody prepared; nothing
 // configures itself lazily, so an op's first call inside a stream capture is like any other.
 struct DecodeLaunch {
@@ -50,6 +50,7 @@ struct DecodeLaunch {
   int staged_grid = 0;
   int cluster_size = 0;
   int nvfp4_grid = 0;
+  int nvfp4_verify_grid = 0;
 };
 int32_t require_prepared(const char *op, DecodeLaunch *decode);
 // Each translation unit's share of ignis_moe_prepare: its kernels' attributes.
@@ -79,6 +80,8 @@ int32_t decode_clusters(int cluster_size, const __nv_bfloat16 *x, int tokens, co
 // built for this set alone and in the sm_120a set: the persistent grid, 0 on a device with no
 // image of it, where its entry refuses; never fails and records no error.
 void prepare_nvfp4_decode(int *grid);
+// The same for verify calls past 8 rows (moe_nvfp4_verify.cu, GitHub #983).
+void prepare_nvfp4_verify(int *grid);
 // The NVFP4 entries' shared refusals (moe_nvfp4.cu), each naming `op`: a workspace not of this
 // set's geometry, with no decode row or no prompt row, or on a device nobody prepared; a NULL
 // pointer among the call's, or `tokens` outside 1..`most` (the workspace's `capacity`); a layer's

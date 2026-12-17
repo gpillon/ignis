@@ -14,7 +14,8 @@ where the card's profile names them, the rounds measured on it at each width and
 - **The chance is the drafter's own**: the share the walked draft holds of its selector's candidates, what the
   drafter knew; a draft it was sure of is accepted far more often
   ([finding](../findings/2026-12-05-qwen4-35b-a3bs-dflash2-draft-length.md)). Every committed token is the target's,
-  and a row has speculation off's bits at any width and window (ADR 0056), so the length never changes the text.
+  and a length is the target's verdict on fewer drafts, never another pick: up to 8 rows a row has speculation off's
+  bits, past them it is numerically equivalent (ADR 0056).
 - **The length rides the drafts.** Chosen when the drafts are handed back, it is the drafts the lane keeps, which
   its next round verifies and a moved conversation carries (ADR 0110): no state of its own.
 - **The cost is measured, not learned**, on the RTX 5090, and timed again when a round's work changes
@@ -22,8 +23,8 @@ where the card's profile names them, the rounds measured on it at each width and
   lengths on every run.
 - **Lanes together choose one window** (#834), the batch being uniform: the one that commits the most tokens a unit
   of time over all their chances, within the width's window, on graphs captured at load for every narrower window.
-- **A measured round beats a linear price** (#890). Past 8 rows a round runs in launches of 8 (#838), a step in its
-  time a column cost cannot see: priced linearly, rounds went past 8 rows more often than their drafts paid, hence
+- **A measured round beats a linear price** (#890). Past 8 rows a round's work steps up (the table's times are of launches
+  of 8, above #983's), which a column cost cannot see: priced linearly, rounds went past 8 rows more often than their drafts paid, hence
   a row cap (`spec.draft_length_rows`, #869;
   [finding](../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)). At its measured
   time a round goes past them only where its drafts pay for the step, so the cap holds the column cost alone.

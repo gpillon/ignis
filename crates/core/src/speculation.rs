@@ -200,7 +200,9 @@ pub const FLASH_NEXT_MAX_DRAFT_TOKENS: u32 = 7;
 /// The widest row budget a Flash-Next load takes (`verify::kMaxRows`): past
 /// the default's 8 rows a round's MoE runs the decode route in launches of
 /// 8 and its linears on tensor cores (GitHub #329 item 5); Qwen4-35B-A3B's
-/// whole round runs in launches of 8 (GitHub #838).
+/// round runs in launches of 8 (GitHub #838) but, on a card of compute
+/// capability 12.0 and up, for its FP8 dense products and NVFP4 experts,
+/// which take all its rows in one launch (GitHub #983).
 pub const FLASH_NEXT_MAX_VERIFY_ROWS: u32 = 32;
 
 /// The draft tokens a Flash-Next MTP load verifies per lane at most when

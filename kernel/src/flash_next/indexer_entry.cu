@@ -36,8 +36,8 @@ int32_t keys_then_select(const Geometry &g, const Paged &paged, const Rope &rope
   auto scope = scratch.scope();
   const int32_t qk_cols = (g.indexer_heads + g.indexer_kv_heads) * g.indexer_head_dim;
   void *qk = scratch.alloc_bytes(static_cast<size_t>(batch.rows()) * qk_cols * sizeof(__nv_bfloat16)).data;
-  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, so its keys and queries
-  // are its one-row calls'.
+  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, or (GitHub #983) in the one
+  // launch of takes_verify_launch.
   if (fn_linear(w.qk_proj, x, batch.rows(), qk, false, scratch, stream, verify_launch_rows(g, batch)) != 0) return -1;
   // Test-only indexer tap (GitHub #950, kernel/include/ignis_fn_residual_tap.h): a prompt chunk's
   // projection of the armed layer is copied with its norms and rope; one flag load when disarmed.

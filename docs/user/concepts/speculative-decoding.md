@@ -605,16 +605,20 @@ column of a round is a row for each of them, so their round
 verifies the number of drafts that pays over all their drafts together, within
 what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
-beside them lends the round its longer drafts. Past 8 rows a round takes about
-1.6 times the time of a round of 8 on the RTX 5090, a step in its time that the
-cost of a column does not see, and a wider window every round writes fewer
-tokens a second at two to four requests, even on code
+beside them lends the round its longer drafts. Past 8 rows a round's time
+takes a step that the cost of a column does not see: computed in launches of
+8 rows, a round past 8 takes about 1.6 times the time of a round of 8 on the
+RTX 5090, where a wider window every round wrote fewer tokens a second at two
+to four requests, even on code
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
 So on the `rtx5090` profile a round of one to four requests is priced at the
 time measured on that card for as many requests and drafts
 (`--spec-draft-round-costs rtx5090`, the profile's): each round its requests
 verify the number of drafts that commits the most tokens for that time, past 8
-rows only where the drafts pay for the step. Past 8 rows needs a row budget
+rows only where the drafts pay for the step. Those times are of rounds
+computed in launches of 8 rows; on that card a round past 8 rows reads its
+dense matrices once and costs less ([the row budget](#the-row-budget)), so
+they price it above its cost. Past 8 rows needs a row budget
 past 8: `--qwen435ba3b-spec-draft-rows 16` lets two requests sure of their
 drafts verify up to 7 each, three up to 4 and four up to 3, where 8 rows leave
 them 3, 1 and 1. Replayed on recorded rounds at those times, that wrote more
@@ -631,8 +635,9 @@ beside a wider budget.
 From five requests on, a row budget of twice the requests or more
 (`--spec-draft-rows`, 10 at five, 16 at eight) still lets each verify one draft,
 10 to 16 rows a round, and `--spec-draft-column-cost 0` verifies every draft the
-budget leaves each, whatever the rows. Such a round runs in launches of 8 rows,
-so every row of it is the one a round of 8 computes.
+budget leaves each, whatever the rows. Such a round is computed as
+[the row budget](#the-row-budget) says: on an RTX 50 or RTX PRO card its dense
+matrices are read once for all its rows, elsewhere in launches of 8 rows.
 Every draft verified and found wrong was
 time spent: on the RTX 5090 a round with one draft takes about 5.1 ms and each
 further draft about 0.4 ms more, so verifying all 7 every round wrote prose,
@@ -644,9 +649,10 @@ every round, as before. The built-in profiles set `0.2`, the MTP
 head's ([above](#mtp-for-qwen4-35b-a3b)), and DFlash2 wrote no slower
 at it on the RTX 5090, whole or held to 16 GB, verifying fewer drafts a round
 ([finding](../../findings/2026-12-15-qwen4-35b-a3bs-dflash2-at-the-mtp-heads-column-cost.md)). The text is the
-model's at any length, every token the target's choice: a row's result has the
-same bits whatever the width and the rows of its round, so greedy output is the
-same as with drafting off, and the same on every run
+model's at any length, every token the target's choice: within 8 rows a row's
+result has the same bits whatever the width and the rows of its round, so
+greedy output is the same as with drafting off, and past 8 rows the same up to
+near-ties ([the row budget](#the-row-budget)); it is the same on every run
 ([ADR 0112](../../adr/0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md)).
 The length goes with the drafts a conversation carries, so one that comes back
 verifies what it would have.
@@ -795,12 +801,45 @@ single-token decode route. On Flash-Next, past 8 they switch to tensor-core
 routes whose sums run in a different order, so the output is held numerically
 equivalent to speculation off rather than token for token: it can differ where
 two tokens are nearly tied ([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
-On Qwen4-35B-A3B a round past 8 rows runs in launches of 8 rows instead, so each
-row has speculation off's bits at any budget, as within 8. On Flash-Next it also
+On Flash-Next it also
 costs: on the RTX PRO 6000 a round past 8 rows took 64 to 80 ms against
 about 19.5 ms at 8, so every wider budget ran 0.42 to 0.84 times the default
-([finding](../../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)). A budget
-past 8 also reserves the wider rounds' VRAM, taken from the expert cache.
+([finding](../../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)).
+
+On Qwen4-35B-A3B, on an RTX 50 or RTX PRO card (compute capability 12.0 and
+up), a round past 8 rows reads its dense matrices once for all its rows, on
+the tensor cores, and the NVFP4 file's routed experts once too, where a round
+computed 8 rows at a time reads them again for every 8: a wide budget's
+rounds take less time. The routed experts give the same result either way.
+The dense matrices' sums run in another order, so past 8 rows greedy output
+may part from speculation off's where two tokens are nearly tied, as on
+Flash-Next; within 8 rows it stays the same
+([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
+The quality does not move: the KLD against the BF16 model stays within the
+[quality rule](../configuration/speed-options.md). On an RTX 30 or RTX 40
+card, and for the dense matrices of a load that holds them in six bits
+(`--model-dense-six-bit`), a round past 8 rows is computed 8 rows at a time,
+every row with speculation off's bits; the trellis file's routed experts are
+read 8 rows at a time on every card.
+
+On the RTX 5090 with the NVFP4 file, 900-token answers about source files, at a
+budget of 8 (the default), 16 and 32 rows, 7 drafts, the whole window verified
+past 8 (`--spec-draft-column-cost 0`), tokens a second for each request
+([finding](../../findings/2026-12-17-qwen4-35b-a3bs-verify-rounds-past-8-rows-in-one-launch-a-product.md)):
+
+| Requests together | Drafter | 8 rows | 16 rows | 32 rows |
+|--:|---|--:|--:|--:|
+| 8 | MTP head | 142 | 161 | 176 |
+| 4 | MTP head | 274 | 303 | 281 |
+| 8 | DFlash2 | – | – | 157 |
+| 4 | DFlash2 | – | – | 207 |
+
+So where eight requests or so write at once most of the time, `--spec-draft-rows
+32 --spec-draft-column-cost 0` is worth trying; for one request the budget of 8
+already holds every draft.
+
+A budget past 8 also reserves the wider rounds' VRAM, taken from the expert
+cache.
 
 ## Why MTP is off on the RTX 5090 and on for the RTX PRO 6000
 

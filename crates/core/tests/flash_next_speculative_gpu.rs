@@ -52,14 +52,23 @@
 //! still commits none's text and leaves none's state; Flash-Next's attention
 //! splits by the round's rows until #826.
 //!
-//! GitHub #838: on Qwen4-35B-A3B every verify row has the bits of spec-off's
-//! row at its text index: under hq-e8-2b a row reads its round's earlier
-//! columns as the residual ring returns them to the one-row call at its
-//! position, and a round past 8 rows runs its linears, mixes, shared expert
-//! and head in launches of 8 and splits its attention as one-row calls, so
-//! the budgets' rules above hold there with no drift. Teacher-forced, each
-//! compared row is held to spec-off's bit for bit, at the default's budget
-//! (short prompts and past the dense threshold) and at 16, 24 and 32 rows.
+//! GitHub #838: on Qwen4-35B-A3B every row of a round of up to 8 rows has
+//! the bits of spec-off's row at its text index: under hq-e8-2b a row reads
+//! its round's earlier columns as the residual ring returns them to the
+//! one-row call at its position, and its attention splits as one-row calls.
+//! Teacher-forced, each compared row of the default's budget is held to
+//! spec-off's bit for bit (short prompts and past the dense threshold).
+//! GitHub #983: past 8 rows, on a card of compute capability 12.0 and up with
+//! the dense matrices in FP8, a round's dense products take all its rows in
+//! one tensor-core launch, so there a row's bits are that route's: the same
+//! at any column and any width past 8 rows, its one-row call's up to
+//! summation order, and the state the round commits is that route's too. At
+//! 16, 24 and 32 rows those rows are held by the budgets' rules above, and a
+//! drafted run is held bit for bit to draft-free rounds only where each of
+//! its tokens is written on the same side of 8 rows in both runs, elsewhere
+//! to spec-off's text by the near-tie rule. A six-bit load's dense matrices
+//! keep the launches of 8 past 8 rows, so there every row stays spec-off's
+//! ([`wide_rounds_move_bits`]).
 //!
 //! GitHub #815: the fake drafters run on a DFlash2 load too, Qwen4-35B-A3B's
 //! drafter proposing every round beside them, its proposals set aside for
@@ -155,7 +164,7 @@ mod logit_drift;
 use logit_drift::{
     budget_acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, prompt_experts,
     row_drift, CellAcceptance, Divergence, LaneCommit, RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR,
-    MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, QWEN4_ISOLATED_ROWS, TOLERANCE_ULPS,
 };
 
 const DRAFT_TOKENS: u32 = 3;
@@ -386,11 +395,12 @@ fn long_prompt(prompts: &[Vec<u32>]) -> Vec<u32> {
     out
 }
 
-/// What one drafter's run left: each lane's tokens, its rounds, the head's
-/// drafts each round made, and the probe row after them.
+/// What one drafter's run left: each lane's tokens, its rounds and their
+/// windows, the head's drafts each round made, and the probe row after them.
 struct Outcome {
     tokens: Vec<Vec<u32>>,
     rounds: Vec<Vec<LaneRound>>,
+    windows: Vec<u32>,
     head_drafts: Vec<Vec<Vec<u32>>>,
     probes: Vec<Vec<f32>>,
 }
@@ -406,14 +416,30 @@ fn run_with(
     drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
     on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
 ) -> Outcome {
-    let mut run = engine
+    let run = engine
         .generate_speculative_with_logits(prompts, TOKENS, drafter, on_round)
         .unwrap_or_else(|e| panic!("generate_speculative on {} lanes: {e}", prompts.len()));
+    outcome_of(engine, run)
+}
+
+/// GitHub #983: [`run`] with no drafts, every round at the window `shape`
+/// names for it, given each running lane's tokens so far
+/// (`generate_speculative_shaped`): draft-free rounds of another run's
+/// shapes.
+fn run_shaped(engine: &FlashNextEngine, prompts: &[Vec<u32>], shape: &mut dyn FnMut(&[usize]) -> u32) -> Outcome {
+    let run = engine
+        .generate_speculative_shaped(prompts, TOKENS, Some(&mut |_, _, _| Vec::new()), shape)
+        .unwrap_or_else(|e| panic!("generate_speculative_shaped on {} lanes: {e}", prompts.len()));
+    outcome_of(engine, run)
+}
+
+/// What `run` left, each lane's probe row taken after it.
+fn outcome_of(engine: &FlashNextEngine, mut run: SpeculativeRun<'_>) -> Outcome {
     let mut probes = Vec::new();
     for (seq, context) in run.sequences.iter_mut().zip(run.contexts.iter_mut()) {
         probes.push(engine.probe_logits(seq, context).unwrap_or_else(|e| panic!("probe: {e}")));
     }
-    Outcome { tokens: run.tokens, rounds: run.rounds, head_drafts: run.head_drafts, probes }
+    Outcome { tokens: run.tokens, rounds: run.rounds, windows: run.windows, head_drafts: run.head_drafts, probes }
 }
 
 fn same_bits(a: &[f32], b: &[f32]) -> usize {
@@ -425,9 +451,10 @@ fn same_bits(a: &[f32], b: &[f32]) -> usize {
 /// One on Flash-Next. On
 /// Qwen4-35B-A3B a text parted at three (GitHub #806, 2026-12-05), where its
 /// rounds' logits sat a median of 7-10 ulps from speculation off's, as
-/// Flash-Next's do (since GitHub #838 none, every row speculation off's): its
-/// picks are held to [`PICK_GAP_ULPS`], the near tie ADR 0056 measured for a
-/// moved pick.
+/// Flash-Next's do (since GitHub #838 none within 8 rows, every row
+/// speculation off's; past them GitHub #983's one-launch dense products move
+/// a row's last bits again): its picks are held to [`PICK_GAP_ULPS`], the
+/// near tie ADR 0056 measured for a moved pick.
 fn near_tie_ulps() -> f32 {
     if qwen4() { PICK_GAP_ULPS } else { 1.0 }
 }
@@ -437,6 +464,23 @@ fn qwen4() -> bool {
     artifact_path()
         .file_name()
         .is_some_and(|f| f == QWEN4_35B_A3B_ARTIFACT_FILE_NAME || f == QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
+}
+
+/// GitHub #983: whether a Qwen4-35B-A3B round past 8 rows on `engine` may
+/// give a row other bits than a round within 8: its dense matrices in FP8,
+/// whose products past 8 rows take all the round's rows in one launch on a
+/// card of compute capability 12.0 and up (on another card they keep the
+/// launches of 8, and the rules held where this is true still hold, with no
+/// drift). In six bits (GitHub #881) they keep the launches of 8 on every
+/// card, and every row has spec-off's bits at any width.
+fn wide_rounds_move_bits(engine: &FlashNextEngine) -> bool {
+    !engine.options().dense_six_bit
+}
+
+/// Whether a round of `rows` rows (its lanes x its columns) is past the
+/// decode route's 8.
+fn past_eight_rows(rows: usize) -> bool {
+    rows > FLASH_NEXT_DEFAULT_VERIFY_ROWS as usize
 }
 
 /// `on` against `off`, lane by lane: identical, or identical up to a first
@@ -737,7 +781,8 @@ fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_row
 /// windows 1 to 6, every shape the rule runs beside the whole window the test
 /// above holds. Across widths the rule's text is held below to the near-tie
 /// rule (a round's width was ADR 0056's numerical class until GitHub #838,
-/// since which a row has its one-row call's bits at any width). Two lanes at windows 1 and 2, which only
+/// since which a row has its one-row call's bits at any width within 8 rows,
+/// this load's budget). Two lanes at windows 1 and 2, which only
 /// a row budget of 4 or 6 runs (the rule keeps two lanes at the width's
 /// window), are printed, not held: where their text or state parts from
 /// none's, the fault #829 found three lanes to show at their window (held
@@ -848,9 +893,9 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
 }
 
 /// GitHub #834: the draft length across lanes keeps ADR 0056's state. Its
-/// rounds run at the windows their lanes' chances choose, and until GitHub
-/// #831 (#838 past 8 rows) the rows a round carries moved a lane's attention
-/// in its last bits, so
+/// rounds run at the windows their lanes' chances choose, and the rows a
+/// round carries moved a lane's attention in its last bits until GitHub #831,
+/// and past 8 rows move its dense products' since GitHub #983, so
 /// a drafted run's state is held, bit for bit in BF16 KV, to draft-free
 /// rounds of the same shapes: the same prompt on every lane keeps the lanes
 /// together, so each token is written by a round of one width and one
@@ -861,8 +906,13 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
 /// within the decode route's 8 rows (up to 3, 1 and 1); where the width's
 /// window is wider than 1, the rule must verify drafts at a narrower window
 /// than the width's at least once. Against draft-free rounds at the width's
-/// window the shapes differ, and since #831 and #838 they move no row: what
-/// parts there, `DRIFT`, fails the test too (GitHub #871). GitHub #829's case
+/// window the shapes differ: where both runs' rounds lie on one side of 8
+/// rows, the same, they move no row (#831 within them, #983 past them), and
+/// what parts there, `DRIFT`, fails the test too (GitHub #871); where they lie
+/// on both sides (at 16 rows the width's windows are past 8 and the rule's
+/// within them, or on both sides at the measured rounds), each run's text is
+/// held to spec-off's by the near-tie rule and the state to nothing (on a
+/// six-bit load, [`wide_rounds_move_bits`], bit for bit still). GitHub #829's case
 /// (#871): three lanes at the default 8 rows, whose width's window, 1, is the
 /// rule's too: of one prompt, held as above; of three prompts, whose lanes
 /// finish apart and leave the rest in rounds of fewer lanes, held to the
@@ -940,19 +990,34 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
                 println!("{what}: {apart} rounds without every lane");
                 assert!(apart > 0, "{what}: the lanes finished together, so no lane ran in a round of fewer lanes");
             }
-            // The width's window throughout: other shapes, which since #831 (and #838 past 8 rows)
-            // move no row.
-            let why = if count as u32 * (widest + 1) > FLASH_NEXT_DEFAULT_VERIFY_ROWS { "#838 past 8 rows" } else { "#831" };
-            let (wide_tokens, _, _, wide_probes) = finished(
+            // The width's window throughout: other shapes, which move no row where both runs' rounds
+            // lie on one side of 8 rows, the same (#831 within them, #983 past them), or on a six-bit
+            // load; on both sides, a row past 8 rows has the one-launch products' bits (#983).
+            let (wide_tokens, wide_rounds, wide_windows, wide_probes) = finished(
                 engine.generate_speculative(&prompts, WRITTEN, Some(&mut |_, _, _| Vec::new())).unwrap_or_else(|e| panic!("{what}: draft-free: {e}")),
             );
-            for (lane, ((a, b), (p, q))) in tokens.iter().zip(&wide_tokens).zip(probes.iter().zip(&wide_probes)).enumerate() {
-                let (at, moved) = (a.iter().zip(b).position(|(x, y)| x != y), same_bits(p, q));
-                if at.is_some() || moved != 0 {
-                    let line = format!("DRIFT ({why}) {what}: lane {lane} parts from draft-free rounds at the width's window at {at:?}, its state by {moved} logits");
-                    println!("{line}");
-                    drift.push(line);
+            let sides: Vec<bool> = rounds
+                .iter()
+                .zip(&windows)
+                .chain(wide_rounds.iter().zip(&wide_windows))
+                .map(|(round, &window)| past_eight_rows(round.len() * (window as usize + 1)))
+                .collect();
+            let (within, past, moves) = (sides.iter().all(|&p| !p), sides.iter().all(|&p| p), wide_rounds_move_bits(&engine));
+            if within || past || !moves {
+                let why = if within { "#831" } else if moves { "#983 past 8 rows" } else { "#838 past 8 rows, six bits" };
+                for (lane, ((a, b), (p, q))) in tokens.iter().zip(&wide_tokens).zip(probes.iter().zip(&wide_probes)).enumerate() {
+                    let (at, moved) = (a.iter().zip(b).position(|(x, y)| x != y), same_bits(p, q));
+                    if at.is_some() || moved != 0 {
+                        let line = format!("DRIFT ({why}) {what}: lane {lane} parts from draft-free rounds at the width's window at {at:?}, its state by {moved} logits");
+                        println!("{line}");
+                        drift.push(line);
+                    }
                 }
+            } else {
+                println!("{what}: the rule's rounds and the width's window's lie on both sides of 8 rows: each text held to spec-off's by the near-tie rule");
+                let off = engine.generate(&prompts, WRITTEN).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+                assert_near_tie(&mut engine, &prompts, &off, &tokens, &format!("{what} the rule vs spec-off"));
+                assert_near_tie(&mut engine, &prompts, &off, &wide_tokens, &format!("{what} the width's window vs spec-off"));
             }
         }
         drop(engine);
@@ -964,12 +1029,17 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
 /// budget (`spec.draft_rows`), the draft length allotting a round's window
 /// within the same 16 rows, keep the text as ADR 0056 holds every drafted
 /// round to: the drafter's rounds commit, bit for bit in BF16 KV, the text
-/// and leave the state of the same load's rounds with no drafts, and the same
-/// text up to the near-tie rule under hq-e8-2b; spec-off's up to the near-tie
-/// rule on both. The width's window there is 7 drafts a lane (two lanes of 8
-/// rows), the rule's up to it: rounds past the decode route's 8 rows, which
-/// run in launches of 8 (#838). Prints the rounds, the drafts verified and
-/// the rounds past 8 rows, which the rule's chances decide (not held).
+/// and leave the state of the same load's rounds with no drafts and the same
+/// shapes, and the same text up to the near-tie rule under hq-e8-2b;
+/// spec-off's up to the near-tie rule on both. The width's window there is 7
+/// drafts a lane (two lanes of 8 rows), the rule's up to it: rounds past the
+/// decode route's 8 rows, whose rows have, on a card of compute capability
+/// 12.0 and up, the bits of GitHub #983's one-launch dense products, not a
+/// round's within 8, so the draft-free rounds take the rule's windows
+/// (`generate_speculative_shaped`), each token written at its round's, the
+/// two lanes one prompt so that they keep together. Prints the rounds, the
+/// drafts verified and the rounds past 8 rows, which the rule's chances
+/// decide (not held).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixteen_row_budget() {
@@ -977,7 +1047,7 @@ fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixte
     const DRAFTS: u32 = 7;
     const ROWS: u32 = 16;
     let Some(g1) = g1_prompts() else { return };
-    let prompts = g1[..2].to_vec();
+    let prompts = vec![g1[0].clone(); 2];
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
         let Some(mut engine) = dflash2_engine_rows(kv_format, DRAFTS, 2, ROWS) else { return };
         engine.set_draft_length(DraftLength::default().with_rows(ROWS));
@@ -985,14 +1055,25 @@ fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixte
         assert_eq!(speculation.window(2), DRAFTS, "{kv_format:?}: two lanes' window at {ROWS} rows");
         assert_eq!(speculation.draft_length().rows(), ROWS, "{kv_format:?}: the draft length's rows");
         let what = format!("{kv_format:?} DFlash2 two lanes, {ROWS} rows, the draft length within {ROWS}");
-        let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
         let own = run(&engine, &prompts, None);
+        assert!(own.tokens.iter().all(|t| t == &own.tokens[0]), "{what}: the lanes of one prompt kept together");
+        // Each token's round's window, by the token's index in its lane.
+        let mut written_at = Vec::new();
+        for (round, &window) in own.rounds.iter().zip(&own.windows) {
+            written_at.extend(std::iter::repeat(window).take(round[0].committed as usize));
+        }
+        let none = run_shaped(&engine, &prompts, &mut |emitted: &[usize]| {
+            assert!(emitted.iter().all(|&e| e == emitted[0]), "{what}: the draft-free lanes kept together");
+            written_at[emitted[0]]
+        });
+        assert!(none.rounds.iter().flatten().all(|l| l.extent == 0 && l.committed == 1), "{what}: draft-free");
+        assert_eq!(none.windows, written_at[..none.windows.len()], "{what}: the draft-free rounds took the rule's shapes");
         let drafted: Vec<&LaneRound> = own.rounds.iter().flatten().filter(|l| l.extent > 0).collect();
         let verified = drafted.iter().map(|l| l.extent).sum::<u32>() as f64 / drafted.len().max(1) as f64;
         let tokens: u32 = own.rounds.iter().flatten().map(|l| l.committed).sum();
         // Two lanes pass the decode route's 8 rows from 4 drafts a lane up.
-        let rows = |round: &Vec<LaneRound>| round.len() as u32 * (round.iter().map(|l| l.extent).max().unwrap_or(0) + 1);
-        let past_eight = own.rounds.iter().filter(|round| rows(round) > 8).count();
+        let past_eight =
+            own.rounds.iter().zip(&own.windows).filter(|(round, window)| past_eight_rows(round.len() * (**window as usize + 1))).count();
         println!(
             "{what}: {} rounds for {tokens} tokens, {} lane rounds with drafts, {verified:.2} drafts verified a lane round, {past_eight} rounds past 8 rows",
             own.rounds.len(),
@@ -1546,14 +1627,20 @@ fn budget_cell(
     let left = (0..lanes).filter(|&lane| taught.tokens[lane] != off[lane]).count();
     let compared: Vec<&Forced> = forced.iter().filter(|f| valid.contains(&(f.round, f.lane, f.column))).collect();
     assert!(compared.len() >= lanes * (TOKENS - 1) / 2, "{what}: only {} teacher-forced rows compared", compared.len());
-    for f in &compared {
-        if let Err(e) = logit_drift::within(&f.drift, TOLERANCE_ULPS, PICK_GAP_ULPS) {
-            refused.push(format!(
+    let outside: Vec<String> = compared
+        .iter()
+        .filter_map(|f| {
+            let e = logit_drift::within(&f.drift, TOLERANCE_ULPS, PICK_GAP_ULPS).err()?;
+            Some(format!(
                 "{what} teacher-forced round {} lane {} column {} (text index {}): {e}; {}",
                 f.round, f.lane, f.column, f.at, f.worst
-            ));
-        }
-    }
+            ))
+        })
+        .collect();
+    outside.iter().for_each(|line| println!("outside the drift rule: {line}"));
+    // GitHub #983: isolated rows pass on Qwen4-35B-A3B, none on Flash-Next.
+    let share = if qwen4() { QWEN4_ISOLATED_ROWS } else { 0.0 };
+    refused.extend(logit_drift::past_isolated_rows(outside, compared.len(), share));
     let mut ulps: Vec<f32> = compared.iter().map(|f| f.drift.ulps).collect();
     ulps.sort_by(f32::total_cmp);
     let widest = compared.iter().max_by(|a, b| a.drift.ulps.total_cmp(&b.drift.ulps)).expect("a compared row");
@@ -1698,8 +1785,10 @@ fn the_default_budgets_rounds_keep_the_wide_budgets_rules() {
 
 /// GitHub #329 item 5, ADR 0056: past 8 rows a Flash-Next verify round's
 /// linears, mixes and shared expert take their tensor-core routes and its MoE
-/// runs in launches of 8 (Qwen4-35B-A3B's whole round, GitHub #838, so there
-/// with no drift), so its logits are spec-off's up to summation order: held
+/// runs in launches of 8 (on Qwen4-35B-A3B, on a card of compute capability
+/// 12.0 and up, its FP8 dense products take its rows in one launch, GitHub
+/// #983, and the rest of its round keeps the bits of a round within 8, GitHub
+/// #838), so its logits are spec-off's up to summation order: held
 /// row by row to spec-off's within `TOLERANCE_ULPS` on spec-off's own text,
 /// its commits to its own rows' picks, its state to none's, its runs to
 /// themselves, its quality to spec-off's and its head's acceptance to a
@@ -2043,16 +2132,23 @@ fn the_mtp_heads_draft_length_verifies_the_drafts_that_pay_and_keeps_the_text() 
     }
 }
 
-/// GitHub #838: `set` teacher-forced on spec-off's text, as [`budget_cell`]
-/// runs it -- each lane offered spec-off's next tokens as drafts, so every
-/// column holds spec-off's token while its lane's text is spec-off's -- and
-/// every such verify row set against spec-off's row at its text index, bit
-/// for bit. Returns the rows compared, the widest round's rows and a line for
-/// each row that is not spec-off's, with its drift; prints a digest of
-/// spec-off's rows, which no change of a verify round may move.
-fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &str) -> (usize, usize, Vec<String>) {
+/// GitHub #838, #983: `set` teacher-forced on spec-off's text, as
+/// [`budget_cell`] runs it -- each lane offered spec-off's next tokens as
+/// drafts, so every column holds spec-off's token while its lane's text is
+/// spec-off's -- and every such verify row set against spec-off's row at its
+/// text index: bit for bit where neither its round nor one its lane ran
+/// before it carried more than 8 rows (GitHub #838), and elsewhere, where a
+/// round past 8 rows moved the row's last bits or those of the state its lane
+/// committed (GitHub #983, [`wide_rounds_move_bits`]), by ADR 0056's rule:
+/// every logit within [`TOLERANCE_ULPS`], a moved pick within
+/// [`PICK_GAP_ULPS`]. Returns the rows compared, the widest round's rows, the
+/// rows held to the bits and a line for each row outside its rule; prints how
+/// many rows moved and how far, and a digest of spec-off's rows, which no
+/// change of a verify round may move.
+fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &str) -> (usize, usize, usize, Vec<String>) {
     let vocab = engine.vocab();
     let lanes = set.len();
+    let moves = wide_rounds_move_bits(engine);
     let mut off_rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
     let off = engine
         .generate_with_logits(set, TOKENS, &mut |round| off_rows.push(round.rows.to_vec()))
@@ -2061,10 +2157,12 @@ fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &
         off_rows.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
     let teacher = |lane: usize, p: usize| -> Vec<u32> { off[lane][(p + 1).min(TOKENS)..(p + 1 + DRAFT_TOKENS as usize).min(TOKENS)].to_vec() };
     let positions = std::cell::RefCell::new(vec![0usize; lanes]);
-    // (round, lane, column, text index, the same bits, the drift)
-    let mut seen: Vec<(usize, usize, usize, usize, bool, RowDrift)> = Vec::new();
+    // (round, lane, column, text index, held to the bits, the same bits, the drift)
+    let mut seen: Vec<(usize, usize, usize, usize, bool, bool, RowDrift)> = Vec::new();
     let mut round_lanes: Vec<Vec<usize>> = Vec::new();
     let mut widest = 0usize;
+    // GitHub #983: whether a lane ran a round past 8 rows, whose state it reads from then on.
+    let mut wide_before = vec![false; lanes];
     let taught = run_with(
         engine,
         set,
@@ -2076,8 +2174,11 @@ fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &
         }),
         Some(&mut |round| {
             let positions = positions.borrow();
-            widest = widest.max(round.lanes.len() * round.columns);
+            let rows = round.lanes.len() * round.columns;
+            widest = widest.max(rows);
+            let past = moves && past_eight_rows(rows);
             for (a, &lane) in round.lanes.iter().enumerate() {
+                let exact = !past && !wide_before[lane];
                 for column in 0..round.columns {
                     let at = positions[lane] + column;
                     if at >= TOKENS {
@@ -2085,8 +2186,9 @@ fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &
                     }
                     let on = &round.rows[(a * round.columns + column) * vocab..][..vocab];
                     let plain = &off_rows[at][lane * vocab..][..vocab];
-                    seen.push((round_lanes.len(), lane, column, at, plain == on, row_drift(plain, on)));
+                    seen.push((round_lanes.len(), lane, column, at, exact, plain == on, row_drift(plain, on)));
                 }
+                wide_before[lane] |= past;
             }
             round_lanes.push(round.lanes.to_vec());
         }),
@@ -2107,25 +2209,33 @@ fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &
         }
     }
     let compared: Vec<_> = seen.iter().filter(|s| valid.contains(&(s.0, s.1, s.2))).collect();
-    let moved: Vec<String> = compared
+    let named = |s: &(usize, usize, usize, usize, bool, bool, RowDrift), why: String| {
+        format!("{what}: round {} lane {} column {} (text index {}) {why}", s.0, s.1, s.2, s.3)
+    };
+    let mut refused: Vec<String> = compared
+        .iter()
+        .filter(|s| s.4 && !s.5)
+        .map(|s| named(s, format!("is not spec-off's row: {} ulps, pick {} -> {}", s.6.ulps, s.6.pick_off, s.6.pick_on)))
+        .collect();
+    let outside: Vec<String> = compared
         .iter()
         .filter(|s| !s.4)
-        .map(|s| {
-            format!(
-                "{what}: round {} lane {} column {} (text index {}) is not spec-off's row: {} ulps, pick {} -> {}",
-                s.0, s.1, s.2, s.3, s.5.ulps, s.5.pick_off, s.5.pick_on
-            )
-        })
+        .filter_map(|s| logit_drift::within(&s.6, TOLERANCE_ULPS, PICK_GAP_ULPS).err().map(|e| named(s, format!("past 8 rows: {e}"))))
         .collect();
-    let max_ulps = compared.iter().map(|s| s.5.ulps).fold(0f32, f32::max);
+    outside.iter().for_each(|line| println!("outside the drift rule: {line}"));
+    let held = compared.iter().filter(|s| !s.4).count();
+    refused.extend(logit_drift::past_isolated_rows(outside, held, QWEN4_ISOLATED_ROWS));
+    let exact = compared.iter().filter(|s| s.4).count();
+    let moved = compared.iter().filter(|s| !s.5).count();
+    let picks = compared.iter().filter(|s| s.6.pick_off != s.6.pick_on).count();
+    let max_ulps = compared.iter().map(|s| s.6.ulps).fold(0f32, f32::max);
     println!(
-        "{what}: {} rows compared (floor {}), widest round {widest} rows, {} not spec-off's bits (max {max_ulps} ulps); \
-         spec-off rows digest {digest:016x}",
+        "{what}: {} rows compared (floor {}), widest round {widest} rows, {exact} held to the bits; {moved} not spec-off's bits \
+         (max {max_ulps} ulps, {picks} picks moved); spec-off rows digest {digest:016x}",
         compared.len(),
-        lanes * (TOKENS - 1) / 2,
-        moved.len()
+        lanes * (TOKENS - 1) / 2
     );
-    (compared.len(), widest, moved)
+    (compared.len(), widest, exact, refused)
 }
 
 /// GitHub #838: on Qwen4-35B-A3B under hq-e8-2b a verify row reads its
@@ -2156,8 +2266,9 @@ fn under_hq_a_qwen4_verify_row_has_the_bits_of_its_one_row_call_at_any_column() 
     for (prompts, kind) in [(&short, "a short prompt"), (&long, "past the dense threshold")] {
         for lanes in [1usize, 2, 4] {
             let what = format!("HqE8_2b {lanes} lane(s) at 8 rows, {kind}");
-            let (compared, widest, lines) = rows_against_spec_off(&mut engine, &prompts[..lanes], &what);
+            let (compared, widest, exact, lines) = rows_against_spec_off(&mut engine, &prompts[..lanes], &what);
             assert!(widest > lanes, "{what}: no round verified a draft");
+            assert_eq!(exact, compared, "{what}: every row of rounds within 8 rows held to the bits");
             // A row that is not spec-off's may move its pick, and its lane leaves the comparison.
             assert!(compared >= lanes * (TOKENS - 1) / 2 || !lines.is_empty(), "{what}: only {compared} rows compared");
             moved.extend(lines);
@@ -2166,21 +2277,30 @@ fn under_hq_a_qwen4_verify_row_has_the_bits_of_its_one_row_call_at_any_column() 
     assert!(moved.is_empty(), "{} verify row(s) not spec-off's bits:\n{}", moved.len(), moved.join("\n"));
 }
 
-/// GitHub #838: on Qwen4-35B-A3B a verify round past 8 rows runs its
-/// linears, hyper-connection mixes, shared expert and head in launches of 8
-/// rows and splits its attention as one-row calls, so each of its rows takes
-/// the routes of a round within 8 rows and has the bits of spec-off's row at
-/// its text index: budgets of 16, 24 and 32 rows at the lanes their tests
-/// above run, and 4 lanes of 4 columns past the dense threshold (2,051
-/// visible tokens), in BF16 and hq-e8-2b KV. Qwen4-35B-A3B only: Flash-Next's
-/// rounds past 8 rows keep their tensor-core routes until #826 (ADR 0056), so
-/// the test runs on Qwen4-35B-A3B's directory ([`Qwen4Only`]).
+/// GitHub #983: on Qwen4-35B-A3B a verify round past 8 rows, on a card of
+/// compute capability 12.0 and up with the dense matrices in FP8, takes all
+/// its rows in one tensor-core launch a dense product (its NVFP4 experts in
+/// one launch too, with their 8-row kernel's bits; its trellis experts and
+/// mixes keep the launches of 8 rows and its attention the one-row calls,
+/// GitHub #838), so its rows are spec-off's up to summation order, and so is
+/// the state it commits. Teacher-forced on spec-off's text, each row of such
+/// a round, and of a later round of a lane that ran one, is held to
+/// spec-off's row at its text index by ADR 0056's rule (every logit within
+/// `TOLERANCE_ULPS`, a moved pick within `PICK_GAP_ULPS`), a cell's isolated
+/// rows apart (`QWEN4_ISOLATED_ROWS`); a row whose lane
+/// ran rounds within 8 rows alone, to its bits; on a six-bit load
+/// ([`wide_rounds_move_bits`]) every row to its bits. Budgets of 16, 24 and 32
+/// rows at the lanes their tests above run, and 4 lanes of 4 columns past the
+/// dense threshold (2,051 visible tokens), in BF16 and hq-e8-2b KV; each cell
+/// prints the rows that moved and the widest drift. Qwen4-35B-A3B only:
+/// Flash-Next's budgets are held by their own tests above, so the test runs
+/// on Qwen4-35B-A3B's directory ([`Qwen4Only`]).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
-fn a_qwen4_round_past_eight_rows_has_the_bits_of_speculation_off() {
+fn a_qwen4_round_past_eight_rows_is_numerically_equivalent_to_speculation_off() {
     let _qwen4 = Qwen4Only::enter();
     if !qwen4() {
-        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B in {}: Flash-Next's rounds past 8 rows keep their routes until #826", model_dir().display()));
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B in {}: Flash-Next's budgets have their own tests", model_dir().display()));
         return;
     }
     let Some(short) = eight_prompts() else { return };
@@ -2189,7 +2309,7 @@ fn a_qwen4_round_past_eight_rows_has_the_bits_of_speculation_off() {
         let Some(prompt) = test2048_window(window, 2040) else { return };
         long.push(prompt);
     }
-    let mut moved = Vec::new();
+    let mut refused = Vec::new();
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
         for (rows, cells) in [
             (16u32, vec![(&short, 4usize, "short"), (&short, 5, "short"), (&short, 8, "short"), (&long, 4, "long")]),
@@ -2199,13 +2319,14 @@ fn a_qwen4_round_past_eight_rows_has_the_bits_of_speculation_off() {
             let Some(mut engine) = budget_engine(kv_format, rows) else { return };
             for (prompts, lanes, kind) in cells {
                 let what = format!("{kv_format:?} {lanes} lanes at a budget of {rows} rows, {kind} prompts");
-                let (compared, widest, lines) = rows_against_spec_off(&mut engine, &prompts[..lanes], &what);
+                let (compared, widest, exact, lines) = rows_against_spec_off(&mut engine, &prompts[..lanes], &what);
                 assert!(widest > 8, "{what}: no round past 8 rows ({widest})");
                 assert!(compared >= lanes * (TOKENS - 1) / 2 || !lines.is_empty(), "{what}: only {compared} rows compared");
-                moved.extend(lines);
+                assert!(exact < compared || !wide_rounds_move_bits(&engine), "{what}: no compared row held by the rule past 8 rows");
+                refused.extend(lines);
             }
             drop(engine);
         }
     }
-    assert!(moved.is_empty(), "{} verify row(s) not spec-off's bits:\n{}", moved.len(), moved.join("\n"));
+    assert!(refused.is_empty(), "{} verify row(s) outside their rule:\n{}", refused.len(), refused.join("\n"));
 }

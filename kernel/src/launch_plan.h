@@ -48,6 +48,13 @@ struct Grid {
   uint32_t x = 1, y = 1, z = 1;
 };
 
+// The grid of a kernel whose CTAs draw their work from one counter until it is done, as many as the card
+// runs at once: `ctas_per_sm` (the kernel's occupancy, which the runtime reports) on every SM. 0, no
+// launch, where the kernel has no image for the card or the card did not say.
+inline constexpr int32_t drawn_work_ctas(const DeviceRecord &d, int32_t ctas_per_sm) {
+  return d.sms > 0 && ctas_per_sm > 0 ? d.sms * ctas_per_sm : 0;
+}
+
 // Whether a launch of `ctas` CTAs puts the card to work: at least 0.6 CTA an SM, the share that picked the
 // fastest tile of each dense FP8 call of #822's sweep. Below it a launch of more CTAs takes about as long.
 inline bool fills_card(const DeviceRecord &d, uint64_t ctas) {
@@ -216,6 +223,26 @@ inline PairedGemvShape paired_gemv_shape(const DeviceRecord &d, int32_t pairs, i
   g.warp_tokens = split ? (tokens + 1) / 2 : tokens;
   g.warps_per_cta = split ? kSplitGemvWarps : paired_gemv_warps_per_cta(d, pairs);
   g.ctas = ((split ? 2 * pairs : pairs) + g.warps_per_cta - 1) / g.warps_per_cta;
+  return g;
+}
+
+// ---- the verify route (fp8_linear_verify.cu, GitHub #983) --------------------------------------------
+
+// The grid of a call of `rows` output rows (a SwiGLU's gate rows) x `tokens`, whose warps each take
+// `warp_rows` rows and kVerifyWarpTokens tokens (the last ones' past the call read and not written): four warps
+// a CTA, or two, or one where more would leave an SM without a CTA. A card that did not say its SMs takes four.
+inline constexpr int32_t kVerifyWarpTokens = 16;
+inline constexpr int32_t kVerifyWarpsPerCta = 4;
+struct VerifyShape {
+  int32_t token_groups = 0, warps_per_cta = 0, ctas = 0;
+};
+inline VerifyShape verify_shape(const DeviceRecord &d, int32_t rows, int32_t warp_rows, int32_t tokens) {
+  VerifyShape g;
+  g.token_groups = (tokens + kVerifyWarpTokens - 1) / kVerifyWarpTokens;
+  const int32_t warps = rows / warp_rows * g.token_groups;
+  g.warps_per_cta = kVerifyWarpsPerCta;
+  while (g.warps_per_cta > 1 && warps < g.warps_per_cta * static_cast<int32_t>(d.sms)) g.warps_per_cta /= 2;
+  g.ctas = (warps + g.warps_per_cta - 1) / g.warps_per_cta;
   return g;
 }
 

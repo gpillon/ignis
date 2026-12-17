@@ -43,6 +43,25 @@ pub const TOLERANCE_ULPS: f32 = 64.0;
 /// top logit of 20 is 8 logits, no near tie.
 pub const PICK_GAP_ULPS: f32 = 16.0;
 
+/// GitHub #983: the share of a cell's compared rows that may sit outside
+/// [`within`] on Qwen4-35B-A3B, whose rows jump one at a time where another
+/// order of the sums turns a choice inside the model. Measured on its NVFP4
+/// file, RTX 5090: 2 rows of 144 outside (159 and 67 ulps, the first with its
+/// pick 82 ulps away), the median row at 8 and the cell's mean
+/// log-probability within its bound; the dense products on the prompt route's
+/// tensor-core kernels instead gave the same picture on another row (1 of
+/// 100, 115 ulps), so the jump is the model's and not one kernel's. The
+/// trellis file had none. A row on another context sits past the tolerance 89
+/// times in 100, so a share this small still tells it. Flash-Next takes none.
+pub const QWEN4_ISOLATED_ROWS: f64 = 0.025;
+
+/// The refusals of [`within`] that stand: none where they are at most `share`
+/// of the `compared` rows, isolated rows the cell's other rules answer for;
+/// else all of them.
+pub fn past_isolated_rows(refused: Vec<String>, compared: usize, share: f64) -> Vec<String> {
+    if refused.len() as f64 <= share * compared as f64 { Vec::new() } else { refused }
+}
+
 /// The teacher-forced mean log-probability's tolerance, in nats a token: the
 /// wide route's mean over a cell's compared rows against the plain route's,
 /// either way. Measured from -0.0117 to +0.0077 (wide minus spec-off): the

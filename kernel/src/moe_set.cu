@@ -29,6 +29,7 @@ std::atomic<int> g_decode_grid[kMoeMaxDevices];  // 0 until the device is prepar
 std::atomic<int> g_staged_grid[kMoeMaxDevices];
 std::atomic<int> g_cluster_size[kMoeMaxDevices];  // 0: the device runs no decode cluster
 std::atomic<int> g_nvfp4_grid[kMoeMaxDevices];    // 0: the device runs no NVFP4 decode kernel
+std::atomic<int> g_nvfp4_verify_grid[kMoeMaxDevices];  // 0: nor the verify one
 
 int32_t prepare(int device) {
   int grid = 0, staged_grid = 0;
@@ -56,6 +57,9 @@ int32_t prepare(int device) {
   int nvfp4_grid = 0;
   prepare_nvfp4_decode(&nvfp4_grid);
   g_nvfp4_grid[device].store(nvfp4_grid);
+  int nvfp4_verify_grid = 0;
+  prepare_nvfp4_verify(&nvfp4_verify_grid);
+  g_nvfp4_verify_grid[device].store(nvfp4_verify_grid);
 #endif
   g_cluster_size[device].store(cluster_size);
   g_staged_grid[device].store(staged_grid);
@@ -88,6 +92,7 @@ int32_t require_prepared(const char *op, DecodeLaunch *decode) {
     decode->staged_grid = g_staged_grid[device].load();
     decode->cluster_size = g_cluster_size[device].load();
     decode->nvfp4_grid = g_nvfp4_grid[device].load();
+    decode->nvfp4_verify_grid = g_nvfp4_verify_grid[device].load();
   }
   return 0;
 }

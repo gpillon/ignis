@@ -26,13 +26,17 @@
 //! over all its lanes' chances ([`DraftLength::allot`]): `sum_i E_i(k)` over
 //! `1 + cost * lanes * k`, the row budget still the widest window a width
 //! runs. Rounds of different widths and windows carry different rows, which
-//! until GitHub #831 (#838 under hq-e8-2b and past 8 rows) moved a lane's
-//! attention in its last bits: the state a lane's rounds leave is the one
-//! draft-free rounds of the same shapes leave, and since #838 of any shape.
+//! until GitHub #831 (#838 under hq-e8-2b) moved a lane's attention in its
+//! last bits: the state a lane's rounds leave is the one draft-free rounds of
+//! the same shapes leave, and since #838 of any shape on the same side of 8
+//! rows (GitHub #983: past them, on a card of compute capability 12.0 and up,
+//! a round's FP8 dense products take all its rows in one launch, whose sums
+//! give a row other last bits than a round within 8 does).
 //!
 //! GitHub #890: a round of several lanes does not cost `1 + cost * lanes * k`
-//! on the RTX 5090: past the decode route's 8 rows it runs in launches of 8,
-//! a step in its time. A load that names the rounds measured there
+//! on the RTX 5090: past the decode route's 8 rows its time takes a step
+//! (measured in the launches of 8 rows that predate GitHub #983's one launch a
+//! dense product). A load that names the rounds measured there
 //! ([`RoundCosts`], `spec.draft_round_costs`) prices each window of each
 //! width at its measured time in place of the column cost: `sum_i E_i(k)`
 //! over `T(lanes, k)`, among the windows measured.
@@ -40,9 +44,11 @@
 //! Only what is verified changes: every draft is still the drafter's, and every
 //! committed token the target's. A round's width was ADR 0056's numerical
 //! class until GitHub #838 (its logits moved in their last bits with it);
-//! since, every row has spec-off's bits at any width, so the text is
-//! spec-off's at any length, as at the whole window (the tests hold it to
-//! the near-tie rule still). The length
+//! since, every row of a round within 8 rows has spec-off's bits, so a length
+//! that keeps its rounds within them, as the default does, writes spec-off's
+//! text, as the whole window does (the tests hold it to the near-tie rule
+//! still); past 8 rows a row has GitHub #983's bits, and the text is
+//! spec-off's up to the near-tie rule (ADR 0056). The length
 //! is decided when the drafts are handed back, from them
 //! alone (those of all the round's lanes, GitHub #834), and the lane keeps
 //! that many: the drafts are what its next round
@@ -85,7 +91,8 @@ impl RoundCosts {
     /// after one of the converter's reference windows (1,536 tokens, code and
     /// prose), the median round of each window after 4 warm-up rounds, the
     /// mean of two passes' medians with no build on the host (within about
-    /// 1% of each other). Past 8 rows a round runs in launches of 8: two
+    /// 1% of each other). Past 8 rows a round ran in launches of 8 there,
+    /// before GitHub #983 took its FP8 dense products in one launch: two
     /// lanes at 3 drafts (8 rows) 8.21 ms, at 4 (10 rows) 11.54.
     pub const QWEN4_DFLASH2_RTX5090: RoundCosts = RoundCosts {
         micros: &[
@@ -239,13 +246,15 @@ impl DraftLength {
     /// which cost the RTX 5090 about twice a round of 8, more than any draft
     /// past 8 rows commits (finding
     /// 2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes);
-    /// since GitHub #838 it runs in launches of 8 rows, about 1.6 times a
-    /// round of 8 since #866's writing changes (GitHub #882): every fixed
-    /// window past them commits less a unit of time at two to four lanes, even
-    /// on code, and this rule, which prices every column alike, verifies past
-    /// them more often than pays (2 to 3% slower overall replayed on #829's
-    /// rounds), so the default stays at the decode route's rows (GitHub #869:
-    /// a setting, for a card or a build where a wider window pays). Each
+    /// from GitHub #838 it ran in launches of 8 rows, about 1.6 times a
+    /// round of 8 after #866's writing changes (GitHub #882, measured before
+    /// GitHub #983 took a round's FP8 dense products in one launch): every
+    /// fixed window past them committed less a unit of time at two to four
+    /// lanes, even on code, and this rule, which prices every column alike,
+    /// verified past them more often than paid (2 to 3% slower overall
+    /// replayed on #829's rounds), so the default stays at the decode route's
+    /// rows (GitHub #869: a setting, for a card or a build where a wider
+    /// window pays). Each
     /// lane verifies its drafts up to that window: within it a draft rides a
     /// column the round computes anyway. A lane alone is allotted what
     /// [`DraftLength::drafts`] gives it, within the rows; with the rule off, or a lane whose
@@ -432,8 +441,9 @@ mod tests {
 
     /// A round past the decode route's 8 rows cost the RTX 5090 about twice a
     /// round of 8 on the tensor-core routes, more than its drafts were
-    /// measured to pay (about 1.6 times in launches of 8 since GitHub #838
-    /// and #866's writing changes, where this rule still loses, GitHub #882):
+    /// measured to pay (about 1.6 times in GitHub #838's launches of 8 after
+    /// #866's writing changes, where this rule still lost, GitHub #882; both
+    /// measured before GitHub #983):
     /// lanes sure of
     /// every draft under a wider budget stay at the widest
     /// window within 8 rows, and a width whose narrowest round is past them

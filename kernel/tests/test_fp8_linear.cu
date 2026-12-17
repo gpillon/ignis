@@ -51,6 +51,11 @@
 //            byte, one launch; refused on a card with no image of it. GitHub #971: the portable form
 //            itself on each of the three tiles and at its plan's pick, against its 128 x 128 tile (the
 //            reference of every form above), byte for byte, on any card.
+//   verify   (GitHub #983) the verify route (ignis_fp8_linear_verify and its SwiGLU) at 9 to 64 tokens, at
+//            Qwen4-35B-A3B's products of a round: within the bound below of fp64; each token's bits the
+//            64-token call's, whatever the call's tokens, the token's place and the segments beside it;
+//            no byte written past the call's tokens; behind a late producer of x, eager and graph, read
+//            back by its dependent; its refusals. On a card without the route, refused by name.
 //   routes   (GitHub #862) IGNIS_SM120A_ROUTES at a prepare: `0` keeps every call on the portable
 //            form, as on a card with no image of the tiled form; `1` gives the card its own; any
 //            other value refuses the prepare, naming the variable.
@@ -661,6 +666,7 @@ void routes_switch() {
   MOE_RC(ignis_fp8_linear_prepare());
   check(ignis_fp8_linear_tiled_here() == 0, "IGNIS_SM120A_ROUTES=0: the tiled form is not here");
   check(tiled_launches() == 0, "IGNIS_SM120A_ROUTES=0: a 200-token call keeps the portable form");
+  check(ignis_fp8_linear_verify_here() == 0, "IGNIS_SM120A_ROUTES=0: the verify route is not here");
   set_environment("IGNIS_SM120A_ROUTES", "2");
   const int32_t refused = ignis_fp8_linear_prepare();
   check(refused != 0 && std::string(ignis_fp8_linear_last_error()).find("IGNIS_SM120A_ROUTES") != std::string::npos,
@@ -1065,6 +1071,177 @@ void persistent_dependent(const std::vector<int> &rows, int cols, int tokens, co
               "its dependent, against the portable form byte for byte\n", what.c_str(), tokens);
 }
 
+// GitHub #983: the verify route on the linears `rows` of one x of `cols` columns (one `swiglu` pair where
+// asked), BF16 or fp32 out.
+void verify_arm(const std::vector<int> &rows, int cols, bool f32_out, bool swiglu, const std::string &what) {
+  constexpr int kMost = IGNIS_FP8_VERIFY_MAX_TOKENS;
+  const int count = static_cast<int>(rows.size());
+  const int size = f32_out ? 4 : 2;
+  std::vector<Fp8Matrix> m;
+  std::vector<DeviceBytes> dw, dy;
+  for (int i = 0; i < count + (swiglu ? 1 : 0); ++i) {
+    m.push_back(make_fp8(static_cast<uint32_t>(9830 + cols + i), rows[swiglu ? 0 : i], cols, 0.004f));
+    dw.emplace_back(m.back().payload.size());
+    upload(dw.back(), m.back().payload);
+  }
+  for (int i = 0; i < count; ++i) dy.emplace_back(static_cast<std::size_t>(kMost) * rows[i] * size);
+  std::vector<uint16_t> x(static_cast<std::size_t>(kMost) * cols);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(79, i, 2.0f));
+  DeviceBytes dx(x.size() * 2);
+  upload(dx, x);
+  // `tokens` of x from `first` on, the segments from `from` to `to`.
+  const auto call = [&](const void *at, int first, int tokens, int from, int to, cudaStream_t st) {
+    const void *xs = static_cast<const uint16_t *>(at) + static_cast<std::size_t>(first) * cols;
+    if (swiglu) return ignis_fp8_linear_verify_swiglu(dw[0].p, dw[1].p, rows[0], cols, xs, tokens, dy[0].p, st);
+    std::vector<ignis_fp8_segment> s;
+    for (int i = from; i < to; ++i) s.push_back({dw[i].p, static_cast<uint32_t>(rows[i]), dy[i].p});
+    return ignis_fp8_linear_verify(s.data(), static_cast<uint32_t>(s.size()), cols, xs, tokens, f32_out ? 1 : 0, st);
+  };
+  if (ignis_fp8_linear_verify_here() == 0) {
+    check(call(dx.p, 0, 16, 0, count, nullptr) != 0 &&
+              std::string(ignis_fp8_linear_last_error()).find("no verify route") != std::string::npos,
+          "fp8 verify " + what + ": refused on a card without the route");
+    return;
+  }
+  const uint64_t launches = ignis_fp8_linear_verify_launches();
+  MOE_RC(call(dx.p, 0, kMost, 0, count, nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  check(ignis_fp8_linear_verify_launches() == launches + 1, "fp8 verify " + what + ": one launch");
+  std::vector<std::vector<uint8_t>> all;
+  for (int i = 0; i < count; ++i) all.push_back(download<uint8_t>(dy[i].p, dy[i].bytes));
+  // The first 8 tokens on the GEMV, the kernel a call past 8 runs in launches of 8 without the route.
+  if (swiglu) {
+    MOE_RC(ignis_fp8_linear_swiglu(dw[0].p, dw[1].p, rows[0], cols, dx.p, 8, dy[0].p, nullptr));
+  } else {
+    std::vector<ignis_fp8_segment> s;
+    for (int i = 0; i < count; ++i) s.push_back({dw[i].p, static_cast<uint32_t>(rows[i]), dy[i].p});
+    MOE_RC(ignis_fp8_linear_grouped(s.data(), static_cast<uint32_t>(count), cols, dx.p, 8, f32_out ? 1 : 0, nullptr));
+  }
+  MOE_CUDA(cudaDeviceSynchronize());
+  std::vector<std::vector<uint8_t>> gemv;
+  for (int i = 0; i < count; ++i) gemv.push_back(download<uint8_t>(dy[i].p, static_cast<std::size_t>(8) * rows[i] * size));
+  const auto value = [&](const uint8_t *at) {
+    if (f32_out) {
+      float v;
+      std::memcpy(&v, at, 4);
+      return static_cast<double>(v);
+    }
+    uint16_t v;
+    std::memcpy(&v, at, 2);
+    return static_cast<double>(bf16_to_f32(v));
+  };
+  int bad = 0, apart = 0;
+  double worst = 0.0;
+  for (int t : {0, 7, 8, 21, 63}) {
+    const std::vector<double> xr = token_row(x, t, cols);
+    for (int i = 0; i < count; ++i) {
+      for (int r = 0; r < rows[i]; ++r) {
+        double ref = 0.0, abs_sum = 0.0;
+        fp8_row_f64(m[i], r, xr.data(), &ref, &abs_sum);
+        double tol = fp8_sum_bound(cols, abs_sum) + std::fabs(ref) * (f32_out ? 0x1p-24 : 0x1p-8) + 1e-30;
+        if (swiglu) {
+          double uv = 0.0, ua = 0.0;
+          fp8_row_f64(m[1], r, xr.data(), &uv, &ua);
+          const double gv = ref;
+          ref = silu(gv) * uv;
+          tol = 1.1 * std::fabs(uv) * fp8_sum_bound(cols, abs_sum) + std::fabs(silu(gv)) * fp8_sum_bound(cols, ua) +
+                std::fabs(ref) * (0x1p-8 + 0x1p-20) + 1e-30;
+        }
+        const std::size_t at = (static_cast<std::size_t>(t) * rows[i] + r) * size;
+        const double got = value(all[i].data() + at);
+        // Each is within `tol` of the product, so the two are within twice it.
+        if (t < 8 && std::fabs(got - value(gemv[i].data() + at)) > 2.0 * tol) ++apart;
+        worst = std::max(worst, std::fabs(got - ref) / tol);
+        if (std::fabs(got - ref) > tol) ++bad;
+      }
+    }
+  }
+  check(bad == 0, "fp8 verify " + what + " within the fp32 accumulation bound of fp64");
+  check(apart == 0, "fp8 verify " + what + " within twice that bound of the 8-token GEMV");
+  // Each token as in the 64-token call, in other calls, at other places, alone or beside its segments.
+  const auto same = [&](int first, int tokens, int from, int to, const std::string &how) {
+    for (int i = from; i < to; ++i) {
+      const std::size_t row = static_cast<std::size_t>(rows[i]) * size;
+      const std::vector<uint8_t> got = download<uint8_t>(dy[i].p, dy[i].bytes);
+      check(std::equal(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(tokens * row),
+                       all[i].begin() + static_cast<std::ptrdiff_t>(first * row)),
+            "fp8 verify " + what + " x " + std::to_string(tokens) + " from " + std::to_string(first) + how + ": segment " +
+                std::to_string(i) + ", each token's bits the 64-token call's");
+      check(std::all_of(got.begin() + static_cast<std::ptrdiff_t>(tokens * row), got.end(), [](uint8_t b) { return b == 0xFF; }),
+            "fp8 verify " + what + " x " + std::to_string(tokens) + how + ": no byte past the call's tokens");
+    }
+  };
+  const auto poison = [&]() {
+    for (DeviceBytes &y : dy) MOE_CUDA(cudaMemset(y.p, 0xFF, y.bytes));
+  };
+  for (const auto &[first, tokens] : std::vector<std::pair<int, int>>{{0, 9}, {3, 12}, {5, 16}, {1, 17}, {11, 24}, {32, 32}, {7, 33}}) {
+    poison();
+    MOE_RC(call(dx.p, first, tokens, 0, count, nullptr));
+    MOE_CUDA(cudaDeviceSynchronize());
+    same(first, tokens, 0, count, "");
+  }
+  for (int i = 0; count > 1 && i < count; ++i) {
+    poison();
+    MOE_RC(call(dx.p, 2, 20, i, i + 1, nullptr));
+    MOE_CUDA(cudaDeviceSynchronize());
+    same(2, 20, i, i + 1, " alone");
+  }
+  // Behind a late producer of x, the outputs read back by the launch's own dependents.
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DeviceBytes late(dx.bytes);
+  std::vector<DeviceBytes> got;
+  for (const DeviceBytes &y : dy) got.emplace_back(y.bytes);
+  for (const bool graph : {false, true}) {
+    for (DeviceBytes &g : got) MOE_CUDA(cudaMemset(g.p, 0, g.bytes));
+    MOE_CUDA(cudaDeviceSynchronize());
+    if (graph) MOE_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    MOE_CUDA(cudaMemsetAsync(late.p, 0xFF, late.bytes, st));
+    for (DeviceBytes &y : dy) MOE_CUDA(cudaMemsetAsync(y.p, 0xFF, y.bytes, st));
+    late_producer<<<8, 256, 0, st>>>(dx.as<uint16_t>(), late.as<uint16_t>(), late.bytes / 2, kLateNs);
+    MOE_CUDA(cudaGetLastError());
+    MOE_RC(call(late.p, 0, kMost, 0, count, st));
+    for (int i = 0; i < count; ++i) launch_dependent_copy(dy[i].p, got[i].p, got[i].bytes, st, true);
+    if (graph) {
+      cudaGraph_t captured = nullptr;
+      MOE_CUDA(cudaStreamEndCapture(st, &captured));
+      cudaGraphExec_t exec = nullptr;
+      MOE_CUDA(cudaGraphInstantiate(&exec, captured, 0));
+      MOE_CUDA(cudaGraphLaunch(exec, st));
+      MOE_CUDA(cudaStreamSynchronize(st));
+      MOE_CUDA(cudaGraphExecDestroy(exec));
+      MOE_CUDA(cudaGraphDestroy(captured));
+    }
+    MOE_CUDA(cudaStreamSynchronize(st));
+    for (int i = 0; i < count; ++i) {
+      check(download<uint8_t>(got[i].p, got[i].bytes) == all[i],
+            "fp8 verify " + what + (graph ? " (graph)" : " (eager)") + ": segment " + std::to_string(i) + " behind a late producer of x");
+    }
+  }
+  MOE_CUDA(cudaStreamDestroy(st));
+  std::printf("  verify %s: worst error %.2f of bound, %d over; seven widths and places, the bits of the 64-token call; behind a late x\n",
+              what.c_str(), worst, bad);
+}
+
+void verify_refusals() {
+  if (ignis_fp8_linear_verify_here() == 0) return;
+  DeviceBytes b(1 << 20);
+  const auto refused = [&](const char *what, const ignis_fp8_segment &s, uint32_t count, uint32_t cols, const void *x, uint32_t tokens,
+                           const char *reason) {
+    const int32_t rc = ignis_fp8_linear_verify(&s, count, cols, x, tokens, 0, nullptr);
+    const std::string message = ignis_fp8_linear_last_error();
+    check(rc != 0 && message.find(reason) != std::string::npos, std::string("fp8 verify: ") + what + " refused, got " + message);
+  };
+  const ignis_fp8_segment ok{b.p, 16, b.p};
+  refused("8 tokens", ok, 1, 512, b.p, 8, "9..64 tokens");
+  refused("65 tokens", ok, 1, 512, b.p, 65, "9..64 tokens");
+  refused("576 columns", ok, 1, 576, b.p, 16, "multiple of 512");
+  refused("no segment", ok, 0, 512, b.p, 16, "segments");
+  refused("24 rows", {b.p, 24, b.p}, 1, 512, b.p, 16, "multiple of 16");
+  refused("a NULL weight", {nullptr, 16, b.p}, 1, 512, b.p, 16, "NULL pointer");
+  refused("an unaligned x", ok, 1, 512, b.as<char>() + 2, 16, "16-byte aligned");
+}
+
 // GitHub #956 (the review of spec #954): the bytes of `pattern` over the stack below the caller, so a
 // frame the next call builds there reads them wherever it writes nothing (a struct's padding).
 __noinline__ void poison_stack(unsigned char pattern) {
@@ -1353,6 +1530,14 @@ int main() {
   quantize_arm(16, 6144);
   quantize_arm(3, 2560);
   tiled_shapes();
+  // GitHub #983: a Qwen4-35B-A3B verify round's products.
+  verify_arm({8192, 4096, 32, 32}, 2048, false, false, "GDN [12352][2048]");
+  verify_arm({8192, 512, 512}, 2048, false, false, "q|k|v [9216][2048]");
+  verify_arm({2048}, 4096, false, false, "out [2048][4096]");
+  verify_arm({640}, 2048, false, false, "indexer [640][2048]");
+  verify_arm({512}, 2048, false, true, "shared gate|up [512][2048]");
+  verify_arm({2048}, 512, true, false, "shared down [2048][512]");
+  verify_refusals();
   routes_switch();
   if (g_failed != 0) {
     std::fprintf(stderr, "test_fp8_linear: %d failure(s)\n", g_failed);

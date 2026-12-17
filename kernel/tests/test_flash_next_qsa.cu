@@ -32,8 +32,10 @@
 //               where the card holds the tiled route (qsa::run's tiled launches two fewer).
 //   one-row     (GitHub #838) a verify call's rows against the one-row calls at their positions,
 //               on two hq-e8-2b stores filled by the same calls: the listed rows each row decodes
-//               and the layer's output, within 8 rows and past them. Qwen4-35B-A3B: bit for bit;
-//               Flash-Next keeps its rule until #826 (a later column reads its round's earlier
+//               and the layer's output, within 8 rows and past them. Qwen4-35B-A3B: bit for bit, past
+//               8 rows with the projections in launches of 8; with them in one launch, where the card
+//               runs the verify route (GitHub #983), within the tolerance, a row's bits the same at
+//               12 rows and at 15. Flash-Next keeps its rule until #826 (a later column reads its round's earlier
 //               columns as the call's plain rows).
 //   producers   (GitHub #960) prompt chunks on FP8 activations (Batch::fp8_activations) with their
 //               producers' codes -- x's given as the mix writes them, the o projection's written by the
@@ -92,6 +94,18 @@ namespace qsa = ignis::flash_next::qsa;
 namespace sparse = ignis::flash_next::sparse;
 
 namespace {
+
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value != nullptr ? value : "");
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
 
 constexpr int H = test_geometry::kHidden;
 constexpr int QH = test_geometry::kQueryHeads;
@@ -1552,20 +1566,73 @@ int main() {
       const std::vector<int> lanes(lanes_all, lanes_all + kSlots);
       const std::vector<int32_t> firsts(at, at + kSlots);
       const int rows = kSlots * T;
+      // GitHub #983: the projections in one launch, here and at a column fewer, then in launches of 8, each
+      // call from the store's bytes before it (its appends overwrite the residuals its first rows read).
+      const bool one_launch = fn::takes_verify_launch(fn::WeightFormat::Fp8RowScale, H, rows) && fn::verify_launch_rows(g, rows) > 0;
+      std::vector<uint16_t> tensor_cores;
+      if (one_launch) {
+        const std::vector<std::unique_ptr<DeviceBytes> *> planes = {&va.k, &va.v, &va.k_meta, &va.v_meta, &va.res_k, &va.res_v, &va.ring};
+        std::vector<DeviceBytes> kept;
+        for (const auto *plane : planes) {
+          kept.emplace_back((*plane)->bytes);
+          MOE_CUDA(cudaMemcpy(kept.back().p, (*plane)->p, (*plane)->bytes, cudaMemcpyDeviceToDevice));
+        }
+        const auto restore = [&]() {
+          for (std::size_t i = 0; i < planes.size(); ++i) {
+            MOE_CUDA(cudaMemcpy((*planes[i])->p, kept[i].p, kept[i].bytes, cudaMemcpyDeviceToDevice));
+          }
+          MOE_CUDA(cudaDeviceSynchronize());
+        };
+        const uint64_t before = ignis_fp8_linear_verify_launches();
+        run_on(ka, lanes, firsts, T, false, true, d_y_bf16.p);
+        check(ignis_fp8_linear_verify_launches() == before + 2, "one-row: the projections take one launch each");
+        tensor_cores = download<uint16_t>(d_y_bf16.p, static_cast<std::size_t>(rows) * H);
+        restore();
+        run_on(ka, lanes, firsts, T - 1, false, true, d_y_bf16.p);
+        const std::vector<uint16_t> fewer = download<uint16_t>(d_y_bf16.p, static_cast<std::size_t>(rows - kSlots) * H);
+        for (int l = 0; l < kSlots; ++l) {
+          const auto from = tensor_cores.begin() + static_cast<std::ptrdiff_t>(l * T) * H;
+          check(std::equal(from, from + static_cast<std::ptrdiff_t>(T - 1) * H,
+                           fewer.begin() + static_cast<std::ptrdiff_t>(l * (T - 1)) * H),
+                "one-row: lane " + std::to_string(l) + "'s rows have the same bits in calls of " + std::to_string(rows) +
+                    " rows and " + std::to_string(rows - kSlots));
+        }
+        restore();
+        set_environment("IGNIS_SM120A_ROUTES", "0");
+        FN_RC(ignis_fp8_linear_prepare());
+      }
       run_on(ka, lanes, firsts, T, false, true, d_y_bf16.p);
+      if (one_launch) {
+        set_environment("IGNIS_SM120A_ROUTES", nullptr);
+        FN_RC(ignis_fp8_linear_prepare());
+      }
       const std::vector<uint16_t> wide = download<uint16_t>(d_y_bf16.p, static_cast<std::size_t>(rows) * H);
       int moved = 0;
+      double drift = 0.0;
       for (int l = 0; l < kSlots; ++l) {
         for (int t = 0; t < T; ++t) {
           run_on(kb, {lanes_all[l]}, {at[l] + t}, 1, false, false, d_y_hq.p);
           const std::vector<uint16_t> one = download<uint16_t>(d_y_hq.p, H);
-          moved += std::equal(one.begin(), one.end(), wide.begin() + static_cast<std::size_t>(l * T + t) * H) ? 0 : 1;
+          const std::size_t row = static_cast<std::size_t>(l * T + t) * H;
+          moved += std::equal(one.begin(), one.end(), wide.begin() + row) ? 0 : 1;
+          if (one_launch) {
+            double most = 0.0, off = 0.0;
+            for (int i = 0; i < H; ++i) {
+              most = std::max(most, std::fabs(static_cast<double>(bf16_to_f32(one[i]))));
+              off = std::max(off, std::fabs(static_cast<double>(bf16_to_f32(one[i])) - bf16_to_f32(tensor_cores[row + i])));
+            }
+            drift = std::max(drift, off / most);
+          }
         }
       }
       std::printf("  one-row: the layer's verify call of %d rows: %d rows not the one-row call's\n", rows, moved);
       if (kOneRowBits) {
         check(moved == 0, "one-row: a verify call of " + std::to_string(rows) +
                               " rows gives every row its one-row call's output, bit for bit");
+      }
+      if (one_launch) {
+        std::printf("  one-row: with the projections in one launch, off by at most %.2e of the row's largest output\n", drift);
+        check(drift <= 0x1p-6, "one-row: with the projections in one launch, within 2^-6 of the row's largest output");
       }
       for (int lane : lanes_all) at[lane] += T;
     }

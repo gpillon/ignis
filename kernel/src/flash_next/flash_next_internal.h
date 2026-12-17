@@ -220,7 +220,8 @@ struct Linear {
 // FP8, our BF16 route otherwise (the vendored BF16 linear only admits its
 // registered 27B problems). [S1: kernel/src/flash_next/linear.cu, its next
 // commit; until it lands a slice's test may shim it over ignis_fp8_linear.] With `launch_rows`
-// (GitHub #838, heads.h's verify_launch_rows) in launches of at most that many rows. With
+// (GitHub #838, heads.h's verify_launch_rows) a verify call's rows past them run in one launch where
+// takes_verify_launch says so, else in launches of at most that many. With
 // `fp8_activations` (GitHub #880, a prompt chunk's Batch::fp8_activations), a weight
 // takes_fp8_activations takes runs on FP8 activations instead: x quantized per token to E4M3 in
 // `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); GitHub #942: or, on a
@@ -233,6 +234,13 @@ struct Linear {
 // and scales x's producer wrote, ignis_image_quantize_tokens' bytes of x, and quantizes nothing; the
 // INT8 route and every other call ignore them.
 struct Fp8Activations;
+
+// GitHub #983: whether a verify call of `rows` rows, past the GEMV's, of a matrix of `format` with `cols`
+// columns runs in one launch on the BF16 tensor cores (ignis_fp8_linear_verify): FP8 row-scale, on a
+// card that runs the route (compute capability 12.0). Its rows' bits are the route's own, not their
+// one-row calls' (ADR 0056). [linear.cu]
+bool takes_verify_launch(WeightFormat format, int32_t cols, int32_t rows);
+
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
                   bool fp8_activations = false, const Fp8Activations *codes = nullptr);
@@ -384,8 +392,9 @@ int32_t fn_quantize_rows(const void *x, uint32_t tokens, uint32_t cols, void *co
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
 // (ignis_fp8_linear_grouped_paired) up to its IGNIS_FP8_PAIRED_MAX_COLS columns, the one-row form
-// past them, the same bits either way; with `launch_rows`, any rows in launches of at most that
-// many (GitHub #838). GitHub #881: `format` F6RowScale, segments in the six-bit form
+// past them, the same bits either way; with `launch_rows`, any rows, in one launch where
+// takes_verify_launch says so (GitHub #983), else in launches of at most that many (GitHub #838).
+// GitHub #881: `format` F6RowScale, segments in the six-bit form
 // (ignis_f6_linear_grouped). 0, or -1 with fn_set_error. [linear.cu]
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
                           cudaStream_t stream, int32_t launch_rows = 0,
@@ -814,7 +823,8 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 // format (ignis_moe.h's IGNIS_MOE_FORMAT_*), chosen here on the host, each slot's K read on the
 // device: trellis's decode route (fn_moe_experts_decode) when `decode`, else its prefill route;
 // NVFP4's tensor-core entries the same way, ignis_moe_nvfp4_experts_decode_mma (GitHub #849) in
-// launches of workspace.decode_tokens rows too and ignis_moe_nvfp4_experts_prefill_mma (GitHub
+// one launch of up to workspace.decode_tokens rows, past them ignis_moe_nvfp4_experts_verify_mma
+// (GitHub #983), the same bits, and ignis_moe_nvfp4_experts_prefill_mma (GitHub
 // #848) with its prompt rows quantized by the layer's activation `scales` (NULL for a trellis
 // table; for an NVFP4 one, GitHub #939, each row by its own scale), or with `nvfp4_reference`
 // #847's reference kernel ignis_moe_nvfp4_experts_prefill in its place.

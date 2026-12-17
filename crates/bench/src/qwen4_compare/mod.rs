@@ -295,7 +295,8 @@ impl Start {
 /// with no text of it: the sha256 of its answer, its reasoning and its tool
 /// calls' names and arguments ([`answer_sha256`]), and the tokens it wrote. A
 /// change that keeps the bits answers as its baseline does, and on
-/// Qwen4-35B-A3B a load that drafts answers as one that does not (ADR 0056).
+/// Qwen4-35B-A3B a load that drafts answers as one that does not, within 8
+/// rows a round (ADR 0056).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     /// The request, by its kind and its place among them: `code 2`, `agent

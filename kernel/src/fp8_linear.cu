@@ -941,6 +941,7 @@ extern "C" int32_t ignis_fp8_linear_prepare(void) {
   // GitHub #822: the tiled route, where the device holds its image.
   bool tiled = false;
   if (fp8_tiled_prepare(device, tiled) != 0) return -1;
+  if (fp8_verify_prepare(device) != 0) return -1;
   g_prepared[device].store(true);
   return 0;
 }

@@ -936,14 +936,17 @@ config_group! {
         /// lanes verify the number of their drafters' drafts that pays for
         /// its columns at this cost over all of them, by the chance the
         /// drafter states for each, a lane alone its own, up to four lanes
-        /// within `draft_length_rows` (8) rows a round (past 8 a round costs the RTX 5090 about
-        /// 1.6 times a round of 8; from five lanes, one draft each where the
+        /// within `draft_length_rows` (8) rows a round (past 8 a round cost the RTX 5090 about
+        /// 1.6 times a round of 8 in the launches of 8 rows measured before
+        /// GitHub #983; from five lanes, one draft each where the
         /// row budget leaves it); `0` verifies the whole window every round. The default is the RTX 5090's measurement.
         /// DFlash2 under `draft_round_costs: rtx5090` (the `rtx5090`
         /// profile's) prices a round of one to four lanes at its measured
         /// time instead, past 8 rows where it pays. A speed
-        /// setting only: every length commits the target's text, a round's
-        /// width moving no bit of a row. Read by both of
+        /// setting: every length commits the target's text, a round's
+        /// width within 8 rows moving no bit of a row; past them, on a card
+        /// of compute capability 12.0 and up, a row's last bits are those of
+        /// the round's one-launch FP8 products (GitHub #983, ADR 0056). Read by both of
         /// Qwen4-35B-A3B's drafters, DFlash2 and the MTP head (which also
         /// stops its chain at it, beside `draft_step_cost`); on Flash-Next,
         /// whose head scores the whole head and states no chance, it is
@@ -968,13 +971,16 @@ config_group! {
         /// windows whose rows (lanes x (drafts + 1)) stay within this many,
         /// the one that pays at `draft_column_cost`, at least one draft each
         /// however many lanes share the round. The default is the decode
-        /// route's 8 rows: past them a round costs the RTX 5090 about 1.6
-        /// times a round of 8, so up to four lanes stay within them whatever
+        /// route's 8 rows: past them a round cost the RTX 5090 about 1.6
+        /// times a round of 8 in the launches of 8 rows measured before
+        /// GitHub #983, so up to four lanes stay within them whatever
         /// the row budget. A round stays within the row budget
         /// (`draft_rows`) too. Rounds of one to four lanes priced at measured
         /// times (`draft_round_costs`) choose among the windows measured
-        /// instead, past 8 rows where they pay. A speed setting only: a round's width moves no
-        /// bit of a row. Read by both of Qwen4-35B-A3B's drafters where they
+        /// instead, past 8 rows where they pay. A speed setting: within 8 rows a round's width moves no
+        /// bit of a row; past them, on a card of compute capability 12.0 and
+        /// up, a row's last bits are those of the round's one-launch FP8
+        /// products (GitHub #983, ADR 0056). Read by both of Qwen4-35B-A3B's drafters where they
         /// state a chance for their drafts (DFlash2, and the MTP head on its
         /// draft vocabulary); with a `draft_column_cost` of `0`, and on
         /// Flash-Next, it is ignored.
@@ -985,15 +991,18 @@ config_group! {
         /// prices a round at. `linear`, the default, prices each verified
         /// draft column at `draft_column_cost` for each lane of the round,
         /// within `draft_length_rows`. `rtx5090` prices a round of one to
-        /// four lanes at the time this build measured on the RTX 5090 for
-        /// its lanes and its drafts, within 16 rows, the `rtx5090` profile's:
-        /// past 8 rows a round runs in launches of 8, a step in its time
-        /// that a column cost cannot see, so rounds of two to four lanes
+        /// four lanes at the time measured on the RTX 5090 for its lanes and
+        /// its drafts, within 16 rows, the `rtx5090` profile's, in the
+        /// launches of 8 rows measured before GitHub #983: past 8 rows a
+        /// round's time takes a step that a column cost cannot see, so rounds of two to four lanes
         /// verify past 8 rows where their drafts pay for it, whatever
         /// `draft_length_rows`, and within 8 where they do not; a round stays
         /// within the row budget (`draft_rows`), so past 8 rows only beside a
-        /// wider one (`16`). From five lanes, the column cost. A speed setting
-        /// only: a round's width moves no bit of a row. Read by DFlash2
+        /// wider one (`16`). From five lanes, the column cost. A speed setting:
+        /// within 8 rows a round's width moves no bit of a row; past them, on
+        /// a card of compute capability 12.0 and up, a row's last bits are
+        /// those of the round's one-launch FP8 products (GitHub #983, ADR
+        /// 0056). Read by DFlash2
         /// alone, where it states a chance for its drafts: with a
         /// `draft_column_cost` of `0`, beside the MTP head, whose rounds keep
         /// the column cost, and on Flash-Next, it is ignored.

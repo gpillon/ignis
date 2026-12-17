@@ -608,8 +608,8 @@ pub(super) fn drafts_table(record: &Record, arm: Arm) -> String {
 
 /// GitHub #867: what the run flags before any timing.
 const ANSWERS_DIFFER: &str = "ANSWERS DIFFER, read before any timing: a change that keeps the bits answers as its baseline does, and on \
-Qwen4-35B-A3B a load that drafts commits the text of one that does not, bit for bit (ADR 0056, whose near tie its rounds meet with no \
-drift, and which a served text, without its logits, cannot show), so each request below is answered past it:";
+Qwen4-35B-A3B a load that drafts within 8 rows a round commits the text of one that does not, bit for bit (ADR 0056; past 8 rows up to a \
+near tie, which a served text, without its logits, cannot show), so at the default budget each request below is answered past it:";
 
 /// GitHub #867: one build's answers on one way of drafting, against a
 /// reference's: the requests answered alike, of those either answered, and
