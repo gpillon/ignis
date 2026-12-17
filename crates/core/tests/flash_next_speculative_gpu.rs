@@ -149,6 +149,7 @@ use ignis_core::flash_next::{
     LaneRound, RoundLogits, SpeculativeRun,
 };
 use ignis_core::draft_vocab::DraftVocab;
+use ignis_core::flash_next::writing::ForcedStep;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::prefill_attention::{PrefillDenseActivations, PrefillDenseFormat};
@@ -1380,9 +1381,9 @@ fn the_heads_drafts_never_read_a_rejected_column() {
 
 /// A load of eight decode lanes with the MTP head at a verify budget of
 /// `rows`, or None with a skip.
-fn budget_engine(kv_format: KvFormat, rows: u32) -> Option<FlashNextEngine> {
-    let path = artifact(true)?;
-    let speculation = FlashNextSpeculation::new(SpeculativeBackend::Mtp, DRAFT_TOKENS, rows).expect("valid");
+fn budget_engine(kv_format: KvFormat, backend: SpeculativeBackend, rows: u32) -> Option<FlashNextEngine> {
+    let path = artifact(backend == SpeculativeBackend::Mtp)?;
+    let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, rows).expect("valid");
     let options = EngineOptions {
         max_context_tokens: 8192,
         kv_format,
@@ -1464,16 +1465,145 @@ fn commits_follow_picks(
 
 /// One verify row on the teacher's text: its round, lane, column and the
 /// text index its column held, its drift from the plain route's row there,
-/// and both routes' log-probability of the text's next token (plain, wide;
-/// None at the text's last token).
+/// whether it has that row's bits, and both routes' log-probability of the
+/// text's next token (plain, wide).
 struct Forced {
     round: usize,
     lane: usize,
     column: usize,
     at: usize,
     drift: RowDrift,
+    same_bits: bool,
     worst: String,
-    log_probs: Option<(f64, f64)>,
+    log_probs: (f64, f64),
+}
+
+impl Forced {
+    fn named(&self, what: &str) -> String {
+        format!("{what} round {} lane {} column {} (text index {})", self.round, self.lane, self.column, self.at)
+    }
+}
+
+/// A set's lanes walked along speculation off's own greedy text through the
+/// verify rounds of `engine`, a verify-only load: every round's rows, its
+/// lanes x its columns, and a digest of speculation off's rows, which no
+/// change of a verify round may move.
+struct Taught {
+    rows: Vec<Forced>,
+    round_rows: usize,
+    off_digest: u64,
+}
+
+/// Speculation off's rows on its own text, then the same text forced through
+/// the load's verify rounds ([`FlashNextEngine::forced_walk`]): each round
+/// commits the text whatever its rows pick, so a lane whose pick moves at a
+/// near tie stays in the comparison and every lane is compared at every token
+/// it wrote but the last (GitHub #986; offering the text as drafts, a lane
+/// left at its first moved pick). The lanes keep together, so every round has
+/// the set's width.
+fn teacher_forced(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &str) -> Taught {
+    let vocab = engine.vocab();
+    let lanes = set.len();
+    let mut off_rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
+    let off = engine
+        .generate_with_logits(set, TOKENS, &mut |round| {
+            assert_eq!((round.lanes.len(), round.columns), (lanes, 1), "{what}: a spec-off round's shape");
+            off_rows.push(round.rows.to_vec());
+        })
+        .unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+    for (t, rows) in off_rows.iter().enumerate().take(TOKENS - 1) {
+        for (lane, row) in rows.chunks_exact(vocab).enumerate() {
+            assert_eq!(off[lane][t + 1], logit_drift::argmax(row).0, "{what}: spec-off lane {lane} drew past its row at {t}");
+        }
+    }
+    let off_digest =
+        off_rows.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    let columns = engine.forced_window(lanes) + 1;
+    assert!(columns > 1, "{what}: no round verifies a draft");
+    let openings: Vec<(&[u32], u32)> = set.iter().zip(&off).map(|(p, t)| (&p[..], t[0])).collect();
+    let mut opening = vec![0u16; lanes * vocab];
+    let mut walk = engine.forced_walk(&openings, &mut opening).unwrap_or_else(|e| panic!("{what}: open the walk: {e}"));
+    let mut rows = Vec::with_capacity(lanes * (TOKENS - 1));
+    let mut round_rows = vec![0u16; lanes * columns * vocab];
+    for (round, from) in (0..TOKENS - 1).step_by(columns).enumerate() {
+        let read = columns.min(TOKENS - 1 - from);
+        let steps: Vec<ForcedStep<'_>> = off
+            .iter()
+            .enumerate()
+            .map(|(lane, text)| ForcedStep { lane, anchor: text[from], run: &text[from + 1..=from + read] })
+            .collect();
+        walk.round(&steps, &mut round_rows).unwrap_or_else(|e| panic!("{what}: round {round}: {e}"));
+        for lane in 0..lanes {
+            for column in 0..read {
+                let at = from + column;
+                let on = &round_rows[(lane * columns + column) * vocab..][..vocab];
+                let plain = &off_rows[at][lane * vocab..][..vocab];
+                let next = off[lane][at + 1];
+                let drift = row_drift(plain, on);
+                let worst = format!(
+                    "id {} moved {} -> {} (pick {} at {})",
+                    drift.worst,
+                    logit_drift::bf16(plain[drift.worst as usize]),
+                    logit_drift::bf16(on[drift.worst as usize]),
+                    drift.pick_off,
+                    logit_drift::bf16(plain[drift.pick_off as usize])
+                );
+                let log_probs = (log_prob(plain, next), log_prob(on, next));
+                rows.push(Forced { round, lane, column, at, drift, same_bits: plain == on, worst, log_probs });
+            }
+        }
+    }
+    Taught { rows, round_rows: lanes * columns, off_digest }
+}
+
+/// Every row of `taught` under ADR 0056's rule of a round past 8 rows: each
+/// logit within [`TOLERANCE_ULPS`] of speculation off's row, a moved pick
+/// within [`PICK_GAP_ULPS`], a cell's isolated rows apart on Qwen4-35B-A3B
+/// ([`QWEN4_ISOLATED_ROWS`], GitHub #983; Flash-Next takes none), and the
+/// text's mean log-probability within [`MEAN_LOG_PROB_NATS`]. A line for
+/// each refusal; prints the drift.
+fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
+    let rows = &taught.rows;
+    let outside: Vec<String> = rows
+        .iter()
+        .filter_map(|f| {
+            let e = logit_drift::within(&f.drift, TOLERANCE_ULPS, PICK_GAP_ULPS).err()?;
+            Some(format!("{}: {e}; {}", f.named(what), f.worst))
+        })
+        .collect();
+    outside.iter().for_each(|line| println!("outside the drift rule: {line}"));
+    let past = outside.len();
+    let share = if qwen4() { QWEN4_ISOLATED_ROWS } else { 0.0 };
+    let mut refused = logit_drift::past_isolated_rows(outside, rows.len(), share);
+    let mean = |pick: fn(&(f64, f64)) -> f64| rows.iter().map(|f| pick(&f.log_probs)).sum::<f64>() / rows.len() as f64;
+    let (plain, wide) = (mean(|p| p.0), mean(|p| p.1));
+    if (wide - plain).abs() > MEAN_LOG_PROB_NATS {
+        refused.push(format!("{what}: mean log-probability {wide} against spec-off's {plain}, past {MEAN_LOG_PROB_NATS}"));
+    }
+    let mut ulps: Vec<f32> = rows.iter().map(|f| f.drift.ulps).collect();
+    ulps.sort_by(f32::total_cmp);
+    let widest = rows.iter().max_by(|a, b| a.drift.ulps.total_cmp(&b.drift.ulps)).expect("a row");
+    let moved: Vec<String> = rows
+        .iter()
+        .filter(|f| f.drift.pick_off != f.drift.pick_on)
+        .map(|f| format!("lane {}@{} gap {}", f.lane, f.at, f.drift.gap_ulps))
+        .collect();
+    println!(
+        "{what}: {} teacher-forced rows in rounds of {}, {past} outside, drift ulps max {} (lane {}@{}: {}) p99 {} median {}, \
+         picks moved [{}], mean log-prob spec-off {plain:.6} wide {wide:.6} (diff {:.3e}); spec-off rows digest {:016x}",
+        rows.len(),
+        taught.round_rows,
+        widest.drift.ulps,
+        widest.lane,
+        widest.at,
+        widest.worst,
+        ulps[ulps.len() * 99 / 100],
+        ulps[ulps.len() / 2],
+        moved.join(", "),
+        wide - plain,
+        taught.off_digest
+    );
+    refused
 }
 
 /// The band's runs so far, by KV format, the window the pair's lanes draft
@@ -1510,7 +1640,6 @@ fn budget_cell(
     what: &str,
 ) -> (Vec<String>, CellAcceptance) {
     let vocab = engine.vocab();
-    let lanes = set.len();
     let mut refused = Vec::new();
 
     // The state, exact: a rejected draft is a draft never made, and so in
@@ -1539,123 +1668,6 @@ fn budget_cell(
         for (lane, (p, q)) in oracle.probes.iter().zip(&none.probes).enumerate() {
             assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the oracle's rounds is not none's");
         }
-    }
-
-    // The teacher: speculation off, every round's rows kept. Its draw is its
-    // rows' pick.
-    let mut off_rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
-    let off = engine
-        .generate_with_logits(set, TOKENS, &mut |round| {
-            assert_eq!((round.lanes.len(), round.columns), (lanes, 1), "{what}: a spec-off round's shape");
-            off_rows.push(round.rows.to_vec());
-        })
-        .unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
-    for (t, rows) in off_rows.iter().enumerate().take(TOKENS - 1) {
-        for (lane, row) in rows.chunks_exact(vocab).enumerate() {
-            assert_eq!(off[lane][t + 1], logit_drift::argmax(row).0, "{what}: spec-off lane {lane} drew past its row at {t}");
-        }
-    }
-
-    // Teacher-forced: the verify rounds offered spec-off's text as drafts, so
-    // every column holds the teacher's token while the lane's committed text
-    // is the teacher's; each row is held to spec-off's at the same text index.
-    let positions = std::cell::RefCell::new(vec![0usize; lanes]);
-    let mut forced: Vec<Forced> = Vec::new();
-    let mut taught_picks = Vec::new();
-    let teacher = |lane: usize, p: usize| -> Vec<u32> { off[lane][(p + 1).min(TOKENS)..(p + 1 + DRAFT_TOKENS as usize).min(TOKENS)].to_vec() };
-    let taught = run_with(
-        engine,
-        set,
-        Some(&mut |lane, emitted, w| {
-            positions.borrow_mut()[lane] = emitted.len();
-            let mut drafts = teacher(lane, emitted.len());
-            drafts.truncate(w as usize);
-            drafts
-        }),
-        Some(&mut |round| {
-            let positions = positions.borrow();
-            for (a, &lane) in round.lanes.iter().enumerate() {
-                for column in 0..round.columns {
-                    let at = positions[lane] + column;
-                    if at >= TOKENS {
-                        continue;
-                    }
-                    let on = &round.rows[(a * round.columns + column) * vocab..][..vocab];
-                    let plain = &off_rows[at][lane * vocab..][..vocab];
-                    let log_probs = (at + 1 < TOKENS).then(|| {
-                        let next = off[lane][at + 1];
-                        (log_prob(plain, next), log_prob(on, next))
-                    });
-                    let drift = row_drift(plain, on);
-                    let worst = format!(
-                        "id {} moved {} -> {} (pick {} at {})",
-                        drift.worst,
-                        logit_drift::bf16(plain[drift.worst as usize]),
-                        logit_drift::bf16(on[drift.worst as usize]),
-                        drift.pick_off,
-                        logit_drift::bf16(plain[drift.pick_off as usize])
-                    );
-                    forced.push(Forced { round: taught_picks.len(), lane, column, at, drift, worst, log_probs });
-                }
-            }
-            taught_picks.push(picks_of(&round, vocab));
-        }),
-    );
-    refused.extend(commits_follow_picks(&taught, &taught_picks, &|_, lane, p| teacher(lane, p), &format!("{what} teacher-forced")));
-
-    // A row is on the teacher's text when its column was drafted and its
-    // lane's text up to the round's anchor is the teacher's: a lane whose
-    // pick moved leaves the comparison after that round (no cascade).
-    let mut anchors = std::collections::HashMap::new();
-    let mut valid = std::collections::HashSet::new();
-    let mut at = vec![0usize; lanes];
-    for (r, round) in taught.rounds.iter().enumerate() {
-        for (lane_round, &lane) in round.iter().zip(&taught_picks[r].lanes) {
-            let p = at[lane];
-            anchors.insert((r, lane), p);
-            if taught.tokens[lane][..=p] == off[lane][..=p] {
-                for column in 0..=lane_round.extent as usize {
-                    valid.insert((r, lane, column));
-                }
-            }
-            at[lane] = p + lane_round.committed as usize;
-        }
-    }
-    for f in &forced {
-        assert_eq!(Some(&(f.at - f.column)), anchors.get(&(f.round, f.lane)), "{what}: round {} lane {}'s anchor", f.round, f.lane);
-    }
-    let left = (0..lanes).filter(|&lane| taught.tokens[lane] != off[lane]).count();
-    let compared: Vec<&Forced> = forced.iter().filter(|f| valid.contains(&(f.round, f.lane, f.column))).collect();
-    assert!(compared.len() >= lanes * (TOKENS - 1) / 2, "{what}: only {} teacher-forced rows compared", compared.len());
-    let outside: Vec<String> = compared
-        .iter()
-        .filter_map(|f| {
-            let e = logit_drift::within(&f.drift, TOLERANCE_ULPS, PICK_GAP_ULPS).err()?;
-            Some(format!(
-                "{what} teacher-forced round {} lane {} column {} (text index {}): {e}; {}",
-                f.round, f.lane, f.column, f.at, f.worst
-            ))
-        })
-        .collect();
-    outside.iter().for_each(|line| println!("outside the drift rule: {line}"));
-    // GitHub #983: isolated rows pass on Qwen4-35B-A3B, none on Flash-Next.
-    let share = if qwen4() { QWEN4_ISOLATED_ROWS } else { 0.0 };
-    refused.extend(logit_drift::past_isolated_rows(outside, compared.len(), share));
-    let mut ulps: Vec<f32> = compared.iter().map(|f| f.drift.ulps).collect();
-    ulps.sort_by(f32::total_cmp);
-    let widest = compared.iter().max_by(|a, b| a.drift.ulps.total_cmp(&b.drift.ulps)).expect("a compared row");
-    let moved: Vec<String> = compared
-        .iter()
-        .filter(|f| f.drift.pick_off != f.drift.pick_on)
-        .map(|f| format!("lane {}@{} gap {} ulps", f.lane, f.at, f.drift.gap_ulps))
-        .collect();
-    let pairs: Vec<(f64, f64)> = compared.iter().filter_map(|f| f.log_probs).collect();
-    let mean = |pick: fn(&(f64, f64)) -> f64| pairs.iter().map(pick).sum::<f64>() / pairs.len() as f64;
-    let (plain_lp, wide_lp) = (mean(|p| p.0), mean(|p| p.1));
-    if (wide_lp - plain_lp).abs() > MEAN_LOG_PROB_NATS {
-        refused.push(format!(
-            "{what} teacher-forced: mean log-probability {wide_lp} against spec-off's {plain_lp}, past {MEAN_LOG_PROB_NATS}"
-        ));
     }
 
     // The head: it drafts and is accepted, its commits are its rows' picks,
@@ -1696,19 +1708,7 @@ fn budget_cell(
     }
 
     println!(
-        "{what}: teacher-forced {} rows ({left} lane(s) left at a moved pick), drift ulps max {} (lane {}@{}: {} \
-         logits, {}) p99 {} median {}, picks moved [{}], mean log-prob spec-off {plain_lp:.6} wide {wide_lp:.6} (diff {:.3e}); head {} rounds, \
-         acceptance {alpha:?} ({first:.3}), two lanes at a time {narrow:?} ({:.3})",
-        compared.len(),
-        ulps[ulps.len() - 1],
-        widest.lane,
-        widest.at,
-        widest.drift.max_abs,
-        widest.worst,
-        ulps[ulps.len() * 99 / 100],
-        ulps[ulps.len() / 2],
-        moved.join(", "),
-        wide_lp - plain_lp,
+        "{what}: head {} rounds, acceptance {alpha:?} ({first:.3}), two lanes at a time {narrow:?} ({:.3})",
         head.rounds.len(),
         f64::from(narrow.0) / f64::from(narrow.1.max(1))
     );
@@ -1746,7 +1746,7 @@ fn budget(rows: u32, lane_sets: &[usize]) {
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
         // A load that skips outside the profile ends the cells, not the
         // refusals already collected in the other format.
-        let Some(mut engine) = budget_engine(kv_format, rows) else { break };
+        let Some(mut engine) = budget_engine(kv_format, SpeculativeBackend::Mtp, rows) else { break };
         let speculation = engine.options().speculation.expect("speculation");
         let verifying = (1..=8u32).filter(|&w| speculation.window(w) > 0).fold(0, |mask, w| mask | 1 << (w - 1));
         assert_eq!(
@@ -1767,6 +1767,13 @@ fn budget(rows: u32, lane_sets: &[usize]) {
         }
         if let Err(e) = budget_acceptance_within_band(&first_drafts, ACCEPTANCE_BAND) {
             refused.push(format!("{kv_format:?} at a budget of {rows} rows, lanes {lane_sets:?} together: {e}"));
+        }
+        drop(engine);
+        // The rows, on a load of the same rounds that a teacher may force: one without a drafter.
+        let Some(mut engine) = budget_engine(kv_format, SpeculativeBackend::VerifyOnly, rows) else { break };
+        for &lanes in lane_sets {
+            let what = format!("{kv_format:?} {lanes} lanes at a budget of {rows} rows");
+            refused.extend(drift_refusals(&teacher_forced(&mut engine, &prompts[..lanes], &what), &what));
         }
         drop(engine);
     }
@@ -2132,112 +2139,6 @@ fn the_mtp_heads_draft_length_verifies_the_drafts_that_pay_and_keeps_the_text() 
     }
 }
 
-/// GitHub #838, #983: `set` teacher-forced on spec-off's text, as
-/// [`budget_cell`] runs it -- each lane offered spec-off's next tokens as
-/// drafts, so every column holds spec-off's token while its lane's text is
-/// spec-off's -- and every such verify row set against spec-off's row at its
-/// text index: bit for bit where neither its round nor one its lane ran
-/// before it carried more than 8 rows (GitHub #838), and elsewhere, where a
-/// round past 8 rows moved the row's last bits or those of the state its lane
-/// committed (GitHub #983, [`wide_rounds_move_bits`]), by ADR 0056's rule:
-/// every logit within [`TOLERANCE_ULPS`], a moved pick within
-/// [`PICK_GAP_ULPS`]. Returns the rows compared, the widest round's rows, the
-/// rows held to the bits and a line for each row outside its rule; prints how
-/// many rows moved and how far, and a digest of spec-off's rows, which no
-/// change of a verify round may move.
-fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &str) -> (usize, usize, usize, Vec<String>) {
-    let vocab = engine.vocab();
-    let lanes = set.len();
-    let moves = wide_rounds_move_bits(engine);
-    let mut off_rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
-    let off = engine
-        .generate_with_logits(set, TOKENS, &mut |round| off_rows.push(round.rows.to_vec()))
-        .unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
-    let digest =
-        off_rows.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-    let teacher = |lane: usize, p: usize| -> Vec<u32> { off[lane][(p + 1).min(TOKENS)..(p + 1 + DRAFT_TOKENS as usize).min(TOKENS)].to_vec() };
-    let positions = std::cell::RefCell::new(vec![0usize; lanes]);
-    // (round, lane, column, text index, held to the bits, the same bits, the drift)
-    let mut seen: Vec<(usize, usize, usize, usize, bool, bool, RowDrift)> = Vec::new();
-    let mut round_lanes: Vec<Vec<usize>> = Vec::new();
-    let mut widest = 0usize;
-    // GitHub #983: whether a lane ran a round past 8 rows, whose state it reads from then on.
-    let mut wide_before = vec![false; lanes];
-    let taught = run_with(
-        engine,
-        set,
-        Some(&mut |lane, emitted, w| {
-            positions.borrow_mut()[lane] = emitted.len();
-            let mut drafts = teacher(lane, emitted.len());
-            drafts.truncate(w as usize);
-            drafts
-        }),
-        Some(&mut |round| {
-            let positions = positions.borrow();
-            let rows = round.lanes.len() * round.columns;
-            widest = widest.max(rows);
-            let past = moves && past_eight_rows(rows);
-            for (a, &lane) in round.lanes.iter().enumerate() {
-                let exact = !past && !wide_before[lane];
-                for column in 0..round.columns {
-                    let at = positions[lane] + column;
-                    if at >= TOKENS {
-                        continue;
-                    }
-                    let on = &round.rows[(a * round.columns + column) * vocab..][..vocab];
-                    let plain = &off_rows[at][lane * vocab..][..vocab];
-                    seen.push((round_lanes.len(), lane, column, at, exact, plain == on, row_drift(plain, on)));
-                }
-                wide_before[lane] |= past;
-            }
-            round_lanes.push(round.lanes.to_vec());
-        }),
-    );
-    // A row is on spec-off's text when its column was drafted and its lane's
-    // text up to the round's anchor is spec-off's (budget_cell's rule).
-    let mut valid = std::collections::HashSet::new();
-    let mut at = vec![0usize; lanes];
-    for (r, round) in taught.rounds.iter().enumerate() {
-        for (lane_round, &lane) in round.iter().zip(&round_lanes[r]) {
-            let p = at[lane];
-            if taught.tokens[lane][..=p] == off[lane][..=p] {
-                for column in 0..=lane_round.extent as usize {
-                    valid.insert((r, lane, column));
-                }
-            }
-            at[lane] = p + lane_round.committed as usize;
-        }
-    }
-    let compared: Vec<_> = seen.iter().filter(|s| valid.contains(&(s.0, s.1, s.2))).collect();
-    let named = |s: &(usize, usize, usize, usize, bool, bool, RowDrift), why: String| {
-        format!("{what}: round {} lane {} column {} (text index {}) {why}", s.0, s.1, s.2, s.3)
-    };
-    let mut refused: Vec<String> = compared
-        .iter()
-        .filter(|s| s.4 && !s.5)
-        .map(|s| named(s, format!("is not spec-off's row: {} ulps, pick {} -> {}", s.6.ulps, s.6.pick_off, s.6.pick_on)))
-        .collect();
-    let outside: Vec<String> = compared
-        .iter()
-        .filter(|s| !s.4)
-        .filter_map(|s| logit_drift::within(&s.6, TOLERANCE_ULPS, PICK_GAP_ULPS).err().map(|e| named(s, format!("past 8 rows: {e}"))))
-        .collect();
-    outside.iter().for_each(|line| println!("outside the drift rule: {line}"));
-    let held = compared.iter().filter(|s| !s.4).count();
-    refused.extend(logit_drift::past_isolated_rows(outside, held, QWEN4_ISOLATED_ROWS));
-    let exact = compared.iter().filter(|s| s.4).count();
-    let moved = compared.iter().filter(|s| !s.5).count();
-    let picks = compared.iter().filter(|s| s.6.pick_off != s.6.pick_on).count();
-    let max_ulps = compared.iter().map(|s| s.6.ulps).fold(0f32, f32::max);
-    println!(
-        "{what}: {} rows compared (floor {}), widest round {widest} rows, {exact} held to the bits; {moved} not spec-off's bits \
-         (max {max_ulps} ulps, {picks} picks moved); spec-off rows digest {digest:016x}",
-        compared.len(),
-        lanes * (TOKENS - 1) / 2
-    );
-    (compared.len(), widest, exact, refused)
-}
-
 /// GitHub #838: on Qwen4-35B-A3B under hq-e8-2b a verify row reads its
 /// round's earlier columns back as the residual ring returns them, rotated
 /// and rounded, and ends its residual window at its own position, as the
@@ -2261,40 +2162,37 @@ fn under_hq_a_qwen4_verify_row_has_the_bits_of_its_one_row_call_at_any_column() 
         let Some(prompt) = test2048_window(window, 2040) else { return };
         long.push(prompt);
     }
-    let Some(mut engine) = budget_engine(KvFormat::HqE8_2b, 0) else { return };
+    let Some(mut engine) = budget_engine(KvFormat::HqE8_2b, SpeculativeBackend::VerifyOnly, 0) else { return };
     let mut moved = Vec::new();
     for (prompts, kind) in [(&short, "a short prompt"), (&long, "past the dense threshold")] {
         for lanes in [1usize, 2, 4] {
             let what = format!("HqE8_2b {lanes} lane(s) at 8 rows, {kind}");
-            let (compared, widest, exact, lines) = rows_against_spec_off(&mut engine, &prompts[..lanes], &what);
-            assert!(widest > lanes, "{what}: no round verified a draft");
-            assert_eq!(exact, compared, "{what}: every row of rounds within 8 rows held to the bits");
-            // A row that is not spec-off's may move its pick, and its lane leaves the comparison.
-            assert!(compared >= lanes * (TOKENS - 1) / 2 || !lines.is_empty(), "{what}: only {compared} rows compared");
-            moved.extend(lines);
+            let taught = teacher_forced(&mut engine, &prompts[..lanes], &what);
+            assert!(!past_eight_rows(taught.round_rows), "{what}: a round of {} rows", taught.round_rows);
+            println!("{what}: {} rows; spec-off rows digest {:016x}", taught.rows.len(), taught.off_digest);
+            moved.extend(not_spec_offs(&taught, &what));
         }
     }
     assert!(moved.is_empty(), "{} verify row(s) not spec-off's bits:\n{}", moved.len(), moved.join("\n"));
 }
 
-/// GitHub #983: on Qwen4-35B-A3B a verify round past 8 rows, on a card of
-/// compute capability 12.0 and up with the dense matrices in FP8, takes all
-/// its rows in one tensor-core launch a dense product (its NVFP4 experts in
-/// one launch too, with their 8-row kernel's bits; its trellis experts and
-/// mixes keep the launches of 8 rows and its attention the one-row calls,
-/// GitHub #838), so its rows are spec-off's up to summation order, and so is
-/// the state it commits. Teacher-forced on spec-off's text, each row of such
-/// a round, and of a later round of a lane that ran one, is held to
-/// spec-off's row at its text index by ADR 0056's rule (every logit within
-/// `TOLERANCE_ULPS`, a moved pick within `PICK_GAP_ULPS`), a cell's isolated
-/// rows apart (`QWEN4_ISOLATED_ROWS`); a row whose lane
-/// ran rounds within 8 rows alone, to its bits; on a six-bit load
-/// ([`wide_rounds_move_bits`]) every row to its bits. Budgets of 16, 24 and 32
-/// rows at the lanes their tests above run, and 4 lanes of 4 columns past the
-/// dense threshold (2,051 visible tokens), in BF16 and hq-e8-2b KV; each cell
-/// prints the rows that moved and the widest drift. Qwen4-35B-A3B only:
-/// Flash-Next's budgets are held by their own tests above, so the test runs
-/// on Qwen4-35B-A3B's directory ([`Qwen4Only`]).
+/// A line for each row of `taught` without the bits of speculation off's.
+fn not_spec_offs(taught: &Taught, what: &str) -> Vec<String> {
+    let moved = taught.rows.iter().filter(|f| !f.same_bits);
+    moved.map(|f| format!("{} is not spec-off's row: {} ulps; {}", f.named(what), f.drift.ulps, f.worst)).collect()
+}
+
+/// GitHub #983, #986: on Qwen4-35B-A3B a verify round past 8 rows, on a card
+/// of compute capability 12.0 and up with the dense matrices in FP8, takes
+/// all its rows in one tensor-core launch a dense product and a mix, so its
+/// rows are spec-off's up to summation order, and so is the state it commits.
+/// Forced along spec-off's text ([`teacher_forced`]), every row is held to
+/// spec-off's at its text index by ADR 0056's rule ([`drift_refusals`]); on a
+/// six-bit load ([`wide_rounds_move_bits`]) to its bits. Budgets of 16, 24
+/// and 32 rows at the lanes their tests above run, and 4 lanes of 4 columns
+/// past the dense threshold (2,051 visible tokens), in BF16 and hq-e8-2b KV.
+/// Qwen4-35B-A3B only: Flash-Next's budgets are held by their own tests
+/// above, so the test runs on Qwen4-35B-A3B's directory ([`Qwen4Only`]).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
 fn a_qwen4_round_past_eight_rows_is_numerically_equivalent_to_speculation_off() {
@@ -2316,14 +2214,12 @@ fn a_qwen4_round_past_eight_rows_is_numerically_equivalent_to_speculation_off() 
             (24, vec![(&short, 6, "short"), (&short, 8, "short")]),
             (32, vec![(&short, 8, "short")]),
         ] {
-            let Some(mut engine) = budget_engine(kv_format, rows) else { return };
+            let Some(mut engine) = budget_engine(kv_format, SpeculativeBackend::VerifyOnly, rows) else { return };
             for (prompts, lanes, kind) in cells {
                 let what = format!("{kv_format:?} {lanes} lanes at a budget of {rows} rows, {kind} prompts");
-                let (compared, widest, exact, lines) = rows_against_spec_off(&mut engine, &prompts[..lanes], &what);
-                assert!(widest > 8, "{what}: no round past 8 rows ({widest})");
-                assert!(compared >= lanes * (TOKENS - 1) / 2 || !lines.is_empty(), "{what}: only {compared} rows compared");
-                assert!(exact < compared || !wide_rounds_move_bits(&engine), "{what}: no compared row held by the rule past 8 rows");
-                refused.extend(lines);
+                let taught = teacher_forced(&mut engine, &prompts[..lanes], &what);
+                assert!(past_eight_rows(taught.round_rows), "{what}: a round of {} rows", taught.round_rows);
+                refused.extend(if wide_rounds_move_bits(&engine) { drift_refusals(&taught, &what) } else { not_spec_offs(&taught, &what) });
             }
             drop(engine);
         }
