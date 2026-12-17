@@ -70,7 +70,9 @@ pub fn past_isolated_rows(refused: Vec<String>, compared: usize, share: f64) -> 
 /// likeliest (GitHub #986, RTX 5090, 8 lanes at 32 rows: -0.025 and -0.018 on
 /// spec-off's text and +0.015 and +0.006 on the wide rounds' own, with a KL
 /// divergence against BF16 equal to the launches of 8's), so a Flash-Next
-/// program's budget is read over both texts, half the sum of the two.
+/// program's budget is read over both texts, half the sum of the two, and over
+/// its cells together: one cell's 156 to 312 rows reached 0.022 on rounds whose
+/// KL divergence is their reference's.
 pub const MEAN_LOG_PROB_NATS: f64 = 0.02;
 
 /// The mean of `wide - plain` over a text's (plain, wide) log-probabilities.

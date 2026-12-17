@@ -1496,6 +1496,30 @@ struct Taught {
     off_digest: u64,
 }
 
+impl Taught {
+    fn on_spec_offs(&self) -> Vec<(f64, f64)> {
+        self.rows.iter().map(|f| f.log_probs).collect()
+    }
+}
+
+/// The mean log-probability of the wide rounds against speculation off's, over
+/// `cells` together, within [`MEAN_LOG_PROB_NATS`] (ADR 0056). A greedy text
+/// is the likeliest of the route that wrote it, so any other route reads it
+/// less likely: half the sum over both routes' texts says which reads worse.
+/// One cell's 156 to 312 rows are too few, as one isolated row moves them.
+fn mean_refusal(cells: &[Taught], what: &str) -> Option<String> {
+    let off: Vec<(f64, f64)> = cells.iter().flat_map(Taught::on_spec_offs).collect();
+    let own: Vec<(f64, f64)> = cells.iter().flat_map(|cell| cell.own.iter().copied()).collect();
+    let (on_off, on_own) = (logit_drift::mean_gain(&off), logit_drift::mean_gain(&own));
+    let gain = (on_off + on_own) / 2.0;
+    let line = format!(
+        "{what}: mean log-probability {gain:.3e} from spec-off's over both texts ({on_off:.3e} on spec-off's, {on_own:.3e} \
+         on the rounds' own)"
+    );
+    println!("{line}");
+    (gain.abs() > MEAN_LOG_PROB_NATS).then(|| format!("{line}, past {MEAN_LOG_PROB_NATS}"))
+}
+
 /// Speculation off's rows on its own text, then the same text forced through
 /// the load's verify rounds ([`FlashNextEngine::forced_walk`]): each round
 /// commits the text whatever its rows pick, so a lane whose pick moves at a
@@ -1599,9 +1623,8 @@ fn on_the_rounds_own_text(engine: &FlashNextEngine, set: &[Vec<u32>], what: &str
 /// Every row of `taught` under ADR 0056's rule of a round past 8 rows: each
 /// logit within [`TOLERANCE_ULPS`] of speculation off's row, a moved pick
 /// within [`PICK_GAP_ULPS`], a cell's isolated rows apart on Qwen4-35B-A3B
-/// ([`QWEN4_ISOLATED_ROWS`], GitHub #983; Flash-Next takes none), and the
-/// mean log-probability over both routes' own texts within
-/// [`MEAN_LOG_PROB_NATS`]. A line for each refusal; prints the drift.
+/// ([`QWEN4_ISOLATED_ROWS`], GitHub #983; Flash-Next takes none). A line for
+/// each refusal; prints the drift.
 fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
     let rows = &taught.rows;
     let outside: Vec<String> = rows
@@ -1614,18 +1637,8 @@ fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
     outside.iter().for_each(|line| println!("outside the drift rule: {line}"));
     let past = outside.len();
     let share = if qwen4() { QWEN4_ISOLATED_ROWS } else { 0.0 };
-    let mut refused = logit_drift::past_isolated_rows(outside, rows.len(), share);
-    // A greedy text is the likeliest of the route that wrote it, so any other route reads it less
-    // likely: one text alone measures that, both together which route reads worse.
-    let off: Vec<(f64, f64)> = rows.iter().map(|f| f.log_probs).collect();
-    let (on_off, on_own) = (logit_drift::mean_gain(&off), logit_drift::mean_gain(&taught.own));
-    let gain = (on_off + on_own) / 2.0;
-    if gain.abs() > MEAN_LOG_PROB_NATS {
-        refused.push(format!(
-            "{what}: mean log-probability {gain} from spec-off's over both texts ({on_off} on spec-off's, {on_own} on \
-             the rounds' own), past {MEAN_LOG_PROB_NATS}"
-        ));
-    }
+    let refused = logit_drift::past_isolated_rows(outside, rows.len(), share);
+    let (on_off, on_own) = (logit_drift::mean_gain(&taught.on_spec_offs()), logit_drift::mean_gain(&taught.own));
     let mut ulps: Vec<f32> = rows.iter().map(|f| f.drift.ulps).collect();
     ulps.sort_by(f32::total_cmp);
     let widest = rows.iter().max_by(|a, b| a.drift.ulps.total_cmp(&b.drift.ulps)).expect("a row");
@@ -1636,8 +1649,8 @@ fn drift_refusals(taught: &Taught, what: &str) -> Vec<String> {
         .collect();
     println!(
         "{what}: {} teacher-forced rows in rounds of {}, {past} outside, drift ulps max {} (lane {}@{}: {}) p99 {} median {}, \
-         picks moved [{}], mean log-prob wide minus spec-off {on_off:.3e} on spec-off's text, {on_own:.3e} on the rounds' own, \
-         {gain:.3e} over both; spec-off rows digest {:016x}",
+         picks moved [{}], mean log-prob wide minus spec-off {on_off:.3e} on spec-off's text, {on_own:.3e} on the rounds' own; \
+         spec-off rows digest {:016x}",
         rows.len(),
         taught.round_rows,
         widest.drift.ulps,
@@ -1817,10 +1830,14 @@ fn budget(rows: u32, lane_sets: &[usize]) {
         drop(engine);
         // The rows, on a load of the same rounds that a teacher may force: one without a drafter.
         let Some(mut engine) = budget_engine(kv_format, SpeculativeBackend::VerifyOnly, rows) else { break };
+        let mut cells = Vec::new();
         for &lanes in lane_sets {
             let what = format!("{kv_format:?} {lanes} lanes at a budget of {rows} rows");
-            refused.extend(drift_refusals(&teacher_forced(&mut engine, &prompts[..lanes], &what), &what));
+            let taught = teacher_forced(&mut engine, &prompts[..lanes], &what);
+            refused.extend(drift_refusals(&taught, &what));
+            cells.push(taught);
         }
+        refused.extend(mean_refusal(&cells, &format!("{kv_format:?} at a budget of {rows} rows, lanes {lane_sets:?} together")));
         drop(engine);
     }
     assert!(refused.is_empty(), "{} refusal(s) under ADR 0056's policy:\n{}", refused.len(), refused.join("\n"));
@@ -2233,7 +2250,8 @@ fn not_spec_offs(taught: &Taught, what: &str) -> Vec<String> {
 /// all its rows in one tensor-core launch a dense product and a mix, so its
 /// rows are spec-off's up to summation order, and so is the state it commits.
 /// Forced along spec-off's text ([`teacher_forced`]), every row is held to
-/// spec-off's at its text index by ADR 0056's rule ([`drift_refusals`]); on a
+/// spec-off's at its text index by ADR 0056's rule ([`drift_refusals`],
+/// [`mean_refusal`]); on a
 /// six-bit load ([`wide_rounds_move_bits`]) to its bits. Budgets of 16, 24
 /// and 32 rows at the lanes their tests above run, and 4 lanes of 4 columns
 /// past the dense threshold (2,051 visible tokens), in BF16 and hq-e8-2b KV.
@@ -2255,6 +2273,7 @@ fn a_qwen4_round_past_eight_rows_is_numerically_equivalent_to_speculation_off() 
     }
     let mut refused = Vec::new();
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let mut read = Vec::new();
         for (rows, cells) in [
             (16u32, vec![(&short, 4usize, "short"), (&short, 5, "short"), (&short, 8, "short"), (&long, 4, "long")]),
             (24, vec![(&short, 6, "short"), (&short, 8, "short")]),
@@ -2266,9 +2285,11 @@ fn a_qwen4_round_past_eight_rows_is_numerically_equivalent_to_speculation_off() 
                 let taught = teacher_forced(&mut engine, &prompts[..lanes], &what);
                 assert!(past_eight_rows(taught.round_rows), "{what}: a round of {} rows", taught.round_rows);
                 refused.extend(if wide_rounds_move_bits(&engine) { drift_refusals(&taught, &what) } else { not_spec_offs(&taught, &what) });
+                read.push(taught);
             }
             drop(engine);
         }
+        refused.extend(mean_refusal(&read, &format!("{kv_format:?} over the budgets' cells together")));
     }
     assert!(refused.is_empty(), "{} verify row(s) outside their rule:\n{}", refused.len(), refused.join("\n"));
 }

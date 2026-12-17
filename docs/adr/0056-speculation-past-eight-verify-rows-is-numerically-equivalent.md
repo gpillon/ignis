@@ -28,7 +28,8 @@ So past 8 rows a budget's rounds are held teacher-forced, spec-off's own greedy 
 rows pick, so every row is compared: each row
 within a tolerance in BF16 ulps of spec-off's row at the same text index, a pick moved only at a near tie, a bound of
 its own and tighter than the tolerance; the mean log-probability within a bound of spec-off's, either way, over spec-off's
-text and the rounds' own together, since a greedy text is its own route's likeliest (GitHub #986); the
+text and the rounds' own together, since a greedy text is its own route's likeliest, and over the budget's cells
+together, one cell's rows being too few (GitHub #986); the
 head's first-draft acceptance above a floor and, over the budget's cells together, within a band of the same prompts'
 at 8 rows, either way (one cell's 50-180 first drafts are too few to judge a band once its texts part). What stays
 exact at every width: the commit (a round commits its own rows' picks), the state after it (a rejected draft is a
