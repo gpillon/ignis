@@ -42,6 +42,12 @@
 // it (GitHub #823) an inject with no combine rides the overlap route's down
 // launch up to its geometry's kInjectFoldRows, and a combine and its inject take
 // one launch of their own (hc_combine_inject) where they took two.
+//
+// GitHub #986: a Qwen4-35B-A3B verify call past the decode route's rows, which
+// that route takes in launches of 8, runs its two products on the BF16 tensor
+// cores in one launch each (hc_verify.h) where the load's dense matrices take
+// theirs in one (HcWeights::verify_launch), after hc_norm: moves bits, a row's
+// the same at any width past 8.
 
 #include "hc.h"
 
@@ -49,6 +55,7 @@
 #include "hc_prefill.h"
 #include "hc_prompt8.h"
 #include "hc_prompt8_quant.cuh"
+#include "hc_verify.h"
 
 #include "../launch_plan.h"
 #include "../moe_combine.cuh"
@@ -2096,6 +2103,18 @@ static_assert(kDecodeRows * FlashNextOverlap::kHidden * sizeof(__nv_bfloat16) +
                   48 * 1024,
               "the overlap route's rows outgrow the default dynamic shared memory");
 
+// GitHub #986: a verify call (launch_rows) of 9 to 64 rows takes the verify route (hc_verify.h) where the load's
+// dense matrices take theirs in one launch (HcWeights::verify_launch; a six-bit load's run in launches, so its
+// mixes keep the decode route's and every row its one-row bits), at the route's geometry with FP8 projections,
+// on a card that runs it.
+bool verify_route(const Geometry &g, const HcWeights &w, int32_t rows, int32_t launch_rows) {
+  return w.verify_launch && launch_rows > 0 && rows >= hc_verify::kMinRows && rows <= hc_verify::kMaxRows &&
+         g.streams == hc_verify::kStreams && g.hidden == hc_verify::kHidden && g.hc_rank == hc_verify::kRank &&
+         w.mix_down.format == WeightFormat::Fp8RowScale && w.mix_up.format == WeightFormat::Fp8RowScale &&
+         aligned16(w.mix_down.data) && aligned16(w.mix_up.data) && hc_verify::here();
+}
+static_assert(hc_verify::kMinRows == kDecodeRows + 1, "the verify route takes the rows past the decode route's");
+
 // Whether the overlap route's up launch is a programmatic dependent where the device has them, up to
 // the geometry's kDependentRows; off, a plain launch at every width, as on a card below compute
 // capability 9.0 (fn_hc_set_overlap_dependent).
@@ -2506,11 +2525,13 @@ int32_t fn_hc_flush(const Geometry &g, const PendingInject &pending, void *hidde
 
 namespace {
 
-// Past the fold's row (kMaxFoldRows) and up to the decode route's rows, a pending combine and its
-// inject in one launch (hc_combine_inject, GitHub #823) where fn_hc_flush takes two: at the MoE's
-// hidden widths, while fusion.h's Inject is on. Not by the tests' reference (`overlap` false).
-bool combines_in_one(const Geometry &g, const PendingInject &pending, int32_t rows, bool overlap) {
-  return overlap && pending.pending() && pending.acc != nullptr && rows > kMaxFoldRows && rows <= kDecodeRows &&
+// Past the fold's row (kMaxFoldRows) and up to the decode route's rows, or on a verify call past them
+// (`launch_rows`, GitHub #986), a pending combine and its inject in one launch (hc_combine_inject,
+// GitHub #823) where fn_hc_flush takes two: at the MoE's hidden widths, while fusion.h's Inject is on.
+// Not by the tests' reference (`overlap` false).
+bool combines_in_one(const Geometry &g, const PendingInject &pending, int32_t rows, bool overlap, int32_t launch_rows) {
+  return overlap && pending.pending() && pending.acc != nullptr && rows > kMaxFoldRows &&
+         (rows <= kDecodeRows || launch_rows > 0) &&
          g.streams == kDecodeStreams && (g.hidden == kFlashNextHidden || g.hidden == kQwen4Hidden) &&
          fused(Fusion::Inject);
 }
@@ -2610,7 +2631,7 @@ int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pe
     return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap, launch_rows,
                &wave_inject, eight_bit, codes);
   }
-  if (combines_in_one(g, pending, rows, overlap)) {
+  if (combines_in_one(g, pending, rows, overlap, launch_rows)) {
     if (combine_inject(g, pending, hidden, rows, stream) != 0) {
       return -1;
     }
@@ -2688,6 +2709,35 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
   }
   const int32_t width = g.residual_width();
   auto scope = scratch.scope();
+  // GitHub #986: a verify call on the verify route: hc_norm, then hc_verify's two launches, all its rows at once.
+  if (overlap && pending.inj == nullptr && wave_inject == nullptr && verify_route(g, w, rows, launch_rows)) {
+    const auto r = static_cast<std::size_t>(rows);
+    hc_verify::Mix m{};
+    auto *normed = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * width * 2).data);
+    auto *inject_part = static_cast<float *>(scratch.alloc_bytes(r * g.streams * g.streams * 4).data);
+    m.act = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * g.hc_rank * 2).data);
+    hc_norm<0><<<dim3(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(rows)), kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16 *>(hidden), static_cast<const __nv_bfloat16 *>(w.hc_norm),
+        with_inject ? static_cast<const __nv_bfloat16 *>(w.block_inject) : nullptr, normed, inject_part, g.streams,
+        g.hidden, g.rms_norm_eps, nullptr, nullptr);
+    if (!launched("fn_hc_mix: norm (verify route)")) {
+      return -1;
+    }
+    m.normed = normed;
+    m.inject_part = inject_part;
+    m.down = static_cast<const uint8_t *>(w.mix_down.data);
+    m.down_scales = fp8_scales(w.mix_down);
+    m.up = static_cast<const uint8_t *>(w.mix_up.data);
+    m.up_scales = fp8_scales(w.mix_up);
+    m.x = static_cast<__nv_bfloat16 *>(x);
+    m.inj = with_inject ? inj : nullptr;
+    m.rows = rows;
+    if (const char *why = hc_verify::launch(m, stream)) {
+      fn_set_error(std::string("fn_hc_mix: ") + why);
+      return -1;
+    }
+    return 0;
+  }
   // GitHub #838: a verify call's waves of launch_rows rows take the decode route, as its one-row
   // calls do. GitHub #958, round 3: a prompt call's, prompt_wave's.
   const int32_t wave =

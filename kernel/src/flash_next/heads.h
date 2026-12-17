@@ -23,7 +23,8 @@ inline constexpr ModelHeads kFlashNextHeads{"Flash-Next", 2560, 24, 48};
 inline constexpr ModelHeads kQwen4Heads{"Qwen4-35B-A3B", 2048, 16, 32};
 
 // GitHub #838: the rows of a launch of a Qwen4-35B-A3B verify call past them. Such a call runs its
-// hyper-connection mixes in launches of this many rows and splits its attention as one-row calls
+// hyper-connection mixes in launches of this many rows (GitHub #986: in one launch a product where the
+// load's dense matrices take theirs in one, HcWeights::verify_launch) and splits its attention as one-row calls
 // (qsa_sparse.h), each the route of a round within them, whose rows do not depend on the others'. Its
 // linears, its shared expert and its head take all its rows in one launch where takes_verify_launch
 // says so (GitHub #983; ADR 0056: equivalent to the one-row call's, not its bits), and launches of this

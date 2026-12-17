@@ -21,7 +21,10 @@ namespace ignis::flash_next {
 // x (BF16 [rows][hidden]) = the mix of `hidden` (BF16 [rows][streams * hidden]);
 // `inj` (fp32 [rows][streams], the BF16-rounded injection weights) unless
 // w.block_inject is null (the final mixer) or `inj` is null. With `launch_rows` (GitHub #838, heads.h's
-// verify_launch_rows) in waves of at most that many rows, each the decode route's where it takes them.
+// verify_launch_rows) in waves of at most that many rows, each the decode route's where it takes them;
+// GitHub #986: or, where w.verify_launch says the load's dense matrices take a verify call in one launch,
+// at Qwen4-35B-A3B's geometry with FP8 projections on a card that runs the dense matrices' verify route,
+// a call of 9 to 64 rows in one launch a product (hc_verify.h): moves bits, a row's the same in any such call.
 // With `eight_bit` (GitHub #943, a prompt chunk's Batch::hc_eight_bit), a call past the decode route's
 // rows (and no `launch_rows`) takes its two products on 8-bit activations in that format on every
 // wave, its last one of 1..8 rows too, where hc_prompt8.h's kernels take it (Qwen4-35B-A3B's
@@ -127,7 +130,8 @@ struct PendingInject {
 // combine) would leave it and the up launch stores it, the combine's accumulator zeroed. Past one
 // row, while Inject is on (GitHub #823): an inject with no combine rides the overlap route's down
 // launch the same way up to four rows on Qwen4-35B-A3B and two on Flash-Next, and a combine and its
-// inject run in one launch before the mix, up to the decode route's rows. From 65 rows, past every
+// inject run in one launch before the mix, up to the decode route's rows and on a verify call past them
+// (`launch_rows`, GitHub #986). From 65 rows, past every
 // verify round's (a prompt chunk's waves, GitHub #879), the combine runs on its own and the inject
 // inside each wave's norm; on an 8-bit call (`eight_bit`, GitHub #958) the combine runs inside each
 // wave's norm too, which zeroes the accumulator and does not write y (fn_hc_set_row_norm). All of it

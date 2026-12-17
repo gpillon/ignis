@@ -477,6 +477,11 @@ struct HcWeights {
   // (hc_prompt8.h's int8_weights layout), or null.
   const void *mix_down_int8 = nullptr;
   const void *mix_up_int8 = nullptr;
+  // GitHub #986: the load's dense matrices take a verify call past 8 rows in one launch (takes_verify_launch:
+  // FP8 row-scale), so this mix may too (hc.cu's verify route); the binder sets it on the trunk's mixes. A
+  // six-bit load's matrices (GitHub #881) run in launches of 8, and so do its mixes: every row keeps its
+  // one-row call's bits.
+  bool verify_launch = false;
 };
 
 // GitHub #943 (spec #937): the 8-bit format of the hyper-connection mix's prompt products

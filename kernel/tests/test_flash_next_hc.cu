@@ -53,12 +53,19 @@
 // prefill route's products (hc_prefill::here() false) nor the MoE decode
 // clusters (a cluster size of 0), as a card without the sm_120a image; unset
 // again, both are the card's own (routes_switch, run last).
+// GitHub #986: a verify call of 9 to 64 rows on the verify route (hc_verify.h,
+// Qwen4-35B-A3B's geometry with FP8 projections where HcWeights::verify_launch
+// is set) against the fp64 module and the decode route's launches of 8, within
+// the bound verify_bound derives, the injection weights bit for bit, each row the
+// same bits at any width and place; a pending combine in one launch past 8 rows;
+// and where the route does not run, the decode route's bits (verify_case).
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
 #include "flash_next/hc_prefill.h"
+#include "flash_next/hc_verify.h"
 
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
@@ -890,6 +897,334 @@ void released_case(const ignis::flash_next::HcWeights &dw, int rows, ninfer::Dev
   for (void *p : {d_w, d_hidden, d_x, static_cast<void *>(d_inj), static_cast<void *>(d_out)}) cuda_ok(cudaFree(p), "free");
 }
 
+void set_environment(const char *name, const char *value);
+
+// GitHub #986: the BF16 spacing at magnitude m, 2^(e - 7) for m in [2^e, 2^(e + 1)).
+double bf16_spacing(double m) {
+  int e = 0;
+  std::frexp(m, &e);
+  return std::ldexp(1.0, e - 8);
+}
+
+// The most a value a route rounds to BF16 from within `e` of the exact `v` can differ from bf16(v): nothing where
+// every value within `e` rounds alike (rounding is monotone), else `e` and a spacing.
+double flip(double v, double e) {
+  return bf(v - e) == bf(v + e) ? 0.0 : e + bf16_spacing(std::fabs(v) + e);
+}
+
+// A route's fp32 sums: chains of at most `down` roundings of mix_down's partial sums and `up` of mix_up's, each
+// at most u = 2^-24 of the sum of the absolute products. The decode route: a lane's 64 FMAs, 5 shuffles and the
+// 4 streams' partials (73); mix_up's 64 FMAs and 2 shuffles (66). The verify route (hc_verify.cu): a warp's 64
+// m16n8k16 steps, each at most 35 u of the sums it holds (17 addends truncated at 2^-23 of the step's largest
+// and one rounding: test_flash_next_indexer.cu's kMmaAcc), and its 8 warps' partials (2,248); mix_up's 16 steps
+// (560).
+struct SumChains {
+  double down, up;
+};
+constexpr SumChains kDecodeSums{73, 66}, kVerifySums{64 * 35 + 8, 16 * 35};
+
+// Row `normed` (the module's, which the device's norm writes exactly here) through the module in fp64 -- x_ref,
+// BF16 values -- and the most a route of `sums` can move each x from it: at each rounding point a value the
+// route computes within e of the exact one rounds as the exact one does unless a rounding boundary lies within
+// e (flip), and what it moved carries into the next step by its Lipschitz bound (silu 1.1, sigmoid 1/4, the
+// weights). __expf within 2 + floor(1.173 |x|) ulps (the CUDA programming guide's bound), and its quotient's
+// roundings, kExpUlps more; fp64's own sums within n 2^-53 of their absolute products.
+void verify_bound(const Weights &w, const std::vector<double> &normed, const SumChains &sums, std::vector<double> &x_ref,
+                  std::vector<double> &bound) {
+  constexpr double u = 0x1p-24, kExpUlps = 6.0;
+  const auto exp_error = [](double x) { return (2.0 + kExpUlps + std::floor(1.173 * std::fabs(x))) * 0x1p-23; };
+  std::vector<double> act(kRank), act_moved(kRank);
+  for (int k = 0; k < kRank; ++k) {
+    double s = 0.0, a = 0.0;
+    for (int i = 0; i < kWidth; ++i) {
+      const double p = w.down[static_cast<std::size_t>(k) * kWidth + i] * normed[i];
+      s += p;
+      a += std::fabs(p);
+    }
+    // The sum, then its scale (one rounding more), within (down + 1) u a of s.
+    const double down_moved = flip(s, ((sums.down + 1.0) * u + kWidth * 0x1p-53) * a);
+    const double d = bf(s) / kStreams, d_moved = down_moved / kStreams;
+    const double q = d / (1.0 + std::exp(-d));
+    act[k] = bf(q);
+    act_moved[k] = flip(q, 1.1 * d_moved + exp_error(std::fabs(d) + d_moved) * (std::fabs(q) + 1.1 * d_moved));
+  }
+  x_ref.assign(kHidden, 0.0);
+  bound.assign(kHidden, 0.0);
+  for (int h = 0; h < kHidden; ++h) {
+    double sum = 0.0, moved = 0.0, magnitude = 0.0;
+    for (int s = 0; s < kStreams; ++s) {
+      const int o = s * kHidden + h;
+      double up = 0.0, carried = 0.0, terms = 0.0;
+      for (int k = 0; k < kRank; ++k) {
+        const double weight = w.up[static_cast<std::size_t>(o) * kRank + k];
+        up += weight * act[k];
+        carried += std::fabs(weight) * act_moved[k];
+        terms += std::fabs(weight) * (std::fabs(act[k]) + act_moved[k]);
+      }
+      const double up_moved = flip(up, carried + ((sums.up + 1.0) * u + kRank * 0x1p-53) * terms);
+      const double v = bf(up);
+      const double gate = 1.0 / (1.0 + std::exp(-v));
+      const double m_moved = flip(gate, up_moved / 4.0 + exp_error(std::fabs(v) + up_moved) * (gate + up_moved / 4.0));
+      const double product = bf(gate) * normed[o];
+      const double term = bf(product);
+      const double term_moved = flip(product, std::fabs(normed[o]) * m_moved);
+      sum += term;
+      moved += term_moved;
+      magnitude += std::fabs(term) + term_moved;
+    }
+    // Three fp32 additions, then the exact division by the streams.
+    const double mean = sum / kStreams;
+    x_ref[h] = bf(mean);
+    bound[h] = flip(mean, (moved + 3.0 * u * magnitude) / kStreams);
+  }
+}
+
+// GitHub #986: a verify call's mix past 8 rows (launch_rows 8) on the verify route (hc_verify.h), where its weights
+// say the load's dense matrices take theirs in one launch (HcWeights::verify_launch), at Qwen4-35B-A3B's geometry
+// with FP8 projections, on a card that runs the dense matrices' verify route. Inputs of +-1 and norm weights of
+// k / 128, so that the device's normed rows are the module's, +-(1 + w), exactly:
+//   - every x of all 64 rows within verify_bound's bound of the fp64 module, the decode route's too (its launches
+//     of 8, verify_launch off), so the two within the sum of their bounds; the bound bites (a row against the next
+//     row's module); the injection weights the decode route's, bit for bit;
+//   - each row the same bits in calls of 9 to 63 rows from other places, nothing written past the call's rows, and
+//     from the call's captured graph, of three launches;
+//   - a pending combine and its inject in one launch, against the two launches before it, bit for bit;
+//   - where the route does not run -- verify_launch off (a six-bit load's mixes), another geometry, BF16
+//     projections, IGNIS_SM120A_ROUTES=0 -- the decode route's launches of 8: each row its one-row call's bits.
+void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, const ignis::flash_next::HcWeights &dw,
+                 ninfer::DeviceArena &scratch) {
+  namespace fn = ignis::flash_next;
+  namespace hv = ignis::flash_next::hc_verify;
+  constexpr int kRows = hv::kMaxRows, kLaunch = 8;
+  const std::string label = "verify route: ";
+  fn::Geometry g;
+  g.streams = kStreams;
+  g.hidden = kHidden;
+  g.hc_rank = kRank;
+  g.rms_norm_eps = static_cast<float>(kEps);
+  uint32_t seed = 0x986U;
+  std::vector<uint16_t> norm(kWidth), hidden(static_cast<std::size_t>(kRows) * kWidth);
+  for (auto &v : norm) v = bf16_bits((static_cast<int>(lcg(seed) % 51) - 25) / 128.0);
+  for (auto &v : hidden) v = bf16_bits((lcg(seed) >> 31) != 0 ? 1.0 : -1.0);
+  Weights wv = w8;
+  wv.norm = norm;
+  fn::HcWeights on = dw8, off = dw8;
+  on.hc_norm = off.hc_norm = upload(norm);
+  on.verify_launch = true;
+  auto *d_hidden = upload(hidden);
+  void *d_x = nullptr;
+  float *d_inj = nullptr;
+  const std::size_t x_bytes = static_cast<std::size_t>(kRows) * kHidden * 2, inj_bytes = static_cast<std::size_t>(kRows) * kStreams * 4;
+  cuda_ok(cudaMalloc(&d_x, x_bytes), "cudaMalloc x");
+  cuda_ok(cudaMalloc(&d_inj, inj_bytes), "cudaMalloc inj");
+  // A call of `rows` rows from row `first`, its outputs poisoned first: x and inj of the call's rows, and the
+  // bytes past them.
+  struct Out {
+    std::vector<uint16_t> x;
+    std::vector<float> inj;
+  };
+  const auto run = [&](const fn::HcWeights &weights, const fn::Geometry &geometry, int first, int rows, int launch) {
+    cuda_ok(cudaMemset(d_x, 0xFF, x_bytes), "poison x");
+    cuda_ok(cudaMemset(d_inj, 0xFF, inj_bytes), "poison inj");
+    check(fn::fn_hc_mix(geometry, weights, d_hidden + static_cast<std::size_t>(first) * kWidth, rows, d_x, d_inj, scratch,
+                        nullptr, launch) == 0,
+          label + std::to_string(rows) + " rows run: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    Out out{std::vector<uint16_t>(x_bytes / 2), std::vector<float>(inj_bytes / 4)};
+    cuda_ok(cudaMemcpy(out.x.data(), d_x, x_bytes, cudaMemcpyDeviceToHost), "download x");
+    cuda_ok(cudaMemcpy(out.inj.data(), d_inj, inj_bytes, cudaMemcpyDeviceToHost), "download inj");
+    return out;
+  };
+  // Rows [first, first + rows) of `a` are rows [at, at + rows) of `b`, bit for bit.
+  const auto same_rows = [](const Out &a, int first, const Out &b, int at, int rows) {
+    return std::equal(a.x.begin() + static_cast<std::ptrdiff_t>(first) * kHidden,
+                      a.x.begin() + static_cast<std::ptrdiff_t>(first + rows) * kHidden,
+                      b.x.begin() + static_cast<std::ptrdiff_t>(at) * kHidden) &&
+           std::memcmp(a.inj.data() + static_cast<std::ptrdiff_t>(first) * kStreams,
+                       b.inj.data() + static_cast<std::ptrdiff_t>(at) * kStreams,
+                       static_cast<std::size_t>(rows) * kStreams * 4) == 0;
+  };
+  const uint64_t before = hv::launches();
+  const Out decode = run(off, g, 0, kRows, kLaunch);
+  check(hv::launches() == before, label + "verify_launch off (a six-bit load's mixes) takes the decode route");
+  // Off the route every row is its one-row call's.
+  for (int row : {0, 13, kRows - 1}) {
+    check(same_rows(run(off, g, row, 1, 0), 0, decode, row, 1),
+          label + "off the route, row " + std::to_string(row) + " has its one-row call's bits");
+  }
+  if (kHidden != hv::kHidden || !hv::here()) {
+    // Another geometry (Flash-Next's), or a card without the route: the decode route's launches of 8.
+    check(same_rows(run(on, g, 0, kRows, kLaunch), 0, decode, 0, kRows) && hv::launches() == before,
+          label + "where the route does not run, verify_launch on keeps the decode route's bits");
+    std::printf("  verify route: not on this %s; the decode route's launches of 8 kept\n",
+                kHidden != hv::kHidden ? "geometry" : "card");
+    cudaFree(const_cast<void *>(on.hc_norm));
+    cudaFree(d_hidden);
+    cudaFree(d_x);
+    cudaFree(d_inj);
+    return;
+  }
+  // BF16 projections, and a card without the sm_120a routes, keep the decode route.
+  {
+    fn::HcWeights bf16 = dw;
+    bf16.hc_norm = on.hc_norm;
+    bf16.verify_launch = true;
+    fn::HcWeights bf16_off = bf16;
+    bf16_off.verify_launch = false;
+    check(same_rows(run(bf16, g, 0, 24, kLaunch), 0, run(bf16_off, g, 0, 24, kLaunch), 0, 24) && hv::launches() == before,
+          label + "BF16 projections keep the decode route");
+    set_environment("IGNIS_SM120A_ROUTES", "0");
+    check(ignis_fp8_linear_prepare() == 0, label + "IGNIS_SM120A_ROUTES=0: the prepare runs");
+    check(!hv::here() && same_rows(run(on, g, 0, kRows, kLaunch), 0, decode, 0, kRows) && hv::launches() == before,
+          label + "IGNIS_SM120A_ROUTES=0 keeps the decode route");
+    set_environment("IGNIS_SM120A_ROUTES", nullptr);
+    check(ignis_fp8_linear_prepare() == 0 && hv::here(), label + "unset: the route is the card's again");
+  }
+  const Out verify = run(on, g, 0, kRows, kLaunch);
+  check(hv::launches() == before + 1, label + "64 rows take one call of the route");
+  check(std::memcmp(verify.inj.data(), decode.inj.data(), inj_bytes) == 0,
+        label + "the injection weights are the decode route's, bit for bit");
+  // Against the module, both routes, every row.
+  int over = 0, moved = 0, bounded = 0, bites = 0;
+  double worst = 0.0;
+  std::vector<double> normed(kWidth), next_ref;
+  std::vector<double> x_ref[2], bound[2];
+  for (int row = 0; row < kRows; ++row) {
+    for (int i = 0; i < kWidth; ++i) {
+      const double sign = bf16_value(hidden[static_cast<std::size_t>(row) * kWidth + i]);
+      normed[i] = sign * (1.0 + bf16_value(norm[i]));
+    }
+    verify_bound(wv, normed, kVerifySums, x_ref[0], bound[0]);
+    verify_bound(wv, normed, kDecodeSums, x_ref[1], bound[1]);
+    for (int h = 0; h < kHidden; ++h) {
+      const double v = bf16_value(verify.x[static_cast<std::size_t>(row) * kHidden + h]);
+      const double d = bf16_value(decode.x[static_cast<std::size_t>(row) * kHidden + h]);
+      over += std::fabs(v - x_ref[0][h]) > bound[0][h] ? 1 : 0;
+      over += std::fabs(d - x_ref[1][h]) > bound[1][h] ? 1 : 0;
+      const double both = bound[0][h] + bound[1][h];
+      over += std::fabs(v - d) > both ? 1 : 0;
+      moved += v != d ? 1 : 0;
+      bounded += both > 0.0 ? 1 : 0;
+      if (both > 0.0) worst = std::max(worst, std::fabs(v - d) / both);
+      if (row > 0) bites += std::fabs(bf16_value(verify.x[static_cast<std::size_t>(row - 1) * kHidden + h]) - x_ref[0][h]) > bound[0][h] ? 1 : 0;
+    }
+  }
+  check(over == 0, label + std::to_string(over) + " x past their bounds of the module or of each other");
+  check(bites > (kRows - 1) * kHidden / 2, label + "the bound bites: a row against the next row's module");
+  std::printf("  verify route, 64 rows: every x within its bound of the fp64 module, as the decode route's; %d of %d "
+              "x differ between the routes, %d may by the bound, worst at %.2f of it; a row against the next row's "
+              "module past it at %d of %d\n",
+              moved, kRows * kHidden, bounded, worst, bites, (kRows - 1) * kHidden);
+  // Each row's bits at other widths and places, nothing written past the call's rows.
+  for (const auto &[first, rows] : std::vector<std::pair<int, int>>{{0, 9}, {3, 12}, {5, 16}, {1, 17}, {11, 24},
+                                                                     {32, 32}, {7, 33}, {0, 63}, {1, 63}}) {
+    const Out part = run(on, g, first, rows, kLaunch);
+    const std::string how = std::to_string(rows) + " rows from " + std::to_string(first);
+    check(same_rows(part, 0, verify, first, rows), label + how + ": each row the 64-row call's bits");
+    check(std::all_of(part.x.begin() + static_cast<std::ptrdiff_t>(rows) * kHidden, part.x.end(),
+                      [](uint16_t v) { return v == 0xFFFF; }) &&
+              std::all_of(reinterpret_cast<const uint32_t *>(part.inj.data()) + static_cast<std::ptrdiff_t>(rows) * kStreams,
+                          reinterpret_cast<const uint32_t *>(part.inj.data()) + part.inj.size(),
+                          [](uint32_t v) { return v == 0xFFFFFFFFU; }),
+          label + how + ": nothing written past the call's rows");
+  }
+  check(hv::launches() == before + 10, label + "each of those calls one call of the route");
+  // From its captured graph: the norm and the route's two launches.
+  {
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    cuda_ok(cudaMemset(d_x, 0, x_bytes), "clear x");
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+    const int32_t rc = fn::fn_hc_mix(g, on, d_hidden, kRows, d_x, d_inj, scratch, stream, kLaunch);
+    cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+    check(rc == 0, label + "captured: " + fn::fn_last_error());
+    std::size_t nodes = 0;
+    cuda_ok(cudaGraphGetNodes(graph, nullptr, &nodes), "nodes");
+    check(nodes == 3, label + "a captured call is three launches (got " + std::to_string(nodes) + ")");
+    cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    cuda_ok(cudaGraphLaunch(exec, stream), "launch");
+    cuda_ok(cudaStreamSynchronize(stream), "replay");
+    std::vector<uint16_t> x(x_bytes / 2);
+    cuda_ok(cudaMemcpy(x.data(), d_x, x_bytes, cudaMemcpyDeviceToHost), "download x");
+    check(x == verify.x, label + "the captured graph's replay gives the eager call's bits");
+    cuda_ok(cudaGraphExecDestroy(exec), "exec");
+    cuda_ok(cudaGraphDestroy(graph), "graph");
+    cuda_ok(cudaStreamDestroy(stream), "stream");
+  }
+  // A pending combine and its inject in one launch past 8 rows, against the combine and the inject apart.
+  {
+    constexpr int kAfter = 24;
+    const std::size_t row_n = static_cast<std::size_t>(kAfter) * kHidden, residual_n = static_cast<std::size_t>(kAfter) * kWidth;
+    std::vector<float> inj_prev(static_cast<std::size_t>(kAfter) * kStreams), shared(row_n);
+    std::vector<long long> acc(row_n);
+    for (auto &v : inj_prev) v = static_cast<float>(bf(2.0 * static_cast<double>(lcg(seed) >> 8) / 16777216.0));
+    for (std::size_t i = 0; i < row_n; ++i) {
+      acc[i] = static_cast<long long>(std::llround((static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 4.0 - 2.0) * 4294967296.0));
+      shared[i] = static_cast<float>(static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 2.0 - 1.0);
+    }
+    auto *d_inj_prev = upload(inj_prev);
+    auto *d_acc = upload(acc);
+    auto *d_shared = upload(shared);
+    auto *d_cx = upload(random_bf16(row_n, 1.0, 0x986AU));
+    auto *d_gate = upload(random_bf16(kHidden, 0.05, 0x986BU));
+    auto *d_residual = upload(std::vector<uint16_t>(residual_n));
+    void *d_y = nullptr;
+    cuda_ok(cudaMalloc(&d_y, row_n * 2), "cudaMalloc y");
+    fn::PendingInject pending;
+    pending.y = d_y;
+    pending.inj = d_inj_prev;
+    pending.acc = reinterpret_cast<int64_t *>(d_acc);
+    pending.shared = d_shared;
+    pending.x = d_cx;
+    pending.w_gate = d_gate;
+    const auto reset = [&] {
+      cuda_ok(cudaMemcpy(d_residual, d_hidden, residual_n * 2, cudaMemcpyDeviceToDevice), "reset residual");
+      cuda_ok(cudaMemcpy(d_acc, acc.data(), row_n * 8, cudaMemcpyHostToDevice), "reset acc");
+      cuda_ok(cudaMemset(d_y, 0xFF, row_n * 2), "poison y");
+      cuda_ok(cudaMemset(d_x, 0xFF, x_bytes), "poison x");
+    };
+    std::vector<uint16_t> x[2], residual[2], y[2];
+    std::vector<long long> acc_after[2];
+    int nodes[2] = {};
+    for (int one = 0; one < 2; ++one) {
+      fn::set_fused(fn::Fusion::Inject, one == 1);
+      reset();
+      check(fn::fn_hc_mix_after(g, on, pending, d_residual, kAfter, d_x, d_inj, scratch, nullptr, kLaunch) == 0,
+            label + "after a combine: runs: " + fn::fn_last_error());
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+      x[one].resize(row_n);
+      residual[one].resize(residual_n);
+      y[one].resize(row_n);
+      acc_after[one].resize(row_n);
+      cuda_ok(cudaMemcpy(x[one].data(), d_x, row_n * 2, cudaMemcpyDeviceToHost), "download x");
+      cuda_ok(cudaMemcpy(residual[one].data(), d_residual, residual_n * 2, cudaMemcpyDeviceToHost), "download residual");
+      cuda_ok(cudaMemcpy(y[one].data(), d_y, row_n * 2, cudaMemcpyDeviceToHost), "download y");
+      cuda_ok(cudaMemcpy(acc_after[one].data(), d_acc, row_n * 8, cudaMemcpyDeviceToHost), "download acc");
+      reset();
+      nodes[one] = captured_kernels([&](cudaStream_t stream) {
+        return fn::fn_hc_mix_after(g, on, pending, d_residual, kAfter, d_x, d_inj, scratch, stream, kLaunch);
+      });
+    }
+    fn::set_fused(fn::Fusion::Inject, true);
+    check(x[1] == x[0] && residual[1] == residual[0] && y[1] == y[0] && acc_after[1] == acc_after[0] &&
+              std::all_of(acc_after[1].begin(), acc_after[1].end(), [](long long v) { return v == 0; }),
+          label + "after a combine, 24 rows: x, the residual, y and the zeroed accumulator in one launch as in two");
+    check(nodes[0] == 2 + 3 && nodes[1] == 1 + 3,
+          label + "after a combine, 24 rows: 5 launches apart, 4 in one (got " + std::to_string(nodes[0]) + ", " +
+              std::to_string(nodes[1]) + ")");
+    for (void *p : {static_cast<void *>(d_inj_prev), static_cast<void *>(d_acc), static_cast<void *>(d_shared),
+                    static_cast<void *>(d_cx), static_cast<void *>(d_gate), static_cast<void *>(d_residual), d_y}) {
+      cudaFree(p);
+    }
+  }
+  cudaFree(const_cast<void *>(on.hc_norm));
+  cudaFree(d_hidden);
+  cudaFree(d_x);
+  cudaFree(d_inj);
+}
+
 void prefill_case(const ignis::flash_next::HcWeights &dw, const char *format, int rows, int kind,
                   ninfer::DeviceArena &scratch) {
   namespace fn = ignis::flash_next;
@@ -1252,6 +1587,8 @@ int main() {
   }
   // What reads x starts under the mix (GitHub #981).
   for (int rows = 1; rows <= 8; ++rows) released_case(dw8, rows, scratch);
+  // GitHub #986: a verify call past 8 rows.
+  verify_case(w8, dw8, dw, scratch);
   // GitHub #879: the prefill route's fusions, every kind of call: past the decode route's rows and
   // up to the widest verify round's (the route of before), the first row count that takes them, one
   // wave, a wave and a last wave the decode route takes, one below the fusions' rows, one of them,

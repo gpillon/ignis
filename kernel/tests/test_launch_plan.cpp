@@ -1408,6 +1408,8 @@ void split_gemv_case() {
 //   x 17: 64 x 2 = 128; the head (248,320) x 32: 15,520 x 2 = 31,040;
 //   the 36-SM card: 4 from 144, 2 from 72. o_proj x 16: 128 warps; x 32: 256;
 //   a card that did not say its SMs (0): 4. 640 rows x 9: 40 warps.
+// GitHub #986: flash_next/hc_verify.cu's up launch, the hyper-connection mix_up (8,192 rows) by 9 to 64 rows:
+//   on the RTX 5090 x 16, 512 warps; x 32, 1,024; x 64, 2,048; on the 36-SM card x 9, 512.
 void verify_case() {
   const auto is = [](const lp::VerifyShape &g, int32_t groups, int32_t warps, int32_t ctas) {
     return g.token_groups == groups && g.warps_per_cta == warps && g.ctas == ctas;
@@ -1420,6 +1422,10 @@ void verify_case() {
   expect(is(lp::verify_shape(kCard36, 2048, 16, 16), 1, 2, 64), at(kCards[1], "2,048 rows x 16: two warps a CTA"));
   expect(is(lp::verify_shape(kCard36, 2048, 16, 32), 2, 4, 64), at(kCards[1], "2,048 rows x 32: four warps a CTA"));
   expect(is(lp::verify_shape(lp::DeviceRecord{}, 640, 16, 9), 1, 4, 10), "no SM count: four warps a CTA");
+  expect(is(lp::verify_shape(kRtx5090, 8192, 16, 16), 1, 2, 256), at(kCards[0], "mix_up x 16: two warps a CTA"));
+  expect(is(lp::verify_shape(kRtx5090, 8192, 16, 32), 2, 4, 256), at(kCards[0], "mix_up x 32: four warps a CTA"));
+  expect(is(lp::verify_shape(kRtx5090, 8192, 16, 64), 4, 4, 512), at(kCards[0], "mix_up x 64: four warps a CTA"));
+  expect(is(lp::verify_shape(kCard36, 8192, 16, 9), 1, 4, 128), at(kCards[1], "mix_up x 9: four warps a CTA"));
 }
 
 // Qwen4-35B-A3B's NVFP4 experts for decode and verify rows; the runtime's input is the kernel's CTAs an SM,

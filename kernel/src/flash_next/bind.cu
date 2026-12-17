@@ -435,6 +435,22 @@ std::unique_ptr<Weights> bind_flash_next(const ignis_bound_tensor *tensors, uint
   if (!s.no_extras() || !place_f6_stages(s, g, *w)) {
     return nullptr;
   }
+  // GitHub #986: the trunk's mixes take a verify call in one launch where its dense matrices do (HcWeights::
+  // verify_launch): every one FP8 row-scale.
+  bool dense_fp8 = w->head.format == WeightFormat::Fp8RowScale;
+  for (const Linear *l : {&w->ngram.key_proj, &w->ngram.value_proj}) {
+    dense_fp8 = dense_fp8 && (l->data == nullptr || l->format == WeightFormat::Fp8RowScale);
+  }
+  for (const LayerWeights &layer : w->layers) {
+    dense_fp8 = dense_fp8 && !layer.moe.shared_f6;
+    for (const Linear *l : {&layer.gdn.in_proj_qkv, &layer.gdn.in_proj_z, &layer.gdn.in_proj_a, &layer.gdn.in_proj_b,
+                            &layer.gdn.out_proj, &layer.qsa.q_proj, &layer.qsa.k_proj, &layer.qsa.v_proj,
+                            &layer.qsa.o_proj, &layer.qsa.indexer.qk_proj}) {
+      dense_fp8 = dense_fp8 && (l->data == nullptr || l->format == WeightFormat::Fp8RowScale);
+    }
+  }
+  w->final_mixer.verify_launch = dense_fp8;
+  for (LayerWeights &layer : w->layers) layer.attn_hc.verify_launch = layer.mlp_hc.verify_launch = dense_fp8;
   return w;
 }
 

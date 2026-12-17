@@ -611,7 +611,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
   const int32_t rows = batch.rows();
   // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its mixes in launches of 8. GitHub #983: its
   // shared expert and its layers' linears too where they do not take the verify launch
-  // (takes_verify_launch).
+  // (takes_verify_launch); GitHub #986: and its mixes where they do not (HcWeights::verify_launch).
   const int32_t launch = verify_launch_rows(g, batch);
   auto *residual = fn.residual->p;
   auto *x = fn.x->p;
