@@ -56,8 +56,9 @@ bool rows_fit(const void *x, int32_t cols) {
 // CTA: at the shared intermediate's 512 columns ignis_image_quantize_tokens' one 256-thread CTA a row
 // kept 64 of its threads busy. The amax is a max, which any order gives, and each code the same
 // instruction on the same value: the same bytes. Launched as a programmatic dependent, it reads x
-// only after the producer's wait (an ordinary launch's returns at once).
-__global__ void __launch_bounds__(kQuantThreads) quantize_rows(const __nv_bfloat16 *__restrict__ x, int tokens,
+// only after the producer's wait (an ordinary launch's returns at once), with coherent loads through
+// a pointer that is not __restrict__ (GitHub #985: ptxas may move a non-coherent one above the wait).
+__global__ void __launch_bounds__(kQuantThreads) quantize_rows(const __nv_bfloat16 *x, int tokens,
                                                                int cols, uint8_t *__restrict__ codes,
                                                                float *__restrict__ scales) {
   __shared__ float partial[kQuantThreads / 32];
@@ -69,7 +70,7 @@ __global__ void __launch_bounds__(kQuantThreads) quantize_rows(const __nv_bfloat
   const int row = blockIdx.x * (kQuantThreads / per) + local;
   const bool live = row < tokens;
   uint4 v = make_uint4(0, 0, 0, 0);
-  if (live) v = reinterpret_cast<const uint4 *>(x + static_cast<std::size_t>(row) * cols)[i];
+  if (live) v = __ldcg(reinterpret_cast<const uint4 *>(x + static_cast<std::size_t>(row) * cols) + i);
   const __nv_bfloat162 *pairs = reinterpret_cast<const __nv_bfloat162 *>(&v);
   float2 f[4];
   float amax = 0.0f;

@@ -78,7 +78,10 @@ __device__ __forceinline__ void start(float (&acc)[R][TOK]) {
 
 // acc[r][t] += the products of the batch's chunks of row r with token t of x [TOK][cols], chunk by
 // chunk in order. kReadOnly: the activations through the read-only cache (gemv_row's __ldg); off
-// for a kernel that reads them right after its producer's programmatic wait.
+// for a kernel that reads them right after its producer's programmatic wait: plain loads, which
+// stay below the wait where `x` is not a const __restrict__ pointer (GitHub #985: through one they
+// compile to non-coherent loads, which ptxas may move above it), and which the L1 serves to the
+// warps after the first (__ldcg, past the L1, made the round's GEMVs 3 to 6 times slower).
 template <bool kReadOnly, int R, int U, int TOK>
 __device__ __forceinline__ void accumulate(const uint4 (&v)[R][U], const __nv_bfloat16 *x, int cols, int lane, int j0,
                                            float (&acc)[R][TOK]) {

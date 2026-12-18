@@ -106,7 +106,11 @@ struct Params {
 };
 
 // A thread's share of the call's x: the pieces of eight BF16, row-major, at its index and every
-// kThreads after it.
+// kThreads after it. Read before the kernel's wait: the launch before it is the router's select, which
+// releases this one at its start and whose own producer, the logits launch, releases only past its
+// wait for x's writer (moe_router.cu), or a launch that releases at its end; so x is whole when this
+// kernel starts. By coherent loads all the same (GitHub #985), as every read of what a launch of the
+// request writes.
 constexpr int kXPieces = kHidden / 8;                                // a row's
 constexpr int kXLoads = kXPieces * kDecodeMaxTokens / kThreads;      // a thread's of the widest call
 static_assert(kXPieces * kDecodeMaxTokens % kThreads == 0, "the threads share the widest call's x evenly");
@@ -118,7 +122,7 @@ __device__ __forceinline__ void load_x(const Params &p, XLoads &x) {
 #pragma unroll
   for (int j = 0; j < kXLoads; ++j) {
     const int i = threadIdx.x + j * kThreads;
-    if (i < p.tokens * kXPieces) x.v[j] = __ldg(reinterpret_cast<const uint4 *>(p.x) + i);
+    if (i < p.tokens * kXPieces) x.v[j] = __ldcg(reinterpret_cast<const uint4 *>(p.x) + i);
   }
 }
 

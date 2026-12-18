@@ -269,8 +269,9 @@ void launch_paired(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols
 // GitHub #874: one or two warps a CTA (the launch's block), so that a call of few rows still spans
 // the card's SMs; and a programmatic dependent of the launch before it (pdl_launch.cuh): the
 // weights' first batch and scales are loaded before ignis::pdl::wait, the activations, which the
-// launch before may write, only after it and with plain loads. Launched plainly, the wait returns
-// at once. Past its wait and its last weight batch's loads it releases the launch after it
+// launch before may write, only after it and with plain loads through a pointer that is not
+// __restrict__ (GitHub #985: through one they compile to non-coherent loads, which ptxas may move
+// above the wait). Launched plainly, the wait returns at once. Past its wait and its last weight batch's loads it releases the launch after it
 // (ignis::pdl::launch_dependents), which may then start and load what is not this launch's output;
 // that one reads this launch's output only after its own wait, which returns once this launch is
 // done. After the wait, so that nothing the launch before writes is read early by the launch after.
@@ -281,7 +282,7 @@ void launch_paired(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols
 // the same codes. With an odd TOKS the second warp sums the middle token again and does not store it.
 template <int MODE, int TOKS, int CHUNKS, int TOK>
 __global__ void __launch_bounds__((TOK == TOKS ? kPairWarps : ignis::launch_plan::kSplitGemvWarps) * 32)
-    fp8_gemv_paired_sized_kernel(const __nv_bfloat16 *__restrict__ x, int cols, const __grid_constant__ Segments s,
+    fp8_gemv_paired_sized_kernel(const __nv_bfloat16 *x, int cols, const __grid_constant__ Segments s,
                                  Fp8Weight up, int y_f32) {
   namespace fr = ignis::fp8_rows;
   const int lane = threadIdx.x & 31;

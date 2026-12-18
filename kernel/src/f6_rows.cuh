@@ -122,7 +122,7 @@ __device__ __forceinline__ uint4 to_e4m3_f16(const Chunk &v, int c) {
 // acc[r][t] += the products of the batch's chunks of row r with token t of x [TOK][cols], chunk by
 // chunk in order: fp8_rows::accumulate's loop on the decoded weights. kReadOnly: the activations
 // through the read-only cache; off for a kernel that reads them right after its producer's
-// programmatic wait.
+// programmatic wait, by plain loads through a pointer that is not __restrict__ (GitHub #985).
 template <bool kReadOnly, int R, int U, int TOK>
 __device__ __forceinline__ void accumulate(const Chunk (&v)[R][U], const __nv_bfloat16 *x, int cols, int lane, int j0,
                                            float (&acc)[R][TOK]) {

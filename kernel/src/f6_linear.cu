@@ -187,7 +187,7 @@ static_assert(std::has_unique_object_representations_v<F6Weight> &&
 // (cols <= CHUNKS * 512).
 template <int MODE, int TOK, int CHUNKS>
 __global__ void __launch_bounds__(kPairWarps * 32)
-    f6_gemv_kernel(const __nv_bfloat16 *__restrict__ x, int cols, const __grid_constant__ Segments s, F6Weight up,
+    f6_gemv_kernel(const __nv_bfloat16 *x, int cols, const __grid_constant__ Segments s, F6Weight up,
                    int y_f32) {
   const int lane = threadIdx.x & 31;
   const int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * kPairRows;
