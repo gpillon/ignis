@@ -132,22 +132,26 @@ pub struct RoundCosts {
 }
 
 impl RoundCosts {
-    /// The RTX 5090's, on 0.11.3's writing route (GitHub #882):
-    /// `qwen4_dflash2_round_costs --shaped`, a DFlash2 load at 7 drafts under
-    /// row budgets of 8 and 16, hq-e8-2b, the drafter's whole block every
-    /// round and the verify at each window, each lane writing 128 tokens
-    /// after one of the converter's reference windows (1,536 tokens, code and
-    /// prose), the median round of each window after 4 warm-up rounds, the
-    /// mean of two passes' medians with no build on the host (within about
-    /// 1% of each other). Past 8 rows a round ran in launches of 8 there,
-    /// before GitHub #983 took its FP8 dense products in one launch: two
-    /// lanes at 3 drafts (8 rows) 8.21 ms, at 4 (10 rows) 11.54.
+    /// The RTX 5090's (GitHub #882, read again for GitHub #984 once a round
+    /// past 8 rows took its FP8 dense products and its mixes in one launch,
+    /// GitHub #983 and #986): `qwen4_dflash2_round_costs --shaped --budgets
+    /// 8,16 --tokens 128` on the trellis file, a DFlash2 load at 7 drafts
+    /// under row budgets of 8 and 16, hq-e8-2b, the drafter's whole block
+    /// every round and the verify at each window, each lane writing 128
+    /// tokens after one of the converter's reference windows (1,536 tokens,
+    /// code and prose), the rounds of the drafter that hands no draft (every
+    /// lane in every round), the median round of each window after 4 warm-up
+    /// rounds, the median of five passes' medians with no build on the host
+    /// (four of the five within 1% of it at every window). The step past 8
+    /// rows is still there, smaller: two lanes at 3 drafts (8 rows) 8.49 ms,
+    /// at 4 (10 rows) 9.84, which launches of 8 took in 11.54; three lanes at
+    /// 1 draft (6 rows) 7.93, at 2 (9 rows) 10.28.
     pub const QWEN4_DFLASH2_RTX5090: RoundCosts = RoundCosts {
         micros: &[
-            &[5141, 5658, 6071, 6578, 6899, 7252, 7548],
-            &[6582, 7477, 8212, 11536, 12122, 12791, 13455],
-            &[7865, 11796, 12787, 13916],
-            &[9398, 13544, 14831],
+            &[5435, 5915, 6300, 6783, 7109, 7466, 7709],
+            &[6809, 7654, 8486, 9842, 10135, 10348, 10807],
+            &[7933, 10283, 10832, 11277],
+            &[9443, 11588, 12227],
         ],
     };
 
@@ -574,9 +578,10 @@ mod tests {
     /// GitHub #890: priced at the rounds measured on the RTX 5090, a lane
     /// alone chooses what the column cost chooses where the two agree (sure,
     /// unsure and falling chances), and where the measured first columns
-    /// cost more than the column cost says, it stops one draft sooner on
-    /// even chances of 0.65 and goes one further on 0.75 (the worked choices of
-    /// #882's replay model, priced at the measured cells and at 0.075).
+    /// cost more than the column cost says and its last ones less, it stops
+    /// one draft sooner on even chances of 0.65 and verifies the whole block
+    /// on 0.75, where the column cost stops at 5 (worked at the cells
+    /// measured for GitHub #984 and at 0.075).
     #[test]
     fn a_lane_alone_chooses_by_the_measured_rounds() {
         let measured = DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090));
@@ -587,17 +592,21 @@ mod tests {
         }
         assert_eq!(measured.allot(&every(1, &[0.65; 7])), [3]);
         assert_eq!(linear.allot(&every(1, &[0.65; 7])), [4]);
-        assert_eq!(measured.allot(&every(1, &[0.75; 7])), [6]);
+        assert_eq!(measured.allot(&every(1, &[0.75; 7])), [7]);
         assert_eq!(linear.allot(&every(1, &[0.75; 7])), [5]);
     }
 
     /// GitHub #890: two to four lanes priced at the measured rounds go past
-    /// the decode route's 8 rows where the drafts pay for it, sure lanes to
-    /// the widest window measured (7, 4 and 3 drafts, 16, 15 and 16 rows), and
-    /// stay within them where the step past 8 rows costs more than the drafts
-    /// commit, where the column cost priced past them would go on (2 lanes at
-    /// 0.85: 3, not 6; 3 lanes at 0.75 and 4 at 0.7: 1, not 3 and 2). Lanes
-    /// sure of two drafts go to 3 at three and four lanes, past 8 rows.
+    /// the decode route's 8 rows where the drafts pay for the step there,
+    /// sure lanes to the widest window measured (7, 4 and 3 drafts, 16, 15
+    /// and 16 rows), and stay within them where it costs more than the
+    /// drafts commit (2 lanes at 0.7: 3; 3 lanes at 0.55: 1, where the column
+    /// cost priced past them goes to 2; 4 lanes at 0.5: 1). GitHub #984: a
+    /// round past 8 rows reads its dense matrices once, so past the step a
+    /// row costs less than the column cost says and lanes less sure go to
+    /// the widest window, further than the column cost takes them (2 lanes
+    /// at 0.8: 7, not 5; 3 at 0.65: 4, not 2; 4 at 0.6: 3, not 1). Lanes sure
+    /// of two drafts go to the widest window at three and four lanes.
     #[test]
     fn two_to_four_lanes_choose_by_the_measured_rounds_past_8_rows_where_they_pay() {
         let measured = DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090));
@@ -607,14 +616,18 @@ mod tests {
         assert_eq!(measured.allot(&every(4, &SURE)), [3; 4]);
         assert_eq!(measured.allot(&every(2, &UNSURE)), [1; 2]);
         assert_eq!(measured.allot(&every(4, &UNSURE)), [1; 4]);
-        assert_eq!(measured.allot(&every(2, &[0.85; 7])), [3; 2]);
-        assert_eq!(past8.allot(&every(2, &[0.85; 7])), [6; 2]);
-        assert_eq!(measured.allot(&every(3, &[0.75; 7])), [1; 3]);
-        assert_eq!(past8.allot(&every(3, &[0.75; 7])), [3; 3]);
-        assert_eq!(measured.allot(&every(4, &[0.7; 7])), [1; 4]);
-        assert_eq!(past8.allot(&every(4, &[0.7; 7])), [2; 4]);
+        assert_eq!(measured.allot(&every(2, &[0.7; 7])), [3; 2]);
+        assert_eq!(measured.allot(&every(3, &[0.55; 7])), [1; 3]);
+        assert_eq!(past8.allot(&every(3, &[0.55; 7])), [2; 3]);
+        assert_eq!(measured.allot(&every(4, &[0.5; 7])), [1; 4]);
+        assert_eq!(measured.allot(&every(2, &[0.8; 7])), [7; 2]);
+        assert_eq!(past8.allot(&every(2, &[0.8; 7])), [5; 2]);
+        assert_eq!(measured.allot(&every(3, &[0.65; 7])), [4; 3]);
+        assert_eq!(past8.allot(&every(3, &[0.65; 7])), [2; 3]);
+        assert_eq!(measured.allot(&every(4, &[0.6; 7])), [3; 4]);
+        assert_eq!(past8.allot(&every(4, &[0.6; 7])), [1; 4]);
         let two_sure = &[0.97, 0.97, 0.4, 0.4, 0.4, 0.4, 0.4];
-        assert_eq!(measured.allot(&every(3, two_sure)), [3; 3]);
+        assert_eq!(measured.allot(&every(3, two_sure)), [4; 3]);
         assert_eq!(measured.allot(&every(4, two_sure)), [3; 4]);
         assert_eq!(DraftLength::default().allot(&every(4, two_sure)), [1; 4], "the column cost within 8 rows");
     }

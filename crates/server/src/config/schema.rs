@@ -1049,9 +1049,9 @@ config_group! {
         /// draft column at `draft_column_cost` for each lane of the round,
         /// within `draft_length_rows`. `rtx5090` prices a round of one to
         /// four lanes at the time measured on the RTX 5090 for its lanes and
-        /// its drafts, within 16 rows, the `rtx5090` profile's, in the
-        /// launches of 8 rows measured before GitHub #983: past 8 rows a
-        /// round's time takes a step that a column cost cannot see, so rounds of two to four lanes
+        /// its drafts, within 16 rows, the `rtx5090` profile's, read again
+        /// with a round past 8 rows in one launch (GitHub #984): past 8 rows a
+        /// round's time still takes a step that a column cost cannot see, so rounds of two to four lanes
         /// verify past 8 rows where their drafts pay for it, whatever
         /// `draft_length_rows`, and within 8 where they do not; a round stays
         /// within the row budget (`draft_rows`), so past 8 rows only beside a

@@ -609,24 +609,25 @@ verifies the number of drafts that pays over all their drafts together, within
 what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
 beside them lends the round its longer drafts. Past 8 rows a round's time
-takes a step that the cost of a column does not see: computed in launches of
-8 rows, a round past 8 takes about 1.6 times the time of a round of 8 on the
-RTX 5090, where a wider window every round wrote fewer tokens a second at two
-to four requests, even on code
-([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
+takes a step that the cost of a column does not see: on the RTX 5090 two
+requests at 3 drafts each (8 rows) take 8.5 ms a round and at 4 (10 rows)
+9.8, three requests 7.9 ms at 1 draft and 10.3 at 2, and past the step a
+row costs less than within 8
+([finding](../../findings/2026-12-18-qwen4-35b-a3bs-dflash2-rounds-on-the-rtx-5090-timed-again-with-a-round-past-8-rows-in-one-launch.md)).
 So on the `rtx5090` profile a round of one to four requests is priced at the
 time measured on that card for as many requests and drafts
 (`--spec-draft-round-costs rtx5090`, the profile's): each round its requests
 verify the number of drafts that commits the most tokens for that time, past 8
-rows only where the drafts pay for the step. Those times are of rounds
-computed in launches of 8 rows; a round past 8 rows now reads its
-dense matrices once and costs less ([the row budget](#the-row-budget)), so
-they price it above its cost. Past 8 rows needs a row budget
+rows only where the drafts pay for the step. Those times are of rounds that
+read their dense matrices once past 8 rows
+([the row budget](#the-row-budget)). Past 8 rows needs a row budget
 past 8: `--qwen435ba3b-spec-draft-rows 16` lets two requests sure of their
 drafts verify up to 7 each, three up to 4 and four up to 3, where 8 rows leave
-them 3, 1 and 1. Replayed on recorded rounds at those times, that wrote more
-tokens a second than 8 rows at two to four requests; served on the RTX 5090 it
-wrote 3 to 12% fewer (0.11.3's release check), so keep the default 8. A request
+them 3, 1 and 1. Served on the RTX 5090 at 16 rows, four requests writing code
+wrote 19 to 21% more tokens a second than at 8 rows and two requests the same
+to 5% more; on sampled text it wrote between 4.5% fewer (two requests) and 3%
+more. The default stays 8 rows: one, three and five to eight requests were
+not served at 16. A request
 alone is priced so too: its first drafts cost the card a little more than the
 cost of a column says and its last ones less, so it may verify a draft fewer or
 one more than that cost would give it. Priced at the cost of a column (`--spec-draft-round-costs linear`, every
@@ -716,8 +717,8 @@ served four requests at once, it wrote 807 tokens a second against 770 with none
 and the head's 864
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)).
 A row budget of 16 lets the `rtx5090` profile's measured rounds give three and
-four requests up to 4 and 3 drafts each, where those pay; served, it was slower
-than the default 8 at two to four requests. A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
+four requests up to 4 and 3 drafts each, where those pay; served, four requests
+writing code were about a fifth faster than at the default 8. A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
 DFlash2 aside from three requests, at the price of at most 4 drafts a round for
 one request and 1 each for two, where 8 rows leave one request 7 and two
 requests 1 to 3. The earlier head at 2 drafts was faster than no drafting from one to

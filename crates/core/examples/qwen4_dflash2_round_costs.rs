@@ -3,7 +3,7 @@
 //! head's round by its verified columns and its chain steps.
 //!
 //! ```text
-//! qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,9,10,12,15,16,20] [--tokens 96] [--shaped] [--mtp 1,2,3]
+//! qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,9,10,12,15,16,20] [--tokens 96] [--shaped] [--mtp 1,2,3] [--nvfp4]
 //! ```
 //!
 //! For each row budget, a DFlash2 load at 7 drafts, four lanes, hq-e8-2b, its
@@ -27,6 +27,10 @@
 //! anchor and the head's chain takes `drafts - 1` steps, so the rounds of
 //! the loads split a round's time into its columns and its steps. An empty
 //! `--budgets ""` runs no DFlash2 load.
+//!
+//! GitHub #984: `--nvfp4` loads the file whose routed experts are NVFP4, in
+//! the directory `IGNIS_QWEN4_NVFP4_DIR` names, in place of the trellis one;
+//! the prompts stay `IGNIS_QWEN4_DIR`'s.
 //!
 //! Each round's wall time includes the host's n-gram staging, as a serving
 //! loop pays it; the first `WARMUP` rounds of each run are dropped.
@@ -110,7 +114,7 @@ fn windows(speculation: &FlashNextSpeculation, shaped: bool, seen: &mut std::col
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,...] [--tokens n] [--shaped] [--mtp 1,2,3]";
+    let usage = "usage: qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,...] [--tokens n] [--shaped] [--mtp 1,2,3] [--nvfp4]";
     let out = PathBuf::from(args.first().ok_or(usage)?);
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let budgets = numbers(&flag("--budgets").unwrap_or_else(|| "4,6,8,9,10,12,15,16,20".to_string()), "--budgets")?;
@@ -119,7 +123,11 @@ fn main() -> Result<(), String> {
     let tokens: usize = flag("--tokens").map_or(Ok(96), |v| v.parse().map_err(|e| format!("--tokens: {e}")))?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let dir = ignis_core::flash_next::qwen4_dir();
-    let path = artifact_in(&dir);
+    let path = if args.iter().any(|a| a == "--nvfp4") {
+        ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
+    } else {
+        artifact_in(&dir)
+    };
     let main = Reader::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let vocab = FlashNextGeometry::of(&main).map_err(|e| e.to_string())?.vocab as u32;
     let list = DraftVocab::of_model(&main.identity().model_id, vocab)?;
