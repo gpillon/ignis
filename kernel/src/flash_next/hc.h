@@ -24,7 +24,8 @@ namespace ignis::flash_next {
 // verify_launch_rows) in waves of at most that many rows, each the decode route's where it takes them;
 // GitHub #986: or, where w.verify_launch says the load's dense matrices take a verify call in one launch,
 // at Qwen4-35B-A3B's geometry with FP8 projections on a card that runs the dense matrices' verify route,
-// a call of 9 to 64 rows in one launch a product (hc_verify.h): moves bits, a row's the same in any such call.
+// a call of up to 64 rows, from the load's (GitHub #987, Geometry::verify_launch_from: 9 unless it names
+// fewer), in one launch a product (hc_verify.h): moves bits, a row's the same in any such call.
 // With `eight_bit` (GitHub #943, a prompt chunk's Batch::hc_eight_bit), a call past the decode route's
 // rows (and no `launch_rows`) takes its two products on 8-bit activations in that format on every
 // wave, its last one of 1..8 rows too, where hc_prompt8.h's kernels take it (Qwen4-35B-A3B's

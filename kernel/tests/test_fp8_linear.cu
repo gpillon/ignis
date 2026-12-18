@@ -51,7 +51,7 @@
 //            byte, one launch; refused on a card with no image of it. GitHub #971: the portable form
 //            itself on each of the three tiles and at its plan's pick, against its 128 x 128 tile (the
 //            reference of every form above), byte for byte, on any card.
-//   verify   (GitHub #983) the verify route (ignis_fp8_linear_verify and its SwiGLU) at 9 to 64 tokens, at
+//   verify   (GitHub #983) the verify route (ignis_fp8_linear_verify and its SwiGLU) at 1 to 64 tokens (GitHub #987), at
 //            Qwen4-35B-A3B's products of a round: within the bound below of fp64; each token's bits the
 //            64-token call's, whatever the call's tokens, the token's place and the segments beside it;
 //            no byte written past the call's tokens; behind a late producer of x, eager and graph, read
@@ -1182,7 +1182,8 @@ void verify_arm(const std::vector<int> &rows, int cols, bool f32_out, bool swigl
   const auto poison = [&]() {
     for (DeviceBytes &y : dy) MOE_CUDA(cudaMemset(y.p, 0xFF, y.bytes));
   };
-  for (const auto &[first, tokens] : std::vector<std::pair<int, int>>{{0, 9}, {3, 12}, {5, 16}, {1, 17}, {11, 24}, {32, 32}, {7, 33}}) {
+  // GitHub #987: within the GEMV's 8 tokens too.
+  for (const auto &[first, tokens] : std::vector<std::pair<int, int>>{{4, 1}, {9, 2}, {20, 5}, {40, 8}, {0, 9}, {3, 12}, {5, 16}, {1, 17}, {11, 24}, {32, 32}, {7, 33}}) {
     poison();
     MOE_RC(call(dx.p, first, tokens, 0, count, nullptr));
     MOE_CUDA(cudaDeviceSynchronize());
@@ -1227,7 +1228,7 @@ void verify_arm(const std::vector<int> &rows, int cols, bool f32_out, bool swigl
     }
   }
   MOE_CUDA(cudaStreamDestroy(st));
-  std::printf("  verify %s: worst error %.2f of bound, %d over; seven widths and places, the bits of the 64-token call; behind a late x\n",
+  std::printf("  verify %s: worst error %.2f of bound, %d over; eleven widths and places, the bits of the 64-token call; behind a late x\n",
               what.c_str(), worst, bad);
 }
 
@@ -1241,8 +1242,8 @@ void verify_refusals() {
     check(rc != 0 && message.find(reason) != std::string::npos, std::string("fp8 verify: ") + what + " refused, got " + message);
   };
   const ignis_fp8_segment ok{b.p, 16, b.p};
-  refused("8 tokens", ok, 1, 512, b.p, 8, "9..64 tokens");
-  refused("65 tokens", ok, 1, 512, b.p, 65, "9..64 tokens");
+  refused("no token", ok, 1, 512, b.p, 0, "1..64 tokens");
+  refused("65 tokens", ok, 1, 512, b.p, 65, "1..64 tokens");
   refused("576 columns", ok, 1, 576, b.p, 16, "multiple of 512");
   refused("no segment", ok, 0, 512, b.p, 16, "segments");
   refused("24 rows", {b.p, 24, b.p}, 1, 512, b.p, 16, "multiple of 16");

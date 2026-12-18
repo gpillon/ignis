@@ -1,7 +1,9 @@
-// ignis kernel leaf: a Qwen4-35B-A3B verify call's hyper-connection mix of 9 to 64 rows on the BF16 tensor
+// ignis kernel leaf: a Qwen4-35B-A3B verify call's hyper-connection mix of 1 to 64 rows on the BF16 tensor
 // cores -- OURS (hc_verify.h; GitHub #986). On every card, as fp8_linear_verify.cu.
 //
-// The decode route takes such a call in launches of 8 rows, each reading the mix's 4 MB of FP8 weights again.
+// The decode route takes a call past 8 rows in launches of 8, each reading the mix's 4 MB of FP8 weights
+// again, and a call within them a row at a time on the scalar cores (GitHub #987: slower than this route on a
+// card of compute capability 8.x, whose loads name it from 2 rows).
 // Here every row of the call takes each product in one launch, in fp8_linear_verify.cu's steps: a lane quad's
 // codes widened to BF16 in registers once for a warp's 16 rows, the activations read from the L1. After
 // hc.cu's norm (its normed rows and inject partials), two launches, each a programmatic dependent of the one
@@ -20,7 +22,7 @@
 // The module's rounding points are hc.cu's, and the injection weights hc.cu's bit for bit (inject_weight on
 // the norm's partials); the products' fp32 sums are in an order of their own: not the decode route's bits
 // (ADR 0056). A row's outputs depend on its own normed row alone, summed in the same order wherever it sits,
-// so a row's bits are the same in any call of 9 to 64 rows (test_flash_next_hc.cu). The down grid is fixed by
+// so a row's bits are the same in any call of 1 to 64 rows (test_flash_next_hc.cu). The down grid is fixed by
 // the matrix and the rows: its warps' split of the columns is the order of its sums. The up launch's warps
 // a CTA follow the card (launch_plan.h's verify_shape), which moves no sum.
 #include "hc_verify.h"
@@ -239,7 +241,7 @@ std::atomic<uint64_t> g_launches{0};
 bool here() { return ignis_fp8_linear_verify_here() != 0; }
 
 const char *launch(const Mix &m, cudaStream_t stream) {
-  if (m.rows < kMinRows || m.rows > kMaxRows) return "the verify mix takes 9..64 rows";
+  if (m.rows < kMinRows || m.rows > kMaxRows) return "the verify mix takes 1..64 rows";
   if (m.normed == nullptr || m.inject_part == nullptr || m.down == nullptr || m.down_scales == nullptr ||
       m.up == nullptr || m.up_scales == nullptr || m.act == nullptr || m.x == nullptr) {
     return "the verify mix: a null operand";

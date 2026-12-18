@@ -832,6 +832,14 @@ struct ignis_model_load_options {
   float mtp_chain_wide_cost;
   float mtp_chain_wide_row_cost;
   uint32_t mtp_chain_rows;
+  /* GitHub #987: on a Qwen4-35B-A3B program's load, the rows from which a verify call takes its dense
+   * FP8 matrices and its hyper-connection mixes in one launch a product on the tensor cores: 2 to 9,
+   * or 0, which is 9, the rows past the decode route's 8 (what every load did before). A call of
+   * fewer rows keeps the decode route's bits; one from them has the one launch's (ADR 0056). Any other
+   * value is refused by name. Read by Qwen4-35B-A3B's program alone: a Flash-Next program's load, whose
+   * verify calls follow their rows, and every other load read none. Appended at the end: the struct
+   * grew by one uint32 and its tail padding. */
+  uint32_t verify_launch_from;
 };
 
 #ifdef __cplusplus
@@ -839,7 +847,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 288,
+static_assert(sizeof(struct ignis_model_load_options) == 296,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -888,7 +896,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, prefill_attention_pairs) == 272 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_wide_cost) == 276 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_wide_row_cost) == 280 &&
-                  offsetof(struct ignis_model_load_options, mtp_chain_rows) == 284,
+                  offsetof(struct ignis_model_load_options, mtp_chain_rows) == 284 &&
+                  offsetof(struct ignis_model_load_options, verify_launch_from) == 288,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

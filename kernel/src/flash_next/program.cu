@@ -1327,6 +1327,16 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       return nullptr;
     }
     fn->prompt_pairs_option = options->prefill_attention_pairs;
+    // GitHub #987: the rows from which the load's verify calls take one launch, before anything is sized
+    // by them (call_scratch_bytes); Qwen4-35B-A3B's alone read them (heads.h's verify_launch_rows).
+    if (const uint32_t from = options->verify_launch_from; from != 0) {
+      if (from < static_cast<uint32_t>(kVerifyLaunchFromMin) || from > static_cast<uint32_t>(kVerifyLaunchFromDefault)) {
+        *error = "verify_launch_from " + std::to_string(from) + ": 0, or " + std::to_string(kVerifyLaunchFromMin) +
+                 " to " + std::to_string(kVerifyLaunchFromDefault);
+        return nullptr;
+      }
+      fn->g.verify_launch_from = static_cast<int32_t>(from);
+    }
     // GitHub #847: the layers' NVFP4 activation scales, copied: every layer's, or none.
     const uint32_t layers = options->nvfp4_activation_scale_layers;
     if (layers != 0 || options->nvfp4_activation_scales != nullptr) {

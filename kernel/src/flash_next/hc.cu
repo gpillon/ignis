@@ -2103,17 +2103,17 @@ static_assert(kDecodeRows * FlashNextOverlap::kHidden * sizeof(__nv_bfloat16) +
                   48 * 1024,
               "the overlap route's rows outgrow the default dynamic shared memory");
 
-// GitHub #986: a verify call (launch_rows) of 9 to 64 rows takes the verify route (hc_verify.h) where the load's
+// GitHub #986: a verify call (launch_rows) of up to 64 rows, from the load's (GitHub #987,
+// Geometry::verify_launch_from: 9 unless it names fewer), takes the verify route (hc_verify.h) where the load's
 // dense matrices take theirs in one launch (HcWeights::verify_launch; a six-bit load's run in launches, so its
 // mixes keep the decode route's and every row its one-row bits), at the route's geometry with FP8 projections,
 // on a card that runs it.
 bool verify_route(const Geometry &g, const HcWeights &w, int32_t rows, int32_t launch_rows) {
-  return w.verify_launch && launch_rows > 0 && rows >= hc_verify::kMinRows && rows <= hc_verify::kMaxRows &&
+  return w.verify_launch && launch_rows > 0 && rows >= g.verify_launch_from && rows <= hc_verify::kMaxRows &&
          g.streams == hc_verify::kStreams && g.hidden == hc_verify::kHidden && g.hc_rank == hc_verify::kRank &&
          w.mix_down.format == WeightFormat::Fp8RowScale && w.mix_up.format == WeightFormat::Fp8RowScale &&
          aligned16(w.mix_down.data) && aligned16(w.mix_up.data) && hc_verify::here();
 }
-static_assert(hc_verify::kMinRows == kDecodeRows + 1, "the verify route takes the rows past the decode route's");
 
 // Whether the overlap route's up launch is a programmatic dependent where the device has them, up to
 // the geometry's kDependentRows; off, a plain launch at every width, as on a card below compute

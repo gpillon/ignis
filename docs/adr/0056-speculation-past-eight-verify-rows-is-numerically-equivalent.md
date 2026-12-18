@@ -11,7 +11,10 @@ take their tensor-core routes, whose reduction order differs, and the MoE runs i
 **A verify round past 8 rows is held numerically equivalent to speculation off, not to its text, on Flash-Next and on
 Qwen4-35B-A3B. On Qwen4-35B-A3B a round of up to 8 rows has speculation off's bits, row for row; past them its dense
 FP8 matrices and its mixes take all the round's rows in one launch (GitHub #983, #986), on RTX 30 and RTX 40 cards too, whose tensor cores sum in
-fp32 at half rate: timed on both, the one launch still wins. And
+fp32 at half rate: timed on both, the one launch still wins. On a card of compute capability 8.x a round takes that
+one launch from 2 rows (GitHub #987, `spec.draft_launch_rows`, 9 on every other card): its CUDA cores take a row at a
+time slower than its tensor cores take them together, so there a round of 2 to 8 rows is held numerically equivalent
+too, not to speculation off's bits. And
 the change is also held to the quality rule, the KL divergence against the BF16 reference.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a

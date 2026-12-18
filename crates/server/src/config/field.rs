@@ -388,13 +388,14 @@ impl FieldMeta {
     /// length's column cost, (GitHub #833) its MTP head's chain step's cost,
     /// (GitHub #869) its draft length's rows and its draft vocabulary,
     /// (GitHub #890) the rounds its draft length prices a round at, and
-    /// (GitHub #986) its MTP head's costs of a round past 8 rows.
+    /// (GitHub #986) its MTP head's costs of a round past 8 rows, and (GitHub
+    /// #987) the rows its verify rounds take one launch from.
     /// A model whose drafter does not read it
     /// ignores a value named for it, neither refused nor dropped, as a load
     /// whose speculation does not run ignores every one.
     pub fn is_draft_setting(&self) -> bool {
         self.group == "spec"
-            && (super::DRAFT_FIELDS.contains(&self.name) || matches!(self.name, "draft_rows" | "draft_column_cost" | "draft_step_cost" | "draft_wide_round_cost" | "draft_wide_row_cost" | "draft_length_rows" | "draft_round_costs" | "draft_vocab"))
+            && (super::DRAFT_FIELDS.contains(&self.name) || matches!(self.name, "draft_rows" | "draft_column_cost" | "draft_step_cost" | "draft_wide_round_cost" | "draft_wide_row_cost" | "draft_launch_rows" | "draft_length_rows" | "draft_round_costs" | "draft_vocab"))
     }
 
     /// GitHub #783: whether the field is one of the expert cache's levers

@@ -1378,8 +1378,14 @@ fn the_heads_drafts_never_read_a_rejected_column() {
 /// A load of eight decode lanes with `backend`, the MTP head or the verify
 /// substrate alone, at a verify budget of `rows`, or None with a skip.
 fn budget_engine(kv_format: KvFormat, backend: SpeculativeBackend, rows: u32) -> Option<FlashNextEngine> {
+    budget_engine_from(kv_format, backend, rows, ignis_core::speculation::VERIFY_LAUNCH_ROWS)
+}
+
+/// GitHub #987: [`budget_engine`] whose verify rounds take their dense
+/// matrices and mixes in one launch from `launch_rows` rows.
+fn budget_engine_from(kv_format: KvFormat, backend: SpeculativeBackend, rows: u32, launch_rows: u32) -> Option<FlashNextEngine> {
     let path = artifact(backend == SpeculativeBackend::Mtp)?;
-    let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, rows).expect("valid");
+    let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, rows).expect("valid").with_launch_rows(launch_rows);
     let options = EngineOptions {
         max_context_tokens: 8192,
         kv_format,
@@ -2236,6 +2242,56 @@ fn under_hq_a_qwen4_verify_row_has_the_bits_of_its_one_row_call_at_any_column() 
         }
     }
     assert!(moved.is_empty(), "{} verify row(s) not spec-off's bits:\n{}", moved.len(), moved.join("\n"));
+}
+
+/// GitHub #987: a Qwen4-35B-A3B load whose verify rounds take one launch from
+/// 2 rows (what an 8.x card's load names) runs a round within 8 rows as one
+/// past them: with the dense matrices in FP8 its rows are spec-off's up to
+/// summation order, held by ADR 0056's rule ([`drift_refusals`],
+/// [`mean_refusal`]), and some row's bits do move, which is how the test
+/// knows the round took the one launch; on a six-bit load
+/// ([`wide_rounds_move_bits`]), whose matrices take none, every row keeps
+/// spec-off's bits. The cells of the test above, which holds a load that
+/// names no rows to spec-off's bits: one lane of 4 columns, two of 4 and four
+/// of 2, at a short prompt and past the dense threshold, under hq-e8-2b.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
+fn a_qwen4_round_within_eight_rows_in_one_launch_is_numerically_equivalent_to_speculation_off() {
+    let _qwen4 = Qwen4Only::enter();
+    if !qwen4() {
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B in {}: Flash-Next's verify rounds read no launch rows", model_dir().display()));
+        return;
+    }
+    let Some(short) = eight_prompts() else { return };
+    let mut long = Vec::new();
+    for window in [3, 9, 17, 33] {
+        let Some(prompt) = test2048_window(window, 2040) else { return };
+        long.push(prompt);
+    }
+    let from = ignis_core::speculation::VERIFY_LAUNCH_ROWS_8X;
+    let Some(mut engine) = budget_engine_from(KvFormat::HqE8_2b, SpeculativeBackend::VerifyOnly, 0, from) else { return };
+    let moves = wide_rounds_move_bits(&engine);
+    let (mut refused, mut read) = (Vec::new(), Vec::new());
+    for (prompts, kind) in [(&short, "a short prompt"), (&long, "past the dense threshold")] {
+        for lanes in [1usize, 2, 4] {
+            let what = format!("HqE8_2b {lanes} lane(s) at 8 rows in one launch from {from}, {kind}");
+            let taught = teacher_forced(&mut engine, &prompts[..lanes], &what);
+            assert!(!past_eight_rows(taught.round_rows), "{what}: a round of {} rows", taught.round_rows);
+            if moves {
+                let moved = taught.rows.iter().filter(|f| !f.same_bits).count();
+                println!("{what}: {moved} of {} rows not spec-off's bits", taught.rows.len());
+                assert!(moved > 0, "{what}: every row has spec-off's bits, so the round took no one launch");
+                refused.extend(drift_refusals(&taught, &what));
+            } else {
+                refused.extend(not_spec_offs(&taught, &what));
+            }
+            read.push(taught);
+        }
+    }
+    if moves {
+        refused.extend(mean_refusal(&read, "HqE8_2b over the cells within 8 rows together"));
+    }
+    assert!(refused.is_empty(), "{} verify row(s) outside their rule:\n{}", refused.len(), refused.join("\n"));
 }
 
 /// A line for each row of `taught` without the bits of speculation off's.

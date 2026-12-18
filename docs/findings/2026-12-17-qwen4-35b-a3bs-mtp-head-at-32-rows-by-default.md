@@ -159,8 +159,10 @@ the driver's count after the load, one or two starts each: 23,050 MiB at 32 rows
   0.7 ms more at 32 rows. The KL divergence of the trellis file was read before its experts took one launch, which moves
   no bit.
 - 64 rows: no gain on the prototype, a round being bound by its bytes there.
-- Not built: on RTX 30 and RTX 40 the one launch within 8 rows too. By the line above a round of 8 rows would take about
-  17 ms in place of 26 on the 3090 and 13 in place of 17 on the 4090, for bits that are speculation off's today.
+- Not built here: on RTX 30 and RTX 40 the one launch within 8 rows too. By the line above a round of 8 rows would take about
+  17 ms in place of 26 on the 3090 and 13 in place of 17 on the 4090, for bits that are speculation off's today. Built
+  since (#987), 19.4 ms on the 3090:
+  [finding](2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md).
 
 ## Follow-ups
 

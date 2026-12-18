@@ -1399,6 +1399,17 @@ int main() {
     const std::string narrow = plan(&verify_only);
     check(narrow.find("row budget of 1") != std::string::npos,
           "a row budget that leaves one lane no draft is refused by name: got \"" + narrow + "\"");
+    // GitHub #987: the rows a verify call takes one launch from: none named (0, the 9 past the decode
+    // route's), or 2 to 9; any other is refused by name.
+    for (const uint32_t from : {0U, 1U, 2U, 9U, 10U}) {
+      ignis_model_load_options o = verify_only;
+      o.draft_row_budget = 0;
+      o.verify_launch_from = from;
+      const std::string why = plan(&o);
+      const bool takes = from == 0 || (from >= 2 && from <= 9);
+      check(takes ? why == "(planned)" : why.find("verify_launch_from " + std::to_string(from)) != std::string::npos,
+            "verify_launch_from " + std::to_string(from) + (takes ? " plans" : " is refused by name") + ": got \"" + why + "\"");
+    }
     // GitHub #329 item 5: a budget past the default's 8 rows, up to verify::kMaxRows. Its windows
     // are crates/core's flash_next_window; 0 and 8 plan alike; a wider budget grows the verify
     // round's, the sampling and the decode round's lines, and only as far as the load's rounds

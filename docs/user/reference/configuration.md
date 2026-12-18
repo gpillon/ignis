@@ -1460,6 +1460,21 @@ Qwen4-35B-A3B's MTP head (GitHub #986): what a verify round past 8 rows costs be
 
 Qwen4-35B-A3B's MTP head (GitHub #986): what each row of a verify round past 8 rows adds to its time, beside `draft_wide_round_cost`, as a share of the time of a round of one row, 0 to 1. The default is the RTX 5090's measurement with the NVFP4 file: 0.21 ms a row against 3.0 for a round of one row. An RTX 30 or RTX 40 card takes 0.058 where no one names it, the RTX 3090's measurement with the trellis file. A speed setting only. Read by the MTP head on its draft vocabulary alone: with a `draft_column_cost` of `0`, beside DFlash2 and on Flash-Next it is ignored.
 
+### `spec.draft_launch_rows`
+
+| | |
+|---|---|
+| Flag | `--spec-draft-launch-rows` |
+| Env var | `IGNIS_SPEC_DRAFT_LAUNCH_ROWS` |
+| Kind | `rows` |
+| Default | `9` |
+| Rule | 2..=9 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-spec-draft-launch-rows`, `--qwen435ba3b-spec-draft-launch-rows` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Qwen4-35B-A3B's verify rounds (GitHub #987): the rows from which a round takes its dense FP8 matrices and its hyper-connection mixes in one launch a product on the tensor cores, 2 to 9. A round of fewer rows takes them a row at a time, and its rows keep the bits of the same rows decoded without speculation; from this many a row's last bits are the one launch's (GitHub #983, ADR 0056), the same at every width. The default, 9, is the rounds past the decode route's 8 rows: on an RTX 5090 a round within them is slower in one launch (8 rows: 10.0 ms against 7.8). An RTX 30 or RTX 40 card takes 2 where no one names it: its scalar cores take a row at a time far slower (an RTX 3090, 8 rows: 27.8 ms against 19.4 in one launch), and one request writes code 16% faster. A speed setting. Read under both of Qwen4-35B-A3B's drafters where its dense matrices are in FP8 (not with `model.dense_six_bit`); on Flash-Next it is ignored.
+
 ### `spec.draft_length_rows`
 
 | | |

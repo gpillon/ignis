@@ -347,6 +347,14 @@ pub fn wide_round_costs(card: Option<&CardReading>) -> Option<(u32, u32)> {
     is_8x(card).then_some((MTP_WIDE_ROUND_COST_8X_MILLI, MTP_WIDE_ROW_COST_8X_MILLI))
 }
 
+/// GitHub #987: the rows from which a Qwen4-35B-A3B verify round takes its
+/// dense matrices and mixes in one launch on `card`, where it is not the
+/// field's default, the rounds past 8 rows: on an 8.x card, whose rounds
+/// within them are faster so too.
+pub fn launch_rows(card: Option<&CardReading>) -> Option<u32> {
+    is_8x(card).then_some(ignis_core::speculation::VERIFY_LAUNCH_ROWS_8X)
+}
+
 /// The refusal of `route` on `card`, naming both; `None` on a card that runs it.
 pub fn refuse(card: Option<&CardReading>, route: Sm120aRoute) -> Option<String> {
     let card = card?;

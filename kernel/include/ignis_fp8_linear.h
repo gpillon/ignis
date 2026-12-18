@@ -171,7 +171,8 @@ int32_t ignis_fp8_linear_segments(const ignis_fp8_segment *segments, uint32_t co
 int32_t ignis_fp8_linear_persistent(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
                                     const void *x, uint32_t tokens, void *stream);
 
-/* GitHub #983: a verify call past IGNIS_FP8_GEMV_MAX_TOKENS tokens, up to IGNIS_FP8_VERIFY_MAX_TOKENS,
+/* GitHub #983: a verify call of up to IGNIS_FP8_VERIFY_MAX_TOKENS tokens (GitHub #987: from one, where
+ * #983 took those past IGNIS_FP8_GEMV_MAX_TOKENS alone)
  * on the BF16 tensor cores: several linears of one x in one launch (ignis_fp8_linear_grouped's
  * segments), each weight read once for all the tokens where launches of 8 read it once each. y as
  * ignis_fp8_linear defines it, summed in an order of its own: not the GEMV's bits, but within the same

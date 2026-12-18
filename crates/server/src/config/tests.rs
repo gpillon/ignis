@@ -2791,6 +2791,52 @@ fn an_8x_card_prices_a_wide_round_at_its_own_costs() {
     assert_eq!(costs(&["--profile", "rtx5090"], profile::Card::Absent), defaults);
 }
 
+/// GitHub #987: the rows a Qwen4-35B-A3B verify round takes its dense
+/// matrices and mixes in one launch from read 2 to 9, 9 unless named, a
+/// value outside refused naming the flag. An 8.x card takes 2, the card the
+/// origin, under either drafter; a value the operator names is kept. A
+/// Blackwell card, a load with no card read, matrices in six bits (which
+/// take no such launch) and Flash-Next keep 9. And the rows reach the load's
+/// speculation, which hands them to the leaf.
+#[test]
+fn an_8x_card_takes_a_verify_round_in_one_launch_from_two_rows() {
+    use ignis_core::speculation::{VERIFY_LAUNCH_ROWS, VERIFY_LAUNCH_ROWS_8X};
+    assert_eq!((VERIFY_LAUNCH_ROWS, VERIFY_LAUNCH_ROWS_8X), (9, 2));
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let named = |flags: &[&str]| config(flags).for_family(qwen4).unwrap().draft_launch_rows;
+    assert_eq!(named(&[]), 9);
+    assert_eq!(named(&["--spec-draft-launch-rows", "4"]), 4);
+    assert_eq!(named(&["--qwen435ba3b-spec-draft-launch-rows", "2"]), 2);
+    for raw in ["1", "10", "0", "few"] {
+        let err = refused(&["--spec-backend", "mtp", "--spec-draft-tokens", "3", "--spec-draft-launch-rows", raw]);
+        assert!(err.contains("--spec-draft-launch-rows") && err.contains(raw), "{err}");
+    }
+    let help = help_block("--spec-draft-launch-rows");
+    assert!(help.contains("IGNIS_SPEC_DRAFT_LAUNCH_ROWS") && help.contains("default: 9"), "{help}");
+    assert!(schema::field("spec", "draft_launch_rows").unwrap().is_draft_setting());
+
+    let rows = |flags: &[&str], card: &profile::Card, family| on_card(flags, card.clone()).unwrap().for_family(family).unwrap().draft_launch_rows;
+    let dflash2 = ["--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7"];
+    for (name, capability) in [("NVIDIA GeForce RTX 3090", (8, 6)), ("NVIDIA GeForce RTX 4090", (8, 9))] {
+        let card = card_of(24.0, name, capability, "86;120a");
+        assert_eq!(rows(&[], &card, qwen4), 2, "{name}");
+        assert_eq!(rows(&dflash2, &card, qwen4), 2, "{name}, DFlash2");
+        assert_eq!(rows(&["--spec-draft-launch-rows", "9"], &card, qwen4), 9, "{name}, named");
+        assert_eq!(rows(&["--model-dense-six-bit", "true"], &card, qwen4), 9, "{name}, six bits");
+        assert_eq!(rows(&["--speed-options", "on"], &card, qwen4), 9, "{name}, six bits by the switch");
+        assert_eq!(rows(&[], &card, ModelFamily::FlashNext), 9, "{name}, Flash-Next");
+        let started = on_card(&[], card).unwrap();
+        let resolution = source::resolve_settings(started.basis.sources(), Some(qwen4), source::Fit::Start).unwrap();
+        assert_eq!(resolution.origin("spec", "draft_launch_rows").map(|origin| origin.source), Some(source::Source::Card), "{name}");
+        let shape = crate::runtime::EngineShape::from(&started.for_family(qwen4).unwrap()).for_family(qwen4);
+        let present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(crate::runtime::flash_next_speculation(&shape, present).unwrap().unwrap().launch_rows(), 2, "{name}");
+    }
+    assert_eq!(rows(&[], &card_of(16.0, "NVIDIA GeForce RTX 4080", (8, 9), "86;120a"), qwen4), 2, "a 16 GB 8.x card");
+    assert_eq!(rows(&[], &profile::Card::blackwell(32 << 30), qwen4), 9);
+    assert_eq!(rows(&["--profile", "rtx5090"], &profile::Card::Absent, qwen4), 9, "no card read");
+}
+
 /// GitHub #986: where a round past 8 rows takes its dense matrices in one
 /// launch a product -- every card, the matrices in FP8
 /// -- Qwen4-35B-A3B's MTP head with no row budget named takes 32 rows, its

@@ -1,10 +1,12 @@
-// ignis kernel leaf: the FP8 row-scale linear for a verify call past the GEMV route's 8 tokens, on the
+// ignis kernel leaf: the FP8 row-scale linear for a verify call of 1 to 64 tokens (GitHub #987: within the
+// GEMV route's 8 tokens too, for the loads that name it there), on the
 // BF16 tensor cores -- OURS (kernel/include/ignis_fp8_linear.h, ignis_fp8_linear_verify; GitHub #983).
 // Every card runs it, an RTX 30 or RTX 40 too, where its fp32 accumulator is half rate: an exception to the
 // full-rate rule (mk/full-rate-kernels.txt), since its time is the weights'.
 //
 // A call of 9 to 64 tokens is bound by how fast its weights arrive, not by its products. The GEMV reads
-// every weight again for each 8 tokens; the tiled tensor-core route cuts tiles for a prompt chunk's
+// every weight again for each 8 tokens, and within 8 takes each token's products on the scalar cores, its
+// time growing with every token (an RTX 3090: a round of 8 rows 27.8 ms, 19.4 on this route); the tiled tensor-core route cuts tiles for a prompt chunk's
 // thousands of tokens and stages them through shared memory. Here a warp is 16 output rows (a SwiGLU's 8
 // gate and 8 up rows) by up to 16 tokens over every column, and shares nothing with another:
 //
@@ -202,9 +204,8 @@ int32_t launch(const char *op, const ignis_fp8_segment *segments, uint32_t count
   if (count == 0 || count > IGNIS_FP8_MAX_SEGMENTS) {
     return fail(std::string(op) + ": 1.." + std::to_string(IGNIS_FP8_MAX_SEGMENTS) + " segments");
   }
-  if (tokens <= IGNIS_FP8_GEMV_MAX_TOKENS || tokens > IGNIS_FP8_VERIFY_MAX_TOKENS) {
-    return fail(std::string(op) + ": " + std::to_string(IGNIS_FP8_GEMV_MAX_TOKENS + 1) + ".." +
-                std::to_string(IGNIS_FP8_VERIFY_MAX_TOKENS) + " tokens");
+  if (tokens < 1 || tokens > IGNIS_FP8_VERIFY_MAX_TOKENS) {
+    return fail(std::string(op) + ": 1.." + std::to_string(IGNIS_FP8_VERIFY_MAX_TOKENS) + " tokens");
   }
   if (cols == 0 || cols % IGNIS_FP8_VERIFY_COLUMNS != 0) {
     return fail(std::string(op) + ": cols must be a positive multiple of " + std::to_string(IGNIS_FP8_VERIFY_COLUMNS));

@@ -534,6 +534,13 @@ fn decide_by_card(
             }
         }
     }
+    // GitHub #987: under either drafter, the rows a round takes that one launch from.
+    if family == Some(ModelFamily::Qwen4_35bA3b) && arch::wide_rounds(card, settings.model.dense_six_bit) {
+        if let Some(rows) = arch::launch_rows(card) {
+            let from = &mut settings.spec.draft_launch_rows;
+            decided_by(origins, ("spec", "draft_launch_rows"), from, &spelling, |value, given| Ok(if given == GivenBy::Default { rows } else { value }));
+        }
+    }
 
     /// `value`, at `key`, replaced by what `decide` makes of it for its giver;
     /// a value the operator did not name then has the card as its origin. A

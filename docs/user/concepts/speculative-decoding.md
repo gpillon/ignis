@@ -654,7 +654,8 @@ at it on the RTX 5090, whole or held to 16 GB, verifying fewer drafts a round
 ([finding](../../findings/2026-12-15-qwen4-35b-a3bs-dflash2-at-the-mtp-heads-column-cost.md)). The text is the
 model's at any length, every token the target's choice: within 8 rows a row's
 result has the same bits whatever the width and the rows of its round, so
-greedy output is the same as with drafting off, and past 8 rows the same up to
+greedy output is the same as with drafting off, and past 8 rows (on an RTX 30
+or RTX 40 card from 2 rows) the same up to
 near-ties ([the row budget](#the-row-budget)); it is the same on every run
 ([ADR 0112](../../adr/0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md)).
 The length goes with the drafts a conversation carries, so one that comes back
@@ -820,6 +821,24 @@ The quality does not move: the KLD against the BF16 model stays within the
 load that holds them in six bits (`--model-dense-six-bit`) are read 8 rows at a
 time, every row with speculation off's bits.
 
+**On an RTX 30 or RTX 40 card a round reads them once from 2 rows**, from
+0.12.1. Within 8 rows a round computes its dense matrices a row at a time,
+which on Blackwell is the faster way for so few rows (an RTX 5090, a round of
+8 rows: 7.8 ms against 10.0 read once). On an RTX 30 or RTX 40 card it is the
+slower one: on an RTX 3090 with the trellis file a round of 2, 4 and 8 rows
+takes 14.6, 19.3 and 27.8 ms a row at a time and 12.6, 16.8 and 19.4 read
+once, so one request writes code 16% faster (144 to 167 tokens a second) and
+sampled text 12% (112 to 125). Two requests or more write the same: their
+rounds already pass 8 rows
+([finding](../../findings/2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md)).
+So those cards read them once from 2 rows, under either drafter, the card the
+source of the setting (`--spec-draft-launch-rows`, `9` on every other card).
+There one request's greedy text too may part from speculation off's where two
+tokens are nearly tied; the KLD against the BF16 model stays within the
+quality rule (0.994 times, read on the RTX 5090 with the setting at 2), and
+`--qwen435ba3b-spec-draft-launch-rows 9` keeps a round within 8 rows on
+speculation off's bits. Not measured on an RTX 4090.
+
 On the RTX 5090 with the NVFP4 file, 900-token answers about source files, at a
 budget of 8 (the default), 16 and 32 rows, 7 drafts, the whole window verified
 past 8 (`--spec-draft-column-cost 0`), tokens a second for each request
@@ -850,7 +869,8 @@ token it writes; with two requests or more, a round past 8 rows can make the
 greedy text differ from speculation off's where two tokens are nearly tied
 ([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
 `spec.draft_rows: 8` (`--qwen435ba3b-spec-draft-rows 8`) keeps it the same,
-every round within 8 rows.
+every round within 8 rows (on an RTX 30 or RTX 40 card with
+`--qwen435ba3b-spec-draft-launch-rows 9` beside it).
 
 A budget past 8 also reserves the wider rounds' VRAM, taken from the expert
 cache.
@@ -903,7 +923,8 @@ logged for it.
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
   two settings, the shape options, the row budget and Qwen4-35B-A3B's column
-  and step costs and costs past 8 rows, the draft length's rows and round
+  and step costs and costs past 8 rows, the rows a round reads its matrices
+  once from, the draft length's rows and round
   costs and the draft vocabulary. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
@@ -923,8 +944,9 @@ logged for it.
   them, and on a switch to one, the row budget is ignored on the 27B, and
   the column cost, the step cost, the costs past 8 rows, the draft length's
   rows and round costs and the draft vocabulary on Flash-Next, whose head
-  states no chance and has no list. DFlash2 ignores the step cost and the
-  costs past 8 rows, the MTP head's alone.
+  states no chance and has no list, and so are the rows a round reads its
+  matrices once from, which both of Qwen4-35B-A3B's drafters read. DFlash2
+  ignores the step cost and the costs past 8 rows, the MTP head's alone.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

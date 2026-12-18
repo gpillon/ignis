@@ -1001,6 +1001,24 @@ config_group! {
         /// Flash-Next it is ignored.
         draft_wide_row_cost: Decimal = ignis_core::speculation::MTP_WIDE_ROW_COST_MILLI, decimal(0.0, 1.0),
             EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// Qwen4-35B-A3B's verify rounds (GitHub #987): the rows from which
+        /// a round takes its dense FP8 matrices and its hyper-connection
+        /// mixes in one launch a product on the tensor cores, 2 to 9. A
+        /// round of fewer rows takes them a row at a time, and its rows keep
+        /// the bits of the same rows decoded without speculation; from this
+        /// many a row's last bits are the one launch's (GitHub #983, ADR
+        /// 0056), the same at every width. The default, 9, is the rounds
+        /// past the decode route's 8 rows: on an RTX 5090 a round within
+        /// them is slower in one launch (8 rows: 10.0 ms against 7.8). An RTX
+        /// 30 or RTX 40 card takes 2 where no one names it: its scalar cores
+        /// take a row at a time far slower (an RTX 3090, 8 rows: 27.8 ms
+        /// against 19.4 in one launch), and one request writes code 16%
+        /// faster. A speed setting. Read under both of Qwen4-35B-A3B's
+        /// drafters where its dense matrices are in FP8 (not with
+        /// `model.dense_six_bit`); on Flash-Next it is ignored.
+        draft_launch_rows: Rows = ignis_core::speculation::VERIFY_LAUNCH_ROWS,
+            between(ignis_core::speculation::VERIFY_LAUNCH_ROWS_8X as i64, ignis_core::speculation::VERIFY_LAUNCH_ROWS as i64), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// Qwen4-35B-A3B's draft length (GitHub #869): the rows a round is
         /// allotted within, 2 to 32. Each round its lanes verify, of the
         /// windows whose rows (lanes x (drafts + 1)) stay within this many,

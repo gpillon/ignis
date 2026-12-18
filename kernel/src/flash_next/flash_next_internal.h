@@ -121,6 +121,10 @@ struct Geometry {
   int32_t ngram_conv_kernel = 0;
   int32_t ngram_layer = 0;
   float rms_norm_eps = 0.0F;
+  // GitHub #987: not the model's but the load's (ignis_model_load_options::verify_launch_from): the rows
+  // from which a Qwen4-35B-A3B verify call takes its dense matrices and mixes in one launch a product
+  // (heads.h's verify_launch_rows). 9, the rows past the decode route's 8, unless the load names fewer.
+  int32_t verify_launch_from = 9;
 
   int32_t residual_width() const { return streams * hidden; }
   // The MoE ops' sizes: what they pick their compiled set from (ignis_moe.h).
@@ -220,8 +224,8 @@ struct Linear {
 // FP8, our BF16 route otherwise (the vendored BF16 linear only admits its
 // registered 27B problems). [S1: kernel/src/flash_next/linear.cu, its next
 // commit; until it lands a slice's test may shim it over ignis_fp8_linear.] With `launch_rows`
-// (GitHub #838, heads.h's verify_launch_rows) a verify call's rows past them run in one launch where
-// takes_verify_launch says so, else in launches of at most that many. With
+// (GitHub #838, heads.h's verify_launch_rows) a verify call's rows run in one launch where
+// takes_verify_launch says so, else those past them in launches of at most that many. With
 // `fp8_activations` (GitHub #880, a prompt chunk's Batch::fp8_activations), a weight
 // takes_fp8_activations takes runs on FP8 activations instead: x quantized per token to E4M3 in
 // `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); GitHub #942: or, on a
@@ -235,10 +239,11 @@ struct Linear {
 // INT8 route and every other call ignore them.
 struct Fp8Activations;
 
-// GitHub #983: whether a verify call of `rows` rows, past the GEMV's, of a matrix of `format` with `cols`
-// columns runs in one launch on the BF16 tensor cores (ignis_fp8_linear_verify): FP8 row-scale, on a
-// card that runs the route (compute capability 12.0). Its rows' bits are the route's own, not their
-// one-row calls' (ADR 0056). [linear.cu]
+// GitHub #983: whether a verify call of `rows` rows of a matrix of `format` with `cols` columns runs in
+// one launch on the BF16 tensor cores (ignis_fp8_linear_verify): FP8 row-scale, on a card that runs the
+// route. Its rows' bits are the route's own, not their one-row calls' (ADR 0056). GitHub #987: at any
+// width up to the route's, so within the GEMV's 8 rows too: whether the call is one that takes it, a
+// verify call from the load's rows, is its `launch_rows` (heads.h's verify_launch_rows). [linear.cu]
 bool takes_verify_launch(WeightFormat format, int32_t cols, int32_t rows);
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,

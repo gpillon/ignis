@@ -663,6 +663,10 @@ pub struct Config {
     /// and each of its rows, in thousandths of a round of one row.
     pub draft_wide_round_cost: u32,
     pub draft_wide_row_cost: u32,
+    /// Qwen4-35B-A3B's verify rounds (`--spec-draft-launch-rows`, GitHub
+    /// #987): the rows from which a round takes its dense matrices and mixes
+    /// in one launch, 2..=9.
+    pub draft_launch_rows: u32,
     /// Qwen4-35B-A3B's draft length (`--spec-draft-length-rows`, GitHub
     /// #869): the rows a round is allotted within, 2..=32.
     pub draft_length_rows: u32,
@@ -1785,6 +1789,7 @@ fn derive(
         draft_step_cost: s.spec.draft_step_cost,
         draft_wide_round_cost: s.spec.draft_wide_round_cost,
         draft_wide_row_cost: s.spec.draft_wide_row_cost,
+        draft_launch_rows: s.spec.draft_launch_rows,
         draft_length_rows: s.spec.draft_length_rows,
         draft_round_costs: s.spec.draft_round_costs,
         draft_vocab: s.spec.draft_vocab,

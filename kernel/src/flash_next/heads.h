@@ -22,20 +22,26 @@ struct ModelHeads {
 inline constexpr ModelHeads kFlashNextHeads{"Flash-Next", 2560, 24, 48};
 inline constexpr ModelHeads kQwen4Heads{"Qwen4-35B-A3B", 2048, 16, 32};
 
-// GitHub #838: the rows of a launch of a Qwen4-35B-A3B verify call past them. Such a call runs its
+// GitHub #838: the rows of a launch of a Qwen4-35B-A3B verify call past them (GitHub #987: of a verify call
+// from the load's Geometry::verify_launch_from rows, 9 unless it names fewer). Such a call runs its
 // hyper-connection mixes in launches of this many rows (GitHub #986: in one launch a product where the
 // load's dense matrices take theirs in one, HcWeights::verify_launch) and splits its attention as one-row calls
 // (qsa_sparse.h), each the route of a round within them, whose rows do not depend on the others'. Its
 // linears, its shared expert and its head take all its rows in one launch where takes_verify_launch
 // says so (GitHub #983; ADR 0056: equivalent to the one-row call's, not its bits), and launches of this
 // many elsewhere. 0, the call's rows at once, for any other call: a decode or prefill call, a verify call
-// within them, and Flash-Next's verify calls, whose routes follow their rows until #826.
+// of fewer rows than the load's, and Flash-Next's verify calls, whose routes follow their rows until #826.
 inline constexpr int32_t kVerifyLaunchRows = 8;
+// GitHub #987: the fewest rows a load may name for it, and the rows of a load that names none: past the
+// decode route's. A call of one row is a decode call's, whatever the load names.
+inline constexpr int32_t kVerifyLaunchFromMin = 2, kVerifyLaunchFromDefault = kVerifyLaunchRows + 1;
 
 // The launch rows of a verify call of `rows` rows on `g` (0: all at once).
 inline int32_t verify_launch_rows(const Geometry &g, int32_t rows) {
-  return g.q_heads == kQwen4Heads.q_heads && rows > kVerifyLaunchRows ? kVerifyLaunchRows : 0;
+  return g.q_heads == kQwen4Heads.q_heads && rows >= g.verify_launch_from ? kVerifyLaunchRows : 0;
 }
+
+static_assert(Geometry{}.verify_launch_from == kVerifyLaunchFromDefault, "a load that names no rows");
 
 // The launch rows of `batch` on `g`: a verify call's, else 0.
 inline int32_t verify_launch_rows(const Geometry &g, const Batch &batch) {

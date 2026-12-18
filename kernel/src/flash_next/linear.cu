@@ -364,7 +364,7 @@ void read_fp8_route_switches() {
 }
 
 bool takes_verify_launch(WeightFormat format, int32_t cols, int32_t rows) {
-  return format == WeightFormat::Fp8RowScale && rows > IGNIS_FP8_GEMV_MAX_TOKENS && rows <= IGNIS_FP8_VERIFY_MAX_TOKENS &&
+  return format == WeightFormat::Fp8RowScale && rows >= 1 && rows <= IGNIS_FP8_VERIFY_MAX_TOKENS &&
          cols % IGNIS_FP8_VERIFY_COLUMNS == 0 && ignis_fp8_linear_verify_here() != 0;
 }
 
@@ -390,7 +390,7 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
     fn_set_error("fn_linear: null operand or empty shape");
     return -1;
   }
-  if (launch_rows > 0 && rows > launch_rows && takes_verify_launch(w.format, w.cols, rows)) {
+  if (launch_rows > 0 && takes_verify_launch(w.format, w.cols, rows)) {
     const ignis_fp8_segment s{w.data, static_cast<uint32_t>(w.rows), y};
     return verify_linears(&s, 1, w.cols, x, rows, y_f32, stream);
   }
@@ -451,7 +451,7 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
                           cudaStream_t stream, int32_t launch_rows, WeightFormat format) {
-  if (launch_rows > 0 && rows > launch_rows && count <= IGNIS_FP8_MAX_SEGMENTS && takes_verify_launch(format, cols, rows)) {
+  if (launch_rows > 0 && count <= IGNIS_FP8_MAX_SEGMENTS && takes_verify_launch(format, cols, rows)) {
     return verify_linears(segments, count, cols, x, rows, false, stream);
   }
   if (launch_rows > 0 && rows > launch_rows) {

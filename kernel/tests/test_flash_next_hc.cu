@@ -53,7 +53,7 @@
 // prefill route's products (hc_prefill::here() false) nor the MoE decode
 // clusters (a cluster size of 0), as a card without the sm_120a image; unset
 // again, both are the card's own (routes_switch, run last).
-// GitHub #986: a verify call of 9 to 64 rows on the verify route (hc_verify.h,
+// GitHub #986: a verify call of 9 to 64 rows (GitHub #987: from 2 where the load names it) on the verify route (hc_verify.h,
 // Qwen4-35B-A3B's geometry with FP8 projections where HcWeights::verify_launch
 // is set) against the fp64 module and the decode route's launches of 8, within
 // the bound verify_bound derives, the injection weights bit for bit, each row the
@@ -1198,6 +1198,28 @@ void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, con
           label + how + ": nothing written past the call's rows");
   }
   check(hv::launches() == before + 10, label + "each of those calls one call of the route");
+  // GitHub #987: a load that names fewer rows (Geometry::verify_launch_from) takes the route from them: within
+  // 8 rows too each row has the 64-row call's bits, in one call of the route; a load that names none keeps
+  // such a call on the decode route, each row its one-row call's bits; and a call of one row is the decode
+  // route's whatever the load names.
+  {
+    fn::Geometry from_two = g;
+    from_two.verify_launch_from = 2;
+    uint64_t calls = hv::launches();
+    for (const auto &[first, rows] : std::vector<std::pair<int, int>>{{0, 2}, {5, 3}, {17, 4}, {40, 7}, {56, 8}}) {
+      const std::string how = std::to_string(rows) + " rows from " + std::to_string(first);
+      const Out part = run(on, from_two, first, rows, kLaunch);
+      check(hv::launches() == ++calls && same_rows(part, 0, verify, first, rows),
+            label + how + ", a load from 2 rows: one call of the route, each row the 64-row call's bits");
+      check(std::all_of(part.x.begin() + static_cast<std::ptrdiff_t>(rows) * kHidden, part.x.end(),
+                        [](uint16_t v) { return v == 0xFFFF; }),
+            label + how + ", a load from 2 rows: nothing written past the call's rows");
+      check(same_rows(run(on, g, first, rows, kLaunch), 0, decode, first, rows) && hv::launches() == calls,
+            label + how + ", a load that names none: the decode route's bits");
+    }
+    check(same_rows(run(on, from_two, 3, 1, kLaunch), 0, decode, 3, 1) && hv::launches() == calls,
+          label + "one row is the decode route's, whatever the load names");
+  }
   // From its captured graph: the norm and the route's two launches.
   {
     cudaStream_t stream = nullptr;
