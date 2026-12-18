@@ -34,9 +34,9 @@
 //! give a row other last bits than a round within 8 does).
 //!
 //! GitHub #890: a round of several lanes does not cost `1 + cost * lanes * k`
-//! on the RTX 5090: past the decode route's 8 rows its time takes a step
-//! (measured in the launches of 8 rows that predate GitHub #983's one launch a
-//! dense product). A load that names the rounds measured there
+//! on the RTX 5090: past the decode route's 8 rows its time takes a step,
+//! past which a row costs less than within them, and a round of more lanes
+//! takes longer at the same rows (GitHub #984). A load that names the rounds measured there
 //! ([`RoundCosts`], `spec.draft_round_costs`) prices each window of each
 //! width at its measured time in place of the column cost: `sum_i E_i(k)`
 //! over `T(lanes, k)`, among the windows measured.
@@ -142,10 +142,11 @@ impl RoundCosts {
     /// code and prose), the rounds of the drafter that hands no draft (every
     /// lane in every round), the median round of each window after 4 warm-up
     /// rounds, the median of five passes' medians with no build on the host
-    /// (four of the five within 1% of it at every window). The step past 8
-    /// rows is still there, smaller: two lanes at 3 drafts (8 rows) 8.49 ms,
-    /// at 4 (10 rows) 9.84, which launches of 8 took in 11.54; three lanes at
-    /// 1 draft (6 rows) 7.93, at 2 (9 rows) 10.28.
+    /// (four passes within about 2% of it at every window, one with two
+    /// windows 9 and 14% up). The step past 8 rows is still there, smaller:
+    /// two lanes at 3 drafts (8 rows) 8.49 ms, at 4 (10 rows) 9.84, which
+    /// launches of 8 took in 11.54; three lanes at 1 draft (6 rows) 7.93, at
+    /// 2 (9 rows) 10.28.
     pub const QWEN4_DFLASH2_RTX5090: RoundCosts = RoundCosts {
         micros: &[
             &[5435, 5915, 6300, 6783, 7109, 7466, 7709],
@@ -599,9 +600,9 @@ mod tests {
     /// GitHub #890: two to four lanes priced at the measured rounds go past
     /// the decode route's 8 rows where the drafts pay for the step there,
     /// sure lanes to the widest window measured (7, 4 and 3 drafts, 16, 15
-    /// and 16 rows), and stay within them where it costs more than the
-    /// drafts commit (2 lanes at 0.7: 3; 3 lanes at 0.55: 1, where the column
-    /// cost priced past them goes to 2; 4 lanes at 0.5: 1). GitHub #984: a
+    /// and 16 rows), and stay within them where the drafts do not (2 lanes
+    /// at 0.7: 3, and 4 at 0.5: 1, as the column cost has them; 3 lanes at
+    /// 0.55: 1, where the column cost priced past them goes to 2). GitHub #984: a
     /// round past 8 rows reads its dense matrices once, so past the step a
     /// row costs less than the column cost says and lanes less sure go to
     /// the widest window, further than the column cost takes them (2 lanes

@@ -23,8 +23,8 @@ where the card's profile names them, the rounds measured on it at each width and
   lengths on every run.
 - **Lanes together choose one window** (#834), the batch being uniform: the one that commits the most tokens a unit
   of time over all their chances, within the width's window, on graphs captured at load for every narrower window.
-- **A measured round beats a linear price** (#890). Past 8 rows a round's work steps up (1.4 to 2.4 ms on the RTX 5090
-  with the round in one launch, #984; 3.3 to 4.1 in launches of 8), which a column cost cannot see, and at the same rows
+- **A measured round beats a linear price** (#890). Past 8 rows a round's work steps up (the first window past them adds
+  1.4 to 2.4 ms on the RTX 5090, #984), which a column cost cannot see, and at the same rows
   a round of more lanes takes longer, which a price by the rows cannot
   ([finding](../findings/2026-12-18-qwen4-35b-a3bs-dflash2-rounds-on-the-rtx-5090-timed-again-with-a-round-past-8-rows-in-one-launch.md)):
   priced linearly, rounds went past 8 rows more often than their drafts paid, hence

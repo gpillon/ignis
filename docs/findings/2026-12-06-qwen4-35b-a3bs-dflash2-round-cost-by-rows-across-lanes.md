@@ -13,8 +13,9 @@
   [ADR 0110](../adr/0110-qwen4-35b-a3b-has-two-drafters-its-mtp-head-by-default-which-the-recorded-agent-requests-chose.md),
   [the draft length at one lane](2026-12-05-qwen4-35b-a3bs-dflash2-draft-length.md)
 - Superseded by: none
-- Corrected by: [GitHub #838](https://github.com/gpillon/ignis/issues/838)
-- Summary: RTX 5090, Qwen4-35B-A3B, DFlash2: to 8 rows a draft column costs 0.071-0.076 of the base a lane; past 8 rows a round took about twice a round of 8, about 1.8 times since #838; 3-4 lanes: one draft costs 1.72 plain rounds
+- Corrected by: [GitHub #838](https://github.com/gpillon/ignis/issues/838),
+  [the rounds timed again with a round past 8 rows in one launch](2026-12-18-qwen4-35b-a3bs-dflash2-rounds-on-the-rtx-5090-timed-again-with-a-round-past-8-rows-in-one-launch.md)
+- Summary: RTX 5090, Qwen4-35B-A3B, DFlash2: to 8 rows a draft column costs 0.071-0.076 of the base a lane; past 8 rows a round took about twice a round of 8, 1.16 to 1.29 times since #986; 3-4 lanes: one draft costs 1.72 plain rounds
 
 ## Question
 
@@ -109,6 +110,10 @@ against the head's 528, 620 and 710, and the agent requests at 362 against the h
 
   > 2026-12-06, [GitHub #838](https://github.com/gpillon/ignis/issues/838): past 8 rows a round now costs about 1.8
   > times a round of 8 (above), so this holds for the routes measured here, not for today's.
+
+  > 2026-12-18, [the rounds timed again](2026-12-18-qwen4-35b-a3bs-dflash2-rounds-on-the-rtx-5090-timed-again-with-a-round-past-8-rows-in-one-launch.md):
+  > a round past 8 rows reads its dense matrices once (#983, #986) and costs 1.16 to 1.29 times a round of 8 (two lanes at
+  > 10 rows to four at 16); served at a 16-row budget, four requests now write code about a fifth faster than at 8.
 
 - **At the default 8 rows only two lanes have a window to choose** (1 to 3), where verifying the drafts that pay
   over all the lanes' chances gains a few percent on these texts and more where drafts are seldom taken: three and

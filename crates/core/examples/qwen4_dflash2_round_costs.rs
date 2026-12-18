@@ -30,7 +30,10 @@
 //!
 //! GitHub #984: `--nvfp4` loads the file whose routed experts are NVFP4, in
 //! the directory `IGNIS_QWEN4_NVFP4_DIR` names, in place of the trellis one;
-//! the prompts stay `IGNIS_QWEN4_DIR`'s.
+//! the prompts stay `IGNIS_QWEN4_DIR`'s. Its rounds there are not the served
+//! ones (speculation off took 4.7 ms at one lane and 18.5 at four on the RTX
+//! 5090, where the trellis file takes 3.8 and 5.8): good for a before and
+//! after of the same kernels, not for a table.
 //!
 //! Each round's wall time includes the host's n-gram staging, as a serving
 //! loop pays it; the first `WARMUP` rounds of each run are dropped.
