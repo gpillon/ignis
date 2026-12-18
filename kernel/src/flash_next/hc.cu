@@ -47,7 +47,10 @@
 // that route takes in launches of 8, runs its two products on the BF16 tensor
 // cores in one launch each (hc_verify.h) where the load's dense matrices take
 // theirs in one (HcWeights::verify_launch), after hc_norm: moves bits, a row's
-// the same at any width past 8.
+// the same at any width of the route. GitHub #987: from the load's rows
+// (Geometry::verify_launch_from), so within 8 rows where it names fewer than 9;
+// a mix after a pending inject alone, of 2 to the fold's rows (4), keeps the
+// overlap route that folds it (folds_inject_in_overlap, GitHub #823).
 
 #include "hc.h"
 

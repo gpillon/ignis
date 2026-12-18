@@ -11,10 +11,10 @@ take their tensor-core routes, whose reduction order differs, and the MoE runs i
 **A verify round past 8 rows is held numerically equivalent to speculation off, not to its text, on Flash-Next and on
 Qwen4-35B-A3B. On Qwen4-35B-A3B a round of up to 8 rows has speculation off's bits, row for row; past them its dense
 FP8 matrices and its mixes take all the round's rows in one launch (GitHub #983, #986), on RTX 30 and RTX 40 cards too, whose tensor cores sum in
-fp32 at half rate: timed on both, the one launch still wins. On a card of compute capability 8.x a round takes that
-one launch from 2 rows (GitHub #987, `spec.draft_launch_rows`, 9 on every other card): its CUDA cores take a row at a
-time slower than its tensor cores take them together, so there a round of 2 to 8 rows is held numerically equivalent
-too, not to speculation off's bits. And
+fp32 at half rate: timed on both, the one launch still wins. A load may name fewer rows for a round to take that one
+launch from (GitHub #987, `spec.draft_launch_rows`), and a card of compute capability 8.x does where no one names them:
+on an RTX 3090, the one such card timed, the CUDA cores take a row at a time slower than the tensor cores take them
+together. From those rows a round within 8 rows is held numerically equivalent too, not to speculation off's bits. And
 the change is also held to the quality rule, the KL divergence against the BF16 reference.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a
@@ -62,11 +62,14 @@ their constants, each with its measurement and its reason, are `crates/core/test
 
 - At a budget past 8, greedy output may differ from speculation off where two tokens are within the drift of each
   other, so by default on Qwen4-35B-A3B from two requests at once (one request's round stays within 8 rows); the guide
-  says so beside `--spec-draft-rows`, where 8 keeps speculation off's text.
+  says so beside `--spec-draft-rows`, where 8 keeps speculation off's text. On a card whose rounds take the one launch
+  within 8 rows (`spec.draft_launch_rows`), one request's may differ so too, and the guide says so beside
+  `--spec-draft-launch-rows`, whose default keeps speculation off's text there.
 - A change of the bits of a Qwen4-35B-A3B round past 8 rows re-reads the KL divergence on the verify route
   (`qwen4_kld --route verify`, 8 lanes of 4 columns at 32 rows): within ADR 0082's bound of the launches of 8, over the whole
   set.
-- The near-tie rule stays the oracle up to 8 rows. Flash-Next keeps 8 rows by default and in every profile: on the RTX
+- The near-tie rule stays the oracle up to 8 rows, on Qwen4-35B-A3B below the rows a load's rounds take the one launch
+  from. Flash-Next keeps 8 rows by default and in every profile: on the RTX
   PRO 6000, whose measurement was to decide it, every budget past 8 loses to 8
   ([finding](../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)). Qwen4-35B-A3B's MTP head takes the widest by default
   where its wide rounds run in one launch a product, on the served gain and the KL divergence
@@ -88,14 +91,17 @@ their constants, each with its measurement and its reason, are `crates/core/test
 - The near-tie rule at 8 rows is one BF16 ulp on Flash-Next and 16 on Qwen4-35B-A3B, where a free-running text parted
   at a gap of 3 (GitHub #806): its rounds' logits sit a median of 7-10 ulps from speculation off's, as Flash-Next's do,
   and the wider one is the near tie a moved pick is held to past 8 rows.
-- Up to 8 rows a Qwen4-35B-A3B row is its one-row call's whatever its round carries: the sparse attention splits a
+- Up to 8 rows, in a round of fewer rows than the load's one launch takes (`spec.draft_launch_rows`: every round
+  within 8 rows by default), a Qwen4-35B-A3B row is its one-row call's whatever its round carries: the sparse attention splits a
   round's rows as one-row calls (`sparse::kOneRowSplitRows`, GitHub #831), and under hq-e8-2b a row reads its round's
   earlier columns as the residual ring returns them to the one-row call at its position and ends its residual window
   there (`sparse::HqSource`, GitHub #838). So such rounds commit speculation off's greedy text and leave its state, in
-  both KV formats. Past 8 rows the attention and the experts still work row by row, and the dense route gives a row
-  the same bits at any width past 8, in any place and beside any rows (`ignis_fp8_linear_verify`): on the
+  both KV formats. From the one launch's rows on the attention and the experts still work row by row, and the dense route gives a row
+  the same bits at any width, in any place and beside any rows (`ignis_fp8_linear_verify`): on the
   same state a row has one of two values, its one-row call's or the wide route's, never one of its round's shape,
-  and the run stays deterministic. Where only the launches of 8 run, a row past 8 rows is speculation off's too. Flash-Next's split and
+  and the run stays deterministic. A load whose rounds take the one launch within 8 rows has a third: in a round of 2
+  to 4 rows the mix before the MoE keeps the decode route, its pending inject folded into that launch (GitHub #823),
+  beside dense products of the wide route. Where only the launches of 8 run, a row past 8 rows is speculation off's too. Flash-Next's split and
   fresh rows follow the round until #826; the 27B does not run that attention.
 - The rest of these bounds are Flash-Next's. The method, a round past 8 rows held teacher-forced, row by row, reaches
   the 27B's DFlash2 round past 8 columns a lane, whose reference is its base round rather than speculation off and whose bounds

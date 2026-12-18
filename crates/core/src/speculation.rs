@@ -294,7 +294,7 @@ pub struct FlashNextSpeculation {
     chain_step_cost_milli: u32,
     wide_round_cost_milli: u32,
     wide_row_cost_milli: u32,
-    launch_rows: u32,
+    launch_from: u32,
     chain_threshold_milli: u32,
     draft_rule: DraftRule,
     drafter_sampling: DrafterSampling,
@@ -354,14 +354,18 @@ pub const MTP_WIDE_ROW_COST_8X_MILLI: u32 = 58;
 /// the decode route's 8, where a round within them takes a row at a time and
 /// keeps the bits of the same rows decoded without speculation. On an RTX
 /// 5090 fewer are slower: a round of 2, 4 and 8 rows takes 4.5, 5.9 and 7.8
-/// ms a row at a time and 5.2, 6.1 and 10.0 in one launch.
-pub const VERIFY_LAUNCH_ROWS: u32 = 9;
-/// GitHub #987: [`VERIFY_LAUNCH_ROWS`] on a card of compute capability 8.x,
+/// ms a row at a time and 5.2, 6.1 to 6.3 and 10.0 in one launch.
+pub const VERIFY_LAUNCH_FROM_ROWS: u32 = 9;
+/// GitHub #987: the fewest rows a load may name in place of
+/// [`VERIFY_LAUNCH_FROM_ROWS`], the leaf's `kVerifyLaunchFromMin`: a round
+/// of one row is a decode round's.
+pub const VERIFY_LAUNCH_FROM_ROWS_MIN: u32 = 2;
+/// GitHub #987: [`VERIFY_LAUNCH_FROM_ROWS`] on a card of compute capability 8.x,
 /// whose scalar cores take a row at a time far slower than its tensor cores
 /// take them together: on an RTX 3090 with the trellis file a round of 2, 4
 /// and 8 rows takes 14.6, 19.3 and 27.8 ms a row at a time and 12.6, 16.8
 /// and 19.4 in one launch. A round of one row is a decode round's either way.
-pub const VERIFY_LAUNCH_ROWS_8X: u32 = 2;
+pub const VERIFY_LAUNCH_FROM_ROWS_8X: u32 = 2;
 
 /// GitHub #833: how a verify round's commit stops the MTP head's chain, as
 /// the leaf takes it (`ignis_model_load_options::mtp_chain_*`): the lanes
@@ -407,7 +411,7 @@ impl FlashNextSpeculation {
             chain_step_cost_milli: MTP_CHAIN_STEP_COST_MILLI,
             wide_round_cost_milli: MTP_WIDE_ROUND_COST_MILLI,
             wide_row_cost_milli: MTP_WIDE_ROW_COST_MILLI,
-            launch_rows: VERIFY_LAUNCH_ROWS,
+            launch_from: VERIFY_LAUNCH_FROM_ROWS,
             chain_threshold_milli: 0,
             draft_rule: DraftRule::Fixed,
             drafter_sampling: DrafterSampling {
@@ -450,15 +454,15 @@ impl FlashNextSpeculation {
 
     /// GitHub #987: this speculation with its verify rounds taking their
     /// dense matrices and mixes in one launch from `rows` rows
-    /// ([`VERIFY_LAUNCH_ROWS_8X`]..=[`VERIFY_LAUNCH_ROWS`]; the leaf refuses
+    /// ([`VERIFY_LAUNCH_FROM_ROWS_MIN`]..=[`VERIFY_LAUNCH_FROM_ROWS`]; the leaf refuses
     /// any other). Read on Qwen4-35B-A3B alone, under either drafter.
-    pub fn with_launch_rows(self, rows: u32) -> Self {
-        Self { launch_rows: rows, ..self }
+    pub fn with_launch_from(self, rows: u32) -> Self {
+        Self { launch_from: rows, ..self }
     }
 
-    /// See [`Self::with_launch_rows`].
-    pub fn launch_rows(&self) -> u32 {
-        self.launch_rows
+    /// See [`Self::with_launch_from`].
+    pub fn launch_from(&self) -> u32 {
+        self.launch_from
     }
 
     /// GitHub #833: a measurement's arm, which the server never names: the
@@ -1590,8 +1594,8 @@ mod tests {
         assert_eq!(mtp.mtp_chain(), MtpChain::default(), "the whole head states no chance");
         // GitHub #987: the rows a load's verify rounds take one launch from, past the decode route's 8
         // unless named.
-        assert_eq!((mtp.launch_rows(), mtp.with_launch_rows(VERIFY_LAUNCH_ROWS_8X).launch_rows()), (9, 2));
-        assert_eq!(listed.with_launch_rows(2).mtp_chain(), chain, "which move no price");
+        assert_eq!((mtp.launch_from(), mtp.with_launch_from(VERIFY_LAUNCH_FROM_ROWS_8X).launch_from()), (9, 2));
+        assert_eq!(listed.with_launch_from(2).mtp_chain(), chain, "which move no price");
         assert_eq!(listed.with_chain_threshold(350).mtp_chain(), MtpChain { threshold: 0.35, ..MtpChain::default() });
         assert_eq!(mtp.with_chain_threshold(350).mtp_chain(), MtpChain::default(), "no list, no cut");
         let dflash2 = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).unwrap().with_draft_vocab(Some(list));

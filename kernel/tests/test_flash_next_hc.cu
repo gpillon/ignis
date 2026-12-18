@@ -53,7 +53,8 @@
 // prefill route's products (hc_prefill::here() false) nor the MoE decode
 // clusters (a cluster size of 0), as a card without the sm_120a image; unset
 // again, both are the card's own (routes_switch, run last).
-// GitHub #986: a verify call of 9 to 64 rows (GitHub #987: from 2 where the load names it) on the verify route (hc_verify.h,
+// GitHub #986: a verify call of 9 to 64 rows (GitHub #987: from fewer where the
+// load names them) on the verify route (hc_verify.h,
 // Qwen4-35B-A3B's geometry with FP8 projections where HcWeights::verify_launch
 // is set) against the fp64 module and the decode route's launches of 8, within
 // the bound verify_bound derives, the injection weights bit for bit, each row the
@@ -1218,7 +1219,12 @@ void verify_case(const Weights &w8, const ignis::flash_next::HcWeights &dw8, con
             label + how + ", a load that names none: the decode route's bits");
     }
     check(same_rows(run(on, from_two, 3, 1, kLaunch), 0, decode, 3, 1) && hv::launches() == calls,
-          label + "one row is the decode route's, whatever the load names");
+          label + "one row is the decode route's, below the rows the load names");
+    // The route itself takes one row too (hc_verify::kMinRows), which no load names.
+    fn::Geometry from_one = g;
+    from_one.verify_launch_from = hv::kMinRows;
+    check(same_rows(run(on, from_one, 3, 1, kLaunch), 0, verify, 3, 1) && hv::launches() == calls + 1,
+          label + "one row on the route has the 64-row call's bits");
   }
   // From its captured graph: the norm and the route's two launches.
   {

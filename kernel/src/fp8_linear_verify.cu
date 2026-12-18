@@ -6,7 +6,8 @@
 //
 // A call of 9 to 64 tokens is bound by how fast its weights arrive, not by its products. The GEMV reads
 // every weight again for each 8 tokens, and within 8 takes each token's products on the scalar cores, its
-// time growing with every token (an RTX 3090: a round of 8 rows 27.8 ms, 19.4 on this route); the tiled tensor-core route cuts tiles for a prompt chunk's
+// time growing with every token (an RTX 3090: a round of 8 rows 27.8 ms, 19.4 with these products and the
+// mixes' in one launch each); the tiled tensor-core route cuts tiles for a prompt chunk's
 // thousands of tokens and stages them through shared memory. Here a warp is 16 output rows (a SwiGLU's 8
 // gate and 8 up rows) by up to 16 tokens over every column, and shares nothing with another:
 //

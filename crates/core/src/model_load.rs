@@ -226,7 +226,7 @@ pub(crate) mod ffi {
         pub mtp_chain_rows: u32,
         /// GitHub #987: the rows from which a Qwen4-35B-A3B verify call takes
         /// its dense matrices and mixes in one launch
-        /// ([`crate::speculation::FlashNextSpeculation::launch_rows`]); 0 is
+        /// ([`crate::speculation::FlashNextSpeculation::launch_from`]); 0 is
         /// the leaf's 9. Appended at the end: the struct grew by one uint32
         /// and its tail padding.
         pub verify_launch_from: u32,
@@ -1636,7 +1636,7 @@ fn flash_next_options(
         mtp_chain_wide_row_cost: speculation.map_or(0.0, |s| s.mtp_chain().wide_row_cost),
         mtp_chain_rows: speculation.map_or(0, |s| s.mtp_chain().rows),
         // GitHub #987: the rows its verify rounds take one launch from.
-        verify_launch_from: speculation.map_or(0, |s| s.launch_rows()),
+        verify_launch_from: speculation.map_or(0, |s| s.launch_from()),
         // GitHub #880, #944: set from the shape (`with_prompt_activations`).
         prefill_dense_activations: 0,
         // GitHub #846: set from the records (`with_expert_formats`).

@@ -543,9 +543,9 @@ std::string gate_late_rows(FlashNextModel &fn, cudaStream_t stream) {
   return {};
 }
 
-// GitHub #983: whether a verify call's `rows` past 8 take the shared expert in one launch a product
-// (takes_verify_launch on its three matrices), and that shared expert: ignis_moe_shared_expert's, summed
-// in the verify route's order. An empty string, or what failed.
+// GitHub #983: whether a verify call's `rows` (past 8, or from the load's, GitHub #987) take the shared expert
+// in one launch a product (takes_verify_launch on its three matrices), and that shared expert:
+// ignis_moe_shared_expert's, summed in the verify route's order. An empty string, or what failed.
 bool shared_expert_takes_verify(const ignis_moe_geometry &moe, const MoeWeights &w, int32_t rows) {
   const WeightFormat format = w.shared_f6 ? WeightFormat::F6RowScale : WeightFormat::Fp8RowScale;
   return takes_verify_launch(format, static_cast<int32_t>(moe.hidden), rows) &&
@@ -617,7 +617,9 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
   const int32_t rows = batch.rows();
   // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its mixes in launches of 8. GitHub #983: its
   // shared expert and its layers' linears too where they do not take the verify launch
-  // (takes_verify_launch); GitHub #986: and its mixes where they do not (HcWeights::verify_launch).
+  // (takes_verify_launch); GitHub #986: and its mixes where they do not (HcWeights::verify_launch). GitHub
+  // #987: `launch` is set from the load's rows (Geometry::verify_launch_from), so for a call within 8 rows
+  // where it names fewer than 9: its rows then are one launch of 8 or fewer wherever launches of 8 run.
   const int32_t launch = verify_launch_rows(g, batch);
   auto *residual = fn.residual->p;
   auto *x = fn.x->p;

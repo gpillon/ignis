@@ -352,7 +352,7 @@ pub fn wide_round_costs(card: Option<&CardReading>) -> Option<(u32, u32)> {
 /// field's default, the rounds past 8 rows: on an 8.x card, whose rounds
 /// within them are faster so too.
 pub fn launch_rows(card: Option<&CardReading>) -> Option<u32> {
-    is_8x(card).then_some(ignis_core::speculation::VERIFY_LAUNCH_ROWS_8X)
+    is_8x(card).then_some(ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS_8X)
 }
 
 /// The refusal of `route` on `card`, naming both; `None` on a card that runs it.

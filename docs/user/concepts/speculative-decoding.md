@@ -823,7 +823,7 @@ time, every row with speculation off's bits.
 
 **On an RTX 30 or RTX 40 card a round reads them once from 2 rows**, from
 0.12.1. Within 8 rows a round computes its dense matrices a row at a time,
-which on Blackwell is the faster way for so few rows (an RTX 5090, a round of
+which on the RTX 5090 is the faster way for so few rows (a round of
 8 rows: 7.8 ms against 10.0 read once). On an RTX 30 or RTX 40 card it is the
 slower one: on an RTX 3090 with the trellis file a round of 2, 4 and 8 rows
 takes 14.6, 19.3 and 27.8 ms a row at a time and 12.6, 16.8 and 19.4 read
@@ -831,7 +831,8 @@ once, so one request writes code 16% faster (144 to 167 tokens a second) and
 sampled text 12% (112 to 125). Two requests or more write the same: their
 rounds already pass 8 rows
 ([finding](../../findings/2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md)).
-So those cards read them once from 2 rows, under either drafter, the card the
+So those cards read them once from 2 rows, under either drafter (DFlash2's
+rounds take the same route and were not timed), the card the
 source of the setting (`--spec-draft-launch-rows`, `9` on every other card).
 There one request's greedy text too may part from speculation off's where two
 tokens are nearly tied; the KLD against the BF16 model stays within the
@@ -867,8 +868,9 @@ faster and sampled text 79% and 87%, four 46% and 60%, and 29% and 45%.
 One request never goes past 8 rows, its 7 drafts and the
 token it writes; with two requests or more, a round past 8 rows can make the
 greedy text differ from speculation off's where two tokens are nearly tied
-([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
-`spec.draft_rows: 8` (`--qwen435ba3b-spec-draft-rows 8`) keeps it the same,
+([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)),
+and on an RTX 30 or RTX 40 card one request's round can too, read once from 2
+rows. `spec.draft_rows: 8` (`--qwen435ba3b-spec-draft-rows 8`) keeps it the same,
 every round within 8 rows (on an RTX 30 or RTX 40 card with
 `--qwen435ba3b-spec-draft-launch-rows 9` beside it).
 

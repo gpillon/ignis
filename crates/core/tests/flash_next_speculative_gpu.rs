@@ -1378,14 +1378,14 @@ fn the_heads_drafts_never_read_a_rejected_column() {
 /// A load of eight decode lanes with `backend`, the MTP head or the verify
 /// substrate alone, at a verify budget of `rows`, or None with a skip.
 fn budget_engine(kv_format: KvFormat, backend: SpeculativeBackend, rows: u32) -> Option<FlashNextEngine> {
-    budget_engine_from(kv_format, backend, rows, ignis_core::speculation::VERIFY_LAUNCH_ROWS)
+    budget_engine_from(kv_format, backend, rows, ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS)
 }
 
 /// GitHub #987: [`budget_engine`] whose verify rounds take their dense
-/// matrices and mixes in one launch from `launch_rows` rows.
-fn budget_engine_from(kv_format: KvFormat, backend: SpeculativeBackend, rows: u32, launch_rows: u32) -> Option<FlashNextEngine> {
+/// matrices and mixes in one launch from `launch_from` rows.
+fn budget_engine_from(kv_format: KvFormat, backend: SpeculativeBackend, rows: u32, launch_from: u32) -> Option<FlashNextEngine> {
     let path = artifact(backend == SpeculativeBackend::Mtp)?;
-    let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, rows).expect("valid").with_launch_rows(launch_rows);
+    let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, rows).expect("valid").with_launch_from(launch_from);
     let options = EngineOptions {
         max_context_tokens: 8192,
         kv_format,
@@ -2268,7 +2268,7 @@ fn a_qwen4_round_within_eight_rows_in_one_launch_is_numerically_equivalent_to_sp
         let Some(prompt) = test2048_window(window, 2040) else { return };
         long.push(prompt);
     }
-    let from = ignis_core::speculation::VERIFY_LAUNCH_ROWS_8X;
+    let from = ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS_8X;
     let Some(mut engine) = budget_engine_from(KvFormat::HqE8_2b, SpeculativeBackend::VerifyOnly, 0, from) else { return };
     let moves = wide_rounds_move_bits(&engine);
     let (mut refused, mut read) = (Vec::new(), Vec::new());

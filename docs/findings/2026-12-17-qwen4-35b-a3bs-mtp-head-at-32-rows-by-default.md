@@ -161,7 +161,7 @@ the driver's count after the load, one or two starts each: 23,050 MiB at 32 rows
 - 64 rows: no gain on the prototype, a round being bound by its bytes there.
 - Not built here: on RTX 30 and RTX 40 the one launch within 8 rows too. By the line above a round of 8 rows would take about
   17 ms in place of 26 on the 3090 and 13 in place of 17 on the 4090, for bits that are speculation off's today. Built
-  since (#987), 19.4 ms on the 3090:
+  since (#987): on the 3090 a round of 8 rows of one request, its chain's seven steps included, 27.8 to 19.4 ms:
   [finding](2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md).
 
 ## Follow-ups

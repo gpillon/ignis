@@ -403,8 +403,8 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
     // FP8 (GitHub #881: or all four six-bit) and the call is a GEMV's width, and the gating inside
     // the convolution's launch.
     const bool fusion = fused(Fusion::Gdn);
-    // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, or (GitHub #983) in the one
-    // launch of takes_verify_launch.
+    // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, or (GitHub #983; #987: from
+    // the load's rows) in the one launch of takes_verify_launch.
     const int32_t launch = verify_launch_rows(g, batch);
     if (fusion && (rows <= IGNIS_FP8_GEMV_MAX_TOKENS || (launch > 0 && launch <= IGNIS_FP8_GEMV_MAX_TOKENS)) &&
         groupable({&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b})) {

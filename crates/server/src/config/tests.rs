@@ -2800,8 +2800,8 @@ fn an_8x_card_prices_a_wide_round_at_its_own_costs() {
 /// speculation, which hands them to the leaf.
 #[test]
 fn an_8x_card_takes_a_verify_round_in_one_launch_from_two_rows() {
-    use ignis_core::speculation::{VERIFY_LAUNCH_ROWS, VERIFY_LAUNCH_ROWS_8X};
-    assert_eq!((VERIFY_LAUNCH_ROWS, VERIFY_LAUNCH_ROWS_8X), (9, 2));
+    use ignis_core::speculation::{VERIFY_LAUNCH_FROM_ROWS, VERIFY_LAUNCH_FROM_ROWS_8X};
+    assert_eq!((VERIFY_LAUNCH_FROM_ROWS, VERIFY_LAUNCH_FROM_ROWS_8X, ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS_MIN), (9, 2, 2));
     let qwen4 = ModelFamily::Qwen4_35bA3b;
     let named = |flags: &[&str]| config(flags).for_family(qwen4).unwrap().draft_launch_rows;
     assert_eq!(named(&[]), 9);
@@ -2830,7 +2830,7 @@ fn an_8x_card_takes_a_verify_round_in_one_launch_from_two_rows() {
         assert_eq!(resolution.origin("spec", "draft_launch_rows").map(|origin| origin.source), Some(source::Source::Card), "{name}");
         let shape = crate::runtime::EngineShape::from(&started.for_family(qwen4).unwrap()).for_family(qwen4);
         let present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(crate::runtime::flash_next_speculation(&shape, present).unwrap().unwrap().launch_rows(), 2, "{name}");
+        assert_eq!(crate::runtime::flash_next_speculation(&shape, present).unwrap().unwrap().launch_from(), 2, "{name}");
     }
     assert_eq!(rows(&[], &card_of(16.0, "NVIDIA GeForce RTX 4080", (8, 9), "86;120a"), qwen4), 2, "a 16 GB 8.x card");
     assert_eq!(rows(&[], &profile::Card::blackwell(32 << 30), qwen4), 9);

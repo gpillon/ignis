@@ -4,7 +4,8 @@
 // fn_linear routes a Linear by its stored format (flash-next-layout.md section 6.1):
 // - FP8 row-scale: kern's ignis_fp8_linear (GEMV up to 8 tokens, its paired form
 //   wherever it takes the columns; tensor cores beyond). GitHub #983: a Qwen4-35B-A3B verify
-//   call past 8 tokens on kern's verify route (ignis_fp8_linear_verify) where the card runs it.
+//   call past 8 tokens (GitHub #987: from the load's rows, Geometry::verify_launch_from) on kern's
+//   verify route (ignis_fp8_linear_verify) where the card runs it.
 // - BF16: the route below. The vendored BF16 linear only admits its own
 //   registered 27B problems, and any Flash-Next linear may be re-converted to
 //   BF16 (the coordinator's decision of 2026-10-05: a part whose FP8 cost the

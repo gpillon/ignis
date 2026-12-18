@@ -293,7 +293,7 @@ impl Default for EngineShape {
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             draft_wide_round_cost: ignis_core::speculation::MTP_WIDE_ROUND_COST_MILLI,
             draft_wide_row_cost: ignis_core::speculation::MTP_WIDE_ROW_COST_MILLI,
-            draft_launch_rows: ignis_core::speculation::VERIFY_LAUNCH_ROWS,
+            draft_launch_rows: ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
             draft_round_costs: ignis_core::speculation::DraftRoundCosts::Linear,
             draft_vocab: true,
@@ -453,7 +453,7 @@ pub fn flash_next_speculation(
             s.with_draft_length(draft_length)
                 .with_chain_step_cost(shape.draft_step_cost)
                 .with_wide_costs(shape.draft_wide_round_cost, shape.draft_wide_row_cost)
-                .with_launch_rows(shape.draft_launch_rows)
+                .with_launch_from(shape.draft_launch_rows)
         })
         // GitHub #976: read by the MTP head on a draft vocabulary alone.
         .map(|s| Some(s.with_draft_rule(speculation.draft_rule(), speculation.drafter_sampling())))
@@ -3271,7 +3271,7 @@ mod tests {
         assert_eq!((wide.with_draft_vocab(list).mtp_chain().wide_cost, wide.with_draft_vocab(list).mtp_chain().wide_row_cost), (2.0, 0.1));
         // GitHub #987: and its rounds take one launch from the load's rows.
         let from_two = flash_next_speculation(&EngineShape { draft_launch_rows: 2, ..named }, present).unwrap().unwrap();
-        assert_eq!((head.launch_rows(), from_two.launch_rows()), (9, 2));
+        assert_eq!((head.launch_from(), from_two.launch_from()), (9, 2));
         // GitHub #976: its lanes that sample draw their drafts unless the load names the fixed draft.
         let drafter = ignis_core::DrafterSampling::default();
         let with_rule = |rule| {
@@ -3724,7 +3724,7 @@ mod tests {
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             draft_wide_round_cost: ignis_core::speculation::MTP_WIDE_ROUND_COST_MILLI,
             draft_wide_row_cost: ignis_core::speculation::MTP_WIDE_ROW_COST_MILLI,
-            draft_launch_rows: ignis_core::speculation::VERIFY_LAUNCH_ROWS,
+            draft_launch_rows: ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
             draft_round_costs: ignis_core::speculation::DraftRoundCosts::Linear,
             draft_vocab: true,

@@ -51,7 +51,8 @@
 //            byte, one launch; refused on a card with no image of it. GitHub #971: the portable form
 //            itself on each of the three tiles and at its plan's pick, against its 128 x 128 tile (the
 //            reference of every form above), byte for byte, on any card.
-//   verify   (GitHub #983) the verify route (ignis_fp8_linear_verify and its SwiGLU) at 1 to 64 tokens (GitHub #987), at
+//   verify   (GitHub #983) the verify route (ignis_fp8_linear_verify and its SwiGLU) at 1 to 64 tokens
+//            (GitHub #987: within the GEMV's 8 too), at
 //            Qwen4-35B-A3B's products of a round: within the bound below of fp64; each token's bits the
 //            64-token call's, whatever the call's tokens, the token's place and the segments beside it;
 //            no byte written past the call's tokens; behind a late producer of x, eager and graph, read

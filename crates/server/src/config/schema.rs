@@ -951,7 +951,7 @@ config_group! {
         /// first up to 8 rows, as a share of a round of one row, and past
         /// them `draft_wide_round_cost` and `draft_wide_row_cost`. A speed
         /// setting: every length commits the target's text, a round's
-        /// width within 8 rows moving no bit of a row; past them a row's last bits are those of
+        /// width below `draft_launch_rows` rows moving no bit of a row; from them a row's last bits are those of
         /// the round's one-launch FP8 products (GitHub #983, ADR 0056). Read by both of
         /// Qwen4-35B-A3B's drafters, DFlash2 and the MTP head (which also
         /// stops its chain at it, beside `draft_step_cost`); on Flash-Next,
@@ -1003,7 +1003,8 @@ config_group! {
             EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// Qwen4-35B-A3B's verify rounds (GitHub #987): the rows from which
         /// a round takes its dense FP8 matrices and its hyper-connection
-        /// mixes in one launch a product on the tensor cores, 2 to 9. A
+        /// mixes in one launch a product on the tensor cores, 2 to 9 (in a
+        /// round of 2 to 4 rows the mix before the MoE keeps its own). A
         /// round of fewer rows takes them a row at a time, and its rows keep
         /// the bits of the same rows decoded without speculation; from this
         /// many a row's last bits are the one launch's (GitHub #983, ADR
@@ -1016,8 +1017,8 @@ config_group! {
         /// faster. A speed setting. Read under both of Qwen4-35B-A3B's
         /// drafters where its dense matrices are in FP8 (not with
         /// `model.dense_six_bit`); on Flash-Next it is ignored.
-        draft_launch_rows: Rows = ignis_core::speculation::VERIFY_LAUNCH_ROWS,
-            between(ignis_core::speculation::VERIFY_LAUNCH_ROWS_8X as i64, ignis_core::speculation::VERIFY_LAUNCH_ROWS as i64), EXPERT_MODELS,
+        draft_launch_rows: Rows = ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS,
+            between(ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS_MIN as i64, ignis_core::speculation::VERIFY_LAUNCH_FROM_ROWS as i64), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
         /// Qwen4-35B-A3B's draft length (GitHub #869): the rows a round is
         /// allotted within, 2 to 32. Each round its lanes verify, of the
@@ -1034,8 +1035,8 @@ config_group! {
         /// #986); elsewhere it keeps 8. A round stays within the row budget
         /// (`draft_rows`) too. Rounds of one to four lanes priced at measured
         /// times (`draft_round_costs`) choose among the windows measured
-        /// instead, past 8 rows where they pay. A speed setting: within 8 rows a round's width moves no
-        /// bit of a row; past them a row's last bits are those of the round's one-launch FP8
+        /// instead, past 8 rows where they pay. A speed setting: below `draft_launch_rows` rows a round's width moves no
+        /// bit of a row; from them a row's last bits are those of the round's one-launch FP8
         /// products (GitHub #983, ADR 0056). Read by both of Qwen4-35B-A3B's drafters where they
         /// state a chance for their drafts (DFlash2, and the MTP head on its
         /// draft vocabulary); with a `draft_column_cost` of `0`, and on
@@ -1055,7 +1056,7 @@ config_group! {
         /// `draft_length_rows`, and within 8 where they do not; a round stays
         /// within the row budget (`draft_rows`), so past 8 rows only beside a
         /// wider one (`16`). From five lanes, the column cost. A speed setting:
-        /// within 8 rows a round's width moves no bit of a row; past them a row's last bits are
+        /// below `draft_launch_rows` rows a round's width moves no bit of a row; from them a row's last bits are
         /// those of the round's one-launch FP8 products (GitHub #983, ADR
         /// 0056). Read by DFlash2
         /// alone, where it states a chance for its drafts: with a
