@@ -15,7 +15,13 @@
 
 namespace ignis::pdl {
 
-// Wait for the producer grid's writes: a consumer's first step before it reads them.
+// Wait for the producer grid's writes: a consumer's first step before it reads them. What a launch of
+// the request writes is read after it with a load the compiler does not take for a read-only one
+// (GitHub #985: `__ldg`, or a dereference of a `const ... *__restrict__` parameter, compiles to a
+// non-coherent load, which ptxas may move above the wait): a plain dereference of a pointer that is not
+// __restrict__ where the kernel reads it many times (the L1 serves it), `__ldcg` where it reads it once
+// (past the L1: a decode GEMV's activations read so took 3 to 7 times the time). Held on the kernels
+// kernel/tests/check_dependent_loads.py names, in their compiled code.
 __device__ __forceinline__ void wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");

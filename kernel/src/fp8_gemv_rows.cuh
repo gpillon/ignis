@@ -81,7 +81,7 @@ __device__ __forceinline__ void start(float (&acc)[R][TOK]) {
 // for a kernel that reads them right after its producer's programmatic wait: plain loads, which
 // stay below the wait where `x` is not a const __restrict__ pointer (GitHub #985: through one they
 // compile to non-coherent loads, which ptxas may move above it), and which the L1 serves to the
-// warps after the first (__ldcg, past the L1, made the round's GEMVs 3 to 6 times slower).
+// warps after the first (__ldcg, past the L1, made the round's GEMVs 3 to 7 times slower).
 template <bool kReadOnly, int R, int U, int TOK>
 __device__ __forceinline__ void accumulate(const uint4 (&v)[R][U], const __nv_bfloat16 *x, int cols, int lane, int j0,
                                            float (&acc)[R][TOK]) {

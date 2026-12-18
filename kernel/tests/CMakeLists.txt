@@ -1783,3 +1783,13 @@ set(ignis_sm120a_only_tests
   ignis_kernel_w4a4_activation_layout_test
   ignis_kernel_hq_verify_chunked_exact_test)
 set_tests_properties(${ignis_sm120a_only_tests} PROPERTIES LABELS sm120a-only)
+
+# GitHub #985: no load ptxas may move above griddepcontrol.wait where a kernel launched as a
+# programmatic dependent reads what an earlier launch writes, read in the leaf's compiled objects
+# (check_dependent_loads.py names the kernels). No GPU: cuobjdump, the toolkit's, and Python. Neither
+# is required to configure the leaf, which a build without them still does; without them the test
+# cannot run, which CTest reports as a failure, not a skip (ADR 0006).
+find_program(IGNIS_CUOBJDUMP cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
+find_program(IGNIS_PYTHON NAMES python3 python)
+add_test(NAME ignis_kernel_dependent_loads_test
+  COMMAND "${IGNIS_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/check_dependent_loads.py" "${IGNIS_CUOBJDUMP}" "${CMAKE_BINARY_DIR}")

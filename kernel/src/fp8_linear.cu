@@ -271,7 +271,8 @@ void launch_paired(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols
 // weights' first batch and scales are loaded before ignis::pdl::wait, the activations, which the
 // launch before may write, only after it and with plain loads through a pointer that is not
 // __restrict__ (GitHub #985: through one they compile to non-coherent loads, which ptxas may move
-// above the wait). Launched plainly, the wait returns at once. Past its wait and its last weight batch's loads it releases the launch after it
+// above the wait). Launched plainly, the wait returns at once. Past its wait and its last weight
+// batch's loads it releases the launch after it
 // (ignis::pdl::launch_dependents), which may then start and load what is not this launch's output;
 // that one reads this launch's output only after its own wait, which returns once this launch is
 // done. After the wait, so that nothing the launch before writes is read early by the launch after.
