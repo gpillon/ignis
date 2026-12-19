@@ -1,9 +1,9 @@
 ---
 title: ignis
-description: A CUDA inference engine for Qwen3.8 on NVIDIA RTX cards from the RTX 30 series on, of 12 GB or more. Install it, configure it, call it, extend it.
+description: A CUDA inference engine for Qwen4 and Qwen3.8 on NVIDIA RTX cards from the RTX 30 series on, of 12 GB or more. Install it, configure it, call it, extend it.
 template: splash
 hero:
-  tagline: A CUDA inference engine for Qwen3.8 on NVIDIA RTX cards from the RTX 30 series on, of 12 GB or more. OpenAI-compatible API, a Playground in the browser, one binary.
+  tagline: A CUDA inference engine for Qwen4 and Qwen3.8 on NVIDIA RTX cards from the RTX 30 series on, of 12 GB or more. OpenAI-compatible API, a Playground in the browser, one binary.
   image:
     file: ../../web/src/brand/flame.webp
     alt: The ignis flame
@@ -31,38 +31,49 @@ import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
 
 ## What sets it apart
 
-One model family on NVIDIA RTX cards, built for the load an agent makes: a
-main conversation and its subagents on the same GPU at once.
+Qwen models on NVIDIA RTX cards, built for the load an agent makes: a main
+conversation and its subagents on the same GPU at once. **Qwen4-35B-A3B is
+the fast one**: past 1,000 tok/s on an RTX 5090, a context of a million
+tokens, and a file for every RTX card from 12 GB up.
 
-**What it runs on.** RTX 5090 and RTX PRO 6000 Blackwell with every model, and
-the 16 GB RTX 50 cards with the 16 GB entries. The RTX 3090 and 3090 Ti are
-supported, on the 27B's 16 GB entries. The RTX 4090 and the 16 GB RTX 40 cards
-are verified for correctness: the release's sm_86 gate passed on an Ada
+**What it runs on.** The RTX 5090 and the RTX PRO 6000 run every model, and
+the 16 GB RTX 50 cards the 27B's 16 GB entries and Qwen4-35B-A3B. The RTX 3090
+and 3090 Ti are supported, on the same two. The RTX 4090 and the 16 GB RTX 40
+cards are verified for correctness: the release's sm_86 gate passed on an Ada
 Lovelace card (sm_89)
 ([the finding](../findings/2026-11-08-sm86-gate-on-the-release-range.md)). A
 12 GB card (the RTX 5070, the 12 GB RTX 4070 family, the RTX 3060
-12 GB, the RTX 3080 Ti) runs the 27B from its 12 GB entry, on one lane. The releases
+12 GB, the RTX 3080 Ti) runs Qwen4-35B-A3B on four lanes, or the 27B from its
+12 GB entry on one. The releases
 are built for compute capabilities 8.6 and 12.0, so RTX 30 and RTX 40 cards run
-them. The NVFP4 builds, Flash-Next and the
-image model load on Blackwell alone, on a card of 32 GB or more
+them. The NVFP4 files, Flash-Next and the
+image model load on Blackwell alone, on a card of 32 GB or more;
+Qwen4-35B-A3B's trellis file loads on a card of 12 GB or more of every
+generation the release builds for
 ([the details](start/#what-it-runs-on), and
 [every model on every card](reference/models.md#where-each-model-loads)).
-The figures below are
-measured on an RTX 5090.
+The figures below are Qwen4-35B-A3B's, measured on an RTX 5090 unless a tile
+names another card.
 
 <div class="ignis-stats not-content">
-  <a href="why-ignis/decode-round/"><b>~190-800 tok/s</b>one lane, free prose up to JSON</a>
-  <a href="why-ignis/decode-round/"><b>2,160 tok/s</b>eight lanes at once, aggregate peak</a>
-  <a href="why-ignis/decode-round/"><b>11,344 tok/s</b>cold prefill of a 46K prompt</a>
-  <a href="why-ignis/flash-next/"><b>~100 tok/s</b>a 125B MoE on a 32 GB card, one lane</a>
-  <a href="why-ignis/kv-in-bytes/"><b>7.11x</b>the KV capacity of BF16</a>
-  <a href="why-ignis/decisions/"><b>36.5 ms</b>a decision, zero tokens decoded</a>
-  <a href="why-ignis/context-follows-the-card/"><b>1M</b>tokens of context, with vision and DFlash2</a>
-  <a href="why-ignis/image-generation/"><b>7.9 s</b>a 2048×2048 image, end to end</a>
+  <a href="why-ignis/qwen4-35b-a3b/"><b>~430-1,025 tok/s</b>one request, free prose up to structured text</a>
+  <a href="why-ignis/qwen4-35b-a3b/"><b>832 tok/s</b>recorded agent requests, one at a time</a>
+  <a href="why-ignis/qwen4-35b-a3b/"><b>~30,700 tok/s</b>cold prefill of a 65K prompt</a>
+  <a href="why-ignis/qwen4-35b-a3b/"><b>~0.12 s</b>first token of an agent request, its prompt reused</a>
+  <a href="why-ignis/qwen4-35b-a3b/"><b>1M</b>tokens of context, as trained, with vision and MTP</a>
+  <a href="why-ignis/qwen4-35b-a3b/"><b>12 GB</b>the smallest card it runs on</a>
+  <a href="why-ignis/qwen4-35b-a3b/"><b>311 tok/s</b>writing code on a 16 GB RTX 5080</a>
+  <a href="why-ignis/kld-against-bf16/"><b>0.054</b>KLD from BF16, written tokens, NVFP4</a>
 </div>
 
+On the same RTX 5090: the [27B](why-ignis/decode-round.md) up to about
+800 tok/s on one lane and 2,160 across eight, and
+[a decision](why-ignis/decisions.md) in 36.5 ms with zero tokens decoded;
+[Flash-Next](why-ignis/flash-next.md), a 125B MoE, at about 100 tok/s;
+[a 2048×2048 image](why-ignis/image-generation.md) in 7.9 s.
+
 <CardGrid>
-  <LinkCard title="Why ignis" description="Seventeen topics, each with how it works, what was measured and where it stops: the decode round, DFlash2, KV at 9 KB a token, retained state, decisions without decoding, reasoning that finishes." href="why-ignis/" />
+  <LinkCard title="Why ignis" description="Nineteen topics, each with how it works, what was measured and where it stops: Qwen4-35B-A3B, the decode round, DFlash2, KV at 9 KB a token, retained state, decisions without decoding, reasoning that finishes." href="why-ignis/" />
   <LinkCard title="The Playground, view by view" description="Chat with subagents on their own lanes, Decide, the image studio, the live Monitor and the Server view, with screenshots." href="playground/" />
 </CardGrid>
 
@@ -72,6 +83,8 @@ Every model the server fetches by itself is a public Hugging Face repository,
 pinned file by file at a fixed revision ([Get a model](guides/models.md)).
 
 <CardGrid>
+  <LinkCard title="Qwen4-35B-A3B, NVFP4 experts" description="qwen4-35b-a3b on a Blackwell card of 32 GB or more: 31.3 GiB, one .ignis file with its MTP head, vision tower and DFlash2 drafter." href="https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis" />
+  <LinkCard title="Qwen4-35B-A3B, trellis 3 bpw" description="qwen4-35b-a3b on every other card from 12 GB up, from the RTX 30 series on: 25.7 GiB, the same head, tower and drafter inside." href="https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis" />
   <LinkCard title="Qwen3.8-27B, NVFP4 + DFlash2" description="qwen3.8-27b, the default: 18.1 GiB, with its grafted DFlash2 drafter. RTX 5090 and RTX PRO 6000 (Blackwell only)." href="https://huggingface.co/gpillon/Qwen3.8-27B-nvfp4full-dflash2-NInfer" />
   <LinkCard title="Qwen3.8-27B for 16 GB cards" description="qwen3.8-27b-16g: the 27B with a 3-bit trellis body, 12.5 GiB, for the RTX 5060 Ti 16 GB, 5070 Ti and 5080, and the RTX 3090." href="https://huggingface.co/gpillon/Qwen3.8-27B-trellis-3bpw-ignis" />
   <LinkCard title="Qwen3.8-27B for 12 GB cards" description="qwen3.8-27b-12g: the 27B with a trellis body of about 2.8 bits per weight, 11.9 GiB, for the RTX 5070, the 12 GB RTX 4070 family, the RTX 3060 12 GB and the RTX 3080 Ti." href="https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis" />

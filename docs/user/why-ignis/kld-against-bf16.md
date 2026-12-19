@@ -81,6 +81,31 @@ hq-e8-2b, adds about 0.03 nats on the 8,192-token windows. These figures use
 other windows and other domains than the 27B's, so the two tables do not
 compare.
 
+## Qwen4-35B-A3B
+
+Both files were scored on the RTX 5090 with hq-e8-2b KV and a prefill chunk of
+2,048 tokens, each on its
+[default prompt products](../configuration/speed-options.md#the-default-set),
+on 66 windows of 2,048 tokens in 11 domains and 8 windows of 8,192 tokens in 2.
+Each position is read against the BF16 model's 64 most probable tokens, which
+gives a lower bound of the figure over the full vocabulary.
+A prompt's tokens and the tokens written after it take different routes, so
+each has its figure: the prompt's over 197,440 positions, and the written
+tokens' over 98,767, each window's first half read as a prompt and its second
+half scored through the writing route
+([the prompt's products at 8 bits](../../findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md)):
+
+| Entry | Written tokens | A prompt's tokens |
+|---|---:|---:|
+| `qwen4-35b-a3b-nvfp4` | 0.05356 | 0.07455 |
+| `qwen4-35b-a3b-trellis-3bpw` | 0.06265 | 0.06446 |
+
+The NVFP4 file is closer to BF16 where the model writes, 0.855 times the
+trellis file's figure, and further where it reads, 1.157 times. The figures
+are the measurement's legs with each piece switched on, not a run of the
+shipped defaults, whose bits each piece's tests hold to those legs. They use
+other windows than the 27B's and another measure, so the tables do not compare.
+
 ## At long context
 
 The figures above are measured on windows of at most 8,192 tokens. Only the
