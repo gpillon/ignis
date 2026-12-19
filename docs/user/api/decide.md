@@ -103,7 +103,7 @@ with `422 locate_uncalibrated` and a `point` or `box` asked with
 Its answers are not the 27B's. On the 144 authored decisions the 27B reads
 139 right, Qwen4-35B-A3B's trellis file reads 128 and its NVFP4 file 130; its
 declared options hold the answer mass as the 27B's do, and a decision takes
-35 to 42 ms on an RTX 5090
+33 to 42 ms on an RTX 5090
 ([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
 A threshold on `confidence` tuned on one model is measured again on the
 other.

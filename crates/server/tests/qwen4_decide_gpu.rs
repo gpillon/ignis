@@ -17,10 +17,12 @@
 //!   ones clear of the line on both files keep their labels ([`GATES`]);
 //! - the `number` and `scalar` cases of `decide_number_width_gpu.rs` and
 //!   `decide_scalar_gpu.rs`, on a load without a drafter and under each of
-//!   the model's two;
-//! - the canary images (`fixtures/vision_canary/`) as a `choice` and two
-//!   `number`s, and the pointing scenes (`fixtures/pointing/`) as a `point`,
-//!   which the digit chain answers;
+//!   the model's two, where they read the same and no draft reaches them;
+//! - a `score` over a text;
+//! - the canary images (`fixtures/vision_canary/`) under every kind read
+//!   from the logits or drawn under a constraint, and the pointing scenes
+//!   (`fixtures/pointing/`) as a `point` and a `box`, which the digit chain
+//!   answers;
 //! - what the model does not serve, each refused by its code: a `locate`, a
 //!   `point` or a `box` asked of the heads, thinking.
 //!
@@ -58,8 +60,8 @@ fn model() -> &'static str {
 }
 
 /// The entailment cases asserted: right by at least one logit on both files,
-/// the trellis one and the NVFP4 one, on 2026-12-19. Cases 6, 8 and 17 are
-/// each right on one file alone, and 13 on neither, as on the 27B.
+/// the trellis one and the NVFP4 one, on 2026-12-19. Cases 8 and 17 are each
+/// right on one file alone, 6 on neither, and 13 on neither as on the 27B.
 const GATES: [u32; 16] = [1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 14, 15, 16, 18, 19, 20];
 
 /// The authored decisions read right, at least: 128 of 144 on the trellis
@@ -149,6 +151,37 @@ async fn mass(metrics: &axum::Router) -> BTreeMap<String, u64> {
         buckets.insert(bound.to_owned(), count as u64);
     }
     buckets
+}
+
+/// The metrics listener's text.
+async fn scrape(metrics: &axum::Router) -> String {
+    let (status, text) = send(metrics, "GET", "/metrics", None).await;
+    assert_eq!(status, 200, "{text}");
+    text
+}
+
+/// The counter `name` in `text`, 0 where the series is not there yet.
+fn counter(text: &str, name: &str) -> u64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix(' ')))
+        .map_or(0, |value| value.trim().parse::<f64>().expect("a count") as u64)
+}
+
+/// The metrics once `ignis_requests_completed_total` has moved by `requests`
+/// from `before`: the token and round counters land after the response that
+/// moved them, so they are read only once every request's telemetry has.
+async fn settled(metrics: &axum::Router, before: &str, requests: u64) -> String {
+    let completed = |text: &str| counter(text, "ignis_requests_completed_total");
+    let wanted = completed(before) + requests;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = scrape(metrics).await;
+        if completed(&text) == wanted {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "{} requests completed, {wanted} sent:\n{text}", completed(&text));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The observations between two readings, per bucket, lowest bound first.
@@ -338,15 +371,18 @@ async fn widths(app: &axum::Router, metrics: &axum::Router, what: &str) {
     }
 }
 
-/// The entailment set's cases: each `noul`'s logit, and [`GATES`] keep their
-/// labels.
-async fn entailment_cases(app: &axum::Router, what: &str) {
+/// The entailment set's cases: [`GATES`] keep their labels. Every case's
+/// logit, by its id.
+async fn entailment_cases(app: &axum::Router, what: &str) -> JsonValue {
     let fixture = entailment::load_recorded();
+    let mut millis = Vec::new();
     let mut right = 0;
     let mut wrong = Vec::new();
     let mut logits = serde_json::Map::new();
     for case in &fixture.cases {
+        let started = Instant::now();
         let (status, response) = decide(app, fixture.request_for(&case.state, Some(model())).to_string()).await;
+        millis.push(started.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(status, 200, "case {}: {response}", case.id);
         let p = response["answers"][entailment::QUESTION_ID]["noul"].as_f64().expect("a probability");
         let logit = ((p / (1.0 - p)).ln() * 1000.0).round() / 1000.0;
@@ -358,9 +394,11 @@ async fn entailment_cases(app: &axum::Router, what: &str) {
             wrong.push(format!("{} ({}): p(yes)={p:.4}", case.id, case.name));
         }
     }
-    println!("{what} entailment: {right}/{} labels", fixture.cases.len());
-    println!("{what} entailment logits {}", JsonValue::Object(logits));
+    println!("{what} entailment: {right}/{} labels, {:.0} ms a decision (median)", fixture.cases.len(), median(&mut millis));
+    let logits = JsonValue::Object(logits);
+    println!("{what} entailment logits {logits}");
     assert!(wrong.is_empty(), "{what}: a gate case lost its entailment label: {wrong:?}");
+    logits
 }
 
 const COMPLAINT: &str = "Help! My payouts have been failing for 3 days. I've emailed twice and nobody has replied.";
@@ -378,9 +416,10 @@ const NUMBERS: &[(&str, &str, &str, f64)] = &[
 ];
 
 /// The constrained decodes: every one reads its evidence, which states it
-/// literally.
-async fn numbers(app: &axum::Router, what: &str) {
+/// literally. Every answer as the route gave it, in the order asked.
+async fn numbers(app: &axum::Router, what: &str) -> Vec<JsonValue> {
     let mut wrong = Vec::new();
+    let mut answers = Vec::new();
     let mut asked = 0;
     for (state, name, criterion, truth) in NUMBERS {
         if truth.fract() == 0.0 && *truth >= 0.0 {
@@ -401,6 +440,7 @@ async fn numbers(app: &axum::Router, what: &str) {
                 if number as f64 != *truth {
                     wrong.push(format!("{name}@{digits} read {number} for {truth}"));
                 }
+                answers.push(answer.clone());
             }
         }
         let body = format!(
@@ -423,9 +463,37 @@ async fn numbers(app: &axum::Router, what: &str) {
         if (value - truth).abs() > 1e-9 {
             wrong.push(format!("{name} read {value} for {truth}"));
         }
+        answers.push(answer.clone());
     }
     println!("{what} numbers: {}/{asked} right", asked - wrong.len());
     assert!(wrong.is_empty(), "{what}: a constrained decode misread its evidence: {wrong:?}");
+    answers
+}
+
+/// The level of a `score` answer that holds the most probability, as the
+/// caller wrote it.
+fn top_level(answer: &JsonValue) -> String {
+    let probabilities = answer["probabilities"].as_object().expect("the levels' probabilities");
+    let (level, _) = probabilities
+        .iter()
+        .max_by(|a, b| a.1.as_f64().expect("a probability").total_cmp(&b.1.as_f64().expect("a probability")))
+        .expect("a level");
+    answer["legend"][level].as_str().unwrap_or(level).to_owned()
+}
+
+/// A `score` over a text: the complaint is not calm.
+async fn score(app: &axum::Router, what: &str) {
+    let body = format!(
+        r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"score","instructions":"How frustrated is the customer?","criteria":["Calm","Frustrated","Very angry"]}}}}}}"#,
+        quoted(model()),
+        quoted(COMPLAINT),
+    );
+    let (status, response) = decide(app, body).await;
+    let answer = &response["answers"]["q"];
+    println!("{what} score: {status} {} top={:?} {}", answer["score"], top_level(answer), answer["probabilities"]);
+    assert_eq!((status, answer["type"].as_str()), (200, Some("score")), "{what}: {response}");
+    assert_ne!(top_level(answer), "Calm", "{what}: {response}");
+    assert_eq!(response["usage"]["output_tokens"], 0, "{what}: a readout generates nothing: {response}");
 }
 
 fn fixture(set: &str, file: &str) -> Vec<u8> {
@@ -470,6 +538,21 @@ async fn images(app: &axum::Router, what: &str) {
         println!("{what} image {file}: {status} {} for {truth} {}", response["answers"]["q"]["number"], response["answers"]["q"]["digits"]);
         assert_eq!((status, response["answers"]["q"]["number"].as_u64()), (200, Some(truth)), "{what} {file}: {response}");
     }
+    let red = fixture("vision_canary", "colour.png");
+    for (colour, expected) in [("red", true), ("blue", false)] {
+        let question = format!(r#"{{"type":"noul","instructions":"Is the square in the image {colour}?"}}"#);
+        let (status, response) = decide(app, image_body(&red, &question)).await;
+        let p = response["answers"]["q"]["noul"].as_f64().unwrap_or(f64::NAN);
+        println!("{what} image noul {colour}: {status} p={p:.4}");
+        assert_eq!((status, p > 0.5), (200, expected), "{what} {colour}: {response}");
+    }
+    let (status, response) = decide(app, image_body(&fixture("vision_canary", "number.png"), r#"{"type":"scalar","instructions":"What number is shown in the image?"}"#)).await;
+    println!("{what} image scalar: {status} {} for 47", response["answers"]["q"]["text"]);
+    assert_eq!((status, response["answers"]["q"]["value"].as_f64()), (200, Some(47.0)), "{what}: {response}");
+    let circles = r#"{"type":"score","instructions":"How many circles are in the image?","criteria":["One circle","Two circles","Three circles","Four circles"]}"#;
+    let (status, response) = decide(app, image_body(&fixture("vision_canary", "circles.png"), circles)).await;
+    println!("{what} image score: {status} top={:?} {}", top_level(&response["answers"]["q"]), response["answers"]["q"]["probabilities"]);
+    assert_eq!((status, top_level(&response["answers"]["q"]).as_str()), (200, "Three circles"), "{what}: {response}");
     let scenes: Scenes = serde_json::from_slice(&fixture("pointing", "manifest.json")).expect("the manifest");
     for scene in &scenes.scenes {
         let started = Instant::now();
@@ -487,7 +570,20 @@ async fn images(app: &axum::Router, what: &str) {
         assert_eq!((status, answer["method"].as_str()), (200, Some("chain")), "{what} {}: {response}", scene.id);
         assert!(x >= left && x <= right && y >= top && y <= bottom, "{what} {}: the point is off its button: {response}", scene.id);
     }
-    let png = fixture("pointing", &scenes.scenes[0].image);
+    // A `box` with no `method` is the chain's too: four axes from one run,
+    // over the button it frames.
+    let scene = &scenes.scenes[0];
+    let png = fixture("pointing", &scene.image);
+    let (status, response) = decide(app, image_body(&png, r#"{"type":"box","instructions":"the blue button"}"#)).await;
+    let answer = &response["answers"]["q"];
+    let side = |name: &str| answer["pixels"][name].as_f64().unwrap_or(f64::NAN);
+    let (x0, y0, x1, y1) = (side("x0"), side("y0"), side("x1"), side("y1"));
+    let [left, top, right, bottom] = scene.blue_box;
+    let shared = (x1.min(right) - x0.max(left)).max(0.0) * (y1.min(bottom) - y0.max(top)).max(0.0);
+    let iou = shared / ((x1 - x0) * (y1 - y0) + (right - left) * (bottom - top) - shared);
+    println!("{what} box {}: {status} [{x0}, {y0}, {x1}, {y1}] over [{left}, {top}, {right}, {bottom}] IoU {iou:.3} method={}", scene.id, answer["method"]);
+    assert_eq!((status, answer["method"].as_str()), (200, Some("chain")), "{what}: {response}");
+    assert!(iou >= 0.5, "{what}: the box is off its button (IoU {iou:.3}): {response}");
     for kind in ["point", "box"] {
         let question = format!(r#"{{"type":"{kind}","instructions":"click the blue button","method":"head"}}"#);
         let (status, response) = decide(app, image_body(&png, &question)).await;
@@ -507,6 +603,10 @@ async fn refusals(app: &axum::Router, what: &str) {
         println!("{what} refusal: {status} {}", response["error"]["code"]);
         assert_eq!((status, response["error"]["code"].as_str()), (422, Some(code)), "{what}: {response}");
     }
+    // Thinking turned off by name is the decision's own rendering.
+    let body = format!(r#"{{"model":{},"enable_thinking":false,"state":"The sky is blue.","questions":{{"q":{{"type":"noul","instructions":"Is the sky blue?"}}}}}}"#, quoted(model()));
+    let (status, response) = decide(app, body).await;
+    assert_eq!((status, response["answers"]["q"]["noul"].as_f64().is_some_and(|p| p > 0.5)), (200, true), "{what}: {response}");
 }
 
 #[tokio::test]
@@ -514,25 +614,56 @@ async fn refusals(app: &axum::Router, what: &str) {
 async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_constraint() {
     let Some((loaded, what)) = load(&["--spec-backend", "off"], "off") else { return };
     let app = loaded.app();
+    let model = loaded.model.as_ref().expect("the model is only taken by Drop");
+    println!("{what} answer labels of one token: {}", model.alphabet.len());
     refusals(app, &what).await;
-    numbers(app, &what).await;
-    entailment_cases(app, &what).await;
+    score(app, &what).await;
     authored_choices(app, &loaded.metrics, &what).await;
     widths(app, &loaded.metrics, &what).await;
-    assert!(loaded.model.as_ref().is_some_and(|model| model.media.is_some()), "{what}: the profile's load takes images");
+    assert!(model.media.is_some(), "{what}: the profile's load takes images");
     images(app, &what).await;
 }
 
-/// Under each of the model's drafters a constrained decode takes no draft
-/// and reads what a load without a drafter reads, and a readout, whose
-/// prefill also writes the drafter's state, keeps the gate cases' labels.
+/// The constrained decodes and the entailment readouts on a load without a
+/// drafter, then under each of the model's two: the same answers, to the
+/// last digit of each probability. No draft reaches an answer: a readout
+/// runs no verify round, and a constrained decode at most one, its closing
+/// round, which holds no set and whose draw goes with the sequence (the
+/// 27B's leaf runs that round the same way). A chat on the same load runs
+/// more than that for its few tokens, which is what makes the count a reading.
 #[tokio::test]
 #[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
-async fn under_each_drafter_a_constrained_decode_and_a_readout_read_the_same() {
+async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_draft_reaches_its_answer() {
+    const ROUNDS: &str = "ignis_speculative_rounds_total";
     let window = format!("--{}-spec-draft-tokens", ignis_server::config::field::scope(ModelFamily::Qwen4_35bA3b));
-    for (drafter, drafts) in [(vec!["--spec-backend", "mtp"], "mtp"), (vec!["--spec-backend", "dflash2", window.as_str(), "7"], "dflash2")] {
+    let mut plain = None;
+    for (drafter, drafts) in [
+        (vec!["--spec-backend", "off"], "off"),
+        (vec!["--spec-backend", "mtp"], "mtp"),
+        (vec!["--spec-backend", "dflash2", window.as_str(), "7"], "dflash2"),
+    ] {
         let Some((loaded, what)) = load(&drafter, drafts) else { return };
-        numbers(loaded.app(), &what).await;
-        entailment_cases(loaded.app(), &what).await;
+        let before = scrape(&loaded.metrics).await;
+        let decodes = numbers(loaded.app(), &what).await;
+        let decoded = settled(&loaded.metrics, &before, decodes.len() as u64).await;
+        let closing = counter(&decoded, ROUNDS) - counter(&before, ROUNDS);
+        let readouts = entailment_cases(loaded.app(), &what).await;
+        let asked = readouts.as_object().expect("the logits").len() as u64;
+        let read = settled(&loaded.metrics, &decoded, asked).await;
+        assert_eq!(counter(&read, ROUNDS), counter(&decoded, ROUNDS), "{what}: a readout ran a verify round");
+        assert!(closing <= decodes.len() as u64, "{what}: {closing} verify rounds over {} constrained decodes", decodes.len());
+        let Some(plain) = &plain else {
+            assert_eq!(closing, 0, "{what}: a load without a drafter ran a verify round");
+            plain = Some((decodes, readouts));
+            continue;
+        };
+        assert_eq!(&(decodes, readouts), plain, "{what}: a decision reads otherwise than on a load without a drafter");
+        // The counter is this load's: a chat runs verify rounds.
+        let chat = format!(r#"{{"model":{},"temperature":0,"enable_thinking":false,"max_tokens":16,"messages":[{{"role":"user","content":"Count from one to ten."}}]}}"#, quoted(model()));
+        let (status, text) = send(loaded.app(), "POST", "/v1/chat/completions", Some(chat)).await;
+        assert_eq!(status, 200, "{what}: {text}");
+        let rounds = counter(&settled(&loaded.metrics, &read, 1).await, ROUNDS) - counter(&read, ROUNDS);
+        println!("{what} verify rounds: {closing} closing {} constrained decodes, 0 over {asked} readouts, {rounds} over one chat of 16 tokens", plain.0.len());
+        assert!(rounds > 0, "{what}: the chat ran no verify round, so the count proves nothing");
     }
 }

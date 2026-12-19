@@ -512,6 +512,11 @@ async fn qwen4_35b_a3b_answers_a_readout_and_a_constrained_decode_and_refuses_a_
         assert_eq!(status, 200, "{path}: {response}");
         assert_eq!(response["answers"]["is_urgent"]["type"], "noul", "{path}: {response}");
     }
+    for (body, id, kind) in [(JEV_CHOICE, "department", "choice"), (JEV_SCORE, "frustration", "score")] {
+        let (status, response) = decide(&app, body).await;
+        assert_eq!(status, 200, "{kind}: {response}");
+        assert_eq!(response["answers"][id]["type"], kind, "{response}");
+    }
     let number = r#"{"state":"It failed 3 times.","model":"test-model","questions":{"n":{"type":"number","instructions":"How many times did it fail?","digits":2}}}"#;
     let (status, response) = decide(&app, number).await;
     assert_eq!(status, 200, "{response}");
