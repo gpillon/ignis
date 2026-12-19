@@ -260,15 +260,18 @@ It answers text and images on `/v1/chat/completions` and `/v1/responses`,
 with [its own reasoning efforts](reasoning.md#thinking-and-its-budget), and
 calls [tools](../api/chat-completions.md) in its own format. Its images go
 through its own vision tower, a part of its `.ignis` file
-([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)). These are
-refused, each with an error that names the model:
+([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)). From
+0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer) too:
+the questions read from its logits and the ones drawn under a constraint, not
+a `locate` nor a `point` or `box` read off the attention heads (0.12.1
+answers `model_unsupported` to every decision). These are refused, each with
+an error that names the model:
 
 | Request | Code |
 |---|---|
 | a video part | `video_unsupported` |
 | structured output (`response_format`, `text.format`) | `model_unsupported` |
 | a tool held to its schema (`strict: true`) | `model_unsupported` |
-| `/v1/decide`, `locate` questions included | `model_unsupported` |
 
 A conversation's next turn reads only what is new
 ([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding uses the model's

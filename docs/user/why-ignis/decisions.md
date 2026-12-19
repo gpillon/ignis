@@ -53,6 +53,7 @@ cutting ahead of them. The request and response are in [Decisions](../api/decide
 | `point` errors of 84, 18 and 32 px on three synthetic 4096 px screenshots, every point inside its button | first constrained-digit experiment | [Constrained digit readout](../../findings/2026-09-19-constrained-digit-readout-points.md) |
 | `locate` on logs of 100K, 200K and about 1M tokens: 21 of 23 (91.3%) against a floor of 85% registered in advance; median 2.6 s, p90 6.2 s | one cluster capture | [Zero-decode locate, very long logs and prose](../../findings/2026-09-28-zero-decode-locate-very-long-logs-and-prose.md) |
 | `locate` on prose: 88.0% overall, but 7 of 12 (58.3%) at 1M tokens, which failed its per-group floor | same | same |
+| On Qwen4-35B-A3B, from 0.12.2: 128 (trellis file) and 130 (NVFP4 file) of the 144 authored decisions right against the 27B's 139, the mass above 0.9995 on 142 and 136 of them, 35 to 42 ms a decision, 27 of 27 numbers read | served endpoint, RTX 5090, both files | [Qwen4-35B-A3B answers `/v1/decide`](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md) |
 
 :::caution[What these numbers are not]
 The 36.5 ms is one short prompt, serial, with no prefix reuse. The 144 rows
@@ -93,6 +94,9 @@ the stronger evidence.
   the model's first reading of the evidence.
 - The wire shape is a third party's, and the [Decisions](../api/decide.md) page
   says so.
+- The 27B answers every question. Qwen4-35B-A3B answers, from 0.12.2, all but
+  `locate` and a `point` or `box` read off the attention heads, and
+  Flash-Next none ([which models answer](../api/decide.md#which-models-answer)).
 
 ## Read more
 

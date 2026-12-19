@@ -500,6 +500,30 @@ async fn a_load_that_cannot_name_answers_refuses_rather_than_guesses() {
     assert!(compute.prefill_calls().is_empty());
 }
 
+/// GitHub #990: Qwen4-35B-A3B answers the questions read from its logits
+/// and the ones drawn under a constraint, as the 27B does. No head is
+/// calibrated on it, so a `locate` is refused for that, before any prefill.
+#[tokio::test]
+async fn qwen4_35b_a3b_answers_a_readout_and_a_constrained_decode_and_refuses_a_locate_as_uncalibrated() {
+    let compute = Arc::new(MockCompute::new());
+    let app = server(compute.clone()).with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b).app();
+    for path in ["/v1/decide", "/v1/systemone"] {
+        let (status, response) = post(&app, path, JEV_NOUL).await;
+        assert_eq!(status, 200, "{path}: {response}");
+        assert_eq!(response["answers"]["is_urgent"]["type"], "noul", "{path}: {response}");
+    }
+    let number = r#"{"state":"It failed 3 times.","model":"test-model","questions":{"n":{"type":"number","instructions":"How many times did it fail?","digits":2}}}"#;
+    let (status, response) = decide(&app, number).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["answers"]["n"]["type"], "number", "{response}");
+
+    let before = compute.prefill_calls().len();
+    let locate = r#"{"state":"Grass is green.\nThe sky is blue.","model":"test-model","questions":{"q":{"type":"locate","instructions":"Which line says the sky is blue?"}}}"#;
+    let (status, response) = decide(&app, locate).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("locate_uncalibrated")), "{response}");
+    assert_eq!(compute.prefill_calls().len(), before, "refused before any prefill");
+}
+
 // ── a decision takes the Agent lane (spec 02's class, reached from here) ─
 
 #[tokio::test]

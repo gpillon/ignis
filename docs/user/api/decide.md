@@ -86,6 +86,28 @@ in the response can show (the **answer mass**, charted on the metrics listener):
 **Decide** tab builds these requests and shows the full distribution behind each
 answer.
 
+## Which models answer
+
+| Model | What it answers |
+|---|---|
+| Qwen3.8-27B | every question |
+| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image |
+| Qwen3.8-Flash-Next | none: `400 model_unsupported`, naming the model |
+
+On Qwen4-35B-A3B no attention head is calibrated, so a `locate` is refused
+with `422 locate_uncalibrated` and a `point` or `box` asked with
+`"method": "head"` with `422 pointing_head_unavailable`; a `point` with no
+`method` is answered by the digit chain, a prefill and a round per digit.
+0.12.1 answers `model_unsupported` to every decision on this model.
+
+Its answers are not the 27B's. On the 144 authored decisions the 27B reads
+139 right, Qwen4-35B-A3B's trellis file reads 128 and its NVFP4 file 130; its
+declared options hold the answer mass as the 27B's do, and a decision takes
+35 to 42 ms on an RTX 5090
+([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
+A threshold on `confidence` tuned on one model is measured again on the
+other.
+
 ## Finding a line or an item
 
 To ask *which* line of a log, element of a list or sentence of a text answers an

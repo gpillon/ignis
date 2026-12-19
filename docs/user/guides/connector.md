@@ -200,9 +200,11 @@ record's and a `choice`'s options among them, and so does the tool: the
 connector sends the route the arguments exactly as the harness wrote them,
 where an MCP library would hand them on sorted by key.
 
-**The 27B only.** Qwen3.8-Flash-Next has no readouts: on a Flash-Next load
+**Not on Flash-Next.** Qwen3.8-Flash-Next has no readouts: on a Flash-Next load
 the tool's error is the server's own `400 model_unsupported`. The
-connector's `instructions` say so in their line on `decide`.
+connector's `instructions` say so in their line on `decide`. The 27B answers
+it, and from 0.12.2 Qwen4-35B-A3B does
+([which models answer](../api/decide.md#which-models-answer)).
 
 ### The catalog: `read_catalog`
 

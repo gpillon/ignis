@@ -1094,9 +1094,12 @@ impl ModelFamily {
         self == ModelFamily::Qwen38_27b
     }
 
-    /// Whether the model serves `/v1/decide`'s readouts.
+    /// Whether the model serves `/v1/decide`'s readouts: the 27B, and
+    /// Qwen4-35B-A3B the ones read from its logits or drawn under a
+    /// constraint (GitHub #990), with no head calibrated for an attention
+    /// readout. Flash-Next serves none (GitHub #561).
     pub fn serves_readouts(self) -> bool {
-        self == ModelFamily::Qwen38_27b
+        matches!(self, ModelFamily::Qwen38_27b | ModelFamily::Qwen4_35bA3b)
     }
 
     /// The speculative backends the model drafts with, its default first:
@@ -1811,6 +1814,8 @@ mod tests {
         let qwen4 = ModelFamily::Qwen4_35bA3b;
         assert_eq!(qwen4.drafters(), [crate::SpeculativeBackend::Mtp, crate::SpeculativeBackend::Dflash2]);
         assert!(!qwen4.drafts_with(crate::SpeculativeBackend::VerifyOnly));
+        // GitHub #990: it runs Flash-Next's program and serves readouts all the same.
+        assert!(qwen4.takes_images() && qwen4.serves_readouts());
     }
 
     const MIB: u64 = 1024 * 1024;

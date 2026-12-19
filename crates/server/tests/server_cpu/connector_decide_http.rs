@@ -321,17 +321,28 @@ async fn on_flash_next_the_tool_answers_the_servers_model_unsupported() {
     assert!(prefilled(&compute).is_empty());
 }
 
+/// GitHub #990: on Qwen4-35B-A3B the tool answers as the route does.
+#[tokio::test]
+async fn on_qwen4_35b_a3b_the_tool_answers_the_decision() {
+    let (app, compute) = server(ModelFamily::Qwen4_35bA3b);
+    let result = decide(&app, WRITTEN).await;
+    assert_ne!(result["isError"], true, "{result}");
+    let answer: Value = serde_json::from_str(&text_of(&result)).unwrap();
+    assert_eq!(answer["answers"]["which"]["type"], "choice", "{answer}");
+    assert!(!prefilled(&compute).is_empty(), "the decision reached the engine");
+}
+
 // ── instructions ─────────────────────────────────────────────────────────
 
 /// Spec #656: `instructions` say in one line when to use `decide`, and that
-/// it works on the 27B only.
+/// Flash-Next does not serve it (GitHub #990: Qwen4-35B-A3B does).
 #[tokio::test]
-async fn the_instructions_say_when_to_use_decide_and_that_it_is_the_27bs() {
+async fn the_instructions_say_when_to_use_decide_and_that_flash_next_does_not_serve_it() {
     let (app, _) = server(ModelFamily::Qwen38_27b);
     let params = format!(r#"{{"protocolVersion":"{PROTOCOL}","capabilities":{{}},"clientInfo":{{"name":"a-harness","version":"1.0"}}}}"#);
     let result = rpc(&app, "initialize", &params).await;
     let instructions = result["instructions"].as_str().expect("instructions");
     let line = instructions.lines().find(|line| line.starts_with("decide")).expect("decide's line");
-    assert!(line.contains("27B"), "{line}");
+    assert!(line.contains("Flash-Next"), "{line}");
     assert!(line.len() <= 120, "{} bytes: {line}", line.len());
 }

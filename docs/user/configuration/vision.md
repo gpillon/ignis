@@ -173,8 +173,8 @@ What it costs, on the RTX 5090 at the profile's 1,048,576-token context:
 
 A conversation about an image reuses its prompt and its encoding, its next
 turn resuming past the picture, and the MTP head drafts after images. A video
-is refused with `video_unsupported`, naming the model, as structured output and
-`/v1/decide` are ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
+is refused with `video_unsupported`, naming the model, as structured output is
+([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
 
 ## Where the vision tower and the embedding pool live
 

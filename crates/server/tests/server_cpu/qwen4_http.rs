@@ -1,8 +1,8 @@
 //! A server over a mock engine reporting Qwen4-35B-A3B's identity (GitHub
 //! #804): with no `--model-id` it is served under its own id and answers
-//! text, and what it does not serve yet -- a video, structured output,
-//! `/v1/decide` and its `locate` question -- is a 400 naming the model, never
-//! a silent degradation. An image is the model's to take (GitHub #827): a load
+//! text, and what it does not serve yet -- a video, structured output -- is a
+//! 400 naming the model, never a silent degradation. `/v1/decide` is its to
+//! answer (GitHub #990). An image is the model's to take (GitHub #827): a load
 //! without vision refuses one as the other models do. Over the real axum
 //! router, CPU-only (ADR 0006).
 
@@ -111,16 +111,15 @@ async fn structured_output_is_refused_by_name() {
     assert_refused_by_name("/v1/responses", responses, "model_unsupported").await;
 }
 
+/// GitHub #990: `/v1/decide` is the model's to answer, on both routes. The
+/// placeholder template names no answers, so the question is what is
+/// refused here, past the model's check; `decide_http.rs` reads the answers.
 #[tokio::test]
-async fn decide_is_refused_by_name() {
-    let question = json!({ "id": "q", "kind": "boolean", "instructions": "Is the sky blue?" });
-    let decide = json!({ "model": QWEN4, "context": "The sky is blue.", "questions": [question] });
-    assert_refused_by_name("/v1/decide", decide, "model_unsupported").await;
-}
-
-#[tokio::test]
-async fn locate_is_refused_by_name() {
-    let question = json!({ "id": "q", "kind": "locate", "instructions": "Which line says the sky is blue?" });
-    let decide = json!({ "model": QWEN4, "state": "Grass is green.\nThe sky is blue.", "questions": [question] });
-    assert_refused_by_name("/v1/decide", decide, "model_unsupported").await;
+async fn a_decision_is_past_the_models_check() {
+    let question = json!({ "type": "noul", "instructions": "Is the sky blue?" });
+    let decide = json!({ "model": QWEN4, "state": "The sky is blue.", "questions": { "q": question } });
+    for path in ["/v1/decide", "/v1/systemone"] {
+        let (status, answer) = send("POST", path, Some(decide.clone())).await;
+        assert_eq!((status, &answer["error"]["code"]), (422, &json!("alphabet_exhausted")), "{path}: {answer}");
+    }
 }
