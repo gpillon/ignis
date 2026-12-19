@@ -65,31 +65,38 @@ real text.
 |---|---|---|
 | **1,025 tok/s** structured text, **563** conversation, **433** free prose | RTX 5090, one request at a time | [The round's launches overlapped](../../findings/2026-12-16-qwen4-35b-a3bs-nvfp4-experts-start-under-the-router-programmatic-dependents-from-the-mix-on.md) |
 | **832 tok/s** recorded agent requests at temperature 0, **763** at temperature 1 | same | same |
+| **1,981 tok/s** writing code for eight requests at once, 1,502 for four, 1,173 for two | RTX 5090, all requests together | [32 rows a round](../../findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md) |
 | First token of a cold prompt: **0.29 s** at 8,192 tokens, **2.13 s** at 65,536 (28,600 and 30,700 tok/s) | RTX 5090, every prompt cold | [The prompt read in 0.12.0](../../findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md) |
 | First token of a cold 254,000-token prompt: **9.2 s** | same, under the profiler | same |
 | First token of an agent request: 0.91 s cold, **0.12 s** with its prompt reused | same | same |
 | KL divergence from BF16: **0.054** on written tokens, 0.075 on a prompt's | RTX 5090, the NVFP4 file on its default prompt products | [The prompt's products at 8 bits](../../findings/2026-12-10-qwen4-35b-a3b-prompt-products-at-8-bits-after-937.md), [How close each model is to its BF16](kld-against-bf16.md#qwen4-35b-a3b) |
 
-The trellis file, each card under the profile the server picks for it:
+The trellis file, on cards of each class:
 
-| Card | Writing code, one request | Four requests at once | First token, 8,192-token prompt |
-|---|---:|---:|---:|
-| RTX 5080, 16 GB | **311 tok/s** | 405 tok/s | 1.0 s |
-| RTX 5070, 12 GB | **205 tok/s** | 246 tok/s | 1.5 s |
-| RTX 5060 Ti, 16 GB, PCIe 4.0 x8 | **161 tok/s** | 188 tok/s | 2.2 s |
-| RTX 3090, 24 GB, PCIe 3.0 | **158 tok/s** | not measured | 2.3 s |
+| Card | Writing code, one request | Four at once | Eight at once | First token, 65,536-token prompt |
+|---|---:|---:|---:|---:|
+| RTX 4090, 24 GB | not measured | 630 tok/s | **870 tok/s** | not measured |
+| RTX 3090, 24 GB | **167 tok/s** | 450 tok/s | **604 tok/s** | 11.3 s |
+| RTX 5080, 16 GB | **311 tok/s** | 405 tok/s | – | 8.1 s |
+| RTX 5070 Ti, 16 GB | **391 tok/s** | 374 tok/s | – | not measured |
+| RTX 5060 Ti, 16 GB, PCIe 4.0 x8 | **161 tok/s** | 188 tok/s | – | 18.1 s |
+| RTX 5070, 12 GB | **205 tok/s** | 246 tok/s | – | 12.6 s |
+| RTX 3060, 12 GB | **96 tok/s** | 98 tok/s | – | not measured |
 
-:::note[The small cards have gained since]
-The card-by-card figures come from before the last two improvements
-([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
-Drafting up to seven tokens where they drafted two, code went from 322 to
-**391 tok/s** on an RTX 5070 Ti held to the 16 GB plan and from 79 to
-**96 tok/s** on an RTX 3060 12 GB
-([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
-With every piece of the prompt on INT8, an RTX 3090 gives a 16K prompt's first
-token in **2.60 s**, where it took 4.90 with the mixes at BF16
-([finding](../../findings/2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md)).
-:::
+All requests' tokens together. The 12 and 16 GB profiles decode four requests at
+once. The cards were not all read on the same build:
+
+- **RTX 4090 and RTX 3090**: answers of 900 tokens about source files, greedy,
+  at a context of 131,072 tokens ([finding](../../findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md),
+  [finding](../../findings/2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md)).
+  The RTX 3090's first token is with every piece of the prompt on INT8, its
+  default; a 16K prompt's comes in **2.60 s**
+  ([finding](../../findings/2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md)).
+- **RTX 5070 Ti and RTX 3060**: drafting up to seven tokens, their profiles'
+  default ([finding](../../findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+- **RTX 5080, RTX 5070 and RTX 5060 Ti**: from before that, at two drafts, and
+  before 0.12.0's faster prompt read
+  ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
 
 ## See it, control it
 

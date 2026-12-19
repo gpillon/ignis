@@ -217,6 +217,7 @@ real text.
 |---|---:|---|
 | one request, structured text / conversation / free prose | **1,025** / **563** / **433 tok/s** | [the round's launches overlapped](docs/findings/2026-12-16-qwen4-35b-a3bs-nvfp4-experts-start-under-the-router-programmatic-dependents-from-the-mix-on.md) |
 | recorded agent requests, one at a time, temperature 0 / 1 | **832** / **763 tok/s** | same |
+| code, 2 / 4 / 8 requests at once, all together | **1,173** / **1,502** / **1,981 tok/s** | [32 rows a round](docs/findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md) |
 | first token of a cold prompt, 8,192 / 65,536 tokens | **0.29** / **2.13 s** (28,600 / 30,700 tok/s) | [the prompt read in 0.12.0](docs/findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md) |
 | first token of a cold 254,000-token prompt, under the profiler | **9.2 s** | same |
 | first token of an agent request, cold / its prompt reused | **0.91** / **0.12 s** | same |
@@ -224,24 +225,32 @@ real text.
 
 #### Qwen4-35B-A3B, card by card
 
-The trellis file, each card under the profile the server picks for it:
+The trellis file, on cards of each class:
 
-| card | writing code, one request | four requests at once | first token, 8,192-token prompt |
-|---|---:|---:|---:|
-| RTX 5080, 16 GB | **311 tok/s** | 405 tok/s | 1.0 s |
-| RTX 5070, 12 GB | **205 tok/s** | 246 tok/s | 1.5 s |
-| RTX 5060 Ti, 16 GB, PCIe 4.0 x8 | **161 tok/s** | 188 tok/s | 2.2 s |
-| RTX 3090, 24 GB, PCIe 3.0 | **158 tok/s** | not measured | 2.3 s |
+| card | writing code, one request | four at once | eight at once | first token, 65,536-token prompt |
+|---|---:|---:|---:|---:|
+| RTX 4090, 24 GB | not measured | 630 tok/s | **870 tok/s** | not measured |
+| RTX 3090, 24 GB | **167 tok/s** | 450 tok/s | **604 tok/s** | 11.3 s |
+| RTX 5080, 16 GB | **311 tok/s** | 405 tok/s | – | 8.1 s |
+| RTX 5070 Ti, 16 GB | **391 tok/s** | 374 tok/s | – | not measured |
+| RTX 5060 Ti, 16 GB, PCIe 4.0 x8 | **161 tok/s** | 188 tok/s | – | 18.1 s |
+| RTX 5070, 12 GB | **205 tok/s** | 246 tok/s | – | 12.6 s |
+| RTX 3060, 12 GB | **96 tok/s** | 98 tok/s | – | not measured |
 
-These come from before the last two improvements
-([the cards' finding](docs/findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
-Drafting up to seven tokens where they drafted two, code went from 322 to
-**391 tok/s** on an RTX 5070 Ti held to the 16 GB plan and from 79 to
-**96 tok/s** on an RTX 3060 12 GB
-([the new head](docs/findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
-With every piece of the prompt on INT8, an RTX 3090 gives a 16K prompt's first
-token in **2.60 s**, where it took 4.90 with the mixes at BF16
-([the RTX 3090's finding](docs/findings/2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md)).
+All requests' tokens together. The 12 and 16 GB profiles decode four requests at
+once. The cards were not all read on the same build:
+
+- **RTX 4090 and RTX 3090**: answers of 900 tokens about source files, greedy,
+  at a context of 131,072 tokens ([several requests at once](docs/findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md),
+  [one request on the RTX 3090](docs/findings/2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md)).
+  The RTX 3090's first token is with every piece of the prompt on INT8, its
+  default; a 16K prompt's comes in **2.60 s**
+  ([the RTX 3090's prompt](docs/findings/2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md)).
+- **RTX 5070 Ti and RTX 3060**: drafting up to seven tokens, their profiles'
+  default ([the new head](docs/findings/2026-12-14-qwen4-35b-a3bs-updated-mtp-head-and-its-draft-length.md)).
+- **RTX 5080, RTX 5070 and RTX 5060 Ti**: from before that, at two drafts, and
+  before 0.12.0's faster prompt read
+  ([the cards' finding](docs/findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)).
 
 ### Qwen3.8-27B
 

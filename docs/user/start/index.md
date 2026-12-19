@@ -54,8 +54,8 @@ You can add models of your own with an
     ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)).
   - *Ampere.* The RTX 3090 and the RTX 3090 Ti (8.6, 24 GB) are
     supported, on the 16 GB entries (the 27B, its uncensored variant, Swift
-    1.5). They load Qwen4-35B-A3B's trellis file too, checked on
-    an sm_86 card for correctness only.
+    1.5). They load Qwen4-35B-A3B's trellis file too, measured on
+    an RTX 3090.
   - *Ada.* The RTX 4090 (24 GB) and the 16 GB RTX 40 cards (RTX
     4060 Ti 16 GB, RTX 4080) are verified for correctness, on the same entries:
     the release's [sm_86 gate](../contributing/releases.md#the-sm_86-gate) (the
@@ -63,10 +63,10 @@ You can add models of your own with an
     an Ada Lovelace card (sm_89)
     ([the finding](../../findings/2026-11-08-sm86-gate-on-the-release-range.md)).
     The RTX 4090 and the 16 GB RTX 40 cards load Qwen4-35B-A3B's
-    trellis file too, measured on an RTX 3090 (not yet on an RTX 30 or RTX 40
-    card below 24 GB).
-  - *Reports from RTX 30 and RTX 40 cards.* The project has no such card; a
-    rented RTX 3090 measured Qwen4-35B-A3B's trellis file
+    trellis file too, measured on an RTX 4090 (not yet on a 16 GB RTX 40
+    card).
+  - *Reports from RTX 30 and RTX 40 cards.* The project has no such card;
+    a rented RTX 3090, RTX 4090 and RTX 3060 12 GB measured Qwen4-35B-A3B's trellis file
     ([its classes](../concepts/models-and-artifacts.md#qwen4-35b-a3b-on-each-card-class)). Reports from people who have one are collected
     on [issue #643](https://github.com/gpillon/ignis/issues/643), one comment
     per card: the speeds the guide quotes for these cards will come from them.

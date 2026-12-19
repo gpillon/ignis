@@ -111,8 +111,8 @@ The default: a 32 GB RTX 5090.
 Qwen4-35B-A3B runs here at a context of 1,048,576 tokens, with 8
 lanes, 2,048 tokens a prefill chunk and MTP at up to 7 draft tokens, a
 verified column priced at 0.2 of a round, as measured on the
-card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), and from
-0.12.1 a step of the head at 0.073, up to 32 rows a round
+card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), a
+step of the head at 0.073 and up to 32 rows a round
 ([the row budget](speculative-decoding.md#the-row-budget)), its
 DFlash2, where you name it, pricing its rounds at the times measured on the card
 (`spec.draft_round_costs: rtx5090`,
@@ -711,7 +711,7 @@ Why each:
 - **Qwen4-35B-A3B at the 5090's values, provisional.** Its column is what
   `rtx5090` gives it, but DFlash2's round costs measured on that card: its MTP
   head drafts up to 7 tokens at a column cost of 0.2 measured on the RTX
-  5090 and on 16 and 12 GB cards. From 0.12.1 its rounds go up to 32 rows,
+  5090 and on 16 and 12 GB cards. Its rounds go up to 32 rows,
   and an RTX 30 or RTX 40 card prices those at costs measured on an RTX 3090
   ([the row budget](speculative-decoding.md#the-row-budget)): eight requests
   write code twice as fast there, for 284 MiB more than at 8 rows. The other
@@ -724,9 +724,10 @@ Why each:
   100 keeps the context;
   [when a profile does not fit](#when-a-profile-does-not-fit)). That plan was
   read at 8 rows. An RTX 3090
-  loaded them with nothing adapted, a KV pool of 1,246,336 tokens, and wrote
-  code at 158 tokens a second alone, the first token of a 65,536-token prompt
-  in 20.0 s ([finding](../../findings/2026-12-09-qwen4-35b-a3bs-trellis-and-nvfp4-files-on-an-rtx-5070-and-an-rtx-5080.md)); the profile itself on an RTX 4090 is
+  loaded them with nothing adapted, a KV pool of 1,246,336 tokens, and on a later build
+  wrote code at 167 tokens a second alone
+  ([finding](../../findings/2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md)), the first token of a 65,536-token prompt
+  in 11.3 s ([finding](../../findings/2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md)); the profile itself on an RTX 4090 is
   still to be measured.
 
 ## When a profile does not fit

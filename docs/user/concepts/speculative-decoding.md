@@ -513,7 +513,7 @@ slower than no drafting
 `rtxpro6000`, `dgx-spark` and `rtx-24gb` turn it on as `rtx5090` does, at 8
 lanes, and `rtx-16gb` and `rtx-12gb` at 4 lanes and a row budget of 8 written
 out, which a window of 7 needs: at 5 rows it wrote what 4 drafts write
-([profiles](profiles.md#rtx-16gb)). From 0.12.1 the profiles price a step of
+([profiles](profiles.md#rtx-16gb)). The profiles price a step of
 the chain at 0.073 of a round of one row, its rounds being priced by their rows
 ([the head drafts as many as pay](#qwen4-35b-a3bs-two-drafters)), and the
 head takes up to 32 rows a round
@@ -609,11 +609,10 @@ verifies the number of drafts that pays over all their drafts together, within
 what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
 beside them lends the round its longer drafts. Past 8 rows a round's time
-takes a step that the cost of a column does not see: on the RTX 5090, from
-0.12.1, two requests at 3 drafts each (8 rows) take 8.5 ms a round and at 4
+takes a step that the cost of a column does not see: on the RTX 5090,
+two requests at 3 drafts each (8 rows) take 8.5 ms a round and at 4
 (10 rows) 9.8, three requests 7.9 ms at 1 draft and 10.3 at 2, and past the
-step a row costs less than within 8 (0.12.0 computes a round past 8 rows in
-launches of 8 rows, at about 1.6 times a round of 8)
+step a row costs less than within 8
 ([finding](../../findings/2026-12-18-qwen4-35b-a3bs-dflash2-rounds-on-the-rtx-5090-timed-again-with-a-round-past-8-rows-in-one-launch.md)).
 So on the `rtx5090` profile a round of one to four requests is priced at the
 time measured on that card for as many requests and drafts
@@ -624,11 +623,10 @@ read their dense matrices once past 8 rows
 ([the row budget](#the-row-budget)). Past 8 rows needs a row budget
 past 8: `--qwen435ba3b-spec-draft-rows 16` lets two requests sure of their
 drafts verify up to 7 each, three up to 4 and four up to 3, where 8 rows leave
-them 3, 1 and 1. Served on the RTX 5090 at 16 rows from 0.12.1, four requests
+them 3, 1 and 1. Served on the RTX 5090 at 16 rows, four requests
 writing code wrote 19 to 21% more tokens a second than at 8 rows and two
 requests the same to 5% more; on sampled text it wrote between 4.5% fewer (two
-requests) and 3% more. On 0.12.0, whose rounds past 8 rows take longer, 16
-rows wrote 3 to 12% fewer at two to four requests. The default stays 8 rows: one, three and five to eight requests were
+requests) and 3% more. The default stays 8 rows: one, three and five to eight requests were
 not served at 16. A request
 alone is priced so too: its first drafts cost the card a little more than the
 cost of a column says and its last ones less, so it may verify a draft fewer or
@@ -719,7 +717,7 @@ served four requests at once, it wrote 807 tokens a second against 770 with none
 and the head's 864
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)).
 A row budget of 16 lets the `rtx5090` profile's measured rounds give three and
-four requests up to 4 and 3 drafts each, where those pay; served, from 0.12.1
+four requests up to 4 and 3 drafts each, where those pay; served,
 four requests writing code were about a fifth faster than at the default 8. A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
 DFlash2 aside from three requests, at the price of at most 4 drafts a round for
 one request and 1 each for two, where 8 rows leave one request 7 and two
@@ -824,8 +822,8 @@ The quality does not move: the KLD against the BF16 model stays within the
 load that holds them in six bits (`--model-dense-six-bit`) are read 8 rows at a
 time, every row with speculation off's bits.
 
-**On an RTX 30 or RTX 40 card a round reads them once from 2 rows**, from
-0.12.1. Within 8 rows a round computes its dense matrices a row at a time,
+**On an RTX 30 or RTX 40 card a round reads them once from 2 rows.**
+Within 8 rows a round computes its dense matrices a row at a time,
 which on the RTX 5090 is the faster way for so few rows (a round of
 8 rows: 7.8 ms against 10.0 read once). On an RTX 30 or RTX 40 card it is the
 slower one: on an RTX 3090 with the trellis file a round of 2, 4 and 8 rows
@@ -857,7 +855,7 @@ past 8 (`--spec-draft-column-cost 0`), tokens a second for each request
 
 For one request the budget of 8 already holds every draft.
 
-**Qwen4-35B-A3B's MTP head takes 32 rows** from 0.12.1, unless the dense
+**Qwen4-35B-A3B's MTP head takes 32 rows**, unless the dense
 matrices are in six bits. Named by no one, its row budget is 32, and its draft length allots
 within them, past 8 rows only where the drafts pay for the round's price
 ([the head drafts as many as pay](#qwen4-35b-a3bs-two-drafters)); elsewhere,

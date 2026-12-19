@@ -335,10 +335,17 @@ writing code (up to 1,024 tokens, thinking off), four short answers at once
 
 | Card | Writing alone, tokens a second | Four at once, in all | First token, 8,192 / 65,536 tokens |
 |---|--:|--:|--:|
-| RTX 3090, 24 GB, PCIe 3.0 x16 | 158 | not measured | 2.3 s / 20.0 s |
+| RTX 3090, 24 GB | 167 | 450 | not measured / 11.3 s |
 | RTX 5080, 16 GB, PCIe 5.0 x16 | 311 | 405 | 1.0 s / 8.1 s |
 | RTX 5060 Ti, 16 GB, PCIe 4.0 x8 | 161 | 188 | 2.2 s / 18.1 s |
 | RTX 5070, 12 GB, PCIe 5.0 x8 | 205 | 246 | 1.5 s / 12.6 s |
+
+The RTX 3090's row is of a later build than the others': answers of 900 tokens
+about source files at a context of 131,072 tokens, where eight at once write
+604 ([finding](../../findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md),
+[finding](../../findings/2026-12-18-on-an-rtx-3090-a-qwen4-35b-a3b-verify-round-within-8-rows-is-faster-in-one-launch.md)),
+and the prompt with every product on INT8, a 16K one's first token in 2.60 s
+([finding](../../findings/2026-12-15-qwen4-35b-a3b-on-an-rtx-3090-with-every-int8-prompt-piece-rotated-and-the-dense-copies-made-by-each-call-the-first-token-47-percent-sooner-the-writing-held.md)).
 
 The MTP head pays alone on both small classes: against no drafting, the RTX
 5070 wrote 41% faster alone and 6% slower four at once, the RTX 5080 53%
