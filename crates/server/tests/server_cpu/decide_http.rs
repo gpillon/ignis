@@ -556,6 +556,46 @@ async fn qwen4_35b_a3b_answers_a_readout_and_a_constrained_decode_and_refuses_a_
     assert_eq!(compute.prefill_calls().len(), before, "refused before any prefill");
 }
 
+/// GitHub #1007: Flash-Next, whose program Qwen4-35B-A3B runs, answers what
+/// that model answers: the questions read from its logits, carrying the
+/// undetermined option's share under the server's default, and the ones
+/// drawn under a constraint, a `point` over an image by the digit chain. No
+/// head is calibrated on it, so a `locate` and a `point` or `box` asked of
+/// the heads are refused by their codes, before any prefill.
+#[tokio::test]
+async fn flash_next_answers_a_readout_and_a_constrained_decode_and_refuses_a_locate_and_the_heads() {
+    let compute = Arc::new(MockCompute::new());
+    let app = seeing_server(compute.clone()).with_family(ignis_core::compute::ModelFamily::FlashNext).app();
+    for path in ["/v1/decide", "/v1/systemone"] {
+        let (status, response) = post(&app, path, JEV_NOUL).await;
+        assert_eq!(status, 200, "{path}: {response}");
+        assert_eq!(response["answers"]["is_urgent"]["type"], "noul", "{path}: {response}");
+        assert!(response["answers"]["is_urgent"]["undetermined"].is_f64(), "{path}: hidden, the server's default: {response}");
+    }
+    for (body, id, kind) in [(JEV_CHOICE, "department", "choice"), (JEV_SCORE, "frustration", "score")] {
+        let (status, response) = decide(&app, body).await;
+        assert_eq!(status, 200, "{kind}: {response}");
+        assert_eq!(response["answers"][id]["type"], kind, "{response}");
+    }
+    let number = r#"{"state":"It failed 3 times.","model":"test-model","questions":{"n":{"type":"number","instructions":"How many times did it fail?","digits":2}}}"#;
+    let (status, response) = decide(&app, number).await;
+    assert_eq!((status, response["answers"]["n"]["type"].as_str()), (200, Some("number")), "{response}");
+    let point = point_over_image(640, 360, r#""where":{"type":"point","instructions":"the button"}"#);
+    let (status, response) = decide(&app, &point).await;
+    assert_eq!((status, response["answers"]["where"]["method"].as_str()), (200, Some("chain")), "{response}");
+
+    let before = compute.prefill_calls().len();
+    let locate = r#"{"state":"Grass is green.\nThe sky is blue.","model":"test-model","questions":{"q":{"type":"locate","instructions":"Which line says the sky is blue?"}}}"#;
+    let (status, response) = decide(&app, locate).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("locate_uncalibrated")), "{response}");
+    for kind in ["point", "box"] {
+        let body = point_over_image(640, 360, &format!(r#""where":{{"type":"{kind}","instructions":"the button","method":"head"}}"#));
+        let (status, response) = decide(&app, &body).await;
+        assert_eq!((status, response["error"]["code"].as_str()), (422, Some("pointing_head_unavailable")), "{kind}: {response}");
+    }
+    assert_eq!(compute.prefill_calls().len(), before, "refused before any prefill");
+}
+
 // ── a decision takes the Agent lane (spec 02's class, reached from here) ─
 
 #[tokio::test]

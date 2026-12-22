@@ -28,9 +28,9 @@ use super::Written;
 /// The tool's name, as its route's extension declares it.
 pub(crate) const TOOL: &str = "decide";
 
-/// What `instructions` say of the tool: when to use it, and that Flash-Next,
-/// which has no readouts, does not serve it.
-pub(crate) const INSTRUCTIONS: &str = "decide classifies or judges content with typed questions (yes/no, choice, score) read off the model; not on Flash-Next.";
+/// What `instructions` say of the tool: when to use it. Every text model
+/// serves it (GitHub #1007), so the line names none.
+pub(crate) const INSTRUCTIONS: &str = "decide classifies or judges content with typed questions (yes/no, choice, score, number) read off the model.";
 
 /// Call `decide` through `routes` with the arguments `written` holds,
 /// presenting `authorization`, the harness's own header.
@@ -159,11 +159,12 @@ mod tests {
     }
 
     /// Spec #656: `decide`'s line of `instructions` keeps within its share
-    /// of the 1 KB, and says which model does not serve the tool.
+    /// of the 1 KB; every text model serves the tool (GitHub #1007), so it
+    /// names none.
     #[test]
     fn the_instructions_line_keeps_within_its_share() {
         assert!(INSTRUCTIONS.len() <= 120, "{} bytes", INSTRUCTIONS.len());
-        assert!(INSTRUCTIONS.starts_with(TOOL) && INSTRUCTIONS.contains("Flash-Next"), "{INSTRUCTIONS}");
+        assert!(INSTRUCTIONS.starts_with(TOOL) && !INSTRUCTIONS.contains("Flash-Next"), "{INSTRUCTIONS}");
         assert_eq!(INSTRUCTIONS.lines().count(), 1);
     }
 

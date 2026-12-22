@@ -1097,11 +1097,12 @@ impl ModelFamily {
     }
 
     /// Whether the model serves `/v1/decide`'s readouts: the 27B, and
-    /// Qwen4-35B-A3B the ones read from its logits or drawn under a
-    /// constraint (GitHub #990), with no head calibrated for an attention
-    /// readout. Flash-Next serves none (GitHub #561).
+    /// Qwen4-35B-A3B (GitHub #990) and Flash-Next, whose program it runs
+    /// (GitHub #1007), the ones read from their logits or drawn under a
+    /// constraint, with no head calibrated for an attention readout (GitHub
+    /// #561).
     pub fn serves_readouts(self) -> bool {
-        matches!(self, ModelFamily::Qwen38_27b | ModelFamily::Qwen4_35bA3b)
+        matches!(self, ModelFamily::Qwen38_27b | ModelFamily::Qwen4_35bA3b | ModelFamily::FlashNext)
     }
 
     /// The speculative backends the model drafts with, its default first:
@@ -1798,18 +1799,19 @@ mod tests {
     }
 
     /// What each model can serve beyond text: Flash-Next takes images with
-    /// its vision companion's tower (GitHub #557, ADR 0087) but has no
-    /// readouts (spec flash-next/04, Out of Scope), and drafts with its own
-    /// MTP head (spec flash-next/07); the 27B drafts with DFlash2 by default
-    /// and with its own MTP head when a load chooses it (GitHub #623).
+    /// its vision companion's tower (GitHub #557, ADR 0087) and, since GitHub
+    /// #1007, the readouts its program hands over as Qwen4-35B-A3B's does,
+    /// and drafts with its own MTP head (spec flash-next/07); the 27B drafts
+    /// with DFlash2 by default and with its own MTP head when a load chooses
+    /// it (GitHub #623).
     #[test]
-    fn flash_next_takes_images_and_serves_no_readouts() {
+    fn flash_next_takes_images_and_serves_readouts() {
         let dense = ModelFamily::Qwen38_27b;
         assert!(dense.takes_images() && dense.serves_readouts());
         assert_eq!(dense.drafters(), [crate::SpeculativeBackend::Dflash2, crate::SpeculativeBackend::Mtp]);
         assert!(dense.drafts_with(crate::SpeculativeBackend::Mtp) && !dense.drafts_with(crate::SpeculativeBackend::VerifyOnly));
         let flash = ModelFamily::FlashNext;
-        assert!(flash.takes_images() && !flash.serves_readouts());
+        assert!(flash.takes_images() && flash.serves_readouts());
         assert_eq!(flash.drafters(), [crate::SpeculativeBackend::Mtp]);
         assert!(!flash.drafts_with(crate::SpeculativeBackend::Dflash2));
         // GitHub #806: its own head; GitHub #815: and its DFlash2 drafter, the head staying the default.

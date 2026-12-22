@@ -109,6 +109,9 @@ stream.
   ([the KV pool](../configuration/vram-and-kv-pool.md#the-kv-pool)).
 - The 258 and 427 tok/s are one run each on one server; the finding states
   its own conditions.
+- From 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer),
+  except a `locate` and a `point` or `box` read off the attention heads,
+  which stay the 27B's.
 
 ## Read more
 

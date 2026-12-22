@@ -388,3 +388,21 @@ async fn a_point_answered_by_the_heads_refuses_an_effort_and_one_by_the_chain_re
     assert_eq!(status, 200, "{response}");
     assert!(generated(&compute, 0), "the chain point reasoned first: {response}");
 }
+
+/// GitHub #1007: on Flash-Next's identity a reasoned decision is served as
+/// on the 27B's: the reasoning generates in a request of its own, and the
+/// answer is read after it by a readout that generates nothing.
+#[tokio::test]
+async fn on_flash_next_a_reasoned_readout_is_read_after_its_reasoning() {
+    let compute = Arc::new(MockCompute::new());
+    let reasoning = encode("the text says so</think>");
+    compute.script(0, &reasoning);
+    let app = server(compute.clone()).with_family(ignis_core::compute::ModelFamily::FlashNext).app();
+    let body = r#"{"state":"The payouts have failed for three days.","reasoning_effort":"medium","questions":{"q":{"type":"noul","instructions":"Is it urgent?"}}}"#;
+    let (status, response) = decide(&app, body).await;
+    assert_eq!((status, response["answers"]["q"]["type"].as_str()), (200, Some("noul")), "{response}");
+    assert!(generated(&compute, 0) && read_answers(&compute, 0).is_none(), "the reasoning generates and reads nothing");
+    assert_eq!(read_answers(&compute, 1), Some(2), "the answer is read by the noul's two answer tokens");
+    assert!(!generated(&compute, 1), "and the read generates nothing");
+    assert_eq!(response["usage"]["output_tokens_details"]["reasoning_tokens"], reasoning.len(), "{response}");
+}

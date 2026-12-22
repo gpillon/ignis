@@ -110,9 +110,9 @@ the stronger evidence.
   the model's first reading of the evidence.
 - The wire shape is a third party's, and the [Decisions](../api/decide.md) page
   says so.
-- The 27B answers every question. Qwen4-35B-A3B answers, from 0.12.2, all but
-  `locate` and a `point` or `box` read off the attention heads, and
-  Flash-Next none ([which models answer](../api/decide.md#which-models-answer)).
+- The 27B answers every question. Qwen4-35B-A3B and Flash-Next answer, from
+  0.12.2, all but `locate` and a `point` or `box` read off the attention heads
+  ([which models answer](../api/decide.md#which-models-answer)).
 
 ## Read more
 

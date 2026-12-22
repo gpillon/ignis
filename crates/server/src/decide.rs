@@ -2834,13 +2834,13 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
 
 `reasoning_effort`, on the request and on a question (the question's wins; `none` when neither says, whatever the server's thinking defaults for chat), asks for a **reasoned decision**: the question's model writes a reasoning first, at that effort, in a request of its own that holds a lane while it writes, and its answer is then read exactly as an unreasoned one is, at the position after the reasoning's close and the answer's opening -- from the logits for a `noul`, `choice` or `score`, under the forced opening and its schedule for a `number`, `scalar` or a `point` or `box` by the chain -- never parsed from the text. The values are the ones chat completions takes for the loaded model, rounded to one its template takes as there. A reasoning still open at `decide.thinking_budget` tokens is closed for the model, with the close chat completions forces at a thinking budget, and read all the same. Each question reasons on its own. The reasoning's tokens are in `usage.output_tokens` and `usage.output_tokens_details.reasoning_tokens`, the tokens the server fed after it in `usage.input_tokens`, and its text comes back as each answer's `reasoning_content` when `include_reasoning` is `true`. A `locate`, and a `point` or `box` answered by the heads, refuse an effort for now (`reasoning_not_served`). `enable_thinking: true`, or thinking turned on through `chat_template_kwargs`, is refused rather than ignored (`thinking_unsupported`): a decision's prompt ends exactly where its answer is read, and only `reasoning_effort` closes a reasoning before that position.
 
-`model` is read as on chat completions: another model the server lists (`--switch-known-models`) switches the server to it before the decision is evaluated, unless `--switch-allow-implicit false` -- so naming the 27B on a Qwen3.8-Flash-Next load, which serves no `/v1/decide`, moves the server back to the model that does. During the switch every other request is refused `503 model_switching`; a switch that does not land refuses the decision `model_switch_failed`.
+`model` is read as on chat completions: another model the server lists (`--switch-known-models`) switches the server to it before the decision is evaluated, unless `--switch-allow-implicit false` -- so naming the 27B on a Qwen3.8-Flash-Next load moves the server to the 27B, whose answers are its own. During the switch every other request is refused `503 model_switching`; a switch that does not land refuses the decision `model_switch_failed`.
 
 `POST /v1/systemone` is the same handler under Jev's name.",
     request_body = DecideRequest,
     responses(
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
-        (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`): Qwen3.8-Flash-Next has no readouts.", body = crate::api::ApiError),
+        (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`), naming it: a model with no readouts. Every text model has them: the 27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
         (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` (`undetermined_not_served`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `locate` or on a `point` or `box` answered by the heads (`reasoning_not_served`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
@@ -2854,7 +2854,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
     // them as the harness wrote them (`crate::connector::decide`).
     extensions(("x-ignis-tool" = json!({
         "name": crate::connector::decide::TOOL,
-        "description": "Use it to classify or judge content: typed questions about it (yes/no, a choice, a score, a number) answered by reading the model, not by generating, or after a short reasoning when asked (reasoning_effort). Served by the 27B and Qwen4-35B-A3B: on Flash-Next the server answers model_unsupported.",
+        "description": "Use it to classify or judge content: typed questions about it (yes/no, a choice, a score, a number) answered by reading the model, not by generating, or after a short reasoning when asked (reasoning_effort). Served by every text model: the 27B, Qwen4-35B-A3B and Flash-Next.",
         "read_only": false,
         "destructive": false,
         "input": {
@@ -2904,9 +2904,9 @@ pub async fn decide(
         }
     }
     // A `model` naming another known model switches to it first (spec
-    // model-switch/01 §Implicit switch) — ahead of the Flash-Next refusal
-    // below, so a decision naming the 27B on a Flash-Next load moves the
-    // server to the model that serves it. A model it may not switch to meets
+    // model-switch/01 §Implicit switch) — ahead of the refusal of a model
+    // with no readouts below, so a decision naming the 27B on a Flash-Next
+    // load is the 27B's to answer. A model it may not switch to meets
     // the `model_not_found` refusal in `serve`, as before.
     let named = body.as_ref().ok().and_then(|request| request.0.model.clone());
     let named = crate::api::split_model_lane(named).0;
@@ -2960,8 +2960,9 @@ pub async fn decide(
             format!("`model` names {:?}, and this engine serves {:?}", named.unwrap_or_default(), server.active().model_id()),
         ));
     }
-    // Flash-Next has no readouts (spec flash-next/04): the endpoint is not
-    // served at all, whatever the body says, and the 400 names the model.
+    // A model with no readouts is not served at all, whatever the body
+    // says, and the 400 names the model. Every text model has them since
+    // GitHub #1007, Flash-Next the last (spec flash-next/04 left it out).
     if !server.active().family.serves_readouts() {
         return crate::api::error_response(
             axum::http::StatusCode::BAD_REQUEST,

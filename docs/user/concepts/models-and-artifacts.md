@@ -202,6 +202,12 @@ the machine it needs.
   sit in host RAM and an image is encoded in the prefill scratch the text
   already reserves, so a vision load keeps the expert cache of a text-only one
   ([Flash-Next's vision](../configuration/vision.md#flash-next)).
+- **Decisions**: from 0.12.2 it answers
+  [`/v1/decide`](../api/decide.md#which-models-answer) as Qwen4-35B-A3B
+  does, whose program it runs: the questions read from its logits and the
+  ones drawn under a constraint, not a `locate` nor a `point` or `box` read
+  off the attention heads (0.12.1 answers `model_unsupported` to every
+  decision).
 
 Because the two layouts differ so much, a few knobs exist for one family only.
 A field only one family takes is refused at start when set for the other, and

@@ -1,8 +1,7 @@
 //! A server over a mock engine reporting Flash-Next's identity (spec
 //! flash-next/04, GitHub #302): with no `--model-id`, it is served under
-//! Flash-Next's own id, text is served, and a request for what Flash-Next
-//! does not have -- a `/v1/decide` readout -- is a 400 naming the model,
-//! never a silent degradation. An image is Flash-Next's to take since GitHub
+//! Flash-Next's own id, text is served, and `/v1/decide` is its to answer
+//! since GitHub #1007. An image is Flash-Next's to take since GitHub
 //! #557 (ADR 0087): with vision on it is served on both APIs, and with
 //! vision off it is refused as on the 27B. The 27B's refusals are unchanged.
 //! Over the real axum router, CPU-only (ADR 0006).
@@ -103,13 +102,6 @@ fn image_message() -> Value {
     }])
 }
 
-fn assert_names_flash_next(status: u16, body: &Value, code: &str) {
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(body["error"]["code"], code, "{body}");
-    let message = body["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("Qwen3.8-Flash-Next"), "the refusal names the model: {body}");
-}
-
 #[tokio::test]
 async fn an_unnamed_flash_next_load_is_listed_under_its_own_id() {
     let (status, body) = send(&flash_next(), "GET", "/v1/models", None).await;
@@ -181,15 +173,17 @@ async fn a_flash_next_load_with_vision_answers_an_image_on_both_apis() {
     assert!(chat_tokens > 4, "the image's placeholders are counted: {chat_tokens}");
 }
 
+/// GitHub #1007: `/v1/decide` is Flash-Next's to answer, on both routes. The
+/// placeholder template names no answers, so the question is what is
+/// refused here, past the model's check; `decide_http.rs` reads the answers.
 #[tokio::test]
-async fn decide_is_refused_naming_flash_next() {
-    let decide = json!({
-        "model": FLASH_NEXT,
-        "context": "The sky is blue.",
-        "questions": [{ "id": "q", "kind": "boolean", "instructions": "Is the sky blue?" }]
-    });
-    let (status, body) = send(&flash_next(), "POST", "/v1/decide", Some(decide)).await;
-    assert_names_flash_next(status, &body, "model_unsupported");
+async fn a_decision_is_past_the_models_check() {
+    let question = json!({ "type": "noul", "instructions": "Is the sky blue?" });
+    let decide = json!({ "model": FLASH_NEXT, "state": "The sky is blue.", "questions": { "q": question } });
+    for path in ["/v1/decide", "/v1/systemone"] {
+        let (status, body) = send(&flash_next(), "POST", path, Some(decide.clone())).await;
+        assert_eq!((status, &body["error"]["code"]), (422, &json!("alphabet_exhausted")), "{path}: {body}");
+    }
 }
 
 /// The 27B's refusal of an image on a load without vision says what it

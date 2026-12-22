@@ -8,8 +8,8 @@
 //! `include_reasoning`, a decision that is the route's own, read
 //! over the keys in the order the harness wrote them, a `model` or another
 //! thinking field refused
-//! before anything runs, and on Flash-Next the server's own
-//! `model_unsupported` as the tool's error. The bodies here are text, never
+//! before anything runs, and the decision answered on each text model
+//! (GitHub #990, #1007). The bodies here are text, never
 //! a `serde_json::Value`, whose object sorts its keys in this build.
 
 use std::sync::Arc;
@@ -374,47 +374,33 @@ async fn the_tool_takes_a_reasoning_effort_and_returns_the_reasoning_when_asked(
     assert_eq!(prefilled(&compute), through_the_tool);
 }
 
-// ── Flash-Next ───────────────────────────────────────────────────────────
+// ── Flash-Next and Qwen4-35B-A3B ─────────────────────────────────────────
 
-/// Spec #656: on Flash-Next, which has no readouts, the route's own
-/// `400 model_unsupported` is the tool's error, the server's JSON as a
-/// client reads it, and nothing runs.
+/// GitHub #990, #1007: on Qwen4-35B-A3B and on Flash-Next, whose program it
+/// runs, the tool answers as the route does.
 #[tokio::test]
-async fn on_flash_next_the_tool_answers_the_servers_model_unsupported() {
-    let (app, compute) = server(ModelFamily::FlashNext);
-    let result = decide(&app, WRITTEN).await;
-    assert_eq!(result["isError"], true, "{result}");
-    let error = text_of(&result);
-    let (status, body) = direct(&app, WRITTEN).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error, String::from_utf8_lossy(&body));
-    let error: Value = serde_json::from_str(&error).unwrap();
-    assert_eq!(error["error"]["code"], "model_unsupported", "{error}");
-    assert!(prefilled(&compute).is_empty());
-}
-
-/// GitHub #990: on Qwen4-35B-A3B the tool answers as the route does.
-#[tokio::test]
-async fn on_qwen4_35b_a3b_the_tool_answers_the_decision() {
-    let (app, compute) = server(ModelFamily::Qwen4_35bA3b);
-    let result = decide(&app, WRITTEN).await;
-    assert_ne!(result["isError"], true, "{result}");
-    let answer: Value = serde_json::from_str(&text_of(&result)).unwrap();
-    assert_eq!(answer["answers"]["which"]["type"], "choice", "{answer}");
-    assert!(!prefilled(&compute).is_empty(), "the decision reached the engine");
+async fn on_qwen4_35b_a3b_and_flash_next_the_tool_answers_the_decision() {
+    for family in [ModelFamily::Qwen4_35bA3b, ModelFamily::FlashNext] {
+        let (app, compute) = server(family);
+        let result = decide(&app, WRITTEN).await;
+        assert_ne!(result["isError"], true, "{family:?}: {result}");
+        let answer: Value = serde_json::from_str(&text_of(&result)).unwrap();
+        assert_eq!(answer["answers"]["which"]["type"], "choice", "{family:?}: {answer}");
+        assert!(!prefilled(&compute).is_empty(), "{family:?}: the decision reached the engine");
+    }
 }
 
 // ── instructions ─────────────────────────────────────────────────────────
 
-/// Spec #656: `instructions` say in one line when to use `decide`, and that
-/// Flash-Next does not serve it (GitHub #990: Qwen4-35B-A3B does).
+/// Spec #656: `instructions` say in one line when to use `decide`; since
+/// every text model serves it (GitHub #1007), they name none.
 #[tokio::test]
-async fn the_instructions_say_when_to_use_decide_and_that_flash_next_does_not_serve_it() {
+async fn the_instructions_say_when_to_use_decide_and_name_no_model() {
     let (app, _) = server(ModelFamily::Qwen38_27b);
     let params = format!(r#"{{"protocolVersion":"{PROTOCOL}","capabilities":{{}},"clientInfo":{{"name":"a-harness","version":"1.0"}}}}"#);
     let result = rpc(&app, "initialize", &params).await;
     let instructions = result["instructions"].as_str().expect("instructions");
     let line = instructions.lines().find(|line| line.starts_with("decide")).expect("decide's line");
-    assert!(line.contains("Flash-Next"), "{line}");
+    assert!(!["27B", "Qwen4", "Flash-Next"].iter().any(|model| line.contains(model)), "{line}");
     assert!(line.len() <= 120, "{} bytes: {line}", line.len());
 }

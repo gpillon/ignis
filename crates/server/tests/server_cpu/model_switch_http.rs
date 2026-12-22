@@ -439,20 +439,21 @@ async fn a_continuation_continues_its_own_stream_after_responses_on_other_stream
     }
 }
 
-/// `/v1/decide` pulls a switch too, ahead of the refusal a Flash-Next load
-/// gives every decision: naming the 27B there moves the server back to the
-/// model that serves it.
+/// `/v1/decide` pulls a switch too, before the decision is evaluated:
+/// naming the 27B on a Flash-Next load, which answers a decision itself
+/// since GitHub #1007, moves the server to the 27B.
 #[tokio::test]
-async fn a_decision_naming_a_known_model_switches_first_even_from_a_load_that_serves_none() {
+async fn a_decision_naming_a_known_model_switches_first() {
     let loader = MockLoader::new();
     let start = loader.model("mock-fn").with_family(ignis_core::compute::ModelFamily::FlashNext);
     let known = ["mock-fn", "mock-a"].iter().map(|id| (id.to_string(), switch_support::source(id).artifact)).collect();
     let server = Server::from_active(start)
         .with_switcher(Switcher::new(Arc::clone(&loader) as _, PATIENT).with_known_models(known));
     let app = server.app();
-    let (status, _, refused) = send(&app, Method::POST, "/v1/decide", Some(decision("mock-fn"))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "the loaded Flash-Next serves no decision: {refused}");
-    assert_eq!(refused["error"]["code"], "model_unsupported");
+    let (status, _, own) = send(&app, Method::POST, "/v1/decide", Some(decision("mock-fn"))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the loaded Flash-Next takes it, past the model checks: {own}");
+    assert_ne!(own["error"]["code"], "model_unsupported", "{own}");
+    assert!(loader.loads().is_empty(), "naming the loaded model switches nothing");
 
     let (status, _, answered) = send(&app, Method::POST, "/v1/decide", Some(decision("mock-a@interactive"))).await;
     assert_eq!(server.active().model_id(), "mock-a", "{answered}");

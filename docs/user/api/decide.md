@@ -100,22 +100,21 @@ answer.
 |---|---|
 | Qwen3.8-27B | every question |
 | Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image |
-| Qwen3.8-Flash-Next | none: `400 model_unsupported`, naming the model |
+| Qwen3.8-Flash-Next, from 0.12.2 | the same as Qwen4-35B-A3B, whose program it runs |
 
-On Qwen4-35B-A3B no attention head is calibrated, so a `locate` is refused
-with `422 locate_uncalibrated` and a `point` or `box` asked with
-`"method": "head"` with `422 pointing_head_unavailable`; a `point` with no
-`method` is answered by the digit chain, a prefill and a round per token after
-the first.
-0.12.1 answers `model_unsupported` to every decision on this model.
+On Qwen4-35B-A3B and Flash-Next no attention head is calibrated, so a
+`locate` is refused with `422 locate_uncalibrated` and a `point` or `box`
+asked with `"method": "head"` with `422 pointing_head_unavailable`; a `point`
+with no `method` is answered by the digit chain, a prefill and a round per
+token after the first.
+0.12.1 answers `model_unsupported` to every decision on these two models.
 
-Its answers are not the 27B's. On the 144 authored decisions the 27B reads
-139 right, Qwen4-35B-A3B's trellis file reads 128 and its NVFP4 file 130; its
-declared options hold the answer mass as the 27B's do, and a decision takes
-33 to 42 ms on an RTX 5090
+Each model's answers are its own. On the 144 authored decisions the 27B
+reads 139 right, Qwen4-35B-A3B's trellis file reads 128 and its NVFP4 file
+130; its declared options hold the answer mass as the 27B's do, and a
+decision takes 33 to 42 ms on an RTX 5090
 ([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
-A threshold on `confidence` tuned on one model is measured again on the
-other.
+A threshold on `confidence` tuned on one model is measured again on another.
 
 ## When the evidence does not settle the question
 
