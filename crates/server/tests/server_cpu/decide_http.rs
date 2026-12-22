@@ -819,12 +819,52 @@ async fn the_opening_literal_is_prefilled_and_the_separator_is_forced() {
     );
     assert_eq!(
         compute.decode_calls().len(),
-        2,
-        "and only the digits cost rounds: two digits, two rounds, the last of \
-         which carries no set"
+        1,
+        "and only the digits cost rounds: two digits, the prefill drawing the \
+         first and one round the second (GitHub #996)"
     );
     assert_eq!(response["answers"]["depth"]["digits"].as_array().unwrap().len(), 2);
     assert_eq!(response["usage"]["output_tokens"], 2);
+}
+
+/// GitHub #996: a constrained decode asks for no round past the one that
+/// draws its last token. The prefill draws the first token and each round
+/// one more under its step's set; the round after the last draw held no set,
+/// and on a load with a drafter the leaf ran it as a verify round, drafting
+/// for a token nobody reads. The mock commits runs here, as a load with a
+/// drafter does.
+#[tokio::test]
+async fn a_constrained_decode_asks_for_no_round_past_its_last_draw() {
+    use support::media::{data_uri, png};
+
+    let number = r#"{"state":"The queue is backing up.",
+        "questions":{"depth":{"type":"number","instructions":"How many items are waiting?"}}}"#
+        .to_owned();
+    let point = format!(
+        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],
+            "questions":{{"where":{{"type":"point","instructions":"click the blue button"}}}}}}"#,
+        data_uri(&png(64, 64))
+    );
+    // Three digits; three, the five tokens of `,"y":`, three.
+    for (kind, body, tokens) in [("number", number, 3usize), ("point", point, 11)] {
+        let compute = Arc::new(MockCompute::with_runs(&[4]));
+        let (status, response) = decide(&seeing_server(compute.clone()).app(), &body).await;
+        assert_eq!(status, 200, "{kind}: {response}");
+        assert_eq!(response["usage"]["output_tokens"], tokens, "{kind}: {response}");
+
+        let rounds: Vec<_> = compute.decode_calls().into_iter().flatten().collect();
+        assert!(
+            rounds.iter().all(|job| job.permitted.is_some()),
+            "{kind}: every round draws under its step's set; one with none is the round past the \
+             last draw: {:?}",
+            rounds.iter().map(|job| job.permitted.as_deref().map(<[TokenId]>::len)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            rounds.len(),
+            tokens - 1,
+            "{kind}: the prefill draws the first of {tokens} tokens and each round one more"
+        );
+    }
 }
 
 /// A `box` is four numbers over one prefill, not four questions.

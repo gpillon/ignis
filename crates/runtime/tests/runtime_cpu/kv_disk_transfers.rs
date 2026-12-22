@@ -287,6 +287,7 @@ fn refused(rig: &Rig) {
             permitted: None,
             reasoning_close: None,
             anchor_emitted: false,
+            emits_draw: false,
             checked: false,
         }])
         .is_err(),
@@ -399,6 +400,7 @@ fn a_file_saved_at_the_profiles_context_is_read_or_refused_by_name_at_an_adapted
                 permitted: None,
                 reasoning_close: None,
                 anchor_emitted: false,
+                emits_draw: false,
                 checked: false,
             };
             assert!(resuming.compute.decode_step(&[job]).is_err(), "and no sequence was handed back for the request");

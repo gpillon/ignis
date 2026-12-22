@@ -130,6 +130,7 @@ fn an_mtp_leaf_drafts_inside_the_round_and_reports_each_rounds_counters_per_posi
                     permitted: None,
                     reasoning_close: None,
                     anchor_emitted,
+                    emits_draw: false,
                     checked: false,
                 }])
                 .unwrap_or_else(|e| panic!("decode_step: {e}"));

@@ -69,6 +69,7 @@ fn decode_job(permitted: Option<ignis_core::constrained::PermittedSet>) -> Decod
         permitted,
         reasoning_close: None,
         anchor_emitted: false,
+        emits_draw: false,
         checked: false,
     }
 }
@@ -529,6 +530,42 @@ mod terminator {
              usage.output_tokens"
         );
         assert_eq!(reason, FinishReason::Stop);
+    }
+
+    /// GitHub #996: and it ends on the round that drew it. The round after,
+    /// which would only emit the terminator and draw for nobody, is never
+    /// asked for: one digit by the prefill, the terminator by one round.
+    #[test]
+    fn a_run_that_drew_its_terminator_asks_for_no_further_round() {
+        let schedule = Schedule::new(vec![vec![10, 11, 12], vec![END], vec![30], vec![40]])
+            .expect("four legal steps")
+            .ending_on(END)
+            .expect("the terminator is permitted somewhere");
+        let compute = Arc::new(MockCompute::with_runs(&[4]));
+        let mut sched = ConcreteScheduler::with_config(
+            SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },
+            compute.clone(),
+        );
+        sched.submit(request(schedule), RequestClass::Agent).expect("admitted");
+        let mut tokens = Vec::new();
+        let mut ticks = 0;
+        while !sched.is_idle() {
+            for event in sched.advance() {
+                if let SchedEvent::Token { token, .. } = event {
+                    tokens.push(token);
+                }
+            }
+            ticks += 1;
+            assert!(ticks < 200, "the engine never went idle");
+        }
+        assert_eq!(tokens.len(), 2, "{tokens:?}");
+        assert_eq!(tokens[1], END);
+        let rounds: Vec<_> = compute.decode_calls().into_iter().flatten().collect();
+        assert_eq!(
+            rounds.iter().map(|job| job.permitted.as_deref().map(<[TokenId]>::to_vec)).collect::<Vec<_>>(),
+            vec![Some(vec![END])],
+            "one round, the one that drew the terminator under its step's set"
+        );
     }
 
     /// Without the terminator the very same steps run to the end — so the
