@@ -150,6 +150,30 @@ pub fn number_system(digits: u32) -> String {
     )
 }
 
+/// [`number_system`] offering **"no value"** (GitHub #1001): the answer may
+/// be `null` where the evidence does not give the number, and a count of
+/// things the evidence says are not there is 0, not `null`. A sentence of its
+/// own and not the undetermined option's wording, which describes one more
+/// option in a list, and a number lists none. Both are said **before** the
+/// reply's form, so
+/// the form and its alignment clause stay the text's last sentence, as in
+/// [`number_system`]: said after it, on the 27B, "3 apples" in a two-digit
+/// field came back 30, the alignment #254 settled chosen again
+/// (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`).
+pub fn number_system_offering_no_value(digits: u32) -> String {
+    let max = scale(digits);
+    format!(
+        "Apply the supplied instruction to the supplied evidence and answer with a single whole \
+         number from 0 to {max}, or with null if the evidence does not give that number; a count \
+         of things the evidence says are not there is the number 0, not null. Reply with only a \
+         JSON object of \
+         the form {{\"value\":{}}} or {{\"value\":null}}, {} digits, right-aligned and padded on the \
+         left with zeros.",
+        "N".repeat(digits as usize),
+        spelled(digits)
+    )
+}
+
 /// The largest value `digits` digits can carry: the scale the prompt
 /// declares, and the divisor a pixel reading is scaled by.
 pub fn scale(digits: u32) -> u64 {
@@ -481,6 +505,20 @@ mod tests {
     /// end to pad. So it is pinned the way `point_system`'s text is pinned,
     /// at every width, because a reword that dropped it would put the
     /// endpoint back to answering 300 for a truth of 3 with nothing failing.
+    /// GitHub #1001: offering "no value" keeps the alignment clause, and
+    /// keeps it the last thing the text says, at every width; zero stays a
+    /// number.
+    #[test]
+    fn a_number_offering_no_value_still_ends_on_which_end_to_pad() {
+        for digits in DIGITS {
+            let text = number_system_offering_no_value(digits);
+            assert!(text.ends_with("right-aligned and padded on the left with zeros."), "{digits} digits: {text}");
+            assert!(text.contains("or with null if the evidence does not give that number"), "{text}");
+            assert!(text.contains("is the number 0, not null"), "{text}");
+            assert!(text.contains(&format!("0 to {}", scale(digits))), "{text}");
+        }
+    }
+
     #[test]
     fn every_width_tells_the_model_which_end_to_pad() {
         for digits in DIGITS {
@@ -525,6 +563,7 @@ mod tests {
         let draw = |digit: usize, probability: f32| Draw {
             token: plan.digit_tokens[digit],
             probability,
+            measured: None,
         };
         // 7, 6, 7 — the measured `large` scene's x axis.
         let drawn = [draw(7, 0.993), draw(6, 0.981), draw(7, 0.574)];
@@ -550,6 +589,7 @@ mod tests {
         let draw = |digit: usize, probability: f32| Draw {
             token: plan.digit_tokens[digit],
             probability,
+            measured: None,
         };
         // `3` right-aligned in a three-digit field, with the hundreds zero
         // at the probability a live server actually reported for it.
@@ -595,8 +635,8 @@ mod tests {
     fn a_leading_zero_on_a_point_is_a_digit_and_keeps_its_uncertainty() {
         let plan = plan(POINT_LAYOUT, 3, &per_character).expect("a plan");
         assert!(!plan.left_padded, "point_system asks for a scale, not a padded field");
-        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p };
-        let literal = |token: TokenId| Draw { token, probability: 1.0 };
+        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p, measured: None };
+        let literal = |token: TokenId| Draw { token, probability: 1.0, measured: None };
         let separator: Vec<Draw> = per_character(",\"y\":")
             .expect("the literal")
             .into_iter()
@@ -622,10 +662,10 @@ mod tests {
         // that swallowed those would read a literal's token as a digit and
         // fail, which is what the ranges are for.
         let plan = plan(POINT_LAYOUT, 2, &per_character).expect("a plan");
-        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p };
+        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p, measured: None };
         let mut drawn = vec![digit(3, 1.0), digit(1, 1.0)];
         for step in &plan.schedule.steps()[plan.axes[0].digits.end..plan.axes[1].digits.start] {
-            drawn.push(Draw { token: step[0], probability: 1.0 });
+            drawn.push(Draw { token: step[0], probability: 1.0, measured: None });
         }
         drawn.extend([digit(2, 1.0), digit(4, 0.5)]);
         let readings = read(&plan, &drawn).expect("the literal's draws are skipped");

@@ -402,8 +402,8 @@ make stop
   probable level, the number (a count of zero must read 0), a `point` inside its
   object, a `box` over it. `unsettled >line` is the twins whose evidence lacks
   the detail with an undetermined share over the line, and `no value`, under
-  `answer`, those the option won (a `choice` with no option, a number with no
-  value). `errors` is questions the engine answered with an `error`, counted
+  `answer`, those the option won (a `choice` with no option, a number, a scalar
+  or a point with no value: `null` in its `number`, `value` or `pixels`). `errors` is questions the engine answered with an `error`, counted
   wrong. `ms` is the whole request as the client sees it, after one
   unmeasured decision that warms the load; `out tokens` is `usage.output_tokens`
   (0 on a readout, the digits on a constrained decode, the reasoning under an
@@ -414,12 +414,15 @@ make stop
 - **Reading the confidence.** Per set, every answer by its confidence: the
   `choice`'s `confidence`, the larger of a `noul`'s yes and no, the `score`'s top
   level's share, or the product of a constrained decode's digit probabilities
-  (a head reading's `region.share`); `>=0.9 (wrong)` is how many answers were
+  (a head reading's `region.share`), times what "no value" left of its first
+  step where it carries a share, and that share where it gave no value (GitHub
+  #1001); `>=0.9 (wrong)` is how many answers were
   that sure and how many of them wrong. The twins count both evidences, so an
   answer the evidence does not support is a wrong one at its confidence.
 - **Not a figure.** A question refused by a code that says the server does not
-  serve it (`undetermined_not_served` for a `number`, `scalar`, `point` or
-  `box` under `hidden` or `answer` until #1001, `thinking_unsupported` for an
+  serve it (`undetermined_unnameable` for a `number`, `scalar`, `point` or
+  `box` under `hidden` or `answer` on a model whose tokenizer splits `null`,
+  `thinking_unsupported` for an
   effort on a server without #1002, `reasoning_not_served` for an effort on a
   `point` or `box` the heads answer (the 27B's `point` by default),
   `reasoning_effort_unsupported`, `media_unsupported` or `vision_disabled` for

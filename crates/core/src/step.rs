@@ -69,6 +69,13 @@ pub(crate) mod ffi {
         /// 1 are the model's own share, the leaf's arithmetic before the
         /// field existed.
         pub permitted_temperature: f32,
+        /// GitHub #1001: the token whose share of the permitted set and
+        /// itself a prefill's constrained draw writes to
+        /// `out_measured_share`; read only beside that pointer.
+        pub measured_token: i32,
+        /// GitHub #1001: where that share goes, or null: nothing read or
+        /// written, the leaf as before. A decode round never reads it.
+        pub out_measured_share: *mut f32,
     }
 
     /// `IGNIS_MAX_PERMITTED_TOKENS` (GitHub #242): the most ids one lane's
@@ -291,6 +298,8 @@ const GREEDY: ffi::IgnisSamplingParams = ffi::IgnisSamplingParams {
     permitted_ids: std::ptr::null(),
     reasoning_close_id: -1,
     permitted_temperature: 1.0,
+    measured_token: -1,
+    out_measured_share: std::ptr::null_mut(),
 };
 
 /// A sequence's real sampling parameters for one program-layer call (P3-03,
@@ -349,6 +358,9 @@ impl SamplingParams {
             // GitHub #1004: and a set's temperature rides the set
             // (`LaneDraw`).
             permitted_temperature: 1.0,
+            // GitHub #1001: and so does its measured token.
+            measured_token: -1,
+            out_measured_share: std::ptr::null_mut(),
         }
     }
 }
@@ -438,6 +450,12 @@ pub struct LaneDraw<'a> {
     /// is read at (GitHub #1004), never the draw's own: 1 is the model's
     /// share, as the leaf always computed it.
     pub permitted_temperature: f32,
+    /// The **measured token** (GitHub #1001): a constrained decode's "no
+    /// value", whose share of `permitted` and itself a prefill's draw
+    /// reports beside its own ([`SpanDraw::measured`]), whether or not
+    /// `permitted` names it. Only a prefill's draw with a set reads it; a
+    /// round refuses one.
+    pub measured: Option<i32>,
 }
 
 impl LaneDraw<'_> {
@@ -448,13 +466,35 @@ impl LaneDraw<'_> {
             permitted: &[],
             redirect: Redirect::NONE,
             permitted_temperature: 1.0,
+            measured: None,
         }
     }
 
+    /// A round's lane: a measured token is refused, since only a prefill's
+    /// draw reads one.
     fn to_ffi(self, what: &str) -> Result<ffi::IgnisSamplingParams, String> {
+        if self.measured.is_some() {
+            return Err(format!("{what}: a measured token is read by a prefill's draw alone"));
+        }
+        self.params(what)
+    }
+
+    fn params(self, what: &str) -> Result<ffi::IgnisSamplingParams, String> {
         Ok(ffi::IgnisSamplingParams {
             permitted_temperature: self.permitted_temperature,
             ..self.redirect.arm(permitted_params(what, self.sampling, self.permitted)?)
+        })
+    }
+
+    /// A prefill's draw (GitHub #1001): its measured token, when it has one
+    /// and a set, is armed to write its share into `share`, which the leaf
+    /// fills during the call. Whether it was armed.
+    fn to_prefill_ffi(self, what: &str, share: &mut f32) -> Result<(ffi::IgnisSamplingParams, bool), String> {
+        let measured = self.measured.filter(|_| !self.permitted.is_empty());
+        let params = self.params(what)?;
+        Ok(match measured {
+            None => (params, false),
+            Some(token) => (ffi::IgnisSamplingParams { measured_token: token, out_measured_share: share, ..params }, true),
         })
     }
 }
@@ -465,6 +505,9 @@ impl LaneDraw<'_> {
 pub struct SpanDraw {
     /// The draw's probability within its permitted set, 0 without one.
     pub probability: f32,
+    /// The share its measured token held (GitHub #1001,
+    /// [`LaneDraw::measured`]), `None` when it measured none.
+    pub measured: Option<f32>,
     /// Whether the leaf redirected it: the pending token is the redirect's
     /// `</think>` in place of a stop id the span drew.
     pub redirected: bool,
@@ -1202,7 +1245,8 @@ pub fn prefill_program_draw(
     draw: LaneDraw<'_>,
     out_logits: Option<&mut [f32]>,
 ) -> Result<SpanDraw, String> {
-    let params = draw.to_ffi("prefill_program_draw")?;
+    let mut share = f32::NAN;
+    let (params, measures) = draw.to_prefill_ffi("prefill_program_draw", &mut share)?;
     let mut probability = 0f32;
     let mut redirected = 0i32;
     let options = ffi::IgnisPrefillOptions {
@@ -1236,6 +1280,7 @@ pub fn prefill_program_draw(
     }
     Ok(SpanDraw {
         probability,
+        measured: measures.then_some(share),
         redirected: redirected == 1,
     })
 }
@@ -1525,7 +1570,7 @@ pub fn prefill_flash_next(
         false,
         0,
         0,
-        LaneDraw { sampling, permitted, redirect, permitted_temperature: 1.0 },
+        LaneDraw { sampling, permitted, redirect, permitted_temperature: 1.0, measured: None },
         rows,
         span,
         out_span_logits,
@@ -1666,7 +1711,8 @@ fn prefill_span_call(
     if let Some(span) = span {
         arm_multimodal("prefill_flash_next", &mut options, span, token_ids.len())?;
     }
-    let params = draw.to_ffi("prefill_flash_next")?;
+    let mut share = f32::NAN;
+    let (params, measures) = draw.to_prefill_ffi("prefill_flash_next", &mut share)?;
     let logits = match out_logits {
         Some(row) => row.as_mut_ptr(),
         None => std::ptr::null_mut(),
@@ -1703,6 +1749,7 @@ fn prefill_span_call(
     }
     Ok(SpanDraw {
         probability,
+        measured: measures.then_some(share),
         redirected: redirected == 1,
     })
 }
@@ -3212,7 +3259,8 @@ fn prefill_program_reading(
     attention: Option<AttentionReadout<'_>>,
 ) -> Result<(SpanDraw, bool), String> {
     use crate::pointing::SetRead;
-    let params = draw.to_ffi(what)?;
+    let mut share = f32::NAN;
+    let (params, measures) = draw.to_prefill_ffi(what, &mut share)?;
     let mut probability = 0f32;
     let mut redirected = 0i32;
     let mut read = 0i32;
@@ -3317,6 +3365,7 @@ fn prefill_program_reading(
     }
     let drawn = SpanDraw {
         probability,
+        measured: measures.then_some(share),
         redirected: redirected == 1,
     };
     Ok((drawn, read == 1))

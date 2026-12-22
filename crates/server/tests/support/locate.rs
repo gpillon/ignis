@@ -67,6 +67,42 @@ impl Scaffold {
     }
 }
 
+/// The four prefills a harness dumps per question, in dump order: each
+/// scaffold, then its content-free twin.
+pub const VARIANTS: [(Scaffold, bool); 4] =
+    [(Scaffold::Index, false), (Scaffold::Index, true), (Scaffold::Quote, false), (Scaffold::Quote, true)];
+
+/// A prefill's name in a dump: the scaffold's, `-na` for its content-free
+/// twin.
+pub fn variant_name(scaffold: Scaffold, content_free: bool) -> String {
+    match content_free {
+        false => scaffold.name().to_owned(),
+        true => format!("{}-na", scaffold.name()),
+    }
+}
+
+/// The prefills a list such as `s2,s2-na` names (GitHub #992: a calibration
+/// that reads the copy scaffold alone dumps only its two), in dump order
+/// whatever the list's; `None` names all four. A name that is no variant, a
+/// repeated one, and an empty list are refused by name.
+pub fn variants_named(list: Option<&str>) -> Result<Vec<(Scaffold, bool)>, String> {
+    let Some(list) = list else { return Ok(VARIANTS.to_vec()) };
+    let mut named = Vec::new();
+    for name in list.split(',').map(str::trim) {
+        let Some(&variant) = VARIANTS.iter().find(|&&(s, na)| variant_name(s, na) == name) else {
+            return Err(format!("{name:?} is no variant: s1, s1-na, s2 or s2-na"));
+        };
+        if named.contains(&variant) {
+            return Err(format!("{name} is named twice"));
+        }
+        named.push(variant);
+    }
+    if named.is_empty() {
+        return Err("no variant named".to_owned());
+    }
+    Ok(VARIANTS.into_iter().filter(|v| named.contains(v)).collect())
+}
+
 /// The user message: the kind text, then the instruction as the endpoint
 /// writes one (`{"instruction": …}`), one blank line between them as L0
 /// puts one between its kind text and the evidence.

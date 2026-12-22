@@ -46,6 +46,27 @@ the `.json` (`score.py` and `engine_score.py` read it), one dump per
 reading. All three are profile-`exempt`: run them by hand under the lock,
 `make gpu-run CMD='cargo test -p <crate> --features cuda,attn-tap --test <file> -- --ignored --nocapture'`.
 
+The `locate` calibration of this model (GitHub #992) dumps the copy scaffold
+and its twin alone (`IGNIS_LOCATE_VARIANTS=s2,s2-na`, parsed by
+`support/locate.rs::variants_named`, held by `server_cpu`'s
+`a_dump_takes_the_variants_its_list_names_in_dump_order`), a served `.ignis`
+by its path (`IGNIS_LOCATE_ARTIFACT`) and long sets past the default context
+(`IGNIS_LOCATE_MAX_CONTEXT`); a twin a shared state already prefilled names
+its first offset. `tools/locate-sets/calibrate.py` reads the dumps, with its
+own test `test_calibrate.py`; the procedure, step by step, is in
+`tools/locate-sets/README.md`.
+
+The pointing calibration of this model (GitHub #993) asks a scene's `box`
+question beside its `point` (`IGNIS_POINT_KINDS=point,box`), the heads after a
+reasoning (`IGNIS_POINT_REASONING=low|high|xhigh`, closed at
+`IGNIS_POINT_REASONING_BUDGET` tokens as the server closes one) and a set in
+parts (`IGNIS_POINT_SKIP` with `IGNIS_POINT_LIMIT`); its load is sized as the
+served one, so a 4,096 px image encodes. The harness asserts what each knob
+renders (the effort line, the open `<think>`, the reasoning's close).
+`tools/pointing-scenes/calibrate.py` reads the dumps, with its own test
+`test_calibrate.py`; the procedure, step by step, is in
+`tools/pointing-scenes/README.md`.
+
 ## The entailment fixture
 
 `crates/server/tests/fixtures/entailment/` is a set of 20 synthetic "does

@@ -31,7 +31,11 @@ question. It carries one more option standing for just that, `hidden` unless
 it is asked otherwise: the option takes its share and never wins, so the
 declared options' probabilities sum to less than 1 and the answer says how
 much went to it; under `answer` it may win, and a `choice` then chooses none;
-`off` is the decision without it, byte for byte, as it was served before
+`off` is the decision without it, byte for byte, as it was served before. A
+`number`, `scalar`, `point` or `box` offers it as "no value" at its first
+step: its share is the answer's
+`undetermined`, and under `answer` the value may be `null`, while a count of
+things that are not there stays 0
 ([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
 
 A readout is the model's answer before it has reasoned. From 0.12.2 a

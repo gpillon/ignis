@@ -185,6 +185,25 @@ impl std::fmt::Debug for PermittedMask {
 pub struct Schedule {
     steps: Vec<PermittedSet>,
     terminator: Option<TokenId>,
+    no_value: Option<NoValue>,
+}
+
+/// The **"no value"** a constrained decode's first step offers beside its
+/// own tokens (GitHub #1001): the undetermined option of a `number`, a
+/// `scalar`, a `point` or a `box` ([`Schedule::offering_no_value`]).
+///
+/// Its share of the first step's set and itself is **measured** whether or
+/// not the run may draw it, and comes back beside the first draw
+/// ([`Draw::measured`]): that share is the answer's undetermined one. A
+/// `drawable` "no value" is also in the first step's set and ends the run
+/// when drawn; one that is not stays out of every set, so the value is drawn
+/// from the step's own tokens all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoValue {
+    /// The token that spells it: one vocabulary entry.
+    pub token: TokenId,
+    /// Whether the run may draw it, and so end on it.
+    pub drawable: bool,
 }
 
 impl Schedule {
@@ -218,7 +237,44 @@ impl Schedule {
         Ok(Self {
             steps: steps.into_iter().map(PermittedSet::from).collect(),
             terminator: None,
+            no_value: None,
         })
+    }
+
+    /// The same schedule, its first step offering `token` as **"no value"**
+    /// (GitHub #1001): measured beside the first draw, and, when
+    /// `drawable`, added to the first step's set as a token that ends the
+    /// run.
+    ///
+    /// Refused where it could not be told apart or could not be offered: a
+    /// token some step already permits would read as that step's own, and a
+    /// drawable one past the first step's cap would be a set the leaf
+    /// refuses.
+    pub fn offering_no_value(mut self, token: TokenId, drawable: bool) -> Result<Self, String> {
+        if self.steps.iter().any(|step| step.contains(&token)) {
+            return Err(format!(
+                "token {token} would read as \"no value\", but a step already permits it, so a draw of it could not be told apart"
+            ));
+        }
+        if drawable {
+            let mut first = self.steps[0].to_vec();
+            first.push(token);
+            if first.len() > MAX_PERMITTED_TOKENS {
+                return Err(format!(
+                    "the first step permits {} tokens with \"no value\"; {MAX_PERMITTED_TOKENS} is the leaf's cap, \
+                     and a set past it is refused, never truncated",
+                    first.len()
+                ));
+            }
+            self.steps[0] = first.into();
+        }
+        self.no_value = Some(NoValue { token, drawable });
+        Ok(self)
+    }
+
+    /// The "no value" the first step offers, if it offers one.
+    pub fn no_value(&self) -> Option<NoValue> {
+        self.no_value
     }
 
     /// The same schedule, ending early when `terminator` is drawn.
@@ -242,9 +298,10 @@ impl Schedule {
         self.terminator
     }
 
-    /// Whether `token` ends this run.
+    /// Whether `token` ends this run: its terminator, or a "no value" it may
+    /// draw (GitHub #1001).
     pub fn ends_on(&self, token: TokenId) -> bool {
-        self.terminator == Some(token)
+        self.terminator == Some(token) || self.no_value.is_some_and(|no_value| no_value.drawable && no_value.token == token)
     }
 
     /// How many tokens this constrained decode may emit — its generation
@@ -287,6 +344,11 @@ pub struct Draw {
     /// Its probability within that set, in `(0, 1]`. Exactly 1 for a step
     /// of one.
     pub probability: f32,
+    /// The share the step's **"no value"** held (GitHub #1001,
+    /// [`Schedule::offering_no_value`]): over the step's set and "no value"
+    /// itself, read at the draw's permitted temperature. Measured on the
+    /// first step of a run that offers it, `None` on every other draw.
+    pub measured: Option<f32>,
 }
 
 #[cfg(test)]
@@ -354,6 +416,34 @@ mod tests {
         assert!(PermittedMask::from_ids(130, &[]).is_err(), "no ids is an empty mask");
         let outside = PermittedMask::from_ids(130, &[130]).expect_err("an id past the vocabulary");
         assert!(outside.contains("outside the vocabulary"), "{outside}");
+    }
+
+    /// GitHub #1001: "no value" is offered at the first step alone. Drawable,
+    /// it joins that step's set and ends the run; not drawable, every set is
+    /// the one before, and it ends nothing.
+    #[test]
+    fn no_value_joins_the_first_step_only_when_it_may_be_drawn() {
+        let steps = vec![vec![1, 2], vec![3, 4]];
+        let hidden = Schedule::new(steps.clone()).expect("two steps").offering_no_value(9, false).expect("9 is no step's");
+        assert_eq!(hidden.steps(), Schedule::new(steps.clone()).expect("two steps").steps(), "every set as it was");
+        assert_eq!(hidden.no_value(), Some(NoValue { token: 9, drawable: false }));
+        assert!(!hidden.ends_on(9), "a run that may not draw it never ends on it");
+
+        let answer = Schedule::new(steps).expect("two steps").offering_no_value(9, true).expect("9 is no step's");
+        assert_eq!(answer.step(0).as_deref(), Some(&[1, 2, 9][..]), "the first step offers it beside its own");
+        assert_eq!(answer.step(1).as_deref(), Some(&[3, 4][..]), "and no other step does");
+        assert!(answer.ends_on(9) && !answer.ends_on(1));
+        assert_eq!(answer.len(), 2, "it is no step of its own");
+    }
+
+    #[test]
+    fn no_value_a_step_already_permits_or_past_the_cap_is_refused() {
+        let error = Schedule::new(vec![vec![1, 2], vec![3]]).expect("two steps").offering_no_value(3, false).expect_err("3 is step 1's");
+        assert!(error.contains("could not be told apart"), "{error}");
+        let full: Vec<TokenId> = (0..MAX_PERMITTED_TOKENS as TokenId).collect();
+        let error = Schedule::new(vec![full.clone()]).expect("a full step").offering_no_value(99, true).expect_err("one past the cap");
+        assert!(error.contains("refused, never truncated"), "{error}");
+        assert!(Schedule::new(vec![full]).expect("a full step").offering_no_value(99, false).is_ok(), "measured, it takes no room");
     }
 
     #[test]

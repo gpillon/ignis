@@ -25,6 +25,8 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `served.py` | Spec 18 phase B's acceptance (GitHub #275): `ask` puts a set's questions to a running server as `locate`s through `/v1/decide`, one per request; `judge` applies the registered rule -- each family's top-1 at or above D's floor rate, on the present questions a `locate` serves -- and reports top-3, the confidence AUC, the refusals past `LOCATE_MAX_KEYS` and the wall time. |
 | `test_served.py` | The judge on rows whose verdict is known (`python tools/locate-sets/test_served.py`). |
 | `test_sets.py` | The generators' promises — the split holds on every question, one in six absent, a seed writes the same set — and the labelled route's state (`python tools/locate-sets/test_sets.py`; no download). |
+| `calibrate.py` | The whole calibration of a `locate` for a new file, as one procedure (GitHub #992, below): `extract` a dump's per-segment features, `choose` the vote's heads and the shortlist's end heads on a calibration set, `rank` fresh sets, `ask` the shortlist's last labelled `choice` through a server, `judge` the registered bars. Needs NumPy. |
+| `test_calibrate.py` | The procedure on synthetic dumps with a planted sum head and end head, and its readings and renders held to the golden cases the served port is held to (`python tools/locate-sets/test_calibrate.py`). |
 | `choice_ladder.py` | GitHub #1009: a `locate` by a labelled `choice` over every segment, on Qwen4-35B-A3B. `build` cuts every question of sets F, R3, P3 (with P3abs) and J3 into windows of 4 to 623 candidates around its target, `judge` holds each rung's answers (written by `crates/server/tests/qwen4_locate_choice_ladder_gpu.rs` on branch `997-1009-choice-unserved`, where the method lives unserved) to spec 22's floors and reads the limit (`docs/findings/2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md`). |
 | `test_choice_ladder.py` | The windows it cuts and the limit its judge reads (`python tools/locate-sets/test_choice_ladder.py`). |
 
@@ -217,3 +219,101 @@ choice -- and then phase B's acceptance:
    hash; regenerate the golden cases (`score.py golden`) if the reading's
    arithmetic moved; run `served.py` on a fresh acceptance set; and record
    the result as a finding.
+
+## Calibrating a `locate` for a new file: the whole procedure (GitHub #992)
+
+The vote's heads, the shortlist's end heads and its sum heads, chosen and
+judged in one written procedure -- on the 27B the end heads came from
+exploratory scripts with no written step. Written for Qwen4-35B-A3B, whose
+harness is `crates/server/tests/qwen4_attention_head_locate_gpu.rs`; its
+first run is `docs/findings/2026-12-22-qwen4-35b-a3b-locate-by-its-attention-heads.md`.
+The reading is the one the endpoint serves: the copy scaffold less its
+content-free twin, so a dump holds those two prefills only. Every choice is
+made on the calibration set; the bars are written in a finding and committed
+before the first dump.
+
+1. **Sets**, with seeds nobody used, each excluding every set before it: a
+   calibration and a fresh short set, and fresh long sets of prose, records
+   and logs up to the window of 200,000 keys (`prosehay.py` and
+   `zd_records.py` count their budgets with `IGNIS_27B_TOKENIZER`; keep the
+   longest state under the window in this model's tokens, which the dump's
+   `span` gives):
+
+   ```text
+   python tools/locate-sets/generate.py --seed <s1> --out .scratch/locate/<CAL> --exclude <every earlier set>
+   python tools/locate-sets/generate.py --seed <s2> --out .scratch/locate/<FRESH> --exclude <every earlier set> .scratch/locate/<CAL>
+   python tools/locate-sets/prosehay.py --seed <s3> --tiers 16000 64000 128000 190000 --windows 2 --per-window 6 \
+     --out .scratch/locate/<P> --exclude <every earlier manifest.json>
+   python tools/locate-sets/zd_records.py build --seed <s4> --lengths 1000 3300 --targets 4 --absent 1 --out .scratch/locate/<J>
+   python tools/locate-sets/long.py generate --seed <s5> --lengths 3000 10500 --per 18 --out .scratch/locate/<L>
+   ```
+
+2. **Register** the bars and the manifests' sha256 in the finding, and commit
+   it.
+3. **Dump** every set on the file, under the GPU lock, by absolute paths. A
+   question of 190K tokens writes about 250 MB (160 heads, f16, two prefills,
+   two captures), so a long set is dumped in sub-sets (a manifest holding
+   some of its questions) and each is extracted and deleted before the next;
+   a content-free twin a window's questions share is prefilled once:
+
+   ```text
+   make gpu-run CMD='IGNIS_LOCATE_SET=<set dir> IGNIS_LOCATE_OUT=<dump dir> IGNIS_LOCATE_VARIANTS=s2,s2-na \
+     IGNIS_LOCATE_ARTIFACT=<the .ignis> IGNIS_TEST_QWEN4_EXPERTS=<trellis|nvfp4> IGNIS_LOCATE_MAX_CONTEXT=<tokens> \
+     cargo test -p ignis-server --features cuda,attn-tap --test qwen4_attention_head_locate_gpu -- --ignored --nocapture'
+   ```
+
+4. **Extract** each capture (`read`: the keys the attention read, `-inf`
+   past 2,051 keys on the rest; `every`: every key), then delete the `.bin`s:
+
+   ```text
+   python tools/locate-sets/calibrate.py extract --dump <dump dir>/<set>-qwen4-hq.json --set <set dir> --out <set>-read.npz
+   python tools/locate-sets/calibrate.py extract --dump <dump dir>/<set>-qwen4-hq-every.json --set <set dir> --out <set>-every.npz
+   ```
+
+5. **Choose** on the calibration set, per capture (`calibrate.py`'s
+   docstring states the rules: the vote's K in {1, 3, 5, 8, 16, 32}, the end
+   heads' K in {8, 16, 32}, both by 5-fold cross-validated hits):
+
+   ```text
+   python tools/locate-sets/calibrate.py choose --cal <CAL>-read.npz --out choice-read.json
+   ```
+
+6. **Rank** the fresh sets with that choice (a long set's sub-sets in one
+   call):
+
+   ```text
+   python tools/locate-sets/calibrate.py rank --choice choice-read.json --features <FRESH>-read.npz --out FRESH-read.json
+   python tools/locate-sets/calibrate.py rank --choice choice-read.json --features <P sub-sets>-read.npz --out P-read.json
+   ```
+
+7. **Ask** this model's labelled `choice` over every segment (the vote's
+   comparison) and the shortlist's last `choice` over each ranking's first
+   16, through a server on the same file (`ask` keeps its answers and asks
+   a question with the same candidates once):
+
+   ```text
+   make start MODEL=qwen4-35b-a3b ARTIFACT=<the .ignis> UI=0
+   python tools/locate-sets/labelled.py --set <FRESH> --alphabet <a dump's .json> --out FRESH-labelled.json
+   python tools/locate-sets/calibrate.py ask --rank <every rank file> --set <every set dir> --alphabet <a dump's .json> --out asks.json
+   make stop
+   ```
+
+8. **Judge** each capture against the registered bars:
+
+   ```text
+   python tools/locate-sets/calibrate.py judge --short FRESH-read.json --labelled FRESH-labelled.json \
+     --long P-read.json J-read.json L-read.json --set <the P sub-sets' dirs> --asks asks.json --out judge-read.json
+   ```
+
+9. **Record** what passed: the vote's heads as `heads` and the end heads as
+   `end_heads`, in their order, the vote's ceiling as `max_keys` and the
+   window as `window_keys`, in a row of `crates/core/src/locate.rs`'s table
+   keyed to the file's content hash; and the finding's figures.
+
+| Set | Command | Role |
+|---|---|---|
+| Q4cal | `generate.py --seed 20261222 --exclude A B C D F` | #992: calibration on Qwen4-35B-A3B |
+| Q4fresh | `generate.py --seed 20261223 --exclude A B C D F Q4cal` | #992: fresh, short |
+| Q4P | `prosehay.py --seed 20261224 --tiers 16000 64000 128000 190000 --windows 2 --per-window 6`, excluding A-F, P, P2, P3, Q4cal, Q4fresh | #992: fresh, prose |
+| Q4J | `zd_records.py build --seed 20261225 --lengths 1000 3300 --targets 4 --absent 1` | #992: fresh, records |
+| Q4L | `long.py generate --seed 20261226 --lengths 3000 10500 --per 18` | #992: fresh, logs |

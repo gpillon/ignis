@@ -5767,8 +5767,8 @@ mod tests {
             _redirect: Option<&mut ignis_runtime::DrawRedirect<'_>>,
             _out_logits: Option<&mut [f32]>,
             _attention: Option<&mut ignis_runtime::AttentionRead>,
-        ) -> Result<f32, i32> {
-            Ok(0.0)
+        ) -> Result<ignis_runtime::SpanDrawn, i32> {
+            Ok(ignis_runtime::SpanDrawn::default())
         }
         fn pending_token(&self, _sequence: &Self::Sequence) -> Option<TokenId> {
             Some(7)

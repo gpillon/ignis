@@ -39,8 +39,8 @@ use ignis_core::{
 use ignis_core::vision::MediaItem;
 
 use crate::{
-    AttentionRead, DecodeLane, DrawRedirect, LaneRun, MultimodalSpan, ReservedBytes, RuntimeStats, StepLeaf,
-    TransferWindow,
+    AttentionRead, DecodeLane, DrawRedirect, LaneRun, MultimodalSpan, ReservedBytes, RuntimeStats, SpanDrawn,
+    StepLeaf, TransferWindow,
 };
 
 /// Sizing knobs for the leaf's sequence-state pool and program scratch.
@@ -578,6 +578,7 @@ impl CudaLeaf {
                         close_id: close_id(lane.reasoning_close),
                     },
                     permitted_temperature: lane.params.permitted_temperature,
+                    measured: None,
                 })
                 .collect();
             let drawn = step::decode_program_round(&model.model, &model.pool, sequences, &draws, None)
@@ -680,7 +681,7 @@ impl StepLeaf for CudaLeaf {
         span: MultimodalSpan<'_, Self::Media>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         let token_ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let permitted_ids: Vec<i32> = permitted.iter().map(|&t| t as i32).collect();
         let stop_ids = redirect_stop_ids(redirect.as_deref());
@@ -706,6 +707,8 @@ impl StepLeaf for CudaLeaf {
                 permitted: &permitted_ids,
                 redirect: step_redirect(redirect.as_deref(), &stop_ids),
                 permitted_temperature: params.permitted_temperature,
+                // GitHub #1001: the "no value" its first step measures.
+                measured: params.measured.map(|token| token as i32),
             },
             step::MultimodalPrefill {
                 positions: span.positions,
@@ -727,7 +730,7 @@ impl StepLeaf for CudaLeaf {
         if let Some(redirect) = redirect.as_deref_mut() {
             redirect.redirected = drawn.redirected;
         }
-        Ok(drawn.probability)
+        Ok(SpanDrawn { probability: drawn.probability, measured: drawn.measured })
     }
 
     fn load_model(&self) -> Result<Self::Model, i32> {
@@ -1134,7 +1137,7 @@ impl StepLeaf for CudaLeaf {
         mut redirect: Option<&mut DrawRedirect<'_>>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         let token_ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let permitted_ids: Vec<i32> = permitted.iter().map(|&t| t as i32).collect();
         let stop_ids = redirect_stop_ids(redirect.as_deref());
@@ -1146,6 +1149,8 @@ impl StepLeaf for CudaLeaf {
             permitted: &permitted_ids,
             redirect: step_redirect(redirect.as_deref(), &stop_ids),
             permitted_temperature: params.permitted_temperature,
+            // GitHub #1001: the "no value" its first step measures.
+            measured: params.measured.map(|token| token as i32),
         };
         // GitHub #275 (ADR 0041): a text span with an attention readout — a
         // `locate`'s last chunk — arms it on the chunked route, as an
@@ -1188,7 +1193,7 @@ impl StepLeaf for CudaLeaf {
         if let Some(redirect) = redirect.as_deref_mut() {
             redirect.redirected = drawn.redirected;
         }
-        Ok(drawn.probability)
+        Ok(SpanDrawn { probability: drawn.probability, measured: drawn.measured })
     }
 
     /// The output head's width — 248,320 columns, which is what the kernel
@@ -1752,6 +1757,7 @@ mod tests {
             thinking_budget: None,
             starts_in_reasoning: false,
             permitted_temperature: 1.0,
+            measured: None,
         });
 
         assert_eq!(
