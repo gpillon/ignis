@@ -205,7 +205,10 @@ Inferred:
   `off` here back, byte for byte.
 - `decide_undetermined_gpu.rs` holds `hidden` on the authored decisions and
   the twins read from the logits to the chosen wording's counts here, less a
-  margin of 5 authored decisions and 2 pairs written before it first ran.
+  margin of 5 authored decisions and 2 pairs written before it first ran. Its
+  first run, a load of its own made the way `main` makes one, read the 27B at
+  139 and 26, as here, and Qwen4-35B-A3B's trellis test container at 128 and
+  25.
 - A `confidence` threshold tuned under `off` reads fewer answers above it
   under `hidden` (the 27B: 106 at 0.9 or more against 117), since a
   confidence is a share of a whole that includes the option.
@@ -215,7 +218,10 @@ Inferred:
 - One start per file, one card, one run per candidate: no spread between
   starts was measured for any candidate.
 - The twins drawn under a constraint carry no share yet (GitHub #1001): the
-  rule read the 29 pairs read from the logits, 87 over the three loads.
+  rule read the 29 pairs read from the logits, 87 over the three loads. The
+  chosen wording speaks of "the above", the options listed before it; a
+  constrained decode lists none, and its "no value" is described by the same
+  wording. How it reads there was not measured.
 - The authored set's `insufficient` option overlaps the undetermined option
   in meaning, so its rows measure the two together; the cost on a set
   without such an option is not measured here.
@@ -228,5 +234,8 @@ Inferred:
 
 - GitHub #1001: the share on a constrained decode; the twins' numeric, zero
   count and spatial parts then carry one, and the GPU test may hold them.
+  The five candidates are worth reading again on those parts once it is
+  served, since the chosen one names options a constrained decode does not
+  list.
 - GitHub #991 (the study): the share's calibration under each value, read
   and reasoned, and the spread between starts.
