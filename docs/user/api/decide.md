@@ -108,6 +108,71 @@ declared options hold the answer mass as the 27B's do, and a decision takes
 A threshold on `confidence` tuned on one model is measured again on the
 other.
 
+## When the evidence does not settle the question
+
+From 0.12.2. A `noul`, `choice` or `score` shares its probability among the
+options it declares, so a model asked to choose between two options the
+evidence does not mention still answers one of them, and may answer it at
+0.97. `undetermined` offers it one more option, standing for "the evidence
+does not settle this", with an answer token of its own. It goes on the
+request, for every question, and on a question, which wins over the
+request's:
+
+```bash
+curl http://127.0.0.1:8000/v1/decide \
+  -H 'Content-Type: application/json' \
+  -d '{"state":"Marco has to go to school.",
+       "undetermined":"hidden",
+       "questions":{"scarf":{"type":"choice",
+                             "instructions":"Which scarf does Marco put on?",
+                             "criteria":{"red":"The red scarf","green":"The green scarf"}}}}'
+```
+
+The answer has this shape (the figures are an illustration, not a
+measurement):
+
+```json
+{"type": "choice", "choice": "red", "probabilities": {"green": 0.08, "red": 0.21},
+ "confidence": 0.21, "undetermined": 0.71}
+```
+
+- **`hidden`**: the option takes its share and never wins. The declared
+  options' `probabilities` are shares of the whole and sum to less than 1, the
+  answer carries the option's share as `undetermined`, and a `choice`'s
+  `confidence` is its winner's share of that whole. A `noul` is yes's share:
+  a no is `1 - noul - undetermined`, told apart from "the evidence does not
+  say".
+- **`answer`**: as `hidden`, and the option may win. A `choice` it wins comes
+  back with `"choice": null`, its `confidence` the option's share. A `noul`
+  and a `score`, which have no winner, read as under `hidden`.
+- **`off`**: no option. The prompt, the answer tokens and the answer are the
+  ones served before the option existed, byte for byte, so a threshold tuned
+  on them keeps its meaning.
+
+A `score`'s `score` and `confidence` are computed on its levels alone, as if
+the option's share were not there, so it does not drag a rating towards the
+lowest level; its `probabilities` are shares of the whole, `undetermined`
+beside them. The option costs no prefill of its own: it is one more entry in
+the prompt's list of options, after the declared ones, which keep their
+letters. A question that already uses every letter the model's tokenizer can
+name has none left for it, and is refused `alphabet_exhausted` unless it is
+asked with `"undetermined": "off"`.
+
+Left out of the request and the question, the server's
+`decide.undetermined` applies (`--decide-undetermined`, `off` by default),
+and `decide.undetermined_wording` is what the prompt says the option means
+(`The evidence does not settle this` by default, a first candidate not yet
+chosen by measurement); both change live ([prompting](../configuration/prompting.md)).
+
+Refused before any prefill, `422`: a value other than `hidden`, `answer` or
+`off`, on the request or on a question (`undetermined_unknown`); the field
+on a `locate`, which keeps its own `found`
+([below](#finding-a-line-or-an-item)) and which the request's value passes
+by (`undetermined_unsupported`); and, for now, `hidden` or `answer` asked of
+a `number`, `scalar`, `point` or `box`, on the question or by the request
+(`undetermined_not_served`): ask them with `"undetermined": "off"`. The
+server's default never reaches them.
+
 ## Finding a line or an item
 
 To ask *which* line of a log, element of a list or sentence of a text answers an

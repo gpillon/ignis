@@ -352,6 +352,14 @@ target_include_directories(ignis_kernel_launch_plan_test PRIVATE ${CMAKE_CURRENT
                                                                  ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME ignis_kernel_launch_plan_test COMMAND ignis_kernel_launch_plan_test)
 
+# GitHub #1006 (spec #997): OURS -- the Flash-Next program's record of where a draw's scores are kept
+# for a repair, and whether a later call wrote over them (kernel/src/flash_next/kept_scores.h).
+# Header-only and linked against nothing, like the launch plans' test above, so it runs while another
+# process holds the card.
+add_executable(ignis_kernel_flash_next_kept_columns_test test_flash_next_kept_columns.cpp)
+target_include_directories(ignis_kernel_flash_next_kept_columns_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+add_test(NAME ignis_kernel_flash_next_kept_columns_test COMMAND ignis_kernel_flash_next_kept_columns_test)
+
 # P4-03 (GitHub #119): the hq-e8-2b row codec's own op-level oracle. It was
 # FOUND in the reference at `tools/test_kv/`, not `tests/ops/` — that is why
 # no hq arm existed in the vendored `test_gqa_attention.cpp` (P1-15, GitHub

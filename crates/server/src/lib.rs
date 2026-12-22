@@ -239,6 +239,9 @@ pub struct Live {
     /// rule, the geometries and the speaker cache's constants, read when a
     /// Realtime session's speakers start.
     pub diarizer: config::schema::DiarizerGroup,
+    /// `/v1/decide`'s answers (`decide.*`, GitHub #998): the undetermined
+    /// option's default and its wording, read per request.
+    pub decide: config::schema::DecideGroup,
 }
 
 impl Default for Live {
@@ -266,6 +269,7 @@ impl Default for Live {
             image: config::schema::ImageGroup::default(),
             speech: config::schema::SpeechGroup::default(),
             diarizer: config::schema::DiarizerGroup::default(),
+            decide: config::schema::DecideGroup::default(),
         }
     }
 }
@@ -289,6 +293,7 @@ impl Live {
             image: config.settings().image.clone(),
             speech: config.settings().speech.clone(),
             diarizer: config.settings().diarizer.clone(),
+            decide: config.settings().decide.clone(),
         }
     }
 }
@@ -695,6 +700,14 @@ impl Server {
     /// another configuration.
     pub fn with_image(self, image: config::schema::ImageGroup) -> Self {
         self.update_live(|live| live.image = image);
+        self
+    }
+
+    /// Answer `/v1/decide` as `decide` says (`decide.*`, GitHub #998): what
+    /// `main` resolved at start, until a live change or a switch applies
+    /// another configuration.
+    pub fn with_decide(self, decide: config::schema::DecideGroup) -> Self {
+        self.update_live(|live| live.decide = decide);
         self
     }
 

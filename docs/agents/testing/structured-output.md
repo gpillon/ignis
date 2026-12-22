@@ -205,6 +205,30 @@ repaired from the verify pass's scores, as a plain round's draw is.
   A cut round's shape under the shape rule, which reads what the target
   accepted and not what the cut kept, is part 4 of `dflash2_round_shape_gpu`.
 
+## Qwen4-35B-A3B's kept scores (GitHub #1006, spec #997)
+
+The Flash-Next program keeps a prefill's and a plain round's draw's scores
+and repairs a miss from them; a held lane decodes plain rounds until #994
+keeps its drafts. Nothing is served to a client yet.
+
+- **The scheduler with this model's identity** (`cargo test -p ignis-core
+  --test core_cpu qwen4_held_answers::`): `MockCompute::without_host_cut`
+  answers as its leaf does (no host cut; a round with a held lane is plain
+  for every lane). A held answer's misses, the prefill's draw's included,
+  are repaired into the answer the 27B's identity writes with its runs cut.
+- **The record** (`kernel/src/flash_next/kept_scores.h`, host-only):
+  `ctest --test-dir kernel/build -R ignis_kernel_flash_next_kept_columns_test`.
+- **On the GPU** (`qwen4_repair_gpu`, the leaf seam, an MTP load of
+  Qwen4-35B-A3B): a repair of the prefill's draw is the masked argmax of the
+  logits the same call read out, a plain round's is the leaf's own draw under
+  the set, each lane reads its own column, a hot repair stays in its mask,
+  and a repair after a later round, after a prefill that kept nothing, of a
+  verify round's draw or after a verify round is refused:
+
+  ```sh
+  make gpu-profile GPU_PROFILE_ARGS='-Test a_held_draw_is_repaired_from_the_scores_its_call_kept_on_a_plain_round_and_after_a_prefill'
+  ```
+
 ## Held tools (GitHub #611, spec #582, ADR 0094)
 
 - **The grammar** (`cargo test -p ignis-grammar --lib tool_calls`, about 6

@@ -1640,6 +1640,25 @@ config_group! {
     }
 }
 
+config_group! {
+    /// `/v1/decide`'s answers (GitHub #998): what a decision offers beside
+    /// the options its question declares. Read per request; a model that
+    /// serves no decision ignores them.
+    DecideGroup = "decide" {
+        /// Whether a `noul`, `choice` or `score` a request leaves unset
+        /// carries the undetermined option, "the evidence does not settle
+        /// this": `hidden` takes its share and never wins, `answer` may win,
+        /// `off` is the decision without it, byte for byte. A request's or a
+        /// question's `undetermined` wins over it.
+        undetermined: UndeterminedKind = crate::decide::Undetermined::Off, Validator::OneOf(&["hidden", "answer", "off"]), ALL,
+            [Visible, Patchable];
+        /// What the prompt says the undetermined option means: one option's
+        /// description, beside the ones the question declares, the same for
+        /// every question and every kind of evidence.
+        undetermined_wording: Text = crate::decide::DEFAULT_UNDETERMINED_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
+    }
+}
+
 settings! {
     /// The HTTP server.
     server: ServerGroup,
@@ -1673,6 +1692,8 @@ settings! {
     kv_disk: KvDiskGroup,
     /// The connector.
     connector: ConnectorGroup,
+    /// `/v1/decide`.
+    decide: DecideGroup,
 }
 
 #[cfg(test)]
@@ -1718,6 +1739,7 @@ mod tests {
             (NgramGroup::NAME, debug_field_names(&NgramGroup::default())),
             (KvDiskGroup::NAME, debug_field_names(&KvDiskGroup::default())),
             (ConnectorGroup::NAME, debug_field_names(&ConnectorGroup::default())),
+            (DecideGroup::NAME, debug_field_names(&DecideGroup::default())),
         ];
         assert_eq!(groups.len(), GROUPS.len(), "a group missing from one of the two lists");
         for ((name, struct_fields), (table_name, table)) in groups.iter().zip(GROUPS) {
@@ -1735,14 +1757,14 @@ mod tests {
 
     /// The eleven groups spec config-v2/01 §Groups names, the image
     /// model's (spec image-model/05), the speech model's (spec speech/02),
-    /// the diarizer's (spec speech/08), the connector's (spec #656) and the
-    /// speed options' (GitHub #886), no more.
+    /// the diarizer's (spec speech/08), the connector's (spec #656), the
+    /// speed options' (GitHub #886) and `/v1/decide`'s (GitHub #998), no more.
     #[test]
     fn the_groups_are_the_specs() {
         let names: Vec<&str> = GROUPS.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
-            ["server", "model", "speed", "vram", "reuse", "switch", "spec", "vision", "media", "image", "speech", "diarizer", "download", "ngram", "kv_disk", "connector"]
+            ["server", "model", "speed", "vram", "reuse", "switch", "spec", "vision", "media", "image", "speech", "diarizer", "download", "ngram", "kv_disk", "connector", "decide"]
         );
     }
 
@@ -1934,6 +1956,7 @@ mod tests {
         );
         assert_eq!(names("server", "expose"), super::super::Expose::NAMES.to_vec());
         assert_eq!(names("server", "timeout_reply"), crate::deadline::TimeoutReply::ALL.map(|r| r.as_str()).to_vec());
+        assert_eq!(names("decide", "undetermined"), crate::decide::Undetermined::ALL.map(|value| value.as_str()).to_vec());
         for name in names("model", "kv_format") {
             assert!(KvFormat::parse(name).is_ok(), "{name}");
         }

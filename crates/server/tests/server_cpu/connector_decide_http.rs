@@ -3,9 +3,10 @@
 //! body written as raw text, on a mock engine whose template can name
 //! answers (CPU only, ADR 0006).
 //!
-//! What a harness sees: the tool listed with `state` and `questions` as its
-//! only input, a decision that is the route's own, read over the keys in
-//! the order the harness wrote them, a `model` or a thinking field refused
+//! What a harness sees: the tool listed with `state`, `questions` and
+//! `undetermined` as its input, a decision that is the route's own, read
+//! over the keys in the order the harness wrote them, a `model` or a
+//! thinking field refused
 //! before anything runs, and on Flash-Next the server's own
 //! `model_unsupported` as the tool's error. The bodies here are text, never
 //! a `serde_json::Value`, whose object sorts its keys in this build.
@@ -33,15 +34,16 @@ use harness::{exchange, mcp_text, result_of, rpc_text, PROTOCOL};
 const MODEL: &str = "test-model";
 const KEY: &str = "sk-connector-decide-test";
 
-/// Just enough tokenizer to name two options: `/v1/decide` refuses a load
-/// whose tokenizer can label none.
-struct TwoLetters;
+/// Just enough tokenizer to name two options and the undetermined option
+/// (GitHub #998): `/v1/decide` refuses a load whose tokenizer can label none.
+struct ThreeLetters;
 
-impl LabelTokenizer for TwoLetters {
+impl LabelTokenizer for ThreeLetters {
     fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
         match text {
             "A" => Some(vec![1]),
             "B" => Some(vec![2]),
+            "C" => Some(vec![3]),
             _ => None,
         }
     }
@@ -50,12 +52,13 @@ impl LabelTokenizer for TwoLetters {
         match ids {
             [1] => Some("A".to_owned()),
             [2] => Some("B".to_owned()),
+            [3] => Some("C".to_owned()),
             _ => None,
         }
     }
 }
 
-/// [`SimpleTemplateProvider`], one token per word, with a two-label answer
+/// [`SimpleTemplateProvider`], one token per word, with a three-label answer
 /// alphabet: a word written in another order is another token.
 struct DecidingTemplate;
 
@@ -70,7 +73,7 @@ impl TemplateProvider for DecidingTemplate {
     }
 
     fn answer_alphabet(&self) -> AnswerAlphabet {
-        AnswerAlphabet::from_tokenizer(&TwoLetters)
+        AnswerAlphabet::from_tokenizer(&ThreeLetters)
     }
 
     fn render_tokens(&self, tokens: &[TokenId]) -> String {
@@ -166,12 +169,13 @@ const OPTIONS: [&str; 2] = [r#"{"zulu": "the record itself", "alpha": "the note"
 
 // ── the tool list ────────────────────────────────────────────────────────
 
-/// Spec #656: `decide` is listed with `state` and `questions` as its whole
-/// input, both required and nothing else admitted: no `model`, so a call
-/// cannot switch the server, and no thinking field. Its description says
-/// in one line when to use it.
+/// Spec #656: `decide` is listed with `state` and `questions` as its input,
+/// both required, and (GitHub #998) `undetermined`, on the call and on a
+/// question; nothing else is admitted: no `model`, so a call cannot switch
+/// the server, and no thinking field. Its description says in one line when
+/// to use it.
 #[tokio::test]
-async fn decide_is_listed_with_state_and_questions_as_its_only_input() {
+async fn decide_is_listed_with_state_questions_and_undetermined_as_its_input() {
     let (app, _) = server(ModelFamily::Qwen38_27b);
     let listed = rpc(&app, "tools/list", "{}").await;
     let tool = listed["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "decide").expect("decide is listed");
@@ -180,8 +184,12 @@ async fn decide_is_listed_with_state_and_questions_as_its_only_input() {
     assert_eq!(input["type"], "object", "{input}");
     let mut properties: Vec<&String> = input["properties"].as_object().expect("properties").keys().collect();
     properties.sort();
-    assert_eq!(properties, ["questions", "state"]);
+    assert_eq!(properties, ["questions", "state", "undetermined"]);
     assert_eq!(input["required"], json!(["state", "questions"]));
+    let values = json!(["hidden", "answer", "off"]);
+    assert_eq!(input["properties"]["undetermined"]["enum"], values, "{input}");
+    let question = &input["properties"]["questions"]["additionalProperties"]["properties"];
+    assert_eq!(question["undetermined"]["enum"], values, "{input}");
     assert_eq!(input["additionalProperties"], false);
     let description = tool["description"].as_str().unwrap();
     assert_eq!(description.lines().count(), 1, "{description}");
@@ -300,6 +308,31 @@ async fn a_body_is_held_to_the_servers_one_limit_and_refused_past_it_with_the_er
     let refused: Value = serde_json::from_slice(&bytes).unwrap_or_else(|err| panic!("{err}: {bytes:?}"));
     assert_eq!(refused["error"]["type"], "invalid_request_error", "{refused}");
     assert!(prefilled(&compute).is_empty());
+}
+
+/// GitHub #998: the tool takes `undetermined` on the call and on a question,
+/// and its answer is the route's: the call's `hidden` puts the undetermined
+/// option to the `choice`, whose answer carries its share, while the `noul`
+/// that says `off` carries none.
+#[tokio::test]
+async fn the_tool_takes_undetermined_on_the_call_and_on_a_question() {
+    let written = r#"{"state": "the order record", "undetermined": "hidden",
+ "questions": {"which": {"type": "choice", "instructions": "Which field matters?", "criteria": {"zulu": "the record itself", "alpha": "the note"}},
+   "plain": {"type": "noul", "instructions": "Is it an order?", "undetermined": "off"}}}"#;
+    let (app, compute) = server(ModelFamily::Qwen38_27b);
+    let result = decide(&app, written).await;
+    assert_ne!(result["isError"], json!(true), "{result}");
+    let answer = text_of(&result);
+    let through_the_tool = prefilled(&compute);
+    let parsed: Value = serde_json::from_str(&answer).unwrap();
+    assert!(parsed["answers"]["which"]["undetermined"].is_number(), "{parsed}");
+    assert!(parsed["answers"]["plain"].get("undetermined").is_none(), "{parsed}");
+
+    let (app, compute) = server(ModelFamily::Qwen38_27b);
+    let (status, body) = direct(&app, written).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(answer, String::from_utf8_lossy(&body));
+    assert_eq!(prefilled(&compute), through_the_tool);
 }
 
 // ── Flash-Next ───────────────────────────────────────────────────────────
