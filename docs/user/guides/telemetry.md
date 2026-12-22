@@ -165,7 +165,8 @@ has), and `ignis_tool_strict_outside_subset_total`, the strict tools
 request that sends one, counted as it arrives, before the 27B refuses it with
 a `400` on chat completions and on the Responses API
 ([Held tools](../api/structured-output.md#held-tools-strict-true); read on a
-model that serves structured output, so not on Flash-Next). A call still open when
+model that serves structured output, Flash-Next too from 0.12.2, where a strict
+tool is still served inert). A call still open when
 generation ends is not counted: its `finish_reason` says it was cut.
 `ignis_tool_call_undeclared_parameters_total` counts, once per call, valid or
 not, the calls holding a parameter that an object with no

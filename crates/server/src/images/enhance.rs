@@ -211,8 +211,8 @@ pub async fn rewrite(server: &Server, prompt: &str, images: &[RgbaImage], seed: 
     };
     let thinking = ThinkingOptions { enable_thinking: false, ..ThinkingOptions::default() };
     // An edit's answer is held to its schema where the model serves
-    // structured output; one that does not (Flash-Next, #581) is asked as
-    // before and its answer read as before, so no rewrite newly fails there.
+    // structured output (every text model since #994); one that does not
+    // would be asked as before and its answer read as before.
     // Its prompt already shows the object it answers with, so the schema is
     // not described to the model as well (#589): the prompt stays as before.
     let grammar = task.answer_schema().and_then(|schema| {

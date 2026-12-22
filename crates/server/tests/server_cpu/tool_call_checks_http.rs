@@ -553,8 +553,8 @@ async fn strict_tools_outside_the_subset_are_counted_as_they_arrive() {
     assert_eq!(refused, unchecked);
     assert_counts(&metrics, &["ignis_tool_strict_outside_subset_total 4"], 1);
 
-    // A model without the grammar's vocabulary (Flash-Next has none) has no
-    // subset to read them by.
+    // A model without the grammar's vocabulary (a tokenizer that cannot be
+    // read as bytes) has no subset to read them by.
     let without = server(&[""], false, true);
     let metrics = Arc::clone(without.metrics.as_ref().unwrap());
     let (status, _) = post(&without, "/v1/chat/completions", &body).await;

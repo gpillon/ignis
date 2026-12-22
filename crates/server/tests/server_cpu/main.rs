@@ -74,7 +74,11 @@ mod decide_wire;
 mod decode_runs_http;
 mod default_max_tokens_http;
 mod docs_workflow;
+mod flash_next_grammar_real_tokenizer;
 mod flash_next_http;
+/// GitHub #994 (#581): structured output's suite over the mock engine with
+/// Flash-Next's identity, which serves it from #994 as Qwen4-35B-A3B does.
+mod flash_next_structured_output_http;
 mod fork_publishing;
 mod held_tools_http;
 

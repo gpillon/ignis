@@ -156,7 +156,7 @@ export function readVerdict(text: string): JsCheck {
 
 /**
  * The reviewer's reply as a verdict when it was not held to a schema: a model
- * that does not serve structured output (Flash-Next, #581) answers as its
+ * that does not serve structured output (Flash-Next before 0.12.2) answers as its
  * prompt asks, maybe fenced. Anything but a clear "safe" is unsafe.
  */
 export function parseVerdict(text: string): JsCheck {
@@ -203,7 +203,7 @@ export async function checkJs(
     turns: [{ role: "user", content: `Review this code:\n\n\`\`\`js\n${code}\n\`\`\`` }],
   };
   // The reply is held to the verdict's schema, until a model refuses it as one
-  // that does not serve structured output (Flash-Next, #581: `model_unsupported`,
+  // that does not serve structured output (Flash-Next before 0.12.2: `model_unsupported`,
   // on either wire): then the check is asked as it was, without one.
   let held = true;
   for (let attempt = 0; ; attempt++) {

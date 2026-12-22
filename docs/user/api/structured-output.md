@@ -6,7 +6,8 @@ sidebar:
 ---
 
 Chat completions on the 27B serve `response_format`, streamed or
-not, and from 0.12.2 on Qwen4-35B-A3B too: `{"type": "json_object"}` holds
+not, and from 0.12.2 on Qwen4-35B-A3B and Qwen3.8-Flash-Next too:
+`{"type": "json_object"}` holds
 the answer to a valid JSON object, and `{"type": "json_schema", ...}` to your
 schema.
 
@@ -621,6 +622,16 @@ rounds, and every call of the 27B's agent corpus held on both files, with
 either drafter, is valid:
 [the measurement](../../findings/2026-12-22-qwen4-35b-a3b-holds-a-tools-call-between-its-two-call-tokens.md).
 
+From 0.12.2 Flash-Next, which runs Qwen4-35B-A3B's program, holds an answer
+the same way with its MTP head. On an RTX 5090 (one request, greedy) a JSON
+answer held to a strict schema writes at 1.096 of the speed of the same
+question answered free, and at 1.031 beside three other requests, which keep
+their drafts; the held answer is another text than the free one (221 tokens
+against 153), so the ratio is no cost of the hold:
+[the measurement](../../findings/2026-12-23-flash-next-holds-an-answer-to-its-schema-with-its-mtp-head.md).
+Flash-Next holds no tool's call: `strict` stays inert there
+([Held tools](#held-tools-strict-true)).
+
 ## What it costs
 
 Measured served on the 27B on an RTX 5090, with speculation on, greedy and
@@ -668,7 +679,7 @@ anything is generated. A schema the grammar refuses carries the refusal's own
 | a malformed schema (an `enum` that is not an array, an unknown `type`, a `minItems` above `maxItems`, a `$ref` that names nothing), `strict` or not | a code of its own, naming the keyword |
 | `json_schema` without its `json_schema` object or its `schema`, a `strict` that is not a boolean, a `name` or `description` that is not a string | `invalid_request_error` |
 | any other `type`, or no object | `unsupported_value`. `{"type": "text"}`, `null` and absent are a free answer. |
-| structured output to Qwen3.8-Flash-Next | `model_unsupported`, naming the model: Flash-Next does not serve structured output yet (GitHub #581). 0.12.1 refuses Qwen4-35B-A3B the same way; from 0.12.2 it serves it. |
+| structured output to a model that does not serve it | `model_unsupported`, naming the model. From 0.12.2 every text model serves it; 0.12.1 refuses Qwen4-35B-A3B and Qwen3.8-Flash-Next this way. |
 | `tools` the turn may call (`tool_choice: "auto"`), on a tokenizer whose `<tool_call>` is not one token | `unsupported_value`: the grammar could not tell the call's opener from the answer. Send `tool_choice: "none"`. |
 | structured output with thinking on, on a tokenizer whose `</think>` is not one token | `unsupported_value`; send `enable_thinking: false`. |
 

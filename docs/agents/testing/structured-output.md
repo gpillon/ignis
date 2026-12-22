@@ -212,7 +212,8 @@ The Flash-Next program keeps a prefill's and a plain round's draw's scores
 repairs a miss from them; a held lane keeps its drafts with either drafter.
 Qwen4-35B-A3B serves answers held to a format, and from #1008 a tool's
 calls held in its own form (Held tools, below);
-Flash-Next serves neither (#581).
+Flash-Next, which runs the same program, serves answers held to a format
+from #994 with its MTP head, and holds no tool's call (#581).
 
 - **The scheduler**: the mock's identity is the 27B's, whose verify runs the
   host cuts, and from #994 this model's too: `structured_verify_cut::` and
@@ -229,6 +230,10 @@ Flash-Next serves neither (#581).
   surfaces, and a call opened by its own token beside free tools. Its whole
   tokenizer, as a load builds the grammars (machine-local, the trellis file
   in `IGNIS_QWEN4_DIR`): `qwen4_grammar_real_tokenizer::`.
+- **Flash-Next's** (#994, #581): the same suite mounted a third time with
+  its identity, in the 27B's call form (`flash_next_structured_output_http::`),
+  and its whole tokenizer as a load builds the grammars (machine-local, the
+  file in `IGNIS_FLASH_NEXT_DIR`): `flash_next_grammar_real_tokenizer::`.
 - **The record and where a cut column survives the commit**
   (`kernel/src/flash_next/kept_scores.h`, host-only):
   `ctest --test-dir kernel/build -R ignis_kernel_flash_next_kept_columns_test`.
@@ -265,6 +270,16 @@ Flash-Next serves neither (#581).
 
   ```sh
   make gpu-profile GPU_PROFILE_ARGS='-Test qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_drafts'
+  ```
+
+  Its Flash-Next arm asks the same answers of one load with the MTP head
+  (about 40 GiB of host RAM; no load without a drafter beside it), the
+  n-gram table's rows partly on disk as the default leaves them, so the
+  verify round's deferred cut runs: every answer parses and fits, and the
+  held answers ran verify rounds that committed drafts:
+
+  ```sh
+  make gpu-profile GPU_PROFILE_ARGS='-Test flash_next_serves_answers_held_to_a_format_with_its_mtp_head_and_keeps_its_drafts'
   ```
 
 ## Held tools (GitHub #611, spec #582, ADR 0094)

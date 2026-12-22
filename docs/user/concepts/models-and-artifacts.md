@@ -208,6 +208,11 @@ the machine it needs.
   ones drawn under a constraint, not a `locate` nor a `point` or `box` read
   off the attention heads (0.12.1 answers `model_unsupported` to every
   decision).
+- **Structured output**: from 0.12.2 it serves
+  [structured output](../api/structured-output.md) (`response_format`,
+  `text.format`) with its MTP head kept, as Qwen4-35B-A3B does; 0.12.1
+  refuses it. It holds no tool's call: `strict: true` stays inert there
+  ([Held tools](../api/structured-output.md#held-tools-strict-true)).
 
 Because the two layouts differ so much, a few knobs exist for one family only.
 A field only one family takes is refused at start when set for the other, and

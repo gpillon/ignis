@@ -1606,8 +1606,8 @@ pub(crate) fn resolve_tools(
 /// refuses such a request with a 400. Each is compiled as `held_tools`
 /// compiles it, in the key order sent (`raw`), so it is the same cached
 /// grammar or refusal, read once for a schema sent every turn. Only a model
-/// that holds answers to a grammar has the subset to read them by;
-/// Flash-Next's are not counted.
+/// that holds answers to a grammar has the subset to read them by, Flash-Next
+/// among them since #994, where a strict tool is still served inert (#581).
 pub(crate) fn count_strict_tools(server: &Server, raw: &[ignis_grammar::json::Json], tools: &[JsonValue]) {
     let Some(metrics) = &server.metrics else { return };
     let strict = |tool: &JsonValue| tool["function"]["strict"] == JsonValue::Bool(true);
@@ -2391,7 +2391,7 @@ pub(crate) fn structured_output(
 /// schema the grammar refuses, with the refusal's own code and a message
 /// naming its keyword or limit and where (OpenAI's strict subset under
 /// `strict`, OpenAI's four limits always); a model that does not serve
-/// structured output, naming it (Flash-Next, #581); a provider whose
+/// structured output, naming it (no text model since #994); a provider whose
 /// vocabulary cannot be read as bytes; with thinking on, a tokenizer with
 /// no single-token `</think>` to start the answer after; and tools a turn
 /// may call on a tokenizer whose `<tool_call>` is not one token, which the
@@ -2414,12 +2414,10 @@ pub(crate) fn hold_answer(
     }
     let active = server.active();
     if !active.family.serves_structured_output() {
-        // #581 is Flash-Next's own.
-        let yet = if active.family == ModelFamily::FlashNext { " yet (GitHub #581)" } else { "" };
         return Err(refused(
             "model_unsupported",
             format!(
-                "{param}: structured output is not served by {}{yet}; send {{\"type\": \"text\"}} or omit it",
+                "{param}: structured output is not served by {}; send {{\"type\": \"text\"}} or omit it",
                 active.family.name()
             ),
         ));
@@ -3614,7 +3612,7 @@ Tool calls come back whole -- one complete `tool_calls` delta per call -- becaus
             (ChatCompletion = "application/json"),
             (Chunk = "text/event-stream"),
         ), headers(("ignis-stopped-by" = String, description = "`request_timeout` on an answer its deadline cut, answered whole under `--server-timeout-reply partial` (ADR 0058); absent otherwise.")),),
-        (status = 400, description = "The request is malformed: an empty `messages`, an unknown role, a sampling parameter out of range, a tool definition this template cannot take, an `ignis_describe_schema` that is not a boolean. Or `response_format` asks for what this model does not serve (`param: response_format`): a schema the grammar refuses, with the refusal's own code (`unsupported_keyword`, `too_many_properties`, ...) and a message naming the keyword or the limit and where; a `json_schema` with no `schema`; any type but `text`, `json_object` and `json_schema`; `tools` a turn may call on a tokenizer whose `<tool_call>` is not one token; and on Qwen3.8-Flash-Next any structured output (`model_unsupported`, naming the model).", body = ApiError),
+        (status = 400, description = "The request is malformed: an empty `messages`, an unknown role, a sampling parameter out of range, a tool definition this template cannot take, an `ignis_describe_schema` that is not a boolean. Or `response_format` asks for what this model does not serve (`param: response_format`): a schema the grammar refuses, with the refusal's own code (`unsupported_keyword`, `too_many_properties`, ...) and a message naming the keyword or the limit and where; a `json_schema` with no `schema`; any type but `text`, `json_object` and `json_schema`; `tools` a turn may call on a tokenizer whose `<tool_call>` is not one token; and on a model that does not serve structured output any (`model_unsupported`, naming the model).", body = ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = ApiError),
         (status = 404, description = "The request named a model this server neither loads nor may switch to.", body = ApiError),
         (status = 409, description = "The model that would serve the request is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`, naming both kinds and the loaded id). Or `model` names a catalog entry this card cannot load, and no entry that answers to it can: by its class (`model_above_card_class`, naming the entry's class and the card's, ADR 0064) or by its GPU generation, alone or with its class (`model_above_gpu_generation`, naming the generation the entry needs and the card's name, compute capability and generation, ADR 0079): refused before anything loads or switches, the loaded model serving on.", body = ApiError),

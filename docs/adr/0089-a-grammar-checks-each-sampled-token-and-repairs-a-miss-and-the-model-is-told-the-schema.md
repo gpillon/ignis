@@ -57,7 +57,7 @@ that has not seen the schema misses on nearly every key.
   non-regular pattern and no keyword outside OpenAI's strict subset.
 - **A constrained answer can loop**, and only `max_tokens` stops it (#584): the loop guard watches only the
   reasoning.
-- **Flash-Next comes later (#581).** Its MTP verify round overwrites the scores inside the round.
+- **The Flash-Next program keeps a cut run's scores** (#1006, #994): Qwen4-35B-A3B and Flash-Next serve it too.
 - **The metrics (ADR 0017) count completed requests held to a grammar, their misses and their repairs**, a held
   tool's calls a kind of their own (ADR 0094), and time
   each repair where it happens, the one place such a request reads the clock: each miss is reported with its repair

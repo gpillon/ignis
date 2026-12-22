@@ -24,6 +24,14 @@
 //! Under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the file is the one whose experts
 //! are NVFP4.
 //!
+//! Flash-Next, whose program this is, serves them too (GitHub #994, #581):
+//! its arm asks the same answers of one load with its MTP head, the RTX 5090
+//! profile's settings at a context the answers fit (as
+//! `flash_next_parallel_tool_calls_gpu.rs` loads it), and holds them to
+//! parse, fit their schema and run verify rounds. One load, the head's: a
+//! second for the answers without a drafter would hold another ~40 GiB of
+//! host RAM for the expert pool.
+//!
 //! Machine-local: CI has neither the model's files nor a card. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
 //! failure under it.
@@ -34,15 +42,13 @@ use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
+use ignis_artifact::machine_path;
+use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use ignis_grammar::json::Json;
 use serde_json::{json, Value as JsonValue};
 use tower::ServiceExt;
-
-fn model() -> &'static str {
-    ModelFamily::Qwen4_35bA3b.model_id()
-}
 
 /// The model loaded: its router, and the metrics listener's. Dropping it
 /// shuts the model down, which releases the card before the next load.
@@ -67,25 +73,36 @@ impl Drop for Loaded {
     }
 }
 
-/// `main`'s load of the file under `--profile rtx5090` with `drafter`'s
-/// options, no config file read; `None` where the profile allows a skip.
-fn load(drafter: &[&str], drafts: &str) -> Option<(Loaded, String)> {
-    let path = ignis_core::flash_next::qwen4_test_artifact();
-    let file = if ignis_core::flash_next::qwen4_test_experts_nvfp4() { "nvfp4" } else { "trellis" };
+/// `main`'s load of `family`'s file with `drafter`'s options, no config file
+/// read: Qwen4-35B-A3B's under `--profile rtx5090`, Flash-Next's under the
+/// RTX 5090 profile's settings (the card's built-in default) at a 16,384-token
+/// context with no KV-RAM or KV-disk tier; `None` where the profile allows a
+/// skip.
+fn load(family: ModelFamily, drafter: &[&str], drafts: &str) -> Option<(Loaded, String)> {
+    let (path, file, options): (_, _, &[&str]) = match family {
+        ModelFamily::FlashNext => (
+            machine_path("IGNIS_FLASH_NEXT_DIR").join(ARTIFACT_FILE_NAME),
+            "flash-next",
+            &["--model-max-context", "16384", "--reuse-retained-host", "2", "--reuse-kv-host-pool-bytes", "0", "--kv-disk-bytes", "0"],
+        ),
+        _ => (
+            ignis_core::flash_next::qwen4_test_artifact(),
+            if ignis_core::flash_next::qwen4_test_experts_nvfp4() { "nvfp4" } else { "trellis" },
+            &["--profile", "rtx5090", "--reuse-retained-host", "0"],
+        ),
+    };
     if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
-    let mut args: Vec<String> =
-        ["--profile", "rtx5090", "--reuse-retained-host", "0", "--model-idle-unload", "0", "--model-loop-guard", "off"]
-            .map(String::from)
-            .to_vec();
+    let mut args: Vec<String> = options.iter().map(|flag| flag.to_string()).collect();
+    args.extend(["--model-idle-unload", "0", "--model-loop-guard", "off"].map(String::from));
     args.extend(drafter.iter().map(|flag| flag.to_string()));
     let ignis_server::config::ConfigOutcome::Config(config) =
         ignis_server::config::resolve(&args, |_| None).expect("the options resolve")
     else {
         unreachable!("flags without --help are a config")
     };
-    let config = ignis_server::config::Config { model: model().to_owned(), model_named: true, ..config };
+    let config = ignis_server::config::Config { model: family.model_id().to_owned(), model_named: true, ..config };
     let loaded = match ignis_server::load::prepare_model(&config, &path).and_then(ignis_server::load::load_model) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -151,14 +168,14 @@ const CORPUS_CASES: usize = 3;
 
 const ASK: &str = "Invent a pet for a children's story and describe it: its name, what animal it is, its age in years and its favourite toys.";
 
-/// The held requests: each surface, each format, then the first
-/// [`CORPUS_CASES`] schemas of the corpus on chat completions; each with the
-/// schema its answer is validated under, if it has one.
-fn requests() -> Vec<(String, &'static str, String, Option<Json>)> {
+/// The held requests to `family`'s load: each surface, each format, then the
+/// first [`CORPUS_CASES`] schemas of the corpus on chat completions; each
+/// with the schema its answer is validated under, if it has one.
+fn requests(family: ModelFamily) -> Vec<(String, &'static str, String, Option<Json>)> {
     let schema: JsonValue = serde_json::from_str(SCHEMA).unwrap();
     let common = |body: JsonValue| {
         let mut body = body;
-        body["model"] = json!(model());
+        body["model"] = json!(family.model_id());
         body["temperature"] = json!(0);
         body["enable_thinking"] = json!(false);
         body.to_string()
@@ -232,6 +249,40 @@ fn answer_text(path: &str, response: &JsonValue) -> String {
     }
 }
 
+/// `name`'s request on `loaded`: its answer, which parses as an object and,
+/// with a schema, is valid under it, and its token count.
+async fn held_answer(loaded: &Loaded, what: &str, name: &str, path: &str, body: &str, schema: Option<&Json>) -> (String, u64) {
+    let started = Instant::now();
+    let (status, text) = send(loaded.app(), "POST", path, Some(body.to_owned())).await;
+    assert_eq!(status, 200, "{what} {name}: {text}");
+    let response: JsonValue = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{what} {name}: {e}: {text}"));
+    let answer = answer_text(path, &response);
+    let value = Json::parse(&answer).unwrap_or_else(|e| panic!("{what} {name}: the answer does not parse ({e}): {answer:?}"));
+    assert!(matches!(value, Json::Obj(_)), "{what} {name}: not an object: {answer:?}");
+    if let Some(schema) = schema {
+        let violations = ignis_grammar::validate::violations(schema, &value);
+        assert!(violations.is_empty(), "{what} {name}: {violations:?}: {answer:?}");
+    }
+    let tokens = written(path, &response);
+    println!("structured output gpu: {what} {name}: {} ms, {tokens} tokens: {answer:?}", started.elapsed().as_millis());
+    (answer, tokens)
+}
+
+/// The held answers `requests` asked of `loaded` since `before` ran verify
+/// rounds, drafted, and committed drafts.
+async fn kept_their_drafts(loaded: &Loaded, what: &str, before: &str, requests: usize) {
+    let after = settled(&loaded.metrics, before, requests as u64).await;
+    let moved = |name: &str| counter(&after, name) - counter(before, name);
+    let (rounds, drafted, accepted) = (
+        moved("ignis_speculative_rounds_total"),
+        moved("ignis_speculative_drafted_tokens_total"),
+        moved("ignis_speculative_accepted_tokens_total"),
+    );
+    println!("structured output gpu: {what}: {rounds} verify rounds, {drafted} drafted, {accepted} accepted over the held answers");
+    assert!(rounds > 0 && drafted > 0, "{what}: the held answers ran no verify round: {rounds} rounds, {drafted} drafted");
+    assert!(accepted > 0, "{what}: no draft of a held answer was committed");
+}
+
 #[tokio::test]
 #[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
 async fn qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_drafts() {
@@ -244,25 +295,12 @@ async fn qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_d
         (vec!["--spec-backend", "mtp"], "mtp"),
         (vec!["--spec-backend", "dflash2", window.as_str(), "7"], "dflash2"),
     ] {
-        let Some((loaded, what)) = load(&drafter, drafts) else { return };
+        let Some((loaded, what)) = load(ModelFamily::Qwen4_35bA3b, &drafter, drafts) else { return };
         let before = scrape(&loaded.metrics).await;
-        let requests = requests();
+        let requests = requests(ModelFamily::Qwen4_35bA3b);
         let mut answers = Vec::new();
         for (name, path, body, schema) in &requests {
-            let started = Instant::now();
-            let (status, text) = send(loaded.app(), "POST", path, Some(body.clone())).await;
-            assert_eq!(status, 200, "{what} {name}: {text}");
-            let response: JsonValue = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{what} {name}: {e}: {text}"));
-            let answer = answer_text(path, &response);
-            let value = Json::parse(&answer).unwrap_or_else(|e| panic!("{what} {name}: the answer does not parse ({e}): {answer:?}"));
-            assert!(matches!(value, Json::Obj(_)), "{what} {name}: not an object: {answer:?}");
-            if let Some(schema) = schema {
-                let violations = ignis_grammar::validate::violations(schema, &value);
-                assert!(violations.is_empty(), "{what} {name}: {violations:?}: {answer:?}");
-            }
-            let tokens = written(path, &response);
-            println!("qwen4 structured output gpu: {what} {name}: {} ms, {tokens} tokens: {answer:?}", started.elapsed().as_millis());
-            answers.push((answer, tokens));
+            answers.push(held_answer(&loaded, &what, name, path, body, schema.as_ref()).await);
         }
         if plain.is_none() {
             plain = Some(answers);
@@ -272,15 +310,22 @@ async fn qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_d
         for ((name, ..), (answer, plain)) in requests.iter().zip(answers.iter().zip(plain)) {
             assert_eq!(answer, plain, "{what} {name}: speculation changed the held answer from the one without a drafter");
         }
-        let after = settled(&loaded.metrics, &before, requests.len() as u64).await;
-        let moved = |name: &str| counter(&after, name) - counter(&before, name);
-        let (rounds, drafted, accepted) = (
-            moved("ignis_speculative_rounds_total"),
-            moved("ignis_speculative_drafted_tokens_total"),
-            moved("ignis_speculative_accepted_tokens_total"),
-        );
-        println!("qwen4 structured output gpu: {what}: {rounds} verify rounds, {drafted} drafted, {accepted} accepted over the held answers");
-        assert!(rounds > 0 && drafted > 0, "{what}: the held answers ran no verify round: {rounds} rounds, {drafted} drafted");
-        assert!(accepted > 0, "{what}: no draft of a held answer was committed");
+        kept_their_drafts(&loaded, &what, &before, requests.len()).await;
     }
+}
+
+/// GitHub #994 (#581): Flash-Next, on one load with its MTP head, the n-gram
+/// table's rows partly on disk as the server's default leaves them (the
+/// verify round's deferred cut): every held answer parses, fits its schema,
+/// and ran verify rounds that committed drafts.
+#[tokio::test]
+#[ignore = "GPU profile only: the real Flash-Next artifact, about 40 GiB of host RAM, and the card exclusively"]
+async fn flash_next_serves_answers_held_to_a_format_with_its_mtp_head_and_keeps_its_drafts() {
+    let Some((loaded, what)) = load(ModelFamily::FlashNext, &["--spec-backend", "mtp"], "mtp") else { return };
+    let before = scrape(&loaded.metrics).await;
+    let requests = requests(ModelFamily::FlashNext);
+    for (name, path, body, schema) in &requests {
+        held_answer(&loaded, &what, name, path, body, schema.as_ref()).await;
+    }
+    kept_their_drafts(&loaded, &what, &before, requests.len()).await;
 }

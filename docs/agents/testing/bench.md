@@ -686,8 +686,16 @@ with its own `make stop` after. The table names the drafter the server reports
   which keep their first reads, on two prompts, as corrected).
   `make start MODEL=qwen4-35b-a3b SPEC=dflash2` needs `DRAFT_TOKENS=7`: the
   window the profile gives the MTP head is the head's.
+- **Flash-Next, RTX 5090, 2026-12-23** (GitHub #994, #581; `make start
+  MODEL=flash-next SPEC=mtp LANES=4`, an empty config file: four lanes so
+  the three neighbours and the measured request run at once). `held/free`
+  JSON answer alone / beside: 1.096 / 1.031, the held answer another text
+  (221.0 tokens against 153.0, both parsing); drafts kept 1.26; misses 0.45
+  per 100 tokens held. Its tool-call rows hold nothing: `strict` is inert
+  on Flash-Next, so the "held" cell is the free call sent again
+  ([finding](../../findings/2026-12-23-flash-next-holds-an-answer-to-its-schema-with-its-mtp-head.md)).
 - **A model that does not serve it.** A held request refused
-  `model_unsupported` (Flash-Next before its ticket, #581) is
+  `model_unsupported` (Qwen4-35B-A3B and Flash-Next before #994) is
   not a figure: the kind is reported as not served, and when both kinds are the
   run prints that and exits 3, with no table.
 - **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),

@@ -888,16 +888,16 @@ is never clamped. Fix or remove the field the `param` names
 ### A `400` naming `response_format`
 
 `json_object` and `json_schema` are served on the 27B, and from 0.12.2 on
-Qwen4-35B-A3B. A schema
+Qwen4-35B-A3B and Flash-Next. A schema
 the grammar refuses answers with the refusal's own `code` and a message naming
 the keyword or the limit and where: under `strict: true`, a keyword outside
 OpenAI's strict subset (`unsupported_keyword`), an object that is not closed
 (`additional_properties_not_false`) or a property `required` does not list
 (`not_all_required`); `strict` or not, a schema past one of OpenAI's limits
 (`too_many_properties`, ...). Fix the schema, or send it without `strict` to
-have the keyword served inert. Flash-Next answers `model_unsupported` naming
-itself, as 0.12.1 does on Qwen4-35B-A3B: send it to the 27B (or from 0.12.2
-to Qwen4-35B-A3B), or `{"type": "text"}`. A tokenizer whose
+have the keyword served inert. 0.12.1 answers `model_unsupported` naming
+Qwen4-35B-A3B or Flash-Next: send it to the 27B, or `{"type": "text"}`, or
+update. A tokenizer whose
 `<tool_call>` is not one token refuses `tools` a turn may call beside
 structured output; send `tool_choice: "none"`
 ([Structured output](api/structured-output.md#what-is-refused)).

@@ -115,6 +115,12 @@ stream.
   a decision takes about 0.8 s on the RTX 5090, about twenty times
   Qwen4-35B-A3B's
   ([the measurement](../../findings/2026-12-22-flash-next-answers-v1-decide.md)).
+- From 0.12.2 it serves [structured output](../api/structured-output.md)
+  with its MTP head kept: a JSON answer held to its schema writes at 1.096
+  of the speed of the same question answered free on the RTX 5090, another
+  text than the free one, and the requests beside it keep their drafts
+  ([the measurement](../../findings/2026-12-23-flash-next-holds-an-answer-to-its-schema-with-its-mtp-head.md)).
+  It holds no tool's call: `strict: true` stays inert.
 
 ## Read more
 

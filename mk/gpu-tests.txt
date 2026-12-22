@@ -300,7 +300,7 @@ measured crates/server/tests/qwen4_held_tools_gpu.rs             93s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/qwen4_solo_loan_gpu.rs              131s
-measured crates/server/tests/qwen4_structured_output_gpu.rs      51s
+measured crates/server/tests/qwen4_structured_output_gpu.rs      98s
 measured crates/server/tests/vision_residency_gpu.rs             18s
 
 # --- what the tests ask of the machine beside the card (#904) -----------------
@@ -319,7 +319,7 @@ measured crates/server/tests/vision_residency_gpu.rs             18s
 margin host-ram 4G
 needs host-ram 37.5G crates/server/tests/flash_next_decide_gpu.rs
 needs host-ram 36.8G crates/server/tests/flash_next_vision_canary_gpu.rs
-needs host-ram 34.4G crates/server/tests/flash_next_parallel_tool_calls_gpu.rs
+needs host-ram 34.4G crates/server/tests/flash_next_parallel_tool_calls_gpu.rs crates/server/tests/qwen4_structured_output_gpu.rs
 needs host-ram 33.2G crates/server/tests/flash_next_acceptance_gpu.rs crates/server/tests/flash_next_serving_gpu.rs
 needs host-ram 33.2G crates/server/tests/flash_next_vision_large_image_gpu.rs crates/server/tests/flash_next_vision_long_prompt_gpu.rs
 needs host-ram 33.2G crates/server/tests/flash_next_vision_mtp_gpu.rs crates/server/tests/flash_next_vision_reuse_http_gpu.rs

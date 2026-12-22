@@ -1092,10 +1092,10 @@ impl ModelFamily {
     /// leaf repairs a miss from the scores its round kept, and
     /// Qwen4-35B-A3B, whose program keeps them on a plain round, a prefill's
     /// draw (GitHub #1006) and a verify round the host cut, with either
-    /// drafter (GitHub #994). Flash-Next, which shares that program, serves
-    /// none yet (#581).
+    /// drafter (GitHub #994), and Flash-Next, which runs that program with
+    /// its MTP head (GitHub #994, #581).
     pub fn serves_structured_output(self) -> bool {
-        matches!(self, ModelFamily::Qwen38_27b | ModelFamily::Qwen4_35bA3b)
+        matches!(self, ModelFamily::Qwen38_27b | ModelFamily::Qwen4_35bA3b | ModelFamily::FlashNext)
     }
 
     /// Whether the model holds a **tool's calls** to its schema (strict
