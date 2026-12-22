@@ -313,7 +313,11 @@ thermometer's sign is the opening step's second choice after `null`, which
 
 - One run of each start, one card; the candidates were asked of
   Qwen4-35B-A3B's trellis file only, and its NVFP4 file read the chosen text
-  alone, in process (above).
+  alone, in process (above). Under the first text, read the same way on
+  2026-12-22, the NVFP4 file separated 15 of 18 numeric pairs (0.879 / 0.057;
+  not the apples, the runner, the weighing scale) and 1 of 5 counts of zero
+  (0.166 / 0.007), read every count of zero 0, kept the 34 cases under
+  `hidden`, and read the thermometer's twin with the detail as -7.5.
 - One load of each model asked the five candidates, one after the other, once
   each: no spread between starts, and candidate 4's two misses on the 27B sit
   at margins (3 pixels, one width) another start may read otherwise. Only the
