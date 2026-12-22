@@ -1672,8 +1672,17 @@ config_group! {
         /// every question and every kind of evidence. The default was chosen
         /// by measurement on the twin set (GitHub #1000); another wording is
         /// an unmeasured one. A constrained decode's "no value" lists no
-        /// option and says what it means in a sentence of its own.
+        /// option and is said in `no_value_wording`.
         undetermined_wording: Text = crate::decide::DEFAULT_UNDETERMINED_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
+        /// What the prompt of a `number`, `scalar`, `point` or `box` by the
+        /// digit chain says of "no value" where it offers it, the same text
+        /// for every model and kind: `{null}` stands for the answer's object
+        /// with no value (`{"value":null}`, `{"x":null}`, `{"x0":null}`),
+        /// `{form}` for the question's sentence giving the reply's form,
+        /// which a text without `{form}` follows; empty, the prompt says
+        /// nothing of it. The default was chosen by measurement (GitHub
+        /// #1001); another text is an unmeasured one.
+        no_value_wording: Text = crate::decide::DEFAULT_NO_VALUE_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
         /// The most tokens a reasoned decision's reasoning may take, at any
         /// `reasoning_effort`: at this many with the reasoning still open,
         /// the server closes it for the model and reads the answer all the

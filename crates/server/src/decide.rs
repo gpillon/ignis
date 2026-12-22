@@ -113,6 +113,23 @@ pub const DIRECT_SYSTEM: &str = "Apply the supplied criterion to the supplied ev
 /// without a build.
 pub const DEFAULT_UNDETERMINED_WORDING: &str = "None of the above can be told from the evidence";
 
+/// What a **constrained decode**'s prompt says of **"no value"** (GitHub
+/// #1001), the default of `decide.no_value_wording`: `{null}` is the
+/// answer's own object with no value, `{form}` the kind's sentence giving the
+/// reply's form ([`crate::numbers::SystemText::offering_no_value`]).
+///
+/// **Measured, not chosen by ear**: of five candidates, asked of the 27B and
+/// Qwen4-35B-A3B's trellis file, the only one that met the bar written before
+/// the run: every answer measured before right under `hidden`, every count
+/// of zero 0, the numeric twins separated
+/// (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`). It
+/// follows the reply's form, which keeps the alignment #254 settled, and
+/// says nothing of zero: a sentence keeping a count of zero a number made
+/// the share fall where the evidence lacks the value, to 6 of 18 numeric
+/// pairs separated on Qwen4-35B-A3B. The same text for every model and every
+/// kind; another one is unmeasured.
+pub const DEFAULT_NO_VALUE_WORDING: &str = "If the evidence does not give the answer, reply with {null} instead.";
+
 /// What a **constrained decode**'s first step offers as **"no value"**
 /// (GitHub #1001): JSON's own, where the answer's object would hold its
 /// value. It must be one token of the loaded tokenizer, which the load
@@ -711,6 +728,9 @@ pub struct UndeterminedSettings<'a> {
     /// The server's `decide.undetermined_wording`: what the prompt says the
     /// option means.
     pub wording: &'a str,
+    /// The server's `decide.no_value_wording`: what a constrained decode's
+    /// prompt says of "no value".
+    pub no_value_wording: &'a str,
     /// The load's [`NO_VALUE`] token ([`no_value_token`]), checked when it
     /// loaded: `None` where its tokenizer splits it, and a constrained decode
     /// then cannot offer the option.
@@ -721,8 +741,13 @@ impl UndeterminedSettings<'static> {
     /// No request-level value and the option off by default: a decision as
     /// it was asked before the option existed, unless a question asks — and
     /// no "no value" token, so a constrained decode asked for it refuses.
-    pub const OFF: Self =
-        Self { request: None, default: Undetermined::Off, wording: DEFAULT_UNDETERMINED_WORDING, no_value: None };
+    pub const OFF: Self = Self {
+        request: None,
+        default: Undetermined::Off,
+        wording: DEFAULT_UNDETERMINED_WORDING,
+        no_value_wording: DEFAULT_NO_VALUE_WORDING,
+        no_value: None,
+    };
 }
 
 /// `text` as an [`Undetermined`], `whose` named in the refusal of a value
@@ -1216,6 +1241,19 @@ impl QuestionKind {
             Self::Locate => String::new(),
         }
     }
+
+    /// A constrained decode's [`QuestionKind::system_text`] in its two parts,
+    /// what it asks and the reply's form, where a text offering "no value"
+    /// goes (GitHub #1001); `None` for a readout and a `locate`.
+    pub fn constrained_text(self, digits: u32) -> Option<crate::numbers::SystemText> {
+        match self {
+            Self::Number => Some(crate::numbers::number_text(digits)),
+            Self::Scalar => Some(crate::scalar::scalar_text(digits)),
+            Self::Point => Some(crate::numbers::point_text(digits)),
+            Self::Box => Some(crate::numbers::box_text(digits)),
+            Self::Noul | Self::Choice | Self::Score | Self::Locate => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,7 +1354,8 @@ pub struct UndeterminedOption {
     /// `hidden` or `answer`: whether the option may win.
     pub setting: Undetermined,
     /// What the prompt says it means: the server's
-    /// `decide.undetermined_wording`.
+    /// `decide.undetermined_wording`, and on a constrained decode its
+    /// `decide.no_value_wording` (GitHub #1001).
     pub description: String,
     /// The answer token it is read on: the label after the declared
     /// options'.
@@ -1456,7 +1495,7 @@ fn prepare_one(
         (true, setting) => match undetermined.no_value {
             Some(token) => Some(UndeterminedOption {
                 setting,
-                description: undetermined.wording.to_owned(),
+                description: undetermined.no_value_wording.to_owned(),
                 answer: AnswerToken { label: NO_VALUE.to_owned(), id: token },
             }),
             None if undetermined.asked(question) => {
@@ -2145,29 +2184,18 @@ pub fn messages_for(state: &Evidence, question: &PreparedQuestion) -> Vec<ChatMe
 /// constrained decode that offers "no value" (GitHub #1001) a text that
 /// offers it too, so under `off` it is the primitive's own, byte for byte.
 ///
-/// A `number` and a `scalar` say it inside their text, before the reply's
-/// form, with zero kept a number ([`crate::numbers::number_system_offering_no_value`],
-/// [`crate::scalar::scalar_system_offering_no_value`]); a `point` and a `box`
-/// after their text, the answer's object with [`NO_VALUE`] where its first
-/// number goes. Each in a sentence of its own, the same for every model: the
-/// undetermined option's wording (`decide.undetermined_wording`) describes one
-/// more option in a list, and a constrained decode lists none.
+/// The offer is the server's `decide.no_value_wording`, one text for every
+/// kind and every model, with the answer's object holding [`NO_VALUE`] where
+/// its first number goes ([`crate::numbers::SystemText::offering_no_value`]):
+/// the undetermined option's wording (`decide.undetermined_wording`)
+/// describes one more option in a list, and a constrained decode lists none.
 fn system_text(question: &PreparedQuestion) -> String {
     let kind = question.prompt_kind();
-    if question.undetermined.is_none() || !kind.is_constrained() {
+    let (Some(option), Some(text)) = (&question.undetermined, kind.constrained_text(question.digits)) else {
         return kind.system_text(question.digits);
-    }
-    match kind {
-        QuestionKind::Number => crate::numbers::number_system_offering_no_value(question.digits),
-        QuestionKind::Scalar => crate::scalar::scalar_system_offering_no_value(question.digits),
-        _ => {
-            let key = kind.layout().map_or("value", |layout| layout.axes[0].0);
-            format!(
-                "{} Or reply with {{\"{key}\":{NO_VALUE}}} if the evidence does not show what the instruction refers to.",
-                kind.system_text(question.digits)
-            )
-        }
-    }
+    };
+    let key = kind.layout().map_or("value", |layout| layout.axes[0].0);
+    text.offering_no_value(&option.description, &format!("{{\"{key}\":{NO_VALUE}}}"))
 }
 
 /// Serialize `fields` as a JSON object **in the order given**.
@@ -3233,6 +3261,7 @@ async fn serve(
         request: request.undetermined.as_deref(),
         default: live.decide.undetermined,
         wording: &live.decide.undetermined_wording,
+        no_value_wording: &live.decide.no_value_wording,
         // GitHub #1001: the "no value" this load checked it can spell.
         no_value: server.active().no_value,
     };

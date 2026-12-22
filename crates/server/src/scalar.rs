@@ -124,29 +124,21 @@ const SPACED_SIGN: &str = " -";
 /// alternatives. `number` keeps the clause because `number` keeps the
 /// field.
 pub fn scalar_system(digits: u32) -> String {
-    format!(
-        "Apply the supplied instruction to the supplied evidence and answer with a single \
-         number, which may have a decimal part and may be negative. Reply with only a JSON \
-         object of the form {{\"value\":N}}, using at most {digits} digits, and close the object \
-         as soon as the number is complete."
-    )
+    scalar_text(digits).joined()
 }
 
-/// [`scalar_system`] offering **"no value"** (GitHub #1001): the answer may
-/// be `null` where the evidence does not give the number, and a quantity the
-/// evidence says is none is 0, not `null`, both said before the reply's
-/// form, which stays the text's
-/// last sentence as in [`scalar_system`] (as
-/// [`crate::numbers::number_system_offering_no_value`] keeps a `number`'s).
-pub fn scalar_system_offering_no_value(digits: u32) -> String {
-    format!(
-        "Apply the supplied instruction to the supplied evidence and answer with a single \
-         number, which may have a decimal part and may be negative, or with null if the evidence \
-         does not give that number; a quantity the evidence says is none is the number 0, not \
-         null. Reply with \
-         only a JSON object of the form {{\"value\":N}} or {{\"value\":null}}, using at most {digits} \
-         digits, and close the object as soon as the number is complete."
-    )
+/// [`scalar_system`] in its two parts ([`crate::numbers::SystemText`]): the
+/// reply's form carries the terminator.
+pub fn scalar_text(digits: u32) -> crate::numbers::SystemText {
+    crate::numbers::SystemText {
+        asks: "Apply the supplied instruction to the supplied evidence and answer with a single \
+               number, which may have a decimal part and may be negative."
+            .to_owned(),
+        form: format!(
+            "Reply with only a JSON object of the form {{\"value\":N}}, using at most {digits} digits, \
+             and close the object as soon as the number is complete."
+        ),
+    }
 }
 
 /// Everything a scalar question needs beyond its prompt.
