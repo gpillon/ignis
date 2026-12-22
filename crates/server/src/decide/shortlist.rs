@@ -489,7 +489,7 @@ async fn read_windows(
 fn rows_of(reply: Reply) -> Result<AttentionScores, Answer> {
     match reply {
         Reply::Rows(rows) => rows,
-        Reply::Answer(answer) => Err(answer),
+        Reply::Answer(answer) | Reply::Reasoned(answer, _) => Err(answer),
     }
 }
 
@@ -568,6 +568,7 @@ fn choice_step(
         within: None,
         locate: None,
         undetermined: None,
+        reasoning: None,
     }
 }
 
@@ -593,6 +594,7 @@ fn found_step(id: &str, instruction: &OrderedValue, alphabet: &ignis_core::decis
         within: None,
         locate: None,
         undetermined: None,
+        reasoning: None,
     }
 }
 
@@ -851,7 +853,7 @@ const STEPS: usize = 3;
 /// A reply that stands for an answer.
 fn answer_of(reply: Reply) -> Answer {
     match reply {
-        Reply::Answer(answer) => answer,
+        Reply::Answer(answer) | Reply::Reasoned(answer, _) => answer,
         Reply::Rows(_) => failed("not_a_readout", "a locate's labelled `choice` came back as rows".to_owned()),
     }
 }

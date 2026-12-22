@@ -194,9 +194,14 @@ the route's `state`, the content, and `questions`, keyed by ids the agent
 chooses, in the route's own shapes, and from 0.12.2 `undetermined`, on the
 call and on a question
 ([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)),
-and nothing else: no `model`, so a call never switches the server, and no
-thinking field. Any other argument is a tool error naming it, before the
-route is asked. It is not read-only.
+and `reasoning_effort`, on the call and on a question, with
+`include_reasoning` on the call
+([reasoning before the answer](../api/decide.md#reasoning-before-the-answer)):
+an agent asks the model to reason first for a question that needs an
+inference, at about a hundred tokens a question on Qwen4-35B-A3B and two
+hundred on the 27B. Nothing else: no `model`, so a call never switches the
+server, and no other thinking field. Any other argument is a tool error
+naming it, before the route is asked. It is not read-only.
 
 The route reads an object's keys in the order they were written, a `state`
 record's and a `choice`'s options among them, and so does the tool: the

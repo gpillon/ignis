@@ -2807,3 +2807,17 @@ Whether a `noul`, `choice` or `score` a request leaves unset carries the undeter
 | `/v1/config` | shown by `GET`, patchable live |
 
 What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence.
+
+### `decide.thinking_budget`
+
+| | |
+|---|---|
+| Flag | `--decide-thinking-budget` |
+| Env var | `IGNIS_DECIDE_THINKING_BUDGET` |
+| Kind | `tokens` |
+| Default | `2048` |
+| Rule | >= 1 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The most tokens a reasoned decision's reasoning may take, at any `reasoning_effort`: at this many with the reasoning still open, the server closes it for the model and reads the answer all the same. Also what each reasoned question reserves beside its prompt.

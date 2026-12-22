@@ -1656,6 +1656,11 @@ config_group! {
         /// description, beside the ones the question declares, the same for
         /// every question and every kind of evidence.
         undetermined_wording: Text = crate::decide::DEFAULT_UNDETERMINED_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
+        /// The most tokens a reasoned decision's reasoning may take, at any
+        /// `reasoning_effort`: at this many with the reasoning still open,
+        /// the server closes it for the model and reads the answer all the
+        /// same. Also what each reasoned question reserves beside its prompt.
+        thinking_budget: Tokens = crate::decide::DEFAULT_THINKING_BUDGET, at_least(1), ALL, [Visible, Patchable];
     }
 }
 
