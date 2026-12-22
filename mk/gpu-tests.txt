@@ -274,6 +274,7 @@ measured crates/runtime/tests/flash_next_lend_bits_gpu.rs        68s
 measured crates/runtime/tests/flash_next_lend_gpu.rs             32s
 measured crates/runtime/tests/kv_ram_arena_gpu.rs                1s
 measured crates/runtime/tests/next_prompt_token_gpu.rs           119s
+measured crates/runtime/tests/qwen4_repair_gpu.rs                17s
 measured crates/runtime/tests/reasoning_redirect_gpu.rs          41s
 measured crates/runtime/tests/vram_plan_gpu.rs                   40s
 measured crates/server/tests/adaptation_gpu.rs                   55s
