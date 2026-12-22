@@ -1975,6 +1975,20 @@ How much of the whole next-token distribution the answer tokens hold,
 whether a restricted softmax is reading the model or renormalizing noise: a
 **decision** whose answer mass is near zero has an argmax that means nothing.
 
+**Undetermined option**:
+The option a **decision** carries beside the ones its question declares, which
+stands for "the evidence does not settle this": an **answer token** of its own
+for a **readout**, the first step's "no value" for a **constrained decode**. It
+is hidden when it takes its share and never wins, so the declared options'
+probabilities sum to less than 1, and an answer when it may win.
+_Avoid_: abstention, don't know, not found (a **locate**'s own answer)
+
+**Reasoned decision**:
+A **decision** whose **readout** or **constrained decode** comes after a
+reasoning of bounded length that the model writes first. The answer is still
+read, never parsed from the reasoning.
+_Avoid_: thinking decision, System Two
+
 **Attention readout**:
 Reading attention heads' pre-softmax scores (`q · k / sqrt(head_dim)`) at a
 prefill's last position over one span of its keys — an image's placeholders, or
