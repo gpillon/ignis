@@ -1,13 +1,14 @@
 # Qwen4-35B-A3B answers `/v1/decide`: its declared options hold the answer mass on both files, 128 and 130 of 144 authored decisions are right against the 27B's 139, and every constrained decode reads its evidence
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-19
 - Last verified: 2026-12-19
 - Scope: serving / `/v1/decide` on Qwen4-35B-A3B (`noul`, `choice`, `score`, `number`, `scalar`, `point` and `box` by the digit chain), its trellis and NVFP4 files on the RTX 5090; tests / `qwen4_decide_gpu`
 - Topic: decide-options
 - Related: [GitHub #990](https://github.com/gpillon/ignis/issues/990), [GitHub #561](https://github.com/gpillon/ignis/issues/561), [GitHub #462](https://github.com/gpillon/ignis/issues/462), [typed-option logit readout](2026-09-19-typed-option-logit-readout.md), [the evidence belongs in the system block](2026-09-20-the-evidence-belongs-in-the-system-block.md), [the decide regression sets under both exception weights](2026-11-18-the-decide-regression-sets-under-both-exception-weights.md), [ADR 0034](../adr/0034-the-leaf-answers-without-generating.md)
 - Superseded by: none
+- Corrected by: [a constrained decode ends on the round that draws its last token](2026-12-22-a-constrained-decode-ends-on-the-round-that-draws-its-last-token.md)
 - Summary: RTX 5090, Qwen4-35B-A3B through `/v1/decide`: 142 (trellis) and 136 (NVFP4) of 144 choices hold over 0.9995 of the mass, 128 and 130 are right, 27 of 27 numbers read, a decision takes 33 to 42 ms.
 
 ## Question
@@ -130,6 +131,11 @@ verifies a draft in it, and its draw goes with the sequence. The 27B's leaf
 takes that round by the same rule. A chat of 16 tokens on the same loads runs
 4 to 8.
 
+> **Corrected 2026-12-22 (#996).** A decode now ends on the round that draws
+> its last token, and runs no verify round under either drafter; the 14 and 19
+> were the decodes whose closing round fit the drafter's writes before the
+> sequence's capacity ([a constrained decode ends on the round that draws its last token](2026-12-22-a-constrained-decode-ends-on-the-round-that-draws-its-last-token.md)).
+
 **A `score`** over a text, three levels: the complaint reads `Frustrated`,
 at 0.9999 of the probability on both files.
 
@@ -163,7 +169,8 @@ Observed:
 - Every constrained decode measured reads its evidence, and neither drafter
   changes an answer or a probability. A step with a permitted set takes no
   draft; the closing round of a decode, which has none, runs as a verify
-  round on about half of them.
+  round on about half of them. *Corrected 2026-12-22 (#996): that round is
+  no longer run, and no decode verifies a draft.*
 - Case 6 is wrong on both files and case 13 too; the files disagree on two
   cases (8, 17), each right on one of them alone.
 - Every kind read from the logits or drawn under a constraint answers over

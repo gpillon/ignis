@@ -806,6 +806,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
                 permitted: None,
                 reasoning_close: None,
                 anchor_emitted: false,
+                emits_draw: false,
                 checked: false,
             },
             DecodeJob {
@@ -816,6 +817,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
                 permitted: None,
                 reasoning_close: None,
                 anchor_emitted: false,
+                emits_draw: false,
                 checked: false,
             },
         ])
@@ -869,6 +871,7 @@ fn the_adapter_holds_a_constrained_draw_for_the_round_that_emits_it() {
                 permitted,
                 reasoning_close: None,
                 anchor_emitted: false,
+                emits_draw: false,
                 checked: false,
             }])
             .unwrap()
@@ -1106,6 +1109,7 @@ fn adapter_rejects_decode_batches_larger_than_the_resident_lane_bound() {
             permitted: None,
             reasoning_close: None,
             anchor_emitted: false,
+            emits_draw: false,
             checked: false,
         })
         .collect();
@@ -1232,6 +1236,7 @@ fn adapter_maps_allocation_and_decode_errors_without_losing_live_state() {
             permitted: None,
             reasoning_close: None,
             anchor_emitted: false,
+            emits_draw: false,
             checked: false,
 }]),
         Err(ComputeError::Kernel(-19))
@@ -1271,6 +1276,7 @@ fn adapter_enforces_max_tokens_and_eos() {
         permitted: None,
         reasoning_close: None,
         anchor_emitted: false,
+        emits_draw: false,
         checked: false,
 };
     assert_eq!(
@@ -1298,6 +1304,7 @@ fn adapter_enforces_max_tokens_and_eos() {
                 permitted: None,
                 reasoning_close: None,
                 anchor_emitted: false,
+                emits_draw: false,
                 checked: false,
 }])
             .unwrap(),
@@ -1324,6 +1331,7 @@ fn adapter_can_keep_a_measurement_lane_alive_past_eos() {
         permitted: None,
         reasoning_close: None,
         anchor_emitted: false,
+        emits_draw: false,
         checked: false,
 };
 
@@ -1355,6 +1363,7 @@ fn adapter_decodes_multiple_requests_in_one_ordered_leaf_round() {
                     permitted: None,
                     reasoning_close: None,
                     anchor_emitted: false,
+                    emits_draw: false,
                     checked: false,
                 },
                 DecodeJob {
@@ -1365,6 +1374,7 @@ fn adapter_decodes_multiple_requests_in_one_ordered_leaf_round() {
                     permitted: None,
                     reasoning_close: None,
                     anchor_emitted: false,
+                    emits_draw: false,
                     checked: false,
                 },
             ])
@@ -2009,6 +2019,7 @@ fn job(request: u64, params: DecodeParams, remaining_tokens: u32) -> DecodeJob {
         permitted: None,
         reasoning_close: None,
         anchor_emitted: false,
+        emits_draw: false,
         checked: false,
     }
 }
@@ -3033,6 +3044,7 @@ fn round_after(anchor_emitted: bool, remaining_tokens: u32, permitted: Option<ig
         permitted,
         reasoning_close: None,
         anchor_emitted,
+        emits_draw: false,
         checked: false,
     }
 }
@@ -3127,6 +3139,38 @@ fn a_constrained_first_token_leaves_with_its_probability() {
     let next = compute.decode_step(&[round_after(false, 7, None)]).unwrap().remove(0);
     assert_eq!(next.tokens, vec![4]);
     assert_eq!(next.probabilities, vec![STUB_PERMITTED_PROBABILITY], "the draw the anchor round made");
+}
+
+/// GitHub #996: a constrained decode's round emits its own draw with that
+/// draw's probability, as the prefill emits its first token, and holds
+/// nothing for the round after, which takes the draw as an anchor already
+/// emitted.
+#[test]
+fn a_round_that_emits_its_draw_sends_it_with_its_probability() {
+    let (_leaf, compute) = reporting(StubLeaf::with_tokens([3, 4, 5]));
+    let digits: ignis_core::constrained::PermittedSet = vec![3, 4, 5].into();
+    let outcomes = compute
+        .prefill_step(&[PrefillJob {
+            permitted: Some(digits.clone()),
+            ..prefill(1, Some(8))
+        }])
+        .unwrap();
+    assert_eq!(
+        outcomes[0].emitted,
+        Some(DecodeOutcome::constrained_run(vec![3], vec![STUB_PERMITTED_PROBABILITY]))
+    );
+
+    let emits = || DecodeJob { emits_draw: true, ..round_after(true, 7, Some(digits.clone())) };
+    for draw in [4, 5] {
+        let round = compute.decode_step(&[emits()]).unwrap().remove(0);
+        assert_eq!(
+            (round.tokens, round.probabilities),
+            (vec![draw], vec![STUB_PERMITTED_PROBABILITY]),
+            "the round's own draw and its probability, its anchor not again"
+        );
+    }
+    let after = compute.decode_step(&[round_after(true, 6, None)]).unwrap().remove(0);
+    assert!(after.tokens.is_empty() && after.probabilities.is_empty(), "nothing held for the round after: {after:?}");
 }
 
 /// #518: `max_tokens` clamps the round after the prefill counting the anchor

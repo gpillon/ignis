@@ -1082,11 +1082,25 @@ impl MockCompute {
                 // and no speculation, no EOS and no token cap (the schedule
                 // is the budget, and the scheduler owns it).
                 if let Some(emitted) = g.pending.remove(&job.request) {
+                    let mut drew = None;
                     if let Some(permitted) = &job.permitted {
                         let next = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                         g.pending.insert(job.request, next);
+                        drew = Some(next);
                     }
                     *g.generated.entry(job.request).or_insert(0) += 1;
+                    // GitHub #996: a round that emits its draw sends it after
+                    // its anchor, which it emits only where the round before
+                    // did not.
+                    if let Some(next) = drew.filter(|_| job.emits_draw) {
+                        let mut tokens = vec![next.token];
+                        let mut probabilities = vec![next.probability];
+                        if !job.anchor_emitted {
+                            tokens.insert(0, emitted.token);
+                            probabilities.insert(0, emitted.probability);
+                        }
+                        return DecodeOutcome::constrained_run(tokens, probabilities);
+                    }
                     // #518: an anchor the prefill emitted is not emitted again.
                     if job.anchor_emitted {
                         return DecodeOutcome::run(Vec::new());
@@ -2320,6 +2334,7 @@ mod tests {
             permitted: None,
             reasoning_close: None,
             anchor_emitted: false,
+            emits_draw: false,
             checked: false,
         };
         gated.arm_at(7, 2);
@@ -2351,6 +2366,7 @@ mod tests {
             permitted: None,
             reasoning_close: None,
             anchor_emitted: false,
+            emits_draw: false,
             checked: false,
         };
         gated.arm_at(7, 0);

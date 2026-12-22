@@ -624,19 +624,42 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
     images(app, &what).await;
 }
 
+/// The time one constrained decode takes through the route, asked ten times
+/// on a load: the median and the spread, in ms. GitHub #996 reads the round
+/// that closed a decode by it.
+async fn decode_time(app: &axum::Router) -> (f64, f64, f64) {
+    let body = format!(
+        r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"number","instructions":"How many invoices were rejected?","digits":3}}}}}}"#,
+        quoted(model()),
+        quoted(BATCH),
+    );
+    let mut ms = Vec::new();
+    for _ in 0..10 {
+        let start = Instant::now();
+        let (status, response) = decide(app, body.clone()).await;
+        ms.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(status, 200, "{response}");
+    }
+    ms.sort_by(f64::total_cmp);
+    (ms[ms.len() / 2], ms[0], ms[ms.len() - 1])
+}
+
 /// The constrained decodes and the entailment readouts on a load without a
 /// drafter, then under each of the model's two: the same answers, to the
-/// last digit of each probability. No draft reaches an answer: a readout
-/// runs no verify round, and a constrained decode at most one, its closing
-/// round, which holds no set and whose draw goes with the sequence (the
-/// 27B's leaf runs that round the same way). A chat on the same load runs
-/// more than that for its few tokens, which is what makes the count a reading.
+/// last digit of each probability, and no verify round. A readout ends at
+/// its prefill, and a constrained decode draws every token under its step's
+/// set, which takes no draft, and ends on the round that draws its last
+/// token (GitHub #996): until then the round after it, which held no set,
+/// ran as a verify round on 14 of the 27 decodes with the MTP head and 19
+/// with DFlash2. A chat on the same load runs verify rounds for its few
+/// tokens, which is what makes the count a reading.
 #[tokio::test]
 #[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
 async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_draft_reaches_its_answer() {
     const ROUNDS: &str = "ignis_speculative_rounds_total";
     let window = format!("--{}-spec-draft-tokens", ignis_server::config::field::scope(ModelFamily::Qwen4_35bA3b));
     let mut plain = None;
+    let mut verified = Vec::new();
     for (drafter, drafts) in [
         (vec!["--spec-backend", "off"], "off"),
         (vec!["--spec-backend", "mtp"], "mtp"),
@@ -651,9 +674,14 @@ async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_dra
         let asked = readouts.as_object().expect("the logits").len() as u64;
         let read = settled(&loaded.metrics, &decoded, asked).await;
         assert_eq!(counter(&read, ROUNDS), counter(&decoded, ROUNDS), "{what}: a readout ran a verify round");
-        assert!(closing <= decodes.len() as u64, "{what}: {closing} verify rounds over {} constrained decodes", decodes.len());
+        let (median, low, high) = decode_time(loaded.app()).await;
+        println!("{what} one number of three digits, ten times: median {median:.1} ms, {low:.1} to {high:.1}");
+        let timed = settled(&loaded.metrics, &read, 10).await;
+        let closing = closing + counter(&timed, ROUNDS) - counter(&read, ROUNDS);
+        if closing > 0 {
+            verified.push(format!("{what}: {closing} verify rounds over {} constrained decodes", decodes.len() + 10));
+        }
         let Some(plain) = &plain else {
-            assert_eq!(closing, 0, "{what}: a load without a drafter ran a verify round");
             plain = Some((decodes, readouts));
             continue;
         };
@@ -662,10 +690,12 @@ async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_dra
         let chat = format!(r#"{{"model":{},"temperature":0,"enable_thinking":false,"max_tokens":16,"messages":[{{"role":"user","content":"Count from one to ten."}}]}}"#, quoted(model()));
         let (status, text) = send(loaded.app(), "POST", "/v1/chat/completions", Some(chat)).await;
         assert_eq!(status, 200, "{what}: {text}");
-        let rounds = counter(&settled(&loaded.metrics, &read, 1).await, ROUNDS) - counter(&read, ROUNDS);
-        println!("{what} verify rounds: {closing} closing {} constrained decodes, 0 over {asked} readouts, {rounds} over one chat of 16 tokens", plain.0.len());
+        let rounds = counter(&settled(&loaded.metrics, &timed, 1).await, ROUNDS) - counter(&timed, ROUNDS);
+        let content: JsonValue = serde_json::from_str(&text).expect("a chat completion");
+        println!("{what} verify rounds: {closing} over {} constrained decodes, 0 over {asked} readouts, {rounds} over one chat of 16 tokens: {}", plain.0.len() + 10, content["choices"][0]["message"]["content"]);
         assert!(rounds > 0, "{what}: the chat ran no verify round, so the count proves nothing");
     }
+    assert!(verified.is_empty(), "a constrained decode ran a verify round: {verified:?}");
 }
 
 /// GitHub #1004: on this model's program the decision temperature moves

@@ -27,8 +27,8 @@ logits of named answer tokens at a single position: **nothing is generated**,
 they cost one prefill, and `usage.output_tokens` is 0 unless they
 [reason first](#reasoning-before-the-answer). ignis adds five of its
 own: `number`, `scalar`, `point` and `box` generate one constrained token per
-step, so they cost a prefill plus a round per token (a `point` or `box` read
-off the calibrated attention heads costs the prefill alone), and `locate` names
+step, so they cost a prefill plus a round per token after the first (a `point`
+or `box` read off the calibrated attention heads costs the prefill alone), and `locate` names
 a line or an item ([below](#finding-a-line-or-an-item)).
 
 `number`, `scalar`, and a `point` or `box` answered by the digit chain are
@@ -46,7 +46,9 @@ after the answer's forced opening `{"value":`, a space and a `-`, wherever the
 tokenizer spells that as one token.
 The first token of a run is drawn by its prefill,
 not by its first decode round, because a round returns the token the previous
-call made ready.
+call made ready. Each later token leaves with the round that draws it, so a run
+ends on the round that draws its last token, and on a load with a drafter none
+of its rounds drafts: each holds a permitted set.
 
 A `scalar`'s `uncertainty` is in units of the value: each digit's doubt,
 `1 - p`, weighted by its place. A negative `scalar`
@@ -98,7 +100,8 @@ answer.
 On Qwen4-35B-A3B no attention head is calibrated, so a `locate` is refused
 with `422 locate_uncalibrated` and a `point` or `box` asked with
 `"method": "head"` with `422 pointing_head_unavailable`; a `point` with no
-`method` is answered by the digit chain, a prefill and a round per digit.
+`method` is answered by the digit chain, a prefill and a round per token after
+the first.
 0.12.1 answers `model_unsupported` to every decision on this model.
 
 Its answers are not the 27B's. On the 144 authored decisions the 27B reads
