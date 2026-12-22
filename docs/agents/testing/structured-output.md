@@ -205,28 +205,58 @@ repaired from the verify pass's scores, as a plain round's draw is.
   A cut round's shape under the shape rule, which reads what the target
   accepted and not what the cut kept, is part 4 of `dflash2_round_shape_gpu`.
 
-## Qwen4-35B-A3B's kept scores (GitHub #1006, spec #997)
+## Qwen4-35B-A3B's kept scores and cut runs (GitHub #1006, #994, spec #997)
 
 The Flash-Next program keeps a prefill's and a plain round's draw's scores
-and repairs a miss from them; a held lane decodes plain rounds until #994
-keeps its drafts. Nothing is served to a client yet.
+(#1006) and, for a lane whose run the host cut, a verify round's (#994), and
+repairs a miss from them; a held lane keeps its drafts with either drafter.
+Qwen4-35B-A3B serves answers held to a format; Flash-Next does not (#581),
+and no tool's calls are held on Qwen4-35B-A3B yet (#1008).
 
-- **The scheduler with this model's identity** (`cargo test -p ignis-core
-  --test core_cpu qwen4_held_answers::`): `MockCompute::without_host_cut`
-  answers as its leaf does (no host cut; a round with a held lane is plain
-  for every lane). A held answer's misses, the prefill's draw's included,
-  are repaired into the answer the 27B's identity writes with its runs cut.
-- **The record** (`kernel/src/flash_next/kept_scores.h`, host-only):
+- **The scheduler**: the mock's identity is the 27B's, whose verify runs the
+  host cuts, and from #994 this model's too: `structured_verify_cut::` and
+  `repair::` (`cargo test -p ignis-core --test core_cpu`) are both models'.
+- **The routes over the mock with this model's identity** (`cargo test -p
+  ignis-server --test server_cpu qwen4_structured_output_http::`):
+  `structured_output_http.rs` mounted again with `super::structured_family()`
+  at Qwen4-35B-A3B. Over the model's own template and a reduced copy of its
+  tokenizer, with its call form (`qwen4_chat_http::`): a held answer on both
+  surfaces, and a call opened by its own token beside free tools. Its whole
+  tokenizer, as a load builds the grammars (machine-local, the trellis file
+  in `IGNIS_QWEN4_DIR`): `qwen4_grammar_real_tokenizer::`.
+- **The record and where a cut column survives the commit**
+  (`kernel/src/flash_next/kept_scores.h`, host-only):
   `ctest --test-dir kernel/build -R ignis_kernel_flash_next_kept_columns_test`.
-- **On the GPU** (`qwen4_repair_gpu`, the leaf seam, an MTP load of
-  Qwen4-35B-A3B): a repair of the prefill's draw is the masked argmax of the
-  logits the same call read out, a plain round's is the leaf's own draw under
-  the set, each lane reads its own column, a hot repair stays in its mask,
-  and a repair after a later round, after a prefill that kept nothing, of a
-  verify round's draw or after a verify round is refused:
+- **On the GPU, at the leaf seam** (`qwen4_repair_gpu`, an MTP load): a
+  repair of the prefill's draw is the masked argmax of the logits the same
+  call read out, a plain round's is the leaf's own draw under the set, each
+  lane reads its own column, a hot repair stays in its mask, and a repair
+  after a later round, after a prefill that kept nothing, of an uncut verify
+  round's draw or after a verify round is refused:
 
   ```sh
   make gpu-profile GPU_PROFILE_ARGS='-Test a_held_draw_is_repaired_from_the_scores_its_call_kept_on_a_plain_round_and_after_a_prefill'
+  ```
+
+  `qwen4_verify_cut_gpu` (an MTP load, the held lane in lane 0, whose cut
+  column the head's commit writes over and the leaf keeps elsewhere, and in
+  lane 1; a DFlash2 load): the neighbour verifies its drafts every round and
+  writes its text as beside a free lane (round for round on the MTP load),
+  the held lane drafts, and each repair of a cut miss is the draw a twin
+  makes under the same set in one-token rounds over the same text (#838: a
+  row of a round of at most eight rows has the one-token round's bits):
+
+  ```sh
+  make gpu-profile GPU_PROFILE_ARGS='-Test a_held_lane_keeps_its_drafts_beside_a_free_one_and_a_cut_miss_is_repaired_from_its_rounds_scores'
+  ```
+- **On the GPU, through the routes** (`qwen4_structured_output_gpu`, loads
+  of each drafter as `main` makes them): `json_object` and `json_schema` on
+  chat completions and the Responses API parse and fit, and the held
+  answers ran verify rounds. Once on each file (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4`
+  for the second):
+
+  ```sh
+  make gpu-profile GPU_PROFILE_ARGS='-Test qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_drafts'
   ```
 
 ## Held tools (GitHub #611, spec #582, ADR 0094)

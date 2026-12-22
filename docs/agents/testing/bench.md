@@ -620,8 +620,18 @@ with its own `make stop` after. The table names the drafter the server reports
   drafter; alone with DFlash2 the free answer here is not the held text (the
   schema's own block changes it), which is the low end of that spread. Misses
   0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
+- **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994, the card
+  shared; the tool call is not served there yet, #1008). `held/free` JSON
+  answer alone / beside: MTP 0.935 / 1.020, DFlash2 0.734 / 0.982; drafts
+  kept beside a held request 69.9% (MTP) and 63.6% (DFlash2) against 71.8%
+  and 64.8% beside a free one; misses 1.10 per 100 tokens held. The free
+  answer is twice the held one's length here (348 tokens against 181), so the
+  alone ratio reads the text as much as the hold
+  ([finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md)).
+  `make start MODEL=qwen4-35b-a3b SPEC=dflash2` needs `DRAFT_TOKENS=7`: the
+  window the profile gives the MTP head is the head's.
 - **A model that does not serve it.** A held request refused
-  `model_unsupported` (Qwen4-35B-A3B and Flash-Next before their tickets) is
+  `model_unsupported` (Flash-Next before its ticket, #581) is
   not a figure: the kind is reported as not served, and when both kinds are the
   run prints that and exits 3, with no table.
 - **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),
