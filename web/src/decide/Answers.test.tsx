@@ -761,4 +761,47 @@ describe("Answers", () => {
     expect(html).toContain("answer mass");
     expect(html).toContain("the Monitor charts it");
   });
+
+  // GitHub #998, #1001: under the server's default, `hidden`, an answer's
+  // probabilities are shares of the whole beside the undetermined option's,
+  // and under `answer` a constrained decode or a choice may have no value.
+
+  it("reads a noul's no from its own fields beside the undetermined option, and its winner from yes against no", () => {
+    // Yes holds 0.10, the option 0.85: no is 0.05, not 0.90.
+    const html = render([question("a", "noul")], { a: { type: "noul", noul: 0.1, undetermined: 0.85 } });
+    expect(html).toContain(">Yes</p>");
+    expect(html).toContain(">0.100</span>");
+    expect(html).not.toContain("0.900");
+    expect(html).toContain("p(yes) = 0.100");
+  });
+
+  it("does not say the probabilities always add to 1", () => {
+    const html = render([question("a", "noul")], { a: { type: "noul", noul: 0.5 } });
+    expect(html).not.toContain("always add to 1");
+    expect(html).toContain("less than 1");
+  });
+
+  it("says a choice the undetermined option won chose no option, and marks no row the winner", () => {
+    const html = render([question("c", "choice", { options: [{ key: "red", description: "" }, { key: "green", description: "" }] })], {
+      c: { type: "choice", choice: null, probabilities: { red: 0.04, green: 0.06 }, confidence: 0.9, undetermined: 0.9 },
+    });
+    expect(html).toContain("no option chosen");
+    expect(html).toContain("0.040");
+    expect(html).not.toContain("bg-ember align-middle");
+  });
+
+  it("says a number, a scalar, a point and a box with no value have none, rather than failing", () => {
+    const html = render(
+      [question("n", "number"), question("s", "scalar"), question("p", "point"), question("b", "box")],
+      {
+        n: { type: "number", number: null, undetermined: 0.93 },
+        s: { type: "scalar", value: null, undetermined: 0.8 },
+        p: { type: "point", method: "chain", pixels: null, undetermined: 0.7 },
+        b: { type: "box", method: "chain", pixels: null, undetermined: 0.6 },
+      },
+      { mode: "image", images: [image], text: "" },
+      4,
+    );
+    expect(html.match(/no value/g)).toHaveLength(4);
+  });
 });

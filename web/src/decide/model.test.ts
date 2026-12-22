@@ -222,6 +222,11 @@ describe("validate", () => {
     expect(codes(d)).toEqual(["thinking_refused"]);
   });
 
+  it("sends a pasted reasoning_effort, which asks for a reasoned decision the endpoint serves (GitHub #1002)", () => {
+    const d = { ...draft([question("a", "noul")]), extras: [{ key: "reasoning_effort", value: { kind: "string" as const, value: "low" } }] };
+    expect(codes(d)).toEqual([]);
+  });
+
   it("carries the offending question's handle, so the builder can point at it", () => {
     const bad = question("", "noul");
     expect(validate(draft([bad]))[0].uid).toBe(bad.uid);

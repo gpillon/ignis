@@ -142,19 +142,29 @@ function Body({ question, answer, draft }: { question: Question; answer: Answer;
 /**
  * Jev's `noul` answer carries no confidence field, because the number *is*
  * the confidence — so the winning option's own probability is what reads
- * here, which is `p` for a yes and `1 - p` for a no. The raw `p` stays on the
+ * here, which is `p` for a yes and the no's for a no. The raw `p` stays on the
  * page beside it: the answer above is the reading, and this is the figure it
  * was read from.
+ *
+ * The no is what the answer's own fields leave: `1 - p`, less the
+ * undetermined option's share where it carries one (GitHub #998), whose
+ * yes and no are shares of the whole; the winner is the larger of the two.
  */
 function NoulBody({ question, answer }: { question: Question; answer: Extract<Answer, { type: "noul" }> }) {
   const yes = question.yes.trim() || "Yes";
   const no = question.no.trim() || "No";
+  const pNo = 1 - answer.noul - (answer.undetermined ?? 0);
   return (
     <div>
-      <NoulMark value={answer.noul} yes={yes} no={no} />
-      <Confidence value={Math.max(answer.noul, 1 - answer.noul)} note={`p(yes) = ${answer.noul.toFixed(3)}`} />
+      <NoulMark value={answer.noul >= pNo ? 1 : 0} yes={yes} no={no} />
+      <Confidence value={Math.max(answer.noul, pNo)} note={`p(yes) = ${answer.noul.toFixed(3)}`} />
     </div>
   );
+}
+
+/** A choice the undetermined option won, or a constrained decode that drew "no value": said in words. */
+function NoValue({ text }: { text: string }) {
+  return <p className="text-[13px] text-ash">{text}</p>;
 }
 
 function ChoiceBody({ question, answer }: { question: Question; answer: Extract<Answer, { type: "choice" }> }) {
@@ -163,7 +173,11 @@ function ChoiceBody({ question, answer }: { question: Question; answer: Extract<
   const rows = [...declared, ...extra];
   return (
     <div>
-      <p className="font-display text-[28px] font-semibold leading-none text-ember">{answer.choice}</p>
+      {answer.choice === null ? (
+        <NoValue text="no option chosen" />
+      ) : (
+        <p className="font-display text-[28px] font-semibold leading-none text-ember">{answer.choice}</p>
+      )}
       <ol className="mt-3 max-h-[19rem] overflow-y-auto pr-1">
         {rows.map((key) => (
           <DistributionRow
@@ -210,14 +224,15 @@ function ScoreBody({ question, answer }: { question: Question; answer: Extract<A
 }
 
 function NumberBody({ answer }: { answer: Extract<Answer, { type: "number" }> }) {
+  if (answer.number === null) return <NoValue text="no value" />;
   return (
     <div>
       <p className="font-display text-[34px] font-semibold leading-none tabular-nums text-ember">
         {answer.number.toLocaleString()}
-        <span className="ml-2 align-baseline font-display text-[15px] font-medium text-ash">± {answer.uncertainty.toFixed(1)}</span>
+        <span className="ml-2 align-baseline font-display text-[15px] font-medium text-ash">± {(answer.uncertainty ?? NaN).toFixed(1)}</span>
       </p>
       <div className="mt-3">
-        <DigitTrace digits={answer.digits} />
+        <DigitTrace digits={answer.digits ?? []} />
       </div>
       <p className="mt-2 text-[12px] leading-snug text-ash">
         One column per place: the digit it committed and how sure it was. The uncertainty is in units of the number, and it is the
@@ -240,6 +255,7 @@ function NumberBody({ answer }: { answer: Extract<Answer, { type: "number" }> })
  * unless the field it did *not* have to fill is named beside it.
  */
 function ScalarBody({ question, answer }: { question: Question; answer: Extract<Answer, { type: "scalar" }> }) {
+  if (answer.value === null || answer.text === undefined) return <NoValue text="no value" />;
   // What the run spent, read off the spelling: one token per character, plus
   // the brace that closed the object. The response bills the whole request in
   // one figure and never per question, so this is derived rather than
@@ -251,7 +267,7 @@ function ScalarBody({ question, answer }: { question: Question; answer: Extract<
     <div>
       <p className="font-display text-[34px] font-semibold leading-none tabular-nums text-ember">
         {answer.text}
-        <span className="ml-2 align-baseline font-display text-[15px] font-medium text-ash">± {sigma(answer.uncertainty)}</span>
+        <span className="ml-2 align-baseline font-display text-[15px] font-medium text-ash">± {sigma(answer.uncertainty ?? NaN)}</span>
       </p>
       <p className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 font-display text-[12px] tabular-nums text-ash">
         <span title="The f64 the spelling above parsed to. `3` and `3.0` are the same number and not the same answer.">
@@ -267,7 +283,7 @@ function ScalarBody({ question, answer }: { question: Question; answer: Extract<
         )}
       </p>
       <div className="mt-3">
-        <DigitTrace digits={answer.digits} />
+        <DigitTrace digits={answer.digits ?? []} />
       </div>
       <p className="mt-2 text-[12px] leading-snug text-ash">
         One column per digit, and how sure it was of it. The decimal point, the sign and the closing brace were steps of the run
@@ -334,6 +350,10 @@ function headNote(kind: "point" | "box", extent: boolean): string {
  * underneath the way a confidence does.
  */
 function SpatialBody({ answer, draft }: { answer: Extract<Answer, { type: "point" | "box" }>; draft: Draft }) {
+  const pixels = answer.pixels;
+  if (pixels === null) return <NoValue text="no value" />;
+  const uncertainty = answer.uncertainty ?? {};
+  const normalized = answer.normalized ?? {};
   const image = evidenceImage(draft.evidence);
   const axes = AXES[answer.type];
   // A head answer is read in one pass and has no digit trace.
@@ -354,16 +374,16 @@ function SpatialBody({ answer, draft }: { answer: Extract<Answer, { type: "point
             {(natural) =>
               answer.type === "point" ? (
                 <PointGlyph
-                  x={answer.pixels.x ?? 0}
-                  y={answer.pixels.y ?? 0}
-                  sigmaX={answer.uncertainty.x ?? 0}
-                  sigmaY={answer.uncertainty.y ?? 0}
+                  x={pixels.x ?? 0}
+                  y={pixels.y ?? 0}
+                  sigmaX={uncertainty.x ?? 0}
+                  sigmaY={uncertainty.y ?? 0}
                   span={Math.min(natural.width, natural.height)}
                   cell={head}
                   extent={extent}
                 />
               ) : (
-                <BoxGlyph pixels={answer.pixels} sigma={answer.uncertainty} cell={head} />
+                <BoxGlyph pixels={pixels} sigma={uncertainty} cell={head} />
               )
             }
           </ImageMark>
@@ -397,9 +417,9 @@ function SpatialBody({ answer, draft }: { answer: Extract<Answer, { type: "point
             {axes.map((axis) => (
               <tr key={axis} className="border-t border-line/60">
                 <td className="py-1 font-display text-ash">{axis}</td>
-                <td className="py-1 text-right text-ink">{answer.pixels[axis] ?? "—"}</td>
-                <td className="py-1 text-right text-ash">{(answer.uncertainty[axis] ?? 0).toFixed(SPATIAL_DECIMALS)}</td>
-                <td className="py-1 text-right text-ash">{answer.normalized[axis] ?? "—"}</td>
+                <td className="py-1 text-right text-ink">{pixels[axis] ?? "—"}</td>
+                <td className="py-1 text-right text-ash">{(uncertainty[axis] ?? 0).toFixed(SPATIAL_DECIMALS)}</td>
+                <td className="py-1 text-right text-ash">{normalized[axis] ?? "—"}</td>
               </tr>
             ))}
           </tbody>
@@ -813,16 +833,21 @@ function Failed({ code, message }: { code: string; message: string }) {
 /**
  * The one thing these answers cannot show, said once.
  *
- * The probabilities are renormalized over the declared options, so they always
- * sum to 1 and nothing in the body can say how much of the model's own
- * distribution the options held. That figure is the endpoint's single silent
- * failure, and it is a histogram on the metrics listener instead.
+ * The probabilities are shared out among the answers the prompt offered: the
+ * declared options, and under the server's default (GitHub #998) one more
+ * standing for "the evidence does not settle this", whose share the response
+ * carries as `undetermined` and these leave out. Nothing in the body can say
+ * how much of the model's own distribution the offered answers held. That
+ * figure is the endpoint's single silent failure, and it is a histogram on
+ * the metrics listener instead.
  */
 function AnswerMassNote() {
   return (
     <p className="text-[12px] leading-snug text-ash">
-      These probabilities are shared out among the declared options alone, so they always add to 1. How much of the model's own
-      distribution those options actually held — the answer mass — is not in the response; the Monitor charts it.
+      These probabilities are shared out among the answers the prompt offered. Under the server's default one of those stands for
+      "the evidence does not settle this", and its share is not among them, so they may add to less than 1. How much of the
+      model's own distribution the offered answers actually held — the answer mass — is not in the response; the Monitor charts
+      it.
     </p>
   );
 }
