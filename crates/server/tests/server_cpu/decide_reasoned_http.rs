@@ -563,3 +563,34 @@ async fn a_shortlist_reasons_before_its_last_choice_and_not_before_its_narrowing
     assert!((3..=9).contains(&written), "three reasonings of at most three tokens: {response}");
     assert_eq!(response["usage"]["output_tokens"], written, "a locate generates nothing else: {response}");
 }
+
+/// A reasoned decision is answered wherever its reasoning prompt's end falls
+/// against a KV page (GitHub #1003): with the generation opener a page below
+/// the prompt's end, the reasoning — which captures a checkpoint at its
+/// opener — keeps its prompt for the read at a point the scheduler can cut
+/// at. Over a template that says where its opener is, every offset of the
+/// prompt's end within a page is asked.
+#[tokio::test]
+async fn a_reasoned_decision_is_answered_wherever_its_prompt_ends_against_a_page() {
+    let page = SchedulerConfig::default().kv_page_tokens as usize;
+    for words in 0..page {
+        let compute = Arc::new(MockCompute::new());
+        compute.script(0, &encode("ok</think>"));
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },
+            compute.clone() as Arc<dyn ignis_core::Compute>,
+        );
+        let app = Server::new(Engine::new(Box::new(scheduler)), Box::new(crate::reasoning_template::OpenerTemplate))
+            .with_decide(DecideGroup { thinking_budget: 3, ..DecideGroup::default() })
+            .with_request_timeout(std::time::Duration::from_secs(10))
+            .app();
+        let padding = vec!["word"; words].join(" ");
+        let body = format!(
+            r#"{{"state":"The payouts have failed for three days, and every retry since Monday was refused by the bank.","reasoning_effort":"low","questions":{{"q":{{"type":"noul","instructions":"Is it urgent? {padding}"}}}}}}"#
+        );
+        let (status, response) = decide(&app, &body).await;
+        assert_eq!(status, 200, "{words}: {response}");
+        assert_eq!(response["answers"]["q"]["type"], "noul", "{words}: {response}");
+    }
+}
+

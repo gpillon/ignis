@@ -174,3 +174,43 @@ impl TemplateProvider for ReasoningTemplate {
         SimpleTemplateProvider.token_decoder()
     }
 }
+
+/// [`ReasoningTemplate`] that says where its generation opener is, as the
+/// real templates do (GitHub #1003): right before what it writes after the
+/// conversation. A request that generates then captures a prompt checkpoint
+/// there, as on the card.
+pub struct OpenerTemplate;
+
+impl TemplateProvider for OpenerTemplate {
+    fn apply_chat_template(
+        &self,
+        messages: &[ChatMessage],
+        options: &ThinkingOptions,
+        tools: &[JsonValue],
+    ) -> Result<RenderedPrompt, TemplateRejection> {
+        let mut rendered = ReasoningTemplate.apply_chat_template(messages, options, tools)?;
+        rendered.opener_tokens = Some((rendered.tokens.len() - tail(options).len()) as u32);
+        Ok(rendered)
+    }
+
+    fn answer_alphabet(&self) -> AnswerAlphabet {
+        ReasoningTemplate.answer_alphabet()
+    }
+
+    fn encode_literal(&self, text: &str) -> Option<Vec<TokenId>> {
+        ReasoningTemplate.encode_literal(text)
+    }
+
+    fn render_tokens(&self, tokens: &[TokenId]) -> String {
+        ReasoningTemplate.render_tokens(tokens)
+    }
+
+    fn thinking_capabilities(&self) -> ThinkingCapabilities {
+        ReasoningTemplate.thinking_capabilities()
+    }
+
+    fn token_decoder(&self) -> Box<dyn TokenDecoder> {
+        ReasoningTemplate.token_decoder()
+    }
+}
+

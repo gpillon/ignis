@@ -4125,9 +4125,10 @@ fn place_reuse_boundaries(
 
 /// Keep each reasoned question's reasoning prompt for the prompt its answer
 /// is read at, which begins with it (GitHub #1002), until the request is
-/// done: a **reuse boundary** at its end, of a fan-out's lifetime, so the
-/// read prefills only the reasoning and what follows it — an image in the
-/// state included. `None` when no question reasons.
+/// done: a **reuse boundary** at its end, or at its generation opener where
+/// the template says where that is (GitHub #1003), of a fan-out's lifetime,
+/// so the read prefills only the reasoning and what follows it — an image in
+/// the state included. `None` when no question reasons.
 fn keep_reasoning_prompts(server: &crate::Server, rendered: &mut [Rendered]) -> Option<FanOutEnd> {
     if rendered.iter().all(|ready| ready.reasoned.is_none()) {
         return None;
@@ -4135,7 +4136,12 @@ fn keep_reasoning_prompts(server: &crate::Server, rendered: &mut [Rendered]) -> 
     let owner = server.next_fan_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for ready in rendered.iter_mut().filter(|ready| ready.reasoned.is_some()) {
         let tokens = u32::try_from(ready.input.tokens.len()).unwrap_or(u32::MAX);
-        ready.input.reuse_boundaries.push(ignis_core::types::ReuseBoundary::fan_out(tokens, owner));
+        // GitHub #1003: at its generation opener where the template says
+        // where it is. The reasoning, which generates, captures a checkpoint
+        // there, and a boundary past it on the page after would fall in the
+        // chunk that captures, which the scheduler cuts at one point only.
+        let at = ready.input.opener_tokens.filter(|&opener| opener > 0 && opener < tokens).unwrap_or(tokens);
+        ready.input.reuse_boundaries.push(ignis_core::types::ReuseBoundary::fan_out(at, owner));
     }
     Some(FanOutEnd { engine: server.active().text_engine().clone(), owner })
 }
