@@ -191,9 +191,12 @@ off the model rather than generated: a yes/no as the probability of yes, one
 option of a set, a level of a score, a number. It calls
 [`POST /v1/decide`](../api/decide.md) and answers its body as text. It takes
 the route's `state`, the content, and `questions`, keyed by ids the agent
-chooses, in the route's own shapes, and nothing else: no `model`, so a call
-never switches the server, and no thinking field. Any other argument is a
-tool error naming it, before the route is asked. It is not read-only.
+chooses, in the route's own shapes, and from 0.12.2 `undetermined`, on the
+call and on a question
+([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)),
+and nothing else: no `model`, so a call never switches the server, and no
+thinking field. Any other argument is a tool error naming it, before the
+route is asked. It is not read-only.
 
 The route reads an object's keys in the order they were written, a `state`
 record's and a `choice`'s options among them, and so does the tool: the

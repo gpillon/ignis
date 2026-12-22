@@ -8,7 +8,8 @@ sidebar:
 Every setting is one **field** in a **group** — `server`, `model`, `speed`
 ([speed options](speed-options.md)), `vram`,
 `reuse`, `switch`, `spec`, `vision`, `media`, `image`, `speech`, `download`, `ngram`, `kv_disk`,
-`connector` ([the connector](../guides/connector.md#the-settings)) — and has the same name on every surface
+`connector` ([the connector](../guides/connector.md#the-settings)), `decide`
+([decisions](../api/decide.md#when-the-evidence-does-not-settle-the-question)) — and has the same name on every surface
 ([ADR 0046](../../adr/0046-one-declaration-per-config-field.md)):
 
 | Surface | Spelling | Example |

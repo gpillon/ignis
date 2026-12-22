@@ -121,7 +121,7 @@ mod tests {
     fn arguments(message: &[u8]) -> Result<Arguments, String> {
         let table = crate::connector::tools::Table::from_document(&crate::api::openapi(), false);
         let tool = table.named(TOOL).expect("decide is listed");
-        assert_eq!(tool.arguments(), ["questions", "state"]);
+        assert_eq!(tool.arguments(), ["questions", "state", "undetermined"]);
         super::arguments(message, &tool.arguments())
     }
 

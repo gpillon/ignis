@@ -26,6 +26,14 @@ declared options hold is the **answer mass**, exported as a histogram. A low
 mass means the model wanted to say something else, the one failure nothing in
 the answer itself can show.
 
+From 0.12.2 a readout can also say that the evidence does not settle the
+question. Asked with `undetermined`, it carries one more option standing for
+just that: under `hidden` the option takes its share and never wins, so the
+declared options' probabilities sum to less than 1 and the answer says how
+much went to it; under `answer` it may win, and a `choice` then chooses none;
+`off` is the decision without it, byte for byte
+([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
+
 `number`, `point` and `box` generate one constrained digit per step with the
 prefix forced (`{"x":` then three digits), so they cost a prefill plus a round
 per digit. `locate` finds a line in a log, an item in a list or a sentence in a
