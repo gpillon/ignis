@@ -408,7 +408,9 @@ make stop
   loss, every set together, 0.1 to 10, a golden-section search over 1/T) is
   always printed. `--against <earlier.json>` reads each answer the earlier run
   gave, its log-odds against the rest then and now, the same question asked
-  the same way: per set, how many changed, the mean move and the three largest.
+  the same way: per set, how many changed, how many moved by more than
+  `--move-line` (0.5 in log-odds by default), the mean move and the three
+  largest.
   `--from <run.json>` reads a saved run again with no server (`--endpoint`
   then not needed), with `--temperatures` and `--against` as for a live one:
   `make bench-decisions DECISIONS_ARGS='--from .scratch/<n>/a.json --temperatures 1,1.4'`.

@@ -417,12 +417,14 @@ fn a_run_against_an_earlier_one_reads_how_far_each_answer_moved() {
     // 0.5, read no: it moved and changed. Case 2 was no at 0.6, ln 1.5 =
     // 0.405, and is still no, at 0.5.
     assert_eq!((moved.compared, moved.changed), (2, 1));
+    // Moved by more than the line, 0.5 in log-odds by default: case 1 alone.
+    assert_eq!(moved.moved, 1);
     assert!((moved.mean_move.unwrap() - (2.9444 + 0.4055) / 2.0).abs() < 1e-3, "{moved:?}");
     let largest = &moved.largest[0];
     assert_eq!(largest.id, "1");
     assert!((largest.before - 2.9444).abs() < 1e-3 && largest.now.abs() < 1e-9, "{largest:?}");
     let text = decisions::render(&report);
-    assert!(text.contains("against `fake-model`") && text.contains("2.94 -> 0.00"), "{text}");
+    assert!(text.contains("against `fake-model`") && text.contains("2.94 -> 0.00") && text.contains("moved >0.5"), "{text}");
     // Read again from its saved form, no server: the same rows and moves.
     let path = dir.join("now.json");
     std::fs::write(&path, serde_json::to_string(&report).unwrap()).unwrap();
@@ -432,6 +434,10 @@ fn a_run_against_an_earlier_one_reads_how_far_each_answer_moved() {
     let reread = decisions::from_saved(&again).unwrap();
     assert_eq!((reread.rows.clone(), reread.calibration.clone(), reread.moves.clone()), (report.rows.clone(), report.calibration.clone(), report.moves.clone()));
     assert_eq!(decisions::render(&reread), text);
+    // A lower line counts case 2's 0.405 too.
+    again.move_line = 0.4;
+    let lower = decisions::from_saved(&again).unwrap();
+    assert_eq!(lower.moves.iter().find(|m| m.set == Set::Entailment).unwrap().moved, 2);
 }
 
 /// `dir`'s entailment set replaced by `cases`, each `[expected, evidence]`.

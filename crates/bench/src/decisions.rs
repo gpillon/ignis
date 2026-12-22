@@ -93,6 +93,9 @@ pub const CONFIDENCE_EDGES: [f64; 4] = [0.5, 0.7, 0.9, 0.99];
 /// Where the fitted temperature is looked for: the range
 /// `model.decision_temperature` takes (GitHub #1004).
 pub const FIT_RANGE: (f64, f64) = (0.1, 10.0);
+/// How far in log-odds an answer moves from an earlier run's before
+/// `--against` counts it as moved.
+pub const DEFAULT_MOVE_LINE: f64 = 0.5;
 /// A share served as 0 (below what an `f64` holds once a `noul`'s no is
 /// taken from 1) is read as this when it is tempered or its log is taken.
 pub const SHARE_FLOOR: f64 = 1e-16;
@@ -164,6 +167,8 @@ pub struct Options {
     pub against: Option<PathBuf>,
     /// A saved report read again in place of a run, no server asked.
     pub from: Option<PathBuf>,
+    /// How far an answer moves before `against` counts it as moved.
+    pub move_line: f64,
 }
 
 impl Options {
@@ -181,6 +186,7 @@ impl Options {
             temperatures: Vec::new(),
             against: None,
             from: None,
+            move_line: DEFAULT_MOVE_LINE,
         }
     }
 }
@@ -657,6 +663,9 @@ pub struct Move {
     pub compared: usize,
     /// Whose answer is another now.
     pub changed: usize,
+    /// Whose earlier answer's log-odds moved by more than the report's
+    /// `move_line`.
+    pub moved: usize,
     /// The mean of the moves' sizes, where the earlier answer has a share
     /// now (a constrained decode's other value has none).
     pub mean_move: Option<f64>,
@@ -759,6 +768,8 @@ pub struct Report {
     pub fits: Vec<Fit>,
     /// The earlier run read against, by its label.
     pub against: Option<String>,
+    /// How far an answer moved before it counts in [`Move::moved`].
+    pub move_line: f64,
     pub moves: Vec<Move>,
     pub notes: Vec<String>,
     pub voids: Vec<String>,
@@ -979,6 +990,7 @@ impl Report {
             tempered: Vec::new(),
             fits: Vec::new(),
             against: None,
+            move_line: DEFAULT_MOVE_LINE,
             moves: Vec::new(),
             notes: saved.notes,
             voids: saved.voids,
@@ -987,15 +999,17 @@ impl Report {
     }
 
     /// How far this run's answers moved from `earlier`'s, the same question
-    /// asked under the same effort, value and order.
-    pub fn compare(&mut self, earlier: &Report) {
+    /// asked under the same effort, value and order; an answer counts as
+    /// moved past `move_line` in log-odds.
+    pub fn compare(&mut self, earlier: &Report, move_line: f64) {
         let key = |r: &Record| (r.effort.clone(), r.setting, r.set, r.id.clone(), r.reversed);
         let before: HashMap<_, &Record> = earlier.records.iter().map(|r| (key(r), r)).collect();
         let mut moves = Vec::new();
         for effort in &self.efforts {
             for &setting in &self.settings {
                 for set in Set::ALL {
-                    let mut moved = Move { effort: effort.clone(), setting, set, compared: 0, changed: 0, mean_move: None, largest: Vec::new() };
+                    let mut moved =
+                        Move { effort: effort.clone(), setting, set, compared: 0, changed: 0, moved: 0, mean_move: None, largest: Vec::new() };
                     let mut sizes = Vec::new();
                     for now in self.records.iter().filter(|r| r.effort == *effort && r.setting == setting && r.set == set) {
                         let Some(then) = before.get(&key(now)) else { continue };
@@ -1013,6 +1027,7 @@ impl Report {
                         let (Some(then_share), Some(now_share)) = (a.confidence, share) else { continue };
                         let (then_odds, now_odds) = (log_odds(then_share), log_odds(now_share));
                         sizes.push((now_odds - then_odds).abs());
+                        moved.moved += usize::from((now_odds - then_odds).abs() > move_line);
                         moved.largest.push(Moved { id: now.id.clone(), reversed: now.reversed, before: then_odds, now: now_odds });
                     }
                     if moved.compared == 0 {
@@ -1026,6 +1041,7 @@ impl Report {
             }
         }
         self.against = Some(earlier.label.clone());
+        self.move_line = move_line;
         self.moves = moves;
     }
 
@@ -1227,6 +1243,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         tempered: Vec::new(),
         fits: Vec::new(),
         against: None,
+        move_line: opts.move_line,
         moves: Vec::new(),
         notes: Vec::new(),
         voids: Vec::new(),
@@ -1271,7 +1288,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
     }
     report.summarize();
     if let Some(earlier) = &earlier {
-        report.compare(earlier);
+        report.compare(earlier, opts.move_line);
     }
     Ok(report)
 }
@@ -1288,7 +1305,7 @@ pub fn from_saved(opts: &Options) -> Result<Report, String> {
     report.temperatures = opts.temperatures.clone();
     report.summarize();
     if let Some(earlier) = &opts.against {
-        report.compare(&Report::load(earlier)?);
+        report.compare(&Report::load(earlier)?, opts.move_line);
     }
     Ok(report)
 }
@@ -1459,7 +1476,10 @@ pub fn render(report: &Report) -> String {
         out.push_str(&format!(
             "\nagainst `{earlier}`: each answer the earlier run gave, its log-odds against the rest then and now, the same question asked the same way\n"
         ));
-        out.push_str("effort  set          undetermined  compared  changed  mean move  largest moves (id: then -> now)\n");
+        out.push_str(&format!(
+            "effort  set          undetermined  compared  changed  moved >{}  mean move  largest moves (id: then -> now)\n",
+            report.move_line
+        ));
         for m in &report.moves {
             let largest: Vec<String> = m
                 .largest
@@ -1467,12 +1487,13 @@ pub fn render(report: &Report) -> String {
                 .map(|l| format!("{}{}: {:.2} -> {:.2}", l.id, if l.reversed { " reversed" } else { "" }, l.before, l.now))
                 .collect();
             out.push_str(&format!(
-                "{:<7} {:<12} {:<13} {:>8}  {:>7}  {:>9}  {}\n",
+                "{:<7} {:<12} {:<13} {:>8}  {:>7}  {:>9}  {:>9}  {}\n",
                 m.effort,
                 m.set.as_str(),
                 m.setting.as_str(),
                 m.compared,
                 m.changed,
+                m.moved,
                 num(m.mean_move, 3),
                 largest.join("; "),
             ));

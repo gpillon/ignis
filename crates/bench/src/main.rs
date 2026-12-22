@@ -301,7 +301,7 @@
 //!   `decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
 //!             [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
 //!             [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--temperatures 1,1.5,2]
-//!             [--against <earlier decisions.json>] [--from <decisions.json>] [--out <decisions.json>]`
+//!             [--against <earlier decisions.json>] [--move-line 0.5] [--from <decisions.json>] [--out <decisions.json>]`
 //!       The decisions' scenario (GitHub #999, spec #997) against a running
 //!       server: the authored decisions, the entailment set and the twin set
 //!       through `/v1/decide`, one question a request, under each value of
@@ -436,7 +436,7 @@ fn usage() -> String {
   ignis-bench decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
                         [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
                         [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--temperatures 1,1.5,2]
-                        [--against <earlier decisions.json>] [--from <decisions.json>] [--out <decisions.json>]
+                        [--against <earlier decisions.json>] [--move-line 0.5] [--from <decisions.json>] [--out <decisions.json>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
@@ -1807,6 +1807,9 @@ fn decisions_options(args: &[String]) -> Result<ignis_bench::decisions::Options,
             .collect::<Result<_, _>>()?;
     }
     o.against = opt(args, "against").map(Into::into);
+    if let Some(v) = opt(args, "move-line") {
+        o.move_line = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("--move-line {v}: not a number of 0 or more"))?;
+    }
     o.from = opt(args, "from").map(Into::into);
     if o.sets.is_empty() || o.settings.is_empty() || o.efforts.is_empty() {
         return Err("--sets, --undetermined and --efforts each name one at least".to_string());
@@ -3449,7 +3452,8 @@ mod tests {
         let study = decisions_options(&argv(&["--from", "b.json", "--against", "a.json", "--temperatures", "1,1.5,2"])).unwrap();
         assert_eq!(study.temperatures, vec![1.0, 1.5, 2.0]);
         assert_eq!((study.from, study.against), (Some("b.json".into()), Some("a.json".into())));
-        for bad in [&["--sets", "other"][..], &["--undetermined", "maybe"], &["--orders", "random"], &["--share-line", "1.5"], &["--efforts", ","], &["--temperatures", "0"], &["--temperatures", "warm"]] {
+        assert_eq!((defaults.move_line, decisions_options(&argv(&["--from", "b.json", "--move-line", "1"])).unwrap().move_line), (0.5, 1.0));
+        for bad in [&["--sets", "other"][..], &["--undetermined", "maybe"], &["--orders", "random"], &["--share-line", "1.5"], &["--efforts", ","], &["--temperatures", "0"], &["--temperatures", "warm"], &["--move-line", "-1"]] {
             let mut args = vec!["--endpoint", "http://h:1"];
             args.extend_from_slice(bad);
             assert!(decisions_options(&argv(&args)).is_err(), "{bad:?}");
