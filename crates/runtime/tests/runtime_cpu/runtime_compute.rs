@@ -738,6 +738,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
         ignore_eos: false,
         thinking_budget: None,
         starts_in_reasoning: false,
+        permitted_temperature: 1.0,
     };
     let right = DecodeParams {
         max_tokens: Some(4),
@@ -750,6 +751,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
         ignore_eos: false,
         thinking_budget: None,
         starts_in_reasoning: false,
+        permitted_temperature: 1.0,
     };
     compute
         .prefill_step(&[

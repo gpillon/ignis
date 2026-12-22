@@ -4,8 +4,9 @@
 //! answers (CPU only, ADR 0006).
 //!
 //! What a harness sees: the tool listed with `state`, `questions` and
-//! `undetermined` as its input, a decision that is the route's own, read
-//! over the keys in the order the harness wrote them, a `model` or a
+//! `undetermined` as its input, and (GitHub #1002) `reasoning_effort` and
+//! `include_reasoning`, a decision that is the route's own, read
+//! over the keys in the order the harness wrote them, a `model` or another
 //! thinking field refused
 //! before anything runs, and on Flash-Next the server's own
 //! `model_unsupported` as the tool's error. The bodies here are text, never
@@ -174,8 +175,11 @@ const OPTIONS: [&str; 2] = [r#"{"zulu": "the record itself", "alpha": "the note"
 /// question; nothing else is admitted: no `model`, so a call cannot switch
 /// the server, and no thinking field. Its description says in one line when
 /// to use it.
+///
+/// GitHub #1002: and `reasoning_effort`, on the call and on a question, and
+/// `include_reasoning` on the call.
 #[tokio::test]
-async fn decide_is_listed_with_state_questions_and_undetermined_as_its_input() {
+async fn decide_is_listed_with_state_questions_undetermined_and_the_reasoning_as_its_input() {
     let (app, _) = server(ModelFamily::Qwen38_27b);
     let listed = rpc(&app, "tools/list", "{}").await;
     let tool = listed["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "decide").expect("decide is listed");
@@ -184,12 +188,16 @@ async fn decide_is_listed_with_state_questions_and_undetermined_as_its_input() {
     assert_eq!(input["type"], "object", "{input}");
     let mut properties: Vec<&String> = input["properties"].as_object().expect("properties").keys().collect();
     properties.sort();
-    assert_eq!(properties, ["questions", "state", "undetermined"]);
+    assert_eq!(properties, ["include_reasoning", "questions", "reasoning_effort", "state", "undetermined"]);
     assert_eq!(input["required"], json!(["state", "questions"]));
     let values = json!(["hidden", "answer", "off"]);
     assert_eq!(input["properties"]["undetermined"]["enum"], values, "{input}");
     let question = &input["properties"]["questions"]["additionalProperties"]["properties"];
     assert_eq!(question["undetermined"]["enum"], values, "{input}");
+    let efforts = json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(input["properties"]["reasoning_effort"]["enum"], efforts, "{input}");
+    assert_eq!(question["reasoning_effort"]["enum"], efforts, "{input}");
+    assert_eq!(input["properties"]["include_reasoning"]["type"], "boolean", "{input}");
     assert_eq!(input["additionalProperties"], false);
     let description = tool["description"].as_str().unwrap();
     assert_eq!(description.lines().count(), 1, "{description}");
@@ -260,7 +268,6 @@ async fn a_model_or_a_thinking_field_is_refused_before_anything_runs() {
     for (field, value) in [
         ("model", r#""other-model""#),
         ("enable_thinking", "true"),
-        ("reasoning_effort", r#""high""#),
         ("preserve_thinking", "true"),
         ("chat_template_kwargs", r#"{"enable_thinking": true}"#),
     ] {
@@ -329,6 +336,38 @@ async fn the_tool_takes_undetermined_on_the_call_and_on_a_question() {
     assert!(parsed["answers"]["plain"].get("undetermined").is_none(), "{parsed}");
 
     let (app, compute) = server(ModelFamily::Qwen38_27b);
+    let (status, body) = direct(&app, written).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(answer, String::from_utf8_lossy(&body));
+    assert_eq!(prefilled(&compute), through_the_tool);
+}
+
+/// GitHub #1002: the tool takes `reasoning_effort` and `include_reasoning`,
+/// and its answer is the route's: the `noul` read after its reasoning, which
+/// it carries as `reasoning_content`, on a template that reasons.
+#[tokio::test]
+async fn the_tool_takes_a_reasoning_effort_and_returns_the_reasoning_when_asked() {
+    let written = r#"{"state": "the order record", "reasoning_effort": "low", "include_reasoning": true,
+ "questions": {"plain": {"type": "noul", "instructions": "Is it an order?"}}}"#;
+    let reasoning = || {
+        let compute = Arc::new(MockCompute::new());
+        compute.script(0, &crate::reasoning_template::encode("it says order</think>"));
+        let scheduler = ConcreteScheduler::with_config(
+            SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },
+            Arc::clone(&compute) as Arc<dyn ignis_core::Compute>,
+        );
+        let template = Box::new(crate::reasoning_template::ReasoningTemplate);
+        (Server::new(Engine::new(Box::new(scheduler)), template).with_family(ModelFamily::Qwen38_27b).app(), compute)
+    };
+    let (app, compute) = reasoning();
+    let result = decide(&app, written).await;
+    assert_ne!(result["isError"], json!(true), "{result}");
+    let answer = text_of(&result);
+    let parsed: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(parsed["answers"]["plain"]["reasoning_content"], "it says order", "{parsed}");
+    let through_the_tool = prefilled(&compute);
+
+    let (app, compute) = reasoning();
     let (status, body) = direct(&app, written).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(answer, String::from_utf8_lossy(&body));

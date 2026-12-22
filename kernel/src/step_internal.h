@@ -31,6 +31,10 @@ bool sampling_size_ok(const ignis_sampling_params &sampling);
 // A lane that declared no permitted set (P6-06, GitHub #242).
 bool unconstrained(const ignis_sampling_params &sampling);
 
+// A constrained lane whose probability is read at a permitted temperature
+// other than 0 or 1 (GitHub #1004).
+bool tempered(const ignis_sampling_params &sampling);
+
 // The ABI's sampling parameters as the vendored sampler's config, against
 // the sequence's penalty-count row.
 ninfer::ops::SamplingConfig to_sampling_config(const ignis_sampling_params &abi,

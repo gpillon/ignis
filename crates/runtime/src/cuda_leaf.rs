@@ -577,6 +577,7 @@ impl CudaLeaf {
                         stop_ids: stops,
                         close_id: close_id(lane.reasoning_close),
                     },
+                    permitted_temperature: lane.params.permitted_temperature,
                 })
                 .collect();
             let drawn = step::decode_program_round(&model.model, &model.pool, sequences, &draws, None)
@@ -700,9 +701,12 @@ impl StepLeaf for CudaLeaf {
             next_prompt_token,
             keeps_draw,
             keeps_scores,
-            sampling_params(params),
-            &permitted_ids,
-            step_redirect(redirect.as_deref(), &stop_ids),
+            step::LaneDraw {
+                sampling: sampling_params(params),
+                permitted: &permitted_ids,
+                redirect: step_redirect(redirect.as_deref(), &stop_ids),
+                permitted_temperature: params.permitted_temperature,
+            },
             step::MultimodalPrefill {
                 positions: span.positions,
                 rope_delta: span.rope_delta,
@@ -1141,6 +1145,7 @@ impl StepLeaf for CudaLeaf {
             sampling: sampling_params(params),
             permitted: &permitted_ids,
             redirect: step_redirect(redirect.as_deref(), &stop_ids),
+            permitted_temperature: params.permitted_temperature,
         };
         // GitHub #275 (ADR 0041): a text span with an attention readout — a
         // `locate`'s last chunk — arms it on the chunked route, as an
@@ -1746,6 +1751,7 @@ mod tests {
             ignore_eos: false,
             thinking_budget: None,
             starts_in_reasoning: false,
+            permitted_temperature: 1.0,
         });
 
         assert_eq!(

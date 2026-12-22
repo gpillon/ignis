@@ -381,16 +381,21 @@ async fn asking_for_thinking_is_refused_with_the_reason() {
 async fn asking_for_thinking_in_any_shape_this_server_reads_is_refused() {
     // Every field `thinking.rs` resolves thinking from, not only the
     // obvious one — a request that asked through `chat_template_kwargs`, or
-    // through an effort level that *implies* thinking, must not be served
-    // by a path that happened to look at a different field.
-    for body in [
-        r#"{"state":"s","chat_template_kwargs":{"enable_thinking":true},"questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#,
-        r#"{"state":"s","reasoning_effort":"high","questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#,
+    // through an effort level inside it that *implies* thinking, must not be
+    // served by a path that happened to look at a different field. GitHub
+    // #1002: a top-level `reasoning_effort` asks for a reasoned decision,
+    // which this placeholder template cannot give — it closes no reasoning
+    // before the answer — and is refused by chat completions' code for an
+    // effort the template cannot honour.
+    for (body, code) in [
+        (r#"{"state":"s","chat_template_kwargs":{"enable_thinking":true},"questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#, "thinking_unsupported"),
+        (r#"{"state":"s","chat_template_kwargs":{"reasoning_effort":"high"},"questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#, "thinking_unsupported"),
+        (r#"{"state":"s","reasoning_effort":"high","questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#, "reasoning_effort_unsupported"),
     ] {
         let compute = Arc::new(MockCompute::new());
         let (status, response) = decide(&app(compute.clone()), body).await;
         assert_eq!(status, 422, "{body} was served: {response}");
-        assert_eq!(response["error"]["code"], "thinking_unsupported", "{response}");
+        assert_eq!(response["error"]["code"], code, "{response}");
         assert!(compute.prefill_calls().is_empty(), "and cost no prefill");
     }
 }
@@ -3402,6 +3407,209 @@ async fn a_readout_past_its_deadline_is_not_completed() {
 #[tokio::test]
 async fn a_constrained_run_past_its_deadline_is_not_completed() {
     check_a_question_past_its_deadline_is_not_completed(NUMBER_QUESTION, "depth").await;
+}
+
+// ── the temperature a model's decisions are read at (GitHub #1004) ───────
+
+/// [`decide`]'s body as the server wrote it, byte for byte: "the same to the
+/// last digit" is a claim about the text, and a number parsed back into an
+/// `f64` could hide a last digit that moved.
+async fn decide_text(app: &axum::Router, body: &str) -> (u16, String) {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/decide")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned().into_bytes()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// One question of each kind a temperature reaches: three read from the
+/// logits, one drawn under a constraint. One request each, in this order,
+/// on a fresh server: the mock's logits and draws are a function of the
+/// request's id, so two fresh servers asked the same sequence read the same
+/// model.
+const TEMPERED: [(&str, &str); 4] = [
+    ("is_urgent", JEV_NOUL),
+    ("department", JEV_CHOICE),
+    ("frustration", JEV_SCORE),
+    ("depth", NUMBER_QUESTION),
+];
+
+/// The answers as text, one per [`TEMPERED`] question, in its order.
+async fn tempered_answers(app: &axum::Router) -> Vec<String> {
+    let mut answers = Vec::new();
+    for (_, body) in TEMPERED {
+        let (status, text) = decide_text(app, body).await;
+        assert_eq!(status, 200, "{text}");
+        answers.push(text);
+    }
+    answers
+}
+
+/// What the four answered on this mock before the decision temperature
+/// existed, as the server wrote them: captured on main 76305c733's
+/// `/v1/decide` and core.
+const BEFORE_THE_TEMPERATURE: [&str; 4] = [
+    r#"{"model":"test-model","answers":{"is_urgent":{"type":"noul","noul":0.0027953460942582533}},"usage":{"input_tokens":40,"output_tokens":0}}"#,
+    r#"{"model":"test-model","answers":{"department":{"type":"choice","choice":"technical","probabilities":{"billing":0.10617000343048474,"sales":0.0048794945175269005,"technical":0.8889505020519883},"confidence":0.8889505020519883}},"usage":{"input_tokens":45,"output_tokens":0}}"#,
+    r#"{"model":"test-model","answers":{"frustration":{"type":"score","score":0.319335576239893,"legend":{"0":"Calm","1":"Frustrated","2":"Very angry"},"probabilities":{"0":0.6886750548447129,"1":0.303314314070681,"2":0.008010631084605998},"confidence":0.5169041211553959}},"usage":{"input_tokens":39,"output_tokens":0}}"#,
+    r#"{"model":"test-model","answers":{"depth":{"type":"number","number":331,"uncertainty":50.11900186538696,"digits":[{"digit":3,"probability":0.5429999828338623},{"digit":3,"probability":0.6029999852180481},{"digit":1,"probability":0.5509999990463257}]}},"usage":{"input_tokens":58,"output_tokens":3}}"#,
+];
+
+#[tokio::test]
+async fn at_temperature_1_a_decision_answers_to_the_last_digit_what_it_answered_before_the_field_existed() {
+    let unset = tempered_answers(&app(Arc::new(MockCompute::new()))).await;
+    assert_eq!(unset, BEFORE_THE_TEMPERATURE, "the default:\n{}", unset.join("\n"));
+    let named = tempered_answers(&server(Arc::new(MockCompute::new())).with_decision_temperature(1.0).app()).await;
+    assert_eq!(named, BEFORE_THE_TEMPERATURE, "1 named:\n{}", named.join("\n"));
+}
+
+/// The answers of [`TEMPERED`] on a fresh server read at `temperature`.
+async fn answered_at(temperature: f64) -> Vec<JsonValue> {
+    let app = server(Arc::new(MockCompute::new())).with_decision_temperature(temperature).app();
+    let mut answers = Vec::new();
+    for (id, text) in TEMPERED.iter().zip(tempered_answers(&app).await) {
+        let body: JsonValue = serde_json::from_str(&text).unwrap();
+        answers.push(body["answers"][id.0].clone());
+    }
+    answers
+}
+
+/// `probabilities` read at `temperature` from the same answer's at 1: the
+/// definition of a temperature, a logit divided by it, is a share raised to
+/// its inverse and renormalized.
+fn tempered(at_1: &JsonValue, temperature: f64) -> std::collections::BTreeMap<String, f64> {
+    let shares = at_1.as_object().expect("a map");
+    let raised: std::collections::BTreeMap<String, f64> =
+        shares.iter().map(|(name, p)| (name.clone(), p.as_f64().unwrap().powf(1.0 / temperature))).collect();
+    let total: f64 = raised.values().sum();
+    raised.into_iter().map(|(name, p)| (name, p / total)).collect()
+}
+
+fn shares(probabilities: &JsonValue) -> std::collections::BTreeMap<String, f64> {
+    probabilities.as_object().expect("a map").iter().map(|(name, p)| (name.clone(), p.as_f64().unwrap())).collect()
+}
+
+fn close(left: &std::collections::BTreeMap<String, f64>, right: &std::collections::BTreeMap<String, f64>) -> bool {
+    left.len() == right.len() && left.iter().all(|(name, p)| (p - right[name]).abs() < 1e-9)
+}
+
+#[tokio::test]
+async fn away_from_1_the_shares_the_confidence_and_a_numbers_uncertainty_move_and_a_choices_winner_does_not() {
+    let at_1 = answered_at(1.0).await;
+    for temperature in [2.0, 0.5] {
+        let at = answered_at(temperature).await;
+        let softer = temperature > 1.0;
+        // A noul's probability of yes moves toward one half above 1 and away
+        // from it below.
+        let (yes_1, yes) = (at_1[0]["noul"].as_f64().unwrap(), at[0]["noul"].as_f64().unwrap());
+        let expected = yes_1.powf(1.0 / temperature) / (yes_1.powf(1.0 / temperature) + (1.0 - yes_1).powf(1.0 / temperature));
+        assert!((yes - expected).abs() < 1e-9, "at {temperature}: noul {yes}, {expected} from {yes_1} at 1");
+        assert_eq!((yes - 0.5).abs() < (yes_1 - 0.5).abs(), softer, "at {temperature}: {yes} against {yes_1}");
+        // A choice: the same winner, every share the logits divided, the
+        // confidence its winner's share.
+        assert_eq!(at[1]["choice"], at_1[1]["choice"], "the winner never moves: {} against {}", at[1], at_1[1]);
+        let choice = shares(&at[1]["probabilities"]);
+        assert!(close(&choice, &tempered(&at_1[1]["probabilities"], temperature)), "at {temperature}: {choice:?} from {}", at_1[1]);
+        let winner = at[1]["choice"].as_str().unwrap();
+        assert_eq!(at[1]["confidence"].as_f64().unwrap(), choice[winner], "{}", at[1]);
+        assert_eq!(at[1]["confidence"].as_f64().unwrap() < at_1[1]["confidence"].as_f64().unwrap(), softer, "{} against {}", at[1], at_1[1]);
+        // A score: its shares as a choice's, and its value and confidence
+        // read from them.
+        let levels = shares(&at[2]["probabilities"]);
+        assert!(close(&levels, &tempered(&at_1[2]["probabilities"], temperature)), "at {temperature}: {levels:?} from {}", at_1[2]);
+        let level: f64 = levels.iter().map(|(name, p)| name.parse::<f64>().unwrap() * p).sum();
+        assert!((at[2]["score"].as_f64().unwrap() - level).abs() < 1e-9, "{}", at[2]);
+        assert_ne!(at[2]["score"], at_1[2]["score"], "at {temperature}");
+        assert_eq!(at[2]["confidence"].as_f64().unwrap() < at_1[2]["confidence"].as_f64().unwrap(), softer, "{} against {}", at[2], at_1[2]);
+        // A number: the same digits drawn, each one's share of its step's
+        // set lower above 1 and higher below, and the uncertainty with them.
+        assert_eq!(at[3]["number"], at_1[3]["number"], "the value never moves: {} against {}", at[3], at_1[3]);
+        let digits = at[3]["digits"].as_array().unwrap();
+        for (digit, digit_1) in digits.iter().zip(at_1[3]["digits"].as_array().unwrap()) {
+            assert_eq!(digit["digit"], digit_1["digit"]);
+            let (p, p_1) = (digit["probability"].as_f64().unwrap(), digit_1["probability"].as_f64().unwrap());
+            assert_eq!(p < p_1, softer, "at {temperature}: a digit at {p} against {p_1}");
+        }
+        assert_eq!(
+            at[3]["uncertainty"].as_f64().unwrap() > at_1[3]["uncertainty"].as_f64().unwrap(),
+            softer,
+            "{} against {}",
+            at[3],
+            at_1[3]
+        );
+    }
+}
+
+/// A `locate` is read at 1 whatever the load's temperature: its `found`
+/// and its pointers keep the thresholds they were measured at.
+#[tokio::test]
+async fn a_locate_reads_its_candidates_at_1_whatever_the_temperature() {
+    let locate = decide_body(&text_state(&prose_lines(4)), r#""q":{"type":"locate","instructions":"which one failed on node1"}"#);
+    let mut answers = Vec::new();
+    for temperature in [1.0, 2.0] {
+        let app = server(calibrated_compute()).with_decision_temperature(temperature).app();
+        let (status, text) = decide_text(&app, &locate).await;
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains(r#""type":"locate""#) && text.contains(r#""found":"#), "a shortlist's answer: {text}");
+        answers.push(text);
+    }
+    assert_eq!(answers[0], answers[1], "the ranking and found at 2 are those at 1");
+}
+
+/// GitHub #1004 with #998: the undetermined option's share is read at the
+/// temperature with the declared options', one distribution over all of
+/// them; the share moves and a `choice`'s winner does not. A noul's no is
+/// what its yes and the share leave.
+#[tokio::test]
+async fn the_undetermined_share_is_read_at_the_temperature_with_the_declared_options() {
+    const HIDDEN: [(&str, &str); 2] = [
+        (
+            "team",
+            r#"{"state":"Help! My payouts have been failing for 3 days.","undetermined":"hidden","questions":{"team":{"type":"choice","instructions":"Which team?","criteria":{"billing":"Payments","technical":"Bugs","sales":"Pricing"}}}}"#,
+        ),
+        (
+            "urgent",
+            r#"{"state":"Help! My payouts have been failing for 3 days.","undetermined":"hidden","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
+        ),
+    ];
+    let whole = |answer: &JsonValue| -> JsonValue {
+        let share = answer["undetermined"].as_f64().expect("a share");
+        let mut whole = match answer["probabilities"].as_object() {
+            Some(probabilities) => probabilities.clone(),
+            None => {
+                let yes = answer["noul"].as_f64().expect("a noul");
+                serde_json::Map::from_iter([("true".to_owned(), json!(yes)), ("false".to_owned(), json!(1.0 - yes - share))])
+            }
+        };
+        whole.insert("undetermined".to_owned(), json!(share));
+        JsonValue::Object(whole)
+    };
+    let mut answers = Vec::new();
+    for temperature in [1.0, 2.0] {
+        let app = server(Arc::new(MockCompute::new())).with_decision_temperature(temperature).app();
+        let mut read = Vec::new();
+        for (id, body) in HIDDEN {
+            let (status, response) = decide(&app, body).await;
+            assert_eq!(status, 200, "{response}");
+            read.push(response["answers"][id].clone());
+        }
+        answers.push(read);
+    }
+    for (at_1, at_2) in answers[0].iter().zip(&answers[1]) {
+        let expected = tempered(&whole(at_1), 2.0);
+        let got = shares(&whole(at_2));
+        assert!(
+            got.iter().all(|(name, p)| (p - expected[name]).abs() < 1e-9),
+            "every share, the undetermined one with them, read at 2: {got:?} from {at_1}"
+        );
+        assert_ne!(at_2["undetermined"], at_1["undetermined"], "the share moved: {at_2} against {at_1}");
+        assert_eq!(at_2.get("choice"), at_1.get("choice"), "the winner did not: {at_2} against {at_1}");
+    }
 }
 
 // ── the undetermined option (GitHub #998) ────────────────────────────────

@@ -697,3 +697,81 @@ async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_dra
     }
     assert!(verified.is_empty(), "a constrained decode ran a verify round: {verified:?}");
 }
+
+/// GitHub #1004: on this model's program the decision temperature moves
+/// what a decision reports and never what it answers. One load, its own
+/// temperature 2 from the flag scoped to this model, read as it loaded and
+/// as the same model read at 2, 1 and 0.5 named
+/// (`ActiveModel::with_decision_temperature`): the load's answers are those
+/// at 2 named, to the last digit; a `choice` among the first authored
+/// decisions short of certain keeps its winner, its confidence falling at 2
+/// and rising at 0.5 against 1; each whole `number` keeps its digits, and
+/// each digit's share of its step's set short of 1, from the prefill's draw
+/// and from the rounds, falls at 2 and rises at 0.5.
+#[tokio::test]
+#[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
+async fn a_decision_read_at_a_temperature_keeps_its_answer_and_moves_its_shares() {
+    let scoped = format!("--{}-model-decision-temperature", ignis_server::config::field::scope(ModelFamily::Qwen4_35bA3b));
+    let Some((loaded, what)) = load(&["--spec-backend", "off", scoped.as_str(), "2"], "off") else { return };
+    let active = loaded.model.clone().expect("the model is only taken by Drop");
+    assert_eq!(active.decision_temperature, 2.0, "{what}: the load read its own model's temperature");
+    let at = |temperature: f64| {
+        ignis_server::Server::from_active(active.clone().with_decision_temperature(temperature))
+            .with_request_timeout(Duration::from_secs(180))
+            .app()
+    };
+    let apps = [loaded.app().clone(), at(2.0), at(1.0), at(0.5)];
+
+    let mut asked = Vec::new();
+    for row in authored().iter().take(24) {
+        let options: Vec<(String, String)> = row.options.iter().map(|o| (o.id.clone(), o.description.clone())).collect();
+        asked.push(choice_body(&row.state, &row.question, &options));
+    }
+    for (state, _, criterion, truth) in NUMBERS {
+        if truth.fract() == 0.0 && *truth >= 0.0 {
+            asked.push(format!(
+                r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"number","instructions":{},"digits":{}}}}}}}"#,
+                quoted(model()),
+                quoted(state),
+                quoted(criterion),
+                truth.to_string().len(),
+            ));
+        }
+    }
+    let (mut choices, mut digits) = (0, 0);
+    for body in asked {
+        let mut answers = Vec::new();
+        for app in &apps {
+            let (status, response) = decide(app, body.clone()).await;
+            assert_eq!(status, 200, "{what}: {response}");
+            answers.push(response["answers"]["q"].clone());
+        }
+        let [as_loaded, soft, at_1, sharp] = &answers[..] else { unreachable!() };
+        assert_eq!(as_loaded, soft, "{what}: the load reads at its own temperature, to the last digit");
+        match at_1["type"].as_str() {
+            Some("choice") => {
+                assert_eq!((&soft["choice"], &sharp["choice"]), (&at_1["choice"], &at_1["choice"]), "{what}: the winner moved: {answers:?}");
+                let confidence = |answer: &JsonValue| answer["confidence"].as_f64().expect("a confidence");
+                if confidence(at_1) < 0.999 {
+                    choices += 1;
+                    assert!(confidence(soft) < confidence(at_1) && confidence(at_1) < confidence(sharp), "{what}: {answers:?}");
+                }
+            }
+            Some("number") => {
+                assert_eq!((&soft["number"], &sharp["number"]), (&at_1["number"], &at_1["number"]), "{what}: the value moved: {answers:?}");
+                let shares = |answer: &JsonValue| -> Vec<f64> {
+                    answer["digits"].as_array().expect("digits").iter().map(|d| d["probability"].as_f64().expect("a share")).collect()
+                };
+                for ((p_1, p_soft), p_sharp) in shares(at_1).into_iter().zip(shares(soft)).zip(shares(sharp)) {
+                    if p_1 < 1.0 {
+                        digits += 1;
+                        assert!(p_soft < p_1 && p_1 < p_sharp, "{what}: a digit at {p_soft} / {p_1} / {p_sharp}: {answers:?}");
+                    }
+                }
+            }
+            other => panic!("{what}: {other:?}: {answers:?}"),
+        }
+    }
+    println!("{what} temperature: {choices} choices short of certain and {digits} digits short of 1 moved, every answer kept");
+    assert!(choices > 0 && digits > 0, "{what}: nothing short of certain to move: {choices} choices, {digits} digits");
+}

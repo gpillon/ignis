@@ -1103,7 +1103,7 @@ impl MockCompute {
                 if let Some(emitted) = g.pending.remove(&job.request) {
                     let mut drew = None;
                     if let Some(permitted) = &job.permitted {
-                        let next = Self::draw(self.seed, &mut g, job.request, permitted);
+                        let next = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                         g.pending.insert(job.request, next);
                         drew = Some(next);
                     }
@@ -1236,7 +1236,7 @@ impl MockCompute {
                 }
                 if let Some(permitted) = &job.permitted {
                     if committed > 0 && finish.is_none() {
-                        let next = Self::draw(self.seed, &mut g, job.request, permitted);
+                        let next = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                         g.pending.insert(job.request, next);
                     }
                 }
@@ -1367,7 +1367,7 @@ impl Compute for MockCompute {
             // GitHub #242: a prefill *draws*, and a run's first token is
             // the one it draws.
             if let Some(permitted) = &job.permitted {
-                let draw = Self::draw(self.seed, &mut g, job.request, permitted);
+                let draw = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                 g.pending.insert(job.request, draw);
                 emitted[index] = Some(DecodeOutcome::constrained_run(vec![draw.token], vec![draw.probability]));
                 continue;
@@ -2060,11 +2060,18 @@ impl MockCompute {
     /// set of **one** does report exactly 1, which is not a courtesy but the
     /// arithmetic: a softmax over one logit is 1, and a forced literal
     /// therefore adds nothing to an answer's uncertainty.
+    ///
+    /// GitHub #1004: read at `temperature`, the drawn token's share is that
+    /// of a set whose other tokens split the rest evenly, each logit divided
+    /// by it: lower above 1, higher below, 1 for a set of one whatever it
+    /// is. At exactly 1 it is the share above, bit for bit, and the token is
+    /// the same at every temperature, as the leaf's greedy draw is.
     fn draw(
         seed: u64,
         state: &mut Inner,
         request: RequestId,
         permitted: &[TokenId],
+        temperature: f32,
     ) -> crate::constrained::Draw {
         let step = {
             let drawn = state.drawn.entry(request).or_insert(0);
@@ -2078,6 +2085,15 @@ impl MockCompute {
             1 => 1.0,
             // 0.50 ..= 0.999, well clear of both ends.
             _ => 0.5 + (mixed % 500) as f32 / 1000.0,
+        };
+        let probability = match temperature == 1.0 || permitted.len() == 1 {
+            true => probability,
+            false => {
+                let others = (permitted.len() - 1) as f64;
+                let own = f64::from(probability).powf(1.0 / f64::from(temperature));
+                let rest = others * ((1.0 - f64::from(probability)) / others).powf(1.0 / f64::from(temperature));
+                (own / (own + rest)) as f32
+            }
         };
         crate::constrained::Draw { token, probability }
     }
