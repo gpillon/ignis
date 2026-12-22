@@ -136,12 +136,12 @@ Accepts `messages` (role + content), `model`, `stream`, `max_tokens`,
   `ignis_tool_calls_total`.
 - `response_format: {"type": "json_object"}` holds the answer to a valid JSON
   object, and `{"type": "json_schema", "json_schema": {...}}` to your schema,
-  streamed or not (on the 27B): each
+  streamed or not (on the 27B, and from 0.12.2 on Qwen4-35B-A3B): each
   sampled token is checked and a miss repaired. Under `strict: true` OpenAI's
   strict subset is held exactly and a schema outside it is refused by name;
   without it the rest is inert. `{"type": "text"}` is a free answer, and
-  Flash-Next and Qwen4-35B-A3B refuse structured output naming themselves
-  ([Structured output](structured-output.md)). Beside `tools`, each turn
+  Flash-Next refuses structured output naming itself, as 0.12.1 does on
+  Qwen4-35B-A3B ([Structured output](structured-output.md)). Beside `tools`, each turn
   either calls a tool or answers under the schema: a turn that opens a call
   before its answer starts is released from the schema, and
   `tool_choice: "required"` or a named function still forces the call

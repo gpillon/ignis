@@ -7,7 +7,8 @@
 //!
 //! `</think>` is one token, as on the real tokenizers, and every other
 //! literal is one token per character, so a digit's id is its character's
-//! and a scripted reasoning reads back as the text it spells.
+//! and a scripted reasoning reads back as the text it spells; "null" alone,
+//! a constrained decode's "no value" (GitHub #1001), is one token too.
 //!
 //! It also says where its words sit, as a `locate` needs, and lays out an
 //! image as the placeholder does (GitHub #1003): what the heads are read
@@ -31,6 +32,8 @@ pub const THINK_OPEN: TokenId = 900_001;
 pub const THINK_END: TokenId = 900_002;
 /// What follows `</think>` before the answer: the 27B's line break.
 pub const OPENING: TokenId = 900_003;
+/// "null", one token as on the served models' tokenizers (GitHub #1001).
+pub const NULL: TokenId = 900_004;
 
 /// The token the template writes for `effort`, before its `<think>`: how a
 /// test sees which effort reached the template.
@@ -147,7 +150,10 @@ impl TemplateProvider for ReasoningTemplate {
     }
 
     fn encode_literal(&self, text: &str) -> Option<Vec<TokenId>> {
-        Some(encode(text))
+        match text {
+            "null" => Some(vec![NULL]),
+            _ => Some(encode(text)),
+        }
     }
 
     /// Each id as the character it is, `</think>` as itself: what a

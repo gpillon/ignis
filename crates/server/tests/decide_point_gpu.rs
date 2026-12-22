@@ -49,6 +49,9 @@
 //! one pass — and holds its shape; its IoU with the button is printed, not
 //! asserted (spec 14 reports buttons and floors large objects).
 //!
+//! Every request is asked with `"undetermined": "off"` (GitHub #1001): the
+//! prompt these figures were measured on, whatever the server's default.
+//!
 //! **GitHub #1003: after a reasoning.** The 27B's calibration admits its
 //! heads' `point` after a reasoning, by the measurement on spec 15's scenes
 //! (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`), so a
@@ -225,7 +228,7 @@ async fn point_at(app: &axum::Router, image: &[u8], method: Option<&str>, effort
     let method = method.map(|m| format!(r#","method":"{m}""#)).unwrap_or_default();
     let effort = effort.map(|e| format!(r#""reasoning_effort":"{e}","#)).unwrap_or_default();
     let body = format!(
-        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],"model":"{MODEL}",{effort}
+        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],"model":"{MODEL}","undetermined":"off",{effort}
             "questions":{{"where":{{"type":"point","instructions":"{INSTRUCTION}"{method}}}}}}}"#,
         data_uri(image)
     );

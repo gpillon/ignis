@@ -35,21 +35,28 @@ use ignis_server::engine::Engine;
 use ignis_server::thinking::{ReasoningEffort, THINKING_CLOSE_TEXT};
 use serde_json::Value as JsonValue;
 
-use crate::reasoning_template::{effort_token, encode, ReasoningTemplate, OPENING, THINK_END, THINK_OPEN};
+use crate::reasoning_template::{effort_token, encode, ReasoningTemplate, NULL, OPENING, THINK_END, THINK_OPEN};
 
 const MODEL: &str = "test-model";
+
+/// The `decide` group these tests answer under: the server's own with the
+/// undetermined option `off` (GitHub #1000), so a readout names its declared
+/// options' tokens alone unless a request asks for the option.
+fn decide_group() -> DecideGroup {
+    DecideGroup { undetermined: ignis_server::decide::Undetermined::Off, ..DecideGroup::default() }
+}
 
 fn server(compute: Arc<MockCompute>) -> Server {
     let scheduler = ConcreteScheduler::with_config(
         SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },
         compute as Arc<dyn ignis_core::Compute>,
     );
-    Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate))
+    Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate)).with_decide(decide_group())
 }
 
 /// [`server`] with `decide.thinking_budget` at `limit`.
 fn limited(compute: Arc<MockCompute>, limit: u32) -> Server {
-    server(compute).with_decide(DecideGroup { thinking_budget: limit, ..DecideGroup::default() })
+    server(compute).with_decide(DecideGroup { thinking_budget: limit, ..decide_group() })
 }
 
 async fn decide(app: &axum::Router, body: &str) -> (u16, JsonValue) {
@@ -304,6 +311,35 @@ async fn a_reasoned_constrained_decode_draws_its_schedule_after_the_reasoning() 
     );
 }
 
+/// GitHub #1001: a reasoned `number` offers "no value" at its first step
+/// after the reasoning as it does unreasoned: the read's prefill measures
+/// "null", the answer carries its share under `hidden`, and under `answer`
+/// a read that draws it has no value.
+#[tokio::test]
+async fn a_reasoned_constrained_decode_offers_no_value_after_the_reasoning() {
+    let body = |undetermined: &str| {
+        format!(r#"{{"state":"A crate.","reasoning_effort":"low","undetermined":"{undetermined}","questions":{{"n":{{"type":"number","instructions":"How many boxes?","digits":2}}}}}}"#)
+    };
+    for (undetermined, expected) in [
+        ("hidden", None),
+        ("answer", Some(serde_json::json!({"type": "number", "number": null, "undetermined": 0.75}))),
+    ] {
+        let compute = Arc::new(MockCompute::new().with_measured_share(0.75));
+        compute.script(0, &encode("no count given</think>"));
+        let (status, response) = decide(&server(compute.clone()).app(), &body(undetermined)).await;
+        assert_eq!(status, 200, "{response}");
+        let answer = &response["answers"]["n"];
+        assert_eq!(answer["undetermined"], 0.75, "{undetermined}: {response}");
+        match expected {
+            None => assert!(answer["number"].is_u64(), "{undetermined}: {response}"),
+            Some(expected) => assert_eq!(answer, &expected, "{undetermined}: {response}"),
+        }
+        let read: Vec<_> = compute.prefill_calls().into_iter().flatten().filter(|job| job.request == 1 && job.permitted.is_some()).collect();
+        assert_eq!(read.len(), 1, "{undetermined}: the read's prefill draws the first step");
+        assert_eq!(read[0].params.measured, Some(NULL), "{undetermined}: and measures null");
+    }
+}
+
 // ── the read claims the reasoning's prompt ───────────────────────────────
 
 /// The read's prompt begins with the reasoning's, which is kept for it until
@@ -417,7 +453,8 @@ const VOTE: &str = r#"{"state":"the queue drained\nthe disk filled up\nthe pod r
 
 /// Where the calibration does not admit the heads after a reasoning: a
 /// `point` with no `method` is answered by the digit chain after its
-/// reasoning — the heads' answer without one — and a `point` or a `box`
+/// reasoning, prepared as the chain's point — the heads' answer without
+/// one — and a `point` or a `box`
 /// asked of the heads by name, and a vote, refuse the effort by their own
 /// code, naming what they can be asked by instead, before any prefill.
 #[tokio::test]
@@ -433,6 +470,14 @@ async fn where_the_heads_are_not_admitted_after_a_reasoning_a_point_takes_the_ch
     assert_eq!(response["answers"]["p"]["reasoning_content"], "ok", "{response}");
     assert!(generated(&compute, 0), "it reasoned first");
     assert!(attention(&compute, 1).is_none(), "and its read reads no heads");
+
+    // Prepared as the chain's point: the undetermined option the request
+    // asks for, which a head point does not read, reaches it.
+    let compute = calibrated_compute();
+    let hidden = over_image(point, "low").replacen(r#""reasoning_effort""#, r#""undetermined":"hidden","reasoning_effort""#, 1);
+    let (status, response) = decide(&heads(compute, false).app(), &hidden).await;
+    assert_eq!((status, &response["answers"]["p"]["method"]), (200, &JsonValue::from("chain")), "{response}");
+    assert!(response["answers"]["p"]["undetermined"].is_f64(), "the chain's \"no value\" share: {response}");
 
     let compute = calibrated_compute();
     let (status, response) = decide(&heads(compute, false).app(), &over_image(point, "none")).await;

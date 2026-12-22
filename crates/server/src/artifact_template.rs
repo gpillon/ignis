@@ -93,14 +93,20 @@ impl ArtifactTemplateProvider {
     /// The provider a load of `family` serves: the artifact's tokenizer and
     /// template, and, for a model that serves structured output (GitHub
     /// #587) and whose artifact names its EOS, the grammars' vocabulary over
-    /// its logits row, the EOS ending a complete answer, compiled within
-    /// `limits` (`model.grammar_*`, #588). The one place a load's provider
-    /// gets its grammars.
-    pub fn serving(frontend: FrontendSet, family: ignis_core::compute::ModelFamily, limits: ignis_grammar::GrammarLimits) -> Self {
+    /// its logits row of `width` columns -- the load's own: the 27B's, or
+    /// (GitHub #994) the vocabulary Qwen4-35B-A3B's file names -- the EOS
+    /// ending a complete answer, compiled within `limits` (`model.grammar_*`,
+    /// #588). The one place a load's provider gets its grammars.
+    pub fn serving(
+        frontend: FrontendSet,
+        family: ignis_core::compute::ModelFamily,
+        width: usize,
+        limits: ignis_grammar::GrammarLimits,
+    ) -> Self {
         let eos = frontend.eos_token_id();
         let provider = Self::new(frontend);
         match eos.filter(|_| family.serves_structured_output()) {
-            Some(eos) => provider.with_grammar_vocabulary(ignis_core::compute::ModelConfig::qwen38_27b().vocab as usize, eos, limits),
+            Some(eos) => provider.with_grammar_vocabulary(width, eos, limits),
             None => provider,
         }
     }

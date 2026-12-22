@@ -26,12 +26,16 @@ declared options hold is the **answer mass**, exported as a histogram. A low
 mass means the model wanted to say something else, the one failure nothing in
 the answer itself can show.
 
-From 0.12.2 a readout can also say that the evidence does not settle the
-question. Asked with `undetermined`, it carries one more option standing for
-just that: under `hidden` the option takes its share and never wins, so the
+From 0.12.2 a readout also says when the evidence does not settle the
+question. It carries one more option standing for just that, `hidden` unless
+it is asked otherwise: the option takes its share and never wins, so the
 declared options' probabilities sum to less than 1 and the answer says how
 much went to it; under `answer` it may win, and a `choice` then chooses none;
-`off` is the decision without it, byte for byte
+`off` is the decision without it, byte for byte, as it was served before. A
+`number`, `scalar`, `point` or `box` offers it as "no value" at its first
+step: its share is the answer's
+`undetermined`, and under `answer` the value may be `null`, while a count of
+things that are not there stays 0
 ([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
 
 A readout is the model's answer before it has reasoned. From 0.12.2 a
@@ -44,7 +48,7 @@ right of 20 to 19, and Qwen4-35B-A3B from 18 to 20
 
 `number`, `point` and `box` generate one constrained digit per step with the
 prefix forced (`{"x":` then three digits), so they cost a prefill plus a round
-per digit. `locate` finds a line in a log, an item in a list or a sentence in a
+per digit after the first, which the prefill draws. `locate` finds a line in a log, an item in a list or a sentence in a
 text without generating: calibrated attention heads at the end of the prompt
 narrow the text to a few candidates and a labelled `choice` decides. A log is
 first folded into templates plus values, so nothing near its length is

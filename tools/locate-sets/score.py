@@ -66,7 +66,7 @@ LAYERS, HEADS = 16, 24               # the 27B's; a dump's own geometry wins (se
 N_HEADS = LAYERS * HEADS
 LAYER_NAMES = [4 * o + 3 for o in range(LAYERS)]   # the backbone layer of each armed one
 POINTING = 9 * HEADS + 10            # L39.h10: GQA ordinal 9, query head 10
-VARIANTS = ("s1", "s1-na", "s2", "s2-na")
+VARIANTS = ("s1", "s1-na", "s2", "s2-na")   # a dump's own `variants` win (set_variants)
 SELECTIVITY_OF_BEST = 0.5
 R3_KS = (8, 16, 32)
 R3_MARGIN = 3.0                      # rule 1, points of top-1
@@ -107,7 +107,17 @@ def set_geometry(meta):
     LAYERS, HEADS, LAYER_NAMES = len(names), heads, list(names)
     N_HEADS = LAYERS * HEADS
     POINTING = LAYER_NAMES.index(39) * HEADS + 10 if (LAYERS, HEADS) == (16, 24) else None
-    CONFIGS = [c for c in CONFIGS_ALL if c[0] != "l39" or POINTING is not None]
+    set_variants(meta)
+
+
+def set_variants(meta):
+    """Score the prefills `meta` names (GitHub #992: a dump of the copy
+    scaffold alone holds `s2` and `s2-na`; a dump that names none holds all
+    four), and only the configurations whose scaffold and twin it holds."""
+    global VARIANTS, CONFIGS
+    VARIANTS = tuple(meta.get("variants") or ("s1", "s1-na", "s2", "s2-na"))
+    CONFIGS = [c for c in CONFIGS_ALL
+               if (c[0] != "l39" or POINTING is not None) and c[1] in VARIANTS and c[1] + "-na" in VARIANTS]
 
 
 def one_geometry(paths):
@@ -411,7 +421,7 @@ def check(choice, rows, labelled):
             "hit3": (not r["absent"]) and bool(set(order[:3]) & set(r["targets"])),
             "confidence": confidence(s, baseline),
             "l39": {v: r.get("l39_h10", {}).get(v) for v in ("s1", "s2")},
-            "prompt_tokens": {v: r["variants"][v]["prompt_tokens"] for v in VARIANTS},
+            "prompt_tokens": {v: r["variants"][v]["prompt_tokens"] for v in VARIANTS if v in r["variants"]},
             "suffix_tokens": r["variants"][scaffold + "-na"]["prompt_tokens"] - (r["span"][0] + r["span"][1]),
         })
     present = [p for p in per if not p["absent"]]

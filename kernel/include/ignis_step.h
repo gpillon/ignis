@@ -126,7 +126,18 @@ extern "C" {
  * draw (`out_permitted_prob`, `out_permitted_probs`) is read at, the set's
  * logits divided by it, so that a decision's digits soften or sharpen with
  * the rest of what it reports. 0 and 1 are the model's own share, computed
- * exactly as before the field existed; a lane with no set never reads it. */
+ * exactly as before the field existed; a lane with no set never reads it.
+ *
+ * GitHub #1001 appends the **measured token**. With `out_measured_share`
+ * set, a prefill's own constrained draw (a nonzero `permitted_count`) also
+ * writes there the share `measured_token` holds of the permitted ids and
+ * itself -- counted once if the set names it -- read from the logits before
+ * the mask, at `permitted_temperature`: what a token the draw may not take
+ * would have weighed, beside the draw it did make. A constrained decode's
+ * "no value" is measured so, whether or not its first step may draw it. The
+ * draw, its token and its probability are the ones the call makes without
+ * the field. NULL reads nothing and writes nothing, the leaf as before; a
+ * decode round never reads either. */
 /* The most ids one lane's permitted set may carry (P6-06, GitHub #242).
  * Ten digits and a handful of forced literals is what the constrained
  * decode needs; the cap is what lets the set live in a fixed per-lane
@@ -150,6 +161,8 @@ struct ignis_sampling_params {
   const int32_t *permitted_ids; /* P6-06: caller-owned; NULL when the count is 0 */
   int32_t reasoning_close_id;  /* GitHub #315: `</think>` while the block is open; -1: none */
   float permitted_temperature; /* GitHub #1004: the permitted draw's probability's; 0 or 1: the model's own */
+  int32_t measured_token;      /* GitHub #1001: read only with `out_measured_share` set */
+  float *out_measured_share;   /* GitHub #1001: a prefill's constrained draw's; NULL: none */
 };
 
 /* The most decode lanes a load may ask for, and so the largest `batch_size`
@@ -963,9 +976,13 @@ struct ignis_decode_options {
    * would without the host. `host_cut` is called on the calling thread,
    * synchronously, between the round's two synchronizes; it must not call
    * back into the leaf. A negative return, or one outside 1..run_count, fails
-   * the round with every lane as it was. Only a 27B verify round takes a
-   * host cut: a plain round, a teacher-forced one and a Flash-Next load
-   * refuse it (#994). All three NULL: no host cut. GitHub #691: on a DFlash2
+   * the round with every lane as it was. Only a verify round takes a host
+   * cut: a plain round and a teacher-forced one refuse it. GitHub #994: the
+   * Flash-Next program's verify round takes it too (Qwen4-35B-A3B's, either
+   * drafter), and keeps the cut lane's column in its own decode logits, past
+   * the columns an MTP head's commit writes again; there a host keep outside
+   * 1..run_count fails the round as any of its failures does (release its
+   * lanes). All three NULL: no host cut. GitHub #691: on a DFlash2
    * load of two round shapes the round takes the shape it would without the
    * host, and the run and the kept column are at that shape's stride. GitHub
    * #716: in a mixed round (`forced_lane_shapes`) each lane's at its own
@@ -1276,7 +1293,8 @@ int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, s
  * (Qwen4-35B-A3B's) a prefill's draw and a plain round's keep their scores
  * as on the 27B, in columns of its own decode logits that each later round
  * or keeping prefill stamps as it writes them, a verify round every column;
- * a verify round's draw keeps none yet (#994).
+ * a verify round's draw keeps none unless the host cut its lane's run
+ * (GitHub #994), whose pending token keeps the column the cut ended at.
  *
  * `sampling` is the lane's own (`permitted_count` 0, `reasoning_close_id`
  * -1; stop ids and the budget are unread): greedy takes the mask's argmax

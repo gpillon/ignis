@@ -98,6 +98,52 @@ __global__ void permit_probability_kernel(const __nv_bfloat16 *logits, int32_t v
   out[lane] = (total > 0.0f) ? (own / total) : 0.0f;
 }
 
+/// GitHub #1001: the measured token's share of one lane's set and itself,
+/// one thread. The same arithmetic as the probability kernel's, over the
+/// set with the token added where the set does not name it.
+__global__ void permit_share_kernel(const __nv_bfloat16 *row, int32_t vocab, const int32_t *ids,
+                                    const int32_t *counts, int32_t measured, float temperature,
+                                    float *out) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) {
+    return;
+  }
+  const int32_t count = counts[0];
+  float highest = __bfloat162float(row[measured]);
+  bool named = false;
+  for (int32_t k = 0; k < count; ++k) {
+    const int32_t id = ids[k];
+    if (id < 0 || id >= vocab) {
+      continue;
+    }
+    const float value = __bfloat162float(row[id]);
+    if (value > highest) {
+      highest = value;
+    }
+    named = named || id == measured;
+  }
+  if (!isfinite(highest)) {
+    out[0] = 0.0f;
+    return;
+  }
+  const bool tempered = temperature > 0.0f && temperature != 1.0f;
+  const float inverse = tempered ? 1.0f / temperature : 1.0f;
+  const float own_difference = __bfloat162float(row[measured]) - highest;
+  const float own = tempered ? expf(own_difference * inverse) : expf(own_difference);
+  float total = 0.0f;
+  for (int32_t k = 0; k < count; ++k) {
+    const int32_t id = ids[k];
+    if (id < 0 || id >= vocab) {
+      continue;
+    }
+    const float difference = __bfloat162float(row[id]) - highest;
+    total += tempered ? expf(difference * inverse) : expf(difference);
+  }
+  if (!named) {
+    total += own;
+  }
+  out[0] = (total > 0.0f) ? (own / total) : 0.0f;
+}
+
 /// The second form's mask (GitHub #586): one row, a grid-stride walk of the
 /// vocabulary, one 64-bit word read per column -- consecutive columns read the
 /// same word, which the cache serves.
@@ -148,6 +194,18 @@ int32_t ignis_permit_probability(const void *logits, int32_t vocab, uint32_t lan
       static_cast<const __nv_bfloat16 *>(logits), vocab, lanes, permitted, counts, max_permitted,
       chosen, temperatures, out);
   return launched("ignis_permit_probability", stream);
+}
+
+int32_t ignis_permit_share(const void *logits, int32_t vocab, const int32_t *permitted,
+                           const int32_t *count, int32_t measured, float temperature, float *out,
+                           cudaStream_t stream) {
+  if (logits == nullptr || permitted == nullptr || count == nullptr || out == nullptr || vocab <= 0 ||
+      measured < 0 || measured >= vocab) {
+    return -1;
+  }
+  permit_share_kernel<<<1, 1, 0, stream>>>(static_cast<const __nv_bfloat16 *>(logits), vocab,
+                                           permitted, count, measured, temperature, out);
+  return launched("ignis_permit_share", stream);
 }
 
 int32_t ignis_permit_mask_bits(void *logits, int32_t vocab, const uint64_t *mask,

@@ -253,6 +253,29 @@ int32_t sample_single(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq,
       staged = cudaMemcpyAsync(model->sampling_decode_permitted_counts->p, &count, sizeof(count),
                                cudaMemcpyHostToDevice, model->stream);
     }
+    // GitHub #1001: the measured token's share, read from the logits the
+    // model gave -- before the mask drives a token the set does not name out
+    // of reach -- through lane 0 of the probabilities' row, copied out
+    // before anything below writes there. A draw that measures nothing
+    // launches and copies nothing.
+    if (staged == cudaSuccess && sampling.out_measured_share != nullptr) {
+      if (sampling.measured_token < 0 || sampling.measured_token >= vocab) {
+        set_error("ignis_program: measured token " + std::to_string(sampling.measured_token) +
+                  " is outside the vocabulary");
+        return -1;
+      }
+      if (ignis_permit_share(logits.data, vocab,
+                             static_cast<const int32_t *>(model->sampling_decode_permitted->p),
+                             static_cast<const int32_t *>(model->sampling_decode_permitted_counts->p),
+                             sampling.measured_token, sampling.permitted_temperature,
+                             static_cast<float *>(model->sampling_decode_permitted_probs->p),
+                             model->stream) != 0) {
+        set_error("ignis_program: measured-token share launch failed");
+        return -1;
+      }
+      staged = cudaMemcpyAsync(sampling.out_measured_share, model->sampling_decode_permitted_probs->p,
+                               sizeof(float), cudaMemcpyDeviceToHost, model->stream);
+    }
     // GitHub #1004: a tempered lane's temperature rides lane 0 of the
     // probabilities' row, which the probability kernel reads before it
     // writes there; a lane at 0 or 1 stages nothing and reads none.
@@ -365,7 +388,8 @@ std::uint64_t stamp_kept_column(ignis_model *model, std::int32_t column) {
 // and stamps the base shape, so a record is current across mixed rounds too.
 bool kept_scores_current(const ignis_model *model, const ignis_kept_scores &kept) {
   // GitHub #1006: the Flash-Next program (Qwen4-35B-A3B's) stamps its own writes of the decode
-  // logits, a stamp a column (flash_next/kept_scores.h), and keeps no verify round's scores yet (#994).
+  // logits, a stamp a column (flash_next/kept_scores.h). GitHub #994: its verify round keeps a cut
+  // lane's scores in a column of the same buffer, so every record it makes is a decode-logits one.
   if (model->flash_next) {
     return kept.source == IgnisKeptSource::kDecodeLogits &&
            model->flash_next->kept_columns.current(kept.column, kept.epoch);
@@ -3389,11 +3413,17 @@ std::string flash_next_options_refusal(const struct ignis_decode_options *option
     return "forced_drafts, forced_shape_window and forced_lane_shapes are the 27B "
            "verify round's; a Flash-Next load has none";
   }
-  // GitHub #590: so is a host cut -- the Flash-Next program keeps no verify
-  // round's scores a repair reads yet (#994), so a cut there would leave a
-  // miss nobody can repair.
-  if (options->host_cut != nullptr || options->host_cut_lanes != nullptr) {
-    return "a host cut is the 27B verify round's; a Flash-Next load has none (GitHub #994)";
+  // GitHub #994: a host cut (#590) is the Flash-Next program's too, its verify
+  // round's (flash_next/speculative.cu), on the 27B's terms: the lanes and
+  // the callback together, a verify round, and never a teacher-forced one.
+  if ((options->host_cut == nullptr) != (options->host_cut_lanes == nullptr)) {
+    return "host_cut and host_cut_lanes are set together or not at all";
+  }
+  if (options->host_cut != nullptr && options->speculative_window == 0) {
+    return "a host cut needs a verify round (speculative_window > 0)";
+  }
+  if (options->host_cut != nullptr && options->forced_tokens != nullptr) {
+    return "a teacher-forced round commits its recording; it takes no host cut";
   }
   return {};
 }

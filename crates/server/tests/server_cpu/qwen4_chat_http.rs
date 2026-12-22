@@ -723,15 +723,60 @@ async fn a_tool_that_needs_a_grammar_is_refused_by_name() {
     }
 }
 
-/// An answer held to a schema is refused by the model's name, and by no issue: #581 is Flash-Next's.
+/// The model's logits row, its config's `vocab_size`: the columns a held answer's grammar reads.
+const VOCAB: usize = 248_320;
+
+/// [`server_writing`] of a load that serves structured output (GitHub #994): its grammars compiled
+/// over the model's own tokenizer and logits row, the turn's end ending an answer, as a load's are.
+fn held_server_writing(ids: &[u32]) -> (Server, Arc<MockCompute>) {
+    let template =
+        ArtifactTemplateProvider::serving(frontend(), ModelFamily::Qwen4_35bA3b, VOCAB, ignis_grammar::GrammarLimits::default());
+    server_over(template, ids)
+}
+
+/// The text of a Responses API reply's messages.
+fn output_text(response: &Value) -> String {
+    let items = response["output"].as_array().unwrap().iter().filter(|item| item["type"] == "message");
+    items.flat_map(|item| item["content"].as_array().unwrap()).filter_map(|part| part["text"].as_str()).collect()
+}
+
+/// GitHub #994: an answer held to a format is served on both surfaces -- `response_format` and
+/// the Responses API's `text.format` -- over the model's own tokenizer, after its reasoning: the
+/// remark the model writes after its object, past `</think>`, is repaired away, and the answer
+/// parses and fits. (The misses a mock writes on purpose, a preamble among them, are the 27B's
+/// suite's, `structured_output_http.rs`, over a vocabulary of one character a token: this mock
+/// follows its script past a repair, which a word a token would leave out of step.)
 #[tokio::test]
-async fn structured_output_is_refused_by_name() {
-    let body = json!({ "messages": [{ "role": "user", "content": "q" }], "response_format": { "type": "json_object" } });
-    let (status, text) = post(&server(), "/v1/chat/completions", &body).await;
-    let error = &serde_json::from_str::<Value>(&text).unwrap()["error"];
-    assert_eq!((status, &error["code"]), (400, &json!("model_unsupported")), "{text}");
-    let refusal = "response_format: structured output is not served by Qwen4-35B-A3B; send {\"type\": \"text\"} or omit it";
-    assert_eq!(error["message"], refusal, "{text}");
+async fn an_answer_held_to_a_format_is_served_over_the_models_own_tokenizer() {
+    let ids = written("{\"name\": \"Tom\"} Done.");
+    let chat = json!({ "messages": [{ "role": "user", "content": "q" }], "response_format": { "type": "json_object" }, "max_tokens": 64 });
+    let (status, text) = post(&held_server_writing(&ids).0, "/v1/chat/completions", &chat).await;
+    assert_eq!(status, 200, "{text}");
+    let message = &serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"];
+    let content = message["content"].as_str().expect("content");
+    assert_eq!(serde_json::from_str::<Value>(content).unwrap_or_else(|e| panic!("{e}: {content:?}")), json!({ "name": "Tom" }));
+
+    let schema = json!({ "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"], "additionalProperties": false });
+    let format = json!({ "format": { "type": "json_schema", "name": "pet", "strict": true, "schema": schema } });
+    let responses = json!({ "input": "q", "text": format, "max_output_tokens": 64 });
+    let (status, text) = post(&held_server_writing(&ids).0, "/v1/responses", &responses).await;
+    assert_eq!(status, 200, "{text}");
+    let content = output_text(&serde_json::from_str::<Value>(&text).unwrap());
+    assert_eq!(serde_json::from_str::<Value>(&content).unwrap_or_else(|e| panic!("{e}: {content:?}")), json!({ "name": "Tom" }));
+}
+
+/// Beside free tools a turn may open a call instead of the answer, in this model's form: the call's
+/// own token releases the turn from the answer's grammar, and the call comes back as written.
+#[tokio::test]
+async fn beside_free_tools_a_held_answers_turn_may_call_in_the_models_own_form() {
+    let (call, _) = generated("argument_text_that_looks_like_a_number");
+    let tools = tools_cases()[0].tools;
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"go"}}],"tools":{},"response_format":{{"type":"json_object"}}}}"#, tools.get());
+    let (status, text) = post(&held_server_writing(&call).0, "/v1/chat/completions", body).await;
+    assert_eq!(status, 200, "{text}");
+    let message = &serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"];
+    let calls: Vec<_> = message["tool_calls"].as_array().expect("a call").iter().map(|call| (call["function"]["name"].clone(), call["function"]["arguments"].clone())).collect();
+    assert_eq!(calls, [(json!("bash"), json!(r#"{"command":"75001"}"#))], "{text}");
 }
 
 /// A forced call needs no grammar: the model is made to write its opening, whatever it would have.

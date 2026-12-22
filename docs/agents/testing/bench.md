@@ -402,8 +402,8 @@ make stop
   probable level, the number (a count of zero must read 0), a `point` inside its
   object, a `box` over it. `unsettled >line` is the twins whose evidence lacks
   the detail with an undetermined share over the line, and `no value`, under
-  `answer`, those the option won (a `choice` with no option, a number with no
-  value). `errors` is questions the engine answered with an `error`, counted
+  `answer`, those the option won (a `choice` with no option, a number, a scalar
+  or a point with no value: `null` in its `number`, `value` or `pixels`). `errors` is questions the engine answered with an `error`, counted
   wrong. `ms` is the whole request as the client sees it, after one
   unmeasured decision that warms the load; `out tokens` is `usage.output_tokens`
   (0 on a readout, the digits on a constrained decode, the reasoning under an
@@ -414,16 +414,19 @@ make stop
 - **Reading the confidence.** Per set, every answer by its confidence: the
   `choice`'s `confidence`, the larger of a `noul`'s yes and no, the `score`'s top
   level's share, or the product of a constrained decode's digit probabilities
-  (a head reading's `region.share`); `>=0.9 (wrong)` is how many answers were
+  (a head reading's `region.share`), times what "no value" left of its first
+  step where it carries a share, and that share where it gave no value (GitHub
+  #1001); `>=0.9 (wrong)` is how many answers were
   that sure and how many of them wrong. The twins count both evidences, so an
   answer the evidence does not support is a wrong one at its confidence.
 - **Not a figure.** A question refused by a code that says the server does not
-  serve it (`undetermined_not_served` for a `number`, `scalar`, `point` or
-  `box` under `hidden` or `answer` until #1001, `thinking_unsupported` for an
+  serve it (`undetermined_unnameable` for a `number`, `scalar`, `point` or
+  `box` under `hidden` or `answer` on a model whose tokenizer splits `null`,
+  `thinking_unsupported` for an
   effort on a server without #1002, `heads_uncalibrated_after_reasoning` for an
   effort on a `point` or `box` asked of the heads by name, or a vote, that the
-  load's calibration does not admit after a reasoning (#1003: a `point` with no
-  `method` then takes the chain and is served),
+  load's calibration does not admit after a reasoning (#1003: on the 27B a head
+  `box` and a vote; its head `point` is served after a reasoning),
   `reasoning_effort_unsupported`, `media_unsupported` or `vision_disabled` for
   an image on a load without vision, `model_unsupported`) reads
   `not served (<code>)`; a run
@@ -622,8 +625,18 @@ with its own `make stop` after. The table names the drafter the server reports
   drafter; alone with DFlash2 the free answer here is not the held text (the
   schema's own block changes it), which is the low end of that spread. Misses
   0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
+- **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994, the card
+  shared; the tool call is not served there yet, #1008). `held/free` JSON
+  answer alone / beside: MTP 0.935 / 1.020, DFlash2 0.734 / 0.982; drafts
+  kept beside a held request 69.9% (MTP) and 63.6% (DFlash2) against 71.8%
+  and 64.8% beside a free one; misses 1.10 per 100 tokens held. The free
+  answer is twice the held one's length here (348 tokens against 181), so the
+  alone ratio reads the text as much as the hold
+  ([finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md)).
+  `make start MODEL=qwen4-35b-a3b SPEC=dflash2` needs `DRAFT_TOKENS=7`: the
+  window the profile gives the MTP head is the head's.
 - **A model that does not serve it.** A held request refused
-  `model_unsupported` (Qwen4-35B-A3B and Flash-Next before their tickets) is
+  `model_unsupported` (Flash-Next before its ticket, #581) is
   not a figure: the kind is reported as not served, and when both kinds are the
   run prints that and exits 3, with no table.
 - **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),

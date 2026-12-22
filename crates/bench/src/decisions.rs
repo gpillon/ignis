@@ -24,7 +24,10 @@
 //!   is over the line on the first and under it on the second;
 //! - how often an answer at each level of confidence is right: the answer's
 //!   `confidence`, the larger of a `noul`'s yes and no, the top level's share,
-//!   or the product of the digits' probabilities of a constrained decode;
+//!   or the product of the digits' probabilities of a constrained decode —
+//!   times what "no value" left of the first step where it carries an
+//!   `undetermined` share, and that share itself where it gave no value
+//!   (GitHub #1001);
 //! - a decision's time, client side, whole request, and its output tokens.
 //!
 //! **Knobs later tickets turn.** `--efforts` names the reasoned decision's
@@ -35,8 +38,9 @@
 //! which the table's head also reads back from `GET /v1/config`.
 //!
 //! **What is not a figure.** A question the server refuses by a code that
-//! says it does not serve it (`undetermined_not_served` for a constrained
-//! decode under `hidden` or `answer`, `thinking_unsupported` for an effort on
+//! says it does not serve it (`undetermined_unnameable` for a constrained
+//! decode under `hidden` or `answer` on a model whose tokenizer splits
+//! `null`, `thinking_unsupported` for an effort on
 //! a server without the reasoned decision, `heads_uncalibrated_after_reasoning`
 //! for an effort on a head method or a vote the load's calibration does not
 //! admit after a reasoning, an image on a load without
@@ -71,7 +75,7 @@ pub const DEFAULT_BOX_IOU: f64 = 0.5;
 pub const CONFIDENCE_EDGES: [f64; 4] = [0.5, 0.7, 0.9, 0.99];
 /// The codes by which a server says it does not serve what was asked: not a figure.
 pub const NOT_SERVED: &[&str] = &[
-    "undetermined_not_served",
+    "undetermined_unnameable",
     "thinking_unsupported",
     "heads_uncalibrated_after_reasoning",
     "reasoning_effort_unsupported",
@@ -280,7 +284,7 @@ pub fn read_answer(kind: Kind, answer: &Value) -> Result<Read, String> {
         Kind::Number | Kind::Scalar => {
             let key = if kind == Kind::Number { "number" } else { "value" };
             read.given = answer[key].as_f64().map(Given::Number);
-            read.confidence = chain_probability(answer);
+            read.confidence = constrained_confidence(&read, answer);
         }
         Kind::Point | Kind::Box => {
             let pixels = &answer["pixels"];
@@ -291,10 +295,22 @@ pub fn read_answer(kind: Kind, answer: &Value) -> Result<Read, String> {
                 Some(v) => Some(Given::Box([v[0], v[1], v[2], v[3]])),
                 None => None,
             };
-            read.confidence = chain_probability(answer);
+            read.confidence = constrained_confidence(&read, answer);
         }
     }
     Ok(read)
+}
+
+/// A constrained decode's confidence (GitHub #1001): with no value — `null`,
+/// "no value" drawn — its `undetermined` share; with one, the digits' chain,
+/// whose probabilities are shares of the digits alone, times what "no value"
+/// left of the first step, so it is the answer's share of the whole as a
+/// `choice`'s `confidence` is.
+fn constrained_confidence(read: &Read, answer: &Value) -> Option<f64> {
+    match (&read.given, read.undetermined) {
+        (None, undetermined) => undetermined,
+        (Some(_), undetermined) => chain_probability(answer).map(|p| p * (1.0 - undetermined.unwrap_or(0.0))),
+    }
 }
 
 fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
@@ -1073,6 +1089,28 @@ mod tests {
         assert_eq!((read.given, read.confidence), (Some(Given::Point([10.0, 20.0])), Some(0.25)));
     }
 
+    /// GitHub #1001: the server's wire for a constrained decode with the
+    /// undetermined option. No value is `null` in the kind's own key, and
+    /// the answer is then as sure as "no value" was; a value is as sure as
+    /// its digits times what "no value" left.
+    #[test]
+    fn a_constrained_answer_with_no_value_is_as_sure_as_its_share_and_one_with_a_value_as_what_it_left() {
+        for (kind, answer) in [
+            (Kind::Number, json!({"type": "number", "number": null, "undetermined": 0.8})),
+            (Kind::Scalar, json!({"type": "scalar", "value": null, "undetermined": 0.8})),
+            (Kind::Point, json!({"type": "point", "method": "chain", "pixels": null, "undetermined": 0.8})),
+            (Kind::Box, json!({"type": "box", "method": "chain", "pixels": null, "undetermined": 0.8})),
+        ] {
+            let read = read_answer(kind, &answer).unwrap();
+            assert_eq!((read.given.clone(), read.confidence, read.undetermined), (None, Some(0.8), Some(0.8)), "{answer}");
+            assert!(is_right(&Expected::Undetermined, &read, DEFAULT_BOX_IOU), "{answer}");
+        }
+        let number = json!({"type": "number", "number": 0, "uncertainty": 0.1, "digits": [{"digit": 0, "probability": 0.5}, {"digit": 0, "probability": 0.8}], "undetermined": 0.25});
+        let read = read_answer(Kind::Number, &number).unwrap();
+        assert_eq!((read.given.clone(), read.undetermined), (Some(Given::Number(0.0)), Some(0.25)), "a count of zero is a value");
+        assert!((read.confidence.unwrap() - 0.3).abs() < 1e-12, "0.4 of the digits, times the 0.75 no value left: {read:?}");
+    }
+
     #[test]
     fn a_point_is_right_inside_its_region_and_a_box_from_the_iou_on() {
         let region = Expected::Region([10.0, 10.0, 20.0, 20.0]);
@@ -1088,8 +1126,8 @@ mod tests {
     #[test]
     fn a_refusal_by_a_code_of_not_serving_is_not_a_figure_and_any_other_voids() {
         let it = item(of(Kind::Number), Expected::Number(3.0));
-        let refused = json!({"error": {"type": "invalid_request_error", "code": "undetermined_not_served", "message": "m"}});
-        assert_eq!(classify(&it, 422, &refused, 0.5), Outcome::NotServed { code: "undetermined_not_served".into() });
+        let refused = json!({"error": {"type": "invalid_request_error", "code": "undetermined_unnameable", "message": "m"}});
+        assert_eq!(classify(&it, 422, &refused, 0.5), Outcome::NotServed { code: "undetermined_unnameable".into() });
         let heads = json!({"error": {"code": "heads_uncalibrated_after_reasoning", "message": "a box asked of the heads takes no effort"}});
         assert_eq!(classify(&it, 422, &heads, 0.5), Outcome::NotServed { code: "heads_uncalibrated_after_reasoning".into() });
         let other = json!({"error": {"code": "malformed_request", "message": "bad"}});

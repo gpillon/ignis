@@ -27,8 +27,8 @@ logits of named answer tokens at a single position: **nothing is generated**,
 they cost one prefill, and `usage.output_tokens` is 0 unless they
 [reason first](#reasoning-before-the-answer). ignis adds five of its
 own: `number`, `scalar`, `point` and `box` generate one constrained token per
-step, so they cost a prefill plus a round per token (a `point` or `box` read
-off the calibrated attention heads costs the prefill alone), and `locate` names
+step, so they cost a prefill plus a round per token after the first (a `point`
+or `box` read off the calibrated attention heads costs the prefill alone), and `locate` names
 a line or an item ([below](#finding-a-line-or-an-item)).
 
 `number`, `scalar`, and a `point` or `box` answered by the digit chain are
@@ -46,7 +46,11 @@ after the answer's forced opening `{"value":`, a space and a `-`, wherever the
 tokenizer spells that as one token.
 The first token of a run is drawn by its prefill,
 not by its first decode round, because a round returns the token the previous
-call made ready.
+call made ready. Each later token leaves with the round that draws it, so a run
+ends on the round that draws its last token, and on a load with a drafter none
+of its rounds drafts: each holds a permitted set. From 0.12.2 the first step
+may also offer "no value", `null`, for a value the evidence does not hold
+([below](#a-number-a-scalar-a-point-or-a-box-with-no-value)).
 
 A `scalar`'s `uncertainty` is in units of the value: each digit's doubt,
 `1 - p`, weighted by its place. A negative `scalar`
@@ -77,6 +81,11 @@ curl http://127.0.0.1:8000/v1/decide \
                                          "fraud":"Suspected fraud or account takeover"}}}}'
 ```
 
+From 0.12.2 the answer to a `noul`, `choice` or `score` also carries
+`undetermined`, the share that went to "the evidence does not settle this",
+and its probabilities sum to less than 1
+([when the evidence does not settle the question](#when-the-evidence-does-not-settle-the-question)).
+
 Object key order is preserved on the way in and out: options are answered in the
 order the body declares them. A `state` that is an image — or an image plus
 words — is what `point` and `box` answer against, in the image's own pixels.
@@ -98,7 +107,8 @@ answer.
 On Qwen4-35B-A3B no attention head is calibrated, so a `locate` is refused
 with `422 locate_uncalibrated` and a `point` or `box` asked with
 `"method": "head"` with `422 pointing_head_unavailable`; a `point` with no
-`method` is answered by the digit chain, a prefill and a round per digit.
+`method` is answered by the digit chain, a prefill and a round per token after
+the first.
 0.12.1 answers `model_unsupported` to every decision on this model.
 
 Its answers are not the 27B's. On the 144 authored decisions the 27B reads
@@ -114,16 +124,17 @@ other.
 From 0.12.2. A `noul`, `choice` or `score` shares its probability among the
 options it declares, so a model asked to choose between two options the
 evidence does not mention still answers one of them, and may answer it at
-0.97. `undetermined` offers it one more option, standing for "the evidence
-does not settle this", with an answer token of its own. It goes on the
-request, for every question, and on a question, which wins over the
-request's:
+0.97. A decision therefore offers one more option, the undetermined option,
+standing for "the evidence does not settle this", with an answer token of its
+own. `undetermined` says how: on the request, for every question, and on a
+question, which wins over the request's. Left out of both, the server's
+`decide.undetermined` applies, and that is `hidden` on every model unless
+the server is configured otherwise:
 
 ```bash
 curl http://127.0.0.1:8000/v1/decide \
   -H 'Content-Type: application/json' \
   -d '{"state":"Marco has to go to school.",
-       "undetermined":"hidden",
        "questions":{"scarf":{"type":"choice",
                              "instructions":"Which scarf does Marco put on?",
                              "criteria":{"red":"The red scarf","green":"The green scarf"}}}}'
@@ -137,18 +148,44 @@ measurement):
  "confidence": 0.21, "undetermined": 0.71}
 ```
 
-- **`hidden`**: the option takes its share and never wins. The declared
-  options' `probabilities` are shares of the whole and sum to less than 1, the
-  answer carries the option's share as `undetermined`, and a `choice`'s
-  `confidence` is its winner's share of that whole. A `noul` is yes's share:
-  a no is `1 - noul - undetermined`, told apart from "the evidence does not
-  say".
+- **`hidden`**, the default: the option takes its share and never wins. The
+  declared options' `probabilities` are shares of the whole and **sum to less
+  than 1**, the answer carries the option's share as `undetermined`, and a
+  `choice`'s `confidence` is its winner's share of that whole. A `noul` is
+  yes's share: a no is `1 - noul - undetermined`, told apart from "the
+  evidence does not say".
 - **`answer`**: as `hidden`, and the option may win. A `choice` it wins comes
   back with `"choice": null`, its `confidence` the option's share. A `noul`
   and a `score`, which have no winner, read as under `hidden`.
 - **`off`**: no option. The prompt, the answer tokens and the answer are the
   ones served before the option existed, byte for byte, so a threshold tuned
   on them keeps its meaning.
+
+**What the share means.** `undetermined` is how much of the model's
+probability, over the declared options and the undetermined option together,
+went to "the evidence does not settle this". Above one half, the model reads
+the evidence as not settling the question. On the twin set, questions asked
+of an evidence that lacks the detail deciding them and of the same evidence
+with it, the share averaged 0.84 to 0.86 without the detail and under 0.01
+with it, on the 27B and on both Qwen4-35B-A3B files, and was above one half
+without the detail and below it with it on 25 or 26 of 29 pairs; under
+`off`, 9 to 15 of the 29 questions without the detail were answered at a
+confidence of 0.9 or more, under `hidden` 2. It is a reading of the model,
+not a calibrated probability. On the questions the evidence settles it costs
+a few answers: of the 144 authored decisions the 27B answered 139 right
+against 142 under `off`, Qwen4-35B-A3B's trellis file 125 against 125 and
+its NVFP4 file 125 against 128, and of the entailment set's twenty, 19, 18
+and 18 against 18, 17 and 18
+([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+
+**The answers served before 0.12.2.** Ask with `"undetermined": "off"`, on
+the request or on a question, and the decision is the one served before the
+option existed, byte for byte: its probabilities sum to 1, as a client
+written for the System One API expects, and a `confidence` threshold tuned on
+them keeps its meaning. An operator turns the default for every request that
+says nothing to `off`, or to `answer`, with `--decide-undetermined off`
+(`decide.undetermined: off` in the config file); the field changes live
+([prompting](../configuration/prompting.md)).
 
 A `score`'s `score` and `confidence` are computed on its levels alone, as if
 the option's share were not there, so it does not drag a rating towards the
@@ -159,20 +196,74 @@ letters. A question that already uses every letter the model's tokenizer can
 name has none left for it, and is refused `alphabet_exhausted` unless it is
 asked with `"undetermined": "off"`.
 
-Left out of the request and the question, the server's
-`decide.undetermined` applies (`--decide-undetermined`, `off` by default),
-and `decide.undetermined_wording` is what the prompt says the option means
-(`The evidence does not settle this` by default, a first candidate not yet
-chosen by measurement); both change live ([prompting](../configuration/prompting.md)).
+`decide.undetermined_wording` is what the prompt says the option means:
+`None of the above can be told from the evidence` by default, the same text for every model, question and kind of
+evidence, chosen by measurement among five candidates that name no kind of
+evidence ([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+It changes live too; a wording of your own is one nobody has measured.
 
 Refused before any prefill, `422`: a value other than `hidden`, `answer` or
 `off`, on the request or on a question (`undetermined_unknown`); the field
 on a `locate`, which keeps its own `found`
-([below](#finding-a-line-or-an-item)) and which the request's value passes
-by (`undetermined_unsupported`); and, for now, `hidden` or `answer` asked of
-a `number`, `scalar`, `point` or `box`, on the question or by the request
-(`undetermined_not_served`): ask them with `"undetermined": "off"`. The
-server's default never reaches them.
+([below](#finding-a-line-or-an-item)), and on a `point` or `box` the heads
+answer, both of which the request's value passes by
+(`undetermined_unsupported`); and `hidden` or `answer` asked of a `number`,
+`scalar`, `point` or `box`, on the question or by the request, on a model
+whose tokenizer does not spell `null` as one token
+(`undetermined_unnameable`): ask them with `"undetermined": "off"`. The
+server's default does not reach them on such a model, nor a `locate`.
+
+### A number, a scalar, a point or a box with no value
+
+A `number`, a `scalar`, and a `point` or `box` answered by the digit chain take
+`undetermined` too, from 0.12.2. Their first step offers **"no value"**, `null`
+in the answer's own object (`{"value":null}`, `{"x":null}`, `{"x0":null}`),
+beside the digits, and the prompt says so in a sentence of its own, the same
+on every model: `null` where the evidence does not give the number or show
+what the instruction refers to (the option's wording describes one more
+option in a list, and these questions list none). The probability that step
+gives `null` is the answer's `undetermined`:
+
+- **`hidden`**: the value is drawn from the digits all the same, as under
+  `off`, and the answer carries `null`'s share beside it.
+- **`answer`**: `null` may be drawn. Where it is, the decode ends there, one
+  token generated, and the answer has no value: `"number": null`,
+  `"value": null` on a `scalar`, `"pixels": null` on a `point` or `box`,
+  nothing to point at, with `undetermined` and none of the reading's other
+  fields.
+
+The answer then has this shape (an illustration):
+
+```json
+{"type": "number", "number": null, "undetermined": 0.93}
+```
+
+A value's digits keep their probabilities among the digits alone, so its
+`uncertainty` reads as under `off`, and `undetermined` stands beside it. Zero
+is a number: the prompt says so, and on the twin set's five counts of zero
+both models answered 0 under `hidden` and under `answer`. The option takes no
+step of its own, so a decode costs what it costs under `off`, and one that
+draws `null` costs its prefill alone; a `point` or `box` the attention heads
+answer reads no "no value" and refuses the field on its question
+(`undetermined_unsupported`), while the request's and the server's pass it by.
+Under the `hidden` default every other constrained decode carries it, and its
+prompt is not the one served before 0.12.2: ask with `"undetermined": "off"`
+for that one.
+`null` must be one token of the model's tokenizer, which the load checks: on
+the 27B and Qwen4-35B-A3B it is.
+
+On the twin set's eighteen numeric pairs the share was over one half without
+the value and under it with it on 17 on the 27B (0.95 against 0.005 on
+average) and on 14 on Qwen4-35B-A3B's trellis file (0.88 against 0.09); a
+covered basket read as holding no apples on both. The prompt that offers
+`null` is not the one served under `off`, and it lost a settled value on one
+question in eighteen on each model: three apples in a two-digit field read 30
+on the 27B, and a thermometer's -7.5 read 7.5 on Qwen4-35B-A3B. Of 34
+questions measured before the option, Qwen4-35B-A3B answered all right under
+`hidden` and the 27B 30, three of its four a `number` written left-aligned in a
+field wider than its value (4700 for 47): on the 27B ask such a number with
+`"undetermined": "off"`, or as a `scalar`, which fills no field
+([the measurement](../../findings/2026-12-22-a-constrained-decode-says-no-value.md)).
 
 ## A temperature for each model's answers
 
@@ -186,7 +277,8 @@ model's own with `--qwen435ba3b-model-decision-temperature 1.5` or
 
 Every probability a decision reports comes from the model's logits divided by
 it: a `noul`, the `probabilities` and `confidence` of a `choice` and a
-`score` (and so the `score` itself), the `undetermined` share beside them,
+`score` (and so the `score` itself), the `undetermined` share beside them
+(a constrained decode's "no value" share too),
 and the probability of each digit a `number`, `scalar`, `point` or `box`
 draws, with the `uncertainty` summed from them. Above 1 the answers soften toward even odds; below 1 they sharpen. What
 is answered does not move: a `choice` has the same winner and a number the same

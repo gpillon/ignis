@@ -17,7 +17,9 @@
 //! redoes each arm and every case's logit in every arm (`NOTICE.md` tells
 //! the set's provenance). An arm names its exception weights, context, rope,
 //! GDN prefill route, prompt attention and prompt reuse, and reads no config
-//! file (`support/decide_arms.rs`, GitHub #675). `IGNIS_DECIDE_ARMS` picks
+//! file (`support/decide_arms.rs`, GitHub #675); its router answers under
+//! `undetermined: off` (`decide_arms::recorded_decide`, GitHub #1000), the
+//! prompt the set was recorded on. `IGNIS_DECIDE_ARMS` picks
 //! the arms, one load each: a comma list of names, or `all`; unset, the
 //! harness's arm under each exception weights (`h-bf16`, `h-fp8`). Each arm
 //! ends with a `logits <arm> {...}` line, its cases' logits as the fixture

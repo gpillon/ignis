@@ -36,6 +36,14 @@ pub const MODEL: &str = "qwen3.8-27b";
 /// The env var naming the arms a GPU test runs.
 pub const ARMS_ENV: &str = "IGNIS_DECIDE_ARMS";
 
+/// The `decide` group the sets' figures were recorded under (GitHub #1000):
+/// the server's own with the undetermined option `off`, so a request that
+/// says nothing is answered on the prompt they were measured on, byte for
+/// byte, whatever the server's default.
+pub fn recorded_decide() -> ignis_server::config::schema::DecideGroup {
+    ignis_server::config::schema::DecideGroup { undetermined: ignis_server::decide::Undetermined::Off, ..Default::default() }
+}
+
 /// The arms a GPU test runs when `IGNIS_DECIDE_ARMS` names none: the
 /// harness's, once under each exception weights.
 pub const DEFAULT_ARMS: &[&str] = &["h-bf16", "h-fp8"];
@@ -268,7 +276,9 @@ pub mod gpu {
             };
             let (engine, driver) = Engine::with_clock_and_driver(Box::new(scheduler), Arc::new(SystemClock));
             let provider = ignis_server::artifact_template::ArtifactTemplateProvider::new(frontend);
-            let server = Server::new(engine, Box::new(provider)).with_request_timeout(Duration::from_secs(180));
+            let server = Server::new(engine, Box::new(provider))
+                .with_request_timeout(Duration::from_secs(180))
+                .with_decide(super::recorded_decide());
             Some(Loaded { app: Some(server.app()), model: None, driver: Some(driver), reservations: Some(reservations) })
         }
 
@@ -291,7 +301,9 @@ pub mod gpu {
             // Its context, rope and weights are named, and so is nothing
             // the load adapted: one that did is not this arm.
             assert!(loaded.model.adapted.is_empty(), "arm {}: the load adapted: {}", self.name, loaded.model.adapted);
-            let server = Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(180));
+            let server = Server::from_active(loaded.model.clone())
+                .with_request_timeout(Duration::from_secs(180))
+                .with_decide(super::recorded_decide());
             Some(Loaded { app: Some(server.app()), model: Some(loaded.model), driver: None, reservations: loaded.reservations })
         }
     }
