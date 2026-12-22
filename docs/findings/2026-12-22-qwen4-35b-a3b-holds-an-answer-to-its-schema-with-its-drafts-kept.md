@@ -124,11 +124,12 @@ committed as it would be free.
 
 - `ModelFamily::serves_structured_output` names Qwen4-35B-A3B; a held answer
   keeps the model's drafters, and the requests beside it lose nothing.
-- Held tools are a separate opening (#1008): `serves_held_tools` stays the
-  27B's until a grammar holds this model's call form.
-- Flash-Next runs the same program, so the round holds there with no work of
-  its own; it stays refused until a held request is read on a Flash-Next load
-  (#581).
+- Held tools are a separate opening (#1008), served once a grammar holds this
+  model's call form
+  ([its finding](2026-12-22-qwen4-35b-a3b-holds-a-tools-call-between-its-two-call-tokens.md)).
+- Flash-Next runs the same program, so the engine path is shared; whether a
+  held answer holds on a Flash-Next load is the short check still owed, and it
+  stays refused until that check is read (#581).
 
 ## Limits and unknowns
 

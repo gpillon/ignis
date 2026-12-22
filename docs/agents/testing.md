@@ -636,7 +636,13 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
     file with `cargo test -p <package> --test <crate>_cpu <file>::`. The
     shared support (`tests/support/`, `tests/common/`) is declared once in
     `main.rs`, and a module reads it as `crate::<name>`
-    (`use crate::switch_support;`).
+    (`use crate::switch_support;`). A suite one model's tests share with
+    another's is the same file mounted twice: once at the root, and again in
+    a module of `main.rs` that `#[path]`s it, each beside a free function the
+    file reads through `super::` (`structured_output_http.rs` reads
+    `super::structured_family()`, `held_tools_http.rs`
+    `super::held_family()`): the file's opening comment names that function,
+    and each mount defines it.
   - **A file of its own** in `crates/<crate>/tests/`: a GPU test
     (`#[ignore]`d, listed in `mk/gpu-tests.txt`; `cargo test -p
     ignis-gpu-plan` fails on one inside a suite), and a CPU test that cannot

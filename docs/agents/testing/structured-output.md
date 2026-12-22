@@ -220,7 +220,11 @@ Flash-Next serves neither (#581).
 - **The routes over the mock with this model's identity** (`cargo test -p
   ignis-server --test server_cpu qwen4_structured_output_http::`):
   `structured_output_http.rs` mounted again with `super::structured_family()`
-  at Qwen4-35B-A3B. Over the model's own template and a reduced copy of its
+  at Qwen4-35B-A3B, in its call form: the vocabulary's `</tool_call>` a
+  control token, its two call tokens the grammar's and its decoder's. The
+  bench's free and held JSON answers render one prompt
+  (`the_benchs_free_and_held_json_answers_render_the_same_prompt`, under both
+  mounts). Over the model's own template and a reduced copy of its
   tokenizer, with its call form (`qwen4_chat_http::`): a held answer on both
   surfaces, and a call opened by its own token beside free tools. Its whole
   tokenizer, as a load builds the grammars (machine-local, the trellis file
@@ -250,11 +254,14 @@ Flash-Next serves neither (#581).
   ```sh
   make gpu-profile GPU_PROFILE_ARGS='-Test a_held_lane_keeps_its_drafts_beside_a_free_one_and_a_cut_miss_is_repaired_from_its_rounds_scores'
   ```
-- **On the GPU, through the routes** (`qwen4_structured_output_gpu`, loads
-  of each drafter as `main` makes them): `json_object` and `json_schema` on
-  chat completions and the Responses API parse and fit, and the held
-  answers ran verify rounds. Once on each file (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4`
-  for the second):
+- **On the GPU, through the routes** (`qwen4_structured_output_gpu`, a load
+  without a drafter and one of each drafter, as `main` makes them):
+  `json_object` and `json_schema` on chat completions and the Responses API,
+  and three of the grammar corpus's schemas, parse and fit; each drafter's
+  held answer is the one without a drafter, its text and its token count, as
+  the 27B's speculation never changes a held answer; and the held answers
+  with a drafter ran verify rounds. Once on each file
+  (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4` for the second):
 
   ```sh
   make gpu-profile GPU_PROFILE_ARGS='-Test qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_drafts'

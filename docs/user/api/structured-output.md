@@ -6,8 +6,9 @@ sidebar:
 ---
 
 Chat completions on the 27B serve `response_format`, streamed or
-not, and from 0.12.2 on Qwen4-35B-A3B too: `{"type": "json_object"}` holds the answer to a valid JSON object, and
-`{"type": "json_schema", ...}` to your schema.
+not, and from 0.12.2 on Qwen4-35B-A3B too: `{"type": "json_object"}` holds
+the answer to a valid JSON object, and `{"type": "json_schema", ...}` to your
+schema.
 
 ```bash
 curl http://localhost:8000/v1/chat/completions -H 'content-type: application/json' -d '{
@@ -610,7 +611,8 @@ request's own tokens, and a round with no structured request in it does none.
 From 0.12.2 Qwen4-35B-A3B holds an answer the same way with either of its
 drafters, its MTP head or DFlash2. On an RTX 5090 (the NVFP4 file, one
 request, greedy) a JSON answer held to a strict schema writes at 0.94 of the
-speed of the same request free with the MTP head and 0.73 with DFlash2, and
+speed of the same question answered free with the MTP head and 0.73 with
+DFlash2, and
 at 1.02 and 0.98 beside three other requests, which keep their drafts:
 [the measurement](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md).
 A strict tool's call held there, with the MTP head, writes at 1.00 of the

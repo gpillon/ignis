@@ -1,16 +1,24 @@
 //! GitHub #994 (spec #997): structured output on Qwen4-35B-A3B, through the
 //! routes a caller uses, on a load made the way `main` makes one
 //! (`load::prepare_model` then `load::load_model`) under `--profile rtx5090`,
-//! with each of the model's drafters: its MTP head and DFlash2.
+//! without a drafter and with each of the model's drafters: its MTP head and
+//! DFlash2.
 //!
 //! On each load, greedy and with thinking off, an answer held to
 //! `json_object` and one held to a strict `json_schema` are asked on chat
-//! completions (`response_format`) and on the Responses API (`text.format`):
-//! every answer parses, the `json_object` ones as an object, the schema ones
-//! valid under their schema (`ignis_grammar::validate`, the validator the
-//! grammar's property tests are held to). A held answer keeps its drafts: the
-//! answers of a load ran verify rounds and drafted (`ignis_speculative_*`,
-//! read off the metrics listener around them), where before #994 a held lane
+//! completions (`response_format`) and on the Responses API (`text.format`),
+//! and the first [`CORPUS_CASES`] schemas of the grammar's corpus
+//! (`crates/grammar/tests/corpus/cases.json`) on chat completions held to
+//! them strict: every answer parses, the `json_object` ones as an object, the
+//! schema ones valid under their schema (`ignis_grammar::validate`, the
+//! validator the grammar's property tests are held to). Speculation never
+//! changes a held answer, as on the 27B (`structured_output_gpu.rs`): each
+//! drafter's answer is the one the load without a drafter gives, its text and
+//! its token count, so a repair from the wrong kept column, a cut that
+//! committed a token the grammar refused, or an answer that drifts with the
+//! drafter fails here. A held answer keeps its drafts: the answers of a load
+//! with a drafter ran verify rounds and drafted (`ignis_speculative_*`, read
+//! off the metrics listener around them), where before #994 a held lane
 //! decoded one token a round.
 //!
 //! Under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the file is the one whose experts
@@ -133,10 +141,20 @@ async fn settled(metrics: &axum::Router, before: &str, requests: u64) -> String 
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"species":{"type":"string","enum":["cat","dog","bird"]},"age":{"type":"integer","minimum":0},"toys":{"type":"array","items":{"type":"string"},"maxItems":4}},"required":["name","species","age","toys"],"additionalProperties":false}"#;
 
+/// The grammar's corpus of schemas and prompts, which the 27B's exactness
+/// test holds every case of.
+const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../grammar/tests/corpus/cases.json");
+
+/// How many of the corpus's schemas each load answers: a few, beside the
+/// pet's, for the exactness across drafters.
+const CORPUS_CASES: usize = 3;
+
 const ASK: &str = "Invent a pet for a children's story and describe it: its name, what animal it is, its age in years and its favourite toys.";
 
-/// The four held requests: each surface, each format.
-fn requests() -> Vec<(&'static str, &'static str, String)> {
+/// The held requests: each surface, each format, then the first
+/// [`CORPUS_CASES`] schemas of the corpus on chat completions; each with the
+/// schema its answer is validated under, if it has one.
+fn requests() -> Vec<(String, &'static str, String, Option<Json>)> {
     let schema: JsonValue = serde_json::from_str(SCHEMA).unwrap();
     let common = |body: JsonValue| {
         let mut body = body;
@@ -145,28 +163,58 @@ fn requests() -> Vec<(&'static str, &'static str, String)> {
         body["enable_thinking"] = json!(false);
         body.to_string()
     };
-    vec![
+    let pet = Json::parse(SCHEMA).expect("the schema parses");
+    let mut requests = vec![
         (
-            "chat json_object",
+            "chat json_object".to_owned(),
             "/v1/chat/completions",
             common(json!({ "messages": [{ "role": "user", "content": format!("{ASK} Answer in JSON.") }], "max_tokens": 256, "response_format": { "type": "json_object" } })),
+            None,
         ),
         (
-            "chat json_schema",
+            "chat json_schema".to_owned(),
             "/v1/chat/completions",
             common(json!({ "messages": [{ "role": "user", "content": ASK }], "max_tokens": 256, "response_format": { "type": "json_schema", "json_schema": { "name": "pet", "strict": true, "schema": schema } } })),
+            Some(pet.clone()),
         ),
         (
-            "responses json_object",
+            "responses json_object".to_owned(),
             "/v1/responses",
             common(json!({ "input": format!("{ASK} Answer in JSON."), "max_output_tokens": 256, "text": { "format": { "type": "json_object" } } })),
+            None,
         ),
         (
-            "responses json_schema",
+            "responses json_schema".to_owned(),
             "/v1/responses",
             common(json!({ "input": ASK, "max_output_tokens": 256, "text": { "format": { "type": "json_schema", "name": "pet", "strict": true, "schema": schema } } })),
+            Some(pet),
         ),
-    ]
+    ];
+    let corpus = Json::parse(&std::fs::read_to_string(CORPUS).unwrap_or_else(|e| panic!("{CORPUS}: {e}")))
+        .unwrap_or_else(|e| panic!("{CORPUS}: {e}"));
+    let Json::Arr(entries) = corpus else { panic!("the corpus is a list of cases") };
+    for entry in entries.iter().filter(|entry| entry.get("schema").is_some()).take(CORPUS_CASES) {
+        let name = entry.get("name").and_then(Json::as_str).expect("a case's name");
+        let prompt = entry.get("prompt").and_then(Json::as_str).expect("a case's prompt");
+        let held = entry.get("schema").expect("a schema").clone();
+        let schema: JsonValue = serde_json::from_str(&held.compact()).expect("the schema is JSON");
+        requests.push((
+            format!("corpus {name}"),
+            "/v1/chat/completions",
+            common(json!({ "messages": [{ "role": "user", "content": prompt }], "max_tokens": 256, "response_format": { "type": "json_schema", "json_schema": { "name": name, "strict": true, "schema": schema } } })),
+            Some(held),
+        ));
+    }
+    requests
+}
+
+/// The tokens the engine wrote for the answer, as the surface reports them.
+fn written(path: &str, response: &JsonValue) -> u64 {
+    let key = match path {
+        "/v1/responses" => "output_tokens",
+        _ => "completion_tokens",
+    };
+    response["usage"][key].as_u64().unwrap_or_else(|| panic!("a usage: {response}"))
 }
 
 /// The answer's text: a chat's message content, or a Responses reply's messages.
@@ -188,12 +236,19 @@ fn answer_text(path: &str, response: &JsonValue) -> String {
 #[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
 async fn qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_drafts() {
     let window = format!("--{}-spec-draft-tokens", ignis_server::config::field::scope(ModelFamily::Qwen4_35bA3b));
-    let schema = Json::parse(SCHEMA).expect("the schema parses");
-    for (drafter, drafts) in [(vec!["--spec-backend", "mtp"], "mtp"), (vec!["--spec-backend", "dflash2", window.as_str(), "7"], "dflash2")] {
+    // The answers of the load without a drafter, each with its token count:
+    // what every drafter's must be.
+    let mut plain: Option<Vec<(String, u64)>> = None;
+    for (drafter, drafts) in [
+        (vec!["--spec-backend", "off"], "off"),
+        (vec!["--spec-backend", "mtp"], "mtp"),
+        (vec!["--spec-backend", "dflash2", window.as_str(), "7"], "dflash2"),
+    ] {
         let Some((loaded, what)) = load(&drafter, drafts) else { return };
         let before = scrape(&loaded.metrics).await;
         let requests = requests();
-        for (name, path, body) in &requests {
+        let mut answers = Vec::new();
+        for (name, path, body, schema) in &requests {
             let started = Instant::now();
             let (status, text) = send(loaded.app(), "POST", path, Some(body.clone())).await;
             assert_eq!(status, 200, "{what} {name}: {text}");
@@ -201,11 +256,21 @@ async fn qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_d
             let answer = answer_text(path, &response);
             let value = Json::parse(&answer).unwrap_or_else(|e| panic!("{what} {name}: the answer does not parse ({e}): {answer:?}"));
             assert!(matches!(value, Json::Obj(_)), "{what} {name}: not an object: {answer:?}");
-            if name.ends_with("json_schema") {
-                let violations = ignis_grammar::validate::violations(&schema, &value);
+            if let Some(schema) = schema {
+                let violations = ignis_grammar::validate::violations(schema, &value);
                 assert!(violations.is_empty(), "{what} {name}: {violations:?}: {answer:?}");
             }
-            println!("qwen4 structured output gpu: {what} {name}: {} ms: {answer}", started.elapsed().as_millis());
+            let tokens = written(path, &response);
+            println!("qwen4 structured output gpu: {what} {name}: {} ms, {tokens} tokens: {answer:?}", started.elapsed().as_millis());
+            answers.push((answer, tokens));
+        }
+        if plain.is_none() {
+            plain = Some(answers);
+            continue;
+        }
+        let plain = plain.as_ref().expect("the load without a drafter answered first");
+        for ((name, ..), (answer, plain)) in requests.iter().zip(answers.iter().zip(plain)) {
+            assert_eq!(answer, plain, "{what} {name}: speculation changed the held answer from the one without a drafter");
         }
         let after = settled(&loaded.metrics, &before, requests.len() as u64).await;
         let moved = |name: &str| counter(&after, name) - counter(&before, name);

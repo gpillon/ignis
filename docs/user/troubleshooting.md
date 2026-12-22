@@ -904,8 +904,8 @@ structured output; send `tool_choice: "none"`
 
 ### A `400` naming `tools[i].function.parameters` or `tools[i].function.name`
 
-A strict tool (`strict: true`) is held on the 27B, and its schema
-is read as `response_format`'s is under `strict: true`: one outside OpenAI's
+A strict tool (`strict: true`) is held on the 27B and, from 0.12.2, on
+Qwen4-35B-A3B, and its schema is read as `response_format`'s is under `strict: true`: one outside OpenAI's
 strict subset answers with the same `code`, and a message naming the keyword
 and where, ``tools[1].function.parameters: strict tool refused, `minLength` at #/properties/a: `minLength` is outside the strict subset``.
 The Responses API holds strict tools too, and there the `param` names the flat
@@ -928,9 +928,10 @@ as is every tool not sent `strict: true` under `--model-tool-arguments held`
 
 ### A `400` `model_unsupported` naming `tools` on Qwen4-35B-A3B
 
-This model's calls are not held to a schema. Where the `param` is a tool's
-`strict`, send that tool `strict: false`. Where it is `tools`, the server runs
-with `--model-tool-arguments held`: set it to `as-sent`
+0.12.1 holds no call of this model to a schema; from 0.12.2 it holds them as
+the 27B's are, and this refusal is gone. On 0.12.1, where the `param` is a
+tool's `strict`, send that tool `strict: false`; where it is `tools`, the
+server runs with `--model-tool-arguments held`: set it to `as-sent`
 ([Holding every tool](api/structured-output.md#holding-every-tool)).
 
 ### WARN `ignis.structured.vocabulary_unreadable`
