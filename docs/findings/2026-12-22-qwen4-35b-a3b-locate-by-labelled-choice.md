@@ -103,13 +103,17 @@ model, and is not changed after.
 
 - **The run**: 2026-12-22, the trellis file
   (`qwen4_35b_a3b_trellis_3p0-v2.ninfer`, 624 one-token labels) on the RTX
-  5090, the method as committed on branch `997-1009-choice-unserved`
-  (464f5a9e6, whose code the measured binary was built from), rungs 4 to 64
-  in one hold of 13.4 minutes:
+  5090, the method as committed on branch
+  `prototype/997-1009-choice-unserved` (464f5a9e6, whose code the measured
+  binary was built from), rungs 4 to 64 in one hold of 13.4 minutes:
   `make gpu-run CMD='IGNIS_LOCATE_LADDER=<ladder> IGNIS_LOCATE_LADDER_RUNGS=4,8,16,32,64 IGNIS_LOCATE_LADDER_OUT=<answers> cargo test -p ignis-server --features cuda --test qwen4_locate_choice_ladder_gpu -- --ignored --nocapture'`,
   then `choice_ladder.py judge`. Every question was answered (no refusal, no
   error). The answers, the judge's report and the run's log are in the main
   checkout's `.scratch/997/wt-1009/1009/`; the ladder is `build`'s, seed 1009.
+  The file is the `.ninfer` source the tests load (`IGNIS_QWEN4_DIR`), not the
+  served container `qwen4_35b_a3b.ignis` that GitHub #992 and #993 dumped;
+  the two files' weights were not compared, so a reading of #992's beside
+  these figures is across two files.
 - **Each rule, hits over questions** (the floors above; a miss in bold):
 
   | Rung | 1 R3 right | 6 R3 kept / removed / authored | 11 F logs | 5 J3 right | 8 J3 kept / absent | 11 F records | 4 P3 right | 7 P3 kept / gold-removed / other | 11 F prose |
@@ -168,7 +172,7 @@ a question; the absent questions it flags well (AUC 0.82 to 1.0).
 ## Implications
 
 - Nothing is served: the method, its limit and its refusal stay on branch
-  `997-1009-choice-unserved`, measured, for the owner.
+  `prototype/997-1009-choice-unserved`, measured, for the owner.
 - A design that held would be a new registration, not this one read again:
   a limit per kind (logs to 32 held every log rule), a `found` measured on
   this model's own "none" and yes/no, or no `found` where it fails. Each

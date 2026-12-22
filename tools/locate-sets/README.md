@@ -27,7 +27,7 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `test_sets.py` | The generators' promises — the split holds on every question, one in six absent, a seed writes the same set — and the labelled route's state (`python tools/locate-sets/test_sets.py`; no download). |
 | `calibrate.py` | The whole calibration of a `locate` for a new file, as one procedure (GitHub #992, below): `extract` a dump's per-segment features, `choose` the vote's heads and the shortlist's end heads on a calibration set, `rank` fresh sets, `ask` the shortlist's last labelled `choice` through a server, `judge` the registered bars. Needs NumPy. |
 | `test_calibrate.py` | The procedure on synthetic dumps with a planted sum head and end head, and its readings and renders held to the golden cases the served port is held to (`python tools/locate-sets/test_calibrate.py`). |
-| `choice_ladder.py` | GitHub #1009: a `locate` by a labelled `choice` over every segment, on Qwen4-35B-A3B. `build` cuts every question of sets F, R3, P3 (with P3abs) and J3 into windows of 4 to 623 candidates around its target, `judge` holds each rung's answers (written by `crates/server/tests/qwen4_locate_choice_ladder_gpu.rs` on branch `997-1009-choice-unserved`, where the method lives unserved) to spec 22's floors and reads the limit (`docs/findings/2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md`). |
+| `choice_ladder.py` | GitHub #1009: a `locate` by a labelled `choice` over every segment, on Qwen4-35B-A3B. `build` cuts every question of sets F, R3, P3 (with P3abs) and J3 into windows of 4 to 623 candidates around its target, `judge` holds each rung's answers (written by `crates/server/tests/qwen4_locate_choice_ladder_gpu.rs` on branch `prototype/997-1009-choice-unserved`, where the method lives unserved) to spec 22's floors and reads the limit (`docs/findings/2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md`). |
 | `test_choice_ladder.py` | The windows it cuts and the limit its judge reads (`python tools/locate-sets/test_choice_ladder.py`). |
 
 The harness is `crates/server/tests/attention_head_locate_gpu.rs` (Qwen4-35B-A3B's,
@@ -305,10 +305,19 @@ before the first dump.
      --long P-read.json J-read.json L-read.json --set <the P sub-sets' dirs> --asks asks.json --out judge-read.json
    ```
 
-9. **Record** what passed: the vote's heads as `heads` and the end heads as
-   `end_heads`, in their order, the vote's ceiling as `max_keys` and the
-   window as `window_keys`, in a row of `crates/core/src/locate.rs`'s table
-   keyed to the file's content hash; and the finding's figures.
+9. **After a reasoning** (GitHub #1003): ask the set the vote passed on again
+   through a server on the same file, each question by `method: vote` and
+   `compression: none` with `reasoning_effort` at the template's default, and
+   read it against the floors it passed on, written in the finding before the
+   run, as `docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md` did
+   for the 27B (`decide_heads_after_reasoning_gpu.rs` is its harness). The
+   shortlist's narrowing is never reasoned, so it needs no such run.
+10. **Record** what passed: the vote's heads as `heads` and the end heads as
+   `end_heads`, in their order, the vote's ceiling as `max_keys`, the window
+   as `window_keys`, and whether the vote held its floors after a reasoning
+   as `vote_after_reasoning` (`false` without that run), in a row of
+   `crates/core/src/locate.rs`'s table keyed to the file's content hash; and
+   the finding's figures.
 
 | Set | Command | Role |
 |---|---|---|

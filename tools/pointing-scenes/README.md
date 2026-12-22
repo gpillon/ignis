@@ -224,9 +224,17 @@ question 2 to 17 s; hold the card at most about 20 minutes a run
      --points <F1 f.npz> <F2 f.npz> --boxes <F1 box f.npz> <F2 box f.npz> --out <read.json>
    ```
 
-8. **Record** a passing head and set for the file's content hash where the
-   server reads its calibration (GitHub #1011); a load with none keeps the
-   digit chain.
+8. **After a reasoning** (GitHub #1003): dump the scenes the head and the set
+   passed on again with `IGNIS_POINT_REASONING=<the template's default
+   effort>` (step 3), read them as in step 7 against the floors they passed
+   on, written before the run, and keep the point's and the head box's
+   verdicts apart, as `docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`
+   did for the 27B.
+9. **Record** a passing head and set for the file's content hash where the
+   server reads its calibration (GitHub #1011), with `point_after_reasoning`
+   and `box_after_reasoning` (`crates/core/src/pointing.rs`'s `Calibration`)
+   set from step 8, `false` without it; a load with none keeps the digit
+   chain.
 
 Note that the 27B serves a head `box` read in the `point`'s pass (the
 question is put under `point_system` and `{"x":`, `decide.rs`

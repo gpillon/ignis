@@ -34,13 +34,13 @@ others) and over every key (`every`). A 1,024 px scene's prompt is about 1.2K
 tokens, below that length, where the two are the same bits; a 4,096 px one is
 about 16.5K, above it.
 
-## Pre-registration
+### Pre-registration
 
 Written and committed before the first run that produces a figure. The bars
 do not move after this commit. The rule is also code: `FLOORS`, `TELLS_AUC`,
 `TELLS_MIN_MISSES` and `verdict` in `tools/pointing-scenes/calibrate.py`.
 
-### Scenes
+#### Scenes
 
 Every set is new, from the makers the 27B's heads were calibrated on
 (`tools/pointing-scenes/scenes.py --varied`, `rectangles.py`), with seeds no
@@ -64,7 +64,7 @@ The 27B's acceptance sets were 240, 240, 120 and 60 scenes; QF3 is half of its
 4,096 px button set, for the card's time. With a reasoning, the fresh sets'
 first 120, 60, 60 and 30 scenes are asked again.
 
-### What is read
+#### What is read
 
 The dump harness `crates/server/tests/qwen4_attention_head_point_gpu.rs`
 (`--features cuda,attn-tap`), on each file (`qwen4_35b_a3b.ignis`, trellis;
@@ -84,7 +84,7 @@ same prompt, the reasoning, its close and the forced opening, prefilled whole.
 It is read with the calibration chosen without a reasoning (whether the
 served heads hold after one), against the chain after the same reasoning.
 
-### Calibration
+#### Calibration
 
 Per file; at 1,024 px once (the readings are the same bits), at 4,096 px for
 each reading on its own. `tools/pointing-scenes/calibrate.py`:
@@ -104,7 +104,7 @@ each reading on its own. `tools/pointing-scenes/calibrate.py`:
   and its constants unchanged; five folds give the held-out count, each fold
   choosing its own pointing head and thresholds on its training scenes alone.
 
-### The bars
+#### The bars
 
 The 27B's admission floors, as rates of a set: spec 15's for the head set's
 point and box (the 27B's served reading), spec 13's for the pointing head
@@ -117,7 +117,7 @@ alone. A count is the rate times the set's size, rounded up.
 | QF3 buttons 4,096 px | 120 | 115 | 115 | 115 | 60 | 58 | 58 | 58 |
 | QF4 rectangles 4,096 px | 60 | 54 | 48 | — | 30 | 27 | 24 | — |
 
-### The rule
+#### The rule
 
 For each file, each size, each reading at that size, without and with a
 reasoning:

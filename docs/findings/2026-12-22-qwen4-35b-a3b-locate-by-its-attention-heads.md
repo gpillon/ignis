@@ -32,7 +32,7 @@ against this model's own labelled `choice`, on both files, with both
 captures, below and above the 2,051 keys past which its attention reads only
 the keys its indexer lists?
 
-## The bars (registered before the first run)
+### The bars (registered before the first run)
 
 Written and committed (ff28630b6) before any dump of these sets was made;
 they do not move after that commit. Each **arm** -- a file (trellis, NVFP4) and a capture
@@ -107,7 +107,7 @@ the vote and each reading's top-1 on the long sets; the heads' first-16
 recall everywhere; the labelled `choice` on Q4fresh (on the long sets it
 cannot be asked: they hold more than 256 segments).
 
-## The procedure
+### The procedure
 
 `tools/locate-sets/calibrate.py`, written before the first run (its
 docstring states the rules): the copy scaffold and its twin only
@@ -119,7 +119,7 @@ cross-validated hits of the end reading; prose shortlisted by the vote's
 heads' sum reading, logs and records by the end heads' end reading. Every
 choice is made on Q4cal alone.
 
-## The sets
+### The sets
 
 | Set | Command (`tools/locate-sets/`) | Role | Manifest sha256 |
 |---|---|---|---|
@@ -265,7 +265,8 @@ question, and `read` scores as `every` does.
 Inferred: the bars that fail are the 27B's absolute floors, written from the
 27B's own check set, and the last `choice`'s, which
 [GitHub #1009](2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md) found
-to be this model's weak step too; the narrowing the study asked about holds.
+to be this model's weak step too (read on the `.ninfer` source, not this
+served container); the narrowing the study asked about holds.
 
 ## Implications
 
