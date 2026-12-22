@@ -1548,28 +1548,48 @@ fn under_off_a_constrained_decode_is_todays_prompt_schedule_and_answer_byte_for_
 }
 
 /// GitHub #1001: under `hidden` or `answer` the system text offers "no
-/// value" in a sentence of its own, not the option's wording, which lists
-/// one more option and a constrained decode lists none: a `number` and a
-/// `scalar` before their reply's form, which stays their text's last
-/// sentence, with zero kept a number; a `point` and a `box` after today's
-/// text, in the answer's own object. The first step measures "null": beside
-/// the step's set under `hidden`, inside it under `answer`, every other step
-/// today's.
+/// value" in the server's `decide.no_value_wording`, the same text for every
+/// kind, not the option's wording, which lists one more option and a
+/// constrained decode lists none: `{null}` is the answer's own object with
+/// no value, `{form}` the kind's own sentence giving the reply's form, and a
+/// text without `{form}` follows that sentence. The first step measures
+/// "null": beside the step's set under `hidden`, inside it under `answer`,
+/// every other step today's.
 #[test]
 fn under_hidden_or_answer_a_constrained_decodes_first_step_offers_no_value() {
-    let offered = [
-        r#"Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999, or with null if the evidence does not give that number; a count of things the evidence says are not there is the number 0, not null. Reply with only a JSON object of the form {"value":NNN} or {"value":null}, three digits, right-aligned and padded on the left with zeros."#.to_owned(),
-        r#"Apply the supplied instruction to the supplied evidence and answer with a single number, which may have a decimal part and may be negative, or with null if the evidence does not give that number; a quantity the evidence says is none is the number 0, not null. Reply with only a JSON object of the form {"value":N} or {"value":null}, using at most 8 digits, and close the object as soon as the number is complete."#.to_owned(),
-        format!(r#"{} Or reply with {{"x":null}} if the evidence does not show what the instruction refers to."#, ignis_server::numbers::point_system(3)),
-        format!(r#"{} Or reply with {{"x0":null}} if the evidence does not show what the instruction refers to."#, ignis_server::numbers::box_system(3)),
+    let after = "If it is not given, reply with {null} instead.";
+    let after_texts = [
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999. Reply with only a JSON object of the form {"value":NNN}, three digits, right-aligned and padded on the left with zeros. If it is not given, reply with {"value":null} instead."#.to_owned(),
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single number, which may have a decimal part and may be negative. Reply with only a JSON object of the form {"value":N}, using at most 8 digits, and close the object as soon as the number is complete. If it is not given, reply with {"value":null} instead."#.to_owned(),
+        format!(r#"{} If it is not given, reply with {{"x":null}} instead."#, ignis_server::numbers::point_system(3)),
+        format!(r#"{} If it is not given, reply with {{"x0":null}} instead."#, ignis_server::numbers::box_system(3)),
     ];
-    for setting in [Undetermined::Hidden, Undetermined::Answer] {
+    let around = "If it is not given, reply with {null}. Otherwise: {form} That is all.";
+    let around_texts = [
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999. If it is not given, reply with {"value":null}. Otherwise: Reply with only a JSON object of the form {"value":NNN}, three digits, right-aligned and padded on the left with zeros. That is all."#.to_owned(),
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single number, which may have a decimal part and may be negative. If it is not given, reply with {"value":null}. Otherwise: Reply with only a JSON object of the form {"value":N}, using at most 8 digits, and close the object as soon as the number is complete. That is all."#.to_owned(),
+        r#"You are given a screenshot and an instruction. Answer with the position on the screen the instruction refers to. Use a 0-999 scale on each axis, where x=0 is the left edge, x=999 the right edge, y=0 the top edge and y=999 the bottom edge. If it is not given, reply with {"x":null}. Otherwise: Reply with only a JSON object of the form {"x":NNN,"y":NNN}, three digits each. That is all."#.to_owned(),
+        r#"You are given a screenshot and an instruction. Answer with the bounding box on the screen the instruction refers to. Use a 0-999 scale on each axis, where x=0 is the left edge, x=999 the right edge, y=0 the top edge and y=999 the bottom edge. If it is not given, reply with {"x0":null}. Otherwise: Reply with only a JSON object of the form {"x0":NNN,"y0":NNN,"x1":NNN,"y1":NNN}, where (x0,y0) is the top-left corner and (x1,y1) the bottom-right, three digits each. That is all."#.to_owned(),
+    ];
+    // An empty text says nothing of it: the kind's own text, the option
+    // measured all the same.
+    let silent_texts = [
+        ignis_server::numbers::number_system(3),
+        ignis_server::scalar::scalar_system(ignis_server::scalar::DEFAULT_DIGITS),
+        ignis_server::numbers::point_system(3),
+        ignis_server::numbers::box_system(3),
+    ];
+    let cases = [(after, &after_texts), (around, &around_texts), ("", &silent_texts)]
+        .into_iter()
+        .flat_map(|(wording, offered)| [Undetermined::Hidden, Undetermined::Answer].map(move |setting| (wording, offered, setting)));
+    for (wording, offered, setting) in cases {
         let body = constrained_body(&format!(r#","undetermined":"{}""#, setting.as_str()));
-        let questions = prepared_under(&body, &null_settings(Undetermined::Off)).expect("a valid request");
+        let settings = UndeterminedSettings { no_value_wording: wording, ..null_settings(Undetermined::Off) };
+        let questions = prepared_under(&body, &settings).expect("a valid request");
         for (slot, question) in questions.iter().enumerate() {
             let option = question.undetermined.as_ref().expect("the option is carried");
             assert_eq!((option.setting, option.answer.id), (setting, NULL), "{}", question.id);
-            assert_eq!(system_of(question), format!("{}\n\n{{\"evidence\":\"s\"}}", offered[slot]), "{setting:?}: {}", question.id);
+            assert_eq!(system_of(question), format!("{}\n\n{{\"evidence\":\"s\"}}", offered[slot]), "{wording:?} {setting:?}: {}", question.id);
             let (schedule, today) = (schedule_of(question), todays_schedule(slot));
             let drawable = setting == Undetermined::Answer;
             assert_eq!(schedule.no_value(), Some(ignis_core::constrained::NoValue { token: NULL, drawable }), "{}", question.id);
@@ -1582,6 +1602,23 @@ fn under_hidden_or_answer_a_constrained_decodes_first_step_offers_no_value() {
             assert_eq!(&schedule.steps()[1..], &today.steps()[1..], "every later step today's: {}", question.id);
         }
     }
+}
+
+/// GitHub #1001: a server that names no text of its own offers "no value"
+/// in the measured one, after the reply's form and with nothing said of
+/// zero, the prompt the finding chose among five
+/// (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`).
+#[test]
+fn the_default_no_value_text_is_the_measured_one() {
+    let questions = prepared_under(&constrained_body(r#","undetermined":"hidden""#), &null_settings(Undetermined::Off)).expect("a valid request");
+    assert_eq!(
+        system_of(&questions[0]),
+        "Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999. Reply with only a JSON object of the form {\"value\":NNN}, three digits, right-aligned and padded on the left with zeros. If the evidence does not give the answer, reply with {\"value\":null} instead.\n\n{\"evidence\":\"s\"}"
+    );
+    assert_eq!(
+        system_of(&questions[2]),
+        "You are given a screenshot and an instruction. Answer with the position on the screen the instruction refers to. Use a 0-999 scale on each axis, where x=0 is the left edge, x=999 the right edge, y=0 the top edge and y=999 the bottom edge. Reply with only a JSON object of the form {\"x\":NNN,\"y\":NNN}, three digits each. If the evidence does not give the answer, reply with {\"x\":null} instead.\n\n{\"evidence\":\"s\"}"
+    );
 }
 
 /// GitHub #1001: the answer carries "no value"'s share at the first step.

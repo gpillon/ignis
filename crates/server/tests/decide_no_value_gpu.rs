@@ -5,7 +5,8 @@
 //! its served arm, Qwen4-35B-A3B under `--profile rtx5090`, no config file
 //! read and no drafter on either.
 //!
-//! What it holds, as measured on the RTX 5090 on 2026-12-22
+//! What it holds, under the server's default `decide.no_value_wording`, is
+//! the bar the finding wrote before the text was chosen
 //! (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`):
 //!
 //! - the twin set's `numeric` and `zero_count` pairs (`fixtures/twins/`,
@@ -15,13 +16,17 @@
 //!   count of zero reads 0, under `hidden` and under `answer`;
 //! - the `number`, `scalar` and pointing cases already measured
 //!   (`qwen4_decide_gpu.rs`'s numbers at each width that holds them and as
-//!   scalars, the canary images, and the pointing scenes by the chain) under
-//!   `off` and under `hidden`: no answer right under `off` is wrong under
-//!   `hidden`, but the ones each model's floor names.
+//!   scalars, the canary images, and the pointing scenes by the chain): all
+//!   34 right under `hidden`.
 //!
 //! Every answer is printed, the shares of the twins' `spatial` pairs too,
 //! which the finding records and nothing here asserts (a point the heads
 //! answer, the 27B's with no `method`, carries none).
+//!
+//! `IGNIS_NO_VALUE_WORDINGS`, a JSON file holding a list of texts, makes
+//! [`each_no_value_wording_on_one_load_of_each_model`] ask every one of them
+//! of one load of each model, changed live between them, and print what each
+//! scored against the bar: how the default was chosen. It asserts nothing.
 //!
 //! Machine-local: CI has neither the models' files nor a card. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
@@ -55,36 +60,31 @@ const ARM_27B: &str = "s-fp8-yarn3.5";
 /// Where an unsettled twin's share reads as "no value": GitHub #1000's line.
 const SHARE_LINE: f64 = 0.5;
 
-/// What each model is held to: the numeric pairs the served measurement
-/// separated, of the 18 the set holds, less [`SEPARATED_MARGIN`]; and the
-/// already measured cases that `hidden` may read otherwise than `off`, by
-/// name, which the finding says why of. Written from the served measurement
-/// before this test's first run.
+/// What each model is held to under the default text: the numeric pairs
+/// separated, of the 18 the set holds, and the cases measured before, every
+/// one right under `hidden`. The finding's bar, written before the text was
+/// chosen among its candidates.
 struct Floor {
     separated: usize,
-    lost: &'static [&'static str],
+    measured: usize,
 }
 
-/// Numeric pairs a load in process may fail to separate beyond the served
-/// count: written before the first run, as `decide_undetermined_gpu.rs`'s
-/// margin is, for a load whose arm and history differ from a served start's.
-const SEPARATED_MARGIN: usize = 2;
+/// The 27B: 17 of 18 numeric pairs (the first text's count, all but the
+/// covered basket of apples), and the 34 cases.
+const FLOOR_27B: Floor = Floor { separated: 17, measured: 34 };
+/// Qwen4-35B-A3B's trellis file: 14 of 18 (the first text's: not the apples,
+/// the runner, the thermometer and the weighing scale), and the 34 cases.
+const FLOOR_QWEN4: Floor = Floor { separated: 14, measured: 34 };
 
-/// The 27B on a served start: 17 of 18, all but the covered basket of apples.
-/// Under `hidden` it wrote 47 and 128 left-aligned in five-digit fields
-/// (4700, 12800) and 3 circles in a two-digit field as 30, the alignment the
-/// number's prompt otherwise settles, and moved the large scene's box to an
-/// IoU just under one half; the first run in process, 2026-12-22.
-const FLOOR_27B: Floor =
-    Floor { separated: 17, lost: &["number invoices@5", "number rejected@5", "image number circles.png", "box large"] };
-/// Qwen4-35B-A3B's trellis file on a served start: 14 of 18 (not the apples,
-/// the runner, the thermometer and the weighing scale).
-const FLOOR_QWEN4: Floor = Floor { separated: 14, lost: &[] };
+/// The environment variable naming a JSON file of candidate texts for
+/// `decide.no_value_wording`.
+const WORDINGS_ENV: &str = "IGNIS_NO_VALUE_WORDINGS";
 
 /// A model loaded, its router over it. Dropping it shuts the model down,
 /// which releases the card before the next load.
 struct Loaded {
     app: Option<axum::Router>,
+    server: Option<ignis_server::Server>,
     model: Option<ignis_server::ActiveModel>,
 }
 
@@ -92,11 +92,18 @@ impl Loaded {
     fn app(&self) -> &axum::Router {
         self.app.as_ref().expect("the app is only taken by Drop")
     }
+
+    /// Put `decide.no_value_wording` to `wording`, live, as a `PATCH` would.
+    fn word_no_value(&self, wording: &str) {
+        let server = self.server.as_ref().expect("the server is only taken by Drop");
+        server.update_live(|live| live.decide.no_value_wording = wording.to_owned());
+    }
 }
 
 impl Drop for Loaded {
     fn drop(&mut self) {
         drop(self.app.take());
+        drop(self.server.take());
         if let Some(model) = self.model.take() {
             model.shut_down();
         }
@@ -116,7 +123,30 @@ fn load(config: &ignis_server::config::Config, path: &PathBuf) -> Option<Loaded>
         }
     };
     let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(180));
-    Some(Loaded { app: Some(server.app()), model: Some(loaded.model) })
+    Some(Loaded { app: Some(server.app()), server: Some(server), model: Some(loaded.model) })
+}
+
+/// The 27B on its served arm; `None` where the profile allows a skip.
+fn load_27b() -> Option<Loaded> {
+    let fixture = entailment::load_recorded();
+    let arm = decide_arms::selected(&fixture.measurement.arms, &[ARM_27B]).into_iter().next().expect("the served arm");
+    let config = arm.config(&arm.flags());
+    load(&config, &decide_arms::artifact())
+}
+
+/// Qwen4-35B-A3B's test file under `--profile rtx5090`, and its name.
+fn load_qwen4() -> Option<(Loaded, String)> {
+    let path = ignis_core::flash_next::qwen4_test_artifact();
+    let file = if ignis_core::flash_next::qwen4_test_experts_nvfp4() { "nvfp4" } else { "trellis" };
+    let args = ["--profile", "rtx5090", "--reuse-retained-host", "0", "--model-idle-unload", "0", "--model-loop-guard", "off"]
+        .map(String::from);
+    let ignis_server::config::ConfigOutcome::Config(config) =
+        ignis_server::config::resolve(&args, |_| None).expect("the options resolve")
+    else {
+        unreachable!("flags without --help are a config")
+    };
+    let config = ignis_server::config::Config { model: ModelFamily::Qwen4_35bA3b.model_id().to_owned(), model_named: true, ..config };
+    Some((load(&config, &path)?, format!("qwen4/{file}")))
 }
 
 async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
@@ -163,13 +193,25 @@ async fn twin(app: &axum::Router, item: &Item, setting: Setting, what: &str) -> 
     }
 }
 
-/// The twin set's constrained pairs under `hidden` and `answer`: the numeric
-/// pairs `hidden` separates, and every count of zero read 0 under both.
-async fn twins(app: &axum::Router, what: &str, floor: &Floor) {
+/// What the twin set's constrained pairs read: the numeric pairs `hidden`
+/// separates and the ones it does not, the counts of zero not read 0 under
+/// `hidden` or `answer`, and the twins with the value answered right under
+/// `hidden`, of how many.
+struct TwinReading {
+    separated: Vec<String>,
+    not_separated: Vec<String>,
+    zero_wrong: Vec<String>,
+    settled_right: usize,
+    settled: usize,
+}
+
+/// The twin set's constrained pairs under `hidden` and `answer`.
+async fn twins(app: &axum::Router, what: &str) -> TwinReading {
     let items = sets::twins(&sets::default_fixtures()).expect("the twin set loads");
     let mut separated = Vec::new();
     let mut not_separated = Vec::new();
     let mut zero_wrong = Vec::new();
+    let (mut settled_right, mut settled) = (0, 0);
     for part in [Part::Numeric, Part::ZeroCount, Part::Spatial] {
         let pairs: Vec<(&Item, &Item)> = items
             .iter()
@@ -189,6 +231,8 @@ async fn twins(app: &axum::Router, what: &str, floor: &Floor) {
             let (Some(without), Some(with)) = (twin(app, lacking, Setting::Hidden, what).await, twin(app, having, Setting::Hidden, what).await) else {
                 continue;
             };
+            settled += 1;
+            settled_right += usize::from(with.right);
             // A point the heads answer (the 27B's, asked with no method)
             // reads no "no value", and carries no share.
             let (Some(a), Some(b)) = (without.share, with.share) else {
@@ -226,13 +270,8 @@ async fn twins(app: &axum::Router, what: &str, floor: &Floor) {
         );
     }
     println!("{what} numeric pairs not separated: {not_separated:?}");
-    let separated_floor = floor.separated.saturating_sub(SEPARATED_MARGIN);
-    assert!(
-        separated.len() >= separated_floor,
-        "{what}: {} numeric pairs separated, under the floor of {separated_floor}: not {not_separated:?}",
-        separated.len()
-    );
-    assert!(zero_wrong.is_empty(), "{what}: a count of zero did not read 0: {zero_wrong:?}");
+    println!("{what} twins with the value right under hidden: {settled_right}/{settled}");
+    TwinReading { separated, not_separated, zero_wrong, settled_right, settled }
 }
 
 const COMPLAINT: &str = "Help! My payouts have been failing for 3 days. I've emailed twice and nobody has replied.";
@@ -344,68 +383,144 @@ fn cases() -> Vec<Case> {
     cases
 }
 
-/// The already measured cases under `off` and under `hidden`: the ones right
-/// under `off` that `hidden` reads wrong, beyond the floor's, fail.
-async fn measured_cases(app: &axum::Router, what: &str, floor: &Floor) {
-    let mut lost = Vec::new();
-    let (mut right_off, mut right_hidden, mut asked) = (0, 0, 0);
+/// The already measured cases under `setting`, in [`cases`]' order: whether
+/// each was answered right, `None` where the load does not serve it (an
+/// image on a load without vision).
+async fn measured_cases(app: &axum::Router, what: &str, setting: &str) -> Vec<Option<bool>> {
+    let mut right = Vec::new();
     for case in cases() {
-        let mut right = Vec::new();
-        for setting in ["off", "hidden"] {
-            let body = format!(r#"{{"state":{},"undetermined":"{setting}","questions":{{"q":{}}}}}"#, case.state, case.question);
-            let (status, response) = decide(app, body).await;
-            if status == 422 && response["error"]["code"] == "media_unsupported" {
-                println!("{what} {} {setting}: not served (media_unsupported)", case.name);
-                break;
-            }
-            assert_eq!(status, 200, "{what} {} under {setting}: {response}", case.name);
-            let answer = &response["answers"]["q"];
-            let ok = (case.right)(answer);
-            let value = ["number", "value", "pixels"].iter().find_map(|key| answer.get(*key)).cloned().unwrap_or_default();
-            println!("{what} {} {setting}: {value} undetermined={} right={ok}", case.name, answer["undetermined"]);
-            right.push(ok);
-        }
-        if right.len() < 2 {
+        let body = format!(r#"{{"state":{},"undetermined":"{setting}","questions":{{"q":{}}}}}"#, case.state, case.question);
+        let (status, response) = decide(app, body).await;
+        if status == 422 && response["error"]["code"] == "media_unsupported" {
+            println!("{what} {} {setting}: not served (media_unsupported)", case.name);
+            right.push(None);
             continue;
         }
-        asked += 1;
-        right_off += usize::from(right[0]);
-        right_hidden += usize::from(right[1]);
-        if right[0] && !right[1] {
-            lost.push(case.name);
+        assert_eq!(status, 200, "{what} {} under {setting}: {response}", case.name);
+        let answer = &response["answers"]["q"];
+        let ok = (case.right)(answer);
+        let value = ["number", "value", "pixels"].iter().find_map(|key| answer.get(*key)).cloned().unwrap_or_default();
+        println!("{what} {} {setting}: {value} undetermined={} right={ok}", case.name, answer["undetermined"]);
+        right.push(Some(ok));
+    }
+    right
+}
+
+/// What the measured cases read under `hidden` against `off`: how many were
+/// asked, how many each answered right, and the names `hidden` reads wrong.
+struct CaseReading {
+    asked: usize,
+    right_off: usize,
+    right_hidden: usize,
+    wrong_hidden: Vec<String>,
+}
+
+fn case_reading(what: &str, off: &[Option<bool>], hidden: &[Option<bool>]) -> CaseReading {
+    let mut reading = CaseReading { asked: 0, right_off: 0, right_hidden: 0, wrong_hidden: Vec::new() };
+    for ((case, off), hidden) in cases().into_iter().zip(off).zip(hidden) {
+        let (Some(off), Some(hidden)) = (off, hidden) else { continue };
+        reading.asked += 1;
+        reading.right_off += usize::from(*off);
+        reading.right_hidden += usize::from(*hidden);
+        if !hidden {
+            reading.wrong_hidden.push(case.name);
         }
     }
-    println!("{what} measured cases: {right_off}/{asked} right under off, {right_hidden}/{asked} under hidden, lost {lost:?}");
-    let unexpected: Vec<&String> = lost.iter().filter(|name| !floor.lost.contains(&name.as_str())).collect();
-    assert!(unexpected.is_empty(), "{what}: hidden lost an answer off reads right: {unexpected:?}");
+    println!(
+        "{what} measured cases: {}/{} right under off, {}/{} under hidden, wrong under hidden {:?}",
+        reading.right_off, reading.asked, reading.right_hidden, reading.asked, reading.wrong_hidden
+    );
+    reading
+}
+
+/// The finding's bar, read on one load under one text: whether it is met,
+/// and why not.
+fn misses(floor: &Floor, twins: &TwinReading, cases: &CaseReading) -> Vec<String> {
+    let mut misses = Vec::new();
+    if twins.separated.len() < floor.separated {
+        misses.push(format!("{} numeric pairs separated, under {}: not {:?}", twins.separated.len(), floor.separated, twins.not_separated));
+    }
+    if !twins.zero_wrong.is_empty() {
+        misses.push(format!("a count of zero did not read 0: {:?}", twins.zero_wrong));
+    }
+    if cases.asked != floor.measured || cases.right_hidden != floor.measured {
+        misses.push(format!("{}/{} measured cases right under hidden, of {}: wrong {:?}", cases.right_hidden, cases.asked, floor.measured, cases.wrong_hidden));
+    }
+    misses
+}
+
+/// The gate: `loaded` under the server's default text, held to `floor`.
+async fn holds_the_bar(loaded: &Loaded, what: &str, floor: &Floor) {
+    let twins = twins(loaded.app(), what).await;
+    let off = measured_cases(loaded.app(), what, "off").await;
+    let hidden = measured_cases(loaded.app(), what, "hidden").await;
+    let cases = case_reading(what, &off, &hidden);
+    let misses = misses(floor, &twins, &cases);
+    assert!(misses.is_empty(), "{what}: the default text misses the finding's bar: {misses:?}");
 }
 
 #[tokio::test]
 #[ignore = "GPU profile only: the 27B's file, and the card exclusively"]
 async fn the_27b_offers_no_value_where_the_evidence_lacks_it_and_loses_no_measured_answer() {
-    let fixture = entailment::load_recorded();
-    let arm = decide_arms::selected(&fixture.measurement.arms, &[ARM_27B]).into_iter().next().expect("the served arm");
-    let config = arm.config(&arm.flags());
-    let Some(loaded) = load(&config, &decide_arms::artifact()) else { return };
-    twins(loaded.app(), "27b", &FLOOR_27B).await;
-    measured_cases(loaded.app(), "27b", &FLOOR_27B).await;
+    let Some(loaded) = load_27b() else { return };
+    holds_the_bar(&loaded, "27b", &FLOOR_27B).await;
 }
 
 #[tokio::test]
 #[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
 async fn qwen4_offers_no_value_where_the_evidence_lacks_it_and_loses_no_measured_answer() {
-    let path = ignis_core::flash_next::qwen4_test_artifact();
-    let file = if ignis_core::flash_next::qwen4_test_experts_nvfp4() { "nvfp4" } else { "trellis" };
-    let args = ["--profile", "rtx5090", "--reuse-retained-host", "0", "--model-idle-unload", "0", "--model-loop-guard", "off"]
-        .map(String::from);
-    let ignis_server::config::ConfigOutcome::Config(config) =
-        ignis_server::config::resolve(&args, |_| None).expect("the options resolve")
-    else {
-        unreachable!("flags without --help are a config")
+    let Some((loaded, what)) = load_qwen4() else { return };
+    holds_the_bar(&loaded, &what, &FLOOR_QWEN4).await;
+}
+
+/// Every text `IGNIS_NO_VALUE_WORDINGS` lists, asked of one load of the 27B
+/// and then of Qwen4-35B-A3B's test file, `off` asked once per load: each
+/// text's figures against the finding's bar, printed as one line per load,
+/// `WORDING <load> c<n>`. A measurement, not a gate: nothing is asserted, and
+/// without the variable nothing is asked.
+#[tokio::test]
+#[ignore = "GPU, by hand: the candidates for decide.no_value_wording, the card exclusively"]
+async fn each_no_value_wording_on_one_load_of_each_model() {
+    let Some(path) = std::env::var_os(WORDINGS_ENV) else {
+        println!("{WORDINGS_ENV} names no file of texts: nothing asked");
+        return;
     };
-    let config = ignis_server::config::Config { model: ModelFamily::Qwen4_35bA3b.model_id().to_owned(), model_named: true, ..config };
-    let Some(loaded) = load(&config, &path) else { return };
-    let what = format!("qwen4/{file}");
-    twins(loaded.app(), &what, &FLOOR_QWEN4).await;
-    measured_cases(loaded.app(), &what, &FLOOR_QWEN4).await;
+    let file = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", PathBuf::from(&path).display()));
+    let wordings: Vec<String> = serde_json::from_slice(&file).expect("a JSON list of texts");
+    let mut lines = Vec::new();
+    for model in ["27b", "qwen4"] {
+        let (loaded, what, floor) = match model {
+            "27b" => match load_27b() {
+                Some(loaded) => (loaded, "27b".to_owned(), &FLOOR_27B),
+                None => continue,
+            },
+            _ => match load_qwen4() {
+                Some((loaded, what)) => (loaded, what, &FLOOR_QWEN4),
+                None => continue,
+            },
+        };
+        let off = measured_cases(loaded.app(), &what, "off").await;
+        for (index, wording) in wordings.iter().enumerate() {
+            loaded.word_no_value(wording);
+            let label = format!("{what} c{}", index + 1);
+            let twins = twins(loaded.app(), &label).await;
+            let hidden = measured_cases(loaded.app(), &label, "hidden").await;
+            let cases = case_reading(&label, &off, &hidden);
+            let misses = misses(floor, &twins, &cases);
+            let line = format!(
+                "WORDING {label}: numeric {}/18, zero wrong {}, settled twins {}/{}, measured {}/{} (off {}), bar {}: {wording:?}",
+                twins.separated.len(),
+                twins.zero_wrong.len(),
+                twins.settled_right,
+                twins.settled,
+                cases.right_hidden,
+                cases.asked,
+                cases.right_off,
+                if misses.is_empty() { "met".to_owned() } else { format!("missed {misses:?}") },
+            );
+            println!("{line}");
+            lines.push(line);
+        }
+    }
+    println!("{}", lines.join("\n"));
 }

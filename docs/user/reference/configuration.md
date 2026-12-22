@@ -2821,7 +2821,20 @@ Whether a `noul`, `choice` or `score` a request leaves unset carries the undeter
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence. The default was chosen by measurement on the twin set (GitHub #1000); another wording is an unmeasured one. A constrained decode's "no value" lists no option and says what it means in a sentence of its own.
+What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence. The default was chosen by measurement on the twin set (GitHub #1000); another wording is an unmeasured one. A constrained decode's "no value" lists no option and is said in `no_value_wording`.
+
+### `decide.no_value_wording`
+
+| | |
+|---|---|
+| Flag | `--decide-no-value-wording` |
+| Env var | `IGNIS_DECIDE_NO_VALUE_WORDING` |
+| Kind | `text` |
+| Default | `If the evidence does not give the answer, reply with {null} instead.` |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+What the prompt of a `number`, `scalar`, `point` or `box` by the digit chain says of "no value" where it offers it, the same text for every model and kind: `{null}` stands for the answer's object with no value (`{"value":null}`, `{"x":null}`, `{"x0":null}`), `{form}` for the question's sentence giving the reply's form, which a text without `{form}` follows; empty, the prompt says nothing of it. The default was chosen by measurement (GitHub #1001); another text is an unmeasured one.
 
 ### `decide.thinking_budget`
 

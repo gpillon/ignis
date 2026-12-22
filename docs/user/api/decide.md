@@ -218,11 +218,11 @@ server's default does not reach them on such a model, nor a `locate`.
 A `number`, a `scalar`, and a `point` or `box` answered by the digit chain take
 `undetermined` too, from 0.12.2. Their first step offers **"no value"**, `null`
 in the answer's own object (`{"value":null}`, `{"x":null}`, `{"x0":null}`),
-beside the digits, and the prompt says so in a sentence of its own, the same
-on every model: `null` where the evidence does not give the number or show
-what the instruction refers to (the option's wording describes one more
-option in a list, and these questions list none). The probability that step
-gives `null` is the answer's `undetermined`:
+beside the digits, and the prompt says so after the reply's form in a text of
+its own, `decide.no_value_wording`, the same on every model and for every one
+of these kinds (the option's wording describes one more option in a list, and
+these questions list none). The probability that step gives `null` is the
+answer's `undetermined`:
 
 - **`hidden`**: the value is drawn from the digits all the same, as under
   `off`, and the answer carries `null`'s share beside it.
@@ -240,8 +240,8 @@ The answer then has this shape (an illustration):
 
 A value's digits keep their probabilities among the digits alone, so its
 `uncertainty` reads as under `off`, and `undetermined` stands beside it. Zero
-is a number: the prompt says so, and on the twin set's five counts of zero
-both models answered 0 under `hidden` and under `answer`. The option takes no
+is a number: on the twin set's five counts of zero both models answered 0
+under `hidden` and under `answer`. The option takes no
 step of its own, so a decode costs what it costs under `off`, and one that
 draws `null` costs its prefill alone; a `point` or `box` the attention heads
 answer reads no "no value" and refuses the field on its question
@@ -252,17 +252,27 @@ for that one.
 `null` must be one token of the model's tokenizer, which the load checks: on
 the 27B and Qwen4-35B-A3B it is.
 
+`decide.no_value_wording` is `If the evidence does not give the answer, reply
+with {null} instead.` by default, where `{null}` stands for the answer's
+object with no value; a `{form}` in a text of your own puts the question's
+sentence giving the reply's form where it stands, and a text without one
+follows it. The default was chosen among five candidates, on the 27B and on
+Qwen4-35B-A3B, as the only one that kept every answer measured before and
+separated the numeric pairs below on both; it changes live, and a text of
+your own is one nobody has measured. A sentence
+saying that a count of none is 0 made the share fall where the evidence
+lacks the value, to 6 of 18 numeric pairs on Qwen4-35B-A3B.
+
 On the twin set's eighteen numeric pairs the share was over one half without
-the value and under it with it on 17 on the 27B (0.95 against 0.005 on
-average) and on 14 on Qwen4-35B-A3B's trellis file (0.88 against 0.09); a
-covered basket read as holding no apples on both. The prompt that offers
-`null` is not the one served under `off`, and it lost a settled value on one
-question in eighteen on each model: three apples in a two-digit field read 30
-on the 27B, and a thermometer's -7.5 read 7.5 on Qwen4-35B-A3B. Of 34
-questions measured before the option, Qwen4-35B-A3B answered all right under
-`hidden` and the 27B 30, three of its four a `number` written left-aligned in a
-field wider than its value (4700 for 47): on the 27B ask such a number with
-`"undetermined": "off"`, or as a `scalar`, which fills no field
+the value and under it with it on 17 on the 27B (0.88 against 0.01 on
+average) and on 17 on Qwen4-35B-A3B's trellis file (0.93 against 0.04); a
+weighing scale with its display hidden read as a value on both. The prompt
+that offers `null` is not the one served under `off`, and it moved a settled
+value on one question in eighteen on each model: three apples in a two-digit
+field read 30 on the 27B, and a thermometer's -7.5 read 7.5 on Qwen4-35B-A3B;
+ask with `"undetermined": "off"` for the values served before. Of 34
+questions measured before the option, both models answered all right under
+`hidden`
 ([the measurement](../../findings/2026-12-22-a-constrained-decode-says-no-value.md)).
 
 ## A temperature for each model's answers

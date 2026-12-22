@@ -84,15 +84,21 @@ pub const DEFAULT_DIGITS: u32 = 3;
 /// a caller who asked for four digits, and the test proves it changes
 /// nothing at three.
 pub fn point_system(digits: u32) -> String {
+    point_text(digits).joined()
+}
+
+/// [`point_system`] in its two parts ([`SystemText`]).
+pub fn point_text(digits: u32) -> SystemText {
     let max = scale(digits);
     let n = "N".repeat(digits as usize);
-    format!(
-        "You are given a screenshot and an instruction. Answer with the position on the screen \
-         the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the left edge, \
-         x={max} the right edge, y=0 the top edge and y={max} the bottom edge. Reply with only a \
-         JSON object of the form {{\"x\":{n},\"y\":{n}}}, {} digits each.",
-        spelled(digits)
-    )
+    SystemText {
+        asks: format!(
+            "You are given a screenshot and an instruction. Answer with the position on the screen \
+             the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the left edge, \
+             x={max} the right edge, y=0 the top edge and y={max} the bottom edge."
+        ),
+        form: format!("Reply with only a JSON object of the form {{\"x\":{n},\"y\":{n}}}, {} digits each.", spelled(digits)),
+    }
 }
 
 /// The system text a **box** question is put under.
@@ -108,16 +114,25 @@ pub fn point_system(digits: u32) -> String {
 /// from `point`'s numbers is reading across from numbers that are not about
 /// `box`.
 pub fn box_system(digits: u32) -> String {
+    box_text(digits).joined()
+}
+
+/// [`box_system`] in its two parts ([`SystemText`]).
+pub fn box_text(digits: u32) -> SystemText {
     let max = scale(digits);
     let n = "N".repeat(digits as usize);
-    format!(
-        "You are given a screenshot and an instruction. Answer with the bounding box on the \
-         screen the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the \
-         left edge, x={max} the right edge, y=0 the top edge and y={max} the bottom edge. Reply \
-         with only a JSON object of the form {{\"x0\":{n},\"y0\":{n},\"x1\":{n},\"y1\":{n}}}, \
-         where (x0,y0) is the top-left corner and (x1,y1) the bottom-right, {} digits each.",
-        spelled(digits)
-    )
+    SystemText {
+        asks: format!(
+            "You are given a screenshot and an instruction. Answer with the bounding box on the \
+             screen the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the \
+             left edge, x={max} the right edge, y=0 the top edge and y={max} the bottom edge."
+        ),
+        form: format!(
+            "Reply with only a JSON object of the form {{\"x0\":{n},\"y0\":{n},\"x1\":{n},\"y1\":{n}}}, \
+             where (x0,y0) is the top-left corner and (x1,y1) the bottom-right, {} digits each.",
+            spelled(digits)
+        ),
+    }
 }
 
 /// The system text a **number** question is put under.
@@ -140,38 +155,67 @@ pub fn box_system(digits: u32) -> String {
 /// exposed plainly because it is the primitive the other two are made of;
 /// `point`'s numbers are `point`'s and do not transfer.
 pub fn number_system(digits: u32) -> String {
-    let max = scale(digits);
-    format!(
-        "Apply the supplied instruction to the supplied evidence and answer with a single whole \
-         number from 0 to {max}. Reply with only a JSON object of the form {{\"value\":{}}}, {} \
-         digits, right-aligned and padded on the left with zeros.",
-        "N".repeat(digits as usize),
-        spelled(digits)
-    )
+    number_text(digits).joined()
 }
 
-/// [`number_system`] offering **"no value"** (GitHub #1001): the answer may
-/// be `null` where the evidence does not give the number, and a count of
-/// things the evidence says are not there is 0, not `null`. A sentence of its
-/// own and not the undetermined option's wording, which describes one more
-/// option in a list, and a number lists none. Both are said **before** the
-/// reply's form, so
-/// the form and its alignment clause stay the text's last sentence, as in
-/// [`number_system`]: said after it, on the 27B, "3 apples" in a two-digit
-/// field came back 30, the alignment #254 settled chosen again
-/// (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`).
-pub fn number_system_offering_no_value(digits: u32) -> String {
+/// [`number_system`] in its two parts ([`SystemText`]): the reply's form
+/// carries the width and the alignment clause.
+pub fn number_text(digits: u32) -> SystemText {
     let max = scale(digits);
-    format!(
-        "Apply the supplied instruction to the supplied evidence and answer with a single whole \
-         number from 0 to {max}, or with null if the evidence does not give that number; a count \
-         of things the evidence says are not there is the number 0, not null. Reply with only a \
-         JSON object of \
-         the form {{\"value\":{}}} or {{\"value\":null}}, {} digits, right-aligned and padded on the \
-         left with zeros.",
-        "N".repeat(digits as usize),
-        spelled(digits)
-    )
+    SystemText {
+        asks: format!(
+            "Apply the supplied instruction to the supplied evidence and answer with a single whole \
+             number from 0 to {max}."
+        ),
+        form: format!(
+            "Reply with only a JSON object of the form {{\"value\":{}}}, {} digits, right-aligned and \
+             padded on the left with zeros.",
+            "N".repeat(digits as usize),
+            spelled(digits)
+        ),
+    }
+}
+
+/// A constrained decode's system text in its two parts (GitHub #1001): what
+/// it asks, and the sentence that gives the reply's form, the text's last.
+/// Joined by a space they are the kind's text, byte for byte; a text that
+/// offers **"no value"** goes between them or after them
+/// ([`SystemText::offering_no_value`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemText {
+    /// Everything before the reply's form.
+    pub asks: String,
+    /// The sentence that gives the reply's form: on a `number` its width and
+    /// the alignment clause (GitHub #254), on a `scalar` its terminator.
+    pub form: String,
+}
+
+impl SystemText {
+    /// The kind's own text, the one served under `off`.
+    pub fn joined(&self) -> String {
+        format!("{} {}", self.asks, self.form)
+    }
+
+    /// The text offering "no value" in `wording` (`decide.no_value_wording`):
+    /// `{null}` stands for `null_reply`, the answer's own object with no
+    /// value, and `{form}` for [`SystemText::form`], put where it stands; a
+    /// wording without `{form}` follows the form, and an empty one says
+    /// nothing of it.
+    ///
+    /// One wording for every kind and every model, chosen by measurement:
+    /// the first text, fixed in code, said it inside the reply's form on a
+    /// `number` and lost the alignment #254 settled on the 27B, 4700 for 47
+    /// (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`).
+    pub fn offering_no_value(&self, wording: &str, null_reply: &str) -> String {
+        let wording = wording.replace("{null}", null_reply);
+        if wording.trim().is_empty() {
+            return self.joined();
+        }
+        match wording.contains("{form}") {
+            true => format!("{} {}", self.asks, wording.replace("{form}", &self.form)),
+            false => format!("{} {} {}", self.asks, self.form, wording),
+        }
+    }
 }
 
 /// The largest value `digits` digits can carry: the scale the prompt
@@ -505,20 +549,6 @@ mod tests {
     /// end to pad. So it is pinned the way `point_system`'s text is pinned,
     /// at every width, because a reword that dropped it would put the
     /// endpoint back to answering 300 for a truth of 3 with nothing failing.
-    /// GitHub #1001: offering "no value" keeps the alignment clause, and
-    /// keeps it the last thing the text says, at every width; zero stays a
-    /// number.
-    #[test]
-    fn a_number_offering_no_value_still_ends_on_which_end_to_pad() {
-        for digits in DIGITS {
-            let text = number_system_offering_no_value(digits);
-            assert!(text.ends_with("right-aligned and padded on the left with zeros."), "{digits} digits: {text}");
-            assert!(text.contains("or with null if the evidence does not give that number"), "{text}");
-            assert!(text.contains("is the number 0, not null"), "{text}");
-            assert!(text.contains(&format!("0 to {}", scale(digits))), "{text}");
-        }
-    }
-
     #[test]
     fn every_width_tells_the_model_which_end_to_pad() {
         for digits in DIGITS {

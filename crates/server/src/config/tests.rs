@@ -6785,8 +6785,9 @@ fn every_connector_field_resolves_by_precedence_and_neither_is_patchable() {
 }
 
 /// GitHub #998: the undetermined option's default and its wording are
-/// configuration fields: `hidden` (GitHub #1000) and the measured wording
-/// unless named, each from its flag, its env var and the config file with
+/// configuration fields, and so is a constrained decode's "no value" text
+/// (GitHub #1001): `hidden` (GitHub #1000) and the measured texts unless
+/// named, each from its flag, its env var and the config file with
 /// config v2's precedence, shown and changed live, and read per request
 /// through the live knobs, which a start turns `off`. A value the field does
 /// not take is refused naming the three.
@@ -6795,11 +6796,14 @@ fn every_decide_field_resolves_by_precedence_and_is_changed_live() {
     use crate::decide::{Undetermined, DEFAULT_UNDETERMINED_WORDING};
     let decide = config(&[]).settings().decide.clone();
     assert_eq!((decide.undetermined, decide.undetermined_wording.as_str()), (Undetermined::Hidden, DEFAULT_UNDETERMINED_WORDING));
+    assert_eq!(decide.no_value_wording, crate::decide::DEFAULT_NO_VALUE_WORDING);
     assert_eq!(decide.thinking_budget, crate::decide::DEFAULT_THINKING_BUDGET);
     // Per field: the file's value, the env var's, the flag's.
     let cases = [
         ("undetermined", "hidden", "answer", "off"),
         ("undetermined_wording", "Not settled by what is given", "Cannot be told", "Open"),
+        // GitHub #1001: a constrained decode's "no value", in its own text.
+        ("no_value_wording", "Say {null} if not given.", "{form} Or {null}.", "Or {null}."),
         // GitHub #1002: the limit a reasoned decision's reasoning is closed at.
         ("thinking_budget", "64", "128", "256"),
     ];
