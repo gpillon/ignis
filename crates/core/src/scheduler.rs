@@ -269,8 +269,9 @@ pub struct DecodeJob {
     /// drew. So a K-step run's round `i` carries step `i`'s set and
     /// returns step `i-1`'s token; its first round carries step 1 and
     /// returns nothing, since the token [`PrefillJob::permitted`] drew left
-    /// with the prefill (#518); and its last round carries `None`, drawing a
-    /// token nobody reads.
+    /// with the prefill (#518). A constrained decode's round also emits its
+    /// own draw ([`DecodeJob::emits_draw`], GitHub #996), so the run ends on
+    /// the round that draws its last step, and no round carries `None`.
     ///
     /// [`DecodeOutcome::probabilities`] is paired with the tokens the round
     /// *emits*, so it is the backend that holds the lag — a `Compute`
@@ -296,6 +297,20 @@ pub struct DecodeJob {
     /// `remaining_tokens` does not count it: a plain round then emits
     /// nothing, a verify round its accepted drafts.
     pub anchor_emitted: bool,
+    /// The round **emits its own draw** (GitHub #996), as the prompt's last
+    /// job emits its pending token (#518): the token it draws under
+    /// [`DecodeJob::permitted`] leaves with the round, after its anchor where
+    /// the round emits one, with its probability, and the next round takes
+    /// it as an anchor already emitted ([`DecodeJob::anchor_emitted`]). An
+    /// EOS drawn ends the request unemitted.
+    ///
+    /// Set on a constrained decode's rounds, each of which draws a step of
+    /// its schedule: the run ends on the round that draws its last step or
+    /// its terminator. The round after it would only emit that token and
+    /// draw one nobody reads, with no set, so that a load with a drafter ran
+    /// it as a verify round; it is never asked for. `false` on every other
+    /// lane, a chat's included, whose draw the next round emits as before.
+    pub emits_draw: bool,
     /// The host **checks** the draw this round makes before the next round
     /// consumes it (GitHub #587, spec #287): the request's answer is held to
     /// a **grammar** ([`crate::structured`]), and [`DecodeOutcome::pending`]
@@ -427,6 +442,11 @@ pub struct PrefillOutcome {
     /// token as its anchor and does not emit it again
     /// ([`DecodeJob::anchor_emitted`]).
     pub emitted: Option<DecodeOutcome>,
+    /// The share the job's **measured token** held beside its draw (GitHub
+    /// #1001, [`crate::types::DecodeParams::measured`]): over the draw's set
+    /// and that token, at the job's permitted temperature. `None` on every
+    /// job that measured none.
+    pub measured: Option<f32>,
 }
 
 impl PrefillOutcome {

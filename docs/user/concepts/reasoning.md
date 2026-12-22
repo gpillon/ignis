@@ -41,6 +41,13 @@ sized from the answers that followed a forced close in measurement. A request's
 `thinking_budget` overrides the default, and `reasoning_effort: max` runs
 without one.
 
+From 0.12.2 a decision on `/v1/decide` reasons only when its request or
+question names a `reasoning_effort`: the defaults above never reach it. Its
+reasoning has a limit of its own, `decide.thinking_budget` (2,048 tokens by
+default, `max` included), and one still open there is closed with the same
+sentence and `</think>` before the answer is read
+([reasoning before the answer](../api/decide.md#reasoning-before-the-answer)).
+
 The wording of the close matters. After an earlier close the model could defer
 with another tool call instead of answering, and under greedy sampling the same
 turn then repeated: two agent sessions looped on it for 15 and 32 turns. A close

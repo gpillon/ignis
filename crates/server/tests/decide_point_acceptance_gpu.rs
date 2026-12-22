@@ -68,6 +68,9 @@
 //! memory at scene 86. Five questions a scene makes it [`scenes_per_load`].
 //! Reloading changes nothing a head reads.
 //!
+//! Every request is asked with `"undetermined": "off"` (GitHub #1001): the
+//! prompt these figures were measured on, whatever the server's default.
+//!
 //! Explicit GPU profile (ADR 0006, GitHub #38).
 
 #![cfg(feature = "cuda")]
@@ -185,7 +188,7 @@ async fn ask(
     let method = method.map(|m| format!(r#","method":"{m}""#)).unwrap_or_default();
     let instruction = serde_json::to_string(instruction).expect("a string");
     let body = format!(
-        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{uri}"}}}}],"model":"{MODEL}",
+        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{uri}"}}}}],"model":"{MODEL}","undetermined":"off",
             "questions":{{"q":{{"type":"{kind}","instructions":{instruction}{method}}}}}}}"#
     );
     let request = Request::builder()

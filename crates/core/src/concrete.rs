@@ -3224,10 +3224,15 @@ impl ConcreteScheduler {
             // backend could pair with it (the round that
             // drew it is not the round that returned it).
             // Absent on every unconstrained lane.
+            // GitHub #1001: and the first draw carries the share
+            // its step's "no value" held.
             if let Some(&probability) = probabilities.get(n) {
-                self.requests[i]
-                    .drawn
-                    .push(crate::constrained::Draw { token, probability });
+                let r = &mut self.requests[i];
+                let measured = match r.drawn.is_empty() {
+                    true => r.measured.take(),
+                    false => None,
+                };
+                r.drawn.push(crate::constrained::Draw { token, probability, measured });
             }
             if let Some(close) = self.config.thinking_close.as_deref() {
                 let index = self.requests[i].tokens;
@@ -6048,8 +6053,10 @@ impl Scheduler for ConcreteScheduler {
                 // all now (`next_prompt_token` below); the ones that still do
                 // -- a job whose image a prefix or a checkpoint retains --
                 // draw greedily as before.
+                // GitHub #1001: the last chunk draws a constrained decode's
+                // first step, and measures its "no value" beside it.
                 let params = if take == remaining {
-                    r.input.params
+                    DecodeParams { measured: r.input.prefill_measured(), ..r.input.params }
                 } else {
                     DecodeParams {
                         max_tokens: r.input.params.max_tokens,
@@ -6504,6 +6511,9 @@ impl Scheduler for ConcreteScheduler {
                         // request emits first. A decision or a warm-up ends
                         // at its prefill and emits none.
                         if job.next_prompt_token.is_none() && !self.requests[i].input.ends_at_prefill() {
+                            // GitHub #1001: the share its "no value" held,
+                            // for the trace's first draw.
+                            self.requests[i].measured = outcome.measured;
                             match outcome.emitted {
                                 Some(run) => first_tokens.push((i, run)),
                                 // GitHub #587: a draw its grammar must check
@@ -6824,15 +6834,21 @@ impl Scheduler for ConcreteScheduler {
                     // GitHub #242: the set for the draw this round makes,
                     // which is the step *after* its anchor's — the prefill
                     // drew step 0, so a round whose anchor is output index
-                    // `n` draws step `n + 1` here. The last round asks for a
-                    // step past the end and gets `None`: its draw is
-                    // discarded with the sequence.
+                    // `n` draws step `n + 1` here.
                     permitted: self.requests[i]
                         .input
                         .constrained
                         .as_ref()
                         .and_then(|schedule| schedule.step(self.requests[i].anchor_index() as usize + 1))
                         .or(forced),
+                    // GitHub #996: and the round emits that draw, so the run
+                    // ends on the round that draws its last step, and none
+                    // asks for a step past the end, whose draw nobody reads.
+                    emits_draw: self.requests[i]
+                        .input
+                        .constrained
+                        .as_ref()
+                        .is_some_and(|schedule| self.requests[i].anchor_index() as usize + 1 < schedule.len()),
                     // GitHub #315: for the draw this round makes, too.
                     reasoning_close: reasoning_close(&self.config, &self.requests[i]),
                     anchor_emitted: self.requests[i].anchor_emitted,
@@ -6890,6 +6906,12 @@ impl Scheduler for ConcreteScheduler {
                             "a decode outcome commits a token or finishes the request"
                         );
                         self.commit_run(i, res, !res.tokens.is_empty() || anchor_emitted, &mut events);
+                        // GitHub #996: a draw that left with its round is the
+                        // next round's anchor, which that round does not emit
+                        // again.
+                        if job.emits_draw && self.requests[i].state != RequestState::Done {
+                            self.requests[i].anchor_emitted = true;
+                        }
                         // GitHub #587: and the draw it left waiting, held to
                         // the request's grammar before the next round.
                         if job.checked {

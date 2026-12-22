@@ -63,6 +63,16 @@ pub struct ActiveModel {
     /// way to serving a prompt of 132. Empty on a provider with no real
     /// tokenizer, and `/v1/decide` refuses rather than guessing.
     pub alphabet: Arc<ignis_core::decision::AnswerAlphabet>,
+    /// The token `/v1/decide`'s constrained decodes offer **"no value"** in
+    /// (GitHub #1001, [`crate::decide::NO_VALUE`]), checked once at load as
+    /// the alphabet is: `None` where this tokenizer does not spell it as one
+    /// token, and the undetermined option is then refused on a `number`, a
+    /// `scalar`, a `point` and a `box`.
+    pub no_value: Option<ignis_core::types::TokenId>,
+    /// The temperature `/v1/decide` reads this model's answers at (GitHub
+    /// #1004): the load's `model.decision_temperature`, its own family's.
+    /// 1, the model's own, unless the load said otherwise.
+    pub decision_temperature: f64,
     /// Acquires and prepares a request's images before admission (GitHub
     /// #179); `None` on a load without `--vision-enabled`.
     pub media: Option<Arc<MediaAcquirer>>,
@@ -142,6 +152,8 @@ impl ActiveModel {
             calibration: ignis_core::pointing::calibration(engine.artifact()),
             locate: ignis_core::locate::calibration(engine.artifact()),
             alphabet: Arc::new(template.answer_alphabet()),
+            no_value: crate::decide::no_value_token(&|text: &str| template.encode_literal(text)),
+            decision_temperature: 1.0,
             runner: Runner::Text(engine),
             template,
             family: ModelFamily::Qwen38_27b,
@@ -162,6 +174,8 @@ impl ActiveModel {
             calibration: None,
             locate: None,
             alphabet: Arc::new(template.answer_alphabet()),
+            no_value: None,
+            decision_temperature: 1.0,
             runner: Runner::Image(image),
             template,
             family: ModelFamily::QwenImage21,
@@ -248,6 +262,13 @@ impl ActiveModel {
     /// Serve `family` (see [`ActiveModel::family`]).
     pub fn with_family(mut self, family: ModelFamily) -> Self {
         self.family = family;
+        self
+    }
+
+    /// Read `/v1/decide`'s answers at `temperature` (see
+    /// [`ActiveModel::decision_temperature`]).
+    pub fn with_decision_temperature(mut self, temperature: f64) -> Self {
+        self.decision_temperature = temperature;
         self
     }
 

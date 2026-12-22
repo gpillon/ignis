@@ -64,6 +64,18 @@ pub(crate) mod ffi {
         /// path that assigns one, so with it set every entry point reads
         /// `stop_ids`.
         pub reasoning_close_id: i32,
+        /// GitHub #1004: the temperature the probability a constrained lane
+        /// reports beside its draw is read at, never the draw's own. 0 and
+        /// 1 are the model's own share, the leaf's arithmetic before the
+        /// field existed.
+        pub permitted_temperature: f32,
+        /// GitHub #1001: the token whose share of the permitted set and
+        /// itself a prefill's constrained draw writes to
+        /// `out_measured_share`; read only beside that pointer.
+        pub measured_token: i32,
+        /// GitHub #1001: where that share goes, or null: nothing read or
+        /// written, the leaf as before. A decode round never reads it.
+        pub out_measured_share: *mut f32,
     }
 
     /// `IGNIS_MAX_PERMITTED_TOKENS` (GitHub #242): the most ids one lane's
@@ -285,6 +297,9 @@ const GREEDY: ffi::IgnisSamplingParams = ffi::IgnisSamplingParams {
     permitted_count: 0,
     permitted_ids: std::ptr::null(),
     reasoning_close_id: -1,
+    permitted_temperature: 1.0,
+    measured_token: -1,
+    out_measured_share: std::ptr::null_mut(),
 };
 
 /// A sequence's real sampling parameters for one program-layer call (P3-03,
@@ -340,6 +355,12 @@ impl SamplingParams {
             // GitHub #315: a lane's redirect rides `Redirect`, beside its
             // stop ids, not the sampling parameters a request carries.
             reasoning_close_id: -1,
+            // GitHub #1004: and a set's temperature rides the set
+            // (`LaneDraw`).
+            permitted_temperature: 1.0,
+            // GitHub #1001: and so does its measured token.
+            measured_token: -1,
+            out_measured_share: std::ptr::null_mut(),
         }
     }
 }
@@ -425,6 +446,16 @@ pub struct LaneDraw<'a> {
     pub sampling: SamplingParams,
     pub permitted: &'a [i32],
     pub redirect: Redirect<'a>,
+    /// The temperature the probability the draw reports within `permitted`
+    /// is read at (GitHub #1004), never the draw's own: 1 is the model's
+    /// share, as the leaf always computed it.
+    pub permitted_temperature: f32,
+    /// The **measured token** (GitHub #1001): a constrained decode's "no
+    /// value", whose share of `permitted` and itself a prefill's draw
+    /// reports beside its own ([`SpanDraw::measured`]), whether or not
+    /// `permitted` names it. Only a prefill's draw with a set reads it; a
+    /// round refuses one.
+    pub measured: Option<i32>,
 }
 
 impl LaneDraw<'_> {
@@ -434,11 +465,37 @@ impl LaneDraw<'_> {
             sampling,
             permitted: &[],
             redirect: Redirect::NONE,
+            permitted_temperature: 1.0,
+            measured: None,
         }
     }
 
+    /// A round's lane: a measured token is refused, since only a prefill's
+    /// draw reads one.
     fn to_ffi(self, what: &str) -> Result<ffi::IgnisSamplingParams, String> {
-        Ok(self.redirect.arm(permitted_params(what, self.sampling, self.permitted)?))
+        if self.measured.is_some() {
+            return Err(format!("{what}: a measured token is read by a prefill's draw alone"));
+        }
+        self.params(what)
+    }
+
+    fn params(self, what: &str) -> Result<ffi::IgnisSamplingParams, String> {
+        Ok(ffi::IgnisSamplingParams {
+            permitted_temperature: self.permitted_temperature,
+            ..self.redirect.arm(permitted_params(what, self.sampling, self.permitted)?)
+        })
+    }
+
+    /// A prefill's draw (GitHub #1001): its measured token, when it has one
+    /// and a set, is armed to write its share into `share`, which the leaf
+    /// fills during the call. Whether it was armed.
+    fn to_prefill_ffi(self, what: &str, share: &mut f32) -> Result<(ffi::IgnisSamplingParams, bool), String> {
+        let measured = self.measured.filter(|_| !self.permitted.is_empty());
+        let params = self.params(what)?;
+        Ok(match measured {
+            None => (params, false),
+            Some(token) => (ffi::IgnisSamplingParams { measured_token: token, out_measured_share: share, ..params }, true),
+        })
     }
 }
 
@@ -448,6 +505,9 @@ impl LaneDraw<'_> {
 pub struct SpanDraw {
     /// The draw's probability within its permitted set, 0 without one.
     pub probability: f32,
+    /// The share its measured token held (GitHub #1001,
+    /// [`LaneDraw::measured`]), `None` when it measured none.
+    pub measured: Option<f32>,
     /// Whether the leaf redirected it: the pending token is the redirect's
     /// `</think>` in place of a stop id the span drew.
     pub redirected: bool,
@@ -1185,7 +1245,8 @@ pub fn prefill_program_draw(
     draw: LaneDraw<'_>,
     out_logits: Option<&mut [f32]>,
 ) -> Result<SpanDraw, String> {
-    let params = draw.to_ffi("prefill_program_draw")?;
+    let mut share = f32::NAN;
+    let (params, measures) = draw.to_prefill_ffi("prefill_program_draw", &mut share)?;
     let mut probability = 0f32;
     let mut redirected = 0i32;
     let options = ffi::IgnisPrefillOptions {
@@ -1219,6 +1280,7 @@ pub fn prefill_program_draw(
     }
     Ok(SpanDraw {
         probability,
+        measured: measures.then_some(share),
         redirected: redirected == 1,
     })
 }
@@ -1508,9 +1570,7 @@ pub fn prefill_flash_next(
         false,
         0,
         0,
-        sampling,
-        permitted,
-        redirect,
+        LaneDraw { sampling, permitted, redirect, permitted_temperature: 1.0, measured: None },
         rows,
         span,
         out_span_logits,
@@ -1552,9 +1612,7 @@ pub fn prefill_flash_next_deferred(
     keeps_scores: bool,
     next_span: u32,
     drafter_floor: u64,
-    sampling: SamplingParams,
-    permitted: &[i32],
-    redirect: Redirect<'_>,
+    draw: LaneDraw<'_>,
     fill: &mut (dyn FnMut(&mut [u8]) -> Result<(), String> + Send),
     span: Option<MultimodalPrefill<'_>>,
     out_span_logits: Option<&mut [u16]>,
@@ -1573,9 +1631,7 @@ pub fn prefill_flash_next_deferred(
         keeps_scores,
         next_span,
         drafter_floor,
-        sampling,
-        permitted,
-        redirect,
+        draw,
         SpanRows::Deferred(&source),
         span,
         out_span_logits,
@@ -1604,9 +1660,7 @@ fn prefill_span_call(
     keeps_scores: bool,
     next_span: u32,
     drafter_floor: u64,
-    sampling: SamplingParams,
-    permitted: &[i32],
-    redirect: Redirect<'_>,
+    draw: LaneDraw<'_>,
     rows: SpanRows<'_>,
     span: Option<MultimodalPrefill<'_>>,
     out_span_logits: Option<&mut [u16]>,
@@ -1657,7 +1711,8 @@ fn prefill_span_call(
     if let Some(span) = span {
         arm_multimodal("prefill_flash_next", &mut options, span, token_ids.len())?;
     }
-    let params = redirect.arm(permitted_params("prefill_flash_next", sampling, permitted)?);
+    let mut share = f32::NAN;
+    let (params, measures) = draw.to_prefill_ffi("prefill_flash_next", &mut share)?;
     let logits = match out_logits {
         Some(row) => row.as_mut_ptr(),
         None => std::ptr::null_mut(),
@@ -1694,6 +1749,7 @@ fn prefill_span_call(
     }
     Ok(SpanDraw {
         probability,
+        measured: measures.then_some(share),
         redirected: redirected == 1,
     })
 }
@@ -2245,8 +2301,9 @@ fn lane_shape_flags(extended: &[bool], lanes: usize, what: &str) -> Result<Vec<u
 /// runs the round it always did, and the round replays its verify graph as
 /// it would without the host. `cut` runs on this thread, inside the leaf's
 /// call; a keep outside the range, or a panic in `cut`, fails the round with
-/// every lane as it was (the panic resumes here). Only a 27B load with a
-/// draft window takes a host cut; Flash-Next refuses it (#581).
+/// every lane as it was (the panic resumes here). A 27B load with a draft
+/// window takes it here; the Flash-Next program's verify round takes it
+/// through [`decode_flash_next_verify_cut`] (GitHub #994).
 pub fn decode_program_verify_cut(
     model: &Model,
     pool: &SeqPool,
@@ -2617,6 +2674,117 @@ pub fn decode_flash_next_verify_deferred(
     rows_first(&mut state, runs)
 }
 
+/// GitHub #994 (spec #997): [`decode_flash_next_verify`] with a **verify
+/// commit whose cut the host decides** on every lane `host_cut_lanes` marks,
+/// as [`decode_program_verify_cut`] is on the 27B: after the pass `cut(lane,
+/// run)` sees that lane's run -- its anchor, then the drafts the target
+/// accepted -- and returns how many of its tokens the commit keeps,
+/// `1..=run.len()`; the draft after them waits as the lane's pending token,
+/// with the scores of the column it was drawn at kept for [`repair_program`].
+/// Every lane the host does not cut runs the round it always did, its graph
+/// replayed. Qwen4-35B-A3B's program takes it on a load with either drafter;
+/// a keep outside the range, or a panic in `cut`, fails the round (the panic
+/// resumes here). `out_logits` is [`decode_flash_next_verify`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flash_next_verify_cut(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[VerifyLane<'_>],
+    window: u32,
+    drafted: u32,
+    ngram_rows: &[u8],
+    out_logits: Option<&mut [u16]>,
+    host_cut_lanes: &[bool],
+    cut: &mut dyn FnMut(usize, &[i32]) -> usize,
+) -> Result<Vec<LaneVerifyRun>, String> {
+    let columns = window as usize + 1;
+    if ngram_rows.len() != sequences.len() * columns * model.ngram_token_bytes() {
+        return Err(format!(
+            "decode_flash_next_verify_cut: {} n-gram row bytes for {} lanes of {columns} columns of {} bytes",
+            ngram_rows.len(),
+            sequences.len(),
+            model.ngram_token_bytes()
+        ));
+    }
+    let out_logits =
+        out_logits_ptr(out_logits, sequences.len() * columns, model.vocab(), "decode_flash_next_verify_cut")?;
+    let lanes_of = sequences.len();
+    cut_by_host(host_cut_lanes, lanes_of, cut, "decode_flash_next_verify_cut", |host_cut| {
+        verify_round(
+            model,
+            pool,
+            sequences,
+            lanes,
+            window,
+            drafted,
+            ngram_rows.as_ptr(),
+            out_logits,
+            ForcedOptions::NONE,
+            Some(host_cut),
+            None,
+        )
+    })
+}
+
+/// GitHub #994: [`decode_flash_next_verify_deferred`] with the host's cut of
+/// [`decode_flash_next_verify_cut`]: the serving leaf's round with a lane held
+/// to a grammar.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flash_next_verify_deferred_cut(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[VerifyLane<'_>],
+    window: u32,
+    drafted: u32,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    host_cut_lanes: &[bool],
+    cut: &mut dyn FnMut(usize, &[i32]) -> usize,
+) -> Result<Vec<LaneVerifyRun>, String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source();
+    let lanes_of = sequences.len();
+    let runs = cut_by_host(host_cut_lanes, lanes_of, cut, "decode_flash_next_verify_deferred_cut", |host_cut| {
+        verify_round(
+            model,
+            pool,
+            sequences,
+            lanes,
+            window,
+            drafted,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            ForcedOptions::NONE,
+            Some(host_cut),
+            Some(&source),
+        )
+    });
+    rows_first(&mut state, runs)
+}
+
+/// GitHub #994: `round` with the host's cut of every lane `host_cut_lanes`
+/// marks (one flag a lane of `lanes`) in its options; a panic in `cut`
+/// resumes once the leaf has returned. `what` names the caller.
+fn cut_by_host<T>(
+    host_cut_lanes: &[bool],
+    lanes: usize,
+    cut: &mut dyn FnMut(usize, &[i32]) -> usize,
+    what: &str,
+    round: impl FnOnce((&[u8], &mut HostCutContext<'_>)) -> Result<T, String>,
+) -> Result<T, String> {
+    if host_cut_lanes.len() != lanes {
+        return Err(format!("{what}: {} host-cut flags for {lanes} sequences", host_cut_lanes.len()));
+    }
+    let flags: Vec<u8> = host_cut_lanes.iter().map(|&cut| u8::from(cut)).collect();
+    let mut context = HostCutContext { cut, panic: None };
+    let result = round((&flags, &mut context));
+    if let Some(payload) = context.panic.take() {
+        std::panic::resume_unwind(payload);
+    }
+    result
+}
+
 fn verify_round(
     model: &Model,
     pool: &SeqPool,
@@ -2972,9 +3140,7 @@ pub fn prefill_program_multimodal(
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
     keeps_scores: bool,
-    sampling: SamplingParams,
-    permitted: &[i32],
-    redirect: Redirect<'_>,
+    draw: LaneDraw<'_>,
     span: MultimodalPrefill<'_>,
     out_logits: Option<&mut [f32]>,
     attention: Option<AttentionReadout<'_>>,
@@ -2990,11 +3156,7 @@ pub fn prefill_program_multimodal(
         next_prompt_token,
         keeps_draw,
         keeps_scores,
-        LaneDraw {
-            sampling,
-            permitted,
-            redirect,
-        },
+        draw,
         Some(span),
         out_logits,
         attention,
@@ -3097,7 +3259,8 @@ fn prefill_program_reading(
     attention: Option<AttentionReadout<'_>>,
 ) -> Result<(SpanDraw, bool), String> {
     use crate::pointing::SetRead;
-    let params = draw.to_ffi(what)?;
+    let mut share = f32::NAN;
+    let (params, measures) = draw.to_prefill_ffi(what, &mut share)?;
     let mut probability = 0f32;
     let mut redirected = 0i32;
     let mut read = 0i32;
@@ -3202,6 +3365,7 @@ fn prefill_program_reading(
     }
     let drawn = SpanDraw {
         probability,
+        measured: measures.then_some(share),
         redirected: redirected == 1,
     };
     Ok((drawn, read == 1))

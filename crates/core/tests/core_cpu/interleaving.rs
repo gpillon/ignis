@@ -147,6 +147,8 @@ fn only_the_final_prefill_chunk_receives_stochastic_sampling_params() {
         ignore_eos: false,
         thinking_budget: None,
         starts_in_reasoning: false,
+        permitted_temperature: 1.0,
+        measured: None,
     };
     sched
         .submit(

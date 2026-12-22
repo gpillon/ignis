@@ -1,7 +1,8 @@
 //! A server over a mock engine reporting Qwen4-35B-A3B's identity (GitHub
 //! #804): with no `--model-id` it is served under its own id and answers
-//! text, and what it does not serve yet -- a video, structured output -- is a
-//! 400 naming the model, never a silent degradation. `/v1/decide` is its to
+//! text, and what it does not serve -- a video -- is a 400 naming the model,
+//! never a silent degradation. Structured output is its to serve (GitHub
+//! #994). `/v1/decide` is its to
 //! answer (GitHub #990). An image is the model's to take (GitHub #827): a load
 //! without vision refuses one as the other models do. Over the real axum
 //! router, CPU-only (ADR 0006).
@@ -95,20 +96,22 @@ async fn a_video_is_refused_by_name() {
     assert_refused_by_name("/v1/chat/completions", chat, "video_unsupported").await;
 }
 
+/// GitHub #994: structured output is the model's to serve, on both routes. The placeholder
+/// template's ids are no tokenizer's, so what is refused here is the vocabulary, past the model's
+/// check; `qwen4_chat_http.rs` reads the answers over the model's own tokenizer.
 #[tokio::test]
-async fn structured_output_is_refused_by_name() {
+async fn structured_output_is_past_the_models_check() {
     let schema = json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false });
-    for format in [
-        json!({ "type": "json_object" }),
-        json!({ "type": "json_schema", "json_schema": { "name": "answer", "strict": true, "schema": schema } }),
-    ] {
-        let messages = json!([{ "role": "user", "content": "answer in JSON" }]);
-        let chat = json!({ "model": QWEN4, "messages": messages, "max_tokens": 4, "response_format": format });
-        assert_refused_by_name("/v1/chat/completions", chat, "model_unsupported").await;
-    }
+    let messages = json!([{ "role": "user", "content": "answer in JSON" }]);
     let format = json!({ "format": { "type": "json_schema", "name": "answer", "strict": true, "schema": schema } });
-    let responses = json!({ "model": QWEN4, "input": "answer in JSON", "max_output_tokens": 4, "text": format });
-    assert_refused_by_name("/v1/responses", responses, "model_unsupported").await;
+    for (path, body, param) in [
+        ("/v1/chat/completions", json!({ "model": QWEN4, "messages": messages, "max_tokens": 4, "response_format": { "type": "json_object" } }), "response_format"),
+        ("/v1/responses", json!({ "model": QWEN4, "input": "answer in JSON", "max_output_tokens": 4, "text": format }), "text.format"),
+    ] {
+        let (status, answer) = send("POST", path, Some(body)).await;
+        assert_eq!((status, &answer["error"]["code"], &answer["error"]["param"]), (400, &json!("unsupported_value"), &json!(param)), "{path}: {answer}");
+        assert!(answer["error"]["message"].as_str().is_some_and(|m| m.contains("cannot be read as bytes")), "{path}: {answer}");
+    }
 }
 
 /// GitHub #990: `/v1/decide` is the model's to answer, on both routes. The

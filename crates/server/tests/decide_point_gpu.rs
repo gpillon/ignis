@@ -49,6 +49,9 @@
 //! one pass — and holds its shape; its IoU with the button is printed, not
 //! asserted (spec 14 reports buttons and floors large objects).
 //!
+//! Every request is asked with `"undetermined": "off"` (GitHub #1001): the
+//! prompt these figures were measured on, whatever the server's default.
+//!
 //! Explicit GPU profile (ADR 0006, GitHub #38).
 
 #![cfg(feature = "cuda")]
@@ -212,7 +215,7 @@ async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
 async fn point_at(app: &axum::Router, image: &[u8], method: Option<&str>) -> JsonValue {
     let method = method.map(|m| format!(r#","method":"{m}""#)).unwrap_or_default();
     let body = format!(
-        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],"model":"{MODEL}",
+        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],"model":"{MODEL}","undetermined":"off",
             "questions":{{"where":{{"type":"point","instructions":"{INSTRUCTION}"{method}}}}}}}"#,
         data_uri(image)
     );

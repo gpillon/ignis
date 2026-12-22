@@ -46,6 +46,16 @@ the `.json` (`score.py` and `engine_score.py` read it), one dump per
 reading. All three are profile-`exempt`: run them by hand under the lock,
 `make gpu-run CMD='cargo test -p <crate> --features cuda,attn-tap --test <file> -- --ignored --nocapture'`.
 
+The `locate` calibration of this model (GitHub #992) dumps the copy scaffold
+and its twin alone (`IGNIS_LOCATE_VARIANTS=s2,s2-na`, parsed by
+`support/locate.rs::variants_named`, held by `server_cpu`'s
+`a_dump_takes_the_variants_its_list_names_in_dump_order`), a served `.ignis`
+by its path (`IGNIS_LOCATE_ARTIFACT`) and long sets past the default context
+(`IGNIS_LOCATE_MAX_CONTEXT`); a twin a shared state already prefilled names
+its first offset. `tools/locate-sets/calibrate.py` reads the dumps, with its
+own test `test_calibrate.py`; the procedure, step by step, is in
+`tools/locate-sets/README.md`.
+
 ## The entailment fixture
 
 `crates/server/tests/fixtures/entailment/` is a set of 20 synthetic "does
@@ -78,6 +88,9 @@ ends with a `logits <arm> {...}` line in the fixture's form, and
 {...}` line). `decide_scalar_gpu.rs` runs on the same arms, with the same
 default, and asserts every case: the balance's −0.75 too since #671 made the
 spaced minus the sign, before which it read right on 3 of the 14 arms.
+Every router `support/decide_arms.rs` builds answers under `undetermined:
+off` (`recorded_decide`, GitHub #1000), as `qwen4_decide_gpu.rs`'s do: the
+sets were recorded on that prompt, and the server's default is `hidden`.
 `decide_entailment_fixture.rs` checks the set's shape on CPU: 20 cases, 19
 and 20 ignis's and "yes" gates, every tier the one the rule gives from the
 case's logits, every label a gate case, every arm loading the shape it
@@ -85,3 +98,42 @@ names, and every cited name a public one. A change of the numerics that
 moves a watch case is not a fault: re-measure every arm
 (`IGNIS_DECIDE_ARMS=all IGNIS_DECIDE_DRAFTS=1`, under 5 minutes on the RTX
 5090) and the tiers follow.
+
+## The twin set (GitHub #999)
+
+`crates/server/tests/fixtures/twins/` is 60 questions asked of two
+evidences each, written for ignis: one evidence lacks the detail that
+decides the question (expected `"undetermined"`), and the same evidence with
+it settles it. Half are over text and half over synthetic images, which
+`generate.py` beside them draws with the standard library alone; the parts
+are the questions read from the logits, numbers (an age or a total the
+evidence does not give), counts whose answer is 0 kept apart as
+`zero_count`, and a `point` or `box` whose object is in one image and not
+the other. `NOTICE.md` says how a pair reads.
+
+`crates/bench/tests/bench_cpu/decisions_twins.rs` holds its shape on CPU:
+sixty pairs, half over images, a numeric part with its counts of zero over a
+text and an image, every kind asked, a text pair's having state its lacking
+state with the `detail` written in once, an image pair's two images
+differing on the pixels exactly inside `region`, and every capitalized word
+a listed common name or plain word. A model's answers are read by the
+decisions' scenario, `make bench-decisions`, with the authored decisions
+and the entailment set ([bench.md](bench.md#the-decisions-table-scripted-github-999));
+`ignis_bench::decisions::sets::TwinSet` reads the fixture for a GPU test of
+the server's.
+
+## The undetermined option's default (GitHub #1000)
+
+`decide_undetermined_gpu.rs` asks the 144 authored decisions and the twin
+set's pairs read from the logits through `/v1/decide` with no `undetermined`
+anywhere, on the 27B (the `s-fp8-yarn3.5` arm) and on Qwen4-35B-A3B (the
+trellis file, or the NVFP4 one under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4`), and
+holds `hidden`, the server's default: every answer carries the option's
+share, no `choice` comes back without an option, and the authored decisions
+right and the twin pairs separated stay above the finding's counts less a
+margin written before the test first ran
+([the finding](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+It reads the sets and the answers with the decisions' scenario's own code
+(`ignis_bench::decisions`), so its two lines read as `make bench-decisions`'s
+rows. The existing gates stay on `off` (above): a change to the option's
+wording or to its default moves this test alone.

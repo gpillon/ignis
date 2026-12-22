@@ -86,6 +86,12 @@ pub const DEFAULT_METRICS: bool = true;
 /// `--model-thinking-budget off` turns it off.
 pub const DEFAULT_THINKING_BUDGET: u32 = 32_768;
 
+/// `--model-decision-temperature`'s default, in thousandths (GitHub #1004):
+/// 1, the model's own logits, so a decision reports what it reported before
+/// the field existed. #997's study proposes a value for each model; the
+/// default stays 1 whatever it reads.
+pub const DEFAULT_DECISION_TEMPERATURE_MILLI: u32 = 1_000;
+
 /// `--model-default-max-tokens`' default (ADR 0045, GitHub #309): what a
 /// request that names no `max_tokens` may generate, its reasoning included,
 /// on both models -- Qwen's recommended output length for complex tasks. `0`
@@ -544,6 +550,10 @@ pub struct Config {
     /// How many overtakes may pass a waiting request that could have
     /// overtaken too (`--model-overtake-max-passes`, GitHub #769), at least 1.
     pub overtake_max_passes: u32,
+    /// The temperature `/v1/decide` reads this model's answers at, in
+    /// thousandths (`--model-decision-temperature`, GitHub #1004): 1,000 is
+    /// the model's own.
+    pub decision_temperature_milli: u32,
     /// The maximum per-sequence context, in tokens (the largest prompt +
     /// generation budget a single request may reserve).
     pub max_context: u32,
@@ -1731,6 +1741,7 @@ fn derive(
         decode_share_percent: s.model.decode_share,
         overtake_share_percent: s.model.overtake_share,
         overtake_max_passes: s.model.overtake_max_passes,
+        decision_temperature_milli: s.model.decision_temperature,
         max_context: s.model.max_context,
         default_max_tokens: s.model.default_max_tokens,
         kv_format: s.model.kv_format,

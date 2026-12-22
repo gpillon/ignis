@@ -8,7 +8,8 @@
 //! GitHub #242 adds three that *do* generate — `number`, `point` and `box` —
 //! by restricting each step to a declared alphabet instead of reading one
 //! position ([`crate::numbers`]). They cost one prefill and a round per
-//! digit, they move `usage.output_tokens` and the throughput panels, and
+//! digit after the first (GitHub #996), they move `usage.output_tokens`
+//! and the throughput panels, and
 //! they are counted in `ignis_decisions_total` beside the readouts. What
 //! they do not have is an **answer mass**, which is why the histogram beside
 //! that counter is readout-only (ADR 0017).
@@ -18,6 +19,15 @@
 //! attention heads in one prefill and one content-free baseline, with
 //! nothing written into the state and nothing generated ([`crate::locate`],
 //! `ignis_core::locate`, ADR 0041).
+//!
+//! GitHub #1002 adds the **reasoned decision** (`GLOSSARY.md`): asked with a
+//! `reasoning_effort`, a question's model writes a bounded reasoning first,
+//! in a request of its own, and the answer is then read as above, at the
+//! position after the reasoning's close and the answer's opening — the same
+//! readout or the same constrained decode, over a longer prompt. The engine
+//! gains nothing for it: the reasoning is an ordinary generating request,
+//! stopped at its `</think>`, and the read is an ordinary decision whose
+//! prompt begins with the reasoning's, which it claims.
 //!
 //! The wire shape is TypeSafe's Jev (`POST /v1/systemone`) copied rather
 //! than invented, so an unmodified Jev client reaches this by changing the
@@ -63,6 +73,16 @@ use crate::template::{ChatMessage, ContentPart, MessageContent};
 
 mod shortlist;
 
+/// The default of `decide.thinking_budget` (GitHub #1002): the most tokens a
+/// reasoned decision's reasoning may take before the server closes it.
+///
+/// The entailment set reasoned in about a hundred tokens a case on
+/// Qwen4-35B-A3B and about two hundred on the 27B, in a chat with no budget
+/// short of the context. Ten times the longer mean leaves a long reasoning
+/// whole, and keeps what a question reserves beside its prompt small enough
+/// for a fan-out on a 16 GB card.
+pub const DEFAULT_THINKING_BUDGET: u32 = 2048;
+
 /// SemIf's `DIRECT_SYSTEM`, verbatim (`src/semif_phase1/core.py`).
 ///
 /// Verbatim because every number the endpoint rests on was measured with
@@ -82,11 +102,33 @@ pub const DIRECT_SYSTEM: &str = "Apply the supplied criterion to the supplied ev
 /// What the prompt says the **undetermined option** means (GitHub #998),
 /// the default of `decide.undetermined_wording`.
 ///
-/// A first candidate, not a measured text: it names no kind of evidence, so
-/// it reads the same over a text and over an image, and #997's study chooses
-/// the wording among a few such candidates on the twin set. Until then an
-/// operator may try another without a build.
-pub const DEFAULT_UNDETERMINED_WORDING: &str = "The evidence does not settle this";
+/// **Measured, not chosen by ear** (GitHub #1000): of five candidates that
+/// name no kind of evidence, so that each reads the same over a text and over
+/// an image, this one separated the most twin pairs, its share above one
+/// half on the evidence that lacks the deciding detail and below on its twin,
+/// summed over the 27B and Qwen4-35B-A3B's two files
+/// (`docs/findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md`).
+/// The candidates were within three pairs of each other on 87, so another
+/// wording is not known to be worse, only unmeasured: an operator may try one
+/// without a build.
+pub const DEFAULT_UNDETERMINED_WORDING: &str = "None of the above can be told from the evidence";
+
+/// What a **constrained decode**'s first step offers as **"no value"**
+/// (GitHub #1001): JSON's own, where the answer's object would hold its
+/// value. It must be one token of the loaded tokenizer, which the load
+/// checks ([`no_value_token`]); a model that splits it refuses the option on
+/// a `number`, a `scalar`, a `point` and a `box` (`undetermined_unnameable`).
+pub const NO_VALUE: &str = "null";
+
+/// The token that spells [`NO_VALUE`] in the tokenizer `encode` is, or
+/// `None` where it is not exactly one: what a load checks once (GitHub
+/// #1001), as it builds its answer alphabet.
+pub fn no_value_token(encode: Encoder<'_>) -> Option<TokenId> {
+    match encode(NO_VALUE)?.as_slice() {
+        [token] => Some(*token),
+        _ => None,
+    }
+}
 
 /// Options one question may declare.
 ///
@@ -444,19 +486,39 @@ pub struct DecideRequest {
     #[serde(default)]
     #[schema(value_type = Option<Undetermined>)]
     pub undetermined: Option<String>,
-    /// The thinking controls, in every shape this server documents them
-    /// (GitHub #68): the top-level field, the effort level that implies
-    /// one, and the `chat_template_kwargs` object the template reads.
+    /// A **reasoned decision** (GitHub #1002, `GLOSSARY.md`): the effort
+    /// every question reasons at before its answer is read, with the values
+    /// the chat route takes for the loaded model (rounded to one its
+    /// template takes, as there), `none` when absent. A question's own
+    /// `reasoning_effort` wins over it. The server's thinking defaults never
+    /// reach a decision: one that names no effort is read as before, with no
+    /// token generated.
     ///
-    /// Accepted only so that asking for thinking can be *refused*. A
+    /// The model writes its reasoning under `decide.thinking_budget` tokens,
+    /// and at that limit the server closes it for the model. The answer is
+    /// then read exactly as an unreasoned one is, at the position after the
+    /// close and the answer's opening: never parsed from the text.
+    #[serde(default)]
+    #[schema(value_type = Option<String>, example = "low")]
+    pub reasoning_effort: Option<JsonValue>,
+    /// Whether each reasoned question's answer carries the text of its
+    /// reasoning, as `reasoning_content` (GitHub #1002). Its tokens are in
+    /// `usage` either way.
+    #[serde(default)]
+    pub include_reasoning: bool,
+    /// The other thinking controls, in every shape this server documents
+    /// them (GitHub #68): the top-level field and the `chat_template_kwargs`
+    /// object the template reads.
+    ///
+    /// Accepted only so that turning thinking on by them can be *refused*. A
     /// decision's prompt ends exactly where its answer is read, and a
     /// thinking prompt puts an open reasoning block at that position, so a
     /// readout would report the first token of a reasoning trace as the
-    /// answer. Dropping these fields silently would serve that.
+    /// answer. Dropping these fields silently would serve that. A decision
+    /// that reasons is asked with `reasoning_effort` (GitHub #1002), which
+    /// closes the reasoning before the answer is read.
     #[serde(default)]
     pub enable_thinking: Option<JsonValue>,
-    #[serde(default)]
-    pub reasoning_effort: Option<JsonValue>,
     #[serde(default)]
     pub preserve_thinking: Option<JsonValue>,
     #[serde(default)]
@@ -553,12 +615,21 @@ pub struct Question {
     pub compression: Option<String>,
     /// Whether this question carries the **undetermined option** (GitHub
     /// #998): `hidden`, `answer` or `off`, winning over the request's own
-    /// `undetermined`. Taken by a `noul`, a `choice` and a `score`; refused
-    /// on a `locate`, which keeps its own not-found (`found`), and — for
-    /// now — `hidden` or `answer` on a `number`, `scalar`, `point` or `box`.
+    /// `undetermined`. A `noul`, a `choice` and a `score` take it as one more
+    /// option, and a `number`, a `scalar` and a `point` or a `box` by the
+    /// digit chain as "no value" at their first step (GitHub #1001). Refused
+    /// on a `locate`, which keeps its own not-found (`found`), and on a
+    /// `point` or a `box` the heads answer, which read no "no value".
     #[serde(default)]
     #[schema(value_type = Option<Undetermined>)]
     pub undetermined: Option<String>,
+    /// The effort this question reasons at before its answer is read (GitHub
+    /// #1002), winning over the request's own `reasoning_effort`; `none` asks
+    /// it unreasoned. Refused, for now, on a `locate` and on a `point` or a
+    /// `box` answered by the heads (`reasoning_not_served`).
+    #[serde(default)]
+    #[schema(value_type = Option<String>, example = "low")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// The `method` values a question may name: a `point`'s or a `box`'s
@@ -613,7 +684,8 @@ impl Undetermined {
 /// Where a question's **undetermined option** setting comes from, beside the
 /// question's own field (GitHub #998): the request's `undetermined` as
 /// written, and the server's `decide.undetermined` and
-/// `decide.undetermined_wording`.
+/// `decide.undetermined_wording` — and the load's "no value" token, which a
+/// constrained decode offers it as (GitHub #1001).
 ///
 /// [`UndeterminedSettings::for_question`] is the one place a question's
 /// setting is resolved: the question's own value, else the request's, else
@@ -627,12 +699,18 @@ pub struct UndeterminedSettings<'a> {
     /// The server's `decide.undetermined_wording`: what the prompt says the
     /// option means.
     pub wording: &'a str,
+    /// The load's [`NO_VALUE`] token ([`no_value_token`]), checked when it
+    /// loaded: `None` where its tokenizer splits it, and a constrained decode
+    /// then cannot offer the option.
+    pub no_value: Option<TokenId>,
 }
 
 impl UndeterminedSettings<'static> {
     /// No request-level value and the option off by default: a decision as
-    /// it was asked before the option existed, unless a question asks.
-    pub const OFF: Self = Self { request: None, default: Undetermined::Off, wording: DEFAULT_UNDETERMINED_WORDING };
+    /// it was asked before the option existed, unless a question asks — and
+    /// no "no value" token, so a constrained decode asked for it refuses.
+    pub const OFF: Self =
+        Self { request: None, default: Undetermined::Off, wording: DEFAULT_UNDETERMINED_WORDING, no_value: None };
 }
 
 impl UndeterminedSettings<'_> {
@@ -653,15 +731,14 @@ impl UndeterminedSettings<'_> {
 
     /// The setting `question`, under id `id`, is asked with.
     ///
-    /// A readout (`noul`, `choice`, `score`) takes its own value, else the
+    /// A readout (`noul`, `choice`, `score`) and a constrained decode
+    /// (`number`, `scalar`, `point`, `box`) take their own value, else the
     /// request's, else the server's default. A `locate` keeps its own
     /// not-found, so the field written on one is refused and the request's
-    /// and the default do not reach it. A constrained decode (`number`,
-    /// `scalar`, `point`, `box`) has no undetermined option yet (its "no
-    /// value", GitHub #1001): `off` is honoured, `hidden` or `answer` asked of
-    /// one — on the question or on the request — is refused
-    /// (`undetermined_not_served`) rather than ignored, and the server's
-    /// default does not reach it.
+    /// and the default do not reach it; [`prepare`] does the same for a
+    /// `point` or a `box` the heads answer, and refuses a constrained decode
+    /// that asks on a load that cannot spell "no value"
+    /// ([`UndeterminedSettings::no_value`]).
     pub fn for_question(&self, id: &str, question: &Question) -> Result<Undetermined, Refusal> {
         let request = self.request_value()?;
         if question.kind == QuestionKind::Locate {
@@ -685,20 +762,13 @@ impl UndeterminedSettings<'_> {
                 })
             })
             .transpose()?;
-        if question.kind.is_constrained() {
-            return match own.or(request) {
-                Some(asked @ (Undetermined::Hidden | Undetermined::Answer)) => Err(Refusal::new(
-                    "undetermined_not_served",
-                    format!(
-                        "question {id:?} is a {}: the undetermined option is not served on a constrained decode yet, so {:?} cannot be honoured; write \"undetermined\": \"off\" on the question, or leave it out of the request",
-                        question.kind.primitive().label(),
-                        asked.as_str()
-                    ),
-                )),
-                Some(Undetermined::Off) | None => Ok(Undetermined::Off),
-            };
-        }
         Ok(own.or(request).unwrap_or(self.default))
+    }
+
+    /// Whether `question`'s setting was asked for — on the question or on
+    /// the request — rather than taken from the server's default.
+    fn asked(&self, question: &Question) -> bool {
+        question.undetermined.is_some() || self.request.is_some()
     }
 }
 
@@ -1217,6 +1287,18 @@ pub struct PreparedQuestion {
     /// its declared options; `None` under `off` and for every primitive that
     /// does not read one position.
     pub undetermined: Option<UndeterminedOption>,
+    /// The effort this question reasons at before its answer is read, as the
+    /// loaded template takes it (GitHub #1002): `None` for a decision read
+    /// as before. Resolved after [`prepare`], by the request's and the
+    /// question's `reasoning_effort`.
+    pub reasoning: Option<crate::thinking::ReasoningEffort>,
+    /// The temperature its answer is read at (GitHub #1004): every share a
+    /// readout reports, and every digit's share of its step's set, comes
+    /// from the logits divided by it. [`prepare`] gives 1, the model's own,
+    /// and [`serve`] the load's `model.decision_temperature`; a `locate`'s
+    /// steps keep 1, so its `found` and pointers are read where they were
+    /// measured.
+    pub temperature: f64,
 }
 
 /// The **undetermined option** of a prepared readout (GitHub #998): one more
@@ -1341,6 +1423,46 @@ fn prepare_one(
     }
     let head = head_reading(id, question, pointing)?;
     let primitive = question.kind.primitive().label();
+    // GitHub #1001: the heads read no "no value". Asked of a head point or
+    // box on the question, the option is refused; the request's and the
+    // server's pass it by, as they pass a `locate`.
+    let setting = match (head, setting) {
+        (Some(_), Undetermined::Hidden | Undetermined::Answer) if question.undetermined.is_some() => {
+            return Err(Refusal::new(
+                "undetermined_unsupported",
+                format!(
+                    "question {id:?} is a {primitive} the attention heads answer, which read no \"no value\", so {:?} cannot be honoured; ask it with \"method\": \"chain\", or with \"undetermined\": \"off\"",
+                    setting.as_str()
+                ),
+            ));
+        }
+        (Some(_), _) => Undetermined::Off,
+        (None, setting) => setting,
+    };
+    // GitHub #1001: a constrained decode offers the option as "no value" at
+    // its first step, in the token the load checked. Asked of a load whose
+    // tokenizer splits it, it is refused by name; the server's default does
+    // not reach it there.
+    let no_value = match (question.kind.is_constrained(), setting) {
+        (false, _) | (true, Undetermined::Off) => None,
+        (true, setting) => match undetermined.no_value {
+            Some(token) => Some(UndeterminedOption {
+                setting,
+                description: undetermined.wording.to_owned(),
+                answer: AnswerToken { label: NO_VALUE.to_owned(), id: token },
+            }),
+            None if undetermined.asked(question) => {
+                return Err(Refusal::new(
+                    "undetermined_unnameable",
+                    format!(
+                        "question {id:?} is a {primitive}, whose undetermined option is {NO_VALUE:?} at its first step, and this model's tokenizer does not spell {NO_VALUE:?} as one token, so {:?} cannot be honoured; ask it with \"undetermined\": \"off\"",
+                        setting.as_str()
+                    ),
+                ));
+            }
+            None => None,
+        },
+    };
     if question.within.is_some() {
         return Err(Refusal::new(
             "within_unsupported",
@@ -1361,7 +1483,7 @@ fn prepare_one(
         ));
     }
     if question.kind == QuestionKind::Scalar {
-        return prepare_scalar(id, question, encode);
+        return prepare_scalar(id, question, encode, no_value);
     }
     if let Some(layout) = question.kind.layout() {
         // GitHub #263: a head box is planned as the point it is read in.
@@ -1369,7 +1491,7 @@ fn prepare_one(
             Some(_) => crate::numbers::POINT_LAYOUT,
             None => layout,
         };
-        return prepare_program(id, question, layout, encode)
+        return prepare_program(id, question, layout, encode, no_value)
             .map(|prepared| PreparedQuestion { head, ..prepared });
     }
     if question.digits.is_some() {
@@ -1447,6 +1569,8 @@ fn prepare_one(
         within: None,
         locate: None,
         undetermined,
+        reasoning: None,
+        temperature: 1.0,
     })
 }
 
@@ -1534,6 +1658,8 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
         within: Some(question.within.clone().unwrap_or_default()),
         locate: Some(LocateAsk { kind, method, compression }),
         undetermined: None,
+        reasoning: None,
+        temperature: 1.0,
     })
 }
 
@@ -1602,10 +1728,14 @@ fn head_reading(
 /// ceiling rather than a guess: a caller who does not know the magnitude is
 /// exactly the caller this primitive exists for, and one who writes nothing
 /// should get the widest answer the run can close early out of.
+///
+/// `no_value` is the undetermined option it offers at its first step (GitHub
+/// #1001), or `None` under `off`.
 fn prepare_scalar(
     id: &str,
     question: &Question,
     encode: Encoder<'_>,
+    no_value: Option<UndeterminedOption>,
 ) -> Result<PreparedQuestion, Refusal> {
     if question.criteria.is_some() {
         return Err(Refusal::new(
@@ -1627,12 +1757,13 @@ fn prepare_scalar(
             ),
         ));
     }
-    let plan = crate::scalar::plan(digits, encode).map_err(|error| {
+    let mut plan = crate::scalar::plan(digits, encode).map_err(|error| {
         // A property of the load and not of the request: this tokenizer
         // cannot spell a digit, a point, a sign or a brace as one token, so
         // this model cannot answer a scalar at all.
         Refusal::new("digits_unnameable", format!("question {id:?}: {error}"))
     })?;
+    plan.schedule = offering(id, plan.schedule, no_value.as_ref())?;
     Ok(PreparedQuestion {
         id: id.to_owned(),
         kind: question.kind,
@@ -1645,7 +1776,9 @@ fn prepare_scalar(
         head: None,
         within: None,
         locate: None,
-        undetermined: None,
+        undetermined: no_value,
+        reasoning: None,
+        temperature: 1.0,
     })
 }
 
@@ -1655,11 +1788,15 @@ fn prepare_scalar(
 /// It declares no options — it forces the digit alphabet — so nothing here
 /// touches the answer alphabet, and `criteria` is refused rather than
 /// ignored: a caller who wrote one meant this to be a choice.
+///
+/// `no_value` is the undetermined option it offers at its first step (GitHub
+/// #1001), or `None` under `off`.
 fn prepare_program(
     id: &str,
     question: &Question,
     layout: crate::numbers::Layout,
     encode: Encoder<'_>,
+    no_value: Option<UndeterminedOption>,
 ) -> Result<PreparedQuestion, Refusal> {
     if question.criteria.is_some() {
         return Err(Refusal::new(
@@ -1681,12 +1818,13 @@ fn prepare_program(
             ),
         ));
     }
-    let plan = crate::numbers::plan(layout, digits, encode).map_err(|error| {
+    let mut plan = crate::numbers::plan(layout, digits, encode).map_err(|error| {
         // Every one of these is a property of the load, not of the request:
         // this tokenizer cannot spell a digit as one token, so this model
         // cannot answer a number at all.
         Refusal::new("digits_unnameable", format!("question {id:?}: {error}"))
     })?;
+    plan.schedule = offering(id, plan.schedule, no_value.as_ref())?;
     Ok(PreparedQuestion {
         id: id.to_owned(),
         kind: question.kind,
@@ -1699,8 +1837,27 @@ fn prepare_program(
         head: None,
         within: None,
         locate: None,
-        undetermined: None,
+        undetermined: no_value,
+        reasoning: None,
+        temperature: 1.0,
     })
+}
+
+/// `schedule`, its first step offering `no_value`'s token as "no value"
+/// (GitHub #1001): drawable under `answer`, measured alone under `hidden`;
+/// `schedule` itself under `off`. A token one of its steps permits cannot be
+/// told apart from that step's own, a property of the load, refused as one.
+fn offering(
+    id: &str,
+    schedule: ignis_core::constrained::Schedule,
+    no_value: Option<&UndeterminedOption>,
+) -> Result<ignis_core::constrained::Schedule, Refusal> {
+    match no_value {
+        None => Ok(schedule),
+        Some(option) => schedule
+            .offering_no_value(option.answer.id, option.setting == Undetermined::Answer)
+            .map_err(|error| Refusal::new("undetermined_unnameable", format!("question {id:?}: {error}"))),
+    }
 }
 
 /// Whether `instructions` says nothing at all — an empty string, an empty
@@ -1938,7 +2095,7 @@ pub fn messages_for(state: &Evidence, question: &PreparedQuestion) -> Vec<ChatMe
             ])
         }
     };
-    let instruction = question.prompt_kind().system_text(question.digits);
+    let instruction = system_text(question);
     match state {
         Evidence::Json(value) => {
             // One blank line between the instruction and the evidence: the
@@ -1968,6 +2125,35 @@ pub fn messages_for(state: &Evidence, question: &PreparedQuestion) -> Vec<ChatMe
                     tool_call_id: None,
                 },
             ]
+        }
+    }
+}
+
+/// The system text `question` is put under: its primitive's, and on a
+/// constrained decode that offers "no value" (GitHub #1001) a text that
+/// offers it too, so under `off` it is the primitive's own, byte for byte.
+///
+/// A `number` and a `scalar` say it inside their text, before the reply's
+/// form, with zero kept a number ([`crate::numbers::number_system_offering_no_value`],
+/// [`crate::scalar::scalar_system_offering_no_value`]); a `point` and a `box`
+/// after their text, the answer's object with [`NO_VALUE`] where its first
+/// number goes. Each in a sentence of its own, the same for every model: the
+/// undetermined option's wording (`decide.undetermined_wording`) describes one
+/// more option in a list, and a constrained decode lists none.
+fn system_text(question: &PreparedQuestion) -> String {
+    let kind = question.prompt_kind();
+    if question.undetermined.is_none() || !kind.is_constrained() {
+        return kind.system_text(question.digits);
+    }
+    match kind {
+        QuestionKind::Number => crate::numbers::number_system_offering_no_value(question.digits),
+        QuestionKind::Scalar => crate::scalar::scalar_system_offering_no_value(question.digits),
+        _ => {
+            let key = kind.layout().map_or("value", |layout| layout.axes[0].0);
+            format!(
+                "{} Or reply with {{\"{key}\":{NO_VALUE}}} if the evidence does not show what the instruction refers to.",
+                kind.system_text(question.digits)
+            )
         }
     }
 }
@@ -2075,18 +2261,49 @@ pub struct DecideResponse {
     /// The model that performed the evaluation.
     pub model: String,
     /// One answer per question, under the ids the caller chose.
-    pub answers: BTreeMap<String, Answer>,
-    /// Token usage. `output_tokens` is 0 — a decision generates nothing,
-    /// and saying otherwise would be the one lie this endpoint could tell
-    /// that nothing downstream would catch.
+    pub answers: BTreeMap<String, Answered>,
+    /// Token usage. `output_tokens` is 0 for a request of readouts — a
+    /// readout generates nothing, and saying otherwise would be the one lie
+    /// this endpoint could tell that nothing downstream would catch — and
+    /// counts what a constrained decode wrote and what a reasoned decision
+    /// reasoned (GitHub #1002).
     pub usage: Usage,
+}
+
+/// One question's answer as the response carries it (GitHub #1002): the
+/// answer, and the text of the reasoning that came before it when the
+/// request asked for it (`include_reasoning`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
+pub struct Answered {
+    #[serde(flatten)]
+    pub answer: Answer,
+    /// What the model reasoned before the answer was read, as written, its
+    /// `</think>` left out: chat completions' name for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// The prompt's cost, and the absence of any other.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct Usage {
+    /// Every prompt token the request was asked with: the questions' prompts,
+    /// and what the server fed after a reasoning — the close of one that
+    /// reached its limit and the answer's opening (GitHub #1002).
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// What of `output_tokens` the reasoned decisions reasoned (GitHub
+    /// #1002), as `/v1/responses` names it; absent when no question
+    /// reasoned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<OutputTokensDetails>,
+}
+
+/// [`Usage::output_tokens`] in parts (GitHub #1002).
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct OutputTokensDetails {
+    /// The tokens the reasoned questions reasoned, their `</think>`
+    /// included.
+    pub reasoning_tokens: u32,
 }
 
 /// One question's answer, or the error that stands in its place.
@@ -2146,23 +2363,43 @@ pub enum Answer {
     /// digit's place is not known until the point has been seen, so the run
     /// is parsed before it is weighted. A negative's sign counts in it, and
     /// `sign` is that draw in the trace (GitHub #670), absent on a positive.
+    ///
+    /// With the **undetermined option** (GitHub #1001) `undetermined` is the
+    /// share "no value" held at the first step. Under `answer` it may be
+    /// drawn: `value` is then `null`, and `text`, `uncertainty` and `digits`
+    /// are absent. The digits' probabilities are their shares of the digits
+    /// alone, as under `off`.
     Scalar {
-        value: f64,
-        text: String,
-        uncertainty: f64,
-        digits: Vec<crate::numbers::DigitDraw>,
+        value: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digits: Option<Vec<crate::numbers::DigitDraw>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sign: Option<crate::scalar::SignDraw>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// A whole number, read digit by digit (GitHub #242).
     ///
     /// `uncertainty` is in units of the number itself — not a 0-1 score —
     /// and `digits` is the trace it is computed from, so a caller can see
     /// *which* place the model is unsure about rather than only how much.
+    ///
+    /// With the **undetermined option** (GitHub #1001) `undetermined` is the
+    /// share "no value" held at the first digit. Under `answer` it may be
+    /// drawn: `number` is then `null`, with no `uncertainty` and no
+    /// `digits`. A count of things that are not there is 0, not `null`.
     Number {
-        number: u64,
-        uncertainty: f64,
-        digits: Vec<crate::numbers::DigitDraw>,
+        number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digits: Option<Vec<crate::numbers::DigitDraw>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// A position on the submitted image, in **its** pixels.
     ///
@@ -2192,17 +2429,26 @@ pub enum Answer {
     ///   `digits`.
     /// - **`chain`** — the digit chain: `uncertainty` from the digits'
     ///   distributions, and `digits` the trace it came from.
+    ///
+    /// With the **undetermined option** (GitHub #1001), on the chain alone,
+    /// `undetermined` is the share "no value" held at `x`'s first digit.
+    /// Under `answer` it may be drawn, nothing to point at: `pixels` is then
+    /// `null`, and `normalized`, `uncertainty` and `digits` are absent.
     Point {
         method: SpatialMethod,
-        pixels: BTreeMap<String, i64>,
-        normalized: BTreeMap<String, u64>,
-        uncertainty: BTreeMap<String, f64>,
+        pixels: Option<BTreeMap<String, i64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normalized: Option<BTreeMap<String, u64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<BTreeMap<String, f64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<HeadRegion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extent: Option<BTreeMap<String, i64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         digits: Option<BTreeMap<String, Vec<crate::numbers::DigitDraw>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// A bounding box on the submitted image: [`Answer::Point`]'s shape over
     /// `x0`, `y0`, `x1`, `y1`, with the `method` that produced it (GitHub
@@ -2214,17 +2460,24 @@ pub enum Answer {
     ///   for `x0` and `x1`, half its height for `y0` and `y1`) — the
     ///   reading's resolution inside the token (GitHub #264) — `region` the
     ///   pointing head's, and no `digits`.
-    /// - **`chain`** — the digit chain, with its `digits` trace.
+    /// - **`chain`** — the digit chain, with its `digits` trace; and with
+    ///   the undetermined option (GitHub #1001) its `undetermined` share at
+    ///   `x0`'s first digit, and under `answer` a `null` `pixels` when "no
+    ///   value" is drawn, as [`Answer::Point`]'s.
     #[serde(rename = "box")]
     Box {
         method: SpatialMethod,
-        pixels: BTreeMap<String, i64>,
-        normalized: BTreeMap<String, u64>,
-        uncertainty: BTreeMap<String, f64>,
+        pixels: Option<BTreeMap<String, i64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normalized: Option<BTreeMap<String, u64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<BTreeMap<String, f64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<HeadRegion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         digits: Option<BTreeMap<String, Vec<crate::numbers::DigitDraw>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// The segment of the `state` the instruction names (GitHub #275, #278):
     /// its index — the 0-based line of `split("\n")` for a string, the
@@ -2384,21 +2637,22 @@ pub fn head_answer_for(
             let e = anchored.extent;
             Answer::Box {
                 method: SpatialMethod::Head,
-                pixels: corners([
+                pixels: Some(corners([
                     in_pixels(e.x0, width),
                     in_pixels(e.y0, height),
                     in_pixels(e.x1, width),
                     in_pixels(e.y1, height),
-                ]),
-                normalized: corners([
+                ])),
+                normalized: Some(corners([
                     on_scale(e.x0, width),
                     on_scale(e.y0, height),
                     on_scale(e.x1, width),
                     on_scale(e.y1, height),
-                ]),
-                uncertainty: corners([sub_w, sub_h, sub_w, sub_h]),
+                ])),
+                uncertainty: Some(corners([sub_w, sub_h, sub_w, sub_h])),
                 region,
                 digits: None,
+                undetermined: None,
             }
         }
         (QuestionKind::Box, None) => malformed(),
@@ -2407,9 +2661,9 @@ pub fn head_answer_for(
             let (x, y) = anchored.point();
             Answer::Point {
                 method: SpatialMethod::Head,
-                pixels: axes([("x", in_pixels(x, width)), ("y", in_pixels(y, height))]),
-                normalized: axes([("x", on_scale(x, width)), ("y", on_scale(y, height))]),
-                uncertainty: axes([("x", sub_w), ("y", sub_h)]),
+                pixels: Some(axes([("x", in_pixels(x, width)), ("y", in_pixels(y, height))])),
+                normalized: Some(axes([("x", on_scale(x, width)), ("y", on_scale(y, height))])),
+                uncertainty: Some(axes([("x", sub_w), ("y", sub_h)])),
                 region,
                 extent: Some(corners([
                     in_pixels(e.x0, width),
@@ -2418,6 +2672,7 @@ pub fn head_answer_for(
                     in_pixels(e.y1, height),
                 ])),
                 digits: None,
+                undetermined: None,
             }
         }
         (_, None) => {
@@ -2425,12 +2680,13 @@ pub fn head_answer_for(
             let (nx, ny) = reading.normalized(scale);
             Answer::Point {
                 method: SpatialMethod::Head,
-                pixels: axes([("x", x.round() as i64), ("y", y.round() as i64)]),
-                normalized: axes([("x", nx), ("y", ny)]),
-                uncertainty: axes([("x", cell_w), ("y", cell_h)]),
+                pixels: Some(axes([("x", x.round() as i64), ("y", y.round() as i64)])),
+                normalized: Some(axes([("x", nx), ("y", ny)])),
+                uncertainty: Some(axes([("x", cell_w), ("y", cell_h)])),
                 region,
                 extent: None,
                 digits: None,
+                undetermined: None,
             }
         }
     }
@@ -2452,6 +2708,28 @@ pub fn constrained_answer_for(
     drawn: &[ignis_core::constrained::Draw],
     pixels: Option<(u32, u32)>,
 ) -> Answer {
+    // GitHub #1001: "no value"'s share at the first step, on a question that
+    // offered it. Drawn, under `answer`, the run ends on it with no value;
+    // not drawn, the first draw's share is read among the digits alone, as
+    // under `off` and `hidden`.
+    let (undetermined, drawn) = match (&question.undetermined, drawn.first()) {
+        (Some(option), Some(first)) => {
+            let Some(share) = first.measured else {
+                return failed("no_value_unread", "the run's first step offered \"no value\", and its share did not come back".to_owned());
+            };
+            let share = f64::from(share);
+            if first.token == option.answer.id {
+                return no_value_answer(question, share);
+            }
+            let mut drawn = drawn.to_vec();
+            if option.setting == Undetermined::Answer && share < 1.0 {
+                drawn[0].probability = (f64::from(drawn[0].probability) / (1.0 - share)).min(1.0) as f32;
+            }
+            (Some(share), std::borrow::Cow::Owned(drawn))
+        }
+        _ => (None, std::borrow::Cow::Borrowed(drawn)),
+    };
+    let drawn = drawn.as_ref();
     if question.kind == QuestionKind::Scalar {
         let Some(plan) = &question.scalar else {
             return failed("not_a_program", "this scalar question carries no plan".to_owned());
@@ -2463,11 +2741,12 @@ pub fn constrained_answer_for(
         // last token.
         return match crate::scalar::read(plan, drawn) {
             Ok(reading) => Answer::Scalar {
-                value: reading.value,
-                text: reading.text,
-                uncertainty: reading.uncertainty,
-                digits: reading.digits,
+                value: Some(reading.value),
+                text: Some(reading.text),
+                uncertainty: Some(reading.uncertainty),
+                digits: Some(reading.digits),
                 sign: reading.sign,
+                undetermined,
             },
             Err(crate::scalar::ReadError::OffAlphabet) => {
                 failed("run_off_alphabet", crate::scalar::ReadError::OffAlphabet.to_string())
@@ -2511,9 +2790,10 @@ pub fn constrained_answer_for(
     if question.kind == QuestionKind::Number {
         let reading = &readings["value"];
         return Answer::Number {
-            number: reading.value,
-            uncertainty: reading.sigma,
-            digits: reading.digits.clone(),
+            number: Some(reading.value),
+            uncertainty: Some(reading.sigma),
+            digits: Some(reading.digits.clone()),
+            undetermined,
         };
     }
     debug_assert!(
@@ -2538,21 +2818,55 @@ pub fn constrained_answer_for(
     match question.kind {
         QuestionKind::Box => Answer::Box {
             method: SpatialMethod::Chain,
-            pixels: in_pixels,
-            normalized,
-            uncertainty,
+            pixels: Some(in_pixels),
+            normalized: Some(normalized),
+            uncertainty: Some(uncertainty),
             region: None,
             digits: Some(digits),
+            undetermined,
         },
         _ => Answer::Point {
             method: SpatialMethod::Chain,
-            pixels: in_pixels,
-            normalized,
-            uncertainty,
+            pixels: Some(in_pixels),
+            normalized: Some(normalized),
+            uncertainty: Some(uncertainty),
             region: None,
             extent: None,
             digits: Some(digits),
+            undetermined,
         },
+    }
+}
+
+/// The answer of a constrained decode that drew **"no value"** (GitHub
+/// #1001), at `share`: its value `null` — no number, no scalar, nothing to
+/// point at — and the reading's fields left out.
+fn no_value_answer(question: &PreparedQuestion, share: f64) -> Answer {
+    let undetermined = Some(share);
+    match question.kind {
+        QuestionKind::Scalar => {
+            Answer::Scalar { value: None, text: None, uncertainty: None, digits: None, sign: None, undetermined }
+        }
+        QuestionKind::Point => Answer::Point {
+            method: SpatialMethod::Chain,
+            pixels: None,
+            normalized: None,
+            uncertainty: None,
+            region: None,
+            extent: None,
+            digits: None,
+            undetermined,
+        },
+        QuestionKind::Box => Answer::Box {
+            method: SpatialMethod::Chain,
+            pixels: None,
+            normalized: None,
+            uncertainty: None,
+            region: None,
+            digits: None,
+            undetermined,
+        },
+        _ => Answer::Number { number: None, uncertainty: None, digits: None, undetermined },
     }
 }
 
@@ -2564,7 +2878,7 @@ pub fn constrained_answer_for(
 /// and the last one is the option's share. Under `hidden` the winner is the
 /// declared options' alone; under `answer` the option may win a `choice`.
 pub fn answer_for(question: &PreparedQuestion, readout: &Readout) -> Answer {
-    let probabilities = readout.probabilities();
+    let probabilities = readout.probabilities_at(question.temperature);
     let declared = question.options.len().min(probabilities.len());
     let (shares, undetermined) = match &question.undetermined {
         Some(_) => (&probabilities[..declared], probabilities.get(declared).copied()),
@@ -2715,7 +3029,7 @@ pub fn score_confidence(probabilities: &[f64]) -> f64 {
     tag = "decide",
     operation_id = "decide",
     summary = "A typed decision, read rather than generated",
-    description = "Evaluates `state` against typed `questions` and answers each one from the model's own readout at a single position (ADR 0034): the decision is read out of the forward pass, not generated, so `usage.output_tokens` is 0 for the readout kinds.
+    description = "Evaluates `state` against typed `questions` and answers each one from the model's own readout at a single position (ADR 0034): the decision is read out of the forward pass, not generated, so `usage.output_tokens` is 0 for the readout kinds unless they reason first (`reasoning_effort`).
 
 Eight primitives. Read at one position: `noul` (yes/no, answered with the probability of yes), `choice` (one option from a declared set, with the distribution over all of them) and `score` (a probability-weighted value across ordered levels, which can land between them). Generated a digit at a time under a constrained decode: `number`, `point` and `box` -- the last two in the submitted image's own pixels -- and `scalar`, which closes its own object as soon as the number is complete, so `digits` is a ceiling the caller can leave out and the answer may have a decimal part. Read from attention: `locate`.
 
@@ -2725,11 +3039,11 @@ A `point` is answered **in one pass** by default (ADR 0038): the prefill that fo
 
 A `box` answers with the digit chain unless it asks for `\"method\": \"head\"`: the same extent, read in the same one pass, in the same pixels and 0-999 scale as the chain's, with one image token of `uncertainty` per edge and no `digits`. A load without a head set refuses a head `box`. Every point and box answer names its `method`.
 
-`undetermined`, on the request and on a question (the question's wins, the server's `decide.undetermined` when neither says), offers a `noul`, `choice` or `score` one more option, standing for \"the evidence does not settle this\" (its wording is `decide.undetermined_wording`), with an answer token of its own. `hidden`: it takes its share and never wins, so the declared options' `probabilities` are shares of the whole and sum to less than 1, and the answer carries the option's share as `undetermined`. `answer`: as `hidden`, and it may win, so a `choice` comes back with `choice: null`. `off`: the decision, prompt and answer, is the one served before the option existed, byte for byte. A `score`'s value and confidence are computed on its levels alone. A `locate` keeps its own not-found and refuses the field; `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` is refused for now (`undetermined_not_served`).
+`undetermined`, on the request and on a question (the question's wins, the server's `decide.undetermined`, `hidden` unless configured, when neither says), offers a `noul`, `choice` or `score` one more option, standing for \"the evidence does not settle this\" (its wording is `decide.undetermined_wording`), with an answer token of its own. `hidden`: it takes its share and never wins, so the declared options' `probabilities` are shares of the whole and sum to less than 1, and the answer carries the option's share as `undetermined`. `answer`: as `hidden`, and it may win, so a `choice` comes back with `choice: null`. `off`: the decision, prompt and answer, is the one served before the option existed, byte for byte. A `score`'s value and confidence are computed on its levels alone. A `number`, a `scalar`, and a `point` or `box` by the digit chain offer it as \"no value\" at their first step, `null` in the answer's own object: the share that step gives it is the answer's `undetermined`; under `hidden` the value is drawn from the digits all the same, and under `answer` \"no value\" may be drawn and the answer's value is then `null` (`number`, `value`, `pixels`). Zero stays a number. A `locate` keeps its own not-found and refuses the field, as a `point` or `box` the heads answer refuses it; the request's and the server's pass both by. A model whose tokenizer does not spell `null` as one token refuses it asked of a constrained decode (`undetermined_unnameable`).
 
 Every fault a caller can commit refuses the whole request with a 422 before the first submit: a caller never pays a prefill for nineteen good questions and a refusal on the twentieth. Only an engine fault lands per-answer, as an `error` answer beside its siblings.
 
-Thinking is refused rather than ignored: a decision's prompt ends exactly where its answer is read, and a thinking prompt would put an open reasoning block at that position.
+`reasoning_effort`, on the request and on a question (the question's wins; `none` when neither says, whatever the server's thinking defaults for chat), asks for a **reasoned decision**: the question's model writes a reasoning first, at that effort, in a request of its own that holds a lane while it writes, and its answer is then read exactly as an unreasoned one is, at the position after the reasoning's close and the answer's opening -- from the logits for a `noul`, `choice` or `score`, under the forced opening and its schedule for a `number`, `scalar` or a `point` or `box` by the chain -- never parsed from the text. The values are the ones chat completions takes for the loaded model, rounded to one its template takes as there. A reasoning still open at `decide.thinking_budget` tokens is closed for the model, with the close chat completions forces at a thinking budget, and read all the same. Each question reasons on its own. The reasoning's tokens are in `usage.output_tokens` and `usage.output_tokens_details.reasoning_tokens`, the tokens the server fed after it in `usage.input_tokens`, and its text comes back as each answer's `reasoning_content` when `include_reasoning` is `true`. A `locate`, and a `point` or `box` answered by the heads, refuse an effort for now (`reasoning_not_served`). `enable_thinking: true`, or thinking turned on through `chat_template_kwargs`, is refused rather than ignored (`thinking_unsupported`): a decision's prompt ends exactly where its answer is read, and only `reasoning_effort` closes a reasoning before that position.
 
 `model` is read as on chat completions: another model the server lists (`--switch-known-models`) switches the server to it before the decision is evaluated, unless `--switch-allow-implicit false` -- so naming the 27B on a Qwen3.8-Flash-Next load, which serves no `/v1/decide`, moves the server back to the model that does. During the switch every other request is refused `503 model_switching`; a switch that does not land refuses the decision `model_switch_failed`.
 
@@ -2739,18 +3053,19 @@ Thinking is refused rather than ignored: a decision's prompt ends exactly where 
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
         (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`): Qwen3.8-Flash-Next has no readouts.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
-        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` (`undetermined_not_served`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
+        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` or on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `locate` or on a `point` or `box` answered by the heads (`reasoning_not_served`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
         (status = 409, description = "The model that would serve the decision is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`).", body = crate::api::ApiError),
         (status = 503, description = "The engine is at capacity and the request was not admitted; or a model switch is under way (`model_switching`, with `Retry-After`); or the model was unloaded, while idle or on request, and loading it again failed (`model_load_failed`); or the server began to stop while the request waited for a switch or a load (`server_stopping`, with `Retry-After`).", body = crate::api::ApiError),
     ),
     // Spec #656: the connector's `decide`, whose input is `state` and
-    // `questions` (and, GitHub #998, `undetermined`): no `model`, so a call
-    // never switches the server, and no thinking field. Its call sends them
-    // as the harness wrote them (`crate::connector::decide`).
+    // `questions` (and, GitHub #998, `undetermined`; GitHub #1002,
+    // `reasoning_effort` and `include_reasoning`): no `model`, so a call
+    // never switches the server, and no other thinking field. Its call sends
+    // them as the harness wrote them (`crate::connector::decide`).
     extensions(("x-ignis-tool" = json!({
         "name": crate::connector::decide::TOOL,
-        "description": "Use it to classify or judge content: typed questions about it (yes/no, a choice, a score, a number) answered by reading the model, not by generating. Served by the 27B and Qwen4-35B-A3B: on Flash-Next the server answers model_unsupported.",
+        "description": "Use it to classify or judge content: typed questions about it (yes/no, a choice, a score, a number) answered by reading the model, not by generating, or after a short reasoning when asked (reasoning_effort). Served by the 27B and Qwen4-35B-A3B: on Flash-Next the server answers model_unsupported.",
         "read_only": false,
         "destructive": false,
         "input": {
@@ -2766,12 +3081,15 @@ Thinking is refused rather than ignored: a decision's prompt ends exactly where 
                             "type": { "type": "string", "enum": ["noul", "choice", "score", "number", "scalar", "point", "box", "locate"], "description": "noul: yes or no, answered with the probability of yes; choice: one option; score: a level." },
                             "instructions": { "description": "What to decide." },
                             "criteria": { "description": "A choice's options as {\"name\": \"meaning\"}, in order; a score's levels as a list, low to high; a noul's {\"true\": …, \"false\": …}." },
-                            "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "This question's undetermined option, over the call's: noul, choice and score only." },
+                            "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "This question's undetermined option, over the call's: noul, choice and score, and number, scalar, point and box by the digit chain (no value, null); not a locate." },
+                            "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "This question's reasoning, over the call's: none reads it without one." },
                         },
                         "required": ["type", "instructions"],
                     },
                 },
-                "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "One more option, \"the evidence does not settle this\": hidden takes its share and never wins (the answer's undetermined), answer may win (a choice of null), off is none. The server's default when left out." },
+                "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "One more option, \"the evidence does not settle this\": hidden takes its share and never wins (the answer's undetermined), answer may win (a choice, number, scalar value or point of null), off is none. The server's default, hidden unless configured, when left out." },
+                "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Reason before each answer is read, at this effort: about a hundred tokens a question on Qwen4-35B-A3B and two hundred on the 27B, for an answer that needs an inference. none (the default) reads it at once." },
+                "include_reasoning": { "type": "boolean", "description": "Return each reasoned answer's reasoning as its reasoning_content." },
             },
             "required": ["state", "questions"],
             "additionalProperties": false,
@@ -2891,7 +3209,7 @@ async fn serve(
     request: DecideRequest,
 ) -> Result<DecideResponse, Refusal> {
     let started = std::time::Instant::now();
-    refuse_thinking(server, &request)?;
+    let effort = refuse_thinking(server, &request)?;
     // The tokenizer, for any constrained question's forced alphabet (GitHub
     // #242). A load with no real tokenizer answers `None` and the question
     // is refused, rather than forcing ids this server invented.
@@ -2903,6 +3221,8 @@ async fn serve(
         request: request.undetermined.as_deref(),
         default: live.decide.undetermined,
         wording: &live.decide.undetermined_wording,
+        // GitHub #1001: the "no value" this load checked it can spell.
+        no_value: server.active().no_value,
     };
     let prepared = prepare_with(
         &request.questions,
@@ -2911,6 +3231,15 @@ async fn serve(
         server.active().calibration,
         &undetermined,
     )?;
+    // GitHub #1004: every question read at this model's temperature.
+    let temperature = server.active().decision_temperature;
+    let mut prepared: Vec<PreparedQuestion> =
+        prepared.into_iter().map(|question| PreparedQuestion { temperature, ..question }).collect();
+    // GitHub #1002: the effort each question reasons at, if any.
+    let capabilities = server.active().template.thinking_capabilities();
+    for (question, (id, asked)) in prepared.iter_mut().zip(request.questions.entries()) {
+        question.reasoning = reasoning_for(id, asked, question, effort, &capabilities)?;
+    }
     let evidence = Evidence::read(&request.state);
     let markers = reuse_markers(&evidence)?;
     // An image `state` on a load that cannot take images is a refusal, not
@@ -3059,6 +3388,9 @@ async fn serve(
     // until the handler is done, answered or dropped, so a fan-out's head
     // never outlives the fan-out.
     let _fan_out = place_reuse_boundaries(server, &evidence, &markers, &mut main_rendered);
+    // GitHub #1002: and where each reasoned question's reasoning prompt is
+    // kept, for the prompt its answer is read at, which begins with it.
+    let _reasoned = keep_reasoning_prompts(server, &mut main_rendered);
 
     let mut input_tokens = main_rendered
         .iter()
@@ -3131,6 +3463,8 @@ async fn serve(
     // Every question's answer: its own reply, or — for a `locate` — its rows
     // read against its baseline's (GitHub #275), or its shortlist's (#278).
     let mut answers = BTreeMap::new();
+    // GitHub #1002: what each reasoned question reasoned, by its id.
+    let mut reasonings: BTreeMap<String, Reasoning> = BTreeMap::new();
     for (slot, question) in prepared.iter().enumerate() {
         if let Some((answer, summary)) = shortlisted.remove(&slot) {
             record_locate(server, question, &answer, Some(&summary), auto_ms[slot]);
@@ -3140,6 +3474,10 @@ async fn serve(
         let reply = replies[slot].take().expect("every question was asked");
         let answer = match (reply, &plans[slot], locate) {
             (Reply::Answer(answer), _, _) => answer,
+            (Reply::Reasoned(answer, reasoning), _, _) => {
+                reasonings.insert(question.id.clone(), reasoning);
+                answer
+            }
             (Reply::Rows(asked), Some(plan), Some(calibration)) => {
                 let baseline = match replies.get(asked_questions + plan.baseline) {
                     Some(Some(Reply::Rows(rows))) => rows.clone(),
@@ -3168,8 +3506,23 @@ async fn serve(
         };
         answers.insert(question.id.clone(), answer);
     }
-    log_decision(&prepared, &answers, class, input_tokens, started);
-    let output_tokens = generated(&prepared, &answers);
+    // GitHub #1002: a reasoning's tokens are the model's, and what the server
+    // fed after it — a close, the answer's opening — is prompt.
+    let reasoned = reasonings.values().fold(0u32, |total, reasoning| total.saturating_add(reasoning.written));
+    input_tokens = reasonings.values().fold(input_tokens, |total, reasoning| total.saturating_add(reasoning.fed));
+    let output_tokens = generated(&prepared, &answers).saturating_add(reasoned);
+    log_decision(&prepared, &answers, class, input_tokens, output_tokens, started);
+    let details = (!reasonings.is_empty()).then_some(OutputTokensDetails { reasoning_tokens: reasoned });
+    let answers = answers
+        .into_iter()
+        .map(|(id, answer)| {
+            let reasoning_content = reasonings
+                .remove(&id)
+                .filter(|_| request.include_reasoning)
+                .map(|reasoning| reasoning.text);
+            (id, Answered { answer, reasoning_content })
+        })
+        .collect();
     Ok(DecideResponse {
         // The model that *performed* the evaluation, which is the one the
         // engine resolved — not the string the caller sent.
@@ -3187,6 +3540,7 @@ async fn serve(
             // and the throughput panels, which a constrained decode *does* move, would
             // disagree with the usage a caller was billed by.
             output_tokens,
+            output_tokens_details: details,
         },
     })
 }
@@ -3339,8 +3693,13 @@ fn generated(prepared: &[PreparedQuestion], answers: &BTreeMap<String, Answer>) 
             // happen — a scalar answer comes from a scalar plan — and a
             // fallback would make it bill like an at-cap run instead of
             // being visible.
+            // GitHub #1001: a run that drew "no value" ended on it, one token.
+            Some(Answer::Number { number: None, .. })
+            | Some(Answer::Scalar { value: None, .. })
+            | Some(Answer::Point { pixels: None, .. })
+            | Some(Answer::Box { pixels: None, .. }) => Some(1),
             Some(Answer::Scalar { text, .. }) => question.scalar.as_ref().map(|plan| {
-                let written = text.chars().count();
+                let written = text.as_deref().map_or(0, |text| text.chars().count());
                 written + usize::from(written < plan.schedule.len())
             }),
             // GitHub #260, #263: a head point or box is answered by its
@@ -3383,6 +3742,7 @@ fn log_decision(
     answers: &BTreeMap<String, Answer>,
     class: ignis_core::types::RequestClass,
     input_tokens: u32,
+    output_tokens: u32,
     started: std::time::Instant,
 ) {
     let mut types: Vec<&str> = Vec::with_capacity(3);
@@ -3412,45 +3772,146 @@ fn log_decision(
         answered = prepared.len() - errors,
         errors,
         input_tokens,
-        output_tokens = 0,
+        output_tokens,
         duration_ms = started.elapsed().as_millis() as u64,
         "decide request done"
     );
 }
 
-/// Refuse a request that asked for thinking, in any of the shapes this
-/// server reads it in.
+/// Refuse a request that turned thinking on by any field but its
+/// `reasoning_effort`, in any of the shapes this server reads it in, and
+/// read the request's `reasoning_effort` (GitHub #1002): the effort its
+/// questions reason at unless one names its own.
 ///
-/// Resolved rather than pattern-matched, so `reasoning_effort` — which
-/// *implies* thinking (`thinking.rs`) — is caught by the same rule as the
-/// field that says so outright. The defaults handed in are the decision's
-/// own, not the server's: a request that mentioned nothing must resolve to
+/// Resolved rather than pattern-matched, so an effort inside
+/// `chat_template_kwargs` — which *implies* thinking (`thinking.rs`) — is
+/// caught by the same rule as the field that says so outright, and an
+/// `enable_thinking: false` beside an effort is the conflict chat
+/// completions refuses. The defaults handed in are the decision's own, not
+/// the server's: a request that mentioned nothing must resolve to
 /// thinking-off whatever `--model-enable-thinking` an operator set for chat.
-fn refuse_thinking(server: &crate::Server, request: &DecideRequest) -> Result<(), Refusal> {
-    let fields = crate::thinking::ThinkingRequestFields {
-        enable_thinking: request.enable_thinking.as_ref(),
-        reasoning_effort: request.reasoning_effort.as_ref(),
-        preserve_thinking: request.preserve_thinking.as_ref(),
-        chat_template_kwargs: request.chat_template_kwargs.as_ref(),
+fn refuse_thinking(
+    server: &crate::Server,
+    request: &DecideRequest,
+) -> Result<Option<crate::thinking::ReasoningEffort>, Refusal> {
+    use crate::thinking::{ThinkingError, ThinkingRequestFields};
+    let effort = match &request.reasoning_effort {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(text)) => Some(parse_effort(text, "the request")?),
+        Some(other) => {
+            return Err(Refusal::new(
+                "reasoning_effort_unknown",
+                format!("the request's `reasoning_effort` is {other}; {}", effort_values()),
+            ));
+        }
     };
     let defaults = crate::thinking::ThinkingDefaults {
         enable_thinking: false,
         reasoning_effort: None,
     };
-    let resolved = crate::thinking::resolve(fields, &defaults, &server.active().template.thinking_capabilities())
+    let capabilities = server.active().template.thinking_capabilities();
+    let fields = |reasoning_effort| ThinkingRequestFields {
+        enable_thinking: request.enable_thinking.as_ref(),
+        reasoning_effort,
+        preserve_thinking: request.preserve_thinking.as_ref(),
+        chat_template_kwargs: request.chat_template_kwargs.as_ref(),
+    };
+    // What the fields say together, for its validation alone: whether the
+    // loaded template takes the effort is each question's to ask.
+    if let Err(ThinkingError::Validation(message)) =
+        crate::thinking::resolve(fields(request.reasoning_effort.as_ref()), &defaults, &capabilities)
+    {
+        return Err(Refusal::new("malformed_request", message));
+    }
+    let resolved = crate::thinking::resolve(fields(None), &defaults, &capabilities)
         .map_err(|error| match error {
-            crate::thinking::ThinkingError::Validation(message)
-            | crate::thinking::ThinkingError::Capability(message) => {
+            ThinkingError::Validation(message)
+            | ThinkingError::Capability(message) => {
                 Refusal::new("malformed_request", message)
             }
         })?;
     if resolved.enable_thinking {
         return Err(Refusal::new(
             "thinking_unsupported",
-            "a decision reads one position and generates nothing, so thinking cannot be honoured; omit `enable_thinking` and `reasoning_effort` or turn them off",
+            "`enable_thinking` and `chat_template_kwargs` cannot turn thinking on for a decision, whose answer is read at one position; ask for a reasoned decision with `reasoning_effort`, which closes the reasoning before that position",
         ));
     }
-    Ok(())
+    Ok(effort)
+}
+
+/// The `reasoning_effort` values, as a refusal lists them.
+fn effort_values() -> String {
+    let values: Vec<String> =
+        crate::thinking::ReasoningEffort::ALL.iter().map(|effort| format!("{:?}", effort.as_str())).collect();
+    format!("the accepted values are {}", values.join(", "))
+}
+
+/// `text` as an effort, `whose` named in the refusal of one this endpoint
+/// does not know (GitHub #1002). `off`, Qwen4-35B-A3B's word, is `none`.
+fn parse_effort(text: &str, whose: &str) -> Result<crate::thinking::ReasoningEffort, Refusal> {
+    crate::thinking::ReasoningEffort::parse(text).ok_or_else(|| {
+        Refusal::new(
+            "reasoning_effort_unknown",
+            format!("{whose} asks for reasoning_effort {text:?}; {}", effort_values()),
+        )
+    })
+}
+
+/// The effort question `question`, under id `id`, reasons at before its
+/// answer is read (GitHub #1002), as the loaded template takes it: its own
+/// `reasoning_effort`, else the request's, else none — never the server's
+/// chat default. `None` is a decision read as before.
+///
+/// Refused where it cannot be honoured: an effort this endpoint does not
+/// know (`reasoning_effort_unknown`), a template that takes no effort
+/// (`reasoning_effort_unsupported`, chat completions' code), and — for now —
+/// a `locate` and a `point` or `box` answered by the heads, which read
+/// attention rather than an answer's logits and were measured right after
+/// the question (`reasoning_not_served`).
+fn reasoning_for(
+    id: &str,
+    asked: &Question,
+    question: &PreparedQuestion,
+    request: Option<crate::thinking::ReasoningEffort>,
+    capabilities: &crate::thinking::ThinkingCapabilities,
+) -> Result<Option<crate::thinking::ReasoningEffort>, Refusal> {
+    use crate::thinking::ReasoningEffort;
+    let own = asked
+        .reasoning_effort
+        .as_deref()
+        .map(|text| parse_effort(text, &format!("question {id:?}")))
+        .transpose()?;
+    let effort = match own.or(request) {
+        None | Some(ReasoningEffort::None) => return Ok(None),
+        Some(effort) => effort,
+    };
+    // GitHub #1003 lifts this where the measurement allows it.
+    let unserved = match (question.kind, question.head) {
+        (QuestionKind::Locate, _) => Some(("a locate".to_owned(), "")),
+        (kind, Some(_)) => Some((
+            format!("a {} answered by the heads", kind.primitive().label()),
+            ", or ask it with \"method\": \"chain\"",
+        )),
+        _ => None,
+    };
+    if let Some((what, chain)) = unserved {
+        return Err(Refusal::new(
+            "reasoning_not_served",
+            format!(
+                "question {id:?} is {what}: a reasoning before it is not served yet, so reasoning_effort {:?} cannot be honoured; write \"reasoning_effort\": \"none\" on the question{chain}",
+                effort.as_str()
+            ),
+        ));
+    }
+    crate::thinking::honoured_effort(effort, capabilities).map(Some).ok_or_else(|| {
+        Refusal::new(
+            "reasoning_effort_unsupported",
+            format!(
+                "question {id:?} asks for reasoning_effort {:?}, and the loaded template takes no reasoning effort",
+                effort.as_str()
+            ),
+        )
+    })
 }
 
 /// One question's prompt, rendered and ready to submit.
@@ -3471,6 +3932,71 @@ struct Rendered {
     /// heads' maps can be read over (GitHub #260). `None` for every question
     /// the engine is asked.
     answered: Option<Answer>,
+    /// A reasoned question's read (GitHub #1002): `input` is then the prompt
+    /// its reasoning is written after, and this the rest. `None` for every
+    /// question read as before.
+    reasoned: Option<Reasoned>,
+}
+
+/// What a reasoned question is read with once it has reasoned (GitHub
+/// #1002): the decision it would be asked unreasoned, and the tokens that go
+/// between its reasoning and the position its answer is read at.
+struct Reasoned {
+    /// The question's unreasoned request: its answer tokens or its schedule,
+    /// its decode parameters. Its prompt is replaced by the reasoning's.
+    read: ignis_core::types::RequestInput,
+    /// What the unreasoned prompt has after its `</think>`: the answer's
+    /// opening, a constrained decode's forced prefix included.
+    opening: Vec<TokenId>,
+    /// The close a reasoning that reached its limit is given, up to its
+    /// `</think>`: the model's own way to close one
+    /// ([`crate::template::TemplateProvider::thinking_close_text`]).
+    close: Vec<TokenId>,
+    /// The `</think>` a reasoning closes on.
+    think_end: TokenId,
+}
+
+impl Reasoned {
+    /// The request this question is read with after its reasoning, `asked`
+    /// the prompt it was written after and `written` what the model wrote,
+    /// `closed` when it closed the reasoning itself: that prompt, the
+    /// reasoning, the close when the model did not write one, and the
+    /// answer's opening. Beside it, how many of those tokens the server fed.
+    /// `None` for a prompt whose positions cannot be extended (one ending
+    /// inside an image, which no template renders).
+    fn read_after(
+        &self,
+        asked: &ignis_core::types::RequestInput,
+        written: &[TokenId],
+        closed: bool,
+    ) -> Option<(ignis_core::types::RequestInput, u32)> {
+        let close: &[TokenId] = if closed { &[] } else { &self.close };
+        let mut tokens = asked.tokens.clone();
+        tokens.extend_from_slice(written);
+        tokens.extend_from_slice(close);
+        tokens.extend_from_slice(&self.opening);
+        let added = tokens.len() - asked.tokens.len();
+        let multimodal = match &asked.multimodal {
+            None => None,
+            Some(multimodal) => {
+                let mut multimodal = multimodal.clone();
+                if !std::sync::Arc::make_mut(&mut multimodal).append_text(added) {
+                    return None;
+                }
+                Some(multimodal)
+            }
+        };
+        let read = ignis_core::types::RequestInput {
+            tokens,
+            multimodal,
+            opener_tokens: asked.opener_tokens,
+            user_turn_tokens: asked.user_turn_tokens,
+            system_block_tokens: asked.system_block_tokens,
+            reuse_boundaries: Vec::new(),
+            ..self.read.clone()
+        };
+        Some((read, u32::try_from(close.len() + self.opening.len()).unwrap_or(u32::MAX)))
+    }
 }
 
 /// Build one question's prompt. Refuses the whole request on failure: a
@@ -3491,10 +4017,22 @@ async fn render(
         enable_thinking: false,
         ..crate::thinking::ThinkingOptions::default()
     };
-    let params = ignis_core::types::DecodeParams::default();
+    // GitHub #1004: a constrained decode's digits are read at the question's
+    // temperature; a readout's shares are tempered where they are computed
+    // (`answer_for`), and this is unread there.
+    let params = ignis_core::types::DecodeParams {
+        permitted_temperature: question.temperature as f32,
+        ..ignis_core::types::DecodeParams::default()
+    };
     let structure = match part_ends {
         true => crate::api::Structure::PartEnds,
         false => crate::api::Structure::Tokens,
+    };
+    // GitHub #1002: a reasoned question is asked with its reasoning's prompt,
+    // so that is the one its state's part ends are counted in.
+    let (structure, reasoning_structure) = match question.reasoning {
+        None => (structure, crate::api::Structure::Tokens),
+        Some(_) => (crate::api::Structure::Tokens, structure),
     };
     let crate::api::PreparedRequest { mut input, model, mut prompt_tokens, media, part_ends, .. } =
         crate::api::prepare_decision_request(server, model, &messages, params, &thinking, structure)
@@ -3578,12 +4116,89 @@ async fn render(
                         }
                         Err(answer) => (None, Some(answer)),
                     };
-                    return Ok(Rendered { input, model, prompt_tokens, media, grid, part_ends, answered });
+                    return Ok(Rendered { input, model, prompt_tokens, media, grid, part_ends, answered, reasoned: None });
                 }
             }
         }
     }
-    Ok(Rendered { input, model, prompt_tokens, media, grid: None, part_ends, answered: None })
+    let read = Rendered { input, model, prompt_tokens, media, grid: None, part_ends, answered: None, reasoned: None };
+    match question.reasoning {
+        None => Ok(read),
+        Some(effort) => reasoned(server, &messages, question, effort, read, reasoning_structure).await,
+    }
+}
+
+/// A reasoned question's prompt (GitHub #1002): the prompt its reasoning is
+/// written after — its messages under thinking at `effort` — and `read`, its
+/// unreasoned render, for what is read once the reasoning has closed.
+///
+/// Refused when the loaded template cannot say where a reasoning ends or
+/// what follows it (`reasoning_effort_unsupported`), and when the prompt
+/// with a reasoning at its limit, its close and the answer's opening would
+/// not fit the context (`context_exceeded`).
+async fn reasoned(
+    server: &crate::Server,
+    messages: &[ChatMessage],
+    question: &PreparedQuestion,
+    effort: crate::thinking::ReasoningEffort,
+    read: Rendered,
+    structure: crate::api::Structure,
+) -> Result<Rendered, Refusal> {
+    let template = &server.active().template;
+    let unsupported = |why: &str| {
+        Refusal::new(
+            "reasoning_effort_unsupported",
+            format!("question {:?} asks for a reasoning, and {why}", question.id),
+        )
+    };
+    let think_end = match template.encode_literal(crate::thinking::THINK_END_TEXT).as_deref() {
+        Some(&[think_end]) => think_end,
+        _ => return Err(unsupported("the loaded tokenizer has no one token that ends a reasoning")),
+    };
+    // What follows the `</think>` the unreasoned prompt closes its empty
+    // reasoning with is what follows a reasoning's: the answer is read after
+    // the same tokens either way.
+    let Some(at) = read.input.tokens.iter().rposition(|&token| token == think_end) else {
+        return Err(unsupported("the loaded template puts no closed reasoning before a decision's answer"));
+    };
+    let opening = read.input.tokens[at + 1..].to_vec();
+    let close = template.encode_literal(template.thinking_close_text()).unwrap_or_default();
+    let Some(end) = close.iter().position(|&token| token == think_end) else {
+        return Err(unsupported("the loaded template's close does not end a reasoning"));
+    };
+    let close = close[..=end].to_vec();
+    let limit = server.live().decide.thinking_budget;
+    let thinking = crate::thinking::ThinkingOptions {
+        enable_thinking: true,
+        reasoning_effort: Some(effort),
+        preserve_thinking: false,
+    };
+    // Sampled as chat completions samples a reasoning, and bounded by the
+    // limit: the close is the server's to feed, after it.
+    let params = crate::api::SamplingRequestFields::default()
+        .resolve(Some(limit), false, true, server.seedless_seed)
+        .map_err(|message| Refusal::new("malformed_request", message))?;
+    let params = ignis_core::types::DecodeParams {
+        starts_in_reasoning: template.decoder_starts_in_reasoning(&thinking),
+        ..params
+    };
+    let crate::api::PreparedRequest { input, model, prompt_tokens, media, part_ends, .. } =
+        crate::api::prepare_decision_request(server, Some(read.model.clone()), messages, params, &thinking, structure)
+            .await
+            .map_err(|(code, message)| Refusal::new(code, format!("question {:?}: {message}", question.id)))?;
+    let longest = u64::from(prompt_tokens) + u64::from(limit) + (close.len() + opening.len()) as u64;
+    let context = server.active().text_engine().max_model_len();
+    if longest > u64::from(context) {
+        return Err(Refusal::new(
+            "context_exceeded",
+            format!(
+                "question {:?} renders {prompt_tokens} prompt tokens, and with a reasoning of decide.thinking_budget ({limit}) tokens, its close and the answer's opening it is past this engine's {context} context",
+                question.id
+            ),
+        ));
+    }
+    let read = Reasoned { read: read.input, opening, close, think_end };
+    Ok(Rendered { input, model, prompt_tokens, media, grid: None, part_ends, answered: None, reasoned: Some(read) })
 }
 
 /// The most **reuse markers** one `state` may carry (GitHub #270): the hosted
@@ -3671,6 +4286,23 @@ fn place_reuse_boundaries(
     }
     let owner = server.next_fan_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     rendered[0].input.reuse_boundaries.push(ReuseBoundary::fan_out(head, owner));
+    Some(FanOutEnd { engine: server.active().text_engine().clone(), owner })
+}
+
+/// Keep each reasoned question's reasoning prompt for the prompt its answer
+/// is read at, which begins with it (GitHub #1002), until the request is
+/// done: a **reuse boundary** at its end, of a fan-out's lifetime, so the
+/// read prefills only the reasoning and what follows it — an image in the
+/// state included. `None` when no question reasons.
+fn keep_reasoning_prompts(server: &crate::Server, rendered: &mut [Rendered]) -> Option<FanOutEnd> {
+    if rendered.iter().all(|ready| ready.reasoned.is_none()) {
+        return None;
+    }
+    let owner = server.next_fan_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for ready in rendered.iter_mut().filter(|ready| ready.reasoned.is_some()) {
+        let tokens = u32::try_from(ready.input.tokens.len()).unwrap_or(u32::MAX);
+        ready.input.reuse_boundaries.push(ignis_core::types::ReuseBoundary::fan_out(tokens, owner));
+    }
     Some(FanOutEnd { engine: server.active().text_engine().clone(), owner })
 }
 
@@ -3957,7 +4589,7 @@ async fn render_reading(
         set: Some(ignis_core::pointing::SetQuery::rows(heads)),
     }));
     Ok(LocatePrompt {
-        ready: Rendered { input, model, prompt_tokens, media, grid: None, part_ends: Vec::new(), answered: None },
+        ready: Rendered { input, model, prompt_tokens, media, grid: None, part_ends: Vec::new(), answered: None, reasoned: None },
         span,
         keys,
         values: target.values,
@@ -4030,7 +4662,33 @@ enum Collect<'a> {
 /// What one asked prompt came back with.
 enum Reply {
     Answer(Answer),
+    /// GitHub #1002: an answer read after a reasoning, and what it reasoned.
+    Reasoned(Answer, Reasoning),
     Rows(Result<ignis_core::pointing::AttentionScores, Answer>),
+}
+
+/// What a reasoned question reasoned (GitHub #1002).
+struct Reasoning {
+    /// The tokens the model wrote, its `</think>` included when it closed
+    /// the reasoning itself.
+    written: u32,
+    /// The tokens the server fed after them: the close of a reasoning that
+    /// reached its limit, and the answer's opening.
+    fed: u32,
+    /// The reasoning as written, its `</think>` left out.
+    text: String,
+}
+
+/// What a reasoned question's reasoning came to (GitHub #1002).
+enum Wrote {
+    /// The engine had no room for it, and nothing was spent.
+    Full,
+    /// It did not end: the question's answer is this error.
+    Failed(Answer),
+    /// The tokens the model wrote, and whether it closed the reasoning
+    /// itself, its `</think>` last; a reasoning that reached its limit or
+    /// ended any other way is closed for it.
+    Done { tokens: Vec<TokenId>, closed: bool },
 }
 
 impl Reply {
@@ -4067,15 +4725,50 @@ async fn ask(
     // The engine the question is submitted to is the one its cancel guard
     // must reach, whatever a model switch does meanwhile.
     let engine = server.active().text_engine().clone();
-    let submitted = engine.submit_with_media(ready.input.clone(), class, ready.media).await;
+    // GitHub #1002: a reasoned question writes its reasoning first, in a
+    // request of its own that holds a lane while it writes, and is then read
+    // as it would be unreasoned, at the position after the reasoning's close
+    // and the answer's opening — a prompt that begins with the reasoning's,
+    // whose state it claims.
+    let mut reasoning = None;
+    let submitted = match &ready.reasoned {
+        None => engine.submit_with_media(ready.input.clone(), class, ready.media).await,
+        Some(plan) => {
+            let (tokens, closed) = match reason(server, &engine, &ready.input, plan.think_end, class, ready.media).await {
+                Wrote::Full => return Attempt::Full(ready),
+                Wrote::Failed(answer) => return Attempt::Answered(Reply::failed(collect, answer)),
+                Wrote::Done { tokens, closed } => (tokens, closed),
+            };
+            let Some((input, fed)) = plan.read_after(&ready.input, &tokens, closed) else {
+                return Attempt::Answered(Reply::failed(
+                    collect,
+                    failed("prompt_not_extendable", "the reasoning's prompt ends inside an image, which leaves no position for the reasoning to continue from".to_owned()),
+                ));
+            };
+            let text = tokens.iter().copied().filter(|&token| token != plan.think_end).collect::<Vec<_>>();
+            reasoning = Some(Reasoning {
+                written: u32::try_from(tokens.len()).unwrap_or(u32::MAX),
+                fed,
+                text: server.active().template.render_tokens(&text).trim().to_owned(),
+            });
+            let deadline = crate::deadline::after(server.live().request_timeout);
+            submit_admitted(&engine, input, class, ready.media, deadline).await
+        }
+    };
     let (id, mut events) = match submitted {
         Ok(pair) => pair,
         // Not an answer. The engine is saying "not now", and a fan-out's
         // own siblings are the likeliest reason.
-        Err(ignis_core::SubmitError::Full) => return Attempt::Full(ready),
+        Err(ignis_core::SubmitError::Full) if reasoning.is_none() => return Attempt::Full(ready),
+        Err(ignis_core::SubmitError::Full) => return Attempt::Answered(Reply::failed(collect, engine_full())),
         Err(error) => {
             return Attempt::Answered(Reply::failed(collect, failed("submit_failed", format!("{error:?}"))));
         }
+    };
+    // An answer read after a reasoning carries it; an error, nothing.
+    let reply = move |answer: Answer| match reasoning {
+        Some(reasoning) if !matches!(answer, Answer::Error { .. }) => Reply::Reasoned(answer, reasoning),
+        _ => Reply::Answer(answer),
     };
     // The engine keeps working on a request whose caller has gone until it
     // is told otherwise, and a fan-out is twenty of them.
@@ -4141,7 +4834,7 @@ async fn ask(
     // completed.
     if question.kind.is_constrained() {
         let pixels = ready.media.and_then(|stats| stats.source_pixels);
-        return Attempt::Answered(Reply::Answer(
+        return Attempt::Answered(reply(
             match crate::engine::collect_draws(&mut events, server.live().request_timeout).await {
                 Ok(drawn) => {
                     guard.completed();
@@ -4158,7 +4851,7 @@ async fn ask(
             },
         ));
     }
-    Attempt::Answered(Reply::Answer(
+    Attempt::Answered(reply(
         match crate::engine::collect_readout(&mut events, server.live().request_timeout).await {
             Ok(readout) => {
                 guard.completed();
@@ -4175,6 +4868,79 @@ async fn ask(
             Err(error) => collect_failed(&mut guard, error),
         },
     ))
+}
+
+/// Write a reasoned question's reasoning (GitHub #1002): `input`, the prompt
+/// it is written after, submitted as a request that generates, read until
+/// the model writes `think_end` — and released there — or the request ends,
+/// at its limit or on the model's end of turn.
+async fn reason(
+    server: &crate::Server,
+    engine: &crate::engine::Engine,
+    input: &ignis_core::types::RequestInput,
+    think_end: TokenId,
+    class: ignis_core::types::RequestClass,
+    media: Option<crate::media::MediaStats>,
+) -> Wrote {
+    use ignis_core::types::{FinishReason, SchedEvent};
+    let (id, mut events) = match engine.submit_with_media(input.clone(), class, media).await {
+        Ok(pair) => pair,
+        Err(ignis_core::SubmitError::Full) => return Wrote::Full,
+        Err(error) => return Wrote::Failed(failed("submit_failed", format!("{error:?}"))),
+    };
+    let mut guard = crate::api::CancelOnDrop::new(engine.clone(), id);
+    let deadline = crate::deadline::after(server.live().request_timeout);
+    let mut tokens = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(SchedEvent::Token { token, .. })) => {
+                tokens.push(token);
+                if token == think_end {
+                    guard.stop(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
+                    return Wrote::Done { tokens, closed: true };
+                }
+            }
+            Ok(Some(SchedEvent::Done { reason: FinishReason::Error, .. })) | Ok(None) => {
+                guard.completed();
+                return Wrote::Failed(failed("engine_gave_up", "the engine dropped this question's reasoning before it ended".to_owned()));
+            }
+            Ok(Some(SchedEvent::Done { .. })) => {
+                guard.completed();
+                return Wrote::Done { tokens, closed: false };
+            }
+            Ok(Some(_)) => {}
+            Err(_) => {
+                guard.timed_out();
+                return Wrote::Failed(failed("not_completed", "the engine did not end this question's reasoning in time".to_owned()));
+            }
+        }
+    }
+}
+
+/// Submit a reasoned question's read (GitHub #1002), waiting for room until
+/// `deadline` while the engine has none: its reasoning is spent, so a
+/// `Full` here is waited out rather than sent back to a wave that would
+/// reason again. The reasoning's own request leaves the scheduler one step
+/// after its release, which is the room the read usually waits for.
+async fn submit_admitted(
+    engine: &crate::engine::Engine,
+    input: ignis_core::types::RequestInput,
+    class: ignis_core::types::RequestClass,
+    media: Option<crate::media::MediaStats>,
+    deadline: tokio::time::Instant,
+) -> Result<(ignis_core::types::RequestId, crate::engine::EventStream), ignis_core::SubmitError> {
+    loop {
+        let mut freed = engine.freed();
+        freed.borrow_and_update();
+        match engine.submit_with_media(input.clone(), class, media).await {
+            Err(ignis_core::SubmitError::Full) => {
+                if !matches!(tokio::time::timeout_at(deadline, freed.changed()).await, Ok(Ok(()))) {
+                    return Err(ignis_core::SubmitError::Full);
+                }
+            }
+            submitted => return submitted,
+        }
+    }
 }
 
 /// Put `items` to the engine together, [`fan_out_width`] at a time, with

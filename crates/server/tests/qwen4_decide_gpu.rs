@@ -28,7 +28,9 @@
 //!
 //! Every line a set prints is what the finding records. Under
 //! `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the file is the one whose experts are
-//! NVFP4.
+//! NVFP4. The routers answer under `undetermined: off`
+//! (`decide_arms::recorded_decide`, GitHub #1000), the prompt the finding was
+//! measured on, whatever the server's default.
 //!
 //! Machine-local: CI has neither the model's files nor a card. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
@@ -120,7 +122,8 @@ fn load(drafter: &[&str], drafts: &str) -> Option<(Loaded, String)> {
     };
     let server = ignis_server::Server::from_active(loaded.model.clone())
         .with_metrics()
-        .with_request_timeout(Duration::from_secs(180));
+        .with_request_timeout(Duration::from_secs(180))
+        .with_decide(decide_arms::recorded_decide());
     let metrics = server.metrics_app().expect("metrics are on");
     Some((Loaded { app: Some(server.app()), metrics, model: Some(loaded.model) }, format!("{file}/{drafts}")))
 }
@@ -624,19 +627,42 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
     images(app, &what).await;
 }
 
+/// The time one constrained decode takes through the route, asked ten times
+/// on a load: the median and the spread, in ms. GitHub #996 reads the round
+/// that closed a decode by it.
+async fn decode_time(app: &axum::Router) -> (f64, f64, f64) {
+    let body = format!(
+        r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"number","instructions":"How many invoices were rejected?","digits":3}}}}}}"#,
+        quoted(model()),
+        quoted(BATCH),
+    );
+    let mut ms = Vec::new();
+    for _ in 0..10 {
+        let start = Instant::now();
+        let (status, response) = decide(app, body.clone()).await;
+        ms.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(status, 200, "{response}");
+    }
+    ms.sort_by(f64::total_cmp);
+    (ms[ms.len() / 2], ms[0], ms[ms.len() - 1])
+}
+
 /// The constrained decodes and the entailment readouts on a load without a
 /// drafter, then under each of the model's two: the same answers, to the
-/// last digit of each probability. No draft reaches an answer: a readout
-/// runs no verify round, and a constrained decode at most one, its closing
-/// round, which holds no set and whose draw goes with the sequence (the
-/// 27B's leaf runs that round the same way). A chat on the same load runs
-/// more than that for its few tokens, which is what makes the count a reading.
+/// last digit of each probability, and no verify round. A readout ends at
+/// its prefill, and a constrained decode draws every token under its step's
+/// set, which takes no draft, and ends on the round that draws its last
+/// token (GitHub #996): until then the round after it, which held no set,
+/// ran as a verify round on 14 of the 27 decodes with the MTP head and 19
+/// with DFlash2. A chat on the same load runs verify rounds for its few
+/// tokens, which is what makes the count a reading.
 #[tokio::test]
 #[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
 async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_draft_reaches_its_answer() {
     const ROUNDS: &str = "ignis_speculative_rounds_total";
     let window = format!("--{}-spec-draft-tokens", ignis_server::config::field::scope(ModelFamily::Qwen4_35bA3b));
     let mut plain = None;
+    let mut verified = Vec::new();
     for (drafter, drafts) in [
         (vec!["--spec-backend", "off"], "off"),
         (vec!["--spec-backend", "mtp"], "mtp"),
@@ -651,9 +677,14 @@ async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_dra
         let asked = readouts.as_object().expect("the logits").len() as u64;
         let read = settled(&loaded.metrics, &decoded, asked).await;
         assert_eq!(counter(&read, ROUNDS), counter(&decoded, ROUNDS), "{what}: a readout ran a verify round");
-        assert!(closing <= decodes.len() as u64, "{what}: {closing} verify rounds over {} constrained decodes", decodes.len());
+        let (median, low, high) = decode_time(loaded.app()).await;
+        println!("{what} one number of three digits, ten times: median {median:.1} ms, {low:.1} to {high:.1}");
+        let timed = settled(&loaded.metrics, &read, 10).await;
+        let closing = closing + counter(&timed, ROUNDS) - counter(&read, ROUNDS);
+        if closing > 0 {
+            verified.push(format!("{what}: {closing} verify rounds over {} constrained decodes", decodes.len() + 10));
+        }
         let Some(plain) = &plain else {
-            assert_eq!(closing, 0, "{what}: a load without a drafter ran a verify round");
             plain = Some((decodes, readouts));
             continue;
         };
@@ -662,8 +693,89 @@ async fn under_each_drafter_a_decision_reads_as_on_a_load_without_one_and_no_dra
         let chat = format!(r#"{{"model":{},"temperature":0,"enable_thinking":false,"max_tokens":16,"messages":[{{"role":"user","content":"Count from one to ten."}}]}}"#, quoted(model()));
         let (status, text) = send(loaded.app(), "POST", "/v1/chat/completions", Some(chat)).await;
         assert_eq!(status, 200, "{what}: {text}");
-        let rounds = counter(&settled(&loaded.metrics, &read, 1).await, ROUNDS) - counter(&read, ROUNDS);
-        println!("{what} verify rounds: {closing} closing {} constrained decodes, 0 over {asked} readouts, {rounds} over one chat of 16 tokens", plain.0.len());
+        let rounds = counter(&settled(&loaded.metrics, &timed, 1).await, ROUNDS) - counter(&timed, ROUNDS);
+        let content: JsonValue = serde_json::from_str(&text).expect("a chat completion");
+        println!("{what} verify rounds: {closing} over {} constrained decodes, 0 over {asked} readouts, {rounds} over one chat of 16 tokens: {}", plain.0.len() + 10, content["choices"][0]["message"]["content"]);
         assert!(rounds > 0, "{what}: the chat ran no verify round, so the count proves nothing");
     }
+    assert!(verified.is_empty(), "a constrained decode ran a verify round: {verified:?}");
+}
+
+/// GitHub #1004: on this model's program the decision temperature moves
+/// what a decision reports and never what it answers. One load, its own
+/// temperature 2 from the flag scoped to this model, read as it loaded and
+/// as the same model read at 2, 1 and 0.5 named
+/// (`ActiveModel::with_decision_temperature`): the load's answers are those
+/// at 2 named, to the last digit; a `choice` among the first authored
+/// decisions short of certain keeps its winner, its confidence falling at 2
+/// and rising at 0.5 against 1; each whole `number` keeps its digits, and
+/// each digit's share of its step's set short of 1, from the prefill's draw
+/// and from the rounds, falls at 2 and rises at 0.5.
+#[tokio::test]
+#[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
+async fn a_decision_read_at_a_temperature_keeps_its_answer_and_moves_its_shares() {
+    let scoped = format!("--{}-model-decision-temperature", ignis_server::config::field::scope(ModelFamily::Qwen4_35bA3b));
+    let Some((loaded, what)) = load(&["--spec-backend", "off", scoped.as_str(), "2"], "off") else { return };
+    let active = loaded.model.clone().expect("the model is only taken by Drop");
+    assert_eq!(active.decision_temperature, 2.0, "{what}: the load read its own model's temperature");
+    let at = |temperature: f64| {
+        ignis_server::Server::from_active(active.clone().with_decision_temperature(temperature))
+            .with_request_timeout(Duration::from_secs(180))
+            .with_decide(decide_arms::recorded_decide())
+            .app()
+    };
+    let apps = [loaded.app().clone(), at(2.0), at(1.0), at(0.5)];
+
+    let mut asked = Vec::new();
+    for row in authored().iter().take(24) {
+        let options: Vec<(String, String)> = row.options.iter().map(|o| (o.id.clone(), o.description.clone())).collect();
+        asked.push(choice_body(&row.state, &row.question, &options));
+    }
+    for (state, _, criterion, truth) in NUMBERS {
+        if truth.fract() == 0.0 && *truth >= 0.0 {
+            asked.push(format!(
+                r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"number","instructions":{},"digits":{}}}}}}}"#,
+                quoted(model()),
+                quoted(state),
+                quoted(criterion),
+                truth.to_string().len(),
+            ));
+        }
+    }
+    let (mut choices, mut digits) = (0, 0);
+    for body in asked {
+        let mut answers = Vec::new();
+        for app in &apps {
+            let (status, response) = decide(app, body.clone()).await;
+            assert_eq!(status, 200, "{what}: {response}");
+            answers.push(response["answers"]["q"].clone());
+        }
+        let [as_loaded, soft, at_1, sharp] = &answers[..] else { unreachable!() };
+        assert_eq!(as_loaded, soft, "{what}: the load reads at its own temperature, to the last digit");
+        match at_1["type"].as_str() {
+            Some("choice") => {
+                assert_eq!((&soft["choice"], &sharp["choice"]), (&at_1["choice"], &at_1["choice"]), "{what}: the winner moved: {answers:?}");
+                let confidence = |answer: &JsonValue| answer["confidence"].as_f64().expect("a confidence");
+                if confidence(at_1) < 0.999 {
+                    choices += 1;
+                    assert!(confidence(soft) < confidence(at_1) && confidence(at_1) < confidence(sharp), "{what}: {answers:?}");
+                }
+            }
+            Some("number") => {
+                assert_eq!((&soft["number"], &sharp["number"]), (&at_1["number"], &at_1["number"]), "{what}: the value moved: {answers:?}");
+                let shares = |answer: &JsonValue| -> Vec<f64> {
+                    answer["digits"].as_array().expect("digits").iter().map(|d| d["probability"].as_f64().expect("a share")).collect()
+                };
+                for ((p_1, p_soft), p_sharp) in shares(at_1).into_iter().zip(shares(soft)).zip(shares(sharp)) {
+                    if p_1 < 1.0 {
+                        digits += 1;
+                        assert!(p_soft < p_1 && p_1 < p_sharp, "{what}: a digit at {p_soft} / {p_1} / {p_sharp}: {answers:?}");
+                    }
+                }
+            }
+            other => panic!("{what}: {other:?}: {answers:?}"),
+        }
+    }
+    println!("{what} temperature: {choices} choices short of certain and {digits} digits short of 1 moved, every answer kept");
+    assert!(choices > 0 && digits > 0, "{what}: nothing short of certain to move: {choices} choices, {digits} digits");
 }

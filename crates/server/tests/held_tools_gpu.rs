@@ -138,7 +138,7 @@ fn harness() -> Option<Harness> {
         }
     };
     let (engine, driver) = Engine::with_clock_and_driver(Box::new(scheduler), Arc::new(SystemClock));
-    let provider = ignis_server::artifact_template::ArtifactTemplateProvider::serving(frontend, ModelFamily::Qwen38_27b, ignis_grammar::GrammarLimits::default());
+    let provider = ignis_server::artifact_template::ArtifactTemplateProvider::serving(frontend, ModelFamily::Qwen38_27b, ignis_core::compute::ModelConfig::qwen38_27b().vocab as usize, ignis_grammar::GrammarLimits::default());
     let server = Server::new(engine, Box::new(provider)).with_metrics().with_request_timeout(Duration::from_secs(600));
     Some(Harness { server: Some(server), driver: Some(driver) })
 }

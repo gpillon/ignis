@@ -357,6 +357,110 @@ make bench-round-arms ROUND_ARMS_BASELINE=<baseline>/ignis-server.exe \
   flag (N1 slower than B beyond the spread, a one-lane text that differs), 1 a
   void batch.
 
+## The decisions' table, scripted (GitHub #999)
+
+`make bench-decisions` runs `ignis-bench decisions` against the server `make
+start` is running at `BIND`: the 144 authored decisions (`fixtures/semif/`)
+as `choice` questions, the entailment set's twenty `noul` cases
+(`fixtures/entailment/`) and the twin set (`fixtures/twins/`, 120 questions in
+pairs, [testing/decide.md](decide.md#the-twin-set-github-999)), each question
+alone in a request through `/v1/decide`, one request at a time, under each
+value of `undetermined` (`off`, `hidden`, `answer`, written on the request).
+It is the table spec #997's tickets are measured with: #1000 (the wording and
+the `hidden` default), #1001 (no value on a constrained decode), #1002 (the
+reasoned decision) and #991 (the study). An error detector, not a gate: it
+flags nothing and decides nothing.
+
+```sh
+make build MODEL=27b CUDA=1
+make start MODEL=27b SPEC=off            # a drafter changes no decision
+make bench-decisions DECISIONS_LABEL=27b DECISIONS_ARGS='--out .scratch/<n>/27b.json'
+make stop
+```
+
+- **The knobs.** `DECISIONS_LABEL` names the run in the table's head, which also
+  reads back the server's `decide.undetermined_wording` and its default
+  `decide.undetermined` (`GET /v1/config`): the wording is the server's, so a
+  wording is one start, or one `PATCH /v1/config` (the field changes live), and
+  one run under its own label. `DECISIONS_ARGS` passes the flags:
+  `--efforts none,low,medium` asks every question under each
+  `reasoning_effort` too (`none`, the default, leaves the field out; an effort
+  the server refuses reads "not served", and one it takes without generating a
+  token on a readout is a `NOTE` line); `--orders both` asks every `choice` a
+  second time with its options declared in the reverse order and prints how
+  much the order weighs; `--sets authored,entailment,twins` and
+  `--undetermined off,hidden,answer` narrow the run; `--share-line 0.5` is where
+  an undetermined share reads as "the evidence does not settle it" (#1000's
+  rule); `--box-iou 0.5` the overlap a `box` needs to be right; `--fixtures`
+  another copy of the sets; `--out` the report as JSON, every question's answer
+  in it (`records`) beside the summaries.
+- **Reading the right answers.** One row per set, and the twins by part
+  (`readout`, `numeric`, `zero count`, `spatial`), per value of
+  `undetermined`. `settled right` is the questions whose evidence settles them,
+  answered right: the `choice` (`null` under `answer` is wrong), the larger of a
+  `noul`'s yes and no (no is `1 - noul - undetermined`), the `score`'s most
+  probable level, the number (a count of zero must read 0), a `point` inside its
+  object, a `box` over it. `unsettled >line` is the twins whose evidence lacks
+  the detail with an undetermined share over the line, and `no value`, under
+  `answer`, those the option won (a `choice` with no option, a number, a scalar
+  or a point with no value: `null` in its `number`, `value` or `pixels`). `errors` is questions the engine answered with an `error`, counted
+  wrong. `ms` is the whole request as the client sees it, after one
+  unmeasured decision that warms the load; `out tokens` is `usage.output_tokens`
+  (0 on a readout, the digits on a constrained decode, the reasoning under an
+  effort).
+- **Reading the twins.** Under `hidden` and `answer`, per part: the pairs whose
+  two twins both carry a share, its mean lacking the detail and with it, and
+  the pairs separated (over the line lacking it, under with it).
+- **Reading the confidence.** Per set, every answer by its confidence: the
+  `choice`'s `confidence`, the larger of a `noul`'s yes and no, the `score`'s top
+  level's share, or the product of a constrained decode's digit probabilities
+  (a head reading's `region.share`), times what "no value" left of its first
+  step where it carries a share, and that share where it gave no value (GitHub
+  #1001); `>=0.9 (wrong)` is how many answers were
+  that sure and how many of them wrong. The twins count both evidences, so an
+  answer the evidence does not support is a wrong one at its confidence.
+- **Not a figure.** A question refused by a code that says the server does not
+  serve it (`undetermined_unnameable` for a `number`, `scalar`, `point` or
+  `box` under `hidden` or `answer` on a model whose tokenizer splits `null`,
+  `thinking_unsupported` for an
+  effort on a server without #1002, `reasoning_not_served` for an effort on a
+  `point` or `box` the heads answer (the 27B's `point` by default),
+  `reasoning_effort_unsupported`, `media_unsupported` or `vision_disabled` for
+  an image on a load without vision, `model_unsupported`) reads
+  `not served (<code>)`; a run
+  where every question is refused `model_unsupported` (Flash-Next) prints that
+  and exits 3. Any other refusal, or an answer of the wrong shape, is a `VOID`
+  line and exit 1; a server that stops answering ends the run there, the table
+  read from what was asked.
+- **Qwen4-35B-A3B's trellis file, RTX 5090, 2026-12-22** (one run, `make start
+  MODEL=qwen4-35b-a3b SPEC=off ARGS='--config <an empty file>'`, the `rtx5090`
+  profile, no user config file, as the GPU test of #990 loads it). Under `off`:
+  authored 125 of 144 right, 129 answers at 0.9 or more of which 10 wrong;
+  entailment 17 of 20, wrong on cases 6, 8 and 13. The finding of #990 has
+  128, 133 (10 wrong) and the same three cases: the five rows read differently
+  sit at 0.59 to 0.85 and fall the other way on this start, read after other
+  requests, as a readout near the line moves between loads
+  ([the finding](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
+  The twins with their detail are right 59 of 60 (the runner's 42 read 234);
+  without it 22 of the 23 numbers read 0 (the turned sign 50), 18 of them at
+  0.8 or more, and under `hidden`
+  the readouts' share is 0.847 lacking the detail and 0.002 with it, 25 of 29
+  pairs separated. A decision took 126 ms (median) through HTTP on this
+  served start, against the 33 to 36 ms the GPU test reads in process.
+- **The 27B, RTX 5090, 2026-12-22** (one run, `make start SPEC=off` with the
+  user's config file, FP8 exception weights). Under `off`: authored 142 of
+  144, 117 answers at 0.9 or more and none wrong, its two misses at 0.51 and
+  0.54; entailment 18 of 20, wrong on 13 (wrong on every arm the fixture
+  records) and 16 (a watch case). The recorded figures are 118 at 0.9 or more,
+  none wrong (#991) and 16 to 19 of the twenty over the fixture's fourteen arms;
+  the finding's 139 authored is an earlier prompt layout's. The twins with
+  their detail are right 59 of 60 (the runner's 42 read 21); without it 22 of
+  the 23 numbers read 0; under `hidden` the readouts' share is 0.835 lacking
+  the detail and 0.003 with it, 24 of 29 pairs separated. 82 ms a decision
+  (median).
+- **The GPU lock.** The server holds it, as for `bench-overtake`; the bench
+  takes none. `make gpu-status` first, one run on the card at a time.
+
 ## The overtake share, scripted (GitHub #776)
 
 `make bench-overtake` runs `ignis-bench overtake` against the server `make
@@ -519,8 +623,18 @@ with its own `make stop` after. The table names the drafter the server reports
   drafter; alone with DFlash2 the free answer here is not the held text (the
   schema's own block changes it), which is the low end of that spread. Misses
   0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
+- **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994, the card
+  shared; the tool call is not served there yet, #1008). `held/free` JSON
+  answer alone / beside: MTP 0.935 / 1.020, DFlash2 0.734 / 0.982; drafts
+  kept beside a held request 69.9% (MTP) and 63.6% (DFlash2) against 71.8%
+  and 64.8% beside a free one; misses 1.10 per 100 tokens held. The free
+  answer is twice the held one's length here (348 tokens against 181), so the
+  alone ratio reads the text as much as the hold
+  ([finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md)).
+  `make start MODEL=qwen4-35b-a3b SPEC=dflash2` needs `DRAFT_TOKENS=7`: the
+  window the profile gives the MTP head is the head's.
 - **A model that does not serve it.** A held request refused
-  `model_unsupported` (Qwen4-35B-A3B and Flash-Next before their tickets) is
+  `model_unsupported` (Flash-Next before its ticket, #581) is
   not a figure: the kind is reported as not served, and when both kinds are the
   run prints that and exits 3, with no table.
 - **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),

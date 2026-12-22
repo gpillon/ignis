@@ -943,6 +943,17 @@ impl Default for TransferPace {
     }
 }
 
+/// What a prefill span's own draw reports (GitHub #242, #1001).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpanDrawn {
+    /// The draw's probability within its permitted set, 0 without one.
+    pub probability: f32,
+    /// The share its measured token held ([`DecodeParams::measured`]): over
+    /// the set and that token, at the span's permitted temperature. `None`
+    /// when it measured none.
+    pub measured: Option<f32>,
+}
+
 /// The replaceable step-ABI leaf seam.
 ///
 /// The FFI implementation will map these calls to ADR 0009. Its opaque
@@ -1181,6 +1192,10 @@ pub trait StepLeaf: Send + Sync + 'static {
     /// default unread.
     fn next_span(&self, _sequence: &mut Self::Sequence, _tokens: u32) {}
 
+    ///
+    /// GitHub #1001: `params.measured`, on a span with a permitted set, is
+    /// the token whose share of the set and itself the draw also reports
+    /// ([`SpanDrawn::measured`]).
     #[allow(clippy::too_many_arguments)]
     fn prefill(
         &self,
@@ -1197,7 +1212,7 @@ pub trait StepLeaf: Send + Sync + 'static {
         redirect: Option<&mut DrawRedirect<'_>>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32>;
+    ) -> Result<SpanDrawn, i32>;
     /// Encode one media item's patch rows into a device-resident embedding
     /// (the media encode step, GitHub #178). A leaf without vision refuses.
     fn encode_media(&self, _model: &Self::Model, _item: &MediaItem) -> Result<Self::Media, i32> {
@@ -1237,7 +1252,7 @@ pub trait StepLeaf: Send + Sync + 'static {
         _span: MultimodalSpan<'_, Self::Media>,
         _out_logits: Option<&mut [f32]>,
         _attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         Err(-1)
     }
     /// The sequence's **pending token** (#518): what its last prefill span
@@ -1775,7 +1790,7 @@ impl<L: StepLeaf> RuntimeCompute<L> {
         redirect: Option<&mut DrawRedirect<'_>>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<(u64, f32), i32> {
+    ) -> Result<(u64, SpanDrawn), i32> {
         let (start, len) = (job.start_position, job.tokens.len() as u32);
         let chunk = multimodal.chunk_media(start, len);
         let mut encode_micros = 0;
@@ -1809,7 +1824,7 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             scatter_indices: &chunk.scatter_indices,
         });
         let permitted = job.permitted.clone().unwrap_or_else(|| Vec::new().into());
-        let probability = self.model.leaf.prefill_multimodal(
+        let drawn = self.model.leaf.prefill_multimodal(
             self.model.handle(),
             sequence,
             &job.tokens,
@@ -1833,7 +1848,7 @@ impl<L: StepLeaf> RuntimeCompute<L> {
         if chunk.is_some_and(|chunk| chunk.completes_item) {
             media.release(job.request);
         }
-        Ok((encode_micros, probability))
+        Ok((encode_micros, drawn))
     }
 
     /// Number of live leaf sequences (the CPU-stub observation point).
@@ -2039,14 +2054,16 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             // A lane that drew unconstrained leaves nothing behind, so the
             // entry disappears on the round after a run's last set and
             // never outlives the request.
-            let probabilities = match drawn_probabilities.is_empty() {
+            let mut probabilities = match drawn_probabilities.is_empty() {
                 true => Vec::new(),
                 false => match drawn_probabilities.remove(&job.request) {
                     Some(probability) => vec![probability],
                     None => Vec::new(),
                 },
             };
-            if let Some(probability) = drawn_probability {
+            // GitHub #996: a draw that leaves with its round takes its
+            // probability with it.
+            if let Some(probability) = drawn_probability.filter(|_| !job.emits_draw) {
                 drawn_probabilities.insert(job.request, probability);
             }
             // A lane handed a set runs a plain round, one token. The round
@@ -2065,6 +2082,17 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             if job.anchor_emitted {
                 tokens.remove(0);
             }
+            // GitHub #996: a constrained decode's draw leaves with the round
+            // that drew it, after the anchor, as a prompt's last job sends
+            // its pending token (#518); the sequence commits it as the next
+            // round's anchor, so `generated` does not count it yet.
+            let committed = tokens.len() as u32;
+            if job.emits_draw {
+                if let Some(token) = self.model.leaf.pending_token(&sequence.handle) {
+                    tokens.push(token);
+                    probabilities.extend(drawn_probability);
+                }
+            }
             let eos_at = (!job.params.ignore_eos)
                 .then(|| tokens.iter().position(|&token| token == self.eos))
                 .flatten();
@@ -2072,11 +2100,14 @@ impl<L: StepLeaf> RuntimeCompute<L> {
                 // The EOS itself is never emitted.
                 Some(at) => {
                     tokens.truncate(at);
+                    if job.emits_draw {
+                        probabilities.truncate(at);
+                    }
                     released.push(sequence);
                     DecodeOutcome::run_then_finished(tokens, FinishReason::Stop)
                 }
                 None => {
-                    sequence.generated = sequence.generated.saturating_add(tokens.len() as u32 + anchor);
+                    sequence.generated = sequence.generated.saturating_add(committed + anchor);
                     // GitHub #587: a checked lane's pending token, as the
                     // leaf holds it -- the EOS by name, which the next
                     // round would end the request on.
@@ -2341,7 +2372,7 @@ impl<L: StepLeaf> Compute for RuntimeCompute<L> {
                             logits.as_deref_mut(),
                             attention.as_mut(),
                         )
-                        .map(|probability| (0, probability)),
+                        .map(|drawn| (0, drawn)),
                     Some(multimodal) => self.prefill_multimodal_job(
                         &mut sequence.handle,
                         &mut media,
@@ -2355,13 +2386,15 @@ impl<L: StepLeaf> Compute for RuntimeCompute<L> {
                 };
                 outcomes[index].reasoning_redirected = redirect.is_some_and(|r| r.redirected);
                 match warmed {
-                    Ok((encode_micros, probability)) => {
+                    Ok((encode_micros, drawn)) => {
                         outcomes[index].encode_micros = encode_micros;
                         // The first token of a run's run was just drawn
                         // here, and this is the only place its probability
                         // exists: it leaves with the token (#518).
                         if job.permitted.is_some() {
-                            first_probability = Some(probability);
+                            first_probability = Some(drawn.probability);
+                            // GitHub #1001: and so does its "no value"'s share.
+                            outcomes[index].measured = drawn.measured;
                         }
                     }
                     Err(code) => unwind!(RuntimeError::Leaf(code).into()),

@@ -676,6 +676,40 @@ fn the_overtake_pass_cap_is_at_least_1_and_2_by_default() {
 }
 
 #[test]
+fn the_decision_temperature_is_1_by_default_each_models_own_and_refused_out_of_its_range() {
+    // GitHub #1004: kept in thousandths, as every decimal field is.
+    assert_eq!(config(&[]).decision_temperature_milli, 1_000, "1: what a decision reports is the model's own");
+    assert_eq!(config(&["--model-decision-temperature", "1.5"]).decision_temperature_milli, 1_500);
+    assert_eq!(config(&["--model-decision-temperature", "0.1"]).decision_temperature_milli, 100);
+    assert_eq!(config(&["--model-decision-temperature", "10"]).decision_temperature_milli, 10_000);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_DECISION_TEMPERATURE", "2")])).expect("resolve"));
+    assert_eq!(env.decision_temperature_milli, 2_000);
+    // One value for each text model: a section of the file, or a flag scoped
+    // to the family, sets one model's and leaves the others at the general.
+    let files = MemFiles::with(&[("c.yaml", "model:
+  decision_temperature: 1.25
+  qwen435ba3b:
+    decision_temperature: 1.6
+  qwen38flashnext:
+    decision_temperature: 0.8
+")]);
+    let file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(file.decision_temperature_milli, 1_250, "the general value");
+    assert_eq!(file.for_family(ModelFamily::Qwen38_27b).unwrap().decision_temperature_milli, 1_250, "the 27B's");
+    assert_eq!(file.for_family(ModelFamily::Qwen4_35bA3b).unwrap().decision_temperature_milli, 1_600, "Qwen4-35B-A3B's own");
+    assert_eq!(file.for_family(ModelFamily::FlashNext).unwrap().decision_temperature_milli, 800, "Flash-Next's own");
+    let scoped = config(&["--qwen435ba3b-model-decision-temperature", "1.4"]);
+    assert_eq!(scoped.decision_temperature_milli, 1_000, "scoped to Qwen4-35B-A3B");
+    assert_eq!(scoped.for_family(ModelFamily::Qwen4_35bA3b).unwrap().decision_temperature_milli, 1_400);
+    // No logit is divided by 0, and none by a value that turns every answer
+    // into a certainty or into a coin.
+    for bad in ["0", "0.05", "10.5", "-1", "hot"] {
+        let err = refused(&["--model-decision-temperature", bad]);
+        assert!(err.contains("--model-decision-temperature") && err.contains(bad), "{bad}: {err}");
+    }
+}
+
+#[test]
 fn an_unaligned_prefill_chunk_is_a_usage_error() {
     // The alignment rule is the reference's own; an unaligned width is
     // rejected before any loader work, not at the first long prompt.
@@ -6751,19 +6785,23 @@ fn every_connector_field_resolves_by_precedence_and_neither_is_patchable() {
 }
 
 /// GitHub #998: the undetermined option's default and its wording are
-/// configuration fields: `off` and the first candidate unless named, each
-/// from its flag, its env var and the config file with config v2's
-/// precedence, shown and changed live, and read per request through the live
-/// knobs. A value the field does not take is refused naming the three.
+/// configuration fields: `hidden` (GitHub #1000) and the measured wording
+/// unless named, each from its flag, its env var and the config file with
+/// config v2's precedence, shown and changed live, and read per request
+/// through the live knobs, which a start turns `off`. A value the field does
+/// not take is refused naming the three.
 #[test]
 fn every_decide_field_resolves_by_precedence_and_is_changed_live() {
     use crate::decide::{Undetermined, DEFAULT_UNDETERMINED_WORDING};
     let decide = config(&[]).settings().decide.clone();
-    assert_eq!((decide.undetermined, decide.undetermined_wording.as_str()), (Undetermined::Off, DEFAULT_UNDETERMINED_WORDING));
+    assert_eq!((decide.undetermined, decide.undetermined_wording.as_str()), (Undetermined::Hidden, DEFAULT_UNDETERMINED_WORDING));
+    assert_eq!(decide.thinking_budget, crate::decide::DEFAULT_THINKING_BUDGET);
     // Per field: the file's value, the env var's, the flag's.
     let cases = [
         ("undetermined", "hidden", "answer", "off"),
         ("undetermined_wording", "Not settled by what is given", "Cannot be told", "Open"),
+        // GitHub #1002: the limit a reasoned decision's reasoning is closed at.
+        ("thinking_budget", "64", "128", "256"),
     ];
     assert_eq!(cases.len(), schema::DecideGroup::FIELDS.len(), "every decide field has a case");
     for (name, file, env, flag) in cases {
@@ -6781,8 +6819,9 @@ fn every_decide_field_resolves_by_precedence_and_is_changed_live() {
         let from_flag = with_files(&["--config", "c.yaml", &meta.flag(), flag], env_var, &files).unwrap();
         assert_eq!(resolved(&from_flag), canonical(flag), "{name}: the flag over the env var");
     }
-    let live = crate::Live::of(&config(&["--decide-undetermined", "hidden", "--decide-undetermined-wording", "Open"])).decide;
-    assert_eq!((live.undetermined, live.undetermined_wording.as_str()), (Undetermined::Hidden, "Open"));
+    let live = crate::Live::of(&config(&["--decide-undetermined", "off", "--decide-undetermined-wording", "Open"])).decide;
+    assert_eq!((live.undetermined, live.undetermined_wording.as_str()), (Undetermined::Off, "Open"));
+    assert!(refused(&["--decide-thinking-budget", "0"]).contains("--decide-thinking-budget"));
     let error = refused(&["--decide-undetermined", "maybe"]);
     assert!(
         error.contains("--decide-undetermined") && ["hidden", "answer", "off"].iter().all(|value| error.contains(value)),

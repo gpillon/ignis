@@ -493,6 +493,21 @@ The reasoning_effort of a request that names none. Unset, the template's own def
 
 The reasoning tokens a request may spend before the model's close is forced; `off` = no budget. A request's own thinking_budget overrides it.
 
+### `model.decision_temperature`
+
+| | |
+|---|---|
+| Flag | `--model-decision-temperature` |
+| Env var | `IGNIS_MODEL_DECISION_TEMPERATURE` |
+| Kind | `number` |
+| Default | `1.0` |
+| Rule | 0.1..=10 |
+| Models | all |
+| Per model | `--qwen38-model-decision-temperature`, `--qwen38flashnext-model-decision-temperature`, `--qwen435ba3b-model-decision-temperature` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The temperature `/v1/decide` reads this model's answers at: every probability a decision reports — its options' shares, its confidence, a number's digits and their uncertainty — comes from the logits divided by it. Above 1 softens a model too sure of its answers, below 1 sharpens one; a winner never changes. 1 is the model's own, to the last digit. A `locate` reads its candidates at 1 whatever it says.
+
 ### `model.describe_schema`
 
 | | |
@@ -2788,12 +2803,12 @@ List the connector's tools that change the server (the configuration, a model do
 | Flag | `--decide-undetermined` |
 | Env var | `IGNIS_DECIDE_UNDETERMINED` |
 | Kind | `setting` |
-| Default | `off` |
+| Default | `hidden` |
 | Rule | one of hidden, answer, off |
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this": `hidden` takes its share and never wins, `answer` may win, `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it.
+Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this", and a `number`, `scalar`, `point` or `box` by the digit chain "no value" at its first step: `hidden`, the default on every model (ADR 0116), takes its share and never wins, so the answer's probabilities sum to less than 1; `answer` may win; `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it; a `locate` and a `point` or `box` the heads answer are not reached by it, nor is a constrained decode on a model whose tokenizer splits `null`.
 
 ### `decide.undetermined_wording`
 
@@ -2802,8 +2817,22 @@ Whether a `noul`, `choice` or `score` a request leaves unset carries the undeter
 | Flag | `--decide-undetermined-wording` |
 | Env var | `IGNIS_DECIDE_UNDETERMINED_WORDING` |
 | Kind | `text` |
-| Default | `The evidence does not settle this` |
+| Default | `None of the above can be told from the evidence` |
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence.
+What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence. The default was chosen by measurement on the twin set (GitHub #1000); another wording is an unmeasured one. A constrained decode's "no value" lists no option and says what it means in a sentence of its own.
+
+### `decide.thinking_budget`
+
+| | |
+|---|---|
+| Flag | `--decide-thinking-budget` |
+| Env var | `IGNIS_DECIDE_THINKING_BUDGET` |
+| Kind | `tokens` |
+| Default | `2048` |
+| Rule | >= 1 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The most tokens a reasoned decision's reasoning may take, at any `reasoning_effort`: at this many with the reasoning still open, the server closes it for the model and reads the answer all the same. Also what each reasoned question reserves beside its prompt.

@@ -42,7 +42,8 @@ __global__ void permit_mask_kernel(__nv_bfloat16 *logits, int32_t vocab, const i
 __global__ void permit_probability_kernel(const __nv_bfloat16 *logits, int32_t vocab,
                                           uint32_t lanes, const int32_t *permitted,
                                           const int32_t *counts, int32_t max_permitted,
-                                          const int32_t *chosen, float *out) {
+                                          const int32_t *chosen, const float *temperatures,
+                                          float *out) {
   const unsigned lane = blockIdx.x * blockDim.x + threadIdx.x;
   if (lane >= lanes) {
     return;
@@ -71,6 +72,13 @@ __global__ void permit_probability_kernel(const __nv_bfloat16 *logits, int32_t v
     out[lane] = 0.0f;
     return;
   }
+  // GitHub #1004: the logits divided by the lane's permitted temperature.
+  // The max does not move under a positive scale, so it is subtracted first
+  // and the difference scaled; a lane at 1 takes the untempered expression,
+  // the one this kernel always computed.
+  const float temperature = (temperatures != nullptr) ? temperatures[lane] : 1.0f;
+  const bool tempered = temperature > 0.0f && temperature != 1.0f;
+  const float inverse = tempered ? 1.0f / temperature : 1.0f;
   float total = 0.0f;
   float own = 0.0f;
   for (int32_t k = 0; k < count; ++k) {
@@ -78,7 +86,8 @@ __global__ void permit_probability_kernel(const __nv_bfloat16 *logits, int32_t v
     if (id < 0 || id >= vocab) {
       continue;
     }
-    const float weight = expf(__bfloat162float(row[id]) - highest);
+    const float difference = __bfloat162float(row[id]) - highest;
+    const float weight = tempered ? expf(difference * inverse) : expf(difference);
     total += weight;
     if (id == picked) {
       own = weight;
@@ -87,6 +96,52 @@ __global__ void permit_probability_kernel(const __nv_bfloat16 *logits, int32_t v
   // A draw that landed outside the set would leave `own` at zero, which is
   // the honest reading: the probability the set gave what was committed.
   out[lane] = (total > 0.0f) ? (own / total) : 0.0f;
+}
+
+/// GitHub #1001: the measured token's share of one lane's set and itself,
+/// one thread. The same arithmetic as the probability kernel's, over the
+/// set with the token added where the set does not name it.
+__global__ void permit_share_kernel(const __nv_bfloat16 *row, int32_t vocab, const int32_t *ids,
+                                    const int32_t *counts, int32_t measured, float temperature,
+                                    float *out) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) {
+    return;
+  }
+  const int32_t count = counts[0];
+  float highest = __bfloat162float(row[measured]);
+  bool named = false;
+  for (int32_t k = 0; k < count; ++k) {
+    const int32_t id = ids[k];
+    if (id < 0 || id >= vocab) {
+      continue;
+    }
+    const float value = __bfloat162float(row[id]);
+    if (value > highest) {
+      highest = value;
+    }
+    named = named || id == measured;
+  }
+  if (!isfinite(highest)) {
+    out[0] = 0.0f;
+    return;
+  }
+  const bool tempered = temperature > 0.0f && temperature != 1.0f;
+  const float inverse = tempered ? 1.0f / temperature : 1.0f;
+  const float own_difference = __bfloat162float(row[measured]) - highest;
+  const float own = tempered ? expf(own_difference * inverse) : expf(own_difference);
+  float total = 0.0f;
+  for (int32_t k = 0; k < count; ++k) {
+    const int32_t id = ids[k];
+    if (id < 0 || id >= vocab) {
+      continue;
+    }
+    const float difference = __bfloat162float(row[id]) - highest;
+    total += tempered ? expf(difference * inverse) : expf(difference);
+  }
+  if (!named) {
+    total += own;
+  }
+  out[0] = (total > 0.0f) ? (own / total) : 0.0f;
 }
 
 /// The second form's mask (GitHub #586): one row, a grid-stride walk of the
@@ -127,8 +182,8 @@ int32_t ignis_permit_mask(void *logits, int32_t vocab, uint32_t lanes, const int
 
 int32_t ignis_permit_probability(const void *logits, int32_t vocab, uint32_t lanes,
                                  const int32_t *permitted, const int32_t *counts,
-                                 int32_t max_permitted, const int32_t *chosen, float *out,
-                                 cudaStream_t stream) {
+                                 int32_t max_permitted, const int32_t *chosen,
+                                 const float *temperatures, float *out, cudaStream_t stream) {
   if (logits == nullptr || permitted == nullptr || counts == nullptr || chosen == nullptr ||
       out == nullptr || lanes == 0 || vocab <= 0) {
     return -1;
@@ -137,8 +192,20 @@ int32_t ignis_permit_probability(const void *logits, int32_t vocab, uint32_t lan
   const unsigned blocks = (lanes + kThreads - 1) / kThreads;
   permit_probability_kernel<<<blocks, kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16 *>(logits), vocab, lanes, permitted, counts, max_permitted,
-      chosen, out);
+      chosen, temperatures, out);
   return launched("ignis_permit_probability", stream);
+}
+
+int32_t ignis_permit_share(const void *logits, int32_t vocab, const int32_t *permitted,
+                           const int32_t *count, int32_t measured, float temperature, float *out,
+                           cudaStream_t stream) {
+  if (logits == nullptr || permitted == nullptr || count == nullptr || out == nullptr || vocab <= 0 ||
+      measured < 0 || measured >= vocab) {
+    return -1;
+  }
+  permit_share_kernel<<<1, 1, 0, stream>>>(static_cast<const __nv_bfloat16 *>(logits), vocab,
+                                           permitted, count, measured, temperature, out);
+  return launched("ignis_permit_share", stream);
 }
 
 int32_t ignis_permit_mask_bits(void *logits, int32_t vocab, const uint64_t *mask,

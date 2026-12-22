@@ -369,6 +369,13 @@ impl RequestInput {
         }
     }
 
+    /// The token the prefill's draw measures beside its set (GitHub #1001):
+    /// the "no value" a constrained decode's first step offers, if it offers
+    /// one ([`DecodeParams::measured`]).
+    pub fn prefill_measured(&self) -> Option<TokenId> {
+        self.constrained.as_ref()?.no_value().map(|no_value| no_value.token)
+    }
+
     /// How many leading prompt tokens this request may **match** retained
     /// state over: all of them, or [`RequestInput::prefill_tail`] short of
     /// the prompt for a request that must be left something to prefill —
@@ -501,6 +508,23 @@ pub struct DecodeParams {
     /// of a turn with no answer. Inert on a scheduler configured without a
     /// close sequence.
     pub starts_in_reasoning: bool,
+    /// The temperature a **permitted draw's probability** is read at (GitHub
+    /// #1004): the share the drawn token holds of its step's set, which is
+    /// what a constrained decode reports for each digit, computed from the
+    /// set's logits divided by it. Not the sampling temperature: the draw
+    /// itself is `temperature`'s, and this moves only the number reported
+    /// beside it. 1, the default, is the model's own share, the leaf's
+    /// arithmetic before the field existed; a request with no permitted set
+    /// never reads it.
+    pub permitted_temperature: f32,
+    /// The **measured token** of a permitted draw (GitHub #1001): a
+    /// constrained decode's "no value", whose share of the step's set and
+    /// itself is read beside the draw whether or not the set names it
+    /// ([`crate::constrained::Draw::measured`]). The scheduler sets it on the
+    /// prefill that draws a run's first step, from its schedule
+    /// ([`crate::constrained::Schedule::no_value`]); `None` everywhere else,
+    /// and a decode round never reads it.
+    pub measured: Option<TokenId>,
 }
 
 impl Default for DecodeParams {
@@ -516,6 +540,8 @@ impl Default for DecodeParams {
             ignore_eos: false,
             thinking_budget: None,
             starts_in_reasoning: false,
+            permitted_temperature: 1.0,
+            measured: None,
         }
     }
 }

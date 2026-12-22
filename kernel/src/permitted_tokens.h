@@ -62,13 +62,36 @@ int32_t ignis_permit_mask(void *logits, int32_t vocab, uint32_t lanes,
 // lane gets 0. Reads the same logits the mask left, and only the permitted
 // columns of them, which the mask does not touch.
 //
-// Temperature-free on purpose: this is the model's own confidence in the token
-// it committed, which is what a per-digit trace is read as, not the sampler's
-// probability of having drawn it.
+// Free of the sampling temperature on purpose: this is the model's own
+// confidence in the token it committed, which is what a per-digit trace is
+// read as, not the sampler's probability of having drawn it.
+//
+// GitHub #1004: `temperatures`, when not null, is `[lanes]` device F32, each
+// lane's **permitted temperature** (`ignis_sampling_params`): the set's logits
+// are divided by it before the softmax, so an operator can soften or sharpen
+// what a decision reports without touching the draw. A lane at 0 or 1, and
+// every lane when the pointer is null, is computed exactly as before the
+// argument existed. It may be `out` itself: each lane's thread reads its
+// temperature before it writes its probability, so the callers stage the
+// temperatures into the probabilities' own row and the load allocates
+// nothing for them.
 int32_t ignis_permit_probability(const void *logits, int32_t vocab, uint32_t lanes,
                                  const int32_t *permitted, const int32_t *counts,
-                                 int32_t max_permitted, const int32_t *chosen, float *out,
-                                 cudaStream_t stream);
+                                 int32_t max_permitted, const int32_t *chosen,
+                                 const float *temperatures, float *out, cudaStream_t stream);
+
+// GitHub #1001: for one lane, the softmax share of `measured` over the lane's
+// permitted ids and `measured` itself -- counted once if the set names it --
+// written to `out[0]`. Reads `logits` as they are, so it runs *before* the
+// mask: a token the set does not name still weighs what the model gave it.
+// `permitted` and `count` are lane 0's staging (`[max_permitted]` and one
+// I32, device). `temperature` is the lane's permitted temperature, applied as
+// `ignis_permit_probability` applies it: 0 or 1 is the model's own share. With
+// `measured` in the set this is, bit for bit, the probability that kernel
+// reports for a draw of it.
+int32_t ignis_permit_share(const void *logits, int32_t vocab, const int32_t *permitted,
+                           const int32_t *count, int32_t measured, float temperature, float *out,
+                           cudaStream_t stream);
 
 // GitHub #586: drive every column of one BF16 `[vocab]` row whose bit in
 // `mask` is clear to the same `-1e30` the short form uses, and leave every

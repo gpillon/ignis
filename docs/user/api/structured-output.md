@@ -6,7 +6,7 @@ sidebar:
 ---
 
 Chat completions on the 27B serve `response_format`, streamed or
-not: `{"type": "json_object"}` holds the answer to a valid JSON object, and
+not, and from 0.12.2 on Qwen4-35B-A3B too: `{"type": "json_object"}` holds the answer to a valid JSON object, and
 `{"type": "json_schema", ...}` to your schema.
 
 ```bash
@@ -597,6 +597,13 @@ every draft they would have kept, and the round runs as it does without the
 structured request. The only extra work is the check on the structured
 request's own tokens, and a round with no structured request in it does none.
 
+From 0.12.2 Qwen4-35B-A3B holds an answer the same way with either of its
+drafters, its MTP head or DFlash2. On an RTX 5090 (the NVFP4 file, one
+request, greedy) a JSON answer held to a strict schema writes at 0.94 of the
+speed of the same request free with the MTP head and 0.73 with DFlash2, and
+at 1.02 and 0.98 beside three other requests, which keep their drafts:
+[the measurement](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md).
+
 ## What it costs
 
 Measured served on the 27B on an RTX 5090, with speculation on, greedy and
@@ -644,7 +651,7 @@ anything is generated. A schema the grammar refuses carries the refusal's own
 | a malformed schema (an `enum` that is not an array, an unknown `type`, a `minItems` above `maxItems`, a `$ref` that names nothing), `strict` or not | a code of its own, naming the keyword |
 | `json_schema` without its `json_schema` object or its `schema`, a `strict` that is not a boolean, a `name` or `description` that is not a string | `invalid_request_error` |
 | any other `type`, or no object | `unsupported_value`. `{"type": "text"}`, `null` and absent are a free answer. |
-| structured output to Qwen3.8-Flash-Next | `model_unsupported`, naming the model: Flash-Next does not serve structured output yet (GitHub #581). Qwen4-35B-A3B is refused the same way. |
+| structured output to Qwen3.8-Flash-Next | `model_unsupported`, naming the model: Flash-Next does not serve structured output yet (GitHub #581). 0.12.1 refuses Qwen4-35B-A3B the same way; from 0.12.2 it serves it. |
 | `tools` the turn may call (`tool_choice: "auto"`), on a tokenizer whose `<tool_call>` is not one token | `unsupported_value`: the grammar could not tell the call's opener from the answer. Send `tool_choice: "none"`. |
 | structured output with thinking on, on a tokenizer whose `</think>` is not one token | `unsupported_value`; send `enable_thinking: false`. |
 

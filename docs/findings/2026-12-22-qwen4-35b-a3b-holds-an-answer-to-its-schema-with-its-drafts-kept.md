@@ -1,0 +1,151 @@
+# Qwen4-35B-A3B holds an answer to its schema with its drafts kept: on the RTX 5090 a held JSON answer writes at 0.94 of the same request free with the MTP head and 0.73 with DFlash2, and the requests beside it keep their drafts
+
+- Kind: experiment
+- Status: current
+- Observed: 2026-12-22
+- Last verified: 2026-12-22
+- Scope: serving / structured output (`response_format`, `text.format`) on Qwen4-35B-A3B, its NVFP4 file on the RTX 5090; kernel / the Flash-Next program's verify round (the host's cut, the kept scores); tests / `qwen4_verify_cut_gpu`, `qwen4_structured_output_gpu`
+- Topic: structured-output
+- Related: [GitHub #994](https://github.com/gpillon/ignis/issues/994), [GitHub #997](https://github.com/gpillon/ignis/issues/997), [GitHub #1006](https://github.com/gpillon/ignis/issues/1006), [GitHub #1005](https://github.com/gpillon/ignis/issues/1005), [GitHub #581](https://github.com/gpillon/ignis/issues/581), [GitHub #1008](https://github.com/gpillon/ignis/issues/1008), [ADR 0089](../adr/0089-a-grammar-checks-each-sampled-token-and-repairs-a-miss-and-the-model-is-told-the-schema.md), [structured output served on the 27B](2026-11-13-structured-output-served-on-the-27b.md)
+- Superseded by: none
+- Summary: RTX 5090, Qwen4-35B-A3B NVFP4, one request: a JSON answer held to a strict schema writes at 0.94 of the same request free with the MTP head, 0.73 with DFlash2; beside three requests 1.02 and 0.98, theirs keeping their drafts.
+
+## Question
+
+Until #994 a lane of Qwen4-35B-A3B held to a grammar made every round it
+rode a plain step, for itself and for the lanes beside it: the program kept no
+verify round's scores, so a miss inside a verified run could not be repaired.
+Without drafts this model writes about a quarter of what it writes with them,
+so structured output was not served. With the verify round showing the host a
+held lane's run, committing the prefix the grammar passes and keeping the
+miss's scores, does a held JSON answer keep the model's speed, and do the
+requests beside it keep their drafts? The bar, written before the run: a held
+JSON answer at 0.90 or more of the same request free with the MTP head, and a
+request beside a held one keeps its drafts, both read by `make
+bench-structured`. Below it structured output stays refused.
+
+## Evidence
+
+The scenario of #1005, `ignis-bench structured`, against this tree's release
+server on 2026-12-22 (branch `997-994` after merging `997-integration`),
+RTX 5090, Windows, the NVFP4 file `qwen4_35b_a3b_nvfp4.ignis` (content hash
+`a090c0140040e45d`), one server start for each drafter:
+
+```sh
+make build CUDA=1
+make start MODEL=qwen4-35b-a3b ARTIFACT=<qwen4_35b_a3b_nvfp4.ignis> SPEC=mtp          # then SPEC=dflash2 DRAFT_TOKENS=7
+make bench-structured STRUCTURED_LABEL=nvfp4-mtp STRUCTURED_ARGS='--out .scratch/994/structured-nvfp4-mtp.json'
+make stop
+```
+
+Each cell is three requests of up to 512 tokens, greedy, thinking off: the
+same prompt (the schema in its text) free, and held under
+`response_format` `json_schema`, `strict: true`, alone at one lane and beside
+three free chat streams. The card was shared with other work between the runs,
+so only the ratios within a run count. The raw tables and records are in
+`.scratch/994/`.
+
+| Drafter | Placement | Free tok/s | Held tok/s | Held over free | Misses a 100 tokens | Drafts kept, free cell | Drafts kept, held cell | Neighbours' tok/s beside free / held |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| MTP head | alone | 541.5 | 506.3 | **0.935** | 1.10 | 83.5% | 83.2% | |
+| MTP head | beside three | 263.2 | 268.5 | **1.020** | 1.10 | 71.8% | 69.9% | 259.5 / 263.2 |
+| DFlash2, 7 drafts | alone | 784.2 | 575.8 | 0.734 | 1.10 | 64.4% | 47.3% | |
+| DFlash2, 7 drafts | beside three | 256.4 | 251.8 | 0.982 | 1.10 | 64.8% | 63.6% | 254.7 / 255.2 |
+
+The tool call's row is not served: a strict tool on this model is still
+refused (`model_unsupported`, #1008).
+
+The counters over the alone cells (`ignis_speculative_*`): with the MTP head
+the free answers ran 456 verify rounds for 1,044 tokens and the held ones 261
+for 543, 1.30 and 1.08 drafts committed a round; with DFlash2 234 rounds for
+1,044 tokens and 171 for 543, 3.47 and 2.18 committed a round. Six misses in
+the 543 held tokens, all repaired.
+
+The correctness legs, on the merged tree, each once:
+
+- `qwen4_verify_cut_gpu` (the leaf seam, trellis file, two lanes a round): on
+  an MTP load with the held lane in lane 0, whose cut column the head's commit
+  writes again and the leaf keeps elsewhere, 10 runs cut inside in 16 rounds
+  and repaired; in lane 1, 3; on a DFlash2 load, 6. Every repair is the draw
+  a twin makes under the same set in one-token rounds over the same text, and
+  the neighbour's commits and drafts are the ones it makes beside a free lane,
+  round for round on the MTP load.
+- `qwen4_structured_output_gpu` (the routes, a load as `main` makes one, each
+  drafter, both files): `json_object` and a strict `json_schema` on chat
+  completions and on the Responses API parse and fit; the four held answers
+  ran 198 verify rounds with the MTP head and 162 with DFlash2 on the trellis
+  file, 156 and 114 on the NVFP4 one.
+- `qwen4_fixed_slots_gpu`, the program's digest of every chunk's and round's
+  logits, the MTP head's verify rounds among them: green.
+
+A request with no grammar does the device work it did before: a round
+with no held lane hands the leaf no host cut, copies no row and replays its
+graphs, and its stamps are the host's (`kernel/src/flash_next/kept_scores.h`).
+The digest above holds its bits. Its speed, this build against the base the
+spec's branches started from (main `76305c733` and the scenario of #1005),
+two starts each, the MTP head, NVFP4 file:
+
+```sh
+ignis-bench qwen4-compare --baseline <base ignis-server> --candidate <this ignis-server> \
+  --artifact <qwen4_35b_a3b_nvfp4.ignis> --agent-trace <reuse-191-trace.jsonl> --drafting mtp --starts 2 \
+  --exact-only --no-kernels --longest-tokens 0 --read-tokens 0 --samples 2 --agent-requests 2
+```
+
+The run is void as a measurement: other work compiled on the host beside
+both builds. Every writing figure reads the candidate 0.1 to 2.2% under the
+base (code -1.4%, JSON -2.2%, conversation -1.0%, prose -1.5%, four at once
+-0.1%, agent requests -0.2%), the JSON one past its starts' spread of 1.6%;
+the time a written token takes on the GPU is 1.97 ms in both builds and the
+host's work between rounds 0.02 ms in both, the difference sitting in the
+time the host takes to wake after the GPU (0.04 against 0.06 ms) while
+compiles ran. Every answer sent alone at temperature 0 is the base's, 28 of
+28, and the drafts each position committed are the base's on every single
+request.
+
+## Finding
+
+Observed: with the MTP head a held JSON answer writes at 0.935 of the same
+request free at one lane and 1.020 beside three other requests, and the
+requests beside it keep their drafts (69.9% of drafts kept against 71.8%
+beside a free one, their own rate 263.2 against 259.5 tok/s). The bar holds,
+and structured output is served on Qwen4-35B-A3B. With DFlash2 the held
+answer writes at 0.734 alone and 0.982 beside three.
+
+Inferred: the free and the held answer are not the same text. The free one is
+about twice as long (348 tokens against 181 a request), and the held request's
+prompt carries the schema's description after the conversation as every held
+`json_schema` request does; its keys follow the schema's order. DFlash2's
+drafts commit fewer tokens a round on the held answer (2.18 against 3.47)
+while its misses cut at most six of its 171 rounds, so the drafter's lower
+figure is the text it drafts, not the cut: a run that passes the grammar is
+committed as it would be free.
+
+## Implications
+
+- `ModelFamily::serves_structured_output` names Qwen4-35B-A3B; a held answer
+  keeps the model's drafters, and the requests beside it lose nothing.
+- Held tools are a separate opening (#1008): `serves_held_tools` stays the
+  27B's until a grammar holds this model's call form.
+- Flash-Next runs the same program, so the round holds there with no work of
+  its own; it stays refused until a held request is read on a Flash-Next load
+  (#581).
+
+## Limits and unknowns
+
+- One file benched, the NVFP4 one the RTX 5090 serves; the trellis file is
+  held to correctness by the GPU tests, not timed.
+- The speed of a request with no grammar against the base was read in a void
+  run, compiles beside it: the same device and host work a token, and
+  figures 0.1 to 2.2% under the base that a quiet card has not confirmed or
+  refuted.
+- Three requests a cell, greedy, one prompt: a figure of this scenario, not of
+  every schema.
+- The short check on a Flash-Next load was not run: it needs about 46 GB of
+  free host RAM, which the shared box did not have.
+
+## Follow-ups
+
+- [GitHub #1008](https://github.com/gpillon/ignis/issues/1008): held tools on
+  Qwen4-35B-A3B.
+- [GitHub #581](https://github.com/gpillon/ignis/issues/581): structured output
+  on Flash-Next.

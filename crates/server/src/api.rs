@@ -1375,6 +1375,10 @@ impl SamplingRequestFields {
             thinking_budget: None,
             // Set from the template beside the budget (`with_thinking_budget`).
             starts_in_reasoning: false,
+            // GitHub #1004: a chat's permitted draws are the model's own.
+            permitted_temperature: 1.0,
+            // GitHub #1001: and a chat measures no "no value".
+            measured: None,
         })
     }
 }
@@ -1729,9 +1733,10 @@ fn normalizes(raw: Option<&ignis_grammar::json::Json>, without_strict: WithoutSt
 /// without `strict` served as `without_strict` says and every tool not sent
 /// strict as the operator's `switch` says ([`tool_hold`]); `None` for a
 /// request with no held tool, which changes by no byte, and on a model that
-/// does not serve structured output, where `strict` stays inert and no tool
-/// is normalized (Flash-Next, #581). Qwen4-35B-A3B refuses a strict tool, and
-/// every tool with the switch at `held` (#803).
+/// holds no tool's calls, where `strict` stays inert and no tool is
+/// normalized (Flash-Next, #581). Qwen4-35B-A3B refuses a strict tool, and
+/// every tool with the switch at `held` (#803), until its calls are held
+/// (#1008): it serves an answer held to a format (#994), not a tool's call.
 ///
 /// Every strict and normalized tool is compiled when the request arrives,
 /// and the tool calls' grammar with them, once per distinct set of tools
@@ -1773,7 +1778,7 @@ pub(crate) fn held_tools(
         let message = format!("{param}: {} cannot hold a tool's calls to its schema; {instead}", active.family.name());
         return Err(error_response_naming(StatusCode::BAD_REQUEST, "invalid_request_error", "model_unsupported", message, Some(&param)));
     }
-    if !active.family.serves_structured_output() {
+    if !active.family.serves_held_tools() {
         return Ok(None);
     }
     let Some(grammars) = active.template.grammars() else { return Ok(None) };
@@ -1920,7 +1925,7 @@ pub(crate) fn held_content(
         (None, None) => (None, None),
     };
     let holds = |tool: usize| held_tools.as_ref().is_some_and(|held| held.calls.holds(tool));
-    let serves = server.active().family.serves_structured_output();
+    let serves = server.active().family.serves_held_tools();
     let echo = (0..raw.len())
         .map(|tool| {
             let strict = sent_function(&raw[tool]).get("strict") == Some(&ignis_grammar::json::Json::Bool(true));
@@ -1939,8 +1944,8 @@ pub(crate) fn held_content(
 /// What the operator's switch at `held` would hold of a request's resolved
 /// `tools` (`raw` as sent), as [`held_tools`] would hold them at `held`,
 /// for the call check (GitHub #641); nothing is compiled until a call needs
-/// it. `None` without metrics, with no tool declared, on a model that does not serve structured
-/// output, and where `held` would leave every normalized tool free: with
+/// it. `None` without metrics, with no tool declared, on a model that holds no tool's calls
+/// (#1008), and where `held` would leave every normalized tool free: with
 /// thinking on and no single-token `</think>` to hold the content after.
 fn at_held(
     server: &Server,
@@ -1957,7 +1962,7 @@ fn at_held(
         return None;
     }
     let active = server.active();
-    if !active.family.serves_structured_output() {
+    if !active.family.serves_held_tools() {
         return None;
     }
     let grammars = active.template.grammars()?;

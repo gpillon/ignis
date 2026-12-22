@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use ignis_core::{Compute, DecodeJob, DecodeParams, PrefillJob, RequestId};
-use ignis_runtime::{DecodeLane, LaneRun, RuntimeCompute, RuntimeStats, StepLeaf, TransferWindow};
+use ignis_runtime::{DecodeLane, LaneRun, RuntimeCompute, RuntimeStats, SpanDrawn, StepLeaf, TransferWindow};
 
 /// The stub's blob: long enough for several 8 KiB windows, and not a whole
 /// number of them.
@@ -164,10 +164,10 @@ impl StepLeaf for ByteLeaf {
         _redirect: Option<&mut ignis_runtime::DrawRedirect<'_>>,
         _out_logits: Option<&mut [f32]>,
         _attention: Option<&mut ignis_runtime::AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         let seed = tokens.iter().fold(17u32, |h, &t| h.wrapping_mul(31).wrapping_add(t));
         sequence.bytes = (0..BLOB_BYTES).map(|i| (seed as usize + i * 7 + i / 977) as u8).collect();
-        Ok(0.0)
+        Ok(SpanDrawn::default())
     }
     /// None: the stub draws nothing ahead, its round emits a hash of the
     /// bytes it flips, so its prefill emits no token (#518).
@@ -278,6 +278,7 @@ pub fn decode(compute: &RuntimeCompute<ByteLeaf>, request: RequestId, rounds: u3
         permitted: None,
         reasoning_close: None,
         anchor_emitted: false,
+        emits_draw: false,
         checked: false,
     };
     (0..rounds)

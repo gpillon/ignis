@@ -54,8 +54,8 @@ use ignis_core::{ArtifactHash, BlobIdentity};
 
 use crate::cuda_leaf::{close_id, encode_into_pool, redirect_stop_ids, step_redirect};
 use crate::{
-    AttentionRead, DecodeLane, DrawRedirect, LaneRun, MultimodalSpan, ReservedBytes, RuntimeStats, StepLeaf,
-    TransferWindow,
+    AttentionRead, DecodeLane, DrawRedirect, LaneRun, MultimodalSpan, ReservedBytes, RuntimeStats, SpanDrawn,
+    StepLeaf, TransferWindow,
 };
 
 /// The block before the pool's bytes in a Flash-Next blob: the n-gram
@@ -464,6 +464,11 @@ impl FlashNextLeaf {
     /// lane's context moved past its committed run. GitHub #829: `drafted` is
     /// the width's window, the drafts its next round is handed, of which a
     /// DFlash2 lane keeps those its draft length chooses.
+    ///
+    /// GitHub #994 (spec #997): with `cut`, the commit of every
+    /// [`DecodeLane::checked`] lane is the host's to cut (`StepLeaf::decode_cut`),
+    /// and its pending draft keeps the scores of its column for a repair; every
+    /// other lane's round is the one it is without.
     fn verify(
         &self,
         model: &FlashNextModel,
@@ -471,6 +476,7 @@ impl FlashNextLeaf {
         lanes: &[DecodeLane<'_>],
         window: u32,
         drafted: u32,
+        cut: Option<&mut dyn FnMut(usize, &[TokenId]) -> usize>,
     ) -> Result<Vec<LaneRun>, i32> {
         let columns = window as usize + 1;
         let mut drafts: Vec<Vec<i32>> = Vec::with_capacity(sequences.len());
@@ -513,12 +519,54 @@ impl FlashNextLeaf {
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
         chain_timing::lap(Part::Scheduler);
-        let runs = if self.table.is_whole() {
-            let rows = Self::rows_now(pending, seqs.len() * columns * self.table.token_bytes())?;
-            step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, drafted, &rows, None)
-        } else {
-            let mut fill = Self::rows_when_asked(pending);
-            step::decode_flash_next_verify_deferred(&model.model, &model.pool, &mut seqs, &verify, window, drafted, &mut fill)
+        // GitHub #994: the checked lanes' commits are the host's to cut.
+        let checked: Vec<bool> = lanes.iter().map(|lane| lane.checked).collect();
+        let mut ids: Vec<TokenId> = Vec::new();
+        let mut host_cut = cut.map(|cut| {
+            move |lane: usize, run: &[i32]| -> usize {
+                ids.clear();
+                ids.extend(run.iter().map(|&id| id as TokenId));
+                cut(lane, &ids)
+            }
+        });
+        let runs = match (self.table.is_whole(), host_cut.as_mut()) {
+            (true, None) => {
+                let rows = Self::rows_now(pending, seqs.len() * columns * self.table.token_bytes())?;
+                step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, drafted, &rows, None)
+            }
+            (true, Some(host_cut)) => {
+                let rows = Self::rows_now(pending, seqs.len() * columns * self.table.token_bytes())?;
+                step::decode_flash_next_verify_cut(
+                    &model.model,
+                    &model.pool,
+                    &mut seqs,
+                    &verify,
+                    window,
+                    drafted,
+                    &rows,
+                    None,
+                    &checked,
+                    host_cut,
+                )
+            }
+            (false, None) => {
+                let mut fill = Self::rows_when_asked(pending);
+                step::decode_flash_next_verify_deferred(&model.model, &model.pool, &mut seqs, &verify, window, drafted, &mut fill)
+            }
+            (false, Some(host_cut)) => {
+                let mut fill = Self::rows_when_asked(pending);
+                step::decode_flash_next_verify_deferred_cut(
+                    &model.model,
+                    &model.pool,
+                    &mut seqs,
+                    &verify,
+                    window,
+                    drafted,
+                    &mut fill,
+                    &checked,
+                    host_cut,
+                )
+            }
         }
         .map_err(|e| leaf_error("decode", e))?;
         Self::ran_on_the_gpu(model);
@@ -556,6 +604,112 @@ impl FlashNextLeaf {
             });
         }
         Ok(out)
+    }
+
+    /// One round of `lanes` (GitHub #994: [`StepLeaf::decode`], and with
+    /// `cut` [`StepLeaf::decode_cut`]). Spec flash-next/07: a speculative load
+    /// verifies at its width's window, unless a lane is constrained (a draft
+    /// knows nothing of a set), a lane is checked with no host cut, or a lane
+    /// has no room for the positions the round writes; then the round is a
+    /// plain step for every lane. A lane held to a grammar whose run the host
+    /// cuts costs its neighbours nothing: they keep their drafts.
+    fn decode_round(
+        &self,
+        model: &FlashNextModel,
+        sequences: &mut [&mut FlashNextSequence],
+        lanes: &[DecodeLane<'_>],
+        cut: Option<&mut dyn FnMut(usize, &[TokenId]) -> usize>,
+    ) -> Result<Vec<LaneRun>, i32> {
+        // The staging ring lent before the round's launch (a verify round's too).
+        self.lend_before_round(model)?;
+        // GitHub #994: the host's cut, where a lane is checked.
+        let cut = cut.filter(|_| lanes.iter().any(|lane| lane.checked));
+        if let Some(speculation) = self.options.speculation {
+            // GitHub #829: a DFlash2 round runs at its lanes' longest draft length, within the
+            // width's window, which drafts its next round.
+            let drafted = speculation.window(sequences.len() as u32);
+            let longest = sequences.iter().map(|s| s.drafts.len()).max().unwrap_or(0);
+            let window = speculation.draft_length().round_window(drafted, longest, sequences.len() as u32);
+            let mtp = speculation.backend() == SpeculativeBackend::Mtp;
+            // The kernel's room is the sequence's own token capacity as well as the
+            // load's context: once the tightest lane is too near the end of either
+            // for the window's writes, the round is a plain step, never a hard error
+            // and never a narrower window, which the leaf refuses (GitHub #329).
+            let room = sequences
+                .iter()
+                .map(|s| {
+                    let stats = s.seq.stats();
+                    stats.token_capacity.min(u64::from(self.options.max_context_tokens)).saturating_sub(stats.position)
+                })
+                .min()
+                .unwrap_or(0);
+            let window = flash_next_window_within(window, drafted, mtp, room);
+            if window > 0 && lanes.iter().all(|lane| lane.permitted.is_empty() && (cut.is_some() || !lane.checked)) {
+                return self.verify(model, sequences, lanes, window, drafted, cut);
+            }
+        }
+        // Each lane's pending token, hashed on its own context: the rows the
+        // round's n-gram embedding reads for the token it consumes.
+        let pending: Vec<[u32; 1]> = sequences
+            .iter()
+            .map(|s| s.seq.pending_token().map(|t| [t as u32]).ok_or(()))
+            .collect::<Result<_, ()>>()
+            .map_err(|()| leaf_error("decode", "a lane was not prefilled".to_string()))?;
+        // Each lane's context moves only once the round has run: on an error
+        // every sequence is left as it was.
+        let mut contexts: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
+        // GitHub #820: the rows' reads sent now, the rows gathered when the
+        // round asks for them (Self::rows_when_asked), or before the call
+        // with the whole table in RAM (Self::rows_now).
+        let rows = {
+            let mut batch: Vec<(&mut NgramContext, &[u32])> =
+                contexts.iter_mut().zip(&pending).map(|(c, t)| (c, &t[..])).collect();
+            self.rows_sent(&mut batch)?
+        };
+        let permitted: Vec<Vec<i32>> =
+            lanes.iter().map(|lane| lane.permitted.iter().map(|&t| t as i32).collect()).collect();
+        let stop_ids: Vec<Vec<i32>> =
+            lanes.iter().map(|lane| lane.stop_ids.iter().map(|&t| t as i32).collect()).collect();
+        // Each lane's draw under its sampling, its set and its reasoning
+        // redirect (GitHub #315), which reads its stop ids.
+        let draws: Vec<step::LaneDraw<'_>> = lanes
+            .iter()
+            .zip(&permitted)
+            .zip(&stop_ids)
+            .map(|((lane, ids), stops)| step::LaneDraw {
+                sampling: sampling_params(lane.params),
+                permitted: ids,
+                redirect: step::Redirect {
+                    stop_ids: stops,
+                    close_id: close_id(lane.reasoning_close),
+                },
+                permitted_temperature: lane.params.permitted_temperature,
+                measured: None,
+            })
+            .collect();
+        let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
+        chain_timing::lap(Part::Scheduler);
+        let drawn = if self.table.is_whole() {
+            let rows = Self::rows_now(rows, seqs.len() * self.table.token_bytes())?;
+            step::decode_program_round(&model.model, &model.pool, &mut seqs, &draws, Some(&rows))
+        } else {
+            let mut fill = Self::rows_when_asked(rows);
+            step::decode_program_round_deferred(&model.model, &model.pool, &mut seqs, &draws, &mut fill)
+        }
+        .map_err(|e| leaf_error("decode", e))?;
+        Self::ran_on_the_gpu(model);
+        for (sequence, context) in sequences.iter_mut().zip(contexts) {
+            sequence.context = context;
+            sequence.drafts.clear();
+        }
+        Ok(drawn
+            .into_iter()
+            .zip(lanes)
+            .map(|(drawn, lane)| LaneRun {
+                redirected: drawn.redirected,
+                ..LaneRun::drawn(drawn.token as TokenId, (!lane.permitted.is_empty()).then_some(drawn.probability))
+            })
+            .collect())
     }
 
     /// GitHub #820: a round's n-gram rows hashed and planned against the
@@ -619,7 +773,7 @@ impl FlashNextLeaf {
         redirect: Option<&mut DrawRedirect<'_>>,
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         self.hand_back(model)?;
         self.run_prefill_span(
             model,
@@ -657,7 +811,7 @@ impl FlashNextLeaf {
         mut redirect: Option<&mut DrawRedirect<'_>>,
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
-    ) -> Result<f32, (&'static str, String)> {
+    ) -> Result<SpanDrawn, (&'static str, String)> {
         let mut context = sequence.context.clone();
         // GitHub #951: the next span the scheduler named for this prefill, taken.
         let next_span = std::mem::take(&mut sequence.next_span);
@@ -692,9 +846,14 @@ impl FlashNextLeaf {
             // GitHub #974: a chunk below the floor keeps nothing for a DFlash2
             // drafter, so the program may run it as a graph.
             u64::from(drafter_floor),
-            sampling_params(params),
-            &permitted,
-            step_redirect(redirect.as_deref(), &stop_ids),
+            step::LaneDraw {
+                sampling: sampling_params(params),
+                permitted: &permitted,
+                redirect: step_redirect(redirect.as_deref(), &stop_ids),
+                permitted_temperature: params.permitted_temperature,
+                // GitHub #1001: the "no value" its first step measures.
+                measured: params.measured.map(|token| token as i32),
+            },
             &mut fill,
             span,
             None,
@@ -708,7 +867,7 @@ impl FlashNextLeaf {
         if let Some(redirect) = redirect.as_deref_mut() {
             redirect.redirected = drawn.redirected;
         }
-        Ok(drawn.probability)
+        Ok(SpanDrawn { probability: drawn.probability, measured: drawn.measured })
     }
 
     /// A blob's bytes: the context block, then the pool's `pool_bytes`.
@@ -1077,7 +1236,7 @@ impl StepLeaf for FlashNextLeaf {
         redirect: Option<&mut DrawRedirect<'_>>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         if attention.is_some() {
             return Err(leaf_error("prefill", "Qwen3.8-Flash-Next serves no attention readouts".to_string()));
         }
@@ -1118,7 +1277,7 @@ impl StepLeaf for FlashNextLeaf {
         span: MultimodalSpan<'_, Self::Media>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         if attention.is_some() {
             return Err(leaf_error("prefill", "Qwen3.8-Flash-Next serves no attention readouts".to_string()));
         }
@@ -1156,8 +1315,8 @@ impl StepLeaf for FlashNextLeaf {
     }
 
     // GitHub #1006 (spec #997): the program keeps a prefill's and a plain
-    // round's draw's scores, as the 27B's does; a verify round's not yet
-    // (#994), and no host cut runs here, so a held lane's rounds are plain.
+    // round's draw's scores, as the 27B's does, and (#994) a verify round's
+    // for a lane whose run the host cut.
     fn repair(
         &self,
         model: &Self::Model,
@@ -1176,95 +1335,19 @@ impl StepLeaf for FlashNextLeaf {
         sequences: &mut [&mut Self::Sequence],
         lanes: &[DecodeLane<'_>],
     ) -> Result<Vec<LaneRun>, i32> {
-        // The staging ring lent before the round's launch (a verify round's too).
-        self.lend_before_round(model)?;
-        // Spec flash-next/07: a speculative load verifies at its width's
-        // window, unless a lane is constrained (a draft knows nothing of a
-        // set) or has no room for the positions the round writes.
-        if let Some(speculation) = self.options.speculation {
-            // GitHub #829: a DFlash2 round runs at its lanes' longest draft length, within the
-            // width's window, which drafts its next round.
-            let drafted = speculation.window(sequences.len() as u32);
-            let longest = sequences.iter().map(|s| s.drafts.len()).max().unwrap_or(0);
-            let window = speculation.draft_length().round_window(drafted, longest, sequences.len() as u32);
-            let mtp = speculation.backend() == SpeculativeBackend::Mtp;
-            // The kernel's room is the sequence's own token capacity as well as the
-            // load's context: once the tightest lane is too near the end of either
-            // for the window's writes, the round is a plain step, never a hard error
-            // and never a narrower window, which the leaf refuses (GitHub #329).
-            let room = sequences
-                .iter()
-                .map(|s| {
-                    let stats = s.seq.stats();
-                    stats.token_capacity.min(u64::from(self.options.max_context_tokens)).saturating_sub(stats.position)
-                })
-                .min()
-                .unwrap_or(0);
-            let window = flash_next_window_within(window, drafted, mtp, room);
-            if window > 0 && lanes.iter().all(|lane| lane.permitted.is_empty() && !lane.checked) {
-                return self.verify(model, sequences, lanes, window, drafted);
-            }
-        }
-        // Each lane's pending token, hashed on its own context: the rows the
-        // round's n-gram embedding reads for the token it consumes.
-        let pending: Vec<[u32; 1]> = sequences
-            .iter()
-            .map(|s| s.seq.pending_token().map(|t| [t as u32]).ok_or(()))
-            .collect::<Result<_, ()>>()
-            .map_err(|()| leaf_error("decode", "a lane was not prefilled".to_string()))?;
-        // Each lane's context moves only once the round has run: on an error
-        // every sequence is left as it was.
-        let mut contexts: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
-        // GitHub #820: the rows' reads sent now, the rows gathered when the
-        // round asks for them (Self::rows_when_asked), or before the call
-        // with the whole table in RAM (Self::rows_now).
-        let rows = {
-            let mut batch: Vec<(&mut NgramContext, &[u32])> =
-                contexts.iter_mut().zip(&pending).map(|(c, t)| (c, &t[..])).collect();
-            self.rows_sent(&mut batch)?
-        };
-        let permitted: Vec<Vec<i32>> =
-            lanes.iter().map(|lane| lane.permitted.iter().map(|&t| t as i32).collect()).collect();
-        let stop_ids: Vec<Vec<i32>> =
-            lanes.iter().map(|lane| lane.stop_ids.iter().map(|&t| t as i32).collect()).collect();
-        // Each lane's draw under its sampling, its set and its reasoning
-        // redirect (GitHub #315), which reads its stop ids.
-        let draws: Vec<step::LaneDraw<'_>> = lanes
-            .iter()
-            .zip(&permitted)
-            .zip(&stop_ids)
-            .map(|((lane, ids), stops)| step::LaneDraw {
-                sampling: sampling_params(lane.params),
-                permitted: ids,
-                redirect: step::Redirect {
-                    stop_ids: stops,
-                    close_id: close_id(lane.reasoning_close),
-                },
-            })
-            .collect();
-        let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
-        chain_timing::lap(Part::Scheduler);
-        let drawn = if self.table.is_whole() {
-            let rows = Self::rows_now(rows, seqs.len() * self.table.token_bytes())?;
-            step::decode_program_round(&model.model, &model.pool, &mut seqs, &draws, Some(&rows))
-        } else {
-            let mut fill = Self::rows_when_asked(rows);
-            step::decode_program_round_deferred(&model.model, &model.pool, &mut seqs, &draws, &mut fill)
-        }
-        .map_err(|e| leaf_error("decode", e))?;
-        Self::ran_on_the_gpu(model);
-        for (sequence, context) in sequences.iter_mut().zip(contexts) {
-            sequence.context = context;
-            sequence.drafts.clear();
-        }
-        Ok(drawn
-            .into_iter()
-            .zip(lanes)
-            .map(|(drawn, lane)| LaneRun {
-                redirected: drawn.redirected,
-                ..LaneRun::drawn(drawn.token as TokenId, (!lane.permitted.is_empty()).then_some(drawn.probability))
-            })
-            .collect())
+        self.decode_round(model, sequences, lanes, None)
+    }
+
+    // GitHub #994 (spec #997): a checked lane keeps speculation, and the
+    // verify commit takes the host's cut of its run, as on the 27B (#590).
+    fn decode_cut(
+        &self,
+        model: &Self::Model,
+        sequences: &mut [&mut Self::Sequence],
+        lanes: &[DecodeLane<'_>],
+        cut: &mut dyn FnMut(usize, &[TokenId]) -> usize,
+    ) -> Result<Vec<LaneRun>, i32> {
+        self.decode_round(model, sequences, lanes, Some(cut))
     }
 
     fn alloc_snapshot_buf(&self, bytes: u64) -> Result<Self::SnapshotBuf, i32> {

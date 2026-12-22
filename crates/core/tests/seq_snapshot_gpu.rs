@@ -58,7 +58,7 @@ use ignis_core::model_load::{Model, load_qwen38_27b, load_qwen38_27b_with_option
 use ignis_core::RopeScaling;
 use ignis_core::seq::{Seq, SeqPool, SeqPoolBudget, snapshot_format_version};
 use ignis_core::step::{
-    MultimodalPrefill, Redirect, SamplingParams, decode_program_batch, prefill_program,
+    LaneDraw, MultimodalPrefill, SamplingParams, decode_program_batch, prefill_program,
     prefill_program_multimodal,
 };
 
@@ -111,10 +111,8 @@ fn prefill_multimodal_and_decode<'p>(
         None,
         false,
         false,
-        SamplingParams::greedy(),
         // No permitted set (GitHub #242): this prefills a prompt.
-        &[],
-        Redirect::NONE,
+        LaneDraw::free(SamplingParams::greedy()),
         MultimodalPrefill { positions, rope_delta, media: None, previous: None },
         None,
         None,

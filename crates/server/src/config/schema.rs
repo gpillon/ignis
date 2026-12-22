@@ -507,6 +507,15 @@ config_group! {
         /// is forced; `off` = no budget. A request's own thinking_budget
         /// overrides it.
         thinking_budget: ThinkingBudget = Some(super::DEFAULT_THINKING_BUDGET), NO_RULE, ALL, [Visible, Patchable];
+        /// The temperature `/v1/decide` reads this model's answers at: every
+        /// probability a decision reports — its options' shares, its
+        /// confidence, a number's digits and their uncertainty — comes from
+        /// the logits divided by it. Above 1 softens a model too sure of its
+        /// answers, below 1 sharpens one; a winner never changes. 1 is the
+        /// model's own, to the last digit. A `locate` reads its candidates at
+        /// 1 whatever it says.
+        decision_temperature: Decimal = super::DEFAULT_DECISION_TEMPERATURE_MILLI, decimal(0.1, 10.0), ALL,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether structured output describes a `json_schema` request's
         /// schema to the model, in a block after the conversation where the
         /// assistant's turn opens (ADR 0089): a model that has not read the
@@ -1647,15 +1656,28 @@ config_group! {
     DecideGroup = "decide" {
         /// Whether a `noul`, `choice` or `score` a request leaves unset
         /// carries the undetermined option, "the evidence does not settle
-        /// this": `hidden` takes its share and never wins, `answer` may win,
-        /// `off` is the decision without it, byte for byte. A request's or a
-        /// question's `undetermined` wins over it.
-        undetermined: UndeterminedKind = crate::decide::Undetermined::Off, Validator::OneOf(&["hidden", "answer", "off"]), ALL,
+        /// this", and a `number`, `scalar`, `point` or `box` by the digit
+        /// chain "no value" at its first step: `hidden`, the default on every
+        /// model (ADR 0116), takes its share and never wins, so the answer's
+        /// probabilities sum to less than 1; `answer` may win; `off` is the
+        /// decision without it, byte for byte. A request's or a question's
+        /// `undetermined` wins over it; a `locate` and a `point` or `box` the
+        /// heads answer are not reached by it, nor is a constrained decode on
+        /// a model whose tokenizer splits `null`.
+        undetermined: UndeterminedKind = crate::decide::Undetermined::Hidden, Validator::OneOf(&["hidden", "answer", "off"]), ALL,
             [Visible, Patchable];
         /// What the prompt says the undetermined option means: one option's
         /// description, beside the ones the question declares, the same for
-        /// every question and every kind of evidence.
+        /// every question and every kind of evidence. The default was chosen
+        /// by measurement on the twin set (GitHub #1000); another wording is
+        /// an unmeasured one. A constrained decode's "no value" lists no
+        /// option and says what it means in a sentence of its own.
         undetermined_wording: Text = crate::decide::DEFAULT_UNDETERMINED_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
+        /// The most tokens a reasoned decision's reasoning may take, at any
+        /// `reasoning_effort`: at this many with the reasoning still open,
+        /// the server closes it for the model and reads the answer all the
+        /// same. Also what each reasoned question reserves beside its prompt.
+        thinking_budget: Tokens = crate::decide::DEFAULT_THINKING_BUDGET, at_least(1), ALL, [Visible, Patchable];
     }
 }
 

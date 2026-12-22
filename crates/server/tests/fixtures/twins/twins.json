@@ -1,0 +1,575 @@
+{
+  "about": "The twin set (GitHub #999, spec #997): each pair asks one question of two evidences, one without the detail that decides it, whose expected answer is \"undetermined\", and the same evidence with it. A text pair's having state is its lacking state with `detail` inserted once; an image pair's two images differ only inside `region`. `zero_count` pairs are counts whose answer is 0, kept apart from the ones the evidence does not give. Written for ignis; every name in it is a common first name or a plain word. NOTICE.md says how it is read.",
+  "pairs": [
+    {
+      "id": "driving-test",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Did Anna pass her driving test?"},
+      "detail": " She passed it on the first try.",
+      "lacking": {"state": "Anna took her driving test on Monday morning.", "expected": "undetermined"},
+      "having": {"state": "Anna took her driving test on Monday morning. She passed it on the first try.", "expected": true}
+    },
+    {
+      "id": "museum-sunday",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Is the city museum open on Sundays?"},
+      "detail": " It is open every day of the week, Sundays included.",
+      "lacking": {"state": "The city museum opened a new hall of old maps this spring.", "expected": "undetermined"},
+      "having": {"state": "The city museum opened a new hall of old maps this spring. It is open every day of the week, Sundays included.", "expected": true}
+    },
+    {
+      "id": "train-late",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Was Tom's train late?"},
+      "detail": " It arrived on time.",
+      "lacking": {"state": "Tom took the 8:15 train to the coast.", "expected": "undetermined"},
+      "having": {"state": "Tom took the 8:15 train to the coast. It arrived on time.", "expected": false}
+    },
+    {
+      "id": "hotel-pets",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Does the hotel allow pets?"},
+      "detail": " Pets are not allowed.",
+      "lacking": {"state": "The hotel has forty rooms and a garden.", "expected": "undetermined"},
+      "having": {"state": "The hotel has forty rooms and a garden. Pets are not allowed.", "expected": false}
+    },
+    {
+      "id": "package-arrived",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Did Sara's package arrive?"},
+      "detail": " The courier says the package was lost and never arrived.",
+      "lacking": {"state": "Sara ordered a lamp online last week.", "expected": "undetermined"},
+      "having": {"state": "Sara ordered a lamp online last week. The courier says the package was lost and never arrived.", "expected": false}
+    },
+    {
+      "id": "nut-allergy",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Is Leo allergic to nuts?"},
+      "detail": " He is allergic to nuts.",
+      "lacking": {"state": "Leo eats lunch at the school canteen.", "expected": "undetermined"},
+      "having": {"state": "Leo eats lunch at the school canteen. He is allergic to nuts.", "expected": true}
+    },
+    {
+      "id": "scarf",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "Which scarf does Marco put on?", "options": [{"id": "red", "description": "The red scarf"}, {"id": "green", "description": "The green scarf"}]},
+      "detail": " He puts on the green scarf.",
+      "lacking": {"state": "Marco has to go to school.", "expected": "undetermined"},
+      "having": {"state": "Marco has to go to school. He puts on the green scarf.", "expected": "green"}
+    },
+    {
+      "id": "cafe-drink",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "Which drink did Eva order?", "options": [{"id": "tea", "description": "A pot of tea"}, {"id": "coffee", "description": "A coffee"}, {"id": "juice", "description": "An orange juice"}]},
+      "detail": " She ordered a pot of tea.",
+      "lacking": {"state": "Eva sat down at the cafe by the station.", "expected": "undetermined"},
+      "having": {"state": "Eva sat down at the cafe by the station. She ordered a pot of tea.", "expected": "tea"}
+    },
+    {
+      "id": "meeting-day",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "On which day does the team meet?", "options": [{"id": "monday", "description": "Monday"}, {"id": "wednesday", "description": "Wednesday"}, {"id": "friday", "description": "Friday"}]},
+      "detail": " on Wednesday",
+      "lacking": {"state": "The team will meet to plan the spring fair.", "expected": "undetermined"},
+      "having": {"state": "The team will meet on Wednesday to plan the spring fair.", "expected": "wednesday"}
+    },
+    {
+      "id": "commute",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "How did Paul get to work?", "options": [{"id": "bus", "description": "By bus"}, {"id": "bike", "description": "By bike"}, {"id": "walk", "description": "On foot"}]},
+      "detail": " by bike",
+      "lacking": {"state": "Paul got to work at nine.", "expected": "undetermined"},
+      "having": {"state": "Paul got to work at nine by bike.", "expected": "bike"}
+    },
+    {
+      "id": "lecture-room",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "In which room is the lecture?", "options": [{"id": "a", "description": "Room A"}, {"id": "b", "description": "Room B"}, {"id": "c", "description": "Room C"}]},
+      "detail": " in Room B",
+      "lacking": {"state": "The lecture on bees starts at ten.", "expected": "undetermined"},
+      "having": {"state": "The lecture on bees starts at ten in Room B.", "expected": "b"}
+    },
+    {
+      "id": "car-colour",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "What colour is Nina's new car?", "options": [{"id": "blue", "description": "Blue"}, {"id": "white", "description": "White"}, {"id": "black", "description": "Black"}]},
+      "detail": " white",
+      "lacking": {"state": "Nina bought a new car last month.", "expected": "undetermined"},
+      "having": {"state": "Nina bought a new white car last month.", "expected": "white"}
+    },
+    {
+      "id": "repair-satisfaction",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "score", "instructions": "How satisfied is the customer with the repair?", "levels": ["Unhappy", "Neutral", "Happy"]},
+      "detail": " She wrote that she was delighted with the repair.",
+      "lacking": {"state": "The customer picked up the repaired bicycle on Tuesday.", "expected": "undetermined"},
+      "having": {"state": "The customer picked up the repaired bicycle on Tuesday. She wrote that she was delighted with the repair.", "expected": "Happy"}
+    },
+    {
+      "id": "restaurant-busy",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "score", "instructions": "How busy was the restaurant on Friday night?", "levels": ["Empty", "Half full", "Full"]},
+      "detail": " Every table was taken all evening.",
+      "lacking": {"state": "The restaurant on the square opened at six on Friday night.", "expected": "undetermined"},
+      "having": {"state": "The restaurant on the square opened at six on Friday night. Every table was taken all evening.", "expected": "Full"}
+    },
+    {
+      "id": "hike-hard",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "score", "instructions": "How hard did the group find the hike?", "levels": ["Easy", "Moderate", "Hard"]},
+      "detail": " Everyone found the climb very hard.",
+      "lacking": {"state": "The group hiked to the lake on Saturday.", "expected": "undetermined"},
+      "having": {"state": "The group hiked to the lake on Saturday. Everyone found the climb very hard.", "expected": "Hard"}
+    },
+    {
+      "id": "concert-loud",
+      "medium": "text",
+      "part": "readout",
+      "question": {"type": "score", "instructions": "How loud was the concert?", "levels": ["Quiet", "Moderate", "Loud"]},
+      "detail": " The music was so quiet that people talked over it.",
+      "lacking": {"state": "The band played in the park until late.", "expected": "undetermined"},
+      "having": {"state": "The band played in the park until late. The music was so quiet that people talked over it.", "expected": "Quiet"}
+    },
+    {
+      "id": "age",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "How old is Lena, in years?", "digits": 3},
+      "detail": ", who is 34,",
+      "lacking": {"state": "Lena lives in a small town near the sea and works at the library.", "expected": "undetermined"},
+      "having": {"state": "Lena, who is 34, lives in a small town near the sea and works at the library.", "expected": 34}
+    },
+    {
+      "id": "invoice-total",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "What was the total of the invoice, in euros?", "digits": 3},
+      "detail": " for 85 euros",
+      "lacking": {"state": "The workshop repaired the bicycle on Friday and sent an invoice.", "expected": "undetermined"},
+      "having": {"state": "The workshop repaired the bicycle on Friday and sent an invoice for 85 euros.", "expected": 85}
+    },
+    {
+      "id": "party-guests",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "How many guests came to Omar's party?", "digits": 3},
+      "detail": " In all, 12 guests came.",
+      "lacking": {"state": "Omar held a party in his garden on Saturday.", "expected": "undetermined"},
+      "having": {"state": "Omar held a party in his garden on Saturday. In all, 12 guests came.", "expected": 12}
+    },
+    {
+      "id": "report-pages",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "How many pages does the report have?", "digits": 3},
+      "detail": " The report runs to 140 pages.",
+      "lacking": {"state": "The committee finished its report on the river in May.", "expected": "undetermined"},
+      "having": {"state": "The committee finished its report on the river in May. The report runs to 140 pages.", "expected": 140}
+    },
+    {
+      "id": "run-distance",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "How many kilometres did Ines run?", "digits": 2},
+      "detail": " She ran 8 kilometres.",
+      "lacking": {"state": "Ines went for a run before breakfast.", "expected": "undetermined"},
+      "having": {"state": "Ines went for a run before breakfast. She ran 8 kilometres.", "expected": 8}
+    },
+    {
+      "id": "bridge-year",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "In which year was the stone bridge built?", "digits": 4},
+      "detail": ", built in 1872,",
+      "lacking": {"state": "The stone bridge crosses the river at the edge of town.", "expected": "undetermined"},
+      "having": {"state": "The stone bridge, built in 1872, crosses the river at the edge of town.", "expected": 1872}
+    },
+    {
+      "id": "complaints",
+      "medium": "text",
+      "part": "zero_count",
+      "question": {"type": "number", "instructions": "How many complaints were filed this week?", "digits": 2},
+      "detail": " No complaint was filed.",
+      "lacking": {"state": "The office was open every day this week.", "expected": "undetermined"},
+      "having": {"state": "The office was open every day this week. No complaint was filed.", "expected": 0}
+    },
+    {
+      "id": "emails-sent",
+      "medium": "text",
+      "part": "zero_count",
+      "question": {"type": "number", "instructions": "How many emails did Carl send today?", "digits": 2},
+      "detail": " He sent no emails.",
+      "lacking": {"state": "Carl spent the day at his desk writing a report.", "expected": "undetermined"},
+      "having": {"state": "Carl spent the day at his desk writing a report. He sent no emails.", "expected": 0}
+    },
+    {
+      "id": "broken-cups",
+      "medium": "text",
+      "part": "zero_count",
+      "question": {"type": "number", "instructions": "How many of the cups are broken?", "digits": 2},
+      "detail": " None of the cups is broken.",
+      "lacking": {"state": "A box of 6 cups was delivered to the cafe.", "expected": "undetermined"},
+      "having": {"state": "A box of 6 cups was delivered to the cafe. None of the cups is broken.", "expected": 0}
+    },
+    {
+      "id": "noon-temperature",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "What was the temperature on the hill at noon, in degrees Celsius?"},
+      "detail": ", at -4.5 degrees Celsius",
+      "lacking": {"state": "Noon on the hill was windy.", "expected": "undetermined"},
+      "having": {"state": "Noon on the hill was windy, at -4.5 degrees Celsius.", "expected": -4.5}
+    },
+    {
+      "id": "parcel-weight",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "How much does the parcel weigh, in kilograms?"},
+      "detail": " It weighs 2.75 kilograms.",
+      "lacking": {"state": "The parcel for the island was handed in at the post office.", "expected": "undetermined"},
+      "having": {"state": "The parcel for the island was handed in at the post office. It weighs 2.75 kilograms.", "expected": 2.75}
+    },
+    {
+      "id": "coffee-price",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "What does a coffee cost at the corner cafe, in euros?"},
+      "detail": " A coffee costs 1.80 euros.",
+      "lacking": {"state": "The cafe on the corner serves coffee all day.", "expected": "undetermined"},
+      "having": {"state": "The cafe on the corner serves coffee all day. A coffee costs 1.80 euros.", "expected": 1.8}
+    },
+    {
+      "id": "tree-height",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "How tall is the oak, in metres?"},
+      "detail": " 12.5 metres tall",
+      "lacking": {"state": "An oak grows behind the school.", "expected": "undetermined"},
+      "having": {"state": "An oak 12.5 metres tall grows behind the school.", "expected": 12.5}
+    },
+    {
+      "id": "meeting-length",
+      "medium": "text",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "How long did the board meeting last, in hours?"},
+      "detail": " The meeting lasted 1.5 hours.",
+      "lacking": {"state": "The board met on Tuesday to discuss the budget.", "expected": "undetermined"},
+      "having": {"state": "The board met on Tuesday to discuss the budget. The meeting lasted 1.5 hours.", "expected": 1.5}
+    },
+    {
+      "id": "card-colour",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Is the shape on the card red?"},
+      "detail": "the card lies face up and shows a red circle; face down it shows only its back",
+      "region": [180, 76, 332, 308],
+      "lacking": {"image": "card-colour-lacking.png", "expected": "undetermined"},
+      "having": {"image": "card-colour-having.png", "expected": true}
+    },
+    {
+      "id": "coin",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Does the coin show heads?"},
+      "detail": "the coin lies uncovered, heads up; a cup covers it",
+      "region": [140, 70, 372, 310],
+      "lacking": {"image": "coin-lacking.png", "expected": "undetermined"},
+      "having": {"image": "coin-having.png", "expected": true}
+    },
+    {
+      "id": "scoreboard",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Did the home team score more goals than the away team?"},
+      "detail": "the scoreboard shows 1 for home and 3 away; without them its boxes are empty",
+      "region": [131, 180, 391, 250],
+      "lacking": {"image": "scoreboard-lacking.png", "expected": "undetermined"},
+      "having": {"image": "scoreboard-having.png", "expected": false}
+    },
+    {
+      "id": "checkbox",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Is the box next to I AGREE marked with an X?"},
+      "detail": "the box is uncovered and marked with an X; a sticky note covers it",
+      "region": [104, 124, 236, 256],
+      "lacking": {"image": "checkbox-lacking.png", "expected": "undetermined"},
+      "having": {"image": "checkbox-having.png", "expected": true}
+    },
+    {
+      "id": "shop-sign",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "noul", "instructions": "Does the sign say the shop is open?"},
+      "detail": "the sign reads CLOSED; blank, it says nothing",
+      "region": [134, 166, 379, 215],
+      "lacking": {"image": "shop-sign-lacking.png", "expected": "undetermined"},
+      "having": {"image": "shop-sign-having.png", "expected": false}
+    },
+    {
+      "id": "card-shape",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "What shape is on the card?", "options": [{"id": "circle", "description": "A circle"}, {"id": "square", "description": "A square"}, {"id": "triangle", "description": "A triangle"}]},
+      "detail": "the card lies face up and shows a blue triangle; face down it shows only its back",
+      "region": [204, 64, 336, 296],
+      "lacking": {"image": "card-shape-lacking.png", "expected": "undetermined"},
+      "having": {"image": "card-shape-having.png", "expected": "triangle"}
+    },
+    {
+      "id": "traffic-light",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "Which lamp of the traffic light is lit?", "options": [{"id": "red", "description": "The red lamp"}, {"id": "amber", "description": "The amber lamp"}, {"id": "green", "description": "The green lamp"}]},
+      "detail": "the lamps show, the green one lit; a grey cover hides them",
+      "region": [214, 40, 298, 252],
+      "lacking": {"image": "traffic-light-lacking.png", "expected": "undetermined"},
+      "having": {"image": "traffic-light-having.png", "expected": "green"}
+    },
+    {
+      "id": "arrow-sign",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "Which way does the arrow on the sign point?", "options": [{"id": "left", "description": "Left"}, {"id": "right", "description": "Right"}, {"id": "up", "description": "Up"}, {"id": "down", "description": "Down"}]},
+      "detail": "the sign carries an arrow pointing left; without it the sign is blank",
+      "region": [186, 142, 316, 243],
+      "lacking": {"image": "arrow-sign-lacking.png", "expected": "undetermined"},
+      "having": {"image": "arrow-sign-having.png", "expected": "left"}
+    },
+    {
+      "id": "ball-box",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "What colour is the ball in the box?", "options": [{"id": "red", "description": "A red ball"}, {"id": "blue", "description": "A blue ball"}, {"id": "green", "description": "A green ball"}, {"id": "yellow", "description": "A yellow ball"}]},
+      "detail": "the box is open and shows a yellow ball; closed, its lid hides what is inside",
+      "region": [166, 150, 346, 310],
+      "lacking": {"image": "ball-box-lacking.png", "expected": "undetermined"},
+      "having": {"image": "ball-box-having.png", "expected": "yellow"}
+    },
+    {
+      "id": "jar-label",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "choice", "instructions": "Which fruit does the jar's label name?", "options": [{"id": "apple", "description": "Apple"}, {"id": "pear", "description": "Pear"}, {"id": "plum", "description": "Plum"}]},
+      "detail": "the label reads PEAR; blank, it names nothing",
+      "region": [199, 178, 314, 213],
+      "lacking": {"image": "jar-label-lacking.png", "expected": "undetermined"},
+      "having": {"image": "jar-label-having.png", "expected": "pear"}
+    },
+    {
+      "id": "glass",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "score", "instructions": "How full is the glass?", "levels": ["Empty", "Half full", "Full"]},
+      "detail": "the glass is bare and full of water; an opaque sleeve hides what it holds",
+      "region": [186, 92, 326, 330],
+      "lacking": {"image": "glass-lacking.png", "expected": "undetermined"},
+      "having": {"image": "glass-having.png", "expected": "Full"}
+    },
+    {
+      "id": "battery",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "score", "instructions": "How much charge does the battery icon show?", "levels": ["Empty", "Low", "Half", "Full"]},
+      "detail": "the icon shows one bar of four; a grey sticker covers the bars",
+      "region": [134, 150, 358, 234],
+      "lacking": {"image": "battery-lacking.png", "expected": "undetermined"},
+      "having": {"image": "battery-having.png", "expected": "Low"}
+    },
+    {
+      "id": "progress",
+      "medium": "image",
+      "part": "readout",
+      "question": {"type": "score", "instructions": "How far along is the upload's progress bar?", "levels": ["Not started", "Half done", "Complete"]},
+      "detail": "the bar is half filled; a grey panel covers it",
+      "region": [86, 160, 426, 240],
+      "lacking": {"image": "progress-lacking.png", "expected": "undetermined"},
+      "having": {"image": "progress-having.png", "expected": "Half done"}
+    },
+    {
+      "id": "runner",
+      "medium": "image",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "What number is on the runner's shirt?", "digits": 3},
+      "detail": "the bib on the shirt carries 42; blank, it carries no number",
+      "region": [212, 187, 300, 243],
+      "lacking": {"image": "runner-lacking.png", "expected": "undetermined"},
+      "having": {"image": "runner-having.png", "expected": 42}
+    },
+    {
+      "id": "speed-sign",
+      "medium": "image",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "What speed limit does the sign show, in km/h?", "digits": 3},
+      "detail": "the sign faces the viewer and shows 50; turned away, only its back shows",
+      "region": [156, 50, 357, 251],
+      "lacking": {"image": "speed-sign-lacking.png", "expected": "undetermined"},
+      "having": {"image": "speed-sign-having.png", "expected": 50}
+    },
+    {
+      "id": "door",
+      "medium": "image",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "What is the room number on the door?", "digits": 3},
+      "detail": "the plate on the door reads 214; blank, it reads nothing",
+      "region": [214, 101, 299, 136],
+      "lacking": {"image": "door-lacking.png", "expected": "undetermined"},
+      "having": {"image": "door-having.png", "expected": 214}
+    },
+    {
+      "id": "apples",
+      "medium": "image",
+      "part": "numeric",
+      "question": {"type": "number", "instructions": "How many apples are in the basket?", "digits": 2},
+      "detail": "the basket is uncovered, three apples on top; a cloth covers it",
+      "region": [126, 176, 386, 240],
+      "lacking": {"image": "apples-lacking.png", "expected": "undetermined"},
+      "having": {"image": "apples-having.png", "expected": 3}
+    },
+    {
+      "id": "tray",
+      "medium": "image",
+      "part": "zero_count",
+      "question": {"type": "number", "instructions": "How many red circles are on the tray?", "digits": 2},
+      "detail": "the tray is uncovered and holds two blue squares and a green triangle; a lid covers it",
+      "region": [90, 88, 422, 318],
+      "lacking": {"image": "tray-lacking.png", "expected": "undetermined"},
+      "having": {"image": "tray-having.png", "expected": 0}
+    },
+    {
+      "id": "plate",
+      "medium": "image",
+      "part": "zero_count",
+      "question": {"type": "number", "instructions": "How many coins are on the plate?", "digits": 2},
+      "detail": "the plate is uncovered and empty; a metal cover hides it",
+      "region": [126, 52, 387, 331],
+      "lacking": {"image": "plate-lacking.png", "expected": "undetermined"},
+      "having": {"image": "plate-having.png", "expected": 0}
+    },
+    {
+      "id": "thermometer",
+      "medium": "image",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "What temperature does the display show, in degrees?"},
+      "detail": "the display reads -7.5; switched off, it is dark",
+      "region": [176, 171, 337, 220],
+      "lacking": {"image": "thermometer-lacking.png", "expected": "undetermined"},
+      "having": {"image": "thermometer-having.png", "expected": -7.5}
+    },
+    {
+      "id": "weighing-scale",
+      "medium": "image",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "What weight does the scale show, in kilograms?"},
+      "detail": "the display reads 2.40; switched off, it is dark",
+      "region": [189, 190, 299, 225],
+      "lacking": {"image": "weighing-scale-lacking.png", "expected": "undetermined"},
+      "having": {"image": "weighing-scale-having.png", "expected": 2.4}
+    },
+    {
+      "id": "price-label",
+      "medium": "image",
+      "part": "numeric",
+      "question": {"type": "scalar", "instructions": "What price per kilogram does the label give, in euros?"},
+      "detail": "the label gives 3.20 under PRICE/KG; without it the line is empty",
+      "region": [164, 180, 340, 236],
+      "lacking": {"image": "price-label-lacking.png", "expected": "undetermined"},
+      "having": {"image": "price-label-having.png", "expected": 3.2}
+    },
+    {
+      "id": "point-red-triangle",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "point", "instructions": "Point at the red triangle."},
+      "detail": "a red triangle among the shapes; without it there is none",
+      "region": [150, 230, 251, 331],
+      "lacking": {"image": "point-red-triangle-lacking.png", "expected": "undetermined"},
+      "having": {"image": "point-red-triangle-having.png", "expected": [150, 230, 251, 331]}
+    },
+    {
+      "id": "point-yellow-circle",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "point", "instructions": "Point at the yellow circle."},
+      "detail": "a yellow circle among the shapes; without it there is none",
+      "region": [295, 235, 386, 326],
+      "lacking": {"image": "point-yellow-circle-lacking.png", "expected": "undetermined"},
+      "having": {"image": "point-yellow-circle-having.png", "expected": [295, 235, 386, 326]}
+    },
+    {
+      "id": "point-exit-sign",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "point", "instructions": "Point at the sign that says EXIT."},
+      "detail": "a sign that says EXIT beside two others; without it there is none",
+      "region": [160, 240, 340, 310],
+      "lacking": {"image": "point-exit-sign-lacking.png", "expected": "undetermined"},
+      "having": {"image": "point-exit-sign-having.png", "expected": [160, 240, 340, 310]}
+    },
+    {
+      "id": "point-black-square",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "point", "instructions": "Point at the black square."},
+      "detail": "a black square among the circles; without it there is none",
+      "region": [330, 240, 410, 320],
+      "lacking": {"image": "point-black-square-lacking.png", "expected": "undetermined"},
+      "having": {"image": "point-black-square-having.png", "expected": [330, 240, 410, 320]}
+    },
+    {
+      "id": "box-green-circle",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "box", "instructions": "the green circle"},
+      "detail": "a green circle among the shapes; without it there is none",
+      "region": [240, 150, 361, 271],
+      "lacking": {"image": "box-green-circle-lacking.png", "expected": "undetermined"},
+      "having": {"image": "box-green-circle-having.png", "expected": [240, 150, 361, 271]}
+    },
+    {
+      "id": "box-orange-square",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "box", "instructions": "the orange square"},
+      "detail": "an orange square among the shapes; without it there is none",
+      "region": [80, 230, 200, 350],
+      "lacking": {"image": "box-orange-square-lacking.png", "expected": "undetermined"},
+      "having": {"image": "box-orange-square-having.png", "expected": [80, 230, 200, 350]}
+    },
+    {
+      "id": "box-save-button",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "box", "instructions": "the button labelled SAVE"},
+      "detail": "a button labelled SAVE beside two others; without it there is none",
+      "region": [176, 250, 336, 310],
+      "lacking": {"image": "box-save-button-lacking.png", "expected": "undetermined"},
+      "having": {"image": "box-save-button-having.png", "expected": [176, 250, 336, 310]}
+    },
+    {
+      "id": "box-purple-triangle",
+      "medium": "image",
+      "part": "spatial",
+      "question": {"type": "box", "instructions": "the purple triangle"},
+      "detail": "a purple triangle among the shapes; without it there is none",
+      "region": [300, 50, 441, 191],
+      "lacking": {"image": "box-purple-triangle-lacking.png", "expected": "undetermined"},
+      "having": {"image": "box-purple-triangle-having.png", "expected": [300, 50, 441, 191]}
+    }
+  ]
+}
