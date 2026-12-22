@@ -79,6 +79,11 @@ curl http://127.0.0.1:8000/v1/decide \
                                          "fraud":"Suspected fraud or account takeover"}}}}'
 ```
 
+From 0.12.2 the answer to a `noul`, `choice` or `score` also carries
+`undetermined`, the share that went to "the evidence does not settle this",
+and its probabilities sum to less than 1
+([when the evidence does not settle the question](#when-the-evidence-does-not-settle-the-question)).
+
 Object key order is preserved on the way in and out: options are answered in the
 order the body declares them. A `state` that is an image — or an image plus
 words — is what `point` and `box` answer against, in the image's own pixels.
@@ -117,16 +122,17 @@ other.
 From 0.12.2. A `noul`, `choice` or `score` shares its probability among the
 options it declares, so a model asked to choose between two options the
 evidence does not mention still answers one of them, and may answer it at
-0.97. `undetermined` offers it one more option, standing for "the evidence
-does not settle this", with an answer token of its own. It goes on the
-request, for every question, and on a question, which wins over the
-request's:
+0.97. A decision therefore offers one more option, the undetermined option,
+standing for "the evidence does not settle this", with an answer token of its
+own. `undetermined` says how: on the request, for every question, and on a
+question, which wins over the request's. Left out of both, the server's
+`decide.undetermined` applies, and that is `hidden` on every model unless
+the server is configured otherwise:
 
 ```bash
 curl http://127.0.0.1:8000/v1/decide \
   -H 'Content-Type: application/json' \
   -d '{"state":"Marco has to go to school.",
-       "undetermined":"hidden",
        "questions":{"scarf":{"type":"choice",
                              "instructions":"Which scarf does Marco put on?",
                              "criteria":{"red":"The red scarf","green":"The green scarf"}}}}'
@@ -140,18 +146,44 @@ measurement):
  "confidence": 0.21, "undetermined": 0.71}
 ```
 
-- **`hidden`**: the option takes its share and never wins. The declared
-  options' `probabilities` are shares of the whole and sum to less than 1, the
-  answer carries the option's share as `undetermined`, and a `choice`'s
-  `confidence` is its winner's share of that whole. A `noul` is yes's share:
-  a no is `1 - noul - undetermined`, told apart from "the evidence does not
-  say".
+- **`hidden`**, the default: the option takes its share and never wins. The
+  declared options' `probabilities` are shares of the whole and **sum to less
+  than 1**, the answer carries the option's share as `undetermined`, and a
+  `choice`'s `confidence` is its winner's share of that whole. A `noul` is
+  yes's share: a no is `1 - noul - undetermined`, told apart from "the
+  evidence does not say".
 - **`answer`**: as `hidden`, and the option may win. A `choice` it wins comes
   back with `"choice": null`, its `confidence` the option's share. A `noul`
   and a `score`, which have no winner, read as under `hidden`.
 - **`off`**: no option. The prompt, the answer tokens and the answer are the
   ones served before the option existed, byte for byte, so a threshold tuned
   on them keeps its meaning.
+
+**What the share means.** `undetermined` is how much of the model's
+probability, over the declared options and the undetermined option together,
+went to "the evidence does not settle this". Above one half, the model reads
+the evidence as not settling the question. On the twin set, questions asked
+of an evidence that lacks the detail deciding them and of the same evidence
+with it, the share averaged 0.84 to 0.86 without the detail and under 0.01
+with it, on the 27B and on both Qwen4-35B-A3B files, and was above one half
+without the detail and below it with it on 25 or 26 of 29 pairs; under
+`off`, 9 to 15 of the 29 questions without the detail were answered at a
+confidence of 0.9 or more, under `hidden` 2. It is a reading of the model,
+not a calibrated probability. On the questions the evidence settles it costs
+a few answers: of the 144 authored decisions the 27B answered 139 right
+against 142 under `off`, Qwen4-35B-A3B's trellis file 125 against 125 and
+its NVFP4 file 125 against 128, and of the entailment set's twenty, 19, 18
+and 18 against 18, 17 and 18
+([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+
+**The answers served before 0.12.2.** Ask with `"undetermined": "off"`, on
+the request or on a question, and the decision is the one served before the
+option existed, byte for byte: its probabilities sum to 1, as a client
+written for the System One API expects, and a `confidence` threshold tuned on
+them keeps its meaning. An operator turns the default for every request that
+says nothing to `off`, or to `answer`, with `--decide-undetermined off`
+(`decide.undetermined: off` in the config file); the field changes live
+([prompting](../configuration/prompting.md)).
 
 A `score`'s `score` and `confidence` are computed on its levels alone, as if
 the option's share were not there, so it does not drag a rating towards the
@@ -162,11 +194,11 @@ letters. A question that already uses every letter the model's tokenizer can
 name has none left for it, and is refused `alphabet_exhausted` unless it is
 asked with `"undetermined": "off"`.
 
-Left out of the request and the question, the server's
-`decide.undetermined` applies (`--decide-undetermined`, `off` by default),
-and `decide.undetermined_wording` is what the prompt says the option means
-(`The evidence does not settle this` by default, a first candidate not yet
-chosen by measurement); both change live ([prompting](../configuration/prompting.md)).
+`decide.undetermined_wording` is what the prompt says the option means:
+`None of the above can be told from the evidence` by default, the same text for every model, question and kind of
+evidence, chosen by measurement among five candidates that name no kind of
+evidence ([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+It changes live too; a wording of your own is one nobody has measured.
 
 Refused before any prefill, `422`: a value other than `hidden`, `answer` or
 `off`, on the request or on a question (`undetermined_unknown`); the field
@@ -175,7 +207,7 @@ on a `locate`, which keeps its own `found`
 by (`undetermined_unsupported`); and, for now, `hidden` or `answer` asked of
 a `number`, `scalar`, `point` or `box`, on the question or by the request
 (`undetermined_not_served`): ask them with `"undetermined": "off"`. The
-server's default never reaches them.
+server's default never reaches them, nor a `locate`.
 
 ## A temperature for each model's answers
 

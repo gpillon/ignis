@@ -102,11 +102,16 @@ pub const DIRECT_SYSTEM: &str = "Apply the supplied criterion to the supplied ev
 /// What the prompt says the **undetermined option** means (GitHub #998),
 /// the default of `decide.undetermined_wording`.
 ///
-/// A first candidate, not a measured text: it names no kind of evidence, so
-/// it reads the same over a text and over an image, and #997's study chooses
-/// the wording among a few such candidates on the twin set. Until then an
-/// operator may try another without a build.
-pub const DEFAULT_UNDETERMINED_WORDING: &str = "The evidence does not settle this";
+/// **Measured, not chosen by ear** (GitHub #1000): of five candidates that
+/// name no kind of evidence, so that each reads the same over a text and over
+/// an image, this one separated the most twin pairs, its share above one
+/// half on the evidence that lacks the deciding detail and below on its twin,
+/// summed over the 27B and Qwen4-35B-A3B's two files
+/// (`docs/findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md`).
+/// The candidates were within three pairs of each other on 87, so another
+/// wording is not known to be worse, only unmeasured: an operator may try one
+/// without a build.
+pub const DEFAULT_UNDETERMINED_WORDING: &str = "None of the above can be told from the evidence";
 
 /// Options one question may declare.
 ///
@@ -2823,7 +2828,7 @@ A `point` is answered **in one pass** by default (ADR 0038): the prefill that fo
 
 A `box` answers with the digit chain unless it asks for `\"method\": \"head\"`: the same extent, read in the same one pass, in the same pixels and 0-999 scale as the chain's, with one image token of `uncertainty` per edge and no `digits`. A load without a head set refuses a head `box`. Every point and box answer names its `method`.
 
-`undetermined`, on the request and on a question (the question's wins, the server's `decide.undetermined` when neither says), offers a `noul`, `choice` or `score` one more option, standing for \"the evidence does not settle this\" (its wording is `decide.undetermined_wording`), with an answer token of its own. `hidden`: it takes its share and never wins, so the declared options' `probabilities` are shares of the whole and sum to less than 1, and the answer carries the option's share as `undetermined`. `answer`: as `hidden`, and it may win, so a `choice` comes back with `choice: null`. `off`: the decision, prompt and answer, is the one served before the option existed, byte for byte. A `score`'s value and confidence are computed on its levels alone. A `locate` keeps its own not-found and refuses the field; `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` is refused for now (`undetermined_not_served`).
+`undetermined`, on the request and on a question (the question's wins, the server's `decide.undetermined`, `hidden` unless configured, when neither says), offers a `noul`, `choice` or `score` one more option, standing for \"the evidence does not settle this\" (its wording is `decide.undetermined_wording`), with an answer token of its own. `hidden`: it takes its share and never wins, so the declared options' `probabilities` are shares of the whole and sum to less than 1, and the answer carries the option's share as `undetermined`. `answer`: as `hidden`, and it may win, so a `choice` comes back with `choice: null`. `off`: the decision, prompt and answer, is the one served before the option existed, byte for byte. A `score`'s value and confidence are computed on its levels alone. A `locate` keeps its own not-found and refuses the field; `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` is refused for now (`undetermined_not_served`).
 
 Every fault a caller can commit refuses the whole request with a 422 before the first submit: a caller never pays a prefill for nineteen good questions and a refusal on the twentieth. Only an engine fault lands per-answer, as an `error` answer beside its siblings.
 
@@ -2871,7 +2876,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
                         "required": ["type", "instructions"],
                     },
                 },
-                "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "One more option, \"the evidence does not settle this\": hidden takes its share and never wins (the answer's undetermined), answer may win (a choice of null), off is none. The server's default when left out." },
+                "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "One more option, \"the evidence does not settle this\": hidden takes its share and never wins (the answer's undetermined), answer may win (a choice of null), off is none. The server's default, hidden unless configured, when left out." },
                 "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Reason before each answer is read, at this effort: about a hundred tokens a question on Qwen4-35B-A3B and two hundred on the 27B, for an answer that needs an inference. none (the default) reads it at once." },
                 "include_reasoning": { "type": "boolean", "description": "Return each reasoned answer's reasoning as its reasoning_content." },
             },

@@ -122,7 +122,7 @@ mod tests {
     fn arguments(message: &[u8]) -> Result<Arguments, String> {
         let table = crate::connector::tools::Table::from_document(&crate::api::openapi(), false);
         let tool = table.named(TOOL).expect("decide is listed");
-        assert_eq!(tool.arguments(), ["questions", "state", "undetermined"]);
+        assert_eq!(tool.arguments(), ["include_reasoning", "questions", "reasoning_effort", "state", "undetermined"]);
         super::arguments(message, &tool.arguments())
     }
 
@@ -138,11 +138,12 @@ mod tests {
         assert_eq!(arguments(none), Ok(Arguments::Taken("{}".to_owned())));
     }
 
-    /// The route's `model` and thinking fields are refused by name, wherever
-    /// they sit in the object.
+    /// The route's `model` and chat's thinking fields are refused by name,
+    /// wherever they sit in the object (`reasoning_effort` is a decision's
+    /// own since GitHub #1002, and taken).
     #[test]
     fn any_other_argument_is_refused_by_name() {
-        for name in ["model", "enable_thinking", "reasoning_effort", "preserve_thinking", "chat_template_kwargs", "stateX"] {
+        for name in ["model", "enable_thinking", "preserve_thinking", "chat_template_kwargs", "stateX"] {
             let written = format!(r#"{{"state": "s", "{name}": 1, "questions": {{}}}}"#);
             assert_eq!(arguments(&call_of(TOOL, &written)), Ok(Arguments::Refused(name.to_owned())), "{name}");
         }
