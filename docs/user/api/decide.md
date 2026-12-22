@@ -115,7 +115,9 @@ Its answers are not the 27B's. On the 144 authored decisions the 27B reads
 139 right, Qwen4-35B-A3B's trellis file reads 128 and its NVFP4 file 130; its
 declared options hold the answer mass as the 27B's do, and a decision takes
 33 to 42 ms on an RTX 5090
-([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
+([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)),
+about 106 ms through HTTP on a server with the host's retained slots on, its
+default ([what each model's confidence is worth](#what-each-models-confidence-is-worth)).
 A threshold on `confidence` tuned on one model is measured again on the
 other.
 
@@ -297,21 +299,56 @@ draws, with the `uncertainty` summed from them. Above 1 the answers soften
 toward even odds; below 1 they sharpen. What is answered does not move: a
 `choice` has the same winner and a number the same digits at any
 temperature. At 1 every figure is the one the model reads, to
-the last digit.
+the last digit. One exception was measured: on Qwen4-35B-A3B's NVFP4 file at
+2.4, under `answer`, one constrained decode of 31 answered no value where at 1
+it gave its value; under `hidden` and on every readout nothing moved
+([the study](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md)).
 
 A `locate` reads its candidates at 1 whatever the setting, so its `found` and
 its `pointers` keep the thresholds they were measured at, and a `point` or
 `box` read from the attention heads has no logits to divide. The answer mass
 on the metrics listener is the model's own at any temperature.
 
-Qwen4-35B-A3B is more often wrong when sure: of its authored decisions read
-at 0.9 or more, 10 of 133 are wrong on the trellis file and 5 of 121 on the
-NVFP4 file ([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)),
-where the 27B had none wrong of 118
-([the 27B's](../../findings/2026-09-19-typed-option-logit-readout.md)). The
-study of GitHub #997 measures how often each model is right at each level of
-confidence and proposes a temperature for each; the default stays 1 whatever
-it reads.
+### What each model's confidence is worth
+
+Measured on an RTX 5090 over the 144 authored decisions read under `hidden`,
+the default, each model served with its defaults
+([the study](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md)):
+
+| Model | Right | Answers at 0.9 or more, of them wrong | The temperature that fits | At the one proposed |
+|---|---|---|---|---|
+| Qwen4-35B-A3B, NVFP4 file | 125 | 121, 8 wrong | 2.39 | 2.5: 75, 2 wrong |
+| Qwen4-35B-A3B, trellis file | 125 | 130, 10 wrong | 2.85 | 2.5: 103, 2 wrong |
+| 27B | 139 | 106, none wrong | 0.75 | 0.75: 118, none wrong |
+| 27B, 16 GB file (`rtx-16gb`) | 141 | 96, none wrong | 0.67 | 0.75: 118, none wrong |
+| Qwen4-35B-A3B, uncensored trellis file | 129 | 126, 8 wrong | 2.41 | 2.5: 76, 1 wrong |
+| Flash-Next | not measured | | | |
+
+Qwen4-35B-A3B is too sure: an answer it gives at 0.9 or more is wrong one
+time in thirteen to sixteen, and at 2.5 one or two times in 75 to 103, with
+fewer answers that sure. The 27B is a little unsure: every answer it gave at
+0.5 or more was right, and at 0.75 more of them clear 0.9, still none wrong.
+The default stays 1 for every model: a threshold on `confidence` you tuned at
+1 moves with the temperature, so measure it again after setting one.
+
+A reasoned decision (`reasoning_effort`, below) is right more often on
+Qwen4-35B-A3B (140 to 143 of the 144 against 123 to 130 read), and reports
+0.99 or more on nearly every answer, the wrong ones too, at any of these
+temperatures: its `confidence` no longer tells a doubtful answer.
+
+Two more things move what a decision reports:
+
+- **The order of the options.** Asked again with its options listed the
+  other way round, Qwen4-35B-A3B answers differently on 17 to 33 of the 144
+  authored choices, the 27B on 2 to 7. The mean of each option's two shares
+  would be right on 132 to 138 on Qwen4-35B-A3B, against 123 to 130 in the
+  declared order; ignis serves the declared order alone, and a client can ask
+  twice.
+- **The host's retained slots.** With them on (the default), a decision on
+  Qwen4-35B-A3B took 106 ms through HTTP against 35 with
+  `--reuse-retained-host 0`, and read every share differently, by 2.3 in
+  log-odds on average, 12 answers of 288 turned; on the 27B 97 ms against
+  42, by 0.7. Which of the two readings is the model's own is not yet known.
 
 ## Reasoning before the answer
 
