@@ -224,7 +224,7 @@ measured crates/core/tests/mtp_replay_seams_gpu.rs               33s
 measured crates/core/tests/mtp_round_gpu.rs                      139s
 measured crates/core/tests/mtp_state_gpu.rs                      44s
 measured crates/core/tests/mtp_vision_gpu.rs                     28s
-measured crates/core/tests/permitted_decode_gpu.rs               9s
+measured crates/core/tests/permitted_decode_gpu.rs               11s
 measured crates/core/tests/prefill_attention_gpu.rs              21s
 measured crates/core/tests/prefill_linear_gpu.rs                 9s
 measured crates/core/tests/prefill_shape_sweep_gpu.rs            13s
@@ -290,7 +290,7 @@ measured crates/server/tests/model_switch_gpu.rs                 59s
 measured crates/server/tests/mtp_serving_gpu.rs                  111s
 measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
-measured crates/server/tests/qwen4_decide_gpu.rs                 105s
+measured crates/server/tests/qwen4_decide_gpu.rs                 135s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/qwen4_solo_loan_gpu.rs              131s

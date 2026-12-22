@@ -2813,6 +2813,10 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   std::vector<int32_t> ids(batch_size), slots(batch_size), positions(batch_size), rope_deltas(batch_size);
   std::vector<int32_t> permitted(batch_size * IGNIS_MAX_PERMITTED_TOKENS, -1), permitted_counts(batch_size, 0);
   bool constrained = false;
+  // GitHub #1004: each lane's permitted temperature, staged only when some lane reads its probability at
+  // one other than 0 or 1.
+  std::vector<float> permitted_temperatures(batch_size, 1.0F);
+  bool tempered = false;
   for (uint64_t i = 0; i < batch_size; ++i) {
     ignis_seq *seq = sequences[i];
     const std::string at = " at index " + std::to_string(i);
@@ -2839,6 +2843,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
       }
       permitted_counts[i] = static_cast<int32_t>(lane.permitted_count);
       constrained = true;
+      permitted_temperatures[i] = lane.permitted_temperature;
+      tempered = tempered || step::tempered(lane);
     }
     configs[i] = step::to_sampling_config(lane, pool->token_counts_for(seq->slot));
     ids[i] = seq->pending_token;
@@ -2977,7 +2983,13 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                    "staging the permitted sets", &error) &&
         check_cuda(cudaMemcpyAsync(model->sampling_decode_permitted_counts->p, src_counts, lane_bytes,
                                    cudaMemcpyHostToDevice, stream),
-                   "staging the permitted counts", &error))));
+                   "staging the permitted counts", &error) &&
+        // GitHub #1004: into the probabilities' row, which the probability kernel reads each lane's
+        // temperature from before it writes there.
+        (!tempered ||
+         check_cuda(cudaMemcpyAsync(model->sampling_decode_permitted_probs->p, permitted_temperatures.data(),
+                                    batch_size * sizeof(float), cudaMemcpyHostToDevice, stream),
+                    "staging the permitted temperatures", &error)))));
   if (!staged) {
     // Copies queued before the failure may still read round_inputs, which the next round rewrites.
     (void)cudaStreamSynchronize(stream);
@@ -3022,6 +3034,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                                   static_cast<const int32_t *>(model->sampling_decode_permitted->p),
                                   static_cast<const int32_t *>(model->sampling_decode_permitted_counts->p),
                                   IGNIS_MAX_PERMITTED_TOKENS, static_cast<const int32_t *>(model->sampling_decode_out->p),
+                                  tempered ? static_cast<const float *>(model->sampling_decode_permitted_probs->p)
+                                           : nullptr,
                                   static_cast<float *>(model->sampling_decode_permitted_probs->p), stream) == 0 &&
          check_cuda(cudaMemcpyAsync(options->out_permitted_probs, model->sampling_decode_permitted_probs->p,
                                     batch_size * sizeof(float), cudaMemcpyDeviceToHost, stream),

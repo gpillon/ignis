@@ -1268,6 +1268,13 @@ pub struct PreparedQuestion {
     /// as before. Resolved after [`prepare`], by the request's and the
     /// question's `reasoning_effort`.
     pub reasoning: Option<crate::thinking::ReasoningEffort>,
+    /// The temperature its answer is read at (GitHub #1004): every share a
+    /// readout reports, and every digit's share of its step's set, comes
+    /// from the logits divided by it. [`prepare`] gives 1, the model's own,
+    /// and [`serve`] the load's `model.decision_temperature`; a `locate`'s
+    /// steps keep 1, so its `found` and pointers are read where they were
+    /// measured.
+    pub temperature: f64,
 }
 
 /// The **undetermined option** of a prepared readout (GitHub #998): one more
@@ -1499,6 +1506,7 @@ fn prepare_one(
         locate: None,
         undetermined,
         reasoning: None,
+        temperature: 1.0,
     })
 }
 
@@ -1587,6 +1595,7 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
         locate: Some(LocateAsk { kind, method, compression }),
         undetermined: None,
         reasoning: None,
+        temperature: 1.0,
     })
 }
 
@@ -1700,6 +1709,7 @@ fn prepare_scalar(
         locate: None,
         undetermined: None,
         reasoning: None,
+        temperature: 1.0,
     })
 }
 
@@ -1755,6 +1765,7 @@ fn prepare_program(
         locate: None,
         undetermined: None,
         reasoning: None,
+        temperature: 1.0,
     })
 }
 
@@ -2650,7 +2661,7 @@ pub fn constrained_answer_for(
 /// and the last one is the option's share. Under `hidden` the winner is the
 /// declared options' alone; under `answer` the option may win a `choice`.
 pub fn answer_for(question: &PreparedQuestion, readout: &Readout) -> Answer {
-    let probabilities = readout.probabilities();
+    let probabilities = readout.probabilities_at(question.temperature);
     let declared = question.options.len().min(probabilities.len());
     let (shares, undetermined) = match &question.undetermined {
         Some(_) => (&probabilities[..declared], probabilities.get(declared).copied()),
@@ -2994,13 +3005,17 @@ async fn serve(
         default: live.decide.undetermined,
         wording: &live.decide.undetermined_wording,
     };
-    let mut prepared = prepare_with(
+    let prepared = prepare_with(
         &request.questions,
         &server.active().alphabet,
         &encode,
         server.active().calibration,
         &undetermined,
     )?;
+    // GitHub #1004: every question read at this model's temperature.
+    let temperature = server.active().decision_temperature;
+    let mut prepared: Vec<PreparedQuestion> =
+        prepared.into_iter().map(|question| PreparedQuestion { temperature, ..question }).collect();
     // GitHub #1002: the effort each question reasons at, if any.
     let capabilities = server.active().template.thinking_capabilities();
     for (question, (id, asked)) in prepared.iter_mut().zip(request.questions.entries()) {
@@ -3778,7 +3793,13 @@ async fn render(
         enable_thinking: false,
         ..crate::thinking::ThinkingOptions::default()
     };
-    let params = ignis_core::types::DecodeParams::default();
+    // GitHub #1004: a constrained decode's digits are read at the question's
+    // temperature; a readout's shares are tempered where they are computed
+    // (`answer_for`), and this is unread there.
+    let params = ignis_core::types::DecodeParams {
+        permitted_temperature: question.temperature as f32,
+        ..ignis_core::types::DecodeParams::default()
+    };
     let structure = match part_ends {
         true => crate::api::Structure::PartEnds,
         false => crate::api::Structure::Tokens,

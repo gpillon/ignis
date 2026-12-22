@@ -174,6 +174,39 @@ a `number`, `scalar`, `point` or `box`, on the question or by the request
 (`undetermined_not_served`): ask them with `"undetermined": "off"`. The
 server's default never reaches them.
 
+## A temperature for each model's answers
+
+From 0.12.2 an operator can soften or sharpen what a model's decisions
+report, without touching a client: `model.decision_temperature`, 1 by default,
+one value for each text model (`--model-decision-temperature 1.5`, or a single
+model's own with `--qwen435ba3b-model-decision-temperature 1.5` or
+`model.qwen435ba3b.decision_temperature` in the config file; the
+[configuration reference](../reference/configuration.md) lists it). It takes
+0.1 to 10 and is read when the model loads.
+
+Every probability a decision reports comes from the model's logits divided by
+it: a `noul`, the `probabilities` and `confidence` of a `choice` and a
+`score` (and so the `score` itself), the `undetermined` share beside them,
+and the probability of each digit a `number`, `scalar`, `point` or `box`
+draws, with the `uncertainty` summed from them. Above 1 the answers soften toward even odds; below 1 they sharpen. What
+is answered does not move: a `choice` has the same winner and a number the same
+digits at any temperature. At 1 every figure is the one the model reads, to
+the last digit.
+
+A `locate` reads its candidates at 1 whatever the setting, so its `found` and
+its `pointers` keep the thresholds they were measured at, and a `point` or
+`box` read from the attention heads has no logits to divide. The answer mass
+on the metrics listener is the model's own at any temperature.
+
+Qwen4-35B-A3B is more often wrong when sure: of its authored decisions read
+at 0.9 or more, 10 of 133 are wrong on the trellis file and 5 of 121 on the
+NVFP4 file ([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)),
+where the 27B had none wrong of 118
+([the 27B's](../../findings/2026-09-19-typed-option-logit-readout.md)). The
+study of GitHub #997 measures how often each model is right at each level of
+confidence and proposes a temperature for each; the default stays 1 whatever
+it reads.
+
 ## Reasoning before the answer
 
 From 0.12.2. A `noul`, `choice` or `score` read from the logits is the

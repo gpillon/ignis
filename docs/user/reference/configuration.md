@@ -493,6 +493,21 @@ The reasoning_effort of a request that names none. Unset, the template's own def
 
 The reasoning tokens a request may spend before the model's close is forced; `off` = no budget. A request's own thinking_budget overrides it.
 
+### `model.decision_temperature`
+
+| | |
+|---|---|
+| Flag | `--model-decision-temperature` |
+| Env var | `IGNIS_MODEL_DECISION_TEMPERATURE` |
+| Kind | `number` |
+| Default | `1.0` |
+| Rule | 0.1..=10 |
+| Models | all |
+| Per model | `--qwen38-model-decision-temperature`, `--qwen38flashnext-model-decision-temperature`, `--qwen435ba3b-model-decision-temperature` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The temperature `/v1/decide` reads this model's answers at: every probability a decision reports — its options' shares, its confidence, a number's digits and their uncertainty — comes from the logits divided by it. Above 1 softens a model too sure of its answers, below 1 sharpens one; a winner never changes. 1 is the model's own, to the last digit. A `locate` reads its candidates at 1 whatever it says.
+
 ### `model.describe_schema`
 
 | | |

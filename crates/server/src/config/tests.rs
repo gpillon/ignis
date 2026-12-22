@@ -676,6 +676,40 @@ fn the_overtake_pass_cap_is_at_least_1_and_2_by_default() {
 }
 
 #[test]
+fn the_decision_temperature_is_1_by_default_each_models_own_and_refused_out_of_its_range() {
+    // GitHub #1004: kept in thousandths, as every decimal field is.
+    assert_eq!(config(&[]).decision_temperature_milli, 1_000, "1: what a decision reports is the model's own");
+    assert_eq!(config(&["--model-decision-temperature", "1.5"]).decision_temperature_milli, 1_500);
+    assert_eq!(config(&["--model-decision-temperature", "0.1"]).decision_temperature_milli, 100);
+    assert_eq!(config(&["--model-decision-temperature", "10"]).decision_temperature_milli, 10_000);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_DECISION_TEMPERATURE", "2")])).expect("resolve"));
+    assert_eq!(env.decision_temperature_milli, 2_000);
+    // One value for each text model: a section of the file, or a flag scoped
+    // to the family, sets one model's and leaves the others at the general.
+    let files = MemFiles::with(&[("c.yaml", "model:
+  decision_temperature: 1.25
+  qwen435ba3b:
+    decision_temperature: 1.6
+  qwen38flashnext:
+    decision_temperature: 0.8
+")]);
+    let file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(file.decision_temperature_milli, 1_250, "the general value");
+    assert_eq!(file.for_family(ModelFamily::Qwen38_27b).unwrap().decision_temperature_milli, 1_250, "the 27B's");
+    assert_eq!(file.for_family(ModelFamily::Qwen4_35bA3b).unwrap().decision_temperature_milli, 1_600, "Qwen4-35B-A3B's own");
+    assert_eq!(file.for_family(ModelFamily::FlashNext).unwrap().decision_temperature_milli, 800, "Flash-Next's own");
+    let scoped = config(&["--qwen435ba3b-model-decision-temperature", "1.4"]);
+    assert_eq!(scoped.decision_temperature_milli, 1_000, "scoped to Qwen4-35B-A3B");
+    assert_eq!(scoped.for_family(ModelFamily::Qwen4_35bA3b).unwrap().decision_temperature_milli, 1_400);
+    // No logit is divided by 0, and none by a value that turns every answer
+    // into a certainty or into a coin.
+    for bad in ["0", "0.05", "10.5", "-1", "hot"] {
+        let err = refused(&["--model-decision-temperature", bad]);
+        assert!(err.contains("--model-decision-temperature") && err.contains(bad), "{bad}: {err}");
+    }
+}
+
+#[test]
 fn an_unaligned_prefill_chunk_is_a_usage_error() {
     // The alignment rule is the reference's own; an unaligned width is
     // rejected before any loader work, not at the first long prompt.
