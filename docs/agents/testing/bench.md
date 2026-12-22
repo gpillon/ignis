@@ -468,6 +468,62 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   `--long-tokens` (in `OVERTAKE_ARGS`) a length that fits, and say so beside the
   numbers.
 
+## Structured output, scripted (GitHub #1005)
+
+`make bench-structured` runs `ignis-bench structured` against the server `make
+start` is running at `BIND`: the same JSON answer asked free (the schema in the
+prompt, no `response_format`) and held (the same prompt under `response_format`
+`json_schema`), and the same tool call free (`strict: false`) and held
+(`strict: true`), each alone at one lane and beside other requests (three free
+chat streams that decode for as long as the cell runs). The free JSON prompt
+names the schema so both answers are the same text: a prompt that does not
+answers in prose and drafts worse, which is no baseline for a JSON answer
+([finding](../../findings/2026-11-13-structured-output-served-on-the-27b.md)).
+An error detector, not a gate: it flags nothing and decides nothing.
+
+```sh
+make build MODEL=27b CUDA=1
+make start MODEL=27b SPEC=dflash2        # then SPEC=mtp, then SPEC=off
+make bench-structured STRUCTURED_LABEL=dflash2 STRUCTURED_ARGS='--out .scratch/1005/dflash2.json'
+make stop
+```
+
+One run is one server start, so "each drafter and none" is three starts, each
+with its own `make stop` after. The table names the drafter the server reports
+(`GET /v1/config`, `spec.<family>.backend` and its window) beside
+`STRUCTURED_LABEL`, so a table kept apart from its start still says which it was.
+
+- **Reading the table.** One row a cell. `tok/s` is a text answer's decode rate
+  (tokens after the first over the time after it); a tool call arrives whole,
+  so its rate runs over the whole request, prefill included, free and held
+  alike. `held/free` is the held cell's rate over its free twin's, the number to
+  read: the 27B's recorded one is 0.98 at one lane with DFlash2 (a described
+  schema's answer against the same prompt told), and 1.00 where the two answers
+  are the same text; a free answer that is prose is no twin. Absolute rates move
+  with whatever else holds the card, ratios within one run do not. `parsed` is
+  how many answers are a JSON object (a free answer in a code fence is not).
+  `misses/100tok` is the sampled tokens the grammar rejected and repaired
+  (`ignis_structured_misses_total` over the cell, per 100 answer tokens; 0.41
+  recorded with the schema described). `neighbours tok/s` is the streams beside
+  it, pooled, and `drafts kept` the share of drafts the server accepted while the
+  cell ran (`ignis_speculative_accepted_tokens_total` over `_drafted_`): the
+  server's, not per request, so it holds the cell's own request too, and
+  beside a held request it is read against beside a free one. `-` is a figure
+  the server does not export (no speculation, no metrics, nothing held).
+- **A model that does not serve it.** A held request refused
+  `model_unsupported` (Qwen4-35B-A3B and Flash-Next before their tickets) is
+  not a figure: the kind is reported as not served, and when both kinds are the
+  run prints that and exits 3, with no table.
+- **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),
+  `--neighbour-tokens` (256), `--answer-tokens` (512), `--entry-gap` (1.5 s the
+  neighbours decode alone first), `--metrics <url>|off` (the listener
+  `GET /v1/config` names), `--out` the report as JSON, and the replay's
+  `--retry-max`, `--retry-max-wait`, `--retry-total-wait` for a `503
+  engine_full`. Exit 0 ok, 1 void (a request failed or came back empty), 3 not
+  served.
+- **The GPU lock.** The server holds it, as for `bench-overtake`; the bench takes
+  none. `make gpu-status` first, one run on the card at a time.
+
 ## The expert cache levers, scripted (GitHub #787)
 
 `make bench-expert-cache` runs `ignis-bench expert-cache` under the GPU lock:

@@ -745,7 +745,11 @@ impl HttpEndpoint {
 fn refused(verb: &str, url: &str, status: reqwest::StatusCode, text: &str) -> String {
     let value: Option<serde_json::Value> = serde_json::from_str(text).ok();
     let message = value.as_ref().and_then(|v| v.pointer("/error/message")).and_then(|m| m.as_str()).unwrap_or(text);
-    format!("{verb} {url} -> {status}: {message}")
+    // The server's `error.code` rides after the message: a caller that acts on a code (a model that does not serve a request) reads it there.
+    match value.as_ref().and_then(|v| v.pointer("/error/code")).and_then(|c| c.as_str()) {
+        Some(code) => format!("{verb} {url} -> {status}: {message} [{code}]"),
+        None => format!("{verb} {url} -> {status}: {message}"),
+    }
 }
 
 /// The `/v1/chat/completions` JSON body for `req` (GitHub #68: `enable_thinking`
