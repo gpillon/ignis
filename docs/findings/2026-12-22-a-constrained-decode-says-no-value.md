@@ -29,6 +29,58 @@ what the evidence lacks and leaves what it gives, and whether the prompt that
 offers `null` costs the answers these questions gave without it, a count of
 zero first among them.
 
+### The offer's text, chosen by measurement (written 2026-12-22, before its runs)
+
+The first text that offered `null` was three sentences fixed in code, one
+for each kind, chosen by no measurement, and on the 27B it lost 4 of the 34
+answers measured before (below). The second round makes the offer one
+configuration field, `decide.no_value_wording`, the same text for every
+model and every kind, in which `{null}` stands for the reply with no value
+(`{"value":null}`, `{"x":null}`, `{"x0":null}`) and `{form}` for the kind's
+own sentence giving the reply's form (on a `number`, its width and its
+alignment clause); a text without `{form}` follows that sentence. Under `off`
+nothing of it is said. The text is chosen among these candidates, in this
+order:
+
+1. after the form, a count of zero kept a number:
+   `If the evidence does not give the answer, reply with {null} instead; a count of things that are not there is 0, not null.`
+2. after the form, no sentence on zero:
+   `If the evidence does not give the answer, reply with {null} instead.`
+3. before the form, which stays the text's last sentence, untouched:
+   `If the evidence does not give the answer, reply with {null}; a count of things that are not there is 0, not null. Otherwise: {form}`
+4. before the form, no sentence on zero:
+   `If the evidence does not give the answer, reply with {null}. Otherwise: {form}`
+5. after the form, the form said again after it:
+   `{form} If the evidence does not give the answer, reply with {null} instead; a count of things that are not there is 0, not null. Otherwise: {form}`
+
+**The bar** a candidate must meet, on the 27B (its served arm) and on
+Qwen4-35B-A3B's trellis file, each loaded once in process by
+`decide_no_value_gpu.rs` and asked every candidate in turn, the text changed
+live between them, `off` asked once per load:
+
+- under `hidden`, the 34 cases measured before (below) all answered right, on
+  each model;
+- every count of zero in the twin set read 0, under `hidden` and under
+  `answer`, on each model;
+- the twin set's numeric pairs separated (the share over 0.5 lacking the
+  value, under it with it, under `hidden`) on at least 17 of 18 on the 27B
+  and 14 of 18 on Qwen4-35B-A3B.
+
+**The rule.** Among the candidates that meet the bar: the most numeric pairs
+separated, summed over the two loads; a tie goes to the most settled twins
+answered right under `hidden` (the twins with the value, numeric, zero count
+and spatial), summed; a tie left goes to the candidate listed first. The
+winner is `decide.no_value_wording`'s default, and the GPU test then holds 34
+of 34 with no answer allowed lost.
+
+**If none meets it**, the round is a miss. A candidate is kept as the default
+only if, summed over the two loads, it loses fewer of the 34 answers under
+`hidden` than the first text did in process (4 on the 27B, none on
+Qwen4-35B-A3B) and separates no fewer numeric pairs than it did on either
+load (17 and 14); among those, the fewest answers lost, then the rule above.
+If none qualifies, nothing is chosen: the first text stays and the field is
+not added.
+
 ## Evidence
 
 **The leaf.** The share is read in the prefill's draw, from the logits before
