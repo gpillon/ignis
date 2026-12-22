@@ -580,7 +580,8 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
         .with_family(family)
         .with_source(crate::ModelSource { artifact, model })
         .with_adapted(adapted)
-        .with_expert_context(expert_context);
+        .with_expert_context(expert_context)
+        .with_decision_temperature(f64::from(config.decision_temperature_milli) / 1000.0);
     if let Some(acquirer) = acquirer {
         active = active.with_media(acquirer);
     }

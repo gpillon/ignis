@@ -357,6 +357,107 @@ make bench-round-arms ROUND_ARMS_BASELINE=<baseline>/ignis-server.exe \
   flag (N1 slower than B beyond the spread, a one-lane text that differs), 1 a
   void batch.
 
+## The decisions' table, scripted (GitHub #999)
+
+`make bench-decisions` runs `ignis-bench decisions` against the server `make
+start` is running at `BIND`: the 144 authored decisions (`fixtures/semif/`)
+as `choice` questions, the entailment set's twenty `noul` cases
+(`fixtures/entailment/`) and the twin set (`fixtures/twins/`, 120 questions in
+pairs, [testing/decide.md](decide.md#the-twin-set-github-999)), each question
+alone in a request through `/v1/decide`, one request at a time, under each
+value of `undetermined` (`off`, `hidden`, `answer`, written on the request).
+It is the table spec #997's tickets are measured with: #1000 (the wording and
+the `hidden` default), #1001 (no value on a constrained decode), #1002 (the
+reasoned decision) and #991 (the study). An error detector, not a gate: it
+flags nothing and decides nothing.
+
+```sh
+make build MODEL=27b CUDA=1
+make start MODEL=27b SPEC=off            # a drafter changes no decision
+make bench-decisions DECISIONS_LABEL=27b DECISIONS_ARGS='--out .scratch/<n>/27b.json'
+make stop
+```
+
+- **The knobs.** `DECISIONS_LABEL` names the run in the table's head, which also
+  reads back the server's `decide.undetermined_wording` and its default
+  `decide.undetermined` (`GET /v1/config`): the wording is the server's, so a
+  wording is one start, or one `PATCH /v1/config` (the field changes live), and
+  one run under its own label. `DECISIONS_ARGS` passes the flags:
+  `--efforts none,low,medium` asks every question under each
+  `reasoning_effort` too (`none`, the default, leaves the field out; an effort
+  the server refuses reads "not served", and one it takes without generating a
+  token on a readout is a `NOTE` line); `--orders both` asks every `choice` a
+  second time with its options declared in the reverse order and prints how
+  much the order weighs; `--sets authored,entailment,twins` and
+  `--undetermined off,hidden,answer` narrow the run; `--share-line 0.5` is where
+  an undetermined share reads as "the evidence does not settle it" (#1000's
+  rule); `--box-iou 0.5` the overlap a `box` needs to be right; `--fixtures`
+  another copy of the sets; `--out` the report as JSON, every question's answer
+  in it (`records`) beside the summaries.
+- **Reading the right answers.** One row per set, and the twins by part
+  (`readout`, `numeric`, `zero count`, `spatial`), per value of
+  `undetermined`. `settled right` is the questions whose evidence settles them,
+  answered right: the `choice` (`null` under `answer` is wrong), the larger of a
+  `noul`'s yes and no (no is `1 - noul - undetermined`), the `score`'s most
+  probable level, the number (a count of zero must read 0), a `point` inside its
+  object, a `box` over it. `unsettled >line` is the twins whose evidence lacks
+  the detail with an undetermined share over the line, and `no value`, under
+  `answer`, those the option won (a `choice` with no option, a number with no
+  value). `errors` is questions the engine answered with an `error`, counted
+  wrong. `ms` is the whole request as the client sees it, after one
+  unmeasured decision that warms the load; `out tokens` is `usage.output_tokens`
+  (0 on a readout, the digits on a constrained decode, the reasoning under an
+  effort).
+- **Reading the twins.** Under `hidden` and `answer`, per part: the pairs whose
+  two twins both carry a share, its mean lacking the detail and with it, and
+  the pairs separated (over the line lacking it, under with it).
+- **Reading the confidence.** Per set, every answer by its confidence: the
+  `choice`'s `confidence`, the larger of a `noul`'s yes and no, the `score`'s top
+  level's share, or the product of a constrained decode's digit probabilities
+  (a head reading's `region.share`); `>=0.9 (wrong)` is how many answers were
+  that sure and how many of them wrong. The twins count both evidences, so an
+  answer the evidence does not support is a wrong one at its confidence.
+- **Not a figure.** A question refused by a code that says the server does not
+  serve it (`undetermined_not_served` for a `number`, `scalar`, `point` or
+  `box` under `hidden` or `answer` until #1001, `thinking_unsupported` for an
+  effort on a server without #1002, `reasoning_not_served` for an effort on a
+  `point` or `box` the heads answer (the 27B's `point` by default),
+  `reasoning_effort_unsupported`, `media_unsupported` or `vision_disabled` for
+  an image on a load without vision, `model_unsupported`) reads
+  `not served (<code>)`; a run
+  where every question is refused `model_unsupported` (Flash-Next) prints that
+  and exits 3. Any other refusal, or an answer of the wrong shape, is a `VOID`
+  line and exit 1; a server that stops answering ends the run there, the table
+  read from what was asked.
+- **Qwen4-35B-A3B's trellis file, RTX 5090, 2026-12-22** (one run, `make start
+  MODEL=qwen4-35b-a3b SPEC=off ARGS='--config <an empty file>'`, the `rtx5090`
+  profile, no user config file, as the GPU test of #990 loads it). Under `off`:
+  authored 125 of 144 right, 129 answers at 0.9 or more of which 10 wrong;
+  entailment 17 of 20, wrong on cases 6, 8 and 13. The finding of #990 has
+  128, 133 (10 wrong) and the same three cases: the five rows read differently
+  sit at 0.59 to 0.85 and fall the other way on this start, read after other
+  requests, as a readout near the line moves between loads
+  ([the finding](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
+  The twins with their detail are right 59 of 60 (the runner's 42 read 234);
+  without it 22 of the 23 numbers read 0 (the turned sign 50), 18 of them at
+  0.8 or more, and under `hidden`
+  the readouts' share is 0.847 lacking the detail and 0.002 with it, 25 of 29
+  pairs separated. A decision took 126 ms (median) through HTTP on this
+  served start, against the 33 to 36 ms the GPU test reads in process.
+- **The 27B, RTX 5090, 2026-12-22** (one run, `make start SPEC=off` with the
+  user's config file, FP8 exception weights). Under `off`: authored 142 of
+  144, 117 answers at 0.9 or more and none wrong, its two misses at 0.51 and
+  0.54; entailment 18 of 20, wrong on 13 (wrong on every arm the fixture
+  records) and 16 (a watch case). The recorded figures are 118 at 0.9 or more,
+  none wrong (#991) and 16 to 19 of the twenty over the fixture's fourteen arms;
+  the finding's 139 authored is an earlier prompt layout's. The twins with
+  their detail are right 59 of 60 (the runner's 42 read 21); without it 22 of
+  the 23 numbers read 0; under `hidden` the readouts' share is 0.835 lacking
+  the detail and 0.003 with it, 24 of 29 pairs separated. 82 ms a decision
+  (median).
+- **The GPU lock.** The server holds it, as for `bench-overtake`; the bench
+  takes none. `make gpu-status` first, one run on the card at a time.
+
 ## The overtake share, scripted (GitHub #776)
 
 `make bench-overtake` runs `ignis-bench overtake` against the server `make
@@ -467,6 +568,71 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   under a profile that adapts the context below 120,000 tokens, give
   `--long-tokens` (in `OVERTAKE_ARGS`) a length that fits, and say so beside the
   numbers.
+
+## Structured output, scripted (GitHub #1005)
+
+`make bench-structured` runs `ignis-bench structured` against the server `make
+start` is running at `BIND`: the same JSON answer asked free (the schema in the
+prompt, no `response_format`) and held (the same prompt under `response_format`
+`json_schema`), and the same tool call free (`strict: false`) and held
+(`strict: true`), each alone at one lane and beside other requests (three free
+chat streams that decode for as long as the cell runs). The free JSON prompt
+names the schema so both answers are the same text: a prompt that does not
+answers in prose and drafts worse, which is no baseline for a JSON answer
+([finding](../../findings/2026-11-13-structured-output-served-on-the-27b.md)).
+An error detector, not a gate: it flags nothing and decides nothing.
+
+```sh
+make build MODEL=27b CUDA=1
+make start MODEL=27b SPEC=dflash2        # then SPEC=mtp, then SPEC=off
+make bench-structured STRUCTURED_LABEL=dflash2 STRUCTURED_ARGS='--out .scratch/1005/dflash2.json'
+make stop
+```
+
+One run is one server start, so "each drafter and none" is three starts, each
+with its own `make stop` after. The table names the drafter the server reports
+(`GET /v1/config`, `spec.<family>.backend` and its window) beside
+`STRUCTURED_LABEL`, so a table kept apart from its start still says which it was.
+
+- **Reading the table.** One row a cell. `tok/s` is a text answer's decode rate
+  (tokens after the first over the time after it); a tool call arrives whole,
+  so its rate runs over the whole request, prefill included, free and held
+  alike. `held/free` is the held cell's rate over its free twin's, the number to
+  read: the 27B's recorded one is 0.98 at one lane with DFlash2 (a described
+  schema's answer against the same prompt told), and 1.00 where the two answers
+  are the same text; a free answer that is prose is no twin. Absolute rates move
+  with whatever else holds the card, ratios within one run do not. `parsed` is
+  how many answers are a JSON object (a free answer in a code fence is not).
+  `misses/100tok` is the sampled tokens the grammar rejected and repaired
+  (`ignis_structured_misses_total` over the cell, per 100 answer tokens; 0.41
+  recorded with the schema described). `neighbours tok/s` is the streams beside
+  it, pooled, and `drafts kept` the share of drafts the server accepted while the
+  cell ran (`ignis_speculative_accepted_tokens_total` over `_drafted_`): the
+  server's, not per request, so it holds the cell's own request too, and
+  beside a held request it is read against beside a free one. `-` is a figure
+  the server does not export (no speculation, no metrics, nothing held).
+- **The 27B, RTX 5090, 2026-12-22** (the card shared with compiles, so only
+  the ratios count; three requests a cell, six agree within 0.01). `held/free`
+  JSON answer alone / beside, tool call alone / beside: DFlash2 0.89 / 0.98,
+  1.10 / 1.03; MTP 1.04 / 0.95, 1.13 / 1.01; no drafter 1.00 / 1.01, 1.05 /
+  1.01. The recorded 0.98 at one lane (a described schema against the same
+  prompt told, per-case 0.89 to 1.01) holds beside other requests and with no
+  drafter; alone with DFlash2 the free answer here is not the held text (the
+  schema's own block changes it), which is the low end of that spread. Misses
+  0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
+- **A model that does not serve it.** A held request refused
+  `model_unsupported` (Qwen4-35B-A3B and Flash-Next before their tickets) is
+  not a figure: the kind is reported as not served, and when both kinds are the
+  run prints that and exits 3, with no table.
+- **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),
+  `--neighbour-tokens` (256), `--answer-tokens` (512), `--entry-gap` (1.5 s the
+  neighbours decode alone first), `--metrics <url>|off` (the listener
+  `GET /v1/config` names), `--out` the report as JSON, and the replay's
+  `--retry-max`, `--retry-max-wait`, `--retry-total-wait` for a `503
+  engine_full`. Exit 0 ok, 1 void (a request failed or came back empty), 3 not
+  served.
+- **The GPU lock.** The server holds it, as for `bench-overtake`; the bench takes
+  none. `make gpu-status` first, one run on the card at a time.
 
 ## The expert cache levers, scripted (GitHub #787)
 

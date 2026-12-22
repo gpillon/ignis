@@ -39,6 +39,8 @@ mod routes;
 mod plan_budget_support;
 #[path = "../support/png.rs"]
 mod png_test_support;
+#[path = "../support/reasoning_template.rs"]
+mod reasoning_template;
 #[path = "../support/repo.rs"]
 mod repo;
 #[path = "../support/responses.rs"]
@@ -66,6 +68,7 @@ mod decide_http;
 mod decide_locate_prompt;
 mod decide_part_ends;
 mod decide_prompt_tail;
+mod decide_reasoned_http;
 mod decide_reuse_boundaries;
 mod decide_wire;
 mod decode_runs_http;

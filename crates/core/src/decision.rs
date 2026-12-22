@@ -105,6 +105,33 @@ impl Readout {
             .collect()
     }
 
+    /// [`Readout::probabilities`] read at `temperature` (GitHub #1004): the
+    /// restricted softmax of the answer logits divided by it. Above 1 the
+    /// shares flatten, below 1 they sharpen; their order, and so
+    /// [`Readout::winner`], never moves.
+    ///
+    /// At exactly 1 this **is** [`Readout::probabilities`], the same code
+    /// and so the same bits: a load that never names a temperature reports
+    /// what it reported before there was one. Every share a decision reports
+    /// comes out of this one call, an option the server adds to the declared
+    /// ones included, so all of them are read at the same temperature.
+    ///
+    /// [`Readout::answer_mass`] has no tempered form here: its denominator is
+    /// the whole vocabulary's log-sum-exp at 1, computed where the logits
+    /// were, and a readout carries no other.
+    pub fn probabilities_at(&self, temperature: f64) -> Vec<f64> {
+        if temperature == 1.0 {
+            return self.probabilities();
+        }
+        let scaled: Vec<f64> = self.logits.iter().map(|&logit| f64::from(logit) / temperature).collect();
+        let highest = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !highest.is_finite() {
+            return vec![0.0; self.logits.len()];
+        }
+        let total = highest + scaled.iter().map(|&value| (value - highest).exp()).sum::<f64>().ln();
+        scaled.iter().map(|&value| (value - total).exp()).collect()
+    }
+
     /// The winning slot: the index of the highest answer logit, or `None`
     /// when no answer token was named at all.
     pub fn winner(&self) -> Option<usize> {

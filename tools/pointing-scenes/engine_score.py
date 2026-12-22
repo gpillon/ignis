@@ -38,7 +38,10 @@ def load(json_path, bin_path=None):
     n = len(meta["rows"])
     gh, gw = meta["grid"]
     raw = np.fromfile(bin_path, dtype=np.float16)
-    scores = raw.reshape(n, 16, 24, gh * gw).astype(np.float32)
+    # The dump's armed layers and query heads (GitHub #1010: Qwen4-35B-A3B's 10
+    # of 16); the 27B's 16 of 24 where a dump names none.
+    layers, heads = len(meta.get("layers") or range(16)), meta.get("q_heads", 24)
+    scores = raw.reshape(n, layers, heads, gh * gw).astype(np.float32)
     return meta, scores
 
 
@@ -69,12 +72,26 @@ def main():
         centres = np.array([s["centre"] for s in sc], dtype=np.float64)
         kinds = np.array([s.get("kind") or "blue" for s in sc])
         chain = np.array([s["chain"] for s in sc], dtype=np.float64) / 999 * side
-        maps = norm(to_maps(scores))                           # [N, 16, 24, P]
+        maps = norm(to_maps(scores))                           # [N, layers, heads, P]
+        L, H = maps.shape[1], maps.shape[2]
+        names = [f"L{layer}.h{h}" for layer in meta.get("layers") or [4 * o + 3 for o in range(L)] for h in range(H)]
         print(f"\n=== {os.path.basename(path)}: {N} scenes, {side}px, grid {grid}, "
               f"render {meta.get('render')}, kv {meta.get('kv')} ===")
 
+        # every head's argmax hits, for cross-validation and, on a model with no
+        # pre-registered head (the 27B's is L39.h10), for the head read below
+        flat = maps.reshape(N, L * H, -1)
+        ok = np.zeros((L * H, N), dtype=bool)
+        for h in range(L * H):
+            for n in range(N):
+                ok[h, n] = inside(point_argmax(flat[n, h], cx, cy), boxes[n])
+        fixed = (L, H) == (16, 24)
+        h0 = ORD * H + HEAD if fixed else int(np.argmax(ok.mean(axis=1)))
+        hname = names[h0] if fixed else f"{names[h0]} (the set's best head: none is pre-registered on this model)"
+        print(f"  head read: {hname}")
+
         ch_ok = np.array([inside(p, b) for p, b in zip(chain, boxes)])
-        head = maps[:, ORD, HEAD]
+        head = flat[:, h0]
         reg = np.array([region_tag(m, grid, cx, cy)[0] for m in head])
         arg = np.array([point_argmax(m, cx, cy) for m in head])
         h_ok = np.array([inside(p, b) for p, b in zip(reg, boxes)])
@@ -88,8 +105,8 @@ def main():
                     for k in np.unique(kinds)}
 
         print(f"  chain            {int(ch_ok.sum()):3d}/{N}  {per_kind(ch_ok)}")
-        print(f"  L39.h10 region   {int(h_ok.sum()):3d}/{N}  {per_kind(h_ok)}")
-        print(f"  L39.h10 argmax   {int(a_ok.sum()):3d}/{N}")
+        print(f"  {names[h0]} region   {int(h_ok.sum()):3d}/{N}  {per_kind(h_ok)}")
+        print(f"  {names[h0]} argmax   {int(a_ok.sum()):3d}/{N}")
         print(f"  guard d={D}      {int(g_ok.sum()):3d}/{N}  {per_kind(g_ok)}   "
               f"chain kept on {int((dist <= D).sum())}")
         print(f"  vs chain: both {int((h_ok & ch_ok).sum())}, only head {int((h_ok & ~ch_ok).sum())}, "
@@ -98,11 +115,6 @@ def main():
         print(f"  precision, region centre: median x {np.median(e[:, 0]):.1f} y {np.median(e[:, 1]):.1f}")
 
         # which head does cross-validation pick in the engine?
-        flat = maps.reshape(N, 16 * 24, -1)
-        ok = np.zeros((16 * 24, N), dtype=bool)
-        for h in range(16 * 24):
-            for n in range(N):
-                ok[h, n] = inside(point_argmax(flat[n, h], cx, cy), boxes[n])
         rng = np.random.default_rng(0)
         order = rng.permutation(N)
         picks, cv = [], np.zeros(N, dtype=bool)
@@ -113,18 +125,16 @@ def main():
             picks.append(h)
             for n in test:
                 cv[n] = inside(region_tag(flat[n, h], grid, cx, cy)[0], boxes[n])
-        names = [f"L{4 * (h // 24) + 3}.h{h % 24}" for h in picks]
-        print(f"  CV top-1 head per fold: {names}  -> {int(cv.sum())}/{N}")
+        print(f"  CV top-1 head per fold: {[names[h] for h in picks]}  -> {int(cv.sum())}/{N}")
         best = np.argsort(-ok.mean(axis=1))[:5]
-        print("  best heads on this set:", ", ".join(
-            f"L{4 * (h // 24) + 3}.h{h % 24} ({int(ok[h].sum())})" for h in best))
+        print("  best heads on this set:", ", ".join(f"{names[h]} ({int(ok[h].sum())})" for h in best))
 
         # orientation
         t = head.reshape(N, *grid).transpose(0, 2, 1).reshape(N, -1)
         t_ok = sum(inside(point_argmax(m, cx, cy), b) for m, b in zip(t, boxes))
-        print(f"  orientation (L39.h10 argmax): row-major {int(a_ok.sum())}, transposed {t_ok}")
+        print(f"  orientation ({names[h0]} argmax): row-major {int(a_ok.sum())}, transposed {t_ok}")
 
-        if label in CRITERION:
+        if label in CRITERION and fixed:
             c = CRITERION[label]
             passed = h_ok.sum() >= c["head"] and g_ok.sum() >= c["guard"]
             print(f"  CRITERION set {label}: head >= {c['head']} and guard >= {c['guard']} -> "

@@ -68,6 +68,8 @@ std::atomic<std::uint64_t> g_generation{0};
 
 uint64_t ignis_fn_taps_generation(void) { return g_generation.load(); }
 
+void ignis_fn_taps_changed(void) { g_generation.fetch_add(1); }
+
 extern "C" int32_t ignis_fn_residual_tap_arm(uint16_t *out_rows, int64_t first_position, int64_t max_rows,
                                              int32_t row_elems) {
   if (out_rows == nullptr) {

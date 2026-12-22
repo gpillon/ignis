@@ -102,11 +102,9 @@ pub fn prefill_prompt(
             None,
             false,
             false,
-            SamplingParams::greedy(),
             // GitHub #242: no permitted set — this helper prefills a prompt,
             // it does not force a run.
-            &[],
-            step::Redirect::NONE,
+            step::LaneDraw::free(SamplingParams::greedy()),
             MultimodalPrefill {
                 positions: &positions,
                 rope_delta: prompt.rope_delta,

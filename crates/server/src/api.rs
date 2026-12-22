@@ -1375,6 +1375,8 @@ impl SamplingRequestFields {
             thinking_budget: None,
             // Set from the template beside the budget (`with_thinking_budget`).
             starts_in_reasoning: false,
+            // GitHub #1004: a chat's permitted draws are the model's own.
+            permitted_temperature: 1.0,
         })
     }
 }

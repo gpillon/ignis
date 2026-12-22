@@ -683,6 +683,7 @@ impl FlashNextLeaf {
                     stop_ids: stops,
                     close_id: close_id(lane.reasoning_close),
                 },
+                permitted_temperature: lane.params.permitted_temperature,
             })
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
@@ -844,9 +845,12 @@ impl FlashNextLeaf {
             // GitHub #974: a chunk below the floor keeps nothing for a DFlash2
             // drafter, so the program may run it as a graph.
             u64::from(drafter_floor),
-            sampling_params(params),
-            &permitted,
-            step_redirect(redirect.as_deref(), &stop_ids),
+            step::LaneDraw {
+                sampling: sampling_params(params),
+                permitted: &permitted,
+                redirect: step_redirect(redirect.as_deref(), &stop_ids),
+                permitted_temperature: params.permitted_temperature,
+            },
             &mut fill,
             span,
             None,

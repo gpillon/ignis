@@ -123,6 +123,7 @@ pub mod bank;
 pub mod canary;
 pub mod chain_budget;
 pub mod client;
+pub mod decisions;
 pub mod equivalence;
 pub mod expert_cache;
 pub mod flash_next;
@@ -145,6 +146,7 @@ pub mod round_arms;
 pub mod sampling;
 pub mod small_card;
 pub mod step_parts;
+pub mod structured;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod time;

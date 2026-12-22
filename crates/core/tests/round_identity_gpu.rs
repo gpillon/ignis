@@ -328,7 +328,7 @@ use ignis_core::step::{
     capture_decode_graphs, decode_program_batch_permitted, decode_program_batch_sampled, decode_program_verify_cut,
     decode_program_verify_forced, decode_program_verify_forced_with, decode_program_verify_mixed, decode_program_verify_mixed_cut,
     decode_program_verify_runs, fail_mixed_capture, prefill_program_multimodal, prefill_program_sampled, program_stats,
-    repair_program, MixedFallback, MultimodalPrefill, PermittedLane, Redirect, SamplingParams, TeacherForcing, VerifyLane,
+    repair_program, LaneDraw, MixedFallback, MultimodalPrefill, PermittedLane, SamplingParams, TeacherForcing, VerifyLane,
 };
 use ignis_core::{
     DraftRule, DrafterSampling, ExceptionWeights, HqDecodeAttention, KvFormat, PrefillAttention, PrefillLinear,
@@ -1088,7 +1088,7 @@ fn prefill(model: &Model, pool: &SeqPool, seq: &mut Seq<'_>, prompt: &[i32], sam
     if image {
         let positions = image_positions(prompt.len());
         let span = MultimodalPrefill { positions: &positions, rope_delta: IMAGE_ROPE_DELTA, media: None, previous: None };
-        prefill_program_multimodal(model, pool, seq, prompt, 0, 0, None, false, false, sampling, &[], Redirect::NONE, span, None, None)
+        prefill_program_multimodal(model, pool, seq, prompt, 0, 0, None, false, false, LaneDraw::free(sampling), span, None, None)
             .unwrap_or_else(|e| panic!("{what}: multimodal prefill: {e}"));
     } else {
         prefill_program_sampled(model, pool, seq, prompt, 0, sampling, None).unwrap_or_else(|e| panic!("{what}: prefill: {e}"));

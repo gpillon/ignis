@@ -31,6 +31,21 @@ metrics), `locate_request_log.rs` its log line, and the vote's tests ask for
 `crates/server/tests/locate_shortlist_gpu.rs` answers the synthetic fixtures'
 questions on the card through `/v1/decide`, one of them past a window.
 
+## Qwen4-35B-A3B's attention scores (GitHub #1010)
+
+The program's attention-score tap (`kernel/include/ignis_fn_attention_tap.h`,
+`ignis_core::fn_attn_tap`, the `attn-tap` feature) scores each of the 160
+heads at a prefill's last position over a span, on the keys the attention
+read and on every key. `crates/core/tests/qwen4_attention_tap_gpu.rs` holds
+it to the host's `q . k / 16` from the tapped rows under BF16 and hq-e8-2b,
+on a text below and past 2,051 keys and on an image.
+`crates/server/tests/qwen4_attention_head_locate_gpu.rs` and
+`qwen4_attention_head_point_gpu.rs` dump every head for the `locate` and
+pointing calibrations, the 27B's dump layout with the model's geometry in
+the `.json` (`score.py` and `engine_score.py` read it), one dump per
+reading. All three are profile-`exempt`: run them by hand under the lock,
+`make gpu-run CMD='cargo test -p <crate> --features cuda,attn-tap --test <file> -- --ignored --nocapture'`.
+
 ## The entailment fixture
 
 `crates/server/tests/fixtures/entailment/` is a set of 20 synthetic "does
@@ -70,3 +85,26 @@ names, and every cited name a public one. A change of the numerics that
 moves a watch case is not a fault: re-measure every arm
 (`IGNIS_DECIDE_ARMS=all IGNIS_DECIDE_DRAFTS=1`, under 5 minutes on the RTX
 5090) and the tiers follow.
+
+## The twin set (GitHub #999)
+
+`crates/server/tests/fixtures/twins/` is 60 questions asked of two
+evidences each, written for ignis: one evidence lacks the detail that
+decides the question (expected `"undetermined"`), and the same evidence with
+it settles it. Half are over text and half over synthetic images, which
+`generate.py` beside them draws with the standard library alone; the parts
+are the questions read from the logits, numbers (an age or a total the
+evidence does not give), counts whose answer is 0 kept apart as
+`zero_count`, and a `point` or `box` whose object is in one image and not
+the other. `NOTICE.md` says how a pair reads.
+
+`crates/bench/tests/bench_cpu/decisions_twins.rs` holds its shape on CPU:
+sixty pairs, half over images, a numeric part with its counts of zero over a
+text and an image, every kind asked, a text pair's having state its lacking
+state with the `detail` written in once, an image pair's two images
+differing on the pixels exactly inside `region`, and every capitalized word
+a listed common name or plain word. A model's answers are read by the
+decisions' scenario, `make bench-decisions`, with the authored decisions
+and the entailment set ([bench.md](bench.md#the-decisions-table-scripted-github-999));
+`ignis_bench::decisions::sets::TwinSet` reads the fixture for a GPU test of
+the server's.

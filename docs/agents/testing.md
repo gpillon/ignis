@@ -606,7 +606,7 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
 - Recording or scoring the vision canary fixture (multimodal prompts against
   the reference's answers): [testing/vision-canary.md](testing/vision-canary.md).
 - Testing `/v1/decide` (`locate` over a text state, the shortlist, the
-  entailment fixture): [testing/decide.md](testing/decide.md).
+  entailment fixture, the twin set): [testing/decide.md](testing/decide.md).
 - Testing the image model's media against Pillow (the resize fixtures, the
   WebP condition image): [testing/image-model.md](testing/image-model.md).
 - Testing the speech model (the speech oracle, `server_vad`'s VAD oracle, their
@@ -616,8 +616,10 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
   [testing/structured-output.md](testing/structured-output.md).
 - Running a bench (the measuring rule, TTFT, the multimodal TTFT cell, the
   KV-format A/B, the 27B's rounds served executable against executable,
+  structured output free and held with each drafter,
   Flash-Next's expert cache levers off and on, Qwen4-35B-A3B's defaults, the
-  expert residency's step in its parts, the harness's request deadline):
+  expert residency's step in its parts, the harness's request deadline, the
+  decisions' table under each value of `undetermined`):
   [testing/bench.md](testing/bench.md).
 - Running the gate that admits an artifact or a route's numerics (ADR 0082's
   three legs): [testing/gate.md](testing/gate.md).

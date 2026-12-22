@@ -12,6 +12,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod decisions;
+mod decisions_twins;
 mod expert_cache;
 mod flash_next_references_real;
 mod flash_next_scorers;
@@ -29,6 +31,7 @@ mod report_from_json;
 mod request_deadline;
 mod small_card;
 mod sse_reader;
+mod structured;
 mod text_bank;
 mod ttft_cell;
 mod ttft_image_real_frontend;

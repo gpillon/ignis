@@ -24,7 +24,8 @@ none.
 
 System One's three primitives (`noul`, `choice`, `score`) are read from the
 logits of named answer tokens at a single position: **nothing is generated**,
-they cost one prefill, and `usage.output_tokens` is 0. ignis adds five of its
+they cost one prefill, and `usage.output_tokens` is 0 unless they
+[reason first](#reasoning-before-the-answer). ignis adds five of its
 own: `number`, `scalar`, `point` and `box` generate one constrained token per
 step, so they cost a prefill plus a round per token (a `point` or `box` read
 off the calibrated attention heads costs the prefill alone), and `locate` names
@@ -172,6 +173,118 @@ by (`undetermined_unsupported`); and, for now, `hidden` or `answer` asked of
 a `number`, `scalar`, `point` or `box`, on the question or by the request
 (`undetermined_not_served`): ask them with `"undetermined": "off"`. The
 server's default never reaches them.
+
+## A temperature for each model's answers
+
+From 0.12.2 an operator can soften or sharpen what a model's decisions
+report, without touching a client: `model.decision_temperature`, 1 by default,
+one value for each text model (`--model-decision-temperature 1.5`, or a single
+model's own with `--qwen435ba3b-model-decision-temperature 1.5` or
+`model.qwen435ba3b.decision_temperature` in the config file; the
+[configuration reference](../reference/configuration.md) lists it). It takes
+0.1 to 10 and is read when the model loads.
+
+Every probability a decision reports comes from the model's logits divided by
+it: a `noul`, the `probabilities` and `confidence` of a `choice` and a
+`score` (and so the `score` itself), the `undetermined` share beside them,
+and the probability of each digit a `number`, `scalar`, `point` or `box`
+draws, with the `uncertainty` summed from them. Above 1 the answers soften toward even odds; below 1 they sharpen. What
+is answered does not move: a `choice` has the same winner and a number the same
+digits at any temperature. At 1 every figure is the one the model reads, to
+the last digit.
+
+A `locate` reads its candidates at 1 whatever the setting, so its `found` and
+its `pointers` keep the thresholds they were measured at, and a `point` or
+`box` read from the attention heads has no logits to divide. The answer mass
+on the metrics listener is the model's own at any temperature.
+
+Qwen4-35B-A3B is more often wrong when sure: of its authored decisions read
+at 0.9 or more, 10 of 133 are wrong on the trellis file and 5 of 121 on the
+NVFP4 file ([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)),
+where the 27B had none wrong of 118
+([the 27B's](../../findings/2026-09-19-typed-option-logit-readout.md)). The
+study of GitHub #997 measures how often each model is right at each level of
+confidence and proposes a temperature for each; the default stays 1 whatever
+it reads.
+
+## Reasoning before the answer
+
+From 0.12.2. A `noul`, `choice` or `score` read from the logits is the
+model's answer before any reasoning. On the twenty cases of `/v1/decide`'s
+entailment set, read from the logits, the 27B is right on 17 and
+Qwen4-35B-A3B on 18; asked to reason first, at each model's default effort on
+an RTX 5090, the 27B was right on 19 and Qwen4-35B-A3B's NVFP4 file on all 20.
+`reasoning_effort` asks for such a **reasoned decision**: the model writes a
+short reasoning first, and its answer is then read exactly as an unreasoned
+one is.
+It goes on the request, for every question, and on a question, which wins
+over the request's:
+
+```bash
+curl http://127.0.0.1:8000/v1/decide \
+  -H 'Content-Type: application/json' \
+  -d '{"state":"The renewal was signed on 3 March, after the price review.",
+       "reasoning_effort":"low",
+       "include_reasoning":true,
+       "questions":{"supported":{"type":"noul",
+                                 "instructions":"Does the text show the price review came before the renewal?"}}}'
+```
+
+- **What it takes.** The efforts chat completions takes, rounded to one the
+  loaded model's template takes as there: the 27B's are `low`, `medium` and
+  `xhigh`, Qwen4-35B-A3B's `low`, `high` and `xhigh`
+  ([reasoning](../concepts/reasoning.md#thinking-and-its-budget)). `none`, the
+  default, is the decision without a reasoning, prompt and answer the ones
+  served before, and costs no token. The server's own thinking defaults for
+  chat never reach a decision: one that names no effort is not reasoned.
+- **How it is answered.** Each reasoned question writes its reasoning in a
+  request of its own, which holds a decode lane while it writes, as any
+  request that generates does; questions do not share a reasoning. The
+  answer is then read at the position after the reasoning's `</think>` and
+  the answer's opening: from the answer tokens' logits for a `noul`, `choice`
+  or `score`, under the forced opening and its digits for a `number`,
+  `scalar`, or a `point` or `box` by the digit chain. It is never parsed from
+  the text, so its shape, its probabilities and `undetermined` are the ones
+  [above](#when-the-evidence-does-not-settle-the-question), under each of its
+  values. The read claims the prompt its reasoning was written after, so
+  the state is not prefilled again while the server has room to keep it.
+- **The limit.** A reasoning still open after `decide.thinking_budget`
+  tokens (`--decide-thinking-budget`, 2,048 by default, patchable live) is
+  closed for the model, with the sentence and the `</think>` chat completions
+  forces at its own thinking budget, and the answer is read all the same.
+  `max` runs under the same limit.
+- **What it costs.** The reasoning's tokens, and a second, short prefill
+  for the read. On the entailment set Qwen4-35B-A3B reasoned 119 tokens a
+  case on average and the 27B 220, the longest about 600 on either, and a
+  case took 0.13 to 1.2 seconds on Qwen4-35B-A3B and 0.4 to 2.5 on the 27B
+  on an RTX 5090, where a readout takes a few tens of milliseconds. The
+  tokens are in `usage.output_tokens`, and in
+  `usage.output_tokens_details.reasoning_tokens`, which is there only when a
+  question reasoned; what the server fed after a reasoning (a close, the
+  answer's opening) is in `usage.input_tokens`.
+- **Its text.** With `"include_reasoning": true` each reasoned answer carries
+  its reasoning, as written, in `reasoning_content`. Its tokens are counted
+  either way.
+- **When it is worth it.** For a question the evidence settles only through
+  an inference: whether a text supports a claim, an order of events, a count
+  or a comparison. A question whose answer the evidence states outright gains
+  nothing from a reasoning and pays for it. The reasoning is sampled as a
+  chat's is, so the same request can reason, and answer, differently twice;
+  a threshold tuned on unreasoned answers is measured again reasoned.
+
+Refused before any prefill, `422`: an effort that is not one of `none`,
+`minimal`, `low`, `medium`, `high`, `xhigh` or `max` (`off` is `none`), on
+the request or on a question (`reasoning_effort_unknown`); an effort beside
+`"enable_thinking": false` (`malformed_request`); a template that cannot
+close a reasoning before a decision's answer (`reasoning_effort_unsupported`);
+a state whose prompt, with a reasoning at its limit, would not fit the
+context (`context_exceeded`); and, for now, an effort on a `locate` or on a
+`point` or `box` answered by the heads, on the question or by the request
+(`reasoning_not_served`): ask them with `"reasoning_effort": "none"`, or a
+`point` or `box` with `"method": "chain"`. Thinking turned on by
+`enable_thinking` or `chat_template_kwargs` is refused
+`thinking_unsupported`: only `reasoning_effort` closes the reasoning before
+the answer is read.
 
 ## Finding a line or an item
 

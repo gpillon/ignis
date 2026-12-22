@@ -119,7 +119,14 @@ extern "C" {
  * id every program entry point reads `stop_ids`, and -1 is the leaf as it
  * was, bit for bit (the cut: kernel/include/ignis_reasoning_redirect.h). The
  * degenerate `ignis_prefill` / `ignis_decode` refuse a nonnegative id, as
- * they refuse a permitted set. */
+ * they refuse a permitted set.
+ *
+ * GitHub #1004 appends the **permitted temperature**. It never touches the
+ * draw: it is what the probability a constrained lane reports beside its
+ * draw (`out_permitted_prob`, `out_permitted_probs`) is read at, the set's
+ * logits divided by it, so that a decision's digits soften or sharpen with
+ * the rest of what it reports. 0 and 1 are the model's own share, computed
+ * exactly as before the field existed; a lane with no set never reads it. */
 /* The most ids one lane's permitted set may carry (P6-06, GitHub #242).
  * Ten digits and a handful of forced literals is what the constrained
  * decode needs; the cap is what lets the set live in a fixed per-lane
@@ -142,6 +149,7 @@ struct ignis_sampling_params {
   uint32_t permitted_count;    /* P6-06: entries in `permitted_ids` (0: unconstrained) */
   const int32_t *permitted_ids; /* P6-06: caller-owned; NULL when the count is 0 */
   int32_t reasoning_close_id;  /* GitHub #315: `</think>` while the block is open; -1: none */
+  float permitted_temperature; /* GitHub #1004: the permitted draw's probability's; 0 or 1: the model's own */
 };
 
 /* The most decode lanes a load may ask for, and so the largest `batch_size`
