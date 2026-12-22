@@ -1344,6 +1344,7 @@ impl FlashNextEngine {
             0,
             None,
             false,
+            false,
             0,
             0,
             SamplingParams::greedy(),

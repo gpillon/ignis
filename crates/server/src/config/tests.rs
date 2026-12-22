@@ -6750,6 +6750,46 @@ fn every_connector_field_resolves_by_precedence_and_neither_is_patchable() {
     assert_eq!(schema::field("connector", "allow_changes").unwrap().flag(), "--connector-allow-changes");
 }
 
+/// GitHub #998: the undetermined option's default and its wording are
+/// configuration fields: `off` and the first candidate unless named, each
+/// from its flag, its env var and the config file with config v2's
+/// precedence, shown and changed live, and read per request through the live
+/// knobs. A value the field does not take is refused naming the three.
+#[test]
+fn every_decide_field_resolves_by_precedence_and_is_changed_live() {
+    use crate::decide::{Undetermined, DEFAULT_UNDETERMINED_WORDING};
+    let decide = config(&[]).settings().decide.clone();
+    assert_eq!((decide.undetermined, decide.undetermined_wording.as_str()), (Undetermined::Off, DEFAULT_UNDETERMINED_WORDING));
+    // Per field: the file's value, the env var's, the flag's.
+    let cases = [
+        ("undetermined", "hidden", "answer", "off"),
+        ("undetermined_wording", "Not settled by what is given", "Cannot be told", "Open"),
+    ];
+    assert_eq!(cases.len(), schema::DecideGroup::FIELDS.len(), "every decide field has a case");
+    for (name, file, env, flag) in cases {
+        let meta = schema::field("decide", name).unwrap();
+        assert!(meta.visible && meta.patchable && !meta.reload_required && !meta.scoped, "{name}: shown and changed live");
+        let canonical = |raw: &str| (meta.canonical)(raw).unwrap();
+        let resolved = |config: &Config| config.settings().render()["decide"][name].clone();
+        let files = MemFiles::with(&[("c.yaml", &format!("decide:\n  {name}: \"{file}\"\n"))]);
+        let env_var = |key: &str| (key == meta.env()).then(|| env.to_owned());
+        assert_eq!(resolved(&config(&[])), (meta.default)(), "{name}: the default");
+        let from_file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+        assert_eq!(resolved(&from_file), canonical(file), "{name}: the file over the default");
+        let from_env = with_files(&["--config", "c.yaml"], env_var, &files).unwrap();
+        assert_eq!(resolved(&from_env), canonical(env), "{name}: the env var over the file");
+        let from_flag = with_files(&["--config", "c.yaml", &meta.flag(), flag], env_var, &files).unwrap();
+        assert_eq!(resolved(&from_flag), canonical(flag), "{name}: the flag over the env var");
+    }
+    let live = crate::Live::of(&config(&["--decide-undetermined", "hidden", "--decide-undetermined-wording", "Open"])).decide;
+    assert_eq!((live.undetermined, live.undetermined_wording.as_str()), (Undetermined::Hidden, "Open"));
+    let error = refused(&["--decide-undetermined", "maybe"]);
+    assert!(
+        error.contains("--decide-undetermined") && ["hidden", "answer", "off"].iter().all(|value| error.contains(value)),
+        "{error}"
+    );
+}
+
 // ── Qwen4-35B-A3B's own settings (GitHub #804) ───────────────────────────
 
 /// A setting named for Qwen4-35B-A3B, by its flag, its env var or its section

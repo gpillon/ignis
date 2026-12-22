@@ -347,6 +347,12 @@ std::uint64_t stamp_kept_column(ignis_model *model, std::int32_t column) {
 // GitHub #716: a mixed round writes the same buffer at each group's stride
 // and stamps the base shape, so a record is current across mixed rounds too.
 bool kept_scores_current(const ignis_model *model, const ignis_kept_scores &kept) {
+  // GitHub #1006: the Flash-Next program (Qwen4-35B-A3B's) stamps its own writes of the decode
+  // logits, a stamp a column (flash_next/kept_scores.h), and keeps no verify round's scores yet (#994).
+  if (model->flash_next) {
+    return kept.source == IgnisKeptSource::kDecodeLogits &&
+           model->flash_next->kept_columns.current(kept.column, kept.epoch);
+  }
   if (kept.source == IgnisKeptSource::kVerifyLogits) {
     const IgnisVerifyRound *latest = ignis_latest_verify_shape(*model);
     if (latest == nullptr) {
@@ -3366,10 +3372,11 @@ std::string flash_next_options_refusal(const struct ignis_decode_options *option
     return "forced_drafts, forced_shape_window and forced_lane_shapes are the 27B "
            "verify round's; a Flash-Next load has none";
   }
-  // GitHub #590: so is a host cut -- Flash-Next keeps no scores a repair
-  // reads (#581), so a cut there would leave a miss nobody can repair.
+  // GitHub #590: so is a host cut -- the Flash-Next program keeps no verify
+  // round's scores a repair reads yet (#994), so a cut there would leave a
+  // miss nobody can repair.
   if (options->host_cut != nullptr || options->host_cut_lanes != nullptr) {
-    return "a host cut is the 27B verify round's; a Flash-Next load has none (GitHub #581)";
+    return "a host cut is the 27B verify round's; a Flash-Next load has none (GitHub #994)";
   }
   return {};
 }
@@ -4033,10 +4040,6 @@ extern "C" int32_t ignis_program_repair(struct ignis_model *model, struct ignis_
   if (model == nullptr || pool == nullptr || seq == nullptr || sampling == nullptr ||
       permitted_mask == nullptr || out_token_id == nullptr) {
     set_error("ignis_program_repair: null argument");
-    return -1;
-  }
-  if (model->flash_next) {
-    set_error("ignis_program_repair: a Flash-Next load keeps no scores for a repair (GitHub #581)");
     return -1;
   }
   if (!sampling_size_ok(*sampling)) {

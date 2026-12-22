@@ -759,6 +759,12 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     return refuse("the verify round failed: " + what + "; its lanes are not usable past it, release them");
   };
 
+  // GitHub #1006: the pass writes a row a column for each lane's window into the decode logits, and an
+  // MTP load's commit drafts into the first rows again: every column a repair could read a kept draw
+  // from is stamped written over, on the host before the work is enqueued (kept_scores.h). The round's
+  // own draws keep no scores (#994 keeps a held lane's).
+  fn.kept_columns.write_all();
+
   // The pass.
   if (use_graph) {
     // The GPU clock's stamp of the inputs' end, before the launch (GitHub #836).
@@ -956,6 +962,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
 
   for (uint64_t i = 0; i < batch_size; ++i) {
     sequences[i]->pending_token = pending[i];
+    sequences[i]->kept = ignis_kept_scores{};
     advance_frontiers(sequences[i], static_cast<uint32_t>(committed[i]));
     // GitHub #976: lane i's q is row i's until the next round that drafts.
     if (state.rule.sampled && configs[i].temperature > 0.0F) {
