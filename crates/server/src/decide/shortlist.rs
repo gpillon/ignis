@@ -22,6 +22,16 @@
 //!   yes/no: [`ignis_core::locate::found_log`] and
 //!   [`ignis_core::locate::found_by_none`].
 //!
+//! GitHub #1009: **`choice`** is that last request alone, with nothing
+//! before it to narrow the text ([`plan_choice`]): every segment with
+//! content a candidate, shown as the read route shows it, asked with the
+//! "none" option and, for a log, the yes/no; served on a model with no
+//! calibrated heads, up to `decide.locate_choice_segments` candidates. It
+//! depends on no earlier answer, so the whole request is rendered — and
+//! refused — before the first prefill. #1003's reasoning before a final
+//! `choice` reaches it where it reaches the shortlist's: the steps
+//! [`choice_step`] and [`found_step`] build.
+//!
 //! Every step before the first prefill — the target, the fold, every
 //! reading prompt a question can be asked before it has read anything — is
 //! rendered while the request can still be refused ([`plan`]). A step that
@@ -43,8 +53,8 @@ use ignis_core::locate::fold::{Fold, fold};
 use ignis_core::locate::reading::{Merge, Reading, cut_windows, merge, shortlist, window_scores};
 use ignis_core::locate::render::{in_paragraphs, labelled, rows_first_lines};
 use ignis_core::locate::{
-    Compression, FOUND_QUESTION, FOUND_THRESHOLD, Kind, LocateCalibration, NONE_LINE, NONE_SENTENCE, POINTER_SHARE,
-    RANKING_LEN, SHORTLIST_LEN, SHORTLIST_TEMPLATES, found_by_none, found_log,
+    Compression, FOUND_QUESTION, FOUND_THRESHOLD, Kind, LocateCalibration, Method, NONE_LINE, NONE_SENTENCE,
+    POINTER_SHARE, RANKING_LEN, SHORTLIST_LEN, SHORTLIST_TEMPLATES, found_by_none, found_log,
 };
 use ignis_core::pointing::AttentionScores;
 
@@ -107,11 +117,15 @@ pub(super) struct Planned {
     instruction: OrderedValue,
     within: String,
     kind: Kind,
+    /// `Shortlist`, or `Choice` (GitHub #1009).
+    method: Method,
     compression: Compression,
     /// The target's segments as the caller sent them, and as text.
     values: Vec<OrderedValue>,
     texts: Vec<String>,
     steps: Steps,
+    /// A `choice`'s last request, rendered at plan (GitHub #1009).
+    last: Option<Last>,
     /// The text read before anything is answered — the target, or a fold's
     /// level 1 — and this question's prompt per window of it, until asked.
     first: Option<usize>,
@@ -166,12 +180,19 @@ impl Planned {
     }
 
     /// Whether this route carries `found` (spec 22 § Not found): the three
-    /// measured ones.
+    /// measured ones, and every kind under `choice` (GitHub #1009).
     fn finds(&self) -> bool {
-        matches!(
-            (self.kind, self.compression),
-            (Kind::Log, Compression::TemplateFold) | (Kind::Prose, Compression::None) | (Kind::Records, Compression::None)
-        )
+        self.method == Method::Choice
+            || matches!(
+                (self.kind, self.compression),
+                (Kind::Log, Compression::TemplateFold) | (Kind::Prose, Compression::None) | (Kind::Records, Compression::None)
+            )
+    }
+
+    /// Whether `found` also asks the yes/no: a log's, folded or under
+    /// `choice` ([`found_log`]); the rest read the "none" option alone.
+    fn asks_found_question(&self) -> bool {
+        self.kind == Kind::Log && self.finds()
     }
 
     fn fail(&mut self, answer: Answer) {
@@ -235,10 +256,12 @@ pub(super) async fn plan(
         instruction: question.instructions.clone(),
         within: within.clone(),
         kind,
+        method: Method::Shortlist,
         compression,
         values,
         texts,
         steps: Steps::Read,
+        last: None,
         first: None,
         prompts: Vec::new(),
         second: None,
@@ -289,6 +312,84 @@ pub(super) async fn plan(
             planned.first = Some(text);
         }
     }
+    planned.stats.plan_ms = started.elapsed().as_secs_f64() * 1e3;
+    Ok(planned)
+}
+
+/// Plan one `locate` by `choice` (GitHub #1009): the last request of a
+/// shortlist with nothing before it — every segment of the target with
+/// content a candidate, prose's `# ` titles aside — rendered whole, so that a
+/// target with fewer than two candidates, more than `limit`, more than the
+/// tokenizer can label, or a prompt past the context is refused before the
+/// first prefill.
+pub(super) async fn plan_choice(
+    server: &crate::Server,
+    state: &OrderedValue,
+    question: &PreparedQuestion,
+    slot: usize,
+    kind: Kind,
+    limit: usize,
+    model: Option<String>,
+) -> Result<Planned, Refusal> {
+    let started = std::time::Instant::now();
+    let id = question.id.as_str();
+    let within = question.within.clone().unwrap_or_default();
+    let target = crate::locate::target_within(state, &within)
+        .map_err(|error| Refusal::new(error.code(), format!("question {id:?}: {error}")))?;
+    let values: Vec<OrderedValue> = match target {
+        OrderedValue::String(text) => text.split('\n').map(|line| OrderedValue::String(line.to_owned())).collect(),
+        OrderedValue::Array(items) => items.clone(),
+        _ => Vec::new(),
+    };
+    let texts = crate::locate::segment_texts(target);
+    let content = crate::locate::content_flags(target);
+    let candidates: Vec<usize> = (0..texts.len())
+        .filter(|&i| content[i] && !(kind == Kind::Prose && texts[i].starts_with("# ")))
+        .collect();
+    let owned: Vec<Option<Range<usize>>> = (0..texts.len()).map(|i| candidates.binary_search(&i).ok().map(|_| i..i + 1)).collect();
+    too_few_segments(id, &owned, 2)?;
+    if candidates.len() > limit {
+        return Err(Refusal::new(
+            "locate_too_many_segments",
+            format!(
+                "question {id:?}: its target has {} segments to choose among, past the {limit} a locate by `choice` labels on this model (`decide.locate_choice_segments`); send a shorter text, or name a part of it with `within`",
+                candidates.len()
+            ),
+        ));
+    }
+    let alphabet = &server.active().alphabet;
+    if alphabet.len() < candidates.len() + 1 {
+        return Err(Refusal::new(
+            "alphabet_exhausted",
+            format!(
+                "question {id:?}: a locate by `choice` names its {} segments and \"none\", and this model's tokenizer can name only {}",
+                candidates.len(),
+                alphabet.len()
+            ),
+        ));
+    }
+    let mut planned = Planned {
+        slot,
+        id: id.to_owned(),
+        instruction: question.instructions.clone(),
+        within,
+        kind,
+        method: Method::Choice,
+        compression: Compression::None,
+        values,
+        texts,
+        steps: Steps::Read,
+        last: None,
+        first: None,
+        prompts: Vec::new(),
+        second: None,
+        rows: HashMap::new(),
+        tokens: 0,
+        failure: None,
+        stats: Stats::default(),
+    };
+    let last = labelled_request(server, &mut planned, candidates, model).await?;
+    planned.last = Some(last);
     planned.stats.plan_ms = started.elapsed().as_secs_f64() * 1e3;
     Ok(planned)
 }
@@ -643,7 +744,7 @@ pub(super) async fn answer_all(
     server: &crate::Server,
     mut questions: Vec<Planned>,
     mut shared: Shared,
-    calibration: LocateCalibration,
+    calibration: Option<LocateCalibration>,
     model: Option<String>,
     class: ignis_core::types::RequestClass,
 ) -> (Vec<(usize, Answer, Summary)>, u32) {
@@ -746,6 +847,10 @@ pub(super) async fn answer_all(
         question.stats.template = Some(chosen);
         question.stats.rows = Some(rows.texts.len());
         if rows.texts.len() > SHORTLIST_LEN {
+            let Some(calibration) = calibration else {
+                question.fail(failed("locate_uncalibrated", "a fold's rows are read by heads this load has none of".to_owned()));
+                continue;
+            };
             let lines: Vec<String> = rows.texts.iter().map(|line| one_line(line)).collect();
             let key = format!("level2\u{0}{}\u{0}{chosen}", question.within);
             let opened =
@@ -790,6 +895,15 @@ pub(super) async fn answer_all(
     for (index, question) in questions.iter_mut().enumerate() {
         if question.failure.is_some() {
             lasts.push(None);
+            continue;
+        }
+        // A `choice` rendered its last request at plan, and counted its tokens.
+        if let Some(last) = question.last.take() {
+            for ready in &last.prompts {
+                spent = spent.saturating_add(ready.prompt_tokens);
+                question.tokens = question.tokens.saturating_add(ready.prompt_tokens);
+            }
+            lasts.push(Some(last));
             continue;
         }
         match last_request(server, question, &shared, &kept_rows[index], &members[index], model.clone()).await {
@@ -889,6 +1003,19 @@ async fn last_request(
             shortlist(&scores, &candidate, SHORTLIST_LEN)
         }
     };
+    labelled_request(server, question, segments, model).await.map_err(|refusal| failed(refusal.code, refusal.message))
+}
+
+/// The last request over `segments` of the target, in document order:
+/// labelled as the route shows them — prose inside its paragraphs, every
+/// other kind one candidate a line — and the steps asked over them, each
+/// rendered (spec 22 § The labelled `choice`, § Not found).
+async fn labelled_request(
+    server: &crate::Server,
+    question: &mut Planned,
+    segments: Vec<usize>,
+    model: Option<String>,
+) -> Result<Last, Refusal> {
     question.stats.candidates.push(segments.clone());
     let labels: Vec<String> =
         server.active().alphabet.take(segments.len()).expect("checked at plan").iter().map(|answer| answer.label.clone()).collect();
@@ -903,17 +1030,14 @@ async fn last_request(
     if question.finds() {
         let none = if question.kind == Kind::Prose { NONE_SENTENCE } else { NONE_LINE };
         steps.push(choice_step(&question.id, &question.instruction, &server.active().alphabet, segments.len(), Some(none)));
-        if question.compression == Compression::TemplateFold {
+        if question.asks_found_question() {
             steps.push(found_step(&question.id, &question.instruction, &server.active().alphabet));
         }
     }
     let evidence = Evidence::Json(OrderedValue::String(text));
     let mut prompts = Vec::with_capacity(steps.len());
     for step in &steps {
-        let ready = render(server, &evidence, step, model.clone(), false)
-            .await
-            .map_err(|refusal| failed(refusal.code, refusal.message))?;
-        prompts.push(ready);
+        prompts.push(render(server, &evidence, step, model.clone(), false).await?);
     }
     Ok(Last { labels: labels[..segments.len()].to_vec(), segments, steps, prompts })
 }
@@ -969,8 +1093,8 @@ fn assemble(
                 Err(failure) => return failure,
             };
             question.stats.p_none = Some(p_none);
-            match question.compression {
-                Compression::TemplateFold => {
+            match question.asks_found_question() {
+                true => {
                     let p_yes = match reply(2) {
                         Answer::Noul { noul, .. } => noul,
                         failure @ Answer::Error { .. } => return failure,
@@ -979,7 +1103,7 @@ fn assemble(
                     question.stats.p_yes = Some(p_yes);
                     Some(found_log(p_none, p_yes))
                 }
-                Compression::None => Some(found_by_none(p_none)),
+                false => Some(found_by_none(p_none)),
             }
         }
     };
@@ -1007,7 +1131,7 @@ fn assemble(
     let segment = last.segments[best];
     Answer::Locate {
         kind: LocateKind::from(question.kind),
-        method: LocateMethod::Shortlist,
+        method: LocateMethod::from(question.method),
         compression: LocateCompression::from(question.compression),
         found,
         segment: named.then_some(segment),
@@ -1029,10 +1153,12 @@ mod tests {
             instruction: OrderedValue::String("which".to_owned()),
             within: String::new(),
             kind,
+            method: Method::Shortlist,
             compression,
             values: values.iter().map(|v| OrderedValue::String((*v).to_owned())).collect(),
             texts: values.iter().map(|v| (*v).to_owned()).collect(),
             steps: Steps::Read,
+            last: None,
             first: None,
             prompts: Vec::new(),
             second: None,

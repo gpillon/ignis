@@ -532,12 +532,14 @@ impl LocateFound {
 
 /// Every `ignis_locates_total` series that can move (GitHub #278, spec 22):
 /// the routes the endpoint serves — a fold of prose and a fold under the
-/// vote are refused — each with the `found` values it can report.
-const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 11] = {
+/// vote are refused — each with the `found` values it can report; and the
+/// labelled `choice` of GitHub #1009, which reads every kind as it is and
+/// carries `found` on each.
+const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 17] = {
     use Compression::{None as Whole, TemplateFold as Fold};
     use Kind::{Log, Prose, Records};
     use LocateFound::{False, True, Unmeasured};
-    use Method::{Shortlist, Vote};
+    use Method::{Choice, Shortlist, Vote};
     [
         (Log, Shortlist, Fold, True),
         (Log, Shortlist, Fold, False),
@@ -550,6 +552,12 @@ const LOCATE_SERIES: [(Kind, Method, Compression, LocateFound); 11] = {
         (Log, Vote, Whole, Unmeasured),
         (Prose, Vote, Whole, Unmeasured),
         (Records, Vote, Whole, Unmeasured),
+        (Log, Choice, Whole, True),
+        (Log, Choice, Whole, False),
+        (Prose, Choice, Whole, True),
+        (Prose, Choice, Whole, False),
+        (Records, Choice, Whole, True),
+        (Records, Choice, Whole, False),
     ]
 };
 

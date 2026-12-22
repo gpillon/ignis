@@ -1670,6 +1670,13 @@ config_group! {
         /// the server closes it for the model and reads the answer all the
         /// same. Also what each reasoned question reserves beside its prompt.
         thinking_budget: Tokens = crate::decide::DEFAULT_THINKING_BUDGET, at_least(1), ALL, [Visible, Patchable];
+        /// The most segments a `locate` answered by a labelled `choice`
+        /// labels: on a model with no calibrated heads (Qwen4-35B-A3B), every
+        /// line, sentence or record of the target is a candidate of one
+        /// `choice`, which is right less often the more there are. A longer
+        /// target is refused (`locate_too_many_segments`). A model whose
+        /// heads answer a `locate` ignores it.
+        locate_choice_segments: Segments = crate::decide::DEFAULT_LOCATE_CHOICE_SEGMENTS, at_least(2), ALL, [Visible, Patchable];
     }
 }
 

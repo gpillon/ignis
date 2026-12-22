@@ -82,6 +82,14 @@ mod shortlist;
 /// for a fan-out on a 16 GB card.
 pub const DEFAULT_THINKING_BUDGET: u32 = 2048;
 
+/// The default of `decide.locate_choice_segments` (GitHub #1009): the most
+/// segments a `locate` answered by a labelled `choice` labels. Sixteen, the
+/// candidates the 27B's shortlist hands its last `choice`, and not a measured
+/// limit: on Qwen4-35B-A3B's trellis file no number of segments held the
+/// 27B's bars
+/// (`docs/findings/2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md`).
+pub const DEFAULT_LOCATE_CHOICE_SEGMENTS: u32 = 16;
+
 /// SemIf's `DIRECT_SYSTEM`, verbatim (`src/semif_phase1/core.py`).
 ///
 /// Verbatim because every number the endpoint rests on was measured with
@@ -563,7 +571,10 @@ pub struct Question {
     /// On a `locate` (GitHub #278, spec 22): `"shortlist"` (the default) — the
     /// calibrated heads narrow the text to a few candidates and a labelled
     /// `choice` decides among them — or `"vote"`, the head vote of GitHub
-    /// #275, unchanged.
+    /// #275, unchanged. GitHub #1009: or `"choice"`, the shortlist's labelled
+    /// `choice` alone over every segment — the default on a model with no
+    /// calibrated heads (Qwen4-35B-A3B), up to
+    /// `decide.locate_choice_segments` — and `"auto"`, the load's default.
     #[serde(default)]
     #[schema(value_type = Option<QuestionMethod>)]
     pub method: Option<String>,
@@ -608,7 +619,8 @@ pub struct Question {
 }
 
 /// The `method` values a question may name: a `point`'s or a `box`'s
-/// (`head`, `chain`), or a `locate`'s (`shortlist`, `vote`).
+/// (`head`, `chain`), or a `locate`'s (`shortlist`, `vote`, `choice`,
+/// `auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum QuestionMethod {
@@ -616,6 +628,8 @@ pub enum QuestionMethod {
     Chain,
     Shortlist,
     Vote,
+    Choice,
+    Auto,
 }
 
 /// The **undetermined option**'s setting (GitHub #998, `GLOSSARY.md`): one
@@ -776,6 +790,9 @@ pub enum LocateMethod {
     Shortlist,
     /// The head vote (ADR 0041).
     Vote,
+    /// A labelled `choice` over every segment, nothing narrowing it first
+    /// (GitHub #1009).
+    Choice,
 }
 
 /// What a `locate`'s text was read as (GitHub #278).
@@ -801,6 +818,7 @@ impl From<ignis_core::locate::Method> for LocateMethod {
         match method {
             ignis_core::locate::Method::Shortlist => Self::Shortlist,
             ignis_core::locate::Method::Vote => Self::Vote,
+            ignis_core::locate::Method::Choice => Self::Choice,
         }
     }
 }
@@ -829,6 +847,7 @@ impl From<LocateMethod> for ignis_core::locate::Method {
         match method {
             LocateMethod::Shortlist => Self::Shortlist,
             LocateMethod::Vote => Self::Vote,
+            LocateMethod::Choice => Self::Choice,
         }
     }
 }
@@ -843,12 +862,13 @@ impl From<LocateCompression> for ignis_core::locate::Compression {
 }
 
 /// What a `locate` asked for (GitHub #278), validated: the kind it named
-/// (`None` for `auto`), its method, and the compression it named (`None`
-/// for its kind's default).
+/// (`None` for `auto`), the method it named (`None` for the load's default,
+/// GitHub #1009), and the compression it named (`None` for its kind's
+/// default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocateAsk {
     pub kind: Option<ignis_core::locate::Kind>,
-    pub method: ignis_core::locate::Method,
+    pub method: Option<ignis_core::locate::Method>,
     pub compression: Option<ignis_core::locate::Compression>,
 }
 
@@ -893,11 +913,14 @@ pub struct LoadMethods {
 }
 
 /// What the `ignis.decide.locate` event says at load (GitHub #275, #278):
-/// whether a `locate` will be answered, and why not when it will not.
-pub fn locate_summary(calibration: Option<ignis_core::locate::LocateCalibration>) -> &'static str {
-    match calibration {
-        Some(_) => "`locate` answers by a shortlist: the calibrated end or sum heads narrow the text window by window, a labelled `choice` decides; the head vote stays one field away",
-        None => "no calibrated `locate` heads for this artifact: `/v1/decide` refuses a `locate`",
+/// whether a `locate` will be answered, how, and why not when it will not.
+/// GitHub #1009: a model that answers by a labelled `choice` does with no
+/// heads.
+pub fn locate_summary(calibration: Option<ignis_core::locate::LocateCalibration>, by_choice: bool) -> &'static str {
+    match (calibration, by_choice) {
+        (Some(_), _) => "`locate` answers by a shortlist: the calibrated end or sum heads narrow the text window by window, a labelled `choice` decides; the head vote stays one field away",
+        (None, true) => "no calibrated `locate` heads for this artifact: `locate` answers by a labelled `choice` over every segment, up to `decide.locate_choice_segments` of them",
+        (None, false) => "no calibrated `locate` heads for this artifact: `/v1/decide` refuses a `locate`",
     }
 }
 
@@ -965,7 +988,7 @@ pub fn log_load_heads(model: &crate::ActiveModel) {
     };
     tracing::info!(
         name: "ignis.decide.locate",
-        available = model.locate.is_some(),
+        available = model.locate.is_some() || model.family.locates_by_choice(),
         heads = model.locate.map(|calibration| calibration.heads.len()),
         max_keys = model.locate.map(|calibration| calibration.max_keys),
         sum_heads = model.locate.map(|calibration| names(calibration.heads)),
@@ -973,7 +996,7 @@ pub fn log_load_heads(model: &crate::ActiveModel) {
         window_keys = model.locate.map(|calibration| calibration.window_keys),
         artifact = %engine.artifact(),
         "{}",
-        locate_summary(model.locate)
+        locate_summary(model.locate, model.family.locates_by_choice())
     );
 }
 
@@ -1535,12 +1558,14 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
         ));
     }
     let method = match question.method.as_deref() {
-        None | Some("shortlist") => Method::Shortlist,
-        Some("vote") => Method::Vote,
+        None | Some("auto") => None,
+        Some("shortlist") => Some(Method::Shortlist),
+        Some("vote") => Some(Method::Vote),
+        Some("choice") => Some(Method::Choice),
         Some(other) => {
             return Err(Refusal::new(
                 "method_unknown",
-                format!("question {id:?} asks for method {other:?}; a locate's accepted values are \"shortlist\" and \"vote\""),
+                format!("question {id:?} asks for method {other:?}; a locate's accepted values are \"auto\", \"shortlist\", \"vote\" and \"choice\""),
             ));
         }
     };
@@ -1568,7 +1593,7 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
         }
     };
     if compression == Some(Compression::TemplateFold) {
-        if method == Method::Vote {
+        if method == Some(Method::Vote) {
             return Err(Refusal::new(
                 "compression_unsupported",
                 format!("question {id:?}: the vote reads the text as it is — over a fold it read 28 of 58 real-log questions — so \"template_fold\" is refused with \"vote\"; ask for \"shortlist\", or for \"none\""),
@@ -1579,6 +1604,9 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
                 "compression_unsupported",
                 format!("question {id:?}: prose does not fold into templates, so \"template_fold\" is refused with \"prose\"; ask for \"none\", or omit `compression`"),
             ));
+        }
+        if method == Some(Method::Choice) {
+            return Err(Refusal::new("compression_unsupported", choice_folds_nothing(id)));
         }
     }
     Ok(PreparedQuestion {
@@ -2836,7 +2864,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
         (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`): Qwen3.8-Flash-Next has no readouts.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
-        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` (`undetermined_not_served`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `locate` or on a `point` or `box` answered by the heads (`reasoning_not_served`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
+        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it and the model answers none by a labelled `choice`, or it asked for the heads' method (`locate_uncalibrated`), it asked for `choice` on a model whose heads answer it (`method_unsupported`), its target has more segments than a `locate` by `choice` labels (`locate_too_many_segments`, naming `decide.locate_choice_segments`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or `choice` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` (`undetermined_not_served`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `locate` or on a `point` or `box` answered by the heads (`reasoning_not_served`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
         (status = 409, description = "The model that would serve the decision is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`).", body = crate::api::ApiError),
         (status = 503, description = "The engine is at capacity and the request was not admitted; or a model switch is under way (`model_switching`, with `Retry-After`); or the model was unloaded, while idle or on request, and loading it again failed (`model_load_failed`); or the server began to stop while the request waited for a switch or a load (`server_stopping`, with `Retry-After`).", body = crate::api::ApiError),
@@ -3058,21 +3086,15 @@ async fn serve(
     }
 
     // GitHub #275: a `locate` reads the segments of a JSON state, and only on
-    // a load calibrated for it. Both are the request's to know before any
+    // a load calibrated for it — or, GitHub #1009, on a model whose `locate`
+    // a labelled `choice` answers. Both are the request's to know before any
     // prefill, whatever else it asks.
     let locates = prepared.iter().any(|question| question.kind == QuestionKind::Locate);
+    let by_choice = server.active().family.locates_by_choice();
     let locate = match (locates, server.active().locate) {
         (false, _) => None,
-        (true, None) => {
-            return Err(Refusal::new(
-                "locate_uncalibrated",
-                format!(
-                    "the loaded artifact ({}) has no calibrated `locate` heads, and a `locate` is never answered by heads chosen for another model",
-                    server.active().text_engine().artifact()
-                ),
-            ));
-        }
-        (true, Some(calibration)) => Some(calibration),
+        (true, None) if !by_choice => return Err(uncalibrated(server)),
+        (true, calibration) => calibration,
     };
     if locates && matches!(evidence, Evidence::Parts(_)) {
         return Err(Refusal::new(
@@ -3084,8 +3106,7 @@ async fn serve(
     // GitHub #278: each `locate`'s target, the kind it resolves to and the
     // compression that kind gets — and a kind that contradicts the state
     // refused — before anything is rendered.
-    let mut resolved_kinds: Vec<Option<(ignis_core::locate::Kind, ignis_core::locate::Compression)>> =
-        Vec::with_capacity(prepared.len());
+    let mut resolved_kinds: Vec<Option<ResolvedLocate>> = Vec::with_capacity(prepared.len());
     // `auto` is told once per target (spec 22 § `auto`), and its host time
     // goes on the request log beside the question that paid it.
     let mut told: BTreeMap<String, ignis_core::locate::Kind> = BTreeMap::new();
@@ -3093,7 +3114,8 @@ async fn serve(
     for question in &prepared {
         let (resolved, spent) = match (&evidence, question.locate) {
             (Evidence::Json(state), Some(ask)) => {
-                let (resolved, spent) = resolve_locate(state, question, ask, &mut told)?;
+                let method = locate_method(server, question, ask, locate, by_choice)?;
+                let (resolved, spent) = resolve_locate(state, question, ask, method, &mut told)?;
                 (Some(resolved), spent)
             }
             _ => (None, None),
@@ -3125,15 +3147,22 @@ async fn serve(
     // which covers every one of those ends, and their run ends are its keys.
     let mut systems = std::collections::BTreeSet::new();
     for (slot, question) in prepared.iter().enumerate() {
-        match (locate, &evidence, resolved_kinds[slot], question.locate) {
-            (Some(calibration), Evidence::Json(state), Some((kind, compression)), Some(ask)) => match ask.method {
-                ignis_core::locate::Method::Vote => {
+        match (&evidence, resolved_kinds[slot]) {
+            (Evidence::Json(state), Some((kind, method, compression))) => match (method, locate) {
+                (ignis_core::locate::Method::Vote, Some(calibration)) => {
                     let (ready, plan) =
                         render_locate(server, state, question, model.clone(), calibration, kind, &mut baselines).await?;
                     main.push((slot, ready));
                     plans.push(Some(plan));
                 }
-                ignis_core::locate::Method::Shortlist => {
+                (ignis_core::locate::Method::Choice, _) => {
+                    let limit = live.decide.locate_choice_segments as usize;
+                    let planned = shortlist::plan_choice(server, state, question, slot, kind, limit, model.clone()).await?;
+                    shortlists.push(planned);
+                    plans.push(None);
+                }
+                (_, None) => return Err(uncalibrated(server)),
+                (ignis_core::locate::Method::Shortlist, Some(calibration)) => {
                     let planned = shortlist::plan(
                         server,
                         state,
@@ -3233,8 +3262,8 @@ async fn serve(
         (None, false) => Some(model.clone().filter(|named| !named.is_empty()).unwrap_or_else(|| server.active().model_id())),
         (None, true) => None,
     };
-    if let (Some(calibration), false) = (locate, shortlists.is_empty()) {
-        let (answered, spent) = shortlist::answer_all(server, shortlists, shared, calibration, model.clone(), class).await;
+    if !shortlists.is_empty() {
+        let (answered, spent) = shortlist::answer_all(server, shortlists, shared, locate, model.clone(), class).await;
         input_tokens = input_tokens.saturating_add(spent);
         for (slot, answer, summary) in answered {
             shortlisted.insert(slot, (answer, summary));
@@ -3326,16 +3355,68 @@ async fn serve(
     })
 }
 
+/// A `locate` as it will be answered: the kind its text resolved to, its
+/// method and its compression.
+type ResolvedLocate = (ignis_core::locate::Kind, ignis_core::locate::Method, ignis_core::locate::Compression);
+
+/// The refusal of a `locate` on a load with no calibrated heads, where the
+/// model answers none without them or the question asked for them.
+fn uncalibrated(server: &crate::Server) -> Refusal {
+    Refusal::new(
+        "locate_uncalibrated",
+        format!(
+            "the loaded artifact ({}) has no calibrated `locate` heads, and a `locate` is never answered by heads chosen for another model",
+            server.active().text_engine().artifact()
+        ),
+    )
+}
+
+/// Why a fold is refused to a `locate` by `choice` (GitHub #1009).
+fn choice_folds_nothing(id: &str) -> String {
+    format!("question {id:?}: a locate by `choice` reads the segments as sent, every one a candidate, so \"template_fold\" is refused with it; ask for \"none\", or omit `compression`")
+}
+
+/// The method a `locate` is answered by (GitHub #1009): the one it named, or
+/// the load's default — the shortlist where heads are calibrated, the
+/// labelled `choice` on a model that answers by it. The heads' methods are
+/// refused on a load with none (`locate_uncalibrated`), and `choice` on a
+/// model it was not measured on (`method_unsupported`).
+fn locate_method(
+    server: &crate::Server,
+    question: &PreparedQuestion,
+    ask: LocateAsk,
+    heads: Option<ignis_core::locate::LocateCalibration>,
+    by_choice: bool,
+) -> Result<ignis_core::locate::Method, Refusal> {
+    use ignis_core::locate::Method;
+    match (ask.method, heads, by_choice) {
+        (None, Some(_), _) => Ok(Method::Shortlist),
+        (None | Some(Method::Choice), _, true) => Ok(Method::Choice),
+        (Some(Method::Choice), _, false) => Err(Refusal::new(
+            "method_unsupported",
+            format!(
+                "question {:?} asks for method \"choice\", and {} answers a `locate` by its calibrated heads: the labelled `choice` alone was measured on Qwen4-35B-A3B; ask for \"shortlist\" or \"vote\", or omit `method`",
+                question.id,
+                server.active().family.name()
+            ),
+        )),
+        (Some(method), Some(_), _) => Ok(method),
+        (_, None, _) => Err(uncalibrated(server)),
+    }
+}
+
 /// A `locate`'s target, the kind it resolves to and its compression (GitHub
 /// #278, spec 22): `auto` told by the target's shape and its fold, a named
 /// kind that contradicts the state refused (`kind_mismatch`), and a fold of
-/// what `auto` told is prose refused — all before any prefill.
+/// what `auto` told is prose refused — all before any prefill. Under
+/// `choice` (GitHub #1009) every kind is read as it is, and a fold refused.
 fn resolve_locate(
     state: &OrderedValue,
     question: &PreparedQuestion,
     ask: LocateAsk,
+    method: ignis_core::locate::Method,
     told: &mut BTreeMap<String, ignis_core::locate::Kind>,
-) -> Result<((ignis_core::locate::Kind, ignis_core::locate::Compression), Option<f64>), Refusal> {
+) -> Result<(ResolvedLocate, Option<f64>), Refusal> {
     use ignis_core::locate::{Compression, Kind};
     let id = question.id.as_str();
     let within = question.within.as_deref().unwrap_or("");
@@ -3371,6 +3452,12 @@ fn resolve_locate(
         }
         Some(kind) => kind,
     };
+    if method == ignis_core::locate::Method::Choice {
+        if ask.compression == Some(Compression::TemplateFold) {
+            return Err(Refusal::new("compression_unsupported", choice_folds_nothing(id)));
+        }
+        return Ok(((kind, method, Compression::None), spent));
+    }
     let compression = ask.compression.unwrap_or(kind.default_compression());
     if (kind, compression) == (Kind::Prose, Compression::TemplateFold) {
         return Err(Refusal::new(
@@ -3378,7 +3465,7 @@ fn resolve_locate(
             format!("question {id:?}: its target reads as prose, which does not fold into templates, so \"template_fold\" is refused; ask for \"none\", or omit `compression`"),
         ));
     }
-    Ok(((kind, compression), spent))
+    Ok(((kind, method, compression), spent))
 }
 
 /// Count and log one answered `locate` (GitHub #275, #278): a decision with

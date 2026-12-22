@@ -523,6 +523,7 @@ exempt crates/server/tests/qwen4_attention_head_locate_gpu.rs: built under the a
 exempt crates/server/tests/qwen4_attention_head_point_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 quick crates/server/tests/qwen4_decide_gpu.rs decide qwen4 fn
 quick crates/server/tests/qwen4_int8_plan_gpu.rs qwen4 load fn
+exempt crates/server/tests/qwen4_locate_choice_ladder_gpu.rs: a measurement run by hand, information and not a gate: its one test runs only with IGNIS_LOCATE_LADDER set, which no profile sets, and returns at once otherwise
 quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
 quick crates/server/tests/qwen4_offloaded_tokens_gpu.rs qwen4 residency load
 quick crates/server/tests/qwen4_solo_loan_gpu.rs qwen4 residency fn load

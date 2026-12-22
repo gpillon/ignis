@@ -6795,12 +6795,15 @@ fn every_decide_field_resolves_by_precedence_and_is_changed_live() {
     let decide = config(&[]).settings().decide.clone();
     assert_eq!((decide.undetermined, decide.undetermined_wording.as_str()), (Undetermined::Off, DEFAULT_UNDETERMINED_WORDING));
     assert_eq!(decide.thinking_budget, crate::decide::DEFAULT_THINKING_BUDGET);
+    assert_eq!(decide.locate_choice_segments, crate::decide::DEFAULT_LOCATE_CHOICE_SEGMENTS);
     // Per field: the file's value, the env var's, the flag's.
     let cases = [
         ("undetermined", "hidden", "answer", "off"),
         ("undetermined_wording", "Not settled by what is given", "Cannot be told", "Open"),
         // GitHub #1002: the limit a reasoned decision's reasoning is closed at.
         ("thinking_budget", "64", "128", "256"),
+        // GitHub #1009: the most segments a `locate` by `choice` labels.
+        ("locate_choice_segments", "8", "16", "32"),
     ];
     assert_eq!(cases.len(), schema::DecideGroup::FIELDS.len(), "every decide field has a case");
     for (name, file, env, flag) in cases {
@@ -6821,6 +6824,9 @@ fn every_decide_field_resolves_by_precedence_and_is_changed_live() {
     let live = crate::Live::of(&config(&["--decide-undetermined", "hidden", "--decide-undetermined-wording", "Open"])).decide;
     assert_eq!((live.undetermined, live.undetermined_wording.as_str()), (Undetermined::Hidden, "Open"));
     assert!(refused(&["--decide-thinking-budget", "0"]).contains("--decide-thinking-budget"));
+    assert!(refused(&["--decide-locate-choice-segments", "1"]).contains("--decide-locate-choice-segments"));
+    // Ignored, never refused, on a model whose `locate` its heads answer.
+    assert!(config(&["--decide-locate-choice-segments", "8"]).for_family(ModelFamily::Qwen38_27b).is_ok());
     let error = refused(&["--decide-undetermined", "maybe"]);
     assert!(
         error.contains("--decide-undetermined") && ["hidden", "answer", "off"].iter().all(|value| error.contains(value)),

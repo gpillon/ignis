@@ -23,7 +23,13 @@
 //!   from the logits or drawn under a constraint, and the pointing scenes
 //!   (`fixtures/pointing/`) as a `point` and a `box`, which the digit chain
 //!   answers;
-//! - what the model does not serve, each refused by its code: a `locate`, a
+//! - a `locate`, answered by a labelled `choice` over every segment (GitHub
+//!   #1009): the shortlist's fixtures cut to `decide.locate_choice_segments`
+//!   segments around each target, each present target named and each
+//!   absent question flagged, and one segment more refused
+//!   (`docs/findings/2026-12-22-qwen4-35b-a3b-locate-by-labelled-choice.md`);
+//! - what the model does not serve, each refused by its code: a `locate` by
+//!   heads, a
 //!   `point` or a `box` asked of the heads, thinking.
 //!
 //! Every line a set prints is what the finding records. Under
@@ -595,7 +601,7 @@ async fn images(app: &axum::Router, what: &str) {
 /// What the model does not serve, each refused by its code.
 async fn refusals(app: &axum::Router, what: &str) {
     let bodies = [
-        ("locate_uncalibrated", format!(r#"{{"model":{},"state":"Grass is green.\nThe sky is blue.","questions":{{"q":{{"type":"locate","instructions":"Which line says the sky is blue?"}}}}}}"#, quoted(model()))),
+        ("locate_uncalibrated", format!(r#"{{"model":{},"state":"Grass is green.\nThe sky is blue.","questions":{{"q":{{"type":"locate","method":"shortlist","instructions":"Which line says the sky is blue?"}}}}}}"#, quoted(model()))),
         ("thinking_unsupported", format!(r#"{{"model":{},"enable_thinking":true,"state":"The sky is blue.","questions":{{"q":{{"type":"noul","instructions":"Is the sky blue?"}}}}}}"#, quoted(model()))),
     ];
     for (code, body) in bodies {
@@ -609,6 +615,115 @@ async fn refusals(app: &axum::Router, what: &str) {
     assert_eq!((status, response["answers"]["q"]["noul"].as_f64().is_some_and(|p| p > 0.5)), (200, true), "{what}: {response}");
 }
 
+/// A payments service's log (`locate_shortlist_gpu.rs`'s): one kind of line
+/// many times over with its users and amounts, two other kinds, and one
+/// declined payment of user u42, line 97, among u42's accepted ones.
+fn payments_log() -> Vec<String> {
+    (0..150u32)
+        .map(|i| {
+            let (m, s) = (i / 60, i % 60);
+            let user = [7, 42, 13, 58, 42, 21, 90, 3][(i % 8) as usize];
+            match i {
+                97 => format!("2026-09-28T09:{m:02}:{s:02}Z WARN payments request=r{} user=u42 amount=18.90 status=402 reason=card_declined", 4000 + i),
+                _ if i % 11 == 0 => format!("2026-09-28T09:{m:02}:{s:02}Z INFO auth login ok user=u{user} session=s{}", 900 + i),
+                _ if i % 7 == 0 => format!("2026-09-28T09:{m:02}:{s:02}Z INFO ledger posted entry=e{} account=a{user}", 300 + i),
+                _ => format!(
+                    "2026-09-28T09:{m:02}:{s:02}Z INFO payments request=r{} user=u{user} amount={}.{:02} status=200",
+                    4000 + i,
+                    10 + (i * 7) % 90,
+                    (i * 13) % 100
+                ),
+            }
+        })
+        .collect()
+}
+
+/// `n` employees (`locate_shortlist_gpu.rs`'s), one of them in Reykjavik at
+/// `target`; no one in Ulaanbaatar.
+fn staff(n: usize, target: usize) -> Vec<JsonValue> {
+    let cities = ["Lisbon", "Porto", "Madrid", "Valencia", "Lyon", "Turin", "Genoa", "Ghent", "Leeds", "Bergen", "Krakow", "Brno"];
+    let teams = ["platform", "billing", "search", "mobile", "data", "support"];
+    let names = ["Ada", "Bruno", "Chiara", "Dmitri", "Elena", "Farid", "Greta", "Hugo", "Ines", "Jonas"];
+    (0..n)
+        .map(|i| {
+            let city = if i == target { "Reykjavik" } else { cities[(i * 5 + i / 12) % cities.len()] };
+            serde_json::json!({
+                "id": 1000 + i,
+                "name": format!("{} {}", names[i % names.len()], ["Moreau", "Silva", "Rossi", "Novak", "Berg"][(i / 10) % 5]),
+                "team": teams[(i * 3) % teams.len()],
+                "city": city,
+                "since": 2010 + (i % 14),
+            })
+        })
+        .collect()
+}
+
+/// GitHub #1009: a `locate` answered by a labelled `choice` over every
+/// segment, on the shortlist's fixtures (`fixtures/locate/shortlist.json`
+/// and `locate_shortlist_gpu.rs`'s log and staff) cut to at most
+/// `decide.locate_choice_segments` segments around each target: every
+/// present target named with `found` kept, every absent question flagged,
+/// the answer naming its method; and the log one segment past the limit
+/// refused, naming it.
+async fn locates(app: &axum::Router, what: &str) {
+    let limit = ignis_server::decide::DEFAULT_LOCATE_CHOICE_SEGMENTS as usize;
+    let fixture: JsonValue = serde_json::from_slice(&fixture("locate", "shortlist.json")).expect("the fixture parses");
+    let prose: Vec<String> =
+        fixture["states"]["prose"].as_array().expect("prose").iter().map(|line| line.as_str().unwrap().to_owned()).collect();
+    // The `limit.min(count)` segments around `target`, as near the middle as the edges allow.
+    let around = |count: usize, target: usize| {
+        let width = limit.min(count);
+        let first = target.saturating_sub(width / 2).min(count - width);
+        first..first + width
+    };
+    let log = payments_log();
+    let lines = around(log.len(), 97);
+    let records = staff(80, 53);
+    let rows = around(records.len(), 53);
+    let sentences = prose.iter().filter(|line| !line.trim().is_empty() && !line.starts_with("# ")).count();
+    assert!(sentences <= limit, "{what}: the prose fixture is asked whole");
+    let states: [(&str, JsonValue, Vec<String>, &str); 3] = [
+        ("log", JsonValue::String(log[lines.clone()].join("\n")), log[lines].to_vec(), "log"),
+        ("records", JsonValue::Array(records[rows.clone()].to_vec()), records[rows].iter().map(JsonValue::to_string).collect(), "records"),
+        ("prose", JsonValue::String(prose.join("\n")), prose.clone(), "prose"),
+    ];
+    for (name, state, segments, kind) in states {
+        let questions: Vec<&JsonValue> = fixture["questions"].as_array().unwrap().iter().filter(|q| q["state"] == name).collect();
+        let asked: serde_json::Map<String, JsonValue> = questions
+            .iter()
+            .map(|q| (q["id"].as_str().unwrap().to_owned(), serde_json::json!({"type": "locate", "instructions": q["instruction"]})))
+            .collect();
+        let started = Instant::now();
+        let body = serde_json::json!({"model": model(), "state": state, "questions": asked}).to_string();
+        let (status, response) = decide(app, body).await;
+        assert_eq!(status, 200, "{what} {name}: {response}");
+        println!("{what} locate {name}: {} segments, {:.0} ms, {}", segments.len(), started.elapsed().as_secs_f64() * 1e3, response["usage"]);
+        for question in questions {
+            let id = question["id"].as_str().unwrap();
+            let answer = &response["answers"][id];
+            println!("{what}   {id}: segment {} found {} confidence {}", answer["segment"], answer["found"], answer["confidence"]);
+            assert_eq!(
+                (answer["kind"].as_str(), answer["method"].as_str(), answer["compression"].as_str()),
+                (Some(kind), Some("choice"), Some("none")),
+                "{what} {id}: {answer}"
+            );
+            let found = answer["found"].as_f64().unwrap_or_else(|| panic!("{what} {id}: every kind carries found: {answer}"));
+            match question["target"].as_str() {
+                Some(needle) => {
+                    let target = segments.iter().position(|segment| segment.contains(needle)).expect("the target is in the window");
+                    assert!(found >= 0.5 && answer["segment"] == target, "{what} {id}: segment {target} named: {answer}");
+                }
+                None => assert!(found < 0.5 && answer["segment"].is_null(), "{what} {id}: flagged: {answer}"),
+            }
+        }
+    }
+    let past: Vec<String> = (0..=limit).map(|i| log[i % log.len()].clone()).collect();
+    let body = serde_json::json!({"model": model(), "state": past.join("\n"), "questions": {"q": {"type": "locate", "instructions": "Which payment of user u42 was declined?"}}});
+    let (status, response) = decide(app, body.to_string()).await;
+    println!("{what} locate past the limit: {status} {}", response["error"]["code"]);
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("locate_too_many_segments")), "{what}: {response}");
+}
+
 #[tokio::test]
 #[ignore = "GPU profile only: Qwen4-35B-A3B's file, and the card exclusively"]
 async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_constraint() {
@@ -617,6 +732,7 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
     let model = loaded.model.as_ref().expect("the model is only taken by Drop");
     println!("{what} answer labels of one token: {}", model.alphabet.len());
     refusals(app, &what).await;
+    locates(app, &what).await;
     score(app, &what).await;
     authored_choices(app, &loaded.metrics, &what).await;
     widths(app, &loaded.metrics, &what).await;

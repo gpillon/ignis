@@ -279,6 +279,10 @@ count_kind!(
     /// A count of times a waiting request was passed.
     Passes: u32, "passes", "pass count"
 );
+count_kind!(
+    /// A count of a text's segments: lines, sentences or records.
+    Segments: u32, "segments", "segment count"
+);
 
 /// The speech model's compute threads (spec speech/01): a count, or `auto`,
 /// the physical cores less one. Rendered `auto` when unset, so a file written

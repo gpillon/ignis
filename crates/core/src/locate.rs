@@ -1,7 +1,7 @@
 //! `locate`: which **segment** of a text state — a line of a string, an
 //! element of an array — an instruction names.
 //!
-//! Two methods (ADR 0041, ADR 0042):
+//! Three methods (ADR 0041, ADR 0042):
 //!
 //! - **the head vote** (spec 18's
 //!   phase B read as spec 19's track L registered it — GitHub #275, ADR
@@ -11,7 +11,10 @@
 //!   candidates ([`reading`]) — after [`fold`]ing a log into templates, window
 //!   by window for prose and record arrays — and a labelled `choice` decides
 //!   among them ([`render`]), with no token generated; the same `choice` says
-//!   when **nothing** answers ([`found_log`], [`found_by_none`]).
+//!   when **nothing** answers ([`found_log`], [`found_by_none`]);
+//! - **the labelled `choice`** (GitHub #1009): the shortlist's last step
+//!   alone, over every segment, on a model with no calibrated heads, up to
+//!   a measured number of segments.
 //!
 //! **The vote.** The model already knows before it writes anything: at the
 //! copy scaffold `{"quote":"`, a few dozen heads of the later GQA layers look
@@ -60,6 +63,11 @@ pub enum Method {
     Shortlist,
     /// The head vote, as served before (ADR 0041).
     Vote,
+    /// The shortlist's last labelled `choice` with nothing before it to
+    /// narrow the text: every segment with content a candidate (GitHub
+    /// #1009). Served on a model with no calibrated heads, up to the number
+    /// of segments its measurement supports.
+    Choice,
 }
 
 /// What a `locate`'s text is read as (spec 22).
@@ -97,6 +105,7 @@ impl Method {
         match self {
             Self::Shortlist => "shortlist",
             Self::Vote => "vote",
+            Self::Choice => "choice",
         }
     }
 }

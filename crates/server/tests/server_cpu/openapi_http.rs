@@ -618,10 +618,10 @@ fn the_decision_endpoint_documents_the_shortlist() {
     }
     for (schema, values) in [
         ("LocateKindField", &["auto", "log", "prose", "records"][..]),
-        ("QuestionMethod", &["head", "chain", "shortlist", "vote"][..]),
+        ("QuestionMethod", &["head", "chain", "shortlist", "vote", "choice", "auto"][..]),
         ("LocateCompression", &["template_fold", "none"][..]),
         ("LocateKind", &["log", "prose", "records"][..]),
-        ("LocateMethod", &["shortlist", "vote"][..]),
+        ("LocateMethod", &["shortlist", "vote", "choice"][..]),
     ] {
         let text = schemas[schema].to_string();
         for value in values {

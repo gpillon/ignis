@@ -1104,6 +1104,13 @@ impl ModelFamily {
         matches!(self, ModelFamily::Qwen38_27b | ModelFamily::Qwen4_35bA3b)
     }
 
+    /// Whether a `locate` on this model is answered by a labelled `choice`
+    /// over every segment where no heads are calibrated for it (GitHub
+    /// #1009): Qwen4-35B-A3B, on which that `choice` was measured.
+    pub fn locates_by_choice(self) -> bool {
+        matches!(self, ModelFamily::Qwen4_35bA3b)
+    }
+
     /// The speculative backends the model drafts with, its default first:
     /// the 27B's DFlash2 drafter and, chosen at load, its own MTP head (spec
     /// #618, GitHub #623); Flash-Next's own MTP head (spec flash-next/07);
@@ -1818,6 +1825,8 @@ mod tests {
         assert!(!qwen4.drafts_with(crate::SpeculativeBackend::VerifyOnly));
         // GitHub #990: it runs Flash-Next's program and serves readouts all the same.
         assert!(qwen4.takes_images() && qwen4.serves_readouts());
+        // GitHub #1009: and a `locate` by a labelled `choice`, which the others do not.
+        assert!(qwen4.locates_by_choice() && !dense.locates_by_choice() && !flash.locates_by_choice());
     }
 
     const MIB: u64 = 1024 * 1024;

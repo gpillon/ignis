@@ -507,9 +507,10 @@ async fn a_load_that_cannot_name_answers_refuses_rather_than_guesses() {
 
 /// GitHub #990: Qwen4-35B-A3B answers the questions read from its logits
 /// and the ones drawn under a constraint, as the 27B does. No head is
-/// calibrated on it, so a `locate` is refused for that, before any prefill.
+/// calibrated on it, so a `locate` is answered by a labelled `choice`
+/// (GitHub #1009; its own tests below).
 #[tokio::test]
-async fn qwen4_35b_a3b_answers_a_readout_and_a_constrained_decode_and_refuses_a_locate_as_uncalibrated() {
+async fn qwen4_35b_a3b_answers_a_readout_and_a_constrained_decode() {
     let compute = Arc::new(MockCompute::new());
     let app = server(compute.clone()).with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b).app();
     for path in ["/v1/decide", "/v1/systemone"] {
@@ -526,12 +527,6 @@ async fn qwen4_35b_a3b_answers_a_readout_and_a_constrained_decode_and_refuses_a_
     let (status, response) = decide(&app, number).await;
     assert_eq!(status, 200, "{response}");
     assert_eq!(response["answers"]["n"]["type"], "number", "{response}");
-
-    let before = compute.prefill_calls().len();
-    let locate = r#"{"state":"Grass is green.\nThe sky is blue.","model":"test-model","questions":{"q":{"type":"locate","instructions":"Which line says the sky is blue?"}}}"#;
-    let (status, response) = decide(&app, locate).await;
-    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("locate_uncalibrated")), "{response}");
-    assert_eq!(compute.prefill_calls().len(), before, "refused before any prefill");
 }
 
 // ── a decision takes the Agent lane (spec 02's class, reached from here) ─
@@ -3236,6 +3231,138 @@ async fn a_not_found_answer_names_nothing_and_keeps_its_ranking() {
         assert_eq!(answer["pointers"], json!([]), "{answer}");
         assert!(!answer["ranking"].as_array().unwrap().is_empty(), "the ranking is kept: {answer}");
     }
+}
+
+// ── a locate by `choice` on Qwen4-35B-A3B (GitHub #1009) ─────────────────
+
+/// A Qwen4-35B-A3B load over the mock: nobody calibrated heads for it.
+fn qwen4_server(compute: Arc<MockCompute>) -> Server {
+    server(compute).with_family(ignis_core::compute::ModelFamily::Qwen4_35bA3b)
+}
+
+/// GitHub #1009: on Qwen4-35B-A3B a `locate` is the last step of the 27B's
+/// shortlist with nothing before it to narrow the text: every segment with
+/// content — prose's titles aside — a labelled candidate of one `choice`,
+/// asked again with the "none" option and, for a log, with the yes/no; no
+/// head read, nothing generated. The answer is the shortlist's, `found` on
+/// every kind, and names its method, `choice`: what no `method` and `auto`
+/// resolve to on this model, and what a caller may name. It is counted under
+/// that method.
+#[tokio::test]
+async fn qwen4_35b_a3b_answers_a_locate_by_a_labelled_choice_over_every_segment() {
+    let log = log_lines(3, 4);
+    let prose = prose_lines(4);
+    let records: JsonValue = serde_json::from_str(&records_state(6)).unwrap();
+    // Twelve lines; four titles and twelve sentences between blank lines; six records.
+    let cases: Vec<(String, &str, usize, Vec<JsonValue>)> = vec![
+        (text_state(&log), "log", 12, lines_json(&log)),
+        (text_state(&prose), "prose", 12, lines_json(&prose)),
+        (records.to_string(), "records", 6, records.as_array().unwrap().clone()),
+    ];
+    for (state, kind, candidates, segments) in cases {
+        for method in ["", r#","method":"auto""#, r#","method":"choice""#] {
+            let compute = Arc::new(MockCompute::new());
+            let server = qwen4_server(compute.clone()).with_metrics();
+            let metrics = server.metrics_app().expect("--server-metrics is on");
+            let body = decide_body(&state, &format!(r#""q":{{"type":"locate","instructions":"which one failed on node1"{method}}}"#));
+            let (status, response) = decide(&server.app(), &body).await;
+            assert_eq!(status, 200, "{kind}{method}: {response}");
+            let answer = &response["answers"]["q"];
+            assert_eq!(
+                (answer["type"].as_str(), answer["kind"].as_str(), answer["method"].as_str(), answer["compression"].as_str()),
+                (Some("locate"), Some(kind), Some("choice"), Some("none")),
+                "{method}: {response}"
+            );
+            let found = answer["found"].as_f64().unwrap_or_else(|| panic!("every kind carries found: {response}"));
+            check_answer(answer, &segments);
+            for rank in answer["ranking"].as_array().unwrap() {
+                let text = segments[rank["segment"].as_u64().unwrap() as usize].to_string();
+                assert!(!text.starts_with("\"# ") && text != "\"\"", "a title or a blank line is no candidate: {answer}");
+            }
+            // The plain `choice` over every candidate, its "none" variant, a log's yes/no.
+            let mut asked = vec![candidates, candidates + 1];
+            if kind == "log" {
+                asked.push(2);
+            }
+            let readouts: Vec<usize> = readout_jobs(&compute).into_iter().map(|(_, answers)| answers).collect();
+            assert_eq!(readouts, asked, "{kind}{method}");
+            assert!(attention_jobs(&compute).is_empty(), "{kind}: no head is read");
+            assert!(compute.decode_calls().is_empty(), "{kind}: nothing generated");
+            assert_eq!(response["usage"]["output_tokens"], 0, "{response}");
+            let after = scrape(&metrics).await;
+            let found = if found >= 0.5 { "true" } else { "false" };
+            assert_eq!(
+                sample(&after, "ignis_locates_total", &format!(r#"kind="{kind}",method="choice",compression="none",found="{found}""#)),
+                "1",
+                "{after}"
+            );
+            assert_eq!(sample(&after, "ignis_decisions_total", "type=\"choice\""), "0", "the steps are no decisions");
+        }
+    }
+}
+
+/// GitHub #1009: `decide.locate_choice_segments` bounds the candidates a
+/// `locate` by `choice` labels. A target with that many is answered, a blank
+/// line being no candidate; one with more is refused before any prefill with
+/// a code of its own, whose message names the limit and the field.
+#[tokio::test]
+async fn on_qwen4_35b_a3b_a_locate_past_its_segments_is_refused_naming_the_limit() {
+    let limited = |compute: Arc<MockCompute>| {
+        qwen4_server(compute).with_decide(ignis_server::config::schema::DecideGroup {
+            locate_choice_segments: 4,
+            ..ignis_server::config::schema::DecideGroup::default()
+        })
+    };
+    let at = decide_body(r#""a b\nc d\n\ne f\ng h""#, r#""q":{"type":"locate","instructions":"which says e f"}"#);
+    let compute = Arc::new(MockCompute::new());
+    let (status, response) = decide(&limited(compute.clone()).app(), &at).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["answers"]["q"]["method"], "choice", "{response}");
+
+    let past = decide_body(r#""a b\nc d\ne f\ng h\ni j""#, r#""q":{"type":"locate","instructions":"which says e f"}"#);
+    let compute = Arc::new(MockCompute::new());
+    let (status, response) = decide(&limited(compute.clone()).app(), &past).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("locate_too_many_segments")), "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains(" 5 ") && message.contains(" 4 ") && message.contains("decide.locate_choice_segments"), "{message}");
+    assert!(compute.prefill_calls().is_empty(), "refused before any prefill");
+}
+
+/// GitHub #1009: what a `locate` by `choice` cannot honour is refused before
+/// any prefill: the heads' methods on a load that has none, a fold (the
+/// `choice` reads the segments as sent), the undetermined option (#998) and
+/// a reasoning (#1002) as on every `locate`. On the 27B, whose heads answer
+/// a `locate`, `choice` is refused by name: its length was measured on
+/// Qwen4-35B-A3B.
+#[tokio::test]
+async fn a_locate_by_choice_refuses_what_it_cannot_honour_before_any_prefill() {
+    let log = text_state(&log_lines(3, 3));
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("the shortlist", decide_body(&log, r#""q":{"type":"locate","instructions":"b","method":"shortlist"}"#), "locate_uncalibrated"),
+        ("the vote", decide_body(&log, r#""q":{"type":"locate","instructions":"b","method":"vote","compression":"none"}"#), "locate_uncalibrated"),
+        ("a fold named with choice", decide_body(&log, r#""q":{"type":"locate","instructions":"b","method":"choice","compression":"template_fold"}"#), "compression_unsupported"),
+        ("a fold under the default", decide_body(&log, r#""q":{"type":"locate","instructions":"b","compression":"template_fold"}"#), "compression_unsupported"),
+        ("undetermined", decide_body(&log, r#""q":{"type":"locate","instructions":"b","undetermined":"hidden"}"#), "undetermined_unsupported"),
+        ("a reasoning", decide_body(&log, r#""q":{"type":"locate","instructions":"b","reasoning_effort":"low"}"#), "reasoning_not_served"),
+        ("one line", decide_body(r#""just one line of text""#, r#""q":{"type":"locate","instructions":"b"}"#), "locate_too_few_segments"),
+        ("parts", r#"{"state":[{"type":"text","text":"a\nb"}],"questions":{"q":{"type":"locate","instructions":"b"}}}"#.to_owned(), "locate_needs_json_state"),
+        ("an unknown method", decide_body(&log, r#""q":{"type":"locate","instructions":"b","method":"copy"}"#), "method_unknown"),
+    ];
+    for (what, body, code) in cases {
+        let compute = Arc::new(MockCompute::new());
+        let (status, response) = decide(&qwen4_server(compute.clone()).app(), &body).await;
+        assert_eq!((status, response["error"]["code"].as_str()), (422, Some(code)), "{what}: {response}");
+        assert!(compute.prefill_calls().is_empty(), "{what}: refused before any prefill");
+    }
+    let compute = calibrated_compute();
+    let body = decide_body(&log, r#""q":{"type":"locate","instructions":"b","method":"choice"}"#);
+    let (status, response) = decide(&app(compute.clone()), &body).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("method_unsupported")), "{response}");
+    assert!(compute.prefill_calls().is_empty());
+    // `auto` on the 27B is its shortlist.
+    let body = decide_body(&log, r#""q":{"type":"locate","instructions":"b","method":"auto"}"#);
+    let (status, response) = decide(&app(calibrated_compute()), &body).await;
+    assert_eq!((status, response["answers"]["q"]["method"].as_str()), (200, Some("shortlist")), "{response}");
 }
 
 // ── the deadline (ADR 0058) ──────────────────────────────────────────────
