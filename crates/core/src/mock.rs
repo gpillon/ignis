@@ -49,8 +49,6 @@ struct Inner {
     /// Run lengths to commit per decode round (P5-06, GitHub #154), cycled
     /// per request; empty is today's round of one.
     run_lengths: Vec<u32>,
-    /// GitHub #1006: a backend with no host cut (`without_host_cut`).
-    no_host_cut: bool,
     /// GitHub #1001: the share a measured token holds at a prefill's draw
     /// (`with_measured_share`); `None` derives one from the draw's mix.
     measured_share: Option<f32>,
@@ -635,17 +633,6 @@ impl MockCompute {
         mock
     }
 
-    /// A mock that answers as a leaf with **no host cut** (GitHub #1006):
-    /// Qwen4-35B-A3B's, which repairs a prefill's or a plain round's draw
-    /// but cuts no verify run until #994. [`Compute::decode_step_cut`] is
-    /// then [`Compute::decode_step`], and a round with a checked lane, or a
-    /// lane handed a set, is a plain round for every lane in it, one token a
-    /// lane and no drafts, as `FlashNextLeaf::decode` runs it.
-    pub fn without_host_cut(self) -> Self {
-        self.inner.lock().unwrap().no_host_cut = true;
-        self
-    }
-
     /// A mock whose prefill draw gives every **measured token** (GitHub
     /// #1001, [`crate::types::DecodeParams::measured`]) `share` of its set and
     /// itself, at a temperature of 1: what a test scripts "no value" with.
@@ -1094,12 +1081,6 @@ impl MockCompute {
         let mut g = self.inner.lock().unwrap();
         g.decode_batches.push(jobs.to_vec());
         g.calls.push(MockCall::Decode(jobs.iter().map(|job| job.request).collect()));
-        // GitHub #1006: a leaf with no host cut runs a round with a checked
-        // lane, or a set, plain for every lane in it.
-        if g.no_host_cut {
-            cut = None;
-        }
-        let plain = g.no_host_cut && jobs.iter().any(|job| job.checked || job.permitted.is_some());
         // GitHub #590: the lanes whose commit the host cuts -- checked, handed
         // no set, on a mock that commits runs.
         let host_cut: Vec<bool> = jobs
@@ -1156,7 +1137,7 @@ impl MockCompute {
                 // GitHub #590: unless the host cuts its commit.
                 let length = match (&job.permitted, g.run_lengths.len()) {
                     (Some(_), _) | (None, 0) => 1,
-                    (None, _) if plain || (job.checked && !host_cut[index]) => 1,
+                    (None, _) if job.checked && !host_cut[index] => 1,
                     (None, n) => g.run_lengths[round % n],
                 };
                 // An explicit stop_after overrides the learned limit; an
@@ -1269,7 +1250,7 @@ impl MockCompute {
                     tokens: run,
                     finish,
                     probabilities: Vec::new(),
-                    spec: (!g.run_lengths.is_empty() && !plain && (!job.checked || host_cut[index]))
+                    spec: (!g.run_lengths.is_empty() && (!job.checked || host_cut[index]))
                         .then(|| SpecCounters::round(length - 1, committed - 1)),
                     reasoning_redirected: redirected,
                     pending: None,

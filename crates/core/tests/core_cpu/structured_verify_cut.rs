@@ -4,7 +4,9 @@
 //! that draft waits to be repaired as a plain round's draw is.
 //!
 //! Over `MockCompute::with_runs`, whose rounds commit runs the way a
-//! speculative load's verify rounds do, and whose scripted "model"
+//! speculative load's verify rounds do -- the 27B's, and from GitHub #994
+//! (spec #997) Qwen4-35B-A3B's, whose leaf cuts a held lane's run the same
+//! way with either drafter: this suite is both models' -- and whose scripted "model"
 //! ([`MockCompute::script`]) writes what the test chooses. The vocabulary is
 //! ASCII, one character a token; the mock's repair ranks what the script was
 //! going to write next above the rest, then the vocabulary in order.

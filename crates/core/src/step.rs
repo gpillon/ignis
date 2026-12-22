@@ -2301,8 +2301,9 @@ fn lane_shape_flags(extended: &[bool], lanes: usize, what: &str) -> Result<Vec<u
 /// runs the round it always did, and the round replays its verify graph as
 /// it would without the host. `cut` runs on this thread, inside the leaf's
 /// call; a keep outside the range, or a panic in `cut`, fails the round with
-/// every lane as it was (the panic resumes here). Only a 27B load with a
-/// draft window takes a host cut; Flash-Next refuses it (#581).
+/// every lane as it was (the panic resumes here). A 27B load with a draft
+/// window takes it here; the Flash-Next program's verify round takes it
+/// through [`decode_flash_next_verify_cut`] (GitHub #994).
 pub fn decode_program_verify_cut(
     model: &Model,
     pool: &SeqPool,
@@ -2671,6 +2672,117 @@ pub fn decode_flash_next_verify_deferred(
         Some(&source),
     );
     rows_first(&mut state, runs)
+}
+
+/// GitHub #994 (spec #997): [`decode_flash_next_verify`] with a **verify
+/// commit whose cut the host decides** on every lane `host_cut_lanes` marks,
+/// as [`decode_program_verify_cut`] is on the 27B: after the pass `cut(lane,
+/// run)` sees that lane's run -- its anchor, then the drafts the target
+/// accepted -- and returns how many of its tokens the commit keeps,
+/// `1..=run.len()`; the draft after them waits as the lane's pending token,
+/// with the scores of the column it was drawn at kept for [`repair_program`].
+/// Every lane the host does not cut runs the round it always did, its graph
+/// replayed. Qwen4-35B-A3B's program takes it on a load with either drafter;
+/// a keep outside the range, or a panic in `cut`, fails the round (the panic
+/// resumes here). `out_logits` is [`decode_flash_next_verify`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flash_next_verify_cut(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[VerifyLane<'_>],
+    window: u32,
+    drafted: u32,
+    ngram_rows: &[u8],
+    out_logits: Option<&mut [u16]>,
+    host_cut_lanes: &[bool],
+    cut: &mut dyn FnMut(usize, &[i32]) -> usize,
+) -> Result<Vec<LaneVerifyRun>, String> {
+    let columns = window as usize + 1;
+    if ngram_rows.len() != sequences.len() * columns * model.ngram_token_bytes() {
+        return Err(format!(
+            "decode_flash_next_verify_cut: {} n-gram row bytes for {} lanes of {columns} columns of {} bytes",
+            ngram_rows.len(),
+            sequences.len(),
+            model.ngram_token_bytes()
+        ));
+    }
+    let out_logits =
+        out_logits_ptr(out_logits, sequences.len() * columns, model.vocab(), "decode_flash_next_verify_cut")?;
+    let lanes_of = sequences.len();
+    cut_by_host(host_cut_lanes, lanes_of, cut, "decode_flash_next_verify_cut", |host_cut| {
+        verify_round(
+            model,
+            pool,
+            sequences,
+            lanes,
+            window,
+            drafted,
+            ngram_rows.as_ptr(),
+            out_logits,
+            ForcedOptions::NONE,
+            Some(host_cut),
+            None,
+        )
+    })
+}
+
+/// GitHub #994: [`decode_flash_next_verify_deferred`] with the host's cut of
+/// [`decode_flash_next_verify_cut`]: the serving leaf's round with a lane held
+/// to a grammar.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flash_next_verify_deferred_cut(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[VerifyLane<'_>],
+    window: u32,
+    drafted: u32,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    host_cut_lanes: &[bool],
+    cut: &mut dyn FnMut(usize, &[i32]) -> usize,
+) -> Result<Vec<LaneVerifyRun>, String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source();
+    let lanes_of = sequences.len();
+    let runs = cut_by_host(host_cut_lanes, lanes_of, cut, "decode_flash_next_verify_deferred_cut", |host_cut| {
+        verify_round(
+            model,
+            pool,
+            sequences,
+            lanes,
+            window,
+            drafted,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            ForcedOptions::NONE,
+            Some(host_cut),
+            Some(&source),
+        )
+    });
+    rows_first(&mut state, runs)
+}
+
+/// GitHub #994: `round` with the host's cut of every lane `host_cut_lanes`
+/// marks (one flag a lane of `lanes`) in its options; a panic in `cut`
+/// resumes once the leaf has returned. `what` names the caller.
+fn cut_by_host<T>(
+    host_cut_lanes: &[bool],
+    lanes: usize,
+    cut: &mut dyn FnMut(usize, &[i32]) -> usize,
+    what: &str,
+    round: impl FnOnce((&[u8], &mut HostCutContext<'_>)) -> Result<T, String>,
+) -> Result<T, String> {
+    if host_cut_lanes.len() != lanes {
+        return Err(format!("{what}: {} host-cut flags for {lanes} sequences", host_cut_lanes.len()));
+    }
+    let flags: Vec<u8> = host_cut_lanes.iter().map(|&cut| u8::from(cut)).collect();
+    let mut context = HostCutContext { cut, panic: None };
+    let result = round((&flags, &mut context));
+    if let Some(payload) = context.panic.take() {
+        std::panic::resume_unwind(payload);
+    }
+    result
 }
 
 fn verify_round(

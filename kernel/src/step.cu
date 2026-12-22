@@ -388,7 +388,8 @@ std::uint64_t stamp_kept_column(ignis_model *model, std::int32_t column) {
 // and stamps the base shape, so a record is current across mixed rounds too.
 bool kept_scores_current(const ignis_model *model, const ignis_kept_scores &kept) {
   // GitHub #1006: the Flash-Next program (Qwen4-35B-A3B's) stamps its own writes of the decode
-  // logits, a stamp a column (flash_next/kept_scores.h), and keeps no verify round's scores yet (#994).
+  // logits, a stamp a column (flash_next/kept_scores.h). GitHub #994: its verify round keeps a cut
+  // lane's scores in a column of the same buffer, so every record it makes is a decode-logits one.
   if (model->flash_next) {
     return kept.source == IgnisKeptSource::kDecodeLogits &&
            model->flash_next->kept_columns.current(kept.column, kept.epoch);
@@ -3412,11 +3413,17 @@ std::string flash_next_options_refusal(const struct ignis_decode_options *option
     return "forced_drafts, forced_shape_window and forced_lane_shapes are the 27B "
            "verify round's; a Flash-Next load has none";
   }
-  // GitHub #590: so is a host cut -- the Flash-Next program keeps no verify
-  // round's scores a repair reads yet (#994), so a cut there would leave a
-  // miss nobody can repair.
-  if (options->host_cut != nullptr || options->host_cut_lanes != nullptr) {
-    return "a host cut is the 27B verify round's; a Flash-Next load has none (GitHub #994)";
+  // GitHub #994: a host cut (#590) is the Flash-Next program's too, its verify
+  // round's (flash_next/speculative.cu), on the 27B's terms: the lanes and
+  // the callback together, a verify round, and never a teacher-forced one.
+  if ((options->host_cut == nullptr) != (options->host_cut_lanes == nullptr)) {
+    return "host_cut and host_cut_lanes are set together or not at all";
+  }
+  if (options->host_cut != nullptr && options->speculative_window == 0) {
+    return "a host cut needs a verify round (speculative_window > 0)";
+  }
+  if (options->host_cut != nullptr && options->forced_tokens != nullptr) {
+    return "a teacher-forced round commits its recording; it takes no host cut";
   }
   return {};
 }

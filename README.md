@@ -95,9 +95,10 @@ experts that do not fit in VRAM stream from host RAM
 
 **Qwen3.8-27B is the dense one**, and the one with every feature today:
 structured output, strict tools and every `/v1/decide` question run on it.
-Structured output and strict tools are work in progress on Qwen4-35B-A3B,
-which from 0.12.2 answers `/v1/decide` except `locate` and the attention
-heads. Its NVFP4 loads on a single Blackwell card, an
+From 0.12.2 Qwen4-35B-A3B serves structured output too, a JSON answer held
+to its schema at 0.94 of the speed of the same request free with its MTP
+head, and answers `/v1/decide` except `locate` and the attention heads;
+strict tools are work in progress on it. The 27B's NVFP4 loads on a single Blackwell card, an
 **RTX 5090** or an **RTX PRO 6000**, and on the 5090 writes a JSON answer at
 794 tok/s on one lane and eight of them at once at 2,144.
 

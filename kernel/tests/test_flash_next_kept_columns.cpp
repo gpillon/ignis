@@ -69,6 +69,20 @@ int main() {
   expect(kept.current(10, clipped) && kept.current(11, clipped), "a range past the buffer ends at its last column");
   expect(kept.current(9, verify), "and starts where it says");
 
+  // ---- GitHub #994: a verify round's kept rows past its commit ------------------
+  using ignis::flash_next::surviving_columns;
+  using Columns = std::vector<int32_t>;
+  // A DFlash2 load's commit reaches no column: every kept row stays where the pass left it.
+  expect(surviving_columns({0, -1, 7}, 0, 12) == Columns{0, -1, 7}, "a commit that writes none moves none");
+  // An MTP load of two lanes at window 2 writes columns 0 and 1 again: lane 0's row at column 1 moves
+  // to column 2, the first past them, and lane 1's at 4 stays.
+  expect(surviving_columns({1, 4}, 2, 6) == Columns{2, 4}, "a row the commit reaches moves past it");
+  // Two rows to move, past a third that stays: neither lands on it, nor on each other.
+  expect(surviving_columns({0, 1, 4, 9}, 4, 12) == Columns{5, 6, 4, 9}, "moved rows skip the columns kept rows hold");
+  expect(surviving_columns({-1, 1, -1}, 3, 9) == Columns{-1, 3, -1}, "a lane that keeps none keeps none");
+  // No room past the commit's columns: the row is not kept, never written over.
+  expect(surviving_columns({0, 2}, 2, 3) == Columns{-1, 2}, "a row with nowhere to go is kept nowhere");
+
   if (failures != 0) {
     std::fprintf(stderr, "flash next kept columns test: %d check(s) failed\n", failures);
     return 1;

@@ -116,6 +116,7 @@ mod parallel_tool_calls_http;
 mod plan_budget;
 mod playground_http;
 mod qwen4_chat_http;
+mod qwen4_grammar_real_tokenizer;
 mod qwen4_http;
 mod responses_http;
 mod responses_real_template;
@@ -137,6 +138,23 @@ mod speech_realtime_vad;
 mod start_load;
 mod stdout_is_one_log_stream;
 mod structured_output_http;
+
+/// The model `structured_output_http`'s servers serve: the 27B where the
+/// file is mounted at the root.
+fn structured_family() -> ignis_core::compute::ModelFamily {
+    ignis_core::compute::ModelFamily::Qwen38_27b
+}
+
+/// GitHub #994 (spec #997): structured output's suite over the mock engine
+/// with Qwen4-35B-A3B's identity, which serves it from #994 as the 27B does.
+mod qwen4_structured_output_http {
+    fn structured_family() -> ignis_core::compute::ModelFamily {
+        ignis_core::compute::ModelFamily::Qwen4_35bA3b
+    }
+
+    #[path = "../structured_output_http.rs"]
+    mod structured_output_http;
+}
 mod tokenize_http;
 mod tool_call_checks_http;
 mod tool_choice_real_tokenizer;

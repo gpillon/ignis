@@ -976,9 +976,13 @@ struct ignis_decode_options {
    * would without the host. `host_cut` is called on the calling thread,
    * synchronously, between the round's two synchronizes; it must not call
    * back into the leaf. A negative return, or one outside 1..run_count, fails
-   * the round with every lane as it was. Only a 27B verify round takes a
-   * host cut: a plain round, a teacher-forced one and a Flash-Next load
-   * refuse it (#994). All three NULL: no host cut. GitHub #691: on a DFlash2
+   * the round with every lane as it was. Only a verify round takes a host
+   * cut: a plain round and a teacher-forced one refuse it. GitHub #994: the
+   * Flash-Next program's verify round takes it too (Qwen4-35B-A3B's, either
+   * drafter), and keeps the cut lane's column in its own decode logits, past
+   * the columns an MTP head's commit writes again; there a host keep outside
+   * 1..run_count fails the round as any of its failures does (release its
+   * lanes). All three NULL: no host cut. GitHub #691: on a DFlash2
    * load of two round shapes the round takes the shape it would without the
    * host, and the run and the kept column are at that shape's stride. GitHub
    * #716: in a mixed round (`forced_lane_shapes`) each lane's at its own
@@ -1289,7 +1293,8 @@ int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, s
  * (Qwen4-35B-A3B's) a prefill's draw and a plain round's keep their scores
  * as on the 27B, in columns of its own decode logits that each later round
  * or keeping prefill stamps as it writes them, a verify round every column;
- * a verify round's draw keeps none yet (#994).
+ * a verify round's draw keeps none unless the host cut its lane's run
+ * (GitHub #994), whose pending token keeps the column the cut ended at.
  *
  * `sampling` is the lane's own (`permitted_count` 0, `reasoning_close_id`
  * -1; stop ids and the budget are unread): greedy takes the mask's argmax

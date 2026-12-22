@@ -17,6 +17,9 @@
 // atomic: no lane's frontier moves unless both passes succeeded. GitHub #315 (ADR 0048): with the
 // lane's reasoning block open, a stop id among the drafts is cut before and a stop id pending is
 // replaced, `</think>` pending in its place (kernel/include/ignis_reasoning_redirect.h).
+// GitHub #994 (spec #997): a lane held to a grammar rides the round as any other, its run cut where
+// the host says (`ignis_decode_options::host_cut`, the 27B's #590) and its pending token's scores
+// kept for a repair (kept_scores.h); every other lane's round is the one it always was.
 
 #include "program.h"
 
@@ -761,9 +764,9 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
 
   // GitHub #1006: the pass writes a row a column for each lane's window into the decode logits, and an
   // MTP load's commit drafts into the first rows again: every column a repair could read a kept draw
-  // from is stamped written over, on the host before the work is enqueued (kept_scores.h). The round's
-  // own draws keep no scores (#994 keeps a held lane's).
-  fn.kept_columns.write_all();
+  // from is stamped written over, on the host before the work is enqueued (kept_scores.h). GitHub
+  // #994: a lane whose run the host cuts keeps its pending token's column under this stamp.
+  const uint64_t pass_stamp = fn.kept_columns.write_all();
 
   // The pass.
   if (use_graph) {
@@ -830,7 +833,11 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     accepted = forced_accepted;
   }
 
-  // The host half: each lane's run, [a, d_1 .. d_n] with licensed[n] after it, and its cut.
+  // The host half: each lane's run, [a, d_1 .. d_n] with licensed[n] after it, and its cut. GitHub
+  // #994: a lane the host cuts keeps the prefix of its run the host returns -- a grammar's, up to its
+  // first miss -- and the draft after it waits as its pending token; every other lane keeps its run
+  // whole, the cut it always had. NULL on every round no lane of which is held to a grammar.
+  const uint8_t *host_cut_lanes = options->host_cut != nullptr ? options->host_cut_lanes : nullptr;
   std::vector<int32_t> committed(batch_size, 0), pending(batch_size, -1), run(columns, 0);
   std::vector<bool> redirected(batch_size, false);
   for (uint64_t i = 0; i < batch_size; ++i) {
@@ -841,13 +848,52 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     const int32_t *lane_licensed = licensed.data() + i * columns;
     run[0] = anchors[i];
     for (int32_t j = 0; j < n; ++j) run[j + 1] = lane_licensed[j];
-    const IgnisRoundCut cut = ignis_cut_and_redirect(run.data(), n + 1, lane_licensed[n], sampling[i].stop_ids,
-                                                     sampling[i].stop_id_count, sampling[i].reasoning_close_id);
+    int32_t keep = n + 1;
+    if (host_cut_lanes != nullptr && host_cut_lanes[i] != 0) {
+      keep = options->host_cut(options->host_cut_context, i, run.data(), n + 1);
+      if (keep < 1 || keep > n + 1) {
+        return fail("the host's cut of lane " + std::to_string(i) + " kept " + std::to_string(keep) +
+                    " tokens of a run of " + std::to_string(n + 1) + " (1.." + std::to_string(n + 1) +
+                    ", or the host failed)");
+      }
+    }
+    const IgnisRoundCut cut = ignis_cut_host_kept_run(run.data(), lane_licensed, keep, sampling[i].stop_ids,
+                                                      sampling[i].stop_id_count, sampling[i].reasoning_close_id);
     committed[i] = cut.committed;
     pending[i] = cut.next_pending;
     redirected[i] = cut.redirected;
     for (int32_t j = 0; j < cut.committed; ++j) out_token_ids[i * columns + j] = run[j];
   }
+
+  // GitHub #994: a lane the host cut keeps its pending token's scores -- the pass's column the cut
+  // ended at, `committed - 1` of its window's -- for a repair (none for a redirected `</think>`). An
+  // MTP load's commit writes its first `width` columns again: a kept column there is copied, one
+  // device row before the commit, to one it does not reach (kept_scores.h), under a stamp of its own.
+  // Every other lane keeps nothing: no copy.
+  std::vector<int32_t> kept_at;
+  std::vector<uint64_t> kept_stamps;
+  if (host_cut_lanes != nullptr) {
+    kept_stamps.assign(batch_size, pass_stamp);
+    std::vector<int32_t> cut_columns(batch_size, -1);
+    for (uint64_t i = 0; i < batch_size; ++i) {
+      if (host_cut_lanes[i] != 0 && !redirected[i]) cut_columns[i] = static_cast<int32_t>(i * columns) + committed[i] - 1;
+    }
+    kept_at = surviving_columns(cut_columns, mtp ? width : 0, fn.kept_columns.columns());
+    const std::size_t row_bytes_kept = static_cast<std::size_t>(g.vocab) * sizeof(uint16_t);
+    auto *logits_rows = static_cast<uint8_t *>(model->sampling_decode_logits->p);
+    for (uint64_t i = 0; i < batch_size; ++i) {
+      if (kept_at[i] < 0 || kept_at[i] == cut_columns[i]) continue;
+      if (!check_cuda(cudaMemcpyAsync(logits_rows + static_cast<std::size_t>(kept_at[i]) * row_bytes_kept,
+                                      logits_rows + static_cast<std::size_t>(cut_columns[i]) * row_bytes_kept,
+                                      row_bytes_kept, cudaMemcpyDeviceToDevice, stream),
+                      "keeping a cut lane's scores", &error)) {
+        return fail(error);
+      }
+      kept_stamps[i] = fn.kept_columns.write(static_cast<uint32_t>(kept_at[i]), 1);
+    }
+  }
+  // The MTP head's commit writes its first columns again, one a lane.
+  if (mtp) fn.kept_columns.write(0, width);
 
   // The commit, and on an MTP load the next round's drafts: the head's chain runs at the positions
   // past each lane's new frontier. A redirected lane's successor of its last committed column is
@@ -963,6 +1009,15 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   for (uint64_t i = 0; i < batch_size; ++i) {
     sequences[i]->pending_token = pending[i];
     sequences[i]->kept = ignis_kept_scores{};
+    // GitHub #994: a lane the host cut keeps its pending token's column, where the commit left it;
+    // its penalty count is the accept's, which the rollback above kept.
+    if (!kept_at.empty() && kept_at[i] >= 0) {
+      ignis_kept_scores &kept = sequences[i]->kept;
+      kept.column = kept_at[i];
+      kept.epoch = kept_stamps[i];
+      kept.position = positions[i] + committed[i] - 1;
+      kept.counted = configs[i].temperature > 0.0F && configs[i].token_counts != nullptr;
+    }
     advance_frontiers(sequences[i], static_cast<uint32_t>(committed[i]));
     // GitHub #976: lane i's q is row i's until the next round that drafts.
     if (state.rule.sampled && configs[i].temperature > 0.0F) {
