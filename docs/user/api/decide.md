@@ -118,6 +118,11 @@ decision takes 33 to 42 ms on an RTX 5090
 ([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)),
 about 106 ms through HTTP on a server with the host's retained slots on, its
 default ([what each model's confidence is worth](#what-each-models-confidence-is-worth)).
+Flash-Next reads 137 right (136 under `hidden`), its declared options holding
+over 0.9 of the mass on every decision, every number and image the other two
+read, and the same answers with its MTP head as without; a decision takes
+about 0.8 s on the same card, and a `point` on a 4,096 px image about 9 s
+([its measurement](../../findings/2026-12-22-flash-next-answers-v1-decide.md)).
 A threshold on `confidence` tuned on one model is measured again on another.
 
 ## When the evidence does not settle the question

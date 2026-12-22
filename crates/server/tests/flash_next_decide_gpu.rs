@@ -6,9 +6,8 @@
 //! Flash-Next runs the program Qwen4-35B-A3B runs, whose prefill hands over
 //! the last position's logits and whose rounds take a permitted set, so it
 //! is asked what Qwen4-35B-A3B was asked in `qwen4_decide_gpu.rs`, and held
-//! to what its first run on the RTX 5090 measures, which GitHub #1007's
-//! finding records (the run, the finding and the floors below are made
-//! together, before the model is opened to a caller):
+//! to what its first run on the RTX 5090 measured, which GitHub #1007's
+//! finding records:
 //!
 //! - the 144 authored decisions (`fixtures/semif/`) as `choice` questions,
 //!   under `undetermined: off` (the prompt the other two models were
@@ -78,36 +77,43 @@ fn model() -> &'static str {
     ModelFamily::FlashNext.model_id()
 }
 
-// The floors below are set from the first run, the measurement: until it
-// has run every case is a gate and every count is held to nothing, so that
-// run prints each set whole and names every case off its label.
+// The floors below are set from the first run, on the RTX 5090 on
+// 2026-12-22, which GitHub #1007's finding records.
 
 /// The entailment cases asserted: the ones the first run reads right by at
-/// least one logit.
-const GATES: [u32; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+/// least one logit, by 2.5 or more each. Cases 6 and 8 read yes at +1.125
+/// and 13 no at -0.250, under both loads.
+const GATES: [u32; 17] = [1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20];
 
-/// The authored decisions read right under `off`, at least: below what the
-/// first run reads by as many as a broken read loses, not a moved one.
-const AUTHORED_RIGHT: usize = 0;
+/// The authored decisions read right under `off`, at least: 137 of 144 as
+/// measured, less the five GitHub #999 saw flip between two starts of one
+/// file. Below this the read is broken, not moved.
+const AUTHORED_RIGHT: usize = 132;
 
-/// The same under the server's default, `hidden`.
-const AUTHORED_RIGHT_HIDDEN: usize = 0;
+/// The same under the server's default, `hidden`: 136 as measured, less
+/// five.
+const AUTHORED_RIGHT_HIDDEN: usize = 131;
 
-/// The entailment cases a reasoned decision answers right, at least.
-const REASONED_RIGHT: usize = 0;
+/// The entailment cases a reasoned decision answers right, at least: 20 as
+/// measured at `medium`, less one left for a reasoning sampled from another
+/// seed, as `decide_reasoned_gpu.rs` leaves on the other two models; still
+/// above the readout's 17.
+const REASONED_RIGHT: usize = 19;
 
 /// The seed every reasoning is sampled from (`Server::with_seedless_seed`),
 /// the reasoned decision's GPU test's.
 const SEED: u64 = 1002;
 
-/// The model loaded: its router under `undetermined: off`, its router under
-/// the server's default, and the metrics listener's. Dropping it shuts the
-/// model down, which releases the card and the host pool before the next
-/// load.
+/// The model loaded: its router under `undetermined: off` and its metrics
+/// listener, which the engine's telemetry feeds, and its router under the
+/// server's default with a listener of its own, which counts its decisions
+/// alone. Dropping it shuts the model down, which releases the card and the
+/// host pool before the next load.
 struct Loaded {
     app: Option<axum::Router>,
     default: Option<axum::Router>,
     metrics: axum::Router,
+    default_metrics: axum::Router,
     model: Option<ignis_server::ActiveModel>,
 }
 
@@ -181,10 +187,16 @@ fn load(drafter: &[&str], drafts: &str) -> Option<(Loaded, String)> {
             .with_seedless_seed(SEED)
             .with_decide(decide)
     };
+    // The engine's telemetry feeds the metrics of the server built last (each
+    // `with_metrics` replaces the one before), so `off`, whose listener reads
+    // the requests and verify rounds a set ran, is built last; a decision's
+    // answer mass is counted by the server that answered it.
+    let default = server(ignis_server::config::schema::DecideGroup::default());
+    let default_metrics = default.metrics_app().expect("metrics are on");
     let off = server(decide_arms::recorded_decide());
     let metrics = off.metrics_app().expect("metrics are on");
-    let default = server(ignis_server::config::schema::DecideGroup::default()).app();
-    Some((Loaded { app: Some(off.app()), default: Some(default), metrics, model: Some(loaded.model) }, format!("flash-next/{drafts}")))
+    let loaded = Loaded { app: Some(off.app()), default: Some(default.app()), metrics, default_metrics, model: Some(loaded.model) };
+    Some((loaded, format!("flash-next/{drafts}")))
 }
 
 async fn send(app: &axum::Router, method: &str, path: &str, body: Option<String>) -> (u16, String) {
@@ -804,7 +816,7 @@ async fn flash_next_answers_the_decisions_read_from_its_logits_or_drawn_under_a_
         let started = Instant::now();
         authored_choices(app, &loaded.metrics, &what, AUTHORED_RIGHT, &mut misses).await;
         let default = loaded.default.as_ref().expect("the router is only taken by Drop");
-        authored_choices(default, &loaded.metrics, &format!("{what}/hidden"), AUTHORED_RIGHT_HIDDEN, &mut misses).await;
+        authored_choices(default, &loaded.default_metrics, &format!("{what}/hidden"), AUTHORED_RIGHT_HIDDEN, &mut misses).await;
         println!("{what} authored, twice, in {:.0} s", started.elapsed().as_secs_f64());
         let started = Instant::now();
         widths(app, &loaded.metrics, &what, &mut misses).await;

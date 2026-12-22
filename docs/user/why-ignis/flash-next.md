@@ -111,7 +111,10 @@ stream.
   its own conditions.
 - From 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer),
   except a `locate` and a `point` or `box` read off the attention heads,
-  which stay the 27B's.
+  which stay the 27B's. It reads 137 of the 144 authored decisions right, and
+  a decision takes about 0.8 s on the RTX 5090, about twenty times
+  Qwen4-35B-A3B's
+  ([the measurement](../../findings/2026-12-22-flash-next-answers-v1-decide.md)).
 
 ## Read more
 
