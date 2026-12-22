@@ -56,6 +56,17 @@ its first offset. `tools/locate-sets/calibrate.py` reads the dumps, with its
 own test `test_calibrate.py`; the procedure, step by step, is in
 `tools/locate-sets/README.md`.
 
+The pointing calibration of this model (GitHub #993) asks a scene's `box`
+question beside its `point` (`IGNIS_POINT_KINDS=point,box`), the heads after a
+reasoning (`IGNIS_POINT_REASONING=low|high|xhigh`, closed at
+`IGNIS_POINT_REASONING_BUDGET` tokens as the server closes one) and a set in
+parts (`IGNIS_POINT_SKIP` with `IGNIS_POINT_LIMIT`); its load is sized as the
+served one, so a 4,096 px image encodes. The harness asserts what each knob
+renders (the effort line, the open `<think>`, the reasoning's close).
+`tools/pointing-scenes/calibrate.py` reads the dumps, with its own test
+`test_calibrate.py`; the procedure, step by step, is in
+`tools/pointing-scenes/README.md`.
+
 ## The entailment fixture
 
 `crates/server/tests/fixtures/entailment/` is a set of 20 synthetic "does
