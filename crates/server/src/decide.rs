@@ -2125,30 +2125,32 @@ pub fn messages_for(state: &Evidence, question: &PreparedQuestion) -> Vec<ChatMe
 }
 
 /// The system text `question` is put under: its primitive's, and on a
-/// constrained decode that offers "no value" (GitHub #1001) the sentences that
-/// offer it after, so under `off` it is the primitive's own, byte for byte.
+/// constrained decode that offers "no value" (GitHub #1001) a text that
+/// offers it too, so under `off` it is the primitive's own, byte for byte.
+///
+/// A `number` and a `scalar` say it inside their text, before the reply's
+/// form, with zero kept a number ([`crate::numbers::number_system_offering_no_value`],
+/// [`crate::scalar::scalar_system_offering_no_value`]); a `point` and a `box`
+/// after their text, the answer's object with [`NO_VALUE`] where its first
+/// number goes. Each in a sentence of its own, the same for every model: the
+/// undetermined option's wording (`decide.undetermined_wording`) describes one
+/// more option in a list, and a constrained decode lists none.
 fn system_text(question: &PreparedQuestion) -> String {
     let kind = question.prompt_kind();
-    let text = kind.system_text(question.digits);
-    match &question.undetermined {
-        Some(option) if kind.is_constrained() => format!("{text}{}", no_value_text(kind, &option.description)),
-        _ => text,
+    if question.undetermined.is_none() || !kind.is_constrained() {
+        return kind.system_text(question.digits);
     }
-}
-
-/// What a constrained decode's system text adds to offer **"no value"**
-/// (GitHub #1001): the answer's object with [`NO_VALUE`] where its first
-/// number goes, meaning the undetermined option's `wording`, the one text
-/// every model and question shares. For a `number` and a `scalar` it adds
-/// that zero is a value, so a count of things that are not there stays 0
-/// rather than reading as a missing one.
-fn no_value_text(kind: QuestionKind, wording: &str) -> String {
-    let key = kind.layout().map_or("value", |layout| layout.axes[0].0);
-    let zero = match kind {
-        QuestionKind::Number | QuestionKind::Scalar => " Zero is a value: where the evidence says there are none, the answer is 0.",
-        _ => "",
-    };
-    format!(" Or reply with {{\"{key}\":{NO_VALUE}}}, meaning \"{wording}\".{zero}")
+    match kind {
+        QuestionKind::Number => crate::numbers::number_system_offering_no_value(question.digits),
+        QuestionKind::Scalar => crate::scalar::scalar_system_offering_no_value(question.digits),
+        _ => {
+            let key = kind.layout().map_or("value", |layout| layout.axes[0].0);
+            format!(
+                "{} Or reply with {{\"{key}\":{NO_VALUE}}} if the evidence does not show what the instruction refers to.",
+                kind.system_text(question.digits)
+            )
+        }
+    }
 }
 
 /// Serialize `fields` as a JSON object **in the order given**.

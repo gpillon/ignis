@@ -1548,21 +1548,20 @@ fn under_off_a_constrained_decode_is_todays_prompt_schedule_and_answer_byte_for_
 }
 
 /// GitHub #1001: under `hidden` or `answer` the system text offers "no
-/// value" after today's, in the answer's own object, meaning the option's
-/// wording — with zero kept a value for a `number` and a `scalar` — and the
-/// first step measures "null": beside the step's set under `hidden`, inside
-/// it under `answer`, every other step today's.
+/// value" in a sentence of its own, not the option's wording, which lists
+/// one more option and a constrained decode lists none: a `number` and a
+/// `scalar` before their reply's form, which stays their text's last
+/// sentence, with zero kept a number; a `point` and a `box` after today's
+/// text, in the answer's own object. The first step measures "null": beside
+/// the step's set under `hidden`, inside it under `answer`, every other step
+/// today's.
 #[test]
 fn under_hidden_or_answer_a_constrained_decodes_first_step_offers_no_value() {
-    const ZERO: &str = " Zero is a value: where the evidence says there are none, the answer is 0.";
     let offered = [
-        format!(r#"{} Or reply with {{"value":null}}, meaning "Not settled by what is given".{ZERO}"#, ignis_server::numbers::number_system(3)),
-        format!(
-            r#"{} Or reply with {{"value":null}}, meaning "Not settled by what is given".{ZERO}"#,
-            ignis_server::scalar::scalar_system(ignis_server::scalar::DEFAULT_DIGITS)
-        ),
-        format!(r#"{} Or reply with {{"x":null}}, meaning "Not settled by what is given"."#, ignis_server::numbers::point_system(3)),
-        format!(r#"{} Or reply with {{"x0":null}}, meaning "Not settled by what is given"."#, ignis_server::numbers::box_system(3)),
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999, or with null if the evidence does not give that number; a count of things the evidence says are not there is the number 0, not null. Reply with only a JSON object of the form {"value":NNN} or {"value":null}, three digits, right-aligned and padded on the left with zeros."#.to_owned(),
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single number, which may have a decimal part and may be negative, or with null if the evidence does not give that number; a quantity the evidence says is none is the number 0, not null. Reply with only a JSON object of the form {"value":N} or {"value":null}, using at most 8 digits, and close the object as soon as the number is complete."#.to_owned(),
+        format!(r#"{} Or reply with {{"x":null}} if the evidence does not show what the instruction refers to."#, ignis_server::numbers::point_system(3)),
+        format!(r#"{} Or reply with {{"x0":null}} if the evidence does not show what the instruction refers to."#, ignis_server::numbers::box_system(3)),
     ];
     for setting in [Undetermined::Hidden, Undetermined::Answer] {
         let body = constrained_body(&format!(r#","undetermined":"{}""#, setting.as_str()));
