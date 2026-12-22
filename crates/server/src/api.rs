@@ -1734,9 +1734,8 @@ fn normalizes(raw: Option<&ignis_grammar::json::Json>, without_strict: WithoutSt
 /// strict as the operator's `switch` says ([`tool_hold`]); `None` for a
 /// request with no held tool, which changes by no byte, and on a model that
 /// holds no tool's calls, where `strict` stays inert and no tool is
-/// normalized (Flash-Next, #581). Qwen4-35B-A3B refuses a strict tool, and
-/// every tool with the switch at `held` (#803), until its calls are held
-/// (#1008): it serves an answer held to a format (#994), not a tool's call.
+/// normalized (Flash-Next, #581). Qwen4-35B-A3B's calls are held in the form
+/// it writes them in, between two tokens (#1008), by the same API.
 ///
 /// Every strict and normalized tool is compiled when the request arrives,
 /// and the tool calls' grammar with them, once per distinct set of tools
@@ -1769,15 +1768,6 @@ pub(crate) fn held_tools(
     }
     let first_strict = holds.iter().position(|hold| matches!(hold, ToolHold::Strict(_)));
     let active = server.active();
-    if active.family == ignis_core::compute::ModelFamily::Qwen4_35bA3b {
-        let (param, instead) = match first_strict {
-            Some(tool) => (tool_member(raw, tool, "strict"), "send strict: false"),
-            None if switch == ToolArguments::Held => ("tools".to_owned(), "set --model-tool-arguments to as-sent"),
-            None => return Ok(None),
-        };
-        let message = format!("{param}: {} cannot hold a tool's calls to its schema; {instead}", active.family.name());
-        return Err(error_response_naming(StatusCode::BAD_REQUEST, "invalid_request_error", "model_unsupported", message, Some(&param)));
-    }
     if !active.family.serves_held_tools() {
         return Ok(None);
     }
@@ -1945,7 +1935,7 @@ pub(crate) fn held_content(
 /// `tools` (`raw` as sent), as [`held_tools`] would hold them at `held`,
 /// for the call check (GitHub #641); nothing is compiled until a call needs
 /// it. `None` without metrics, with no tool declared, on a model that holds no tool's calls
-/// (#1008), and where `held` would leave every normalized tool free: with
+/// (Flash-Next, #581), and where `held` would leave every normalized tool free: with
 /// thinking on and no single-token `</think>` to hold the content after.
 fn at_held(
     server: &Server,

@@ -66,6 +66,7 @@ real text.
 | **1,025 tok/s** structured text, **563** conversation, **433** free prose | RTX 5090, one request at a time | [The round's launches overlapped](../../findings/2026-12-16-qwen4-35b-a3bs-nvfp4-experts-start-under-the-router-programmatic-dependents-from-the-mix-on.md) |
 | **832 tok/s** recorded agent requests at temperature 0, **763** at temperature 1 | same | same |
 | From 0.12.2, a JSON answer held to its schema at **0.94** of the speed of the same request free (506 against 541 tok/s), the requests beside it keeping their drafts | RTX 5090, one request, `make bench-structured` | [Structured output with its drafts kept](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md) |
+| From 0.12.2, a tool's call held to its schema at **1.00** of the speed of the same call free beside three other requests, every call of a 75-request agent corpus valid on both files with either drafter | RTX 5090, `make bench-structured` and the held tools GPU leg | [Held tools between its call tokens](../../findings/2026-12-22-qwen4-35b-a3b-holds-a-tools-call-between-its-two-call-tokens.md) |
 | **1,981 tok/s** writing code for eight requests at once, 1,502 for four, 1,173 for two | RTX 5090, all requests together | [32 rows a round](../../findings/2026-12-17-qwen4-35b-a3bs-mtp-head-at-32-rows-by-default.md) |
 | First token of a cold prompt: **0.29 s** at 8,192 tokens, **2.13 s** at 65,536 (28,600 and 30,700 tok/s) | RTX 5090, every prompt cold | [The prompt read in 0.12.0](../../findings/2026-12-12-qwen4-35b-a3b-prompt-read-before-and-after-954.md) |
 | First token of a cold 254,000-token prompt: **9.2 s** | same, under the profiler | same |
@@ -122,11 +123,10 @@ once. The cards were not all read on the same build:
 
 ## Limits
 
-- Strict tools are work in progress on Qwen4-35B-A3B: a tool held to its
-  schema is answered with `model_unsupported`, and the 27B serves it
-  ([what it answers](../concepts/models-and-artifacts.md#qwen4-35b-a3b)). A
-  video part is refused too. From 0.12.2 it serves
-  [structured output](../api/structured-output.md), which 0.12.1 refuses.
+- From 0.12.2 it serves [structured output](../api/structured-output.md)
+  and [strict tools](../api/structured-output.md#held-tools-strict-true), its
+  calls held in the form it writes them in, which 0.12.1 refuses. A video
+  part is refused ([what it answers](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
 - From 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer),
   except a `locate` and a `point` or `box` read off the attention heads, which
   stay the 27B's.

@@ -522,8 +522,9 @@ config_group! {
         /// schema misses on nearly every key. A request's own
         /// ignis_describe_schema overrides it.
         describe_schema: Bool = true, NO_RULE, ALL, [Visible, Patchable];
-        /// How the 27B serves a tool a request does not send `strict: true`
-        /// (spec #582, ADR 0094), on chat completions and `/v1/responses`:
+        /// How the 27B and Qwen4-35B-A3B serve a tool a request does not
+        /// send `strict: true` (spec #582, ADR 0094, GitHub #1008), on chat
+        /// completions and `/v1/responses`:
         /// `as-sent`, each tool as sent (a tool sent without `strict` free on
         /// chat completions and normalized on `/v1/responses`, as OpenAI
         /// serves them, one sent `strict: false` free); `held`, every such

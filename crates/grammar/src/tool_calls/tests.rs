@@ -811,7 +811,8 @@ fn way_out(g: &ToolCallGrammar, s: &CallState) -> Option<CallState> {
     let alphabet = alphabet(escapes);
     let (mut seen, mut queue) = (HashSet::new(), VecDeque::from([s.clone()]));
     while let Some(at) = queue.pop_front() {
-        if ToolCallGrammar::outside_held(&at) || written(&at) > written(s) {
+        // A call between two tokens, closed, leaves by its closing token.
+        if ToolCallGrammar::outside_held(&at) || at.at == At::Closed || written(&at) > written(s) {
             return Some(at);
         }
         assert!(seen.len() <= 200_000, "search budget spent");
@@ -834,7 +835,7 @@ fn way_out(g: &ToolCallGrammar, s: &CallState) -> Option<CallState> {
 fn completes(m: &ToolCallMatcher, entered: &mut HashSet<(u32, Vec<bool>, u32)>) -> bool {
     let g = &m.grammar;
     let mut from = m.state.clone();
-    while !ToolCallGrammar::outside_held(&from) {
+    while !ToolCallGrammar::outside_held(&from) && from.at != At::Closed {
         match way_out(g, &from) {
             Some(next) => from = next,
             None => return false,
@@ -881,11 +882,17 @@ fn no_state_is_a_dead_end() {
 /// `text` as the vocabulary's tokens: the call's tags as their added
 /// tokens, else the longest piece, else the byte.
 fn tokenize(text: &[u8]) -> Vec<u32> {
+    tokenize_by(text, &[(OPEN, "<tool_call>"), (CLOSE, "</tool_call>"), (THINK, "<think>")])
+}
+
+/// `text` as the vocabulary's tokens: `tags` as their added tokens, else the
+/// longest piece, else the byte.
+fn tokenize_by(text: &[u8], tags: &[(u32, &str)]) -> Vec<u32> {
     let mut ids = Vec::new();
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
-        let tagged = [(OPEN, "<tool_call>"), (CLOSE, "</tool_call>"), (THINK, "<think>")].into_iter().find(|(_, t)| rest.starts_with(t.as_bytes()));
+        let tagged = tags.iter().copied().find(|(_, t)| rest.starts_with(t.as_bytes()));
         if let Some((id, t)) = tagged {
             ids.push(id);
             at += t.len();
@@ -920,6 +927,318 @@ fn the_permitted_set_equals_the_reference_on_every_state_of_generated_texts() {
                 assert_eq!(mask, reference, "after {:?}", String::from_utf8_lossy(&text));
                 assert!(mask.contains(id), "the text's own next token {id}");
                 assert!(m.accept(id), "{:?}", String::from_utf8_lossy(&text));
+                states += 1;
+            }
+        }
+        assert!(states > 1_000, "{states}");
+    }
+}
+
+// ── a call between two tokens (#1008) ──────────────────────────────────
+
+/// A cache whose calls stand between the added tokens `OPEN` and `CLOSE`, as
+/// Qwen4-35B-A3B writes them.
+fn between_cache_within(limits: GrammarLimits) -> GrammarCache {
+    cache_within(limits).with_call_tokens(OPEN, CLOSE)
+}
+
+fn between_of(tools: &[DeclaredTool]) -> ToolCallMatcher {
+    matcher_of(&between_cache_within(GrammarLimits::default()), tools)
+}
+
+fn between() -> ToolCallMatcher {
+    between_of(&tools())
+}
+
+/// `[call]` and `[/call]`, the call's two tokens in a text.
+const TOKENS: [(&str, u32); 2] = [("[call]", OPEN), ("[/call]", CLOSE)];
+
+/// A call between the two tokens, its text in the template's form.
+fn between_call(name: &str, args: &[(&str, &str)]) -> String {
+    let text = call(name, args);
+    format!("[call]{}[/call]", &text["<tool_call>".len()..text.len() - "</tool_call>".len()])
+}
+
+/// How many bytes of `text` -- `[call]` and `[/call]` each its token, every
+/// other byte itself -- `m` takes before its first miss.
+fn fed(m: &mut ToolCallMatcher, text: &str) -> usize {
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let taken = match TOKENS.iter().find(|(tag, _)| rest.starts_with(tag)) {
+            Some(&(tag, id)) => m.accept(id).then_some(tag.len()),
+            None => m.accept_bytes(&rest.as_bytes()[..1]).then_some(1),
+        };
+        match taken {
+            Some(n) => at += n,
+            None => break,
+        }
+    }
+    at
+}
+
+/// Whether the whole of `text` is taken by a fresh matcher of `tools()`,
+/// back in free text.
+fn between_accepted(text: &str) -> bool {
+    let mut m = between();
+    fed(&mut m, text) == text.len() && !m.in_call()
+}
+
+#[test]
+fn between_two_tokens_only_the_opening_token_opens_a_call_and_only_the_closing_token_ends_it() {
+    // Free text takes every token: the tags' bytes, the closing token, a stop.
+    let mut m = between();
+    assert!(m.accept_bytes(b"text <tool_call>\n<function=write_file>\n<parameter=") && !m.in_call());
+    for id in [CLOSE, THINK, NOTHING, CLOSING, STOP] {
+        assert!(m.accept(id), "token {id}");
+    }
+    assert!(!m.in_call() && m.is_accepting());
+    // The opening token opens one, held to the template's form newline for
+    // newline: a stop, a column with no text and either token are misses.
+    assert!(m.accept(OPEN) && m.in_call() && !m.is_accepting());
+    for id in [STOP, NOTHING, OPEN, CLOSE] {
+        assert!(!m.check(id), "token {id} in a call");
+    }
+    assert_eq!(fed(&mut m.clone(), "<function=write_file>"), 0, "the line break after the token first");
+    assert_eq!(fed(&mut m.clone(), "\n\n<function="), 1, "one line break");
+    assert_eq!(fed(&mut m.clone(), "\n<function=delete>"), "\n<function=".len(), "an undeclared name");
+    assert_eq!(fed(&mut m.clone(), "\n<function=write>"), "\n<function=write".len(), "a declared name's prefix");
+    // A free tool's body runs to the closing token, whatever it holds: the
+    // closing tag's bytes, a column with no text, the opening token. Its
+    // name's line break first, as the model's parser reads a name, and no
+    // stop before it.
+    assert_eq!(fed(&mut m.clone(), "\n<function=search>x"), "\n<function=search>".len());
+    let mut named = m.clone();
+    assert!(named.accept_bytes(b"\n<function=search>") && !named.check(STOP) && !named.check(NOTHING) && !named.check(CLOSE));
+    assert!(m.accept_bytes(b"\n<function=search>\n<parameter=q>\nx</tool_call>\n</function>\n") && m.in_call() && m.is_accepting());
+    assert!(m.accept(NOTHING) && m.accept(OPEN) && m.in_call());
+    assert!(m.accept(CLOSE) && !m.in_call());
+    // And a further call opens the same way.
+    assert_eq!(fed(&mut m, &between_call("search", &[("q", "y")])), between_call("search", &[("q", "y")]).len());
+    assert!(!m.in_call());
+}
+
+#[test]
+fn between_two_tokens_a_held_call_in_the_templates_form_is_taken_in_any_order_and_closes_at_its_token() {
+    let args = [("path", "a.txt"), ("content", "line one\n  line two"), ("mode", "w")];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let written: Vec<(&str, &str)> = order.iter().map(|&i| args[i]).collect();
+        let text = format!("Writing it.\n{}\n{}", between_call("write_file", &written), between_call("get_time", &[("zone", "Europe/Rome"), ("day", "2026-11-15")]));
+        assert!(between_accepted(&text), "{text}");
+    }
+    // Closed, the call takes its closing token alone: no byte, no stop, not
+    // the closing tag's bytes.
+    let text = between_call("write_file", &[("path", "a"), ("content", "b"), ("mode", "a")]);
+    let closed = text.strip_suffix("[/call]").unwrap();
+    let mut m = between();
+    assert_eq!(fed(&mut m, closed), closed.len());
+    assert!(m.in_call() && m.allowed_bytes().is_empty() && !m.check(STOP) && !m.check(NOTHING));
+    assert!(m.accept(CLOSE) && !m.in_call() && m.is_accepting());
+}
+
+#[test]
+fn between_two_tokens_a_value_ends_at_its_first_closer_line_and_holds_any_other_text() {
+    // The format's own tags, the call's closing tag's text, a `</parameter>`
+    // that does not start a line, a forgotten closer: the value's text.
+    for content in ["<parameter=path>\nb.txt\n</function>\n</tool_call> and </parameter> too", "x\n<parameter=mode>\nw", "\n\nblank lines\n\n"] {
+        let text = between_call("write_file", &[("path", "a"), ("content", content), ("mode", "w")]);
+        assert!(between_accepted(&text), "{content:?}");
+    }
+    // Its first `\n</parameter>` ends it, then a line break and the next
+    // step: a written or undeclared parameter's opener is a miss, and so is a
+    // close with a required parameter missing, at its `/`.
+    let head = "[call]\n<function=write_file>\n<parameter=path>\na\n</parameter>";
+    let taken = |text: &str| fed(&mut between(), &format!("{head}{text}")) - head.len();
+    assert_eq!(taken("\n<parameter=path>"), "\n<parameter=".len());
+    assert_eq!(taken("\n<parameter=size>"), "\n<parameter=".len());
+    assert_eq!(taken("\n</function>\n"), "\n<".len());
+    assert_eq!(taken(" x"), 0, "nothing after the closer but its line break");
+    assert_eq!(taken("\n\n<parameter=mode>"), 1, "one line break");
+    assert_eq!(taken("\n<parameter=mode>w"), "\n<parameter=mode>".len(), "the opener's line break");
+    // The empty string is a value: its line break and the closer's.
+    assert!(between_accepted(&between_call("write_file", &[("path", ""), ("content", ""), ("mode", "a")])));
+}
+
+#[test]
+fn between_two_tokens_a_held_string_is_its_one_line_then_the_closer() {
+    let mode = "[call]\n<function=write_file>\n<parameter=mode>\n";
+    let taken = |text: &str| fed(&mut between(), &format!("{mode}{text}")) - mode.len();
+    assert_eq!(taken("x"), 0);
+    assert_eq!(taken("wa"), 1);
+    assert_eq!(taken("\n"), 0, "the empty string is not one of its values");
+    assert_eq!(taken("w\nx"), 2, "one line, then the closer");
+    assert_eq!(taken("w\n</parameter>\n<parameter=path>\n"), "w\n</parameter>\n<parameter=path>\n".len());
+    let time = "[call]\n<function=get_time>\n<parameter=zone>\n";
+    assert_eq!(fed(&mut between(), &format!("{time}Europe\n")), time.len() + "Europe".len(), "a value the pattern does not match yet");
+    assert!(between_accepted(&between_call("get_time", &[("day", "2026-02-28"), ("zone", "America/Lima")])));
+    assert_eq!(fed(&mut between(), &between_call("get_time", &[("day", "2026-13-01")])), "[call]\n<function=get_time>\n<parameter=day>\n2026-1".len());
+}
+
+/// `edit` held between two tokens.
+fn between_edit() -> ToolCallMatcher {
+    between_of(&[tool("edit", Some(EDIT))])
+}
+
+#[test]
+fn between_two_tokens_a_typed_value_is_its_json_and_whitespace_may_follow_it() {
+    let values = |with: &[(&str, &str)]| -> Vec<(String, String)> {
+        EDIT_VALUES.iter().map(|&(k, v)| (k.to_owned(), with.iter().find(|(name, _)| *name == k).map_or(v, |(_, v)| v).to_owned())).collect()
+    };
+    let text = |with: &[(&str, &str)]| {
+        let values = values(with);
+        let args: Vec<(&str, &str)> = values.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        between_call("edit", &args)
+    };
+    let whole = |with: &[(&str, &str)]| {
+        let text = text(with);
+        let mut m = between_edit();
+        fed(&mut m, &text) == text.len() && !m.in_call()
+    };
+    assert!(whole(&[]));
+    let pretty: Vec<(&str, String)> = EDIT_VALUES.iter().filter(|(k, _)| *k != "note").map(|&(k, v)| (k, Json::parse(v).unwrap().pretty())).collect();
+    let pretty: Vec<(&str, &str)> = pretty.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert!(whole(&pretty), "pretty-printed");
+    let head = "[call]\n<function=edit>\n<parameter=line>\n";
+    let taken = |value: &str| fed(&mut between_edit(), &format!("{head}{value}")) - head.len();
+    // No whitespace before it; after it whitespace and blank lines, then the
+    // closer, and nothing else.
+    for value in [" 12", "\n12", "\t12"] {
+        assert_eq!(taken(value), 0, "{value:?}");
+    }
+    assert!(whole(&[("line", "12 \t\n\n ")]));
+    for (value, kept) in [("12 x", 3), ("12\nx", 3), ("12\n </parameter>", 4), ("12</parameter>", 2), ("twelve", 0), ("2000", 3)] {
+        assert_eq!(taken(value), kept, "{value:?}");
+    }
+    // The whitespace after it is bounded, a line break always left.
+    let cache = between_cache_within(GrammarLimits { max_whitespace: 4, ..GrammarLimits::default() });
+    let mut m = matcher_of(&cache, &[tool("edit", Some(EDIT))]);
+    assert_eq!(fed(&mut m, &format!("{head}12   ")), head.len() + 5);
+    assert!(!m.clone().accept_bytes(b" ") && m.accept_bytes(b"\n"));
+    assert!(!m.clone().accept_bytes(b"\n") && m.accept_bytes(b"</parameter>\n<parameter=note>\nx\n</parameter>"));
+}
+
+#[test]
+fn between_two_tokens_the_first_draw_misses_only_where_no_tool_can_be_called() {
+    let cache = between_cache_within(GrammarLimits::default());
+    assert!(!cache.tool_calls(&tools()).unwrap().first_draw_may_miss());
+    // A token holding the tag's bytes and more is free text there.
+    let mut entries: Vec<VocabEntry> = (0..=255u8).map(|b| VocabEntry::Text(vec![b])).collect();
+    entries.push(VocabEntry::Text(b"<tool_call>x".to_vec()));
+    entries.extend([VocabEntry::Control, VocabEntry::Control]);
+    let cache = GrammarCache::new(Vocab::new(entries, &[]), 1 << 24).with_call_tokens(257, 258);
+    assert!(!cache.tool_calls(&tools()).unwrap().first_draw_may_miss());
+    // No tool callable: the opening token is a miss.
+    let none = between_cache_within(GrammarLimits::default()).tool_calls(&[tool("a>b", None)]).unwrap();
+    assert!(none.first_draw_may_miss());
+    assert!(!ToolCallMatcher::new(none).check(OPEN));
+}
+
+/// `soup`'s pieces fed to `fresh` in random order (`[call]` and `[/call]`
+/// the call's two tokens, a piece refused skipped), half the steps a byte
+/// the grammar takes there (printable or a line break, a backslash aside):
+/// the text as the vocabulary's tokens -- its bytes by the longest piece,
+/// the tags' bytes never the call's tokens -- and the matcher after each
+/// piece.
+fn generated_between(fresh: fn() -> ToolCallMatcher, soup: &[&str], seed: u64, pieces: usize) -> (Vec<u32>, Vec<ToolCallMatcher>) {
+    let mut rng = XorShift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut m = fresh();
+    let (mut ids, mut bytes, mut states) = (Vec::new(), Vec::new(), Vec::new());
+    let text_ids = |bytes: &mut Vec<u8>, ids: &mut Vec<u32>| ids.extend(tokenize_by(&std::mem::take(bytes), &[(THINK, "<think>")]));
+    for _ in 0..pieces * 8 {
+        if states.len() >= pieces {
+            break;
+        }
+        if rng.next_u64() % 2 == 0 {
+            let allowed: Vec<u8> = m.allowed_bytes().into_iter().filter(|&b| (b == b'\n' || (0x20..0x7F).contains(&b)) && b != b'\\').collect();
+            if let Some(&b) = allowed.get((rng.next_u64() % allowed.len().max(1) as u64) as usize) {
+                assert!(m.accept_bytes(&[b]));
+                bytes.push(b);
+                states.push(m.clone());
+            }
+            continue;
+        }
+        let piece = soup[(rng.next_u64() % soup.len() as u64) as usize];
+        match TOKENS.iter().find(|(tag, _)| *tag == piece) {
+            Some(&(_, id)) => {
+                if m.accept(id) {
+                    text_ids(&mut bytes, &mut ids);
+                    ids.push(id);
+                    states.push(m.clone());
+                }
+            }
+            None if m.accept_bytes(piece.as_bytes()) => {
+                bytes.extend_from_slice(piece.as_bytes());
+                states.push(m.clone());
+            }
+            None => {}
+        }
+    }
+    text_ids(&mut bytes, &mut ids);
+    (ids, states)
+}
+
+/// The pieces of a call between two tokens, and text: the tags' bytes too.
+const BETWEEN_SOUP: &[&str] = &[
+    "[call]", "[/call]", "\n", "<function=write_file>", "<function=get_time>", "<function=search>", "<parameter=path>",
+    "<parameter=content>", "<parameter=mode>", "<parameter=zone>", "<parameter=day>", "<parameter=x>", "</parameter>",
+    "\n</parameter>\n", "</function>", "<tool_call>", "</tool_call>", "a.txt", "w", "a", "x", " ", "\t", "<", "</",
+    "Europe/Rome", "2026-11-15", "é", "hello\n", "</div>", "<think>",
+];
+
+/// `edit`'s pieces beside a free tool's between two tokens.
+const BETWEEN_TYPED_SOUP: &[&str] = &[
+    "[call]", "[/call]", "\n", "<function=edit>", "<function=search>", "<parameter=line>", "<parameter=dry_run>",
+    "<parameter=change>", "<parameter=rows>", "<parameter=tree>", "<parameter=note>", "<parameter=limit>", "</parameter>",
+    "\n</parameter>\n", "</function>", "{", "}", "[", "]", "\"", ",", ":", " ", "\"edits\"", "\"old\"", "\"new\"", "\"k\"",
+    "\"v\"", "\"name\"", "\"kids\"", "1", "2", "0", "-", ".", "e", "true", "false", "null", "x", "é", "<", "</", "\\n",
+    "12\n</parameter>\n", "\"edits\": [", "{\"old\": \"a\", \"new\": \"b\"}", "{\"name\": \"n\", \"kids\": []}",
+];
+
+/// `write_file`, `get_time` and `search` between two tokens, whitespace
+/// after a typed value bounded at three bytes.
+fn bounded_between() -> ToolCallMatcher {
+    matcher_of(&between_cache_within(GrammarLimits { max_whitespace: 3, ..GrammarLimits::default() }), &tools())
+}
+
+/// `edit`, held, and `search`, free, between two tokens, whitespace bounded
+/// at two bytes.
+fn typed_between() -> ToolCallMatcher {
+    matcher_of(&between_cache_within(GrammarLimits { max_whitespace: 2, ..GrammarLimits::default() }), &[tool("edit", Some(EDIT)), tool("search", None)])
+}
+
+const BETWEEN_READINGS: [(fn() -> ToolCallMatcher, &[&str]); 2] = [(bounded_between, BETWEEN_SOUP), (typed_between, BETWEEN_TYPED_SOUP)];
+
+#[test]
+fn between_two_tokens_no_state_is_a_dead_end() {
+    let mut entered = HashSet::new();
+    for (fresh, soup) in BETWEEN_READINGS {
+        let mut held = 0;
+        for seed in 0..24 {
+            let (ids, states) = generated_between(fresh, soup, seed, 60);
+            for m in states.iter().filter(|m| m.in_call()) {
+                assert!(completes(m, &mut entered), "a dead end after {ids:?}");
+                held += 1;
+            }
+        }
+        assert!(held > 100, "{held}");
+    }
+    assert!(entered.len() > 400, "the typed tool's slots under every set written: {}", entered.len());
+}
+
+#[test]
+fn between_two_tokens_the_permitted_set_equals_the_reference_on_every_state_of_generated_texts() {
+    let (mut mask, mut reference) = (TokenSet::new(VOCAB), TokenSet::new(VOCAB));
+    for (fresh, soup) in BETWEEN_READINGS {
+        let mut states = 0;
+        for seed in 0..40 {
+            let (ids, _) = generated_between(fresh, soup, seed, 30);
+            let mut m = fresh();
+            for id in ids.iter().copied() {
+                m.mask(&mut mask);
+                m.mask_reference(&mut reference);
+                assert_eq!(mask, reference, "after {ids:?}");
+                assert!(mask.contains(id), "the text's own next token {id}");
+                assert!(m.accept(id), "{ids:?}");
                 states += 1;
             }
         }

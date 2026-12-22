@@ -183,8 +183,9 @@ Accepts `messages` (role + content), `model`, `stream`, `max_tokens`,
   [A tool sent without `strict`](structured-output.md#a-tool-sent-without-strict)),
   unless the operator holds every tool, which normalizes them as the
   Responses API does ([Holding every tool](structured-output.md#holding-every-tool));
-  on Flash-Next `strict` is accepted and inert (GitHub #581), and
-  Qwen4-35B-A3B refuses `strict: true`
+  on Flash-Next `strict` is accepted and inert (GitHub #581). From 0.12.2
+  Qwen4-35B-A3B holds a strict tool's calls too, in its own form, where
+  0.12.1 refuses `strict: true`
   ([Held tools](structured-output.md#held-tools-strict-true)).
 - Qwen4-35B-A3B takes tools in its own format, on this route and
   on the Responses API:

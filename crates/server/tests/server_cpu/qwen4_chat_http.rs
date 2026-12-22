@@ -698,24 +698,46 @@ async fn the_responses_api_reads_the_same_calls() {
     }
 }
 
-/// A tool whose calls must be held to its schema, by its own `strict` or by the server's setting, is
-/// refused: this model holds no call to a grammar.
+/// GitHub #1008: a tool whose calls are held to its schema -- by its own `strict`, on chat completions
+/// and the Responses API, or by the server's setting at `held` -- is served over the model's own
+/// tokenizer, where 0.12.1 refused it naming the model. The call the model writes in its own form,
+/// between its two tokens, is read as the grammar held it: the arguments in the schema's order, a
+/// nullable one it left out delivered `null`, where a free call is read as written. Every other tool
+/// is served too, the Responses API's without `strict` included.
 #[tokio::test]
-async fn a_tool_that_needs_a_grammar_is_refused_by_name() {
-    let chat = |strict: bool| json!({ "messages": [{ "role": "user", "content": "q" }], "tools": [{ "type": "function", "function": { "name": "f", "strict": strict } }] });
-    let responses = json!({ "input": "q", "tools": [{ "type": "function", "name": "f", "strict": true }] });
-    let held = || server().with_tool_arguments(ToolArguments::Held);
-    for (server, path, body, param) in [
-        (server(), "/v1/chat/completions", chat(true), "tools[0].function.strict"),
-        (server(), "/v1/responses", responses, "tools[0].strict"),
-        (held(), "/v1/chat/completions", chat(false), "tools"),
+async fn a_tool_held_to_its_schema_is_served_in_the_models_own_form() {
+    // As sent, its keys in this order, not the alphabet's.
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"note":{"type":["string","null"]}},"required":["path","line","note"],"additionalProperties":false}"#;
+    let ids = written("[call]\n<function=f>\n<parameter=line>\n12\n</parameter>\n<parameter=path>\na.rs\n</parameter>\n</function>\n[/call]");
+    let chat = |strict: bool| {
+        format!(r#"{{"messages":[{{"role":"user","content":"q"}}],"tools":[{{"type":"function","function":{{"name":"f","strict":{strict},"parameters":{schema}}}}}],"max_tokens":64}}"#)
+    };
+    let responses = format!(r#"{{"input":"q","tools":[{{"type":"function","name":"f","strict":true,"parameters":{schema}}}],"max_output_tokens":64}}"#);
+    let held = r#"{"path":"a.rs","line":12,"note":null}"#;
+    for (switch, path, body, arguments) in [
+        (ToolArguments::AsSent, "/v1/chat/completions", chat(true), held),
+        (ToolArguments::AsSent, "/v1/responses", responses, held),
+        (ToolArguments::Held, "/v1/chat/completions", chat(false), held),
+        (ToolArguments::AsSent, "/v1/chat/completions", chat(false), r#"{"line":12,"path":"a.rs"}"#),
     ] {
-        let (status, text) = post(&server, path, &body).await;
-        let error = &serde_json::from_str::<Value>(&text).unwrap()["error"];
-        assert_eq!((status, &error["code"], &error["param"]), (400, &json!("model_unsupported"), &json!(param)), "{text}");
-        assert!(error["message"].as_str().unwrap().contains("Qwen4-35B-A3B"), "{text}");
+        let (server, model) = held_server_writing(&ids);
+        let server = server.with_tool_arguments(switch).with_metrics();
+        let (status, text) = post(&server, path, body).await;
+        assert_eq!(status, 200, "{text}");
+        let response: Value = serde_json::from_str(&text).unwrap();
+        let calls: Vec<(&str, &str)> = match path {
+            "/v1/responses" => response["output"].as_array().unwrap().iter().filter(|item| item["type"] == "function_call").map(|item| (item["name"].as_str().unwrap(), item["arguments"].as_str().unwrap())).collect(),
+            _ => response["choices"][0]["message"]["tool_calls"].as_array().unwrap().iter().map(|call| (call["function"]["name"].as_str().unwrap(), call["function"]["arguments"].as_str().unwrap())).collect(),
+        };
+        assert_eq!(calls, [("f", arguments)], "{switch:?} {path}: {text}");
+        let held = arguments == held;
+        assert_eq!(model.decode_calls().iter().flatten().any(|job| job.checked), held, "{switch:?} {path}: the content's rounds checked");
+        let metrics = server.metrics.as_ref().unwrap();
+        crate::responses::metric_reaches(metrics, "ignis_request_duration_seconds_count 1").await;
+        let counted = metrics.render().contains("\nignis_structured_requests_total{type=\"tool\"} 1\n");
+        assert_eq!(counted, held, "{switch:?} {path}: counted as held");
     }
-    // Every other tool is served, the Responses API's without `strict` included.
+    let chat = |strict: bool| json!({ "messages": [{ "role": "user", "content": "q" }], "tools": [{ "type": "function", "function": { "name": "f", "strict": strict } }] });
     let free = json!({ "input": "q", "tools": [{ "type": "function", "name": "f" }] });
     for (server, path, body) in [(server(), "/v1/chat/completions", chat(false)), (server(), "/v1/responses", free)] {
         let (status, text) = post(&server, path, &body).await;
