@@ -500,11 +500,6 @@ mod tests {
         );
     }
 
-    /// The alignment clause is the fix for GitHub #254 and it is the whole
-    /// fix: there is no code path that pads, only a prompt that says which
-    /// end to pad. So it is pinned the way `point_system`'s text is pinned,
-    /// at every width, because a reword that dropped it would put the
-    /// endpoint back to answering 300 for a truth of 3 with nothing failing.
     /// GitHub #1001: offering "no value" keeps the alignment clause, and
     /// keeps it the last thing the text says, at every width; zero stays a
     /// number.
@@ -519,6 +514,11 @@ mod tests {
         }
     }
 
+    /// The alignment clause is the fix for GitHub #254 and it is the whole
+    /// fix: there is no code path that pads, only a prompt that says which
+    /// end to pad. So it is pinned the way `point_system`'s text is pinned,
+    /// at every width, because a reword that dropped it would put the
+    /// endpoint back to answering 300 for a truth of 3 with nothing failing.
     #[test]
     fn every_width_tells_the_model_which_end_to_pad() {
         for digits in DIGITS {

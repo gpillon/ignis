@@ -28,8 +28,8 @@ they cost one prefill, and `usage.output_tokens` is 0 unless they
 [reason first](#reasoning-before-the-answer). ignis adds five of its
 own: `number`, `scalar`, `point` and `box` generate one constrained token per
 step, so they cost a prefill plus a round per token after the first (a `point`
-or `box` read off the calibrated attention heads costs the prefill alone), and `locate` names
-a line or an item ([below](#finding-a-line-or-an-item)).
+or `box` read off the calibrated attention heads costs the prefill alone), and
+`locate` names a line or an item ([below](#finding-a-line-or-an-item)).
 
 `number`, `scalar`, and a `point` or `box` answered by the digit chain are
 constrained decodes: each step draws
@@ -193,21 +193,22 @@ lowest level; its `probabilities` are shares of the whole, `undetermined`
 beside them. The option costs no prefill of its own: it is one more entry in
 the prompt's list of options, after the declared ones, which keep their
 letters. A question that already uses every letter the model's tokenizer can
-name has none left for it, and is refused `alphabet_exhausted` unless it is
-asked with `"undetermined": "off"`.
+name has none left for it: the server's default passes it by, and asked for,
+on the question or by the request, the option is refused
+(`alphabet_exhausted`).
 
 `decide.undetermined_wording` is what the prompt says the option means:
-`None of the above can be told from the evidence` by default, the same text for every model, question and kind of
-evidence, chosen by measurement among five candidates that name no kind of
-evidence ([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+`None of the above can be told from the evidence` by default, the same text
+for every model, question and kind of evidence, chosen by measurement among
+five candidates that name no kind of evidence ([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
 It changes live too; a wording of your own is one nobody has measured.
 
 Refused before any prefill, `422`: a value other than `hidden`, `answer` or
 `off`, on the request or on a question (`undetermined_unknown`); the field
 on a `locate`, which keeps its own `found`
-([below](#finding-a-line-or-an-item)), and on a `point` or `box` the heads
-answer, both of which the request's value passes by
-(`undetermined_unsupported`); and `hidden` or `answer` asked of a `number`,
+([below](#finding-a-line-or-an-item)), and `hidden` or `answer` on a `point`
+or `box` the heads answer, which reads no "no value", both of which the
+request's value passes by (`undetermined_unsupported`); and `hidden` or `answer` asked of a `number`,
 `scalar`, `point` or `box`, on the question or by the request, on a model
 whose tokenizer does not spell `null` as one token
 (`undetermined_unnameable`): ask them with `"undetermined": "off"`. The
@@ -244,7 +245,7 @@ is a number: the prompt says so, and on the twin set's five counts of zero
 both models answered 0 under `hidden` and under `answer`. The option takes no
 step of its own, so a decode costs what it costs under `off`, and one that
 draws `null` costs its prefill alone; a `point` or `box` the attention heads
-answer reads no "no value" and refuses the field on its question
+answer reads no "no value" and refuses `hidden` or `answer` on its question
 (`undetermined_unsupported`), while the request's and the server's pass it by.
 Under the `hidden` default every other constrained decode carries it, and its
 prompt is not the one served before 0.12.2: ask with `"undetermined": "off"`
@@ -280,8 +281,8 @@ it: a `noul`, the `probabilities` and `confidence` of a `choice` and a
 `score` (and so the `score` itself), the `undetermined` share beside them
 (a constrained decode's "no value" share too),
 and the probability of each digit a `number`, `scalar`, `point` or `box`
-draws, with the `uncertainty` summed from them. Above 1 the answers soften toward even odds; below 1 they sharpen. What
-is answered does not move: a `choice` has the same winner and a number the same
+draws, with the `uncertainty` summed from them. Above 1 the answers soften
+toward even odds; below 1 they sharpen. What is answered does not move: a `choice` has the same winner and a number the same
 digits at any temperature. At 1 every figure is the one the model reads, to
 the last digit.
 
@@ -305,7 +306,9 @@ From 0.12.2. A `noul`, `choice` or `score` read from the logits is the
 model's answer before any reasoning. On the twenty cases of `/v1/decide`'s
 entailment set, read from the logits, the 27B is right on 17 and
 Qwen4-35B-A3B on 18; asked to reason first, at each model's default effort on
-an RTX 5090, the 27B was right on 19 and Qwen4-35B-A3B's NVFP4 file on all 20.
+an RTX 5090 under `"undetermined": "off"`, the 27B was right on 19 and
+Qwen4-35B-A3B's NVFP4 file on all 20
+([the measurement](../../findings/2026-12-22-a-reasoned-decision-on-the-entailment-set.md)).
 `reasoning_effort` asks for such a **reasoned decision**: the model writes a
 short reasoning first, and its answer is then read exactly as an unreasoned
 one is.
@@ -373,11 +376,14 @@ curl http://127.0.0.1:8000/v1/decide \
   on an RTX 5090, where a readout takes a few tens of milliseconds. The
   tokens are in `usage.output_tokens`, and in
   `usage.output_tokens_details.reasoning_tokens`, which is there only when a
-  question reasoned; what the server fed after a reasoning (a close, the
-  answer's opening) is in `usage.input_tokens`.
+  question reasoned, a question whose answer then failed included; what the
+  server fed after a reasoning (a close, the answer's opening) is in
+  `usage.input_tokens`. A reasoned question is held to one request timeout,
+  its reasoning and its read together, counted from when it is asked
+  ([deadlines](deadlines.md)).
 - **Its text.** With `"include_reasoning": true` each reasoned answer carries
-  its reasoning, as written, in `reasoning_content`. Its tokens are counted
-  either way.
+  its reasoning, as written, in `reasoning_content`; an answer that is an
+  `error` carries none. Its tokens are counted either way.
 - **When it is worth it.** For a question the evidence settles only through
   an inference: whether a text supports a claim, an order of events, a count
   or a comparison. A question whose answer the evidence states outright gains
@@ -387,8 +393,9 @@ curl http://127.0.0.1:8000/v1/decide \
 
 Refused before any prefill, `422`: an effort that is not one of `none`,
 `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (`off` is `none`), on
-the request or on a question (`reasoning_effort_unknown`); an effort beside
-`"enable_thinking": false` (`malformed_request`); a template that cannot
+the request or on a question (`reasoning_effort_unknown`); an effort, the
+request's or a question's, beside `"enable_thinking": false`
+(`malformed_request`); a template that cannot
 close a reasoning before a decision's answer (`reasoning_effort_unsupported`);
 a state whose prompt, with a reasoning at its limit, would not fit the
 context (`context_exceeded`); and an effort, on the question or by the
@@ -515,7 +522,9 @@ several sentences a two-part answer needs.
   window's prefix is kept while the questions over it run, so a second
   question over the same text costs its own short prefills, not the text's.
 - **Every prefill is billed**: `usage.input_tokens` counts windows, their
-  content-free baselines, a fold's levels and every `choice`; `output_tokens` is 0.
+  content-free baselines, a fold's levels and every `choice`; `output_tokens`
+  is 0 unless the `locate` reasons
+  ([`reasoning_effort`](#reasoning-before-the-answer)).
 - The Playground's **Decide** tab asks one (GitHub #277, #278): it counts the
   segments `within` cuts before you send, offers the kind, method and
   compression, and shows the answer's pointers and `found`.

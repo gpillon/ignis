@@ -697,3 +697,16 @@ async fn a_zero_stream_timeout_leaves_a_socket_response_to_its_end() {
     assert_eq!(terminal["type"], "response.incomplete", "its cap: {terminal}");
     assert_eq!(output_text(&terminal["response"]), "Hello world", "{terminal}");
 }
+
+/// GitHub #1002: what is left of a deadline, for a step of a request held to
+/// it, is a timeout that ends with it, and a passed deadline leaves a timeout
+/// that has passed, never none, which a zero would be.
+#[test]
+fn the_time_left_ends_with_the_deadline_and_a_passed_one_stays_passed() {
+    use ignis_server::deadline::{after, left};
+    let ahead = left(after(Duration::from_secs(30)));
+    assert!(ahead > Duration::from_secs(29) && ahead <= Duration::from_secs(30), "{ahead:?}");
+    let passed = left(tokio::time::Instant::now() - Duration::from_secs(1));
+    assert!(!passed.is_zero(), "zero would be no deadline");
+    assert!(after(passed) <= tokio::time::Instant::now() + Duration::from_millis(1), "it has passed");
+}

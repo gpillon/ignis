@@ -19,7 +19,7 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 |---|---|---|---|
 | `ignis_build_info` | gauge | Constant build identity with value 1. | always |
 | `ignis_condition_budget_used_bytes` | gauge | Bytes of the condition prefixes the image model's jobs hold now. | always |
-| `ignis_decision_answer_mass` | histogram | Share of the next-token distribution held by a decision's declared options. | after the first decision |
+| `ignis_decision_answer_mass` | histogram | Share of the next-token distribution held by the answers a decision offered: its declared options, and the undetermined option where it carries one. | after the first decision |
 | `ignis_decisions_total` | counter | Questions answered by a readout, by typed primitive. | after the first decision |
 | `ignis_decoded_tokens_total` | counter | Tokens generated so far, counted as each one is emitted. | always |
 | `ignis_expert_bytes_moved_total` | counter | Bytes of expert projections copied host-to-device, misses and prefetches, by phase. | on a Flash-Next load |

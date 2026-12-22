@@ -537,27 +537,30 @@ fn the_measured_ceiling_is_served_and_one_past_it_is_refused() {
     );
 }
 
+/// A tokenizer that names two labels, `A` and `B`.
+struct OnlyTwo;
+
+impl LabelTokenizer for OnlyTwo {
+    fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
+        match text {
+            "A" => Some(vec![0]),
+            "B" => Some(vec![1]),
+            _ => None,
+        }
+    }
+    fn decode(&self, ids: &[TokenId]) -> Option<String> {
+        match ids {
+            [0] => Some("A".to_owned()),
+            [1] => Some("B".to_owned()),
+            _ => None,
+        }
+    }
+}
+
 #[test]
 fn a_model_whose_tokenizer_cannot_name_the_options_refuses_rather_than_collides() {
     // The alphabet is the loaded model's. A narrow one does not silently
     // give two options the same logit.
-    struct OnlyTwo;
-    impl LabelTokenizer for OnlyTwo {
-        fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
-            match text {
-                "A" => Some(vec![0]),
-                "B" => Some(vec![1]),
-                _ => None,
-            }
-        }
-        fn decode(&self, ids: &[TokenId]) -> Option<String> {
-            match ids {
-                [0] => Some("A".to_owned()),
-                [1] => Some("B".to_owned()),
-                _ => None,
-            }
-        }
-    }
     let narrow = AnswerAlphabet::from_tokenizer(&OnlyTwo);
     assert_eq!(narrow.len(), 2);
     let refusal = prepare(&parse(&wide_choice(3)).questions, &narrow, &encoder, None)
@@ -574,6 +577,37 @@ fn a_model_whose_tokenizer_cannot_name_the_options_refuses_rather_than_collides(
         .expect_err("two options and the undetermined option do not fit a two-label alphabet");
     assert_eq!(refusal.code, "alphabet_exhausted");
     assert!(refusal.message.contains("undetermined"), "{}", refusal.message);
+}
+
+/// GitHub #998: the server's default reaches a question only where it can be
+/// honoured, as it passes by a constrained decode on a load that cannot spell
+/// "no value". A question that uses every label the tokenizer names, asked
+/// with no `undetermined`, is served without the option under a `hidden`
+/// default; asked for it, on the question or the request, it is refused.
+#[test]
+fn the_default_passes_by_a_question_that_has_no_label_left_for_the_option() {
+    let narrow = AnswerAlphabet::from_tokenizer(&OnlyTwo);
+    let body = |field: &str, question: &str| {
+        format!(r#"{{"state":"s"{field},"questions":{{"q":{{"type":"choice","instructions":"Which?","criteria":{{"a":null,"b":null}}{question}}}}}}}"#)
+    };
+    let settings = |request: Option<&'static str>| UndeterminedSettings {
+        request,
+        default: Undetermined::Hidden,
+        ..UndeterminedSettings::OFF
+    };
+
+    let prepared = prepare_with(&parse(&body("", "")).questions, &narrow, &encoder, None, &settings(None))
+        .expect("the default passes by a question with no label left for it");
+    assert!(prepared[0].undetermined.is_none(), "served as under `off`");
+    assert_eq!(prepared[0].answers.len(), 2, "with its two declared options");
+
+    for (field, question, request) in
+        [("", r#","undetermined":"hidden""#, None), (r#","undetermined":"hidden""#, "", Some("hidden"))]
+    {
+        let refusal = prepare_with(&parse(&body(field, question)).questions, &narrow, &encoder, None, &settings(request))
+            .expect_err("asked for, the option is refused where no label is left for it");
+        assert_eq!(refusal.code, "alphabet_exhausted", "{field}{question}");
+    }
 }
 
 // ── refusals are all-or-nothing (acceptance 7) ───────────────────────────

@@ -477,12 +477,17 @@ pub struct DecideRequest {
     /// they were written (which the schema below cannot state).
     #[schema(value_type = std::collections::BTreeMap<String, Question>)]
     pub questions: Ordered<Question>,
-    /// Whether every `noul`, `choice` and `score` carries the **undetermined
-    /// option** (GitHub #998): `hidden`, `answer` or `off`. A question's own
-    /// `undetermined` wins over this one; absent from both, the server's
-    /// `decide.undetermined` applies. Kept as text and read by hand, so an
-    /// unknown value is refused by name (`undetermined_unknown`) and never
-    /// read as the default.
+    /// Whether every question but a `locate` carries the **undetermined
+    /// option** (GitHub #998): `hidden`, `answer` or `off`. A `noul`, a
+    /// `choice` and a `score` take it as one more option, and a `number`, a
+    /// `scalar` and a `point` or a `box` by the digit chain as "no value" at
+    /// their first step (GitHub #1001), refused on a model whose tokenizer
+    /// does not spell it as one token (`undetermined_unnameable`); a `point`
+    /// or a `box` the heads answer, and a `locate`, are passed by. A
+    /// question's own `undetermined` wins over this one; absent from both,
+    /// the server's `decide.undetermined` applies, where it can be honoured.
+    /// Kept as text and read by hand, so an unknown value is refused by name
+    /// (`undetermined_unknown`) and never read as the default.
     #[serde(default)]
     #[schema(value_type = Option<Undetermined>)]
     pub undetermined: Option<String>,
@@ -618,8 +623,9 @@ pub struct Question {
     /// `undetermined`. A `noul`, a `choice` and a `score` take it as one more
     /// option, and a `number`, a `scalar` and a `point` or a `box` by the
     /// digit chain as "no value" at their first step (GitHub #1001). Refused
-    /// on a `locate`, which keeps its own not-found (`found`), and on a
-    /// `point` or a `box` the heads answer, which read no "no value".
+    /// on a `locate`, which keeps its own not-found (`found`), and as
+    /// `hidden` or `answer` on a `point` or a `box` the heads answer, which
+    /// read no "no value".
     #[serde(default)]
     #[schema(value_type = Option<Undetermined>)]
     pub undetermined: Option<String>,
@@ -630,10 +636,12 @@ pub struct Question {
     /// `box` asked of them, a vote — are read after a reasoning only where
     /// the loaded artifact's calibration admits it; elsewhere a `point` with
     /// no `method` is answered by the chain and the rest are refused
-    /// (`heads_uncalibrated_after_reasoning`).
+    /// (`heads_uncalibrated_after_reasoning`). Read by hand, as the
+    /// request's is, so a value that is not a string is refused by the same
+    /// code as an unknown one (`reasoning_effort_unknown`).
     #[serde(default)]
     #[schema(value_type = Option<String>, example = "low")]
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<JsonValue>,
 }
 
 /// The `method` values a question may name: a `point`'s or a `box`'s
@@ -717,20 +725,23 @@ impl UndeterminedSettings<'static> {
         Self { request: None, default: Undetermined::Off, wording: DEFAULT_UNDETERMINED_WORDING, no_value: None };
 }
 
+/// `text` as an [`Undetermined`], `whose` named in the refusal of a value
+/// this endpoint does not know (`undetermined_unknown`).
+fn parse_undetermined(text: &str, whose: &str) -> Result<Undetermined, Refusal> {
+    Undetermined::parse(text).ok_or_else(|| {
+        let values: Vec<String> = Undetermined::ALL.iter().map(|value| format!("{:?}", value.as_str())).collect();
+        Refusal::new(
+            "undetermined_unknown",
+            format!("{whose} asks for undetermined {text:?}; the accepted values are {}", values.join(", ")),
+        )
+    })
+}
+
 impl UndeterminedSettings<'_> {
     /// The request's own value, read: `None` when it wrote none, and the
     /// refusal of a value this endpoint does not know.
     fn request_value(&self) -> Result<Option<Undetermined>, Refusal> {
-        self.request
-            .map(|text| {
-                Undetermined::parse(text).ok_or_else(|| {
-                    Refusal::new(
-                        "undetermined_unknown",
-                        format!("the request asks for undetermined {text:?}; the accepted values are \"hidden\", \"answer\" and \"off\""),
-                    )
-                })
-            })
-            .transpose()
+        self.request.map(|text| parse_undetermined(text, "the request")).transpose()
     }
 
     /// The setting `question`, under id `id`, is asked with.
@@ -757,14 +768,7 @@ impl UndeterminedSettings<'_> {
         let own = question
             .undetermined
             .as_deref()
-            .map(|text| {
-                Undetermined::parse(text).ok_or_else(|| {
-                    Refusal::new(
-                        "undetermined_unknown",
-                        format!("question {id:?} asks for undetermined {text:?}; the accepted values are \"hidden\", \"answer\" and \"off\""),
-                    )
-                })
-            })
+            .map(|text| parse_undetermined(text, &format!("question {id:?}")))
             .transpose()?;
         Ok(own.or(request).unwrap_or(self.default))
     }
@@ -1530,8 +1534,12 @@ fn prepare_one(
     }
     // GitHub #998: the undetermined option takes the label after the
     // declared options', so theirs are the labels they have under `off`.
-    // `MAX_OPTIONS` stays a ceiling on what the caller declares.
-    let carried = setting != Undetermined::Off;
+    // `MAX_OPTIONS` stays a ceiling on what the caller declares. With no
+    // label left for it, the server's default passes the question by, as it
+    // passes by a constrained decode that cannot spell "no value"; asked for,
+    // it is refused below.
+    let room = alphabet.len() > options.len();
+    let carried = setting != Undetermined::Off && (room || undetermined.asked(question));
     let answers = alphabet.take(options.len() + usize::from(carried)).ok_or_else(|| {
         Refusal::new(
             "alphabet_exhausted",
@@ -3057,7 +3065,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
         (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`): Qwen3.8-Flash-Next has no readouts.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
-        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` or on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
+        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate`, or `hidden` or `answer` on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `point` or `box` asked of the heads by name or on a `locate` by the vote where the loaded artifact's calibration does not admit its heads after a reasoning (`heads_uncalibrated_after_reasoning`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
         (status = 409, description = "The model that would serve the decision is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`).", body = crate::api::ApiError),
         (status = 503, description = "The engine is at capacity and the request was not admitted; or a model switch is under way (`model_switching`, with `Retry-After`); or the model was unloaded, while idle or on request, and loading it again failed (`model_load_failed`); or the server began to stop while the request waited for a switch or a load (`server_stopping`, with `Retry-After`).", body = crate::api::ApiError),
@@ -3092,7 +3100,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
                     },
                 },
                 "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "One more option, \"the evidence does not settle this\": hidden takes its share and never wins (the answer's undetermined), answer may win (a choice, number, scalar value or point of null), off is none. The server's default, hidden unless configured, when left out." },
-                "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Reason before each answer is read, at this effort: about a hundred tokens a question on Qwen4-35B-A3B and two hundred on the 27B, for an answer that needs an inference. none (the default) reads it at once." },
+                "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Reason before each answer is read, at this effort: about 120 tokens a question on Qwen4-35B-A3B and 220 on the 27B, for an answer that needs an inference. none (the default) reads it at once." },
                 "include_reasoning": { "type": "boolean", "description": "Return each reasoned answer's reasoning as its reasoning_content." },
             },
             "required": ["state", "questions"],
@@ -3213,7 +3221,7 @@ async fn serve(
     request: DecideRequest,
 ) -> Result<DecideResponse, Refusal> {
     let started = std::time::Instant::now();
-    let effort = refuse_thinking(server, &request)?;
+    let effort = read_thinking_fields(server, &request)?;
     // The tokenizer, for any constrained question's forced alphabet (GitHub
     // #242). A load with no real tokenizer answers `None` and the question
     // is refused, rather than forcing ids this server invented.
@@ -3402,7 +3410,7 @@ async fn serve(
     let _fan_out = place_reuse_boundaries(server, &evidence, &markers, &mut main_rendered);
     // GitHub #1002: and where each reasoned question's reasoning prompt is
     // kept, for the prompt its answer is read at, which begins with it.
-    let _reasoned = keep_reasoning_prompts(server, &mut main_rendered);
+    let _reasoning_prompts_kept = keep_reasoning_prompts(server, &mut main_rendered);
 
     let mut input_tokens = main_rendered
         .iter()
@@ -3492,7 +3500,7 @@ async fn serve(
         let reply = match replies[slot].take().expect("every question was asked") {
             Reply::ReasonedRows(rows, reasoning) => {
                 reasonings.insert(question.id.clone(), reasoning);
-                Reply::Rows(Ok(rows))
+                Reply::Rows(rows)
             }
             reply => reply,
         };
@@ -3542,9 +3550,10 @@ async fn serve(
     let answers = answers
         .into_iter()
         .map(|(id, answer)| {
+            // An error's reasoning is billed, and its text left out.
             let reasoning_content = reasonings
                 .remove(&id)
-                .filter(|_| request.include_reasoning)
+                .filter(|_| request.include_reasoning && !matches!(answer, Answer::Error { .. }))
                 .map(|reasoning| reasoning.text);
             (id, Answered { answer, reasoning_content })
         })
@@ -3804,33 +3813,26 @@ fn log_decision(
     );
 }
 
-/// Refuse a request that turned thinking on by any field but its
-/// `reasoning_effort`, in any of the shapes this server reads it in, and
-/// read the request's `reasoning_effort` (GitHub #1002): the effort its
-/// questions reason at unless one names its own.
+/// Read a request's thinking fields (GitHub #1002): the request's
+/// `reasoning_effort`, the effort its questions reason at unless one names
+/// its own, once the request is refused where it turned thinking on by any
+/// field but a `reasoning_effort`, in any of the shapes this server reads it
+/// in, or set an effort, its own or a question's, against them.
 ///
 /// Resolved rather than pattern-matched, so an effort inside
 /// `chat_template_kwargs` — which *implies* thinking (`thinking.rs`) — is
 /// caught by the same rule as the field that says so outright, and an
-/// `enable_thinking: false` beside an effort is the conflict chat
-/// completions refuses. The defaults handed in are the decision's own, not
-/// the server's: a request that mentioned nothing must resolve to
-/// thinking-off whatever `--model-enable-thinking` an operator set for chat.
-fn refuse_thinking(
+/// `enable_thinking: false` beside an effort, on the request or on a
+/// question, is the conflict chat completions refuses. The defaults handed
+/// in are the decision's own, not the server's: a request that mentioned
+/// nothing must resolve to thinking-off whatever `--model-enable-thinking`
+/// an operator set for chat.
+fn read_thinking_fields(
     server: &crate::Server,
     request: &DecideRequest,
 ) -> Result<Option<crate::thinking::ReasoningEffort>, Refusal> {
     use crate::thinking::{ThinkingError, ThinkingRequestFields};
-    let effort = match &request.reasoning_effort {
-        None | Some(JsonValue::Null) => None,
-        Some(JsonValue::String(text)) => Some(parse_effort(text, "the request")?),
-        Some(other) => {
-            return Err(Refusal::new(
-                "reasoning_effort_unknown",
-                format!("the request's `reasoning_effort` is {other}; {}", effort_values()),
-            ));
-        }
-    };
+    let effort = effort_field(request.reasoning_effort.as_ref(), "the request")?;
     let defaults = crate::thinking::ThinkingDefaults {
         enable_thinking: false,
         reasoning_effort: None,
@@ -3862,7 +3864,39 @@ fn refuse_thinking(
             "`enable_thinking` and `chat_template_kwargs` cannot turn thinking on for a decision, whose answer is read at one position; ask for a reasoned decision with `reasoning_effort`, which closes the reasoning before that position",
         ));
     }
+    // A question's own effort meets the request's other fields as the
+    // request's does: `enable_thinking: false` beside it is the same
+    // conflict.
+    for (id, question) in request.questions.entries() {
+        let whose = format!("question {id:?}");
+        if effort_field(question.reasoning_effort.as_ref(), &whose)?.is_none() {
+            continue;
+        }
+        if let Err(ThinkingError::Validation(message)) =
+            crate::thinking::resolve(fields(question.reasoning_effort.as_ref()), &defaults, &capabilities)
+        {
+            return Err(Refusal::new("malformed_request", format!("{whose}: {message}")));
+        }
+    }
     Ok(effort)
+}
+
+/// A `reasoning_effort` field as written, `whose` named in a refusal (GitHub
+/// #1002): absent or `null` names none, a string is read as an effort, and
+/// anything else is refused as an unknown one is
+/// (`reasoning_effort_unknown`).
+fn effort_field(
+    value: Option<&JsonValue>,
+    whose: &str,
+) -> Result<Option<crate::thinking::ReasoningEffort>, Refusal> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => parse_effort(text, whose).map(Some),
+        Some(other) => Err(Refusal::new(
+            "reasoning_effort_unknown",
+            format!("{whose} asks for reasoning_effort {other}; {}", effort_values()),
+        )),
+    }
 }
 
 /// The `reasoning_effort` values, as a refusal lists them.
@@ -3911,11 +3945,7 @@ fn reasoning_for(
     locate: Option<ignis_core::locate::LocateCalibration>,
 ) -> Result<Option<crate::thinking::ReasoningEffort>, Refusal> {
     use crate::thinking::ReasoningEffort;
-    let own = asked
-        .reasoning_effort
-        .as_deref()
-        .map(|text| parse_effort(text, &format!("question {id:?}")))
-        .transpose()?;
+    let own = effort_field(asked.reasoning_effort.as_ref(), &format!("question {id:?}"))?;
     let effort = match own.or(request) {
         None | Some(ReasoningEffort::None) => return Ok(None),
         Some(effort) => effort,
@@ -3984,13 +4014,13 @@ struct Rendered {
     /// A reasoned question's read (GitHub #1002): `input` is then the prompt
     /// its reasoning is written after, and this the rest. `None` for every
     /// question read as before.
-    reasoned: Option<Reasoned>,
+    reasoned: Option<ReadAfterReasoning>,
 }
 
 /// What a reasoned question is read with once it has reasoned (GitHub
 /// #1002): the decision it would be asked unreasoned, and the tokens that go
 /// between its reasoning and the position its answer is read at.
-struct Reasoned {
+struct ReadAfterReasoning {
     /// The question's unreasoned request: its answer tokens or its schedule,
     /// its decode parameters. Its prompt is replaced by the reasoning's.
     read: ignis_core::types::RequestInput,
@@ -4005,7 +4035,7 @@ struct Reasoned {
     think_end: TokenId,
 }
 
-impl Reasoned {
+impl ReadAfterReasoning {
     /// The request this question is read with after its reasoning, `asked`
     /// the prompt it was written after and `written` what the model wrote,
     /// `closed` when it closed the reasoning itself: that prompt, the
@@ -4170,7 +4200,7 @@ async fn render(
                     // heads are read after a reasoning, at the same scaffold
                     // — and a question answered here reasons for nothing.
                     return match (question.reasoning, &read.answered) {
-                        (Some(effort), None) => reasoned(server, &messages, question, effort, read, reasoning_structure).await,
+                        (Some(effort), None) => render_reasoned(server, &messages, question, effort, read, reasoning_structure).await,
                         _ => Ok(read),
                     };
                 }
@@ -4180,7 +4210,7 @@ async fn render(
     let read = Rendered { input, model, prompt_tokens, media, grid: None, part_ends, answered: None, reasoned: None };
     match question.reasoning {
         None => Ok(read),
-        Some(effort) => reasoned(server, &messages, question, effort, read, reasoning_structure).await,
+        Some(effort) => render_reasoned(server, &messages, question, effort, read, reasoning_structure).await,
     }
 }
 
@@ -4192,7 +4222,7 @@ async fn render(
 /// what follows it (`reasoning_effort_unsupported`), and when the prompt
 /// with a reasoning at its limit, its close and the answer's opening would
 /// not fit the context (`context_exceeded`).
-async fn reasoned(
+async fn render_reasoned(
     server: &crate::Server,
     messages: &[ChatMessage],
     question: &PreparedQuestion,
@@ -4263,7 +4293,7 @@ async fn reasoned(
         ));
     }
     let grid = read.grid;
-    let read = Reasoned { read: read.input, opening, close, think_end };
+    let read = ReadAfterReasoning { read: read.input, opening, close, think_end };
     Ok(Rendered { input, model, prompt_tokens, media, grid, part_ends, answered: None, reasoned: Some(read) })
 }
 
@@ -4551,7 +4581,7 @@ async fn render_locate(
     // its baseline is the one every vote over the state reads.
     if let (Some(effort), None) = (question.reasoning, &prompt.ready.answered) {
         prompt.ready =
-            reasoned(server, &prompt.messages, question, effort, prompt.ready, crate::api::Structure::Tokens).await?;
+            render_reasoned(server, &prompt.messages, question, effort, prompt.ready, crate::api::Structure::Tokens).await?;
     }
     Ok((prompt.ready, LocatePlan { kind, keys: prompt.keys, values: prompt.values, baseline }))
 }
@@ -4745,12 +4775,13 @@ enum Collect<'a> {
 /// What one asked prompt came back with.
 enum Reply {
     Answer(Answer),
-    /// GitHub #1002: an answer read after a reasoning, and what it reasoned.
+    /// GitHub #1002: an answer read after a reasoning, and what it reasoned:
+    /// an error too, whose reasoning was written and is billed all the same.
     Reasoned(Answer, Reasoning),
     Rows(Result<ignis_core::pointing::AttentionScores, Answer>),
-    /// GitHub #1003: a vote's rows read after a reasoning, and what it
-    /// reasoned.
-    ReasonedRows(ignis_core::pointing::AttentionScores, Reasoning),
+    /// GitHub #1003: a vote's rows read after a reasoning, or the failure that
+    /// stands in for them, and what it reasoned.
+    ReasonedRows(Result<ignis_core::pointing::AttentionScores, Answer>, Reasoning),
 }
 
 /// What a reasoned question reasoned (GitHub #1002).
@@ -4769,8 +4800,9 @@ struct Reasoning {
 enum Wrote {
     /// The engine had no room for it, and nothing was spent.
     Full,
-    /// It did not end: the question's answer is this error.
-    Failed(Answer),
+    /// It did not end: the question's answer is this error, after the
+    /// tokens the model had written by then.
+    Failed { answer: Answer, written: u32 },
     /// The tokens the model wrote, and whether it closed the reasoning
     /// itself, its `</think>` last; a reasoning that reached its limit or
     /// ended any other way is closed for it.
@@ -4784,6 +4816,17 @@ impl Reply {
         match collect {
             Collect::Answer(_) | Collect::Step(_) => Self::Answer(failure),
             Collect::Rows => Self::Rows(Err(failure)),
+        }
+    }
+
+    /// This reply, carrying what its question reasoned before it (GitHub
+    /// #1002): whatever was read after the reasoning, an error included, as
+    /// the model wrote the reasoning either way.
+    fn carrying(self, reasoning: Option<Reasoning>) -> Self {
+        match (self, reasoning) {
+            (Self::Answer(answer), Some(reasoning)) => Self::Reasoned(answer, reasoning),
+            (Self::Rows(rows), Some(reasoning)) => Self::ReasonedRows(rows, reasoning),
+            (reply, _) => reply,
         }
     }
 }
@@ -4815,30 +4858,37 @@ async fn ask(
     // request of its own that holds a lane while it writes, and is then read
     // as it would be unreasoned, at the position after the reasoning's close
     // and the answer's opening — a prompt that begins with the reasoning's,
-    // whose state it claims.
+    // whose state it claims. It is held to one request timeout, counted from
+    // when it is asked, across the two; any other question to the timeout
+    // counted from its submission.
+    let asked = crate::deadline::after(server.live().request_timeout);
     let mut reasoning = None;
     let submitted = match &ready.reasoned {
         None => engine.submit_with_media(ready.input.clone(), class, ready.media).await,
         Some(plan) => {
-            let (tokens, closed) = match reason(server, &engine, &ready.input, plan.think_end, class, ready.media).await {
+            let (tokens, closed) = match write_reasoning(&engine, &ready.input, plan.think_end, class, ready.media, asked).await {
                 Wrote::Full => return Attempt::Full(ready),
-                Wrote::Failed(answer) => return Attempt::Answered(Reply::failed(collect, answer)),
+                Wrote::Failed { answer, written } => {
+                    let wrote = (written > 0).then(|| Reasoning { written, fed: 0, text: String::new() });
+                    return Attempt::Answered(Reply::failed(collect, answer).carrying(wrote));
+                }
                 Wrote::Done { tokens, closed } => (tokens, closed),
+            };
+            let text = tokens.iter().copied().filter(|&token| token != plan.think_end).collect::<Vec<_>>();
+            let mut wrote = Reasoning {
+                written: u32::try_from(tokens.len()).unwrap_or(u32::MAX),
+                fed: 0,
+                text: server.active().template.render_tokens(&text).trim().to_owned(),
             };
             let Some((input, fed)) = plan.read_after(&ready.input, &tokens, closed) else {
                 return Attempt::Answered(Reply::failed(
                     collect,
                     failed("prompt_not_extendable", "the reasoning's prompt ends inside an image, which leaves no position for the reasoning to continue from".to_owned()),
-                ));
+                ).carrying(Some(wrote)));
             };
-            let text = tokens.iter().copied().filter(|&token| token != plan.think_end).collect::<Vec<_>>();
-            reasoning = Some(Reasoning {
-                written: u32::try_from(tokens.len()).unwrap_or(u32::MAX),
-                fed,
-                text: server.active().template.render_tokens(&text).trim().to_owned(),
-            });
-            let deadline = crate::deadline::after(server.live().request_timeout);
-            submit_admitted(&engine, input, class, ready.media, deadline).await
+            wrote.fed = fed;
+            reasoning = Some(wrote);
+            submit_admitted(&engine, input, class, ready.media, asked).await
         }
     };
     let (id, mut events) = match submitted {
@@ -4846,18 +4896,21 @@ async fn ask(
         // Not an answer. The engine is saying "not now", and a fan-out's
         // own siblings are the likeliest reason.
         Err(ignis_core::SubmitError::Full) if reasoning.is_none() => return Attempt::Full(ready),
-        Err(ignis_core::SubmitError::Full) => return Attempt::Answered(Reply::failed(collect, engine_full())),
+        // A read never submitted fed nothing after its reasoning.
+        Err(ignis_core::SubmitError::Full) => {
+            let wrote = reasoning.map(|wrote| Reasoning { fed: 0, ..wrote });
+            return Attempt::Answered(Reply::failed(collect, engine_full()).carrying(wrote));
+        }
         Err(error) => {
-            return Attempt::Answered(Reply::failed(collect, failed("submit_failed", format!("{error:?}"))));
+            let wrote = reasoning.map(|wrote| Reasoning { fed: 0, ..wrote });
+            return Attempt::Answered(Reply::failed(collect, failed("submit_failed", format!("{error:?}"))).carrying(wrote));
         }
     };
-    // An answer, or rows, read after a reasoning carry it; an error, nothing.
-    let reply = move |reply: Reply| match (reply, reasoning) {
-        (Reply::Answer(answer), Some(reasoning)) if !matches!(answer, Answer::Error { .. }) => {
-            Reply::Reasoned(answer, reasoning)
-        }
-        (Reply::Rows(Ok(rows)), Some(reasoning)) => Reply::ReasonedRows(rows, reasoning),
-        (reply, _) => reply,
+    // What was read after a reasoning carries it, an error too.
+    let reply = move |reply: Reply| reply.carrying(reasoning);
+    let timeout = match ready.reasoned {
+        Some(_) => crate::deadline::left(asked),
+        None => server.live().request_timeout,
     };
     // The engine keeps working on a request whose caller has gone until it
     // is told otherwise, and a fan-out is twenty of them.
@@ -4871,7 +4924,7 @@ async fn ask(
         Collect::Answer(question) | Collect::Step(question) => question,
         Collect::Rows => {
             return Attempt::Answered(reply(Reply::Rows(
-                match crate::engine::collect_attention(&mut events, server.live().request_timeout).await {
+                match crate::engine::collect_attention(&mut events, timeout).await {
                     Ok(Some(attention)) => {
                         guard.completed();
                         Ok(attention)
@@ -4894,7 +4947,7 @@ async fn ask(
     if let (Some(_), Some(grid)) = (question.head, ready.grid) {
         let pixels = ready.media.and_then(|stats| stats.source_pixels);
         return Attempt::Answered(reply(Reply::Answer(
-            match crate::engine::collect_attention(&mut events, server.live().request_timeout).await {
+            match crate::engine::collect_attention(&mut events, timeout).await {
                 Ok(Some(attention)) => {
                     guard.completed();
                     if let Some(metrics) = &server.metrics {
@@ -4925,7 +4978,7 @@ async fn ask(
     if question.kind.is_constrained() {
         let pixels = ready.media.and_then(|stats| stats.source_pixels);
         return Attempt::Answered(reply(Reply::Answer(
-            match crate::engine::collect_draws(&mut events, server.live().request_timeout).await {
+            match crate::engine::collect_draws(&mut events, timeout).await {
                 Ok(drawn) => {
                     guard.completed();
                     if let Some(metrics) = &server.metrics {
@@ -4942,7 +4995,7 @@ async fn ask(
         )));
     }
     Attempt::Answered(reply(Reply::Answer(
-        match crate::engine::collect_readout(&mut events, server.live().request_timeout).await {
+        match crate::engine::collect_readout(&mut events, timeout).await {
             Ok(readout) => {
                 guard.completed();
                 // GitHub #241. Here rather than in `serve` because this is
@@ -4963,24 +5016,24 @@ async fn ask(
 /// Write a reasoned question's reasoning (GitHub #1002): `input`, the prompt
 /// it is written after, submitted as a request that generates, read until
 /// the model writes `think_end` — and released there — or the request ends,
-/// at its limit or on the model's end of turn.
-async fn reason(
-    server: &crate::Server,
+/// at its limit or on the model's end of turn, by `deadline`, the question's.
+async fn write_reasoning(
     engine: &crate::engine::Engine,
     input: &ignis_core::types::RequestInput,
     think_end: TokenId,
     class: ignis_core::types::RequestClass,
     media: Option<crate::media::MediaStats>,
+    deadline: tokio::time::Instant,
 ) -> Wrote {
     use ignis_core::types::{FinishReason, SchedEvent};
     let (id, mut events) = match engine.submit_with_media(input.clone(), class, media).await {
         Ok(pair) => pair,
         Err(ignis_core::SubmitError::Full) => return Wrote::Full,
-        Err(error) => return Wrote::Failed(failed("submit_failed", format!("{error:?}"))),
+        Err(error) => return Wrote::Failed { answer: failed("submit_failed", format!("{error:?}")), written: 0 },
     };
     let mut guard = crate::api::CancelOnDrop::new(engine.clone(), id);
-    let deadline = crate::deadline::after(server.live().request_timeout);
     let mut tokens = Vec::new();
+    let written = |tokens: &Vec<TokenId>| u32::try_from(tokens.len()).unwrap_or(u32::MAX);
     loop {
         match tokio::time::timeout_at(deadline, events.recv()).await {
             Ok(Some(SchedEvent::Token { token, .. })) => {
@@ -4992,7 +5045,8 @@ async fn reason(
             }
             Ok(Some(SchedEvent::Done { reason: FinishReason::Error, .. })) | Ok(None) => {
                 guard.completed();
-                return Wrote::Failed(failed("engine_gave_up", "the engine dropped this question's reasoning before it ended".to_owned()));
+                let answer = failed("engine_gave_up", "the engine dropped this question's reasoning before it ended".to_owned());
+                return Wrote::Failed { answer, written: written(&tokens) };
             }
             Ok(Some(SchedEvent::Done { .. })) => {
                 guard.completed();
@@ -5001,7 +5055,8 @@ async fn reason(
             Ok(Some(_)) => {}
             Err(_) => {
                 guard.timed_out();
-                return Wrote::Failed(failed("not_completed", "the engine did not end this question's reasoning in time".to_owned()));
+                let answer = failed("not_completed", "the engine did not end this question's reasoning in time".to_owned());
+                return Wrote::Failed { answer, written: written(&tokens) };
             }
         }
     }

@@ -340,6 +340,53 @@ async fn a_reasoned_constrained_decode_offers_no_value_after_the_reasoning() {
     }
 }
 
+// ── one deadline, and a reasoning billed whatever its read ───────────────
+
+/// A reasoned question is held to one request timeout, counted from when it
+/// is asked, across its reasoning and its read (`docs/user/api/deadlines.md`),
+/// and a read that fails after its reasoning still bills the reasoning the
+/// model wrote. Here the model thread is held at a gate for most of the
+/// timeout in the reasoning's first round and again in the read's: either
+/// half fits the timeout, both do not, and the read is answered
+/// `not_completed` with the reasoning's tokens in the usage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reasoned_question_is_held_to_one_deadline_and_a_read_that_fails_still_bills_its_reasoning() {
+    use std::time::Duration;
+    let compute = Arc::new(MockCompute::new());
+    let reasoning = encode("count them</think>");
+    compute.script(0, &reasoning);
+    let (gated, gate) = ignis_core::mock::GatedCompute::new(compute as Arc<dyn ignis_core::Compute>);
+    let scheduler = ConcreteScheduler::with_config(
+        SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },
+        gated.clone() as Arc<dyn ignis_core::Compute>,
+    );
+    let (timeout, held) = (Duration::from_secs(2), Duration::from_millis(1300));
+    let app = Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate))
+        .with_decide(decide_group())
+        .with_request_timeout(timeout)
+        .app();
+    // The reasoning is request 0 and the read request 1, whose second digit
+    // is its first decode round.
+    gated.arm_at(0, 0);
+    let holder = std::thread::spawn(move || {
+        gate.wait_entered();
+        std::thread::sleep(held);
+        gated.arm_at(1, 0);
+        gate.release();
+        gate.wait_entered();
+        std::thread::sleep(held);
+        gate.release();
+    });
+    let body = r#"{"state":"Three boxes and a crate.","reasoning_effort":"low","questions":{"n":{"type":"number","instructions":"How many boxes?","digits":2}}}"#;
+    let (status, response) = decide(&app, body).await;
+    holder.join().expect("the gate's holder");
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["answers"]["n"]["code"], "not_completed", "the two halves passed one timeout: {response}");
+    let usage = &response["usage"];
+    assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], reasoning.len(), "the reasoning is billed: {usage}");
+    assert_eq!(usage["output_tokens"], reasoning.len(), "and nothing else was written: {usage}");
+}
+
 // ── the read claims the reasoning's prompt ───────────────────────────────
 
 /// The read's prompt begins with the reasoning's, which is kept for it until
@@ -366,9 +413,10 @@ async fn the_read_claims_the_reasoning_prompt_and_prefills_only_what_follows_it(
 // ── what is refused ──────────────────────────────────────────────────────
 
 /// What a reasoned decision cannot be asked, each refused by its code
-/// before anything is prefilled: an effort this endpoint does not know, on
-/// the request or a question; an effort beside `enable_thinking: false`; one
-/// whose reasoning at its limit would pass the context.
+/// before anything is prefilled: an effort this endpoint does not know, or
+/// one that is not a string, on the request or a question; an effort beside
+/// `enable_thinking: false`, the request's or a question's; one whose
+/// reasoning at its limit would pass the context.
 #[tokio::test]
 async fn what_a_reasoned_decision_cannot_be_asked_is_refused_by_its_code() {
     let noul = r#""q":{"type":"noul","instructions":"Is it urgent?"}"#;
@@ -380,7 +428,17 @@ async fn what_a_reasoned_decision_cannot_be_asked_is_refused_by_its_code() {
             None,
             r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"Is it urgent?","reasoning_effort":"deep"}}}"#.to_owned(),
         ),
+        (
+            "reasoning_effort_unknown",
+            None,
+            r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"Is it urgent?","reasoning_effort":3}}}"#.to_owned(),
+        ),
         ("malformed_request", None, format!(r#"{{"state":"s","enable_thinking":false,"reasoning_effort":"low","questions":{{{noul}}}}}"#)),
+        (
+            "malformed_request",
+            None,
+            r#"{"state":"s","enable_thinking":false,"questions":{"q":{"type":"noul","instructions":"Is it urgent?","reasoning_effort":"low"}}}"#.to_owned(),
+        ),
         ("context_exceeded", Some(u32::MAX / 2), format!(r#"{{"state":"s","reasoning_effort":"low","questions":{{{noul}}}}}"#)),
     ] {
         let compute = Arc::new(MockCompute::new());

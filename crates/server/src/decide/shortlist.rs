@@ -494,7 +494,7 @@ fn rows_of(reply: Reply) -> Result<AttentionScores, Answer> {
     match reply {
         Reply::Rows(rows) => rows,
         // A window's reading is never reasoned (GitHub #1003).
-        Reply::ReasonedRows(rows, _) => Ok(rows),
+        Reply::ReasonedRows(rows, _) => rows,
         Reply::Answer(answer) | Reply::Reasoned(answer, _) => Err(answer),
     }
 }
@@ -814,7 +814,7 @@ pub(super) async fn answer_all(
     }
     // GitHub #1003: a reasoned step's read claims its reasoning's prompt,
     // kept until every step is answered.
-    let _reasoned: Vec<_> =
+    let _reasoning_prompts_kept: Vec<_> =
         lasts.iter_mut().flatten().filter_map(|last| keep_reasoning_prompts(server, &mut last.prompts)).collect();
     // Every question's plain `choice` first — each keeps its candidates'
     // text — then its "none" variant and its yes/no, which claim it.
@@ -857,10 +857,9 @@ pub(super) async fn answer_all(
             (None, Some(last)) => assemble(&mut question, &last, &replies, index, scale[index]),
             (None, None) => failed("not_completed", "this `locate`'s last request was never asked".to_owned()),
         };
-        let reasoning = match answer {
-            Answer::Error { .. } => None,
-            _ => reasoning_of(&mut reasonings, index),
-        };
+        // GitHub #1002: an answer that is an error is billed what its steps
+        // reasoned, as any question's is.
+        let reasoning = reasoning_of(&mut reasonings, index);
         let summary = Summary {
             kind: question.kind,
             compression: question.compression,
@@ -981,7 +980,8 @@ pub(super) struct Summary {
     pub(super) tokens: u32,
     /// What its last request reasoned (GitHub #1003): every step's tokens,
     /// and the text its plain `choice` — the one that names the segment —
-    /// wrote. `None` unasked, and for an answer that is an error.
+    /// wrote. `None` unasked; an answer that is an error carries it too, its
+    /// tokens billed and its text left out.
     pub(super) reasoning: Option<Reasoning>,
 }
 

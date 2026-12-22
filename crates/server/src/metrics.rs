@@ -1954,7 +1954,7 @@ impl Metrics {
             self.answer_mass.render(
                 &mut out,
                 "ignis_decision_answer_mass",
-                "Share of the next-token distribution held by a decision's declared options.",
+                "Share of the next-token distribution held by the answers a decision offered: its declared options, and the undetermined option where it carries one.",
             );
         }
         // GitHub #278: absent until the first `locate`, for the decision
