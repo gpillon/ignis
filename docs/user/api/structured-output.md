@@ -613,6 +613,11 @@ request, greedy) a JSON answer held to a strict schema writes at 0.94 of the
 speed of the same request free with the MTP head and 0.73 with DFlash2, and
 at 1.02 and 0.98 beside three other requests, which keep their drafts:
 [the measurement](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md).
+A strict tool's call held there, with the MTP head, writes at 1.00 of the
+same call free beside three other requests, the same text in the same verify
+rounds, and every call of the 27B's agent corpus held on both files, with
+either drafter, is valid:
+[the measurement](../../findings/2026-12-22-qwen4-35b-a3b-holds-a-tools-call-between-its-two-call-tokens.md).
 
 ## What it costs
 

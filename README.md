@@ -97,8 +97,8 @@ experts that do not fit in VRAM stream from host RAM
 structured output, strict tools and every `/v1/decide` question run on it.
 From 0.12.2 Qwen4-35B-A3B serves structured output and strict tools too, a
 JSON answer held to its schema at 0.94 of the speed of the same request free
-with its MTP head, and answers `/v1/decide` except `locate` and the attention
-heads. The 27B's NVFP4 loads on a single Blackwell card, an
+with its MTP head and a held tool call at 1.00 of a free one beside other
+requests, and answers `/v1/decide` except `locate` and the attention heads. The 27B's NVFP4 loads on a single Blackwell card, an
 **RTX 5090** or an **RTX PRO 6000**, and on the 5090 writes a JSON answer at
 794 tok/s on one lane and eight of them at once at 2,144.
 
