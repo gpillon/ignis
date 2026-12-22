@@ -7,6 +7,13 @@
 //! Its own binary, like `decide_request_log.rs`: tracing caches a callsite's
 //! interest process-wide, so a test running beside this one without a
 //! subscriber can switch the events off before it captures them.
+//!
+//! GitHub #1003: a `locate` asked with an effort reasons before its last
+//! `choice` only, so the candidates its line names are the ones it has
+//! without one.
+
+#[path = "support/reasoning_template.rs"]
+mod reasoning_template;
 
 use std::sync::Arc;
 
@@ -96,6 +103,11 @@ impl TemplateProvider for LocatingTemplate {
 }
 
 fn app() -> axum::Router {
+    server(Box::new(LocatingTemplate)).app()
+}
+
+/// A load the `locate` table knows, over `template`.
+fn server(template: Box<dyn TemplateProvider>) -> Server {
     let served = ignis_core::locate::calibrated_artifacts().next().expect("a calibrated artifact");
     let compute = Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity {
         artifact: served,
@@ -105,7 +117,7 @@ fn app() -> axum::Router {
         SchedulerConfig { model: "test-model".into(), ..SchedulerConfig::default() },
         compute,
     );
-    Server::new(Engine::new(Box::new(scheduler)), Box::new(LocatingTemplate)).app()
+    Server::new(Engine::new(Box::new(scheduler)), template)
 }
 
 async fn decide(app: &axum::Router, body: &str) -> (u16, Value) {
@@ -173,4 +185,37 @@ async fn a_folded_locate_logs_what_it_read_and_what_it_found() {
     assert!((found - (1.0 - p_none + p_yes) / 2.0).abs() < 1e-9, "{line}");
     assert_eq!(response["answers"]["q"]["found"].as_f64(), Some(found));
     assert!(line["input_tokens"].as_u64().is_some_and(|tokens| tokens > 0), "{line}");
+}
+
+/// The same folded `locate` asked with and without an effort, over a
+/// template that reasons, logs the same candidates at every `choice`: the
+/// heads' readings and the fold's first `choice` are not reasoned, and the
+/// last `choice` reasons over what they kept.
+#[tokio::test]
+async fn a_reasoned_locate_logs_the_candidates_it_has_without_an_effort() {
+    let sink = Arc::new(MemorySink::new());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone())),
+    );
+    for effort in ["none", "low"] {
+        let app = server(Box::new(reasoning_template::ReasoningTemplate))
+            .with_decide(ignis_server::config::schema::DecideGroup {
+                thinking_budget: 3,
+                ..ignis_server::config::schema::DecideGroup::default()
+            })
+            .app();
+        let body = format!(
+            r#"{{"state":{},"reasoning_effort":"{effort}","questions":{{"q":{{"type":"locate","instructions":"which pod failed on node3"}}}}}}"#,
+            log()
+        );
+        let (status, response) = decide(&app, &body).await;
+        assert_eq!(status, 200, "{effort}: {response}");
+        let reasoned = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64();
+        assert_eq!(reasoned.is_some_and(|tokens| tokens > 0), effort == "low", "{effort}: {response}");
+    }
+    let lines = located(&sink);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let candidates: Vec<&str> = lines.iter().map(|line| line["candidates"].as_str().expect("candidates")).collect();
+    assert_eq!(candidates[0].split(';').count(), 2, "both choices of a fold's two levels: {lines:?}");
+    assert_eq!(candidates[0], candidates[1], "the same candidates reasoned or not: {lines:?}");
 }

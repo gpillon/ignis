@@ -12,6 +12,13 @@
 //! question reasons on its own; the usage counts the reasoning and the text
 //! comes back when asked. The bodies are raw JSON text, whose key order is
 //! an input.
+//!
+//! GitHub #1003: a `locate` by the shortlist reasons before its last
+//! labelled `choice` and not before its narrowing; the attention heads — a
+//! head `point` or `box`, a vote — are read after a reasoning where the
+//! load's calibration admits them, and otherwise a `point` with no `method`
+//! takes the chain and the rest are refused. Both outcomes are held here, on
+//! a load whose calibration says each.
 
 use std::sync::Arc;
 
@@ -325,12 +332,10 @@ async fn the_read_claims_the_reasoning_prompt_and_prefills_only_what_follows_it(
 /// What a reasoned decision cannot be asked, each refused by its code
 /// before anything is prefilled: an effort this endpoint does not know, on
 /// the request or a question; an effort beside `enable_thinking: false`; one
-/// on a `locate`, or reaching one from the request; one whose reasoning at
-/// its limit would pass the context.
+/// whose reasoning at its limit would pass the context.
 #[tokio::test]
 async fn what_a_reasoned_decision_cannot_be_asked_is_refused_by_its_code() {
     let noul = r#""q":{"type":"noul","instructions":"Is it urgent?"}"#;
-    let locate = r#""where":{"type":"locate","instructions":"Which line says it failed?"}"#;
     for (code, limit, body) in [
         ("reasoning_effort_unknown", None, format!(r#"{{"state":"s","reasoning_effort":"deep","questions":{{{noul}}}}}"#)),
         ("reasoning_effort_unknown", None, format!(r#"{{"state":"s","reasoning_effort":3,"questions":{{{noul}}}}}"#)),
@@ -340,12 +345,6 @@ async fn what_a_reasoned_decision_cannot_be_asked_is_refused_by_its_code() {
             r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"Is it urgent?","reasoning_effort":"deep"}}}"#.to_owned(),
         ),
         ("malformed_request", None, format!(r#"{{"state":"s","enable_thinking":false,"reasoning_effort":"low","questions":{{{noul}}}}}"#)),
-        (
-            "reasoning_not_served",
-            None,
-            r#"{"state":"a\nit failed","questions":{"where":{"type":"locate","instructions":"Which line says it failed?","reasoning_effort":"low"}}}"#.to_owned(),
-        ),
-        ("reasoning_not_served", None, format!(r#"{{"state":"a\nit failed","reasoning_effort":"low","questions":{{{locate}}}}}"#)),
         ("context_exceeded", Some(u32::MAX / 2), format!(r#"{{"state":"s","reasoning_effort":"low","questions":{{{noul}}}}}"#)),
     ] {
         let compute = Arc::new(MockCompute::new());
@@ -359,25 +358,208 @@ async fn what_a_reasoned_decision_cannot_be_asked_is_refused_by_its_code() {
     }
 }
 
-/// A `point` the load's calibrated heads answer refuses an effort, naming
-/// the chain it could be asked by instead, and the same `point` by the
-/// chain reasons.
-#[tokio::test]
-async fn a_point_answered_by_the_heads_refuses_an_effort_and_one_by_the_chain_reasons() {
-    let served = ignis_core::pointing::calibrated_artifacts().next().expect("a calibrated artifact");
-    let identity = ignis_core::BlobIdentity { artifact: served, ..ignis_core::BlobIdentity::UNSET };
-    let compute = Arc::new(MockCompute::with_blob_identity(identity));
-    let app = server(compute.clone()).app();
-    let body = r#"{"state":"s","reasoning_effort":"low","questions":{"p":{"type":"point","instructions":"The red circle."}}}"#;
-    let (status, response) = decide(&app, body).await;
-    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("reasoning_not_served")), "{response}");
-    assert!(response["error"]["message"].as_str().is_some_and(|m| m.contains("\"method\": \"chain\"")), "{response}");
-    assert!(compute.prefill_calls().is_empty());
+// ── the heads after a reasoning (GitHub #1003) ──────────────────────────
 
-    let chain = r#"{"state":"s","reasoning_effort":"low","questions":{"p":{"type":"point","method":"chain","instructions":"The red circle."}}}"#;
-    let (status, response) = decide(&app, chain).await;
-    // A text state has no image to point at: the chain's own answer, after
-    // its reasoning.
+/// A mock whose backend reports the served artifact's hash, so the server's
+/// own lookups find its pointing and its `locate` calibrations.
+fn calibrated_compute() -> Arc<MockCompute> {
+    let served = ignis_core::pointing::calibrated_artifacts().next().expect("a calibrated artifact");
+    Arc::new(MockCompute::with_blob_identity(ignis_core::BlobIdentity { artifact: served, ..ignis_core::BlobIdentity::UNSET }))
+}
+
+/// A calibrated load that takes images, its reasonings limited to three
+/// tokens (a scripted one is `ok</think>`), whose calibration admits its heads after a reasoning — the
+/// pointing head and set for a `point` and a `box`, and the vote — or not.
+fn heads(compute: Arc<MockCompute>, admitted: bool) -> Server {
+    use crate::support::media::processor;
+    use ignis_server::media::{MediaAcquirer, MediaPolicy};
+    let limits = ignis_artifact::vision::ProcessorOptions {
+        min_pixels: 32 * 32,
+        max_pixels: 1 << 20,
+        max_encoded_media_bytes: 1 << 20,
+        max_decoded_pixels: 1 << 20,
+        max_raw_patches: 1 << 16,
+        max_vision_tokens: 1 << 14,
+    };
+    let server = limited(compute, 3)
+        .with_request_timeout(std::time::Duration::from_secs(10))
+        .with_media(Arc::new(MediaAcquirer::new(Arc::new(processor(limits.clone())), limits, MediaPolicy::new(false, 1 << 20))));
+    server.update_active(|model| {
+        model.calibration = model.calibration.map(|calibration| ignis_core::pointing::Calibration {
+            point_after_reasoning: admitted,
+            box_after_reasoning: admitted,
+            ..calibration
+        });
+        model.locate = model
+            .locate
+            .map(|calibration| ignis_core::locate::LocateCalibration { vote_after_reasoning: admitted, ..calibration });
+    });
+    assert!(server.active().calibration.is_some() && server.active().locate.is_some(), "the served hash is calibrated");
+    server
+}
+
+/// `questions` over a 640x360 image, at `effort`, the reasoning's text asked
+/// for.
+fn over_image(questions: &str, effort: &str) -> String {
+    use crate::support::media::{data_uri, png};
+    format!(
+        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],"reasoning_effort":"{effort}","include_reasoning":true,"questions":{{{questions}}}}}"#,
+        data_uri(&png(640, 360))
+    )
+}
+
+/// The attention readout `request` asked for at its prefill's last chunk.
+fn attention(compute: &MockCompute, request: u64) -> Option<ignis_core::pointing::AttentionQuery> {
+    compute.prefill_calls().into_iter().flatten().filter(|job| job.request == request).last().and_then(|job| job.attention)
+}
+
+const VOTE: &str = r#"{"state":"the queue drained\nthe disk filled up\nthe pod restarted","reasoning_effort":"low","questions":{"v":{"type":"locate","instructions":"Which line says the disk is full?","method":"vote","compression":"none"}}}"#;
+
+/// Where the calibration does not admit the heads after a reasoning: a
+/// `point` with no `method` is answered by the digit chain after its
+/// reasoning — the heads' answer without one — and a `point` or a `box`
+/// asked of the heads by name, and a vote, refuse the effort by their own
+/// code, naming what they can be asked by instead, before any prefill.
+#[tokio::test]
+async fn where_the_heads_are_not_admitted_after_a_reasoning_a_point_takes_the_chain_and_the_rest_are_refused() {
+    let point = r#""p":{"type":"point","instructions":"The blue button."}"#;
+    let compute = calibrated_compute();
+    let reasoning = encode("ok</think>");
+    compute.script(0, &reasoning);
+    let server = heads(compute.clone(), false);
+    let (status, response) = decide(&server.app(), &over_image(point, "low")).await;
     assert_eq!(status, 200, "{response}");
-    assert!(generated(&compute, 0), "the chain point reasoned first: {response}");
+    assert_eq!(response["answers"]["p"]["method"], "chain", "{response}");
+    assert_eq!(response["answers"]["p"]["reasoning_content"], "ok", "{response}");
+    assert!(generated(&compute, 0), "it reasoned first");
+    assert!(attention(&compute, 1).is_none(), "and its read reads no heads");
+
+    let compute = calibrated_compute();
+    let (status, response) = decide(&heads(compute, false).app(), &over_image(point, "none")).await;
+    assert_eq!((status, &response["answers"]["p"]["method"]), (200, &JsonValue::from("head")), "unreasoned, the heads': {response}");
+
+    for (body, instead) in [
+        (over_image(r#""p":{"type":"point","instructions":"The blue button.","method":"head"}"#, "low"), "\"method\": \"chain\""),
+        (over_image(r#""b":{"type":"box","instructions":"The blue button.","method":"head"}"#, "low"), "\"method\": \"chain\""),
+        (VOTE.to_owned(), "\"method\": \"shortlist\""),
+    ] {
+        let compute = calibrated_compute();
+        let (status, response) = decide(&heads(compute.clone(), false).app(), &body).await;
+        assert_eq!((status, response["error"]["code"].as_str()), (422, Some("heads_uncalibrated_after_reasoning")), "{response}");
+        assert!(response["error"]["message"].as_str().is_some_and(|m| m.contains(instead)), "{response}");
+        assert!(compute.prefill_calls().is_empty(), "and cost no prefill");
+    }
+}
+
+/// Where the calibration admits the heads after a reasoning, a `point` with
+/// no `method` and a `box` asked of the heads reason first and are read by
+/// the heads at the position after the reasoning, its close and the answer's
+/// forced opening — over the image's keys — generating nothing more; the
+/// reasoning's tokens are in the usage and its text in the answer.
+#[tokio::test]
+async fn where_the_heads_are_admitted_after_a_reasoning_they_are_read_after_it() {
+    for (kind, method) in [("point", ""), ("box", r#","method":"head""#)] {
+        let compute = calibrated_compute();
+        let reasoning = encode("ok</think>");
+        compute.script(0, &reasoning);
+        let questions = format!(r#""q":{{"type":"{kind}","instructions":"The blue button."{method}}}"#);
+        let (status, response) = decide(&heads(compute.clone(), true).app(), &over_image(&questions, "low")).await;
+        assert_eq!(status, 200, "{kind}: {response}");
+        let answer = &response["answers"]["q"];
+        assert_eq!((&answer["type"], &answer["method"]), (&JsonValue::from(kind), &JsonValue::from("head")), "{response}");
+        assert_eq!(answer["reasoning_content"], "ok", "{response}");
+
+        assert!(generated(&compute, 0), "{kind}: the reasoning holds a lane");
+        assert!(attention(&compute, 0).is_none(), "{kind}: and reads no heads");
+        let read = attention(&compute, 1).unwrap_or_else(|| panic!("{kind}: the read reads the heads"));
+        let jobs: Vec<_> = compute.prefill_calls().into_iter().flatten().filter(|job| job.request == 1).collect();
+        let item = &jobs.last().and_then(|job| job.multimodal.clone()).expect("an image prompt").media[0];
+        assert_eq!(
+            (read.key_begin as usize, read.key_count as usize),
+            (item.token_span.begin, item.token_span.count),
+            "{kind}: over the image's placeholders"
+        );
+        assert!(!generated(&compute, 1), "{kind}: the read generates nothing");
+        let asked = prompt(&compute, 0);
+        let (start, tail) = prefilled(&compute, 1);
+        let whole = joined(&[&asked, &reasoning, &[OPENING], &encode(r#"{"x":"#)]);
+        assert_eq!(&whole[start as usize..], &tail[..], "{kind}: read after the reasoning, at the point's opening");
+        let usage = &response["usage"];
+        assert_eq!(usage["output_tokens"], reasoning.len(), "{kind}: {usage}");
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], reasoning.len(), "{kind}: {usage}");
+    }
+}
+
+/// A vote its calibration admits after a reasoning reasons first, and its
+/// rows are read after the reasoning at the copy scaffold, over the state's
+/// keys; its content-free baseline is read as every vote's is, unreasoned.
+#[tokio::test]
+async fn a_vote_admitted_after_a_reasoning_reads_its_rows_after_it_against_an_unreasoned_baseline() {
+    let compute = calibrated_compute();
+    let reasoning = encode("ok</think>");
+    compute.script(0, &reasoning);
+    let (status, response) = decide(&heads(compute.clone(), true).app(), VOTE).await;
+    assert_eq!(status, 200, "{response}");
+    let answer = &response["answers"]["v"];
+    assert_eq!((&answer["type"], &answer["method"]), (&JsonValue::from("locate"), &JsonValue::from("vote")), "{response}");
+    assert!(answer["segment"].as_u64().is_some_and(|segment| segment < 3), "{response}");
+
+    let asked = prompt(&compute, 0);
+    let (start, tail) = prefilled(&compute, 1);
+    let read = attention(&compute, 1).expect("the read reads the heads' rows");
+    assert!(read.key_begin as usize + (read.key_count as usize) < asked.len(), "over the state, inside the reasoning's prompt");
+    let whole = joined(&[&asked, &reasoning, &[OPENING], &encode(ignis_server::locate::COPY_OPENING)]);
+    assert_eq!(&whole[start as usize..], &tail[..], "read after the reasoning, at the copy scaffold");
+    let requests: Vec<u64> = compute.decode_calls().into_iter().flatten().map(|job| job.request).collect();
+    assert!(requests.iter().all(|&request| request == 0), "only the reasoning generates: {requests:?}");
+    let baseline = attention(&compute, 2).expect("the baseline reads the heads' rows");
+    assert_eq!((baseline.key_begin, baseline.key_count), (read.key_begin, read.key_count), "over the same keys");
+    let (_, baseline_tail) = prefilled(&compute, 2);
+    let scaffold = joined(&[&[THINK_END, OPENING], &encode(ignis_server::locate::COPY_OPENING)]);
+    assert!(baseline_tail.ends_with(&scaffold), "unreasoned: an empty reasoning before its scaffold");
+    assert_eq!(response["usage"]["output_tokens_details"]["reasoning_tokens"], reasoning.len(), "{response}");
+}
+
+// ── a locate by the shortlist (GitHub #1003) ────────────────────────────
+
+/// A log of three kinds of line, the last kind once: a fold's two levels.
+fn log() -> String {
+    let mut lines = Vec::new();
+    for i in 0..12 {
+        lines.push(format!("10:{i:02} pod-{i} started on node{}", i % 3));
+        lines.push(format!("10:{i:02} queue q{i} drained"));
+    }
+    lines.push("10:30 disk on node2 is full".to_owned());
+    serde_json::to_string(&lines.join("\n")).unwrap()
+}
+
+/// A `locate` by the shortlist asked with an effort reasons before each step
+/// of its last request — the labelled `choice`, its "none" variant and a
+/// folded log's yes/no, each on its own — and before nothing else: the
+/// heads' readings, their baselines and the fold's first `choice` generate
+/// nothing. The reasoning's tokens are in the usage, and the answer carries
+/// its last `choice`'s text.
+#[tokio::test]
+async fn a_shortlist_reasons_before_its_last_choice_and_not_before_its_narrowing() {
+    let compute = calibrated_compute();
+    let body = format!(
+        r#"{{"state":{},"reasoning_effort":"low","include_reasoning":true,"questions":{{"q":{{"type":"locate","instructions":"Which line says a disk is full?","kind":"log","compression":"template_fold"}}}}}}"#,
+        log()
+    );
+    let (status, response) = decide(&heads(compute.clone(), false).app(), &body).await;
+    assert_eq!(status, 200, "{response}");
+    let answer = &response["answers"]["q"];
+    assert_eq!((&answer["type"], &answer["method"]), (&JsonValue::from("locate"), &JsonValue::from("shortlist")), "{response}");
+    assert!(answer["found"].as_f64().is_some(), "{response}");
+    assert!(answer["reasoning_content"].is_string(), "its last choice's text: {response}");
+
+    let reasoned: std::collections::BTreeSet<u64> = compute.decode_calls().into_iter().flatten().map(|job| job.request).collect();
+    assert_eq!(reasoned.len(), 3, "the choice, its none variant and the yes/no each reason: {reasoned:?}");
+    for &request in &reasoned {
+        assert_eq!(read_answers(&compute, request), None, "a reasoning reads nothing");
+        assert!(attention(&compute, request).is_none(), "nor the heads");
+    }
+    let written = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().expect("reasoned");
+    assert!((3..=9).contains(&written), "three reasonings of at most three tokens: {response}");
+    assert_eq!(response["usage"]["output_tokens"], written, "a locate generates nothing else: {response}");
 }

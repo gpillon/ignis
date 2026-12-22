@@ -488,6 +488,7 @@ full crates/server/tests/classify_pointing_gpu.rs decide
 quick crates/server/tests/classify_readout_gpu.rs decide
 full crates/server/tests/classify_vision_readout_gpu.rs decide vision
 quick crates/server/tests/decide_entailment_gpu.rs decide
+exempt crates/server/tests/decide_heads_after_reasoning_gpu.rs: a measurement run by hand (GitHub #1003): its tests run only with IGNIS_HEADS_REASONING_SCENES or IGNIS_HEADS_REASONING_SET, which no profile sets, and return at once otherwise
 quick crates/server/tests/decide_number_width_gpu.rs decide
 full crates/server/tests/decide_point_acceptance_gpu.rs decide
 quick crates/server/tests/decide_point_gpu.rs decide

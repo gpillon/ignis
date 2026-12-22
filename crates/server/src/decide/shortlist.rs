@@ -50,8 +50,8 @@ use ignis_core::pointing::AttentionScores;
 
 use super::{
     Answer, Collect, Evidence, LocateCompression, LocateKind, LocateMethod, LocatePointer, LocatePrompt, LocateRank,
-    OrderedValue, PreparedOption, PreparedQuestion, QuestionKind, Refusal, Rendered, Reply, failed, in_waves, led,
-    render, render_reading, too_few_segments, within_context,
+    OrderedValue, PreparedOption, PreparedQuestion, QuestionKind, Reasoning, Refusal, Rendered, Reply, failed, in_waves,
+    keep_reasoning_prompts, led, render, render_reading, too_few_segments, within_context,
 };
 
 /// Keys a window leaves unused below `LOCATE_WINDOW_KEYS` — at most an
@@ -124,6 +124,9 @@ pub(super) struct Planned {
     pub(super) tokens: u32,
     failure: Option<Answer>,
     stats: Stats,
+    /// The effort its last request's steps reason at (GitHub #1003): the
+    /// question's own. Nothing before them reasons.
+    reasoning: Option<crate::thinking::ReasoningEffort>,
 }
 
 enum Steps {
@@ -246,6 +249,7 @@ pub(super) async fn plan(
         tokens: 0,
         failure: None,
         stats: Stats::default(),
+        reasoning: question.reasoning,
     };
     match compression {
         Compression::TemplateFold => {
@@ -489,6 +493,8 @@ async fn read_windows(
 fn rows_of(reply: Reply) -> Result<AttentionScores, Answer> {
     match reply {
         Reply::Rows(rows) => rows,
+        // A window's reading is never reasoned (GitHub #1003).
+        Reply::ReasonedRows(rows, _) => Ok(rows),
         Reply::Answer(answer) | Reply::Reasoned(answer, _) => Err(answer),
     }
 }
@@ -806,6 +812,10 @@ pub(super) async fn answer_all(
             }
         }
     }
+    // GitHub #1003: a reasoned step's read claims its reasoning's prompt,
+    // kept until every step is answered.
+    let _reasoned: Vec<_> =
+        lasts.iter_mut().flatten().filter_map(|last| keep_reasoning_prompts(server, &mut last.prompts)).collect();
     // Every question's plain `choice` first — each keeps its candidates'
     // text — then its "none" variant and its yes/no, which claim it.
     let mut leaders = Vec::new();
@@ -825,11 +835,19 @@ pub(super) async fn answer_all(
     let leaders: Vec<_> = leaders.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
     let followers: Vec<_> = followers.into_iter().map(|(slot, ready)| (slot, ready, Collect::Step(step_of(slot)))).collect();
     let mut replies: HashMap<(usize, usize), Answer> = HashMap::new();
-    for (slot, reply) in in_waves(server, leaders, class).await {
-        replies.insert((slot / STEPS, slot % STEPS), answer_of(reply));
-    }
-    for (slot, reply) in in_waves(server, followers, class).await {
-        replies.insert((slot / STEPS, slot % STEPS), answer_of(reply));
+    let mut reasonings: HashMap<(usize, usize), Reasoning> = HashMap::new();
+    let mut answered = in_waves(server, leaders, class).await;
+    answered.extend(in_waves(server, followers, class).await);
+    for (slot, reply) in answered {
+        let step = (slot / STEPS, slot % STEPS);
+        let answer = match reply {
+            Reply::Reasoned(answer, reasoning) => {
+                reasonings.insert(step, reasoning);
+                answer
+            }
+            reply => answer_of(reply),
+        };
+        replies.insert(step, answer);
     }
 
     let mut out = Vec::with_capacity(count);
@@ -839,11 +857,16 @@ pub(super) async fn answer_all(
             (None, Some(last)) => assemble(&mut question, &last, &replies, index, scale[index]),
             (None, None) => failed("not_completed", "this `locate`'s last request was never asked".to_owned()),
         };
+        let reasoning = match answer {
+            Answer::Error { .. } => None,
+            _ => reasoning_of(&mut reasonings, index),
+        };
         let summary = Summary {
             kind: question.kind,
             compression: question.compression,
             stats: std::mem::take(&mut question.stats),
             tokens: question.tokens,
+            reasoning,
         };
         out.push((question.slot, answer, summary));
     }
@@ -854,11 +877,25 @@ pub(super) async fn answer_all(
 /// and the yes/no.
 const STEPS: usize = 3;
 
+/// What question `index`'s last request reasoned (GitHub #1003), taken out of
+/// `reasonings`: every step's tokens, and its plain `choice`'s text.
+fn reasoning_of(reasonings: &mut HashMap<(usize, usize), Reasoning>, index: usize) -> Option<Reasoning> {
+    let steps: Vec<Reasoning> = (0..STEPS).filter_map(|n| reasonings.remove(&(index, n))).collect();
+    let text = steps.first().map(|first| first.text.clone())?;
+    Some(Reasoning {
+        written: steps.iter().fold(0u32, |total, step| total.saturating_add(step.written)),
+        fed: steps.iter().fold(0u32, |total, step| total.saturating_add(step.fed)),
+        text,
+    })
+}
+
 /// A reply that stands for an answer.
 fn answer_of(reply: Reply) -> Answer {
     match reply {
         Reply::Answer(answer) | Reply::Reasoned(answer, _) => answer,
-        Reply::Rows(_) => failed("not_a_readout", "a locate's labelled `choice` came back as rows".to_owned()),
+        Reply::Rows(_) | Reply::ReasonedRows(..) => {
+            failed("not_a_readout", "a locate's labelled `choice` came back as rows".to_owned())
+        }
     }
 }
 
@@ -907,6 +944,11 @@ async fn last_request(
             steps.push(found_step(&question.id, &question.instruction, &server.active().alphabet));
         }
     }
+    // GitHub #1003: asked with an effort, each of these steps reasons before
+    // its readout — over the candidates the unreasoned narrowing kept.
+    for step in &mut steps {
+        step.reasoning = question.reasoning;
+    }
     let evidence = Evidence::Json(OrderedValue::String(text));
     let mut prompts = Vec::with_capacity(steps.len());
     for step in &steps {
@@ -937,6 +979,10 @@ pub(super) struct Summary {
     pub(super) stats: Stats,
     /// Prompt tokens this question's own steps spent (its baselines aside).
     pub(super) tokens: u32,
+    /// What its last request reasoned (GitHub #1003): every step's tokens,
+    /// and the text its plain `choice` — the one that names the segment —
+    /// wrote. `None` unasked, and for an answer that is an error.
+    pub(super) reasoning: Option<Reasoning>,
 }
 
 /// A question's answer from its last request (spec 22 § The wire): the pick
@@ -1040,6 +1086,7 @@ mod tests {
             tokens: 0,
             failure: None,
             stats: Stats::default(),
+            reasoning: None,
         }
     }
 

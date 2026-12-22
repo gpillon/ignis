@@ -248,6 +248,24 @@ curl http://127.0.0.1:8000/v1/decide \
   [above](#when-the-evidence-does-not-settle-the-question), under each of its
   values. The read claims the prompt its reasoning was written after, so
   the state is not prefilled again while the server has room to keep it.
+- **Which questions take one.** Every question read from the logits or
+  drawn under a constraint: `noul`, `choice`, `score`, `number`, `scalar`,
+  and a `point` or `box` by the digit chain. A `locate` by the shortlist
+  reasons before its last labelled `choice` and nowhere else: each step of
+  that last request (the `choice`, its "none" variant, a folded log's yes/no)
+  reasons on its own, over the candidates the heads kept, which are the ones
+  the `locate` has without an effort. The narrowing is not reasoned. Its
+  `reasoning_content` is that `choice`'s, and its usage counts every step's.
+  The attention heads were chosen reading right after the question, so a
+  `point` or `box` they answer and a `locate` by the vote are read after a
+  reasoning only where the loaded file's calibration admits it, by a
+  measurement on the scenes they were admitted on
+  ([the 27B's](../../findings/2026-12-22-the-27b-heads-after-a-reasoning.md)).
+  Where it does not, which on the 27B is every one of the three until that
+  measurement is read, a `point` with no `method` asked with an effort is
+  answered by the digit chain (its answer says `"method": "chain"`), and a
+  `point` or `box` asked with `"method": "head"`, or a `locate` with
+  `"method": "vote"`, refuses the effort.
 - **The limit.** A reasoning still open after `decide.thinking_budget`
   tokens (`--decide-thinking-budget`, 2,048 by default, patchable live) is
   closed for the model, with the sentence and the `</think>` chat completions
@@ -278,10 +296,12 @@ the request or on a question (`reasoning_effort_unknown`); an effort beside
 `"enable_thinking": false` (`malformed_request`); a template that cannot
 close a reasoning before a decision's answer (`reasoning_effort_unsupported`);
 a state whose prompt, with a reasoning at its limit, would not fit the
-context (`context_exceeded`); and, for now, an effort on a `locate` or on a
-`point` or `box` answered by the heads, on the question or by the request
-(`reasoning_not_served`): ask them with `"reasoning_effort": "none"`, or a
-`point` or `box` with `"method": "chain"`. Thinking turned on by
+context (`context_exceeded`); and an effort, on the question or by the
+request, on a `point` or `box` asked with `"method": "head"` or a `locate` by
+the vote where the loaded file's calibration does not admit its heads after a
+reasoning (`heads_uncalibrated_after_reasoning`): ask them with
+`"reasoning_effort": "none"`, a `point` or `box` with `"method": "chain"`, or
+a `locate` by the shortlist. Thinking turned on by
 `enable_thinking` or `chat_template_kwargs` is refused
 `thinking_unsupported`: only `reasoning_effort` closes the reasoning before
 the answer is read.

@@ -108,3 +108,29 @@ decisions' scenario, `make bench-decisions`, with the authored decisions
 and the entailment set ([bench.md](bench.md#the-decisions-table-scripted-github-999));
 `ignis_bench::decisions::sets::TwinSet` reads the fixture for a GPU test of
 the server's.
+
+## The heads after a reasoning (GitHub #1003)
+
+The 27B's heads are read after a reasoning only where its calibration says
+they hold there (`point_after_reasoning`, `box_after_reasoning` in
+`ignis_core::pointing::Calibration`, `vote_after_reasoning` in
+`ignis_core::locate::LocateCalibration`), by the measurement in
+`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`.
+`decide_reasoned_http.rs` holds both outcomes over the mock, each on a load
+whose calibration says it (`Server::update_active`): admitted, a head `point`,
+a head `box` and a vote are read after the reasoning at their scaffold;
+refused, a `point` with no `method` takes the chain and the rest are
+`heads_uncalibrated_after_reasoning`. It also holds a shortlist's reasoning to
+its last request's steps, and `locate_request_log.rs` its candidates to the
+unreasoned ones. `locate_shortlist_gpu.rs` asks its fixture with an effort on
+the card.
+
+`crates/server/tests/decide_heads_after_reasoning_gpu.rs` is the measurement:
+profile-`exempt`, its tests return at once unless
+`IGNIS_HEADS_REASONING_SCENES` (a comma list of `tools/pointing-scenes/`
+directories) or `IGNIS_HEADS_REASONING_SET` (a `tools/locate-sets/`
+directory) is set. Each question is asked as served and at `medium` on one
+load whose calibration admits the heads after a reasoning; the JSON goes to
+`IGNIS_HEADS_REASONING_OUT`, `IGNIS_HEADS_REASONING_RANGE=<from>..<to>` asks a
+slice so a 4096 px set fits a leg of the lock. Run it under the lock:
+`make gpu-run CMD='IGNIS_HEADS_REASONING_SCENES=<abs dirs> IGNIS_HEADS_REASONING_OUT=<abs dir> cargo test -p ignis-server --features cuda --test decide_heads_after_reasoning_gpu -- --ignored --nocapture'`.

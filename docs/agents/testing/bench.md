@@ -420,8 +420,10 @@ make stop
 - **Not a figure.** A question refused by a code that says the server does not
   serve it (`undetermined_not_served` for a `number`, `scalar`, `point` or
   `box` under `hidden` or `answer` until #1001, `thinking_unsupported` for an
-  effort on a server without #1002, `reasoning_not_served` for an effort on a
-  `point` or `box` the heads answer (the 27B's `point` by default),
+  effort on a server without #1002, `heads_uncalibrated_after_reasoning` for an
+  effort on a `point` or `box` asked of the heads by name, or a vote, that the
+  load's calibration does not admit after a reasoning (#1003: a `point` with no
+  `method` then takes the chain and is served),
   `reasoning_effort_unsupported`, `media_unsupported` or `vision_disabled` for
   an image on a load without vision, `model_unsupported`) reads
   `not served (<code>)`; a run
