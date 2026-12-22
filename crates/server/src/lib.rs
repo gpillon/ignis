@@ -585,7 +585,8 @@ impl Server {
         grammar: ignis_grammar::GrammarLimits,
     ) -> Self {
         let family = ignis_core::compute::ModelFamily::Qwen38_27b;
-        Self::new(engine, Box::new(artifact_template::ArtifactTemplateProvider::serving(frontend, family, grammar)))
+        let width = ignis_core::compute::ModelConfig::qwen38_27b().vocab as usize;
+        Self::new(engine, Box::new(artifact_template::ArtifactTemplateProvider::serving(frontend, family, width, grammar)))
     }
 
     /// Set the deadline of a request answered whole (`main` wires this to

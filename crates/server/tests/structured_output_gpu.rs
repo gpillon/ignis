@@ -431,6 +431,7 @@ async fn constrained_answers_equal_the_per_token_masked_argmax_with_dflash2_off_
     let provider = ArtifactTemplateProvider::serving(
         FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}")),
         ignis_core::compute::ModelFamily::Qwen38_27b,
+        vocab(),
         ignis_grammar::GrammarLimits::default(),
     );
     let cases = cases(&provider);

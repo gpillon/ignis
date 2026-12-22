@@ -1088,11 +1088,21 @@ impl ModelFamily {
     }
 
     /// Whether the model serves **structured output** (GitHub #587, ADR
-    /// 0089): the 27B, whose leaf repairs a miss from the scores its round
-    /// kept. Qwen4-35B-A3B's program repairs a prefill's and a plain round's
-    /// (GitHub #1006) but keeps no verify round's yet (#994), so it serves
-    /// none, nor does Flash-Next, which shares it (#581).
+    /// 0089): an answer held to `json_object` or a schema. The 27B, whose
+    /// leaf repairs a miss from the scores its round kept. Qwen4-35B-A3B's
+    /// program keeps them on a plain round, a prefill's draw (GitHub #1006)
+    /// and a verify round the host cut, with either drafter (GitHub #994),
+    /// and is opened once its held answer's speed is measured (#994);
+    /// Flash-Next, which shares that program, serves none yet (#581).
     pub fn serves_structured_output(self) -> bool {
+        self == ModelFamily::Qwen38_27b
+    }
+
+    /// Whether the model holds a **tool's calls** to its schema (strict
+    /// tools, the operator's switch at `held`; GitHub #611, ADR 0094): the
+    /// 27B. Qwen4-35B-A3B writes its calls in a form of its own, which no
+    /// grammar holds yet (#1008).
+    pub fn serves_held_tools(self) -> bool {
         self == ModelFamily::Qwen38_27b
     }
 

@@ -17,6 +17,12 @@
 // buffer has a column for each row of the widest call (`max(IGNIS_DECODE_MAX_BATCH, decode_rows)`),
 // which a verify round's rows reach past the 27B's eight.
 //
+// GitHub #994: a verify round keeps the scores of a lane whose run the host cut (a lane held to a
+// grammar) until the host has checked it: the column of its pass the cut ended at, under the pass's
+// stamp. An MTP load's commit writes its first columns again, one a lane; a kept column there is
+// copied, before the commit, to one the commit does not reach (`surviving_columns`), which takes a
+// stamp of its own. Every other lane keeps nothing and costs nothing.
+//
 // Host-only, and linked against nothing: kernel/tests/test_flash_next_kept_columns.cpp holds it.
 
 #pragma once
@@ -58,5 +64,32 @@ class KeptColumns {
   uint64_t last_ = 0;
   std::vector<uint64_t> stamps_;
 };
+
+// GitHub #994: where each kept row of a verify round stands once its commit has run. `kept[i]` is
+// the column lane i's kept row is in after the pass (-1: it keeps none), `reached` how many of the
+// first columns the commit writes again (an MTP load's lanes; 0 on a DFlash2 load), `columns` the
+// buffer's. A row the commit does not reach stays where it is; one it reaches moves to the first
+// column at or past `reached` that no other kept row stands in or moves to, in lane order. -1 for a
+// lane that keeps none, or whose row finds no such column (a buffer with fewer columns past
+// `reached` than kept rows, which a verify round's own rows never are: it writes `lanes * (k + 1)`).
+inline std::vector<int32_t> surviving_columns(const std::vector<int32_t> &kept, uint32_t reached, uint32_t columns) {
+  std::vector<int32_t> out(kept.size(), -1);
+  std::vector<bool> taken(columns, false);
+  for (std::size_t i = 0; i < kept.size(); ++i) {
+    if (kept[i] >= static_cast<int32_t>(reached) && static_cast<uint32_t>(kept[i]) < columns) {
+      out[i] = kept[i];
+      taken[static_cast<uint32_t>(kept[i])] = true;
+    }
+  }
+  uint32_t next = reached;
+  for (std::size_t i = 0; i < kept.size(); ++i) {
+    if (kept[i] < 0 || kept[i] >= static_cast<int32_t>(reached)) continue;
+    while (next < columns && taken[next]) ++next;
+    if (next == columns) continue;
+    out[i] = static_cast<int32_t>(next);
+    taken[next] = true;
+  }
+  return out;
+}
 
 }  // namespace ignis::flash_next

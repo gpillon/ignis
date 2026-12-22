@@ -423,8 +423,12 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
 
     let item_bound = processor.as_ref().map(|p| p.options().max_item_tokens());
     // GitHub #587, #588: a model that serves structured output compiles its
-    // grammars within `model.grammar_*`.
-    let provider = crate::artifact_template::ArtifactTemplateProvider::serving(frontend, family, config.grammar);
+    // grammars within `model.grammar_*`, over its own logits row (#994).
+    let width = match family.serves_structured_output() {
+        true => logits_width(family, artifact)?,
+        false => 0,
+    };
+    let provider = crate::artifact_template::ArtifactTemplateProvider::serving(frontend, family, width, config.grammar);
 
     // A default the template cannot honour is a refusal (a model swap must
     // not silently change behaviour), as a missing EOS token or an unclean
@@ -493,6 +497,19 @@ pub(crate) fn check_dflash2_drafter(
     ignis_artifact::flash_next::dflash2::open(artifact, &main, &geometry)
         .map(drop)
         .map_err(|e| LoadError::Dflash2Drafter(e.to_string()))
+}
+
+/// GitHub #994 (spec #997): the columns of the logits row a load of `family`
+/// from `artifact` draws from, which a held answer's grammar reads as bytes:
+/// the vocabulary a file of the Flash-Next program names (Qwen4-35B-A3B's),
+/// the 27B's own otherwise.
+fn logits_width(family: ModelFamily, artifact: &std::path::Path) -> Result<usize, LoadError> {
+    if !family.runs_flash_next() {
+        return Ok(ignis_core::compute::ModelConfig::qwen38_27b().vocab as usize);
+    }
+    let main = ignis_artifact::Reader::open(artifact).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
+    let geometry = ignis_artifact::flash_next::FlashNextGeometry::of(&main).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
+    usize::try_from(geometry.vocab).map_err(|_| LoadError::ArtifactInvalid(format!("a vocabulary of {} rows", geometry.vocab)))
 }
 
 /// The options fitted to `family` (spec config-v2/01): at start, its scoped
