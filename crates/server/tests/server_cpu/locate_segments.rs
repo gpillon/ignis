@@ -17,7 +17,7 @@ use crate::locate;
 
 use locate::{
     Region, SPAN_KIND, Scaffold, Segment, Unit, chunks, evidence, key_bytes, key_span, map_segments, owners, regions,
-    segment_keys, span_user_text, user_text,
+    segment_keys, span_user_text, user_text, variants_named,
 };
 
 fn state(json: &str) -> OrderedValue {
@@ -148,6 +148,23 @@ fn the_last_chunk_keeps_the_readouts_tail() {
     ];
     for &(total, expected) in cases {
         assert_eq!(chunks(total, 1024, 9), expected.to_vec(), "{total} tokens");
+    }
+}
+
+/// A harness dumps the prefills `IGNIS_LOCATE_VARIANTS` names (GitHub
+/// #992), in dump order whatever the list's, all four when it names none;
+/// a name that is no variant, one named twice and an empty list are
+/// refused by name.
+#[test]
+fn a_dump_takes_the_variants_its_list_names_in_dump_order() {
+    let all = [(Scaffold::Index, false), (Scaffold::Index, true), (Scaffold::Quote, false), (Scaffold::Quote, true)];
+    assert_eq!(variants_named(None), Ok(all.to_vec()));
+    assert_eq!(variants_named(Some("s2,s2-na")), Ok(vec![(Scaffold::Quote, false), (Scaffold::Quote, true)]));
+    assert_eq!(variants_named(Some("s2-na, s2")), Ok(vec![(Scaffold::Quote, false), (Scaffold::Quote, true)]));
+    assert_eq!(variants_named(Some("s2-na,s1,s2,s1-na")), Ok(all.to_vec()));
+    for (list, says) in [("s3", "\"s3\" is no variant"), ("s2,s2", "s2 is named twice"), ("", "\"\" is no variant")] {
+        let error = variants_named(Some(list)).expect_err(list);
+        assert!(error.contains(says), "{list:?}: {error}");
     }
 }
 
