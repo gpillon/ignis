@@ -510,6 +510,15 @@ with its own `make stop` after. The table names the drafter the server reports
   server's, not per request, so it holds the cell's own request too, and
   beside a held request it is read against beside a free one. `-` is a figure
   the server does not export (no speculation, no metrics, nothing held).
+- **The 27B, RTX 5090, 2026-12-22** (the card shared with compiles, so only
+  the ratios count; three requests a cell, six agree within 0.01). `held/free`
+  JSON answer alone / beside, tool call alone / beside: DFlash2 0.89 / 0.98,
+  1.10 / 1.03; MTP 1.04 / 0.95, 1.13 / 1.01; no drafter 1.00 / 1.01, 1.05 /
+  1.01. The recorded 0.98 at one lane (a described schema against the same
+  prompt told, per-case 0.89 to 1.01) holds beside other requests and with no
+  drafter; alone with DFlash2 the free answer here is not the held text (the
+  schema's own block changes it), which is the low end of that spread. Misses
+  0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
 - **A model that does not serve it.** A held request refused
   `model_unsupported` (Qwen4-35B-A3B and Flash-Next before their tickets) is
   not a figure: the kind is reported as not served, and when both kinds are the
