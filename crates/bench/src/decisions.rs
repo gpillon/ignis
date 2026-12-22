@@ -36,9 +36,10 @@
 //!
 //! **What is not a figure.** A question the server refuses by a code that
 //! says it does not serve it (`undetermined_not_served` for a constrained
-//! decode under `hidden` or `answer`, `thinking_unsupported` for an effort, an
-//! image on a load without vision, a model that serves no decision) reads
-//! "not served". A question the engine answers with an `error` is a wrong
+//! decode under `hidden` or `answer`, `thinking_unsupported` for an effort on
+//! a server without the reasoned decision, `reasoning_not_served` for an
+//! effort on a `point` or `box` the heads answer, an image on a load without
+//! vision, a model that serves no decision) reads "not served". A question the engine answers with an `error` is a wrong
 //! answer, counted apart. Anything else, a request that fails or an answer of
 //! the wrong shape, voids the run.
 //!
@@ -71,6 +72,8 @@ pub const CONFIDENCE_EDGES: [f64; 4] = [0.5, 0.7, 0.9, 0.99];
 pub const NOT_SERVED: &[&str] = &[
     "undetermined_not_served",
     "thinking_unsupported",
+    "reasoning_not_served",
+    "reasoning_effort_unsupported",
     "model_unsupported",
     "media_unsupported",
     "vision_disabled",
@@ -1086,6 +1089,8 @@ mod tests {
         let it = item(of(Kind::Number), Expected::Number(3.0));
         let refused = json!({"error": {"type": "invalid_request_error", "code": "undetermined_not_served", "message": "m"}});
         assert_eq!(classify(&it, 422, &refused, 0.5), Outcome::NotServed { code: "undetermined_not_served".into() });
+        let heads = json!({"error": {"code": "reasoning_not_served", "message": "a point answered by the heads takes no effort"}});
+        assert_eq!(classify(&it, 422, &heads, 0.5), Outcome::NotServed { code: "reasoning_not_served".into() });
         let other = json!({"error": {"code": "malformed_request", "message": "bad"}});
         assert!(matches!(classify(&it, 422, &other, 0.5), Outcome::Void { .. }));
         let failed = json!({"answers": {"q": {"type": "error", "code": "run_cut_short", "message": "m"}}});

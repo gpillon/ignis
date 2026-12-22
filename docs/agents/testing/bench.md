@@ -420,12 +420,41 @@ make stop
 - **Not a figure.** A question refused by a code that says the server does not
   serve it (`undetermined_not_served` for a `number`, `scalar`, `point` or
   `box` under `hidden` or `answer` until #1001, `thinking_unsupported` for an
-  effort until #1002, `media_unsupported` or `vision_disabled` for an image on a
-  load without vision, `model_unsupported`) reads `not served (<code>)`; a run
+  effort on a server without #1002, `reasoning_not_served` for an effort on a
+  `point` or `box` the heads answer (the 27B's `point` by default),
+  `reasoning_effort_unsupported`, `media_unsupported` or `vision_disabled` for
+  an image on a load without vision, `model_unsupported`) reads
+  `not served (<code>)`; a run
   where every question is refused `model_unsupported` (Flash-Next) prints that
   and exits 3. Any other refusal, or an answer of the wrong shape, is a `VOID`
   line and exit 1; a server that stops answering ends the run there, the table
   read from what was asked.
+- **Qwen4-35B-A3B's trellis file, RTX 5090, 2026-12-22** (one run, `make start
+  MODEL=qwen4-35b-a3b SPEC=off ARGS='--config <an empty file>'`, the `rtx5090`
+  profile, no user config file, as the GPU test of #990 loads it). Under `off`:
+  authored 125 of 144 right, 129 answers at 0.9 or more of which 10 wrong;
+  entailment 17 of 20, wrong on cases 6, 8 and 13. The finding of #990 has
+  128, 133 (10 wrong) and the same three cases: the five rows read differently
+  sit at 0.59 to 0.85 and fall the other way on this start, read after other
+  requests, as a readout near the line moves between loads
+  ([the finding](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
+  The twins with their detail are right 59 of 60 (the runner's 42 read 234);
+  without it 22 of the 23 numbers read 0 (the turned sign 50), 18 of them at
+  0.8 or more, and under `hidden`
+  the readouts' share is 0.847 lacking the detail and 0.002 with it, 25 of 29
+  pairs separated. A decision took 126 ms (median) through HTTP on this
+  served start, against the 33 to 36 ms the GPU test reads in process.
+- **The 27B, RTX 5090, 2026-12-22** (one run, `make start SPEC=off` with the
+  user's config file, FP8 exception weights). Under `off`: authored 142 of
+  144, 117 answers at 0.9 or more and none wrong, its two misses at 0.51 and
+  0.54; entailment 18 of 20, wrong on 13 (wrong on every arm the fixture
+  records) and 16 (a watch case). The recorded figures are 118 at 0.9 or more,
+  none wrong (#991) and 16 to 19 of the twenty over the fixture's fourteen arms;
+  the finding's 139 authored is an earlier prompt layout's. The twins with
+  their detail are right 59 of 60 (the runner's 42 read 21); without it 22 of
+  the 23 numbers read 0; under `hidden` the readouts' share is 0.835 lacking
+  the detail and 0.003 with it, 24 of 29 pairs separated. 82 ms a decision
+  (median).
 - **The GPU lock.** The server holds it, as for `bench-overtake`; the bench
   takes none. `make gpu-status` first, one run on the card at a time.
 
