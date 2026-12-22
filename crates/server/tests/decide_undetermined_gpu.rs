@@ -24,7 +24,9 @@
 //! container (`qwen4_test_artifact`), where the finding's start served the
 //! `.ignis` file of the same model: on its first run, on 2026-12-22, it read
 //! 128 authored decisions right and 25 pairs separated against the finding's
-//! 125 and 25, and the 27B 139 and 26, the finding's own.
+//! 125 and 25, and the 27B 139 and 26, the finding's own. Its first run on
+//! the NVFP4 file, the same day, read 123 and 26 against the finding's 125
+//! and 26.
 //!
 //! Machine-local: CI has neither the models' files nor a card. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a

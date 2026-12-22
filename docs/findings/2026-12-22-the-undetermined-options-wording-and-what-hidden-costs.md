@@ -208,7 +208,8 @@ Inferred:
   margin of 5 authored decisions and 2 pairs written before it first ran. Its
   first run, a load of its own made the way `main` makes one, read the 27B at
   139 and 26, as here, and Qwen4-35B-A3B's trellis test container at 128 and
-  25.
+  25; its run on the NVFP4 file (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4`), on
+  2026-12-22, read 123 and 26 against the 125 and 26 here.
 - A `confidence` threshold tuned under `off` reads fewer answers above it
   under `hidden` (the 27B: 106 at 0.9 or more against 117), since a
   confidence is a share of a whole that includes the option.
