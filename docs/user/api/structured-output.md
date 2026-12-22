@@ -627,7 +627,9 @@ the same way with its MTP head. On an RTX 5090 (one request, greedy) a JSON
 answer held to a strict schema writes at 1.096 of the speed of the same
 question answered free, and at 1.031 beside three other requests, which keep
 their drafts; the held answer is another text than the free one (221 tokens
-against 153), so the ratio is no cost of the hold:
+against 153), so the ratio is no cost of the hold. Without a drafter, the
+RTX 5090's default for this model, the same answer writes at 1.124 of the
+free one and at 1.014 beside three other requests:
 [the measurement](../../findings/2026-12-23-flash-next-holds-an-answer-to-its-schema-with-its-mtp-head.md).
 Flash-Next holds no tool's call: `strict` stays inert there
 ([Held tools](#held-tools-strict-true)).

@@ -128,9 +128,14 @@ read), and the head accepts as many drafts a round on either. Three misses in
 
 - One run, one start, three requests a cell, greedy, one prompt; the trellis
   file is the only one Flash-Next has.
-- The MTP head only: Flash-Next has no DFlash2 drafter, and without a
-  drafter a held lane runs the plain rounds the program has kept scores for
-  since #1006, not timed here.
+- Flash-Next has no DFlash2 drafter. Without a drafter, the RTX 5090's
+  default for this model, a held lane runs the plain rounds the program has
+  kept scores for since #1006: one more start (2026-12-23, `SPEC=off`, four
+  lanes, an empty config file, the same scenario) read the held JSON answer
+  at 1.124 of the free one alone (139.1 against 123.7 tok/s) and 1.014
+  beside three other requests (42.0 against 41.4), every held answer parsed
+  (3 of 3 in both cells), 0.46 misses a hundred tokens, each repaired. The
+  bench reads "a JSON object", not the fit to the schema, on that load.
 - The Flash-Next arm of the GPU test asks one load, the head's: it holds the
   answers to parse and fit and to run verify rounds, not to equal the answers
   of a load without a drafter, which a second load of about 34 GB of host RAM
