@@ -86,14 +86,7 @@ fn held_family() -> ignis_core::compute::ModelFamily {
 
 /// GitHub #1008 (spec #997): the held tools' suite over the mock engine with
 /// Qwen4-35B-A3B's identity and call form, its calls between two tokens.
-mod qwen4_held_tools_http {
-    fn held_family() -> ignis_core::compute::ModelFamily {
-        ignis_core::compute::ModelFamily::Qwen4_35bA3b
-    }
-
-    #[path = "../held_tools_http.rs"]
-    mod held_tools_http;
-}
+mod qwen4_held_tools_http;
 mod idle_unload;
 mod image_encoder_input;
 mod image_enhancement;
