@@ -157,14 +157,7 @@ fn structured_family() -> ignis_core::compute::ModelFamily {
 
 /// GitHub #994 (spec #997): structured output's suite over the mock engine
 /// with Qwen4-35B-A3B's identity, which serves it from #994 as the 27B does.
-mod qwen4_structured_output_http {
-    fn structured_family() -> ignis_core::compute::ModelFamily {
-        ignis_core::compute::ModelFamily::Qwen4_35bA3b
-    }
-
-    #[path = "../structured_output_http.rs"]
-    mod structured_output_http;
-}
+mod qwen4_structured_output_http;
 mod tokenize_http;
 mod tool_call_checks_http;
 mod tool_choice_real_tokenizer;
