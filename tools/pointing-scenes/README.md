@@ -148,3 +148,88 @@ on both of its files:
 | QF2 | `rectangles.py --seed 2026122212 --n 120` | fresh: rectangles, 1,024 px — used once |
 | QF3 | `scenes.py --varied --side 4096 --seed 2026122213 --n 120` | fresh: buttons, 4,096 px — used once |
 | QF4 | `rectangles.py --side 4096 --seed 2026122214 --n 60` | fresh: rectangles, 4,096 px — used once |
+
+## Calibrating Qwen4-35B-A3B's heads (a new file)
+
+The procedure GitHub #993 ran on both of Qwen4-35B-A3B's files, written so a
+new file (its own content hash) goes through it as a run and not a study.
+Everything on the card goes through the GPU lock (`docs/agents/testing.md`);
+paths are absolute, because the harness runs from `crates/server`. The
+harness loads `ignis_core::flash_next::qwen4_test_artifact()`: the trellis
+file in `IGNIS_QWEN4_DIR`, or under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the
+NVFP4 file in `IGNIS_QWEN4_NVFP4_DIR`. On the RTX 5090 a 1,024 px question
+takes about 0.3 s, a 4,096 px scene about 5 s for its first question (the
+image's encode) and 1.6 s for a second, a load about 25 s, and a reasoned
+question 2 to 17 s; hold the card at most about 20 minutes a run
+(`IGNIS_POINT_SKIP`, `IGNIS_POINT_LIMIT`).
+
+1. **Scenes**, with seeds no earlier calibration used, under `.scratch/`:
+   buttons, rectangles and blank priors at each size the load serves, for
+   calibration, and the same makers again for fresh acceptance sets:
+
+   ```text
+   python tools/pointing-scenes/scenes.py --varied --seed <s1> --n 240 --out <dir>/C1
+   python tools/pointing-scenes/rectangles.py --seed <s2> --n 120 --out <dir>/C2
+   python tools/pointing-scenes/rectangles.py --blank --seed <s3> --out <dir>/C3
+   python tools/pointing-scenes/scenes.py --varied --side 4096 --seed <s4> --n 60 --out <dir>/C4
+   python tools/pointing-scenes/rectangles.py --side 4096 --seed <s5> --n 30 --out <dir>/C5
+   python tools/pointing-scenes/rectangles.py --blank --side 4096 --seed <s6> --out <dir>/C6
+   ```
+
+2. **Write the bars down** (a finding's pre-registration) and commit them
+   before any run that produces a figure. `calibrate.py`'s `FLOORS` are the
+   27B's.
+3. **Dump every head**, each set, on the file (the calibration sets ask the
+   `point` question; the fresh sets `IGNIS_POINT_KINDS=point,box`, and with
+   `IGNIS_POINT_REASONING=low` the heads after a reasoning):
+
+   ```text
+   make gpu-run CMD='IGNIS_POINT_SCENES=<abs set dir> IGNIS_POINT_OUT=<abs out dir> \
+     cargo test -p ignis-server --features cuda,attn-tap --test qwen4_attention_head_point_gpu \
+     -- --ignored --nocapture'
+   ```
+
+   A 4,096 px scene's dump is about 5 MB a reading and question.
+4. **Reduce each dump to features** as soon as it is written, then delete its
+   `.bin`. At 1,024 px the `-every` dump is the same bits as the other (below
+   2,051 keys), so one is reduced; at 4,096 px both are, and calibrated apart:
+
+   ```text
+   python tools/pointing-scenes/calibrate.py features <dump.json> <set dir> --out <f.npz>
+   ```
+
+5. **Fallback cells**, per grid and reading, from the blank priors:
+
+   ```text
+   python tools/pointing-scenes/calibrate.py fallback <C3 f.npz> --out fallback-1024.json
+   ```
+
+6. **Choose the pointing head and the head set** by cross-validation, per
+   size and reading:
+
+   ```text
+   python tools/pointing-scenes/calibrate.py choose --buttons <C1 f.npz> --rects <C2 f.npz> \
+     --fallback fallback-1024.json --out heads-1024.json
+   ```
+
+   It prints the head each fold picks and its held-out hits, the set's
+   thresholds and its held-out point and box hits, and writes the head, the
+   set, the fallback cells and the 27B's rule at this model's depth beside
+   them.
+7. **Read the fresh sets once** against the bars; the verdict is printed by
+   the rule written before the run:
+
+   ```text
+   python tools/pointing-scenes/calibrate.py read --heads heads-1024.json --set <name> \
+     --points <F1 f.npz> <F2 f.npz> --boxes <F1 box f.npz> <F2 box f.npz> --out <read.json>
+   ```
+
+8. **Record** a passing head and set for the file's content hash where the
+   server reads its calibration (GitHub #1011); a load with none keeps the
+   digit chain.
+
+Note that the 27B serves a head `box` read in the `point`'s pass (the
+question is put under `point_system` and `{"x":`, `decide.rs`
+`prompt_kind`), while #993's pre-registration read Qwen4-35B-A3B's head box
+from the `box` question's own prefill; the finding reports both.
+
