@@ -19,6 +19,10 @@
 //! conversation (GitHub #589): the template double records what it was asked
 //! to render, and can report the conversation's end as the checkpoint
 //! boundary, as the real template does.
+//!
+//! The suite is the 27B's, and with Qwen4-35B-A3B's identity Qwen4-35B-A3B's
+//! (GitHub #994, spec #997): its servers serve [`super::structured_family`],
+//! which `qwen4_structured_output_http` mounts this file again under.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -267,6 +271,7 @@ fn server(compute: Arc<dyn Compute>, config: SchedulerConfig) -> Server {
 fn server_over(compute: Arc<dyn Compute>, config: SchedulerConfig, vocabulary: Vocabulary) -> Server {
     let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: MODEL.into(), ..config }, compute);
     Server::new(Engine::new(Box::new(scheduler)), Box::new(vocabulary))
+        .with_family(super::structured_family())
         .with_request_timeout(Duration::from_secs(5))
         .with_seedless_seed(0)
 }
