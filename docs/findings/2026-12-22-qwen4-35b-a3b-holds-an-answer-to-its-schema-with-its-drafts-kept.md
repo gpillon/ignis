@@ -81,7 +81,26 @@ The correctness legs, on the merged tree, each once:
 A request with no grammar does the device work it did before: a round
 with no held lane hands the leaf no host cut, copies no row and replays its
 graphs, and its stamps are the host's (`kernel/src/flash_next/kept_scores.h`).
-The digest above holds its bits.
+The digest above holds its bits. Its speed, this build against the base the
+spec's branches started from (main `76305c733` and the scenario of #1005),
+two starts each, the MTP head, NVFP4 file:
+
+```sh
+ignis-bench qwen4-compare --baseline <base ignis-server> --candidate <this ignis-server> \
+  --artifact <qwen4_35b_a3b_nvfp4.ignis> --agent-trace <reuse-191-trace.jsonl> --drafting mtp --starts 2 \
+  --exact-only --no-kernels --longest-tokens 0 --read-tokens 0 --samples 2 --agent-requests 2
+```
+
+The run is void as a measurement: other work compiled on the host beside
+both builds. Every writing figure reads the candidate 0.1 to 2.2% under the
+base (code -1.4%, JSON -2.2%, conversation -1.0%, prose -1.5%, four at once
+-0.1%, agent requests -0.2%), the JSON one past its starts' spread of 1.6%;
+the time a written token takes on the GPU is 1.97 ms in both builds and the
+host's work between rounds 0.02 ms in both, the difference sitting in the
+time the host takes to wake after the GPU (0.04 against 0.06 ms) while
+compiles ran. Every answer sent alone at temperature 0 is the base's, 28 of
+28, and the drafts each position committed are the base's on every single
+request.
 
 ## Finding
 
@@ -115,6 +134,10 @@ committed as it would be free.
 
 - One file benched, the NVFP4 one the RTX 5090 serves; the trellis file is
   held to correctness by the GPU tests, not timed.
+- The speed of a request with no grammar against the base was read in a void
+  run, compiles beside it: the same device and host work a token, and
+  figures 0.1 to 2.2% under the base that a quiet card has not confirmed or
+  refuted.
 - Three requests a cell, greedy, one prompt: a figure of this scenario, not of
   every schema.
 - The short check on a Flash-Next load was not run: it needs about 46 GB of
