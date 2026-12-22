@@ -85,3 +85,26 @@ names, and every cited name a public one. A change of the numerics that
 moves a watch case is not a fault: re-measure every arm
 (`IGNIS_DECIDE_ARMS=all IGNIS_DECIDE_DRAFTS=1`, under 5 minutes on the RTX
 5090) and the tiers follow.
+
+## The twin set (GitHub #999)
+
+`crates/server/tests/fixtures/twins/` is 60 questions asked of two
+evidences each, written for ignis: one evidence lacks the detail that
+decides the question (expected `"undetermined"`), and the same evidence with
+it settles it. Half are over text and half over synthetic images, which
+`generate.py` beside them draws with the standard library alone; the parts
+are the questions read from the logits, numbers (an age or a total the
+evidence does not give), counts whose answer is 0 kept apart as
+`zero_count`, and a `point` or `box` whose object is in one image and not
+the other. `NOTICE.md` says how a pair reads.
+
+`crates/bench/tests/bench_cpu/decisions_twins.rs` holds its shape on CPU:
+sixty pairs, half over images, a numeric part with its counts of zero over a
+text and an image, every kind asked, a text pair's having state its lacking
+state with the `detail` written in once, an image pair's two images
+differing on the pixels exactly inside `region`, and every capitalized word
+a listed common name or plain word. A model's answers are read by the
+decisions' scenario, `make bench-decisions`, with the authored decisions
+and the entailment set ([bench.md](bench.md#the-decisions-table-scripted-github-999));
+`ignis_bench::decisions::sets::TwinSet` reads the fixture for a GPU test of
+the server's.
