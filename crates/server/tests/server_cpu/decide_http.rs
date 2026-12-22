@@ -3516,6 +3516,57 @@ async fn a_locate_reads_its_candidates_at_1_whatever_the_temperature() {
     assert_eq!(answers[0], answers[1], "the ranking and found at 2 are those at 1");
 }
 
+/// GitHub #1004 with #998: the undetermined option's share is read at the
+/// temperature with the declared options', one distribution over all of
+/// them; the share moves and a `choice`'s winner does not. A noul's no is
+/// what its yes and the share leave.
+#[tokio::test]
+async fn the_undetermined_share_is_read_at_the_temperature_with_the_declared_options() {
+    const HIDDEN: [(&str, &str); 2] = [
+        (
+            "team",
+            r#"{"state":"Help! My payouts have been failing for 3 days.","undetermined":"hidden","questions":{"team":{"type":"choice","instructions":"Which team?","criteria":{"billing":"Payments","technical":"Bugs","sales":"Pricing"}}}}"#,
+        ),
+        (
+            "urgent",
+            r#"{"state":"Help! My payouts have been failing for 3 days.","undetermined":"hidden","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
+        ),
+    ];
+    let whole = |answer: &JsonValue| -> JsonValue {
+        let share = answer["undetermined"].as_f64().expect("a share");
+        let mut whole = match answer["probabilities"].as_object() {
+            Some(probabilities) => probabilities.clone(),
+            None => {
+                let yes = answer["noul"].as_f64().expect("a noul");
+                serde_json::Map::from_iter([("true".to_owned(), json!(yes)), ("false".to_owned(), json!(1.0 - yes - share))])
+            }
+        };
+        whole.insert("undetermined".to_owned(), json!(share));
+        JsonValue::Object(whole)
+    };
+    let mut answers = Vec::new();
+    for temperature in [1.0, 2.0] {
+        let app = server(Arc::new(MockCompute::new())).with_decision_temperature(temperature).app();
+        let mut read = Vec::new();
+        for (id, body) in HIDDEN {
+            let (status, response) = decide(&app, body).await;
+            assert_eq!(status, 200, "{response}");
+            read.push(response["answers"][id].clone());
+        }
+        answers.push(read);
+    }
+    for (at_1, at_2) in answers[0].iter().zip(&answers[1]) {
+        let expected = tempered(&whole(at_1), 2.0);
+        let got = shares(&whole(at_2));
+        assert!(
+            got.iter().all(|(name, p)| (p - expected[name]).abs() < 1e-9),
+            "every share, the undetermined one with them, read at 2: {got:?} from {at_1}"
+        );
+        assert_ne!(at_2["undetermined"], at_1["undetermined"], "the share moved: {at_2} against {at_1}");
+        assert_eq!(at_2.get("choice"), at_1.get("choice"), "the winner did not: {at_2} against {at_1}");
+    }
+}
+
 // ── the undetermined option (GitHub #998) ────────────────────────────────
 
 /// A `noul`, a three-option `choice` and a three-level `score` over `state`,
