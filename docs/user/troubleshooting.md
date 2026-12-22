@@ -905,8 +905,9 @@ structured output; send `tool_choice: "none"`
 ### A `400` naming `tools[i].function.parameters` or `tools[i].function.name`
 
 A strict tool (`strict: true`) is held on the 27B and, from 0.12.2, on
-Qwen4-35B-A3B, and its schema is read as `response_format`'s is under `strict: true`: one outside OpenAI's
-strict subset answers with the same `code`, and a message naming the keyword
+Qwen4-35B-A3B, and its schema is read as `response_format`'s is under
+`strict: true`: one outside OpenAI's strict subset answers with the same
+`code`, and a message naming the keyword
 and where, ``tools[1].function.parameters: strict tool refused, `minLength` at #/properties/a: `minLength` is outside the strict subset``.
 The Responses API holds strict tools too, and there the `param` names the flat
 tool: `tools[i].parameters`, `tools[i].name`.

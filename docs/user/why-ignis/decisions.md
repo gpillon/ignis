@@ -52,10 +52,10 @@ Qwen4-35B-A3B from 18 to all 20 on its NVFP4 file
 `number`, `point` and `box` generate one constrained digit per step with the
 prefix forced (`{"x":` then three digits), so they cost a prefill plus a round
 per digit after the first, which the prefill draws. `locate` finds a line in a
-log, an item in a list or a sentence in a text without generating: calibrated attention heads at the end of the prompt
-narrow the text to a few candidates and a labelled `choice` decides. A log is
-first folded into templates plus values, so nothing near its length is
-prefilled.
+log, an item in a list or a sentence in a text without generating: calibrated
+attention heads at the end of the prompt narrow the text to a few candidates
+and a labelled `choice` decides. A log is first folded into templates plus
+values, so nothing near its length is prefilled.
 
 `POST /v1/decide` and `POST /v1/systemone` are the same handler, and the
 errors follow System One's own table; only `model` must be left out or name

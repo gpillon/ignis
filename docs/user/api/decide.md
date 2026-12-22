@@ -200,7 +200,8 @@ on the question or by the request, the option is refused
 `decide.undetermined_wording` is what the prompt says the option means:
 `None of the above can be told from the evidence` by default, the same text
 for every model, question and kind of evidence, chosen by measurement among
-five candidates that name no kind of evidence ([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+five candidates that name no kind of evidence
+([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
 It changes live too; a wording of your own is one nobody has measured.
 
 Refused before any prefill, `422`: a value other than `hidden`, `answer` or
@@ -208,8 +209,9 @@ Refused before any prefill, `422`: a value other than `hidden`, `answer` or
 on a `locate`, which keeps its own `found`
 ([below](#finding-a-line-or-an-item)), and `hidden` or `answer` on a `point`
 or `box` the heads answer, which reads no "no value", both of which the
-request's value passes by (`undetermined_unsupported`); and `hidden` or `answer` asked of a `number`,
-`scalar`, `point` or `box`, on the question or by the request, on a model
+request's value passes by (`undetermined_unsupported`); and `hidden` or
+`answer` asked of a `number`, `scalar`, `point` or `box`, on the question or
+by the request, on a model
 whose tokenizer does not spell `null` as one token
 (`undetermined_unnameable`): ask them with `"undetermined": "off"`. The
 server's default does not reach them on such a model, nor a `locate`.
@@ -282,8 +284,9 @@ it: a `noul`, the `probabilities` and `confidence` of a `choice` and a
 (a constrained decode's "no value" share too),
 and the probability of each digit a `number`, `scalar`, `point` or `box`
 draws, with the `uncertainty` summed from them. Above 1 the answers soften
-toward even odds; below 1 they sharpen. What is answered does not move: a `choice` has the same winner and a number the same
-digits at any temperature. At 1 every figure is the one the model reads, to
+toward even odds; below 1 they sharpen. What is answered does not move: a
+`choice` has the same winner and a number the same digits at any
+temperature. At 1 every figure is the one the model reads, to
 the last digit.
 
 A `locate` reads its candidates at 1 whatever the setting, so its `found` and

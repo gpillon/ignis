@@ -77,9 +77,10 @@ case. Both tests passed their floor.
 
 Observed: reasoned at its template's default effort, each model is right on
 19 or 20 cases of 20, near the chat's 20 and above what it reads from the
-logits: the 27B 19 (17 read), Qwen4-35B-A3B's NVFP4 file 20 (18 read). The reasoning costs 220 tokens a case on the 27B and
-119 on Qwen4-35B-A3B, and a case takes up to 2.5 s and 1.2 s where a readout
-takes a few tens of milliseconds.
+logits: the 27B 19 (17 read), Qwen4-35B-A3B's NVFP4 file 20 (18 read). The
+reasoning costs 220 tokens a case on the 27B and 119 on Qwen4-35B-A3B, and a
+case takes up to 2.5 s and 1.2 s where a readout takes a few tens of
+milliseconds.
 
 Observed: the 27B's one wrong case, 16, is a reasoning that weighed the claim
 and decided against it: it took "stakeholder map" and "account map" for
