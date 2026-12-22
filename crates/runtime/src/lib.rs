@@ -2039,14 +2039,16 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             // A lane that drew unconstrained leaves nothing behind, so the
             // entry disappears on the round after a run's last set and
             // never outlives the request.
-            let probabilities = match drawn_probabilities.is_empty() {
+            let mut probabilities = match drawn_probabilities.is_empty() {
                 true => Vec::new(),
                 false => match drawn_probabilities.remove(&job.request) {
                     Some(probability) => vec![probability],
                     None => Vec::new(),
                 },
             };
-            if let Some(probability) = drawn_probability {
+            // GitHub #996: a draw that leaves with its round takes its
+            // probability with it.
+            if let Some(probability) = drawn_probability.filter(|_| !job.emits_draw) {
                 drawn_probabilities.insert(job.request, probability);
             }
             // A lane handed a set runs a plain round, one token. The round
@@ -2065,6 +2067,17 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             if job.anchor_emitted {
                 tokens.remove(0);
             }
+            // GitHub #996: a constrained decode's draw leaves with the round
+            // that drew it, after the anchor, as a prompt's last job sends
+            // its pending token (#518); the sequence commits it as the next
+            // round's anchor, so `generated` does not count it yet.
+            let committed = tokens.len() as u32;
+            if job.emits_draw {
+                if let Some(token) = self.model.leaf.pending_token(&sequence.handle) {
+                    tokens.push(token);
+                    probabilities.extend(drawn_probability);
+                }
+            }
             let eos_at = (!job.params.ignore_eos)
                 .then(|| tokens.iter().position(|&token| token == self.eos))
                 .flatten();
@@ -2072,11 +2085,14 @@ impl<L: StepLeaf> RuntimeCompute<L> {
                 // The EOS itself is never emitted.
                 Some(at) => {
                     tokens.truncate(at);
+                    if job.emits_draw {
+                        probabilities.truncate(at);
+                    }
                     released.push(sequence);
                     DecodeOutcome::run_then_finished(tokens, FinishReason::Stop)
                 }
                 None => {
-                    sequence.generated = sequence.generated.saturating_add(tokens.len() as u32 + anchor);
+                    sequence.generated = sequence.generated.saturating_add(committed + anchor);
                     // GitHub #587: a checked lane's pending token, as the
                     // leaf holds it -- the EOS by name, which the next
                     // round would end the request on.

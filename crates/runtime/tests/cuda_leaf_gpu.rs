@@ -114,6 +114,7 @@ fn the_cuda_leaf_prefills_and_decodes_a_real_prompt_through_the_compute_trait() 
                     permitted: None,
                     reasoning_close: None,
                     anchor_emitted: first_with_the_prefill && round == 0,
+                    emits_draw: false,
                     checked: false,
                 }])
                 .unwrap_or_else(|e| panic!("decode_step: {e}"));

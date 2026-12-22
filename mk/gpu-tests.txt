@@ -279,6 +279,7 @@ measured crates/runtime/tests/reasoning_redirect_gpu.rs          41s
 measured crates/runtime/tests/vram_plan_gpu.rs                   40s
 measured crates/server/tests/adaptation_gpu.rs                   55s
 measured crates/server/tests/classify_readout_gpu.rs             20s
+measured crates/server/tests/decide_number_width_gpu.rs          70s
 measured crates/server/tests/decide_reasoned_gpu.rs              294s
 measured crates/server/tests/decide_undetermined_gpu.rs           55s
 measured crates/server/tests/flash_next_serving_gpu.rs           142s

@@ -278,6 +278,7 @@ pub fn decode(compute: &RuntimeCompute<ByteLeaf>, request: RequestId, rounds: u3
         permitted: None,
         reasoning_close: None,
         anchor_emitted: false,
+        emits_draw: false,
         checked: false,
     };
     (0..rounds)

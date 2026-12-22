@@ -8,7 +8,8 @@
 //! GitHub #242 adds three that *do* generate — `number`, `point` and `box` —
 //! by restricting each step to a declared alphabet instead of reading one
 //! position ([`crate::numbers`]). They cost one prefill and a round per
-//! digit, they move `usage.output_tokens` and the throughput panels, and
+//! digit after the first (GitHub #996), they move `usage.output_tokens`
+//! and the throughput panels, and
 //! they are counted in `ignis_decisions_total` beside the readouts. What
 //! they do not have is an **answer mass**, which is why the histogram beside
 //! that counter is readout-only (ADR 0017).

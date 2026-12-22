@@ -79,6 +79,7 @@ fn round(compute: &dyn Compute, request: u64, permitted: Option<&[TokenId]>, clo
         permitted: permitted.map(|ids| ids.to_vec().into()),
         reasoning_close: close,
         anchor_emitted: false,
+        emits_draw: false,
         checked: false,
     };
     compute
