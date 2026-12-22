@@ -2091,16 +2091,24 @@ impl MockCompute {
             // 0.50 ..= 0.999, well clear of both ends.
             _ => 0.5 + (mixed % 500) as f32 / 1000.0,
         };
-        let probability = match temperature == 1.0 || permitted.len() == 1 {
-            true => probability,
-            false => {
-                let others = (permitted.len() - 1) as f64;
-                let own = f64::from(probability).powf(1.0 / f64::from(temperature));
-                let rest = others * ((1.0 - f64::from(probability)) / others).powf(1.0 / f64::from(temperature));
-                (own / (own + rest)) as f32
-            }
+        let probability = match permitted.len() {
+            1 => probability,
+            len => Self::tempered(probability, (len - 1) as f64, temperature),
         };
         crate::constrained::Draw { token, probability, measured: None }
+    }
+
+    /// `probability`, a token's among it and `others` that share the rest
+    /// evenly, read at `temperature` (GitHub #1004): each share raised to
+    /// `1 / temperature` and the token's taken again of their sum. At 1,
+    /// `probability` itself.
+    fn tempered(probability: f32, others: f64, temperature: f32) -> f32 {
+        if temperature == 1.0 {
+            return probability;
+        }
+        let own = f64::from(probability).powf(1.0 / f64::from(temperature));
+        let rest = others * ((1.0 - f64::from(probability)) / others).powf(1.0 / f64::from(temperature));
+        (own / (own + rest)) as f32
     }
 
     /// The mock's prefill draw with a **measured token** (GitHub #1001):
@@ -2125,14 +2133,7 @@ impl MockCompute {
         let share = state
             .measured_share
             .unwrap_or_else(|| 0.05 + (Self::mix(seed, request, request_seed, u32::MAX) % 900) as f32 / 1000.0);
-        let share = match temperature == 1.0 {
-            true => share,
-            false => {
-                let own = f64::from(share).powf(1.0 / f64::from(temperature));
-                let rest = (1.0 - f64::from(share)).powf(1.0 / f64::from(temperature));
-                (own / (own + rest)) as f32
-            }
-        };
+        let share = Self::tempered(share, 1.0, temperature);
         if !permitted.contains(&token) {
             return (Self::draw(seed, state, request, permitted, temperature), share);
         }

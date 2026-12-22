@@ -1280,7 +1280,7 @@ pub fn prefill_program_draw(
     }
     Ok(SpanDraw {
         probability,
-        measured: measures.then_some(share),
+        measured: crate::step_abi::measured_share(measures, share),
         redirected: redirected == 1,
     })
 }
@@ -1749,7 +1749,7 @@ fn prefill_span_call(
     }
     Ok(SpanDraw {
         probability,
-        measured: measures.then_some(share),
+        measured: crate::step_abi::measured_share(measures, share),
         redirected: redirected == 1,
     })
 }
@@ -2177,8 +2177,9 @@ pub fn decode_program_batch_permitted(
 /// draw kept no scores (a verify round's, a redirected one, the per-token
 /// route's, a restored or claimed sequence's) or a later round or prefill
 /// draw has written over them. On the Flash-Next program (Qwen4-35B-A3B's,
-/// GitHub #1006) a verify round's draw keeps none yet (#994). The mask must
-/// be built for the model's vocabulary (248,320 columns on the 27B).
+/// GitHub #1006) a verify round keeps its scores only for a lane whose run
+/// the host cut (#994), as on the 27B. The mask must be built for the
+/// model's vocabulary (248,320 columns on the 27B).
 pub fn repair_program(
     model: &Model,
     pool: &SeqPool,
@@ -3365,7 +3366,7 @@ fn prefill_program_reading(
     }
     let drawn = SpanDraw {
         probability,
-        measured: measures.then_some(share),
+        measured: crate::step_abi::measured_share(measures, share),
         redirected: redirected == 1,
     };
     Ok((drawn, read == 1))

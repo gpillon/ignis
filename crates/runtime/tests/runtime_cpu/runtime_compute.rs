@@ -837,19 +837,6 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
     assert_eq!(calls.decode_params, vec![vec![left, right]]);
 }
 
-/// GitHub #242: the adapter holds the leaf's one-round lag so the scheduler
-/// does not have to.
-///
-/// The leaf draws at the *end* of a call and returns at the *start* of the
-/// next one, and a constrained draw's probability exists only at the moment
-/// of the draw — at most 32 logits, gone by the round that emits the token.
-/// So a round reports the probability held from the round before, and holds
-/// the one it just made. An adapter that reported its own round's draw would
-/// pair every digit with the next digit's confidence, which on a number is
-/// wrong by a factor of ten and looks entirely plausible.
-///
-/// The stub reports a probability for a constrained draw and nothing for a
-/// free one, so what this pins is *which round the number appears on*.
 /// GitHub #1001: a constrained prefill's measured token reaches the leaf with
 /// the job's params, and the share the leaf reports beside the draw leaves
 /// with the prefill's outcome; a prefill that measures nothing reports none.
@@ -870,6 +857,19 @@ fn a_prefills_measured_share_leaves_with_its_outcome() {
     assert_eq!(emitted.probabilities, vec![STUB_PERMITTED_PROBABILITY], "the draw's own probability, beside it");
 }
 
+/// GitHub #242: the adapter holds the leaf's one-round lag so the scheduler
+/// does not have to.
+///
+/// The leaf draws at the *end* of a call and returns at the *start* of the
+/// next one, and a constrained draw's probability exists only at the moment
+/// of the draw — at most 32 logits, gone by the round that emits the token.
+/// So a round reports the probability held from the round before, and holds
+/// the one it just made. An adapter that reported its own round's draw would
+/// pair every digit with the next digit's confidence, which on a number is
+/// wrong by a factor of ten and looks entirely plausible.
+///
+/// The stub reports a probability for a constrained draw and nothing for a
+/// free one, so what this pins is *which round the number appears on*.
 #[test]
 fn the_adapter_holds_a_constrained_draw_for_the_round_that_emits_it() {
     let leaf = Arc::new(StubLeaf::with_tokens([11, 12, 13]));
@@ -3200,6 +3200,27 @@ fn a_round_that_emits_its_draw_sends_it_with_its_probability() {
     }
     let after = compute.decode_step(&[round_after(true, 6, None)]).unwrap().remove(0);
     assert!(after.tokens.is_empty() && after.probabilities.is_empty(), "nothing held for the round after: {after:?}");
+}
+
+/// GitHub #996: a round that must emit its draw and finds no pending token
+/// at the leaf lost the draw: the round fails, the sequence put back, never a
+/// token the reply goes without while the scheduler counts it sent.
+#[test]
+fn a_round_that_must_emit_a_draw_the_leaf_does_not_name_fails_rather_than_drop_it() {
+    let (leaf, compute) = reporting(StubLeaf::with_tokens([3, 4, 5]));
+    let digits: ignis_core::constrained::PermittedSet = vec![3, 4, 5].into();
+    compute
+        .prefill_step(&[PrefillJob {
+            permitted: Some(digits.clone()),
+            ..prefill(1, Some(8))
+        }])
+        .unwrap();
+    let emits = || DecodeJob { emits_draw: true, ..round_after(true, 7, Some(digits.clone())) };
+    leaf.calls.lock().unwrap().pending_reported = false;
+    assert!(compute.decode_step(&[emits()]).is_err(), "a draw the leaf does not name is an error");
+    leaf.calls.lock().unwrap().pending_reported = true;
+    let round = compute.decode_step(&[emits()]).expect("the sequence was put back").remove(0);
+    assert_eq!(round.tokens.len(), 1, "the round after emits its draw: {round:?}");
 }
 
 /// #518: `max_tokens` clamps the round after the prefill counting the anchor

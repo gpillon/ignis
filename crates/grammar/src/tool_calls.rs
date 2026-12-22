@@ -115,21 +115,24 @@ pub(crate) enum CallForm {
     /// whether written as their added tokens or their bytes.
     Tags,
     /// Qwen4-35B-A3B's (GitHub #1008): a call is the text between the token
-    /// `open` and the token `close`.
+    /// `open` and the token `close`. Its body is that model's one shape
+    /// ([`BETWEEN_FUNCTION_OPEN`], [`BETWEEN_PARAMETER_OPEN`],
+    /// [`BETWEEN_FUNCTION_CLOSE`]): a model whose calls stand between two
+    /// tokens with another body needs a form of its own.
     Tokens { open: u32, close: u32 },
 }
 
 /// What a call between two tokens holds after its opening token, up to its
 /// function's name.
-const TOKEN_FUNCTION_OPEN: &str = "\n<function=";
+const BETWEEN_FUNCTION_OPEN: &str = "\n<function=";
 /// What ends a held value in a call between two tokens, where it first
 /// occurs.
 const VALUE_END: &[u8] = b"\n</parameter>";
 /// A call between two tokens closing, every required parameter written.
-const TOKEN_CLOSE: &[u8] = b"\n</function>\n";
+const BETWEEN_FUNCTION_CLOSE: &[u8] = b"\n</function>\n";
 /// A parameter's opener in a call between two tokens, its name between the
 /// two parts.
-const TOKEN_PARAMETER: [&[u8]; 2] = [b"\n<parameter=", b">\n"];
+const BETWEEN_PARAMETER_OPEN: [&[u8]; 2] = [b"\n<parameter=", b">\n"];
 
 /// A held tool's compiled `parameters` and how the call may leave them out.
 pub(crate) struct HeldSchema {
@@ -284,7 +287,7 @@ enum At {
     /// A held call between two tokens, at the next step of `tool`'s call: a
     /// parameter's opener or the function's close, its bytes so far in
     /// [`CallState::pending`].
-    Step { tool: u32 },
+    AwaitingPart { tool: u32 },
     /// A held call between two tokens, closed but for its closing token.
     Closed,
     /// A call between two tokens to a tool that is not held, the line break
@@ -694,10 +697,10 @@ impl ToolCallGrammar {
     /// Advance `s` by one byte; `false` when the byte is a miss (and `s` is
     /// then garbage).
     fn step(&self, s: &mut CallState, b: u8) -> bool {
-        let tokens = self.form != CallForm::Tags;
+        let between_tokens = self.form != CallForm::Tags;
         match s.at {
             // Between two tokens the text opens and ends no call.
-            At::Free { .. } | At::Body { .. } if tokens => true,
+            At::Free { .. } | At::Body { .. } if between_tokens => true,
             At::Free { kmp: k } => {
                 let k = kmp(CALL_OPEN.as_bytes(), k, b);
                 if k as usize == CALL_OPEN.len() {
@@ -722,7 +725,7 @@ impl ToolCallGrammar {
                 }
             }
             At::FunctionTag { at } => {
-                let tag = if tokens { TOKEN_FUNCTION_OPEN } else { FUNCTION_OPEN };
+                let tag = if between_tokens { BETWEEN_FUNCTION_OPEN } else { FUNCTION_OPEN };
                 if tag.as_bytes()[at as usize] != b {
                     return false;
                 }
@@ -741,12 +744,12 @@ impl ToolCallGrammar {
                             s.written.resize(held.parameters.declared().len(), false);
                             s.pending.clear();
                             s.starts.clear();
-                            match tokens {
-                                true => s.at = At::Step { tool },
+                            match between_tokens {
+                                true => s.at = At::AwaitingPart { tool },
                                 false => self.enter(s, tool, JUNK),
                             }
                         }
-                        None if tokens => s.at = At::BodyLine,
+                        None if between_tokens => s.at = At::BodyLine,
                         None => s.at = At::Body { kmp: 0 },
                     }
                     return true;
@@ -767,9 +770,9 @@ impl ToolCallGrammar {
                 };
                 true
             }
-            At::Value(v) if tokens => self.token_value_byte(s, v, b),
+            At::Value(v) if between_tokens => self.token_value_byte(s, v, b),
             At::Value(v) => self.value_byte(s, v, b),
-            At::Step { tool } => self.token_step(s, tool, b),
+            At::AwaitingPart { tool } => self.token_step(s, tool, b),
             At::Closed => false,
             At::BodyLine => {
                 s.at = At::Body { kmp: 0 };
@@ -824,7 +827,7 @@ impl ToolCallGrammar {
         let parameters = &self.tool(tool).parameters;
         let mut started = false;
         if parameters.may_close(&s.written) {
-            match spelled(&s.pending, &[TOKEN_CLOSE]) {
+            match spelled(&s.pending, &[BETWEEN_FUNCTION_CLOSE]) {
                 Some(true) => {
                     s.pending.clear();
                     s.at = At::Closed;
@@ -836,7 +839,7 @@ impl ToolCallGrammar {
         }
         let mut opened = None;
         for (index, name) in parameters.openable(&s.written) {
-            match spelled(&s.pending, &[TOKEN_PARAMETER[0], name.as_bytes(), TOKEN_PARAMETER[1]]) {
+            match spelled(&s.pending, &[BETWEEN_PARAMETER_OPEN[0], name.as_bytes(), BETWEEN_PARAMETER_OPEN[1]]) {
                 Some(true) => opened = Some(index),
                 Some(false) => started = true,
                 None => {}
@@ -920,7 +923,7 @@ impl ToolCallGrammar {
         if v.close as usize == VALUE_END.len() {
             s.json.configs.clear();
             s.pending.clear();
-            s.at = At::Step { tool: v.tool };
+            s.at = At::AwaitingPart { tool: v.tool };
             return true;
         }
         s.at = At::Value(v);

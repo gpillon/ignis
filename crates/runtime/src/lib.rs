@@ -1140,6 +1140,13 @@ pub trait StepLeaf: Send + Sync + 'static {
     fn blob_identity(&self) -> BlobIdentity {
         BlobIdentity::UNSET
     }
+    /// GitHub #951: the tokens of `sequence`'s next span, as the scheduler
+    /// names it for the prefill that follows ([`Compute::prefill_step_next`]):
+    /// a hint that prefill takes, a leaf readying that span's work while the
+    /// card runs its own (Flash-Next's prompt chunk graphs). 0 is none. By
+    /// default unread.
+    fn next_span(&self, _sequence: &mut Self::Sequence, _tokens: u32) {}
+
     /// Warm one sequence with a prefill span.
     ///
     /// `out_logits`, when `Some`, is filled with the span's **last**
@@ -1185,13 +1192,6 @@ pub trait StepLeaf: Send + Sync + 'static {
     /// `keeps_scores` (GitHub #287) is the job's [`PrefillJob::checked`]: the
     /// span's draw keeps its scores for [`StepLeaf::repair`]. Without it the
     /// leaf keeps none and does no device work for them.
-    /// GitHub #951: the tokens of `sequence`'s next span, as the scheduler
-    /// names it for the prefill that follows ([`Compute::prefill_step_next`]):
-    /// a hint that prefill takes, a leaf readying that span's work while the
-    /// card runs its own (Flash-Next's prompt chunk graphs). 0 is none. By
-    /// default unread.
-    fn next_span(&self, _sequence: &mut Self::Sequence, _tokens: u32) {}
-
     ///
     /// GitHub #1001: `params.measured`, on a span with a permitted set, is
     /// the token whose share of the set and itself the draw also reports
@@ -1280,7 +1280,8 @@ pub trait StepLeaf: Send + Sync + 'static {
     /// the scores of its column kept for [`StepLeaf::repair`]. `lane` indexes
     /// `lanes`. Every other lane's round is unchanged. The default is a leaf
     /// with no host cut: [`StepLeaf::decode`], which runs a round with a
-    /// checked lane plain (the Flash-Next program's for now, #994).
+    /// checked lane plain; both real leaves cut (the Flash-Next program's
+    /// from #994).
     fn decode_cut(
         &self,
         model: &Self::Model,
@@ -2028,6 +2029,25 @@ impl<L: StepLeaf> RuntimeCompute<L> {
                 return Err(RuntimeError::Leaf(code).into());
             }
         };
+        // GitHub #996: a round that emits its draw sends the leaf's pending
+        // token. A leaf that names none for such a lane lost the draw: its
+        // fault, reported with the batch put back as above, never a token
+        // the reply silently goes without.
+        let pending: Vec<Option<TokenId>> = batch
+            .iter()
+            .enumerate()
+            .map(|(index, (job, sequence))| match active[index] && job.emits_draw {
+                true => self.model.leaf.pending_token(&sequence.handle),
+                false => None,
+            })
+            .collect();
+        let lost = batch.iter().enumerate().any(|(index, (job, _))| active[index] && job.emits_draw && pending[index].is_none());
+        if lost {
+            for (job, sequence) in batch {
+                sequences.insert(job.request, sequence);
+            }
+            return Err(ComputeError::Kernel(-1));
+        }
 
         let mut decoded = decoded.into_iter();
         let mut released = Vec::new();
@@ -2087,11 +2107,9 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             // its pending token (#518); the sequence commits it as the next
             // round's anchor, so `generated` does not count it yet.
             let committed = tokens.len() as u32;
-            if job.emits_draw {
-                if let Some(token) = self.model.leaf.pending_token(&sequence.handle) {
-                    tokens.push(token);
-                    probabilities.extend(drawn_probability);
-                }
+            if let Some(token) = pending[index] {
+                tokens.push(token);
+                probabilities.extend(drawn_probability);
             }
             let eos_at = (!job.params.ignore_eos)
                 .then(|| tokens.iter().position(|&token| token == self.eos))

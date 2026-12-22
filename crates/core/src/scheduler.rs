@@ -788,7 +788,7 @@ pub trait Compute: Send + Sync {
     /// lane's round changes: an unchecked lane keeps its drafts and the round
     /// its graph. The default is a backend with no host cut, whose
     /// [`Compute::decode_step`] runs a checked lane's round plain (the mock
-    /// wrappers', and the Flash-Next program's for now, #994).
+    /// wrappers').
     fn decode_step_cut(
         &self,
         jobs: &[DecodeJob],
