@@ -181,7 +181,13 @@ opening step's second choice after `null`, which `hidden` takes away.
 ## Limits and unknowns
 
 - One run of each start, one card, Qwen4-35B-A3B's trellis file only; the
-  NVFP4 file is unmeasured.
+  NVFP4 file was read in process alone, on 2026-12-22
+  (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4`, `decide_no_value_gpu`'s Qwen4-35B-A3B
+  test): 15 of 18 numeric pairs separated (0.879 / 0.057; not the apples, the
+  runner, the weighing scale), 1 of 5 counts of zero (0.166 / 0.007), 8 of 8
+  spatial pairs (0.982 / 0.001), every count of zero read 0 under `hidden` and
+  `answer`, and the 34 cases measured before all right under `off` and under
+  `hidden`; the thermometer's twin with the detail read -7.5 under `hidden`.
 - The sentence that offers `null` is one text, not chosen among candidates on
   the twin set; the first candidate's figures are on the 27B alone.
 - Eighteen numeric pairs and five counts of zero, synthetic and short: a share
