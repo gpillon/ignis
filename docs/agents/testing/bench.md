@@ -641,23 +641,29 @@ with its own `make stop` after. The table names the drafter the server reports
   drafter; alone with DFlash2 the free answer here is not the held text (the
   schema's own block changes it), which is the low end of that spread. Misses
   0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
-  This run and the next predate the one prompt: the held request still had
-  the server's schema block, and drafts kept was the accepted share over the
-  whole cell, entry gap and tail included.
-- **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994, the card
-  shared; the tool call served from #1008, below). `held/free` JSON
-  answer alone / beside: MTP 0.935 / 1.020, DFlash2 0.734 / 0.982; drafts
-  kept beside a held request 69.9% (MTP) and 63.6% (DFlash2) against 71.8%
-  and 64.8% beside a free one; misses 1.10 per 100 tokens held. The free
-  answer is twice the held one's length here (348 tokens against 181), so the
-  alone ratio reads the text as much as the hold
-  ([finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md)).
+  This run predates the one prompt: the held request still had the server's
+  schema block, and drafts kept was the accepted share over the whole cell,
+  entry gap and tail included. Over the one prompt (2026-12-22, spec #997's
+  integration at `6251472a7`, each load started with an empty config file,
+  one hold of the card) DFlash2 reads 1.084 / 0.955 for the JSON answer and
+  1.211 / 1.025 for the tool call. The free JSON answer, which parses too, is
+  still another text than the held one (314.0 tokens against 235.0 alone,
+  201.0 against 235.0 beside): the grammar makes it so, not the prompt, and
+  that ratio is no twin's. Drafts kept 0.88 (JSON answer) and 1.01 (tool
+  call); misses 1.28 per 100 tokens held.
+- **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994 and
+  #1008, over the one prompt, in the same hold of the card as the 27B's read
+  above). `held/free` JSON answer alone / beside: MTP 0.978 / 0.988, DFlash2
+  1.020 / 1.026; tool call alone / beside: MTP 1.133 / 0.994, DFlash2 1.130 /
+  1.043, the same 60 tokens a request held and free. The JSON answer is 467.0
+  tokens free against 453.0 held at one lane, no free one parsing as a bare
+  JSON object. Drafts kept 1.10 (MTP) and 1.04 (DFlash2) for the JSON answer,
+  1.04 and 1.02 for the tool call; misses 0.88 per 100 tokens held
+  ([the JSON answer's finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md),
+  [the tool call's](../../findings/2026-12-22-qwen4-35b-a3b-holds-a-tools-call-between-its-two-call-tokens.md),
+  which keep their first reads, on two prompts, as corrected).
   `make start MODEL=qwen4-35b-a3b SPEC=dflash2` needs `DRAFT_TOKENS=7`: the
-  window the profile gives the MTP head is the head's. The tool call (#1008,
-  the MTP head, one start): `held/free` alone 1.114, beside 1.004, the same
-  60 tokens a request in the same rounds, drafts kept 79.1% / 67.9% held
-  against 79.5% / 67.8% free; the JSON answer's 0.941 / 1.024 in that run
-  ([finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-a-tools-call-between-its-two-call-tokens.md)).
+  window the profile gives the MTP head is the head's.
 - **A model that does not serve it.** A held request refused
   `model_unsupported` (Flash-Next before its ticket, #581) is
   not a figure: the kind is reported as not served, and when both kinds are the

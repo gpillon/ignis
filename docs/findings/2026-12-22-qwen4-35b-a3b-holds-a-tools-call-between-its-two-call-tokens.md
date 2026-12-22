@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B holds a tool's call to its schema between its two call tokens: on the RTX 5090 every call of the 27B's agent corpus parses and fits on both files with each drafter, and a held call writes at 1.00 of a free one's speed beside other requests with the MTP head
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-22
 - Last verified: 2026-12-22
 - Scope: serving / held tools (`strict: true`, the Responses API's default, `--model-tool-arguments held`) on
@@ -10,7 +10,8 @@
 - Topic: structured-output
 - Related: [GitHub #1008](https://github.com/gpillon/ignis/issues/1008), [GitHub #997](https://github.com/gpillon/ignis/issues/997), [GitHub #994](https://github.com/gpillon/ignis/issues/994), [GitHub #1005](https://github.com/gpillon/ignis/issues/1005), [GitHub #581](https://github.com/gpillon/ignis/issues/581), [ADR 0094](../adr/0094-a-held-tools-call-is-checked-as-the-model-writes-it-in-its-own-order-and-a-value-ends-only-where-the-call-continues.md), [the answer held on this model](2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md), [held tools on the 27B](2026-11-15-held-tools-served-on-the-27b.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B: the 27B's agent corpus held between the model's call tokens, both files, MTP and DFlash2: 77 calls a load, all valid, every miss repaired; a held call at 1.00 of a free one beside three requests, MTP.
+- Corrected by: [GitHub #1005](https://github.com/gpillon/ignis/issues/1005)
+- Summary: RTX 5090, Qwen4-35B-A3B: the 27B's agent corpus held between the model's call tokens, both files, MTP and DFlash2: 77 calls a load, all valid, every miss repaired; a held call at 1.004 and 0.994 of a free one beside three requests, MTP.
 
 ## Question
 
@@ -96,6 +97,39 @@ The held and the free call are the same 60 tokens a request, written in 69
 verify rounds each when alone (102 and 105 drafts accepted) and in 1,470
 against 1,472 rounds beside three.
 
+> **Corrected 2026-12-22 (#1005).** The JSON answer's two rows compared two
+> prompts, as #994's first read did: the held request carried the server's
+> schema block, the free one did not
+> ([the correction](2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md)).
+> The tool call's free and held requests were one prompt already, and its
+> held over free stands. The drafts columns above are the share the server
+> accepted over the whole cell, the neighbours' entry gap and tail in it, and
+> the neighbours' rate is pooled over the same span; the corrected bench reads
+> both over the measured requests alone, and its run follows.
+
+The corrected bench's run, 2026-12-22, spec #997's integration tree at
+`6251472a7`, the same NVFP4 file, one server start for each drafter (DFlash2
+at 7 drafts), each started with an empty config file, the loads in one hold
+of the card; three requests a cell, the same 60 tokens a request held and
+free in every cell, no miss. `Drafted a token` is the tokens the server
+drafted over every token written in the measured requests' window; beside
+three, the held cell's over the free cell's is what the requests beside a
+held call keep of their drafts. The raw tables and records are in the main
+checkout's `.scratch/997/wt-1006/final/cells/`.
+
+| Drafter | Placement | Free tok/s | Held tok/s | Held over free | Drafted a token, free / held cell | Accepted, free / held cell | Neighbours' tok/s beside free / held |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MTP head | alone | 291.7 | 330.4 | 1.133 | 0.733 / 0.717 | 79.5% / 79.1% | |
+| MTP head | beside three | 200.6 | 199.4 | **0.994** | 0.774 / 0.809 | 77.2% / 72.5% | 181.8 / 175.6 |
+| DFlash2, 7 drafts | alone | 237.8 | 268.8 | 1.130 | 2.517 / 2.517 | 21.9% / 21.9% | |
+| DFlash2, 7 drafts | beside three | 167.3 | 174.5 | 1.043 | 0.749 / 0.760 | 60.9% / 62.1% | 178.1 / 179.5 |
+
+Drafts kept beside a held call: 1.04 of beside a free one with the MTP head,
+1.02 with DFlash2. Alone, the held and the free call ran 69 verify rounds
+each with the MTP head (102 and 105 drafts accepted), 72 and 75 with DFlash2
+(99 each). The JSON answer of the same runs, over one prompt, writes at 0.978
+of the free one alone and 0.988 beside three with the MTP head.
+
 The suite over the mock engine with this model's identity and call form
 (`qwen4_held_tools_http::`, the 27B's 34 held tools tests) and the grammar's
 own tests between two tokens hold the rest: misses repaired into the form,
@@ -112,6 +146,13 @@ trellis file and 84% on the NVFP4 one). A held call writes at 1.004 of the
 same call free beside three other requests, which keep their drafts and their
 rate, and at 1.114 alone. The held JSON answer's figures repeat #994's (0.941
 and 1.024 against 0.935 and 1.020).
+
+> **Corrected 2026-12-22 (#1005).** On the corrected bench a held call writes
+> at 0.994 of the same call free beside three other requests and 1.133 alone
+> with the MTP head, and at 1.043 and 1.130 with DFlash2; the requests beside
+> it draft 1.04 and 1.02 of what they draft beside a free one. The JSON
+> answer's 0.941 and 1.024 were two prompts' figures, as #994's were: over one
+> prompt it reads 0.978 and 0.988.
 
 Inferred: the call is the same text held and free, so the grammar costs it
 nothing measurable; the alone ratio above 1 is the request-level timing,
@@ -135,7 +176,8 @@ prefill in it, which the 27B's recorded run reads the same way (1.13 alone,
   over the mock engine only.
 - The speed is one run on a shared card, three requests a cell, one file and
   one drafter (the NVFP4 file, the MTP head); DFlash2's cost on a held call
-  was not timed.
+  was not timed. *Corrected 2026-12-22 (#1005): the corrected bench's run
+  times it, 1.043 beside three and 1.130 alone; two runs in all, one file.*
 - The corpus's cases are the 27B's; a case built against this model's own
   habits may miss more.
 
