@@ -78,6 +78,9 @@ ends with a `logits <arm> {...}` line in the fixture's form, and
 {...}` line). `decide_scalar_gpu.rs` runs on the same arms, with the same
 default, and asserts every case: the balance's −0.75 too since #671 made the
 spaced minus the sign, before which it read right on 3 of the 14 arms.
+Every router `support/decide_arms.rs` builds answers under `undetermined:
+off` (`recorded_decide`, GitHub #1000), as `qwen4_decide_gpu.rs`'s do: the
+sets were recorded on that prompt, and the server's default is `hidden`.
 `decide_entailment_fixture.rs` checks the set's shape on CPU: 20 cases, 19
 and 20 ignis's and "yes" gates, every tier the one the rule gives from the
 case's logits, every label a gate case, every arm loading the shape it
@@ -108,3 +111,19 @@ decisions' scenario, `make bench-decisions`, with the authored decisions
 and the entailment set ([bench.md](bench.md#the-decisions-table-scripted-github-999));
 `ignis_bench::decisions::sets::TwinSet` reads the fixture for a GPU test of
 the server's.
+
+## The undetermined option's default (GitHub #1000)
+
+`decide_undetermined_gpu.rs` asks the 144 authored decisions and the twin
+set's pairs read from the logits through `/v1/decide` with no `undetermined`
+anywhere, on the 27B (the `s-fp8-yarn3.5` arm) and on Qwen4-35B-A3B (the
+trellis file, or the NVFP4 one under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4`), and
+holds `hidden`, the server's default: every answer carries the option's
+share, no `choice` comes back without an option, and the authored decisions
+right and the twin pairs separated stay above the finding's counts less a
+margin written before the test first ran
+([the finding](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+It reads the sets and the answers with the decisions' scenario's own code
+(`ignis_bench::decisions`), so its two lines read as `make bench-decisions`'s
+rows. The existing gates stay on `off` (above): a change to the option's
+wording or to its default moves this test alone.

@@ -28,7 +28,9 @@
 //!
 //! Every line a set prints is what the finding records. Under
 //! `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the file is the one whose experts are
-//! NVFP4.
+//! NVFP4. The routers answer under `undetermined: off`
+//! (`decide_arms::recorded_decide`, GitHub #1000), the prompt the finding was
+//! measured on, whatever the server's default.
 //!
 //! Machine-local: CI has neither the model's files nor a card. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
@@ -120,7 +122,8 @@ fn load(drafter: &[&str], drafts: &str) -> Option<(Loaded, String)> {
     };
     let server = ignis_server::Server::from_active(loaded.model.clone())
         .with_metrics()
-        .with_request_timeout(Duration::from_secs(180));
+        .with_request_timeout(Duration::from_secs(180))
+        .with_decide(decide_arms::recorded_decide());
     let metrics = server.metrics_app().expect("metrics are on");
     Some((Loaded { app: Some(server.app()), metrics, model: Some(loaded.model) }, format!("{file}/{drafts}")))
 }
@@ -688,6 +691,7 @@ async fn a_decision_read_at_a_temperature_keeps_its_answer_and_moves_its_shares(
     let at = |temperature: f64| {
         ignis_server::Server::from_active(active.clone().with_decision_temperature(temperature))
             .with_request_timeout(Duration::from_secs(180))
+            .with_decide(decide_arms::recorded_decide())
             .app()
     };
     let apps = [loaded.app().clone(), at(2.0), at(1.0), at(0.5)];

@@ -32,17 +32,24 @@ use crate::reasoning_template::{effort_token, encode, ReasoningTemplate, OPENING
 
 const MODEL: &str = "test-model";
 
+/// The `decide` group these tests answer under: the server's own with the
+/// undetermined option `off` (GitHub #1000), so a readout names its declared
+/// options' tokens alone unless a request asks for the option.
+fn decide_group() -> DecideGroup {
+    DecideGroup { undetermined: ignis_server::decide::Undetermined::Off, ..DecideGroup::default() }
+}
+
 fn server(compute: Arc<MockCompute>) -> Server {
     let scheduler = ConcreteScheduler::with_config(
         SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },
         compute as Arc<dyn ignis_core::Compute>,
     );
-    Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate))
+    Server::new(Engine::new(Box::new(scheduler)), Box::new(ReasoningTemplate)).with_decide(decide_group())
 }
 
 /// [`server`] with `decide.thinking_budget` at `limit`.
 fn limited(compute: Arc<MockCompute>, limit: u32) -> Server {
-    server(compute).with_decide(DecideGroup { thinking_budget: limit, ..DecideGroup::default() })
+    server(compute).with_decide(DecideGroup { thinking_budget: limit, ..decide_group() })
 }
 
 async fn decide(app: &axum::Router, body: &str) -> (u16, JsonValue) {
