@@ -33,6 +33,11 @@
 //!    the vocabulary, are errors rather than truncations or reads past the
 //!    end of a row; and a round's logits copy, a Flash-Next round's (GitHub
 //!    #329 item 5), is refused on the 27B rather than left unwritten.
+//! 6. **The probability read at a permitted temperature** (GitHub #1004)
+//!    is the set's softmax with its logits divided by it, against the host's
+//!    from the same logits, on the prefill's draw and per lane in a round;
+//!    the draw itself never moves, and at 0 and at 1 the share is the one
+//!    the leaf always reported, bit for bit.
 //!
 //! Explicit GPU profile (ADR 0006, GitHub #38): outside `IGNIS_GPU_PROFILE=1`
 //! a missing artifact or GPU is a skip; under the profile it is a failure.
@@ -49,8 +54,8 @@ use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b};
 use ignis_core::seq::{Seq, SeqPool, SeqPoolBudget};
 use ignis_core::step::{
-    PermittedLane, SamplingParams, decode_flash_next, decode_program_batch_permitted,
-    prefill_program_permitted, prefill_program_sampled,
+    LaneDraw, PermittedLane, SamplingParams, decode_flash_next, decode_program_batch_permitted,
+    decode_program_round, prefill_program_draw, prefill_program_permitted, prefill_program_sampled,
 };
 
 fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
@@ -94,12 +99,17 @@ fn prefill(model: &Model, pool: &SeqPool, sequence: &mut Seq<'_>, logits: &mut [
 /// The softmax of `ids`' logits over `ids` alone — what the device reports
 /// for the token it committed, computed here from the host's own copy.
 fn restricted(logits: &[f32], ids: &[i32], chosen: i32) -> f64 {
+    restricted_at(logits, ids, chosen, 1.0)
+}
+
+/// [`restricted`] with every logit divided by `temperature` (GitHub #1004).
+fn restricted_at(logits: &[f32], ids: &[i32], chosen: i32, temperature: f64) -> f64 {
     let highest = ids
         .iter()
         .map(|&id| logits[id as usize] as f64)
         .fold(f64::NEG_INFINITY, f64::max);
-    let total: f64 = ids.iter().map(|&id| (logits[id as usize] as f64 - highest).exp()).sum();
-    let own = (logits[chosen as usize] as f64 - highest).exp();
+    let total: f64 = ids.iter().map(|&id| ((logits[id as usize] as f64 - highest) / temperature).exp()).sum();
+    let own = ((logits[chosen as usize] as f64 - highest) / temperature).exp();
     own / total
 }
 
@@ -139,7 +149,8 @@ fn a_permitted_set_is_the_only_thing_a_lane_can_commit() {
         KvFormat::Bf16,
     )
     .unwrap_or_else(|e| panic!("model load: {e}"));
-    let pool = new_pool(2).unwrap_or_else(|e| panic!("seq pool: {e}"));
+    // Three slots: section 6's round runs three lanes.
+    let pool = new_pool(3).unwrap_or_else(|e| panic!("seq pool: {e}"));
     let vocab = ModelConfig::qwen38_27b().vocab as usize;
     let mut logits = vec![0f32; vocab];
 
@@ -338,4 +349,80 @@ fn a_permitted_set_is_the_only_thing_a_lane_can_commit() {
     )
     .expect_err("the 27B refuses a round's logits copy");
     assert!(error.contains("out_logits is read on a Flash-Next load only"), "{error}");
+
+    // ── 6. the probability read at a permitted temperature (#1004) ───────
+    drop(sequence);
+    // The prefill's draw: the same token at every temperature, its share the
+    // set's softmax at it, and at 0 and 1 the share section 3 read.
+    let tempered_draw = |temperature: f32| -> (i32, f32) {
+        let mut sequence = pool.alloc(MAX_CONTEXT).unwrap_or_else(|e| panic!("alloc: {e}"));
+        let draw = LaneDraw { permitted: &set, permitted_temperature: temperature, ..LaneDraw::free(SamplingParams::greedy()) };
+        let drawn = prefill_program_draw(&model, &pool, &mut sequence, &prompt(), 0, 0, None, false, false, draw, None)
+            .unwrap_or_else(|e| panic!("prefill at {temperature}: {e}"));
+        let (tokens, _) = decode_program_batch_permitted(
+            &model,
+            &pool,
+            &mut [&mut sequence],
+            &[PermittedLane { sampling: SamplingParams::greedy(), permitted: &[] }],
+        )
+        .unwrap_or_else(|e| panic!("round after a prefill at {temperature}: {e}"));
+        (tokens[0], drawn.probability)
+    };
+    assert!(greedy_probability < 1.0, "a share below 1 can move: {greedy_probability}");
+    for temperature in [1.0f32, 0.0] {
+        let (token, probability) = tempered_draw(temperature);
+        assert_eq!(token, greedy, "at {temperature}");
+        assert_eq!(
+            probability.to_bits(),
+            greedy_probability.to_bits(),
+            "at {temperature} the share is the model's own, bit for bit: {probability} against {greedy_probability}"
+        );
+    }
+    let mut shares = Vec::new();
+    for temperature in [0.5f32, 2.0] {
+        let (token, probability) = tempered_draw(temperature);
+        let expected = restricted_at(&logits, &set, greedy, f64::from(temperature));
+        eprintln!("ignis permitted gpu: at {temperature}, p {probability} (host {expected:.6}, at 1 {greedy_probability})");
+        assert_eq!(token, greedy, "the draw never moves with the temperature: at {temperature}");
+        assert!(
+            (probability as f64 - expected).abs() < 5e-3,
+            "at {temperature} the share {probability} is the set's softmax at it, {expected:.6}"
+        );
+        shares.push(probability);
+    }
+    assert!(shares[0] > greedy_probability && greedy_probability > shares[1], "{shares:?} around {greedy_probability}");
+
+    // A round: each lane's share at its own temperature, staged per lane.
+    // Three lanes in one state, the free successor pending in each.
+    let mut lanes: Vec<_> = (0..3).map(|_| pool.alloc(MAX_CONTEXT).unwrap_or_else(|e| panic!("alloc: {e}"))).collect();
+    for lane in &mut lanes {
+        prefill(&model, &pool, lane, &mut logits);
+    }
+    let temperatures = [1.0f32, 2.0, 0.5];
+    let draws: Vec<LaneDraw<'_>> = temperatures
+        .iter()
+        .map(|&temperature| LaneDraw { permitted: &set, permitted_temperature: temperature, ..LaneDraw::free(SamplingParams::greedy()) })
+        .collect();
+    let mut refs: Vec<_> = lanes.iter_mut().collect();
+    let drawn = decode_program_round(&model, &pool, &mut refs, &draws, None).unwrap_or_else(|e| panic!("tempered round: {e}"));
+    eprintln!("ignis permitted gpu: a round at {temperatures:?}: {drawn:?}");
+    let (tokens, _) = decode_program_batch_permitted(
+        &model,
+        &pool,
+        &mut refs,
+        &[
+            PermittedLane { sampling: SamplingParams::greedy(), permitted: &[] },
+            PermittedLane { sampling: SamplingParams::greedy(), permitted: &[] },
+            PermittedLane { sampling: SamplingParams::greedy(), permitted: &[] },
+        ],
+    )
+    .unwrap_or_else(|e| panic!("round after the tempered one: {e}"));
+    assert!(tokens.iter().all(|&token| token == tokens[0] && set.contains(&token)), "one draw at every temperature: {tokens:?}");
+    assert!(drawn[0].probability < 1.0, "a share below 1 can move: {}", drawn[0].probability);
+    assert!(
+        drawn[2].probability > drawn[0].probability && drawn[0].probability > drawn[1].probability,
+        "each lane's share at its own temperature: {drawn:?}"
+    );
+    drop(refs);
+    drop(lanes);
 }

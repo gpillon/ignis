@@ -254,6 +254,41 @@ fn jevs_score_example_answers_in_jevs_score_shape() {
     assert!(json["confidence"].is_number());
 }
 
+/// GitHub #1004: a question read at a temperature reports the shares of its
+/// logits divided by it. The figures are worked by hand from the shares at
+/// 1: each raised to the temperature's inverse, then renormalized.
+#[test]
+fn a_question_read_at_a_temperature_reports_the_shares_of_its_logits_divided_by_it() {
+    let at = |body: &str, temperature: f64| PreparedQuestion { temperature, ..prepared(body)[0].clone() };
+    let close = |got: f64, want: f64| (got - want).abs() < 1e-6;
+
+    let soft = answer_for(&at(JEV_CHOICE, 2.0), &readout_of(&[0.08, 0.85, 0.07]));
+    let Answer::Choice { choice, probabilities, confidence } = &soft else { panic!("{soft:?}") };
+    assert_eq!(choice, "technical", "the winner is the winner at any temperature");
+    assert!(close(probabilities["billing"], 0.192492205), "{probabilities:?}");
+    assert!(close(probabilities["technical"], 0.627447824), "{probabilities:?}");
+    assert!(close(probabilities["sales"], 0.180059971), "{probabilities:?}");
+    assert!(close(*confidence, 0.627447824), "{confidence}");
+    let sharp = answer_for(&at(JEV_CHOICE, 0.5), &readout_of(&[0.08, 0.85, 0.07]));
+    let Answer::Choice { choice, confidence, .. } = &sharp else { panic!("{sharp:?}") };
+    assert_eq!(choice, "technical");
+    assert!(close(*confidence, 0.984600709), "{confidence}");
+
+    let Answer::Noul { noul } = answer_for(&at(JEV_NOUL, 2.0), &readout_of(&[0.92, 0.08])) else { panic!() };
+    assert!(close(noul, 0.772270001), "{noul}");
+    let Answer::Noul { noul } = answer_for(&at(JEV_NOUL, 0.5), &readout_of(&[0.92, 0.08])) else { panic!() };
+    assert!(close(noul, 0.99249531), "{noul}");
+
+    let soft = answer_for(&at(JEV_SCORE, 2.0), &readout_of(&[0.05, 0.3, 0.65]));
+    let Answer::Score { score, probabilities, confidence, .. } = &soft else { panic!("{soft:?}") };
+    assert!(close(*score, 1.369317665), "a score is read on its tempered levels: {score}");
+    assert!(close(probabilities["2"], 0.511060285), "{probabilities:?}");
+    let Answer::Score { confidence: at_1, .. } = answer_for(&prepared(JEV_SCORE)[0], &readout_of(&[0.05, 0.3, 0.65])) else {
+        panic!()
+    };
+    assert!(*confidence < at_1, "softer, so more spread: {confidence} against {at_1}");
+}
+
 #[test]
 fn jevs_bare_noul_example_needs_no_criteria() {
     // Jev's first example carries no `criteria` at all: for a noul they are

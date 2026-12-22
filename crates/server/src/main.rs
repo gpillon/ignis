@@ -246,6 +246,8 @@ async fn main() {
         decode_share_percent: _,
         overtake_share_percent: _,
         overtake_max_passes: _,
+        // Read at a load, into the model's `ActiveModel` (GitHub #1004).
+        decision_temperature_milli: _,
         max_context: _,
         default_max_tokens,
         kv_format: _,

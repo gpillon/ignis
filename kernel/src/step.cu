@@ -170,6 +170,14 @@ bool unconstrained(const ignis_sampling_params &sampling) {
   return sampling.permitted_count == 0;
 }
 
+// GitHub #1004: a constrained lane whose probability is read at a
+// temperature of its own. 0 and 1 are the model's own share, and stage
+// nothing.
+bool tempered(const ignis_sampling_params &sampling) {
+  return !unconstrained(sampling) && sampling.permitted_temperature > 0.0f &&
+         sampling.permitted_temperature != 1.0f;
+}
+
 // P3-03 (GitHub #99): `sampling->size` must match what this leaf compiled
 // against (ADR 0016) -- checked wherever a caller-supplied
 // ignis_sampling_params is read.
@@ -245,6 +253,13 @@ int32_t sample_single(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq,
       staged = cudaMemcpyAsync(model->sampling_decode_permitted_counts->p, &count, sizeof(count),
                                cudaMemcpyHostToDevice, model->stream);
     }
+    // GitHub #1004: a tempered lane's temperature rides lane 0 of the
+    // probabilities' row, which the probability kernel reads before it
+    // writes there; a lane at 0 or 1 stages nothing and reads none.
+    if (staged == cudaSuccess && tempered(sampling)) {
+      staged = cudaMemcpyAsync(model->sampling_decode_permitted_probs->p, &sampling.permitted_temperature,
+                               sizeof(float), cudaMemcpyHostToDevice, model->stream);
+    }
     if (staged != cudaSuccess) {
       set_error(std::string("ignis_program: cudaMemcpyAsync(permitted set) failed: ") +
                 cudaGetErrorString(staged));
@@ -296,6 +311,8 @@ int32_t sample_single(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq,
             static_cast<const int32_t *>(model->sampling_decode_permitted_counts->p),
             IGNIS_MAX_PERMITTED_TOKENS,
             static_cast<const int32_t *>(model->sampling_single_out->p),
+            tempered(sampling) ? static_cast<const float *>(model->sampling_decode_permitted_probs->p)
+                               : nullptr,
             static_cast<float *>(model->sampling_decode_permitted_probs->p),
             model->stream) != 0) {
       set_error("ignis_program: permitted-set probability launch failed");
@@ -3583,6 +3600,10 @@ extern "C" int32_t ignis_program_decode(struct ignis_model *model,
   std::vector<std::int32_t> permitted(batch_size * IGNIS_MAX_PERMITTED_TOKENS, -1);
   std::vector<std::int32_t> permitted_counts(batch_size, 0);
   bool any_constrained = false;
+  // GitHub #1004: each lane's permitted temperature, staged only when some
+  // lane reads its probability at one other than 0 or 1.
+  std::vector<float> permitted_temperatures(batch_size, 1.0f);
+  bool any_tempered = false;
 
   try {
     for (uint64_t i = 0; i < batch_size; ++i) {
@@ -3636,6 +3657,8 @@ extern "C" int32_t ignis_program_decode(struct ignis_model *model,
       }
       permitted_counts[i] = static_cast<std::int32_t>(lane.permitted_count);
       any_constrained = true;
+      permitted_temperatures[i] = lane.permitted_temperature;
+      any_tempered = any_tempered || tempered(lane);
     }
 
     // P3-05 (GitHub #102, ADR 0019): a decode graph is captured per exact
@@ -3685,6 +3708,12 @@ extern "C" int32_t ignis_program_decode(struct ignis_model *model,
         err = cudaMemcpyAsync(model->sampling_decode_permitted_counts->p, permitted_counts.data(),
                               batch_size * sizeof(std::int32_t), cudaMemcpyHostToDevice,
                               model->stream);
+      }
+      // GitHub #1004: into the probabilities' row, which the probability
+      // kernel reads each lane's temperature from before it writes there.
+      if (err == cudaSuccess && any_tempered) {
+        err = cudaMemcpyAsync(model->sampling_decode_permitted_probs->p, permitted_temperatures.data(),
+                              batch_size * sizeof(float), cudaMemcpyHostToDevice, model->stream);
       }
       if (err != cudaSuccess) {
         set_error(std::string("ignis_program_decode: cudaMemcpyAsync(permitted sets) failed: ") +
@@ -3794,6 +3823,8 @@ extern "C" int32_t ignis_program_decode(struct ignis_model *model,
               static_cast<const int32_t *>(model->sampling_decode_permitted_counts->p),
               IGNIS_MAX_PERMITTED_TOKENS,
               static_cast<const int32_t *>(model->sampling_decode_out->p),
+              any_tempered ? static_cast<const float *>(model->sampling_decode_permitted_probs->p)
+                           : nullptr,
               static_cast<float *>(model->sampling_decode_permitted_probs->p),
               model->stream) != 0) {
         set_error("ignis_program_decode: permitted-set probability launch failed");
@@ -4385,6 +4416,10 @@ bool sampling_size_ok(const ignis_sampling_params &sampling) {
 
 bool unconstrained(const ignis_sampling_params &sampling) {
   return ::unconstrained(sampling);
+}
+
+bool tempered(const ignis_sampling_params &sampling) {
+  return ::tempered(sampling);
 }
 
 ninfer::ops::SamplingConfig to_sampling_config(const ignis_sampling_params &abi,

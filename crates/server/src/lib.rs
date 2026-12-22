@@ -543,6 +543,13 @@ impl Server {
         self
     }
 
+    /// Read `/v1/decide`'s answers at `temperature` (see
+    /// [`ActiveModel::decision_temperature`]).
+    pub fn with_decision_temperature(self, temperature: f64) -> Self {
+        self.update_active(|model| model.decision_temperature = temperature);
+        self
+    }
+
     /// The content-part check every endpoint runs before admission (GitHub
     /// #175, #179): an image is refused on a load without vision, a video on
     /// every one, naming the model (GitHub #827), and on a model with no

@@ -1057,6 +1057,13 @@ pub struct PreparedQuestion {
     /// A `locate`'s kind, method and compression (GitHub #278), and `None`
     /// for every other primitive.
     pub locate: Option<LocateAsk>,
+    /// The temperature its answer is read at (GitHub #1004): every share a
+    /// readout reports, and every digit's share of its step's set, comes
+    /// from the logits divided by it. [`prepare`] gives 1, the model's own,
+    /// and [`serve`] the load's `model.decision_temperature`; a `locate`'s
+    /// steps keep 1, so its `found` and pointers are read where they were
+    /// measured.
+    pub temperature: f64,
 }
 
 impl PreparedQuestion {
@@ -1231,6 +1238,7 @@ fn prepare_one(
         head: None,
         within: None,
         locate: None,
+        temperature: 1.0,
     })
 }
 
@@ -1317,6 +1325,7 @@ fn prepare_locate(id: &str, question: &Question) -> Result<PreparedQuestion, Ref
         head: None,
         within: Some(question.within.clone().unwrap_or_default()),
         locate: Some(LocateAsk { kind, method, compression }),
+        temperature: 1.0,
     })
 }
 
@@ -1428,6 +1437,7 @@ fn prepare_scalar(
         head: None,
         within: None,
         locate: None,
+        temperature: 1.0,
     })
 }
 
@@ -1481,6 +1491,7 @@ fn prepare_program(
         head: None,
         within: None,
         locate: None,
+        temperature: 1.0,
     })
 }
 
@@ -2310,7 +2321,7 @@ pub fn constrained_answer_for(
 
 /// Shape `readout` into `question`'s answer.
 pub fn answer_for(question: &PreparedQuestion, readout: &Readout) -> Answer {
-    let probabilities = readout.probabilities();
+    let probabilities = readout.probabilities_at(question.temperature);
     match question.kind {
         QuestionKind::Noul => Answer::Noul {
             // The true option is slot 0 by construction (`noul_options`).
@@ -2606,6 +2617,10 @@ async fn serve(
     // is refused, rather than forcing ids this server invented.
     let encode = |text: &str| server.active().template.encode_literal(text);
     let prepared = prepare(&request.questions, &server.active().alphabet, &encode, server.active().calibration)?;
+    // GitHub #1004: every question read at this model's temperature.
+    let temperature = server.active().decision_temperature;
+    let prepared: Vec<PreparedQuestion> =
+        prepared.into_iter().map(|question| PreparedQuestion { temperature, ..question }).collect();
     let evidence = Evidence::read(&request.state);
     let markers = reuse_markers(&evidence)?;
     // An image `state` on a load that cannot take images is a refusal, not
@@ -3186,7 +3201,13 @@ async fn render(
         enable_thinking: false,
         ..crate::thinking::ThinkingOptions::default()
     };
-    let params = ignis_core::types::DecodeParams::default();
+    // GitHub #1004: a constrained decode's digits are read at the question's
+    // temperature; a readout's shares are tempered where they are computed
+    // (`answer_for`), and this is unread there.
+    let params = ignis_core::types::DecodeParams {
+        permitted_temperature: question.temperature as f32,
+        ..ignis_core::types::DecodeParams::default()
+    };
     let structure = match part_ends {
         true => crate::api::Structure::PartEnds,
         false => crate::api::Structure::Tokens,

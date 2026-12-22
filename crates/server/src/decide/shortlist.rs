@@ -567,6 +567,8 @@ fn choice_step(
         head: None,
         within: None,
         locate: None,
+        // GitHub #1004: a `locate` reads its candidates at the model's own.
+        temperature: 1.0,
     }
 }
 
@@ -591,6 +593,8 @@ fn found_step(id: &str, instruction: &OrderedValue, alphabet: &ignis_core::decis
         head: None,
         within: None,
         locate: None,
+        // GitHub #1004: a `locate` reads its candidates at the model's own.
+        temperature: 1.0,
     }
 }
 
