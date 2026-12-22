@@ -44,7 +44,8 @@ pub(crate) async fn decide(
         return unread("the call's body as the harness wrote it was not kept, and without it the order of its keys would be lost");
     };
     // The arguments the tool's input declares: the route's `model`, which
-    // would switch the server, and its thinking fields are not among them.
+    // would switch the server, and its thinking fields but
+    // `reasoning_effort` (GitHub #1002) are not among them.
     let body = match arguments(&written.0, &tool.arguments()) {
         Ok(Arguments::Taken(body)) => body,
         Ok(Arguments::Refused(name)) => {

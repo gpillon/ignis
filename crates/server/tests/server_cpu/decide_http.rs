@@ -381,16 +381,21 @@ async fn asking_for_thinking_is_refused_with_the_reason() {
 async fn asking_for_thinking_in_any_shape_this_server_reads_is_refused() {
     // Every field `thinking.rs` resolves thinking from, not only the
     // obvious one — a request that asked through `chat_template_kwargs`, or
-    // through an effort level that *implies* thinking, must not be served
-    // by a path that happened to look at a different field.
-    for body in [
-        r#"{"state":"s","chat_template_kwargs":{"enable_thinking":true},"questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#,
-        r#"{"state":"s","reasoning_effort":"high","questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#,
+    // through an effort level inside it that *implies* thinking, must not be
+    // served by a path that happened to look at a different field. GitHub
+    // #1002: a top-level `reasoning_effort` asks for a reasoned decision,
+    // which this placeholder template cannot give — it closes no reasoning
+    // before the answer — and is refused by chat completions' code for an
+    // effort the template cannot honour.
+    for (body, code) in [
+        (r#"{"state":"s","chat_template_kwargs":{"enable_thinking":true},"questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#, "thinking_unsupported"),
+        (r#"{"state":"s","chat_template_kwargs":{"reasoning_effort":"high"},"questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#, "thinking_unsupported"),
+        (r#"{"state":"s","reasoning_effort":"high","questions":{"q":{"type":"noul","instructions":"Urgent?"}}}"#, "reasoning_effort_unsupported"),
     ] {
         let compute = Arc::new(MockCompute::new());
         let (status, response) = decide(&app(compute.clone()), body).await;
         assert_eq!(status, 422, "{body} was served: {response}");
-        assert_eq!(response["error"]["code"], "thinking_unsupported", "{response}");
+        assert_eq!(response["error"]["code"], code, "{response}");
         assert!(compute.prefill_calls().is_empty(), "and cost no prefill");
     }
 }
