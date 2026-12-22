@@ -562,10 +562,10 @@ def judge_short(questions, labelled):
 
     tiers = {}
     for t in (0, 1, 2):
-        sub = [r for r in present if LONG_TIERS.get(r["family"], {}).get(r["segments"], 0) == t]
+        sub = [r for r in present if LONG_TIERS.get(r["family"], {}).get(r["tier"], 0) == t]
         tiers[t] = {**rate(sum(r["vote"]["hit"] for r in sub), len(sub)),
                     "max_span": max((r["span"] for r in questions
-                                     if LONG_TIERS.get(r["family"], {}).get(r["segments"], 0) == t), default=0)}
+                                     if LONG_TIERS.get(r["family"], {}).get(r["tier"], 0) == t), default=0)}
     ceiling = 0
     for t in (1, 2):
         if tiers[t]["n"] and tiers[t]["pct"] >= tiers[0]["pct"] - CEILING_POINTS:
