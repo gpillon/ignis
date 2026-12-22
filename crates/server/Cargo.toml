@@ -128,6 +128,11 @@ cuda = ["ignis-core/cuda", "ignis-artifact/cuda", "ignis-runtime/cuda"]
 # Test-only: forwards `ignis-core`'s attention-input tap for
 # `tests/attention_head_point_gpu.rs`. Never enabled in a production build.
 attn-tap = ["ignis-core/attn-tap"]
+# Test-only: the measurements run by hand under the GPU lock, which assert
+# nothing and read the sets they measure from the environment
+# (`tests/decide_heads_after_reasoning_gpu.rs`, GitHub #1003): no profile
+# turns it on, so none counts one as a green test that never ran.
+measurement = []
 # Test-only: `speech::executor::FakeExecutor`, the scripted speech executor
 # the route, the worker and the Realtime tests run against. The integration
 # tests turn it on through the dev-dependency above; never in a shipped build.

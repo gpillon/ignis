@@ -33,12 +33,13 @@
 //! finding's. The reasoning is sampled as a chat's is, from the seed the
 //! server gives every request ([`SEED`]), so a run is a reading of one draw.
 //!
-//! A measurement run by hand, under the lock:
-//! `make gpu-run CMD='IGNIS_HEADS_REASONING_SCENES=<abs dir> IGNIS_HEADS_REASONING_OUT=<abs dir> cargo test -p ignis-server --features cuda --test decide_heads_after_reasoning_gpu -- --ignored --nocapture'`.
-//! With neither variable set each test returns at once: no profile sets them.
+//! A measurement run by hand, under the lock, built under the non-default
+//! `measurement` feature, which no profile turns on:
+//! `make gpu-run CMD='IGNIS_HEADS_REASONING_SCENES=<abs dir> IGNIS_HEADS_REASONING_OUT=<abs dir> cargo test -p ignis-server --features cuda,measurement --test decide_heads_after_reasoning_gpu -- --ignored --nocapture'`.
+//! With neither variable set each test returns at once.
 //! Machine-local: CI has neither the 27B's file nor a card.
 
-#![cfg(feature = "cuda")]
+#![cfg(all(feature = "cuda", feature = "measurement"))]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

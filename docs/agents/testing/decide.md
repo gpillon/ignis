@@ -168,11 +168,12 @@ the card, and `decide_point_gpu.rs` holds the 27B's served reasoned head
 to the served point's bar on the pointing fixture.
 
 `crates/server/tests/decide_heads_after_reasoning_gpu.rs` is the measurement:
-profile-`exempt`, its tests return at once unless
+built under the non-default `measurement` feature, which no profile turns on
+(profile-`exempt`), its tests return at once unless
 `IGNIS_HEADS_REASONING_SCENES` (a comma list of `tools/pointing-scenes/`
 directories) or `IGNIS_HEADS_REASONING_SET` (a `tools/locate-sets/`
 directory) is set. Each question is asked as served and at `medium` on one
 load whose calibration admits the heads after a reasoning; the JSON goes to
 `IGNIS_HEADS_REASONING_OUT`, `IGNIS_HEADS_REASONING_RANGE=<from>..<to>` asks a
 slice so a 4096 px set fits a leg of the lock. Run it under the lock:
-`make gpu-run CMD='IGNIS_HEADS_REASONING_SCENES=<abs dirs> IGNIS_HEADS_REASONING_OUT=<abs dir> cargo test -p ignis-server --features cuda --test decide_heads_after_reasoning_gpu -- --ignored --nocapture'`.
+`make gpu-run CMD='IGNIS_HEADS_REASONING_SCENES=<abs dirs> IGNIS_HEADS_REASONING_OUT=<abs dir> cargo test -p ignis-server --features cuda,measurement --test decide_heads_after_reasoning_gpu -- --ignored --nocapture'`.

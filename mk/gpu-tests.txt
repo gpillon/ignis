@@ -282,8 +282,8 @@ measured crates/server/tests/adaptation_gpu.rs                   55s
 measured crates/server/tests/classify_readout_gpu.rs             20s
 measured crates/server/tests/decide_number_width_gpu.rs          70s
 measured crates/server/tests/decide_no_value_gpu.rs              112s
-measured crates/server/tests/decide_reasoned_gpu.rs              294s
-measured crates/server/tests/decide_undetermined_gpu.rs           55s
+measured crates/server/tests/decide_reasoned_gpu.rs              61s
+measured crates/server/tests/decide_undetermined_gpu.rs          55s
 measured crates/server/tests/flash_next_serving_gpu.rs           142s
 measured crates/server/tests/flash_next_vision_canary_gpu.rs     89s
 measured crates/server/tests/flash_next_vision_mtp_gpu.rs        100s
@@ -495,7 +495,7 @@ full crates/server/tests/classify_pointing_gpu.rs decide
 quick crates/server/tests/classify_readout_gpu.rs decide
 full crates/server/tests/classify_vision_readout_gpu.rs decide vision
 quick crates/server/tests/decide_entailment_gpu.rs decide
-exempt crates/server/tests/decide_heads_after_reasoning_gpu.rs: a measurement run by hand (GitHub #1003): its tests run only with IGNIS_HEADS_REASONING_SCENES or IGNIS_HEADS_REASONING_SET, which no profile sets, and return at once otherwise
+exempt crates/server/tests/decide_heads_after_reasoning_gpu.rs: built under the measurement feature, which the profile does not turn on: a measurement run by hand (GitHub #1003)
 quick crates/server/tests/decide_number_width_gpu.rs decide
 quick crates/server/tests/decide_no_value_gpu.rs decide qwen4 fn
 full crates/server/tests/decide_point_acceptance_gpu.rs decide
