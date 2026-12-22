@@ -99,6 +99,7 @@ impl FlashNextEngine {
             start,
             None,
             false,
+            false,
             0,
             0,
             SamplingParams::greedy(),
