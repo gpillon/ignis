@@ -66,7 +66,7 @@ cpu crates/server/src/removal_http.rs crates/server/src/expose.rs crates/server/
 cpu kernel/tests/bench_* kernel/tests/CMakeLists.txt kernel/vendor/VENDOR.md kernel/vendor/LICENSE kernel/NOTICE
 
 # --- areas: the model families ----------------------------------------------
-area fn kernel/src/flash_next/** kernel/tests/test_flash_next_* kernel/tests/flash_next_* kernel/include/ignis_fn_residual_tap.h crates/core/src/flash_next/** crates/core/src/flash_next*.rs crates/core/src/ngram*.rs crates/core/src/draft_vocab.rs crates/core/src/residual_tap.rs crates/runtime/src/flash_next_leaf.rs crates/artifact/src/flash_next/** crates/artifact/src/flash_next.rs
+area fn kernel/src/flash_next/** kernel/tests/test_flash_next_* kernel/tests/flash_next_* kernel/include/ignis_fn_residual_tap.h kernel/include/ignis_fn_attention_tap.h crates/core/src/flash_next/** crates/core/src/flash_next*.rs crates/core/src/ngram*.rs crates/core/src/draft_vocab.rs crates/core/src/residual_tap.rs crates/core/src/fn_attn_tap.rs crates/runtime/src/flash_next_leaf.rs crates/artifact/src/flash_next/** crates/artifact/src/flash_next.rs
 area qwen4 crates/artifact/src/qwen4_chat.rs crates/server/src/toolcall/qwen4.rs
 area image kernel/src/image/** kernel/include/ignis_image_*.h kernel/tests/test_image_* kernel/tests/image_gemm_sweep.* crates/core/src/image*.rs crates/artifact/src/qwen_image.rs crates/server/src/images/** crates/server/src/image_*.rs
 area trellis kernel/src/trellis_* kernel/include/ignis_trellis_linear.h kernel/tests/test_trellis_* kernel/tests/trellis_test_common.h crates/core/src/trellis.rs
@@ -274,6 +274,7 @@ measured crates/runtime/tests/flash_next_lend_bits_gpu.rs        68s
 measured crates/runtime/tests/flash_next_lend_gpu.rs             32s
 measured crates/runtime/tests/kv_ram_arena_gpu.rs                1s
 measured crates/runtime/tests/next_prompt_token_gpu.rs           119s
+measured crates/runtime/tests/qwen4_repair_gpu.rs                17s
 measured crates/runtime/tests/reasoning_redirect_gpu.rs          41s
 measured crates/runtime/tests/vram_plan_gpu.rs                   40s
 measured crates/server/tests/adaptation_gpu.rs                   55s
@@ -411,6 +412,7 @@ full crates/core/tests/prefill_shape_sweep_gpu.rs prefill
 quick crates/core/tests/prefix_reuse_gpu.rs reuse seq
 quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
 quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
+exempt crates/core/tests/qwen4_attention_tap_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
 quick crates/core/tests/qwen4_dflash2_drafts_gpu.rs fn qwen4 dflash2
 quick crates/core/tests/qwen4_int8_prompt_gpu.rs fn qwen4 prefill
@@ -465,6 +467,7 @@ quick crates/runtime/tests/flash_next_vision_reuse_gpu.rs fn vision reuse
 full crates/runtime/tests/kv_disk_volume_contention.rs kv-host
 quick crates/runtime/tests/kv_ram_arena_gpu.rs kv-host
 quick crates/runtime/tests/next_prompt_token_gpu.rs leaf-27b fn reuse
+quick crates/runtime/tests/qwen4_repair_gpu.rs fn sampling
 quick crates/runtime/tests/reasoning_redirect_gpu.rs leaf-27b sampling
 quick crates/runtime/tests/vision_shared_workspace_gpu.rs leaf-27b vision dflash2
 quick crates/runtime/tests/vram_plan_gpu.rs leaf-27b load
@@ -515,6 +518,8 @@ full crates/server/tests/needle_128k_gpu.rs serving bench
 quick crates/server/tests/openai_http_gpu.rs serving
 quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
 full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
+exempt crates/server/tests/qwen4_attention_head_locate_gpu.rs: built under the attn-tap feature, which the profile does not turn on
+exempt crates/server/tests/qwen4_attention_head_point_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 quick crates/server/tests/qwen4_decide_gpu.rs decide qwen4 fn
 quick crates/server/tests/qwen4_int8_plan_gpu.rs qwen4 load fn
 quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe

@@ -810,6 +810,22 @@ bench-overtake: ## The overtake share's scenario against the running server (BIN
 	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
 	'$(BIN_DIR)/ignis-bench$(EXE)' overtake --endpoint '$(SERVER_URL)' $(if $(OVERTAKE_SHARE),--share $(OVERTAKE_SHARE)) $(OVERTAKE_ARGS)
 
+# GitHub #1005: structured output's acceptance scenario (ignis-bench
+# structured) against the server make start is running at BIND: the same JSON
+# answer free and held to a schema, a tool call free and strict, alone and
+# beside other requests. Like bench-overtake it takes no GPU lock (the server
+# holds it). The drafter is the one the server was started with (make start
+# SPEC=dflash2, SPEC=mtp, SPEC=off): one run is one start, STRUCTURED_LABEL
+# names it in the table. STRUCTURED_ARGS passes the rest (--repeats,
+# --neighbours, --out). Exit 3: the model serves no held kind, no figure.
+STRUCTURED_LABEL ?=
+STRUCTURED_ARGS ?=
+.PHONY: bench-structured
+bench-structured: ## Structured output's scenario against the running server (BIND): a JSON answer and a tool call, free and held, alone and beside others (#1005)
+	@$(GPU_STATUS)
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	'$(BIN_DIR)/ignis-bench$(EXE)' structured --endpoint '$(SERVER_URL)' $(if $(STRUCTURED_LABEL),--label '$(STRUCTURED_LABEL)') $(STRUCTURED_ARGS)
+
 # GitHub #787: Flash-Next's expert cache levers off and on (ignis-bench
 # expert-cache), under the GPU lock as gpu-run. The bench starts and stops
 # EXPERT_CACHE_SERVER (this tree's release build) itself, a launch a pass, on

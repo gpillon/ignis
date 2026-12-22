@@ -62,8 +62,9 @@ import os
 
 import numpy as np
 
-LAYERS, HEADS = 16, 24
+LAYERS, HEADS = 16, 24               # the 27B's; a dump's own geometry wins (set_geometry)
 N_HEADS = LAYERS * HEADS
+LAYER_NAMES = [4 * o + 3 for o in range(LAYERS)]   # the backbone layer of each armed one
 POINTING = 9 * HEADS + 10            # L39.h10: GQA ordinal 9, query head 10
 VARIANTS = ("s1", "s1-na", "s2", "s2-na")
 SELECTIVITY_OF_BEST = 0.5
@@ -88,7 +89,32 @@ def write_json(path, value):
 
 
 def head_name(h):
-    return f"L{4 * (h // HEADS) + 3}.h{h % HEADS}"
+    return f"L{LAYER_NAMES[h // HEADS]}.h{h % HEADS}"
+
+
+def geometry(meta):
+    """A dump's heads (GitHub #1010): its armed layers, named by their
+    backbone layer (`layers`), and its query heads (`q_heads`); the 27B's 16
+    of 24 where a dump names none."""
+    return tuple(meta.get("layers") or [4 * o + 3 for o in range(16)]), meta.get("q_heads", 24)
+
+
+def set_geometry(meta):
+    """Score with `meta`'s geometry. L39.h10, the 27B's pointing head, is a
+    candidate only on the 27B's."""
+    global LAYERS, HEADS, N_HEADS, LAYER_NAMES, POINTING, CONFIGS
+    names, heads = geometry(meta)
+    LAYERS, HEADS, LAYER_NAMES = len(names), heads, list(names)
+    N_HEADS = LAYERS * HEADS
+    POINTING = LAYER_NAMES.index(39) * HEADS + 10 if (LAYERS, HEADS) == (16, 24) else None
+    CONFIGS = [c for c in CONFIGS_ALL if c[0] != "l39" or POINTING is not None]
+
+
+def one_geometry(paths):
+    """The dumps a run reads share one geometry."""
+    shapes = {geometry(read_json(p)) for p in paths}
+    if len(shapes) > 1:
+        raise ValueError(f"the dumps have {len(shapes)} geometries: {sorted(shapes)}")
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +143,7 @@ def load(json_path, cache=True):
     cached beside the dump (`.features.npz`) since reading the scores is the
     slow part."""
     meta = read_json(json_path)
+    set_geometry(meta)
     base = os.path.dirname(json_path)
     with open(os.path.join(base, meta["rows_file"]), encoding="utf-8") as f:
         rows = [json.loads(line) for line in f]
@@ -284,7 +311,8 @@ def fold_of(row):
     return int(hashlib.sha256(row["id"].encode() + row["set"].encode()).hexdigest(), 16) % FOLDS
 
 
-CONFIGS = [(k, s, b) for k in ("r1", "r2", "r3", "l39") for s in ("s1", "s2") for b in (False, True)]
+CONFIGS_ALL = [(k, s, b) for k in ("r1", "r2", "r3", "l39") for s in ("s1", "s2") for b in (False, True)]
+CONFIGS = list(CONFIGS_ALL)
 
 
 def config_name(kind, scaffold, baseline):
@@ -382,7 +410,7 @@ def check(choice, rows, labelled):
             "hit": (not r["absent"]) and order[0] in r["targets"],
             "hit3": (not r["absent"]) and bool(set(order[:3]) & set(r["targets"])),
             "confidence": confidence(s, baseline),
-            "l39": {v: r["l39_h10"][v] for v in ("s1", "s2")},
+            "l39": {v: r.get("l39_h10", {}).get(v) for v in ("s1", "s2")},
             "prompt_tokens": {v: r["variants"][v]["prompt_tokens"] for v in VARIANTS},
             "suffix_tokens": r["variants"][scaffold + "-na"]["prompt_tokens"] - (r["span"][0] + r["span"][1]),
         })
@@ -564,6 +592,7 @@ def golden(args):
     choice = read_json(args.choice)["choice"]
     heads, names = choice["method"]["heads"], choice["method"]["names"]
     meta = read_json(args.dump)
+    set_geometry(meta)
     base = os.path.dirname(args.dump)
     with open(os.path.join(base, meta["rows_file"]), encoding="utf-8") as f:
         rows = {r["id"]: r for r in (json.loads(line) for line in f)}
@@ -610,6 +639,7 @@ def main():
         golden(args)
         return
 
+    one_geometry(args.dumps)
     if args.cmd == "dev":
         rows = []
         for path in args.dumps:

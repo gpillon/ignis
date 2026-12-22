@@ -1089,7 +1089,9 @@ impl ModelFamily {
 
     /// Whether the model serves **structured output** (GitHub #587, ADR
     /// 0089): the 27B, whose leaf repairs a miss from the scores its round
-    /// kept. Flash-Next's keeps none yet (#581).
+    /// kept. Qwen4-35B-A3B's program repairs a prefill's and a plain round's
+    /// (GitHub #1006) but keeps no verify round's yet (#994), so it serves
+    /// none, nor does Flash-Next, which shares it (#581).
     pub fn serves_structured_output(self) -> bool {
         self == ModelFamily::Qwen38_27b
     }

@@ -21,7 +21,7 @@ import score
 GOOD = 6 * score.HEADS + 5       # L27.h5
 
 
-def write_dump(directory, name, n, seed, family="logs"):
+def write_dump(directory, name, n, seed, family="logs", geometry=None, good=GOOD):
     rng = np.random.default_rng(seed)
     rows, blocks, end = [], [], 0
     for i in range(n):
@@ -39,7 +39,7 @@ def write_dump(directory, name, n, seed, family="logs"):
             s = rng.normal(0, 1, size=(score.N_HEADS, span)).astype(np.float32)
             if not absent and not v.endswith("-na"):
                 a, b = keys[target]
-                s[GOOD, a:b] += 8.0
+                s[good, a:b] += 8.0
             variants[v] = {"offset": end, "prompt_tokens": span + 60}
             blocks.append(s.astype("<f2").ravel())
             end += s.size
@@ -53,7 +53,7 @@ def write_dump(directory, name, n, seed, family="logs"):
     with open(os.path.join(directory, f"{name}.jsonl"), "w") as f:
         for row in rows:
             f.write(json.dumps(row) + "\n")
-    meta = {"set": name, "rows_file": f"{name}.jsonl", "bin_file": f"{name}.bin", "alphabet": []}
+    meta = {"set": name, "rows_file": f"{name}.jsonl", "bin_file": f"{name}.bin", "alphabet": [], **(geometry or {})}
     path = os.path.join(directory, f"{name}.json")
     score.write_json(path, meta)
     return path, rows
@@ -104,6 +104,27 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual(report["top1"]["pct"], 100.0)
             # Every present confidence above every absent one.
             self.assertEqual(report["auc_present_absent"], 1.0)
+
+    def test_a_dump_of_another_geometry_is_read_with_its_own_heads(self):
+        # GitHub #1010: Qwen4-35B-A3B's dumps name its 10 attention layers
+        # (backbone 3, 7, ..., 39) of 16 heads; the planted head is found among
+        # them and named by its layer, and L39.h10, the 27B's, is no candidate.
+        qwen4 = {"layers": [4 * o + 3 for o in range(10)], "q_heads": 16}
+        good = 6 * 16 + 5                # L27.h5 on this geometry
+        try:
+            score.set_geometry(qwen4)
+            with tempfile.TemporaryDirectory() as d:
+                path, _ = write_dump(d, "Q", 36, 7, geometry=qwen4, good=good)
+                rows = score.load(path, cache=False)[1]
+                self.assertEqual(score.N_HEADS, 160)
+                cv = score.cross_validate(rows)
+                self.assertNotIn(score.config_name("l39", "s1", False), cv)
+                r1 = cv[score.config_name("r1", "s1", False)]
+                self.assertEqual(r1["hits"], r1["of"])
+                self.assertTrue(all(f["method"]["head"] == good for f in r1["folds"]))
+                self.assertEqual(score.head_name(good), "L27.h5")
+        finally:
+            score.set_geometry({})
 
     def test_the_vote_counts_each_heads_winner(self):
         with tempfile.TemporaryDirectory() as d:

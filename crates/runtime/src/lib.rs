@@ -1265,7 +1265,7 @@ pub trait StepLeaf: Send + Sync + 'static {
     /// the scores of its column kept for [`StepLeaf::repair`]. `lane` indexes
     /// `lanes`. Every other lane's round is unchanged. The default is a leaf
     /// with no host cut: [`StepLeaf::decode`], which runs a round with a
-    /// checked lane plain (Flash-Next's for now, #581).
+    /// checked lane plain (the Flash-Next program's for now, #994).
     fn decode_cut(
         &self,
         model: &Self::Model,
@@ -1280,7 +1280,7 @@ pub trait StepLeaf: Send + Sync + 'static {
     /// restricted to `permitted`; the result replaces it and is returned.
     /// The leaf's contract is [`ignis_core::scheduler::Compute::repair`]'s;
     /// on a refusal `sequence` is left as it was. The default is a leaf that
-    /// keeps no scores (Flash-Next's for now, #581), which refuses.
+    /// keeps no scores, which refuses.
     fn repair(
         &self,
         _model: &Self::Model,

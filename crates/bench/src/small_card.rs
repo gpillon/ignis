@@ -374,6 +374,14 @@ impl Metrics {
         })
     }
 
+    /// The sum of every sample of a family over its labels; `None` when the
+    /// server exports none (a family appears once it has counted one).
+    pub fn total(&self, name: &str) -> Option<f64> {
+        let mut samples = self.samples.iter().filter(|s| s.name == name).peekable();
+        samples.peek()?;
+        Some(samples.map(|s| s.value).sum())
+    }
+
     /// The verify rounds the server has run; `None` before the first.
     pub fn speculative_rounds(&self) -> Option<f64> {
         self.value("ignis_speculative_rounds_total")

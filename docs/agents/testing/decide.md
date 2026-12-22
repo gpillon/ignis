@@ -31,6 +31,21 @@ metrics), `locate_request_log.rs` its log line, and the vote's tests ask for
 `crates/server/tests/locate_shortlist_gpu.rs` answers the synthetic fixtures'
 questions on the card through `/v1/decide`, one of them past a window.
 
+## Qwen4-35B-A3B's attention scores (GitHub #1010)
+
+The program's attention-score tap (`kernel/include/ignis_fn_attention_tap.h`,
+`ignis_core::fn_attn_tap`, the `attn-tap` feature) scores each of the 160
+heads at a prefill's last position over a span, on the keys the attention
+read and on every key. `crates/core/tests/qwen4_attention_tap_gpu.rs` holds
+it to the host's `q . k / 16` from the tapped rows under BF16 and hq-e8-2b,
+on a text below and past 2,051 keys and on an image.
+`crates/server/tests/qwen4_attention_head_locate_gpu.rs` and
+`qwen4_attention_head_point_gpu.rs` dump every head for the `locate` and
+pointing calibrations, the 27B's dump layout with the model's geometry in
+the `.json` (`score.py` and `engine_score.py` read it), one dump per
+reading. All three are profile-`exempt`: run them by hand under the lock,
+`make gpu-run CMD='cargo test -p <crate> --features cuda,attn-tap --test <file> -- --ignored --nocapture'`.
+
 ## The entailment fixture
 
 `crates/server/tests/fixtures/entailment/` is a set of 20 synthetic "does

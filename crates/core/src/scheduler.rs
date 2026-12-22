@@ -768,7 +768,7 @@ pub trait Compute: Send + Sync {
     /// lane's round changes: an unchecked lane keeps its drafts and the round
     /// its graph. The default is a backend with no host cut, whose
     /// [`Compute::decode_step`] runs a checked lane's round plain (the mock
-    /// wrappers', and Flash-Next's for now, #581).
+    /// wrappers', and the Flash-Next program's for now, #994).
     fn decode_step_cut(
         &self,
         jobs: &[DecodeJob],
@@ -799,8 +799,8 @@ pub trait Compute: Send + Sync {
     /// keeps them only on a lane whose cut the host decided
     /// ([`Compute::decode_step_cut`], #590), and a redirected draw never
     /// does. Refused then, as on a request with no pending token and on a
-    /// backend that keeps no scores — the default, and Flash-Next's for now
-    /// (#581) — with the request's state as it was.
+    /// backend that keeps no scores — the default — with the request's
+    /// state as it was.
     fn repair(&self, _job: &RepairJob) -> Result<TokenId, ComputeError> {
         Err(ComputeError::Kernel(-1))
     }
