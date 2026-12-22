@@ -50,6 +50,23 @@
 //! the byte past the bound is a miss. Added tokens are read as the text the
 //! server's decoder gives them ([`crate::GrammarCache::with_added_texts`]);
 //! a column with no text passes outside a held call and is a miss in one.
+//!
+//! **A call between two tokens** (GitHub #1008,
+//! [`crate::GrammarCache::with_call_tokens`]): Qwen4-35B-A3B's form, where a
+//! call is the text between its opening token and its closing one, found by
+//! token and read as the model's own parser reads it. Only the opening token
+//! opens a call (its tag's bytes are free text), and only the closing token
+//! ends one. The text between them is held to the template's form, newline
+//! for newline: `\n<function=NAME>`, then for each parameter
+//! `\n<parameter=K>\n`, its value and `\n</parameter>`, then
+//! `\n</function>\n`, once every required parameter is written. A value ends
+//! at its first `\n</parameter>`, so it may hold any other text, the
+//! format's other tags and a closing tag's text included; a held string's
+//! value is its one line, a typed value's JSON may be followed by whitespace
+//! (bounded as above). A tool that is not held keeps its body free, after
+//! the line break that ends its name, up to the closing token. The 27B's
+//! line rule ([`call::line`]), its whitespace between tags and its two miss
+//! points have no part in it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -90,6 +107,29 @@ pub enum ToolHold {
     /// leaves the tool free: never refused.
     Normalized(String),
 }
+
+/// How the model's calls stand in its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallForm {
+    /// The 27B's: the call's tags are text, `<tool_call>` and `</tool_call>`
+    /// whether written as their added tokens or their bytes.
+    Tags,
+    /// Qwen4-35B-A3B's (GitHub #1008): a call is the text between the token
+    /// `open` and the token `close`.
+    Tokens { open: u32, close: u32 },
+}
+
+/// What a call between two tokens holds after its opening token, up to its
+/// function's name.
+const TOKEN_FUNCTION_OPEN: &str = "\n<function=";
+/// What ends a held value in a call between two tokens, where it first
+/// occurs.
+const VALUE_END: &[u8] = b"\n</parameter>";
+/// A call between two tokens closing, every required parameter written.
+const TOKEN_CLOSE: &[u8] = b"\n</function>\n";
+/// A parameter's opener in a call between two tokens, its name between the
+/// two parts.
+const TOKEN_PARAMETER: [&[u8]; 2] = [b"\n<parameter=", b">\n"];
 
 /// A held tool's compiled `parameters` and how the call may leave them out.
 pub(crate) struct HeldSchema {
@@ -205,6 +245,7 @@ pub struct ToolCallGrammar {
     /// Every declared tool, by its place in the request; `None` where not held.
     held: Vec<Option<Held>>,
     tool_names: Vec<String>,
+    form: CallForm,
     max_ws: u8,
     memo: Mutex<Memo>,
     memo_budget: usize,
@@ -240,6 +281,16 @@ enum At {
     Body { kmp: u8 },
     /// A held call, reading a value.
     Value(Value),
+    /// A held call between two tokens, at the next step of `tool`'s call: a
+    /// parameter's opener or the function's close, its bytes so far in
+    /// [`CallState::pending`].
+    Step { tool: u32 },
+    /// A held call between two tokens, closed but for its closing token.
+    Closed,
+    /// A call between two tokens to a tool that is not held, the line break
+    /// after its name owed: the model's parser reads the name up to the first
+    /// `>` a line break follows.
+    BodyLine,
 }
 
 impl Default for At {
@@ -273,6 +324,9 @@ struct Value {
     /// How much of `null` a held string that may be null has read, or
     /// [`OFF`].
     nul: u8,
+    /// In a call between two tokens, how much of [`VALUE_END`] the value's
+    /// text ends in.
+    close: u8,
 }
 
 /// A matcher's position in a [`ToolCallGrammar`].
@@ -525,10 +579,12 @@ impl ToolCallGrammar {
     /// hold is left free here, where a strict one is refused. With `only`,
     /// the function a named `tool_choice` names, a call names that tool
     /// alone, when the dialect can write its name, and every declared tool
-    /// otherwise.
+    /// otherwise. The calls stand in the text in `form`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile(
         vocab: Arc<Vocab>,
         controls: Arc<Controls>,
+        form: CallForm,
         max_ws: u8,
         memo_budget: usize,
         tools: &[DeclaredTool],
@@ -582,6 +638,7 @@ impl ToolCallGrammar {
             callable,
             held,
             tool_names: tools.iter().map(|t| t.name.clone()).collect(),
+            form,
             max_ws,
             memo: Mutex::new(Memo::default()),
             memo_budget,
@@ -590,8 +647,10 @@ impl ToolCallGrammar {
         };
         g.tables_bytes = g.held.iter().flatten().flat_map(|h| &h.slots).map(Slot::heap_bytes).sum::<usize>() + g.tool_names.iter().map(|n| n.len() * 3 + crate::mask::ENTRY_BYTES).sum::<usize>();
         let start = CallState::default();
+        // Between two tokens no text opens a call: free text takes every
+        // token but the opening one, a miss only where nothing is callable.
         g.first_draw_misses = g.callable == 0
-            || g.controls.opener_inside.iter().any(|&id| {
+            || g.form == CallForm::Tags && g.controls.opener_inside.iter().any(|&id| {
                 let mut s = start.clone();
                 !g.controls.bytes(&g.vocab, id).is_some_and(|bytes| bytes.iter().all(|&b| g.step(&mut s, b)))
             });
@@ -616,8 +675,9 @@ impl ToolCallGrammar {
     }
 
     /// Whether the first token the model draws can be a miss (so its scores
-    /// must be kept): only when a token holds the opener with more after it,
-    /// or no tool can be called.
+    /// must be kept): only when a token holds the opener with more after it
+    /// (in the tag form; between two tokens no text opens a call), or no tool
+    /// can be called.
     pub fn first_draw_may_miss(&self) -> bool {
         self.first_draw_misses
     }
@@ -634,7 +694,10 @@ impl ToolCallGrammar {
     /// Advance `s` by one byte; `false` when the byte is a miss (and `s` is
     /// then garbage).
     fn step(&self, s: &mut CallState, b: u8) -> bool {
+        let tokens = self.form != CallForm::Tags;
         match s.at {
+            // Between two tokens the text opens and ends no call.
+            At::Free { .. } | At::Body { .. } if tokens => true,
             At::Free { kmp: k } => {
                 let k = kmp(CALL_OPEN.as_bytes(), k, b);
                 if k as usize == CALL_OPEN.len() {
@@ -659,10 +722,11 @@ impl ToolCallGrammar {
                 }
             }
             At::FunctionTag { at } => {
-                if FUNCTION_OPEN.as_bytes()[at as usize] != b {
+                let tag = if tokens { TOKEN_FUNCTION_OPEN } else { FUNCTION_OPEN };
+                if tag.as_bytes()[at as usize] != b {
                     return false;
                 }
-                s.at = match at as usize + 1 == FUNCTION_OPEN.len() {
+                s.at = match at as usize + 1 == tag.len() {
                     true => At::Name { node: 0 },
                     false => At::FunctionTag { at: at + 1 },
                 };
@@ -677,8 +741,12 @@ impl ToolCallGrammar {
                             s.written.resize(held.parameters.declared().len(), false);
                             s.pending.clear();
                             s.starts.clear();
-                            self.enter(s, tool, JUNK);
+                            match tokens {
+                                true => s.at = At::Step { tool },
+                                false => self.enter(s, tool, JUNK),
+                            }
                         }
+                        None if tokens => s.at = At::BodyLine,
                         None => s.at = At::Body { kmp: 0 },
                     }
                     return true;
@@ -699,8 +767,187 @@ impl ToolCallGrammar {
                 };
                 true
             }
+            At::Value(v) if tokens => self.token_value_byte(s, v, b),
             At::Value(v) => self.value_byte(s, v, b),
+            At::Step { tool } => self.token_step(s, tool, b),
+            At::Closed => false,
+            At::BodyLine => {
+                s.at = At::Body { kmp: 0 };
+                b == b'\n'
+            }
         }
+    }
+
+    /// The call's own token, between two tokens, at `s`: `None` for any
+    /// other token, and for every token in the tag form; else whether it
+    /// passes there, `s` taking it. The opening token opens a call in free
+    /// text where a tool can be called; the closing token ends a held call
+    /// once closed and a free call's body anywhere. Each passes as any
+    /// token in a free call's body, the closing one in free text too, and is
+    /// a miss everywhere else in a call.
+    fn call_token(&self, s: &mut CallState, token: u32) -> Option<bool> {
+        let CallForm::Tokens { open, close } = self.form else { return None };
+        if token == open {
+            return Some(match s.at {
+                At::Free { .. } if self.callable > 0 => {
+                    s.at = At::FunctionTag { at: 0 };
+                    true
+                }
+                At::Body { .. } => true,
+                _ => false,
+            });
+        }
+        if token != close {
+            return None;
+        }
+        Some(match s.at {
+            At::Free { .. } => true,
+            At::Body { .. } | At::Closed => {
+                s.written.clear();
+                s.at = At::Free { kmp: 0 };
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `token` is one of the call's own tokens, between two tokens.
+    fn is_call_token(&self, token: u32) -> bool {
+        matches!(self.form, CallForm::Tokens { open, close } if token == open || token == close)
+    }
+
+    /// A byte at a held call's next step, between two tokens: an unwritten
+    /// declared parameter's opener, or, every required one written, the
+    /// function's close. `false` on a miss.
+    fn token_step(&self, s: &mut CallState, tool: u32, b: u8) -> bool {
+        s.pending.push(b);
+        let parameters = &self.tool(tool).parameters;
+        let mut started = false;
+        if parameters.may_close(&s.written) {
+            match spelled(&s.pending, &[TOKEN_CLOSE]) {
+                Some(true) => {
+                    s.pending.clear();
+                    s.at = At::Closed;
+                    return true;
+                }
+                Some(false) => started = true,
+                None => {}
+            }
+        }
+        let mut opened = None;
+        for (index, name) in parameters.openable(&s.written) {
+            match spelled(&s.pending, &[TOKEN_PARAMETER[0], name.as_bytes(), TOKEN_PARAMETER[1]]) {
+                Some(true) => opened = Some(index),
+                Some(false) => started = true,
+                None => {}
+            }
+        }
+        if let Some(index) = opened {
+            s.pending.clear();
+            s.written[index] = true;
+            self.enter(s, tool, index as u32);
+            return true;
+        }
+        started
+    }
+
+    /// A held value's byte, between two tokens: the value ends at its first
+    /// [`VALUE_END`], a held string's once its line is read, a typed value's
+    /// once its JSON is whole. `false` on a miss.
+    fn token_value_byte(&self, s: &mut CallState, mut v: Value, b: u8) -> bool {
+        let held = self.tool(v.tool);
+        let slot = &held.slots[v.slot as usize];
+        match slot {
+            // A held string's line is over: the closer, byte for byte.
+            Slot::Pattern { .. } | Slot::Enum(_) if v.terminated => {
+                if VALUE_END[v.close as usize] != b {
+                    return false;
+                }
+                v.close += 1;
+            }
+            Slot::Pattern { .. } | Slot::Enum(_) => {
+                if b == b'\n' {
+                    if !(v.utf8 == 0 && slot.accepts(held, &v)) {
+                        return false;
+                    }
+                    v.terminated = true;
+                    v.close = 1;
+                } else {
+                    match utf8_next(v.utf8, b) {
+                        Some(utf8) => {
+                            v.utf8 = utf8;
+                            v.cs = slot.next(held, v.cs, b);
+                        }
+                        None => v.cs = DEAD,
+                    }
+                    v.lit = lit_step(v.lit, b);
+                    v.nul = null_step(v.nul, b);
+                    if !slot.text_alive(&v) {
+                        return false;
+                    }
+                }
+            }
+            Slot::Free => {
+                let Some(utf8) = utf8_next(v.utf8, b) else { return false };
+                v.utf8 = utf8;
+                v.close = kmp(VALUE_END, v.close, b);
+            }
+            // The JSON whole and a line break after it: the closer, or more
+            // whitespace.
+            Slot::Json { .. } if v.close > 0 => {
+                if VALUE_END[v.close as usize] == b {
+                    v.close += 1;
+                } else if v.close == 1 && is_ws(b) {
+                    v.ws = v.ws.saturating_add(1);
+                    if !self.whitespace_fits(v.ws, b) {
+                        return false;
+                    }
+                    v.close = (b == b'\n') as u8;
+                } else {
+                    return false;
+                }
+            }
+            Slot::Json { .. } => {
+                if !self.token_json_byte(s, &mut v, held, b) {
+                    return false;
+                }
+                if b == b'\n' && s.json.accepting() {
+                    v.close = 1;
+                }
+            }
+            Slot::Junk => unreachable!("a call between two tokens has no junk before its first parameter"),
+        }
+        if v.close as usize == VALUE_END.len() {
+            s.json.configs.clear();
+            s.pending.clear();
+            s.at = At::Step { tool: v.tool };
+            return true;
+        }
+        s.at = At::Value(v);
+        true
+    }
+
+    /// A typed value's byte as its JSON's, between two tokens (GitHub
+    /// #612's JSON, #1008's form): no whitespace before the JSON, any byte
+    /// its subschema refuses a miss; once it is whole, whitespace bounded so
+    /// that a line break is always left for the closer.
+    fn token_json_byte(&self, s: &mut CallState, v: &mut Value, held: &Held, b: u8) -> bool {
+        if is_ws(b) && !json_begun(&s.json) {
+            return false;
+        }
+        let trailing = is_ws(b) && s.json.accepting();
+        if !trailing {
+            let mut forks = Vec::new();
+            if !s.json.step(&held.grammar.core, b, &mut forks) {
+                return false;
+            }
+            if !(is_ws(b) && s.json.accepting()) {
+                return true;
+            }
+        }
+        json_done(&mut s.json);
+        v.ws = v.ws.saturating_add(1);
+        self.whitespace_fits(v.ws, b)
     }
 
     /// A value of `slot` (a declared parameter's place, or [`JUNK`]) about
@@ -709,7 +956,7 @@ impl ToolCallGrammar {
         let held = self.tool(tool);
         let kind = if slot == JUNK { &JUNK_SLOT } else { &held.slots[slot as usize] };
         let nul = if matches!(kind, Slot::Pattern { null: true, .. }) { 0 } else { OFF };
-        Value { tool, slot, lead: true, utf8: 0, cs: kind.start(held), lit: LIT_START, terminated: false, r1: OFF, r2: OFF, ws: 0, nul }
+        Value { tool, slot, lead: true, utf8: 0, cs: kind.start(held), lit: LIT_START, terminated: false, r1: OFF, r2: OFF, ws: 0, nul, close: 0 }
     }
 
     /// Start reading that value in `s`: a typed value's JSON from its
@@ -968,7 +1215,12 @@ impl ToolCallGrammar {
             return true;
         }
         out.clear();
+        // Between two tokens a free value's text with no closer begun takes
+        // the same tokens.
         let fast = match state.at {
+            At::Value(v) if self.form != CallForm::Tags => {
+                matches!(self.tool(v.tool).slots[v.slot as usize], Slot::Free) && v.close == 0
+            }
             At::Value(v) => v.slot != JUNK
                 && matches!(self.tool(v.tool).slots[v.slot as usize], Slot::Free)
                 && state.starts.is_empty()
@@ -996,14 +1248,22 @@ impl ToolCallGrammar {
         } else {
             self.walk(&self.vocab.trie, state, out, levels);
         }
-        for (&id, text) in &self.controls.texts {
+        for (&id, text) in self.controls.texts.iter().filter(|&(&id, _)| !self.is_call_token(id)) {
             if let Some(id) = walk_one(id, text, &mut scratch) {
                 out.insert(id);
             }
         }
         if Self::outside_held(state) {
-            for &id in &self.controls.opaque {
+            for &id in self.controls.opaque.iter().filter(|&&id| !self.is_call_token(id)) {
                 out.insert(id);
+            }
+        }
+        if let CallForm::Tokens { open, close } = self.form {
+            for id in [open, close] {
+                scratch.clone_from(state);
+                if (id as usize) < self.vocab.len() && self.call_token(&mut scratch, id) == Some(true) {
+                    out.insert(id);
+                }
             }
         }
         let mut memo = self.memo.lock().unwrap();
@@ -1012,6 +1272,23 @@ impl ToolCallGrammar {
         }
         false
     }
+}
+
+/// Whether `text` spells the concatenation of `parts`: `Some(true)` whole,
+/// `Some(false)` a proper prefix of it, `None` neither.
+fn spelled(text: &[u8], parts: &[&[u8]]) -> Option<bool> {
+    let mut rest = text;
+    for part in parts {
+        let n = rest.len().min(part.len());
+        if rest[..n] != part[..n] {
+            return None;
+        }
+        if rest.len() < part.len() {
+            return Some(false);
+        }
+        rest = &rest[part.len()..];
+    }
+    rest.is_empty().then_some(true)
 }
 
 /// Whether the dialect can write a function's name: it ends at its first
@@ -1160,6 +1437,10 @@ impl ToolCallMatcher {
         if g.vocab.is_stop(token) {
             return self.is_accepting();
         }
+        if g.is_call_token(token) {
+            self.scratch.clone_from(&self.state);
+            return g.call_token(&mut self.scratch, token) == Some(true);
+        }
         let Some(bytes) = g.controls.bytes(&g.vocab, token) else {
             return ToolCallGrammar::outside_held(&self.state);
         };
@@ -1176,7 +1457,7 @@ impl ToolCallMatcher {
             return false;
         }
         let g = &*self.grammar;
-        if !g.vocab.is_stop(token) && g.controls.bytes(&g.vocab, token).is_some() {
+        if !g.vocab.is_stop(token) && (g.is_call_token(token) || g.controls.bytes(&g.vocab, token).is_some()) {
             std::mem::swap(&mut self.state, &mut self.scratch);
         }
         true

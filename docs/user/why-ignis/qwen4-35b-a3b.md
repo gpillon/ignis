@@ -122,11 +122,10 @@ once. The cards were not all read on the same build:
 
 ## Limits
 
-- Strict tools are work in progress on Qwen4-35B-A3B: a tool held to its
-  schema is answered with `model_unsupported`, and the 27B serves it
-  ([what it answers](../concepts/models-and-artifacts.md#qwen4-35b-a3b)). A
-  video part is refused too. From 0.12.2 it serves
-  [structured output](../api/structured-output.md), which 0.12.1 refuses.
+- From 0.12.2 it serves [structured output](../api/structured-output.md)
+  and [strict tools](../api/structured-output.md#held-tools-strict-true), its
+  calls held in the form it writes them in, which 0.12.1 refuses. A video
+  part is refused ([what it answers](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
 - From 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer),
   except a `locate` and a `point` or `box` read off the attention heads, which
   stay the 27B's.

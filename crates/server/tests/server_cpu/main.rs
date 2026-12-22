@@ -77,6 +77,23 @@ mod docs_workflow;
 mod flash_next_http;
 mod fork_publishing;
 mod held_tools_http;
+
+/// The model `held_tools_http`'s servers serve: the 27B where the file is
+/// mounted at the root.
+fn held_family() -> ignis_core::compute::ModelFamily {
+    ignis_core::compute::ModelFamily::Qwen38_27b
+}
+
+/// GitHub #1008 (spec #997): the held tools' suite over the mock engine with
+/// Qwen4-35B-A3B's identity and call form, its calls between two tokens.
+mod qwen4_held_tools_http {
+    fn held_family() -> ignis_core::compute::ModelFamily {
+        ignis_core::compute::ModelFamily::Qwen4_35bA3b
+    }
+
+    #[path = "../held_tools_http.rs"]
+    mod held_tools_http;
+}
 mod idle_unload;
 mod image_encoder_input;
 mod image_enhancement;

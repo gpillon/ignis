@@ -13,6 +13,13 @@
 //! repaired. The mock's repair ranks what the script was going to write next
 //! above the rest, then the vocabulary in order, so a script that writes the
 //! right number of tokens after a miss comes back in line with it.
+//!
+//! The suite is the 27B's, and with Qwen4-35B-A3B's identity and call form
+//! Qwen4-35B-A3B's (GitHub #1008, spec #997): its servers serve
+//! [`super::held_family`], which `qwen4_held_tools_http` mounts this file
+//! again under, and there a call is the text between the call's two tokens,
+//! found by token and held in that form ([`between_two_tokens`]). Where the
+//! two forms deliver differently, each expectation says so.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -56,11 +63,54 @@ const VOCAB: TokenId = 128;
 
 const TAGS: [(TokenId, &str); 3] = [(THINK_END, "</think>"), (OPEN, "<tool_call>"), (CLOSE, "</tool_call>")];
 
+/// The model the servers serve.
+fn family() -> ModelFamily {
+    super::held_family()
+}
+
+/// Whether the model's calls stand between its two tokens, `OPEN` and
+/// `CLOSE` (Qwen4-35B-A3B's form, GitHub #1008): found by token, a tag's
+/// bytes text, a value ending at its first `\n</parameter>`. Otherwise its
+/// tags are text (the 27B's).
+fn between_two_tokens() -> bool {
+    family() == ModelFamily::Qwen4_35bA3b
+}
+
+/// `</tool_call>` as a value's text in a script: its added token where the
+/// tags are text (read as its text), its characters between two tokens,
+/// where the token would end the call.
+fn close_tag_as_text() -> String {
+    match between_two_tokens() {
+        true => format!("{AS_TEXT}</tool_call>"),
+        false => "</tool_call>".to_owned(),
+    }
+}
+
+/// A call to a tool that is not held, as the parser reads it from `pairs`,
+/// its string arguments in the order written: their keys sorted where the
+/// tags are text, as written between two tokens (the model's own parser).
+fn read_free(pairs: &[(&str, &str)]) -> String {
+    let mut pairs = pairs.to_vec();
+    if !between_two_tokens() {
+        pairs.sort();
+    }
+    let fields: Vec<String> = pairs.iter().map(|(key, value)| format!("{}:{}", JsonValue::from(*key), JsonValue::from(*value))).collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+/// Before a tag in a script: the tag written as its text, a character a
+/// token, as a value holds it between two tokens (GitHub #1008).
+const AS_TEXT: char = '\u{1}';
+
 fn encode(text: &str) -> Vec<TokenId> {
     let mut ids = Vec::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if let Some((id, tag)) = TAGS.iter().find(|(_, tag)| rest.starts_with(tag)) {
+        if let Some(quoted) = rest.strip_prefix(AS_TEXT) {
+            let tag = TAGS.iter().map(|(_, tag)| *tag).find(|tag| quoted.starts_with(tag)).expect("a tag after AS_TEXT");
+            ids.extend(tag.chars().map(TokenId::from));
+            rest = &quoted[tag.len()..];
+        } else if let Some((id, tag)) = TAGS.iter().find(|(_, tag)| rest.starts_with(tag)) {
             ids.push(*id);
             rest = &rest[tag.len()..];
         } else {
@@ -73,12 +123,14 @@ fn encode(text: &str) -> Vec<TokenId> {
 
 /// The placeholder's prompt, the vocabulary's text back out, its grammars;
 /// with `split_think_end`, a template that encodes `</think>` to more than
-/// one token.
+/// one token; with `between`, a model whose calls stand between `OPEN` and
+/// `CLOSE`, found by token.
 struct Vocabulary {
     grammars: Arc<GrammarCache>,
     /// How many times the grammar cache was asked for.
     reads: Arc<AtomicUsize>,
     split_think_end: bool,
+    between: bool,
 }
 
 impl Vocabulary {
@@ -86,7 +138,15 @@ impl Vocabulary {
         Self { split_think_end: true, ..Self::new() }
     }
 
+    /// The vocabulary of the model the suite is mounted for.
     fn new() -> Self {
+        Self::of(family())
+    }
+
+    /// The vocabulary of a model of `family`: its calls between two tokens
+    /// on Qwen4-35B-A3B, its tags text on the others.
+    fn of(family: ModelFamily) -> Self {
+        let between = family == ModelFamily::Qwen4_35bA3b;
         let entries = (0..VOCAB)
             .map(|id| match id {
                 STOP | THINK_END | OPEN | CLOSE => VocabEntry::Control,
@@ -95,8 +155,12 @@ impl Vocabulary {
             })
             .collect();
         let added = TAGS.iter().map(|(id, tag)| (*id, tag.as_bytes().to_vec())).collect();
-        let grammars = Arc::new(GrammarCache::new(Vocab::new(entries, &[STOP]), DEFAULT_CACHE_BYTES).with_added_texts(added));
-        Self { grammars, reads: Arc::default(), split_think_end: false }
+        let grammars = GrammarCache::new(Vocab::new(entries, &[STOP]), DEFAULT_CACHE_BYTES).with_added_texts(added);
+        let grammars = Arc::new(match between {
+            true => grammars.with_call_tokens(OPEN, CLOSE),
+            false => grammars,
+        });
+        Self { grammars, reads: Arc::default(), split_think_end: false, between }
     }
 }
 
@@ -118,7 +182,7 @@ impl TemplateProvider for Vocabulary {
     }
 
     fn render_tokens(&self, tokens: &[TokenId]) -> String {
-        tokens.iter().map(|&t| Decoder.push(t)).collect()
+        tokens.iter().map(|&t| Decoder { between: self.between }.push(t)).collect()
     }
 
     fn thinking_capabilities(&self) -> ThinkingCapabilities {
@@ -126,7 +190,7 @@ impl TemplateProvider for Vocabulary {
     }
 
     fn token_decoder(&self) -> Box<dyn TokenDecoder> {
-        Box::new(Decoder)
+        Box::new(Decoder { between: self.between })
     }
 
     fn grammars(&self) -> Option<Arc<GrammarCache>> {
@@ -135,7 +199,11 @@ impl TemplateProvider for Vocabulary {
     }
 }
 
-struct Decoder;
+/// The vocabulary's text back out; with `between`, the reasoning's end and
+/// the calls found by token, as Qwen4-35B-A3B's decoder finds them.
+struct Decoder {
+    between: bool,
+}
 
 impl TokenDecoder for Decoder {
     fn push(&mut self, token: TokenId) -> String {
@@ -143,6 +211,12 @@ impl TokenDecoder for Decoder {
             Some((_, tag)) => tag.to_string(),
             None => char::from_u32(token).map(String::from).unwrap_or_default(),
         }
+    }
+    fn reasoning_end(&self) -> Option<TokenId> {
+        self.between.then_some(THINK_END)
+    }
+    fn call_tags(&self) -> Option<[TokenId; 2]> {
+        self.between.then_some([OPEN, CLOSE])
     }
     fn finish(&mut self) -> String {
         String::new()
@@ -154,7 +228,7 @@ fn server(script: &str, family: ModelFamily) -> (Server, Arc<MockCompute>) {
     let mock = Arc::new(MockCompute::new());
     mock.script(0, &encode(script));
     let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() }, mock.clone());
-    let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(Vocabulary::new()))
+    let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(Vocabulary::of(family)))
         .with_request_timeout(Duration::from_secs(5))
         .with_seedless_seed(0)
         .with_family(family)
@@ -234,7 +308,7 @@ async fn counted_as(metrics: &ignis_server::metrics::Metrics, kind: &str, reques
 #[tokio::test]
 async fn a_strict_tools_call_is_held_and_delivered_in_the_schemas_order() {
     let script = format!("On it.\n{}", call("write_file", &[("mode", "w"), ("content", "hi"), ("path", "a.txt")]));
-    let (server, mock) = server(&script, ModelFamily::Qwen38_27b);
+    let (server, mock) = server(&script, family());
     let (content, calls, finish) = served(&server, &chat(&[WRITE_FILE], false, 256)).await;
     assert_eq!((content.as_str(), finish.as_str()), ("On it.\n", "tool_calls"));
     assert_eq!(calls, [("write_file".to_owned(), r#"{"path":"a.txt","content":"hi","mode":"w"}"#.to_owned())]);
@@ -255,7 +329,7 @@ async fn a_strict_schema_is_compiled_once_in_the_order_sent() {
     let vocabulary = Vocabulary::new();
     let grammars = vocabulary.grammars.clone();
     let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() }, mock);
-    let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(vocabulary)).with_seedless_seed(0).with_family(ModelFamily::Qwen38_27b).with_metrics();
+    let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(vocabulary)).with_seedless_seed(0).with_family(family()).with_metrics();
     for _ in 0..2 {
         let (_, calls, _) = served(&server, &chat(&[WRITE_FILE], false, 256)).await;
         assert_eq!(calls.len(), 1);
@@ -271,7 +345,7 @@ async fn a_request_that_declares_no_tool_builds_no_grammar_cache() {
     let vocabulary = Vocabulary::new();
     let reads = vocabulary.reads.clone();
     let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() }, Arc::new(MockCompute::new()));
-    let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(vocabulary)).with_seedless_seed(0).with_family(ModelFamily::Qwen38_27b).with_metrics();
+    let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(vocabulary)).with_seedless_seed(0).with_family(family()).with_metrics();
     let responses = format!(r#"{{"model":"{MODEL}","input":"write it","max_output_tokens":8}}"#);
     for tools in [&[][..], &[SEARCH][..]] {
         let before = reads.load(Ordering::Relaxed);
@@ -300,7 +374,7 @@ fn flat_search() -> &'static str {
 #[tokio::test]
 async fn scripts_that_miss_on_purpose_all_come_out_valid_with_their_repairs_counted() {
     for (what, script, arguments, misses) in scripts_that_miss() {
-        let (server, _) = server(&script, ModelFamily::Qwen38_27b);
+        let (server, _) = server(&script, family());
         let (_, calls, finish) = served(&server, &chat(&[WRITE_FILE], false, 512)).await;
         assert_eq!(finish, "tool_calls", "{what}");
         assert_eq!(calls, [("write_file".to_owned(), arguments.to_owned())], "{what}");
@@ -310,9 +384,13 @@ async fn scripts_that_miss_on_purpose_all_come_out_valid_with_their_repairs_coun
 }
 
 /// What each script that misses on purpose is, writes, comes out as (the
-/// call's arguments) and misses, the same on every surface.
+/// call's arguments) and misses, the same on every surface. Between two
+/// tokens three come out otherwise: a value there ends at its first
+/// `\n</parameter>`, so a line that is a step of the call on the 27B is the
+/// end of the value or its text.
 fn scripts_that_miss() -> Vec<(&'static str, String, &'static str, u64)> {
     let close = "</parameter>\n</function>\n</tool_call>";
+    let between = between_two_tokens();
     vec![
         // The model's own name for `path`: four letters, `file`, repaired
         // one at a time to the declared one, its value kept under it.
@@ -325,11 +403,22 @@ fn scripts_that_miss() -> Vec<(&'static str, String, &'static str, u64)> {
         // An invented `flag`: repaired to `path`, whose value is then the
         // invented one's and, as text, the opener of the path it wrote
         // again (a written parameter's opener is a value's own text).
+        // Between two tokens `path`'s value ends at its closer, `true`, and
+        // the `path` the script opens again is a miss, repaired to `mode`
+        // (the first declared name's letter it writes later, the `m` of a
+        // `</parameter>`): from there the script is out of step, each of its
+        // tokens repaired, one a step, into `mode`'s value `a` and its
+        // closer and `content`'s opener, until its own `nt>\nhi` is
+        // `content`'s value; the `mode` it opens after it is the call's
+        // close, repaired to its token. 54 misses.
         (
             "an invented parameter",
             format!("<tool_call>\n<function=write_file>\n<parameter=flag>\ntrue\n</parameter>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\nhi\n</parameter>\n<parameter=mode>\nw\n{close}"),
-            r#"{"path":"true\n</parameter>\n<parameter=path>\na.txt","content":"hi","mode":"w"}"#,
-            4,
+            match between {
+                false => r#"{"path":"true\n</parameter>\n<parameter=path>\na.txt","content":"hi","mode":"w"}"#,
+                true => r#"{"path":"true","content":"nt>\nhi","mode":"a"}"#,
+            },
+            if between { 54 } else { 4 },
         ),
         // A function the request does not declare, of the declared one's
         // length: repaired letter by letter to `write_file`.
@@ -361,11 +450,18 @@ fn scripts_that_miss() -> Vec<(&'static str, String, &'static str, u64)> {
         ),
         // A file about tool calls: its lines that look like the call's own
         // tags are its text, the call's every parameter written before them.
+        // Between two tokens the value ends at its first `\n</parameter>`,
+        // and with every parameter written the call closes there: the
+        // script's `not the end` after it is a miss at its `n`, repaired to
+        // the call's token, and the rest is text after the call.
         (
             "a file's content with tag-like lines",
             format!("<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=mode>\nw\n</parameter>\n<parameter=content>\n<parameter=path>\nb.txt\n</parameter>\n</function>\nnot the end\n</tool_call> either\n{close}"),
-            r#"{"path":"a.txt","content":"<parameter=path>\nb.txt\n</parameter>\n</function>\nnot the end\n</tool_call> either","mode":"w"}"#,
-            0,
+            match between {
+                false => r#"{"path":"a.txt","content":"<parameter=path>\nb.txt\n</parameter>\n</function>\nnot the end\n</tool_call> either","mode":"w"}"#,
+                true => r#"{"path":"a.txt","content":"<parameter=path>\nb.txt","mode":"w"}"#,
+            },
+            u64::from(between),
         ),
         // The same kind of file written first, the order the model chose on
         // the 27B: with `path` and `mode` still missing a line may not start
@@ -373,11 +469,22 @@ fn scripts_that_miss() -> Vec<(&'static str, String, &'static str, u64)> {
         // the script's next letter, `a`; and a line opening `mode`, which
         // the call has not written yet, ends `content` and opens the call's
         // own `mode`, the example's `w` its value (the documented residue).
+        // Between two tokens neither holds: the value runs to its first
+        // `\n</parameter>`, the example of `mode` its text, and `mode` is
+        // never opened. The call's close after `path` is a miss at its `/`,
+        // repaired to `p`, and each of the script's eleven tokens after it
+        // one more, into `arameter=mo`; then each stop after the script, the
+        // call written one token a step: `de>` and its line break, the
+        // enum's lowest value `a`, the closer, the function's close and the
+        // call's token. 44 misses.
         (
             "a file's content written first",
             "<tool_call>\n<function=write_file>\n<parameter=content>\nCall it so:\n</functional>\n<parameter=mode>\nw\n</parameter>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>".into(),
-            r#"{"path":"a.txt","content":"Call it so:\n</functioaal>","mode":"w"}"#,
-            1,
+            match between {
+                false => r#"{"path":"a.txt","content":"Call it so:\n</functioaal>","mode":"w"}"#,
+                true => r#"{"path":"a.txt","content":"Call it so:\n</functional>\n<parameter=mode>\nw","mode":"a"}"#,
+            },
+            if between { 44 } else { 1 },
         ),
     ]
 }
@@ -393,7 +500,7 @@ const EDIT: &str = r#"{"type":"function","function":{"name":"edit","strict":true
 #[tokio::test]
 async fn scripts_that_write_a_typed_value_wrong_come_out_valid_with_their_repairs_counted() {
     for (what, script, arguments, misses) in typed_scripts() {
-        let (server, _) = server(&script, ModelFamily::Qwen38_27b);
+        let (server, _) = server(&script, family());
         let (_, calls, finish) = served(&server, &chat(&[EDIT], false, 512)).await;
         assert_eq!(finish, "tool_calls", "{what}");
         assert_eq!(calls, [("edit".to_owned(), arguments.to_owned())], "{what}");
@@ -459,7 +566,7 @@ fn typed_scripts() -> Vec<(&'static str, String, &'static str, u64)> {
 async fn a_strict_tool_outside_what_can_be_held_is_refused_before_generation_by_name() {
     for (tool, code, param, named) in refused_tools() {
         for choice in ["\"auto\"", "\"required\""] {
-            let (server, mock) = server("", ModelFamily::Qwen38_27b);
+            let (server, mock) = server("", family());
             let body = chat(&[SEARCH, &tool], false, 64).replacen("\"tools\"", &format!("\"tool_choice\":{choice},\"tools\""), 1);
             let (status, json, text) = post(&server, &body).await;
             assert_eq!(status, 400, "{tool}: {text}");
@@ -511,16 +618,17 @@ fn refused_tools() -> Vec<(String, &'static str, &'static str, &'static str)> {
 #[tokio::test]
 async fn beside_a_strict_tool_a_free_tools_arguments_stay_free() {
     // `search`'s call is read by today's rule: its value ends at its first
-    // `</parameter>`, and a parameter it does not declare is its own.
+    // `</parameter>`, and a parameter it does not declare is its own; its
+    // keys sorted, or between two tokens as written ([`read_free`]).
     let free = "<tool_call>\n<function=search>\n<parameter=query>\ncats\n</parameter>\n<parameter=limit>\nmany\n</parameter>\n</function>\n</tool_call>";
     let script = format!("{free}\n{}", call("write_file", &[("path", "a.txt"), ("content", "hi"), ("mode", "w")]));
-    let (server, _) = server(&script, ModelFamily::Qwen38_27b);
+    let (server, _) = server(&script, family());
     let (_, calls, finish) = served(&server, &chat(&[SEARCH, WRITE_FILE], false, 512)).await;
     assert_eq!(finish, "tool_calls");
     assert_eq!(
         calls,
         [
-            ("search".to_owned(), r#"{"limit":"many","query":"cats"}"#.to_owned()),
+            ("search".to_owned(), read_free(&[("query", "cats"), ("limit", "many")])),
             ("write_file".to_owned(), r#"{"path":"a.txt","content":"hi","mode":"w"}"#.to_owned())
         ]
     );
@@ -536,7 +644,7 @@ async fn beside_a_strict_tool_a_free_tools_arguments_stay_free() {
 async fn a_request_with_no_strict_tool_is_held_to_nothing() {
     let script = call("write_file", &[("mode", "x"), ("path", "a.txt")]);
     for tool in [WRITE_FILE.replace("\"strict\":true", "\"strict\":false"), WRITE_FILE.replace("\"strict\":true,", "")] {
-        let (server, mock) = server(&script, ModelFamily::Qwen38_27b);
+        let (server, mock) = server(&script, family());
         let (_, calls, _) = served(&server, &chat(&[&tool], false, 256)).await;
         assert_eq!(calls, [("write_file".to_owned(), r#"{"mode":"x","path":"a.txt"}"#.to_owned())], "{tool}");
         assert!(mock.decode_calls().iter().flatten().all(|job| !job.checked));
@@ -550,9 +658,9 @@ async fn a_request_with_no_strict_tool_is_held_to_nothing() {
 #[tokio::test]
 async fn a_streamed_held_call_arrives_only_once_complete() {
     let script = format!("Writing.\n{}\nDone.", call("write_file", &[("path", "a.txt"), ("content", "hi"), ("mode", "x")]));
-    let (whole, _) = server(&script, ModelFamily::Qwen38_27b);
+    let (whole, _) = server(&script, family());
     let (content, calls, finish) = served(&whole, &chat(&[WRITE_FILE], false, 256)).await;
-    let (streamed, _) = server(&script, ModelFamily::Qwen38_27b);
+    let (streamed, _) = server(&script, family());
     let (status, _, text) = post(&streamed, &chat(&[WRITE_FILE], true, 256)).await;
     assert_eq!(status, 200);
     let chunks: Vec<JsonValue> = text
@@ -582,7 +690,7 @@ async fn a_streamed_held_call_arrives_only_once_complete() {
 #[tokio::test]
 async fn a_held_call_the_cap_cuts_is_a_cut_call_with_length() {
     let script = format!("Writing.\n{}", call("write_file", &[("path", "a.txt"), ("content", "a long text"), ("mode", "w")]));
-    let (server, _) = server(&script, ModelFamily::Qwen38_27b);
+    let (server, _) = server(&script, family());
     let (content, calls, finish) = served(&server, &chat(&[WRITE_FILE], false, 95)).await;
     assert_eq!((content.as_str(), finish.as_str()), ("Writing.\n", "length"));
     assert_eq!(calls, [("write_file".to_owned(), r#"{"path":"a.txt","content":"a long"#.to_owned())]);
@@ -598,7 +706,7 @@ async fn a_held_call_the_cap_cuts_is_a_cut_call_with_length() {
 #[tokio::test]
 async fn a_tool_nested_past_the_parsers_bound_is_refused_with_the_body_as_before() {
     let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
-    let (server, _) = server("", ModelFamily::Qwen38_27b);
+    let (server, _) = server("", family());
     let tool = format!(r#"{{"type":"function","function":{{"name":"g","parameters":{deep}}}}}"#);
     let (status, _, text) = post(&server, &chat(&[&tool], false, 8)).await;
     let elsewhere = chat(&[SEARCH], false, 8).replacen("\"tools\"", &format!("\"tool_choice\":{{\"x\":{{\"y\":{deep}}}}},\"tools\""), 1);
@@ -613,7 +721,7 @@ async fn a_tool_nested_past_the_parsers_bound_is_refused_with_the_body_as_before
 #[tokio::test]
 async fn the_reasoning_is_free_and_the_content_after_it_held() {
     let script = format!("I could <tool_call>\n<function=nope> here.</think>\n{}", call("write_file", &[("path", "a.txt"), ("content", "hi"), ("mode", "x")]));
-    let (server, _) = server(&script, ModelFamily::Qwen38_27b);
+    let (server, _) = server(&script, family());
     let body = chat(&[WRITE_FILE], false, 256).replace("\"enable_thinking\":false", "\"enable_thinking\":true");
     let (status, json, text) = post(&server, &body).await;
     assert_eq!(status, 200, "{text}");
@@ -674,7 +782,7 @@ async fn a_forced_calls_misses_after_its_opening_are_repaired_and_its_forced_tok
         ),
     ];
     for (choice, script, arguments, misses) in cases {
-        let (server, _) = server(&script, ModelFamily::Qwen38_27b);
+        let (server, _) = server(&script, family());
         let (content, calls, finish) = served(&server, &chat_with(&[WRITE_FILE], false, 512, choice)).await;
         assert_eq!((content.as_str(), finish.as_str()), ("", "tool_calls"), "{choice}");
         assert_eq!(calls, [("write_file".to_owned(), arguments.to_owned())], "{choice}");
@@ -690,7 +798,7 @@ async fn a_forced_calls_misses_after_its_opening_are_repaired_and_its_forced_tok
 #[tokio::test]
 async fn beside_a_structured_answer_a_turn_makes_a_held_call_or_an_answer_valid_under_the_schema() {
     let calling = call("write_file", &[("mode", "x"), ("content", "hi"), ("path", "a.txt")]);
-    let (calls_to, _) = server(&calling, ModelFamily::Qwen38_27b);
+    let (calls_to, _) = server(&calling, family());
     let (content, calls, finish) = served(&calls_to, &chat_with(&[WRITE_FILE], false, 256, FORMAT)).await;
     assert_eq!((content.as_str(), finish.as_str()), ("", "tool_calls"));
     assert_eq!(calls, [("write_file".to_owned(), r#"{"path":"a.txt","content":"hi","mode":"a"}"#.to_owned())]);
@@ -700,7 +808,7 @@ async fn beside_a_structured_answer_a_turn_makes_a_held_call_or_an_answer_valid_
 
     // The answer's `,` after `true` is a miss, repaired to the close, and
     // the script's next `"` one more, repaired to the stop.
-    let (answers, _) = server(r#"{"ok":true,"why":1}"#, ModelFamily::Qwen38_27b);
+    let (answers, _) = server(r#"{"ok":true,"why":1}"#, family());
     let (content, calls, finish) = served(&answers, &chat_with(&[WRITE_FILE], false, 256, FORMAT)).await;
     assert_eq!((content.as_str(), calls.len(), finish.as_str()), (r#"{"ok":true}"#, 0, "stop"));
     structured_counts(&answers, "json_schema", 1, 2).await;
@@ -723,7 +831,7 @@ async fn with_thinking_on_a_call_written_in_the_reasoning_is_neither_held_nor_pa
         (FORMAT, format!("{reasoning}<tool_call>\n<function=write_file>\n{body}"), "json_schema", 1),
     ];
     for (field, script, kind, misses) in cases {
-        let (server, _) = server(&script, ModelFamily::Qwen38_27b);
+        let (server, _) = server(&script, family());
         let request = chat_with(&[WRITE_FILE], false, 512, field).replace("\"enable_thinking\":false", "\"enable_thinking\":true");
         let (status, json, text) = post(&server, &request).await;
         assert_eq!(status, 200, "{text}");
@@ -742,18 +850,23 @@ async fn with_thinking_on_a_call_written_in_the_reasoning_is_neither_held_nor_pa
 /// `<tool_call>` and a line break, and the line break after them is not
 /// the opening's `<`. The call it then writes to `wrote_file`, another of
 /// the request's tools, is held to the named `write_file`: the name's `o`
-/// and the mode `x` repaired.
+/// and the mode `x` repaired. Between two tokens no second line break may
+/// follow the call's token, so there the model's run commits the opening
+/// itself, through `<function=wr`: every token the literal shares with any
+/// call is the model's own, and the literal leaves its name to it, held the
+/// same way.
 #[tokio::test]
 async fn a_named_tool_choice_holds_the_call_to_its_name_where_its_opening_yields() {
     let wrote = SEARCH.replace("\"search\"", "\"wrote_file\"");
-    let script = format!("ok</think><tool_call>\n\n{}", &call("wrote_file", &[("mode", "x"), ("path", "a.txt"), ("content", "hi")])["<tool_call>\n".len()..]);
-    let mock = Arc::new(MockCompute::with_runs(&[5]));
+    let (gap, runs) = if between_two_tokens() { ("", 16) } else { ("\n", 5) };
+    let script = format!("ok</think><tool_call>\n{gap}{}", &call("wrote_file", &[("mode", "x"), ("path", "a.txt"), ("content", "hi")])["<tool_call>\n".len()..]);
+    let mock = Arc::new(MockCompute::with_runs(&[runs]));
     mock.script(0, &encode(&script));
     let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() }, mock.clone());
     let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(Vocabulary::new()))
         .with_request_timeout(Duration::from_secs(5))
         .with_seedless_seed(0)
-        .with_family(ModelFamily::Qwen38_27b)
+        .with_family(family())
         .with_metrics();
     let named = r#""tool_choice":{"type":"function","function":{"name":"write_file"}}"#;
     let body = chat_with(&[WRITE_FILE, &wrote], false, 512, named).replace("\"enable_thinking\":false", "\"enable_thinking\":true");
@@ -770,13 +883,14 @@ async fn a_named_tool_choice_holds_the_call_to_its_name_where_its_opening_yields
 /// call's confirmed close, not at the call closer its `content` holds on a
 /// line of its own, where the first-occurrence rule would end it; the value
 /// is delivered whole, the second call never, and nothing past the close is
-/// generated for the client, streamed or not.
+/// generated for the client, streamed or not. Between two tokens the value
+/// holds the closer's text, and the call ends at its token.
 #[tokio::test]
 async fn with_parallel_tool_calls_false_a_held_call_ends_the_turn_at_its_confirmed_close() {
-    let first = call("write_file", &[("path", "a.txt"), ("mode", "w"), ("content", "first\n</tool_call>\nlast")]);
+    let first = call("write_file", &[("path", "a.txt"), ("mode", "w"), ("content", &format!("first\n{}\nlast", close_tag_as_text()))]);
     let script = format!("{first}\n{}", call("write_file", &[("path", "b.txt"), ("mode", "w"), ("content", "no")]));
     for stream in [false, true] {
-        let (server, mock) = server(&script, ModelFamily::Qwen38_27b);
+        let (server, mock) = server(&script, family());
         let (status, json, text) = post(&server, &chat_with(&[WRITE_FILE], stream, 512, r#""parallel_tool_calls":false"#)).await;
         assert_eq!(status, 200, "{text}");
         let chunks: Vec<JsonValue> = match stream {
@@ -880,7 +994,7 @@ fn delivered_by(events: &[JsonValue]) -> Delivered {
 /// The response to `body` over HTTP, whole or streamed, and the server's
 /// metrics.
 async fn over_http(script: &str, body: &str, stream: bool) -> (Delivered, Arc<ignis_server::metrics::Metrics>, Arc<MockCompute>) {
-    let (server, mock) = server(script, ModelFamily::Qwen38_27b);
+    let (server, mock) = server(script, family());
     (delivered_over_http(&server, body, stream).await, server.metrics.clone().unwrap(), mock)
 }
 
@@ -922,7 +1036,7 @@ async fn socket_events_of(server: Server, body: &str) -> Vec<JsonValue> {
 
 /// The response to `body` on the WebSocket mode, and the server's metrics.
 async fn over_socket(script: &str, body: &str) -> (Delivered, Arc<ignis_server::metrics::Metrics>) {
-    let (events, metrics, _) = socket_events(script, ModelFamily::Qwen38_27b, body).await;
+    let (events, metrics, _) = socket_events(script, family(), body).await;
     (delivered_by(&events), metrics)
 }
 
@@ -984,7 +1098,7 @@ async fn on_the_responses_api_a_refused_strict_tool_is_named_where_it_was_sent()
     let as_flat = refused_tools().into_iter().map(|(tool, code, param, named)| (flat(&tool), code, param.replacen(".function.", ".", 1), named));
     for (tool, code, param, named) in as_flat.chain(as_chat.take(1)) {
         let body = responses_body(&[&flat(SEARCH), &tool], false, 64);
-        let (server, mock) = server("", ModelFamily::Qwen38_27b);
+        let (server, mock) = server("", family());
         let request = Request::builder().method("POST").uri(RESPONSES).header("content-type", "application/json").body(Body::from(body.clone())).unwrap();
         let response = server.app().oneshot(request).await.unwrap();
         let status = response.status().as_u16();
@@ -994,13 +1108,13 @@ async fn on_the_responses_api_a_refused_strict_tool_is_named_where_it_was_sent()
         assert_eq!((error["code"].as_str(), error["param"].as_str()), (Some(code), Some(param.as_str())), "{json}");
         assert!(error["message"].as_str().unwrap().starts_with(&format!("{param}: strict tool refused, {named}")), "{json}");
         assert!(mock.prefill_calls().is_empty(), "nothing is generated");
-        let (events, _, mock) = socket_events("", ModelFamily::Qwen38_27b, &body).await;
+        let (events, _, mock) = socket_events("", family(), &body).await;
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!((events[0]["type"].as_str(), events[0]["status"].as_u64()), (Some("error"), Some(400)), "{events:?}");
         assert_eq!(&events[0]["error"], error, "the socket's refusal is HTTP's");
         assert!(mock.prefill_calls().is_empty(), "nothing is generated on the socket");
         // A warm-up, which generates nothing, refuses it too.
-        let (events, _, mock) = socket_events("", ModelFamily::Qwen38_27b, &body.replacen('{', "{\"generate\":false,", 1)).await;
+        let (events, _, mock) = socket_events("", family(), &body.replacen('{', "{\"generate\":false,", 1)).await;
         assert_eq!((events.len(), &events[0]["error"]), (1, error), "a warm-up's refusal: {events:?}");
         assert!(mock.prefill_calls().is_empty(), "nothing is prefilled for the warm-up");
         let (events, _, _) = socket_events("", ModelFamily::FlashNext, &body).await;
@@ -1023,7 +1137,7 @@ async fn with_thinking_on_a_split_think_end_refuses_a_strict_tool_and_leaves_a_n
         let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(Vocabulary::split_think_end()))
             .with_request_timeout(Duration::from_secs(5))
             .with_seedless_seed(0)
-            .with_family(ModelFamily::Qwen38_27b)
+            .with_family(family())
             .with_metrics();
         (server, mock)
     };
@@ -1059,7 +1173,7 @@ async fn with_thinking_on_a_split_think_end_refuses_a_strict_tool_and_leaves_a_n
     let text = responses_text(&server, &thinking(responses_body(&[&without], false, 256))).await;
     let response: JsonValue = serde_json::from_str(&text).unwrap();
     assert_eq!(response["tools"][0]["strict"], false, "served free: {text}");
-    assert_eq!(delivered(&response).calls, [("search".to_owned(), r#"{"limit":"many","query":"cats"}"#.to_owned())]);
+    assert_eq!(delivered(&response).calls, [("search".to_owned(), read_free(&[("query", "cats"), ("limit", "many")]))]);
     assert!(mock.decode_calls().iter().flatten().all(|job| !job.checked), "no round is checked");
 }
 
@@ -1074,7 +1188,7 @@ async fn on_the_responses_api_a_request_with_no_strict_tool_is_held_to_nothing()
     let not_strict = WRITE_FILE.replace("\"strict\":true", "\"strict\":false");
     for tool in [flat(&not_strict), not_strict.clone()] {
         let body = responses_body(&[&tool], false, 256);
-        let (response, metrics, mock) = responses_post(&script, ModelFamily::Qwen38_27b, &body).await;
+        let (response, metrics, mock) = responses_post(&script, family(), &body).await;
         let whole = delivered(&response);
         assert_eq!(whole.calls, [("write_file".to_owned(), r#"{"mode":"x","path":"a.txt"}"#.to_owned())], "{tool}");
         assert_eq!(response["tools"], serde_json::from_str::<JsonValue>(&format!("[{tool}]")).unwrap(), "echoed as sent");
@@ -1100,11 +1214,11 @@ async fn on_the_responses_api_a_free_tool_and_the_reasoning_stay_free() {
     // Each script, its request, the calls it delivers, what its reasoning
     // holds, and its misses.
     let cases = [
-        (beside, responses_body(&[&flat(&strict_false(SEARCH)), &flat(WRITE_FILE)], false, 512), r#"[["search","{\"limit\":\"many\",\"query\":\"cats\"}"],["write_file","{\"path\":\"a.txt\",\"content\":\"hi\",\"mode\":\"w\"}"]]"#, "", 0),
-        (reasoned, thinking, r#"[["write_file","{\"path\":\"a.txt\",\"content\":\"hi\",\"mode\":\"a\"}"]]"#, "<function=nope>", 1),
+        (beside, responses_body(&[&flat(&strict_false(SEARCH)), &flat(WRITE_FILE)], false, 512), vec![("search", read_free(&[("query", "cats"), ("limit", "many")])), ("write_file", r#"{"path":"a.txt","content":"hi","mode":"w"}"#.to_owned())], "", 0),
+        (reasoned, thinking, vec![("write_file", r#"{"path":"a.txt","content":"hi","mode":"a"}"#.to_owned())], "<function=nope>", 1),
     ];
     for (script, body, calls, reasoning, misses) in cases {
-        let calls: Vec<(String, String)> = serde_json::from_str(calls).unwrap();
+        let calls: Vec<(String, String)> = calls.into_iter().map(|(name, arguments)| (name.to_owned(), arguments)).collect();
         let (whole, metrics, _) = over_http(&script, &body, false).await;
         assert_eq!(whole.calls, calls, "{script}");
         assert!(whole.reasoning.contains(reasoning) && whole.reasoning.is_empty() == reasoning.is_empty(), "{whole:?}");
@@ -1132,7 +1246,7 @@ async fn on_the_responses_api_text_format_and_a_forced_call_beside_a_strict_tool
         "{}=save_files>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\nhi\n</parameter>\n<parameter=mode>\nx\n</parameter>\n</function>\n</tool_call>",
         in_place_of(REQUIRED_OPENING)
     );
-    let first = call("write_file", &[("path", "a.txt"), ("mode", "w"), ("content", "first\n</tool_call>\nlast")]);
+    let first = call("write_file", &[("path", "a.txt"), ("mode", "w"), ("content", &format!("first\n{}\nlast", close_tag_as_text()))]);
     let two_calls = format!("{first}\n{}", call("write_file", &[("path", "b.txt"), ("mode", "w"), ("content", "no")]));
     let whole_value = ("write_file".to_owned(), r#"{"path":"a.txt","content":"first\n</tool_call>\nlast","mode":"w"}"#.to_owned());
     // Each case: the field beside the tool, the script, what it delivers,
@@ -1214,7 +1328,7 @@ async fn on_the_responses_api_a_tool_sent_without_strict_is_normalized_held_and_
     ];
     for (what, script, arguments, misses) in cases {
         let body = responses_body(&[FIND], false, 512);
-        let (response, metrics, mock) = responses_post(&script, ModelFamily::Qwen38_27b, &body).await;
+        let (response, metrics, mock) = responses_post(&script, family(), &body).await;
         let whole = delivered(&response);
         assert_eq!(whole.status, "completed", "{what}");
         assert_eq!(whole.calls, [("find".to_owned(), arguments.to_owned())], "{what}");
@@ -1226,7 +1340,7 @@ async fn on_the_responses_api_a_tool_sent_without_strict_is_normalized_held_and_
         let (streamed, metrics, _) = over_http(&script, &responses_body(&[FIND], true, 512), true).await;
         assert_eq!(streamed, whole, "{what}: streamed and whole");
         counted(&metrics, 1, misses).await;
-        let (events, metrics, _) = socket_events(&script, ModelFamily::Qwen38_27b, &body).await;
+        let (events, metrics, _) = socket_events(&script, family(), &body).await;
         assert_eq!(delivered_by(&events), whole, "{what}: the socket and HTTP");
         assert_eq!(events.last().unwrap()["response"]["tools"][0]["strict"], true, "{what}");
         counted(&metrics, 1, misses).await;
@@ -1245,9 +1359,10 @@ async fn on_the_responses_api_a_tool_whose_schema_does_not_normalize_is_served_f
     let map = r#"{"type":"function","name":"look","parameters":{"type":"object","properties":{"query":{"type":"string"},"labels":{"type":"object","additionalProperties":{"type":"string"}}}}}"#;
     let look = "<tool_call>\n<function=look>\n<parameter=query>\ncats\n</parameter>\n<parameter=limit>\nmany\n</parameter>\n</function>\n</tool_call>";
     let find = "<tool_call>\n<function=find>\n<parameter=flag>\nsrc\n</parameter>\n</function>\n</tool_call>";
+    let free = read_free(&[("query", "cats"), ("limit", "many")]);
     let cases = [
-        (ModelFamily::Qwen38_27b, one_of, look, r#"{"limit":"many","query":"cats"}"#),
-        (ModelFamily::Qwen38_27b, map, look, r#"{"limit":"many","query":"cats"}"#),
+        (family(), one_of, look, free.as_str()),
+        (family(), map, look, free.as_str()),
         (ModelFamily::FlashNext, FIND, find, r#"{"flag":"src"}"#),
     ];
     for (family, tool, script, arguments) in cases {
@@ -1278,12 +1393,12 @@ async fn a_normalized_tools_length_bounds_are_left_out_and_the_rest_of_it_held()
     // `query` past its `maxLength`, the nested `tag` short of its `minLength`.
     let script = call("look", &[("query", "cats and dogs"), ("opts", r#"{"tag": "x"}"#)]);
     let calls = [("look".to_owned(), r#"{"query":"cats and dogs","opts":{"tag":"x"}}"#.to_owned())];
-    let (response, metrics, mock) = responses_post(&script, ModelFamily::Qwen38_27b, &responses_body(&[look], false, 256)).await;
+    let (response, metrics, mock) = responses_post(&script, family(), &responses_body(&[look], false, 256)).await;
     assert_eq!(delivered(&response).calls, calls, "responses");
     assert_eq!(response["tools"][0]["strict"], true, "responses");
     assert!(mock.decode_calls().iter().flatten().all(|job| job.checked), "responses: every round of the content is checked");
     counted_invalid_by_its_length(&metrics).await;
-    let (server, mock) = held_server(&script, ModelFamily::Qwen38_27b);
+    let (server, mock) = held_server(&script, family());
     let (_, served_calls, _) = served(&server, &chat(&[&chat_shaped(look)], false, 256)).await;
     assert_eq!(served_calls, calls, "chat at held");
     assert!(mock.decode_calls().iter().flatten().all(|job| job.checked), "chat: every round of the content is checked");
@@ -1347,13 +1462,13 @@ async fn on_the_responses_api_each_tool_echoes_the_strict_it_was_served_with() {
     let none_held = echoed([Some(false), Some(false), Some(false), Some(false), None, None]);
     let flash_next = echoed([Some(false), Some(false), Some(false), Some(false), None, Some(false)]);
     let body = responses_body(&tools, false, 64);
-    let (response, _, _) = responses_post("", ModelFamily::Qwen38_27b, &body).await;
+    let (response, _, _) = responses_post("", family(), &body).await;
     assert_eq!(response["tools"], held);
-    let (events, _, _) = socket_events("", ModelFamily::Qwen38_27b, &body).await;
+    let (events, _, _) = socket_events("", family(), &body).await;
     assert_eq!(events.last().unwrap()["response"]["tools"], held, "the socket's echo");
     let (response, _, _) = responses_post("", ModelFamily::FlashNext, &body).await;
     assert_eq!(response["tools"], flash_next, "on Flash-Next");
-    let (response, _, _) = responses_post("", ModelFamily::Qwen38_27b, &body.replacen("\"tools\"", "\"tool_choice\":\"none\",\"tools\"", 1)).await;
+    let (response, _, _) = responses_post("", family(), &body.replacen("\"tools\"", "\"tool_choice\":\"none\",\"tools\"", 1)).await;
     assert_eq!(response["tools"], none_held, "under tool_choice none");
 }
 
@@ -1370,7 +1485,7 @@ async fn the_gpu_corpus_is_served_its_requests_held_and_their_free_twins_free() 
     for case in corpus::corpus() {
         for held in [true, false] {
             let what = format!("{} ({:?}, held {held})", case.label, case.api);
-            let (server, _) = server("", ModelFamily::Qwen38_27b);
+            let (server, _) = server("", family());
             let request = Request::builder()
                 .method("POST")
                 .uri(case.api.path())
@@ -1410,7 +1525,7 @@ async fn the_gpu_corpus_is_served_its_requests_held_and_their_free_twins_free() 
 async fn the_gpu_legs_conversations_take_their_calls_one_turn_at_a_time() {
     let two = format!("{}\n{}", call("read_file", &[("path", "README.md")]), call("read_file", &[("path", "Cargo.toml")]));
     let one = call("read_file", &[("path", "Cargo.toml")]);
-    for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+    for family in [family(), ModelFamily::FlashNext] {
         for api in [corpus::Api::Chat, corpus::Api::Responses] {
             let tools: Vec<String> = corpus::PARALLEL_TOOLS.iter().map(|tool| if api == corpus::Api::Chat { (*tool).to_owned() } else { corpus::flat(tool) }).collect();
             let mut turns = Vec::new();
@@ -1509,7 +1624,7 @@ async fn with_the_switch_held_a_chat_tool_not_sent_strict_has_its_calls_held() {
     let find = chat_shaped(FIND);
     for tool in [find.clone(), strict_false(&find)] {
         for (what, script, arguments, misses) in find_scripts() {
-            let (server, mock) = held_server(&script, ModelFamily::Qwen38_27b);
+            let (server, mock) = held_server(&script, family());
             let (_, calls, finish) = served(&server, &chat(&[&tool], false, 512)).await;
             assert_eq!(finish, "tool_calls", "{what}: {tool}");
             assert_eq!(calls, [("find".to_owned(), arguments.to_owned())], "{what}: {tool}");
@@ -1517,7 +1632,7 @@ async fn with_the_switch_held_a_chat_tool_not_sent_strict_has_its_calls_held() {
             assert!(mock.decode_calls().iter().flatten().all(|job| job.checked), "{what}: every round of the content is checked");
             tool_counts(&server, 1, misses).await;
         }
-        let (server, mock) = server(&find_scripts()[0].1, ModelFamily::Qwen38_27b);
+        let (server, mock) = server(&find_scripts()[0].1, family());
         let (_, calls, _) = served(&server, &chat(&[&tool], false, 512)).await;
         assert_eq!(calls, [("find".to_owned(), r#"{"flag":"a.md"}"#.to_owned())], "at the default: {tool}");
         assert!(mock.decode_calls().iter().flatten().all(|job| !job.checked), "at the default: {tool}");
@@ -1535,15 +1650,15 @@ async fn with_the_switch_held_a_tool_whose_schema_does_not_normalize_stays_free(
     let one_of = r#"{"type":"function","name":"look","parameters":{"type":"object","properties":{"query":{"oneOf":[{"type":"string"},{"type":"integer"}]}}}}"#;
     let map = r#"{"type":"function","name":"look","parameters":{"type":"object","properties":{"query":{"type":"string"},"labels":{"type":"object","additionalProperties":{"type":"string"}}}}}"#;
     let look = "<tool_call>\n<function=look>\n<parameter=query>\ncats\n</parameter>\n<parameter=limit>\nmany\n</parameter>\n</function>\n</tool_call>";
-    let free = [("look".to_owned(), r#"{"limit":"many","query":"cats"}"#.to_owned())];
+    let free = [("look".to_owned(), read_free(&[("query", "cats"), ("limit", "many")]))];
     for tool in [one_of.to_owned(), strict_false(one_of), map.to_owned(), strict_false(map)] {
-        let (server, mock) = held_server(look, ModelFamily::Qwen38_27b);
+        let (server, mock) = held_server(look, family());
         let (_, calls, _) = served(&server, &chat(&[&chat_shaped(&tool)], false, 256)).await;
         assert_eq!(calls, free, "chat: {tool}");
         assert!(mock.decode_calls().iter().flatten().all(|job| !job.checked), "chat: {tool}");
         assert!(mock.repair_calls().is_empty(), "chat: {tool}");
         assert!(!server.metrics.as_ref().unwrap().render().contains("ignis_structured_"), "chat: {tool}");
-        let (server, mock) = held_server(look, ModelFamily::Qwen38_27b);
+        let (server, mock) = held_server(look, family());
         let response: JsonValue = serde_json::from_str(&responses_text(&server, &responses_body(&[&tool], false, 256)).await).unwrap();
         assert_eq!(delivered(&response).calls, free, "responses: {tool}");
         assert_eq!(response["tools"][0]["strict"], false, "responses: {tool}");
@@ -1558,7 +1673,7 @@ async fn with_the_switch_held_a_tool_whose_schema_does_not_normalize_stays_free(
 #[tokio::test]
 async fn with_the_switch_held_a_strict_tool_outside_what_can_be_held_is_refused_as_before() {
     for (tool, code, param, named) in refused_tools() {
-        let (server, mock) = held_server("", ModelFamily::Qwen38_27b);
+        let (server, mock) = held_server("", family());
         let (status, json, text) = post(&server, &chat(&[SEARCH, &tool], false, 64)).await;
         assert_eq!(status, 400, "{tool}: {text}");
         assert_eq!((json["error"]["code"].as_str(), json["error"]["param"].as_str()), (Some(code), Some(param)), "{text}");
@@ -1577,7 +1692,7 @@ async fn with_the_switch_held_the_responses_api_holds_a_tool_sent_strict_false_a
     let tool = strict_false(FIND);
     for (what, script, arguments, misses) in find_scripts() {
         let body = responses_body(&[&tool], false, 512);
-        let (server, mock) = held_server(&script, ModelFamily::Qwen38_27b);
+        let (server, mock) = held_server(&script, family());
         let response: JsonValue = serde_json::from_str(&responses_text(&server, &body).await).unwrap();
         let whole = delivered(&response);
         assert_eq!(whole.calls, [("find".to_owned(), arguments.to_owned())], "{what}");
@@ -1586,10 +1701,10 @@ async fn with_the_switch_held_the_responses_api_holds_a_tool_sent_strict_false_a
         assert!(mock.decode_calls().iter().flatten().all(|job| job.checked), "{what}: every round of the content is checked");
         tool_counts(&server, 1, misses).await;
         none_held_would_close(server.metrics.as_ref().unwrap()).await;
-        let (server, _) = held_server(&script, ModelFamily::Qwen38_27b);
+        let (server, _) = held_server(&script, family());
         assert_eq!(delivered_over_http(&server, &responses_body(&[&tool], true, 512), true).await, whole, "{what}: streamed and whole");
         tool_counts(&server, 1, misses).await;
-        let (server, _) = held_server(&script, ModelFamily::Qwen38_27b);
+        let (server, _) = held_server(&script, family());
         let metrics = server.metrics.clone().unwrap();
         let events = socket_events_of(server, &body).await;
         assert_eq!(delivered_by(&events), whole, "{what}: the socket and HTTP");
@@ -1622,17 +1737,17 @@ async fn with_the_switch_held_each_tool_echoes_the_strict_it_was_served_with() {
         JsonValue::Array(echoed.collect())
     };
     let body = responses_body(&tools, false, 64);
-    let (server, _) = held_server("", ModelFamily::Qwen38_27b);
+    let (server, _) = held_server("", family());
     let response: JsonValue = serde_json::from_str(&responses_text(&server, &body).await).unwrap();
     assert_eq!(response["tools"], echoed([Some(true), Some(false), Some(true), Some(true), None]));
-    let (server, _) = held_server("", ModelFamily::Qwen38_27b);
+    let (server, _) = held_server("", family());
     let none = body.replacen("\"tools\"", "\"tool_choice\":\"none\",\"tools\"", 1);
     let response: JsonValue = serde_json::from_str(&responses_text(&server, &none).await).unwrap();
     assert_eq!(response["tools"], echoed([Some(false), Some(false), Some(false), Some(false), None]), "under tool_choice none");
     let (server, _) = held_server("", ModelFamily::FlashNext);
     let response: JsonValue = serde_json::from_str(&responses_text(&server, &body).await).unwrap();
     assert_eq!(response["tools"], echoed([Some(false); 5]), "on Flash-Next");
-    let (response, _, _) = responses_post("", ModelFamily::Qwen38_27b, &body).await;
+    let (response, _, _) = responses_post("", family(), &body).await;
     assert_eq!(response["tools"], echoed([Some(true), None, None, None, None]), "at the default: `strict: false` as sent");
 }
 
