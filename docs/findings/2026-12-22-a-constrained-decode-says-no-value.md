@@ -5,7 +5,7 @@
 - Observed: 2026-12-22
 - Last verified: 2026-12-22
 - Scope: serving / `/v1/decide`'s constrained decodes (`number`, `scalar`, a `point` or `box` by the digit chain) under
-  `undetermined` and `decide.no_value_wording`, the 27B and Qwen4-35B-A3B's trellis file on the RTX 5090; kernel / the
+  `undetermined` and `decide.no_value_wording`, the 27B and Qwen4-35B-A3B's two files on the RTX 5090; kernel / the
   prefill's measured token; tests / `decide_no_value_gpu`, `permitted_decode_gpu`
 - Topic: decide-options
 - Related: [GitHub #1001](https://github.com/gpillon/ignis/issues/1001), [GitHub #997](https://github.com/gpillon/ignis/issues/997),
@@ -230,7 +230,12 @@ spatial pairs (0.999 / 0.000), 34 of 34 under both. Every count of zero read
 opening step under `answer` was at most 0.164 (the 27B's empty tray). The
 first text's four losses on the 27B read right: 47 and 128 in five-digit
 fields, the three circles in two digits, and the large scene's box at an IoU
-of 0.58 (0.57 under `off`).
+of 0.58 (0.57 under `off`). Qwen4-35B-A3B's NVFP4 file, the same gate with
+`IGNIS_TEST_QWEN4_EXPERTS=nvfp4` (69 s, `.scratch/1001-r2/gate-nvfp4.log`):
+15 of 18 numeric pairs (0.922 / 0.032; not the apples at 0.499, the
+thermometer, whose twin with the value gives 0.572, and the weighing scale),
+3 of 5 counts of zero, 8 of 8 spatial pairs, every count of zero 0, and 34 of
+34 cases under `off` and under `hidden`.
 
 ## Finding
 
@@ -306,8 +311,9 @@ thermometer's sign is the opening step's second choice after `null`, which
 
 ## Limits and unknowns
 
-- One run of each start, one card, Qwen4-35B-A3B's trellis file only; the
-  NVFP4 file is unmeasured.
+- One run of each start, one card; the candidates were asked of
+  Qwen4-35B-A3B's trellis file only, and its NVFP4 file read the chosen text
+  alone, in process (above).
 - One load of each model asked the five candidates, one after the other, once
   each: no spread between starts, and candidate 4's two misses on the 27B sit
   at margins (3 pixels, one width) another start may read otherwise. Only the
