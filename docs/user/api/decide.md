@@ -299,9 +299,14 @@ draws, with the `uncertainty` summed from them. Above 1 the answers soften
 toward even odds; below 1 they sharpen. What is answered does not move: a
 `choice` has the same winner and a number the same digits at any
 temperature. At 1 every figure is the one the model reads, to
-the last digit. One exception was measured: on Qwen4-35B-A3B's NVFP4 file at
-2.4, under `answer`, one constrained decode of 31 answered no value where at 1
-it gave its value; under `hidden` and on every readout nothing moved
+the last digit. On Qwen4-35B-A3B's NVFP4 file, between a run of the twin set
+at 1 and one at 2.4 asked in the same order, 3 of its 120 questions answered
+otherwise under `answer` and none under `hidden`; the temperature did not
+do it. With the host's retained slots on, a prompt asked a second time (as
+`answer` asks the prompt `hidden` asked) is read sometimes whole and sometimes
+cut where a slot keeps a checkpoint, and the two readings differ at any
+temperature (see the retained slots below): each of the 3 was read the other
+way at 2.4, and none of the 111 read the same way changed
 ([the study](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md)).
 
 A `locate` reads its candidates at 1 whatever the setting, so its `found` and
@@ -349,6 +354,9 @@ Two more things move what a decision reports:
   `--reuse-retained-host 0`, and read every share differently, by 2.3 in
   log-odds on average, 12 answers of 288 turned; on the 27B 97 ms against
   42, by 0.7. Which of the two readings is the model's own is not yet known.
+  With them on, a prompt asked again may be read the other way: on
+  Qwen4-35B-A3B's twin set, 3 of 120 questions asked under `answer`, all
+  three constrained decodes, answered otherwise from one run to the next.
 
 ## Reasoning before the answer
 

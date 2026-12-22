@@ -2118,9 +2118,12 @@ impl MockCompute {
     /// 0.05..0.95 from the request's mix, read at `temperature` as one of
     /// two: the token against the rest. A set that does not permit the token
     /// draws as [`MockCompute::draw`] does, bit for bit. One that permits it
-    /// draws it when its share is over one half, at that share, and otherwise
-    /// draws from the rest, at [`MockCompute::draw`]'s share of the rest
-    /// times what the token left.
+    /// draws it when its share at 1 is over one half, at the share read at
+    /// `temperature`, and otherwise draws from the rest, at
+    /// [`MockCompute::draw`]'s share of the rest times what the token left.
+    /// The draw is decided at 1, as the leaf's greedy draw is at any
+    /// temperature (GitHub #1004): read at 2.4, a share an f32 step above one
+    /// half is exactly one half, and would draw the digits.
     fn measured_draw(
         seed: u64,
         state: &mut Inner,
@@ -2130,15 +2133,15 @@ impl MockCompute {
         temperature: f32,
     ) -> (crate::constrained::Draw, f32) {
         let request_seed = state.seeds.get(&request).copied().unwrap_or(0);
-        let share = state
+        let own = state
             .measured_share
             .unwrap_or_else(|| 0.05 + (Self::mix(seed, request, request_seed, u32::MAX) % 900) as f32 / 1000.0);
-        let share = Self::tempered(share, 1.0, temperature);
+        let share = Self::tempered(own, 1.0, temperature);
         if !permitted.contains(&token) {
             return (Self::draw(seed, state, request, permitted, temperature), share);
         }
         let others: Vec<TokenId> = permitted.iter().copied().filter(|&id| id != token).collect();
-        if share > 0.5 || others.is_empty() {
+        if own > 0.5 || others.is_empty() {
             *state.drawn.entry(request).or_insert(0) += 1;
             return (crate::constrained::Draw { token, probability: share, measured: None }, share);
         }

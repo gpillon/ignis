@@ -1,7 +1,7 @@
 # What each model's confidence is worth on `/v1/decide`: Qwen4-35B-A3B is too sure and reads true at a temperature of 2.5, the 27B a little unsure at 0.75; the options' order turns one Qwen4-35B-A3B choice in six; the host's retained slots move its readouts
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-22
 - Last verified: 2026-12-22
 - Scope: serving / `/v1/decide` on the RTX 5090: Qwen4-35B-A3B's NVFP4 and trellis files, the 27B's 32 GB NVFP4 file,
@@ -15,6 +15,7 @@
   [A reasoned decision on the entailment set](2026-12-22-a-reasoned-decision-on-the-entailment-set.md),
   [A constrained decode says no value](2026-12-22-a-constrained-decode-says-no-value.md)
 - Superseded by: none
+- Corrected by: [GitHub #1004](https://github.com/gpillon/ignis/issues/1004)
 - Summary: RTX 5090, read under hidden: Qwen4-35B-A3B's authored answers at 0.9+ are wrong 8 of 121 (NVFP4), 10 of 130 (trellis), 2 of 75 and 103 at a temperature of 2.5; the 27B none of 106; its order turns 31 of 144 choices.
 
 ## Question
@@ -306,6 +307,25 @@ Observed:
   31 constrained twins under `answer` on that load, one; none on the trellis
   file at 2.85 or the 27B at 0.75. (On the trellis file at 2.85 one twin
   "changed" from yes at 0.5000000000000009 to no at 0.5: a tie, not a move.)
+  *Corrected 2026-12-22 ([GitHub #1004](https://github.com/gpillon/ignis/issues/1004)):
+  not the temperature.* A decision's draw is greedy at any temperature, which
+  divides only the logits of the shares reported. An `answer` ask repeats the
+  `hidden` ask's prompt, and with the host's retained slots on a repeated
+  prompt is read in one prefill chunk or cut into two or three
+  (`prefill_chunks_consumed` in the server's log): in the run below the
+  thermometer's `answer` ask was cut at 1 like the `hidden` one (the same
+  share, 0.14174) and read whole at 2.4, giving this study's shares at both to
+  the last digit. Measured again on one NVFP4 load, the twin set under
+  `hidden` then `answer` at 1 and, after `PATCH` to 2.4, again in the same
+  order: 3 of 120 answers changed under `answer` (this thermometer twin,
+  apples lacking, weighing-scale lacking) and none under `hidden`; each of the
+  3 was read in another number of chunks at 2.4 than at 1, and none of the
+  111 read in the same number changed. That run at 1 against this study's run
+  at 1 moved 4 `answer` asks by more than 0.5 in log-odds and no `hidden` one:
+  the repeated prompt's reading moves at 1 too. The mock's draw, which did
+  decide "no value" on the share read at the temperature, now decides it at 1.
+  Raw: the main checkout's `.scratch/997/wt-1005/temperature/` (`t1.json`,
+  `t2.4.json`, the tables, the server's log with every request's chunks).
 
 ### The 16 GB class load and the uncensored file
 
@@ -352,6 +372,10 @@ Nothing here changes a default; each is the owner's choice.
   there. The cost: a threshold a caller tuned at 1 moves, and one constrained
   decode under `answer` changed its answer at 2.4, which should be fixed
   before a temperature other than 1 is recommended (follow-up below).
+  *Corrected 2026-12-22 ([GitHub #1004](https://github.com/gpillon/ignis/issues/1004)):
+  the temperature did not change it; the host's retained slots read the
+  repeated prompt otherwise, which moves an `answer` ask at 1 too (the
+  retained slots below), so it does not stand in the way of a temperature.*
 - **The reasoned decision.** It gets Qwen4-35B-A3B to the 27B's rightness
   (140 to 143 of 144 authored against 123 to 130), for about 40 tokens of
   reasoning and about three times the time on Qwen4-35B-A3B (a median 266 to
@@ -381,7 +405,10 @@ Nothing here changes a default; each is the owner's choice.
   prompt the slots would have kept. Which of the two readings is the model's
   own is open (follow-up below): until it is known, a decisions-only server is
   faster with the slots off, and its readings are the ones the GPU tests
-  measure.
+  measure. *Added 2026-12-22 ([GitHub #1004](https://github.com/gpillon/ignis/issues/1004)):
+  with them on, a prompt asked a second time is read whole or cut from one run
+  to the next, so the same question can answer otherwise (3 of 120 twin
+  questions under `answer`).*
 
 ## Limits and unknowns
 
@@ -416,7 +443,11 @@ Nothing here changes a default; each is the owner's choice.
   otherwise (a ticket for the owner to open).
 - Under `answer` at a temperature other than 1 a constrained decode's "no
   value" share reads otherwise than under `hidden`, and one draw changed
-  (GitHub #1004, #1001's kernel path).
+  (GitHub #1004, #1001's kernel path). *Corrected 2026-12-22
+  ([GitHub #1004](https://github.com/gpillon/ignis/issues/1004)): it is the
+  retained slots' follow-up above: a prompt asked a second time is read whole
+  or cut, at any temperature, and the two readings can answer otherwise
+  (3 of 120 twin questions under `answer` between two runs).*
 - Serving the two-order average on Qwen4-35B-A3B: the owner's choice.
 - Flash-Next's run, when its load has the host memory
   ([GitHub #1007](https://github.com/gpillon/ignis/issues/1007)).

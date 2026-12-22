@@ -3905,6 +3905,60 @@ async fn under_answer_a_constrained_decode_that_draws_no_value_ends_there_with_n
     assert_eq!(body["usage"]["output_tokens"].as_u64().map(|tokens| tokens > 4), Some(true), "whole runs: {body}");
 }
 
+/// What a constrained decode answered, its shares taken out: every
+/// `undetermined`, `uncertainty` and digit `probability`, at any depth.
+fn answered(answer: &JsonValue) -> JsonValue {
+    match answer {
+        JsonValue::Object(fields) => JsonValue::Object(
+            fields
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "undetermined" | "uncertainty" | "probability"))
+                .map(|(name, value)| (name.clone(), answered(value)))
+                .collect(),
+        ),
+        JsonValue::Array(items) => JsonValue::Array(items.iter().map(answered).collect()),
+        other => other.clone(),
+    }
+}
+
+/// GitHub #1004 with #1001: a decision temperature moves what a constrained
+/// decode reports and never what it answers. "No value"'s share one f32 step
+/// above one half and one below, the edge where the mock's first step draws
+/// it or the digits: the four kinds answer at 0.1, 2.4 and 10 what they
+/// answer at 1, under `answer` (where "no value" may be drawn) and under
+/// `hidden` (where it is measured beside the digits), and the share moves.
+#[tokio::test]
+async fn a_decision_temperature_moves_a_constrained_decodes_shares_and_never_its_answer() {
+    let above = f32::from_bits(0.5f32.to_bits() + 1);
+    let below = f32::from_bits(0.5f32.to_bits() - 1);
+    for (setting, share) in [("answer", above), ("answer", below), ("hidden", above), ("hidden", below)] {
+        let mut at = Vec::new();
+        for temperature in [1.0, 0.1, 2.4, 10.0] {
+            let compute = Arc::new(MockCompute::new().with_measured_share(share));
+            let app = seeing_server(compute).with_decision_temperature(temperature).app();
+            let (status, body) = decide(&app, &four_constrained(&format!(r#","undetermined":"{setting}""#))).await;
+            assert_eq!(status, 200, "{setting}, share {share}, at {temperature}: {body}");
+            at.push((temperature, body["answers"].clone()));
+        }
+        let (_, at_1) = &at[0];
+        let no_value = setting == "answer" && share > 0.5;
+        assert_eq!(at_1["n"]["number"].is_null(), no_value, "{setting}, share {share}, at 1: {at_1}");
+        for (temperature, answers) in &at[1..] {
+            for id in ["n", "v", "p", "b"] {
+                assert_eq!(
+                    answered(&answers[id]),
+                    answered(&at_1[id]),
+                    "{setting}, share {share}: {id} at {temperature} answers what it answers at 1"
+                );
+            }
+            assert_ne!(
+                answers["n"]["undetermined"], at_1["n"]["undetermined"],
+                "{setting}, share {share}: the share at {temperature} moved from 1's"
+            );
+        }
+    }
+}
+
 /// GitHub #1001: the server's `decide.undetermined` reaches a constrained
 /// decode the request says nothing of, and `off` on the request keeps it
 /// today's, measuring nothing. On a load whose tokenizer splits "null" the
