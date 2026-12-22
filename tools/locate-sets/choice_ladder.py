@@ -24,7 +24,8 @@ The request is what a caller sends: the window as the `state` and one
 
     python choice_ladder.py build --sets F=<F>/manifest.json R3=<R3>/manifest.json \\
         P3=<P3>/manifest.json P3abs=<P3abs>/manifest.json J3=<J3>/manifest.json --out <ladder>
-    (qwen4_locate_choice_ladder_gpu.rs asks <ladder>/rung-<n>.jsonl, writing <answers>/rung-<n>.answers.jsonl)
+    (qwen4_locate_choice_ladder_gpu.rs, on branch 997-1009-choice-unserved, asks <ladder>/rung-<n>.jsonl,
+     writing <answers>/rung-<n>.answers.jsonl)
     python choice_ladder.py judge --ladder <ladder> --answers <answers> --out <judge.json>
 
 Each rung is judged alone; the rungs are asked from the smallest up and the
