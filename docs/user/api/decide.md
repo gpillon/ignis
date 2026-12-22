@@ -232,15 +232,18 @@ gives `null` is the answer's `undetermined`:
   nothing to point at, with `undetermined` and none of the reading's other
   fields.
 
+The answer then has this shape (an illustration):
+
 ```json
 {"type": "number", "number": null, "undetermined": 0.93}
 ```
 
 A value's digits keep their probabilities among the digits alone, so its
 `uncertainty` reads as under `off`, and `undetermined` stands beside it. Zero
-is a number: the prompt says so, and a count of things the evidence says are
-not there answers 0, never `null`. The option takes no step of its own, so a
-decode costs what it costs under `off`; a `point` or `box` the attention heads
+is a number: the prompt says so, and on the twin set's five counts of zero
+both models answered 0 under `hidden` and under `answer`. The option takes no
+step of its own, so a decode costs what it costs under `off`, and one that
+draws `null` costs its prefill alone; a `point` or `box` the attention heads
 answer reads no "no value" and refuses the field on its question
 (`undetermined_unsupported`), while the request's and the server's pass it by.
 Under the `hidden` default every other constrained decode carries it, and its
@@ -248,6 +251,19 @@ prompt is not the one served before 0.12.2: ask with `"undetermined": "off"`
 for that one.
 `null` must be one token of the model's tokenizer, which the load checks: on
 the 27B and Qwen4-35B-A3B it is.
+
+On the twin set's eighteen numeric pairs the share was over one half without
+the value and under it with it on 17 on the 27B (0.95 against 0.005 on
+average) and on 14 on Qwen4-35B-A3B's trellis file (0.88 against 0.09); a
+covered basket read as holding no apples on both. The prompt that offers
+`null` is not the one served under `off`, and it lost a settled value on one
+question in eighteen on each model: three apples in a two-digit field read 30
+on the 27B, and a thermometer's -7.5 read 7.5 on Qwen4-35B-A3B. Of 34
+questions measured before the option, Qwen4-35B-A3B answered all right under
+`hidden` and the 27B 30, three of its four a `number` written left-aligned in a
+field wider than its value (4700 for 47): on the 27B ask such a number with
+`"undetermined": "off"`, or as a `scalar`, which fills no field
+([the measurement](../../findings/2026-12-22-a-constrained-decode-says-no-value.md)).
 
 ## A temperature for each model's answers
 
