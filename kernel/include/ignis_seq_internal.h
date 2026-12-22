@@ -476,6 +476,9 @@ struct ignis_seq_prefix;
  * into. A column holds them only until the next round, or the next prefill
  * draw of that slot, writes it, so the model stamps every write with an epoch
  * (`ignis_model::kept_column_epochs`) and a repair refuses a stamp that moved.
+ * GitHub #1006: the Flash-Next program (Qwen4-35B-A3B's) keeps them in its
+ * own decode logits' columns the same way, stamped by its own writes
+ * (`flash_next/kept_scores.h`), and keeps no verify round's yet (#994).
  *
  * GitHub #590: or a column of the verify round's own logits, `[vocab, k + 1,
  * lanes]`, for a lane whose commit the host cut (`ignis_decode_options::

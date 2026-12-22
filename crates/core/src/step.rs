@@ -1522,6 +1522,7 @@ pub fn prefill_flash_next(
         start_position,
         next_prompt_token,
         keeps_draw,
+        false,
         0,
         0,
         LaneDraw { sampling, permitted, redirect, permitted_temperature: 1.0 },
@@ -1550,6 +1551,10 @@ pub fn prefill_flash_next(
 /// a DFlash2 drafter the first position a later window of it reads, 0 the
 /// span rule alone. A chunk below it keeps nothing for the drafter, so it may
 /// run as a graph (GitHub #974).
+///
+/// `keeps_scores` (GitHub #1006) is [`prefill_program_draw`]'s: the prompt's
+/// last span of a request held to a grammar keeps its draw's scores for
+/// [`repair_program`]; `false` makes no copy.
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_flash_next_deferred(
     model: &Model,
@@ -1559,6 +1564,7 @@ pub fn prefill_flash_next_deferred(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    keeps_scores: bool,
     next_span: u32,
     drafter_floor: u64,
     draw: LaneDraw<'_>,
@@ -1577,6 +1583,7 @@ pub fn prefill_flash_next_deferred(
         start_position,
         next_prompt_token,
         keeps_draw,
+        keeps_scores,
         next_span,
         drafter_floor,
         draw,
@@ -1605,6 +1612,7 @@ fn prefill_span_call(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    keeps_scores: bool,
     next_span: u32,
     drafter_floor: u64,
     draw: LaneDraw<'_>,
@@ -1650,6 +1658,7 @@ fn prefill_span_call(
         out_reasoning_redirected: &mut redirected,
         next_prompt_token: next_prompt_token_field("prefill_flash_next", next_prompt_token)?,
         keeps_draw: i32::from(keeps_draw),
+        keeps_scores: i32::from(keeps_scores),
         next_span_tokens: next_span,
         drafter_floor,
         ..PrefillRoute::Chunked.to_options(ComputePolicy::EngineDefault)
@@ -2120,8 +2129,9 @@ pub fn decode_program_batch_permitted(
 /// the position counts once. Refused, with the sequence as it was, when the
 /// draw kept no scores (a verify round's, a redirected one, the per-token
 /// route's, a restored or claimed sequence's) or a later round or prefill
-/// draw has written over them, and on a Flash-Next load (#581). The mask
-/// must be built for the model's vocabulary (248,320 columns on the 27B).
+/// draw has written over them. On the Flash-Next program (Qwen4-35B-A3B's,
+/// GitHub #1006) a verify round's draw keeps none yet (#994). The mask must
+/// be built for the model's vocabulary (248,320 columns on the 27B).
 pub fn repair_program(
     model: &Model,
     pool: &SeqPool,

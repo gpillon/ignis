@@ -3515,3 +3515,110 @@ async fn a_locate_reads_its_candidates_at_1_whatever_the_temperature() {
     }
     assert_eq!(answers[0], answers[1], "the ranking and found at 2 are those at 1");
 }
+
+// ── the undetermined option (GitHub #998) ────────────────────────────────
+
+/// A `noul`, a three-option `choice` and a three-level `score` over `state`,
+/// `request` written at the request's level and `field` inside each question.
+fn three_readouts(state: &str, request: &str, field: &str) -> String {
+    format!(
+        r#"{{"state":{state}{request},"questions":{{
+          "urgent":{{"type":"noul","instructions":"Is it urgent?"{field}}},
+          "team":{{"type":"choice","instructions":"Which team?","criteria":{{"billing":"Payments","technical":"Bugs","sales":"Pricing"}}{field}}},
+          "anger":{{"type":"score","instructions":"How angry?","criteria":["Calm","Frustrated","Very angry"]{field}}}}}}}"#
+    )
+}
+
+/// GitHub #998: a request under `hidden` puts one more answer token to each
+/// readout, over a text and over an image, and each answer carries the
+/// undetermined option's share beside the declared options' shares of the
+/// whole, which sum to less than 1; the `choice` still names a declared
+/// option. Under `off`, and with the field unset on a server whose default is
+/// `off`, the readouts name the declared options' tokens alone and the
+/// answers carry no `undetermined`.
+#[tokio::test]
+async fn a_readout_under_hidden_reads_one_more_answer_token_and_answers_shares_of_the_whole() {
+    use support::media::{data_uri, png};
+    let image = format!(r#"[{{"type":"image_url","image_url":{{"url":"{}"}}}}]"#, data_uri(&png(64, 64)));
+    for state in [r#""Help! My payouts have been failing for 3 days.""#.to_owned(), image] {
+        for (request, carried) in [(r#","undetermined":"hidden""#, true), (r#","undetermined":"off""#, false), ("", false)] {
+            let compute = Arc::new(MockCompute::new());
+            let app = seeing_server(compute.clone()).app();
+            let (status, body) = decide(&app, &three_readouts(&state, request, "")).await;
+            assert_eq!(status, 200, "{request}: {body}");
+            let mut widths: Vec<usize> = readout_jobs(&compute).into_iter().map(|(_, width)| width).collect();
+            widths.sort();
+            let expected = match carried {
+                true => [3, 4, 4],
+                false => [2, 3, 3],
+            };
+            assert_eq!(widths, expected, "{request}: the answer tokens each readout named");
+            assert_eq!(body["usage"]["output_tokens"], 0, "{body}");
+            for id in ["urgent", "team", "anger"] {
+                let answer = &body["answers"][id];
+                let Some(undetermined) = answer.get("undetermined") else {
+                    assert!(!carried, "{request}: {id} carries its share: {answer}");
+                    continue;
+                };
+                assert!(carried, "{request}: {id} carries no share under off: {answer}");
+                let share = undetermined.as_f64().expect("a number");
+                assert!(share > 0.0 && share < 1.0, "{answer}");
+                if id == "urgent" {
+                    assert!(answer["noul"].as_f64().unwrap() + share < 1.0, "{answer}");
+                    continue;
+                }
+                let probabilities = answer["probabilities"].as_object().expect("a map");
+                let sum: f64 = probabilities.values().map(|p| p.as_f64().unwrap()).sum();
+                assert!((sum + share - 1.0).abs() < 1e-9 && sum < 1.0, "shares of the whole: {answer}");
+                if id == "team" {
+                    assert!(probabilities.contains_key(answer["choice"].as_str().expect("a declared option")), "{answer}");
+                }
+            }
+        }
+    }
+}
+
+/// GitHub #998: the server's `decide.undetermined` is what a request that
+/// says nothing is answered under; the request's `undetermined` wins over
+/// it, and a question's over the request's.
+#[tokio::test]
+async fn the_servers_default_reaches_a_request_that_says_nothing_and_the_request_and_the_question_win_over_it() {
+    let hidden = ignis_server::config::schema::DecideGroup {
+        undetermined: ignis_server::decide::Undetermined::Hidden,
+        ..Default::default()
+    };
+    let state = r#""Help! My payouts have been failing for 3 days.""#;
+    for (request, field, carried) in [
+        ("", "", true),
+        (r#","undetermined":"off""#, "", false),
+        (r#","undetermined":"off""#, r#","undetermined":"answer""#, true),
+    ] {
+        let compute = Arc::new(MockCompute::new());
+        let app = server(compute.clone()).with_decide(hidden.clone()).app();
+        let (status, body) = decide(&app, &three_readouts(state, request, field)).await;
+        assert_eq!(status, 200, "{body}");
+        for id in ["urgent", "team", "anger"] {
+            assert_eq!(body["answers"][id].get("undetermined").is_some(), carried, "{request} {field}: {body}");
+        }
+    }
+}
+
+/// GitHub #998: an unknown `undetermined`, the field on a `locate`, and
+/// `hidden` or `answer` asked of a constrained decode refuse the whole
+/// request by name, before any prefill.
+#[tokio::test]
+async fn an_unknown_undetermined_or_one_a_question_cannot_honour_is_refused_before_any_prefill() {
+    for (what, body, code) in [
+        ("unknown on the request", three_readouts(r#""s""#, r#","undetermined":"sometimes""#, ""), "undetermined_unknown"),
+        ("unknown on a question", three_readouts(r#""s""#, "", r#","undetermined":"HIDDEN""#), "undetermined_unknown"),
+        ("on a locate", decide_body(LOCATE_STATE, r#""q":{"type":"locate","instructions":"which item names b","undetermined":"hidden"}"#), "undetermined_unsupported"),
+        ("hidden on a number", decide_body(r#""s""#, r#""n":{"type":"number","instructions":"How many?","undetermined":"hidden"}"#), "undetermined_not_served"),
+        ("the request's beside a number", decide_body(r#""s""#, r#""u":{"type":"noul","instructions":"Is it?"},"n":{"type":"number","instructions":"How many?"}"#).replace(r#""questions""#, r#""undetermined":"answer","questions""#), "undetermined_not_served"),
+    ] {
+        let compute = calibrated_compute();
+        let (status, response) = decide(&app(compute.clone()), &body).await;
+        assert_eq!(status, 422, "{what}: {response}");
+        assert_eq!(response["error"]["code"], code, "{what}: {response}");
+        assert!(compute.prefill_calls().is_empty(), "{what}: refused before any prefill");
+    }
+}

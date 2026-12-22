@@ -2793,3 +2793,32 @@ Serve the connector's MCP server at /v1/mcp and its skill at /v1/connector/skill
 | `/v1/config` | shown by `GET`, not patchable |
 
 List the connector's tools that change the server (the configuration, a model download) beside those that read it. Not a security boundary: an agent with a shell and the API key can call the routes itself.
+
+## decide
+
+### `decide.undetermined`
+
+| | |
+|---|---|
+| Flag | `--decide-undetermined` |
+| Env var | `IGNIS_DECIDE_UNDETERMINED` |
+| Kind | `setting` |
+| Default | `off` |
+| Rule | one of hidden, answer, off |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this": `hidden` takes its share and never wins, `answer` may win, `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it.
+
+### `decide.undetermined_wording`
+
+| | |
+|---|---|
+| Flag | `--decide-undetermined-wording` |
+| Env var | `IGNIS_DECIDE_UNDETERMINED_WORDING` |
+| Kind | `text` |
+| Default | `The evidence does not settle this` |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence.

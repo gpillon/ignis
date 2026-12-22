@@ -274,6 +274,7 @@ measured crates/runtime/tests/flash_next_lend_bits_gpu.rs        68s
 measured crates/runtime/tests/flash_next_lend_gpu.rs             32s
 measured crates/runtime/tests/kv_ram_arena_gpu.rs                1s
 measured crates/runtime/tests/next_prompt_token_gpu.rs           119s
+measured crates/runtime/tests/qwen4_repair_gpu.rs                17s
 measured crates/runtime/tests/reasoning_redirect_gpu.rs          41s
 measured crates/runtime/tests/vram_plan_gpu.rs                   40s
 measured crates/server/tests/adaptation_gpu.rs                   55s
@@ -465,6 +466,7 @@ quick crates/runtime/tests/flash_next_vision_reuse_gpu.rs fn vision reuse
 full crates/runtime/tests/kv_disk_volume_contention.rs kv-host
 quick crates/runtime/tests/kv_ram_arena_gpu.rs kv-host
 quick crates/runtime/tests/next_prompt_token_gpu.rs leaf-27b fn reuse
+quick crates/runtime/tests/qwen4_repair_gpu.rs fn sampling
 quick crates/runtime/tests/reasoning_redirect_gpu.rs leaf-27b sampling
 quick crates/runtime/tests/vision_shared_workspace_gpu.rs leaf-27b vision dflash2
 quick crates/runtime/tests/vram_plan_gpu.rs leaf-27b load

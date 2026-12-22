@@ -350,7 +350,8 @@ struct ignis_prefill_options {
    * logits' column of the sequence's slot. 0 keeps none, and a repair of the
    * draw is refused: a prefill for any other request does no device work for
    * it. 0 under NULL options. Unread on the per-token route, which keeps
-   * none, and on Flash-Next, which repairs nothing (#581). */
+   * none. GitHub #1006: the Flash-Next program (Qwen4-35B-A3B's) keeps it
+   * the same way, in a column of its own decode logits. */
   int32_t keeps_scores;
   /* GitHub #620: a measurement readout beside the MTP head -- when non-NULL,
    * on a 27B load built for the head, the target's post-final-norm hidden of
@@ -964,7 +965,7 @@ struct ignis_decode_options {
    * back into the leaf. A negative return, or one outside 1..run_count, fails
    * the round with every lane as it was. Only a 27B verify round takes a
    * host cut: a plain round, a teacher-forced one and a Flash-Next load
-   * refuse it (#581). All three NULL: no host cut. GitHub #691: on a DFlash2
+   * refuse it (#994). All three NULL: no host cut. GitHub #691: on a DFlash2
    * load of two round shapes the round takes the shape it would without the
    * host, and the run and the kept column are at that shape's stride. GitHub
    * #716: in a mixed round (`forced_lane_shapes`) each lane's at its own
@@ -1271,7 +1272,11 @@ int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, s
  * mixed round of both, GitHub #716), after
  * which a repair is
  * refused as well -- a caller repairs right after the call that drew, before
- * the next call on the model. A Flash-Next load refuses every repair (#581).
+ * the next call on the model. GitHub #1006: on the Flash-Next program
+ * (Qwen4-35B-A3B's) a prefill's draw and a plain round's keep their scores
+ * as on the 27B, in columns of its own decode logits that each later round
+ * or keeping prefill stamps as it writes them, a verify round every column;
+ * a verify round's draw keeps none yet (#994).
  *
  * `sampling` is the lane's own (`permitted_count` 0, `reasoning_close_id`
  * -1; stop ids and the budget are unread): greedy takes the mask's argmax

@@ -13,8 +13,8 @@ use serde_json::{Value as JsonValue, json};
 
 use ignis_server::decide::{
     Answer, DecideRequest, Evidence, MAX_OPTIONS, Ordered, OrderedValue, PreparedQuestion, Question,
-    QuestionKind, Refusal, answer_for, constrained_answer_for, expected_level, messages_for,
-    prepare, score_confidence,
+    QuestionKind, Refusal, Undetermined, UndeterminedSettings, answer_for, constrained_answer_for,
+    expected_level, messages_for, prepare, prepare_with, score_confidence,
 };
 
 /// A tokenizer that names every single character and every uppercase bigram
@@ -263,20 +263,20 @@ fn a_question_read_at_a_temperature_reports_the_shares_of_its_logits_divided_by_
     let close = |got: f64, want: f64| (got - want).abs() < 1e-6;
 
     let soft = answer_for(&at(JEV_CHOICE, 2.0), &readout_of(&[0.08, 0.85, 0.07]));
-    let Answer::Choice { choice, probabilities, confidence } = &soft else { panic!("{soft:?}") };
-    assert_eq!(choice, "technical", "the winner is the winner at any temperature");
+    let Answer::Choice { choice, probabilities, confidence, .. } = &soft else { panic!("{soft:?}") };
+    assert_eq!(choice.as_deref(), Some("technical"), "the winner is the winner at any temperature");
     assert!(close(probabilities["billing"], 0.192492205), "{probabilities:?}");
     assert!(close(probabilities["technical"], 0.627447824), "{probabilities:?}");
     assert!(close(probabilities["sales"], 0.180059971), "{probabilities:?}");
     assert!(close(*confidence, 0.627447824), "{confidence}");
     let sharp = answer_for(&at(JEV_CHOICE, 0.5), &readout_of(&[0.08, 0.85, 0.07]));
     let Answer::Choice { choice, confidence, .. } = &sharp else { panic!("{sharp:?}") };
-    assert_eq!(choice, "technical");
+    assert_eq!(choice.as_deref(), Some("technical"));
     assert!(close(*confidence, 0.984600709), "{confidence}");
 
-    let Answer::Noul { noul } = answer_for(&at(JEV_NOUL, 2.0), &readout_of(&[0.92, 0.08])) else { panic!() };
+    let Answer::Noul { noul, .. } = answer_for(&at(JEV_NOUL, 2.0), &readout_of(&[0.92, 0.08])) else { panic!() };
     assert!(close(noul, 0.772270001), "{noul}");
-    let Answer::Noul { noul } = answer_for(&at(JEV_NOUL, 0.5), &readout_of(&[0.92, 0.08])) else { panic!() };
+    let Answer::Noul { noul, .. } = answer_for(&at(JEV_NOUL, 0.5), &readout_of(&[0.92, 0.08])) else { panic!() };
     assert!(close(noul, 0.99249531), "{noul}");
 
     let soft = answer_for(&at(JEV_SCORE, 2.0), &readout_of(&[0.05, 0.3, 0.65]));
@@ -422,7 +422,7 @@ fn the_answer_tokens_follow_the_declared_order() {
 
     // And the winning label maps back to the option that carried it.
     let answer = answer_for(question, &readout_of(&[0.1, 0.9]));
-    assert!(matches!(&answer, Answer::Choice { choice, .. } if choice == "aardvark"));
+    assert!(matches!(&answer, Answer::Choice { choice, .. } if choice.as_deref() == Some("aardvark")));
 }
 
 // ── an evidence's own order is an input too ─────────────────────────────
@@ -563,6 +563,17 @@ fn a_model_whose_tokenizer_cannot_name_the_options_refuses_rather_than_collides(
     let refusal = prepare(&parse(&wide_choice(3)).questions, &narrow, &encoder, None)
         .expect_err("three options do not fit a two-label alphabet");
     assert_eq!(refusal.code, "alphabet_exhausted");
+
+    // GitHub #998: the undetermined option needs a label of its own too, and
+    // is never given one of the declared options'.
+    let two = |undetermined: &str| {
+        format!(r#"{{"state":"s","questions":{{"q":{{"type":"choice","instructions":"Which?","criteria":{{"a":null,"b":null}},"undetermined":"{undetermined}"}}}}}}"#)
+    };
+    assert!(prepare(&parse(&two("off")).questions, &narrow, &encoder, None).is_ok(), "two options fit");
+    let refusal = prepare(&parse(&two("hidden")).questions, &narrow, &encoder, None)
+        .expect_err("two options and the undetermined option do not fit a two-label alphabet");
+    assert_eq!(refusal.code, "alphabet_exhausted");
+    assert!(refusal.message.contains("undetermined"), "{}", refusal.message);
 }
 
 // ── refusals are all-or-nothing (acceptance 7) ───────────────────────────
@@ -1172,4 +1183,261 @@ fn only_a_run_the_engine_cut_short_is_an_error() {
         panic!("`3.` is not a number");
     };
     assert_eq!(code, "malformed_scalar");
+}
+
+// ── the undetermined option (GitHub #998) ────────────────────────────────
+
+/// A `noul`, a `choice` and a `score` over one text, `request` written at the
+/// request's level and `field` inside each question (each empty for none).
+fn undetermined_body(request: &str, field: &str) -> String {
+    format!(
+        r#"{{"state":"my payouts fail"{request},"questions":{{"urgent":{{"type":"noul","instructions":"Is it urgent?"{field}}},"team":{{"type":"choice","instructions":"Which team?","criteria":{{"billing":"Payments","technical":"Bugs"}}{field}}},"anger":{{"type":"score","instructions":"How angry?","criteria":["Calm","Angry"]{field}}}}}}}"#
+    )
+}
+
+/// `body` prepared under the server's `settings`, the request's own
+/// `undetermined` read from it as `serve` reads it.
+fn prepared_under(body: &str, settings: &UndeterminedSettings<'_>) -> Result<Vec<PreparedQuestion>, Refusal> {
+    let request = parse(body);
+    let settings = UndeterminedSettings { request: request.undetermined.as_deref(), ..*settings };
+    prepare_with(&request.questions, &alphabet(), &encoder, None, &settings)
+}
+
+/// [`undetermined_body`]'s evidence, as a text and as an image.
+fn text_and_image() -> [Evidence; 2] {
+    [
+        Evidence::read(&OrderedValue::from_json(&json!("my payouts fail"))),
+        Evidence::read(&OrderedValue::from_json(
+            &json!([{ "type": "image_url", "image_url": { "url": "https://example.test/a.png" } }]),
+        )),
+    ]
+}
+
+/// The ask of one question's prompt — the user turn's text over a text, its
+/// last part over an image — after checking the system message is the one
+/// that evidence is put under.
+fn ask_of(evidence: &Evidence, question: &PreparedQuestion) -> String {
+    let messages = messages_for(evidence, question);
+    assert_eq!(messages.len(), 2);
+    let system = ignis_server::decide::DIRECT_SYSTEM;
+    match &messages[1].content {
+        ignis_server::template::MessageContent::Parts(parts) => {
+            assert_eq!(messages[0].content.text(), system, "over an image the instruction alone");
+            assert_eq!(parts.len(), 2, "the image, then the ask");
+            parts[1].text.clone().expect("the ask is text")
+        }
+        content => {
+            assert_eq!(
+                messages[0].content.text(),
+                format!("{system}\n\n{}", r#"{"evidence":"my payouts fail"}"#),
+                "over a text the instruction and the evidence"
+            );
+            content.text()
+        }
+    }
+}
+
+/// The user turns [`undetermined_body`]'s three questions were served with
+/// before the undetermined option existed, written out.
+const TODAYS_ASKS: [&str; 3] = [
+    r#"{"criterion":"Is it urgent?","options":[{"description":"Yes","letter":"A"},{"description":"No","letter":"B"}]}"#,
+    r#"{"criterion":"Which team?","options":[{"description":"Payments","letter":"A"},{"description":"Bugs","letter":"B"}]}"#,
+    r#"{"criterion":"How angry?","options":[{"description":"Calm","letter":"A"},{"description":"Angry","letter":"B"}]}"#,
+];
+
+/// Their answers to a readout that puts everything on the first option, as
+/// they were served, written out.
+const TODAYS_ANSWERS: [&str; 3] = [
+    r#"{"type":"noul","noul":1.0}"#,
+    r#"{"type":"choice","choice":"billing","probabilities":{"billing":1.0,"technical":0.0},"confidence":1.0}"#,
+    r#"{"type":"score","score":0.0,"legend":{"0":"Calm","1":"Angry"},"probabilities":{"0":1.0,"1":0.0},"confidence":1.0}"#,
+];
+
+/// GitHub #998: under `off` — on each question, on the request over a server
+/// whose default is `hidden`, or unset while the default is `off` — the
+/// prompt, the answer tokens and the answer are the ones served before the
+/// option existed, byte for byte, over a text and over an image. The 27B's
+/// gates rest on these bytes.
+#[test]
+fn under_off_and_unset_while_the_default_is_off_a_readout_is_todays_prompt_and_answer_byte_for_byte() {
+    let hidden_default = UndeterminedSettings { default: Undetermined::Hidden, ..UndeterminedSettings::OFF };
+    for (how, body, settings) in [
+        ("unset, the default off", undetermined_body("", ""), UndeterminedSettings::OFF),
+        ("off on each question", undetermined_body("", r#","undetermined":"off""#), hidden_default),
+        ("off on the request", undetermined_body(r#","undetermined":"off""#, ""), hidden_default),
+    ] {
+        let questions = prepared_under(&body, &settings).expect(how);
+        assert_eq!(questions.len(), 3);
+        for (slot, question) in questions.iter().enumerate() {
+            assert!(question.undetermined.is_none(), "{how}: {}", question.id);
+            let labels: Vec<&str> = question.answers.iter().map(|answer| answer.label.as_str()).collect();
+            assert_eq!(labels, ["A", "B"], "{how}: {}", question.id);
+            for evidence in text_and_image() {
+                assert_eq!(ask_of(&evidence, question), TODAYS_ASKS[slot], "{how}: {}", question.id);
+            }
+            let answer = answer_for(question, &readout(&[0.0, f32::NEG_INFINITY]));
+            assert_eq!(serde_json::to_string(&answer).unwrap(), TODAYS_ANSWERS[slot], "{how}: {}", question.id);
+        }
+    }
+    // `prepare`, which every caller before the option used, is `off` too.
+    let questions = prepare(&parse(&undetermined_body("", "")).questions, &alphabet(), &encoder, None).unwrap();
+    assert!(questions.iter().all(|question| question.undetermined.is_none()));
+}
+
+/// GitHub #998: under `hidden` or `answer` the prompt declares one more
+/// option, after the declared ones and in their shape, worded as the server
+/// says, on the label after theirs, a token of its own; the declared options
+/// keep their labels, over a text and over an image.
+#[test]
+fn under_hidden_or_answer_the_prompt_declares_one_more_option_with_an_answer_token_of_its_own() {
+    let asks = [
+        r#"{"criterion":"Is it urgent?","options":[{"description":"Yes","letter":"A"},{"description":"No","letter":"B"},{"description":"Not settled by what is given","letter":"C"}]}"#,
+        r#"{"criterion":"Which team?","options":[{"description":"Payments","letter":"A"},{"description":"Bugs","letter":"B"},{"description":"Not settled by what is given","letter":"C"}]}"#,
+        r#"{"criterion":"How angry?","options":[{"description":"Calm","letter":"A"},{"description":"Angry","letter":"B"},{"description":"Not settled by what is given","letter":"C"}]}"#,
+    ];
+    let settings = UndeterminedSettings { wording: "Not settled by what is given", ..UndeterminedSettings::OFF };
+    for setting in [Undetermined::Hidden, Undetermined::Answer] {
+        let body = undetermined_body(&format!(r#","undetermined":"{}""#, setting.as_str()), "");
+        let questions = prepared_under(&body, &settings).expect("a valid request");
+        for (slot, question) in questions.iter().enumerate() {
+            let option = question.undetermined.as_ref().expect("the option is carried");
+            assert_eq!(option.setting, setting);
+            assert_eq!(option.answer.label, "C", "the label after the declared options'");
+            assert!(question.answers.iter().all(|answer| answer.id != option.answer.id), "a token of its own");
+            let labels: Vec<&str> = question.answers.iter().map(|answer| answer.label.as_str()).collect();
+            assert_eq!(labels, ["A", "B"], "the declared options keep their labels");
+            for evidence in text_and_image() {
+                assert_eq!(ask_of(&evidence, question), asks[slot], "{setting:?}: {}", question.id);
+            }
+        }
+    }
+}
+
+/// GitHub #998: under `hidden` the declared options' probabilities are
+/// shares of the whole, the undetermined option's share beside them, and the
+/// option never wins a `choice`; under `answer` it may, and a `choice` it
+/// wins chooses none, while a `noul` and a `score` read as under `hidden`.
+#[test]
+fn the_answer_is_shares_of_the_whole_and_carries_the_undetermined_share() {
+    let close = |value: &JsonValue, expected: f64| {
+        let value = value.as_f64().unwrap_or_else(|| panic!("a number: {value}"));
+        (value - expected).abs() < 1e-6
+    };
+    let under = |setting: &str| {
+        prepared_under(&undetermined_body("", &format!(r#","undetermined":"{setting}""#)), &UndeterminedSettings::OFF)
+            .expect("a valid request")
+    };
+    let json = |question: &PreparedQuestion, readout: &ignis_core::decision::Readout| {
+        serde_json::to_value(answer_for(question, readout)).unwrap()
+    };
+    // The undetermined option holds the largest share.
+    let undecided = readout_of(&[0.2, 0.1, 0.7]);
+    for setting in ["hidden", "answer"] {
+        let questions = under(setting);
+        let noul = json(&questions[0], &undecided);
+        assert!(close(&noul["noul"], 0.2) && close(&noul["undetermined"], 0.7), "{setting}: {noul}");
+        assert_eq!(noul.as_object().unwrap().len(), 3, "{setting}: {noul}");
+
+        let score = json(&questions[2], &undecided);
+        assert!(close(&score["probabilities"]["0"], 0.2) && close(&score["probabilities"]["1"], 0.1), "{setting}: {score}");
+        assert!(close(&score["undetermined"], 0.7), "{setting}: {score}");
+        assert!(close(&score["score"], 1.0 / 3.0), "the levels alone, 0.2 against 0.1: {score}");
+
+        let choice = json(&questions[1], &undecided);
+        assert!(close(&choice["probabilities"]["billing"], 0.2) && close(&choice["probabilities"]["technical"], 0.1), "{setting}: {choice}");
+        assert!(close(&choice["undetermined"], 0.7), "{setting}: {choice}");
+        match setting {
+            "hidden" => {
+                assert_eq!(choice["choice"], "billing", "the option never wins: {choice}");
+                assert!(close(&choice["confidence"], 0.2), "the winner's share of the whole: {choice}");
+            }
+            _ => {
+                assert_eq!(choice["choice"], JsonValue::Null, "no option chosen: {choice}");
+                assert!(close(&choice["confidence"], 0.7), "the winner is the option: {choice}");
+            }
+        }
+    }
+    // Under `answer` a declared option that holds the largest share wins.
+    let settled = json(&under("answer")[1], &readout_of(&[0.6, 0.1, 0.3]));
+    assert_eq!(settled["choice"], "billing", "{settled}");
+    assert!(close(&settled["confidence"], 0.6) && close(&settled["undetermined"], 0.3), "{settled}");
+}
+
+/// GitHub #998: a `score`'s value and its confidence are read on its levels
+/// alone — Jev's own 1.6 for 0.05, 0.3 and 0.65 — whether the undetermined
+/// option took a tenth of the whole or most of it.
+#[test]
+fn a_scores_value_is_the_same_whatever_the_undetermined_share() {
+    let body = r#"{"state":"s","questions":{"frustration":{"type":"score","instructions":"How frustrated?","criteria":["Calm","Frustrated","Very angry"],"undetermined":"hidden"}}}"#;
+    let questions = prepared(body);
+    let levels = [0.05, 0.3, 0.65];
+    let answers: Vec<JsonValue> = [0.1, 0.8]
+        .iter()
+        .map(|&share| {
+            let mut shares: Vec<f64> = levels.iter().map(|level| level * (1.0 - share)).collect();
+            shares.push(share);
+            serde_json::to_value(answer_for(&questions[0], &readout_of(&shares))).unwrap()
+        })
+        .collect();
+    for (answer, share) in answers.iter().zip([0.1, 0.8]) {
+        let score = answer["score"].as_f64().unwrap();
+        assert!((score - 1.6).abs() < 1e-6, "{answer}");
+        assert!((answer["undetermined"].as_f64().unwrap() - share).abs() < 1e-6, "{answer}");
+        let sum: f64 = answer["probabilities"].as_object().unwrap().values().map(|p| p.as_f64().unwrap()).sum();
+        assert!((sum - (1.0 - share)).abs() < 1e-6, "shares of the whole: {answer}");
+    }
+    let confidence = |answer: &JsonValue| answer["confidence"].as_f64().unwrap();
+    assert!((confidence(&answers[0]) - confidence(&answers[1])).abs() < 1e-6, "{answers:?}");
+    assert!((confidence(&answers[0]) - score_confidence(&levels)).abs() < 1e-6, "{answers:?}");
+}
+
+/// GitHub #998: a question's `undetermined` wins over the request's, and the
+/// request's over the server's; a `locate` and a constrained decode take
+/// neither the request's nor the server's.
+#[test]
+fn a_questions_undetermined_wins_over_the_requests_and_the_requests_over_the_servers() {
+    use Undetermined::Hidden;
+    let carried = |body: &str, settings: &UndeterminedSettings<'_>| -> Vec<Option<Undetermined>> {
+        let questions = prepared_under(body, settings).expect("a valid request");
+        questions.iter().map(|question| question.undetermined.as_ref().map(|option| option.setting)).collect()
+    };
+    let hidden_default = UndeterminedSettings { default: Hidden, ..UndeterminedSettings::OFF };
+    assert_eq!(carried(&undetermined_body("", ""), &hidden_default), [Some(Hidden); 3], "the server's");
+    assert_eq!(carried(&undetermined_body(r#","undetermined":"answer""#, ""), &hidden_default), [Some(Undetermined::Answer); 3], "the request's");
+    let body = r#"{"state":"s","undetermined":"hidden","questions":{
+        "a":{"type":"noul","instructions":"Is it?","undetermined":"off"},
+        "b":{"type":"noul","instructions":"Is it?"},
+        "c":{"type":"choice","instructions":"Which?","criteria":{"x":null,"y":null},"undetermined":"answer"}}}"#;
+    assert_eq!(carried(body, &UndeterminedSettings::OFF), [None, Some(Hidden), Some(Undetermined::Answer)], "each question's");
+    let others = r#"{"state":"s","questions":{"n":{"type":"number","instructions":"How many?"},"l":{"type":"locate","instructions":"Which line?"}}}"#;
+    assert_eq!(carried(others, &hidden_default), [None, None], "the server's default reaches neither");
+    let off = r#"{"state":"s","undetermined":"off","questions":{"n":{"type":"number","instructions":"How many?","undetermined":"off"}}}"#;
+    assert_eq!(carried(off, &hidden_default), [None], "`off` on a number is honoured");
+}
+
+/// GitHub #998: an `undetermined` this endpoint does not know is refused by
+/// name, on the request or on a question, naming the three values; so is the
+/// field on a `locate`, which keeps its own not-found, and — until a
+/// constrained decode carries the option — `hidden` or `answer` asked of a
+/// `number`, `scalar`, `point` or `box`, by the question or by the request.
+#[test]
+fn an_unknown_undetermined_or_one_a_question_cannot_honour_is_refused_by_name() {
+    for (what, body, code) in [
+        ("unknown on the request", r#"{"state":"s","undetermined":"maybe","questions":{"q":{"type":"noul","instructions":"Is it?"}}}"#, "undetermined_unknown"),
+        ("unknown on the request of a locate", r#"{"state":"s","undetermined":"maybe","questions":{"q":{"type":"locate","instructions":"Which line?"}}}"#, "undetermined_unknown"),
+        ("unknown on a question", r#"{"state":"s","questions":{"q":{"type":"choice","instructions":"Which?","criteria":{"x":null},"undetermined":"Hidden"}}}"#, "undetermined_unknown"),
+        ("off on a locate", r#"{"state":"s","questions":{"q":{"type":"locate","instructions":"Which line?","undetermined":"off"}}}"#, "undetermined_unsupported"),
+        ("hidden on a number", r#"{"state":"s","questions":{"q":{"type":"number","instructions":"How many?","undetermined":"hidden"}}}"#, "undetermined_not_served"),
+        ("answer on a scalar", r#"{"state":"s","questions":{"q":{"type":"scalar","instructions":"How much?","undetermined":"answer"}}}"#, "undetermined_not_served"),
+        ("the request's on a point", r#"{"state":"s","undetermined":"hidden","questions":{"q":{"type":"point","instructions":"The button"}}}"#, "undetermined_not_served"),
+        ("the request's on a box", r#"{"state":"s","undetermined":"answer","questions":{"q":{"type":"box","instructions":"The button"}}}"#, "undetermined_not_served"),
+    ] {
+        let refusal = prepared_under(body, &UndeterminedSettings::OFF).expect_err(what);
+        assert_eq!(refusal.code, code, "{what}: {}", refusal.message);
+        if code == "undetermined_unknown" {
+            for value in ["\"hidden\"", "\"answer\"", "\"off\""] {
+                assert!(refusal.message.contains(value), "{what}: {}", refusal.message);
+            }
+        }
+    }
 }
