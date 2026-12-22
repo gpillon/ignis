@@ -189,9 +189,12 @@ fn fixtures(name: &str, boom: bool) -> std::path::PathBuf {
     dir
 }
 
+/// The scenario's options over `fixtures`, read alone: the tests that reason
+/// name their efforts.
 fn options(server: &FakeServer, fixtures: std::path::PathBuf) -> Options {
     let mut o = Options::new(&server.url);
     o.fixtures = fixtures;
+    o.efforts = vec![decisions::NO_EFFORT.to_string()];
     o
 }
 

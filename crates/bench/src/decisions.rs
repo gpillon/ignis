@@ -9,8 +9,9 @@
 //! one evidence without the detail that decides the question and the same
 //! evidence with it ([`sets`]). Each is asked under each value of
 //! `undetermined` the run names (`off`, `hidden`, `answer`), written on the
-//! request, and under each `reasoning_effort` it names (`none`, the default,
-//! leaves the field out).
+//! request, and under each `reasoning_effort` it names: by default read
+//! (`none`, which leaves the field out) and reasoned at
+//! [`DEFAULT_REASONED_EFFORT`], the spec's table.
 //!
 //! **What the table reads**, for each effort and each value:
 //!
@@ -44,9 +45,10 @@
 //! a server without the reasoned decision, `heads_uncalibrated_after_reasoning`
 //! for an effort on a head method or a vote the load's calibration does not
 //! admit after a reasoning, an image on a load without
-//! vision, a model that serves no decision) reads "not served". A question the engine answers with an `error` is a wrong
-//! answer, counted apart. Anything else, a request that fails or an answer of
-//! the wrong shape, voids the run.
+//! vision, a model that serves no decision) reads "not served". A question
+//! the engine answers with an `error` is a wrong answer, counted apart.
+//! Anything else, a request that fails or an answer of the wrong shape, voids
+//! the run.
 //!
 //! Exit 0 ok, 1 a void scenario, 3 the model serves no decision.
 
@@ -66,6 +68,11 @@ use sets::{Evidence, Expected, Item, Kind, Opt, Part, Question, Set, TwinOf, Whi
 pub const DECIDE_PATH: &str = "/v1/decide";
 /// The effort that leaves `reasoning_effort` out of the request.
 pub const NO_EFFORT: &str = "none";
+/// The effort the scenario reasons at beside [`NO_EFFORT`] unless told
+/// otherwise: `medium`, which each served template rounds to its own default
+/// (the 27B's `medium`, Qwen4-35B-A3B's `high`), the efforts the reasoned
+/// decision was measured at (GitHub #1002).
+pub const DEFAULT_REASONED_EFFORT: &str = "medium";
 /// Where an unsettled twin's share reads as undetermined: GitHub #1000's rule
 /// (over it on the evidence lacking the detail, under it on its twin).
 pub const DEFAULT_SHARE_LINE: f64 = 0.5;
@@ -143,7 +150,7 @@ impl Options {
             fixtures: sets::default_fixtures(),
             sets: Set::ALL.to_vec(),
             settings: Setting::ALL.to_vec(),
-            efforts: vec![NO_EFFORT.to_string()],
+            efforts: vec![NO_EFFORT.to_string(), DEFAULT_REASONED_EFFORT.to_string()],
             orders: Orders::Declared,
             share_line: DEFAULT_SHARE_LINE,
             box_iou: DEFAULT_BOX_IOU,
@@ -187,6 +194,12 @@ pub fn question_json(question: &Question, reversed: bool) -> String {
 /// written: `json!` would sort a `choice`'s options, and their order is an
 /// input.
 pub fn request_body(item: &Item, setting: Setting, effort: &str, reversed: bool) -> String {
+    request_body_under(item, Some(setting), effort, reversed)
+}
+
+/// [`request_body`], with `setting` written on the request or, `None`, left
+/// out: the server's default `decide.undetermined` answers it.
+pub fn request_body_under(item: &Item, setting: Option<Setting>, effort: &str, reversed: bool) -> String {
     let state = match &item.evidence {
         Evidence::Json(value) => value.to_string(),
         Evidence::Image(uri) => format!(r#"[{{"type":"image_url","image_url":{{"url":{}}}}}]"#, quoted(uri)),
@@ -195,9 +208,9 @@ pub fn request_body(item: &Item, setting: Setting, effort: &str, reversed: bool)
         NO_EFFORT => String::new(),
         effort => format!(r#","reasoning_effort":{}"#, quoted(effort)),
     };
+    let setting = setting.map_or(String::new(), |setting| format!(r#","undetermined":"{}""#, setting.as_str()));
     format!(
-        r#"{{"state":{state},"undetermined":"{}"{effort},"questions":{{{}:{}}}}}"#,
-        setting.as_str(),
+        r#"{{"state":{state}{setting}{effort},"questions":{{{}:{}}}}}"#,
         quoted(item.question_id),
         question_json(&item.question, reversed),
     )
@@ -1043,6 +1056,11 @@ mod tests {
         let reversed = request_body(&it, Setting::Off, "low", true);
         assert!(reversed.contains(r#""criteria":{"green":"The green scarf","red":"The red scarf"}"#), "{reversed}");
         assert!(reversed.contains(r#""undetermined":"off","reasoning_effort":"low","questions""#), "{reversed}");
+        // With no setting the field is left out, for the server's default.
+        assert_eq!(
+            request_body_under(&it, None, "low", false),
+            r#"{"state":"Marco has to go to school.","reasoning_effort":"low","questions":{"q":{"type":"choice","instructions":"Which scarf?","criteria":{"red":"The red scarf","green":"The green scarf"}}}}"#
+        );
     }
 
     #[test]

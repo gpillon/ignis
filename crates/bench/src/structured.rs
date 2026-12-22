@@ -7,20 +7,32 @@
 //! false`) and held (`strict: true`). Each of the four is asked alone, one
 //! lane, and beside other requests: [`Options::neighbours`] free chat streams
 //! that decode for as long as the cell runs. The free JSON prompt carries the
-//! schema in its text so the two answers are the same text, as the findings'
-//! "told" variant is: a prompt that does not name the schema answers in prose
-//! and drafts worse, which is not a baseline for a JSON answer.
+//! schema in its text, as the findings' "told" variant does: a prompt that
+//! does not name the schema answers in prose and drafts worse, which is not a
+//! baseline for a JSON answer. The held one asks the server to describe no
+//! schema of its own (`ignis_describe_schema: false`), so the two render one
+//! prompt and differ in the grammar alone (`server_cpu`'s
+//! `the_benchs_free_and_held_json_answers_render_the_same_prompt` holds it);
+//! the table gives each answer's tokens, so a reader sees where the grammar
+//! made the held text another.
 //!
-//! **What the table reads.** Per cell: tokens per second, the held cell's
-//! over its free twin's, the sampled tokens the grammar rejected (the server's
-//! `ignis_structured_misses_total` and `_repairs_total`, read before and after
-//! the cell) per 100 tokens, how many answers parsed, and, beside other
-//! requests, the neighbours' own tokens per second and the share of drafts the
-//! server accepted while the cell ran (`ignis_speculative_*`). The drafts are
-//! the server's, not per request: they hold the cell's own request too.
-//! A text answer's rate is its decode rate (tokens after the first over the
-//! time after it); a tool call arrives whole, so its rate is timed over the
-//! whole request, prefill included, free and held alike.
+//! **What the table reads.** Per cell: tokens per second, tokens an answer,
+//! the held cell's rate over its free twin's, the sampled tokens the grammar
+//! rejected (the server's `ignis_structured_misses_total` and
+//! `_repairs_total`) per 100 tokens, how many answers parsed, and, beside
+//! other requests, the neighbours' own tokens per second. The server's
+//! counters, the drafts among them (`ignis_speculative_*`), are read over the
+//! measured requests' window alone, after the neighbours' entry gap and
+//! before their tail, and so are the neighbours' tokens. The drafts are the
+//! server's, not per request: **drafted a token** is the tokens drafted over
+//! every token the window wrote, the measured request's and the neighbours',
+//! and **drafts kept** is that figure beside the held request over beside the
+//! free one: a held request that turns its batch's rounds plain drafts nothing
+//! beside it, which accepted over drafted cannot show, and the run is flagged
+//! (exit 2) under [`Options::drafts_kept_floor`]. A text answer's rate is its
+//! decode rate (tokens after the first over the time after it); a tool call
+//! arrives whole, so its rate is timed over the whole request, prefill
+//! included, free and held alike.
 //!
 //! **The drafter** is whatever the server was started with, read from
 //! `GET /v1/config` (`spec.<family>.backend` or `spec.backend`, and its
@@ -32,7 +44,8 @@
 //! and a run in which every kind is exits 3 without a table of figures.
 //!
 //! Exit 0 ok, 1 a void scenario (a request failed, an answer came back
-//! empty), 3 the model serves neither held kind.
+//! empty), 2 a flag (drafts lost beside a held request), 3 the model serves
+//! neither held kind.
 
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +71,11 @@ pub const DEFAULT_ENTRY_GAP: Duration = Duration::from_millis(1500);
 pub const DEFAULT_RETRY_TOTAL_WAIT: Duration = Duration::from_secs(300);
 /// The refusal code of a model that does not serve the request.
 pub const UNSUPPORTED_CODE: &str = "model_unsupported";
+/// The drafts a token beside the held request over beside the free one below
+/// which the run is flagged: a held request that turns its batch's rounds
+/// plain leaves its neighbours next to none, and the noise between two cells
+/// stays well above it.
+pub const DEFAULT_DRAFTS_KEPT_FLOOR: f64 = 0.5;
 
 const TOOL_NAME: &str = "create_task";
 const JSON_PROMPT: &str = "Plan the release of a small web application. Give a title, a priority and the tasks to do, each with an id, a short text and whether it is done.";
@@ -77,6 +95,9 @@ pub struct Options {
     /// Where the metrics listener is; `None`: where `GET /v1/config` says.
     pub metrics: Option<String>,
     pub retry: RetryPolicy,
+    /// The drafts kept beside a held request below which the run is flagged
+    /// ([`DEFAULT_DRAFTS_KEPT_FLOOR`]).
+    pub drafts_kept_floor: f64,
 }
 
 impl Options {
@@ -91,6 +112,7 @@ impl Options {
             entry_gap: DEFAULT_ENTRY_GAP,
             metrics: None,
             retry: RetryPolicy { total_wait: DEFAULT_RETRY_TOTAL_WAIT, ..RetryPolicy::default() },
+            drafts_kept_floor: DEFAULT_DRAFTS_KEPT_FLOOR,
         }
     }
 }
@@ -183,7 +205,9 @@ fn chat_body(prompt: &str, max_tokens: u32) -> Value {
 
 /// The request of one cell's measured stream. The free and the held JSON
 /// answers carry the same prompt, the schema in its text; the held one adds
-/// `response_format`. The free and the held tool call differ in `strict` only.
+/// `response_format` and asks the server not to describe the schema again
+/// (`ignis_describe_schema: false`), so both render one prompt. The free and
+/// the held tool call differ in `strict` only.
 pub fn request_body(kind: Kind, mode: Mode, max_tokens: u32) -> Value {
     match kind {
         Kind::JsonAnswer => {
@@ -192,6 +216,7 @@ pub fn request_body(kind: Kind, mode: Mode, max_tokens: u32) -> Value {
             let mut body = chat_body(&prompt, max_tokens);
             if mode == Mode::Held {
                 body["response_format"] = json!({ "type": "json_schema", "json_schema": { "name": "release_plan", "strict": true, "schema": schema } });
+                body["ignis_describe_schema"] = json!(false);
             }
             body
         }
@@ -227,6 +252,10 @@ pub struct Reply {
     /// The tool call's arguments, fragments joined.
     pub arguments: String,
     pub called: bool,
+    /// When the request was sent, and when each chunk with text arrived,
+    /// from then: what [`Reply::tokens_between`] counts.
+    pub started: Option<Instant>,
+    pub chunk_times_ms: Vec<f64>,
 }
 
 impl Reply {
@@ -237,6 +266,22 @@ impl Reply {
             None => (self.tokens, self.total_ms),
         };
         (tokens > 0 && ms > 0.0).then_some((f64::from(tokens), ms / 1000.0))
+    }
+
+    /// The tokens this reply wrote between `from` and `to`: its `tokens`
+    /// shared out over its chunks (one chunk may carry a run of tokens), as
+    /// many shares as chunks arrived in the window.
+    pub fn tokens_between(&self, from: Instant, to: Instant) -> f64 {
+        let (Some(started), false) = (self.started, self.chunk_times_ms.is_empty()) else {
+            return 0.0;
+        };
+        let inside = self
+            .chunk_times_ms
+            .iter()
+            .map(|&ms| started + Duration::from_secs_f64(ms.max(0.0) / 1000.0))
+            .filter(|&at| at >= from && at <= to)
+            .count();
+        f64::from(self.tokens) * inside as f64 / self.chunk_times_ms.len() as f64
     }
 
     /// Whether the answer is what was asked: a JSON object, or a call whose arguments are.
@@ -270,6 +315,8 @@ pub fn read_reply<R: BufRead>(reader: R, start: Instant) -> Result<Reply, String
         text: outcome.output,
         arguments,
         called,
+        started: Some(start),
+        chunk_times_ms: outcome.token_times_ms,
     })
 }
 
@@ -339,9 +386,13 @@ pub struct Cell {
     pub parsed: usize,
     pub tokens: u64,
     pub tok_per_s: Option<f64>,
-    /// The neighbours' own tokens per second, pooled; beside only.
+    /// The neighbours' tokens per second each over the measured window;
+    /// beside only.
     pub neighbour_tok_per_s: Option<f64>,
-    /// `None`: the server exports no metrics.
+    /// The tokens the neighbours wrote over the measured window.
+    pub neighbour_tokens: f64,
+    /// The server's counters over the measured window; `None`: the server
+    /// exports no metrics.
     pub counters: Option<Counters>,
     pub errors: Vec<String>,
 }
@@ -356,6 +407,19 @@ impl Cell {
     pub fn acceptance(&self) -> Option<f64> {
         let counters = self.counters?;
         (counters.drafted > 0.0).then(|| counters.accepted / counters.drafted)
+    }
+
+    /// The tokens the server drafted over every token the window wrote, the
+    /// measured requests' and the neighbours'; `None` with nothing written.
+    pub fn drafted_per_token(&self) -> Option<f64> {
+        let counters = self.counters?;
+        let written = self.tokens as f64 + self.neighbour_tokens;
+        (written > 0.0).then(|| counters.drafted / written)
+    }
+
+    /// The tokens of one answer, on average.
+    pub fn tokens_per_answer(&self) -> Option<f64> {
+        (self.requests > 0).then(|| self.tokens as f64 / self.requests as f64)
     }
 }
 
@@ -384,6 +448,16 @@ impl KindReport {
         let free = self.cell(Mode::Free, beside)?.tok_per_s?;
         (free > 0.0).then(|| held / free)
     }
+
+    /// The drafts a token beside the held request over beside the free one:
+    /// what the requests beside a held one kept of their drafts. `None`
+    /// without both, or with nothing drafted beside the free one (no
+    /// drafter).
+    pub fn drafts_kept(&self) -> Option<f64> {
+        let held = self.cell(Mode::Held, true)?.drafted_per_token()?;
+        let free = self.cell(Mode::Free, true)?.drafted_per_token()?;
+        (free > 0.0).then(|| held / free)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +469,8 @@ pub struct Report {
     pub drafter: String,
     pub kinds: Vec<KindReport>,
     pub voids: Vec<String>,
+    /// What lost its drafts beside a held request, under the floor.
+    pub flags: Vec<String>,
 }
 
 impl Report {
@@ -408,10 +484,31 @@ impl Report {
             1
         } else if self.nothing_served() {
             3
+        } else if !self.flags.is_empty() {
+            2
         } else {
             0
         }
     }
+}
+
+/// What `kinds` flag: a kind whose requests beside the held one kept less of
+/// their drafts than `floor` of what they kept beside the free one.
+pub fn flags(kinds: &[KindReport], floor: f64) -> Vec<String> {
+    kinds
+        .iter()
+        .filter_map(|k| {
+            let kept = k.drafts_kept()?;
+            (kept < floor).then(|| {
+                format!(
+                    "{}: beside the held request the server drafted {:.3} a token, beside the free one {:.3}: {kept:.2} kept, under {floor}",
+                    k.kind.label(),
+                    k.cell(Mode::Held, true).and_then(Cell::drafted_per_token).unwrap_or(0.0),
+                    k.cell(Mode::Free, true).and_then(Cell::drafted_per_token).unwrap_or(0.0),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The drafter `GET /v1/config` says the loaded model runs: the family's own
@@ -439,12 +536,13 @@ fn read_metrics(ep: &Option<HttpEndpoint>) -> Option<Reading> {
 }
 
 /// One cell: `repeats` measured requests one after the other, beside
-/// `neighbours` free streams when `beside`.
+/// `neighbours` free streams when `beside`. The counters and the neighbours'
+/// tokens are read over the measured requests' window: from after the entry
+/// gap to the last measured reply, the neighbours' tail left out.
 fn play_cell(ep: &HttpEndpoint, metrics: &Option<HttpEndpoint>, opts: &Options, kind: Kind, mode: Mode, beside: bool) -> Cell {
-    let before = read_metrics(metrics);
     let body = request_body(kind, mode, opts.answer_tokens);
     let stop = AtomicBool::new(false);
-    let (measured, neighbour_replies) = std::thread::scope(|scope| {
+    let (measured, neighbour_replies, before, after, window) = std::thread::scope(|scope| {
         let neighbours: Vec<_> = (0..if beside { opts.neighbours } else { 0 })
             .map(|_| {
                 scope.spawn(|| {
@@ -462,12 +560,15 @@ fn play_cell(ep: &HttpEndpoint, metrics: &Option<HttpEndpoint>, opts: &Options, 
         if beside {
             std::thread::sleep(opts.entry_gap);
         }
+        let before = read_metrics(metrics);
+        let from = Instant::now();
         let measured: Vec<_> = (0..opts.repeats).map(|_| stream_chat(ep, &body).0).collect();
+        let to = Instant::now();
+        let after = read_metrics(metrics);
         stop.store(true, Ordering::Relaxed);
         let replies: Vec<Reply> = neighbours.into_iter().flat_map(|n| n.join().unwrap_or_default()).collect();
-        (measured, replies)
+        (measured, replies, before, after, (from, to))
     });
-    let after = read_metrics(metrics);
     let mut cell = Cell { kind: Some(kind), mode: Some(mode), beside, ..Cell::default() };
     let mut replies = Vec::new();
     for result in measured {
@@ -481,7 +582,10 @@ fn play_cell(ep: &HttpEndpoint, metrics: &Option<HttpEndpoint>, opts: &Options, 
     cell.tokens = replies.iter().map(|r| u64::from(r.tokens)).sum();
     cell.tok_per_s = pooled_rate(&replies);
     if beside {
-        cell.neighbour_tok_per_s = pooled_rate(&neighbour_replies);
+        let (from, to) = window;
+        cell.neighbour_tokens = neighbour_replies.iter().map(|r| r.tokens_between(from, to)).sum();
+        let seconds = to.duration_since(from).as_secs_f64() * opts.neighbours as f64;
+        cell.neighbour_tok_per_s = (seconds > 0.0).then(|| cell.neighbour_tokens / seconds);
     }
     cell.counters = after.zip(before).map(|(after, before)| after.since(before));
     cell
@@ -503,12 +607,13 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         eprintln!("structured: the metrics listener does not answer: the misses and the drafts are left out");
     }
     let mut report = Report {
-        schema: "ignis-structured/1",
+        schema: "ignis-structured/2",
         endpoint: crate::small_card::redact_url(&ep.base_url),
         label: opts.label.clone().unwrap_or_else(|| drafter.clone()),
         drafter,
         kinds: Vec::new(),
         voids: Vec::new(),
+        flags: Vec::new(),
     };
     for kind in Kind::ALL {
         // A held request the model does not serve is refused outright: ask a short one first.
@@ -536,6 +641,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         }
         report.kinds.push(KindReport { kind, unsupported: None, cells });
     }
+    report.flags = flags(&report.kinds, opts.drafts_kept_floor);
     Ok(report)
 }
 
@@ -555,7 +661,7 @@ pub fn render(report: &Report) -> String {
         return out;
     }
     out.push_str(
-        "\nkind        placement  mode  requests  parsed  tok/s   held/free  misses/100tok  neighbours tok/s  drafts kept\n",
+        "\nkind        placement  mode  requests  parsed  tok/answer  tok/s   held/free  misses/100tok  neighbours tok/s  drafted/tok  accepted\n",
     );
     for k in &report.kinds {
         if let Some(refused) = &k.unsupported {
@@ -567,20 +673,28 @@ pub fn render(report: &Report) -> String {
                 let Some(c) = k.cell(mode, beside) else { continue };
                 let ratio = if mode == Mode::Held { num(k.ratio(beside), 3) } else { "-".to_string() };
                 out.push_str(&format!(
-                    "{:<11} {:<10} {:<5} {:>8}  {:>6}  {:>6}  {:>9}  {:>13}  {:>16}  {:>11}\n",
+                    "{:<11} {:<10} {:<5} {:>8}  {:>6}  {:>10}  {:>6}  {:>9}  {:>13}  {:>16}  {:>11}  {:>8}\n",
                     k.kind.label(),
                     if beside { "beside" } else { "alone" },
                     mode.label(),
                     c.requests,
                     c.parsed,
+                    num(c.tokens_per_answer(), 1),
                     num(c.tok_per_s, 1),
                     ratio,
                     num(c.misses_per_100_tokens(), 2),
                     num(c.neighbour_tok_per_s, 1),
+                    num(c.drafted_per_token(), 3),
                     c.acceptance().map_or("-".to_string(), |a| format!("{:.1}%", a * 100.0)),
                 ));
             }
         }
+        if let Some(kept) = k.drafts_kept() {
+            out.push_str(&format!("{:<11} drafts kept beside the held request: {kept:.2} of beside the free one\n", k.kind.label()));
+        }
+    }
+    for flag in &report.flags {
+        out.push_str(&format!("FLAG: {flag}\n"));
     }
     for void in &report.voids {
         out.push_str(&format!("VOID: {void}\n"));
@@ -600,6 +714,8 @@ mod tests {
         assert!(free.get("response_format").is_none());
         assert_eq!(held["response_format"]["type"], "json_schema");
         assert_eq!(held["response_format"]["json_schema"]["schema"], answer_schema());
+        assert_eq!(held["ignis_describe_schema"], false, "the prompt already carries the schema");
+        assert!(free.get("ignis_describe_schema").is_none());
     }
 
     #[test]
@@ -664,6 +780,43 @@ mod tests {
         assert_eq!(drafter_in(&json!({ "spec": { "backend": "off", "draft_tokens": 7 } }), None), "off");
     }
 
+    /// A reply's tokens in a window are its share of them per chunk that
+    /// arrived in it, so a chunk that carries a run counts its run.
+    #[test]
+    fn a_replys_tokens_in_a_window_are_its_chunks_shares_that_arrived_in_it() {
+        let start = Instant::now();
+        let reply = Reply { tokens: 8, started: Some(start), chunk_times_ms: vec![0.0, 100.0, 200.0, 300.0], ..Reply::default() };
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert_eq!(reply.tokens_between(at(50), at(250)), 4.0, "two chunks of four, eight tokens");
+        assert_eq!(reply.tokens_between(at(400), at(500)), 0.0);
+        assert_eq!(Reply::default().tokens_between(at(0), at(500)), 0.0);
+    }
+
+    /// Drafts kept is drafted a token beside the held request over beside
+    /// the free one, every token of the window counted; a kind under the
+    /// floor is flagged, and none with nothing drafted beside the free one.
+    #[test]
+    fn drafts_lost_beside_a_held_request_are_flagged_under_the_floor() {
+        let cell = |mode, drafted: f64| Cell {
+            mode: Some(mode),
+            beside: true,
+            requests: 2,
+            tokens: 40,
+            neighbour_tokens: 60.0,
+            counters: Some(Counters { drafted, ..Counters::default() }),
+            ..Cell::default()
+        };
+        let kind = |held: f64, free: f64| KindReport { kind: Kind::JsonAnswer, unsupported: None, cells: vec![cell(Mode::Free, free), cell(Mode::Held, held)] };
+        assert_eq!(kind(90.0, 100.0).cell(Mode::Free, true).unwrap().drafted_per_token(), Some(1.0));
+        assert_eq!(kind(90.0, 100.0).drafts_kept(), Some(0.9));
+        assert!(flags(&[kind(90.0, 100.0)], DEFAULT_DRAFTS_KEPT_FLOOR).is_empty());
+        let lost = flags(&[kind(5.0, 100.0)], DEFAULT_DRAFTS_KEPT_FLOOR);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(lost[0].contains("JSON answer") && lost[0].contains("0.05 kept"), "{lost:?}");
+        assert_eq!(kind(0.0, 0.0).drafts_kept(), None, "no drafter, nothing to keep");
+        assert!(flags(&[kind(0.0, 0.0)], DEFAULT_DRAFTS_KEPT_FLOOR).is_empty());
+    }
+
     #[test]
     fn the_held_over_free_ratio_needs_both_cells() {
         let cell = |mode, rate| Cell { mode: Some(mode), tok_per_s: rate, ..Cell::default() };
@@ -676,12 +829,13 @@ mod tests {
     fn a_run_with_nothing_served_exits_3_and_a_void_outranks_it() {
         let refused = |kind| KindReport { kind, unsupported: Some("POST x -> 400: no [model_unsupported]".into()), cells: Vec::new() };
         let mut report = Report {
-            schema: "ignis-structured/1",
+            schema: "ignis-structured/2",
             endpoint: "http://h".into(),
             label: "mtp".into(),
             drafter: "mtp (2 drafts)".into(),
             kinds: vec![refused(Kind::JsonAnswer), refused(Kind::ToolCall)],
             voids: Vec::new(),
+            flags: Vec::new(),
         };
         assert_eq!(report.exit_code(), 3);
         let text = render(&report);

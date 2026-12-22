@@ -383,10 +383,13 @@ make stop
   `decide.undetermined` (`GET /v1/config`): the wording is the server's, so a
   wording is one start, or one `PATCH /v1/config` (the field changes live), and
   one run under its own label. `DECISIONS_ARGS` passes the flags:
-  `--efforts none,low,medium` asks every question under each
-  `reasoning_effort` too (`none`, the default, leaves the field out; an effort
-  the server refuses reads "not served", and one it takes without generating a
-  token on a readout is a `NOTE` line); `--orders both` asks every `choice` a
+  `--efforts` names the `reasoning_effort` values every question is asked
+  under, `none,medium` by default: read (`none` leaves the field out) and
+  reasoned at `medium`, which each served template rounds to its own default
+  (the 27B's `medium`, Qwen4-35B-A3B's `high`), the spec's read-and-reasoned
+  table; `--efforts none` reads alone, a run several times shorter. An effort
+  the server refuses reads "not served", and one it takes without generating
+  a token on a readout is a `NOTE` line; `--orders both` asks every `choice` a
   second time with its options declared in the reverse order and prints how
   much the order weighs; `--sets authored,entailment,twins` and
   `--undetermined off,hidden,answer` narrow the run; `--share-line 0.5` is where
@@ -582,10 +585,15 @@ prompt, no `response_format`) and held (the same prompt under `response_format`
 `json_schema`), and the same tool call free (`strict: false`) and held
 (`strict: true`), each alone at one lane and beside other requests (three free
 chat streams that decode for as long as the cell runs). The free JSON prompt
-names the schema so both answers are the same text: a prompt that does not
-answers in prose and drafts worse, which is no baseline for a JSON answer
+names the schema: a prompt that does not answers in prose and drafts worse,
+which is no baseline for a JSON answer
 ([finding](../../findings/2026-11-13-structured-output-served-on-the-27b.md)).
-An error detector, not a gate: it flags nothing and decides nothing.
+The held one sends `ignis_describe_schema: false`, so the server adds no
+schema block of its own and the two render one prompt (`server_cpu`'s
+`the_benchs_free_and_held_json_answers_render_the_same_prompt`); they differ
+in the grammar alone, and `tok/answer` shows where it made the held text
+another. An error detector, not a gate: it flags drafts lost beside a held
+request and decides nothing.
 
 ```sh
 make build MODEL=27b CUDA=1
@@ -609,13 +617,21 @@ with its own `make stop` after. The table names the drafter the server reports
   with whatever else holds the card, ratios within one run do not. `parsed` is
   how many answers are a JSON object (a free answer in a code fence is not).
   `misses/100tok` is the sampled tokens the grammar rejected and repaired
-  (`ignis_structured_misses_total` over the cell, per 100 answer tokens; 0.41
-  recorded with the schema described). `neighbours tok/s` is the streams beside
-  it, pooled, and `drafts kept` the share of drafts the server accepted while the
-  cell ran (`ignis_speculative_accepted_tokens_total` over `_drafted_`): the
-  server's, not per request, so it holds the cell's own request too, and
-  beside a held request it is read against beside a free one. `-` is a figure
-  the server does not export (no speculation, no metrics, nothing held).
+  (`ignis_structured_misses_total`, per 100 answer tokens; 0.41 recorded with
+  the schema described). The server's counters and the neighbours' tokens are
+  read over the measured requests' window alone, from after the entry gap to
+  the last measured reply, the neighbours' tail left out. `neighbours tok/s`
+  is each stream's rate beside it over that window, `drafted/tok` the tokens
+  the server drafted over every token the window wrote (the measured
+  request's and the neighbours'), and `accepted` the share of the drafts the
+  server accepted (`ignis_speculative_accepted_tokens_total` over
+  `_drafted_`): the server's, not per request. Below each kind, **drafts
+  kept** is `drafted/tok` beside the held request over beside the free one: a
+  held request that turns the rounds beside it plain leaves its neighbours
+  next to no draft, which the accepted share cannot show, and under
+  `--drafts-kept-floor` (0.5) the run prints a `FLAG` and exits 2. `-` is a
+  figure the server does not export (no speculation, no metrics, nothing
+  held).
 - **The 27B, RTX 5090, 2026-12-22** (the card shared with compiles, so only
   the ratios count; three requests a cell, six agree within 0.01). `held/free`
   JSON answer alone / beside, tool call alone / beside: DFlash2 0.89 / 0.98,
@@ -625,6 +641,9 @@ with its own `make stop` after. The table names the drafter the server reports
   drafter; alone with DFlash2 the free answer here is not the held text (the
   schema's own block changes it), which is the low end of that spread. Misses
   0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
+  This run and the next predate the one prompt: the held request still had
+  the server's schema block, and drafts kept was the accepted share over the
+  whole cell, entry gap and tail included.
 - **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994, the card
   shared; the tool call served from #1008, below). `held/free` JSON
   answer alone / beside: MTP 0.935 / 1.020, DFlash2 0.734 / 0.982; drafts
@@ -646,10 +665,11 @@ with its own `make stop` after. The table names the drafter the server reports
 - **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),
   `--neighbour-tokens` (256), `--answer-tokens` (512), `--entry-gap` (1.5 s the
   neighbours decode alone first), `--metrics <url>|off` (the listener
-  `GET /v1/config` names), `--out` the report as JSON, and the replay's
-  `--retry-max`, `--retry-max-wait`, `--retry-total-wait` for a `503
-  engine_full`. Exit 0 ok, 1 void (a request failed or came back empty), 3 not
-  served.
+  `GET /v1/config` names), `--drafts-kept-floor` (0.5), `--out` the report as
+  JSON (`ignis-structured/2`), and the replay's `--retry-max`,
+  `--retry-max-wait`, `--retry-total-wait` for a `503 engine_full`. Exit 0
+  ok, 1 void (a request failed or came back empty), 2 flagged (drafts lost
+  beside a held request), 3 not served.
 - **The GPU lock.** The server holds it, as for `bench-overtake`; the bench takes
   none. `make gpu-status` first, one run on the card at a time.
 

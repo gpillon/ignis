@@ -22,7 +22,9 @@
 //!
 //! The suite is the 27B's, and with Qwen4-35B-A3B's identity Qwen4-35B-A3B's
 //! (GitHub #994, spec #997): its servers serve [`super::structured_family`],
-//! which `qwen4_structured_output_http` mounts this file again under.
+//! which `qwen4_structured_output_http` mounts this file again under, in that
+//! model's call form: its calls between two tokens, `<tool_call>` and
+//! `</tool_call>` ([`between_two_tokens`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -73,6 +75,9 @@ const FENCE: TokenId = 7;
 /// A tool call's opener, `<tool_call>`: one control token, as in the real
 /// tokenizer, which no grammar accepts (#592).
 const TOOL_CALL: TokenId = 8;
+/// A tool call's close, `</tool_call>`: one control token where the model's
+/// calls stand between two tokens ([`between_two_tokens`]), text otherwise.
+const TOOL_CLOSE: TokenId = 9;
 const NEWLINE: TokenId = 10;
 const VOCAB: usize = 128;
 
@@ -91,8 +96,16 @@ fn text_of(token: TokenId) -> Option<String> {
     }
 }
 
+/// Whether the model's calls stand between two tokens, `<tool_call>` and
+/// `</tool_call>` (Qwen4-35B-A3B's form, GitHub #1008), as the held tools'
+/// suite has it; otherwise `</tool_call>` is text (the 27B's).
+fn between_two_tokens() -> bool {
+    super::structured_family() == ModelFamily::Qwen4_35bA3b
+}
+
 /// `text` in the test vocabulary: `</think>`, `<tool_call>` and a fence one
-/// token each, every other character its own code point.
+/// token each, `</tool_call>` one where the calls stand between two tokens,
+/// every other character its own code point.
 fn encode(text: &str) -> Vec<TokenId> {
     let mut ids = Vec::new();
     let mut rest = text;
@@ -102,6 +115,9 @@ fn encode(text: &str) -> Vec<TokenId> {
             rest = after;
         } else if let Some(after) = rest.strip_prefix("<tool_call>") {
             ids.push(TOOL_CALL);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("</tool_call>").filter(|_| between_two_tokens()) {
+            ids.push(TOOL_CLOSE);
             rest = after;
         } else if let Some(after) = rest.strip_prefix("```") {
             ids.push(FENCE);
@@ -148,12 +164,18 @@ impl Vocabulary {
         let entries = (0..VOCAB as TokenId)
             .map(|id| match (id, text_of(id)) {
                 (STOP | THINK_END | TOOL_CALL, _) => VocabEntry::Control,
+                (TOOL_CLOSE, _) if between_two_tokens() => VocabEntry::Control,
                 (_, Some(text)) => VocabEntry::Text(text.into_bytes()),
                 (_, None) => VocabEntry::Absent,
             })
             .collect();
+        let grammars = GrammarCache::new(Vocab::new(entries, &[STOP]), DEFAULT_CACHE_BYTES);
+        let grammars = match between_two_tokens() {
+            true => grammars.with_call_tokens(TOOL_CALL, TOOL_CLOSE),
+            false => grammars,
+        };
         Self {
-            grammars: Arc::new(GrammarCache::new(Vocab::new(entries, &[STOP]), DEFAULT_CACHE_BYTES)),
+            grammars: Arc::new(grammars),
             renders: Arc::default(),
             boundaries: false,
             split_tool_call: false,
@@ -247,9 +269,16 @@ impl TokenDecoder for Decoder {
         match token {
             THINK_END => "</think>".into(),
             TOOL_CALL => "<tool_call>".into(),
+            TOOL_CLOSE if between_two_tokens() => "</tool_call>".into(),
             STOP => "<stop>".into(),
             token => text_of(token).unwrap_or_else(|| "?".into()),
         }
+    }
+    fn reasoning_end(&self) -> Option<TokenId> {
+        between_two_tokens().then_some(THINK_END)
+    }
+    fn call_tags(&self) -> Option<[TokenId; 2]> {
+        between_two_tokens().then_some([TOOL_CALL, TOOL_CLOSE])
     }
     fn finish(&mut self) -> String {
         String::new()
@@ -1173,11 +1202,17 @@ async fn turn(app: &axum::Router, body: &str, stream: bool) -> Turn {
     }
 }
 
-/// `text` as the model writes it: with thinking on, after a reasoning block.
+/// `text` as the model writes it: with thinking on, after a reasoning block,
+/// its answer after a blank line where the tags are text (the 27B's) and
+/// right after the `</think>` where the calls stand between two tokens, as
+/// Qwen4-35B-A3B's recorded turns have it (`fixtures/qwen4_chat/`). The
+/// reasoning there is a letter longer, so that the call opens inside a
+/// verified run in both forms.
 fn reasoned(thinking: bool, text: &str) -> String {
-    match thinking {
-        true => format!("Let me see.</think>\n\n{text}"),
-        false => text.to_owned(),
+    match (thinking, between_two_tokens()) {
+        (true, false) => format!("Let me see.</think>\n\n{text}"),
+        (true, true) => format!("Let me look.</think>{text}"),
+        (false, _) => text.to_owned(),
     }
 }
 
@@ -1836,4 +1871,25 @@ async fn tokenize_counts_the_schema_description_chat_serves_the_body_with() {
     let (status, _, text) = post_to(&app, "/v1/tokenize", &refused.to_string()).await;
     assert_eq!(status, 400, "{text}");
     assert!(text.contains("\"param\":\"response_format\""), "{text}");
+}
+
+/// GitHub #1005: the structured-output bench's free and held JSON answers
+/// render one prompt, so the held answer's speed is read over its free
+/// twin's on the same text: the free prompt carries the schema in its
+/// words, and the held one leaves the server's description of it out.
+#[tokio::test]
+async fn the_benchs_free_and_held_json_answers_render_the_same_prompt() {
+    use ignis_bench::structured::{request_body, Kind, Mode};
+    let vocabulary = Vocabulary::new();
+    let app = server_over(Arc::new(MockCompute::new()), SchedulerConfig::default(), vocabulary.clone()).app();
+    for mode in [Mode::Free, Mode::Held] {
+        let mut body = request_body(Kind::JsonAnswer, mode, 8);
+        body["model"] = json!(MODEL);
+        let (status, _, text) = post(&app, &body).await;
+        assert_eq!(status, 200, "{mode:?}: {text}");
+    }
+    let renders = vocabulary.renders();
+    assert_eq!(renders.len(), 2, "one render a request: {renders:?}");
+    assert_eq!(renders[1].description, None, "the held prompt describes no schema of the server's");
+    assert_eq!(renders[0].tokens, renders[1].tokens, "the free and the held prompt are one");
 }

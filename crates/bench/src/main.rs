@@ -116,16 +116,18 @@
 //!       with 300 s of waiting in all; `--retry-max 0` turns it off. Its times
 //!       run from its first send, and the run records each request refused.
 //!   `structured --endpoint <url> [--label <run>] [--repeats 3] [--neighbours 3] [--neighbour-tokens 256]
-//!             [--answer-tokens 512] [--entry-gap 1.5] [--metrics <url>|off] [--out <structured.json>]
-//!             [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]`
+//!             [--answer-tokens 512] [--entry-gap 1.5] [--metrics <url>|off] [--drafts-kept-floor 0.5]
+//!             [--out <structured.json>] [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]`
 //!       The structured output acceptance scenario (GitHub #1005, spec #997)
 //!       against a running server: the same JSON answer free and under a
 //!       `json_schema`, and a tool call free and `strict`, each alone and
 //!       beside free chat streams. Prints tokens per second, the held cell's
 //!       over its free twin's, the misses the grammar repaired and the drafts
-//!       the server kept, under the drafter the server reports; one run is one
-//!       server start. A model that serves neither held kind: no figure, exit
-//!       3. Exit 1 void. An error detector, not a gate.
+//!       the server made a token beside each, under the drafter the server
+//!       reports; one run is one server start. Exit 2 when the requests
+//!       beside a held one keep less of their drafts than the floor of what
+//!       they keep beside a free one. A model that serves neither held kind:
+//!       no figure, exit 3. Exit 1 void. An error detector, not a gate.
 //!   `record  --listen <proxy> --target <engine-url> --out <load>-trace.jsonl
 //!             [--class <policy>]`
 //!       The capture proxy (spec 03): accepts OpenAI chat-completions from a
@@ -297,12 +299,13 @@
 //!       rounds wrote, the first `--skip` rounds (a warm-up's) left out. See
 //!       `ignis_bench::step_parts`.
 //!   `decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
-//!             [--undetermined off,hidden,answer] [--efforts none[,<effort>...]] [--orders declared|both]
+//!             [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
 //!             [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--out <decisions.json>]`
 //!       The decisions' scenario (GitHub #999, spec #997) against a running
 //!       server: the authored decisions, the entailment set and the twin set
 //!       through `/v1/decide`, one question a request, under each value of
-//!       `undetermined` and each `reasoning_effort` named. Prints how many are
+//!       `undetermined` and each `reasoning_effort` named, read and at
+//!       `medium` unless told otherwise. Prints how many are
 //!       right, how the undetermined share separates the twins, how often an
 //!       answer at each level of confidence is right, a decision's time, and
 //!       with `--orders both` how much a `choice`'s option order weighs. What
@@ -427,14 +430,14 @@ fn usage() -> String {
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
   ignis-bench decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
-                        [--undetermined off,hidden,answer] [--efforts none[,<effort>...]] [--orders declared|both]
+                        [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
                         [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--out <decisions.json>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
   ignis-bench structured --endpoint <url> [--label <run>] [--repeats 3] [--neighbours 3] [--neighbour-tokens 256]
-                         [--answer-tokens 512] [--entry-gap 1.5] [--metrics <url>|off] [--out <structured.json>]
-                         [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
+                         [--answer-tokens 512] [--entry-gap 1.5] [--metrics <url>|off] [--drafts-kept-floor 0.5]
+                         [--out <structured.json>] [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
   ignis-bench g2 --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
   ignis-bench g3 --endpoint <url> --artifact <artifact.ninfer> [--label ignis] [--profile <text>]
                  [--session <id>] [--corpus <bank.ids>] [--out <record.json>]
@@ -1980,13 +1983,21 @@ fn structured_options(args: &[String]) -> Result<ignis_bench::structured::Option
             .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
             .ok_or_else(|| format!("--entry-gap {v}: not a number of seconds"))?;
     }
+    if let Some(v) = opt(args, "drafts-kept-floor") {
+        o.drafts_kept_floor = v
+            .parse::<f64>()
+            .ok()
+            .filter(|floor| (0.0..=1.0).contains(floor))
+            .ok_or_else(|| format!("--drafts-kept-floor {v}: not a share from 0 to 1"))?;
+    }
     o.retry = retry_bounds(args, o.retry)?;
     Ok(o)
 }
 
 /// `structured` (GitHub #1005): the structured output scenario against a
-/// running server, its table on stdout, exit 1 when it is void and 3 when the
-/// model serves no held kind.
+/// running server, its table on stdout, exit 1 when it is void, 2 when the
+/// requests beside a held one lost their drafts and 3 when the model serves
+/// no held kind.
 fn cmd_structured(args: &[String]) -> ExitCode {
     use ignis_bench::structured;
     let opts = match structured_options(args) {
@@ -3294,12 +3305,13 @@ mod tests {
 
     #[test]
     fn the_structured_flags_become_its_options() {
-        let o = structured_options(&argv(&["--endpoint", "http://h:1", "--label", "mtp", "--repeats", "5", "--neighbours", "0", "--entry-gap", "0.5", "--metrics", "off"])).unwrap();
+        let o = structured_options(&argv(&["--endpoint", "http://h:1", "--label", "mtp", "--repeats", "5", "--neighbours", "0", "--entry-gap", "0.5", "--metrics", "off", "--drafts-kept-floor", "0.7"])).unwrap();
         assert_eq!((o.endpoint.as_str(), o.label.as_deref(), o.repeats, o.neighbours), ("http://h:1", Some("mtp"), 5, 0));
-        assert_eq!((o.entry_gap, o.metrics.as_deref()), (std::time::Duration::from_millis(500), Some("off")));
+        assert_eq!((o.entry_gap, o.metrics.as_deref(), o.drafts_kept_floor), (std::time::Duration::from_millis(500), Some("off"), 0.7));
         let defaults = structured_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
         assert_eq!((defaults.label, defaults.repeats, defaults.neighbours), (None, 3, 3));
-        for bad in [&["--repeats", "0"][..], &["--neighbours", "x"], &["--answer-tokens", "1"], &["--entry-gap", "-1"]] {
+        assert_eq!(defaults.drafts_kept_floor, ignis_bench::structured::DEFAULT_DRAFTS_KEPT_FLOOR);
+        for bad in [&["--repeats", "0"][..], &["--neighbours", "x"], &["--answer-tokens", "1"], &["--entry-gap", "-1"], &["--drafts-kept-floor", "2"]] {
             let mut args = vec!["--endpoint", "http://h:1"];
             args.extend_from_slice(bad);
             assert!(structured_options(&argv(&args)).is_err(), "{bad:?}");
@@ -3407,7 +3419,7 @@ mod tests {
         assert_eq!((o.settings.clone(), o.efforts.clone(), o.orders), (vec![Setting::Hidden], vec!["none".to_string(), "low".to_string()], Orders::Both));
         assert_eq!((o.share_line, o.box_iou, o.fixtures.clone()), (0.6, 0.5, std::path::PathBuf::from("f")));
         let defaults = decisions_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
-        assert_eq!((defaults.sets.len(), defaults.settings.clone(), defaults.efforts.clone()), (3, Setting::ALL.to_vec(), vec!["none".to_string()]));
+        assert_eq!((defaults.sets.len(), defaults.settings.clone(), defaults.efforts.clone()), (3, Setting::ALL.to_vec(), vec!["none".to_string(), "medium".to_string()]));
         assert_eq!((defaults.orders, defaults.label), (Orders::Declared, None));
         for bad in [&["--sets", "other"][..], &["--undetermined", "maybe"], &["--orders", "random"], &["--share-line", "1.5"], &["--efforts", ","]] {
             let mut args = vec!["--endpoint", "http://h:1"];

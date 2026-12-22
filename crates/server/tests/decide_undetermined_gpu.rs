@@ -41,7 +41,7 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_bench::decisions::sets::{self, Item, Part, Which};
-use ignis_bench::decisions::{classify, request_body, Given, Outcome, Setting, DEFAULT_BOX_IOU, DEFAULT_SHARE_LINE, NO_EFFORT};
+use ignis_bench::decisions::{classify, request_body_under, Given, Outcome, DEFAULT_BOX_IOU, DEFAULT_SHARE_LINE, NO_EFFORT};
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use serde_json::Value as JsonValue;
@@ -143,9 +143,7 @@ fn load(config: &ignis_server::config::Config, path: &PathBuf) -> Option<Loaded>
 /// `item` asked as the scenario asks it, with no `undetermined` anywhere:
 /// the status and the body.
 async fn ask(app: &axum::Router, item: &Item) -> (u16, JsonValue) {
-    let written = request_body(item, Setting::Hidden, NO_EFFORT, false);
-    let body = written.replacen(r#""undetermined":"hidden","#, "", 1);
-    assert_ne!(body, written, "{}: the scenario's body writes its setting where this test expects it", item.id);
+    let body = request_body_under(item, None, NO_EFFORT, false);
     let request = Request::builder()
         .method("POST")
         .uri("/v1/decide")
