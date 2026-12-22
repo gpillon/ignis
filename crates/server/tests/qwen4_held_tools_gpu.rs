@@ -14,10 +14,15 @@
 //! declared tool (the named one under a named `tool_choice`), every held
 //! call's arguments parse and fit their tool's `parameters` (#608's
 //! validator; under the default and the switch the schema as sent, no key
-//! it does not declare), a turn beside `response_format` makes a call or an
-//! answer valid under its schema, every request is counted as held, every
-//! miss is repaired, and the held requests keep their drafts: their verify
-//! rounds drafted and committed drafts, read off the metrics.
+//! it does not declare), no call block is dropped unparsed (the server's own
+//! check, `ignis_tool_calls_total{outcome="dropped"}`), a turn beside
+//! `response_format` makes a call or an answer valid under its schema, every
+//! request is counted as held, every miss is repaired, and the held requests
+//! keep their drafts: their verify rounds drafted and committed drafts, read
+//! off the metrics. A turn `tool_choice` forces makes a call; one it does
+//! not may answer in text, which the hold leaves free (the 27B's corpus
+//! expects a call there, a choice of that model's): it is printed, its text,
+//! and counted, not failed, and most turns call.
 //!
 //! Under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the file is the one whose experts
 //! are NVFP4.
@@ -108,6 +113,7 @@ struct Counts {
     tokens: f64,
     ttft_s: f64,
     duration_s: f64,
+    dropped: f64,
 }
 
 impl Counts {
@@ -125,6 +131,7 @@ impl Counts {
             tokens: v("ignis_generated_tokens_total"),
             ttft_s: v("ignis_request_ttft_seconds_sum"),
             duration_s: v("ignis_request_duration_seconds_sum"),
+            dropped: v("ignis_tool_calls_total{outcome=\"dropped\"}"),
         }
     }
 
@@ -140,6 +147,7 @@ impl Counts {
             tokens: self.tokens - before.tokens,
             ttft_s: self.ttft_s - before.ttft_s,
             duration_s: self.duration_s - before.duration_s,
+            dropped: self.dropped - before.dropped,
         }
     }
 }
@@ -225,8 +233,12 @@ fn check(case: &Case, wire: Wire, switch: bool, delivered: &Delivered, counts: &
     let tools = corpus::declared(case.api, &case.tools_sent(!switch));
     let calls = &delivered.calls;
     let mut failures = Vec::new();
+    let forced = case.field.contains("tool_choice");
+    if counts.dropped != 0.0 {
+        failures.push(format!("{what}: {} call blocks dropped unparsed: {delivered:?}", counts.dropped));
+    }
     match case.expect {
-        Expect::Call | Expect::Named(_) if calls.is_empty() => failures.push(format!("{what}: no call: {delivered:?}")),
+        Expect::Call | Expect::Named(_) if calls.is_empty() && forced => failures.push(format!("{what}: no call: {delivered:?}")),
         Expect::Named(name) if calls.iter().any(|call| call.name != name) => failures.push(format!("{what}: a call to another tool than {name}: {calls:?}")),
         Expect::CallOrAnswer if calls.is_empty() => {
             let schema = case.answer_schema().expect("the case's response_format");
@@ -293,8 +305,10 @@ async fn qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_kee
     for (drafter, drafts) in [(vec!["--spec-backend", "mtp"], "mtp"), (vec!["--spec-backend", "dflash2", window.as_str(), "7"], "dflash2")] {
         let Some((loaded, what)) = load(&drafter, drafts) else { return };
         let started = Instant::now();
-        // The default and its WebSocket listener, then the switch at `held`.
+        // The default and its WebSocket listener, then the switch at `held`,
+        // patched live on the same server: the metrics are the load's.
         let as_sent = server(&loaded, ToolArguments::AsSent);
+        let live = as_sent.clone();
         let (app, metrics) = (as_sent.app(), as_sent.metrics.clone().expect("metrics are on"));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -302,7 +316,7 @@ async fn qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_kee
         let serving = tokio::spawn(as_sent.serve_on_until(listener, None, async {
             let _ = stopped.await;
         }));
-        let (mut done, mut requests) = (0u64, 0);
+        let (mut done, mut requests, mut uncalled) = (0u64, 0, 0);
         let first = Counts::read(&metrics.render());
         for (case, wire) in served() {
             let before = Counts::read(&settled(&metrics, done).await);
@@ -314,6 +328,10 @@ async fn qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_kee
                 Ok(response) => {
                     let delivered = Delivered::read(case.api, &response);
                     println!("qwen4 held tools gpu: {what} {} ({:?}, {wire:?}): {} misses, {} tokens: {:?}", case.label, case.api, counts.misses, counts.tokens, delivered.calls);
+                    if delivered.calls.is_empty() {
+                        println!("  answered without a call: {:?}", delivered.text);
+                        uncalled += 1;
+                    }
                     failures.extend(check(&case, wire, false, &delivered, &counts));
                 }
                 Err(e) => failures.push(format!("{what} {} ({:?}, {wire:?}): {e}", case.label, case.api)),
@@ -321,9 +339,6 @@ async fn qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_kee
             requests += 1;
         }
         let held = Counts::read(&settled(&metrics, done).await).since(first);
-        let _ = stop.send(());
-        let _ = serving.await;
-        drop(app);
         println!(
             "qwen4 held tools gpu: {what}: {requests} held requests, {} misses, {} repaired; {} verify rounds, {} drafted, {} accepted; {} tokens in {:.1} s of decode",
             held.misses,
@@ -340,12 +355,14 @@ async fn qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_kee
         if held.rounds == 0.0 || held.drafted == 0.0 || held.accepted == 0.0 {
             failures.push(format!("{what}: the held requests kept no drafts: {} rounds, {} drafted, {} accepted", held.rounds, held.drafted, held.accepted));
         }
+        println!("qwen4 held tools gpu: {what}: {uncalled} of {requests} turns answered without a call");
+        if uncalled * 10 > requests {
+            failures.push(format!("{what}: {uncalled} of {requests} turns answered without a call"));
+        }
 
         // The cases built to miss, every tool sent `strict: false`, held by
         // the switch.
-        let switched = server(&loaded, ToolArguments::Held);
-        let (app, metrics) = (switched.app(), switched.metrics.clone().expect("metrics are on"));
-        let mut done = 0;
+        live.update_live(|live| live.tool_arguments = ToolArguments::Held);
         for case in corpus::corpus().into_iter().filter(|case| case.api == Api::Chat && !case.bait.is_empty()) {
             let before = Counts::read(&settled(&metrics, done).await);
             let response = send(&app, None, Wire::Http, case.api.path(), case.body(model(), false, case.max_tokens())).await;
@@ -355,6 +372,9 @@ async fn qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_kee
                 Ok(response) => {
                     let delivered = Delivered::read(case.api, &response);
                     println!("qwen4 held tools gpu: {what} {} (the switch at held): {} misses: {:?}", case.label, counts.misses, delivered.calls);
+                    if delivered.calls.is_empty() {
+                        println!("  answered without a call: {:?}", delivered.text);
+                    }
                     failures.extend(check(&case, Wire::Http, true, &delivered, &counts));
                     if counts.misses != counts.repairs {
                         failures.push(format!("{what} {} (the switch at held): {} misses, {} repaired", case.label, counts.misses, counts.repairs));
@@ -363,8 +383,9 @@ async fn qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_kee
                 Err(e) => failures.push(format!("{what} {} (the switch at held): {e}", case.label)),
             }
         }
-        drop(app);
-        drop(switched);
+        let _ = stop.send(());
+        let _ = serving.await;
+        drop((app, live));
         println!("qwen4 held tools gpu: {what}: {} s", started.elapsed().as_secs());
         loaded.shut_down();
     }
