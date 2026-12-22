@@ -177,11 +177,13 @@ server's default never reaches them.
 ## Reasoning before the answer
 
 From 0.12.2. A `noul`, `choice` or `score` read from the logits is the
-model's answer before any reasoning. On the entailment set of `/v1/decide`'s
-tests, both models were right on 20 of 20 cases when they reasoned first in a
-chat, and on 17 (the 27B) and 18 (Qwen4-35B-A3B) when read from the logits.
-`reasoning_effort` asks for a **reasoned decision**: the model writes a short
-reasoning first, and its answer is then read exactly as an unreasoned one is.
+model's answer before any reasoning. On the twenty cases of `/v1/decide`'s
+entailment set, read from the logits, the 27B is right on 17 and
+Qwen4-35B-A3B on 18; asked to reason first, at each model's default effort on
+an RTX 5090, the 27B was right on 19 and Qwen4-35B-A3B's NVFP4 file on all 20.
+`reasoning_effort` asks for such a **reasoned decision**: the model writes a
+short reasoning first, and its answer is then read exactly as an unreasoned
+one is.
 It goes on the request, for every question, and on a question, which wins
 over the request's:
 
@@ -218,13 +220,15 @@ curl http://127.0.0.1:8000/v1/decide \
   closed for the model, with the sentence and the `</think>` chat completions
   forces at its own thinking budget, and the answer is read all the same.
   `max` runs under the same limit.
-- **What it costs.** The reasoning's tokens: about a hundred a question on
-  Qwen4-35B-A3B and about two hundred on the 27B on the entailment set, and a
-  second, short prefill for the read. They are in `usage.output_tokens`, and
-  in `usage.output_tokens_details.reasoning_tokens`, which is there only when
-  a question reasoned; what the server fed after a reasoning (a close, the
-  answer's opening) is in `usage.input_tokens`. A decision that answered in a
-  prefill now waits for a generation.
+- **What it costs.** The reasoning's tokens, and a second, short prefill
+  for the read. On the entailment set Qwen4-35B-A3B reasoned 119 tokens a
+  case on average and the 27B 220, the longest about 600 on either, and a
+  case took 0.13 to 1.2 seconds on Qwen4-35B-A3B and 0.4 to 2.5 on the 27B
+  on an RTX 5090, where a readout takes a few tens of milliseconds. The
+  tokens are in `usage.output_tokens`, and in
+  `usage.output_tokens_details.reasoning_tokens`, which is there only when a
+  question reasoned; what the server fed after a reasoning (a close, the
+  answer's opening) is in `usage.input_tokens`.
 - **Its text.** With `"include_reasoning": true` each reasoned answer carries
   its reasoning, as written, in `reasoning_content`. Its tokens are counted
   either way.

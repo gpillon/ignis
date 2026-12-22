@@ -36,10 +36,10 @@ much went to it; under `answer` it may win, and a `choice` then chooses none;
 
 A readout is the model's answer before it has reasoned. From 0.12.2 a
 decision can reason first: asked with a `reasoning_effort`, the model writes a
-bounded reasoning, about a hundred tokens on Qwen4-35B-A3B and two hundred on
-the 27B, and the answer is then read from the logits as before, never parsed
-from the text. On the entailment set reasoning took both models from 17 and
-18 right of 20 to all 20, in a chat
+bounded reasoning, about a hundred and twenty tokens on Qwen4-35B-A3B and two
+hundred on the 27B, and the answer is then read from the logits as before,
+never parsed from the text. On the entailment set it took the 27B from 17
+right of 20 to 19, and Qwen4-35B-A3B from 18 to 20
 ([reasoning before the answer](../api/decide.md#reasoning-before-the-answer)).
 
 `number`, `point` and `box` generate one constrained digit per step with the
