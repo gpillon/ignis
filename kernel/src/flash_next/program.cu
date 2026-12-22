@@ -1865,6 +1865,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     model.sampling_decode_positions = std::make_unique<ninfer::DeviceBuffer>(sizeof(int32_t) * IGNIS_DECODE_MAX_BATCH);
     model.sampling_decode_out = std::make_unique<ninfer::DeviceBuffer>(sizeof(int32_t) * IGNIS_DECODE_MAX_BATCH);
     model.sampling_decode_logits = std::make_unique<ninfer::DeviceBuffer>(s.sampling_logits);
+    // GitHub #1006: a stamp for each of its columns, a row of the widest call each (kept_scores.h).
+    fn.kept_columns.resize(static_cast<uint32_t>(s.sampling_logits / (static_cast<std::size_t>(fn.g.vocab) * sizeof(uint16_t))));
     model.sampling_decode_permitted = std::make_unique<ninfer::DeviceBuffer>(
         sizeof(int32_t) * IGNIS_DECODE_MAX_BATCH * IGNIS_MAX_PERMITTED_TOKENS);
     model.sampling_decode_permitted_counts =
@@ -2048,6 +2050,32 @@ int32_t finish_load(ignis_model &model, std::string *error) {
 
 namespace {
 
+// GitHub #1006 (spec #997): a held request's prefill draw keeps the row it was drawn from (`logits`, in
+// the span's own block, about to go) for a repair, copied into the decode logits' column of the
+// sequence's slot -- free between the rounds that use it as a lane column -- and stamped
+// (kept_scores.h): the 27B's keep_draw_scores (step.cu). One device copy on the stream before the
+// chunk's synchronize; a prefill that is not asked to keep them makes none. A slot past the buffer's
+// columns keeps nothing, and a repair of its draw is refused. False and *error on a failed copy.
+bool keep_draw_scores(ignis_model &model, FlashNextModel &fn, const ignis_seq &seq, const void *logits,
+                      int32_t position, const ignis_sampling_params &sampling, ignis_kept_scores *kept,
+                      std::string *error) {
+  *kept = ignis_kept_scores{};
+  if (seq.slot < 0 || static_cast<uint32_t>(seq.slot) >= fn.kept_columns.columns()) return true;
+  const std::size_t row_bytes = static_cast<std::size_t>(fn.g.vocab) * sizeof(uint16_t);
+  if (!check_cuda(cudaMemcpyAsync(static_cast<uint8_t *>(model.sampling_decode_logits->p) +
+                                      static_cast<std::size_t>(seq.slot) * row_bytes,
+                                  logits, row_bytes, cudaMemcpyDeviceToDevice, model.stream),
+                  "keeping the draw's scores", error)) {
+    return false;
+  }
+  kept->column = seq.slot;
+  kept->epoch = fn.kept_columns.write(static_cast<uint32_t>(seq.slot), 1);
+  kept->position = position;
+  // The sampler counts a draw in its temperature branch only (step.cu's draw_counts).
+  kept->counted = step::to_sampling_config(sampling, nullptr).temperature > 0.0F;
+  return true;
+}
+
 // program_prefill's span, at the width its buffers are carved at now.
 int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
                      uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
@@ -2212,6 +2240,8 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     const bool graphable = span_graphable && tap_from >= static_cast<uint64_t>(position) + static_cast<uint64_t>(chunk);
     std::string error;
     int32_t successor = -1;
+    // GitHub #1006: where the draw's scores are kept, on a held request's last span; none elsewhere.
+    ignis_kept_scores kept;
     std::vector<std::uint16_t> host_logits;
     bool ok = [&] {
       auto scope = model->scratch->scope();
@@ -2456,6 +2486,10 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
           error = "the draw failed";  // sample_single named it on the step channel
           return false;
         }
+        if (options->keeps_scores != 0 &&
+            !keep_draw_scores(*model, fn, *seq, logits, position + chunk - 1, *sampling, &kept, &error)) {
+          return false;
+        }
         if (out_logits != nullptr) {
           host_logits.resize(vocab);
           if (!check_cuda(cudaMemcpyAsync(host_logits.data(), logits, vocab * sizeof(std::uint16_t),
@@ -2570,6 +2604,9 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     if (last) {
       // -1 on a span that does not draw (GitHub #519).
       seq->pending_token = successor;
+      // GitHub #1006: and its scores kept for a repair, or none (a span that does not draw, a request
+      // with no grammar).
+      seq->kept = kept;
       if (out_logits != nullptr) {
         for (std::size_t v = 0; v < vocab; ++v) out_logits[v] = bf16_to_f32(host_logits[v]);
       }
@@ -2776,6 +2813,10 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   std::vector<int32_t> ids(batch_size), slots(batch_size), positions(batch_size), rope_deltas(batch_size);
   std::vector<int32_t> permitted(batch_size * IGNIS_MAX_PERMITTED_TOKENS, -1), permitted_counts(batch_size, 0);
   bool constrained = false;
+  // GitHub #1004: each lane's permitted temperature, staged only when some lane reads its probability at
+  // one other than 0 or 1.
+  std::vector<float> permitted_temperatures(batch_size, 1.0F);
+  bool tempered = false;
   for (uint64_t i = 0; i < batch_size; ++i) {
     ignis_seq *seq = sequences[i];
     const std::string at = " at index " + std::to_string(i);
@@ -2802,6 +2843,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
       }
       permitted_counts[i] = static_cast<int32_t>(lane.permitted_count);
       constrained = true;
+      permitted_temperatures[i] = lane.permitted_temperature;
+      tempered = tempered || step::tempered(lane);
     }
     configs[i] = step::to_sampling_config(lane, pool->token_counts_for(seq->slot));
     ids[i] = seq->pending_token;
@@ -2940,13 +2983,24 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                    "staging the permitted sets", &error) &&
         check_cuda(cudaMemcpyAsync(model->sampling_decode_permitted_counts->p, src_counts, lane_bytes,
                                    cudaMemcpyHostToDevice, stream),
-                   "staging the permitted counts", &error))));
+                   "staging the permitted counts", &error) &&
+        // GitHub #1004: into the probabilities' row, which the probability kernel reads each lane's
+        // temperature from before it writes there.
+        (!tempered ||
+         check_cuda(cudaMemcpyAsync(model->sampling_decode_permitted_probs->p, permitted_temperatures.data(),
+                                    batch_size * sizeof(float), cudaMemcpyHostToDevice, stream),
+                    "staging the permitted temperatures", &error)))));
   if (!staged) {
     // Copies queued before the failure may still read round_inputs, which the next round rewrites.
     (void)cudaStreamSynchronize(stream);
     return refuse(error);
   }
 
+  // GitHub #1006: the round writes its lanes' rows into the decode logits' first `width` columns,
+  // which a repair reads as the scores each lane's draw came from. Stamped on the host before the
+  // work is enqueued (kept_scores.h), so a round that fails after writing them leaves no sequence
+  // believing the scores it kept there are its own; the graph replays unchanged.
+  const uint64_t kept_stamp = fn.kept_columns.write(0, width);
   bool ok = true;
   if (use_graph) {
     // The GPU clock's stamp of the inputs' end (GitHub #836); the prefetch copies of eager work
@@ -2980,6 +3034,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                                   static_cast<const int32_t *>(model->sampling_decode_permitted->p),
                                   static_cast<const int32_t *>(model->sampling_decode_permitted_counts->p),
                                   IGNIS_MAX_PERMITTED_TOKENS, static_cast<const int32_t *>(model->sampling_decode_out->p),
+                                  tempered ? static_cast<const float *>(model->sampling_decode_permitted_probs->p)
+                                           : nullptr,
                                   static_cast<float *>(model->sampling_decode_permitted_probs->p), stream) == 0 &&
          check_cuda(cudaMemcpyAsync(options->out_permitted_probs, model->sampling_decode_permitted_probs->p,
                                     batch_size * sizeof(float), cudaMemcpyDeviceToHost, stream),
@@ -3055,6 +3111,16 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   for (uint64_t i = 0; i < batch_size; ++i) {
     out_token_ids[i] = sequences[i]->pending_token;
     sequences[i]->pending_token = cuts[i].next_pending;
+    // GitHub #1006: where this draw's scores are kept -- the lane's column as the round left it (a
+    // lane masked with a short set keeps the masked row) -- none for a draw the redirect replaced,
+    // whose pending token is the close, or a forced lane's, whose is the text's.
+    sequences[i]->kept = ignis_kept_scores{};
+    if (!cuts[i].redirected && forced == nullptr) {
+      sequences[i]->kept.column = static_cast<int32_t>(i);
+      sequences[i]->kept.epoch = kept_stamp;
+      sequences[i]->kept.position = positions[i];
+      sequences[i]->kept.counted = configs[i].temperature > 0.0F;
+    }
     advance_frontiers(sequences[i], 1);
     if (fn.dflash2 != nullptr) sequences[i]->dflash2_position = sequences[i]->position;
   }

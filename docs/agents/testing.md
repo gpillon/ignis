@@ -616,6 +616,7 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
   [testing/structured-output.md](testing/structured-output.md).
 - Running a bench (the measuring rule, TTFT, the multimodal TTFT cell, the
   KV-format A/B, the 27B's rounds served executable against executable,
+  structured output free and held with each drafter,
   Flash-Next's expert cache levers off and on, Qwen4-35B-A3B's defaults, the
   expert residency's step in its parts, the harness's request deadline, the
   decisions' table under each value of `undetermined`):

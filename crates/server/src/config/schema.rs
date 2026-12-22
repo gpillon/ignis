@@ -507,6 +507,15 @@ config_group! {
         /// is forced; `off` = no budget. A request's own thinking_budget
         /// overrides it.
         thinking_budget: ThinkingBudget = Some(super::DEFAULT_THINKING_BUDGET), NO_RULE, ALL, [Visible, Patchable];
+        /// The temperature `/v1/decide` reads this model's answers at: every
+        /// probability a decision reports — its options' shares, its
+        /// confidence, a number's digits and their uncertainty — comes from
+        /// the logits divided by it. Above 1 softens a model too sure of its
+        /// answers, below 1 sharpens one; a winner never changes. 1 is the
+        /// model's own, to the last digit. A `locate` reads its candidates at
+        /// 1 whatever it says.
+        decision_temperature: Decimal = super::DEFAULT_DECISION_TEMPERATURE_MILLI, decimal(0.1, 10.0), ALL,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether structured output describes a `json_schema` request's
         /// schema to the model, in a block after the conversation where the
         /// assistant's turn opens (ADR 0089): a model that has not read the

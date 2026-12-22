@@ -64,6 +64,11 @@ pub(crate) mod ffi {
         /// path that assigns one, so with it set every entry point reads
         /// `stop_ids`.
         pub reasoning_close_id: i32,
+        /// GitHub #1004: the temperature the probability a constrained lane
+        /// reports beside its draw is read at, never the draw's own. 0 and
+        /// 1 are the model's own share, the leaf's arithmetic before the
+        /// field existed.
+        pub permitted_temperature: f32,
     }
 
     /// `IGNIS_MAX_PERMITTED_TOKENS` (GitHub #242): the most ids one lane's
@@ -285,6 +290,7 @@ const GREEDY: ffi::IgnisSamplingParams = ffi::IgnisSamplingParams {
     permitted_count: 0,
     permitted_ids: std::ptr::null(),
     reasoning_close_id: -1,
+    permitted_temperature: 1.0,
 };
 
 /// A sequence's real sampling parameters for one program-layer call (P3-03,
@@ -340,6 +346,9 @@ impl SamplingParams {
             // GitHub #315: a lane's redirect rides `Redirect`, beside its
             // stop ids, not the sampling parameters a request carries.
             reasoning_close_id: -1,
+            // GitHub #1004: and a set's temperature rides the set
+            // (`LaneDraw`).
+            permitted_temperature: 1.0,
         }
     }
 }
@@ -425,6 +434,10 @@ pub struct LaneDraw<'a> {
     pub sampling: SamplingParams,
     pub permitted: &'a [i32],
     pub redirect: Redirect<'a>,
+    /// The temperature the probability the draw reports within `permitted`
+    /// is read at (GitHub #1004), never the draw's own: 1 is the model's
+    /// share, as the leaf always computed it.
+    pub permitted_temperature: f32,
 }
 
 impl LaneDraw<'_> {
@@ -434,11 +447,15 @@ impl LaneDraw<'_> {
             sampling,
             permitted: &[],
             redirect: Redirect::NONE,
+            permitted_temperature: 1.0,
         }
     }
 
     fn to_ffi(self, what: &str) -> Result<ffi::IgnisSamplingParams, String> {
-        Ok(self.redirect.arm(permitted_params(what, self.sampling, self.permitted)?))
+        Ok(ffi::IgnisSamplingParams {
+            permitted_temperature: self.permitted_temperature,
+            ..self.redirect.arm(permitted_params(what, self.sampling, self.permitted)?)
+        })
     }
 }
 
@@ -1505,11 +1522,10 @@ pub fn prefill_flash_next(
         start_position,
         next_prompt_token,
         keeps_draw,
+        false,
         0,
         0,
-        sampling,
-        permitted,
-        redirect,
+        LaneDraw { sampling, permitted, redirect, permitted_temperature: 1.0 },
         rows,
         span,
         out_span_logits,
@@ -1535,6 +1551,10 @@ pub fn prefill_flash_next(
 /// a DFlash2 drafter the first position a later window of it reads, 0 the
 /// span rule alone. A chunk below it keeps nothing for the drafter, so it may
 /// run as a graph (GitHub #974).
+///
+/// `keeps_scores` (GitHub #1006) is [`prefill_program_draw`]'s: the prompt's
+/// last span of a request held to a grammar keeps its draw's scores for
+/// [`repair_program`]; `false` makes no copy.
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_flash_next_deferred(
     model: &Model,
@@ -1544,11 +1564,10 @@ pub fn prefill_flash_next_deferred(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    keeps_scores: bool,
     next_span: u32,
     drafter_floor: u64,
-    sampling: SamplingParams,
-    permitted: &[i32],
-    redirect: Redirect<'_>,
+    draw: LaneDraw<'_>,
     fill: &mut (dyn FnMut(&mut [u8]) -> Result<(), String> + Send),
     span: Option<MultimodalPrefill<'_>>,
     out_span_logits: Option<&mut [u16]>,
@@ -1564,11 +1583,10 @@ pub fn prefill_flash_next_deferred(
         start_position,
         next_prompt_token,
         keeps_draw,
+        keeps_scores,
         next_span,
         drafter_floor,
-        sampling,
-        permitted,
-        redirect,
+        draw,
         SpanRows::Deferred(&source),
         span,
         out_span_logits,
@@ -1594,11 +1612,10 @@ fn prefill_span_call(
     start_position: u64,
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
+    keeps_scores: bool,
     next_span: u32,
     drafter_floor: u64,
-    sampling: SamplingParams,
-    permitted: &[i32],
-    redirect: Redirect<'_>,
+    draw: LaneDraw<'_>,
     rows: SpanRows<'_>,
     span: Option<MultimodalPrefill<'_>>,
     out_span_logits: Option<&mut [u16]>,
@@ -1641,6 +1658,7 @@ fn prefill_span_call(
         out_reasoning_redirected: &mut redirected,
         next_prompt_token: next_prompt_token_field("prefill_flash_next", next_prompt_token)?,
         keeps_draw: i32::from(keeps_draw),
+        keeps_scores: i32::from(keeps_scores),
         next_span_tokens: next_span,
         drafter_floor,
         ..PrefillRoute::Chunked.to_options(ComputePolicy::EngineDefault)
@@ -1648,7 +1666,7 @@ fn prefill_span_call(
     if let Some(span) = span {
         arm_multimodal("prefill_flash_next", &mut options, span, token_ids.len())?;
     }
-    let params = redirect.arm(permitted_params("prefill_flash_next", sampling, permitted)?);
+    let params = draw.to_ffi("prefill_flash_next")?;
     let logits = match out_logits {
         Some(row) => row.as_mut_ptr(),
         None => std::ptr::null_mut(),
@@ -2111,8 +2129,9 @@ pub fn decode_program_batch_permitted(
 /// the position counts once. Refused, with the sequence as it was, when the
 /// draw kept no scores (a verify round's, a redirected one, the per-token
 /// route's, a restored or claimed sequence's) or a later round or prefill
-/// draw has written over them, and on a Flash-Next load (#581). The mask
-/// must be built for the model's vocabulary (248,320 columns on the 27B).
+/// draw has written over them. On the Flash-Next program (Qwen4-35B-A3B's,
+/// GitHub #1006) a verify round's draw keeps none yet (#994). The mask must
+/// be built for the model's vocabulary (248,320 columns on the 27B).
 pub fn repair_program(
     model: &Model,
     pool: &SeqPool,
@@ -2962,9 +2981,7 @@ pub fn prefill_program_multimodal(
     next_prompt_token: Option<TokenId>,
     keeps_draw: bool,
     keeps_scores: bool,
-    sampling: SamplingParams,
-    permitted: &[i32],
-    redirect: Redirect<'_>,
+    draw: LaneDraw<'_>,
     span: MultimodalPrefill<'_>,
     out_logits: Option<&mut [f32]>,
     attention: Option<AttentionReadout<'_>>,
@@ -2980,11 +2997,7 @@ pub fn prefill_program_multimodal(
         next_prompt_token,
         keeps_draw,
         keeps_scores,
-        LaneDraw {
-            sampling,
-            permitted,
-            redirect,
-        },
+        draw,
         Some(span),
         out_logits,
         attention,

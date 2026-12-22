@@ -21,6 +21,7 @@
 #include "draft_vocab.h"
 #include "flash_next_internal.h"
 #include "gpu_clock.h"
+#include "kept_scores.h"
 #include "mtp.h"
 #include "sampled_chain.h"
 #include "ngram_gate.h"
@@ -176,6 +177,9 @@ struct FlashNextModel {
   std::unique_ptr<verify::State> verify;
   // The decode route's widest call: a round's lanes, or a verify round's rows (verify::decode_rows).
   uint32_t decode_rows = 0;
+  // GitHub #1006 (spec #997): the stamps of the columns of the handle's `sampling_decode_logits`, one
+  // a column, which a repair reads a draw's kept scores against (kept_scores.h); sized by finish_load.
+  KeptColumns kept_columns;
   // An MTP load's head (spec flash-next/07 phase D): its weights, its expert slot table (host until
   // the load uploads it), and the tokens of the entries a call writes (I32 [rows]).
   std::unique_ptr<MtpWeights> mtp;

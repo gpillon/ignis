@@ -119,7 +119,14 @@ extern "C" {
  * id every program entry point reads `stop_ids`, and -1 is the leaf as it
  * was, bit for bit (the cut: kernel/include/ignis_reasoning_redirect.h). The
  * degenerate `ignis_prefill` / `ignis_decode` refuse a nonnegative id, as
- * they refuse a permitted set. */
+ * they refuse a permitted set.
+ *
+ * GitHub #1004 appends the **permitted temperature**. It never touches the
+ * draw: it is what the probability a constrained lane reports beside its
+ * draw (`out_permitted_prob`, `out_permitted_probs`) is read at, the set's
+ * logits divided by it, so that a decision's digits soften or sharpen with
+ * the rest of what it reports. 0 and 1 are the model's own share, computed
+ * exactly as before the field existed; a lane with no set never reads it. */
 /* The most ids one lane's permitted set may carry (P6-06, GitHub #242).
  * Ten digits and a handful of forced literals is what the constrained
  * decode needs; the cap is what lets the set live in a fixed per-lane
@@ -142,6 +149,7 @@ struct ignis_sampling_params {
   uint32_t permitted_count;    /* P6-06: entries in `permitted_ids` (0: unconstrained) */
   const int32_t *permitted_ids; /* P6-06: caller-owned; NULL when the count is 0 */
   int32_t reasoning_close_id;  /* GitHub #315: `</think>` while the block is open; -1: none */
+  float permitted_temperature; /* GitHub #1004: the permitted draw's probability's; 0 or 1: the model's own */
 };
 
 /* The most decode lanes a load may ask for, and so the largest `batch_size`
@@ -342,7 +350,8 @@ struct ignis_prefill_options {
    * logits' column of the sequence's slot. 0 keeps none, and a repair of the
    * draw is refused: a prefill for any other request does no device work for
    * it. 0 under NULL options. Unread on the per-token route, which keeps
-   * none, and on Flash-Next, which repairs nothing (#581). */
+   * none. GitHub #1006: the Flash-Next program (Qwen4-35B-A3B's) keeps it
+   * the same way, in a column of its own decode logits. */
   int32_t keeps_scores;
   /* GitHub #620: a measurement readout beside the MTP head -- when non-NULL,
    * on a 27B load built for the head, the target's post-final-norm hidden of
@@ -956,7 +965,7 @@ struct ignis_decode_options {
    * back into the leaf. A negative return, or one outside 1..run_count, fails
    * the round with every lane as it was. Only a 27B verify round takes a
    * host cut: a plain round, a teacher-forced one and a Flash-Next load
-   * refuse it (#581). All three NULL: no host cut. GitHub #691: on a DFlash2
+   * refuse it (#994). All three NULL: no host cut. GitHub #691: on a DFlash2
    * load of two round shapes the round takes the shape it would without the
    * host, and the run and the kept column are at that shape's stride. GitHub
    * #716: in a mixed round (`forced_lane_shapes`) each lane's at its own
@@ -1263,7 +1272,11 @@ int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, s
  * mixed round of both, GitHub #716), after
  * which a repair is
  * refused as well -- a caller repairs right after the call that drew, before
- * the next call on the model. A Flash-Next load refuses every repair (#581).
+ * the next call on the model. GitHub #1006: on the Flash-Next program
+ * (Qwen4-35B-A3B's) a prefill's draw and a plain round's keep their scores
+ * as on the 27B, in columns of its own decode logits that each later round
+ * or keeping prefill stamps as it writes them, a verify round every column;
+ * a verify round's draw keeps none yet (#994).
  *
  * `sampling` is the lane's own (`permitted_count` 0, `reasoning_close_id`
  * -1; stop ids and the budget are unread): greedy takes the mask's argmax

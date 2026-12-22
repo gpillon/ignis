@@ -62,6 +62,10 @@ pub mod draft_vocab;
 pub mod expert_format;
 #[cfg(feature = "cuda")]
 pub mod flash_next;
+// Test-only (GitHub #1010): the Flash-Next program's attention-score tap,
+// behind the 27B's tap feature as `attn_tap` is.
+#[cfg(all(feature = "cuda", feature = "attn-tap"))]
+pub mod fn_attn_tap;
 #[cfg(feature = "cuda")]
 pub mod flash_next_dflash2;
 #[cfg(feature = "cuda")]

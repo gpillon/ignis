@@ -804,6 +804,13 @@ pub mod writing;
 /// graphs turned on or off.
 mod prefill_graphs;
 
+/// GitHub #1010: a prompt prefilled with the attention-score tap armed,
+/// test-only, in a module of its own as well, behind the tap's feature.
+#[cfg(feature = "attn-tap")]
+mod attention_tap;
+#[cfg(feature = "attn-tap")]
+pub use attention_tap::TappedPrompt;
+
 /// A loaded Flash-Next model and everything it runs on. Field order is drop
 /// order: the model goes before the pool it captured graphs against, the
 /// residency and device weights it borrows, and the device they live on.
@@ -1337,11 +1344,10 @@ impl FlashNextEngine {
             0,
             None,
             false,
+            false,
             0,
             0,
-            SamplingParams::greedy(),
-            &[],
-            Redirect::NONE,
+            LaneDraw::free(SamplingParams::greedy()),
             &mut fill,
             None,
             Some(&mut logits),

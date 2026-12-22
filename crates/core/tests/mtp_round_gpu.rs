@@ -87,7 +87,7 @@ use ignis_core::model_load::{load_qwen38_27b, load_qwen38_27b_with_speculation, 
 use ignis_core::seq::{Seq, SeqPool, SeqPoolBudget};
 use ignis_core::step::{
     capture_decode_graphs, decode_program_batch_sampled, decode_program_round, decode_program_verify_runs,
-    prefill_program_sampled, prefill_program_with_route, program_stats, LaneDraw, LaneVerifyRun, PrefillRoute, Redirect,
+    prefill_program_sampled, prefill_program_with_route, program_stats, LaneDraw, LaneVerifyRun, PrefillRoute,
     SamplingParams, VerifyLane,
 };
 use ignis_core::{mtp_readout, KvFormat, SpecCounters, Speculation, SpeculativeBackend};
@@ -877,7 +877,7 @@ fn the_head_drafts_in_the_verify_round_and_the_text_stays_the_spec_off_text() {
             let mut refs: Vec<&mut Seq<'_>> = active.iter().map(|&i| remaining[i].take().unwrap()).collect();
             let draws: Vec<LaneDraw<'_>> = active
                 .iter()
-                .map(|&i| LaneDraw { sampling: SamplingParams::greedy(), permitted: &forced[i][r..=r], redirect: Redirect::NONE })
+                .map(|&i| LaneDraw { permitted: &forced[i][r..=r], ..LaneDraw::free(SamplingParams::greedy()) })
                 .collect();
             let drawn = decode_program_round(&model, &pool, &mut refs, &draws, None).unwrap_or_else(|e| panic!("plain round: {e}"));
             for (&i, draw) in active.iter().zip(drawn) {

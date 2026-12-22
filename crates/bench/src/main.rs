@@ -115,6 +115,17 @@
 //!       queues, so the retry is the admission. The replay's bounds apply,
 //!       with 300 s of waiting in all; `--retry-max 0` turns it off. Its times
 //!       run from its first send, and the run records each request refused.
+//!   `structured --endpoint <url> [--label <run>] [--repeats 3] [--neighbours 3] [--neighbour-tokens 256]
+//!             [--answer-tokens 512] [--entry-gap 1.5] [--metrics <url>|off] [--out <structured.json>]
+//!             [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]`
+//!       The structured output acceptance scenario (GitHub #1005, spec #997)
+//!       against a running server: the same JSON answer free and under a
+//!       `json_schema`, and a tool call free and `strict`, each alone and
+//!       beside free chat streams. Prints tokens per second, the held cell's
+//!       over its free twin's, the misses the grammar repaired and the drafts
+//!       the server kept, under the drafter the server reports; one run is one
+//!       server start. A model that serves neither held kind: no figure, exit
+//!       3. Exit 1 void. An error detector, not a gate.
 //!   `record  --listen <proxy> --target <engine-url> --out <load>-trace.jsonl
 //!             [--class <policy>]`
 //!       The capture proxy (spec 03): accepts OpenAI chat-completions from a
@@ -344,6 +355,7 @@ fn main() -> ExitCode {
         Some("small-card") => cmd_small_card(&args[1..]),
         Some("round-arms") => cmd_round_arms(&args[1..]),
         Some("overtake") => cmd_overtake(&args[1..]),
+        Some("structured") => cmd_structured(&args[1..]),
         Some("expert-cache") => cmd_expert_cache(&args[1..]),
         Some("qwen4") => cmd_qwen4(&args[1..]),
         Some("qwen4-compare") => cmd_qwen4_compare(&args[1..]),
@@ -420,6 +432,9 @@ fn usage() -> String {
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
+  ignis-bench structured --endpoint <url> [--label <run>] [--repeats 3] [--neighbours 3] [--neighbour-tokens 256]
+                         [--answer-tokens 512] [--entry-gap 1.5] [--metrics <url>|off] [--out <structured.json>]
+                         [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
   ignis-bench g2 --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
   ignis-bench g3 --endpoint <url> --artifact <artifact.ninfer> [--label ignis] [--profile <text>]
                  [--session <id>] [--corpus <bank.ids>] [--out <record.json>]
@@ -1934,6 +1949,75 @@ fn cmd_overtake(args: &[String]) -> ExitCode {
     }
 }
 
+/// The `structured` flags as options: `--endpoint` and nothing else is required.
+fn structured_options(args: &[String]) -> Result<ignis_bench::structured::Options, String> {
+    use ignis_bench::structured::Options;
+    let mut o = Options::new(require(args, "endpoint")?);
+    let count = |key: &str, min: usize| -> Result<Option<usize>, String> {
+        match opt(args, key) {
+            None => Ok(None),
+            Some(v) => v.parse::<usize>().ok().filter(|&n| n >= min).map(Some).ok_or_else(|| format!("--{key} {v}: not a whole number of {min} or more")),
+        }
+    };
+    o.label = opt(args, "label");
+    o.metrics = opt(args, "metrics");
+    if let Some(n) = count("repeats", 1)? {
+        o.repeats = n;
+    }
+    if let Some(n) = count("neighbours", 0)? {
+        o.neighbours = n;
+    }
+    if let Some(n) = count("neighbour-tokens", 2)? {
+        o.neighbour_tokens = n as u32;
+    }
+    if let Some(n) = count("answer-tokens", 2)? {
+        o.answer_tokens = n as u32;
+    }
+    if let Some(v) = opt(args, "entry-gap") {
+        o.entry_gap = v
+            .parse::<f64>()
+            .ok()
+            .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
+            .ok_or_else(|| format!("--entry-gap {v}: not a number of seconds"))?;
+    }
+    o.retry = retry_bounds(args, o.retry)?;
+    Ok(o)
+}
+
+/// `structured` (GitHub #1005): the structured output scenario against a
+/// running server, its table on stdout, exit 1 when it is void and 3 when the
+/// model serves no held kind.
+fn cmd_structured(args: &[String]) -> ExitCode {
+    use ignis_bench::structured;
+    let opts = match structured_options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    match structured::run(&opts) {
+        Ok(report) => {
+            print!("{}", structured::render(&report));
+            if let Some(path) = opt(args, "out") {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => match std::fs::write(&path, json + "\n") {
+                        Ok(()) => eprintln!("wrote {path}"),
+                        Err(e) => eprintln!("error: {path}: {e}"),
+                    },
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            ExitCode::from(report.exit_code())
+        }
+        Err(e) => {
+            eprintln!("error: the scenario is void: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `ttft-pool`: one engine's TTFT records from independent launches, pooled
 /// into the one record `g2` compares ([`ttft::pool_launches`]).
 fn cmd_ttft_pool(args: &[String]) -> ExitCode {
@@ -3121,7 +3205,7 @@ mod tests {
     fn the_usage_text_names_every_subcommand_before_its_flags() {
         let text = usage();
         for name in [
-            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "expert-cache", "qwen4", "g2", "g3",
+            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "structured", "expert-cache", "qwen4", "g2", "g3",
             "g3-gate", "g4", "g4-gate", "g5", "g5-gate", "g5-equivalence",
             "decisions",
         ] {
@@ -3206,6 +3290,21 @@ mod tests {
             assert!(overtake_options(&argv(&args)).is_err(), "{bad:?}");
         }
         assert!(overtake_options(&argv(&[])).is_err());
+    }
+
+    #[test]
+    fn the_structured_flags_become_its_options() {
+        let o = structured_options(&argv(&["--endpoint", "http://h:1", "--label", "mtp", "--repeats", "5", "--neighbours", "0", "--entry-gap", "0.5", "--metrics", "off"])).unwrap();
+        assert_eq!((o.endpoint.as_str(), o.label.as_deref(), o.repeats, o.neighbours), ("http://h:1", Some("mtp"), 5, 0));
+        assert_eq!((o.entry_gap, o.metrics.as_deref()), (std::time::Duration::from_millis(500), Some("off")));
+        let defaults = structured_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
+        assert_eq!((defaults.label, defaults.repeats, defaults.neighbours), (None, 3, 3));
+        for bad in [&["--repeats", "0"][..], &["--neighbours", "x"], &["--answer-tokens", "1"], &["--entry-gap", "-1"]] {
+            let mut args = vec!["--endpoint", "http://h:1"];
+            args.extend_from_slice(bad);
+            assert!(structured_options(&argv(&args)).is_err(), "{bad:?}");
+        }
+        assert!(structured_options(&argv(&[])).is_err());
     }
 
     #[test]

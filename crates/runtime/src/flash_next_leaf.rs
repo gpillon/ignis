@@ -412,7 +412,7 @@ impl FlashNextLeaf {
         tokens: &[TokenId],
     ) -> Result<(), String> {
         let start = sequence.seq.stats().position as u32;
-        self.run_prefill_span(model, sequence, tokens, start, 0, None, false, DecodeParams::default(), &[], None, None, None)
+        self.run_prefill_span(model, sequence, tokens, start, 0, None, false, false, DecodeParams::default(), &[], None, None, None)
             .map(|_| ())
             .map_err(|(_, e)| e)
     }
@@ -613,6 +613,7 @@ impl FlashNextLeaf {
         drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
+        keeps_scores: bool,
         params: DecodeParams,
         permitted: &[TokenId],
         redirect: Option<&mut DrawRedirect<'_>>,
@@ -628,6 +629,7 @@ impl FlashNextLeaf {
             drafter_floor,
             next_prompt_token,
             keeps_draw,
+            keeps_scores,
             params,
             permitted,
             redirect,
@@ -649,6 +651,7 @@ impl FlashNextLeaf {
         drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
+        keeps_scores: bool,
         params: DecodeParams,
         permitted: &[TokenId],
         mut redirect: Option<&mut DrawRedirect<'_>>,
@@ -683,13 +686,18 @@ impl FlashNextLeaf {
             // the next prompt token.
             next_prompt_token,
             keeps_draw,
+            // GitHub #1006: a held request's last span keeps its draw's scores for a repair.
+            keeps_scores,
             next_span,
             // GitHub #974: a chunk below the floor keeps nothing for a DFlash2
             // drafter, so the program may run it as a graph.
             u64::from(drafter_floor),
-            sampling_params(params),
-            &permitted,
-            step_redirect(redirect.as_deref(), &stop_ids),
+            step::LaneDraw {
+                sampling: sampling_params(params),
+                permitted: &permitted,
+                redirect: step_redirect(redirect.as_deref(), &stop_ids),
+                permitted_temperature: params.permitted_temperature,
+            },
             &mut fill,
             span,
             None,
@@ -1066,8 +1074,7 @@ impl StepLeaf for FlashNextLeaf {
         drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
-        // #581: Flash-Next repairs nothing, so its draws keep no scores.
-        _keeps_scores: bool,
+        keeps_scores: bool,
         params: DecodeParams,
         permitted: &[TokenId],
         redirect: Option<&mut DrawRedirect<'_>>,
@@ -1085,6 +1092,7 @@ impl StepLeaf for FlashNextLeaf {
             drafter_floor,
             next_prompt_token,
             keeps_draw,
+            keeps_scores,
             params,
             permitted,
             redirect,
@@ -1106,8 +1114,7 @@ impl StepLeaf for FlashNextLeaf {
         drafter_floor: u32,
         next_prompt_token: Option<TokenId>,
         keeps_draw: bool,
-        // #581: Flash-Next repairs nothing, so its draws keep no scores.
-        _keeps_scores: bool,
+        keeps_scores: bool,
         params: DecodeParams,
         permitted: &[TokenId],
         redirect: Option<&mut DrawRedirect<'_>>,
@@ -1138,6 +1145,7 @@ impl StepLeaf for FlashNextLeaf {
             drafter_floor,
             next_prompt_token,
             keeps_draw,
+            keeps_scores,
             params,
             permitted,
             redirect,
@@ -1148,6 +1156,21 @@ impl StepLeaf for FlashNextLeaf {
 
     fn pending_token(&self, sequence: &Self::Sequence) -> Option<TokenId> {
         sequence.seq.pending_token().map(|token| token as TokenId)
+    }
+
+    // GitHub #1006 (spec #997): the program keeps a prefill's and a plain
+    // round's draw's scores, as the 27B's does; a verify round's not yet
+    // (#994), and no host cut runs here, so a held lane's rounds are plain.
+    fn repair(
+        &self,
+        model: &Self::Model,
+        sequence: &mut Self::Sequence,
+        params: DecodeParams,
+        permitted: &ignis_core::constrained::PermittedMask,
+    ) -> Result<TokenId, i32> {
+        step::repair_program(&model.model, &model.pool, &mut sequence.seq, sampling_params(params), permitted)
+            .map(|token| token as TokenId)
+            .map_err(|e| leaf_error("repair", e))
     }
 
     fn decode(
@@ -1220,6 +1243,7 @@ impl StepLeaf for FlashNextLeaf {
                     stop_ids: stops,
                     close_id: close_id(lane.reasoning_close),
                 },
+                permitted_temperature: lane.params.permitted_temperature,
             })
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();

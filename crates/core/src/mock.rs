@@ -49,6 +49,8 @@ struct Inner {
     /// Run lengths to commit per decode round (P5-06, GitHub #154), cycled
     /// per request; empty is today's round of one.
     run_lengths: Vec<u32>,
+    /// GitHub #1006: a backend with no host cut (`without_host_cut`).
+    no_host_cut: bool,
     /// Decode rounds served so far, per request (indexes `run_lengths`).
     rounds: HashMap<RequestId, usize>,
     /// The generation steps whose token is EOS (`eos_after`), per request.
@@ -630,6 +632,17 @@ impl MockCompute {
         mock
     }
 
+    /// A mock that answers as a leaf with **no host cut** (GitHub #1006):
+    /// Qwen4-35B-A3B's, which repairs a prefill's or a plain round's draw
+    /// but cuts no verify run until #994. [`Compute::decode_step_cut`] is
+    /// then [`Compute::decode_step`], and a round with a checked lane, or a
+    /// lane handed a set, is a plain round for every lane in it, one token a
+    /// lane and no drafts, as `FlashNextLeaf::decode` runs it.
+    pub fn without_host_cut(self) -> Self {
+        self.inner.lock().unwrap().no_host_cut = true;
+        self
+    }
+
     /// A mock whose KV-RAM blobs are placed first-fit in one arena of
     /// `capacity_bytes` (GitHub #213), the way the leaf's pinned arena
     /// places them.
@@ -1067,6 +1080,12 @@ impl MockCompute {
         let mut g = self.inner.lock().unwrap();
         g.decode_batches.push(jobs.to_vec());
         g.calls.push(MockCall::Decode(jobs.iter().map(|job| job.request).collect()));
+        // GitHub #1006: a leaf with no host cut runs a round with a checked
+        // lane, or a set, plain for every lane in it.
+        if g.no_host_cut {
+            cut = None;
+        }
+        let plain = g.no_host_cut && jobs.iter().any(|job| job.checked || job.permitted.is_some());
         // GitHub #590: the lanes whose commit the host cuts -- checked, handed
         // no set, on a mock that commits runs.
         let host_cut: Vec<bool> = jobs
@@ -1083,7 +1102,7 @@ impl MockCompute {
                 // is the budget, and the scheduler owns it).
                 if let Some(emitted) = g.pending.remove(&job.request) {
                     if let Some(permitted) = &job.permitted {
-                        let next = Self::draw(self.seed, &mut g, job.request, permitted);
+                        let next = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                         g.pending.insert(job.request, next);
                     }
                     *g.generated.entry(job.request).or_insert(0) += 1;
@@ -1109,7 +1128,7 @@ impl MockCompute {
                 // GitHub #590: unless the host cuts its commit.
                 let length = match (&job.permitted, g.run_lengths.len()) {
                     (Some(_), _) | (None, 0) => 1,
-                    (None, _) if job.checked && !host_cut[index] => 1,
+                    (None, _) if plain || (job.checked && !host_cut[index]) => 1,
                     (None, n) => g.run_lengths[round % n],
                 };
                 // An explicit stop_after overrides the learned limit; an
@@ -1203,7 +1222,7 @@ impl MockCompute {
                 }
                 if let Some(permitted) = &job.permitted {
                     if committed > 0 && finish.is_none() {
-                        let next = Self::draw(self.seed, &mut g, job.request, permitted);
+                        let next = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                         g.pending.insert(job.request, next);
                     }
                 }
@@ -1222,7 +1241,7 @@ impl MockCompute {
                     tokens: run,
                     finish,
                     probabilities: Vec::new(),
-                    spec: (!g.run_lengths.is_empty() && (!job.checked || host_cut[index]))
+                    spec: (!g.run_lengths.is_empty() && !plain && (!job.checked || host_cut[index]))
                         .then(|| SpecCounters::round(length - 1, committed - 1)),
                     reasoning_redirected: redirected,
                     pending: None,
@@ -1334,7 +1353,7 @@ impl Compute for MockCompute {
             // GitHub #242: a prefill *draws*, and a run's first token is
             // the one it draws.
             if let Some(permitted) = &job.permitted {
-                let draw = Self::draw(self.seed, &mut g, job.request, permitted);
+                let draw = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                 g.pending.insert(job.request, draw);
                 emitted[index] = Some(DecodeOutcome::constrained_run(vec![draw.token], vec![draw.probability]));
                 continue;
@@ -2027,11 +2046,18 @@ impl MockCompute {
     /// set of **one** does report exactly 1, which is not a courtesy but the
     /// arithmetic: a softmax over one logit is 1, and a forced literal
     /// therefore adds nothing to an answer's uncertainty.
+    ///
+    /// GitHub #1004: read at `temperature`, the drawn token's share is that
+    /// of a set whose other tokens split the rest evenly, each logit divided
+    /// by it: lower above 1, higher below, 1 for a set of one whatever it
+    /// is. At exactly 1 it is the share above, bit for bit, and the token is
+    /// the same at every temperature, as the leaf's greedy draw is.
     fn draw(
         seed: u64,
         state: &mut Inner,
         request: RequestId,
         permitted: &[TokenId],
+        temperature: f32,
     ) -> crate::constrained::Draw {
         let step = {
             let drawn = state.drawn.entry(request).or_insert(0);
@@ -2045,6 +2071,15 @@ impl MockCompute {
             1 => 1.0,
             // 0.50 ..= 0.999, well clear of both ends.
             _ => 0.5 + (mixed % 500) as f32 / 1000.0,
+        };
+        let probability = match temperature == 1.0 || permitted.len() == 1 {
+            true => probability,
+            false => {
+                let others = (permitted.len() - 1) as f64;
+                let own = f64::from(probability).powf(1.0 / f64::from(temperature));
+                let rest = others * ((1.0 - f64::from(probability)) / others).powf(1.0 / f64::from(temperature));
+                (own / (own + rest)) as f32
+            }
         };
         crate::constrained::Draw { token, probability }
     }

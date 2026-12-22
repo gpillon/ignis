@@ -63,6 +63,10 @@ pub struct ActiveModel {
     /// way to serving a prompt of 132. Empty on a provider with no real
     /// tokenizer, and `/v1/decide` refuses rather than guessing.
     pub alphabet: Arc<ignis_core::decision::AnswerAlphabet>,
+    /// The temperature `/v1/decide` reads this model's answers at (GitHub
+    /// #1004): the load's `model.decision_temperature`, its own family's.
+    /// 1, the model's own, unless the load said otherwise.
+    pub decision_temperature: f64,
     /// Acquires and prepares a request's images before admission (GitHub
     /// #179); `None` on a load without `--vision-enabled`.
     pub media: Option<Arc<MediaAcquirer>>,
@@ -142,6 +146,7 @@ impl ActiveModel {
             calibration: ignis_core::pointing::calibration(engine.artifact()),
             locate: ignis_core::locate::calibration(engine.artifact()),
             alphabet: Arc::new(template.answer_alphabet()),
+            decision_temperature: 1.0,
             runner: Runner::Text(engine),
             template,
             family: ModelFamily::Qwen38_27b,
@@ -162,6 +167,7 @@ impl ActiveModel {
             calibration: None,
             locate: None,
             alphabet: Arc::new(template.answer_alphabet()),
+            decision_temperature: 1.0,
             runner: Runner::Image(image),
             template,
             family: ModelFamily::QwenImage21,
@@ -248,6 +254,13 @@ impl ActiveModel {
     /// Serve `family` (see [`ActiveModel::family`]).
     pub fn with_family(mut self, family: ModelFamily) -> Self {
         self.family = family;
+        self
+    }
+
+    /// Read `/v1/decide`'s answers at `temperature` (see
+    /// [`ActiveModel::decision_temperature`]).
+    pub fn with_decision_temperature(mut self, temperature: f64) -> Self {
+        self.decision_temperature = temperature;
         self
     }
 
