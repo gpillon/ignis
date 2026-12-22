@@ -22,33 +22,40 @@ and decodes zero tokens**: 36.5 ms at the median in the measured run.
 each option a single-token label, runs the prompt, and normalizes the
 probability of the labels at the last position. The top probability comes back
 as `confidence`, and the share of the full next-token distribution that the
-declared options hold is the **answer mass**, exported as a histogram. A low
-mass means the model wanted to say something else, the one failure nothing in
-the answer itself can show.
+declared options hold is the **answer mass**, exported as a histogram; the
+undetermined option below, where a readout carries it, counts among them. A
+low mass means the model wanted to say something else, the one failure
+nothing in the answer itself can show.
 
 From 0.12.2 a readout also says when the evidence does not settle the
 question. It carries one more option standing for just that, `hidden` unless
 it is asked otherwise: the option takes its share and never wins, so the
 declared options' probabilities sum to less than 1 and the answer says how
 much went to it; under `answer` it may win, and a `choice` then chooses none;
-`off` is the decision without it, byte for byte, as it was served before
+`off` is the decision without it, byte for byte, as it was served before. A
+`number`, `scalar`, `point` or `box` offers it as "no value" at its first
+step: its share is the answer's
+`undetermined`, and under `answer` the value may be `null`, while a count of
+things that are not there stays 0
 ([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
 
 A readout is the model's answer before it has reasoned. From 0.12.2 a
 decision can reason first: asked with a `reasoning_effort`, the model writes a
 bounded reasoning, about a hundred and twenty tokens on Qwen4-35B-A3B and two
-hundred on the 27B, and the answer is then read from the logits as before,
-never parsed from the text. On the entailment set it took the 27B from 17
-right of 20 to 19, and Qwen4-35B-A3B from 18 to 20
-([reasoning before the answer](../api/decide.md#reasoning-before-the-answer)).
+hundred and twenty on the 27B, and the answer is then read from the logits as
+before, never parsed from the text. On the entailment set, under
+`"undetermined": "off"`, it took the 27B from 17 right of 20 to 19, and
+Qwen4-35B-A3B from 18 to all 20 on its NVFP4 file
+([reasoning before the answer](../api/decide.md#reasoning-before-the-answer),
+[the measurement](../../findings/2026-12-22-a-reasoned-decision-on-the-entailment-set.md)).
 
 `number`, `point` and `box` generate one constrained digit per step with the
 prefix forced (`{"x":` then three digits), so they cost a prefill plus a round
-per digit after the first, which the prefill draws. `locate` finds a line in a log, an item in a list or a sentence in a
-text without generating: calibrated attention heads at the end of the prompt
-narrow the text to a few candidates and a labelled `choice` decides. A log is
-first folded into templates plus values, so nothing near its length is
-prefilled.
+per digit after the first, which the prefill draws. `locate` finds a line in a
+log, an item in a list or a sentence in a text without generating: calibrated
+attention heads at the end of the prompt narrow the text to a few candidates
+and a labelled `choice` decides. A log is first folded into templates plus
+values, so nothing near its length is prefilled.
 
 `POST /v1/decide` and `POST /v1/systemone` are the same handler, and the
 errors follow System One's own table; only `model` must be left out or name
@@ -70,6 +77,7 @@ cutting ahead of them. The request and response are in [Decisions](../api/decide
 | `locate` on logs of 100K, 200K and about 1M tokens: 21 of 23 (91.3%) against a floor of 85% registered in advance; median 2.6 s, p90 6.2 s | one cluster capture | [Zero-decode locate, very long logs and prose](../../findings/2026-09-28-zero-decode-locate-very-long-logs-and-prose.md) |
 | `locate` on prose: 88.0% overall, but 7 of 12 (58.3%) at 1M tokens, which failed its per-group floor | same | same |
 | On Qwen4-35B-A3B, from 0.12.2: 128 (trellis file) and 130 (NVFP4 file) of the 144 authored decisions right against the 27B's 139, the mass above 0.9995 on 142 and 136 of them, 33 to 42 ms a decision, 27 of 27 numbers read | served endpoint, RTX 5090, both files | [Qwen4-35B-A3B answers `/v1/decide`](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md) |
+| Answers at 0.9 or more and wrong, read under `hidden`: Qwen4-35B-A3B 8 of 121 (NVFP4 file) and 10 of 130 (trellis file), 2 of 75 and 2 of 103 at a temperature of 2.5; the 27B none of 106, and none of 118 at 0.75; the options' order turns 17 to 33 of Qwen4-35B-A3B's 144 answers and 2 to 7 of the 27B's | 144 authored decisions, served endpoint with its defaults, RTX 5090 | [What each model's confidence is worth](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md) |
 
 :::caution[What these numbers are not]
 The 36.5 ms is one short prompt, serial, with no prefix reuse. The 144 rows
@@ -89,7 +97,7 @@ the stronger evidence.
   JSON Pointer for `locate`.
 - **In the response**: `confidence` and `ranking`; for `locate` also `found`,
   `segment`, `value` and `pointers`. `usage.output_tokens` is 0 for the three
-  logit readouts.
+  logit readouts unless they reason first (`reasoning_effort`).
 - **Metrics**: `ignis_decisions_total` (by primitive),
   `ignis_decision_answer_mass` and `ignis_locates_total`, in the
   [metrics](../reference/metrics.md).

@@ -16,6 +16,11 @@
 //! windows, each prefilled once with its baseline (about a minute each), the
 //! question claiming what each baseline kept.
 //!
+//! GitHub #1003: the same questions asked with a `reasoning_effort` reason
+//! before their last labelled `choice` and are held to the same answers; the
+//! reasoning is sampled from the seed the server gives every request
+//! ([`SEED`]), so a run is a reading of one draw.
+//!
 //! Explicit GPU profile (ADR 0006, GitHub #38):
 //! `cargo test -p ignis-server --features cuda --test locate_shortlist_gpu -- --ignored --nocapture`.
 
@@ -40,6 +45,9 @@ use ignis_server::telemetry::SystemClock;
 
 fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
+
+/// The seed every reasoning is sampled from (`Server::with_seedless_seed`).
+const SEED: u64 = 1003;
 
 /// A live server over the real GPU-backed scheduler, text only, at the
 /// context `make start` serves; the router is dropped before the model
@@ -84,7 +92,8 @@ fn harness() -> Option<Harness> {
     };
     let (engine, driver) = Engine::with_clock_and_driver(Box::new(scheduler), Arc::new(SystemClock));
     let provider = ignis_server::artifact_template::ArtifactTemplateProvider::new(frontend);
-    let server = Server::new(engine, Box::new(provider)).with_request_timeout(Duration::from_secs(900));
+    let server =
+        Server::new(engine, Box::new(provider)).with_request_timeout(Duration::from_secs(900)).with_seedless_seed(SEED);
     assert!(server.active().locate.is_some(), "the served artifact is calibrated for locate");
     Some(Harness { app: Some(server.app()), driver: Some(driver) })
 }
@@ -180,6 +189,23 @@ fn judge(id: &str, answer: &JsonValue, target: Option<usize>) {
 #[ignore = "GPU profile: loads the served artifact"]
 async fn the_defaults_name_every_target_and_flag_every_absent_question() {
     let Some(harness) = harness() else { return };
+    ask_the_fixture(&harness, None).await;
+}
+
+/// GitHub #1003: asked with an effort, each state's `locate`s reason before
+/// their last labelled `choice` — the reasoning's tokens in the usage, its
+/// text in each answer — and name every target and flag every absent
+/// question as they do without one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "GPU profile: loads the served artifact"]
+async fn asked_with_an_effort_the_last_choice_reasons_and_names_every_target() {
+    let Some(harness) = harness() else { return };
+    ask_the_fixture(&harness, Some("medium")).await;
+}
+
+/// The fixture's three states, each one request of its questions, at
+/// `effort` when one is given, every answer judged.
+async fn ask_the_fixture(harness: &Harness, effort: Option<&str>) {
     let fixture: JsonValue =
         serde_json::from_str(include_str!("fixtures/locate/shortlist.json")).expect("the fixture parses");
     let prose: Vec<String> =
@@ -199,8 +225,13 @@ async fn the_defaults_name_every_target_and_flag_every_absent_question() {
             .iter()
             .map(|q| (q["id"].as_str().unwrap().to_owned(), json!({"type": "locate", "instructions": q["instruction"]})))
             .collect();
+        let mut body = json!({"state": state, "questions": asked});
+        if let Some(effort) = effort {
+            body["reasoning_effort"] = json!(effort);
+            body["include_reasoning"] = json!(true);
+        }
         let started = Instant::now();
-        let (status, response) = decide(harness.app(), json!({"state": state, "questions": asked}).to_string()).await;
+        let (status, response) = decide(harness.app(), body.to_string()).await;
         assert_eq!(status, 200, "{name}: {response}");
         println!("{name}: {:.1} s, {}", started.elapsed().as_secs_f64(), response["usage"]);
         for question in questions {
@@ -210,8 +241,11 @@ async fn the_defaults_name_every_target_and_flag_every_absent_question() {
             assert_eq!((answer["kind"].as_str(), answer["compression"].as_str()), (Some(kind), Some(compression)), "{id}: {answer}");
             let target = question["target"].as_str().map(|needle| target_of(&segments, needle));
             judge(id, answer, target);
+            assert_eq!(answer["reasoning_content"].is_string(), effort.is_some(), "{id}: {answer}");
         }
-        assert_eq!(response["usage"]["output_tokens"], 0, "{name}: nothing generated");
+        let reasoned = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0);
+        assert_eq!(response["usage"]["output_tokens"], reasoned, "{name}: nothing generated but a reasoning");
+        assert_eq!(reasoned > 0, effort.is_some(), "{name}: {}", response["usage"]);
     }
 }
 

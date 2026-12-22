@@ -39,6 +39,23 @@
 //! its box, centre and chain. `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` dumps the
 //! NVFP4 file.
 //!
+//! **The study's knobs** (GitHub #993, do the heads point):
+//! `IGNIS_POINT_KINDS=point,box` dumps each scene's `box` question too, under
+//! `box_system(3)` and its forced `{"x0":`, its chain four coordinates
+//! (`x0`, `y0`, `x1`, `y1`), in `<stem>-box.json`; the image is encoded once
+//! for both. `IGNIS_POINT_REASONING=<effort>` (`low`, `high` or `xhigh`, the
+//! efforts Qwen4-35B-A3B takes) renders the question with thinking on, lets
+//! the model write its reasoning greedily from an untapped prefill, closes it
+//! -- by the model's own `</think>`, or at `IGNIS_POINT_REASONING_BUDGET`
+//! tokens (default 512) by the close the server forces at a thinking budget
+//! -- and taps the prompt that ends after that close and the forced opening,
+//! prefilled whole: the heads and the chain read after a reasoning (stem
+//! `-reasoned-<effort>`, each row the reasoning's text and length).
+//! `IGNIS_POINT_SKIP=<n>` starts at the set's scene `n` (stem `-from<n>`),
+//! so that a set is dumped in parts that each hold the card a short while.
+//! The dumps are written scene by scene, their `.json` rewritten after each,
+//! so a part cut short keeps the scenes it finished.
+//!
 //! Nothing is asserted about where the heads point; what is asserted is the
 //! measurement: the image's span from two sources, every head scored.
 //!
@@ -51,10 +68,14 @@
 #[path = "support/locate_tap.rs"]
 mod locate_tap;
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use ignis_artifact::vision::VisionProcessor;
-use ignis_artifact::{qwen4_chat, ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
+use ignis_artifact::{
+    qwen4_chat, ChatFormat, ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader,
+    ReasoningEffort, Role,
+};
 use ignis_core::compute::ModelFamily;
 use ignis_core::flash_next::{
     qwen4_test_artifact, qwen4_test_experts_nvfp4, qwen4_test_options, DeferredRows, EngineOptions, FlashNextEngine,
@@ -65,7 +86,7 @@ use ignis_core::step::{MultimodalPrefill, SpanMediaColumns};
 use ignis_core::vision::Multimodal;
 use ignis_core::{gpu_profile, KvFormat, Vision, VisionResidency};
 use ignis_server::decide::OrderedValue;
-use ignis_server::numbers::point_system;
+use ignis_server::numbers::{box_system, point_system, Layout, BOX_LAYOUT, POINT_LAYOUT};
 use ignis_server::runtime::EngineShape;
 use serde::Deserialize;
 
@@ -75,8 +96,72 @@ use locate_tap::f32_to_f16;
 const MAX_CONTEXT: u32 = 20_480;
 /// The served load's chunk on the RTX 5090 (#990's runs: `chunk=2048`).
 const DEFAULT_PREFILL_CHUNK: u32 = 2048;
+/// The served load's context on the RTX 5090 (the `rtx5090` profile's), which
+/// sizes the prefill scratch a 4,096 px scene's image encodes in (GitHub
+/// #993); a sequence takes its pages whole, one such context.
+const ENGINE_CONTEXT: u32 = 1 << 20;
 const DIGITS: usize = 3;
 const DEFAULT_INSTRUCTION: &str = "click the blue button";
+/// The most tokens a reasoning may take before it is closed, unless
+/// `IGNIS_POINT_REASONING_BUDGET` says otherwise: a short reasoning, about
+/// five times what Qwen4-35B-A3B reasoned a decision in (#991).
+const DEFAULT_REASONING_BUDGET: usize = 512;
+
+/// What a dump's prompt asks (GitHub #993): a `point`, or a `box` under its
+/// own system text and forced opening, its chain four coordinates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Point,
+    Box,
+}
+
+impl Ask {
+    fn parse(name: &str) -> Self {
+        match name {
+            "point" => Self::Point,
+            "box" => Self::Box,
+            other => panic!("IGNIS_POINT_KINDS takes point and box, not {other:?}"),
+        }
+    }
+
+    fn system(self) -> String {
+        match self {
+            Self::Point => point_system(DIGITS as u32),
+            Self::Box => box_system(DIGITS as u32),
+        }
+    }
+
+    /// The endpoint's own layout: the first axis's literal is the forced
+    /// opening, every other one is forced between the coordinates.
+    fn layout(self) -> Layout {
+        match self {
+            Self::Point => POINT_LAYOUT,
+            Self::Box => BOX_LAYOUT,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Point => "",
+            Self::Box => "-box",
+        }
+    }
+}
+
+/// A reasoning written before the answer is read: the effort the question
+/// is rendered at, and the most tokens it may take before it is closed.
+struct Reasoning {
+    effort: ReasoningEffort,
+    budget: usize,
+}
+
+/// One kind's two dumps (`read`, `every`), written scene by scene.
+struct Dump {
+    stem: String,
+    bins: [std::fs::File; 2],
+    rows: Vec<serde_json::Value>,
+    first_render: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -175,6 +260,82 @@ fn chain_digits(
     (value, first_p, logits)
 }
 
+/// The chain of every axis of `layout` from `logits` (the forced opening's
+/// last position): each coordinate's digits as [`chain_digits`] reads
+/// them, the literal between two coordinates forced a token at a time. The
+/// values, and each one's first digit's probability among the ten.
+fn chain_axes(
+    engine: &FlashNextEngine,
+    seq: &mut ignis_core::seq::Seq<'_>,
+    context: &mut ignis_core::ngram::NgramContext,
+    mut logits: Vec<f32>,
+    digit_slots: &[u32],
+    literals: &[Vec<u32>],
+    what: &str,
+) -> (Vec<i64>, Vec<f64>) {
+    let (mut values, mut first_p) = (Vec::new(), Vec::new());
+    for (axis, literal) in literals.iter().enumerate() {
+        if axis > 0 {
+            for &token in literal {
+                logits = engine
+                    .span_at(seq, context, &[token], DeferredRows::default())
+                    .unwrap_or_else(|e| panic!("{what}: force axis {axis}'s literal: {e}"));
+            }
+        }
+        let (value, p, next) = chain_digits(engine, seq, context, logits, digit_slots, what);
+        values.push(value);
+        first_p.push(p);
+        logits = next;
+    }
+    (values, first_p)
+}
+
+/// The model's reasoning after `tokens`, a prompt rendered with thinking on
+/// (it ends in `<think>`), prefilled without the tap's scores and drawn
+/// greedily a token at a time, then closed: by the model's own `</think>`
+/// (`think_end`), or once it has written `budget` tokens by `close`, the
+/// server's forced close at a thinking budget, which ends in `</think>`.
+/// The tokens to append (the reasoning and its close), how many the model
+/// wrote, and whether the budget closed it.
+fn reason(
+    engine: &FlashNextEngine,
+    tokens: &[u32],
+    prefill: MultimodalPrefill<'_>,
+    think_end: u32,
+    close: &[u32],
+    budget: usize,
+    what: &str,
+) -> (Vec<u32>, usize, bool) {
+    // `tapped_prompt` is the one prefill of a multimodal prompt that hands
+    // back only its last position's logits; the tap scores one key there.
+    let last = tokens.len() as u64 - 1;
+    let (standing, _) = engine
+        .tapped_prompt(tokens, Some(prefill), &ScoreTap::qwen4(last, last..last + 1))
+        .unwrap_or_else(|e| panic!("{what}: the reasoning's prefill: {e}"));
+    let (mut seq, mut context, mut logits) = (standing.seq, standing.context, standing.logits);
+    let mut written = Vec::new();
+    loop {
+        let next = logits
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |best, (id, &v)| if v > best.1 { (id, v) } else { best })
+            .0 as u32;
+        if next == think_end {
+            let count = written.len();
+            written.push(think_end);
+            return (written, count, false);
+        }
+        if written.len() == budget {
+            written.extend_from_slice(close);
+            return (written, budget, true);
+        }
+        written.push(next);
+        logits = engine
+            .span_at(&mut seq, &mut context, &[next], DeferredRows::default())
+            .unwrap_or_else(|e| panic!("{what}: reasoning token {}: {e}", written.len()));
+    }
+}
+
 fn f16_le(scores: &[f32], what: &str) -> Vec<u8> {
     assert!(scores.iter().all(|s| !s.is_nan()), "{what}: a layer never scored");
     scores.iter().flat_map(|&s| f32_to_f16(s).to_le_bytes()).collect()
@@ -207,7 +368,20 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
     let limit = std::env::var("IGNIS_POINT_LIMIT")
         .ok()
         .map(|v| v.parse::<usize>().unwrap_or_else(|e| panic!("IGNIS_POINT_LIMIT: {e}")));
-    let scenes: Vec<&Scene> = manifest.scenes.iter().take(limit.unwrap_or(usize::MAX)).collect();
+    let skip = std::env::var("IGNIS_POINT_SKIP")
+        .map(|v| v.parse::<usize>().unwrap_or_else(|e| panic!("IGNIS_POINT_SKIP={v}: {e}")))
+        .unwrap_or(0);
+    let scenes: Vec<&Scene> = manifest.scenes.iter().skip(skip).take(limit.unwrap_or(usize::MAX)).collect();
+    assert!(!scenes.is_empty(), "no scene of {} from {skip} on", dir.display());
+    let asks: Vec<Ask> = std::env::var("IGNIS_POINT_KINDS")
+        .map(|v| v.split(',').map(Ask::parse).collect())
+        .unwrap_or_else(|_| vec![Ask::Point]);
+    let reasoning = std::env::var("IGNIS_POINT_REASONING").ok().map(|name| Reasoning {
+        effort: ReasoningEffort::parse(&name).unwrap_or_else(|| panic!("IGNIS_POINT_REASONING={name}: no such effort")),
+        budget: std::env::var("IGNIS_POINT_REASONING_BUDGET")
+            .map(|v| v.parse().unwrap_or_else(|e| panic!("IGNIS_POINT_REASONING_BUDGET={v}: {e}")))
+            .unwrap_or(DEFAULT_REASONING_BUDGET),
+    });
 
     let path = qwen4_test_artifact();
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
@@ -218,30 +392,60 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
     let geometry = ignis_artifact::flash_next::FlashNextGeometry::of(&reader).expect("the geometry");
     let layers: Vec<usize> = (0..geometry.layers).filter(|&l| geometry.is_attention_layer(l)).collect();
     assert_eq!(layers.len(), QWEN4_ATTENTION_LAYERS, "Qwen4-35B-A3B's attention layers");
-    drop(reader);
+    // The VRAM plan's staging ring of two whole layers, which the served load
+    // keeps for an image item (`runtime::flash_next_load`, GitHub #858): a
+    // 4,096 px scene's item encodes in the prefill scratch and that ring.
+    let plan = ignis_artifact::flash_next::bind_as(&reader, ModelFamily::Qwen4_35bA3b.model_id(), &geometry)
+        .unwrap_or_else(|e| panic!("bind the artifact: {e:?}"));
+    let catalog = ignis_core::residency::load::catalog(&plan.experts).unwrap_or_else(|e| panic!("the experts: {e}"));
+    let ring = ignis_core::residency::prefill_staging_ring_bytes(&catalog);
+    drop((plan, reader));
     let processor = processor(&frontend);
     let encode = |text: &str| frontend.tokenizer().encode(text).unwrap_or_else(|e| panic!("encode {text:?}: {e}"));
     let digit_slots: Vec<u32> = (0..10).map(|digit| single_id(&frontend, &digit.to_string())).collect();
     let image_pad = single_id(&frontend, "<|image_pad|>");
-    let x_prefix = encode("{\"x\":");
-    let y_literal = encode(",\"y\":");
-    let system = point_system(DIGITS as u32);
-    let render_options = || ChatRenderOptions { enable_thinking: false, ..Default::default() };
+    let think_end = match frontend.chat_format() {
+        ChatFormat::Qwen4 { think_end, .. } => think_end,
+        ChatFormat::Template => panic!("Qwen4-35B-A3B's frontend writes its own chat format"),
+    };
+    // The close the server forces on a reasoning at its thinking budget.
+    let close = encode(ignis_server::thinking::close_text(frontend.chat_format()));
+    assert_eq!(close.last(), Some(&think_end), "the forced close ends in </think>");
+    let render_options = || match &reasoning {
+        None => ChatRenderOptions { enable_thinking: false, ..Default::default() },
+        Some(reasoning) => {
+            ChatRenderOptions { enable_thinking: true, reasoning_effort: Some(reasoning.effort), ..Default::default() }
+        }
+    };
+    let effort_line = format!("Reasoning effort is set to {}.", reasoning.as_ref().map_or("off", |r| r.effort.as_str()));
 
     let experts = if qwen4_test_experts_nvfp4() { ClassSet::Nvfp4 } else { ClassSet::Trellis };
     let (prefill_dense_activations, prefill_hc_activations) =
         EngineShape::default().prompt_activations(ModelFamily::Qwen4_35bA3b, experts);
     let options = qwen4_test_options(EngineOptions {
         prefill_chunk_tokens: chunk,
-        max_context_tokens: MAX_CONTEXT,
+        max_context_tokens: ENGINE_CONTEXT,
         kv_format,
         decode_lanes: 1,
         capture_graphs: false,
-        vision: Some(vision()),
+        // The encoder sized for one item of the processor's bound, as the
+        // server's load is (`load::load_shape`): a 4,096 px scene's 16,384
+        // merged tokens, which the envelope alone does not reserve for.
+        vision: Some(vision().with_item_max_tokens(
+            u32::try_from(processor.options().max_item_tokens()).expect("an item bound is at most the envelope"),
+        )),
         prefill_dense_activations,
         prefill_hc_activations,
         ..EngineOptions::default()
     });
+    // A cache that leaves the ring its bytes, so that the load stages as the
+    // served one does (a cache of every expert stages nothing and has no ring);
+    // where an expert is read from changes no bit.
+    let options = EngineOptions {
+        expert_cache_bytes: options.expert_cache_bytes.min(catalog.total_bytes().saturating_sub(ring)),
+        planned_staging_ring_bytes: ring,
+        ..options
+    };
     let engine = match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => engine,
         Err(e) => {
@@ -251,100 +455,13 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
             unreachable!("skip_or_fail panics under the profile");
         }
     };
-    eprintln!("qwen4 attention head point: set {set_name} ({} scenes), KV {kv_name}, chunk {chunk}", scenes.len());
+    eprintln!(
+        "qwen4 attention head point: set {set_name} (scenes {skip}..{}), KV {kv_name}, chunk {chunk}, {}",
+        skip + scenes.len(),
+        effort_line
+    );
 
-    let (mut dumps, mut rows) = ([Vec::<u8>::new(), Vec::new()], Vec::new());
-    let mut grid: Option<(usize, usize)> = None;
-    let mut first_render: Option<String> = None;
-    for scene in &scenes {
-        let bytes = std::fs::read(dir.join(&scene.image)).unwrap_or_else(|e| panic!("{}: read image: {e}", scene.id));
-        let instruction = scene.instruction.as_deref().unwrap_or(DEFAULT_INSTRUCTION);
-        let messages = messages(&system, instruction);
-        // Qwen4-35B-A3B's own encoder, thinking off, then the image's
-        // placeholder expanded among its ids, as the server's template
-        // provider prepares a request's prompt.
-        let encoded = qwen4_chat::encode(frontend.tokenizer(), &messages, &[], &render_options())
-            .unwrap_or_else(|e| panic!("{}: encode: {e}", scene.id));
-        assert!(encoded.text.contains("Reasoning effort is set to off."), "{}: thinking is not off", scene.id);
-        first_render.get_or_insert(encoded.text);
-        let media = processor.prepare_media(0, &bytes).unwrap_or_else(|e| panic!("{}: prepare the image: {e}", scene.id));
-        let prepared = processor
-            .place_media(&encoded.tokens, vec![media], &[])
-            .unwrap_or_else(|e| panic!("{}: place the image: {e}", scene.id));
-        let (token_ids, mut prompt) = Multimodal::from_prepared(prepared);
-
-        // ── the image's span, from two sources ───────────────────────────
-        assert_eq!(prompt.media.len(), 1, "{}: one image", scene.id);
-        let item = prompt.media[0].clone();
-        let (begin, count) = (item.token_span.begin as usize, item.token_span.count as usize);
-        assert_eq!(item.grid.t, 1, "{}: a still image has one temporal patch", scene.id);
-        let (gh, gw) = (item.grid.h as usize / 2, item.grid.w as usize / 2);
-        assert_eq!(count, gh * gw, "{}: span {count} != merged grid {gh}x{gw}", scene.id);
-        assert!(
-            token_ids[begin..begin + count].iter().all(|&t| t == image_pad),
-            "{}: the media span holds a token that is not <|image_pad|>",
-            scene.id
-        );
-        match grid {
-            None => grid = Some((gh, gw)),
-            Some(g) => assert_eq!(g, (gh, gw), "{}: every scene of a dump shares one grid", scene.id),
-        }
-
-        // ── the forced prefix, then one armed prefill ────────────────────
-        assert!(prompt.append_text(x_prefix.len()), "{}: the prompt cannot take the forced prefix", scene.id);
-        let mut tokens = token_ids.clone();
-        tokens.extend_from_slice(&x_prefix);
-        assert!(tokens.len() + 2 * DIGITS + 16 < MAX_CONTEXT as usize, "{}: {} tokens do not fit", scene.id, tokens.len());
-        let embedding = engine.encode_media(&item).unwrap_or_else(|e| panic!("{}: encode: {e}", scene.id));
-        let scatter: Vec<i32> = (begin as i32..(begin + count) as i32).collect();
-        let prefill = MultimodalPrefill {
-            positions: &prompt.positions,
-            rope_delta: prompt.rope_delta,
-            media: Some(SpanMediaColumns { embedding: &embedding, first_column: 0, scatter_indices: &scatter }),
-            previous: None,
-        };
-        let query = tokens.len() as u64 - 1;
-        let tap = ScoreTap::qwen4(query, begin as u64..(begin + count) as u64);
-        let (standing, scores) =
-            engine.tapped_prompt(&tokens, Some(prefill), &tap).unwrap_or_else(|e| panic!("{}: the armed prefill: {e}", scene.id));
-        assert!(scores.seen.iter().all(|&s| s), "{}: a layer never scored the query", scene.id);
-        assert!(scores.every.iter().all(|s| s.is_finite()), "{}: an image key unscored", scene.id);
-        dumps[0].extend(f16_le(&scores.read, &scene.id));
-        dumps[1].extend(f16_le(&scores.every, &scene.id));
-
-        // ── the chain, continued from the same prefill ───────────────────
-        let (mut seq, mut context) = (standing.seq, standing.context);
-        let (x, x_p, logits) = chain_digits(&engine, &mut seq, &mut context, standing.logits, &digit_slots, &scene.id);
-        let mut logits = logits;
-        for &token in &y_literal {
-            logits = engine
-                .span_at(&mut seq, &mut context, &[token], DeferredRows::default())
-                .unwrap_or_else(|e| panic!("{}: force ,\"y\": {e}", scene.id));
-        }
-        let (y, y_p, _) = chain_digits(&engine, &mut seq, &mut context, logits, &digit_slots, &scene.id);
-        drop(seq);
-        eprintln!(
-            "  {} {:>7}: {} prompt tokens, chain ({x},{y}) p1 {x_p:.3}/{y_p:.3}, read {:?}",
-            scene.id,
-            scene.kind.as_deref().unwrap_or("-"),
-            tokens.len(),
-            scores.read_keys
-        );
-        rows.push(serde_json::json!({
-            "id": scene.id,
-            "kind": scene.kind,
-            "instruction": instruction,
-            "box": scene.blue_box,
-            "centre": scene.blue_centre,
-            "prompt_tokens": tokens.len(),
-            "image": [begin, count],
-            "read_keys": scores.read_keys,
-            "chain": [x, y],
-            "first_digit_p": [x_p, y_p],
-        }));
-    }
-
-    // ── the dump, one per reading ────────────────────────────────────────
+    // ── the dumps, one per kind and reading, written scene by scene ──────
     let out_dir = std::env::var("IGNIS_POINT_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("ignis-qwen4-attention-head-point"));
@@ -353,45 +470,180 @@ fn qwen4_attention_over_an_image_is_dumped_for_calibration() {
         DEFAULT_PREFILL_CHUNK => format!("{set_name}-qwen4-served-{kv_name}"),
         _ => format!("{set_name}-qwen4-served-{kv_name}-chunk{chunk}"),
     };
-    let (gh, gw) = grid.expect("at least one scene");
-    for (reading, dump) in ["read", "every"].iter().zip(&dumps) {
-        let stem = match *reading {
-            "read" => stem.clone(),
-            _ => format!("{stem}-every"),
-        };
-        let meta = serde_json::json!({
-            "set": set_name,
-            "model": "qwen4-35b-a3b",
-            "artifact": path.file_name().and_then(|n| n.to_str()),
-            "render": "served",
-            "kv": kv_name,
-            "kv_format": kv_format.as_str(),
-            "prefill_chunk": chunk,
-            "seed": manifest.seed,
-            "side": manifest.side,
-            "grid": [gh, gw],
-            "n_image": gh * gw,
-            "layers": layers,
-            "q_heads": QWEN4_Q_HEADS,
-            "dtype": "f16-le",
-            "shape": [rows.len(), QWEN4_ATTENTION_LAYERS, QWEN4_Q_HEADS, gh * gw],
-            "reading": reading,
-            "scores": match *reading {
-                "read" => "q . k / 16 over the image positions, before softmax, on the keys the attention read \
-                           (-inf on the keys its indexer did not list, past 2,051)",
-                _ => "q . k / 16 over every image position, before softmax",
-            },
-            "keys": match kv_format {
-                KvFormat::Bf16 => "the BF16 keys attention reads",
-                _ => "the rows the hq prompt route decoded for the query row, as the attention read them",
-            },
-            "verify_failures": Vec::<String>::new(),
-            "first_render": first_render,
-            "rows": rows,
-        });
-        std::fs::write(out_dir.join(format!("{stem}.bin")), dump).unwrap_or_else(|e| panic!("write the dump: {e}"));
-        std::fs::write(out_dir.join(format!("{stem}.json")), serde_json::to_string_pretty(&meta).expect("serialize"))
-            .unwrap_or_else(|e| panic!("write the dump's metadata: {e}"));
+    let reasoned = reasoning.as_ref().map_or(String::new(), |r| format!("-reasoned-{}", r.effort.as_str()));
+    let part = if skip > 0 { format!("-from{skip}") } else { String::new() };
+    let mut dumps: Vec<(Ask, Dump)> = asks
+        .iter()
+        .map(|&ask| {
+            let stem = format!("{stem}{reasoned}{}{part}", ask.suffix());
+            let bins = ["", "-every"].map(|reading| {
+                let bin = out_dir.join(format!("{stem}{reading}.bin"));
+                std::fs::File::create(&bin).unwrap_or_else(|e| panic!("create {}: {e}", bin.display()))
+            });
+            (ask, Dump { stem, bins, rows: Vec::new(), first_render: None })
+        })
+        .collect();
+    let mut grid: Option<(usize, usize)> = None;
+    for scene in &scenes {
+        let bytes = std::fs::read(dir.join(&scene.image)).unwrap_or_else(|e| panic!("{}: read image: {e}", scene.id));
+        let instruction = scene.instruction.as_deref().unwrap_or(DEFAULT_INSTRUCTION);
+        let media = processor.prepare_media(0, &bytes).unwrap_or_else(|e| panic!("{}: prepare the image: {e}", scene.id));
+        // The image is encoded once, for every kind's prompts.
+        let mut embedding = None;
+        for (ask, dump) in dumps.iter_mut() {
+            let began = std::time::Instant::now();
+            let what = format!("{}{}", scene.id, ask.suffix());
+            let messages = messages(&ask.system(), instruction);
+            // Qwen4-35B-A3B's own encoder, thinking off (or on, at the
+            // reasoning's effort), then the image's placeholder expanded
+            // among its ids, as the server's template provider prepares a
+            // request's prompt.
+            let encoded = qwen4_chat::encode(frontend.tokenizer(), &messages, &[], &render_options())
+                .unwrap_or_else(|e| panic!("{what}: encode: {e}"));
+            assert!(encoded.text.contains(&effort_line), "{what}: the prompt does not say {effort_line:?}");
+            let prepared = processor
+                .place_media(&encoded.tokens, vec![media.clone()], &[])
+                .unwrap_or_else(|e| panic!("{what}: place the image: {e}"));
+            dump.first_render.get_or_insert(encoded.text);
+            let (token_ids, mut prompt) = Multimodal::from_prepared(prepared);
+
+            // ── the image's span, from two sources ───────────────────────
+            assert_eq!(prompt.media.len(), 1, "{what}: one image");
+            let item = prompt.media[0].clone();
+            let (begin, count) = (item.token_span.begin as usize, item.token_span.count as usize);
+            assert_eq!(item.grid.t, 1, "{what}: a still image has one temporal patch");
+            let (gh, gw) = (item.grid.h as usize / 2, item.grid.w as usize / 2);
+            assert_eq!(count, gh * gw, "{what}: span {count} != merged grid {gh}x{gw}");
+            assert!(
+                token_ids[begin..begin + count].iter().all(|&t| t == image_pad),
+                "{what}: the media span holds a token that is not <|image_pad|>"
+            );
+            match grid {
+                None => grid = Some((gh, gw)),
+                Some(g) => assert_eq!(g, (gh, gw), "{what}: every scene of a dump shares one grid"),
+            }
+            let embedding = &*embedding
+                .get_or_insert_with(|| engine.encode_media(&item).unwrap_or_else(|e| panic!("{what}: encode: {e}")));
+            let scatter: Vec<i32> = (begin as i32..(begin + count) as i32).collect();
+            let columns = || SpanMediaColumns { embedding, first_column: 0, scatter_indices: &scatter };
+
+            // ── the reasoning, when asked, closed before the answer ──────
+            let mut tokens = token_ids.clone();
+            let mut wrote = None;
+            if let Some(reasoning) = &reasoning {
+                assert_eq!(encoded.tokens.last(), Some(&single_id(&frontend, "<think>")), "{what}: thinking is not open");
+                let prefill = MultimodalPrefill {
+                    positions: &prompt.positions,
+                    rope_delta: prompt.rope_delta,
+                    media: Some(columns()),
+                    previous: None,
+                };
+                let (appended, written, at_budget) =
+                    reason(&engine, &tokens, prefill, think_end, &close, reasoning.budget, &what);
+                let text = frontend
+                    .tokenizer()
+                    .decode(&appended[..written])
+                    .unwrap_or_else(|e| panic!("{what}: decode the reasoning: {e}"));
+                assert_eq!(appended.last(), Some(&think_end), "{what}: the reasoning is not closed");
+                assert!(prompt.append_text(appended.len()), "{what}: the prompt cannot take the reasoning");
+                tokens.extend_from_slice(&appended);
+                wrote = Some(serde_json::json!({ "tokens": written, "at_budget": at_budget, "text": text }));
+            }
+
+            // ── the forced opening, then one armed prefill ───────────────
+            let literals: Vec<Vec<u32>> = ask.layout().axes.iter().map(|(_, literal)| encode(literal)).collect();
+            assert!(prompt.append_text(literals[0].len()), "{what}: the prompt cannot take the forced opening");
+            tokens.extend_from_slice(&literals[0]);
+            assert!(tokens.len() + 4 * (DIGITS + 4) + 16 < MAX_CONTEXT as usize, "{what}: {} tokens do not fit", tokens.len());
+            let prefill = MultimodalPrefill {
+                positions: &prompt.positions,
+                rope_delta: prompt.rope_delta,
+                media: Some(columns()),
+                previous: None,
+            };
+            let query = tokens.len() as u64 - 1;
+            let tap = ScoreTap::qwen4(query, begin as u64..(begin + count) as u64);
+            let (standing, scores) =
+                engine.tapped_prompt(&tokens, Some(prefill), &tap).unwrap_or_else(|e| panic!("{what}: the armed prefill: {e}"));
+            assert!(scores.seen.iter().all(|&s| s), "{what}: a layer never scored the query");
+            assert!(scores.every.iter().all(|s| s.is_finite()), "{what}: an image key unscored");
+            for (bin, reading) in dump.bins.iter_mut().zip([&scores.read, &scores.every]) {
+                bin.write_all(&f16_le(reading, &what)).unwrap_or_else(|e| panic!("{what}: write the dump: {e}"));
+            }
+
+            // ── the chain, continued from the same prefill ───────────────
+            let (mut seq, mut context) = (standing.seq, standing.context);
+            let (chain, first_p) =
+                chain_axes(&engine, &mut seq, &mut context, standing.logits, &digit_slots, &literals, &what);
+            drop(seq);
+            let seconds = began.elapsed().as_secs_f64();
+            eprintln!(
+                "  {what} {:>9}: {} prompt tokens{}, chain {chain:?} p1 {first_p:.3?}, read {:?}, {seconds:.1} s",
+                scene.kind.as_deref().unwrap_or("-"),
+                tokens.len(),
+                wrote.as_ref().map_or(String::new(), |w| format!(" ({} reasoned)", w["tokens"])),
+                scores.read_keys
+            );
+            dump.rows.push(serde_json::json!({
+                "id": scene.id,
+                "kind": scene.kind,
+                "instruction": instruction,
+                "box": scene.blue_box,
+                "centre": scene.blue_centre,
+                "prompt_tokens": tokens.len(),
+                "image": [begin, count],
+                "read_keys": scores.read_keys,
+                "chain": chain,
+                "first_digit_p": first_p,
+                "reasoning": wrote,
+                "seconds": seconds,
+            }));
+
+            // ── the dumps' metadata, rewritten after every scene ─────────
+            for reading in ["read", "every"] {
+                let stem = match reading {
+                    "read" => dump.stem.clone(),
+                    _ => format!("{}-every", dump.stem),
+                };
+                let meta = serde_json::json!({
+                    "set": set_name,
+                    "model": "qwen4-35b-a3b",
+                    "artifact": path.file_name().and_then(|n| n.to_str()),
+                    "render": "served",
+                    "ask": match ask { Ask::Point => "point", Ask::Box => "box" },
+                    "reasoning": reasoning.as_ref().map(|r| serde_json::json!({ "effort": r.effort.as_str(), "budget": r.budget })),
+                    "first_scene": skip,
+                    "kv": kv_name,
+                    "kv_format": kv_format.as_str(),
+                    "prefill_chunk": chunk,
+                    "seed": manifest.seed,
+                    "side": manifest.side,
+                    "grid": [gh, gw],
+                    "n_image": gh * gw,
+                    "layers": layers,
+                    "q_heads": QWEN4_Q_HEADS,
+                    "dtype": "f16-le",
+                    "shape": [dump.rows.len(), QWEN4_ATTENTION_LAYERS, QWEN4_Q_HEADS, gh * gw],
+                    "reading": reading,
+                    "scores": match reading {
+                        "read" => "q . k / 16 over the image positions, before softmax, on the keys the attention read \
+                                   (-inf on the keys its indexer did not list, past 2,051)",
+                        _ => "q . k / 16 over every image position, before softmax",
+                    },
+                    "keys": match kv_format {
+                        KvFormat::Bf16 => "the BF16 keys attention reads",
+                        _ => "the rows the hq prompt route decoded for the query row, as the attention read them",
+                    },
+                    "verify_failures": Vec::<String>::new(),
+                    "first_render": dump.first_render,
+                    "rows": dump.rows,
+                });
+                std::fs::write(out_dir.join(format!("{stem}.json")), serde_json::to_string_pretty(&meta).expect("serialize"))
+                    .unwrap_or_else(|e| panic!("write the dump's metadata: {e}"));
+            }
+        }
     }
-    eprintln!("qwen4 attention head point: {set_name}: dump {}", out_dir.join(&stem).display());
+    for (_, dump) in &dumps {
+        eprintln!("qwen4 attention head point: {set_name}: dump {}", out_dir.join(&dump.stem).display());
+    }
 }

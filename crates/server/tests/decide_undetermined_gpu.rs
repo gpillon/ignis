@@ -24,7 +24,9 @@
 //! container (`qwen4_test_artifact`), where the finding's start served the
 //! `.ignis` file of the same model: on its first run, on 2026-12-22, it read
 //! 128 authored decisions right and 25 pairs separated against the finding's
-//! 125 and 25, and the 27B 139 and 26, the finding's own.
+//! 125 and 25, and the 27B 139 and 26, the finding's own. Its first run on
+//! the NVFP4 file, the same day, read 123 and 26 against the finding's 125
+//! and 26.
 //!
 //! Machine-local: CI has neither the models' files nor a card. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
@@ -39,7 +41,7 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_bench::decisions::sets::{self, Item, Part, Which};
-use ignis_bench::decisions::{classify, request_body, Given, Outcome, Setting, DEFAULT_BOX_IOU, DEFAULT_SHARE_LINE, NO_EFFORT};
+use ignis_bench::decisions::{classify, request_body_under, Given, Outcome, DEFAULT_BOX_IOU, DEFAULT_SHARE_LINE, NO_EFFORT};
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use serde_json::Value as JsonValue;
@@ -141,9 +143,7 @@ fn load(config: &ignis_server::config::Config, path: &PathBuf) -> Option<Loaded>
 /// `item` asked as the scenario asks it, with no `undetermined` anywhere:
 /// the status and the body.
 async fn ask(app: &axum::Router, item: &Item) -> (u16, JsonValue) {
-    let written = request_body(item, Setting::Hidden, NO_EFFORT, false);
-    let body = written.replacen(r#""undetermined":"hidden","#, "", 1);
-    assert_ne!(body, written, "{}: the scenario's body writes its setting where this test expects it", item.id);
+    let body = request_body_under(item, None, NO_EFFORT, false);
     let request = Request::builder()
         .method("POST")
         .uri("/v1/decide")

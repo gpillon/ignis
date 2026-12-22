@@ -36,6 +36,9 @@
 //! hundred tokens with one to six decoded tokens each: a few seconds of card
 //! time.
 //!
+//! Every request is asked with `"undetermined": "off"` (GitHub #1001): the
+//! prompt these figures were measured on, whatever the server's default.
+//!
 //! Explicit GPU profile (ADR 0006, GitHub #38): outside `IGNIS_GPU_PROFILE=1`
 //! a missing artifact or an unavailable GPU is a **skip**; under the profile
 //! the same condition is a **hard failure**.
@@ -185,7 +188,7 @@ async fn a_width_that_holds_the_value_is_never_read_wrong_with_confidence() {
         let own_width = truth.to_string().len() as u32;
         for digits in DIGITS {
             let body = format!(
-                r#"{{"state":"{state}","model":"{MODEL}","questions":{{"q":{{"type":"number","instructions":"{criterion}","digits":{digits}}}}}}}"#
+                r#"{{"state":"{state}","model":"{MODEL}","undetermined":"off","questions":{{"q":{{"type":"number","instructions":"{criterion}","digits":{digits}}}}}}}"#
             );
             let (status, response) = decide(harness.app(), body).await;
             assert_eq!(status, 200, "{name}@{digits}: {response}");
@@ -254,14 +257,14 @@ async fn under_each_drafter_a_constrained_decode_reads_as_without_one_and_runs_n
                 .collect();
             questions.push(format!(r#"{{"type":"scalar","instructions":"{criterion}"}}"#));
             for question in questions {
-                let body = format!(r#"{{"state":"{state}","model":"{MODEL}","questions":{{"q":{question}}}}}"#);
+                let body = format!(r#"{{"state":"{state}","model":"{MODEL}","undetermined":"off","questions":{{"q":{question}}}}}"#);
                 let (status, response) = decide(harness.app(), body).await;
                 assert_eq!(status, 200, "{drafts} {name}: {response}");
                 answers.push(response["answers"]["q"].clone());
             }
         }
         let cell = format!(
-            r#"{{"state":"{BATCH}","model":"{MODEL}","questions":{{"q":{{"type":"number","instructions":"How many invoices were rejected?","digits":3}}}}}}"#
+            r#"{{"state":"{BATCH}","model":"{MODEL}","undetermined":"off","questions":{{"q":{{"type":"number","instructions":"How many invoices were rejected?","digits":3}}}}}}"#
         );
         let mut ms = Vec::new();
         for _ in 0..10 {

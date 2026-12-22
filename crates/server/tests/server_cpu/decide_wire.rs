@@ -537,27 +537,30 @@ fn the_measured_ceiling_is_served_and_one_past_it_is_refused() {
     );
 }
 
+/// A tokenizer that names two labels, `A` and `B`.
+struct OnlyTwo;
+
+impl LabelTokenizer for OnlyTwo {
+    fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
+        match text {
+            "A" => Some(vec![0]),
+            "B" => Some(vec![1]),
+            _ => None,
+        }
+    }
+    fn decode(&self, ids: &[TokenId]) -> Option<String> {
+        match ids {
+            [0] => Some("A".to_owned()),
+            [1] => Some("B".to_owned()),
+            _ => None,
+        }
+    }
+}
+
 #[test]
 fn a_model_whose_tokenizer_cannot_name_the_options_refuses_rather_than_collides() {
     // The alphabet is the loaded model's. A narrow one does not silently
     // give two options the same logit.
-    struct OnlyTwo;
-    impl LabelTokenizer for OnlyTwo {
-        fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
-            match text {
-                "A" => Some(vec![0]),
-                "B" => Some(vec![1]),
-                _ => None,
-            }
-        }
-        fn decode(&self, ids: &[TokenId]) -> Option<String> {
-            match ids {
-                [0] => Some("A".to_owned()),
-                [1] => Some("B".to_owned()),
-                _ => None,
-            }
-        }
-    }
     let narrow = AnswerAlphabet::from_tokenizer(&OnlyTwo);
     assert_eq!(narrow.len(), 2);
     let refusal = prepare(&parse(&wide_choice(3)).questions, &narrow, &encoder, None)
@@ -574,6 +577,37 @@ fn a_model_whose_tokenizer_cannot_name_the_options_refuses_rather_than_collides(
         .expect_err("two options and the undetermined option do not fit a two-label alphabet");
     assert_eq!(refusal.code, "alphabet_exhausted");
     assert!(refusal.message.contains("undetermined"), "{}", refusal.message);
+}
+
+/// GitHub #998: the server's default reaches a question only where it can be
+/// honoured, as it passes by a constrained decode on a load that cannot spell
+/// "no value". A question that uses every label the tokenizer names, asked
+/// with no `undetermined`, is served without the option under a `hidden`
+/// default; asked for it, on the question or the request, it is refused.
+#[test]
+fn the_default_passes_by_a_question_that_has_no_label_left_for_the_option() {
+    let narrow = AnswerAlphabet::from_tokenizer(&OnlyTwo);
+    let body = |field: &str, question: &str| {
+        format!(r#"{{"state":"s"{field},"questions":{{"q":{{"type":"choice","instructions":"Which?","criteria":{{"a":null,"b":null}}{question}}}}}}}"#)
+    };
+    let settings = |request: Option<&'static str>| UndeterminedSettings {
+        request,
+        default: Undetermined::Hidden,
+        ..UndeterminedSettings::OFF
+    };
+
+    let prepared = prepare_with(&parse(&body("", "")).questions, &narrow, &encoder, None, &settings(None))
+        .expect("the default passes by a question with no label left for it");
+    assert!(prepared[0].undetermined.is_none(), "served as under `off`");
+    assert_eq!(prepared[0].answers.len(), 2, "with its two declared options");
+
+    for (field, question, request) in
+        [("", r#","undetermined":"hidden""#, None), (r#","undetermined":"hidden""#, "", Some("hidden"))]
+    {
+        let refusal = prepare_with(&parse(&body(field, question)).questions, &narrow, &encoder, None, &settings(request))
+            .expect_err("asked for, the option is refused where no label is left for it");
+        assert_eq!(refusal.code, "alphabet_exhausted", "{field}{question}");
+    }
 }
 
 // ── refusals are all-or-nothing (acceptance 7) ───────────────────────────
@@ -1113,19 +1147,22 @@ fn a_scalar_answers_with_what_it_wrote_and_how_sure_it_was() {
     let draw = |text: &str, probability: f32| ignis_core::constrained::Draw {
         token: ids(text),
         probability,
+        measured: None,
     };
     let drawn = [draw("3", 1.0), draw(".", 1.0), draw("5", 0.5), draw("}", 1.0)];
-    let Answer::Scalar { value, text, uncertainty, digits, sign } =
+    let Answer::Scalar { value, text, uncertainty, digits, sign, undetermined } =
         constrained_answer_for(&prepared[0], &drawn, None)
     else {
         panic!("a scalar answers with a scalar");
     };
-    assert_eq!(value, 3.5);
-    assert_eq!(text, "3.5");
-    assert_eq!(digits.len(), 2, "the point and the brace are not digits");
+    assert_eq!(value, Some(3.5));
+    assert_eq!(text.as_deref(), Some("3.5"));
+    assert_eq!(digits.map(|digits| digits.len()), Some(2), "the point and the brace are not digits");
     // Half a unit of doubt one place after the point is 0.05, not 0.5.
+    let uncertainty = uncertainty.expect("a value's uncertainty");
     assert!((uncertainty - 0.05).abs() < 1e-6, "{uncertainty}");
     assert_eq!(sign, None, "a positive run draws no sign");
+    assert_eq!(undetermined, None, "a question that offered no \"no value\" carries none");
     let _ = plan;
 }
 
@@ -1138,6 +1175,7 @@ fn a_negative_scalar_carries_its_sign_on_the_wire() {
     let draw = |text: &str, probability: f32| ignis_core::constrained::Draw {
         token: ids(text),
         probability,
+        measured: None,
     };
     // The stand-in tokenizer has no single ` -`, so the sign is `-`.
     let drawn = [draw("-", 0.5), draw("2", 1.0), draw("}", 1.0)];
@@ -1158,7 +1196,7 @@ fn a_negative_scalar_carries_its_sign_on_the_wire() {
 fn only_a_run_the_engine_cut_short_is_an_error() {
     let prepared = prepare_one_wire(&scalar_body(r#","digits":1"#)).expect("a scalar");
     let ids = |text: &str| encoder(text).expect("encodable")[0];
-    let draw = |text: &str| ignis_core::constrained::Draw { token: ids(text), probability: 1.0 };
+    let draw = |text: &str| ignis_core::constrained::Draw { token: ids(text), probability: 1.0, measured: None };
 
     // Spent its schedule without closing. A well-formed answer could have
     // closed itself — the schedule has room for the sign, the point and the
@@ -1392,8 +1430,8 @@ fn a_scores_value_is_the_same_whatever_the_undetermined_share() {
 }
 
 /// GitHub #998: a question's `undetermined` wins over the request's, and the
-/// request's over the server's; a `locate` and a constrained decode take
-/// neither the request's nor the server's.
+/// request's over the server's; a `locate` takes neither the request's nor the
+/// server's, and since GitHub #1001 a constrained decode takes both.
 #[test]
 fn a_questions_undetermined_wins_over_the_requests_and_the_requests_over_the_servers() {
     use Undetermined::Hidden;
@@ -1401,7 +1439,7 @@ fn a_questions_undetermined_wins_over_the_requests_and_the_requests_over_the_ser
         let questions = prepared_under(body, settings).expect("a valid request");
         questions.iter().map(|question| question.undetermined.as_ref().map(|option| option.setting)).collect()
     };
-    let hidden_default = UndeterminedSettings { default: Hidden, ..UndeterminedSettings::OFF };
+    let hidden_default = UndeterminedSettings { default: Hidden, no_value: Some(NULL), ..UndeterminedSettings::OFF };
     assert_eq!(carried(&undetermined_body("", ""), &hidden_default), [Some(Hidden); 3], "the server's");
     assert_eq!(carried(&undetermined_body(r#","undetermined":"answer""#, ""), &hidden_default), [Some(Undetermined::Answer); 3], "the request's");
     let body = r#"{"state":"s","undetermined":"hidden","questions":{
@@ -1410,16 +1448,21 @@ fn a_questions_undetermined_wins_over_the_requests_and_the_requests_over_the_ser
         "c":{"type":"choice","instructions":"Which?","criteria":{"x":null,"y":null},"undetermined":"answer"}}}"#;
     assert_eq!(carried(body, &UndeterminedSettings::OFF), [None, Some(Hidden), Some(Undetermined::Answer)], "each question's");
     let others = r#"{"state":"s","questions":{"n":{"type":"number","instructions":"How many?"},"l":{"type":"locate","instructions":"Which line?"}}}"#;
-    assert_eq!(carried(others, &hidden_default), [None, None], "the server's default reaches neither");
+    assert_eq!(carried(others, &hidden_default), [Some(Hidden), None], "the server's default reaches the number, not the locate");
     let off = r#"{"state":"s","undetermined":"off","questions":{"n":{"type":"number","instructions":"How many?","undetermined":"off"}}}"#;
     assert_eq!(carried(off, &hidden_default), [None], "`off` on a number is honoured");
+    let request = r#"{"state":"s","undetermined":"answer","questions":{"n":{"type":"number","instructions":"How many?"},"s":{"type":"scalar","instructions":"How much?","undetermined":"hidden"}}}"#;
+    assert_eq!(carried(request, &UndeterminedSettings { no_value: Some(NULL), ..UndeterminedSettings::OFF }), [Some(Undetermined::Answer), Some(Hidden)], "the request's, and the question's over it");
+    let split = UndeterminedSettings { default: Hidden, ..UndeterminedSettings::OFF };
+    assert_eq!(carried(others, &split), [None, None], "on a load that cannot spell \"no value\", the server's default reaches no constrained decode");
 }
 
 /// GitHub #998: an `undetermined` this endpoint does not know is refused by
 /// name, on the request or on a question, naming the three values; so is the
-/// field on a `locate`, which keeps its own not-found, and — until a
-/// constrained decode carries the option — `hidden` or `answer` asked of a
-/// `number`, `scalar`, `point` or `box`, by the question or by the request.
+/// field on a `locate`, which keeps its own not-found. GitHub #1001: `hidden`
+/// or `answer` asked of a `number`, `scalar`, `point` or `box` — by the
+/// question or by the request — on a load whose tokenizer splits "null" is
+/// refused by its own name.
 #[test]
 fn an_unknown_undetermined_or_one_a_question_cannot_honour_is_refused_by_name() {
     for (what, body, code) in [
@@ -1427,10 +1470,10 @@ fn an_unknown_undetermined_or_one_a_question_cannot_honour_is_refused_by_name() 
         ("unknown on the request of a locate", r#"{"state":"s","undetermined":"maybe","questions":{"q":{"type":"locate","instructions":"Which line?"}}}"#, "undetermined_unknown"),
         ("unknown on a question", r#"{"state":"s","questions":{"q":{"type":"choice","instructions":"Which?","criteria":{"x":null},"undetermined":"Hidden"}}}"#, "undetermined_unknown"),
         ("off on a locate", r#"{"state":"s","questions":{"q":{"type":"locate","instructions":"Which line?","undetermined":"off"}}}"#, "undetermined_unsupported"),
-        ("hidden on a number", r#"{"state":"s","questions":{"q":{"type":"number","instructions":"How many?","undetermined":"hidden"}}}"#, "undetermined_not_served"),
-        ("answer on a scalar", r#"{"state":"s","questions":{"q":{"type":"scalar","instructions":"How much?","undetermined":"answer"}}}"#, "undetermined_not_served"),
-        ("the request's on a point", r#"{"state":"s","undetermined":"hidden","questions":{"q":{"type":"point","instructions":"The button"}}}"#, "undetermined_not_served"),
-        ("the request's on a box", r#"{"state":"s","undetermined":"answer","questions":{"q":{"type":"box","instructions":"The button"}}}"#, "undetermined_not_served"),
+        ("hidden on a number, \"null\" split", r#"{"state":"s","questions":{"q":{"type":"number","instructions":"How many?","undetermined":"hidden"}}}"#, "undetermined_unnameable"),
+        ("answer on a scalar, \"null\" split", r#"{"state":"s","questions":{"q":{"type":"scalar","instructions":"How much?","undetermined":"answer"}}}"#, "undetermined_unnameable"),
+        ("the request's on a point, \"null\" split", r#"{"state":"s","undetermined":"hidden","questions":{"q":{"type":"point","instructions":"The button"}}}"#, "undetermined_unnameable"),
+        ("the request's on a box, \"null\" split", r#"{"state":"s","undetermined":"answer","questions":{"q":{"type":"box","instructions":"The button"}}}"#, "undetermined_unnameable"),
     ] {
         let refusal = prepared_under(body, &UndeterminedSettings::OFF).expect_err(what);
         assert_eq!(refusal.code, code, "{what}: {}", refusal.message);
@@ -1440,4 +1483,244 @@ fn an_unknown_undetermined_or_one_a_question_cannot_honour_is_refused_by_name() 
             }
         }
     }
+}
+
+// ── "no value" on a constrained decode (GitHub #1001) ────────────────────
+
+/// "null" as a load that spells it as one token gives it: an id no
+/// character of [`encoder`] takes.
+const NULL: TokenId = 2_000_000;
+
+/// A load that can spell "null", its default `default`, the option worded
+/// as these tests word it.
+fn null_settings(default: Undetermined) -> UndeterminedSettings<'static> {
+    UndeterminedSettings { default, no_value: Some(NULL), wording: "Not settled by what is given", ..UndeterminedSettings::OFF }
+}
+
+/// One question of each constrained kind over the text "s", `field` inside
+/// each (empty for none): a `number`, a `scalar`, a `point`, a `box`.
+fn constrained_body(field: &str) -> String {
+    format!(
+        r#"{{"state":"s","questions":{{"n":{{"type":"number","instructions":"How many?"{field}}},"v":{{"type":"scalar","instructions":"How much?"{field}}},"p":{{"type":"point","instructions":"The button"{field}}},"b":{{"type":"box","instructions":"The button"{field}}}}}}}"#
+    )
+}
+
+/// The system message `question` is put under over the text "s".
+fn system_of(question: &PreparedQuestion) -> String {
+    messages_for(&Evidence::Json(OrderedValue::from_json(&json!("s"))), question)[0].content.text()
+}
+
+/// The schedule [`constrained_body`]'s question `slot` runs under, as the
+/// plans build it with no option.
+fn todays_schedule(slot: usize) -> ignis_core::constrained::Schedule {
+    use ignis_server::numbers::{BOX_LAYOUT, NUMBER_LAYOUT, POINT_LAYOUT, plan};
+    match slot {
+        0 => plan(NUMBER_LAYOUT, 3, &encoder).expect("a number's plan").schedule,
+        1 => ignis_server::scalar::plan(ignis_server::scalar::DEFAULT_DIGITS, &encoder).expect("a scalar's plan").schedule,
+        2 => plan(POINT_LAYOUT, 3, &encoder).expect("a point's plan").schedule,
+        _ => plan(BOX_LAYOUT, 3, &encoder).expect("a box's plan").schedule,
+    }
+}
+
+fn schedule_of(question: &PreparedQuestion) -> &ignis_core::constrained::Schedule {
+    match (&question.plan, &question.scalar) {
+        (Some(plan), _) => &plan.schedule,
+        (None, Some(plan)) => &plan.schedule,
+        (None, None) => panic!("{} is a constrained decode", question.id),
+    }
+}
+
+/// A digit's draw under [`encoder`], with no share measured.
+fn digit(digit: u32, probability: f32) -> ignis_core::constrained::Draw {
+    ignis_core::constrained::Draw { token: encoder(&digit.to_string()).expect("a digit")[0], probability, measured: None }
+}
+
+/// GitHub #1001: under `off` — on each question, on the request over a
+/// server whose default is `hidden` or `answer`, or unset while the default
+/// is `off` — a `number`, a `scalar`, a `point` and a `box` are put under
+/// today's system text and today's schedule, byte for byte, and answer
+/// today's bytes. The 27B's gates rest on them.
+#[test]
+fn under_off_a_constrained_decode_is_todays_prompt_schedule_and_answer_byte_for_byte() {
+    let todays_texts = [
+        ignis_server::numbers::number_system(3),
+        ignis_server::scalar::scalar_system(ignis_server::scalar::DEFAULT_DIGITS),
+        ignis_server::numbers::point_system(3),
+        ignis_server::numbers::box_system(3),
+    ];
+    for (how, body, settings) in [
+        ("unset, the default off", constrained_body(""), null_settings(Undetermined::Off)),
+        ("off on each question", constrained_body(r#","undetermined":"off""#), null_settings(Undetermined::Hidden)),
+        (
+            "off on the request",
+            constrained_body("").replace(r#""questions""#, r#""undetermined":"off","questions""#),
+            null_settings(Undetermined::Answer),
+        ),
+    ] {
+        let questions = prepared_under(&body, &settings).expect(how);
+        for (slot, question) in questions.iter().enumerate() {
+            assert!(question.undetermined.is_none(), "{how}: {}", question.id);
+            assert_eq!(system_of(question), format!("{}\n\n{{\"evidence\":\"s\"}}", todays_texts[slot]), "{how}: {}", question.id);
+            assert_eq!(schedule_of(question), &todays_schedule(slot), "{how}: {}", question.id);
+        }
+        let number = constrained_answer_for(&questions[0], &[digit(0, 1.0), digit(4, 0.5), digit(2, 0.75)], None);
+        assert_eq!(
+            serde_json::to_string(&number).unwrap(),
+            r#"{"type":"number","number":42,"uncertainty":5.25,"digits":[{"digit":0,"probability":1.0},{"digit":4,"probability":0.5},{"digit":2,"probability":0.75}]}"#,
+            "{how}"
+        );
+        let mut drawn = vec![digit(1, 1.0), digit(2, 1.0), digit(3, 1.0)];
+        drawn.extend(encoder(",\"y\":").unwrap().into_iter().map(|token| ignis_core::constrained::Draw { token, probability: 1.0, measured: None }));
+        drawn.extend([digit(4, 1.0), digit(5, 1.0), digit(6, 0.5)]);
+        let point = constrained_answer_for(&questions[2], &drawn, Some((999, 999)));
+        assert_eq!(
+            serde_json::to_string(&point).unwrap(),
+            r#"{"type":"point","method":"chain","pixels":{"x":123,"y":456},"normalized":{"x":123,"y":456},"uncertainty":{"x":0.0,"y":0.5},"digits":{"x":[{"digit":1,"probability":1.0},{"digit":2,"probability":1.0},{"digit":3,"probability":1.0}],"y":[{"digit":4,"probability":1.0},{"digit":5,"probability":1.0},{"digit":6,"probability":0.5}]}}"#,
+            "{how}"
+        );
+    }
+}
+
+/// GitHub #1001: under `hidden` or `answer` the system text offers "no
+/// value" in the server's `decide.no_value_wording`, the same text for every
+/// kind, not the option's wording, which lists one more option and a
+/// constrained decode lists none: `{null}` is the answer's own object with
+/// no value, `{form}` the kind's own sentence giving the reply's form, and a
+/// text without `{form}` follows that sentence. The first step measures
+/// "null": beside the step's set under `hidden`, inside it under `answer`,
+/// every other step today's.
+#[test]
+fn under_hidden_or_answer_a_constrained_decodes_first_step_offers_no_value() {
+    let after = "If it is not given, reply with {null} instead.";
+    let after_texts = [
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999. Reply with only a JSON object of the form {"value":NNN}, three digits, right-aligned and padded on the left with zeros. If it is not given, reply with {"value":null} instead."#.to_owned(),
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single number, which may have a decimal part and may be negative. Reply with only a JSON object of the form {"value":N}, using at most 8 digits, and close the object as soon as the number is complete. If it is not given, reply with {"value":null} instead."#.to_owned(),
+        format!(r#"{} If it is not given, reply with {{"x":null}} instead."#, ignis_server::numbers::point_system(3)),
+        format!(r#"{} If it is not given, reply with {{"x0":null}} instead."#, ignis_server::numbers::box_system(3)),
+    ];
+    let around = "If it is not given, reply with {null}. Otherwise: {form} That is all.";
+    let around_texts = [
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999. If it is not given, reply with {"value":null}. Otherwise: Reply with only a JSON object of the form {"value":NNN}, three digits, right-aligned and padded on the left with zeros. That is all."#.to_owned(),
+        r#"Apply the supplied instruction to the supplied evidence and answer with a single number, which may have a decimal part and may be negative. If it is not given, reply with {"value":null}. Otherwise: Reply with only a JSON object of the form {"value":N}, using at most 8 digits, and close the object as soon as the number is complete. That is all."#.to_owned(),
+        r#"You are given a screenshot and an instruction. Answer with the position on the screen the instruction refers to. Use a 0-999 scale on each axis, where x=0 is the left edge, x=999 the right edge, y=0 the top edge and y=999 the bottom edge. If it is not given, reply with {"x":null}. Otherwise: Reply with only a JSON object of the form {"x":NNN,"y":NNN}, three digits each. That is all."#.to_owned(),
+        r#"You are given a screenshot and an instruction. Answer with the bounding box on the screen the instruction refers to. Use a 0-999 scale on each axis, where x=0 is the left edge, x=999 the right edge, y=0 the top edge and y=999 the bottom edge. If it is not given, reply with {"x0":null}. Otherwise: Reply with only a JSON object of the form {"x0":NNN,"y0":NNN,"x1":NNN,"y1":NNN}, where (x0,y0) is the top-left corner and (x1,y1) the bottom-right, three digits each. That is all."#.to_owned(),
+    ];
+    // An empty text says nothing of it: the kind's own text, the option
+    // measured all the same.
+    let silent_texts = [
+        ignis_server::numbers::number_system(3),
+        ignis_server::scalar::scalar_system(ignis_server::scalar::DEFAULT_DIGITS),
+        ignis_server::numbers::point_system(3),
+        ignis_server::numbers::box_system(3),
+    ];
+    let cases = [(after, &after_texts), (around, &around_texts), ("", &silent_texts)]
+        .into_iter()
+        .flat_map(|(wording, offered)| [Undetermined::Hidden, Undetermined::Answer].map(move |setting| (wording, offered, setting)));
+    for (wording, offered, setting) in cases {
+        let body = constrained_body(&format!(r#","undetermined":"{}""#, setting.as_str()));
+        let settings = UndeterminedSettings { no_value_wording: wording, ..null_settings(Undetermined::Off) };
+        let questions = prepared_under(&body, &settings).expect("a valid request");
+        for (slot, question) in questions.iter().enumerate() {
+            let option = question.undetermined.as_ref().expect("the option is carried");
+            assert_eq!((option.setting, option.answer.id), (setting, NULL), "{}", question.id);
+            assert_eq!(system_of(question), format!("{}\n\n{{\"evidence\":\"s\"}}", offered[slot]), "{wording:?} {setting:?}: {}", question.id);
+            let (schedule, today) = (schedule_of(question), todays_schedule(slot));
+            let drawable = setting == Undetermined::Answer;
+            assert_eq!(schedule.no_value(), Some(ignis_core::constrained::NoValue { token: NULL, drawable }), "{}", question.id);
+            assert_eq!(schedule.len(), today.len(), "no step of its own: {}", question.id);
+            let mut first = today.steps()[0].to_vec();
+            if drawable {
+                first.push(NULL);
+            }
+            assert_eq!(&schedule.steps()[0][..], &first[..], "{setting:?}: {}", question.id);
+            assert_eq!(&schedule.steps()[1..], &today.steps()[1..], "every later step today's: {}", question.id);
+        }
+    }
+}
+
+/// GitHub #1001: a server that names no text of its own offers "no value"
+/// in the measured one, after the reply's form and with nothing said of
+/// zero, the prompt the finding chose among five
+/// (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`).
+#[test]
+fn the_default_no_value_text_is_the_measured_one() {
+    let questions = prepared_under(&constrained_body(r#","undetermined":"hidden""#), &null_settings(Undetermined::Off)).expect("a valid request");
+    assert_eq!(
+        system_of(&questions[0]),
+        "Apply the supplied instruction to the supplied evidence and answer with a single whole number from 0 to 999. Reply with only a JSON object of the form {\"value\":NNN}, three digits, right-aligned and padded on the left with zeros. If the evidence does not give the answer, reply with {\"value\":null} instead.\n\n{\"evidence\":\"s\"}"
+    );
+    assert_eq!(
+        system_of(&questions[2]),
+        "You are given a screenshot and an instruction. Answer with the position on the screen the instruction refers to. Use a 0-999 scale on each axis, where x=0 is the left edge, x=999 the right edge, y=0 the top edge and y=999 the bottom edge. Reply with only a JSON object of the form {\"x\":NNN,\"y\":NNN}, three digits each. If the evidence does not give the answer, reply with {\"x\":null} instead.\n\n{\"evidence\":\"s\"}"
+    );
+}
+
+/// GitHub #1001: the answer carries "no value"'s share at the first step.
+/// Under `hidden` the value and every digit are today's; under `answer` a
+/// drawn digit's probability is its share of the digits alone, and a run
+/// that drew "null" answers with no value — no number, no scalar, nothing
+/// to point at — in one shape per kind. A run whose share did not come back
+/// is the engine's fault, never a value read as if none was offered.
+#[test]
+fn a_constrained_answer_carries_no_values_share_and_under_answer_may_be_no_value() {
+    let under = |setting: Undetermined| {
+        prepared_under(&constrained_body(&format!(r#","undetermined":"{}""#, setting.as_str())), &null_settings(Undetermined::Off))
+            .expect("a valid request")
+    };
+    let measured = |mut drawn: Vec<ignis_core::constrained::Draw>, share: f32| {
+        drawn[0].measured = Some(share);
+        drawn
+    };
+    let json = |answer: Answer| serde_json::to_string(&answer).unwrap();
+    let hidden = under(Undetermined::Hidden);
+    let drawn = measured(vec![digit(0, 1.0), digit(4, 0.5), digit(2, 0.75)], 0.25);
+    assert_eq!(
+        json(constrained_answer_for(&hidden[0], &drawn, None)),
+        r#"{"type":"number","number":42,"uncertainty":5.25,"digits":[{"digit":0,"probability":1.0},{"digit":4,"probability":0.5},{"digit":2,"probability":0.75}],"undetermined":0.25}"#
+    );
+    let answer = under(Undetermined::Answer);
+    let drawn = measured(vec![digit(1, 0.375), digit(4, 0.5), digit(2, 0.75)], 0.25);
+    assert_eq!(
+        json(constrained_answer_for(&answer[0], &drawn, None)),
+        r#"{"type":"number","number":142,"uncertainty":55.25,"digits":[{"digit":1,"probability":0.5},{"digit":4,"probability":0.5},{"digit":2,"probability":0.75}],"undetermined":0.25}"#,
+        "0.375 of a set that held 0.25 for null is half the digits'"
+    );
+    let null = [ignis_core::constrained::Draw { token: NULL, probability: 0.75, measured: Some(0.75) }];
+    for (question, expected) in answer.iter().zip([
+        r#"{"type":"number","number":null,"undetermined":0.75}"#,
+        r#"{"type":"scalar","value":null,"undetermined":0.75}"#,
+        r#"{"type":"point","method":"chain","pixels":null,"undetermined":0.75}"#,
+        r#"{"type":"box","method":"chain","pixels":null,"undetermined":0.75}"#,
+    ]) {
+        assert_eq!(json(constrained_answer_for(question, &null, Some((999, 999)))), expected, "{}", question.id);
+    }
+    let unread = [digit(0, 1.0), digit(4, 0.5), digit(2, 0.75)];
+    let Answer::Error { code, .. } = constrained_answer_for(&hidden[0], &unread, None) else {
+        panic!("a first step that offered null and reported no share is a fault");
+    };
+    assert_eq!(code, "no_value_unread");
+}
+
+/// GitHub #1001: the heads read no "no value". Asked on a `point` they
+/// answer, the option is refused by name; the request's passes it by, as it
+/// passes a `locate`, and reaches a point asked of the chain.
+#[test]
+fn a_point_the_heads_answer_refuses_the_option_asked_of_it_and_the_requests_passes_it_by() {
+    let calibration = ignis_core::pointing::calibrated_artifacts()
+        .next()
+        .and_then(ignis_core::pointing::calibration)
+        .expect("the served artifact is calibrated");
+    let settings = null_settings(Undetermined::Hidden);
+    let asked = parse(r#"{"state":"s","questions":{"q":{"type":"point","instructions":"The button","undetermined":"hidden"}}}"#);
+    let refusal = prepare_with(&asked.questions, &alphabet(), &encoder, Some(calibration), &settings)
+        .expect_err("the heads cannot honour it");
+    assert_eq!(refusal.code, "undetermined_unsupported", "{}", refusal.message);
+    let request = parse(
+        r#"{"state":"s","undetermined":"answer","questions":{"h":{"type":"point","instructions":"The button"},"c":{"type":"point","instructions":"The button","method":"chain"}}}"#,
+    );
+    let settings = UndeterminedSettings { request: request.undetermined.as_deref(), ..settings };
+    let questions = prepare_with(&request.questions, &alphabet(), &encoder, Some(calibration), &settings)
+        .expect("the request's passes the heads by");
+    assert!(questions[0].head.is_some() && questions[0].undetermined.is_none(), "{:?}", questions[0].undetermined);
+    assert_eq!(questions[1].undetermined.as_ref().map(|option| option.setting), Some(Undetermined::Answer), "the chain takes it");
 }

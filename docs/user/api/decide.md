@@ -28,8 +28,8 @@ they cost one prefill, and `usage.output_tokens` is 0 unless they
 [reason first](#reasoning-before-the-answer). ignis adds five of its
 own: `number`, `scalar`, `point` and `box` generate one constrained token per
 step, so they cost a prefill plus a round per token after the first (a `point`
-or `box` read off the calibrated attention heads costs the prefill alone), and `locate` names
-a line or an item ([below](#finding-a-line-or-an-item)).
+or `box` read off the calibrated attention heads costs the prefill alone), and
+`locate` names a line or an item ([below](#finding-a-line-or-an-item)).
 
 `number`, `scalar`, and a `point` or `box` answered by the digit chain are
 constrained decodes: each step draws
@@ -48,7 +48,9 @@ The first token of a run is drawn by its prefill,
 not by its first decode round, because a round returns the token the previous
 call made ready. Each later token leaves with the round that draws it, so a run
 ends on the round that draws its last token, and on a load with a drafter none
-of its rounds drafts: each holds a permitted set.
+of its rounds drafts: each holds a permitted set. From 0.12.2 the first step
+may also offer "no value", `null`, for a value the evidence does not hold
+([below](#a-number-a-scalar-a-point-or-a-box-with-no-value)).
 
 A `scalar`'s `uncertainty` is in units of the value: each digit's doubt,
 `1 - p`, weighted by its place. A negative `scalar`
@@ -113,7 +115,9 @@ Each model's answers are its own. On the 144 authored decisions the 27B
 reads 139 right, Qwen4-35B-A3B's trellis file reads 128 and its NVFP4 file
 130; its declared options hold the answer mass as the 27B's do, and a
 decision takes 33 to 42 ms on an RTX 5090
-([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)).
+([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)),
+about 106 ms through HTTP on a server with the host's retained slots on, its
+default ([what each model's confidence is worth](#what-each-models-confidence-is-worth)).
 A threshold on `confidence` tuned on one model is measured again on another.
 
 ## When the evidence does not settle the question
@@ -190,23 +194,90 @@ lowest level; its `probabilities` are shares of the whole, `undetermined`
 beside them. The option costs no prefill of its own: it is one more entry in
 the prompt's list of options, after the declared ones, which keep their
 letters. A question that already uses every letter the model's tokenizer can
-name has none left for it, and is refused `alphabet_exhausted` unless it is
-asked with `"undetermined": "off"`.
+name has none left for it: the server's default passes it by, and asked for,
+on the question or by the request, the option is refused
+(`alphabet_exhausted`).
 
 `decide.undetermined_wording` is what the prompt says the option means:
-`None of the above can be told from the evidence` by default, the same text for every model, question and kind of
-evidence, chosen by measurement among five candidates that name no kind of
-evidence ([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
+`None of the above can be told from the evidence` by default, the same text
+for every model, question and kind of evidence, chosen by measurement among
+five candidates that name no kind of evidence
+([the measurement](../../findings/2026-12-22-the-undetermined-options-wording-and-what-hidden-costs.md)).
 It changes live too; a wording of your own is one nobody has measured.
 
 Refused before any prefill, `422`: a value other than `hidden`, `answer` or
 `off`, on the request or on a question (`undetermined_unknown`); the field
 on a `locate`, which keeps its own `found`
-([below](#finding-a-line-or-an-item)) and which the request's value passes
-by (`undetermined_unsupported`); and, for now, `hidden` or `answer` asked of
-a `number`, `scalar`, `point` or `box`, on the question or by the request
-(`undetermined_not_served`): ask them with `"undetermined": "off"`. The
-server's default never reaches them, nor a `locate`.
+([below](#finding-a-line-or-an-item)), and `hidden` or `answer` on a `point`
+or `box` the heads answer, which reads no "no value", both of which the
+request's value passes by (`undetermined_unsupported`); and `hidden` or
+`answer` asked of a `number`, `scalar`, `point` or `box`, on the question or
+by the request, on a model
+whose tokenizer does not spell `null` as one token
+(`undetermined_unnameable`): ask them with `"undetermined": "off"`. The
+server's default does not reach them on such a model, nor a `locate`.
+
+### A number, a scalar, a point or a box with no value
+
+A `number`, a `scalar`, and a `point` or `box` answered by the digit chain take
+`undetermined` too, from 0.12.2. Their first step offers **"no value"**, `null`
+in the answer's own object (`{"value":null}`, `{"x":null}`, `{"x0":null}`),
+beside the digits, and the prompt says so after the reply's form in a text of
+its own, `decide.no_value_wording`, the same on every model and for every one
+of these kinds (the option's wording describes one more option in a list, and
+these questions list none). The probability that step gives `null` is the
+answer's `undetermined`:
+
+- **`hidden`**: the value is drawn from the digits all the same, as under
+  `off`, and the answer carries `null`'s share beside it.
+- **`answer`**: `null` may be drawn. Where it is, the decode ends there, one
+  token generated, and the answer has no value: `"number": null`,
+  `"value": null` on a `scalar`, `"pixels": null` on a `point` or `box`,
+  nothing to point at, with `undetermined` and none of the reading's other
+  fields.
+
+The answer then has this shape (an illustration):
+
+```json
+{"type": "number", "number": null, "undetermined": 0.93}
+```
+
+A value's digits keep their probabilities among the digits alone, so its
+`uncertainty` reads as under `off`, and `undetermined` stands beside it. Zero
+is a number: on the twin set's five counts of zero both models answered 0
+under `hidden` and under `answer`. The option takes no
+step of its own, so a decode costs what it costs under `off`, and one that
+draws `null` costs its prefill alone; a `point` or `box` the attention heads
+answer reads no "no value" and refuses `hidden` or `answer` on its question
+(`undetermined_unsupported`), while the request's and the server's pass it by.
+Under the `hidden` default every other constrained decode carries it, and its
+prompt is not the one served before 0.12.2: ask with `"undetermined": "off"`
+for that one.
+`null` must be one token of the model's tokenizer, which the load checks: on
+the 27B and Qwen4-35B-A3B it is.
+
+`decide.no_value_wording` is `If the evidence does not give the answer, reply
+with {null} instead.` by default, where `{null}` stands for the answer's
+object with no value; a `{form}` in a text of your own puts the question's
+sentence giving the reply's form where it stands, and a text without one
+follows it. The default was chosen among five candidates, on the 27B and on
+Qwen4-35B-A3B, as the only one that kept every answer measured before and
+separated the numeric pairs below on both; it changes live, and a text of
+your own is one nobody has measured. A sentence
+saying that a count of none is 0 made the share fall where the evidence
+lacks the value, to 6 of 18 numeric pairs on Qwen4-35B-A3B.
+
+On the twin set's eighteen numeric pairs the share was over one half without
+the value and under it with it on 17 on the 27B (0.88 against 0.01 on
+average) and on 17 on Qwen4-35B-A3B's trellis file (0.93 against 0.04); a
+weighing scale with its display hidden read as a value on both. The prompt
+that offers `null` is not the one served under `off`, and it moved a settled
+value on one question in eighteen on each model: three apples in a two-digit
+field read 30 on the 27B, and a thermometer's -7.5 read 7.5 on Qwen4-35B-A3B;
+ask with `"undetermined": "off"` for the values served before. Of 34
+questions measured before the option, both models answered all right under
+`hidden`
+([the measurement](../../findings/2026-12-22-a-constrained-decode-says-no-value.md)).
 
 ## A temperature for each model's answers
 
@@ -220,26 +291,71 @@ model's own with `--qwen435ba3b-model-decision-temperature 1.5` or
 
 Every probability a decision reports comes from the model's logits divided by
 it: a `noul`, the `probabilities` and `confidence` of a `choice` and a
-`score` (and so the `score` itself), the `undetermined` share beside them,
+`score` (and so the `score` itself), the `undetermined` share beside them
+(a constrained decode's "no value" share too),
 and the probability of each digit a `number`, `scalar`, `point` or `box`
-draws, with the `uncertainty` summed from them. Above 1 the answers soften toward even odds; below 1 they sharpen. What
-is answered does not move: a `choice` has the same winner and a number the same
-digits at any temperature. At 1 every figure is the one the model reads, to
-the last digit.
+draws, with the `uncertainty` summed from them. Above 1 the answers soften
+toward even odds; below 1 they sharpen. What is answered does not move: a
+`choice` has the same winner and a number the same digits at any
+temperature. At 1 every figure is the one the model reads, to
+the last digit. On Qwen4-35B-A3B's NVFP4 file, between a run of the twin set
+at 1 and one at 2.4 asked in the same order, 3 of its 120 questions answered
+otherwise under `answer` and none under `hidden`; the temperature did not
+do it. With the host's retained slots on, a prompt asked a second time (as
+`answer` asks the prompt `hidden` asked) is read sometimes whole and sometimes
+cut where a slot keeps a checkpoint, and the two readings differ at any
+temperature (see the retained slots below): each of the 3 was read the other
+way at 2.4, and none of the 111 read the same way changed
+([the study](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md)).
 
 A `locate` reads its candidates at 1 whatever the setting, so its `found` and
 its `pointers` keep the thresholds they were measured at, and a `point` or
 `box` read from the attention heads has no logits to divide. The answer mass
 on the metrics listener is the model's own at any temperature.
 
-Qwen4-35B-A3B is more often wrong when sure: of its authored decisions read
-at 0.9 or more, 10 of 133 are wrong on the trellis file and 5 of 121 on the
-NVFP4 file ([the measurement](../../findings/2026-12-19-qwen4-35b-a3b-answers-v1-decide.md)),
-where the 27B had none wrong of 118
-([the 27B's](../../findings/2026-09-19-typed-option-logit-readout.md)). The
-study of GitHub #997 measures how often each model is right at each level of
-confidence and proposes a temperature for each; the default stays 1 whatever
-it reads.
+### What each model's confidence is worth
+
+Measured on an RTX 5090 over the 144 authored decisions read under `hidden`,
+the default, each model served with its defaults
+([the study](../../findings/2026-12-22-what-each-models-confidence-is-worth-on-v1-decide.md)):
+
+| Model | Right | Answers at 0.9 or more, of them wrong | The temperature that fits | At the one proposed |
+|---|---|---|---|---|
+| Qwen4-35B-A3B, NVFP4 file | 125 | 121, 8 wrong | 2.39 | 2.5: 75, 2 wrong |
+| Qwen4-35B-A3B, trellis file | 125 | 130, 10 wrong | 2.85 | 2.5: 103, 2 wrong |
+| 27B | 139 | 106, none wrong | 0.75 | 0.75: 118, none wrong |
+| 27B, 16 GB file (`rtx-16gb`) | 141 | 96, none wrong | 0.67 | 0.75: 118, none wrong |
+| Qwen4-35B-A3B, uncensored trellis file | 129 | 126, 8 wrong | 2.41 | 2.5: 76, 1 wrong |
+| Flash-Next | not measured | | | |
+
+Qwen4-35B-A3B is too sure: an answer it gives at 0.9 or more is wrong one
+time in thirteen to sixteen, and at 2.5 one or two times in 75 to 103, with
+fewer answers that sure. The 27B is a little unsure: every answer it gave at
+0.5 or more was right, and at 0.75 more of them clear 0.9, still none wrong.
+The default stays 1 for every model: a threshold on `confidence` you tuned at
+1 moves with the temperature, so measure it again after setting one.
+
+A reasoned decision (`reasoning_effort`, below) is right more often on
+Qwen4-35B-A3B (140 to 143 of the 144 against 123 to 130 read), and reports
+0.99 or more on nearly every answer, the wrong ones too, at any of these
+temperatures: its `confidence` no longer tells a doubtful answer.
+
+Two more things move what a decision reports:
+
+- **The order of the options.** Asked again with its options listed the
+  other way round, Qwen4-35B-A3B answers differently on 17 to 33 of the 144
+  authored choices, the 27B on 2 to 7. The mean of each option's two shares
+  would be right on 132 to 138 on Qwen4-35B-A3B, against 123 to 130 in the
+  declared order; ignis serves the declared order alone, and a client can ask
+  twice.
+- **The host's retained slots.** With them on (the default), a decision on
+  Qwen4-35B-A3B took 106 ms through HTTP against 35 with
+  `--reuse-retained-host 0`, and read every share differently, by 2.3 in
+  log-odds on average, 12 answers of 288 turned; on the 27B 97 ms against
+  42, by 0.7. Which of the two readings is the model's own is not yet known.
+  With them on, a prompt asked again may be read the other way: on
+  Qwen4-35B-A3B's twin set, 3 of 120 questions asked under `answer`, all
+  three constrained decodes, answered otherwise from one run to the next.
 
 ## Reasoning before the answer
 
@@ -247,7 +363,9 @@ From 0.12.2. A `noul`, `choice` or `score` read from the logits is the
 model's answer before any reasoning. On the twenty cases of `/v1/decide`'s
 entailment set, read from the logits, the 27B is right on 17 and
 Qwen4-35B-A3B on 18; asked to reason first, at each model's default effort on
-an RTX 5090, the 27B was right on 19 and Qwen4-35B-A3B's NVFP4 file on all 20.
+an RTX 5090 under `"undetermined": "off"`, the 27B was right on 19 and
+Qwen4-35B-A3B's NVFP4 file on all 20
+([the measurement](../../findings/2026-12-22-a-reasoned-decision-on-the-entailment-set.md)).
 `reasoning_effort` asks for such a **reasoned decision**: the model writes a
 short reasoning first, and its answer is then read exactly as an unreasoned
 one is.
@@ -282,6 +400,27 @@ curl http://127.0.0.1:8000/v1/decide \
   [above](#when-the-evidence-does-not-settle-the-question), under each of its
   values. The read claims the prompt its reasoning was written after, so
   the state is not prefilled again while the server has room to keep it.
+- **Which questions take one.** Every question read from the logits or
+  drawn under a constraint: `noul`, `choice`, `score`, `number`, `scalar`,
+  and a `point` or `box` by the digit chain. A `locate` by the shortlist
+  reasons before its last labelled `choice` and nowhere else: each step of
+  that last request (the `choice`, its "none" variant, a folded log's yes/no)
+  reasons on its own, over the candidates the heads kept, which are the ones
+  the `locate` has without an effort. The narrowing is not reasoned. Its
+  `reasoning_content` is that `choice`'s, and its usage counts every step's.
+  The attention heads were chosen reading right after the question, so a
+  `point` or `box` they answer and a `locate` by the vote are read after a
+  reasoning only where the loaded file's calibration admits it, by a
+  measurement on the scenes they were admitted on. On the 27B
+  ([measured](../../findings/2026-12-22-the-27b-heads-after-a-reasoning.md))
+  the heads' `point` takes a reasoning: with no `method` or with
+  `"method": "head"` it is read off the heads after it, about ninety tokens
+  and half a second more on a 1024 px image. The head `box` and the vote do
+  not: a `box` or `locate` asked with `"method": "head"` or `"vote"` refuses
+  the effort, and a `box` with no `method`, the digit chain's, reasons as
+  any chain answer does. Where a load's calibration does not admit the
+  heads' point either, a `point` with no `method` asked with an effort is
+  answered by the digit chain (its answer says `"method": "chain"`).
 - **The limit.** A reasoning still open after `decide.thinking_budget`
   tokens (`--decide-thinking-budget`, 2,048 by default, patchable live) is
   closed for the model, with the sentence and the `</think>` chat completions
@@ -294,11 +433,14 @@ curl http://127.0.0.1:8000/v1/decide \
   on an RTX 5090, where a readout takes a few tens of milliseconds. The
   tokens are in `usage.output_tokens`, and in
   `usage.output_tokens_details.reasoning_tokens`, which is there only when a
-  question reasoned; what the server fed after a reasoning (a close, the
-  answer's opening) is in `usage.input_tokens`.
+  question reasoned, a question whose answer then failed included; what the
+  server fed after a reasoning (a close, the answer's opening) is in
+  `usage.input_tokens`. A reasoned question is held to one request timeout,
+  its reasoning and its read together, counted from when it is asked
+  ([deadlines](deadlines.md)).
 - **Its text.** With `"include_reasoning": true` each reasoned answer carries
-  its reasoning, as written, in `reasoning_content`. Its tokens are counted
-  either way.
+  its reasoning, as written, in `reasoning_content`; an answer that is an
+  `error` carries none. Its tokens are counted either way.
 - **When it is worth it.** For a question the evidence settles only through
   an inference: whether a text supports a claim, an order of events, a count
   or a comparison. A question whose answer the evidence states outright gains
@@ -308,14 +450,18 @@ curl http://127.0.0.1:8000/v1/decide \
 
 Refused before any prefill, `422`: an effort that is not one of `none`,
 `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (`off` is `none`), on
-the request or on a question (`reasoning_effort_unknown`); an effort beside
-`"enable_thinking": false` (`malformed_request`); a template that cannot
+the request or on a question (`reasoning_effort_unknown`); an effort, the
+request's or a question's, beside `"enable_thinking": false`
+(`malformed_request`); a template that cannot
 close a reasoning before a decision's answer (`reasoning_effort_unsupported`);
 a state whose prompt, with a reasoning at its limit, would not fit the
-context (`context_exceeded`); and, for now, an effort on a `locate` or on a
-`point` or `box` answered by the heads, on the question or by the request
-(`reasoning_not_served`): ask them with `"reasoning_effort": "none"`, or a
-`point` or `box` with `"method": "chain"`. Thinking turned on by
+context (`context_exceeded`); and an effort, on the question or by the
+request, on a `point` or `box` asked with `"method": "head"` or a `locate` by
+the vote where the loaded file's calibration does not admit its heads after a
+reasoning (`heads_uncalibrated_after_reasoning`; on the 27B a head `box` and a
+vote): ask them with
+`"reasoning_effort": "none"`, a `point` or `box` with `"method": "chain"`, or
+a `locate` by the shortlist. Thinking turned on by
 `enable_thinking` or `chat_template_kwargs` is refused
 `thinking_unsupported`: only `reasoning_effort` closes the reasoning before
 the answer is read.
@@ -433,7 +579,9 @@ several sentences a two-part answer needs.
   window's prefix is kept while the questions over it run, so a second
   question over the same text costs its own short prefills, not the text's.
 - **Every prefill is billed**: `usage.input_tokens` counts windows, their
-  content-free baselines, a fold's levels and every `choice`; `output_tokens` is 0.
+  content-free baselines, a fold's levels and every `choice`; `output_tokens`
+  is 0 unless the `locate` reasons
+  ([`reasoning_effort`](#reasoning-before-the-answer)).
 - The Playground's **Decide** tab asks one (GitHub #277, #278): it counts the
   segments `within` cuts before you send, offers the kind, method and
   compression, and shows the answer's pointers and `found`.

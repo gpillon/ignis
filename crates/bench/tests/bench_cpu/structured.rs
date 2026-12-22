@@ -2,9 +2,12 @@
 //! transport against an in-process fake server: the same JSON answer and tool
 //! call asked free and held, alone and beside other requests, the server's
 //! counters read around each cell, and a model that refuses what is held
-//! (`model_unsupported`) reported with no figure. CPU-only (ADR 0006): the
-//! fake's tokens are sleeps, so what is tested is the scenario's logic.
+//! (`model_unsupported`) reported with no figure, and the drafts the requests
+//! beside a held one keep: flagged where a held request turns the rounds
+//! beside it plain. CPU-only (ADR 0006): the fake's tokens are sleeps, so what
+//! is tested is the scenario's logic.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +29,11 @@ struct Counters {
 struct Fake {
     /// The model serves nothing held: it refuses `response_format` and `strict`.
     unsupported: bool,
+    /// A held request turns every round beside it plain: while one is in
+    /// flight nothing drafts, the neighbours nor itself.
+    loses_drafts: bool,
+    /// The held requests in flight.
+    held: AtomicUsize,
     requests: Mutex<Vec<Value>>,
     counters: Mutex<Counters>,
 }
@@ -58,12 +66,27 @@ async fn completions(State(fake): State<Shared>, Json(body): Json<Value>) -> Res
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
     fake.requests.lock().unwrap().push(body.clone());
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    if held_json || held_tool {
+    let neighbour = body["messages"][0]["content"].as_str().is_some_and(|c| c.contains("printing press"));
+    let held = held_json || held_tool;
+    if held {
+        fake.held.fetch_add(1, Ordering::SeqCst);
+    }
+    // Where a held request costs its neighbours their drafts it runs long, so
+    // the moments between two of them, when a neighbour drafts again, are a
+    // small part of the window.
+    let millis = if fake.loses_drafts && held { 150 } else { 30 };
+    tokio::time::sleep(Duration::from_millis(millis)).await;
+    let plain = fake.loses_drafts && fake.held.load(Ordering::SeqCst) > 0;
+    if held {
+        fake.held.fetch_sub(1, Ordering::SeqCst);
+    }
+    if held || neighbour {
         let mut counters = fake.counters.lock().unwrap();
-        counters.misses += 1;
-        counters.drafted += 10;
-        counters.accepted += 7;
+        counters.misses += u64::from(held);
+        if !plain {
+            counters.drafted += 10;
+            counters.accepted += 7;
+        }
     }
     if tool.is_some() {
         return sse(vec![
@@ -110,7 +133,17 @@ struct FakeServer {
 
 impl FakeServer {
     fn start(unsupported: bool) -> Self {
-        let fake = Arc::new(Fake { unsupported, requests: Mutex::new(vec![]), counters: Mutex::new(Counters::default()) });
+        Self::with(unsupported, false)
+    }
+
+    fn with(unsupported: bool, loses_drafts: bool) -> Self {
+        let fake = Arc::new(Fake {
+            unsupported,
+            loses_drafts,
+            held: AtomicUsize::new(0),
+            requests: Mutex::new(vec![]),
+            counters: Mutex::new(Counters::default()),
+        });
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let app = Router::new()
             .route("/v1/models", get(models))
@@ -173,9 +206,31 @@ fn a_served_model_gets_the_four_asks_alone_and_beside_and_the_table_reads_them()
     assert!(requests.iter().any(|r| r.pointer("/tools/0/function/strict") == Some(&json!(true))));
     assert!(requests.iter().any(|r| r.pointer("/tools/0/function/strict") == Some(&json!(false))));
     let text = structured::render(&report);
-    for needle in ["run `dflash2 (7 drafts)`", "JSON answer", "tool call", "alone", "beside", "held/free", "70.0%"] {
+    for needle in ["run `dflash2 (7 drafts)`", "JSON answer", "tool call", "alone", "beside", "held/free", "70.0%", "drafts kept beside the held request"] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
+    // The held JSON answer asked the server to describe no schema of its own.
+    assert!(requests.iter().any(|r| r["response_format"]["type"] == "json_schema" && r["ignis_describe_schema"] == false));
+    // Beside a held request its neighbours kept their drafts: no flag.
+    assert!(report.flags.is_empty(), "{:?}", report.flags);
+    assert!(report.kinds.iter().all(|k| k.drafts_kept().is_some()), "{text}");
+}
+
+/// A held request that turns the rounds beside it plain leaves its
+/// neighbours no drafts while it runs, and the run says so: a flag per kind,
+/// exit 2.
+#[test]
+fn drafts_lost_beside_a_held_request_flag_the_run() {
+    let server = FakeServer::with(false, true);
+    let mut o = server.options();
+    o.repeats = 4;
+    o.neighbours = 2;
+    let report = structured::run(&o).unwrap();
+    assert!(report.voids.is_empty(), "{:?}", report.voids);
+    let text = structured::render(&report);
+    assert_eq!(report.flags.len(), 2, "both kinds lost their drafts: {:?}\n{text}", report.flags);
+    assert_eq!(report.exit_code(), 2);
+    assert!(text.contains("FLAG: JSON answer: beside the held request"), "{text}");
 }
 
 #[test]

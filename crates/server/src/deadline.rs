@@ -60,6 +60,13 @@ pub fn after(timeout: Duration) -> tokio::time::Instant {
     tokio::time::Instant::now() + if timeout.is_zero() { NO_DEADLINE } else { timeout }
 }
 
+/// The timeout left before `deadline`, for a step of a request held to it
+/// (a reasoned decision's read, GitHub #1002): never zero, which [`after`]
+/// reads as no deadline, so a passed one stays passed.
+pub fn left(deadline: tokio::time::Instant) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now()).max(Duration::from_nanos(1))
+}
+
 /// The deadline a request is held to: how long, and whether it is the one
 /// of a request that streams. Where a request's being streamed picks
 /// `server.stream_timeout` over `server.request_timeout`, and where every

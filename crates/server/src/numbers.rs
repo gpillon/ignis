@@ -84,15 +84,21 @@ pub const DEFAULT_DIGITS: u32 = 3;
 /// a caller who asked for four digits, and the test proves it changes
 /// nothing at three.
 pub fn point_system(digits: u32) -> String {
+    point_text(digits).joined()
+}
+
+/// [`point_system`] in its two parts ([`SystemText`]).
+pub fn point_text(digits: u32) -> SystemText {
     let max = scale(digits);
     let n = "N".repeat(digits as usize);
-    format!(
-        "You are given a screenshot and an instruction. Answer with the position on the screen \
-         the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the left edge, \
-         x={max} the right edge, y=0 the top edge and y={max} the bottom edge. Reply with only a \
-         JSON object of the form {{\"x\":{n},\"y\":{n}}}, {} digits each.",
-        spelled(digits)
-    )
+    SystemText {
+        asks: format!(
+            "You are given a screenshot and an instruction. Answer with the position on the screen \
+             the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the left edge, \
+             x={max} the right edge, y=0 the top edge and y={max} the bottom edge."
+        ),
+        form: format!("Reply with only a JSON object of the form {{\"x\":{n},\"y\":{n}}}, {} digits each.", spelled(digits)),
+    }
 }
 
 /// The system text a **box** question is put under.
@@ -108,16 +114,25 @@ pub fn point_system(digits: u32) -> String {
 /// from `point`'s numbers is reading across from numbers that are not about
 /// `box`.
 pub fn box_system(digits: u32) -> String {
+    box_text(digits).joined()
+}
+
+/// [`box_system`] in its two parts ([`SystemText`]).
+pub fn box_text(digits: u32) -> SystemText {
     let max = scale(digits);
     let n = "N".repeat(digits as usize);
-    format!(
-        "You are given a screenshot and an instruction. Answer with the bounding box on the \
-         screen the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the \
-         left edge, x={max} the right edge, y=0 the top edge and y={max} the bottom edge. Reply \
-         with only a JSON object of the form {{\"x0\":{n},\"y0\":{n},\"x1\":{n},\"y1\":{n}}}, \
-         where (x0,y0) is the top-left corner and (x1,y1) the bottom-right, {} digits each.",
-        spelled(digits)
-    )
+    SystemText {
+        asks: format!(
+            "You are given a screenshot and an instruction. Answer with the bounding box on the \
+             screen the instruction refers to. Use a 0-{max} scale on each axis, where x=0 is the \
+             left edge, x={max} the right edge, y=0 the top edge and y={max} the bottom edge."
+        ),
+        form: format!(
+            "Reply with only a JSON object of the form {{\"x0\":{n},\"y0\":{n},\"x1\":{n},\"y1\":{n}}}, \
+             where (x0,y0) is the top-left corner and (x1,y1) the bottom-right, {} digits each.",
+            spelled(digits)
+        ),
+    }
 }
 
 /// The system text a **number** question is put under.
@@ -140,14 +155,67 @@ pub fn box_system(digits: u32) -> String {
 /// exposed plainly because it is the primitive the other two are made of;
 /// `point`'s numbers are `point`'s and do not transfer.
 pub fn number_system(digits: u32) -> String {
+    number_text(digits).joined()
+}
+
+/// [`number_system`] in its two parts ([`SystemText`]): the reply's form
+/// carries the width and the alignment clause.
+pub fn number_text(digits: u32) -> SystemText {
     let max = scale(digits);
-    format!(
-        "Apply the supplied instruction to the supplied evidence and answer with a single whole \
-         number from 0 to {max}. Reply with only a JSON object of the form {{\"value\":{}}}, {} \
-         digits, right-aligned and padded on the left with zeros.",
-        "N".repeat(digits as usize),
-        spelled(digits)
-    )
+    SystemText {
+        asks: format!(
+            "Apply the supplied instruction to the supplied evidence and answer with a single whole \
+             number from 0 to {max}."
+        ),
+        form: format!(
+            "Reply with only a JSON object of the form {{\"value\":{}}}, {} digits, right-aligned and \
+             padded on the left with zeros.",
+            "N".repeat(digits as usize),
+            spelled(digits)
+        ),
+    }
+}
+
+/// A constrained decode's system text in its two parts (GitHub #1001): what
+/// it asks, and the sentence that gives the reply's form, the text's last.
+/// Joined by a space they are the kind's text, byte for byte; a text that
+/// offers **"no value"** goes between them or after them
+/// ([`SystemText::offering_no_value`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemText {
+    /// Everything before the reply's form.
+    pub asks: String,
+    /// The sentence that gives the reply's form: on a `number` its width and
+    /// the alignment clause (GitHub #254), on a `scalar` its terminator.
+    pub form: String,
+}
+
+impl SystemText {
+    /// The kind's own text, the one served under `off`.
+    pub fn joined(&self) -> String {
+        format!("{} {}", self.asks, self.form)
+    }
+
+    /// The text offering "no value" in `wording` (`decide.no_value_wording`):
+    /// `{null}` stands for `null_reply`, the answer's own object with no
+    /// value, and `{form}` for [`SystemText::form`], put where it stands; a
+    /// wording without `{form}` follows the form, and an empty one says
+    /// nothing of it.
+    ///
+    /// One wording for every kind and every model, chosen by measurement:
+    /// the first text, fixed in code, said it inside the reply's form on a
+    /// `number` and lost the alignment #254 settled on the 27B, 4700 for 47
+    /// (`docs/findings/2026-12-22-a-constrained-decode-says-no-value.md`).
+    pub fn offering_no_value(&self, wording: &str, null_reply: &str) -> String {
+        let wording = wording.replace("{null}", null_reply);
+        if wording.trim().is_empty() {
+            return self.joined();
+        }
+        match wording.contains("{form}") {
+            true => format!("{} {}", self.asks, wording.replace("{form}", &self.form)),
+            false => format!("{} {} {}", self.asks, self.form, wording),
+        }
+    }
 }
 
 /// The largest value `digits` digits can carry: the scale the prompt
@@ -525,6 +593,7 @@ mod tests {
         let draw = |digit: usize, probability: f32| Draw {
             token: plan.digit_tokens[digit],
             probability,
+            measured: None,
         };
         // 7, 6, 7 — the measured `large` scene's x axis.
         let drawn = [draw(7, 0.993), draw(6, 0.981), draw(7, 0.574)];
@@ -550,6 +619,7 @@ mod tests {
         let draw = |digit: usize, probability: f32| Draw {
             token: plan.digit_tokens[digit],
             probability,
+            measured: None,
         };
         // `3` right-aligned in a three-digit field, with the hundreds zero
         // at the probability a live server actually reported for it.
@@ -595,8 +665,8 @@ mod tests {
     fn a_leading_zero_on_a_point_is_a_digit_and_keeps_its_uncertainty() {
         let plan = plan(POINT_LAYOUT, 3, &per_character).expect("a plan");
         assert!(!plan.left_padded, "point_system asks for a scale, not a padded field");
-        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p };
-        let literal = |token: TokenId| Draw { token, probability: 1.0 };
+        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p, measured: None };
+        let literal = |token: TokenId| Draw { token, probability: 1.0, measured: None };
         let separator: Vec<Draw> = per_character(",\"y\":")
             .expect("the literal")
             .into_iter()
@@ -622,10 +692,10 @@ mod tests {
         // that swallowed those would read a literal's token as a digit and
         // fail, which is what the ranges are for.
         let plan = plan(POINT_LAYOUT, 2, &per_character).expect("a plan");
-        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p };
+        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p, measured: None };
         let mut drawn = vec![digit(3, 1.0), digit(1, 1.0)];
         for step in &plan.schedule.steps()[plan.axes[0].digits.end..plan.axes[1].digits.start] {
-            drawn.push(Draw { token: step[0], probability: 1.0 });
+            drawn.push(Draw { token: step[0], probability: 1.0, measured: None });
         }
         drawn.extend([digit(2, 1.0), digit(4, 0.5)]);
         let readings = read(&plan, &drawn).expect("the literal's draws are skipped");

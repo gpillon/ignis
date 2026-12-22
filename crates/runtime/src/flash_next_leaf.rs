@@ -54,8 +54,8 @@ use ignis_core::{ArtifactHash, BlobIdentity};
 
 use crate::cuda_leaf::{close_id, encode_into_pool, redirect_stop_ids, step_redirect};
 use crate::{
-    AttentionRead, DecodeLane, DrawRedirect, LaneRun, MultimodalSpan, ReservedBytes, RuntimeStats, StepLeaf,
-    TransferWindow,
+    AttentionRead, DecodeLane, DrawRedirect, LaneRun, MultimodalSpan, ReservedBytes, RuntimeStats, SpanDrawn,
+    StepLeaf, TransferWindow,
 };
 
 /// The block before the pool's bytes in a Flash-Next blob: the n-gram
@@ -684,6 +684,7 @@ impl FlashNextLeaf {
                     close_id: close_id(lane.reasoning_close),
                 },
                 permitted_temperature: lane.params.permitted_temperature,
+                measured: None,
             })
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
@@ -772,7 +773,7 @@ impl FlashNextLeaf {
         redirect: Option<&mut DrawRedirect<'_>>,
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         self.hand_back(model)?;
         self.run_prefill_span(
             model,
@@ -810,7 +811,7 @@ impl FlashNextLeaf {
         mut redirect: Option<&mut DrawRedirect<'_>>,
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
-    ) -> Result<f32, (&'static str, String)> {
+    ) -> Result<SpanDrawn, (&'static str, String)> {
         let mut context = sequence.context.clone();
         // GitHub #951: the next span the scheduler named for this prefill, taken.
         let next_span = std::mem::take(&mut sequence.next_span);
@@ -850,6 +851,8 @@ impl FlashNextLeaf {
                 permitted: &permitted,
                 redirect: step_redirect(redirect.as_deref(), &stop_ids),
                 permitted_temperature: params.permitted_temperature,
+                // GitHub #1001: the "no value" its first step measures.
+                measured: params.measured.map(|token| token as i32),
             },
             &mut fill,
             span,
@@ -864,7 +867,7 @@ impl FlashNextLeaf {
         if let Some(redirect) = redirect.as_deref_mut() {
             redirect.redirected = drawn.redirected;
         }
-        Ok(drawn.probability)
+        Ok(SpanDrawn { probability: drawn.probability, measured: drawn.measured })
     }
 
     /// A blob's bytes: the context block, then the pool's `pool_bytes`.
@@ -1233,7 +1236,7 @@ impl StepLeaf for FlashNextLeaf {
         redirect: Option<&mut DrawRedirect<'_>>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         if attention.is_some() {
             return Err(leaf_error("prefill", "Qwen3.8-Flash-Next serves no attention readouts".to_string()));
         }
@@ -1274,7 +1277,7 @@ impl StepLeaf for FlashNextLeaf {
         span: MultimodalSpan<'_, Self::Media>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         if attention.is_some() {
             return Err(leaf_error("prefill", "Qwen3.8-Flash-Next serves no attention readouts".to_string()));
         }

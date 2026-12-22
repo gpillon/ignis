@@ -681,7 +681,14 @@ impl TemplateProvider for ArtifactTemplateProvider {
                     })
                     .collect();
                 let vocab = ignis_grammar::Vocab::new(entries, &[vocabulary.stop]);
-                Some(Arc::new(ignis_grammar::GrammarCache::within(vocab, vocabulary.limits).with_added_texts(added)))
+                let cache = ignis_grammar::GrammarCache::within(vocab, vocabulary.limits).with_added_texts(added);
+                // A model whose calls stand between two tokens has them held
+                // in that form (GitHub #1008).
+                let cache = match self.set.chat_format() {
+                    ChatFormat::Qwen4 { call: [open, close], .. } => cache.with_call_tokens(open, close),
+                    ChatFormat::Template => cache,
+                };
+                Some(Arc::new(cache))
             })
             .clone()
     }

@@ -54,7 +54,7 @@ completions (GitHub #282): the wire Codex CLI, the OpenAI SDKs'
   `ignis_describe_schema` is `false`
   ([Structured output](structured-output.md)).
 - **`strict: true` on a function tool holds its calls**, on the
-  27B: `strict` sits flat
+  27B and from 0.12.2 on Qwen4-35B-A3B: `strict` sits flat
   beside the tool's `name`, and every call to such a strict tool names a
   tool the request declares and carries `arguments` valid under its
   `parameters`, in the order you sent its `properties` in, over HTTP and over
@@ -66,10 +66,11 @@ completions (GitHub #282): the wire Codex CLI, the OpenAI SDKs'
   `param` the tool's field where you sent it: `tools[1].parameters`, or
   `tools[1].function.parameters` for a tool in the chat shape; the WebSocket
   mode answers the same refusal as an `error` event. On Flash-Next `strict`
-  is accepted and inert (GitHub #581), and echoed `false`; Qwen4-35B-A3B
-  refuses `strict: true` ([Held tools](structured-output.md#held-tools-strict-true)).
+  is accepted and inert (GitHub #581), and echoed `false`; 0.12.1 refuses
+  `strict: true` on Qwen4-35B-A3B ([Held tools](structured-output.md#held-tools-strict-true)).
 - **A function tool sent without `strict` is normalized and held**,
-  on the 27B, as OpenAI's Responses API does by default:
+  on the 27B and from 0.12.2 on Qwen4-35B-A3B, as OpenAI's Responses API
+  does by default:
   its `parameters` are put in strict form, every
   object closed, so a call names no parameter they do not declare, and an
   optional parameter, one `required` does not list, may be left out and
@@ -81,7 +82,7 @@ completions (GitHub #282): the wire Codex CLI, the OpenAI SDKs'
   tool free, as before, so an agent CLI that sends `false` on every tool
   sees no change, unless the operator holds every tool
   ([Holding every tool](structured-output.md#holding-every-tool)). On
-  Flash-Next and Qwen4-35B-A3B no tool is normalized.
+  Flash-Next no tool is normalized, nor on Qwen4-35B-A3B in 0.12.1.
 - **The response's `tools` echo the `strict` each tool was served with**:
   a tool you sent without one (or with `null`) carries `strict: true` where
   its calls are held and `strict: false` where they are not (a schema that
@@ -89,8 +90,8 @@ completions (GitHub #282): the wire Codex CLI, the OpenAI SDKs'
   `name`, or in its `function` for a tool in the chat shape; a `strict` you
   sent is echoed as you sent it (under `--model-tool-arguments held` only
   `strict: true` is, and a tool sent `strict: false` carries the one it was
-  served with), but on Flash-Next and Qwen4-35B-A3B, which hold no tool's
-  calls, every tool echoes `strict: false`.
+  served with), but on Flash-Next, which holds no tool's calls, every tool
+  echoes `strict: false`, as on Qwen4-35B-A3B in 0.12.1.
 - A length stop ends `incomplete` (`max_output_tokens`), an engine error
   `failed`; `usage` carries `input_tokens_details.cached_tokens` and
   `output_tokens_details.reasoning_tokens`. A tool call the cap cuts before it

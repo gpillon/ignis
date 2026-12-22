@@ -100,6 +100,7 @@ fn run(compute: &MockCompute, program: &Schedule) -> Vec<Draw> {
         drawn.push(Draw {
             token: outcome.tokens[0],
             probability: outcome.probabilities[0],
+            measured: None,
         });
     }
     drawn
@@ -602,5 +603,127 @@ mod terminator {
         assert!(schedule.ends_on(END));
         assert!(!schedule.ends_on(20));
         assert!(schedule.step(1).expect("a step").contains(&20), "20 is still drawable");
+    }
+}
+
+/// GitHub #1001: a constrained decode whose first step offers **"no value"**.
+/// The prefill that draws the first step measures it, and the share comes
+/// back on the trace's first draw; a run that may draw it and does ends
+/// there, at its prefill, with no round.
+mod no_value {
+    use std::sync::Arc;
+
+    use ignis_core::constrained::{Draw, Schedule};
+    use ignis_core::mock::MockCompute;
+    use ignis_core::types::{DecodeParams, RequestClass, RequestInput, SchedEvent, TokenId};
+    use ignis_core::{ConcreteScheduler, FinishReason, Scheduler, SchedulerConfig};
+
+    const MODEL: &str = "qwen3.8-27b";
+    /// "No value": a token no step permits.
+    const NULL: TokenId = 99;
+
+    fn schedule(drawable: bool) -> Schedule {
+        Schedule::new(vec![vec![10, 11, 12], vec![20, 21, 22], vec![30, 31, 32]])
+            .expect("three legal steps")
+            .offering_no_value(NULL, drawable)
+            .expect("no step permits it")
+    }
+
+    fn request(schedule: Schedule) -> RequestInput {
+        RequestInput {
+            model: MODEL.into(),
+            tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            params: DecodeParams::default(),
+            multimodal: None,
+            opener_tokens: None,
+            user_turn_tokens: None,
+            system_block_tokens: None,
+            reuse_boundaries: Vec::new(),
+            decision: None,
+            constrained: Some(Arc::new(schedule)),
+            forced_literal: None,
+            grammar: None,
+            warm_up: false,
+        }
+    }
+
+    /// The tokens, the trace and the finish of `schedule` run over `compute`.
+    fn run(compute: Arc<MockCompute>, schedule: Schedule) -> (Vec<TokenId>, Vec<Draw>, FinishReason) {
+        let mut sched = ConcreteScheduler::with_config(
+            SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },
+            compute,
+        );
+        sched.submit(request(schedule), RequestClass::Agent).expect("admitted");
+        let mut tokens = Vec::new();
+        let mut finished = None;
+        let mut ticks = 0;
+        while !sched.is_idle() {
+            for event in sched.advance() {
+                match event {
+                    SchedEvent::Token { token, .. } => tokens.push(token),
+                    SchedEvent::Done { reason, drawn, .. } => finished = Some((drawn.expect("a trace"), reason)),
+                    _ => {}
+                }
+            }
+            ticks += 1;
+            assert!(ticks < 200, "the engine never went idle");
+        }
+        let (drawn, reason) = finished.expect("the request completed");
+        (tokens, drawn, reason)
+    }
+
+    /// Measured and not drawable: the prefill that draws the first step
+    /// names it, the run is the schedule's from its own sets, and the
+    /// share rides the first draw alone.
+    #[test]
+    fn a_run_measures_its_no_value_at_its_first_draw_and_draws_its_own_tokens() {
+        let compute = Arc::new(MockCompute::new().with_measured_share(0.8));
+        let (tokens, drawn, reason) = run(compute.clone(), schedule(false));
+        assert_eq!(tokens.len(), 3, "a whole run, though the share is over one half: {tokens:?}");
+        assert!(!tokens.contains(&NULL), "{tokens:?}");
+        assert_eq!(reason, FinishReason::Stop);
+        assert_eq!(drawn[0].measured, Some(0.8), "{drawn:?}");
+        assert!(drawn[1..].iter().all(|draw| draw.measured.is_none()), "{drawn:?}");
+        let measured: Vec<Option<TokenId>> =
+            compute.prefill_calls().into_iter().flatten().map(|job| job.params.measured).collect();
+        assert_eq!(measured.last(), Some(&Some(NULL)), "the prefill that draws the first step measures it: {measured:?}");
+        assert!(
+            compute.decode_calls().into_iter().flatten().all(|job| job.params.measured.is_none()),
+            "and no round measures anything"
+        );
+    }
+
+    /// Drawable and drawn: the run ends on it at its prefill, which drew it,
+    /// and no round is asked for.
+    #[test]
+    fn a_run_that_draws_its_no_value_ends_at_its_prefill() {
+        let compute = Arc::new(MockCompute::new().with_measured_share(0.8));
+        let (tokens, drawn, reason) = run(compute.clone(), schedule(true));
+        assert_eq!(tokens, vec![NULL]);
+        assert_eq!(drawn.len(), 1, "{drawn:?}");
+        assert_eq!((drawn[0].probability, drawn[0].measured), (0.8, Some(0.8)), "drawn at its own share");
+        assert_eq!(reason, FinishReason::Stop);
+        assert!(compute.decode_calls().is_empty(), "no round: {:?}", compute.decode_calls());
+    }
+
+    /// Drawable and not drawn: the run is the schedule's, its first token
+    /// one of the first step's own.
+    #[test]
+    fn a_run_that_may_draw_its_no_value_and_does_not_runs_its_schedule() {
+        let (tokens, drawn, _) = run(Arc::new(MockCompute::new().with_measured_share(0.2)), schedule(true));
+        assert_eq!(tokens.len(), 3, "{tokens:?}");
+        assert!([10, 11, 12].contains(&tokens[0]), "{tokens:?}");
+        assert_eq!(drawn[0].measured, Some(0.2));
+        assert!(drawn[0].probability <= 0.8, "the first draw's share of a set that held 0.2 for no value: {drawn:?}");
+    }
+
+    /// A schedule that offers none measures nothing, as before the field.
+    #[test]
+    fn a_run_that_offers_no_value_measures_nothing() {
+        let schedule = Schedule::new(vec![vec![10, 11, 12], vec![20, 21, 22]]).expect("two legal steps");
+        let compute = Arc::new(MockCompute::new().with_measured_share(0.8));
+        let (_, drawn, _) = run(compute.clone(), schedule);
+        assert!(drawn.iter().all(|draw| draw.measured.is_none()), "{drawn:?}");
+        assert!(compute.prefill_calls().into_iter().flatten().all(|job| job.params.measured.is_none()));
     }
 }

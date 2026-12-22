@@ -12,7 +12,7 @@ use ignis_core::vision::{Grid, MediaItem, Multimodal, TokenSpan};
 use ignis_core::pointing::{AttentionQuery, PointingHead, SetQuery, SetRead};
 use ignis_runtime::{
     AttentionRead, DecodeLane, DrawRedirect, LaneRun, Model, MultimodalSpan, RuntimeCompute, RuntimeStats,
-    StepLeaf,
+    SpanDrawn, StepLeaf,
 };
 
 /// The stub's output-head width (GitHub #237). Small enough to write out in
@@ -22,6 +22,9 @@ const STUB_VOCAB: u32 = 16;
 /// number, neither absent nor certain, so a caller that never reads the
 /// trace cannot pass by reporting zero uncertainty.
 const STUB_PERMITTED_PROBABILITY: f32 = 0.75;
+/// GitHub #1001: the share the stub gives a measured token beside a
+/// constrained draw.
+const STUB_MEASURED_SHARE: f32 = 0.625;
 
 #[derive(Default)]
 struct Calls {
@@ -310,7 +313,7 @@ impl StepLeaf for StubLeaf {
         span: MultimodalSpan<'_, Self::Media>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         self.calls.lock().unwrap().multimodal_spans.push(SpanCall {
             start: start_position,
             positions: span.positions.to_vec(),
@@ -497,7 +500,7 @@ impl StepLeaf for StubLeaf {
         redirect: Option<&mut DrawRedirect<'_>>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         {
             let mut calls = self.calls.lock().unwrap();
             calls.attention_asked.push(attention.as_ref().map(|read| read.query.clone()));
@@ -584,9 +587,13 @@ impl StepLeaf for StubLeaf {
         // does — the *first* permitted id, which is enough to tell one
         // step's set from another's, at a probability that is neither 0 nor
         // 1 so a caller that ignores the trace cannot pass by accident.
+        // GitHub #1001: and a measured token's share beside it.
         Ok(match permitted.is_empty() {
-            true => 0.0,
-            false => STUB_PERMITTED_PROBABILITY,
+            true => SpanDrawn::default(),
+            false => SpanDrawn {
+                probability: STUB_PERMITTED_PROBABILITY,
+                measured: params.measured.map(|_| STUB_MEASURED_SHARE),
+            },
         })
     }
 
@@ -739,6 +746,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
         thinking_budget: None,
         starts_in_reasoning: false,
         permitted_temperature: 1.0,
+        measured: None,
     };
     let right = DecodeParams {
         max_tokens: Some(4),
@@ -752,6 +760,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
         thinking_budget: None,
         starts_in_reasoning: false,
         permitted_temperature: 1.0,
+        measured: None,
     };
     compute
         .prefill_step(&[
@@ -826,6 +835,26 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
     let calls = leaf.calls.lock().unwrap();
     assert_eq!(calls.prefill_params, vec![left, right]);
     assert_eq!(calls.decode_params, vec![vec![left, right]]);
+}
+
+/// GitHub #1001: a constrained prefill's measured token reaches the leaf with
+/// the job's params, and the share the leaf reports beside the draw leaves
+/// with the prefill's outcome; a prefill that measures nothing reports none.
+#[test]
+fn a_prefills_measured_share_leaves_with_its_outcome() {
+    let (leaf, compute) = reporting(StubLeaf::with_tokens([3, 4]));
+    let digits: ignis_core::constrained::PermittedSet = vec![3, 4, 5].into();
+    let measuring = PrefillJob {
+        permitted: Some(digits.clone()),
+        params: DecodeParams { measured: Some(9), ..DecodeParams::default() },
+        ..prefill(1, Some(8))
+    };
+    let outcomes = compute.prefill_step(&[measuring, PrefillJob { permitted: Some(digits), ..prefill(2, Some(8)) }]).unwrap();
+    assert_eq!(leaf.calls.lock().unwrap().prefill_params[0].measured, Some(9), "the token reached the leaf");
+    assert_eq!(outcomes[0].measured, Some(STUB_MEASURED_SHARE));
+    assert_eq!(outcomes[1].measured, None, "a prefill that measured nothing reports nothing");
+    let emitted = outcomes[0].emitted.as_ref().expect("the prefill emits its draw");
+    assert_eq!(emitted.probabilities, vec![STUB_PERMITTED_PROBABILITY], "the draw's own probability, beside it");
 }
 
 /// GitHub #242: the adapter holds the leaf's one-round lag so the scheduler
@@ -3171,6 +3200,27 @@ fn a_round_that_emits_its_draw_sends_it_with_its_probability() {
     }
     let after = compute.decode_step(&[round_after(true, 6, None)]).unwrap().remove(0);
     assert!(after.tokens.is_empty() && after.probabilities.is_empty(), "nothing held for the round after: {after:?}");
+}
+
+/// GitHub #996: a round that must emit its draw and finds no pending token
+/// at the leaf lost the draw: the round fails, the sequence put back, never a
+/// token the reply goes without while the scheduler counts it sent.
+#[test]
+fn a_round_that_must_emit_a_draw_the_leaf_does_not_name_fails_rather_than_drop_it() {
+    let (leaf, compute) = reporting(StubLeaf::with_tokens([3, 4, 5]));
+    let digits: ignis_core::constrained::PermittedSet = vec![3, 4, 5].into();
+    compute
+        .prefill_step(&[PrefillJob {
+            permitted: Some(digits.clone()),
+            ..prefill(1, Some(8))
+        }])
+        .unwrap();
+    let emits = || DecodeJob { emits_draw: true, ..round_after(true, 7, Some(digits.clone())) };
+    leaf.calls.lock().unwrap().pending_reported = false;
+    assert!(compute.decode_step(&[emits()]).is_err(), "a draw the leaf does not name is an error");
+    leaf.calls.lock().unwrap().pending_reported = true;
+    let round = compute.decode_step(&[emits()]).expect("the sequence was put back").remove(0);
+    assert_eq!(round.tokens.len(), 1, "the round after emits its draw: {round:?}");
 }
 
 /// #518: `max_tokens` clamps the round after the prefill counting the anchor

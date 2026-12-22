@@ -173,7 +173,7 @@ impl Parameters {
     }
 
     /// The declared, unwritten parameters an opener may name.
-    fn openable<'a>(&'a self, written: &'a [bool]) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    pub(crate) fn openable<'a>(&'a self, written: &'a [bool]) -> impl Iterator<Item = (usize, &'a str)> + 'a {
         self.declared
             .iter()
             .enumerate()

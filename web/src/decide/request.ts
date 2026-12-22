@@ -12,12 +12,28 @@ export const DECIDE_PATH = "/v1/decide";
 /** One digit of a constrained answer, and the model's own confidence in it. */
 export type DigitDraw = { digit: number; probability: number };
 
-/** One question's answer. The tag is `decide.rs`'s `Answer`. */
+/**
+ * One question's answer. The tag is `decide.rs`'s `Answer`.
+ *
+ * With the undetermined option (GitHub #998, `hidden` by the server's
+ * default) a readout's probabilities are shares of the whole, beside the
+ * option's own `undetermined`, and may sum to less than 1; under `answer` a
+ * `choice` the option won chose `null`, and a constrained decode that drew
+ * "no value" (GitHub #1001) has a `null` value and none of its reading's
+ * other fields.
+ */
 export type Answer =
-  | { type: "noul"; noul: number }
-  | { type: "choice"; choice: string; probabilities: Record<string, number>; confidence: number }
-  | { type: "score"; score: number; legend: Record<string, string>; probabilities: Record<string, number>; confidence: number }
-  | { type: "number"; number: number; uncertainty: number; digits: DigitDraw[] }
+  | { type: "noul"; noul: number; undetermined?: number }
+  | { type: "choice"; choice: string | null; probabilities: Record<string, number>; confidence: number; undetermined?: number }
+  | {
+      type: "score";
+      score: number;
+      legend: Record<string, string>;
+      probabilities: Record<string, number>;
+      confidence: number;
+      undetermined?: number;
+    }
+  | { type: "number"; number: number | null; uncertainty?: number; digits?: DigitDraw[]; undetermined?: number }
   // A `scalar` closes its own object (GitHub #255), so `text` is what the
   // model actually wrote and `value` is what that spelling parsed to — `3`
   // and `3.0` are the same number and not the same answer. `uncertainty` is
@@ -26,7 +42,15 @@ export type Answer =
   // hold no place, so a trace shorter than `text` is right. A negative's
   // `sign` is its own draw beside them (GitHub #670), counted in
   // `uncertainty`; a positive has none.
-  | { type: "scalar"; value: number; text: string; uncertainty: number; digits: DigitDraw[]; sign?: { probability: number } }
+  | {
+      type: "scalar";
+      value: number | null;
+      text?: string;
+      uncertainty?: number;
+      digits?: DigitDraw[];
+      sign?: { probability: number };
+      undetermined?: number;
+    }
   // A `point` and a `box` say which method answered them (GitHub #260, #263).
   // A `head` answer is read in one pass off the calibrated heads and carries
   // no digit trace, only the `region` it was read from; a `chain` answer
@@ -39,12 +63,13 @@ export type Answer =
   | {
       type: "point" | "box";
       method?: "head" | "chain";
-      pixels: Record<string, number>;
-      normalized: Record<string, number>;
-      uncertainty: Record<string, number>;
+      pixels: Record<string, number> | null;
+      normalized?: Record<string, number>;
+      uncertainty?: Record<string, number>;
       region?: { cells: number; share: number };
       extent?: Record<string, number>;
       digits?: Record<string, DigitDraw[]>;
+      undetermined?: number;
     }
   // A `locate` names a segment of the target by its index from 0 (GitHub
   // #275), and `value` is that segment as the caller sent it: a line as a

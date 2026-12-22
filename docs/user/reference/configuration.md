@@ -533,7 +533,7 @@ Whether structured output describes a `json_schema` request's schema to the mode
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-How the 27B serves a tool a request does not send `strict: true` (spec #582, ADR 0094), on chat completions and `/v1/responses`: `as-sent`, each tool as sent (a tool sent without `strict` free on chat completions and normalized on `/v1/responses`, as OpenAI serves them, one sent `strict: false` free); `held`, every such tool, `strict: false` included, normalized into strict form and its calls held where its schema allows it: its objects closed, so no parameter it does not declare, an optional parameter left out of the arguments when the model leaves it out. A schema that cannot be normalized stays free, never refused, and a strict tool stays strict either way. On Flash-Next, whose start accepts it too, it changes nothing until it holds tool calls (#581).
+How the 27B and Qwen4-35B-A3B serve a tool a request does not send `strict: true` (spec #582, ADR 0094, GitHub #1008), on chat completions and `/v1/responses`: `as-sent`, each tool as sent (a tool sent without `strict` free on chat completions and normalized on `/v1/responses`, as OpenAI serves them, one sent `strict: false` free); `held`, every such tool, `strict: false` included, normalized into strict form and its calls held where its schema allows it: its objects closed, so no parameter it does not declare, an optional parameter left out of the arguments when the model leaves it out. A schema that cannot be normalized stays free, never refused, and a strict tool stays strict either way. On Flash-Next, whose start accepts it too, it changes nothing until it holds tool calls (#581).
 
 ### `model.loop_guard`
 
@@ -2808,7 +2808,7 @@ List the connector's tools that change the server (the configuration, a model do
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this": `hidden`, the default on every model (ADR 0116), takes its share and never wins, so the answer's probabilities sum to less than 1; `answer` may win; `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it; a `number`, `scalar`, `point`, `box` or `locate` is not reached by it.
+Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this", and a `number`, `scalar`, `point` or `box` by the digit chain "no value" at its first step: `hidden`, the default on every model (ADR 0116), takes its share and never wins, so the answer's probabilities sum to less than 1; `answer` may win; `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it; a `locate` and a `point` or `box` the heads answer are not reached by it, nor is a constrained decode on a model whose tokenizer splits `null`.
 
 ### `decide.undetermined_wording`
 
@@ -2821,7 +2821,20 @@ Whether a `noul`, `choice` or `score` a request leaves unset carries the undeter
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence. The default was chosen by measurement on the twin set (GitHub #1000); another wording is an unmeasured one.
+What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence. The default was chosen by measurement on the twin set (GitHub #1000); another wording is an unmeasured one. A constrained decode's "no value" lists no option and is said in `no_value_wording`.
+
+### `decide.no_value_wording`
+
+| | |
+|---|---|
+| Flag | `--decide-no-value-wording` |
+| Env var | `IGNIS_DECIDE_NO_VALUE_WORDING` |
+| Kind | `text` |
+| Default | `If the evidence does not give the answer, reply with {null} instead.` |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+What the prompt of a `number`, `scalar`, `point` or `box` by the digit chain says of "no value" where it offers it, the same text for every model and kind: `{null}` stands for the answer's object with no value (`{"value":null}`, `{"x":null}`, `{"x0":null}`), `{form}` for the question's sentence giving the reply's form, which a text without `{form}` follows; empty, the prompt says nothing of it. The default was chosen by measurement (GitHub #1001); another text is an unmeasured one.
 
 ### `decide.thinking_budget`
 

@@ -5,8 +5,9 @@
 //! on a **miss**, asks the leaf to draw that position again restricted to
 //! what the grammar allows (`StepLeaf::repair`, `ignis_program_repair`). The
 //! scores live on the device, so only the card can check it. At the leaf
-//! seam, greedy, on a load with the MTP head -- a held lane decodes plain
-//! rounds, without drafts, until #994 -- each part pins:
+//! seam, greedy, on a load with the MTP head -- a held lane's round with no
+//! host cut is plain, without drafts (the host cut's own test is
+//! `qwen4_verify_cut_gpu.rs`) -- each part pins:
 //!
 //! 1. **The prefill's draw** (a held request's prompt keeps its draw's
 //!    scores, `keeps_scores`): a repair is the masked argmax of the logits the
@@ -205,7 +206,7 @@ fn a_held_draw_is_repaired_from_the_scores_its_call_kept_on_a_plain_round_and_af
     assert!(set.contains(&under_the_set));
     let run = s.round(&mut [&mut subject], true, &[]);
     assert_eq!(run[0].tokens, vec![repaired], "the first round consumes the prefill's repaired token");
-    assert!(run[0].spec.is_none(), "a held lane's round is plain until #994: {:?}", run[0].spec);
+    assert!(run[0].spec.is_none(), "a held lane's round with no host cut is plain: {:?}", run[0].spec);
     assert_eq!(s.pending(&subject), free_draw, "the subject's round draws what the first control's drew");
     let repaired = s.repair(&mut subject, greedy, &set).expect("a plain round's draw keeps its scores");
     assert_eq!(repaired, under_the_set, "repairing the free draw to the set is drawing under the set");

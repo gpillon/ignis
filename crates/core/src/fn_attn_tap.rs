@@ -29,6 +29,12 @@ use std::ffi::{CStr, c_char};
 use std::ops::Range;
 
 /// Head dimension of the program's attention.
+///
+/// This and the constants below restate the program's geometry (the
+/// indexer's for [`DENSE_KEYS`],
+/// [`crate::compute::IndexerGeometry::dense_threshold`]): the kernel's tap
+/// checks its own copy against the geometry when it records, this test-only
+/// side checks none, so a change of the geometry changes them here too.
 pub const HEAD_DIM: usize = 256;
 /// KV heads per attention layer; query head `h` reads KV head
 /// `h / (q_heads / KV_HEADS)`.

@@ -272,13 +272,13 @@ the questions read from its logits and the ones drawn under a constraint, not
 a `locate` nor a `point` or `box` read off the attention heads (0.12.1
 answers `model_unsupported` to every decision), and serves
 [structured output](../api/structured-output.md) (`response_format`,
-`text.format`), which 0.12.1 refuses. These are refused, each with an error
-that names the model:
+`text.format`) and [held tools](../api/structured-output.md#held-tools-strict-true)
+(`strict: true`, `--model-tool-arguments held`), which 0.12.1 refuses. This is
+refused, with an error that names the model:
 
 | Request | Code |
 |---|---|
 | a video part | `video_unsupported` |
-| a tool held to its schema (`strict: true`) | `model_unsupported` |
 
 A conversation's next turn reads only what is new
 ([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding uses the model's

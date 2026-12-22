@@ -422,9 +422,26 @@ impl Default for IgnisPrefillGraphStats {
     }
 }
 
+/// The share a prefill's draw measured (GitHub #1001), as the step reads it
+/// back: what the leaf wrote through `out_measured_share` where it was
+/// armed, `None` where it was not, or where the leaf never wrote it (a call
+/// that did not draw), which leaves the `NaN` it was armed with.
+pub(crate) fn measured_share(armed: bool, share: f32) -> Option<f32> {
+    armed.then_some(share).filter(|share| !share.is_nan())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GitHub #1001: a measured share is read only where it was armed and
+    /// the leaf wrote it; armed and never written, it is none, not `NaN`.
+    #[test]
+    fn a_measured_share_is_read_where_it_was_armed_and_written() {
+        assert_eq!(measured_share(true, 0.25), Some(0.25));
+        assert_eq!(measured_share(false, 0.25), None);
+        assert_eq!(measured_share(true, f32::NAN), None, "armed and never written");
+    }
 
     /// GitHub #267: `ignis_decode_options` with the teacher forcing appended
     /// last, so every field the serving path sets keeps its offset. uint32

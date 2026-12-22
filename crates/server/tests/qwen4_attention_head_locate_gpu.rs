@@ -38,7 +38,14 @@
 //! `IGNIS_LOCATE_SET=<dir with manifest.json>` (required),
 //! `IGNIS_LOCATE_OUT=<dir>` (default: the OS temp dir), `IGNIS_LOCATE_LIMIT=<n>`
 //! for a smoke run, `IGNIS_LOCATE_RESUME=1` to continue a dump a crash cut
-//! short. The dump: `<set>-qwen4-<kv>.bin` (and `-every.bin`), f16
+//! short. For the study #992: `IGNIS_LOCATE_VARIANTS=s2,s2-na` dumps only the
+//! prefills it names (the copy scaffold the endpoint serves and its twin),
+//! and `IGNIS_LOCATE_MAX_CONTEXT=<tokens>` (default 20,480, the longest
+//! `generate.py` state) loads the context a longer set needs. A prefill whose
+//! tokens one already dumped in the run prefilled -- the content-free twin
+//! of a state several questions share -- is not prefilled again: its row
+//! names the first one's offset and `"reused": true`. The dump:
+//! `<set>-qwen4-<kv>.bin` (and `-every.bin`), f16
 //! little-endian, per question and per variant in the order above,
 //! `[attention layer 0..10][query head 0..16][span key]`; a row per question
 //! in `<set>-qwen4-<kv>.jsonl` as each finishes; `<set>-qwen4-<kv>.json` (and
@@ -46,7 +53,9 @@
 //! of the attention ones and its `q_heads` 16, which `tools/locate-sets/
 //! score.py` reads its geometry from. A non-default chunk appends
 //! `-chunk<N>` to the stem. `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` dumps the NVFP4
-//! file.
+//! file; `IGNIS_LOCATE_ARTIFACT=<path>` loads that file instead of the test's
+//! own (a served `.ignis`, whose content hash a calibration is keyed to),
+//! with the same variable naming its experts.
 //!
 //! Nothing is asserted about where the heads point: that is the scorer's,
 //! on sets chosen for it. What is asserted is that the measurement is one:
@@ -63,6 +72,7 @@ mod locate;
 #[path = "support/locate_tap.rs"]
 mod locate_tap;
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -83,11 +93,12 @@ use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 use serde::Deserialize;
 
-use locate::{CONTENT_FREE, Scaffold, evidence, map_segments, user_text};
+use locate::{CONTENT_FREE, Scaffold, evidence, map_segments, user_text, variant_name, variants_named};
 use locate_tap::{KvMode, f32_to_f16};
 
-/// The longest set state, a 1,000-line log, renders about 18K tokens.
-const MAX_CONTEXT: u32 = 20_480;
+/// The longest `generate.py` state, a 1,000-line log, renders about 18K
+/// tokens; `IGNIS_LOCATE_MAX_CONTEXT` loads more.
+const DEFAULT_MAX_CONTEXT: u32 = 20_480;
 /// The served load's chunk on the RTX 5090 (#990's runs: `chunk=2048`).
 const DEFAULT_PREFILL_CHUNK: u32 = 2048;
 
@@ -113,21 +124,6 @@ struct Question {
     distractors: Vec<usize>,
 }
 
-/// The four prefills of one question, in dump order.
-const VARIANTS: [(Scaffold, bool); 4] = [
-    (Scaffold::Index, false),
-    (Scaffold::Index, true),
-    (Scaffold::Quote, false),
-    (Scaffold::Quote, true),
-];
-
-fn variant_name(scaffold: Scaffold, content_free: bool) -> String {
-    match content_free {
-        false => scaffold.name().to_owned(),
-        true => format!("{}-na", scaffold.name()),
-    }
-}
-
 /// A reading's scores as the dump's f16, `-inf` kept (an unread key).
 fn f16_le(scores: &[f32], what: &str) -> Vec<u8> {
     assert!(scores.iter().all(|s| !s.is_nan()), "{what}: a layer never scored");
@@ -150,6 +146,11 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
     let chunk: u32 = std::env::var("IGNIS_LOCATE_CHUNK")
         .map(|v| v.parse().unwrap_or_else(|e| panic!("IGNIS_LOCATE_CHUNK={v}: {e}")))
         .unwrap_or(DEFAULT_PREFILL_CHUNK);
+    let max_context: u32 = std::env::var("IGNIS_LOCATE_MAX_CONTEXT")
+        .map(|v| v.parse().unwrap_or_else(|e| panic!("IGNIS_LOCATE_MAX_CONTEXT={v}: {e}")))
+        .unwrap_or(DEFAULT_MAX_CONTEXT);
+    let variant_list = std::env::var("IGNIS_LOCATE_VARIANTS").ok();
+    let dumped = variants_named(variant_list.as_deref()).unwrap_or_else(|e| panic!("IGNIS_LOCATE_VARIANTS: {e}"));
     let Ok(dir) = std::env::var("IGNIS_LOCATE_SET").map(PathBuf::from) else {
         if gpu_profile::skip_or_fail("IGNIS_LOCATE_SET names no question set") {
             return;
@@ -165,7 +166,9 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
     let questions: Vec<&Question> = manifest.questions.iter().take(limit.unwrap_or(usize::MAX)).collect();
     let set_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("set").to_owned();
 
-    let path = qwen4_test_artifact();
+    // #992: the served container by its path (`IGNIS_LOCATE_ARTIFACT`), the
+    // file a calibration is keyed to; unset, the test's own.
+    let path = std::env::var_os("IGNIS_LOCATE_ARTIFACT").map_or_else(qwen4_test_artifact, PathBuf::from);
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
         return;
     }
@@ -187,7 +190,7 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
         EngineShape::default().prompt_activations(ModelFamily::Qwen4_35bA3b, experts);
     let options = qwen4_test_options(EngineOptions {
         prefill_chunk_tokens: chunk,
-        max_context_tokens: MAX_CONTEXT,
+        max_context_tokens: max_context,
         kv_format,
         decode_lanes: 1,
         capture_graphs: false,
@@ -286,6 +289,9 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
         }
     }
     let started = Instant::now();
+    // The prefills of this run by their tokens: a later identical one names
+    // the first one's offset (and its keys and time) instead of running.
+    let mut prefilled: HashMap<Vec<u32>, serde_json::Value> = HashMap::new();
 
     for question in questions.iter().skip(done.len()) {
         let ev = evidence(&question.state).unwrap_or_else(|e| panic!("{}: {e}", question.id));
@@ -294,14 +300,14 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
         let mut segment_map: Option<(std::ops::Range<usize>, Vec<Option<std::ops::Range<usize>>>)> = None;
         let mut variants = serde_json::Map::new();
 
-        for (scaffold, content_free) in VARIANTS {
+        for &(scaffold, content_free) in &dumped {
             let name = variant_name(scaffold, content_free);
             let instruction = if content_free { CONTENT_FREE } else { question.instruction.as_str() };
             let (rendered, ids, offsets) = render(&question.id, &ev, scaffold, instruction);
             let render_key = format!("{}-{}", scaffold.name(), ev.unit.name());
             renders.entry(render_key).or_insert_with(|| serde_json::Value::String(rendered.clone()));
 
-            // ── the segment map, the same for all four ───────────────────
+            // ── the segment map, the same for every variant ──────────────
             let (span, keys) =
                 map_segments(&rendered, &offsets, &ev).unwrap_or_else(|e| panic!("{}: {e}", question.id));
             match &segment_map {
@@ -319,8 +325,14 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
                 .unwrap_or_else(|e| panic!("encode the opening: {e}"));
             let mut tokens = ids.clone();
             tokens.extend(opening);
-            assert!(tokens.len() + 8 < MAX_CONTEXT as usize, "{}: {} tokens do not fit", question.id, tokens.len());
+            assert!(tokens.len() + 8 < max_context as usize, "{}: {} tokens do not fit", question.id, tokens.len());
             let total = tokens.len();
+            if let Some(first) = prefilled.get(&tokens) {
+                let mut row = first.clone();
+                row["reused"] = serde_json::Value::Bool(true);
+                variants.insert(name, row);
+                continue;
+            }
             let query = total as u64 - 1;
             let tap = ScoreTap::qwen4(query, span.start as u64..span.end as u64);
             let prefill_started = Instant::now();
@@ -339,18 +351,17 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
             bins[1].write_all(&every).expect("write the every scores");
             let offset = written;
             written += (read.len() / 2) as u64;
-            variants.insert(
-                name,
-                serde_json::json!({
-                    "offset": offset,
-                    "prompt_tokens": total,
-                    "read_keys": scores.read_keys,
-                    "prefill_ms": prefill_ms,
-                }),
-            );
+            let row = serde_json::json!({
+                "offset": offset,
+                "prompt_tokens": total,
+                "read_keys": scores.read_keys,
+                "prefill_ms": prefill_ms,
+            });
+            prefilled.insert(tokens, row.clone());
+            variants.insert(name, row);
         }
 
-        let (span, keys) = segment_map.expect("four variants mapped");
+        let (span, keys) = segment_map.expect("every variant mapped");
         eprintln!(
             "  {} {:7} {:10} {:7} span {:>5} read {}  [{:.0}s]",
             question.id,
@@ -358,7 +369,7 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
             question.split,
             if question.absent { "absent" } else { "present" },
             span.len(),
-            variants["s2"]["read_keys"],
+            variants.values().next().expect("a variant")["read_keys"],
             started.elapsed().as_secs_f64()
         );
         let row = serde_json::json!({
@@ -398,8 +409,10 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
             "layers": layers,
             "q_heads": QWEN4_Q_HEADS,
             "dtype": "f16-le",
-            "layout": "per question, per variant (s1, s1-na, s2, s2-na): [attention layer][query head][span key]",
-            "variants": VARIANTS.iter().map(|&(s, na)| variant_name(s, na)).collect::<Vec<_>>(),
+            "layout": "per question, per variant named in `variants`, at its row's offset (a reused prefill names \
+                       an earlier one's): [attention layer][query head][span key]",
+            "variants": dumped.iter().map(|&(s, na)| variant_name(s, na)).collect::<Vec<_>>(),
+            "max_context": max_context,
             "reading": reading,
             "scores": match *reading {
                 "read" => "q . k / 16 at the scaffold's last position over the state's key span, before softmax, on \

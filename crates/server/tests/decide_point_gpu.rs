@@ -49,6 +49,16 @@
 //! one pass — and holds its shape; its IoU with the button is printed, not
 //! asserted (spec 14 reports buttons and floors large objects).
 //!
+//! Every request is asked with `"undetermined": "off"` (GitHub #1001): the
+//! prompt these figures were measured on, whatever the server's default.
+//!
+//! **GitHub #1003: after a reasoning.** The 27B's calibration admits its
+//! heads' `point` after a reasoning, by the measurement on spec 15's scenes
+//! (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`), so a
+//! fifth test asks the default with `reasoning_effort` `medium` and holds it
+//! to the same bar, read by the heads after its reasoning. The reasoning is
+//! sampled from the seed the server gives every request ([`SEED`]).
+//!
 //! Explicit GPU profile (ADR 0006, GitHub #38).
 
 #![cfg(feature = "cuda")]
@@ -74,6 +84,9 @@ use ignis_server::telemetry::SystemClock;
 
 fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
+
+/// The seed every reasoning is sampled from (`Server::with_seedless_seed`).
+const SEED: u64 = 1003;
 /// The instruction the finding measured, unchanged.
 const INSTRUCTION: &str = "click the blue button";
 
@@ -157,7 +170,8 @@ fn harness(shape: EngineShape) -> Option<Harness> {
         ignis_server::artifact_template::ArtifactTemplateProvider::new(frontend).with_vision(processor);
     let server = Server::new(engine, Box::new(provider))
         .with_media(Arc::new(acquirer))
-        .with_request_timeout(Duration::from_secs(180));
+        .with_request_timeout(Duration::from_secs(180))
+        .with_seedless_seed(SEED);
     Some(Harness { app: Some(server.app()), driver: Some(driver) })
 }
 
@@ -208,11 +222,13 @@ async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
 }
 
 /// Put one `point` question to the server over one scene, and report where
-/// it landed. `method` is sent as given, or left out for the default.
-async fn point_at(app: &axum::Router, image: &[u8], method: Option<&str>) -> JsonValue {
+/// it landed. `method` is sent as given, or left out for the default, and
+/// `effort` as the request's `reasoning_effort` when given (GitHub #1003).
+async fn point_at(app: &axum::Router, image: &[u8], method: Option<&str>, effort: Option<&str>) -> JsonValue {
     let method = method.map(|m| format!(r#","method":"{m}""#)).unwrap_or_default();
+    let effort = effort.map(|e| format!(r#""reasoning_effort":"{e}","#)).unwrap_or_default();
     let body = format!(
-        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],"model":"{MODEL}",
+        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}],"model":"{MODEL}","undetermined":"off",{effort}
             "questions":{{"where":{{"type":"point","instructions":"{INSTRUCTION}"{method}}}}}}}"#,
         data_uri(image)
     );
@@ -220,7 +236,10 @@ async fn point_at(app: &axum::Router, image: &[u8], method: Option<&str>) -> Jso
     assert_eq!(status, 200, "the decide request was served: {response}");
     let answer = response["answers"]["where"].clone();
     assert_eq!(answer["type"], "point", "{response}");
-    let generated = response["usage"]["output_tokens"].as_u64().expect("a count");
+    // GitHub #1003: a reasoning's tokens are generated, and counted apart.
+    let reasoned = response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0);
+    assert_eq!(reasoned > 0, !effort.is_empty(), "a reasoning exactly when asked: {response}");
+    let generated = response["usage"]["output_tokens"].as_u64().expect("a count") - reasoned;
     match answer["method"].as_str() {
         // A constrained decode generates, and the usage says so: three
         // digits, the forced separator, three more digits.
@@ -234,7 +253,7 @@ async fn point_at(app: &axum::Router, image: &[u8], method: Option<&str>) -> Jso
 
 /// Run every scene through `shape` and assert each answer lands inside its
 /// own button.
-async fn every_scene_lands_inside_its_button(shape: EngineShape, label: &str, method: Option<&str>) {
+async fn every_scene_lands_inside_its_button(shape: EngineShape, label: &str, method: Option<&str>, effort: Option<&str>) {
     let dir = fixture_dir();
     let Ok(manifest_text) = std::fs::read_to_string(dir.join("manifest.json")) else {
         if gpu_profile::skip_or_fail(&format!("the pointing fixture is absent: {}", dir.display())) {
@@ -251,7 +270,10 @@ async fn every_scene_lands_inside_its_button(shape: EngineShape, label: &str, me
     for scene in &manifest.scenes {
         let bytes = std::fs::read(dir.join(&scene.image))
             .unwrap_or_else(|e| panic!("{}: read image: {e}", scene.id));
-        let answer = point_at(h.app(), &bytes, method).await;
+        let answer = point_at(h.app(), &bytes, method, effort).await;
+        if effort.is_some() && method.is_none() {
+            assert_eq!(answer["method"], "head", "[{label}] {}: the heads answer it after a reasoning: {answer}", scene.id);
+        }
 
         let (x, y) = (
             answer["pixels"]["x"].as_i64().expect("an x in pixels"),
@@ -358,7 +380,7 @@ const CONFIDENT_SHARE: f64 = 0.10;
 #[tokio::test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn a_point_lands_inside_the_blue_button_on_every_scene() {
-    every_scene_lands_inside_its_button(vision_shape(), "chain", Some("chain")).await;
+    every_scene_lands_inside_its_button(vision_shape(), "chain", Some("chain"), None).await;
 }
 
 /// GitHub #260: the default — the served artifact's calibrated pointing head,
@@ -366,7 +388,16 @@ async fn a_point_lands_inside_the_blue_button_on_every_scene() {
 #[tokio::test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn a_point_with_no_method_is_read_off_the_head_inside_the_button() {
-    every_scene_lands_inside_its_button(vision_shape(), "head", None).await;
+    every_scene_lands_inside_its_button(vision_shape(), "head", None, None).await;
+}
+
+/// GitHub #1003: the default with an effort, on the 27B whose calibration
+/// admits the heads' point after a reasoning — read by the heads after the
+/// reasoning, held to the same bar on the same scenes.
+#[tokio::test]
+#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
+async fn with_an_effort_a_point_with_no_method_is_read_off_the_heads_after_its_reasoning() {
+    every_scene_lands_inside_its_button(vision_shape(), "head, reasoned", None, Some("medium")).await;
 }
 
 /// GitHub #263: a `box` asking for `head` on every scene — the head set's
@@ -438,5 +469,5 @@ async fn a_point_is_served_on_a_drafter_load_too() {
         ),
         ..vision_shape()
     };
-    every_scene_lands_inside_its_button(shape, "dflash2-7", Some("chain")).await;
+    every_scene_lands_inside_its_button(shape, "dflash2-7", Some("chain"), None).await;
 }

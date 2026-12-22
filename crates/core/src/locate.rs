@@ -178,6 +178,13 @@ pub struct LocateCalibration {
     /// windows of at most this many; the rows' room reserved at load is
     /// sized for it.
     pub window_keys: u32,
+    /// Whether the **vote** is served after a reasoning (GitHub #1003): its
+    /// heads were chosen reading right after the question, so this is `true`
+    /// only where the set the vote was admitted on, asked again with a
+    /// reasoning, held the floors it was admitted on. `false` refuses a vote
+    /// asked with a reasoning. The shortlist's narrowing is never reasoned,
+    /// so it needs no such measurement.
+    pub vote_after_reasoning: bool,
 }
 
 impl LocateCalibration {
@@ -273,6 +280,10 @@ const SERVED_NVFP4_27B_VOTE: LocateCalibration = LocateCalibration {
     ],
     max_keys: 4_554,
     window_keys: 200_000,
+    // GitHub #1003: measured on set F at `medium`
+    // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`): it
+    // missed every family's floor, records by thirty-one questions.
+    vote_after_reasoning: false,
 };
 
 /// The calibration table: artifact content hash → the vote that locates.

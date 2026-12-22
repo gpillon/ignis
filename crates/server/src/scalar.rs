@@ -124,12 +124,21 @@ const SPACED_SIGN: &str = " -";
 /// alternatives. `number` keeps the clause because `number` keeps the
 /// field.
 pub fn scalar_system(digits: u32) -> String {
-    format!(
-        "Apply the supplied instruction to the supplied evidence and answer with a single \
-         number, which may have a decimal part and may be negative. Reply with only a JSON \
-         object of the form {{\"value\":N}}, using at most {digits} digits, and close the object \
-         as soon as the number is complete."
-    )
+    scalar_text(digits).joined()
+}
+
+/// [`scalar_system`] in its two parts ([`crate::numbers::SystemText`]): the
+/// reply's form carries the terminator.
+pub fn scalar_text(digits: u32) -> crate::numbers::SystemText {
+    crate::numbers::SystemText {
+        asks: "Apply the supplied instruction to the supplied evidence and answer with a single \
+               number, which may have a decimal part and may be negative."
+            .to_owned(),
+        form: format!(
+            "Reply with only a JSON object of the form {{\"value\":N}}, using at most {digits} digits, \
+             and close the object as soon as the number is complete."
+        ),
+    }
 }
 
 /// Everything a scalar question needs beyond its prompt.
@@ -411,7 +420,7 @@ mod tests {
     }
 
     fn draw(c: char, probability: f32) -> Draw {
-        Draw { token: token(c), probability }
+        Draw { token: token(c), probability, measured: None }
     }
 
     /// ` -` as one token, the id the served 27B gives it (GitHub #671).
@@ -454,7 +463,7 @@ mod tests {
             !opening.contains(&token('-')),
             "one sign, so the sign's draw carries all of its probability"
         );
-        let mut drawn = vec![Draw { token: SPACED_MINUS, probability: 0.97 }];
+        let mut drawn = vec![Draw { token: SPACED_MINUS, probability: 0.97, measured: None }];
         drawn.extend("0.75}".chars().map(|c| draw(c, 1.0)));
         let reading = read(&plan, &drawn).expect("a number");
         assert_eq!(reading.value, -0.75);

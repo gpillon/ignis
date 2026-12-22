@@ -1100,10 +1100,10 @@ impl ModelFamily {
 
     /// Whether the model holds a **tool's calls** to its schema (strict
     /// tools, the operator's switch at `held`; GitHub #611, ADR 0094): the
-    /// 27B. Qwen4-35B-A3B writes its calls in a form of its own, which no
-    /// grammar holds yet (#1008).
+    /// 27B, and Qwen4-35B-A3B, whose calls stand between two tokens and are
+    /// held in that form (GitHub #1008). Flash-Next holds none (#581).
     pub fn serves_held_tools(self) -> bool {
-        self == ModelFamily::Qwen38_27b
+        matches!(self, ModelFamily::Qwen38_27b | ModelFamily::Qwen4_35bA3b)
     }
 
     /// Whether the model serves `/v1/decide`'s readouts: the 27B, and

@@ -442,6 +442,11 @@ pub struct PrefillOutcome {
     /// token as its anchor and does not emit it again
     /// ([`DecodeJob::anchor_emitted`]).
     pub emitted: Option<DecodeOutcome>,
+    /// The share the job's **measured token** held beside its draw (GitHub
+    /// #1001, [`crate::types::DecodeParams::measured`]): over the draw's set
+    /// and that token, at the job's permitted temperature. `None` on every
+    /// job that measured none.
+    pub measured: Option<f32>,
 }
 
 impl PrefillOutcome {
@@ -783,7 +788,7 @@ pub trait Compute: Send + Sync {
     /// lane's round changes: an unchecked lane keeps its drafts and the round
     /// its graph. The default is a backend with no host cut, whose
     /// [`Compute::decode_step`] runs a checked lane's round plain (the mock
-    /// wrappers', and the Flash-Next program's for now, #994).
+    /// wrappers').
     fn decode_step_cut(
         &self,
         jobs: &[DecodeJob],

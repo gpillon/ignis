@@ -21,7 +21,7 @@ import score
 GOOD = 6 * score.HEADS + 5       # L27.h5
 
 
-def write_dump(directory, name, n, seed, family="logs", geometry=None, good=GOOD):
+def write_dump(directory, name, n, seed, family="logs", geometry=None, good=GOOD, names=None):
     rng = np.random.default_rng(seed)
     rows, blocks, end = [], [], 0
     for i in range(n):
@@ -35,7 +35,7 @@ def write_dump(directory, name, n, seed, family="logs", geometry=None, good=GOOD
         absent = i % 6 == 5
         target = int(rng.integers(0, segments))
         variants = {}
-        for v in score.VARIANTS:
+        for v in names or ("s1", "s1-na", "s2", "s2-na"):
             s = rng.normal(0, 1, size=(score.N_HEADS, span)).astype(np.float32)
             if not absent and not v.endswith("-na"):
                 a, b = keys[target]
@@ -54,6 +54,8 @@ def write_dump(directory, name, n, seed, family="logs", geometry=None, good=GOOD
         for row in rows:
             f.write(json.dumps(row) + "\n")
     meta = {"set": name, "rows_file": f"{name}.jsonl", "bin_file": f"{name}.bin", "alphabet": [], **(geometry or {})}
+    if names:
+        meta["variants"] = list(names)
     path = os.path.join(directory, f"{name}.json")
     score.write_json(path, meta)
     return path, rows
@@ -125,6 +127,24 @@ class ScoreTest(unittest.TestCase):
                 self.assertEqual(score.head_name(good), "L27.h5")
         finally:
             score.set_geometry({})
+
+    def test_a_dump_of_the_copy_scaffold_alone_scores_its_own_configurations(self):
+        # GitHub #992: a dump of `s2` and `s2-na` alone (IGNIS_LOCATE_VARIANTS)
+        # is read without the index scaffold, and only the copy scaffold's
+        # configurations are cross-validated.
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                path, _ = write_dump(d, "S", 36, 11, names=("s2", "s2-na"))
+                rows = score.load(path, cache=False)[1]
+                self.assertEqual(score.VARIANTS, ("s2", "s2-na"))
+                self.assertEqual(sorted(rows[0]["feat"]), ["s2", "s2-na"])
+                cv = score.cross_validate(rows)
+                self.assertEqual({c["scaffold"] for c in cv.values()}, {"s2"})
+                r1 = cv[score.config_name("r1", "s2", False)]
+                self.assertEqual(r1["hits"], r1["of"])
+        finally:
+            score.set_geometry({})
+        self.assertEqual(score.VARIANTS, ("s1", "s1-na", "s2", "s2-na"))
 
     def test_the_vote_counts_each_heads_winner(self):
         with tempfile.TemporaryDirectory() as d:

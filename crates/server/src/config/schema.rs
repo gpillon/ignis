@@ -522,8 +522,9 @@ config_group! {
         /// schema misses on nearly every key. A request's own
         /// ignis_describe_schema overrides it.
         describe_schema: Bool = true, NO_RULE, ALL, [Visible, Patchable];
-        /// How the 27B serves a tool a request does not send `strict: true`
-        /// (spec #582, ADR 0094), on chat completions and `/v1/responses`:
+        /// How the 27B and Qwen4-35B-A3B serve a tool a request does not
+        /// send `strict: true` (spec #582, ADR 0094, GitHub #1008), on chat
+        /// completions and `/v1/responses`:
         /// `as-sent`, each tool as sent (a tool sent without `strict` free on
         /// chat completions and normalized on `/v1/responses`, as OpenAI
         /// serves them, one sent `strict: false` free); `held`, every such
@@ -1656,20 +1657,32 @@ config_group! {
     DecideGroup = "decide" {
         /// Whether a `noul`, `choice` or `score` a request leaves unset
         /// carries the undetermined option, "the evidence does not settle
-        /// this": `hidden`, the default on every model (ADR 0116), takes its
-        /// share and never wins, so the answer's probabilities sum to less
-        /// than 1; `answer` may win; `off` is the decision without it, byte
-        /// for byte. A request's or a question's `undetermined` wins over it;
-        /// a `number`, `scalar`, `point`, `box` or `locate` is not reached by
-        /// it.
+        /// this", and a `number`, `scalar`, `point` or `box` by the digit
+        /// chain "no value" at its first step: `hidden`, the default on every
+        /// model (ADR 0116), takes its share and never wins, so the answer's
+        /// probabilities sum to less than 1; `answer` may win; `off` is the
+        /// decision without it, byte for byte. A request's or a question's
+        /// `undetermined` wins over it; a `locate` and a `point` or `box` the
+        /// heads answer are not reached by it, nor is a constrained decode on
+        /// a model whose tokenizer splits `null`.
         undetermined: UndeterminedKind = crate::decide::Undetermined::Hidden, Validator::OneOf(&["hidden", "answer", "off"]), ALL,
             [Visible, Patchable];
         /// What the prompt says the undetermined option means: one option's
         /// description, beside the ones the question declares, the same for
         /// every question and every kind of evidence. The default was chosen
         /// by measurement on the twin set (GitHub #1000); another wording is
-        /// an unmeasured one.
+        /// an unmeasured one. A constrained decode's "no value" lists no
+        /// option and is said in `no_value_wording`.
         undetermined_wording: Text = crate::decide::DEFAULT_UNDETERMINED_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
+        /// What the prompt of a `number`, `scalar`, `point` or `box` by the
+        /// digit chain says of "no value" where it offers it, the same text
+        /// for every model and kind: `{null}` stands for the answer's object
+        /// with no value (`{"value":null}`, `{"x":null}`, `{"x0":null}`),
+        /// `{form}` for the question's sentence giving the reply's form,
+        /// which a text without `{form}` follows; empty, the prompt says
+        /// nothing of it. The default was chosen by measurement (GitHub
+        /// #1001); another text is an unmeasured one.
+        no_value_wording: Text = crate::decide::DEFAULT_NO_VALUE_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
         /// The most tokens a reasoned decision's reasoning may take, at any
         /// `reasoning_effort`: at this many with the reasoning still open,
         /// the server closes it for the model and reads the answer all the

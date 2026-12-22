@@ -198,8 +198,8 @@ and `reasoning_effort`, on the call and on a question, with
 `include_reasoning` on the call
 ([reasoning before the answer](../api/decide.md#reasoning-before-the-answer)):
 an agent asks the model to reason first for a question that needs an
-inference, at about a hundred tokens a question on Qwen4-35B-A3B and two
-hundred on the 27B. Nothing else: no `model`, so a call never switches the
+inference, at about 120 tokens a question on Qwen4-35B-A3B and 220 on the
+27B. Nothing else: no `model`, so a call never switches the
 server, and no other thinking field. Any other argument is a tool error
 naming it, before the route is asked. It is not read-only.
 

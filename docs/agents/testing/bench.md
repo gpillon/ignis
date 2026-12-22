@@ -383,10 +383,13 @@ make stop
   `decide.undetermined` (`GET /v1/config`): the wording is the server's, so a
   wording is one start, or one `PATCH /v1/config` (the field changes live), and
   one run under its own label. `DECISIONS_ARGS` passes the flags:
-  `--efforts none,low,medium` asks every question under each
-  `reasoning_effort` too (`none`, the default, leaves the field out; an effort
-  the server refuses reads "not served", and one it takes without generating a
-  token on a readout is a `NOTE` line); `--orders both` asks every `choice` a
+  `--efforts` names the `reasoning_effort` values every question is asked
+  under, `none,medium` by default: read (`none` leaves the field out) and
+  reasoned at `medium`, which each served template rounds to its own default
+  (the 27B's `medium`, Qwen4-35B-A3B's `high`), the spec's read-and-reasoned
+  table; `--efforts none` reads alone, a run several times shorter. An effort
+  the server refuses reads "not served", and one it takes without generating
+  a token on a readout is a `NOTE` line; `--orders both` asks every `choice` a
   second time with its options declared in the reverse order and prints how
   much the order weighs; `--sets authored,entailment,twins` and
   `--undetermined off,hidden,answer` narrow the run; `--share-line 0.5` is where
@@ -394,6 +397,28 @@ make stop
   rule); `--box-iou 0.5` the overlap a `box` needs to be right; `--fixtures`
   another copy of the sets; `--out` the report as JSON, every question's answer
   in it (`records`) beside the summaries.
+- **The study's knobs (GitHub #991).** `--temperatures 1,1.5,2` reads the
+  readouts (`noul`, `choice`, `score`) again at each temperature, from the
+  shares served: a served share is the restricted softmax of the answer logits,
+  so each share to the power 1/T, made to sum to 1 with the undetermined
+  option's, is what the server reports at `model.decision_temperature` T (a
+  constrained decode's other digits are not on the wire, so it is not read
+  again); a table per set with the confidence buckets and the log loss of the
+  right answer's share. The table of the temperature that fits best (least log
+  loss, every set together, 0.1 to 10, a golden-section search over 1/T) is
+  always printed. `--against <earlier.json>` reads each answer the earlier run
+  gave, its log-odds against the rest then and now, the same question asked
+  the same way: per set, how many changed, how many moved by more than
+  `--move-line` (0.5 in log-odds by default), the mean move and the three
+  largest.
+  `--from <run.json>` reads a saved run again with no server (`--endpoint`
+  then not needed), with `--temperatures` and `--against` as for a live one:
+  `make bench-decisions DECISIONS_ARGS='--from .scratch/<n>/a.json --temperatures 1,1.4'`.
+  Under `--orders both` the order table adds the two-order average, measured
+  and never served: each option's two shares' mean, the answer read from it
+  as the server reads one order (no value where the undetermined option's
+  mean is larger, under `answer`), how often it is right, and the answers at
+  0.9 or more (how many wrong) declared and averaged.
 - **Reading the right answers.** One row per set, and the twins by part
   (`readout`, `numeric`, `zero count`, `spatial`), per value of
   `undetermined`. `settled right` is the questions whose evidence settles them,
@@ -402,8 +427,8 @@ make stop
   probable level, the number (a count of zero must read 0), a `point` inside its
   object, a `box` over it. `unsettled >line` is the twins whose evidence lacks
   the detail with an undetermined share over the line, and `no value`, under
-  `answer`, those the option won (a `choice` with no option, a number with no
-  value). `errors` is questions the engine answered with an `error`, counted
+  `answer`, those the option won (a `choice` with no option, a number, a scalar
+  or a point with no value: `null` in its `number`, `value` or `pixels`). `errors` is questions the engine answered with an `error`, counted
   wrong. `ms` is the whole request as the client sees it, after one
   unmeasured decision that warms the load; `out tokens` is `usage.output_tokens`
   (0 on a readout, the digits on a constrained decode, the reasoning under an
@@ -414,14 +439,19 @@ make stop
 - **Reading the confidence.** Per set, every answer by its confidence: the
   `choice`'s `confidence`, the larger of a `noul`'s yes and no, the `score`'s top
   level's share, or the product of a constrained decode's digit probabilities
-  (a head reading's `region.share`); `>=0.9 (wrong)` is how many answers were
+  (a head reading's `region.share`), times what "no value" left of its first
+  step where it carries a share, and that share where it gave no value (GitHub
+  #1001); `>=0.9 (wrong)` is how many answers were
   that sure and how many of them wrong. The twins count both evidences, so an
   answer the evidence does not support is a wrong one at its confidence.
 - **Not a figure.** A question refused by a code that says the server does not
-  serve it (`undetermined_not_served` for a `number`, `scalar`, `point` or
-  `box` under `hidden` or `answer` until #1001, `thinking_unsupported` for an
-  effort on a server without #1002, `reasoning_not_served` for an effort on a
-  `point` or `box` the heads answer (the 27B's `point` by default),
+  serve it (`undetermined_unnameable` for a `number`, `scalar`, `point` or
+  `box` under `hidden` or `answer` on a model whose tokenizer splits `null`,
+  `thinking_unsupported` for an
+  effort on a server without #1002, `heads_uncalibrated_after_reasoning` for an
+  effort on a `point` or `box` asked of the heads by name, or a vote, that the
+  load's calibration does not admit after a reasoning (#1003: on the 27B a head
+  `box` and a vote; its head `point` is served after a reasoning),
   `reasoning_effort_unsupported`, `media_unsupported` or `vision_disabled` for
   an image on a load without vision, `model_unsupported`) reads
   `not served (<code>)`; a run
@@ -577,10 +607,15 @@ prompt, no `response_format`) and held (the same prompt under `response_format`
 `json_schema`), and the same tool call free (`strict: false`) and held
 (`strict: true`), each alone at one lane and beside other requests (three free
 chat streams that decode for as long as the cell runs). The free JSON prompt
-names the schema so both answers are the same text: a prompt that does not
-answers in prose and drafts worse, which is no baseline for a JSON answer
+names the schema: a prompt that does not answers in prose and drafts worse,
+which is no baseline for a JSON answer
 ([finding](../../findings/2026-11-13-structured-output-served-on-the-27b.md)).
-An error detector, not a gate: it flags nothing and decides nothing.
+The held one sends `ignis_describe_schema: false`, so the server adds no
+schema block of its own and the two render one prompt (`server_cpu`'s
+`the_benchs_free_and_held_json_answers_render_the_same_prompt`); they differ
+in the grammar alone, and `tok/answer` shows where it made the held text
+another. An error detector, not a gate: it flags drafts lost beside a held
+request and decides nothing.
 
 ```sh
 make build MODEL=27b CUDA=1
@@ -604,13 +639,21 @@ with its own `make stop` after. The table names the drafter the server reports
   with whatever else holds the card, ratios within one run do not. `parsed` is
   how many answers are a JSON object (a free answer in a code fence is not).
   `misses/100tok` is the sampled tokens the grammar rejected and repaired
-  (`ignis_structured_misses_total` over the cell, per 100 answer tokens; 0.41
-  recorded with the schema described). `neighbours tok/s` is the streams beside
-  it, pooled, and `drafts kept` the share of drafts the server accepted while the
-  cell ran (`ignis_speculative_accepted_tokens_total` over `_drafted_`): the
-  server's, not per request, so it holds the cell's own request too, and
-  beside a held request it is read against beside a free one. `-` is a figure
-  the server does not export (no speculation, no metrics, nothing held).
+  (`ignis_structured_misses_total`, per 100 answer tokens; 0.41 recorded with
+  the schema described). The server's counters and the neighbours' tokens are
+  read over the measured requests' window alone, from after the entry gap to
+  the last measured reply, the neighbours' tail left out. `neighbours tok/s`
+  is each stream's rate beside it over that window, `drafted/tok` the tokens
+  the server drafted over every token the window wrote (the measured
+  request's and the neighbours'), and `accepted` the share of the drafts the
+  server accepted (`ignis_speculative_accepted_tokens_total` over
+  `_drafted_`): the server's, not per request. Below each kind, **drafts
+  kept** is `drafted/tok` beside the held request over beside the free one: a
+  held request that turns the rounds beside it plain leaves its neighbours
+  next to no draft, which the accepted share cannot show, and under
+  `--drafts-kept-floor` (0.5) the run prints a `FLAG` and exits 2. `-` is a
+  figure the server does not export (no speculation, no metrics, nothing
+  held).
 - **The 27B, RTX 5090, 2026-12-22** (the card shared with compiles, so only
   the ratios count; three requests a cell, six agree within 0.01). `held/free`
   JSON answer alone / beside, tool call alone / beside: DFlash2 0.89 / 0.98,
@@ -620,14 +663,27 @@ with its own `make stop` after. The table names the drafter the server reports
   drafter; alone with DFlash2 the free answer here is not the held text (the
   schema's own block changes it), which is the low end of that spread. Misses
   0.65 to 0.88 per 100 tokens held (0.41 recorded, a different prompt set).
-- **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994, the card
-  shared; the tool call is not served there yet, #1008). `held/free` JSON
-  answer alone / beside: MTP 0.935 / 1.020, DFlash2 0.734 / 0.982; drafts
-  kept beside a held request 69.9% (MTP) and 63.6% (DFlash2) against 71.8%
-  and 64.8% beside a free one; misses 1.10 per 100 tokens held. The free
-  answer is twice the held one's length here (348 tokens against 181), so the
-  alone ratio reads the text as much as the hold
-  ([finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md)).
+  This run predates the one prompt: the held request still had the server's
+  schema block, and drafts kept was the accepted share over the whole cell,
+  entry gap and tail included. Over the one prompt (2026-12-22, spec #997's
+  integration at `6251472a7`, each load started with an empty config file,
+  one hold of the card) DFlash2 reads 1.084 / 0.955 for the JSON answer and
+  1.211 / 1.025 for the tool call. The free JSON answer, which parses too, is
+  still another text than the held one (314.0 tokens against 235.0 alone,
+  201.0 against 235.0 beside): the grammar makes it so, not the prompt, and
+  that ratio is no twin's. Drafts kept 0.88 (JSON answer) and 1.01 (tool
+  call); misses 1.28 per 100 tokens held.
+- **Qwen4-35B-A3B, RTX 5090, NVFP4 file, 2026-12-22** (GitHub #994 and
+  #1008, over the one prompt, in the same hold of the card as the 27B's read
+  above). `held/free` JSON answer alone / beside: MTP 0.978 / 0.988, DFlash2
+  1.020 / 1.026; tool call alone / beside: MTP 1.133 / 0.994, DFlash2 1.130 /
+  1.043, the same 60 tokens a request held and free. The JSON answer is 467.0
+  tokens free against 453.0 held at one lane, no free one parsing as a bare
+  JSON object. Drafts kept 1.10 (MTP) and 1.04 (DFlash2) for the JSON answer,
+  1.04 and 1.02 for the tool call; misses 0.88 per 100 tokens held
+  ([the JSON answer's finding](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md),
+  [the tool call's](../../findings/2026-12-22-qwen4-35b-a3b-holds-a-tools-call-between-its-two-call-tokens.md),
+  which keep their first reads, on two prompts, as corrected).
   `make start MODEL=qwen4-35b-a3b SPEC=dflash2` needs `DRAFT_TOKENS=7`: the
   window the profile gives the MTP head is the head's.
 - **A model that does not serve it.** A held request refused
@@ -637,10 +693,11 @@ with its own `make stop` after. The table names the drafter the server reports
 - **Flags.** `--repeats` (3) measured requests a cell, `--neighbours` (3),
   `--neighbour-tokens` (256), `--answer-tokens` (512), `--entry-gap` (1.5 s the
   neighbours decode alone first), `--metrics <url>|off` (the listener
-  `GET /v1/config` names), `--out` the report as JSON, and the replay's
-  `--retry-max`, `--retry-max-wait`, `--retry-total-wait` for a `503
-  engine_full`. Exit 0 ok, 1 void (a request failed or came back empty), 3 not
-  served.
+  `GET /v1/config` names), `--drafts-kept-floor` (0.5), `--out` the report as
+  JSON (`ignis-structured/2`), and the replay's `--retry-max`,
+  `--retry-max-wait`, `--retry-total-wait` for a `503 engine_full`. Exit 0
+  ok, 1 void (a request failed or came back empty), 2 flagged (drafts lost
+  beside a held request), 3 not served.
 - **The GPU lock.** The server holds it, as for `bench-overtake`; the bench takes
   none. `make gpu-status` first, one run on the card at a time.
 

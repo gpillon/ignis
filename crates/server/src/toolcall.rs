@@ -85,7 +85,8 @@
 //!
 //! **Qwen4-35B-A3B's calls are found by token, not in the text** (GitHub
 //! #803): the decoder gives each one whole ([`ToolCallScanner::read`]), and
-//! `qwen4` reads it as the model's own parser does.
+//! `qwen4` reads it as the model's own parser does, a held tool's as its
+//! grammar held it, between the call's two tokens (#1008).
 
 mod qwen4;
 
@@ -189,8 +190,11 @@ pub struct CallCheck {
 /// (GitHub #641): the tools as it would declare them to the grammar, each
 /// one not sent `strict: true` normalized, and the tool calls' grammar they
 /// compile to, compiled only once a call needs it and cached as any other.
+/// The grammar cache itself is asked for only then too (spec #997): built
+/// on its first read, about 160 ms on a load's tokenizer, it is not paid
+/// before the first token of a request whose tools hold nothing.
 pub struct AtHeld {
-    grammars: Arc<ignis_grammar::GrammarCache>,
+    grammars: Box<dyn Fn() -> Option<Arc<ignis_grammar::GrammarCache>> + Send + Sync>,
     tools: Vec<ignis_grammar::DeclaredTool>,
     named: Option<String>,
     held: std::sync::OnceLock<Vec<String>>,
@@ -198,22 +202,28 @@ pub struct AtHeld {
 
 impl AtHeld {
     /// `tools` as `held` would declare them, a call named by a named
-    /// `tool_choice` (`named`), compiled by `grammars`.
-    pub(crate) fn new(grammars: Arc<ignis_grammar::GrammarCache>, tools: Vec<ignis_grammar::DeclaredTool>, named: Option<String>) -> Self {
-        Self { grammars, tools, named, held: std::sync::OnceLock::new() }
+    /// `tool_choice` (`named`), compiled by the cache `grammars` gives, if
+    /// any, asked for once a call needs it.
+    pub(crate) fn new(
+        grammars: impl Fn() -> Option<Arc<ignis_grammar::GrammarCache>> + Send + Sync + 'static,
+        tools: Vec<ignis_grammar::DeclaredTool>,
+        named: Option<String>,
+    ) -> Self {
+        Self { grammars: Box::new(grammars), tools, named, held: std::sync::OnceLock::new() }
     }
 
     /// Whether `held` would hold the calls to `name`: its schema normalizes
-    /// and the dialect holds it. A grammar refused holds none, and under a
-    /// named `tool_choice` a call to another tool is one `held` would not
-    /// let be written at all, not one whose object it would close.
+    /// and the dialect holds it. A grammar refused holds none, as does a
+    /// load whose vocabulary cannot be read as bytes, and under a named
+    /// `tool_choice` a call to another tool is one `held` would not let be
+    /// written at all, not one whose object it would close.
     fn holds(&self, name: &str) -> bool {
         if self.named.as_deref().is_some_and(|named| named != name) {
             return false;
         }
-        let held = self.held.get_or_init(|| match self.grammars.tool_calls_naming(&self.tools, self.named.as_deref()) {
-            Ok(grammar) => grammar.held().map(|(name, _)| name.to_owned()).collect(),
-            Err(_) => Vec::new(),
+        let held = self.held.get_or_init(|| match (self.grammars)().map(|grammars| grammars.tool_calls_naming(&self.tools, self.named.as_deref())) {
+            Some(Ok(grammar)) => grammar.held().map(|(name, _)| name.to_owned()).collect(),
+            Some(Err(_)) | None => Vec::new(),
         });
         held.iter().any(|held| held == name)
     }
@@ -1515,10 +1525,13 @@ mod tests {
         let open = r#"{"type":"object","properties":{"a":{"type":"string"}}}"#;
         let map = r#"{"type":"object","properties":{"m":{"type":"object","additionalProperties":{"type":"string"}}}}"#;
         let tools = vec![normalized("a", open), normalized("b", open), normalized("m", map)];
-        let every = AtHeld::new(Arc::clone(&grammars), tools.clone(), None);
+        let every = AtHeld::new({ let grammars = Arc::clone(&grammars); move || Some(Arc::clone(&grammars)) }, tools.clone(), None);
         assert_eq!(["a", "b", "m", "x"].map(|name| every.holds(name)), [true, true, false, false]);
-        let named = AtHeld::new(grammars, tools, Some("a".into()));
+        let named = AtHeld::new(move || Some(Arc::clone(&grammars)), tools.clone(), Some("a".into()));
         assert_eq!(["a", "b"].map(|name| named.holds(name)), [true, false]);
+        // A load whose vocabulary cannot be read as bytes holds none.
+        let unread = AtHeld::new(|| None, tools, None);
+        assert!(!unread.holds("a"));
     }
 
     #[test]
@@ -2028,6 +2041,25 @@ mod tests {
 
     /// [`held_parts`] of the tools `sent`.
     fn held_parts_of(sent: &str) -> (std::sync::Arc<ignis_grammar::ToolCallGrammar>, impl Fn() -> ToolCallScanner, HashMap<String, ignis_grammar::json::Json>) {
+        held_parts_in(sent, None)
+    }
+
+    /// The call's two tokens in [`between_parts_of`]'s vocabulary.
+    const BETWEEN: [u32; 2] = [256, 257];
+
+    /// [`held_parts_of`] between two tokens (GitHub #1008): the grammar reads
+    /// a call as the text between the tokens [`BETWEEN`], as Qwen4-35B-A3B
+    /// writes one, and the scanner reads the calls the decoder finds by them.
+    fn between_parts_of(sent: &str) -> (std::sync::Arc<ignis_grammar::ToolCallGrammar>, impl Fn() -> ToolCallScanner, HashMap<String, ignis_grammar::json::Json>) {
+        held_parts_in(sent, Some(BETWEEN))
+    }
+
+    /// [`held_parts_of`], the calls between the two tokens `between`, where
+    /// some.
+    fn held_parts_in(
+        sent: &str,
+        between: Option<[u32; 2]>,
+    ) -> (std::sync::Arc<ignis_grammar::ToolCallGrammar>, impl Fn() -> ToolCallScanner, HashMap<String, ignis_grammar::json::Json>) {
         use ignis_grammar::json::Json;
         let tools: Vec<JsonValue> = serde_json::from_str(sent).unwrap();
         let Json::Arr(sent) = Json::parse(sent).unwrap() else { unreachable!() };
@@ -2052,8 +2084,15 @@ mod tests {
                     .then(|| (function.get("name").unwrap().as_str().unwrap().to_owned(), function.get("parameters").unwrap().clone()))
             })
             .collect();
-        let vocab = ignis_grammar::Vocab::new((0..=255u8).map(|b| ignis_grammar::VocabEntry::Text(vec![b])).collect(), &[]);
-        let grammar = ignis_grammar::GrammarCache::new(vocab, 1 << 26).tool_calls(&declared).unwrap();
+        let mut entries: Vec<ignis_grammar::VocabEntry> = (0..=255u8).map(|b| ignis_grammar::VocabEntry::Text(vec![b])).collect();
+        let cache = match between {
+            Some([open, close]) => {
+                entries.extend([ignis_grammar::VocabEntry::Control, ignis_grammar::VocabEntry::Control]);
+                ignis_grammar::GrammarCache::new(ignis_grammar::Vocab::new(entries, &[]), 1 << 26).with_call_tokens(open, close)
+            }
+            None => ignis_grammar::GrammarCache::new(ignis_grammar::Vocab::new(entries, &[]), 1 << 26),
+        };
+        let grammar = cache.tool_calls(&declared).unwrap();
         let held: HashMap<String, call::Parameters> = grammar.held().map(|(name, p)| (name.to_owned(), p.clone())).collect();
         let scanner = move || ToolCallScanner::with_schemas(ToolSchemas::from_tools(&tools).holding(held.clone()));
         (grammar, scanner, parameters)
@@ -2098,6 +2137,115 @@ mod tests {
         ];
         let (texts, delivered, held) = grammar_to_parser(TYPED_TOOLS, PIECES, true, 0x9E37_79B9_7F4A_7C15, 2_000, 1_200);
         assert!(held > 300, "{held} held calls, {delivered} in all, from {texts} texts");
+    }
+
+    /// Everything the grammar accepts between two tokens (GitHub #1008), the
+    /// parser delivers as calls to the declared tools whose held arguments
+    /// the validator finds valid: texts grown from the form's pieces, `[call]`
+    /// and `[/call]` the call's tokens and the tags' bytes text, each piece
+    /// taken only where the grammar takes it, each closed call read back
+    /// whole, as the decoder finds it; half the steps a printable byte the
+    /// grammar takes there, so that the calls go on.
+    #[test]
+    fn what_the_grammar_accepts_between_two_tokens_the_parser_delivers_valid() {
+        const PIECES: &[&str] = &[
+            "[call]", "[/call]", "\n", "<function=write_file>", "<function=get_time>", "<function=search>", "<parameter=path>",
+            "<parameter=content>", "<parameter=mode>", "<parameter=zone>", "<parameter=day>", "<parameter=query>",
+            "<parameter=x>", "</parameter>", "</function>", "<tool_call>", "</tool_call>", "a.txt", "w", "a", "x", " ", "\t",
+            "<", "</", "Europe/Rome", "2026-11-15", "é", "hello\n", "</div>", "\r\n",
+            // Whole steps, so that many texts finish their calls.
+            "\n<parameter=path>\na.txt\n</parameter>", "\n<parameter=content>\nhi\n</parameter>", "\n<parameter=mode>\nw\n</parameter>",
+            "\n<parameter=zone>\nEurope/Rome\n</parameter>", "\n<parameter=day>\n2026-11-15\n</parameter>", "\n</function>\n",
+        ];
+        let (texts, delivered, held) = between_to_parser(HELD_TOOLS, PIECES, true, 0x5DEE_CE66_D1CE_4E5B, 6_000, 600);
+        assert!(delivered > 500 && held > 300, "{held} held calls, {delivered} in all, from {texts} texts");
+    }
+
+    /// The same of a typed tool, half the texts' steps a printable byte the
+    /// grammar takes there.
+    #[test]
+    fn what_the_grammar_accepts_of_typed_values_between_two_tokens_the_parser_delivers_valid() {
+        const PIECES: &[&str] = &[
+            "[call]", "[/call]", "\n", "<function=edit>", "<function=search>", "<parameter=change>", "<parameter=line>",
+            "<parameter=id>", "<parameter=dry_run>", "<parameter=rows>", "<parameter=tree>", "<parameter=note>",
+            "<parameter=limit>", "<parameter=query>", "</parameter>", "</function>", "\"", "}", "]", ",", "null", "true", "x",
+            " ", "</",
+            // Whole steps, so that many texts finish their calls.
+            "\n<parameter=change>\n{\"edits\": [{\"old\": \"a\", \"new\": \"b\"}]}\n</parameter>", "\n<parameter=line>\n7\n</parameter>",
+            "\n<parameter=id>\n-12\n</parameter>", "\n<parameter=dry_run>\ntrue\n</parameter>", "\n<parameter=rows>\n[[]]\n</parameter>",
+            "\n<parameter=tree>\n{\"name\": \"t\", \"kids\": []}\n</parameter>", "\n<parameter=note>\nnull\n</parameter>",
+            "\n<parameter=limit>\n3\n</parameter>", "\n</function>\n",
+        ];
+        let (texts, delivered, held) = between_to_parser(TYPED_TOOLS, PIECES, true, 0x9E37_79B9_7F4A_7C15, 2_000, 1_200);
+        assert!(held > 300, "{held} held calls, {delivered} in all, from {texts} texts");
+    }
+
+    /// [`grammar_to_parser`] between two tokens: texts grown from `pieces`,
+    /// `[call]` and `[/call]` the call's tokens (and, with `bytes`, half the
+    /// steps a printable byte or a line break, closers first), each step
+    /// taken only where the grammar of the tools `sent` takes it; each call
+    /// closed by its token read back by a holding scanner as the decoder
+    /// gives it, the text between the tokens: every held call is delivered
+    /// and valid. The texts, the calls delivered, the held ones among them.
+    fn between_to_parser(sent: &str, pieces: &[&str], bytes: bool, seed: u64, count: usize, steps: u64) -> (usize, usize, usize) {
+        let (grammar, scanner, parameters) = between_parts_of(sent);
+        let mut next = generator(seed);
+        let (mut texts, mut delivered, mut held_delivered) = (0, 0, 0);
+        for _ in 0..count {
+            let mut m = ignis_grammar::ToolCallMatcher::new(grammar.clone());
+            let (mut open, mut closed) = (String::new(), Vec::new());
+            for _ in 0..(next() % steps) {
+                let byte;
+                let piece = if bytes && next() % 2 == 0 {
+                    let weight = |b: u8| match b {
+                        b'"' | b'}' | b']' => 24,
+                        b'\n' => 4,
+                        _ => 1,
+                    };
+                    let allowed: Vec<u8> = m.allowed_bytes().into_iter().filter(|&b| b == b'\n' || (0x20..0x7F).contains(&b)).flat_map(|b| vec![b; weight(b)]).collect();
+                    let Some(&b) = allowed.get(next() as usize % allowed.len().max(1)) else { continue };
+                    byte = [b];
+                    std::str::from_utf8(&byte).unwrap()
+                } else {
+                    pieces[next() as usize % pieces.len()]
+                };
+                let was_in_call = m.in_call();
+                let taken = match piece {
+                    "[call]" => m.accept(BETWEEN[0]),
+                    "[/call]" => m.accept(BETWEEN[1]),
+                    _ => m.accept_bytes(piece.as_bytes()),
+                };
+                match (taken, was_in_call, m.in_call()) {
+                    (true, true, false) => closed.push(std::mem::take(&mut open)),
+                    (true, true, true) => open.push_str(piece),
+                    _ => {}
+                }
+            }
+            let mut scanner = scanner();
+            let mut calls = Vec::new();
+            for text in &closed {
+                for event in scanner.read(&Delta { channel: Channel::Call { closed: true }, text: text.clone() }) {
+                    if let ToolEvent::Call(call) = event {
+                        calls.push(call);
+                    }
+                }
+            }
+            let named = |text: &str| text.strip_prefix("\n<function=").and_then(|rest| rest.split_once('>')).map(|(name, _)| name.to_owned());
+            let closed_held = closed.iter().filter(|text| named(text).is_some_and(|name| parameters.contains_key(&name))).count();
+            let held = calls.iter().filter(|call| parameters.contains_key(&call.name)).count();
+            assert_eq!(held, closed_held, "{closed:?}");
+            for call in &calls {
+                let arguments = ignis_grammar::json::Json::parse(&call.arguments).unwrap_or_else(|e| panic!("{e}: {} from {closed:?}", call.arguments));
+                match parameters.get(&call.name) {
+                    Some(schema) => assert!(ignis_grammar::validate::is_valid(schema, &arguments), "{} {} from {closed:?}", call.name, call.arguments),
+                    None => assert_eq!(call.name, "search", "{closed:?}"),
+                }
+            }
+            texts += 1;
+            delivered += calls.len();
+            held_delivered += held;
+        }
+        (texts, delivered, held_delivered)
     }
 
     /// Texts grown from `pieces` (and, with `bytes`, half the steps a

@@ -46,6 +46,27 @@ the `.json` (`score.py` and `engine_score.py` read it), one dump per
 reading. All three are profile-`exempt`: run them by hand under the lock,
 `make gpu-run CMD='cargo test -p <crate> --features cuda,attn-tap --test <file> -- --ignored --nocapture'`.
 
+The `locate` calibration of this model (GitHub #992) dumps the copy scaffold
+and its twin alone (`IGNIS_LOCATE_VARIANTS=s2,s2-na`, parsed by
+`support/locate.rs::variants_named`, held by `server_cpu`'s
+`a_dump_takes_the_variants_its_list_names_in_dump_order`), a served `.ignis`
+by its path (`IGNIS_LOCATE_ARTIFACT`) and long sets past the default context
+(`IGNIS_LOCATE_MAX_CONTEXT`); a twin a shared state already prefilled names
+its first offset. `tools/locate-sets/calibrate.py` reads the dumps, with its
+own test `test_calibrate.py`; the procedure, step by step, is in
+`tools/locate-sets/README.md`.
+
+The pointing calibration of this model (GitHub #993) asks a scene's `box`
+question beside its `point` (`IGNIS_POINT_KINDS=point,box`), the heads after a
+reasoning (`IGNIS_POINT_REASONING=low|high|xhigh`, closed at
+`IGNIS_POINT_REASONING_BUDGET` tokens as the server closes one) and a set in
+parts (`IGNIS_POINT_SKIP` with `IGNIS_POINT_LIMIT`); its load is sized as the
+served one, so a 4,096 px image encodes. The harness asserts what each knob
+renders (the effort line, the open `<think>`, the reasoning's close).
+`tools/pointing-scenes/calibrate.py` reads the dumps, with its own test
+`test_calibrate.py`; the procedure, step by step, is in
+`tools/pointing-scenes/README.md`.
+
 ## The entailment fixture
 
 `crates/server/tests/fixtures/entailment/` is a set of 20 synthetic "does
@@ -127,3 +148,32 @@ It reads the sets and the answers with the decisions' scenario's own code
 (`ignis_bench::decisions`), so its two lines read as `make bench-decisions`'s
 rows. The existing gates stay on `off` (above): a change to the option's
 wording or to its default moves this test alone.
+
+## The heads after a reasoning (GitHub #1003)
+
+The 27B's heads are read after a reasoning only where its calibration says
+they hold there (`point_after_reasoning`, `box_after_reasoning` in
+`ignis_core::pointing::Calibration`, `vote_after_reasoning` in
+`ignis_core::locate::LocateCalibration`), by the measurement in
+`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`.
+`decide_reasoned_http.rs` holds both outcomes over the mock, each on a load
+whose calibration says it (`Server::update_active`): admitted, a head `point`,
+a head `box` and a vote are read after the reasoning at their scaffold;
+refused, a `point` with no `method` takes the chain and the rest are
+`heads_uncalibrated_after_reasoning`. It also holds a shortlist's reasoning to
+its last request's steps, and `locate_request_log.rs` its candidates to the
+unreasoned ones. `locate_shortlist_gpu.rs` asks its fixture with an effort on
+the card, and `decide_point_gpu.rs` holds the 27B's served reasoned head
+`point` (the measurement admitted the point, not the head box nor the vote)
+to the served point's bar on the pointing fixture.
+
+`crates/server/tests/decide_heads_after_reasoning_gpu.rs` is the measurement:
+built under the non-default `measurement` feature, which no profile turns on
+(profile-`exempt`), its tests return at once unless
+`IGNIS_HEADS_REASONING_SCENES` (a comma list of `tools/pointing-scenes/`
+directories) or `IGNIS_HEADS_REASONING_SET` (a `tools/locate-sets/`
+directory) is set. Each question is asked as served and at `medium` on one
+load whose calibration admits the heads after a reasoning; the JSON goes to
+`IGNIS_HEADS_REASONING_OUT`, `IGNIS_HEADS_REASONING_RANGE=<from>..<to>` asks a
+slice so a 4096 px set fits a leg of the lock. Run it under the lock:
+`make gpu-run CMD='IGNIS_HEADS_REASONING_SCENES=<abs dirs> IGNIS_HEADS_REASONING_OUT=<abs dir> cargo test -p ignis-server --features cuda,measurement --test decide_heads_after_reasoning_gpu -- --ignored --nocapture'`.

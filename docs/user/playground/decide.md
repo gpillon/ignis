@@ -102,7 +102,8 @@ Answers come back in the request's order:
 - a **score** shows the value on a bar chart over its levels;
 - a **number** or **scalar** shows the value with its spread and a **digit trace**: the probability of each digit the model wrote; a negative **scalar** also shows how sure the model was of its sign;
 - a **point** or **box** is drawn on the picture with its uncertainty, beside a table in pixels;
-- a **locate** shows the line it picked, the lines around it, how the candidates ranked, and a strip of the whole text with the pick marked.
+- a **locate** shows the line it picked, the lines around it, how the candidates ranked, and a strip of the whole text with the pick marked;
+- an answer with no value says so in words: "no option chosen" for a **choice** the undetermined option won, "no value" for a **number**, **scalar**, **point** or **box** that drew "no value", both under `"undetermined": "answer"` ([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
 
 ![A point and a box on an image](../images/playground/decide-image.png)
 
@@ -110,10 +111,14 @@ Answers come back in the request's order:
 
 Under them: the prompt tokens, the tokens generated (zero when every answer
 is a readout), the time the browser measured, and the model. **Response body**
-opens the raw JSON. These probabilities are shared among the declared options
-alone, so they always add to 1; how much of the model's own distribution the
-options held, the **answer mass**, is in the [Monitor](monitor.md) and the
-metric `ignis_decision_answer_mass`.
+opens the raw JSON. These probabilities are shared among the answers the
+prompt offered; under the server's default one of those stands for "the
+evidence does not settle this", and its share, the response's `undetermined`,
+is not among them, so they may add to less than 1
+([when the evidence does not settle the question](../api/decide.md#when-the-evidence-does-not-settle-the-question)).
+How much of the model's own distribution the offered answers held, the
+**answer mass**, is in the [Monitor](monitor.md) and the metric
+`ignis_decision_answer_mass`.
 
 ## Read more
 

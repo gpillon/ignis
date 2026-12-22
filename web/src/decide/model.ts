@@ -434,8 +434,12 @@ export type Fault = {
   uid?: string;
 };
 
-/** The thinking controls `decide.rs` answers 422 for: accepted only to be refused. */
-const THINKING_FIELDS = ["enable_thinking", "reasoning_effort", "preserve_thinking", "chat_template_kwargs"];
+/**
+ * The thinking controls `decide.rs` reads only to refuse thinking turned on
+ * by them. `reasoning_effort` is not among them: it asks for a reasoned
+ * decision, which the endpoint serves (GitHub #1002).
+ */
+const THINKING_FIELDS = ["enable_thinking", "preserve_thinking", "chat_template_kwargs"];
 
 export function validate(draft: Draft): Fault[] {
   const faults: Fault[] = [];
@@ -454,7 +458,7 @@ export function validate(draft: Draft): Fault[] {
     if (THINKING_FIELDS.includes(extra.key)) {
       faults.push({
         code: "thinking_refused",
-        message: `Remove \`${extra.key}\`: a decision's prompt ends where its answer is read, so the endpoint refuses a request that asks for thinking.`,
+        message: `Remove \`${extra.key}\`: a decision's prompt ends where its answer is read, so the endpoint refuses a request that turns thinking on; a decision that reasons first is asked with \`reasoning_effort\`.`,
       });
     }
   }

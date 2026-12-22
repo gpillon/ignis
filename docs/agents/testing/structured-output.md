@@ -210,8 +210,9 @@ repaired from the verify pass's scores, as a plain round's draw is.
 The Flash-Next program keeps a prefill's and a plain round's draw's scores
 (#1006) and, for a lane whose run the host cut, a verify round's (#994), and
 repairs a miss from them; a held lane keeps its drafts with either drafter.
-Qwen4-35B-A3B serves answers held to a format; Flash-Next does not (#581),
-and no tool's calls are held on Qwen4-35B-A3B yet (#1008).
+Qwen4-35B-A3B serves answers held to a format, and from #1008 a tool's
+calls held in its own form (Held tools, below);
+Flash-Next serves neither (#581).
 
 - **The scheduler**: the mock's identity is the 27B's, whose verify runs the
   host cuts, and from #994 this model's too: `structured_verify_cut::` and
@@ -219,7 +220,11 @@ and no tool's calls are held on Qwen4-35B-A3B yet (#1008).
 - **The routes over the mock with this model's identity** (`cargo test -p
   ignis-server --test server_cpu qwen4_structured_output_http::`):
   `structured_output_http.rs` mounted again with `super::structured_family()`
-  at Qwen4-35B-A3B. Over the model's own template and a reduced copy of its
+  at Qwen4-35B-A3B, in its call form: the vocabulary's `</tool_call>` a
+  control token, its two call tokens the grammar's and its decoder's. The
+  bench's free and held JSON answers render one prompt
+  (`the_benchs_free_and_held_json_answers_render_the_same_prompt`, under both
+  mounts). Over the model's own template and a reduced copy of its
   tokenizer, with its call form (`qwen4_chat_http::`): a held answer on both
   surfaces, and a call opened by its own token beside free tools. Its whole
   tokenizer, as a load builds the grammars (machine-local, the trellis file
@@ -249,11 +254,14 @@ and no tool's calls are held on Qwen4-35B-A3B yet (#1008).
   ```sh
   make gpu-profile GPU_PROFILE_ARGS='-Test a_held_lane_keeps_its_drafts_beside_a_free_one_and_a_cut_miss_is_repaired_from_its_rounds_scores'
   ```
-- **On the GPU, through the routes** (`qwen4_structured_output_gpu`, loads
-  of each drafter as `main` makes them): `json_object` and `json_schema` on
-  chat completions and the Responses API parse and fit, and the held
-  answers ran verify rounds. Once on each file (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4`
-  for the second):
+- **On the GPU, through the routes** (`qwen4_structured_output_gpu`, a load
+  without a drafter and one of each drafter, as `main` makes them):
+  `json_object` and `json_schema` on chat completions and the Responses API,
+  and three of the grammar corpus's schemas, parse and fit; each drafter's
+  held answer is the one without a drafter, its text and its token count, as
+  the 27B's speculation never changes a held answer; and the held answers
+  with a drafter ran verify rounds. Once on each file
+  (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4` for the second):
 
   ```sh
   make gpu-profile GPU_PROFILE_ARGS='-Test qwen4_serves_answers_held_to_a_format_with_each_drafter_and_keeps_its_drafts'
@@ -339,6 +347,34 @@ and no tool's calls are held on Qwen4-35B-A3B yet (#1008).
   each tool's echo; Flash-Next unchanged. The byte-identity of requests with
   no strict tool, and of every request at the default `as-sent`, is the
   existing suites'.
+- **Qwen4-35B-A3B's form, a call between two tokens** (GitHub #1008): the
+  grammar arms on the call's opening token alone (its tag's bytes are free
+  text), ends on its closing token alone, and holds the text between them to
+  the template's form newline for newline, a value ending at its first
+  `\n</parameter>` as the model's own parser reads it
+  (`GrammarCache::with_call_tokens`, which the load's provider sets for a
+  chat format with call tokens). `cargo test -p ignis-grammar --lib
+  tool_calls::tests::between` (about 30 s, the dead-end search most of it):
+  the opening and closing tokens, the form, where a value ends, a held
+  string's one line and its closer, a typed value's JSON and its bounded
+  whitespace, a free tool's name ended by its line break and its body free
+  to the closing token, the first draw; no state a dead end and the mask
+  equal to the reference on generated texts. `cargo test -p ignis-server
+  --lib toolcall::tests::what_the_grammar_accepts` runs the 27B's grammar
+  against the parser and the same between two tokens: every held call the
+  grammar accepts, read back whole as the decoder gives it, is delivered in
+  the schema's order and valid. Over the mock with this model's identity
+  and call form (`cargo test -p ignis-server --test server_cpu
+  qwen4_held_tools_http::`): `held_tools_http.rs` mounted again with
+  `super::held_family()` at Qwen4-35B-A3B, its vocabulary's call tokens the
+  grammar's and its decoder finding calls by them; where the forms deliver
+  differently (a value that holds a `\n</parameter>` line, a free call's
+  keys as written, a closing tag's text in a value written as text) each
+  expectation says so. Over the model's own tokenizer: `qwen4_chat_http::`
+  serves a strict tool, the Responses API's and the switch's, its call
+  written between the two tokens and read as held; `qwen4_grammar_real_tokenizer::`
+  (machine-local, the trellis file in `IGNIS_QWEN4_DIR`) holds a call the
+  template's way token by token, the mask the reference's on every state.
 - **One call per turn over the mock engine** (`cargo test -p ignis-server
   --test server_cpu parallel_tool_calls_http::`, #609): `parallel_tool_calls: false` ends
   the turn at its first call on chat completions (whole and streamed) and
@@ -362,6 +398,19 @@ and no tool's calls are held on Qwen4-35B-A3B yet (#1008).
 
   ```sh
   make gpu-profile GPU_PROFILE_ARGS='-Test strict_tools_on_the_27b_with_dflash2_return_valid_calls_their_repairs_counted_and_drafts_kept,with_parallel_tool_calls_false_the_27b_makes_one_call_per_turn'
+  ```
+
+  `qwen4_held_tools_gpu` (GitHub #1008) serves the same corpus, thinking
+  left out, held, on Qwen4-35B-A3B, loads of each drafter as `main` makes
+  them: chat completions' strict tools, the Responses API's strict tools and
+  its default over HTTP and over the WebSocket mode, and the cases built to
+  miss sent `strict: false` under the switch at `held`. Every call to a
+  declared tool, every held call valid, each request counted as held, each
+  miss repaired, the verify rounds drafting and committing drafts. Once on
+  each file (`IGNIS_TEST_QWEN4_EXPERTS=nvfp4` for the second):
+
+  ```sh
+  make gpu-profile GPU_PROFILE_ARGS='-Test qwen4_holds_a_strict_tools_call_to_its_schema_with_each_drafter_and_keeps_its_drafts'
   ```
 
   `flash_next_parallel_tool_calls_gpu` holds the same conversations to one

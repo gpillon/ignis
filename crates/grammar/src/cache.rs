@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::json::Json;
 use crate::schema::{Grammar, GrammarLimits, Refusal};
 use crate::tool_calls::normalize::strict_form;
-use crate::tool_calls::{Controls, DeclaredTool, HeldSchema, ToolCallGrammar, ToolHold, ToolRefusal};
+use crate::tool_calls::{CallForm, Controls, DeclaredTool, HeldSchema, ToolCallGrammar, ToolHold, ToolRefusal};
 use crate::vocab::Vocab;
 
 /// The memory a [`GrammarCache`] keeps its grammars in by default: room for
@@ -33,6 +33,8 @@ pub struct GrammarCache {
     /// The tokenizer's added tokens and the text the decoder gives each
     /// ([`GrammarCache::with_added_texts`]), read by tool calls' grammars.
     added: Vec<(u32, Vec<u8>)>,
+    /// How the model's calls stand in its text ([`GrammarCache::with_call_tokens`]).
+    form: CallForm,
     controls: OnceLock<Arc<Controls>>,
     inner: Mutex<Inner>,
     compiles: AtomicU64,
@@ -89,6 +91,7 @@ impl GrammarCache {
             limits,
             json_object: OnceLock::new(),
             added: Vec::new(),
+            form: CallForm::Tags,
             controls: OnceLock::new(),
             inner: Mutex::default(),
             compiles: AtomicU64::new(0),
@@ -101,6 +104,15 @@ impl GrammarCache {
     /// writes for it into the content a tool call is read from (#611).
     pub fn with_added_texts(self, texts: Vec<(u32, Vec<u8>)>) -> Self {
         Self { added: texts, ..self }
+    }
+
+    /// The same cache, whose tool calls' grammars read a call as the text
+    /// between the token `open` and the token `close` (GitHub #1008):
+    /// Qwen4-35B-A3B's form, where a call is found by token. Only `open`
+    /// opens a call and only `close` ends one; the text between them is held
+    /// to the template's form ([`ToolCallGrammar`]).
+    pub fn with_call_tokens(self, open: u32, close: u32) -> Self {
+        Self { form: CallForm::Tokens { open, close }, ..self }
     }
 
     /// The limits its grammars are compiled within.
@@ -208,7 +220,7 @@ impl GrammarCache {
         }
         let controls = self.controls.get_or_init(|| Arc::new(Controls::new(&self.vocab, &self.added))).clone();
         self.compiles.fetch_add(1, Ordering::Relaxed);
-        let result = ToolCallGrammar::compile(self.vocab.clone(), controls, self.limits.max_whitespace, self.limits.cache_bytes, tools, schemas, only)
+        let result = ToolCallGrammar::compile(self.vocab.clone(), controls, self.form, self.limits.max_whitespace, self.limits.cache_bytes, tools, schemas, only)
             .map(Arc::new);
         self.keep(key, Compiled::ToolCalls(result.clone()));
         result

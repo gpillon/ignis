@@ -247,6 +247,15 @@ pub struct Calibration {
     /// The head set, or `None` on a load calibrated with a pointing head
     /// only — spec 13's reading, unchanged.
     pub set: Option<&'static HeadSet>,
+    /// Whether a head `point` is served after a reasoning (GitHub #1003):
+    /// the heads were chosen reading right after the question, so this is
+    /// `true` only where the scenes the `point` was admitted on, asked again
+    /// with a reasoning, held the floors it was admitted on. `false` refuses
+    /// a `point` asked of the heads by name with a reasoning, and answers one
+    /// with no `method` by the digit chain.
+    pub point_after_reasoning: bool,
+    /// The same for a head `box`, on the floors its box was admitted on.
+    pub box_after_reasoning: bool,
 }
 
 /// The calibration table: artifact content hash → the heads that point.
@@ -268,6 +277,11 @@ const CALIBRATED: &[([u8; 32], Calibration)] = &[(
             query_head: 10,
         },
         set: Some(&SERVED_NVFP4_27B_SET),
+        // GitHub #1003: measured on spec 15's scenes F1-F4 at `medium`
+        // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`):
+        // the point held every floor; the head box fell short on F1.
+        point_after_reasoning: true,
+        box_after_reasoning: false,
     },
 )];
 
