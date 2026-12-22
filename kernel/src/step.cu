@@ -253,6 +253,29 @@ int32_t sample_single(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq,
       staged = cudaMemcpyAsync(model->sampling_decode_permitted_counts->p, &count, sizeof(count),
                                cudaMemcpyHostToDevice, model->stream);
     }
+    // GitHub #1001: the measured token's share, read from the logits the
+    // model gave -- before the mask drives a token the set does not name out
+    // of reach -- through lane 0 of the probabilities' row, copied out
+    // before anything below writes there. A draw that measures nothing
+    // launches and copies nothing.
+    if (staged == cudaSuccess && sampling.out_measured_share != nullptr) {
+      if (sampling.measured_token < 0 || sampling.measured_token >= vocab) {
+        set_error("ignis_program: measured token " + std::to_string(sampling.measured_token) +
+                  " is outside the vocabulary");
+        return -1;
+      }
+      if (ignis_permit_share(logits.data, vocab,
+                             static_cast<const int32_t *>(model->sampling_decode_permitted->p),
+                             static_cast<const int32_t *>(model->sampling_decode_permitted_counts->p),
+                             sampling.measured_token, sampling.permitted_temperature,
+                             static_cast<float *>(model->sampling_decode_permitted_probs->p),
+                             model->stream) != 0) {
+        set_error("ignis_program: measured-token share launch failed");
+        return -1;
+      }
+      staged = cudaMemcpyAsync(sampling.out_measured_share, model->sampling_decode_permitted_probs->p,
+                               sizeof(float), cudaMemcpyDeviceToHost, model->stream);
+    }
     // GitHub #1004: a tempered lane's temperature rides lane 0 of the
     // probabilities' row, which the probability kernel reads before it
     // writes there; a lane at 0 or 1 stages nothing and reads none.

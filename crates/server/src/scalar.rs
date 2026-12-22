@@ -132,6 +132,23 @@ pub fn scalar_system(digits: u32) -> String {
     )
 }
 
+/// [`scalar_system`] offering **"no value"** (GitHub #1001): the answer may
+/// be `null` where the evidence does not give the number, and a quantity the
+/// evidence says is none is 0, not `null`, both said before the reply's
+/// form, which stays the text's
+/// last sentence as in [`scalar_system`] (as
+/// [`crate::numbers::number_system_offering_no_value`] keeps a `number`'s).
+pub fn scalar_system_offering_no_value(digits: u32) -> String {
+    format!(
+        "Apply the supplied instruction to the supplied evidence and answer with a single \
+         number, which may have a decimal part and may be negative, or with null if the evidence \
+         does not give that number; a quantity the evidence says is none is the number 0, not \
+         null. Reply with \
+         only a JSON object of the form {{\"value\":N}} or {{\"value\":null}}, using at most {digits} \
+         digits, and close the object as soon as the number is complete."
+    )
+}
+
 /// Everything a scalar question needs beyond its prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -411,7 +428,7 @@ mod tests {
     }
 
     fn draw(c: char, probability: f32) -> Draw {
-        Draw { token: token(c), probability }
+        Draw { token: token(c), probability, measured: None }
     }
 
     /// ` -` as one token, the id the served 27B gives it (GitHub #671).
@@ -454,7 +471,7 @@ mod tests {
             !opening.contains(&token('-')),
             "one sign, so the sign's draw carries all of its probability"
         );
-        let mut drawn = vec![Draw { token: SPACED_MINUS, probability: 0.97 }];
+        let mut drawn = vec![Draw { token: SPACED_MINUS, probability: 0.97, measured: None }];
         drawn.extend("0.75}".chars().map(|c| draw(c, 1.0)));
         let reading = read(&plan, &drawn).expect("a number");
         assert_eq!(reading.value, -0.75);

@@ -12,7 +12,7 @@ use ignis_core::vision::{Grid, MediaItem, Multimodal, TokenSpan};
 use ignis_core::pointing::{AttentionQuery, PointingHead, SetQuery, SetRead};
 use ignis_runtime::{
     AttentionRead, DecodeLane, DrawRedirect, LaneRun, Model, MultimodalSpan, RuntimeCompute, RuntimeStats,
-    StepLeaf,
+    SpanDrawn, StepLeaf,
 };
 
 /// The stub's output-head width (GitHub #237). Small enough to write out in
@@ -22,6 +22,9 @@ const STUB_VOCAB: u32 = 16;
 /// number, neither absent nor certain, so a caller that never reads the
 /// trace cannot pass by reporting zero uncertainty.
 const STUB_PERMITTED_PROBABILITY: f32 = 0.75;
+/// GitHub #1001: the share the stub gives a measured token beside a
+/// constrained draw.
+const STUB_MEASURED_SHARE: f32 = 0.625;
 
 #[derive(Default)]
 struct Calls {
@@ -310,7 +313,7 @@ impl StepLeaf for StubLeaf {
         span: MultimodalSpan<'_, Self::Media>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         self.calls.lock().unwrap().multimodal_spans.push(SpanCall {
             start: start_position,
             positions: span.positions.to_vec(),
@@ -497,7 +500,7 @@ impl StepLeaf for StubLeaf {
         redirect: Option<&mut DrawRedirect<'_>>,
         out_logits: Option<&mut [f32]>,
         attention: Option<&mut AttentionRead>,
-    ) -> Result<f32, i32> {
+    ) -> Result<SpanDrawn, i32> {
         {
             let mut calls = self.calls.lock().unwrap();
             calls.attention_asked.push(attention.as_ref().map(|read| read.query.clone()));
@@ -584,9 +587,13 @@ impl StepLeaf for StubLeaf {
         // does — the *first* permitted id, which is enough to tell one
         // step's set from another's, at a probability that is neither 0 nor
         // 1 so a caller that ignores the trace cannot pass by accident.
+        // GitHub #1001: and a measured token's share beside it.
         Ok(match permitted.is_empty() {
-            true => 0.0,
-            false => STUB_PERMITTED_PROBABILITY,
+            true => SpanDrawn::default(),
+            false => SpanDrawn {
+                probability: STUB_PERMITTED_PROBABILITY,
+                measured: params.measured.map(|_| STUB_MEASURED_SHARE),
+            },
         })
     }
 
@@ -739,6 +746,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
         thinking_budget: None,
         starts_in_reasoning: false,
         permitted_temperature: 1.0,
+        measured: None,
     };
     let right = DecodeParams {
         max_tokens: Some(4),
@@ -752,6 +760,7 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
         thinking_budget: None,
         starts_in_reasoning: false,
         permitted_temperature: 1.0,
+        measured: None,
     };
     compute
         .prefill_step(&[
@@ -841,6 +850,26 @@ fn runtime_threads_each_requests_sampling_params_to_the_leaf_batch() {
 ///
 /// The stub reports a probability for a constrained draw and nothing for a
 /// free one, so what this pins is *which round the number appears on*.
+/// GitHub #1001: a constrained prefill's measured token reaches the leaf with
+/// the job's params, and the share the leaf reports beside the draw leaves
+/// with the prefill's outcome; a prefill that measures nothing reports none.
+#[test]
+fn a_prefills_measured_share_leaves_with_its_outcome() {
+    let (leaf, compute) = reporting(StubLeaf::with_tokens([3, 4]));
+    let digits: ignis_core::constrained::PermittedSet = vec![3, 4, 5].into();
+    let measuring = PrefillJob {
+        permitted: Some(digits.clone()),
+        params: DecodeParams { measured: Some(9), ..DecodeParams::default() },
+        ..prefill(1, Some(8))
+    };
+    let outcomes = compute.prefill_step(&[measuring, PrefillJob { permitted: Some(digits), ..prefill(2, Some(8)) }]).unwrap();
+    assert_eq!(leaf.calls.lock().unwrap().prefill_params[0].measured, Some(9), "the token reached the leaf");
+    assert_eq!(outcomes[0].measured, Some(STUB_MEASURED_SHARE));
+    assert_eq!(outcomes[1].measured, None, "a prefill that measured nothing reports nothing");
+    let emitted = outcomes[0].emitted.as_ref().expect("the prefill emits its draw");
+    assert_eq!(emitted.probabilities, vec![STUB_PERMITTED_PROBABILITY], "the draw's own probability, beside it");
+}
+
 #[test]
 fn the_adapter_holds_a_constrained_draw_for_the_round_that_emits_it() {
     let leaf = Arc::new(StubLeaf::with_tokens([11, 12, 13]));

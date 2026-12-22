@@ -28,7 +28,7 @@ use ignis_server::engine::Engine;
 use ignis_server::thinking::{ReasoningEffort, THINKING_CLOSE_TEXT};
 use serde_json::Value as JsonValue;
 
-use crate::reasoning_template::{effort_token, encode, ReasoningTemplate, OPENING, THINK_END, THINK_OPEN};
+use crate::reasoning_template::{effort_token, encode, ReasoningTemplate, NULL, OPENING, THINK_END, THINK_OPEN};
 
 const MODEL: &str = "test-model";
 
@@ -302,6 +302,35 @@ async fn a_reasoned_constrained_decode_draws_its_schedule_after_the_reasoning() 
         unreasoned["usage"]["output_tokens"].as_u64().unwrap(),
         "the digits billed as before: {usage} {unreasoned}"
     );
+}
+
+/// GitHub #1001: a reasoned `number` offers "no value" at its first step
+/// after the reasoning as it does unreasoned: the read's prefill measures
+/// "null", the answer carries its share under `hidden`, and under `answer`
+/// a read that draws it has no value.
+#[tokio::test]
+async fn a_reasoned_constrained_decode_offers_no_value_after_the_reasoning() {
+    let body = |undetermined: &str| {
+        format!(r#"{{"state":"A crate.","reasoning_effort":"low","undetermined":"{undetermined}","questions":{{"n":{{"type":"number","instructions":"How many boxes?","digits":2}}}}}}"#)
+    };
+    for (undetermined, expected) in [
+        ("hidden", None),
+        ("answer", Some(serde_json::json!({"type": "number", "number": null, "undetermined": 0.75}))),
+    ] {
+        let compute = Arc::new(MockCompute::new().with_measured_share(0.75));
+        compute.script(0, &encode("no count given</think>"));
+        let (status, response) = decide(&server(compute.clone()).app(), &body(undetermined)).await;
+        assert_eq!(status, 200, "{response}");
+        let answer = &response["answers"]["n"];
+        assert_eq!(answer["undetermined"], 0.75, "{undetermined}: {response}");
+        match expected {
+            None => assert!(answer["number"].is_u64(), "{undetermined}: {response}"),
+            Some(expected) => assert_eq!(answer, &expected, "{undetermined}: {response}"),
+        }
+        let read: Vec<_> = compute.prefill_calls().into_iter().flatten().filter(|job| job.request == 1 && job.permitted.is_some()).collect();
+        assert_eq!(read.len(), 1, "{undetermined}: the read's prefill draws the first step");
+        assert_eq!(read[0].params.measured, Some(NULL), "{undetermined}: and measures null");
+    }
 }
 
 // ── the read claims the reasoning's prompt ───────────────────────────────

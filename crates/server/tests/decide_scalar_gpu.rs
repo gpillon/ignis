@@ -28,6 +28,9 @@
 //! reading no config file: `IGNIS_DECIDE_ARMS` picks them, one load each;
 //! unset, the harness's arm under each exception weights (`h-bf16`, `h-fp8`).
 //!
+//! Every request is asked with `"undetermined": "off"` (GitHub #1001): the
+//! prompt these figures were measured on, whatever the server's default.
+//!
 //! Explicit GPU profile (ADR 0006, GitHub #38): outside `IGNIS_GPU_PROFILE=1`
 //! a missing artifact or an unavailable GPU is a **skip**; under the profile
 //! the same condition is a **hard failure**.
@@ -84,7 +87,7 @@ async fn a_scalar_reads_its_evidence_without_being_told_a_width() {
         let Some(loaded) = arm.load(None) else { return };
         for (state, name, criterion, truth) in CASES {
             let body = format!(
-                r#"{{"state":"{state}","model":"{MODEL}","questions":{{"q":{{"type":"scalar","instructions":"{criterion}"}}}}}}"#
+                r#"{{"state":"{state}","model":"{MODEL}","undetermined":"off","questions":{{"q":{{"type":"scalar","instructions":"{criterion}"}}}}}}"#
             );
             let (status, response) = decide(loaded.app(), body).await;
             assert_eq!(status, 200, "{name}: {response}");

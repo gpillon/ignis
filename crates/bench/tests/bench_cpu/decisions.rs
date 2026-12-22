@@ -24,6 +24,9 @@ struct Fake {
     unsupported: bool,
     /// A `reasoning_effort` refused `422 thinking_unsupported`; otherwise taken and ignored.
     refuse_effort: bool,
+    /// GitHub #1001: a tokenizer that splits `null`, so a constrained decode
+    /// under `hidden` or `answer` is refused `422 undetermined_unnameable`.
+    splits_null: bool,
     bodies: Mutex<Vec<String>>,
 }
 
@@ -56,10 +59,13 @@ async fn decide(State(fake): State<Shared>, body: String) -> Response {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": { "code": "internal", "message": "boom" } }))).into_response();
     }
     let constrained = matches!(kind, "number" | "scalar" | "point" | "box");
-    if constrained && setting != "off" {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "undetermined_not_served");
+    if constrained && setting != "off" && fake.splits_null {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "undetermined_unnameable");
     }
     let undetermined = (setting != "off").then(|| said(state, "und").map_or(0.05, |u| u.parse::<f64>().unwrap()));
+    // GitHub #1001: under `answer` a constrained decode whose "no value"
+    // holds more than its digits answers with none.
+    let no_value = constrained && setting == "answer" && undetermined.is_some_and(|u| u > 0.5);
     let whole = 1.0 - undetermined.unwrap_or(0.0);
     let mut answer = match kind {
         "noul" => {
@@ -76,10 +82,12 @@ async fn decide(State(fake): State<Shared>, body: String) -> Response {
             let (choice, confidence) = if won { (Value::Null, undetermined.unwrap()) } else { (json!(pick), share(pick)) };
             json!({ "type": "choice", "choice": choice, "probabilities": probabilities, "confidence": confidence })
         }
+        "number" if no_value => json!({ "type": "number", "number": null }),
         "number" => {
             let n: u64 = said(state, "say").unwrap().parse().unwrap();
             json!({ "type": "number", "number": n, "uncertainty": 0.1, "digits": [{ "digit": n % 10, "probability": 0.9 }] })
         }
+        "point" if no_value => json!({ "type": "point", "method": "chain", "pixels": null }),
         "point" => json!({ "type": "point", "method": "chain", "pixels": { "x": 200, "y": 280 }, "normalized": { "x": 390, "y": 729 },
             "uncertainty": { "x": 1.0, "y": 1.0 }, "digits": { "x": [{ "digit": 3, "probability": 0.8 }], "y": [{ "digit": 7, "probability": 0.8 }] } }),
         other => panic!("the fake does not answer a {other}"),
@@ -87,7 +95,11 @@ async fn decide(State(fake): State<Shared>, body: String) -> Response {
     if let Some(share) = undetermined {
         answer["undetermined"] = json!(share);
     }
-    let output_tokens = if constrained { 2 } else { 0 };
+    let output_tokens = match (constrained, no_value) {
+        (true, true) => 1,
+        (true, false) => 2,
+        (false, _) => 0,
+    };
     Json(json!({ "answers": { id: answer }, "usage": { "input_tokens": 50, "output_tokens": output_tokens } })).into_response()
 }
 
@@ -160,8 +172,8 @@ fn fixtures(name: &str, boom: bool) -> std::path::PathBuf {
     let mut pairs = vec![
         text("test", "readout", json!({ "type": "noul", "instructions": "Did she pass?" }), "say=yes p=0.6 und=0.8", "say=yes p=0.95 und=0.05", json!(true)),
         text("scarf", "readout", scarf, "say=red und=0.7", "say=green und=0.1", json!("green")),
-        text("age", "numeric", json!({ "type": "number", "instructions": "How old?", "digits": 2 }), "say=7", "say=34", json!(34)),
-        text("cups", "zero_count", json!({ "type": "number", "instructions": "How many broken?", "digits": 2 }), "say=6", "say=0", json!(0)),
+        text("age", "numeric", json!({ "type": "number", "instructions": "How old?", "digits": 2 }), "say=7 und=0.8", "say=34 und=0.1", json!(34)),
+        text("cups", "zero_count", json!({ "type": "number", "instructions": "How many broken?", "digits": 2 }), "say=6 und=0.9", "say=0 und=0.2", json!(0)),
         json!({ "id": "triangle", "medium": "image", "part": "spatial", "question": { "type": "point", "instructions": "Point at the red triangle." },
                 "detail": "d", "region": [150, 230, 251, 331],
                 "lacking": { "image": "triangle-lacking.png", "expected": "undetermined" },
@@ -210,11 +222,16 @@ fn each_set_under_each_value_reads_its_right_answers_its_twins_shares_and_its_co
     let separation = report.separation_of("none", Setting::Hidden, Part::Readout).unwrap();
     assert_eq!((separation.pairs, separation.separated), (2, 2));
     assert!((separation.lacking_mean.unwrap() - 0.75).abs() < 1e-9 && (separation.having_mean.unwrap() - 0.075).abs() < 1e-9);
-    // A constrained decode the server does not serve the option on is not a figure.
-    for part in [Part::Numeric, Part::ZeroCount, Part::Spatial] {
-        let refused = row(Setting::Hidden, Row::Twins(part));
-        assert_eq!((refused.asked, refused.not_served, refused.not_served_code.as_deref()), (2, 2, Some("undetermined_not_served")), "{part:?}");
-        assert_eq!(report.separation_of("none", Setting::Hidden, part).unwrap().pairs, 0);
+    // GitHub #1001: a constrained decode carries its "no value" share, and
+    // the count of zero reads 0 under it.
+    for (part, lacking, having) in [(Part::Numeric, 0.8, 0.1), (Part::ZeroCount, 0.9, 0.2)] {
+        let separation = report.separation_of("none", Setting::Hidden, part).unwrap();
+        assert_eq!((separation.pairs, separation.separated), (1, 1), "{part:?}");
+        assert!((separation.lacking_mean.unwrap() - lacking).abs() < 1e-9 && (separation.having_mean.unwrap() - having).abs() < 1e-9, "{part:?}");
+        let hidden = row(Setting::Hidden, Row::Twins(part));
+        assert_eq!((hidden.settled, hidden.unsettled_over_line, hidden.not_served), (t(1, 1), t(1, 1), 0), "{part:?}");
+        let answer = row(Setting::Answer, Row::Twins(part));
+        assert_eq!((answer.settled, answer.unsettled_no_value), (t(1, 1), t(1, 1)), "{part:?}: no value where the detail is missing");
     }
     // Answer: the option wins the choice that lacks its detail; a noul has no winner.
     let answer = row(Setting::Answer, Row::Twins(Part::Readout));
@@ -232,7 +249,7 @@ fn each_set_under_each_value_reads_its_right_answers_its_twins_shares_and_its_co
     assert!(bodies.iter().any(|b| b.contains(r#""criteria":{"red":"The red scarf","green":"The green scarf"}"#)));
     assert!(bodies.iter().any(|b| b.starts_with(r#"{"state":[{"type":"image_url","image_url":{"url":"data:image/png;base64,"#)));
     let text = decisions::render(&report);
-    for needle in ["run `fake-model`", "\"The evidence does not settle this\"", "twins readout", "not served (undetermined_not_served)", "separated", ">=0.9 (wrong)", "2 (1)"] {
+    for needle in ["run `fake-model`", "\"The evidence does not settle this\"", "twins readout", "twins numeric", "separated", ">=0.9 (wrong)", "2 (1)"] {
         assert!(text.contains(needle), "{needle}:\n{text}");
     }
     assert!(!text.contains("the options' order"), "asked in one order only:\n{text}");
@@ -281,6 +298,25 @@ fn an_effort_the_server_refuses_reads_not_served_and_one_it_ignores_is_noted() {
     o.efforts = vec!["high".to_string()];
     let report = decisions::run(&o).unwrap();
     assert!(report.notes.iter().any(|n| n.contains("effort high") && n.contains("did not reason")), "{:?}", report.notes);
+}
+
+/// GitHub #1001: on a model whose tokenizer splits `null` a constrained
+/// decode under `hidden` is refused by its own code, which reads "not
+/// served", while its readouts are figures.
+#[test]
+fn a_model_that_cannot_spell_no_value_reads_not_served_on_its_constrained_twins() {
+    let server = FakeServer::start(Fake { splits_null: true, ..Fake::default() });
+    let mut o = options(&server, fixtures("splits-null", false));
+    o.sets = vec![Set::Twins];
+    o.settings = vec![Setting::Hidden];
+    let report = decisions::run(&o).unwrap();
+    assert_eq!(report.exit_code(), 0);
+    for part in [Part::Numeric, Part::ZeroCount, Part::Spatial] {
+        let refused = report.row("none", Setting::Hidden, Row::Twins(part)).unwrap();
+        assert_eq!((refused.not_served, refused.not_served_code.as_deref()), (2, Some("undetermined_unnameable")), "{part:?}");
+    }
+    assert_eq!(report.row("none", Setting::Hidden, Row::Twins(Part::Readout)).unwrap().not_served, 0);
+    assert!(decisions::render(&report).contains("not served (undetermined_unnameable)"));
 }
 
 #[test]

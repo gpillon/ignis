@@ -126,7 +126,18 @@ extern "C" {
  * draw (`out_permitted_prob`, `out_permitted_probs`) is read at, the set's
  * logits divided by it, so that a decision's digits soften or sharpen with
  * the rest of what it reports. 0 and 1 are the model's own share, computed
- * exactly as before the field existed; a lane with no set never reads it. */
+ * exactly as before the field existed; a lane with no set never reads it.
+ *
+ * GitHub #1001 appends the **measured token**. With `out_measured_share`
+ * set, a prefill's own constrained draw (a nonzero `permitted_count`) also
+ * writes there the share `measured_token` holds of the permitted ids and
+ * itself -- counted once if the set names it -- read from the logits before
+ * the mask, at `permitted_temperature`: what a token the draw may not take
+ * would have weighed, beside the draw it did make. A constrained decode's
+ * "no value" is measured so, whether or not its first step may draw it. The
+ * draw, its token and its probability are the ones the call makes without
+ * the field. NULL reads nothing and writes nothing, the leaf as before; a
+ * decode round never reads either. */
 /* The most ids one lane's permitted set may carry (P6-06, GitHub #242).
  * Ten digits and a handful of forced literals is what the constrained
  * decode needs; the cap is what lets the set live in a fixed per-lane
@@ -150,6 +161,8 @@ struct ignis_sampling_params {
   const int32_t *permitted_ids; /* P6-06: caller-owned; NULL when the count is 0 */
   int32_t reasoning_close_id;  /* GitHub #315: `</think>` while the block is open; -1: none */
   float permitted_temperature; /* GitHub #1004: the permitted draw's probability's; 0 or 1: the model's own */
+  int32_t measured_token;      /* GitHub #1001: read only with `out_measured_share` set */
+  float *out_measured_share;   /* GitHub #1001: a prefill's constrained draw's; NULL: none */
 };
 
 /* The most decode lanes a load may ask for, and so the largest `batch_size`
