@@ -30,6 +30,9 @@
 //! `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the file is the one whose experts are
 //! NVFP4.
 //!
+//! Its constrained decodes are asked with `"undetermined": "off"` (GitHub
+//! #1001): the prompt they were measured on, whatever the server's default.
+//!
 //! Machine-local: CI has neither the model's files nor a card. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
 //! failure under it.
@@ -425,7 +428,7 @@ async fn numbers(app: &axum::Router, what: &str) -> Vec<JsonValue> {
         if truth.fract() == 0.0 && *truth >= 0.0 {
             for digits in ignis_server::numbers::DIGITS.filter(|digits| *digits as usize >= truth.to_string().len()) {
                 let body = format!(
-                    r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"number","instructions":{},"digits":{digits}}}}}}}"#,
+                    r#"{{"model":{},"state":{},"undetermined":"off","questions":{{"q":{{"type":"number","instructions":{},"digits":{digits}}}}}}}"#,
                     quoted(model()),
                     quoted(state),
                     quoted(criterion),
@@ -444,7 +447,7 @@ async fn numbers(app: &axum::Router, what: &str) -> Vec<JsonValue> {
             }
         }
         let body = format!(
-            r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"scalar","instructions":{}}}}}}}"#,
+            r#"{{"model":{},"state":{},"undetermined":"off","questions":{{"q":{{"type":"scalar","instructions":{}}}}}}}"#,
             quoted(model()),
             quoted(state),
             quoted(criterion),
@@ -533,7 +536,7 @@ async fn images(app: &axum::Router, what: &str) {
     println!("{what} image colour: {status} {} {} tokens={}", answer["choice"], answer["probabilities"], response["usage"]["input_tokens"]);
     assert_eq!((status, answer["choice"].as_str()), (200, Some("red")), "{what}: {response}");
     for (file, criterion, truth) in [("number.png", "What number is shown in the image?", 47), ("circles.png", "How many circles are in the image?", 3)] {
-        let question = format!(r#"{{"type":"number","instructions":{},"digits":2}}"#, quoted(criterion));
+        let question = format!(r#"{{"type":"number","instructions":{},"digits":2,"undetermined":"off"}}"#, quoted(criterion));
         let (status, response) = decide(app, image_body(&fixture("vision_canary", file), &question)).await;
         println!("{what} image {file}: {status} {} for {truth} {}", response["answers"]["q"]["number"], response["answers"]["q"]["digits"]);
         assert_eq!((status, response["answers"]["q"]["number"].as_u64()), (200, Some(truth)), "{what} {file}: {response}");
@@ -546,7 +549,7 @@ async fn images(app: &axum::Router, what: &str) {
         println!("{what} image noul {colour}: {status} p={p:.4}");
         assert_eq!((status, p > 0.5), (200, expected), "{what} {colour}: {response}");
     }
-    let (status, response) = decide(app, image_body(&fixture("vision_canary", "number.png"), r#"{"type":"scalar","instructions":"What number is shown in the image?"}"#)).await;
+    let (status, response) = decide(app, image_body(&fixture("vision_canary", "number.png"), r#"{"type":"scalar","instructions":"What number is shown in the image?","undetermined":"off"}"#)).await;
     println!("{what} image scalar: {status} {} for 47", response["answers"]["q"]["text"]);
     assert_eq!((status, response["answers"]["q"]["value"].as_f64()), (200, Some(47.0)), "{what}: {response}");
     let circles = r#"{"type":"score","instructions":"How many circles are in the image?","criteria":["One circle","Two circles","Three circles","Four circles"]}"#;
@@ -556,7 +559,7 @@ async fn images(app: &axum::Router, what: &str) {
     let scenes: Scenes = serde_json::from_slice(&fixture("pointing", "manifest.json")).expect("the manifest");
     for scene in &scenes.scenes {
         let started = Instant::now();
-        let (status, response) = decide(app, image_body(&fixture("pointing", &scene.image), r#"{"type":"point","instructions":"click the blue button"}"#)).await;
+        let (status, response) = decide(app, image_body(&fixture("pointing", &scene.image), r#"{"type":"point","instructions":"click the blue button","undetermined":"off"}"#)).await;
         let answer = &response["answers"]["q"];
         let (x, y) = (answer["pixels"]["x"].as_f64().unwrap_or(f64::NAN), answer["pixels"]["y"].as_f64().unwrap_or(f64::NAN));
         let [left, top, right, bottom] = scene.blue_box;
@@ -574,7 +577,7 @@ async fn images(app: &axum::Router, what: &str) {
     // over the button it frames.
     let scene = &scenes.scenes[0];
     let png = fixture("pointing", &scene.image);
-    let (status, response) = decide(app, image_body(&png, r#"{"type":"box","instructions":"the blue button"}"#)).await;
+    let (status, response) = decide(app, image_body(&png, r#"{"type":"box","instructions":"the blue button","undetermined":"off"}"#)).await;
     let answer = &response["answers"]["q"];
     let side = |name: &str| answer["pixels"][name].as_f64().unwrap_or(f64::NAN);
     let (x0, y0, x1, y1) = (side("x0"), side("y0"), side("x1"), side("y1"));
@@ -629,7 +632,7 @@ async fn qwen4_answers_the_questions_read_from_its_logits_or_drawn_under_a_const
 /// that closed a decode by it.
 async fn decode_time(app: &axum::Router) -> (f64, f64, f64) {
     let body = format!(
-        r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"number","instructions":"How many invoices were rejected?","digits":3}}}}}}"#,
+        r#"{{"model":{},"state":{},"undetermined":"off","questions":{{"q":{{"type":"number","instructions":"How many invoices were rejected?","digits":3}}}}}}"#,
         quoted(model()),
         quoted(BATCH),
     );
@@ -730,7 +733,7 @@ async fn a_decision_read_at_a_temperature_keeps_its_answer_and_moves_its_shares(
     for (state, _, criterion, truth) in NUMBERS {
         if truth.fract() == 0.0 && *truth >= 0.0 {
             asked.push(format!(
-                r#"{{"model":{},"state":{},"questions":{{"q":{{"type":"number","instructions":{},"digits":{}}}}}}}"#,
+                r#"{{"model":{},"state":{},"undetermined":"off","questions":{{"q":{{"type":"number","instructions":{},"digits":{}}}}}}}"#,
                 quoted(model()),
                 quoted(state),
                 quoted(criterion),

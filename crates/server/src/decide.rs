@@ -108,6 +108,23 @@ pub const DIRECT_SYSTEM: &str = "Apply the supplied criterion to the supplied ev
 /// operator may try another without a build.
 pub const DEFAULT_UNDETERMINED_WORDING: &str = "The evidence does not settle this";
 
+/// What a **constrained decode**'s first step offers as **"no value"**
+/// (GitHub #1001): JSON's own, where the answer's object would hold its
+/// value. It must be one token of the loaded tokenizer, which the load
+/// checks ([`no_value_token`]); a model that splits it refuses the option on
+/// a `number`, a `scalar`, a `point` and a `box` (`undetermined_unnameable`).
+pub const NO_VALUE: &str = "null";
+
+/// The token that spells [`NO_VALUE`] in the tokenizer `encode` is, or
+/// `None` where it is not exactly one: what a load checks once (GitHub
+/// #1001), as it builds its answer alphabet.
+pub fn no_value_token(encode: Encoder<'_>) -> Option<TokenId> {
+    match encode(NO_VALUE)?.as_slice() {
+        [token] => Some(*token),
+        _ => None,
+    }
+}
+
 /// Options one question may declare.
 ///
 /// **Measured this far, not a property of the model.** 256 is where
@@ -593,9 +610,11 @@ pub struct Question {
     pub compression: Option<String>,
     /// Whether this question carries the **undetermined option** (GitHub
     /// #998): `hidden`, `answer` or `off`, winning over the request's own
-    /// `undetermined`. Taken by a `noul`, a `choice` and a `score`; refused
-    /// on a `locate`, which keeps its own not-found (`found`), and — for
-    /// now — `hidden` or `answer` on a `number`, `scalar`, `point` or `box`.
+    /// `undetermined`. A `noul`, a `choice` and a `score` take it as one more
+    /// option, and a `number`, a `scalar` and a `point` or a `box` by the
+    /// digit chain as "no value" at their first step (GitHub #1001). Refused
+    /// on a `locate`, which keeps its own not-found (`found`), and on a
+    /// `point` or a `box` the heads answer, which read no "no value".
     #[serde(default)]
     #[schema(value_type = Option<Undetermined>)]
     pub undetermined: Option<String>,
@@ -660,7 +679,8 @@ impl Undetermined {
 /// Where a question's **undetermined option** setting comes from, beside the
 /// question's own field (GitHub #998): the request's `undetermined` as
 /// written, and the server's `decide.undetermined` and
-/// `decide.undetermined_wording`.
+/// `decide.undetermined_wording` — and the load's "no value" token, which a
+/// constrained decode offers it as (GitHub #1001).
 ///
 /// [`UndeterminedSettings::for_question`] is the one place a question's
 /// setting is resolved: the question's own value, else the request's, else
@@ -674,12 +694,18 @@ pub struct UndeterminedSettings<'a> {
     /// The server's `decide.undetermined_wording`: what the prompt says the
     /// option means.
     pub wording: &'a str,
+    /// The load's [`NO_VALUE`] token ([`no_value_token`]), checked when it
+    /// loaded: `None` where its tokenizer splits it, and a constrained decode
+    /// then cannot offer the option.
+    pub no_value: Option<TokenId>,
 }
 
 impl UndeterminedSettings<'static> {
     /// No request-level value and the option off by default: a decision as
-    /// it was asked before the option existed, unless a question asks.
-    pub const OFF: Self = Self { request: None, default: Undetermined::Off, wording: DEFAULT_UNDETERMINED_WORDING };
+    /// it was asked before the option existed, unless a question asks — and
+    /// no "no value" token, so a constrained decode asked for it refuses.
+    pub const OFF: Self =
+        Self { request: None, default: Undetermined::Off, wording: DEFAULT_UNDETERMINED_WORDING, no_value: None };
 }
 
 impl UndeterminedSettings<'_> {
@@ -700,15 +726,14 @@ impl UndeterminedSettings<'_> {
 
     /// The setting `question`, under id `id`, is asked with.
     ///
-    /// A readout (`noul`, `choice`, `score`) takes its own value, else the
+    /// A readout (`noul`, `choice`, `score`) and a constrained decode
+    /// (`number`, `scalar`, `point`, `box`) take their own value, else the
     /// request's, else the server's default. A `locate` keeps its own
     /// not-found, so the field written on one is refused and the request's
-    /// and the default do not reach it. A constrained decode (`number`,
-    /// `scalar`, `point`, `box`) has no undetermined option yet (its "no
-    /// value", GitHub #1001): `off` is honoured, `hidden` or `answer` asked of
-    /// one — on the question or on the request — is refused
-    /// (`undetermined_not_served`) rather than ignored, and the server's
-    /// default does not reach it.
+    /// and the default do not reach it; [`prepare`] does the same for a
+    /// `point` or a `box` the heads answer, and refuses a constrained decode
+    /// that asks on a load that cannot spell "no value"
+    /// ([`UndeterminedSettings::no_value`]).
     pub fn for_question(&self, id: &str, question: &Question) -> Result<Undetermined, Refusal> {
         let request = self.request_value()?;
         if question.kind == QuestionKind::Locate {
@@ -732,20 +757,13 @@ impl UndeterminedSettings<'_> {
                 })
             })
             .transpose()?;
-        if question.kind.is_constrained() {
-            return match own.or(request) {
-                Some(asked @ (Undetermined::Hidden | Undetermined::Answer)) => Err(Refusal::new(
-                    "undetermined_not_served",
-                    format!(
-                        "question {id:?} is a {}: the undetermined option is not served on a constrained decode yet, so {:?} cannot be honoured; write \"undetermined\": \"off\" on the question, or leave it out of the request",
-                        question.kind.primitive().label(),
-                        asked.as_str()
-                    ),
-                )),
-                Some(Undetermined::Off) | None => Ok(Undetermined::Off),
-            };
-        }
         Ok(own.or(request).unwrap_or(self.default))
+    }
+
+    /// Whether `question`'s setting was asked for — on the question or on
+    /// the request — rather than taken from the server's default.
+    fn asked(&self, question: &Question) -> bool {
+        question.undetermined.is_some() || self.request.is_some()
     }
 }
 
@@ -1400,6 +1418,46 @@ fn prepare_one(
     }
     let head = head_reading(id, question, pointing)?;
     let primitive = question.kind.primitive().label();
+    // GitHub #1001: the heads read no "no value". Asked of a head point or
+    // box on the question, the option is refused; the request's and the
+    // server's pass it by, as they pass a `locate`.
+    let setting = match (head, setting) {
+        (Some(_), Undetermined::Hidden | Undetermined::Answer) if question.undetermined.is_some() => {
+            return Err(Refusal::new(
+                "undetermined_unsupported",
+                format!(
+                    "question {id:?} is a {primitive} the attention heads answer, which read no \"no value\", so {:?} cannot be honoured; ask it with \"method\": \"chain\", or with \"undetermined\": \"off\"",
+                    setting.as_str()
+                ),
+            ));
+        }
+        (Some(_), _) => Undetermined::Off,
+        (None, setting) => setting,
+    };
+    // GitHub #1001: a constrained decode offers the option as "no value" at
+    // its first step, in the token the load checked. Asked of a load whose
+    // tokenizer splits it, it is refused by name; the server's default does
+    // not reach it there.
+    let no_value = match (question.kind.is_constrained(), setting) {
+        (false, _) | (true, Undetermined::Off) => None,
+        (true, setting) => match undetermined.no_value {
+            Some(token) => Some(UndeterminedOption {
+                setting,
+                description: undetermined.wording.to_owned(),
+                answer: AnswerToken { label: NO_VALUE.to_owned(), id: token },
+            }),
+            None if undetermined.asked(question) => {
+                return Err(Refusal::new(
+                    "undetermined_unnameable",
+                    format!(
+                        "question {id:?} is a {primitive}, whose undetermined option is {NO_VALUE:?} at its first step, and this model's tokenizer does not spell {NO_VALUE:?} as one token, so {:?} cannot be honoured; ask it with \"undetermined\": \"off\"",
+                        setting.as_str()
+                    ),
+                ));
+            }
+            None => None,
+        },
+    };
     if question.within.is_some() {
         return Err(Refusal::new(
             "within_unsupported",
@@ -1420,7 +1478,7 @@ fn prepare_one(
         ));
     }
     if question.kind == QuestionKind::Scalar {
-        return prepare_scalar(id, question, encode);
+        return prepare_scalar(id, question, encode, no_value);
     }
     if let Some(layout) = question.kind.layout() {
         // GitHub #263: a head box is planned as the point it is read in.
@@ -1428,7 +1486,7 @@ fn prepare_one(
             Some(_) => crate::numbers::POINT_LAYOUT,
             None => layout,
         };
-        return prepare_program(id, question, layout, encode)
+        return prepare_program(id, question, layout, encode, no_value)
             .map(|prepared| PreparedQuestion { head, ..prepared });
     }
     if question.digits.is_some() {
@@ -1665,10 +1723,14 @@ fn head_reading(
 /// ceiling rather than a guess: a caller who does not know the magnitude is
 /// exactly the caller this primitive exists for, and one who writes nothing
 /// should get the widest answer the run can close early out of.
+///
+/// `no_value` is the undetermined option it offers at its first step (GitHub
+/// #1001), or `None` under `off`.
 fn prepare_scalar(
     id: &str,
     question: &Question,
     encode: Encoder<'_>,
+    no_value: Option<UndeterminedOption>,
 ) -> Result<PreparedQuestion, Refusal> {
     if question.criteria.is_some() {
         return Err(Refusal::new(
@@ -1690,12 +1752,13 @@ fn prepare_scalar(
             ),
         ));
     }
-    let plan = crate::scalar::plan(digits, encode).map_err(|error| {
+    let mut plan = crate::scalar::plan(digits, encode).map_err(|error| {
         // A property of the load and not of the request: this tokenizer
         // cannot spell a digit, a point, a sign or a brace as one token, so
         // this model cannot answer a scalar at all.
         Refusal::new("digits_unnameable", format!("question {id:?}: {error}"))
     })?;
+    plan.schedule = offering(id, plan.schedule, no_value.as_ref())?;
     Ok(PreparedQuestion {
         id: id.to_owned(),
         kind: question.kind,
@@ -1708,7 +1771,7 @@ fn prepare_scalar(
         head: None,
         within: None,
         locate: None,
-        undetermined: None,
+        undetermined: no_value,
         reasoning: None,
         temperature: 1.0,
     })
@@ -1720,11 +1783,15 @@ fn prepare_scalar(
 /// It declares no options — it forces the digit alphabet — so nothing here
 /// touches the answer alphabet, and `criteria` is refused rather than
 /// ignored: a caller who wrote one meant this to be a choice.
+///
+/// `no_value` is the undetermined option it offers at its first step (GitHub
+/// #1001), or `None` under `off`.
 fn prepare_program(
     id: &str,
     question: &Question,
     layout: crate::numbers::Layout,
     encode: Encoder<'_>,
+    no_value: Option<UndeterminedOption>,
 ) -> Result<PreparedQuestion, Refusal> {
     if question.criteria.is_some() {
         return Err(Refusal::new(
@@ -1746,12 +1813,13 @@ fn prepare_program(
             ),
         ));
     }
-    let plan = crate::numbers::plan(layout, digits, encode).map_err(|error| {
+    let mut plan = crate::numbers::plan(layout, digits, encode).map_err(|error| {
         // Every one of these is a property of the load, not of the request:
         // this tokenizer cannot spell a digit as one token, so this model
         // cannot answer a number at all.
         Refusal::new("digits_unnameable", format!("question {id:?}: {error}"))
     })?;
+    plan.schedule = offering(id, plan.schedule, no_value.as_ref())?;
     Ok(PreparedQuestion {
         id: id.to_owned(),
         kind: question.kind,
@@ -1764,10 +1832,27 @@ fn prepare_program(
         head: None,
         within: None,
         locate: None,
-        undetermined: None,
+        undetermined: no_value,
         reasoning: None,
         temperature: 1.0,
     })
+}
+
+/// `schedule`, its first step offering `no_value`'s token as "no value"
+/// (GitHub #1001): drawable under `answer`, measured alone under `hidden`;
+/// `schedule` itself under `off`. A token one of its steps permits cannot be
+/// told apart from that step's own, a property of the load, refused as one.
+fn offering(
+    id: &str,
+    schedule: ignis_core::constrained::Schedule,
+    no_value: Option<&UndeterminedOption>,
+) -> Result<ignis_core::constrained::Schedule, Refusal> {
+    match no_value {
+        None => Ok(schedule),
+        Some(option) => schedule
+            .offering_no_value(option.answer.id, option.setting == Undetermined::Answer)
+            .map_err(|error| Refusal::new("undetermined_unnameable", format!("question {id:?}: {error}"))),
+    }
 }
 
 /// Whether `instructions` says nothing at all — an empty string, an empty
@@ -2005,7 +2090,7 @@ pub fn messages_for(state: &Evidence, question: &PreparedQuestion) -> Vec<ChatMe
             ])
         }
     };
-    let instruction = question.prompt_kind().system_text(question.digits);
+    let instruction = system_text(question);
     match state {
         Evidence::Json(value) => {
             // One blank line between the instruction and the evidence: the
@@ -2037,6 +2122,33 @@ pub fn messages_for(state: &Evidence, question: &PreparedQuestion) -> Vec<ChatMe
             ]
         }
     }
+}
+
+/// The system text `question` is put under: its primitive's, and on a
+/// constrained decode that offers "no value" (GitHub #1001) the sentences that
+/// offer it after, so under `off` it is the primitive's own, byte for byte.
+fn system_text(question: &PreparedQuestion) -> String {
+    let kind = question.prompt_kind();
+    let text = kind.system_text(question.digits);
+    match &question.undetermined {
+        Some(option) if kind.is_constrained() => format!("{text}{}", no_value_text(kind, &option.description)),
+        _ => text,
+    }
+}
+
+/// What a constrained decode's system text adds to offer **"no value"**
+/// (GitHub #1001): the answer's object with [`NO_VALUE`] where its first
+/// number goes, meaning the undetermined option's `wording`, the one text
+/// every model and question shares. For a `number` and a `scalar` it adds
+/// that zero is a value, so a count of things that are not there stays 0
+/// rather than reading as a missing one.
+fn no_value_text(kind: QuestionKind, wording: &str) -> String {
+    let key = kind.layout().map_or("value", |layout| layout.axes[0].0);
+    let zero = match kind {
+        QuestionKind::Number | QuestionKind::Scalar => " Zero is a value: where the evidence says there are none, the answer is 0.",
+        _ => "",
+    };
+    format!(" Or reply with {{\"{key}\":{NO_VALUE}}}, meaning \"{wording}\".{zero}")
 }
 
 /// Serialize `fields` as a JSON object **in the order given**.
@@ -2244,23 +2356,43 @@ pub enum Answer {
     /// digit's place is not known until the point has been seen, so the run
     /// is parsed before it is weighted. A negative's sign counts in it, and
     /// `sign` is that draw in the trace (GitHub #670), absent on a positive.
+    ///
+    /// With the **undetermined option** (GitHub #1001) `undetermined` is the
+    /// share "no value" held at the first step. Under `answer` it may be
+    /// drawn: `value` is then `null`, and `text`, `uncertainty` and `digits`
+    /// are absent. The digits' probabilities are their shares of the digits
+    /// alone, as under `off`.
     Scalar {
-        value: f64,
-        text: String,
-        uncertainty: f64,
-        digits: Vec<crate::numbers::DigitDraw>,
+        value: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digits: Option<Vec<crate::numbers::DigitDraw>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sign: Option<crate::scalar::SignDraw>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// A whole number, read digit by digit (GitHub #242).
     ///
     /// `uncertainty` is in units of the number itself — not a 0-1 score —
     /// and `digits` is the trace it is computed from, so a caller can see
     /// *which* place the model is unsure about rather than only how much.
+    ///
+    /// With the **undetermined option** (GitHub #1001) `undetermined` is the
+    /// share "no value" held at the first digit. Under `answer` it may be
+    /// drawn: `number` is then `null`, with no `uncertainty` and no
+    /// `digits`. A count of things that are not there is 0, not `null`.
     Number {
-        number: u64,
-        uncertainty: f64,
-        digits: Vec<crate::numbers::DigitDraw>,
+        number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digits: Option<Vec<crate::numbers::DigitDraw>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// A position on the submitted image, in **its** pixels.
     ///
@@ -2290,17 +2422,26 @@ pub enum Answer {
     ///   `digits`.
     /// - **`chain`** — the digit chain: `uncertainty` from the digits'
     ///   distributions, and `digits` the trace it came from.
+    ///
+    /// With the **undetermined option** (GitHub #1001), on the chain alone,
+    /// `undetermined` is the share "no value" held at `x`'s first digit.
+    /// Under `answer` it may be drawn, nothing to point at: `pixels` is then
+    /// `null`, and `normalized`, `uncertainty` and `digits` are absent.
     Point {
         method: SpatialMethod,
-        pixels: BTreeMap<String, i64>,
-        normalized: BTreeMap<String, u64>,
-        uncertainty: BTreeMap<String, f64>,
+        pixels: Option<BTreeMap<String, i64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normalized: Option<BTreeMap<String, u64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<BTreeMap<String, f64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<HeadRegion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extent: Option<BTreeMap<String, i64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         digits: Option<BTreeMap<String, Vec<crate::numbers::DigitDraw>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// A bounding box on the submitted image: [`Answer::Point`]'s shape over
     /// `x0`, `y0`, `x1`, `y1`, with the `method` that produced it (GitHub
@@ -2312,17 +2453,24 @@ pub enum Answer {
     ///   for `x0` and `x1`, half its height for `y0` and `y1`) — the
     ///   reading's resolution inside the token (GitHub #264) — `region` the
     ///   pointing head's, and no `digits`.
-    /// - **`chain`** — the digit chain, with its `digits` trace.
+    /// - **`chain`** — the digit chain, with its `digits` trace; and with
+    ///   the undetermined option (GitHub #1001) its `undetermined` share at
+    ///   `x0`'s first digit, and under `answer` a `null` `pixels` when "no
+    ///   value" is drawn, as [`Answer::Point`]'s.
     #[serde(rename = "box")]
     Box {
         method: SpatialMethod,
-        pixels: BTreeMap<String, i64>,
-        normalized: BTreeMap<String, u64>,
-        uncertainty: BTreeMap<String, f64>,
+        pixels: Option<BTreeMap<String, i64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normalized: Option<BTreeMap<String, u64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty: Option<BTreeMap<String, f64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<HeadRegion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         digits: Option<BTreeMap<String, Vec<crate::numbers::DigitDraw>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undetermined: Option<f64>,
     },
     /// The segment of the `state` the instruction names (GitHub #275, #278):
     /// its index — the 0-based line of `split("\n")` for a string, the
@@ -2482,21 +2630,22 @@ pub fn head_answer_for(
             let e = anchored.extent;
             Answer::Box {
                 method: SpatialMethod::Head,
-                pixels: corners([
+                pixels: Some(corners([
                     in_pixels(e.x0, width),
                     in_pixels(e.y0, height),
                     in_pixels(e.x1, width),
                     in_pixels(e.y1, height),
-                ]),
-                normalized: corners([
+                ])),
+                normalized: Some(corners([
                     on_scale(e.x0, width),
                     on_scale(e.y0, height),
                     on_scale(e.x1, width),
                     on_scale(e.y1, height),
-                ]),
-                uncertainty: corners([sub_w, sub_h, sub_w, sub_h]),
+                ])),
+                uncertainty: Some(corners([sub_w, sub_h, sub_w, sub_h])),
                 region,
                 digits: None,
+                undetermined: None,
             }
         }
         (QuestionKind::Box, None) => malformed(),
@@ -2505,9 +2654,9 @@ pub fn head_answer_for(
             let (x, y) = anchored.point();
             Answer::Point {
                 method: SpatialMethod::Head,
-                pixels: axes([("x", in_pixels(x, width)), ("y", in_pixels(y, height))]),
-                normalized: axes([("x", on_scale(x, width)), ("y", on_scale(y, height))]),
-                uncertainty: axes([("x", sub_w), ("y", sub_h)]),
+                pixels: Some(axes([("x", in_pixels(x, width)), ("y", in_pixels(y, height))])),
+                normalized: Some(axes([("x", on_scale(x, width)), ("y", on_scale(y, height))])),
+                uncertainty: Some(axes([("x", sub_w), ("y", sub_h)])),
                 region,
                 extent: Some(corners([
                     in_pixels(e.x0, width),
@@ -2516,6 +2665,7 @@ pub fn head_answer_for(
                     in_pixels(e.y1, height),
                 ])),
                 digits: None,
+                undetermined: None,
             }
         }
         (_, None) => {
@@ -2523,12 +2673,13 @@ pub fn head_answer_for(
             let (nx, ny) = reading.normalized(scale);
             Answer::Point {
                 method: SpatialMethod::Head,
-                pixels: axes([("x", x.round() as i64), ("y", y.round() as i64)]),
-                normalized: axes([("x", nx), ("y", ny)]),
-                uncertainty: axes([("x", cell_w), ("y", cell_h)]),
+                pixels: Some(axes([("x", x.round() as i64), ("y", y.round() as i64)])),
+                normalized: Some(axes([("x", nx), ("y", ny)])),
+                uncertainty: Some(axes([("x", cell_w), ("y", cell_h)])),
                 region,
                 extent: None,
                 digits: None,
+                undetermined: None,
             }
         }
     }
@@ -2550,6 +2701,28 @@ pub fn constrained_answer_for(
     drawn: &[ignis_core::constrained::Draw],
     pixels: Option<(u32, u32)>,
 ) -> Answer {
+    // GitHub #1001: "no value"'s share at the first step, on a question that
+    // offered it. Drawn, under `answer`, the run ends on it with no value;
+    // not drawn, the first draw's share is read among the digits alone, as
+    // under `off` and `hidden`.
+    let (undetermined, drawn) = match (&question.undetermined, drawn.first()) {
+        (Some(option), Some(first)) => {
+            let Some(share) = first.measured else {
+                return failed("no_value_unread", "the run's first step offered \"no value\", and its share did not come back".to_owned());
+            };
+            let share = f64::from(share);
+            if first.token == option.answer.id {
+                return no_value_answer(question, share);
+            }
+            let mut drawn = drawn.to_vec();
+            if option.setting == Undetermined::Answer && share < 1.0 {
+                drawn[0].probability = (f64::from(drawn[0].probability) / (1.0 - share)).min(1.0) as f32;
+            }
+            (Some(share), std::borrow::Cow::Owned(drawn))
+        }
+        _ => (None, std::borrow::Cow::Borrowed(drawn)),
+    };
+    let drawn = drawn.as_ref();
     if question.kind == QuestionKind::Scalar {
         let Some(plan) = &question.scalar else {
             return failed("not_a_program", "this scalar question carries no plan".to_owned());
@@ -2561,11 +2734,12 @@ pub fn constrained_answer_for(
         // last token.
         return match crate::scalar::read(plan, drawn) {
             Ok(reading) => Answer::Scalar {
-                value: reading.value,
-                text: reading.text,
-                uncertainty: reading.uncertainty,
-                digits: reading.digits,
+                value: Some(reading.value),
+                text: Some(reading.text),
+                uncertainty: Some(reading.uncertainty),
+                digits: Some(reading.digits),
                 sign: reading.sign,
+                undetermined,
             },
             Err(crate::scalar::ReadError::OffAlphabet) => {
                 failed("run_off_alphabet", crate::scalar::ReadError::OffAlphabet.to_string())
@@ -2609,9 +2783,10 @@ pub fn constrained_answer_for(
     if question.kind == QuestionKind::Number {
         let reading = &readings["value"];
         return Answer::Number {
-            number: reading.value,
-            uncertainty: reading.sigma,
-            digits: reading.digits.clone(),
+            number: Some(reading.value),
+            uncertainty: Some(reading.sigma),
+            digits: Some(reading.digits.clone()),
+            undetermined,
         };
     }
     debug_assert!(
@@ -2636,21 +2811,55 @@ pub fn constrained_answer_for(
     match question.kind {
         QuestionKind::Box => Answer::Box {
             method: SpatialMethod::Chain,
-            pixels: in_pixels,
-            normalized,
-            uncertainty,
+            pixels: Some(in_pixels),
+            normalized: Some(normalized),
+            uncertainty: Some(uncertainty),
             region: None,
             digits: Some(digits),
+            undetermined,
         },
         _ => Answer::Point {
             method: SpatialMethod::Chain,
-            pixels: in_pixels,
-            normalized,
-            uncertainty,
+            pixels: Some(in_pixels),
+            normalized: Some(normalized),
+            uncertainty: Some(uncertainty),
             region: None,
             extent: None,
             digits: Some(digits),
+            undetermined,
         },
+    }
+}
+
+/// The answer of a constrained decode that drew **"no value"** (GitHub
+/// #1001), at `share`: its value `null` — no number, no scalar, nothing to
+/// point at — and the reading's fields left out.
+fn no_value_answer(question: &PreparedQuestion, share: f64) -> Answer {
+    let undetermined = Some(share);
+    match question.kind {
+        QuestionKind::Scalar => {
+            Answer::Scalar { value: None, text: None, uncertainty: None, digits: None, sign: None, undetermined }
+        }
+        QuestionKind::Point => Answer::Point {
+            method: SpatialMethod::Chain,
+            pixels: None,
+            normalized: None,
+            uncertainty: None,
+            region: None,
+            extent: None,
+            digits: None,
+            undetermined,
+        },
+        QuestionKind::Box => Answer::Box {
+            method: SpatialMethod::Chain,
+            pixels: None,
+            normalized: None,
+            uncertainty: None,
+            region: None,
+            digits: None,
+            undetermined,
+        },
+        _ => Answer::Number { number: None, uncertainty: None, digits: None, undetermined },
     }
 }
 
@@ -2823,7 +3032,7 @@ A `point` is answered **in one pass** by default (ADR 0038): the prefill that fo
 
 A `box` answers with the digit chain unless it asks for `\"method\": \"head\"`: the same extent, read in the same one pass, in the same pixels and 0-999 scale as the chain's, with one image token of `uncertainty` per edge and no `digits`. A load without a head set refuses a head `box`. Every point and box answer names its `method`.
 
-`undetermined`, on the request and on a question (the question's wins, the server's `decide.undetermined` when neither says), offers a `noul`, `choice` or `score` one more option, standing for \"the evidence does not settle this\" (its wording is `decide.undetermined_wording`), with an answer token of its own. `hidden`: it takes its share and never wins, so the declared options' `probabilities` are shares of the whole and sum to less than 1, and the answer carries the option's share as `undetermined`. `answer`: as `hidden`, and it may win, so a `choice` comes back with `choice: null`. `off`: the decision, prompt and answer, is the one served before the option existed, byte for byte. A `score`'s value and confidence are computed on its levels alone. A `locate` keeps its own not-found and refuses the field; `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` is refused for now (`undetermined_not_served`).
+`undetermined`, on the request and on a question (the question's wins, the server's `decide.undetermined` when neither says), offers a `noul`, `choice` or `score` one more option, standing for \"the evidence does not settle this\" (its wording is `decide.undetermined_wording`), with an answer token of its own. `hidden`: it takes its share and never wins, so the declared options' `probabilities` are shares of the whole and sum to less than 1, and the answer carries the option's share as `undetermined`. `answer`: as `hidden`, and it may win, so a `choice` comes back with `choice: null`. `off`: the decision, prompt and answer, is the one served before the option existed, byte for byte. A `score`'s value and confidence are computed on its levels alone. A `number`, a `scalar`, and a `point` or `box` by the digit chain offer it as \"no value\" at their first step, `null` in the answer's own object: the share that step gives it is the answer's `undetermined`; under `hidden` the value is drawn from the digits all the same, and under `answer` \"no value\" may be drawn and the answer's value is then `null` (`number`, `value`, `pixels`). Zero stays a number. A `locate` keeps its own not-found and refuses the field, as a `point` or `box` the heads answer refuses it; the request's and the server's pass both by. A model whose tokenizer does not spell `null` as one token refuses it asked of a constrained decode (`undetermined_unnameable`).
 
 Every fault a caller can commit refuses the whole request with a 422 before the first submit: a caller never pays a prefill for nineteen good questions and a refusal on the twentieth. Only an engine fault lands per-answer, as an `error` answer beside its siblings.
 
@@ -2837,7 +3046,7 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
         (status = 200, description = "One answer per question, under the ids the caller chose.", body = DecideResponse),
         (status = 400, description = "The loaded model serves no `/v1/decide` (`model_unsupported`): Qwen3.8-Flash-Next has no readouts.", body = crate::api::ApiError),
         (status = 401, description = "The server was started with `--server-api-key` and the request carried no matching bearer token.", body = crate::api::ApiError),
-        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` (`undetermined_not_served`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `locate` or on a `point` or `box` answered by the heads (`reasoning_not_served`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
+        (status = 422, description = "The body does not parse, or a question is malformed, or the request asked for something this endpoint cannot honour (thinking turned on by `enable_thinking` or `chat_template_kwargs`, an unnameable option, an image on a text-only load, a `method` on anything but a `point` or a `box`, `head` on a load with no calibrated pointing head, or a head `box` on a load with no head set), or a `state` part's reuse marker is not exactly `{\"type\": \"ephemeral\"}` (`malformed_reuse_marker`: retention is by eviction, never by time, so a `ttl` is refused) or there are more than four of them (`too_many_reuse_markers`), or a `locate` cannot be served: the load has no calibrated heads for it (`locate_uncalibrated`), the `state` is content parts (`locate_needs_json_state`), `within` is not a pointer, names nothing, or names a key written twice (`locate_within_malformed`, `locate_within_not_found`, `locate_within_ambiguous`), the target is not a string or a non-empty array (`locate_target_unsegmentable`), fewer than two of its segments own a token (`locate_too_few_segments`), a vote's target is longer than the vote was measured on (`locate_too_long`), a single segment is longer than a window (`locate_segment_too_long`), or the loaded template cannot say where its tokens sit (`locate_unsupported`); a `kind`, `method` or `compression` a locate does not know (`kind_unknown`, `method_unknown`, `compression_unknown`), a fold under `vote` or of prose (`compression_unsupported`), `kind: records` on a state that is not an array of JSON objects or `log`/`prose` on one (`kind_mismatch`); `criteria` and `digits` on a `locate`, and `within`, `kind` and `compression` on anything else (`kind_unsupported`, `compression_unsupported`), are refused too, as is a fold's level-1 text past the context (`context_exceeded`); an `undetermined` this endpoint does not know (`undetermined_unknown`), one on a `locate` or on a `point` or `box` the heads answer (`undetermined_unsupported`), and `hidden` or `answer` asked of a `number`, `scalar`, `point` or `box` on a model whose tokenizer does not spell `null` as one token (`undetermined_unnameable`); a `reasoning_effort` this endpoint does not know (`reasoning_effort_unknown`), one the loaded template cannot honour (`reasoning_effort_unsupported`), one on a `locate` or on a `point` or `box` answered by the heads (`reasoning_not_served`), and a prompt that with a reasoning at `decide.thinking_budget` would pass the context (`context_exceeded`). Nothing reached the engine. (A shortlist step rendered from an earlier step's answer -- a fold's level 2, every `choice` -- can only fault after a prefill, and then answers its own question with an `error`.) A `model` the server neither loads nor may switch to is refused `model_not_found`; one it began switching to that did not load, `model_switch_failed`; a catalog entry this card cannot load, with no entry that answers to it that can, `model_above_card_class` by its class (ADR 0064) or `model_above_gpu_generation` by its GPU generation, alone or with its class (ADR 0079), before anything loads or switches.",
             body = crate::api::ApiError),
         (status = 409, description = "The model that would serve the decision is the image model: the one loaded, with no `model` naming a text model to switch to, or the one `model` names (`model_kind_mismatch`).", body = crate::api::ApiError),
         (status = 503, description = "The engine is at capacity and the request was not admitted; or a model switch is under way (`model_switching`, with `Retry-After`); or the model was unloaded, while idle or on request, and loading it again failed (`model_load_failed`); or the server began to stop while the request waited for a switch or a load (`server_stopping`, with `Retry-After`).", body = crate::api::ApiError),
@@ -2865,13 +3074,13 @@ Every fault a caller can commit refuses the whole request with a 422 before the 
                             "type": { "type": "string", "enum": ["noul", "choice", "score", "number", "scalar", "point", "box", "locate"], "description": "noul: yes or no, answered with the probability of yes; choice: one option; score: a level." },
                             "instructions": { "description": "What to decide." },
                             "criteria": { "description": "A choice's options as {\"name\": \"meaning\"}, in order; a score's levels as a list, low to high; a noul's {\"true\": …, \"false\": …}." },
-                            "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "This question's undetermined option, over the call's: noul, choice and score only." },
+                            "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "This question's undetermined option, over the call's: noul, choice and score, and number, scalar, point and box by the digit chain (no value, null); not a locate." },
                             "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "This question's reasoning, over the call's: none reads it without one." },
                         },
                         "required": ["type", "instructions"],
                     },
                 },
-                "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "One more option, \"the evidence does not settle this\": hidden takes its share and never wins (the answer's undetermined), answer may win (a choice of null), off is none. The server's default when left out." },
+                "undetermined": { "type": "string", "enum": ["hidden", "answer", "off"], "description": "One more option, \"the evidence does not settle this\": hidden takes its share and never wins (the answer's undetermined), answer may win (a choice, number, scalar value or point of null), off is none. The server's default when left out." },
                 "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Reason before each answer is read, at this effort: about a hundred tokens a question on Qwen4-35B-A3B and two hundred on the 27B, for an answer that needs an inference. none (the default) reads it at once." },
                 "include_reasoning": { "type": "boolean", "description": "Return each reasoned answer's reasoning as its reasoning_content." },
             },
@@ -3005,6 +3214,8 @@ async fn serve(
         request: request.undetermined.as_deref(),
         default: live.decide.undetermined,
         wording: &live.decide.undetermined_wording,
+        // GitHub #1001: the "no value" this load checked it can spell.
+        no_value: server.active().no_value,
     };
     let prepared = prepare_with(
         &request.questions,
@@ -3475,8 +3686,13 @@ fn generated(prepared: &[PreparedQuestion], answers: &BTreeMap<String, Answer>) 
             // happen — a scalar answer comes from a scalar plan — and a
             // fallback would make it bill like an at-cap run instead of
             // being visible.
+            // GitHub #1001: a run that drew "no value" ended on it, one token.
+            Some(Answer::Number { number: None, .. })
+            | Some(Answer::Scalar { value: None, .. })
+            | Some(Answer::Point { pixels: None, .. })
+            | Some(Answer::Box { pixels: None, .. }) => Some(1),
             Some(Answer::Scalar { text, .. }) => question.scalar.as_ref().map(|plan| {
-                let written = text.chars().count();
+                let written = text.as_deref().map_or(0, |text| text.chars().count());
                 written + usize::from(written < plan.schedule.len())
             }),
             // GitHub #260, #263: a head point or box is answered by its

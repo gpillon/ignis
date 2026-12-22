@@ -51,6 +51,9 @@ struct Inner {
     run_lengths: Vec<u32>,
     /// GitHub #1006: a backend with no host cut (`without_host_cut`).
     no_host_cut: bool,
+    /// GitHub #1001: the share a measured token holds at a prefill's draw
+    /// (`with_measured_share`); `None` derives one from the draw's mix.
+    measured_share: Option<f32>,
     /// Decode rounds served so far, per request (indexes `run_lengths`).
     rounds: HashMap<RequestId, usize>,
     /// The generation steps whose token is EOS (`eos_after`), per request.
@@ -640,6 +643,17 @@ impl MockCompute {
     /// lane and no drafts, as `FlashNextLeaf::decode` runs it.
     pub fn without_host_cut(self) -> Self {
         self.inner.lock().unwrap().no_host_cut = true;
+        self
+    }
+
+    /// A mock whose prefill draw gives every **measured token** (GitHub
+    /// #1001, [`crate::types::DecodeParams::measured`]) `share` of its set and
+    /// itself, at a temperature of 1: what a test scripts "no value" with.
+    /// A set that permits the token draws it when `share` is over one half,
+    /// as the leaf's greedy draw takes the set's argmax.
+    pub fn with_measured_share(self, share: f32) -> Self {
+        assert!(share > 0.0 && share < 1.0, "a share strictly inside (0, 1)");
+        self.inner.lock().unwrap().measured_share = Some(share);
         self
     }
 
@@ -1350,6 +1364,7 @@ impl Compute for MockCompute {
         }
         let mut redirected = vec![false; jobs.len()];
         let mut emitted: Vec<Option<DecodeOutcome>> = vec![None; jobs.len()];
+        let mut measured: Vec<Option<f32>> = vec![None; jobs.len()];
         for (index, job) in jobs.iter().enumerate() {
             // #518: the prompt's last job emits the token it draws, which
             // stays the sequence's pending token: the next round's anchor.
@@ -1367,7 +1382,15 @@ impl Compute for MockCompute {
             // GitHub #242: a prefill *draws*, and a run's first token is
             // the one it draws.
             if let Some(permitted) = &job.permitted {
-                let draw = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
+                // GitHub #1001: and measures a "no value" beside it.
+                let draw = match job.params.measured {
+                    None => Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature),
+                    Some(token) => {
+                        let (draw, share) = Self::measured_draw(self.seed, &mut g, job.request, permitted, token, job.params.permitted_temperature);
+                        measured[index] = Some(share);
+                        draw
+                    }
+                };
                 g.pending.insert(job.request, draw);
                 emitted[index] = Some(DecodeOutcome::constrained_run(vec![draw.token], vec![draw.probability]));
                 continue;
@@ -1442,6 +1465,7 @@ impl Compute for MockCompute {
                     .map(|query| Self::attention(query, job.start_position + job.tokens.len() as u32)),
                 reasoning_redirected: redirected[index],
                 emitted: emitted[index].take(),
+                measured: measured[index],
             })
             .collect())
     }
@@ -2095,7 +2119,49 @@ impl MockCompute {
                 (own / (own + rest)) as f32
             }
         };
-        crate::constrained::Draw { token, probability }
+        crate::constrained::Draw { token, probability, measured: None }
+    }
+
+    /// The mock's prefill draw with a **measured token** (GitHub #1001):
+    /// the draw and the token's share of the set and itself.
+    ///
+    /// The share is [`MockCompute::with_measured_share`]'s, or one in
+    /// 0.05..0.95 from the request's mix, read at `temperature` as one of
+    /// two: the token against the rest. A set that does not permit the token
+    /// draws as [`MockCompute::draw`] does, bit for bit. One that permits it
+    /// draws it when its share is over one half, at that share, and otherwise
+    /// draws from the rest, at [`MockCompute::draw`]'s share of the rest
+    /// times what the token left.
+    fn measured_draw(
+        seed: u64,
+        state: &mut Inner,
+        request: RequestId,
+        permitted: &[TokenId],
+        token: TokenId,
+        temperature: f32,
+    ) -> (crate::constrained::Draw, f32) {
+        let request_seed = state.seeds.get(&request).copied().unwrap_or(0);
+        let share = state
+            .measured_share
+            .unwrap_or_else(|| 0.05 + (Self::mix(seed, request, request_seed, u32::MAX) % 900) as f32 / 1000.0);
+        let share = match temperature == 1.0 {
+            true => share,
+            false => {
+                let own = f64::from(share).powf(1.0 / f64::from(temperature));
+                let rest = (1.0 - f64::from(share)).powf(1.0 / f64::from(temperature));
+                (own / (own + rest)) as f32
+            }
+        };
+        if !permitted.contains(&token) {
+            return (Self::draw(seed, state, request, permitted, temperature), share);
+        }
+        let others: Vec<TokenId> = permitted.iter().copied().filter(|&id| id != token).collect();
+        if share > 0.5 || others.is_empty() {
+            *state.drawn.entry(request).or_insert(0) += 1;
+            return (crate::constrained::Draw { token, probability: share, measured: None }, share);
+        }
+        let draw = Self::draw(seed, state, request, &others, temperature);
+        (crate::constrained::Draw { probability: draw.probability * (1.0 - share), ..draw }, share)
     }
 
     /// GitHub #315: a draw of `request`'s token at `step` with its reasoning

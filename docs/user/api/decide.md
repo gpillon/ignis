@@ -48,7 +48,9 @@ The first token of a run is drawn by its prefill,
 not by its first decode round, because a round returns the token the previous
 call made ready. Each later token leaves with the round that draws it, so a run
 ends on the round that draws its last token, and on a load with a drafter none
-of its rounds drafts: each holds a permitted set.
+of its rounds drafts: each holds a permitted set. From 0.12.2 the first step
+may also offer "no value", `null`, for a value the evidence does not hold
+([below](#a-number-a-scalar-a-point-or-a-box-with-no-value)).
 
 A `scalar`'s `uncertainty` is in units of the value: each digit's doubt,
 `1 - p`, weighted by its place. A negative `scalar`
@@ -162,6 +164,37 @@ letters. A question that already uses every letter the model's tokenizer can
 name has none left for it, and is refused `alphabet_exhausted` unless it is
 asked with `"undetermined": "off"`.
 
+### A number, a scalar, a point or a box with no value
+
+A `number`, a `scalar`, and a `point` or `box` answered by the digit chain take
+`undetermined` too, from 0.12.2. Their first step offers **"no value"**, `null`
+in the answer's own object (`{"value":null}`, `{"x":null}`, `{"x0":null}`),
+beside the digits, and the prompt says what it means in the option's own
+wording; the probability that step gives `null` is the answer's
+`undetermined`:
+
+- **`hidden`**: the value is drawn from the digits all the same, as under
+  `off`, and the answer carries `null`'s share beside it.
+- **`answer`**: `null` may be drawn. Where it is, the decode ends there, one
+  token generated, and the answer has no value: `"number": null`,
+  `"value": null` on a `scalar`, `"pixels": null` on a `point` or `box`,
+  nothing to point at, with `undetermined` and none of the reading's other
+  fields.
+
+```json
+{"type": "number", "number": null, "undetermined": 0.93}
+```
+
+A value's digits keep their probabilities among the digits alone, so its
+`uncertainty` reads as under `off`, and `undetermined` stands beside it. Zero
+is a number: the prompt says so, and a count of things the evidence says are
+not there answers 0, never `null`. The option takes no step of its own, so a
+decode costs what it costs under `off`; a `point` or `box` the attention heads
+answer reads no "no value" and refuses the field on its question
+(`undetermined_unsupported`), while the request's and the server's pass it by.
+`null` must be one token of the model's tokenizer, which the load checks: on
+the 27B and Qwen4-35B-A3B it is.
+
 Left out of the request and the question, the server's
 `decide.undetermined` applies (`--decide-undetermined`, `off` by default),
 and `decide.undetermined_wording` is what the prompt says the option means
@@ -171,11 +204,13 @@ chosen by measurement); both change live ([prompting](../configuration/prompting
 Refused before any prefill, `422`: a value other than `hidden`, `answer` or
 `off`, on the request or on a question (`undetermined_unknown`); the field
 on a `locate`, which keeps its own `found`
-([below](#finding-a-line-or-an-item)) and which the request's value passes
-by (`undetermined_unsupported`); and, for now, `hidden` or `answer` asked of
-a `number`, `scalar`, `point` or `box`, on the question or by the request
-(`undetermined_not_served`): ask them with `"undetermined": "off"`. The
-server's default never reaches them.
+([below](#finding-a-line-or-an-item)), and on a `point` or `box` the heads
+answer, both of which the request's value passes by
+(`undetermined_unsupported`); and `hidden` or `answer` asked of a `number`,
+`scalar`, `point` or `box`, on the question or by the request, on a model
+whose tokenizer does not spell `null` as one token
+(`undetermined_unnameable`): ask them with `"undetermined": "off"`. The
+server's default does not reach them on such a model.
 
 ## A temperature for each model's answers
 
@@ -189,7 +224,8 @@ model's own with `--qwen435ba3b-model-decision-temperature 1.5` or
 
 Every probability a decision reports comes from the model's logits divided by
 it: a `noul`, the `probabilities` and `confidence` of a `choice` and a
-`score` (and so the `score` itself), the `undetermined` share beside them,
+`score` (and so the `score` itself), the `undetermined` share beside them
+(a constrained decode's "no value" share too),
 and the probability of each digit a `number`, `scalar`, `point` or `box`
 draws, with the `uncertainty` summed from them. Above 1 the answers soften toward even odds; below 1 they sharpen. What
 is answered does not move: a `choice` has the same winner and a number the same

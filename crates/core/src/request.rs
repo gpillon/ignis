@@ -127,6 +127,11 @@ pub struct Request {
     /// leaves on [`crate::types::SchedEvent::Done`], beside the readout a
     /// decision leaves on. Empty on every request that is not a constrained decode.
     pub drawn: Vec<crate::constrained::Draw>,
+    /// The share the request's "no value" held at its first draw (GitHub
+    /// #1001), reported by the prefill that drew it and carried into the
+    /// trace's first [`crate::constrained::Draw`]. `None` once there, and on
+    /// every request whose schedule offers no "no value".
+    pub measured: Option<f32>,
     /// Progress against the request's thinking budget
     /// ([`crate::types::DecodeParams::thinking_budget`]).
     pub thinking: crate::thinking_budget::BudgetState,
@@ -350,6 +355,7 @@ impl Request {
             readout: None,
             attention: None,
             drawn: Vec::new(),
+            measured: None,
             thinking: crate::thinking_budget::BudgetState::default(),
             reasoning_redirected_at: None,
             forced_state: crate::forced_literal::ForcedState::default(),

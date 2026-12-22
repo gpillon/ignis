@@ -525,6 +525,7 @@ mod tests {
         let draw = |digit: usize, probability: f32| Draw {
             token: plan.digit_tokens[digit],
             probability,
+            measured: None,
         };
         // 7, 6, 7 — the measured `large` scene's x axis.
         let drawn = [draw(7, 0.993), draw(6, 0.981), draw(7, 0.574)];
@@ -550,6 +551,7 @@ mod tests {
         let draw = |digit: usize, probability: f32| Draw {
             token: plan.digit_tokens[digit],
             probability,
+            measured: None,
         };
         // `3` right-aligned in a three-digit field, with the hundreds zero
         // at the probability a live server actually reported for it.
@@ -595,8 +597,8 @@ mod tests {
     fn a_leading_zero_on_a_point_is_a_digit_and_keeps_its_uncertainty() {
         let plan = plan(POINT_LAYOUT, 3, &per_character).expect("a plan");
         assert!(!plan.left_padded, "point_system asks for a scale, not a padded field");
-        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p };
-        let literal = |token: TokenId| Draw { token, probability: 1.0 };
+        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p, measured: None };
+        let literal = |token: TokenId| Draw { token, probability: 1.0, measured: None };
         let separator: Vec<Draw> = per_character(",\"y\":")
             .expect("the literal")
             .into_iter()
@@ -622,10 +624,10 @@ mod tests {
         // that swallowed those would read a literal's token as a digit and
         // fail, which is what the ranges are for.
         let plan = plan(POINT_LAYOUT, 2, &per_character).expect("a plan");
-        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p };
+        let digit = |d: usize, p: f32| Draw { token: plan.digit_tokens[d], probability: p, measured: None };
         let mut drawn = vec![digit(3, 1.0), digit(1, 1.0)];
         for step in &plan.schedule.steps()[plan.axes[0].digits.end..plan.axes[1].digits.start] {
-            drawn.push(Draw { token: step[0], probability: 1.0 });
+            drawn.push(Draw { token: step[0], probability: 1.0, measured: None });
         }
         drawn.extend([digit(2, 1.0), digit(4, 0.5)]);
         let readings = read(&plan, &drawn).expect("the literal's draws are skipped");

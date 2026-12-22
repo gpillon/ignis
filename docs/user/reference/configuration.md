@@ -2808,7 +2808,7 @@ List the connector's tools that change the server (the configuration, a model do
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this": `hidden` takes its share and never wins, `answer` may win, `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it.
+Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this", and a `number`, `scalar`, `point` or `box` by the digit chain "no value" at its first step: `hidden` takes its share and never wins, `answer` may win, `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it; a `locate` and a `point` or `box` the heads answer never take it, nor does a constrained decode on a model whose tokenizer splits `null`.
 
 ### `decide.undetermined_wording`
 

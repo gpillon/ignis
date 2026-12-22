@@ -1377,6 +1377,8 @@ impl SamplingRequestFields {
             starts_in_reasoning: false,
             // GitHub #1004: a chat's permitted draws are the model's own.
             permitted_temperature: 1.0,
+            // GitHub #1001: and a chat measures no "no value".
+            measured: None,
         })
     }
 }

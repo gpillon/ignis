@@ -442,6 +442,11 @@ pub struct PrefillOutcome {
     /// token as its anchor and does not emit it again
     /// ([`DecodeJob::anchor_emitted`]).
     pub emitted: Option<DecodeOutcome>,
+    /// The share the job's **measured token** held beside its draw (GitHub
+    /// #1001, [`crate::types::DecodeParams::measured`]): over the draw's set
+    /// and that token, at the job's permitted temperature. `None` on every
+    /// job that measured none.
+    pub measured: Option<f32>,
 }
 
 impl PrefillOutcome {

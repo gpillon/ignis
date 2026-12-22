@@ -38,6 +38,12 @@
 //!    from the same logits, on the prefill's draw and per lane in a round;
 //!    the draw itself never moves, and at 0 and at 1 the share is the one
 //!    the leaf always reported, bit for bit.
+//! 7. **The measured token** (GitHub #1001), a constrained decode's "no
+//!    value": the prefill's draw reports its share of the set and itself,
+//!    against the host's from the same logits, at 1 and at a temperature,
+//!    while the draw beside it is section 3's bit for bit; in the set and
+//!    drawn, its share is the draw's own probability, bit for bit; and a draw
+//!    that measures nothing reports none.
 //!
 //! Explicit GPU profile (ADR 0006, GitHub #38): outside `IGNIS_GPU_PROFILE=1`
 //! a missing artifact or GPU is a skip; under the profile it is a failure.
@@ -425,4 +431,51 @@ fn a_permitted_set_is_the_only_thing_a_lane_can_commit() {
     );
     drop(refs);
     drop(lanes);
+
+    // ── 7. the measured token (#1001) ────────────────────────────────────
+    // `free_token` is outside the set and the prompt's own argmax: measured
+    // beside the set's draw it weighs most of the set and itself.
+    let measured_draw = |permitted: &[i32], temperature: f32, measured: Option<i32>| -> (i32, f32, Option<f32>) {
+        let mut sequence = pool.alloc(MAX_CONTEXT).unwrap_or_else(|e| panic!("alloc: {e}"));
+        let draw = LaneDraw { permitted, permitted_temperature: temperature, measured, ..LaneDraw::free(SamplingParams::greedy()) };
+        let drawn = prefill_program_draw(&model, &pool, &mut sequence, &prompt(), 0, 0, None, false, false, draw, None)
+            .unwrap_or_else(|e| panic!("measured prefill at {temperature}: {e}"));
+        let (tokens, _) = decode_program_batch_permitted(
+            &model,
+            &pool,
+            &mut [&mut sequence],
+            &[PermittedLane { sampling: SamplingParams::greedy(), permitted: &[] }],
+        )
+        .unwrap_or_else(|e| panic!("round after a measured prefill: {e}"));
+        (tokens[0], drawn.probability, drawn.measured)
+    };
+    let mut with_it = set.clone();
+    with_it.push(free_token);
+    let (_, _, none) = measured_draw(&set, 1.0, None);
+    assert_eq!(none, None, "a draw that measures nothing reports nothing");
+    for temperature in [1.0f32, 2.0] {
+        let (token, probability, share) = measured_draw(&set, temperature, Some(free_token));
+        let share = share.unwrap_or_else(|| panic!("a measured draw reports its share at {temperature}"));
+        let expected = restricted_at(&logits, &with_it, free_token, f64::from(temperature));
+        eprintln!("ignis permitted gpu: measured {free_token} at {temperature}: share {share} (host {expected:.6}), draw {token} p {probability}");
+        assert_eq!(token, greedy, "the draw is the set's, whatever it measures: at {temperature}");
+        assert!(
+            (share as f64 - expected).abs() < 5e-3,
+            "at {temperature} the share {share} is the softmax over the set and the token, {expected:.6}"
+        );
+        if temperature == 1.0 {
+            assert_eq!(
+                probability.to_bits(),
+                greedy_probability.to_bits(),
+                "the draw's share of its set is section 3's, bit for bit: {probability} against {greedy_probability}"
+            );
+        }
+    }
+    let (token, probability, share) = measured_draw(&with_it, 1.0, Some(free_token));
+    assert_eq!(token, free_token, "in the set, the prompt's argmax is the draw");
+    assert_eq!(
+        share.map(f32::to_bits),
+        Some(probability.to_bits()),
+        "a measured token the set names and the draw took holds the draw's own probability: {share:?} against {probability}"
+    );
 }

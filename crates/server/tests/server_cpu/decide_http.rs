@@ -135,8 +135,14 @@ impl TemplateProvider for DecidingTemplate {
     /// vocabulary entry, which is what a forced alphabet needs, and an
     /// arbitrary literal has an encoding. The ids are the characters' own,
     /// so a test can read a forced prefix straight out of the prompt.
+    /// "null" alone is one token of its own, [`NULL`] (GitHub #1001), as the
+    /// served models' tokenizers spell it; [`SplitsNull`] spells it per
+    /// character.
     fn encode_literal(&self, text: &str) -> Option<Vec<TokenId>> {
-        Some(text.chars().map(|c| c as TokenId).collect())
+        match text {
+            "null" => Some(vec![NULL]),
+            _ => Some(text.chars().map(|c| c as TokenId).collect()),
+        }
     }
 
     fn render_tokens(&self, tokens: &[TokenId]) -> String {
@@ -149,6 +155,46 @@ impl TemplateProvider for DecidingTemplate {
 
     fn token_decoder(&self) -> Box<dyn TokenDecoder> {
         SimpleTemplateProvider.token_decoder()
+    }
+}
+
+/// "null" in [`DecidingTemplate`]'s tokenizer (GitHub #1001): an id no
+/// character takes.
+const NULL: TokenId = 2_000_000;
+
+/// [`DecidingTemplate`] with a tokenizer that splits "null" into its four
+/// characters (GitHub #1001): a load on which a constrained decode cannot
+/// offer "no value".
+struct SplitsNull;
+
+impl TemplateProvider for SplitsNull {
+    fn apply_chat_template(
+        &self,
+        messages: &[ChatMessage],
+        options: &ThinkingOptions,
+        tools: &[JsonValue],
+    ) -> Result<RenderedPrompt, TemplateRejection> {
+        DecidingTemplate.apply_chat_template(messages, options, tools)
+    }
+
+    fn answer_alphabet(&self) -> AnswerAlphabet {
+        DecidingTemplate.answer_alphabet()
+    }
+
+    fn encode_literal(&self, text: &str) -> Option<Vec<TokenId>> {
+        Some(text.chars().map(|c| c as TokenId).collect())
+    }
+
+    fn render_tokens(&self, tokens: &[TokenId]) -> String {
+        DecidingTemplate.render_tokens(tokens)
+    }
+
+    fn thinking_capabilities(&self) -> ThinkingCapabilities {
+        DecidingTemplate.thinking_capabilities()
+    }
+
+    fn token_decoder(&self) -> Box<dyn TokenDecoder> {
+        DecidingTemplate.token_decoder()
     }
 }
 
@@ -3699,22 +3745,144 @@ async fn the_servers_default_reaches_a_request_that_says_nothing_and_the_request
     }
 }
 
-/// GitHub #998: an unknown `undetermined`, the field on a `locate`, and
-/// `hidden` or `answer` asked of a constrained decode refuse the whole
-/// request by name, before any prefill.
+/// GitHub #998: an unknown `undetermined` and the field on a `locate` refuse
+/// the whole request by name, before any prefill; GitHub #1001: so does
+/// `hidden` asked of a `point` the heads answer.
 #[tokio::test]
 async fn an_unknown_undetermined_or_one_a_question_cannot_honour_is_refused_before_any_prefill() {
     for (what, body, code) in [
         ("unknown on the request", three_readouts(r#""s""#, r#","undetermined":"sometimes""#, ""), "undetermined_unknown"),
         ("unknown on a question", three_readouts(r#""s""#, "", r#","undetermined":"HIDDEN""#), "undetermined_unknown"),
         ("on a locate", decide_body(LOCATE_STATE, r#""q":{"type":"locate","instructions":"which item names b","undetermined":"hidden"}"#), "undetermined_unsupported"),
-        ("hidden on a number", decide_body(r#""s""#, r#""n":{"type":"number","instructions":"How many?","undetermined":"hidden"}"#), "undetermined_not_served"),
-        ("the request's beside a number", decide_body(r#""s""#, r#""u":{"type":"noul","instructions":"Is it?"},"n":{"type":"number","instructions":"How many?"}"#).replace(r#""questions""#, r#""undetermined":"answer","questions""#), "undetermined_not_served"),
+        ("hidden on a point the heads answer", decide_body(r#""s""#, r#""p":{"type":"point","instructions":"The button","undetermined":"hidden"}"#), "undetermined_unsupported"),
     ] {
         let compute = calibrated_compute();
         let (status, response) = decide(&app(compute.clone()), &body).await;
         assert_eq!(status, 422, "{what}: {response}");
         assert_eq!(response["error"]["code"], code, "{what}: {response}");
         assert!(compute.prefill_calls().is_empty(), "{what}: refused before any prefill");
+    }
+}
+
+// ── "no value" on a constrained decode (GitHub #1001) ────────────────────
+
+/// A `number`, a `scalar`, and a `point` and a `box` asked of the chain, over
+/// an image, `request` written at the request's level.
+fn four_constrained(request: &str) -> String {
+    use support::media::{data_uri, png};
+    format!(
+        r#"{{"state":[{{"type":"image_url","image_url":{{"url":"{}"}}}}]{request},"questions":{{
+          "n":{{"type":"number","instructions":"How many apples?","digits":2}},
+          "v":{{"type":"scalar","instructions":"How heavy, in kilograms?"}},
+          "p":{{"type":"point","instructions":"The red triangle","method":"chain"}},
+          "b":{{"type":"box","instructions":"The red triangle","method":"chain"}}}}}}"#,
+        data_uri(&png(64, 64))
+    )
+}
+
+/// The prefill jobs that drew a constrained decode's first step: each one's
+/// measured token and its set.
+fn first_steps(compute: &MockCompute) -> Vec<(Option<TokenId>, Vec<TokenId>)> {
+    compute
+        .prefill_calls()
+        .into_iter()
+        .flatten()
+        .filter_map(|job| job.permitted.as_deref().map(|set| (job.params.measured, set.to_vec())))
+        .collect()
+}
+
+/// GitHub #1001: under `hidden` each constrained decode's prefill measures
+/// "null" beside its first step, which may not draw it: every answer has its
+/// value, drawn from the digits as under `off`, and "no value"'s share as
+/// `undetermined`.
+#[tokio::test]
+async fn under_hidden_a_constrained_decode_answers_its_value_beside_no_values_share() {
+    let compute = Arc::new(MockCompute::new().with_measured_share(0.75));
+    let (status, body) = decide(&seeing_server(compute.clone()).app(), &four_constrained(r#","undetermined":"hidden""#)).await;
+    assert_eq!(status, 200, "{body}");
+    let steps = first_steps(&compute);
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    for (measured, set) in &steps {
+        assert_eq!(*measured, Some(NULL), "the prefill measures null: {steps:?}");
+        assert!(!set.contains(&NULL), "and may not draw it: {steps:?}");
+    }
+    let answers = &body["answers"];
+    assert!(answers["n"]["number"].is_u64(), "{body}");
+    assert!(answers["p"]["pixels"]["x"].is_i64() && answers["b"]["pixels"]["y1"].is_i64(), "{body}");
+    for id in ["n", "p", "b"] {
+        assert_eq!(answers[id]["undetermined"], 0.75, "{id}: {body}");
+    }
+    // The mock's scalar run may spell no number (`decide_wire.rs` reads one
+    // by hand); one that does carries the share too.
+    match answers["v"]["type"].as_str() {
+        Some("scalar") => assert_eq!(answers["v"]["undetermined"], 0.75, "{body}"),
+        _ => assert!(matches!(answers["v"]["code"].as_str(), Some("malformed_scalar" | "too_many_digits")), "{body}"),
+    }
+}
+
+/// GitHub #1001: under `answer` "null" is in each first step's set: where it
+/// holds the most it is drawn, the decode ends at its prefill with no round,
+/// one token generated, and the answer has no value. Where it holds less, the
+/// run is today's and the answer carries its share.
+#[tokio::test]
+async fn under_answer_a_constrained_decode_that_draws_no_value_ends_there_with_no_value() {
+    let compute = Arc::new(MockCompute::new().with_measured_share(0.75));
+    let (status, body) = decide(&seeing_server(compute.clone()).app(), &four_constrained(r#","undetermined":"answer""#)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(first_steps(&compute).iter().all(|(measured, set)| *measured == Some(NULL) && set.contains(&NULL)));
+    assert!(compute.decode_calls().is_empty(), "every run ended at its prefill: {:?}", compute.decode_calls());
+    assert_eq!(body["usage"]["output_tokens"], 4, "one token a question: {body}");
+    let answers = &body["answers"];
+    assert_eq!(answers["n"], json!({"type": "number", "number": null, "undetermined": 0.75}), "{body}");
+    assert_eq!(answers["v"], json!({"type": "scalar", "value": null, "undetermined": 0.75}), "{body}");
+    assert_eq!(answers["p"], json!({"type": "point", "method": "chain", "pixels": null, "undetermined": 0.75}), "{body}");
+    assert_eq!(answers["b"], json!({"type": "box", "method": "chain", "pixels": null, "undetermined": 0.75}), "{body}");
+
+    let compute = Arc::new(MockCompute::new().with_measured_share(0.25));
+    let (status, body) = decide(&seeing_server(compute.clone()).app(), &four_constrained(r#","undetermined":"answer""#)).await;
+    assert_eq!(status, 200, "{body}");
+    let number = &body["answers"]["n"];
+    assert!(number["number"].is_u64() && number["undetermined"] == 0.25, "{body}");
+    let first = number["digits"][0]["probability"].as_f64().expect("a digit");
+    assert!(first > 0.0 && first <= 1.0, "a share of the digits alone: {body}");
+    assert_eq!(body["usage"]["output_tokens"].as_u64().map(|tokens| tokens > 4), Some(true), "whole runs: {body}");
+}
+
+/// GitHub #1001: the server's `decide.undetermined` reaches a constrained
+/// decode the request says nothing of, and `off` on the request keeps it
+/// today's, measuring nothing. On a load whose tokenizer splits "null" the
+/// default passes it by, while `hidden` asked of it refuses the request by
+/// name before any prefill.
+#[tokio::test]
+async fn the_servers_default_reaches_a_constrained_decode_where_its_load_can_spell_no_value() {
+    let hidden = ignis_server::config::schema::DecideGroup {
+        undetermined: ignis_server::decide::Undetermined::Hidden,
+        ..Default::default()
+    };
+    let number = |request: &str| {
+        format!(r#"{{"state":"The queue is backing up."{request},"questions":{{"depth":{{"type":"number","instructions":"How many items are waiting?"}}}}}}"#)
+    };
+    for (request, carried) in [("", true), (r#","undetermined":"off""#, false)] {
+        let compute = Arc::new(MockCompute::new().with_measured_share(0.75));
+        let (status, body) = decide(&server(compute.clone()).with_decide(hidden.clone()).app(), &number(request)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["answers"]["depth"].get("undetermined").is_some(), carried, "{request}: {body}");
+        assert_eq!(first_steps(&compute)[0].0, carried.then_some(NULL), "{request}: what the prefill measured");
+    }
+
+    let split = |compute: Arc<MockCompute>| {
+        Server::new(Engine::new(Box::new(scheduler_over(compute))), Box::new(SplitsNull)).with_decide(hidden.clone()).app()
+    };
+    let compute = Arc::new(MockCompute::new().with_measured_share(0.75));
+    let (status, body) = decide(&split(compute.clone()), &number("")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["answers"]["depth"].get("undetermined").is_none(), "the default passes it by: {body}");
+    assert_eq!(first_steps(&compute)[0].0, None);
+    for request in [r#","undetermined":"hidden""#, r#","undetermined":"answer""#] {
+        let compute = Arc::new(MockCompute::new());
+        let (status, body) = decide(&split(compute.clone()), &number(request)).await;
+        assert_eq!((status, body["error"]["code"].as_str()), (422, Some("undetermined_unnameable")), "{request}: {body}");
+        assert!(body["error"]["message"].as_str().unwrap_or_default().contains("\"null\""), "names it: {body}");
+        assert!(compute.prefill_calls().is_empty(), "{request}: refused before any prefill");
     }
 }
