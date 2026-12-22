@@ -14,6 +14,8 @@ and not a new study.
 | `c5_score.py` | The region rule, the argmax reading and the cross-validation `engine_score.py` imports (first written for the PyTorch vehicle's maps). Needs NumPy. |
 | `rectangles.py` | Large coloured rectangles among one to three distractors of other colours, asked for by colour -- the regime where an object's corner and its centre are different image tokens (spec 14). `--blank` writes five blank priors instead (grey, black, white, noise, gradient) for the fallback cells. Deterministic per `--seed`; sizes scale with `--side`. |
 | `ensemble_score.py` | Spec 14's head set: `select` chooses it (and the fallback cells) from harness dumps; `score` reads every scene with the anchored ensemble beside the anchor alone and the chain; `golden` writes the golden cases `crates/core/tests/fixtures/anchored_reading.json` holds the host rule to. Its `read_anchored` is the reading rule the server ships (`ignis_core::pointing::read_anchored`) — spec 14's, reading inside the image cell and with spec 15's allowance. Needs NumPy. |
+| `calibrate.py` | The calibration of a file's pointing head and head set, for Qwen4-35B-A3B's harness dumps (GitHub #993): each dump part reduced to compact features, then the fallback cells, the head and the set's thresholds chosen by cross-validation, and fresh scenes read against the bars written before the run. See "Calibrating Qwen4-35B-A3B's heads" below. Needs NumPy. |
+| `test_calibrate.py` | `calibrate.py` on synthetic dumps of Qwen4-35B-A3B's geometry with a planted head and set (`python tools/pointing-scenes/test_calibrate.py`). |
 | `pointing-heads-4bdc7b13.json` | The head set chosen for the served NVFP4 27B (content hash `4bdc7b13...6542513`): anchor L39.h10, 96 heads over L31-L63, the fallback cells measured on the 32x32 and 128x128 grids. `ensemble_score.py select` reproduces it from the dumps named inside; it is compiled into `crates/core/src/pointing.rs` (`SERVED_NVFP4_27B_SET`). |
 | `bench_readout.cu` | Microbenchmark of the attention readout for spec 14: the engine's single-head kernel, the same kernel launched once per head, and a fused per-layer kernel with the per-head argmax on the device (the prototype spec 14's kernel decision comes from). Standalone `nvcc -O3 -arch=sm_120a`. |
 
@@ -127,3 +129,22 @@ same harness dumps:
    golden cases from dumps of the new artifact.
    `crates/core/tests/pointing_head_artifact_gpu.rs` fails until both the
    head and the set are recorded.
+
+## Qwen4-35B-A3B's sets (GitHub #993)
+
+Spent by the study of whether Qwen4-35B-A3B's heads point
+(`docs/findings/2026-12-22-qwen4-35b-a3bs-attention-heads-held-to-the-27bs-pointing-bars.md`),
+on both of its files:
+
+| Set | Command | Role |
+|---|---|---|
+| QC1 | `scenes.py --varied --seed 2026122201 --n 240` | calibration: buttons, 1,024 px |
+| QC2 | `rectangles.py --seed 2026122202 --n 120` | calibration: rectangles, 1,024 px |
+| QC3 | `rectangles.py --blank --seed 2026122203` | calibration: blank priors, 1,024 px |
+| QC4 | `scenes.py --varied --side 4096 --seed 2026122204 --n 60` | calibration: buttons, 4,096 px |
+| QC5 | `rectangles.py --side 4096 --seed 2026122205 --n 30` | calibration: rectangles, 4,096 px |
+| QC6 | `rectangles.py --blank --side 4096 --seed 2026122206` | calibration: blank priors, 4,096 px |
+| QF1 | `scenes.py --varied --seed 2026122211 --n 240` | fresh: buttons, 1,024 px — used once |
+| QF2 | `rectangles.py --seed 2026122212 --n 120` | fresh: rectangles, 1,024 px — used once |
+| QF3 | `scenes.py --varied --side 4096 --seed 2026122213 --n 120` | fresh: buttons, 4,096 px — used once |
+| QF4 | `rectangles.py --side 4096 --seed 2026122214 --n 60` | fresh: rectangles, 4,096 px — used once |
