@@ -123,7 +123,9 @@ refused, a `point` with no `method` takes the chain and the rest are
 `heads_uncalibrated_after_reasoning`. It also holds a shortlist's reasoning to
 its last request's steps, and `locate_request_log.rs` its candidates to the
 unreasoned ones. `locate_shortlist_gpu.rs` asks its fixture with an effort on
-the card.
+the card, and `decide_point_gpu.rs` holds the 27B's served reasoned head
+`point` (the measurement admitted the point, not the head box nor the vote)
+to the served point's bar on the pointing fixture.
 
 `crates/server/tests/decide_heads_after_reasoning_gpu.rs` is the measurement:
 profile-`exempt`, its tests return at once unless

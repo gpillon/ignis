@@ -277,9 +277,10 @@ const CALIBRATED: &[([u8; 32], Calibration)] = &[(
             query_head: 10,
         },
         set: Some(&SERVED_NVFP4_27B_SET),
-        // GitHub #1003: measured on spec 15's scenes F1-F4
-        // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`).
-        point_after_reasoning: false,
+        // GitHub #1003: measured on spec 15's scenes F1-F4 at `medium`
+        // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`):
+        // the point held every floor; the head box fell short on F1.
+        point_after_reasoning: true,
         box_after_reasoning: false,
     },
 )];

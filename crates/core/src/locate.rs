@@ -280,8 +280,9 @@ const SERVED_NVFP4_27B_VOTE: LocateCalibration = LocateCalibration {
     ],
     max_keys: 4_554,
     window_keys: 200_000,
-    // GitHub #1003: measured on set F
-    // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`).
+    // GitHub #1003: measured on set F at `medium`
+    // (`docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`): it
+    // missed every family's floor, records by thirty-one questions.
     vote_after_reasoning: false,
 };
 

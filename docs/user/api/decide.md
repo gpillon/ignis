@@ -259,13 +259,16 @@ curl http://127.0.0.1:8000/v1/decide \
   The attention heads were chosen reading right after the question, so a
   `point` or `box` they answer and a `locate` by the vote are read after a
   reasoning only where the loaded file's calibration admits it, by a
-  measurement on the scenes they were admitted on
-  ([the 27B's](../../findings/2026-12-22-the-27b-heads-after-a-reasoning.md)).
-  Where it does not, which on the 27B is every one of the three until that
-  measurement is read, a `point` with no `method` asked with an effort is
-  answered by the digit chain (its answer says `"method": "chain"`), and a
-  `point` or `box` asked with `"method": "head"`, or a `locate` with
-  `"method": "vote"`, refuses the effort.
+  measurement on the scenes they were admitted on. On the 27B
+  ([measured](../../findings/2026-12-22-the-27b-heads-after-a-reasoning.md))
+  the heads' `point` takes a reasoning: with no `method` or with
+  `"method": "head"` it is read off the heads after it, about ninety tokens
+  and half a second more on a 1024 px image. The head `box` and the vote do
+  not: a `box` or `locate` asked with `"method": "head"` or `"vote"` refuses
+  the effort, and a `box` with no `method`, the digit chain's, reasons as
+  any chain answer does. Where a load's calibration does not admit the
+  heads' point either, a `point` with no `method` asked with an effort is
+  answered by the digit chain (its answer says `"method": "chain"`).
 - **The limit.** A reasoning still open after `decide.thinking_budget`
   tokens (`--decide-thinking-budget`, 2,048 by default, patchable live) is
   closed for the model, with the sentence and the `</think>` chat completions
@@ -299,7 +302,8 @@ a state whose prompt, with a reasoning at its limit, would not fit the
 context (`context_exceeded`); and an effort, on the question or by the
 request, on a `point` or `box` asked with `"method": "head"` or a `locate` by
 the vote where the loaded file's calibration does not admit its heads after a
-reasoning (`heads_uncalibrated_after_reasoning`): ask them with
+reasoning (`heads_uncalibrated_after_reasoning`; on the 27B a head `box` and a
+vote): ask them with
 `"reasoning_effort": "none"`, a `point` or `box` with `"method": "chain"`, or
 a `locate` by the shortlist. Thinking turned on by
 `enable_thinking` or `chat_template_kwargs` is refused
