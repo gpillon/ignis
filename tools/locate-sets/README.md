@@ -26,7 +26,9 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 | `test_served.py` | The judge on rows whose verdict is known (`python tools/locate-sets/test_served.py`). |
 | `test_sets.py` | The generators' promises — the split holds on every question, one in six absent, a seed writes the same set — and the labelled route's state (`python tools/locate-sets/test_sets.py`; no download). |
 
-The harness is `crates/server/tests/attention_head_locate_gpu.rs`; the prompt
+The harness is `crates/server/tests/attention_head_locate_gpu.rs` (Qwen4-35B-A3B's,
+GitHub #1010: `qwen4_attention_head_locate_gpu.rs`, whose dumps `score.py` reads
+with the geometry their `.json` names); the prompt
 and segment map it measures with are the pure functions of
 `crates/server/tests/support/locate.rs`, held to tables by
 `crates/server/tests/server_cpu/locate_segments.rs`.

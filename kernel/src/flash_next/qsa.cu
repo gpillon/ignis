@@ -18,6 +18,7 @@
 
 #include "../pdl_launch.cuh"
 
+#include "attention_tap.h"
 #include "fusion.h"
 #include "heads.h"
 #include "rope.cuh"
@@ -390,7 +391,7 @@ Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv
 
 int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const QsaWeights &w, const Batch &batch,
             const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream,
-            const Fp8Activations *x_codes) {
+            const Fp8Activations *x_codes, int32_t attn_ordinal) {
   auto fail = [](const std::string &what) {
     fn_set_error("fn_qsa_attention: " + what);
     return -1;
@@ -528,6 +529,13 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
         return fail(st);
       }
     }
+    // Test-only attention-score tap (GitHub #1010, kernel/include/ignis_fn_attention_tap.h): a prompt
+    // chunk's query row scored over the keys where the attention read them; one flag load when disarmed.
+    if (attention_tap::armed() &&
+        attention_tap::record(g, attn_ordinal, batch, q, k, &source, as_decode ? &prompt_rows : nullptr, selection,
+                              stream) != 0) {
+      return fail(std::string("the attention-score tap: ") + attention_tap::last_error());
+    }
     // GitHub #960: where the o projection takes FP8 activations (not INT8 ones), the gate writes
     // their codes and scales, in the scratch the projection would have quantized them into, and not
     // the BF16 rows nobody else reads.
@@ -628,7 +636,8 @@ int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeig
     fn_set_error("fn_qsa_attention: " + why);
     return -1;
   }
-  return qsa::run(ctx.g, kv, indexer::rope_from(ctx.rope), w, batch, x, selection, y, scratch, stream, x_codes);
+  return qsa::run(ctx.g, kv, indexer::rope_from(ctx.rope), w, batch, x, selection, y, scratch, stream, x_codes,
+                  attn_ordinal);
 }
 
 int32_t fn_qsa_keys(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch, const void *x,

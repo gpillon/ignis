@@ -114,10 +114,12 @@ Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv
 // GitHub #960: `x_codes`, x's FP8 activations as its producer wrote them (Fp8Activations), or null: the
 // query projection reads them where it takes FP8 activations (fn_linear's `codes`); and on such a call
 // (Batch::fp8_activations) whose o projection takes FP8 activations, the gate writes their codes in
-// place of its BF16 rows (Batch::producer_codes).
+// place of its BF16 rows (Batch::producer_codes). GitHub #1010: `attn_ordinal`, the layer's place among
+// the model's attention layers (fn_qsa_attention's), names it to the test-only attention-score tap
+// (attention_tap.h); -1, a call no tap reads.
 int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const QsaWeights &w, const Batch &batch,
             const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream,
-            const Fp8Activations *x_codes = nullptr);
+            const Fp8Activations *x_codes = nullptr, int32_t attn_ordinal = -1);
 
 // GitHub #837: run's state writes alone, for a call whose output nobody reads (fn_qsa_keys): the
 // k and v projections as run makes them (grouped where run groups them), the k norm and rope in
