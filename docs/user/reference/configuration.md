@@ -2803,12 +2803,12 @@ List the connector's tools that change the server (the configuration, a model do
 | Flag | `--decide-undetermined` |
 | Env var | `IGNIS_DECIDE_UNDETERMINED` |
 | Kind | `setting` |
-| Default | `off` |
+| Default | `hidden` |
 | Rule | one of hidden, answer, off |
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this": `hidden` takes its share and never wins, `answer` may win, `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it.
+Whether a `noul`, `choice` or `score` a request leaves unset carries the undetermined option, "the evidence does not settle this": `hidden`, the default on every model (ADR 0116), takes its share and never wins, so the answer's probabilities sum to less than 1; `answer` may win; `off` is the decision without it, byte for byte. A request's or a question's `undetermined` wins over it; a `number`, `scalar`, `point`, `box` or `locate` is not reached by it.
 
 ### `decide.undetermined_wording`
 
@@ -2817,8 +2817,22 @@ Whether a `noul`, `choice` or `score` a request leaves unset carries the undeter
 | Flag | `--decide-undetermined-wording` |
 | Env var | `IGNIS_DECIDE_UNDETERMINED_WORDING` |
 | Kind | `text` |
-| Default | `The evidence does not settle this` |
+| Default | `None of the above can be told from the evidence` |
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence.
+What the prompt says the undetermined option means: one option's description, beside the ones the question declares, the same for every question and every kind of evidence. The default was chosen by measurement on the twin set (GitHub #1000); another wording is an unmeasured one.
+
+### `decide.thinking_budget`
+
+| | |
+|---|---|
+| Flag | `--decide-thinking-budget` |
+| Env var | `IGNIS_DECIDE_THINKING_BUDGET` |
+| Kind | `tokens` |
+| Default | `2048` |
+| Rule | >= 1 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The most tokens a reasoned decision's reasoning may take, at any `reasoning_effort`: at this many with the reasoning still open, the server closes it for the model and reads the answer all the same. Also what each reasoned question reserves beside its prompt.

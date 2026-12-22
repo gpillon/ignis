@@ -666,6 +666,26 @@ impl HttpEndpoint {
         self.send_json(reqwest::Method::POST, path, body).map(|(_, value)| value)
     }
 
+    /// `POST <base><path>` with `body` sent as written (a body whose key
+    /// order is an input, which a `serde_json::Value` would sort), on this
+    /// endpoint's deadline: the status and the answer parsed as JSON,
+    /// whatever the status, so the caller reads a refusal's `error.code`
+    /// itself. An `Err` is a request that did not complete or an answer that
+    /// is not JSON.
+    pub fn post_text(&self, path: &str, body: String) -> Result<(u16, serde_json::Value), String> {
+        let url = format!("{}{path}", self.base_url);
+        let response = self
+            .client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .map_err(|e| transport_error("POST", &url, "send", &e))?;
+        let status = response.status().as_u16();
+        let text = response.text().map_err(|e| transport_error("POST", &url, "read", &e))?;
+        serde_json::from_str(&text).map(|v| (status, v)).map_err(|_| format!("POST {url} -> {status}: the answer is not JSON: {text}"))
+    }
+
     /// `PATCH <base><path>` with the JSON `body` (`PATCH /v1/config`): the
     /// status the server answered with (200 applied live, 202 a reload
     /// begun) and the answer parsed as JSON. A status other than 2xx is an

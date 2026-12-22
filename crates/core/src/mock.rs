@@ -49,8 +49,6 @@ struct Inner {
     /// Run lengths to commit per decode round (P5-06, GitHub #154), cycled
     /// per request; empty is today's round of one.
     run_lengths: Vec<u32>,
-    /// GitHub #1006: a backend with no host cut (`without_host_cut`).
-    no_host_cut: bool,
     /// Decode rounds served so far, per request (indexes `run_lengths`).
     rounds: HashMap<RequestId, usize>,
     /// The generation steps whose token is EOS (`eos_after`), per request.
@@ -632,17 +630,6 @@ impl MockCompute {
         mock
     }
 
-    /// A mock that answers as a leaf with **no host cut** (GitHub #1006):
-    /// Qwen4-35B-A3B's, which repairs a prefill's or a plain round's draw
-    /// but cuts no verify run until #994. [`Compute::decode_step_cut`] is
-    /// then [`Compute::decode_step`], and a round with a checked lane, or a
-    /// lane handed a set, is a plain round for every lane in it, one token a
-    /// lane and no drafts, as `FlashNextLeaf::decode` runs it.
-    pub fn without_host_cut(self) -> Self {
-        self.inner.lock().unwrap().no_host_cut = true;
-        self
-    }
-
     /// A mock whose KV-RAM blobs are placed first-fit in one arena of
     /// `capacity_bytes` (GitHub #213), the way the leaf's pinned arena
     /// places them.
@@ -1080,12 +1067,6 @@ impl MockCompute {
         let mut g = self.inner.lock().unwrap();
         g.decode_batches.push(jobs.to_vec());
         g.calls.push(MockCall::Decode(jobs.iter().map(|job| job.request).collect()));
-        // GitHub #1006: a leaf with no host cut runs a round with a checked
-        // lane, or a set, plain for every lane in it.
-        if g.no_host_cut {
-            cut = None;
-        }
-        let plain = g.no_host_cut && jobs.iter().any(|job| job.checked || job.permitted.is_some());
         // GitHub #590: the lanes whose commit the host cuts -- checked, handed
         // no set, on a mock that commits runs.
         let host_cut: Vec<bool> = jobs
@@ -1101,11 +1082,25 @@ impl MockCompute {
                 // and no speculation, no EOS and no token cap (the schedule
                 // is the budget, and the scheduler owns it).
                 if let Some(emitted) = g.pending.remove(&job.request) {
+                    let mut drew = None;
                     if let Some(permitted) = &job.permitted {
                         let next = Self::draw(self.seed, &mut g, job.request, permitted, job.params.permitted_temperature);
                         g.pending.insert(job.request, next);
+                        drew = Some(next);
                     }
                     *g.generated.entry(job.request).or_insert(0) += 1;
+                    // GitHub #996: a round that emits its draw sends it after
+                    // its anchor, which it emits only where the round before
+                    // did not.
+                    if let Some(next) = drew.filter(|_| job.emits_draw) {
+                        let mut tokens = vec![next.token];
+                        let mut probabilities = vec![next.probability];
+                        if !job.anchor_emitted {
+                            tokens.insert(0, emitted.token);
+                            probabilities.insert(0, emitted.probability);
+                        }
+                        return DecodeOutcome::constrained_run(tokens, probabilities);
+                    }
                     // #518: an anchor the prefill emitted is not emitted again.
                     if job.anchor_emitted {
                         return DecodeOutcome::run(Vec::new());
@@ -1128,7 +1123,7 @@ impl MockCompute {
                 // GitHub #590: unless the host cuts its commit.
                 let length = match (&job.permitted, g.run_lengths.len()) {
                     (Some(_), _) | (None, 0) => 1,
-                    (None, _) if plain || (job.checked && !host_cut[index]) => 1,
+                    (None, _) if job.checked && !host_cut[index] => 1,
                     (None, n) => g.run_lengths[round % n],
                 };
                 // An explicit stop_after overrides the learned limit; an
@@ -1241,7 +1236,7 @@ impl MockCompute {
                     tokens: run,
                     finish,
                     probabilities: Vec::new(),
-                    spec: (!g.run_lengths.is_empty() && !plain && (!job.checked || host_cut[index]))
+                    spec: (!g.run_lengths.is_empty() && (!job.checked || host_cut[index]))
                         .then(|| SpecCounters::round(length - 1, committed - 1)),
                     reasoning_redirected: redirected,
                     pending: None,
@@ -2339,6 +2334,7 @@ mod tests {
             permitted: None,
             reasoning_close: None,
             anchor_emitted: false,
+            emits_draw: false,
             checked: false,
         };
         gated.arm_at(7, 2);
@@ -2370,6 +2366,7 @@ mod tests {
             permitted: None,
             reasoning_close: None,
             anchor_emitted: false,
+            emits_draw: false,
             checked: false,
         };
         gated.arm_at(7, 0);

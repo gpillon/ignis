@@ -26,9 +26,12 @@
 //! keeps it visible rather than hiding it — a backend that hid it would let
 //! a scheduler with exactly that bug pass on CPU.
 //!
-//! So a K-step run costs one constrained prefill and K rounds: round `i`
-//! returns step `i-1`'s token and draws step `i`'s. The final round draws
-//! nothing anybody wants, and its token is discarded with the sequence.
+//! Round `i` draws step `i`'s token, and since GitHub #996 the round emits
+//! it too ([`crate::scheduler::DecodeJob::emits_draw`]), as the prefill
+//! emits its own (#518). So a K-step run costs one constrained prefill and
+//! K-1 rounds, and ends on the round that draws its last step: the round
+//! after it would draw nothing anybody wants, under no set, which on a load
+//! with a drafter made it a verify round.
 
 use std::sync::Arc;
 
@@ -256,9 +259,8 @@ impl Schedule {
         self.steps.is_empty()
     }
 
-    /// The set step `index` draws from, or `None` past the end — which is
-    /// what the last round is handed, and is the stopping condition for a
-    /// schedule that has no [`Schedule::terminator`].
+    /// The set step `index` draws from, or `None` past the end, where a
+    /// schedule that has no [`Schedule::terminator`] stops.
     pub fn step(&self, index: usize) -> Option<PermittedSet> {
         self.steps.get(index).cloned()
     }

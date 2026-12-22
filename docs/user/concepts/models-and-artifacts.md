@@ -264,13 +264,14 @@ through its own vision tower, a part of its `.ignis` file
 0.12.2 it answers [`/v1/decide`](../api/decide.md#which-models-answer) too:
 the questions read from its logits and the ones drawn under a constraint, not
 a `locate` nor a `point` or `box` read off the attention heads (0.12.1
-answers `model_unsupported` to every decision). These are refused, each with
-an error that names the model:
+answers `model_unsupported` to every decision), and serves
+[structured output](../api/structured-output.md) (`response_format`,
+`text.format`), which 0.12.1 refuses. These are refused, each with an error
+that names the model:
 
 | Request | Code |
 |---|---|
 | a video part | `video_unsupported` |
-| structured output (`response_format`, `text.format`) | `model_unsupported` |
 | a tool held to its schema (`strict: true`) | `model_unsupported` |
 
 A conversation's next turn reads only what is new

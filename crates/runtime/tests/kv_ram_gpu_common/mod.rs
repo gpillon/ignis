@@ -557,6 +557,7 @@ fn decode_alone(compute: &RuntimeCompute<CudaLeaf>, request: RequestId, count: u
                 permitted: None,
                 reasoning_close: None,
                 anchor_emitted: false,
+                emits_draw: false,
                 checked: false,
 }])
             .unwrap_or_else(|e| panic!("decode {request}: {e:?}"))

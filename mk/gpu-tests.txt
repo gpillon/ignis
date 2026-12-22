@@ -275,10 +275,14 @@ measured crates/runtime/tests/flash_next_lend_gpu.rs             32s
 measured crates/runtime/tests/kv_ram_arena_gpu.rs                1s
 measured crates/runtime/tests/next_prompt_token_gpu.rs           119s
 measured crates/runtime/tests/qwen4_repair_gpu.rs                17s
+measured crates/runtime/tests/qwen4_verify_cut_gpu.rs            47s
 measured crates/runtime/tests/reasoning_redirect_gpu.rs          41s
 measured crates/runtime/tests/vram_plan_gpu.rs                   40s
 measured crates/server/tests/adaptation_gpu.rs                   55s
 measured crates/server/tests/classify_readout_gpu.rs             20s
+measured crates/server/tests/decide_number_width_gpu.rs          70s
+measured crates/server/tests/decide_reasoned_gpu.rs              294s
+measured crates/server/tests/decide_undetermined_gpu.rs           55s
 measured crates/server/tests/flash_next_serving_gpu.rs           142s
 measured crates/server/tests/flash_next_vision_canary_gpu.rs     89s
 measured crates/server/tests/flash_next_vision_mtp_gpu.rs        100s
@@ -293,6 +297,7 @@ measured crates/server/tests/qwen4_decide_gpu.rs                 135s
 measured crates/server/tests/qwen4_int8_plan_gpu.rs                3s
 measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/qwen4_solo_loan_gpu.rs              131s
+measured crates/server/tests/qwen4_structured_output_gpu.rs      51s
 measured crates/server/tests/vision_residency_gpu.rs             18s
 
 # --- what the tests ask of the machine beside the card (#904) -----------------
@@ -468,6 +473,7 @@ full crates/runtime/tests/kv_disk_volume_contention.rs kv-host
 quick crates/runtime/tests/kv_ram_arena_gpu.rs kv-host
 quick crates/runtime/tests/next_prompt_token_gpu.rs leaf-27b fn reuse
 quick crates/runtime/tests/qwen4_repair_gpu.rs fn sampling
+quick crates/runtime/tests/qwen4_verify_cut_gpu.rs fn sampling
 quick crates/runtime/tests/reasoning_redirect_gpu.rs leaf-27b sampling
 quick crates/runtime/tests/vision_shared_workspace_gpu.rs leaf-27b vision dflash2
 quick crates/runtime/tests/vram_plan_gpu.rs leaf-27b load
@@ -490,7 +496,9 @@ quick crates/server/tests/decide_entailment_gpu.rs decide
 quick crates/server/tests/decide_number_width_gpu.rs decide
 full crates/server/tests/decide_point_acceptance_gpu.rs decide
 quick crates/server/tests/decide_point_gpu.rs decide
+quick crates/server/tests/decide_reasoned_gpu.rs decide qwen4
 quick crates/server/tests/decide_scalar_gpu.rs decide
+quick crates/server/tests/decide_undetermined_gpu.rs decide qwen4
 quick crates/server/tests/expert_context_adaptation_gpu.rs load qwen4
 full crates/server/tests/flash_next_acceptance_gpu.rs fn dflash2 mtp bench
 quick crates/server/tests/flash_next_serving_gpu.rs fn serving load
@@ -525,6 +533,7 @@ quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
 quick crates/server/tests/qwen4_offloaded_tokens_gpu.rs qwen4 residency load
 quick crates/server/tests/qwen4_solo_loan_gpu.rs qwen4 residency fn load
 quick crates/server/tests/qwen4_staging_ring_image_gpu.rs qwen4 residency vision load
+quick crates/server/tests/qwen4_structured_output_gpu.rs sampling serving qwen4 fn
 full crates/server/tests/route_policy_comparison_gpu.rs prefill layers bench
 quick crates/server/tests/solo_width_gpu.rs load prefill
 exempt crates/server/tests/speech_catalog_hf.rs: its leg downloads the speech catalog's smallest entry, a not-GPU leg the profile skips by name ($NotGpuLegs)
