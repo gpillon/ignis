@@ -1933,8 +1933,9 @@ pub(crate) fn held_content(
 
 /// What the operator's switch at `held` would hold of a request's resolved
 /// `tools` (`raw` as sent), as [`held_tools`] would hold them at `held`,
-/// for the call check (GitHub #641); nothing is compiled until a call needs
-/// it. `None` without metrics, with no tool declared, on a model that holds no tool's calls
+/// for the call check (GitHub #641); nothing is compiled, and the grammar
+/// cache is not built, until a call needs it (spec #997). `None` without
+/// metrics, with no tool declared, on a model that holds no tool's calls
 /// (Flash-Next, #581), and where `held` would leave every normalized tool free: with
 /// thinking on and no single-token `</think>` to hold the content after.
 fn at_held(
@@ -1955,7 +1956,6 @@ fn at_held(
     if !active.family.serves_held_tools() {
         return None;
     }
-    let grammars = active.template.grammars()?;
     let think_end = || active.template.encode_literal(crate::thinking::THINK_END_TEXT).filter(|ids| ids.len() == 1);
     if active.template.decoder_starts_in_reasoning(thinking) && think_end().is_none() {
         return None;
@@ -1968,7 +1968,8 @@ fn at_held(
             hold: tool_hold(raw.get(index), tool, WithoutStrict::Free, ToolArguments::Held),
         })
         .collect();
-    Some(AtHeld::new(grammars, declared, named.map(str::to_owned)))
+    let template = Arc::clone(&active.template);
+    Some(AtHeld::new(move || template.grammars(), declared, named.map(str::to_owned)))
 }
 
 /// A JSON value read once into the two shapes the handler needs:

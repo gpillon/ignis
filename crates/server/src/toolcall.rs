@@ -190,8 +190,11 @@ pub struct CallCheck {
 /// (GitHub #641): the tools as it would declare them to the grammar, each
 /// one not sent `strict: true` normalized, and the tool calls' grammar they
 /// compile to, compiled only once a call needs it and cached as any other.
+/// The grammar cache itself is asked for only then too (spec #997): built
+/// on its first read, about 160 ms on a load's tokenizer, it is not paid
+/// before the first token of a request whose tools hold nothing.
 pub struct AtHeld {
-    grammars: Arc<ignis_grammar::GrammarCache>,
+    grammars: Box<dyn Fn() -> Option<Arc<ignis_grammar::GrammarCache>> + Send + Sync>,
     tools: Vec<ignis_grammar::DeclaredTool>,
     named: Option<String>,
     held: std::sync::OnceLock<Vec<String>>,
@@ -199,22 +202,28 @@ pub struct AtHeld {
 
 impl AtHeld {
     /// `tools` as `held` would declare them, a call named by a named
-    /// `tool_choice` (`named`), compiled by `grammars`.
-    pub(crate) fn new(grammars: Arc<ignis_grammar::GrammarCache>, tools: Vec<ignis_grammar::DeclaredTool>, named: Option<String>) -> Self {
-        Self { grammars, tools, named, held: std::sync::OnceLock::new() }
+    /// `tool_choice` (`named`), compiled by the cache `grammars` gives, if
+    /// any, asked for once a call needs it.
+    pub(crate) fn new(
+        grammars: impl Fn() -> Option<Arc<ignis_grammar::GrammarCache>> + Send + Sync + 'static,
+        tools: Vec<ignis_grammar::DeclaredTool>,
+        named: Option<String>,
+    ) -> Self {
+        Self { grammars: Box::new(grammars), tools, named, held: std::sync::OnceLock::new() }
     }
 
     /// Whether `held` would hold the calls to `name`: its schema normalizes
-    /// and the dialect holds it. A grammar refused holds none, and under a
-    /// named `tool_choice` a call to another tool is one `held` would not
-    /// let be written at all, not one whose object it would close.
+    /// and the dialect holds it. A grammar refused holds none, as does a
+    /// load whose vocabulary cannot be read as bytes, and under a named
+    /// `tool_choice` a call to another tool is one `held` would not let be
+    /// written at all, not one whose object it would close.
     fn holds(&self, name: &str) -> bool {
         if self.named.as_deref().is_some_and(|named| named != name) {
             return false;
         }
-        let held = self.held.get_or_init(|| match self.grammars.tool_calls_naming(&self.tools, self.named.as_deref()) {
-            Ok(grammar) => grammar.held().map(|(name, _)| name.to_owned()).collect(),
-            Err(_) => Vec::new(),
+        let held = self.held.get_or_init(|| match (self.grammars)().map(|grammars| grammars.tool_calls_naming(&self.tools, self.named.as_deref())) {
+            Some(Ok(grammar)) => grammar.held().map(|(name, _)| name.to_owned()).collect(),
+            Some(Err(_)) | None => Vec::new(),
         });
         held.iter().any(|held| held == name)
     }
@@ -1516,10 +1525,13 @@ mod tests {
         let open = r#"{"type":"object","properties":{"a":{"type":"string"}}}"#;
         let map = r#"{"type":"object","properties":{"m":{"type":"object","additionalProperties":{"type":"string"}}}}"#;
         let tools = vec![normalized("a", open), normalized("b", open), normalized("m", map)];
-        let every = AtHeld::new(Arc::clone(&grammars), tools.clone(), None);
+        let every = AtHeld::new({ let grammars = Arc::clone(&grammars); move || Some(Arc::clone(&grammars)) }, tools.clone(), None);
         assert_eq!(["a", "b", "m", "x"].map(|name| every.holds(name)), [true, true, false, false]);
-        let named = AtHeld::new(grammars, tools, Some("a".into()));
+        let named = AtHeld::new(move || Some(Arc::clone(&grammars)), tools.clone(), Some("a".into()));
         assert_eq!(["a", "b"].map(|name| named.holds(name)), [true, false]);
+        // A load whose vocabulary cannot be read as bytes holds none.
+        let unread = AtHeld::new(|| None, tools, None);
+        assert!(!unread.holds("a"));
     }
 
     #[test]

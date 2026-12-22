@@ -337,20 +337,31 @@ async fn a_strict_schema_is_compiled_once_in_the_order_sent() {
     }
 }
 
-/// A request that declares no tool builds no grammar cache, metrics on, on
-/// chat completions and on the Responses API (#648); the same request with a
-/// declared tool builds one.
+/// A request that holds no tool builds no grammar cache, metrics on: one
+/// that declares no tool, on chat completions and on the Responses API
+/// (#648), and one whose tool chat completions serves free, sent without
+/// `strict`, though its call is checked: the call check reads the cache
+/// only for a call holding a parameter `held` would close (#641), where the
+/// first such request after a load built it before its first token (spec
+/// #997). The Responses API normalizes that tool and holds it, and builds
+/// one.
 #[tokio::test]
-async fn a_request_that_declares_no_tool_builds_no_grammar_cache() {
+async fn a_request_that_holds_no_tool_builds_no_grammar_cache() {
     let vocabulary = Vocabulary::new();
     let reads = vocabulary.reads.clone();
-    let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() }, Arc::new(MockCompute::new()));
+    let mock = Arc::new(MockCompute::new());
+    // The third request, chat completions' with `search`, calls it.
+    mock.script(2, &encode(&call("search", &[("query", "cats")])));
+    let scheduler = ConcreteScheduler::with_config(SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() }, mock);
     let server = Server::new(Engine::new(Box::new(scheduler)), Box::new(vocabulary)).with_seedless_seed(0).with_family(family()).with_metrics();
     let responses = format!(r#"{{"model":"{MODEL}","input":"write it","max_output_tokens":8}}"#);
     for tools in [&[][..], &[SEARCH][..]] {
         let before = reads.load(Ordering::Relaxed);
-        let (status, _, text) = post(&server, &chat(tools, false, 8)).await;
+        let (status, _, text) = post(&server, &chat(tools, false, 256)).await;
         assert_eq!(status, 200, "{text}");
+        if !tools.is_empty() {
+            responses::metric_reaches(server.metrics.as_ref().unwrap(), "ignis_tool_calls_total{outcome=\"valid\"} 1").await;
+        }
         let chat_reads = reads.load(Ordering::Relaxed) - before;
         let request = Request::builder().method("POST").uri("/v1/responses").header("content-type", "application/json");
         let body = match tools.is_empty() {
@@ -360,7 +371,7 @@ async fn a_request_that_declares_no_tool_builds_no_grammar_cache() {
         let status = server.app().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap().status().as_u16();
         assert_eq!(status, 200);
         let responses_reads = reads.load(Ordering::Relaxed) - before - chat_reads;
-        assert_eq!((chat_reads > 0, responses_reads > 0), (!tools.is_empty(), !tools.is_empty()), "{} tool(s) declared", tools.len());
+        assert_eq!((chat_reads, responses_reads > 0), (0, !tools.is_empty()), "{} tool(s) declared", tools.len());
     }
 }
 
