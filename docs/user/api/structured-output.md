@@ -610,10 +610,10 @@ request's own tokens, and a round with no structured request in it does none.
 
 From 0.12.2 Qwen4-35B-A3B holds an answer the same way with either of its
 drafters, its MTP head or DFlash2. On an RTX 5090 (the NVFP4 file, one
-request, greedy) a JSON answer held to a strict schema writes at 0.94 of the
-speed of the same question answered free with the MTP head and 0.73 with
-DFlash2, and
-at 1.02 and 0.98 beside three other requests, which keep their drafts:
+request, greedy) a JSON answer held to a strict schema writes at 0.978 of the
+speed of the same question answered free with the MTP head and 1.020 with
+DFlash2, and at 0.988 and 1.026 beside three other requests, which keep
+their drafts:
 [the measurement](../../findings/2026-12-22-qwen4-35b-a3b-holds-an-answer-to-its-schema-with-its-drafts-kept.md).
 A strict tool's call held there, with the MTP head, writes at 1.00 of the
 same call free beside three other requests, the same text in the same verify
