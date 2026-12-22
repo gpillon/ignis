@@ -1657,17 +1657,21 @@ config_group! {
         /// Whether a `noul`, `choice` or `score` a request leaves unset
         /// carries the undetermined option, "the evidence does not settle
         /// this", and a `number`, `scalar`, `point` or `box` by the digit
-        /// chain "no value" at its first step: `hidden` takes its share and
-        /// never wins, `answer` may win, `off` is the decision without it,
-        /// byte for byte. A request's or a question's `undetermined` wins over
-        /// it; a `locate` and a `point` or `box` the heads answer never take
-        /// it, nor does a constrained decode on a model whose tokenizer splits
-        /// `null`.
-        undetermined: UndeterminedKind = crate::decide::Undetermined::Off, Validator::OneOf(&["hidden", "answer", "off"]), ALL,
+        /// chain "no value" at its first step: `hidden`, the default on every
+        /// model (ADR 0116), takes its share and never wins, so the answer's
+        /// probabilities sum to less than 1; `answer` may win; `off` is the
+        /// decision without it, byte for byte. A request's or a question's
+        /// `undetermined` wins over it; a `locate` and a `point` or `box` the
+        /// heads answer are not reached by it, nor is a constrained decode on
+        /// a model whose tokenizer splits `null`.
+        undetermined: UndeterminedKind = crate::decide::Undetermined::Hidden, Validator::OneOf(&["hidden", "answer", "off"]), ALL,
             [Visible, Patchable];
         /// What the prompt says the undetermined option means: one option's
         /// description, beside the ones the question declares, the same for
-        /// every question and every kind of evidence.
+        /// every question and every kind of evidence. The default was chosen
+        /// by measurement on the twin set (GitHub #1000); another wording is
+        /// an unmeasured one. A constrained decode's "no value" lists no
+        /// option and says what it means in a sentence of its own.
         undetermined_wording: Text = crate::decide::DEFAULT_UNDETERMINED_WORDING.to_owned(), NO_RULE, ALL, [Visible, Patchable];
         /// The most tokens a reasoned decision's reasoning may take, at any
         /// `reasoning_effort`: at this many with the reasoning still open,

@@ -281,6 +281,7 @@ measured crates/server/tests/adaptation_gpu.rs                   55s
 measured crates/server/tests/classify_readout_gpu.rs             20s
 measured crates/server/tests/decide_number_width_gpu.rs          70s
 measured crates/server/tests/decide_reasoned_gpu.rs              294s
+measured crates/server/tests/decide_undetermined_gpu.rs           55s
 measured crates/server/tests/flash_next_serving_gpu.rs           142s
 measured crates/server/tests/flash_next_vision_canary_gpu.rs     89s
 measured crates/server/tests/flash_next_vision_mtp_gpu.rs        100s
@@ -494,6 +495,7 @@ full crates/server/tests/decide_point_acceptance_gpu.rs decide
 quick crates/server/tests/decide_point_gpu.rs decide
 quick crates/server/tests/decide_reasoned_gpu.rs decide qwen4
 quick crates/server/tests/decide_scalar_gpu.rs decide
+quick crates/server/tests/decide_undetermined_gpu.rs decide qwen4
 quick crates/server/tests/expert_context_adaptation_gpu.rs load qwen4
 full crates/server/tests/flash_next_acceptance_gpu.rs fn dflash2 mtp bench
 quick crates/server/tests/flash_next_serving_gpu.rs fn serving load

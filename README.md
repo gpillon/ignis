@@ -474,7 +474,10 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
   out of 23, median 2.6 s**, with no long prefill and no token decoded
   ([zero-decode locate](docs/findings/2026-09-28-zero-decode-locate-very-long-logs-and-prose.md)).
 - A System One client reaches this engine by changing its base URL; `model`
-  is left out or names the model ignis serves.
+  is left out or names the model ignis serves. From 0.12.2 an answer also
+  carries the share of "the evidence does not settle this", so its
+  probabilities sum to less than 1; `"undetermined": "off"` answers as before,
+  byte for byte ([when the evidence does not settle the question](docs/user/api/decide.md#when-the-evidence-does-not-settle-the-question)).
 
 ### Images as evidence
 

@@ -206,6 +206,16 @@ fn server(compute: Arc<MockCompute>) -> Server {
     server_over(compute)
 }
 
+/// [`server`] with `decide.undetermined` at `off` (GitHub #1000): a request
+/// that says nothing is asked the decision served before the undetermined
+/// option existed, the one this file's pinned answers were captured on.
+fn server_off(compute: Arc<MockCompute>) -> Server {
+    server(compute).with_decide(ignis_server::config::schema::DecideGroup {
+        undetermined: ignis_server::decide::Undetermined::Off,
+        ..Default::default()
+    })
+}
+
 /// [`server`] over any compute, for the fan-out tests' decorators.
 fn server_over(compute: Arc<dyn ignis_core::Compute>) -> Server {
     Server::new(Engine::new(Box::new(scheduler_over(compute))), Box::new(DecidingTemplate))
@@ -293,55 +303,67 @@ const JEV_SCORE: &str = r#"{
   }
 }"#;
 
+/// Jev's examples, sent as a Jev client sends them. Under the server's
+/// default (`hidden`, GitHub #1000, ADR 0116) the answer is Jev's shape with
+/// the undetermined option's share beside it, and its shares of the whole
+/// sum to less than 1; a server whose `decide.undetermined` is `off` answers
+/// Jev's shape alone.
 #[tokio::test]
 async fn jevs_noul_example_is_served_in_jevs_shape() {
-    let compute = Arc::new(MockCompute::new());
-    let (status, body) = decide(&app(compute), JEV_NOUL).await;
+    for (server, carried) in [(server(Arc::new(MockCompute::new())), true), (server_off(Arc::new(MockCompute::new())), false)] {
+        let (status, body) = decide(&server.app(), JEV_NOUL).await;
 
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["model"], MODEL);
-    let answer = &body["answers"]["is_urgent"];
-    assert_eq!(answer["type"], "noul");
-    let noul = answer["noul"].as_f64().expect("a number");
-    assert!((0.0..=1.0).contains(&noul), "the yes/no scale: {noul}");
-    assert_eq!(
-        answer.as_object().expect("an object").len(),
-        2,
-        "a noul answer carries `type` and `noul` alone: {answer}"
-    );
-    assert_eq!(
-        body["usage"]["output_tokens"], 0,
-        "a decision generates nothing, and says so"
-    );
-    assert!(
-        body["usage"]["input_tokens"].as_u64().expect("a number") > 0,
-        "the prompt it did pay for is reported"
-    );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], MODEL);
+        let answer = &body["answers"]["is_urgent"];
+        assert_eq!(answer["type"], "noul");
+        let noul = answer["noul"].as_f64().expect("a number");
+        assert!((0.0..=1.0).contains(&noul), "the yes/no scale: {noul}");
+        let share = answer.get("undetermined").map(|share| share.as_f64().expect("a number"));
+        assert_eq!(share.is_some(), carried, "the share under the default alone: {answer}");
+        assert!(noul + share.unwrap_or(0.0) <= 1.0, "yes and the share are shares of one whole: {answer}");
+        assert_eq!(
+            answer.as_object().expect("an object").len(),
+            2 + usize::from(carried),
+            "a noul answer carries `type` and `noul` alone, and the share beside them under the default: {answer}"
+        );
+        assert_eq!(
+            body["usage"]["output_tokens"], 0,
+            "a decision generates nothing, and says so"
+        );
+        assert!(
+            body["usage"]["input_tokens"].as_u64().expect("a number") > 0,
+            "the prompt it did pay for is reported"
+        );
+    }
 }
 
 #[tokio::test]
 async fn jevs_choice_example_is_served_in_jevs_shape() {
-    let compute = Arc::new(MockCompute::new());
-    let (status, body) = decide(&app(compute), JEV_CHOICE).await;
+    for (server, carried) in [(server(Arc::new(MockCompute::new())), true), (server_off(Arc::new(MockCompute::new())), false)] {
+        let (status, body) = decide(&server.app(), JEV_CHOICE).await;
 
-    assert_eq!(status, 200, "{body}");
-    let answer = &body["answers"]["department"];
-    assert_eq!(answer["type"], "choice");
-    let probabilities = answer["probabilities"].as_object().expect("a map");
-    assert_eq!(
-        probabilities.keys().cloned().collect::<Vec<_>>(),
-        vec!["billing".to_owned(), "sales".to_owned(), "technical".to_owned()],
-        "every declared option is priced"
-    );
-    let sum: f64 = probabilities.values().map(|p| p.as_f64().unwrap()).sum();
-    assert!((sum - 1.0).abs() < 1e-9, "the distribution sums to one: {sum}");
-    let choice = answer["choice"].as_str().expect("a string");
-    assert!(
-        probabilities.contains_key(choice),
-        "the chosen option is one of the declared ones: {choice}"
-    );
-    let confidence = answer["confidence"].as_f64().expect("a number");
-    assert!((0.0..=1.0).contains(&confidence), "{confidence}");
+        assert_eq!(status, 200, "{body}");
+        let answer = &body["answers"]["department"];
+        assert_eq!(answer["type"], "choice");
+        let probabilities = answer["probabilities"].as_object().expect("a map");
+        assert_eq!(
+            probabilities.keys().cloned().collect::<Vec<_>>(),
+            vec!["billing".to_owned(), "sales".to_owned(), "technical".to_owned()],
+            "every declared option is priced"
+        );
+        let share = answer.get("undetermined").map(|share| share.as_f64().expect("a number"));
+        assert_eq!(share.is_some(), carried, "the share under the default alone: {answer}");
+        let sum: f64 = probabilities.values().map(|p| p.as_f64().unwrap()).sum();
+        assert!((sum + share.unwrap_or(0.0) - 1.0).abs() < 1e-9, "the distribution, the share included, sums to one: {sum}");
+        let choice = answer["choice"].as_str().expect("a string");
+        assert!(
+            probabilities.contains_key(choice),
+            "the chosen option is one of the declared ones: {choice}"
+        );
+        let confidence = answer["confidence"].as_f64().expect("a number");
+        assert!((0.0..=1.0).contains(&confidence), "{confidence}");
+    }
 }
 
 #[tokio::test]
@@ -2327,6 +2349,8 @@ async fn a_point_asking_for_the_chain_is_answered_digit_by_digit() {
 
 /// Head and chain are one prompt byte for byte, so a mixed request's
 /// questions share their prefix and the head is read where it was measured.
+/// The chain point is asked under `off`: under the `hidden` default its
+/// prompt offers "no value" (GitHub #1001), which the heads read none of.
 #[tokio::test]
 async fn a_head_point_and_a_chain_point_put_the_same_prompt() {
     let compute = calibrated_compute();
@@ -2334,7 +2358,7 @@ async fn a_head_point_and_a_chain_point_put_the_same_prompt() {
         640,
         360,
         r#""head":{"type":"point","instructions":"the blue button"},
-           "chain":{"type":"point","instructions":"the blue button","method":"chain"}"#,
+           "chain":{"type":"point","instructions":"the blue button","method":"chain","undetermined":"off"}"#,
     );
     let (status, response) = decide(&seeing_server(compute.clone()).app(), &body).await;
     assert_eq!(status, 200, "{response}");
@@ -3499,6 +3523,8 @@ async fn tempered_answers(app: &axum::Router) -> Vec<String> {
 /// What the four answered on this mock before the decision temperature
 /// existed, as the server wrote them: captured on main 76305c733's
 /// `/v1/decide` and core.
+/// Asked of a server whose `decide.undetermined` is `off`, the decision they
+/// were captured on, since `hidden` became the default (GitHub #1000).
 const BEFORE_THE_TEMPERATURE: [&str; 4] = [
     r#"{"model":"test-model","answers":{"is_urgent":{"type":"noul","noul":0.0027953460942582533}},"usage":{"input_tokens":40,"output_tokens":0}}"#,
     r#"{"model":"test-model","answers":{"department":{"type":"choice","choice":"technical","probabilities":{"billing":0.10617000343048474,"sales":0.0048794945175269005,"technical":0.8889505020519883},"confidence":0.8889505020519883}},"usage":{"input_tokens":45,"output_tokens":0}}"#,
@@ -3508,15 +3534,15 @@ const BEFORE_THE_TEMPERATURE: [&str; 4] = [
 
 #[tokio::test]
 async fn at_temperature_1_a_decision_answers_to_the_last_digit_what_it_answered_before_the_field_existed() {
-    let unset = tempered_answers(&app(Arc::new(MockCompute::new()))).await;
+    let unset = tempered_answers(&server_off(Arc::new(MockCompute::new())).app()).await;
     assert_eq!(unset, BEFORE_THE_TEMPERATURE, "the default:\n{}", unset.join("\n"));
-    let named = tempered_answers(&server(Arc::new(MockCompute::new())).with_decision_temperature(1.0).app()).await;
+    let named = tempered_answers(&server_off(Arc::new(MockCompute::new())).with_decision_temperature(1.0).app()).await;
     assert_eq!(named, BEFORE_THE_TEMPERATURE, "1 named:\n{}", named.join("\n"));
 }
 
 /// The answers of [`TEMPERED`] on a fresh server read at `temperature`.
 async fn answered_at(temperature: f64) -> Vec<JsonValue> {
-    let app = server(Arc::new(MockCompute::new())).with_decision_temperature(temperature).app();
+    let app = server_off(Arc::new(MockCompute::new())).with_decision_temperature(temperature).app();
     let mut answers = Vec::new();
     for (id, text) in TEMPERED.iter().zip(tempered_answers(&app).await) {
         let body: JsonValue = serde_json::from_str(&text).unwrap();
@@ -3675,15 +3701,16 @@ fn three_readouts(state: &str, request: &str, field: &str) -> String {
 /// readout, over a text and over an image, and each answer carries the
 /// undetermined option's share beside the declared options' shares of the
 /// whole, which sum to less than 1; the `choice` still names a declared
-/// option. Under `off`, and with the field unset on a server whose default is
-/// `off`, the readouts name the declared options' tokens alone and the
-/// answers carry no `undetermined`.
+/// option. GitHub #1000: with the field unset the server's default, `hidden`
+/// when nothing configures it, does the same. Under `off` the readouts name
+/// the declared options' tokens alone and the answers carry no
+/// `undetermined`.
 #[tokio::test]
 async fn a_readout_under_hidden_reads_one_more_answer_token_and_answers_shares_of_the_whole() {
     use support::media::{data_uri, png};
     let image = format!(r#"[{{"type":"image_url","image_url":{{"url":"{}"}}}}]"#, data_uri(&png(64, 64)));
     for state in [r#""Help! My payouts have been failing for 3 days.""#.to_owned(), image] {
-        for (request, carried) in [(r#","undetermined":"hidden""#, true), (r#","undetermined":"off""#, false), ("", false)] {
+        for (request, carried) in [(r#","undetermined":"hidden""#, true), (r#","undetermined":"off""#, false), ("", true)] {
             let compute = Arc::new(MockCompute::new());
             let app = seeing_server(compute.clone()).app();
             let (status, body) = decide(&app, &three_readouts(&state, request, "")).await;
@@ -3741,6 +3768,36 @@ async fn the_servers_default_reaches_a_request_that_says_nothing_and_the_request
         assert_eq!(status, 200, "{body}");
         for id in ["urgent", "team", "anger"] {
             assert_eq!(body["answers"][id].get("undetermined").is_some(), carried, "{request} {field}: {body}");
+        }
+    }
+}
+
+/// GitHub #1000: a start that says nothing of `decide.undetermined` answers
+/// a request that says nothing under `hidden`; one that names `off` answers
+/// it as the decision was served before the option existed, and one that
+/// names `answer` with the option offered.
+#[tokio::test]
+async fn the_configuration_turns_the_hidden_default_off_or_to_answer() {
+    use ignis_server::config::{resolve, ConfigOutcome};
+    let state = r#""Help! My payouts have been failing for 3 days.""#;
+    for (flags, default, carried) in [
+        (&[][..], "hidden", true),
+        (&["--decide-undetermined", "off"][..], "off", false),
+        (&["--decide-undetermined", "answer"][..], "answer", true),
+    ] {
+        let args: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
+        let Ok(ConfigOutcome::Config(config)) = resolve(&args, |_| None) else { panic!("{args:?} is a start") };
+        let group = ignis_server::Live::of(&config).decide;
+        assert_eq!(group.undetermined.as_str(), default, "{args:?}");
+        let compute = Arc::new(MockCompute::new());
+        let app = server(compute.clone()).with_decide(group).app();
+        let (status, body) = decide(&app, &three_readouts(state, "", "")).await;
+        assert_eq!(status, 200, "{args:?}: {body}");
+        let mut widths: Vec<usize> = readout_jobs(&compute).into_iter().map(|(_, width)| width).collect();
+        widths.sort();
+        assert_eq!(widths, if carried { [3, 4, 4] } else { [2, 3, 3] }, "{args:?}: the answer tokens each readout named");
+        for id in ["urgent", "team", "anger"] {
+            assert_eq!(body["answers"][id].get("undetermined").is_some(), carried, "{args:?}: {body}");
         }
     }
 }

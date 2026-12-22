@@ -138,9 +138,9 @@ mod tests {
         assert_eq!(arguments(none), Ok(Arguments::Taken("{}".to_owned())));
     }
 
-    /// The route's `model` and thinking fields are refused by name, wherever
-    /// they sit in the object; `reasoning_effort` is the tool's own since
-    /// GitHub #1002.
+    /// The route's `model` and chat's thinking fields are refused by name,
+    /// wherever they sit in the object (`reasoning_effort` is a decision's
+    /// own since GitHub #1002, and taken).
     #[test]
     fn any_other_argument_is_refused_by_name() {
         for name in ["model", "enable_thinking", "preserve_thinking", "chat_template_kwargs", "stateX"] {

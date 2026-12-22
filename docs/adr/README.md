@@ -113,3 +113,4 @@ edit it by hand.
 | [0113](0113-a-solo-read-borrows-the-scratch-its-width-adds-from-the-expert-caches-lru-and-gives-it-back.md) | A solo read borrows the scratch its width adds from the expert cache's LRU, and gives it back | proposed |
 | [0114](0114-qwen4-35b-a3b-reads-a-prompts-products-at-8-bits-where-the-quality-rule-allows-by-file-and-by-card.md) | Qwen4-35B-A3B reads a prompt's products at 8 bits where the quality rule allows, by file and by card | accepted |
 | [0115](0115-a-mig-instance-answers-for-its-own-memory.md) | A MIG instance answers for its own memory | accepted |
+| [0116](0116-a-decision-carries-the-undetermined-option-hidden-unless-asked-otherwise.md) | A decision carries the undetermined option, hidden, unless it is asked otherwise | proposed |
