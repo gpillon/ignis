@@ -300,7 +300,8 @@
 //!       `ignis_bench::step_parts`.
 //!   `decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
 //!             [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
-//!             [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--out <decisions.json>]`
+//!             [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--temperatures 1,1.5,2]
+//!             [--against <earlier decisions.json>] [--from <decisions.json>] [--out <decisions.json>]`
 //!       The decisions' scenario (GitHub #999, spec #997) against a running
 //!       server: the authored decisions, the entailment set and the twin set
 //!       through `/v1/decide`, one question a request, under each value of
@@ -309,7 +310,10 @@
 //!       right, how the undetermined share separates the twins, how often an
 //!       answer at each level of confidence is right, a decision's time, and
 //!       with `--orders both` how much a `choice`'s option order weighs. What
-//!       the server refuses as not served reads "not served". Exit 1 void, 3
+//!       the server refuses as not served reads "not served". `--temperatures`
+//!       reads the readouts again at each, `--against` how far each answer
+//!       moved from an earlier run's, `--from` a saved run again with no
+//!       server (GitHub #991). Exit 1 void, 3
 //!       the model serves no decision. See `ignis_bench::decisions`.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
@@ -431,7 +435,8 @@ fn usage() -> String {
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
   ignis-bench decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
                         [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
-                        [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--out <decisions.json>]
+                        [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--temperatures 1,1.5,2]
+                        [--against <earlier decisions.json>] [--from <decisions.json>] [--out <decisions.json>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
@@ -1762,7 +1767,12 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
 /// required; a list flag is comma-separated.
 fn decisions_options(args: &[String]) -> Result<ignis_bench::decisions::Options, String> {
     use ignis_bench::decisions::{sets::Set, Options, Orders, Setting};
-    let mut o = Options::new(require(args, "endpoint")?);
+    // A saved run read again asks no server.
+    let endpoint = match opt(args, "from") {
+        Some(_) => opt(args, "endpoint").unwrap_or_default(),
+        None => require(args, "endpoint")?,
+    };
+    let mut o = Options::new(endpoint);
     let list = |key: &str| opt(args, key).map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>());
     let share = |key: &str, default: f64| -> Result<f64, String> {
         match opt(args, key) {
@@ -1790,6 +1800,14 @@ fn decisions_options(args: &[String]) -> Result<ignis_bench::decisions::Options,
     };
     o.share_line = share("share-line", o.share_line)?;
     o.box_iou = share("box-iou", o.box_iou)?;
+    if let Some(values) = list("temperatures") {
+        o.temperatures = values
+            .iter()
+            .map(|v| v.parse::<f64>().ok().filter(|t| t.is_finite() && *t > 0.0).ok_or_else(|| format!("--temperatures {v}: not a number above 0")))
+            .collect::<Result<_, _>>()?;
+    }
+    o.against = opt(args, "against").map(Into::into);
+    o.from = opt(args, "from").map(Into::into);
     if o.sets.is_empty() || o.settings.is_empty() || o.efforts.is_empty() {
         return Err("--sets, --undetermined and --efforts each name one at least".to_string());
     }
@@ -1809,7 +1827,11 @@ fn cmd_decisions(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match decisions::run(&opts) {
+    let report = match &opts.from {
+        Some(_) => decisions::from_saved(&opts),
+        None => decisions::run(&opts),
+    };
+    match report {
         Ok(report) => {
             print!("{}", decisions::render(&report));
             if let Some(path) = opt(args, "out") {
@@ -3421,7 +3443,13 @@ mod tests {
         let defaults = decisions_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
         assert_eq!((defaults.sets.len(), defaults.settings.clone(), defaults.efforts.clone()), (3, Setting::ALL.to_vec(), vec!["none".to_string(), "medium".to_string()]));
         assert_eq!((defaults.orders, defaults.label), (Orders::Declared, None));
-        for bad in [&["--sets", "other"][..], &["--undetermined", "maybe"], &["--orders", "random"], &["--share-line", "1.5"], &["--efforts", ","]] {
+        assert_eq!((defaults.temperatures.clone(), defaults.against.clone(), defaults.from.clone()), (Vec::new(), None, None));
+        // GitHub #991: temperatures to read the readouts at, a run to read
+        // against, and a saved run read again, which needs no endpoint.
+        let study = decisions_options(&argv(&["--from", "b.json", "--against", "a.json", "--temperatures", "1,1.5,2"])).unwrap();
+        assert_eq!(study.temperatures, vec![1.0, 1.5, 2.0]);
+        assert_eq!((study.from, study.against), (Some("b.json".into()), Some("a.json".into())));
+        for bad in [&["--sets", "other"][..], &["--undetermined", "maybe"], &["--orders", "random"], &["--share-line", "1.5"], &["--efforts", ","], &["--temperatures", "0"], &["--temperatures", "warm"]] {
             let mut args = vec!["--endpoint", "http://h:1"];
             args.extend_from_slice(bad);
             assert!(decisions_options(&argv(&args)).is_err(), "{bad:?}");

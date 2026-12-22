@@ -96,7 +96,7 @@ pub struct Question {
 }
 
 /// The answer an item expects.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Expected {
     /// The evidence does not settle the question.
@@ -282,7 +282,7 @@ pub enum Evidence {
 }
 
 /// Where an item sits in the twin set.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TwinOf {
     pub pair: String,
     pub part: Part,

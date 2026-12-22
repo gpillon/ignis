@@ -397,6 +397,26 @@ make stop
   rule); `--box-iou 0.5` the overlap a `box` needs to be right; `--fixtures`
   another copy of the sets; `--out` the report as JSON, every question's answer
   in it (`records`) beside the summaries.
+- **The study's knobs (GitHub #991).** `--temperatures 1,1.5,2` reads the
+  readouts (`noul`, `choice`, `score`) again at each temperature, from the
+  shares served: a served share is the restricted softmax of the answer logits,
+  so each share to the power 1/T, made to sum to 1 with the undetermined
+  option's, is what the server reports at `model.decision_temperature` T (a
+  constrained decode's other digits are not on the wire, so it is not read
+  again); a table per set with the confidence buckets and the log loss of the
+  right answer's share. The table of the temperature that fits best (least log
+  loss, every set together, 0.1 to 10, a golden-section search over 1/T) is
+  always printed. `--against <earlier.json>` reads each answer the earlier run
+  gave, its log-odds against the rest then and now, the same question asked
+  the same way: per set, how many changed, the mean move and the three largest.
+  `--from <run.json>` reads a saved run again with no server (`--endpoint`
+  then not needed), with `--temperatures` and `--against` as for a live one:
+  `make bench-decisions DECISIONS_ARGS='--from .scratch/<n>/a.json --temperatures 1,1.4'`.
+  Under `--orders both` the order table adds the two-order average, measured
+  and never served: each option's two shares' mean, the answer read from it
+  as the server reads one order (no value where the undetermined option's
+  mean is larger, under `answer`), how often it is right, and the answers at
+  0.9 or more (how many wrong) declared and averaged.
 - **Reading the right answers.** One row per set, and the twins by part
   (`readout`, `numeric`, `zero count`, `spatial`), per value of
   `undetermined`. `settled right` is the questions whose evidence settles them,

@@ -27,6 +27,9 @@ struct Fake {
     /// GitHub #1001: a tokenizer that splits `null`, so a constrained decode
     /// under `hidden` or `answer` is refused `422 undetermined_unnameable`.
     splits_null: bool,
+    /// GitHub #991: every `noul` read at this share for the answer its
+    /// evidence says, whatever its `p=`.
+    noul_p: Option<f64>,
     bodies: Mutex<Vec<String>>,
 }
 
@@ -69,14 +72,22 @@ async fn decide(State(fake): State<Shared>, body: String) -> Response {
     let whole = 1.0 - undetermined.unwrap_or(0.0);
     let mut answer = match kind {
         "noul" => {
-            let p: f64 = said(state, "p").map_or(0.9, |p| p.parse().unwrap());
+            let p: f64 = fake.noul_p.unwrap_or_else(|| said(state, "p").map_or(0.9, |p| p.parse().unwrap()));
             let yes = if said(state, "say") == Some("yes") { p } else { 1.0 - p };
             json!({ "type": "noul", "noul": yes * whole })
         }
         "choice" => {
             let options: Vec<&String> = question["criteria"].as_object().unwrap().keys().collect();
-            let pick = said(state, "say").unwrap();
-            let share = |o: &str| if o == pick { 0.9 * whole } else { 0.1 * whole / (options.len() - 1) as f64 };
+            // `back=<id>` with `backp=`: asked with its options reversed (the
+            // first sent is not `first=`), the fake picks that one at that share.
+            // The order is read off the body: a JSON map here sorts its keys.
+            let sent_first = body.split(r#""criteria":{""#).nth(1).and_then(|rest| rest.split('"').next());
+            let reversed = said(state, "first").is_some_and(|first| sent_first != Some(first));
+            let (pick, p) = match (reversed, said(state, "back")) {
+                (true, Some(back)) => (back, said(state, "backp").unwrap().parse::<f64>().unwrap()),
+                _ => (said(state, "say").unwrap(), 0.9),
+            };
+            let share = |o: &str| if o == pick { p * whole } else { (1.0 - p) * whole / (options.len() - 1) as f64 };
             let probabilities: serde_json::Map<String, Value> = options.iter().map(|o| (o.to_string(), json!(share(o)))).collect();
             let won = setting == "answer" && undetermined.unwrap() > share(pick);
             let (choice, confidence) = if won { (Value::Null, undetermined.unwrap()) } else { (json!(pick), share(pick)) };
@@ -347,6 +358,128 @@ fn a_request_that_fails_voids_the_run_and_the_rest_is_still_read() {
     assert!(report.voids[0].contains("boom/lacking") && report.voids[0].contains("500"), "{:?}", report.voids);
     assert_eq!(report.row("none", Setting::Off, Row::Twins(Part::Readout)).unwrap().settled, t(3, 3));
     assert!(decisions::render(&report).contains("VOID: twins boom/lacking"));
+}
+
+/// GitHub #991: the two orders' average, measured and not served. The first
+/// row is right at 0.9 as declared and wrong at 0.6 reversed: averaged,
+/// supported still wins, at 0.55. The second is wrong at 0.9 in both orders,
+/// and so averaged.
+#[test]
+fn the_two_orders_averaged_are_read_as_an_answer_of_their_own() {
+    let server = FakeServer::start(Fake::default());
+    let dir = fixtures("averaged", false);
+    let declared = json!([{ "id": "supported", "description": "The evidence establishes the claim" },
+                         { "id": "insufficient", "description": "The evidence does not establish either" },
+                         { "id": "contradicted", "description": "The evidence establishes the opposite" }]);
+    let rows: Vec<String> = [("r1", "say=supported first=supported back=insufficient backp=0.6"), ("r2", "say=contradicted")]
+        .iter()
+        .map(|(id, state)| json!({ "id": id, "family": "f", "state": state, "question": "Assess the claim.", "options": declared, "label": 0 }).to_string())
+        .collect();
+    std::fs::write(dir.join("semif/authored144.jsonl"), rows.join("\n") + "\n").unwrap();
+    let mut o = options(&server, dir);
+    o.sets = vec![Set::Authored];
+    o.settings = vec![Setting::Off];
+    o.orders = Orders::Both;
+    let report = decisions::run(&o).unwrap();
+    let weight = report.order_weight.iter().find(|w| w.row == Row::Authored).unwrap();
+    assert_eq!((weight.choices, weight.winner_changed, weight.right_declared, weight.right_reversed), (2, 1, 1, 0));
+    // r1 averaged: supported (0.9 + 0.2) / 2 = 0.55, insufficient 0.325, contradicted 0.125.
+    assert_eq!(weight.right_averaged, 1);
+    assert_eq!((weight.sure_declared, weight.sure_averaged), (t(1, 2), t(0, 1)));
+    let text = decisions::render(&report);
+    assert!(text.contains("right averaged"), "{text}");
+}
+
+/// GitHub #991: a run read against an earlier one (`--against`): each answer
+/// the earlier run gave, its log-odds then and now. Saved and read again
+/// (`--from`), with no server, a run gives the same rows and moves.
+#[test]
+fn a_run_against_an_earlier_one_reads_how_far_each_answer_moved() {
+    let dir = fixtures("against", false);
+    let entailment_off = |server: &FakeServer| {
+        let mut o = options(server, dir.clone());
+        o.sets = vec![Set::Entailment];
+        o.settings = vec![Setting::Off];
+        o
+    };
+    let before = FakeServer::start(Fake::default());
+    let earlier = decisions::run(&entailment_off(&before)).unwrap();
+    let saved = dir.join("earlier.json");
+    std::fs::write(&saved, serde_json::to_string(&earlier).unwrap()).unwrap();
+    // The same questions on a server that reads every noul at 0.5.
+    let now = FakeServer::start(Fake { noul_p: Some(0.5), ..Fake::default() });
+    let mut o = entailment_off(&now);
+    o.against = Some(saved.clone());
+    let report = decisions::run(&o).unwrap();
+    assert_eq!(report.against.as_deref(), Some("fake-model"));
+    let moved = report.moves.iter().find(|m| m.setting == Setting::Off && m.set == Set::Entailment).unwrap();
+    // Case 1 was yes at 0.95, log-odds ln 19 = 2.944, and is now 0.5 against
+    // 0.5, read no: it moved and changed. Case 2 was no at 0.6, ln 1.5 =
+    // 0.405, and is still no, at 0.5.
+    assert_eq!((moved.compared, moved.changed), (2, 1));
+    assert!((moved.mean_move.unwrap() - (2.9444 + 0.4055) / 2.0).abs() < 1e-3, "{moved:?}");
+    let largest = &moved.largest[0];
+    assert_eq!(largest.id, "1");
+    assert!((largest.before - 2.9444).abs() < 1e-3 && largest.now.abs() < 1e-9, "{largest:?}");
+    let text = decisions::render(&report);
+    assert!(text.contains("against `fake-model`") && text.contains("2.94 -> 0.00"), "{text}");
+    // Read again from its saved form, no server: the same rows and moves.
+    let path = dir.join("now.json");
+    std::fs::write(&path, serde_json::to_string(&report).unwrap()).unwrap();
+    let mut again = Options::new("");
+    again.from = Some(path);
+    again.against = Some(saved);
+    let reread = decisions::from_saved(&again).unwrap();
+    assert_eq!((reread.rows.clone(), reread.calibration.clone(), reread.moves.clone()), (report.rows.clone(), report.calibration.clone(), report.moves.clone()));
+    assert_eq!(decisions::render(&reread), text);
+}
+
+/// `dir`'s entailment set replaced by `cases`, each `[expected, evidence]`.
+fn entailment_cases(dir: &std::path::Path, cases: &[(bool, &str)]) {
+    let cases: Vec<Value> = cases.iter().enumerate().map(|(i, (expected, state))| json!({ "id": i + 1, "expected": expected, "state": state })).collect();
+    let set = json!({
+        "question": { "type": "noul", "instructions": "Does the cited evidence support the claim?", "criteria": { "true": "Yes.", "false": "No." } },
+        "cases": cases,
+    });
+    std::fs::write(dir.join("entailment/cases.json"), set.to_string()).unwrap();
+}
+
+/// GitHub #991: the readouts read again at other temperatures, their shares
+/// tempered as the server tempers them, and the temperature that fits them
+/// best. Four cases at 0.9, three of them right: the log loss is least where
+/// 0.9 against 0.1 reads 0.75, at a temperature of 2 (ln 3 / ln 9 = 1/2).
+#[test]
+fn the_readouts_read_at_other_temperatures_and_the_temperature_that_fits_them() {
+    let server = FakeServer::start(Fake::default());
+    let dir = fixtures("tempered", false);
+    entailment_cases(&dir, &[(true, "say=yes p=0.9"), (true, "say=yes p=0.9"), (true, "say=yes p=0.9"), (false, "say=yes p=0.9")]);
+    let mut o = options(&server, dir);
+    o.sets = vec![Set::Entailment];
+    o.settings = vec![Setting::Off, Setting::Hidden];
+    o.temperatures = vec![1.0, 2.0];
+    let report = decisions::run(&o).unwrap();
+    assert_eq!(report.exit_code(), 0, "{:?}", report.voids);
+    let fit = report.fit_of("none", Setting::Off).unwrap();
+    assert_eq!(fit.answers, 4);
+    assert!((fit.temperature - 2.0).abs() < 1e-3, "{fit:?}");
+    // -(3 ln 0.9 + ln 0.1) / 4 at 1, -(3 ln 0.75 + ln 0.25) / 4 at 2.
+    assert!((fit.log_loss_at_1 - 0.65466).abs() < 1e-4 && (fit.log_loss - 0.56234).abs() < 1e-4, "{fit:?}");
+    let at = |setting: Setting, temperature: f64| {
+        report.tempered.iter().find(|r| r.setting == setting && r.set == Set::Entailment && r.temperature == temperature).unwrap()
+    };
+    // At 1 the shares as served: all four at 0.9-0.99, one of them wrong.
+    assert_eq!((at(Setting::Off, 1.0).buckets[3], at(Setting::Off, 1.0).at_least_0_9), (t(3, 4), t(3, 4)));
+    // At 2, 0.9 against 0.1 reads 0.75: none at 0.9 or more.
+    assert_eq!((at(Setting::Off, 2.0).buckets[2], at(Setting::Off, 2.0).at_least_0_9), (t(3, 4), t(0, 0)));
+    // Under hidden the option's share is tempered with the rest: yes 0.855,
+    // no 0.095 and the option 0.05 read at 2 give yes 0.635.
+    assert_eq!(at(Setting::Hidden, 1.0).buckets[2], t(3, 4));
+    assert_eq!(at(Setting::Hidden, 2.0).buckets[1], t(3, 4));
+    assert!(report.fit_of("none", Setting::Hidden).is_some());
+    let text = decisions::render(&report);
+    for needle in ["the temperature that fits", "2.00", "read at other temperatures"] {
+        assert!(text.contains(needle), "{needle}:\n{text}");
+    }
 }
 
 /// The tracked sets as the scenario asks them: every question a body, the
