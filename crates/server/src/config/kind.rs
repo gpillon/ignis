@@ -908,6 +908,26 @@ impl FieldKind for TimeoutReplyKind {
     }
 }
 
+/// Whether a decision carries the undetermined option by default (GitHub
+/// #998): `hidden`, `answer` or `off`.
+pub struct UndeterminedKind;
+
+impl FieldKind for UndeterminedKind {
+    type Value = crate::decide::Undetermined;
+    const TAG: &'static str = "setting";
+
+    fn parse(raw: &str) -> Result<crate::decide::Undetermined, String> {
+        crate::decide::Undetermined::parse(&raw.to_ascii_lowercase()).ok_or_else(|| {
+            let accepted: Vec<&str> = crate::decide::Undetermined::ALL.iter().map(|value| value.as_str()).collect();
+            format!("must be one of {}, got `{raw}`", accepted.join(", "))
+        })
+    }
+
+    fn render(value: &crate::decide::Undetermined) -> Value {
+        Value::String(value.as_str().to_owned())
+    }
+}
+
 /// How the server is exposed beyond its bind address (ADR 0028).
 pub struct ExposeKind;
 

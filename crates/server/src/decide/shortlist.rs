@@ -567,6 +567,7 @@ fn choice_step(
         head: None,
         within: None,
         locate: None,
+        undetermined: None,
     }
 }
 
@@ -591,6 +592,7 @@ fn found_step(id: &str, instruction: &OrderedValue, alphabet: &ignis_core::decis
         head: None,
         within: None,
         locate: None,
+        undetermined: None,
     }
 }
 
@@ -964,7 +966,7 @@ fn assemble(
             match question.compression {
                 Compression::TemplateFold => {
                     let p_yes = match reply(2) {
-                        Answer::Noul { noul } => noul,
+                        Answer::Noul { noul, .. } => noul,
                         failure @ Answer::Error { .. } => return failure,
                         _ => return failed("not_a_readout", "a locate's yes/no came back as something else".to_owned()),
                     };
@@ -1042,9 +1044,10 @@ mod tests {
 
     fn choice(pairs: &[(&str, f64)]) -> Answer {
         Answer::Choice {
-            choice: pairs[0].0.to_owned(),
+            choice: Some(pairs[0].0.to_owned()),
             probabilities: pairs.iter().map(|(k, p)| ((*k).to_owned(), *p)).collect(),
             confidence: pairs[0].1,
+            undetermined: None,
         }
     }
 
@@ -1058,7 +1061,7 @@ mod tests {
         let replies: HashMap<(usize, usize), Answer> = [
             ((0, 0), choice(&[("A", 0.1), ("B", 0.85), ("C", 0.05)])),
             ((0, 1), choice(&[("A", 0.1), ("B", 0.8), ("C", 0.05), ("none", 0.05)])),
-            ((0, 2), Answer::Noul { noul: 0.9 }),
+            ((0, 2), Answer::Noul { noul: 0.9, undetermined: None }),
         ]
         .into();
         let answer = serde_json::to_value(assemble(&mut q, &last, &replies, 0, 0.5)).unwrap();

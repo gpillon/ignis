@@ -511,6 +511,7 @@ async fn main() {
         .with_image(running.settings().image.clone())
         .with_speech_group(running.settings().speech.clone())
         .with_diarizer_group(running.settings().diarizer.clone())
+        .with_decide(running.settings().decide.clone())
         // Spec #656: the connector's MCP server at `/v1/mcp`, as the start
         // configures it (neither field is patchable).
         .with_connector(running.settings().connector.clone());
