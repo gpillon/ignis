@@ -123,6 +123,7 @@ pub mod bank;
 pub mod canary;
 pub mod chain_budget;
 pub mod client;
+pub mod decisions;
 pub mod equivalence;
 pub mod expert_cache;
 pub mod flash_next;

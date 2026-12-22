@@ -794,6 +794,24 @@ bench-round-arms: ## The 27B's rounds served, ROUND_ARMS_BASELINE's ignis-server
 	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
 	@$(GPU_RUN)
 
+# GitHub #999: the decisions' scenario (ignis-bench decisions) against the
+# server make start is running at BIND: the authored decisions, the
+# entailment set and the twin set through /v1/decide under each value of
+# undetermined, and a table of what is right, how the undetermined share
+# separates the twins, how often each level of confidence is right, and a
+# decision's time. Like bench-overtake it takes no GPU lock (the server holds
+# it). DECISIONS_LABEL names the run in the table (a wording of the
+# undetermined option is the server's own: one run, one start or one PATCH);
+# DECISIONS_ARGS passes the rest (--efforts, --orders both, --sets,
+# --undetermined, --out). Exit 3: the model serves no decision.
+DECISIONS_LABEL ?=
+DECISIONS_ARGS ?=
+.PHONY: bench-decisions
+bench-decisions: ## The decisions' scenario against the running server (BIND): the three sets under off, hidden and answer, and their table (#999)
+	@$(GPU_STATUS)
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	'$(BIN_DIR)/ignis-bench$(EXE)' decisions --endpoint '$(SERVER_URL)' $(if $(DECISIONS_LABEL),--label '$(DECISIONS_LABEL)') $(DECISIONS_ARGS)
+
 # GitHub #776: the overtake share's acceptance scenario (ignis-bench overtake)
 # against the server make start is running at BIND. That server holds the GPU
 # lock (make start takes it, make stop frees it), so the bench, a client, does

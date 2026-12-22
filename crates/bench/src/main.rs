@@ -285,6 +285,18 @@
 //!       csv`): each part's device time a token of the `--tokens` its decode
 //!       rounds wrote, the first `--skip` rounds (a warm-up's) left out. See
 //!       `ignis_bench::step_parts`.
+//!   `decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
+//!             [--undetermined off,hidden,answer] [--efforts none[,<effort>...]] [--orders declared|both]
+//!             [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--out <decisions.json>]`
+//!       The decisions' scenario (GitHub #999, spec #997) against a running
+//!       server: the authored decisions, the entailment set and the twin set
+//!       through `/v1/decide`, one question a request, under each value of
+//!       `undetermined` and each `reasoning_effort` named. Prints how many are
+//!       right, how the undetermined share separates the twins, how often an
+//!       answer at each level of confidence is right, a decision's time, and
+//!       with `--orders both` how much a `choice`'s option order weighs. What
+//!       the server refuses as not served reads "not served". Exit 1 void, 3
+//!       the model serves no decision. See `ignis_bench::decisions`.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
 //! (the `ignis-server`'s OpenAI-compatible API); `report`/`gate` are fully
@@ -336,6 +348,7 @@ fn main() -> ExitCode {
         Some("qwen4") => cmd_qwen4(&args[1..]),
         Some("qwen4-compare") => cmd_qwen4_compare(&args[1..]),
         Some("step-parts") => cmd_step_parts(&args[1..]),
+        Some("decisions") => cmd_decisions(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -401,6 +414,9 @@ fn usage() -> String {
                             [--solo-widths 2048,4096,8192] [--prompts bank|synthetic] [--keep-capture]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
+  ignis-bench decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
+                        [--undetermined off,hidden,answer] [--efforts none[,<effort>...]] [--orders declared|both]
+                        [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--out <decisions.json>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
@@ -1724,6 +1740,78 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     Ok(compare::exit_code(&record))
 }
 
+/// The `decisions` flags as options: `--endpoint` and nothing else is
+/// required; a list flag is comma-separated.
+fn decisions_options(args: &[String]) -> Result<ignis_bench::decisions::Options, String> {
+    use ignis_bench::decisions::{sets::Set, Options, Orders, Setting};
+    let mut o = Options::new(require(args, "endpoint")?);
+    let list = |key: &str| opt(args, key).map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>());
+    let share = |key: &str, default: f64| -> Result<f64, String> {
+        match opt(args, key) {
+            None => Ok(default),
+            Some(v) => v.parse::<f64>().ok().filter(|x| *x > 0.0 && *x < 1.0).ok_or_else(|| format!("--{key} {v}: not a number between 0 and 1")),
+        }
+    };
+    o.label = opt(args, "label");
+    if let Some(dir) = opt(args, "fixtures") {
+        o.fixtures = dir.into();
+    }
+    if let Some(names) = list("sets") {
+        o.sets = names.iter().map(|n| Set::parse(n).ok_or_else(|| format!("--sets {n}: not authored, entailment or twins"))).collect::<Result<_, _>>()?;
+    }
+    if let Some(names) = list("undetermined") {
+        o.settings = names.iter().map(|n| Setting::parse(n).ok_or_else(|| format!("--undetermined {n}: not off, hidden or answer"))).collect::<Result<_, _>>()?;
+    }
+    if let Some(efforts) = list("efforts") {
+        o.efforts = efforts;
+    }
+    o.orders = match opt(args, "orders").as_deref() {
+        None | Some("declared") => Orders::Declared,
+        Some("both") => Orders::Both,
+        Some(other) => return Err(format!("--orders {other}: not declared or both")),
+    };
+    o.share_line = share("share-line", o.share_line)?;
+    o.box_iou = share("box-iou", o.box_iou)?;
+    if o.sets.is_empty() || o.settings.is_empty() || o.efforts.is_empty() {
+        return Err("--sets, --undetermined and --efforts each name one at least".to_string());
+    }
+    Ok(o)
+}
+
+/// `decisions` (GitHub #999): the decisions' scenario against a running
+/// server, its table on stdout, exit 1 when it is void and 3 when the model
+/// serves no decision.
+fn cmd_decisions(args: &[String]) -> ExitCode {
+    use ignis_bench::decisions;
+    let opts = match decisions_options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    match decisions::run(&opts) {
+        Ok(report) => {
+            print!("{}", decisions::render(&report));
+            if let Some(path) = opt(args, "out") {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => match std::fs::write(&path, json + "\n") {
+                        Ok(()) => eprintln!("wrote {path}"),
+                        Err(e) => eprintln!("error: {path}: {e}"),
+                    },
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            ExitCode::from(report.exit_code())
+        }
+        Err(e) => {
+            eprintln!("error: the scenario is void: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `step-parts` (GitHub #854): the expert residency's step in its parts, off
 /// a profiler's trace, a table on stdout.
 fn cmd_step_parts(args: &[String]) -> ExitCode {
@@ -3035,6 +3123,7 @@ mod tests {
         for name in [
             "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "expert-cache", "qwen4", "g2", "g3",
             "g3-gate", "g4", "g4-gate", "g5", "g5-gate", "g5-equivalence",
+            "decisions",
         ] {
             assert!(text.contains(&format!("\n  ignis-bench {name} ")), "no usage line for {name}");
         }
@@ -3205,5 +3294,27 @@ mod tests {
             "a flag at the end of argv has no value"
         );
         assert!(require(&args, "ref").is_err());
+    }
+
+    #[test]
+    fn the_decisions_flags_become_its_options() {
+        use ignis_bench::decisions::{sets::Set, Orders, Setting};
+        let o = decisions_options(&argv(&[
+            "--endpoint", "http://h:1", "--label", "wording-2", "--sets", "twins,authored", "--undetermined", "hidden",
+            "--efforts", "none,low", "--orders", "both", "--share-line", "0.6", "--fixtures", "f",
+        ]))
+        .unwrap();
+        assert_eq!((o.endpoint.as_str(), o.label.as_deref(), o.sets.clone()), ("http://h:1", Some("wording-2"), vec![Set::Twins, Set::Authored]));
+        assert_eq!((o.settings.clone(), o.efforts.clone(), o.orders), (vec![Setting::Hidden], vec!["none".to_string(), "low".to_string()], Orders::Both));
+        assert_eq!((o.share_line, o.box_iou, o.fixtures.clone()), (0.6, 0.5, std::path::PathBuf::from("f")));
+        let defaults = decisions_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
+        assert_eq!((defaults.sets.len(), defaults.settings.clone(), defaults.efforts.clone()), (3, Setting::ALL.to_vec(), vec!["none".to_string()]));
+        assert_eq!((defaults.orders, defaults.label), (Orders::Declared, None));
+        for bad in [&["--sets", "other"][..], &["--undetermined", "maybe"], &["--orders", "random"], &["--share-line", "1.5"], &["--efforts", ","]] {
+            let mut args = vec!["--endpoint", "http://h:1"];
+            args.extend_from_slice(bad);
+            assert!(decisions_options(&argv(&args)).is_err(), "{bad:?}");
+        }
+        assert!(decisions_options(&argv(&[])).is_err());
     }
 }

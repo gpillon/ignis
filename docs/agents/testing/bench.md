@@ -357,6 +357,78 @@ make bench-round-arms ROUND_ARMS_BASELINE=<baseline>/ignis-server.exe \
   flag (N1 slower than B beyond the spread, a one-lane text that differs), 1 a
   void batch.
 
+## The decisions' table, scripted (GitHub #999)
+
+`make bench-decisions` runs `ignis-bench decisions` against the server `make
+start` is running at `BIND`: the 144 authored decisions (`fixtures/semif/`)
+as `choice` questions, the entailment set's twenty `noul` cases
+(`fixtures/entailment/`) and the twin set (`fixtures/twins/`, 120 questions in
+pairs, [testing/decide.md](decide.md#the-twin-set-github-999)), each question
+alone in a request through `/v1/decide`, one request at a time, under each
+value of `undetermined` (`off`, `hidden`, `answer`, written on the request).
+It is the table spec #997's tickets are measured with: #1000 (the wording and
+the `hidden` default), #1001 (no value on a constrained decode), #1002 (the
+reasoned decision) and #991 (the study). An error detector, not a gate: it
+flags nothing and decides nothing.
+
+```sh
+make build MODEL=27b CUDA=1
+make start MODEL=27b SPEC=off            # a drafter changes no decision
+make bench-decisions DECISIONS_LABEL=27b DECISIONS_ARGS='--out .scratch/<n>/27b.json'
+make stop
+```
+
+- **The knobs.** `DECISIONS_LABEL` names the run in the table's head, which also
+  reads back the server's `decide.undetermined_wording` and its default
+  `decide.undetermined` (`GET /v1/config`): the wording is the server's, so a
+  wording is one start, or one `PATCH /v1/config` (the field changes live), and
+  one run under its own label. `DECISIONS_ARGS` passes the flags:
+  `--efforts none,low,medium` asks every question under each
+  `reasoning_effort` too (`none`, the default, leaves the field out; an effort
+  the server refuses reads "not served", and one it takes without generating a
+  token on a readout is a `NOTE` line); `--orders both` asks every `choice` a
+  second time with its options declared in the reverse order and prints how
+  much the order weighs; `--sets authored,entailment,twins` and
+  `--undetermined off,hidden,answer` narrow the run; `--share-line 0.5` is where
+  an undetermined share reads as "the evidence does not settle it" (#1000's
+  rule); `--box-iou 0.5` the overlap a `box` needs to be right; `--fixtures`
+  another copy of the sets; `--out` the report as JSON, every question's answer
+  in it (`records`) beside the summaries.
+- **Reading the right answers.** One row per set, and the twins by part
+  (`readout`, `numeric`, `zero count`, `spatial`), per value of
+  `undetermined`. `settled right` is the questions whose evidence settles them,
+  answered right: the `choice` (`null` under `answer` is wrong), the larger of a
+  `noul`'s yes and no (no is `1 - noul - undetermined`), the `score`'s most
+  probable level, the number (a count of zero must read 0), a `point` inside its
+  object, a `box` over it. `unsettled >line` is the twins whose evidence lacks
+  the detail with an undetermined share over the line, and `no value`, under
+  `answer`, those the option won (a `choice` with no option, a number with no
+  value). `errors` is questions the engine answered with an `error`, counted
+  wrong. `ms` is the whole request as the client sees it, after one
+  unmeasured decision that warms the load; `out tokens` is `usage.output_tokens`
+  (0 on a readout, the digits on a constrained decode, the reasoning under an
+  effort).
+- **Reading the twins.** Under `hidden` and `answer`, per part: the pairs whose
+  two twins both carry a share, its mean lacking the detail and with it, and
+  the pairs separated (over the line lacking it, under with it).
+- **Reading the confidence.** Per set, every answer by its confidence: the
+  `choice`'s `confidence`, the larger of a `noul`'s yes and no, the `score`'s top
+  level's share, or the product of a constrained decode's digit probabilities
+  (a head reading's `region.share`); `>=0.9 (wrong)` is how many answers were
+  that sure and how many of them wrong. The twins count both evidences, so an
+  answer the evidence does not support is a wrong one at its confidence.
+- **Not a figure.** A question refused by a code that says the server does not
+  serve it (`undetermined_not_served` for a `number`, `scalar`, `point` or
+  `box` under `hidden` or `answer` until #1001, `thinking_unsupported` for an
+  effort until #1002, `media_unsupported` or `vision_disabled` for an image on a
+  load without vision, `model_unsupported`) reads `not served (<code>)`; a run
+  where every question is refused `model_unsupported` (Flash-Next) prints that
+  and exits 3. Any other refusal, or an answer of the wrong shape, is a `VOID`
+  line and exit 1; a server that stops answering ends the run there, the table
+  read from what was asked.
+- **The GPU lock.** The server holds it, as for `bench-overtake`; the bench
+  takes none. `make gpu-status` first, one run on the card at a time.
+
 ## The overtake share, scripted (GitHub #776)
 
 `make bench-overtake` runs `ignis-bench overtake` against the server `make
