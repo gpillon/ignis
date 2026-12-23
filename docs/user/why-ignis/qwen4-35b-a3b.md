@@ -132,9 +132,8 @@ once. The cards were not all read on the same build:
   image cells, by file
   ([pointing from the heads](../api/decide.md#pointing-from-the-heads-on-qwen4-35b-a3b)),
   and by the digit chain below, and a
-  [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and,
-  on the trellis file, records, by file; a `box` read off the heads stays the
-  27B's.
+  [`locate`](../api/decide.md#a-locate-on-qwen4-35b-a3b) over logs and
+  records, by file; a `box` read off the heads stays the 27B's.
 - The 1,048,576-token context is a 24 or 32 GB card's. A 16 GB card serves
   524,288 tokens and a 12 GB one 262,144.
 - Below 24 GB part of the experts sits in host RAM, and writing is slower for

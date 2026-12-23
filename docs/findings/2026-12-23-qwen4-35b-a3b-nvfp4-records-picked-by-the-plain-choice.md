@@ -14,7 +14,7 @@
     calibration chose its cut, [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md);
     the test, `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: Registered before its run: NVFP4 records picked by the plain choice, found = 1 - the undetermined share of that choice under hidden, cut 0.11007 from GitHub #1019's calibration, held to GitHub #1012's floors on fresh questions.
+- Summary: RTX 5090, fresh questions, default reuse: NVFP4 records picked by the plain choice, found read apart (cut 0.11007), hold every floor: 90/96 right, 129/133 short, 23/24 absent flagged; the uncensored NVFP4 file too.
 
 ## Question
 
@@ -117,22 +117,69 @@ arm is tried.
 
 ## Evidence
 
-The run comes after this registration.
+- **The run** (2026-12-23, RTX 5090 shared with the pointing study, each leg
+  under the GPU lock, on the registering commit's test binary): each file
+  loaded in 17 to 19 s with eight retained host slots, then the arm on the
+  fresh questions, each floor's hits over its questions and (in brackets)
+  the questions it held by:
+
+  | File | Route | Right | Short states right | `found` kept | Absent flagged | Time |
+  |---|---|---|---|---|---|---|
+  | NVFP4 | records, the plain `choice`'s pick, `found` apart (cut 0.11007) | 90/96 (+3) | 129/133 (+1) | 90/92 (+2) | 23/24 (+1) | 155 s |
+  | uncensored NVFP4, the standard file's cut | the same | 90/96 (+3) | 130/133 (+2) | 90/92 (+2) | 22/24 (+0) | 149 s |
+
+  On the NVFP4 file 155 s for 253 questions, 0.61 s a question, every
+  question of a state in one request; GitHub #1012's run 2 of the arm it
+  served took 80 s for 139 questions on the same file (0.58 s a question),
+  one prefill fewer in each last step. The uncensored file's leg ran the same
+  test binary with `IGNIS_QWEN4_NVFP4_DIR` naming a directory where that
+  file was hard-linked under the standard file's name (the test reads that
+  name; the load looks its calibration up by content hash), the link removed
+  after. The logs: `.scratch/1022/leg1-nvfp4.log` and
+  `.scratch/1022/leg2-uncensored-nvfp4.log` in the worktree.
 
 ## Finding
 
-To come, by the floors above.
+Observed, by the floors registered before the run:
+
+- **The arm passes on the NVFP4 file**: every floor holds, the narrowest
+  the short arrays (129 of 133, held by 1); 92 of 96 picks name the target
+  and `found` keeps 90 of them, while 23 of 24 absent questions name no
+  record. GitHub #1012's arm missed on its own fresh set by one question on
+  two floors (43 of 48 right, 64 of 67 short arrays), its `found` holding.
+- **The same check passes on the uncensored NVFP4 file** at the standard
+  file's cut: 90 of 96 right, 130 of 133 short arrays, 22 of 24 absent
+  flagged (held by none, as the NVFP4 file's absent records were in GitHub
+  #1019's study).
+- **Its price**: 0.61 s a question against 0.58 s, about 6% more for the
+  second request of each last step, which claims the first's labelled text.
+
+Inferred, not measured here: the undetermined option in the prompt of the
+`choice` that picks moves a few picks off the target on this file, as GitHub
+#1012's misses suggested; read apart, the option still flags the absent
+records it flagged.
 
 ## Implications
 
-To come.
+- The NVFP4 file serves records by this arm from GitHub #1022, to 3,300
+  records, its cut 0.1101 (`model.locate_records_cut` moves it), with the
+  retained-slot rules of the trellis file's records (refused on a load that
+  keeps no retained slot, `locate_prefix_lost` where a question finds its
+  baseline's prefix gone); the uncensored NVFP4 file serves them too, on its
+  standard file's arm and cut. The GPU test holds the NVFP4 file's records on
+  this set, its logs on GitHub #1012's.
+- The trellis file's records, served with no `found`, and every other route
+  stay as they were.
 
 ## Limits and unknowns
 
 - Synthetic records only, as #1012's and #1019's.
 - The cut comes from #1019's calibration, whose absent questions are the same
   requests under both arms: it did not have to be chosen again, and was not.
+- One fresh set per file; the uncensored file read the standard file's set,
+  as #1019's uncensored checks did, and its absent floor held by none.
 
 ## Follow-ups
 
-- The run, then the verdict.
+- No GPU test holds the uncensored NVFP4 file's records, as none holds the
+  uncensored files' other routes: no machine path names those files.

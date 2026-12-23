@@ -636,6 +636,15 @@ const QWEN4_TRELLIS_RECORDS: Option<Route> =
 /// 0.0153748.
 const QWEN4_NVFP4_FOLDED_LOG: Option<Route> =
     qwen4_route(FoundRule::Undetermined, 0.015374822204839489, QWEN4_FOLDED_LOG_LINES, Narrowing::End, true);
+/// The NVFP4 file's records (GitHub #1022): by the shortlist to 3,300,
+/// narrowed by the end and sum readings, the plain `choice` picking and
+/// `found` read apart from it, cut 0.110074 (chosen on GitHub #1019's
+/// calibration, `.scratch/1022/chosen-nvfp4.json`), its fresh questions held
+/// to GitHub #1012's floors
+/// (`docs/findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md`).
+/// Not where each question reads its whole prompt, as the trellis file's.
+const QWEN4_NVFP4_RECORDS: Option<Route> =
+    qwen4_route(FoundRule::UndeterminedApart, 0.11007376298083899, QWEN4_RECORDS, Narrowing::EndPlusSum, false);
 
 /// Qwen4-35B-A3B's trellis file (GitHub #1019,
 /// `docs/findings/2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md`,
@@ -658,10 +667,10 @@ const QWEN4_TRELLIS_LOCATE: LocateCalibration = qwen4(
 /// Qwen4-35B-A3B's NVFP4 file (GitHub #1019, cuts from
 /// `.scratch/1019/work/nvfp4/chosen.json`): logs read whole to 10,500 lines
 /// and folded to 30,000, each with `found` by the undetermined option at its
-/// own cut; prose refused. Records refused too: they passed GitHub #1019's
-/// study, and then missed two floors by one question each on fresh
-/// questions through the served route (GitHub #1012,
-/// `docs/findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md`).
+/// own cut; prose refused. Records by GitHub #1022's arm: by the undetermined
+/// option alone they passed GitHub #1019's study and then missed two floors
+/// by one question each on fresh questions through the served route (GitHub
+/// #1012, `docs/findings/2026-12-23-qwen4-35b-a3b-served-locate-on-fresh-questions.md`).
 const QWEN4_NVFP4_LOCATE: LocateCalibration = qwen4(
     QWEN4_NVFP4_SUM_HEADS,
     QWEN4_NVFP4_END_HEADS,
@@ -669,7 +678,7 @@ const QWEN4_NVFP4_LOCATE: LocateCalibration = qwen4(
         log: qwen4_route(FoundRule::Undetermined, 0.01172991646640631, QWEN4_LOG_LINES, Narrowing::End, true),
         folded_log: QWEN4_NVFP4_FOLDED_LOG,
         prose: None,
-        records: None,
+        records: QWEN4_NVFP4_RECORDS,
         folded_records: None,
     },
 );
@@ -683,12 +692,13 @@ const QWEN4_UNCENSORED_TRELLIS_LOCATE: LocateCalibration = qwen4(
     Routes { log: None, folded_log: None, prose: None, records: QWEN4_TRELLIS_RECORDS, folded_records: None },
 );
 
-/// The uncensored NVFP4 file, likewise: folded logs alone, at its standard
-/// file's cut.
+/// The uncensored NVFP4 file, likewise: folded logs, and records by GitHub
+/// #1022's arm (its check on the standard file's fresh questions held every
+/// floor), each at its standard file's cut.
 const QWEN4_UNCENSORED_NVFP4_LOCATE: LocateCalibration = qwen4(
     QWEN4_NVFP4_SUM_HEADS,
     QWEN4_NVFP4_END_HEADS,
-    Routes { log: None, folded_log: QWEN4_NVFP4_FOLDED_LOG, prose: None, records: None, folded_records: None },
+    Routes { log: None, folded_log: QWEN4_NVFP4_FOLDED_LOG, prose: None, records: QWEN4_NVFP4_RECORDS, folded_records: None },
 );
 
 /// The calibration table: artifact content hash → how it locates. The
@@ -980,9 +990,11 @@ mod tests {
             [
                 ("log", "none", "undetermined", 0.01172991646640631, Some(10_500)),
                 ("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000)),
+                ("records", "none", "undetermined_apart", 0.11007376298083899, Some(3_300)),
             ]
         );
-        assert_eq!(nvfp4.routes.records, None, "missed on fresh questions through the served route");
+        assert_eq!(nvfp4.routes.records.unwrap().narrowing, Narrowing::EndPlusSum);
+        assert!(!nvfp4.routes.records.unwrap().whole_prompt, "measured over its baseline's prefix alone");
         for file in [trellis, nvfp4] {
             assert!(!file.vote && !file.shortlist_after_reasoning && !file.windows && file.listed_keys);
             assert_eq!(file.routes.log.unwrap().narrowing, Narrowing::End);
@@ -994,7 +1006,8 @@ mod tests {
 
     /// GitHub #1012: each uncensored file serves, on its standard file's
     /// heads, rule and cut, only what its check passed: the trellis one
-    /// records by the fallback, the NVFP4 one folded logs.
+    /// records by the fallback, the NVFP4 one folded logs and, from GitHub
+    /// #1022, records read apart.
     #[test]
     fn qwen4s_uncensored_files_serve_what_their_check_passed_on_their_standard_files_rules() {
         let (trellis, nvfp4) = (qwen4(TRELLIS), qwen4(NVFP4));
@@ -1003,7 +1016,14 @@ mod tests {
         assert_eq!(routes_of(&uncensored), [("records", "none", "none", FOUND_THRESHOLD, Some(3_300))]);
         let uncensored = qwen4(UNCENSORED_NVFP4);
         assert_eq!((uncensored.heads, uncensored.end_heads), (nvfp4.heads, nvfp4.end_heads));
-        assert_eq!(routes_of(&uncensored), [("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000))]);
+        assert_eq!(
+            routes_of(&uncensored),
+            [
+                ("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000)),
+                ("records", "none", "undetermined_apart", 0.11007376298083899, Some(3_300)),
+            ]
+        );
+        assert_eq!(uncensored.routes.records, nvfp4.routes.records, "its standard file's arm and cut");
     }
 
     /// The end and sum heads read in one prefill, each once.
@@ -1042,7 +1062,8 @@ mod tests {
         );
         let nvfp4 = qwen4(NVFP4).with_settings(settings);
         assert_eq!(nvfp4.routes.log.map(|route| (route.cut, route.most_segments)), Some((0.5, Some(100))));
-        assert_eq!(nvfp4.routes.records, None, "a setting serves no route the file does not");
+        assert_eq!(nvfp4.routes.records.map(|route| (route.cut, route.most_segments)), Some((0.75, Some(300))), "GitHub #1022's cut");
+        assert_eq!(qwen4(UNCENSORED_TRELLIS).with_settings(settings).routes.log, None, "a setting serves no route the file does not");
         let the_27b = calibration(served()).unwrap();
         assert_eq!(the_27b.with_settings(settings), the_27b);
         assert_eq!(qwen4(TRELLIS).with_settings(LocateSettings::default()), qwen4(TRELLIS));
@@ -1077,8 +1098,11 @@ mod tests {
             ]
         );
         assert_eq!(qwen4(UNCENSORED_TRELLIS).with_retained_slots(0).routes.served().count(), 0, "its records alone");
-        assert_eq!(qwen4(UNCENSORED_NVFP4).with_retained_slots(0), qwen4(UNCENSORED_NVFP4), "its folded logs held");
-        assert_eq!(qwen4(NVFP4).with_retained_slots(0), qwen4(NVFP4), "its logs alone, both held");
+        let uncensored = qwen4(UNCENSORED_NVFP4).with_retained_slots(0);
+        assert_eq!(routes_of(&uncensored), [("log", "template_fold", "undetermined", 0.015374822204839489, Some(30_000))], "its folded logs held");
+        let nvfp4 = qwen4(NVFP4).with_retained_slots(0);
+        assert_eq!(nvfp4.routes.records, None, "its records were measured over their baseline's prefix alone");
+        assert_eq!(nvfp4.routes.served().count(), 2, "its logs, both held");
         assert_eq!(trellis.with_retained_slots(1), trellis);
         let the_27b = calibration(served()).unwrap();
         assert_eq!(the_27b.with_retained_slots(0), the_27b);

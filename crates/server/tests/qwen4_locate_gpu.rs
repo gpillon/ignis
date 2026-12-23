@@ -26,10 +26,9 @@
 //! **What is asked**, for each kind the loaded file serves, by its
 //! calibration's route: a log read whole over the logs of 3,000 and 10,500
 //! lines (its served length) and the short logs; a log folded over every
-//! log, to 30,000 lines, and the short logs; records, where the file serves
-//! them (the trellis file: the NVFP4 file's missed here and are refused),
-//! over every array, to 3,300, and the short records. One request per
-//! state, all its questions in it, as a caller asks several of one text.
+//! log, to 30,000 lines, and the short logs; records over every array, to
+//! 3,300, and the short records. One request per state, all its questions in
+//! it, as a caller asks several of one text.
 //!
 //! **The floors**, registered before this test first ran (the finding's
 //! "Held on fresh questions" section): the study's, as proportions, each
@@ -45,14 +44,16 @@
 //! counted, with no floor. A floor missed is a failed test: a finding, never
 //! a floor moved.
 //!
-//! **GitHub #1022's arm** for the NVFP4 file's records, measured before any
-//! file serves it: the shortlist's last step picked by the plain labelled
-//! `choice`, `found` read apart from it by the same `choice` under `hidden`
-//! ([`FoundRule::UndeterminedApart`]), at the cut chosen on GitHub #1019's
-//! calibration. Its own fresh questions (`fixtures/locate/qwen4-records-fresh.json.gz`,
+//! **The NVFP4 file's records** are GitHub #1022's arm: the shortlist's last
+//! step picked by the plain labelled `choice`, `found` read apart from it by
+//! the same `choice` under `hidden` ([`FoundRule::UndeterminedApart`]), at
+//! the cut chosen on GitHub #1019's calibration. Their first arm, `found` and
+//! the pick both by the `choice` under `hidden`, missed here on the set
+//! above, which is not read again for them: they are held on their own fresh
+//! questions (`fixtures/locate/qwen4-records-fresh.json.gz`,
 //! `qwen4_fresh_set.py --kinds records`: 160 short records states, seed
 //! 20261246; arrays of 1,000 and 3,300 records of each kind, eight targets
-//! and two absent values each, 20261247), the same floors.
+//! and two absent values each, 20261247), at the same floors.
 //!
 //! Prints, per file and route, each floor's hits over its questions and the
 //! wall time. Machine-local: CI has neither the model's files nor a card.
@@ -97,11 +98,12 @@ const FRESH: &str = "qwen4-fresh.json.gz";
 /// GitHub #1022's: the NVFP4 file's records alone, a second arm's.
 const RECORDS_FRESH: &str = "qwen4-records-fresh.json.gz";
 
-/// GitHub #1022's arm for the NVFP4 file's records, registered before its
+/// GitHub #1022's arm for the NVFP4 file's records, as registered before its
 /// run (`docs/findings/2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md`):
 /// the shortlist to 3,300 records narrowed by the end and sum readings, the
 /// plain `choice` picking, `found` read apart from it, at the cut chosen on
-/// GitHub #1019's calibration (`tools/locate-sets/records_apart.py`).
+/// GitHub #1019's calibration (`tools/locate-sets/records_apart.py`). The
+/// file serves it as registered.
 const RECORDS_APART: Route = Route {
     found: FoundRule::UndeterminedApart,
     cut: 0.11007376298083899,
@@ -127,10 +129,9 @@ impl Drop for Loaded {
 }
 
 /// `main`'s load of `path` under `--profile rtx5090`, its reuse the
-/// default's, no config file read, its records served by `records` where
-/// given (GitHub #1022's arm, measured before any file serves it);
+/// default's, no config file read;
 /// `None` where the profile allows a skip.
-fn load(path: &PathBuf, records: Option<Route>) -> Option<Loaded> {
+fn load(path: &PathBuf) -> Option<Loaded> {
     if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
@@ -149,15 +150,8 @@ fn load(path: &PathBuf, records: Option<Route>) -> Option<Loaded> {
             return None;
         }
     };
-    let mut model = loaded.model;
-    if let Some(route) = records {
-        model.locate = model.locate.map(|calibration| ignis_core::locate::LocateCalibration {
-            routes: ignis_core::locate::Routes { records: Some(route), ..calibration.routes },
-            ..calibration
-        });
-    }
-    let server = ignis_server::Server::from_active(model.clone()).with_request_timeout(Duration::from_secs(1800));
-    Some(Loaded { app: Some(server.app()), model: Some(model) })
+    let server = ignis_server::Server::from_active(loaded.model.clone()).with_request_timeout(Duration::from_secs(1800));
+    Some(Loaded { app: Some(server.app()), model: Some(loaded.model) })
 }
 
 async fn decide(app: &axum::Router, body: String) -> (u16, JsonValue) {
@@ -372,35 +366,29 @@ async fn judge(
 }
 
 /// Load `path`, ask every kind its calibration serves, and hold each to the
-/// floors.
+/// floors: on the questions of [`FRESH`], the NVFP4 file's records on their
+/// own ([`RECORDS_FRESH`]).
 async fn file(name: &str, path: PathBuf) {
     let started = Instant::now();
-    let Some(loaded) = load(&path, None) else {
+    let Some(loaded) = load(&path) else {
         return;
     };
     println!("{name}: loaded in {:.0} s", started.elapsed().as_secs_f64());
     let calibration = loaded.model.as_ref().unwrap().locate.expect("the served file is calibrated for locate");
-    let (states, questions) = fixture(FRESH);
+    let fresh = fixture(FRESH);
+    let records = fixture(RECORDS_FRESH);
     let app = loaded.app.as_ref().unwrap();
     let mut holds = true;
     for route in calibration.routes.served() {
-        holds &= judge(app, name, &states, &questions, route).await;
+        let (states, questions) = match route {
+            (Kind::Records, _, served) if served.found == FoundRule::UndeterminedApart => {
+                assert_eq!(served, RECORDS_APART, "{name}: the arm as GitHub #1022 registered it");
+                &records
+            }
+            _ => &fresh,
+        };
+        holds &= judge(app, name, states, questions, route).await;
     }
-    println!("{name}: {:.0} s in all", started.elapsed().as_secs_f64());
-    assert!(holds, "{name}: a floor missed on fresh questions (above)");
-}
-
-/// GitHub #1022: load `path` with its records served by [`RECORDS_APART`],
-/// ask its own fresh questions ([`RECORDS_FRESH`]) by that route alone, and
-/// hold it to the floors.
-async fn records_apart(name: &str, path: PathBuf) {
-    let started = Instant::now();
-    let Some(loaded) = load(&path, Some(RECORDS_APART)) else {
-        return;
-    };
-    println!("{name}: loaded in {:.0} s", started.elapsed().as_secs_f64());
-    let (states, questions) = fixture(RECORDS_FRESH);
-    let holds = judge(loaded.app.as_ref().unwrap(), name, &states, &questions, (Kind::Records, Compression::None, RECORDS_APART)).await;
     println!("{name}: {:.0} s in all", started.elapsed().as_secs_f64());
     assert!(holds, "{name}: a floor missed on fresh questions (above)");
 }
@@ -415,15 +403,6 @@ async fn the_trellis_files_locate_holds_its_studys_floors_on_fresh_questions() {
 #[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
 async fn the_nvfp4_files_locate_holds_its_studys_floors_on_fresh_questions() {
     file("nvfp4", ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)).await;
-}
-
-/// GitHub #1022: the NVFP4 file's records by the plain `choice`, `found`
-/// read apart, on questions no study and no test read.
-#[tokio::test]
-#[ignore = "GPU: Qwen4-35B-A3B's served NVFP4 file (machine-local)"]
-async fn the_nvfp4_files_records_picked_by_the_plain_choice_hold_the_floors_on_their_own_fresh_questions() {
-    records_apart("nvfp4", ignis_core::flash_next::qwen4_nvfp4_dir().join(ignis_artifact::packer::QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME))
-        .await;
 }
 
 /// The floors' rule (GitHub #1022 registers it as GitHub #1012 ran it): a

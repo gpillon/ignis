@@ -541,10 +541,12 @@ make stop
     2,560 on NVFP4): all three, or two of three where the chain's rate is
     also low; fewer is worth the GPU test's own run. `locate` on a Qwen4 file
     reads by the shortlist at these lengths: logs on both standard files
-    (and folded logs alone on the uncensored NVFP4 file), records on the
-    trellis files only (the NVFP4 file's are refused `locate_kind_unserved`,
-    as is prose everywhere). Read `found` against the file's own cut, not
-    0.5: on Qwen4 a cut is 0.003 to 0.03 on logs, so a present question's
+    (and folded logs alone on the uncensored NVFP4 file), records on all
+    four files (on the NVFP4 files `found` read apart from the plain
+    `choice`'s pick, cut 0.11, GitHub #1022), prose refused
+    `locate_kind_unserved` everywhere. Read `found`
+    against the file's own cut, not 0.5: on Qwen4 a cut is 0.003 to 0.03 on
+    logs and 0.11 on the NVFP4 files' records, so a present question's
     `found` sits over it and an absent one's under it, and a row's figures
     near 0.01 are no sign of trouble (the guide's table gives each cut,
     `docs/user/api/decide.md`, "A `locate` on Qwen4-35B-A3B"); the trellis

@@ -178,10 +178,11 @@ fn check_shape(answer: &JsonValue, kind: &str, compression: &str, cut: Option<f6
 /// the undetermined option's share in one `choice` that also picks (its
 /// sixteen or fewer candidates and the option, one readout), or the yes/no
 /// asked once that `choice` has picked; the trellis file's records with no
-/// `found`, naming a segment always (the NVFP4 file serves none: they missed
-/// on fresh questions). Nothing generates. Records are read by the end and
-/// sum heads in one prefill (eleven heads on the trellis file), a log by the
-/// end heads (eight).
+/// `found`, naming a segment always; the NVFP4 file's records picked by the
+/// plain `choice` over the twelve, then `found` read from the same `choice`
+/// under `hidden` (the twelve and the option), after it (GitHub #1022).
+/// Nothing generates. Records are read by the end and sum heads in one
+/// prefill (eleven heads on either file), a log by the end heads (eight).
 #[tokio::test]
 async fn each_kind_a_file_serves_is_answered_by_its_route_with_the_27bs_shape() {
     let log = log(3, 4);
@@ -191,12 +192,13 @@ async fn each_kind_a_file_serves_is_answered_by_its_route_with_the_27bs_shape() 
     // option in one — and the rows each reading read). A log of thirteen
     // lines is all candidates; folded, its few templates and rows read no
     // heads.
-    let cases: [(&str, &str, &str, &str, &str, Option<f64>, &[usize], Vec<usize>); 5] = [
+    let cases: [(&str, &str, &str, &str, &str, Option<f64>, &[usize], Vec<usize>); 6] = [
         (TRELLIS, &log, r#","kind":"log","compression":"none""#, "log", "none", Some(0.002994983996525924), &[14], vec![8, 8]),
         (TRELLIS, &log, "", "log", "template_fold", Some(0.02763479397457661), &[2], vec![]),
         (TRELLIS, &records, "", "records", "none", None, &[12], vec![11, 11]),
         (NVFP4, &log, r#","compression":"none""#, "log", "none", Some(0.01172991646640631), &[14], vec![8, 8]),
         (NVFP4, &log, r#","kind":"log""#, "log", "template_fold", Some(0.015374822204839489), &[], vec![]),
+        (NVFP4, &records, "", "records", "none", Some(0.11007376298083899), &[12, 13], vec![11, 11]),
     ];
     for (file, state, fields, kind, compression, cut, last, rows) in cases {
         let compute = compute(file);
@@ -258,16 +260,14 @@ async fn the_kind_auto_resolves_takes_its_route_or_the_refusal_naming_the_kinds_
 async fn every_way_of_reading_a_file_does_not_serve_is_refused_before_any_prefill() {
     let log = log(3, 4);
     let records = records(6);
-    let cases: [(&str, &str, String, &str); 10] = [
+    let cases: [(&str, &str, String, &str); 8] = [
         (TRELLIS, "folded records", body(&records, r#","compression":"template_fold""#), "compression_unsupported"),
         (TRELLIS, "the vote", body(&log, r#","method":"vote","compression":"none""#), "locate_vote_unserved"),
         (NVFP4, "the vote with a reasoning", body(&log, r#","method":"vote","reasoning_effort":"low""#), "locate_vote_unserved"),
         (TRELLIS, "a reasoning", body(&log, r#","reasoning_effort":"low""#), "locate_uncalibrated_after_reasoning"),
         (NVFP4, "undetermined", body(&log, r#","undetermined":"hidden""#), "undetermined_unsupported"),
-        (NVFP4, "records", body(&records, r#","kind":"records""#), "locate_kind_unserved"),
         (UNCENSORED_TRELLIS, "a log", body(&log, r#","kind":"log""#), "locate_kind_unserved"),
         (UNCENSORED_NVFP4, "a log read whole", body(&log, r#","compression":"none""#), "compression_unsupported"),
-        (UNCENSORED_NVFP4, "records", body(&records, ""), "locate_kind_unserved"),
         (UNCENSORED_NVFP4, "a reasoning on the request", format!(r#"{{"state":{log},"reasoning_effort":"medium","questions":{{"q":{{"type":"locate","instructions":"b"}}}}}}"#), "locate_uncalibrated_after_reasoning"),
     ];
     for (file, what, body, code) in cases {
@@ -276,8 +276,9 @@ async fn every_way_of_reading_a_file_does_not_serve_is_refused_before_any_prefil
         assert_eq!((status, response["error"]["code"].as_str()), (422, Some(code)), "{file} {what}: {response}");
         assert!(compute.prefill_calls().is_empty(), "{what}: refused before any prefill");
     }
-    // What the uncensored files do serve is answered.
-    for (file, state, kind) in [(UNCENSORED_TRELLIS, &records, "records"), (UNCENSORED_NVFP4, &log, "log")] {
+    // What the uncensored files do serve is answered: the NVFP4 one's
+    // records too, from GitHub #1022.
+    for (file, state, kind) in [(UNCENSORED_TRELLIS, &records, "records"), (UNCENSORED_NVFP4, &log, "log"), (UNCENSORED_NVFP4, &records, "records")] {
         let (status, response) = decide(&server(compute(file)).app(), &body(state, "")).await;
         assert_eq!((status, response["answers"]["q"]["kind"].as_str()), (200, Some(kind)), "{file}: {response}");
     }
@@ -352,6 +353,24 @@ async fn a_load_with_no_retained_slot_refuses_records_and_answers_logs() {
     check_shape(&response["answers"]["q"], "log", "none", Some(0.002994983996525924));
 }
 
+/// GitHub #1022: the NVFP4 file's records were measured over their
+/// baseline's prefix alone, as the trellis file's: a load with no retained
+/// slot refuses them before any prefill, naming the logs, and a records
+/// question that finds no baseline prefix to claim fails.
+#[tokio::test]
+async fn the_nvfp4_files_records_keep_the_retained_slot_rules_of_the_trellis_files() {
+    let refused = compute(NVFP4);
+    let server = server_with(refused.clone(), 0);
+    server.update_active(|model| *model = model.clone().with_retained_slots(0));
+    let (status, response) = decide(&server.app(), &body(&records(12), r#","kind":"records""#)).await;
+    assert_eq!((status, response["error"]["code"].as_str()), (422, Some("locate_kind_unserved")), "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains(r#"log with compression "none""#) && !message.contains("records with"), "names the logs alone: {message}");
+    assert!(refused.prefill_calls().is_empty(), "refused before any prefill");
+    let (status, response) = decide(&server_with(compute(NVFP4), 0).app(), &body(&records(12), r#","kind":"records""#)).await;
+    assert_eq!((status, response["answers"]["q"]["code"].as_str()), (200, Some("locate_prefix_lost")), "{response}");
+}
+
 /// GitHub #1012 (spec #1017's review): a records question that finds no
 /// prefix its baseline kept to claim — here an engine that keeps none, as a
 /// slot given up between the baseline and the question would leave it —
@@ -404,6 +423,14 @@ async fn a_field_moves_its_files_cut_or_length_and_does_nothing_where_the_file_h
     check_shape(answer, "log", "none", Some(1.0));
     assert_eq!(answer["segment"], JsonValue::Null, "a cut of 1 names nothing: {answer}");
 
+    // GitHub #1022: the NVFP4 file's records read `found` apart; a cut of 1
+    // names nothing, the plain `choice`'s ranking kept.
+    let app = set(server(nvfp4.clone()), LocateSettings { records_count: None, ..every }).app();
+    let (status, response) = decide(&app, &body(&records(12), "")).await;
+    assert_eq!(status, 200, "{response}");
+    check_shape(&response["answers"]["q"], "records", "none", Some(1.0));
+    assert_eq!(response["answers"]["q"]["segment"], JsonValue::Null, "{response}");
+
     // The trellis file's records carry no `found`: a cut does nothing.
     let app = set(server(compute(TRELLIS)), LocateSettings { records_count: None, ..every }).app();
     let (status, response) = decide(&app, &body(&records(12), "")).await;
@@ -438,6 +465,8 @@ fn the_start_event_names_each_kinds_route() {
     assert_eq!(route_summary(trellis.routes.folded_log), "shortlist found=picked cut=0.02763479397457661 segments=30000");
     assert_eq!(route_summary(trellis.routes.records), "shortlist found=none segments=3300");
     assert_eq!(route_summary(trellis.routes.prose), "refused");
+    let nvfp4 = ignis_core::locate::calibration(hash(NVFP4)).expect("calibrated");
+    assert_eq!(route_summary(nvfp4.routes.records), "shortlist found=undetermined_apart cut=0.11007376298083899 segments=3300");
     let the_27b = ignis_core::locate::calibration(ignis_core::locate::calibrated_artifacts().next().unwrap()).unwrap();
     assert_eq!(route_summary(the_27b.routes.prose), "shortlist found=none_option cut=0.5");
 }

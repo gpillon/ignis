@@ -984,8 +984,8 @@ prefill, each by its code
 ([a locate on Qwen4-35B-A3B](api/decide.md#a-locate-on-qwen4-35b-a3b)):
 
 - **`locate_kind_unserved`**: the kind, as named or as `auto` read it, is
-  not served on this file (prose on every file, records on the NVFP4 file,
-  records on a load with `--reuse-retained-host 0`). The message names the
+  not served on this file (prose on every file, a log on the uncensored
+  trellis file, records on a load with `--reuse-retained-host 0`). The message names the
   kinds served and their lengths. For a short log `auto` may read as prose,
   name `"kind": "log"`.
 - **`compression_unsupported`**: the kind is served another way; the message

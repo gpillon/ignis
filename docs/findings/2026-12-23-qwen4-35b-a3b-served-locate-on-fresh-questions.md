@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's served `locate` on fresh questions: each kind its study passed, through the endpoint, held to the study's floors
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-23
 - Last verified: 2026-12-23
 - Scope: `/v1/decide` `locate` on Qwen4-35B-A3B's served trellis and NVFP4 files, RTX 5090, as GitHub #1012
@@ -13,7 +13,8 @@
     [GitHub #1019's finding](2026-12-23-qwen4-35b-a3b-locate-with-a-found-rule-measured-on-it.md); the test,
     `crates/server/tests/qwen4_locate_gpu.rs`
 - Superseded by: none
-- Summary: RTX 5090, fresh questions through the endpoint, default reuse: logs read whole and folded hold every floor on both files, trellis records too; NVFP4 records miss right by one (43/48) and short states by one (64/67).
+- Corrected by: [the NVFP4 records' second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md)
+- Summary: RTX 5090, fresh questions, default reuse: logs hold every floor on both files, trellis records too; NVFP4 records missed by one (43/48 right, 64/67 short), then held by a second arm, the plain choice picking.
 
 ## Question
 
@@ -146,6 +147,9 @@ an option to the prompt; the trellis file's records, asked the plain
   the rule that what misses is not served, they are refused on that file
   (`locate_kind_unserved`, naming its logs) from spec #1017's review on,
   although GitHub #1019's study had passed them; its finding is corrected.
+  Corrected 2026-12-23 ([the second arm](2026-12-23-qwen4-35b-a3b-nvfp4-records-picked-by-the-plain-choice.md),
+  GitHub #1022): picked by the plain `choice`, `found` read apart from it,
+  they held every floor on fresh questions of their own and are served so.
 - With the host's retained slots off every question reads its whole prompt,
   a reading under which records missed and logs held. From the same review,
   such a load refuses a `locate` over records before any prefill and answers
