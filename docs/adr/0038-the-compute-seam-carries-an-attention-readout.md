@@ -28,6 +28,13 @@ to read, and exactly that comes back.
   image finds that image's keys in the cache, written by an earlier request, so the scores cannot come from a copy
   taken at write time. The kernels are ours, not vendored, and the readout's room comes from the prefill chunk's own
   scratch, reserved by the load's plan, an image's only on a vision load (a text span's room is ADR 0041's).
+- **Qwen4-35B-A3B's program carries the same readout, on the same fields and in the same shape.** Past
+  `dense_threshold()` visible keys its attention reads only the keys its indexer lists for the row, so the readout
+  scores those and no other: a key the indexer did not list carries no mass, `-inf` in a row, never a peak, and as a
+  neighbour absent, as off the grid. No second pass runs over the span, which is what the pointing study measured
+  ([finding](../findings/2026-12-22-qwen4-35b-a3bs-attention-heads-held-to-the-27bs-pointing-bars.md)). Its room is
+  bounded by the indexer's list, not by the span, and taken from the layer's own scratch: no line in the plan, and a
+  scratch without that room leaves the readout unread. Flash-Next's program refuses one.
 - **A read the leaf cannot make is a failed question, never a wrong point and never a partial set.** The small-T
   route materializes no keys, and a span past the history has none: the leaf then reports the readout unread,
   the prefill itself stands, and the scheduler ends that request with an error. The readout is read only when every
@@ -69,6 +76,8 @@ to read, and exactly that comes back.
   beside the head.
 - **An exact copy of the head's KV head**: worth a few scenes over the consumed keys, and rejected for now: it
   exists only for keys the request itself wrote, so it breaks exactly where a fan-out shares an image's prefix.
+- **On Qwen4-35B-A3B, score every key of the span, the indexer's or not**: a second pass over the span, its cost
+  growing with the span, for keys the attention gave no weight; the pointing study read the same verdict both ways.
 - **Copy every head's row and reduce on the host**: megabytes across the seam for a few hundred bytes of answer,
   and each layer's keys read once per head where one fused launch per armed layer reads them once.
 - **Launch the one-head kernel once per head**: no new kernel, and several times the fused launch's cost, which is

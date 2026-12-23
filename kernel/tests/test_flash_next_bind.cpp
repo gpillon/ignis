@@ -1345,8 +1345,9 @@ int main() {
     readouts.size = sizeof(readouts);
     readouts.attention_text_max_keys = 4096;
     const std::string refused = plan(&readouts);
-    check(refused.find("Qwen3.8-Flash-Next has no attention readouts") != std::string::npos,
-          "the attention readouts on a Flash-Next load are refused by name: got \"" + refused + "\"");
+    check(refused.find("attention_text_max_keys is the 27B's: the Flash-Next program's attention readout reserves no "
+                       "room at load") != std::string::npos,
+          "a text readout's room on a Flash-Next program's load is refused by name: got \"" + refused + "\"");
     // GitHub #335: the prompt attention's precision is the 27B's; Flash-Next's QSA has no band.
     ignis_model_load_options fp16{};
     fp16.size = sizeof(fp16);

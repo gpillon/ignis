@@ -1,0 +1,445 @@
+{
+ "anchor": [
+  19,
+  4
+ ],
+ "heads": [
+  [
+   15,
+   1
+  ],
+  [
+   15,
+   3
+  ],
+  [
+   15,
+   4
+  ],
+  [
+   15,
+   5
+  ],
+  [
+   15,
+   9
+  ],
+  [
+   15,
+   10
+  ],
+  [
+   19,
+   4
+  ],
+  [
+   19,
+   10
+  ],
+  [
+   19,
+   12
+  ],
+  [
+   19,
+   13
+  ],
+  [
+   19,
+   14
+  ],
+  [
+   19,
+   15
+  ],
+  [
+   23,
+   0
+  ],
+  [
+   23,
+   1
+  ],
+  [
+   23,
+   2
+  ],
+  [
+   23,
+   3
+  ],
+  [
+   23,
+   4
+  ],
+  [
+   23,
+   5
+  ],
+  [
+   23,
+   6
+  ],
+  [
+   23,
+   7
+  ],
+  [
+   23,
+   8
+  ],
+  [
+   23,
+   9
+  ],
+  [
+   23,
+   10
+  ],
+  [
+   23,
+   13
+  ],
+  [
+   23,
+   14
+  ],
+  [
+   23,
+   15
+  ],
+  [
+   27,
+   0
+  ],
+  [
+   27,
+   1
+  ],
+  [
+   27,
+   2
+  ],
+  [
+   27,
+   3
+  ],
+  [
+   27,
+   4
+  ],
+  [
+   27,
+   5
+  ],
+  [
+   27,
+   6
+  ],
+  [
+   27,
+   7
+  ],
+  [
+   27,
+   8
+  ],
+  [
+   27,
+   9
+  ],
+  [
+   27,
+   10
+  ],
+  [
+   27,
+   11
+  ],
+  [
+   27,
+   12
+  ],
+  [
+   27,
+   13
+  ],
+  [
+   27,
+   14
+  ],
+  [
+   27,
+   15
+  ],
+  [
+   31,
+   0
+  ],
+  [
+   31,
+   1
+  ],
+  [
+   31,
+   2
+  ],
+  [
+   31,
+   3
+  ],
+  [
+   31,
+   4
+  ],
+  [
+   31,
+   5
+  ],
+  [
+   31,
+   6
+  ],
+  [
+   31,
+   7
+  ],
+  [
+   31,
+   9
+  ],
+  [
+   31,
+   10
+  ],
+  [
+   31,
+   11
+  ],
+  [
+   31,
+   13
+  ],
+  [
+   31,
+   14
+  ],
+  [
+   31,
+   15
+  ],
+  [
+   35,
+   1
+  ],
+  [
+   35,
+   5
+  ],
+  [
+   35,
+   7
+  ],
+  [
+   35,
+   8
+  ]
+ ],
+ "fallback_cells": {
+  "128x128": [
+   0,
+   127,
+   16383
+  ],
+  "96x96": [
+   0,
+   1,
+   95,
+   9215
+  ],
+  "80x80": [
+   0,
+   1,
+   79,
+   6399
+  ],
+  "64x64": [
+   0,
+   1,
+   63,
+   4095
+  ],
+  "48x48": [
+   0,
+   1,
+   40,
+   47,
+   2303
+  ],
+  "40x40": [
+   0,
+   1,
+   33,
+   39,
+   1599
+  ]
+ },
+ "fallback_default": "the first and the last image cell on any grid not listed",
+ "artifact": "qwen4_35b_a3b.ignis",
+ "artifact_content_hash": "c6e645474d9e5c20c127cb497c43d70dab47ae5211752297b6546be683d40508",
+ "served": {
+  "point": {
+   "default_cells": 6400,
+   "named_cells": 6400,
+   "largest_cells": 16384
+  },
+  "box": null
+ },
+ "rule": {
+  "min_layer": 3,
+  "min_selectivity": 0.7,
+  "min_mass": 0.3,
+  "fallback_share": 0.05
+ },
+ "spec": "GitHub #1018",
+ "selected_on": {
+  "buttons": [
+   ".scratch/1018/features/trellis/C4096B-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C3072B-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C2560B-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C2048B-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C1536B-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C1280B-qwen4-served-hq.npz"
+  ],
+  "rects": [
+   ".scratch/1018/features/trellis/C4096R-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C3072R-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C2560R-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C2048R-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C1536R-qwen4-served-hq.npz",
+   ".scratch/1018/features/trellis/C1280R-qwen4-served-hq.npz"
+  ],
+  "reading": "read",
+  "note": "calibration scenes C<side>B (120 buttons), C<side>R (60 rectangles), C<side>K (blank priors) at 1,280 to 4,096 px pooled, seeds 2026122318NN; layers are backbone layers (attention ordinal (layer - 3) / 4), heads query heads 0..15"
+ },
+ "held_out": {
+  "head_picks": [
+   "L19.h4",
+   "L19.h4",
+   "L19.h5",
+   "L19.h4",
+   "L19.h4"
+  ],
+  "head_held_out_hits": 531,
+  "buttons": 720,
+  "set_folds": [
+   {
+    "fold": 0,
+    "anchor": "L19.h4",
+    "params": [
+     3,
+     0.8,
+     0.3
+    ],
+    "heads": 56,
+    "held_out_hits": 388
+   },
+   {
+    "fold": 1,
+    "anchor": "L19.h4",
+    "params": [
+     3,
+     0.7,
+     0.3
+    ],
+    "heads": 61,
+    "held_out_hits": 380
+   },
+   {
+    "fold": 2,
+    "anchor": "L19.h5",
+    "params": [
+     3,
+     0.7,
+     0.3
+    ],
+    "heads": 62,
+    "held_out_hits": 390
+   },
+   {
+    "fold": 3,
+    "anchor": "L19.h4",
+    "params": [
+     3,
+     0.7,
+     0.3
+    ],
+    "heads": 58,
+    "held_out_hits": 384
+   },
+   {
+    "fold": 4,
+    "anchor": "L19.h4",
+    "params": [
+     3,
+     0.7,
+     0.3
+    ],
+    "heads": 58,
+    "held_out_hits": 386
+   }
+  ],
+  "set_held_out_hits": 1928,
+  "set_held_out_of": 2160,
+  "by_grid": {
+   "128x128": {
+    "side": 4096,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 95,
+    "set_held_out_hits": 341,
+    "set_held_out_of": 360
+   },
+   "96x96": {
+    "side": 3072,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 103,
+    "set_held_out_hits": 341,
+    "set_held_out_of": 360
+   },
+   "80x80": {
+    "side": 2560,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 100,
+    "set_held_out_hits": 332,
+    "set_held_out_of": 360
+   },
+   "64x64": {
+    "side": 2048,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 80,
+    "set_held_out_hits": 333,
+    "set_held_out_of": 360
+   },
+   "48x48": {
+    "side": 1536,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 76,
+    "set_held_out_hits": 294,
+    "set_held_out_of": 360
+   },
+   "40x40": {
+    "side": 1280,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 77,
+    "set_held_out_hits": 287,
+    "set_held_out_of": 360
+   }
+  }
+ }
+}

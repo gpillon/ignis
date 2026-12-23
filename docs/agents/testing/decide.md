@@ -46,6 +46,17 @@ the `.json` (`score.py` and `engine_score.py` read it), one dump per
 reading. All three are profile-`exempt`: run them by hand under the lock,
 `make gpu-run CMD='cargo test -p <crate> --features cuda,attn-tap --test <file> -- --ignored --nocapture'`.
 
+The served readout of this program (GitHub #1020, ADR 0038) is held to that
+tap by `crates/runtime/tests/qwen4_attention_readout_gpu.rs` (`cuda`,
+`attn-tap`, profile-`exempt` too), through `RuntimeCompute` over
+`FlashNextLeaf`: under BF16 and hq-e8-2b, on a text and an image below and
+past 2,051 keys, the pointing head's scores and a set's rows are the tap's
+`read` reading bit for bit, a set's peaks and neighbours its argmax, and the
+logits the same bits as a prefill with no readout; under hq-e8-2b it also
+fails a span past the query while the prefill stands, refuses a head the
+model does not have, and prints the readout's cost. Its doc comment has the
+build and the run under the lock.
+
 The `locate` calibration of this model (GitHub #992) dumps the copy scaffold
 and its twin alone (`IGNIS_LOCATE_VARIANTS=s2,s2-na`, parsed by
 `support/locate.rs::variants_named`, held by `server_cpu`'s
@@ -76,6 +87,10 @@ reasoning (`IGNIS_POINT_REASONING=low|high|xhigh`, closed at
 parts (`IGNIS_POINT_SKIP` with `IGNIS_POINT_LIMIT`); its load is sized as the
 served one, so a 4,096 px image encodes. The harness asserts what each knob
 renders (the effort line, the open `<think>`, the reasoning's close).
+The sizes study (GitHub #1018) writes the `read` dump alone
+(`IGNIS_POINT_READINGS=read`) and dumps any file of this model
+(`IGNIS_POINT_ARTIFACT=<path>`, an uncensored one among them); every dump
+names its file's content hash.
 `tools/pointing-scenes/calibrate.py` reads the dumps, with its own test
 `test_calibrate.py`; the procedure, step by step, is in
 `tools/pointing-scenes/README.md`.

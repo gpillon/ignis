@@ -499,7 +499,7 @@ fn leaf_error(context: &str, message: String) -> i32 {
 
 /// An [`AttentionRead`]'s buffers as the step ABI's readout, and the flag
 /// the leaf's answer goes into.
-fn step_readout(read: &mut AttentionRead) -> (step::AttentionReadout<'_>, &mut bool) {
+pub(crate) fn step_readout(read: &mut AttentionRead) -> (step::AttentionReadout<'_>, &mut bool) {
     let AttentionRead { query, scores, set_argmax, set_peak, set_neighbours, set_rows, read } = read;
     (
         step::AttentionReadout {

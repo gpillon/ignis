@@ -247,7 +247,12 @@ struct ignis_prefill_options {
    * 1 when every score was written from those keys and to 0 when the keys
    * were not there to read (a small-T route, which materializes none; a span
    * past the history) -- the prefill itself still succeeds, and the caller fails the
-   * question rather than answering from any other copy of the keys. */
+   * question rather than answering from any other copy of the keys. GitHub
+   * #1020 (ADR 0038): Qwen4-35B-A3B's program reads the same fields, its
+   * "GQA layer" the ordinal among its attention layers; past 2,051 visible
+   * keys a key the row's indexer did not list reads -inf, never a peak, and
+   * -inf as a neighbour (kernel/src/flash_next/attention_readout.h).
+   * Flash-Next's program refuses a readout. */
   int32_t attention_gqa_ordinal;
   int32_t attention_query_head;
   int64_t attention_key_begin;

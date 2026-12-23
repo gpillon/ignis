@@ -14,9 +14,12 @@ and not a new study.
 | `c5_score.py` | The region rule, the argmax reading and the cross-validation `engine_score.py` imports (first written for the PyTorch vehicle's maps). Needs NumPy. |
 | `rectangles.py` | Large coloured rectangles among one to three distractors of other colours, asked for by colour -- the regime where an object's corner and its centre are different image tokens (spec 14). `--blank` writes five blank priors instead (grey, black, white, noise, gradient) for the fallback cells. Deterministic per `--seed`; sizes scale with `--side`. |
 | `ensemble_score.py` | Spec 14's head set: `select` chooses it (and the fallback cells) from harness dumps; `score` reads every scene with the anchored ensemble beside the anchor alone and the chain; `golden` writes the golden cases `crates/core/tests/fixtures/anchored_reading.json` holds the host rule to. Its `read_anchored` is the reading rule the server ships (`ignis_core::pointing::read_anchored`) — spec 14's, reading inside the image cell and with spec 15's allowance. Needs NumPy. |
-| `calibrate.py` | The calibration of a file's pointing head and head set, for Qwen4-35B-A3B's harness dumps (GitHub #993): each dump part reduced to compact features, then the fallback cells, the head and the set's thresholds chosen by cross-validation, and fresh scenes read against the bars written before the run. See "Calibrating Qwen4-35B-A3B's heads" below. Needs NumPy. |
-| `test_calibrate.py` | `calibrate.py` on synthetic dumps of Qwen4-35B-A3B's geometry with a planted head and set (`python tools/pointing-scenes/test_calibrate.py`). |
+| `calibrate.py` | The calibration of a file's pointing head and head set, for Qwen4-35B-A3B's harness dumps (GitHub #993, #1018): each dump part reduced to compact features, then the fallback cells of each grid, one head and one set's thresholds chosen by cross-validation on the calibration scenes of every size pooled, fresh scenes read against the bars written before the run (the head box in the `point`'s own pass among them), and a file's served size by its ladder. See "Calibrating Qwen4-35B-A3B's heads" below. Needs NumPy. |
+| `test_calibrate.py` | `calibrate.py` on synthetic dumps of Qwen4-35B-A3B's geometry with a planted head and set, on one grid and on two pooled, and the rules of GitHub #1018 (`python tools/pointing-scenes/test_calibrate.py`). |
 | `pointing-heads-4bdc7b13.json` | The head set chosen for the served NVFP4 27B (content hash `4bdc7b13...6542513`): anchor L39.h10, 96 heads over L31-L63, the fallback cells measured on the 32x32 and 128x128 grids. `ensemble_score.py select` reproduces it from the dumps named inside; it is compiled into `crates/core/src/pointing.rs` (`SERVED_NVFP4_27B_SET`). |
+| `pointing-heads-qwen4-c6e64547.json` | The calibration chosen for Qwen4-35B-A3B's trellis file (content hash `c6e64547...683d40508`) by GitHub #1018: pointing head L19.h4, 60 heads, the fallback cells of the six grids from 40x40 to 128x128, the `point` served from 6,400 image cells, no `box`, the held-out counts by grid. `calibrate.py choose` chooses it from the study's features and `calibrate.py record` writes it. |
+| `pointing-heads-qwen4-a090c014.json` | The same for its NVFP4 file (content hash `a090c014...b8b957e5`): pointing head L15.h3, 45 heads, the `point` from 4,096 cells. |
+| `pointing-heads-qwen4-c05fa615.json` | The trellis file's calibration recorded for its uncensored counterpart (content hash `c05fa615...f834654e`), which passed with it from 6,400 cells. |
 | `bench_readout.cu` | Microbenchmark of the attention readout for spec 14: the engine's single-head kernel, the same kernel launched once per head, and a fused per-layer kernel with the per-head argmax on the device (the prototype spec 14's kernel decision comes from). Standalone `nvcc -O3 -arch=sm_120a`. |
 
 ## The sets, and what each was for
@@ -149,92 +152,147 @@ on both of its files:
 | QF3 | `scenes.py --varied --side 4096 --seed 2026122213 --n 120` | fresh: buttons, 4,096 px — used once |
 | QF4 | `rectangles.py --side 4096 --seed 2026122214 --n 60` | fresh: rectangles, 4,096 px — used once |
 
+## Qwen4-35B-A3B's sets by size (GitHub #1018)
+
+Spent by the study of from what image size Qwen4-35B-A3B's heads beat its
+digit chain
+(`docs/findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md`),
+on its two standard files, the fresh sets read once on each down to the size
+the file's ladder ended at and again on the two uncensored files from their
+standard file's served size up; the commands, in full, are in that finding.
+`s` is the side in px.
+
+| Set | Command | Role |
+|---|---|---|
+| C`s`B | `scenes.py --varied --side s --seed 2026122318NN --n 120` | calibration: buttons |
+| C`s`R | `rectangles.py --side s --seed 2026122318NN --n 60` | calibration: rectangles |
+| C`s`K | `rectangles.py --blank --side s --seed 2026122318NN` | calibration: blank priors |
+| F`s`B | `scenes.py --varied --side s --seed 2026122318NN --n 240` | fresh: buttons -- used once |
+| F`s`R | `rectangles.py --side s --seed 2026122318NN --n 240` | fresh: rectangles -- used once |
+
+At 1,280, 1,536, 2,048, 2,560, 3,072 and 4,096 px; `NN` is 01 to 18 for the
+calibration sets (three a size, 1,280 px first) and 31 to 42 for the fresh
+ones (two a size).
+
 ## Calibrating Qwen4-35B-A3B's heads (a new file)
 
-The procedure GitHub #993 ran on both of Qwen4-35B-A3B's files, written so a
-new file (its own content hash) goes through it as a run and not a study.
-Everything on the card goes through the GPU lock (`docs/agents/testing.md`);
-paths are absolute, because the harness runs from `crates/server`. The
-harness loads `ignis_core::flash_next::qwen4_test_artifact()`: the trellis
-file in `IGNIS_QWEN4_DIR`, or under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the
-NVFP4 file in `IGNIS_QWEN4_NVFP4_DIR`. On the RTX 5090 a 1,024 px question
-takes about 0.3 s, a 4,096 px scene about 5 s for its first question (the
-image's encode) and 1.6 s for a second, a load about 25 s, and a reasoned
-question 2 to 17 s; hold the card at most about 20 minutes a run
-(`IGNIS_POINT_SKIP`, `IGNIS_POINT_LIMIT`).
+The procedure GitHub #1018 ran on both of Qwen4-35B-A3B's standard files (and
+#993 at two sizes before it), written so that a new file (its own content
+hash) goes through it as a run and not a study: its pointing head, its head
+set, each grid's fallback cells, and the image size from which it serves a
+`point` and a `box` from its heads. Everything on the card goes through the
+GPU lock (`docs/agents/testing.md`); paths are absolute. On the RTX 5090 a
+`point` question takes 0.39 s at 1,280 px, 0.81 s at 2,048 px, 2.3 s at
+3,072 px and 4.9 s at 4,096 px (the image's encode in it), a `box` question
+beside it 0.6 to 1.6 s more, a set's load about 30 s: a file's calibration
+sets hold the card about 50 minutes, its fresh sets about 2.5 hours if every
+size is read. Hold it about 30 minutes a run.
 
-1. **Scenes**, with seeds no earlier calibration used, under `.scratch/`:
-   buttons, rectangles and blank priors at each size the load serves, for
-   calibration, and the same makers again for fresh acceptance sets:
+1. **Scenes**, with seeds no earlier calibration used, under `.scratch/`, at
+   each size the heads may serve from (#1018: 1,280, 1,536, 2,048, 2,560, 3,072
+   and 4,096 px): for calibration 120 buttons, 60 rectangles and the blank
+   priors, and for the fresh acceptance sets 240 buttons and 240 rectangles:
 
    ```text
-   python tools/pointing-scenes/scenes.py --varied --seed <s1> --n 240 --out <dir>/C1
-   python tools/pointing-scenes/rectangles.py --seed <s2> --n 120 --out <dir>/C2
-   python tools/pointing-scenes/rectangles.py --blank --seed <s3> --out <dir>/C3
-   python tools/pointing-scenes/scenes.py --varied --side 4096 --seed <s4> --n 60 --out <dir>/C4
-   python tools/pointing-scenes/rectangles.py --side 4096 --seed <s5> --n 30 --out <dir>/C5
-   python tools/pointing-scenes/rectangles.py --blank --side 4096 --seed <s6> --out <dir>/C6
+   python tools/pointing-scenes/scenes.py --varied --side <s> --seed <c1> --n 120 --out <dir>/C<s>B
+   python tools/pointing-scenes/rectangles.py --side <s> --seed <c2> --n 60 --out <dir>/C<s>R
+   python tools/pointing-scenes/rectangles.py --blank --side <s> --seed <c3> --out <dir>/C<s>K
+   python tools/pointing-scenes/scenes.py --varied --side <s> --seed <f1> --n 240 --out <dir>/F<s>B
+   python tools/pointing-scenes/rectangles.py --side <s> --seed <f2> --n 240 --out <dir>/F<s>R
    ```
 
 2. **Write the bars down** (a finding's pre-registration) and commit them
-   before any run that produces a figure. `calibrate.py`'s `FLOORS` are the
-   27B's.
-3. **Dump every head**, each set, on the file (the calibration sets ask the
-   `point` question; the fresh sets `IGNIS_POINT_KINDS=point,box`, and with
-   `IGNIS_POINT_REASONING=low` the heads after a reasoning):
+   before any dump. `calibrate.py`'s `FLOORS` and `floors_at` are the 27B's
+   floors at 1,024 and 4,096 px and, between, the higher of the two rates;
+   `verdict` is the rule (beat the chain: at least its count on each set and
+   more over both); `ladder` is the served size.
+3. **Build the harness once**, outside the lock:
+   `CARGO_BUILD_JOBS=6 cargo test -p ignis-server --features cuda,attn-tap --test qwen4_attention_head_point_gpu --no-run`.
+4. **Dump the calibration sets**, every size, the `point` question, on the
+   file:
 
    ```text
-   make gpu-run CMD='IGNIS_POINT_SCENES=<abs set dir> IGNIS_POINT_OUT=<abs out dir> \
-     cargo test -p ignis-server --features cuda,attn-tap --test qwen4_attention_head_point_gpu \
-     -- --ignored --nocapture'
+   make gpu-run CMD='IGNIS_GPU_PROFILE=1 IGNIS_POINT_READINGS=read \
+     IGNIS_POINT_ARTIFACT=<abs file> IGNIS_TEST_QWEN4_EXPERTS=<trellis|nvfp4> \
+     IGNIS_POINT_SCENES=<abs set dir> IGNIS_POINT_OUT=<abs out dir> \
+     target/x86_64-pc-windows-msvc/debug/deps/qwen4_attention_head_point_gpu-<hash>.exe \
+     --ignored --nocapture --test-threads=1'
    ```
 
-   A 4,096 px scene's dump is about 5 MB a reading and question.
-4. **Reduce each dump to features** as soon as it is written, then delete its
-   `.bin`. At 1,024 px the `-every` dump is the same bits as the other (below
-   2,051 keys), so one is reduced; at 4,096 px both are, and calibrated apart:
+   One hold may run several sets in turn, one such command after another;
+   hold the card about 30 minutes at most (`IGNIS_POINT_SKIP`,
+   `IGNIS_POINT_LIMIT` split a set). A dump's `.json` names the file's
+   content hash.
+5. **Reduce each dump to features** as soon as it is written, then delete its
+   `.bin` (a 4,096 px scene's is about 5 MB); a `box` question's dump is read
+   for its chain alone:
 
    ```text
    python tools/pointing-scenes/calibrate.py features <dump.json> <set dir> --out <f.npz>
+   python tools/pointing-scenes/calibrate.py features <box dump.json> <set dir> --out <f.npz> --chain-only
    ```
 
-5. **Fallback cells**, per grid and reading, from the blank priors:
+6. **Fallback cells**, each grid from its own blank priors:
 
    ```text
-   python tools/pointing-scenes/calibrate.py fallback <C3 f.npz> --out fallback-1024.json
+   python tools/pointing-scenes/calibrate.py fallback <C<s>K f.npz for every s> --out fallback.json
    ```
 
-6. **Choose the pointing head and the head set** by cross-validation, per
-   size and reading:
+7. **One pointing head and one head set over every size pooled**, by
+   cross-validation; it prints the head each fold picks, the set's
+   thresholds and the held-out hits, pooled and for each grid:
 
    ```text
-   python tools/pointing-scenes/calibrate.py choose --buttons <C1 f.npz> --rects <C2 f.npz> \
-     --fallback fallback-1024.json --out heads-1024.json
+   python tools/pointing-scenes/calibrate.py choose --buttons <C<s>B f.npz for every s> \
+     --rects <C<s>R f.npz for every s> --fallback fallback.json --out heads.json
    ```
 
-   It prints the head each fold picks and its held-out hits, the set's
-   thresholds and its held-out point and box hits, and writes the head, the
-   set, the fallback cells and the 27B's rule at this model's depth beside
-   them.
-7. **Read the fresh sets once** against the bars; the verdict is printed by
-   the rule written before the run:
+8. **Read the fresh sets, the largest size first**: dump F`s`B and F`s`R with
+   `IGNIS_POINT_KINDS=point,box` (the `box` question only while the box's
+   ladder runs: it gives the chain's box), reduce them (step 5), read them
+   once, then the file's ladder says each reading's verdict by size, its
+   served size with no `method` and by name, and the size to dump next, or
+   that its ladder ended at its first miss:
 
    ```text
-   python tools/pointing-scenes/calibrate.py read --heads heads-1024.json --set <name> \
-     --points <F1 f.npz> <F2 f.npz> --boxes <F1 box f.npz> <F2 box f.npz> --out <read.json>
+   python tools/pointing-scenes/calibrate.py read --heads heads.json --set <file>-<s> --box-from point \
+     --readings set-point,pass-box --points <F<s>B f.npz> <F<s>R f.npz> \
+     --boxes <F<s>B box f.npz> <F<s>R box f.npz> --out <file>-<s>.json
+   python tools/pointing-scenes/calibrate.py ladder <every <file>-<s>.json> --out <file>-ladder.json
    ```
 
-8. **After a reasoning** (GitHub #1003): dump the scenes the head and the set
-   passed on again with `IGNIS_POINT_REASONING=<the template's default
-   effort>` (step 3), read them as in step 7 against the floors they passed
-   on, written before the run, and keep the point's and the head box's
-   verdicts apart, as `docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md`
-   did for the 27B.
-9. **Record** a passing head and set for the file's content hash where the
-   server reads its calibration (GitHub #1011), with `point_after_reasoning`
-   and `box_after_reasoning` (`crates/core/src/pointing.rs`'s `Calibration`)
-   set from step 8, `false` without it; a load with none keeps the digit
-   chain.
+9. **A variant of a calibrated file** (an uncensored one): step 8 alone, with
+   its standard file's `heads.json`, at each size from that file's served size
+   up and for the readings it passed, a verdict at each. Its own ladder over
+   those verdicts gives its served size by the same rule (the smallest size
+   from which it and every larger size pass), never below its standard
+   file's; where it passes nothing, it keeps the chain.
+10. **After a reasoning** (GitHub #1003): dump the scenes the head and the set
+    passed on again with `IGNIS_POINT_REASONING=<the template's default
+    effort>` (step 8), read them against the floors they passed on, written
+    before the run, and keep the point's and the head box's verdicts apart,
+    as `docs/findings/2026-12-22-the-27b-heads-after-a-reasoning.md` did for
+    the 27B. #993 found Qwen4-35B-A3B's heads miss after one; #1018 did not
+    ask again.
+11. **Record** a passing calibration for the file's content hash, beside the
+    others here, where the server reads it (GitHub #1011):
+
+    ```text
+    python tools/pointing-scenes/calibrate.py record --heads heads.json --ladder <file>-ladder.json \
+      --spec "GitHub #<n>" --note "<the calibration scenes>" --out pointing-heads-qwen4-<hash8>.json
+    ```
+
+    (for a variant, its own ladder with `--content-hash <its hash>
+    --artifact <its file name>`). The record holds the pointing head
+    (`anchor`, `[backbone layer, query head]`), the set (`heads`), each
+    grid's fallback cells (`fallback_cells`, `"<rows>x<cols>"` to row-major
+    cells, the first and the last always among them), the file's
+    `artifact_content_hash`, the served sizes (`served.point`,
+    `served.box`: `default_cells` with no `method`, `named_cells` by name,
+    `largest_cells` measured, or `null` where nothing passed; an image cell
+    is 32 px, so a side of `s` px is `(s / 32)` squared cells), the
+    thresholds (`rule`) and the held-out counts (`held_out`, with
+    `by_grid`). A load with no record keeps the digit chain.
 
 Note that the 27B serves a head `box` read in the `point`'s pass (the
 question is put under `point_system` and `{"x":`, `decide.rs`
