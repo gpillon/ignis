@@ -516,6 +516,22 @@ config_group! {
         /// 1 whatever it says.
         decision_temperature: Decimal = super::DEFAULT_DECISION_TEMPERATURE_MILLI, decimal(0.1, 10.0), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
+        /// The image size, in image cells (merged image tokens: a 2,560 px
+        /// square is 6,400), from which `/v1/decide` reads a `point` off the
+        /// loaded file's attention heads, by default and by `"method":
+        /// "head"`; on a smaller image the digit chain answers, and a `point`
+        /// asked of the heads is refused. Unset, the file's calibrated size:
+        /// on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4
+        /// file, 6,400 for each uncensored file, up to 16,384, the largest
+        /// image measured; the 27B's heads answer every image. A file with
+        /// no calibrated heads ignores it.
+        point_head_cells: Opt<ImageCells> = None, at_least(1), VISION_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The same for a `box` read off the heads, in the `point`'s pass.
+        /// Unset, the file's calibrated size: no Qwen4-35B-A3B file serves
+        /// one, its head box having missed its floors, so set it serves an
+        /// unmeasured box from that size; the 27B's answers every image by
+        /// `"method": "head"`. A file with no calibrated heads ignores it.
+        box_head_cells: Opt<ImageCells> = None, at_least(1), VISION_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether structured output describes a `json_schema` request's
         /// schema to the model, in a block after the conversation where the
         /// assistant's turn opens (ADR 0089): a model that has not read the

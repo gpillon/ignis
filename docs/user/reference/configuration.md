@@ -508,6 +508,36 @@ The reasoning tokens a request may spend before the model's close is forced; `of
 
 The temperature `/v1/decide` reads this model's answers at: every probability a decision reports — its options' shares, its confidence, a number's digits and their uncertainty — comes from the logits divided by it. Above 1 softens a model too sure of its answers, below 1 sharpens one; a winner never changes. 1 is the model's own, to the last digit. A `locate` reads its candidates at 1 whatever it says.
 
+### `model.point_head_cells`
+
+| | |
+|---|---|
+| Flag | `--model-point-head-cells` |
+| Env var | `IGNIS_MODEL_POINT_HEAD_CELLS` |
+| Kind | `image-cells` |
+| Default | `unset` |
+| Rule | >= 1 |
+| Models | Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38-model-point-head-cells`, `--qwen38flashnext-model-point-head-cells`, `--qwen435ba3b-model-point-head-cells` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The image size, in image cells (merged image tokens: a 2,560 px square is 6,400), from which `/v1/decide` reads a `point` off the loaded file's attention heads, by default and by `"method": "head"`; on a smaller image the digit chain answers, and a `point` asked of the heads is refused. Unset, the file's calibrated size: on Qwen4-35B-A3B 6,400 for its trellis file, 4,096 for its NVFP4 file, 6,400 for each uncensored file, up to 16,384, the largest image measured; the 27B's heads answer every image. A file with no calibrated heads ignores it.
+
+### `model.box_head_cells`
+
+| | |
+|---|---|
+| Flag | `--model-box-head-cells` |
+| Env var | `IGNIS_MODEL_BOX_HEAD_CELLS` |
+| Kind | `image-cells` |
+| Default | `unset` |
+| Rule | >= 1 |
+| Models | Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38-model-box-head-cells`, `--qwen38flashnext-model-box-head-cells`, `--qwen435ba3b-model-box-head-cells` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The same for a `box` read off the heads, in the `point`'s pass. Unset, the file's calibrated size: no Qwen4-35B-A3B file serves one, its head box having missed its floors, so set it serves an unmeasured box from that size; the 27B's answers every image by `"method": "head"`. A file with no calibrated heads ignores it.
+
 ### `model.describe_schema`
 
 | | |

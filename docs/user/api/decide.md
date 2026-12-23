@@ -37,9 +37,12 @@ from a permitted set of at most 32 tokens, and a set the leaf cannot honour is
 refused, never truncated, since a constraint silently narrowed is a wrong
 answer that looks like a right one. `number` reads a number digit by digit into
 a field of fixed width, and `point` and `box` two or four of those; a `point`
-is a digit chain only when asked for with `"method": "chain"` or on a load with
-no calibrated pointing head, and a `box` may be asked for with
-`"method": "head"` instead. `scalar` adds the closing brace to the alphabet, so
+is a digit chain only when asked for with `"method": "chain"`, on a load with
+no calibrated pointing head, or, from 0.12.2, on an image under the size a
+file's heads answer from
+([Qwen4-35B-A3B's](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box`
+may be asked for with `"method": "head"` instead where a file's head box was
+admitted. `scalar` adds the closing brace to the alphabet, so
 a number that is complete closes its own object instead of filling a field, and
 its `digits` is a maximum. Its sign is the minus a model writes
 after the answer's forced opening `{"value":`, a space and a `-`, wherever the
@@ -101,15 +104,17 @@ answer.
 | Model | What it answers |
 |---|---|
 | Qwen3.8-27B | every question |
-| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image; a `locate` over logs and records ([its own](#a-locate-on-qwen4-35b-a3b)) |
-| Qwen3.8-Flash-Next, from 0.12.2 | the same as Qwen4-35B-A3B, whose program it runs, but no `locate` |
+| Qwen4-35B-A3B, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, a `point` read off its attention heads on an image of at least its file's size and by the digit chain on a smaller one ([below](#pointing-from-the-heads-on-qwen4-35b-a3b)), and a `box` by the digit chain, on a text `state` and on an image; a `locate` over logs and records ([its own](#a-locate-on-qwen4-35b-a3b)) |
+| Qwen3.8-Flash-Next, from 0.12.2 | `noul`, `choice`, `score`, `number`, `scalar`, and a `point` or `box` by the digit chain, on a text `state` and on an image |
 
 On Flash-Next no attention head is calibrated, so a `locate` is refused with
-`422 locate_uncalibrated`; on Qwen4-35B-A3B a `locate` is answered over the
-kinds each file serves ([below](#a-locate-on-qwen4-35b-a3b)). On both, a `point` or `box`
-asked with `"method": "head"` is refused with `422 pointing_head_unavailable`; a `point`
-with no `method` is answered by the digit chain, a prefill and a round per
-token after the first.
+`422 locate_uncalibrated` and a `point` or `box` asked with
+`"method": "head"` with `422 pointing_head_unavailable`; a `point` with no
+`method` is answered by the digit chain, a prefill and a round per token
+after the first. On Qwen4-35B-A3B a `locate` is answered over the kinds each
+file serves ([below](#a-locate-on-qwen4-35b-a3b)), a `box` asked of the heads
+is refused `pointing_head_unavailable`, and its heads answer a `point` from
+the size its file was measured to pass at.
 0.12.1 answers `model_unsupported` to every decision on these two models.
 
 Each model's answers are its own. On the 144 authored decisions the 27B
@@ -125,6 +130,74 @@ read, and the same answers with its MTP head as without; a decision takes
 about 0.8 s on the same card, and a `point` on a 4,096 px image about 9 s
 ([its measurement](../../findings/2026-12-22-flash-next-answers-v1-decide.md)).
 A threshold on `confidence` tuned on one model is measured again on another.
+
+### Pointing from the heads on Qwen4-35B-A3B
+
+From 0.12.2. On an image of at least its file's **head size**, counted in
+image cells, Qwen4-35B-A3B answers a `point` with no `method` from its
+attention heads in one pass, with the 27B's answer: `"method": "head"`, the
+`region` with its `share`, and the object's `extent`. On a smaller image the
+digit chain answers, as before, and its answer says `"method": "chain"`. An
+image cell is one merged image token, 32 by 32 pixels of the image as the
+server prepares it, so a square of side `s` pixels has `(s / 32)²` cells and
+an image of any shape its own count: a 2,560 px square is 6,400.
+
+| File | A `point` from the heads | A `box` |
+|---|---|---|
+| Trellis | from 6,400 cells (a 2,560 px square) to 16,384 (4,096 px) | the digit chain |
+| NVFP4 | from 4,096 cells (2,048 px) to 16,384 | the digit chain |
+| Uncensored trellis | from 6,400 cells, the trellis file's heads | the digit chain |
+| Uncensored NVFP4 | from 6,400 cells, the NVFP4 file's heads | the digit chain |
+
+Past 16,384 cells, the largest image measured, the chain answers too. Each
+file's heads are keyed to its content hash, so a file of its own (a
+fine-tune, a requantization) answers by the chain until it is calibrated.
+`"method": "chain"` is the chain on every image. `"method": "head"` on an
+image outside the file's sizes is refused before any prefill,
+`422 image_outside_head_size`, naming the file's size and the image's cells:
+send a larger image, or ask for the chain. No file's head `box` was
+admitted, so a `box` with no `method` is the chain's on every image and one
+asked of the heads is refused `422 pointing_head_unavailable`. With a
+`reasoning_effort` the heads do not answer: a `point` with no `method` is the
+chain's, and one asked of the heads is refused
+`422 heads_uncalibrated_after_reasoning`. As on the 27B, a question the heads
+answer refuses its own `undetermined: hidden` or `answer` (`422
+undetermined_unsupported`), and the request's value and the server's pass it
+by; a `point` the chain answers takes them as any chain answer does.
+
+The sizes are the load's `model.point_head_cells` and `model.box_head_cells`
+([configuration](../reference/configuration.md#modelpoint_head_cells)),
+patchable with a reload: unset, the file's own, as in the table; set, the
+heads answer from that many cells instead, a `box` included (one that was
+never measured to pass); on a file with no calibrated heads they do nothing.
+The load says the heads and the sizes at start, on
+`ignis.decide.pointing_head` (`point_cells`, `point_largest_cells`,
+`box_cells`).
+
+The sizes were measured on 240 fresh button scenes and 240 rectangle scenes
+at each size, against the 27B's admission floors (230 of 240 buttons and
+216 of 240 rectangles inside the target) and against the model's own digit
+chain on the same scenes: the heads answer from the smallest size at which
+they cleared the floors and the chain there and at every larger size
+([the study](../../findings/2026-12-23-qwen4-35b-a3bs-pointing-heads-by-image-size.md)).
+Buttons inside, heads against the chain:
+
+| Size | Trellis | NVFP4 |
+|---|---|---|
+| 4,096 px | 230 / 213 | 235 / 210 |
+| 3,072 px | 231 / 214 | 233 / 216 |
+| 2,560 px | 237 / 209 | 234 / 210 |
+| 2,048 px | 228 / 216, under the floor | 232 / 221 |
+| 1,536 px | not read | 217 / 209, under the floor |
+
+Rectangles land inside 237 to 240 of 240 at every size read. Under the
+served sizes the heads still land inside more scenes than the chain and miss
+only the floor. Asked again through this route on scenes no study read, one
+size above each file's, the trellis file's heads landed inside 231 of 240
+buttons and 239 of 240 rectangles at 3,072 px against the chain's 209 and
+233, and the NVFP4 file's 237 and 240 at 2,560 px against 219 and 236. Their box, read in the point's pass, missed the buttons'
+floor at 4,096 px (213 and 211 of 240), though it lands inside more boxes
+than the chain's box.
 
 ## When the evidence does not settle the question
 
@@ -426,7 +499,8 @@ curl http://127.0.0.1:8000/v1/decide \
   the effort, and a `box` with no `method`, the digit chain's, reasons as
   any chain answer does. Where a load's calibration does not admit the
   heads' point either, a `point` with no `method` asked with an effort is
-  answered by the digit chain (its answer says `"method": "chain"`).
+  answered by the digit chain (its answer says `"method": "chain"`), as
+  on every Qwen4-35B-A3B file.
 - **The limit.** A reasoning still open after `decide.thinking_budget`
   tokens (`--decide-thinking-budget`, 2,048 by default, patchable live) is
   closed for the model, with the sentence and the `</think>` chat completions
@@ -465,7 +539,7 @@ context (`context_exceeded`); and an effort, on the question or by the
 request, on a `point` or `box` asked with `"method": "head"` or a `locate` by
 the vote where the loaded file's calibration does not admit its heads after a
 reasoning (`heads_uncalibrated_after_reasoning`; on the 27B a head `box` and a
-vote): ask them with
+vote, on Qwen4-35B-A3B a `point` asked of the heads): ask them with
 `"reasoning_effort": "none"`, a `point` or `box` with `"method": "chain"`, or
 a `locate` by the shortlist. Thinking turned on by
 `enable_thinking` or `chat_template_kwargs` is refused

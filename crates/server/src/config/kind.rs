@@ -199,6 +199,11 @@ count_kind!(
     Pixels: u32, "pixels", "pixel count"
 );
 count_kind!(
+    /// An image's area in image cells: its merged image tokens, `rows *
+    /// cols` of its grid once prepared, 32 x 32 pixels each (GitHub #1011).
+    ImageCells: u32, "image-cells", "image-cell count"
+);
+count_kind!(
     /// An area in units of 1,048,576 pixels, a 1024x1024 image each.
     Mipx: u32, "Mipx", "Mi-pixel count"
 );

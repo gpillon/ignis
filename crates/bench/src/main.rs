@@ -298,13 +298,16 @@
 //!       csv`): each part's device time a token of the `--tokens` its decode
 //!       rounds wrote, the first `--skip` rounds (a warm-up's) left out. See
 //!       `ignis_bench::step_parts`.
-//!   `decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
+//!   `decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins,pointing,locate]
 //!             [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
 //!             [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--temperatures 1,1.5,2]
 //!             [--against <earlier decisions.json>] [--move-line 0.5] [--from <decisions.json>] [--out <decisions.json>]`
 //!       The decisions' scenario (GitHub #999, spec #997) against a running
 //!       server: the authored decisions, the entailment set and the twin set
-//!       through `/v1/decide`, one question a request, under each value of
+//!       through `/v1/decide` (and, GitHub #1021, pointing scenes at four
+//!       sizes and `locate` questions, each asked once, with a table of the
+//!       method that answered, the heads' hits beside the chain's, `found` on
+//!       the absent questions and each refusal's code), one question a request, under each value of
 //!       `undetermined` and each `reasoning_effort` named, read and at
 //!       `medium` unless told otherwise. Prints how many are
 //!       right, how the undetermined share separates the twins, how often an
@@ -433,7 +436,7 @@ fn usage() -> String {
                             [--solo-widths 2048,4096,8192] [--prompts bank|synthetic] [--keep-capture]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
-  ignis-bench decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins]
+  ignis-bench decisions --endpoint <url> [--label <run>] [--sets authored,entailment,twins,pointing,locate]
                         [--undetermined off,hidden,answer] [--efforts none,medium] [--orders declared|both]
                         [--share-line 0.5] [--box-iou 0.5] [--fixtures <dir>] [--temperatures 1,1.5,2]
                         [--against <earlier decisions.json>] [--move-line 0.5] [--from <decisions.json>] [--out <decisions.json>]
@@ -1785,7 +1788,7 @@ fn decisions_options(args: &[String]) -> Result<ignis_bench::decisions::Options,
         o.fixtures = dir.into();
     }
     if let Some(names) = list("sets") {
-        o.sets = names.iter().map(|n| Set::parse(n).ok_or_else(|| format!("--sets {n}: not authored, entailment or twins"))).collect::<Result<_, _>>()?;
+        o.sets = names.iter().map(|n| Set::parse(n).ok_or_else(|| format!("--sets {n}: not authored, entailment, twins, pointing or locate"))).collect::<Result<_, _>>()?;
     }
     if let Some(names) = list("undetermined") {
         o.settings = names.iter().map(|n| Setting::parse(n).ok_or_else(|| format!("--undetermined {n}: not off, hidden or answer"))).collect::<Result<_, _>>()?;
@@ -3444,7 +3447,10 @@ mod tests {
         assert_eq!((o.settings.clone(), o.efforts.clone(), o.orders), (vec![Setting::Hidden], vec!["none".to_string(), "low".to_string()], Orders::Both));
         assert_eq!((o.share_line, o.box_iou, o.fixtures.clone()), (0.6, 0.5, std::path::PathBuf::from("f")));
         let defaults = decisions_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
-        assert_eq!((defaults.sets.len(), defaults.settings.clone(), defaults.efforts.clone()), (3, Setting::ALL.to_vec(), vec!["none".to_string(), "medium".to_string()]));
+        // GitHub #1021: the pointing scenes and the locate questions are sets by name.
+        assert_eq!(decisions_options(&argv(&["--endpoint", "http://h:1", "--sets", "pointing,locate"])).unwrap().sets, vec![Set::Pointing, Set::Locate]);
+        assert!(defaults.sets.contains(&Set::Pointing) && defaults.sets.contains(&Set::Locate));
+        assert_eq!((defaults.sets.len(), defaults.settings.clone(), defaults.efforts.clone()), (5, Setting::ALL.to_vec(), vec!["none".to_string(), "medium".to_string()]));
         assert_eq!((defaults.orders, defaults.label), (Orders::Declared, None));
         assert_eq!((defaults.temperatures.clone(), defaults.against.clone(), defaults.from.clone()), (Vec::new(), None, None));
         // GitHub #991: temperatures to read the readouts at, a run to read

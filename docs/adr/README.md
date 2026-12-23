@@ -114,3 +114,4 @@ edit it by hand.
 | [0114](0114-qwen4-35b-a3b-reads-a-prompts-products-at-8-bits-where-the-quality-rule-allows-by-file-and-by-card.md) | Qwen4-35B-A3B reads a prompt's products at 8 bits where the quality rule allows, by file and by card | accepted |
 | [0115](0115-a-mig-instance-answers-for-its-own-memory.md) | A MIG instance answers for its own memory | accepted |
 | [0116](0116-a-decision-carries-the-undetermined-option-hidden-unless-asked-otherwise.md) | A decision carries the undetermined option, hidden, unless it is asked otherwise | proposed |
+| [0117](0117-a-files-heads-answer-a-point-from-the-image-size-they-were-measured-to-pass-at.md) | A file's heads answer a point from the image size they were measured to pass at | proposed |

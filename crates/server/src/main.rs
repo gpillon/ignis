@@ -248,6 +248,9 @@ async fn main() {
         overtake_max_passes: _,
         // Read at a load, into the model's `ActiveModel` (GitHub #1004).
         decision_temperature_milli: _,
+        // Read at a load, into its calibration (GitHub #1011).
+        point_head_cells: _,
+        box_head_cells: _,
         max_context: _,
         default_max_tokens,
         kv_format: _,

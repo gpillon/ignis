@@ -2005,7 +2005,9 @@ about: L39.h10 (GQA ordinal 9, query head 10) on the served 27B, read at the
 position after the forced `{"x":`. A **calibrated constant keyed to the
 artifact's content hash**: chosen on labelled scenes by cross-validation, never
 computed at load, and never read on an artifact nobody calibrated it for — such
-a load answers `point` with the digit chain.
+a load answers `point` with the digit chain. On Qwen4-35B-A3B L19.h4 on its
+trellis file and L15.h3 on its NVFP4 file, each uncensored file reading its
+standard file's (GitHub #1018).
 
 **Head set**:
 The attention heads read together beside the **pointing head**, one image cell
@@ -2021,6 +2023,19 @@ calibration measured, the cells it found there (on 32x32 also (0,1) and
 (6,31)). The **head set**'s argmax skips them; the **pointing head**'s map
 keeps them, and a map flat enough to fall back to one (`region.share` about
 0.03) is nothing found.
+
+**Head size**:
+The fewest **image cells** — merged image tokens, 32 by 32 pixels of the
+image as prepared, so a 2,560 px square is 6,400 — on which a file's attention
+heads answer a `point`, or a head `box`, with no `method` (GitHub #1011,
+ADR 0117): the smallest size at which they held the 27B's floors and beat the
+digit chain there and at every larger size measured. Below it, and past the
+largest image measured, the digit chain answers and the heads asked by name
+are refused. Keyed to the file's content hash with its heads, and moved by
+`model.point_head_cells` and `model.box_head_cells`. Qwen4-35B-A3B's are 6,400
+(trellis file) and 4,096 (NVFP4 file); the 27B's heads have none, and answer
+every image.
+_Avoid_: served size, pointing threshold
 
 **Sub-cell peak**:
 Where a **head set**'s head looks hardest *inside* its image cell, not just

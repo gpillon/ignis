@@ -1,0 +1,125 @@
+{
+ "side": 3072,
+ "seed": 202612231204,
+ "source": "rectangles.py",
+ "scenes": [
+  {
+   "id": "rect0000",
+   "image": "rect0000.png",
+   "blue_box": [
+    1268,
+    453,
+    2397,
+    1324
+   ],
+   "blue_centre": [
+    1832,
+    888
+   ],
+   "instruction": "Where is the red rectangle?",
+   "kind": "rectangle",
+   "study": {
+    "colour": "red",
+    "others": [
+     [
+      322,
+      1568,
+      1319,
+      1771
+     ],
+     [
+      540,
+      53,
+      1042,
+      1053
+     ]
+    ],
+    "others_colours": [
+     "blue",
+     "green"
+    ]
+   }
+  },
+  {
+   "id": "rect0001",
+   "image": "rect0001.png",
+   "blue_box": [
+    1879,
+    235,
+    2664,
+    821
+   ],
+   "blue_centre": [
+    2271,
+    528
+   ],
+   "instruction": "Where is the green rectangle?",
+   "kind": "rectangle",
+   "study": {
+    "colour": "green",
+    "others": [
+     [
+      138,
+      2073,
+      467,
+      2553
+     ],
+     [
+      1143,
+      812,
+      1539,
+      1501
+     ],
+     [
+      1780,
+      2547,
+      2472,
+      2902
+     ]
+    ],
+    "others_colours": [
+     "blue",
+     "yellow",
+     "red"
+    ]
+   }
+  },
+  {
+   "id": "rect0002",
+   "image": "rect0002.png",
+   "blue_box": [
+    1274,
+    2089,
+    2193,
+    2763
+   ],
+   "blue_centre": [
+    1733,
+    2426
+   ],
+   "instruction": "Where is the blue rectangle?",
+   "kind": "rectangle",
+   "study": {
+    "colour": "blue",
+    "others": [
+     [
+      343,
+      1280,
+      990,
+      2200
+     ],
+     [
+      1199,
+      818,
+      2001,
+      1072
+     ]
+    ],
+    "others_colours": [
+     "purple",
+     "red"
+    ]
+   }
+  }
+ ]
+}
