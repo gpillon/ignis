@@ -3,7 +3,7 @@
 - Kind: experiment
 - Status: current
 - Observed: 2026-12-23
-- Last verified: 2026-12-23
+- Last verified: 2026-12-24
 - Scope: `/v1/decide` `locate` over records on Qwen4-35B-A3B's served NVFP4 file and its uncensored file, RTX
     5090: the shortlist GitHub #1012 serves, its last step picked by the plain labelled `choice` and `found` read
     by that `choice` asked again under `hidden`; fresh questions through the endpoint, the server's default reuse
@@ -137,6 +137,12 @@ arm is tried.
   name; the load looks its calibration up by content hash), the link removed
   after. The logs: `.scratch/1022/leg1-nvfp4.log` and
   `.scratch/1022/leg2-uncensored-nvfp4.log` in the worktree.
+- **Served** (2026-12-24, the serving commit's GPU test, the NVFP4 file, no
+  override): its records answer the same on the same set, 90/96, 129/133,
+  90/92 and 23/24 in 154 s, beside its logs on GitHub #1012's set as that
+  check read them (24/24, 66/67, 24/24, 16/24, 10/12 read whole; 29/30,
+  66/67, 29/30, 24/30, 13/15 folded); 337 s for the file
+  (`.scratch/1022/leg3-final-nvfp4.log`).
 
 ## Finding
 
