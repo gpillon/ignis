@@ -1,0 +1,374 @@
+{
+ "anchor": [
+  15,
+  3
+ ],
+ "heads": [
+  [
+   15,
+   3
+  ],
+  [
+   15,
+   9
+  ],
+  [
+   15,
+   10
+  ],
+  [
+   15,
+   12
+  ],
+  [
+   19,
+   14
+  ],
+  [
+   23,
+   0
+  ],
+  [
+   23,
+   2
+  ],
+  [
+   23,
+   3
+  ],
+  [
+   23,
+   4
+  ],
+  [
+   23,
+   5
+  ],
+  [
+   23,
+   6
+  ],
+  [
+   23,
+   7
+  ],
+  [
+   23,
+   8
+  ],
+  [
+   23,
+   10
+  ],
+  [
+   23,
+   13
+  ],
+  [
+   27,
+   0
+  ],
+  [
+   27,
+   1
+  ],
+  [
+   27,
+   2
+  ],
+  [
+   27,
+   3
+  ],
+  [
+   27,
+   4
+  ],
+  [
+   27,
+   5
+  ],
+  [
+   27,
+   6
+  ],
+  [
+   27,
+   7
+  ],
+  [
+   27,
+   8
+  ],
+  [
+   27,
+   9
+  ],
+  [
+   27,
+   10
+  ],
+  [
+   27,
+   11
+  ],
+  [
+   27,
+   12
+  ],
+  [
+   27,
+   13
+  ],
+  [
+   27,
+   15
+  ],
+  [
+   31,
+   0
+  ],
+  [
+   31,
+   1
+  ],
+  [
+   31,
+   2
+  ],
+  [
+   31,
+   3
+  ],
+  [
+   31,
+   4
+  ],
+  [
+   31,
+   5
+  ],
+  [
+   31,
+   6
+  ],
+  [
+   31,
+   7
+  ],
+  [
+   31,
+   9
+  ],
+  [
+   31,
+   13
+  ],
+  [
+   31,
+   14
+  ],
+  [
+   31,
+   15
+  ],
+  [
+   35,
+   5
+  ],
+  [
+   35,
+   7
+  ],
+  [
+   35,
+   8
+  ]
+ ],
+ "fallback_cells": {
+  "128x128": [
+   0,
+   127,
+   16383
+  ],
+  "96x96": [
+   0,
+   95,
+   9215
+  ],
+  "80x80": [
+   0,
+   1,
+   79,
+   6399
+  ],
+  "64x64": [
+   0,
+   1,
+   63,
+   4095
+  ],
+  "48x48": [
+   0,
+   1,
+   47,
+   2303
+  ],
+  "40x40": [
+   0,
+   1,
+   39,
+   1599
+  ]
+ },
+ "fallback_default": "the first and the last image cell on any grid not listed",
+ "artifact": "qwen4_35b_a3b_nvfp4.ignis",
+ "artifact_content_hash": "a090c0140040e45d099bf668772e6a742db34bbdcbd5312dce57d9a3b8b957e5",
+ "rule": {
+  "min_layer": 3,
+  "min_selectivity": 0.9,
+  "min_mass": 0.3,
+  "fallback_share": 0.05
+ },
+ "spec": "GitHub #1018",
+ "selected_on": {
+  "buttons": [
+   ".scratch/1018/features/nvfp4/C4096B-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C3072B-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C2560B-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C2048B-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C1536B-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C1280B-qwen4-served-hq.npz"
+  ],
+  "rects": [
+   ".scratch/1018/features/nvfp4/C4096R-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C3072R-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C2560R-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C2048R-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C1536R-qwen4-served-hq.npz",
+   ".scratch/1018/features/nvfp4/C1280R-qwen4-served-hq.npz"
+  ],
+  "reading": "read",
+  "note": "calibration scenes C<side>B (120 buttons), C<side>R (60 rectangles), C<side>K (blank priors) at 1,280 to 4,096 px pooled, seeds 2026122318NN; layers are backbone layers (attention ordinal (layer - 3) / 4), heads query heads 0..15"
+ },
+ "held_out": {
+  "head_picks": [
+   "L15.h3",
+   "L19.h5",
+   "L15.h3",
+   "L15.h3",
+   "L15.h3"
+  ],
+  "head_held_out_hits": 531,
+  "buttons": 720,
+  "set_folds": [
+   {
+    "fold": 0,
+    "anchor": "L15.h3",
+    "params": [
+     3,
+     0.9,
+     0.3
+    ],
+    "heads": 45,
+    "held_out_hits": 382
+   },
+   {
+    "fold": 1,
+    "anchor": "L19.h5",
+    "params": [
+     3,
+     0.5,
+     0.3
+    ],
+    "heads": 58,
+    "held_out_hits": 391
+   },
+   {
+    "fold": 2,
+    "anchor": "L15.h3",
+    "params": [
+     3,
+     0.8,
+     0.3
+    ],
+    "heads": 52,
+    "held_out_hits": 384
+   },
+   {
+    "fold": 3,
+    "anchor": "L15.h3",
+    "params": [
+     3,
+     0.7,
+     0.3
+    ],
+    "heads": 54,
+    "held_out_hits": 381
+   },
+   {
+    "fold": 4,
+    "anchor": "L15.h3",
+    "params": [
+     3,
+     0.7,
+     0.3
+    ],
+    "heads": 54,
+    "held_out_hits": 379
+   }
+  ],
+  "set_held_out_hits": 1917,
+  "set_held_out_of": 2160,
+  "by_grid": {
+   "128x128": {
+    "side": 4096,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 95,
+    "set_held_out_hits": 346,
+    "set_held_out_of": 360
+   },
+   "96x96": {
+    "side": 3072,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 92,
+    "set_held_out_hits": 337,
+    "set_held_out_of": 360
+   },
+   "80x80": {
+    "side": 2560,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 99,
+    "set_held_out_hits": 331,
+    "set_held_out_of": 360
+   },
+   "64x64": {
+    "side": 2048,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 86,
+    "set_held_out_hits": 323,
+    "set_held_out_of": 360
+   },
+   "48x48": {
+    "side": 1536,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 79,
+    "set_held_out_hits": 299,
+    "set_held_out_of": 360
+   },
+   "40x40": {
+    "side": 1280,
+    "buttons": 120,
+    "rects": 60,
+    "head_held_out_hits": 80,
+    "set_held_out_hits": 281,
+    "set_held_out_of": 360
+   }
+  }
+ }
+}
