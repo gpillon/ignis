@@ -478,7 +478,7 @@ quick crates/runtime/tests/flash_next_vision_reuse_gpu.rs fn vision reuse
 full crates/runtime/tests/kv_disk_volume_contention.rs kv-host
 quick crates/runtime/tests/kv_ram_arena_gpu.rs kv-host
 quick crates/runtime/tests/next_prompt_token_gpu.rs leaf-27b fn reuse
-exempt crates/runtime/tests/qwen4_attention_readout_gpu.rs: built under the attn-tap feature, which the profile does not turn on
+exempt crates/runtime/tests/qwen4_attention_readout_gpu.rs: built under the attn-tap feature, which the profile does not turn on: its oracle is the tap itself (#901 refuses such a file in a tier), so it runs by hand under the lock after any change to the readout's kernel or leaf (docs/agents/testing/decide.md); in the profile the served readout is held by qwen4_decide_heads_gpu.rs
 quick crates/runtime/tests/qwen4_repair_gpu.rs fn sampling
 quick crates/runtime/tests/qwen4_verify_cut_gpu.rs fn sampling
 quick crates/runtime/tests/reasoning_redirect_gpu.rs leaf-27b sampling

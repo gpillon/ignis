@@ -2122,8 +2122,12 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
   // pick, gqa_layer.cu), every other span its positions, as before -- and the media columns its
   // placeholder rows take.
   if (const std::string why = multimodal_refusal(*model, *options, num_tokens); !why.empty()) return refuse(why);
+  const bool multimodal = options->mrope_positions != nullptr;
+  const bool shifted = !multimodal && seq->rope_delta != 0;
+  if (shifted && !fn.vision()) return refuse("a sequence with a rope delta on a load without vision");
   // GitHub #1020: the attention readout, read at the span's last position into the load's page-locked
-  // staging, made at the first prefill that arms one; a prefill that names none arms nothing.
+  // staging, made at the first prefill that arms one, after every refusal above; a prefill that names
+  // none arms nothing.
   readout::Armed attention;
   if (const std::string why = readout::arm(g, attention_layers(fn), fn.max_context_tokens, *options,
                                            static_cast<int64_t>(start_position + num_tokens) - 1, &attention);
@@ -2141,9 +2145,6 @@ int32_t prefill_span(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, c
     }
     attention.staging = static_cast<uint8_t *>(fn.readout_staging->data());
   }
-  const bool multimodal = options->mrope_positions != nullptr;
-  const bool shifted = !multimodal && seq->rope_delta != 0;
-  if (shifted && !fn.vision()) return refuse("a sequence with a rope delta on a load without vision");
   // GitHub #855: the slot's next recorded round starts a sequence (routing_trace.h).
   if (fn.routing_trace != nullptr) fn.routing_trace->prefill(seq->slot);
   const auto began = std::chrono::steady_clock::now();

@@ -32,9 +32,8 @@ constexpr int32_t kWarpsPerBlock = 8;
 constexpr int32_t kMaxLayerHeads = 32;
 // The layer block's header: its count, padded.
 constexpr std::size_t kHeader = 16;
-// The most excluded keys a set names: ignis_step.h's bound on attention_excluded_count (the 27B's
-// kReadoutMaxExcluded).
-constexpr uint32_t kMaxExcluded = 32;
+// The most excluded keys a set names: ignis_step.h's bound on attention_excluded_count, the 27B's too.
+constexpr uint32_t kMaxExcluded = IGNIS_ATTENTION_MAX_EXCLUDED;
 // What one arena allocation may lose to its alignment (DeviceArena::alloc_bytes's 256 bytes).
 constexpr std::size_t kArenaAlignment = 256;
 

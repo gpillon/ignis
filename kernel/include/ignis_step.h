@@ -424,6 +424,11 @@ static_assert(sizeof(struct ignis_prefill_options) == 256 &&
  * keys. */
 #define IGNIS_ATTENTION_MAX_ROW_HEADS 32
 
+/* The most span-relative keys a set's argmax may skip
+ * (`attention_excluded_count`, the fallback cells; GitHub #263), carried as
+ * launch arguments rather than memory. */
+#define IGNIS_ATTENTION_MAX_EXCLUDED 32
+
 /* The media encode step (GitHub #178): one media item's BF16 patch rows plus
  * its grid and host-computed encoder control, in; an opaque, leaf-owned,
  * device-resident embedding of `[hidden, patches / 4]` merged columns, out --

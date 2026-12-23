@@ -33,7 +33,7 @@ constexpr int kReadoutLayerHeads = kIgnisGqaQHeads;
 constexpr int kReadoutMaxSetHeads = kReadoutGqaLayers * kReadoutLayerHeads;
 // The most keys a set's argmax may skip (the fallback cells), carried as
 // launch arguments rather than memory.
-constexpr int kReadoutMaxExcluded = 32;
+constexpr int kReadoutMaxExcluded = IGNIS_ATTENTION_MAX_EXCLUDED;
 // GitHub #275 (ADR 0041): the most heads a readout brings whole rows back
 // for -- the room a load reserves beside the text score room.
 constexpr int kReadoutMaxRowHeads = IGNIS_ATTENTION_MAX_ROW_HEADS;
