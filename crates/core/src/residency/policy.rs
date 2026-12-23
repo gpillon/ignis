@@ -147,8 +147,9 @@
 //!   [`ResidencyModel::hand_back_solo`]): the ring's hand-back leaves it lent,
 //!   and the two share a class's room to fill, the one lent first first.
 //!   GitHub #1016: its own slots, which its hand-back leaves a class, may be
-//!   below `min_slots` by the load's plan, for the prefill the loan is out
-//!   for alone, which stages what finds no free slot.
+//!   below `min_slots` by the load's plan, never below a decode step's
+//!   selection: the prefill the loan is out for stages what finds no free
+//!   slot, and a decode step after a lend of the loan that failed finds room.
 //!
 //! When to lend and when to hand back is the caller's
 //! ([`LendSchedule`](super::lend::LendSchedule)). Off, nothing is lent and

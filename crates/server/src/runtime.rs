@@ -1629,8 +1629,9 @@ pub fn plan_keeps_solo_loan(request: &mut ignis_core::VramRequest<'_>, narrow_by
 /// of `options` in the load's own split (GitHub #946,
 /// [`ignis_core::flash_next::residency_pools`]): its pools less the loan still
 /// split with every class its widest decode step, and hold the fixed part of a
-/// load without the loan with each class's selection of that step beside it
-/// (GitHub #1016, ADR 0113). Where they do not, the load at that
+/// load without the loan with each class's selection of that step beside it,
+/// the loan's slots giving each class back that step (GitHub #1016, ADR
+/// 0113, [`ignis_core::residency::solo_loan_pools`]). Where they do not, the load at that
 /// width is refused there, so `auto` keeps a narrower width instead, down to
 /// the prefill chunk, and never refuses a load a narrower width starts.
 #[cfg(feature = "cuda")]
@@ -3688,6 +3689,133 @@ mod tests {
         assert_eq!(kept(minimum + lent(12_288) - margin), 8192, "12,288's loan not held");
         assert_eq!(kept(minimum + lent(8192) - margin), 4096, "8,192's loan not held");
         assert_eq!(kept(minimum + lent(4096) - margin), 2048, "no loan held: the prefill chunk");
+    }
+
+    /// GitHub #1016 (ADR 0113): a decode step on the solo read's own pools,
+    /// the loan not given back (its lend after the read failed, so it stays
+    /// out), finds its selection's room in every class, on the decode rows,
+    /// top-k and lookahead of every profile that loads Qwen4-35B-A3B. The
+    /// policy model holds the device's guard (`kernel/src/residency.cu`: a
+    /// decode step whose misses in a class outnumber its free and unpinned
+    /// slots is refused); its pools are the load's, its fixed part pinned,
+    /// the ring and the loan lent at load, then writing, then a solo read
+    /// that takes both back and stages what finds no slot, then for every
+    /// class the widest step a layer can ask of it: its `rows x top_k`
+    /// experts, or every one outside the pins, in the layer that has most of
+    /// that class, with the ring handed back and then lent. A catalog of
+    /// Qwen4-35B-A3B's class counts and slot bytes, on the caches and loans
+    /// of the RTX 5090 held to a 16 GB card (#1016's run) and the 16 GB
+    /// class's plan; some class's LRU is below its widest decode step there.
+    /// What only the device runs stays untested: the leaf's own descriptor
+    /// on the card, and a lend that fails after a read.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_decode_step_on_the_solo_read_s_own_pools_finds_its_selection_s_room_in_every_class() {
+        use ignis_core::compute::ModelFamily::Qwen4_35bA3b as Qwen4;
+        use ignis_core::flash_next::{rebalance_settings, residency_pools, EngineOptions, SoloLoan, LOOKAHEAD_WIDTH};
+        use ignis_core::residency::{ExpertCatalog, ExpertTraffic, KBits, LayerStep, PolicyConfig, ProjectionId, ResidencyModel};
+        use ignis_core::speculation::FlashNextSpeculation;
+        const NARROW: u64 = 1_437_531_888;
+        let (layers, experts) = (40u16, 256u16);
+        // Qwen4-35B-A3B's trellis file: gate/up at K = 2, 2.5, 3, 4, then down, in blocks over the layers, so a
+        // layer holds 256 projections of one class: the widest selection a step can ask of a class.
+        let (gate_up, down) = ([2006, 3807, 7578, 10_240], [2600, 4198, 7247, 10_240]);
+        let k = |bounds: [u32; 4], at: u32| KBits::ALL[bounds.iter().position(|&b| at < b).expect("within the catalog")];
+        let map = (0..10_240u32).map(|i| (k(gate_up, i), k(down, i))).collect();
+        let slots = [532_480, 663_552, 794_624, 1_056_768, 270_336, 335_872, 401_408, 532_480];
+        let catalog = ExpertCatalog::new(layers, experts, map, slots).expect("catalog");
+        assert_eq!(catalog.class_counts(), [2006, 1801, 3771, 2662, 2600, 1598, 3049, 2993]);
+        let traffic = ExpertTraffic::new(&catalog, (0..10_240u64).map(|e| 1 + (e * 37 % 101).pow(2)).collect()).expect("traffic");
+        let ring = ignis_core::residency::prefill_staging_ring_bytes(&catalog);
+        let top_k = ignis_core::moe::MoeGeometry::QWEN4_35B_A3B.top_k;
+        let (mut held, mut edges, mut widest, mut tightest) = (0, 0, 0, u32::MAX);
+        for profile in ["rtx5090", "rtx-24gb", "rtxpro6000", "dgx-spark", "rtx-16gb", "rtx-12gb"] {
+            let crate::config::ConfigOutcome::Config(config) =
+                crate::config::resolve(&["--profile".to_owned(), profile.to_owned()], |_| None).expect("resolve")
+            else {
+                panic!("expected a runnable config");
+            };
+            let shape = EngineShape::from(&config.for_family(Qwen4).expect("Qwen4-35B-A3B")).for_family(Qwen4);
+            let speculation = shape.speculation.filter(|_| !shape.speculation_off);
+            let options = EngineOptions {
+                prefill_chunk_tokens: shape.prefill_chunk,
+                max_context_tokens: shape.max_context,
+                decode_lanes: shape.decode_lanes_for(Qwen4),
+                speculation: speculation.map(|s| FlashNextSpeculation::new(s.backend(), s.draft_tokens(), shape.draft_rows).expect("the drafter")),
+                experts_per_token: top_k,
+                expert_split: shape.expert_split,
+                rebalance: shape.expert_rebalance,
+                lend: shape.expert_lend,
+                ..EngineOptions::default()
+            };
+            let rows = options.decode_rows();
+            widest = widest.max(rows);
+            let selection = (rows * top_k).min(u32::from(experts));
+            for (cache, lent) in [(9_091_798_800, 1_115_756_544), (10_000_233_744, 1_115_756_544), (10_000_233_744, 2_700_097_536)] {
+                let at = format!("{profile} ({rows} rows), a {cache}-byte cache lending {lent}");
+                let with = EngineOptions {
+                    expert_cache_bytes: cache,
+                    planned_staging_ring_bytes: ring,
+                    solo_loan: SoloLoan::of(shape.prefill_chunk, NARROW, NARROW + lent),
+                    ..options.clone()
+                };
+                let Ok(pools) = residency_pools(&with, &catalog, &traffic) else { continue };
+                held += 1;
+                let config = PolicyConfig {
+                    capacity: pools.lru_capacity(),
+                    prefetch_width: LOOKAHEAD_WIDTH as usize,
+                    prefill_prefetch_width: top_k as usize,
+                    prefetch_budget: None,
+                };
+                let mut model = ResidencyModel::new(catalog.clone(), config);
+                assert_eq!(model.pin(&pools.pinned.projections), pools.pinned.projections.len(), "{at}");
+                if let Some(rebalance) = rebalance_settings(&with, &catalog) {
+                    model.set_rebalance(rebalance).expect("rebalancing");
+                }
+                model.set_lend(pools.lend.unwrap_or_default()).expect("lending");
+                model.set_solo_lend(pools.solo_lend.expect("the loan's slots")).expect("the loan");
+                model.lend();
+                model.lend_solo();
+                for round in 0..3u32 {
+                    for layer in 0..layers {
+                        let chosen: Vec<u16> = (0..selection).map(|j| ((round * 31 + u32::from(layer) * 7 + j * 3) % 256) as u16).collect();
+                        model.step(&LayerStep::decode(layer, &chosen)).unwrap_or_else(|e| panic!("{at}: writing, the loan lent: {e}"));
+                    }
+                }
+                model.hand_back();
+                model.hand_back_solo();
+                let every: Vec<u16> = (0..experts).collect();
+                for layer in 0..layers {
+                    model.step(&LayerStep::prefill(layer, &every)).unwrap_or_else(|e| panic!("{at}: the solo read: {e}"));
+                }
+                let step = options.class_minimum_slots();
+                for ring_lent in [false, true] {
+                    if ring_lent {
+                        model.lend();
+                    }
+                    for &class in catalog.classes() {
+                        let outside = |layer: u16| -> Vec<u16> {
+                            let id = |expert: u16| ProjectionId::new(layer, expert, class.projection);
+                            (0..experts).filter(|&e| catalog.class_of(id(e)) == class && !model.is_pinned(id(e))).collect()
+                        };
+                        let (layer, mut chosen) = (0..layers).map(|l| (l, outside(l))).max_by_key(|(_, e)| e.len()).expect("a layer");
+                        chosen.truncate(selection as usize);
+                        let (c, room) = (class.index(), model.capacity()[class.index()]);
+                        let outside_pins = catalog.class_counts()[c] - u64::from(pools.pinned.per_class[c]);
+                        if !ring_lent && u64::from(room) < u64::from(step).min(outside_pins) {
+                            edges += 1;
+                            tightest = tightest.min(room.saturating_sub(chosen.len() as u32));
+                        }
+                        model.step(&LayerStep::decode(layer, &chosen)).unwrap_or_else(|e| {
+                            panic!("{at}, the ring lent {ring_lent}: {} experts of class {c} in {room} LRU slots: {e}", chosen.len())
+                        });
+                    }
+                }
+            }
+        }
+        assert_eq!(widest, 32, "the drafter's 32 rows, the widest decode step a profile ships");
+        assert!(held > 0 && edges > 0, "{held} loans held, {edges} classes below their decode step with the loan out: the edge went untested");
+        eprintln!("{held} loans held; {edges} classes below their decode step with the loan out, the closest {tightest} slots from refusal");
     }
 
     #[test]

@@ -220,13 +220,15 @@ while no lane decodes pays for the wider width.
   buffers. From 0.12.2 the fixed part is the one a load without the loan
   keeps, expert for expert (0.12.1 fixed about 211 MB less on Qwen4-35B-A3B
   at the drafter's 32 rows). While the loan is out a class may hold fewer LRU
-  slots than its widest decode step's lookahead takes, never fewer than its
-  selection: no decode step runs then (the loan is out inside one prompt
-  span, which a request that arrives waits for), and a prefill copies what
-  finds no free slot through the staging ring. A load whose LRU cannot give
-  the loan with each class's selection beside it is refused at that solo
-  width: `auto` takes a narrower one. No extent moves between classes while
-  it is out: a prefill rebalances nothing.
+  slots than its widest decode step takes with its lookahead, never fewer
+  than that step's selection: no decode step runs then (the loan is out
+  inside one prompt span, which a request that arrives waits for), and a
+  prefill copies what finds no free slot through the staging ring. Lent, the
+  loan gives each class back its whole step. A load whose cache cannot hold
+  the loan that way is refused at that solo width
+  ([the refusal](../troubleshooting.md#a-named-solo-width-is-refused-because-the-expert-cache-does-not-hold-its-loan)):
+  `auto` takes a narrower one. No extent moves between classes while it is
+  out: a prefill rebalances nothing.
 - **Where it runs.** A load whose solo width is wider than its chunk, whose
   experts stream, and with `--vram-expert-lend on`. Otherwise the scratch is
   planned at the solo width for the whole load, as before. An image too
@@ -264,7 +266,7 @@ profile's LRU bytes ([Host RAM for Qwen4-35B-A3B](host-ram.md#host-ram-for-qwen4
 | `--vram-allow-expert-cache-below-floor` | `IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR` | on | An expert model's: start with an expert cache below its floor (12 GiB on Flash-Next, 3.5 GiB on Qwen4-35B-A3B), with a warning ([above](#the-kv-pool)); `false` refuses that start. The 27B, which has no expert cache, ignores it. (`make` knob `ALLOW_EXPERT_CACHE_BELOW_FLOOR=0` turns it off.) |
 | `--vram-expert-cache-floor-bytes <b>` | `IGNIS_VRAM_EXPERT_CACHE_FLOOR_BYTES` | the model's: `12G` on Flash-Next, `3584M` (3.5 GiB) on Qwen4-35B-A3B | An expert model's: the expert cache below which an offloaded load starts with a warning, or with `--vram-allow-expert-cache-below-floor false` is refused, naming the bytes missing ([above](#the-kv-pool)). The 27B ignores it. |
 | `--vram-pinned-expert-bytes <b>` | `IGNIS_VRAM_PINNED_EXPERT_BYTES` | `0`; `2G` of Flash-Next's under the `rtx5090` profile | The expert cache's fixed part, the pinned hot set: the calibration-hottest experts held in the cache for the whole load, outside its LRU, with no copy in RAM, up to these bytes: the RAM the experts take shrinks by as much ([Host RAM for Flash-Next](host-ram.md#host-ram-for-flash-next)). `0`, the default, names nothing: `--vram-expert-lru-bytes`, or a profile's, splits the cache if set, else nothing is fixed. Not with `--vram-expert-lru-bytes`. A pin that cannot leave every class the slots of the widest decode step (under MTP a verify round's lanes x (drafts + 1)) is refused, naming the most it can pin. The 27B ignores it. (`make` knob `PINNED_EXPERT_BYTES`.) |
-| `--vram-expert-lru-bytes <b>` | `IGNIS_VRAM_EXPERT_LRU_BYTES` | unset: the profile's (Qwen4-35B-A3B: `4G` under `rtx5090` and `rtx-24gb`, `12G` under `rtx-16gb` and `rtx-12gb`), else the whole cache | The expert cache's LRU: the bytes whose experts move, each with its copy in RAM. The LRU keeps at least these, and the fixed part takes the rest, hottest experts first; never fewer than the widest decode step's slots. Under [the solo read's loan](#the-solo-reads-loan) a prompt read at a solo width wider than the chunk while no lane decodes borrows the scratch that width adds from the LRU for its span alone: while anything writes the LRU holds these bytes, less what slot sizes round away. Not with `--vram-pinned-expert-bytes`; named, it beats the profile's pinned hot set. The 27B ignores it. |
+| `--vram-expert-lru-bytes <b>` | `IGNIS_VRAM_EXPERT_LRU_BYTES` | unset: the profile's (Qwen4-35B-A3B: `4G` under `rtx5090` and `rtx-24gb`, `12G` under `rtx-16gb` and `rtx-12gb`), else the whole cache | The expert cache's LRU: the bytes whose experts move, each with its copy in RAM. The LRU keeps at least these, and the fixed part takes the rest, hottest experts first; never fewer than the widest decode step's slots while anything writes (while a prompt is read on the loan, that step's selection). Under [the solo read's loan](#the-solo-reads-loan) a prompt read at a solo width wider than the chunk while no lane decodes borrows the scratch that width adds from the LRU for its span alone: while anything writes the LRU holds these bytes, less what slot sizes round away. Not with `--vram-pinned-expert-bytes`; named, it beats the profile's pinned hot set. The 27B ignores it. |
 | `--vram-expert-rebalance <on\|off>` | `IGNIS_VRAM_EXPERT_REBALANCE` | `on` | Flash-Next only: the expert cache's K-class pools follow the decode traffic ([above](#the-expert-caches-split)). `off` keeps the split made at load for the whole load. A reload applies a change. The 27B ignores it, as it does the four below. |
 | `--vram-expert-rebalance-rounds <n>` | `IGNIS_VRAM_EXPERT_REBALANCE_ROUNDS` | `16` | Flash-Next only: the decode rounds from one rebalancing check to the next, 1 to 1,000,000; a check moves at most one extent. |
 | `--vram-expert-extent-bytes <b>` | `IGNIS_VRAM_EXPERT_EXTENT_BYTES` | `64M` | Flash-Next only: the expert cache's unit of movement, the most an extent holds, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save. It also cuts the staging ring's lent slots into extents (`--vram-expert-lend`), with rebalancing off as well. `32M` to `256M`. |

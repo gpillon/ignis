@@ -571,7 +571,9 @@ pub struct ExpertCachePlan {
     /// The line: budget − planned − staging ring − tables.
     pub cache_bytes: u64,
     /// Indexed by class slot ([`KClass::index`]). Their sum is at most `cache_bytes`,
-    /// short of it by less than one slot of some class.
+    /// short of it by less than one slot of some class, or two on the solo
+    /// read's loan, whose short classes take whole slots from the others
+    /// (GitHub #1016, [`solo_loan_pools`](super::lend::solo_loan_pools)).
     pub pools: [ClassPool; KClass::COUNT],
     pub staging_ring_bytes: u64,
     pub table_bytes: u64,
@@ -844,7 +846,7 @@ fn che_time(items: &[(f64, f64)], target: f64) -> f64 {
 
 /// The share of calibration selections that would hit pools of `slots`,
 /// each class one LRU over its own slots (the Che approximation per class).
-fn expected_hit_rate(catalog: &ExpertCatalog, traffic: &ExpertTraffic, slots: &[u64; KClass::COUNT]) -> f64 {
+pub(crate) fn expected_hit_rate(catalog: &ExpertCatalog, traffic: &ExpertTraffic, slots: &[u64; KClass::COUNT]) -> f64 {
     let (selected, _) = selected_projections(catalog, traffic);
     let rate_sum: f64 = selected.iter().map(|(_, _, c)| c).sum();
     if rate_sum == 0.0 {
