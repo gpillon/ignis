@@ -104,11 +104,24 @@ export type LocateRank = { segment: number; share: number };
 /** A segment a `locate` points at (GitHub #278): every candidate at `POINTER_SHARE` or more, the pick among them. */
 export type LocatePointer = { segment: number; value: unknown; share: number };
 
+/**
+ * One question's answer as the response carries it (GitHub #1002): the
+ * answer, and the text of the reasoning before it when the request asked for
+ * it (`include_reasoning`). An `error` carries none.
+ */
+export type Answered = Answer & { reasoning_content?: string };
+
 export type DecideResponse = {
   model: string;
   /** Keyed by the ids the request chose — alphabetically sorted, so panels read the request's order instead. */
-  answers: Record<string, Answer>;
-  usage: { input_tokens: number; output_tokens: number };
+  answers: Record<string, Answered>;
+  /**
+   * `output_tokens` counts what a constrained decode wrote and what a reasoned
+   * question reasoned; `output_tokens_details.reasoning_tokens` is the latter,
+   * for the whole request and never per question, and absent when no question
+   * reasoned (GitHub #1002).
+   */
+  usage: { input_tokens: number; output_tokens: number; output_tokens_details?: { reasoning_tokens: number } };
 };
 
 /** A finished run: the body, the wall-clock it took, and the bytes it came back as. */

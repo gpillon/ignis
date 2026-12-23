@@ -804,4 +804,103 @@ describe("Answers", () => {
     );
     expect(html.match(/no value/g)).toHaveLength(4);
   });
+
+  // GitHub #1013: the share itself, beside the probabilities it is a share
+  // of the whole with, and the reasoned decision (#1002).
+
+  /** The panels for a request that asked `extra` of the request, answered with `usage`. */
+  function asked(questions: Question[], answers: Record<string, Answer & { reasoning_content?: string }>, extra: Partial<Draft>, usage: DecideResponse["usage"]) {
+    const draft: Draft = { evidence: { mode: "text", text: "e" }, questions, extras: [], ...extra };
+    const response: DecideResponse = { model: "m", answers, usage };
+    return renderToStaticMarkup(<Answers draft={draft} run={{ response, elapsedMs: 50, raw: JSON.stringify(response) }} />);
+  }
+
+  const options = [{ key: "red", description: "" }, { key: "green", description: "" }];
+
+  it("shows the undetermined share as a hatched bar under a rule, below the options it is a share of the whole with", () => {
+    const html = render([question("c", "choice", { options })], {
+      c: { type: "choice", choice: "red", probabilities: { red: 0.21, green: 0.08 }, confidence: 0.21, undetermined: 0.71 },
+    });
+    expect(html).toContain("bar-hatch");
+    expect(html).toContain("--fill:71%");
+    expect(html).toContain(">0.710</span>");
+    expect(html).toContain("shares of the whole");
+    // Below the declared options, on the same 0-1 scale, across a rule.
+    expect(html.indexOf(">0.080</span>")).toBeLessThan(html.indexOf("bar-hatch"));
+    expect(html.slice(html.indexOf(">0.080</span>"), html.indexOf("bar-hatch"))).toContain("border-t");
+    // An answer asked under `off` carries no share, and shows none.
+    const off = render([question("c", "choice", { options })], {
+      c: { type: "choice", choice: "red", probabilities: { red: 0.7, green: 0.3 }, confidence: 0.7 },
+    });
+    expect(off).not.toContain("bar-hatch");
+    expect(off).not.toContain("shares of the whole");
+  });
+
+  it("shows the share beside every answer that carries one: a noul, a score and a number with its value", () => {
+    const html = render(
+      [question("a", "noul"), question("s", "score", { levels: ["Low", "High"] }), question("n", "number")],
+      {
+        a: { type: "noul", noul: 0.1, undetermined: 0.85 },
+        s: { type: "score", score: 0.4, legend: { "0": "Low", "1": "High" }, probabilities: { "0": 0.33, "1": 0.22 }, confidence: 0.5, undetermined: 0.45 },
+        n: { type: "number", number: 12, uncertainty: 1, digits: [], undetermined: 0.04 },
+      },
+      undefined,
+      3,
+    );
+    expect(html.match(/bar-hatch/g)).toHaveLength(3);
+    for (const share of [">0.850</span>", ">0.450</span>", ">0.040</span>"]) expect(html, share).toContain(share);
+  });
+
+  it("reads a choice no option won as undetermined, in the ash and not as a fault, with the option's share as its confidence", () => {
+    const html = render([question("c", "choice", { options })], {
+      c: { type: "choice", choice: null, probabilities: { red: 0.04, green: 0.06 }, confidence: 0.9, undetermined: 0.9 },
+    });
+    expect(html).toMatch(/<p class="[^"]*text-\[28px\][^"]*text-ash[^"]*">undetermined <span[^>]*>\(no option chosen\)<\/span><\/p>/);
+    expect(html).toContain("the undetermined option&#x27;s share");
+    expect(html).not.toContain("text-fault");
+    expect(html).not.toContain("border-fault");
+  });
+
+  it("reads a number with no value as undetermined, in the ash and not as a fault, with its share", () => {
+    const html = render([question("n", "number")], { n: { type: "number", number: null, undetermined: 0.93 } }, undefined, 1);
+    expect(html).toMatch(/<p class="[^"]*text-\[28px\][^"]*text-ash[^"]*">no value<\/p>/);
+    expect(html).toContain(">0.930</span>");
+    expect(html).not.toContain("text-fault");
+  });
+
+  it("marks a reasoned answer, opens its reasoning on request, and counts the reasoning tokens in the cost", () => {
+    const html = asked(
+      [question("a", "noul"), question("b", "noul", { reasoningEffort: "none" })],
+      {
+        a: { type: "noul", noul: 0.9, reasoning_content: "The renewal names the review first." },
+        b: { type: "noul", noul: 0.2 },
+      },
+      { reasoningEffort: "low", includeReasoning: true },
+      { input_tokens: 400, output_tokens: 214, output_tokens_details: { reasoning_tokens: 214 } },
+    );
+    // The question that reasoned says so and at what effort; the one asked
+    // with `none` does not.
+    expect(html.match(/>reasoned · low</g)).toHaveLength(1);
+    expect(html.indexOf(">reasoned · low<")).toBeLessThan(html.indexOf('title="The key this answer came back under">b<'));
+    // Its text, closed until opened, the way the chat shows a reasoning.
+    expect(html).toMatch(/<details class="reasoning[^"]*"><summary[^>]*>Reasoning<\/summary>/);
+    expect(html).toContain("The renewal names the review first.");
+    // The tokens, in the receipt: the response counts them for the request, not per question.
+    expect(html).toMatch(/>214<\/span> reasoning tokens/);
+    expect(html).not.toContain("generate a digit per step");
+    expect(html).toContain("wrote a reasoning first");
+  });
+
+  it("marks a reasoned answer whose text was not asked for, with no reasoning to open", () => {
+    const html = asked([question("a", "noul")], { a: { type: "noul", noul: 0.9 } }, { reasoningEffort: "medium" }, {
+      input_tokens: 400,
+      output_tokens: 120,
+      output_tokens_details: { reasoning_tokens: 120 },
+    });
+    expect(html).toContain(">reasoned · medium<");
+    expect(html).not.toContain(">Reasoning</summary>");
+    expect(html).toMatch(/>120<\/span> reasoning tokens/);
+    // A request nothing reasoned in says nothing of reasoning tokens.
+    expect(render([question("a", "noul")], { a: { type: "noul", noul: 0.9 } })).not.toContain("reasoning tokens");
+  });
 });

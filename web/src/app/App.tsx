@@ -333,7 +333,7 @@ export function App() {
           holds a whole typed request, and a glance at the Monitor is not a
           reason to lose it. Nothing here fetches on mount. */}
       <div className={deciding ? "contents" : "hidden"}>
-        <DecideView ready={canChat(model)} drawer={decideDrawer} onDrawer={setDecideDrawer} speech={model.speech} />
+        <DecideView ready={canChat(model)} drawer={decideDrawer} onDrawer={setDecideDrawer} speech={model.speech} efforts={efforts} />
       </div>
 
       {serverOpened && (

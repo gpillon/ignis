@@ -219,9 +219,10 @@ of a request that arrives during the read.
 - **What `auto` keeps at load.** The widest of 16384, 12288, 8192, 4096 and
   2048 above the prefill chunk, within the context, whose plan keeps the
   loan: the experts offloaded and lent beside the staging ring, and the expert
-  cache holding the loan with every class's widest decode step beside it, so a
-  card left less memory takes a narrower width rather than refusing the
-  start. Each span wider than the chunk takes the whole loan, whatever its
+  cache less the loan still holding every class's widest decode step, and its
+  fixed part with each class's selection of that step beside it, the loan
+  lent giving each class back that step, so a card left less memory takes a
+  narrower width rather than refusing the start. Each span wider than the chunk takes the whole loan, whatever its
   width. With every expert on the card (the RTX 5090, a 24 GB card at the
   `rtx-24gb` values, the RTX PRO 6000), on a load that does not lend
   (`--vram-expert-lend false`), or under `IGNIS_SOLO_LOAN=0`, it is the

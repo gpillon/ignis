@@ -349,8 +349,10 @@ model's **expert cache floor**.
 The part of an offloaded load's **expert cache** whose projections move,
 replaced least-recently-used, each with its copy in the **expert pool**
 (`--vram-expert-lru-bytes`, ADR 0055): the cache less its **fixed part**, and
-never fewer slots per K class than the widest decode step's. **Rebalancing**
-and **lending** act on it alone. _Avoid_: "dynamic part".
+never fewer slots per K class than the widest decode step's while anything
+writes; while a prompt is read on the **solo read's loan**, that step's
+selection. **Rebalancing** and **lending** act on it alone. _Avoid_:
+"dynamic part".
 
 **Fixed part (expert cache)**:
 The part of an offloaded load's **expert cache** beside its **LRU**: the

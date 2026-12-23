@@ -119,7 +119,7 @@ pub use plan::{
     residency_table_bytes, settle_staging_ring, settle_staging_ring_keeping_items, staging_ring_bytes_for,
     staging_ring_bytes_outside, staging_ring_bytes_reserved, warm_start_order, VISION_WAYS_OUT,
 };
-pub use lend::{lend_slots, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};
+pub use lend::{lend_slots, solo_loan_pools, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};
 pub use policy::{
     Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, HandBack, LayerStep, Lend, LendCounts, Phase, PolicyConfig,
     PrefetchBudget, Rebalance, ResidencyModel, StepError, StepOutcome, SwapError, Transfer,

@@ -36,7 +36,8 @@ describe("mockDecide", () => {
     const { body } = send(raw);
     const probabilities = body.answers.pick.probabilities as Record<string, number>;
     expect(Object.keys(probabilities).sort()).toEqual(["1", "2", "3"]);
-    expect(Object.values(probabilities).reduce((a, b) => a + b, 0)).toBeCloseTo(1, 2);
+    // Shares of the whole, the undetermined option's beside them under the server's default (GitHub #998).
+    expect(Object.values(probabilities).reduce((a, b) => a + b, 0) + (body.answers.pick.undetermined as number)).toBeCloseTo(1, 2);
     const winner = body.answers.pick.choice as string;
     expect(probabilities[winner]).toBe(Math.max(...Object.values(probabilities)));
   });
@@ -379,6 +380,185 @@ describe("mockDecide's locate routes", () => {
   it("answers every route the same way twice", () => {
     for (const question of [{ within: "/log" }, { within: "/prose" }, { within: "/tickets", method: "vote" }]) {
       expect(ask(question).answer, JSON.stringify(question)).toEqual(ask(question).answer);
+    }
+  });
+});
+
+// GitHub #1013: the mock answers the undetermined option (#998, #1001) and
+// the reasoned decision (#1002) the way `decide.rs` does, so the tab is built
+// against the shapes the server returns.
+describe("mockDecide: the undetermined option", () => {
+  const choice = (extra: Record<string, unknown> = {}, request: Record<string, unknown> = {}) =>
+    send({
+      state: "s",
+      ...request,
+      questions: { c: { type: "choice", instructions: "Which scarf?", criteria: { red: "The red one", green: "The green one" }, ...extra } },
+    });
+  const sum = (probabilities: unknown) => Object.values(probabilities as Record<string, number>).reduce((a, b) => a + b, 0);
+
+  it("carries the share under the server's default, hidden: the options are shares of the whole and the winner one of them", () => {
+    const { body } = choice();
+    const answer = body.answers.c as { choice: string; probabilities: Record<string, number>; confidence: number; undetermined: number };
+    expect(answer.undetermined).toBeGreaterThan(0);
+    expect(sum(answer.probabilities) + answer.undetermined).toBeCloseTo(1, 3);
+    expect(["red", "green"]).toContain(answer.choice);
+    expect(answer.confidence).toBe(answer.probabilities[answer.choice]);
+    const noul = send({ state: "s", questions: { a: { type: "noul", instructions: "Urgent?" } } }).body.answers.a;
+    expect(noul.undetermined).toBeGreaterThan(0);
+  });
+
+  it("never lets the option win under hidden, even where it holds most of it", () => {
+    const { body } = choice({ instructions: "Which scarf? /unsettled" });
+    const answer = body.answers.c as { choice: string | null; undetermined: number };
+    expect(answer.undetermined).toBeGreaterThan(0.5);
+    expect(answer.choice).not.toBeNull();
+  });
+
+  it("chooses no option under answer where the option holds most, with its share as the confidence", () => {
+    const { body } = choice({ instructions: "Which scarf? /unsettled" }, { undetermined: "answer" });
+    const answer = body.answers.c as { choice: string | null; confidence: number; undetermined: number };
+    expect(answer.choice).toBeNull();
+    expect(answer.confidence).toBe(answer.undetermined);
+  });
+
+  it("serves today's answer under off, the question's own winning over the request's", () => {
+    const off = choice({}, { undetermined: "off" }).body.answers.c;
+    expect(off).not.toHaveProperty("undetermined");
+    expect(sum(off.probabilities)).toBeCloseTo(1, 3);
+    expect(choice({ undetermined: "hidden" }, { undetermined: "off" }).body.answers.c).toHaveProperty("undetermined");
+    expect(choice({ undetermined: "off" }, { undetermined: "hidden" }).body.answers.c).not.toHaveProperty("undetermined");
+  });
+
+  it("computes a score on its levels alone, the share beside it", () => {
+    const ask = (undetermined: string) =>
+      send({ state: "s", undetermined, questions: { s: { type: "score", instructions: "How much? /unsettled", criteria: ["Low", "Mid", "High"] } } }).body.answers
+        .s as { score: number; probabilities: Record<string, number>; undetermined?: number };
+    const hidden = ask("hidden");
+    const off = ask("off");
+    // The same levels, whatever the option took: the score does not drift toward the bottom one.
+    expect(hidden.score).toBe(off.score);
+    expect(sum(hidden.probabilities) + hidden.undetermined!).toBeCloseTo(1, 3);
+  });
+
+  it("draws a number all the same under hidden, and no value under answer where the first step gave it most", () => {
+    const number = (undetermined: string) =>
+      send({ state: "s", undetermined, questions: { n: { type: "number", instructions: "How many? /unsettled", digits: 3 } } }).body;
+    const hidden = number("hidden");
+    expect(hidden.answers.n).toMatchObject({ type: "number", undetermined: expect.any(Number) });
+    expect(typeof hidden.answers.n.number).toBe("number");
+    expect(hidden.usage.output_tokens).toBe(3);
+    // "No value" ends the decode at its first step: one token, and none of the reading's other fields.
+    const answer = number("answer");
+    expect(answer.answers.n).toEqual({ type: "number", number: null, undetermined: hidden.answers.n.undetermined });
+    expect(answer.usage.output_tokens).toBe(1);
+  });
+
+  it("refuses a value it does not know, and the field on a locate, which the request's passes by", () => {
+    const unknown = send({ state: "s", undetermined: "maybe", questions: { a: { type: "noul", instructions: "?" } } });
+    expect(unknown.status).toBe(422);
+    expect(JSON.stringify(unknown.body)).toContain("undetermined_unknown");
+    const locate = { type: "locate", instructions: "Which line?" };
+    const own = send({ state: "a one\nb two\nc three", questions: { l: { ...locate, undetermined: "hidden" } } });
+    expect(own.status).toBe(422);
+    expect(JSON.stringify(own.body)).toContain("undetermined_unsupported");
+    const passed = send({ state: "a one\nb two\nc three", undetermined: "answer", questions: { l: locate } });
+    expect(passed.status).toBe(200);
+    expect(passed.body.answers.l).not.toHaveProperty("undetermined");
+  });
+
+  it("refuses a point or a box the heads answer its own hidden or answer, and passes the request's by, as on the 27B", () => {
+    const state = [{ type: "image_url", image_url: { url: jpeg(64, 32) } }];
+    const ask = (question: Record<string, unknown>, request: Record<string, unknown> = {}) =>
+      send({ state, ...request, questions: { p: { instructions: "Where? /unsettled", ...question } } });
+    // A point with no method is the heads' on a load with a pointing head; a box asks them by name.
+    for (const question of [{ type: "point" }, { type: "point", method: "head" }, { type: "box", method: "head" }]) {
+      for (const undetermined of ["hidden", "answer"]) {
+        const refused = ask({ ...question, undetermined });
+        expect(refused.status, JSON.stringify(question)).toBe(422);
+        expect(JSON.stringify(refused.body)).toContain("undetermined_unsupported");
+        expect(JSON.stringify(refused.body)).toContain('"method\\": \\"chain\\"');
+      }
+      expect(ask({ ...question, undetermined: "off" }).status).toBe(200);
+      // The request's value does not reach it: a value drawn, and no share.
+      const passed = ask(question, { undetermined: "answer" }).body.answers.p;
+      expect(passed).not.toHaveProperty("undetermined");
+      expect(passed.pixels).not.toBeNull();
+    }
+    // The chain and a box with no method take the option.
+    expect(ask({ type: "point", method: "chain", undetermined: "answer" }).body.answers.p).toMatchObject({ pixels: null, undetermined: expect.any(Number) });
+    expect(ask({ type: "box" }).body.answers.p).toHaveProperty("undetermined");
+  });
+
+  it("fails a body whose undetermined is not a string the way the server's body parse does, and takes null as no value", () => {
+    for (const request of [{ undetermined: 3 }, { undetermined: true }]) {
+      const failed = send({ state: "s", ...request, questions: { a: { type: "noul", instructions: "?" } } });
+      expect(failed.status).toBe(422);
+      expect(JSON.stringify(failed.body)).toContain("malformed_request");
+    }
+    const own = send({ state: "s", questions: { a: { type: "noul", instructions: "?", undetermined: ["hidden"] } } });
+    expect(JSON.stringify(own.body)).toContain("malformed_request");
+    expect(send({ state: "s", undetermined: null, questions: { a: { type: "noul", instructions: "?" } } }).body.answers.a).toHaveProperty("undetermined");
+  });
+});
+
+describe("mockDecide: the reasoned decision", () => {
+  type Usage = { input_tokens: number; output_tokens: number; output_tokens_details?: { reasoning_tokens: number } };
+  const noul = { type: "noul", instructions: "Urgent?" };
+
+  it("reasons each question that names an effort, counting its tokens in the usage, and generates none without one", () => {
+    const plain = send({ state: "s", questions: { a: noul } }).body;
+    expect(plain.usage).not.toHaveProperty("output_tokens_details");
+    expect(plain.answers.a).not.toHaveProperty("reasoning_content");
+    const reasoned = send({ state: "s", reasoning_effort: "low", questions: { a: noul, b: { ...noul, reasoning_effort: "none" } } }).body;
+    const usage = reasoned.usage as Usage;
+    expect(usage.output_tokens_details?.reasoning_tokens).toBeGreaterThan(0);
+    expect(usage.output_tokens).toBe(usage.output_tokens_details?.reasoning_tokens);
+    // The answer is read as an unreasoned one is: its shape does not change.
+    expect(Object.keys(reasoned.answers.a).sort()).toEqual(Object.keys(plain.answers.a).sort());
+    // A question's own `none` wins: the same question `b` reasons beside `a`
+    // without it, and with it the request reasons what `a` alone does.
+    const tokens = (questions: Record<string, unknown>) =>
+      (send({ state: "s", reasoning_effort: "low", questions }).body.usage as Usage).output_tokens_details?.reasoning_tokens ?? 0;
+    const alone = tokens({ a: noul });
+    expect(usage.output_tokens_details?.reasoning_tokens).toBe(alone);
+    expect(tokens({ a: noul, b: noul })).toBeGreaterThan(alone);
+  });
+
+  it("returns the reasoning's text only when asked, and only on a question that reasoned", () => {
+    const quiet = send({ state: "s", reasoning_effort: "low", questions: { a: noul } }).body;
+    expect(quiet.answers.a).not.toHaveProperty("reasoning_content");
+    const shown = send({ state: "s", include_reasoning: true, questions: { a: { ...noul, reasoning_effort: "high" }, b: noul } }).body;
+    expect(typeof shown.answers.a.reasoning_content).toBe("string");
+    expect(shown.answers.b).not.toHaveProperty("reasoning_content");
+  });
+
+  it("reads off as none, and refuses an effort it does not know and a vote that would reason", () => {
+    expect((send({ state: "s", reasoning_effort: "off", questions: { a: noul } }).body.usage as Usage).output_tokens).toBe(0);
+    const unknown = send({ state: "s", questions: { a: { ...noul, reasoning_effort: "lots" } } });
+    expect(unknown.status).toBe(422);
+    expect(JSON.stringify(unknown.body)).toContain("reasoning_effort_unknown");
+    const vote = send({ state: "a one\nb two\nc three", reasoning_effort: "low", questions: { l: { type: "locate", instructions: "Which line?", method: "vote" } } });
+    expect(vote.status).toBe(422);
+    expect(JSON.stringify(vote.body)).toContain("heads_uncalibrated_after_reasoning");
+  });
+
+  it("refuses a head box after a reasoning, as the 27B's calibration does, and keeps a head point and the chain", () => {
+    const state = [{ type: "image_url", image_url: { url: jpeg(64, 32) } }];
+    const ask = (question: Record<string, unknown>) => send({ state, reasoning_effort: "low", questions: { p: { instructions: "Where?", ...question } } });
+    const box = ask({ type: "box", method: "head" });
+    expect(box.status).toBe(422);
+    expect(JSON.stringify(box.body)).toContain("heads_uncalibrated_after_reasoning");
+    expect(JSON.stringify(box.body)).toContain("a box asked of the heads");
+    for (const question of [{ type: "point" }, { type: "point", method: "head" }, { type: "box" }, { type: "box", method: "chain" }]) {
+      expect(ask(question).status, JSON.stringify(question)).toBe(200);
+    }
+  });
+
+  it("fails a body whose include_reasoning is not a boolean the way the server's body parse does", () => {
+    for (const include of ["yes", 1, null]) {
+      const failed = send({ state: "s", reasoning_effort: "low", include_reasoning: include, questions: { a: noul } });
+      expect(failed.status, String(include)).toBe(422);
+      expect(JSON.stringify(failed.body)).toContain("malformed_request");
     }
   });
 });

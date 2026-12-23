@@ -760,8 +760,9 @@ config_group! {
         /// The expert cache's LRU: the bytes of the cache whose experts move,
         /// each with its copy in the expert pool in host RAM. The LRU keeps at
         /// least this much, and the fixed part takes the rest, hottest whole
-        /// experts first; never less than the widest decode step's slots.
-        /// With the solo read's loan (a solo width wider than the prefill
+        /// experts first; never less than the widest decode step's slots
+        /// while anything writes (while a prompt is read on the loan below,
+        /// that step's selection). With the solo read's loan (a solo width wider than the prefill
         /// chunk, on a load that lends its ring) a prompt read at that width
         /// while no lane decodes borrows the scratch the width adds from the
         /// LRU, for its span alone, and gives it back before any lane decodes:
