@@ -31,14 +31,19 @@ function useGrown(): boolean {
   return grown;
 }
 
-/** One probability, as a track and a fill. The number itself is the caller's to print. */
-export function Bar({ value, dim = false }: { value: number; dim?: boolean }) {
+/**
+ * One probability, as a track and a fill. The number itself is the caller's to print.
+ *
+ * `hatched` is the undetermined option's share (GitHub #1013): no option's, so
+ * hatched in the ash rather than filled in the ember, on the same scale.
+ */
+export function Bar({ value, dim = false, hatched = false }: { value: number; dim?: boolean; hatched?: boolean }) {
   const grown = useGrown();
   return (
     <span className="relative block h-2 w-full bg-line/70" aria-hidden>
       <span
-        className="bar-grow bar-end absolute inset-y-0 left-0 bg-ember"
-        style={fill(value, { width: grown ? "var(--fill)" : "0%", opacity: dim ? 0.55 : 1 })}
+        className={`bar-grow bar-end absolute inset-y-0 left-0 ${hatched ? "bar-hatch" : "bg-ember"}`}
+        style={fill(value, { width: grown ? "var(--fill)" : "0%", opacity: dim && !hatched ? 0.55 : 1 })}
       />
     </span>
   );
@@ -55,17 +60,19 @@ export function NoulMark({ value, yes, no }: { value: number; yes: string; no: s
   return <p className="font-display text-[28px] font-semibold leading-snug text-ember">{value >= 0.5 ? yes : no}</p>;
 }
 
-/** One row of a distribution: the option, its bar, its probability. */
+/** One row of a distribution: the option, its bar, its probability; `hatched` for the undetermined option's, which is no option's. */
 export function DistributionRow({
   label,
   detail,
   value,
   winner,
+  hatched = false,
 }: {
   label: string;
   detail?: string;
   value: number;
   winner: boolean;
+  hatched?: boolean;
 }) {
   return (
     <li className="grid grid-cols-[minmax(0,7rem)_1fr_3.2rem] items-center gap-x-3 gap-y-1 py-1">
@@ -75,7 +82,7 @@ export function DistributionRow({
           {label}
         </span>
       </span>
-      <Bar value={value} dim={!winner} />
+      <Bar value={value} dim={!winner} hatched={hatched} />
       <span className="text-right font-display text-[13px] tabular-nums text-ink">{value.toFixed(3)}</span>
     </li>
   );

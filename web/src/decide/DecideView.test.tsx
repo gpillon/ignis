@@ -5,7 +5,8 @@ import { DecideView } from "./DecideView.tsx";
 import { EvidenceEditor } from "./EvidenceEditor.tsx";
 import { EXAMPLES } from "./examples.ts";
 import { jsonString } from "./json.ts";
-import { EMPTY_DRAFT, EMPTY_SPARE, type Evidence, newQuestion, type Primitive, type Question, validate } from "./model.ts";
+import type { ReasoningEffort } from "../api/request.ts";
+import { type Draft, EMPTY_DRAFT, EMPTY_SPARE, type Evidence, newQuestion, type Primitive, type Question, type Undetermined, validate } from "./model.ts";
 import { isClipped, QuestionCard } from "./QuestionCard.tsx";
 import { createDecision } from "./sessions.ts";
 import { Sessions } from "./Sessions.tsx";
@@ -64,6 +65,74 @@ describe("Bench: the Decide button", () => {
 
   it("is pressable once the dictation has ended", () => {
     expect(decideButton(bench(false))).not.toContain('disabled=""');
+  });
+});
+
+// GitHub #1013: the undetermined option (#998) and the reasoned decision
+// (#1002), for the request in a row of their own and for a question under
+// its More.
+describe("Bench: the request's own fields", () => {
+  const bench = (draft: Draft, efforts?: ReasoningEffort[]) =>
+    renderToStaticMarkup(
+      <Bench
+        draft={draft}
+        spare={EMPTY_SPARE}
+        mode="build"
+        json=""
+        jsonError={null}
+        faults={[]}
+        ready
+        busy={false}
+        loading={false}
+        open={false}
+        efforts={efforts}
+        onEdit={() => {}}
+        onSpare={() => {}}
+        onFiles={() => {}}
+        fileError={null}
+        onMode={() => {}}
+        onJson={() => {}}
+        onAdd={() => {}}
+        onSend={() => {}}
+        onStop={() => {}}
+      />,
+    );
+  const one = (extra: Partial<Draft> = {}, question: Partial<Question> = {}): Draft => ({ ...EMPTY_DRAFT, questions: [ask("noul", question)], ...extra });
+
+  it("offers the undetermined option and the effort between the evidence and the questions, each empty choice the default", () => {
+    const html = bench(one(), ["none", "low", "high", "xhigh"]);
+    expect(html).toMatch(
+      /<select[^>]*name="request-undetermined"[^>]*><option value="" selected="">server default<\/option><option value="hidden">hidden<\/option><option value="answer">answer<\/option><option value="off">off<\/option><\/select>/,
+    );
+    // The loaded model's efforts, `none` once, as the empty choice.
+    expect(html).toMatch(
+      /<select[^>]*name="request-reasoning"[^>]*><option value="" selected="">none<\/option><option value="low">low<\/option><option value="high">high<\/option><option value="xhigh">xhigh<\/option><\/select>/,
+    );
+    expect(html.indexOf('aria-label="The evidence"')).toBeLessThan(html.indexOf('name="request-undetermined"'));
+    expect(html.indexOf('name="request-reasoning"')).toBeLessThan(html.indexOf(">Questions"));
+    expect(html).toContain("hidden unless it is configured otherwise");
+    // Nothing reasons yet, so there is no reasoning to show.
+    expect(html).not.toContain("Show the reasoning");
+  });
+
+  it("shows what was chosen, and what it does", () => {
+    const html = bench(one({ undetermined: "answer", reasoningEffort: "low" }));
+    expect(html).toContain('<option value="answer" selected="">answer</option>');
+    expect(html).toContain('<option value="low" selected="">low</option>');
+    expect(html).toContain("the option may win");
+    expect(html).toContain("never parsed from the text");
+  });
+
+  it("offers to show the reasoning once a question reasons, the request's effort or its own", () => {
+    const byRequest = bench(one({ reasoningEffort: "low" }));
+    expect(byRequest).toMatch(/<input[^>]*type="checkbox"[^>]*name="request-include-reasoning"[^>]*>/);
+    expect(byRequest).toContain("Show the reasoning");
+    expect(byRequest).not.toMatch(/name="request-include-reasoning"[^>]*checked/);
+    expect(bench(one({}, { reasoningEffort: "medium" }))).toContain("Show the reasoning");
+    // Every question asked with `none` reasons nowhere.
+    expect(bench(one({ reasoningEffort: "low" }, { reasoningEffort: "none" }))).not.toContain("Show the reasoning");
+    // Ticked, it stays on the page while it is in the request, so nothing hidden is sent.
+    expect(bench(one({ includeReasoning: true }))).toMatch(/name="request-include-reasoning"[^>]*checked=""/);
   });
 });
 
@@ -309,6 +378,77 @@ describe("QuestionCard", () => {
     const missing = card(ask("locate", { within: "/ticket" }), state);
     expect(missing).toContain("names nothing in the evidence");
     expect(missing).toContain("border-l-warn");
+  });
+
+  // GitHub #1013: a card with the request's own fields behind it.
+  const withRequest = (question: Question, inherited: { undetermined?: Undetermined; reasoningEffort?: ReasoningEffort }) =>
+    renderToStaticMarkup(
+      <QuestionCard
+        dictation={fixedDictation()}
+        question={question}
+        evidence={{ mode: "text", text: "a\nb" }}
+        faults={[]}
+        first
+        last
+        inherited={inherited}
+        efforts={["none", "low", "medium", "xhigh"]}
+        onChange={() => {}}
+        onRemove={() => {}}
+        onMove={() => {}}
+      />,
+    );
+
+  it("keeps a question's own undetermined option and effort under More, each defaulting to the request's", () => {
+    const html = withRequest(ask("noul"), { undetermined: "off", reasoningEffort: "low" });
+    // Under the answer name, closed while the question has none of its own.
+    expect(html).toMatch(/<details[^>]*><summary[^>]*>More<\/summary>/);
+    expect(html).not.toMatch(/<details[^>]*open/);
+    expect(html.indexOf("Answer name")).toBeLessThan(html.indexOf(">More<"));
+    // The empty choice says what the question gets from the request.
+    expect(html).toMatch(
+      /<select[^>]*name="[^"]+-undetermined"[^>]*><option value="" selected="">request&#x27;s \(off\)<\/option><option value="hidden">hidden<\/option><option value="answer">answer<\/option><option value="off">off<\/option><\/select>/,
+    );
+    // `none` is a choice of its own here: it reads the question unreasoned whatever the request asks.
+    expect(html).toMatch(
+      /<select[^>]*name="[^"]+-reasoning"[^>]*><option value="" selected="">request&#x27;s \(low\)<\/option><option value="none">none<\/option><option value="low">low<\/option><option value="medium">medium<\/option><option value="xhigh">xhigh<\/option><\/select>/,
+    );
+    // A request that names neither: the server's default, and none.
+    const bare = withRequest(ask("noul"), {});
+    expect(bare).toContain("request&#x27;s (server default)</option>");
+    expect(bare).toContain("request&#x27;s (none)</option>");
+    // Open on a question that has its own, showing it.
+    const own = withRequest(ask("noul", { undetermined: "answer" }), {});
+    expect(own).toMatch(/<details[^>]*open=""/);
+    expect(own).toContain('<option value="answer" selected="">answer</option>');
+    // A locate keeps its own not-found: it is offered the effort alone.
+    const locate = withRequest(ask("locate"), {});
+    expect(locate).not.toMatch(/name="[^"]+-undetermined"/);
+    expect(locate).toMatch(/name="[^"]+-reasoning"/);
+  });
+
+  it("offers a point or a box the heads answer no undetermined value they refuse, and names the one that applies", () => {
+    const undetermined = (html: string) => html.match(/<select[^>]*name="[^"]+-undetermined"[^>]*>(.*?)<\/select>/)?.[1];
+    // Asked of the heads by name: they read no "no value", so the request's
+    // passes the question by and off applies.
+    const head = withRequest(ask("point", { method: "head" }), { undetermined: "answer" });
+    expect(undetermined(head)).toBe('<option value="" selected="">off (heads)</option><option value="off">off</option>');
+    expect(head).toContain("passes this question by");
+    // A value read from the JSON view stays shown, as it is sent.
+    expect(undetermined(withRequest(ask("box", { method: "head", undetermined: "hidden" }), {}))).toBe(
+      '<option value="">off (heads)</option><option value="hidden" selected="">hidden</option><option value="off">off</option>',
+    );
+    // A box with no method is the chain on every load: the request's applies.
+    expect(undetermined(withRequest(ask("box"), { undetermined: "answer" }))).toBe(
+      '<option value="" selected="">request&#x27;s (answer)</option><option value="hidden">hidden</option><option value="answer">answer</option><option value="off">off</option>',
+    );
+    // A point with no method follows the load, which the model list does not
+    // describe: every value stays, and the card says where it is refused.
+    const point = withRequest(ask("point"), {});
+    expect(undetermined(point)).toBe(
+      '<option value="" selected="">request&#x27;s (server default)</option><option value="hidden">hidden</option><option value="answer">answer</option><option value="off">off</option>',
+    );
+    expect(point).toContain("its own hidden or answer is refused");
+    expect(withRequest(ask("point", { method: "chain" }), {})).not.toContain("its own hidden or answer is refused");
   });
 
   it("shows a JSON instruction as JSON and offers to turn it into text", () => {

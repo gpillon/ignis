@@ -258,6 +258,23 @@ export const scenes = [
     },
   },
   {
+    // The request's own row (GitHub #1013): a reasoned decision with its text
+    // asked for, under the server's undetermined default, whose share each
+    // answer shows hatched under its options.
+    name: "decide-request",
+    run: async (page) => {
+      await chatReady(page);
+      await view(page, "Decide");
+      await page.getByRole("button", { name: /Triage one message/ }).click();
+      const bench = region(page, "complementary", "Questions");
+      await bench.locator('select[name="request-reasoning"]').selectOption("low");
+      await bench.locator('input[name="request-include-reasoning"]').check();
+      await bench.getByRole("button", { name: "Decide", exact: true }).click();
+      await page.getByText("reasoning tokens").first().waitFor({ timeout: 3 * MINUTE });
+      await page.waitForTimeout(1200);
+    },
+  },
+  {
     name: "decide-image",
     run: async (page) => {
       await chatReady(page);
