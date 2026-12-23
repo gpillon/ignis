@@ -485,6 +485,64 @@ make stop
   the 23 numbers read 0; under `hidden` the readouts' share is 0.835 lacking
   the detail and 0.003 with it, 24 of 29 pairs separated. 82 ms a decision
   (median).
+- **Pointing scenes and `locate` questions (GitHub #1021, spec #1017).** Two
+  sets beside the three, `--sets pointing,locate`, both asked by the same
+  `make bench-decisions` (`DECISIONS_ARGS='--sets pointing,locate --out
+  .scratch/<n>/<file>.json'` for these alone; `--efforts` and `--undetermined`
+  do not touch them: a `point` the heads answer refuses its own `hidden` and
+  `answer`, and a `locate` keeps its own `found`, so each is asked once, plainly).
+  Both are error detectors: the GPU tests (`qwen4_decide_heads_gpu.rs`, and
+  #1012's locate test) hold the floors on larger sets, and the table's counts
+  are read against theirs only as far as three scenes a size resolve.
+  - *The scenes* are `crates/server/tests/fixtures/pointing/acceptance/<side>/`:
+    three rectangles by colour a side at 1,536, 2,048, 2,560 and 3,072 px
+    (2,304, 4,096, 6,400 and 9,216 image cells, under and over the NVFP4
+    file's 4,096 and the trellis file's 6,400), drawn by
+    `tools/pointing-scenes/rectangles.py` (`--n 3 --side <side> --seed
+    2026122312NN`, NN = 01 to 04 in that order) and tracked as PNGs, about 300
+    KB in all, because flat colour compresses to 25 to 40 KB a scene at these
+    sizes and a tracked image is the bytes every run and every file is asked.
+    Each scene is asked as a `point` with no `method` (what a caller gets: the
+    heads on an image at or over the file's size, the chain under it), with
+    `"method": "chain"` and with `"method": "head"`, each with `undetermined`
+    off on the question; the first scene of a size also as a `box` with
+    `"method": "head"`. A scene is a request of its own, so every time is a
+    full prefill. The table has one row a size: the method each default answer
+    named with its hits, the chain's hits, **the heads' hits beside the
+    chain's on the scenes the heads answered**, the forced head ask (its hits,
+    or `refused <code>` outside the file's sizes: `image_outside_head_size`),
+    the box ask (`pointing_head_unavailable` on every standard file) and the
+    median time of the three asks.
+  - *The questions* are `crates/server/tests/fixtures/locate/acceptance.json`,
+    written by `python tools/locate-sets/acceptance_set.py --out <that file>`
+    (seed 20261223, the study generators' lexical and paraphrase words, a seed
+    no study set used, and prose from `fixtures/locate/shortlist.json`): a log
+    at 60, 250 and 1,000 lines, records at 20, 80 and 300, and a 29-line prose,
+    each present and absent. Every question is asked by the server's defaults
+    and by the other compression of its kind (a log read whole,
+    `"compression": "none"`; records folded, `"template_fold"`). The table has
+    one row a kind, length and compression asked: the `method/compression`
+    the answers named, **present** (named the target segment), **found
+    present**, **absent** (named nothing), **found absent** (the `found` of each
+    absent question: 0.5 and over names a segment), `no found` (answers with no
+    `found`, the records' fallback on the trellis file), each refusal's code,
+    and the median time. A kind or compression a file does not serve reads
+    `refused <code>`, whatever the code is: the scenario never lists them.
+  - *Reading it against the GPU tests.* On the files served at the spec's end:
+    a head `point` answers from 6,400 cells on the trellis file and the
+    uncensored trellis, from 4,096 on the NVFP4 file, and from 6,400 on the
+    uncensored NVFP4 file; under it `default` reads `chain` and `forced head`
+    reads `refused image_outside_head_size`. A `box` is the chain's on every
+    file. The heads' hits at three scenes a size should read the GPU test's
+    rate (231 of 240 buttons at 3,072 px on the trellis file, 237 of 240 at
+    2,560 on NVFP4): all three, or two of three where the chain's rate is
+    also low; fewer is worth the GPU test's own run. `locate` on a Qwen4 file
+    reads by the shortlist on logs and records at these lengths, `found`
+    present well over the cut and `found` absent under it where the file
+    carries one (the trellis records carry none), prose refused; the 27B
+    serves every kind. A refusal where a kind is served, a method or a
+    compression other than the file's, or an absent question named, is the
+    error the scenario is there to find.
 - **The GPU lock.** The server holds it, as for `bench-overtake`; the bench
   takes none. `make gpu-status` first, one run on the card at a time.
 

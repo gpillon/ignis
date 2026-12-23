@@ -807,7 +807,7 @@ bench-round-arms: ## The 27B's rounds served, ROUND_ARMS_BASELINE's ignis-server
 DECISIONS_LABEL ?=
 DECISIONS_ARGS ?=
 .PHONY: bench-decisions
-bench-decisions: ## The decisions' scenario against the running server (BIND): the three sets under off, hidden and answer, and their table (#999)
+bench-decisions: ## The decisions' scenario against the running server (BIND): the three sets under off, hidden and answer, the pointing scenes and the locate questions once each, and their table (#999, #1021)
 	@$(GPU_STATUS)
 	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
 	'$(BIN_DIR)/ignis-bench$(EXE)' decisions --endpoint '$(SERVER_URL)' $(if $(DECISIONS_LABEL),--label '$(DECISIONS_LABEL)') $(DECISIONS_ARGS)

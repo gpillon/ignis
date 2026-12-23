@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ignis_bench::decisions::sets::{Part, Set};
+use ignis_bench::decisions::probes::{self, LocateOutcome, PointAsk, PointOutcome};
 use ignis_bench::decisions::{self, Options, Orders, Row, Setting, Tally};
 use serde_json::{json, Value};
 
@@ -30,6 +31,15 @@ struct Fake {
     /// GitHub #991: every `noul` read at this share for the answer its
     /// evidence says, whatever its `p=`.
     noul_p: Option<f64>,
+    /// GitHub #1021: the image cells from which the heads answer a `point` (`None`: no heads).
+    head_cells: Option<u32>,
+    /// A `locate` of this kind (`logs`, `records`, `prose`), asked with this
+    /// compression (`None`: any), refused by this code.
+    refuse_locate: Vec<(&'static str, Option<&'static str>, &'static str)>,
+    /// A `records` locate answers with no `found`, as the trellis file's fallback does.
+    records_no_found: bool,
+    /// Every `locate` fails with a 500.
+    locate_500: bool,
     bodies: Mutex<Vec<String>>,
 }
 
@@ -57,6 +67,13 @@ async fn decide(State(fake): State<Shared>, body: String) -> Response {
     let setting = request["undetermined"].as_str().unwrap_or("off");
     let (id, question) = request["questions"].as_object().unwrap().iter().next().unwrap();
     let kind = question["type"].as_str().unwrap();
+    if kind == "locate" {
+        return locate(&fake, id, question, &request["state"]);
+    }
+    // A scene of the pointing set asks its `undetermined` on the question.
+    if matches!(kind, "point" | "box") && question.get("undetermined").is_some() {
+        return point(&fake, id, kind, question);
+    }
     let state = request["state"].as_str().unwrap_or("");
     if state.contains("say=boom") {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": { "code": "internal", "message": "boom" } }))).into_response();
@@ -112,6 +129,64 @@ async fn decide(State(fake): State<Shared>, body: String) -> Response {
         (false, _) => 0,
     };
     Json(json!({ "answers": { id: answer }, "usage": { "input_tokens": 50, "output_tokens": output_tokens } })).into_response()
+}
+
+/// A pointing scene's request: the side and the chain's fate are written in
+/// its instruction (`side=2048`, `chain=miss`). The heads answer from
+/// `head_cells` image cells and never miss.
+fn point(fake: &Fake, id: &str, kind: &str, question: &Value) -> Response {
+    let instruction = question["instructions"].as_str().unwrap();
+    let side: u32 = said(instruction, "side").unwrap().parse().unwrap();
+    let cells = (side / 32) * (side / 32);
+    let served = fake.head_cells.is_some_and(|from| cells >= from);
+    let method = match question["method"].as_str() {
+        None if served && kind == "point" => "head",
+        None | Some("chain") => "chain",
+        Some(_) if kind == "box" => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "pointing_head_unavailable"),
+        Some(_) if !served => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "image_outside_head_size"),
+        Some(_) => "head",
+    };
+    let miss = method == "chain" && said(instruction, "chain") == Some("miss");
+    let answer = match (kind, miss) {
+        ("box", _) => json!({ "type": "box", "method": method, "pixels": { "x0": 100, "y0": 100, "x1": 300, "y1": 300 } }),
+        (_, true) => json!({ "type": "point", "method": method, "pixels": { "x": 900, "y": 900 } }),
+        _ => json!({ "type": "point", "method": method, "pixels": { "x": 200, "y": 200 }, "region": { "cells": 4, "share": 0.8 } }),
+    };
+    Json(json!({ "answers": { id: answer }, "usage": { "input_tokens": cells, "output_tokens": 0 } })).into_response()
+}
+
+/// A `locate` request: the target is `t=<segment>` in the instruction, `miss`
+/// names another segment, and the kind is read off the state's shape.
+fn locate(fake: &Fake, id: &str, question: &Value, state: &Value) -> Response {
+    if fake.locate_500 {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": { "code": "internal", "message": "boom" } }))).into_response();
+    }
+    let instruction = question["instructions"].as_str().unwrap();
+    let family = match state {
+        Value::Array(_) => "records",
+        Value::String(_) if instruction.contains("Bridge") => "prose",
+        _ => "logs",
+    };
+    let compression = question["compression"].as_str();
+    if let Some((_, _, code)) = fake.refuse_locate.iter().find(|(f, c, _)| *f == family && (c.is_none() || *c == compression)) {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, code);
+    }
+    let absent = instruction.contains("absent");
+    let target: usize = said(instruction, "t").map_or(0, |t| t.parse().unwrap());
+    let segment = match (absent, instruction.contains("miss")) {
+        (true, _) => Value::Null,
+        (false, true) => json!(target + 1),
+        (false, false) => json!(target),
+    };
+    let mut answer = json!({
+        "type": "locate", "kind": family.trim_end_matches('s'), "method": "shortlist",
+        "compression": compression.unwrap_or(if family == "logs" { "template_fold" } else { "none" }),
+        "segment": segment, "confidence": 0.9, "ranking": [], "pointers": [],
+    });
+    if !(family == "records" && fake.records_no_found) {
+        answer["found"] = json!(if absent { 0.2 } else { 0.95 });
+    }
+    Json(json!({ "answers": { id: answer }, "usage": { "input_tokens": 100, "output_tokens": 0 } })).into_response()
 }
 
 async fn models() -> Json<Value> {
@@ -205,6 +280,7 @@ fn fixtures(name: &str, boom: bool) -> std::path::PathBuf {
 fn options(server: &FakeServer, fixtures: std::path::PathBuf) -> Options {
     let mut o = Options::new(&server.url);
     o.fixtures = fixtures;
+    o.sets = Set::GRID.to_vec();
     o.efforts = vec![decisions::NO_EFFORT.to_string()];
     o
 }
@@ -507,4 +583,218 @@ fn the_tracked_sets_load_as_their_questions() {
     assert!(at.windows(2).all(|w| w[0] < w[1]), "declared order: {body}");
     let entailment = items.iter().find(|i| i.set == Set::Entailment).unwrap();
     assert!(decisions::request_body(entailment, Setting::Off, "none", false).contains(r#""questions":{"supported":{"type":"noul""#));
+}
+
+// ── the pointing scenes and the locate questions (GitHub #1021) ──────────
+
+/// A small copy of the two sets: two scenes at 1,536 px and two at 2,560, one
+/// of them a scene the chain misses, and six `locate` cases.
+fn probe_fixtures(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ignis-bench-probes-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for side in [1536, 2560] {
+        let sub = dir.join(format!("pointing/acceptance/{side}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let scenes: Vec<Value> = [("rect0000", ""), ("rect0001", " chain=miss")]
+            .iter()
+            .map(|(id, miss)| {
+                std::fs::write(sub.join(format!("{id}.png")), b"\x89PNG not decoded by the fake").unwrap();
+                json!({ "id": id, "image": format!("{id}.png"), "blue_box": [100, 100, 300, 300], "instruction": format!("Where is the red rectangle? side={side}{miss}") })
+            })
+            .collect();
+        std::fs::write(sub.join("manifest.json"), json!({ "side": side, "scenes": scenes }).to_string()).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("locate")).unwrap();
+    let log = "09:21 INFO a\n09:21 ERROR b\n09:22 INFO c";
+    let case = |id: &str, family: &str, absent: bool, segments: usize, instruction: &str, state: Value| {
+        let targets: Vec<usize> = if absent { Vec::new() } else { vec![said(instruction, "t").map_or(0, |t| t.parse().unwrap())] };
+        json!({ "id": id, "family": family, "split": "lexical", "absent": absent, "segments": segments, "instruction": instruction, "state": state, "targets": targets })
+    };
+    let records = json!([{ "id": 1 }, { "id": 2 }]);
+    let cases = json!({ "cases": [
+        case("logs-3-present", "logs", false, 3, "Which line? t=1", json!(log)),
+        case("logs-3-absent", "logs", true, 3, "Which line? absent", json!(log)),
+        case("records-2-present", "records", false, 2, "Which record? t=1 miss", records.clone()),
+        case("records-2-absent", "records", true, 2, "Which record? absent", records),
+        case("prose-3-present", "prose", false, 3, "Which Bridge sentence? t=2", json!("a\nb\nc")),
+        case("prose-3-absent", "prose", true, 3, "Which Bridge town? absent", json!("a\nb\nc")),
+    ] });
+    std::fs::write(dir.join("locate/acceptance.json"), cases.to_string()).unwrap();
+    dir
+}
+
+fn probe_options(server: &FakeServer, name: &str) -> Options {
+    let mut o = Options::new(&server.url);
+    o.fixtures = probe_fixtures(name);
+    o.sets = vec![Set::Pointing, Set::Locate];
+    o
+}
+
+#[test]
+fn the_scenes_read_by_size_the_method_that_answered_and_the_heads_hits_beside_the_chains() {
+    let server = FakeServer::start(Fake { head_cells: Some(6400), ..Fake::default() });
+    let mut o = probe_options(&server, "points");
+    o.sets = vec![Set::Pointing];
+    let report = decisions::run(&o).unwrap();
+    assert_eq!(report.exit_code(), 0, "{:?}", report.voids);
+    assert_eq!(report.point_rows.len(), 2);
+    let (small, large) = (&report.point_rows[0], &report.point_rows[1]);
+    assert_eq!((small.side, small.cells, small.scenes), (1536, 2304, 2));
+    // Below the size: the chain answers a default ask, the heads are refused by the file's own code.
+    assert_eq!((small.default.methods.get("chain"), small.default.hits), (Some(&2), Tally { hits: 1, of: 2 }));
+    assert_eq!(small.head.refusals.get("image_outside_head_size"), Some(&2));
+    assert_eq!((small.head.hits.of, small.heads_hits.of), (0, 0));
+    assert_eq!((small.box_head.asked, small.box_head.refusals.get("pointing_head_unavailable")), (1, Some(&1)));
+    // Above it: the heads answer a default ask and a forced one, and the chain misses a scene they hit.
+    assert_eq!((large.side, large.cells), (2560, 6400));
+    assert_eq!((large.default.methods.get("head"), large.default.hits), (Some(&2), Tally { hits: 2, of: 2 }));
+    assert_eq!((large.head.methods.get("head"), large.head.hits), (Some(&2), Tally { hits: 2, of: 2 }));
+    assert_eq!((large.heads_hits, large.chain_on_same), (t(2, 2), t(1, 2)));
+    assert!(large.default.ms_median.is_some_and(|ms| ms > 0.0));
+    let bodies = server.bodies();
+    // The first request warms the load; then each scene's three asks, and a box once a size.
+    assert_eq!(bodies.len(), 1 + 2 * (2 * 3 + 1));
+    assert!(bodies.iter().all(|b| b.contains(r#""undetermined":"off""#) && b.starts_with(r#"{"state":[{"type":"image_url""#)));
+    assert!(bodies.iter().any(|b| b.contains(r#""type":"box""#) && b.contains(r#""method":"head""#)));
+    let text = decisions::render(&report);
+    for needle in ["== pointing scenes", "head 2/2", "chain 1/2", "2/2 vs 1/2", "refused image_outside_head_size", "refused pointing_head_unavailable", "sets: pointing 4;"] {
+        assert!(text.contains(needle), "{needle}:\n{text}");
+    }
+    assert!(!text.contains("== reasoning effort"), "no grid set asked:\n{text}");
+}
+
+#[test]
+fn the_locate_questions_read_the_method_found_on_the_absent_and_each_refusals_code() {
+    let server = FakeServer::start(Fake {
+        refuse_locate: vec![("prose", None, "kind_unserved"), ("records", Some("template_fold"), "compression_unsupported")],
+        records_no_found: true,
+        ..Fake::default()
+    });
+    let report = decisions::run(&probe_options(&server, "locate")).unwrap();
+    assert_eq!(report.exit_code(), 0, "{:?}", report.voids);
+    let row = |family: &str, compression: Option<&str>| {
+        report.locate_rows.iter().find(|r| r.family == family && r.asked_compression.as_deref() == compression).unwrap_or_else(|| panic!("{family} {compression:?}"))
+    };
+    let logs = row("logs", None);
+    assert_eq!((logs.segments, logs.present, logs.absent), (3, t(1, 1), t(1, 1)));
+    assert_eq!(logs.answers.get("shortlist/template_fold"), Some(&2));
+    assert_eq!((logs.found_present.clone(), logs.found_absent.clone(), logs.no_found), (vec![0.95], vec![0.2], 0));
+    assert_eq!(row("logs", Some("none")).answers.get("shortlist/none"), Some(&2), "the compression asked comes back as served");
+    // Records: the target named wrong, no `found` carried; the folded ask refused by its code.
+    let records = row("records", None);
+    assert_eq!((records.present, records.absent, records.no_found, records.found_absent.len()), (t(0, 1), t(1, 1), 2, 0));
+    assert_eq!(row("records", Some("template_fold")).refusals.get("compression_unsupported"), Some(&2));
+    // Prose refused as a kind: a row, not an error.
+    let prose = row("prose", None);
+    assert_eq!((prose.refusals.get("kind_unserved"), prose.present.of, prose.failed), (Some(&2), 0, 0));
+    assert!(report.voids.is_empty());
+    let text = decisions::render(&report);
+    for needle in ["== locate questions", "shortlist/template_fold x2", "kind_unserved x2", "compression_unsupported x2", "0.200", "0.950"] {
+        assert!(text.contains(needle), "{needle}:\n{text}");
+    }
+    // The compression asked rides on the request, and the default leaves it out.
+    let bodies = server.bodies();
+    assert!(bodies.iter().any(|b| b.contains(r#""compression":"none""#)) && bodies.iter().any(|b| b.contains(r#""compression":"template_fold""#)));
+    assert!(bodies.iter().any(|b| b.contains(r#""type":"locate""#) && !b.contains("compression")));
+}
+
+#[test]
+fn a_model_that_serves_no_decision_is_told_so_on_the_new_sets_too_and_a_failed_locate_voids() {
+    let server = FakeServer::start(Fake { unsupported: true, ..Fake::default() });
+    let report = decisions::run(&probe_options(&server, "unsupported")).unwrap();
+    assert!(report.nothing_served());
+    assert_eq!(report.exit_code(), 3);
+    assert!(decisions::render(&report).contains("serves no decision (model_unsupported): no figure"));
+    let server = FakeServer::start(Fake { locate_500: true, ..Fake::default() });
+    let mut o = probe_options(&server, "void");
+    o.sets = vec![Set::Locate];
+    let report = decisions::run(&o).unwrap();
+    assert_eq!(report.exit_code(), 1);
+    assert!(report.voids.iter().any(|v| v.contains("locate logs-3-present") && v.contains("500")), "{:?}", report.voids);
+}
+
+#[test]
+fn a_saved_run_reads_its_new_tables_again() {
+    let server = FakeServer::start(Fake { head_cells: Some(6400), ..Fake::default() });
+    let report = decisions::run(&probe_options(&server, "saved")).unwrap();
+    let path = std::env::temp_dir().join(format!("ignis-bench-probes-saved-{}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_string(&report).unwrap()).unwrap();
+    let mut o = Options::new("");
+    o.from = Some(path.clone());
+    let again = decisions::from_saved(&o).unwrap();
+    assert_eq!((again.point_rows, again.locate_rows), (report.point_rows, report.locate_rows));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn what_the_server_answers_is_read_as_an_outcome_whatever_its_code() {
+    let case = probes::LocateCase {
+        id: "x".into(),
+        family: "logs".into(),
+        split: "lexical".into(),
+        absent: true,
+        segments: 3,
+        instruction: "i".into(),
+        state: json!("a\nb\nc"),
+        targets: Vec::new(),
+    };
+    let refused = json!({ "error": { "type": "invalid_request_error", "code": "a_code_nobody_listed", "message": "m" } });
+    assert_eq!(probes::classify_locate(&case, 422, &refused), LocateOutcome::Refused { code: "a_code_nobody_listed".into() });
+    assert!(matches!(probes::classify_locate(&case, 500, &refused), LocateOutcome::Void { .. }), "a server error is not a refusal");
+    assert!(matches!(probes::classify_locate(&case, 422, &json!({})), LocateOutcome::Void { .. }), "no code, no refusal");
+    let failed = json!({ "answers": { "q": { "type": "error", "code": "context_exceeded", "message": "m" } } });
+    assert!(matches!(probes::classify_locate(&case, 200, &failed), LocateOutcome::Failed { .. }));
+    // Nothing named below the cut is the right answer to an absent question, and a wrong one to a present.
+    let nothing = json!({ "answers": { "q": { "type": "locate", "kind": "log", "method": "shortlist", "compression": "none", "found": 0.1, "segment": null } } });
+    let LocateOutcome::Answered { right, found, segment, .. } = probes::classify_locate(&case, 200, &nothing) else { panic!() };
+    assert_eq!((right, found, segment), (true, Some(0.1), None));
+    let present = probes::LocateCase { absent: false, targets: vec![1], ..case };
+    let LocateOutcome::Answered { right, .. } = probes::classify_locate(&present, 200, &nothing) else { panic!() };
+    assert!(!right);
+    let scene = probes::Scene { id: "1/x".into(), side: 1536, cells: 2304, image: String::new(), region: [0.0, 0.0, 10.0, 10.0], instruction: "i".into() };
+    let outside = json!({ "error": { "code": "image_outside_head_size", "message": "m" } });
+    assert_eq!(probes::classify_point(&scene, PointAsk::Head, 422, &outside, 0.5), PointOutcome::Refused { code: "image_outside_head_size".into() });
+    let inside = json!({ "answers": { "q": { "type": "point", "pixels": { "x": 10, "y": 0 } } } });
+    assert!(matches!(probes::classify_point(&scene, PointAsk::Default, 200, &inside, 0.5), PointOutcome::Answered { hit: true, .. }));
+}
+
+/// The tracked sets as the scenario asks them: scenes under and over each
+/// served size (2,048 px for the NVFP4 file, 2,560 for the trellis file), and
+/// the `locate` questions of every kind at several lengths, present and absent.
+#[test]
+fn the_tracked_scenes_and_locate_questions_load_and_straddle_the_served_sizes() {
+    let fixtures = decisions::sets::default_fixtures();
+    let scenes = probes::scenes(&fixtures).unwrap();
+    let sides: Vec<u32> = scenes.iter().map(|s| s.side).collect();
+    assert_eq!(scenes.len(), 12);
+    assert!(sides.windows(2).all(|w| w[0] <= w[1]), "smallest first: {sides:?}");
+    let cells: std::collections::BTreeSet<u32> = scenes.iter().map(|s| s.cells).collect();
+    assert_eq!(cells.into_iter().collect::<Vec<_>>(), vec![2304, 4096, 6400, 9216]);
+    for scene in &scenes {
+        assert!(scene.image.starts_with("data:image/png;base64,"), "{}", scene.id);
+        let [x0, y0, x1, y1] = scene.region;
+        assert!(x0 < x1 && y0 < y1 && x1 <= f64::from(scene.side) && y1 <= f64::from(scene.side), "{}", scene.id);
+        let body: Value = serde_json::from_str(&probes::point_body(scene, PointAsk::Head)).unwrap();
+        assert_eq!(body["questions"]["q"]["method"], "head");
+    }
+    let cases = probes::locate_cases(&fixtures).unwrap();
+    for family in ["logs", "records", "prose"] {
+        let of: Vec<&probes::LocateCase> = cases.iter().filter(|c| c.family == family).collect();
+        assert!(of.iter().any(|c| c.absent) && of.iter().any(|c| !c.absent), "{family}: present and absent");
+        let lengths: std::collections::BTreeSet<usize> = of.iter().map(|c| c.segments).collect();
+        assert!(family == "prose" || lengths.len() >= 3, "{family}: {lengths:?}");
+    }
+    for case in &cases {
+        let segments = match &case.state {
+            Value::Array(a) => a.len(),
+            Value::String(s) => s.split('\n').count(),
+            other => panic!("{}: a state of {other}", case.id),
+        };
+        assert_eq!(segments, case.segments, "{}", case.id);
+        for compression in probes::variants(&case.family) {
+            let body: Value = serde_json::from_str(&probes::locate_body(case, *compression)).unwrap();
+            assert_eq!(body["questions"]["q"]["type"], "locate");
+            assert_eq!(body["questions"]["q"].get("compression").and_then(Value::as_str), *compression);
+        }
+    }
 }
