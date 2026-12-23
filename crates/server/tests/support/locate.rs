@@ -103,6 +103,49 @@ pub fn variants_named(list: Option<&str>) -> Result<Vec<(Scaffold, bool)>, Strin
     Ok(VARIANTS.into_iter().filter(|v| named.contains(v)).collect())
 }
 
+/// GitHub #1019: how a dump prefills the prompts over one state --
+/// `IGNIS_LOCATE_SHARE_PREFIX=1` shares their common tokens, prefilled once,
+/// and `IGNIS_LOCATE_SHARE_MODE` says how they are kept for each prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharePrefix {
+    /// Each prompt whole, from position 0.
+    Whole,
+    /// A prompt checkpoint each prompt claims (`checkpoint`, the next token
+    /// named; `checkpoint-bare`, none).
+    Checkpoint { name_next: bool },
+    /// A host snapshot each prompt restores (`snapshot`).
+    Snapshot,
+}
+
+/// The [`SharePrefix`] the two variables name; unset or `0` is whole
+/// prompts, whatever the mode says. A value either does not know is refused
+/// by name.
+pub fn share_prefix_named(share: Option<&str>, mode: Option<&str>) -> Result<SharePrefix, String> {
+    match share {
+        None | Some("0") => return Ok(SharePrefix::Whole),
+        Some("1") => {}
+        Some(other) => return Err(format!("IGNIS_LOCATE_SHARE_PREFIX={other:?}: 0 or 1")),
+    }
+    match mode {
+        None | Some("checkpoint") => Ok(SharePrefix::Checkpoint { name_next: true }),
+        Some("checkpoint-bare") => Ok(SharePrefix::Checkpoint { name_next: false }),
+        Some("snapshot") => Ok(SharePrefix::Snapshot),
+        Some(other) => Err(format!("IGNIS_LOCATE_SHARE_MODE={other:?}: checkpoint, checkpoint-bare or snapshot")),
+    }
+}
+
+/// The tokens a state's prompts share before the first that tells them
+/// apart, less `margin` (another question over the same state may tokenize
+/// its instruction's first characters into the text before them): the shared
+/// prefix's length, `None` when it would not hold the state's keys
+/// (`span_end`) or reach past the first page (`page`).
+pub fn shared_prefix_len(prompts: &[&[u32]], span_end: usize, margin: usize, page: usize) -> Option<usize> {
+    let first = prompts.first()?;
+    let common = prompts.iter().map(|tokens| first.iter().zip(tokens.iter()).take_while(|(a, b)| a == b).count()).min()?;
+    let length = common.saturating_sub(margin);
+    (length > span_end && length > page && length < first.len()).then_some(length)
+}
+
 /// The user message: the kind text, then the instruction as the endpoint
 /// writes one (`{"instruction": …}`), one blank line between them as L0
 /// puts one between its kind text and the evidence.

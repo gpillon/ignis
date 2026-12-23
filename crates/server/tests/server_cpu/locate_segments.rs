@@ -16,8 +16,8 @@ use ignis_server::decide::OrderedValue;
 use crate::locate;
 
 use locate::{
-    Region, SPAN_KIND, Scaffold, Segment, Unit, chunks, evidence, key_bytes, key_span, map_segments, owners, regions,
-    segment_keys, span_user_text, user_text, variants_named,
+    Region, SPAN_KIND, Scaffold, Segment, SharePrefix, Unit, chunks, evidence, key_bytes, key_span, map_segments, owners,
+    regions, segment_keys, share_prefix_named, shared_prefix_len, span_user_text, user_text, variants_named,
 };
 
 fn state(json: &str) -> OrderedValue {
@@ -166,6 +166,31 @@ fn a_dump_takes_the_variants_its_list_names_in_dump_order() {
         let error = variants_named(Some(list)).expect_err(list);
         assert!(error.contains(says), "{list:?}: {error}");
     }
+}
+
+/// GitHub #1019: a dump shares a state's prefix only when
+/// `IGNIS_LOCATE_SHARE_PREFIX` is 1, kept as its mode says; and the prefix it
+/// shares is the prompts' common tokens less the margin, and only where it
+/// holds the state's keys and reaches past the first page.
+#[test]
+fn a_dump_shares_a_states_prefix_as_its_switches_name() {
+    assert_eq!(share_prefix_named(None, Some("snapshot")), Ok(SharePrefix::Whole));
+    assert_eq!(share_prefix_named(Some("0"), None), Ok(SharePrefix::Whole));
+    assert_eq!(share_prefix_named(Some("1"), None), Ok(SharePrefix::Checkpoint { name_next: true }));
+    assert_eq!(share_prefix_named(Some("1"), Some("checkpoint-bare")), Ok(SharePrefix::Checkpoint { name_next: false }));
+    assert_eq!(share_prefix_named(Some("1"), Some("snapshot")), Ok(SharePrefix::Snapshot));
+    for (share, mode, says) in [(Some("yes"), None, "0 or 1"), (Some("1"), Some("pages"), "checkpoint-bare or snapshot")] {
+        let error = share_prefix_named(share, mode).expect_err(says);
+        assert!(error.contains(says), "{error}");
+    }
+
+    let state: Vec<u32> = (0..200).collect();
+    let prompt = |tail: &[u32]| [state.as_slice(), tail].concat();
+    let (question, twin, other) = (prompt(&[900, 901, 902, 903]), prompt(&[800, 801]), prompt(&[900, 1, 2]));
+    assert_eq!(shared_prefix_len(&[&question, &twin], 150, 8, 64), Some(192));
+    assert_eq!(shared_prefix_len(&[&question, &other], 150, 8, 64), Some(193), "the common tokens, less the margin");
+    assert_eq!(shared_prefix_len(&[&question, &twin], 195, 8, 64), None, "it must hold the state's keys");
+    assert_eq!(shared_prefix_len(&[&question[..70], &twin[..70]], 10, 8, 64), None, "it must reach past the first page");
 }
 
 #[test]

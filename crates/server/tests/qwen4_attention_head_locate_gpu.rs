@@ -81,7 +81,7 @@ use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::compute::ModelFamily;
 use ignis_core::decision::AnswerAlphabet;
 use ignis_core::flash_next::{
-    qwen4_test_artifact, qwen4_test_experts_nvfp4, qwen4_test_options, EngineOptions, FlashNextEngine,
+    qwen4_test_artifact, qwen4_test_experts_nvfp4, qwen4_test_options, EngineOptions, FlashNextEngine, PrefixKeep,
 };
 use ignis_core::fn_attn_tap::{ScoreTap, QWEN4_ATTENTION_LAYERS, QWEN4_Q_HEADS};
 use ignis_core::gpu_profile;
@@ -93,7 +93,10 @@ use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 use serde::Deserialize;
 
-use locate::{CONTENT_FREE, Scaffold, evidence, map_segments, user_text, variant_name, variants_named};
+use locate::{
+    CONTENT_FREE, Scaffold, SharePrefix, evidence, map_segments, share_prefix_named, shared_prefix_len, user_text,
+    variant_name, variants_named,
+};
 use locate_tap::{KvMode, f32_to_f16};
 
 /// The longest `generate.py` state, a 1,000-line log, renders about 18K
@@ -188,6 +191,16 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
     let experts = if qwen4_test_experts_nvfp4() { ClassSet::Nvfp4 } else { ClassSet::Trellis };
     let (prefill_dense_activations, prefill_hc_activations) =
         EngineShape::default().prompt_activations(ModelFamily::Qwen4_35bA3b, experts);
+    // GitHub #1019: `IGNIS_LOCATE_SHARE_PREFIX=1` prefills the tokens a
+    // state's prompts share once (a prompt checkpoint in the one retained
+    // slot) and each prompt's own tokens after it, as the served shortlist
+    // reads a window's questions and baseline over one prefix.
+    let share = share_prefix_named(
+        std::env::var("IGNIS_LOCATE_SHARE_PREFIX").ok().as_deref(),
+        std::env::var("IGNIS_LOCATE_SHARE_MODE").ok().as_deref(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let share_prefix = share != SharePrefix::Whole;
     let options = qwen4_test_options(EngineOptions {
         prefill_chunk_tokens: chunk,
         max_context_tokens: max_context,
@@ -196,6 +209,7 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
         capture_graphs: false,
         prefill_dense_activations,
         prefill_hc_activations,
+        retained_device_slots: u32::from(share_prefix),
         ..EngineOptions::default()
     });
     let engine = match FlashNextEngine::load_artifact(&path, options) {
@@ -292,6 +306,9 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
     // The prefills of this run by their tokens: a later identical one names
     // the first one's offset (and its keys and time) instead of running.
     let mut prefilled: HashMap<Vec<u32>, serde_json::Value> = HashMap::new();
+    // GitHub #1019: the shared prefix standing, its state's system message,
+    // its tokens and the token every prompt over it holds next.
+    let mut shared: Option<(String, ignis_core::flash_next::TappedPrefix<'_>, Vec<u32>)> = None;
 
     for question in questions.iter().skip(done.len()) {
         let ev = evidence(&question.state).unwrap_or_else(|e| panic!("{}: {e}", question.id));
@@ -300,6 +317,8 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
         let mut segment_map: Option<(std::ops::Range<usize>, Vec<Option<std::ops::Range<usize>>>)> = None;
         let mut variants = serde_json::Map::new();
 
+        // ── every variant rendered first: its tokens, the scaffold forced ──
+        let mut prepared = Vec::with_capacity(dumped.len());
         for &(scaffold, content_free) in &dumped {
             let name = variant_name(scaffold, content_free);
             let instruction = if content_free { CONTENT_FREE } else { question.instruction.as_str() };
@@ -318,14 +337,46 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
                     question.id
                 ),
             }
-
-            // ── the scaffold, forced, and one armed prefill ──────────────
             let opening = tokenizer
                 .encode(scaffold.opening(ev.unit))
                 .unwrap_or_else(|e| panic!("encode the opening: {e}"));
             let mut tokens = ids.clone();
             tokens.extend(opening);
             assert!(tokens.len() + 8 < max_context as usize, "{}: {} tokens do not fit", question.id, tokens.len());
+            prepared.push((name, tokens, span));
+        }
+
+        // ── GitHub #1019: the prefix this state's prompts share ──────────
+        let span_end = segment_map.as_ref().expect("a variant").0.end;
+        let holds = |prefix: &[u32], tokens: &[u32]| tokens.len() > prefix.len() + 2 && tokens.starts_with(prefix);
+        let standing = shared.as_ref().is_some_and(|(system, _, prefix)| {
+            *system == ev.system && prepared.iter().all(|(_, tokens, _)| holds(prefix, tokens))
+        });
+        if share_prefix && !standing {
+            shared = None;
+            let first = &prepared[0].1;
+            let prompts: Vec<&[u32]> = prepared.iter().map(|(_, tokens, _)| tokens.as_slice()).collect();
+            if let Some(length) = shared_prefix_len(&prompts, span_end, 8, 64) {
+                let prefix_started = Instant::now();
+                let (next, keep) = match share {
+                    SharePrefix::Checkpoint { name_next } => (name_next.then_some(first[length]), PrefixKeep::Checkpoint),
+                    _ => (None, PrefixKeep::Snapshot),
+                };
+                let prefix = engine
+                    .tapped_prefix(&first[..length], next, keep)
+                    .unwrap_or_else(|e| panic!("{}: the shared prefix: {e}", question.id));
+                eprintln!(
+                    "  {} shared prefix of {length} tokens ({:.1} s)",
+                    question.id,
+                    prefix_started.elapsed().as_secs_f64()
+                );
+                // The prefix holds the token after it too: the prompts over
+                // it start with it.
+                shared = Some((ev.system.clone(), prefix, first[..=length].to_vec()));
+            }
+        }
+
+        for (name, tokens, span) in prepared {
             let total = tokens.len();
             if let Some(first) = prefilled.get(&tokens) {
                 let mut row = first.clone();
@@ -336,9 +387,13 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
             let query = total as u64 - 1;
             let tap = ScoreTap::qwen4(query, span.start as u64..span.end as u64);
             let prefill_started = Instant::now();
-            let (prompt, scores) = engine
-                .tapped_prompt(&tokens, None, &tap)
-                .unwrap_or_else(|e| panic!("{} {name}: the armed prefill: {e}", question.id));
+            let after = shared.as_ref().filter(|(_, _, prefix)| holds(prefix, &tokens));
+            let (prompt, scores) = match after {
+                Some((_, prefix, _)) => engine.tapped_prompt_after(prefix, &tokens[prefix.tokens()..], &tap),
+                None => engine.tapped_prompt(&tokens, None, &tap),
+            }
+            .unwrap_or_else(|e| panic!("{} {name}: the armed prefill: {e}", question.id));
+            let shared_tokens = after.map_or(0, |(_, prefix, _)| prefix.tokens());
             let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1e3;
             drop(prompt);
             assert!(scores.seen.iter().all(|&s| s), "{} {name}: a layer never scored the query", question.id);
@@ -356,6 +411,7 @@ fn qwen4_attention_over_a_text_state_is_dumped_for_calibration() {
                 "prompt_tokens": total,
                 "read_keys": scores.read_keys,
                 "prefill_ms": prefill_ms,
+                "shared_prefix": shared_tokens,
             });
             prefilled.insert(tokens, row.clone());
             variants.insert(name, row);
